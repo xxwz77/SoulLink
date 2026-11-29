@@ -14,35 +14,72 @@ namespace SoulLink.TaskEdit
 
     init: function () {
       TE.tabs.init(); TE.dirty.paint();
+      var media = window.matchMedia('(prefers-color-scheme: light)');
       var theme;
       try { theme = localStorage.getItem('soullink-theme'); } catch (_) {}
-      if (theme !== 'dark' && theme !== 'light')
-        theme = window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+      var followsSystem = theme !== 'dark' && theme !== 'light';
       var toggle = TE.el('themeBtn');
       function paintTheme() {
+        if (followsSystem) theme = media.matches ? 'light' : 'dark';
         document.documentElement.setAttribute('data-theme', theme);
-        toggle.textContent = theme === 'dark' ? '切换亮色' : '切换暗色';
+        var label = theme === 'dark' ? '切换亮色' : '切换暗色';
+        toggle.textContent = theme === 'dark' ? '☀' : '☾';
+        toggle.title = label;
+        toggle.setAttribute('aria-label', label);
       }
       paintTheme();
+      media.addEventListener?.('change', paintTheme);
       toggle.onclick = function () {
+        followsSystem = false;
         theme = theme === 'dark' ? 'light' : 'dark'; paintTheme();
         try { localStorage.setItem('soullink-theme', theme); } catch (_) {}
       };
       TE.el('saveBtn').onclick = TE.app.save;
       TE.el('reloadBtn').onclick = function () { TE.guardNavigation(TE.app.reload); };
+      TE.el('accountLabel').onclick = TE.app.openAccounts;
       TE.app.reload();
     },
 
-    chooseAccount: async function () {
+    accountNames: async function () {
       var resp = await fetch('/api/sessions', { credentials: 'same-origin' });
       if (!resp.ok) throw new Error('账号列表不可用');
       var sessions = (await resp.json()).sessions || [];
-      var users = [...new Set(sessions.filter(s => s.bound && s.user).map(s => s.user))];
+      return [...new Set(sessions.filter(s => s.bound && s.user).map(s => s.user))];
+    },
+
+    openAccounts: async function () {
+      var anchor = TE.el('accountLabel');
+      anchor.disabled = true;
+      try {
+        var users = await TE.app.accountNames();
+        var account = TE.api.account();
+        if (!users.includes(account)) users.unshift(account);
+        var rect = anchor.getBoundingClientRect();
+        TE.menu(rect.left, rect.bottom + 4, users.map(function (name) {
+          return {
+            label: name, current: name === account,
+            action: function () {
+              if (name !== account) TE.guardNavigation(function () {
+                location.assign('/taskedit/?account=' + encodeURIComponent(name));
+              });
+            }
+          };
+        }), { title: '切换账号', anchor: anchor });
+      } catch (e) {
+        TE.toast(e.message, 'err');
+      } finally {
+        anchor.disabled = false;
+      }
+    },
+
+    chooseAccount: async function () {
+      var users = await TE.app.accountNames();
       var select = TE.el('accountSelect');
       select.innerHTML = '<option value="">请选择账号</option>' + users.map(function (user) {
         return '<option value="' + TE.attr(user) + '">' + TE.esc(user) + '</option>';
       }).join('');
       select.hidden = false;
+      TE.el('accountLabel').hidden = true;
       select.onchange = function () {
         if (select.value) location.assign('/taskedit/?account=' + encodeURIComponent(select.value));
       };
@@ -55,11 +92,12 @@ namespace SoulLink.TaskEdit
       reload.disabled = true;
       TE.tree.generation++;
       TE.$$('.tab').forEach(t => t.disabled = true);
-      TE.el('objectPicker').hidden = true;
       TE.busy(true);
       var account = TE.api.account(), hasAccount = new URLSearchParams(location.search).has('account');
       var label = TE.el('accountLabel'), ver = TE.el('verBar');
-      label.textContent = account ? '账号 · ' + account : 'BGI 账号';
+      label.textContent = account || '本地 BGI';
+      label.title = account ? '切换账号 · ' + account : '本地 BGI';
+      label.disabled = !account;
       ver.textContent = '';
       try {
         if (hasAccount && !account.trim()) throw new Error('账号不能为空');
@@ -67,7 +105,8 @@ namespace SoulLink.TaskEdit
         var v = await TE.api.get('/version');
         if (!v.root || v._status >= 400) throw new Error(v.error || '该账号未绑定可用的 BGI 目录');
         TE.app.version = v;
-        ver.textContent = [v.channel, v.baseVersion, v.productVersion, v.root].filter(Boolean).join(' · ');
+        ver.textContent = [v.channel, v.productVersion || v.baseVersion].filter(Boolean).join(' · ');
+        ver.title = [ver.textContent, v.root].filter(Boolean).join(' · ');
         var banner = TE.el('capBanner');
         if (v.channel && !String(v.channel).toLowerCase().includes('teabag')) {
           banner.className = 'banner warn';
@@ -151,6 +190,7 @@ namespace SoulLink.TaskEdit
           var first = errors.filter(function (x) { return x.blocking; })[0] || errors[0];
           if (first && first.path) {
             var leaf = String(first.path).split('.').pop();
+            var field;
             TE.$$('[data-n],[data-dk]').forEach(function (inp) {
               var n = inp.getAttribute('data-n') || inp.getAttribute('data-dk');
               if (n && n.toLowerCase() === leaf.toLowerCase()) {
@@ -158,9 +198,16 @@ namespace SoulLink.TaskEdit
                 var tip = inp.parentNode.querySelector('.err-tip');
                 if (!tip) { tip = document.createElement('div'); tip.className = 'err-tip'; inp.parentNode.appendChild(tip); }
                 tip.textContent = first.message || '';
-                try { inp.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) { }
+                if (!field) field = inp;
               }
             });
+            if (field) {
+              if (field.closest('.dragon-config')) TE.el('dConfigView')?.click();
+              for (var parent = field.parentElement; parent; parent = parent.parentElement) {
+                if (parent.tagName === 'DETAILS') parent.open = true;
+              }
+              field.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
           }
         }
       });

@@ -40,6 +40,7 @@ namespace SoulLink.Services
         public int BgiPid;
         /// <summary>BGI 可执行文件路径（解析后的最终路径）。</summary>
         public string BgiPath = "";
+        internal volatile BgiRuntimeStatus.Target? RuntimeTarget;
         /// <summary>当前跟随的日志文件。</summary>
         public string BgiLogFile = "";
         /// <summary>日志文件最后修改时间。</summary>
@@ -800,6 +801,11 @@ namespace SoulLink.Services
                 }
             }
             catch { }
+
+            st.RuntimeTarget = inst is { StartTime: var started } && started != DateTime.MaxValue
+                && started != DateTime.MinValue && string.Equals(inst.ExePath, st.BgiPath, StringComparison.OrdinalIgnoreCase)
+                ? new BgiRuntimeStatus.Target(inst.Pid, newSid, started.ToUniversalTime().Ticks, inst.ExePath)
+                : null;
 
             // ── 狗粮当日结论（读 records 文件，很轻量）──
             //

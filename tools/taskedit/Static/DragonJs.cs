@@ -12,10 +12,26 @@ namespace SoulLink.TaskEdit
   TE.dragon = TE.dragon || {};
 
   Object.assign(TE.dragon, {
-    name: '', data: null,
+    name: '', data: null, isNew: false, view: 'order',
+
+    draftKey: function () {
+      return TE.dragon.isNew ? 'dragon-new' : 'dragon:' + TE.dragon.name;
+    },
+
+    markDirty: function () { TE.dirty.mark(TE.dragon.draftKey()); },
+
+    openDraft: function (name, draft) {
+      TE.dragon.name = name;
+      TE.dragon.isNew = true;
+      TE.dragon.view = 'order';
+      TE.dragon.data = draft || { Name: name, TaskOrder: [], TaskDefinitions: {}, TaskEnabledList: {}, NextTaskId: '' };
+      TE.dragon.markDirty();
+      TE.dragon.render();
+    },
 
     open: function (name) {
       TE.dragon.name = name;
+      TE.dragon.isNew = false;
       TE.busy(true, '加载一条龙「' + name + '」…');
       return TE.tree.readDetail('/onedragons/' + encodeURIComponent(name), function (d) {
         if (!d || d._status >= 400 || d.ok === false) {
@@ -24,29 +40,50 @@ namespace SoulLink.TaskEdit
         }
         var draft = TE.draft.load('dragon:' + name);
         TE.dragon.data = draft || d;
-        if (draft) { TE.dirty.mark('dragon:' + name); TE.toast('已恢复本账号的未保存草稿', 'warn'); }
+        if (draft) { TE.dragon.markDirty(); TE.toast('已恢复本账号的未保存草稿', 'warn'); }
         TE.dragon.render();
       }, function (e) {
         TE.el('canvas').innerHTML = '<div class="banner err">读取失败：' + TE.esc(e.message) + '</div>';
       });
     },
 
+    toolbar: function (withProfile) {
+      var isNew = TE.dragon.isNew;
+      var picker = withProfile ? '<select class="config-choice" id="dChoose" aria-label="切换一条龙配置">' +
+        (isNew ? '<option value="" selected>' + TE.esc(TE.dragon.name) + '（草稿）</option>' : '') +
+        TE.tree.onedragons.map(function (name) {
+          return '<option value="' + TE.attr(name) + '"' + (!isNew && name === TE.dragon.name ? ' selected' : '') + '>' + TE.esc(name) + '</option>';
+        }).join('') + '</select>' : '';
+      return '<div class="dragon-toolbar"><div class="dragon-profile"><h2>一条龙</h2>' + picker +
+        '<button type="button" class="btn" id="dCreate">＋ 新建一条龙</button>' +
+        (withProfile ? '<button type="button" class="btn" id="dManage" aria-haspopup="menu">管理配置</button>' : '') +
+        '</div>' + TE.dragonOps.bar() + '</div>';
+    },
+
     render: function () {
       var d = TE.dragon.data || {};
-      var html = TE.dragonOps.bar();
-
-      html += '<div class="dragon-layout"><section>' + TE.dragon.taskListHtml(d) + '</section>';
-      html += '<section><div class="native-tools"><h2>配置</h2>' +
-        '<button class="btn config-choice" id="dChoose" aria-label="切换一条龙配置">' + TE.esc(TE.dragon.name) + ' ▾</button>' +
-        '<button class="btn" id="dCreate">新建</button>' +
-        '<button class="btn" id="dRename">改名</button>' +
-        '<button class="btn" id="dDelete">删除</button></div>' +
-        TE.dragon.sectionsHtml(d) + '</section>';
-      html += '</div>';
+      var html = '<div class="dragon-editor">' + TE.dragon.toolbar(true) +
+        '<nav class="dragon-view-switch" aria-label="一条龙编辑视图">' +
+        '<button class="btn" id="dOrderView" type="button" aria-controls="dOrderPane">执行顺序</button>' +
+        '<button class="btn" id="dConfigView" type="button" aria-controls="dConfigPane">配置</button></nav>' +
+        '<div class="dragon-layout" id="dLayout"><section class="dragon-order" id="dOrderPane" aria-labelledby="dOrderTitle">' +
+        '<div class="native-tools"><h3 id="dOrderTitle">执行顺序</h3><button class="btn" id="dAdd" title="添加任务">＋ 添加</button></div>' +
+        '<fieldset class="dragon-controls" id="dTaskControls">' +
+        '<div class="dragon-task-list" id="dTasks" role="list">' + TE.dragon.taskListHtml(d) + '</div></fieldset></section>' +
+        '<section class="dragon-config" id="dConfigPane" aria-labelledby="dConfigTitle">' +
+        '<div class="native-tools"><h3 id="dConfigTitle">配置</h3></div>' +
+        '<fieldset class="dragon-controls" id="dConfigControls">' + TE.dragon.sectionsHtml(d) + '</fieldset></section></div></div>';
 
       TE.el('canvas').innerHTML = html;
       TE.dragon.bind(d);
       TE.dragonOps.bind();
+    },
+
+    setView: function (view) {
+      TE.dragon.view = view;
+      TE.el('dLayout').dataset.view = view;
+      TE.el('dOrderView').setAttribute('aria-pressed', view === 'order');
+      TE.el('dConfigView').setAttribute('aria-pressed', view === 'config');
     },
 
     taskIds: function (d) {
@@ -58,34 +95,28 @@ namespace SoulLink.TaskEdit
 
     taskListHtml: function (d) {
       var defsMap = TE.dragon.defsMap(TE.dragon.read(d, 'TaskDefinitions'));
-      var enabled = TE.dragon.read(d, 'TaskEnabledList') || {};
       var ids = TE.dragon.taskIds(d);
       var next = TE.dragon.read(d, 'NextTaskId');
 
-      var html = '<div class="native-tools"><h2>任务列表</h2>' +
-        '<button class="btn" id="dRun">保存并执行</button>' +
-        '<button class="btn" id="dAdd" title="添加配置组">添加</button></div><div class="task-list">';
       if (!ids.length) {
-        html += '<div class="hint">该一条龙没有编排任务（TaskOrder 与 TaskDefinitions 均为空）。</div>' +
-          '</div>';
-        return html;
+        return '<div class="hint">该一条龙暂无任务。</div>';
       }
-      html += '<table class="grid" id="dTable"><tbody>';
-      for (var j = 0; j < ids.length; j++) {
-        var id = String(ids[j]);
-        /* ★ 中文名：TaskDefinitions 优先（含用户自定义名），取不到才用内置对照表 */
+      return ids.map(function (id, index) {
         var nm = defsMap[id] || TE.dragon.taskLabel(id);
-        var on = Array.isArray(enabled) ? enabled.includes(id) : enabled[id] === true;
-        html += '<tr data-id="' + TE.attr(id) + '" data-i="' + j + '" draggable="true">' +
-          '<td class="grip" style="width:20px">≡</td>' +
-          '<td title="' + TE.attr(nm) + '">' + TE.esc(nm) + (next === id ? ' <strong>起点</strong>' : '') + '</td>' +
-          '<td><button class="btn" data-start="' + TE.attr(id) + '"' + (on && next !== id ? '' : ' disabled') + '>从此执行</button></td>' +
-          '<td style="width:48px"><label class="sw"><input type="checkbox" data-den="' + TE.attr(id) + '"' +
-          (on ? ' checked' : '') + '><i></i></label></td></tr>';
-      }
-      html += '</tbody></table></div><button class="btn sm" id="dClear"' +
-        (next ? '' : ' disabled') + '>清除起点</button>';
-      return html;
+        return '<div class="task-row dragon-task-row' + (next === id ? ' marked' : '') + '" role="listitem" data-id="' + TE.attr(id) +
+          '" data-i="' + index + '">' +
+          '<button class="task-grip" type="button" data-drag-handle title="拖动或用方向键排序" aria-label="调整 ' + TE.attr(nm) + ' 的顺序">⠿</button>' +
+          '<span class="task-copy"><strong>' + TE.esc(nm) + '</strong>' +
+          (next === id ? '<small class="dragon-start-mark">⚑ 下次从此执行</small>' : '') + '</span>' +
+          '<label class="sw"><input type="checkbox" data-den="' + TE.attr(id) + '" aria-label="启用 ' + TE.attr(nm) + '"' +
+          (TE.dragon.taskEnabled(d, id) ? ' checked' : '') + '><i></i></label>' +
+          '<button class="btn task-menu" data-dragon-menu type="button" aria-haspopup="menu" aria-label="' + TE.attr(nm) + ' 的任务操作">⋯</button></div>';
+      }).join('');
+    },
+
+    taskEnabled: function (d, id) {
+      var enabled = TE.dragon.read(d, 'TaskEnabledList');
+      return Array.isArray(enabled) ? enabled.includes(id) : enabled?.[id] === true;
     },
 
     /* 把任意值规整成数组（真实配置里可能是 null / 对象 / 数组）。 */
@@ -107,12 +138,9 @@ namespace SoulLink.TaskEdit
       if (Array.isArray(v)) {
         for (var i = 0; i < v.length; i++) {
           var e = v[i];
-          if (e === null || e === undefined) continue;
-          if (typeof e === 'object') {
-            var k = e.id || e.Id || e.key || e.Key;
-            var n = e.name || e.Name || e.value || e.Value || k;
-            if (k) out[String(k)] = String(n);
-          } else out[String(e)] = String(e);
+          var k = TE.dragon.definitionId(e);
+          if (k === null) continue;
+          out[k] = typeof e === 'object' ? String(e.name || e.Name || e.value || e.Value || k) : k;
         }
         return out;
       }
@@ -127,6 +155,13 @@ namespace SoulLink.TaskEdit
         }
       }
       return out;
+    },
+
+    definitionId: function (entry) {
+      if (entry == null) return null;
+      if (typeof entry !== 'object') return String(entry);
+      var id = entry.id || entry.Id || entry.key || entry.Key;
+      return id ? String(id) : null;
     },
 
     /* 任务 ID → 中文显示名（BGI 内置任务的中文名对照；未知则原样显示）。 */

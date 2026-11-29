@@ -39,6 +39,7 @@ namespace SoulLink.Views
         private bool _initialized;
         private bool _suppressNav;
         private AutomationScheduler? _automationScheduler;
+        private LegacyAutomationProfileWindow? _legacyProfileEditor;
         private SoulLink.Services.OwnedOverlayWindow? _navOverlayWindow;
         private bool _navDockedInOverlay;
         private DispatcherTimer? _navAnimationSync;
@@ -63,7 +64,6 @@ namespace SoulLink.Views
             ApplyOpaqueMode();
 
             _pages["overview"] = PageOverview;
-            _pages["automation"] = PageAutomation;
             _pages["launch"] = PageLaunch;
             _pages["console"] = PageConsole;
             _pages["update"] = PageUpdate;
@@ -97,9 +97,7 @@ namespace SoulLink.Views
             //   避免两个窗口标题完全相同、分不清哪个是哪个。
             try
             {
-                bool isDev = Environment.GetEnvironmentVariable("SOULLINK_DEV_BUILD") == "1"
-                    || System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, ".soullink-dev"));
-                if (isDev)
+                if (CloudUpdater.IsDevelopmentBuild)
                 {
                     Title = "SoulLink - DEV (do not use)";
                     // ★ t59：开发版的徽章必须写 "DEV"，不能沿用 "挂机版" ——
@@ -542,7 +540,7 @@ namespace SoulLink.Views
                 }
                 else text = "v" + TrimRevision(ver?.ToString() ?? "1.0.0");
                 VersionText.Text = text;
-                VersionText.ToolTip = "SoulLink " + text + " · 多用户挂机中控台";
+                VersionText.ToolTip = text + " · 点击检查更新";
             }
             catch { if (VersionText != null) VersionText.Text = "v1.0.0"; }
         }
@@ -556,10 +554,9 @@ namespace SoulLink.Views
         //   （用户要求：「要定期检查更新，先设置为一小时」）。
         // ★ 周期任务走 TickHub，不新建 DispatcherTimer（AGENTS.md 性能约束：
         //   曾因 6 个独立 1 秒定时器把空闲 CPU 打到 27%）。
-        private Services.CloudUpdater.Manifest? _pendingUpdate;
-        private bool _updateChecking;
+        private Task<CloudUpdater.Manifest?>? _updateCheck;
+        private ReleaseNotesWindow? _updateWindow;
         private IDisposable? _updateTimer;
-        private bool _updateFirstCheckDone;
 
         /// <summary>检查更新的间隔（秒）。用户要求先设为一小时。</summary>
         private const int UpdateCheckIntervalSeconds = 3600;
@@ -574,58 +571,58 @@ namespace SoulLink.Views
                 if (!IsLoaded) return;
 
                 await CheckUpdateQuietAsync();
-                _updateFirstCheckDone = true;
-
-                // 之后按 TickHub 节拍定期检查
-                _updateTimer = TickHub.Register("UpdateCheck", UpdateCheckIntervalSeconds, () =>
-                {
-                    if (!_updateFirstCheckDone) return;   // 首次检查还没回来，跳过这一拍
-                    _ = CheckUpdateQuietAsync();
-                });
+                if (IsLoaded)
+                    _updateTimer = TickHub.Register("UpdateCheck", UpdateCheckIntervalSeconds, () => _ = CheckUpdateQuietAsync());
             }
             catch { /* 静默检查失败不提示 */ }
         }
 
-        /// <summary>静默检查并刷新可用版本。正在检查时跳过。</summary>
         private async Task CheckUpdateQuietAsync()
         {
-            if (_updateChecking) return;
-            _updateChecking = true;
+            try { await CheckUpdateAsync(); }
+            catch { /* 静默检查失败不提示 */ }
+        }
+
+        private async Task<CloudUpdater.Manifest?> CheckUpdateAsync()
+        {
+            // The header reminder and the open dialog share one in-flight request.
+            var check = _updateCheck ??= CloudUpdater.FetchLatestReleaseAsync();
             try
             {
-                var m = await Services.CloudUpdater.CheckAsync();
-                if (m == null) return;
-                _pendingUpdate = m;
-                ApplyUpdateBadge(true);
+                var release = await check;
+                if (ReferenceEquals(_updateCheck, check))
+                    ApplyUpdateBadge(release != null && CloudUpdater.IsNewer(release) ? release.Version : null);
+                return release;
             }
-            catch { /* 静默检查失败不提示 */ }
-            finally { _updateChecking = false; }
+            finally
+            {
+                if (ReferenceEquals(_updateCheck, check)) _updateCheck = null;
+            }
         }
 
         /// <summary>把版本号标记为「有更新」。不暴露任何发布地址。</summary>
-        private void ApplyUpdateBadge(bool hasUpdate)
+        private void ApplyUpdateBadge(string? version)
         {
             try
             {
                 if (VersionText == null) return;
-                if (hasUpdate)
+                if (version != null)
                 {
-                    string ver = _pendingUpdate?.Version ?? "";
-                    VersionText.Foreground = UiBrush.Get("AmberBrush");
-                    VersionText.ToolTip = "发现新版本 " + ver + "，点击查看";
+                    VersionText.SetResourceReference(TextBlock.ForegroundProperty, "AmberBrush");
+                    VersionButton.ToolTip = VersionText.ToolTip = "发现新版本 v" + version + "，点击查看";
                     if (UpdateDot != null) UpdateDot.Visibility = Visibility.Visible;
 
                     // ★ 3.2.3：用文字明确告诉用户"有新版本"，不再只靠一个圆点。
                     if (UpdateHintText != null)
                     {
-                        UpdateHintText.Text = ver.Length > 0 ? "有新版本 v" + ver : "有新版本";
+                        UpdateHintText.Text = "有新版本 v" + version;
                         UpdateHintText.Visibility = Visibility.Visible;
                     }
                 }
                 else
                 {
-                    VersionText.Foreground = UiBrush.Get("TextMuted");
-                    VersionText.ToolTip = "点击检查更新";
+                    VersionText.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+                    VersionButton.ToolTip = VersionText.ToolTip = "点击检查更新";
                     if (UpdateDot != null) UpdateDot.Visibility = Visibility.Collapsed;
                     if (UpdateHintText != null) UpdateHintText.Visibility = Visibility.Collapsed;
                 }
@@ -633,51 +630,19 @@ namespace SoulLink.Views
             catch { }
         }
 
-        private void ReleaseNotes_Click(object sender, RoutedEventArgs e) => ReleaseNotesWindow.ShowFor(this);
-
-        private async void VersionText_Click(object sender, RoutedEventArgs e)
+        private void VersionText_Click(object sender, RoutedEventArgs e)
         {
-            if (_updateChecking) return;
-
-            // 已检测到更新：直接弹窗
-            if (_pendingUpdate != null)
+            if (_updateWindow != null)
             {
-                ShowUpdateDialog(_pendingUpdate);
+                _updateWindow.Activate();
                 return;
             }
 
-            _updateChecking = true;
-            try
-            {
-                VersionText.Text = "检查更新…";
-                var m = await Services.CloudUpdater.FetchUpdateAsync();
-                if (m == null)
-                {
-                    ShowVersion();
-                    Views.ThemedMessage.Info(this, "已是最新版本",
-                        "当前版本 v" + Services.CloudUpdater.CurrentVersion + " 已是最新。");
-                    return;
-                }
-                _pendingUpdate = m;
-                ShowVersion();
-                ApplyUpdateBadge(true);
-                ShowUpdateDialog(m);
-            }
-            catch
-            {
-                ShowVersion();
-                Views.ThemedMessage.Info(this, "检查更新失败", "暂时无法检查 GitHub 发布，请稍后重试。");
-            }
-            finally
-            {
-                _updateChecking = false;
-            }
-        }
-
-        private void ShowUpdateDialog(Services.CloudUpdater.Manifest m)
-        {
-            bool ok = Views.UpdateWindow.ShowFor(this, m);
-            if (!ok) return;
+            bool started;
+            _updateWindow = new ReleaseNotesWindow(CheckUpdateAsync) { Owner = this };
+            try { started = _updateWindow.ShowDialog() == true; }
+            finally { _updateWindow = null; }
+            if (!started) return;
 
             // 更新器等待主程序退出后替换文件。
             _closingToTray = true;
@@ -1217,8 +1182,17 @@ namespace SoulLink.Views
             {
                 bool visible = IsVisible && WindowState != WindowState.Minimized;
                 Services.AccountStateCenter.SetUiVisible(visible);
+                SyncLobbyVisibility();
             }
             catch { }
+        }
+
+        private void SyncLobbyVisibility()
+        {
+            if (_activePage == "sessions" && IsVisible && WindowState != WindowState.Minimized)
+                LobbyView.OnPageActivated();
+            else
+                LobbyView.OnPageDeactivated();
         }
 
         private void BtnMin_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
@@ -1316,6 +1290,7 @@ namespace SoulLink.Views
         /// <summary>切页：只改 Visibility + 高亮图标，不重建页面。</summary>
         private void SetActivePage(string tag, string? accountId = null)
         {
+            if (tag == "automation") tag = "launch";
             if (!_pages.ContainsKey(tag)) return;
 
             if (tag != "overview" && _activePage == "overview") OverviewView.OnPageDeactivated();
@@ -1353,18 +1328,11 @@ namespace SoulLink.Views
                 try { ConsoleView.OnPageDeactivated(); } catch { }
             }
 
-            // ★ 联机大厅页切走时停止房间列表轮询 + 释放「正在看」活动
-            //   （按需访问：不看联机页就不发请求）。在房间里时心跳仍由
-            //   LobbyConnection.SetInRoom 单独保持。
-            if (tag != "sessions")
-            {
-                try { LobbyView.OnPageDeactivated(); } catch { }
-            }
+            SyncLobbyVisibility();
 
             switch (tag)
             {
                 case "overview": OverviewView.OnPageActivated(); break;
-                case "automation": AutomationView.Activate(); break;
                 case "console":
                     // ★ Activate() 里有初始化逻辑（建列表、挂会话监控、Broker 重置），
                     //   不能因为要恢复看门狗就跳过它。
@@ -1376,9 +1344,7 @@ namespace SoulLink.Views
                 case "remote": RemoteView.ReloadAsync(); break;
                 case "update": UpdateView.Reload(); break;
                 case "routeupdate": RouteUpdateView.Reload(); break;
-                case "sessions":
-                    LobbyView.OnPageActivated();
-                    break;
+                case "sessions": break;
                 case "procs": ProcsView.Activate(); break;
                 case "cli": CliView.Activate(); break;
                 case "settings": SettingsView.Activate(); break;
@@ -1391,7 +1357,7 @@ namespace SoulLink.Views
         {
             string section = _activePage switch
             {
-                "launch" or "automation" => "overview",
+                "launch" => "overview",
                 "routeupdate" => "update",
                 _ => _activePage
             };
@@ -1406,10 +1372,25 @@ namespace SoulLink.Views
         internal void CreateOverviewAction(Account account) => LaunchView.CreateOverviewAction(account);
         internal void CreateOverviewFlow(Account account) => LaunchView.CreateOverviewFlow(account);
         internal void EditOverviewFlow(AutomationFlow flow, Account account) => LaunchView.EditOverviewFlow(flow, account);
-        internal void NavigateToOverviewProfile(string profileId)
+        internal void EditOverviewProfile(AutomationProfile profile, Action onChanged)
         {
-            SetActivePage("automation");
-            AutomationView.SelectProfile(profileId);
+            if (_legacyProfileEditor != null)
+            {
+                _legacyProfileEditor.Activate();
+                return;
+            }
+
+            var config = App.Config;
+            if (!config.AutomationProfiles.Contains(profile)) return;
+            var editor = new LegacyAutomationProfileWindow(config, profile) { Owner = this };
+            _legacyProfileEditor = editor;
+            editor.ProfileChanged += onChanged;
+            editor.Closed += (_, _) =>
+            {
+                editor.ProfileChanged -= onChanged;
+                _legacyProfileEditor = null;
+            };
+            editor.Show();
         }
 
         internal void NavigateToAccountData(string accountId) => SetActivePage("datacenter", accountId);

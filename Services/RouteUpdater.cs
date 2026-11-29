@@ -31,6 +31,7 @@ namespace SoulLink.Services
         /// 云端下载同一时刻只允许一个（手动更新与定时更新可能同时触发）。
         /// </summary>
         private static readonly SemaphoreSlim DownloadGate = new SemaphoreSlim(1, 1);
+        private static readonly SemaphoreSlim UpdateGate = new SemaphoreSlim(1, 1);
 
         /// <summary>
         /// 云端包缓存目录（<see cref="AppIdentity.DataDir"/>\route-cache）。
@@ -537,12 +538,29 @@ namespace SoulLink.Services
             IProgress<Progress>? progress = null,
             CancellationToken ct = default)
         {
+            // Manual and scheduled updates must not change a route library during a rebuild.
+            await UpdateGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                return await RunBatchAsync(settings, log, progress, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                UpdateGate.Release();
+            }
+        }
+
+        private static async Task<BatchResult> RunBatchAsync(
+            RouteUpdateSettings settings, Action<string> log, IProgress<Progress>? progress, CancellationToken ct)
+        {
             var batch = new BatchResult();
             if (settings == null)
             {
                 batch.Message = "没有更新设置";
                 return batch;
             }
+
+            bool rebuildCollectCd = settings.RebuildCollectCdRoutes;
 
             // ── ① 确定路线包 ──
             string archive = (settings.LocalArchive ?? "").Trim().Trim('"');
@@ -620,7 +638,9 @@ namespace SoulLink.Services
                 log("");
                 log("──── 目标：" + target + " ────");
 
-                var r = await UpdateAsync(archive, target, log, progress, ct).ConfigureAwait(false);
+                var r = rebuildCollectCd
+                    ? await UpdateAndRebuildCollectCdAsync(archive, target, log, progress, ct).ConfigureAwait(false)
+                    : await UpdateAsync(archive, target, log, progress, ct).ConfigureAwait(false);
                 batch.Targets.Add(new KeyValuePair<string, Result>(target, r));
                 if (r.Ok) okCount++;
             }
@@ -646,6 +666,49 @@ namespace SoulLink.Services
             log("");
             log("═══ " + batch.Message + " ═══");
             return batch;
+        }
+
+        private static async Task<Result> UpdateAndRebuildCollectCdAsync(
+            string archive, string target, Action<string> log, IProgress<Progress>? progress, CancellationToken ct)
+        {
+            CollectCdRouteSync sync;
+            try
+            {
+                sync = CollectCdRouteSync.Resolve(target);
+            }
+            catch (Exception ex)
+            {
+                string message = "采集 CD 管理预检查失败，未更新该目标：" + ex.Message;
+                log("✕ " + message);
+                return new Result { Message = message };
+            }
+
+            Result result = await UpdateAsync(archive, target, log, progress, ct).ConfigureAwait(false);
+            if (!result.Ok) return result;
+
+            const string rebuilding = "正在重建采集 CD 管理路径组…";
+            progress?.Report(new Progress { Text = rebuilding, Percent = -1 });
+            log("│ " + rebuilding);
+            try
+            {
+                await sync.RunAsync(ct).ConfigureAwait(false);
+                result.Message += "，采集 CD 管理路径组已重建";
+                log("│ ✓ 采集 CD 管理路径组已重建");
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                result.Ok = false;
+                result.Message = "路线文件已更新，采集 CD 管理重建已取消。";
+                log("⏹ " + result.Message);
+            }
+            catch (Exception ex)
+            {
+                result.Ok = false;
+                result.Message = "路线文件已更新，但采集 CD 管理重建失败：" + ex.Message;
+                log("✕ " + result.Message);
+            }
+
+            return result;
         }
 
         // ══════════ 云端下载 ══════════
@@ -736,6 +799,8 @@ namespace SoulLink.Services
                 using var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Head, targetUrl);
                 using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
 
+                if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
+                    return (false, "路线清单指向的 ZIP 不存在。", "", 0);
                 if (!resp.IsSuccessStatusCode)
                     return (false, "无法连接更新源", "", 0);
 
@@ -746,6 +811,10 @@ namespace SoulLink.Services
                           + (stamp.HasValue ? stamp.Value.UtcTicks.ToString() : "0");
 
                 return (true, "连接正常", fp, len ?? 0);
+            }
+            catch (System.Net.Http.HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                return (false, "更新源暂未提供路线包。", "", 0);
             }
             catch (Exception ex)
             {
@@ -895,8 +964,9 @@ namespace SoulLink.Services
                                              .ConfigureAwait(false))
                 {
                     if (!resp.IsSuccessStatusCode)
-                        throw new InvalidOperationException(
-                            "下载失败：HTTP " + (int)resp.StatusCode + " " + resp.ReasonPhrase);
+                        throw new System.Net.Http.HttpRequestException(
+                            "下载失败：HTTP " + (int)resp.StatusCode + " " + resp.ReasonPhrase,
+                            inner: null, statusCode: resp.StatusCode);
 
                     long? total = resp.Content.Headers.ContentLength;
 

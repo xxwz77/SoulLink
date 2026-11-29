@@ -1304,10 +1304,26 @@ namespace SoulLink.Views
         /// 为**指定账号**执行它的发车动作。
         /// BGI 路径严格按该账号查（不会错用别人的）。
         /// </summary>
-        private async Task RunDepartForUserAsync(string user, LobbyApi.DepartConfig d)
+        private async Task RunDepartForUserAsync(string displayName, LobbyApi.DepartConfig d)
         {
+            string user = displayName;
             try
             {
+                // 房间里的显示名可以是账号备注。通过唯一匹配拿到本机的 Windows 用户名。
+                var accountMatches = App.Config.Accounts.Where(a =>
+                        string.Equals(a.UserName, displayName, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(a.DisplayName, displayName, StringComparison.OrdinalIgnoreCase))
+                    .Select(a => a.UserName).Where(n => !string.IsNullOrWhiteSpace(n))
+                    .Distinct(StringComparer.OrdinalIgnoreCase).Take(2).ToArray();
+                if (accountMatches.Length > 1)
+                {
+                    LogBus.Warn("发车动作失败：显示名「" + displayName + "」对应多个本机账号");
+                    return;
+                }
+                if (accountMatches.Length == 1) user = accountMatches[0];
+
+                var queueMode = App.Config.Settings.GetDepartBgiQueueMode(user);
+                bool resumeAfterPreempt = App.Config.Settings.GetDepartBgiResumeAfterPreempt(user);
                 switch (d.Mode)
                 {
                     case "action":
@@ -1318,9 +1334,10 @@ namespace SoulLink.Views
                             LogBus.Warn("发车动作失败：" + user + " 的快捷动作不存在");
                             return;
                         }
-                        var r = await ActionService.ExecuteAsync(act, App.Config);
+                        var r = await ActionService.ExecuteAsync(act, App.Config, queueMode, resumeAfterPreempt: resumeAfterPreempt);
+                        string succeeded = queueMode == BgiQueueMode.Off ? "已执行" : "已提交";
                         LogBus.Write(r.Ok ? LogLevel.Ok : LogLevel.Error,
-                            "发车动作「" + user + " · " + act.Name + "」" + (r.Ok ? "已执行" : "失败"),
+                            "发车动作「" + user + " · " + act.Name + "」" + (r.Ok ? succeeded : "失败"),
                             r.Message);
                         break;
                     }
@@ -1349,6 +1366,25 @@ namespace SoulLink.Views
                         {
                             LogBus.Warn("发车动作失败：" + user + " 没有会话（未上线）");
                             return;
+                        }
+
+                        if (queueMode != BgiQueueMode.Off)
+                        {
+                            string? dragon = d.Mode == "dragon" ? d.DragonName?.Trim() : null;
+                            string[] groups = [];
+                            if (d.Mode == "dragon" ? string.IsNullOrWhiteSpace(dragon)
+                                : !BgiTaskArguments.TryParseGroups(d.Groups ?? "", out groups))
+                            {
+                                LogBus.Warn("发车动作失败：" + user + " 没有有效的一条龙方案或配置组");
+                                return;
+                            }
+
+                            var result = await ActionService.SubmitBgiTasksAsync(s.Id, exe, dragon, groups, queueMode,
+                                resumeAfterPreempt: resumeAfterPreempt);
+                            LogBus.Write(result.Ok ? LogLevel.Ok : LogLevel.Error,
+                                "发车动作 BGI「" + user + "」" + (result.Ok ? "已提交" : "提交失败"),
+                                result.Message);
+                            break;
                         }
 
                         // ★ 停 BGI 是**必须**的：一条龙 / 配置组都要求 BGI 空闲，

@@ -474,9 +474,9 @@ namespace SoulLink.Services
             {
                 var candidates = new[]
                 {
+                    Path.Combine(dir, "tools", "7za.exe"),
                     Path.Combine(dir, "7za.exe"),
                     Path.Combine(dir, "7z", "7za.exe"),
-                    Path.Combine(dir, "tools", "7za.exe"),
                 };
                 foreach (var p in candidates)
                     if (File.Exists(p)) return p;

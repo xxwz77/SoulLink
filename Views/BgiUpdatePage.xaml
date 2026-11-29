@@ -136,11 +136,34 @@
                                     Margin="6,0,0,0" Click="SelectNone_Click" ToolTip="全不选">
                                 <TextBlock Text="清空" FontSize="11" />
                             </Button>
-                            <Button Style="{StaticResource GhostButton}" Padding="10,5"
-                                    Margin="6,0,0,0" Click="AddUser_Click" ToolTip="添加账号">
+                            <Button x:Name="BtnAddUser" Style="{StaticResource GhostButton}" Padding="10,5"
+                                    Margin="6,0,0,0" Click="AddUser_Click" ToolTip="选择要添加的账号">
                                 <TextBlock Text="+ 添加" FontSize="11" />
                             </Button>
                         </StackPanel>
+                        <Popup x:Name="AddAccountPopup" PlacementTarget="{Binding ElementName=BtnAddUser}"
+                               Placement="Bottom" VerticalOffset="4" StaysOpen="False" AllowsTransparency="True">
+                            <Border MinWidth="245" Padding="10" CornerRadius="9" BorderThickness="1"
+                                    Background="{DynamicResource PopupBackground}" BorderBrush="{DynamicResource StrokeMid}">
+                                <StackPanel KeyboardNavigation.TabNavigation="Cycle">
+                                    <TextBlock x:Name="AddAccountStatus" Style="{StaticResource Caption}"
+                                               Margin="3,2,3,5" TextWrapping="Wrap" MaxWidth="280" />
+                                    <ScrollViewer MaxHeight="280" VerticalScrollBarVisibility="Auto">
+                                        <StackPanel x:Name="AddAccountChoices" />
+                                    </ScrollViewer>
+                                    <Grid Margin="0,8,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <Button Style="{StaticResource GhostButton}" Content="手动输入"
+                                                Padding="10,5" HorizontalAlignment="Left" Click="AddManualUser_Click" />
+                                        <Button x:Name="BtnAddSelectedAccounts" Grid.Column="1" Style="{StaticResource PrimaryButton}"
+                                                Content="添加所选" Padding="12,5" Click="AddSelectedUsers_Click" IsEnabled="False" />
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+                        </Popup>
                     </Grid>
                 </StackPanel>
 

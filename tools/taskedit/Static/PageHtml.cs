@@ -10,41 +10,43 @@ namespace SoulLink.TaskEdit
         {
             var sb = new StringBuilder(4096);
             sb.Append("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
-            sb.Append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+            sb.Append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">");
             sb.Append("<title>SoulLink · 任务编辑</title>");
             sb.Append(Services.WebFavicon.Link);
-            sb.Append("<link rel=\"stylesheet\" href=\"").Append(StylesheetHref).Append("\">");
+            foreach (string css in Stylesheets)
+                sb.Append("<link rel=\"stylesheet\" href=\"/taskedit/static/").Append(css).Append(AssetVersion).Append("\">");
             sb.Append("</head><body>");
 
             /* ── 顶栏 ── */
             sb.Append("<div class=\"top\">");
-            sb.Append("<span class=\"brand\">SoulLink</span>");
-            sb.Append("<span class=\"pill\">任务编辑</span>");
-            sb.Append("<span class=\"pill\" id=\"accountLabel\"></span><select id=\"accountSelect\" aria-label=\"选择账号\" hidden></select>");
-            sb.Append("<div class=\"tabs\">");
+            sb.Append("<div class=\"editor-brand\"><span class=\"brand-mark\" aria-hidden=\"true\">∞</span><span class=\"brand\">SoulLink</span></div>");
+            sb.Append("<nav class=\"tabs\" aria-label=\"任务编辑页面\">");
             sb.Append("<button class=\"tab on\" data-tab=\"dragon\" disabled>一条龙</button><button class=\"tab\" data-tab=\"group\" disabled>配置组</button>");
             sb.Append("<button class=\"tab\" data-tab=\"pick\" disabled>拾取名单</button>");
-            sb.Append("</div>");
-            sb.Append("<span class=\"spacer\"></span>");
-            sb.Append("<span class=\"ver\" id=\"verBar\">…</span>");
-            sb.Append("<button class=\"btn\" id=\"themeBtn\" aria-label=\"切换亮暗主题\">主题</button><button class=\"btn\" id=\"reloadBtn\">重新加载</button>");
-            sb.Append("<button class=\"btn\" id=\"saveBtn\" disabled>保存</button>");
+            sb.Append("</nav>");
+            sb.Append("<div class=\"top-tools\"><button type=\"button\" class=\"btn account-choice\" id=\"accountLabel\" aria-haspopup=\"true\"></button><select id=\"accountSelect\" aria-label=\"选择账号\" hidden></select>");
+            sb.Append("<button type=\"button\" class=\"btn icon-btn\" id=\"themeBtn\" aria-label=\"切换亮暗主题\">☀</button>");
+            sb.Append("<button type=\"button\" class=\"btn icon-btn\" id=\"reloadBtn\" aria-label=\"重新加载\" title=\"重新加载\">↻</button></div>");
             sb.Append("</div>");
 
             /* ── 主体 ── */
             sb.Append("<div class=\"main\">");
-            sb.Append("<details id=\"objectPicker\" hidden><summary></summary><div class=\"object-grid\"></div></details>");
             sb.Append("<div class=\"canvas\" id=\"canvas\">");
             sb.Append("<div class=\"canvas-empty\">加载中…</div>");
             sb.Append("</div>");
             sb.Append("</div>");
+
+            sb.Append("<footer class=\"editor-footer\"><span class=\"ver\" id=\"verBar\"></span><div class=\"editor-footer-actions\">");
+            sb.Append("<button type=\"button\" class=\"btn\" id=\"saveBtn\" disabled>保存</button>");
+            sb.Append("<button type=\"button\" class=\"btn pri\" id=\"dRun\" hidden>保存并执行</button></div></footer>");
 
             /* ── 能力集告警条（默认隐藏，由 app.js 按渠道填充）── */
             sb.Append("<div id=\"capBanner\" style=\"display:none;position:fixed;bottom:14px;right:14px;");
             sb.Append("max-width:420px;z-index:8000\"></div>");
 
             /* ── 右键菜单 / 弹窗 / toast ── */
-            sb.Append("<div class=\"menu\" id=\"ctxMenu\"></div>");
+            sb.Append("<div class=\"menu-backdrop\" id=\"menuBackdrop\" hidden></div>");
+            sb.Append("<div class=\"menu\" id=\"ctxMenu\" role=\"menu\" aria-label=\"操作菜单\"></div>");
             sb.Append("<div class=\"mask\" id=\"modalMask\"><div class=\"modal\" id=\"modalBox\">");
             sb.Append("<div class=\"mh\" id=\"modalTitle\"></div>");
             sb.Append("<div class=\"mb\" id=\"modalBody\"></div>");
@@ -55,7 +57,7 @@ namespace SoulLink.TaskEdit
 
             /* ── 脚本（顺序敏感：core 最先，app 最后）── */
             foreach (string js in Scripts)
-                sb.Append("<script src=\"/taskedit/static/").Append(js).Append("\"></script>");
+                sb.Append("<script src=\"/taskedit/static/").Append(js).Append(AssetVersion).Append("\"></script>");
 
             sb.Append("</body></html>");
             return sb.ToString();

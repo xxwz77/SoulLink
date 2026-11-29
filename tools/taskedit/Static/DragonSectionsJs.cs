@@ -23,7 +23,7 @@ namespace SoulLink.TaskEdit
 
     /* ── 合成树脂 ── */
     html += TE.dragon.card(d, '合成树脂', 'resin', [
-      { k: 'CraftingBenchCountry', l: '合成台国家', t: 'text' },
+      { k: 'CraftingBenchCountry', l: '合成台国家', t: 'enum', opts: ['枫丹', '稻妻', '璃月', '蒙德'] },
       { k: 'SpecifyResinUse', l: '指定树脂用途', t: 'bool' },
       { k: 'MinResinToKeep', l: '最少保留树脂', t: 'num', min: 0 }
     ]);
@@ -189,7 +189,7 @@ namespace SoulLink.TaskEdit
         var key = cb.getAttribute('data-plist');
         if (!Object.prototype.hasOwnProperty.call(pl, key)) return;
         pl[key] = cb.checked;
-        TE.dirty.mark('dragon:' + TE.dragon.name);
+        TE.dragon.markDirty();
       };
     });
 
@@ -203,7 +203,7 @@ namespace SoulLink.TaskEdit
         var v = inp.value === '' ? null : TE.num(inp.value, 0);
         if (typeof v === 'number' && v < 0) { v = 0; inp.value = '0'; }
         obj[path[1]] = v;
-        TE.dirty.mark('dragon:' + TE.dragon.name);
+        TE.dragon.markDirty();
       });
     });
 
@@ -216,7 +216,7 @@ namespace SoulLink.TaskEdit
         if (cb.checked && at < 0) cur.push(val);
         if (!cb.checked && at >= 0) cur.splice(at, 1);
         TE.dragon.write(d, 'SecretTreasureObjects', cur);
-        TE.dirty.mark('dragon:' + TE.dragon.name);
+        TE.dragon.markDirty();
       };
     });
 
@@ -230,7 +230,7 @@ namespace SoulLink.TaskEdit
           ta.classList.remove('bad');
           var tip = ta.parentNode.querySelector('.err-tip');
           if (tip) tip.remove();
-          TE.dirty.mark('dragon:' + TE.dragon.name);
+          TE.dragon.markDirty();
         } catch (e) {
           ta.classList.add('bad');
           var t2 = ta.parentNode.querySelector('.err-tip');
@@ -259,7 +259,7 @@ namespace SoulLink.TaskEdit
   readonlyCard: function (d) {
     var RO = [
       ['AutoBossCompletedRunCount', '首领已完成次数', '运行时累计'],
-      ['NextTaskId', '下次执行任务', '由右键「从此执行」菜单驱动'],
+      ['NextTaskId', '下次执行任务', '可在任务菜单选择「下次从此执行」'],
       ['IndexId', '排序索引', '系统维护'],
       ['Version', 'schema 版本', '迁移用'],
       ['EverySelectedValueListConverter', '序列化转换器', 'BGI 内部']
@@ -272,8 +272,9 @@ namespace SoulLink.TaskEdit
       '</summary><div class="body" style="font-size:13px;color:var(--fg2)">';
     for (var i = 0; i < RO.length; i++) {
       var v = TE.dragon.read(d, RO[i][0]);
-      html += '<div class="field"><label>' + TE.esc(RO[i][0]) + '</label><div class="ctl">' +
-        '<span class="mono">' + TE.esc(v === null || v === undefined ? '—' : String(v)) + '</span>' +
+      html += '<div class="field"><label title="' + TE.attr(RO[i][0]) + '">' + TE.esc(RO[i][1]) + '</label><div class="ctl">' +
+        '<span class="mono"' + (RO[i][0] === 'NextTaskId' ? ' id="dragonNextTaskId"' : '') + '>' +
+        TE.esc(v === null || v === undefined || v === '' ? '—' : String(v)) + '</span>' +
         '<div class="desc">' + TE.esc(RO[i][2]) + '</div></div></div>';
     }
     html += '<div class="desc" style="margin-top:10px">UI 折叠状态（不渲染，写回保留）：' +
@@ -303,9 +304,10 @@ namespace SoulLink.TaskEdit
       } else if (f.t === 'enum') {
         html += '<select id="' + id + '" data-dk="' + TE.attr(f.k) + '" data-dt="text"' +
           (has ? '' : ' disabled') + '>';
-        for (var o = 0; o < f.opts.length; o++) {
-          html += '<option value="' + TE.attr(f.opts[o]) + '"' +
-            (String(raw) === f.opts[o] ? ' selected' : '') + '>' + TE.esc(f.opts[o]) + '</option>';
+        var options = has && !f.opts.includes(String(raw)) ? [String(raw)].concat(f.opts) : f.opts;
+        for (var o = 0; o < options.length; o++) {
+          html += '<option value="' + TE.attr(options[o]) + '"' +
+            (String(raw) === options[o] ? ' selected' : '') + '>' + TE.esc(options[o]) + '</option>';
         }
         html += '</select>';
       } else {

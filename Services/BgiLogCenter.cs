@@ -99,6 +99,7 @@ namespace SoulLink.Services
             public DateTime BgiProcessStart;
             public bool ProcessObserved;
             public long GroupRevision;
+            public DateTime DisplaySourceChangedAt;
             public bool ResumedFile;
             /// <summary>上次判活的时间（避免每秒都查）。</summary>
             public DateTime LastAliveCheck = DateTime.MinValue;
@@ -111,6 +112,7 @@ namespace SoulLink.Services
             /// </summary>
             public string CurrentGroup = "";
             public DateTime CurrentGroupAt = DateTime.MinValue;
+            public bool CurrentGroupFromDb;
             /// <summary>最近一次结束/停止的配置组（仅供参考，不代表在运行）。</summary>
             public string LastGroup = "";
             /// <summary>最近一次判定为"停止"的时刻。</summary>
@@ -150,6 +152,7 @@ namespace SoulLink.Services
                 GroupRevision++;
                 CurrentGroup = "";
                 CurrentGroupAt = DateTime.MinValue;
+                CurrentGroupFromDb = false;
                 StoppedAt = DateTime.MinValue;
                 OneDragon = "";
                 ClearSessionStatus();
@@ -306,6 +309,55 @@ namespace SoulLink.Services
             if (string.IsNullOrWhiteSpace(accountId)) return null;
             lock (Sync) return Entries.TryGetValue(accountId, out var e) ? Cached(e) : null;
         }
+
+        internal static (string Name, DateTime StartedAt)? CurrentGroupForDisplay(AccountState? state)
+        {
+            if (state is not { BgiRunning: true, Bound: true }) return null;
+            var runtime = BgiRuntimeStatus.ForDisplay(state);
+            if (runtime is { Running: false }) return null;
+            var fromLog = LogGroupForDisplay(state);
+            if (runtime?.CurrentGroup is { } group && !IsBogusGroupName(group))
+                return (group, fromLog is { } log && string.Equals(group, log.Name, StringComparison.OrdinalIgnoreCase)
+                    ? log.StartedAt : DateTime.MinValue);
+            if (runtime is { ExecutionIdentityAvailable: true, ExecutionKind.Length: > 0 }
+                && !string.Equals(runtime.ExecutionKind, "Group", StringComparison.OrdinalIgnoreCase)) return null;
+            return fromLog;
+        }
+
+        private static (string Name, DateTime StartedAt)? LogGroupForDisplay(AccountState state)
+        {
+            var open = RunRecordCollector.OpenGroupForDisplay(state.UserName);
+            lock (Sync)
+            {
+                if (!Entries.TryGetValue(state.AccountId, out var entry) || entry.BgiPid <= 0
+                    || !string.Equals(entry.UserName, state.UserName, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(entry.BgiExe, state.BgiPath, StringComparison.OrdinalIgnoreCase)) return null;
+
+                (string Name, DateTime StartedAt)? live = entry.CurrentGroup.Length > 0 && !IsBogusGroupName(entry.CurrentGroup)
+                    && (!entry.CurrentGroupFromDb || entry.CurrentGroupAt >= entry.DisplaySourceChangedAt)
+                    ? (entry.CurrentGroup, entry.CurrentGroupAt) : null;
+                if (open is not { } run || string.IsNullOrWhiteSpace(run.Name) || IsBogusGroupName(run.Name)
+                    || entry.BgiProcessStart == DateTime.MinValue || run.StartedAt < GroupLogStart(entry.BgiProcessStart)
+                    || run.StartedAt < entry.DisplaySourceChangedAt) return live;
+
+                var runSecond = GroupLogStart(run.StartedAt);
+                if (runSecond <= GroupLogStart(entry.StoppedAt)) return live;
+
+                // SQLite stores the log's basename. A run opened since startup also has its full path.
+                string file = entry.LogFile.Length > 0 ? entry.LogFile : entry.StatusSourceFile;
+                if (file.Length == 0 || (!string.Equals(run.SourceFile, file, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(run.SourceFile, Path.GetFileName(file), StringComparison.OrdinalIgnoreCase))) return live;
+
+                // A newer live start can arrive before the collector has opened its row.
+                if (live is { } current && runSecond <= GroupLogStart(current.StartedAt)) return live;
+                return (run.Name, run.StartedAt);
+            }
+        }
+
+        internal static bool IsBogusGroupName(string? name)
+            => name != null && (name.Contains("Exception", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("was canceled", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("was cancelled", StringComparison.OrdinalIgnoreCase));
 
         internal static BgiSessionProgress? SessionProgressFor(string accountId)
         {
@@ -1087,6 +1139,7 @@ namespace SoulLink.Services
             {
                 if (!string.Equals(e.UserName, user, StringComparison.OrdinalIgnoreCase))
                 {
+                    if (e.UserName.Length > 0) e.DisplaySourceChangedAt = DateTime.Now;
                     e.ClearCurrentGroup();
                     e.Version++;
                 }
@@ -1108,6 +1161,7 @@ namespace SoulLink.Services
                     e.Error = "";
                     if (had)
                     {
+                        e.DisplaySourceChangedAt = DateTime.Now;
                         e.ClearCurrentGroup();
                         e.Tail.Clear();
                         e.TailChars = 0;
@@ -1133,6 +1187,7 @@ namespace SoulLink.Services
             {
                 if (rebound)
                 {
+                    if (e.BgiExe.Length > 0) e.DisplaySourceChangedAt = DateTime.Now;
                     e.BgiPid = 0;
                     e.BgiProcessStart = DateTime.MinValue;
                     e.Backfill = new BackfillState();
@@ -1171,6 +1226,7 @@ namespace SoulLink.Services
                         if (confirmedMissing && string.Equals(expected, e.LogFile, StringComparison.OrdinalIgnoreCase))
                         {
                             IngestCursorStore.Reset(e.AccountId, e.LogFile);
+                            e.DisplaySourceChangedAt = DateTime.Now;
                             e.ClearCurrentGroup();
                         }
                         else
@@ -1421,6 +1477,7 @@ namespace SoulLink.Services
                     if (e.CurrentGroup.Length > 0) e.LastGroup = e.CurrentGroup;
                     e.CurrentGroup = "";
                     e.CurrentGroupAt = DateTime.MinValue;
+                    e.CurrentGroupFromDb = false;
                     e.StoppedAt = at;
                     e.OneDragon = "";
                 }
@@ -1457,6 +1514,7 @@ namespace SoulLink.Services
                             e.GroupRevision++;
                             e.CurrentGroup = g;
                             e.CurrentGroupAt = at;
+                            e.CurrentGroupFromDb = false;
                             e.StoppedAt = DateTime.MinValue;
                         }
                         // 拾取按配置组归类。
@@ -1634,6 +1692,7 @@ namespace SoulLink.Services
                         {
                             cur.CurrentGroup = latest.GroupName;
                             cur.CurrentGroupAt = startedAt;
+                            cur.CurrentGroupFromDb = true;
                             cur.StoppedAt = DateTime.MinValue;
                             PublishSessionProgress(cur);
                         }

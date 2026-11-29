@@ -63,6 +63,12 @@ namespace SoulLink
 
         protected override async void OnStartup(StartupEventArgs e)
         {
+            if (e.Args is ["--bgi-queue", var queuePipe, var queueParent] && int.TryParse(queueParent, out int parentPid))
+            {
+                Shutdown(await BgiQueueDispatcher.RunInSessionAsync(queuePipe, parentPid));
+                return;
+            }
+
             // ★ 名字叫 SoulLink.Agent.exe 的副本是"手动代理"，双击即用：
             //   没有显式参数时自动进入 --agent，用户不需要记参数。
             //   （Broker 安装时会把 SoulLink.exe 复制一份改名为 SoulLink.Agent.exe 并改写清单为 asInvoker）
@@ -166,6 +172,8 @@ namespace SoulLink
             }
 
             base.OnStartup(e);
+            if (!CloudUpdater.IsDevelopmentBuild)
+                _ = Task.Run(() => InstallLayout.TryOrganize(AppIdentity.ExeDir));
 
             // ★ 用户要求：关闭应用就必须立刻停止所有自动化。
             //   原来没有 OnExit，调度器的后台 Task 会继续跑完一个流程

@@ -1,19 +1,22 @@
 using System;
 using SoulLink.Controls;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Security;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using Microsoft.Win32;
 using SoulLink.Models;
 using SoulLink.Services;
 
 namespace SoulLink.Views
 {
     /// <summary>
-    /// 远程管理页：本机 Windows 账户 + RDP Wrapper（TermWrap）。
+    /// 账号与会话页：本机 Windows 账户 + RDP Wrapper（TermWrap）。
     ///
     /// 对应原来 bat 脚本的功能：
     ///   1 新增远程桌面用户 → 这里（新建用户，可自动入组、自动生成连接配置）
@@ -68,7 +71,7 @@ namespace SoulLink.Views
                 var line = DateTime.Now.ToString("HH:mm:ss") + "  " + msg;
                 LogText.Text += (LogText.Text.Length == 0 ? "" : Environment.NewLine) + line;
                 LogScroll.ScrollToEnd();
-                if (isError) LogBus.Error("远程管理", msg);
+                if (isError) LogBus.Error("账号与会话", msg);
             }
             catch { }
         }
@@ -83,7 +86,7 @@ namespace SoulLink.Views
             _busy = true;
             try
             {
-                SubTitle.Text = "管理本机账户与远程桌面包装器 · 当前系统：" + Environment.MachineName;
+                SubTitle.Text = "当前系统：" + DescribeWindowsVersion();
 
                 if (!LocalUserService.IsElevated())
                     Log("警告：当前不是管理员权限，多数操作会失败", true);
@@ -101,6 +104,41 @@ namespace SoulLink.Views
                 Log("加载失败：" + ex.Message, true);
             }
             finally { _busy = false; }
+        }
+
+        private static string DescribeWindowsVersion()
+        {
+            int build = Environment.OSVersion.Version.Build;
+            string buildNumber = build.ToString();
+            try
+            {
+                using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+                if (key == null) return $"Windows · 内部版本 {buildNumber}";
+
+                string? productName = (key.GetValue("ProductName") as string)?.Trim();
+                string? release = (key.GetValue("DisplayVersion") as string)?.Trim();
+                bool isClient = string.Equals(key.GetValue("InstallationType") as string, "Client", StringComparison.OrdinalIgnoreCase);
+
+                // Windows 11 still reports some client editions as Windows 10 in ProductName.
+                if (isClient && build >= 22000)
+                {
+                    if (string.IsNullOrEmpty(productName)) productName = "Windows 11";
+                    else if (productName.StartsWith("Windows 10", StringComparison.OrdinalIgnoreCase))
+                        productName = "Windows 11" + productName["Windows 10".Length..];
+                }
+                if (string.IsNullOrWhiteSpace(release) && build < 19042)
+                    release = (key.GetValue("ReleaseId") as string)?.Trim();
+                if (key.GetValue("UBR") is int revision && revision >= 0)
+                    buildNumber += "." + revision;
+
+                string name = string.IsNullOrEmpty(productName) ? "Windows" : productName;
+                string releaseLabel = string.IsNullOrEmpty(release) ? "" : " " + release;
+                return $"{name}{releaseLabel} · 内部版本 {buildNumber}";
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
+            {
+                return $"Windows · 内部版本 {buildNumber}";
+            }
         }
 
         private async void BtnRefresh_Click(object sender, RoutedEventArgs e)

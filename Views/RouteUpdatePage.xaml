@@ -163,6 +163,11 @@
                               Style="{StaticResource GlassCheckBox}"
                               IsChecked="True" FontSize="11.5" />
 
+                    <CheckBox x:Name="CollectCdSyncCheck" Margin="0,8,0,0"
+                              Content="CD 采集 4.0 及以上：更新后重建路径组"
+                              Style="{StaticResource GlassCheckBox}" FontSize="11.5"
+                              Checked="CollectCdSync_Changed" Unchecked="CollectCdSync_Changed" />
+
                     <!-- ── 包内文件夹预览 ── -->
                     <Grid Margin="0,18,0,0">
                         <Grid.ColumnDefinitions>

@@ -24,7 +24,7 @@
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <SatelliteResourceLanguages>zh-CN;en-US</SatelliteResourceLanguages>
     <NoWarn>$(NoWarn);CA1416;CS8618;CS1591;CS0649;CS8632</NoWarn>
-    <Version>1.0.0</Version>
+    <Version>1.0.5</Version>
     <FileVersion>$(Version).0</FileVersion>
     <AssemblyVersion>$(Version).0</AssemblyVersion>
     <AssemblyTitle>SoulLink 任务编辑服务</AssemblyTitle>
@@ -42,6 +42,13 @@
     <Compile Include="ReverseProxy.cs" />
     
     <Compile Include="TaskEditServer.cs" />
+    <Compile Include="TaskEditWebHls.cs" />
+    <Compile Include="TaskEditWebPlayerControls.cs" />
+    <Compile Include="HlsStreamSession.cs" />
+    <Compile Include="HlsTransportStream.cs" />
+    <Compile Include="WebAgentConnection.cs" />
+    <EmbeddedResource Include="Static/vendor/hls.light.min.js" LogicalName="WebHls.Player" />
+    <EmbeddedResource Include="Static/vendor/hls.js.LICENSE.txt" LogicalName="WebHls.License" />
     <Compile Include="TaskEditLogin.cs" />
     <Compile Include="TaskEditProbe.cs" />
     <Compile Include="BgiPickList.cs" />
@@ -52,8 +59,13 @@
     <!-- 任务编辑页前端（CSS/JS 以 C# 原始字符串编译进程序集，单文件发布下最稳） -->
     <Compile Include="TaskEditStatic.cs" />
     <Compile Include="Static/ShellCss.cs" />
+    <Compile Include="Static/EditorCss.cs" />
+    <Compile Include="Static/DragonCss.cs" />
+    <Compile Include="Static/GroupCss.cs" />
+    <Compile Include="Static/PickCss.cs" />
     <Compile Include="Static/PageHtml.cs" />
     <Compile Include="Static/CoreJs.cs" />
+    <Compile Include="Static/TaskDragJs.cs" />
     <Compile Include="Static/TreeJs.cs" />
     <Compile Include="Static/GroupJs.cs" />
     <Compile Include="Static/GroupTableJs.cs" />
@@ -67,6 +79,7 @@
     <Compile Include="Static/DragonOpsJs.cs" />
     <Compile Include="Static/JsSettingsJs.cs" />
     <Compile Include="Static/PickJs.cs" />
+    <Compile Include="Static/PickViewJs.cs" />
     <Compile Include="Static/AppJs.cs" />
     <Compile Include="BgiIdentity.cs" />
     <Compile Include="BgiJson.cs" />
@@ -80,6 +93,7 @@
     <Compile Include="../../Services/AppIdentity.cs" Link="Shared/AppIdentity.cs" />
     <Compile Include="../../Services/WebFirewall.cs" Link="Shared/WebFirewall.cs" />
     <Compile Include="../../Services/WebFavicon.cs" Link="Shared/WebFavicon.cs" />
+    <Compile Include="../../Services/InputActions.cs" Link="Shared/InputActions.cs" />
   </ItemGroup>
 
   <Target Name="WriteTaskEditVersionToOutput" AfterTargets="AfterBuild">

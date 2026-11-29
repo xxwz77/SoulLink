@@ -14,7 +14,7 @@ public partial class OverviewPage
         string ToggleText, bool CanEdit, AutomationFlow? Flow, AutomationProfile? Profile = null)
     {
         public string AccessibleName => $"{Name}，{Owner}，{Status.Text}，{Executions}";
-        public string EditHint => CanEdit ? "打开流程编辑器" : "";
+        public string EditHint => !CanEdit ? "" : Profile == null ? "打开流程编辑器" : "编辑一条龙";
         public string EditTooltip => CanEdit ? $"编辑 {Name}" : AccessibleName;
         public bool CanToggle => CanEdit && Flow != null;
         public bool CanClearToday => CanEdit && Status.CanClearToday;
@@ -65,7 +65,7 @@ public partial class OverviewPage
     }
 
     private void ManageFlows_Click(object sender, RoutedEventArgs e)
-        => Host?.NavigateTo(App.Config.Automations.Count == 0 && App.Config.AutomationProfiles.Count > 0 ? "automation" : "launch");
+        => Host?.NavigateTo("launch");
 
     private void NewFlow_Click(object sender, RoutedEventArgs e)
     {
@@ -110,7 +110,7 @@ public partial class OverviewPage
         if (sender is not Button { Tag: FlowRow row } || Host is not { } host) return;
         var config = App.Config;
         if (row.Profile is { } profile && config.AutomationProfiles.Contains(profile))
-            host.NavigateToOverviewProfile(profile.Id);
+            host.EditOverviewProfile(profile, () => RefreshFlows(App.Config));
         else if (row.Flow is { } flow && GetFlowOwner(flow, config) is { } owner)
         {
             host.EditOverviewFlow(flow, owner);

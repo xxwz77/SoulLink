@@ -34,6 +34,23 @@ if (!System.Text.Json.Nodes.JsonNode.DeepEquals(patch,patched["config"]?["autoPi
     throw new Exception("Native group template lists did not round-trip independently");
 Console.WriteLine("PASS native group template white and black lists persisted independently");
 Console.WriteLine("PASS JS instances and nested solo settings persisted to temporary BGI directory");
+var dragon = type.Assembly.GetType("SoulLink.TaskEdit.DragonFiles", true);
+var mutateDragon = dragon.GetMethod("Mutate", flags);
+File.WriteAllText(Path.Combine(dir, "BetterGI.exe"), "");
+var newDragon = System.Text.Json.Nodes.JsonNode.Parse("""{"name":"Draft","configuration":{"Name":"Draft","MinResinToKeep":42,"TaskOrder":["first"],"TaskDefinitions":{"first":"Fixture"},"TaskEnabledList":{"first":true}}}""");
+var dragonPath = Path.Combine(dir, "User", "OneDragon", "Draft.json");
+try
+{
+    mutateDragon.Invoke(null, new object[]{dir,"Fixture","unused","onedragons",newDragon,new Func<string,string,string>((_,_)=>"running")});
+    throw new Exception("Running BGI allowed creating a OneDragon file");
+}
+catch (TargetInvocationException ex) when (ex.InnerException.GetType().Name == "Refusal") { }
+if (File.Exists(dragonPath)) throw new Exception("Running BGI wrote a OneDragon file");
+mutateDragon.Invoke(null, new object[]{dir,"Fixture","unused","onedragons",newDragon,new Func<string,string,string>((_,_)=>"stopped")});
+var savedDragon = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(dragonPath));
+if (!System.Text.Json.Nodes.JsonNode.DeepEquals(newDragon["configuration"],savedDragon))
+    throw new Exception("OneDragon draft changed during atomic creation");
+Console.WriteLine("PASS native draft creation writes edited fields only when BGI is stopped");
 var html = (string)type.GetMethod("Page", flags).Invoke(null, null);
 foreach (var field in type.GetFields(flags)) {
     if (field.IsLiteral && field.FieldType == typeof(string)) {
@@ -53,10 +70,12 @@ File.WriteAllText(Path.Combine(args[1], "page.html"), html.Replace("/taskedit/st
     foreach ($view in @(
         @{ Name='desktop'; Size='1600,1000' },
         @{ Name='mobile'; Size='390,844' },
+        @{ Name='mobile-config'; Size='390,844' },
         @{ Name='desktop-group'; Size='1600,1000' },
         @{ Name='mobile-group'; Size='390,844' },
         @{ Name='operations'; Size='1600,1000' },
         @{ Name='picker'; Size='1600,1000' },
+        @{ Name='wide-picker'; Size='2240,1080' },
         @{ Name='mobile-picker'; Size='390,844' },
         @{ Name='chooser'; Size='900,700' }
     )) {

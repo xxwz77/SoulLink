@@ -225,6 +225,7 @@ namespace SoulLink.Services
             public string RunId = "";
             public int ScriptCount;
             public string SrcFileStart = "";
+            public string LiveSourcePath = "";
             public long LastEventMs;
             public long Exp, Mora;
             public int Picks;
@@ -287,6 +288,18 @@ namespace SoulLink.Services
 
         private static readonly Lock StateLock = new();
         private static Dictionary<string, OpenRun> OpenRuns => CurrentState.OpenRuns;
+
+        internal static (string Name, DateTime StartedAt, string SourceFile)? OpenGroupForDisplay(string user)
+        {
+            lock (StateLock)
+            {
+                if (!LiveState.OpenRuns.TryGetValue(user, out var run) || run.StartAtMs <= 0 || run.StartAtMs > NowMs())
+                    return null;
+
+                return (run.Group, DateTimeOffset.FromUnixTimeMilliseconds(run.StartAtMs).LocalDateTime,
+                    run.LiveSourcePath.Length > 0 ? run.LiveSourcePath : run.SrcFileStart);
+            }
+        }
 
         /// <summary>t6：每账号最近一个 chunk 的首行时间戳（惰性开窗 start=次日日志首行时刻用）。</summary>
         private static Dictionary<string, long> FirstLineTs => CurrentState.FirstLineTs;
@@ -1311,6 +1324,7 @@ namespace SoulLink.Services
                 StartAtMs = startMs,
                 RunId = runId,
                 SrcFileStart = p.NewFile.Length > 0 ? p.NewFile : BaseName(srcFile),
+                LiveSourcePath = srcFile,
                 LastEventMs = startMs,
                 LazyStart = false,
                 DaySplitSeg = true,
@@ -1411,6 +1425,7 @@ namespace SoulLink.Services
                 RunId = runId,
                 ScriptCount = n,
                 SrcFileStart = BaseName(srcFile),
+                LiveSourcePath = srcFile,
                 LastEventMs = startMs,
             };
             OpenRuns[user] = run;

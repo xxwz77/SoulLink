@@ -173,13 +173,19 @@ namespace SoulLink.TaskEdit
                 }
 
                 if (rest.Equals("/pickable/js", StringComparison.OrdinalIgnoreCase) && method == "GET")
-                    return Json(ctx, BgiStore.ListPickableJs(ctx2.Root));
+                    return Json(ctx, q["details"] == "1" ? BgiStore.ListPickableJsDetails(ctx2.Root) : BgiStore.ListPickableJs(ctx2.Root));
 
                 if (rest.Equals("/pickable/pathing", StringComparison.OrdinalIgnoreCase) && method == "GET")
                     return Json(ctx, BgiStore.ListPickablePathing(ctx2.Root));
 
+                if (rest.Equals("/pickable/keymouse", StringComparison.OrdinalIgnoreCase) && method == "GET")
+                    return Json(ctx, BgiStore.ListPickableKeyMouse(ctx2.Root));
+
                 if (rest.Equals("/pickable/solotasks", StringComparison.OrdinalIgnoreCase) && method == "GET")
-                    return Json(ctx, BgiStore.ListPickableSoloTasks(ctx2.Root));
+                    return Json(ctx, BgiStore.ListPickableSoloTasks(ctx2.Root, ctx2.Identity.Channel == "teabag"));
+
+                if (rest.Equals("/groupdir", StringComparison.OrdinalIgnoreCase) && method == "GET")
+                    return Json(ctx, new { path = BgiStore.GetGroupDirectory(ctx2.Root, q["type"] ?? "", q["folder"] ?? "") });
 
                 if (rest.Equals("/version", StringComparison.OrdinalIgnoreCase) && method == "GET")
                     return Json(ctx, new

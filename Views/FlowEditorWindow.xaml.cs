@@ -607,7 +607,8 @@ namespace SoulLink.Views
             // 参数
             if (def != null)
             {
-                foreach (var p in def.Params.Where(p => ShouldShowScheduleParameter(node, p.Key)))
+                foreach (var p in def.Params.Where(p => p.Key != FlowNodeCatalog.BgiQueueResumeKey
+                    && ShouldShowScheduleParameter(node, p.Key)))
                     AddParamEditor(node, p);
             }
 
@@ -674,7 +675,7 @@ namespace SoulLink.Views
                 Foreground = UiBrush.Get("TextPrimary"),
                 TextWrapping = TextWrapping.Wrap
             };
-            if (p.Kind != FlowParamKind.Bool) block.Children.Add(label);
+            if (p.Kind is not (FlowParamKind.Bool or FlowParamKind.BgiQueueMode)) block.Children.Add(label);
 
             switch (p.Kind)
             {
@@ -695,6 +696,73 @@ namespace SoulLink.Views
                     cb.Unchecked += (_, __) => { node.Set(p.Key, "false"); MarkDirty(); };
                     block.Children.Add(cb);
                     _propUi.Add(cb);
+                    break;
+                }
+
+                case FlowParamKind.BgiQueueMode:
+                {
+                    string savedMode = node.Get(p.Key, p.Default);
+                    var toggle = new CheckBox
+                    {
+                        Content = label,
+                        IsChecked = savedMode != FlowNodeCatalog.BgiQueueOff,
+                        Style = (Style)FindResource("GlassCheckBox"),
+                        Margin = new Thickness(0, 3, 0, 0)
+                    };
+                    var picker = new ComboBox { MinHeight = 32, Margin = new Thickness(0, 6, 0, 0) };
+                    picker.Items.Add(new ComboBoxItem { Content = "排队", Tag = FlowNodeCatalog.BgiQueueNormal });
+                    picker.Items.Add(new ComboBoxItem { Content = "插队", Tag = FlowNodeCatalog.BgiQueuePreempt });
+                    picker.SelectedIndex = savedMode switch
+                    {
+                        FlowNodeCatalog.BgiQueueOff or FlowNodeCatalog.BgiQueueNormal => 0,
+                        FlowNodeCatalog.BgiQueuePreempt => 1,
+                        _ => -1
+                    };
+                    picker.Visibility = toggle.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+                    System.Windows.Automation.AutomationProperties.SetName(picker, "茶包版队列模式");
+                    var resumeField = FlowNodeCatalog.BgiQueueResumeOption;
+                    var resume = new CheckBox
+                    {
+                        Content = new TextBlock
+                        {
+                            Text = resumeField.Label, FontSize = 11.5, TextWrapping = TextWrapping.Wrap,
+                            Foreground = UiBrush.Get("TextPrimary")
+                        },
+                        IsChecked = node.GetBool(resumeField.Key, resumeField.Default == "true"),
+                        Style = (Style)FindResource("GlassCheckBox"),
+                        ToolTip = resumeField.Hint,
+                        Margin = new Thickness(0, 7, 0, 0),
+                        Visibility = savedMode == FlowNodeCatalog.BgiQueuePreempt ? Visibility.Visible : Visibility.Collapsed
+                    };
+                    System.Windows.Automation.AutomationProperties.SetName(resume, resumeField.Label);
+                    resume.Checked += (_, __) => { node.Set(resumeField.Key, "true"); MarkDirty(); };
+                    resume.Unchecked += (_, __) => { node.Set(resumeField.Key, "false"); MarkDirty(); };
+                    void SaveMode()
+                    {
+                        bool enabled = toggle.IsChecked == true;
+                        string? mode = (picker.SelectedItem as ComboBoxItem)?.Tag as string;
+                        picker.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
+                        resume.Visibility = enabled && mode == FlowNodeCatalog.BgiQueuePreempt
+                            ? Visibility.Visible : Visibility.Collapsed;
+                        if (!enabled) node.Set(p.Key, FlowNodeCatalog.BgiQueueOff);
+                        else if (mode != null) node.Set(p.Key, mode);
+                        MarkDirty();
+                        Canvas.Redraw();
+                    }
+                    toggle.Checked += (_, __) =>
+                    {
+                        if (picker.SelectedIndex < 0) picker.SelectedIndex = 0;
+                        else SaveMode();
+                    };
+                    toggle.Unchecked += (_, __) => SaveMode();
+                    picker.SelectionChanged += (_, __) => SaveMode();
+                    RegisterField(p.Key, picker);
+                    block.Children.Add(toggle);
+                    block.Children.Add(picker);
+                    block.Children.Add(resume);
+                    _propUi.Add(toggle);
+                    _propUi.Add(picker);
+                    _propUi.Add(resume);
                     break;
                 }
 
@@ -1374,7 +1442,12 @@ namespace SoulLink.Views
                     string cur = node.Get(p.Key);
                     foreach (ComboBoxItem it in combo.Items)
                         if ((it.Tag as string) == cur) { it.IsSelected = true; break; }
-                    if (combo.SelectedIndex < 0) combo.SelectedIndex = 0;
+                    if (combo.SelectedIndex < 0)
+                    {
+                        var saved = new ComboBoxItem { Content = cur, Tag = cur };
+                        combo.Items.Add(saved);
+                        saved.IsSelected = true;
+                    }
 
                     combo.SelectionChanged += (_, __) =>
                     {
@@ -1385,6 +1458,7 @@ namespace SoulLink.Views
                             Canvas.Redraw();
                         }
                     };
+                    RegisterField(p.Key, combo);
                     block.Children.Add(combo);
                     _propUi.Add(combo);
                     break;

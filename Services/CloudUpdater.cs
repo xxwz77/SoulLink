@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -53,6 +54,9 @@ namespace SoulLink.Services
         }
 
         public static string CurrentVersion => typeof(CloudUpdater).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
+        internal static bool IsDevelopmentBuild => Environment.GetEnvironmentVariable("SOULLINK_DEV_BUILD") == "1"
+            || File.Exists(Path.Combine(AppContext.BaseDirectory, ".soullink-dev"));
+        internal static bool IsNewer(Manifest manifest) => Version.Parse(manifest.Version) > Version.Parse(CurrentVersion);
 
         public static async Task<Manifest?> CheckAsync(CancellationToken ct = default)
         {
@@ -64,23 +68,28 @@ namespace SoulLink.Services
         }
 
         internal static async Task<Manifest?> FetchUpdateAsync(CancellationToken ct = default)
+            => GetUpdate(await FetchReleaseAsync(ct).ConfigureAwait(false), Version.Parse(CurrentVersion));
+
+        internal static async Task<Manifest?> FetchLatestReleaseAsync(CancellationToken ct = default)
+            => GetUpdate(await FetchReleaseAsync(ct).ConfigureAwait(false), null);
+
+        private static async Task<Release?> FetchReleaseAsync(CancellationToken ct)
         {
             using var response = await Http.GetAsync($"https://api.github.com/repos/{Repository}/releases/latest",
                 HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (response.StatusCode == HttpStatusCode.NotFound) return null;
             response.EnsureSuccessStatusCode();
             using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            var release = await JsonSerializer.DeserializeAsync<Release>(stream, cancellationToken: ct).ConfigureAwait(false);
-            return GetUpdate(release, Version.Parse(CurrentVersion));
+            return await JsonSerializer.DeserializeAsync<Release>(stream, cancellationToken: ct).ConfigureAwait(false);
         }
 
         internal static Manifest? ParseRelease(string json, Version local)
             => GetUpdate(JsonSerializer.Deserialize<Release>(json), local);
 
-        private static Manifest? GetUpdate(Release? release, Version local)
+        private static Manifest? GetUpdate(Release? release, Version? local)
         {
             if (release is null || release.Draft || release.Prerelease || release.Tag is not { } tag
-                || !tag.StartsWith('v') || !TryVersion(tag[1..], out var remote) || remote <= local)
+                || !tag.StartsWith('v') || !TryVersion(tag[1..], out var remote) || local != null && remote <= local)
                 return null;
 
             var core = FindAsset(release, "update-", remote);
@@ -122,6 +131,48 @@ namespace SoulLink.Services
         internal static bool NeedsComponent(string directory, string exeName, Version offered)
             => EngineComponentVersions.NeedsUpdate(Path.Combine(directory, exeName), exeName, offered);
 
+        internal static string CoreDownloadUrl(Manifest manifest) => DownloadUrl(manifest, manifest.Core);
+
+        private static string DownloadUrl(Manifest manifest, Asset asset)
+            => $"https://github.com/{Repository}/releases/download/v{manifest.Version}/{asset.Name}";
+
+        internal static string? StartInstaller(string package)
+        {
+            if (IsDevelopmentBuild) return "DEV 版由开发构建更新。";
+            string? self = Environment.ProcessPath;
+            if (string.IsNullOrEmpty(self)) return "无法定位当前程序，请手动下载更新。";
+            string directory = Path.GetDirectoryName(self) ?? "";
+            string updater = Path.Combine(directory, "SoulLink.Updater.exe");
+            if (!File.Exists(updater)) return "更新组件缺失，请重新安装完整版本。";
+
+            try
+            {
+                using var process = Process.Start(new ProcessStartInfo(updater)
+                {
+                    UseShellExecute = true,
+                    WorkingDirectory = directory,
+                    Arguments = $"--pid {Environment.ProcessId} --root \"{directory}\" --exe \"{Path.GetFileName(self)}\" --package \"{package}\""
+                });
+                if (process != null) return null;
+            }
+            catch { }
+            return "无法启动更新程序，请稍后重试。";
+        }
+
+        internal static void RemoveDownloadedPackage(string? package)
+        {
+            if (package == null) return;
+            try
+            {
+                File.Delete(package);
+                var directory = Path.GetDirectoryName(package);
+                if (directory != null && !Directory.EnumerateFileSystemEntries(directory).Any())
+                    Directory.Delete(directory);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
         public static async Task<string> DownloadAsync(Manifest manifest, IProgress<double>? progress, CancellationToken ct = default)
         {
             var assets = new List<Asset> { manifest.Core };
@@ -162,7 +213,7 @@ namespace SoulLink.Services
 
         private static async Task DownloadAssetAsync(Manifest manifest, Asset asset, string directory, Action<long> received, CancellationToken ct)
         {
-            string url = $"https://github.com/{Repository}/releases/download/v{manifest.Version}/{asset.Name}";
+            string url = DownloadUrl(manifest, asset);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromMinutes(10));
             using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);

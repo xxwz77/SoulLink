@@ -2317,7 +2317,7 @@ namespace SoulLink.Views
 
             menu.Items.Add(new Separator());
 
-            // ★ 文案区分：这里只删连接配置，不删 Windows 账户（那是远程管理页的事）。
+            // ★ Windows 账户在「账号与会话」页管理，此处处理连接配置。
             //   两处都叫「删除用户」是「删了又回来」的错觉来源。
             var miDel = new MenuItem { Header = "移除此配置" };
             miDel.Click += (_, __) => RemoveUser(row);
@@ -2566,7 +2566,7 @@ namespace SoulLink.Views
         /// <summary>删除一个用户配置（右键菜单与按钮共用）。</summary>
         private void RemoveUser(UserRow row)
         {
-            if (!Dialogs.Confirm("确定移除此配置「" + row.Account.Caption + "」吗？\n\n只删除这里的连接配置，**不会删除 Windows 账户**，也不影响该用户的实际会话。\n删除 Windows 账户请到「远程管理」页。", "移除此配置", true)) return;
+            if (!Dialogs.Confirm("确定移除此配置「" + row.Account.Caption + "」吗？\n\n只删除这里的连接配置，**不会删除 Windows 账户**，也不影响该用户的实际会话。\n删除 Windows 账户请到「账号与会话」页。", "移除此配置", true)) return;
 
             try { row.Console?.Dispose(); } catch { }
             _openedIds.Remove(row.Account.Id);

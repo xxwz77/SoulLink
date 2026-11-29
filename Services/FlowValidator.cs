@@ -44,6 +44,15 @@ namespace SoulLink.Services
                 if (def == null) { Error(n,"未知模块："+n.Type); continue; }
                 foreach (var p in def.Params)
                     if (p.Required && p.Default.Length == 0 && string.IsNullOrWhiteSpace(n.Get(p.Key))) Field(n,p.Key,"「"+n.Title+"」的「"+p.Label+"」没有填写");
+                if (n.Type is FlowNodeType.ActStartOneDragon or FlowNodeType.ActStartGroups)
+                {
+                    string mode = n.Get(FlowNodeCatalog.BgiQueueModeKey, FlowNodeCatalog.BgiQueueOff);
+                    if (mode is not (FlowNodeCatalog.BgiQueueOff or FlowNodeCatalog.BgiQueueNormal or FlowNodeCatalog.BgiQueuePreempt))
+                        Field(n, FlowNodeCatalog.BgiQueueModeKey, "「" + n.Title + "」的队列模式无效，请重新选择");
+                    else if (mode != FlowNodeCatalog.BgiQueueOff && n.Type == FlowNodeType.ActStartOneDragon &&
+                             string.IsNullOrWhiteSpace(n.Get("name").Trim().Trim('"')))
+                        Field(n, "name", "启用茶包版队列通道时，请选择具体的一条龙");
+                }
                 // ★ 只校验"账号存在"，**不**按 AccountScope 排除主用户。
                 //   原来这处会让引用主用户的流程直接校验失败 → 整个流程拒绝运行。
                 //   用户原话：「不能停啊，它是主控」—— 主控自己的自动化必须能跑。

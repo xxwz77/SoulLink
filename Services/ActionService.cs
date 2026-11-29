@@ -168,7 +168,12 @@ namespace SoulLink.Services
         }
 
         /// <summary>执行一条快捷动作。</summary>
-        public static async Task<ExecResult> ExecuteAsync(ActionItem action, AppConfig cfg, CancellationToken ct = default)
+        public static Task<ExecResult> ExecuteAsync(ActionItem action, AppConfig cfg, CancellationToken ct = default)
+            => ExecuteAsync(action, cfg, action.BgiQueueMode, ct, action.ResumeAfterPreempt);
+
+        internal static async Task<ExecResult> ExecuteAsync(
+            ActionItem action, AppConfig cfg, BgiQueueMode queueMode, CancellationToken ct = default,
+            bool resumeAfterPreempt = false)
         {
             var account = cfg.Accounts.FirstOrDefault(a => a.Id == action.AccountId);
             // ★ 不按 AccountScope 拦截快捷动作。
@@ -186,6 +191,15 @@ namespace SoulLink.Services
             var sessions = SessionService.FilterUsers(await SessionService.QueryAsync().ConfigureAwait(false));
             var target = Resolve(account, sessions, cfg, out string error);
             if (target == null) return ExecResult.Fail(error);
+
+            if (queueMode != BgiQueueMode.Off)
+            {
+                if (!TryGetBgiQueueTask(action, out var oneDragon, out var groups))
+                    return ExecResult.Fail("茶包队列通道需要打开 BetterGI 并指定一条龙名称或配置组。");
+                return await SubmitBgiTasksAsync(target.Session.Id, action.ExePath, oneDragon, groups, queueMode, ct,
+                    resumeAfterPreempt)
+                    .ConfigureAwait(false);
+            }
 
             if (!await EnsureToolAsync(cfg, ct).ConfigureAwait(false))
                 return ExecResult.Fail("需要管理员权限：请右键 SoulLink.exe →「以管理员身份运行」。");
@@ -229,6 +243,29 @@ namespace SoulLink.Services
                 default:
                     return await LaunchAsync(target, action.ExePath, action.Arguments, ct).ConfigureAwait(false);
             }
+        }
+
+        internal static bool TryGetBgiQueueTask(ActionItem action, out string? oneDragon, out string[] groups)
+        {
+            oneDragon = null;
+            groups = [];
+            return action.Kind == ActionKind.Launch
+                && string.Equals(Path.GetFileName(action.ExePath?.Trim().Trim('"')),
+                    "BetterGI.exe", StringComparison.OrdinalIgnoreCase)
+                && BgiTaskArguments.TryParseNamedTask(action.Arguments, out oneDragon, out groups);
+        }
+
+        internal static async Task<ExecResult> SubmitBgiTasksAsync(int sessionId, string exePath,
+            string? oneDragon, string[] groups, BgiQueueMode mode, CancellationToken ct = default,
+            bool resumeAfterPreempt = false)
+        {
+            resumeAfterPreempt = mode == BgiQueueMode.Preempt && resumeAfterPreempt;
+            var (ok, message) = oneDragon == null
+                ? await BgiQueueDispatcher.SubmitGroupsAsync(sessionId, exePath, groups, mode, ct, resumeAfterPreempt)
+                    .ConfigureAwait(false)
+                : await BgiQueueDispatcher.SubmitAsync(sessionId, exePath, null, oneDragon, mode, ct, resumeAfterPreempt)
+                    .ConfigureAwait(false);
+            return ok ? ExecResult.Success(message) : ExecResult.Fail(message);
         }
 
         // ── 辅助 ──────────────────────────────────────────────────────────────

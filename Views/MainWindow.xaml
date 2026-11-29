@@ -141,11 +141,6 @@
                                                        Text="有新版本" />
                                         </StackPanel>
                                     </Button>
-                                    <Button x:Name="ReleaseNotesButton" Margin="6,0,0,0" Padding="4,1"
-                                            Style="{StaticResource DesktopLink}" Click="ReleaseNotes_Click"
-                                            WindowChrome.IsHitTestVisibleInChrome="True" VerticalAlignment="Center"
-                                            Foreground="{DynamicResource DesktopAccent}" FontSize="10.5"
-                                            Content="更新说明" ToolTip="查看本版及历史更新" />
                                 </StackPanel>
                             </StackPanel>
                         </StackPanel>
@@ -223,20 +218,7 @@
                                                    VerticalAlignment="Center" FontSize="15" />
                                     </Grid>
                                 </Button>
-                                <Button x:Name="NavConsole" Tag="console" ToolTip="账号与会话" Style="{StaticResource DesktopNavButton}"
-                                        Click="RailIcon_Click">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="46" />
-                                            <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Text="&#xE77B;" FontFamily="Segoe MDL2 Assets" FontSize="19"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                        <TextBlock x:Name="NavTextConsole" Grid.Column="1" Text="账号与会话"
-                                                   VerticalAlignment="Center" FontSize="15" />
-                                    </Grid>
-                                </Button>
-                                <Button x:Name="NavRemote" Tag="remote" ToolTip="远程控制" Style="{StaticResource DesktopNavButton}"
+                                <Button x:Name="NavConsole" Tag="console" ToolTip="远程控制" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
@@ -245,7 +227,20 @@
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Text="&#xE7F4;" FontFamily="Segoe MDL2 Assets" FontSize="19"
                                                    HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                        <TextBlock x:Name="NavTextRemote" Grid.Column="1" Text="远程控制"
+                                        <TextBlock x:Name="NavTextConsole" Grid.Column="1" Text="远程控制"
+                                                   VerticalAlignment="Center" FontSize="15" />
+                                    </Grid>
+                                </Button>
+                                <Button x:Name="NavRemote" Tag="remote" ToolTip="账号与会话" Style="{StaticResource DesktopNavButton}"
+                                        Click="RailIcon_Click">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="&#xE77B;" FontFamily="Segoe MDL2 Assets" FontSize="19"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="NavTextRemote" Grid.Column="1" Text="账号与会话"
                                                    VerticalAlignment="Center" FontSize="15" />
                                     </Grid>
                                 </Button>
@@ -344,9 +339,6 @@
                         <Grid Grid.Column="1" x:Name="PageHost" Margin="20,0,20,15">
                             <Grid x:Name="PageOverview">
                                 <vm:OverviewPage x:Name="OverviewView" />
-                            </Grid>
-                            <Grid x:Name="PageAutomation" Visibility="Collapsed">
-                                <vm:AutomationPage x:Name="AutomationView" />
                             </Grid>
                             <Grid x:Name="PageLaunch" Visibility="Collapsed">
                                 <vm:LaunchPage x:Name="LaunchView" />

@@ -23,6 +23,7 @@ namespace SoulLink.TaskEdit
         internal static string OneDragonDir(string root) => Path.Combine(root, "User", "OneDragon");
         internal static string JsScriptDir(string root) => Path.Combine(root, "User", "JsScript");
         internal static string AutoPathingDir(string root) => Path.Combine(root, "User", "AutoPathing");
+        private static string KeyMouseScriptDir(string root) => Path.Combine(root, "User", "KeyMouseScript");
 
         // ── 枚举 ──────────────────────────────────────────────────────
 
@@ -82,6 +83,55 @@ namespace SoulLink.TaskEdit
             return result;
         }
 
+        internal static object ListPickableJsDetails(string root) =>
+            ListPickableJs(root).Select(folderName =>
+            {
+                string name = folderName;
+                try
+                {
+                    string file = DragonFiles.CheckPath(Path.Combine(JsScriptDir(root), folderName, "manifest.json"));
+                    var manifest = BgiJson.Read(file) as JsonObject;
+                    var manifestName = (manifest?["name"] ?? manifest?["Name"]) as JsonValue;
+                    if (manifestName != null && manifestName.TryGetValue<string>(out string value)
+                        && !string.IsNullOrWhiteSpace(value))
+                        name = value;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException) { }
+                return new { name, folderName };
+            }).ToArray();
+
+        internal static string[] ListPickableKeyMouse(string root)
+        {
+            string dir = DragonFiles.CheckPath(KeyMouseScriptDir(root));
+            if (!Directory.Exists(dir)) return [];
+            return Directory.EnumerateFiles(dir, "*.*",
+                new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint })
+                .Select(file => Path.GetRelativePath(dir, file))
+                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
+
+        internal static string GetGroupDirectory(string root, string type, string folder)
+        {
+            string baseDir = Path.GetFullPath(type switch
+            {
+                "group" => ScriptGroupDir(root),
+                "javascript" => JsScriptDir(root),
+                "pathing" => AutoPathingDir(root),
+                "keymouse" => KeyMouseScriptDir(root),
+                _ => throw new ArgumentException("任务没有文件目录"),
+            });
+            if (type is "group" or "keymouse") folder = "";
+            if (Path.IsPathRooted(folder) || folder.Split('/', '\\').Any(part => part is "." or ".."))
+                throw new ArgumentException("任务目录无效");
+            string full = DragonFiles.CheckPath(Path.Combine(baseDir, folder));
+            if (!string.Equals(full, baseDir, StringComparison.OrdinalIgnoreCase)
+                && !full.StartsWith(baseDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("任务目录无效");
+            if (!Directory.Exists(full)) throw new FileNotFoundException("任务目录不存在");
+            return full;
+        }
+
         /// <summary>
         /// 地图追踪路线可添加列表。BGI 的「添加地图追踪任务」扫描
         /// User\AutoPathing 下的**顶层 *.json + 一层子目录内的 *.json**（相对路径），
@@ -113,31 +163,27 @@ namespace SoulLink.TaskEdit
         }
 
         /// <summary>
-        /// 独立任务可添加列表：内置 8 项 + 配置里已出现的自定义 SoloTask 名。
-        /// （JS 注册的自定义项来源见设计文档 §13.2，注册表精确机制待实现任务定位；
-        ///   本层退化为「内置 8 项 + 现有配置里见过的 SoloTask 名」合并去重。）
+        /// 独立任务列表由渠道内置项与已有配置中的任务名组成。
         /// </summary>
-        internal static List<string> ListPickableSoloTasks(string root)
+        internal static List<string> ListPickableSoloTasks(string root, bool teabag = false)
         {
-            var result = new List<string>
-            {
-                "AutoGeniusInvokation", "AutoWood", "AutoFight", "AutoDomain",
-                "AutoTrack", "AutoTrackPath", "AutoMusicGame", "AutoPathing",
-            };
-            // 从所有配置组里收集已出现的 SoloTask 名（folderName 或 name）
+            List<string> result = teabag
+                ? ["锄地一条龙（联机）", "好感任务自动完成", "OCR切换武器", "配对界面切换角色",
+                    "更新联机锄地线路", "联机锄地上线", "切换助手房间"]
+                : ["AutoGeniusInvokation", "AutoWood", "AutoFight", "AutoDomain",
+                    "AutoTrack", "AutoTrackPath", "AutoMusicGame", "AutoPathing"];
             foreach (string g in ListGroups(root))
             {
                 try
                 {
                     JsonNode node = ReadGroup(root, g);
-                    if (node["projects"] is JsonArray arr)
+                    if ((node["projects"] ?? node["Projects"]) is JsonArray arr)
                     {
                         foreach (var p in arr.OfType<JsonObject>())
                         {
-                            string type = p["type"]?.GetValue<string>() ?? "";
+                            string type = (p["type"] ?? p["Type"])?.GetValue<string>() ?? "";
                             if (type != "SoloTask") continue;
-                            string soloName = p["folderName"]?.GetValue<string>() ?? "";
-                            if (string.IsNullOrWhiteSpace(soloName)) soloName = p["name"]?.GetValue<string>() ?? "";
+                            string soloName = (p["name"] ?? p["Name"])?.GetValue<string>() ?? "";
                             if (!string.IsNullOrWhiteSpace(soloName) && !result.Contains(soloName, StringComparer.OrdinalIgnoreCase))
                                 result.Add(soloName);
                         }

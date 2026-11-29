@@ -198,6 +198,18 @@ namespace SoulLink.Services
             }
             finally { LaunchGate.Release(); }
         }
+
+        internal static async Task<Result> LaunchBgiQueueHelperAsync(int sessionId, string ownerSid,
+            string args, CancellationToken cancellationToken)
+        {
+            await LaunchGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await LaunchCoreAsync(sessionId, ResolveSelfExe(), args, "", false, null,
+                    cancellationToken, expectedOwnerSid: ownerSid).ConfigureAwait(false);
+            }
+            finally { LaunchGate.Release(); }
+        }
 #endif
 
         private static async Task<Result> LaunchCoreAsync(int sessionId, string exePath, string arguments,

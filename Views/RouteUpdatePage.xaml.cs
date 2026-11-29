@@ -62,6 +62,7 @@ namespace SoulLink.Views
 
                 ZipBox.Text = s.LocalArchive ?? "";
                 BackupCheck.IsChecked = s.BackupBeforeReplace;
+                CollectCdSyncCheck.IsChecked = s.RebuildCollectCdRoutes;
 
                 // 目标列表
                 TargetList.Children.Clear();
@@ -413,12 +414,12 @@ namespace SoulLink.Views
                 }
 
                 var s = Settings;
-                var (ok, _, version, _) = await RouteUpdater.ProbeAsync(s.EffectiveCloudUrl)
+                var (ok, message, version, _) = await RouteUpdater.ProbeAsync(s.EffectiveCloudUrl)
                                                           .ConfigureAwait(true);
 
                 if (!ok)
                 {
-                    SetCloudState("无法连接更新源", true);
+                    SetCloudState(message, true);
                     return;
                 }
 
@@ -724,12 +725,18 @@ namespace SoulLink.Views
 
         // ══════════ 保存 ══════════
 
+        private void CollectCdSync_Changed(object sender, RoutedEventArgs e)
+        {
+            if (!_loading && IsLoaded) SaveSettings();
+        }
+
         private void SaveSettings()
         {
             try
             {
                 Settings.LocalArchive = ZipBox.Text?.Trim() ?? "";
                 Settings.BackupBeforeReplace = BackupCheck.IsChecked == true;
+                Settings.RebuildCollectCdRoutes = CollectCdSyncCheck.IsChecked == true;
 
                 ConfigStore.Save(App.Config);
             }
@@ -783,7 +790,9 @@ namespace SoulLink.Views
             if (!ThemedMessage.Confirm(Window.GetWindow(this), "开始更新路线",
                     "路线包：" + (hasLocal ? Path.GetFileName(local) : "云端下载") + "\n\n" +
                     "目标（" + targets.Count + " 个）：\n" + string.Join("\n", targets) + "\n\n" +
-                    "只删除**与包内同名**的第一层文件夹，其它文件夹和文件不会改动。\n\n继续吗？"))
+                    "路线库中只替换与包内同名的第一层文件夹。\n\n" +
+                    (Settings.RebuildCollectCdRoutes ? "更新后会按已保存的映射重建各目标的采集 CD 管理路径组。\n\n" : "") +
+                    "继续吗？"))
                 return;
 
             _cts = new CancellationTokenSource();
@@ -851,6 +860,7 @@ namespace SoulLink.Views
             BtnApply.IsEnabled = !running;
             BtnCancel.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
             ZipBox.IsEnabled = !running;
+            CollectCdSyncCheck.IsEnabled = !running;
             BtnRescan.IsEnabled = !running;
             if (BtnCheckCloud != null) BtnCheckCloud.IsEnabled = !running;
         }

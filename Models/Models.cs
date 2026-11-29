@@ -27,6 +27,10 @@ namespace SoulLink.Models
         /// <summary>启动参数（Launch / Restart 时附加）</summary>
         public string Arguments { get; set; } = "";
         public ActionKind Kind { get; set; } = ActionKind.Launch;
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public BgiQueueMode BgiQueueMode { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool ResumeAfterPreempt { get; set; }
         /// <summary>延时秒数，0 表示立即</summary>
         public int DelaySeconds { get; set; } = 0;
 
@@ -586,6 +590,8 @@ namespace SoulLink.Models
         public string BgiPackageDirectory { get; set; } = "";
         public List<string> BgiPickedPackagePaths { get; set; } = new();
         public bool BgiDeleteDownloadedPackageAfterSuccess { get; set; }
+        public Dictionary<string, bool> BgiUpdateUserVisibility { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<string> BgiUpdateDeselectedUsers { get; set; } = new();
 
         /// <summary>
         /// 发车前是否关闭原神（按账号独立）。
@@ -594,6 +600,38 @@ namespace SoulLink.Models
         /// </summary>
         public Dictionary<string, bool> DepartCloseGenshin { get; set; }
             = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>房间发车时使用的本机 BetterGI 队列模式，按 Windows 账号保存。</summary>
+        public Dictionary<string, BgiQueueMode> DepartBgiQueueModes { get; set; }
+            = new Dictionary<string, BgiQueueMode>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, bool> DepartBgiResumeAfterPreempt { get; set; }
+            = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
+        internal BgiQueueMode GetDepartBgiQueueMode(string userName)
+        {
+            string key = SessionService.BareName(userName).ToUpperInvariant();
+            return DepartBgiQueueModes != null && DepartBgiQueueModes.TryGetValue(key, out var mode)
+                ? mode : BgiQueueMode.Off;
+        }
+
+        internal bool GetDepartBgiResumeAfterPreempt(string userName)
+        {
+            string key = SessionService.BareName(userName).ToUpperInvariant();
+            return GetDepartBgiQueueMode(userName) == BgiQueueMode.Preempt
+                && DepartBgiResumeAfterPreempt != null
+                && DepartBgiResumeAfterPreempt.TryGetValue(key, out bool resume) && resume;
+        }
+
+        internal void SetDepartBgiQueueMode(string userName, BgiQueueMode mode, bool resumeAfterPreempt = false)
+        {
+            string key = SessionService.BareName(userName).ToUpperInvariant();
+            DepartBgiQueueModes ??= new Dictionary<string, BgiQueueMode>(StringComparer.OrdinalIgnoreCase);
+            if (mode == BgiQueueMode.Off) DepartBgiQueueModes.Remove(key);
+            else DepartBgiQueueModes[key] = mode;
+            DepartBgiResumeAfterPreempt ??= new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            if (mode == BgiQueueMode.Preempt && resumeAfterPreempt) DepartBgiResumeAfterPreempt[key] = true;
+            else DepartBgiResumeAfterPreempt.Remove(key);
+        }
 
         // ── 内嵌 RDP 控制台 ────────────────────────────────────────────
         /// <summary>控制台默认分辨率</summary>
@@ -972,6 +1010,9 @@ namespace SoulLink.Models
 
         /// <summary>替换前是否把旧文件夹移入备份目录。</summary>
         public bool BackupBeforeReplace { get; set; } = true;
+
+        /// <summary>更新路线后重建该 BGI 的采集 CD 管理路径组（4.0 及以上）。</summary>
+        public bool RebuildCollectCdRoutes { get; set; }
 
         /// <summary>定时更新计划（复用动作的 ScheduleSpec 与 ScheduleCalculator）。</summary>
         public ScheduleSpec Schedule { get; set; } = new ScheduleSpec();

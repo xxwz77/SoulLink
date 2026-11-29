@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ctl="clr-namespace:SoulLink.Controls"
         Title="SoulLink" Width="560" SizeToContent="Height"
+        MaxHeight="{Binding Height, Source={x:Static SystemParameters.WorkArea}}"
         WindowStartupLocation="CenterOwner"
         WindowStyle="None" AllowsTransparency="False" Background="{DynamicResource DialogSurface}"
         ShowInTaskbar="False" FontFamily="{StaticResource UiFont}">
@@ -11,6 +12,7 @@
 
         <Grid ClipToBounds="True">
             <ctl:AuroraBackdrop Opacity="0.48" />
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel Margin="22,20,22,18">
             <TextBlock Text="发车动作" FontSize="16" FontWeight="SemiBold"
                        Foreground="{DynamicResource TextPrimary}" />
@@ -91,7 +93,7 @@
                     </ScrollViewer>
                 </Border>
 
-                <TextBlock Text="已选（多个用空格分隔，可手动改）" FontSize="10"
+                <TextBlock Text="已选（多个用空格分隔，含空格的名称用双引号包起来）" FontSize="10"
                            Foreground="{DynamicResource TextMuted}" Margin="0,10,0,0" />
                 <TextBox x:Name="GroupsBox" Height="38" Margin="0,5,0,0"
                          Style="{StaticResource GlassTextBox}"
@@ -103,12 +105,31 @@
                            TextWrapping="Wrap" Margin="0,4,0,0" />
             </StackPanel>
 
+            <StackPanel x:Name="BgiQueuePanel" Margin="0,14,0,0" Visibility="Collapsed">
+                <CheckBox x:Name="BgiQueueCheck" Style="{StaticResource GlassCheckBox}"
+                          Content="启用茶包版队列通道"
+                          Checked="BgiQueue_Changed" Unchecked="BgiQueue_Changed" />
+                <ComboBox x:Name="BgiQueueModeCombo" Height="38" Margin="0,6,0,0"
+                          SelectedIndex="0" Visibility="Collapsed"
+                          SelectionChanged="BgiQueueMode_Changed" AutomationProperties.Name="茶包版队列模式">
+                    <ComboBoxItem Content="排队" />
+                    <ComboBoxItem Content="插队" />
+                </ComboBox>
+                <CheckBox x:Name="BgiQueueResumeCheck" Style="{StaticResource GlassCheckBox}"
+                          Margin="0,6,0,0" Visibility="Collapsed"
+                          Content="插队结束后恢复原任务"
+                          ToolTip="BetterGI 已保存可恢复的位置时，原任务才能接着跑。" />
+                <TextBlock x:Name="BgiQueueHint" Style="{StaticResource Caption}"
+                           Margin="2,5,0,0" TextWrapping="Wrap" />
+            </StackPanel>
+
             <!-- 概览：所有账号的配置状态 -->
             <TextBlock Text="全部账号" FontSize="10.5"
                        Foreground="{DynamicResource TextMuted}" Margin="0,16,0,0" />
             <StackPanel x:Name="OverviewPanel" Margin="0,6,0,0" />
 
             <!-- 发车前的准备动作（只影响该账号自己的进程） -->
+            <StackPanel x:Name="LegacyBgiPreparation">
             <TextBlock Text="发车前的准备" FontSize="10.5"
                        Foreground="{DynamicResource TextMuted}" Margin="0,16,0,0" />
 
@@ -126,6 +147,7 @@
             <TextBlock Text="只在需要重新登录时勾选。按会话过滤，不影响其他用户。"
                        FontSize="9.5" Foreground="{DynamicResource TextMuted}"
                        TextWrapping="Wrap" Margin="20,2,0,0" />
+            </StackPanel>
 
             <TextBlock x:Name="ErrorText" Text="" FontSize="10.5"
                        Foreground="{DynamicResource RoseBrush}" TextWrapping="Wrap"
@@ -141,6 +163,7 @@
                 </Button>
             </StackPanel>
         </StackPanel>
+        </ScrollViewer>
         </Grid>
     </Border>
 </Window>

@@ -127,7 +127,7 @@ namespace SoulLink.Views
         // ── t70：轻量原地刷新时间戳（不重建整页）──────────────────────
 
         /// <summary>
-        /// 记录每个账号「日志文件」「数据中心占用」两行的 TextBlock 引用，
+        /// 保存运行状态、日志文件和数据中心占用的 TextBlock 引用，
         /// 由 RefreshLiveStamps 原地改 Text —— **不触发任何布局重建**。
         /// 
         /// ★ 为什么这样做：这两个字段每秒都在变（日志在写），
@@ -136,7 +136,7 @@ namespace SoulLink.Views
         ///   唯一正确的解：**只改这两个 Text 的字符串**，视觉树结构完全不动。
         ///   WPF 对一个 TextBlock 改 Text 只重排那一个元素，开销可忽略。
         /// </summary>
-        private readonly Dictionary<string, (TextBlock LogFile, TextBlock Center)> _liveStamps
+        private readonly Dictionary<string, (TextBlock Bgi, TextBlock LogFile, TextBlock Center)> _liveStamps
             = new(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>原地刷新所有账号的时间戳文本（每次 Tick 调，开销 ~微秒级）。</summary>
@@ -151,6 +151,9 @@ namespace SoulLink.Views
                     if (!_liveStamps.TryGetValue(acc.UserName, out var refs)) continue;
                     var st = GetDisplayState(acc);
                     if (st == null) continue;
+                    BgiRuntimeStatus.RefreshVisible(st);
+                    string bgiText = BgiStatusText(st);
+                    if (refs.Bgi.Text != bgiText) refs.Bgi.Text = bgiText;
 
                     string logText = string.IsNullOrWhiteSpace(st.BgiLogFile) ? "—"
                         : (System.IO.Path.GetFileName(st.BgiLogFile) + "  " + st.BgiLogWrite.ToString("HH:mm:ss"));
@@ -180,14 +183,17 @@ namespace SoulLink.Views
                 foreach (var a in accounts)
                 {
                     sb.Append(a.Id).Append('|').Append(a.UserName).Append('|').Append(a.Caption).Append('|');
-                    var st = AccountStateCenter.Get(a.Id);
+                    var st = GetDisplayState(a);
                     if (st == null) { sb.Append("null;"); continue; }
+                    var currentGroup = BgiLogCenter.CurrentGroupForDisplay(st);
                     sb.Append(st.SessionId).Append(',')
                       .Append(st.SessionState).Append(',')
                       .Append(st.BgiRunning).Append(',')
                       .Append(st.BgiPid).Append(',')
                       .Append(st.Bound).Append(',')
-                      .Append(st.CurrentGroup).Append(',')
+                      .Append(currentGroup?.Name).Append(',')
+                      .Append(currentGroup?.StartedAt.Ticks ?? st.StoppedAt.Ticks).Append(',')
+                      .Append(BgiRuntimeStatus.ForDisplay(st)?.Running).Append(',')
                       .Append(st.OneDragon).Append(',')
                       .Append(st.Groups.Count).Append(',')
                       // ★★ t64 根治：**移除 ErrorCount/WarnCount/FailCount**。
@@ -470,6 +476,14 @@ namespace SoulLink.Views
                 + "|" + string.Join(",", data.OneDragonConfigs) + "|" + string.Join(",", data.ScriptGroups)
                 + "|" + string.Join(",", data.DisplayHotkeys.Select(item => item.Name + "=" + item.Key));
 
+        private static string BgiStatusText(AccountState state)
+        {
+            if (!state.BgiRunning) return "未运行";
+            string text = "运行中  PID " + state.BgiPid;
+            var runtime = BgiRuntimeStatus.ForDisplay(state);
+            return runtime == null ? text : text + "  ·  " + runtime.DisplayText();
+        }
+
         private UIElement BuildCard(AccountState st)
         {
             var card = new Border
@@ -536,9 +550,8 @@ namespace SoulLink.Views
             AddRow(grid, row++, "会话", st.HasSession
                 ? ("#" + st.SessionId + "  " + st.SessionState)
                 : "无会话（未登录）");
-            AddRow(grid, row++, "BGI", st.BgiRunning
-                ? ("运行中  PID " + st.BgiPid)
-                : "未运行");
+            int rowBgi = row;
+            AddRow(grid, row++, "BGI", BgiStatusText(st));
             var shared = _bgiSnapshots.TryGetValue(st.UserName, out var snapshot)
                 ? snapshot : new BgiAccountData { UserName = st.UserName, ExePath = st.BgiPath };
             AddRow(grid, row++, "BGI 路径", shared.ExePath.Length == 0 ? "未设置" : shared.ExePath, mono: true);
@@ -568,13 +581,14 @@ namespace SoulLink.Views
                     ? "未采集"
                     : st.RecentLogAt.ToString("HH:mm:ss") + " 更新"));
 
-            // ★ t70：取回这两行的值 TextBlock 引用，供 RefreshLiveStamps 原地改 Text
+            // 取回各状态行的值 TextBlock，供 RefreshLiveStamps 原地更新。
             try
             {
+                TextBlock? tbBgi = FindCell(grid, rowBgi);
                 TextBlock? tbLog = FindCell(grid, rowLogFile);
                 TextBlock? tbCen = FindCell(grid, rowCenter);
-                if (tbLog != null && tbCen != null)
-                    _liveStamps[st.UserName] = (tbLog, tbCen);
+                if (tbBgi != null && tbLog != null && tbCen != null)
+                    _liveStamps[st.UserName] = (tbBgi, tbLog, tbCen);
             }
             catch { }
 
@@ -1050,13 +1064,13 @@ namespace SoulLink.Views
                 foreach (var r in sqlRuns)
                 {
                     var v = ToGroupRunView(r);
-                    if (IsBogusGroupName(v.Name)) continue;           // 误识别的英文异常消息不进卡片
+                    if (BgiLogCenter.IsBogusGroupName(v.Name)) continue;   // 误识别的英文异常消息不进卡片
                     if (seen.Add((v.Name, SecOf(v.StartedAt)))) merged.Add(v);
                 }
             }
             foreach (var tr in st.Groups)
             {
-                if (IsBogusGroupName(tr.Name)) continue;
+                if (BgiLogCenter.IsBogusGroupName(tr.Name)) continue;
                 if (seen.Add((tr.Name, SecOf(tr.StartedAt))))
                     merged.Add(new GroupRunView
                     {
@@ -1068,24 +1082,18 @@ namespace SoulLink.Views
             var groups = BuildGroupAggregates(runs);
             string groupsKey = st.UserName;
 
-            // 「当前执行组」：优先取 SQLite 的 Running 记录（重启后 Tracker 白纸也能正确显示）；
-            //   SQLite 无 Running 时回退 Tracker 的 CurrentGroup。
-            string currentFromSql = "";
-            if (_sqliteTodayRuns.TryGetValue(st.UserName, out var sr2))
-            {
-                var running = sr2?.FirstOrDefault(r => r.State == "Running");
-                if (running != null) currentFromSql = running.GroupName;
-            }
-            string currentGroup = currentFromSql.Length > 0 ? currentFromSql : st.CurrentGroup;
-            if (IsBogusGroupName(currentGroup)) currentGroup = "";          // 当前组也可能是误识别值
+            var currentGroup = BgiLogCenter.CurrentGroupForDisplay(st);
+            var runtime = BgiRuntimeStatus.ForDisplay(st);
             // ★ t2：标题按「按组名合并后的卡片数」报，括号里补今日运行总次数，
             //   这样「22 个组 / 79 次运行」一眼可见，不再是 79 张看起来一样的卡片。
             string head = "今日配置组（" + groups.Count + " 个 · " + runs.Count + " 次运行）"
                 + (_sqliteTodayRuns.ContainsKey(st.UserName) ? " · SQLite" : "");
-            if (currentGroup.Length > 0)
-                head += " · 当前：" + currentGroup
-                     + (st.CurrentGroupAt == DateTime.MinValue ? "" : "（" + st.CurrentGroupAt.ToString("HH:mm:ss") + "）");
-            else if (st.StoppedAt != DateTime.MinValue)
+            if (currentGroup is { } group)
+                head += " · 当前：" + group.Name
+                     + (group.StartedAt == DateTime.MinValue ? "" : "（" + group.StartedAt.ToString("HH:mm:ss") + "）");
+            else if (runtime is { Running: false })
+                head += " · 空闲";
+            else if (runtime is null && st.StoppedAt != DateTime.MinValue)
                 head += " · 已停止"
                      + (st.LastGroup.Length > 0 ? "（上一个：" + st.LastGroup + "）" : "")
                      + "（" + st.StoppedAt.ToString("HH:mm:ss") + "）";
@@ -1135,16 +1143,6 @@ namespace SoulLink.Views
         /// ★ 采集层 RunRecordCollector.ValidGroup 已经拦了，这里再拦一次是因为
         ///   run.db 里**历史已有**这些行（采集不回头删库）；用户看到的界面不能有它们。
         /// </summary>
-        private static bool IsBogusGroupName(string? name)
-        {
-            if (string.IsNullOrWhiteSpace(name)) return false;   // 空名交给上层处理（不额外吞掉）
-            string n = name.Trim();
-            if (n.Contains("Exception", StringComparison.OrdinalIgnoreCase)) return true;
-            if (n.Contains("was canceled", StringComparison.OrdinalIgnoreCase)
-                || n.Contains("was cancelled", StringComparison.OrdinalIgnoreCase)) return true;
-            return false;
-        }
-
         /// <summary>
         /// 单张「按组名合并」的配置组卡片：
         ///   组名 + 今日 N 次 · 最后一次 <状态> / 起止时刻 / 时长 / 脚本数 / 拾取

@@ -1,184 +1,238 @@
-using System;
-
 namespace SoulLink.TaskEdit
 {
-    // 配置组编辑器的辅助操作：添加（调 /pickable/*）、移除、批量删除、目录提示。
-    // ★ 从 GroupJs 拆出，让每个前端模块都保持在单文件行数预算内。
     internal static partial class TaskEditStatic
     {
         private const string GroupOpsJs = """
 'use strict';
 (function (TE) {
+  const group = TE.group;
 
-  /* ── 辅助操作（挂在 TE.group 上）────────────────────────── */
-
-  Object.assign(TE.group, {
-
-    /* ★ 添加时的列表必须调 /pickable/*（与 BGI 看到的一致，不自己扫目录） */
+  Object.assign(group, {
     pick: function (apiPath, kind) {
-      var m = TE.modal({
-        title: '选择' + (kind === 'js' ? ' JS 脚本' : kind === 'pathing' ? '地图追踪任务' :
-          kind === 'solotask' ? '独立任务' : '键鼠脚本'),
-        bodyHtml: '<div class="pick" id="pickList"><div class="empty"><span class="busy"></span> 加载中…</div></div>',
+      const names = {js:'JS 脚本', pathing:'地图追踪任务', keymouse:'键鼠脚本', solotask:'独立任务'};
+      let choices = [];
+      const multiple = kind === 'pathing';
+      TE.modal({
+        title: '添加' + names[kind],
+        bodyHtml: '<input class="group-picker-search" type="search" id="groupPickSearch" aria-label="搜索任务" placeholder="搜索任务">' +
+          '<div class="pick" id="groupPickList"><div class="empty">正在读取 BetterGI 任务…</div></div>',
         okText: '添加',
         onOk: function (close) {
-          var sel = TE.el('pickList').querySelector('.row.sel');
-          if (!sel) { TE.toast('请先选择一项', 'warn'); return false; }
+          const selected = TE.$$('input:checked', list).map((input) => choices[+input.value]);
+          if (!selected.length) { TE.toast('请先选择任务', 'warn'); return false; }
           close();
-          TE.group.addProject(kind, sel.getAttribute('data-name'), sel.getAttribute('data-folder'));
+          group.addProjects(kind, selected);
         }
       });
-      TE.api.get(apiPath).then(function (r) {
-        var list = Array.isArray(r) ? r : (r && r.items) || [];
-        var box = TE.el('pickList');
-        if (!box) return;
-        if (!list.length) {
-          box.innerHTML = '<div class="empty">没有可选项。请确认 BGI 根目录正确，且该类型资源已安装。</div>';
+      const list = TE.el('groupPickList');
+      const search = TE.el('groupPickSearch');
+      search.oninput = function () {
+        const query = search.value.trim().toLowerCase();
+        TE.$$('label', list).forEach((label) => { label.hidden = !label.textContent.toLowerCase().includes(query); });
+      };
+      TE.api.get(apiPath).then(function (response) {
+        if (!list.isConnected) return;
+        if (!Array.isArray(response)) throw new Error(response.error || '任务列表不可用');
+        choices = response.map((choice) => group.pickable(choice, kind));
+        if (!choices.length) {
+          list.textContent = '当前 BetterGI 安装没有可添加的任务。';
           return;
         }
-        var html = '';
-        for (var i = 0; i < list.length; i++) {
-          var it = list[i];
-          var nm = it.name || it.Name || it;
-          var fd = it.folderName || it.folder || '';
-          html += '<div class="row" data-name="' + TE.attr(nm) + '" data-folder="' + TE.attr(fd) + '">' +
-            TE.esc(nm) + (fd ? ' <span class="mono" style="margin-left:auto;color:var(--fg3)">' +
-              TE.esc(fd) + '</span>' : '') + '</div>';
-        }
-        box.innerHTML = html;
-        box.onclick = function (e) {
-          var r = e.target.closest('.row');
-          if (!r) return;
-          TE.$$('.row', box).forEach(function (x) { x.classList.remove('sel'); });
-          r.classList.add('sel');
-        };
-      }).catch(function (e) {
-        var box = TE.el('pickList');
-        if (box) box.innerHTML = '<div class="empty">加载失败：' + TE.esc(e.message) + '</div>';
-      });
-      return m;
+        list.innerHTML = choices.map(function (choice, i) {
+          return '<label class="row group-pick-choice"><input name="groupPickItem" type="' + (multiple ? 'checkbox' : 'radio') +
+            '" value="' + i + '"><span>' + TE.esc(choice.name) + '</span>' + (choice.folder && choice.folder !== choice.name ?
+              '<small>' + TE.esc(choice.folder) + '</small>' : '') + '</label>';
+        }).join('');
+        search.oninput();
+      }).catch((error) => { if (list.isConnected) list.textContent = error.message; });
     },
 
-    addProject: function (kind, name, folder) {
-      var d = TE.group.data;
-      var arr = d.projects || d.Projects || (d.projects = []);
-      var item;
-      if (kind === 'js') item = { type: 'Javascript', name: name, folderName: folder || name, status: 'Enabled' };
-      else if (kind === 'pathing') item = { type: 'Pathing', name: name, folderName: folder || '', status: 'Enabled' };
-      else if (kind === 'solotask') item = { type: 'SoloTask', name: name, folderName: name, status: 'Enabled' };
-      else if (kind === 'keymouse') item = { type: 'KeyMouse', name: name, folderName: name, status: 'Enabled' };
-      else item = { type: 'Shell', name: name, status: 'Enabled' };
-      arr.push(item);
-      TE.dirty.mark('group:' + TE.group.name);
-      TE.group.render();
-      TE.toast('已添加：' + name, 'ok');
+    pickable: function (choice, kind) {
+      if (typeof choice === 'object') return { name: choice.name, folder: choice.folderName || '' };
+      if (kind === 'pathing') {
+        const slash = Math.max(choice.lastIndexOf('/'), choice.lastIndexOf('\\'));
+        return { name: choice.slice(slash + 1), folder: slash < 0 ? '' : choice.slice(0, slash) };
+      }
+      return { name: choice, folder: kind === 'js' || kind === 'keymouse' ? choice : '' };
+    },
+
+    addProjects: function (kind, choices) {
+      const type = { js:'Javascript', pathing:'Pathing', solotask:'SoloTask', keymouse:'KeyMouse', shell:'Shell' }[kind];
+      const projects = group.projects();
+      const data = group.data;
+      const pascal = Object.hasOwn(data, 'Projects') && !Object.hasOwn(data, 'projects');
+      const names = pascal
+        ? ['Type','Name','FolderName','Status','Schedule','RunNum']
+        : ['type','name','folderName','status','schedule','runNum'];
+      for (const choice of choices) {
+        const values = [type, choice.name, choice.folder, 'Enabled', 'Daily', 1];
+        projects.push(Object.fromEntries(names.map((key, i) => [key, values[i]])));
+      }
+      group.fvSet(data, 'projects', projects);
+      group.updateIndexes(projects);
+      group.selected = projects.at(-1);
+      group.inspector = kind === 'solotask' ? 'solo' : 'common';
+      group.dirty();
+      group.render();
     },
 
     addShell: function () {
       TE.modal({
-        title: '添加 Shell',
-        bodyHtml: '<div class="field"><label>命令</label><div class="ctl">' +
-          '<textarea id="shCmd" placeholder="例如：echo hello"></textarea>' +
-          '<div class="desc">按 BGI 语义，Shell 项目的 name 即命令本身</div></div></div>',
+        title: '添加Shell',
+        bodyHtml: '<div class="field"><label for="shCmd">命令</label><div class="ctl"><textarea id="shCmd"></textarea></div></div>',
         okText: '添加',
         onOk: function (close) {
-          var v = (TE.el('shCmd').value || '').trim();
-          if (!v) { TE.toast('命令不能为空', 'warn'); return false; }
+          const command = TE.el('shCmd').value.trim();
+          if (!command) { TE.toast('命令不能为空', 'warn'); return false; }
           close();
-          TE.group.addProject('shell', v);
+          group.addProjects('shell', [{ name: command, folder: '' }]);
         }
       });
     },
 
-    remove: function (i) {
-      var arr = (TE.group.data.projects || TE.group.data.Projects || []);
-      var p = arr[i] || {};
-      TE.confirm('移除项目', '确定从配置组中移除「' + (p.name || p.Name || '') + '」吗？（不会删除磁盘上的文件）',
-        function () {
-          arr.splice(i, 1);
-          TE.dirty.mark('group:' + TE.group.name);
-          TE.group.render();
-        }, true);
+    remove: function (project) {
+      TE.confirm('移除任务', '确定从当前配置组移除「' + group.fv(project, 'name') + '」吗？',
+        () => group.removeProjects([project]), true);
     },
 
-    batchDelete: function (startIdx) {
-      var arr = (TE.group.data.projects || TE.group.data.Projects || []);
-      var html = '<div class="banner info">勾选要从本组移除的地图追踪项目（不删除磁盘文件）</div>';
-      html += '<div class="pick" id="bdList">';
-      for (var i = 0; i < arr.length; i++) {
-        var t = TE.group.typeOf(arr[i]);
-        if (t.key !== 'pathing') continue;
-        html += '<label class="row"><input type="checkbox" data-bd="' + i + '"' +
-          (i >= startIdx ? ' checked' : '') + '> ' + TE.esc(arr[i].name || arr[i].Name || '') + '</label>';
-      }
-      html += '</div>';
-      TE.modal({
-        title: '批量删除地图追踪项目', bodyHtml: html, okText: '删除所选',
-        onOk: function (close) {
-          var idxs = TE.$$('[data-bd]').filter(function (c) { return c.checked; })
-            .map(function (c) { return +c.getAttribute('data-bd'); }).sort(function (a, b) { return b - a; });
-          if (!idxs.length) { TE.toast('未选择任何项', 'warn'); return false; }
-          close();
-          idxs.forEach(function (k) { arr.splice(k, 1); });
-          TE.dirty.mark('group:' + TE.group.name);
-          TE.group.render();
-          TE.toast('已移除 ' + idxs.length + ' 项', 'ok');
+    removeByFolder: function (project) {
+      const pathFolder = (p) => String(group.fv(p, 'folderName') || '').replace(/[/\\]+/g, '\\').toLowerCase();
+      const folder = pathFolder(project);
+      const matches = group.projects().filter((item) => group.typeOf(item).key === 'pathing' && pathFolder(item) === folder);
+      const display = group.fv(project, 'folderName') || '地图追踪根目录';
+      TE.confirm('根据文件夹移除', '确定从当前配置组移除「' + display + '」中的 ' + matches.length + ' 项地图追踪任务吗？',
+        () => group.removeProjects(matches), true);
+    },
+
+    removeProjects: function (selected) {
+      const projects = group.projects().filter((project) => !selected.includes(project));
+      group.fvSet(group.data, 'projects', projects);
+      group.updateIndexes(projects);
+      group.dirty();
+      group.render();
+    },
+
+    showDir: function (project) {
+      const type = project ? group.typeOf(project).key : 'group';
+      const folder = project ? (group.fv(project, 'folderName') || '') : '';
+      const query = '?type=' + encodeURIComponent(type) + '&folder=' + encodeURIComponent(folder);
+      TE.modal({ title: project ? '任务所在目录' : '配置组目录', bodyHtml: '<p id="groupDirStatus">正在读取目录…</p>' +
+        '<input type="text" class="group-directory-field" id="groupDirectory" aria-label="目录路径" hidden readonly>',
+        okText: '复制路径', cancelText: '关闭',
+        onOk: function () {
+          if (!path.value) return false;
+          const fallback = function () {
+            path.focus();
+            path.select();
+            const copied = document.execCommand('copy');
+            TE.toast(copied ? '已复制目录路径' : '路径已选中，可手动复制', copied ? 'ok' : 'warn');
+          };
+          if (navigator.clipboard?.writeText)
+            navigator.clipboard.writeText(path.value).then(() => TE.toast('已复制目录路径', 'ok'), fallback);
+          else fallback();
+          return false;
         }
       });
+      const path = TE.el('groupDirectory');
+      const status = TE.el('groupDirStatus');
+      TE.api.get('/groupdir' + query).then(function (response) {
+        if (!path.isConnected) return;
+        if (!response.path) throw new Error(response.error || '目录不可用');
+        path.value = response.path;
+        path.hidden = false;
+        status.textContent = '可复制路径，在 BetterGI 所在电脑打开。';
+      }).catch((error) => { if (status.isConnected) status.textContent = error.message; });
     },
 
-    toggleNext: function (i) {
-      var arr = (TE.group.data.projects || TE.group.data.Projects || []);
-      for (var k = 0; k < arr.length; k++) {
-        if (k === i || TE.group.fv(arr[k], 'nextFlag') !== undefined)
-          TE.group.fvSet(arr[k], 'nextFlag', k === i);
+    soloValue: function (project) {
+      const keys = ['soloTaskSettingsObject', 'SoloTaskSettingsObject', 'soloTaskSettings', 'SoloTaskSettings'];
+      const key = keys.find((name) => Object.hasOwn(project, name)) ||
+        (Object.hasOwn(project, 'Name') ? 'SoloTaskSettingsObject' : 'soloTaskSettingsObject');
+      return { key: key, value: project[key] || {} };
+    },
+
+    soloHtml: function (project) {
+      const settings = group.soloValue(project).value;
+      const labels = {
+        route:'路线', routeName:'路线名称', path:'路径', avatar:'角色', avatarName:'角色名称',
+        character:'角色', characterName:'角色名称', enabled:'启用', count:'次数', timeout:'超时时间',
+        strategy:'策略', difficulty:'难度', operationMode:'执行模式', groupIndex:'路径组',
+        partyName:'配队名称', sortMode:'路线排序模式', pickupMode:'拾取模式', accountName:'账户名称',
+        targetEliteNum:'目标精英数量', targetMonsterNum:'目标小怪数量', priorityTags:'优先关键词',
+        excludeTags:'排除关键词', multiplayerPartyName:'联机队伍名称', multiplayerRole:'联机角色',
+        playerName:'玩家名', playerUid:'玩家 UID', expectedPlayerCount:'房间期望人数',
+        partyTimeoutSeconds:'组队等待超时（秒）', targetHostName:'目标房主'
+      };
+      const fields = Object.entries(settings).map(function ([key, value], i) {
+        const id = 'gSolo-' + i;
+        const attr = ' id="' + id + '" data-solo="' + TE.attr(key) + '"';
+        let control;
+        if (typeof value === 'boolean')
+          control = '<label class="sw"><input type="checkbox"' + attr + (value ? ' checked' : '') + '><i></i></label>';
+        else if (typeof value === 'number')
+          control = '<input type="number" step="any"' + attr + ' value="' + TE.attr(value) + '">';
+        else
+          control = '<input type="text"' + attr + ' value="' + TE.attr(typeof value === 'string' ? value : JSON.stringify(value)) + '">';
+        return '<div class="field"><label for="' + id + '">' + TE.esc(labels[key] || key) +
+          '</label><div class="ctl">' + control + '</div></div>';
+      }).join('');
+      return (fields || '<p class="group-empty">当前任务继承 BetterGI 默认设置。</p>') +
+        '<details class="card"><summary>高级配置 JSON</summary><div class="body">' +
+        '<textarea id="gSoloRaw" class="group-solo-raw" aria-label="高级配置 JSON">' + TE.esc(JSON.stringify(settings, null, 2)) +
+        '</textarea><button type="button" class="btn" id="gSoloApply">应用 JSON</button></div></details>' +
+        '<p class="group-solo-message" id="gSoloStatus" role="status"></p>';
+    },
+
+    bindSolo: function (slot, project) {
+      const current = group.soloValue(project);
+      const raw = TE.el('gSoloRaw');
+      const status = TE.el('gSoloStatus');
+      function fail(message) {
+        status.classList.add('error');
+        status.textContent = message;
       }
-      TE.dirty.mark('group:' + TE.group.name);
-      TE.toast('已设置「下次从此处执行」：' + (arr[i].name || ''), 'ok');
-      TE.group.render();
-    },
-
-    showDir: function () {
-      TE.modal({
-        title: '本地目录',
-        bodyHtml: '<p style="color:var(--fg2);margin:4px 0">BGI 根目录（由服务端解析，前端不拼接路径）：</p>' +
-          '<pre class="mono" style="background:var(--panel2);padding:10px;border-radius:8px;overflow:auto">' +
-          TE.esc(TE.api.bgi() || '(未指定 ?bgi=，由服务端按 config.json 解析)') + '</pre>' +
-          '<p style="color:var(--fg3);font-size:12px">配置组目录：User/ScriptGroup/&lt;组名&gt;.json</p>',
-        okText: null
-      });
-    },
-
-    openSoloSettings: function (i) {
-      var arr = (TE.group.data.projects || TE.group.data.Projects || []), p = arr[i] || {};
-      var key = ['soloTaskSettingsObject','SoloTaskSettingsObject','soloTaskSettings','SoloTaskSettings'].find(function(k){ return Object.hasOwn(p,k); }) || 'soloTaskSettingsObject';
-      var value = p[key] || {};
-      var html = '<div class="banner info">独立任务配置（' + TE.esc(p.name || p.Name || '') + '）。逐字段编辑，未知字段保留。</div><div class="card"><div class="body">';
-      var labels = {route:'路线',routeName:'路线名称',path:'路径',avatar:'角色',avatarName:'角色名称',character:'角色',characterName:'角色名称',enabled:'启用',count:'次数',timeout:'超时时间',strategy:'策略',difficulty:'难度'};
-      (TE.group.SECTIONS || []).forEach(section => section.fields.forEach(([key,label]) => { labels[key.toLowerCase()] = label; }));
-      Object.keys(value).forEach(function (field) { var v=value[field], fid='solo-'+Object.keys(value).indexOf(field); html += '<div class="field"><label for="'+fid+'">'+TE.esc(labels[field] || labels[field.toLowerCase()] || field)+'</label><div class="ctl">'; if(typeof v==='boolean') html+='<label class="sw"><input type="checkbox" data-solo="'+TE.attr(field)+'"'+(v?' checked':'')+'><i></i></label>'; else if(typeof v==='number') html+='<input type="number" data-solo="'+TE.attr(field)+'" value="'+TE.attr(v)+'">'; else html+='<input type="text" data-solo="'+TE.attr(field)+'" value="'+TE.attr(typeof v==='string'?v:JSON.stringify(v))+'">'; html+='</div></div>'; });
-      html += '<details><summary>高级：完整配置 JSON（含未知字段）</summary><textarea id="soloRaw" style="min-height:220px;width:100%">' + TE.esc(JSON.stringify(value, null, 2)) + '</textarea></details><div id="soloErr" class="desc"></div></div></div>';
-      return TE.modal({ title: '修改独立任务配置', bodyHtml: html, okText: '应用到配置组', onOk: function (close) {
-        var raw = TE.el('soloRaw'), parsed;
-        try { parsed = JSON.parse(raw.value); if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error('必须是 JSON 对象'); }
-        catch (e) { TE.el('soloErr').textContent = 'JSON 格式错误：' + e.message; raw.classList.add('bad'); return false; }
+      TE.$$('[data-solo]', slot).forEach(function (input) {
+        input.onchange = function () {
+          const field = input.dataset.solo;
+          const initial = current.value[field];
+          let value;
           try {
-            TE.$$('[data-solo]').forEach(function (el) {
-              var field = el.getAttribute('data-solo'), original = value[field];
-              if (el.type === 'checkbox') { if (el.checked !== original) parsed[field] = el.checked; return; }
-              var initial = typeof original === 'string' ? original : JSON.stringify(original);
-              if (el.value === initial) return;
-              if (typeof original === 'number') {
-                if (el.value.trim() === '' || !Number.isFinite(Number(el.value))) throw Error(field + ' 需要有效数字');
-                parsed[field] = Number(el.value);
-              } else parsed[field] = typeof original === 'string' ? el.value : JSON.parse(el.value);
-            });
-          } catch (e) { TE.el('soloErr').textContent = e.message; return false; }
-        p[key] = parsed; TE.dirty.mark('group:' + TE.group.name); close(); TE.group.render(); TE.toast('独立任务配置已修改，点击保存后写入', 'ok');
-      }});
+            if (typeof initial === 'boolean') value = input.checked;
+            else if (typeof initial === 'number') {
+              value = input.valueAsNumber;
+              if (!Number.isFinite(value)) throw new Error('请输入有效数字。');
+            } else if (typeof initial === 'string') value = input.value;
+            else value = JSON.parse(input.value);
+          } catch (error) {
+            input.classList.add('bad');
+            fail(error.message);
+            return;
+          }
+          input.classList.remove('bad');
+          status.classList.remove('error');
+          status.textContent = '';
+          current.value[field] = value;
+          project[current.key] = current.value;
+          raw.value = JSON.stringify(current.value, null, 2);
+          group.dirty();
+        };
+      });
+      TE.el('gSoloApply').onclick = function () {
+        let values;
+        try {
+          values = JSON.parse(raw.value);
+          if (!values || Array.isArray(values) || typeof values !== 'object') throw new Error('JSON 必须是对象。');
+        } catch (error) {
+          raw.classList.add('bad');
+          fail(error.message);
+          return;
+        }
+        project[current.key] = values;
+        group.dirty();
+        group.paintInspector();
+      };
     }
   });
-
 })(window.TE);
 """;
     }

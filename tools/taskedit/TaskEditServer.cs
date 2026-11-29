@@ -144,6 +144,10 @@ namespace SoulLink.TaskEdit
                     await WriteUnauthorizedAsync(ctx, reason).ConfigureAwait(false);
                     return;
                 }
+                if (await TryHandleWebHlsAsync(ctx, path, ct).ConfigureAwait(false))
+                    return;
+                if (await TryHandleWebPlayerControlsAsync(ctx, path, ct).ConfigureAwait(false))
+                    return;
                 if (path.StartsWith("/api/bgi/editor/", StringComparison.OrdinalIgnoreCase))
                 {
                     if (!_auth.MatchesAnyCookie(ctx))
@@ -256,10 +260,10 @@ namespace SoulLink.TaskEdit
             ctx.Response.Close();
         }
 
-        private static async Task WriteJsonAsync(HttpListenerContext ctx, string json)
+        private static async Task WriteJsonAsync(HttpListenerContext ctx, string json, int status = 200)
         {
             byte[] bytes = Encoding.UTF8.GetBytes(json);
-            ctx.Response.StatusCode = 200;
+            ctx.Response.StatusCode = status;
             ctx.Response.ContentType = "application/json; charset=utf-8";
             ctx.Response.Headers["Cache-Control"] = "no-store";
             ctx.Response.ContentLength64 = bytes.Length;

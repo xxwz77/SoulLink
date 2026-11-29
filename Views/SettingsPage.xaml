@@ -201,7 +201,7 @@
                         </StackPanel>
                     </Border>
 
-                    <TextBlock Text="RDP 账号请在「账号与会话 → 用户配置」中维护。"
+                    <TextBlock Text="RDP 连接配置请在「远程控制 → 用户配置」中维护。"
                                Style="{StaticResource Caption}" Margin="0,18,0,8" />
 
                     <!-- 行为 -->

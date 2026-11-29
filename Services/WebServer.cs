@@ -611,6 +611,9 @@ public static partial class WebServer
 			case "/api/sessions":
 				await WriteJson(ctx, ApiSessions());
 				return;
+			case "/api/web-stream-source":
+				await WriteWebStreamSourceAsync(ctx);
+				return;
 			case "/api/bgi/ledger":
 				await WriteJson(ctx, ApiBgiLedger(ctx));
 				return;
@@ -2342,6 +2345,34 @@ public static partial class WebServer
 				error = ex.Message
 			}).ConfigureAwait(continueOnCapturedContext: false);
 		}
+	}
+
+	private static async Task WriteWebStreamSourceAsync(HttpListenerContext ctx)
+	{
+		if (!IsLoopbackRequest(ctx))
+		{
+			await WriteText(ctx, 404, "404");
+			return;
+		}
+
+		AppConfig config = App.Config;
+		string accountId = ctx.Request.QueryString["account"] ?? "";
+		Account? account = AccountScope.Accounts(config).Find(a =>
+			string.Equals(a.Id, accountId, StringComparison.OrdinalIgnoreCase));
+		if (account == null || string.IsNullOrWhiteSpace(account.UserName) || !BgiPathResolver.IsPinned(account.UserName))
+		{
+			await WriteText(ctx, 404, "没有该直播账号");
+			return;
+		}
+
+		int port = ResolveDirectPort(account.Id);
+		if (port == 0)
+		{
+			await WriteText(ctx, 403, "网页远控已关闭");
+			return;
+		}
+
+		await WriteJson(ctx, new { id = account.Id, port, token = config.Settings.WebPassword ?? "" });
 	}
 
 	private static int ResolveDirectPort(string accountId)

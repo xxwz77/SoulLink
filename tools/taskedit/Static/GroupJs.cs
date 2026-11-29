@@ -1,278 +1,269 @@
-using System;
-
 namespace SoulLink.TaskEdit
 {
-    // 配置组编辑器：项目表格 + 按类型区分的右键菜单 + 拖拽排序。
     internal static partial class TaskEditStatic
     {
         private const string GroupJs = """
 'use strict';
 (function (TE) {
+  const group = TE.group = TE.group || {};
 
-  /* ★ 先用空对象占位：groupops.js / groupsettings.js 会 Object.assign 进来，
-     而它们可能在 group.js 之前执行（脚本顺序）——没有这一行会 "Cannot read
-     properties of undefined"。 */
-  TE.group = TE.group || {};
-
-  Object.assign(TE.group, {
-    name: '', data: null, selIdx: -1, dragFrom: -1,
+  Object.assign(group, {
+    name: '', data: null, selected: null, inspector: 'common', pane: 'tasks',
 
     open: function (name) {
-      TE.group.name = name;
-      TE.group.selIdx = -1;
+      group.name = name;
+      group.selected = null;
+      group.inspector = 'common';
+      group.pane = 'tasks';
       TE.busy(true, '加载配置组「' + name + '」…');
       return TE.tree.readDetail('/groups/' + encodeURIComponent(name), function (d) {
         if (!d || d._status >= 400 || d.ok === false) {
           TE.el('canvas').innerHTML = '<div class="banner err">读取失败：' + TE.esc((d && d.error) || '未知错误') + '</div>';
           return;
         }
-        TE.group.data = d;
-        TE.group.render();
+        group.data = d;
+        group.render();
       }, function (e) {
         TE.el('canvas').innerHTML = '<div class="banner err">读取失败：' + TE.esc(e.message) + '</div>';
       });
     },
 
-    render: function () {
-      var d = TE.group.data || {};
-      var projects = d.projects || d.Projects || [];
-      var cfg = d.config || d.Config || {};
-      var html = '';
-
-      html += '<div class="head"><h2>' + TE.esc(TE.group.name) + '</h2>' +
-        '<span class="meta">' + projects.length + ' 个项目</span></div>' +
-        '<div class="native-tools" aria-label="配置组工具">' +
-        '<button class="btn" disabled title="请在 BGI 客户端运行">运行</button>' +
-        '<button class="btn" id="gAdd" aria-haspopup="true">添加 ▾</button>' +
-        '<button class="btn" id="gMore" aria-haspopup="true">更多功能 ▾</button>' +
-        '<button class="btn" id="gSet">设置</button></div>';
-
-      /* 项目表格（13 个字段全覆盖）在 GroupTableJs.cs 的 TE.group.tableHtml */
-      html += TE.group.tableHtml(projects);
-      /* 设置分区（四个区，字段一个不少，见 §15） */
-      html += TE.group.settingsHtml(cfg);
-
-      var c = TE.el('canvas');
-      c.innerHTML = html;
-      TE.group.bind(cfg);
+    projects: function () {
+      return group.data?.projects || group.data?.Projects || [];
     },
 
-    /*
-     * 读字段统一助手：兼容 camelCase 与 PascalCase 两种命名。
-     * 返回 undefined 表示"两个命名都不存在"（调用方据此决定是否新建字段）。
-     */
+    config: function () {
+      return group.data?.config || group.data?.Config || {};
+    },
+
+    choose: function (name) {
+      if (name && name !== group.name)
+        TE.guardNavigation(function () { TE.tree.show('group', name); });
+    },
+
+    render: function () {
+      const projects = group.projects();
+      const selected = projects.includes(group.selected) ? group.selected : projects[0];
+      if (selected !== group.selected) {
+        group.selected = selected || null;
+        group.inspector = selected && group.typeOf(selected).key === 'solotask' ? 'solo' : 'common';
+      }
+      if (!group.selected && group.pane === 'inspect') group.pane = 'tasks';
+      const name = TE.esc(group.name);
+      const names = TE.tree.groups;
+      const pickerItems = names.map((value) =>
+        '<button type="button" class="group-choice' + (value === group.name ? ' selected' : '') +
+        '" aria-pressed="' + (value === group.name) + '" title="' + TE.attr(value) + '" data-group-name="' +
+        TE.attr(value) + '">' + TE.esc(value) + '</button>').join('');
+      const pickerOptions = names.map((value) =>
+        '<option value="' + TE.attr(value) + '"' + (value === group.name ? ' selected' : '') +
+        '>' + TE.esc(value) + '</option>').join('');
+      const showSettings = group.pane === 'settings';
+      const html = '<div class="group-editor' + (showSettings ? ' group-editor-settings' : '') +
+        (group.pane === 'inspect' ? ' group-editor-inspect' : '') + '">' +
+        '<aside class="group-library" aria-label="配置组"><h2>配置组</h2>' + pickerItems + '</aside>' +
+        '<section class="group-workspace">' +
+        '<header class="group-header"><h2 class="group-name" title="' + TE.attr(group.name) + '">' + name + '</h2>' +
+        '<select id="gChoose" class="group-mobile-choice" aria-label="切换配置组">' + pickerOptions + '</select>' +
+        (showSettings ? '<button type="button" class="btn" id="gBack">返回任务</button>' :
+          '<button type="button" class="btn" id="gSet">配置组设置</button>') +
+        '</header>' +
+        (showSettings ? group.settingsHtml(group.config()) :
+          '<div class="group-tools" aria-label="配置组工具">' +
+          '<button type="button" class="btn" id="gAdd" aria-haspopup="true">＋ 添加</button>' +
+          '<button type="button" class="btn" id="gMore" aria-haspopup="true">更多 ▾</button>' +
+          '</div>' + group.rowsHtml(projects)) + '</section>' +
+        (showSettings ? '' : '<aside class="group-inspector" id="gInspector" aria-label="任务设置">' +
+          group.inspectorHtml(group.selected) + '</aside>') + '</div>';
+      const canvas = TE.el('canvas');
+      canvas.innerHTML = html;
+      group.bind();
+    },
+
     fv: function (obj, name) {
       if (!obj) return undefined;
-      if (name in obj) return obj[name];
-      var pascal = name.charAt(0).toUpperCase() + name.slice(1);
-      if (pascal in obj) return obj[pascal];
-      return undefined;
+      const alternate = name[0].toUpperCase() + name.slice(1);
+      return obj[name] === undefined ? obj[alternate] : obj[name];
     },
 
-    /* 写字段：保留原有命名风格，不新造重复键。 */
     fvSet: function (obj, name, value) {
-      if (name in obj) { obj[name] = value; return; }
-      var pascal = name.charAt(0).toUpperCase() + name.slice(1);
-      if (pascal in obj) { obj[pascal] = value; return; }
-      obj[name] = value;
+      const alternate = name[0].toUpperCase() + name.slice(1);
+      obj[Object.hasOwn(obj, alternate) && !Object.hasOwn(obj, name) ? alternate : name] = value;
     },
 
-    /* 项目类型识别（对应 §12.2 工厂方法） */
-    typeOf: function (p) {
-      var t = (p.type || p.Type || p.projectType || '').toString().toLowerCase();
-      if (t.indexOf('solo') >= 0) return { key: 'solotask', label: '独立任务', cls: 'solo' };
-      if (t.indexOf('javascript') >= 0 || t === 'js') return { key: 'javascript', label: 'JS 脚本', cls: 'js' };
-      if (t.indexOf('pathing') >= 0) return { key: 'pathing', label: '地图追踪', cls: 'pathing' };
-      if (t.indexOf('shell') >= 0) return { key: 'shell', label: 'Shell', cls: 'shell' };
-      if (t.indexOf('keymouse') >= 0 || t.indexOf('key') >= 0) return { key: 'keymouse', label: '键鼠', cls: 'keymouse' };
-      /* 退化：从字段猜（BGI 的项目对象没有统一 type 字段时） */
-      if (p.soloTaskSettingsObject || p.soloTaskSettings) return { key: 'solotask', label: '独立任务', cls: 'solo' };
-      if (p.jsScriptSettingsObject || p.folderName) return { key: 'javascript', label: 'JS 脚本', cls: 'js' };
-      return { key: '', label: '未知', cls: '' };
+    typeOf: function (project) {
+      const type = String(group.fv(project, 'type') || project.projectType || '').toLowerCase();
+      switch (type) {
+        case 'solotask': return { key: 'solotask', label: '独立任务' };
+        case 'javascript':
+        case 'js': return { key: 'javascript', label: 'JS 脚本' };
+        case 'pathing': return { key: 'pathing', label: '地图追踪' };
+        case 'shell': return { key: 'shell', label: 'Shell' };
+        case 'keymouse': return { key: 'keymouse', label: '键鼠脚本' };
+      }
+      if (group.fv(project, 'soloTaskSettingsObject') || group.fv(project, 'soloTaskSettings'))
+        return { key: 'solotask', label: '独立任务' };
+      if (group.fv(project, 'jsScriptSettingsObject') || (!type && group.fv(project, 'folderName')))
+        return { key: 'javascript', label: 'JS 脚本' };
+      return { key: '', label: type || '未知类型' };
     },
 
-    /* 事件绑定 */
-    bind: function (cfg) {
-      var c = TE.el('canvas');
+    isEnabled: function (project) {
+      const status = group.fv(project, 'status');
+      return status ? String(status).toLowerCase() === 'enabled' : group.fv(project, 'enabled') !== false;
+    },
 
+    setEnabled: function (project, enabled) {
+      group.fvSet(project, 'status', enabled ? 'Enabled' : 'Disabled');
+      if (group.fv(project, 'enabled') !== undefined) group.fvSet(project, 'enabled', enabled);
+      group.dirty();
+    },
+
+    dirty: function () {
+      TE.dirty.mark('group:' + group.name);
+    },
+
+    showInspector: function (project, mode) {
+      if (!group.projects().includes(project)) return;
+      group.selected = project;
+      group.inspector = mode || (group.typeOf(project).key === 'solotask' ? 'solo' : 'common');
+      const entering = group.pane !== 'inspect';
+      group.pane = 'inspect';
+      group.paintInspector();
+      if (entering && matchMedia('(max-width:840px)').matches) {
+        TE.el('canvas').scrollTop = 0;
+        TE.el('gInspector').querySelector('[data-inspector-back]')?.focus({ preventScroll: true });
+      }
+    },
+
+    paintInspector: function () {
+      const slot = TE.el('gInspector');
+      if (!slot) return;
+      slot.closest('.group-editor').classList.toggle('group-editor-inspect', group.pane === 'inspect');
+      TE.$$('[data-project]', TE.el('gList')).forEach(function (row) {
+        const selected = group.projects()[+row.dataset.project] === group.selected;
+        row.classList.toggle('selected', selected);
+        row.querySelector('[data-group-select]').setAttribute('aria-pressed', selected);
+      });
+      slot.innerHTML = group.inspectorHtml(group.selected);
+      group.bindInspector(slot);
+    },
+
+    bind: function () {
+      const canvas = TE.el('canvas');
+      TE.$$('[data-group-name]', canvas).forEach(function (button) {
+        button.onclick = function () { group.choose(button.dataset.groupName); };
+      });
+      const choose = TE.el('gChoose');
+      choose.onchange = function () {
+        const requested = choose.value;
+        choose.value = group.name;
+        group.choose(requested);
+      };
+      if (group.pane === 'settings') {
+        TE.el('gBack').onclick = function () { group.pane = 'tasks'; group.render(); };
+        group.bindSettings(group.config());
+        return;
+      }
+      TE.el('gSet').onclick = function () { group.pane = 'settings'; group.render(); };
       TE.el('gMore').onclick = function () {
-        var rect = this.getBoundingClientRect();
-        TE.menu(rect.left, rect.bottom, [
-          { label: TE.group.details ? '收起详细列' : '展开详细列', action: function () {
-            TE.group.details = !TE.group.details;
-            TE.el('gTable').classList.toggle('expanded', TE.group.details);
-          } },
-          { label: '本地目录', action: function () { TE.group.showDir(); } }
-        ]);
+        const bounds = this.getBoundingClientRect();
+        TE.menu(bounds.left, bounds.bottom,
+          [{ label: '本地目录', action: function () { group.showDir(); } }], { title: '更多' });
       };
       TE.el('gAdd').onclick = function () {
-        var rect = this.getBoundingClientRect();
-        TE.group.showAddMenu(rect.left, rect.bottom);
+        const bounds = this.getBoundingClientRect();
+        group.showAddMenu(bounds.left, bounds.bottom);
       };
-      TE.el('gSet').onclick = function () {
-        var el = TE.el('sec-config');
-        if (el) { el.open = true; el.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+      const list = TE.el('gList');
+      list.onclick = function (event) {
+        const menu = event.target.closest('[data-group-menu]');
+        const select = event.target.closest('[data-group-select]');
+        const row = event.target.closest('[data-project]');
+        if (!row) return;
+        const project = group.projects()[+row.dataset.project];
+        if (menu) {
+          const bounds = menu.getBoundingClientRect();
+          group.showRowMenu(project, bounds.left, bounds.bottom, menu);
+        } else if (select) {
+          group.showInspector(project);
+        }
       };
-
-
-      /* ── 行内控件绑定（★ 覆盖全部 13 个 project 字段里的 9 个可编辑项）── */
-      var rows = function () { return TE.group.data.projects || TE.group.data.Projects || []; };
-
-      TE.$$('[data-en]', c).forEach(function (cb) {
-        cb.onchange = function () {
-          var p = rows()[+cb.getAttribute('data-en')];
-          if (!p) return;
-          TE.group.fvSet(p, 'status', cb.checked ? 'Enabled' : 'Disabled');
-          if (TE.group.fv(p, 'enabled') !== undefined) TE.group.fvSet(p, 'enabled', cb.checked);
-          TE.dirty.mark('group:' + TE.group.name);
-        };
+      list.onchange = function (event) {
+        const input = event.target.closest('[data-group-enable]');
+        const row = event.target.closest('[data-project]');
+        if (!input || !row) return;
+        const project = group.projects()[+row.dataset.project];
+        group.setEnabled(project, input.checked);
+        const status = TE.el('gInspector').querySelector('[data-project-field="status"]');
+        if (status && project === group.selected) status.checked = input.checked;
+      };
+      list.oncontextmenu = function (event) {
+        if (event.target.closest('[data-drag-handle]')) return;
+        event.preventDefault();
+        const row = event.target.closest('[data-project]');
+        if (row) group.showRowMenu(group.projects()[+row.dataset.project], event.clientX, event.clientY, row.querySelector('[data-group-menu]'));
+        else group.showAddMenu(event.clientX, event.clientY);
+      };
+      TE.bindTaskDrag(list, '[data-project]', group.moveTo);
+      TE.bindTaskMenuPress(list, '[data-project]', function (row, x, y) {
+        group.showRowMenu(group.projects()[+row.dataset.project], x, y, row.querySelector('[data-group-menu]'));
       });
-
-      /* nextFlag：单选语义（BGI 里只有一项能是"下次从这里执行"） */
-      TE.$$('[data-nf]', c).forEach(function (cb) {
-        cb.onchange = function () {
-          var idx = +cb.getAttribute('data-nf');
-          var arr = rows();
-          if (cb.checked) {
-            for (var k = 0; k < arr.length; k++) TE.group.fvSet(arr[k], 'nextFlag', k === idx);
-          } else {
-            TE.group.fvSet(arr[idx], 'nextFlag', false);
-          }
-          TE.dirty.mark('group:' + TE.group.name);
-          TE.group.render();     // 重渲染以反映其它行被取消勾选
-        };
-      });
-
-      TE.$$('[data-rn]', c).forEach(function (inp) {
-        var ev = 'change';
-        inp.addEventListener(ev, function () {
-          var p = rows()[+inp.getAttribute('data-rn')];
-          if (!p) return;
-          var v = inp.value === '' ? 0 : TE.num(inp.value, 0);
-          if (v < 0) { v = 0; inp.value = '0'; }
-          TE.group.fvSet(p, 'runNum', v);
-          TE.dirty.mark('group:' + TE.group.name);
-        });
-      });
-
-      TE.$$('[data-sch]', c).forEach(function (inp) {
-        inp.addEventListener('input', function () {
-          var p = rows()[+inp.getAttribute('data-sch')];
-          if (!p) return;
-          TE.group.fvSet(p, 'schedule', inp.value);
-          TE.dirty.mark('group:' + TE.group.name);
-        });
-      });
-
-      TE.$$('[data-ajn]', c).forEach(function (cb) {
-        cb.onchange = function () {
-          var p = rows()[+cb.getAttribute('data-ajn')];
-          if (!p) return;
-          TE.group.fvSet(p, 'allowJsNotification', cb.checked);
-          TE.dirty.mark('group:' + TE.group.name);
-        };
-      });
-
-
-      /* 行右键：按类型给菜单 */
-      var tbody = TE.el('gTable').querySelector('tbody');
-      tbody.onclick = function (e) {
-        var btn = e.target.closest('[data-menu]');
-        if (!btn) return;
-        var rect = btn.getBoundingClientRect();
-        TE.group.showRowMenu(+btn.dataset.menu, rect.left, rect.bottom);
-      };
-      tbody.oncontextmenu = function (e) {
-        var tr = e.target.closest('tr[data-i]');
-        e.preventDefault();
-        if (!tr) { TE.group.showAddMenu(e.clientX, e.clientY); return; }
-        TE.group.showRowMenu(+tr.getAttribute('data-i'), e.clientX, e.clientY);
-      };
-
-      /* 拖拽排序 */
-      tbody.ondragstart = function (e) {
-        var tr = e.target.closest('tr[data-i]');
-        if (!tr) return;
-        TE.group.dragFrom = +tr.getAttribute('data-i');
-        tr.classList.add('dragging');
-        e.dataTransfer.effectAllowed = 'move';
-        try { e.dataTransfer.setData('text/plain', String(TE.group.dragFrom)); } catch (x) { }
-      };
-      tbody.ondragover = function (e) {
-        var tr = e.target.closest('tr[data-i]');
-        if (!tr) return;
-        e.preventDefault();
-        TE.$$('tr', tbody).forEach(function (r) { r.classList.remove('drop-before', 'drop-after'); });
-        var r = tr.getBoundingClientRect();
-        tr.classList.add(e.clientY < r.top + r.height / 2 ? 'drop-before' : 'drop-after');
-      };
-      tbody.ondrop = function (e) {
-        var tr = e.target.closest('tr[data-i]');
-        if (!tr) return;
-        e.preventDefault();
-        var to = +tr.getAttribute('data-i');
-        var r = tr.getBoundingClientRect();
-        if (e.clientY >= r.top + r.height / 2) to++;
-        TE.group.moveTo(TE.group.dragFrom, to);
-      };
-      tbody.ondragend = function () {
-        TE.$$('tr', tbody).forEach(function (r) { r.classList.remove('dragging', 'drop-before', 'drop-after'); });
-        TE.group.dragFrom = -1;
-      };
-
-      TE.group.bindSettings(cfg);
+      group.bindInspector(TE.el('gInspector'));
     },
 
     moveTo: function (from, to) {
-      var d = TE.group.data;
-      var arr = d.projects || d.Projects;
-      if (!arr || from < 0 || from >= arr.length) return;
-      if (to > from) to--;
-      if (to < 0 || to >= arr.length || to === from) { TE.group.render(); return; }
-      var item = arr.splice(from, 1)[0];
-      arr.splice(to, 0, item);
-      TE.dirty.mark('group:' + TE.group.name);
-      TE.group.render();
+      const projects = group.projects();
+      if (from < 0 || to < 0 || from >= projects.length || to >= projects.length || from === to) return;
+      const project = projects.splice(from, 1)[0];
+      projects.splice(to, 0, project);
+      group.updateIndexes(projects);
+      group.dirty();
+      group.render();
+      const handle = TE.el('gList').querySelector('[data-project="' + to + '"] [data-drag-handle]');
+      if (handle) handle.focus({ preventScroll: true });
     },
 
-    /* ── 右键菜单：★ 按项目类型区分（用户点名要求）── */
-    menuFor: function (i) {
-      var arr = (TE.group.data.projects || TE.group.data.Projects || []);
-      var p = arr[i] || {};
-      var t = TE.group.typeOf(p);
-      var items = [];
+    updateIndexes: function (projects) {
+      projects.forEach((project, i) => group.fvSet(project, 'index', i + 1));
+    },
 
-      /* 类型专属项放在最前（用户最容易找的位置） */
-      if (t.key === 'solotask') {
-        items.push({ label: '修改独立任务配置', action: function () { TE.group.openSoloSettings(i); } });
-        items.push({ sep: true });
-      } else if (t.key === 'javascript') {
-        items.push({ label: '修改 JS 脚本自定义配置', action: function () { TE.js.open(i); } });
-        items.push({ label: '打开所在目录', action: function () { TE.group.showDir(p); } });
-        items.push({ sep: true });
-      } else if (t.key === 'pathing') {
-        items.push({ label: '批量删除…', action: function () { TE.group.batchDelete(i); } });
-        items.push({ sep: true });
-      }
-
-      items.push({ label: '下一次任务从此处执行', action: function () { TE.group.toggleNext(i); } });
-      items.push({ label: '修改通用配置', action: function () { TE.el('sec-config').open = true; TE.el('sec-config').scrollIntoView({ block: 'start' }); } });
-      items.push({ sep: true });
-      items.push({ label: '移除', danger: true, action: function () { TE.group.remove(i); } });
+    addItems: function (context) {
+      const items = [
+        { label: context ? '添加JS脚本' : 'JS脚本', action: () => group.pick('/pickable/js?details=1', 'js') },
+        { label: context ? '添加地图追踪任务' : '地图追踪任务', action: () => group.pick('/pickable/pathing', 'pathing') },
+        { label: context ? '添加键鼠脚本' : '键鼠脚本', action: () => group.pick('/pickable/keymouse', 'keymouse') },
+        { label: context ? '添加Shell' : 'Shell', action: () => group.addShell() }
+      ];
+      if (TE.app.version.channel === 'teabag' || group.projects().some((p) => group.typeOf(p).key === 'solotask'))
+        items.push({ label: context ? '添加独立任务' : '独立任务', action: () => group.pick('/pickable/solotasks', 'solotask') });
       return items;
     },
 
-    showRowMenu: function (i, x, y) { TE.menu(x, y, TE.group.menuFor(i)); },
+    menuFor: function (project) {
+      const type = group.typeOf(project).key;
+      const items = group.addItems(true);
+      items.push({ sep: true },
+        { label: '下一次任务从此处执行', disabled: true, hint: '请在 BetterGI 调度器中设置' },
+        { label: '修改通用配置', action: () => group.showInspector(project, 'common') });
+      if (type === 'javascript')
+        items.push({ label: '修改JS脚本自定义配置', action: () => TE.js.open(project) });
+      if (type === 'solotask')
+        items.push({ label: '修改独立任务配置', action: () => group.showInspector(project, 'solo') });
+      if (['javascript', 'pathing', 'keymouse'].includes(type))
+        items.push({ label: '打开所在目录', action: () => group.showDir(project) });
+      items.push({ label: '移除', danger: true, action: () => group.remove(project) });
+      if (type === 'pathing')
+        items.push({ label: '根据文件夹移除', danger: true, action: () => group.removeByFolder(project) });
+      return items;
+    },
+
+    showRowMenu: function (project, x, y, anchor) {
+      TE.menu(x, y, group.menuFor(project), { title: group.fv(project, 'name'), anchor: anchor });
+    },
 
     showAddMenu: function (x, y) {
-      TE.menu(x, y, [
-        { hdr: '添加项目' },
-        { label: '添加 JS 脚本…', action: function () { TE.group.pick('/pickable/js', 'js'); } },
-        { label: '添加地图追踪任务…', action: function () { TE.group.pick('/pickable/pathing', 'pathing'); } },
-        { label: '添加键鼠脚本…', action: function () { TE.group.pick('/pickable/keymouse', 'keymouse'); } },
-        { label: '添加 Shell…', action: function () { TE.group.addShell(); } },
-        { label: '添加独立任务…', action: function () { TE.group.pick('/pickable/solotasks', 'solotask'); } }
-      ]);
+      TE.menu(x, y, group.addItems(false), { title: '添加任务' });
     }
   });
 })(window.TE);

@@ -32,26 +32,31 @@ namespace SoulLink.TaskEdit
       TE.tree.groups = names(lists[0]); TE.tree.onedragons = names(lists[1]);
     },
     show: function (kind, requested) {
+      TE.menu.close?.();
       TE.tree.generation++;
       TE.tabs.cur = kind;
       TE.$$('.tab').forEach(function (t) {
         t.classList.toggle('on', t.dataset.tab === kind);
         t.setAttribute('aria-pressed', t.dataset.tab === kind);
       });
-      var picker = TE.el('objectPicker');
-      picker.open = false; picker.hidden = kind === 'pick';
       TE[kind].data = null;
+      TE.el('dRun').hidden = true;
+      TE.dirty.paint();
       if (kind === 'pick') { TE.pick.open(); return; }
       var names = kind === 'group' ? TE.tree.groups : TE.tree.onedragons;
       var label = kind === 'group' ? '配置组' : '一条龙';
       var name = requested || TE.tree.remembered[kind];
       if (!names.includes(name)) name = names[0];
       TE.tree.remembered[kind] = name;
-      picker.querySelector('summary').textContent = label + ' · ' + (name || '暂无配置') + '（' + names.length + '）';
-      picker.querySelector('.object-grid').innerHTML = names.map(function (n) {
-        return '<button type="button" class="object-option' + (n === name ? ' on' : '') + '" aria-pressed="' + (n === name) + '" data-name="' + TE.attr(n) + '">' + TE.esc(n) + '</button>';
-      }).join('');
-      if (kind === 'dragon') TE.dragonOps.enter();
+      if (kind === 'dragon') {
+        TE.dragonOps.enter();
+        var draft = requested ? null : TE.draft.load('dragon-new');
+        if (draft?.Name) {
+          TE.dragon.openDraft(draft.Name, draft);
+          TE.toast('已恢复新建的一条龙草稿', 'warn');
+          return;
+        }
+      }
       if (name) TE[kind].open(name);
       else if (kind === 'dragon') TE.dragonOps.empty();
       else TE.el('canvas').innerHTML = '<div class="canvas-empty">当前账号暂无' + label + '配置</div>';
@@ -66,13 +71,6 @@ namespace SoulLink.TaskEdit
           if (t.dataset.tab !== TE.tabs.cur) TE.guardNavigation(function () { TE.tree.show(t.dataset.tab); });
         };
       });
-      TE.el('objectPicker').onclick = function (e) {
-        var b = e.target.closest('button[data-name]');
-        if (!b) return;
-        var kind = TE.tabs.cur, name = b.dataset.name;
-        if (name === TE.tree.remembered[kind]) { TE.el('objectPicker').open = false; return; }
-        TE.guardNavigation(function () { TE.tree.show(kind, name); });
-      };
     }
   };
 })(window.TE);

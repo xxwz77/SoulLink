@@ -74,7 +74,7 @@ TE.dirty = {
   map: {},
   mark: function (key) {
     TE.dirty.map[key] = true;
-    if (key.startsWith('dragon:')) TE.draft.save(key, TE.dragon.data);
+    if (key.startsWith('dragon:') || key === 'dragon-new') TE.draft.save(key, TE.dragon.data);
     TE.dirty.paint();
   },
   clear: function (key) { delete TE.dirty.map[key]; TE.dirty.paint(); },
@@ -85,7 +85,7 @@ TE.dirty = {
     if (!b) return;
     var d = TE.dirty.any();
     b.classList.toggle('pri', d);
-    b.disabled = !d || !!TE.app.saving || (TE.tabs.cur === 'dragon' && TE.dragonOps.state !== 'stopped');
+    b.disabled = !d || !!TE.app.saving;
     b.textContent = d ? '保存 *' : '保存';
     /* ★ 离开页面时拦一下（浏览器只允许这个文案，不能自定义） */
     window.onbeforeunload = d ? function () { return '有未保存的修改'; } : null;
@@ -155,32 +155,84 @@ TE.debounce = function (fn, ms) {
  * items: [{label, action, danger, sep}]
  * ★ 菜单内容由调用方按**项目类型**决定（见 TE.group.menuFor）。
  */
-TE.menu = function (x, y, items) {
+TE.menu = function (x, y, items, options) {
+  TE.menu.close?.();
+  options = options || {};
   var m = TE.el('ctxMenu');
-  var html = '';
+  var backdrop = TE.el('menuBackdrop');
+  var sheet = window.matchMedia('(max-width: 760px), (pointer: coarse)').matches;
+  var anchor = options.anchor || document.activeElement;
+  var title = options.title || '操作菜单';
+  var html = sheet ? '<div class="menu-heading"><strong>' + TE.esc(title) +
+    '</strong><button type="button" class="btn icon-btn menu-close" aria-label="关闭菜单">×</button></div>' : '';
   for (var i = 0; i < items.length; i++) {
     var it = items[i];
-    if (it.sep) { html += '<div class="sep"></div>'; continue; }
+    if (it.sep) { html += '<div class="sep" role="separator"></div>'; continue; }
     if (it.hdr) { html += '<div class="hdr">' + TE.esc(it.hdr) + '</div>'; continue; }
-    html += '<div class="item' + (it.danger ? ' danger' : '') + '" data-i="' + i + '">' +
-      TE.esc(it.label) + '</div>';
+    html += '<button type="button"' + (sheet ? '' : ' role="menuitem"') +
+      (it.disabled ? ' disabled' : '') + (it.current ? ' aria-current="true"' : '') +
+      (it.hint ? ' title="' + TE.attr(it.hint) + '"' : '') +
+      ' class="item' + (it.danger ? ' danger' : '') + '" data-i="' + i + '">' +
+      TE.esc(it.label) + (it.hint && sheet ? '<small>' + TE.esc(it.hint) + '</small>' : '') + '</button>';
   }
   m.innerHTML = html;
+  m.setAttribute('role', sheet ? 'dialog' : 'menu');
+  m.setAttribute('aria-label', title);
+  if (sheet) m.setAttribute('aria-modal', 'true');
+  else m.removeAttribute('aria-modal');
+  backdrop.hidden = !sheet;
+  m.classList.toggle('sheet', sheet);
   m.classList.add('open');
-  /* 先显示再量尺寸，避免超出视口 */
-  var w = m.offsetWidth, h = m.offsetHeight;
-  m.style.left = Math.min(x, window.innerWidth - w - 8) + 'px';
-  m.style.top = Math.min(y, window.innerHeight - h - 8) + 'px';
+  if (sheet) {
+    m.style.left = '';
+    m.style.top = '';
+  } else {
+    m.style.left = Math.max(8, Math.min(x, window.innerWidth - m.offsetWidth - 8)) + 'px';
+    m.style.top = Math.max(8, Math.min(y, window.innerHeight - m.offsetHeight - 8)) + 'px';
+  }
 
-  m.onclick = function (e) {
-    var n = e.target.closest('.item');
-    if (!n) return;
-    var it = items[+n.getAttribute('data-i')];
+  function close(restoreFocus) {
     m.classList.remove('open');
+    backdrop.hidden = true;
+    m.onclick = null;
+    document.removeEventListener('pointerdown', outside);
+    document.removeEventListener('keydown', keyboard);
+    TE.menu.close = null;
+    if (restoreFocus && anchor?.isConnected) anchor.focus({ preventScroll: true });
+  }
+  function outside(e) {
+    if (!m.contains(e.target)) close(e.target === backdrop);
+  }
+  function keyboard(e) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      close(true);
+      return;
+    }
+    var buttons = TE.$$('button:not(:disabled)', m);
+    var index = buttons.indexOf(document.activeElement);
+    if (!buttons.length) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || (sheet && e.key === 'Tab')) {
+      e.preventDefault();
+      var step = e.key === 'ArrowUp' || e.shiftKey ? -1 : 1;
+      buttons[(index + step + buttons.length) % buttons.length].focus();
+    } else if (e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      buttons[e.key === 'Home' ? 0 : buttons.length - 1].focus();
+    } else if (e.key === 'Tab') close(false);
+  }
+  m.onclick = function (e) {
+    if (e.target.closest('.menu-close')) { close(true); return; }
+    var n = e.target.closest('.item');
+    if (!n || n.disabled) return;
+    var it = items[+n.getAttribute('data-i')];
+    close(true);
     if (it && it.action) it.action();
   };
-  TE.menu._close = function () { m.classList.remove('open'); document.removeEventListener('click', TE.menu._close); };
-  setTimeout(function () { document.addEventListener('click', TE.menu._close); }, 0);
+  TE.menu.close = close;
+  document.addEventListener('pointerdown', outside);
+  document.addEventListener('keydown', keyboard);
+  m.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
 };
 
 /* ── localStorage 草稿（断线/刷新不丢）────────────────────── */

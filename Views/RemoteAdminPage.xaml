@@ -11,7 +11,7 @@
         <Grid Grid.Row="0" Margin="2,0,2,5">
             <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <TextBlock Text="远程管理" FontSize="14" FontWeight="Bold" Foreground="{DynamicResource TextPrimary}" />
+                <TextBlock Text="账号与会话" FontSize="14" FontWeight="Bold" Foreground="{DynamicResource TextPrimary}" />
                 <TextBlock x:Name="SubTitle" FontSize="10" Margin="10,0,0,0" VerticalAlignment="Center" Foreground="{DynamicResource TextMuted}" />
             </StackPanel>
             <Button Grid.Column="1" x:Name="BtnRefresh" Style="{StaticResource GhostButton}" Padding="10,3" Click="BtnRefresh_Click" Content="刷新" FontSize="10.5" />

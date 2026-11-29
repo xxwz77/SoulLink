@@ -1,7 +1,7 @@
 <Window x:Class="SoulLink.Views.ReleaseNotesWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="更新说明" Width="660" Height="600" MinWidth="420" MinHeight="320"
+        Title="软件更新" Width="660" Height="600" MinWidth="420" MinHeight="350"
         WindowStartupLocation="CenterOwner" WindowStyle="None" ResizeMode="CanResizeWithGrip"
         ShowInTaskbar="False" Background="{DynamicResource DialogSurface}" FontFamily="{StaticResource UiFont}">
     <WindowChrome.WindowChrome>
@@ -13,12 +13,13 @@
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
             <Grid Background="Transparent" MouseLeftButtonDown="Header_MouseLeftButtonDown">
-                <TextBlock Text="更新说明" VerticalAlignment="Center" FontSize="18" FontWeight="SemiBold"
+                <TextBlock Text="软件更新" VerticalAlignment="Center" FontSize="18" FontWeight="SemiBold"
                            Foreground="{DynamicResource TextPrimary}" />
                 <Button HorizontalAlignment="Right" IsCancel="True" Click="Close_Click"
-                        AutomationProperties.Name="关闭更新说明" ToolTip="关闭"
+                        AutomationProperties.Name="关闭软件更新" ToolTip="关闭"
                         Style="{StaticResource WindowButton}">
                     <TextBlock Text="&#xE8BB;" FontFamily="Segoe MDL2 Assets" FontSize="10" />
                 </Button>
@@ -28,6 +29,41 @@
                 <FlowDocumentScrollViewer x:Name="HistoryViewer" IsToolBarVisible="False" Background="Transparent"
                                           VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                                           AutomationProperties.Name="桌面版更新历史" />
+            </Border>
+            <Border Grid.Row="2" Margin="0,12,0,0" Padding="0,11,0,0"
+                    BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="0,1,0,0">
+                <StackPanel>
+                    <TextBlock x:Name="StatusText" Text="正在检查更新…" TextWrapping="Wrap"
+                               FontSize="12" Foreground="{DynamicResource TextSecondary}" />
+                    <Grid x:Name="DownloadLinkPanel" Margin="0,9,0,0" Visibility="Collapsed">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="PackageUrl" IsReadOnly="True" TextWrapping="Wrap"
+                                 MaxHeight="62" VerticalScrollBarVisibility="Auto" FontSize="11"
+                                 AutomationProperties.Name="更新包下载链接" />
+                        <Button x:Name="CopyLinkButton" Grid.Column="1" Margin="8,0,0,0"
+                                MinWidth="84" Padding="12,5" VerticalAlignment="Stretch"
+                                Style="{StaticResource GhostButton}" Content="复制链接" Click="CopyLink_Click" />
+                    </Grid>
+                    <Grid Margin="0,10,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <ProgressBar x:Name="DownloadProgress" Height="7" Maximum="100"
+                                     VerticalAlignment="Center" Margin="0,0,14,0"
+                                     AutomationProperties.Name="更新包下载进度" />
+                        <Button x:Name="CancelDownloadButton" Grid.Column="1" Margin="0,0,8,0"
+                                MinWidth="74" Padding="10,7" Style="{StaticResource GhostButton}"
+                                Content="取消下载" Visibility="Collapsed" Click="CancelDownload_Click" />
+                        <Button x:Name="UpdateButton" Grid.Column="2" MinWidth="92" Padding="14,7"
+                                Style="{StaticResource PrimaryButton}" Content="检查更新"
+                                Click="Update_Click" IsEnabled="False" />
+                    </Grid>
+                </StackPanel>
             </Border>
         </Grid>
     </Border>

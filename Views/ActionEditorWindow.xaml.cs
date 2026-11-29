@@ -29,8 +29,7 @@ namespace SoulLink.Views
         /// 给含空格的参数值加引号。
         /// BGI 的配置名/一条龙名可能带空格，不加引号会被拆成多个参数。
         /// </summary>
-        private static string Quote(string s)
-            => s.IndexOf(' ') >= 0 ? ("\"" + s + "\"") : s;
+        private static string Quote(string s) => BgiTaskArguments.QuoteName(s);
 
         /// <summary>选中的一条龙配置名（User 下的 OneDragon 目录）。</summary>
         private string _oneDragonName = "";
@@ -67,6 +66,8 @@ namespace SoulLink.Views
                     ExePath = existing.ExePath,
                     Arguments = existing.Arguments,
                     Kind = existing.Kind,
+                    BgiQueueMode = existing.BgiQueueMode,
+                    ResumeAfterPreempt = existing.ResumeAfterPreempt,
                     DelaySeconds = existing.DelaySeconds,
                     // ★ 必须带上这些字段，否则编辑时界面回填成空值，
                     //   一保存就把原有设置冲掉（定时设置"总是不生效"的根因之一）。
@@ -100,6 +101,9 @@ namespace SoulLink.Views
             if (StopBgiCheck != null) StopBgiCheck.IsChecked = _result.StopBgiFirst;
             if (CloseGenshinCheck != null) CloseGenshinCheck.IsChecked = _result.CloseGenshin;
             if (StopWaitBox != null) StopWaitBox.Text = _result.StopWaitSeconds.ToString();
+            BgiQueueCheck.IsChecked = _result.BgiQueueMode != BgiQueueMode.Off;
+            BgiQueueModeCombo.SelectedIndex = _result.BgiQueueMode == BgiQueueMode.Preempt ? 1 : 0;
+            BgiQueueResumeCheck.IsChecked = _result.BgiQueueMode == BgiQueueMode.Preempt && _result.ResumeAfterPreempt;
 
             _ready = true;
             // 会话 ID 不再手工维护：执行时统一按用户名查找当前会话
@@ -328,9 +332,14 @@ namespace SoulLink.Views
                 }
             }
 
-            CmdHint.Text = CommandBuilder.ForTarget(SessionService.BareName(user),
-                string.IsNullOrWhiteSpace(ExeBox.Text) ? "程序路径" : ExeBox.Text.Trim(), CurrentKind, null,
-                BuildArguments());
+            var mode = CurrentBgiQueueMode;
+            string arguments = BuildArguments();
+            if (CopyCmdButton != null)
+                CopyCmdButton.Visibility = mode == BgiQueueMode.Off ? Visibility.Visible : Visibility.Collapsed;
+            CmdHint.Text = mode == BgiQueueMode.Off
+                ? CommandBuilder.ForTarget(SessionService.BareName(user),
+                    string.IsNullOrWhiteSpace(ExeBox.Text) ? "程序路径" : ExeBox.Text.Trim(), CurrentKind, null, arguments)
+                : (mode == BgiQueueMode.Preempt ? "茶包版插队 · " : "茶包版排队 · ") + arguments;
         }
 
         // ── 启动参数／预设 ───────────────────────────────────────────────────
@@ -348,13 +357,9 @@ namespace SoulLink.Views
             if (raw.StartsWith("--startGroups", StringComparison.OrdinalIgnoreCase))
             {
                 _presetIndex = 2;
-                // 多个组名用空格分隔
                 _scriptGroups.Clear();
-                foreach (var g in raw.Substring("--startGroups".Length)
-                             .Split(' ', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    _scriptGroups.Add(g.Trim().Trim('"'));
-                }
+                if (BgiTaskArguments.TryParseGroups(raw["--startGroups".Length..], out var groups))
+                    _scriptGroups.AddRange(groups);
                 _presetIndex = 3;
                 return;
             }
@@ -426,18 +431,6 @@ namespace SoulLink.Views
                 if (dragon) LoadDragonChoices();
                 if (group) LoadGroupChoices();
 
-                if (ArgsHint != null)
-                {
-                    ArgsHint.Text = _presetIndex switch
-                    {
-                        1 => "传入 start：等同于打开 BGI 后点「启动」按钮。",
-                        2 => "传入 --startOneDragon：不选名称则执行 BGI 页面上选定的那条；选了名称则执行指定的一条龙。",
-                        3 => "传入 --startGroups 组名1 组名2…：可多选，BGI 会按顺序执行这些配置组。",
-                        4 => "直接把完整参数写进输入框，程序不再添加任何前缀。",
-                        _ => "不带任何参数，直接启动程序。"
-                    };
-                }
-
                 // 关闭动作时参数没意义，淡出
                 bool argsUsed = CurrentKind != ActionKind.Close;
                 ArgsTitle.Opacity = argsUsed ? 1 : 0.4;
@@ -448,8 +441,50 @@ namespace SoulLink.Views
             {
                 _buildingArgs = false;
             }
+            UpdateBgiQueueUi();
             UpdateHints();
         }
+
+        private BgiQueueMode CurrentBgiQueueMode => (_presetIndex == 2 || _presetIndex == 3) && BgiQueueCheck?.IsChecked == true
+            ? (BgiQueueModeCombo.SelectedIndex == 1 ? BgiQueueMode.Preempt : BgiQueueMode.Queue)
+            : BgiQueueMode.Off;
+
+        private void UpdateBgiQueueUi()
+        {
+            if (!_ready) return;
+            BgiQueuePanel.Visibility = _presetIndex is 2 or 3 ? Visibility.Visible : Visibility.Collapsed;
+            var mode = CurrentBgiQueueMode;
+            BgiQueueModeCombo.Visibility = mode == BgiQueueMode.Off ? Visibility.Collapsed : Visibility.Visible;
+            BgiQueueResumeCheck.Visibility = mode == BgiQueueMode.Preempt ? Visibility.Visible : Visibility.Collapsed;
+            LegacyBgiPreparation.Visibility = mode == BgiQueueMode.Off ? Visibility.Visible : Visibility.Collapsed;
+            ArgsHint.Text = _presetIndex switch
+            {
+                1 => "传入 start：等同于打开 BGI 后点「启动」按钮。",
+                2 when mode != BgiQueueMode.Off => "选择要提交的一条龙方案。",
+                2 => "传入 --startOneDragon：不选名称则执行 BGI 页面上选定的那条；选了名称则执行指定的一条龙。",
+                3 when mode == BgiQueueMode.Preempt => "插队时请选择一个配置组。",
+                3 when mode == BgiQueueMode.Queue => "可以多选配置组，按选择顺序提交。",
+                3 => "传入 --startGroups 组名1 组名2…：可多选，BGI 会按顺序执行这些配置组。",
+                4 => "直接把完整参数写进输入框，程序不再添加任何前缀。",
+                _ => "不带任何参数，直接启动程序。"
+            };
+            BgiQueueHint.Text = mode switch
+            {
+                BgiQueueMode.Queue => "交给 BetterGI 排队。若当前任务长时间占用，排队可能超时。",
+                BgiQueueMode.Preempt => "优先运行，可中断当前任务。恢复原任务需要 BetterGI 保存续跑位置。",
+                _ => ""
+            };
+            BgiQueueHint.Visibility = mode == BgiQueueMode.Off ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        private void BgiQueue_Changed(object sender, RoutedEventArgs e)
+        {
+            if (!_ready) return;
+            UpdateBgiQueueUi();
+            UpdateHints();
+        }
+
+        private void BgiQueueMode_Changed(object sender, SelectionChangedEventArgs e) => BgiQueue_Changed(sender, e);
 
         /// <summary>加载该账号 UserOneDragon 下的一条龙配置名。</summary>
         private void LoadDragonChoices()
@@ -847,6 +882,18 @@ namespace SoulLink.Views
             string exe = (ExeBox.Text ?? "").Trim().Trim('"');
             if (exe.Length == 0) { ShowError("请选择或填写要操作的程序路径，例如 D:\\AAA挂机专区\\A2\\BetterGI\\BetterGI.exe"); return; }
 
+            string arguments = BuildArguments();
+            var queueMode = CurrentBgiQueueMode;
+            if (queueMode != BgiQueueMode.Off)
+            {
+                if (!string.Equals(Path.GetFileName(exe), "BetterGI.exe", StringComparison.OrdinalIgnoreCase))
+                { ShowError("茶包版队列通道需要选择 BetterGI.exe。"); return; }
+                if (!BgiTaskArguments.TryParseNamedTask(arguments, out _, out var groups))
+                { ShowError(_presetIndex == 2 ? "请选择一条龙方案名称。" : "请至少选择一个配置组。"); return; }
+                if (queueMode == BgiQueueMode.Preempt && groups.Length > 1)
+                { ShowError("插队时请选择一个配置组。多个配置组请选择排队。"); return; }
+            }
+
             var account = MatchAccount(user);
             if (account == null)
             {
@@ -863,8 +910,10 @@ namespace SoulLink.Views
 
             _result.AccountId = account.Id;
             _result.ExePath = exe;
-            _result.Arguments = BuildArguments();
+            _result.Arguments = arguments;
             _result.Kind = CurrentKind;
+            _result.BgiQueueMode = queueMode;
+            _result.ResumeAfterPreempt = queueMode == BgiQueueMode.Preempt && BgiQueueResumeCheck.IsChecked == true;
             _result.DelaySeconds = Math.Max(0, delay);
             _result.StopBgiFirst = StopBgiCheck?.IsChecked == true;
             _result.CloseGenshin = CloseGenshinCheck?.IsChecked == true;

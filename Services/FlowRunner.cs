@@ -504,6 +504,25 @@ namespace SoulLink.Services
                     {
                         string exe = BgiExeOf(accountId, cfg);
                         if (!File.Exists(exe)) return (false, "找不到 BetterGI.exe");
+                        string mode = a.Get(FlowNodeCatalog.BgiQueueModeKey, FlowNodeCatalog.BgiQueueOff);
+                        if (mode != FlowNodeCatalog.BgiQueueOff)
+                        {
+                            var queueMode = mode switch
+                            {
+                                FlowNodeCatalog.BgiQueueNormal => BgiQueueMode.Queue,
+                                FlowNodeCatalog.BgiQueuePreempt => BgiQueueMode.Preempt,
+                                _ => BgiQueueMode.Off
+                            };
+                            if (queueMode == BgiQueueMode.Off) return (false, "茶包版队列模式无效，请重新选择");
+                            bool oneDragon = a.Type == FlowNodeType.ActStartOneDragon;
+                            string taskName = a.Get(oneDragon ? "name" : "groups").Trim().Trim('"');
+                            if (string.IsNullOrWhiteSpace(taskName))
+                                return (false, oneDragon ? "启用茶包版队列通道时，请选择具体的一条龙" : "没有填配置组名");
+                            bool resume = queueMode == BgiQueueMode.Preempt && a.GetBool(FlowNodeCatalog.BgiQueueResumeKey, false);
+                            return await BgiQueueDispatcher.SubmitAsync(sessionId, exe,
+                                groupName: oneDragon ? null : taskName, oneDragonName: oneDragon ? taskName : null,
+                                mode: queueMode, resumeAfterPreempt: resume).ConfigureAwait(false);
+                        }
                         string args;
                         if (a.Type == FlowNodeType.ActStartOneDragon)
                         {

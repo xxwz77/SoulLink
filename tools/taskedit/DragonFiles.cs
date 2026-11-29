@@ -114,8 +114,12 @@ internal static class DragonFiles
                 throw new Refusal(409, "以下自动化引用了该配置，继续后需手动更新引用", "references", references: refs);
         }
 
+        if (op == "create" && body.ContainsKey("configuration") &&
+            (body["configuration"] is not JsonObject || body.ContainsKey("template")))
+            throw new ArgumentException("新建一条龙需要单独提供配置对象");
         JsonObject node = op switch
         {
+            "create" when body["configuration"] is JsonObject draft => draft,
             "create" when (string)body["template"] is string template => BgiJson.Read(FilePath(dir, template)).AsObject(),
             "create" => new JsonObject { ["Name"] = name, ["TaskOrder"] = new JsonArray(), ["TaskDefinitions"] = new JsonObject(), ["TaskEnabledList"] = new JsonObject(), ["NextTaskId"] = "" },
             "save" => body,

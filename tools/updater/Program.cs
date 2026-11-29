@@ -67,6 +67,8 @@ namespace SoulLink.Updater
                 return ShowError("更新失败，已尝试回滚。\n\n" + ex.Message);
             }
 
+            InstallLayout.TryOrganize(rootDir);
+
             // 4. 清理备份与临时文件
             try
             {
@@ -115,6 +117,8 @@ namespace SoulLink.Updater
                         string relative = Path.GetRelativePath(work.FullName, source);
                         string destination = Path.Combine(rootDir, relative.Equals("SoulLink.exe", StringComparison.OrdinalIgnoreCase)
                             ? exeName : relative);
+                        if (!InstallLayout.IsUnlinkedPath(destination))
+                            throw new IOException("更新目标包含链接：" + relative);
                         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
                         string? backup = File.Exists(destination) ? destination + suffix : null;
                         if (backup != null) File.Move(destination, backup);

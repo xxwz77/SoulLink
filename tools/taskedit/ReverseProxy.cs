@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -58,6 +59,42 @@ namespace SoulLink.TaskEdit
         internal bool HasBackend => _internalPort > 0;
 
         internal int InternalPort => _internalPort;
+
+        internal async Task<(int Status, string Account, int Port, string Token)> ResolveWebStreamSourceAsync(
+            string account, CancellationToken ct)
+        {
+            string baseUrl = _baseUrl;
+            if (baseUrl.Length == 0) return (503, "", 0, "");
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get,
+                    baseUrl + "/api/web-stream-source?account=" + Uri.EscapeDataString(account));
+                string token = _upstreamToken;
+                if (token.Length != 0)
+                    request.Headers.TryAddWithoutValidation("Cookie", UpstreamCookieName + "=" + token);
+                using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                    .ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                    return ((int)response.StatusCode, "", 0, "");
+                using var data = await System.Text.Json.JsonDocument.ParseAsync(
+                    await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false),
+                    cancellationToken: timeout.Token).ConfigureAwait(false);
+                var source = data.RootElement;
+                string id = source.GetProperty("id").GetString() ?? "";
+                int port = source.GetProperty("port").GetInt32();
+                if (port is < 1024 or > 65535 || !string.Equals(id, account, StringComparison.OrdinalIgnoreCase))
+                    return (503, "", 0, "");
+                return (200, id, port, source.GetProperty("token").GetString() ?? "");
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested &&
+                ex is HttpRequestException or IOException or OperationCanceledException or System.Text.Json.JsonException
+                    or InvalidOperationException or KeyNotFoundException or FormatException)
+            {
+                return (503, "", 0, "");
+            }
+        }
 
         /// <summary>
         /// 换上游端口（主程序重启后内部端口会变，本服务可以被要求**热切换**）。

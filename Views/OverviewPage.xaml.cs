@@ -157,11 +157,11 @@ public partial class OverviewPage : UserControl
         {
             var account = accounts[index];
             var state = AccountStateCenter.Get(account.Id);
-            var log = state?.BgiRunning == true ? BgiLogCenter.Snapshot(account.Id) : null;
+            if (IsVisible) BgiRuntimeStatus.RefreshVisible(state);
             var ending = state?.DogfoodRecords.FirstOrDefault(record => record.BusinessDay == gameDay)?.Route;
             var dogfood = state?.CollectedBusinessDogfood;
             var mora = _moraTotalsDay == gameDay ? _moraCompositions.GetValueOrDefault(MoraAccount(account))?.Total : null;
-            rows[index].Update(SummarizeAccount(account, state, log) with
+            rows[index].Update(SummarizeAccount(account, state) with
             {
                 Ending = ending switch
                 {
@@ -191,16 +191,25 @@ public partial class OverviewPage : UserControl
     }
 
 
-    private static AccountSummary SummarizeAccount(Account account, AccountState? state, BgiLogSnapshot? log)
+    private static AccountSummary SummarizeAccount(Account account, AccountState? state)
     {
         bool running = state?.BgiRunning == true;
         string session = state == null ? "检测中"
             : !state.HasSession ? "未登录"
             : state.SessionState.Equals("Disc", StringComparison.OrdinalIgnoreCase) ||
                 state.SessionState.Equals("Disconnected", StringComparison.OrdinalIgnoreCase) ? "已断开" : "已登录";
-        string? group = log?.CurrentGroup ?? state?.CurrentGroup;
-        return new(account.Caption, session, running ? "运行中" : state?.HasSession == true ? "未运行" : "—",
-            running, running && !string.IsNullOrWhiteSpace(group) ? group : "—");
+        var runtime = BgiRuntimeStatus.ForDisplay(state);
+        string group = BgiLogCenter.CurrentGroupForDisplay(state)?.Name
+            ?? (runtime is { IsOneDragon: true, ExecutionName.Length: > 0 } ? "一条龙 " + runtime.ExecutionName : "—");
+        string bgi = runtime switch
+        {
+            { Running: false } => "空闲",
+            { ExecutionStopRequested: true } => "正在停止",
+            { TaskPaused: true } => "任务已暂停",
+            { Running: true } => "执行中",
+            _ => running ? "运行中" : state?.HasSession == true ? "未运行" : "—",
+        };
+        return new(account.Caption, session, bgi, running, group);
     }
 
     private void RefreshSelectedData(Account? account)

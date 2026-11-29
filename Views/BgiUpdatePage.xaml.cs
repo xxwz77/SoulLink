@@ -7,9 +7,11 @@ using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using SoulLink.Services;
 
@@ -34,6 +36,7 @@ namespace SoulLink.Views
         private CancellationTokenSource? _cts;
         private CancellationTokenSource? _lookupCts;
         private CancellationTokenSource? _localScanCts;
+        private int _addAccountRequest;
         private sealed record LocalPackage(string Path)
         {
             public string DisplayLabel => System.IO.Path.GetFileName(Path);
@@ -71,7 +74,22 @@ namespace SoulLink.Views
 
         private void OnSharedDataChanged(string userName)
         {
-            Dispatcher.InvokeAsync(() => { if (IsVisible) Reload(); });
+            Dispatcher.InvokeAsync(() =>
+            {
+                if (!IsVisible) return;
+                var row = _rows.Find(r => string.Equals(r.UserName, userName, StringComparison.OrdinalIgnoreCase));
+                if (row == null)
+                {
+                    if (App.Config.Settings.BgiPaths?.ContainsKey(userName) == true && !HiddenUsers().Contains(userName))
+                        Reload();
+                    return;
+                }
+
+                string path = BgiPathResolver.GetPath(row.UserName);
+                if (!string.Equals(row.BgiPath, path, StringComparison.OrdinalIgnoreCase)
+                    || (row.Check?.IsEnabled == true) != File.Exists(path))
+                    Reload();
+            }, DispatcherPriority.Background);
         }
 
         // ══════════ 加载 ══════════
@@ -92,10 +110,14 @@ namespace SoulLink.Views
                     if (!string.IsNullOrWhiteSpace(a.UserName)) users.Add(a.UserName.Trim());
                 foreach (var k in map.Keys)
                     if (!string.IsNullOrWhiteSpace(k)) users.Add(k.Trim());
+                if (cfg.Settings.BgiUpdateUserVisibility is { } visibility)
+                    users.UnionWith(visibility.Where(entry => entry.Value && !string.IsNullOrWhiteSpace(entry.Key))
+                        .Select(entry => entry.Key.Trim()));
+                users.ExceptWith(HiddenUsers());
 
                 if (users.Count == 0)
                 {
-                    SubText.Text = "还没有配置任何账号。点「+ 添加」手动加一个。";
+                    SubText.Text = "更新列表暂无账号，点「+ 添加」加入账号。";
                     return;
                 }
 
@@ -146,12 +168,16 @@ namespace SoulLink.Views
             {
                 Style = (Style)FindResource("GlassCheckBox"),
                 VerticalAlignment = VerticalAlignment.Center,
-                IsChecked = hasValidPath,
+                IsChecked = hasValidPath && App.Config.Settings.BgiUpdateDeselectedUsers
+                    ?.Contains(vm.UserName, StringComparer.OrdinalIgnoreCase) != true,
                 IsEnabled = hasValidPath,
                 ToolTip = hasValidPath ? "勾选以更新" : "先设置 BGI 路径才能勾选"
             };
             if (!hasValidPath)
                 chk.Opacity = 0.4;
+            AutomationProperties.SetName(chk, "更新账号 " + vm.UserName);
+            chk.Checked += (_, _) => SaveSelection(vm.UserName, true);
+            chk.Unchecked += (_, _) => SaveSelection(vm.UserName, false);
             vm.Check = chk;
             grid.Children.Add(chk);
 
@@ -261,8 +287,72 @@ namespace SoulLink.Views
             }
         }
 
-        private void AddUser_Click(object sender, RoutedEventArgs e)
+        private async void AddUser_Click(object sender, RoutedEventArgs e)
         {
+            if (AddAccountPopup.IsOpen) return;
+
+            int request = ++_addAccountRequest;
+            AddAccountChoices.Children.Clear();
+            BtnAddSelectedAccounts.IsEnabled = false;
+            AddAccountStatus.Text = "正在读取本机账号…";
+            AddAccountStatus.Visibility = Visibility.Visible;
+            var config = App.Config;
+            AddAccountChoicesFrom(AccountScope.Accounts(config).Select(account => account.UserName)
+                .Concat(config.Settings.BgiPaths?.Keys.AsEnumerable() ?? [])
+                .Concat(config.Settings.BgiUpdateUserVisibility?.Keys.AsEnumerable() ?? []));
+            AddAccountPopup.IsOpen = true;
+
+            try
+            {
+                var local = await LocalUserService.ListAsync();
+                if (request != _addAccountRequest || !AddAccountPopup.IsOpen) return;
+                AddAccountChoicesFrom(local.Where(account => account.Enabled && !account.IsBuiltIn)
+                    .Select(account => account.Name));
+                AddAccountStatus.Text = "暂无可添加的账号";
+            }
+            catch (Exception)
+            {
+                if (request != _addAccountRequest || !AddAccountPopup.IsOpen) return;
+                AddAccountStatus.Text = "无法读取本机账号，可手动输入";
+            }
+            AddAccountStatus.Visibility = AddAccountChoices.Children.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void AddAccountChoicesFrom(IEnumerable<string> candidates)
+        {
+            var existing = new HashSet<string>(_rows.Select(row => row.UserName), StringComparer.OrdinalIgnoreCase);
+            existing.UnionWith(AddAccountChoices.Children.OfType<CheckBox>().Select(box => (string)box.Tag));
+            foreach (string name in candidates.Where(name => !string.IsNullOrWhiteSpace(name))
+                         .Select(name => name.Trim()).OrderBy(name => name, StringComparer.OrdinalIgnoreCase))
+            {
+                if (!AccountScope.Allows(name) || !existing.Add(name)) continue;
+                var check = new CheckBox
+                {
+                    Content = name,
+                    Tag = name,
+                    Style = (Style)FindResource("GlassCheckBox"),
+                    Margin = new Thickness(3, 4, 3, 4)
+                };
+                check.Checked += (_, _) => UpdateAddSelection();
+                check.Unchecked += (_, _) => UpdateAddSelection();
+                AddAccountChoices.Children.Add(check);
+            }
+        }
+
+        private void UpdateAddSelection() => BtnAddSelectedAccounts.IsEnabled =
+            AddAccountChoices.Children.OfType<CheckBox>().Any(check => check.IsChecked == true);
+
+        private void AddSelectedUsers_Click(object sender, RoutedEventArgs e)
+        {
+            var selected = AddAccountChoices.Children.OfType<CheckBox>()
+                .Where(check => check.IsChecked == true).Select(check => (string)check.Tag).ToArray();
+            AddAccountPopup.IsOpen = false;
+            AddUsers(selected);
+        }
+
+        private void AddManualUser_Click(object sender, RoutedEventArgs e)
+        {
+            AddAccountPopup.IsOpen = false;
             var dlg = new InputDialogWindow("添加账号",
                 "填 Windows 账号名（例如 A1、A2）", "");
             if (Window.GetWindow(this) is Window owner) dlg.Owner = owner;
@@ -277,32 +367,80 @@ namespace SoulLink.Views
                 return;
             }
 
-            var vm = new UserRowVm { UserName = u, BgiPath = "" };
-            _rows.Add(vm);
-            UserList.Children.Add(BuildRow(vm));
-            SubText.Text = "共 " + _rows.Count + " 个账号";
+            AddUsers([u]);
+        }
+
+        private void AddUsers(IEnumerable<string> names)
+        {
+            var existing = new HashSet<string>(_rows.Select(row => row.UserName), StringComparer.OrdinalIgnoreCase);
+            bool changed = false;
+            foreach (var name in names)
+            {
+                if (!existing.Add(name)) continue;
+                SetUserVisibility(name, true);
+                RememberSelection(name, false);
+                changed = true;
+            }
+            if (!changed) return;
+            ConfigStore.Save(App.Config);
+            Reload();
         }
 
         private void RemoveUser(UserRowVm vm)
         {
-            if (!ThemedMessage.Confirm(Window.GetWindow(this), "移除账号",
-                    "从列表移除「" + vm.UserName + "」？\n\n（只删列表记录，不影响 BGI 文件）"))
+            if (!ThemedMessage.Confirm(Window.GetWindow(this), "移除更新账号",
+                    "将「" + vm.UserName + "」移出 BetterGI 更新列表？可通过「+ 添加」恢复。"))
                 return;
 
-            _rows.Remove(vm);
+            SetUserVisibility(vm.UserName, false);
+            RememberSelection(vm.UserName, false);
+            ConfigStore.Save(App.Config);
             Reload();
         }
 
-        private void SelectAll_Click(object sender, RoutedEventArgs e)
+        private static HashSet<string> HiddenUsers() => new(
+            App.Config.Settings.BgiUpdateUserVisibility?.Where(entry => !entry.Value).Select(entry => entry.Key.Trim()) ?? [],
+            StringComparer.OrdinalIgnoreCase);
+
+        private static void SetUserVisibility(string userName, bool visible)
         {
-            // 只勾选路径有效的（无路径的复选框本身是禁用的）
-            foreach (var r in _rows)
-                if (r.Check != null && r.Check.IsEnabled) r.Check.IsChecked = true;
+            var settings = App.Config.Settings;
+            var visibility = settings.BgiUpdateUserVisibility ??= new(StringComparer.OrdinalIgnoreCase);
+            foreach (string key in visibility.Keys.Where(key => string.Equals(key.Trim(), userName,
+                         StringComparison.OrdinalIgnoreCase)).ToArray())
+                visibility.Remove(key);
+            visibility[userName] = visible;
         }
 
-        private void SelectNone_Click(object sender, RoutedEventArgs e)
+        private static bool RememberSelection(string userName, bool selected)
         {
-            foreach (var r in _rows) if (r.Check != null) r.Check.IsChecked = false;
+            var settings = App.Config.Settings;
+            var deselected = settings.BgiUpdateDeselectedUsers ??= new();
+            if (selected)
+                return deselected.RemoveAll(user => string.Equals(user, userName, StringComparison.OrdinalIgnoreCase)) > 0;
+            if (deselected.Contains(userName, StringComparer.OrdinalIgnoreCase)) return false;
+            deselected.Add(userName);
+            return true;
+        }
+
+        private static void SaveSelection(string userName, bool selected)
+        {
+            if (RememberSelection(userName, selected)) ConfigStore.Save(App.Config);
+        }
+
+        private void SelectAll_Click(object sender, RoutedEventArgs e) => SetAllSelections(true);
+        private void SelectNone_Click(object sender, RoutedEventArgs e) => SetAllSelections(false);
+
+        private void SetAllSelections(bool selected)
+        {
+            bool changed = false;
+            foreach (var row in _rows)
+            {
+                if (row.Check == null || selected && !row.Check.IsEnabled) continue;
+                changed |= RememberSelection(row.UserName, selected);
+                row.Check.IsChecked = selected;
+            }
+            if (changed) ConfigStore.Save(App.Config);
         }
 
         // ══════════ 选包 ══════════

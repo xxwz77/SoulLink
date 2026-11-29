@@ -45,20 +45,21 @@ namespace SoulLink.TaskEdit
 
   TE.group.settingsHtml = function (cfg) {
     cfg = cfg || {};
-    var html = '<details class="card" id="sec-config"><summary>配置组设置 ' +
-      '<span class="badge tag">' + TE.group.SECTIONS.length + ' 个区</span></summary><div class="body">';
-
-    html += '<div class="field"><label>enableShellConfig</label><div class="ctl">' +
-      '<label class="sw"><input type="checkbox" data-cfg="enableShellConfig" data-ct="bool"' +
-      (cfg.enableShellConfig === true ? ' checked' : '') + '><i></i></label>' +
-      '<div class="desc">顶层开关：启用 Shell 配置</div></div></div>';
+    var shell = TE.group.fv(cfg, 'enableShellConfig');
+    var html = '<section id="sec-config"><div class="head"><h2>配置组设置</h2></div>';
+    if (typeof shell === 'boolean') {
+      html += '<div class="card"><div class="body"><div class="field">' +
+        '<label for="gEnableShell">启用 Shell 配置</label><div class="ctl">' +
+        '<label class="sw"><input type="checkbox" id="gEnableShell" data-cfg="enableShellConfig"' +
+        (shell ? ' checked' : '') + '><i></i></label></div></div></div></div>';
+    }
 
     for (var s = 0; s < TE.group.SECTIONS.length; s++) {
       var sec = TE.group.SECTIONS[s];
       var obj = TE.group.walk(cfg, sec.path) || {};
       var keys = Object.keys(obj).length;
-      html += '<details class="card" id="sec-' + sec.id + '" open><summary>' + TE.esc(sec.title) +
-        ' <span class="badge tag">' + keys + ' 键</span></summary><div class="body">';
+      html += '<details class="card" id="sec-' + sec.id + '"'+ (s === 0 && keys ? ' open' : '') +'>' +
+        '<summary>' + TE.esc(sec.title) + '</summary><div class="body">';
       if (sec.note) html += '<div class="desc" style="margin-bottom:8px">' + TE.esc(sec.note) + '</div>';
       if (!keys) {
         html += '<div class="banner warn">该区在配置里不存在（可能是老版本或未启用）。' +
@@ -68,7 +69,7 @@ namespace SoulLink.TaskEdit
       }
       html += '</div></details>';
     }
-    html += '</div></details>';
+    html += '</section>';
     return html;
   };
 
@@ -123,7 +124,7 @@ namespace SoulLink.TaskEdit
 
     TE.$$('[data-cfg]', c).forEach(function (inp) {
       inp.addEventListener('change', function () {
-        cfg[inp.getAttribute('data-cfg')] = inp.checked;
+        TE.group.fvSet(cfg, inp.getAttribute('data-cfg'), inp.checked);
         TE.dirty.mark('group:' + TE.group.name);
       });
     });

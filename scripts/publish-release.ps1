@@ -74,7 +74,7 @@ try {
     $agent = Join-Path $work.FullName 'agent'
     $broker = Join-Path $work.FullName 'broker'
     $built = Join-Path $work.FullName 'tools'
-    New-Item -Type Directory $core, $agent, $broker, $built, "$core/tools", $output -Force | Out-Null
+    New-Item -Type Directory $core, $agent, $broker, $built, "$core/tools", "$core/docs", $output -Force | Out-Null
 
     Build-Package SoulLink.csproj $client @('-f', 'net11.0-windows10.0.26100.0', '-p:BuildReleaseTools=false')
     Build-Package Agent/SoulLink.Agent.csproj "$built/agent" @('-p:BaseIntermediateOutputPath=obj/agent-release/')
@@ -94,14 +94,15 @@ try {
     Get-ChildItem -LiteralPath $client -File | Where-Object {
         $_.Name -match '^(Vortice\..+|SharpGen\..+|Microsoft\.Windows\.UI\.Xaml|e_sqlite3)\.dll$'
     } | ForEach-Object { Copy-Required $_.FullName $core }
-    Copy-Required 'tools/7za/7za.exe' $core
-    Copy-Required 'README.md' $core
-    Copy-Required 'THIRD-PARTY-NOTICES.txt' $core
-    Copy-Required 'scripts/check-runtime.ps1' $core
+    Copy-Required 'tools/7za/7za.exe' "$core/tools"
+    Copy-Required 'README.md' "$core/docs"
+    Copy-Required 'THIRD-PARTY-NOTICES.txt' "$core/docs"
+    Copy-Required 'scripts/check-runtime.ps1' "$core/tools"
+    Set-Content -LiteralPath "$core/tools/SoulLink.InstallLayout.version" -Value '1' -Encoding ascii
     Copy-Required 'docs/web-index.html' $core
     Copy-Required "$built/updater/SoulLink.Updater.exe" $core
-    Copy-Required "$built/rescue/sl-rescue.exe" $core
-    Copy-Required "$built/watchdog/sl-watchdog.exe" $core
+    Copy-Required "$built/rescue/sl-rescue.exe" "$core/tools"
+    Copy-Required "$built/watchdog/sl-watchdog.exe" "$core/tools"
     Copy-Required "$built/taskedit/SoulLink.TaskEdit.exe" $core
     Copy-Required "$built/taskedit/SoulLink.TaskEdit.version" $core
     Copy-Required "$built/broker-setup/SoulLink.BrokerSetup.exe" "$core/tools"

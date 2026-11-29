@@ -291,9 +291,9 @@ body.viewonly header .ver{display:none}
 body.viewonly #liveCount{display:none}
 body.viewonly #scr{width:100%;height:100%;min-height:0;border:0;border-radius:0;
                    display:flex;align-items:center;justify-content:center}
-body.viewonly #scr canvas{width:100%;height:100%;max-width:100%;max-height:100%;
+body.viewonly #scr .live-frame{width:100%;height:100%;max-width:100%;max-height:100%;
                           object-fit:contain;object-position:center;margin:0;display:none}
-body.viewonly #scr canvas.show{display:block}
+body.viewonly #scr .live-frame.show{display:block}
 body.viewonly #viewerBox{background:transparent;box-shadow:none;border:none}
   #viewerBox{background:linear-gradient(150deg,var(--card),var(--card2));
              border:1px solid var(--border);border-radius:14px;
@@ -304,7 +304,7 @@ body.viewonly #viewerBox{background:transparent;box-shadow:none;border:none}
      背景用透明而不是纯黑 —— 纯黑在画面比容器小时会露出黑边。 */
   #scr{position:relative;background:transparent;border-radius:11px;overflow:hidden;
        border:1px solid var(--border);touch-action:none;
-       min-height:220px;   /* ★ canvas 未出首帧时保持容器高度，连接中提示可见，不塌陷空白 */
+       min-height:220px;   /* 首帧前保持容器高度，连接提示仍然可见 */
        /* ★ 2026-11-24：cursor:none —— 画面区不显示本机系统光标（原 cursor:default）。
           远端光标已画进视频帧（WGC IsCursorCaptureEnabled=true，方案见
           AUDIT-20261124-03-CURSOR-UX.md §4.1），再显示本机光标会双影
@@ -315,23 +315,110 @@ body.viewonly #viewerBox{background:transparent;box-shadow:none;border:none}
   #scr button{cursor:pointer}  /* 可点按钮（如重新连接）恢复指针 */
   /* ★ 宽度撑满、高度按比例自适应，并封顶在可视区内。
      历史教训：写成 height:100% 会让图在容器里居中缩小 → 画面变小 + 黑边。 */
-  /* ★ 2026-11-23：JPEG 轮询通路按用户指令整个移除（「很卡很卡」），
-     画面只有 <canvas id="vframe">（WebCodecs 解码直绘）。
-     默认隐藏，JS 在首帧解码成功后加 .show（viewonly 的 display 规则
-     优先级高于这里，见上面的 body.viewonly 块）。 */
-  #scr canvas{display:none;width:100%;height:auto;max-height:70vh;
+  #scr .live-frame{display:none;width:100%;height:auto;max-height:70vh;
               object-fit:contain;pointer-events:none}
-  #scr canvas.show{display:block}
-  #gameControls{position:absolute;inset:0;pointer-events:none;z-index:2}
-  #gameStick,#gameButtons button{pointer-events:auto;touch-action:none;user-select:none;
-    border:1px solid #a9b4cf;color:#fff;background:#141b32a6}
-  #gameStick{position:absolute;left:max(16px,6%);bottom:max(18px,8%);width:clamp(78px,20vw,122px);
-    aspect-ratio:1;border-radius:50%;display:grid;place-items:center}
+  #scr .live-frame.show{display:block}
+  #viewportReset{position:absolute;top:8px;left:max(8px,env(safe-area-inset-left));z-index:4;
+    min-height:34px;background:#151924d9;border-color:#ffffff55;color:white;touch-action:manipulation}
+  body.mobile-stream-fullscreen #viewportReset{top:calc(50px + env(safe-area-inset-top))}
+  #gameControls,#gameButtons{position:absolute;inset:0;pointer-events:none}
+  #gameControls{z-index:2}
+  #gameStick,#gameButtons button{position:absolute;pointer-events:auto;touch-action:none;user-select:none;
+    border:1px solid #a9b4cf;color:#fff;background:#141b32a6;padding:0}
+  #gameStick{left:max(16px,6%);bottom:max(18px,8%);width:clamp(78px,20vw,122px);
+    --game-radius:clamp(39px,10vw,61px);aspect-ratio:1;border-radius:50%;display:grid;place-items:center}
   #gameThumb{width:38%;aspect-ratio:1;border-radius:50%;background:#d8e5ffc9;pointer-events:none}
-  #gameButtons{position:absolute;right:max(16px,5%);bottom:max(18px,8%);
-    display:grid;grid-template-columns:repeat(2,auto);gap:7px}
-  #gameButtons button{width:44px;height:44px;border-radius:13px;font-size:12px}
+  #gameButtons button{right:calc(max(16px,5%) + var(--game-right-offset,0px));
+    bottom:calc(max(18px,8%) + var(--game-bottom-offset,0px));--game-radius:22px;
+    width:44px;height:44px;border-radius:13px;font-size:12px;overflow:hidden;text-overflow:ellipsis;
+    white-space:nowrap;padding:0 2px}
+  #gameButtons button[data-slot="0"],#gameButtons button[data-slot="2"]{--game-right-offset:51px}
+  #gameButtons button[data-slot="0"],#gameButtons button[data-slot="1"]{--game-bottom-offset:51px}
+  #gameControls .positioned{right:auto;bottom:auto;transform:translate(-50%,-50%);
+    left:clamp(min(50%,var(--game-radius)),var(--game-x),100% - var(--game-radius));
+    top:clamp(min(50%,var(--game-radius)),var(--game-y),100% - var(--game-radius))}
   #gameButtons button.pressed{background:#087eaa}
+  #gameControls.editing{pointer-events:auto}
+  #gameControls.editing button{cursor:grab}
+  #gameControls.editing button:active{cursor:grabbing}
+  #gameControls.editing button[aria-pressed="true"]{z-index:1;outline:2px solid #8be5ff;
+    outline-offset:-2px;background:#134265dc}
+  #gameLayoutEditor[hidden]{display:none}
+  #gameLayoutEditBtn,.game-layout-actions .hbtn{touch-action:manipulation}
+  body.viewonly #viewerBox.editing-game-layout{flex-direction:column}
+  body.viewonly #viewerBox.editing-game-layout #scr{flex:1 1 0}
+  #gameLayoutEditor{flex:0 0 auto;width:100%;max-height:45dvh;overflow:auto;
+    padding:8px 12px;border-top:1px solid var(--border);background:var(--card);color:var(--txt);
+    font-size:12px}
+  .game-layout-fields,.game-layout-footer,.game-layout-actions{display:flex;flex-wrap:wrap;gap:6px;
+    align-items:center}
+  .game-layout-fields label{display:grid;gap:3px;flex:1 1 80px;min-width:0;color:var(--txt2)}
+  .game-layout-fields select,.game-layout-fields input{width:100%;min-width:0;min-height:34px;
+    border:1px solid var(--border);border-radius:8px;padding:4px 6px;color:var(--txt);
+    background:var(--card2);font:inherit}
+  .game-layout-fields :disabled,.game-layout-actions :disabled{opacity:.5;cursor:default}
+  .game-layout-footer{margin-top:6px;justify-content:space-between}
+  .game-layout-actions .hbtn{min-height:34px;padding:0 9px;font-size:12px}
+  #gameLayoutHint{margin:0;color:var(--txt2)}
+  body.viewonly #viewerBox.showing-shortcut-dock{flex-direction:column}
+  body.viewonly #viewerBox.showing-shortcut-dock #scr{flex:1 1 0}
+  #shortcutDock{flex:0 0 auto;width:100%;max-height:48dvh;overflow:auto;
+    padding:8px 12px;border-top:1px solid var(--border);background:var(--card);color:var(--txt);
+    font-size:12px;padding-bottom:max(8px,env(safe-area-inset-bottom))}
+  #shortcutDockBtn,.shortcut-chips .hbtn{touch-action:manipulation}
+  .shortcut-chips,.shortcut-modifiers{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  .shortcut-chips .hbtn{max-width:100%;min-height:34px;font-size:12px;overflow:hidden}
+  .shortcut-modifiers label{display:inline-flex;align-items:center;gap:3px;min-height:32px;
+    padding:0 6px;border:1px solid var(--border);border-radius:8px}
+  #shortcutEditor .game-layout-fields{margin-top:6px}
+  #shortcutStatus{margin:0;color:var(--txt2)}
+  #vmouse{position:absolute;width:160px;height:160px;z-index:3;pointer-events:none;
+    transform:translate(-50%,-50%) scale(var(--vmouse-scale,1))}
+  #vmouse[hidden],#vmouse [hidden]{display:none}
+  #vmousePanel{position:absolute;inset:0;pointer-events:none}
+  #vmouse :where(button){position:absolute;display:grid;place-items:center;padding:0;pointer-events:auto;
+    touch-action:none;user-select:none;-webkit-user-select:none;color:#fff6f8;
+    border:1px solid #d8bfc8;background:#352d34d9;font-family:inherit;font-size:11px;font-weight:600}
+  #vmouse button.pressed,#vmouse button:focus-visible{background:#a74060;color:white}
+  #vmouseHandle,#vmouseCenter,#vmouseMiddle,#vmouseClose{border-radius:50%;left:50%;transform:translateX(-50%)}
+  #vmouseHandle{width:42px;height:42px;top:59px}
+  #vmouseCenter{width:68px;height:68px;top:46px;background:#51424cba}
+  #vmouseMiddle,#vmouseClose{width:36px;height:36px}
+  #vmouseMiddle{top:4px}
+  #vmouseClose{bottom:4px;font-size:21px}
+  #vmouseLeft,#vmouseRight{width:46px;height:110px;top:25px;border:0;
+    clip-path:path('M 26 110 A 72 72 0 0 1 26 0 L 45 23 A 42 42 0 0 0 45 87 Z');
+    background:#352d34e6;border-radius:65% 30% 30% 65%}
+  #vmouseLeft{left:8px}
+  #vmouseRight{right:8px;transform:scaleX(-1)}
+  #vmouseRight span{transform:scaleX(-1)}
+  .vmouse-icon{position:relative;display:block;width:12px;height:17px;border:1.5px solid currentColor;border-radius:6px}
+  .vmouse-icon::after{content:'';position:absolute;top:2px;left:50%;width:1.5px;height:5px;
+    border-radius:1px;background:currentColor;transform:translateX(-50%)}
+  #vmouseCenter span{font-size:22px;line-height:1;font-weight:400}
+  #vmousePanel.wheeling button{opacity:0;pointer-events:none}
+  #vmouseWheel{position:absolute;inset:4px;border-radius:50%;border:1px solid #c6aeb7;
+    background:radial-gradient(closest-side,transparent 82%,#3a2c35dd 83%);pointer-events:none}
+  #vmouseWheel::before{content:'';position:absolute;inset:0;border-radius:50%;
+    background:repeating-conic-gradient(#e6d3dc 0deg 2deg,transparent 2deg 15deg);
+    -webkit-mask-image:radial-gradient(closest-side,transparent 87%,#000 88%,#000 93%,transparent 94%);
+    mask-image:radial-gradient(closest-side,transparent 87%,#000 88%,#000 93%,transparent 94%)}
+  #vmouseWheel::after{content:'';position:absolute;top:calc(50% - 6px);left:calc(50% - 4px);width:8px;height:12px;
+    background:#f988a8;border-radius:3px;
+    transform:rotate(var(--vmouse-wheel-angle,-90deg)) translateX(var(--vmouse-wheel-radius,69px))}
+  #vmouseCursor{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+    color:#fff6f8;font-size:24px;line-height:1;text-shadow:0 0 2px #211820;pointer-events:none}
+  #vmouse.edge-layout :is(#vmouseLeft,#vmouseRight,#vmouseMiddle,#vmouseClose){
+    width:36px;height:36px;border:1px solid #d8bfc8;border-radius:10px;clip-path:none;
+    bottom:auto;transform:none}
+  #vmouse.edge-layout #vmouseLeft{top:var(--vmouse-dock-y);left:var(--vmouse-dock-x)}
+  #vmouse.edge-layout #vmouseRight{top:var(--vmouse-dock-y);left:calc(var(--vmouse-dock-x) + 40px);right:auto}
+  #vmouse.edge-layout #vmouseRight span{transform:none}
+  #vmouse.edge-layout #vmouseMiddle{left:var(--vmouse-dock-x);top:calc(var(--vmouse-dock-y) + 40px)}
+  #vmouse.edge-layout #vmouseClose{left:calc(var(--vmouse-dock-x) + 40px);top:calc(var(--vmouse-dock-y) + 40px)}
+  #vmouse.edge-layout #vmouseWheel{inset:auto;left:var(--vmouse-wheel-x);top:var(--vmouse-wheel-y);
+    width:120px;height:120px;--vmouse-wheel-radius:53px}
+  #scr.vmouse-targeting #rcCursor{visibility:hidden}
   /* 占位提示层里的文字不可点（不挡 #scr 的手势），但重连按钮要可点：
      文字层 pointer-events:none，按钮单独恢复 auto。 */
   #ph{position:absolute;inset:0;display:flex;align-items:center;
@@ -348,7 +435,7 @@ body.viewonly #viewerBox{background:transparent;box-shadow:none;border:none}
      客户端合成绘制」：服务端把实际光标位置（GetCursorPos 归一化）随输入响应
      回传 cursor:{nx,ny,visible}，网页画一个自绘十字光标（对齐远端 hotspot，
      不是圆球），延迟 ≈ 输入 RTT 而非画面 444ms。
-     - 几何与 norm() 同源（canvas 实际矩形 + object-fit 黑边），见 frameRect()；
+     - 几何与 norm() 同源（画面实际矩形 + object-fit 黑边），见 frameRect()；
      - pointer-events:none 不挡点击；z-index 与旧蓝球一致；
      - 白色描边 + 半透明黑底，在亮/暗画面上都可见。 */
   #rcCursor{position:absolute;left:0;top:0;width:0;height:0;
@@ -457,8 +544,41 @@ body.viewonly #viewerBox{background:transparent;box-shadow:none;border:none}
       border:1px solid var(--border);background:var(--card);color:var(--txt);
       cursor:pointer;white-space:nowrap;display:inline-flex;
       align-items:center;justify-content:center}
+.hbtn[hidden]{display:none}
 .hbtn:hover{border-color:var(--accent)}
 .hbtn.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+
+body.viewonly.stream-fullscreen{background:#000}
+body.viewonly.stream-fullscreen > header{
+  position:fixed;inset:0 0 auto;justify-content:flex-end;pointer-events:none;
+  padding:max(6px,env(safe-area-inset-top)) max(8px,env(safe-area-inset-right))
+          0 max(8px,env(safe-area-inset-left));
+  background:none;backdrop-filter:none;border:0
+}
+body.viewonly.stream-fullscreen > header > :not(.right),
+body.viewonly.stream-fullscreen #themeBtn{display:none !important}
+body.viewonly.stream-fullscreen #viewctrls{justify-content:flex-end;pointer-events:auto}
+body.viewonly.stream-fullscreen #gameFullscreenBtn{min-height:44px}
+body.viewonly.stream-fullscreen.mobile-stream-fullscreen > header{
+  padding-right:calc(48px + max(8px,env(safe-area-inset-right)))
+}
+body.viewonly.stream-fullscreen.mobile-stream-fullscreen #gameFullscreenBtn{
+  position:absolute;top:max(0px,env(safe-area-inset-top));right:max(0px,env(safe-area-inset-right));
+  width:44px;height:44px;padding:0;border:0;background:transparent;font-size:0;touch-action:manipulation
+}
+body.viewonly.stream-fullscreen.mobile-stream-fullscreen #gameFullscreenBtn::before{
+  content:'×';display:grid;place-items:center;width:24px;height:24px;border-radius:7px;
+  border:1px solid #ffffff55;background:#151924cc;color:#fff;font-size:18px;line-height:1
+}
+#streamRotateHint{display:none}
+@media(orientation:portrait){
+  body.viewonly.stream-fullscreen #streamRotateHint:not([hidden]){
+    display:block;position:absolute;z-index:3;left:50%;transform:translateX(-50%);
+    bottom:12px;bottom:max(12px,env(safe-area-inset-bottom));padding:6px 10px;
+    border-radius:8px;background:#151924e6;color:#fff;font-size:12px;
+    line-height:1.4;white-space:nowrap;pointer-events:none
+  }
+}
 
 /* 可折叠的区块标题（「录像回放」用）：默认收起，点了才取数据 */
 .sect-toggle{cursor:pointer;user-select:none;display:flex;align-items:center;gap:6px}
@@ -714,8 +834,10 @@ main:has(#ledgerPage[style*="block"]){max-width:1160px}
     <span class="pill" id="liveCount">— 在线</span>
         <div class="hdrctrl" id="viewctrls" style="display:none">
       <button id="gameModeBtn" class="hbtn" type="button" aria-pressed="false">游戏模式</button>
+      <button id="gameLayoutEditBtn" class="hbtn" type="button" aria-controls="gameLayoutEditor" aria-expanded="false" hidden>编辑键位</button>
+      <button id="shortcutDockBtn" class="hbtn" type="button" aria-controls="shortcutDock" aria-expanded="false" hidden>快捷键</button>
       <button id="gameEscBtn" class="hbtn" type="button" title="向游戏发送 Esc" hidden>Esc</button>
-      <button id="gameFullscreenBtn" class="hbtn" type="button" title="全屏时使用实体 Esc 键" hidden>全屏</button>
+      <button id="gameFullscreenBtn" class="hbtn" type="button" hidden>全屏</button>
       <button id="pauseBtn" class="hbtn">暂停</button>
       <button id="closeViewer" class="hbtn">收起</button>
       <div class="settingswrap">
@@ -828,10 +950,10 @@ main:has(#ledgerPage[style*="block"]){max-width:1160px}
    <div id="viewerBox">
     <div id="viewerTitle">实时画面</div>
     <div id="scr">
-      <!-- ★ 2026-11-23：画面只有 WebCodecs 解码直绘的 canvas（用户指令：
-           「我压根不需要 jpeg 序列，只要视频流」—— /live 轮询通路已移除）。
-           #ph 是提示层：连接中 / 断开（内部含重连按钮，见 CSS 的 pointer-events）。 -->
-      <canvas id="vframe"></canvas>
+      <canvas id="vframe" class="live-frame"></canvas>
+      <video id="hlsFrame" class="live-frame" muted playsinline preload="none" disablepictureinpicture disableremoteplayback></video>
+      <button id="viewportReset" class="hbtn" type="button" hidden>复位画面</button>
+      <div id="streamRotateHint" role="status" hidden>请旋转手机横屏观看</div>
       <div id="ph"><span id="phtxt">连接中…</span><button id="reconn" class="hbtn" style="display:none">重新连接</button></div>
       <div id="rip"></div>
       <!-- ★ 2026-11-24：#plCursor 蓝球已删（本机鼠标影子，信息量为零）。
@@ -839,15 +961,68 @@ main:has(#ledgerPage[style*="block"]){max-width:1160px}
            见 JS 的 updateRemoteCursor；不跟本机鼠标，无任何本地预测）。 -->
       <div id="rcCursor"><div class="rc-dot"><div class="rc-ring"></div></div></div>
       <div id="gameControls" hidden>
-        <div id="gameStick" aria-label="移动摇杆"><div id="gameThumb"></div></div>
-        <div id="gameButtons">
-          <button type="button" data-game-key="F">交互</button>
-          <button type="button" data-game-key="Space">跳跃</button>
-          <button type="button" data-game-key="E">技能</button>
-          <button type="button" data-game-button="left">攻击</button>
+        <button id="gameStick" type="button" tabindex="-1" aria-label="移动摇杆"><span id="gameThumb"></span></button>
+        <div id="gameButtons"></div>
+      </div>
+      <div id="vmouse" role="group" aria-label="虚拟鼠标" hidden>
+        <button id="vmouseHandle" type="button" data-vmouse="handle" aria-label="展开虚拟鼠标" aria-expanded="false" aria-controls="vmousePanel"><span class="vmouse-icon" aria-hidden="true"></span></button>
+        <div id="vmousePanel" hidden>
+          <button id="vmouseCenter" type="button" data-vmouse="center" aria-label="拖动鼠标光标"></button>
+          <button id="vmouseLeft" type="button" data-vmouse="left" aria-label="鼠标左键"><span aria-hidden="true">左</span></button>
+          <button id="vmouseRight" type="button" data-vmouse="right" aria-label="鼠标右键"><span aria-hidden="true">右</span></button>
+          <button id="vmouseMiddle" type="button" data-vmouse="middle" aria-label="鼠标中键，长按使用滚轮"><span class="vmouse-icon" aria-hidden="true"></span></button>
+          <button id="vmouseClose" type="button" data-vmouse="close" aria-label="收起虚拟鼠标"><span aria-hidden="true">×</span></button>
+          <div id="vmouseWheel" aria-hidden="true" hidden></div>
+          <span id="vmouseCursor" aria-hidden="true">⌖</span>
         </div>
       </div>
     </div>
+    <section id="gameLayoutEditor" aria-label="编辑游戏键位" hidden>
+      <div class="game-layout-fields">
+        <label>控件<select id="gameLayoutControl"></select></label>
+        <label>名称<input id="gameLayoutLabel" type="text" maxlength="12" placeholder="跟随按键" autocomplete="off"></label>
+        <label>按键<select id="gameLayoutKey"></select></label>
+      </div>
+      <div class="game-layout-footer">
+        <p id="gameLayoutHint" role="status">拖动摇杆和按键调整位置</p>
+        <div class="game-layout-actions">
+          <button id="gameLayoutAdd" class="hbtn" type="button">加键</button>
+          <button id="gameLayoutRemove" class="hbtn" type="button">删键</button>
+          <button id="gameLayoutReset" class="hbtn" type="button">恢复默认</button>
+          <button id="gameLayoutReload" class="hbtn" type="button" hidden>重新加载</button>
+          <button id="gameLayoutCancel" class="hbtn" type="button">取消</button>
+          <button id="gameLayoutSave" class="hbtn on" type="button">保存</button>
+        </div>
+      </div>
+    </section>
+    <section id="shortcutDock" aria-label="远控快捷键" hidden>
+      <div id="shortcutChips" class="shortcut-chips"></div>
+      <div id="shortcutEditor" hidden>
+        <div class="game-layout-fields">
+          <label>快捷键<select id="shortcutEntry"></select></label>
+          <label>名称<input id="shortcutLabel" type="text" maxlength="24" placeholder="跟随组合键" autocomplete="off"></label>
+          <label>主键<select id="shortcutMainKey"></select></label>
+        </div>
+        <div id="shortcutModifiers" class="shortcut-modifiers" role="group" aria-label="修饰键">
+          <label><input type="checkbox" value="Ctrl">Ctrl</label>
+          <label><input type="checkbox" value="Alt">Alt</label>
+          <label><input type="checkbox" value="Shift">Shift</label>
+          <label><input type="checkbox" value="Win">Win</label>
+        </div>
+      </div>
+      <div class="game-layout-footer">
+        <p id="shortcutStatus" role="status"></p>
+        <div class="game-layout-actions">
+          <button id="shortcutManage" class="hbtn" type="button">管理</button>
+          <button id="shortcutAdd" class="hbtn" type="button" hidden>添加</button>
+          <button id="shortcutDelete" class="hbtn" type="button" hidden>删除</button>
+          <button id="shortcutReload" class="hbtn" type="button" hidden>重新加载</button>
+          <button id="shortcutCancel" class="hbtn" type="button" hidden>取消</button>
+          <button id="shortcutSave" class="hbtn on" type="button" hidden>保存</button>
+          <button id="shortcutClose" class="hbtn" type="button">收起</button>
+        </div>
+      </div>
+    </section>
     <!-- ★ 3.3.8：这里的操作行已全部移到顶栏（见 <header>）。
          画面区只留视频本身，不再被按钮占掉可视高度。
          原来的「刷新 1/0.5/0.25 秒」也已删除：那个间隔对使用者没有意义。 -->
@@ -1160,6 +1335,7 @@ function renderUsers() {
 function closeViewer() {
   plLifecycleExit();
   stopLive();
+  resetMobileViewport();
   $('player').style.display = 'none';
   const v = $('vid'); v.pause(); v.removeAttribute('src'); v.load();
   cur = null;
@@ -1170,17 +1346,9 @@ function closeViewer() {
   location.hash = '#/';
 }
 
-// ══════════ 视频流播放（2026-11-23 按用户指令重写）══════════════
-//
-// ★★ 用户指令：「我压根不需要 jpeg 序列，只要视频流，上个工作会话还保留它，很卡很卡」。
-//
-//   /live（单帧 JPEG 轮询）通路**整个移除**，不再是降级备胎。
-//   /stream（H.264 Annex-B + WebCodecs）是唯一画面通路：
-//     · 断开 → 画面上明确提示 + 自动退避重连（1s→2s→4s→8s）+ 手动重连按钮；
-//     · 重连是全新的 HTTP 连接，从头等 SPS/IDR 再起播（不从半个 GOP 里捡）；
-//     · 页面隐藏 → 断流省资源；回前台 → 自动重连；
-//     · 暂停 → 断流；继续 → 重连。
-//   （保留的 liveMs/computeLiveMs 只服务鼠标移动节流和设置回显，与拉帧无关。）
+// ══════════ 视频流播放 ══════════
+// 桌面优先用 WebCodecs 解码直连流，移动设备和直连未能起播的桌面用同源 HLS。
+// 暂停或页面隐藏时断流，恢复时重新连接。
 let liveRunning = false;      // 是否处于「应播放」状态（true 时才允许重连）
 // ★ T34：fps 轮询句柄 —— 必须声明在这里（而非函数定义处），
 //   因为 startLive/stopLive 定义在更早位置会引用它；若用后置 let 会落进 TDZ。
@@ -1190,6 +1358,14 @@ let reconnectTimer = null;    // 自动重连的 setTimeout 句柄
 
 const webCodecsSupported = (typeof VideoDecoder !== 'undefined')
     && (typeof EncodedVideoChunk !== 'undefined');
+const mobileOrTablet = navigator.userAgentData?.mobile === true
+    || navigator.userAgentData?.platform === 'Android'
+    || /Android|iPhone|iPad|iPod|Mobile|Tablet|Silk/i.test(navigator.userAgent)
+    || (/Mac/i.test(navigator.platform) && navigator.maxTouchPoints > 1);
+// 记住本页每个账号的起播结果。正常直连过的账号在短暂断线后继续尝试直连。
+const desktopVideoMode = new Map();
+let hlsPlayback = null;
+let hlsLibraryPromise = null;
 
 // ═════════════ 播放器状态必须放在模块级（2026-11-23 修复）═════════════
 //   旧版 h264Gener/h264Reader/dirtyFrame 声明在 pullFrame() 内部，
@@ -1201,8 +1377,7 @@ let h264Abort = null;         // /stream 的 AbortController（取消 fetch 僵�
 let h264Active = false;       // /stream 连接是否在跑
 
 // ── P0 传输层（2026-11-24）流协议版本 ──
-let streamVersion = 1;         // 流协议版本（1=裸 Annex-B；2=length-prefix 帧边界，由 /api/info 下发）
-let streamVersionKnown = false;// 是否已从 /api/info 取到（每会话缓存一次）
+const streamVersionsByBase = new Map();  // 1=裸 Annex-B，2=length-prefix 帧边界
 let _lastIdrReqMs = 0;         // 客户端按需 IDR 限流：上次请求时刻（500ms 最小间隔）
 
 // 收掉当前流（作废回调 + 断开连接），不动画面
@@ -1221,6 +1396,12 @@ function stopH264() {
   $('vframe').classList.remove('show');
 }
 
+function stopHls() {
+  const playback = hlsPlayback;
+  hlsPlayback = null;
+  if (playback) playback.stop();
+}
+
 function stopLive() {
   if (gameModeEnabled) setGameMode(false);
   else {
@@ -1228,9 +1409,17 @@ function stopLive() {
     if (liveRunning || hasHeldInput()) releaseAllInputs();
   }
   liveRunning = false;
+  if (mobileOrTablet) {
+    closeShortcutDock(true);
+    $('shortcutDockBtn').hidden = true;
+  }
+  leaveStreamFullscreen();
+  syncViewportReset();
+  syncVmouseVisibility();
   // ★ T34：停画面就停 fps 轮询（避免后台继续每 2s 请求 /api/info）
   if (typeof stopFpsPolling === 'function') stopFpsPolling();
-  stopH264();                  // 也断掉视频流（旧版漏了，流会在后台一直跑）
+  stopH264();
+  stopHls();
   closeWsInput();              // 断开输入 WebSocket（切账号/暂停时释放，下次输入时按新 base 重建）
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
 }
@@ -1240,38 +1429,74 @@ function startLive() {
   if (!cur) return;
   if (!cur.remoteControlEnabled) { setPh('该账号的网页远控已关闭，请在桌面端的 RDP 通用设置中开启。', false); return; }
   if (!cur.online) { setPh('该账号不在线', false); return; }
+  if (paused) { setPh('已暂停', false); return; }
   liveRunning = true;
-  // ★ T34：开画面就启动 fps 轮询（每 2s 刷新「推送实测 fps」）
-  if (typeof startFpsPolling === 'function') startFpsPolling();
-  failStreak = 0;
-  if (!webCodecsSupported) {
-    // 没有降级通路（用户指令），只能明确告知
-    setPh('当前浏览器不支持 H.264 视频流播放（需要 WebCodecs，请用新版 Chrome/Edge）', false);
-    return;
+  if (mobileOrTablet) {
+    $('shortcutDockBtn').hidden = false;
+    void refreshMobileGameLayout();
   }
+  applyFullscreenUi();
+  syncViewportReset();
+  failStreak = 0;
   setPh('连接中…', false);
-  startStream();
+  if (!document.hidden) startFpsPolling();
+  startPlayback();
+}
+
+function startPlayback() {
+  if (!liveRunning || document.hidden || h264Active || hlsPlayback) return;
+  syncVmouseVisibility();
+  if (useCompatiblePlayback(cur)) startHls();
+  else startStream();
+}
+
+function useCompatiblePlayback(session) {
+  return mobileOrTablet || !webCodecsSupported || desktopVideoMode.get(session.id) === 'hls';
+}
+
+function reconnectDelay() {
+  const firstDelay = mobileOrTablet ? 500 : 1000;
+  return firstDelay * Math.min(Math.pow(2, Math.max(0, failStreak - 1)), 8);
+}
+
+function retryLive(gotFrame) {
+  failStreak++;
+  setPh(gotFrame
+      ? '视频流已断开 · 正在自动重连（' + reconnectDelay() + ' 毫秒后）'
+      : '连接不上视频流（第 ' + failStreak + ' 次）· 正在自动重连', true);
+  scheduleReconnect();
 }
 
 // 断开后自动重连：按失败次数指数退避，正在排队时不重复排
 function scheduleReconnect() {
   if (!liveRunning || reconnectTimer || document.hidden) return;
-  const delay = Math.min(1000 * Math.pow(2, failStreak), 8000);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    if (liveRunning) startStream();
-  }, delay);
+    startPlayback();
+  }, reconnectDelay());
 }
+
+if (mobileOrTablet) window.addEventListener('online', () => {
+  if (!liveRunning || paused || document.hidden) return;
+  if (hlsPlayback?.isStalled()) stopHls();
+  else if (hlsPlayback || reconnectTimer === null) return;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  setPh('网络已恢复 · 正在重连…', false);
+  startPlayback();
+});
 
 // 提示层：msg=null 隐藏；否则显示文本（可选重连按钮）。
 // 半透明底色盖在最后一帧上 —— 用户能看到断开瞬间的画面，而不是黑屏。
-function setPh(msg, showReconn) {
+function setPh(msg, showReconn, buttonText = '重新连接') {
   const ph = $('ph');
   if (!ph) return;
   if (msg === null) { ph.style.display = 'none'; return; }
   ph.style.display = 'flex';
   $('phtxt').textContent = msg;
-  $('reconn').style.display = showReconn ? 'inline-flex' : 'none';
+  const button = $('reconn');
+  button.textContent = buttonText;
+  button.style.display = showReconn ? 'inline-flex' : 'none';
 }
 
 // 手动重连按钮：清退避、立即重连
@@ -1281,8 +1506,200 @@ if (__rc) __rc.onclick = () => {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   failStreak = 0;
   setPh('连接中…', false);
-  startStream();
+  if (hlsPlayback?.playBlocked) hlsPlayback.play();
+  else startPlayback();
 };
+
+function loadHlsLibrary() {
+  if (window.Hls) return Promise.resolve(window.Hls);
+  if (!hlsLibraryPromise) {
+    hlsLibraryPromise = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      const finish = Hls => {
+        clearTimeout(timer);
+        script.onload = script.onerror = null;
+        script.remove();
+        if (Hls) resolve(Hls);
+        else reject(new Error('加载 HLS 播放器失败'));
+      };
+      const timer = setTimeout(finish, 10000);
+      script.src = '/assets/hls.min.js';
+      script.onload = () => finish(window.Hls);
+      script.onerror = () => finish();
+      document.head.appendChild(script);
+    }).catch(error => {
+      hlsLibraryPromise = null;
+      throw error;
+    });
+  }
+  return hlsLibraryPromise;
+}
+
+async function startHls() {
+  const video = $('hlsFrame');
+  const base = '/api/web-hls/' + encodeURIComponent(cur.id);
+  const nativeHls = !!(video.canPlayType('application/vnd.apple.mpegurl')
+      || video.canPlayType('application/x-mpegURL'));
+  const preferNative = nativeHls && /Mac|iPhone|iPad|iPod/i.test(navigator.platform);
+  let hls = null;
+  let viewerUrl = null;
+  let watchTimer = null;
+  let watchPosition = 0;
+  let watchStartedAt = 0;
+  let gotFrame = false;
+  const playback = { play, stop, isStalled, playBlocked: false };
+  hlsPlayback = playback;
+
+  function clearWatch() {
+    clearTimeout(watchTimer);
+    watchTimer = null;
+  }
+
+  function watch() {
+    if (hlsPlayback !== playback || watchTimer !== null || playback.playBlocked) return;
+    watchPosition = video.currentTime;
+    if (mobileOrTablet) watchStartedAt = performance.now();
+    const delay = gotFrame ? (mobileOrTablet ? 5000 : 15000) : 45000;
+    watchTimer = setTimeout(() => {
+      if (mobileOrTablet && gotFrame && video.currentTime !== watchPosition) {
+        clearWatch();
+        return;
+      }
+      fail('HLS 视频加载超时');
+    }, delay);
+  }
+
+  function isStalled() {
+    if (!gotFrame || watchTimer === null || playback.playBlocked || video.paused ||
+        video.currentTime !== watchPosition) return false;
+    // 预加载停滞时可能仍在播缓冲帧，至少观察一小段时间再重连。
+    return video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA || performance.now() - watchStartedAt >= 500;
+  }
+
+  function fail(error, status) {
+    if (hlsPlayback !== playback) return;
+    console.warn('[HLS]', error);
+    if (status === 401 || status === 403) {
+      stopLive();
+      setPh('网页远控已关闭或没有观看权限。', false);
+      return;
+    }
+    stopHls();
+    retryLive(gotFrame);
+  }
+
+  function onPlaying() {
+    if (hlsPlayback !== playback) return;
+    clearWatch();
+    playback.playBlocked = false;
+    gotFrame = true;
+    failStreak = 0;
+    setPh(null, false);
+  }
+
+  function onVideoError() { fail(video.error || 'HLS 视频已断开'); }
+
+  function onTimeUpdate() {
+    if (gotFrame && watchTimer !== null && video.currentTime > watchPosition) clearWatch();
+  }
+
+  function play() {
+    if (hlsPlayback !== playback) return;
+    playback.playBlocked = false;
+    watch();
+    video.play().catch(error => {
+      if (hlsPlayback !== playback || error.name === 'AbortError') return;
+      if (error.name === 'NotAllowedError') {
+        playback.playBlocked = true;
+        clearWatch();
+        setPh('请点击播放视频', true, '播放视频');
+      } else fail(error);
+    });
+  }
+
+  function stop() {
+    clearWatch();
+    if (viewerUrl) closeHlsViewer(viewerUrl);
+    video.removeEventListener('playing', onPlaying);
+    video.removeEventListener('timeupdate', onTimeUpdate);
+    video.removeEventListener('waiting', watch);
+    video.removeEventListener('stalled', watch);
+    video.removeEventListener('error', onVideoError);
+    video.removeEventListener('ended', onVideoError);
+    if (hls) hls.destroy();
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    video.classList.remove('show');
+  }
+
+  try {
+    let Hls;
+    if (!preferNative && (window.MediaSource || window.ManagedMediaSource || window.WebKitMediaSource)) {
+      try { Hls = await loadHlsLibrary(); }
+      catch (error) { if (!nativeHls) throw error; }
+    }
+    if (hlsPlayback !== playback) return;
+    const useHlsLibrary = Hls?.isSupported();
+    if (!nativeHls && !useHlsLibrary) {
+      stopLive();
+      setPh('当前浏览器不支持兼容视频播放。', false);
+      return;
+    }
+    watch();
+    const response = await fetch(base + '/watch', {
+      method: 'POST', headers: { 'X-SoulLink-Web-Viewer': '1' }, cache: 'no-store',
+    });
+    if (!response.ok) { fail('HLS 直播暂不可用', response.status); return; }
+    const { url } = await response.json();
+    if (typeof url !== 'string' || !url.startsWith(base + '/') || !url.endsWith('/index.m3u8')) {
+      throw new Error('HLS 清单地址无效');
+    }
+    if (hlsPlayback !== playback) {
+      closeHlsViewer(url);
+      return;
+    }
+    viewerUrl = url;
+    clearWatch();
+    video.addEventListener('playing', onPlaying);
+    video.addEventListener('timeupdate', onTimeUpdate);
+    video.addEventListener('waiting', watch);
+    video.addEventListener('stalled', watch);
+    video.addEventListener('error', onVideoError);
+    video.addEventListener('ended', onVideoError);
+    video.muted = true;
+    video.classList.add('show');  // Safari 的内联自动播放要求视频可见
+    watch();
+    if (useHlsLibrary) {
+      // 首次请求清单时可能还在启动视频流及等待第一个完整分段。
+      hls = new Hls({
+        manifestLoadPolicy: {
+          default: { ...Hls.DefaultConfig.manifestLoadPolicy.default, maxLoadTimeMs: 42000, timeoutRetry: null },
+        },
+      });
+      hls.on(Hls.Events.MEDIA_ATTACHED, () => {
+        if (hlsPlayback === playback) hls.loadSource(url);
+      });
+      hls.on(Hls.Events.MANIFEST_PARSED, play);
+      hls.on(Hls.Events.ERROR, (_, data) => {
+        if (data.fatal) fail(data.details, data.response?.code);
+        else if (mobileOrTablet && gotFrame && data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR) watch();
+      });
+      hls.attachMedia(video);
+    } else {
+      video.src = url;
+      play();
+    }
+  } catch (error) {
+    fail(error);
+  }
+}
+
+function closeHlsViewer(url) {
+  fetch(url.replace(/index\.m3u8$/, 'close'), {
+    method: 'POST', headers: { 'X-SoulLink-Web-Viewer': '1' }, keepalive: true,
+  }).catch(() => {});
+}
 
 // ── 直连代理（3.3.5）───────────────────────────────────────────
 //   用户在局域网里访问 http://主机:10800，但画面/按键直连代理的端口：
@@ -1301,20 +1718,28 @@ function directBase(sess) {
 // ── P0 传输层（2026-11-24）：流协议版本协商 ──
 //   从 /api/info 读 streamVersion（2 = 帧边界 length-prefix），每会话缓存一次。
 //   无直连端口（base 为空，走主程序代理）时不询问，保持旧协议。
-async function resolveStreamVersion() {
-  if (streamVersionKnown) return streamVersion;
+async function resolveStreamVersion(base, token, signal) {
+  if (!base) return 1;
+  if (streamVersionsByBase.has(base)) return streamVersionsByBase.get(base);
+  const probe = new AbortController();
+  const cancelProbe = () => probe.abort();
+  signal.addEventListener('abort', cancelProbe, { once: true });
+  const timer = setTimeout(cancelProbe, 3000);
   try {
-    const base = directBase(cur);
-    if (base) {
-      const headers = {};
-      if (directToken()) headers['X-SoulLink-Token'] = directToken();
-      const r = await fetch(base + '/api/info', { headers });
-      const d = await r.json();
-      if (d && typeof d.streamVersion === 'number' && d.streamVersion >= 2) streamVersion = d.streamVersion;
+    const headers = token ? { 'X-SoulLink-Token': token } : {};
+    const r = await fetch(base + '/api/info', { headers, signal: probe.signal });
+    if (r.ok) {
+      const info = await r.json();
+      const version = typeof info?.streamVersion === 'number' && info.streamVersion >= 2 ? 2 : 1;
+      streamVersionsByBase.set(base, version);
+      return version;
     }
-  } catch (e) { /* /api/info 失败 → 保持旧协议 */ }
-  streamVersionKnown = true;
-  return streamVersion;
+  } catch (e) { /* /api/info 失败 → 本轮用旧协议 */ }
+  finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', cancelProbe);
+  }
+  return 1;
 }
 
 // ── P0 传输层（2026-11-24）：客户端按需 IDR（限流 500ms，与服务端 300ms 双保险）──
@@ -1519,12 +1944,15 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
     if (!cur?.remoteControlEnabled || document.hidden) return;
     const myGen = ++h264Gen;
     h264Active = true;
+    const accountId = cur.id;
     const base = directBase(cur);
     const tok = directToken();
+    const ac = new AbortController();
+    h264Abort = ac;
     // ★ P0 传输层（2026-11-24）：帧边界协商。agent 支持 streamVersion>=2 时走
     //   /stream?v=2（4 字节大端长度前缀），网页端按长度切帧、不再扫起始码。
-    await resolveStreamVersion();
-    const framed = !!(base && streamVersion >= 2);
+    const framed = (await resolveStreamVersion(base, tok, ac.signal)) >= 2;
+    if (myGen !== h264Gen) return;
     let q = (base && tok) ? '?token=' + encodeURIComponent(tok) : '';
     if (framed) q += (q ? '&' : '?') + 'v=2';
     const url = (base || '') + '/stream' + q;
@@ -1551,20 +1979,22 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
     const frameMetrics = { decoded: 0, decodedAt: [], renderMs: [], queueAtOutput: [], presented: 0 };
     window.__slVideoMetrics = frameMetrics;
     const canvas = $('vframe');
-    // 呈现层：优先 WebGL2（零回读），不可用才回退 2D drawImage
-    const glR = getGlRenderer(canvas);
-    const ctx = glR ? null : canvas.getContext('2d', { alpha: false });
-
-    // 失败 = 停流 + 提示 + 自动退避重连（没有 JPEG 降级，用户指令移除）
     const fail = (msg, e) => {
       if (myGen !== h264Gen) return;      // 已换代：静默退出，别干扰新流
       if (e) console.warn(msg, e); else console.warn(msg);
-      abortStream();                        // 只收流，画面留着（冻结在最后一帧）
-      setPh(gotFrame
-          ? '视频流已断开 · 正在自动重连（' + Math.min(1000 * Math.pow(2, failStreak), 8000) + 'ms 后）'
-          : '连接不上视频流（第 ' + (failStreak + 1) + ' 次）· 正在自动重连', true);
-      failStreak++;
-      scheduleReconnect();
+      if (!desktopVideoMode.has(accountId)) {
+        stopH264();
+        desktopVideoMode.set(accountId, 'hls');
+        if (hasHeldInput()) releaseAllInputs();
+        closeWsInput();
+        stopFpsPolling();
+        refreshCaptureBackend();
+        setPh('正在连接兼容视频流…', false);
+        startPlayback();
+        return;
+      }
+      abortStream();  // 只收流，画面冻结在最后一帧
+      retryLive(gotFrame);
     };
 
     // ★ P0 传输层（2026-11-24）：从 SPS 解析 codec 并 configure（framed/裸流共用）。
@@ -1616,6 +2046,10 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
     }
 
     try {
+      // 呈现层优先 WebGL2，不可用时使用 2D drawImage。
+      const glR = getGlRenderer(canvas);
+      const ctx = glR ? null : canvas.getContext('2d', { alpha: false });
+      if (!glR && !ctx) throw new Error('无法创建画面绘制上下文');
       decoder = new VideoDecoder({
         output: (frame) => {
           if (myGen !== h264Gen) { frame.close(); return; }
@@ -1631,7 +2065,7 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
               canvas.height = frame.displayHeight;
             }
             if (glR) glR.draw(frame, canvas.width, canvas.height);
-            else if (ctx) ctx.drawImage(frame, 0, 0);
+            else ctx.drawImage(frame, 0, 0);
             const renderedAt = performance.now();
             frameMetrics.renderMs.push(renderedAt - outputAt);
             if (frameMetrics.renderMs.length > 512) frameMetrics.renderMs.shift();
@@ -1642,8 +2076,11 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
             lastFrameAt = Date.now();     // 真的画出一帧 → 重置画面看门狗
             if (!gotFrame) {
               gotFrame = true;
+              desktopVideoMode.set(accountId, 'direct');
               failStreak = 0;             // 出画面了，失败计数清零
             }
+          } catch (e) {
+            fail('[H264] 绘制画面失败:', e);
           } finally { frame.close(); }
         },
         error: (e) => {
@@ -1662,8 +2099,6 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
       //   旧版 await fetch 无 signal，若服务端 SYN 后不吐首字节（半开/编码器卡死），
       //   fetch 永久 pending，abortStream 里 reader.cancel() 只能取消「已拿到 body 的
       //   reader」，卡在 fetch 阶段无法取消 → 僵尸连接 + h264Active 卡 true。
-      const ac = new AbortController();
-      h264Abort = ac;
       const FIRST_BYTE_MS = 30000;   // 覆盖服务端最长 25s 冷启动首帧等待
       let firstByteTimer = setTimeout(() => {
         if (myGen === h264Gen) {
@@ -1677,9 +2112,9 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
       } finally {
         clearTimeout(firstByteTimer);
       }
-      if (myGen !== h264Gen) { try { resp && resp.body && resp.body.cancel(); } catch (e) {} return; }
+      if (myGen !== h264Gen) { resp.body?.cancel().catch(() => {}); return; }
       if (resp.status === 403) {
-        try { await resp.body?.cancel(); } catch (e) {}
+        resp.body?.cancel().catch(() => {});
         stopLive();
         setPh('网页远控已关闭或没有观看权限。', false);
         return;
@@ -2141,17 +2576,20 @@ function pumpWs() {
 
 async function postInputRaw(body, httpOnly, session = cur, keepalive = false) {
   if (!session?.remoteControlEnabled) return null;
-  const base = directBase(session);
+  const compatible = useCompatiblePlayback(session);
+  const base = compatible ? '' : directBase(session);
   const fullBody = Object.assign({}, body, base ? { sid: session.sessionId } : {});
   // Use HTTP for unload/release cleanup even if the active socket is closing.
-  if (!httpOnly && session === cur) {
+  if (base && !httpOnly && session === cur) {
     const ws = getWsInput();
     if (ws && ws.readyState === WebSocket.OPEN) {
       return await wsSend(fullBody);
     }
   }
-  const url = base ? (base + '/api/input') : ('/api/input?sid=' + session.sessionId);
+  const url = compatible ? '/api/web-hls/' + encodeURIComponent(session.id) + '/input'
+    : base ? base + '/api/input' : '/api/input?sid=' + session.sessionId;
   const headers = { 'Content-Type': 'application/json' };
+  if (compatible) headers['X-SoulLink-Web-Input'] = '1';
   if (base && directToken()) headers['X-SoulLink-Token'] = directToken();
   const r = await fetch(url, {
     method: 'POST', headers: headers,
@@ -2176,7 +2614,7 @@ function consumeCursorEcho(resp) {
 
 // 通用发送（仍可 await 结果；wheel/key/moverel 等非保序、非高频动作沿用）
 async function sendInput(action, nx, ny, extra) {
-  if (!cur) return null;
+  if (!cur || gameLayoutDraft) return null;
   try {
     const resp = await postInputRaw(Object.assign({ action, x: nx, y: ny }, extra || {}));
     consumeCursorEcho(resp);
@@ -2193,7 +2631,7 @@ let inputSending = false;      // 队列是否正在发送头部
 const INPUT_RETRYABLE = new Set(['up', 'keyup', 'releaseall']);
 
 function sendInputOrdered(action, nx, ny, extra) {
-  if (!cur) return Promise.resolve(null);
+  if (!cur || gameLayoutDraft) return Promise.resolve(null);
   if (gameModeEnabled && lookAcc.timer) flushLook();
   const body = Object.assign({ action, x: nx, y: ny }, extra || {});
   if (action === 'up' || action === 'releaseall') {
@@ -2243,7 +2681,7 @@ function pumpInput() {
 
 // 单向发送：fire-and-forget，不等回包（move/moverel 高频位移专用）
 function sendInputNoWait(action, nx, ny, extra) {
-  if (!cur) return;
+  if (!cur || gameLayoutDraft) return;
   const body = Object.assign({ action, x: nx, y: ny }, extra || {});
   if (action === 'moverel' && typeof body.dx === 'number' && typeof body.dy === 'number') {
     window.__slInputSamples = window.__slInputSamples || [];
@@ -2292,6 +2730,9 @@ ensureHeldHeartbeat();
 // ★ 释放所有按住的键：切后台/刷新/关页时兜底（防「松手远端没松开」）。
 function releaseAllInputs(unloading = false) {
   const session = cur;
+  if (mobileOrTablet) clearViewportTouches();
+  clearVmouseGesture(false);
+  setVmouseExpanded(false);
   clearGameInput();
   if (look?.tapTimer) clearTimeout(look.tapTimer);
   look = null;
@@ -2318,23 +2759,14 @@ function releaseAllInputs(unloading = false) {
 }
 
 function norm(e) {
-  // ★ 画面唯一来源是 <canvas id="vframe">（JPEG img 已随轮询通路一起移除）。
-  //   canvas.width/height 是解码帧的原始分辨率；还没出画面时退回 16:9 兜底，
-  //   此时点击坐标本来就不该生效（ph 提示层挡着）。
-  const cv = $('vframe');
-  const iw = (cv && cv.width > 0) ? cv.width : 16;
-  const ih = (cv && cv.height > 0) ? cv.height : 9;
-  // ★ 2026-11-24 修落点偏移：用 canvas 自身实际显示矩形（含 max-height 夹住 +
-  //   object-fit letterbox 黑边），而非 #scr 的 rect。#scr 高度可能 > canvas 显示高度，
-  //   旧实现按 #scr 算居中偏移 → 纵向落点系统性偏移（见 CURSOR-AND-POINTER-LOCK）。
-  const rect = cv && cv.classList.contains('show') ? cv.getBoundingClientRect() : $('scr').getBoundingClientRect();
-  // canvas 内 object-fit:contain 的黑边：视频内容区 = min(rect.w, rect.h * 比例)
-  const dwContent = Math.min(rect.width, rect.height * iw / ih);
-  const dhContent = Math.min(rect.height, rect.width * ih / iw);
-  const ox = (rect.width - dwContent) / 2, oy = (rect.height - dhContent) / 2;
-  const cx = (e.touches ? e.touches[0].clientX : e.clientX) - rect.left - ox;
-  const cy = (e.touches ? e.touches[0].clientY : e.clientY) - rect.top - oy;
-  return { nx: Math.max(0, Math.min(1, cx / dwContent)), ny: Math.max(0, Math.min(1, cy / dhContent)) };
+  const { clientX, clientY } = e.touches ? e.touches[0] : e;
+  return normalizeFramePoint(clientX, clientY, frameRect());
+}
+
+function normalizeFramePoint(clientX, clientY, { rect, ox, oy, dwContent, dhContent }) {
+  const cx = clientX - rect.left - ox;
+  const cy = clientY - rect.top - oy;
+  return { nx: Math.max(0, Math.min(1, cx / (dwContent || 1))), ny: Math.max(0, Math.min(1, cy / (dhContent || 1))) };
 }
 
 // ══════════ 远端光标回显（2026-11-24，替代已删的 #plCursor 蓝球）═════════════
@@ -2350,25 +2782,35 @@ function norm(e) {
 //     · 节流跟随 moverel/move 的既有 8ms latest-wins 节奏，无新定时器
 //       （性能约束：不新建周期任务）。
 function frameRect() {
-  // 从 norm() 提取的公共几何：canvas 实际显示矩形 + object-fit:contain 黑边。
-  const cv = $('vframe');
-  const iw = (cv && cv.width > 0) ? cv.width : 16;
-  const ih = (cv && cv.height > 0) ? cv.height : 9;
-  const rect = cv && cv.classList.contains('show') ? cv.getBoundingClientRect() : $('scr').getBoundingClientRect();
-  const dwContent = Math.min(rect.width, rect.height * iw / ih);
-  const dhContent = Math.min(rect.height, rect.width * ih / iw);
+  // 点击落点和光标回显使用同一个画面矩形，扣除 object-fit:contain 的黑边。
+  const video = $('hlsFrame');
+  const canvas = $('vframe');
+  const showVideo = video.classList.contains('show');
+  const frame = showVideo ? video : canvas;
+  const iw = showVideo ? video.videoWidth : canvas.width;
+  const ih = showVideo ? video.videoHeight : canvas.height;
+  const rect = (frame.classList.contains('show') ? frame : $('scr')).getBoundingClientRect();
+  return containFrame(rect, iw, ih);
+}
+
+function containFrame(rect, iw, ih) {
+  const aspectRatio = iw > 0 && ih > 0 ? iw / ih : 16 / 9;
+  const dwContent = Math.min(rect.width, rect.height * aspectRatio);
+  const dhContent = Math.min(rect.height, rect.width / aspectRatio);
   const ox = (rect.width - dwContent) / 2, oy = (rect.height - dhContent) / 2;
   return { rect, ox, oy, dwContent, dhContent };
 }
 const rcCursorEl = $('rcCursor');
 let rcCursorVisible = false;      // 远端光标当前是否可见（visible:false 时隐藏）
+let mobileRemoteCursor = null;
 function updateRemoteCursor(nx, ny, visible) {
   if (!rcCursorEl) return;
-  if (visible === false) { rcCursorEl.style.display = 'none'; rcCursorVisible = false; return; }
+  if (visible === false) { hideRemoteCursor(); return; }
+  if (mobileOrTablet) mobileRemoteCursor = { nx, ny };
   // ★ 2026-11-24 修复「点一下光标跳到右上角」：
   //   rcCursor 是 #scr 的绝对定位子元素，所以位移基准必须用 #scr 的矩形；
-  //   而画面内容（canvas 显示区域 + object-fit:contain 黑边）要用 #vframe 的矩形算。
-  //   旧实现把两者混用：frameRect() 返回的是 #vframe 的 rect（视口坐标），
+  //   而画面内容（视频显示区域 + object-fit:contain 黑边）要用画面元素的矩形算。
+  //   旧实现把两者混用：frameRect() 返回的是画面元素的 rect（视口坐标），
   //   又拿它减 #scr.left 再加进 translate —— 当 canvas 不是从 #scr 左上角铺满时，
   //   系数完全错位，光标就飞到角落。
   //   正确做法：全部换算到 #scr 的局部坐标系再定位。
@@ -2386,6 +2828,7 @@ function updateRemoteCursor(nx, ny, visible) {
 function hideRemoteCursor() {
   if (rcCursorEl) rcCursorEl.style.display = 'none';
   rcCursorVisible = false;
+  mobileRemoteCursor = null;
 }
 
 function ripple(e) {
@@ -2421,6 +2864,32 @@ applyMouseMode();
 
 // ══════════ Pointer Lock（桌面鼠标转视角，2026-11-23）═════════════
 // Game mode remains selected while browser capture is temporarily suspended.
+const vmouse = $('vmouse');
+const vmousePanel = $('vmousePanel');
+const vmouseHandle = $('vmouseHandle');
+const vmouseWheel = $('vmouseWheel');
+const viewportReset = $('viewportReset');
+const mobileVideo = $('hlsFrame');
+const mobileViewport = { scale: 1, nx: .5, ny: .5 };
+const viewportTouches = new Map();
+let viewportPinching = false;
+let viewportLastTouchPair = null;
+let viewportAnimation = null;
+let vmousePanAnimation = null;
+let vmousePanTime = null;
+const VMOUSE_POSITION_KEY = 'sl_vmouse_pos';
+const VMOUSE_TAP_THRESHOLD = 8;
+const VMOUSE_PANEL_SIZE = 160;
+let vmousePosition = { x: .82, y: .62 };
+let vmousePoint = null;
+let vmouseTarget = null;
+let vmouseDockSide = '';
+let vmouseGesture = null;
+try {
+  const saved = JSON.parse(localStorage.getItem(VMOUSE_POSITION_KEY));
+  if (Number.isFinite(saved?.x) && Number.isFinite(saved?.y)) vmousePosition = saved;
+} catch (e) {}
+
 const PL_SENS_KEY = 'sl_pl_sens';
 const PL_ESC_KEY = 'sl_pl_escape';
 const PL_SUPPORTED = ('pointerLockElement' in document) && ('requestPointerLock' in document.body);
@@ -2428,8 +2897,10 @@ let pointerLocked = false;
 let plLockPending = false;
 let gameModeEnabled = false;
 let gameTouch = matchMedia('(pointer: coarse)').matches;
+let streamFullscreen = null;
 let gameLook = null;
 let gameStickPointer = null;
+let gameLayoutDraft = null;
 const gameKeys = new Map(); // Source (physical key, joystick, or button) -> held key names.
 const gameButtons = new Map();
 const gameKeyboard = navigator.keyboard;
@@ -2440,8 +2911,8 @@ const GAME_EXIT_HOLD_MS = 650;
 
 function syncGameEscapeLock() {
   if (!gameKeyboard?.lock) return;
-  if (!gameModeEnabled || !kbMode || document.fullscreenElement !== document.documentElement ||
-      document.hidden) {
+  if (!gameModeEnabled || !kbMode || usesStreamFullscreen() ||
+      document.fullscreenElement !== document.documentElement || document.hidden) {
     if (gameEscapeRequest || gameEscapeLocked) gameKeyboard.unlock();
     gameEscapeRequest = null;
     gameEscapeLocked = false;
@@ -2460,13 +2931,30 @@ function syncGameEscapeLock() {
 }
 
 function sendGameEscape() {
-  if (gameModeEnabled && liveRunning && !paused) {
+  if (gameModeEnabled && liveRunning && !paused && !gameLayoutDraft) {
     sendInputOrdered('key', -1, -1, { key: 'Esc' });
   }
 }
 
+function usesStreamFullscreen() {
+  return mobileOrTablet || gameTouch;
+}
+
 function canUseGameFullscreen() {
-  return !gameTouch && !!gameKeyboard?.lock && document.fullscreenEnabled;
+  return !usesStreamFullscreen() && !!gameKeyboard?.lock && document.fullscreenEnabled;
+}
+
+function applyFullscreenUi() {
+  const button = $('gameFullscreenBtn');
+  const mobile = usesStreamFullscreen();
+  button.hidden = mobile ? !liveRunning : !gameModeEnabled || !canUseGameFullscreen();
+  const label = streamFullscreen || document.fullscreenElement ? '退出全屏' : '全屏';
+  button.textContent = label;
+  button.setAttribute('aria-label', label);
+  button.title = mobile ? '' : '全屏时使用实体 Esc 键';
+  document.body.classList.toggle('stream-fullscreen', !!streamFullscreen);
+  document.body.classList.toggle('mobile-stream-fullscreen', mobileOrTablet && !!streamFullscreen);
+  $('streamRotateHint').hidden = !streamFullscreen?.showRotateHint || gameLayoutDraft !== null;
 }
 
 function applyGameModeUi() {
@@ -2475,15 +2963,24 @@ function applyGameModeUi() {
   button.setAttribute('aria-pressed', gameModeEnabled ? 'true' : 'false');
   button.textContent = gameModeEnabled ? '退出游戏模式' : '游戏模式';
   button.title = gameModeEnabled ? gameInputStatus() : '启用持续按键与相对鼠标控制';
-  $('gameControls').hidden = !gameModeEnabled || !gameTouch;
-  $('gameEscBtn').hidden = !gameModeEnabled;
-  const fullscreen = $('gameFullscreenBtn');
-  fullscreen.hidden = !gameModeEnabled || !canUseGameFullscreen();
-  fullscreen.textContent = document.fullscreenElement ? '退出全屏' : '全屏';
+  const editing = gameLayoutDraft !== null;
+  $('gameControls').hidden = !gameModeEnabled || (!gameTouch && !editing);
+  $('gameControls').classList.toggle('editing', editing);
+  $('viewerBox').classList.toggle('editing-game-layout', editing);
+  $('gameLayoutEditor').hidden = !editing;
+  const editorButton = $('gameLayoutEditBtn');
+  editorButton.hidden = !gameModeEnabled;
+  editorButton.classList.toggle('on', editing);
+  editorButton.setAttribute('aria-expanded', String(editing));
+  $('gameEscBtn').hidden = !gameModeEnabled || editing;
+  applyFullscreenUi();
   updateGameInputBadge();
+  syncViewportReset();
+  syncVmouseVisibility();
 }
 
 function gameInputStatus() {
+  if (gameLayoutDraft) return '正在编辑键位';
   if (!kbMode) return '点击画面恢复控制';
   if (gameEscapeLocked) return 'Esc 短按发送 · 长按退出';
   if (pointerLocked) return '鼠标已锁定 · Esc 释放';
@@ -2502,10 +2999,11 @@ function setGameMode(enabled) {
   gameModeEnabled = enabled;
   if (enabled) setKbMode(true);
   else {
+    closeGameLayoutEdit(false);
     plLifecycleExit();
     releaseAllInputs();
     setKbMode(false);
-    if (document.fullscreenElement === document.documentElement) {
+    if (!streamFullscreen && document.fullscreenElement === document.documentElement) {
       document.exitFullscreen().catch(() => {});
     }
   }
@@ -2532,20 +3030,80 @@ async function enterGameFullscreen() {
   } catch { /* The windowed Esc button remains available. */ }
 }
 
+function unlockStreamOrientation(orientation) {
+  try { orientation?.unlock(); } catch { /* The browser may already have unlocked. */ }
+}
+
+async function enterStreamFullscreen() {
+  if (!liveRunning || streamFullscreen) return;
+  const fullscreen = { orientation: null, showRotateHint: false };
+  streamFullscreen = fullscreen;
+  applyFullscreenUi();
+
+  const root = document.documentElement;
+  try {
+    if (document.fullscreenEnabled && root.requestFullscreen) {
+      await root.requestFullscreen();
+      if (streamFullscreen !== fullscreen) {
+        if (!streamFullscreen && document.fullscreenElement === root) await document.exitFullscreen();
+        return;
+      }
+
+      const orientation = mobileOrTablet ? screen.orientation : null;
+      if (document.fullscreenElement === root && typeof orientation?.lock === 'function' &&
+          typeof orientation.unlock === 'function') {
+        fullscreen.orientation = orientation;
+        await orientation.lock('landscape');
+        if (streamFullscreen !== fullscreen && !streamFullscreen?.orientation) unlockStreamOrientation(orientation);
+        return;
+      }
+    }
+  } catch {
+    fullscreen.orientation = null;
+  }
+
+  if (mobileOrTablet && streamFullscreen === fullscreen) {
+    fullscreen.showRotateHint = true;
+    applyFullscreenUi();
+  }
+}
+
+function clearStreamFullscreen() {
+  const fullscreen = streamFullscreen;
+  streamFullscreen = null;
+  unlockStreamOrientation(fullscreen?.orientation);
+  return !!fullscreen;
+}
+
+function leaveStreamFullscreen() {
+  const wasFullscreen = clearStreamFullscreen();
+  applyFullscreenUi();
+  if (wasFullscreen && document.fullscreenElement === document.documentElement) {
+    document.exitFullscreen().catch(() => {});
+  }
+}
+
 $('gameModeBtn').onclick = e => {
+  if (gameLayoutDraft && !cancelGameLayoutEdit()) return;
+  if (e.pointerType === 'touch') gameTouch = true;
   setGameMode(!gameModeEnabled);
-  if (!gameModeEnabled || e.pointerType === 'touch' || gameTouch) return;
+  if (!gameModeEnabled || e.pointerType === 'touch' || usesStreamFullscreen()) return;
   // Fullscreen consumes the click's activation, so request pointer lock first.
   requestGamePointerLock();
   void enterGameFullscreen();
 };
 $('gameEscBtn').onclick = sendGameEscape;
 $('gameFullscreenBtn').onclick = () => {
-  if (!gameModeEnabled) return;
-  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  else void enterGameFullscreen();
+  if (usesStreamFullscreen()) {
+    if (streamFullscreen) leaveStreamFullscreen();
+    else void enterStreamFullscreen();
+  } else if (gameModeEnabled) {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else void enterGameFullscreen();
+  }
 };
 document.addEventListener('fullscreenchange', () => {
+  if (!document.fullscreenElement) clearStreamFullscreen();
   if (gameModeEnabled && !document.fullscreenElement) suspendGameInput();
   else syncGameEscapeLock();
   applyGameModeUi();
@@ -2565,13 +3123,13 @@ function setGameKeys(source, keys) {
       sendInputOrdered('keydown', -1, -1, { key });
 }
 
-function setGameButton(source, button, pressed) {
+function setGameButton(source, button, pressed, target) {
   if (pressed === gameButtons.has(source)) return;
   const held = () => [...gameButtons.values()].includes(button);
   const before = held();
   if (pressed) gameButtons.set(source, button);
   else gameButtons.delete(source);
-  if (before !== held()) sendInputOrdered(pressed ? 'down' : 'up', -1, -1, { button });
+  if (before !== held()) sendInputOrdered(pressed ? 'down' : 'up', target?.nx ?? -1, target?.ny ?? -1, { button });
 }
 
 function clearGameInput() {
@@ -2597,7 +3155,11 @@ function updateGameStick(e) {
   setGameKeys('stick', distance > radius * .22 ? GAME_DIRECTIONS[sector] : []);
 }
 gameStick.onpointerdown = e => {
-  if (!gameModeEnabled || gameStickPointer !== null) return;
+  if (gameLayoutDraft) {
+    startGameLayoutDrag(e, -1);
+    return;
+  }
+  if (!gameModeEnabled || gameStickPointer !== null || e.button !== 0) return;
   gameStickPointer = e.pointerId;
   gameStick.setPointerCapture(e.pointerId);
   updateGameStick(e);
@@ -2610,24 +3172,685 @@ function finishGameStick(e) {
   setGameKeys('stick', []);
 }
 gameStick.onpointerup = gameStick.onpointercancel = gameStick.onlostpointercapture = finishGameStick;
+gameStick.onclick = () => { if (gameLayoutDraft) selectGameLayoutControl(-1); };
 
-for (const button of $('gameButtons').children) {
-  const update = (e, pressed) => {
-    const source = 'touch-button:' + e.pointerId;
-    if (button.dataset.gameKey) setGameKeys(source, pressed ? [button.dataset.gameKey] : []);
-    else setGameButton(source, button.dataset.gameButton, pressed);
+const GAME_LAYOUT_STORAGE_KEY = 'sl_game_layout_v1';
+const GAME_LAYOUT_MAX_BUTTONS = 49;
+const GAME_LAYOUT_DEFAULT = {
+  stick: null,
+  buttons: [
+    { label: '交互', key: 'F', anchor: null, slot: 0 },
+    { label: '跳跃', key: 'Space', anchor: null, slot: 1 },
+    { label: '技能', key: 'E', anchor: null, slot: 2 },
+    { label: '攻击', key: 'MouseLeft', anchor: null, slot: 3 },
+  ],
+};
+const GAME_LAYOUT_MOUSE = new Map([
+  ['MouseLeft', 'left'], ['MouseMiddle', 'middle'], ['MouseRight', 'right'],
+]);
+const GAME_LAYOUT_WHEEL = new Map([['WheelUp', 120], ['WheelDown', -120]]);
+const GAME_LAYOUT_LABELS = new Map([
+  ['MouseLeft', '鼠标左键'], ['MouseMiddle', '鼠标中键'], ['MouseRight', '鼠标右键'],
+  ['WheelUp', '滚轮向上'], ['WheelDown', '滚轮向下'], ['Space', 'Space（空格）'],
+]);
+const GAME_LAYOUT_KEY_GROUPS = [
+  ['键盘', [
+    ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
+    'Space', 'Esc', 'Enter', 'Tab', 'Backspace', 'Ctrl', 'Shift', 'Alt', 'Win',
+    'Left', 'Up', 'Down', 'Right', 'Insert', 'Delete', 'Home', 'End', 'PageUp', 'PageDown',
+    'CapsLock', 'ScrollLock', 'PrintScreen', 'Pause', 'Apps',
+    ...Array.from({ length: 24 }, (_, i) => 'F' + (i + 1)),
+    '-', '=', '[', ']', '\\', ';', "'", ',', '.', '/', '`',
+  ]],
+  ['数字小键盘', [
+    'NumLock', ...Array.from({ length: 10 }, (_, i) => 'Numpad' + i),
+    'NumpadAdd', 'NumpadSubtract', 'NumpadMultiply', 'NumpadDivide', 'NumpadDecimal', 'NumpadEnter',
+  ]],
+  ['鼠标', [...GAME_LAYOUT_MOUSE.keys(), ...GAME_LAYOUT_WHEEL.keys()]],
+];
+const gameLayoutKeys = new Set(GAME_LAYOUT_KEY_GROUPS.flatMap(([, names]) => names));
+const gameLayoutElements = $('gameButtons').children;
+const gameLayoutControl = $('gameLayoutControl');
+const gameLayoutLabel = $('gameLayoutLabel');
+const gameLayoutKey = $('gameLayoutKey');
+const MOBILE_LAYOUT_MIGRATED_KEY = 'sl_game_layout_mobile_shared_v1';
+let localGameLayout = readGameLayout();
+let gameLayout = localGameLayout;
+let mobileGameLayoutRecord = null;
+let mobileGameLayoutEdit = null;
+let mobileGameLayoutRead = 0;
+let gameLayoutSelection = -1;
+let gameLayoutDrag = null;
+
+function validGameLayout(data) {
+  const validAnchor = anchor => Array.isArray(anchor) && anchor.length === 2 &&
+    anchor.every(value => Number.isFinite(value) && value >= 0 && value <= 1);
+  return !!data && (data.stick === null || validAnchor(data.stick)) &&
+    Array.isArray(data.buttons) && data.buttons.length <= GAME_LAYOUT_MAX_BUTTONS &&
+    data.buttons.every(button => button && typeof button.label === 'string' &&
+      button.label.length <= gameLayoutLabel.maxLength && gameLayoutKeys.has(button.key) &&
+      (validAnchor(button.anchor) || (button.anchor === null &&
+        Number.isInteger(button.slot) && button.slot >= 0 && button.slot < 4)));
+}
+
+function readGameLayout() {
+  try {
+    if (mobileOrTablet && localStorage.getItem(MOBILE_LAYOUT_MIGRATED_KEY) === '1') return GAME_LAYOUT_DEFAULT;
+    const data = JSON.parse(localStorage.getItem(GAME_LAYOUT_STORAGE_KEY));
+    if (validGameLayout(data)) return data;
+  } catch { /* 使用默认键位 */ }
+  return GAME_LAYOUT_DEFAULT;
+}
+
+async function requestWebPlayerControls(kind, validate, update) {
+  const headers = { 'X-SoulLink-Web-Controls': '1' };
+  const options = { cache: 'no-store', headers,
+    signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(6000) : undefined };
+  if (update) {
+    options.method = 'POST';
+    headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(update);
+  }
+  const response = await fetch('/api/web-player-controls/' + kind, options);
+  const conflict = !!update && response.status === 409;
+  if (!response.ok && !conflict) throw new Error('Web player controls ' + response.status);
+  const record = await response.json();
+  if (!record || typeof record.revision !== 'string' || !record.revision ||
+      (record.value !== null && !validate(record.value)) || (record.value === null && update && !conflict)) {
+    throw new Error('Invalid web player controls');
+  }
+  return { revision: record.revision, value: record.value, conflict };
+}
+
+async function commitWebPlayerControls(kind, validate, edit, value) {
+  let revision = edit.conflict?.revision ?? edit.revision;
+  if (revision === null) {
+    const latest = await requestWebPlayerControls(kind, validate);
+    if (latest.value !== null && JSON.stringify(latest.value) !== edit.baseline) {
+      return { ...latest, conflict: true };
+    }
+    revision = latest.revision;
+  }
+  return requestWebPlayerControls(kind, validate, { revision, value });
+}
+
+function cloneGameLayout(layout) {
+  return { stick: layout.stick, buttons: layout.buttons.map(control => ({ ...control })) };
+}
+
+async function refreshMobileGameLayout(edit = null) {
+  if (!mobileOrTablet) return;
+  const requestId = ++mobileGameLayoutRead;
+  if (edit) updateMobileGameLayoutEdit(edit, '正在读取已保存的键位…', true);
+  try {
+    const record = await requestWebPlayerControls('layout', validGameLayout);
+    if (requestId !== mobileGameLayoutRead || (edit && edit !== mobileGameLayoutEdit)) return;
+    const next = record.value ?? localGameLayout;
+    mobileGameLayoutRecord = record;
+    if (edit) {
+      gameLayout = next;
+      gameLayoutDraft = cloneGameLayout(next);
+      gameLayoutSelection = -1;
+      edit.revision = record.revision;
+      edit.baseline = JSON.stringify(next);
+      edit.conflict = null;
+      renderGameLayout();
+      updateMobileGameLayoutEdit(edit, gameLayoutHint());
+    } else if (!gameLayoutDraft && JSON.stringify(gameLayout) !== JSON.stringify(next)) {
+      if (hasHeldInput() || gameLook) suspendGameInput();
+      gameLayout = next;
+      renderGameLayout();
+      syncVmouseVisibility();
+    }
+  } catch {
+    if (edit && edit === mobileGameLayoutEdit) {
+      updateMobileGameLayoutEdit(edit, '无法读取已保存的键位。可继续编辑并重试。');
+    }
+  }
+}
+
+function gameLayoutHint() {
+  return gameLayout === localGameLayout && localGameLayout !== GAME_LAYOUT_DEFAULT
+    ? '当前使用此浏览器的旧键位。保存后可在其他浏览器使用。'
+    : '拖动摇杆和按键调整位置';
+}
+
+function updateMobileGameLayoutEdit(edit, message, busy = false) {
+  edit.busy = busy;
+  $('gameLayoutEditor').querySelector('.game-layout-fields').inert = busy;
+  $('gameLayoutEditor').querySelector('.game-layout-actions').inert = busy;
+  $('gameLayoutSave').textContent = edit.conflict ? '覆盖保存' : '保存';
+  $('gameLayoutReload').hidden = !edit.conflict;
+  $('gameLayoutHint').textContent = message;
+}
+
+function gameLayoutKeyLabel(key) {
+  return GAME_LAYOUT_LABELS.get(key) || key;
+}
+
+function gameLayoutButtonLabel(control) {
+  return control.label || gameLayoutKeyLabel(control.key);
+}
+
+function positionGameLayoutControl(element, anchor) {
+  element.classList.toggle('positioned', anchor !== null);
+  if (anchor) {
+    element.style.setProperty('--game-x', anchor[0] * 100 + '%');
+    element.style.setProperty('--game-y', anchor[1] * 100 + '%');
+  }
+}
+
+function labelGameLayoutButton(element, control) {
+  const label = gameLayoutButtonLabel(control);
+  const key = gameLayoutKeyLabel(control.key);
+  element.textContent = label;
+  element.title = label === key ? key : label + ' · ' + key;
+  element.setAttribute('aria-label', element.title);
+}
+
+function createGameLayoutButton(control, index) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.tabIndex = gameLayoutDraft ? 0 : -1;
+  if (control.slot !== undefined) button.dataset.slot = control.slot;
+  labelGameLayoutButton(button, control);
+  positionGameLayoutControl(button, control.anchor);
+
+  let pointer = null;
+  const update = pressed => {
+    const source = 'touch-button:' + pointer;
+    const mouse = GAME_LAYOUT_MOUSE.get(control.key);
+    const wheel = GAME_LAYOUT_WHEEL.get(control.key);
+    if (mouse) setGameButton(source, mouse, pressed);
+    else if (wheel) {
+      if (pressed) sendInputOrdered('wheel', -1, -1, { delta: wheel });
+    } else setGameKeys(source, pressed ? [control.key] : []);
     button.classList.toggle('pressed', pressed);
   };
   button.onpointerdown = e => {
-    if (!gameModeEnabled) return;
-    button.setPointerCapture(e.pointerId);
-    update(e, true);
+    if (gameLayoutDraft) {
+      startGameLayoutDrag(e, index);
+      return;
+    }
+    if (!gameModeEnabled || e.button !== 0 || pointer !== null) return;
+    pointer = e.pointerId;
+    button.setPointerCapture(pointer);
+    update(true);
   };
-  button.onpointerup = button.onpointercancel = button.onlostpointercapture = e => update(e, false);
+  button.onclick = () => { if (gameLayoutDraft) selectGameLayoutControl(index); };
+  button.onpointerup = button.onpointercancel = button.onlostpointercapture = e => {
+    if (e.pointerId !== pointer) return;
+    update(false);
+    pointer = null;
+  };
+  return button;
+}
+
+function renderGameLayout() {
+  const layout = gameLayoutDraft || gameLayout;
+  positionGameLayoutControl(gameStick, layout.stick);
+  gameStick.tabIndex = gameLayoutDraft ? 0 : -1;
+  gameStick.removeAttribute('aria-pressed');
+  $('gameButtons').replaceChildren(...layout.buttons.map(createGameLayoutButton));
+  if (!gameLayoutDraft) return;
+  gameLayoutControl.replaceChildren(new Option('移动摇杆（WASD）', '-1'),
+    ...layout.buttons.map((button, index) => new Option(gameLayoutButtonLabel(button), index)));
+  $('gameLayoutAdd').disabled = layout.buttons.length >= GAME_LAYOUT_MAX_BUTTONS;
+  selectGameLayoutControl(gameLayoutSelection);
+}
+
+function selectGameLayoutControl(index) {
+  gameLayoutSelection = index;
+  gameLayoutControl.value = String(index);
+  const control = gameLayoutDraft.buttons[index];
+  gameLayoutLabel.disabled = gameLayoutKey.disabled = $('gameLayoutRemove').disabled = !control;
+  gameLayoutLabel.value = control?.label || '';
+  gameLayoutKey.value = control?.key || '';
+  gameStick.setAttribute('aria-pressed', String(index === -1));
+  for (const [i, button] of Array.from(gameLayoutElements).entries()) {
+    button.setAttribute('aria-pressed', String(i === index));
+  }
+}
+
+function startGameLayoutDrag(e, index) {
+  if (mobileGameLayoutEdit?.busy || gameLayoutDrag || e.button !== 0) return;
+  e.preventDefault();
+  selectGameLayoutControl(index);
+  const element = e.currentTarget;
+  element.focus({ preventScroll: true });
+  const rect = element.getBoundingClientRect();
+  gameLayoutDrag = {
+    id: e.pointerId, index, element, startX: e.clientX, startY: e.clientY, moved: false,
+    dx: e.clientX - rect.left - rect.width / 2, dy: e.clientY - rect.top - rect.height / 2,
+  };
+  element.setPointerCapture(e.pointerId);
+}
+
+function moveGameLayoutControl(element, index, x, y) {
+  const bounds = $('gameControls').getBoundingClientRect();
+  if (!bounds.width || !bounds.height) return;
+  const ratio = (value, size, diameter) => {
+    const radius = Math.min(diameter, size) / 2;
+    return Math.min(size - radius, Math.max(radius, value)) / size;
+  };
+  const anchor = [
+    ratio(x - bounds.left, bounds.width, element.offsetWidth),
+    ratio(y - bounds.top, bounds.height, element.offsetHeight),
+  ];
+  if (index === -1) gameLayoutDraft.stick = anchor;
+  else gameLayoutDraft.buttons[index].anchor = anchor;
+  positionGameLayoutControl(element, anchor);
+}
+
+function finishGameLayoutDrag() {
+  const drag = gameLayoutDrag;
+  gameLayoutDrag = null;
+  if (drag?.element.hasPointerCapture(drag.id)) drag.element.releasePointerCapture(drag.id);
+}
+
+function beginGameLayoutEdit() {
+  if (!gameModeEnabled || gameLayoutDraft) return;
+  if (mobileOrTablet && !closeShortcutDock()) return;
+  gameLayoutDraft = cloneGameLayout(gameLayout);
+  suspendGameInput();
+  gameLayoutSelection = -1;
+  renderGameLayout();
+  $('gameLayoutHint').textContent = '拖动摇杆和按键调整位置';
+  if (mobileOrTablet) {
+    mobileGameLayoutEdit = {
+      revision: mobileGameLayoutRecord?.revision ?? null,
+      baseline: JSON.stringify(gameLayout),
+      conflict: null,
+      busy: false,
+    };
+    void refreshMobileGameLayout(mobileGameLayoutEdit);
+  } else gameLayoutControl.focus({ preventScroll: true });
+}
+
+function closeGameLayoutEdit(restoreFocus = true) {
+  if (!gameLayoutDraft) return;
+  finishGameLayoutDrag();
+  if (mobileGameLayoutEdit) {
+    updateMobileGameLayoutEdit(mobileGameLayoutEdit, gameLayoutHint());
+    mobileGameLayoutEdit = null;
+    mobileGameLayoutRead++;
+  }
+  gameLayoutDraft = null;
+  renderGameLayout();
+  applyGameModeUi();
+  if (restoreFocus) $('gameLayoutEditBtn').focus({ preventScroll: true });
+}
+
+function cancelGameLayoutEdit() {
+  if (mobileGameLayoutEdit?.busy) return false;
+  if (JSON.stringify(gameLayoutDraft) !== JSON.stringify(gameLayout) &&
+      !window.confirm('放弃未保存的键位更改？')) return false;
+  closeGameLayoutEdit();
+  return true;
+}
+
+for (const [label, keys] of GAME_LAYOUT_KEY_GROUPS) {
+  const group = document.createElement('optgroup');
+  group.label = label;
+  group.append(...keys.map(key => new Option(gameLayoutKeyLabel(key), key)));
+  gameLayoutKey.append(group);
+}
+gameLayoutControl.onchange = () => selectGameLayoutControl(Number(gameLayoutControl.value));
+gameLayoutLabel.oninput = gameLayoutKey.onchange = () => {
+  if (mobileGameLayoutEdit?.busy) return;
+  const control = gameLayoutDraft.buttons[gameLayoutSelection];
+  if (!control) return;
+  control.label = gameLayoutLabel.value.trim();
+  control.key = gameLayoutKey.value;
+  labelGameLayoutButton(gameLayoutElements[gameLayoutSelection], control);
+  gameLayoutControl.selectedOptions[0].text = gameLayoutButtonLabel(control);
+};
+$('gameLayoutEditBtn').onclick = () => gameLayoutDraft ? cancelGameLayoutEdit() : beginGameLayoutEdit();
+$('gameLayoutCancel').onclick = cancelGameLayoutEdit;
+$('gameLayoutReload').onclick = () => {
+  const edit = mobileGameLayoutEdit;
+  if (!edit || edit.busy || !window.confirm('重新加载已保存的键位并放弃本次修改？')) return;
+  finishGameLayoutDrag();
+  void refreshMobileGameLayout(edit);
+};
+$('gameLayoutSave').onclick = async () => {
+  if (mobileOrTablet) {
+    const edit = mobileGameLayoutEdit;
+    if (!edit || edit.busy ||
+        (edit.conflict && !window.confirm('用本次修改覆盖其他浏览器已保存的键位？'))) return;
+    finishGameLayoutDrag();
+    updateMobileGameLayoutEdit(edit, '正在保存键位…', true);
+    try {
+      const record = await commitWebPlayerControls('layout', validGameLayout, edit, gameLayoutDraft);
+      if (edit !== mobileGameLayoutEdit) return;
+      if (record.conflict) {
+        edit.conflict = record;
+        updateMobileGameLayoutEdit(edit, '其他浏览器更新了键位，当前修改已保留。');
+        return;
+      }
+      mobileGameLayoutRecord = record;
+      gameLayout = record.value;
+      localGameLayout = GAME_LAYOUT_DEFAULT;
+      try { localStorage.setItem(MOBILE_LAYOUT_MIGRATED_KEY, '1'); } catch {}
+      closeGameLayoutEdit();
+    } catch {
+      if (edit === mobileGameLayoutEdit) updateMobileGameLayoutEdit(edit, '无法保存键位，当前修改已保留。');
+    }
+    return;
+  }
+  try {
+    localStorage.setItem(GAME_LAYOUT_STORAGE_KEY, JSON.stringify(gameLayoutDraft));
+  } catch {
+    $('gameLayoutHint').textContent = '浏览器无法保存键位，请检查本地存储设置后重试';
+    return;
+  }
+  gameLayout = gameLayoutDraft;
+  closeGameLayoutEdit();
+};
+$('gameLayoutAdd').onclick = () => {
+  if (mobileGameLayoutEdit?.busy || gameLayoutDraft.buttons.length >= GAME_LAYOUT_MAX_BUTTONS) return;
+  finishGameLayoutDrag();
+  gameLayoutSelection = gameLayoutDraft.buttons.length;
+  gameLayoutDraft.buttons.push({ label: '', key: 'F', anchor: [.5, .5] });
+  renderGameLayout();
+  gameLayoutKey.focus({ preventScroll: true });
+};
+$('gameLayoutRemove').onclick = () => {
+  if (mobileGameLayoutEdit?.busy || gameLayoutSelection === -1) return;
+  finishGameLayoutDrag();
+  gameLayoutDraft.buttons.splice(gameLayoutSelection, 1);
+  gameLayoutSelection = Math.min(gameLayoutSelection, gameLayoutDraft.buttons.length - 1);
+  renderGameLayout();
+};
+$('gameLayoutReset').onclick = () => {
+  if (mobileGameLayoutEdit?.busy) return;
+  finishGameLayoutDrag();
+  gameLayoutDraft = {
+    stick: GAME_LAYOUT_DEFAULT.stick,
+    buttons: GAME_LAYOUT_DEFAULT.buttons.map(control => ({ ...control })),
+  };
+  gameLayoutSelection = -1;
+  renderGameLayout();
+};
+$('gameControls').onpointermove = e => {
+  const drag = gameLayoutDrag;
+  if (drag?.id !== e.pointerId) return;
+  if (!drag.moved && Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 3) return;
+  drag.moved = true;
+  moveGameLayoutControl(drag.element, drag.index, e.clientX - drag.dx, e.clientY - drag.dy);
+};
+function endGameLayoutDrag(e) {
+  if (gameLayoutDrag?.id === e.pointerId) finishGameLayoutDrag();
+}
+$('gameControls').onpointerup = $('gameControls').onpointercancel =
+  $('gameControls').onlostpointercapture = endGameLayoutDrag;
+$('gameControls').onkeydown = e => {
+  if (!gameLayoutDraft || mobileGameLayoutEdit?.busy || !e.target.matches('button')) return;
+  const offsets = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+  const offset = offsets[e.key];
+  if (!offset) return;
+  e.preventDefault();
+  const element = e.target;
+  const index = element === gameStick ? -1 : Array.from(gameLayoutElements).indexOf(element);
+  selectGameLayoutControl(index);
+  const rect = element.getBoundingClientRect();
+  const step = e.shiftKey ? 24 : 8;
+  moveGameLayoutControl(element, index, rect.left + rect.width / 2 + offset[0] * step,
+    rect.top + rect.height / 2 + offset[1] * step);
+};
+renderGameLayout();
+
+// 移动端快捷键使用游戏键位编辑器同一份 PC 按键列表。
+const SHORTCUT_LIMIT = 32;
+const SHORTCUT_MODIFIERS = ['Ctrl', 'Alt', 'Shift', 'Win'];
+const SHORTCUT_KEY_GROUPS = GAME_LAYOUT_KEY_GROUPS.slice(0, 2);
+const shortcutKeys = new Set(SHORTCUT_KEY_GROUPS.flatMap(([, keys]) => keys));
+const DEFAULT_SHORTCUTS = ['Esc', 'Ctrl+C', 'Ctrl+V'].map(key => ({ label: '', key }));
+const shortcutDock = $('shortcutDock');
+const shortcutEditor = $('shortcutEditor');
+const shortcutEntry = $('shortcutEntry');
+const shortcutLabel = $('shortcutLabel');
+const shortcutMainKey = $('shortcutMainKey');
+const shortcutModifiers = Array.from($('shortcutModifiers').querySelectorAll('input'));
+let shortcutsRecord = null;
+let shortcuts = DEFAULT_SHORTCUTS;
+let shortcutEdit = null;
+let shortcutRead = 0;
+let shortcutLoading = false;
+
+function validShortcutKey(key) {
+  if (typeof key !== 'string' || key.length > 48) return false;
+  const parts = key.split('+');
+  const main = parts.pop();
+  if (!shortcutKeys.has(main) || parts.length > 3) return false;
+  if (!parts.length) return true;
+  if (SHORTCUT_MODIFIERS.includes(main)) return false;
+  const modifiers = SHORTCUT_MODIFIERS.filter(modifier => parts.includes(modifier));
+  return modifiers.length === parts.length && modifiers.every((modifier, i) => modifier === parts[i]);
+}
+
+function validShortcuts(value) {
+  return Array.isArray(value) && value.length <= SHORTCUT_LIMIT &&
+    value.every(item => item && typeof item.label === 'string' &&
+      item.label.length <= shortcutLabel.maxLength && validShortcutKey(item.key)) &&
+    new Set(value.map(item => item.key)).size === value.length;
+}
+
+function displayShortcut(entry) {
+  return entry.label || entry.key;
+}
+
+function renderShortcutDock(message) {
+  const edit = shortcutEdit;
+  const busy = edit?.busy || shortcutLoading;
+  $('shortcutChips').hidden = !!edit;
+  shortcutEditor.hidden = !edit;
+  shortcutEditor.inert = !!edit?.busy;
+  $('shortcutManage').hidden = !!edit || !shortcuts.length;
+  $('shortcutManage').disabled = busy;
+  $('shortcutAdd').hidden = false;
+  $('shortcutAdd').disabled = busy || (edit?.entries.length ?? shortcuts.length) >= SHORTCUT_LIMIT;
+  for (const id of ['shortcutDelete', 'shortcutCancel', 'shortcutSave']) {
+    $(id).hidden = !edit;
+    $(id).disabled = busy;
+  }
+  $('shortcutDelete').disabled = busy || !edit?.entries.length;
+  $('shortcutReload').hidden = !edit?.conflict;
+  $('shortcutReload').disabled = busy;
+  $('shortcutSave').textContent = edit?.conflict ? '覆盖保存' : '保存';
+  if (message !== undefined) $('shortcutStatus').textContent = message;
+  if (edit) return;
+  $('shortcutChips').replaceChildren(...shortcuts.map(entry => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'hbtn';
+    button.textContent = displayShortcut(entry);
+    button.title = entry.key;
+    button.onclick = () => {
+      if (!mobileOrTablet || shortcutDock.hidden || shortcutEdit || gameLayoutDraft ||
+          !liveRunning || paused || !cur?.remoteControlEnabled) return;
+      void sendInputOrdered('key', -1, -1, { key: entry.key });
+    };
+    return button;
+  }));
+}
+
+function selectShortcut(index) {
+  const entries = shortcutEdit.entries;
+  shortcutEdit.selection = index;
+  shortcutEntry.replaceChildren(...entries.map((entry, i) => new Option(displayShortcut(entry), i)));
+  shortcutEntry.selectedIndex = index;
+  const entry = entries[index];
+  const keys = entry?.key.split('+') || [];
+  shortcutMainKey.value = keys.pop() || '';
+  shortcutLabel.value = entry?.label || '';
+  shortcutEntry.disabled = shortcutMainKey.disabled = shortcutLabel.disabled = !entry;
+  for (const modifier of shortcutModifiers) {
+    modifier.disabled = !entry;
+    modifier.checked = keys.includes(modifier.value);
+  }
+}
+
+function updateShortcut() {
+  const edit = shortcutEdit;
+  if (!edit || edit.busy || edit.selection < 0) return;
+  const modifiers = shortcutModifiers.filter(modifier => modifier.checked).map(modifier => modifier.value);
+  const entry = {
+    label: shortcutLabel.value.trim(),
+    key: [...modifiers, shortcutMainKey.value].join('+'),
+  };
+  edit.entries[edit.selection] = entry;
+  shortcutEntry.selectedOptions[0].text = displayShortcut(entry);
+}
+
+function beginShortcutEdit() {
+  const edit = {
+    entries: shortcuts.map(entry => ({ ...entry })), selection: -1,
+    revision: shortcutsRecord?.revision ?? null, baseline: JSON.stringify(shortcuts),
+    conflict: null, busy: false,
+  };
+  shortcutEdit = edit;
+  renderShortcutDock('选择主键，可同时选择至多三个修饰键。');
+  selectShortcut(edit.entries.length ? 0 : -1);
+  return edit;
+}
+
+function cancelShortcutEdit() {
+  const edit = shortcutEdit;
+  if (!edit) return true;
+  if (edit.busy || (JSON.stringify(edit.entries) !== edit.baseline &&
+      !window.confirm('放弃未保存的快捷键更改？'))) return false;
+  shortcutEdit = null;
+  renderShortcutDock(shortcuts.length ? '' : '还没有快捷键');
+  return true;
+}
+
+function closeShortcutDock(force = false) {
+  if (shortcutDock.hidden) return true;
+  if (!force && !cancelShortcutEdit()) return false;
+  shortcutEdit = null;
+  shortcutLoading = false;
+  shortcutRead++;
+  shortcutDock.hidden = true;
+  $('shortcutDockBtn').classList.remove('on');
+  $('shortcutDockBtn').setAttribute('aria-expanded', 'false');
+  $('viewerBox').classList.remove('showing-shortcut-dock');
+  if (!force) {
+    $('shortcutDockBtn').focus({ preventScroll: true });
+    syncVmouseVisibility();
+  }
+  return true;
+}
+
+async function refreshShortcuts(edit = null) {
+  if (!mobileOrTablet || shortcutDock.hidden) return;
+  const requestId = ++shortcutRead;
+  if (edit) edit.busy = true;
+  else shortcutLoading = true;
+  renderShortcutDock('正在读取已保存的快捷键…');
+  try {
+    const record = await requestWebPlayerControls('shortcuts', validShortcuts);
+    if (requestId !== shortcutRead || (edit && edit !== shortcutEdit)) return;
+    shortcutsRecord = record;
+    shortcuts = record.value ?? DEFAULT_SHORTCUTS;
+    shortcutLoading = false;
+    if (edit) {
+      edit.entries = shortcuts.map(entry => ({ ...entry }));
+      edit.revision = record.revision;
+      edit.baseline = JSON.stringify(shortcuts);
+      edit.conflict = null;
+      edit.busy = false;
+      selectShortcut(edit.entries.length ? 0 : -1);
+    }
+    renderShortcutDock(shortcuts.length ? '' : '还没有快捷键');
+  } catch {
+    if (requestId !== shortcutRead || (edit && edit !== shortcutEdit)) return;
+    if (edit) edit.busy = false;
+    shortcutLoading = false;
+    renderShortcutDock('无法读取已保存的快捷键，可稍后重试。');
+  }
+}
+
+if (mobileOrTablet) {
+  for (const [label, keys] of SHORTCUT_KEY_GROUPS) {
+    const group = document.createElement('optgroup');
+    group.label = label;
+    group.append(...keys.map(key => new Option(gameLayoutKeyLabel(key), key)));
+    shortcutMainKey.append(group);
+  }
+  $('shortcutDockBtn').onclick = () => {
+    if (!liveRunning || paused || !cur?.remoteControlEnabled) return;
+    if (!shortcutDock.hidden) { closeShortcutDock(); return; }
+    if (gameLayoutDraft && !cancelGameLayoutEdit()) return;
+    shortcutDock.hidden = false;
+    $('shortcutDockBtn').classList.add('on');
+    $('shortcutDockBtn').setAttribute('aria-expanded', 'true');
+    $('viewerBox').classList.add('showing-shortcut-dock');
+    syncVmouseVisibility();
+    void refreshShortcuts();
+  };
+  $('shortcutClose').onclick = () => closeShortcutDock();
+  $('shortcutManage').onclick = beginShortcutEdit;
+  $('shortcutAdd').onclick = () => {
+    const edit = shortcutEdit || beginShortcutEdit();
+    if (edit.busy || edit.entries.length >= SHORTCUT_LIMIT) return;
+    const key = [...shortcutKeys].find(name => !edit.entries.some(entry => entry.key === name));
+    edit.entries.push({ label: '', key });
+    selectShortcut(edit.entries.length - 1);
+    renderShortcutDock();
+    shortcutMainKey.focus({ preventScroll: true });
+  };
+  $('shortcutDelete').onclick = () => {
+    const edit = shortcutEdit;
+    if (!edit || edit.busy || edit.selection < 0) return;
+    edit.entries.splice(edit.selection, 1);
+    selectShortcut(Math.min(edit.selection, edit.entries.length - 1));
+    renderShortcutDock();
+  };
+  $('shortcutCancel').onclick = cancelShortcutEdit;
+  $('shortcutReload').onclick = () => {
+    const edit = shortcutEdit;
+    if (edit && !edit.busy && window.confirm('重新加载已保存的快捷键并放弃本次修改？')) {
+      void refreshShortcuts(edit);
+    }
+  };
+  $('shortcutSave').onclick = async () => {
+    const edit = shortcutEdit;
+    if (!edit || edit.busy) return;
+    if (!validShortcuts(edit.entries)) {
+      renderShortcutDock('请使用不同的快捷键。组合键需要一个主键和至多三个修饰键。');
+      return;
+    }
+    if (edit.conflict && !window.confirm('用本次修改覆盖其他浏览器已保存的快捷键？')) return;
+    edit.busy = true;
+    renderShortcutDock('正在保存快捷键…');
+    try {
+      const record = await commitWebPlayerControls('shortcuts', validShortcuts, edit, edit.entries);
+      if (edit !== shortcutEdit) return;
+      if (record.conflict) {
+        edit.conflict = record;
+        edit.busy = false;
+        renderShortcutDock('其他浏览器更新了快捷键，当前修改已保留。');
+        return;
+      }
+      shortcutsRecord = record;
+      shortcuts = record.value;
+      shortcutEdit = null;
+      renderShortcutDock('已保存');
+    } catch {
+      if (edit === shortcutEdit) {
+        edit.busy = false;
+        renderShortcutDock('无法保存快捷键，当前修改已保留。');
+      }
+    }
+  };
+  shortcutEntry.onchange = () => selectShortcut(shortcutEntry.selectedIndex);
+  shortcutLabel.oninput = shortcutMainKey.onchange = updateShortcut;
+  for (const modifier of shortcutModifiers) modifier.onchange = updateShortcut;
 }
 
 function lockedMouseButton(e, pressed) {
-  if (!pointerLocked || document.pointerLockElement !== $('scr') || !kbMode || e.button < 0 || e.button > 2) return;
+  if (gameLayoutDraft || !pointerLocked || document.pointerLockElement !== $('scr') || !kbMode || e.button < 0 || e.button > 2) return;
   e.preventDefault();
   setGameButton('mouse:' + e.button, ['left', 'middle', 'right'][e.button], pressed);
 }
@@ -2662,7 +3885,7 @@ function matchPlEscape(e) {
 }
 
 document.addEventListener('keydown', e => {
-  if (!gameModeEnabled || (!pointerLocked && !kbMode)) return;
+  if (gameLayoutDraft || !gameModeEnabled || (!pointerLocked && !kbMode)) return;
   // 长按 Alt：按下即计时，800ms 后仍按住 → 触发（alt_hold 不走 matchPlEscape）
   if (plEscape === 'alt_hold' && e.key === 'Alt' && !e.repeat) {
     if (plAltHoldTimer) clearTimeout(plAltHoldTimer);
@@ -2786,14 +4009,434 @@ function lookDelta(dx, dy) {
   }
 }
 
+// 手机双指改变本地画布；画面以外的控件仍使用原来的屏幕坐标。
+function mobileViewportBase() {
+  return containFrame($('scr').getBoundingClientRect(), mobileVideo.videoWidth, mobileVideo.videoHeight);
+}
+
+function viewportCenterLimit(viewSize, scaledSize) {
+  return scaledSize > viewSize ? viewSize / (2 * scaledSize) : .5;
+}
+
+function clampNumber(value, min, max) { return Math.max(min, Math.min(max, value)); }
+
+function syncViewportReset() {
+  viewportReset.hidden = !mobileOrTablet || !liveRunning || mobileViewport.scale === 1 || !!gameLayoutDraft;
+}
+
+function renderMobileViewport(base = mobileViewportBase()) {
+  const { rect, dwContent, dhContent } = base;
+  if (!dwContent || !dhContent) return;
+  const { scale } = mobileViewport;
+  const width = dwContent * scale, height = dhContent * scale;
+  const minX = viewportCenterLimit(rect.width, width), minY = viewportCenterLimit(rect.height, height);
+  const oldX = mobileViewport.nx, oldY = mobileViewport.ny;
+  mobileViewport.nx = clampNumber(oldX, minX, 1 - minX);
+  mobileViewport.ny = clampNumber(oldY, minY, 1 - minY);
+  const dx = (.5 - mobileViewport.nx) * width, dy = (.5 - mobileViewport.ny) * height;
+  mobileVideo.style.transform = scale === 1 ? '' : 'translate(' + dx + 'px,' + dy + 'px) scale(' + scale + ')';
+  if (vmouseTarget && vmousePoint) {
+    // 画布在光标下移动，展开的鼠标整体留在原处。
+    const area = $('scr');
+    vmouseTarget = normalizeFramePoint(rect.left + area.clientLeft + vmousePoint.x,
+      rect.top + area.clientTop + vmousePoint.y, frameRect());
+  }
+  if (mobileRemoteCursor) updateRemoteCursor(mobileRemoteCursor.nx, mobileRemoteCursor.ny, true);
+  syncViewportReset();
+  layoutVmouse();
+}
+
+function resetMobileViewport() {
+  if (!mobileOrTablet) return;
+  Object.assign(mobileViewport, { scale: 1, nx: .5, ny: .5 });
+  mobileVideo.style.transform = '';
+  renderMobileViewport();
+  syncViewportReset();
+}
+
+function viewportTouchPair() {
+  const [first, second] = viewportTouches.values();
+  if (!second) return null;
+  return { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2,
+    span: Math.max(1, Math.hypot(first.x - second.x, first.y - second.y)) };
+}
+
+function updateViewportPinch() {
+  cancelAnimationFrame(viewportAnimation);
+  viewportAnimation = null;
+  const previous = viewportLastTouchPair, next = viewportTouchPair();
+  viewportLastTouchPair = next;
+  if (!previous || !next) return;
+  const base = mobileViewportBase();
+  const { rect, dwContent, dhContent } = base;
+  if (!dwContent || !dhContent) return;
+  const oldScale = mobileViewport.scale;
+  const scale = clampNumber(oldScale * next.span / previous.span, 1, 4);
+  const centerX = rect.left + rect.width / 2, centerY = rect.top + rect.height / 2;
+  mobileViewport.nx += (previous.x - centerX) / (dwContent * oldScale) - (next.x - centerX) / (dwContent * scale);
+  mobileViewport.ny += (previous.y - centerY) / (dhContent * oldScale) - (next.y - centerY) / (dhContent * scale);
+  mobileViewport.scale = scale;
+  renderMobileViewport(base);
+}
+
+function startViewportTouch(e) {
+  if (!mobileOrTablet || !liveRunning || e.pointerType !== 'touch') return false;
+  viewportTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (!viewportPinching && viewportTouches.size < 2) return false;
+  if (!viewportPinching) {
+    viewportPinching = true;
+    stopVmouseEdgePan();
+    const held = look && viewportTouches.has(look.id) && look.mode === 'drag';
+    if (look && viewportTouches.has(look.id)) { clearTimeout(look.tapTimer); look = null; }
+    if (gameLook && viewportTouches.has(gameLook.id)) gameLook = null;
+    relReset();
+    clearTimeout(lookAcc.timer);
+    lookAcc.timer = null;
+    lookAcc.dx = lookAcc.dy = lookAcc.fracX = lookAcc.fracY = 0;
+    if (held) {
+      dropPendingMove();
+      sendInputOrdered('up', -1, -1, { button: 'left' });
+    }
+  }
+  $('scr').setPointerCapture(e.pointerId);
+  viewportLastTouchPair = viewportTouchPair();
+  return true;
+}
+
+function trackViewportTouch(e) {
+  if (!viewportTouches.has(e.pointerId)) return false;
+  viewportTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (viewportPinching && viewportTouches.size >= 2 && viewportAnimation === null) {
+    viewportAnimation = requestAnimationFrame(updateViewportPinch);
+  }
+  return viewportPinching;
+}
+
+function endViewportTouch(e) {
+  if (!viewportTouches.has(e.pointerId)) return false;
+  const consumed = viewportPinching;
+  if (consumed && e.type === 'pointerup') {
+    trackViewportTouch(e);
+    updateViewportPinch();
+  }
+  viewportTouches.delete(e.pointerId);
+  viewportLastTouchPair = viewportTouchPair();
+  if (!viewportTouches.size) clearViewportTouches();
+  return consumed;
+}
+
+function clearViewportTouches() {
+  cancelAnimationFrame(viewportAnimation);
+  viewportAnimation = null;
+  viewportLastTouchPair = null;
+  viewportPinching = false;
+  viewportTouches.clear();
+}
+
+viewportReset.onclick = resetMobileViewport;
+
+// 虚拟鼠标跟游戏按钮共用按键状态和输入队列，空隙仍可操作画面。
+function syncVmouseVisibility() {
+  const show = mobileOrTablet && liveRunning && !document.hidden && !$('gameControls').classList.contains('editing');
+  if (!show && !vmouse.hidden) {
+    clearVmouseGesture(true);
+    setVmouseExpanded(false);
+  }
+  vmouse.hidden = !show;
+  if (show) layoutVmouse();
+}
+
+function setVmouseExpanded(expanded) {
+  vmouseHandle.hidden = expanded;
+  vmouseHandle.setAttribute('aria-expanded', String(expanded));
+  vmousePanel.hidden = !expanded;
+  if (!expanded) {
+    vmouseTarget = null;
+    vmouseDockSide = '';
+    vmouse.classList.remove('edge-layout');
+    $('scr').classList.remove('vmouse-targeting');
+  }
+  layoutVmouse();
+}
+
+function layoutVmouse() {
+  if (vmouse.hidden) return;
+  const area = $('scr');
+  const rect = area.getBoundingClientRect();
+  const width = rect.width - (area.offsetWidth - area.clientWidth);
+  const height = rect.height - (area.offsetHeight - area.clientHeight);
+  if (width <= 0 || height <= 0) return;
+  const originX = rect.left + area.clientLeft, originY = rect.top + area.clientTop;
+  const shortSide = Math.min(width, height);
+  const margin = Math.min(4, shortSide / 10);
+  const expanded = !vmousePanel.hidden;
+  const scale = Math.min(1, (shortSide - 2 * margin) / VMOUSE_PANEL_SIZE);
+  const radius = (expanded ? VMOUSE_PANEL_SIZE / 2 : 21) * scale + margin;
+  const fit = (value, limit) => Math.max(radius, Math.min(limit - radius, value));
+  const frame = expanded ? frameRect() : null;
+  const contentX = frame ? frame.rect.left + frame.ox - originX : 0;
+  const contentY = frame ? frame.rect.top + frame.oy - originY : 0;
+  const desiredX = fit(vmousePosition.x * width, width);
+  const desiredY = fit(vmousePosition.y * height, height);
+  let x = desiredX, y = desiredY;
+  const obstacles = !$('gameControls').hidden && vmouseGesture?.part !== 'handle' && !vmouseGesture?.movingWidget
+    ? [$('gameStick'), ...$('gameButtons').children].map(control => control.getBoundingClientRect())
+      .filter(box => box.width && box.height)
+    : [];
+  const overlaps = (cx, cy) => obstacles.some(box => originX + cx + radius > box.left && originX + cx - radius < box.right
+      && originY + cy + radius > box.top && originY + cy - radius < box.bottom);
+
+  if (frame?.dwContent && frame.dhContent) {
+    vmouseTarget ??= normalizeFramePoint(originX + x, originY + y, frame);
+    x = clampNumber(contentX + vmouseTarget.nx * frame.dwContent, Math.max(0, contentX), Math.min(width, contentX + frame.dwContent));
+    y = clampNumber(contentY + vmouseTarget.ny * frame.dhContent, Math.max(0, contentY), Math.min(height, contentY + frame.dhContent));
+    vmouseTarget = normalizeFramePoint(originX + x, originY + y, frame);
+    // 十字准星和中心拖动区共用同一个中心。贴边时只重新摆放四个按键。
+    const edge = x < radius || x > width - radius || y < radius || y > height - radius || overlaps(x, y);
+    vmouse.classList.toggle('edge-layout', edge);
+    if (edge) layoutVmouseDock(x, y, width, height, scale, margin, originX, originY, obstacles);
+    else vmouseDockSide = '';
+    area.classList.add('vmouse-targeting');
+  } else if (overlaps(x, y)) {
+    const anchorsX = [x], anchorsY = [y];
+    for (const box of obstacles) {
+      anchorsX.push(fit(box.left - originX - radius, width), fit(box.right - originX + radius, width));
+      anchorsY.push(fit(box.top - originY - radius, height), fit(box.bottom - originY + radius, height));
+    }
+    let best = Infinity;
+    for (const cx of anchorsX) for (const cy of anchorsY) {
+      const distance = Math.hypot(cx - desiredX, cy - desiredY);
+      if (distance >= best || overlaps(cx, cy)) continue;
+      best = distance;
+      x = cx; y = cy;
+    }
+  }
+  vmousePoint = { x, y };
+  vmouse.style.left = x + 'px';
+  vmouse.style.top = y + 'px';
+  vmouse.style.setProperty('--vmouse-scale', String(scale));
+}
+
+function layoutVmouseDock(x, y, width, height, scale, margin, originX, originY, obstacles) {
+  const size = 76 * scale, gap = 39 * scale;
+  const fitX = value => clampNumber(value, margin, width - margin - size);
+  const fitY = value => clampNumber(value, margin, height - margin - size);
+  const options = [
+    { side: 'left', x: x - gap - size, y: fitY(y - size / 2) },
+    { side: 'right', x: x + gap, y: fitY(y - size / 2) },
+    { side: 'top', x: fitX(x - size / 2), y: y - gap - size },
+    { side: 'bottom', x: fitX(x - size / 2), y: y + gap },
+  ].filter(option => option.x >= margin && option.x + size <= width - margin
+    && option.y >= margin && option.y + size <= height - margin);
+  const coversControl = option => obstacles.some(box =>
+    originX + option.x + size > box.left && originX + option.x < box.right &&
+    originY + option.y + size > box.top && originY + option.y < box.bottom);
+  const dock = options.find(option => option.side === vmouseDockSide && !coversControl(option))
+    || options.find(option => !coversControl(option)) || options[0]
+    || { side: '', x: fitX(x - size / 2), y: fitY(y - size / 2) };
+  vmouseDockSide = dock.side;
+  const localX = value => (VMOUSE_PANEL_SIZE / 2 + (value - x) / scale) + 'px';
+  const localY = value => (VMOUSE_PANEL_SIZE / 2 + (value - y) / scale) + 'px';
+  vmouse.style.setProperty('--vmouse-dock-x', localX(dock.x));
+  vmouse.style.setProperty('--vmouse-dock-y', localY(dock.y));
+  const wheelRadius = 60 * scale;
+  vmouse.style.setProperty('--vmouse-wheel-x', localX(clampNumber(dock.x + size / 2 - wheelRadius, margin, width - margin - 2 * wheelRadius)));
+  vmouse.style.setProperty('--vmouse-wheel-y', localY(clampNumber(dock.y + size / 2 - wheelRadius, margin, height - margin - 2 * wheelRadius)));
+}
+
+function clearVmouseGesture(releaseButton) {
+  stopVmouseEdgePan();
+  const gesture = vmouseGesture;
+  vmouseGesture = null;
+  if (!gesture) return null;
+  clearTimeout(gesture.timer);
+  gesture.control.classList.remove('pressed');
+  if (gesture.control.hasPointerCapture(gesture.id)) gesture.control.releasePointerCapture(gesture.id);
+  vmousePanel.classList.remove('wheeling');
+  vmouseWheel.hidden = true;
+  vmouseWheel.style.removeProperty('--vmouse-wheel-angle');
+  if (releaseButton && gesture.button) setGameButton('vmouse', gesture.button, false, vmouseTarget);
+  return gesture;
+}
+
+function stopVmouseEdgePan() {
+  cancelAnimationFrame(vmousePanAnimation);
+  vmousePanAnimation = vmousePanTime = null;
+}
+
+function edgePanVelocity(position, size, center, limit) {
+  const band = Math.min(56, size * .16);
+  if (position < band && center > limit + .0001) return -(1 - position / band) * 480;
+  if (position > size - band && center < 1 - limit - .0001) return (1 - (size - position) / band) * 480;
+  return 0;
+}
+
+function panViewportAtVmouseEdge(time) {
+  vmousePanAnimation = null;
+  if (!vmouseGesture?.movingWidget || !vmousePoint || !vmouseTarget || document.hidden || vmouse.hidden || viewportPinching) {
+    stopVmouseEdgePan();
+    return;
+  }
+  const base = mobileViewportBase();
+  const width = base.dwContent * mobileViewport.scale, height = base.dhContent * mobileViewport.scale;
+  const dx = edgePanVelocity(vmousePoint.x, base.rect.width, mobileViewport.nx, viewportCenterLimit(base.rect.width, width));
+  const dy = edgePanVelocity(vmousePoint.y, base.rect.height, mobileViewport.ny, viewportCenterLimit(base.rect.height, height));
+  if (!dx && !dy) { stopVmouseEdgePan(); return; }
+  if (vmousePanTime !== null) {
+    const seconds = Math.min(.04, (time - vmousePanTime) / 1000);
+    if (dx) mobileViewport.nx += dx * seconds / width;
+    if (dy) mobileViewport.ny += dy * seconds / height;
+    renderMobileViewport(base);
+    sendInputNoWait('move', vmouseTarget.nx, vmouseTarget.ny);
+  }
+  vmousePanTime = time;
+  vmousePanAnimation = requestAnimationFrame(panViewportAtVmouseEdge);
+}
+
+function beginVmouseWheel(gesture) {
+  if (vmouseGesture !== gesture || gesture.wheeling) return;
+  clearTimeout(gesture.timer);
+  gesture.wheeling = true;
+  gesture.wheelRemainder = 0;
+  vmouseWheel.hidden = false;
+  vmousePanel.classList.add('wheeling');
+  updateVmouseWheel(gesture);
+}
+
+function updateVmouseWheel(gesture) {
+  const rect = vmouseWheel.getBoundingClientRect();
+  const x = gesture.x - rect.left - rect.width / 2;
+  const y = gesture.y - rect.top - rect.height / 2;
+  const deadZone = rect.width * .15;
+  const previous = gesture.wheelOffset;
+  if (Math.hypot(x, y) <= deadZone) {
+    gesture.wheelOffset = null;
+    return;
+  }
+  const angle = Math.atan2(y, x) * 180 / Math.PI;
+  vmouseWheel.style.setProperty('--vmouse-wheel-angle', angle + 'deg');
+  gesture.wheelOffset = { x, y, angle };
+  if (!previous) return;
+
+  // 手势跨过圆心时忽略跳变，即使没有一帧触控采样恰好落在圆心。
+  const dx = x - previous.x, dy = y - previous.y;
+  const lengthSquared = dx * dx + dy * dy;
+  if (!lengthSquared) return;
+  const t = Math.max(0, Math.min(1, -(previous.x * dx + previous.y * dy) / lengthSquared));
+  if (Math.hypot(previous.x + dx * t, previous.y + dy * t) <= deadZone) return;
+  const delta = (angle - previous.angle + 540) % 360 - 180;
+  gesture.wheelRemainder += delta;
+  const steps = Math.trunc(gesture.wheelRemainder / 18);
+  gesture.wheelRemainder -= steps * 18;
+  if (steps) sendInputOrdered('wheel', -1, -1, { delta: -steps * 120 });
+}
+
+function updateVmouseGesture(e, gesture) {
+  const dx = e.clientX - gesture.x, dy = e.clientY - gesture.y;
+  if (!dx && !dy) return;
+  gesture.x = e.clientX; gesture.y = e.clientY;
+  gesture.distance += Math.hypot(dx, dy);
+  if (gesture.part === 'handle') {
+    const area = $('scr');
+    if (area.clientWidth && area.clientHeight) {
+      vmousePosition = { x: (vmousePoint.x + dx) / area.clientWidth, y: (vmousePoint.y + dy) / area.clientHeight };
+      layoutVmouse();
+    }
+  } else if (gesture.part === 'middle') {
+    if (gesture.wheeling) updateVmouseWheel(gesture);
+    else if (gesture.distance >= VMOUSE_TAP_THRESHOLD) beginVmouseWheel(gesture);
+  } else if (gesture.part === 'center' || (gesture.button && gesture.distance >= VMOUSE_TAP_THRESHOLD)) {
+    const frame = frameRect();
+    if (!vmouseTarget || !frame.dwContent || !frame.dhContent) return;
+    const { rect, ox, oy, dwContent, dhContent } = frame;
+    vmouseTarget = normalizeFramePoint(rect.left + ox + vmouseTarget.nx * dwContent + dx,
+      rect.top + oy + vmouseTarget.ny * dhContent + dy, frame);
+    gesture.movingWidget = true;
+    layoutVmouse();
+    sendInputNoWait('move', vmouseTarget.nx, vmouseTarget.ny);
+    if (mobileViewport.scale > 1 && vmousePanAnimation === null) {
+      vmousePanAnimation = requestAnimationFrame(panViewportAtVmouseEdge);
+    }
+  }
+}
+
+vmouse.addEventListener('pointerdown', e => {
+  e.stopPropagation();
+  const control = e.target.closest('[data-vmouse]');
+  if (!mobileOrTablet || vmouse.hidden || !control || vmouseGesture || e.button !== 0) return;
+  e.preventDefault();
+  const part = control.dataset.vmouse;
+  const button = part === 'left' || part === 'right' ? part : null;
+  const gesture = { control, part, button, id: e.pointerId, x: e.clientX, y: e.clientY, distance: 0,
+    movingWidget: false, wheeling: false, wheelOffset: null, timer: null };
+  if (button && !vmouseTarget) return;
+  vmouseGesture = gesture;
+  control.setPointerCapture(e.pointerId);
+  control.classList.add('pressed');
+  if (button) setGameButton('vmouse', button, true, vmouseTarget);
+  if (part === 'middle') gesture.timer = setTimeout(() => beginVmouseWheel(gesture), 300);
+});
+
+vmouse.addEventListener('pointermove', e => {
+  e.stopPropagation();
+  if (vmouseGesture?.id === e.pointerId) updateVmouseGesture(e, vmouseGesture);
+});
+
+function finishVmousePointer(e) {
+  e.stopPropagation();
+  if (vmouseGesture?.id !== e.pointerId) return;
+  const completed = e.type === 'pointerup';
+  if (completed) updateVmouseGesture(e, vmouseGesture);
+  const { part, distance, wheeling, movingWidget } = clearVmouseGesture(true);
+  const tap = completed && distance < VMOUSE_TAP_THRESHOLD && !wheeling;
+  if (part === 'handle') {
+    setVmouseExpanded(tap);
+    if (!tap) rememberVmousePosition();
+  } else if (movingWidget) {
+    layoutVmouse();
+    rememberVmousePosition();
+  } else if (tap && part === 'close') setVmouseExpanded(false);
+  else if (tap && part === 'middle') clickVmouseButton('middle');
+}
+for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) vmouse.addEventListener(event, finishVmousePointer);
+
+function rememberVmousePosition() {
+  const area = $('scr');
+  if (!vmousePoint || !area.clientWidth || !area.clientHeight) return;
+  vmousePosition = { x: vmousePoint.x / area.clientWidth, y: vmousePoint.y / area.clientHeight };
+  try { localStorage.setItem(VMOUSE_POSITION_KEY, JSON.stringify(vmousePosition)); } catch (error) {}
+}
+
+function clickVmouseButton(button) {
+  if (vmouseTarget) sendInputOrdered('click', vmouseTarget.nx, vmouseTarget.ny, { button });
+}
+
+vmouse.addEventListener('click', e => {
+  // 键盘或辅助技术触发的 click 没有 pointer 手势。
+  if (!mobileOrTablet || vmouse.hidden || e.detail !== 0 || e.pointerType) return;
+  const part = e.target.closest('[data-vmouse]')?.dataset.vmouse;
+  if (part === 'handle') { setVmouseExpanded(true); $('vmouseCenter').focus(); }
+  else if (part === 'close') { setVmouseExpanded(false); vmouseHandle.focus(); }
+  else if (part === 'left' || part === 'middle' || part === 'right') clickVmouseButton(part);
+});
+
+if (mobileOrTablet) {
+  const resizeViewport = () => renderMobileViewport();
+  new ResizeObserver(resizeViewport).observe($('scr'));
+  mobileVideo.addEventListener('resize', resizeViewport);
+  mobileVideo.addEventListener('loadedmetadata', resizeViewport);
+}
+
 $('scr').addEventListener('pointerdown', e => {
-  if (e.target.closest('#gameControls,button')) return;
+  if (gameLayoutDraft || e.target.closest('#gameControls,button')) return;
+  if (startViewportTouch(e)) return;
   if (gameModeEnabled) {
     if (e.pointerType === 'touch') { gameTouch = true; applyGameModeUi(); }
     if (pointerLocked && e.pointerType === 'mouse') return;
     if (gameLook || (e.pointerType === 'mouse' && e.button !== 0)) return;
     setKbMode(true);
     gameLook = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    if (mobileOrTablet && e.pointerType === 'touch') gameLook.tapPending = true;
     $('scr').setPointerCapture(e.pointerId);
     if (e.pointerType === 'mouse') requestGamePointerLock();
     return;
@@ -2920,15 +4563,26 @@ function pumpMove() {
   sendInputNoWait('move', p.nx, p.ny);
 }
 
+function moveGameLook(e) {
+  const dx = e.clientX - gameLook.x, dy = e.clientY - gameLook.y;
+  // 手机短按保留点击，滑动越过阈值后才开始相对转向。
+  if (gameLook.tapPending) {
+    if (Math.hypot(dx, dy) < LOOK_SLIDE_PX) return;
+    gameLook.tapPending = false;
+  }
+  lookDelta(dx * plSensitivity, dy * plSensitivity);
+  gameLook.x = e.clientX;
+  gameLook.y = e.clientY;
+}
+
 $('scr').addEventListener('pointermove', e => {
+  if (mobileOrTablet && trackViewportTouch(e)) return;
   // ★ 锁定态：转视角已由 document mousemove（movementX/Y）处理；clientX/Y 冻结为常量，
   //   跳过绝对 move，避免重复发固定坐标。点击（down/up/click）仍走下面状态机。
   if (pointerLocked && e.pointerType === 'mouse') return;
   if (gameModeEnabled) {
     if (!gameLook || gameLook.id !== e.pointerId) return;
-    lookDelta((e.clientX - gameLook.x) * plSensitivity, (e.clientY - gameLook.y) * plSensitivity);
-    gameLook.x = e.clientX;
-    gameLook.y = e.clientY;
+    moveGameLook(e);
     return;
   }
   // ★ 2026-11-24：蓝球（本机鼠标影子）已删——它不反映远端光标，信息量为零。
@@ -3003,11 +4657,19 @@ $('scr').addEventListener('pointermove', e => {
   sendMoveThrottled(p.nx, p.ny);
 });
 $('scr').addEventListener('pointerup', e => {
+  if (mobileOrTablet && endViewportTouch(e)) return;
   if (gameModeEnabled) {
     if (gameLook?.id === e.pointerId) {
+      if (gameLook.tapPending) moveGameLook(e);
+      const tap = gameLook.tapPending;
       gameLook = null;
       if (lookAcc.timer) { clearTimeout(lookAcc.timer); lookAcc.timer = null; }
       flushLook();
+      if (tap) {
+        const { nx, ny } = norm(e);
+        ripple(e);
+        sendInputOrdered('click', nx, ny, { button: 'left' });
+      }
     }
     return;
   }
@@ -3069,8 +4731,11 @@ $('scr').addEventListener('pointerup', e => {
 function cancelGameLook(e) {
   if (gameLook?.id === e.pointerId) gameLook = null;
 }
-$('scr').addEventListener('lostpointercapture', cancelGameLook);
+$('scr').addEventListener('lostpointercapture', e => {
+  if (!mobileOrTablet || !endViewportTouch(e)) cancelGameLook(e);
+});
 $('scr').addEventListener('pointercancel', e => {
+  if (mobileOrTablet && endViewportTouch(e)) return;
   if (gameModeEnabled) { cancelGameLook(e); return; }
   if (mouseMode === 'relative' && relPoints.size > 0) {
     if (lookAcc.timer) { clearTimeout(lookAcc.timer); lookAcc.timer = null; }
@@ -3121,6 +4786,21 @@ function gameKeyName(e) {
   return { Control:'Ctrl', Meta:'Win' }[e.key] || keyName(e);
 }
 document.addEventListener('keydown', e => {
+  if (gameLayoutDraft) {
+    if (e.key === 'Escape' && !e.repeat && !e.isComposing) {
+      e.preventDefault();
+      cancelGameLayoutEdit();
+    }
+    return;
+  }
+  if (!shortcutDock.hidden && e.key === 'Escape' && !e.isComposing) {
+    e.preventDefault();
+    if (!e.repeat) {
+      if (shortcutEdit) cancelShortcutEdit();
+      else closeShortcutDock();
+    }
+    return;
+  }
   if (e.isComposing || e.target.closest?.('input,textarea,select,[contenteditable]')) return;
   if (gameModeEnabled && e.key === 'Escape') {
     if (document.hidden || !document.hasFocus() || $('settingsMenu').classList.contains('open')) return;
@@ -3276,6 +4956,7 @@ function renderFpsInfo() {
 //     （定义在更早位置）调用时落到 let 的 TDZ。
 function startFpsPolling() {
   stopFpsPolling();
+  if (!cur || useCompatiblePlayback(cur)) return;
   __fpsPollTimer = setInterval(function () {
     if (!cur || !liveRunning || paused) return;   // 没在看画面 → 不打扰服务端
     refreshCaptureBackend();
@@ -3286,16 +4967,23 @@ function stopFpsPolling() {
 }
 
 async function refreshCaptureBackend() {
-  if (!cur) return;
-  const base = directBase(cur);
-  if (!base) { const b = $('capBackend'); if (b) b.textContent = '—'; return; }
+  const session = cur;
+  if (!session) return;
+  const base = useCompatiblePlayback(session) ? '' : directBase(session);
+  const backend = $('capBackend');
+  if (!base) {
+    if (backend) backend.textContent = '—';
+    __fpsInfo.cfg = __fpsInfo.act = 0;
+    renderFpsInfo();
+    return;
+  }
   try {
     const headers = {};
     if (directToken()) headers['X-SoulLink-Token'] = directToken();
     const r = await fetch(base + '/api/info', { headers });
     const d = await r.json();
-    const b = $('capBackend');
-    if (b) b.textContent = (d && d.captureBackend) ? d.captureBackend : '—';
+    if (cur !== session || useCompatiblePlayback(session)) return;
+    if (backend) backend.textContent = (d && d.captureBackend) ? d.captureBackend : '—';
     // ★★ 2026-11-24（T34）：区分显示「配置 fps」与「实测 fps」★★
     //
     //   用户看到浏览器里 `fps: 66.0 (render)` 会误以为「服务端在推 66fps」。
@@ -3310,7 +4998,7 @@ async function refreshCaptureBackend() {
       renderFpsInfo();
     }
   } catch (e) {
-    const b = $('capBackend'); if (b) b.textContent = '—';
+    if (backend && cur === session) backend.textContent = '—';
   }
 }
 
@@ -3370,7 +5058,8 @@ async function pushSettings(patch) {
       if (typeof d.nvencPreset === 'number' && d.nvencPreset > 0) nvencPreset = d.nvencPreset;
       if (typeof d.vbvBufferIncreasePercent === 'number') vbvBufferIncreasePercent = d.vbvBufferIncreasePercent;
       if (typeof d.captureMode === 'number') captureMode = d.captureMode;
-      computeLiveMs(); syncDropdowns(); startLive();
+      computeLiveMs(); syncDropdowns();
+      if (liveRunning) startLive();
       return true;
     }
   } catch (e) { }
@@ -3459,7 +5148,7 @@ function setKbMode(on) {
     gameEscapeHoldTimer = null;
     if (gameKeys.size) releaseAllInputs();
   }
-  kbMode = on;
+  kbMode = on && !gameLayoutDraft;
   syncGameEscapeLock();
   updateGameInputBadge();
   if (gameModeEnabled) $('gameModeBtn').title = gameInputStatus();
@@ -3479,30 +5168,49 @@ window.addEventListener('blur', () => {
   if (gameModeEnabled) suspendGameInput();
   else {
     if (hasHeldInput()) releaseAllInputs();
+    else clearVmouseGesture(true);
     setKbMode(false);
   }
 });
 
+function suspendPlayback() {
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  stopFpsPolling();
+  if (!liveRunning) return;
+  if (mobileOrTablet) {
+    if (look && viewportTouches.has(look.id)) { clearTimeout(look.tapTimer); look = null; }
+    clearViewportTouches();
+    stopVmouseEdgePan();
+  }
+  syncVmouseVisibility();
+  abortStream();
+  stopHls();
+  setPh('页面已隐藏，流已暂停 · 回到页面自动重连', false);
+}
+
+function resumePlayback() {
+  if (!liveRunning || paused || document.hidden || h264Active || hlsPlayback || reconnectTimer) return;
+  setPh('连接中…', false);
+  startFpsPolling();
+  startPlayback();
+}
+
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
-    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (gameModeEnabled) suspendGameInput();
     else if (hasHeldInput()) releaseAllInputs();
-    if (liveRunning && h264Active) {
-      abortStream();          // 只断流，画面冻在最后一帧
-      setPh('页面已隐藏，流已暂停 · 回到页面自动重连', false);
-    }
-  } else {
-    if (liveRunning && !paused && !h264Active && !reconnectTimer) {
-      setPh('连接中…', false);
-      startStream();
-    }
-  }
+    suspendPlayback();
+  } else resumePlayback();
 });
 
 // ★ 卸载/切后台释放按键：pagehide/beforeunload 触发时 fire-and-forget 发 releaseall。
 //   只释放真正按过的键（代理侧 PressedButtons/PressedKeys 只抬按过的键，不会误触）。
-window.addEventListener('pagehide', () => releaseAllInputs(true));
+window.addEventListener('pagehide', () => {
+  releaseAllInputs(true);
+  if (mobileOrTablet && streamFullscreen) leaveStreamFullscreen();
+  suspendPlayback();
+});
+window.addEventListener('pageshow', event => { if (event.persisted) resumePlayback(); });
 
 $('pauseBtn').onclick = () => {
   paused = !paused;
@@ -3629,6 +5337,7 @@ function hideRemoteUi() {
   const vc = $('viewctrls'); if (vc) vc.style.display = 'none';
   $('remoteSwitch').style.display = 'none';
   hideRemoteCursor();   // 离开画面页：远端光标回显跟着收掉
+  resetMobileViewport();
 }
 function hideFuncPages() {
   const lp = $('ledgerPage'); if (lp) lp.style.display = 'none';
@@ -3655,7 +5364,9 @@ function buildUserSwitch(containerId, currentId, onPick) {
 
 // ── 查看画面（#/remote/:id）──────────────────────────────────
 async function showRemote(id) {
+  const hash = location.hash;
   await ensureSessions();
+  if (location.hash !== hash) return;
   const u = users.find(x => x.id === id) || users[0];
   if (!u) { showOverview(); return; }
   document.body.classList.add('viewonly');
@@ -3669,6 +5380,7 @@ async function showRemote(id) {
 
 function applyRemoteUser(u) {
   if (cur && cur.id !== u.id) stopLive();
+  if (cur?.id !== u.id) resetMobileViewport();
   cur = u;
   curId = u.id;
   document.title = (u.label || u.user) + ' · 实时画面';
@@ -3676,14 +5388,13 @@ function applyRemoteUser(u) {
   // ★ T34：切账号时先只显示分辨率；实测/配置 fps 由 refreshCaptureBackend() 补齐
   __fpsInfo = { screen: u.screen || '', cfg: 0, act: 0 };
   renderFpsInfo();
-  const cv = $('vframe'); if (cv) cv.classList.remove('show');
   const ph = $('ph'); if (ph) ph.style.display = 'none';
   hideRemoteCursor();   // 切账号：旧账号的光标回显清掉，等新回包再画
   buildUserSwitch('remoteSwitch', u.id, applyRemoteUser);
   resetSavedList();
   syncCapture();
   refreshCaptureBackend();
-  startLive();      // startLive 内部先 stopLive()，切账号时旧流会被收掉
+  startLive();
 }
 
 // ══════════════════════════════════════════════════════════════════════

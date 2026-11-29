@@ -1964,6 +1964,8 @@ namespace SoulLink.Views
                         target.ExePath = dlg.Result.ExePath;
                         target.Arguments = dlg.Result.Arguments;
                         target.Kind = dlg.Result.Kind;
+                        target.BgiQueueMode = dlg.Result.BgiQueueMode;
+                        target.ResumeAfterPreempt = dlg.Result.ResumeAfterPreempt;
                         target.DelaySeconds = dlg.Result.DelaySeconds;
                         target.StopBgiFirst = dlg.Result.StopBgiFirst;
                         target.CloseGenshin = dlg.Result.CloseGenshin;

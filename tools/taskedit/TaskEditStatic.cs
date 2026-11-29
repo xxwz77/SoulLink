@@ -29,7 +29,12 @@ namespace SoulLink.TaskEdit
         private static readonly Dictionary<string, Asset> Map = new(StringComparer.OrdinalIgnoreCase)
         {
             ["shell.css"] = new("text/css; charset=utf-8", () => ShellCss),
+            ["editor.css"] = new("text/css; charset=utf-8", () => EditorCss),
+            ["dragon.css"] = new("text/css; charset=utf-8", () => DragonCss),
+            ["group.css"] = new("text/css; charset=utf-8", () => GroupCss),
+            ["pick.css"] = new("text/css; charset=utf-8", () => PickCss),
             ["core.js"] = new("application/javascript; charset=utf-8", () => CoreJs),
+            ["taskdrag.js"] = new("application/javascript; charset=utf-8", () => TaskDragJs),
             ["tree.js"] = new("application/javascript; charset=utf-8", () => TreeJs),
             ["group.js"] = new("application/javascript; charset=utf-8", () => GroupJs),
             ["grouptable.js"] = new("application/javascript; charset=utf-8", () => GroupTableJs),
@@ -43,16 +48,18 @@ namespace SoulLink.TaskEdit
             ["dragonbind.js"] = new("application/javascript; charset=utf-8", () => DragonBindJs),
             ["jssettings.js"] = new("application/javascript; charset=utf-8", () => JsSettingsJs),
             ["pick.js"] = new("application/javascript; charset=utf-8", () => PickJs),
+            ["pickview.js"] = new("application/javascript; charset=utf-8", () => PickViewJs),
             ["app.js"] = new("application/javascript; charset=utf-8", () => AppJs),
         };
 
         /// <summary>页面里引用的资源清单（顺序敏感：core 必须在最前）。</summary>
         internal static readonly string[] Scripts =
-            { "core.js", "tree.js", "group.js", "grouptable.js", "groupschema.js", "groupsettings.js", "groupops.js",
+            { "core.js", "taskdrag.js", "tree.js", "group.js", "grouptable.js", "groupschema.js", "groupsettings.js", "groupops.js",
               "dragon.js", "dragonsections.js", "dragonweek.js", "dragonbind.js", "dragonops.js",
-              "jssettings.js", "pick.js", "app.js" };
+              "jssettings.js", "pick.js", "pickview.js", "app.js" };
 
-        internal static string StylesheetHref => "/taskedit/static/shell.css";
+        private static readonly string[] Stylesheets = { "shell.css", "editor.css", "dragon.css", "group.css", "pick.css" };
+        private static readonly string AssetVersion = "?v=" + typeof(TaskEditStatic).Assembly.GetName().Version;
 
         /// <summary>是否为静态资源路径。</summary>
         internal static bool IsStaticPath(string path)

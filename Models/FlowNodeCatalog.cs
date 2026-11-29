@@ -32,7 +32,7 @@ namespace SoulLink.Models
         /// 运行时按目标账号的实际分辨率换算成像素坐标。
         /// 避免用户去猜 "960x540" 这种数字。
         /// </summary>
-        CursorPick = 11, WeekDays = 12
+        CursorPick = 11, WeekDays = 12, BgiQueueMode = 13
     }
     public sealed class FlowParamDef
     {
@@ -46,10 +46,20 @@ namespace SoulLink.Models
     /// <summary>所有触点与 OUT 的唯一目录。旧 Trig 别名指向同一数据源，不产生重复菜单。</summary>
     public static class FlowNodeCatalog
     {
+        internal const string BgiQueueModeKey = "bgiQueueMode";
+        internal const string BgiQueueResumeKey = "bgiQueueResumeAfterPreempt";
+        internal const string BgiQueueOff = "Off";
+        internal const string BgiQueueNormal = "Queue";
+        internal const string BgiQueuePreempt = "Preempt";
+
         public static string LastAddError = "";
         private static readonly Dictionary<FlowNodeType, FlowNodeDef> Map = new();
         private static FlowParamDef P(string key,string label,string value="",FlowParamKind kind=FlowParamKind.Text,string hint="",bool required=true,params string[] options)
             => new(){Key=key,Label=label,Default=value,Kind=kind,Hint=hint,Required=required,Options=options.ToList()};
+        private static FlowParamDef BgiQueueOption() => P(BgiQueueModeKey, "启用茶包版队列通道",
+            BgiQueueOff, FlowParamKind.BgiQueueMode, "排队等待现有任务。插队可中断当前任务。动作成功表示已提交。", false);
+        internal static FlowParamDef BgiQueueResumeOption { get; } = P(BgiQueueResumeKey, "插队结束后恢复原任务",
+            "false", FlowParamKind.Bool, "BetterGI 确认保存了可恢复的位置后，才会从该位置继续。", false);
         private static void D(FlowNodeType type,FlowNodeKind kind,string title,string desc,string glyph="\uE8B7",params FlowParamDef[] ps)
         {
             try
@@ -121,8 +131,10 @@ namespace SoulLink.Models
             D(FlowNodeType.ActRunAction,FlowNodeKind.Action,"执行快捷动作","执行目标账号下已保存的快捷动作","\uE768",P("actionId","选择动作","",FlowParamKind.ActionPicker));
             D(FlowNodeType.ActStopBgi,FlowNodeKind.Action,"停止 BGI","优先目标账号停止热键；超时可能结束目标 BGI 进程","\uE71A");
             D(FlowNodeType.ActStartBgi,FlowNodeKind.Action,"启动 BGI","在目标会话启动 BetterGI；成功指启动请求已接受","\uE768",P("args","启动参数","",required:false));
-            D(FlowNodeType.ActStartOneDragon,FlowNodeKind.Action,"执行一条龙","清场后启动指定一条龙；不代表任务已跑完","\uE8FD",P("name","一条龙名称（可空）","",FlowParamKind.OneDragonPicker,"留空=页面选定",false));
-            D(FlowNodeType.ActStartGroups,FlowNodeKind.Action,"执行配置组","先检查组名再清场，避免空参数先停止旧任务","\uE8FD",P("groups","配置组名","",FlowParamKind.ScriptGroupPicker,"从当前账号的 BGI 配置组中选择"));
+            D(FlowNodeType.ActStartOneDragon,FlowNodeKind.Action,"执行一条龙","按所选通道提交一条龙","\uE8FD",
+                P("name","一条龙名称","",FlowParamKind.OneDragonPicker,"启用队列通道时请选择具体方案。",false), BgiQueueOption(), BgiQueueResumeOption);
+            D(FlowNodeType.ActStartGroups,FlowNodeKind.Action,"执行配置组","按所选通道提交配置组","\uE8FD",
+                P("groups","配置组名","",FlowParamKind.ScriptGroupPicker,"从当前账号的 BGI 配置组中选择"), BgiQueueOption(), BgiQueueResumeOption);
             D(FlowNodeType.ActCloseGenshin,FlowNodeKind.Action,"关闭原神","关闭目标会话的 YuanShen.exe","\uE711");
             // ★★ 2.17.37：坐标改为"选一张截图 → 图上点选 → 按目标分辨率自动换算" ★★
             //
