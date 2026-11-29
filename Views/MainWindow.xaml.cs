@@ -73,6 +73,7 @@ namespace SoulLink.Views
             _pages["sessions"] = PageSessions;
             _pages["procs"] = PageProcs;
             _pages["cli"] = PageCli;
+            _pages["feedback"] = PageFeedback;
             _pages["settings"] = PageSettings;
 
             var state = ConfigStore.LoadState();
@@ -1137,7 +1138,7 @@ namespace SoulLink.Views
             foreach (var label in new[]
             {
                 NavTextOverview, NavTextConsole, NavTextRemote, NavTextDataCenter, NavTextUpdate,
-                NavTextProcs, NavTextSessions, NavTextCli, NavTextSettings
+                NavTextProcs, NavTextSessions, NavTextCli, NavTextFeedback, NavTextSettings
             })
                 label.Visibility = vis;
         }
@@ -1295,6 +1296,7 @@ namespace SoulLink.Views
 
             if (tag != "overview" && _activePage == "overview") OverviewView.OnPageDeactivated();
             if (tag != "datacenter" && _activePage == "datacenter") DataCenterView.OnPageDeactivated();
+            if (tag != "feedback" && _activePage == "feedback") FeedbackView.OnPageDeactivated();
 
             // ★ 离开控制台页必须先退全屏：全屏下导航已收纳，但自动化/热键仍可能
             //   触发切页——那样其它页面会在全屏窗口里铺开且没有返回入口。
@@ -1347,6 +1349,7 @@ namespace SoulLink.Views
                 case "sessions": break;
                 case "procs": ProcsView.Activate(); break;
                 case "cli": CliView.Activate(); break;
+                case "feedback": FeedbackView.OnPageActivated(); break;
                 case "settings": SettingsView.Activate(); break;
                 default: LaunchView.Activate(); break;
             }
@@ -1363,6 +1366,7 @@ namespace SoulLink.Views
             };
             foreach (var button in RailIcons.Children.OfType<Button>())
                 System.Windows.Controls.Primitives.Selector.SetIsSelected(button, (string)button.Tag == section);
+            System.Windows.Controls.Primitives.Selector.SetIsSelected(NavFeedback, section == "feedback");
             System.Windows.Controls.Primitives.Selector.SetIsSelected(NavSettings, section == "settings");
             UpdateBgiTab.SetResourceReference(Control.ForegroundProperty, _activePage == "update" ? "DesktopAccent" : "TextPrimary");
             UpdateRouteTab.SetResourceReference(Control.ForegroundProperty, _activePage == "routeupdate" ? "DesktopAccent" : "TextPrimary");

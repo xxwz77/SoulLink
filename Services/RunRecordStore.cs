@@ -89,6 +89,7 @@ namespace SoulLink.Services
         //   7 天数据全部符合此规律，且与 AAA 脚本写进 records/*.txt 的值一致。
         /// <summary>本 run 的狗粮经验（分解可获得经验，取最后一次；0 = 无）。</summary>
         public long DogfoodExp { get; set; }
+        internal long ArtifactExp => DogfoodExp > 0 ? DogfoodExp : Exp;
         /// <summary>本 run 的狗粮摩拉（收益行，取最后一次；0 = 无）。</summary>
         public long DogfoodMora { get; set; }
 
@@ -107,6 +108,7 @@ namespace SoulLink.Services
         public long? EndAtMs { get; set; }
         public long DurMs { get; set; }
         public string State { get; set; } = "Running";
+        public string OutcomeDetail { get; set; } = "";
         public int PickCount { get; set; }
         public string PickDetail { get; set; } = "{}";
         public string SrcFile { get; set; } = "";
@@ -128,6 +130,9 @@ namespace SoulLink.Services
         public string Level { get; set; } = "ERR";
         public string ExceptionType { get; set; } = "";
         public string Message { get; set; } = "";
+        internal string Kind { get; init; } = "";
+        internal string AutomaticFeedbackKind { get; init; } = "";
+        internal string[] RequiredRoles { get; init; } = Array.Empty<string>();
         public string Detail { get; set; } = "";
         public string Source { get; set; } = "";
         public string ContentHash { get; set; } = "";
@@ -210,6 +215,7 @@ namespace SoulLink.Services
         public long EndAtMs { get; set; }
         public long DurMs { get; set; }
         public string State { get; set; } = "Finished";
+        public string OutcomeDetail { get; set; } = "";
         public int PickCount { get; set; }
         public string PickDetail { get; set; } = "{}";
         /// <summary>t6：三类计数（picked=PickCount 语义不变）。</summary>
@@ -349,7 +355,114 @@ namespace SoulLink.Services
             Core.Value.EnqueueWrite(db => WriteRoute(db, copy));
         }
 
-        public static void AddError(ErrorRecord row)
+        internal static event Action<ErrorRecord>? LiveErrorRecorded;
+        internal sealed record FeedbackLogMatch(string Account, string File, long TsMs, string Message, string Kind);
+        internal static event Action<FeedbackLogMatch>? LiveFeedbackLogMatched;
+
+        internal static void NotifyFeedbackLogMatch(FeedbackLogMatch match) => LiveFeedbackLogMatched?.Invoke(match);
+
+        internal sealed record FeedbackCount(string Developer, string Rule, long Count);
+        internal sealed record FeedbackBatch(long Sequence, FeedbackCount[] Counts);
+
+        internal static void QueueFeedback(string endpoint, Guid eventId, string developer, string rule, long queuedAt)
+        {
+            Core.Value.EnqueueWrite(db =>
+            {
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = @"INSERT OR IGNORE INTO feedback_outbox(endpoint,event_id,developer,rule,queued_at)
+                    VALUES($endpoint,$event,$developer,$rule,$time);";
+                Add(cmd, "$endpoint", endpoint); Add(cmd, "$event", eventId.ToString("N"));
+                Add(cmd, "$developer", developer); Add(cmd, "$rule", rule); Add(cmd, "$time", queuedAt);
+                cmd.ExecuteNonQuery();
+            });
+        }
+
+        internal static Task<FeedbackBatch?> TakeFeedbackBatchAsync(string endpoint, long now)
+            => Core.Value.EnqueueQuery<FeedbackBatch?>(db =>
+            {
+                const long hour = 3_600_000L;
+                using var tx = db.BeginTransaction();
+                using var cmd = db.CreateCommand();
+                cmd.Transaction = tx;
+                Add(cmd, "$endpoint", endpoint);
+                cmd.CommandText = @"SELECT MIN(queued_at),COALESCE(MAX(sequence),0)
+                    FROM feedback_outbox WHERE endpoint=$endpoint;";
+                long oldest, inFlight;
+                using (var reader = cmd.ExecuteReader())
+                {
+                    if (!reader.Read() || reader.IsDBNull(0)) return null;
+                    oldest = reader.GetInt64(0);
+                    inFlight = reader.GetInt64(1);
+                }
+                cmd.CommandText = "SELECT sequence,last_attempt FROM feedback_batch_state WHERE endpoint=$endpoint;";
+                long sequence = 0, lastAttempt = 0;
+                using (var reader = cmd.ExecuteReader())
+                {
+                    if (reader.Read())
+                    {
+                        sequence = reader.GetInt64(0);
+                        lastAttempt = reader.GetInt64(1);
+                    }
+                }
+                if (now - (lastAttempt > 0 ? lastAttempt : oldest) < hour) return null;
+                if (inFlight == 0)
+                {
+                    inFlight = sequence + 1;
+                    Add(cmd, "$sequence", inFlight);
+                    cmd.CommandText = "UPDATE feedback_outbox SET sequence=$sequence WHERE endpoint=$endpoint AND sequence=0;";
+                    cmd.ExecuteNonQuery();
+                }
+                else Add(cmd, "$sequence", inFlight);
+                Add(cmd, "$now", now);
+                cmd.CommandText = @"INSERT INTO feedback_batch_state(endpoint,sequence,last_attempt) VALUES($endpoint,$sequence,$now)
+                    ON CONFLICT(endpoint) DO UPDATE SET sequence=excluded.sequence,last_attempt=excluded.last_attempt;";
+                cmd.ExecuteNonQuery();
+                cmd.CommandText = @"SELECT developer,rule,COUNT(*) FROM feedback_outbox WHERE endpoint=$endpoint AND sequence=$sequence
+                    GROUP BY developer,rule ORDER BY developer,rule;";
+                var counts = new List<FeedbackCount>();
+                using (var reader = cmd.ExecuteReader())
+                    while (reader.Read()) counts.Add(new(reader.GetString(0), reader.GetString(1), reader.GetInt64(2)));
+                tx.Commit();
+                return new FeedbackBatch(inFlight, counts.ToArray());
+            }, null, default);
+
+        internal static void CompleteFeedbackBatch(string endpoint, long sequence, long lastSequence, bool accepted)
+        {
+            if (!accepted && (lastSequence <= sequence || lastSequence == long.MaxValue)) return;
+            Core.Value.EnqueueWrite(db =>
+            {
+                using var tx = db.BeginTransaction();
+                using var cmd = db.CreateCommand();
+                cmd.Transaction = tx;
+                Add(cmd, "$endpoint", endpoint); Add(cmd, "$sequence", sequence);
+                if (accepted)
+                    cmd.CommandText = "DELETE FROM feedback_outbox WHERE endpoint=$endpoint AND sequence=$sequence;";
+                else
+                {
+                    Add(cmd, "$next", lastSequence + 1);
+                    cmd.CommandText = @"UPDATE feedback_outbox SET sequence=$next WHERE endpoint=$endpoint AND sequence=$sequence;
+                        UPDATE feedback_batch_state SET sequence=$next WHERE endpoint=$endpoint AND sequence=$sequence;";
+                }
+                cmd.ExecuteNonQuery();
+                tx.Commit();
+            });
+        }
+
+        internal static void NotifyUnscopedFeedbackError(string account, string file, long ts, string message, string detail,
+            string rule)
+        {
+            LiveErrorRecorded?.Invoke(new ErrorRecord
+            {
+                RunId = account + "\n" + file,
+                TsMs = ts,
+                Message = message,
+                Kind = BgiLogParser.ErrorKind(message, detail),
+                AutomaticFeedbackKind = rule,
+                ContentHash = MakeErrorContentHash(ts, "ERR", detail),
+            });
+        }
+
+        public static void AddError(ErrorRecord row, bool live = false)
         {
             if (row == null || string.IsNullOrWhiteSpace(row.RunId) || row.TsMs < 0) return;
             string level = string.IsNullOrWhiteSpace(row.Level) ? "ERR" : row.Level.Trim();
@@ -357,11 +470,15 @@ namespace SoulLink.Services
             var copy = row with
             {
                 Level = level,
+                Kind = BgiLogParser.ErrorKind(message, row.Detail),
                 Message = message.Length <= 500 ? message : message[..500],
                 ContentHash = string.IsNullOrWhiteSpace(row.ContentHash)
                     ? MakeErrorContentHash(row.TsMs, level, row.Detail) : row.ContentHash.Trim()
             };
-            Core.Value.EnqueueWrite(db => WriteError(db, copy));
+            Core.Value.EnqueueWrite(db =>
+            {
+                if (WriteError(db, copy) && live) LiveErrorRecorded?.Invoke(copy);
+            });
         }
 
         /// <summary>原始行入队。只追加/幂等，不做“有效性”筛选；IO 仅后台线程执行。</summary>
@@ -406,6 +523,90 @@ namespace SoulLink.Services
         }
 
         internal sealed record RunLogLine(long tsMs, string srcFile, long lineNo, string text, string status, string detail);
+        internal sealed record RunCharacterEvent(string RouteId, BgiCharacterEvent Event);
+
+        internal static async Task<IReadOnlyList<RunCharacterEvent>> QueryCharacterEventsAsync(
+            RunRecord run, IReadOnlyList<RouteRecord> routes)
+        {
+            if (routes.Count == 0) return Array.Empty<RunCharacterEvent>();
+            var files = routes.Where(route => route.State != "Skipped" && route.SrcFile.Length > 0)
+                .GroupBy(route => route.SrcFile, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.OrdinalIgnoreCase);
+            if (files.Count == 0) return Array.Empty<RunCharacterEvent>();
+            var fromSource = await BgiNativeTasks.QueryCharacterFilesAsync(run.Account, files.Keys.ToArray())
+                .ConfigureAwait(false);
+            return await Core.Value.EnqueueQuery<IReadOnlyList<RunCharacterEvent>>(db =>
+            {
+                var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                var facts = new HashSet<BgiCharacterEvent>(fromSource.Where(row =>
+                    row.TsMs >= run.StartAtMs && row.TsMs <= (run.EndAtMs ?? now)));
+                foreach (var file in files.Keys)
+                {
+                    if (!BgiLogParser.TryFileDate(file, out var day)) continue;
+                    using var raw = db.CreateCommand();
+                    raw.CommandText = @"SELECT ts_ms,raw_text FROM raw_event
+WHERE account=$account AND src_file=$file AND source_day=$day AND ts_ms BETWEEN $start AND $end
+AND (anchor LIKE 'character_death%' OR anchor LIKE 'character_revival%');";
+                    Add(raw, "$account", run.Account); Add(raw, "$file", file);
+                    Add(raw, "$day", day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+                    Add(raw, "$start", run.StartAtMs); Add(raw, "$end", run.EndAtMs ?? now);
+                    using var reader = raw.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        string message = reader.GetString(1);
+                        if (BgiLogParser.TryCharacterEvent(message.AsSpan(), out var kind, out string name))
+                            facts.Add(new(reader.GetInt64(0), file, kind, name, message));
+                    }
+                }
+
+                if (facts.Count == 0) return Array.Empty<RunCharacterEvent>();
+                using var overlaps = db.CreateCommand();
+                overlaps.CommandText = @"SELECT start_at_ms,COALESCE(end_at_ms,$now)
+FROM run WHERE account=$account COLLATE NOCASE AND run_id<>$run
+AND start_at_ms<=$end AND COALESCE(end_at_ms,$now)>=$start;";
+                Add(overlaps, "$account", run.Account); Add(overlaps, "$run", run.RunId);
+                Add(overlaps, "$start", run.StartAtMs); Add(overlaps, "$end", run.EndAtMs ?? now);
+                Add(overlaps, "$now", now);
+                var occupied = new List<(long Start, long End)>();
+                using (var reader = overlaps.ExecuteReader())
+                    while (reader.Read()) occupied.Add((reader.GetInt64(0), reader.GetInt64(1)));
+
+                var result = new List<RunCharacterEvent>();
+                var lastRevivalByRoute = new Dictionary<string, BgiCharacterEvent>(StringComparer.Ordinal);
+                var lastDeathByRoute = new Dictionary<string, BgiCharacterEvent>(StringComparer.Ordinal);
+                foreach (var fact in facts.OrderBy(fact => fact.TsMs))
+                {
+                    if (!files.TryGetValue(fact.SrcFile, out var rows)
+                        || occupied.Any(window => fact.TsMs >= window.Start && fact.TsMs <= window.End)) continue;
+                    var candidates = rows.Where(route =>
+                        fact.TsMs >= route.StartAtMs && fact.TsMs <= (route.EndAtMs ?? now)).ToArray();
+                    var leaf = candidates.Where(route => !candidates.Any(child => child.ParentRouteId == route.RouteId))
+                        .Take(2).ToArray();
+                    if (leaf.Length != 1) continue;
+                    string routeId = leaf[0].RouteId;
+                    if (fact.Kind == BgiCharacterEventKind.Death)
+                    {
+                        lastRevivalByRoute.Remove(routeId);
+                        if (lastDeathByRoute.TryGetValue(routeId, out var prior)
+                            && prior.Character == fact.Character && fact.TsMs - prior.TsMs <= 15_000)
+                            continue;
+                        lastDeathByRoute[routeId] = fact;
+                    }
+                    else
+                    {
+                        lastDeathByRoute.Remove(routeId);
+                        // One revival can emit a separate "character controllable" confirmation seconds later.
+                        if (BgiLogParser.IsRevivalControllableConfirmation(fact.Message)
+                            && lastRevivalByRoute.TryGetValue(routeId, out var prior)
+                            && prior.Character == fact.Character && fact.TsMs - prior.TsMs <= 10_000)
+                            continue;
+                        lastRevivalByRoute[routeId] = fact;
+                    }
+                    result.Add(new(routeId, fact));
+                }
+                return result;
+            }, Array.Empty<RunCharacterEvent>(), default).ConfigureAwait(false);
+        }
 
         // raw_event has no run_id. Attribute a snapshot only when its file, timestamp and
         // account agree with exactly one run. Adjacent same-timestamp boundaries are ambiguous.
@@ -531,10 +732,33 @@ ORDER BY e.ts_ms,e.chunk_offset,e.line_offset,e.raw_id LIMIT $take OFFSET $skip;
             }, Array.Empty<PickEvent>(), ct);
         }
 
-    /// <summary>三类拾取事实计数。只读汇总视图，原始 pick_event 不变。</summary>
+    /// <summary>拾取明细的三类计数，排除调查交互。</summary>
     public sealed record PickFactCounts(long Picked, long NoTarget, long Skipped);
 
-    /// <summary>分页事实查询：run/route/kind/账号日期都是调用方指定的读取条件。</summary>
+    internal sealed record CurrentRunPick(string RunId, string Name, long Count);
+
+    internal static Task<IReadOnlyList<CurrentRunPick>> QueryCurrentRunPicksAsync(string[] runIds)
+    {
+        if (runIds.Length == 0)
+            return Task.FromResult<IReadOnlyList<CurrentRunPick>>(Array.Empty<CurrentRunPick>());
+        return Core.Value.EnqueueQuery(db =>
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = $@"SELECT p.run_id,p.item,COUNT(*) AS quantity
+FROM pick_event p JOIN run r ON r.run_id=p.run_id
+WHERE p.run_id IN (SELECT value FROM json_each($ids)) AND r.end_at_ms IS NULL
+AND p.kind='picked' AND p.item NOT IN ('', '{BgiLogParser.Investigation}', '使用回血料理')
+GROUP BY p.run_id,p.item
+ORDER BY p.run_id,quantity DESC,p.item;";
+            cmd.Parameters.AddWithValue("$ids", System.Text.Json.JsonSerializer.Serialize(runIds));
+            using var reader = cmd.ExecuteReader();
+            var rows = new List<CurrentRunPick>();
+            while (reader.Read()) rows.Add(new(reader.GetString(0), reader.GetString(1), reader.GetInt64(2)));
+            return (IReadOnlyList<CurrentRunPick>)rows;
+        }, Array.Empty<CurrentRunPick>(), default);
+    }
+
+    /// <summary>分页拾取明细，调查交互可通过原始事件查询读取。</summary>
     public static Task<IReadOnlyList<PickEvent>> QueryPickFactsAsync(
         string? runId = null, string? routeId = null, string? kind = null,
         string? account = null, int days = 7, int offset = 0, int limit = 1000,
@@ -547,9 +771,10 @@ ORDER BY e.ts_ms,e.chunk_offset,e.line_offset,e.raw_id LIMIT $take OFFSET $skip;
         return Core.Value.EnqueueQuery(db =>
         {
             using var cmd = db.CreateCommand();
-            cmd.CommandText = @"SELECT p.run_id,p.route_id,p.kind,p.item,p.ts_ms,p.line_no,p.line_offset,p.src_file
+            cmd.CommandText = $@"SELECT p.run_id,p.route_id,p.kind,p.item,p.ts_ms,p.line_no,p.line_offset,p.src_file
 FROM pick_event p JOIN run r ON r.run_id=p.run_id
 WHERE ($run='' OR p.run_id=$run) AND ($route='' OR p.route_id=$route)
+AND (p.kind<>'picked' OR p.item<>'{BgiLogParser.Investigation}')
 AND ($kind='' OR p.kind=$kind) AND ($account='' OR r.account=$account) AND p.ts_ms>=$cutoff AND p.ts_ms<$until
 ORDER BY p.ts_ms,p.pick_id LIMIT $limit OFFSET $offset;";
             cmd.Parameters.AddWithValue("$run", runId ?? "");
@@ -572,7 +797,7 @@ ORDER BY p.ts_ms,p.pick_id LIMIT $limit OFFSET $offset;";
         }, Array.Empty<PickEvent>(), ct);
     }
 
-    /// <summary>按 run 或 route 取三类事实计数；route 行同时给出投影列用于对账。</summary>
+    /// <summary>按运行、路线或账号取拾取明细的计数。</summary>
     public static Task<PickFactCounts> QueryPickCountsAsync(
         string? runId = null, string? routeId = null, string? account = null, int days = 7,
         CancellationToken ct = default, DateTime? day = null)
@@ -583,8 +808,8 @@ ORDER BY p.ts_ms,p.pick_id LIMIT $limit OFFSET $offset;";
         return Core.Value.EnqueueQuery(db =>
         {
             using var cmd = db.CreateCommand();
-            cmd.CommandText = @"SELECT
- COALESCE(SUM(CASE WHEN p.kind='picked' THEN 1 ELSE 0 END),0),
+            cmd.CommandText = $@"SELECT
+ COALESCE(SUM(CASE WHEN p.kind='picked' AND p.item<>'{BgiLogParser.Investigation}' THEN 1 ELSE 0 END),0),
  COALESCE(SUM(CASE WHEN p.kind='no_target' THEN 1 ELSE 0 END),0),
  COALESCE(SUM(CASE WHEN p.kind='skipped' THEN 1 ELSE 0 END),0)
 FROM pick_event p JOIN run r ON r.run_id=p.run_id
@@ -999,36 +1224,73 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
             => Core.Value.EnqueueQuery<IReadOnlyList<RunRecord>>(db =>
             {
                 using var cmd = db.CreateCommand();
-                cmd.CommandText = RunColumns + @" WHERE account=$a COLLATE NOCASE AND start_at_ms >= $lo AND start_at_ms < $hi
+                cmd.CommandText = RunItemColumns + @" WHERE account=$a COLLATE NOCASE AND start_at_ms >= $lo AND start_at_ms < $hi
                     ORDER BY start_at_ms,run_id;";
                 Add(cmd,"$a",account); Add(cmd,"$lo",ToMs(day.Date)); Add(cmd,"$hi",ToMs(day.Date.AddDays(1)));
                 return ReadRunList(cmd);
             }, Array.Empty<RunRecord>(), default);
 
-        internal sealed record LedgerWindow(string RunId, string GroupName, string RouteId, string RouteName,
-            long Start, long End, string Kind = "", bool IsOpen = false);
+        internal static Task<BgiNativeTasks.Archive?> QueryNativeTaskArchiveAsync(string account, string path)
+            => Core.Value.EnqueueQuery<BgiNativeTasks.Archive?>(db =>
+            {
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = @"SELECT file_length,created_ticks,written_ticks,runs_json FROM bgi_native_task_index
+                    WHERE account=$account AND file_path=$path";
+                Add(cmd, "$account", account); Add(cmd, "$path", path);
+                using var reader = cmd.ExecuteReader();
+                return reader.Read() ? new(new(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2)), reader.GetString(3)) : null;
+            }, null, default);
 
-        // The incremental linker sees open routes so they can prevent a premature assignment.
+        internal static void SaveNativeTaskArchive(string account, string path, DateTime day, BgiNativeTasks.Archive archive)
+            => Core.Value.EnqueueWrite(db =>
+            {
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = @"INSERT INTO bgi_native_task_index(account,file_path,day,file_length,created_ticks,written_ticks,runs_json)
+                    VALUES($account,$path,$day,$length,$created,$written,$json)
+                    ON CONFLICT(account,file_path) DO UPDATE SET day=excluded.day,file_length=excluded.file_length,
+                    created_ticks=excluded.created_ticks,written_ticks=excluded.written_ticks,runs_json=excluded.runs_json";
+                Add(cmd, "$account", account); Add(cmd, "$path", path);
+                Add(cmd, "$day", day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+                Add(cmd, "$length", archive.Revision.Length); Add(cmd, "$created", archive.Revision.CreatedTicks);
+                Add(cmd, "$written", archive.Revision.WrittenTicks); Add(cmd, "$json", archive.RunsJson);
+                cmd.ExecuteNonQuery();
+            });
+
+        internal sealed record LedgerWindow(string RunId, string GroupName, string RouteId, string RouteName,
+            long Start, long End, string Kind = "", bool IsOpen = false, long DogfoodMora = 0);
+
+        // Keep unfinished routes as attribution guards. In a closed run, an unfinished
+        // sibling stops guarding once a later sibling with a recorded end starts.
         internal static Task<List<LedgerWindow>?> QueryLedgerWindowsAsync(string account, long lo, long hi,
-            bool forIncrementalLinker = false, CancellationToken ct = default)
+            bool forIncrementalLinker = false, CancellationToken ct = default, bool includeDogfood = false,
+            string? currentRunId = null)
             => Core.Value.EnqueueQuery<List<LedgerWindow>?>(db =>
             {
                 using var cmd = db.CreateCommand();
-                cmd.CommandText = @"SELECT run_id,group_name,'','',start_at_ms,COALESCE(end_at_ms,$hi),'',end_at_ms IS NULL FROM run
+                cmd.CommandText = @"SELECT run_id,group_name,'','',start_at_ms,COALESCE(end_at_ms,$hi),'',end_at_ms IS NULL,dogfood_mora FROM run
                     WHERE account=$a COLLATE NOCASE AND start_at_ms<$hi
-                    AND (end_at_ms>$lo OR ($incremental=1 AND end_at_ms IS NULL))
-                    UNION ALL SELECT r.run_id,r.group_name,t.route_id,t.name,t.start_at_ms,COALESCE(t.end_at_ms,$hi),
-                    t.kind,t.end_at_ms IS NULL FROM route t
+                    AND (end_at_ms>$lo OR (end_at_ms IS NULL AND ($incremental=1 OR run_id=$currentRun)))
+                    UNION ALL SELECT r.run_id,r.group_name,t.route_id,t.name,t.start_at_ms,
+                    COALESCE(t.end_at_ms, MIN(r.end_at_ms, COALESCE((
+                        SELECT MIN(next.start_at_ms) FROM route next
+                        WHERE next.run_id=t.run_id AND next.kind=t.kind AND next.parent_route_id IS t.parent_route_id
+                            AND next.start_at_ms>t.start_at_ms AND next.end_at_ms>next.start_at_ms
+                    ),r.end_at_ms)),$hi),
+                    t.kind,t.end_at_ms IS NULL,0 FROM route t
                     JOIN run r ON r.run_id=t.run_id WHERE r.account=$a COLLATE NOCASE
-                    AND (t.kind='route' OR ($incremental=1 AND t.kind='cd_line'))
+                    AND (t.kind='route' OR ($incremental=1 AND t.kind='cd_line')
+                        OR ($dogfood=1 AND t.kind='script' AND instr(r.group_name,'狗粮')>0))
                     AND t.start_at_ms<$hi AND ((t.end_at_ms>$lo AND t.end_at_ms>t.start_at_ms)
-                        OR ($incremental=1 AND t.end_at_ms IS NULL))
+                        OR (t.end_at_ms IS NULL AND ($incremental=1 OR (r.run_id=$currentRun AND r.end_at_ms IS NULL))
+                            AND (r.end_at_ms>$lo OR r.end_at_ms IS NULL)))
                     ORDER BY 5,1,3;";
                 Add(cmd,"$a",account); Add(cmd,"$lo",lo); Add(cmd,"$hi",hi); Add(cmd,"$incremental",forIncrementalLinker ? 1 : 0);
+                Add(cmd,"$dogfood",includeDogfood ? 1 : 0);
+                Add(cmd,"$currentRun",currentRunId ?? "");
                 using var reader = cmd.ExecuteReader();
                 var rows = new List<LedgerWindow>();
                 while (reader.Read()) rows.Add(new(reader.GetString(0),reader.GetString(1),reader.GetString(2),
-                    reader.GetString(3),reader.GetInt64(4),reader.GetInt64(5),reader.GetString(6),reader.GetBoolean(7)));
+                    reader.GetString(3),reader.GetInt64(4),reader.GetInt64(5),reader.GetString(6),reader.GetBoolean(7),reader.GetInt64(8)));
                 return rows;
             }, null, ct);
 
@@ -1071,7 +1333,7 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
             return Core.Value.EnqueueQuery<IReadOnlyList<RunRecord>>(db =>
             {
                 using var cmd = db.CreateCommand();
-                cmd.CommandText = RunColumns + @" WHERE account=$account COLLATE NOCASE
+                cmd.CommandText = RunItemColumns + @" WHERE account=$account COLLATE NOCASE
                     AND COALESCE(end_at_ms,start_at_ms) >= $cutoff
                     ORDER BY COALESCE(end_at_ms,start_at_ms) DESC;";
                 cmd.Parameters.AddWithValue("$account", account);
@@ -1087,7 +1349,7 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
             return Core.Value.EnqueueQuery<RunRecord?>(db =>
             {
                 using var cmd = db.CreateCommand();
-                cmd.CommandText = RunColumns + " WHERE run_id=$id LIMIT 1;";
+                cmd.CommandText = RunItemColumns + " WHERE run_id=$id LIMIT 1;";
                 cmd.Parameters.AddWithValue("$id", runId);
                 using var reader = cmd.ExecuteReader();
                 return reader.Read() ? ReadRun(reader) : null;
@@ -1100,13 +1362,146 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
             return Core.Value.EnqueueQuery(db =>
             {
                 using var cmd = db.CreateCommand();
-                cmd.CommandText = "SELECT route_id,run_id,kind,name,parent_route_id,start_at_ms,end_at_ms,dur_ms,state,pick_count,pick_detail,src_file,picked,skipped,no_target FROM route WHERE run_id=$id ORDER BY start_at_ms,kind,name;";
+                cmd.CommandText = $@"WITH route_picks AS (
+                    SELECT *, CASE WHEN json_valid(pick_detail)
+                        THEN json_extract(pick_detail,'$.{BgiLogParser.Investigation}') END AS investigations
+                    FROM route WHERE run_id=$id
+                )
+                SELECT route_id,run_id,kind,name,parent_route_id,start_at_ms,end_at_ms,dur_ms,state,
+                    MAX(0,pick_count-COALESCE(investigations,0)),
+                    CASE WHEN investigations IS NOT NULL THEN json_remove(pick_detail,'$.{BgiLogParser.Investigation}') ELSE pick_detail END,
+                    src_file,MAX(0,picked-COALESCE(investigations,0)),skipped,no_target,outcome_detail
+                FROM route_picks ORDER BY start_at_ms,kind,name;";
                 cmd.Parameters.AddWithValue("$id", runId);
                 var result = new List<RouteRecord>();
-                using var reader = cmd.ExecuteReader();
-                while (reader.Read()) result.Add(ReadRoute(reader));
+                using (var reader = cmd.ExecuteReader())
+                    while (reader.Read()) result.Add(ReadRoute(reader));
+                ExplainHistoricalRouteOutcomes(db, runId, result);
                 return (IReadOnlyList<RouteRecord>)result;
             }, Array.Empty<RouteRecord>(), ct);
+        }
+
+        private static void ExplainHistoricalRouteOutcomes(SqliteConnection db, string runId, List<RouteRecord> routes)
+        {
+            var candidates = routes.Where(route => route.EndAtMs.HasValue &&
+                ((route.OutcomeDetail.Length == 0 && route.State is "Failed" or "Interrupted")
+                    || route.OutcomeDetail == BgiLogParser.UnconfirmedTeleportRetry)).ToArray();
+            if (candidates.Length == 0) return;
+
+            using var run = db.CreateCommand();
+            run.CommandText = "SELECT account,end_at_ms,state,detail FROM run WHERE run_id=$id;";
+            Add(run, "$id", runId);
+            string account, groupState, groupDetail;
+            long? groupEnd;
+            using (var reader = run.ExecuteReader())
+            {
+                if (!reader.Read()) return;
+                account = reader.GetString(0);
+                groupEnd = reader.IsDBNull(1) ? null : reader.GetInt64(1);
+                groupState = reader.GetString(2);
+                groupDetail = reader.GetString(3);
+            }
+
+            var failedIds = candidates.Where(route => route.State == "Failed" ||
+                route.OutcomeDetail == BgiLogParser.UnconfirmedTeleportRetry)
+                .Select(route => route.RouteId).ToHashSet(StringComparer.Ordinal);
+            var errorEvidence = new Dictionary<string, (bool Fatal, long? LastRetry)>(StringComparer.Ordinal);
+            if (failedIds.Count > 0)
+            {
+                using var errors = db.CreateCommand();
+                errors.CommandText = "SELECT route_id,message,ts_ms FROM err WHERE run_id=$id AND route_id IS NOT NULL;";
+                Add(errors, "$id", runId);
+                using var reader = errors.ExecuteReader();
+                while (reader.Read())
+                {
+                    string id = reader.GetString(0);
+                    if (!failedIds.Contains(id)) continue;
+                    string message = reader.GetString(1);
+                    errorEvidence.TryGetValue(id, out var evidence);
+                    if (BgiLogParser.IsTeleportRetry(message))
+                        evidence.LastRetry = Math.Max(evidence.LastRetry ?? 0, reader.GetInt64(2));
+                    else if (!BgiLogParser.IsMissingRequiredRole(message))
+                        evidence.Fatal = true;
+                    errorEvidence[id] = evidence;
+                }
+            }
+
+            foreach (var route in candidates)
+            {
+                long end = route.EndAtMs!.Value;
+                var next = routes.FirstOrDefault(r => r.StartAtMs > route.StartAtMs
+                    && r.StartAtMs >= end && r.State != "Skipped" && r.SrcFile == route.SrcFile);
+                if (errorEvidence.TryGetValue(route.RouteId, out var errors) && !errors.Fatal)
+                {
+                    ReadHistoricalRouteOutcome(db, account, route, end, next, errors.LastRetry);
+                }
+                if (route.State == "Interrupted" && route.OutcomeDetail.Length == 0)
+                {
+                    route.OutcomeDetail = end == groupEnd ? groupState switch
+                    {
+                        "Cancelled" => "配置组已取消，路线缺少结束日志",
+                        "Failed" => "配置组执行失败，路线缺少结束日志",
+                        "Finished" => "配置组已结束，路线缺少结束日志",
+                        _ => groupDetail.Length > 0 ? groupDetail : "配置组中断，路线缺少结束日志",
+                    } : next != null
+                        ? $"路线缺少结束日志，随后开始「{next.Name}」"
+                        : "路线缺少结束日志";
+                }
+            }
+        }
+
+        private static void ReadHistoricalRouteOutcome(SqliteConnection db, string account, RouteRecord route,
+            long end, RouteRecord? next, long? lastRetry)
+        {
+            route.State = "Interrupted";
+            route.OutcomeDetail = lastRetry.HasValue ? BgiLogParser.UnconfirmedTeleportRetry : "";
+            if (!BgiLogParser.TryFileDate(route.SrcFile, out var day)) return;
+            // BGI can emit the named completion after the ScriptService end message. Keep the
+            // short lookahead inside this execution. Different routes can share one timestamp.
+            long nextBoundary = next?.StartAtMs ?? long.MaxValue;
+            if (next != null && string.Equals(next.Name, route.Name, StringComparison.OrdinalIgnoreCase))
+                nextBoundary--;
+            long until = Math.Max(end, Math.Min(end + 1_000, nextBoundary));
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = @"SELECT ts_ms,raw_text FROM raw_event
+                WHERE account=$account AND src_file=$file AND source_day=$day AND ts_ms BETWEEN $from AND $until
+                    AND (instr(anchor,'script_end')>0 OR instr(anchor,'route_index')>0
+                        OR instr(anchor,'cd_line')>0 OR instr(anchor,'route_abandoned')>0
+                        OR instr(anchor,'teleport_completed')>0)
+                ORDER BY ts_ms,chunk_offset,line_offset;";
+            Add(cmd, "$account", account); Add(cmd, "$file", route.SrcFile);
+            Add(cmd, "$day", day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+            Add(cmd, "$from", lastRetry.HasValue ? route.StartAtMs : end); Add(cmd, "$until", until);
+            bool genericEnd = false, explicitEnd = false, teleportCompleted = false;
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                long ts = reader.GetInt64(0);
+                string line = reader.GetString(1);
+                var abandoned = BgiLogParser.RouteAbandoned.Match(line);
+                if (abandoned.Success && (ts <= end || abandoned.Groups["name"].Success)
+                    && (!abandoned.Groups["name"].Success || BgiLogParser.IsNamedOutcome(abandoned, route.Name)))
+                {
+                    route.State = "Failed";
+                    route.OutcomeDetail = line;
+                    return;
+                }
+                if (ts == end && BgiLogParser.IsNamedOutcome(BgiLogParser.ScriptEndPlain.Match(line), route.Name))
+                    genericEnd = true;
+                if (ts >= end && (BgiLogParser.IsNamedOutcome(BgiLogParser.RouteIndexDone.Match(line), route.Name)
+                    || BgiLogParser.IsNamedOutcome(BgiLogParser.CdLineOk.Match(line), route.Name)))
+                    explicitEnd = true;
+                if (ts > lastRetry && ts <= end && BgiLogParser.IsTeleportCompleted(line))
+                    teleportCompleted = true;
+            }
+
+            if (explicitEnd || (genericEnd && (!lastRetry.HasValue || teleportCompleted)))
+            {
+                route.State = "Finished";
+                route.OutcomeDetail = lastRetry.HasValue
+                    ? teleportCompleted ? "传送重试成功，路线已完成" : "传送报错后路线已完成"
+                    : "";
+            }
         }
 
         public static Task<IReadOnlyList<ErrorRecord>> QueryErrorsAsync(string runId, CancellationToken ct = default)
@@ -1124,6 +1519,24 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
             }, Array.Empty<ErrorRecord>(), ct);
         }
 
+        internal static Task<Dictionary<string, int>?> QueryRunErrorCountsAsync(IReadOnlyList<RunRecord> runs)
+        {
+            if (runs.Count == 0) return Task.FromResult<Dictionary<string, int>?>(new());
+
+            var ids = System.Text.Json.JsonSerializer.Serialize(runs.Select(run => run.RunId));
+            return Core.Value.EnqueueQuery<Dictionary<string, int>?>(db =>
+            {
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = @"SELECT run_id, COUNT(*) FROM err
+                    WHERE run_id IN (SELECT value FROM json_each($ids)) GROUP BY run_id;";
+                Add(cmd, "$ids", ids);
+                using var reader = cmd.ExecuteReader();
+                var result = new Dictionary<string, int>(StringComparer.Ordinal);
+                while (reader.Read()) result.Add(reader.GetString(0), reader.GetInt32(1));
+                return result;
+            }, null, default);
+        }
+
         public static Task<IReadOnlyList<RunGroupSummary>> QueryGroupsAsync(
             string account, int days = 7, CancellationToken ct = default)
         {
@@ -1132,10 +1545,10 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
             return Core.Value.EnqueueQuery(db =>
             {
                 using var cmd = db.CreateCommand();
-                cmd.CommandText = @"SELECT group_name,COUNT(*) AS runs,
+                cmd.CommandText = $@"SELECT group_name,COUNT(*) AS runs,
                     SUM(CASE WHEN state IN ('Failed','Cancelled','Interrupted') THEN 1 ELSE 0 END) AS failures,
                     CAST(ROUND(AVG(exp)) AS INTEGER),CAST(ROUND(AVG(mora)) AS INTEGER),
-                    SUM(exp),SUM(mora),SUM(picks),SUM(dur_ms),MAX(end_at_ms)
+                    SUM(exp),SUM(mora),SUM({RunItemPickCount}),SUM(dur_ms),MAX(end_at_ms)
                     FROM run WHERE account=$account COLLATE NOCASE
                     AND COALESCE(end_at_ms,start_at_ms) >= $cutoff
                     GROUP BY group_name COLLATE NOCASE
@@ -1199,9 +1612,15 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
         private static string DayOf(long ms)
             => DateTimeOffset.FromUnixTimeMilliseconds(ms).LocalDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
-        private const string RunColumns = @"SELECT run_id,account,group_name,start_at_ms,end_at_ms,dur_ms,state,
-            script_count,exp,mora,picks,src_file_start,src_file_end,start_day,end_day,is_cross_day,is_backfilled,detail,
+        // 写入与恢复保留日志的交互计数，运行分析读取时统一扣除调查，历史与新记录共用同一口径。
+        private const string RunItemPickCount = $@"MAX(0,picks-(SELECT COUNT(*) FROM pick_event
+            WHERE pick_event.run_id=run.run_id AND kind='picked' AND item='{BgiLogParser.Investigation}'))";
+        private const string RunColumnsBeforePicks = @"SELECT run_id,account,group_name,start_at_ms,end_at_ms,dur_ms,state,
+            script_count,exp,mora,";
+        private const string RunColumnsAfterPicks = @",src_file_start,src_file_end,start_day,end_day,is_cross_day,is_backfilled,detail,
             planned_routes,day_split,pick_unattributed,round_index,round_total,round_host,round_count,dogfood_exp,dogfood_mora FROM run";
+        private const string RunColumns = RunColumnsBeforePicks + "picks" + RunColumnsAfterPicks;
+        private const string RunItemColumns = RunColumnsBeforePicks + RunItemPickCount + RunColumnsAfterPicks;
 
         private static List<RunRecord> ReadOpenRuns(SqliteConnection db, string? account)
         {
@@ -1249,16 +1668,22 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
             PickCount = r.GetInt32(9), PickDetail = r.GetString(10), SrcFile = r.GetString(11),
             Picked = r.FieldCount > 12 && !r.IsDBNull(12) ? r.GetInt32(12) : 0,
             Skipped = r.FieldCount > 13 && !r.IsDBNull(13) ? r.GetInt32(13) : 0,
-            NoTarget = r.FieldCount > 14 && !r.IsDBNull(14) ? r.GetInt32(14) : 0
+            NoTarget = r.FieldCount > 14 && !r.IsDBNull(14) ? r.GetInt32(14) : 0,
+            OutcomeDetail = r.GetString(15)
         };
 
-        private static ErrorRecord ReadError(SqliteDataReader r) => new()
+        private static ErrorRecord ReadError(SqliteDataReader r)
         {
-            ErrId = r.GetInt64(0), RunId = r.GetString(1), RouteId = r.IsDBNull(2) ? null : r.GetString(2),
-            TsMs = r.GetInt64(3), Level = r.GetString(4), ExceptionType = r.GetString(5),
-            Message = r.GetString(6), Detail = r.GetString(7), Source = r.GetString(8),
-            ContentHash = r.GetString(9), SrcFile = r.GetString(10)
-        };
+            string message = r.GetString(6);
+            return new ErrorRecord
+            {
+                ErrId = r.GetInt64(0), RunId = r.GetString(1), RouteId = r.IsDBNull(2) ? null : r.GetString(2),
+                TsMs = r.GetInt64(3), Level = r.GetString(4), ExceptionType = r.GetString(5),
+                Message = message, Kind = BgiLogParser.ErrorKind(message, r.GetString(7)),
+                RequiredRoles = BgiLogParser.RequiredRoleNames(message),
+                Detail = r.GetString(7), Source = r.GetString(8), ContentHash = r.GetString(9), SrcFile = r.GetString(10)
+            };
+        }
 
         private static void WriteRun(SqliteConnection db, RunRecord row)
         {
@@ -1291,9 +1716,9 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
             using var cmd = db.CreateCommand();
             cmd.CommandText = @"INSERT INTO route
                 (route_id,run_id,kind,name,parent_route_id,start_at_ms,end_at_ms,dur_ms,state,pick_count,pick_detail,src_file,
-                 picked,skipped,no_target)
+                 picked,skipped,no_target,outcome_detail)
                 VALUES($id,$run,$kind,$name,$parent,$start,$end,$dur,$state,$picks,$pickDetail,$src,
-                 $pickedCnt,$skippedCnt,$noTargetCnt)
+                 $pickedCnt,$skippedCnt,$noTargetCnt,$outcome)
                 ON CONFLICT(route_id) DO UPDATE SET
                     end_at_ms=COALESCE(route.end_at_ms,excluded.end_at_ms),
                     dur_ms=CASE WHEN route.end_at_ms IS NULL THEN excluded.dur_ms ELSE route.dur_ms END,
@@ -1303,16 +1728,18 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
                     src_file=CASE WHEN route.end_at_ms IS NULL THEN excluded.src_file ELSE route.src_file END,
                     picked=CASE WHEN route.end_at_ms IS NULL THEN excluded.picked ELSE route.picked END,
                     skipped=CASE WHEN route.end_at_ms IS NULL THEN excluded.skipped ELSE route.skipped END,
-                    no_target=CASE WHEN route.end_at_ms IS NULL THEN excluded.no_target ELSE route.no_target END;";
+                    no_target=CASE WHEN route.end_at_ms IS NULL THEN excluded.no_target ELSE route.no_target END,
+                    outcome_detail=CASE WHEN route.end_at_ms IS NULL THEN excluded.outcome_detail ELSE route.outcome_detail END;";
             Add(cmd,"$id",row.RouteId); Add(cmd,"$run",row.RunId); Add(cmd,"$kind",row.Kind);
             Add(cmd,"$name",row.Name); Add(cmd,"$parent",row.ParentRouteId); Add(cmd,"$start",row.StartAtMs);
             Add(cmd,"$end",row.EndAtMs); Add(cmd,"$dur",row.DurMs); Add(cmd,"$state",row.State);
             Add(cmd,"$picks",row.PickCount); Add(cmd,"$pickDetail",row.PickDetail); Add(cmd,"$src",row.SrcFile);
+            Add(cmd,"$outcome",row.OutcomeDetail);
             Add(cmd,"$pickedCnt",row.Picked); Add(cmd,"$skippedCnt",row.Skipped); Add(cmd,"$noTargetCnt",row.NoTarget);
             cmd.ExecuteNonQuery();
         }
 
-        private static void WriteError(SqliteConnection db, ErrorRecord row)
+        private static bool WriteError(SqliteConnection db, ErrorRecord row)
         {
             using var cmd = db.CreateCommand();
             cmd.CommandText = @"INSERT OR IGNORE INTO err
@@ -1321,7 +1748,7 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
             Add(cmd,"$run",row.RunId); Add(cmd,"$route",row.RouteId); Add(cmd,"$ts",row.TsMs);
             Add(cmd,"$level",row.Level); Add(cmd,"$type",row.ExceptionType); Add(cmd,"$message",row.Message);
             Add(cmd,"$detail",row.Detail); Add(cmd,"$source",row.Source); Add(cmd,"$hash",row.ContentHash);
-            Add(cmd,"$src",row.SrcFile); cmd.ExecuteNonQuery();
+            Add(cmd,"$src",row.SrcFile); return cmd.ExecuteNonQuery() != 0;
         }
 
         private static void WriteRunClose(SqliteConnection db, RunClose close)
@@ -1403,12 +1830,13 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
             using var cmd = db.CreateCommand();
             cmd.CommandText = @"UPDATE route SET end_at_ms=$end,
                 dur_ms=CASE WHEN $dur>0 THEN $dur ELSE MAX(0,$end-start_at_ms) END,
-                state=$state,pick_count=$picks,pick_detail=$pickDetail,
+                state=$state,outcome_detail=$outcome,pick_count=$picks,pick_detail=$pickDetail,
                 picked=CASE WHEN $pickedCnt>0 THEN $pickedCnt ELSE picked END,
                 skipped=$skippedCnt,no_target=$noTargetCnt
                 WHERE route_id=$id AND end_at_ms IS NULL;";
             Add(cmd,"$id",close.RouteId); Add(cmd,"$end",close.EndAtMs); Add(cmd,"$dur",close.DurMs);
             Add(cmd,"$state",close.State); Add(cmd,"$picks",close.PickCount); Add(cmd,"$pickDetail",close.PickDetail);
+            Add(cmd,"$outcome",close.OutcomeDetail);
             Add(cmd,"$pickedCnt",close.Picked); Add(cmd,"$skippedCnt",close.Skipped); Add(cmd,"$noTargetCnt",close.NoTarget);
             cmd.ExecuteNonQuery();
         }
@@ -1430,6 +1858,7 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
                 // state_span/pick_event/day_span 与 run 同期留存；pick_event 走 run 外键级联。
                 cmd.CommandText=@"DELETE FROM state_span WHERE COALESCE(end_at_ms,start_at_ms)<$cutoff;
 DELETE FROM day_span WHERE day<$dayCutoff;
+DELETE FROM bgi_native_task_index WHERE day<$dayCutoff;
 DELETE FROM raw_event WHERE
                     (source_day<>'' AND source_day<$dayCutoff)
                     OR (source_day='' AND collected_at_ms<$cutoff);";
@@ -1713,6 +2142,14 @@ DELETE FROM raw_event WHERE
             using (var cmd = db.CreateCommand())
             {
                 cmd.CommandText = @"
+CREATE TABLE IF NOT EXISTS feedback_outbox (
+ endpoint TEXT NOT NULL,event_id TEXT NOT NULL,developer TEXT NOT NULL,rule TEXT NOT NULL,
+ queued_at INTEGER NOT NULL,sequence INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(endpoint,event_id)
+);
+CREATE INDEX IF NOT EXISTS ix_feedback_outbox_sequence ON feedback_outbox(endpoint,sequence);
+CREATE TABLE IF NOT EXISTS feedback_batch_state (
+ endpoint TEXT PRIMARY KEY,sequence INTEGER NOT NULL,last_attempt INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS run (
  run_id TEXT PRIMARY KEY,account TEXT NOT NULL,group_name TEXT NOT NULL,start_at_ms INTEGER NOT NULL,
  end_at_ms INTEGER,dur_ms INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL,
@@ -1723,6 +2160,10 @@ CREATE TABLE IF NOT EXISTS run (
  round_index INTEGER NOT NULL DEFAULT 0,round_total INTEGER NOT NULL DEFAULT 0,
  round_host TEXT NOT NULL DEFAULT '',round_count INTEGER NOT NULL DEFAULT 0,
  dogfood_exp INTEGER NOT NULL DEFAULT 0,dogfood_mora INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS bgi_native_task_index (
+ account TEXT COLLATE NOCASE NOT NULL,file_path TEXT COLLATE NOCASE NOT NULL,day TEXT NOT NULL,
+ file_length INTEGER NOT NULL,created_ticks INTEGER NOT NULL,written_ticks INTEGER NOT NULL,runs_json TEXT NOT NULL,
+ PRIMARY KEY(account,file_path));
 CREATE TABLE IF NOT EXISTS route (
  route_id TEXT PRIMARY KEY,run_id TEXT NOT NULL REFERENCES run(run_id) ON DELETE CASCADE,
  kind TEXT NOT NULL,name TEXT NOT NULL,parent_route_id TEXT,start_at_ms INTEGER NOT NULL,end_at_ms INTEGER,
@@ -1783,6 +2224,7 @@ CREATE TABLE IF NOT EXISTS raw_event (
             EnsureColumn(db,"route","picked","INTEGER NOT NULL DEFAULT 0");
             EnsureColumn(db,"route","skipped","INTEGER NOT NULL DEFAULT 0");
             EnsureColumn(db,"route","no_target","INTEGER NOT NULL DEFAULT 0");
+            EnsureColumn(db,"route","outcome_detail","TEXT NOT NULL DEFAULT ''");
             // t6：计划对账（只有数量没有名字的锚点落到 run 行）
             EnsureColumn(db,"run","planned_routes","INTEGER NOT NULL DEFAULT 0");
             // t6：跨天换文件分段标记（O5 两条都置 1 的「参与跨天分段」语义）
@@ -1815,7 +2257,7 @@ CREATE TABLE IF NOT EXISTS raw_event (
             //   跨重启稳定。chunk_offset 列保留（读侧 ORDER BY 仍用），但不再参与唯一约束。
 
             using var index = db.CreateCommand();
-            index.CommandText = @"
+            index.CommandText = $@"
 CREATE INDEX IF NOT EXISTS ix_run_account_end ON run(account,end_at_ms DESC);
 CREATE INDEX IF NOT EXISTS ix_run_group ON run(group_name);
 CREATE INDEX IF NOT EXISTS ix_run_end_day ON run(end_day);
@@ -1828,6 +2270,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_err_dedup ON err(run_id,ts_ms,level,content
 DROP INDEX IF EXISTS ux_pick_dedup;
 CREATE UNIQUE INDEX IF NOT EXISTS ux_pick_dedup ON pick_event(run_id,ts_ms,line_no,line_offset,kind);
 CREATE INDEX IF NOT EXISTS ix_pick_run ON pick_event(run_id);
+CREATE INDEX IF NOT EXISTS ix_pick_investigation_run ON pick_event(run_id) WHERE kind='picked' AND item='{BgiLogParser.Investigation}';
 CREATE INDEX IF NOT EXISTS ix_pick_route ON pick_event(route_id);
 CREATE INDEX IF NOT EXISTS ix_pick_kind_ts ON pick_event(kind,ts_ms);
 CREATE INDEX IF NOT EXISTS ix_span_account ON state_span(account,start_at_ms);

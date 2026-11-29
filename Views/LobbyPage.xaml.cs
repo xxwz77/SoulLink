@@ -2,6 +2,7 @@ using System;
 using SoulLink.Controls;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -29,8 +30,9 @@ namespace SoulLink.Views
         private readonly List<LobbyRoom> _rooms = new();
         private LobbyRoom? _selected;
         private IDisposable? _autoSub;
-        private readonly object _pageKey = new();
-        private bool _isPageActive;
+        private CancellationTokenSource? _pageActivity;
+        private int _roomLoadsInFlight;
+        private int _roomListRequest;
 
         public LobbyPage()
         {
@@ -51,15 +53,13 @@ namespace SoulLink.Views
 
             // 订阅连接状态（指示灯）
             LobbyConnection.Instance.StateChanged += OnConnStateChanged;
-            LobbyConnection.Instance.Start();
-            UpdateConnIndicator(LobbyConnection.Instance.State, "");
+            UpdateConnIndicator(LobbyConnection.Instance.State, LobbyConnection.Instance.LastError);
 
             Unloaded += (_, __) =>
             {
                 LobbyConnection.Instance.StateChanged -= OnConnStateChanged;
-                StopPolling();
-                LobbyConnection.Instance.Release(_pageKey);
-                LobbyConnection.Instance.SetInRoom(false);
+                OnPageDeactivated();
+                LobbyConnection.Instance.StopRoomHeartbeat();
             };
 
             if (_rooms.Count == 0)
@@ -72,40 +72,36 @@ namespace SoulLink.Views
         }
 
         /// <summary>
-        /// 切到本页：声明「正在看联机页」活动 + 启动 5 秒房间列表轮询。
-        /// ★ 只有本页可见时才轮询，离开即停（按需访问）。
+        /// 打开大厅时立即拉取一次房间列表，以同一次请求验证连接。
         /// </summary>
         public void OnPageActivated()
         {
-            _isPageActive = true;
-            LobbyConnection.Instance.Acquire(_pageKey);
+            if (_pageActivity != null) return;
+            LobbyApi.LoadFromConfig();
+            _pageActivity = new CancellationTokenSource();
+            LobbyConnection.Instance.BeginConnectionCheck();
             StartPolling();
-            _ = ReloadAsync();
+            _ = ReloadAsync(_pageActivity.Token);
         }
 
-        /// <summary>
-        /// 切走本页：释放「正在看联机页」活动 + 停止轮询。
-        /// ★ 若本机仍在某个房间里，LobbyConnection.SetInRoom 会单独保持心跳。
-        /// </summary>
+        /// <summary>离开或隐藏大厅时取消待完成的列表请求，只保留在线座位所需的心跳。</summary>
         public void OnPageDeactivated()
         {
-            _isPageActive = false;
             StopPolling();
-            LobbyConnection.Instance.Release(_pageKey);
+            _pageActivity?.Cancel();
+            _pageActivity?.Dispose();
+            _pageActivity = null;
         }
 
         /// <summary>启动房间列表轮询（每 5 秒，走 TickHub）。</summary>
         private void StartPolling()
         {
-            if (_autoSub != null) return;
-            _autoSub = Services.TickHub.Register("LobbyPage", 5, async () =>
+            if (_autoSub != null || !LobbyApi.HasServer) return;
+            _autoSub = TickHub.Register("LobbyPage", 5, async () =>
             {
-                try
-                {
-                    if (!_isPageActive) return;
-                    await ReloadAsync().ConfigureAwait(true);
-                }
-                catch { }
+                if (_pageActivity == null || _roomLoadsInFlight != 0) return;
+                try { await ReloadAsync(_pageActivity.Token).ConfigureAwait(true); }
+                catch (Exception ex) { App.AppendErrorLog("LobbyPage.Refresh", ex); }
             });
         }
 
@@ -113,19 +109,6 @@ namespace SoulLink.Views
         {
             _autoSub?.Dispose();
             _autoSub = null;
-        }
-
-        /// <summary>
-        /// 依据最新房间列表，告知连接层本机是否在房间里（在房间则常驻心跳）。
-        /// 房间列表拉完后调用。
-        /// </summary>
-        private void UpdateInRoomStatus()
-        {
-            string myDevice = DeviceIdentity.Code;
-            bool inRoom = _rooms.Any(r => r.Seats.Any(s =>
-                string.Equals(s.UserId, myDevice, StringComparison.OrdinalIgnoreCase)
-                && (s.State == SeatState.Online || s.State == SeatState.PoolOnline)));
-            LobbyConnection.Instance.SetInRoom(inRoom);
         }
 
         private static bool IsLocalAdmin(string user)
@@ -144,7 +127,8 @@ namespace SoulLink.Views
         /// <summary>外部切入本页。</summary>
         public void Refresh()
         {
-            _ = ReloadAsync();
+            if (_pageActivity != null && _roomLoadsInFlight == 0)
+                _ = ReloadAsync(_pageActivity.Token);
             if (_selected != null) RenderDetail(_selected);
         }        // ══════════ 数据同步 ══════════
 
@@ -152,12 +136,18 @@ namespace SoulLink.Views
         /// 从服务器拉取房间列表。
         /// ★ 改成调用 HTTP API，不再读本地 JSON。
         /// </summary>
-        private async Task LoadRoomsAsync()
+        private async Task<bool> LoadRoomsAsync(CancellationToken ct)
         {
+            string address = LobbyApi.BaseUrl;
+            int request = ++_roomListRequest;
+            _roomLoadsInFlight++;
             try
             {
-                var (ok, msg, list) = await LobbyApi.ListRoomsAsync().ConfigureAwait(true);
+                var (ok, msg, list) = await LobbyApi.ListRoomsAsync(ct).ConfigureAwait(true);
+                if (ct.IsCancellationRequested || request != _roomListRequest || address != LobbyApi.BaseUrl)
+                    return false;
 
+                LobbyConnection.Instance.ReportRoomList(ok, list);
                 if (!ok)
                 {
                     // ★ 未配置服务器地址：不显示"连不上"报错，静默提示去设置地址。
@@ -180,8 +170,7 @@ namespace SoulLink.Views
                                 LineHeight = 22
                             }
                         });
-                        LobbyConnection.Instance.SetInRoom(false);
-                        return;
+                        return false;
                     }
 
                     SubText.Text = "连不上服务器：" + msg;
@@ -204,8 +193,7 @@ namespace SoulLink.Views
                             LineHeight = 22
                         }
                     });
-                    LobbyConnection.Instance.SetInRoom(false);
-                    return;
+                    return false;
                 }
 
                 _rooms.Clear();
@@ -241,12 +229,16 @@ namespace SoulLink.Views
                     _rooms.Add(r);
                 }
 
-                // ★ 本机是否在房间里 → 决定是否常驻心跳
-                UpdateInRoomStatus();
+                return true;
             }
             catch (Exception ex)
             {
                 SubText.Text = "加载失败：" + ex.Message;
+                return false;
+            }
+            finally
+            {
+                _roomLoadsInFlight--;
             }
         }
 
@@ -259,14 +251,7 @@ namespace SoulLink.Views
         {
             try
             {
-                Dispatcher.InvokeAsync(() =>
-                {
-                    UpdateConnIndicator(state, error);
-
-                    // 从断开恢复成已连接 → 自动刷新一次列表
-                    if (state == ConnState.Connected)
-                        _ = ReloadAsync();
-                });
+                Dispatcher.InvokeAsync(() => UpdateConnIndicator(state, error));
             }
             catch { }
         }
@@ -339,9 +324,13 @@ namespace SoulLink.Views
             LobbyApi.SaveToConfig(url);
             UpdateServerText();
 
-            // 立即重新检测
-            await LobbyConnection.Instance.CheckNowAsync().ConfigureAwait(true);
-            await ReloadAsync().ConfigureAwait(true);
+            if (_pageActivity == null) return;
+            _pageActivity.Cancel();
+            _pageActivity.Dispose();
+            _pageActivity = new CancellationTokenSource();
+            LobbyConnection.Instance.BeginConnectionCheck();
+            StartPolling();
+            await ReloadAsync(_pageActivity.Token).ConfigureAwait(true);
         }
 
         /// <summary>设备码太长，显示后 6 位。</summary>
@@ -353,9 +342,9 @@ namespace SoulLink.Views
 
         // ══════════ 渲染 ══════════
 
-        private async Task ReloadAsync()
+        private async Task ReloadAsync(CancellationToken ct = default)
         {
-            await LoadRoomsAsync().ConfigureAwait(true);
+            if (!await LoadRoomsAsync(ct).ConfigureAwait(true)) return;
             RoomList.Children.Clear();
 
             string tag = TabFour.IsChecked == true ? "four"

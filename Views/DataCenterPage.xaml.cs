@@ -961,10 +961,18 @@ namespace SoulLink.Views
                         _sqliteTodayRuns.TryGetValue(st.UserName, out var previous);
                         var snapshot = await Task.Run(async () =>
                         {
+                            var today = DateTime.Today;
                             var runs = await RunRecordStore.QueryRunsAsync(st.UserName, 1).ConfigureAwait(false);
-                            long today0 = new DateTimeOffset(DateTime.Today).ToUnixTimeMilliseconds();
+                            var tasks = await BgiNativeTasks.QueryDayAsync(st.UserName, today).ConfigureAwait(false);
+                            long today0 = new DateTimeOffset(today).ToUnixTimeMilliseconds();
                             var current = runs.Where(run => run.StartAtMs >= today0
                                 || (run.EndAtMs ?? run.StartAtMs) >= today0).ToList();
+                            current.AddRange(tasks.Select(task => new SoulLink.Services.RunRecord
+                            {
+                                RunId = task.Id, Account = st.UserName, GroupName = task.Name,
+                                StartAtMs = task.StartAtMs, EndAtMs = task.EndAtMs,
+                                DurMs = task.EndAtMs - task.StartAtMs, State = "Finished", Detail = "BetterGI 内置任务"
+                            }));
                             return (Current: current, Changed: previous == null || !previous.SequenceEqual(current));
                         }).ConfigureAwait(true);
                         changed |= snapshot.Changed;
@@ -1098,7 +1106,7 @@ namespace SoulLink.Views
                      + (st.LastGroup.Length > 0 ? "（上一个：" + st.LastGroup + "）" : "")
                      + "（" + st.StoppedAt.ToString("HH:mm:ss") + "）";
             panel.Children.Add(new TextBlock { Text=head, FontSize=11, FontWeight=FontWeights.SemiBold, TextWrapping=TextWrapping.Wrap, Foreground=UiBrush.Get("TextPrimary") });
-            panel.Children.Add(new TextBlock { Text="来源：run.db（今日运行记录）" + (st.GroupsSource.Length>0 ? " · 实时增量 " + st.GroupsUpdatedAt.ToString("HH:mm:ss") : ""), FontSize=9.5, TextWrapping=TextWrapping.Wrap, Foreground=UiBrush.Get("TextMuted"), Margin=new Thickness(0,3,0,5) });
+            panel.Children.Add(new TextBlock { Text="今日运行记录 · 含 BetterGI 内置任务" + (st.GroupsSource.Length>0 ? " · 实时增量 " + st.GroupsUpdatedAt.ToString("HH:mm:ss") : ""), FontSize=9.5, TextWrapping=TextWrapping.Wrap, Foreground=UiBrush.Get("TextMuted"), Margin=new Thickness(0,3,0,5) });
             if (groups.Count == 0)
             { panel.Children.Add(new TextBlock { Text="今日暂无配置组运行记录", FontSize=10.5, Foreground=UiBrush.Get("TextMuted") }); return panel; }
             const int columns = 3;

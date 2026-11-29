@@ -1,17 +1,37 @@
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Media;
 
 namespace SoulLink.Views
 {
     /// <summary>应用统一的深色玻璃确认/信息框，不再暴露系统 MessageBox。</summary>
     public partial class AppDialog : Window
     {
-        public AppDialog(string title, string message, bool confirmation = false, bool danger = false)
+        public AppDialog(string title, string message, bool confirmation = false, bool danger = false,
+            ImageSource? illustration = null, bool rounded = false)
         {
             InitializeComponent();
             Title = title;
             TitleText.Text = title;
             MessageText.Text = message;
+            if (rounded || illustration != null)
+            {
+                AllowsTransparency = true;
+                Background = Brushes.Transparent;
+                DialogSurface.Margin = new Thickness(0);
+                DialogSurface.Effect = null;
+                DialogFrame.SizeChanged += (_, e) =>
+                {
+                    var radius = DialogFrame.CornerRadius.TopLeft;
+                    DialogFrame.Clip = new RectangleGeometry(new Rect(e.NewSize), radius, radius);
+                };
+            }
+            if (illustration != null)
+            {
+                Illustration.Source = illustration;
+                Illustration.Visibility = Visibility.Visible;
+                if (string.IsNullOrEmpty(message)) MessageText.Visibility = Visibility.Collapsed;
+            }
             CancelButton.Visibility = confirmation ? Visibility.Visible : Visibility.Collapsed;
             if (danger)
             {

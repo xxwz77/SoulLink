@@ -191,8 +191,13 @@ namespace SoulLink.Services
             try
             {
                 using var req = Req(HttpMethod.Get, "/api/rooms");
-                var list = await SendAsync<List<RoomDto>>(req, null, ct).ConfigureAwait(false);
-                return (true, "", list ?? new List<RoomDto>());
+                using var response = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                    return (false, "服务器返回 " + (int)response.StatusCode, new List<RoomDto>());
+
+                var list = await response.Content.ReadFromJsonAsync<List<RoomDto>>(_json, ct).ConfigureAwait(false);
+                if (list == null) return (false, "服务器没有返回房间列表", new List<RoomDto>());
+                return (true, "", list);
             }
             catch (Exception ex) { return (false, ex.Message, new List<RoomDto>()); }
         }

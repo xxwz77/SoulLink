@@ -201,6 +201,7 @@
                             <Grid>
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="*" />
+                                    <RowDefinition Height="48" />
                                     <RowDefinition Height="54" />
                                 </Grid.RowDefinitions>
                                 <ctl:DesktopArtwork Region="Sidebar" Height="300" VerticalAlignment="Bottom" />
@@ -310,9 +311,23 @@
                                     </Grid>
                                 </Button>
                                 </StackPanel>
-                                <Border Grid.Row="1" BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="0,1,0,0" />
+                                <Button x:Name="NavFeedback" Grid.Row="1" Tag="feedback" ToolTip="异常反馈"
+                                        AutomationProperties.Name="异常反馈" Style="{StaticResource DesktopNavButton}"
+                                        Click="RailIcon_Click" Margin="0">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="&#xE939;" FontFamily="Segoe MDL2 Assets" FontSize="19"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="NavTextFeedback" Grid.Column="1" Text="异常反馈"
+                                                   VerticalAlignment="Center" FontSize="15" />
+                                    </Grid>
+                                </Button>
+                                <Border Grid.Row="2" BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="0,1,0,0" />
                                 <Button x:Name="NavSettings" Tag="settings" ToolTip="设置" Style="{StaticResource DesktopNavButton}"
-                                        Click="RailIcon_Click" Grid.Row="1" Margin="0">
+                                        Click="RailIcon_Click" Grid.Row="2" Margin="0">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="46" />
@@ -379,6 +394,9 @@
                             </Grid>
                             <Grid x:Name="PageSettings" Visibility="Collapsed">
                                 <vm:SettingsPage x:Name="SettingsView" />
+                            </Grid>
+                            <Grid x:Name="PageFeedback" Visibility="Collapsed">
+                                <vm:ExceptionFeedbackPage x:Name="FeedbackView" />
                             </Grid>
                         </Grid>
                     </Grid>

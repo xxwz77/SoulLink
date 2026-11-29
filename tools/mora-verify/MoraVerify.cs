@@ -36,9 +36,11 @@ public static class MoraVerify
         // ★ 指向隔离 DB：MiyousheStore.Shared 可 set
         MiyousheStore.Shared = new MiyousheStore(() => System.IO.Path.Combine(dbDir, "miyoushe", "miyoushe.db"));
 
-        if (args.Contains("--daily") || args.Contains("--route-income") || args.Contains("--overview") || args.Contains("--resume"))
+        if (args.Contains("--daily") || args.Contains("--route-income") || args.Contains("--overview") || args.Contains("--resume")
+            || args.Contains("--native-rewards"))
         {
             if (!string.Equals(AppIdentity.DataDir, dbDir, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("测试库未隔离");
+            if (args.Contains("--native-rewards")) return ScenarioNativeRewards(dbDir).GetAwaiter().GetResult();
             if (args.Contains("--daily")) return ScenarioDaily().GetAwaiter().GetResult();
             if (args.Contains("--overview")) return ScenarioOverview().GetAwaiter().GetResult();
             if (args.Contains("--resume")) return ScenarioLedgerResume(dbDir).GetAwaiter().GetResult();
@@ -213,6 +215,14 @@ public static class MoraVerify
             "收益构成优先贴着入口下侧，底部不够时向上展开，右侧保持在窗口内");
         Check(middle == (290, 72, 342, 420) && narrow == (8, 8, 224, 214),
             "上下空间不足时在页内保留最大可用高度，窄窗口限制宽高");
+        var anchor = new System.Windows.Rect(220, 115, 85, 20);
+        var popupBelow = new System.Windows.Rect(below.Left, below.Top, below.Width, below.Height);
+        var popupAbove = new System.Windows.Rect(220, 40, 342, 70);
+        Check(OverviewPage.MoraCompositionContainsPointer(anchor, popupBelow, new(250, 137)) &&
+            OverviewPage.MoraCompositionContainsPointer(anchor, popupAbove, new(250, 112)) &&
+            OverviewPage.MoraCompositionContainsPointer(anchor, popupBelow, new(450, 400)) &&
+            !OverviewPage.MoraCompositionContainsPointer(anchor, popupBelow, new(600, 138)),
+            "鼠标跨过上下展开的间隙时保持面板，离开范围后收起");
 
         const string account = "mora-overview-fixture", second = "mora-other-fixture", role = "900000001";
         const string manual = "mora-manual-fixture";
@@ -427,6 +437,9 @@ public static class MoraVerify
                 (DailyMoraLedger.IncomeKind.Minion, 140L, 2),
                 (DailyMoraLedger.IncomeKind.Chest, 200L, 2),
                 (DailyMoraLedger.IncomeKind.Jar, 0L, 0),
+                (DailyMoraLedger.IncomeKind.DailyReward, 0L, 0),
+                (DailyMoraLedger.IncomeKind.Dogfood, 0L, 0),
+                (DailyMoraLedger.IncomeKind.ResinReward, 0L, 0),
                 (DailyMoraLedger.IncomeKind.Other, 3000L, 1),
                 (DailyMoraLedger.IncomeKind.Unknown, 600L, 1)
             }) == true, "国服简版 40/200 击杀分别计入小怪/精英，无法整除的聚合流水保持未分类");
@@ -434,6 +447,16 @@ public static class MoraVerify
             {
                 (3000L, 1), (1200L, 1), (600L, 1), (200L, 2)
             }) == true, "精英档位按来源条数降序呈现，沿用归类数值，省略 800/400 等空档");
+            fixture.OfficialMora = 235;
+            fixture.YesterdayMora = 513597;
+            var rolloverRole = new MiyousheRole("rollover-fixture", role, "cn_fixture", "", 60);
+            bool stored = await client.PullLedgerMonthInfoAsync(rolloverRole.Account, new MiyousheCredential
+            {
+                AccountId = "offline-fixture", CookieToken = "offline-fixture", DeviceId = Guid.NewGuid().ToString("D")
+            }, rolloverRole, now.Date, day, default, new DateTimeOffset(now));
+            var rolloverArchive = await MiyousheStore.Shared.QueryAsync(rolloverRole.Account);
+            Check(stored && rolloverArchive.Days.Single().Mora == 513597,
+                "午夜至 04 点刷新上一业务日，数据库保存札记昨日获得");
         }
         finally
         {
@@ -449,6 +472,7 @@ public static class MoraVerify
         internal bool RejectLogin { get; set; }
         internal bool RepeatFirstMoraPage { get; set; }
         internal long? OfficialMora { get; set; } = 513517;
+        internal long? YesterdayMora { get; set; }
         internal int RoleRequests { get; private set; }
         internal int DetailRequests { get; private set; }
         internal List<int> Months { get; } = new();
@@ -479,7 +503,7 @@ public static class MoraVerify
                 Months.Add(month);
                 if (month == 12) return Reply("""{"day_data":{"current_mora":40000}}""");
                 return OfficialMora.HasValue ? Reply(System.Text.Json.JsonSerializer.Serialize(
-                    new { day_data = new { current_mora = OfficialMora.Value } }))
+                    new { day_data = new { current_mora = OfficialMora.Value, last_mora = YesterdayMora } }))
                     : Reply("""{"day_data":{}}""");
             }
             if (!path.EndsWith("/monthDetail", StringComparison.Ordinal))
@@ -506,6 +530,102 @@ public static class MoraVerify
             => new(HttpStatusCode.OK) { Content = new StringContent("{\"retcode\":0,\"data\":" + data + "}") };
     }
 
+
+    private static async Task<int> ScenarioNativeRewards(string dbDir)
+    {
+        var day = DateTime.Today.AddDays(-1);
+        const string account = "native-test", role = "uid-n1";
+        var config = new AppConfig { Accounts = { new() { UserName = account } } };
+        string exe = System.IO.Path.Combine(dbDir, "fixture", "BetterGI.exe");
+        config.Settings.BgiPaths[account] = exe;
+        config.Settings.MiyousheDefaultRole[account] = role;
+        typeof(App).GetProperty("Config", BindingFlags.Public | BindingFlags.Static)?.SetValue(null, config);
+        string log = BgiDailyLogProbe.ExpectedPath(exe, day);
+        System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(log));
+        const string runner = "GameTask.TaskRunner";
+        const string control = "GameTask.Common.TaskControl";
+        const string dialog = "GameTask.Common.Job.ChooseTalkOptionTask";
+        string Event(string time, string logger, string message, string context = "[Primary:S1:P2:T3]")
+            => $"[{time}] [INF] {context} BetterGenshinImpact.{logger}\n{message}\n\n";
+        string Task(string time, string name, bool start, string context = "[Primary:S1:P2:T3]")
+            => Event(time, runner, $"→ \"{name}，任务{(start ? "启动！" : "结束")}\"", context);
+        await System.IO.File.WriteAllTextAsync(log,
+            Task("04:37:47.501", "合成树脂", true)
+            + Task("04:38:08.954", "合成树脂", false)
+            + Task("04:38:08.954", "领取每日奖励", true)
+            + Event("04:38:23.456", control, "\"历练点：\"领取长效历练点奖励")
+            + Event("04:38:39.791", dialog, "对话选项：\"领取「每日委托」奖励\"")
+            + Event("04:38:40.102", control, "▶ \"领取『每日委托』奖励！\"")
+            + Event("04:38:50.171", control, "探索派遣：\"全部领取\"")
+            + Task("04:39:03.225", "领取每日奖励", false)
+            + Task("04:50:00.000", "自动秘境", true)
+            + Event("04:51:17.071", control, "自动秘境：\"5. 领取奖励\"")
+            + Event("04:51:21.153", control, "\"自动秘境\"：使用 \"原粹树脂\", 数量：40")
+            + Event("04:52:00.000", control, "自动秘境：\"5. 领取奖励\"")
+            + Task("04:53:00.000", "自动秘境", false, "[Primary:S1:P4:T5]")
+            + Task("04:54:00.000", "自动秘境", false).TrimEnd());
+        Check((await BgiNativeTasks.QueryDayAsync(account, day)).Count == 2,
+            "命名任务需要配对的本进程结束锚点，未写完的尾行不会提前封账");
+        await System.IO.File.AppendAllTextAsync(log, "\n\n");
+        var runs = await BgiNativeTasks.QueryDayAsync(account, day);
+        Check(runs.Count == 3 && runs.Single(run => run.Name == "自动秘境").Claims.Count == 1,
+            "增量补全结束行，秘境只采纳后续确有树脂使用的奖励动作");
+        await RunRecordStore.FlushAsync();
+        var archive = await RunRecordStore.QueryNativeTaskArchiveAsync(account, log);
+        Check(archive != null && System.Text.Json.JsonSerializer.Deserialize<BgiNativeTasks.Run[]>(archive.RunsJson)?.Length == 3,
+            "三条原生任务独立持久化，重复查询不会重复记录");
+
+        long At(string time) => new DateTimeOffset(day + TimeSpan.Parse(time)).ToUnixTimeMilliseconds();
+        RunRecordStore.AddRun(new() { Account = account, RunId = "artifact-run", GroupName = "联机狗粮",
+            StartAtMs = At("05:00:00"), EndAtMs = At("05:04:00"), State = "Finished", DogfoodMora = 500 });
+        RunRecordStore.AddRun(new() { Account = account, RunId = "extra-run", GroupName = "CD采集-额外狗粮",
+            StartAtMs = At("05:05:00"), EndAtMs = At("05:08:00"), State = "Finished" });
+        RunRecordStore.AddRoute(new() { RunId = "extra-run", Kind = "script", RouteId = "first-script",
+            Name = "01【额外】罐子", StartAtMs = At("05:05:01"), EndAtMs = At("05:06:00") + 695 });
+        RunRecordStore.AddRoute(new() { RunId = "extra-run", Kind = "script", RouteId = "second-script",
+            Name = "02【额外】瓶子", StartAtMs = At("05:06:00") + 862, EndAtMs = At("05:07:59") });
+        var records = new List<MiyousheLedgerEntry>();
+        void Fact(string time, int id, string action, long amount) => records.Add(new(account, role, "cn_fixture",
+            day.ToString("yyyy-MM"), 2, id, action, amount, null, null, day.ToString("yyyy-MM-dd") + " " + time,
+            At(time), "{}", "test", At("05:10:00"), records.Count(entry => entry.ActionId == id && entry.TsMs == At(time))));
+        Fact("04:38:21", 116, "每日委托奖励", 75);
+        Fact("04:38:21", 93, "其他", 50);
+        Fact("04:38:22", 116, "每日委托奖励", 26300);
+        Fact("04:38:22", 93, "其他", 10000);
+        Fact("04:38:39", 26, "每日委托完成奖励", 13175);
+        Fact("04:38:39", 93, "其他", 5000);
+        for (int index = 0; index < 3; index++) Fact("04:38:49", 29, "探索派遣奖励", 6250);
+        Fact("04:38:41", 93, "其他", 100);
+        Fact("04:51:23", 1016, "地城通关奖励", 7575);
+        Fact("04:52:08", 1016, "地城通关奖励", 250);
+        Fact("05:01:00", 39, "宝箱奖励", 300);
+        Fact("05:02:00", 39, "宝箱奖励", 200);
+        Fact("05:06:00", 39, "宝箱奖励", 300);
+        Fact("05:10:00", 39, "宝箱奖励", 45);
+        int inserted = await MiyousheStore.Shared.SaveLedgerFactsAsync(records, Array.Empty<MiyousheLedgerDay>(), stableOccurrences: true);
+        Check(inserted == records.Count, "保留同秒同额的三笔探索派遣流水");
+
+        var report = await DailyMoraLedger.QueryAnalysisAsync(account, day);
+        Check(report.Bins.Single(row => row.GroupName == "领取每日奖励") is
+            { IncomeCategory: "日常奖励", TotalMorale: 73225, RecordCount: 7 },
+            "长效历练点和三笔派遣跨秒流水可以归属，早两秒的流水不归属任务");
+        Check(report.Bins.Single(row => row.GroupName == "自动秘境") is { IncomeCategory: "体力收益", TotalMorale: 7575 },
+            "秘境奖励需要唯一已确认的领取窗口，未确认的同名来源仍保留未归属");
+        Check(report.Bins.Single(row => row.GroupName == "联机狗粮") is { IncomeCategory: "狗粮收益", TotalMorale: 500 } &&
+            report.Bins.Single(row => row.GroupName == "CD采集-额外狗粮") is { IncomeCategory: "狗粮收益", TotalMorale: 300, RouteId.Length: 0 } &&
+            report.Unassigned.Sum(row => row.TotalMorale) == 520 && report.Bins.Sum(row => row.TotalMorale) == records.Sum(row => row.Num),
+            "狗粮组收益原始流水对账，同秒切换脚本时只确认组，其他宝箱和未证实的奖励保留原额");
+
+        var compositions = await DailyMoraLedger.QueryDiaryCompositionsAsync(new[] { (account, role) }, day);
+        var composition = compositions[(account, role)];
+        Check(composition.Parts.Single(part => part.Kind == DailyMoraLedger.IncomeKind.DailyReward).Amount == 73300
+            && composition.Parts.Single(part => part.Kind == DailyMoraLedger.IncomeKind.ResinReward).Amount == 7825
+            && composition.Parts.Single(part => part.Kind == DailyMoraLedger.IncomeKind.Dogfood).Amount == 800
+            && composition.Parts.Single(part => part.Kind == DailyMoraLedger.IncomeKind.Chest).Amount == 45
+            && composition.Parts.Sum(part => part.Amount) == composition.RecordedAmount,
+            "主界面使用同一笔数额，明确来源的手动秘境奖励仍计入体力收益，全部分类总额守恒");
+        return _fail;
+    }
 
     private static async Task<int> ScenarioDaily()
     {
@@ -534,6 +654,35 @@ public static class MoraVerify
         Check(bins.Single(b=>b.RunId=="early" && b.RouteId=="").TotalMorale==17,"同分钟换路线，只保留组归属");
         Check(bins.Single(b=>b.RouteId=="second") is {TotalMorale:null,MissingAmountCount:1},"缺失金额保留 null");
         Check(bins.Single(b=>b.RunId=="").TotalMorale==7,"非击杀收入保留为未归属");
+        long afterMidnight = new DateTimeOffset(day.AddDays(1).AddHours(2)).ToUnixTimeMilliseconds();
+        await MiyousheStore.Shared.SaveLedgerFactsAsync(Array.Empty<MiyousheLedgerEntry>(), new[]
+        {
+            new MiyousheLedgerDay(account,"u1","2026-11-24",0,5,235,
+                """{"current_mora":235,"last_mora":513597,"current_primogems":5,"last_primogems":60}""",
+                "ys_ledger/monthInfo",afterMidnight),
+            new MiyousheLedgerDay("primogems-only","u3","2026-11-24",0,0,null,
+                """{"current_primogems":0}""","ys_ledger/monthInfo",afterMidnight - 3 * 3600000)
+        });
+        var calendarDiary = await DailyMoraLedger.QueryCalendarDiaryMoraAsync(account,day);
+        var oldOverview = await DailyMoraLedger.QueryDiaryTotalsAsync(new[] { (account,"u1") },day);
+        Check(calendarDiary?.GetValueOrDefault("u1")==513597 &&
+            oldOverview?.GetValueOrDefault((account,"u1")) is { Amount:513597,IsPartial:false },
+            "旧版误存的午夜快照按札记昨日获得显示");
+        var diary = await DailyMoraLedger.QueryDiaryCompositionsAsync(
+            new[] { (account,"u1"), (account,"u2"), ("primogems-only","") },day);
+        Check(diary?.GetValueOrDefault((account,"u1"))?.Primogems == 60 &&
+            diary?.GetValueOrDefault((account,"u2"))?.Primogems == null,
+            "原石按 04:00 换日并按所选角色读取");
+        Check(diary?.GetValueOrDefault(("primogems-only","")) is { Primogems:0,Total:null },
+            "只有原石快照时显示原石零收入，摩拉保留暂无数据");
+        RunRecordStore.AddRun(new() { Account = account, RunId = "verified", GroupName = "正在运行", StartAtMs = d + 3600000, State = "Running" });
+        RunRecordStore.AddRun(new() { Account = account, RunId = "stale", GroupName = "残留窗口", StartAtMs = d + 3600000, State = "Running" });
+        RunRecordStore.AddRoute(new() { RunId = "verified", RouteId = "active-route", Kind = "route", Name = "正在跑的路线", StartAtMs = d + 3600000 });
+        var windows = await RunRecordStore.QueryLedgerWindowsAsync(account, d + 3600000, d + 7200000, currentRunId: "verified");
+        Check(windows != null && windows.Count(window => window.IsOpen) == 2
+            && windows.All(window => !window.IsOpen || window.RunId == "verified")
+            && windows.Any(window => window.RouteId == "active-route"),
+            "只将数据中心确认的运行中配置组和路线纳入摩拉匹配，过滤残留未关闭窗口");
         entries.Clear(); Fact(180000,23,"精英怪","u2");
         await MiyousheStore.Shared.SaveLedgerFactsAsync(entries,Array.Empty<MiyousheLedgerDay>(),default);
         var multi = await DailyMoraLedger.QueryAsync(account,day);
@@ -702,6 +851,30 @@ public static class MoraVerify
             jarComposition.Parts.Single(p => p.Kind == DailyMoraLedger.IncomeKind.Minion) is { Amount: 150, RecordCount: 1 } &&
             jarComposition.Parts.Single(p => p.Kind == DailyMoraLedger.IncomeKind.Other) is { Amount: 900, RecordCount: 5 },
             "本地构成按已确认的罐子路线重分配金额，不重复计算也不吞掉其他收益");
+        var jarBins = await DailyMoraLedger.QueryAsync(jars, occurredAt.LocalDateTime.Date);
+        Check(jarBins.Sum(b => b.TotalMorale) == 1500 &&
+            jarBins.Where(b => MoraRouteIncome.IsJarRoute(b.RouteName)).Sum(b => b.TotalMorale) == 450 &&
+            jarBins.Single(b => b.GroupName == "").TotalMorale == 900,
+            "网页日账本复用确认的罐子路线，其他 150 仍保留未归属且总额守恒");
+
+        const string stale = "stale-jar-window";
+        Run(stale, "stale-run", occurred, occurred + 6 * minute);
+        RunRecordStore.AddRoute(new() { RunId = "stale-run", RouteId = "unfinished-jar", Name = "无结束日志罐子",
+            Kind = "route", StartAtMs = occurred });
+        Route("stale-run", "后续已结束罐子", occurred + minute, occurred + 2 * minute);
+        await MiyousheStore.Shared.SaveLedgerFactsAsync(new[]
+        {
+            JarFact(10_000) with { Account = stale },
+            JarFact(70_000) with { Account = stale }
+        }, Array.Empty<MiyousheLedgerDay>(), stableOccurrences: true);
+        var staleBins = await DailyMoraLedger.QueryAsync(stale, occurredAt.LocalDateTime.Date);
+        Check(staleBins.Count == 2 && staleBins.Single(b => b.RouteName == "后续已结束罐子").TotalMorale == 150 &&
+            staleBins.Single(b => b.RunId == "").TotalMorale == 150,
+            "历史日账本补回后续已结束路线，仍保留缺少结束日志的路线为未归属");
+        await MoraRouteIncome.UpdateAsync(stale, "uid1", default, checkedAt);
+        links = await Links();
+        Check(links.Contains((stale, occurred + 70_000, "后续已结束罐子")) &&
+            links.Contains((stale, occurred + 10_000, "")), "增量写库同样仅链接可确认的后续路线");
 
         const string monsters = "monster-counts";
         Run(monsters, "monster-run", occurred, occurred + 10 * minute);

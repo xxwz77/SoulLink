@@ -26,8 +26,16 @@ namespace SoulLink.Services
     internal readonly record struct BgiGroupEvent(int Position, BgiGroupEventKind Kind,
         string Name, int ScriptCount, string Result);
 
+    internal enum BgiCharacterEventKind { Death, Revival }
+
+    internal readonly record struct BgiCharacterEvent(long TsMs, string SrcFile, BgiCharacterEventKind Kind,
+        string Character, string Message);
+
     internal static class BgiLogParser
     {
+        internal const string Investigation = "调查";
+        internal const string UnconfirmedTeleportRetry = "路线日志未确认传送重试结果";
+
         internal static readonly Regex GroupStart = new(
             @"配置组\s*""(?<g>[^""]+)""\s*加载完成[，,]\s*共\s*(?<n>\d+)\s*个脚本[，,]\s*开始执行", RegexOptions.Compiled);
         internal static readonly Regex GroupFinish = new(
@@ -51,6 +59,138 @@ namespace SoulLink.Services
             RegexOptions.Compiled);
         internal static readonly Regex ScriptEndPlain = new(
             @"→\s*脚本执行结束\s*[:：]\s*""(?<name>[^""]+)""", RegexOptions.Compiled);
+        internal static readonly Regex RouteIndexDone = new(
+            @"完成第\s*(?<idx>\d+)/(?<total>\d+)\s*条线路[:：]\s*""(?<name>[^""]+)""", RegexOptions.Compiled);
+        internal static readonly Regex CdLineOk = new(
+            @"线路\s*(?<name>[^\s，,；;]+?\.json)\s*成功[，,]\s*结束时间", RegexOptions.Compiled);
+        internal static readonly Regex RouteAbandoned = new(
+            @"^(?:(?:\[联机\]\s*)?(?:路线|线路)\s*""(?<name>[^""]+)""\s*(?:已放弃|执行失败)|(?:传送失败[，,]\s*)?已?放弃(?:当前|本次|本条|此)?(?:路线|线路))(?=$|[\s，,。！!：:（(])",
+            RegexOptions.Compiled);
+        private static readonly Regex TeleportRetry = new(
+            @"^传送失败[，,]\s*重试\s*\d+\s*次", RegexOptions.Compiled);
+
+        internal static bool IsMissingRequiredRole(string message)
+            => message.StartsWith("简易策略脚本要求的角色不存在", StringComparison.Ordinal);
+
+        private static readonly Regex MissingRoleNames = new(
+            @"队伍中需要存在下面角色中的一个或多个\s*[:：]\s*(?<names>[^\r\n]+)", RegexOptions.Compiled);
+
+        internal static string[] RequiredRoleNames(string message)
+        {
+            if (!IsMissingRequiredRole(message)) return Array.Empty<string>();
+            var names = MissingRoleNames.Match(message);
+            return names.Success
+                ? names.Groups["names"].Value.Trim().Trim('"', '“', '”')
+                    .Split(new[] { ',', '，', '、' }, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                : Array.Empty<string>();
+        }
+
+        internal static bool IsTeleportRetry(string message) => TeleportRetry.IsMatch(message);
+
+        internal const string CombatStrategyErrorKind = "combat_strategy";
+        internal const string CombatStrategyUnknownMethod = "战斗策略脚本中出现未知的方法";
+        internal const string RouteStuckFeedbackKind = "route_stuck";
+        internal const string RouteStuckRetryText = "此路线出现3次卡死，重试一次路线或放弃此路线！";
+        internal const string RouteStuckEscapeText = "脱离卡死";
+        internal const string CatMentionFeedbackKind = "cat_mention";
+        internal const string CatMentionText = "喵";
+        internal const string SkipInteractionFeedbackKind = "skip_interaction";
+        internal const string SkipInteractionText = "无有效结果";
+        internal const string TeaBagErrorFeedbackKind = "teabag_error";
+        internal const string TeaBagVersionMarker = "lcb";
+
+        internal static bool IsTeaBagVersion(string? version) =>
+            version?.Contains(TeaBagVersionMarker, StringComparison.OrdinalIgnoreCase) == true;
+
+        internal static bool TryReadBgiVersion(string line, out bool teaBag)
+        {
+            const string prefix = "更好的原神";
+            teaBag = false;
+            if (!line.StartsWith(prefix, StringComparison.Ordinal)) return false;
+            var version = line.AsSpan(prefix.Length).Trim();
+            if (version.Length < 2 || version[0] is not ('"' or '“') || !char.IsAsciiDigit(version[1]))
+                return false;
+            int end = version[1..].IndexOfAny('"', '”');
+            if (end < 0) return false;
+            teaBag = IsTeaBagVersion(version.Slice(1, end).ToString());
+            return true;
+        }
+
+        internal static bool IsRouteStuckFeedback(string line) =>
+            line.Contains(RouteStuckRetryText, StringComparison.Ordinal)
+            || line.Contains(RouteStuckEscapeText, StringComparison.Ordinal);
+
+        internal static bool IsCatMentionFeedback(string line) =>
+            line.Contains(CatMentionText, StringComparison.Ordinal);
+
+        internal static bool IsSkipInteractionFeedback(string line) =>
+            line.Contains(SkipInteractionText, StringComparison.Ordinal);
+        internal static string? CombatStrategyCause(string message, string detail, out bool direct)
+        {
+            int start = message.IndexOf(CombatStrategyUnknownMethod, StringComparison.Ordinal);
+            direct = start == 0;
+            if (start < 0)
+            {
+                message = detail;
+                start = message.IndexOf(CombatStrategyUnknownMethod, StringComparison.Ordinal);
+            }
+            if (start < 0) return null;
+
+            var text = message.AsSpan(start + CombatStrategyUnknownMethod.Length);
+            int lineEnd = text.IndexOfAny('\r', '\n');
+            if (lineEnd >= 0) text = text[..lineEnd];
+            return text.ToString().Trim().Trim(':', '：', ' ', '"', '“', '”');
+        }
+
+        internal static string ErrorKind(string message, string detail = "") =>
+            CombatStrategyCause(message, detail, out _) != null ? CombatStrategyErrorKind
+            : IsMissingRequiredRole(message) ? "missing_required_role"
+            : IsTeleportRetry(message) ? "teleport_retry" : "";
+
+        private static readonly Regex NamedCharacterEvent = new(
+            @"^(?:角色\s*)?[""“「](?<name>[^""“”「」\r\n]{1,40})[""”」]\s*(?:已\s*)?(?<state>死亡|阵亡|倒下|复苏成功|复活成功)(?=$|[\s，,。！!])",
+            RegexOptions.Compiled);
+
+        internal static bool TryCharacterEvent(ReadOnlySpan<char> line, out BgiCharacterEventKind kind,
+            out string character)
+        {
+            character = "";
+            kind = BgiCharacterEventKind.Death;
+            if (line.StartsWith("自动吃药：\"发现角色死亡\"", StringComparison.Ordinal)
+                || line.StartsWith("识别到联机已倒下界面", StringComparison.Ordinal)
+                || line.StartsWith("检测到复苏界面，", StringComparison.Ordinal))
+                return true;
+
+            kind = BgiCharacterEventKind.Revival;
+            if (line.Equals("复苏完成", StringComparison.Ordinal)
+                || line.StartsWith("复苏完成-", StringComparison.Ordinal)
+                || IsRevivalControllableConfirmation(line))
+                return true;
+
+            if (line.IsEmpty || (line[0] is not ('角' or '"' or '“' or '「'))
+                || !(line.Contains("死亡", StringComparison.Ordinal) || line.Contains("阵亡", StringComparison.Ordinal)
+                    || line.Contains("倒下", StringComparison.Ordinal) || line.Contains("复苏成功", StringComparison.Ordinal)
+                    || line.Contains("复活成功", StringComparison.Ordinal)))
+                return false;
+            var named = NamedCharacterEvent.Match(line.ToString());
+            if (!named.Success) return false;
+            kind = named.Groups["state"].Value is "死亡" or "阵亡" or "倒下"
+                ? BgiCharacterEventKind.Death : BgiCharacterEventKind.Revival;
+            character = named.Groups["name"].Value;
+            return true;
+        }
+
+        internal static string CharacterEventAnchor(BgiCharacterEventKind kind)
+            => kind == BgiCharacterEventKind.Death ? "character_death" : "character_revival";
+
+        internal static bool IsRevivalControllableConfirmation(ReadOnlySpan<char> line)
+            => line.StartsWith("[联机][重试模式] 强制复活结束、角色已可控", StringComparison.Ordinal);
+
+        internal static bool IsTeleportCompleted(string line)
+            => line is "传送完成，返回主界面" or "传送完成,返回主界面";
+
+        internal static bool IsNamedOutcome(Match match, string name)
+            => match.Success && string.Equals(match.Groups["name"].Value, name, StringComparison.OrdinalIgnoreCase);
 
         private const string Timestamp = @"\[(?<date>\d{4}-\d{2}-\d{2}[ T])?(?<time>\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?)\]";
         internal static readonly Regex LineTimestamp = new(
@@ -121,17 +261,20 @@ namespace SoulLink.Services
         private MatchCollection? _pickMatches, _expMatches, _moraMatches;
         private readonly DateTime _previousTimestamp;
 
-        internal BgiLogBatch(string text, string sourceFile = "", DateTime previousTimestamp = default)
+        internal BgiLogBatch(string text, string sourceFile = "", DateTime previousTimestamp = default,
+            bool? teaBagVersion = null)
         {
             Text = text;
             Now = DateTime.Now;
             FileDay = BgiLogParser.TryFileDate(sourceFile, out var fileDay) ? fileDay : null;
             _previousTimestamp = previousTimestamp;
+            TeaBagVersion = teaBagVersion;
         }
 
         internal string Text { get; }
         internal DateTime Now { get; }
         internal DateTime? FileDay { get; }
+        internal bool? TeaBagVersion { get; }
         internal BgiLogBatchLine[] Lines => _lines ??= SplitLines();
         internal MatchCollection PickMatches => _pickMatches ??= BgiLogParser.Pick.Matches(Text);
         internal MatchCollection ExpMatches => _expMatches ??= BgiLogParser.Exp.Matches(Text);

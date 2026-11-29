@@ -327,6 +327,9 @@ namespace SoulLink.Models
 
     public class AppSettings
     {
+        public string FeedbackNickname { get; set; } = "";
+        public string[] FeedbackDevelopers { get; set; } = Array.Empty<string>();
+
         /// <summary>
         /// 会话瘦身：用户自定义的可清理进程名（不含 .exe，忽略大小写）。
         ///
@@ -589,6 +592,8 @@ namespace SoulLink.Models
         public string BgiCoordinatorUrl { get; set; } = "";
         public string BgiPackageDirectory { get; set; } = "";
         public List<string> BgiPickedPackagePaths { get; set; } = new();
+        public bool BgiBackupUserBeforeUpdate { get; set; } = true;
+        public bool BgiDeleteLocalPackageAfterSuccess { get; set; }
         public bool BgiDeleteDownloadedPackageAfterSuccess { get; set; }
         public Dictionary<string, bool> BgiUpdateUserVisibility { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public List<string> BgiUpdateDeselectedUsers { get; set; } = new();

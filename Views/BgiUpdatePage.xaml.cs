@@ -48,12 +48,10 @@ namespace SoulLink.Views
         {
             InitializeComponent();
             CoordinatorAddressBox.Text = App.Config.Settings.BgiCoordinatorUrl;
-            DeleteDownloadedPackageCheck.IsChecked = App.Config.Settings.BgiDeleteDownloadedPackageAfterSuccess;
-            DeleteDownloadedPackageCheck.Checked += DeleteDownloadedPackage_Changed;
-            DeleteDownloadedPackageCheck.Unchecked += DeleteDownloadedPackage_Changed;
+            BackupUserCheck.IsChecked = App.Config.Settings.BgiBackupUserBeforeUpdate;
+            LoadPackageCleanupOption();
             LocalPackageBox.SelectionChanged += (_, _) => UpdateButtonEnabled();
             UpdatePackageDirectoryLabel();
-            DeleteDownloadedPackageCheck.IsEnabled = false;
             UpdateSourceBox.SelectionChanged += (_, _) => RefreshUpdateSource();
             OnlinePackageBox.SelectionChanged += (_, _) => UpdateButtonEnabled();
             CoordinatorAddressBox.TextChanged += (_, _) => InvalidateOnlineVersion("地址已更改，按 Enter 或点击刷新");
@@ -455,7 +453,7 @@ namespace SoulLink.Views
         {
             LocalSourcePanel.Visibility = UsesOnline ? Visibility.Collapsed : Visibility.Visible;
             OnlineSourcePanel.Visibility = UsesOnline ? Visibility.Visible : Visibility.Collapsed;
-            DeleteDownloadedPackageCheck.IsEnabled = !_running && UsesOnline;
+            LoadPackageCleanupOption();
             CoordinatorPanel.Visibility = SelectedSource == BgiOnlineSources.Source.Coordinator
                 ? Visibility.Visible : Visibility.Collapsed;
             SubText.Text = UsesOnline ? "查询所选来源的云端版本，更新前请退出目标 BGI"
@@ -553,9 +551,28 @@ namespace SoulLink.Views
             PackageDirectoryLabel.ToolTip = PackageDirectory;
         }
 
-        private void DeleteDownloadedPackage_Changed(object sender, RoutedEventArgs e)
+        private void LoadPackageCleanupOption()
         {
-            App.Config.Settings.BgiDeleteDownloadedPackageAfterSuccess = DeleteDownloadedPackageCheck.IsChecked == true;
+            var settings = App.Config.Settings;
+            bool online = UsesOnline;
+            DeletePackageCheck.IsChecked = online
+                ? settings.BgiDeleteDownloadedPackageAfterSuccess : settings.BgiDeleteLocalPackageAfterSuccess;
+            DeletePackageCheck.ToolTip = online
+                ? "全部选中账号更新成功后，删除本次下载的安装包"
+                : "全部选中账号更新成功后，删除本次选中的本地安装包";
+        }
+
+        private void DeletePackage_Click(object sender, RoutedEventArgs e)
+        {
+            bool delete = DeletePackageCheck.IsChecked == true;
+            if (UsesOnline) App.Config.Settings.BgiDeleteDownloadedPackageAfterSuccess = delete;
+            else App.Config.Settings.BgiDeleteLocalPackageAfterSuccess = delete;
+            ConfigStore.Save(App.Config);
+        }
+
+        private void BackupUser_Click(object sender, RoutedEventArgs e)
+        {
+            App.Config.Settings.BgiBackupUserBeforeUpdate = BackupUserCheck.IsChecked == true;
             ConfigStore.Save(App.Config);
         }
 
@@ -683,7 +700,7 @@ namespace SoulLink.Views
             AppendLog("目标账号：" + string.Join("、", targets.Select(t => t.UserName)));
             AppendLog("");
 
-            bool backupUser = BackupUserCheck?.IsChecked == true;
+            bool backupUser = BackupUserCheck.IsChecked == true;
 
             // ★ 改为批量更新：解压一次，并行复制
             //   （原来每个账号各自解压同一个包，CPU 满载、风扇狂转）
@@ -701,9 +718,9 @@ namespace SoulLink.Views
             });
 
             DirectoryInfo? downloadDirectory = null;
-            BgiLocalPackages.DownloadedPackage? savedDownload = null;
+            BgiLocalPackages.PackageFile? packageToDelete = null;
             string packageDirectory = PackageDirectory;
-            bool deleteDownloaded = DeleteDownloadedPackageCheck.IsChecked == true;
+            bool deletePackage = DeletePackageCheck.IsChecked == true;
             try
             {
                 if (usesOnline && release != null)
@@ -723,10 +740,15 @@ namespace SoulLink.Views
                     zip = await BgiOnlineSources.DownloadAsync(release, downloadDirectory.FullName,
                         new Progress<int>(percent => SetProgress(percent, "下载并校验便携包 · " + percent + "%")),
                         cancellation.Token);
-                    savedDownload = await BgiLocalPackages.SaveDownloadedAsync(zip, packageDirectory,
+                    var savedDownload = await BgiLocalPackages.SaveDownloadedAsync(zip, packageDirectory,
                         release.Name, cancellation.Token);
                     zip = savedDownload.Path;
+                    if (deletePackage) packageToDelete = savedDownload;
                     AppendLog("安装包已保存：" + zip);
+                }
+                else if (deletePackage)
+                {
+                    packageToDelete = await Task.Run(() => BgiLocalPackages.TrackForCleanup(zip), cancellation.Token);
                 }
 
                 IProgress<string> log = new Progress<string>(AppendLog);
@@ -739,13 +761,13 @@ namespace SoulLink.Views
                 SetStatus("成功 " + ok + " 个，失败 " + fail + " 个");
                 AppendLog("═══ 结束：成功 " + ok + "，失败 " + fail + " ═══");
 
-                if (deleteDownloaded && savedDownload != null && ok == list.Count && fail == 0 &&
+                if (packageToDelete != null && ok == list.Count && fail == 0 &&
                     !cancellation.IsCancellationRequested)
                 {
                     try
                     {
-                        bool removed = await Task.Run(savedDownload.DeleteIfUnchanged);
-                        AppendLog(removed ? "已清理本次下载的安装包。" : "本次下载文件已不在原位或发生变化。");
+                        bool removed = await Task.Run(packageToDelete.DeleteIfUnchanged);
+                        AppendLog(removed ? "已删除本次使用的安装包。" : "未能确认安装包原文件，或文件无法删除。");
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {
@@ -824,7 +846,8 @@ namespace SoulLink.Views
             LocalSourcePanel.IsEnabled = !running;
             OnlineSourcePanel.IsEnabled = !running;
             BtnBrowsePackageDirectory.IsEnabled = !running;
-            DeleteDownloadedPackageCheck.IsEnabled = !running && UsesOnline;
+            BackupUserCheck.IsEnabled = !running;
+            DeletePackageCheck.IsEnabled = !running;
         }
 
         private void SetStatus(string text)

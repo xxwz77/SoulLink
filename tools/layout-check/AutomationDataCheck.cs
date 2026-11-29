@@ -87,6 +87,48 @@ public static class AutomationDataCheck
   MapLine(12,"→ 脚本执行结束: \"地图路线.json\", 耗时: 0分10.000秒");
   Check(mapLive.GetLiveActivity(eventTime.AddSeconds(12)).Action==null&&mapLive.LiveActivity.Map==null
       &&mapLive.GetLiveActivity(eventTime.AddSeconds(12)).Skill!=null,"匹配的路线完成后清除当前动作，保留独立的技能记录");
+  MapLine(13,"→ 开始执行地图追踪任务: \"战斗路线.json\"");
+  MapLine(14,"执行 \"自动战斗\"");
+  Check(mapLive.GetLiveActivity(eventTime.AddSeconds(14)).Action?.Text=="伊涅芙 · 战斗中","明确进入自动战斗时，战斗状态优先于地图追踪");
+  MapLine(15,"\"伊涅芙\" 元素战技，cd:7.6 秒");
+  Check(mapLive.GetLiveActivity(eventTime.AddSeconds(15)) is { Action.Text:"伊涅芙 · 元素战技", Skill.Outcome:"冷却记录" },
+      "识别实际茶包版日志中的战技 CD，保留冷却状态");
+  MapLine(16,"动作：Q");
+  Check(mapLive.GetLiveActivity(eventTime.AddSeconds(16)).Action?.Text=="伊涅芙 · 元素爆发（Q）","Q 识别为元素爆发");
+  MapLine(17,"按下 E 键");
+  Check(mapLive.GetLiveActivity(eventTime.AddSeconds(17)).Action?.Text=="伊涅芙 · 元素战技（E）","E 识别为元素战技");
+  MapLine(18,"动作：普攻");
+  MapLine(19,"动作：普攻 结束");
+  Check(mapLive.GetLiveActivity(eventTime.AddSeconds(20)) is { Action.Text:"伊涅芙 · 战斗中", Attack.Text:"伊涅芙 · 普通攻击" },
+      "普攻结束后保留最近攻击，页面轮询也能看到");
+  MapLine(21,"检测到战斗结束，结束战斗操作线程");
+  Check(mapLive.GetLiveActivity(eventTime.AddSeconds(21)).Action?.Text=="伊涅芙 · 正在执行地图追踪","战斗结束后恢复地图追踪");
+  MapLine(22,"执行 \"自动战斗\"");
+  MapLine(23,"元素爆发 \"就绪\" 的角色序号：[1, 2, 3, 4]");
+  Check(mapLive.GetLiveActivity(eventTime.AddSeconds(23)).Action?.Text=="伊涅芙 · 战斗中","技能就绪提示不算释放");
+  MapLine(24,"\"行秋\" 点按元素战技，cd:16.5 秒");
+  MapLine(25,"成功切换角色:\"芙宁娜\"");
+  MapLine(26,"动作：Q");
+  Check(mapLive.GetLiveActivity(eventTime.AddSeconds(26)) is { Character.Text:"芙宁娜", Action.Text:"芙宁娜 · 元素爆发（Q）" },
+      "切人后的 Q 归于日志确认的新出战角色");
+  MapLine(27,"\"娜维娅\" 普通攻击");
+  Check(mapLive.GetLiveActivity(eventTime.AddSeconds(27)) is { Character.Text:"芙宁娜", Action.Text:"娜维娅 · 普通攻击" },
+      "明确动作角色优先且不改变已确认的出战角色");
+  MapLine(28,"二次检查：战斗结束。");
+  Check(mapLive.GetLiveActivity(eventTime.AddSeconds(28)).Action?.Text=="芙宁娜 · 正在执行地图追踪","带全角标点的结束日志清理战斗状态");
+  var hoeing = new BgiStatus();
+  hoeing.Update(new BgiLogBatch("[12:00:00.000] [INF] 锄地一条龙任务启动 [配置组: \"联机锄地-混合精英\"]，数据目录: \"AutoHoeingOneDragon\"\n"
+      + "[12:00:01.000] [INF] → 开始执行地图追踪任务: \"03-B013璃月琅林北.json\"\n",secondFile));
+  Check(hoeing.TaskName=="锄地一条龙" && hoeing.RouteFile=="03-B013璃月琅林北",
+      "锄地一条龙保留主任务名，地图追踪只更新子路线");
+  hoeing.Update(new BgiLogBatch("[12:00:02.000] [INF] [第 3/4 轮 火山老师] 开始第 1/78 条线路: \"路线.json\"，本线路预计用时 0时1分32秒，本轮预计剩余 0时53分22秒\n",secondFile));
+  Check(hoeing.RouteEta=="0时1分32秒" && hoeing.RoundRemain=="0时53分22秒", "路线预计和本轮预计分别读取");
+  Check(BgiStatus.ReadRuntimeRoute("[第 3/4 轮 火山老师] 第21/78条线路: 03-B018璃月碧水原.json，本轮预计剩余：53分22秒")
+      ==("03-B018璃月碧水原","21/78","","53分22秒","3/4"), "共享状态返回路线序号和本轮预计");
+  hoeing.Update(new BgiLogBatch("[12:00:03.000] [INF] [第 4/4 轮 火山老师] 开始第 1/78 条线路: \"路线.json\"\n",secondFile));
+  Check(hoeing.RoundRemain=="", "新一轮没有预计时不沿用上一轮时间");
+  hoeing.Update(new BgiLogBatch("[12:00:04.000] [INF] 配置组 \"下一组\" 加载完成，共1个脚本，开始执行\n",secondFile));
+  Check(hoeing.RoundRemain=="", "切换配置组清理上一组的轮次预计");
   var unknownActor=new BgiStatus();
   unknownActor.Update(new BgiLogBatch("[12:00:00.000] [INF] 动作：下落攻击\n",secondFile));
   Check(unknownActor.GetLiveActivity(eventTime).Action?.Text=="下落攻击","没有已确认角色时只展示原动作");

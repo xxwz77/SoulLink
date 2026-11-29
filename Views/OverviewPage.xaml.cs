@@ -17,10 +17,12 @@ namespace SoulLink.Views;
 public partial class OverviewPage : UserControl
 {
     private sealed record AccountSummary(string Caption, string Session, string Bgi, bool BgiRunning, string Group,
-        string Ending = "—", string DogfoodExp = "—", string DogfoodMora = "—", string MoraIncome = "—")
+        string Ending = "—", string DogfoodExp = "—", string DogfoodMora = "—", string MoraIncome = "—",
+        string Primogems = "—")
     {
         public string AccessibleName => $"{Caption}，会话{Session}，BetterGI {Bgi}，当前配置组 {Group}，"
-            + $"今日 A/B 线 {Ending}，狗粮经验汇总 {DogfoodExp}，狗粮摩拉汇总 {DogfoodMora}，今日摩拉总收益 {MoraIncome}";
+            + $"今日 A/B 线 {Ending}，狗粮经验汇总 {DogfoodExp}，狗粮摩拉汇总 {DogfoodMora}，今日原石 {Primogems}，今日摩拉总收益 {MoraIncome}";
+        public string DogfoodTotals => DogfoodExp == "—" && DogfoodMora == "—" ? "—" : $"{DogfoodExp} / {DogfoodMora}";
         public string MoraAccessibleName => $"{Caption}，今日摩拉总收益 {MoraIncome}，打开收益构成与明细";
     }
 
@@ -160,7 +162,8 @@ public partial class OverviewPage : UserControl
             if (IsVisible) BgiRuntimeStatus.RefreshVisible(state);
             var ending = state?.DogfoodRecords.FirstOrDefault(record => record.BusinessDay == gameDay)?.Route;
             var dogfood = state?.CollectedBusinessDogfood;
-            var mora = _moraTotalsDay == gameDay ? _moraCompositions.GetValueOrDefault(MoraAccount(account))?.Total : null;
+            var diary = _moraTotalsDay == gameDay ? _moraCompositions.GetValueOrDefault(MoraAccount(account)) : null;
+            var mora = diary?.Total;
             rows[index].Update(SummarizeAccount(account, state) with
             {
                 Ending = ending switch
@@ -171,7 +174,8 @@ public partial class OverviewPage : UserControl
                 },
                 DogfoodExp = dogfood?.Day == gameDay && dogfood.Exp > 0 ? dogfood.Exp.ToString("N0") : "—",
                 DogfoodMora = dogfood?.Day == gameDay && dogfood.Mora > 0 ? dogfood.Mora.ToString("N0") : "—",
-                MoraIncome = mora == null ? "暂无数据" : mora.Amount.ToString("N0") + (mora.IsPartial ? "（部分）" : "")
+                MoraIncome = mora == null ? "暂无数据" : mora.Amount.ToString("N0") + (mora.IsPartial ? "（部分）" : ""),
+                Primogems = diary?.Primogems?.ToString("N0") ?? "暂无数据"
             });
         }
 

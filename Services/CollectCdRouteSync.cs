@@ -12,16 +12,17 @@ namespace SoulLink.Services
         private const string ToolName = "采集cd管理路线工具.exe";
 
         private readonly string _scriptDirectory;
-        private readonly string _toolPath;
+        internal string ToolPath { get; }
 
         private CollectCdRouteSync(string scriptDirectory, string toolPath)
         {
             _scriptDirectory = scriptDirectory;
-            _toolPath = toolPath;
+            ToolPath = toolPath;
         }
 
-        internal static CollectCdRouteSync Resolve(string targetRoot)
+        internal static CollectCdRouteSync Resolve(string targetRoot, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var folder = new DirectoryInfo(Path.GetFullPath(targetRoot.Trim().Trim('"')));
             DirectoryInfo? user = null;
             for (DirectoryInfo? current = folder; current != null; current = current.Parent)
@@ -38,23 +39,58 @@ namespace SoulLink.Services
             if (user == null)
                 throw new InvalidOperationException(@"无法从路线目标定位 BGI。请选择 BGI 的 User\AutoPathing 或其下的路线目录。");
 
-            string script = Path.Combine(user.FullName, "JsScript", ScriptName);
-            string tool = Path.Combine(script, "pathing", ToolName);
-            if (!File.Exists(tool))
-                throw new FileNotFoundException("找不到采集 CD 管理路线工具：" + tool);
-            if (!File.Exists(Path.Combine(script, "route-manager", "mappings.json")))
-                throw new FileNotFoundException("采集 CD 管理尚未保存路线映射：" + script);
+            string scripts = Path.Combine(user.FullName, "JsScript");
+            if (!Directory.Exists(scripts))
+                throw new DirectoryNotFoundException("找不到此 BetterGI 的 JS 脚本目录：" + scripts);
 
-            return new CollectCdRouteSync(script, tool);
+            string legacyScript = Path.Combine(scripts, ScriptName);
+            string legacyTool = Path.Combine(legacyScript, "pathing", ToolName);
+            if (File.Exists(legacyTool) && HasRouteMappings(legacyScript))
+                return new CollectCdRouteSync(legacyScript, legacyTool);
+
+            var options = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true,
+                AttributesToSkip = FileAttributes.ReparsePoint,
+                MatchCasing = MatchCasing.CaseInsensitive
+            };
+            CollectCdRouteSync? match = null;
+            string? unmappedTool = null;
+            foreach (string tool in Directory.EnumerateFiles(scripts, ToolName, options))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var directory = new DirectoryInfo(Path.GetDirectoryName(tool)!);
+                for (var current = directory; current != null && !current.FullName.Equals(scripts, StringComparison.OrdinalIgnoreCase);
+                    current = current.Parent)
+                {
+                    if (!HasRouteMappings(current.FullName)) continue;
+                    if (match != null)
+                        throw new InvalidOperationException("找到多个已有路线映射的采集 CD 管理路线工具，请确认要保留的工具：" +
+                            Environment.NewLine + match.ToolPath + Environment.NewLine + tool);
+                    match = new CollectCdRouteSync(current.FullName, tool);
+                    break;
+                }
+                unmappedTool ??= tool;
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (match != null) return match;
+
+            if (unmappedTool != null)
+                throw new FileNotFoundException(@"找到了采集 CD 管理路线工具，但其所属脚本尚未保存 route-manager\mappings.json：" + unmappedTool);
+            throw new FileNotFoundException("在此 BetterGI 的 JS 脚本目录下找不到 " + ToolName + "：" + scripts);
         }
+
+        private static bool HasRouteMappings(string script)
+            => File.Exists(Path.Combine(script, "route-manager", "mappings.json"));
 
         internal async Task RunAsync(CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var startInfo = new ProcessStartInfo
             {
-                FileName = _toolPath,
-                WorkingDirectory = Path.GetDirectoryName(_toolPath)!,
+                FileName = ToolPath,
+                WorkingDirectory = Path.GetDirectoryName(ToolPath)!,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,

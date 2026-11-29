@@ -91,7 +91,6 @@ namespace SoulLink.Views
         public System.Threading.Tasks.Task AddSessionAsync(SoulLink.Models.SessionInfo session) => System.Threading.Tasks.Task.CompletedTask;
     }
     public sealed class LaunchPage : PlaceholderPage { }
-    public sealed class AutomationPage : PlaceholderPage { }
     public sealed class ConsolePage : PlaceholderPage
     {
         public MainWindow? MainWindowRef { get; set; }

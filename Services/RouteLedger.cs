@@ -189,7 +189,7 @@ namespace SoulLink.Services
             foreach (Match m in batch.PickMatches)
             {
                 string item = m.Groups["item"].Value.Trim();
-                if (item.Length == 0 || item == "无有效结果") continue;
+                if (item.Length == 0 || item is "无有效结果" or BgiLogParser.Investigation) continue;
                 events.Add((m.Index, () => Accumulate(userName, addPicks: 1)));
             }
 

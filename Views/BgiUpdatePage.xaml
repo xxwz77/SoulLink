@@ -3,6 +3,12 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              FontFamily="{StaticResource UiFont}">
 
+    <UserControl.Resources>
+        <DataTemplate x:Key="PackageLabelTemplate">
+            <TextBlock Text="{Binding DisplayLabel}" TextTrimming="CharacterEllipsis" />
+        </DataTemplate>
+    </UserControl.Resources>
+
     <Grid Margin="18,16,18,16">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*" />
@@ -57,7 +63,7 @@
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <ComboBox x:Name="LocalPackageBox" DisplayMemberPath="DisplayLabel"
+                            <ComboBox x:Name="LocalPackageBox" ItemTemplate="{StaticResource PackageLabelTemplate}"
                                       AutomationProperties.Name="本地安装包" />
                             <Button Grid.Column="1" Style="{StaticResource GhostButton}"
                                     Padding="12,7" Margin="8,0,0,0" Click="PickZip_Click" Content="选择文件" />
@@ -84,21 +90,21 @@
                             <Button x:Name="BtnCheckOnline" Grid.Column="1" Style="{StaticResource GhostButton}"
                                     Padding="14,8" Margin="8,0,0,0" Click="CheckOnlineSource_Click" Content="刷新" />
                         </Grid>
-                        <ComboBox x:Name="OnlinePackageBox" DisplayMemberPath="DisplayLabel"
+                        <ComboBox x:Name="OnlinePackageBox" ItemTemplate="{StaticResource PackageLabelTemplate}"
                                   AutomationProperties.Name="云端安装包版本" Visibility="Collapsed" Margin="0,6,0,0" />
                     </StackPanel>
                 </StackPanel>
 
                 <!-- 选项 -->
                 <StackPanel Grid.Row="2" Margin="0,14,0,0">
-                    <CheckBox x:Name="DeleteDownloadedPackageCheck"
+                    <CheckBox x:Name="DeletePackageCheck"
                               Content="更新成功后删除安装包"
-                              ToolTip="仅清理本次下载的安装包"
+                              Click="DeletePackage_Click"
                               Style="{StaticResource GlassCheckBox}" FontSize="11.5" Margin="0,0,0,6" />
                     <CheckBox x:Name="BackupUserCheck"
                               Content="更新前备份 User 目录（保留配置和自定义脚本）"
-                              Style="{StaticResource GlassCheckBox}"
-                              IsChecked="True" FontSize="11.5" />
+                              Style="{StaticResource GlassCheckBox}" Click="BackupUser_Click"
+                              FontSize="11.5" />
                     <StackPanel Orientation="Horizontal" Margin="20,3,0,0">
                         <TextBlock Text="备份到 SoulLink 数据目录，不占 BGI 空间、不会覆盖已有备份"
                                    Style="{StaticResource Caption}" TextWrapping="Wrap"

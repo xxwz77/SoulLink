@@ -7,18 +7,22 @@ namespace SoulLink.Services
 
     internal readonly record struct BgiLiveActivity(
         BgiActivityEvidence? Action, BgiActivityEvidence? Character,
-        BgiActivityEvidence? Skill, BgiActivityEvidence? Food, BgiActivityEvidence? Map)
+        BgiActivityEvidence? Skill, BgiActivityEvidence? Food, BgiActivityEvidence? Map,
+        BgiActivityEvidence? Combat, BgiActivityEvidence? Attack)
     {
         internal BgiLiveActivity Filter(DateTime now)
         {
             var character = KnownCharacter(Character, now);
             var map = Map != null && Map.At <= now ? Map : null;
+            var combat = Combat != null && Combat.At <= now ? Combat : null;
             var action = Fresh(Action, now, 10);
-            if (action == null && map != null)
+            if (action == null && combat != null)
+                action = WithActor(combat, character?.Text);
+            else if (action == null && map != null)
                 action = WithActor(map, character?.Text);
             else if (action == null && character?.Outcome == "成功" && Fresh(character, now, 10) != null)
                 action = new("切换角色 " + character.Text, character.At, character.Outcome);
-            return new(action, character, Fresh(Skill, now, 20), Fresh(Food, now, 20), map);
+            return new(action, character, Fresh(Skill, now, 20), Fresh(Food, now, 20), map, combat, Fresh(Attack, now, 20));
         }
 
         internal static BgiActivityEvidence? KnownCharacter(BgiActivityEvidence? evidence, DateTime now)
@@ -264,8 +268,25 @@ namespace SoulLink.Services
 
         [GeneratedRegex(@"本线路预计用时\s*(?<v>[0-9\u65f6\u5206\u79d2]+)", RegexOptions.Compiled)]
         private static partial Regex RxEta();
-        [GeneratedRegex(@"本轮预计剩余\s*(?<v>[0-9\u65f6\u5206\u79d2]+)", RegexOptions.Compiled)]
+        [GeneratedRegex(@"本轮预计剩余\s*[:：]?\s*(?<v>[0-9\u65f6\u5206\u79d2]+)", RegexOptions.Compiled)]
         private static partial Regex RxRemain();
+
+        [GeneratedRegex(@"第\s*(?<cur>\d+)\s*/\s*(?<total>\d+)\s*条(?:线路|路线)\s*[:：]\s*(?:[""“](?<file>[^""”\r\n]+)[""”]|(?<file>[^，,\r\n]+))", RegexOptions.Compiled)]
+        private static partial Regex RxRuntimeRoute();
+
+        [GeneratedRegex(@"\[第\s*(?<cur>\d+)\s*/\s*(?<total>\d+)\s*轮", RegexOptions.Compiled)]
+        private static partial Regex RxRuntimeRound();
+
+        internal static (string Route, string Progress, string Eta, string RoundRemain, string Round) ReadRuntimeRoute(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return ("", "", "", "", "");
+            var match = RxRuntimeRoute().Match(text);
+            if (!match.Success) return ("", "", "", "", "");
+            var round = RxRuntimeRound().Match(text);
+            return (StripJson(match.Groups["file"].Value.Trim()), $"{match.Groups["cur"].Value}/{match.Groups["total"].Value}",
+                Maybe(RxEta().Match(text), "v"), Maybe(RxRemain().Match(text), "v"),
+                round.Success ? $"{round.Groups["cur"].Value}/{round.Groups["total"].Value}" : "");
+        }
 
         // ② 每日采集：任务「每日采集」，执行路线「03-霜仙花-xx」；路线共 1440 条，CD中 481 条；任务累计执行时长：1时13分03秒
         [GeneratedRegex(@"任务「(?<task>[^」]+)」\s*[,，]\s*执行路线「(?<route>[^」]+)」(?:.*?路线共\s*(?<total>\d+)\s*条)?(?:.*?CD中\s*(?<cd>\d+)\s*条)?(?:.*?任务累计执行时长\s*[:：]\s*(?<elapsed>[0-9\u65f6\u5206\u79d2]+))?", RegexOptions.Compiled)]
@@ -295,7 +316,7 @@ namespace SoulLink.Services
         private static partial Regex RxStandalone();
 
         // ③f 一条龙任务启动：锄地一条龙任务启动 [配置组: "X"]
-        [GeneratedRegex(@"一条龙任务启动\s*\[配置组\s*[:：]\s*""(?<g>[^""]+)""\]", RegexOptions.Compiled)]
+        [GeneratedRegex(@"(?<task>锄地一条龙|一条龙)任务启动\s*\[配置组\s*[:：]\s*""(?<g>[^""]+)""\]", RegexOptions.Compiled)]
         private static partial Regex RxOneDragonStart2();
 
         // ★ 当前动作：BGI 的很多任务只输出动作，不输出"路线/进度"。
@@ -321,13 +342,22 @@ namespace SoulLink.Services
         [GeneratedRegex(@"开始(?:挖矿|采集|钓鱼|战斗|拾取)", RegexOptions.Compiled)]
         private static partial Regex RxGameplayStart();
 
-        [GeneratedRegex(@"(?:[""“](?<actor>[^""“”\r\n]{1,24})[""”]|(?<actor>[\p{L}·]{1,16}))\s*(?<skill>(?:点按|长按)元素战技)\s*[，,]\s*cd\s*[:：]", RegexOptions.Compiled)]
+        [GeneratedRegex(@"(?:[""“](?<actor>[^""“”\r\n]{1,24})[""”]|(?<actor>[\p{L}·]{1,16}))\s*(?<skill>(?:(?<input>点按|长按)\s*)?元素(?:战技|爆发))\s*[，,]\s*cd\s*[:：]", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
         private static partial Regex RxSkillInput();
+
+        [GeneratedRegex(@"^\s*执行\s*[""“]自动战斗[""”]\s*$|^\s*开始战斗\s*$", RegexOptions.Compiled)]
+        private static partial Regex RxCombatStart();
+
+        [GeneratedRegex(@"^\s*(?:[""“](?<actor>[^""“”\r\n]{1,24})[""”]\s*)?(?:按下|点按|长按)\s*[""“]?(?<key>[EQ])[""”]?\s*(?:[键鍵])?\s*$", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
+        private static partial Regex RxCombatKey();
+
+        [GeneratedRegex(@"^\s*(?:[""“](?<actor>[^""“”\r\n]{1,24})[""”]\s*)?(?:执行\s*)?(?:普攻|普通攻击)\s*$", RegexOptions.Compiled)]
+        private static partial Regex RxNormalAttack();
 
         [GeneratedRegex(@"(?:[""“](?<actor>[^""“”\r\n]{1,24})[""”]\s*)?(?<skill>(?:释放|施放)(?:元素)?(?:战技|爆发))\s*[:：]\s*[""“]?(?<result>成功|失败|未成功|冷却中|超时|未释放|未施放)(?=[""”\s，。,；;]|$)", RegexOptions.Compiled)]
         private static partial Regex RxSkillOutcome();
 
-        [GeneratedRegex(@"(?<!未)(?<!没有)(?:识别到|检测到)战斗结束|自动战斗线程结束|(?:^|\s)战斗(?:已)?结束\s*(?:$|[，,:：])", RegexOptions.Compiled)]
+        [GeneratedRegex(@"(?<!未)(?<!没有)(?:识别到|检测到)战斗结束|自动战斗线程结束|(?:^|[\s，,：:])战斗(?:已)?结束\s*(?:$|[。，,:：])", RegexOptions.Compiled)]
         private static partial Regex RxCombatEnd();
 
         [GeneratedRegex(@"当前处于联机状态，且(?<guest>在别人世界中|当前账号是房主)，联机人数(?<players>[2-4])人", RegexOptions.Compiled)]
@@ -570,6 +600,7 @@ namespace SoulLink.Services
                         if (od.Success)
                         {
                             BeginActivity();
+                            TaskName = od.Groups["task"].Value;
                             OneDragonConfig = od.Groups["g"].Value;
                             _activityGroup = OneDragonConfig;
                             Recovered = true;
@@ -655,7 +686,7 @@ namespace SoulLink.Services
                         || line.Contains("→ \"任务启动！\"", StringComparison.Ordinal)))
                         BeginActivity();
 
-                    if (RouteFile.Length > 0 && line.Contains("预计", StringComparison.Ordinal))
+                    if (!_activityStopped && RouteFile.Length > 0 && line.Contains("预计", StringComparison.Ordinal))
                         ReadEstimates(line);
 
                     // ⑦ 停止判定：脚本停了就不再显示"当前配置组/任务/路线"。
@@ -702,7 +733,7 @@ namespace SoulLink.Services
                     {
                         ObserveAvatarContext(batch, lines[idx].Start, line);
                         if (line.Contains("战斗", StringComparison.Ordinal) && RxCombatEnd().IsMatch(line))
-                            ClearCombatAction();
+                            FinishCombat();
                         else
                             TrackActivity(batch, lines[idx].Start, line, am, rm, item);
                     }
@@ -760,7 +791,7 @@ namespace SoulLink.Services
             catch { }
         }
 
-        private BgiActivityEvidence? _liveAction, _liveCharacter, _liveSkill, _liveFood, _liveMap;
+        private BgiActivityEvidence? _liveAction, _liveCharacter, _liveSkill, _liveFood, _liveMap, _liveCombat, _recentAttack;
         private string _activityGroup = "", _activityMapRoute = "", _activityScript = "", _combatActionName = "";
         private bool _activityStopped;
 
@@ -777,7 +808,7 @@ namespace SoulLink.Services
         private bool _primaryAvatarObserved;
         private bool IsChildActivitySource => _activityScope.StartsWith("ChildSession:", StringComparison.Ordinal);
 
-        internal BgiLiveActivity LiveActivity => new(_liveAction, _liveCharacter, _liveSkill, _liveFood, _liveMap);
+        internal BgiLiveActivity LiveActivity => new(_liveAction, _liveCharacter, _liveSkill, _liveFood, _liveMap, _liveCombat, _recentAttack);
         internal BgiLiveActivity GetLiveActivity(DateTime now) => LiveActivity.Filter(now);
 
         internal void InheritMapActivityFrom(BgiStatus previous)
@@ -832,7 +863,7 @@ namespace SoulLink.Services
         private void StartMap(string route, BgiLogBatch batch, int lineStart)
         {
             if (_activityStopped) BeginActivity();
-            ClearCombatAction();
+            FinishCombat();
             _activityMapRoute = route;
             DateTime at = batch.TimestampAt(lineStart);
             _liveMap = at != DateTime.MinValue ? new("正在执行地图追踪", at) : null;
@@ -845,7 +876,7 @@ namespace SoulLink.Services
                 var name = end.Groups["name"].Value.Trim();
                 if (!string.Equals(StripJson(name), _activityMapRoute, StringComparison.OrdinalIgnoreCase)
                     && !string.Equals(name, _activityScript, StringComparison.OrdinalIgnoreCase)) continue;
-                ClearCombatAction();
+                FinishCombat();
                 _activityMapRoute = "";
                 _liveMap = null;
                 break;
@@ -860,11 +891,17 @@ namespace SoulLink.Services
                 _liveCharacter = _liveCharacter with { Outcome = "" };
         }
 
+        private void FinishCombat()
+        {
+            _liveCombat = null;
+            ClearCombatAction();
+        }
+
         private void ClearActivity(bool stopped)
         {
             if (stopped) InvalidateAvatarContext();
-            else ClearCombatAction();
-            _liveSkill = _liveFood = _liveMap = null;
+            else FinishCombat();
+            _liveSkill = _liveFood = _liveMap = _recentAttack = null;
             _activityMapRoute = _activityScript = "";
             _activityStopped = stopped;
         }
@@ -896,7 +933,7 @@ namespace SoulLink.Services
             if (_primaryActivityProcess.Length > 0)
             {
                 InvalidateAvatarContext();
-                _liveSkill = _liveFood = _liveMap = null;
+                _liveSkill = _liveFood = _liveMap = _recentAttack = null;
                 _activityMapRoute = _activityScript = "";
             }
             _primaryActivityProcess = process.ToString();
@@ -921,7 +958,7 @@ namespace SoulLink.Services
             if (line.Contains("传送完成，返回主界面", StringComparison.Ordinal))
             {
                 // Same-world teleport may preserve the active character. Combat activity does not survive loading.
-                ClearCombatAction();
+                FinishCombat();
                 _rosterSlotObservation = default;
                 return;
             }
@@ -1049,6 +1086,7 @@ namespace SoulLink.Services
         private void InvalidateAvatarContext()
         {
             ClearActiveCharacter();
+            _liveCombat = null;
             _recognizedRoster = null;
             _rosterObservation = _partyLayoutObservation = _rosterSlotObservation = default;
             _worldPartyLayout = -1;
@@ -1060,6 +1098,7 @@ namespace SoulLink.Services
             var actionText = LineCapture(action, "name", line);
             if (actionText.IsEmpty && line.Contains("开始", StringComparison.Ordinal))
                 actionText = RxGameplayStart().Match(line).ValueSpan;
+            bool startingCombat = line.Contains("战斗", StringComparison.Ordinal) && RxCombatStart().IsMatch(line);
 
             // The legacy status considers a merged line; evidence belongs to the physical line carrying the signal.
             if (switchCharacter.Index >= line.Length || (action.Success && line.Contains("成功切换角色", StringComparison.Ordinal)))
@@ -1076,8 +1115,13 @@ namespace SoulLink.Services
                 if (!cast.Success) cast = RxSkillInput().Match(line);
             }
 
+            Match key = !cast.Success && actionText.IsEmpty && line.Length < 65 && line.Contains('按')
+                ? RxCombatKey().Match(line) : Match.Empty;
+            Match normalAttack = actionText.IsEmpty && line.Length < 65 && (line.Contains("普攻") || line.Contains("普通攻击"))
+                ? RxNormalAttack().Match(line) : Match.Empty;
+            if (normalAttack.Success) actionText = "普通攻击";
             bool usedFood = item == "使用回血料理";
-            if (actionText.IsEmpty && character.IsEmpty && !cast.Success && !usedFood) return;
+            if (actionText.IsEmpty && character.IsEmpty && !cast.Success && !key.Success && !usedFood && !startingCombat) return;
 
             if (actionText.EndsWith("结束", StringComparison.Ordinal))
             {
@@ -1094,16 +1138,31 @@ namespace SoulLink.Services
 
             string? activeActor = IsChildActivitySource && _primaryAvatarObserved
                 ? null : BgiLiveActivity.KnownCharacter(_liveCharacter, at)?.Text;
+            if (startingCombat)
+                _liveCombat = new("战斗中", at);
             if (!actionText.IsEmpty)
             {
                 _combatActionName = actionText.ToString();
-                _liveAction = BgiLiveActivity.WithActor(new(_combatActionName, at), activeActor);
+                string label = _combatActionName switch
+                {
+                    "E" or "e" => "元素战技（E）",
+                    "Q" or "q" => "元素爆发（Q）",
+                    "普攻" => "普通攻击",
+                    _ => _combatActionName
+                };
+                string? actor = normalAttack.Groups["actor"].Success ? normalAttack.Groups["actor"].Value : activeActor;
+                _liveAction = BgiLiveActivity.WithActor(new(label, at), actor);
+                if (label is "普通攻击" or "下落攻击" or "重击") _recentAttack = _liveAction;
+                if (label is "元素战技（E）" or "元素爆发（Q）")
+                    _liveSkill = BgiLiveActivity.WithActor(new(label, at, "尝试"), activeActor);
             }
-            if (cast.Success)
+            if (cast.Success || key.Success)
             {
-                string actor = cast.Groups["actor"].Value;
-                string skill = cast.Groups["skill"].Value;
-                string outcome = cast.Groups["result"].Success ? cast.Groups["result"].Value : "尝试";
+                string actor = (cast.Success ? cast : key).Groups["actor"].Value;
+                string skill = cast.Success ? cast.Groups["skill"].Value
+                    : key.Groups["key"].Value.Equals("E", StringComparison.OrdinalIgnoreCase) ? "元素战技（E）" : "元素爆发（Q）";
+                string outcome = cast.Groups["result"].Success ? cast.Groups["result"].Value
+                    : key.Success || cast.Groups["input"].Success ? "尝试" : "冷却记录";
                 _liveSkill = new(actor.Length == 0 ? skill : actor + " " + skill, at, outcome);
                 _combatActionName = skill;
                 _liveAction = BgiLiveActivity.WithActor(new(skill, at, outcome), actor.Length > 0 ? actor : activeActor);

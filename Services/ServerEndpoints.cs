@@ -3,14 +3,13 @@ using System;
 namespace SoulLink.Services
 {
     /// <summary>
-    /// ★ 单一服务器地址设置：联机大厅 / 路线更新 / 客户端更新三处共用的唯一来源。
+    /// 联机大厅和路线更新共用的服务器地址设置。
     ///
     ///   · 代码里不再硬编码任何域名；
     ///   · 地址只来自 <c>App.Config.Settings.ServerBaseUrl</c>；
     ///   · 未配置时所有派生地址为空串，消费点据此静默短路，不发任何请求；
-    ///   · 三处子路径的拼接规则保持不变：
+    ///   · 子路径的拼接规则：
     ///        联机大厅   = {base}/api/…
-    ///        客户端更新 = {base}/SoulLink/latest.json、{base}/SoulLink/{包名}
     ///        路线更新   = {base}/pathing/update.txt
     /// </summary>
     public static class ServerEndpoints
@@ -38,13 +37,6 @@ namespace SoulLink.Services
         public static bool IsConfigured => Base.Length > 0;
 
         // ── 联机大厅：直接用 Base，路径前缀 /api/… ──
-
-        // ── 客户端更新：{base}/SoulLink/… ──
-        /// <summary>更新根目录（含尾斜杠）。未配置时为空串。</summary>
-        public static string UpdateBase => IsConfigured ? Base + "/SoulLink/" : "";
-
-        /// <summary>更新清单地址。</summary>
-        public static string UpdateManifest => IsConfigured ? UpdateBase + "latest.json" : "";
 
         // ── 路线更新：{base}/pathing/update.txt ──
         /// <summary>路线清单地址。</summary>

@@ -51,7 +51,7 @@ internal static class BgiLocalPackages
             .ThenBy(file => file.Key, StringComparer.OrdinalIgnoreCase).Select(file => file.Key).ToArray();
     }
 
-    internal static async Task<DownloadedPackage> SaveDownloadedAsync(string stagedArchive, string destinationDirectory,
+    internal static async Task<PackageFile> SaveDownloadedAsync(string stagedArchive, string destinationDirectory,
         string requestedFileName, CancellationToken ct = default)
     {
         if (!IsPackageName(requestedFileName) || requestedFileName.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) >= 0)
@@ -86,7 +86,7 @@ internal static class BgiLocalPackages
                     File.Move(temporary, destination, overwrite: false);
                     using var file = OpenForIdentity(destination, delete: false);
                     var identity = createdId.HasValue && ReadId(file) == createdId ? ReadIdentity(file) : null;
-                    return new DownloadedPackage(destination, identity);
+                    return new PackageFile(destination, identity);
                 }
                 catch (IOException ex) when ((ex.HResult & 0xffff) is 80 or 183)
                 {
@@ -105,7 +105,14 @@ internal static class BgiLocalPackages
         }
     }
 
-    internal sealed class DownloadedPackage(string path, FileIdentity? identity)
+    internal static PackageFile TrackForCleanup(string path)
+    {
+        path = System.IO.Path.GetFullPath(path);
+        using var file = OpenForIdentity(path, delete: false);
+        return new PackageFile(path, ReadIdentity(file));
+    }
+
+    internal sealed class PackageFile(string path, FileIdentity? identity)
     {
         public string Path { get; } = path;
 

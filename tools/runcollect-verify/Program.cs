@@ -13,8 +13,29 @@ internal static class Program
 
     private static async Task<int> Main()
     {
-        string db = Path.Combine(Path.GetTempPath(), "runcollect-verify-" + Guid.NewGuid().ToString("N")[..8] + ".db");
         Console.OutputEncoding = Encoding.UTF8;
+        if (Environment.GetEnvironmentVariable("RUN_COLLECT_COMBAT_FEEDBACK_ONLY") == "1")
+        {
+            await ScenarioCombatStrategyFeedback();
+            await ScenarioFeedbackBatch();
+            return 0;
+        }
+        if (Environment.GetEnvironmentVariable("RUN_COLLECT_CHARACTER_EVENTS_ONLY") == "1")
+        {
+            await T6Scenarios.ScenarioCharacterEvents();
+            return 0;
+        }
+        if (Environment.GetEnvironmentVariable("RUN_COLLECT_ROUTE_OUTCOMES_ONLY") == "1")
+        {
+            await T6Scenarios.ScenarioRouteOutcomes();
+            return 0;
+        }
+        if (Environment.GetEnvironmentVariable("RUN_COLLECT_INVESTIGATION_ONLY") == "1")
+        {
+            await T6Scenarios.ScenarioInvestigationPicks();
+            return 0;
+        }
+        string db = Path.Combine(Path.GetTempPath(), "runcollect-verify-" + Guid.NewGuid().ToString("N")[..8] + ".db");
         await RunRecordStore.UseIsolatedForTest(db, (tag, ex) =>
         {
             if (ex != null) Console.WriteLine("[store-diag] " + tag + ": " + ex.Message);
@@ -50,6 +71,137 @@ internal static class Program
         Console.WriteLine();
         Console.WriteLine(failures == 0 ? "ALL-PASS" : "FAILURES=" + failures);
         return failures == 0 ? 0 : 1;
+    }
+
+    private static async Task ScenarioCombatStrategyFeedback()
+    {
+        const string user = "combat-feedback-test";
+        var day = DateTime.Today;
+        string file = $"better-genshin-impact{day:yyyyMMdd}.log";
+        const string messages = """
+            [14:40:51.000] [ERR] Combat
+            战斗策略脚本中出现未知的方法: keyprss
+            [14:40:51.010] [ERR] Tracking
+            执行地图追踪时候发生错误: 战斗策略脚本中出现未知的方法: keyprss
+            [14:40:52.000] [ERR] Tracking
+            路线未正常完成、坐标获取异常或不处于主界面，不记录运行数据
+            """;
+        await RunRecordStore.UseIsolatedForTest(Path.Combine(Path.GetTempPath(), $"combat-feedback-{Guid.NewGuid():N}.db"),
+            (tag, error) => Console.WriteLine($"{tag} {error?.Message}"));
+        RunRecordCollector.ResetForTest();
+        var feedback = new System.Collections.Concurrent.ConcurrentQueue<ErrorRecord>();
+        var logMatches = new System.Collections.Concurrent.ConcurrentQueue<RunRecordStore.FeedbackLogMatch>();
+        if (BgiLogParser.ErrorKind("战斗策略脚本执行失败") == BgiLogParser.CombatStrategyErrorKind)
+            throw new InvalidOperationException("非未知方法的日志不应触发自动反馈");
+        RunRecordStore.LiveErrorRecorded += feedback.Enqueue;
+        RunRecordStore.LiveFeedbackLogMatched += logMatches.Enqueue;
+        try
+        {
+            RunRecordCollector.Feed(user, """
+                [14:40:47.000] [INF] ScriptService
+                配置组 "战斗策略验证" 加载完成，共1个脚本，开始执行
+                [14:40:48.000] [INF] ScriptService
+                → 开始执行地图追踪任务: "策略路线.json"
+
+                """ + messages + """
+
+                [14:40:53.000] [INF] ScriptService
+                配置组 "战斗策略验证" 执行结束
+                """, file);
+            var run = (await RunRecordStore.QueryRunDayAsync(user, day)).Single();
+            var errors = await RunRecordStore.QueryErrorsAsync(run.RunId);
+            if (errors.Count != 3 || errors.Count(e => e.Kind == BgiLogParser.CombatStrategyErrorKind) != 2
+                || feedback.Count != 1 || feedback.Single().Kind != BgiLogParser.CombatStrategyErrorKind)
+                throw new InvalidOperationException($"日志或反馈次数不符，日志 {errors.Count}，反馈 {feedback.Count}");
+            RunRecordCollector.Feed("standalone", messages + "\n[14:40:53.000] [INF] Tracking\n结束\n", file);
+            RunRecordCollector.Feed("tracking-only", """
+                [14:40:51.010] [ERR] Tracking
+                执行地图追踪时候发生错误: 战斗策略脚本中出现未知的方法: keyprss
+                [14:40:52.000] [INF] Tracking
+                结束
+                """, file);
+            using (RunRecordCollector.EnterBackfillMode())
+                RunRecordCollector.Feed("historical", messages + "\n[14:40:53.000] [INF] Tracking\n结束\n", file);
+            if (feedback.Count != 3) throw new InvalidOperationException("任务不限的实时反馈或历史回填判定不符");
+            const string feedbackLogs = """
+                [14:51:00.000] [WRN] TaskControl
+                此路线出现3次卡死，重试一次路线或放弃此路线！
+                [14:51:01.000] [INF] TaskControl
+                已脱离卡死
+                [14:51:02.000] [DBG] TaskControl
+                测试喵
+                [14:51:03.000] [INF] Pick
+                无有效结果，不交互
+                [14:51:04.000] [INF] TaskControl
+                识别到"黑铜号角"，不交互
+                [14:51:05.000] [INF] TaskControl
+                结束
+                """;
+            RunRecordCollector.Feed("feedback-live", feedbackLogs + "\n", file);
+            using (RunRecordCollector.EnterBackfillMode())
+                RunRecordCollector.Feed("feedback-historical", feedbackLogs + "\n", file);
+            if (logMatches.Count != 4 || logMatches.Count(x => x.Kind == BgiLogParser.RouteStuckFeedbackKind) != 2
+                || logMatches.Count(x => x.Kind == BgiLogParser.CatMentionFeedbackKind) != 1
+                || logMatches.Count(x => x.Kind == BgiLogParser.SkipInteractionFeedbackKind) != 1)
+                throw new InvalidOperationException("卡死、喵或历史日志的自动反馈触发次数不符");
+
+            const string teaBag = """
+                [15:00:00.000] [INF] Startup
+                更好的原神 "0.67.2+lcb.23.2-NexusBGI-fix6"
+                [15:00:01.000] [ERR] TaskControl
+                普通报错喵
+                [15:00:02.000] [INF] Startup
+                更好的原神 "0.67.2"
+                [15:00:03.000] [ERR] TaskControl
+                普通版本报错
+                [15:00:04.000] [INF] TaskControl
+                结束
+                """;
+            RunRecordCollector.Feed("teabag-live", teaBag + "\n", file);
+            using (RunRecordCollector.EnterBackfillMode())
+                RunRecordCollector.Feed("teabag-historical", teaBag + "\n", file);
+            if (feedback.Count != 4 || feedback.Count(x => x.AutomaticFeedbackKind == BgiLogParser.TeaBagErrorFeedbackKind) != 1
+                || logMatches.Count != 4)
+                throw new InvalidOperationException("茶包版自动反馈未正确区分版本或规则优先级");
+            Console.WriteLine("AUTOMATIC FEEDBACK RULES PASS");
+        }
+        finally
+        {
+            RunRecordStore.LiveErrorRecorded -= feedback.Enqueue;
+            RunRecordStore.LiveFeedbackLogMatched -= logMatches.Enqueue;
+        }
+    }
+
+    private static async Task ScenarioFeedbackBatch()
+    {
+        const string endpoint = "feedback-test";
+        const long start = 100_000L, hour = 3_600_000L;
+        string db = Path.Combine(Path.GetTempPath(), $"feedback-batch-{Guid.NewGuid():N}.db");
+        void Diagnostic(string tag, Exception? error) => Console.WriteLine($"{tag} {error?.Message}");
+        await RunRecordStore.UseIsolatedForTest(db, Diagnostic);
+        Guid first = Guid.NewGuid();
+        RunRecordStore.QueueFeedback(endpoint, first, "莫酱", BgiLogParser.SkipInteractionFeedbackKind, start);
+        RunRecordStore.QueueFeedback(endpoint, first, "莫酱", BgiLogParser.SkipInteractionFeedbackKind, start);
+        RunRecordStore.QueueFeedback(endpoint, Guid.NewGuid(), "莫酱", BgiLogParser.SkipInteractionFeedbackKind, start + 1);
+        RunRecordStore.QueueFeedback(endpoint, Guid.NewGuid(), "汐姐姐", BgiLogParser.RouteStuckFeedbackKind, start + 2);
+        if (await RunRecordStore.TakeFeedbackBatchAsync(endpoint, start + hour - 1) != null)
+            throw new InvalidOperationException("自动反馈未满一小时就出队");
+        var batch = await RunRecordStore.TakeFeedbackBatchAsync(endpoint, start + hour);
+        if (batch?.Sequence != 1 || batch.Counts.Length != 2 || batch.Counts.Sum(x => x.Count) != 3)
+            throw new InvalidOperationException("首次反馈批次计数不符");
+
+        RunRecordStore.QueueFeedback(endpoint, Guid.NewGuid(), "喵老湿", BgiLogParser.CatMentionFeedbackKind, start + hour + 1);
+        await RunRecordStore.UseIsolatedForTest(db, Diagnostic);
+        if (await RunRecordStore.TakeFeedbackBatchAsync(endpoint, start + 2 * hour - 1) != null)
+            throw new InvalidOperationException("重启后丢失发送节拍");
+        var retry = await RunRecordStore.TakeFeedbackBatchAsync(endpoint, start + 2 * hour);
+        if (retry?.Sequence != batch.Sequence || !retry.Counts.SequenceEqual(batch.Counts))
+            throw new InvalidOperationException("重试数据与原批次不一致");
+        RunRecordStore.CompleteFeedbackBatch(endpoint, retry.Sequence, retry.Sequence, accepted: true);
+        var next = await RunRecordStore.TakeFeedbackBatchAsync(endpoint, start + 3 * hour);
+        if (next?.Sequence != 2 || next.Counts.Single().Developer != "喵老湿")
+            throw new InvalidOperationException("确认前后批次未正确隔离");
+        Console.WriteLine("HOURLY FEEDBACK OUTBOX PASS");
     }
 
     private static async Task<int> ScenarioInterleavedAccountsAndDays()

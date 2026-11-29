@@ -177,20 +177,17 @@
   .ibtn:active{transform:scale(.97)}
   .ibtn.on{background:var(--accent);color:var(--bg0);border-color:var(--accent)}
 
-  /* 账号状态常驻，操作按钮按需展开。 */
+  /* 账号状态常驻，指针或触屏可从卡片展开功能入口。 */
   .ucard{background:linear-gradient(150deg,var(--card),var(--card2));
          border:1px solid var(--border);border-radius:14px;margin-bottom:10px;
          box-shadow:var(--shadow-sm);overflow:hidden}
-  .ucard-head{display:flex;align-items:center;gap:8px;padding:8px 12px}
-  .ucard-identity{display:flex;align-items:center;gap:8px;flex:1;min-width:0}
-  .ucard-identity .un{overflow-wrap:anywhere}
-  .ucard-identity .udot{margin-top:0}
-  .ucard-toggle{display:flex;align-items:center;gap:6px;flex:none;min-height:36px;padding:0 9px;
-                border:1px solid var(--border);border-radius:8px;background:transparent;
-                color:var(--txt2);font:inherit;font-size:12px;cursor:pointer}
-  .ucard-toggle:hover,.ucard-toggle[aria-expanded="true"]{background:var(--card-hover);border-color:var(--border-hi)}
-  .ucard-toggle .chev{font-size:10px;color:var(--txt3)}
-  .ucard-toggle[aria-expanded="true"] .chev{transform:rotate(90deg)}
+  .ucard-head{display:flex;align-items:center;gap:8px;width:100%;min-height:46px;padding:8px 12px;
+              border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+  .ucard-head:focus-visible{outline:2px solid var(--accent);outline-offset:-3px}
+  .ucard-head .un{overflow-wrap:anywhere}
+  .ucard-head .udot{margin-top:0}
+  .ucard-head .us{display:block}
+  .ucard.hovered{border-color:var(--border-hi)}
   .ucard-actions{display:flex;gap:6px;flex-wrap:wrap;padding:8px 12px 10px;border-top:1px solid var(--border)}
   .ucard-actions[hidden]{display:none}
   .uact-btn{padding:9px 14px;border-radius:9px;border:1px solid var(--accent-border);
@@ -249,15 +246,18 @@
     border-radius:6px;padding:4px 6px;color-scheme:light dark}
 
   .ucard-summary:not(:empty){padding:8px 12px 10px;border-top:1px solid var(--border)}
-  .ucard-detail{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 14px;margin:0}
-  .ucard-field{display:flex;align-items:baseline;gap:6px;min-width:0;font-size:12px;line-height:1.5}
+  .ucard-runtime{display:grid;gap:4px}
+  .ucard-detail{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:4px 14px;margin:0}
+  .ucard-field{display:grid;grid-template-columns:4em minmax(0,1fr);align-items:baseline;gap:6px;min-width:0;font-size:12px;line-height:1.5}
   .ucard-field.wide{grid-column:1/-1}
-  .ucard-field dt{color:var(--txt4);flex:none;min-width:4em}
+  .ucard-field-secondary{grid-column:2}
+  .ucard-field dt{color:var(--txt4)}
   .ucard-field dd{color:var(--txt2);margin:0;min-width:0;overflow-wrap:anywhere}
+  .ucard-pick-items{display:flex;flex-wrap:wrap;gap:2px 12px;list-style:none;margin:0;padding:0}
+  .ucard-pick-items li{min-width:0;max-width:100%}
   @media(max-width:360px){
     .ucard-detail{column-gap:8px}
     .ucard-field{gap:4px}
-    .ucard-field dt{min-width:0}
   }
 
   #viewer{display:none;margin-top:14px}
@@ -655,7 +655,21 @@ body.viewonly .right{gap:6px;flex-wrap:nowrap}
 .ra-filterbar{font-size:11px;color:var(--accent);margin:-4px 0 10px;padding-left:2px}
 .ra-metrics{flex-wrap:wrap}
 .ra-metrics .metric{min-width:112px}
-.ra-sec{margin-bottom:10px}
+.ra-sec{margin-bottom:10px;background:var(--card2);border:1px solid var(--border);
+  border-radius:12px;box-shadow:var(--shadow-sm)}
+.ra-sec-head{display:flex;align-items:center;gap:9px;min-height:46px;padding:9px 14px;
+  border-radius:11px;color:var(--txt);font-size:13.5px;font-weight:600;cursor:pointer;list-style:none}
+.ra-sec-head::-webkit-details-marker{display:none}
+.ra-sec-head::before{content:"";width:6px;height:6px;flex:none;
+  border-top:1.5px solid var(--txt3);border-right:1.5px solid var(--txt3);
+  transform:rotate(45deg);margin-inline-end:2px}
+.ra-sec-head:hover{background:var(--card-hover)}
+.ra-sec-head:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.ra-sec-head .badge{margin-inline-start:auto;white-space:nowrap}
+.ra-sec[open]>.ra-sec-head{border-radius:11px 11px 0 0}
+.ra-sec[open]>.ra-sec-head::before{transform:rotate(135deg)}
+.ra-sec-body{border-top:1px solid var(--border);padding:10px 14px 12px}
+.ra-sec:not([open])>.ra-sec-body{display:none}
 .ra-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
 .ra-table{min-width:640px}
 .ra-table th{white-space:nowrap}
@@ -691,13 +705,6 @@ body.viewonly .right{gap:6px;flex-wrap:nowrap}
 .ra-stack{margin:0;padding:10px 12px;background:var(--bg);color:var(--txt2);
   font-size:11px;line-height:1.55;overflow-x:auto;max-height:340px;
   overflow-y:auto;white-space:pre;font-family:Consolas,Menlo,monospace}
-.ra-pager{display:flex;gap:10px;align-items:center;justify-content:center;
-  padding:10px 0 2px;font-size:11.5px}
-.ra-pg{background:var(--card2);color:var(--txt2);border:1px solid var(--border);
-  border-radius:5px;padding:4px 11px;cursor:pointer;font-size:11.5px;font-family:inherit}
-.ra-pg:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
-.ra-pg:disabled{opacity:.35;cursor:not-allowed}
-.ra-pg-info{color:var(--txt4);font-size:11px}
 .ra-pickcounts{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:4px}
 .ra-pc{padding:5px 12px;border-radius:6px;font-size:11.5px;
   background:var(--card2);border:1px solid var(--border)}
@@ -708,6 +715,7 @@ body.viewonly .right{gap:6px;flex-wrap:nowrap}
 .ra-source{margin-top:10px;padding:8px 11px;font-size:11px;line-height:1.7;
   color:var(--txt3);background:var(--card2);border-left:2px solid var(--accent);
   border-radius:0 5px 5px 0}
+.ra-mora-kind{color:var(--txt4);font-size:11px;margin-inline-start:6px;white-space:nowrap}
 .ra-skel{display:flex;flex-direction:column;gap:8px;padding:12px 0}
 .ra-skel-row{height:34px;border-radius:6px;background:var(--card2);
   animation:raPulse 1.3s ease-in-out infinite}
@@ -740,6 +748,7 @@ body.viewonly .right{gap:6px;flex-wrap:nowrap}
 
 /* ══ t51 卡片式运行记录 + 路线聚合 ══ */
 .ra-runcards{display:flex;flex-direction:column;gap:9px;margin-top:4px}
+.ra-run-blocks{padding:9px 12px 12px;border-top:1px solid var(--border);margin-top:0}
 .ra-rcard{background:var(--card2);border:1px solid var(--border);border-radius:10px;
   overflow:hidden;transition:border-color .15s,box-shadow .15s}
 .ra-rcard:hover{border-color:var(--accent-border,#3a4459)}
@@ -752,6 +761,7 @@ body.viewonly .right{gap:6px;flex-wrap:nowrap}
 .ra-rcard-time{margin-left:auto;font-size:11px;color:var(--txt4);
   font-variant-numeric:tabular-nums;white-space:nowrap}
 .ra-rcard-tags{display:flex;flex-wrap:wrap;gap:6px;padding:0 13px 11px 31px}
+.ra-run-group>.ra-rcard-tags{cursor:pointer}
 .ra-rcard-bd{padding:0 13px 12px 13px}
 
 /* 彩色小标签（参考 autobgi 的 pill 风格） */
@@ -767,15 +777,24 @@ body.viewonly .right{gap:6px;flex-wrap:nowrap}
 .ra-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(258px,1fr));
   gap:8px;margin-top:4px}
 .ra-card{background:var(--card2);border:1px solid var(--border);border-radius:9px;
-  padding:9px 11px;transition:border-color .15s}
+  display:flex;flex-direction:column;cursor:pointer;transition:border-color .15s}
 .ra-card:hover{border-color:var(--accent-border,#3a4459)}
 .ra-card-open{border-color:var(--accent);grid-column:1/-1}
+.ra-card-toggle{display:block;padding:9px 11px 0;border-radius:8px}
+.ra-card-toggle:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 .ra-card-hd{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px}
 .ra-card-name{font-size:12px;font-weight:600;color:var(--txt);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
   flex:1 1 90px;min-width:0}
-.ra-card-tags{display:flex;flex-wrap:wrap;gap:5px}
-.ra-card-bd{margin-top:8px;padding-top:8px;border-top:1px solid var(--border);
+.ra-card-tags{display:flex;flex-wrap:wrap;gap:5px;padding:0 11px 9px}
+.ra-reason{font-size:11.5px;line-height:1.45;overflow-wrap:anywhere;color:var(--txt2)}
+.ra-reason-label{color:var(--rose);margin-inline-end:6px}
+.ra-card-reason{margin:0 11px 9px}
+.ra-exec .ra-reason{flex-basis:100%}
+.ra-character-events{flex-basis:100%;display:grid;gap:5px;margin:0;padding:5px 0 0;list-style:none;color:var(--txt2)}
+.ra-character-events>li{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ra-character-events time{color:var(--txt4)}
+.ra-card-bd{margin:0 11px 9px;padding-top:8px;border-top:1px solid var(--border);
   display:flex;flex-direction:column;gap:4px}
 .ra-exec{display:flex;align-items:center;gap:8px;flex-wrap:wrap;
   font-size:11px;padding:4px 7px;border-radius:5px;background:var(--card)}
@@ -802,15 +821,17 @@ main:has(#ledgerPage[style*="block"]){max-width:1160px}
 #ledgerPage .ra-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));margin-bottom:16px}
 #ledgerPage .ra-metrics .metric{min-width:0}
 #ledgerPage .ra-rcard{border-radius:12px;background:linear-gradient(115deg,var(--card),var(--card2))}
-#ledgerPage .ra-rcard-hd,#ledgerPage .ra-card-hd{color:inherit;font:inherit;background:transparent;width:100%;border:0;text-align:left;cursor:pointer}
+#ledgerPage .ra-rcard-hd,#ledgerPage .ra-card-toggle{color:inherit;font:inherit;background:transparent;width:100%;border:0;text-align:left;cursor:pointer}
 #ledgerPage .ra-rcard-tags{align-items:center}
 .ra-action{padding:5px 10px;border:1px solid var(--accent-border);border-radius:7px;color:var(--accent);background:var(--accent-bg);cursor:pointer;font:inherit;font-size:12px}
 .ra-action:first-of-type{margin-left:auto}
 .ra-tag-mora{color:var(--txt);background:color-mix(in srgb,#d2a63f 16%,var(--card));font-weight:650}
-#raLogDialog{width:min(850px,94vw);max-height:85vh;padding:18px;color:var(--txt);background:var(--card);border:1px solid var(--border-hi);border-radius:14px;box-shadow:var(--shadow)}
-#raLogDialog::backdrop{background:#040711a8}
+#raLogDialog,#raErrorDialog{width:min(850px,94vw);max-height:85vh;padding:18px;color:var(--txt);background:var(--card);border:1px solid var(--border-hi);border-radius:14px;box-shadow:var(--shadow)}
+#raLogDialog::backdrop,#raErrorDialog::backdrop{background:#040711a8}
+.ra-error-action{color:var(--rose);border-color:var(--rose);font-family:inherit;cursor:pointer}
+.ra-error-action:hover{background:var(--card2)}
 .ra-log-head{display:flex;align-items:center;gap:12px}.ra-log-head h2{margin:0;font-size:17px}
-#raLogMeta,#raLogState{color:var(--txt3);font-size:12px;margin:10px 0;overflow-wrap:anywhere}
+#raLogMeta,#raLogState,#raErrorMeta{color:var(--txt3);font-size:12px;margin:10px 0;overflow-wrap:anywhere}
 #raLogLines{max-height:50vh;overflow:auto;border-radius:8px;background:var(--card2)}
 .ra-log-row{display:grid;grid-template-columns:5em minmax(0,1fr);gap:8px;padding:6px;border-bottom:1px solid var(--border);font:12px/1.6 Consolas,monospace}
 .ra-log-row span{color:var(--txt4);text-align:right}.ra-log-row pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;font:inherit}
@@ -1053,6 +1074,10 @@ main:has(#ledgerPage[style*="block"]){max-width:1160px}
       <div id="raLogMeta"></div><label class="ra-f">日志日期<input id="raLogDate" type="date"></label><div id="raLogLines"></div>
       <div id="raLogState" role="status"></div><button id="raLogMore" class="ra-action" type="button" hidden>加载更多</button>
     </dialog>
+    <dialog id="raErrorDialog" aria-labelledby="raErrorTitle">
+      <div class="ra-log-head"><h2 id="raErrorTitle">报错汇总</h2><button id="raErrorClose" class="ra-action" type="button">关闭</button></div>
+      <div id="raErrorMeta" role="status"></div><div id="raErrorLines"></div>
+    </dialog>
   </div>
 
   <!-- ══ 摩拉收益页（#/earnings/:id，2026-11-23 网页改版）══ -->
@@ -1175,7 +1200,7 @@ async function loadUsers() {
   const request = new AbortController();
   overviewRequest = request;
   try {
-    const r = await fetch('/api/sessions', { cache: 'no-store', signal: request.signal });
+    const r = await fetch('/api/sessions?picks=1', { cache: 'no-store', signal: request.signal });
     if (!r.ok) throw new Error('获取会话状态失败');
     const d = await r.json();
     if (overviewRequest !== request || document.hidden) return;
@@ -1230,36 +1255,46 @@ function updateUserCard(card, u) {
   // 运行详情来自该账号的日志解析状态。
   let detail = '';
   if (u.bgiRunning) {
+    const currentPicks = u.currentPicks || [];
+    const field = (label, value, layout = '') => '<div class="ucard-field' + (layout ? ' ' + layout : '') + '"><dt>'
+      + esc(label) + '</dt><dd>' + esc(String(value)) + '</dd></div>';
+    const pair = (leftLabel, left, rightLabel, right) => left || right ? '<dl class="ucard-detail">'
+      + (left ? field(leftLabel, left) : '') + (right ? field(rightLabel, right, 'ucard-field-secondary') : '') + '</dl>' : '';
+    const route = (u.routeProgress ? '「' + u.routeProgress + '」' : '') + (u.routeFile || '');
+    const round = [u.round, u.role].filter(Boolean).join(' · ');
+    const main = pair('配置组', u.configGroup, '任务', u.taskName)
+      + pair('路线进度', route, '路线预计', u.eta || (route ? '—' : ''))
+      + pair('轮次', round, '本轮预计', u.roundRemain);
     const parts = [];
-    if (u.configGroup) parts.push(['配置组', u.configGroup]);
-    if (u.taskName) parts.push(['任务', u.taskName]);
-    if (u.routeFile) parts.push(['路线', u.routeFile, true]);
-    if (u.round || u.role) parts.push(['轮次',
-      [u.round, u.role].filter(Boolean).join(' · ')]);
-    if (u.eta) parts.push(['预计', u.eta]);
     const addActivity = (label, value, at, outcome, wide = false) => {
       if (value) parts.push([label, [value, outcome, at].filter(Boolean).join(' · '), wide]);
     };
-    addActivity('当前动作', u.action, u.actionAt, '', true);
-    if (u.activeCharacter) parts.push(['出战角色', u.activeCharacter]);
-    addActivity('最近技能', u.recentSkill, u.recentSkillAt, u.recentSkillOutcome);
+    const action = u.action || '';
+    const actor = u.activeCharacter || '';
+    const actorAndAction = actor && action === '切换角色 ' + actor ? actor + ' · 切换角色' : action || actor;
+    const isCurrentAction = (value, at) => action && at && at === u.actionAt
+      && (value || '').replaceAll(' · ', ' ') === action.replaceAll(' · ', ' ');
+    const skillIsCurrent = isCurrentAction(u.recentSkill, u.recentSkillAt);
+    const outcome = action && (u.actionOutcome || (skillIsCurrent ? u.recentSkillOutcome : ''));
+    addActivity('场上角色', actorAndAction, action && u.actionAt, outcome, true);
+    if (!skillIsCurrent)
+      addActivity('最近技能', u.recentSkill, u.recentSkillAt, u.recentSkillOutcome);
     addActivity('最近料理', u.recentFood, u.recentFoodAt, u.recentFoodOutcome);
-    if (u.pickTotal > 0) parts.push(['拾取', u.pickTotal + ' 个']);
     if (u.errorCount > 0) parts.push(['报错', u.errorCount + ' 次']);
 
-    if (parts.length === 0) parts.push(['状态', '等待日志中的状态信息…', true]);
-    detail = '<dl class="ucard-detail">'
-      + parts.map(([label, value, wide]) => '<div class="ucard-field' + (wide ? ' wide' : '') + '"><dt>'
-          + esc(label) + '</dt><dd>' + esc(String(value)) + '</dd></div>').join('')
-      + '</dl>';
+    if (!main && !parts.length && !currentPicks.length) parts.push(['状态', '等待日志中的状态信息…', true]);
+    const picks = currentPicks.length ? '<div class="ucard-field wide"><dt>当前拾取</dt><dd><ul class="ucard-pick-items">'
+      + currentPicks.map(item => '<li>' + esc(item.name) + ' ×' + esc(String(item.count)) + '</li>').join('')
+      + '</ul></dd></div>' : '';
+    const extra = parts.map(([label, value, wide]) => field(label, value, wide ? 'wide' : '')).join('') + picks;
+    detail = '<div class="ucard-runtime">' + main + (extra ? '<dl class="ucard-detail">' + extra + '</dl>' : '') + '</div>';
   }
 
-  const head = '<span class="udot' + (u.online ? ' on' : '') + '"></span>'
-    + '<div class="uinfo"><div class="un">' + esc(u.label) + tags.join('') + '</div>'
-    + '<div class="us">' + sub + '</div></div>';
+  const head = '<span class="udot' + (u.online ? ' on' : '') + '" aria-hidden="true"></span>'
+    + '<span class="uinfo"><span class="un">' + esc(u.label) + tags.join('') + '</span>'
+    + '<span class="us">' + sub + '</span></span>';
   if (card.__lastHead !== head) {
-    card.querySelector('.ucard-identity').innerHTML = head;
-    card.querySelector('.ucard-toggle').setAttribute('aria-label', u.label + '的操作');
+    card.querySelector('.ucard-head').innerHTML = head;
     card.__lastHead = head;
   }
   if (card.__lastDetail !== detail) {
@@ -1268,9 +1303,9 @@ function updateUserCard(card, u) {
   }
 }
 
-function setUserActionsOpen(card, open) {
-  card.classList.toggle('open', open);
-  card.querySelector('.ucard-toggle').setAttribute('aria-expanded', String(open));
+function syncUserActions(card) {
+  const open = card.classList.contains('open') || card.classList.contains('hovered');
+  card.querySelector('.ucard-head').setAttribute('aria-expanded', String(open));
   card.querySelector('.ucard-actions').hidden = !open;
 }
 
@@ -1297,9 +1332,8 @@ function renderUsers() {
     card.dataset.accountId = u.id;
     const actionsId = 'user-actions-' + index;
     card.innerHTML =
-      '<div class="ucard-head"><div class="ucard-identity"></div>'
-      + '<button type="button" class="ucard-toggle" aria-controls="' + actionsId
-      + '" aria-expanded="false">操作 <span class="chev" aria-hidden="true">▸</span></button></div>'
+      '<button type="button" class="ucard-head" aria-controls="' + actionsId
+      + '" aria-expanded="false"></button>'
       + '<div class="ucard-summary"></div>'
       + '<div class="ucard-actions" id="' + actionsId + '" hidden>'
       + '<button class="uact-btn" data-act="remote">查看画面</button>'
@@ -1310,11 +1344,38 @@ function renderUsers() {
       + '</div>';
 
     updateUserCard(card, u);
-    if (u.id === openAccount) setUserActionsOpen(card, true);
-    card.querySelector('.ucard-toggle').onclick = () => {
+    const header = card.querySelector('.ucard-head');
+    if (u.id === openAccount) {
+      card.classList.add('open');
+      syncUserActions(card);
+    }
+    card.onpointerenter = e => {
+      if (e.pointerType !== 'mouse') return;
+      card.classList.add('hovered');
+      syncUserActions(card);
+    };
+    card.onpointerleave = e => {
+      if (e.pointerType !== 'mouse') return;
+      card.classList.remove('hovered');
+      syncUserActions(card);
+    };
+    header.onclick = e => {
+      if (e.detail > 0 && (e.pointerType === 'mouse' || (!e.pointerType && card.classList.contains('hovered')))) return;
       const opened = box.querySelector('.ucard.open');
-      if (opened) setUserActionsOpen(opened, false);
-      if (opened !== card) setUserActionsOpen(card, true);
+      if (opened) {
+        opened.classList.remove('open');
+        syncUserActions(opened);
+      }
+      if (opened !== card) {
+        card.classList.add('open');
+        syncUserActions(card);
+      }
+    };
+    card.onkeydown = e => {
+      if (e.key !== 'Escape' || header.getAttribute('aria-expanded') !== 'true') return;
+      card.classList.remove('open', 'hovered');
+      syncUserActions(card);
+      header.focus();
     };
 
     // 功能按钮：hash 路由同页跳转（不再 window.open 新标签）
@@ -5426,6 +5487,8 @@ const RA = {
   generation: 0,
   runs: [],
   moraRows: null,
+  unassignedMora: [],
+  diaryMora: {},
   roles: [],
   roleUids: [],
   picks: [],
@@ -5436,12 +5499,10 @@ const RA = {
   // ★ t51 问题1：用户要求「排序应该是从早到晚」→ 默认 ASC
   f: { group: '', state: '', kw: '', minDurMin: '', sort: 'start-asc' },
   // 分页（三个表各一份）
-  page: { runs: 1, groups: 1, picks: 1 },
-  pageSize: 50,
   // 展开的运行（runId → detail JSON 或 'loading'）
   details: {},
   // 按需展开的分区
-  open: { runs: true, groups: true, picks: false, problems: false, miyoushe: false },
+  open: {},
   // t50：当前查看的米游社角色 GameUid（空 = 用默认角色或第一个）
   miyousheRole: '',
 };
@@ -5472,7 +5533,7 @@ function raTime(iso, withDay) {
 }
 
 // ── 状态 → 徽标（颜色 + 中文）───────────────────────────────────────
-function raState(st) {
+function raState(st, count) {
   const s = String(st == null ? '' : st);
   const map = {
     'Finished': ['成功', 'badge-ok'],
@@ -5482,7 +5543,7 @@ function raState(st) {
     'Running': ['进行中', 'badge-run'],
   };
   const it = map[s] || [s || '未知', ''];
-  return '<span class="ra-badge ' + it[1] + '">' + esc(it[0]) + '</span>';
+  return '<span class="ra-badge ' + it[1] + '">' + esc(it[0]) + (count == null ? '' : ' ' + raNum(count)) + '</span>';
 }
 
 // ── 数字格式化（大数字加千分位，便于读）─────────────────────────────
@@ -5501,15 +5562,22 @@ function raMoraAmount(rows) {
   const sum = known.reduce((n,row) => n + Number(row.TotalMorale),0);
   return raNum(sum) + (rows.some(x => x.MissingAmountCount > 0) ? '（部分）' : '');
 }
-function raExecutionMora(runId, routeId, duration) {
-  const rows = raMoraRows().filter(row => row.RunId === runId && (routeId == null || row.RouteId === routeId));
+function raMoraTag(rows, duration) {
   const amount = raMoraAmount(rows);
   let text = '摩拉 ' + amount;
   if (duration > 0 && amount !== '—' && !rows.some(x => x.MissingAmountCount > 0)) {
     const total = rows.reduce((sum,row) => sum + Number(row.TotalMorale),0);
-    text += ' · ' + raNum(Math.round(total * 60 / duration)) + '/分';
+    text += ' · 分均效率 ' + raNum(Math.round(total * 60 / duration));
   }
   return '<span class="ra-tag ra-tag-mora">' + text + '</span>';
+}
+function raErrorTag(count, label = '报错', routeIds = null) {
+  if (count == null) return '';
+  const text = label + ' ' + raNum(count) + ' 次';
+  if (count <= 0) return '<span class="ra-tag ra-tag-dim">' + text + '</span>';
+  return '<button type="button" class="ra-tag ra-error-action" data-ra-errors'
+    + (routeIds == null ? '' : ' data-error-routes="' + esc(JSON.stringify(routeIds)) + '"')
+    + ' aria-haspopup="dialog">' + text + '</button>';
 }
 function raToday() {
   const d = new Date();
@@ -5520,25 +5588,28 @@ function raPeriodQuery() { return RA.date ? 'date=' + encodeURIComponent(RA.date
 async function raLoad(u) {
   const generation = ++RA.generation;
   if ($('raLogDialog').open) $('raLogDialog').close();
-  RA.open = {runs:true, groups:true, picks:false, problems:false, miyoushe:false};
+  if ($('raErrorDialog').open) $('raErrorDialog').close();
+  RA.open = {};
   RA.user = u;
   RA.loading = true; RA.err = '';
-  RA.details = {}; RA.page = { runs: 1, groups: 1, picks: 1 };
+  RA.details = {};
   const body = $('ledgerBody');
   if (body) body.innerHTML = raLoadingHtml();
 
   const q = 'user=' + encodeURIComponent(u.user) + '&' + raPeriodQuery();
   const [runsR, picksR, moraR, rolesR] = await Promise.allSettled([
-    fetch('/api/bgi/runs?' + q).then(r => r.json()),
+    fetch('/api/bgi/runs?' + q + '&native=1').then(r => r.json()),
     fetch('/api/bgi/picks?' + q + '&limit=500').then(r => r.json()),
-    fetch('/api/miyoushe/mora/summary?' + q).then(r => r.json()),
+    fetch('/api/miyoushe/mora/summary?' + q + '&calendar=1').then(r => r.json()),
     fetch('/api/miyoushe/roles?user=' + encodeURIComponent(u.user)).then(r => r.json()),
   ]);
 
   if (generation !== RA.generation) return;
   RA.moraRows = moraR.value?.ok ? moraR.value.items : null;
+  RA.unassignedMora = moraR.value?.ok ? (moraR.value.unassigned || []) : [];
+  RA.diaryMora = moraR.value?.diaryMora || {};
   RA.roles = rolesR.value?.roles || [];
-  const uids = [...new Set([...(RA.moraRows || []).map(x => x.GameUid), ...RA.roles.map(x => x.gameUid)].filter(Boolean))];
+  const uids = [...new Set([...(RA.moraRows || []).map(x => x.GameUid), ...Object.keys(RA.diaryMora), ...RA.roles.map(x => x.gameUid)].filter(Boolean))];
   RA.roleUids = uids;
   if (!uids.includes(RA.miyousheRole)) RA.miyousheRole = RA.roles.find(x => x.isDefault)?.gameUid || uids[0] || '';
   RA.runs = (runsR.status === 'fulfilled' && runsR.value && runsR.value.ok) ? (runsR.value.items || []) : [];
@@ -5687,6 +5758,7 @@ function raMetricsHtml() {
   const ok = runs.filter(r => r.state === 'Finished').length;
   const durSum = runs.reduce((a, r) => a + (Number(r.durSec) || 0), 0);
   const moraSum = raMoraAmount(raMoraRows().filter(x => !RA.f.group || x.GroupName === RA.f.group));
+  const diaryMora = RA.date && !RA.f.group ? RA.diaryMora[RA.miyousheRole] : null;
   const picksSum = runs.reduce((a, r) => a + (Number(r.picks) || 0), 0);
   const rate = total > 0 ? Math.round((ok / total) * 100) : 0;
   return '<div class="metrics ra-metrics">'
@@ -5695,7 +5767,10 @@ function raMetricsHtml() {
     + '<div class="metric"><div class="v num ' + (failed > 0 ? 'badge-fail' : '') + '">' + failed + '</div><div class="k">失败次数</div></div>'
     + '<div class="metric"><div class="v">' + raDur(durSum) + '</div><div class="k">总时长</div></div>'
     + '<div class="metric"><div class="v num">' + raNum(picksSum) + '</div><div class="k">总拾取</div></div>'
-    + '<div class="metric"><div class="v num">' + moraSum + '</div><div class="k">米游社账目摩拉</div></div>'
+    + (diaryMora != null
+      ? '<div class="metric"><div class="v num">' + raNum(diaryMora) + '</div><div class="k">札记当日摩拉</div>'
+        + '<div class="k">本地流水 ' + moraSum + '</div></div>'
+      : '<div class="metric"><div class="v num">' + moraSum + '</div><div class="k">本地摩拉流水</div></div>')
     + '</div>';
 }
 
@@ -5731,35 +5806,13 @@ function raFilteredRuns() {
   return list;
 }
 
-// ── 通用分页条 ───────────────────────────────────────────────────────
-function raPagerHtml(kind, total) {
-  const pages = Math.max(1, Math.ceil(total / RA.pageSize));
-  const cur = Math.min(RA.page[kind] || 1, pages);
-  RA.page[kind] = cur;
-  if (pages <= 1) return '<div class="ra-pager"><span class="ra-pg-info">共 ' + total + ' 条</span></div>';
-  return '<div class="ra-pager" data-pager="' + kind + '">'
-    + '<button class="ra-pg" data-pg="' + kind + '" data-to="' + (cur - 1) + '"' + (cur <= 1 ? ' disabled' : '') + '>‹ 上一页</button>'
-    + '<span class="ra-pg-info">第 ' + cur + ' / ' + pages + ' 页 · 共 ' + total + ' 条</span>'
-    + '<button class="ra-pg" data-pg="' + kind + '" data-to="' + (cur + 1) + '"' + (cur >= pages ? ' disabled' : '') + '>下一页 ›</button>'
-    + '</div>';
-}
-
-function raSlice(kind, list) {
-  const pages = Math.max(1, Math.ceil(list.length / RA.pageSize));
-  let cur = RA.page[kind] || 1;
-  if (cur > pages) cur = pages;
-  RA.page[kind] = cur;
-  const from = (cur - 1) * RA.pageSize;
-  return list.slice(from, from + RA.pageSize);
-}
-
 // ── 分区外壳（可折叠，按需加载）──────────────────────────────────────
 function raSection(id, title, badge, inner, opened) {
   const on = opened ? ' open' : '';
-  return '<details class="card ra-sec" id="ra-sec-' + id + '"' + on + '>'
-    + '<summary>' + esc(title)
+  return '<details class="card ra-sec" name="ra-sections" id="ra-sec-' + id + '"' + on + '>'
+    + '<summary class="ra-sec-head"><span>' + esc(title) + '</span>'
     + (badge != null ? ' <span class="badge tag">' + esc(String(badge)) + '</span>' : '')
-    + '</summary><div class="body">' + inner + '</div></details>';
+    + '</summary><div class="ra-sec-body">' + inner + '</div></details>';
 }
 
 // ── ① 运行记录（核心）───────────────────────────────────────────────
@@ -5774,41 +5827,99 @@ function raRunsSectionHtml() {
       + '当前筛选条件没有匹配记录。'
       + '<div style="margin-top:8px;font-size:11.5px;color:var(--txt4)">'
       + '共 ' + rawTotal + ' 条运行记录被筛选条件排除 · <a href="javascript:raResetFilter()" style="color:var(--accent)">重置筛选</a></div>'
-      + '</div>', true);
+      + '</div>', RA.open.runs);
   }
 
-  const page = raSlice('runs', list);
-  // ★ t51 问题4：改为**卡片式**（参考 autobgi 的圆角卡片 + 彩色标签），保留展开明细
+  // 在完整时间线上确定连续批次，筛选和排序只改变展示。
+  const batchByRun = new Map();
+  let previous = null;
+  let key;
+  for (const run of [...RA.runs].sort((a, b) => a.startAtMs - b.startAtMs)) {
+    if (!run.group || previous?.group !== run.group) key = 'rg:' + run.runId;
+    batchByRun.set(run.runId, key);
+    previous = run;
+  }
+  const moraByRun = new Map();
+  for (const row of raMoraRows()) {
+    if (!row.RunId) continue;
+    if (!moraByRun.has(row.RunId)) moraByRun.set(row.RunId, []);
+    moraByRun.get(row.RunId).push(row);
+  }
+  const groups = new Map();
+  for (const run of list) {
+    const batch = batchByRun.get(run.runId);
+    if (!groups.has(batch)) groups.set(batch, []);
+    groups.get(batch).push(run);
+  }
   let h = '<div class="ra-runcards">';
-
-  for (const r of page) {
-    const open = !!RA.open['run:' + r.runId];
-    h += '<div class="ra-rcard' + (open ? ' ra-rcard-open' : '') + '" data-run="' + esc(r.runId) + '">';
-    // 头部：配置组名 + 状态标签 + 展开箭头
-    h += '<button type="button" class="ra-rcard-hd" aria-expanded="' + open + '">'
+  for (const [key, runs] of groups) {
+    const name = runs[0].group;
+    const open = !!RA.open[key];
+    if (runs.length === 1) {
+      const run = runs[0];
+      h += raRunCardHtml(run, open && !!RA.open['run:' + run.runId], moraByRun.get(run.runId), key);
+      continue;
+    }
+    const first = runs.reduce((a, b) => a.startAtMs <= b.startAtMs ? a : b);
+    const last = runs.reduce((a, b) => (a.endAtMs || 0) >= (b.endAtMs || 0) ? a : b);
+    const running = runs.some(run => run.state === 'Running');
+    h += '<div class="ra-rcard ra-run-group' + (open ? ' ra-rcard-open' : '') + '">'
+      + '<button type="button" class="ra-rcard-hd" data-run-group="' + esc(key) + '" aria-expanded="' + open + '">'
       + '<span class="ra-rcard-exp">' + (open ? '▾' : '▸') + '</span>'
-      + '<span class="ra-rcard-grp">' + esc(r.group || '(未识别组名)') + '</span>'
-      + raState(r.state)
-      + (r.crossDay ? '<span class="ra-badge badge-warn" title="跨 0 点，分属两个日志文件">跨天</span>' : '')
-      + '<span class="ra-rcard-time ra-mono">' + raTime(r.startAt, true)
-      + (r.endAt ? ' → ' + raTime(r.endAt, true) : ' → <span style="opacity:.55">进行中</span>')
-      + '</span></button>';
-    // 彩色标签行：时长 / 拾取 / 脚本 / 摩拉每分
-    const tags = [raExecutionMora(r.runId, null, r.durSec)];
-    tags.push('<span class="ra-tag ra-tag-dur">' + raDur(r.durSec) + '</span>');
-    if ((r.picks || 0) > 0) tags.push('<span class="ra-tag ra-tag-pick">拾取 ' + raNum(r.picks) + '</span>');
-    if ((r.scriptCount || 0) > 0) tags.push('<span class="ra-tag">' + r.scriptCount + ' 脚本</span>');
-    if ((r.exp || 0) > 0) tags.push('<span class="ra-tag">' + raNum(r.exp) + ' 经验</span>');
-    h += '<div class="ra-rcard-tags">' + tags.join('') + '<button type="button" class="ra-action" data-raw>分组日志原文</button></div>';
-    // 展开体
+      + '<span class="ra-rcard-grp">' + esc(name || '(未识别组名)') + '</span>'
+      + '<span class="ra-badge badge-run">运行 ' + raNum(runs.length) + ' 次</span>'
+      + '<span class="ra-rcard-time ra-mono">运行时间范围 ' + raTime(first.startAt, true)
+      + ' → ' + (running ? '进行中' : raTime(last.endAt, true)) + '</span></button>';
+    const total = { durSec: 0, picks: 0, scriptCount: 0, artifactExp: 0, errorCount: 0 };
+    const states = new Map();
+    for (const run of runs) {
+      total.durSec += Number(run.durSec) || 0;
+      total.picks += Number(run.picks) || 0;
+      total.scriptCount += Number(run.scriptCount) || 0;
+      total.artifactExp += Number(run.artifactExp ?? run.exp) || 0;
+      total.errorCount += Number(run.errorCount ?? RA.details[run.runId]?.errors?.length) || 0;
+      states.set(run.state, (states.get(run.state) || 0) + 1);
+    }
+    const mora = runs.flatMap(run => moraByRun.get(run.runId) || []);
+    h += '<div class="ra-rcard-tags">' + raRunTags(total, mora)
+      + '<span class="ra-tag' + (total.errorCount ? ' badge-fail' : ' ra-tag-dim') + '">报错汇总 ' + raNum(total.errorCount) + ' 次</span>'
+      + [...states].map(([state, count]) => raState(state, count)).join('') + '</div>';
     if (open) {
-      h += '<div class="ra-rcard-bd">' + raDetailHtml(r) + '</div>';
+      h += '<div class="ra-runcards ra-run-blocks">'
+        + runs.map(run => raRunCardHtml(run, !!RA.open['run:' + run.runId], moraByRun.get(run.runId))).join('') + '</div>';
     }
     h += '</div>';
   }
   h += '</div>';
-  h += raPagerHtml('runs', list.length);
-  return raSection('runs', '运行记录', page.length + ' / ' + list.length, h, RA.open.runs);
+  return raSection('runs', '运行记录', groups.size + ' 组 · ' + list.length + ' 次', h, RA.open.runs);
+}
+
+function raRunTags(r, mora) {
+  const tags = [raMoraTag(mora, r.native ? 0 : r.durSec)];
+  tags.push('<span class="ra-tag ra-tag-dur">' + raDur(r.durSec) + '</span>');
+  if ((r.picks || 0) > 0) tags.push('<span class="ra-tag ra-tag-pick">拾取 ' + raNum(r.picks) + '</span>');
+  if ((r.scriptCount || 0) > 0) tags.push('<span class="ra-tag">' + raNum(r.scriptCount) + ' 脚本</span>');
+  const artifactExp = r.artifactExp ?? r.exp;
+  if (artifactExp > 0) tags.push('<span class="ra-tag">' + raNum(artifactExp) + ' 圣遗物经验</span>');
+  return tags.join('');
+}
+
+function raRunCardHtml(r, open, mora = [], groupKey = '') {
+  let h = '<div class="ra-rcard' + (open ? ' ra-rcard-open' : '') + '" data-run="' + esc(r.runId) + '">';
+  h += '<button type="button" class="ra-rcard-hd" aria-expanded="' + open + '"'
+    + (groupKey ? ' data-run-group="' + esc(groupKey) + '"' : '') + '>'
+    + '<span class="ra-rcard-exp">' + (open ? '▾' : '▸') + '</span>'
+    + (groupKey ? '<span class="ra-rcard-grp">' + esc(r.group || '(未识别组名)') + '</span>' : '')
+    + raState(r.state)
+    + (r.crossDay ? '<span class="ra-badge badge-warn" title="跨 0 点，分属两个日志文件">跨天</span>' : '')
+    + '<span class="ra-rcard-time ra-mono">' + raTime(r.startAt, true)
+    + (r.endAt ? ' → ' + raTime(r.endAt, true) : ' → <span style="opacity:.55">进行中</span>')
+    + '</span></button>';
+  h += '<div class="ra-rcard-tags">' + raRunTags(r, mora)
+    + raErrorTag(r.errorCount ?? RA.details[r.runId]?.errors?.length, '报错汇总')
+    + (r.native ? '' : '<button type="button" class="ra-action" data-raw>分组日志原文</button>') + '</div>';
+  if (open) h += '<div class="ra-rcard-bd">' + raDetailHtml(r) + '</div>';
+  return h + '</div>';
 }
 
 
@@ -5820,13 +5931,31 @@ function raUniqueNames(routes) {
 }
 
 // 把一个 run 里的路线/脚本按名字聚合成卡片；每张卡可展开看每次执行明细
-function raRouteCardsHtml(routes, runId) {
+function raRouteCardsHtml(routes, runId, errors, characterEvents) {
   // 分组：名字 → 该名字的全部执行记录
   const map = new Map();
   for (const rt of routes) {
     const k = rt.name || '(未命名)';
     if (!map.has(k)) map.set(k, []);
     map.get(k).push(rt);
+  }
+  const moraByRoute = new Map();
+  for (const row of raMoraRows()) {
+    if (row.RunId !== runId || !row.RouteId) continue;
+    if (!moraByRoute.has(row.RouteId)) moraByRoute.set(row.RouteId, []);
+    moraByRoute.get(row.RouteId).push(row);
+  }
+  const errorsByRoute = new Map();
+  for (const row of errors) {
+    if (!row.routeId) continue;
+    if (!errorsByRoute.has(row.routeId)) errorsByRoute.set(row.routeId, []);
+    errorsByRoute.get(row.routeId).push(row);
+  }
+  const characterEventsByRoute = new Map();
+  for (const event of characterEvents) {
+    if (!event.routeId) continue;
+    if (!characterEventsByRoute.has(event.routeId)) characterEventsByRoute.set(event.routeId, []);
+    characterEventsByRoute.get(event.routeId).push(event);
   }
   // 组内按开始时间升序
   for (const arr of map.values()) arr.sort((a, b) => (a.startAtMs || 0) - (b.startAtMs || 0));
@@ -5839,50 +5968,75 @@ function raRouteCardsHtml(routes, runId) {
   let h = '<div class="ra-cards">';
   for (const [name, arr] of groups) {
     const times = arr.length;
-    const isScript = arr[0].kind === 'script';
     const kindLabel = arr[0].kind === 'script' ? '脚本'
       : arr[0].kind === 'cd_line' ? 'CD线路' : '路线';
     const kindCls = arr[0].kind === 'script' ? 'badge-js'
       : arr[0].kind === 'cd_line' ? 'badge-warn' : 'badge-path';
     const totalDur = arr.reduce((s, x) => s + (Number(x.durSec) || 0), 0);
     const totalPick = arr.reduce((s, x) => s + (Number(x.pickCount) || 0), 0);
+    const routeIds = new Set(arr.map(x => x.routeId).filter(Boolean));
+    const groupMora = [...routeIds].flatMap(id => moraByRoute.get(id) || []);
+    const groupErrors = [...routeIds].flatMap(id => errorsByRoute.get(id) || []);
+    const events = [...routeIds].flatMap(id => characterEventsByRoute.get(id) || []);
+    const deaths = events.filter(event => event.kind === 'death').length;
+    const revivals = events.filter(event => event.kind === 'revival').length;
     // 状态汇总：只要有一次失败就标红
-    const failCount = arr.filter(x => x.state === 'Failed').length;
-    const anyFail = failCount > 0;
+    const failures = arr.filter(x => x.state === 'Failed');
+    const failCount = failures.length;
+    const interrupted = arr.filter(x => x.state === 'Interrupted');
 
     const key = 'rt:' + runId + ':' + name;
     const opened = !!RA.open[key];
 
     h += '<div class="ra-card' + (opened ? ' ra-card-open' : '') + '">';
     // 卡片头：类型标签 + 名字 + 次数
-    h += '<button type="button" class="ra-card-hd" aria-expanded="' + opened + '" data-rt="' + esc(key) + '">'
-      + '<span class="ra-badge ' + kindCls + '">' + kindLabel + '</span>'
+    h += '<button type="button" class="ra-card-toggle" aria-expanded="' + opened + '" data-rt="' + esc(key) + '">'
+      + '<span class="ra-card-hd"><span class="ra-badge ' + kindCls + '">' + kindLabel + '</span>'
       + '<span class="ra-card-name" title="' + esc(name) + '">' + esc(name) + '</span>'
       + (times > 1 ? '<span class="ra-badge badge-run">执行 ' + times + ' 次</span>' : '')
-      + (anyFail ? '<span class="ra-badge badge-fail">失败 ' + failCount + '</span>' : '')
-      + '</button>';
+      + (failCount ? '<span class="ra-badge badge-fail">失败 ' + failCount + '</span>' : '')
+      + (interrupted.length ? '<span class="ra-badge badge-warn">中断 ' + interrupted.length + '</span>' : '')
+      + '</span></button>';
     // 卡片体：聚合指标（彩色小标签）
     h += '<div class="ra-card-tags">'
       + '<span class="ra-tag">总耗时 ' + raDur(totalDur) + '</span>'
       + (totalPick > 0 ? '<span class="ra-tag ra-tag-pick">拾取 ' + raNum(totalPick) + '</span>' : '')
+      + raMoraTag(groupMora, totalDur)
+      + (groupErrors.length > 0 ? raErrorTag(groupErrors.length, '报错', [...routeIds]) : '')
+      + (deaths ? '<span class="ra-tag badge-fail">死亡 ' + raNum(deaths) + ' 次</span>' : '')
+      + (revivals ? '<span class="ra-tag badge-ok">复苏 ' + raNum(revivals) + ' 次</span>' : '')
       + (times > 1 ? '<span class="ra-tag ra-tag-dim">平均 ' + raDur(totalDur / times) + '/次</span>' : '')
       + '<span class="ra-tag ra-tag-dim">' + (opened ? '收起明细' : '展开 ' + times + ' 次明细') + '</span>'
       + '</div>';
+    const failureReasons = failCount ? raOutcomeReasons('Failed', failures.map(x => x.outcomeDetail),
+      failures.flatMap(x => errorsByRoute.get(x.routeId) || [])) : [];
+    h += raReasonHtml('失败原因', failureReasons, 'ra-card-reason');
+    if (interrupted.length) {
+      const reasons = raOutcomeReasons('Interrupted', interrupted.map(x => x.outcomeDetail), []);
+      h += raReasonHtml('中断原因', reasons, 'ra-card-reason');
+    }
+    h += raReportReasonsHtml(groupErrors, 'ra-card-reason', failureReasons[0]);
+    h += raReasonHtml('处理结果', arr.filter(x => x.state === 'Finished').map(x => x.outcomeDetail), 'ra-card-reason');
 
     // 展开：每次执行的明细行
     if (opened) {
       h += '<div class="ra-card-bd">';
       for (let i = 0; i < arr.length; i++) {
         const x = arr[i];
+        const executionErrors = errorsByRoute.get(x.routeId) || [];
         h += '<div class="ra-exec">'
           + '<span class="ra-exec-n">第 ' + (i + 1) + ' 次</span>'
           + '<span class="ra-mono">' + raTime(x.startAt) + '</span>'
           + '<span class="ra-exec-dur">' + raDur(x.durSec) + '</span>'
           + raState(x.state)
           + '<span class="ra-exec-pick">' + (x.pickCount || 0) + ' 拾取</span>'
-          + (x.routeId ? raExecutionMora(runId,x.routeId,x.durSec) : '')
+          + raMoraTag(moraByRoute.get(x.routeId) || [], x.durSec)
+          + raErrorTag(executionErrors.length, '报错', [x.routeId])
           + (x.routeId ? '<button type="button" class="ra-action" data-raw data-route="' + esc(x.routeId) + '">路线日志原文</button>' : '')
           + (x.pickDetail ? '<span class="ra-pickd">' + raPickDetailHtml(x.pickDetail) + '</span>' : '')
+          + raRunReasonsHtml(x.state, x.outcomeDetail, executionErrors)
+          + (x.state === 'Finished' ? raReasonHtml('处理结果', [x.outcomeDetail], '') : '')
+          + raCharacterEventsHtml(characterEventsByRoute.get(x.routeId))
           + '</div>';
       }
       h += '</div>';
@@ -5894,7 +6048,25 @@ function raRouteCardsHtml(routes, runId) {
 }
 
 // ── 展开的详情：路线明细 + 报错完整栈 ────────────────────────────────
+function raCharacterEventsHtml(events) {
+  if (!events?.length) return '';
+  const rows = [...events].sort((a, b) => a.tsMs - b.tsMs).map(event => {
+    const death = event.kind === 'death';
+    return '<li><time class="ra-mono" datetime="' + esc(event.ts || '') + '">' + raTime(event.ts, true) + '</time>'
+      + '<span class="ra-badge ' + (death ? 'badge-fail">死亡' : 'badge-ok">复苏') + '</span>'
+      + '<span>' + esc(event.character || '角色未记录') + '</span></li>';
+  });
+  return '<ul class="ra-character-events" aria-label="角色死亡与复苏记录">' + rows.join('') + '</ul>';
+}
+
 function raDetailHtml(r) {
+  if (r.native) {
+    const claims = r.confirmedClaims || [];
+    const labels = {Commission: '每日委托', CommissionCompletion: '每日委托完成', Expedition: '探索派遣', Domain: '秘境领取奖励'};
+    return '<div class="ra-source">BetterGI 内置任务 · 日志记录了开始与结束</div>'
+      + claims.map(claim => '<div class="dline"><span class="dk">' + esc(labels[claim.kind] || claim.kind)
+        + '</span><span class="dv">' + raTime(claim.at, true) + '</span></div>').join('');
+  }
   const d = RA.details[r.runId];
   if (d === 'loading' || d === undefined)
     return '<div class="ra-detail-loading">正在读取路线与报错…</div>';
@@ -5909,11 +6081,13 @@ function raDetailHtml(r) {
 
   // 概要行
   h += '<div class="ra-dsum">'
-    + '<span>经验 <b class="num">' + raNum(d.run && d.run.exp) + '</b></span>'
+    + '<span>圣遗物经验 <b class="num">' + raNum(d.run?.artifactExp ?? d.run?.exp) + '</b></span>'
     + '<span>拾取 <b class="num">' + raNum(d.run && d.run.picks) + '</b></span>'
     + '<span>路线 ' + routes.length + ' 条 · 报错 ' + errors.length + ' 条</span>'
     + (d.run && d.run.srcFileStart ? '<span class="ra-mono" style="color:var(--txt4)">' + esc(d.run.srcFileStart) + '</span>' : '')
     + '</div>';
+
+  h += raRunReasonsHtml(r.state, d.run?.detail, errors, 'ra-card-reason');
 
   // ★★ t51 问题3：路线按名字聚合（真实多次执行全部保留，界面聚合展示）★★
   //
@@ -5925,30 +6099,78 @@ function raDetailHtml(r) {
   if (routes.length) {
     h += '<div class="ra-sub">路线 / 脚本明细 <span class="badge tag">' + routes.length
       + ' 次执行 / ' + raUniqueNames(routes) + ' 个不同名字</span></div>';
-    h += raRouteCardsHtml(routes, r.runId);
+    h += raRouteCardsHtml(routes, r.runId, errors, d.characterEvents || []);
   } else {
     h += '<div class="ra-sub">路线 / 脚本明细</div><div class="pageempty">该次运行没有路线记录。</div>';
   }
 
   // 报错（完整栈，可展开）
   if (errors.length) {
-    h += '<div class="ra-sub">报错详情 <span class="badge tag">' + errors.length + '</span></div>';
-    for (let i = 0; i < errors.length; i++) {
-      const er = errors[i];
-      const routeName = (routes.find(x => x.routeId === er.routeId) || {}).name || '(未归属路线)';
-      h += '<details class="ra-err">'
-        + '<summary><span class="ra-badge badge-fail">' + esc(er.type || er.level || '错误') + '</span> '
-        + '<span class="ra-errmsg">' + esc(er.message || '') + '</span>'
-        + '<span class="ra-errmeta">' + raTime(er.ts) + ' · ' + esc(routeName) + '</span></summary>';
-      h += '<pre class="ra-stack">' + esc(er.detail || er.message || '(无堆栈)') + '</pre>';
-      h += '</details>';
-    }
+    h += '<div class="ra-sub">报错汇总 <span class="badge tag">' + errors.length + '</span></div>'
+      + raErrorListHtml(errors, routes, 'ra-inline-error');
   } else {
-    h += '<div class="ra-sub">报错详情</div><div class="pageempty">该次运行没有报错。</div>';
+    h += '<div class="ra-sub">报错汇总</div><div class="pageempty">该次运行没有报错。</div>';
   }
 
   h += '</div>';
   return h;
+}
+
+function raErrorListHtml(errors, routes, disclosureName) {
+  const names = new Map(routes.map(route => [route.routeId, route.name]));
+  return errors.map(er => '<details class="ra-err" name="' + disclosureName + '">'
+    + '<summary><span class="ra-badge badge-fail">' + esc(er.kind === 'combat_strategy' ? '战斗策略出错' : er.type || er.level || '错误') + '</span> '
+    + '<span class="ra-errmsg">' + esc(raErrorReason(er) || er.type || '暂无报错正文') + '</span>'
+    + '<span class="ra-errmeta">' + raTime(er.ts, true) + ' · ' + esc(names.get(er.routeId) || '未归属路线') + '</span></summary>'
+    + '<pre class="ra-stack">' + esc(er.detail || er.message || '暂无报错正文') + '</pre>'
+    + '</details>').join('');
+}
+
+function raRoleNotice(error) {
+  if (error.kind !== 'missing_required_role') return '';
+  const names = error.requiredRoles || [];
+  if (!names.length) return '日志未列出角色姓名';
+  const people = '「' + names.join('、') + '」';
+  return names.length > 1 ? people + ' 中至少一位' : people;
+}
+
+function raErrorReason(error) {
+  const roles = raRoleNotice(error);
+  return roles ? '缺少指定角色 ' + roles
+    : (error.message || error.detail || '').trim().split(/\r?\n/)[0];
+}
+
+function raReasonHtml(label, entries, layout) {
+  const reasons = [...new Set(entries.filter(Boolean))];
+  if (!reasons.length) return '';
+  return '<div class="ra-reason' + (layout ? ' ' + layout : '') + '"><span class="ra-reason-label">'
+    + label + '</span>' + esc(reasons[0])
+    + (reasons.length > 1 ? ' · 另有 ' + (reasons.length - 1) + ' 项' : '') + '</div>';
+}
+
+function raOutcomeReasons(state, details, errors) {
+  if (state !== 'Failed' && state !== 'Interrupted') return [];
+  const reasons = details.map(detail => detail?.trim()).filter(detail =>
+    detail && !/^(failed|failure|失败|error|interrupted|中断)$/i.test(detail));
+  if (!reasons.length && state === 'Failed') {
+    reasons.push(...errors.filter(er => er.kind !== 'missing_required_role' && er.kind !== 'teleport_retry')
+      .map(raErrorReason).filter(Boolean));
+  }
+  if (!reasons.length) reasons.push('日志未记录具体原因');
+  return reasons;
+}
+
+function raRunReasonsHtml(state, detail, errors, layout = '') {
+  const reasons = raOutcomeReasons(state, [detail], errors);
+  return raReasonHtml(state === 'Failed' ? '失败原因' : '中断原因', reasons, layout)
+    + raReportReasonsHtml(errors, layout, state === 'Failed' ? reasons[0] : undefined);
+}
+
+function raReportReasonsHtml(errors, layout = '', shownReason) {
+  const roles = [...new Set(errors.map(raRoleNotice).filter(Boolean))];
+  const reports = errors.filter(er => !raRoleNotice(er)).map(raErrorReason).filter(reason => reason !== shownReason);
+  return raReasonHtml('报错原因', reports, layout)
+    + (roles.length ? raReasonHtml('缺少指定角色', [roles.join(' · ')], layout) : '');
 }
 
 // ── 拾取明细（JSON 对象 → 「物品 ×N」可读串）─────────────────────────
@@ -5973,19 +6195,33 @@ function raPickDetailHtml(pd) {
 // ── ② 按配置组汇总 ──────────────────────────────────────────────────
 function raGroupsSectionHtml() {
   const f = RA.f;
+  const moraRows = raMoraRows();
+  const byGroup = new Map();
+  for (const row of moraRows) {
+    const name = row.GroupName || '';
+    if (!byGroup.has(name)) byGroup.set(name, []);
+    byGroup.get(name).push(row);
+  }
+  const unassigned = byGroup.get('') || [];
+  const unassignedNote = unassigned.length && !f.group && !f.state && !f.minDurMin && !f.kw
+    ? '<details><summary class="ra-source">未归属配置组 · ' + raMoraAmount(unassigned) + ' 摩拉 · '
+      + raNum(unassigned.reduce((n, row) => n + row.RecordCount, 0)) + ' 笔</summary>'
+      + RA.unassignedMora.filter(row => row.GameUid === RA.miyousheRole).map(row => '<div class="dline">'
+        + '<span class="dk">' + esc((RA.date ? '' : row.Day + ' · ') + (row.Action || '来源缺失')) + '</span>'
+        + '<span class="dv">' + raMoraAmount([row]) + ' 摩拉 · ' + raNum(row.RecordCount) + ' 笔 · ' + esc(row.Reason)
+        + '</span></div>').join('') + '</details>' : '';
   const groups = new Map();
   for (const r of raFilteredRuns()) {
     const g = groups.get(r.group) || {group:r.group, runs:0, failures:0, totalDurSec:0, totalExp:0, totalMora:0, totalPicks:0};
     groups.set(r.group,g); g.runs++;
     if (r.state === 'Failed') g.failures++;
-    g.totalDurSec += Number(r.durSec) || 0; g.totalExp += Number(r.exp) || 0;
+    g.totalDurSec += Number(r.durSec) || 0; g.totalExp += Number(r.artifactExp ?? r.exp) || 0;
     g.totalPicks += Number(r.picks) || 0;
     if (r.endAt && (!g.lastEndAt || r.endAt > g.lastEndAt)) g.lastEndAt = r.endAt;
   }
   if (!f.state && !f.minDurMin) {
-    for (const row of raMoraRows()) {
-      const name = row.GroupName || '';
-      if (!groups.has(name)) groups.set(name,{group:name,runs:0});
+    for (const name of byGroup.keys()) {
+      if (name && !groups.has(name)) groups.set(name,{group:name,runs:0});
     }
   }
   let list = [...groups.values()];
@@ -6000,30 +6236,31 @@ function raGroupsSectionHtml() {
     return raSection('groups', '按配置组汇总', '0',
       '<div class="pageempty" style="text-align:center;padding:22px 12px">'
       + (RA.runs.length ? '当前筛选条件没有匹配的配置组。' : '暂无汇总数据。')
-      + '</div>', RA.open.groups);
+      + '</div>' + unassignedNote, RA.open.groups);
   }
 
-  const page = raSlice('groups', list);
   let h = '<div class="ra-scroll"><table class="ldtable ra-table"><thead><tr>'
     + '<th>配置组</th><th class="num">次数</th><th class="num">失败</th>'
-    + '<th class="num">总时长</th><th class="num">总经验</th><th class="num">米游社组摩拉</th>'
+    + '<th class="num">总时长</th><th class="num">圣遗物经验</th><th class="num">米游社组摩拉</th>'
     + '<th class="num">总拾取</th><th>最后结束</th>'
     + '</tr></thead><tbody>';
-  for (const g of page) {
+  for (const g of list) {
     const failCls = (g.failures || 0) > 0 ? 'badge-fail' : 'badge-ok';
     h += '<tr>'
-      + '<td>' + esc(g.group || '(未识别)') + '</td>'
+      + '<td>' + esc(g.group || '无配置组名称') + '</td>'
       + '<td class="num">' + (g.runs || 0) + '</td>'
       + '<td class="num ' + failCls + '">' + (g.failures || 0) + '</td>'
       + '<td class="num">' + raDur(g.totalDurSec) + '</td>'
       + '<td class="num">' + raNum(g.totalExp) + '</td>'
-      + '<td class="num">' + raMoraAmount(raMoraRows().filter(x => (x.GroupName || '') === g.group)) + '</td>'
+      + '<td class="num">' + raMoraAmount(g.group ? (byGroup.get(g.group) || []) : [])
+      + (g.group === '领取每日奖励' ? '<span class="ra-mora-kind">日常奖励</span>' : '')
+      + (g.group === '自动秘境' ? '<span class="ra-mora-kind">体力收益</span>' : '') + '</td>'
       + '<td class="num">' + raNum(g.totalPicks) + '</td>'
       + '<td class="ra-mono">' + raTime(g.lastEndAt, true) + '</td>'
       + '</tr>';
   }
-  h += '</tbody></table></div>' + raPagerHtml('groups', list.length);
-  return raSection('groups', '按配置组汇总', page.length + ' / ' + list.length, h, RA.open.groups);
+  h += '</tbody></table></div>' + unassignedNote;
+  return raSection('groups', '按配置组汇总', list.length + ' 组', h, RA.open.groups);
 }
 
 // ── ③ 拾取事实（三类）───────────────────────────────────────────────
@@ -6067,11 +6304,10 @@ function raPicksSectionHtml() {
     return raSection('picks', '拾取明细', badge, h, RA.open.picks);
   }
 
-  const page = raSlice('picks', list);
   h += '<div class="ra-scroll"><table class="ldtable ra-table"><thead><tr>'
     + '<th>时刻</th><th>类型</th><th>物品 / 原因（原话）</th><th>所属运行</th>'
     + '</tr></thead><tbody>';
-  for (const p of page) {
+  for (const p of list) {
     const kindLabel = { picked: '拾取', no_target: '无目标', skipped: '跳过' }[p.kind] || p.kind;
     const kindCls = { picked: 'badge-ok', no_target: 'badge-warn', skipped: 'badge-fail' }[p.kind] || '';
     h += '<tr>'
@@ -6084,9 +6320,8 @@ function raPicksSectionHtml() {
   h += '</tbody></table></div>';
   if ((RA.picks || []).length >= 500) {
     h += '<div class="desc" style="margin-top:6px;color:var(--txt4)">'
-      + '已显示最近 500 条（服务端分页上限）。可用类型/搜索缩小范围。</div>';
+      + '当前范围已加载 500 条拾取记录。</div>';
   }
-  h += raPagerHtml('picks', list.length);
   return raSection('picks', '拾取明细', badge, h, RA.open.picks);
 }
 
@@ -6106,11 +6341,21 @@ function raProblemsSectionHtml() {
 // ── ⑤ 米游社摩拉（分区展示，与 BGI 侧不混算）────────────────────────
 function raMiyousheSectionHtml() {
   const rows = raMoraRows().filter(x => !RA.f.group || x.GroupName === RA.f.group);
-  let h = '<div class="ra-source">来源：米游社札记 · ' + esc(raRangeText()) + ' · 按日期、配置组及路线归属。重复执行仅在组汇总中计入一次。</div>';
+  let h = '<div class="ra-source">米游社原始流水 · ' + esc(raRangeText())
+    + ' · 00:00 换日。按可确认的配置组、任务和路线归属。';
+  const diaryMora = RA.date && !RA.f.group ? RA.diaryMora[RA.miyousheRole] : null;
+  if (diaryMora != null) {
+    const localSum = rows.reduce((sum,row) => sum + (Number(row.TotalMorale) || 0), 0);
+    const delta = diaryMora - localSum;
+    h += '<br>札记 ' + raNum(diaryMora) + '，本地已入库 ' + raNum(localSum) + '。';
+    if (delta > 0) h += '相差 ' + raNum(delta) + ' 摩拉。';
+    if (delta < 0) h += '本地流水比札记多 ' + raNum(-delta) + ' 摩拉。';
+  }
+  h += '</div>';
   if (!rows.length) h += '<div class="pageempty">' + (RA.moraRows ? '当前角色和日期没有匹配账目。' : '米游社账目暂不可用。') + '</div>';
   else {
-    h += '<div class="ra-scroll"><table class="ldtable ra-table"><thead><tr><th>日期</th><th>配置组</th><th>路线</th><th class="num">流水笔数</th><th class="num">摩拉</th></tr></thead><tbody>';
-    for (const row of rows) h += '<tr><td>' + esc(row.Day) + '</td><td>' + esc(row.GroupName || '未归属配置组') + '</td><td>' + esc(row.RouteName || '未归属路线') + '</td><td class="num">' + raNum(row.RecordCount) + '</td><td class="num">' + raMoraAmount([row]) + '</td></tr>';
+    h += '<div class="ra-scroll"><table class="ldtable ra-table"><thead><tr><th>日期</th><th>配置组</th><th>路线</th><th>收益分类</th><th class="num">流水笔数</th><th class="num">摩拉</th></tr></thead><tbody>';
+    for (const row of rows) h += '<tr><td>' + esc(row.Day) + '</td><td>' + esc(row.GroupName || '未归属配置组') + '</td><td>' + esc(row.RouteName || '—') + '</td><td>' + esc(row.IncomeCategory || '—') + '</td><td class="num">' + raNum(row.RecordCount) + '</td><td class="num">' + raMoraAmount([row]) + '</td></tr>';
     h += '</tbody></table></div>';
   }
   return raSection('miyoushe','米游社摩拉明细', rows.length + ' 项', h, RA.open.miyoushe);
@@ -6134,7 +6379,6 @@ function raWire() {
     if (!el) return;
     el.onchange = () => {
       RA.f[key] = isNum ? (el.value || '') : el.value;
-      RA.page = { runs: 1, groups: 1, picks: 1 };
       raSaveFilter();
       raRender();
     };
@@ -6154,7 +6398,6 @@ function raWire() {
       clearTimeout(t);
       t = setTimeout(() => {
         RA.f.kw = kw.value.trim();
-        RA.page = { runs: 1, groups: 1, picks: 1 };
         raSaveFilter();
         raRender();
       }, 260);
@@ -6164,60 +6407,151 @@ function raWire() {
   const reset = $('raReset');
   if (reset) reset.onclick = () => raResetFilter();
 
-  // 展开某次运行 → 拉详情（t51：卡片式，绑在卡片头上）
-  document.querySelectorAll('.ra-rcard').forEach(card => {
-    const hd = card.querySelector('.ra-rcard-hd');
-    if (!hd) return;
-    hd.style.cursor = 'pointer';
-    hd.onclick = (ev) => {
-      if (ev.target.closest('a')) return;
-      const id = card.getAttribute('data-run');
-      if (!id) return;
-      const key = 'run:' + id;
-      if (RA.open[key]) { delete RA.open[key]; raRender(); return; }
-      RA.open[key] = true;
-      RA.details[id] = 'loading';
+  document.querySelectorAll('.ra-run-group > [data-run-group]').forEach(hd => {
+    const toggle = ev => {
+      const top = hd.getBoundingClientRect().top;
+      const key = hd.dataset.runGroup;
+      const opened = raToggleRunGroup(hd);
       raRender();
-      raFetchDetail(id);
+      const replacement = [...document.querySelectorAll('[data-run-group]')].find(item => item.dataset.runGroup === key);
+      raKeepCardPosition(replacement, top, opened, ev.detail === 0);
+    };
+    hd.onclick = toggle;
+    hd.nextElementSibling.onclick = ev => {
+      if (window.getSelection()?.isCollapsed !== false) toggle(ev);
     };
   });
 
-  // t51 问题3：路线聚合卡片 —— 点卡片头展开「每次执行」明细
+  // 单次运行及其路线各自按同级展开。
+  document.querySelectorAll('.ra-rcard[data-run]').forEach(card => {
+    const hd = card.querySelector('.ra-rcard-hd');
+    if (!hd) return;
+    const toggle = (ev) => {
+      ev.stopPropagation();
+      const id = card.getAttribute('data-run');
+      if (!id) return;
+      const top = hd.getBoundingClientRect().top;
+      const opened = hd.dataset.runGroup ? raToggleRunGroup(hd, id) : raTogglePeer('run:' + id, 'run:');
+      if (opened) {
+        for (const key of Object.keys(RA.open)) if (key.startsWith('rt:')) delete RA.open[key];
+      }
+      const native = RA.runs.find(run => run.runId === id)?.native;
+      raRender();
+      if (opened && !native && (!RA.details[id] || RA.details[id] === 'error')) raFetchDetail(id);
+      if (opened || ev.detail === 0) {
+        const replacement = [...document.querySelectorAll('.ra-rcard')].find(item => item.dataset.run === id);
+        raKeepCardPosition(replacement?.querySelector('.ra-rcard-hd'), top, opened, ev.detail === 0);
+      }
+    };
+    hd.onclick = toggle;
+    card.onclick = ev => {
+      if (ev.target.closest('button,a,summary,.ra-card,.ra-err') || window.getSelection()?.isCollapsed === false) return;
+      toggle(ev);
+    };
+  });
+
+  // 路线卡片可整张展开或收起，原文按钮独立响应。
   document.querySelectorAll('[data-rt]').forEach(el => {
-    el.style.cursor = 'pointer';
-    el.onclick = (ev) => {
+    const toggle = (ev) => {
       ev.stopPropagation();
       const key = el.getAttribute('data-rt');
       if (!key) return;
-      if (RA.open[key]) delete RA.open[key]; else RA.open[key] = true;
+      const top = el.getBoundingClientRect().top;
+      const opened = raTogglePeer(key, 'rt:');
       raRender();
+      if (opened || ev.detail === 0) {
+        const replacement = [...document.querySelectorAll('[data-rt]')].find(item => item.dataset.rt === key);
+        raKeepCardPosition(replacement, top, opened, ev.detail === 0);
+      }
+    };
+    el.onclick = toggle;
+    el.closest('.ra-card').onclick = (ev) => {
+      if (ev.target.closest('button,a,summary') || window.getSelection()?.isCollapsed === false) return;
+      toggle(ev);
     };
   });
 
   document.querySelectorAll('[data-raw]').forEach(btn => {
     btn.onclick = () => raOpenLog(btn.closest('[data-run]').dataset.run, btn.dataset.route);
   });
-  // 分页
-  document.querySelectorAll('button.ra-pg').forEach(b => {
-    b.onclick = () => {
-      const kind = b.getAttribute('data-pg');
-      const to = Number(b.getAttribute('data-to'));
-      if (!kind || !to || to < 1) return;
-      RA.page[kind] = to;
-      raRender();
-      const sec = $('ra-sec-' + kind);
-      if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: 'nearest' });
+  document.querySelectorAll('[data-ra-errors]').forEach(btn => {
+    btn.onclick = ev => {
+      ev.stopPropagation();
+      raOpenErrors(btn.closest('[data-run]').dataset.run, JSON.parse(btn.dataset.errorRoutes || 'null'));
     };
   });
 
-  // 分区折叠状态记忆 + 米游社懒加载
-  document.querySelectorAll('details.ra-sec').forEach(det => {
+  // 在同一次加载中的重绘保留手动展开的分区。
+  const sections = document.querySelectorAll('details.ra-sec');
+  sections.forEach(det => {
     const id = (det.id || '').replace('ra-sec-', '');
     det.ontoggle = () => {
-      RA.open[id] = det.open;
-
+      if (!det.isConnected) return;
+      if (!det.open) {
+        delete RA.open[id];
+        return;
+      }
+      sections.forEach(peer => {
+        if (peer === det) return;
+        peer.open = false;
+        delete RA.open[peer.id.replace('ra-sec-', '')];
+      });
+      RA.open[id] = true;
     };
   });
+}
+
+function raToggleRunGroup(button, runId) {
+  const opened = button.getAttribute('aria-expanded') !== 'true';
+  for (const key of Object.keys(RA.open)) {
+    if (key.startsWith('rg:') || key.startsWith('run:') || key.startsWith('rt:')) delete RA.open[key];
+  }
+  if (opened) {
+    RA.open[button.dataset.runGroup] = true;
+    if (runId) RA.open['run:' + runId] = true;
+  }
+  return opened;
+}
+
+function raTogglePeer(key, prefix) {
+  const opened = !RA.open[key];
+  if (opened) {
+    for (const peer of Object.keys(RA.open)) if (peer.startsWith(prefix)) delete RA.open[peer];
+    RA.open[key] = true;
+  } else delete RA.open[key];
+  return opened;
+}
+
+function raKeepCardPosition(button, top, opened, focus) {
+  if (!button) return;
+  if (opened) window.scrollBy(0, button.getBoundingClientRect().top - top);
+  if (focus) button.focus({preventScroll:true});
+}
+
+async function raOpenErrors(runId, routeIds) {
+  const run = RA.runs.find(row => row.runId === runId);
+  if (!run) return;
+  const dialog = $('raErrorDialog'), meta = $('raErrorMeta'), lines = $('raErrorLines');
+  const content = document.createElement('div');
+  lines.replaceChildren(content);
+  $('raErrorTitle').textContent = routeIds ? '路线报错详情' : '报错汇总';
+  $('raErrorClose').onclick = () => dialog.close();
+  meta.textContent = '正在读取报错…';
+  if (!dialog.open) dialog.showModal();
+  const generation = RA.generation;
+  const cached = RA.details[runId];
+  const detail = cached && typeof cached === 'object' ? cached : await raFetchDetail(runId);
+  if (RA.generation !== generation || !dialog.open || !lines.contains(content)) return;
+  if (!detail || !detail.ok || detail.found === false) {
+    meta.textContent = detail?.error || '报错详情加载失败';
+    return;
+  }
+  const ids = routeIds && new Set(routeIds);
+  const routes = detail.routes || [];
+  const errors = (detail.errors || []).filter(er => !ids || ids.has(er.routeId));
+  const names = ids ? [...new Set(routes.filter(row => ids.has(row.routeId)).map(row => row.name))] : [];
+  meta.textContent = [run.group, ...names, errors.length + ' 条报错'].filter(Boolean).join(' · ');
+  if (errors.length) content.innerHTML = raErrorListHtml(errors, routes, 'ra-dialog-error');
 }
 
 function raOpenLog(runId, routeId) {
@@ -6267,22 +6601,23 @@ function raOpenLog(runId, routeId) {
 // 拉单次运行明细
 async function raFetchDetail(runId) {
   const generation = RA.generation;
+  let detail;
   try {
     const r = await fetch('/api/bgi/runs/detail?id=' + encodeURIComponent(runId));
-    const detail = await r.json();
+    detail = await r.json();
     if (generation !== RA.generation) return;
     RA.details[runId] = detail;
   } catch (e) {
     if (generation !== RA.generation) return;
     RA.details[runId] = 'error';
   }
-  raRender();
+  if (RA.open['run:' + runId]) raRender();
+  return detail;
 }
 
 // 重置筛选（保留时间范围）
 function raResetFilter() {
   RA.f = { group: '', state: '', kw: '', minDurMin: '', sort: 'start-asc' };
-  RA.page = { runs: 1, groups: 1, picks: 1 };
   raSaveFilter();
   raRender();
 }
@@ -6391,7 +6726,7 @@ function renderEarnings(d) {
     picks = Object.values(d.picks).reduce((a, b) => a + (typeof b === 'number' ? b : 0), 0);
   }
   let html = '<div class="metrics">'
-    + '<div class="metric"><div class="v num">' + exp + '</div><div class="k">今日经验</div></div>'
+    + '<div class="metric"><div class="v num">' + exp + '</div><div class="k">今日圣遗物经验</div></div>'
     + '<div class="metric"><div class="v num">' + mora + '</div><div class="k">今日摩拉</div></div>'
     + '<div class="metric"><div class="v num">' + picks + '</div><div class="k">今日拾取</div></div>'
     + '</div>';

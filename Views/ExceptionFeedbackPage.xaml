@@ -1,0 +1,100 @@
+<UserControl x:Class="SoulLink.Views.ExceptionFeedbackPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Foreground="{DynamicResource TextPrimary}">
+    <UserControl.Resources>
+        <DataTemplate x:Key="LeaderRow">
+            <Grid Margin="0,0,0,8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                <TextBlock Grid.Column="1" Text="{Binding Count}" Margin="14,0,0,0" FontWeight="SemiBold" />
+            </Grid>
+        </DataTemplate>
+    </UserControl.Resources>
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="22,12,22,22">
+            <TextBlock Text="发生报错了你选择撅谁？" FontSize="34" FontWeight="SemiBold" TextWrapping="Wrap" />
+            <TextBlock Text="手动撅每天一次，最多勾选三位。自动撅按日志匹配，每小时汇总上报。" Margin="0,6,0,16"
+                       Foreground="{DynamicResource TextSecondary}" FontSize="13" TextWrapping="Wrap" />
+            <Border Style="{StaticResource GlassCardStrong}" Padding="20,16">
+                <StackPanel>
+                    <DockPanel>
+                        <Button x:Name="RefreshButton" DockPanel.Dock="Right" Content="刷新" Style="{StaticResource GhostButton}" Click="Refresh_Click" />
+                        <StackPanel>
+                            <TextBlock x:Name="NicknameLabel" Text="发送者昵称" FontSize="16" FontWeight="SemiBold" />
+                            <StackPanel x:Name="NicknameEditor" Orientation="Horizontal" Margin="0,8,0,0">
+                                <TextBox x:Name="NicknameInput" Width="200" MaxLength="32"
+                                         AutomationProperties.Name="发送者昵称" Style="{StaticResource GlassTextBox}" />
+                                <Button x:Name="BindButton" Content="绑定昵称" Style="{StaticResource GhostButton}" Margin="8,0,0,0" Click="Bind_Click" />
+                            </StackPanel>
+                            <TextBlock x:Name="FeedbackStatus" Margin="0,6,0,0" TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" />
+                        </StackPanel>
+                    </DockPanel>
+                    <Border BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="0,1,0,0"
+                            Margin="0,12,0,8" />
+                    <DockPanel Margin="0,0,0,8">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <TextBlock x:Name="AutomaticRuleLink" Text="自动撅规则" Focusable="True"
+                                       Foreground="{DynamicResource DesktopAccent}" VerticalAlignment="Center"
+                                       Margin="0,0,12,0" Padding="4,7" ToolTipService.InitialShowDelay="0"
+                                       ToolTipService.ShowDuration="30000">
+                                <TextBlock.ToolTip>
+                                    <ToolTip Placement="Bottom">
+                                        <StackPanel>
+                                            <TextBlock Text="自动撅规则" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                            <TextBlock x:Name="AutomaticRules" TextWrapping="Wrap" MaxWidth="440" />
+                                        </StackPanel>
+                                    </ToolTip>
+                                </TextBlock.ToolTip>
+                            </TextBlock>
+                            <Button x:Name="SelectAllButton" Content="全选" Style="{StaticResource GhostButton}"
+                                    Click="SelectAll_Click" IsEnabled="False" />
+                            <Button x:Name="ManualButton" Content="手动撅" Style="{StaticResource GhostButton}"
+                                    Margin="8,0,0,0" IsEnabled="False" Click="Manual_Click"
+                                    AutomationProperties.Name="手动撅" ToolTipService.ShowOnDisabled="True" />
+                        </StackPanel>
+                        <TextBlock x:Name="SelectionCount" VerticalAlignment="Center" FontSize="15" />
+                    </DockPanel>
+                    <WrapPanel x:Name="Recipients" IsEnabled="False">
+                        <WrapPanel.Resources>
+                            <Style TargetType="CheckBox" BasedOn="{StaticResource GlassCheckBox}">
+                                <Setter Property="Margin" Value="0,0,16,3" />
+                                <Setter Property="MinHeight" Value="32" />
+                                <Setter Property="FontSize" Value="14" />
+                            </Style>
+                        </WrapPanel.Resources>
+                    </WrapPanel>
+                    <TextBlock x:Name="RosterEmpty" Text="暂未加载名单" Foreground="{DynamicResource TextSecondary}" />
+                </StackPanel>
+            </Border>
+            <Grid Margin="0,12,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="12" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Border Style="{StaticResource GlassCardStrong}" Padding="20,16"
+                        MouseEnter="DeveloperLeaderboard_MouseEnter" MouseLeave="DeveloperLeaderboard_MouseLeave">
+                    <Grid>
+                        <StackPanel>
+                            <TextBlock Text="柔弱可怜的开发者" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,12" />
+                            <ItemsControl x:Name="DeveloperLeaders" ItemTemplate="{StaticResource LeaderRow}" />
+                            <TextBlock x:Name="DeveloperEmpty" Text="暂无数据" Foreground="{DynamicResource TextSecondary}" />
+                        </StackPanel>
+                        <Canvas x:Name="DeveloperEffects" IsHitTestVisible="False" ClipToBounds="True" />
+                    </Grid>
+                </Border>
+                <Border Grid.Column="2" Style="{StaticResource GlassCardStrong}" Padding="20,16">
+                    <StackPanel>
+                        <TextBlock Text="坚毅如钢的萌萌人" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,12" />
+                        <ItemsControl x:Name="SenderLeaders" ItemTemplate="{StaticResource LeaderRow}" />
+                        <TextBlock x:Name="SenderEmpty" Text="暂无数据" Foreground="{DynamicResource TextSecondary}" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

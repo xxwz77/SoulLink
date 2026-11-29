@@ -82,6 +82,8 @@ namespace SoulLink.Services
             internal readonly Dictionary<string, int[]> OrphanPicks = new(StringComparer.OrdinalIgnoreCase);
             internal readonly Dictionary<string, DayClock> Clocks = new(StringComparer.OrdinalIgnoreCase);
             internal readonly Dictionary<string, ErrAccum> ErrBlocks = new(StringComparer.OrdinalIgnoreCase);
+            internal readonly Dictionary<string, (string RunId, string? RouteId, string File, long Ts, string Cause, bool Direct)>
+                RecentCombatStrategyErrors = new(StringComparer.OrdinalIgnoreCase);
 
             internal void Clear()
             {
@@ -91,6 +93,7 @@ namespace SoulLink.Services
                 OrphanPicks.Clear();
                 Clocks.Clear();
                 ErrBlocks.Clear();
+                RecentCombatStrategyErrors.Clear();
             }
         }
 
@@ -153,8 +156,6 @@ namespace SoulLink.Services
         private static readonly Regex RxCdLineStart = new(
             @"线路\s*(?<name>[^\s，,；;]+?\.json)\s*(?:开始状态已保存|无历史记录，将首次执行)",
             RegexOptions.Compiled);
-        private static readonly Regex RxCdLineOk = new(
-            @"线路\s*(?<name>[^\s，,；;]+?\.json)\s*成功[，,]\s*结束时间", RegexOptions.Compiled);
 
         //   锄地补充锚点（数量型 → run.planned_routes；名字型 → 路线边界交叉校验）
         private static readonly Regex RxRoutePlanCount = new(
@@ -162,8 +163,6 @@ namespace SoulLink.Services
             RegexOptions.Compiled);
         private static readonly Regex RxRouteIdxStart = new(
             @"开始第\s*(?<idx>\d+)/(?<total>\d+)\s*条线路[:：]\s*""(?<name>[^""]+)""", RegexOptions.Compiled);
-        private static readonly Regex RxRouteIdxDone = new(
-            @"完成第\s*(?<idx>\d+)/(?<total>\d+)\s*条线路[:：]\s*""(?<name>[^""]+)""", RegexOptions.Compiled);
 
         // ── 轮次锚点（2026-11-26）────────────────────────────────────────
         //   实测 BGI 两种写法，同一轮会各出现一次，取任一即可：
@@ -276,7 +275,10 @@ namespace SoulLink.Services
             public string SrcFile = "";
             public int PickCount;
             public readonly Dictionary<string, int> PickDetail = new(StringComparer.Ordinal);
-            public bool HasError;
+            public bool HasFailure;
+            public bool TeleportRetried;
+            public bool TeleportRetryPending;
+            public string AbandonReason = "";
             // ── t6 硬要求二：三类拾取计数（picked=PickCount 语义不变）────────
             public int Picked;
             public int Skipped;
@@ -289,7 +291,7 @@ namespace SoulLink.Services
         private static readonly Lock StateLock = new();
         private static Dictionary<string, OpenRun> OpenRuns => CurrentState.OpenRuns;
 
-        internal static (string Name, DateTime StartedAt, string SourceFile)? OpenGroupForDisplay(string user)
+        internal static (string Name, DateTime StartedAt, string SourceFile, string RunId)? OpenGroupForDisplay(string user)
         {
             lock (StateLock)
             {
@@ -297,7 +299,7 @@ namespace SoulLink.Services
                     return null;
 
                 return (run.Group, DateTimeOffset.FromUnixTimeMilliseconds(run.StartAtMs).LocalDateTime,
-                    run.LiveSourcePath.Length > 0 ? run.LiveSourcePath : run.SrcFileStart);
+                    run.LiveSourcePath.Length > 0 ? run.LiveSourcePath : run.SrcFileStart, run.RunId);
             }
         }
 
@@ -335,6 +337,8 @@ namespace SoulLink.Services
             public long FileDayMs;       // 文件名日期 00:00 本地时间
             public long LastMs;          // 最近一个解析出的绝对时刻（单调基线）
             public long LastRawMs;       // 最近一行的“当日时刻”用于跨日判定
+            public string VersionSourceFile = "";
+            public bool? TeaBagVersion;
         }
         private static Dictionary<string, DayClock> Clocks => CurrentState.Clocks;
 
@@ -346,6 +350,7 @@ namespace SoulLink.Services
             public string HeaderLevel = "ERR";
             public StringBuilder Detail = new();
             public bool InBlock;
+            public bool TeaBagError;
             public int TrailingBlank;
             public string CurrentFile = "";
             /// <summary>异常正文模式（ClearScript 栈接在 DBG/INF 头后）。</summary>
@@ -785,6 +790,12 @@ namespace SoulLink.Services
             }
 
             long lastMs = clock.LastMs;
+            if (!string.Equals(clock.VersionSourceFile, srcFile, StringComparison.OrdinalIgnoreCase))
+            {
+                clock.VersionSourceFile = srcFile;
+                clock.TeaBagVersion = batch.TeaBagVersion;
+            }
+            clock.TeaBagVersion ??= batch.TeaBagVersion;
             var lines = batch.Lines;
             string sourceDay = feedFileDay > 0 ? DayOf(feedFileDay) : "";
             long? firstLineMs = null;
@@ -811,10 +822,13 @@ namespace SoulLink.Services
                     firstLineMs ??= ms;
                 }
 
-                ScanErrBlock(user, errors, line, lineMs, level, stamp.Success, srcFile, lineStart, events);
+                if (BgiLogParser.TryReadBgiVersion(line, out bool teaBag)) clock.TeaBagVersion = teaBag;
+                ScanErrBlock(user, errors, line, lineMs, level, stamp.Success, srcFile, lineStart, events,
+                    clock.TeaBagVersion == true);
 
                 int firstEvent = events.Count;
-                var anchor = ScanAnchors(user, line, logLine.Pick, lineMs, lineStart, srcFile, events, rawChunkOffset);
+                var anchor = ScanAnchors(user, line, logLine.Pick, lineMs, lineStart, srcFile, events, rawChunkOffset,
+                    errors.InBlock && errors.TeaBagError);
                 for (int j = firstEvent; j < events.Count; j++) events[j].TsMs = lineMs;
 
                 // Keep the syntactic anchor even when the state machine rejects its captured values.
@@ -845,7 +859,7 @@ namespace SoulLink.Services
 
         /// <summary>单行锚点匹配（除 ERR 块外全部边界事件）。</summary>
         private static string ScanAnchors(string user, string line, Match pick, long lineMs, int lineStart,
-            string srcFile, List<Ev> events, long chunkOffset)
+            string srcFile, List<Ev> events, long chunkOffset, bool teaBagError)
         {
             if (line.Length == 0) return "";
             List<string>? tags = null;
@@ -860,6 +874,21 @@ namespace SoulLink.Services
             {
                 if (match.Success) AddTag(tag);
                 return match;
+            }
+
+            if (BgiLogParser.TryCharacterEvent(line.AsSpan(), out var characterKind, out _))
+                AddTag(BgiLogParser.CharacterEventAnchor(characterKind));
+
+            if (BgiLogParser.IsRouteStuckFeedback(line)) RecordFeedbackMatch(BgiLogParser.RouteStuckFeedbackKind);
+            if (BgiLogParser.IsCatMentionFeedback(line)) RecordFeedbackMatch(BgiLogParser.CatMentionFeedbackKind);
+            if (BgiLogParser.IsSkipInteractionFeedback(line)) RecordFeedbackMatch(BgiLogParser.SkipInteractionFeedbackKind);
+
+            void RecordFeedbackMatch(string kind)
+            {
+                AddTag(kind);
+                if (BackfillMode.Value || lineMs <= 0 || teaBagError) return;
+                var match = new RunRecordStore.FeedbackLogMatch(user, BaseName(srcFile), lineMs, line, kind);
+                events.Add(new Ev { Pos = lineStart, Apply = () => RunRecordStore.NotifyFeedbackLogMatch(match) });
             }
 
             for (Match m = Tag(BgiLogParser.GroupStart.Match(line), "run_start"); m.Success; m = m.NextMatch())
@@ -955,18 +984,18 @@ namespace SoulLink.Services
 
             // ── t6 A) 激活CD 线路层（kind="cd_line"；独立于 script/route 两层）──
             //   开始：挤掉前一线路（结构性边界）；成功：正常收尾 Finished。
-            //   失败由 ERR 块归并（HasError→Failed + detail 由 err 表承载原因）。
+            //   失败与可恢复的报错分开，原文仍由 err 表承载。
             for (Match m = Tag(RxCdLineStart.Match(line), "cd_line"); m.Success; m = m.NextMatch())
             {
                 string name = m.Groups["name"].Value.Trim();
                 if (name.Length == 0) continue;
                 events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => StartRoute(user, "cd_line", name, CurrentScriptId(user), lineMs, srcFile) });
             }
-            for (Match m = Tag(RxCdLineOk.Match(line), "cd_line"); m.Success; m = m.NextMatch())
+            for (Match m = Tag(BgiLogParser.CdLineOk.Match(line), "cd_line"); m.Success; m = m.NextMatch())
             {
                 string name = m.Groups["name"].Value.Trim();
                 if (name.Length == 0) continue;
-                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => EndRoute(user, name, null, lineMs, "") });
+                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => EndRoute(user, name, null, lineMs, "", completed: true) });
             }
 
             // ── t6 锄地补充锚点 ─────────────────────────────────────────────
@@ -983,12 +1012,31 @@ namespace SoulLink.Services
                     Apply = () => StartRouteIdx(user, name, CurrentScriptId(user), lineMs, srcFile, idx, total),
                 });
             }
-            //   「完成第 x/y 条线路」：正常收尾（Finished；HasError→Failed）
-            for (Match m = Tag(RxRouteIdxDone.Match(line), "route_index"); m.Success; m = m.NextMatch())
+            //   「完成第 x/y 条线路」是路线继续执行并完成的证据。
+            for (Match m = Tag(BgiLogParser.RouteIndexDone.Match(line), "route_index"); m.Success; m = m.NextMatch())
             {
                 string name = m.Groups["name"].Value.Trim();
                 if (name.Length == 0) continue;
-                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => EndRoute(user, name, null, lineMs, "") });
+                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => EndRoute(user, name, null, lineMs, "", completed: true) });
+            }
+            if (BgiLogParser.IsTeleportCompleted(line))
+            {
+                AddTag("teleport_completed");
+                events.Add(new Ev
+                {
+                    Pos = lineStart,
+                    Apply = () => SetRouteOutcome(user, srcFile, "", ""),
+                });
+            }
+            var abandoned = Tag(BgiLogParser.RouteAbandoned.Match(line), "route_abandoned");
+            if (abandoned.Success)
+            {
+                string name = abandoned.Groups["name"].Value.Trim();
+                events.Add(new Ev
+                {
+                    Pos = lineStart,
+                    Apply = () => SetRouteOutcome(user, srcFile, name, line),
+                });
             }
             //   数量型（共加载 N 条路线 / 上报路线列表 N 条）：落到 run.planned_routes（C）
             var plan = Tag(RxRoutePlanCount.Match(line), "route_plan");
@@ -1122,7 +1170,7 @@ namespace SoulLink.Services
         ///   块结束（换块/换文件/收尾）时一次性投递 ErrorRecord（含完整 detail）。
         /// </summary>
         private static void ScanErrBlock(string user, ErrAccum acc, string line, long lineMs, string level,
-            bool hasTsHead, string srcFile, int lineStart, List<Ev> events)
+            bool hasTsHead, string srcFile, int lineStart, List<Ev> events, bool teaBag)
         {
             if (hasTsHead)
             {
@@ -1131,6 +1179,7 @@ namespace SoulLink.Services
                 if (level == "ERR")
                 {
                     acc.InBlock = true;
+                    acc.TeaBagError = teaBag;
                     acc.TsMs = lineMs;
                     acc.HeaderLevel = "ERR";
                     acc.Detail.Clear();
@@ -1152,6 +1201,7 @@ namespace SoulLink.Services
                 if (LooksLikeExceptionBody(line))
                 {
                     acc.InBlock = true;
+                    acc.TeaBagError = false;
                     acc.PendingException = true;
                     acc.TsMs = acc.LastErrTsMs > 0 ? acc.LastErrTsMs : lineMs;
                     acc.HeaderLevel = "ERR";
@@ -1223,6 +1273,7 @@ namespace SoulLink.Services
             long ts = acc.TsMs;
             string source = acc.Source;
             string file = acc.CurrentFile;
+            bool teaBag = acc.TeaBagError;
 
             if (acc.PendingException)
             {
@@ -1239,13 +1290,13 @@ namespace SoulLink.Services
             acc.LastErrDetail = builder;
 
             // ★ Pos = 块起始行位置：Apply 顺序落在「组开始之后、组结束之前」——
-            //   EmitError 在 Apply 时从 OpenRuns 查窗口（归因正确），HasError 在 EndRoute 前置位。
+            //   EmitError 在 Apply 时从 OpenRuns 查窗口（归因正确），在 EndRoute 前归类报错。
             int pos = acc.StartPos;
             events.Add(new Ev
             {
                 Pos = pos,
                 TsMs = ts,
-                Apply = () => EmitError(user, ts, exceptionType, message, builder.ToString(), source, file)
+                Apply = () => EmitError(user, ts, exceptionType, message, builder.ToString(), source, file, teaBag)
             });
         }
 
@@ -1581,7 +1632,14 @@ namespace SoulLink.Services
             }
             if (run.Route != null)
             {
-                CloseRouteLocked(run, run.Route, "Interrupted", end, 0);
+                string boundary = state switch
+                {
+                    "Cancelled" => "配置组已取消，路线缺少结束日志",
+                    "Failed" => "配置组执行失败，路线缺少结束日志",
+                    "Finished" => "配置组已结束，路线缺少结束日志",
+                    _ => detail.Length > 0 ? detail : "配置组中断，路线缺少结束日志",
+                };
+                CloseRouteLocked(run, run.Route, "Interrupted", end, 0, boundary);
                 run.Route = null;
             }
             RunRecordStore.CloseRun(new RunClose
@@ -1612,7 +1670,7 @@ namespace SoulLink.Services
 
         /// <summary>
         /// 锄地「开始第 x/y 条线路」入口：带序号。若上一条 idx < 本条 idx-1，中间序号被跳过 →
-        /// B) 未被观察到的路线补 Skipped 行（有 HasError 的窗口保持 Failed 优先）。
+        /// B) 未被观察到的路线补 Skipped 行（已失败的窗口保持 Failed 优先）。
         /// </summary>
         private static void StartRouteIdx(string user, string name, string? parentRouteId,
             long atMs, string srcFile, int idx, int total)
@@ -1711,12 +1769,12 @@ namespace SoulLink.Services
             }
 
             // ★ t6 B) 结构性边界挤掉：下一路线/脚本/线路开始而本条未完成 →
-            //   紧邻错误（HasError）→ Failed；否则 Interrupted。end=本条开始后的最近事件时刻
+            //   影响执行结果的错误 → Failed；否则 Interrupted。end=本条开始后的最近事件时刻
             //   （atMs 之前的 run.LastEventMs，即「上一事件」——推断边界）。
             //   G) 永不因 ERR/拾取/杂项关窗：只有结构性开始锚点走到这里。
             if (run.Route != null)
             {
-                string evictState = run.Route.HasError ? "Failed" : "Interrupted";
+                string evictState = run.Route.HasFailure ? "Failed" : "Interrupted";
 
                 // ★★ t69 修复（route 层负时长，实测 -1651s / -28047s）：
                 //
@@ -1737,7 +1795,8 @@ namespace SoulLink.Services
                 if (run.Route.StartAtMs > 0 && evictEnd < run.Route.StartAtMs)
                     evictEnd = run.Route.StartAtMs;   // ★ 下界：绝不早于开始
 
-                CloseRouteLocked(run, run.Route, evictState, evictEnd, 0);
+                CloseRouteLocked(run, run.Route, evictState, evictEnd, 0,
+                    evictState == "Interrupted" ? $"路线缺少结束日志，随后开始「{name}」" : "");
                 run.Route = null;
             }
 
@@ -1775,18 +1834,25 @@ namespace SoulLink.Services
         /// 路线/脚本结束。kindHint="script"（带耗时）只关 script 窗口；
         /// kindHint=null 时：name 匹配当前 route 窗口 → 关 route；匹配 script → 关 script。
         /// </summary>
-        private static void EndRoute(string user, string name, string? kindHint, long atMs, string durText)
+        private static void EndRoute(string user, string name, string? kindHint, long atMs, string durText, bool completed = false)
         {
             if (!OpenRuns.TryGetValue(user, out var run) || run?.Route == null) return;
             var route = run.Route;
             if (!string.Equals(route.Name, name, StringComparison.OrdinalIgnoreCase)) return;
 
             long end = atMs > 0 ? atMs : NowMs();
-            // 窗口内出现过 [ERR] → Failed（契约 §3.3）
-            string state = route.HasError ? "Failed" : "Finished";
+            bool unconfirmedRetry = route.TeleportRetryPending && !completed;
+            string state = route.HasFailure ? "Failed" : unconfirmedRetry ? "Interrupted" : "Finished";
             long dur = ParseDur(durText, route.StartAtMs, end);
 
-            CloseRouteLocked(run, route, state, end, dur);
+            string outcomeDetail = state switch
+            {
+                "Interrupted" => BgiLogParser.UnconfirmedTeleportRetry,
+                "Finished" when route.TeleportRetried => route.TeleportRetryPending
+                    ? "传送报错后路线已完成" : "传送重试成功，路线已完成",
+                _ => "",
+            };
+            CloseRouteLocked(run, route, state, end, dur, outcomeDetail);
             run.Route = null;
         }
 
@@ -1845,18 +1911,25 @@ namespace SoulLink.Services
             }
         }
 
-        private static void CloseRouteLocked(OpenRun run, OpenRoute route, string state, long endMs, long durMs)
+        private static void CloseRouteLocked(OpenRun run, OpenRoute route, string state, long endMs, long durMs,
+            string outcomeDetail = "")
         {
             // ★★ t69 兜底：**所有**关路线的路径都在这里收口，
             //   所以在这里做最后一道下界钳制 —— 哪怕上游算错了，也绝不写负时长。
             //   （上游 StartRoute 的挤掉逻辑已单独修，这里是防御性的第二层。）
             if (route.StartAtMs > 0 && endMs < route.StartAtMs) endMs = route.StartAtMs;
+            if (route.AbandonReason.Length > 0)
+            {
+                state = "Failed";
+                outcomeDetail = route.AbandonReason;
+            }
             RunRecordStore.CloseRoute(new RouteClose
             {
                 RouteId = route.RouteId,
                 EndAtMs = endMs,
                 DurMs = durMs > 0 ? durMs : Math.Max(0, endMs - route.StartAtMs),
                 State = state,
+                OutcomeDetail = outcomeDetail,
                 PickCount = route.PickCount,
                 PickDetail = SerializePicks(route.PickDetail),
                 Picked = route.Picked,
@@ -2051,12 +2124,23 @@ namespace SoulLink.Services
             if (n > run.PlannedRoutes) run.PlannedRoutes = n;
         }
 
+        private static void SetRouteOutcome(string user, string srcFile, string name, string abandonReason)
+        {
+            if (!OpenRuns.TryGetValue(user, out var run) || run.Route is not { } route
+                || !IsSameDayAsOpenRun(run, srcFile)
+                || (name.Length > 0 && !string.Equals(name, route.Name, StringComparison.OrdinalIgnoreCase))) return;
+            if (abandonReason.Length > 0) route.AbandonReason = abandonReason;
+            else route.TeleportRetryPending = false;
+        }
+
         /// <summary>[ERR] 块结算 → ErrorRecord（归到当前路线/脚本，无则 route_id=NULL）。</summary>
         private static void EmitError(string user, long ts, string exceptionType, string message,
-            string detail, string source, string srcFile)
+            string detail, string source, string srcFile, bool teaBag)
         {
             string runId = "";
             string? routeId = null;
+            bool report = !BackfillMode.Value;
+            string? strategy = BgiLogParser.CombatStrategyCause(message, detail, out bool direct);
             lock (StateLock)
             {
                 if (OpenRuns.TryGetValue(user, out var run) && run != null)
@@ -2070,12 +2154,38 @@ namespace SoulLink.Services
                     run.LastEventMs = Math.Max(run.LastEventMs, ts);
                     if (run.Route != null)
                     {
-                        run.Route.HasError = true;   // 路线收尾时 → Failed
+                        if (BgiLogParser.IsTeleportRetry(message))
+                        {
+                            run.Route.TeleportRetried = true;
+                            run.Route.TeleportRetryPending = true;
+                        }
+                        else if (!BgiLogParser.IsMissingRequiredRole(message)) run.Route.HasFailure = true;
                         routeId = run.Route.RouteId;
                     }
                 }
+                var recent = CurrentState.RecentCombatStrategyErrors;
+                if (report && recent.TryGetValue(user, out var previous)
+                    && previous.RunId == runId && (previous.RouteId == routeId || routeId == null)
+                    && string.Equals(previous.File, srcFile, StringComparison.OrdinalIgnoreCase)
+                    && ts >= previous.Ts && ts - previous.Ts <= 2_000)
+                {
+                    if (strategy != null && previous.Direct != direct
+                        && (strategy.Length == 0 || previous.Cause.Length == 0 || strategy == previous.Cause))
+                        report = false;
+                    else if (message.StartsWith("路线未正常完成", StringComparison.Ordinal)
+                             && message.Contains("不记录运行数据", StringComparison.Ordinal))
+                        report = false;
+                }
+                if (report && strategy != null) recent[user] = (runId, routeId, srcFile, ts, strategy, direct);
             }
-            if (runId.Length == 0) return;   // 无打开运行：错误不落（契约 err.run_id NOT NULL）
+            if (runId.Length == 0)
+            {
+                // 无运行区间时，原文仍存于 raw_event。
+                if (report && (teaBag || strategy != null))
+                    RunRecordStore.NotifyUnscopedFeedbackError(user, BaseName(srcFile), ts, message, detail,
+                        teaBag ? BgiLogParser.TeaBagErrorFeedbackKind : BgiLogParser.CombatStrategyErrorKind);
+                return;
+            }
 
             // 异常类型在 Apply 时从完整 detail（含合并栈）提取，闭包参数只是初值
             string finalType = ExtractExceptionType(detail);
@@ -2089,10 +2199,11 @@ namespace SoulLink.Services
                 Level = "ERR",
                 ExceptionType = finalType,
                 Message = message,
+                AutomaticFeedbackKind = teaBag ? BgiLogParser.TeaBagErrorFeedbackKind : "",
                 Detail = detail,
                 Source = source,
                 SrcFile = BaseName(srcFile),
-            });
+            }, live: report);
         }
 
         private static string SerializePicks(Dictionary<string, int> picks)

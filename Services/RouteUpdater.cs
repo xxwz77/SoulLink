@@ -674,7 +674,11 @@ namespace SoulLink.Services
             CollectCdRouteSync sync;
             try
             {
-                sync = CollectCdRouteSync.Resolve(target);
+                sync = CollectCdRouteSync.Resolve(target, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -683,6 +687,7 @@ namespace SoulLink.Services
                 return new Result { Message = message };
             }
 
+            log("│ 已定位采集 CD 管理路线工具：" + sync.ToolPath);
             Result result = await UpdateAsync(archive, target, log, progress, ct).ConfigureAwait(false);
             if (!result.Ok) return result;
 
@@ -814,7 +819,7 @@ namespace SoulLink.Services
             }
             catch (System.Net.Http.HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
             {
-                return (false, "更新源暂未提供路线包。", "", 0);
+                return (false, "云端尚未提供路线包，请先发布 ZIP。", "", 0);
             }
             catch (Exception ex)
             {

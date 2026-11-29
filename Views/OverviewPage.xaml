@@ -124,47 +124,6 @@
                 </Setter.Value>
             </Setter>
         </Style>
-        <DrawingImage x:Key="MoraJarIcon">
-            <DrawingImage.Drawing>
-                <DrawingGroup>
-                    <GeometryDrawing Brush="#380F0806">
-                        <GeometryDrawing.Geometry>
-                            <EllipseGeometry Center="12,21.1" RadiusX="7.6" RadiusY="1.5" />
-                        </GeometryDrawing.Geometry>
-                    </GeometryDrawing>
-                    <GeometryDrawing Geometry="M 8,7 L 16,7 C 16.2,9 19.5,10.4 20,13.5 C 20.7,16.5 19.1,19.3 16.7,20.8 C 14.2,21.7 9.8,21.7 7.3,20.8 C 4.9,19.3 3.3,16.5 4,13.5 C 4.5,10.4 7.8,9 8,7 Z">
-                        <GeometryDrawing.Brush>
-                            <LinearGradientBrush StartPoint="0,0.25" EndPoint="1,0.85">
-                                <GradientStop Color="#E5A071" Offset="0" />
-                                <GradientStop Color="#BC6A46" Offset="0.55" />
-                                <GradientStop Color="#743B31" Offset="1" />
-                            </LinearGradientBrush>
-                        </GeometryDrawing.Brush>
-                        <GeometryDrawing.Pen>
-                            <Pen Brush="#68372C" Thickness="0.8" />
-                        </GeometryDrawing.Pen>
-                    </GeometryDrawing>
-                    <GeometryDrawing Brush="#9D4C35"
-                                     Geometry="M 4.1,13.3 C 8,14.7 16,14.7 19.9,13.3 L 20,15 C 15.2,16.5 8.8,16.5 4,15 Z" />
-                    <GeometryDrawing Brush="#F4C196"
-                                     Geometry="M 6.8,11.1 C 8.2,9.6 9.3,9 9.5,8.1 L 10.7,8.3 C 10.4,9.5 8.5,10.5 7.1,12.4 Z" />
-                    <GeometryDrawing Brush="#C47651"
-                                     Geometry="M 6.9,4.3 C 6.9,3.4 9.1,2.8 12,2.8 C 14.9,2.8 17.1,3.4 17.1,4.3 L 16.5,7 C 15.4,8.3 8.6,8.3 7.5,7 Z">
-                        <GeometryDrawing.Pen>
-                            <Pen Brush="#68372C" Thickness="0.8" />
-                        </GeometryDrawing.Pen>
-                    </GeometryDrawing>
-                    <GeometryDrawing Brush="#64362D">
-                        <GeometryDrawing.Geometry>
-                            <EllipseGeometry Center="12,4.4" RadiusX="4" RadiusY="1" />
-                        </GeometryDrawing.Geometry>
-                        <GeometryDrawing.Pen>
-                            <Pen Brush="#E3AA7F" Thickness="0.85" />
-                        </GeometryDrawing.Pen>
-                    </GeometryDrawing>
-                </DrawingGroup>
-            </DrawingImage.Drawing>
-        </DrawingImage>
     </UserControl.Resources>
 
     <Grid x:Name="OverviewRoot">
@@ -290,39 +249,33 @@
                                                     <TextBlock Text="{Binding Summary.Bgi}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
                                                 </DockPanel>
                                                 <TextBlock Grid.Column="3" Text="{Binding Summary.Group}" ToolTip="{Binding Summary.Group}" Style="{StaticResource TableCell}" />
-                                                <Grid Grid.Row="1" Grid.ColumnSpan="4" Margin="4,0,4,6">
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="1.2*" />
-                                                    </Grid.ColumnDefinitions>
-                                                    <StackPanel Margin="0,0,5,0">
-                                                        <TextBlock Text="今日 A/B 线" Style="{StaticResource OverviewMetricLabel}"
-                                                                   ToolTip="BetterGI 狗粮收尾记录，业务日从 04:00 开始。" />
-                                                        <TextBlock Text="{Binding Summary.Ending}" Style="{StaticResource OverviewMetricValue}" />
-                                                    </StackPanel>
-                                                    <StackPanel Grid.Column="1" Margin="0,0,5,0">
-                                                        <TextBlock Text="狗粮经验汇总" Style="{StaticResource OverviewMetricLabel}"
-                                                                   ToolTip="汇总各 BetterGI 配置组的狗粮经验，业务日从 04:00 开始。" />
-                                                        <TextBlock Text="{Binding Summary.DogfoodExp}" Style="{StaticResource OverviewMetricValue}" />
-                                                    </StackPanel>
-                                                    <StackPanel Grid.Column="2" Margin="0,0,5,0">
-                                                        <TextBlock Text="狗粮摩拉汇总" Style="{StaticResource OverviewMetricLabel}"
-                                                                   ToolTip="汇总各 BetterGI 配置组的狗粮摩拉，业务日从 04:00 开始。" />
-                                                        <TextBlock Text="{Binding Summary.DogfoodMora}" Style="{StaticResource OverviewMetricValue}" />
-                                                    </StackPanel>
-                                                    <StackPanel Grid.Column="3">
-                                                        <TextBlock Text="今日摩拉总收益" Style="{StaticResource OverviewMetricLabel}"
-                                                                   ToolTip="显示默认或唯一原神角色在米游社旅行者札记中的今日获得，凌晨 04:00 换日。尚未同步到札记总额时，显示该业务日已采集流水并标为部分。" />
-                                                        <Button Style="{StaticResource MoraCompositionLink}" Click="OpenMoraComposition_Click"
-                                                                ToolTip="查看今日收益构成与本地流水明细"
-                                                                AutomationProperties.Name="{Binding Summary.MoraAccessibleName}">
+                                                <StackPanel Grid.Row="1" Margin="4,0,4,6">
+                                                    <TextBlock Text="今日 A/B 线" Style="{StaticResource OverviewMetricLabel}"
+                                                               ToolTip="BetterGI 狗粮收尾记录，业务日从 04:00 开始。" />
+                                                    <TextBlock Text="{Binding Summary.Ending}" Style="{StaticResource OverviewMetricValue}" />
+                                                </StackPanel>
+                                                <StackPanel Grid.Row="1" Grid.Column="1" Margin="16,0,4,6">
+                                                    <TextBlock Text="狗粮经验 / 摩拉" Style="{StaticResource OverviewMetricLabel}"
+                                                               ToolTip="汇总各 BetterGI 配置组的狗粮经验和摩拉，业务日从 04:00 开始。" />
+                                                    <TextBlock Text="{Binding Summary.DogfoodTotals}" Style="{StaticResource OverviewMetricValue}" />
+                                                </StackPanel>
+                                                <StackPanel Grid.Row="1" Grid.Column="2" Margin="4,0,4,6">
+                                                    <TextBlock Text="今日原石" Style="{StaticResource OverviewMetricLabel}"
+                                                               ToolTip="米游社旅行者札记的原石收入，凌晨 04:00 换日。" />
+                                                    <TextBlock Text="{Binding Summary.Primogems}" Style="{StaticResource OverviewMetricValue}" />
+                                                </StackPanel>
+                                                <StackPanel Grid.Row="1" Grid.Column="3" Margin="4,0,4,6">
+                                                    <Button Style="{StaticResource MoraCompositionLink}" Click="OpenMoraComposition_Click"
+                                                            MouseEnter="MoraCompositionAnchor_MouseEnter"
+                                                            PreviewKeyDown="MoraCompositionAnchor_PreviewKeyDown"
+                                                            AutomationProperties.Name="{Binding Summary.MoraAccessibleName}">
+                                                        <StackPanel>
+                                                            <TextBlock Text="今日摩拉总收益" Style="{StaticResource OverviewMetricLabel}" FontWeight="Normal" />
                                                             <TextBlock Text="{Binding Summary.MoraIncome}" TextDecorations="Underline"
                                                                        TextTrimming="CharacterEllipsis" />
-                                                        </Button>
-                                                    </StackPanel>
-                                                </Grid>
+                                                        </StackPanel>
+                                                    </Button>
+                                                </StackPanel>
                                             </Grid>
                                         </Border>
                                     </DataTemplate>
@@ -489,7 +442,6 @@
         </Grid>
         <Grid x:Name="MoraCompositionOverlay" Grid.RowSpan="3" Panel.ZIndex="20"
               Visibility="Collapsed" ClipToBounds="True" SizeChanged="MoraCompositionLayout_SizeChanged">
-            <Border Background="Transparent" MouseDown="MoraCompositionOutside_MouseDown" />
             <Canvas>
                 <Border x:Name="MoraCompositionPanel" Padding="13" CornerRadius="9" BorderThickness="1"
                     Background="{DynamicResource PopupBackground}" BorderBrush="{DynamicResource StrokeMid}"
@@ -506,7 +458,7 @@
                             <DockPanel Margin="0,0,0,3">
                                 <Button x:Name="CloseMoraCompositionButton" DockPanel.Dock="Right" Content="关闭"
                                         Style="{StaticResource DesktopLink}" Padding="6,2" Click="CloseMoraComposition_Click"/>
-                                <Image Width="24" Height="24" Margin="0,0,6,0" Source="/Assets/Mora/coin.png" />
+                                <Image Width="24" Height="24" Margin="0,0,6,0" Source="/Assets/Mora/mora.png" />
                                 <TextBlock Text="收益构成" FontSize="17" FontWeight="SemiBold" VerticalAlignment="Center" />
                             </DockPanel>
                             <TextBlock x:Name="MoraCompositionSubtitle" Foreground="{DynamicResource TextSecondary}"
@@ -524,18 +476,7 @@
                                                 <StackPanel>
                                                     <DockPanel>
                                                         <TextBlock DockPanel.Dock="Right" Text="{Binding Share}" VerticalAlignment="Center" />
-                                                        <Image Width="24" Height="24" Margin="0,0,6,0">
-                                                            <Image.Style>
-                                                                <Style TargetType="Image">
-                                                                    <Setter Property="Source" Value="{Binding Icon}" />
-                                                                    <Style.Triggers>
-                                                                        <DataTrigger Binding="{Binding Icon}" Value="{x:Null}">
-                                                                            <Setter Property="Source" Value="{StaticResource MoraJarIcon}" />
-                                                                        </DataTrigger>
-                                                                    </Style.Triggers>
-                                                                </Style>
-                                                            </Image.Style>
-                                                        </Image>
+                                                        <Image Width="24" Height="24" Margin="0,0,6,0" Source="{Binding Icon}" />
                                                         <TextBlock Text="{Binding Label}" FontWeight="SemiBold" VerticalAlignment="Center" />
                                                     </DockPanel>
                                                     <DockPanel Margin="0,1,0,4">
@@ -562,8 +503,12 @@
                                     </ItemsControl.ItemTemplate>
                                 </ItemsControl>
                                 <TextBlock x:Name="MoraCompositionNote" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
-                                <Expander x:Name="MoraCompositionDetails" Header="流水明细" Margin="0,6,0,0"
+                                <Expander x:Name="MoraCompositionDetails" Margin="0,6,0,0"
+                                          Foreground="{DynamicResource TextPrimary}"
                                           Expanded="MoraCompositionDetails_Expanded">
+                                    <Expander.Header>
+                                        <TextBlock Text="流水明细" Foreground="{DynamicResource TextPrimary}" />
+                                    </Expander.Header>
                                     <ListBox x:Name="MoraCompositionEntries" BorderThickness="0" Background="Transparent"
                                              Foreground="{DynamicResource TextPrimary}" MaxHeight="150"
                                              ScrollViewer.HorizontalScrollBarVisibility="Disabled"
@@ -572,6 +517,7 @@
                                         <ListBox.ItemContainerStyle>
                                             <Style TargetType="ListBoxItem">
                                                 <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                                <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
                                             </Style>
                                         </ListBox.ItemContainerStyle>
                                         <ListBox.ItemTemplate>

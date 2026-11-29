@@ -609,7 +609,7 @@ public static partial class WebServer
 				await WriteLiveFrame(ctx);
 				return;
 			case "/api/sessions":
-				await WriteJson(ctx, ApiSessions());
+				await WriteJson(ctx, await ApiSessionsAsync(ctx.Request.QueryString["picks"] == "1"));
 				return;
 			case "/api/web-stream-source":
 				await WriteWebStreamSourceAsync(ctx);
@@ -995,10 +995,15 @@ public static partial class WebServer
 		int days = (int.TryParse(ctx.Request.QueryString["days"], out var result) ? Math.Clamp(result, 1, 365) : 7);
 		if (!TryLedgerDate(ctx, out var day)) return new { ok = false, error = "date 须为 yyyy-MM-dd" };
 		IReadOnlyList<RunRecord> readOnlyList;
+		IReadOnlyList<BgiNativeTasks.Run> nativeRuns;
 		try
 		{
+			var nativeQuery = ctx.Request.QueryString["native"] == "1"
+				? BgiNativeTasks.QueryDaysAsync(user, day ?? DateTime.Today, day.HasValue ? 1 : Math.Min(days, 30))
+				: Task.FromResult<IReadOnlyList<BgiNativeTasks.Run>>(Array.Empty<BgiNativeTasks.Run>());
 			readOnlyList = day.HasValue ? await RunRecordStore.QueryRunDayAsync(user, day.Value).ConfigureAwait(false)
 				: await RunRecordStore.QueryRunsAsync(user, days).ConfigureAwait(false);
+			nativeRuns = await nativeQuery.ConfigureAwait(false);
 		}
 		catch (Exception ex)
 		{
@@ -1008,7 +1013,8 @@ public static partial class WebServer
 				error = "查询失败：" + ex.Message
 			};
 		}
-		List<object> list = new List<object>(readOnlyList.Count);
+		var errorCounts = await RunRecordStore.QueryRunErrorCountsAsync(readOnlyList).ConfigureAwait(false);
+		List<object> list = new List<object>(readOnlyList.Count + nativeRuns.Count);
 		foreach (RunRecord item in readOnlyList)
 		{
 			list.Add(new
@@ -1024,14 +1030,32 @@ public static partial class WebServer
 				state = item.State,
 				scriptCount = item.ScriptCount,
 				exp = item.Exp,
+				artifactExp = item.ArtifactExp,
 				mora = item.Mora,
 				picks = item.Picks,
+				errorCount = errorCounts?.GetValueOrDefault(item.RunId),
 				startDay = item.StartDay,
 				endDay = item.EndDay,
 				crossDay = item.IsCrossDay,
 				backfilled = item.IsBackfilled,
 				detail = item.Detail,
 				srcFile = Path.GetFileName(item.SrcFileStart)
+			});
+		}
+		foreach (var task in nativeRuns)
+		{
+			list.Add(new
+			{
+				runId = task.Id, account = user, group = task.Name, native = true,
+				startAt = Iso(task.StartAtMs), startAtMs = task.StartAtMs,
+				endAt = Iso(task.EndAtMs), endAtMs = task.EndAtMs,
+				durSec = (task.EndAtMs - task.StartAtMs) / 1000.0,
+				state = "Finished", startDay = DateTimeOffset.FromUnixTimeMilliseconds(task.StartAtMs)
+					.LocalDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+				confirmedClaims = task.Claims.Select(claim => new
+				{
+					kind = claim.Kind.ToString(), at = Iso(claim.TimeMs)
+				})
 			});
 		}
 		return new
@@ -1089,11 +1113,14 @@ public static partial class WebServer
 		RunRecord run;
 		IReadOnlyList<RouteRecord> routes;
 		IReadOnlyList<ErrorRecord> readOnlyList2;
+		IReadOnlyList<RunRecordStore.RunCharacterEvent> characterEvents;
 		try
 		{
 			run = await RunRecordStore.FindRunAsync(runId).ConfigureAwait(continueOnCapturedContext: false);
 			routes = await RunRecordStore.QueryRoutesAsync(runId).ConfigureAwait(continueOnCapturedContext: false);
 			readOnlyList2 = await RunRecordStore.QueryErrorsAsync(runId).ConfigureAwait(continueOnCapturedContext: false);
+			characterEvents = run == null ? Array.Empty<RunRecordStore.RunCharacterEvent>()
+				: await RunRecordStore.QueryCharacterEventsAsync(run, routes).ConfigureAwait(false);
 		}
 		catch (Exception ex2)
 		{
@@ -1128,6 +1155,7 @@ public static partial class WebServer
 				endAtMs = item.EndAtMs,
 				durSec = (double)item.DurMs / 1000.0,
 				state = item.State,
+				outcomeDetail = item.OutcomeDetail,
 				pickCount = item.PickCount,
 				pickDetail = item.PickDetail,
 				srcFile = Path.GetFileName(item.SrcFile)
@@ -1144,6 +1172,8 @@ public static partial class WebServer
 				tsMs = item2.TsMs,
 				level = item2.Level,
 				type = item2.ExceptionType,
+				kind = item2.Kind,
+				requiredRoles = item2.RequiredRoles,
 				message = item2.Message,
 				detail = item2.Detail,
 				source = item2.Source,
@@ -1168,6 +1198,7 @@ public static partial class WebServer
 				state = run.State,
 				scriptCount = run.ScriptCount,
 				exp = run.Exp,
+				artifactExp = run.ArtifactExp,
 				mora = run.Mora,
 				picks = run.Picks,
 				startDay = run.StartDay,
@@ -1180,6 +1211,13 @@ public static partial class WebServer
 			}),
 			routes = list,
 			errors = list2,
+			characterEvents = characterEvents.Select(row => new
+			{
+				routeId = row.RouteId,
+				kind = row.Event.Kind == BgiCharacterEventKind.Death ? "death" : "revival",
+				ts = Iso(row.Event.TsMs), tsMs = row.Event.TsMs,
+				character = row.Event.Character, message = row.Event.Message
+			}),
 			routeCount = list.Count,
 			errorCount = list2.Count
 		};
@@ -1408,13 +1446,24 @@ public static partial class WebServer
 				case "/api/miyoushe/mora/summary":
 				{
 					if (!TryLedgerDate(ctx, out var day)) { await WriteJson(ctx, new { ok = false, error = "date 须为 yyyy-MM-dd" }); return; }
-					if (day.HasValue)
+					if (day.HasValue || ctx.Request.QueryString["calendar"] == "1")
 					{
 						if (account.Length == 0) { await WriteJson(ctx, new { ok = false, error = "缺少 user" }); return; }
-						var bins = await DailyMoraLedger.QueryAsync(account, day.Value).ConfigureAwait(false);
+						var bins = new List<DailyMoraLedger.Bin>();
+						var unassigned = new List<DailyMoraLedger.Unassigned>();
+						int calendarDays = day.HasValue ? 1 : int.TryParse(ctx.Request.QueryString["days"], out int count)
+							? Math.Clamp(count, 1, 30) : 7;
+						var end = day ?? DateTime.Today;
+						for (int i = calendarDays - 1; i >= 0; i--)
+						{
+							var analysis = await DailyMoraLedger.QueryAnalysisAsync(account, end.AddDays(-i)).ConfigureAwait(false);
+							bins.AddRange(analysis.Bins);
+							unassigned.AddRange(analysis.Unassigned);
+						}
+						var diaryMora = day.HasValue ? await DailyMoraLedger.QueryCalendarDiaryMoraAsync(account, day.Value).ConfigureAwait(false) : null;
 						var items = bins.Where(b => (ctx.Request.QueryString["group"] is not string g || b.GroupName == g)
 							&& (ctx.Request.QueryString["route"] is not string r || b.RouteName == r)).ToList();
-						await WriteJson(ctx, new { ok = true, account, source = "my_ledger_entry", items, count = items.Count });
+						await WriteJson(ctx, new { ok = true, account, source = "my_ledger_entry", items, count = items.Count, diaryMora, unassigned });
 						return;
 					}
 					int days = (int.TryParse(ctx.Request.QueryString["days"], out var result2) ? Math.Clamp(result2, 1, 365) : 7);
@@ -2055,7 +2104,7 @@ public static partial class WebServer
 		}
 	}
 
-	private static object ApiSessions()
+	private static async Task<object> ApiSessionsAsync(bool includePicks)
 	{
 		List<object> list = new List<object>();
 		bool anyRemoteControlEnabled = false;
@@ -2064,13 +2113,22 @@ public static partial class WebServer
 			AppConfig config = App.Config;
 			List<string> list2 = config?.Settings?.RecordAccountIds ?? new List<string>();
 			Dictionary<string, string> dictionary = config?.Settings?.BgiPaths ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-			foreach (Account item in AccountScope.Accounts(config))
+			var accounts = AccountScope.Accounts(config).Where(item => item != null
+				&& !string.IsNullOrWhiteSpace(item.UserName) && BgiPathResolver.IsPinned(item.UserName)).ToArray();
+			var runningGroups = new Dictionary<string, (string Group, string RunId)>(StringComparer.OrdinalIgnoreCase);
+			if (includePicks)
+				foreach (Account account in accounts)
+					if (BgiLogCenter.CurrentRunForDisplay(AccountStateCenter.Get(account.Id)) is { } run)
+						runningGroups[account.Id] = run;
+			var picks = includePicks
+				? (await RunRecordStore.QueryCurrentRunPicksAsync(runningGroups.Values.Select(run => run.RunId).ToArray())
+					.ConfigureAwait(false)).ToLookup(row => row.RunId, StringComparer.Ordinal)
+				: null;
+			foreach (Account item in accounts)
 			{
-				if (item == null || string.IsNullOrWhiteSpace(item.UserName) || !BgiPathResolver.IsPinned(item.UserName))
-				{
-					continue;
-				}
 				AccountState accountState = AccountStateCenter.Get(item.Id);
+				BgiRuntimeStatus.RefreshVisible(accountState);
+				var runtime = BgiRuntimeStatus.ForDisplay(accountState);
 				int num = accountState?.SessionId ?? 0;
 				RelayClient relayClient = ((num > 0) ? RelayClient.FindBySession(num) : null);
 				bool flag = relayClient?.IsConnected ?? false;
@@ -2090,10 +2148,36 @@ public static partial class WebServer
 				var progress = accountState?.BgiRunning == true
 					? BgiLogCenter.SessionProgressFor(item.Id)
 					: null;
-				if (progress is { ProcessId: > 0 } && accountState?.BgiPid is > 0
-					&& progress.ProcessId != accountState.BgiPid)
+				if (runtime is { Running: false } || (progress is { ProcessId: > 0 } && accountState?.BgiPid is > 0
+					&& progress.ProcessId != accountState.BgiPid))
 					progress = null;
 				var activity = progress?.Activity.Filter(DateTime.Now);
+				string taskName = runtime is { Running: true, TaskName: string liveTask } && !string.IsNullOrWhiteSpace(liveTask)
+					? liveTask : progress?.Task ?? "";
+				string route = progress?.Route ?? "";
+				string routeProgress = progress?.RouteProgress ?? "";
+				string eta = progress?.Eta ?? "";
+				string roundRemain = progress?.RoundRemain ?? "";
+				string round = progress?.Round ?? "";
+				if (runtime is { Running: true } && (route.Length == 0 || routeProgress.Length == 0 || eta.Length == 0
+					|| roundRemain.Length == 0 || round.Length == 0))
+				{
+					var live = BgiStatus.ReadRuntimeRoute(runtime.AutoHoeingProgress);
+					if (live.Route.Length == 0) live = BgiStatus.ReadRuntimeRoute(runtime.CurrentRouteDisplay);
+					if (live.Route.Length > 0 && (route.Length == 0 || route == live.Route))
+					{
+						route = live.Route;
+						if (routeProgress.Length == 0) routeProgress = live.Progress;
+						if (eta.Length == 0 && routeProgress == live.Progress) eta = live.Eta;
+						if (routeProgress == live.Progress)
+						{
+							if (round.Length == 0) round = live.Round;
+							if (roundRemain.Length == 0 && round == live.Round) roundRemain = live.RoundRemain;
+						}
+					}
+				}
+				var currentRun = runtime is { Running: false } || accountState?.BgiRunning != true
+					? default : runningGroups.GetValueOrDefault(item.Id);
 				list.Add(new
 				{
 					id = item.Id,
@@ -2110,24 +2194,31 @@ public static partial class WebServer
 					remoteControlEnabled,
 					bgiPath = (dictionary.TryGetValue(item.UserName, out var value) ? value : ""),
 					screen = (flag ? (relayClient.ScreenWidth + "x" + relayClient.ScreenHeight) : ""),
-					taskName = progress?.Task ?? "",
-					configGroup = progress?.Group ?? "",
-					routeFile = progress?.Route ?? "",
-					round = progress?.Round ?? "",
+					taskName,
+					configGroup = currentRun.Group ?? progress?.Group ?? "",
+					routeFile = route,
+					routeProgress,
+					round,
 					role = progress?.RunRole ?? "",
-					eta = progress?.Eta ?? "",
+					eta,
+					roundRemain,
 					action = activity?.Action?.Text ?? "",
 					actionAt = activity?.Action?.At.ToString("HH:mm:ss") ?? "",
+					actionOutcome = activity?.Action?.Outcome ?? "",
 					activeCharacter = activity?.Character?.Text ?? "",
 					activeCharacterAt = activity?.Character?.At.ToString("HH:mm:ss") ?? "",
 					recentSkill = activity?.Skill?.Text ?? "",
 					recentSkillOutcome = activity?.Skill?.Outcome ?? "",
 					recentSkillAt = activity?.Skill?.At.ToString("HH:mm:ss") ?? "",
+					recentAttack = activity?.Attack?.Text ?? "",
+					recentAttackAt = activity?.Attack?.At.ToString("HH:mm:ss") ?? "",
 					recentFood = activity?.Food?.Text ?? "",
 					recentFoodOutcome = activity?.Food?.Outcome ?? "",
 					recentFoodAt = activity?.Food?.At.ToString("HH:mm:ss") ?? "",
 					errorCount = accountState?.ErrorCount ?? 0,
 					pickTotal = progress?.PickTotal ?? 0,
+					currentPicks = currentRun.RunId is string runId
+						? picks?[runId].Select(row => new { name = row.Name, count = row.Count }) : null,
 					directPort = ResolveDirectPort(item.Id)
 				});
 			}

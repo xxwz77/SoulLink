@@ -67,6 +67,7 @@ namespace SoulLink.Services
             public string AccountId = "";
             public string UserName = "";
             public string BgiExe = "";
+            public bool? TeaBagVersion;
             public string LogFile = "";
             public string MissingPath = "";
             public readonly object StepGate = new();
@@ -324,6 +325,22 @@ namespace SoulLink.Services
             return fromLog;
         }
 
+        internal static (string Group, string RunId)? CurrentRunForDisplay(AccountState? state)
+        {
+            if (state == null || CurrentGroupForDisplay(state) is not { } group
+                || RunRecordCollector.OpenGroupForDisplay(state.UserName) is not { } run
+                || !string.Equals(run.Name, group.Name, StringComparison.OrdinalIgnoreCase))
+                return null;
+            lock (Sync)
+            {
+                if (!Entries.TryGetValue(state.AccountId, out var entry) || entry.BgiPid != state.BgiPid
+                    || !OpenRunMatchesLog(entry, run.StartedAt, run.SourceFile)) return null;
+                // After resuming a log cursor, the first repeated group tag can be newer than the recovered run.
+                return entry.ResumedFile || GroupLogStart(run.StartedAt) >= GroupLogStart(group.StartedAt)
+                    ? (run.Name, run.RunId) : null;
+            }
+        }
+
         private static (string Name, DateTime StartedAt)? LogGroupForDisplay(AccountState state)
         {
             var open = RunRecordCollector.OpenGroupForDisplay(state.UserName);
@@ -337,21 +354,24 @@ namespace SoulLink.Services
                     && (!entry.CurrentGroupFromDb || entry.CurrentGroupAt >= entry.DisplaySourceChangedAt)
                     ? (entry.CurrentGroup, entry.CurrentGroupAt) : null;
                 if (open is not { } run || string.IsNullOrWhiteSpace(run.Name) || IsBogusGroupName(run.Name)
-                    || entry.BgiProcessStart == DateTime.MinValue || run.StartedAt < GroupLogStart(entry.BgiProcessStart)
-                    || run.StartedAt < entry.DisplaySourceChangedAt) return live;
-
-                var runSecond = GroupLogStart(run.StartedAt);
-                if (runSecond <= GroupLogStart(entry.StoppedAt)) return live;
-
-                // SQLite stores the log's basename. A run opened since startup also has its full path.
-                string file = entry.LogFile.Length > 0 ? entry.LogFile : entry.StatusSourceFile;
-                if (file.Length == 0 || (!string.Equals(run.SourceFile, file, StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(run.SourceFile, Path.GetFileName(file), StringComparison.OrdinalIgnoreCase))) return live;
+                    || !OpenRunMatchesLog(entry, run.StartedAt, run.SourceFile)) return live;
 
                 // A newer live start can arrive before the collector has opened its row.
-                if (live is { } current && runSecond <= GroupLogStart(current.StartedAt)) return live;
+                if (live is { } current && GroupLogStart(run.StartedAt) <= GroupLogStart(current.StartedAt)) return live;
                 return (run.Name, run.StartedAt);
             }
+        }
+
+        private static bool OpenRunMatchesLog(Entry entry, DateTime startedAt, string sourceFile)
+        {
+            if (entry.BgiProcessStart == DateTime.MinValue || startedAt < GroupLogStart(entry.BgiProcessStart)
+                || startedAt < entry.DisplaySourceChangedAt || GroupLogStart(startedAt) <= GroupLogStart(entry.StoppedAt))
+                return false;
+
+            // Restored SQLite runs store the basename. Live runs also carry the full path.
+            string file = entry.LogFile.Length > 0 ? entry.LogFile : entry.StatusSourceFile;
+            return file.Length > 0 && (string.Equals(sourceFile, file, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(sourceFile, Path.GetFileName(file), StringComparison.OrdinalIgnoreCase));
         }
 
         internal static bool IsBogusGroupName(string? name)
@@ -1187,6 +1207,7 @@ namespace SoulLink.Services
             {
                 if (rebound)
                 {
+                    e.TeaBagVersion = null;
                     if (e.BgiExe.Length > 0) e.DisplaySourceChangedAt = DateTime.Now;
                     e.BgiPid = 0;
                     e.BgiProcessStart = DateTime.MinValue;
@@ -1198,6 +1219,7 @@ namespace SoulLink.Services
                 {
                     if (!string.Equals(process?.ExePath, exe, StringComparison.OrdinalIgnoreCase)) process = null;
                     processChanged = ObserveProcess(e, process);
+                    if (processChanged) e.TeaBagVersion = null;
                 }
             }
             if (!rebound && expected.Length > 0 && e.LogFile.Length > 0
@@ -1428,7 +1450,16 @@ namespace SoulLink.Services
         {
             if (chunk.Length == 0) return;
             e.Version++;
-            var batch = new BgiLogBatch(chunk, e.LogFile, e.LastEventAt);
+            if (!e.TeaBagVersion.HasValue && e.BgiExe.Length > 0)
+            {
+                try
+                {
+                    var product = System.Diagnostics.FileVersionInfo.GetVersionInfo(e.BgiExe).ProductVersion;
+                    e.TeaBagVersion = BgiLogParser.IsTeaBagVersion(product);
+                }
+                catch { e.TeaBagVersion = false; }
+            }
+            var batch = new BgiLogBatch(chunk, e.LogFile, e.LastEventAt, e.TeaBagVersion);
 
             try { e.Status.Update(batch); } catch { }
             try { e.Groups.Update(batch); } catch { }
@@ -1554,8 +1585,8 @@ namespace SoulLink.Services
         {
             var status = e.Status;
             Volatile.Write(ref e.SessionProgress, new BgiSessionProgress(e.BgiPid, e.CurrentGroup,
-                status.TaskName, status.RouteFile, status.Round, status.RoleName, status.RouteEta,
-                status.PickTotal, status.LiveActivity));
+                status.TaskName, status.RouteFile, status.RouteProgress, status.Round, status.RoleName, status.RouteEta,
+                status.RoundRemain, status.PickTotal, status.LiveActivity));
         }
 
         private static void PushTail(Entry e, DateTime at, string level, string text)

@@ -187,6 +187,7 @@ namespace SoulLink
                 //   不留孤儿进程占着对外端口。
                 try { Services.WebHost.Stop(); } catch { }
                 // ★ 3.3.41 排空运行记录写队列（有界 2 秒），保证最后一次入队不丢。
+                try { ExceptionFeedback.Stop(); } catch { }
                 try { Services.RunRecordHost.Shutdown(); } catch { }
             };
 
@@ -244,6 +245,7 @@ namespace SoulLink
             }
             StartArgs = e.Args ?? Array.Empty<string>();
             Config = ConfigStore.Load();
+            ExceptionFeedback.Initialize();
             ThemeManager.Apply();
 
             Breadcrumb("config loaded: " + ConfigStore.ConfigPath);

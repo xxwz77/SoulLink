@@ -55,14 +55,14 @@
 ### 第二步：在中控台添加账号
 
 1. 打开「中控台」页 → 左上角 **添加**。
-2. 从在线会话里挑一个用户，填个显示名（比如 `A2`）。
+2. 从在线会话里挑一个用户，填个显示名（比如 `DemoUser`）。
 3. 「RDP 地址」一般留空让它自动探测；多用户机器通常是 `127.0.0.3` 这类地址。
 4. 保存。
 
 ### 第三步：建一个快捷动作
 
 1. 打开「启动台」→ 右上角 **新建**。
-2. 选账号 → 选程序路径（比如 `D:\挂机\A2\BetterGI\BetterGI.exe`）→ 选「打开」。
+2. 选账号 → 选程序路径（比如 `D:\Games\BetterGI\BetterGI.exe`）→ 选「打开」。
 3. 保存，然后点「执行」。
 
 搞定。之后就能在中控台里看它的画面，或者用自动化让它每天定时跑。
@@ -373,11 +373,11 @@ RDP 会话第一次登录会自动拉起一堆无关进程（浏览器、游戏�
 
 ```bat
 :: 执行保存好的动作（最常用）
-SoulLink.exe open  --action "A2 打开 BetterGI" --quiet
-SoulLink.exe close --action "A2 关闭 BetterGI" --quiet
+SoulLink.exe open  --action "DemoUser 打开 BetterGI" --quiet
+SoulLink.exe close --action "DemoUser 关闭 BetterGI" --quiet
 
 :: 临时指定，不用先建动作
-SoulLink.exe open  --user A2 --exe "D:\挂机\A2\BetterGI\BetterGI.exe"
+SoulLink.exe open  --user DemoUser --exe "D:\Games\BetterGI\BetterGI.exe"
 
 :: 只看帮助
 SoulLink.exe /?

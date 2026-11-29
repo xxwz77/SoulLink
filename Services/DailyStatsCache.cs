@@ -163,7 +163,7 @@ namespace SoulLink.Services
             foreach (Match m in batch.PickMatches)
             {
                 string item = m.Groups["item"].Value.Trim();
-                if (item.Length == 0) continue;
+                if (item.Length == 0 || item == BgiLogParser.Investigation) continue;
                 st.Picks.TryGetValue(item, out int old);
                 st.Picks[item] = old + 1;
             }

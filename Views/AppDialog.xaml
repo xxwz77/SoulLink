@@ -5,8 +5,8 @@
         Width="460" SizeToContent="Height" WindowStyle="None" AllowsTransparency="False"
         Background="{DynamicResource WindowBackground}" WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
         ResizeMode="NoResize" FontFamily="{StaticResource UiFont}">
-    <Grid Margin="18" Effect="{DynamicResource CardShadow}">
-        <Border CornerRadius="20" Background="{DynamicResource WindowBackground}" BorderBrush="{DynamicResource StrokeMid}"
+    <Grid x:Name="DialogSurface" Margin="18" Effect="{DynamicResource CardShadow}">
+        <Border x:Name="DialogFrame" CornerRadius="20" Background="{DynamicResource WindowBackground}" BorderBrush="{DynamicResource StrokeMid}"
                 BorderThickness="1" ClipToBounds="True">
             <Grid>
                 <ctl:AuroraBackdrop Opacity="0.5" IsHitTestVisible="False" />
@@ -19,6 +19,8 @@
                     </Grid>
                     <TextBlock x:Name="MessageText" Margin="0,18,0,0" FontSize="12.5" LineHeight="22"
                                TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" />
+                    <Image x:Name="Illustration" Margin="0,16,0,0" MaxHeight="300" Stretch="Uniform"
+                           HorizontalAlignment="Center" Visibility="Collapsed" />
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,24,0,0">
                         <Button x:Name="CancelButton" Content="取消" Style="{StaticResource GhostButton}" Padding="22,9"
                                 Click="Cancel_Click" IsCancel="True" />

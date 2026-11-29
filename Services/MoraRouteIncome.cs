@@ -27,6 +27,9 @@ internal static class MoraRouteIncome
     internal static bool IsJarReceipt(string action, long? amount)
         => action == JarAction && amount == JarAmount;
 
+    internal static bool IsIndividualJarReceipt(string action, long? amount, long? single, long? count)
+        => IsJarReceipt(action, amount) && (single ?? JarAmount) == JarAmount && (count ?? 1) == 1;
+
     internal static bool IsJarRoute(string? name)
         => name != null && (name.Contains("罐子", StringComparison.Ordinal) || name.Contains("盗罐", StringComparison.Ordinal)
             || name.Contains("打罐", StringComparison.Ordinal) || name.Contains("砸罐", StringComparison.Ordinal)
@@ -112,12 +115,24 @@ ORDER BY e.ts_ms DESC,e.rowid DESC LIMIT $limit;";
             while (reader.Read())
             {
                 bool jar = !reader.IsDBNull(3);
-                bool precise = jar && Regex.IsMatch(reader.GetString(3),
-                    @"(?:^|[\sT])\d{1,2}:\d{2}:\d{2}\b", RegexOptions.CultureInvariant);
+                bool precise = jar && HasSeconds(reader.GetString(3));
                 rows.Add(new(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), jar, precise));
             }
             return rows;
         }, null, ct);
+
+    internal static Dictionary<int, DailyMoraLedger.RouteLink> FindJarLinks(
+        IEnumerable<(int Index, long Time, string TimeText)> receipts, List<RunRecordStore.LedgerWindow> windows)
+    {
+        var entries = receipts.Select(receipt =>
+            new Entry(receipt.Index, receipt.Time, JarAmount, true, HasSeconds(receipt.TimeText))).ToList();
+        return MatchBatch(entries, windows).Where(match => match.Route != null)
+            .ToDictionary(match => (int)match.Entry.RowId,
+                match => new DailyMoraLedger.RouteLink(match.Route!.RunId, match.Route.RouteId, match.Route.RouteName));
+    }
+
+    private static bool HasSeconds(string text)
+        => Regex.IsMatch(text, @"(?:^|[\sT])\d{1,2}:\d{2}:\d{2}\b", RegexOptions.CultureInvariant);
 
     private static List<Match> MatchBatch(List<Entry> entries, List<RunRecordStore.LedgerWindow> windows)
     {

@@ -25,6 +25,9 @@ internal static class T6Scenarios
         await ScenarioRestart();           // 验收7：重启次要路径无 ghost
         await ScenarioSpans();             // 验收8：三态切段 + 跨天 idle 1 条 + 未绑定不产段
         await ScenarioCdErrPicks();        // 验收4 专项①：CD→ERR→拾取（构造）
+        await ScenarioInvestigationPicks();
+        await ScenarioRouteOutcomes();
+        await ScenarioCharacterEvents();
         await ScenarioA1ThreeClasses();    // 验收5：A1 三类计数现算现比
         await ScenarioRescanIdempotent();  // 验收9：全量重扫幂等
         return _fail;
@@ -38,6 +41,248 @@ internal static class T6Scenarios
 
     private static async Task Flush() => await RunRecordStore.FlushAsync();
 
+    internal static async Task ScenarioCharacterEvents()
+    {
+        const string account = "CharacterEventTest";
+        DateTime day = DateTime.Today.AddDays(-1);
+        string file = $"better-genshin-impact{day:yyyyMMdd}.log";
+        await RunRecordStore.UseIsolatedForTest(Db(), (tag, error) => Console.WriteLine($"{tag} {error?.Message}"));
+        RunRecordCollector.ResetForTest();
+
+        RunRecordCollector.Feed(account, """
+            [04:00:00.000] [INF] ScriptService
+            配置组 "血量验证" 加载完成，共1个脚本，开始执行
+            [04:00:01.000] [INF] AutoHoeingTask
+            [DEBUG] 进入路线循环，count=1，route="测试路线甲.json"
+            [04:00:02.000] [INF] TaskControl
+            [联机] 传送同步完成，建立传送后复苏保护窗口
+            [04:00:03.000] [INF] TaskControl
+            自动吃药："发现角色死亡"，使用小道具
+            [04:00:04.000] [INF] AnomalyDetector
+            识别到联机已倒下界面（色块检测），点击复苏按钮
+            [04:00:07.000] [INF] TaskControl
+            复苏完成-1
+            [04:00:12.000] [INF] TaskControl
+            [联机][重试模式] 强制复活结束、角色已可控（大地图可打开），耗时约 0s，开始传送神像
+            [04:00:15.000] [INF] TaskControl
+            角色 "琴" 已死亡
+            [04:00:16.000] [INF] TaskControl
+            角色 "杜林" 已死亡
+            [04:00:17.000] [ERR] ScriptService
+            简易策略脚本要求的角色不存在！队伍中需要存在下面角色中的一个或多个："纳西妲, 枫原万叶, 尼可"
+            [04:00:18.000] [INF] ScriptService
+            → 脚本执行结束: "测试路线甲.json"
+            [04:00:18.000] [INF] AutoHoeingTask
+            [DEBUG] 进入路线循环，count=2，route="测试路线乙.json"
+            [04:00:18.000] [INF] TaskControl
+            角色 "芙宁娜" 已死亡
+            [04:00:19.000] [INF] TaskControl
+            角色 "琴" 复苏成功
+            [04:00:20.000] [INF] ScriptService
+            → 脚本执行结束: "测试路线乙.json"
+            [04:00:21.000] [INF] ScriptService
+            配置组 "血量验证" 执行结束
+            """ + "\n", file);
+        await Flush();
+        var run = (await RunRecordStore.QueryRunDayAsync(account, day)).Single();
+        var routes = await RunRecordStore.QueryRoutesAsync(run.RunId);
+        var first = routes.Single(route => route.Name == "测试路线甲.json");
+        var second = routes.Single(route => route.Name == "测试路线乙.json");
+        var rows = await RunRecordStore.QueryCharacterEventsAsync(run, routes);
+        if (rows.Count != 5 || rows[0].Event.Kind != BgiCharacterEventKind.Death
+            || rows[1].Event.Kind != BgiCharacterEventKind.Revival || rows[2].Event.Character != "琴"
+            || rows[3].Event.Character != "杜林" || rows.Take(4).Any(row => row.RouteId != first.RouteId)
+            || rows[4].RouteId != second.RouteId || rows[4].Event.Kind != BgiCharacterEventKind.Revival
+            || rows[4].Event.Character != "琴")
+            throw new InvalidOperationException("死亡复苏归属、保护日志排除、重复检测及同毫秒歧义验证失败");
+        var error = (await RunRecordStore.QueryErrorsAsync(run.RunId)).Single();
+        if (error.Kind != "missing_required_role"
+            || !error.RequiredRoles.SequenceEqual(new[] { "纳西妲", "枫原万叶", "尼可" }))
+            throw new InvalidOperationException("报错结构化角色分类验证失败");
+        Console.WriteLine("PASS: per-route character events, deduplication, ambiguous boundary and role diagnostics");
+    }
+
+    internal static async Task ScenarioInvestigationPicks()
+    {
+        const string account = "InvestigationTest";
+        const string group = "拾取测试";
+        DateTime day = DateTime.Today.AddDays(-1);
+        string file = $"better-genshin-impact{day:yyyyMMdd}.log";
+        string db = Db();
+        await RunRecordStore.UseIsolatedForTest(db, (tag, error) => Console.WriteLine($"{tag} {error?.Message}"));
+        RunRecordCollector.ResetForTest();
+
+        RunRecordCollector.Feed(account, $"""
+            [04:00:00.000] [INF] ScriptService
+            配置组 "{group}" 加载完成，共1个脚本，开始执行
+            [04:00:01.000] [INF] Pickup
+            交互或拾取："调查"
+            [04:00:05.000] [INF] CdEngine
+            线路 测试路线.json 开始状态已保存；开始时间：{day:yyyy-MM-dd} 04:00:05
+            [04:00:10.000] [INF] Pickup
+            交互或拾取："调查"
+            [04:00:15.000] [INF] Pickup
+            交互或拾取："游医"
+            [04:00:16.000] [INF] Pickup
+            无有效结果，不交互
+            """ + "\n", file);
+        await Flush();
+
+        var run = (await RunRecordStore.QueryRunDayAsync(account, day)).Single();
+        var current = (await RunRecordStore.QueryCurrentRunPicksAsync([run.RunId])).Single();
+        if (current.Name != "游医" || current.Count != 1)
+            throw new InvalidOperationException("当前配置组拾取应只计游医");
+
+        RunRecordCollector.Feed(account, $"""
+            [04:00:17.000] [INF] CdEngine
+            线路 测试路线.json 成功，结束时间：{day:yyyy-MM-dd} 04:00:17；记录已保存
+            [04:01:00.000] [INF] ScriptService
+            配置组 "{group}" 执行结束
+            """ + "\n", file);
+        await Flush();
+
+        var exact = await RunRecordStore.FindRunAsync(run.RunId);
+        var byDay = (await RunRecordStore.QueryRunDayAsync(account, day)).Single();
+        var byRange = (await RunRecordStore.QueryRunsAsync(account, 7)).Single();
+        var totals = (await RunRecordStore.QueryGroupsAsync(account)).Single();
+        if (exact?.Picks != 1 || byDay.Picks != 1 || byRange.Picks != 1 || totals.TotalPicks != 1)
+            throw new InvalidOperationException("配置组明细、列表和汇总应只计游医");
+
+        var route = (await RunRecordStore.QueryRoutesAsync(run.RunId)).Single();
+        if (route.PickCount != 1 || route.Picked != 1 || route.PickDetail != "{\"游医\":1}")
+            throw new InvalidOperationException("路线的拾取数量和明细应只计游医");
+
+        var facts = await RunRecordStore.QueryPickEventsAsync(run.RunId);
+        var rows = await RunRecordStore.QueryPickFactsAsync(account: account, day: day);
+        var counts = await RunRecordStore.QueryPickCountsAsync(account: account, day: day);
+        if (facts.Count != 4 || facts.Count(pick => pick.Item == "调查") != 2
+            || rows.Count != 2 || rows.Any(pick => pick.Item == "调查")
+            || counts.Picked != 1 || counts.NoTarget != 1 || counts.Skipped != 0)
+            throw new InvalidOperationException("原始事件应保留调查，拾取明细及计数应排除调查");
+
+        Console.WriteLine("PASS 调查留在原始事件，统计只计实际拾取");
+    }
+
+
+    internal static async Task ScenarioRouteOutcomes()
+    {
+        const string account = "RouteOutcomes", group = "路线结果测试";
+        DateTime day = DateTime.Today.AddDays(-1);
+        string file = $"better-genshin-impact{day:yyyyMMdd}.log";
+        const string requiredRole = "简易策略脚本要求的角色不存在！队伍中需要存在下面角色中的一个或多个：\"芙宁娜\"";
+        const string teleportRetry = "传送失败，重试 1 次，原因：\"地图亮度过低\"";
+        await RunRecordStore.UseIsolatedForTest(Db(), (tag, error) => Console.WriteLine($"{tag} {error?.Message}"));
+        RunRecordCollector.ResetForTest();
+
+        RunRecordCollector.Feed(account, $$"""
+            [06:00:00.000] [INF] ScriptService
+            配置组 "{{group}}" 加载完成，共7个脚本，开始执行
+            [06:00:01.000] [INF] ScriptService
+            → 开始执行JS脚本: "缺角色"
+            [06:00:02.000] [ERR] Pathing
+            {{requiredRole}}
+            [06:00:03.000] [INF] ScriptService
+            → 脚本执行结束: "缺角色"
+            [06:00:04.000] [INF] ScriptService
+            → 开始执行地图追踪任务: "重试成功.json"
+            [06:00:05.000] [ERR] TaskControl
+            {{teleportRetry}}
+            [06:00:06.000] [INF] TaskControl
+            传送完成，返回主界面
+            [06:00:07.000] [INF] ScriptService
+            → 脚本执行结束: "重试成功.json"
+            [06:00:08.000] [INF] ScriptService
+            → 开始执行地图追踪任务: "明确放弃.json"
+            [06:00:09.000] [ERR] TaskControl
+            {{teleportRetry}}
+            [06:00:10.000] [INF] RouteExecutionEngine
+            [联机] 路线 "明确放弃.json" 已放弃: "重试耗尽"
+            [06:00:11.000] [INF] ScriptService
+            → 脚本执行结束: "明确放弃.json"
+            [06:00:12.000] [INF] ScriptService
+            → 开始执行地图追踪任务: "结果未知.json"
+            [06:00:13.000] [ERR] TaskControl
+            {{teleportRetry}}
+            [06:00:14.000] [WRN] TaskControl
+            此路线出现3次卡死，重试一次路线或放弃此路线！
+            [06:00:14.500] [INF] RouteExecutionEngine
+            [联机] 路线 "结果未知.json" 被标记为跳过: "成员异常"
+            [06:00:15.000] [INF] ScriptService
+            → 脚本执行结束: "结果未知.json"
+            [06:00:16.000] [INF] ScriptService
+            → 开始执行JS脚本: "钓鱼"
+            [06:00:17.000] [ERR] Fishing
+            两个矩形高度差距过大，未识别到钓鱼框
+            [06:00:18.000] [INF] ScriptService
+            → 脚本执行结束: "钓鱼"
+            [06:00:19.000] [INF] ScriptService
+            → 开始执行JS脚本: "脚本取消"
+            [06:00:20.000] [ERR] ScriptService
+            执行脚本时发生异常: "Error: A task was canceled."
+            [06:00:21.000] [INF] ScriptService
+            → 脚本执行结束: "脚本取消"
+            [06:00:22.000] [INF] ScriptService
+            → 开始执行JS脚本: "组结束"
+            [06:00:23.000] [INF] ScriptService
+            取消执行配置组: "{{group}}"
+            """ + "\n", file);
+        await Flush();
+        var run = (await RunRecordStore.QueryRunDayAsync(account, day)).Single();
+        var results = (await RunRecordStore.QueryRoutesAsync(run.RunId)).ToDictionary(route => route.Name);
+        var errors = await RunRecordStore.QueryErrorsAsync(run.RunId);
+        if (results["缺角色"].State != "Finished" || errors.Count != 6 || !errors.Any(e => e.Message == requiredRole)
+            || results["重试成功.json"].State != "Finished" || !results["重试成功.json"].OutcomeDetail.Contains("传送重试成功")
+            || results["明确放弃.json"].State != "Failed" || !results["明确放弃.json"].OutcomeDetail.Contains("重试耗尽")
+            || results["结果未知.json"].State != "Interrupted" || !results["结果未知.json"].OutcomeDetail.Contains("未确认")
+            || results["钓鱼"].State != "Failed" || results["脚本取消"].State != "Failed"
+            || results["组结束"].State != "Interrupted" || !results["组结束"].OutcomeDetail.Contains("配置组已取消"))
+            throw new InvalidOperationException("路线结果应区分报错、恢复、失败和中断，保留所有原始报错");
+
+        const string historyId = "history";
+        RunRecordStore.AddRun(new RunRecord
+        {
+            RunId = historyId, Account = account, GroupName = group,
+            State = "Finished", StartAtMs = run.StartAtMs, EndAtMs = run.EndAtMs,
+        });
+        string sourceDay = day.ToString("yyyy-MM-dd");
+        var fixtures = new[]
+        {
+            (Name: "旧缺角色", Message: requiredRole, Anchor: "script_end",
+                Terminal: "→ 脚本执行结束: \"旧缺角色\"", Delay: 0),
+            (Name: "旧重试恢复.json", Message: teleportRetry, Anchor: "route_index",
+                Terminal: "完成第 1/2 条线路: \"旧重试恢复.json\"", Delay: 40),
+            (Name: "旧重试未知.json", Message: teleportRetry, Anchor: "script_end",
+                Terminal: "→ 脚本执行结束: \"旧重试未知.json\"", Delay: 0)
+        };
+        for (int i = 0; i < fixtures.Length; i++)
+        {
+            var fixture = fixtures[i];
+            string id = $"history-{i}";
+            // The next route may start at exactly the timestamp of the prior named completion.
+            long start = run.StartAtMs + 60_000 + i * 5_000 - (i == 2 ? 960 : 0), end = start + 4_000;
+            RunRecordStore.AddRoute(new RouteRecord
+            {
+                RunId = historyId, RouteId = id, Name = fixture.Name, Kind = "route", StartAtMs = start,
+                EndAtMs = end, State = "Failed", SrcFile = file,
+            });
+            RunRecordStore.AddError(new ErrorRecord { RunId = historyId, RouteId = id, TsMs = start + 10, Message = fixture.Message });
+            RunRecordStore.AddRawEvents(new[]
+            {
+                new RawEvent
+                {
+                    RawId = id, Account = account, SrcFile = file, SourceDay = sourceDay, TsMs = end + fixture.Delay,
+                    Anchor = fixture.Anchor, RawText = fixture.Terminal,
+                }
+            });
+        }
+        await Flush();
+        var historic = (await RunRecordStore.QueryRoutesAsync(historyId)).ToDictionary(route => route.Name);
+        if (historic["旧缺角色"].State != "Finished" || historic["旧重试恢复.json"].State != "Finished"
+            || historic["旧重试恢复.json"].OutcomeDetail != "传送报错后路线已完成"
+            || historic["旧重试未知.json"].State != "Interrupted")
+            throw new InvalidOperationException("历史路线应根据同一次的明确结束证据呈现结果");
+        Console.WriteLine("PASS 路线结果区分缺角色、传送恢复、放弃、未知、钓鱼和脚本取消");
+    }
 
     // ── 验收 2/3/4：A4 20261124 真实回放 ─────────────────────────────
     private static async Task<int> ScenarioA4Replay()

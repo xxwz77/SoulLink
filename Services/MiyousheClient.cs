@@ -163,6 +163,12 @@ namespace SoulLink.Services
 
             long? currentMora = Long(dayData, "current_mora");
             long? currentPrimogems = Long(dayData, "current_primogems");
+            if (received.Date > snapshotDay.Date)
+            {
+                // 午夜后札记的今日获得已换日，SoulLink 的业务日仍显示前一天。
+                currentMora = Long(dayData, "last_mora") ?? currentMora;
+                currentPrimogems = Long(dayData, "last_primogems") ?? currentPrimogems;
+            }
             if (!currentMora.HasValue && !currentPrimogems.HasValue) return false;
             string day = snapshotDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             await MiyousheStore.Shared.SaveLedgerFactsAsync(Array.Empty<MiyousheLedgerEntry>(),
@@ -577,7 +583,7 @@ namespace SoulLink.Services
                 JsonValueKind.True => "true", JsonValueKind.False => "false", _ => ""
             };
         }
-        private static long? Long(JsonElement element,string name)
+        internal static long? Long(JsonElement element,string name)
             => long.TryParse(String(element,name),System.Globalization.NumberStyles.Integer,
                 System.Globalization.CultureInfo.InvariantCulture,out var value) ? value : null;
         private static int? Int(JsonElement element,string name)
