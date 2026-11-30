@@ -144,10 +144,7 @@ public partial class FlowEditorWindow
         button.Click += (_, _) =>
         {
             CloseLibraryMenu();
-            var center = new Point(
-                Math.Max(20, CanvasScroll.ActualWidth / 2 - 89 + CanvasScroll.HorizontalOffset),
-                Math.Max(20, CanvasScroll.ActualHeight / 2 - 31 + CanvasScroll.VerticalOffset));
-            AddNode(definition, center);
+            AddNode(definition, CanvasViewCenter());
         };
     }
 

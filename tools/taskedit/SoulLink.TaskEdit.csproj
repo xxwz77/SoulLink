@@ -24,7 +24,7 @@
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <SatelliteResourceLanguages>zh-CN;en-US</SatelliteResourceLanguages>
     <NoWarn>$(NoWarn);CA1416;CS8618;CS1591;CS0649;CS8632</NoWarn>
-    <Version>1.0.5</Version>
+    <Version>1.0.12</Version>
     <FileVersion>$(Version).0</FileVersion>
     <AssemblyVersion>$(Version).0</AssemblyVersion>
     <AssemblyTitle>SoulLink 任务编辑服务</AssemblyTitle>
@@ -42,13 +42,13 @@
     <Compile Include="ReverseProxy.cs" />
     
     <Compile Include="TaskEditServer.cs" />
-    <Compile Include="TaskEditWebHls.cs" />
+    <Compile Include="TaskEditWebStream.cs" />
+    <Compile Include="TaskEditWebFmp4.cs" />
+    <Compile Include="AvcAccessUnit.cs" />
+    <Compile Include="FragmentedMp4.cs" />
+    <Compile Include="H264ArrivalClock.cs" />
     <Compile Include="TaskEditWebPlayerControls.cs" />
-    <Compile Include="HlsStreamSession.cs" />
-    <Compile Include="HlsTransportStream.cs" />
     <Compile Include="WebAgentConnection.cs" />
-    <EmbeddedResource Include="Static/vendor/hls.light.min.js" LogicalName="WebHls.Player" />
-    <EmbeddedResource Include="Static/vendor/hls.js.LICENSE.txt" LogicalName="WebHls.License" />
     <Compile Include="TaskEditLogin.cs" />
     <Compile Include="TaskEditProbe.cs" />
     <Compile Include="BgiPickList.cs" />

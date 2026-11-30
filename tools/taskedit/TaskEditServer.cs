@@ -28,6 +28,7 @@ namespace SoulLink.TaskEdit
         private readonly ServiceKey _key;
         private readonly CancellationTokenSource _cts = new();
         private HttpListener _listener;
+        internal bool ConfigureFirewall { get; init; } = true;
 
         internal TaskEditServer(ServiceConfig config, AuthGate auth)
         {
@@ -91,7 +92,8 @@ namespace SoulLink.TaskEdit
             _listener = listener;
             _ = Task.Run(() => LoopAsync(listener, _cts.Token));
 
-            try { SoulLink.Services.WebFirewall.EnsureAllowed(port); } catch { }
+            if (ConfigureFirewall)
+                try { SoulLink.Services.WebFirewall.EnsureAllowed(port); } catch { }
             Console.WriteLine("[TaskEdit] 已监听 http://+:" + port + "/  （对外唯一入口）");
             if (_proxy.HasBackend) Console.WriteLine("[TaskEdit] 反代目标 http://127.0.0.1:" + _config.InternalPort + "/");
             else Console.WriteLine("[TaskEdit] ⚠ 未收到主程序内部端口：所有代理请求都会返回「主程序未运行」页");
@@ -144,8 +146,14 @@ namespace SoulLink.TaskEdit
                     await WriteUnauthorizedAsync(ctx, reason).ConfigureAwait(false);
                     return;
                 }
-                if (await TryHandleWebHlsAsync(ctx, path, ct).ConfigureAwait(false))
+                if (await TryHandleWebStreamAsync(ctx, path, ct).ConfigureAwait(false))
                     return;
+                // The Agent mapping and token belong to the internal main-program connection.
+                if (path.Equals("/api/web-stream-source", StringComparison.OrdinalIgnoreCase))
+                {
+                    await WriteTextAsync(ctx, 404, "404").ConfigureAwait(false);
+                    return;
+                }
                 if (await TryHandleWebPlayerControlsAsync(ctx, path, ct).ConfigureAwait(false))
                     return;
                 if (path.StartsWith("/api/bgi/editor/", StringComparison.OrdinalIgnoreCase))
@@ -277,7 +285,8 @@ namespace SoulLink.TaskEdit
             ctx.Response.StatusCode = code;
             ctx.Response.ContentType = "text/plain; charset=utf-8";
             ctx.Response.ContentLength64 = bytes.Length;
-            await ctx.Response.OutputStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+            if (ctx.Request.HttpMethod != "HEAD")
+                await ctx.Response.OutputStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
             ctx.Response.Close();
         }
     }

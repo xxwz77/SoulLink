@@ -19,6 +19,7 @@ namespace SoulLink.Services
     public sealed record MiyousheLedgerMonth(string Account, string GameUid, string YearMonth,
         long? CurrentPrimogems, long? CurrentMora, long? LastPrimogems, long? LastMora,
         int? PrimogemRate, int? MoraRate, string RawJson, string Source, long FetchedAtMs);
+    internal sealed record MiyousheDiaryIncome(string Key, string Period, long? Mora, long? Primogems);
     public sealed record MiyousheCredentialState(string Account, string State, string Detail, long UpdatedAtMs);
     internal sealed record MiyousheLedgerScope(string Account, string GameUid, string Region, string YearMonth, int Kind,
         long WindowStartMs, long WindowEndMs);
@@ -430,6 +431,97 @@ UNION SELECT account FROM my_sign_log ORDER BY account COLLATE NOCASE;";
                 while (reader.Read()) list.Add(new(reader.GetString(0),reader.GetString(1),reader.GetString(2),reader.GetString(3),reader.GetInt32(4)));
                 return list;
             }, Array.Empty<MiyousheRole>(), ct);
+
+        internal Task<IReadOnlyList<MiyousheDiaryIncome>?> QueryDiaryIncomeAsync(string account, string uid,
+            DateTimeOffset now, CancellationToken ct = default)
+        {
+            // 札记日历按北京零点换日。SoulLink 的挂机业务日可能仍显示前一天。
+            var chinaOffset = TimeSpan.FromHours(8);
+            DateTime day = now.ToOffset(chinaOffset).Date;
+            var midnight = new DateTimeOffset(day, chinaOffset);
+            var month = new DateTime(day.Year, day.Month, 1);
+            string today = day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var monthKeys = new[] { "currentMonth", "lastMonth", "twoMonthsAgo" };
+            var months = new string[monthKeys.Length];
+            for (var i = 0; i < months.Length; i++)
+                months[i] = month.AddMonths(-i).ToString("yyyy-MM", CultureInfo.InvariantCulture);
+
+            return RunAsync<IReadOnlyList<MiyousheDiaryIncome>?>(db =>
+            {
+                var dayIncome = ReadDiaryDay(db, account, uid, today, midnight);
+                var periods = new List<MiyousheDiaryIncome> { new("today", today, dayIncome.Mora, dayIncome.Primogems) };
+                var stored = ReadDiaryMonths(db, account, uid, months[^1], months[0]);
+                for (var i = 0; i < months.Length; i++)
+                {
+                    var value = stored.GetValueOrDefault(months[i]);
+                    var following = i == 0 ? default : stored.GetValueOrDefault(months[i - 1]);
+                    periods.Add(new(monthKeys[i], months[i], value.Mora ?? following.LastMora,
+                        value.Primogems ?? following.LastPrimogems));
+                }
+                return periods;
+            }, null, ct);
+        }
+
+        private static (long? Mora, long? Primogems) ReadDiaryDay(SqliteConnection db, string account, string uid,
+            string today, DateTimeOffset midnight)
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = """
+                SELECT day,mora,primogems,raw_json FROM my_ledger_day
+                WHERE account=$account COLLATE NOCASE AND game_uid=$uid AND source='ys_ledger/monthInfo'
+                    AND day IN ($today,$yesterday) AND fetched_at_ms >= $start AND fetched_at_ms < $end
+                ORDER BY fetched_at_ms DESC;
+                """;
+            Add(cmd, "$account", account);
+            Add(cmd, "$uid", uid);
+            Add(cmd, "$today", today);
+            Add(cmd, "$yesterday", midnight.AddDays(-1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+            Add(cmd, "$start", midnight.ToUnixTimeMilliseconds());
+            Add(cmd, "$end", midnight.AddDays(1).ToUnixTimeMilliseconds());
+            using var reader = cmd.ExecuteReader();
+            long? mora = null;
+            long? primogems = null;
+            while ((mora == null || primogems == null) && reader.Read())
+            {
+                if (reader.GetString(0) == today)
+                {
+                    mora ??= OptLong(reader, 1);
+                    primogems ??= OptLong(reader, 2);
+                    continue;
+                }
+
+                // 午夜后仍记在上一业务日的快照，结构化列是昨日，札记回包中的 current 才是今日。
+                try
+                {
+                    using var snapshot = JsonDocument.Parse(reader.GetString(3));
+                    if (snapshot.RootElement.ValueKind != JsonValueKind.Object) continue;
+                    mora ??= MiyousheClient.Long(snapshot.RootElement, "current_mora");
+                    primogems ??= MiyousheClient.Long(snapshot.RootElement, "current_primogems");
+                }
+                catch (JsonException) { }
+            }
+            return (mora, primogems);
+        }
+
+        private static Dictionary<string, (long? Mora, long? Primogems, long? LastMora, long? LastPrimogems)> ReadDiaryMonths(
+            SqliteConnection db, string account, string uid, string first, string latest)
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = """
+                SELECT year_month,current_mora,current_primogems,last_mora,last_primogems FROM my_ledger_month
+                WHERE account=$account COLLATE NOCASE AND game_uid=$uid AND year_month BETWEEN $first AND $latest
+                ORDER BY fetched_at_ms DESC;
+                """;
+            Add(cmd, "$account", account);
+            Add(cmd, "$uid", uid);
+            Add(cmd, "$first", first);
+            Add(cmd, "$latest", latest);
+            using var reader = cmd.ExecuteReader();
+            var months = new Dictionary<string, (long?, long?, long?, long?)>();
+            while (reader.Read())
+                months.TryAdd(reader.GetString(0), (OptLong(reader, 1), OptLong(reader, 2), OptLong(reader, 3), OptLong(reader, 4)));
+            return months;
+        }
 
         internal async Task<MiyousheArchive> QueryAsync(string account, int limit = 5000, CancellationToken ct = default)
         {

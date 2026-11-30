@@ -60,11 +60,13 @@ namespace SoulLink.TaskEdit
 
         internal int InternalPort => _internalPort;
 
-        internal async Task<(int Status, string Account, int Port, string Token)> ResolveWebStreamSourceAsync(
-            string account, CancellationToken ct)
+        internal readonly record struct WebStreamTarget(int Status, string Account = "", int Port = 0,
+            string Token = "", int Session = 0, int Pid = 0);
+
+        internal async Task<WebStreamTarget> ResolveWebStreamSourceAsync(string account, CancellationToken ct)
         {
             string baseUrl = _baseUrl;
-            if (baseUrl.Length == 0) return (503, "", 0, "");
+            if (baseUrl.Length == 0) return new(503);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(3));
             try
@@ -77,7 +79,7 @@ namespace SoulLink.TaskEdit
                 using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                     .ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
-                    return ((int)response.StatusCode, "", 0, "");
+                    return new((int)response.StatusCode);
                 using var data = await System.Text.Json.JsonDocument.ParseAsync(
                     await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false),
                     cancellationToken: timeout.Token).ConfigureAwait(false);
@@ -85,14 +87,16 @@ namespace SoulLink.TaskEdit
                 string id = source.GetProperty("id").GetString() ?? "";
                 int port = source.GetProperty("port").GetInt32();
                 if (port is < 1024 or > 65535 || !string.Equals(id, account, StringComparison.OrdinalIgnoreCase))
-                    return (503, "", 0, "");
-                return (200, id, port, source.GetProperty("token").GetString() ?? "");
+                    return new(503);
+                int session = source.TryGetProperty("session", out var sessionValue) ? sessionValue.GetInt32() : 0;
+                int pid = source.TryGetProperty("pid", out var pidValue) ? pidValue.GetInt32() : 0;
+                return new(200, id, port, source.GetProperty("token").GetString() ?? "", session, pid);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested &&
                 ex is HttpRequestException or IOException or OperationCanceledException or System.Text.Json.JsonException
                     or InvalidOperationException or KeyNotFoundException or FormatException)
             {
-                return (503, "", 0, "");
+                return new(503);
             }
         }
 
@@ -223,6 +227,7 @@ namespace SoulLink.TaskEdit
                 if (name.StartsWith("X-Forwarded-", StringComparison.OrdinalIgnoreCase)) continue;
                 if (name.Equals("Host", StringComparison.OrdinalIgnoreCase)) continue;
                 if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
+                if (name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)) continue;
                 // ★★ 3.3.46（t36）：**不透传 Cookie**，改为注入主程序自己的凭据（见下方）
                 //   客户端带来的是 TaskEdit 的身份（soullink_te），主程序认的是 soullink_sid。
                 //   透传过去只会让主程序看到「一个不认识的 cookie」→ 走非回环分支 → 401。

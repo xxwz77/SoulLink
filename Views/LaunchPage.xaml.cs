@@ -1935,6 +1935,12 @@ namespace SoulLink.Views
             if ((sender as Button)?.Tag is ActionVm vm) ShowManagedActionEditor(vm.Model);
         }
 
+        private void CopyActionMenu_Opened(object sender, RoutedEventArgs e)
+        {
+            if (sender is ContextMenu { PlacementTarget: FrameworkElement { Tag: ActionVm vm } placement } menu)
+                WorkbenchCopyMenu.Populate(menu, placement, "action", vm.Model.Id, ReloadActions);
+        }
+
         private void ShowManagedActionEditor(ActionItem? existing)
         {
             if (existing != null && !CanManageAction(existing)) return;
@@ -2010,7 +2016,9 @@ namespace SoulLink.Views
                         cards.Add(new(f, f.DisplayName, AutomationSummary(f, status.Text), status, f.Paused || !f.Enabled, ok, fail));
                     }
                 }
-                var meta = session == null ? "（先选一个账号）" : account == null ? "该账号还没有配置"
+                UpdateAutomationSelectionScope(account, cards);
+                var meta = IsSelectingAutomations ? AutomationSelectionLabel(cards.Count)
+                    : session == null ? "（先选一个账号）" : account == null ? "该账号还没有配置"
                     : cards.Count == 0 ? "" : "共 " + cards.Count + " 个流程";
                 if (ReferenceEquals(account, _renderedAccount) && AutomationMeta.Text == meta
                     && _renderedCards != null && cards.SequenceEqual(_renderedCards)) return;
@@ -2047,7 +2055,8 @@ namespace SoulLink.Views
                 VerticalAlignment = VerticalAlignment.Center,
                 Fill = state.Status.Indicator
             };
-            grid.Children.Add(dot);
+            var selection = IsSelectingAutomations ? BuildAutomationSelection(f) : null;
+            grid.Children.Add(selection == null ? dot : selection);
 
             // 名称 + 说明
             var sp = new StackPanel { Margin = new Thickness(9, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
@@ -2098,6 +2107,17 @@ namespace SoulLink.Views
             });
             Grid.SetColumn(sp, 1);
             grid.Children.Add(sp);
+
+            if (selection != null)
+            {
+                var selectionCard = CreateCard(grid, f);
+                selectionCard.MouseLeftButtonUp += (_, ev) =>
+                {
+                    if (ev.OriginalSource is DependencyObject d && FindParent<CheckBox>(d) != null) return;
+                    selection.IsChecked = selection.IsChecked != true;
+                };
+                return selectionCard;
+            }
 
             // 按钮组
             var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
@@ -2218,16 +2238,10 @@ namespace SoulLink.Views
             Grid.SetColumn(btns, 2);
             grid.Children.Add(btns);
 
-            var card = new Border
-            {
-                CornerRadius = new CornerRadius(8),
-                Padding = new Thickness(9, 7, 8, 7),
-                Margin = new Thickness(0, 0, 0, 5),
-                Cursor = Cursors.Hand,
-                Child = grid,
-                Tag = f
-            };
-            card.SetResourceReference(Border.BackgroundProperty, "PanelBackground");
+            var card = CreateCard(grid, f);
+            var copyMenu = new ContextMenu();
+            copyMenu.Opened += (_, _) => WorkbenchCopyMenu.Populate(copyMenu, card, "automation", f.Id, RefreshAutomationList);
+            card.ContextMenu = copyMenu;
 
             // 点卡片 → 打开编辑器
             card.MouseLeftButtonUp += (_, ev) =>
@@ -2237,6 +2251,21 @@ namespace SoulLink.Views
             };
 
             return card;
+
+            static Border CreateCard(Grid content, AutomationFlow flow)
+            {
+                var border = new Border
+                {
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(9, 7, 8, 7),
+                    Margin = new Thickness(0, 0, 0, 5),
+                    Cursor = Cursors.Hand,
+                    Child = content,
+                    Tag = flow
+                };
+                border.SetResourceReference(Border.BackgroundProperty, "PanelBackground");
+                return border;
+            }
         }
 
         private static T? FindParent<T>(DependencyObject d) where T : DependencyObject
@@ -2372,7 +2401,8 @@ namespace SoulLink.Views
             RefreshAutomationList();
         }
 
-        private void OpenFlowEditor(AutomationFlow flow, Account account, bool isNew = false)
+        private void OpenFlowEditor(AutomationFlow flow, Account account, bool isNew = false,
+            WorkbenchMergeService.MergeDraft? merge = null)
         {
             try
             {
@@ -2380,6 +2410,7 @@ namespace SoulLink.Views
                 {
                     Owner = Window.GetWindow(this)
                 };
+                if (merge != null) dlg.ReviewMerge(merge);
                 dlg.ShowDialog();
                 RefreshAutomationList();
             }

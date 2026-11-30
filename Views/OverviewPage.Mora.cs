@@ -26,7 +26,7 @@ public partial class OverviewPage
     private string _moraDetailsStatus = "";
 
     private static (string Account, string Role) MoraAccount(Account account)
-        => (account.UserName, MiyousheService.GetDefaultRole(account.UserName));
+        => AccountOverviewData.DiaryKey(account);
 
     private static (string Account, string Role)[] MoraAccounts(Account[] accounts)
         => accounts.Where(account => !string.IsNullOrWhiteSpace(account.UserName))

@@ -33,6 +33,40 @@ public static class ValidatorCheck
         Check(FlowValidator.Validate(withEnd).Issues.All(i=>!i.Message.Contains("循环触发")),"有当天完成时不提示循环触发");
         var duplicate=new AutomationFlow();duplicate.Nodes.AddRange(new[]{C("c"),A("a")});duplicate.Edges.Add(new FlowEdge{From="c",To="a"});duplicate.Edges.Add(new FlowEdge{From="c",To="a"});Check(Error(FlowValidator.Validate(duplicate),"重复连线"),"导入的重复连线拒绝运行");
         var json=System.Text.Json.JsonSerializer.Serialize(old);var copy=System.Text.Json.JsonSerializer.Deserialize<AutomationFlow>(json)!;Check(copy.DailyLatchKey==old.DailyLatchKey&&copy.EngineVersion==2&&copy.Nodes.Count==old.Nodes.Count,"PLC v2 配置 JSON 往返保留");
+        var mergeConfig = new AppConfig();
+        AutomationFlow Original(string id)
+        {
+            var source = new AutomationFlow { Id = id, AccountId = "owner", Name = id, EngineVersion = 2 };
+            var condition = C("c");
+            var executor = A("a");
+            var ending = End();
+            source.Nodes.AddRange(new[] { condition, executor, ending });
+            Link(source, condition, executor);
+            Link(source, executor, ending);
+            return source;
+        }
+        var left = Original("left");
+        var right = Original("right");
+        PlcLogic.CompleteToday(left, DateTime.Now);
+        mergeConfig.Automations.AddRange(new[] { left, right });
+        var merge = WorkbenchMergeService.CreateDraft(mergeConfig, new[] { "left", "right" });
+        Check(!left.Paused && !right.Paused && mergeConfig.Automations.Count == 2, "预览合并保留原流程运行状态");
+        Check(merge.Flow.Nodes.Select(n => n.Id).Distinct().Count() == 6
+            && merge.Flow.Edges.Count == 4 && !FlowValidator.Validate(merge.Flow).HasError,
+            "合并去除编号冲突，保留各自连线和 END");
+        var merged = WorkbenchMergeService.Commit(mergeConfig, merge.Flow, merge);
+        Check(left.Paused && right.Paused && mergeConfig.Automations.Count == 3 && merged.EndLatchDays.Count == 1,
+            "保存合并后暂停并保留原流程，沿用来源 END 的今天状态");
+
+        var queueField = FlowNodeCatalog.Get(FlowNodeType.ActStartGroups)!.Params.Single(p => p.Key == "bgiQueueMode");
+        Check(queueField.Options.SequenceEqual(new[] { "打断立即执行|Preempt" })
+            && queueField.Hint == "茶包版不重启 BGI 切换任务", "茶包助手接口目录只提供打断模式");
+        var legacyQueue = new AutomationFlow();
+        legacyQueue.Nodes.Add(new FlowNode { Id = "bgi", Kind = FlowNodeKind.Action, Type = FlowNodeType.ActStartGroups,
+            Params = new() { ["bgiQueueMode"] = "AfterGroup", ["bgiQueueResumeAfterPreempt"] = "true" } });
+        var savedQueue = FlowEdits.Commit(legacyQueue, null, DateTime.Now, null).Nodes.Single();
+        Check(savedQueue.Get("bgiQueueMode") == "Preempt" && !savedQueue.GetBool("bgiQueueResumeAfterPreempt", false),
+            "旧插队配置保存为单一打断模式");
         Console.WriteLine(fails==0?"ALL PASSED":"FAILURES="+fails);return fails;
     }
 }

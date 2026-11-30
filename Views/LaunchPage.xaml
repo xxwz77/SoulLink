@@ -91,7 +91,10 @@
                          SelectionChanged="ActionList_SelectionChanged" Padding="0,2,4,2">
                     <ListBox.ItemTemplate>
                         <DataTemplate>
-                            <Grid>
+                            <Grid Tag="{Binding}">
+                                <Grid.ContextMenu>
+                                    <ContextMenu Opened="CopyActionMenu_Opened" />
+                                </Grid.ContextMenu>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
@@ -306,7 +309,23 @@
                     </Grid.RowDefinitions>
 
                     <!-- 标题行：和「快捷动作」同款样式，且不在玻璃框内 -->
-                    <Grid Grid.Row="0" Margin="2,0,2,6">
+                    <DockPanel Grid.Row="0" Margin="2,0,2,6">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button x:Name="AutomationMultiSelectButton" Style="{StaticResource GhostButton}"
+                                    Content="多选" Padding="10,5" Margin="0,0,4,0"
+                                    Click="AutomationMultiSelect_Click" IsEnabled="False" />
+                            <Button x:Name="AutomationMergeButton" Style="{StaticResource GhostButton}"
+                                    Content="合并流程图" Padding="10,5" Margin="0,0,4,0" Visibility="Collapsed"
+                                    Click="AutomationMerge_Click" IsEnabled="False" />
+                            <Button x:Name="BtnNewAutomation" Style="{StaticResource GhostButton}"
+                                    Padding="10,5" Click="NewAutomation_Click" ToolTip="为当前账号新建一个自动化流程">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE710;" FontFamily="Segoe MDL2 Assets" FontSize="10"
+                                               VerticalAlignment="Center" />
+                                    <TextBlock Text="新建" Margin="6,0,0,0" FontSize="11" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                             <TextBlock Text="自动化" FontSize="12" FontWeight="SemiBold"
                                        Foreground="{DynamicResource TextPrimary}" />
@@ -314,16 +333,7 @@
                                        FontSize="10.5" Foreground="{DynamicResource TextMuted}"
                                        VerticalAlignment="Center" Margin="8,0,0,0" />
                         </StackPanel>
-                        <Button x:Name="BtnNewAutomation" Style="{StaticResource GhostButton}"
-                                HorizontalAlignment="Right" Padding="10,5"
-                                Click="NewAutomation_Click" ToolTip="为当前账号新建一个自动化流程">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="&#xE710;" FontFamily="Segoe MDL2 Assets" FontSize="10"
-                                           VerticalAlignment="Center" />
-                                <TextBlock Text="新建" Margin="6,0,0,0" FontSize="11" VerticalAlignment="Center" />
-                            </StackPanel>
-                        </Button>
-                    </Grid>
+                    </DockPanel>
 
                     <!-- 内容框：不加 MaxHeight / 不内嵌滚动条，
                          外层 ScrollViewer 统一滚动，避免"双重滚动条" -->

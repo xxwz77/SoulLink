@@ -64,6 +64,32 @@ namespace SoulLink.Models
             return ordered;
         }
 
+        internal static Dictionary<string, HashSet<string>> ConnectedPaths(AutomationFlow flow)
+        {
+            var paths = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            var neighbors = flow.Nodes.ToDictionary(n => n.Id, _ => new List<string>(), StringComparer.OrdinalIgnoreCase);
+            foreach (var edge in flow.Edges)
+            {
+                if (!neighbors.TryGetValue(edge.From, out var source) || !neighbors.TryGetValue(edge.To, out var target)) continue;
+                source.Add(edge.To);
+                target.Add(edge.From);
+            }
+            foreach (var node in flow.Nodes)
+            {
+                if (paths.ContainsKey(node.Id)) continue;
+                var path = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var pending = new Stack<string>();
+                pending.Push(node.Id);
+                while (pending.TryPop(out string? id))
+                {
+                    if (!path.Add(id)) continue;
+                    paths[id] = path;
+                    foreach (var neighbor in neighbors[id]) pending.Push(neighbor);
+                }
+            }
+            return paths;
+        }
+
         public static int NormalizeBoundaryHour(int hour) => hour == 4 ? 4 : 0;
         public static DateTime BusinessDay(DateTime now, int boundaryHour = 0)
             => NormalizeBoundaryHour(boundaryHour) == 4 && now.Hour < 4 ? now.Date.AddDays(-1) : now.Date;
@@ -74,25 +100,63 @@ namespace SoulLink.Models
             => flow.Nodes != null && flow.Nodes.Any(n => n.Kind == FlowNodeKind.Terminate);
         public static int EndBoundaryHour(AutomationFlow flow)
             => flow.Nodes.FirstOrDefault(n => n.Kind == FlowNodeKind.Terminate)?.DayBoundaryHour ?? 0;
+        public static bool IsEndComplete(AutomationFlow flow, FlowNode end, DateTime now)
+            => EndLatchDay(flow, end) == DayKey(now, end.DayBoundaryHour);
+
+        internal static string EndLatchDay(AutomationFlow flow, FlowNode end)
+        {
+            if (flow.EndLatchDays.TryGetValue(end.Id, out string? day)) return day;
+            return flow.EndNode?.Id == end.Id ? flow.DailyLatchKey : "";
+        }
+
+        internal static HashSet<HashSet<string>> BlockedPaths(AutomationFlow flow, DateTime now,
+            IReadOnlyDictionary<string, HashSet<string>> paths)
+            => flow.Nodes.Where(n => n.Kind == FlowNodeKind.Terminate && IsEndComplete(flow, n, now))
+                .Select(n => paths[n.Id]).ToHashSet();
+
         public static bool IsDailyComplete(AutomationFlow flow, DateTime now)
-            => HasEnd(flow) && flow.DailyLatchKey == DayKey(now, EndBoundaryHour(flow));
+        {
+            if (!HasEnd(flow) || !flow.Nodes.Any(n => n.Kind == FlowNodeKind.Terminate && IsEndComplete(flow, n, now))) return false;
+            var paths = ConnectedPaths(flow);
+            return AllPathsBlocked(flow, paths, BlockedPaths(flow, now, paths));
+        }
+
+        internal static bool AllPathsBlocked(AutomationFlow flow, IReadOnlyDictionary<string, HashSet<string>> paths,
+            IReadOnlySet<HashSet<string>> blocked)
+            => blocked.Count > 0 && flow.Nodes.Where(n => !n.IsContact).All(n => blocked.Contains(paths[n.Id]));
+
+        // Existing archives store the first END in DailyLatchKey. Keep that key as a
+        // compatibility mirror while each END stores its own business day.
+        internal static void SetEndToday(AutomationFlow flow, FlowNode end, DateTime now, bool enabled)
+        {
+            string day = enabled ? "" : DayKey(now, end.DayBoundaryHour);
+            if (enabled) flow.EndLatchDays.Remove(end.Id);
+            else flow.EndLatchDays[end.Id] = day;
+            if (flow.EndNode?.Id == end.Id) flow.DailyLatchKey = day;
+        }
+
         public static void CompleteToday(AutomationFlow flow, DateTime now)
-            => flow.DailyLatchKey = DayKey(now, EndBoundaryHour(flow));
-        /// <summary>有 END 才在当日停止扫描；无 END 完成一轮后立即重新获取条件。</summary>
+        {
+            if (flow.EndNode is { } end) SetEndToday(flow, end, now, enabled: false);
+        }
+
         public static bool IsRunComplete(AutomationFlow flow, DateTime now)
             => IsDailyComplete(flow, now);
-        /// <summary>清除 END 今日标记：到日界时自动清除，用户也可以手动清除后当天重跑。</summary>
+
         public static void ClearDailyLatch(AutomationFlow flow)
-            => flow.DailyLatchKey = "";
-        /// <summary>把 END 今日标记直接写成当前业务日（今日不运行）。</summary>
+        {
+            flow.DailyLatchKey = "";
+            flow.EndLatchDays.Clear();
+        }
+
         public static void LatchToday(AutomationFlow flow, DateTime now)
             => CompleteToday(flow, now);
-        /// <summary>手动切换今日运行状态：true=今日可运行，false=今日不运行。</summary>
+
         public static void SetTodayRun(AutomationFlow flow, DateTime now, bool enabled)
         {
-            if (!HasEnd(flow)) return;
-            if (enabled) { ClearDailyLatch(flow); flow.RunComplete = false; }
-            else { LatchToday(flow, now); flow.RunComplete = true; }
+            if (flow.EndNode is not { } end) return;
+            SetEndToday(flow, end, now, enabled);
+            flow.RunComplete = IsDailyComplete(flow, now);
         }
     }
 

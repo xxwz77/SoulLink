@@ -13,6 +13,7 @@ public static class LifecycleCheck
   FlowRunLifecycle.CompleteRun(f,at,false);Check(f.DailyLatchKey==""&&!f.IsDailyComplete,"无 END 完成清空状态，可再次执行");
 
   var g=new AutomationFlow();var c=new FlowNode{Id="c",Kind=FlowNodeKind.Action};var end=new FlowNode{Id="e",Kind=FlowNodeKind.Terminate,DayBoundaryHour=4};g.Nodes.AddRange(new[]{c,end});
+  g.Edges.Add(new FlowEdge{From=c.Id,To=end.Id});
   FlowRunLifecycle.CompleteRun(g,at,true);
   Console.WriteLine("  END latch="+g.DailyLatchKey+" at="+at.ToString("HH:mm")+" boundary="+PlcLogic.EndBoundaryHour(g));
   Check(PlcLogic.IsDailyComplete(g,new DateTime(2026,11,18,3,59,0)),"END 04:00 前保持今日已执行");

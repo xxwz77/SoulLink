@@ -1,5 +1,7 @@
 using System;
+using System.Diagnostics;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -11,6 +13,7 @@ namespace SoulLink.TaskEdit
     /// ── 启动参数（由主程序传入，用户不需要手敲）──────────────────────
     ///   --port &lt;对外端口&gt;        默认取 config.json 的 settings.webPort
     ///   --internal-port &lt;内部端口&gt; 主程序回环监听端口（反代目标）
+    ///   --parent-pid &lt;PID&gt;     手动恢复网页时，跟随正在运行的主程序退出
     ///   --no-firewall              不调 netsh（测试/无权限环境）
     ///   --check                    只校验配置与端口可用性，不常驻（给主程序探活用）
     ///
@@ -26,8 +29,17 @@ namespace SoulLink.TaskEdit
     /// </summary>
     public static class Program
     {
-        /// <summary>单实例互斥体名（按身份隔离，与主程序同一套 AppIdentity 规则）。</summary>
-        private static string MutexName => @"Local\" + SoulLink.Services.AppIdentity.Name + ".TaskEdit.v1";
+        // DEV and stable ship a helper with the same filename. Scope its lock to its installation.
+        private static string MutexName
+        {
+            get
+            {
+                string directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(SoulLink.Services.AppIdentity.ExeDir))
+                    .ToUpperInvariant();
+                string scope = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(directory)));
+                return @"Local\SoulLink.TaskEdit.v2." + scope;
+            }
+        }
 
         public static int Main(string[] args)
         {
@@ -90,12 +102,19 @@ namespace SoulLink.TaskEdit
                         Console.WriteLine("[TaskEdit] ⚠ 令牌未能写回配置：下次启动会重新生成，请手动记录");
                 }
 
-                var server = new TaskEditServer(config, auth);
-                if (!opts.NoFirewall) { /* Start() 内部按开关调用 WebFirewall */ }
+                using var quit = new ManualResetEventSlim(false);
+                using var parent = opts.ParentPid > 0 ? Process.GetProcessById(opts.ParentPid) : null;
+                if (parent != null)
+                {
+                    if (parent.HasExited) return 0;
+                    parent.Exited += (_, _) => quit.Set();
+                    parent.EnableRaisingEvents = true;
+                }
+
+                var server = new TaskEditServer(config, auth) { ConfigureFirewall = !opts.NoFirewall };
                 if (!server.Start()) return 6;
 
                 // ── 优雅退出：Ctrl+C / Ctrl+Break / 进程关闭 ──
-                using var quit = new ManualResetEventSlim(false);
                 Console.CancelKeyPress += (_, e) =>
                 {
                     e.Cancel = true;    // 阻止默认的强制终止，走我们自己的清理
@@ -132,6 +151,7 @@ namespace SoulLink.TaskEdit
         {
             internal int Port;
             internal int InternalPort;
+            internal int ParentPid;
             internal bool NoFirewall;
             internal bool Check;
         }
@@ -152,6 +172,8 @@ namespace SoulLink.TaskEdit
                 { o.InternalPort = ip; i++; }
                 else if (a.StartsWith("--internal-port=", StringComparison.OrdinalIgnoreCase)
                          && int.TryParse(a.Substring(16), out int ip2)) o.InternalPort = ip2;
+                else if (a.Equals("--parent-pid", StringComparison.OrdinalIgnoreCase) && int.TryParse(next, out int parentPid))
+                { o.ParentPid = parentPid; i++; }
                 else if (a.Equals("--no-firewall", StringComparison.OrdinalIgnoreCase)) o.NoFirewall = true;
                 else if (a.Equals("--check", StringComparison.OrdinalIgnoreCase)) o.Check = true;
             }

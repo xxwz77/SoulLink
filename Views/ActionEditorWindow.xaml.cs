@@ -102,8 +102,6 @@ namespace SoulLink.Views
             if (CloseGenshinCheck != null) CloseGenshinCheck.IsChecked = _result.CloseGenshin;
             if (StopWaitBox != null) StopWaitBox.Text = _result.StopWaitSeconds.ToString();
             BgiQueueCheck.IsChecked = _result.BgiQueueMode != BgiQueueMode.Off;
-            BgiQueueModeCombo.SelectedIndex = _result.BgiQueueMode == BgiQueueMode.Preempt ? 1 : 0;
-            BgiQueueResumeCheck.IsChecked = _result.BgiQueueMode == BgiQueueMode.Preempt && _result.ResumeAfterPreempt;
 
             _ready = true;
             // 会话 ID 不再手工维护：执行时统一按用户名查找当前会话
@@ -339,7 +337,7 @@ namespace SoulLink.Views
             CmdHint.Text = mode == BgiQueueMode.Off
                 ? CommandBuilder.ForTarget(SessionService.BareName(user),
                     string.IsNullOrWhiteSpace(ExeBox.Text) ? "程序路径" : ExeBox.Text.Trim(), CurrentKind, null, arguments)
-                : (mode == BgiQueueMode.Preempt ? "茶包版插队 · " : "茶包版排队 · ") + arguments;
+                : BgiQueueModePresentation.Label(mode) + " · " + arguments;
         }
 
         // ── 启动参数／预设 ───────────────────────────────────────────────────
@@ -445,36 +443,27 @@ namespace SoulLink.Views
             UpdateHints();
         }
 
-        private BgiQueueMode CurrentBgiQueueMode => (_presetIndex == 2 || _presetIndex == 3) && BgiQueueCheck?.IsChecked == true
-            ? (BgiQueueModeCombo.SelectedIndex == 1 ? BgiQueueMode.Preempt : BgiQueueMode.Queue)
-            : BgiQueueMode.Off;
+        private bool CanConfigureBgiQueue => CurrentKind == ActionKind.Launch && _presetIndex is 2 or 3;
+
+        private BgiQueueMode CurrentBgiQueueMode => CanConfigureBgiQueue && BgiQueueCheck?.IsChecked == true
+            ? BgiQueueMode.Preempt : BgiQueueMode.Off;
 
         private void UpdateBgiQueueUi()
         {
             if (!_ready) return;
-            BgiQueuePanel.Visibility = _presetIndex is 2 or 3 ? Visibility.Visible : Visibility.Collapsed;
+            BgiQueuePanel.Visibility = CanConfigureBgiQueue ? Visibility.Visible : Visibility.Collapsed;
             var mode = CurrentBgiQueueMode;
-            BgiQueueModeCombo.Visibility = mode == BgiQueueMode.Off ? Visibility.Collapsed : Visibility.Visible;
-            BgiQueueResumeCheck.Visibility = mode == BgiQueueMode.Preempt ? Visibility.Visible : Visibility.Collapsed;
             LegacyBgiPreparation.Visibility = mode == BgiQueueMode.Off ? Visibility.Visible : Visibility.Collapsed;
             ArgsHint.Text = _presetIndex switch
             {
                 1 => "传入 start：等同于打开 BGI 后点「启动」按钮。",
                 2 when mode != BgiQueueMode.Off => "选择要提交的一条龙方案。",
                 2 => "传入 --startOneDragon：不选名称则执行 BGI 页面上选定的那条；选了名称则执行指定的一条龙。",
-                3 when mode == BgiQueueMode.Preempt => "插队时请选择一个配置组。",
-                3 when mode == BgiQueueMode.Queue => "可以多选配置组，按选择顺序提交。",
+                3 when mode != BgiQueueMode.Off => "此模式只支持一个配置组。",
                 3 => "传入 --startGroups 组名1 组名2…：可多选，BGI 会按顺序执行这些配置组。",
                 4 => "直接把完整参数写进输入框，程序不再添加任何前缀。",
                 _ => "不带任何参数，直接启动程序。"
             };
-            BgiQueueHint.Text = mode switch
-            {
-                BgiQueueMode.Queue => "交给 BetterGI 排队。若当前任务长时间占用，排队可能超时。",
-                BgiQueueMode.Preempt => "优先运行，可中断当前任务。恢复原任务需要 BetterGI 保存续跑位置。",
-                _ => ""
-            };
-            BgiQueueHint.Visibility = mode == BgiQueueMode.Off ? Visibility.Collapsed : Visibility.Visible;
         }
 
         private void BgiQueue_Changed(object sender, RoutedEventArgs e)
@@ -484,7 +473,6 @@ namespace SoulLink.Views
             UpdateHints();
         }
 
-        private void BgiQueueMode_Changed(object sender, SelectionChangedEventArgs e) => BgiQueue_Changed(sender, e);
 
         /// <summary>加载该账号 UserOneDragon 下的一条龙配置名。</summary>
         private void LoadDragonChoices()
@@ -827,6 +815,7 @@ namespace SoulLink.Views
                 ArgsRow.IsEnabled = argsUsed;
                 ArgsRow.Opacity = argsUsed ? 1 : 0.4;
             }
+            UpdateBgiQueueUi();
             UpdateHints();
         }
 
@@ -887,11 +876,11 @@ namespace SoulLink.Views
             if (queueMode != BgiQueueMode.Off)
             {
                 if (!string.Equals(Path.GetFileName(exe), "BetterGI.exe", StringComparison.OrdinalIgnoreCase))
-                { ShowError("茶包版队列通道需要选择 BetterGI.exe。"); return; }
+                { ShowError("茶包助手接口需要选择 BetterGI.exe。"); return; }
                 if (!BgiTaskArguments.TryParseNamedTask(arguments, out _, out var groups))
                 { ShowError(_presetIndex == 2 ? "请选择一条龙方案名称。" : "请至少选择一个配置组。"); return; }
-                if (queueMode == BgiQueueMode.Preempt && groups.Length > 1)
-                { ShowError("插队时请选择一个配置组。多个配置组请选择排队。"); return; }
+                if (groups.Length > 1)
+                { ShowError("茶包助手接口只支持一个配置组。"); return; }
             }
 
             var account = MatchAccount(user);
@@ -913,7 +902,7 @@ namespace SoulLink.Views
             _result.Arguments = arguments;
             _result.Kind = CurrentKind;
             _result.BgiQueueMode = queueMode;
-            _result.ResumeAfterPreempt = queueMode == BgiQueueMode.Preempt && BgiQueueResumeCheck.IsChecked == true;
+            _result.ResumeAfterPreempt = false;
             _result.DelaySeconds = Math.Max(0, delay);
             _result.StopBgiFirst = StopBgiCheck?.IsChecked == true;
             _result.CloseGenshin = CloseGenshinCheck?.IsChecked == true;

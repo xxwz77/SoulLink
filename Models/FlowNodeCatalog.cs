@@ -51,15 +51,15 @@ namespace SoulLink.Models
         internal const string BgiQueueOff = "Off";
         internal const string BgiQueueNormal = "Queue";
         internal const string BgiQueuePreempt = "Preempt";
+        internal const string BgiQueueAfterGroup = "AfterGroup";
 
         public static string LastAddError = "";
         private static readonly Dictionary<FlowNodeType, FlowNodeDef> Map = new();
         private static FlowParamDef P(string key,string label,string value="",FlowParamKind kind=FlowParamKind.Text,string hint="",bool required=true,params string[] options)
             => new(){Key=key,Label=label,Default=value,Kind=kind,Hint=hint,Required=required,Options=options.ToList()};
-        private static FlowParamDef BgiQueueOption() => P(BgiQueueModeKey, "启用茶包版队列通道",
-            BgiQueueOff, FlowParamKind.BgiQueueMode, "排队等待现有任务。插队可中断当前任务。动作成功表示已提交。", false);
-        internal static FlowParamDef BgiQueueResumeOption { get; } = P(BgiQueueResumeKey, "插队结束后恢复原任务",
-            "false", FlowParamKind.Bool, "BetterGI 确认保存了可恢复的位置后，才会从该位置继续。", false);
+        internal static bool IsBgiAssistantEnabled(string mode) => mode is BgiQueuePreempt or BgiQueueNormal or BgiQueueAfterGroup;
+        private static FlowParamDef BgiQueueOption() => P(BgiQueueModeKey, "茶包助手接口",
+            BgiQueueOff, FlowParamKind.BgiQueueMode, "茶包版不重启 BGI 切换任务", false, "打断立即执行|Preempt");
         private static void D(FlowNodeType type,FlowNodeKind kind,string title,string desc,string glyph="\uE8B7",params FlowParamDef[] ps)
         {
             try
@@ -97,8 +97,8 @@ namespace SoulLink.Models
             D(FlowNodeType.TrigInterval,FlowNodeKind.Condition,"定时·间隔","每到间隔时满足一次，随后恢复不满足","\uE916",P("intervalSeconds","间隔秒","600",FlowParamKind.Number));
             D(FlowNodeType.TrigSessionOnline,FlowNodeKind.Condition,"会话在线","目标账号的会话当前在线","\uE7EE");
             D(FlowNodeType.TrigManual,FlowNodeKind.Condition,"手动","仅点击「立即运行」时满足","\uE768");
-            D(FlowNodeType.TrigLogMatch,FlowNodeKind.Condition,"日志匹配","日志出现一次即锁存并触发，动作执行成功后清空；不依赖最近多少秒","\uE8A5",
-                P("pattern","匹配内容"),P("isRegex","按正则匹配","false",FlowParamKind.Bool),P("withinSeconds","最近多少秒","10",FlowParamKind.Number),
+            D(FlowNodeType.TrigLogMatch,FlowNodeKind.Condition,"日志匹配","只匹配窗口内的新日志；提交动作后，同一段日志不会再触发。","\uE8A5",
+                P("pattern","匹配内容"),P("isRegex","按正则匹配","false",FlowParamKind.Bool),P("withinSeconds","最近多少秒","10",FlowParamKind.Number,"仅匹配此时间内的新日志，执行失败也需要等待下一段匹配日志。"),
                 P("level","只匹配级别","",FlowParamKind.Select,"",false,"全部|","INF|INF","WRN|WRN","ERR|ERR"));
             D(FlowNodeType.TrigBgiIdle,FlowNodeKind.Condition,"BGI 空闲","BGI 在运行且日志持续 N 秒未更新","\uE916",P("idleSeconds","空闲秒数","300",FlowParamKind.Number));
             D(FlowNodeType.CondBgiRunning,FlowNodeKind.Condition,"BGI 是否运行","检查目标账号 BGI 进程状态","\uE916",P("expect","期望在运行","true",FlowParamKind.Bool));
@@ -132,9 +132,9 @@ namespace SoulLink.Models
             D(FlowNodeType.ActStopBgi,FlowNodeKind.Action,"停止 BGI","优先目标账号停止热键；超时可能结束目标 BGI 进程","\uE71A");
             D(FlowNodeType.ActStartBgi,FlowNodeKind.Action,"启动 BGI","在目标会话启动 BetterGI；成功指启动请求已接受","\uE768",P("args","启动参数","",required:false));
             D(FlowNodeType.ActStartOneDragon,FlowNodeKind.Action,"执行一条龙","按所选通道提交一条龙","\uE8FD",
-                P("name","一条龙名称","",FlowParamKind.OneDragonPicker,"启用队列通道时请选择具体方案。",false), BgiQueueOption(), BgiQueueResumeOption);
+                P("name","一条龙名称","",FlowParamKind.OneDragonPicker,"勾选茶包助手接口时请选择具体方案。",false), BgiQueueOption());
             D(FlowNodeType.ActStartGroups,FlowNodeKind.Action,"执行配置组","按所选通道提交配置组","\uE8FD",
-                P("groups","配置组名","",FlowParamKind.ScriptGroupPicker,"从当前账号的 BGI 配置组中选择"), BgiQueueOption(), BgiQueueResumeOption);
+                P("groups","配置组名","",FlowParamKind.ScriptGroupPicker,"从当前账号的 BGI 配置组中选择"), BgiQueueOption());
             D(FlowNodeType.ActCloseGenshin,FlowNodeKind.Action,"关闭原神","关闭目标会话的 YuanShen.exe","\uE711");
             // ★★ 2.17.37：坐标改为"选一张截图 → 图上点选 → 按目标分辨率自动换算" ★★
             //

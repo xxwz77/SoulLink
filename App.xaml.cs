@@ -172,8 +172,6 @@ namespace SoulLink
             }
 
             base.OnStartup(e);
-            if (!CloudUpdater.IsDevelopmentBuild)
-                _ = Task.Run(() => InstallLayout.TryOrganize(AppIdentity.ExeDir));
 
             // ★ 用户要求：关闭应用就必须立刻停止所有自动化。
             //   原来没有 OnExit，调度器的后台 Task 会继续跑完一个流程
@@ -696,6 +694,7 @@ namespace SoulLink
                 try
                 {
                     AccountStateCenter.Start(Config);
+                    BgiDataCenter.StartInventory();
                     Breadcrumb("AccountStateCenter started");
                 }
                 catch (Exception ex)
@@ -793,6 +792,7 @@ namespace SoulLink
 
         protected override void OnExit(ExitEventArgs e)
         {
+            BgiDataCenter.StopInventory();
             // ★ 兜底：任何路径退出都要把用户的系统设置还原，
             //   绝不能把「指针加速」留在关闭状态（这是污染系统设置）。
             try { Services.PointerAcceleration.ForceRestore(); } catch { }

@@ -47,7 +47,7 @@ namespace SoulLink.Services
                 if (n.Type is FlowNodeType.ActStartOneDragon or FlowNodeType.ActStartGroups)
                 {
                     string mode = n.Get(FlowNodeCatalog.BgiQueueModeKey, FlowNodeCatalog.BgiQueueOff);
-                    if (mode is not (FlowNodeCatalog.BgiQueueOff or FlowNodeCatalog.BgiQueueNormal or FlowNodeCatalog.BgiQueuePreempt))
+                    if (mode is not (FlowNodeCatalog.BgiQueueOff or FlowNodeCatalog.BgiQueueNormal or FlowNodeCatalog.BgiQueuePreempt or FlowNodeCatalog.BgiQueueAfterGroup))
                         Field(n, FlowNodeCatalog.BgiQueueModeKey, "「" + n.Title + "」的队列模式无效，请重新选择");
                     else if (mode != FlowNodeCatalog.BgiQueueOff && n.Type == FlowNodeType.ActStartOneDragon &&
                              string.IsNullOrWhiteSpace(n.Get("name").Trim().Trim('"')))
@@ -102,11 +102,12 @@ namespace SoulLink.Services
             var ends=flow.Nodes.Where(n=>n.Kind==FlowNodeKind.Terminate).ToList();
             if (ends.Count == 0 && flow.Nodes.Any(n => n.Kind == FlowNodeKind.Action))
                 r.Issues.Add(new Issue { Message = "未设置「当天完成」：流程会循环执行，完成后重新获取条件" });
-            if(ends.Count>1)Error(null,"每个流程最多一个「当天完成」，避免部分动作尚未执行就停止");
-            if(ends.Count==1)
-                foreach(var n in flow.Nodes.Where(n=>n.Kind==FlowNodeKind.Action))
-                    if(n.Id!=ends[0].Id&&!FlowGraphRules.CanReach(flow,n.Id,ends[0].Id))
-                        r.Issues.Add(new Issue{Node=n,Message="动作「"+n.Title+"」不在「当天完成」前面；到达完成后，这个动作今天不会再执行"});
+            if (ends.Count > 1)
+            {
+                var paths = PlcLogic.ConnectedPaths(flow);
+                foreach (var group in ends.GroupBy(end => paths[end.Id]).Where(group => group.Count() > 1))
+                    Error(group.Last(), "同一组相连的流程最多一个「当天完成」，独立流程可以各自添加");
+            }
             return r;
         }
         private static bool UsesBgi(FlowNodeType t)=>t==FlowNodeType.ActStartBgi||t==FlowNodeType.ActStartOneDragon||t==FlowNodeType.ActStartGroups||t==FlowNodeType.ActStopBgi;

@@ -1,12 +1,9 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
 
 namespace SoulLink.Services
 {
@@ -53,74 +50,6 @@ namespace SoulLink.Services
             catch (Exception) { detail = "JSON 格式无效"; return ""; }
         }
 
-        /// <summary>取 YAML 里**最外层**的 cookie（account 级），跳过 os 段里缩进更深的空值。</summary>
-        internal static string YamlCookie(string yaml)
-        {
-            if (string.IsNullOrWhiteSpace(yaml)) return "";
-            string best = ""; int bestIndent = int.MaxValue;
-            foreach (string raw in yaml.Split('\n'))
-            {
-                string line = raw.TrimEnd('\r');
-                if (line.Length == 0) continue;
-                int i = line.IndexOf("cookie", StringComparison.OrdinalIgnoreCase);
-                if (i < 0 || i >= 32) continue;
-                if (line.Substring(0, i).Trim().Length != 0) continue;      // 前缀必须是纯空白
-                string rest = line.Substring(i + 6).TrimStart();
-                if (rest.Length == 0 || rest[0] != ':') continue;           // 必须是 cookie:
-                string value = Unquote(rest.Substring(1).Trim());
-                if (value.Length == 0) continue;
-                if (i < bestIndent) { bestIndent = i; best = value; }
-            }
-            return best;
-        }
-
-        /// <summary>取 ABGI 账号 YAML 的 `abgi.name`（没有就用文件名）。</summary>
-        internal static string YamlAbgiName(string yaml, string fallback = "")
-        {
-            if (!string.IsNullOrWhiteSpace(yaml))
-            {
-                bool inAbgi = false;
-                foreach (string raw in yaml.Split('\n'))
-                {
-                    string line = raw.TrimEnd('\r');
-                    if (line.Trim().Length == 0) continue;
-                    int indent = line.Length - line.TrimStart().Length;
-                    string trimmed = line.Trim();
-                    if (indent == 0) { inAbgi = trimmed.StartsWith("abgi:", StringComparison.Ordinal); continue; }
-                    if (!inAbgi) continue;
-                    if (trimmed.StartsWith("name:", StringComparison.Ordinal))
-                    {
-                        string value = Unquote(trimmed.Substring(5).Trim());
-                        if (value.Length > 0) return value.Length > 32 ? value.Substring(0, 32) : value;
-                    }
-                }
-            }
-            return fallback.Length > 32 ? fallback.Substring(0, 32) : fallback;
-        }
-
-        private static string Unquote(string value)
-        {
-            if (value.Length >= 2 && ((value[0] == '"' && value[^1] == '"') || (value[0] == '\'' && value[^1] == '\'')))
-                return value.Substring(1, value.Length - 2).Trim();
-            return value.Trim();
-        }
-
-        private static void AddLoginResultExtras(Target target, string rootDir)
-        {
-            try
-            {
-                string file = Path.Combine(rootDir, "mihoyo_login_result.txt");
-                if (!File.Exists(file)) return;
-                foreach (var pair in ParseCookiePairs(SafeRead(file)))
-                {
-                    string name = pair.Key.ToLowerInvariant();
-                    if (name is "stoken" or "stuid" or "ltoken" or "ltuid" or "mid" or "device_id")
-                        target.ExtraPairs.Add(pair);
-                }
-            }
-            catch { }
-        }
-
         internal static string SafeRead(string path)
         {
             try
@@ -130,13 +59,6 @@ namespace SoulLink.Services
                 return File.ReadAllText(path, Encoding.UTF8);
             }
             catch { return ""; }
-        }
-
-        private static string Get(List<KeyValuePair<string, string>> pairs, string name)
-        {
-            foreach (var pair in pairs)
-                if (string.Equals(pair.Key, name, StringComparison.OrdinalIgnoreCase)) return pair.Value;
-            return "";
         }
 
         // ── 键名映射（旧 → 新）──────────────────────────────────────────
@@ -149,9 +71,6 @@ namespace SoulLink.Services
         {
             var credential = new MiyousheCredential { Region = region };
             var all = ParseCookiePairs(target.CookieText);
-            foreach (var extra in target.ExtraPairs)
-                if (!all.Any(p => string.Equals(p.Key, extra.Key, StringComparison.OrdinalIgnoreCase)))
-                    all.Add(extra);
 
             // 旧名 → 字段；同时接受 v2 旧数据（如果用户之前扫码存的）
             credential.LToken = FirstOf(all, "ltoken_v2", "ltoken");

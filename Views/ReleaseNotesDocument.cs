@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Documents;
 
@@ -7,6 +8,13 @@ namespace SoulLink.Views
 {
     internal static class ReleaseNotesDocument
     {
+        private static readonly Regex MarkdownAddress = new(
+            @"!?\[([^\]\r\n]*)\]\([^\r\n)]*\)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+        private static readonly Regex PlainAddress = new(
+            @"(?:https?://|www\.|//)[^\s<>()\[\]""'`，。；、]+",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
         internal static string ReadHistory()
         {
             using var stream = typeof(ReleaseNotesDocument).Assembly.GetManifestResourceStream("SoulLink.ReleaseNotes.md");
@@ -24,7 +32,7 @@ namespace SoulLink.Views
             using var reader = new StringReader(string.IsNullOrWhiteSpace(markdown) ? emptyMessage : markdown);
             while (reader.ReadLine() is { } raw)
             {
-                var line = raw.Trim();
+                var line = HideWebAddresses(raw).Trim();
                 if (line.Length == 0 || line == "# 更新说明") continue;
                 bool heading = line.StartsWith("## ", StringComparison.Ordinal) || line.StartsWith("### ", StringComparison.Ordinal);
                 bool bullet = line.StartsWith("- ", StringComparison.Ordinal) || line.StartsWith("* ", StringComparison.Ordinal);
@@ -49,6 +57,9 @@ namespace SoulLink.Views
             }
             return document;
         }
+
+        internal static string HideWebAddresses(string line)
+            => PlainAddress.Replace(MarkdownAddress.Replace(line, "$1"), "");
 
         private static void AddText(Paragraph paragraph, string value)
         {

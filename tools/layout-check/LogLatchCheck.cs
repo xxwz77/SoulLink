@@ -25,9 +25,9 @@ public static class LogLatchCheck
         public readonly List<LogLineRef> Tail = new();
         long _next = 1;
         public long Seq { get; private set; }
-        public void Append(string text, string level = "INF")
+        public void Append(DateTime at, string text, string level = "INF")
         {
-            var line = new LogLineRef(_next++, level, text);
+            var line = new LogLineRef(_next++, at, level, text);
             Tail.Add(line);
             Seq = _next - 1;
         }
@@ -89,7 +89,7 @@ public static class LogLatchCheck
             await Scan();
             Check(ran == 0, "用例1/4：空尾窗建立游标，动作不执行");
 
-            log.Append(LogLine(cur, "INF", "任务结束"));
+            log.Append(cur, "任务结束");
             await Scan();
             Check(ran == 1, "用例1：日志出现一次 → 动作执行一次");
 
@@ -97,12 +97,53 @@ public static class LogLatchCheck
             await Scan();
             Check(ran == 1, "用例3：动作执行后再扫（无新日志）→ 不重复执行（消费确认）");
 
-            log.Append(LogLine(cur.AddSeconds(5), "INF", "任务结束"));
+            cur = cur.AddSeconds(5);
+            log.Append(cur, "任务结束");
             await Scan();
             Check(ran == 2, "用例4：同一条日志再出现一次 → 再次执行（两次）");
         }
 
-        // ── 用例 2：日志出现一次，中间隔了很多轮（等别的条件）→ 仍然记得，最终执行 ──
+        foreach (var seconds in new[] { 0, 5, 20, 3600 })
+        {
+            var flow = Flow(FlowNodeType.TrigLogMatch, withEnd: false);
+            flow.FindNode("log")!.Set("withinSeconds", "1");
+            var delay = new FlowNode { Id = "delay", Kind = FlowNodeKind.Action, Type = FlowNodeType.ActDelay };
+            delay.Set("seconds", seconds.ToString(CultureInfo.InvariantCulture));
+            flow.Nodes.Add(delay);
+            flow.Edges.Clear();
+            flow.Edges.Add(new FlowEdge { From = "log", To = "delay" });
+            flow.Edges.Add(new FlowEdge { From = "delay", To = "act" });
+            var log = new LogStream();
+            int ran = 0;
+            DateTime cur = now;
+            Task<FlowRunner.RunResult> Scan() => PlcScanEngine.ScanAsync(flow,
+                n => Task.FromResult<PlcSignal>(LogLatch.Scan(flow, n, log.View(), log.Seq, cur, mutable: true)),
+                _ => { ran++; return Task.FromResult(new FlowActionResult { Ok = true }); }, now: cur);
+
+            await Scan();
+            log.Append(cur, "任务结束");
+            await Scan();
+            if (seconds > 1)
+            {
+                cur = cur.AddSeconds(seconds - 1);
+                await Scan();
+                Check(ran == 0 && flow.DelayUntil["delay"] == now.AddSeconds(seconds),
+                    $"日志过期后，等待 {seconds} 秒的截止时间保留");
+                cur = now.AddSeconds(seconds);
+                await Scan();
+                Check(ran == 1, $"等待 {seconds} 秒到期立即放行");
+            }
+            cur = cur.AddSeconds(6);
+            await Scan();
+            Check(ran == 1 && !flow.DelayUntil.ContainsKey("delay"), $"1 秒窗口命中后等待 {seconds} 秒，只执行一次");
+            log.Append(cur, "任务结束");
+            await Scan();
+            cur = cur.AddSeconds(seconds);
+            await Scan();
+            Check(ran == 2, $"第二条新日志再次完成 {seconds} 秒延时");
+        }
+
+        // 其他条件可以在日志窗口内放行，逾期事件不再提交。
         {
             var flow = FlowWithGate();
             var log = new LogStream();
@@ -115,21 +156,79 @@ public static class LogLatchCheck
                 now: cur);
 
             await Scan();                       // 空扫建游标
-            log.Append(LogLine(cur, "INF", "任务结束"));
+            log.Append(cur, "任务结束");
             await Scan();                       // 日志命中锁存，但 gate=false → 不执行
-            Check(ran == 0 && flow.LogTriggers.TryGetValue("log", out var st) && st.Events.Count > 0,
+            Check(ran == 0 && flow.SatisfiedContacts.Contains("log"),
                 "用例2：日志命中后事件被锁存（等别的条件）");
 
-            // 中间隔很多轮，gate 一直 false —— 事件不丢。
-            for (int i = 0; i < 50; i++) { cur = cur.AddSeconds(1); await Scan(); }
-            Check(ran == 0, "用例2：隔 50 轮扫描（gate 仍 false）→ 事件仍被记住、不丢");
-
+            cur = cur.AddSeconds(11);
             gate = true;
             await Scan();
-            Check(ran == 1, "用例2：其它条件凑齐 → 动作最终执行（旧实现做不到：时间窗早过期）");
+            Check(ran == 1 && flow.LogTriggers["log"].Events.Count == 0, "窗口内已命中的触点锁存，后续条件可以在窗口结束后放行");
+
+            gate = false;
+            log.Append(cur, "任务结束");
+            await Scan();
+            cur = cur.AddSeconds(10);
+            gate = true;
+            await Scan();
+            Check(ran == 2, "锁存释放后，新日志可再次触发");
 
             await Scan();
-            Check(ran == 1, "用例3（连带）：消费后不再重复执行");
+            Check(ran == 2, "用例3（连带）：消费后不再重复执行");
+        }
+
+        {
+            var flow = Flow(FlowNodeType.TrigLogMatch, withEnd: true);
+            var log = new LogStream();
+            int attempts = 0;
+            DateTime cur = now;
+            Task<FlowRunner.RunResult> Scan() => PlcScanEngine.ScanAsync(flow,
+                n => Task.FromResult<PlcSignal>(LogLatch.Scan(flow, n, log.View(), log.Seq, cur, mutable: true)),
+                _ => { attempts++; return Task.FromResult(new FlowActionResult { Ok = false, Message = "接管冲突" }); }, now: cur);
+            await Scan();
+            log.Append(cur.AddSeconds(-11), "任务结束");
+            await Scan();
+            Check(attempts == 0, "新读到但发生于窗口之前的日志不触发");
+            log.Append(cur.AddSeconds(-1), "任务结束");
+            log.Append(cur, "任务结束");
+            await Scan();
+            for (int i = 0; i < 12; i++) { cur = cur.AddSeconds(1); await Scan(); }
+            Check(attempts == 1 && flow.TodayCounts(cur).fail == 1 && flow.DailyLatchKey == "",
+                "同一段日志失败只计一次，且不误标当天完成");
+            log.Append(cur, "任务结束");
+            await Scan();
+            Check(attempts == 2 && flow.TodayCounts(cur).fail == 2, "下一段新日志可再次触发");
+
+            log.Append(cur.AddMilliseconds(10), "任务结束");
+            await Scan();
+            Check(attempts == 2, "扫描开始后写入的日志暂不消费");
+            cur = cur.AddSeconds(1);
+            await Scan();
+            Check(attempts == 3, "随后扫描可以消费该日志");
+        }
+
+        {
+            var flow = Flow(FlowNodeType.TrigLogMatch, withEnd: false);
+            var delay = new FlowNode { Id = "delay", Kind = FlowNodeKind.Action, Type = FlowNodeType.ActDelay };
+            delay.Set("seconds", "20");
+            flow.Nodes.Add(delay);
+            flow.Nodes.Add(new FlowNode { Id = "finish", Kind = FlowNodeKind.Action, Type = FlowNodeType.ActRunAction });
+            flow.Edges.Add(new FlowEdge { From = "act", To = "delay" });
+            flow.Edges.Add(new FlowEdge { From = "delay", To = "finish" });
+            var log = new LogStream();
+            var invocations = new List<string>();
+            DateTime cur = now;
+            Task<FlowRunner.RunResult> Scan() => PlcScanEngine.ScanAsync(flow,
+                n => Task.FromResult<PlcSignal>(LogLatch.Scan(flow, n, log.View(), log.Seq, cur, mutable: true)),
+                n => { invocations.Add(n.Id); return Task.FromResult(new FlowActionResult { Ok = true }); }, now: cur);
+            await Scan();
+            log.Append(cur, "任务结束");
+            await Scan();
+            cur = cur.AddSeconds(20);
+            await Scan();
+            await Scan();
+            Check(string.Join(",", invocations) == "act,finish" && flow.RunCount == 1, "触发窗口到期不打断已提交的同一轮流程");
         }
 
         // ── 用例 5：有 END 的流程当天完成后 → 新日志不再触发 ──
@@ -144,11 +243,12 @@ public static class LogLatchCheck
                 now: cur);
 
             await Scan();                       // 空扫建游标
-            log.Append(LogLine(cur, "INF", "任务结束"));
+            log.Append(cur, "任务结束");
             await Scan();                       // 命中 → 执行 → 收尾写 END 日界锁存
             Check(ran == 1 && flow.DailyLatchKey == "2026-11-18", "用例5：有 END 命中执行一次并写日界锁存");
 
-            log.Append(LogLine(cur.AddSeconds(5), "INF", "任务结束"));
+            cur = cur.AddSeconds(5);
+            log.Append(cur, "任务结束");
             await Scan();                       // 新日志到达，但当日已完成 → 不再判断
             Check(ran == 1, "用例5：有 END 当天完成后，新日志不再触发（日界锁存未被破坏）");
         }

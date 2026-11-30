@@ -4,19 +4,16 @@
         xmlns:ctl="clr-namespace:SoulLink.Controls"
         Title="SoulLink · 自动化流程" Width="1180" Height="820" MinWidth="1080" MinHeight="740"
         WindowStartupLocation="CenterOwner"
-        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        WindowStyle="None" Background="{DynamicResource DialogSurface}"
         ShowInTaskbar="True" FontFamily="{StaticResource UiFont}"
-        ResizeMode="CanResize"
+        ResizeMode="CanResize" StateChanged="EditorWindow_StateChanged"
         FocusManager.FocusedElement="{Binding ElementName=NameBox}">
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="0" ResizeBorderThickness="6" GlassFrameThickness="0" CornerRadius="0" />
+    </WindowChrome.WindowChrome>
 
     <Grid>
-        <!-- ★ 去掉了窗口外围的黑色投影（用户要求）。
-             原来有 Margin=14 + DropShadowEffect，在窗口四周形成一圈黑边。 -->
-
-        <!-- ★ 必须给一个不透明背景：AllowsTransparency=True 时，
-             若这里透明，会看到下层窗口（含 RDP 原生控件），
-             看起来像"边框没做好"。 -->
-        <Border CornerRadius="18" BorderBrush="{DynamicResource StrokeMid}" BorderThickness="1"
+        <Border BorderBrush="{DynamicResource StrokeMid}" BorderThickness="1"
                 ClipToBounds="True" Background="{DynamicResource DialogSurface}">
 
             <Grid Background="{DynamicResource DialogUnderlay}">
@@ -59,10 +56,27 @@
                                       Checked="EnabledCheck_Changed" Unchecked="EnabledCheck_Changed" />
                         </StackPanel>
 
-                        <Button Grid.Column="2" Style="{StaticResource WindowButton}" Height="30"
-                                VerticalAlignment="Center" Click="Close_Click">
-                            <TextBlock Text="&#xE8BB;" FontFamily="Segoe MDL2 Assets" FontSize="10" />
-                        </Button>
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button Height="30" Click="ToggleMaximize_Click">
+                                <Button.Style>
+                                    <Style TargetType="Button" BasedOn="{StaticResource WindowButton}">
+                                        <Setter Property="ToolTip" Value="最大化" />
+                                        <Setter Property="AutomationProperties.Name" Value="最大化" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding WindowState, RelativeSource={RelativeSource AncestorType={x:Type Window}}}" Value="Maximized">
+                                                <Setter Property="ToolTip" Value="还原" />
+                                                <Setter Property="AutomationProperties.Name" Value="还原" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Button.Style>
+                                <TextBlock x:Name="MaximizeIcon" Text="&#xE922;" FontFamily="Segoe MDL2 Assets" FontSize="10" />
+                            </Button>
+                            <Button Style="{StaticResource WindowButton}" Height="30" Click="Close_Click"
+                                    ToolTip="关闭" AutomationProperties.Name="关闭">
+                                <TextBlock Text="&#xE8BB;" FontFamily="Segoe MDL2 Assets" FontSize="10" />
+                            </Button>
+                        </StackPanel>
                     </Grid>
 
                     <!-- ══════════ 主体：左模块库 | 中画布 | 右属性 ══════════ -->
@@ -114,31 +128,36 @@
                         <Border Grid.Column="2" CornerRadius="14" Background="{DynamicResource FieldBackground}"
                                 BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1" ClipToBounds="True">
                             <Grid>
-                                <!-- 网格背景 -->
-                                <Rectangle>
-                                    <Rectangle.Fill>
-                                        <DrawingBrush TileMode="Tile" Viewport="0,0,24,24"
-                                                      ViewportUnits="Absolute">
-                                            <DrawingBrush.Drawing>
-                                                <GeometryDrawing>
-                                                    <GeometryDrawing.Geometry>
-                                                        <GeometryGroup>
-                                                            <LineGeometry StartPoint="0,0" EndPoint="0,24" />
-                                                            <LineGeometry StartPoint="0,0" EndPoint="24,0" />
-                                                        </GeometryGroup>
-                                                    </GeometryDrawing.Geometry>
-                                                    <GeometryDrawing.Pen>
-                                                        <Pen Brush="{DynamicResource StrokeSoft}" Thickness="1" />
-                                                    </GeometryDrawing.Pen>
-                                                </GeometryDrawing>
-                                            </DrawingBrush.Drawing>
-                                        </DrawingBrush>
-                                    </Rectangle.Fill>
-                                </Rectangle>
-
                                 <ScrollViewer x:Name="CanvasScroll" HorizontalScrollBarVisibility="Auto"
-                                              VerticalScrollBarVisibility="Auto">
-                                    <ctl:FlowCanvas x:Name="Canvas" />
+                                              VerticalScrollBarVisibility="Auto" Loaded="CanvasScroll_Loaded"
+                                              PreviewMouseWheel="CanvasScroll_PreviewMouseWheel"
+                                              PreviewMouseLeftButtonDown="CanvasScroll_PreviewMouseLeftButtonDown"
+                                              PreviewMouseMove="CanvasScroll_PreviewMouseMove"
+                                              PreviewMouseLeftButtonUp="CanvasScroll_PreviewMouseLeftButtonUp"
+                                              LostMouseCapture="CanvasScroll_LostMouseCapture">
+                                    <Border x:Name="CanvasBoard" Padding="720" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <Border.LayoutTransform>
+                                            <ScaleTransform x:Name="CanvasScale" />
+                                        </Border.LayoutTransform>
+                                        <Border.Background>
+                                            <DrawingBrush TileMode="Tile" Viewport="0,0,24,24" ViewportUnits="Absolute">
+                                                <DrawingBrush.Drawing>
+                                                    <GeometryDrawing>
+                                                        <GeometryDrawing.Geometry>
+                                                            <GeometryGroup>
+                                                                <LineGeometry StartPoint="0,0" EndPoint="0,24" />
+                                                                <LineGeometry StartPoint="0,0" EndPoint="24,0" />
+                                                            </GeometryGroup>
+                                                        </GeometryDrawing.Geometry>
+                                                        <GeometryDrawing.Pen>
+                                                            <Pen Brush="{DynamicResource StrokeSoft}" Thickness="1" />
+                                                        </GeometryDrawing.Pen>
+                                                    </GeometryDrawing>
+                                                </DrawingBrush.Drawing>
+                                            </DrawingBrush>
+                                        </Border.Background>
+                                        <ctl:FlowCanvas x:Name="Canvas" />
+                                    </Border>
                                 </ScrollViewer>
 
                                 <!-- 画笔状态单独一行，绝不覆盖底部“能否运行”的校验提示 -->
@@ -168,23 +187,15 @@
                                             </Style>
                                         </ToggleButton.Style>
                                     </ToggleButton>
-                                    <Border Margin="8,0,0,0" Padding="10,8" CornerRadius="8"
-                                            Background="{DynamicResource PopupBackground}" BorderBrush="{DynamicResource StrokeMid}" BorderThickness="1"
-                                            VerticalAlignment="Center" IsHitTestVisible="False">
-                                        <TextBlock Text="依次点击起点和目标 · 也可拖拽 · Esc 退出" FontSize="10.5"
-                                                   Foreground="{DynamicResource TextPrimary}" />
-                                        <Border.Style>
-                                            <Style TargetType="Border">
-                                                <Setter Property="Visibility" Value="Collapsed" />
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding IsChecked, ElementName=PaintModeToggle}" Value="True">
-                                                        <Setter Property="Visibility" Value="Visible" />
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </Border.Style>
-                                    </Border>
+                                    <Button Style="{StaticResource GhostButton}" Margin="8,0,0,0" Padding="12,8"
+                                            Content="自动排列" ToolTip="按连线从上到下排列节点，独立流程分开摆放"
+                                            Click="ArrangeDiagram_Click" />
                                 </StackPanel>
+                                <Button x:Name="CanvasZoomButton" Style="{StaticResource GhostButton}"
+                                        HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,12,24,0"
+                                        Padding="8,8" MinWidth="54" Panel.ZIndex="3" Content="100%"
+                                        AutomationProperties.Name="还原画布缩放"
+                                        ToolTip="Alt + 滚轮缩放，按住空白处拖动画布。点击还原为 100%" Click="ResetCanvasZoom_Click" />
 
                                 <!-- 空状态提示 -->
                                 <StackPanel x:Name="EmptyHint" VerticalAlignment="Center"
@@ -258,11 +269,15 @@
 
                     <Grid Grid.Row="2" Margin="24,12,24,18">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                        <Button Grid.Column="0" x:Name="ValidateHint" HorizontalAlignment="Left" HorizontalContentAlignment="Left"
-                                MaxWidth="590" Padding="0" Background="Transparent" BorderThickness="0"
-                                Foreground="{DynamicResource TextMuted}" Cursor="Arrow" ToolTip="点击可定位到相关模块" Click="ValidateHint_Click">
-                            <TextBlock TextWrapping="Wrap" TextTrimming="CharacterEllipsis" Text="" />
-                        </Button>
+                        <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                            <TextBlock x:Name="MergeNoticeText" Visibility="Collapsed" FontSize="11"
+                                       Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" Margin="0,0,8,4" />
+                            <Button x:Name="ValidateHint" HorizontalAlignment="Left" HorizontalContentAlignment="Left"
+                                    MaxWidth="590" Padding="0" Background="Transparent" BorderThickness="0"
+                                    Foreground="{DynamicResource TextMuted}" Cursor="Arrow" ToolTip="点击可定位到相关模块" Click="ValidateHint_Click">
+                                <TextBlock TextWrapping="Wrap" TextTrimming="CharacterEllipsis" Text="" />
+                            </Button>
+                        </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal">
                             <Button Style="{StaticResource GhostButton}" Padding="16,9" Click="DeleteFlow_Click"><TextBlock Text="删除流程" FontSize="12" /></Button>
                             <Button Style="{StaticResource GhostButton}" Padding="16,9" Margin="10,0,0,0" Click="RunNow_Click"><TextBlock Text="立即运行" FontSize="12" /></Button>

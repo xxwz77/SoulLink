@@ -121,6 +121,7 @@ namespace SoulLink.TaskEdit
   /* 绑定：只写回**原本就存在**的键（不新造）。 */
   TE.group.bindSettings = function (cfg) {
     var c = TE.el('canvas');
+    TE.bindSettingCards(TE.el('sec-config'));
 
     TE.$$('[data-cfg]', c).forEach(function (inp) {
       inp.addEventListener('change', function () {

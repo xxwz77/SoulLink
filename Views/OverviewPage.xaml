@@ -45,6 +45,7 @@
             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
             <Setter Property="VerticalContentAlignment" Value="Stretch" />
             <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
             <Setter Property="AutomationProperties.Name" Value="{Binding Summary.AccessibleName}" />
             <Setter Property="Template">
                 <Setter.Value>
@@ -62,7 +63,7 @@
                             <Trigger Property="IsSelected" Value="True">
                                 <Setter TargetName="RowPlate" Property="Background" Value="{DynamicResource DesktopSelection}" />
                             </Trigger>
-                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                            <Trigger Property="IsKeyboardFocused" Value="True">
                                 <Setter TargetName="RowPlate" Property="BorderBrush" Value="{DynamicResource DesktopAccent}" />
                             </Trigger>
                         </ControlTemplate.Triggers>
@@ -83,25 +84,27 @@
             <Setter Property="FontSize" Value="12" />
             <Setter Property="FontWeight" Value="SemiBold" />
         </Style>
-        <Style x:Key="MoraCompositionLink" TargetType="Button">
-            <Setter Property="HorizontalAlignment" Value="Left" />
-            <Setter Property="Foreground" Value="{DynamicResource DesktopAccent}" />
+        <Style x:Key="MoraCompositionHoverTarget" TargetType="Label">
+            <Setter Property="Focusable" Value="True" />
+            <Setter Property="IsTabStop" Value="True" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
             <Setter Property="FontSize" Value="12" />
             <Setter Property="FontWeight" Value="SemiBold" />
-            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Cursor" Value="Help" />
             <Setter Property="Template">
                 <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="LinkFocus" BorderThickness="1" BorderBrush="Transparent" CornerRadius="3"
-                                Margin="-1" Background="Transparent">
-                            <ContentPresenter />
+                    <ControlTemplate TargetType="Label">
+                        <Border x:Name="HoverPlate" CornerRadius="3" Background="Transparent">
+                            <ContentPresenter Margin="{TemplateBinding Padding}" />
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="LinkFocus" Property="Background" Value="{DynamicResource HoverFill}" />
+                                <Setter TargetName="HoverPlate" Property="Background" Value="{DynamicResource HoverFill}" />
                             </Trigger>
                             <Trigger Property="IsKeyboardFocused" Value="True">
-                                <Setter TargetName="LinkFocus" Property="BorderBrush" Value="{DynamicResource DesktopAccent}" />
+                                <Setter TargetName="HoverPlate" Property="Background" Value="{DynamicResource DesktopSelection}" />
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -265,16 +268,17 @@
                                                     <TextBlock Text="{Binding Summary.Primogems}" Style="{StaticResource OverviewMetricValue}" />
                                                 </StackPanel>
                                                 <StackPanel Grid.Row="1" Grid.Column="3" Margin="4,0,4,6">
-                                                    <Button Style="{StaticResource MoraCompositionLink}" Click="OpenMoraComposition_Click"
+                                                    <Label x:Name="MoraCompositionAnchor" Style="{StaticResource MoraCompositionHoverTarget}"
                                                             MouseEnter="MoraCompositionAnchor_MouseEnter"
+                                                            PreviewMouseDown="MoraCompositionAnchor_PreviewMouseDown"
+                                                            GotKeyboardFocus="MoraCompositionAnchor_GotKeyboardFocus"
                                                             PreviewKeyDown="MoraCompositionAnchor_PreviewKeyDown"
                                                             AutomationProperties.Name="{Binding Summary.MoraAccessibleName}">
                                                         <StackPanel>
                                                             <TextBlock Text="今日摩拉总收益" Style="{StaticResource OverviewMetricLabel}" FontWeight="Normal" />
-                                                            <TextBlock Text="{Binding Summary.MoraIncome}" TextDecorations="Underline"
-                                                                       TextTrimming="CharacterEllipsis" />
+                                                            <TextBlock Text="{Binding Summary.MoraIncome}" TextTrimming="CharacterEllipsis" />
                                                         </StackPanel>
-                                                    </Button>
+                                                    </Label>
                                                 </StackPanel>
                                             </Grid>
                                         </Border>
@@ -314,6 +318,9 @@
                                     <Button Style="{StaticResource DesktopButton}" Padding="8,6" Margin="0,4,3,0"
                                             HorizontalContentAlignment="Stretch" MinHeight="32" Tag="{Binding Model}"
                                             AutomationProperties.Name="{Binding AccessibleName}" ToolTip="{Binding Name}" Click="RunAction_Click">
+                                        <Button.ContextMenu>
+                                            <ContextMenu Opened="WorkbenchCopyMenu_Opened" />
+                                        </Button.ContextMenu>
                                         <DockPanel>
                                             <TextBlock DockPanel.Dock="Right" Text="执行中…" FontSize="11" Margin="8,0,0,0" VerticalAlignment="Center">
                                                 <TextBlock.Style>
@@ -356,7 +363,10 @@
                         <ItemsControl x:Name="FlowsList">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
-                                    <Border BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="0,0,0,1">
+                                    <Border BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="0,0,0,1" Tag="{Binding}">
+                                        <Border.ContextMenu>
+                                            <ContextMenu Opened="WorkbenchCopyMenu_Opened" />
+                                        </Border.ContextMenu>
                                         <DockPanel>
                                             <StackPanel DockPanel.Dock="Right" VerticalAlignment="Center" Margin="6,0,1,0">
                                                 <views:AutomationTodayButton Tag="{Binding}" Click="ClearFlowToday_Click"

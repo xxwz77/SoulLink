@@ -133,6 +133,7 @@ namespace SoulLink.Models
 
         /// <summary>兼容旧字段。</summary>
         public string DailyLatchKey { get; set; } = "";
+        public Dictionary<string, string> EndLatchDays { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>本轮动作的上次输入；持久化用于等待中的分支恢复，实时条件不入表。</summary>
         public Dictionary<string, bool> PlcPower { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -237,7 +238,9 @@ namespace SoulLink.Models
             if (!Enabled) return (false, "今日不会运行：流程未启用");
             if (Paused) return (false, "今日不会运行：流程已暂停" + (string.IsNullOrWhiteSpace(PauseReason) ? "" : "（" + PauseReason + "）"));
             if (HasEnd && PlcLogic.IsDailyComplete(this, time))
-                return (false, "今日不会再运行：已完成，日界 " + (EndBoundaryHour ?? 0).ToString("00") + ":00 后恢复");
+                return Nodes.Count(n => n.Kind == FlowNodeKind.Terminate) == 1
+                    ? (false, "今日不会再运行：已完成，日界 " + (EndBoundaryHour ?? 0).ToString("00") + ":00 后恢复")
+                    : (false, "所有流程今日已完成，各自在日界后恢复");
 
             // ★ 2.17.22：只有「手动」触点的流程永远不会自己跑。
             //   用户反馈"添加任务之后需要手动按一次开关才会自动执行"——
@@ -248,7 +251,9 @@ namespace SoulLink.Models
 
             if (!HasEnd)
                 return (true, "今日会运行：无「每天完成」，条件满足即可重复执行");
-            return (true, "今日还会运行：每天一次，尚未执行");
+            if (Nodes.Any(n => n.Kind == FlowNodeKind.Terminate && PlcLogic.IsEndComplete(this, n, time)))
+                return (true, "部分流程今日已完成，其余流程仍可运行");
+            return (true, "今日可以运行：各流程到达自己的「当天完成」后停止");
         }
 
         /// <summary>所有无上游的触点；每一个都从逻辑母线开始（LD/LD NOT）。</summary>
@@ -294,6 +299,7 @@ namespace SoulLink.Models
             DelayUntil ??= new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
             SatisfiedContacts ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             LogTriggers ??= new Dictionary<string, LogTriggerState>(StringComparer.OrdinalIgnoreCase);
+            EndLatchDays ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             Latched ??= new List<string>();
             RunningActions ??= new Dictionary<string, FlowActionResult>(StringComparer.OrdinalIgnoreCase);
             WaitingActions ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -447,16 +453,18 @@ namespace SoulLink.Models
     }
 
     /// <summary>
-    /// 日志触点「事件锁存」消费的最小行视图：序号 + 级别 + 原文。
+    /// 日志触点消费的数据中心行视图。
     /// ★ 刻意不引用 BgiLogSnapshot.BgiLogLine（它带 BgiStatus/ScriptGroupRun/DailyStats 等重依赖），
     ///   这样 LogLatch 及其测试可以只编译 FlowModels + PlcLogMatcher 即可。
     /// </summary>
     public readonly struct LogLineRef
     {
         public readonly long Seq;
+        public readonly DateTime At;
         public readonly string Level;
         public readonly string Text;
-        public LogLineRef(long seq, string level, string text) { Seq = seq; Level = level ?? ""; Text = text ?? ""; }
+        public LogLineRef(long seq, DateTime at, string level, string text)
+        { Seq = seq; At = at; Level = level ?? ""; Text = text ?? ""; }
     }
 
     public sealed class FlowActionResult
@@ -469,7 +477,7 @@ namespace SoulLink.Models
 
     /// <summary>
     /// 一个日志触点的锁存状态（事件锁存 + 消费语义）。
-    /// 生命周期：触点命中新日志 → 记下一个待消费事件；动作执行完一轮收尾 → 消费（清空）。
+    /// 窗口内的新日志可等待触点导通。触点锁存后消费该日志。
     /// </summary>
     public sealed class LogTriggerState
     {
@@ -486,5 +494,6 @@ namespace SoulLink.Models
         public string Line { get; set; } = "";
         /// <summary>该行在日志流里的序号。</summary>
         public long Seq { get; set; }
+        public DateTime At { get; set; }
     }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -15,11 +16,18 @@ namespace SoulLink.Services;
 internal static class BgiQueueDispatcher
 {
     private const string PipePrefix = "SoulLink.BgiQueue.";
+    private static readonly ConcurrentDictionary<int, SemaphoreSlim> SubmissionGates = new();
+    private static readonly ConcurrentDictionary<int, (int Pid, long StartTicks, HotkeyJob Job)> HotkeyJobs = new();
+
+    internal sealed record HotkeyJob(Guid Handle, long StopVersion);
 
     internal sealed record Request(int ProcessId, int SessionId, long StartTicksUtc, string ExePath,
-        string OwnerSid, string[] Groups, string? OneDragonName, BgiQueueMode Mode, bool ResumeAfterPreempt = false);
+        string OwnerSid, string[] Groups, string? OneDragonName, BgiQueueMode Mode, bool ResumeAfterPreempt = false,
+        HotkeyJob? PreviousHotkeyJob = null);
 
-    internal sealed record Result(bool Ok, string Message, bool FollowUp = false);
+    internal sealed record Result(bool Ok, string Message, bool FollowUp = false, bool NeedsStopHotkey = false,
+        HotkeyJob? StartedByHotkey = null);
+    private sealed record StopHotkeyResult(bool Sent, string Message);
 
     internal static Task<(bool Ok, string Message)> SubmitAsync(int sessionId, string exePath,
         string? groupName, string? oneDragonName, BgiQueueMode mode, CancellationToken ct = default,
@@ -34,18 +42,20 @@ internal static class BgiQueueDispatcher
     private static bool ValidName(string name) => BgiEditorRuntime.SafeName(name);
 
     private static bool ValidTasks(string[]? groups, string? oneDragonName, BgiQueueMode mode)
-        => mode is BgiQueueMode.Queue or BgiQueueMode.Preempt && groups != null
+        => mode is BgiQueueMode.Queue or BgiQueueMode.Preempt or BgiQueueMode.AfterGroup && groups != null
             && (oneDragonName != null ? groups.Length == 0 && ValidName(oneDragonName)
-                : groups.Length is > 0 and <= 8 && (mode != BgiQueueMode.Preempt || groups.Length == 1)
+                : groups.Length is > 0 and <= 8 && (mode == BgiQueueMode.Queue || groups.Length == 1)
                     && groups.All(ValidName));
 
     private static async Task<(bool Ok, string Message)> SubmitInternalAsync(int sessionId, string exePath,
         string[] groups, string? oneDragonName, BgiQueueMode mode, CancellationToken ct, bool resumeAfterPreempt)
     {
-        if (mode == BgiQueueMode.Preempt && groups.Length > 1)
-            return (false, "插队时请选择一个配置组或一条龙。多个配置组请选择排队。");
+        if (mode is BgiQueueMode.Preempt or BgiQueueMode.AfterGroup && groups.Length > 1)
+            return (false, "打断或插队时请选择一个配置组或一条龙。多个配置组请选择排队。");
         if (!ValidTasks(groups, oneDragonName, mode))
             return (false, "请选择有效的一条龙或 1 至 8 个配置组");
+        var gate = SubmissionGates.GetOrAdd(sessionId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct).ConfigureAwait(false);
         bool sent = false;
         NamedPipeServerStream? pipe = null;
         try
@@ -62,8 +72,15 @@ internal static class BgiQueueDispatcher
 
             using var target = FindTarget(sessionId, exe, sid);
             if (target == null) return (false, "目标会话中的 BetterGI 未运行或实例不唯一，请先确认 BetterGI 已启动");
-            var request = new Request(target.Id, sessionId, target.StartTime.ToUniversalTime().Ticks,
-                exe, sid, groups, oneDragonName, mode, mode == BgiQueueMode.Preempt && resumeAfterPreempt);
+            long startTicks = target.StartTime.ToUniversalTime().Ticks;
+            HotkeyJob? previousHotkeyJob = null;
+            if (mode == BgiQueueMode.Preempt && HotkeyJobs.TryGetValue(sessionId, out var cached))
+            {
+                if (cached.Pid == target.Id && cached.StartTicks == startTicks) previousHotkeyJob = cached.Job;
+                else HotkeyJobs.TryRemove(sessionId, out _);
+            }
+            var request = new Request(target.Id, sessionId, startTicks, exe, sid, groups, oneDragonName, mode,
+                mode == BgiQueueMode.Preempt && resumeAfterPreempt, previousHotkeyJob);
             using var current = Process.GetCurrentProcess();
             using var currentUser = WindowsIdentity.GetCurrent();
             var hostSid = currentUser.User ?? throw new InvalidOperationException("无法读取当前账号 SID");
@@ -114,9 +131,20 @@ internal static class BgiQueueDispatcher
             sent = true;
             await BgiQueuePipe.WriteAsync(pipe, request, deadline.Token).ConfigureAwait(false);
             var reply = await BgiQueuePipe.ReadAsync<Result>(pipe, deadline.Token).ConfigureAwait(false);
+            if (reply.NeedsStopHotkey && mode == BgiQueueMode.Preempt)
+            {
+                var stop = await SendConfiguredStopAsync(target, request, deadline.Token).ConfigureAwait(false);
+                await BgiQueuePipe.WriteAsync(pipe, stop, deadline.Token).ConfigureAwait(false);
+                reply = await BgiQueuePipe.ReadAsync<Result>(pipe, deadline.Token).ConfigureAwait(false);
+            }
+            if (reply.Ok && mode == BgiQueueMode.Preempt)
+            {
+                if (reply.StartedByHotkey is { } job) HotkeyJobs[sessionId] = (request.ProcessId, request.StartTicksUtc, job);
+                else HotkeyJobs.TryRemove(sessionId, out _);
+            }
             if (reply.FollowUp)
             {
-                _ = LogFollowUpAsync(pipe, session.UserName);
+                _ = LogFollowUpAsync(pipe, session.UserName, mode);
                 pipe = null;
             }
             return (reply.Ok, reply.Message);
@@ -126,22 +154,39 @@ internal static class BgiQueueDispatcher
         {
             return (false, sent ? "未确认 BetterGI 的接收结果，请先检查任务状态再重试" : "茶包版队列连接失败：" + ex.Message);
         }
-        finally { pipe?.Dispose(); }
+        finally
+        {
+            pipe?.Dispose();
+            gate.Release();
+        }
     }
 
-    private static async Task LogFollowUpAsync(NamedPipeServerStream pipe, string user)
+    private static async Task<StopHotkeyResult> SendConfiguredStopAsync(Process process, Request request, CancellationToken ct)
     {
+        if (!Matches(process, request)) return new(false, "BetterGI 实例已改变，未发送快捷键");
+        string key = BgiTaskPreparer.ReadCancelHotkeyFor(request.SessionId, request.ExePath);
+        if (HotkeySpec.Parse(key) is not { IsMouse: false, Key: > 0 })
+            return new(false, "BetterGI 有接管票据，但目标会话没有可用的「停止当前脚本」快捷键");
+        ct.ThrowIfCancellationRequested();
+        var stop = await BgiTaskPreparer.SendStopHotkeyAsync(request.SessionId, request.ProcessId, key, ct).ConfigureAwait(false);
+        if (stop.Sent) LogBus.Info("BetterGI · 停止快捷键", stop.Note);
+        return new(stop.Sent, stop.Note);
+    }
+
+    private static async Task LogFollowUpAsync(NamedPipeServerStream pipe, string user, BgiQueueMode mode)
+    {
+        string title = user + (mode == BgiQueueMode.AfterGroup ? " · BetterGI 插队" : " · BetterGI 续跑");
         using (pipe)
         {
             try
             {
                 var result = await BgiQueuePipe.ReadAsync<Result>(pipe, default).ConfigureAwait(false);
-                if (result.Ok) LogBus.Info(user + " · BetterGI 续跑", result.Message);
-                else LogBus.Warn(user + " · BetterGI 续跑", result.Message);
+                if (result.Ok) LogBus.Info(title, result.Message);
+                else LogBus.Warn(title, result.Message);
             }
             catch (Exception)
             {
-                LogBus.Warn(user + " · BetterGI 续跑", "中转连接已断开，未确认恢复结果");
+                LogBus.Warn(title, "中转连接已断开，未确认最终结果");
             }
         }
     }
@@ -194,6 +239,7 @@ internal static class BgiQueueDispatcher
 
             using var pipe = new NamedPipeClientStream(".", endpoint, PipeDirection.InOut, PipeOptions.Asynchronous);
             (Result Reply, BgiQueueControl.Lease? Lease) work;
+            BgiQueueControl.GroupWait? groupWait = null;
             bool report;
             using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(52)))
             {
@@ -211,9 +257,33 @@ internal static class BgiQueueDispatcher
                         .ConfigureAwait(false);
                     return 2;
                 }
-                work = await BgiQueueControl.SubmitAsync(request, deadline.Token).ConfigureAwait(false);
-                report = request.ResumeAfterPreempt && work.Lease != null;
+                if (request.Mode == BgiQueueMode.AfterGroup)
+                {
+                    var prepared = await BgiQueueControl.PrepareAfterGroupAsync(request, deadline.Token).ConfigureAwait(false);
+                    work = (prepared.Reply, null);
+                    groupWait = prepared.Wait;
+                }
+                else
+                    work = await BgiQueueControl.SubmitAsync(request, deadline.Token, sendStopHotkey: async ct =>
+                    {
+                        await BgiQueuePipe.WriteAsync(pipe, new Result(false, "", NeedsStopHotkey: true), ct).ConfigureAwait(false);
+                        var stop = await BgiQueuePipe.ReadAsync<StopHotkeyResult>(pipe, ct).ConfigureAwait(false);
+                        return (stop.Sent, stop.Message);
+                    }).ConfigureAwait(false);
+                report = groupWait != null || request.ResumeAfterPreempt && work.Lease != null;
                 await BgiQueuePipe.WriteAsync(pipe, work.Reply with { FollowUp = report }, deadline.Token).ConfigureAwait(false);
+            }
+            if (groupWait != null)
+            {
+                work = await BgiQueueControl.SubmitAfterGroupAsync(groupWait, host).ConfigureAwait(false);
+                if (!host.HasExited)
+                {
+                    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    try { await BgiQueuePipe.WriteAsync(pipe, work.Reply, deadline.Token).ConfigureAwait(false); }
+                    catch (IOException) { }
+                    catch (OperationCanceledException) { }
+                }
+                report = false;
             }
             if (work.Lease != null)
             {

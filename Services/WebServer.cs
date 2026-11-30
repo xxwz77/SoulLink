@@ -499,10 +499,20 @@ public static partial class WebServer
 		{
 			string text = (ctx.Request.Url?.AbsolutePath ?? "/").Trim();
 			string text2 = ctx.Request.HttpMethod ?? "GET";
+			if (text is "/api/workbench" or "/api/workbench/item" or "/api/workbench/save" or "/api/workbench/run" or "/api/workbench/delete" or "/api/workbench/copy")
+			{
+				await HandleWorkbenchAsync(ctx, text, text2);
+				return;
+			}
 			if (text is "/api/bgi/editor/status" or "/api/bgi/editor/start" or "/api/bgi/editor/stop")
 			{
 				if (IsAuthorized(ctx)) await HandleBgiEditor(ctx, text);
 				else await WriteJson(ctx, new { ok = false, state = "unknown", error = "未登录" }, 401);
+				return;
+			}
+			if (text is "/api/bgi/inventory" or "/api/bgi/inventory/catalog" or "/api/bgi/inventory/history" or "/api/bgi/inventory/follow" or "/api/bgi/inventory/retention")
+			{
+				await HandleBgiInventoryAsync(ctx, text, text2);
 				return;
 			}
 			if (text2.Equals("POST", StringComparison.OrdinalIgnoreCase))
@@ -626,6 +636,9 @@ public static partial class WebServer
 				await WriteJson(ctx2, await ApiBgiRunsAsync(ctx));
 				return;
 			}
+			case "/api/bgi/runs/routes":
+				await WriteJson(ctx, await ApiBgiRunRoutesAsync(ctx));
+				return;
 			case "/api/bgi/runs/log":
 				await WriteJson(ctx, await ApiBgiRunLogAsync(ctx));
 				return;
@@ -1070,6 +1083,29 @@ public static partial class WebServer
 		};
 	}
 
+	private static async Task<object> ApiBgiRunRoutesAsync(HttpListenerContext ctx)
+	{
+		string user = (ctx.Request.QueryString["user"] ?? "").Trim();
+		if (user.Length == 0) return new { ok = false, error = "缺少 user" };
+		if (!TryLedgerDate(ctx, out var day)) return new { ok = false, error = "date 须为 yyyy-MM-dd" };
+		int days = int.TryParse(ctx.Request.QueryString["days"], out int count) ? Math.Clamp(count, 1, 365) : 7;
+		try
+		{
+			var result = await RunRouteFilters.QueryAsync(user, day, days).ConfigureAwait(false);
+			return new
+			{
+				ok = true,
+				filters = result.Filters.Select(option => new { id = option.Id, label = option.Label, section = option.Section, count = option.Count }),
+				matches = result.Matches.Select(match => new { runId = match.RunId, routeId = match.RouteId, filterIds = match.FilterIds })
+			};
+		}
+		catch (Exception ex)
+		{
+			App.AppendErrorLog("BgiRunRouteFilters", ex);
+			return new { ok = false, error = "路线状态查询失败，请重试。" };
+		}
+	}
+
 	private static async Task<object> ApiBgiRunDetailAsync(HttpListenerContext ctx)
 	{
 		string runId = (ctx.Request.QueryString["id"] ?? "").Trim();
@@ -1378,6 +1414,12 @@ public static partial class WebServer
 				case "/api/miyoushe/roles":
 					await HandleMiyousheRolesAsync(ctx, account).ConfigureAwait(continueOnCapturedContext: false);
 					return;
+				case "/api/miyoushe/diary-income":
+					await WriteMiyousheDiaryIncomeAsync(ctx, account).ConfigureAwait(false);
+					return;
+				case "/api/miyoushe/mora/composition":
+					await WriteMiyousheMoraCompositionAsync(ctx).ConfigureAwait(false);
+					return;
 				case "/api/miyoushe/archive":
 				{
 					int limit = (int.TryParse(ctx.Request.QueryString["limit"], out var result) ? Math.Clamp(result, 1, 50000) : 5000);
@@ -1630,23 +1672,20 @@ public static partial class WebServer
 				}
 				case "/api/miyoushe/import":
 				{
-					string account2 = miyousheApiRequest.path?.Trim() ?? "";
-					if (account2.Length == 0)
-					{
-						account2 = App.Config?.Settings?.MiyousheImportPath ?? "";
-					}
+					string importPath = miyousheApiRequest.path?.Trim() ?? "";
+					string preferredPath = App.Config?.Settings?.MiyousheImportPath ?? "";
 					if (miyousheApiRequest.probeOnly == true)
 					{
-						await WriteJson(ctx, MiyousheImporter.Probe(account, account2));
+						await WriteJson(ctx, MiyousheImporter.Probe(account, importPath, preferredPath));
 						return;
 					}
-					MiyousheImportOutcome miyousheImportOutcome = await MiyousheImporter.ImportAsync(account, account2, miyousheApiRequest.verify != false, default).ConfigureAwait(continueOnCapturedContext: false);
-					if (miyousheImportOutcome.Ok && account2.Length > 0 && !account2.Equals("@bound", StringComparison.OrdinalIgnoreCase))
+					MiyousheImportOutcome miyousheImportOutcome = await MiyousheImporter.ImportAsync(account, importPath, miyousheApiRequest.verify != false, default, preferredPath).ConfigureAwait(continueOnCapturedContext: false);
+					if (miyousheImportOutcome.Ok && importPath.Length > 0 && !importPath.Equals("@bound", StringComparison.OrdinalIgnoreCase))
 					{
 						AppSettings appSettings = App.Config?.Settings;
-						if (appSettings != null && appSettings.MiyousheImportPath != account2)
+						if (appSettings != null && appSettings.MiyousheImportPath != importPath)
 						{
-							appSettings.MiyousheImportPath = account2;
+							appSettings.MiyousheImportPath = importPath;
 							ConfigStore.Save(App.Config);
 						}
 					}
@@ -2108,6 +2147,7 @@ public static partial class WebServer
 	{
 		List<object> list = new List<object>();
 		bool anyRemoteControlEnabled = false;
+		bool snapshotComplete = true;
 		try
 		{
 			AppConfig config = App.Config;
@@ -2115,17 +2155,21 @@ public static partial class WebServer
 			Dictionary<string, string> dictionary = config?.Settings?.BgiPaths ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 			var accounts = AccountScope.Accounts(config).Where(item => item != null
 				&& !string.IsNullOrWhiteSpace(item.UserName) && BgiPathResolver.IsPinned(item.UserName)).ToArray();
+			var businessDay = DogfoodRecordReader.CurrentBusinessDay();
+			var diaryKeys = accounts.Select(AccountOverviewData.DiaryKey).ToArray();
+			var diaries = await AccountOverviewData.ReadDiaryAsync(diaryKeys.Distinct().ToArray(), businessDay)
+				.ConfigureAwait(false);
 			var runningGroups = new Dictionary<string, (string Group, string RunId)>(StringComparer.OrdinalIgnoreCase);
-			if (includePicks)
-				foreach (Account account in accounts)
-					if (BgiLogCenter.CurrentRunForDisplay(AccountStateCenter.Get(account.Id)) is { } run)
-						runningGroups[account.Id] = run;
+			foreach (Account account in accounts)
+				if (BgiLogCenter.CurrentRunForDisplay(AccountStateCenter.Get(account.Id)) is { } run)
+					runningGroups[account.Id] = run;
 			var picks = includePicks
 				? (await RunRecordStore.QueryCurrentRunPicksAsync(runningGroups.Values.Select(run => run.RunId).ToArray())
 					.ConfigureAwait(false)).ToLookup(row => row.RunId, StringComparer.Ordinal)
 				: null;
-			foreach (Account item in accounts)
+			for (int index = 0; index < accounts.Length; index++)
 			{
+				var item = accounts[index];
 				AccountState accountState = AccountStateCenter.Get(item.Id);
 				BgiRuntimeStatus.RefreshVisible(accountState);
 				var runtime = BgiRuntimeStatus.ForDisplay(accountState);
@@ -2176,8 +2220,19 @@ public static partial class WebServer
 						}
 					}
 				}
-				var currentRun = runtime is { Running: false } || accountState?.BgiRunning != true
+				var stopped = runtime is { Running: false } || accountState?.BgiRunning == false;
+				var currentRun = stopped || accountState?.BgiRunning != true
 					? default : runningGroups.GetValueOrDefault(item.Id);
+				// A published data-center snapshot can intentionally contain empty fields.
+				// The live execution identity covers tasks whose log-backed run is not available.
+				string? currentRunId = currentRun.RunId;
+				if (currentRunId == null
+					&& runtime is { Running: true, ExecutionIdentityAvailable: true } liveExecution)
+				{
+					string? liveId = string.IsNullOrWhiteSpace(liveExecution.ExecutionRunId)
+						? liveExecution.ExecutionInstanceId : liveExecution.ExecutionRunId;
+					if (!string.IsNullOrWhiteSpace(liveId)) currentRunId = "execution:" + liveId;
+				}
 				list.Add(new
 				{
 					id = item.Id,
@@ -2189,7 +2244,10 @@ public static partial class WebServer
 					online = flag,
 					bgiRunning = (accountState?.BgiRunning ?? false),
 					bgiPid = (accountState?.BgiPid ?? 0),
+					currentRunId,
+					runtimeComplete = stopped || progress != null,
 					bgiLogIdleMinutes = bgiLogIdleMinutes,
+					today = AccountOverviewData.ForSession(accountState, businessDay, diaries.GetValueOrDefault(diaryKeys[index])),
 					recording = list2.Contains(item.Id),
 					remoteControlEnabled,
 					bgiPath = (dictionary.TryGetValue(item.UserName, out var value) ? value : ""),
@@ -2225,6 +2283,7 @@ public static partial class WebServer
 		}
 		catch
 		{
+			snapshotComplete = false;
 		}
 		string version = "";
 		try
@@ -2287,6 +2346,7 @@ public static partial class WebServer
 		return new
 		{
 			ok = true,
+			snapshotComplete,
 			version = version,
 			themeDark = themeDark,
 			remoteControlEnabled = anyRemoteControlEnabled,
@@ -2463,7 +2523,18 @@ public static partial class WebServer
 			return;
 		}
 
-		await WriteJson(ctx, new { id = account.Id, port, token = config.Settings.WebPassword ?? "" });
+		int session = AccountStateCenter.Get(account.Id)?.SessionId ?? 0;
+		RelayClient? relay = session > 0 ? RelayClient.FindBySession(session) : null;
+		if (!string.Equals(relay?.AccountId, account.Id, StringComparison.OrdinalIgnoreCase))
+			relay = null;
+		await WriteJson(ctx, new
+		{
+			id = account.Id,
+			port,
+			token = config.Settings.WebPassword ?? "",
+			session = relay?.SessionId ?? 0,
+			pid = relay?.AgentPid ?? 0
+		});
 	}
 
 	private static int ResolveDirectPort(string accountId)

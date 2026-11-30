@@ -37,9 +37,10 @@ public static class MoraVerify
         MiyousheStore.Shared = new MiyousheStore(() => System.IO.Path.Combine(dbDir, "miyoushe", "miyoushe.db"));
 
         if (args.Contains("--daily") || args.Contains("--route-income") || args.Contains("--overview") || args.Contains("--resume")
-            || args.Contains("--native-rewards"))
+            || args.Contains("--native-rewards") || args.Contains("--route-filters"))
         {
             if (!string.Equals(AppIdentity.DataDir, dbDir, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("测试库未隔离");
+            if (args.Contains("--route-filters")) return ScenarioRouteFilters().GetAwaiter().GetResult();
             if (args.Contains("--native-rewards")) return ScenarioNativeRewards(dbDir).GetAwaiter().GetResult();
             if (args.Contains("--daily")) return ScenarioDaily().GetAwaiter().GetResult();
             if (args.Contains("--overview")) return ScenarioOverview().GetAwaiter().GetResult();
@@ -597,7 +598,18 @@ public static class MoraVerify
         for (int index = 0; index < 3; index++) Fact("04:38:49", 29, "探索派遣奖励", 6250);
         Fact("04:38:41", 93, "其他", 100);
         Fact("04:51:23", 1016, "地城通关奖励", 7575);
+        Fact("04:51:24", 93, "其他", 1000);
         Fact("04:52:08", 1016, "地城通关奖励", 250);
+        Fact("04:52:08", 93, "其他", 30);
+        Fact("04:52:08", 93, "其他", 40);
+        Fact("04:52:09", 93, "其他", 31);
+        Fact("04:52:12", 93, "其他", 20);
+        Fact("04:52:30", 1016, "地城通关奖励", 10);
+        Fact("04:52:31", 93, "其他", 12);
+        Fact("04:52:32", 116, "每日委托奖励", 11);
+        Fact("04:52:50", 1016, "地城通关奖励", 13);
+        Fact("04:52:51", 93, "其他", 15);
+        Fact("04:52:52", 1016, "地城通关奖励", 14);
         Fact("05:01:00", 39, "宝箱奖励", 300);
         Fact("05:02:00", 39, "宝箱奖励", 200);
         Fact("05:06:00", 39, "宝箱奖励", 300);
@@ -611,19 +623,271 @@ public static class MoraVerify
             "长效历练点和三笔派遣跨秒流水可以归属，早两秒的流水不归属任务");
         Check(report.Bins.Single(row => row.GroupName == "自动秘境") is { IncomeCategory: "体力收益", TotalMorale: 7575 },
             "秘境奖励需要唯一已确认的领取窗口，未确认的同名来源仍保留未归属");
+        Check(report.Bins.Single(row => row.RunId.Length == 0 && row.IncomeCategory == "体力收益") is
+            { GroupName.Length: 0, TotalMorale: 1388, RecordCount: 8 }
+            && report.Unassigned.Single(row => row.Action == "地城通关奖励") is
+                { IncomeCategory: "体力收益", TotalMorale: 287, RecordCount: 4 }
+            && report.Unassigned.Single(row => row.Action == "其他" && row.IncomeCategory == "体力收益") is
+                { TotalMorale: 1101, RecordCount: 4 }
+            && report.Unassigned.Single(row => row.Action == "其他" && row.IncomeCategory.Length == 0) is
+                { TotalMorale: 197, RecordCount: 5 },
+            "多笔同秒和唯一相邻秒的其他收益归入体力，两个秘境或其他奖励竞争的流水保持原类，运行归属不变");
         Check(report.Bins.Single(row => row.GroupName == "联机狗粮") is { IncomeCategory: "狗粮收益", TotalMorale: 500 } &&
             report.Bins.Single(row => row.GroupName == "CD采集-额外狗粮") is { IncomeCategory: "狗粮收益", TotalMorale: 300, RouteId.Length: 0 } &&
-            report.Unassigned.Sum(row => row.TotalMorale) == 520 && report.Bins.Sum(row => row.TotalMorale) == records.Sum(row => row.Num),
+            report.Unassigned.Sum(row => row.TotalMorale) == 1716 && report.Bins.Sum(row => row.TotalMorale) == records.Sum(row => row.Num) &&
+            report.Bins.Sum(row => row.RecordCount) == records.Count,
             "狗粮组收益原始流水对账，同秒切换脚本时只确认组，其他宝箱和未证实的奖励保留原额");
 
         var compositions = await DailyMoraLedger.QueryDiaryCompositionsAsync(new[] { (account, role) }, day);
         var composition = compositions[(account, role)];
-        Check(composition.Parts.Single(part => part.Kind == DailyMoraLedger.IncomeKind.DailyReward).Amount == 73300
-            && composition.Parts.Single(part => part.Kind == DailyMoraLedger.IncomeKind.ResinReward).Amount == 7825
+        Check(composition.Parts.Single(part => part.Kind == DailyMoraLedger.IncomeKind.DailyReward).Amount == 73311
+            && composition.Parts.Single(part => part.Kind == DailyMoraLedger.IncomeKind.ResinReward).Amount == 8963
             && composition.Parts.Single(part => part.Kind == DailyMoraLedger.IncomeKind.Dogfood).Amount == 800
             && composition.Parts.Single(part => part.Kind == DailyMoraLedger.IncomeKind.Chest).Amount == 45
             && composition.Parts.Sum(part => part.Amount) == composition.RecordedAmount,
             "主界面使用同一笔数额，明确来源的手动秘境奖励仍计入体力收益，全部分类总额守恒");
+
+        var isolated = DailyMoraLedger.Attribute(day.ToString("yyyy-MM-dd"), new()
+        {
+            new(role, At("03:59:59"), 100, false, Action: "地城通关奖励", ActionId: 1016, CanAttribute: true, HasSeconds: true, PullConfirmed: true),
+            new(role, At("04:00:00"), 200, false, Action: "其他", ActionId: 93, CanAttribute: true, HasSeconds: true, PullConfirmed: true),
+            new(role, At("04:11:23"), 300, false, Action: "地城通关奖励", ActionId: 1016, CanAttribute: true, HasSeconds: true, PullConfirmed: true),
+            new("other-role", At("04:11:23"), 400, false, Action: "其他", ActionId: 93, CanAttribute: true, HasSeconds: true, PullConfirmed: true),
+            new(role, At("04:11:23"), 500, false, Action: "其他", ActionId: 93, CanAttribute: true, PullConfirmed: true),
+            new(role, At("04:11:23"), 600, false, Action: "其他", ActionId: 93, CanAttribute: true, HasSeconds: true),
+            new(role, At("04:11:23"), 700, false, Action: "其他", ActionId: 93, HasSeconds: true, PullConfirmed: true),
+            new(role, At("04:22:23"), 800, false, Action: "地城通关奖励", ActionId: 1016, HasSeconds: true, PullConfirmed: true),
+            new(role, At("04:22:23"), 900, false, Action: "其他", ActionId: 93, CanAttribute: true, HasSeconds: true, PullConfirmed: true)
+        }, new());
+        Check(isolated.Where(row => row.IncomeCategory == "体力收益").Sum(row => row.TotalMorale) == 1200,
+            "相邻流水不会跨札记换日、角色或用分钟精度、未核实流水和未确认角色判为体力收益");
+        return _fail;
+    }
+
+    private static async Task<int> ScenarioRouteFilters()
+    {
+        const string account = "route-filter-test", runId = "filtered-run";
+        var day = DateTime.Today.AddDays(-1);
+        long at = new DateTimeOffset(day.AddHours(4)).ToUnixTimeMilliseconds();
+        const long minute = 60_000;
+        string file = $"better-genshin-impact{day:yyyyMMdd}.log";
+        string date = day.ToString("yyyy-MM-dd");
+
+        RunRecordStore.AddRun(new()
+        {
+            Account = account, RunId = runId, GroupName = "group", StartAtMs = at, EndAtMs = at + 34 * minute,
+            State = "Finished", Mora = 20, SrcFileStart = file, SrcFileEnd = file
+        });
+
+        void Route(string id, int from, string state = "Finished", int picks = 0, string kind = "route", string name = "same-name")
+            => RunRecordStore.AddRoute(new()
+            {
+                RunId = runId, RouteId = id, Name = name, Kind = kind, SrcFile = file,
+                StartAtMs = at + from * minute, EndAtMs = state == "Running" ? null : at + (from + 2) * minute,
+                State = state, PickCount = picks, Picked = picks
+            });
+        Route("zero", 0);
+        Route("log-mora", 2);
+        Route("ledger-mora", 4);
+        Route("missing-amount", 6);
+        Route("pick", 8, picks: 1);
+        Route("skipped", 10, "Skipped", kind: "cd_line");
+        Route("script", 12, kind: "script");
+        Route("summary", 14, name: "合计");
+        Route("teleport", 16, name: "99-ZZZZ996璃月-明蕴镇神像.json");
+        Route("shrine-collect", 18, name: "14-琉璃袋-明蕴镇神像-8个.json");
+        Route("kick", 20, name: @"assets\前执行\9999踏鞴砂t人点.json");
+        Route("transit", 22, name: "619度假村传送过渡.json");
+        Route("activate", 24, name: "003【激活程序】纳塔.json");
+        Route("reset", 26, name: "000【复位程序】踏鞴砂大炮点.json");
+        Route("clear", 28, name: "305【清怪】稻妻-踏鞴砂.json");
+        Route("collect-in-folder", 30, name: @"assets\激活\普通素材路线.json");
+        Route("running", 32, "Running");
+
+        void Error(string? route, int ms, string message, string type = "") => RunRecordStore.AddError(new()
+        {
+            RunId = runId, RouteId = route, TsMs = at + ms, SrcFile = file, Message = message, ExceptionType = type
+        }, live: false);
+        Error("kick", (int)(20 * minute + 100), "路线障碍测试");
+        Error("zero", 100, "简易策略脚本要求的角色不存在");
+        Error("zero", 200, "网络请求失败", "System.Net.Http.HttpRequestException");
+        Error("zero", 300, "另一次网络请求失败", "System.Net.Http.HttpRequestException");
+        Error(null, 400, "配置组错误", "System.IO.FileNotFoundException");
+        Error("ledger-mora", (int)(4 * minute + 100), "坐标识别失败(12.4,-83.9)，目标(12,43)，第3次主动恢复");
+
+        RunRecordStore.AddRawEvents(new RawEvent[]
+        {
+            new() { RawId = "mora", Account = account, SrcFile = file, SourceDay = date,
+                TsMs = at + 3 * minute, RawText = "狗粮路线获取摩拉：20", Anchor = "mora" },
+            new() { RawId = "path-timeout", Account = account, SrcFile = file, SourceDay = date,
+                Level = "WARN", TsMs = at + 2000, RawText = "路径点执行超时，放弃整条路径" },
+            new() { RawId = "map-position", Account = account, SrcFile = file, SourceDay = date, Level = "DEBUG",
+                TsMs = at + 3 * minute + 100, LineOffset = 100, RawText = "小地图位置定位失败，且当前不是主界面，进入异常处理" },
+            new() { RawId = "position-retry", Account = account, SrcFile = file, SourceDay = date, Level = "DEBUG",
+                TsMs = at + 3 * minute + 200, LineOffset = 200, RawText = "异常处理后重试获取坐标仍然失败" },
+            new() { RawId = "lost-position", Account = account, SrcFile = file, SourceDay = date, Level = "WARN",
+                TsMs = at + 3 * minute + 300, LineOffset = 300, RawText = "坐标识别失败(0,0)，目标(26670.5,5827.0)，第1次主动恢复" },
+            new() { RawId = "obstacle", Account = account, SrcFile = file, SourceDay = date, Level = "WARN",
+                TsMs = at + 8 * minute + 100, LineOffset = 400, RawText = "尝试朝向上一个节点…" },
+            new() { RawId = "turn-only", Account = account, SrcFile = file, SourceDay = date, Level = "WARN",
+                TsMs = at + 6 * minute + 100, LineOffset = 500, RawText = "连续2次视角转动超时，放弃当前路径点" },
+            new() { RawId = "walk", Account = account, SrcFile = file, SourceDay = date, Level = "INFO",
+                TsMs = at + 6 * minute + 200, LineOffset = 600, RawText = "尝试继续行走..." },
+            new() { RawId = "revival", Account = account, SrcFile = file, SourceDay = date,
+                TsMs = at + 1000, RawText = "角色 \"琴\" 复苏成功", Anchor = "character_revival" }
+        });
+        await RunRecordStore.FlushAsync();
+
+        MiyousheLedgerEntry Entry(int mins, long? amount) => new(account, "test-role", "test-region", date[..7], 2,
+            1, "精英怪", amount, null, null, "", at + mins * minute, "{}", "test", at, mins);
+        await MiyousheStore.Shared.SaveLedgerFactsAsync([Entry(5, 50), Entry(7, null)], [], default);
+
+        var result = await RunRouteFilters.QueryAsync(account, day, 7);
+        Check(result.Matches.Count == 14 && result.Matches.All(row => row.RunId == runId),
+            "仅索引实际路线和 CD 线，保留同名的独立执行");
+        string[] Hits(string id) => result.Matches.Where(match => match.FilterIds.Contains(id)).Select(row => row.RouteId).ToArray();
+        Check(Hits("zero_income").SequenceEqual(new[] { "zero", "shrine-collect", "collect-in-folder" }),
+            "日志或米游社有摩拉、金额未知、有拾取、进行中和跳过均不判零收益");
+        Check(new[] { "kick", "transit", "activate", "reset", "clear" }.All(Hits("finished").Contains)
+            && Hits("error").Contains("kick"),
+            "T人、传送过渡、激活、复位和清怪只排除零收益，执行状态及报错仍可筛选");
+        Check(Hits("error").ToHashSet().SetEquals(new[] { "zero", "log-mora", "ledger-mora", "pick", "kick" }) &&
+            Hits("missing_required_role").SequenceEqual(new[] { "zero" }) &&
+            Hits("error_type:System.Net.Http.HttpRequestException").SequenceEqual(new[] { "zero" }) &&
+            result.Filters.Single(row => row.Id == "error_type:System.Net.Http.HttpRequestException") is { Count: 1, Section: "error" },
+            "报错细类可重叠，每个类型按路线去重，运行级报错不归到路线");
+        Check(Hits("revival").SequenceEqual(new[] { "zero" }) &&
+            Hits("running").SequenceEqual(new[] { "running" }) &&
+            Hits("skipped").SequenceEqual(new[] { "skipped" }),
+            "复苏和执行状态沿用数据中心的路线归属");
+        var emptyDay = await RunRouteFilters.QueryAsync(account, day.AddDays(1), 7);
+        Check(emptyDay.Matches.Count == 0, "指定日期隔离运行记录");
+        Check(emptyDay.Filters.Single(row => row.Id == "position_lost") is { Count: 0, Label: "坐标丢失", Section: "error" } &&
+            emptyDay.Filters.Single(row => row.Id == "route_obstacle") is { Count: 0, Label: "路线障碍", Section: "error" },
+            "日期内没有匹配记录时，仍显示两个路线报错筛选项");
+        Check(!result.Matches.Any(row => row.RouteId is "summary" or "teleport") &&
+            result.Matches.Any(row => row.RouteId == "shrine-collect"),
+            "排除合计和已确认的单点传送，保留同地名的真实采集路线");
+        Check(Hits("path_timeout").SequenceEqual(new[] { "zero" }) &&
+            result.Filters.Single(row => row.Id == "path_timeout") is { Count: 1, Section: "error" },
+            "历史 WARN 级路径超时进入具体报错分类");
+        Check(Hits("position_lost").ToHashSet().SetEquals(new[] { "log-mora", "ledger-mora" }) &&
+            result.Filters.Single(row => row.Id == "position_lost") is { Count: 2, Label: "坐标丢失", Section: "error" },
+            "定位标记与坐标、重试次数无关，同路线多个定位标记只计一次");
+        Check(Hits("route_obstacle").SequenceEqual(new[] { "pick" }) &&
+            result.Filters.Single(row => row.Id == "route_obstacle") is { Count: 1, Label: "路线障碍", Section: "error" },
+            "回头脱困归入路线障碍，单独的视角超时或继续行走不触发这两类");
+
+        const string timeAccount = "route-mora-precision", timeRun = "same-minute-run";
+        RunRecordStore.AddRun(new()
+        {
+            Account = timeAccount, RunId = timeRun, GroupName = "精英路线", StartAtMs = at,
+            EndAtMs = at + 4 * minute, State = "Finished"
+        });
+        void TimeRoute(string id, int startSeconds, int endSeconds) => RunRecordStore.AddRoute(new()
+        {
+            RunId = timeRun, RouteId = id, Name = id, Kind = "route", State = "Finished", SrcFile = file,
+            StartAtMs = at + 1000 * startSeconds, EndAtMs = at + 1000 * endSeconds
+        });
+        TimeRoute("first-second", 0, 25);
+        TimeRoute("second-second", 25, 59);
+        TimeRoute("possible-first", 60, 85);
+        TimeRoute("possible-second", 85, 120);
+        TimeRoute("confirmed-zero", 120, 180);
+        TimeRoute("near-first", 180, 205);
+        TimeRoute("near-next", 205, 240);
+        RawEvent TransitionLog(int offset, string message) => new()
+        {
+            RawId = "transition-" + offset, Account = timeAccount, SrcFile = file, SourceDay = date,
+            TsMs = at + offset, LineOffset = offset, RawText = message
+        };
+        RunRecordStore.AddRawEvents([
+            TransitionLog(25_000, "→ 开始执行地图追踪任务：\"second-second\""),
+            TransitionLog(29_000, "传送完成，返回主界面"),
+            TransitionLog(205_000, "→ 开始执行地图追踪任务：\"near-next\""),
+            TransitionLog(205_500, "开始战斗"),
+            TransitionLog(209_000, "传送完成，返回主界面")
+        ]);
+        await RunRecordStore.FlushAsync();
+
+        MiyousheLedgerEntry Kill(int seconds, long amount, string clock) => new(timeAccount, "time-role", "test-region",
+            date[..7], 2, 37, "击杀怪物奖励", amount, null, null, date + " " + clock,
+            at + seconds * 1000, "{}", "test", at, 0);
+        await MiyousheStore.Shared.SaveLedgerFactsAsync(
+            [Kill(12, 100, "04:00:12"), Kill(26, 75, "04:00:26"), Kill(50, 200, "04:00:50"),
+             Kill(60, 300, "04:01"), Kill(206, 400, "04:03:26")],
+            [], default, stableOccurrences: true);
+
+        var income = await DailyMoraLedger.QueryAnalysisAsync(timeAccount, day);
+        Check(income.Bins.Single(row => row.RouteId == "first-second").TotalMorale == 175
+            && income.Bins.Single(row => row.RouteId == "second-second").TotalMorale == 200
+            && income.Bins.Single(row => row.RouteId == "").TotalMorale == 300
+            && income.Bins.Single(row => row.RouteId == "near-next").TotalMorale == 400
+            && income.Bins.Sum(row => row.TotalMorale) == 1075,
+            "已确认秒级击杀分别归属，传送前延迟到账归上一条，提前开战归当前路线且总额守恒");
+        var filtered = await RunRouteFilters.QueryAsync(timeAccount, day, 7);
+        Check(income.UncertainRouteIds.SetEquals(new[] { "possible-first", "possible-second" })
+            && filtered.Matches.Where(row => row.FilterIds.Contains("zero_income"))
+                .Select(row => row.RouteId).ToHashSet().SetEquals(new[] { "confirmed-zero", "near-first" }),
+            "可能覆盖两条路线的流水不猜分账，也不把这两条路线判为零收益");
+        const string replayAccount = "same-file-replay";
+        RunRecordCollector.Feed(replayAccount, "[19:39:38] 配置组 \"CD采集-全采集\" 加载完成，共1个脚本，开始执行\n", file);
+        RunRecordCollector.Feed(replayAccount, """
+            [03:53:53] 配置组 "等待至4-00" 加载完成，共7个脚本，开始执行
+            [03:53:54] → 开始执行地图追踪任务: "304【清怪】稻妻.json"
+            [03:54:01] 交互或拾取: "早间物品"
+            [03:55:00] → 脚本执行结束: "304【清怪】稻妻.json"
+            [19:39:38] 配置组 "CD采集-全采集" 加载完成，共1个脚本，开始执行
+            [19:40:00] → 开始执行地图追踪任务: "晚间采集.json"
+            [19:40:01] 交互或拾取: "晚间物品"
+            [19:41:00] → 脚本执行结束: "晚间采集.json"
+            [19:42:00] 配置组 "CD采集-全采集" 执行结束
+            """ + "\n", file);
+        await RunRecordStore.FlushAsync();
+        var evening = (await RunRecordStore.QueryRunDayAsync(replayAccount, day)).Single();
+        Check(evening.State == "Finished"
+            && (await RunRecordStore.QueryRoutesAsync(evening.RunId)).Select(row => row.Name).SequenceEqual(["晚间采集.json"])
+            && (await RunRecordStore.QueryPickEventsAsync(evening.RunId)).Select(row => row.Item).SequenceEqual(["晚间物品"])
+            && (await RunRecordStore.QueryRawEventsAsync(replayAccount, file)).Any(row => row.RawText.Contains("304【清怪】")),
+            "同日重扫的旧路线与拾取保留原文，但不进入已打开的后续配置组");
+
+        long early = at - minute;
+        long valid = new DateTimeOffset(day.AddHours(19).AddMinutes(40)).ToUnixTimeMilliseconds();
+        foreach (var (id, timestamp) in new[] { ("early", early), ("valid", valid), ("late", valid + 4 * minute) })
+        {
+            if (id != "valid") RunRecordStore.AddRoute(new() { RunId = evening.RunId, RouteId = id, Name = id,
+                Kind = "route", State = "Finished", StartAtMs = timestamp, EndAtMs = timestamp + 1, SrcFile = file });
+            RunRecordStore.AddError(new() { RunId = evening.RunId, TsMs = timestamp, Message = id, SrcFile = file });
+        }
+        RunRecordStore.AddPickEvent(new() { RunId = evening.RunId, RouteId = "early", TsMs = early,
+            Kind = "picked", Item = "误归属", SrcFile = file });
+        await RunRecordStore.FlushAsync();
+        var errorCounts = await RunRecordStore.QueryRunErrorCountsAsync([evening]);
+        var ledgerWindows = await RunRecordStore.QueryLedgerWindowsAsync(replayAccount, early, valid + 5 * minute);
+        Check((await RunRecordStore.QueryRoutesAsync(evening.RunId)).Select(row => row.Name).SequenceEqual(["晚间采集.json"])
+            && (await RunRecordStore.QueryErrorsAsync(evening.RunId)).Select(row => row.Message).SequenceEqual(["valid"])
+            && errorCounts?.GetValueOrDefault(evening.RunId) == 1 && ledgerWindows?.Count == 2
+            && (await RunRecordStore.QueryPickCountsAsync(evening.RunId, day: day)).Picked == 1
+            && (await RunRecordStore.FindRunAsync(evening.RunId))?.Picks == 1,
+            "历史越界路线、报错及拾取从配置组明细、摩拉窗口和汇总中排除");
+
+        long orphanEnd = valid + 20 * minute;
+        RunRecordStore.AddRun(new() { Account = replayAccount, RunId = "legacy-orphan-end", GroupName = "漏开头",
+            StartAtMs = orphanEnd, EndAtMs = orphanEnd, IsBackfilled = true, State = "Finished",
+            Detail = "（缺开始事件，ghost）", StartDay = date });
+        RunRecordStore.AddRun(new() { Account = replayAccount, RunId = "confirmed-short-run", GroupName = "确有开始",
+            StartAtMs = orphanEnd + 1, EndAtMs = orphanEnd + 1, State = "Finished", StartDay = date });
+        RunRecordCollector.Feed(replayAccount, "[20:10:00] 配置组 \"只到结束\" 执行结束\n", file);
+        await RunRecordStore.FlushAsync();
+        var dayRuns = await RunRecordStore.QueryRunDayAsync(replayAccount, day);
+        var groupCounts = await RunRecordStore.QueryGroupsAsync(replayAccount);
+        var lateWindows = await RunRecordStore.QueryLedgerWindowsAsync(replayAccount, orphanEnd - 1000, orphanEnd + minute);
+        Check(dayRuns.Select(row => row.RunId).SequenceEqual([evening.RunId, "confirmed-short-run"])
+            && (await RunRecordStore.QueryRunsAsync(replayAccount, 7)).Count == 2
+            && groupCounts.Count == 2 && lateWindows?.All(row => row.RunId != "legacy-orphan-end") == true
+            && await RunRecordStore.FindRunAsync("legacy-orphan-end") == null
+            && (await RunRecordStore.QueryRawEventsAsync(replayAccount, file)).Any(row => row.RawText.Contains("只到结束")),
+            "仅有结束锚点的原文仍可查，合成旧记录不参与运行、组汇总或摩拉归属，有真实开始的短运行保留");
         return _fail;
     }
 

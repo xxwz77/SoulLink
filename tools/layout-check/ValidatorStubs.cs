@@ -16,6 +16,15 @@ public static class App
 
 namespace SoulLink.Services
 {
+    internal static class FlowRunner
+    {
+        internal static bool TryEditIdleFlows(IEnumerable<string> ids, System.Action edit)
+        {
+            edit();
+            return true;
+        }
+    }
+
     public static class BgiPathResolver
     {
         public static string GetPath(string userName)=>"";
@@ -41,6 +50,6 @@ namespace SoulLink.Models
 {
     public sealed class AppSettings{public Dictionary<string,string>BgiPaths{get;set;}=new();}
     public sealed class Account{public string Id{get;set;}="";public string UserName{get;set;}="";}
-    public sealed class ActionItem{public string Id{get;set;}="";}
-    public sealed class AppConfig{public AppSettings Settings{get;set;}=new();public List<Account>Accounts{get;set;}=new();public List<ActionItem>Actions{get;set;}=new();}
+    public sealed class ActionItem{public string Id{get;set;}="";public string AccountId{get;set;}="";}
+    public sealed class AppConfig{public AppSettings Settings{get;set;}=new();public List<Account>Accounts{get;set;}=new();public List<ActionItem>Actions{get;set;}=new();public List<AutomationFlow>Automations{get;set;}=new();}
 }

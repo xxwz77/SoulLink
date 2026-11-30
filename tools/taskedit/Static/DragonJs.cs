@@ -75,6 +75,7 @@ namespace SoulLink.TaskEdit
         '<fieldset class="dragon-controls" id="dConfigControls">' + TE.dragon.sectionsHtml(d) + '</fieldset></section></div></div>';
 
       TE.el('canvas').innerHTML = html;
+      TE.bindSettingCards(TE.el('dConfigControls'));
       TE.dragon.bind(d);
       TE.dragonOps.bind();
     },

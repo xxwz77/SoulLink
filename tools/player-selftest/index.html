@@ -78,8 +78,8 @@ async function extractPlayer() {
     return js.slice(start, i + 1);
   }
 
-  const names = ['splitAnnexB', 'avcCodecFromSps', 'startStream',
-                 'abortStream', 'stopH264', 'setPh', 'scheduleReconnect'];
+  const names = ['splitAnnexB', 'avcCodecFromSps', 'startStream', 'abortStream',
+                 'setPh', 'canPlayLive', 'resolveStreamVersion', 'requestIdr'];
   const fns = names.map(extractFn);
   const code = fns.join('\n');
 
@@ -88,18 +88,19 @@ async function extractPlayer() {
   const shaHex = [...new Uint8Array(sha)].map(b => b.toString(16).padStart(2, '0')).join('');
   EV.playerCodeSha256 = shaHex;
   $('srcsha').textContent = 'player-code SHA256 ' + shaHex;
-  log('[extract] 7 functions, ' + code.length + ' chars, sha256 ' + shaHex.slice(0, 16) + '…');
+  log('[extract] ' + names.length + ' functions, ' + code.length + ' chars, sha256 ' + shaHex.slice(0, 16) + '…');
 
   // 装配：new Function 沙箱，播放器自由变量 = 沙箱内状态/桩
   const body =
-    'let h264Gen=0, h264Reader=null, h264Active=false;\n' +
-    'let liveRunning=false, failStreak=0, reconnectTimer=null, paused=false;\n' +
-    'const cur={online:true, directPort:0, sessionId:"selftest", label:"selftest"}; // 线上 startStream 引用的模块级变量\n' +
-    'liveRunning = true; // 自测允许 scheduleReconnect 路径，结束时由 stopAll 收\n' +
+    'let h264Gen=0, h264Cleanup=null, h264Active=false;\n' +
+    'let liveRunning=true, failStreak=0, paused=false, pageInactive=false;\n' +
+    'const cur={ id:"selftest", remoteControlEnabled:true, online:true, directPort:0 };\n' +
+    'const desktopVideoMode=new Map([[cur.id, "direct"]]), streamFps=10;\n' +
+    'const getGlRenderer=()=>null, retryLive=()=>{};\n' +
     'const $=$$, directBase=db, directToken=dt, VideoDecoder=VD, __st=st;\n' +
     code + '\n' +
-    'return { splitAnnexB, avcCodecFromSps, startStream, abortStream, stopH264, setPh,\n' +
-    '  stopAll(){ liveRunning=false; if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null;} } };\n';
+    'return { splitAnnexB, avcCodecFromSps, startStream,\n' +
+    '  stopAll(){ liveRunning=false; abortStream(); } };\n';
 
   const factory = new Function('$$', 'db', 'dt', 'VD', 'st', body);
   return factory($, () => '', () => '', CountingDecoder, EV);
@@ -133,7 +134,7 @@ window.__STAT = __STAT;
   try {
     // ── 1. 抽取线上播放器代码 ──
     const P = await extractPlayer();
-    row('1. 播放器代码来源', 'docs/web-index.html 运行时抽取（7 函数），SHA256 ' + EV.playerCodeSha256.slice(0, 24) + '…');
+    row('1. 播放器代码来源', 'docs/web-index.html 运行时抽取，SHA256 ' + EV.playerCodeSha256.slice(0, 24) + '…');
     log('[extract] OK');
 
     // ── 2. NAL 预扫描（splitAnnexB 独立验证） ──
@@ -186,7 +187,6 @@ window.__STAT = __STAT;
     });
     const elapsed = Date.now() - t0Real;
     P.stopAll();
-    try { P.stopH264(); } catch (e) {}
     log('[stream] finished in ' + elapsed + 'ms');
 
     // ── 5. 汇总 ──

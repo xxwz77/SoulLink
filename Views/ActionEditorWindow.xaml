@@ -248,20 +248,10 @@
 
                     <StackPanel x:Name="BgiQueuePanel" Margin="0,14,0,0" Visibility="Collapsed">
                         <CheckBox x:Name="BgiQueueCheck" Style="{StaticResource GlassCheckBox}"
-                                  Content="启用茶包版队列通道"
+                                  Content="茶包助手接口"
                                   Checked="BgiQueue_Changed" Unchecked="BgiQueue_Changed" />
-                        <ComboBox x:Name="BgiQueueModeCombo" Margin="0,6,0,0" Height="38"
-                                  SelectedIndex="0" Visibility="Collapsed"
-                                  SelectionChanged="BgiQueueMode_Changed" AutomationProperties.Name="茶包版队列模式">
-                            <ComboBoxItem Content="排队" />
-                            <ComboBoxItem Content="插队" />
-                        </ComboBox>
-                        <CheckBox x:Name="BgiQueueResumeCheck" Style="{StaticResource GlassCheckBox}"
-                                  Margin="0,6,0,0" Visibility="Collapsed"
-                                  Content="插队结束后恢复原任务"
-                                  ToolTip="BetterGI 已保存可恢复的位置时，原任务才能接着跑。" />
-                        <TextBlock x:Name="BgiQueueHint" Style="{StaticResource Caption}"
-                                   Margin="2,5,0,0" TextWrapping="Wrap" />
+                        <TextBlock Style="{StaticResource Caption}" Margin="2,5,0,0"
+                                   Text="茶包版不重启 BGI 切换任务" TextWrapping="Wrap" />
                     </StackPanel>
 
                     <!-- 高级 -->

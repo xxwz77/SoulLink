@@ -47,6 +47,9 @@ internal static class BgiNativeTasks
 
     internal static bool HasSeconds(string timeText) => Seconds.IsMatch(timeText);
 
+    internal static bool IsVerifiedOtherReceipt(DailyMoraLedger.Entry entry) =>
+        entry.Action == "其他" && entry.ActionId == 93 && entry.HasSeconds && entry.PullConfirmed && entry.Amount > 0;
+
     internal static Dictionary<int, Run> MatchRewards(IReadOnlyList<DailyMoraLedger.Entry> entries, IReadOnlyList<Run> runs)
     {
         var claimRuns = runs.Where(run => run.Claims.Count > 0).ToArray();
@@ -62,8 +65,7 @@ internal static class BgiNativeTasks
             var kind = RewardKind(entry.Action);
             if (kind == ClaimKind.None)
             {
-                if (entry.Action == "其他" && entry.ActionId == 93 && entry.HasSeconds
-                    && entry.PullConfirmed && entry.Amount > 0)
+                if (IsVerifiedOtherReceipt(entry))
                 {
                     if (!otherReceipts.TryGetValue(second, out var indexes)) otherReceipts[second] = indexes = new();
                     indexes.Add(i);

@@ -41,17 +41,14 @@ internal static class FlowEdits
     internal static bool SameOwner(AutomationFlow draft, AutomationFlow live)
         => string.Equals(draft.AccountId, live.AccountId, StringComparison.OrdinalIgnoreCase);
 
-    internal static bool SameEnd(AutomationFlow draft, AutomationFlow live)
-        => draft.EndNode?.Id == live.EndNode?.Id && draft.EndBoundaryHour == live.EndBoundaryHour;
-
-    internal static void ReadRuntime(AutomationFlow draft, AutomationFlow? live, DateTime now, bool? today)
+    internal static void ReadRuntime(AutomationFlow draft, AutomationFlow? live, DateTime now, bool? today,
+        IReadOnlyDictionary<string, bool>? endChanges = null)
     {
         bool sameOwner = live != null && SameOwner(draft, live);
         draft.Paused = live?.Paused ?? false;
         draft.PauseReason = live?.PauseReason ?? "";
         if (live != null) draft.CreatedAt = sameOwner ? live.CreatedAt : now;
-        draft.DailyLatchKey = sameOwner && SameEnd(draft, live!) ? live!.DailyLatchKey : "";
-        draft.RunComplete = sameOwner && SameEnd(draft, live!) && live!.RunComplete;
+        CopyEndLatches(draft, sameOwner ? live : null);
         draft.RunDayKey = sameOwner ? live!.RunDayKey : "";
         draft.ScheduleFireCount = sameOwner ? new(live!.ScheduleFireCount, StringComparer.OrdinalIgnoreCase) : new(StringComparer.OrdinalIgnoreCase);
         draft.ScheduleCycleDay = sameOwner ? new(live!.ScheduleCycleDay, StringComparer.OrdinalIgnoreCase) : new(StringComparer.OrdinalIgnoreCase);
@@ -59,9 +56,12 @@ internal static class FlowEdits
         draft.ContactPulseAt = sameOwner ? new(live!.ContactPulseAt, StringComparer.OrdinalIgnoreCase) : new(StringComparer.OrdinalIgnoreCase);
         draft.SatisfiedContacts = sameOwner ? new(live!.SatisfiedContacts, StringComparer.OrdinalIgnoreCase) : new(StringComparer.OrdinalIgnoreCase);
         if (today.HasValue) PlcLogic.SetTodayRun(draft, now, today.Value);
+        ApplyEndChanges(draft, now, endChanges);
+        draft.RunComplete = PlcLogic.IsDailyComplete(draft, now);
     }
 
-    internal static AutomationFlow Commit(AutomationFlow draft, AutomationFlow? live, DateTime now, bool? today)
+    internal static AutomationFlow Commit(AutomationFlow draft, AutomationFlow? live, DateTime now, bool? today,
+        IReadOnlyDictionary<string, bool>? endChanges = null)
     {
         bool sameOwner = live != null && SameOwner(draft, live);
         var result = sameOwner ? live!.CopyCurrentState() : new AutomationFlow
@@ -72,15 +72,22 @@ internal static class FlowEdits
             Paused = live?.Paused ?? draft.Paused,
             PauseReason = live?.PauseReason ?? draft.PauseReason
         };
-        if (sameOwner && !SameEnd(draft, live!))
+        if (sameOwner && (draft.EndNode?.Id != live!.EndNode?.Id || draft.EndBoundaryHour != live.EndBoundaryHour))
         {
-            PlcLogic.ClearDailyLatch(result);
-            result.RunComplete = false;
             result.ToggleTodayRequested = null;
             result.RunResetRequested = false;
         }
         CopyDefinition(result, draft);
-        if (sameOwner) KeepCurrentNodes(result, live!);
+        foreach (var node in result.Nodes.Where(n => n.Type is FlowNodeType.ActStartGroups or FlowNodeType.ActStartOneDragon))
+        {
+            if (FlowNodeCatalog.IsBgiAssistantEnabled(node.Get(FlowNodeCatalog.BgiQueueModeKey)))
+                node.Set(FlowNodeCatalog.BgiQueueModeKey, FlowNodeCatalog.BgiQueuePreempt);
+            node.Params.Remove(FlowNodeCatalog.BgiQueueResumeKey);
+        }
+        if (sameOwner) KeepCurrentNodes(result, live!, forceCopy: endChanges is { Count: > 0 });
+        CopyEndLatches(result, sameOwner ? live : null);
+        ApplyEndChanges(result, now, endChanges);
+        result.RunComplete = PlcLogic.IsDailyComplete(result, now);
         if (today.HasValue && result.HasEnd)
         {
             result.ToggleTodayRequested = today;
@@ -88,6 +95,29 @@ internal static class FlowEdits
             PlcLogic.SetTodayRun(result, now, today.Value);
         }
         return result;
+    }
+
+    private static void CopyEndLatches(AutomationFlow target, AutomationFlow? source)
+    {
+        target.EndLatchDays = new(StringComparer.OrdinalIgnoreCase);
+        target.DailyLatchKey = "";
+        if (source == null) return;
+        foreach (var end in target.Nodes.Where(n => n.Kind == FlowNodeKind.Terminate))
+        {
+            var old = source.FindNode(end.Id);
+            if (old?.Kind != FlowNodeKind.Terminate || old.DayBoundaryHour != end.DayBoundaryHour) continue;
+            string day = PlcLogic.EndLatchDay(source, old);
+            if (day.Length > 0) target.EndLatchDays[end.Id] = day;
+        }
+        if (target.EndNode is { } first) target.DailyLatchKey = target.EndLatchDays.GetValueOrDefault(first.Id) ?? "";
+    }
+
+    private static void ApplyEndChanges(AutomationFlow flow, DateTime now, IReadOnlyDictionary<string, bool>? changes)
+    {
+        if (changes == null) return;
+        foreach (var (id, enabled) in changes)
+            if (flow.FindNode(id) is { Kind: FlowNodeKind.Terminate } end)
+                PlcLogic.SetEndToday(flow, end, now, enabled);
     }
 
     private static void CopyDefinition(AutomationFlow target, AutomationFlow source)
@@ -110,12 +140,12 @@ internal static class FlowEdits
         target.Edges = (source.Edges ?? new()).Select(e => new FlowEdge { From = e.From, To = e.To, Branch = e.Branch }).ToList();
     }
 
-    private static void KeepCurrentNodes(AutomationFlow result, AutomationFlow live)
+    private static void KeepCurrentNodes(AutomationFlow result, AutomationFlow live, bool forceCopy)
     {
         var current = result.Nodes.ToDictionary(n => n.Id, n => n.Type, StringComparer.OrdinalIgnoreCase);
         var retained = live.Nodes.Where(node => current.TryGetValue(node.Id, out var type) && node.Type == type)
             .Select(node => node.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        if (retained.Count == live.Nodes.Count) return;
+        if (!forceCopy && retained.Count == live.Nodes.Count) return;
 
         Dictionary<string, T> Keep<T>(Dictionary<string, T> values)
             => values.Where(item => retained.Contains(item.Key)).ToDictionary(item => item.Key, item => item.Value, StringComparer.OrdinalIgnoreCase);

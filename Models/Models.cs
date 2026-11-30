@@ -470,7 +470,7 @@ namespace SoulLink.Models
         public int MiyousheCommunityBackoffBaseSeconds { get; set; } = 30;
 
         /// <summary>
-        /// 上次用过的**米游社凭据导入路径**（ABGI 主文件夹 / BetterGI 根 / 具体文件）。
+        /// 上次用过的米游社凭据导入路径（BetterGI 目录或配置 JSON）。
         ///
         /// ★ 用途：用户下次点「一键导入」时不用再选一遍路径（`path` 留空即用它）。
         /// ★ 只存路径字符串，**不存任何 cookie/stoken**；凭据本体只在
@@ -1166,7 +1166,6 @@ namespace SoulLink.Models
                     "yuanshen" => "原神",
                     "genshinimpact" => "原神",
                     "bettergi" => "BetterGI 自动化",
-                    "auto-bgi" => "AutoBGI",
                     "multiplayerhoeingassistant" => "联机锄地助手",
                     "mojang" => "Minecraft 启动器",
                     "zfgamebrowser" => "游戏内置浏览器",

@@ -1,4 +1,4 @@
-using System;using System.Reflection;using System.Threading;using System.Windows;using SoulLink.Controls;using SoulLink.Models;
+using System;using System.Linq;using System.Reflection;using System.Threading;using System.Windows;using SoulLink.Controls;using SoulLink.Models;
 public static class FlowCanvasCheck
 {
  static int fails;static void Check(bool ok,string s){Console.WriteLine((ok?"ok   ":"FAIL ")+s);if(!ok)fails++;}
@@ -14,6 +14,41 @@ public static class FlowCanvasCheck
   paint.Invoke(canvas,new object[]{e,new Point(1050,450),true});Check(f.Edges.Count==3&&f.Edges[2].From=="c"&&f.Edges[2].To=="e","可连接 END，并结束本次串联");
   begin.Invoke(canvas,new object[]{e,"",null});Check(f.Edges.Count==3,"END 不能继续连出");
   canvas.PaintMode=false;Check(!canvas.PaintMode,"关闭画笔清理状态");
+  var secondRoot=new FlowNode{Id="second-root",Kind=FlowNodeKind.Condition,X=1200,Y=600};
+  var left=new FlowNode{Id="left",Kind=FlowNodeKind.Action,X=1550,Y=440};
+  var right=new FlowNode{Id="right",Kind=FlowNodeKind.Action,X=1810,Y=460};
+  f.Nodes.AddRange(new[]{secondRoot,left,right});
+  FlowGraphRules.Connect(f,secondRoot,left,"",out _);
+  FlowGraphRules.Connect(f,secondRoot,right,"",out _);
+  var edges=f.Edges.Select(edge=>(edge.From,edge.To)).ToArray();
+  var bounds=canvas.ArrangeDiagram();
+  Check(a.X==b.X&&b.X==c.X&&c.X==e.X&&a.Y<b.Y&&b.Y<c.Y&&c.Y<e.Y,"串联节点按连线自上而下排列");
+  Check(left.X>a.X+FlowCanvas.NodeW&&left.X+FlowCanvas.NodeW<right.X&&left.Y==right.Y&&secondRoot.Y<left.Y,
+      "同层分支互不重叠，与独立流程分开");
+  Check(edges.SequenceEqual(f.Edges.Select(edge=>(edge.From,edge.To)))&&bounds.Contains(new Point(right.X,right.Y)),
+      "自动排列只改变节点坐标，保留连线与完整边界");
+  var positions=f.Nodes.Select(node=>(node.X,node.Y)).ToArray();
+  canvas.ArrangeDiagram();
+  Check(positions.SequenceEqual(f.Nodes.Select(node=>(node.X,node.Y))),"重复排列保持相同布局");
+  var host = new System.Windows.Controls.Border { Child = canvas };
+  bool? handledAtHost = null;
+  host.AddHandler(FrameworkElement.RequestBringIntoViewEvent,
+      new RequestBringIntoViewEventHandler((_, request) => handledAtHost = request.Handled), true);
+  canvas.BringIntoView();
+  Check(handledAtHost == true, "聚焦画布发出的整块可见请求不会滚动视口");
+  canvas.BringIntoView(new Rect(a.X, a.Y, FlowCanvas.NodeW, FlowCanvas.NodeH));
+  Check(handledAtHost == false, "指定节点范围的可见请求仍然有效");
+
+  var visuals = canvas.Children.Cast<UIElement>().ToArray();
+  var edgePath = visuals.OfType<System.Windows.Shapes.Path>().First();
+  double widthBefore = canvas.Width, heightBefore = canvas.Height;
+  double movedX = a.X + 75, movedY = a.Y + 42;
+  canvas.MoveNode(a, movedX, movedY);
+  var movedEdge = (System.Windows.Media.PathGeometry)edgePath.Data;
+  Check(visuals.SequenceEqual(canvas.Children.Cast<UIElement>()) && canvas.Width == widthBefore && canvas.Height == heightBefore,
+      "画布范围内拖动保持现有画布大小和控件");
+  Check(a.X == movedX && a.Y == movedY && movedEdge.Figures[0].StartPoint ==
+      new Point(movedX + FlowCanvas.NodeW / 2, movedY + FlowCanvas.NodeH), "拖动后节点保留鼠标位置，连线端点跟随");
   Console.WriteLine(fails==0?"ALL PASSED":"FAILURES="+fails);return fails;
  }
 }

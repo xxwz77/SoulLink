@@ -55,6 +55,10 @@ public static class InputActionCheck
         Check(InputKeys.ParseVk("Space") == 0x20, "ParseVk(Space) = 0x20");
         Check(InputKeys.ParseVk("F12") == 0x7B, "ParseVk(F12) = 0x7B");
         Check(InputKeys.ParseVk("Numpad7") == 0x67, "ParseVk(Numpad7) = 0x67");
+        Check(HotkeySpec.Parse("NumPad9") is { Key: 0x69, IsMouse: false } numPad
+            && numPad.ToString() == "NumPad9", "BetterGI 停止快捷键 NumPad9 可识别并保留小键盘键码");
+        Check(HotkeySpec.Parse("Ctrl+NumPad9") is { Ctrl: true, Key: 0x69 },
+            "停止快捷键支持修饰键与小键盘数字组合");
         Check(InputKeys.ParseVk("W+D") == 0, "组合串 'W+D' 整体解析失败（应由调用方拆分，与 key 一致）");
         Check(InputKeys.ParseVk("不认识的键") == 0, "未知键名 → 0（调用方报错，与 key 一致）");
         Check(InputKeys.ParseVk("") == 0, "空键名 → 0");

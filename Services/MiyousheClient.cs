@@ -487,7 +487,7 @@ namespace SoulLink.Services
         /// 组装请求用 Cookie 头。
         ///
         /// ★★ 旧键名优先（导入来源的真实情况）★★
-        ///   从 BetterGI / ABGI 导入的凭据是**旧键名** cookie
+        ///   从 BetterGI 导入的凭据可能使用旧键名
         ///   （ltoken / ltuid / cookie_token / account_id / mid），
         ///   而 cn 档案的结构化字段名是 v2。把 v1 的值挂在 v2 名下，服务端会判为无效，
         ///   所以只要 <see cref="MiyousheCredential.RawCookie"/> 非空就**原样回放**，

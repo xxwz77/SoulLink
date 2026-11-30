@@ -55,7 +55,18 @@ namespace SoulLink.Services
             }
         }
 
-        public static async Task<RunResult> RunAsync(AutomationFlow flow, int sessionId, AppConfig cfg, bool manual = false)
+        internal static bool TryEditIdleFlows(IEnumerable<string> ids, Action edit)
+        {
+            lock (Sync)
+            {
+                if (ids.Any(Running.Contains)) return false;
+                edit();
+                return true;
+            }
+        }
+
+        public static async Task<RunResult> RunAsync(AutomationFlow flow, int sessionId, AppConfig cfg,
+            bool manual = false, bool allowDisabledManual = false)
         {
             lock (Sync)
             {
@@ -126,7 +137,8 @@ namespace SoulLink.Services
                 var r = await PlcScanEngine.ScanAsync(flow,
                     n => ReadContactAsync(n, flow, sessionId, cfg, manual, time, mutable: true, previousScheduleScan),
                     n => WriteOutputAsync(n, flow, sessionId, cfg), manual,
-                    now: time, checkpoint: async _ => { if (cfg.Automations.Contains(flow)) await Task.Run(() => ConfigStore.Save(cfg)).ConfigureAwait(false); }).ConfigureAwait(false);
+                    now: time, checkpoint: async _ => { if (cfg.Automations.Contains(flow)) await Task.Run(() => ConfigStore.Save(cfg)).ConfigureAwait(false); },
+                    allowDisabledManual: allowDisabledManual).ConfigureAwait(false);
                 flow.EnsurePlcModel();
                 string stateAfter = System.Text.Json.JsonSerializer.Serialize(flow);
                 if (stateBefore != stateAfter && cfg.Automations.Contains(flow)) ConfigStore.Save(cfg);
@@ -251,7 +263,7 @@ namespace SoulLink.Services
             string user = UserOf(accountId, cfg);
             if (n.Get("user").Length > 0 && accountId.Length == 0) return new PlcSignal(false,false);
             var state = AccountStateCenter.Get(accountId) ?? AccountStateCenter.GetByUser(user);
-            if (state == null && n.Type != FlowNodeType.TrigSchedule && n.Type != FlowNodeType.TrigInterval && n.Type != FlowNodeType.TrigManual && n.Type != FlowNodeType.CondTimeRange && n.Type != FlowNodeType.CondCompare && n.Type != FlowNodeType.CondLastResult && n.Type != FlowNodeType.CondChoice)
+            if (state == null && n.Type != FlowNodeType.TrigSchedule && n.Type != FlowNodeType.TrigInterval && n.Type != FlowNodeType.TrigManual && n.Type != FlowNodeType.TrigLogMatch && n.Type != FlowNodeType.CondTimeRange && n.Type != FlowNodeType.CondCompare && n.Type != FlowNodeType.CondLastResult && n.Type != FlowNodeType.CondChoice)
                 return new PlcSignal(false,false);
             var now = time;
             switch (n.Type)
@@ -307,6 +319,18 @@ namespace SoulLink.Services
                     return from <= to ? now.TimeOfDay >= from && now.TimeOfDay <= to : now.TimeOfDay >= from || now.TimeOfDay <= to;
                 }
                 case FlowNodeType.TrigLogMatch:
+                {
+                    var tail = BgiLogCenter.ReadAutomationTail(accountId, user, refresh: mutable);
+                    if (tail == null) return false;
+                    bool changed = !flow.LogTriggers.TryGetValue(n.Id, out var latch) || latch.Cursor != tail.LastSeq;
+                    var refs = changed ? new LogLineRef[tail.Lines.Count] : Array.Empty<LogLineRef>();
+                    for (int i = 0; i < refs.Length; i++)
+                    {
+                        var line = tail.Lines[i];
+                        refs[i] = new LogLineRef(line.Seq, line.At, line.Level, line.Text);
+                    }
+                    return LogLatch.Scan(flow, n, refs, tail.LastSeq, DateTime.Now, mutable);
+                }
                 case FlowNodeType.CondLogContains:
                 case FlowNodeType.CondLogMissing:
                 {
@@ -315,23 +339,7 @@ namespace SoulLink.Services
                     // ★ 2026-11-26：直接读 BgiLogCenter 的版本缓存快照（约 1 秒新鲜度），
                     //   不再读 AccountState 里 30 秒才同步一次的副本。详见 LiveLog。
                     var live = LiveLog(accountId, user);
-                    int within = Math.Max(1, n.GetInt("withinSeconds", n.Type == FlowNodeType.TrigLogMatch ? 10 : 120));
-
-                    // ★★ 事件锁存（用户方案）：TrigLogMatch 改成「出现即锁存，动作消费后清空」，
-                    //   不再按最近 N 秒时间窗判断，解决「抓日志只能触发一次」。
-                    //   CondLogContains / CondLogMissing 保持电平语义（见 LOG-LATCH-DESIGN）。
-                    if (n.Type == FlowNodeType.TrigLogMatch)
-                    {
-                        var tail0 = live?.Tail ?? state?.LogTail ?? Array.Empty<BgiLogLine>();
-                        long lastSeq = live?.LastSeq ?? state?.LogTailSeq ?? 0;
-                        // 游标已到尾部时无需投影整个尾窗；已完成的 END 仍优先。
-                        if (flow.LogTriggers.TryGetValue(n.Id, out var latch) && latch.Cursor == lastSeq)
-                            return latch.Events.Count > 0 && !PlcLogic.IsDailyComplete(flow, now);
-                        var refs = new LogLineRef[tail0.Count];
-                        for (int i = 0; i < tail0.Count; i++) refs[i] = new LogLineRef(tail0[i].Seq, tail0[i].Level, tail0[i].Text);
-                        return LogLatch.Scan(flow, n, refs, lastSeq, now, mutable);
-                    }
-
+                    int within = Math.Max(1, n.GetInt("withinSeconds", 120));
                     string text = live?.TailText ?? state?.RecentLog ?? "";
                     if (text.Length == 0 || !PlcLogMatcher.ValidPattern(n.Get("pattern"), n.GetBool("isRegex", false))) return new PlcSignal(false,false);
                     bool hit = PlcLogMatcher.Contains(text, n.Get("pattern"), n.GetBool("isRegex", false), n.Get("level"), within, now);
@@ -507,21 +515,14 @@ namespace SoulLink.Services
                         string mode = a.Get(FlowNodeCatalog.BgiQueueModeKey, FlowNodeCatalog.BgiQueueOff);
                         if (mode != FlowNodeCatalog.BgiQueueOff)
                         {
-                            var queueMode = mode switch
-                            {
-                                FlowNodeCatalog.BgiQueueNormal => BgiQueueMode.Queue,
-                                FlowNodeCatalog.BgiQueuePreempt => BgiQueueMode.Preempt,
-                                _ => BgiQueueMode.Off
-                            };
-                            if (queueMode == BgiQueueMode.Off) return (false, "茶包版队列模式无效，请重新选择");
+                            if (!FlowNodeCatalog.IsBgiAssistantEnabled(mode)) return (false, "茶包助手接口设置无效");
                             bool oneDragon = a.Type == FlowNodeType.ActStartOneDragon;
                             string taskName = a.Get(oneDragon ? "name" : "groups").Trim().Trim('"');
                             if (string.IsNullOrWhiteSpace(taskName))
                                 return (false, oneDragon ? "启用茶包版队列通道时，请选择具体的一条龙" : "没有填配置组名");
-                            bool resume = queueMode == BgiQueueMode.Preempt && a.GetBool(FlowNodeCatalog.BgiQueueResumeKey, false);
                             return await BgiQueueDispatcher.SubmitAsync(sessionId, exe,
                                 groupName: oneDragon ? null : taskName, oneDragonName: oneDragon ? taskName : null,
-                                mode: queueMode, resumeAfterPreempt: resume).ConfigureAwait(false);
+                                mode: BgiQueueMode.Preempt).ConfigureAwait(false);
                         }
                         string args;
                         if (a.Type == FlowNodeType.ActStartOneDragon)

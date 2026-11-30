@@ -57,6 +57,8 @@ namespace SoulLink.Services
         internal static readonly Regex RouteLoopEnter = new(
             @"进入路线循环\s*[,，]?\s*count\s*=\s*(?<c>\d+)\s*[,，]?\s*route\s*=\s*""(?<name>[^""]+)""",
             RegexOptions.Compiled);
+        internal static readonly Regex MapTrackingStart = new(
+            @"→\s*开始执行地图追踪任务\s*[:：]\s*""(?<name>[^""]+)""", RegexOptions.Compiled);
         internal static readonly Regex ScriptEndPlain = new(
             @"→\s*脚本执行结束\s*[:：]\s*""(?<name>[^""]+)""", RegexOptions.Compiled);
         internal static readonly Regex RouteIndexDone = new(
@@ -142,10 +144,42 @@ namespace SoulLink.Services
             return text.ToString().Trim().Trim(':', '：', ' ', '"', '“', '”');
         }
 
+        internal const string PositionLostKind = "position_lost";
+        internal const string RouteObstacleKind = "route_obstacle";
+
+        // Configuration-group diagnostics include non-ERR events.
+        internal static readonly (string Id, string Label, string Marker)[] RouteDiagnostics =
+        [
+            ("unexpected_task_missed", "未识别到突发任务", "未识别到突发任务"),
+            ("ocr_failed", "OCR 识别失败", "OCR 识别失败"),
+            ("route_stuck", "路线卡死", RouteStuckRetryText),
+            ("revival_screen", "检测到复苏界面", "检测到复苏界面，存在角色被击败"),
+            ("path_error", "路径执行出错", "执行路径时出错"),
+            ("waypoint_unavailable", "传送点未激活或不存在", "传送点未激活或不存在"),
+            ("stuck_escape", "疑似卡死并尝试脱离", "疑似卡死，尝试脱离..."),
+            ("tracking_incomplete", "追踪脚本未走完", "此追踪脚本未正常走完！"),
+            ("tracking_timeout", "追踪超时", "执行超时，放弃此次追踪"),
+            ("path_timeout", "路径点执行超时", "路径点执行超时，放弃整条路径"),
+            ("combat_timeout", "战斗超时", "战斗超时结束"),
+            ("gadget_used", "使用小道具", "使用小道具"),
+            (PositionLostKind, "坐标丢失", "小地图位置定位失败"),
+            (PositionLostKind, "坐标丢失", "异常处理后重试获取坐标仍然失败"),
+            (PositionLostKind, "坐标丢失", "坐标识别失败"),
+            (RouteObstacleKind, "路线障碍", "尝试朝向上一个节点")
+        ];
+
         internal static string ErrorKind(string message, string detail = "") =>
             CombatStrategyCause(message, detail, out _) != null ? CombatStrategyErrorKind
             : IsMissingRequiredRole(message) ? "missing_required_role"
-            : IsTeleportRetry(message) ? "teleport_retry" : "";
+            : IsTeleportRetry(message) ? "teleport_retry" : NavigationErrorKind(message);
+
+        private static string NavigationErrorKind(string message)
+        {
+            foreach (var diagnostic in RouteDiagnostics)
+                if (diagnostic.Id is PositionLostKind or RouteObstacleKind
+                    && message.Contains(diagnostic.Marker, StringComparison.Ordinal)) return diagnostic.Id;
+            return "";
+        }
 
         private static readonly Regex NamedCharacterEvent = new(
             @"^(?:角色\s*)?[""“「](?<name>[^""“”「」\r\n]{1,40})[""”」]\s*(?:已\s*)?(?<state>死亡|阵亡|倒下|复苏成功|复活成功)(?=$|[\s，,。！!])",
@@ -188,6 +222,9 @@ namespace SoulLink.Services
 
         internal static bool IsTeleportCompleted(string line)
             => line is "传送完成，返回主界面" or "传送完成,返回主界面";
+
+        internal static bool IsRouteCombatStarted(string line)
+            => line.StartsWith("开始战斗", StringComparison.Ordinal);
 
         internal static bool IsNamedOutcome(Match match, string name)
             => match.Success && string.Equals(match.Groups["name"].Value, name, StringComparison.OrdinalIgnoreCase);

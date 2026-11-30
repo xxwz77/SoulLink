@@ -38,22 +38,36 @@ internal sealed class WebAgentConnection
         return request;
     }
 
-    internal async Task<bool> MatchesAccountAsync(string accountId, bool requireFramedStream, CancellationToken ct)
+    internal async Task<JsonDocument> ReadInfoAsync(CancellationToken ct)
     {
         using var request = CreateRequest(HttpMethod.Get, "api/info");
         using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseContentRead, ct)
             .ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode) return false;
-
-        using var info = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false));
-        JsonElement root = info.RootElement;
-        if (root.ValueKind != JsonValueKind.Object ||
-            !root.TryGetProperty("account", out var account) || account.ValueKind != JsonValueKind.String ||
-            !string.Equals(account.GetString(), accountId, StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        return !requireFramedStream ||
-            (root.TryGetProperty("streamVersion", out var version) && version.ValueKind == JsonValueKind.Number &&
-                version.TryGetInt32(out int protocol) && protocol >= 2);
+        return response.IsSuccessStatusCode
+            ? JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false))
+            : null;
     }
+
+    internal async Task RequestIdrAsync(CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(2));
+        try
+        {
+            using var request = CreateRequest(HttpMethod.Post, "api/idr");
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { }
+        catch (HttpRequestException) { }
+    }
+
+    internal static bool MatchesAccount(JsonElement info, string accountId) =>
+        info.ValueKind == JsonValueKind.Object &&
+        info.TryGetProperty("account", out var account) && account.ValueKind == JsonValueKind.String &&
+        string.Equals(account.GetString(), accountId, StringComparison.OrdinalIgnoreCase);
+
+    internal static int StreamVersion(JsonElement info) =>
+        info.TryGetProperty("streamVersion", out var version) && version.ValueKind == JsonValueKind.Number &&
+        version.TryGetInt32(out int protocol) && protocol >= 2 ? 2 : 1;
 }

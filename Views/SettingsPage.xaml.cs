@@ -779,18 +779,18 @@ namespace SoulLink.Views
 
         private void BrokerManage_Click(object sender, RoutedEventArgs e) => new BrokerWindow { Owner = Window.GetWindow(this) }.Show();
 
-        internal void ShowGeneralSettings() => ShowSettingsSection(general: true);
+        internal void ShowGeneralSettings() => ShowSettingsSection(GeneralTab);
 
         private void SettingsSection_Click(object sender, RoutedEventArgs e) =>
-            ShowSettingsSection(general: ReferenceEquals(sender, GeneralTab));
+            ShowSettingsSection((RadioButton)sender);
 
-        private void ShowSettingsSection(bool general)
+        private void ShowSettingsSection(RadioButton tab)
         {
-            GeneralTab.IsChecked = general;
-            AppearanceTab.IsChecked = !general;
-            GeneralPanel.Visibility = general ? Visibility.Visible : Visibility.Collapsed;
-            AppearancePanel.Visibility = general ? Visibility.Collapsed : Visibility.Visible;
-            SettingsHeading.Text = general ? "常规" : "外观";
+            tab.IsChecked = true;
+            GeneralPanel.Visibility = ReferenceEquals(tab, GeneralTab) ? Visibility.Visible : Visibility.Collapsed;
+            AppearancePanel.Visibility = ReferenceEquals(tab, AppearanceTab) ? Visibility.Visible : Visibility.Collapsed;
+            NetworkPanel.Visibility = ReferenceEquals(tab, NetworkTab) ? Visibility.Visible : Visibility.Collapsed;
+            SettingsHeading.Text = (string)tab.Content;
         }
 
         private void RefreshAppearance()

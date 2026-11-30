@@ -123,6 +123,16 @@ input.bad,select.bad,textarea.bad{border-color:var(--err);background:var(--errbg
 .card > summary:hover{background:var(--hover)}
 .card .body{padding:10px 14px}
 .card .badge{margin-left:auto}
+:is(#sec-config,#dConfigControls)>details.card{cursor:pointer;background:var(--panel)}
+:is(#sec-config,#dConfigControls)>details.card:nth-child(even of details.card){
+  background:color-mix(in srgb,var(--panel),var(--acc2) 10%);
+}
+:is(#sec-config,#dConfigControls)>details.card>.body{
+  margin:0 8px 8px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);
+}
+:is(#sec-config,#dConfigControls)>details.card .field:nth-child(even){
+  background:color-mix(in srgb,var(--panel2),var(--acc2) 7%);border-radius:6px;
+}
 
 /* ── 一周表格 ── */
 table.week{width:100%;border-collapse:collapse;font-size:13px}

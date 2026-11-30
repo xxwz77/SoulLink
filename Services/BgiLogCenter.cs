@@ -37,6 +37,7 @@ namespace SoulLink.Services
         /// ★ 2026-11-26 用户要求：日志快照可减少到 200 行。尾窗只用于界面展示与
         ///   日志条件匹配，200 行足够；更少的内存与更少的快照深拷贝成本。
         public const int TailMaxLines = 200;
+        internal sealed record LogTail(IReadOnlyList<BgiLogLine> Lines, long LastSeq);
         /// <summary>尾窗最多保留多少字符（硬上限，防止超长行撑爆内存）。</summary>
         public const int TailBudgetChars = 200_000;
         /// <summary>单次 tick 最多读多少字节；超了下个 tick 继续，避免长卡顿。</summary>
@@ -128,6 +129,7 @@ namespace SoulLink.Services
 
             /// <summary>尾窗（按行，环形增长到上限后丢弃最旧）。</summary>
             public readonly Queue<BgiLogLine> Tail = new();
+            public volatile LogTail PublishedTail = new(Array.Empty<BgiLogLine>(), 0);
             public int TailChars;
 
             /// <summary>
@@ -228,6 +230,7 @@ namespace SoulLink.Services
                 PicksByGroup.Clear();
                 ErrorCount = WarnCount = FailCount = 0;
                 Tail.Clear(); TailChars = 0;
+                PublishedTail = new(Array.Empty<BgiLogLine>(), NextSeq - 1);
                 if (continuesAtMidnight)
                 {
                     Status = new BgiStatus
@@ -309,6 +312,39 @@ namespace SoulLink.Services
         {
             if (string.IsNullOrWhiteSpace(accountId)) return null;
             lock (Sync) return Entries.TryGetValue(accountId, out var e) ? Cached(e) : null;
+        }
+
+        internal static LogTail? ReadAutomationTail(string accountId, string userName, bool refresh)
+        {
+            Entry? entry;
+            string file;
+            lock (Sync)
+            {
+                if (!Entries.TryGetValue(accountId, out entry) && userName.Length > 0)
+                    entry = Entries.Values.FirstOrDefault(e =>
+                        string.Equals(e.UserName, userName, StringComparison.OrdinalIgnoreCase));
+                if (entry == null) return null;
+                file = entry.LogFile;
+            }
+            if (refresh && file.Length > 0)
+            {
+                // Sample the source on the automation's tick, even if the watcher was coalesced
+                // or the collector's background tick hasn't run yet.
+                bool changed = false;
+                try
+                {
+                    var info = new FileInfo(file);
+                    if (info.Exists && info.Length != Interlocked.Read(ref entry.Cursor))
+                        lock (entry.StepGate)
+                            if (string.Equals(entry.LogFile, file, StringComparison.OrdinalIgnoreCase))
+                                changed = Pump(entry, new FileInfo(file));
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                if (changed)
+                    try { Changed?.Invoke(); } catch { }
+            }
+            return entry.PublishedTail;
         }
 
         internal static (string Name, DateTime StartedAt)? CurrentGroupForDisplay(AccountState? state)
@@ -1185,6 +1221,7 @@ namespace SoulLink.Services
                         e.ClearCurrentGroup();
                         e.Tail.Clear();
                         e.TailChars = 0;
+                        e.PublishedTail = new(Array.Empty<BgiLogLine>(), e.NextSeq - 1);
                     }
                     wasUnbound = true;
                 }
@@ -1449,7 +1486,6 @@ namespace SoulLink.Services
         private static void ProcessChunk(Entry e, string chunk, long fileLen, long writeTicks)
         {
             if (chunk.Length == 0) return;
-            e.Version++;
             if (!e.TeaBagVersion.HasValue && e.BgiExe.Length > 0)
             {
                 try
@@ -1579,6 +1615,11 @@ namespace SoulLink.Services
 
             e.StatusSourceFile = e.LogFile;
             PublishSessionProgress(e);
+            lock (Sync)
+            {
+                e.PublishedTail = new(e.Tail.ToArray(), e.NextSeq - 1);
+                e.Version++;
+            }
         }
 
         private static void PublishSessionProgress(Entry e)
@@ -1630,6 +1671,7 @@ namespace SoulLink.Services
 
         private static BgiLogSnapshot Build(Entry e)
         {
+            var tail = e.PublishedTail;
             var picks = new Dictionary<string, IReadOnlyDictionary<string, int>>(StringComparer.OrdinalIgnoreCase);
             foreach (var kv in e.PicksByGroup)
                 picks[kv.Key] = new Dictionary<string, int>(kv.Value, StringComparer.OrdinalIgnoreCase);
@@ -1656,8 +1698,8 @@ namespace SoulLink.Services
                 ErrorCount = e.ErrorCount,
                 WarnCount = e.WarnCount,
                 FailCount = e.FailCount,
-                Tail = e.Tail.ToArray(),
-                LastSeq = e.NextSeq - 1,
+                Tail = tail.Lines,
+                LastSeq = tail.LastSeq,
                 UpdatedAt = DateTime.Now,
                 Error = e.Error
             };

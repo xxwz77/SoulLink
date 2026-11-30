@@ -196,7 +196,14 @@ window.addEventListener('load',()=>setTimeout(async()=>{
     click('dConfigView');
     check(!visible(tasks)&&visible(settings)&&q('#dConfigView').getAttribute('aria-pressed')==='true','mobile config view reachable');
   }else check(bounds(settings).left>=bounds(tasks).right-1,'desktop dragon columns');
+  const dragonCards=[...q('#dConfigControls').querySelectorAll(':scope > details.card')];
+  check(getComputedStyle(dragonCards[0]).backgroundColor!==getComputedStyle(dragonCards[1]).backgroundColor,'dragon peer surface depth');
+  dragonCards[1].querySelector('summary').click();
+  check(dragonCards[1].open&&!dragonCards[0].open,'dragon peers collapse');
+  dragonCards[1].querySelector('.body').click();
+  check(!dragonCards[1].open,'dragon whole-card collapse');
   resin.closest('details').open=true;
+  resin.click();check(resin.closest('details').open,'dragon field click does not close the card');
   resin.value='21';resin.dispatchEvent(new Event('input',{bubbles:true}));
   if(mobile)click('dOrderView');
   const rowMenu=id=>q('[data-id="'+id+'"] [data-dragon-menu]').click();
@@ -249,6 +256,10 @@ window.addEventListener('load',()=>setTimeout(async()=>{
   }
   check(!mobile||!visible(q('#gInspector')),'mobile row list uses full width');
   click('gSet');check(visible(q('#gBack'))&&!q('#gList'),'group settings are separate from task settings');
+  const groupCards=[...q('#sec-config').querySelectorAll(':scope > details.card')];
+  groupCards[0].querySelector('summary').click();
+  groupCards[1].querySelector('summary').click();
+  check(groupCards[1].open&&!groupCards[0].open&&getComputedStyle(groupCards[0]).backgroundColor!==getComputedStyle(groupCards[1]).backgroundColor,'group settings peer selection and theme surfaces');
   click('gBack');
   const groupMenu=index=>q('[data-project="'+index+'"] [data-group-menu]').click();
   const closeMenu=()=>document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));

@@ -47,5 +47,32 @@ namespace SoulLink.Services
             flow.PlcPower.Clear(); flow.DelayUntil.Clear(); flow.ActionResults.Clear();
             if (daily) PlcLogic.CompleteToday(flow, now);
         }
+
+        internal static bool EndInputsComplete(AutomationFlow flow, FlowNode end)
+        {
+            var pending = new Stack<string>(flow.SourcesOf(end.Id));
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            while (pending.TryPop(out string? id))
+            {
+                if (!seen.Add(id)) continue;
+                if (flow.WaitingActions.Contains(id) && flow.FindNode(id)?.Kind == FlowNodeKind.Action
+                    && (!flow.ActionResults.TryGetValue(id, out var result) || !result.Ok)) return false;
+                foreach (string source in flow.SourcesOf(id)) pending.Push(source);
+            }
+            return true;
+        }
+
+        internal static void ClearPath(AutomationFlow flow, IReadOnlySet<string> path)
+        {
+            foreach (string id in path)
+            {
+                flow.SatisfiedContacts.Remove(id);
+                flow.WaitingActions.Remove(id);
+                flow.RunningActions.Remove(id);
+                flow.PlcPower.Remove(id);
+                flow.ActionResults.Remove(id);
+                flow.DelayUntil.Remove(id);
+            }
+        }
     }
 }

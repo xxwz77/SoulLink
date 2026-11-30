@@ -18,6 +18,7 @@ namespace SoulLink.Services
                 Id=source.Id, AccountId=source.AccountId, Enabled=source.Enabled, Paused=source.Paused,
                 DayBoundaryHour=source.DayBoundaryHour, EngineVersion=2, LifecycleVersion=1,
                 DailyLatchKey=source.DailyLatchKey, RunComplete=source.RunComplete, RunDayKey=source.RunDayKey,
+                EndLatchDays=new(source.EndLatchDays, StringComparer.OrdinalIgnoreCase),
                 CreatedAt=source.CreatedAt,
                 ScheduleFireCount=new(source.ScheduleFireCount, StringComparer.OrdinalIgnoreCase),
                 ScheduleCycleDay=new(source.ScheduleCycleDay, StringComparer.OrdinalIgnoreCase),
@@ -30,8 +31,10 @@ namespace SoulLink.Services
                 }).ToList(),
                 Edges=source.Edges.Select(e => new FlowEdge{From=e.From,To=e.To,Branch=e.Branch}).ToList()
             };
+            var paths = PlcLogic.ConnectedPaths(flow);
+            var blocked = PlcLogic.BlockedPaths(flow, time, paths);
             var values = new Dictionary<string, PlcSignal>(StringComparer.OrdinalIgnoreCase);
-            foreach(var n in flow.Nodes.Where(n => n.IsContact))
+            foreach(var n in flow.Nodes.Where(n => n.IsContact && !blocked.Contains(paths[n.Id])))
             {
                 PlcSignal signal;
                 try { signal = await FlowRunner.ReadPreviewContactAsync(n, flow, sessionId, cfg, time).ConfigureAwait(false); }
@@ -41,13 +44,18 @@ namespace SoulLink.Services
             var states = new Dictionary<string, PlcNodeState>(StringComparer.OrdinalIgnoreCase);
             foreach(var n in PlcLogic.Topological(flow))
             {
+                if (blocked.Contains(paths[n.Id]))
+                {
+                    states[n.Id] = new PlcNodeState();
+                    continue;
+                }
                 var sources = flow.SourcesOf(n.Id).Where(states.ContainsKey).Select(id => states[id]).ToList();
                 if (n.IsContact)
                 {
                     var signal = values[n.Id];
-                    bool pendingSchedule = n.Type == FlowNodeType.TrigSchedule && signal.Available
+                    bool held = n.Type != FlowNodeType.TrigManual
                         && n.GetBool("latch", true) && flow.SatisfiedContacts.Contains(n.Id);
-                    var state = PlcLogic.Evaluate(n, sources, signal.Value || pendingSchedule);
+                    var state = PlcLogic.Evaluate(n, sources, signal.Value || held);
                     state.Available = signal.Available;
                     state.Value = signal.Value;
                     states[n.Id] = state;

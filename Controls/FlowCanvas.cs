@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -97,13 +98,16 @@ namespace SoulLink.Controls
 
         // ★ 加宽加高：原来 178x62 太窄，执行器的参数摘要几乎全被截断
         //   （"执行快捷动作 · 动作：xxxx" 只能看到前几个字）。
-        private const double NodeW = 228;
-        private const double NodeH = 70;
+        internal const double NodeW = 228;
+        internal const double NodeH = 70;
+        private const double DefaultWidth = 2400;
+        private const double DefaultHeight = 1600;
         private readonly Dictionary<string, (Border Box, TextBlock Status, Ellipse? Out)> _statusViews = new();
         private readonly List<(FlowEdge Edge, Path Path, Polygon Arrow, Ellipse Dot)> _edgeViews = new();
         private DispatcherTimer? _statusTimer;
 
         private readonly Dictionary<string, Border> _nodeViews = new();
+        private readonly Dictionary<string, Ellipse> _inputPorts = new();
 
         // ★ 交互状态改成「显式模式位 + 一个连线上下文对象」。
         //
@@ -130,6 +134,12 @@ namespace SoulLink.Controls
             Background = Brushes.Transparent;
             ClipToBounds = true;
             Focusable = true;
+            // Keyboard focus asks WPF to reveal the whole canvas. Preserve the viewport;
+            // explicit requests to show a new node still carry its bounds.
+            RequestBringIntoView += (_, e) =>
+            {
+                if (ReferenceEquals(e.TargetObject, this) && e.TargetRect.IsEmpty) e.Handled = true;
+            };
             PreviewMouseLeftButtonDown += (_, __) => Focus();
             // 名称框等子控件取得焦点时，Esc 仍能关闭画笔；使用 AddHandler
             // 以便在普通文本框自己的按键处理之后仍能收到 Escape。
@@ -142,6 +152,8 @@ namespace SoulLink.Controls
                 }), true);
             LostMouseCapture += (_, __) =>
             {
+                if (_mode == CanvasMode.DragNode && !IsMouseCaptured)
+                    FinishNodeDrag();
                 // 另一个窗口抢走鼠标时取消预览，避免下一次点击沿用陈旧起点。
                 if (_mode == CanvasMode.DragLink)
                 {
@@ -157,8 +169,8 @@ namespace SoulLink.Controls
                     _paintFrom = null;
                 }
             };
-            Width = 2400;
-            Height = 1600;
+            Width = DefaultWidth;
+            Height = DefaultHeight;
             Loaded += (_, __) =>
             {
                 _statusTimer ??= new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(750) };
@@ -191,11 +203,74 @@ namespace SoulLink.Controls
 
         public void Load(AutomationFlow? flow)
         {
+            if (!ReferenceEquals(_flow, flow))
+            {
+                Width = DefaultWidth;
+                Height = DefaultHeight;
+            }
             CancelLink();
             _paintFrom = null;
             _flow = flow;
             _selected = null;
             Redraw();
+        }
+
+        internal Rect ArrangeDiagram()
+        {
+            if (_flow == null || _flow.Nodes.Count == 0) return Rect.Empty;
+
+            var nodes = _flow.Nodes.ToDictionary(n => n.Id, StringComparer.OrdinalIgnoreCase);
+            var upstream = nodes.Keys.ToDictionary(id => id, _ => new List<string>(), StringComparer.OrdinalIgnoreCase);
+            foreach (var edge in _flow.Edges)
+            {
+                if (!nodes.ContainsKey(edge.From) || !upstream.TryGetValue(edge.To, out var sources)) continue;
+                sources.Add(edge.From);
+            }
+
+            var depth = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var node in PlcLogic.Topological(_flow))
+                depth[node.Id] = upstream[node.Id].Count == 0 ? 0
+                    : upstream[node.Id].Max(id => depth.TryGetValue(id, out int level) ? level + 1 : 0);
+
+            const double horizontalGap = 58;
+            const double verticalGap = 60;
+            const double groupGap = 110;
+            double groupLeft = 36;
+            var bounds = Rect.Empty;
+            var paths = PlcLogic.ConnectedPaths(_flow);
+            var seen = new HashSet<HashSet<string>>();
+            foreach (var start in _flow.Nodes.OrderBy(n => n.X).ThenBy(n => n.Y).ToList())
+            {
+                var path = paths[start.Id];
+                if (!seen.Add(path)) continue;
+                var levels = path.Select(id => nodes[id]).GroupBy(n => depth[n.Id]).OrderBy(g => g.Key).ToList();
+                double groupWidth = levels.Max(g => g.Count()) * (NodeW + horizontalGap) - horizontalGap;
+                var placed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var level in levels)
+                {
+                    double rowWidth = level.Count() * (NodeW + horizontalGap) - horizontalGap;
+                    double x = groupLeft + (groupWidth - rowWidth) / 2;
+                    foreach (var node in level.OrderBy(n =>
+                        upstream[n.Id].Where(placed.Contains).Select(id => nodes[id].X).DefaultIfEmpty(n.X).Average()).ThenBy(n => n.X))
+                    {
+                        node.X = x;
+                        node.Y = 82 + level.Key * (NodeH + verticalGap);
+                        bounds.Union(new Rect(node.X, node.Y, NodeW, NodeH));
+                        placed.Add(node.Id);
+                        x += NodeW + horizontalGap;
+                    }
+                }
+                groupLeft += groupWidth + groupGap;
+            }
+
+            CancelLink();
+            _paintFrom = null;
+            _linkClickStarted = false;
+            Width = DefaultWidth;
+            Height = DefaultHeight;
+            Redraw();
+            Changed?.Invoke();
+            return bounds;
         }
 
         public void Select(FlowNode? node)
@@ -211,10 +286,16 @@ namespace SoulLink.Controls
             if (_link != null) Children.Remove(_link.Preview);
             Children.Clear();
             _nodeViews.Clear();
+            _inputPorts.Clear();
             _statusViews.Clear();
             _edgeViews.Clear();
             if (_flow == null) return;
 
+            if (_flow.Nodes.Count != 0)
+            {
+                Width = Math.Max(Width, _flow.Nodes.Max(n => n.X) + NodeW + 80);
+                Height = Math.Max(Height, _flow.Nodes.Max(n => n.Y) + NodeH + 80);
+            }
             foreach (var e in _flow.Edges) DrawEdge(e);
             foreach (var n in _flow.Nodes) DrawNode(n);
             if (_link != null) Children.Add(_link.Preview);
@@ -340,9 +421,10 @@ namespace SoulLink.Controls
             SetLeft(inPort, n.X + NodeW / 2 - 6);
             SetTop(inPort, n.Y - 6);
             Children.Add(inPort);
+            _inputPorts[n.Id] = inPort;
             if (n.Kind == FlowNodeKind.Terminate) _statusViews[n.Id] = (border, statusView, null);
 
-            border.MouseLeftButtonDown += (_, e) => BeginDrag(n, border, e);
+            border.MouseLeftButtonDown += (_, e) => BeginDrag(n, e);
             border.MouseRightButtonUp += (_, __) => NodeDeleteRequested?.Invoke(n);
         }
 
@@ -431,7 +513,13 @@ namespace SoulLink.Controls
             double x2 = to.X + NodeW / 2;
             double y2 = to.Y;
 
-            var path = BuildBezier(x1, y1, x2, y2);
+            var path = new Path
+            {
+                Data = EdgeGeometry(x1, y1, x2, y2),
+                StrokeThickness = 2,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round
+            };
 
             bool powered = TryLive(from.Id, out var power) && power.Output;
             path.Stroke = powered ? UiBrush.Get("MintBrush", 0xEE) : UiBrush.Get("TextSecondary", 0x88);
@@ -461,7 +549,7 @@ namespace SoulLink.Controls
             Children.Add(endDot);
 
             // 箭头也绑同样的删除事件，整条线都能点
-            var arrow = BuildArrow(x2, y2, x1, y1);
+            var arrow = new Polygon { Points = ArrowPoints(x2, y2, x1, y1) };
             // ★ 箭头颜色必须跟线一致，否则分支色只剩半条线有色（用户反馈"没颜色区分"）
             arrow.Fill = path.Stroke;
             arrow.IsHitTestVisible = true;
@@ -476,7 +564,7 @@ namespace SoulLink.Controls
             _edgeViews.Add((e, path, arrow, endDot));
         }
 
-        private static Path BuildBezier(double x1, double y1, double x2, double y2)
+        private static PathGeometry EdgeGeometry(double x1, double y1, double x2, double y2)
         {
             // ★ 目标在左边时，原来固定用 x1+dx 与 x2-dx 会把曲线拉成"绕一圈"的环
             //   （截图里能看到线从左绕回右）。这里按相对位置调整控制点：
@@ -499,17 +587,10 @@ namespace SoulLink.Controls
             fig.Segments.Add(new BezierSegment(c1, c2, new Point(x2, y2), true));
             geo.Figures.Add(fig);
 
-            return new Path
-            {
-                Data = geo,
-                Stroke = UiBrush.Get("DesktopAccent", 0x99),
-                StrokeThickness = 2,
-                StrokeStartLineCap = PenLineCap.Round,
-                StrokeEndLineCap = PenLineCap.Round
-            };
+            return geo;
         }
 
-        private static Polygon BuildArrow(double x2, double y2, double x1, double y1)
+        private static PointCollection ArrowPoints(double x2, double y2, double x1, double y1)
         {
             double ang = Math.Atan2(y2 - y1, x2 - x1);
             const double len = 9, half = 4.5;
@@ -518,12 +599,7 @@ namespace SoulLink.Controls
                                y2 - len * Math.Sin(ang) - half * Math.Cos(ang));
             var p3 = new Point(x2 - len * Math.Cos(ang) - half * Math.Sin(ang),
                                y2 - len * Math.Sin(ang) + half * Math.Cos(ang));
-            return new Polygon
-            {
-                Points = new PointCollection { p1, p2, p3 },
-                Fill = UiBrush.Get("DesktopAccent", 0xCC),
-                IsHitTestVisible = false
-            };
+            return new PointCollection { p1, p2, p3 };
         }
 
         /// <summary>
@@ -538,7 +614,7 @@ namespace SoulLink.Controls
         private double _dragOriginX, _dragOriginY;
         private bool _dragMoved;
 
-        private void BeginDrag(FlowNode n, Border view, MouseButtonEventArgs e)
+        private void BeginDrag(FlowNode n, MouseButtonEventArgs e)
         {
             Select(n);
             if (e.ClickCount == 2) { e.Handled = true; return; }
@@ -572,7 +648,7 @@ namespace SoulLink.Controls
             _dragMoved = false;
             _mode = CanvasMode.DragNode;
 
-            CaptureMouse();
+            if (!CaptureMouse()) FinishNodeDrag();
             e.Handled = true;
         }
 
@@ -587,10 +663,8 @@ namespace SoulLink.Controls
                 double nx = Math.Max(0, _dragOriginX + (p.X - _dragStart.X));
                 double ny = Math.Max(0, _dragOriginY + (p.Y - _dragStart.Y));
                 if (Math.Abs(nx - _dragNode.X) < 0.5 && Math.Abs(ny - _dragNode.Y) < 0.5) return;
-                _dragNode.X = nx;
-                _dragNode.Y = ny;
+                MoveNode(_dragNode, nx, ny);
                 _dragMoved = true;
-                Redraw();
                 return;
             }
 
@@ -608,11 +682,14 @@ namespace SoulLink.Controls
             {
                 case CanvasMode.DragNode:
                 {
-                    bool moved = _dragMoved;
-                    _dragNode = null;
-                    _mode = CanvasMode.Idle;
-                    ReleaseMouseCapture();
-                    if (moved) Changed?.Invoke();
+                    // Use the release position even if no move event was delivered for it.
+                    if (_dragNode is { } node && _dragMoved)
+                    {
+                        var p = e.GetPosition(this);
+                        MoveNode(node, Math.Max(0, _dragOriginX + p.X - _dragStart.X),
+                            Math.Max(0, _dragOriginY + p.Y - _dragStart.Y));
+                    }
+                    FinishNodeDrag();
                     e.Handled = true;
                     return;
                 }
@@ -630,6 +707,52 @@ namespace SoulLink.Controls
                     return;
                 }
             }
+        }
+
+        internal void MoveNode(FlowNode node, double x, double y)
+        {
+            node.X = x;
+            node.Y = y;
+            Width = Math.Max(Width, x + NodeW + 80);
+            Height = Math.Max(Height, y + NodeH + 80);
+            if (_nodeViews.TryGetValue(node.Id, out var box))
+            {
+                SetLeft(box, x);
+                SetTop(box, y);
+            }
+            if (_inputPorts.TryGetValue(node.Id, out var input))
+            {
+                SetLeft(input, x + NodeW / 2 - 6);
+                SetTop(input, y - 6);
+            }
+            if (_statusViews.TryGetValue(node.Id, out var status) && status.Out is { } output)
+            {
+                SetLeft(output, x + NodeW / 2 - 12);
+                SetTop(output, y + NodeH - 12);
+            }
+            foreach (var (edge, path, arrow, dot) in _edgeViews)
+            {
+                if (edge.From != node.Id && edge.To != node.Id) continue;
+                var from = _flow?.FindNode(edge.From);
+                var to = _flow?.FindNode(edge.To);
+                if (from == null || to == null) continue;
+                double x1 = from.X + NodeW / 2, y1 = from.Y + NodeH;
+                double x2 = to.X + NodeW / 2, y2 = to.Y;
+                path.Data = EdgeGeometry(x1, y1, x2, y2);
+                arrow.Points = ArrowPoints(x2, y2, x1, y1);
+                SetLeft(dot, x2 - 4);
+                SetTop(dot, y2 - 4);
+            }
+        }
+
+        private void FinishNodeDrag()
+        {
+            bool moved = _dragMoved;
+            _dragMoved = false;
+            _dragNode = null;
+            _mode = CanvasMode.Idle;
+            if (IsMouseCaptured) ReleaseMouseCapture();
+            if (moved) Changed?.Invoke();
         }
 
         protected override void OnKeyDown(KeyEventArgs e)

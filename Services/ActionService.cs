@@ -169,11 +169,10 @@ namespace SoulLink.Services
 
         /// <summary>执行一条快捷动作。</summary>
         public static Task<ExecResult> ExecuteAsync(ActionItem action, AppConfig cfg, CancellationToken ct = default)
-            => ExecuteAsync(action, cfg, action.BgiQueueMode, ct, action.ResumeAfterPreempt);
+            => ExecuteAsync(action, cfg, action.BgiQueueMode, ct);
 
         internal static async Task<ExecResult> ExecuteAsync(
-            ActionItem action, AppConfig cfg, BgiQueueMode queueMode, CancellationToken ct = default,
-            bool resumeAfterPreempt = false)
+            ActionItem action, AppConfig cfg, BgiQueueMode queueMode, CancellationToken ct = default)
         {
             var account = cfg.Accounts.FirstOrDefault(a => a.Id == action.AccountId);
             // ★ 不按 AccountScope 拦截快捷动作。
@@ -196,8 +195,7 @@ namespace SoulLink.Services
             {
                 if (!TryGetBgiQueueTask(action, out var oneDragon, out var groups))
                     return ExecResult.Fail("茶包队列通道需要打开 BetterGI 并指定一条龙名称或配置组。");
-                return await SubmitBgiTasksAsync(target.Session.Id, action.ExePath, oneDragon, groups, queueMode, ct,
-                    resumeAfterPreempt)
+                return await SubmitBgiTasksAsync(target.Session.Id, action.ExePath, oneDragon, groups, ct)
                     .ConfigureAwait(false);
             }
 
@@ -256,14 +254,13 @@ namespace SoulLink.Services
         }
 
         internal static async Task<ExecResult> SubmitBgiTasksAsync(int sessionId, string exePath,
-            string? oneDragon, string[] groups, BgiQueueMode mode, CancellationToken ct = default,
-            bool resumeAfterPreempt = false)
+            string? oneDragon, string[] groups, CancellationToken ct = default)
         {
-            resumeAfterPreempt = mode == BgiQueueMode.Preempt && resumeAfterPreempt;
+            if (groups.Length > 1) return ExecResult.Fail("茶包助手接口只支持一个配置组，请重新选择。");
             var (ok, message) = oneDragon == null
-                ? await BgiQueueDispatcher.SubmitGroupsAsync(sessionId, exePath, groups, mode, ct, resumeAfterPreempt)
+                ? await BgiQueueDispatcher.SubmitGroupsAsync(sessionId, exePath, groups, BgiQueueMode.Preempt, ct)
                     .ConfigureAwait(false)
-                : await BgiQueueDispatcher.SubmitAsync(sessionId, exePath, null, oneDragon, mode, ct, resumeAfterPreempt)
+                : await BgiQueueDispatcher.SubmitAsync(sessionId, exePath, null, oneDragon, BgiQueueMode.Preempt, ct)
                     .ConfigureAwait(false);
             return ok ? ExecResult.Success(message) : ExecResult.Fail(message);
         }

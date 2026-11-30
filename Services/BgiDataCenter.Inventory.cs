@@ -1,0 +1,403 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+namespace SoulLink.Services;
+
+public static partial class BgiDataCenter
+{
+    internal sealed record InventoryItem(string Name, long Count, long? Change = null);
+    internal sealed record InventoryCategory(string Name, int Found, int Total, List<InventoryItem> Items);
+    internal sealed record InventoryProfile(string Id, string Name);
+    internal sealed record InventoryRecord(string Id, string Name, DateTime ScannedAt, DateTime ModifiedAt);
+    internal sealed record InventoryScan(string Id, string Name, DateTime ScannedAt, double DurationSeconds,
+        IReadOnlyList<InventoryCategory> Categories);
+    internal sealed record InventoryFollow(string Category, string Name);
+    internal sealed record InventoryPoint(DateTime ScannedAt, long? Count);
+    internal sealed record InventoryResult(bool Ok, string User, IReadOnlyList<InventoryProfile> Profiles,
+        string? Profile, IReadOnlyList<InventoryRecord> Records, InventoryScan? Record,
+        IReadOnlyList<InventoryFollow> Followed, string Retention, bool CanChangeRetention);
+    internal sealed class InventoryFault(int status, string message) : Exception(message)
+    {
+        internal int Status => status;
+    }
+
+    private sealed record InventoryHeader(DateTime ScannedAt, double DurationSeconds);
+    private sealed record InventoryFile(InventoryRecord Record, InventoryScan Scan);
+    private sealed record InventoryFolder(InventoryProfile Profile, InventoryFile[] Files, InventoryRecord[] Records);
+
+    private const int InventoryFileLimit = 2 * 1024 * 1024;
+    private const int InventoryArchiveLimit = 32 * 1024 * 1024;
+    private const string InventoryArchiveName = "扫描结果历史记录.txt";
+    private const int InventoryFollowLimit = 3000;
+    private static readonly Lock InventoryFollowGate = new();
+    private static readonly UTF8Encoding InventoryEncoding = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+    private static readonly Regex InventoryTimeLine = new(
+        @"^时间[：:]\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+耗时[：:]\s*(\d+(?:\.\d+)?)\s*s$",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    private static readonly Regex InventoryCategoryLine = new(
+        @"^【([^】]+)】\s*(\d+)\s*/\s*(\d+)\s*种$",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    private static readonly Regex InventoryItemLine = new(
+        @"^(.+?)\s*×\s*(\d+|\d{1,3}(?:,\d{3})+)$",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    private static readonly Regex InventoryArchiveSeparator = new(
+        @"^=====\s*第\s*\d+\s*次\s*·\s*\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s*·\s*耗时\s*\d+(?:\.\d+)?\s*s\s*=====$",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
+    internal static async Task<InventoryResult> GetInventoryAsync(string user, string? profile, string? record)
+    {
+        var (account, root) = FindInventoryRoot(user);
+        var folders = await ReadInventorySnapshotAsync(account, root).ConfigureAwait(false);
+        RequireCurrentInventoryRoot(account, root);
+        var current = profile != null
+            ? folders.FirstOrDefault(folder => string.Equals(folder.Profile.Id, profile, StringComparison.OrdinalIgnoreCase))
+            : record == null ? folders.FirstOrDefault()
+            : folders.FirstOrDefault(folder => folder.Records.Any(entry => entry.Id == record));
+        if (profile != null && current == null) throw new InventoryFault(404, "未找到此扫描目录");
+        var scope = current == null ? new InventoryRetentionState(DefaultInventoryRetention, 0, false)
+            : ReadInventoryRetention(account, root, current.Profile.Id);
+        long cutoff = scope.NormalCutoff(DateTime.Now);
+        var latest = current?.Files.FirstOrDefault()?.Record ?? current?.Records.FirstOrDefault();
+        var visible = current?.Records.Where(entry => entry.Id == latest?.Id || entry.ScannedAt.Ticks >= cutoff)
+            .ToArray() ?? [];
+        if (record != null && !visible.Any(entry => entry.Id == record))
+            throw new InventoryFault(404, "未找到此背包扫描记录");
+        var selected = record == null ? current?.Files.FirstOrDefault()
+            : current?.Files.FirstOrDefault(file => file.Record.Id == record);
+        if (selected == null && current != null)
+        {
+            var saved = record == null ? visible.FirstOrDefault() : visible.FirstOrDefault(entry => entry.Id == record);
+            if (saved != null)
+                selected = ReadSavedInventoryRecord(account, root, current.Profile.Id, saved);
+        }
+        if (record != null && selected == null)
+            throw new InventoryFault(404, "未找到此背包扫描记录");
+        RequireCurrentInventoryRoot(account, root);
+        return new(true, account, folders.Select(folder => folder.Profile).ToArray(), current?.Profile.Id,
+            visible, selected?.Scan, ReadInventoryFollows(account), scope.Period, CanChangeRetention: current != null);
+    }
+
+    internal static async Task<IReadOnlyList<InventoryFollow>> SetInventoryFollowAsync(string user, string category, string name, bool followed)
+    {
+        var (account, root) = FindInventoryRoot(user);
+        if (!ValidInventoryToken(category, 120) || !ValidInventoryToken(name, 160))
+            throw new InventoryFault(400, "须提供有效的物品和分类");
+        var item = new InventoryFollow(category, name);
+        if (followed)
+        {
+            var folders = await ReadInventorySnapshotAsync(account, root).ConfigureAwait(false);
+            if (!folders.Any(folder => folder.Files.Any(file => file.Scan.Categories
+                    .Any(group => group.Name == category && group.Items.Any(entry => entry.Name == name)))) &&
+                !HasSavedInventoryItem(account, root, folders, category, name))
+                throw new InventoryFault(404, "该账号的扫描记录中没有此物品");
+        }
+        RequireCurrentInventoryRoot(account, root);
+
+        lock (InventoryFollowGate)
+        {
+            var data = LoadInventoryFollows();
+            if (!data.TryGetValue(account, out var list)) list = [];
+            bool changed;
+            if (followed)
+            {
+                changed = !list.Contains(item);
+                if (changed)
+                {
+                    if (list.Count >= InventoryFollowLimit) throw new InventoryFault(409, "关注列表已满");
+                    list.Add(item);
+                }
+            }
+            else changed = list.Remove(item);
+            if (changed)
+            {
+                if (list.Count == 0) data.Remove(account);
+                else data[account] = list;
+                SaveInventoryFollows(data);
+            }
+            return list.ToArray();
+        }
+    }
+
+    internal static IReadOnlyList<InventoryPoint> GetInventoryHistory(string user, string profile, string category, string name)
+    {
+        var (account, root) = FindInventoryRoot(user);
+        if (!ValidInventoryToken(profile, 255) || !ValidInventoryToken(category, 120) || !ValidInventoryToken(name, 160))
+            throw new InventoryFault(400, "须指定扫描目录、分类和物品");
+        return ReadInventoryHistory(account, root, profile, category, name);
+    }
+
+    internal static bool ValidInventoryToken(string? value, int maxLength) =>
+        !string.IsNullOrWhiteSpace(value) && value.Length <= maxLength && value == value.Trim() && !value.Any(char.IsControl);
+
+    private static void RequireCurrentInventoryRoot(string account, string root)
+    {
+        var (_, current) = FindInventoryRoot(account);
+        if (!SameInventoryRoot(current, root)) throw new InventoryFault(409, "账号绑定已更改，请稍后重试");
+    }
+
+    private static (string Account, string Root) FindInventoryRoot(string user)
+    {
+        if (string.IsNullOrWhiteSpace(user) || user.Length > 128 || user != user.Trim() || user.Any(char.IsControl))
+            throw new InventoryFault(400, "须指定有效账号");
+        var config = App.Config;
+        var accounts = AccountScope.Accounts(config).Where(account =>
+            string.Equals(account.UserName, user, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        if (accounts.Length != 1) throw new InventoryFault(404, "账号未配置或不在管理范围内");
+        string accountName = accounts[0].UserName;
+        string? exe = BgiPathResolver.GetBoundPath(accountName);
+        if (string.IsNullOrEmpty(exe) || !Path.IsPathFullyQualified(exe) || exe.StartsWith(@"\\", StringComparison.Ordinal))
+            throw new InventoryFault(409, "请先绑定该账号的本机 BGI 路径");
+        string? root = Path.GetDirectoryName(Path.GetFullPath(exe));
+        if (root == null || new DriveInfo(Path.GetPathRoot(root)!).DriveType != DriveType.Fixed ||
+            config.Accounts.Any(other => other != null &&
+                !string.Equals(other.UserName, accountName, StringComparison.OrdinalIgnoreCase) &&
+                PathsShareInventoryRoot(BgiPathResolver.GetBoundPath(other.UserName), root)))
+            throw new InventoryFault(409, "无法确认该账号独立的本机 BGI 目录");
+        return (accountName, root);
+    }
+
+    private static bool PathsShareInventoryRoot(string path, string root) => Path.IsPathFullyQualified(path) &&
+        string.Equals(Path.GetDirectoryName(Path.GetFullPath(path)), root, StringComparison.OrdinalIgnoreCase);
+
+    private static string InventoryDirectory(string root) => Path.Combine(root, "User", "JsScript", "背包扫描", "record");
+
+    private static InventoryFolder[] DiscoverInventory(string root, CancellationToken ct)
+    {
+        string directory = InventoryDirectory(root);
+        if (!Directory.Exists(directory)) return [];
+        RequireInventoryDirectory(directory);
+        var options = new EnumerationOptions { RecurseSubdirectories = false, AttributesToSkip = FileAttributes.ReparsePoint };
+        return new DirectoryInfo(directory).EnumerateDirectories("*", options)
+            .Select(folder => new InventoryFolder(new(folder.Name, folder.Name), ReadInventoryRecords(folder, options, ct), []))
+            .ToArray();
+    }
+
+    private static void RequireInventoryDirectory(string path)
+    {
+        string root = Path.GetPathRoot(path)!;
+        string current = root;
+        foreach (string component in path[root.Length..].Split(Path.DirectorySeparatorChar,
+                     StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, component);
+            var attrs = File.GetAttributes(current);
+            if ((attrs & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+                throw new InventoryFault(409, "扫描目录不在该账号绑定的本机路径内");
+        }
+    }
+
+    private static InventoryFile[] ReadInventoryRecords(DirectoryInfo folder, EnumerationOptions options, CancellationToken ct)
+    {
+        RequireInventoryDirectory(folder.FullName);
+        var sources = new List<InventoryFile>();
+        foreach (var file in folder.EnumerateFiles("扫描结果*.txt", options))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!file.Name.StartsWith("扫描结果", StringComparison.Ordinal) ||
+                file.Name.Equals(InventoryArchiveName, StringComparison.OrdinalIgnoreCase) ||
+                !file.Extension.Equals(".txt", StringComparison.OrdinalIgnoreCase))
+                continue;
+            try
+            {
+                using var stream = OpenInventoryFile(file.FullName, out var modifiedAt);
+                if (stream == null) continue;
+                using var reader = new StreamReader(stream, InventoryEncoding, detectEncodingFromByteOrderMarks: false);
+                string id = GetInventoryRecordId(folder.Name, file.Name);
+                if (ParseInventory(reader, id, file.Name) is { } scan)
+                    sources.Add(new(new(id, file.Name, scan.ScannedAt, modifiedAt), scan));
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or DecoderFallbackException) { }
+        }
+        return sources.OrderByDescending(file => file.Record.ScannedAt)
+            .ThenByDescending(file => file.Record.ModifiedAt)
+            .ThenBy(file => file.Record.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    private static string GetInventoryRecordId(string profile, string key) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(profile + "\n" + key)).AsSpan(0, 16)).ToLowerInvariant();
+
+    private static string GetSavedInventoryRecordId(string profile, DateTime scannedAt) =>
+        GetInventoryRecordId(profile, "\n" + scannedAt.Ticks.ToString(CultureInfo.InvariantCulture));
+
+    private static IEnumerable<InventoryFile> ReadInventoryArchive(TextReader reader, string profile, CancellationToken ct)
+    {
+        var block = new StringBuilder();
+        bool hasSeparator = false;
+        for (string? line = reader.ReadLine(); line != null; line = reader.ReadLine())
+        {
+            ct.ThrowIfCancellationRequested();
+            if (InventoryArchiveSeparator.IsMatch(line.TrimStart('\uFEFF').Trim()))
+            {
+                if (ParseInventoryArchiveBlock(block, profile) is { } previous) yield return previous;
+                block.Clear();
+                hasSeparator = true;
+            }
+            else if (hasSeparator && block.Length <= InventoryFileLimit)
+            {
+                block.AppendLine(line);
+            }
+        }
+        if (ParseInventoryArchiveBlock(block, profile) is { } last) yield return last;
+    }
+
+    private static InventoryFile? ParseInventoryArchiveBlock(StringBuilder block, string profile)
+    {
+        if (block.Length is 0 or > InventoryFileLimit) return null;
+        using var reader = new StringReader(block.ToString().TrimStart());
+        if (ParseInventory(reader, "", InventoryArchiveName) is not { } scan) return null;
+        string id = GetSavedInventoryRecordId(profile, scan.ScannedAt);
+        return new(new(id, InventoryArchiveName, scan.ScannedAt, DateTime.MinValue), scan with { Id = id });
+    }
+
+    internal static InventoryScan? ParseInventory(TextReader reader, string id, string name)
+    {
+        var header = ReadInventoryHeader(reader);
+        if (header == null) return null;
+        var categories = new List<InventoryCategory>();
+        InventoryCategory? current = null;
+        for (string? row = reader.ReadLine(); row != null; row = reader.ReadLine())
+        {
+            string line = row.Trim();
+            if (line.Length == 0) continue;
+            if (line.StartsWith('【'))
+            {
+                var category = InventoryCategoryLine.Match(line);
+                if (!category.Success ||
+                    !int.TryParse(category.Groups[2].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int found) ||
+                    !int.TryParse(category.Groups[3].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int total) ||
+                    found > total)
+                    return null;
+                current = new(category.Groups[1].Value, found, total, []);
+                categories.Add(current);
+            }
+            else if (current != null)
+            {
+                var item = InventoryItemLine.Match(line);
+                if (!item.Success || !long.TryParse(item.Groups[2].Value, NumberStyles.AllowThousands,
+                    CultureInfo.InvariantCulture, out long count))
+                    return null;
+                current.Items.Add(new(item.Groups[1].Value.Trim(), count));
+            }
+        }
+        if (categories.Count == 0 || categories.Any(group => group.Items.Count < group.Found || group.Items.Count > group.Total))
+            return null;
+        return new(id, name, header.ScannedAt, header.DurationSeconds, categories);
+    }
+
+    private static InventoryHeader? ReadInventoryHeader(TextReader reader)
+    {
+        if (reader.ReadLine()?.TrimStart('\uFEFF').Trim() != "背包扫描结果") return null;
+        for (int line = 0; line < 4; line++)
+        {
+            string? entry = reader.ReadLine();
+            if (entry == null) return null;
+            var heading = InventoryTimeLine.Match(entry.Trim());
+            if (heading.Success && DateTime.TryParseExact(heading.Groups[1].Value, "yyyy-MM-dd HH:mm:ss",
+                    CultureInfo.InvariantCulture, DateTimeStyles.None, out var timestamp) &&
+                double.TryParse(heading.Groups[2].Value, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture,
+                    out double duration) && double.IsFinite(duration))
+                return new(timestamp, duration);
+        }
+        return null;
+    }
+
+    private static FileStream? OpenInventoryFile(string path, out DateTime modifiedAt, int limit = InventoryFileLimit)
+    {
+        modifiedAt = default;
+        var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+            4096, FileOptions.SequentialScan);
+        try
+        {
+            var finalPath = new StringBuilder(Math.Max(path.Length + 8, 512));
+            uint chars = GetFinalPathNameByHandleW(stream.SafeFileHandle, finalPath, (uint)finalPath.Capacity, 0);
+            if (chars == 0 || chars >= finalPath.Capacity ||
+                !string.Equals(finalPath.ToString(), @"\\?\" + path, StringComparison.OrdinalIgnoreCase) ||
+                !GetFileInformationByHandle(stream.SafeFileHandle, out var info) || info.Links != 1 ||
+                (info.Attributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0 ||
+                stream.Length <= 0 || stream.Length > limit)
+            {
+                stream.Dispose();
+                return null;
+            }
+            modifiedAt = DateTime.FromFileTimeUtc(((long)info.WriteHigh << 32) | info.WriteLow);
+            return stream;
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+    }
+
+    private static string InventoryFollowsPath => Path.Combine(AppIdentity.DataDir, "bgi-inventory-follows.json");
+
+    private static IReadOnlyList<InventoryFollow> ReadInventoryFollows(string user)
+    {
+        lock (InventoryFollowGate) return LoadInventoryFollows().TryGetValue(user, out var items) ? items.ToArray() : [];
+    }
+
+    private static Dictionary<string, List<InventoryFollow>> LoadInventoryFollows()
+    {
+        if (!File.Exists(InventoryFollowsPath)) return new(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var input = File.OpenRead(InventoryFollowsPath);
+            var data = JsonSerializer.Deserialize<Dictionary<string, List<InventoryFollow>>>(input);
+            return data == null ? new(StringComparer.OrdinalIgnoreCase) : new(data, StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+        {
+            throw new InventoryFault(503, "无法读取背包关注记录");
+        }
+    }
+
+    private static void SaveInventoryFollows(Dictionary<string, List<InventoryFollow>> data)
+    {
+        string path = InventoryFollowsPath;
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(stream, data);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(temporary, path, overwrite: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            throw new InventoryFault(503, "无法保存背包关注记录");
+        }
+        finally
+        {
+            try { if (File.Exists(temporary)) File.Delete(temporary); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct InventoryFileInformation
+    {
+        internal uint Attributes, CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+        internal uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint length, uint flags);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle file, out InventoryFileInformation info);
+}

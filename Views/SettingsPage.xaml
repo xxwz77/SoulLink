@@ -28,16 +28,22 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
         <Grid>
-            <ctl:DesktopArtwork Region="Header" />
-            <StackPanel VerticalAlignment="Center" Margin="2,0,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <ctl:DesktopArtwork Grid.ColumnSpan="2" Region="Header" />
+            <StackPanel HorizontalAlignment="Left" VerticalAlignment="Center" Margin="2,0,0,0">
                 <TextBlock Text="设置" FontSize="14" Foreground="{DynamicResource TextSecondary}" />
                 <TextBlock x:Name="SettingsHeading" Text="常规" FontSize="31" FontWeight="Bold"
                            Foreground="{DynamicResource TextPrimary}" Margin="0,2,0,0" />
             </StackPanel>
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                 <RadioButton x:Name="GeneralTab" Content="常规" GroupName="SettingsSection" IsChecked="True"
                              Style="{StaticResource DesktopChoice}" Click="SettingsSection_Click" />
                 <RadioButton x:Name="AppearanceTab" Content="外观" GroupName="SettingsSection"
+                             Style="{StaticResource DesktopChoice}" Margin="6,0,0,0" Click="SettingsSection_Click" />
+                <RadioButton x:Name="NetworkTab" Content="网络设置" GroupName="SettingsSection"
                              Style="{StaticResource DesktopChoice}" Margin="6,0,0,0" Click="SettingsSection_Click" />
             </StackPanel>
         </Grid>
@@ -117,6 +123,112 @@
                 </StackPanel>
             </ScrollViewer>
         </Grid>
+
+        <Border Grid.Row="1" x:Name="NetworkPanel" Visibility="Collapsed"
+                TextElement.Foreground="{DynamicResource TextPrimary}" Style="{StaticResource GlassCardStrong}" Padding="20,18">
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <!-- ══════════ 服务器 ══════════ -->
+                    <TextBlock Text="服务器" Style="{StaticResource Label}" Margin="0,0,0,6" />
+                    <Border Style="{StaticResource GlassPanel}" Padding="14,12">
+                        <StackPanel>
+                            <TextBlock Text="服务器地址（联机大厅 / 路线更新 / 客户端更新三处共用）。留空 = 不联网。改完立即生效，不用重启。"
+                                       Style="{StaticResource Caption}" TextWrapping="Wrap" LineHeight="18" />
+
+                            <Grid Margin="0,10,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <!-- 输入框 + 空时的占位提示 -->
+                                <Grid Grid.Column="0">
+                                    <TextBox x:Name="LobbyServerBox" Height="36"
+                                             Style="{StaticResource GlassTextBox}"
+                                             Padding="11,0,11,0" FontSize="12.5"
+                                             VerticalContentAlignment="Center"
+                                             TextChanged="LobbyServerBox_TextChanged" />
+
+                                    <TextBlock x:Name="LobbyServerPlaceholder"
+                                               Text="留空 = 未配置服务器（不联网）"
+                                               FontSize="12" Margin="12,0,0,0"
+                                               VerticalAlignment="Center"
+                                               IsHitTestVisible="False"
+                                               Foreground="{DynamicResource TextMuted}" />
+                                </Grid>
+
+                                <Button Grid.Column="1" Style="{StaticResource GhostButton}"
+                                        Padding="14,7" Margin="8,0,0,0" Click="LobbyServerTest_Click">
+                                    <TextBlock Text="测试连接" FontSize="11.5" />
+                                </Button>
+                            </Grid>
+
+                            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                <Button Style="{StaticResource PrimaryButton}" Padding="16,7"
+                                        Click="LobbyServerSave_Click">
+                                    <TextBlock Text="保存" FontSize="11.5" FontWeight="SemiBold" />
+                                </Button>
+                                <TextBlock x:Name="LobbyServerStatus" Style="{StaticResource Caption}"
+                                           VerticalAlignment="Center" Margin="12,0,0,0"
+                                           TextWrapping="Wrap" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- ══════════ 网页访问 ══════════
+                         ★ 这是**全局**功能：不只是录像，将来还要看截图、状态等，
+                           所以放在应用设置而不是 RDP 通用设置（那是单账号范围）。
+                         ★ 用户要求：「在设置里填写个端口号，ip+端口号可以打开网页」 -->
+                    <TextBlock Text="网页访问" Style="{StaticResource Label}" Margin="0,18,0,6" />
+                    <Border Style="{StaticResource GlassPanel}" Padding="14,12">
+                        <StackPanel>
+                            <TextBlock Text="在局域网内用浏览器查看录制回放。填 0 或不填 = 不开启。"
+                                       Style="{StaticResource Caption}" TextWrapping="Wrap" LineHeight="18" />
+
+                            <Grid Margin="0,10,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <TextBlock Grid.Column="0" Text="端口号" Style="{StaticResource Label}"
+                                           VerticalAlignment="Center" Margin="0,0,10,0" />
+                                <TextBox Grid.Column="1" x:Name="WebPortBox" Height="36"
+                                         Style="{StaticResource GlassTextBox}"
+                                         Padding="11,0,11,0" FontSize="12.5"
+                                         VerticalContentAlignment="Center"
+                                         TextChanged="WebPortBox_TextChanged" />
+
+                                <Button Grid.Column="2" Style="{StaticResource GhostButton}"
+                                        Padding="14,7" Margin="8,0,0,0" Click="WebOpen_Click">
+                                    <TextBlock Text="打开网页" FontSize="11.5" />
+                                </Button>
+                            </Grid>
+
+                            <Grid Margin="0,10,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="访问口令" Style="{StaticResource Label}"
+                                           VerticalAlignment="Center" Margin="0,0,10,0" />
+                                <TextBox Grid.Column="1" x:Name="WebPasswordBox" Height="36"
+                                         Style="{StaticResource GlassTextBox}"
+                                         Padding="11,0,11,0" FontSize="12.5"
+                                         VerticalContentAlignment="Center"
+                                         TextChanged="WebPasswordBox_TextChanged" />
+                            </Grid>
+                            <TextBlock Text="留空 = 不校验，局域网内任何人可访问并操作。建议设置口令。"
+                                       Style="{StaticResource Caption}" Margin="0,6,0,0" TextWrapping="Wrap" />
+
+                            <TextBlock x:Name="WebStatus" Style="{StaticResource Caption}"
+                                       Margin="0,10,0,0" TextWrapping="Wrap" LineHeight="18" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
 
         <Grid Grid.Row="1" x:Name="GeneralPanel" TextElement.Foreground="{DynamicResource TextPrimary}">
         <Grid.ColumnDefinitions>
@@ -276,105 +388,6 @@
 
                             <TextBlock x:Name="BgiPathStatus" Style="{StaticResource Caption}"
                                        Margin="0,10,0,0" TextWrapping="Wrap" />
-                        </StackPanel>
-                    </Border>
-
-                    <!-- ══════════ ③ 服务器 ══════════ -->
-                    <TextBlock Text="服务器" Style="{StaticResource Label}" Margin="0,18,0,6" />
-                    <Border Style="{StaticResource GlassPanel}" Padding="14,12">
-                        <StackPanel>
-                            <TextBlock Text="服务器地址（联机大厅 / 路线更新 / 客户端更新三处共用）。留空 = 不联网。改完立即生效，不用重启。"
-                                       Style="{StaticResource Caption}" TextWrapping="Wrap" LineHeight="18" />
-
-                            <Grid Margin="0,10,0,0">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-
-                                <!-- 输入框 + 空时的占位提示 -->
-                                <Grid Grid.Column="0">
-                                    <TextBox x:Name="LobbyServerBox" Height="36"
-                                             Style="{StaticResource GlassTextBox}"
-                                             Padding="11,0,11,0" FontSize="12.5"
-                                             VerticalContentAlignment="Center"
-                                             TextChanged="LobbyServerBox_TextChanged" />
-
-                                    <TextBlock x:Name="LobbyServerPlaceholder"
-                                               Text="留空 = 未配置服务器（不联网）"
-                                               FontSize="12" Margin="12,0,0,0"
-                                               VerticalAlignment="Center"
-                                               IsHitTestVisible="False"
-                                               Foreground="{DynamicResource TextMuted}" />
-                                </Grid>
-
-                                <Button Grid.Column="1" Style="{StaticResource GhostButton}"
-                                        Padding="14,7" Margin="8,0,0,0" Click="LobbyServerTest_Click">
-                                    <TextBlock Text="测试连接" FontSize="11.5" />
-                                </Button>
-                            </Grid>
-
-                            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-                                <Button Style="{StaticResource PrimaryButton}" Padding="16,7"
-                                        Click="LobbyServerSave_Click">
-                                    <TextBlock Text="保存" FontSize="11.5" FontWeight="SemiBold" />
-                                </Button>
-                                <TextBlock x:Name="LobbyServerStatus" Style="{StaticResource Caption}"
-                                           VerticalAlignment="Center" Margin="12,0,0,0"
-                                           TextWrapping="Wrap" />
-                            </StackPanel>
-                        </StackPanel>
-                    </Border>
-
-                    <!-- ══════════ 网页访问 ══════════
-                         ★ 这是**全局**功能：不只是录像，将来还要看截图、状态等，
-                           所以放在应用设置而不是 RDP 通用设置（那是单账号范围）。
-                         ★ 用户要求：「在设置里填写个端口号，ip+端口号可以打开网页」 -->
-                    <TextBlock Text="网页访问" Style="{StaticResource Label}" Margin="0,18,0,6" />
-                    <Border Style="{StaticResource GlassPanel}" Padding="14,12">
-                        <StackPanel>
-                            <TextBlock Text="在局域网内用浏览器查看录制回放。填 0 或不填 = 不开启。"
-                                       Style="{StaticResource Caption}" TextWrapping="Wrap" LineHeight="18" />
-
-                            <Grid Margin="0,10,0,0">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-
-                                <TextBlock Grid.Column="0" Text="端口号" Style="{StaticResource Label}"
-                                           VerticalAlignment="Center" Margin="0,0,10,0" />
-                                <TextBox Grid.Column="1" x:Name="WebPortBox" Height="36"
-                                         Style="{StaticResource GlassTextBox}"
-                                         Padding="11,0,11,0" FontSize="12.5"
-                                         VerticalContentAlignment="Center"
-                                         TextChanged="WebPortBox_TextChanged" />
-
-                                <Button Grid.Column="2" Style="{StaticResource GhostButton}"
-                                        Padding="14,7" Margin="8,0,0,0" Click="WebOpen_Click">
-                                    <TextBlock Text="打开网页" FontSize="11.5" />
-                                </Button>
-                            </Grid>
-
-                            <Grid Margin="0,10,0,0">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="访问口令" Style="{StaticResource Label}"
-                                           VerticalAlignment="Center" Margin="0,0,10,0" />
-                                <TextBox Grid.Column="1" x:Name="WebPasswordBox" Height="36"
-                                         Style="{StaticResource GlassTextBox}"
-                                         Padding="11,0,11,0" FontSize="12.5"
-                                         VerticalContentAlignment="Center"
-                                         TextChanged="WebPasswordBox_TextChanged" />
-                            </Grid>
-                            <TextBlock Text="留空 = 不校验，局域网内任何人可访问并操作。建议设置口令。"
-                                       Style="{StaticResource Caption}" Margin="0,6,0,0" TextWrapping="Wrap" />
-
-                            <TextBlock x:Name="WebStatus" Style="{StaticResource Caption}"
-                                       Margin="0,10,0,0" TextWrapping="Wrap" LineHeight="18" />
                         </StackPanel>
                     </Border>
 

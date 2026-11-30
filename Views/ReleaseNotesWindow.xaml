@@ -35,18 +35,6 @@
                 <StackPanel>
                     <TextBlock x:Name="StatusText" Text="正在检查更新…" TextWrapping="Wrap"
                                FontSize="12" Foreground="{DynamicResource TextSecondary}" />
-                    <Grid x:Name="DownloadLinkPanel" Margin="0,9,0,0" Visibility="Collapsed">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <TextBox x:Name="PackageUrl" IsReadOnly="True" TextWrapping="Wrap"
-                                 MaxHeight="62" VerticalScrollBarVisibility="Auto" FontSize="11"
-                                 AutomationProperties.Name="更新包下载链接" />
-                        <Button x:Name="CopyLinkButton" Grid.Column="1" Margin="8,0,0,0"
-                                MinWidth="84" Padding="12,5" VerticalAlignment="Stretch"
-                                Style="{StaticResource GhostButton}" Content="复制链接" Click="CopyLink_Click" />
-                    </Grid>
                     <Grid Margin="0,10,0,0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />

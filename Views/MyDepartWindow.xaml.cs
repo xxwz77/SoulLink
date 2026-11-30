@@ -230,8 +230,6 @@ namespace SoulLink.Views
         {
             var queueMode = App.Config.Settings.GetDepartBgiQueueMode(user);
             BgiQueueCheck.IsChecked = queueMode != BgiQueueMode.Off;
-            BgiQueueModeCombo.SelectedIndex = queueMode == BgiQueueMode.Preempt ? 1 : 0;
-            BgiQueueResumeCheck.IsChecked = App.Config.Settings.GetDepartBgiResumeAfterPreempt(user);
 
             var dto = await LobbyApi.GetDepartConfigAsync().ConfigureAwait(true);
             if (!string.Equals(user, CurrentUser(), StringComparison.OrdinalIgnoreCase)) return;
@@ -292,33 +290,23 @@ namespace SoulLink.Views
 
         private BgiQueueMode CurrentBgiQueueMode => CurrentMode() is "action" or "dragon" or "groups"
             && BgiQueueCheck?.IsChecked == true
-                ? (BgiQueueModeCombo.SelectedIndex == 1 ? BgiQueueMode.Preempt : BgiQueueMode.Queue)
+            ? BgiQueueMode.Preempt
                 : BgiQueueMode.Off;
 
         private void UpdatePanels()
         {
-            if (BgiQueuePanel == null || BgiQueueResumeCheck == null || BgiQueueHint == null || LegacyBgiPreparation == null) return;
+            if (BgiQueuePanel == null || LegacyBgiPreparation == null) return;
             string mode = CurrentMode();
             ActionPanel.Visibility = mode == "action" ? Visibility.Visible : Visibility.Collapsed;
             DragonPanel.Visibility = mode == "dragon" ? Visibility.Visible : Visibility.Collapsed;
             GroupsPanel.Visibility = mode == "groups" ? Visibility.Visible : Visibility.Collapsed;
             BgiQueuePanel.Visibility = mode is "action" or "dragon" or "groups" ? Visibility.Visible : Visibility.Collapsed;
             var queueMode = CurrentBgiQueueMode;
-            BgiQueueModeCombo.Visibility = queueMode == BgiQueueMode.Off ? Visibility.Collapsed : Visibility.Visible;
-            BgiQueueResumeCheck.Visibility = queueMode == BgiQueueMode.Preempt ? Visibility.Visible : Visibility.Collapsed;
             LegacyBgiPreparation.Visibility = queueMode == BgiQueueMode.Off ? Visibility.Visible : Visibility.Collapsed;
-            BgiQueueHint.Text = queueMode switch
-            {
-                BgiQueueMode.Queue => "交给 BetterGI 排队。若当前任务长时间占用，排队可能超时。",
-                BgiQueueMode.Preempt => "优先运行，可中断当前任务。插队时请选择一个配置组或一条龙。",
-                _ => ""
-            };
-            BgiQueueHint.Visibility = queueMode == BgiQueueMode.Off ? Visibility.Collapsed : Visibility.Visible;
         }
 
         private void BgiQueue_Changed(object sender, RoutedEventArgs e) => UpdatePanels();
 
-        private void BgiQueueMode_Changed(object sender, SelectionChangedEventArgs e) => UpdatePanels();
 
         /// <summary>概览：列出所有账号已配置的动作。</summary>
         private async Task UpdateOverviewAsync()
@@ -333,7 +321,7 @@ namespace SoulLink.Views
                 var queueMode = App.Config.Settings.GetDepartBgiQueueMode(u);
                 if (has && queueMode != BgiQueueMode.Off)
                 {
-                    text += queueMode == BgiQueueMode.Preempt ? "  [插队]" : "  [排队]";
+                    text += "  [" + BgiQueueModePresentation.Label(queueMode) + "]";
                 }
                 else if (has)
                 {
@@ -393,7 +381,6 @@ namespace SoulLink.Views
 
             string mode = CurrentMode();
             var queueMode = CurrentBgiQueueMode;
-            bool resumeAfterPreempt = queueMode == BgiQueueMode.Preempt && BgiQueueResumeCheck.IsChecked == true;
             var dto = new LobbyApi.UserDepartDto
             {
                 Mode = mode,
@@ -409,9 +396,9 @@ namespace SoulLink.Views
                 if (queueMode != BgiQueueMode.Off)
                 {
                     if (action == null || !ActionService.TryGetBgiQueueTask(action, out _, out var actionGroups))
-                    { ShowError("开启茶包版队列通道后，请选择已指定配置组或一条龙的 BetterGI 快捷动作。"); return; }
-                    if (queueMode == BgiQueueMode.Preempt && actionGroups.Length > 1)
-                    { ShowError("插队请选择一个配置组或一条龙的快捷动作。"); return; }
+                    { ShowError("勾选茶包助手接口后，请选择已指定配置组或一条龙的 BetterGI 快捷动作。"); return; }
+                    if (actionGroups.Length > 1)
+                    { ShowError("茶包助手接口只支持一个配置组或一条龙。"); return; }
                 }
                 dto.Summary = (ActionCombo.SelectedItem as ComboBoxItem)?.Content as string ?? "";
             }
@@ -432,8 +419,8 @@ namespace SoulLink.Views
                 {
                     if (!BgiTaskArguments.TryParseGroups(dto.Groups, out var groups))
                     { ShowError("请按空格分隔配置组，名称含空格时用双引号包起来。"); return; }
-                    if (queueMode == BgiQueueMode.Preempt && groups.Length > 1)
-                    { ShowError("插队时请选择一个配置组。多个配置组请选择排队。"); return; }
+                    if (groups.Length > 1)
+                    { ShowError("茶包助手接口只支持一个配置组。"); return; }
                 }
                 if (BgiPathOf(user).Length == 0)
                 { ShowError("账号「" + user + "」还没配置 BGI 路径，无法启动配置组。"); return; }
@@ -454,14 +441,13 @@ namespace SoulLink.Views
                 return;
             }
 
-            App.Config.Settings.SetDepartBgiQueueMode(user, queueMode, resumeAfterPreempt);
+            App.Config.Settings.SetDepartBgiQueueMode(user, queueMode, false);
             ConfigStore.Save(App.Config);
 
             ErrorText.Visibility = Visibility.Collapsed;
             await UpdateOverviewAsync().ConfigureAwait(true);
 
-            string queueLabel = queueMode == BgiQueueMode.Off ? "" : queueMode == BgiQueueMode.Preempt ? " · 插队" : " · 排队";
-            if (resumeAfterPreempt) queueLabel += " · 恢复原任务";
+            string queueLabel = queueMode == BgiQueueMode.Off ? "" : " · " + BgiQueueModePresentation.Label(queueMode);
             MessageBox.Show("已保存「" + user + "」的发车动作：\n\n" + dto.Summary + queueLabel
                 + "\n\n可以继续切换账号设置其他人的。",
                 "SoulLink", MessageBoxButton.OK, MessageBoxImage.Information);

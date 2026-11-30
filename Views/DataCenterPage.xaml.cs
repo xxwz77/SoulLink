@@ -77,12 +77,12 @@ namespace SoulLink.Views
         }
 
         // ══ t2 问题2：配置组卡片按组名合并 ═══════════════════════════════════
-        /// <summary>已展开历史的配置组 key（重建后保持展开）。</summary>
-        private readonly HashSet<string> _expandedGroups = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _expandedGroupByAccount = new(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>今日某个配置组的一次运行（SQLite 与实时增量统一成这个形状）。</summary>
         private sealed class GroupRunView
         {
+            public string RunId = "";
             public string Name = "";
             public ScriptGroupState State;
             public DateTime StartedAt = DateTime.MinValue;
@@ -219,19 +219,7 @@ namespace SoulLink.Views
                         sb.Append("roles=").Append(rv.Roles.Count).Append('/').Append(rv.DefaultRole).Append(';');
                 }
 
-                // ★★ t64 根治（系统卡死/黑屏的元凶）：展开态**必须排序后**拼进签名。
-                //   HashSet<string> 的枚举顺序在 .NET 里**不保证稳定**（尤其是插入/删除混合操作后），
-                //   每个 tick 拼出来的字符串都可能不同 → 签名永远「变了」→ **每秒整页 Rebuild**。
-                //   而整页 Rebuild = CardList.Children.Clear() + 重建 4 个账号的全部卡片
-                //   （每卡片 11 行 AddRow + 2 个表格 + 米游社行 + 配置组网格），
-                //   相当于每秒丢弃并重建上百个视觉树节点 → WPF 全量 Measure/Arrange/Render
-                //   → DWM 合成队列被灌满 → **整个桌面黑屏**（DWM 是所有窗口的合成器）。
-                if (_expandedGroups.Count > 0)
-                {
-                    var keys = _expandedGroups.ToArray();
-                    Array.Sort(keys, StringComparer.Ordinal);   // 稳定顺序才算得出稳定签名
-                    foreach (string k in keys) sb.Append("exp=").Append(k).Append(';');
-                }
+                // 展开状态由卡片原地更新，不触发全页重建。
             }
             catch { }
             return sb.ToString();
@@ -412,7 +400,7 @@ namespace SoulLink.Views
                     _ = EnsureSqliteTodayRunsAsync(allStates);
                 }
 
-                foreach (var st in states) CardList.Children.Add(BuildCard(st));
+                for (int i = 0; i < states.Length; i++) CardList.Children.Add(BuildCard(states[i], i % 2 != 0));
             }
             catch (Exception ex)
             {
@@ -484,7 +472,7 @@ namespace SoulLink.Views
             return runtime == null ? text : text + "  ·  " + runtime.DisplayText();
         }
 
-        private UIElement BuildCard(AccountState st)
+        private UIElement BuildCard(AccountState st, bool alternate)
         {
             var card = new Border
             {
@@ -494,7 +482,7 @@ namespace SoulLink.Views
                 Padding = new Thickness(14, 12, 14, 12),
                 Margin = new Thickness(0, 0, 0, 8)
             };
-            card.SetResourceReference(Border.BackgroundProperty, "DesktopPanel");
+            card.SetResourceReference(Border.BackgroundProperty, alternate ? "FieldBackground" : "DesktopPanel");
 
             var root = new Grid();
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -530,8 +518,15 @@ namespace SoulLink.Views
                     Foreground = UiBrush.Get("TextSecondary")
                 });
             }
-            Grid.SetRow(head,0);
-            root.Children.Add(head);
+            var header = new DockPanel();
+            if (App.Config?.Settings?.WebPort > 0)
+            {
+                var analysis = BuildRunAnalysisButton(st.AccountId, "运行分析");
+                DockPanel.SetDock(analysis, Dock.Right);
+                header.Children.Add(analysis);
+            }
+            header.Children.Add(head);
+            root.Children.Add(header);
 
             var columns = new Grid { Margin = new Thickness(0,10,0,0) };
             columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1,GridUnitType.Star) });
@@ -906,7 +901,7 @@ namespace SoulLink.Views
         {
             try
             {
-                var dlg = new Microsoft.Win32.OpenFolderDialog { Title = "选择 BetterGI 或 ABGI 目录（只读探测）" };
+                var dlg = new Microsoft.Win32.OpenFolderDialog { Title = "选择 BetterGI 目录" };
                 if (dlg.ShowDialog() != true) return;
                 string path = dlg.FolderName;
                 var probe = MiyousheImporter.Probe(account, path);
@@ -915,7 +910,7 @@ namespace SoulLink.Views
                     MessageBox.Show("未识别到有效凭据：\n" + probe.Detail, "一键导入", MessageBoxButton.OK, MessageBoxImage.Warning);
                     return;
                 }
-                var confirm = MessageBox.Show("探测到 " + probe.OkCount + " 项凭据，是否导入？\n（不会显示 cookie 内容）", "一键导入", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                var confirm = MessageBox.Show("已找到米游社凭据，是否导入到当前账号？", "一键导入", MessageBoxButton.YesNo, MessageBoxImage.Question);
                 if (confirm != MessageBoxResult.Yes) return;
                 var outcome = await MiyousheImporter.ImportAsync(account, path, true, default).ConfigureAwait(true);
                 MessageBox.Show("导入完成：" + outcome.OkCount + " 成功 / " + outcome.FailedCount + " 失败\n" + outcome.Detail, "一键导入", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -1020,6 +1015,7 @@ namespace SoulLink.Views
             };
             return new GroupRunView
             {
+                RunId = r.RunId,
                 Name = r.GroupName ?? "",
                 State = state,
                 StartedAt = DateTimeOffset.FromUnixTimeMilliseconds(r.StartAtMs).LocalDateTime,
@@ -1088,7 +1084,6 @@ namespace SoulLink.Views
             }
             var runs = merged.OrderByDescending(x => x.StartedAt).ToList();
             var groups = BuildGroupAggregates(runs);
-            string groupsKey = st.UserName;
 
             var currentGroup = BgiLogCenter.CurrentGroupForDisplay(st);
             var runtime = BgiRuntimeStatus.ForDisplay(st);
@@ -1113,9 +1108,10 @@ namespace SoulLink.Views
             var grid = new Grid();
             for (int i=0;i<columns;i++) grid.ColumnDefinitions.Add(new ColumnDefinition { Width=new GridLength(1,GridUnitType.Star) });
             for (int i=0;i<(groups.Count+columns-1)/columns;i++) grid.RowDefinitions.Add(new RowDefinition { Height=GridLength.Auto });
+            var redraw = new Dictionary<string, Action>(StringComparer.OrdinalIgnoreCase);
             for (int i=0;i<groups.Count;i++)
             {
-                var item = BuildGroupCard(groups[i], groupsKey);
+                var item = BuildGroupCard(groups[i], st.AccountId, i % 2 != 0, redraw);
                 Grid.SetRow(item,i/columns); Grid.SetColumn(item,i%columns); grid.Children.Add(item);
             }
             panel.Children.Add(grid); return panel;
@@ -1181,10 +1177,9 @@ namespace SoulLink.Views
             return "今日 " + agg.Runs.Count + " 次";
         }
 
-        private List<UIElement> BuildGroupCardChildren(GroupAggregate agg, string accountKey)
+        private List<UIElement> BuildGroupCardChildren(GroupAggregate agg, string accountId, bool expanded)
         {
             var last = agg.Last;
-            Brush accent = GroupAccent(last.State);
             string state = StateText(last.State);
             string times = TimeText(last);
             // ★ 2026-11-26 用户要求：「有轮次要记录轮次，没轮次只记录配置组启动次数」。
@@ -1200,29 +1195,36 @@ namespace SoulLink.Views
             var list = new List<UIElement>();
             list.Add(new TextBlock
             {
-                Text = agg.Name, FontSize = 10.5, FontWeight = FontWeights.SemiBold,
-                TextWrapping = TextWrapping.Wrap, Foreground = accent
+                Text = (agg.Runs.Count > 1 ? (expanded ? "▾ " : "▸ ") : "") + agg.Name,
+                FontSize = 11, FontWeight = FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap, Foreground = UiBrush.Get("TextPrimary")
             });
             list.Add(new TextBlock
             {
                 Text = meta, FontSize = 9.5, TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 2, 0, 0), Foreground = UiBrush.Get("TextSecondary")
             });
-            string key = accountKey + "\u001f" + agg.Name;
-            if (_expandedGroups.Contains(key) && agg.Runs.Count > 1)
-                list.Add(BuildGroupHistory(agg));
+            if (expanded)
+                list.Add(BuildGroupHistory(agg, accountId));
+            else if (agg.Runs.Count == 1 && last.RunId.Length > 0 && App.Config?.Settings?.WebPort > 0)
+                list.Add(BuildRunAnalysisButton(accountId, "查看路线与日志", last));
             return list;
         }
 
-        private Border BuildGroupCard(GroupAggregate agg, string accountKey)
+        private Border BuildGroupCard(GroupAggregate agg, string accountId, bool alternate, Dictionary<string, Action> redraw)
         {
             var last = agg.Last;
             Brush accent = GroupAccent(last.State);
 
             var stack = new StackPanel();
-            foreach (UIElement child in BuildGroupCardChildren(agg, accountKey)) stack.Children.Add(child);
-
-            string key = accountKey + "\u001f" + agg.Name;
+            void Render()
+            {
+                bool expanded = agg.Runs.Count > 1 && _expandedGroupByAccount.TryGetValue(accountId, out var selected)
+                    && string.Equals(selected, agg.Name, StringComparison.OrdinalIgnoreCase);
+                stack.Children.Clear();
+                foreach (UIElement child in BuildGroupCardChildren(agg, accountId, expanded)) stack.Children.Add(child);
+            }
+            Render();
             var card = new Border
             {
                 Padding = new Thickness(8,5,8,5), Margin = new Thickness(0,3,7,3),
@@ -1231,45 +1233,31 @@ namespace SoulLink.Views
                 ToolTip = last.Detail.Length > 0 ? last.Detail : (agg.Runs.Count > 1 ? "点击展开今日全部运行" : null),
                 Child = stack
             };
-            card.SetResourceReference(Border.BackgroundProperty, "PanelBackground");
-            card.Cursor = System.Windows.Input.Cursors.Hand;
-            // ★★ t60 修复（展开后自动收起 + 无法操作下拉框）：
-            //
-            //   旧实现：点击 → `_lastSignature = ""` + `Rebuild()`（整页 Children.Clear + 重建）。
-            //   后果有两个：
-            //     ① 整页重建会销毁**所有**卡片（包括米游社那行的 ComboBox），
-            //        所以下拉框刚选完就被销毁重建 → 选不中、闪一下、看似「自动收起」；
-            //     ② 重建期间滚动位置/鼠标捕获全部丢失，视觉上就是「点开又收回去了」。
-            //
-            //   新实现：**只更新这一张卡片自己的 Child**，不碰整页。
-            //   展开态仍记在 _expandedGroups 里（跨 Rebuild 保持），但展开动作本身不触发 Rebuild。
-            card.MouseLeftButtonUp += (_, e) =>
+            card.SetResourceReference(Border.BackgroundProperty, alternate ? "DesktopRow" : "PanelBackground");
+            if (agg.Runs.Count > 1)
             {
-                e.Handled = true;   // 阻止冒泡到上层（原来可能被父级再处理一次 = 立刻又折回去）
-                bool nowExpanded = _expandedGroups.Add(key);
-                if (!nowExpanded) _expandedGroups.Remove(key);
-                try
+                redraw[agg.Name] = Render;
+                card.Cursor = System.Windows.Input.Cursors.Hand;
+                card.Focusable = true;
+                void Toggle()
                 {
-                    // 重建这张卡片的内容，而不是整页
-                    var fresh = BuildGroupCardChildren(agg, accountKey);
-                    if (card.Child is Panel oldPanel)
-                    {
-                        oldPanel.Children.Clear();
-                        foreach (UIElement child in fresh) oldPanel.Children.Add(child);
-                    }
+                    _expandedGroupByAccount.TryGetValue(accountId, out var previous);
+                    if (string.Equals(previous, agg.Name, StringComparison.OrdinalIgnoreCase))
+                        _expandedGroupByAccount.Remove(accountId);
+                    else
+                        _expandedGroupByAccount[accountId] = agg.Name;
+                    if (previous != null && !string.Equals(previous, agg.Name, StringComparison.OrdinalIgnoreCase)
+                        && redraw.TryGetValue(previous, out var restorePeer)) restorePeer();
+                    Render();
                 }
-                catch
+                card.MouseLeftButtonUp += (_, e) => { e.Handled = true; Toggle(); };
+                card.KeyDown += (_, e) =>
                 {
-                    // 万一卡片结构异常，退回整页重建（保证至少能用）
-                    Rebuild();
-                }
-            };
-
-            // ★★ 2026-11-26 修复「展开后历史列表重复显示两遍」：
-            //   这里原来又 add 了一次 BuildGroupHistory —— 而 BuildGroupCardChildren
-            //   （第 1071 行附近的 `if (_expandedGroups.Contains(key) && agg.Runs.Count > 1)`）
-            //   已经加过一次了。两处都加 = 展开后「今日全部运行」整块出现两遍。
-            //   展开列表只由 BuildGroupCardChildren 负责，此处不再重复添加。
+                    if (e.OriginalSource != card || e.Key is not (System.Windows.Input.Key.Enter or System.Windows.Input.Key.Space)) return;
+                    e.Handled = true;
+                    Toggle();
+                };
+            }
 
             if (last.State == ScriptGroupState.Running && !ThemeManager.AnimationsDisabled)
             {
@@ -1285,8 +1273,32 @@ namespace SoulLink.Views
             return card;
         }
 
+        private static Button BuildRunAnalysisButton(string accountId, string label, GroupRunView? run = null)
+        {
+            var button = new Button { Content = label, HorizontalAlignment = HorizontalAlignment.Left };
+            button.SetResourceReference(FrameworkElement.StyleProperty, "DesktopLink");
+            button.Click += (_, e) =>
+            {
+                e.Handled = true;
+                int port = App.Config?.Settings?.WebPort ?? 0;
+                if (port <= 0 || accountId.Length == 0) return;
+                string address = $"http://127.0.0.1:{port}/#/ledger/{Uri.EscapeDataString(accountId)}";
+                if (run != null)
+                {
+                    string day = run.StartedAt.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+                    address += "?date=" + day + "&group=" + Uri.EscapeDataString(run.Name) + "&run=" + Uri.EscapeDataString(run.RunId);
+                }
+                try
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(address) { UseShellExecute = true });
+                }
+                catch (Exception ex) { App.AppendErrorLog("OpenRunAnalysis", ex); }
+            };
+            return button;
+        }
+
         /// <summary>展开后的历史列表：该组今日每一次运行一行（新的在上）。</summary>
-        private UIElement BuildGroupHistory(GroupAggregate agg)
+        private UIElement BuildGroupHistory(GroupAggregate agg, string accountId)
         {
             var list = new StackPanel { Margin = new Thickness(0,5,0,0) };
             list.Children.Add(new TextBlock
@@ -1310,11 +1322,21 @@ namespace SoulLink.Views
                     + roundText
                     + (r.Duration.HasValue ? " · " + FmtDur(r.Duration.Value) : "")
                     + (r.Picks > 0 ? " · 拾取 " + r.Picks : "");
-                list.Children.Add(new TextBlock
+                var row = new DockPanel { Margin = new Thickness(0, 0, 0, 3) };
+                if (r.RunId.Length > 0 && App.Config?.Settings?.WebPort > 0)
+                {
+                    var details = BuildRunAnalysisButton(accountId, "明细", r);
+                    DockPanel.SetDock(details, Dock.Right);
+                    row.Children.Add(details);
+                }
+                row.Children.Add(new TextBlock
                 {
                     Text = line, FontSize = 9.5, TextWrapping = TextWrapping.Wrap,
                     Foreground = GroupAccent(r.State)
                 });
+                var background = new Border { Child = row, CornerRadius = new CornerRadius(4), Padding = new Thickness(5, 3, 5, 0) };
+                background.SetResourceReference(Border.BackgroundProperty, i % 2 == 0 ? "FieldBackground" : "PanelBackground");
+                list.Children.Add(background);
             }
             if (agg.Runs.Count > shown)
                 list.Children.Add(new TextBlock

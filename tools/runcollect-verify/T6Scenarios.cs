@@ -242,7 +242,7 @@ internal static class T6Scenarios
         RunRecordStore.AddRun(new RunRecord
         {
             RunId = historyId, Account = account, GroupName = group,
-            State = "Finished", StartAtMs = run.StartAtMs, EndAtMs = run.EndAtMs,
+            State = "Finished", StartAtMs = run.StartAtMs + 60_000, EndAtMs = run.StartAtMs + 80_000,
         });
         string sourceDay = day.ToString("yyyy-MM-dd");
         var fixtures = new[]

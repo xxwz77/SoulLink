@@ -146,8 +146,6 @@ namespace SoulLink.Services
 
         // ── t6 A) 路线锚点族补齐 ────────────────────────────────────────────
         //   地图追踪任务（script 层）：→ 开始执行地图追踪任务: "X.json"（实测 A4 20261124 L2449/2965/3844/4291）
-        private static readonly Regex RxMapTrackingStart = new(
-            @"→\s*开始执行地图追踪任务\s*[:：]\s*""(?<name>[^""]+)""", RegexOptions.Compiled);
 
         //   激活CD 线路层（罐子激活，A4 20261124 L220/232/349/556…共 8 条）
         //     开始：线路 X.json 开始状态已保存 / 无历史记录，将首次执行
@@ -714,7 +712,14 @@ namespace SoulLink.Services
                         {
                             MaterializePendingSplitAt(userName, events, srcFile);
                         }
-                        foreach (var ev in events) ev.Apply?.Invoke();
+                        foreach (var ev in events)
+                        {
+                            // A restored run can be newer than the replayed part of the same log file.
+                            // ScanEvents has already archived the raw line; only reject its attribution.
+                            if (ev.TsMs > 0 && OpenRuns.TryGetValue(userName, out var run)
+                                && run != null && ev.TsMs < run.StartAtMs) continue;
+                            ev.Apply?.Invoke();
+                        }
                     }
                 }
                 // t6 P)：有产出 = running（状态时段观测；不额外记段）
@@ -955,7 +960,7 @@ namespace SoulLink.Services
             // ── t6 A) 新锚点族：地图追踪任务（script 层，第三类 script）────────
             //   ★ 与「进入路线循环 route="X"」成对出现（相隔约 12 行，同一事实的两个阶段）：
             //     若当前窗口已是同名路线 → 视为该路线的执行阶段（Touch），不另开 script 窗。
-            for (Match m = Tag(RxMapTrackingStart.Match(line), "map_tracking"); m.Success; m = m.NextMatch())
+            for (Match m = Tag(BgiLogParser.MapTrackingStart.Match(line), "map_tracking"); m.Success; m = m.NextMatch())
             {
                 string name = m.Groups["name"].Value.Trim();
                 if (name.Length == 0) continue;
@@ -1028,6 +1033,7 @@ namespace SoulLink.Services
                     Apply = () => SetRouteOutcome(user, srcFile, "", ""),
                 });
             }
+            if (BgiLogParser.IsRouteCombatStarted(line)) AddTag("route_combat_start");
             var abandoned = Tag(BgiLogParser.RouteAbandoned.Match(line), "route_abandoned");
             if (abandoned.Success)
             {
@@ -1434,7 +1440,9 @@ namespace SoulLink.Services
                 // 兼容旧判据：同一文件内，事件早于窗口开始也不该关（乱序行）
                 if (prev.StartAtMs > 0 && atMs > 0 && atMs < prev.StartAtMs) return;
 
-                if (!string.Equals(prev.Group, g, StringComparison.OrdinalIgnoreCase))
+                bool sameGroup = string.Equals(prev.Group, g, StringComparison.OrdinalIgnoreCase);
+                if (sameGroup && atMs > 0 && atMs == prev.StartAtMs) return;
+                if (!sameGroup)
                 {
                     // 上一窗口是别的组：Interrupted 收尾（不丢 start 事实）
                     // ★ t56：文案改准确 —— 这不是「用户中断」，而是日志里没有上一个组的结束锚点，
@@ -1521,78 +1529,41 @@ namespace SoulLink.Services
         }
 
         /// <summary>
-        /// backfill 场景：查 DB open 行；有 → UPDATE 收尾（继承 start_at_ms，is_backfilled=1）；
-        /// 无 → ghost 行（start=end，detail 标注缺开始）。
+        /// 补全已知开始的运行。仅有结束锚点时，原文已经归档，不构造一条运行记录。
         /// </summary>
         private static void BackfillCloseAsync(string user, string g, string state, string detail,
             long endMs, string srcFile)
         {
+            if (endMs <= 0) return;
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    // ★★ t72：用「源文件当天」作时间窗口，历史 END 只能关历史行。
-                    //   在此之前只按名字查，回填 11-20~11-25 的历史锚点会把
-                    //   今天正在跑的 open 行关掉（实测误伤「联机锄地-混合精英」）。
-                    long winFrom = 0, winTo = 0;
+                    long from = 0, until = 0;
                     if (TryFileDay(srcFile, out long fileDay))
                     {
-                        winFrom = fileDay;
-                        winTo = fileDay + 24L * 60 * 60 * 1000;   // 次日 0 点
+                        from = fileDay;
+                        until = fileDay + 24L * 60 * 60 * 1000;
                     }
-                    var row = await RunRecordStore.FindOpenRunAsync(user, g, default, winFrom, winTo)
+                    var row = await RunRecordStore.FindOpenRunAsync(user, g, default, from, until, endMs)
                         .ConfigureAwait(false);
-                    if (row != null)
+                    if (row == null) return;
+
+                    string endDay = DayOf(endMs);
+                    RunRecordStore.CloseRun(new RunClose
                     {
-                        RunRecordStore.CloseRun(new RunClose
-                        {
-                            RunId = row.RunId,
-                            EndAtMs = endMs,
-                            State = state,
-                            Detail = detail,
-                            SrcFileEnd = BaseName(srcFile),
-                            EndDay = DayOf(endMs),
-                            IsCrossDay = row.StartDay != DayOf(endMs),
-                            IsBackfilled = true,
-                            // 继承 open 行已累计的收益（写线程 close 是整行覆盖语义）
-                            Exp = row.Exp,
-                            Mora = row.Mora,
-                            Picks = row.Picks,
-                        });
-                    }
-                    else
-                    {
-                        // ★★ 2026-11-26 修复「ghost 假记录」：
-                        //   用户实测：今天只跑过 1 次「联机锄地上线」（05:55），界面却显示 2 次。
-                        //   多出的一条是 src='' + is_backfilled=1 的 ghost 行，时刻 07:03:49 ——
-                        //   而 07:03:49 今天的日志里根本没有，它来自历史日志（11-20…11-25 每天固定此时刻）。
-                        //
-                        //   根因：这里在「查不到 open 行」时直接造 ghost（start=end=endMs），
-                        //   却**没有校验这个 endMs 是否落在 srcFile 那一天内**。历史回填时
-                        //   endMs 可能已被天轴污染，或该结束锚点本就属于另一天 → 串成今日假记录。
-                        //
-                        //   修法：ghost 的 start(=endMs) 必须落在源文件当天窗口 [winFrom, winTo) 内；
-                        //   窗口未知（解析不出文件名日期）时不造 —— 宁可少一条，也绝不造假。
-                        bool inWindow = winFrom > 0 && endMs >= winFrom && endMs < winTo;
-                        if (!inWindow) return;   // 不属于该文件当天：丢弃，不造 ghost
-                        long start = endMs;
-                        string runId = RunRecordStore.MakeRunId(user, g, start);
-                        RunRecordStore.AddRun(new RunRecord
-                        {
-                            RunId = runId,
-                            Account = user,
-                            GroupName = g,
-                            StartAtMs = start,
-                            EndAtMs = endMs,
-                            State = state,
-                            Detail = detail + "（缺开始事件，ghost）",
-                            IsBackfilled = true,
-                            SrcFileStart = BaseName(srcFile),
-                            SrcFileEnd = BaseName(srcFile),
-                            StartDay = DayOf(start),
-                            EndDay = DayOf(endMs),
-                        });
-                    }
+                        RunId = row.RunId,
+                        EndAtMs = endMs,
+                        State = state,
+                        Detail = detail,
+                        SrcFileEnd = BaseName(srcFile),
+                        EndDay = endDay,
+                        IsCrossDay = row.StartDay != endDay,
+                        IsBackfilled = true,
+                        Exp = row.Exp,
+                        Mora = row.Mora,
+                        Picks = row.Picks,
+                    });
                 }
                 catch { /* 补全失败不阻塞主流程 */ }
             });

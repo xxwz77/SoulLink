@@ -105,6 +105,25 @@ public partial class OverviewPage
         => config.Automations.Contains(flow)
             ? config.Accounts.FirstOrDefault(account => account?.Id == flow.AccountId && CanManageFlowOwner(account, config)) : null;
 
+    private void WorkbenchCopyMenu_Opened(object sender, RoutedEventArgs e)
+    {
+        if (sender is not ContextMenu { PlacementTarget: FrameworkElement placement } menu) return;
+        switch (placement.Tag)
+        {
+            case ActionItem action:
+                WorkbenchCopyMenu.Populate(menu, placement, "action", action.Id,
+                    () => RefreshQuickActions(App.Config, FindSelectedAccount()));
+                break;
+            case FlowRow { Flow: { } flow }:
+                WorkbenchCopyMenu.Populate(menu, placement, "automation", flow.Id,
+                    () => RefreshFlows(App.Config), CanManageFlowOwner);
+                break;
+            default:
+                menu.IsOpen = false;
+                break;
+        }
+    }
+
     private void Flow_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { Tag: FlowRow row } || Host is not { } host) return;

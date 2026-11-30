@@ -25,6 +25,19 @@ TE.attr = function (s) { return TE.esc(s).replace(/"/g, '&quot;'); };
 
 TE.el = function (id) { return document.getElementById(id); };
 TE.$$ = function (sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); };
+TE.bindSettingCards = function (section) {
+  if (!section) return;
+  const cards = TE.$$(':scope > details.card', section);
+  cards.forEach(card => {
+    card.setAttribute('name', section.id);
+    card.onclick = event => {
+      if (event.target.closest('details') !== card ||
+          event.target.closest('summary,button,input,select,textarea,label,a,[role="button"],[contenteditable]') ||
+          window.getSelection()?.isCollapsed === false) return;
+      card.open = !card.open;
+    };
+  });
+};
 TE.qs = function (k) {
   return new URLSearchParams(location.search).get(k) || '';
 };

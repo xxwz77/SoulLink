@@ -35,7 +35,7 @@ namespace SoulLink.Services
     /// 账号 BGI 共享数据中心。路径解析仍由 BgiPathResolver 负责；这里只读取该账号对应的文件。
     /// 不使用任何其它账号的目录兜底，也不把目录列表复制进节点参数。
     /// </summary>
-    public static class BgiDataCenter
+    public static partial class BgiDataCenter
     {
         private static readonly Lock Sync = new();
         private static readonly Dictionary<string, BgiAccountData> Cache = new(StringComparer.OrdinalIgnoreCase);

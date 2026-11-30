@@ -1312,7 +1312,6 @@ namespace SoulLink.Views
                 if (accountMatches.Length == 1) user = accountMatches[0];
 
                 var queueMode = App.Config.Settings.GetDepartBgiQueueMode(user);
-                bool resumeAfterPreempt = App.Config.Settings.GetDepartBgiResumeAfterPreempt(user);
                 switch (d.Mode)
                 {
                     case "action":
@@ -1323,7 +1322,7 @@ namespace SoulLink.Views
                             LogBus.Warn("发车动作失败：" + user + " 的快捷动作不存在");
                             return;
                         }
-                        var r = await ActionService.ExecuteAsync(act, App.Config, queueMode, resumeAfterPreempt: resumeAfterPreempt);
+                        var r = await ActionService.ExecuteAsync(act, App.Config, queueMode);
                         string succeeded = queueMode == BgiQueueMode.Off ? "已执行" : "已提交";
                         LogBus.Write(r.Ok ? LogLevel.Ok : LogLevel.Error,
                             "发车动作「" + user + " · " + act.Name + "」" + (r.Ok ? succeeded : "失败"),
@@ -1368,8 +1367,7 @@ namespace SoulLink.Views
                                 return;
                             }
 
-                            var result = await ActionService.SubmitBgiTasksAsync(s.Id, exe, dragon, groups, queueMode,
-                                resumeAfterPreempt: resumeAfterPreempt);
+                            var result = await ActionService.SubmitBgiTasksAsync(s.Id, exe, dragon, groups);
                             LogBus.Write(result.Ok ? LogLevel.Ok : LogLevel.Error,
                                 "发车动作 BGI「" + user + "」" + (result.Ok ? "已提交" : "提交失败"),
                                 result.Message);

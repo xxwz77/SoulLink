@@ -1,7 +1,6 @@
 using System;
 using System.IO;
 using System.Net.Http;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -37,7 +36,6 @@ namespace SoulLink.Views
             UpdateButton.Content = "检查更新";
             UpdateButton.IsEnabled = false;
             DownloadProgress.Value = 0;
-            DownloadLinkPanel.Visibility = Visibility.Collapsed;
             ShowStatus("正在检查更新…");
             try
             {
@@ -49,9 +47,6 @@ namespace SoulLink.Views
                     return;
                 }
 
-                PackageUrl.Text = CloudUpdater.CoreDownloadUrl(release);
-                CopyLinkButton.Content = "复制链接";
-                DownloadLinkPanel.Visibility = Visibility.Visible;
                 if (CloudUpdater.IsNewer(release))
                 {
                     ShowHistory(release);
@@ -188,20 +183,6 @@ namespace SoulLink.Views
         {
             _download?.Cancel();
             CancelDownloadButton.IsEnabled = false;
-        }
-
-        private void CopyLink_Click(object sender, RoutedEventArgs e)
-        {
-            if (string.IsNullOrEmpty(PackageUrl.Text)) return;
-            try
-            {
-                Clipboard.SetText(PackageUrl.Text);
-                CopyLinkButton.Content = "已复制";
-            }
-            catch (ExternalException)
-            {
-                CopyLinkButton.Content = "复制失败";
-            }
         }
 
         protected override void OnClosed(EventArgs e)

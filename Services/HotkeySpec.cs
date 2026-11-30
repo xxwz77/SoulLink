@@ -100,6 +100,11 @@ namespace SoulLink.Services
             var d = new Dictionary<uint, string>();
             for (uint i = 0x41; i <= 0x5A; i++) d[i] = ((char)i).ToString();
             for (uint i = 0x30; i <= 0x39; i++) d[i] = ((char)i).ToString();
+            for (int i = 0; i <= 9; i++)
+            {
+                string name = "NumPad" + i;
+                d[InputKeys.ParseVk(name)] = name;
+            }
             for (uint i = 1; i <= 12; i++) d[(uint)(0x6F + i)] = "F" + i;
             d[0x20] = "Space"; d[0x09] = "Tab"; d[0x0D] = "Enter"; d[0x1B] = "Escape";
             d[0x25] = "Left"; d[0x26] = "Up"; d[0x27] = "Right"; d[0x28] = "Down";

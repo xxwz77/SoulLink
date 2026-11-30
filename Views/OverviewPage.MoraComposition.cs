@@ -15,18 +15,16 @@ public partial class OverviewPage
 {
     private sealed record MoraPartRow(string Label, ImageSource Icon, string Tint, string Summary, string Share,
         double Progress, string EliteTiers);
-    private sealed record MoraEntryRow(string Time, string Source, string Amount);
-
-    private static readonly (string Label, string Icon, string Tint, Int32Rect Bounds)[] MoraPartStyles =
+    private static readonly (string Icon, string Tint, Int32Rect Bounds)[] MoraPartStyles =
     [
-        ("精英怪", "ruin_guard", "#D9A43A", Int32Rect.Empty),
-        ("小怪", "hilichurl", "#9B7BD8", Int32Rect.Empty),
-        ("宝箱", "luxurious_chest", "#E8A23D", new(20, 18, 225, 230)),
-        ("罐子收益", "ceramic_jar", "#C47A50", new(60, 29, 140, 215)),
-        ("日常奖励", "commission", "#5F9A83", Int32Rect.Empty),
-        ("狗粮收益", "sanctifying_elixir", "#AD825A", new(49, 15, 163, 230)),
-        ("体力收益", "fragile_resin", "#6185BA", new(33, 32, 198, 195)),
-        ("其他收益", "mora", "#6C8EBF", Int32Rect.Empty)
+        ("ruin_guard", "#D9A43A", Int32Rect.Empty),
+        ("hilichurl", "#9B7BD8", Int32Rect.Empty),
+        ("luxurious_chest", "#E8A23D", new(20, 18, 225, 230)),
+        ("ceramic_jar", "#C47A50", new(60, 29, 140, 215)),
+        ("commission", "#5F9A83", Int32Rect.Empty),
+        ("sanctifying_elixir", "#AD825A", new(49, 15, 163, 230)),
+        ("fragile_resin", "#6185BA", new(33, 32, 198, 195)),
+        ("mora", "#6C8EBF", Int32Rect.Empty)
     ];
     private static readonly Lazy<BitmapSource[]> MoraPartIcons = new(() => MoraPartStyles.Select(style =>
     {
@@ -37,60 +35,85 @@ public partial class OverviewPage
     }).ToArray());
     private string? _moraPopupAccount;
     private DailyMoraLedger.Composition? _moraPopupData;
-    private Button? _moraCompositionAnchor;
+    private Label? _moraCompositionAnchor;
     private Window? _moraCompositionOwner;
     private DispatcherOperation? _moraCompositionLayout;
+    private Rect _moraCompositionAnchorBounds = Rect.Empty;
+    private Rect _moraCompositionPanelBounds = Rect.Empty;
+    private Size _moraCompositionViewport;
     private bool _moraCompositionKeyboard;
+    private bool _restoringMoraCompositionFocus;
     private bool IsMoraCompositionOpen => MoraCompositionOverlay.Visibility == Visibility.Visible;
 
     private void MoraCompositionAnchor_MouseEnter(object sender, MouseEventArgs e)
     {
-        if (sender is Button button) OpenMoraComposition(button, keyboard: false);
+        if (sender is Label anchor) OpenMoraComposition(anchor, keyboard: false);
+    }
+
+    private void MoraCompositionAnchor_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        // The amount is a read-only hover target inside a selectable ListBox row.
+        if (e.ChangedButton is MouseButton.Left or MouseButton.Right) e.Handled = true;
+    }
+
+    private void MoraCompositionAnchor_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        if (!_restoringMoraCompositionFocus && sender is Label anchor && ReferenceEquals(e.NewFocus, anchor))
+            OpenMoraComposition(anchor, keyboard: true);
     }
 
     private void MoraCompositionAnchor_PreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (sender is not Button button || e.Key is not (Key.Enter or Key.Space)) return;
-        e.Handled = true;
-        OpenMoraComposition(button, keyboard: true);
-    }
-
-    private void OpenMoraComposition_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is Button { IsMouseOver: false } button) OpenMoraComposition(button, keyboard: true);
-    }
-
-    private void OpenMoraComposition(Button button, bool keyboard)
-    {
-        if (button.DataContext is not AccountRow row) return;
-        if (_moraCompositionAnchor != button)
+        if (!IsMoraCompositionOpen || !ReferenceEquals(sender, _moraCompositionAnchor)) return;
+        if (e.Key == Key.Escape)
         {
+            e.Handled = true;
             CloseMoraComposition(restoreFocus: false);
-            _moraPopupAccount = row.Id;
-            _moraCompositionAnchor = button;
-            _moraCompositionKeyboard = keyboard;
-            _moraCompositionOwner = Window.GetWindow(this);
-            if (_moraCompositionOwner != null)
-            {
-                _moraCompositionOwner.PreviewMouseMove += MoraCompositionOwner_PreviewMouseMove;
-                _moraCompositionOwner.PreviewMouseDown += MoraCompositionOwner_PreviewMouseDown;
-                _moraCompositionOwner.MouseLeave += MoraCompositionOwner_MouseLeave;
-                _moraCompositionOwner.Deactivated += MoraCompositionOwner_Deactivated;
-            }
-            // Position the measured panel before making the overlay hit-testable.
-            MoraCompositionOverlay.Visibility = Visibility.Hidden;
-            RenderMoraComposition();
-            if (_moraCompositionAnchor != button) return;
-            PositionMoraComposition();
-            MoraCompositionOverlay.Visibility = Visibility.Visible;
-            if (_moraTotalsDay != DogfoodRecordReader.CurrentBusinessDay()) _ = RefreshMoraTotalsAsync();
         }
-        if (!keyboard) return;
-        _moraCompositionKeyboard = true;
-        Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+        else if (e.Key == Key.Tab && Keyboard.Modifiers == ModifierKeys.None)
         {
-            if (_moraCompositionAnchor == button && _moraCompositionKeyboard) CloseMoraCompositionButton.Focus();
-        }));
+            _moraCompositionKeyboard = true;
+            e.Handled = CloseMoraCompositionButton.Focus();
+        }
+    }
+
+    private void OpenMoraComposition(Label anchor, bool keyboard)
+    {
+        if (!IsVisible || anchor.DataContext is not AccountRow row) return;
+        if (_moraPopupAccount == row.Id)
+        {
+            _moraCompositionKeyboard |= keyboard;
+            _moraCompositionAnchor = anchor;
+            QueueMoraCompositionLayout();
+            return;
+        }
+
+        CloseMoraComposition(restoreFocus: false);
+        _moraPopupAccount = row.Id;
+        _moraCompositionAnchor = anchor;
+        _moraCompositionKeyboard = keyboard;
+        _moraCompositionOwner = Window.GetWindow(this);
+        if (_moraCompositionOwner != null)
+        {
+            _moraCompositionOwner.PreviewMouseMove += MoraCompositionOwner_PreviewMouseMove;
+            _moraCompositionOwner.PreviewMouseDown += MoraCompositionOwner_PreviewMouseDown;
+            _moraCompositionOwner.PreviewGotKeyboardFocus += MoraCompositionOwner_PreviewGotKeyboardFocus;
+            _moraCompositionOwner.MouseLeave += MoraCompositionOwner_MouseLeave;
+            _moraCompositionOwner.Deactivated += MoraCompositionOwner_Deactivated;
+        }
+
+        // Position the measured panel before making the overlay hit-testable.
+        MoraCompositionOverlay.Visibility = Visibility.Hidden;
+        DateTime day = DogfoodRecordReader.CurrentBusinessDay();
+        bool readFinished = _moraQuery == null && _moraQueryDay == day && Environment.TickCount64 < _nextMoraRefresh;
+        RenderMoraComposition(readFinished);
+        if (_moraPopupAccount == null) return;
+        PositionMoraComposition();
+        if (_moraPopupAccount == null) return;
+        MoraCompositionOverlay.Visibility = Visibility.Visible;
+        OverviewRoot.LayoutUpdated += MoraCompositionAnchor_LayoutUpdated;
+        AccountsList.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(MoraCompositionLayout_ScrollChanged));
+        if (_moraTotalsDay != day) _ = RefreshMoraTotalsAsync();
     }
 
     private void RenderMoraComposition(bool readFinished = false)
@@ -118,63 +141,27 @@ public partial class OverviewPage
         }
 
         var total = composition.Total;
-        decimal gap = total is { IsPartial: false } ? (decimal)total.Amount - composition.RecordedAmount : 0;
         MoraCompositionTotal.Text = total == null
             ? $"{composition.Entries.Count:N0} 条来源记录"
             : $"{total.Amount:N0} 摩拉{(total.IsPartial ? "（部分）" : "")} · {composition.Entries.Count:N0} 条来源记录";
-        string eliteTiers = string.Join("  ", composition.EliteTiers.Select(tier => $"{tier.Value}×{tier.RecordCount}"));
-        MoraCompositionParts.ItemsSource = composition.Parts
-            .Where(part => part.Kind != DailyMoraLedger.IncomeKind.Unknown)
-            .OrderBy(part => part.Kind switch
-            {
-                DailyMoraLedger.IncomeKind.Jar => DailyMoraLedger.IncomeKind.Chest,
-                DailyMoraLedger.IncomeKind.Chest => DailyMoraLedger.IncomeKind.Jar,
-                _ => part.Kind
-            })
-            .Select(part => FormatMoraPart(part, total?.Amount ?? 0,
-                part.Kind == DailyMoraLedger.IncomeKind.Other ? Math.Max(0, gap) : 0,
-                part.Kind == DailyMoraLedger.IncomeKind.Elite ? eliteTiers : "")).ToArray();
-
-        var notes = new List<string>();
-        var unknown = composition.Parts.Single(part => part.Kind == DailyMoraLedger.IncomeKind.Unknown);
-        if (unknown.RecordCount > 0) notes.Add($"未分类 {unknown.Amount:N0} 摩拉 · {unknown.RecordCount:N0} 条");
-        if (composition.MissingAmountCount > 0) notes.Add($"{composition.MissingAmountCount:N0} 条流水缺少金额");
-        if (gap > 0) notes.Add($"其他收益含札记汇总差额 {gap:N0} 摩拉，暂无对应流水明细");
-        if (gap < 0) notes.Add($"本地流水比札记汇总多 {-gap:N0} 摩拉");
+        var (parts, notes) = MoraCompositionPresentation.Breakdown(composition);
+        MoraCompositionParts.ItemsSource = parts.Select(part =>
+        {
+            int index = (int)part.Kind;
+            return new MoraPartRow(part.Label, MoraPartIcons.Value[index], MoraPartStyles[index].Tint,
+                part.Summary, part.Share, part.Progress, part.TierDetails);
+        }).ToArray();
         MoraCompositionNote.Text = string.Join("。", notes);
         MoraCompositionDetails.Visibility = composition.Entries.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
         if (MoraCompositionDetails.IsExpanded) PopulateMoraDetails();
-    }
-
-    private static MoraPartRow FormatMoraPart(DailyMoraLedger.IncomePart part, long total, decimal extraAmount, string eliteTiers)
-    {
-        int index = (int)part.Kind;
-        var (label, _, tint, _) = MoraPartStyles[index];
-        decimal amount = part.Amount + extraAmount;
-        double share = total > 0 ? 100.0 * (double)amount / total : 0;
-        string count = part.MonsterDailyLimit is int limit
-            ? $"{part.MonsterCount:N0} 只" + (part.MonsterCountInvalid ? $"（数据错误，日上限 {limit:N0} 只）" : "")
-            : $"{part.RecordCount:N0} 条";
-        return new(label, MoraPartIcons.Value[index], tint,
-            $"{amount:N0} 摩拉 · {count}",
-            total > 0 ? $"{share:N2}%" : "—", Math.Clamp(share, 0, 100), eliteTiers);
     }
 
     private void MoraCompositionDetails_Expanded(object sender, RoutedEventArgs e) => PopulateMoraDetails();
 
     private void PopulateMoraDetails()
     {
-        MoraCompositionEntries.ItemsSource = _moraPopupData?.Entries.Select(entry => new MoraEntryRow(
-            DateTimeOffset.FromUnixTimeMilliseconds(entry.TimeMs).LocalDateTime.ToString("MM-dd HH:mm"),
-            entry.Kind switch
-            {
-                DailyMoraLedger.IncomeKind.DailyReward => $"日常奖励 · {entry.Action}",
-                DailyMoraLedger.IncomeKind.Dogfood => $"狗粮收益 · {entry.Action}",
-                DailyMoraLedger.IncomeKind.ResinReward => $"体力收益 · {entry.Action}",
-                DailyMoraLedger.IncomeKind.Jar when entry.RouteName != null => $"罐子收益 · {entry.RouteName}",
-                _ => entry.Action.Length == 0 ? "来源缺失" : entry.Action
-            },
-            entry.Amount is long amount ? $"{amount:N0} 摩拉" : "金额缺失")).ToArray();
+        MoraCompositionEntries.ItemsSource = _moraPopupData is { } composition
+            ? MoraCompositionPresentation.Sources(composition) : null;
     }
 
     internal static (double Left, double Top, double Width, double Height) PlaceMoraComposition(
@@ -197,8 +184,8 @@ public partial class OverviewPage
 
     private void PositionMoraComposition()
     {
-        if (_moraCompositionAnchor is not { } anchor) return;
-        if (!anchor.IsDescendantOf(OverviewRoot))
+        if (_moraPopupAccount == null) return;
+        if (!TryGetMoraAnchorBounds(out Rect anchor))
         {
             CloseMoraComposition(restoreFocus: false);
             return;
@@ -206,21 +193,63 @@ public partial class OverviewPage
         double width = OverviewRoot.ActualWidth;
         double height = OverviewRoot.ActualHeight;
         if (width <= 0 || height <= 0) return;
-        var anchorTop = anchor.TranslatePoint(new Point(), OverviewRoot);
-        var anchorBottom = anchor.TranslatePoint(new Point(0, anchor.ActualHeight), OverviewRoot);
-        var limits = PlaceMoraComposition(width, height, anchorTop.X, anchorTop.Y, anchorBottom.Y, double.PositiveInfinity);
+        _moraCompositionAnchorBounds = anchor;
+        _moraCompositionViewport = new Size(width, height);
+        var limits = PlaceMoraComposition(width, height, anchor.X, anchor.Top, anchor.Bottom, double.PositiveInfinity);
         MoraCompositionPanel.Width = limits.Width;
         MoraCompositionPanel.MaxHeight = limits.Height;
         MoraCompositionPanel.Measure(new Size(limits.Width, limits.Height));
-        var placement = PlaceMoraComposition(width, height, anchorTop.X, anchorTop.Y,
-            anchorBottom.Y, MoraCompositionPanel.DesiredSize.Height);
+        var placement = PlaceMoraComposition(width, height, anchor.X, anchor.Top, anchor.Bottom, MoraCompositionPanel.DesiredSize.Height);
+        _moraCompositionPanelBounds = new Rect(placement.Left, placement.Top, placement.Width, placement.Height);
         Canvas.SetLeft(MoraCompositionPanel, placement.Left);
         Canvas.SetTop(MoraCompositionPanel, placement.Top);
     }
 
-    private void MoraCompositionLayout_SizeChanged(object sender, SizeChangedEventArgs e)
+    private bool TryGetMoraAnchorBounds(out Rect bounds)
     {
-        if (_moraCompositionAnchor == null || !IsMoraCompositionOpen || _moraCompositionLayout != null) return;
+        bounds = Rect.Empty;
+        var anchor = _moraCompositionAnchor;
+        if (anchor is not { IsVisible: true, DataContext: AccountRow current } || current.Id != _moraPopupAccount ||
+            !anchor.IsDescendantOf(OverviewRoot))
+        {
+            var row = AccountsList.Items.OfType<AccountRow>().FirstOrDefault(item => item.Id == _moraPopupAccount);
+            if (row == null || AccountsList.ItemContainerGenerator.ContainerFromItem(row) is not ListBoxItem container)
+                return false;
+            anchor = FindMoraCompositionAnchor(container);
+            if (anchor is not { IsVisible: true }) return false;
+            _moraCompositionAnchor = anchor;
+        }
+
+        bounds = new Rect(anchor.TranslatePoint(new Point(), OverviewRoot), anchor.RenderSize);
+        var visibleList = new Rect(AccountsList.TranslatePoint(new Point(), OverviewRoot), AccountsList.RenderSize);
+        return bounds.Width > 0 && bounds.Height > 0 && bounds.IntersectsWith(visibleList);
+    }
+
+    private static Label? FindMoraCompositionAnchor(DependencyObject element)
+    {
+        if (element is Label { Name: "MoraCompositionAnchor" } anchor) return anchor;
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(element); i++)
+            if (FindMoraCompositionAnchor(VisualTreeHelper.GetChild(element, i)) is { } child) return child;
+        return null;
+    }
+
+    private void MoraCompositionAnchor_LayoutUpdated(object? sender, EventArgs e)
+    {
+        if (!TryGetMoraAnchorBounds(out Rect bounds) || bounds != _moraCompositionAnchorBounds ||
+            OverviewRoot.RenderSize != _moraCompositionViewport)
+            QueueMoraCompositionLayout();
+    }
+
+    private void MoraCompositionLayout_SizeChanged(object sender, SizeChangedEventArgs e) => QueueMoraCompositionLayout();
+
+    private void MoraCompositionLayout_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (e.VerticalChange != 0 || e.HorizontalChange != 0) QueueMoraCompositionLayout();
+    }
+
+    private void QueueMoraCompositionLayout()
+    {
+        if (_moraPopupAccount == null || !IsMoraCompositionOpen || _moraCompositionLayout != null) return;
         _moraCompositionLayout = Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
         {
             _moraCompositionLayout = null;
@@ -241,10 +270,10 @@ public partial class OverviewPage
 
     private bool MoraCompositionContainsPointer(MouseEventArgs e)
     {
-        if (_moraCompositionAnchor is not { IsVisible: true } anchor || !anchor.IsDescendantOf(OverviewRoot)) return false;
-        var anchorBounds = new Rect(anchor.TranslatePoint(new Point(), OverviewRoot), anchor.RenderSize);
-        var panelBounds = new Rect(new Point(Canvas.GetLeft(MoraCompositionPanel), Canvas.GetTop(MoraCompositionPanel)),
-            MoraCompositionPanel.RenderSize);
+        if (_moraCompositionPanelBounds.IsEmpty || !TryGetMoraAnchorBounds(out Rect anchorBounds)) return false;
+        var panelBounds = _moraCompositionPanelBounds;
+        anchorBounds.Inflate(3, 3);
+        panelBounds.Inflate(3, 3);
         return MoraCompositionContainsPointer(anchorBounds, panelBounds, e.GetPosition(OverviewRoot));
     }
 
@@ -257,6 +286,13 @@ public partial class OverviewPage
     private void MoraCompositionOwner_PreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
         if (!MoraCompositionContainsPointer(e))
+            CloseMoraComposition(restoreFocus: false);
+    }
+
+    private void MoraCompositionOwner_PreviewGotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        if (!_moraCompositionKeyboard || ReferenceEquals(e.NewFocus, _moraCompositionAnchor)) return;
+        if (e.NewFocus is not Visual visual || !visual.IsDescendantOf(MoraCompositionPanel))
             CloseMoraComposition(restoreFocus: false);
     }
 
@@ -277,17 +313,24 @@ public partial class OverviewPage
 
     private void CloseMoraComposition(bool restoreFocus)
     {
+        if (_moraPopupAccount == null) return;
         var anchor = _moraCompositionAnchor;
-        if (anchor == null) return;
+        bool keyboard = _moraCompositionKeyboard;
+        OverviewRoot.LayoutUpdated -= MoraCompositionAnchor_LayoutUpdated;
+        AccountsList.RemoveHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(MoraCompositionLayout_ScrollChanged));
         if (_moraCompositionOwner != null)
         {
             _moraCompositionOwner.PreviewMouseMove -= MoraCompositionOwner_PreviewMouseMove;
             _moraCompositionOwner.PreviewMouseDown -= MoraCompositionOwner_PreviewMouseDown;
+            _moraCompositionOwner.PreviewGotKeyboardFocus -= MoraCompositionOwner_PreviewGotKeyboardFocus;
             _moraCompositionOwner.MouseLeave -= MoraCompositionOwner_MouseLeave;
             _moraCompositionOwner.Deactivated -= MoraCompositionOwner_Deactivated;
             _moraCompositionOwner = null;
         }
         _moraCompositionAnchor = null;
+        _moraCompositionAnchorBounds = Rect.Empty;
+        _moraCompositionPanelBounds = Rect.Empty;
+        _moraCompositionViewport = default;
         _moraCompositionKeyboard = false;
         _moraCompositionLayout?.Abort();
         _moraCompositionLayout = null;
@@ -298,6 +341,11 @@ public partial class OverviewPage
         MoraCompositionParts.ItemsSource = null;
         MoraCompositionEntries.ItemsSource = null;
         MoraCompositionScroll.ScrollToTop();
-        if (restoreFocus && anchor.IsVisible) anchor.Focus();
+        if (restoreFocus && keyboard && anchor is { IsVisible: true })
+        {
+            _restoringMoraCompositionFocus = true;
+            try { anchor.Focus(); }
+            finally { _restoringMoraCompositionFocus = false; }
+        }
     }
 }

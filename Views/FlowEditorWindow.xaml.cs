@@ -23,7 +23,7 @@ namespace SoulLink.Views
         private readonly System.Windows.Threading.DispatcherTimer _previewTimer = new() { Interval = TimeSpan.FromSeconds(1) };
         private bool _previewBusy;
         private bool _suppressTodayToggle;
-        private (CheckBox Toggle, TextBlock Status)? _endTodayControls;
+        private (FlowNode Node, CheckBox Toggle, TextBlock Status)? _endTodayControls;
         private int _previewVersion;
 
         public FlowEditorWindow(AutomationFlow flow, Account account, AppConfig cfg,
@@ -313,7 +313,7 @@ namespace SoulLink.Views
             }
 
             Add("① 从哪里开始",
-                "启动台选择账号 →「新建自动化」。左侧添加条件、动作或「每天完成」；拖到画布，单击具体条目也可添加。");
+                "左侧单击或拖放模块。互不连线的流程可以放在同一画布上。用 Alt + 滚轮缩放，按住空白处拖动，点击「自动排列」整理节点。");
             Add("② 正确连线",
                 "从下方出口拖到目标。点击起点再点目标仅用于「画笔模式」；Esc 或再次点击开关退出。");
             Add("③ 状态灯不是执行结果",
@@ -323,13 +323,13 @@ namespace SoulLink.Views
             Add("⑤ 支路与动作",
                 "普通扇出选择全部支路，但动作依次执行，并非同时。「选择分支」只走第一条满足的支路。");
             Add("⑥ 信号保留到本轮结束",
-                "日志命中、定时、手动等瞬时信号在本轮等待中保留，不跨轮永久保存；进程/会话等实时状态逐轮读取。");
+                "条件导通后保留到所在流程走完。串联的第一个动作完成后，后续模块仍可继续。");
             Add("⑦ 启动不等于任务完成",
                 "启动 BGI / 一条龙 / 配置组成功，仅表示请求被接受。继续接「配置组状态」或日志条件，确认真实完成。");
             Add("⑧ 等待与失败",
-                "等待期间输入断开，会清除并重新计时。动作失败后先排查；输入断开后再次成立才允许重试。");
+                "已触发的等待按设定时间计时。动作失败后可查看执行结果，再核对条件和目标。");
             Add("⑨ 每天完成与日界",
-                "所选动作全部成功才写入当天标记；停止本轮执行，但仍做只读预览。日界 00:00 / 04:00 到点开启新一轮。");
+                "实际走到「当天完成」后，所在流程停止当天触发。同一画布上的其他独立流程仍运行。到了所选日界，该流程可再次触发。");
             Add("⑩ 没有每天完成",
                 "一轮完成后清除本轮状态，条件重新满足即可再次执行，不设置日界。");
             Add("⑪ 今天运行这个流程",
@@ -366,8 +366,8 @@ namespace SoulLink.Views
                 {
                     _dragGhost = new Border
                     {
-                        Width = 178,
-                        Height = 62,
+                        Width = FlowCanvas.NodeW,
+                        Height = FlowCanvas.NodeH,
                         CornerRadius = new CornerRadius(12),
                         BorderThickness = new Thickness(2),
                         BorderBrush = UiBrush.Get("DesktopAccent", 0xCC),
@@ -398,8 +398,8 @@ namespace SoulLink.Views
             try
             {
                 var p = e.GetPosition(Canvas);
-                System.Windows.Controls.Canvas.SetLeft(_dragGhost, Math.Max(0, p.X - 89));
-                System.Windows.Controls.Canvas.SetTop(_dragGhost, Math.Max(0, p.Y - 31));
+                System.Windows.Controls.Canvas.SetLeft(_dragGhost, Math.Max(0, p.X - FlowCanvas.NodeW / 2));
+                System.Windows.Controls.Canvas.SetTop(_dragGhost, Math.Max(0, p.Y - FlowCanvas.NodeH / 2));
             }
             catch { }
         }
@@ -423,7 +423,7 @@ namespace SoulLink.Views
                 if (def == null) return;
 
                 var p = e.GetPosition(Canvas);
-                AddNode(def, new Point(p.X - 89, p.Y - 31));
+                AddNode(def, new Point(p.X - FlowCanvas.NodeW / 2, p.Y - FlowCanvas.NodeH / 2));
             }
             catch { }
         }
@@ -474,9 +474,13 @@ namespace SoulLink.Views
 
                 _flow.Nodes.Add(node);
                 Canvas.Load(_flow);
-                // 新节点放到视口中间附近，避免落在滚动区外面看不见。
-                Canvas.UpdateLayout();
-                Canvas.BringIntoView(new Rect(node.X, node.Y, 228, 70));
+                // Single-click insertion may need to reveal the node. A mouse drop
+                // is already positioned in the current viewport.
+                if (at == null)
+                {
+                    Canvas.UpdateLayout();
+                    Canvas.BringIntoView(new Rect(node.X, node.Y, FlowCanvas.NodeW, FlowCanvas.NodeH));
+                }
                 Canvas.Select(node);
                 UpdateEmptyHint();
                 RefreshCondModeRow();
@@ -608,7 +612,8 @@ namespace SoulLink.Views
             if (def != null)
             {
                 foreach (var p in def.Params.Where(p => p.Key != FlowNodeCatalog.BgiQueueResumeKey
-                    && ShouldShowScheduleParameter(node, p.Key)))
+                        && ShouldShowScheduleParameter(node, p.Key))
+                    .OrderBy(p => p.Key == "user" ? 0 : p.Kind == FlowParamKind.BgiQueueMode ? 1 : 2))
                     AddParamEditor(node, p);
             }
 
@@ -701,68 +706,30 @@ namespace SoulLink.Views
 
                 case FlowParamKind.BgiQueueMode:
                 {
-                    string savedMode = node.Get(p.Key, p.Default);
                     var toggle = new CheckBox
                     {
                         Content = label,
-                        IsChecked = savedMode != FlowNodeCatalog.BgiQueueOff,
+                        IsChecked = FlowNodeCatalog.IsBgiAssistantEnabled(node.Get(p.Key, p.Default)),
                         Style = (Style)FindResource("GlassCheckBox"),
                         Margin = new Thickness(0, 3, 0, 0)
                     };
-                    var picker = new ComboBox { MinHeight = 32, Margin = new Thickness(0, 6, 0, 0) };
-                    picker.Items.Add(new ComboBoxItem { Content = "排队", Tag = FlowNodeCatalog.BgiQueueNormal });
-                    picker.Items.Add(new ComboBoxItem { Content = "插队", Tag = FlowNodeCatalog.BgiQueuePreempt });
-                    picker.SelectedIndex = savedMode switch
-                    {
-                        FlowNodeCatalog.BgiQueueOff or FlowNodeCatalog.BgiQueueNormal => 0,
-                        FlowNodeCatalog.BgiQueuePreempt => 1,
-                        _ => -1
-                    };
-                    picker.Visibility = toggle.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-                    System.Windows.Automation.AutomationProperties.SetName(picker, "茶包版队列模式");
-                    var resumeField = FlowNodeCatalog.BgiQueueResumeOption;
-                    var resume = new CheckBox
-                    {
-                        Content = new TextBlock
-                        {
-                            Text = resumeField.Label, FontSize = 11.5, TextWrapping = TextWrapping.Wrap,
-                            Foreground = UiBrush.Get("TextPrimary")
-                        },
-                        IsChecked = node.GetBool(resumeField.Key, resumeField.Default == "true"),
-                        Style = (Style)FindResource("GlassCheckBox"),
-                        ToolTip = resumeField.Hint,
-                        Margin = new Thickness(0, 7, 0, 0),
-                        Visibility = savedMode == FlowNodeCatalog.BgiQueuePreempt ? Visibility.Visible : Visibility.Collapsed
-                    };
-                    System.Windows.Automation.AutomationProperties.SetName(resume, resumeField.Label);
-                    resume.Checked += (_, __) => { node.Set(resumeField.Key, "true"); MarkDirty(); };
-                    resume.Unchecked += (_, __) => { node.Set(resumeField.Key, "false"); MarkDirty(); };
                     void SaveMode()
                     {
-                        bool enabled = toggle.IsChecked == true;
-                        string? mode = (picker.SelectedItem as ComboBoxItem)?.Tag as string;
-                        picker.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
-                        resume.Visibility = enabled && mode == FlowNodeCatalog.BgiQueuePreempt
-                            ? Visibility.Visible : Visibility.Collapsed;
-                        if (!enabled) node.Set(p.Key, FlowNodeCatalog.BgiQueueOff);
-                        else if (mode != null) node.Set(p.Key, mode);
+                        node.Set(p.Key, toggle.IsChecked == true ? FlowNodeCatalog.BgiQueuePreempt : FlowNodeCatalog.BgiQueueOff);
+                        node.Params.Remove(FlowNodeCatalog.BgiQueueResumeKey);
                         MarkDirty();
                         Canvas.Redraw();
                     }
-                    toggle.Checked += (_, __) =>
-                    {
-                        if (picker.SelectedIndex < 0) picker.SelectedIndex = 0;
-                        else SaveMode();
-                    };
+                    toggle.Checked += (_, __) => SaveMode();
                     toggle.Unchecked += (_, __) => SaveMode();
-                    picker.SelectionChanged += (_, __) => SaveMode();
-                    RegisterField(p.Key, picker);
+                    RegisterField(p.Key, toggle);
                     block.Children.Add(toggle);
-                    block.Children.Add(picker);
-                    block.Children.Add(resume);
+                    block.Children.Add(new TextBlock
+                    {
+                        Text = p.Hint, FontSize = 10.5, Foreground = UiBrush.Get("TextMuted"),
+                        TextWrapping = TextWrapping.Wrap, Margin = new Thickness(2, 4, 0, 0)
+                    });
                     _propUi.Add(toggle);
-                    _propUi.Add(picker);
-                    _propUi.Add(resume);
                     break;
                 }
 
@@ -1663,13 +1630,23 @@ namespace SoulLink.Views
 
         private static T? FindAncestor<T>(DependencyObject? d) where T : DependencyObject
         {
-            while (d != null) { if (d is T found) return found; d = VisualTreeHelper.GetParent(d); }
+            while (d != null)
+            {
+                if (d is T found) return found;
+                d = d is ContentElement content
+                    ? ContentOperations.GetParent(content) ?? (content as FrameworkContentElement)?.Parent
+                    : VisualTreeHelper.GetParent(d);
+            }
             return null;
         }
 
         private void TitleRow_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
         {
-            try { if (e.OriginalSource is DependencyObject d && (FindAncestor<TextBox>(d) != null || FindAncestor<ComboBox>(d) != null || FindAncestor<System.Windows.Controls.Primitives.ButtonBase>(d) != null)) return; DragMove(); } catch { }
+            if (e.OriginalSource is DependencyObject d
+                && (FindAncestor<TextBox>(d) != null || FindAncestor<ComboBox>(d) != null
+                    || FindAncestor<System.Windows.Controls.Primitives.ButtonBase>(d) != null)) return;
+            if (e.ClickCount == 2) ToggleMaximize();
+            else if (WindowState != WindowState.Maximized) DragMove();
         }
 
         /// <summary>这些执行器要启动 BGI，需要知道 BGI 在哪。</summary>
@@ -1830,7 +1807,7 @@ namespace SoulLink.Views
             var today = _flow.TodayRunState();
             DailyStateText.Text = today.Text;
             DailyStateText.ToolTip = _flow.HasEnd
-                ? "日界在「当天完成」节点上设置；到达日界自动清除标记并开始新一轮。"
+                ? "每个「当天完成」只暂停与它相连的流程，到达该节点设置的日界后恢复。"
                 : "没有「当天完成」节点：每轮结束会重新获取条件，可再次执行。";
             DailyStateText.Foreground = today.WillRun
                 ? UiBrush.Get("MintBrush")
@@ -1840,10 +1817,11 @@ namespace SoulLink.Views
                 _suppressTodayToggle = true;
                 try
                 {
-                    end.Toggle.IsChecked = today.WillRun;
+                    var state = EndRunState(end.Node);
+                    end.Toggle.IsChecked = state.WillRun;
                     end.Toggle.IsEnabled = _flow.Enabled && !_flow.Paused;
-                    end.Status.Text = today.Text;
-                    end.Status.Foreground = DailyStateText.Foreground;
+                    end.Status.Text = state.Text;
+                    end.Status.Foreground = UiBrush.Get(state.WillRun ? "MintBrush" : "AmberBrush");
                 }
                 finally { _suppressTodayToggle = false; }
             }
@@ -1883,6 +1861,14 @@ namespace SoulLink.Views
             => box.Items.Cast<ComboBoxItem>().Any(i => i.Tag as string == "0")
                && box.Items.Cast<ComboBoxItem>().Any(i => i.Tag as string == "4");
 
+        private (bool WillRun, string Text) EndRunState(FlowNode end)
+        {
+            if (!_flow.Enabled || _flow.Paused) return _flow.TodayRunState();
+            return PlcLogic.IsEndComplete(_flow, end, DateTime.Now)
+                ? (false, $"该流程今日已停止，日界 {end.DayBoundaryHour:00}:00 后恢复")
+                : (true, "该流程今天可以运行");
+        }
+
         /// <summary>END 节点属性：日界选择 + 今日是否已执行 + 手动清除标记。</summary>
         private void AddEndEditors(FlowNode node)
         {
@@ -1913,7 +1899,7 @@ namespace SoulLink.Views
                 Text = "今日状态", FontSize = 10.5, Foreground = UiBrush.Get("TextMuted"),
                 Margin = new Thickness(0, 12, 0, 0)
             });
-            var todayState = _flow.TodayRunState();
+            var todayState = EndRunState(node);
             var stateText = new TextBlock
             {
                 Text = todayState.Text,
@@ -1927,7 +1913,7 @@ namespace SoulLink.Views
             var todayToggle = new CheckBox
             {
                 Content = "今天运行这个流程",
-                IsChecked = _flow.TodayRunState().WillRun,
+                IsChecked = todayState.WillRun,
                 Style = (Style)FindResource("GlassCheckBox"),
                 Margin = new Thickness(0, 8, 0, 0), FontSize = 11.5,
                 IsEnabled = _flow.Enabled && !_flow.Paused
@@ -1953,7 +1939,7 @@ namespace SoulLink.Views
                 ApplyTodayWanted(false);
             };
             _suppressTodayToggle = false;
-            _endTodayControls = (todayToggle, stateText);
+            _endTodayControls = (node, todayToggle, stateText);
             PropPanel.Children.Add(todayToggle);
         }
 

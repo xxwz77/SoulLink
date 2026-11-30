@@ -27,7 +27,7 @@ namespace SoulLink.Services
         /// <summary>
         /// 导入时的**原始 cookie 原文**（`k=v; k=v`，规范化后）。
         ///
-        /// ★ 为什么需要它：BetterGI / ABGI 里的 cookie 是**旧键名**
+        /// ★ 为什么需要它：BetterGI 里的 cookie 可能使用旧键名
         ///   （ltoken / ltuid / cookie_token / account_id / mid），而 MiyousheCatalog 的
         ///   国服档案期望 v2 键名（ltoken_v2 / ltuid_v2 / cookie_token_v2 / account_id_v2）。
         ///   把 v1 的值挂到 v2 名下会被服务端判为无效。

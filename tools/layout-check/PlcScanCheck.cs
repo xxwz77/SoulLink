@@ -57,6 +57,104 @@ public static class PlcScanCheck
         var select=new AutomationFlow();var sc=C("c");sc.BranchMode=FlowBranchMode.Choice;var yes=C("yes");yes.Logic=FlowLogicOp.AND;var no=C("no");no.Logic=FlowLogicOp.AND;no.Negated=true;var sa=A("a");var sb=A("b");select.Nodes.AddRange(new[]{sc,yes,no,sa,sb});Link(select,sc,yes);Link(select,sc,no);Link(select,yes,sa);Link(select,no,sb);select.EnsurePlcModel();var selectedRan=new List<string>();
         var selectResult=await Scan(select,_=>true,n=>selectedRan.Add(n.Id),t);Check(selectedRan.SequenceEqual(new[]{"a"})&&!select.IsDailyComplete,"选择分支只执行满足的一路");Console.WriteLine("  select: "+string.Join("/",selectedRan)+" latch="+select.IsDailyComplete+" | "+string.Join(" | ",selectResult.Steps));
 
+        var branchFlow = new AutomationFlow();
+        var branchRoot = C("root");
+        branchRoot.BranchMode = FlowBranchMode.Choice;
+        branchFlow.Nodes.Add(branchRoot);
+        var branchEnd = End();
+        branchFlow.Nodes.Add(branchEnd);
+        for (int i = 0; i < 4; i++)
+        {
+            var condition = C("route" + i);
+            var executor = A("out" + i);
+            branchFlow.Nodes.AddRange(new[] { condition, executor });
+            Link(branchFlow, branchRoot, condition);
+            Link(branchFlow, condition, executor);
+            if (i == 3) Link(branchFlow, executor, branchEnd);
+        }
+        var branchRuns = new List<string>();
+        async Task RunBranch(int index, int seconds) =>
+            await Scan(branchFlow, n => n.Id == "root" || n.Id == "route" + index,
+                n => branchRuns.Add(n.Id), t.AddSeconds(seconds));
+        await RunBranch(2, 0);
+        await RunBranch(0, 1);
+        Check(branchRuns.SequenceEqual(new[] { "out2", "out0" }) && branchFlow.DailyLatchKey.Length == 0
+            && branchFlow.SatisfiedContacts.Count == 0, "四条支路中，走任意普通结尾都清锁存并可再次触发");
+        await RunBranch(3, 2);
+        await RunBranch(1, 3);
+        Check(branchRuns.SequenceEqual(new[] { "out2", "out0", "out3" }) && PlcLogic.IsDailyComplete(branchFlow, t),
+            "只有实际走到 END 的支路才锁住当天");
+
+        var serial = new AutomationFlow();
+        var serialRoot = C("root");
+        var one = A("one");
+        var wait = A("wait", FlowNodeType.ActDelay);
+        wait.Set("seconds", "5");
+        var later = C("ready");
+        var three = A("three");
+        var four = A("four");
+        var otherRoot = C("other");
+        var other = A("otherOut");
+        serial.Nodes.AddRange(new[] { serialRoot, one, wait, later, three, four, otherRoot, other });
+        Link(serial, serialRoot, one);
+        Link(serial, one, wait);
+        Link(serial, wait, later);
+        Link(serial, later, three);
+        Link(serial, three, four);
+        Link(serial, otherRoot, other);
+        var serialRuns = new List<string>();
+        await Scan(serial, n => n.Id == "root", n => serialRuns.Add(n.Id), t);
+        await Scan(serial, n => n.Id == "other", n => serialRuns.Add(n.Id), t.AddSeconds(5));
+        Check(serialRuns.SequenceEqual(new[] { "one", "otherOut" }) && serial.SatisfiedContacts.SetEquals(new[] { "root" }),
+            "独立执行器收尾不会清除串联流程的锁存");
+        await Scan(serial, n => n.Id == "ready", n => serialRuns.Add(n.Id), t.AddSeconds(10));
+        await Scan(serial, _ => false, n => serialRuns.Add(n.Id), t.AddSeconds(11));
+        Check(serialRuns.SequenceEqual(new[] { "one", "otherOut", "three", "four" }) && serial.SatisfiedContacts.Count == 0,
+            "四个串联执行器走到最后一个才清锁存，已完成执行器各执行一次");
+
+        var fan = new AutomationFlow();
+        var fanRoot = C("root");
+        var instantExecutor = A("instant");
+        var laterExecutor = A("wait", FlowNodeType.ActDelay);
+        laterExecutor.Set("seconds", "30");
+        fan.Nodes.AddRange(new[] { fanRoot, instantExecutor, laterExecutor });
+        Link(fan, fanRoot, instantExecutor);
+        Link(fan, fanRoot, laterExecutor);
+        await Scan(fan, _ => true, null, t);
+        Check(fan.RunCount == 1 && fan.SatisfiedContacts.Count == 0 && fan.DelayUntil.Count == 0,
+            "多路均无 END 时，任一结尾完成便结束本轮");
+
+        var canvas = new AutomationFlow();
+        var scheduleA = C("A");
+        var immediate = A("immediate");
+        var endA = End("endA");
+        endA.DayBoundaryHour = 0;
+        var scheduleB = C("B");
+        var waitB = A("waitB", FlowNodeType.ActDelay);
+        waitB.Set("seconds", "5");
+        var afterWait = A("afterWait");
+        var endB = End("endB");
+        var scheduleC = C("C");
+        var repeat = A("repeat");
+        canvas.Nodes.AddRange(new[] { scheduleA, immediate, endA, scheduleB, waitB, afterWait, endB, scheduleC, repeat });
+        Link(canvas, scheduleA, immediate); Link(canvas, immediate, endA);
+        Link(canvas, scheduleB, waitB); Link(canvas, waitB, afterWait); Link(canvas, afterWait, endB);
+        Link(canvas, scheduleC, repeat);
+        var canvasRuns = new List<string>();
+        var night = new DateTime(2026, 11, 18, 23, 59, 45);
+        await Scan(canvas, _ => true, n => canvasRuns.Add(n.Id), night);
+        Check(PlcLogic.IsEndComplete(canvas, endA, night) && canvas.DelayUntil.ContainsKey(waitB.Id)
+            && !PlcLogic.IsDailyComplete(canvas, night), "第一个 END 只锁自己的流程，其他流程的等待继续");
+        canvas = JsonSerializer.Deserialize<AutomationFlow>(JsonSerializer.Serialize(canvas))!;
+        await Scan(canvas, n => n.Id != "B", n => canvasRuns.Add(n.Id), night.AddSeconds(5));
+        await Scan(canvas, _ => true, n => canvasRuns.Add(n.Id), night.AddSeconds(6));
+        Check(canvasRuns.Count(id => id == "immediate") == 1 && canvasRuns.Count(id => id == "afterWait") == 1
+            && canvasRuns.Count(id => id == "repeat") == 3 && canvas.EndLatchDays.Count == 2,
+            "两个独立 END 分别持久化，无 END 流程当天继续循环");
+        await Scan(canvas, _ => true, n => canvasRuns.Add(n.Id), night.AddSeconds(15));
+        Check(canvasRuns.Count(id => id == "immediate") == 2 && canvasRuns.Count(id => id == "afterWait") == 1
+            && canvasRuns.Count(id => id == "repeat") == 4, "午夜日界只重新开放自己的流程，04:00 流程仍保持暂停");
+
         // 有 END：日界来自 END 节点（00:00 / 04:00），到日界自动重置并重新开始。
         var daily=Graph(true);daily.EndNode!.DayBoundaryHour=4;int dailyCount=0;
         await Scan(daily,_=>true,_=>dailyCount++,new DateTime(2026,11,18,3,59,59));
@@ -69,7 +167,7 @@ public static class PlcScanCheck
         // 双向开关：先设为今日不运行，再恢复今日运行。
         daily.ToggleTodayRequested=false;
         await Scan(daily,_=>true,_=>dailyCount++,new DateTime(2026,11,18,12,2,0));
-        Check(dailyCount==3&&daily.IsDailyComplete,"可手动设为今日不运行，且不再执行");
+        Check(dailyCount==3&&PlcLogic.IsDailyComplete(daily,t.AddHours(8)),"可手动设为今日不运行，且不再执行");
         await Scan(daily,_=>true,_=>dailyCount++,new DateTime(2026,11,18,12,3,0));Check(dailyCount==3,"设为今日不运行后持续不再扫描");
         daily.ToggleTodayRequested=true;
         var restored=await Scan(daily,_=>true,_=>dailyCount++,new DateTime(2026,11,18,12,4,0));
@@ -87,7 +185,7 @@ public static class PlcScanCheck
         await PlcScanEngine.ScanAsync(unknown,_=>Task.FromResult(new PlcSignal(false,false)),n=>{unknownOuts++;return Ok(n);},now:t);Check(unknownOuts==0&&!unknown.RuntimeStates["c"].Available,"未知输入不能因 NOT 导通");
 
         var directEnd=new AutomationFlow();var dc=C("c");var de=End();directEnd.Nodes.AddRange(new[]{dc,de});Link(directEnd,dc,de);directEnd.EnsurePlcModel();
-        await Scan(directEnd,_=>true,null,t);Check(directEnd.IsDailyComplete,"条件直达 END 无普通动作也完成并锁存");
+        await Scan(directEnd,_=>true,null,t);Check(PlcLogic.IsDailyComplete(directEnd,t),"条件直达 END 无普通动作也完成并锁存");
         var isoA=Graph();var isoB=Graph();int isoCount=0;
         await PlcScanEngine.ScanAsync(isoA,_=>Task.FromResult<PlcSignal>(false),n=>{isoCount++;return Ok(n);},now:t);
         await PlcScanEngine.ScanAsync(isoB,_=>Task.FromResult<PlcSignal>(true),n=>{isoCount++;return Ok(n);},now:t);

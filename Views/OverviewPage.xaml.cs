@@ -23,7 +23,7 @@ public partial class OverviewPage : UserControl
         public string AccessibleName => $"{Caption}，会话{Session}，BetterGI {Bgi}，当前配置组 {Group}，"
             + $"今日 A/B 线 {Ending}，狗粮经验汇总 {DogfoodExp}，狗粮摩拉汇总 {DogfoodMora}，今日原石 {Primogems}，今日摩拉总收益 {MoraIncome}";
         public string DogfoodTotals => DogfoodExp == "—" && DogfoodMora == "—" ? "—" : $"{DogfoodExp} / {DogfoodMora}";
-        public string MoraAccessibleName => $"{Caption}，今日摩拉总收益 {MoraIncome}，打开收益构成与明细";
+        public string MoraAccessibleName => $"{Caption}，今日摩拉总收益 {MoraIncome}，聚焦查看收益构成与明细";
     }
 
     private sealed class AccountRow(string id) : INotifyPropertyChanged
@@ -160,20 +160,14 @@ public partial class OverviewPage : UserControl
             var account = accounts[index];
             var state = AccountStateCenter.Get(account.Id);
             if (IsVisible) BgiRuntimeStatus.RefreshVisible(state);
-            var ending = state?.DogfoodRecords.FirstOrDefault(record => record.BusinessDay == gameDay)?.Route;
-            var dogfood = state?.CollectedBusinessDogfood;
+            var dogfood = AccountOverviewData.ReadDogfood(state, gameDay);
             var diary = _moraTotalsDay == gameDay ? _moraCompositions.GetValueOrDefault(MoraAccount(account)) : null;
             var mora = diary?.Total;
             rows[index].Update(SummarizeAccount(account, state) with
             {
-                Ending = ending switch
-                {
-                    DogfoodEndingRoute.EndingA => "A · 联机",
-                    DogfoodEndingRoute.EndingB => "B · 自跑",
-                    _ => "—"
-                },
-                DogfoodExp = dogfood?.Day == gameDay && dogfood.Exp > 0 ? dogfood.Exp.ToString("N0") : "—",
-                DogfoodMora = dogfood?.Day == gameDay && dogfood.Mora > 0 ? dogfood.Mora.ToString("N0") : "—",
+                Ending = dogfood.RouteLabel,
+                DogfoodExp = dogfood.Exp?.ToString("N0") ?? "—",
+                DogfoodMora = dogfood.Mora?.ToString("N0") ?? "—",
                 MoraIncome = mora == null ? "暂无数据" : mora.Amount.ToString("N0") + (mora.IsPartial ? "（部分）" : ""),
                 Primogems = diary?.Primogems?.ToString("N0") ?? "暂无数据"
             });
@@ -284,7 +278,7 @@ public partial class OverviewPage : UserControl
 
     private void AccountsList_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
-        if (Keyboard.FocusedElement is Button) return;
+        if (Keyboard.FocusedElement is Button or Label { Name: "MoraCompositionAnchor" }) return;
         if (e.Key != Key.Enter || e.OriginalSource is not DependencyObject source) return;
         if (ItemsControl.ContainerFromElement(AccountsList, source) is not ListBoxItem item) return;
         item.IsSelected = true;
