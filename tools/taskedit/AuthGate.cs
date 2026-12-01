@@ -44,10 +44,12 @@ namespace SoulLink.TaskEdit
         private readonly Dictionary<string, Bucket> _buckets = new(StringComparer.OrdinalIgnoreCase);
         private readonly string _password;
         private readonly string _token;
+        private readonly bool _managed;
 
-        internal AuthGate(string password, string existingToken, out bool generated)
+        internal AuthGate(string password, string existingToken, out bool generated, bool managed = false)
         {
-            _password = (password ?? "").Trim();
+            _password = managed ? password ?? "" : (password ?? "").Trim();
+            _managed = managed;
             string token = (existingToken ?? "").Trim();
             generated = false;
             // ★ 统一凭据：webAuthToken 始终保留（主程序 soullink_sid 就是它）。
@@ -64,8 +66,10 @@ namespace SoulLink.TaskEdit
         /// <summary>需要展示给用户的一次性令牌（仅当本次自动生成时非空）。</summary>
         internal string GeneratedToken => _token.Length > 0 && _password.Length == 0 ? _token : "";
 
+        internal string Token => _token;
+
         /// <summary>本服务登录会话 Cookie 的值（/taskedit/login 成功后下发）。</summary>
-        internal string SessionValue => _password.Length > 0 ? Hash(_password) : _token;
+        internal string SessionValue => _managed || _password.Length == 0 ? _token : Hash(_password);
 
         /// <summary>是否处于「强制鉴权」状态（非回环必须过这一关）。</summary>
         internal bool RequireToken => _token.Length > 0 || _password.Length > 0;

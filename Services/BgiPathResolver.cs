@@ -403,6 +403,8 @@ namespace SoulLink.Services
                 var norm = Normalize(fullPath);
                 if (string.IsNullOrWhiteSpace(norm)) return;
 
+                if (!settings.GetBgiUpdateAction(userName, norm).StartsTask)
+                    settings.SetBgiUpdateAction(userName, new BgiAfterUpdateAction());
                 settings.BgiPaths[userName] = norm;
                 if (!settings.BgiPinnedUsers.Contains(userName, StringComparer.OrdinalIgnoreCase))
                     settings.BgiPinnedUsers.Add(userName);

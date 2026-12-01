@@ -13,6 +13,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
+using SoulLink.Models;
 using SoulLink.Services;
 
 namespace SoulLink.Views
@@ -63,11 +64,28 @@ namespace SoulLink.Views
             };
             Loaded += (_, __) =>
             {
+                BgiDataCenter.AccountDataChanged += OnSharedDataChanged;
+                MobileUpdateService.SettingsSaved += OnMobileUpdateSettingsSaved;
                 Reload();
                 if (!UsesOnline) _ = RefreshLocalPackagesAsync();
             };
-            BgiDataCenter.AccountDataChanged += OnSharedDataChanged;
-            Unloaded += (_, __) => BgiDataCenter.AccountDataChanged -= OnSharedDataChanged;
+            Unloaded += (_, __) =>
+            {
+                BgiDataCenter.AccountDataChanged -= OnSharedDataChanged;
+                MobileUpdateService.SettingsSaved -= OnMobileUpdateSettingsSaved;
+            };
+        }
+
+        private void OnMobileUpdateSettingsSaved(string kind)
+        {
+            if (kind != "bgi") return;
+            Dispatcher.InvokeAsync(() =>
+            {
+                if (!IsLoaded || _running) return;
+                BackupUserCheck.IsChecked = App.Config.Settings.BgiBackupUserBeforeUpdate;
+                LoadPackageCleanupOption();
+                Reload();
+            });
         }
 
         private void OnSharedDataChanged(string userName)
@@ -204,6 +222,7 @@ namespace SoulLink.Views
                     ? UiBrush.Get("TextMuted")
                     : UiBrush.Get("AmberBrush"),
                 TextTrimming = TextTrimming.CharacterEllipsis,
+                ToolTip = vm.BgiPath.Length > 0 ? vm.BgiPath : null,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(10, 0, 10, 0)
             };
@@ -213,6 +232,7 @@ namespace SoulLink.Views
 
             // 按钮组
             var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            btns.Children.Add(BuildAfterUpdateButton(vm, hasValidPath));
 
             var btnEdit = new Button
             {
@@ -456,7 +476,7 @@ namespace SoulLink.Views
             LoadPackageCleanupOption();
             CoordinatorPanel.Visibility = SelectedSource == BgiOnlineSources.Source.Coordinator
                 ? Visibility.Visible : Visibility.Collapsed;
-            SubText.Text = UsesOnline ? "查询所选来源的云端版本，更新前请退出目标 BGI"
+            SubText.Text = UsesOnline ? "查询所选来源的云端版本，下载并校验安装包"
                                      : "把本地更新包解压覆盖到各账号的 BGI 目录";
             InvalidateOnlineVersion("");
             if (UsesOnline)
@@ -584,19 +604,20 @@ namespace SoulLink.Views
             App.Config.Settings.BgiPackageDirectory = dlg.FolderName;
             ConfigStore.Save(App.Config);
             UpdatePackageDirectoryLabel();
-            if (!UsesOnline) _ = RefreshLocalPackagesAsync();
+            if (!UsesOnline) _ = RefreshLocalPackagesAsync(preferNewestInDirectory: true);
         }
 
         private void UpdateButtonEnabled() => BtnUpdate.IsEnabled = !_running && (UsesOnline
             ? OnlinePackageBox.SelectedItem is BgiOnlineSources.Package
             : _localScanCts == null && LocalPackageBox.SelectedItem is LocalPackage);
 
-        private async void RefreshLocalPackages_Click(object sender, RoutedEventArgs e) => await RefreshLocalPackagesAsync();
+        private async void RefreshLocalPackages_Click(object sender, RoutedEventArgs e)
+            => await RefreshLocalPackagesAsync(preferNewestInDirectory: true);
 
-        private async Task RefreshLocalPackagesAsync(string? preferred = null)
+        private async Task RefreshLocalPackagesAsync(string? preferred = null, bool preferNewestInDirectory = false)
         {
             if (UsesOnline) return;
-            preferred ??= (LocalPackageBox.SelectedItem as LocalPackage)?.Path;
+            string? previous = (LocalPackageBox.SelectedItem as LocalPackage)?.Path;
             _localScanCts?.Cancel();
             using var scan = new CancellationTokenSource();
             _localScanCts = scan;
@@ -610,8 +631,13 @@ namespace SoulLink.Views
                 if (_localScanCts != scan || UsesOnline) return;
                 var packages = paths.Select(path => new LocalPackage(path)).ToArray();
                 LocalPackageBox.ItemsSource = packages;
-                LocalPackageBox.SelectedItem = packages.FirstOrDefault(p =>
-                    string.Equals(p.Path, preferred, StringComparison.OrdinalIgnoreCase)) ?? packages.FirstOrDefault();
+                var retained = packages.FirstOrDefault(p =>
+                    string.Equals(p.Path, preferred ?? previous, StringComparison.OrdinalIgnoreCase));
+                var newest = Directory.Exists(directory)
+                    ? packages.FirstOrDefault(p => BgiLocalPackages.IsDirectoryPackage(directory, p.Path)) : null;
+                LocalPackageBox.SelectedItem = preferNewestInDirectory && preferred == null
+                    ? newest ?? retained ?? packages.FirstOrDefault()
+                    : retained ?? newest ?? packages.FirstOrDefault();
                 LocalPackageStatus.Text = packages.Length == 0 ? "这里还没有 BGI 安装包，可以选择磁盘上的压缩包。" : "";
             }
             catch (OperationCanceledException) { }
@@ -707,8 +733,10 @@ namespace SoulLink.Views
             var list = targets.Select(t => new BgiUpdater.Target
             {
                 UserName = t.UserName,
-                BgiExePath = t.BgiPath
+                BgiExePath = t.BgiPath,
+                AfterUpdate = App.Config.Settings.GetBgiUpdateAction(t.UserName, t.BgiPath)
             }).ToList();
+            bool startsTask = list.Any(t => t.AfterUpdate.StartsTask);
 
             var progress = new Progress<BgiUpdater.Progress>(p =>
             {
@@ -726,14 +754,17 @@ namespace SoulLink.Views
                 if (usesOnline && release != null)
                 {
                     string accounts = string.Join("、", targets.Select(target => target.UserName));
+                    var notices = new List<string>();
+                    if (startsTask) notices.Add("安装包验证通过后，会关闭选择自动启动任务的 BGI，并在更新成功后执行其设置。");
+                    if (list.Any(t => !t.AfterUpdate.StartsTask)) notices.Add("选择「不启动」的账号请先退出 BGI。");
+                    string stopNotice = string.Join("\n", notices);
                     if (!ThemedMessage.Confirm(Window.GetWindow(this), "确认应用云端版本",
-                            $"下载并应用 {release.Version} 到 {accounts} 的 BetterGI 目录？请先退出目标 BGI。"))
+                            $"下载并应用 {release.Version} 到 {accounts} 的 BetterGI 目录？\n\n{stopNotice}"))
                     {
                         SetStatus("已取消");
                         return;
                     }
 
-                    await Task.Run(() => BgiUpdater.EnsureUpdateTargetsClosed(list), cancellation.Token);
                     downloadDirectory = Directory.CreateTempSubdirectory("SoulLinkBgi-");
                     AppendLog("下载：" + release.Name);
                     SetProgress(0, "正在下载并校验便携包…");
@@ -757,9 +788,11 @@ namespace SoulLink.Views
 
                 int ok = results.Count(r => r.Ok);
                 int fail = results.Count - ok;
+                int restarted = results.Count(r => r.TaskRestartRequested);
+                string taskSummary = startsTask ? "，已请求启动 " + restarted + " 个任务" : "";
                 SetProgress(100, cancellation.IsCancellationRequested ? "已停止" : "完成");
-                SetStatus("成功 " + ok + " 个，失败 " + fail + " 个");
-                AppendLog("═══ 结束：成功 " + ok + "，失败 " + fail + " ═══");
+                SetStatus("成功 " + ok + " 个，失败 " + fail + " 个" + taskSummary);
+                AppendLog("═══ 结束：成功 " + ok + "，失败 " + fail + taskSummary + " ═══");
 
                 if (packageToDelete != null && ok == list.Count && fail == 0 &&
                     !cancellation.IsCancellationRequested)
@@ -775,12 +808,13 @@ namespace SoulLink.Views
                     }
                 }
 
+                if (cancellation.IsCancellationRequested) return;
                 if (fail == 0 && ok > 0)
                     ThemedMessage.Info(Window.GetWindow(this), "更新完成",
-                        ok + " 个账号更新成功。可以重新启动 BGI 了。");
+                        ok + " 个账号更新成功" + (startsTask ? taskSummary + "。\n\n详情看右侧日志。" : "。可以重新启动 BGI 了。"));
                 else if (fail > 0)
                     ThemedMessage.Info(Window.GetWindow(this), "更新结束",
-                        "成功 " + ok + " 个，失败 " + fail + " 个。\n\n详情看右侧日志。");
+                        "成功 " + ok + " 个，失败 " + fail + " 个" + taskSummary + "。\n\n详情看右侧日志。");
             }
             catch (OperationCanceledException)
             {
@@ -848,6 +882,7 @@ namespace SoulLink.Views
             BtnBrowsePackageDirectory.IsEnabled = !running;
             BackupUserCheck.IsEnabled = !running;
             DeletePackageCheck.IsEnabled = !running;
+            UserList.IsEnabled = !running;
         }
 
         private void SetStatus(string text)

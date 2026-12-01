@@ -46,7 +46,22 @@ namespace SoulLink.Views
         public RouteUpdatePage()
         {
             InitializeComponent();
-            Loaded += (_, __) => Reload();
+            Loaded += (_, __) =>
+            {
+                MobileUpdateService.SettingsSaved += OnMobileUpdateSettingsSaved;
+                Reload();
+            };
+            Unloaded += (_, __) => MobileUpdateService.SettingsSaved -= OnMobileUpdateSettingsSaved;
+
+        }
+
+        private void OnMobileUpdateSettingsSaved(string kind)
+        {
+            if (kind != "routes") return;
+            Dispatcher.InvokeAsync(() =>
+            {
+                if (IsLoaded && !_running) Reload();
+            });
         }
 
         // ══════════ 加载 ══════════
@@ -409,7 +424,7 @@ namespace SoulLink.Views
                 // ★ 未配置服务器地址时不发请求，并给出明确提示
                 if (!ServerEndpoints.IsConfigured)
                 {
-                    SetCloudState("未配置服务器地址（设置 → 服务器）", true);
+                    SetCloudState("未配置服务器地址（设置 → 网络设置 → 服务器）", true);
                     return;
                 }
 

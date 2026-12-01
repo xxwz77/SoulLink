@@ -841,7 +841,7 @@ namespace SoulLink.Services
 
                 // ── 网页直连（User 要求：尽量隔离主客户端）──
                 var s = App.Config?.Settings;
-                if (s != null && s.WebDirectToAgent && s.WebPort > 0)
+                if (s is { WebDirectToAgent: true, IsWebAccessEnabled: true })
                 {
                     int port = ResolveDirectPort(s, accountId);
                     if (port > 0)

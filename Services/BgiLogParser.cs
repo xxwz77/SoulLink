@@ -20,7 +20,8 @@ namespace SoulLink.Services
         Start,
         Finish,
         Fail,
-        Cancel
+        Cancel,
+        Interrupt
     }
 
     internal readonly record struct BgiGroupEvent(int Position, BgiGroupEventKind Kind,
@@ -35,15 +36,179 @@ namespace SoulLink.Services
     {
         internal const string Investigation = "调查";
         internal const string UnconfirmedTeleportRetry = "路线日志未确认传送重试结果";
+        internal const string HotkeyInterruption = "停止快捷键中断";
+        internal const string TeaBagInterruption = "茶包助手中断";
 
-        internal static readonly Regex GroupStart = new(
+        internal static bool IsRequestedInterruption(string detail)
+            => detail.StartsWith(HotkeyInterruption, StringComparison.Ordinal)
+                || detail.StartsWith(TeaBagInterruption, StringComparison.Ordinal);
+
+        private static readonly Regex GroupStart = new(
             @"配置组\s*""(?<g>[^""]+)""\s*加载完成[，,]\s*共\s*(?<n>\d+)\s*个脚本[，,]\s*开始执行", RegexOptions.Compiled);
-        internal static readonly Regex GroupFinish = new(
+        private static readonly Regex GroupFinish = new(
             @"配置组\s*""(?<g>[^""]+)""\s*执行结束", RegexOptions.Compiled);
-        internal static readonly Regex GroupFail = new(
+        private static readonly Regex GroupFail = new(
             @"配置组\s*""(?<g>[^""]+)""\s*未成功完成[，,]?\s*结果\s*[:：]\s*(?<r>\S*)", RegexOptions.Compiled);
-        internal static readonly Regex GroupCancel = new(
+        private static readonly Regex GroupCancel = new(
             @"取消执行配置组\s*[:：]\s*""(?<g>[^""]+)""", RegexOptions.Compiled);
+        private static readonly Regex GroupYield = new(
+            @"配置组\s*""(?<g>[^""]+)""\s*已让位联机锄地批次，后续节点不再起步", RegexOptions.Compiled);
+        private static readonly Regex StopHotkey = new(
+            @"^检测到您配置的停止快捷键(?:“[^”]+”|""[^""]+""|[^""，,]+?)按下[，,]\s*停止当前执行任务",
+            RegexOptions.Compiled);
+        internal static bool IsStopHotkey(string message)
+            => message.StartsWith("检测到您配置的停止快捷键", StringComparison.Ordinal) && StopHotkey.IsMatch(message);
+        private static readonly Regex TeaBagSuspend = new(
+            @"^\[""IPC task\.suspend""\]\s*已保存中断上下文\s*[:：]\s*Type=""(?<type>group|onedragon)""\s*,\s*Group=""(?<g>[^""]*)""", RegexOptions.Compiled);
+        private static readonly Regex CancellationException = new(
+            @"^(?:Microsoft\.ClearScript\.ScriptEngineException:\s*Error:\s*A task was canceled\.|(?:--->\s*)?(?:System\.(?:Threading\.Tasks\.)?)?(?:TaskCanceled|OperationCanceled)Exception:|执行脚本时发生异常\s*[:：]\s*""?(?:Error:\s*)?(?:A task was canceled|The operation was canceled)\.|任务中断\s*[:：]\s*""任务被取消"")",
+            RegexOptions.Compiled);
+
+        internal sealed class Stream
+        {
+            private string _group = "", _interruption = "";
+            private string _interruptedGroup = "";
+            private BgiLogIssues _headerIssue;
+            private Match _lastTimestamp = Match.Empty;
+            private DateTime _interruptedAt;
+
+            internal void Reset()
+            {
+                _group = _interruption = _interruptedGroup = "";
+                _headerIssue = BgiLogIssues.None;
+                _lastTimestamp = Match.Empty;
+                _interruptedAt = default;
+            }
+
+            internal void Observe(ref BgiLogBatchLine line, DateTime now, DateTime? fileDay)
+            {
+                var raw = line.Text;
+                if (raw.Length == 0) return;
+                var text = raw.TrimStart();
+                var issues = FindIssues(raw);
+                var timestamp = line.Timestamp;
+                if (timestamp.Success)
+                {
+                    _lastTimestamp = timestamp;
+                    text = raw[timestamp.Length..].TrimStart();
+                }
+
+                if (_interruption.Length > 0 && _interruptedGroup.Length == 0 && _interruptedAt != default
+                    && timestamp.Success && TryWallTime(timestamp, now, fileDay, out var at)
+                    && (at < _interruptedAt || at - _interruptedAt > TimeSpan.FromSeconds(30)))
+                    ClearInterruption();
+
+                if (text.StartsWith("启用一条龙配置", StringComparison.Ordinal)
+                    || text.StartsWith("启动等待已取消，未开始执行任务", StringComparison.Ordinal)
+                    || text.StartsWith("程序版本", StringComparison.Ordinal))
+                {
+                    _group = "";
+                    ClearInterruption();
+                }
+                else if (text.StartsWith("→ \"任务启动！\"", StringComparison.Ordinal))
+                    ClearInterruption();
+
+                Match suspend = text.StartsWith("[\"IPC task.suspend\"]", StringComparison.Ordinal)
+                    ? TeaBagSuspend.Match(text) : Match.Empty;
+                if (suspend.Success || IsStopHotkey(text))
+                {
+                    _interruption = suspend.Success ? TeaBagInterruption : HotkeyInterruption;
+                    _interruptedGroup = suspend.Success && suspend.Groups["type"].Value == "group"
+                        ? suspend.Groups["g"].Value : _group;
+                    _interruptedAt = _interruptedGroup.Length == 0
+                        && TryWallTime(_lastTimestamp, now, fileDay, out var interruptionAt) ? interruptionAt : default;
+                    line.IsInterruptionSignal = true;
+                }
+
+                bool interruptingCurrentGroup = _interruption.Length > 0 && (_group.Length == 0
+                    || _interruptedGroup.Length == 0 || _group.Equals(_interruptedGroup, StringComparison.OrdinalIgnoreCase));
+                bool cleanup = interruptingCurrentGroup && CancellationException.IsMatch(text);
+                bool actualFailure = interruptingCurrentGroup && !cleanup
+                    && (text.StartsWith("执行脚本时发生异常:", StringComparison.Ordinal)
+                        || text.StartsWith("执行脚本时发生异常：", StringComparison.Ordinal));
+                if (actualFailure) ClearInterruption();
+
+                // BGI writes the level and exception body on separate physical lines.
+                // Classify the header when its body arrives, including across feed chunks.
+                if (cleanup)
+                {
+                    _headerIssue = BgiLogIssues.None;
+                    issues = BgiLogIssues.None;
+                    line.IsInterruptionCleanup = true;
+                }
+
+                if (TryGroupEvent(text, raw.Length - text.Length + line.Start, out var groupEvent))
+                {
+                    if (groupEvent.Kind == BgiGroupEventKind.Start && ValidGroupName(groupEvent.Name))
+                    {
+                        _group = groupEvent.Name;
+                        ClearInterruption();
+                    }
+                    else if (groupEvent.Kind != BgiGroupEventKind.Start)
+                    {
+                        bool active = _interruption.Length > 0
+                            && (_interruptedGroup.Length == 0
+                                || groupEvent.Name.Equals(_interruptedGroup, StringComparison.OrdinalIgnoreCase));
+                        // Some cancelled calls emit an exception in the group-name field, then the actual named terminal.
+                        if (ValidGroupName(groupEvent.Name))
+                        {
+                            if (active && groupEvent.Kind != BgiGroupEventKind.Finish)
+                            {
+                                groupEvent = groupEvent with { Kind = BgiGroupEventKind.Interrupt, Result = _interruption };
+                                _headerIssue = BgiLogIssues.None;
+                                issues = BgiLogIssues.None;
+                            }
+                            if (active) ClearInterruption();
+                            if (_group.Equals(groupEvent.Name, StringComparison.OrdinalIgnoreCase)) _group = "";
+                        }
+                    }
+                    line.GroupEvent = groupEvent;
+                }
+
+                line.InterruptionDetail = interruptingCurrentGroup ? _interruption : "";
+                if (timestamp.Success && _interruption.Length > 0 && issues != BgiLogIssues.None
+                    && text.EndsWith("BetterGenshinImpact.Service.ScriptService", StringComparison.Ordinal))
+                {
+                    line.Issues = _headerIssue;
+                    _headerIssue = issues;
+                }
+                else
+                {
+                    line.Issues = issues | _headerIssue;
+                    _headerIssue = BgiLogIssues.None;
+                }
+            }
+
+            private void ClearInterruption()
+            {
+                _interruption = _interruptedGroup = "";
+                _interruptedAt = default;
+            }
+        }
+
+        private static bool TryGroupEvent(string text, int position, out BgiGroupEvent result)
+        {
+            result = default;
+            if (!text.Contains("配置组", StringComparison.Ordinal)) return false;
+            var kind = BgiGroupEventKind.Start;
+            var match = GroupStart.Match(text);
+            if (!match.Success) { kind = BgiGroupEventKind.Finish; match = GroupFinish.Match(text); }
+            if (!match.Success) { kind = BgiGroupEventKind.Fail; match = GroupFail.Match(text); }
+            if (!match.Success) { kind = BgiGroupEventKind.Cancel; match = GroupCancel.Match(text); }
+            if (!match.Success) { kind = BgiGroupEventKind.Interrupt; match = GroupYield.Match(text); }
+            if (!match.Success) return false;
+            string name = match.Groups["g"].Value.Trim();
+            int count = kind == BgiGroupEventKind.Start && int.TryParse(match.Groups["n"].ValueSpan, out int n) ? n : 0;
+            string detail = kind switch
+            {
+                BgiGroupEventKind.Fail => match.Groups["r"].Value.Trim(),
+                BgiGroupEventKind.Interrupt => "配置组已让位联机锄地批次",
+                BgiGroupEventKind.Cancel => "Cancelled",
+                _ => "",
+            };
+            result = new BgiGroupEvent(position + match.Index, kind, name, count, detail);
+            return true;
+        }
 
         internal static readonly Regex Pick = new(
             @"交互或拾取\s*[:：]\s*""(?<item>[^""]+)""", RegexOptions.Compiled);
@@ -278,7 +443,7 @@ namespace SoulLink.Services
             return long.TryParse(m.Groups["v2"].ValueSpan, out var b) && b > 0 ? b : 0;
         }
 
-        internal static BgiLogIssues FindIssues(ReadOnlySpan<char> line)
+        private static BgiLogIssues FindIssues(ReadOnlySpan<char> line)
         {
             var issues = BgiLogIssues.None;
             if (line.Contains("[ERR]", StringComparison.Ordinal)) issues |= BgiLogIssues.Error;
@@ -297,15 +462,17 @@ namespace SoulLink.Services
         private List<BgiGroupEvent>? _groupEvents;
         private MatchCollection? _pickMatches, _expMatches, _moraMatches;
         private readonly DateTime _previousTimestamp;
+        private readonly BgiLogParser.Stream _stream;
 
         internal BgiLogBatch(string text, string sourceFile = "", DateTime previousTimestamp = default,
-            bool? teaBagVersion = null)
+            bool? teaBagVersion = null, BgiLogParser.Stream? stream = null)
         {
             Text = text;
             Now = DateTime.Now;
             FileDay = BgiLogParser.TryFileDate(sourceFile, out var fileDay) ? fileDay : null;
             _previousTimestamp = previousTimestamp;
             TeaBagVersion = teaBagVersion;
+            _stream = stream ?? new BgiLogParser.Stream();
         }
 
         internal string Text { get; }
@@ -345,6 +512,7 @@ namespace SoulLink.Services
             {
                 var raw = rawLines[i];
                 lines[i] = new BgiLogBatchLine(start, raw);
+                _stream.Observe(ref lines[i], Now, FileDay);
                 start += raw.Length + 1;
             }
             return lines;
@@ -353,23 +521,9 @@ namespace SoulLink.Services
         private List<BgiGroupEvent> ReadGroupEvents()
         {
             var events = new List<BgiGroupEvent>();
-            AddEvents(BgiLogParser.GroupStart, BgiGroupEventKind.Start);
-            AddEvents(BgiLogParser.GroupFinish, BgiGroupEventKind.Finish);
-            AddEvents(BgiLogParser.GroupFail, BgiGroupEventKind.Fail);
-            AddEvents(BgiLogParser.GroupCancel, BgiGroupEventKind.Cancel);
-            events.Sort((a, b) => a.Position.CompareTo(b.Position));
+            foreach (var line in Lines)
+                if (line.GroupEvent is BgiGroupEvent groupEvent) events.Add(groupEvent);
             return events;
-
-            void AddEvents(Regex regex, BgiGroupEventKind kind)
-            {
-                for (var m = regex.Match(Text); m.Success; m = m.NextMatch())
-                {
-                    string name = m.Groups["g"].Value.Trim();
-                    int count = kind == BgiGroupEventKind.Start && int.TryParse(m.Groups["n"].ValueSpan, out int n) ? n : 0;
-                    string result = kind == BgiGroupEventKind.Fail ? m.Groups["r"].Value.Trim() : "";
-                    events.Add(new BgiGroupEvent(m.Index, kind, name, count, result));
-                }
-            }
         }
     }
 
@@ -377,13 +531,16 @@ namespace SoulLink.Services
     {
         private string? _text;
         private Match? _timestamp, _pick;
-        private BgiLogIssues? _issues;
 
         internal int Start { get; } = start;
         internal string Raw { get; } = raw;
         internal string Text => _text ??= Raw.TrimEnd('\r');
         internal Match Timestamp => _timestamp ??= Raw.StartsWith('[') ? BgiLogParser.LineTimestamp.Match(Text) : Match.Empty;
         internal Match Pick => _pick ??= BgiLogParser.Pick.Match(Text);
-        internal BgiLogIssues Issues => _issues ??= BgiLogParser.FindIssues(Raw);
+        internal BgiLogIssues Issues { get; set; }
+        internal BgiGroupEvent? GroupEvent { get; set; }
+        internal bool IsInterruptionSignal { get; set; }
+        internal bool IsInterruptionCleanup { get; set; }
+        internal string? InterruptionDetail { get; set; }
     }
 }

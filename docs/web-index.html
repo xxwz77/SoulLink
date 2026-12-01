@@ -552,7 +552,14 @@ body.viewonly #viewerBox{background:transparent;box-shadow:none;border:none}
       justify-content:center;color:#8b9bc4;font-size:12.5px;
       padding:20px;text-align:center;pointer-events:none;flex-direction:column;
       gap:10px;line-height:1.7}
-  #ph #reconn{pointer-events:auto}
+  #ph button{pointer-events:auto}
+  #liveDiag{width:min(92vw,460px);padding:18px;border:1px solid var(--border);
+    border-radius:12px;background:var(--card);color:var(--txt);text-align:left}
+  #liveDiag::backdrop{background:#0008}
+  #liveDiag h3{margin:0 0 12px;font-size:16px}
+  #liveDiag section{margin:10px 0;font-size:13px;line-height:1.55}
+  #liveDiag section div{margin-top:4px;white-space:pre-line;overflow-wrap:anywhere}
+  #liveDiag footer{display:flex;justify-content:flex-end;gap:8px}
   #rip{position:absolute;width:46px;height:46px;margin:-23px 0 0 -23px;
        border-radius:50%;border:2px solid var(--accent);opacity:0;pointer-events:none}
   #rip.go{animation:rp .5s ease-out}
@@ -1224,7 +1231,13 @@ body:not(.viewonly) #fpsinfo{display:none !important}
       <video id="liveVideo" class="live-frame" muted playsinline preload="none" disablepictureinpicture disableremoteplayback></video>
       <button id="viewportReset" class="hbtn" type="button" hidden>复位画面</button>
       <div id="streamRotateHint" role="status" hidden>请旋转手机横屏观看</div>
-      <div id="ph"><span id="phtxt">连接中…</span><button id="reconn" class="hbtn" style="display:none">重新连接</button></div>
+      <div id="ph"><span id="phtxt">连接中…</span><button id="reconn" class="hbtn" style="display:none">重新连接</button><button id="liveDiagOpen" type="button" class="hbtn">连接诊断</button></div>
+      <dialog id="liveDiag" aria-labelledby="liveDiagTitle">
+        <h3 id="liveDiagTitle">直播连接诊断</h3>
+        <section><strong>观看端</strong><div id="liveDiagClient"></div></section>
+        <section><strong>电脑端</strong><div id="liveDiagHost" aria-live="polite"></div></section>
+        <footer><button id="liveDiagRefresh" type="button" class="hbtn">刷新</button><button id="liveDiagClose" type="button" class="hbtn">关闭</button></footer>
+      </dialog>
       <div id="rip"></div>
       <!-- ★ 2026-11-24：#plCursor 蓝球已删（本机鼠标影子，信息量为零）。
            换成 #rcCursor：远端光标位置的回显（位置由服务端 cursor 回传驱动，
@@ -1955,6 +1968,9 @@ function cancelPlaybackRetries() {
 }
 
 function stopLive() {
+  if ($('liveDiag')?.open) $('liveDiag').close();
+  liveDiagRequest?.abort();
+  liveDiagAttempt = null;
   if (gameModeEnabled) setGameMode(false);
   else {
     plLifecycleExit();
@@ -2046,14 +2062,98 @@ window.addEventListener('online', () => {
 function setPh(msg, showReconn, buttonText = '重新连接', onClick = retryPlaybackFromPrompt) {
   const ph = $('ph');
   if (!ph) return;
-  if (msg === null) { ph.style.display = 'none'; return; }
+  if (msg === null) { ph.style.display = 'none'; paintLiveDiagClient(); return; }
   ph.style.display = 'flex';
   $('phtxt').textContent = msg;
+  paintLiveDiagClient();
   const button = $('reconn');
   button.textContent = buttonText;
   button.onclick = onClick;
   button.style.display = showReconn ? 'inline-flex' : 'none';
 }
+
+let liveDiagRequest = null, liveDiagAttempt = null;
+function markLiveDiag(protocol, phase, httpStatus) {
+  if (!liveDiagAttempt || liveDiagAttempt.protocol !== protocol || phase === '等待 HTTP 响应') {
+    liveDiagAttempt = { protocol, started: performance.now(), httpStatus: null, phase };
+  }
+  liveDiagAttempt.phase = phase;
+  if (Number.isInteger(httpStatus)) liveDiagAttempt.httpStatus = httpStatus;
+  paintLiveDiagClient();
+}
+
+function paintLiveDiagClient() {
+  if (!$('liveDiag')?.open) return;
+  const attempt = liveDiagAttempt;
+  const status = $('ph').style.display === 'none' ? '画面已开始播放' : $('phtxt').textContent;
+  $('liveDiagClient').textContent = [
+    status,
+    attempt ? [attempt.protocol, attempt.phase,
+      attempt.httpStatus === null ? '' : 'HTTP ' + attempt.httpStatus,
+      ((performance.now() - attempt.started) / 1000).toFixed(1) + ' 秒'].filter(Boolean).join(' · ') : '',
+    failStreak ? '连续重连次数 ' + failStreak : '',
+  ].filter(Boolean).join('\n');
+}
+
+async function refreshLiveDiag() {
+  paintLiveDiagClient();
+  const host = $('liveDiagHost');
+  liveDiagRequest?.abort();
+  if (!Number.isInteger(cur?.sessionId) || cur.sessionId <= 0) {
+    host.textContent = '当前没有可诊断的 Windows 会话。';
+    return;
+  }
+  const request = new AbortController();
+  liveDiagRequest = request;
+  const deadline = setTimeout(() => request.abort(), 5000);
+  host.textContent = '正在读取电脑端状态…';
+  try {
+    const response = await fetch('/api/live/diagnostics?sessionId=' + cur.sessionId,
+      { cache: 'no-store', credentials: 'same-origin', signal: request.signal });
+    if (response.status === 404) throw new Error('电脑端未提供直播诊断接口。');
+    if (!response.ok) throw new Error('电脑端诊断请求失败（HTTP ' + response.status + '）。');
+    if (!response.headers.get('Content-Type')?.includes('application/json')) throw new Error('电脑端未返回诊断数据。');
+    const data = await response.json();
+    if (!data.ok) throw new Error('电脑端未返回诊断数据。');
+    const labels = new Map([
+      ['agent_unavailable', '未找到当前会话的可用视频代理'],
+      ['agent_timeout', '视频代理响应超时'],
+      ['agent_unreachable', '电脑端未能连到视频代理'],
+      ['agent_rejected', '视频代理拒绝请求或身份核验失败'],
+      ['agent_disabled', '视频代理的网页远控已关闭'],
+      ['waiting_capture', '视频代理在线，等待屏幕画面'],
+      ['capturing', '抓屏有近期视频输出'],
+      ['waiting_encode', '已进入编码阶段，等待视频输出'],
+      ['encoding', '编码器有近期视频输出'],
+      ['encode_error', '云端视频管线发生错误'],
+    ]);
+    if (liveDiagRequest !== request || !$('liveDiag').open) return;
+    const size = data.captureWidth > 0 && data.captureHeight > 0 ? data.captureWidth + ' × ' + data.captureHeight : '';
+    host.textContent = [
+      labels.get(data.stage) || '收到电脑端状态，暂无法识别阶段',
+      [data.captureBackend, size, Number.isFinite(data.actualFps) && data.actualFps > 0
+        ? data.actualFps.toFixed(1) + ' FPS' : '',
+      Number.isInteger(data.agentHttpStatus) ? '代理 HTTP ' + data.agentHttpStatus : ''].filter(Boolean).join(' · '),
+    ].filter(Boolean).join('\n');
+  } catch (error) {
+    if (liveDiagRequest === request && $('liveDiag').open) {
+      host.textContent = request.signal.aborted ? '电脑端诊断请求超时。' :
+        error instanceof TypeError ? '无法读取电脑端诊断。' : error.message;
+    }
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+
+$('liveDiagOpen').addEventListener('click', () => {
+  $('liveDiag').showModal();
+  void refreshLiveDiag();
+});
+$('liveDiagRefresh').addEventListener('click', refreshLiveDiag);
+$('liveDiagClose').addEventListener('click', () => $('liveDiag').close());
+$('liveDiag').addEventListener('close', () => {
+  if (!$('liveDiag').open) liveDiagRequest?.abort();
+});
 
 // 手动重连按钮：清退避、立即重连
 function retryPlaybackFromPrompt() {
@@ -2223,6 +2323,7 @@ function offerFmp4Login() {
 }
 
 async function startFmp4() {
+  markLiveDiag('fMP4', '等待 HTTP 响应');
   if (!fmp4MediaSources.length) {
     setPh('当前浏览器不支持实时视频播放。请使用新版 Chrome、Edge，或更新 iPhone/iPad 上的 Safari。', false);
     return;
@@ -2256,6 +2357,7 @@ async function startFmp4() {
     if (!isCurrent()) return;
     const firstFrame = !gotFrame;
     gotFrame = true;
+    if (firstFrame) markLiveDiag('fMP4', '浏览器开始播放');
     lastAdvance = performance.now();
     failStreak = 0;
     setPh(null, false);
@@ -2316,6 +2418,7 @@ async function startFmp4() {
     const response = await fetch(base + '/fmp4', { headers, signal, cache: 'no-store', credentials: 'same-origin' });
     awaitingResponse = false;
     if (!isCurrent()) { response.body?.cancel().catch(() => {}); return; }
+    markLiveDiag('fMP4', response.ok ? '等待初始化分片' : 'HTTP 请求未成功', response.status);
     if (response.status === 401) { stopFmp4(); offerFmp4Login(); return; }
     if (response.status === 403) {
       stopLive();
@@ -2359,9 +2462,9 @@ async function startFmp4() {
       if (!segment) { fail('fMP4 视频流已结束。', true); return; }
       await waitForFmp4Event(buffer, 'updateend', signal, () => buffer.appendBuffer(segment));
       if (!isCurrent()) return;
-      if (initial) { initial = false; continue; }
+      if (initial) { initial = false; markLiveDiag('fMP4', '等待媒体分片'); continue; }
       lastAppend = performance.now();
-      if (!requestedPlay) { requestedPlay = true; play(); }
+      if (!requestedPlay) { requestedPlay = true; markLiveDiag('fMP4', '媒体已入缓冲，等待播放'); play(); }
       const keyframe = fmp4KeyframeTime(segment);
       if (keyframe !== null) keyframes.push(keyframe);
 
@@ -2635,6 +2738,7 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
 
   // H.264 主循环：拉 /stream → 切 NAL → 找 SPS 配置 decoder → 解码画 canvas
   async function startStream() {
+    markLiveDiag('H.264', '等待 HTTP 响应');
     if (!cur?.remoteControlEnabled || !canPlayLive() || h264Active) return;
     const myGen = ++h264Gen;
     h264Active = true;
@@ -2788,6 +2892,7 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
             lastFrameAt = Date.now();     // 真的画出一帧 → 重置画面看门狗
             if (!gotFrame) {
               gotFrame = true;
+              markLiveDiag('H.264', '已绘制首帧');
               desktopVideoMode.set(accountId, 'direct');
               failStreak = 0;             // 出画面了，失败计数清零
               initMobileLiveFrame();
@@ -2823,6 +2928,7 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
         clearTimeout(firstByteTimer);
       }
       if (myGen !== h264Gen || !canPlayLive()) { resp.body?.cancel().catch(() => {}); return; }
+      markLiveDiag('H.264', resp.ok ? '等待关键帧' : 'HTTP 请求未成功', resp.status);
       if (resp.status === 403) {
         resp.body?.cancel().catch(() => {});
         stopLive();
@@ -3063,7 +3169,7 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
               if (isSps && !configured) tryConfigure(nal);
               if (!configured) continue;
               if (!firstKey && !isKey && !isSps && !isPps) continue;   // 首 key 前丢 delta
-              if (isKey) firstKey = true;
+              if (isKey && !firstKey) { firstKey = true; markLiveDiag('H.264', '已收到关键帧，等待解码'); }
               auNals.push(nal);
               if (isVcl) auHasData = true;
               if (isKey) auHasKey = true;
@@ -3110,7 +3216,7 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
             // ★ 从 IDR 起播：重连后第一个 key 之前的 delta 一律丢弃 ——
             //   半个 GOP 的 delta 帧缺参考帧，喂进去只会花屏/报错。
             if (!firstKey && !isKey && !isSps && !isPps) continue;
-            if (isKey) firstKey = true;
+            if (isKey && !firstKey) { firstKey = true; markLiveDiag('H.264', '已收到关键帧，等待解码'); }
 
             auNals.push(nal);
             if (isVcl) auHasData = true;   // ★ 只有 VCL 算「AU 有图像」；SPS/PPS/SEI

@@ -144,6 +144,11 @@ namespace SoulLink.Relay
         private static int RecordFps { get { lock (Gate) return _videoParameters.Record; } }
         private static int StreamBitrate { get { lock (Gate) return _videoParameters.Bitrate; } }
 
+        internal static (int Fps, int Preset, int Vbv) CloudEncodingDefaults
+        {
+            get { lock (Gate) return (_videoParameters.Stream, _videoParameters.Preset, _videoParameters.Vbv); }
+        }
+
         /// <summary>接收运行时编码参数；不改变录像/直播生命周期，不重建 agent 或 viewer。</summary>
         public static string CaptureBackend { get { lock (Gate) return Capture.Name; } }
 
@@ -608,6 +613,20 @@ namespace SoulLink.Relay
 
         /// <summary>★ T34：当前**配置**的目标帧率（供 /api/info 与页面区分显示）。</summary>
         internal static int CurrentFps => _fps;
+
+        internal static string LiveDiagnosticStage
+        {
+            get
+            {
+                lock (Gate)
+                {
+                    if (_worker?.IsAlive != true) return "waiting_capture";
+                    if (Ring.Count > 0 && (DateTime.UtcNow - Ring[^1].At).TotalSeconds <= 5) return "capturing";
+                    return _lastCaptureAt != default && (DateTime.UtcNow - _lastCaptureAt).TotalSeconds <= 5
+                        ? "waiting_encode" : "waiting_capture";
+                }
+            }
+        }
 
         /// <summary>
         /// ★ T34：最近 Ring 内按真实帧时间跨度算出的**实测**帧率。
@@ -1548,7 +1567,7 @@ namespace SoulLink.Relay
             catch (Exception ex) { message = "保存失败：" + ex.Message; return null; }
         }
 
-        private static bool IsKeyFrame(byte[] data)
+        internal static bool IsKeyFrame(byte[] data)
         {
             foreach (var (offset, length) in Nals(data))
                 if (length > 0 && (data[offset] & 0x1f) == 5) return true;
@@ -1569,7 +1588,7 @@ namespace SoulLink.Relay
             if (start >= 0 && start < data.Length) yield return (start, data.Length - start);
         }
 
-        private static byte[] BgraToNv12(byte[] bgra, int w, int h, int stride, byte[]? buffer = null)
+        internal static byte[] BgraToNv12(byte[] bgra, int w, int h, int stride, byte[]? buffer = null)
         {
             int size = w * h * 3 / 2;
             var nv12 = buffer?.Length == size ? buffer : new byte[size];

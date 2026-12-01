@@ -22,7 +22,7 @@ namespace SoulLink.TaskEdit
     internal sealed partial class TaskEditServer
     {
         private readonly ServiceConfig _config;
-        private readonly AuthGate _auth;
+        private volatile AuthGate _auth;
         private readonly ReverseProxy _proxy;
         /// <summary>与主程序的进程间共享密钥（见 <see cref="ServiceKey"/>）。</summary>
         private readonly ServiceKey _key;
@@ -30,16 +30,19 @@ namespace SoulLink.TaskEdit
         private HttpListener _listener;
         internal bool ConfigureFirewall { get; init; } = true;
 
-        internal TaskEditServer(ServiceConfig config, AuthGate auth)
+        internal TaskEditServer(ServiceConfig config, AuthGate auth, bool managed = false)
         {
             _config = config;
             _auth = auth;
-            _key = ServiceKey.FromEnvironment();   // 环境变量，不落盘不落日志
+            _key = managed ? new ServiceKey(null) : ServiceKey.FromEnvironment();
             // ★ 3.3.46（t36）：把主程序的 webAuthToken 交给反代。
             //   反代用它注入 soullink_sid，主程序才会把请求当作「已认证」。
             //   没有这一步，客户端带来的 soullink_te 主程序不认 → 全站 401。
-            _proxy = new ReverseProxy(config.InternalPort, config.WebAuthToken);
+            _proxy = new ReverseProxy(config.InternalPort, () => managed ? _auth.Token : config.WebAuthToken);
         }
+
+        internal void ApplyAuthentication(ManagedWebAuthentication authentication)
+            => _auth = new AuthGate(authentication.Password, authentication.Token, out _, managed: true);
 
         /// <summary>本实例是否已配置进程间 key（未配置时 rebind 一律 401）。</summary>
         internal bool HasServiceKey => _key.Configured;
@@ -106,7 +109,7 @@ namespace SoulLink.TaskEdit
             try { _listener?.Stop(); } catch { }
             try { _listener?.Close(); } catch { }
             _listener = null;
-            try { SoulLink.Services.WebFirewall.Remove(); } catch { }
+            if (ConfigureFirewall) try { SoulLink.Services.WebFirewall.Remove(_config.WebPort); } catch { }
             Console.WriteLine("[TaskEdit] 已停止监听。");
         }
 
@@ -141,7 +144,8 @@ namespace SoulLink.TaskEdit
                 }
 
                 // ── 其余：鉴权后反代 ──
-                if (!_auth.Check(ctx, out string reason))
+                var auth = _auth;
+                if (!auth.Check(ctx, out string reason))
                 {
                     await WriteUnauthorizedAsync(ctx, reason).ConfigureAwait(false);
                     return;
@@ -158,7 +162,7 @@ namespace SoulLink.TaskEdit
                     return;
                 if (path.StartsWith("/api/bgi/editor/", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (!_auth.MatchesAnyCookie(ctx))
+                    if (!auth.MatchesAnyCookie(ctx))
                     {
                         await WriteUnauthorizedAsync(ctx, "请先登录后再操作账号 BGI").ConfigureAwait(false);
                         return;
@@ -192,7 +196,8 @@ namespace SoulLink.TaskEdit
                 return;
             }
 
-            if (!_auth.Check(ctx, out string reason))
+            var auth = _auth;
+            if (!auth.Check(ctx, out string reason))
             {
                 await WriteUnauthorizedAsync(ctx, reason).ConfigureAwait(false);
                 return;
@@ -237,7 +242,7 @@ namespace SoulLink.TaskEdit
 
             // P1 数据面 API（/taskedit/api/*）；其它 /taskedit/* 仍 404
             string qBgi = ctx.Request.QueryString["bgi"] ?? "";
-            if (TaskEditApi.TryHandle(ctx, path, qBgi, _config.ConfigPath, _auth, _proxy.EditorState))
+            if (TaskEditApi.TryHandle(ctx, path, qBgi, _config.ConfigPath, auth, _proxy.EditorState))
                 return;
             await WriteTextAsync(ctx, 404, "未知的任务编辑路径").ConfigureAwait(false);
         }

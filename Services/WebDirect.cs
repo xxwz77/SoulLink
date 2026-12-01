@@ -55,6 +55,12 @@ namespace SoulLink.Services
         /// <summary>代理侧校验的请求头：共享密钥。空 = 不校验（未设口令时）。</summary>
         public const string TokenHeader = "X-SoulLink-Token";
 
+        internal const string CloudVideoPath = "/stream/cloud";
+        internal const string CloudBitratePath = "/api/cloud-stream/bitrate";
+        internal const string CloudIdrPath = "/api/cloud-stream/idr";
+
+        internal static bool IsCloudVideoPath(string path) => path is CloudVideoPath or CloudBitratePath or CloudIdrPath;
+
         /// <summary>
         /// 代理侧允许的路径前缀。**只放行这几个**，其余一律 404。
         /// 代理不是通用文件服务器，路径必须白名单化。

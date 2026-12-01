@@ -519,7 +519,7 @@ namespace SoulLink.Views
                 });
             }
             var header = new DockPanel();
-            if (App.Config?.Settings?.WebPort > 0)
+            if (WebHost.BrowserPort > 0)
             {
                 var analysis = BuildRunAnalysisButton(st.AccountId, "运行分析");
                 DockPanel.SetDock(analysis, Dock.Right);
@@ -1206,7 +1206,7 @@ namespace SoulLink.Views
             });
             if (expanded)
                 list.Add(BuildGroupHistory(agg, accountId));
-            else if (agg.Runs.Count == 1 && last.RunId.Length > 0 && App.Config?.Settings?.WebPort > 0)
+            else if (agg.Runs.Count == 1 && last.RunId.Length > 0 && WebHost.BrowserPort > 0)
                 list.Add(BuildRunAnalysisButton(accountId, "查看路线与日志", last));
             return list;
         }
@@ -1280,7 +1280,7 @@ namespace SoulLink.Views
             button.Click += (_, e) =>
             {
                 e.Handled = true;
-                int port = App.Config?.Settings?.WebPort ?? 0;
+                int port = WebHost.BrowserPort;
                 if (port <= 0 || accountId.Length == 0) return;
                 string address = $"http://127.0.0.1:{port}/#/ledger/{Uri.EscapeDataString(accountId)}";
                 if (run != null)
@@ -1323,7 +1323,7 @@ namespace SoulLink.Views
                     + (r.Duration.HasValue ? " · " + FmtDur(r.Duration.Value) : "")
                     + (r.Picks > 0 ? " · 拾取 " + r.Picks : "");
                 var row = new DockPanel { Margin = new Thickness(0, 0, 0, 3) };
-                if (r.RunId.Length > 0 && App.Config?.Settings?.WebPort > 0)
+                if (r.RunId.Length > 0 && WebHost.BrowserPort > 0)
                 {
                     var details = BuildRunAnalysisButton(accountId, "明细", r);
                     DockPanel.SetDock(details, Dock.Right);

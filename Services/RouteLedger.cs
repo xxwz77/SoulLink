@@ -40,8 +40,9 @@ namespace SoulLink.Services
 
         /// <summary>是否 0 收益（既没经验也没摩拉）。</summary>
         public bool ZeroReward => Exp == 0 && Mora == 0;
-        /// <summary>是否非正常结束（失败/取消/中断）。</summary>
-        public bool IsFailure => State == "Failed" || State == "Cancelled" || State == "Interrupted";
+        /// <summary>失败、取消或没有正常结束日志的系统中断。</summary>
+        public bool IsFailure => State is "Failed" or "Cancelled"
+            || (State == "Interrupted" && !BgiLogParser.IsRequestedInterruption(Detail));
 
         /// <summary>去重用的自然键（同一自然键 = 同一条记录）。</summary>
         internal string NaturalKey => Group + "\u0001" + State + "\u0001" + Day + "\u0001" + Start + "\u0001" + End;
@@ -169,10 +170,10 @@ namespace SoulLink.Services
                 {
                     BgiGroupEventKind.Finish => "Finished",
                     BgiGroupEventKind.Cancel => "Cancelled",
+                    BgiGroupEventKind.Interrupt => "Interrupted",
                     _ => string.Equals(e.Result, "Cancelled", StringComparison.OrdinalIgnoreCase) ? "Cancelled" : "Failed"
                 };
-                string result = e.Kind == BgiGroupEventKind.Cancel ? "Cancelled" : e.Result;
-                events.Add((e.Position, () => EndGroup(userName, e.Name, state, result, at)));
+                events.Add((e.Position, () => EndGroup(userName, e.Name, state, e.Result, at)));
             }
             foreach (Match m in batch.ExpMatches)
             {
@@ -402,7 +403,7 @@ namespace SoulLink.Services
         public static List<RouteLedgerRecord> QueryZeroReward(string userName, int days)
             => Query(userName, days).Where(r => r.ZeroReward).ToList();
 
-        /// <summary>近 N 天失败的组（Failed/Cancelled/Interrupted）。</summary>
+        /// <summary>近 N 天失败、取消或系统中断的组。</summary>
         public static List<RouteLedgerRecord> QueryFailed(string userName, int days)
             => Query(userName, days).Where(r => r.IsFailure).ToList();
 

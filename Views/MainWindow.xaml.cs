@@ -92,7 +92,19 @@ namespace SoulLink.Views
 
             Loaded += MainWindow_Loaded;
             ShowVersion();
+            RemoteLink.Changed += UpdateRemoteTitleAccount;
+            Closed += (_, __) => RemoteLink.Changed -= UpdateRemoteTitleAccount;
+            UpdateRemoteTitleAccount();
 
+            _activeUpdateEndpoint = CloudUpdater.ConfiguredUpdateEndpoint;
+            CloudUpdater.ReleaseAnnounced += OnReleaseAnnounced;
+            RemoteLink.UpdateEndpointChanged += OnUpdateEndpointChanged;
+            Closed += (_, __) =>
+            {
+                CloudUpdater.ReleaseAnnounced -= OnReleaseAnnounced;
+                RemoteLink.UpdateEndpointChanged -= OnUpdateEndpointChanged;
+                _updateCheck?.Lifetime.Cancel();
+            };
             SilentUpdateCheck();
             // ★ 非默认身份（如挂机验证版 SoulLink-Stable.exe）在标题上加标识，
             //   避免两个窗口标题完全相同、分不清哪个是哪个。
@@ -171,6 +183,27 @@ namespace SoulLink.Views
             _initialized = true;
 
             if (!string.IsNullOrEmpty(App.StartupPage)) SelectPage(App.StartupPage);
+        }
+
+        private void UpdateRemoteTitleAccount()
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                if (!Dispatcher.HasShutdownStarted) Dispatcher.BeginInvoke(UpdateRemoteTitleAccount);
+                return;
+            }
+
+            var state = RemoteLink.State;
+            RemoteTitleAccount.Visibility = state.SignedIn ? Visibility.Visible : Visibility.Collapsed;
+            RemoteTitleUsername.Text = state.SignedIn ? state.Username : "";
+            RemoteTitleUsername.ToolTip = state.SignedIn ? state.Username : null;
+            RemoteTitleAccount.ToolTip = state.UpgradeMessage.Length > 0 ? state.UpgradeMessage : null;
+            RemoteTitleVipText.Text = state.TierLabel;
+            RemoteTitleVipText.SetResourceReference(TextBlock.ForegroundProperty, state.Vip ? "AmberBrush" : "TextMuted");
+            RemoteTitleVipBadge.SetResourceReference(Border.BorderBrushProperty, state.Vip ? "AmberBrush" : "StrokeMid");
+            string membership = state.Vip ? "已开通 " + state.TierLabel : "未开通 VIP";
+            RemoteTitleVipBadge.ToolTip = membership;
+            System.Windows.Automation.AutomationProperties.SetName(RemoteTitleVipBadge, membership);
         }
 
         internal void ApplyMainPageCardTheme()
@@ -547,35 +580,25 @@ namespace SoulLink.Views
         }
 
         // ── 云端更新 ────────────────────────────────────────────────
-        //
-        // 启动后延迟静默检查一次，之后**每小时**再查一次；有新版就把版本号染成
-        // 琥珀色 + 显示圆点 + 明写「有新版本 vX.Y.Z」。点击版本号可随时手动检查。
-        //
-        // ★ 3.2.3：原来是"只在启动时查一次"，长时间挂机的人永远看不到新版本
-        //   （用户要求：「要定期检查更新，先设置为一小时」）。
-        // ★ 周期任务走 TickHub，不新建 DispatcherTimer（AGENTS.md 性能约束：
-        //   曾因 6 个独立 1 秒定时器把空闲 CPU 打到 27%）。
-        private Task<CloudUpdater.Manifest?>? _updateCheck;
+        // 并行的主动检查和发布通知共用一条清单请求。
+        private sealed record PendingUpdateCheck(Uri? Endpoint, CancellationTokenSource Lifetime,
+            Task<CloudUpdater.Manifest?> Result);
+
+        private PendingUpdateCheck? _updateCheck;
         private ReleaseNotesWindow? _updateWindow;
-        private IDisposable? _updateTimer;
+        private Uri? _activeUpdateEndpoint;
+        private bool _updateChecked;
+        private CloudUpdater.Manifest? _checkedRelease;
+        private readonly HashSet<string> _notifiedUpdateVersions = new(StringComparer.Ordinal);
 
-        /// <summary>检查更新的间隔（秒）。用户要求先设为一小时。</summary>
-        private const int UpdateCheckIntervalSeconds = 3600;
-
-        /// <summary>启动后的静默检查 + 之后每小时一次的定期检查（失败静默）。</summary>
         private async void SilentUpdateCheck()
         {
             try
             {
-                // 延迟几秒，避开启动时的加载高峰
                 await Task.Delay(TimeSpan.FromSeconds(6));
-                if (!IsLoaded) return;
-
-                await CheckUpdateQuietAsync();
-                if (IsLoaded)
-                    _updateTimer = TickHub.Register("UpdateCheck", UpdateCheckIntervalSeconds, () => _ = CheckUpdateQuietAsync());
+                if (IsLoaded && !_updateChecked) await CheckUpdateQuietAsync();
             }
-            catch { /* 静默检查失败不提示 */ }
+            catch { }
         }
 
         private async Task CheckUpdateQuietAsync()
@@ -586,20 +609,76 @@ namespace SoulLink.Views
 
         private async Task<CloudUpdater.Manifest?> CheckUpdateAsync()
         {
-            // The header reminder and the open dialog share one in-flight request.
-            var check = _updateCheck ??= CloudUpdater.FetchLatestReleaseAsync();
+            var endpoint = CloudUpdater.ConfiguredUpdateEndpoint;
+            if (_updateCheck == null || _updateCheck.Endpoint != endpoint)
+            {
+                _updateCheck?.Lifetime.Cancel();
+                var lifetime = new CancellationTokenSource();
+                _updateCheck = new PendingUpdateCheck(endpoint, lifetime,
+                    CloudUpdater.FetchLatestReleaseAsync(endpoint, lifetime.Token));
+            }
+            var check = _updateCheck;
             try
             {
-                var release = await check;
+                var release = await check.Result;
+                if (endpoint != CloudUpdater.ConfiguredUpdateEndpoint) return null;
                 if (ReferenceEquals(_updateCheck, check))
-                    ApplyUpdateBadge(release != null && CloudUpdater.IsNewer(release) ? release.Version : null);
+                {
+                    _updateChecked = true;
+                    _checkedRelease = release;
+                    string? available = release != null && CloudUpdater.IsNewer(release) ? release.Version : null;
+                    ApplyUpdateBadge(available);
+                    if (available != null && _notifiedUpdateVersions.Add(available) && Application.Current is App app)
+                        app.NotifyWindowsUpdate(available);
+                }
                 return release;
             }
             finally
             {
                 if (ReferenceEquals(_updateCheck, check)) _updateCheck = null;
+                check.Lifetime.Dispose();
             }
         }
+
+        private void OnUpdateEndpointChanged()
+        {
+            if (Dispatcher.HasShutdownStarted) return;
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                var source = CloudUpdater.ConfiguredUpdateEndpoint;
+                if (_activeUpdateEndpoint == source) return;
+                _activeUpdateEndpoint = source;
+                _updateChecked = false;
+                _checkedRelease = null;
+                _updateCheck?.Lifetime.Cancel();
+                _updateCheck = null;
+                ApplyUpdateBadge(null);
+                _ = CheckUpdateQuietAsync();
+            }));
+        }
+
+        private void OnReleaseAnnounced(Uri endpoint, Version version)
+        {
+            if (Dispatcher.HasShutdownStarted) return;
+            _ = Dispatcher.BeginInvoke(new Action(() => _ = VerifyAnnouncedReleaseAsync(endpoint, version)));
+        }
+
+        private async Task VerifyAnnouncedReleaseAsync(Uri endpoint, Version version)
+        {
+            if (endpoint != CloudUpdater.ConfiguredUpdateEndpoint || HasVerifiedAnnouncement(_checkedRelease, endpoint, version)) return;
+            try
+            {
+                bool joinedExistingCheck = _updateCheck?.Endpoint == endpoint;
+                var result = await CheckUpdateAsync();
+                if (joinedExistingCheck && endpoint == CloudUpdater.ConfiguredUpdateEndpoint &&
+                    !HasVerifiedAnnouncement(result, endpoint, version))
+                    await CheckUpdateAsync();
+            }
+            catch { }
+        }
+
+        private static bool HasVerifiedAnnouncement(CloudUpdater.Manifest? release, Uri endpoint, Version version)
+            => release != null && release.UpdateEndpoint == endpoint && Version.Parse(release.Version) >= version;
 
         /// <summary>把版本号标记为「有更新」。不暴露任何发布地址。</summary>
         private void ApplyUpdateBadge(string? version)
@@ -713,7 +792,8 @@ namespace SoulLink.Views
             };
             UiBrush.BindColor(EngineDot, GlowDot.ColorProperty, resource);
             EngineText.Text = text;
-            EngineBadge.Cursor = AgentSync.RequiresUpdate(state) ? Cursors.Hand : null;
+            EngineBadge.Cursor = AgentSync.RequiresUpdate(state)
+                || (state == EngineState.NotRunning && App.Config.Settings.UseBrokerChannel) ? Cursors.Hand : null;
             SetEngineTooltip(string.IsNullOrWhiteSpace(detail) ? tooltip : tooltip + "\n" + detail);
         }
 
@@ -757,14 +837,26 @@ namespace SoulLink.Views
             try
             {
                 var (state, detail, tooltip) = await Task.Run(InspectEngine).ConfigureAwait(false);
-                if (!AgentSync.RequiresUpdate(state)) _engineUpdateNote = "";
+                bool needsUpdate = AgentSync.RequiresUpdate(state);
+                if (!needsUpdate && state != EngineState.NotRunning) _engineUpdateNote = "";
                 else if (SystemLauncher.IsElevated && DateTime.UtcNow >= _engineRetryAfterUtc)
                 {
-                    await Dispatcher.InvokeAsync(() => RenderEngine(state, "正在更新引擎组件…", tooltip));
-                    var (ok, message) = await AgentSync.RepairAsync(allowElevation: false).ConfigureAwait(false);
-                    _engineUpdateNote = message;
+                    bool ok = true;
+                    if (needsUpdate)
+                    {
+                        await Dispatcher.InvokeAsync(() => RenderEngine(state, "正在更新引擎组件…", tooltip));
+                        (ok, _engineUpdateNote) = await AgentSync.RepairAsync(allowElevation: false).ConfigureAwait(false);
+                        (state, detail, tooltip) = await Task.Run(InspectEngine).ConfigureAwait(false);
+                    }
+                    if (ok && state == EngineState.NotRunning && App.Config.Settings.UseBrokerChannel)
+                    {
+                        await Dispatcher.InvokeAsync(() => RenderEngine(state, "正在启动 Broker 服务…", tooltip));
+                        var (started, message) = await AgentSync.StartInstalledBrokerAsync().ConfigureAwait(false);
+                        if (!started && _engineUpdateNote != message) LogBus.Warn("启动 Broker 服务失败", message);
+                        (ok, _engineUpdateNote) = (started, message);
+                        (state, detail, tooltip) = await Task.Run(InspectEngine).ConfigureAwait(false);
+                    }
                     _engineRetryAfterUtc = ok ? DateTime.MinValue : DateTime.UtcNow.AddMinutes(2);
-                    (state, detail, tooltip) = await Task.Run(InspectEngine).ConfigureAwait(false);
                 }
 
                 string shown = _engineUpdateNote.Length > 0 ? detail + "。 " + _engineUpdateNote : detail;
@@ -1249,8 +1341,6 @@ namespace SoulLink.Views
         {
             _closingToTray = true;
             _automationScheduler?.Dispose();
-            // ★ 3.2.3：定期检查更新的节拍也要停掉，否则退出后 TickHub 还留着这项订阅。
-            try { _updateTimer?.Dispose(); _updateTimer = null; } catch { }
             try { ConsoleView.DisposeConsoles(); } catch { }
             Close();
         }
@@ -1297,6 +1387,7 @@ namespace SoulLink.Views
             if (tag != "overview" && _activePage == "overview") OverviewView.OnPageDeactivated();
             if (tag != "datacenter" && _activePage == "datacenter") DataCenterView.OnPageDeactivated();
             if (tag != "feedback" && _activePage == "feedback") FeedbackView.OnPageDeactivated();
+            if (tag != "settings" && _activePage == "settings") SettingsView.OnPageDeactivated();
 
             // ★ 离开控制台页必须先退全屏：全屏下导航已收纳，但自动化/热键仍可能
             //   触发切页——那样其它页面会在全屏窗口里铺开且没有返回入口。
@@ -1350,7 +1441,10 @@ namespace SoulLink.Views
                 case "procs": ProcsView.Activate(); break;
                 case "cli": CliView.Activate(); break;
                 case "feedback": FeedbackView.OnPageActivated(); break;
-                case "settings": SettingsView.Activate(); break;
+                case "settings":
+                    SettingsView.Activate();
+                    SettingsView.OnPageActivated();
+                    break;
                 default: LaunchView.Activate(); break;
             }
         }

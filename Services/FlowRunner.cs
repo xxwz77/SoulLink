@@ -430,7 +430,7 @@ namespace SoulLink.Services
             var value = hit?.State ?? ScriptGroupState.Never;
             return expect switch { "never" => value == ScriptGroupState.Never, "running" => value == ScriptGroupState.Running,
                 "finished" or "done" => value == ScriptGroupState.Finished,
-                "failed" => value == ScriptGroupState.Failed || value == ScriptGroupState.Cancelled || value == ScriptGroupState.Interrupted, _ => false };
+                "failed" => hit?.CountsAsFailure == true, _ => false };
         }
 
         private static FlowActionResult? PreviousAction(AutomationFlow flow, FlowNode contact)

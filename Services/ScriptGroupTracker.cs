@@ -17,7 +17,7 @@ namespace SoulLink.Services
         Failed = 3,
         /// <summary>被取消（取消执行配置组）。</summary>
         Cancelled = 4,
-        /// <summary>只有开始，没有自己的收尾；后续其它配置组已开始，视为中断而非执行中。</summary>
+        /// <summary>用户主动中断，或后续配置组已开始而本组没有正常收尾。</summary>
         Interrupted = 5
     }
 
@@ -38,6 +38,9 @@ namespace SoulLink.Services
         public string Detail = "";
         /// <summary>时间来自日志事件，而不是程序后来读到它的时间。</summary>
         public bool TimeIsExact;
+
+        internal bool CountsAsFailure => State is ScriptGroupState.Failed or ScriptGroupState.Cancelled
+            || (State == ScriptGroupState.Interrupted && !BgiLogParser.IsRequestedInterruption(Detail));
 
         /// <summary>耗时；未结束返回空。</summary>
         public TimeSpan? Duration
@@ -172,6 +175,11 @@ namespace SoulLink.Services
                             case BgiGroupEventKind.Cancel:
                                 run.State = ScriptGroupState.Cancelled;
                                 run.EndedAt = at;
+                                break;
+                            case BgiGroupEventKind.Interrupt:
+                                run.State = ScriptGroupState.Interrupted;
+                                run.EndedAt = at;
+                                run.Detail = e.Result;
                                 break;
                         }
                     }

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Text.Json;
+using SoulLink.Services;
 
 namespace SoulLink.TaskEdit
 {
@@ -45,6 +46,11 @@ namespace SoulLink.TaskEdit
         /// <summary>持久化会话令牌（cookie 值）。</summary>
         internal string WebAuthToken { get; private set; } = "";
 
+        private bool? WebAccessEnabled { get; set; }
+
+        internal bool MayListen(int port, bool managed = false)
+            => WebAccessPolicy.IsEnabled(managed ? true : WebAccessEnabled, port, WebPassword);
+
         /// <summary>config.json 的绝对路径（日志里可以给用户看，不含任何凭据）。</summary>
         internal string ConfigPath { get; private set; } = "";
 
@@ -55,49 +61,46 @@ namespace SoulLink.TaskEdit
         /// 读取配置。
         /// </summary>
         /// <param name="internalPort">主程序告知的内部端口；0 = 未知（反代会直接降级报错）。</param>
-        internal static ServiceConfig Load(int internalPort)
+        internal static ServiceConfig Load(int internalPort, ManagedWebAuthentication? authentication = null)
         {
             var cfg = new ServiceConfig { InternalPort = internalPort };
-            string dir = SoulLink.Services.AppIdentity.DataDir;
-            cfg.ConfigPath = Path.Combine(dir, "config.json");
+            var explicitConfig = Environment.GetEnvironmentVariable("SOULLINK_CONFIG");
+            string portable = Path.Combine(SoulLink.Services.AppIdentity.ExeDir, "config.portable.json");
+            cfg.ConfigPath = !string.IsNullOrWhiteSpace(explicitConfig) ? Path.GetFullPath(explicitConfig)
+                : File.Exists(portable) ? portable : Path.Combine(SoulLink.Services.AppIdentity.DataDir, "config.json");
 
             string json = "";
             try
             {
                 if (File.Exists(cfg.ConfigPath)) json = File.ReadAllText(cfg.ConfigPath, Encoding.UTF8);
-                else
-                {
-                    // 便携模式：SOULLINK_CONFIG 可指向任意位置（与主程序 ConfigStore 同一规则）
-                    string env = Environment.GetEnvironmentVariable("SOULLINK_CONFIG") ?? "";
-                    if (!string.IsNullOrWhiteSpace(env) && File.Exists(env))
-                    { json = File.ReadAllText(env, Encoding.UTF8); cfg.ConfigPath = env; }
-                }
             }
             catch (Exception ex)
             {
                 cfg.Warnings.Add("读取 config.json 失败：" + ex.GetType().Name);
             }
 
-            if (json.Length == 0) { cfg.Warnings.Add("config.json 不存在或为空：" + cfg.ConfigPath); return cfg; }
-
-            try
+            if (json.Length == 0) cfg.Warnings.Add("config.json 不存在或为空：" + cfg.ConfigPath);
+            else try
             {
                 using var doc = JsonDocument.Parse(json);
                 if (!doc.RootElement.TryGetProperty("settings", out var s) &&
                     !doc.RootElement.TryGetProperty("Settings", out s))
-                { cfg.Warnings.Add("config.json 里没有 settings 节点"); return cfg; }
-
-                cfg.WebPort = Int(s, "webPort");
-                cfg.WebPassword = Str(s, "webPassword");
-                cfg.WebAuthToken = Str(s, "webAuthToken");
-
-                // 内部端口也可以由主程序写进配置（作为参数之外的兜底通道）
-                if (cfg.InternalPort <= 0) cfg.InternalPort = Int(s, "webInternalPort");
+                    cfg.Warnings.Add("config.json 里没有 settings 节点");
+                else
+                {
+                    cfg.WebPort = Int(s, "webPort");
+                    cfg.WebAccessEnabled = Boolean(s, "webAccessEnabled");
+                    cfg.WebPassword = Str(s, "webPassword");
+                    cfg.WebAuthToken = Str(s, "webAuthToken");
+                    if (cfg.InternalPort <= 0) cfg.InternalPort = Int(s, "webInternalPort");
+                }
             }
-            catch (JsonException)
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException)
             {
                 cfg.Warnings.Add("config.json 格式无效");
             }
+            cfg.WebPassword = authentication?.Password ?? Environment.GetEnvironmentVariable("SOULLINK_WEB_PASSWORD") ?? cfg.WebPassword;
+            if (authentication != null) cfg.WebAuthToken = authentication.Token;
             return cfg;
         }
 
@@ -150,6 +153,16 @@ namespace SoulLink.TaskEdit
                 if (p.Value.ValueKind == JsonValueKind.String) return p.Value.GetString() ?? "";
             }
             return "";
+        }
+
+        private static bool? Boolean(JsonElement parent, string name)
+        {
+            foreach (var property in parent.EnumerateObject())
+            {
+                if (!string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase)) continue;
+                return property.Value.ValueKind == JsonValueKind.True;
+            }
+            return null;
         }
     }
 }

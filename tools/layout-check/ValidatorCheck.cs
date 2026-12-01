@@ -60,7 +60,9 @@ public static class ValidatorCheck
 
         var queueField = FlowNodeCatalog.Get(FlowNodeType.ActStartGroups)!.Params.Single(p => p.Key == "bgiQueueMode");
         Check(queueField.Options.SequenceEqual(new[] { "打断立即执行|Preempt" })
-            && queueField.Hint == "茶包版不重启 BGI 切换任务", "茶包助手接口目录只提供打断模式");
+            && queueField.Hint == FlowNodeCatalog.BgiQueueHint
+            && queueField.Hint.Contains("此方式会干扰茶包助手运行。联机前等待时请勿使用。", StringComparison.Ordinal),
+            "茶包助手接口目录只提供打断模式并提示联机前等待");
         var legacyQueue = new AutomationFlow();
         legacyQueue.Nodes.Add(new FlowNode { Id = "bgi", Kind = FlowNodeKind.Action, Type = FlowNodeType.ActStartGroups,
             Params = new() { ["bgiQueueMode"] = "AfterGroup", ["bgiQueueResumeAfterPreempt"] = "true" } });

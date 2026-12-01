@@ -44,17 +44,16 @@ namespace SoulLink.TaskEdit
         /// 反代时会以 <c>soullink_sid=&lt;token&gt;</c> 注入，让主程序把本服务当作已认证来源。
         /// 空 = 未读到（主程序可能还没生成），此时不带 Cookie，靠主程序自身的判断。
         /// </summary>
-        private volatile string _upstreamToken;
+        private readonly Func<string> _getUpstreamToken;
 
-        internal ReverseProxy(int internalPort, string upstreamToken = null)
+        internal ReverseProxy(int internalPort, Func<string> getUpstreamToken)
         {
             _internalPort = internalPort;
             _baseUrl = internalPort > 0 ? "http://127.0.0.1:" + internalPort : "";
-            _upstreamToken = (upstreamToken ?? "").Trim();
+            _getUpstreamToken = getUpstreamToken;
         }
 
-        /// <summary>更新主程序令牌（配置热重载/主程序重新生成 token 后调用）。</summary>
-        internal void SetUpstreamToken(string token) => _upstreamToken = (token ?? "").Trim();
+        private string UpstreamToken => (_getUpstreamToken() ?? "").Trim();
 
         internal bool HasBackend => _internalPort > 0;
 
@@ -73,7 +72,7 @@ namespace SoulLink.TaskEdit
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get,
                     baseUrl + "/api/web-stream-source?account=" + Uri.EscapeDataString(account));
-                string token = _upstreamToken;
+                string token = UpstreamToken;
                 if (token.Length != 0)
                     request.Headers.TryAddWithoutValidation("Cookie", UpstreamCookieName + "=" + token);
                 using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
@@ -134,7 +133,7 @@ namespace SoulLink.TaskEdit
 
         internal string EditorState(string account, string root)
         {
-            string url = _baseUrl, token = _upstreamToken;
+            string url = _baseUrl, token = UpstreamToken;
             if (url.Length == 0 || token.Length == 0) return "unknown";
             try
             {
@@ -255,7 +254,7 @@ namespace SoulLink.TaskEdit
             //   与主程序 EnsureAuthToken() 是同一个值（主程序首次生成后落盘）。
             try
             {
-                string token = _upstreamToken ?? "";
+                string token = UpstreamToken;
                 if (token.Length > 0)
                     request.Headers.TryAddWithoutValidation("Cookie", UpstreamCookieName + "=" + token);
             }

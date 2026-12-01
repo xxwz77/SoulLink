@@ -5,6 +5,14 @@ using SoulLink.Services;
 
 namespace SoulLink.Models
 {
+    public enum BgiAfterUpdateMode { None, ResumeOriginal, StartOneDragon, StartGroup }
+
+    public sealed record BgiAfterUpdateAction(string ExePath = "", BgiAfterUpdateMode Mode = BgiAfterUpdateMode.None,
+        string TaskName = "")
+    {
+        internal bool StartsTask => Mode != BgiAfterUpdateMode.None;
+    }
+
     /// <summary>动作类型</summary>
     public enum ActionKind
     {
@@ -325,7 +333,7 @@ namespace SoulLink.Models
         }
     }
 
-    public class AppSettings
+    public class AppSettings : IJsonOnDeserialized
     {
         public string FeedbackNickname { get; set; } = "";
         public string[] FeedbackDevelopers { get; set; } = Array.Empty<string>();
@@ -597,6 +605,29 @@ namespace SoulLink.Models
         public bool BgiDeleteDownloadedPackageAfterSuccess { get; set; }
         public Dictionary<string, bool> BgiUpdateUserVisibility { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public List<string> BgiUpdateDeselectedUsers { get; set; } = new();
+        public Dictionary<string, BgiAfterUpdateAction> BgiUpdateActions { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+        internal BgiAfterUpdateAction GetBgiUpdateAction(string userName, string exePath)
+        {
+            string key = userName.Trim().ToUpperInvariant();
+            if (BgiUpdateActions == null || !BgiUpdateActions.TryGetValue(key, out var value) || value == null
+                || !Enum.IsDefined(value.Mode)
+                || !string.Equals(value.ExePath, BgiPathResolver.Normalize(exePath), StringComparison.OrdinalIgnoreCase)
+                || ((value.Mode is BgiAfterUpdateMode.StartOneDragon or BgiAfterUpdateMode.StartGroup)
+                    && (string.IsNullOrEmpty(value.TaskName) || !BgiEditorRuntime.SafeName(value.TaskName))))
+                return new BgiAfterUpdateAction();
+            return value;
+        }
+
+        internal void SetBgiUpdateAction(string userName, BgiAfterUpdateAction action)
+        {
+            string key = userName.Trim().ToUpperInvariant();
+            var actions = BgiUpdateActions ??= new(StringComparer.OrdinalIgnoreCase);
+            if (action.Mode == BgiAfterUpdateMode.None)
+                actions.Remove(key);
+            else
+                actions[key] = action with { ExePath = BgiPathResolver.Normalize(action.ExePath) };
+        }
 
         /// <summary>
         /// 发车前是否关闭原神（按账号独立）。
@@ -751,7 +782,21 @@ namespace SoulLink.Models
         //  用户需求：「在设置里填写个端口号，ip+端口号可以打开网页」
         //  用途：手机等设备通过局域网访问录制回放、实时画面。
 
-        /// <summary>网页服务端口。0 = 不启动（默认关闭，避免无谓监听）。</summary>
+        private bool? _webAccessEnabled;
+
+        /// <summary>网页入口是否开启。关闭时保留端口和口令。</summary>
+        public bool WebAccessEnabled
+        {
+            get => _webAccessEnabled == true;
+            set => _webAccessEnabled = value;
+        }
+
+        [JsonIgnore] internal bool IsWebAccessEnabled => WebAccessPolicy.IsEnabled(WebAccessEnabled, WebPort, WebPassword);
+
+        void IJsonOnDeserialized.OnDeserialized()
+            => _webAccessEnabled = WebAccessPolicy.IsEnabled(_webAccessEnabled, WebPort, WebPassword);
+
+        /// <summary>保存的网页访问端口。</summary>
         public int WebPort { get; set; } = 0;
 
         /// <summary>
@@ -783,7 +828,7 @@ namespace SoulLink.Models
         /// </summary>
         public int WebInternalPort { get; set; } = 0;
 
-        /// <summary>网页访问是否需要口令（空 = 不需要）。局域网内可选。</summary>
+        /// <summary>开启网页访问所需的访问口令。</summary>
         public string WebPassword { get; set; } = "";
 
         /// <summary>

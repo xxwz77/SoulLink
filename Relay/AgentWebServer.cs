@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.WebSockets;
@@ -236,6 +237,12 @@ namespace SoulLink.Relay
             var req = ctx.Request;
             string path = req.Url?.AbsolutePath ?? "/";
 
+            if (Services.WebDirect.IsCloudVideoPath(path))
+            {
+                await HandleCloudVideoAsync(ctx, path).ConfigureAwait(false);
+                return;
+            }
+
             // ── CORS 收口（2026-11-23）：不再用 `*` ──
             //   `*` 会让任意来源网页（含恶意站）跨源调 /api/input 注入键鼠。
             //   改为只回显「与请求 Host 同主机」或本机回环地址的 Origin，
@@ -276,6 +283,7 @@ namespace SoulLink.Relay
 
             if (path == "/api/info")
             {
+                var video = CloudSessionVideo.Diagnostics;
                 // ★ P1-A2：回显真实抓屏几何（尺寸 + 虚拟桌面原点），供网页端与 norm() 基准自检
                 //   （对比 canvas 尺寸 vs 抓屏尺寸，不一致即提示「坐标基准不一致」）。
                 bool geo = SessionRecorder.TryGetCaptureGeometry(out int geoW, out int geoH, out int geoX, out int geoY);
@@ -287,6 +295,7 @@ namespace SoulLink.Relay
                     pid = Environment.ProcessId,
                     port = _port,
                     remoteControlEnabled = SessionRecorder.RemoteControlEnabled,
+                    cloudEncoding = !string.IsNullOrEmpty(_token),
                     // ★ P0 传输层：流协议版本。网页端据此决定 /stream 是否带 v=2（帧边界）。
                     streamVersion = StreamProtocolVersion,
                     // ★ 当前实际生效的抓屏后端（DXGI-DDA / WGC / BitBlt），网页端用于「配置的 vs 实际」对照显示。
@@ -305,7 +314,12 @@ namespace SoulLink.Relay
             //     configuredFps = 用户配置的目标帧率（StreamFps/RecordFps 里当前生效的那个）
             //     actualFps     = 最近 Ring 内真实帧的时间跨度算出的**实测**帧率
             configuredFps = SessionRecorder.CurrentFps,
-            actualFps = SessionRecorder.MeasuredFps
+            actualFps = SessionRecorder.MeasuredFps,
+            liveVideoStage = SessionRecorder.LiveDiagnosticStage,
+            cloudVideoStage = video.Stage,
+            cloudCaptureBackend = video.Backend,
+            cloudWidth = video.Width,
+            cloudHeight = video.Height
                 }).ConfigureAwait(false);
                 return;
             }
@@ -463,6 +477,92 @@ namespace SoulLink.Relay
             }
         }
 
+        private static async Task HandleCloudVideoAsync(HttpListenerContext ctx, string path)
+        {
+            var request = ctx.Request;
+            var address = request.RemoteEndPoint?.Address;
+            if (address?.IsIPv4MappedToIPv6 == true) address = address.MapToIPv4();
+            if (address == null || !IPAddress.IsLoopback(address) || request.Headers["Origin"] != null ||
+                string.IsNullOrEmpty(_token) ||
+                !string.Equals(request.Headers[WebDirectTokenHeader], _token, StringComparison.Ordinal))
+            {
+                await WriteText(ctx, 403, "云端编码入口仅接受本机代理调用。").ConfigureAwait(false);
+                return;
+            }
+            if (!SessionRecorder.RemoteControlEnabled)
+            {
+                await WriteText(ctx, 403, "网页远控已关闭").ConfigureAwait(false);
+                return;
+            }
+
+            bool stream = path == Services.WebDirect.CloudVideoPath;
+            bool idr = path == Services.WebDirect.CloudIdrPath;
+            if (request.HttpMethod != (stream ? "GET" : "POST") || request.HasEntityBody)
+            {
+                await WriteText(ctx, 405, "云端编码请求方法无效。").ConfigureAwait(false);
+                return;
+            }
+            if (idr && request.QueryString.Count == 0)
+            {
+                await WriteJson(ctx, new { ok = CloudSessionVideo.RequestKeyFrame() }).ConfigureAwait(false);
+                return;
+            }
+            var query = request.QueryString;
+            var bitrates = query.GetValues("bitrateKbps");
+            var versions = query.GetValues("v");
+            if (idr || query.Count != (stream ? 2 : 1) || bitrates is not { Length: 1 } ||
+                (stream && (versions is not { Length: 1 } || versions[0] != "2")) ||
+                !int.TryParse(bitrates[0], NumberStyles.None, CultureInfo.InvariantCulture, out int bitrate) ||
+                bitrate is < CloudSessionVideo.MinBitrateKbps or > CloudSessionVideo.MaxBitrateKbps)
+            {
+                await WriteText(ctx, 400, "云端编码参数无效。").ConfigureAwait(false);
+                return;
+            }
+            if (stream) await WriteCloudVideoAsync(ctx, bitrate).ConfigureAwait(false);
+            else await WriteJson(ctx, new { ok = CloudSessionVideo.SetBitrate(bitrate) }).ConfigureAwait(false);
+        }
+
+        private static async Task WriteCloudVideoAsync(HttpListenerContext ctx, int bitrate)
+        {
+            using var viewer = CloudSessionVideo.Subscribe(bitrate);
+            if (viewer == null)
+            {
+                await WriteText(ctx, 503, "云端编码暂不可用。").ConfigureAwait(false);
+                return;
+            }
+
+            ActiveStreams.TryAdd(ctx.Response, 0);
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_cts?.Token ?? CancellationToken.None);
+            try
+            {
+                lifetime.CancelAfter(TimeSpan.FromSeconds(10));
+                byte[]? frame = await viewer.ReadAsync(lifetime.Token).ConfigureAwait(false);
+                if (frame == null || !SessionRecorder.RemoteControlEnabled)
+                {
+                    await WriteText(ctx, 503, "云端编码尚未就绪。").ConfigureAwait(false);
+                    return;
+                }
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = "video/h264";
+                ctx.Response.Headers["Cache-Control"] = "no-store, no-cache";
+                ctx.Response.SendChunked = true;
+                var output = ctx.Response.OutputStream;
+                do
+                {
+                    lifetime.CancelAfter(TimeSpan.FromSeconds(10));
+                    await WriteFramedAsync(output, frame, lifetime.Token).ConfigureAwait(false);
+                    await output.FlushAsync(lifetime.Token).ConfigureAwait(false);
+                    frame = await viewer.ReadAsync(lifetime.Token).ConfigureAwait(false);
+                } while (frame != null && SessionRecorder.RemoteControlEnabled);
+            }
+            catch (Exception error) when (error is OperationCanceledException or IOException or HttpListenerException or ObjectDisposedException) { }
+            finally
+            {
+                ActiveStreams.TryRemove(ctx.Response, out _);
+                try { ctx.Response.Close(); } catch (Exception) { }
+            }
+        }
+
         private static async Task WriteStreamAsync(HttpListenerContext ctx)
         {
             if (!SessionRecorder.TrySubscribe(out int viewerId, out byte[]? initial, out string error))
@@ -557,15 +657,15 @@ namespace SoulLink.Relay
         /// 写一帧：4 字节大端长度前缀 + 帧数据（帧边界语义，/stream?v=2）。
         /// 长度前缀每帧一个独立 4 字节缓冲（多 viewer 并发写不能用共享静态缓冲，会互相覆盖）。
         /// </summary>
-        private static async Task WriteFramedAsync(Stream stream, byte[] data)
+        private static async Task WriteFramedAsync(Stream stream, byte[] data, CancellationToken ct = default)
         {
             byte[] len = new byte[4];
             len[0] = (byte)(data.Length >> 24);
             len[1] = (byte)(data.Length >> 16);
             len[2] = (byte)(data.Length >> 8);
             len[3] = (byte)data.Length;
-            await stream.WriteAsync(len, 0, 4).ConfigureAwait(false);
-            await stream.WriteAsync(data, 0, data.Length).ConfigureAwait(false);
+            await stream.WriteAsync(len, 0, 4, ct).ConfigureAwait(false);
+            await stream.WriteAsync(data, 0, data.Length, ct).ConfigureAwait(false);
         }
 
         /// <summary>

@@ -4,6 +4,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace SoulLink.TaskEdit
 {
@@ -53,7 +54,7 @@ namespace SoulLink.TaskEdit
                 Console.WriteLine("[TaskEdit] config=" + probe.ConfigPath);
                 Console.WriteLine("[TaskEdit] webPort=" + port + "  internalPort=" + probe.InternalPort);
                 foreach (string w in probe.Warnings) Console.WriteLine("[TaskEdit] 警告：" + w);
-                if (port <= 0) { Console.WriteLine("[TaskEdit] WebPort=0（未启用网页）"); return 3; }
+                if (!probe.MayListen(port)) { Console.WriteLine("[TaskEdit] 网页访问未开启，或缺少有效端口及访问口令。"); return 3; }
                 bool free = IsPortFree(port);
                 Console.WriteLine("[TaskEdit] 端口 " + port + (free ? " 可用" : " 已被占用"));
                 return free ? 0 : 4;
@@ -72,35 +73,23 @@ namespace SoulLink.TaskEdit
                     return 5;
                 }
 
-                var config = ServiceConfig.Load(opts.InternalPort);
+                string? managed = Environment.GetEnvironmentVariable(ManagedWebAuthentication.EnvironmentName);
+                var authentication = managed == null ? null : ManagedWebAuthentication.Decode(managed);
+                if (authentication != null)
+                    Environment.SetEnvironmentVariable(ManagedWebAuthentication.EnvironmentName, null);
+                var config = ServiceConfig.Load(opts.InternalPort, authentication);
                 if (opts.Port > 0) configOverridePort(config, opts.Port);
 
                 Console.WriteLine("[TaskEdit] 配置：" + config.ConfigPath);
                 foreach (string w in config.Warnings) Console.WriteLine("[TaskEdit] 警告：" + w);
 
-                if (config.WebPort <= 0)
+                if (!config.MayListen(config.WebPort, authentication != null))
                 {
-                    Console.WriteLine("[TaskEdit] WebPort=0（未启用网页），本服务不启动。");
-                    Console.WriteLine("           请在主程序「应用设置」里填写网页端口后重试。");
+                    Console.WriteLine("[TaskEdit] 网页访问未开启，或缺少有效端口及访问口令。");
                     return 3;
                 }
 
-                var auth = new AuthGate(config.WebPassword, config.WebAuthToken, out bool generated);
-                if (generated)
-                {
-                    // ★ 首次启动生成的一次性令牌：打印到控制台（用户在本机看得到），
-                    //   并尝试写回 config.json，否则重启后又要重新生成。
-                    Console.WriteLine("");
-                    Console.WriteLine("  ┌──────────────────────────────────────────────────────────┐");
-                    Console.WriteLine("  │ 首次启动：已生成访问令牌（远程访问时输入它）              │");
-                    Console.WriteLine("  │ " + auth.GeneratedToken.PadRight(56) + " │");
-                    Console.WriteLine("  └──────────────────────────────────────────────────────────┘");
-                    Console.WriteLine("");
-                    if (config.TryPersistAuthToken(auth.GeneratedToken))
-                        Console.WriteLine("[TaskEdit] 令牌已写入 config.json（settings.webAuthToken）");
-                    else
-                        Console.WriteLine("[TaskEdit] ⚠ 令牌未能写回配置：下次启动会重新生成，请手动记录");
-                }
+                var auth = new AuthGate(config.WebPassword, config.WebAuthToken, out _, authentication != null);
 
                 using var quit = new ManualResetEventSlim(false);
                 using var parent = opts.ParentPid > 0 ? Process.GetProcessById(opts.ParentPid) : null;
@@ -111,8 +100,13 @@ namespace SoulLink.TaskEdit
                     parent.EnableRaisingEvents = true;
                 }
 
-                var server = new TaskEditServer(config, auth) { ConfigureFirewall = !opts.NoFirewall };
+                var server = new TaskEditServer(config, auth, authentication != null) { ConfigureFirewall = !opts.NoFirewall };
                 if (!server.Start()) return 6;
+                if (authentication != null)
+                {
+                    Console.WriteLine(ManagedWebAuthentication.ReadySignal);
+                    _ = Task.Run(() => ReadAuthenticationUpdates(server, quit));
+                }
 
                 // ── 优雅退出：Ctrl+C / Ctrl+Break / 进程关闭 ──
                 Console.CancelKeyPress += (_, e) =>
@@ -144,6 +138,27 @@ namespace SoulLink.TaskEdit
             {
                 try { mutex?.ReleaseMutex(); } catch { }
                 try { mutex?.Dispose(); } catch { }
+            }
+        }
+
+        private static async Task ReadAuthenticationUpdates(TaskEditServer server, ManualResetEventSlim quit)
+        {
+            try
+            {
+                while (await Console.In.ReadLineAsync().ConfigureAwait(false) is { } line)
+                {
+                    var settings = ManagedWebAuthentication.Decode(line);
+                    if (string.IsNullOrWhiteSpace(settings.Password)) return;
+                    server.ApplyAuthentication(settings);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or System.Text.Json.JsonException)
+            {
+                Console.Error.WriteLine("[TaskEdit] 网页鉴权配置同步中断，停止对外监听。");
+            }
+            finally
+            {
+                try { quit.Set(); } catch (ObjectDisposedException) { }
             }
         }
 

@@ -88,6 +88,18 @@ namespace SoulLink.Services
             catch { }
         }
 
+        internal static void Remove(int port)
+        {
+            if (port is < 1024 or > 65535) return;
+            try
+            {
+                if (AnyProfileEnabled())
+                    Run("netsh.exe", "advfirewall firewall delete rule name=\"" + RuleName +
+                        "\" protocol=TCP localport=" + port);
+            }
+            catch { }
+        }
+
         /// <summary>是否有任何一个防火墙配置档是开着的（全关就不用管）。</summary>
         private static bool AnyProfileEnabled()
         {

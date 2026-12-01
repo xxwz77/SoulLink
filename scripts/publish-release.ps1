@@ -1,13 +1,15 @@
 #requires -Version 7
 [CmdletBinding()]
 param(
-    [string]$OutputDirectory = (Join-Path $PWD 'artifacts/github-release'),
+    [string]$OutputDirectory = (Join-Path $PWD 'artifacts/windows-release'),
     [string]$Tag,
+    [string]$WindowsUpdateSourceFile,
     [switch]$ValidateNotesOnly
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $output = [IO.Path]::GetFullPath($OutputDirectory)
+$sourceFile = if ($WindowsUpdateSourceFile) { [IO.Path]::GetFullPath($WindowsUpdateSourceFile) } else { $null }
 $work = $null
 
 function Build-Package([string]$Project, [string]$Destination, [string[]]$Additional = @()) {
@@ -55,6 +57,18 @@ function Assert-Version([string]$Path, [string]$Name, [string]$Version) {
     }
 }
 
+function Write-WindowsUpdateSource([string]$InputFile, [string]$Destination) {
+    $settings = Get-Content -LiteralPath $InputFile -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+    [uri]$endpoint = $null
+    if ($settings -isnot [System.Collections.IDictionary] -or $settings.Count -ne 1 -or $settings.endpoint -isnot [string] -or
+        ![Uri]::TryCreate($settings.endpoint, [UriKind]::Absolute, [ref]$endpoint) -or
+        $endpoint.Scheme -ne 'https' -or !$endpoint.Host -or $endpoint.UserInfo -or
+        $endpoint.AbsolutePath -ne '/' -or $endpoint.Query -or $endpoint.Fragment) {
+        throw '默认更新源配置必须只包含 HTTPS 根地址。'
+    }
+    @{ endpoint = $endpoint.AbsoluteUri } | ConvertTo-Json -Compress | Set-Content -LiteralPath $Destination -Encoding utf8NoBOM
+}
+
 Push-Location $root
 try {
     $version = Get-Version SoulLink.csproj
@@ -100,6 +114,7 @@ try {
     Copy-Required 'scripts/check-runtime.ps1' "$core/tools"
     Set-Content -LiteralPath "$core/tools/SoulLink.InstallLayout.version" -Value '1' -Encoding ascii
     Copy-Required 'docs/web-index.html' $core
+    if ($sourceFile) { Write-WindowsUpdateSource $sourceFile (Join-Path $core 'windows-update-source.json') }
     Copy-Required "$built/updater/SoulLink.Updater.exe" $core
     Copy-Required "$built/rescue/sl-rescue.exe" "$core/tools"
     Copy-Required "$built/watchdog/sl-watchdog.exe" "$core/tools"

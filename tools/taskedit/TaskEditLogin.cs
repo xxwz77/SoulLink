@@ -32,10 +32,11 @@ namespace SoulLink.TaskEdit
             }
             supplied = supplied.Length > 0 ? supplied : (ctx.Request.QueryString["pw"] ?? "");
 
-            string err = _auth.TryLogin(ctx, supplied);
+            var auth = _auth;
+            string err = auth.TryLogin(ctx, supplied);
             if (err == null)
             {
-                _auth.IssueCookie(ctx);
+                auth.IssueCookie(ctx);
                 await WriteJsonAsync(ctx, "{\"ok\":true}").ConfigureAwait(false);
                 return;
             }

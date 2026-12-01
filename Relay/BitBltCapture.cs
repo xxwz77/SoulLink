@@ -16,6 +16,11 @@ namespace SoulLink.Relay
     /// </summary>
     internal sealed class BitBltCapture : IScreenCapture
     {
+        private readonly bool _reuseBgraBuffer;
+        private byte[]? _bgraBuffer;
+
+        internal BitBltCapture(bool reuseBgraBuffer = false) => _reuseBgraBuffer = reuseBgraBuffer;
+
         public string Name => "BitBlt";
         public long FrameSequence => 0;
 
@@ -162,7 +167,9 @@ namespace SoulLink.Relay
                 var bd = copy.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
                 try
                 {
-                    var pixels = new byte[w * h * 4];
+                    int size = w * h * 4;
+                    var pixels = _reuseBgraBuffer && _bgraBuffer?.Length == size ? _bgraBuffer : new byte[size];
+                    if (_reuseBgraBuffer) _bgraBuffer = pixels;
                     for (int y = 0; y < h; y++)
                         Marshal.Copy(IntPtr.Add(bd.Scan0, y * bd.Stride), pixels, y * w * 4, w * 4);
                     width = w; height = h;

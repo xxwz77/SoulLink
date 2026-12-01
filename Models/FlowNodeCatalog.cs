@@ -46,6 +46,7 @@ namespace SoulLink.Models
     /// <summary>所有触点与 OUT 的唯一目录。旧 Trig 别名指向同一数据源，不产生重复菜单。</summary>
     public static class FlowNodeCatalog
     {
+        public const string BgiQueueHint = "茶包版切换任务时保持 BGI 运行。此方式会干扰茶包助手运行。联机前等待时请勿使用。";
         internal const string BgiQueueModeKey = "bgiQueueMode";
         internal const string BgiQueueResumeKey = "bgiQueueResumeAfterPreempt";
         internal const string BgiQueueOff = "Off";
@@ -59,7 +60,7 @@ namespace SoulLink.Models
             => new(){Key=key,Label=label,Default=value,Kind=kind,Hint=hint,Required=required,Options=options.ToList()};
         internal static bool IsBgiAssistantEnabled(string mode) => mode is BgiQueuePreempt or BgiQueueNormal or BgiQueueAfterGroup;
         private static FlowParamDef BgiQueueOption() => P(BgiQueueModeKey, "茶包助手接口",
-            BgiQueueOff, FlowParamKind.BgiQueueMode, "茶包版不重启 BGI 切换任务", false, "打断立即执行|Preempt");
+            BgiQueueOff, FlowParamKind.BgiQueueMode, BgiQueueHint, false, "打断立即执行|Preempt");
         private static void D(FlowNodeType type,FlowNodeKind kind,string title,string desc,string glyph="\uE8B7",params FlowParamDef[] ps)
         {
             try

@@ -828,15 +828,26 @@ namespace SoulLink.Services
                 }
 
                 if (BgiLogParser.TryReadBgiVersion(line, out bool teaBag)) clock.TeaBagVersion = teaBag;
-                ScanErrBlock(user, errors, line, lineMs, level, stamp.Success, srcFile, lineStart, events,
-                    clock.TeaBagVersion == true);
+                if (logLine.IsInterruptionCleanup)
+                {
+                    if (stamp.Success && errors.InBlock) FlushErrBlock(user, errors, events);
+                    errors.InBlock = errors.PendingException = false;
+                    errors.Detail.Clear();
+                }
+                else
+                {
+                    ScanErrBlock(user, errors, line, lineMs, level, stamp.Success, srcFile, lineStart, events,
+                        clock.TeaBagVersion == true);
+                }
 
                 int firstEvent = events.Count;
                 var anchor = ScanAnchors(user, line, logLine.Pick, lineMs, lineStart, srcFile, events, rawChunkOffset,
-                    errors.InBlock && errors.TeaBagError);
+                    errors.InBlock && errors.TeaBagError, logLine.GroupEvent, logLine.InterruptionDetail);
                 for (int j = firstEvent; j < events.Count; j++) events[j].TsMs = lineMs;
 
                 // Keep the syntactic anchor even when the state machine rejects its captured values.
+                if (logLine.IsInterruptionSignal) anchor = "run_interrupt_request";
+                else if (logLine.IsInterruptionCleanup && anchor.Length == 0) anchor = "run_interrupt_cleanup";
                 ArchiveRawLine(user, logLine.Raw, line, lineStart, lineMs, level, srcFile, rawEvents,
                     rawChunkOffset, anchor, stamp, rawFileKey, sourceDay, fileSize, fileWriteTicks);
             }
@@ -864,7 +875,8 @@ namespace SoulLink.Services
 
         /// <summary>单行锚点匹配（除 ERR 块外全部边界事件）。</summary>
         private static string ScanAnchors(string user, string line, Match pick, long lineMs, int lineStart,
-            string srcFile, List<Ev> events, long chunkOffset, bool teaBagError)
+            string srcFile, List<Ev> events, long chunkOffset, bool teaBagError,
+            BgiGroupEvent? groupEvent, string? interruptionDetail)
         {
             if (line.Length == 0) return "";
             List<string>? tags = null;
@@ -896,33 +908,33 @@ namespace SoulLink.Services
                 events.Add(new Ev { Pos = lineStart, Apply = () => RunRecordStore.NotifyFeedbackLogMatch(match) });
             }
 
-            for (Match m = Tag(BgiLogParser.GroupStart.Match(line), "run_start"); m.Success; m = m.NextMatch())
+            if (groupEvent is BgiGroupEvent group)
             {
-                string g = m.Groups["g"].Value.Trim();
-                int n = int.TryParse(m.Groups["n"].Value, out int c) ? c : 0;
-                if (!ValidGroup(g)) continue;
-                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => StartGroup(user, g, n, lineMs, srcFile) });
-            }
-            for (Match m = Tag(BgiLogParser.GroupFinish.Match(line), "run_finish"); m.Success; m = m.NextMatch())
-            {
-                string g = m.Groups["g"].Value.Trim();
-                if (!ValidGroup(g)) continue;
-                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => EndGroup(user, g, "Finished", "", lineMs, srcFile) });
-            }
-            for (Match m = Tag(BgiLogParser.GroupFail.Match(line), "run_fail"); m.Success; m = m.NextMatch())
-            {
-                string g = m.Groups["g"].Value.Trim();
-                string r = m.Groups["r"].Value.Trim();
-                if (!ValidGroup(g)) continue;
-                string state = string.Equals(r, "Cancelled", StringComparison.OrdinalIgnoreCase)
-                    ? "Cancelled" : "Failed";
-                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => EndGroup(user, g, state, r, lineMs, srcFile) });
-            }
-            for (Match m = Tag(BgiLogParser.GroupCancel.Match(line), "run_cancel"); m.Success; m = m.NextMatch())
-            {
-                string g = m.Groups["g"].Value.Trim();
-                if (!ValidGroup(g)) continue;
-                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => EndGroup(user, g, "Cancelled", "Cancelled", lineMs, srcFile) });
+                AddTag(group.Kind switch
+                {
+                    BgiGroupEventKind.Start => "run_start",
+                    BgiGroupEventKind.Finish => "run_finish",
+                    BgiGroupEventKind.Cancel => "run_cancel",
+                    BgiGroupEventKind.Interrupt => "run_interrupt",
+                    _ => "run_fail",
+                });
+                if (ValidGroup(group.Name))
+                {
+                    string state = group.Kind switch
+                    {
+                        BgiGroupEventKind.Finish => "Finished",
+                        BgiGroupEventKind.Cancel => "Cancelled",
+                        BgiGroupEventKind.Interrupt => "Interrupted",
+                        _ => group.Result.Equals("Cancelled", StringComparison.OrdinalIgnoreCase) ? "Cancelled" : "Failed",
+                    };
+                    events.Add(new Ev
+                    {
+                        Pos = group.Position,
+                        Apply = group.Kind == BgiGroupEventKind.Start
+                            ? () => StartGroup(user, group.Name, group.ScriptCount, lineMs, srcFile)
+                            : () => EndGroup(user, group.Name, state, group.Result, lineMs, srcFile),
+                    });
+                }
             }
 
             for (Match m = Tag(RxScriptStart.Match(line), "script_start"); m.Success; m = m.NextMatch())
@@ -938,7 +950,7 @@ namespace SoulLink.Services
             {
                 string name = meDur.Groups["name"].Value.Trim();
                 if (name.Length > 0)
-                    events.Add(new Ev { Pos = lineStart + meDur.Index, Apply = () => EndRoute(user, name, "script", lineMs, meDur.Groups["dur"].Value) });
+                    events.Add(new Ev { Pos = lineStart + meDur.Index, Apply = () => EndRoute(user, name, "script", lineMs, meDur.Groups["dur"].Value, interruption: interruptionDetail) });
             }
             else
             {
@@ -946,7 +958,7 @@ namespace SoulLink.Services
                 {
                     string name = m.Groups["name"].Value.Trim();
                     if (name.Length == 0) continue;
-                    events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => EndRoute(user, name, null, lineMs, "") });
+                    events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => EndRoute(user, name, null, lineMs, "", interruption: interruptionDetail) });
                 }
             }
 
@@ -1610,7 +1622,9 @@ namespace SoulLink.Services
                     "Finished" => "配置组已结束，路线缺少结束日志",
                     _ => detail.Length > 0 ? detail : "配置组中断，路线缺少结束日志",
                 };
-                CloseRouteLocked(run, run.Route, "Interrupted", end, 0, boundary);
+                string routeState = run.Route.HasFailure && BgiLogParser.IsRequestedInterruption(detail)
+                    ? "Failed" : "Interrupted";
+                CloseRouteLocked(run, run.Route, routeState, end, 0, routeState == "Interrupted" ? boundary : "");
                 run.Route = null;
             }
             RunRecordStore.CloseRun(new RunClose
@@ -1805,7 +1819,8 @@ namespace SoulLink.Services
         /// 路线/脚本结束。kindHint="script"（带耗时）只关 script 窗口；
         /// kindHint=null 时：name 匹配当前 route 窗口 → 关 route；匹配 script → 关 script。
         /// </summary>
-        private static void EndRoute(string user, string name, string? kindHint, long atMs, string durText, bool completed = false)
+        private static void EndRoute(string user, string name, string? kindHint, long atMs, string durText,
+            bool completed = false, string? interruption = null)
         {
             if (!OpenRuns.TryGetValue(user, out var run) || run?.Route == null) return;
             var route = run.Route;
@@ -1813,12 +1828,13 @@ namespace SoulLink.Services
 
             long end = atMs > 0 ? atMs : NowMs();
             bool unconfirmedRetry = route.TeleportRetryPending && !completed;
-            string state = route.HasFailure ? "Failed" : unconfirmedRetry ? "Interrupted" : "Finished";
+            bool requestedInterruption = !string.IsNullOrEmpty(interruption);
+            string state = route.HasFailure ? "Failed" : requestedInterruption || unconfirmedRetry ? "Interrupted" : "Finished";
             long dur = ParseDur(durText, route.StartAtMs, end);
 
             string outcomeDetail = state switch
             {
-                "Interrupted" => BgiLogParser.UnconfirmedTeleportRetry,
+                "Interrupted" => requestedInterruption ? interruption! : BgiLogParser.UnconfirmedTeleportRetry,
                 "Finished" when route.TeleportRetried => route.TeleportRetryPending
                     ? "传送报错后路线已完成" : "传送重试成功，路线已完成",
                 _ => "",

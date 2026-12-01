@@ -32,6 +32,82 @@ Check(string.Equals(da.DirectoryOf("User"),Path.Combine(a,"User"),StringComparis
   var filtered=BgiDataCenter.ReadFiles("A",Path.Combine(a,"BetterGI.exe"));
   Check(filtered.Hotkeys.Count==1&&filtered.Hotkeys.ContainsKey("cancelTaskHotkey"),"快捷键集合不包含监听类型和启用开关");
   Check(filtered.DisplayHotkeys.Count==1&&filtered.DisplayHotkeys[0].Name=="停止当前脚本"&&filtered.DisplayHotkeys[0].Key=="F12","只输出中文功能名和明确按键");
+  try { CheckPublicTask(a); }
+  finally { Directory.Delete(root, recursive: true); }
   Console.WriteLine(fails==0?"ALL PASSED":"FAILURES="+fails);return fails;
+ }
+
+ static void CheckPublicTask(string install)
+ {
+  const int targetPid = 4120;
+  const string dragon = "BetterGenshinImpact.GameTask.OneDragon.OneDragonTask";
+  const string oldDragon = "BetterGenshinImpact.ViewModel.Pages.OneDragonFlowViewModel";
+  const string script = "BetterGenshinImpact.Service.ScriptService";
+  const string runner = "BetterGenshinImpact.GameTask.TaskRunner";
+  const string hotkey = "BetterGenshinImpact.ViewModel.Pages.HotKeyPageViewModel";
+  const string control = "BetterGenshinImpact.ViewModel.Pages.ScriptControlViewModel";
+  var now = DateTime.Now.AddMinutes(-1);
+  var start = now.AddSeconds(-5).ToUniversalTime();
+  string exe = Path.Combine(install, "BetterGI.exe");
+  string file = BgiDailyLogProbe.ExpectedPath(exe, now.Date);
+  Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+
+  string Line(int offset, string logger, string body, int? pid = null, string role = "Primary")
+  {
+   string scope = pid.HasValue ? $"[{role}:S4:P{pid}:T1] " : "";
+   return $"[{now.AddSeconds(offset):yyyy-MM-dd HH:mm:ss.fff}] [INF] {scope}{logger}\r\n{body}\r\n\r\n";
+  }
+  string Start(int offset, string name = "采集", int? pid = null, string role = "Primary")
+   => Line(offset, script, $"配置组 \"{name}\" 加载完成，共1个脚本，开始执行", pid, role)
+    + Line(offset + 1, script, "→ 开始执行JS脚本: \"实际脚本\"", pid, role);
+  BgiActiveTask? Resolve(string logs, DateTime? processStart = null)
+  {
+   File.WriteAllText(file, logs);
+   return BgiDataCenter.ResolvePublicActiveTask(exe, targetPid, processStart ?? start);
+  }
+
+  string active = Line(0, dragon, "启用一条龙配置：\"每日任务\"")
+   + Line(1, dragon, "配置组任务执行: 1/2") + Start(2);
+  var outer = Resolve(active);
+  Check(outer is { Kind: BgiActiveTaskKind.OneDragon, Name: "每日任务", CurrentStep: "采集" },
+   "公开版一条龙保留真实父名称和正在执行的子配置组");
+  Check(Resolve(active.Replace(dragon, oldDragon)) is { Kind: BgiActiveTaskKind.OneDragon },
+   "兼容旧版一条龙日志记录器");
+  Check(Resolve(active + Line(4, runner, "→ \"任务结束\"")) == null,
+   "当前子配置组结束后不沿用上一项");
+  Check(Resolve(active + Line(4, runner, "→ \"任务结束\"")
+   + Line(5, dragon, "配置组任务执行: 2/2") + Start(6, "背包扫描")) is
+   { Kind: BgiActiveTaskKind.OneDragon, Name: "每日任务", CurrentStep: "背包扫描" } changed
+   && changed.Identity != outer?.Identity, "下一项与上一项使用不同恢复标识");
+  Check(Resolve(active + Line(4, dragon, "一条龙和配置组任务结束") + Start(5, "独立配置")) is
+   { Kind: BgiActiveTaskKind.Group, Name: "独立配置", CurrentStep: "实际脚本" },
+   "原一条龙结束后按独立配置组识别");
+  Check(Resolve(active + Line(4, runner, "→ \"一条龙任务结束\"") + Start(5, "独立配置")) is
+   { Kind: BgiActiveTaskKind.Group, Name: "独立配置" }, "支持新版一条龙外层任务结束");
+  Check(Resolve(active + Line(4, hotkey, "检测到您配置的停止快捷键F12按下，停止当前执行任务")) == null,
+   "收到停止指令即清除恢复证据");
+  Check(Resolve(active + Line(4, script, "取消执行配置组: \"The operation was canceled.\"")) == null,
+   "取消执行的旧子配置组不能被恢复");
+  Check(Resolve(Line(0, dragon, "启用一条龙配置：每日任务") + Start(1)) == null,
+   "没有父级分派的组不能被当作一条龙子项");
+  Check(Resolve(Line(0, dragon, "配置组任务执行: 1/2") + Start(1)) == null,
+   "缺失父级开始记录的子项不能被当作独立组");
+  Check(Resolve(active + Line(4, dragon, "一条龙任务执行: 1/2")) == null,
+   "只有内置任务序号时不猜测子项名称");
+  Check(Resolve(Start(0, pid: targetPid + 1)) == null && Resolve(Start(0, pid: targetPid), now.AddSeconds(2).ToUniversalTime()) == null,
+   "过滤其它进程以及选定进程启动前的旧记录");
+  Check(Resolve(Start(0, pid: targetPid, role: "ChildSession")) is { Kind: BgiActiveTaskKind.Group },
+   "子实例日志仅在明确匹配选定 PID 时使用");
+  Check(Resolve(Line(0, control, "开始连续执行选中配置组:\"采集,背包扫描\"")
+   + Line(1, runner, "→ \"任务启动！\"") + Start(2) + Line(4, runner, "→ \"任务结束\"")
+   + Start(5, "背包扫描")) == null, "不能把多个连续配置组中当前的一组当作整个任务");
+  Check(Resolve(Line(0, control, "开始连续执行选中配置组:\"采集\"")
+   + Line(1, runner, "→ \"任务启动！\"") + Start(2)) is { Kind: BgiActiveTaskKind.Group, Name: "采集" },
+   "官方单组入口仍按确切名称恢复");
+  var group = Resolve(Start(0));
+  Check(Resolve(Start(0) + Line(2, script, "→ 开始执行键鼠脚本: \"下一脚本\"")) is
+   { Kind: BgiActiveTaskKind.Group, CurrentStep: "下一脚本" } sameGroup && sameGroup.Identity == group?.Identity,
+   "同一配置组的脚本切换保持运行身份，更新时只从组开头重新执行");
+  Check(Resolve(Start(0) + "尚未写完的新日志") == null, "尾部日志未写完时暂缓识别");
  }
 }

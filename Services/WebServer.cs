@@ -499,9 +499,19 @@ public static partial class WebServer
 		{
 			string text = (ctx.Request.Url?.AbsolutePath ?? "/").Trim();
 			string text2 = ctx.Request.HttpMethod ?? "GET";
+			if (text == "/api/live/diagnostics")
+			{
+				await HandleLiveDiagnosticsAsync(ctx, text2);
+				return;
+			}
 			if (text is "/api/workbench" or "/api/workbench/item" or "/api/workbench/save" or "/api/workbench/run" or "/api/workbench/delete" or "/api/workbench/copy")
 			{
 				await HandleWorkbenchAsync(ctx, text, text2);
+				return;
+			}
+			if (text is "/api/updates" or "/api/updates/run" or "/api/updates/status" or "/api/updates/settings" or "/api/updates/cancel")
+			{
+				await HandleMobileUpdatesAsync(ctx, text, text2);
 				return;
 			}
 			if (text is "/api/bgi/editor/status" or "/api/bgi/editor/start" or "/api/bgi/editor/stop")
@@ -2335,7 +2345,7 @@ public static partial class WebServer
 		try
 		{
 			AppConfig config2 = App.Config;
-			if (config2 != null && config2.Settings?.WebDirectToAgent == true)
+			if (config2?.Settings is { WebDirectToAgent: true, IsWebAccessEnabled: true })
 			{
 				directToken = App.Config.Settings.WebPassword ?? "";
 			}
@@ -2542,7 +2552,7 @@ public static partial class WebServer
 		try
 		{
 			AppSettings appSettings = App.Config?.Settings;
-			if (appSettings == null || !appSettings.IsRemoteControlEnabledFor(accountId) || !appSettings.WebDirectToAgent || appSettings.WebPort <= 0)
+			if (appSettings == null || !appSettings.IsRemoteControlEnabledFor(accountId) || !appSettings.WebDirectToAgent || !appSettings.IsWebAccessEnabled)
 			{
 				return 0;
 			}

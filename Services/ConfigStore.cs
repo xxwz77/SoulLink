@@ -13,6 +13,12 @@ using SoulLink.Models;
 
 namespace SoulLink.Services
 {
+    internal sealed class ConfigReadException(string path, Exception innerException)
+        : IOException("无法读取配置文件", innerException)
+    {
+        internal string ConfigPath { get; } = path;
+    }
+
     /// <summary>
     /// 配置读写。默认放在 %LOCALAPPDATA%\SoulLink\config.json（无需管理员写权限），
     /// 也支持用 SOULLINK_CONFIG 环境变量或 exe 同目录的 config.portable.json 做便携模式。
@@ -195,12 +201,13 @@ namespace SoulLink.Services
         public static AppConfig Load()
         {
             string originalJson = "";
+            string path = ConfigPath;
             try
             {
-                if (!File.Exists(ConfigPath)) return Defaults();
-                string json = File.ReadAllText(ConfigPath, Encoding.UTF8); originalJson = json;
-                var cfg = JsonSerializer.Deserialize<AppConfig>(json, Opt);
-                if (cfg == null) return Defaults();
+                try { originalJson = File.ReadAllText(path, Encoding.UTF8); }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return Defaults(); }
+                var cfg = JsonSerializer.Deserialize<AppConfig>(originalJson, Opt)
+                    ?? throw new JsonException("配置文件缺少配置对象");
                 if (cfg.Settings == null) cfg.Settings = new AppSettings();
                 if (cfg.Settings.RouteUpdate == null) cfg.Settings.RouteUpdate = new RouteUpdateSettings();
                 if (cfg.Accounts == null) cfg.Accounts = new List<Account>();
@@ -301,13 +308,15 @@ namespace SoulLink.Services
                 {
                     try
                     {
-                        var cfg = JsonSerializer.Deserialize<AppConfig>(originalJson, Opt) ?? Defaults();
-                        MigrateRemoteControl(cfg);
-                        return cfg;
+                        if (JsonSerializer.Deserialize<AppConfig>(originalJson, Opt) is { } cfg)
+                        {
+                            MigrateRemoteControl(cfg);
+                            return cfg;
+                        }
                     }
                     catch { }
                 }
-                return Defaults();
+                throw new ConfigReadException(path, ex);
             }
         }
 

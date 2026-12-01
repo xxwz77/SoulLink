@@ -52,11 +52,17 @@ namespace SoulLink.Views
             Loaded += (_, __) =>
             {
                 LoadWebSettings();
+                LoadRemoteSettings();
+                RemoteLink.Changed += RemoteStateChanged;
+                WebHost.StatusChanged += WebHostStateChanged;
                 ThemeManager.AppearanceChanged += RefreshAppearance;
                 RefreshAppearance();
             };
             Unloaded += (_, __) =>
             {
+                RemoteLink.Changed -= RemoteStateChanged;
+                WebHost.StatusChanged -= WebHostStateChanged;
+                OnPageDeactivated();
                 ThemeManager.AppearanceChanged -= RefreshAppearance;
                 _draggingCardTransparency = false;
                 SaveCardTransparency();
@@ -64,6 +70,12 @@ namespace SoulLink.Views
         }
 
         // ══════════ 网页访问 ══════════
+
+        private void WebHostStateChanged()
+        {
+            if (Dispatcher.CheckAccess()) UpdateWebStatus();
+            else Dispatcher.BeginInvoke(UpdateWebStatus);
+        }
 
         private void LoadWebSettings()
         {
@@ -79,70 +91,61 @@ namespace SoulLink.Views
             catch (Exception ex) { App.AppendErrorLog("LoadWebSettings", ex); _loading = false; }
         }
 
-        private void WebPortBox_TextChanged(object sender, TextChangedEventArgs e)
+        private void WebAccess_Click(object sender, RoutedEventArgs e)
         {
             if (_loading) return;
-            try
+            App.Config.Settings.WebAccessEnabled = WebAccessCheck.IsChecked == true && CanEnableFromForm();
+            ApplyWebSettings();
+        }
+
+        private bool CanEnableFromForm()
+            => int.TryParse(WebPortBox.Text, out int port) && WebAccessPolicy.CanEnable(port, WebPasswordBox.Text);
+
+        private void WebPortBox_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (_loading || WebPortBox == null || WebPasswordBox == null) return;
+            string text = WebPortBox.Text.Trim();
+            int port = 0;
+            if (text.Length > 0 && (!int.TryParse(text, out port) || !WebAccessPolicy.IsValidPort(port)))
             {
-                string txt = (WebPortBox.Text ?? "").Trim();
-                if (txt.Length == 0)
-                {
-                    App.Config.Settings.WebPort = 0;
-                    ConfigStore.Save(App.Config);
-                    // ★ 3.3.45：改设置即时生效 —— 由 WebHost 统一停/起
-                    //   （它会同时处理回环端口与独立服务子进程）。
-                    Services.WebHost.Apply(0, App.Config.Settings.WebInternalPort, App.Config.Settings.WebPassword);
-                    UpdateWebStatus();
-                    return;
-                }
-                if (!int.TryParse(txt, out int port)) { UpdateWebStatus(); return; }
-                if (port < 1024 || port > 65535)
-                {
-                    if (WebStatus != null)
-                        WebStatus.Text = "端口需在 1024~65535 之间（当前填的是 " + port + "）";
-                    return;
-                }
-                App.Config.Settings.WebPort = port;
-                ConfigStore.Save(App.Config);
-                // ★ 3.3.45：端口变更 → 重新分配回环内部端口并重启独立服务。
-                Services.WebHost.Apply(port, App.Config.Settings.WebInternalPort, App.Config.Settings.WebPassword);
                 UpdateWebStatus();
+                return;
             }
-            catch (Exception ex) { App.AppendErrorLog("WebPortBox_TextChanged", ex); }
+            var settings = App.Config.Settings;
+            settings.WebPort = port;
+            if (port == 0) settings.WebAccessEnabled = false;
+            ApplyWebSettings();
         }
 
         private void WebPasswordBox_TextChanged(object sender, TextChangedEventArgs e)
         {
-            if (_loading) return;
+            if (_loading || WebPortBox == null || WebPasswordBox == null) return;
+            string password = WebPasswordBox.Text.Trim();
+            var settings = App.Config.Settings;
+            if (settings.WebPassword == password) return;
+            settings.WebPassword = password;
+            settings.WebAuthToken = Guid.NewGuid().ToString("N");
+            if (password.Length == 0) settings.WebAccessEnabled = false;
+            ApplyWebSettings();
+        }
+
+        private void ApplyWebSettings()
+        {
             try
             {
-                string newPw = (WebPasswordBox.Text ?? "").Trim();
-                string oldPw = App.Config.Settings.WebPassword ?? "";
-                App.Config.Settings.WebPassword = newPw;
-                // ★ 改了口令就作废旧 Cookie（否则改了密码但旧浏览器还免密，等于没改）
-                if (!string.Equals(newPw, oldPw, StringComparison.Ordinal))
-                    App.Config.Settings.WebAuthToken = Guid.NewGuid().ToString("N");
                 ConfigStore.Save(App.Config);
-                // ★ 3.3.45：口令变更要让独立服务重新读取（它按口令校验远程访问）
-                if (!string.Equals(newPw, oldPw, StringComparison.Ordinal)
-                    && App.Config.Settings.WebPort > 0)
-                    Services.WebHost.Apply(App.Config.Settings.WebPort,
-                        App.Config.Settings.WebInternalPort, newPw);
+                WebHost.Apply(App.Config.Settings);
                 UpdateWebStatus();
             }
-            catch (Exception ex) { App.AppendErrorLog("WebPasswordBox_TextChanged", ex); }
+            catch (Exception ex) { App.AppendErrorLog("ApplyWebSettings", ex); }
         }
 
         private void WebOpen_Click(object sender, RoutedEventArgs e)
         {
             try
             {
-                int port = App.Config.Settings.WebPort;
-                if (port <= 0)
-                {
-                    if (WebStatus != null) WebStatus.Text = "先填一个端口号（如 8080）再打开。";
-                    return;
-                }
+                int port = WebHost.BrowserPort;
+                if (port <= 0) return;
                 System.Diagnostics.Process.Start(
                     new System.Diagnostics.ProcessStartInfo("http://127.0.0.1:" + port + "/")
                     { UseShellExecute = true });
@@ -152,33 +155,25 @@ namespace SoulLink.Views
 
         private void UpdateWebStatus()
         {
-            try
-            {
-                if (WebStatus == null) return;
-                int port = App.Config.Settings.WebPort;
-                // ★ 3.3.45：对外端口由独立服务监听，回环端口是主程序自己的
-                int loopback = Services.WebHost.InternalPort;
-                if (port <= 0)
-                {
-                    WebStatus.Text = "未开启。填一个端口号（如 8080），然后用 http://本机IP:端口 访问。";
-                    return;
-                }
-                if (loopback > 0)
-                {
-                    // ★ 3.3.45：不再提示「未设口令 = 任何人可访问」——
-                    //   独立服务对非回环访问**强制口令**，没设口令时会自动生成令牌。
-                    string auth = string.IsNullOrWhiteSpace(App.Config.Settings.WebPassword)
-                        ? "　远程访问需输入启动时生成的令牌（或在此设口令）"
-                        : "　已启用口令";
-                    string svc = Services.WebHost.ServiceRunning ? "" : "　⚠ 独立服务未运行（仅本机可访问）";
-                    WebStatus.Text = "已开启：" + Services.WebServer.LanUrl(port) + auth + svc;
-                }
-                else
-                {
-                    WebStatus.Text = "端口 " + port + " 未能监听，可能被占用或权限不足，换个端口试试。";
-                }
-            }
-            catch { }
+            if (WebStatus == null || WebAccessCheck == null || WebOpenButton == null
+                || WebPortBox == null || WebPasswordBox == null) return;
+            var settings = App.Config.Settings;
+            bool enabled = settings.IsWebAccessEnabled;
+            WebAccessCheck.IsChecked = enabled;
+            WebAccessCheck.IsEnabled = enabled || CanEnableFromForm();
+            WebOpenButton.IsEnabled = WebHost.BrowserPort > 0;
+            string portText = WebPortBox.Text.Trim();
+            if (portText.Length > 0 && (!int.TryParse(portText, out int port) || !WebAccessPolicy.IsValidPort(port)))
+                WebStatus.Text = "请输入 1024 至 65535 之间的端口号。";
+            else if (!enabled)
+                WebStatus.Text = "网页访问已关闭。";
+            else if (WebHost.ServiceRunning)
+                WebStatus.Text = "局域网地址 " + WebServer.LanUrl(settings.WebPort);
+            else if (WebHost.InternalPort > 0)
+                WebStatus.Text = (WebHost.ServiceStarting ? "网页入口正在启动。" : "")
+                    + "本机地址 http://127.0.0.1:" + WebHost.InternalPort + "/";
+            else
+                WebStatus.Text = "网页访问已开启，端口未能监听。请检查端口占用。";
         }
 
         /// <summary>输入框为空时显示占位文字。</summary>
@@ -547,6 +542,28 @@ namespace SoulLink.Views
             finally { if (BtnRepairAgent != null) BtnRepairAgent.IsEnabled = true; }
         }
 
+        private async void StartBroker_Click(object sender, RoutedEventArgs e)
+        {
+            if (!App.Config.Settings.UseBrokerChannel) return;
+            BtnStartBroker.IsEnabled = false;
+            EngineState.Text = "正在启动 Broker 服务…";
+            try
+            {
+                var (ok, message) = await AgentSync.StartInstalledBrokerAsync();
+                await DetectAsync();
+                EnginePath.Text = message + " · " + EnginePath.Text;
+                if (ok) LogBus.Ok("Broker 服务", message);
+                else LogBus.Warn("启动 Broker 服务失败", message);
+            }
+            catch (Exception ex)
+            {
+                App.AppendErrorLog("StartBroker", ex);
+                EngineState.Text = "启动 Broker 服务失败";
+                EnginePath.Text = ex.Message;
+            }
+            finally { BtnStartBroker.IsEnabled = true; }
+        }
+
         /// <summary>
         /// 检测投送引擎状态。
         ///
@@ -627,6 +644,7 @@ namespace SoulLink.Views
                     ? (versionNote ?? healthNote)
                     : (agentDetail.Length > 0 ? agentDetail + " · " + healthNote : healthNote);
                 BtnRepairAgent.Visibility = AgentSync.RequiresUpdate(state) ? Visibility.Visible : Visibility.Collapsed;
+                BtnStartBroker.Visibility = state == EngState.NotRunning ? Visibility.Visible : Visibility.Collapsed;
 
                 // ★ P0-2：三方版本行 + Tooltip（数据源 = AgentSync，不另算口径）。
                 RenderEngineVerFromVerdict(verLine);
@@ -645,6 +663,7 @@ namespace SoulLink.Views
             });
 
             BtnRepairAgent.Visibility = Visibility.Collapsed;
+            BtnStartBroker.Visibility = Visibility.Collapsed;
             UiBrush.BindColor(EngineDot, GlowDot.ColorProperty, ok ? "MintBrush" : "AmberBrush");
             EngineState.Text = ok ? "可用" : "需要管理员权限";
             EnginePath.Text = detail;

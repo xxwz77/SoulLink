@@ -163,6 +163,7 @@ namespace SoulLink.Services
 
             /// <summary>最近一条带时间戳的日志时刻（无时间戳的续行沿用）。</summary>
             public DateTime LastEventAt = DateTime.MinValue;
+            public readonly BgiLogParser.Stream LogStream = new();
 
             /// <summary>是否已经做过首次全量扫描。</summary>
             public bool Primed;
@@ -200,6 +201,7 @@ namespace SoulLink.Services
                 Version++;
                 GroupRevision++;
                 LogFile = file;
+                LogStream.Reset();
                 // ★ t45 断点续传：换文件/新文件时从持久化游标继续，而不是从 0 重扫。
                 //   首次见到该文件（无持久化记录）LoadCursor 返回 -1 → 落回 0。
                 long persisted = IngestCursorStore.LoadCursor(AccountId, file);
@@ -867,6 +869,8 @@ namespace SoulLink.Services
             ///   开始处理某文件时按它初始化 bs.Offset，处理完移除。
             /// </summary>
             public readonly Dictionary<string, long> ResumeFrom = new(StringComparer.OrdinalIgnoreCase);
+            public readonly BgiLogParser.Stream LogStream = new();
+            public string LogStreamFile = "";
         }
 
 
@@ -1074,6 +1078,11 @@ namespace SoulLink.Services
                 using (var fs = new FileStream(current, FileMode.Open, FileAccess.Read,
                     FileShare.ReadWrite | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan))
                 {
+                    if (!string.Equals(bs.LogStreamFile, current, StringComparison.OrdinalIgnoreCase))
+                    {
+                        PrimeLogStream(fs, bs.Offset, current, bs.LogStream);
+                        bs.LogStreamFile = current;
+                    }
                     fs.Seek(bs.Offset, SeekOrigin.Begin);
                     got = fs.Read(buf, 0, want);
                 }
@@ -1102,7 +1111,7 @@ namespace SoulLink.Services
                 //   会把历史跨天分段全部判成「来晚了」，导致后续日志的 run 不建。
                 using (RunRecordCollector.EnterBackfillMode())
                 {
-                    RunRecordCollector.Feed(e.UserName, chunk, current, len, 0);
+                    RunRecordCollector.Feed(e.UserName, new BgiLogBatch(chunk, current, stream: bs.LogStream), current, len, 0);
                 }
 
                 bs.Offset += use;
@@ -1361,7 +1370,7 @@ namespace SoulLink.Services
             // 文件变短 = 被轮转 / 重建 → 从头重扫，但保留粘性配置组。
             if (len < e.Cursor)
             {
-                lock (Sync) { e.Cursor = 0; e.PendingLen = 0; e.ResumedFile = false; e.GroupRevision++; }
+                lock (Sync) { e.Cursor = 0; e.PendingLen = 0; e.ResumedFile = false; e.GroupRevision++; e.LogStream.Reset(); }
                 // ★ t45 轮转处理：重置持久化游标并记录一次轮转事件（可观测）。
                 IngestCursorStore.Reset(e.AccountId, e.LogFile);
                 LogBus.Warn("采集·轮转", e.UserName + " 日志被轮转/变小，游标已重置从头补采");
@@ -1384,6 +1393,7 @@ namespace SoulLink.Services
             {
                 using var fs = new FileStream(e.LogFile, FileMode.Open, FileAccess.Read,
                     FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.SequentialScan);
+                if (!e.Primed && e.ResumedFile) PrimeLogStream(fs, e.Cursor, e.LogFile, e.LogStream);
                 long pos = e.Cursor;
                 long end = e.Cursor + budget;
                 while (pos < end)
@@ -1482,6 +1492,22 @@ namespace SoulLink.Services
             return changed;
         }
 
+        // Restore only parser context at a resumed cursor. Previously collected records stay untouched.
+        private static void PrimeLogStream(FileStream input, long cursor, string source, BgiLogParser.Stream stream)
+        {
+            stream.Reset();
+            if (cursor <= 0) return;
+            const int maxContextBytes = 64 * 1024;
+            int count = (int)Math.Min(cursor, maxContextBytes);
+            long start = cursor - count;
+            var buffer = new byte[count];
+            input.Seek(start, SeekOrigin.Begin);
+            input.ReadExactly(buffer);
+            int skip = start > 0 ? Array.IndexOf(buffer, (byte)'\n') + 1 : 0;
+            if (start > 0 && skip == 0) return;
+            _ = new BgiLogBatch(Encoding.UTF8.GetString(buffer, skip, count - skip), source, stream: stream).Lines;
+        }
+
         /// <summary>解析一段完整的日志文本（行尾已闭合）。</summary>
         private static void ProcessChunk(Entry e, string chunk, long fileLen, long writeTicks)
         {
@@ -1495,7 +1521,7 @@ namespace SoulLink.Services
                 }
                 catch { e.TeaBagVersion = false; }
             }
-            var batch = new BgiLogBatch(chunk, e.LogFile, e.LastEventAt, e.TeaBagVersion);
+            var batch = new BgiLogBatch(chunk, e.LogFile, e.LastEventAt, e.TeaBagVersion, e.LogStream);
 
             try { e.Status.Update(batch); } catch { }
             try { e.Groups.Update(batch); } catch { }
@@ -1537,7 +1563,7 @@ namespace SoulLink.Services
                 //   所以 CurrentGroup 不是"永久粘着"，而是"运行中的那个"：
                 //   出现停止锚点就清空，直到下一条配置组行重新填上。
                 bool currentProcess = !e.ProcessObserved || (e.BgiPid > 0 && at >= processStart);
-                bool stopped = currentProcess && RxStopped.IsMatch(line);
+                bool stopped = currentProcess && (logLine.IsInterruptionSignal || RxStopped.IsMatch(line));
                 if (stopped)
                 {
                     e.GroupRevision++;
@@ -1814,6 +1840,7 @@ namespace SoulLink.Services
                         continue;
                     IngestCursorStore.Reset(e.AccountId, e.LogFile);
                     e.Cursor = 0;
+                    e.LogStream.Reset();
                     e.PendingLen = 0;
                     e.Primed = false;
                     e.ResumedFile = false;

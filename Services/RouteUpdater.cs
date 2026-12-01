@@ -31,7 +31,7 @@ namespace SoulLink.Services
         /// 云端下载同一时刻只允许一个（手动更新与定时更新可能同时触发）。
         /// </summary>
         private static readonly SemaphoreSlim DownloadGate = new SemaphoreSlim(1, 1);
-        private static readonly SemaphoreSlim UpdateGate = new SemaphoreSlim(1, 1);
+        internal static string CacheDirectory => Path.Combine(AppIdentity.DataDir, "route-cache");
 
         /// <summary>
         /// 云端包缓存目录（<see cref="AppIdentity.DataDir"/>\route-cache）。
@@ -43,7 +43,7 @@ namespace SoulLink.Services
         {
             get
             {
-                string dir = Path.Combine(AppIdentity.DataDir, "route-cache");
+                string dir = CacheDirectory;
                 Directory.CreateDirectory(dir);
                 return dir;
             }
@@ -232,7 +232,7 @@ namespace SoulLink.Services
             string targetRoot,
             Action<string> log,
             IProgress<Progress>? progress = null,
-            CancellationToken ct = default)
+            CancellationToken ct = default, bool backupBeforeReplace = true, Action? beginCommit = null)
         {
             var result = new Result();
             void Log(string s) => log(s);
@@ -350,134 +350,11 @@ namespace SoulLink.Services
                 Log("│ 将要新增：" + (toAdd.Count == 0 ? "无" : string.Join("、", toAdd)));
                 Log("│ 其余文件夹与文件不会改动");
 
-                ct.ThrowIfCancellationRequested();
-
-                // ── ③ 删除同名文件夹（先移进备份目录）──
-                Log("");
-                Log("═══ ③ 删除同名文件夹 ═══");
-
-                if (toReplace.Count > 0)
-                {
-                    // ★ 备份目录必须按「目标 + 一次性后缀」区分：
-                    //   批量更新时多个目标在同一秒执行，若只用时间戳会撞成同一个目录，
-                    //   第二个目标 Move 失败 → 退化成直接删除，旧文件就再也回不来了
-                    //   （2.15.0 开发期实测踩到）。
-                    // ★ 2.21.1：改走 BackupRoot（跟随数据目录）
-                    string bakRoot = Path.Combine(
-                        BackupRoot,
-                        DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_"
-                        + Path.GetFileName(targetRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
-                        + "_" + Guid.NewGuid().ToString("N").Substring(0, 4));
-                    try { Directory.CreateDirectory(bakRoot); } catch { bakRoot = ""; }
-
-                    foreach (var name in toReplace)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        string target = Path.Combine(targetRoot, name);
-
-                        if (bakRoot.Length > 0)
-                        {
-                            try
-                            {
-                                Directory.Move(target, Path.Combine(bakRoot, name));
-                                Log("│ 已移入备份：" + name);
-                                continue;
-                            }
-                            catch (Exception ex)
-                            {
-                                Log("│ 移入备份失败（" + ex.Message + "），改为直接删除：" + name);
-                            }
-                        }
-
-                        try
-                        {
-                            Directory.Delete(target, true);
-                            Log("│ 已删除：" + name);
-                        }
-                        catch (Exception ex)
-                        {
-                            throw new InvalidOperationException(
-                                "删除同名文件夹失败：" + name + "\n" + ex.Message +
-                                "\n\n如果 BGI 正在使用这些路线，请先关闭 BGI 再试。");
-                        }
-                    }
-
-                    if (bakRoot.Length > 0 && Directory.Exists(bakRoot))
-                    {
-                        result.BackupDir = bakRoot;
-                        Log("│ 旧文件夹备份在：" + bakRoot);
-                    }
-                }
-                else
-                {
-                    Log("│ 没有同名文件夹需要删除");
-                }
-
-                ct.ThrowIfCancellationRequested();
-
-                // ── ③b 清理历史残骸 ──
-                if (staleLeftover.Length > 0 && Directory.Exists(staleLeftover))
-                {
-                    try
-                    {
-                        // ★ 2.21.1：改走 BackupRoot（跟随数据目录）
-                        string bak2 = Path.Combine(
-                            BackupRoot,
-                            DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_"
-                            + FolderName(targetRoot) + "_stale_" + Guid.NewGuid().ToString("N").Substring(0, 4));
-                        Directory.CreateDirectory(Path.GetDirectoryName(bak2) ?? bak2);
-
-                        try
-                        {
-                            Directory.Move(staleLeftover, bak2);
-                            Log("│ 已把残骸目录移入备份：" + Path.GetFileName(staleLeftover));
-                        }
-                        catch
-                        {
-                            Directory.Delete(staleLeftover, true);
-                            Log("│ 已删除残骸目录：" + Path.GetFileName(staleLeftover));
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Log("│ ⚠ 清理残骸目录失败：" + ex.Message);
-                    }
-                }
-
-                // ── ④ 放入包内文件夹 ──
-                Log("");
-                Log("═══ ④ 放入包内文件夹 ═══");
+                Log("═══ ③ 暂存并替换路线目录 ═══");
                 sw.Restart();
-
-                int done = 0;
-                foreach (var src in folders)
-                {
-                    ct.ThrowIfCancellationRequested();
-
-                    string name = FolderName(src);
-                    string dst = Path.Combine(targetRoot, name);
-
-                    if (Directory.Exists(dst))
-                    {
-                        // 理论上第 ③ 步已经删掉；这里再兜一次，避免把内容叠进旧目录。
-                        Log("│ ⚠ 目标已存在同名文件夹，跳过：" + name);
-                        continue;
-                    }
-
-                    string s = src;
-                    int n = await Task.Run(() => CopyDir(s, dst, ct), ct).ConfigureAwait(false);
-
-                    result.FileCount += n;
-                    done++;
-                    progress?.Report(new Progress
-                    {
-                        Text = "已放入 " + done + "/" + folders.Count + "（" + name + "）",
-                        Percent = (int)(done * 100.0 / folders.Count)
-                    });
-                    Log("│ ✓ " + name + "（" + n + " 个文件）");
-                }
-
-                Log("│ ④ 耗时 " + Sec(sw));
+                await Task.Run(() => ReplaceRouteFolders(folders, toReplace, staleLeftover, targetRoot,
+                    backupBeforeReplace, beginCommit, result, Log, progress, ct), ct).ConfigureAwait(false);
+                Log("│ ③ 耗时 " + Sec(sw));
 
                 result.Ok = true;
                 result.Message = "更新完成：" + (result.Replaced.Count + result.Added.Count)
@@ -527,6 +404,96 @@ namespace SoulLink.Services
             public bool Skipped;
         }
 
+        private static void ReplaceRouteFolders(List<string> folders, List<string> replacements, string stale,
+            string targetRoot, bool retainBackup, Action? beginCommit, Result result, Action<string> log,
+            IProgress<Progress>? progress, CancellationToken ct)
+        {
+            string work = Path.Combine(targetRoot, ".soullink-route-" + Guid.NewGuid().ToString("N"));
+            string incoming = Path.Combine(work, "incoming");
+            string rollback = Path.Combine(work, "rollback");
+            var preserved = new Stack<(string Original, string Saved)>();
+            var installed = new Stack<(string Source, string Destination)>();
+            string? backup = null;
+            bool keepRecovery = false;
+            try
+            {
+                Directory.CreateDirectory(incoming);
+                Directory.CreateDirectory(rollback);
+                var staged = new List<(string Source, string Destination, int Files)>();
+                foreach (string source in folders)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string name = FolderName(source);
+                    string pending = Path.Combine(incoming, name);
+                    int files = CopyDir(source, pending, ct);
+                    staged.Add((pending, Path.Combine(targetRoot, name), files));
+                }
+
+                ct.ThrowIfCancellationRequested();
+                if (beginCommit != null)
+                {
+                    beginCommit();
+                    ct = CancellationToken.None;
+                }
+                foreach (string path in replacements.Select(name => Path.Combine(targetRoot, name))
+                    .Concat(stale.Length == 0 ? [] : [stale]))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string saved = Path.Combine(rollback, FolderName(path));
+                    Directory.Move(path, saved);
+                    preserved.Push((path, saved));
+                }
+                int done = 0;
+                foreach (var (source, destination, files) in staged)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    Directory.Move(source, destination);
+                    installed.Push((source, destination));
+                    result.FileCount += files;
+                    string name = FolderName(destination);
+                    progress?.Report(new Progress { Text = $"已放入 {++done}/{folders.Count}（{name}）",
+                        Percent = (int)(done * 100.0 / folders.Count) });
+                    log($"│ ✓ {name}（{files} 个文件）");
+                }
+                if (retainBackup && preserved.Count > 0)
+                {
+                    backup = Path.Combine(BackupRoot, $"{DateTime.Now:yyyyMMdd_HHmmss}_{FolderName(targetRoot)}_{Guid.NewGuid():N}");
+                    CopyDir(rollback, backup, ct);
+                    result.BackupDir = backup;
+                    log("│ 旧文件夹备份在：" + backup);
+                }
+            }
+            catch
+            {
+                foreach (var (source, destination) in installed)
+                    TryRestore(destination, source);
+                foreach (var (original, saved) in preserved)
+                    TryRestore(saved, original);
+                if (backup != null) TryRemove(backup);
+                if (keepRecovery) log("│ 未能自动还原全部路线，已保留恢复目录：" + work);
+                throw;
+            }
+            finally
+            {
+                if (!keepRecovery) TryRemove(work);
+            }
+
+            void TryRestore(string source, string destination)
+            {
+                try { Directory.Move(source, destination); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { keepRecovery = true; }
+            }
+
+            void TryRemove(string path)
+            {
+                try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    log("│ 无法清理本次更新暂存目录：" + path);
+                }
+            }
+        }
+
         /// <summary>
         /// 按设置执行一次更新：先确定包（本地优先，否则云端下载），再逐个目标替换。
         ///
@@ -536,22 +503,24 @@ namespace SoulLink.Services
             RouteUpdateSettings settings,
             Action<string> log,
             IProgress<Progress>? progress = null,
-            CancellationToken ct = default)
+            CancellationToken ct = default, Action? requireAccess = null, Action? beginCommit = null)
         {
             // Manual and scheduled updates must not change a route library during a rebuild.
-            await UpdateGate.WaitAsync(ct).ConfigureAwait(false);
+            await DesktopUpdateGate.Instance.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                return await RunBatchAsync(settings, log, progress, ct).ConfigureAwait(false);
+                requireAccess?.Invoke();
+                return await RunBatchAsync(settings, log, progress, ct, requireAccess, beginCommit).ConfigureAwait(false);
             }
             finally
             {
-                UpdateGate.Release();
+                DesktopUpdateGate.Instance.Release();
             }
         }
 
         private static async Task<BatchResult> RunBatchAsync(
-            RouteUpdateSettings settings, Action<string> log, IProgress<Progress>? progress, CancellationToken ct)
+            RouteUpdateSettings settings, Action<string> log, IProgress<Progress>? progress, CancellationToken ct,
+            Action? requireAccess, Action? beginCommit)
         {
             var batch = new BatchResult();
             if (settings == null)
@@ -634,13 +603,16 @@ namespace SoulLink.Services
             foreach (var target in targets)
             {
                 ct.ThrowIfCancellationRequested();
+                requireAccess?.Invoke();
 
                 log("");
                 log("──── 目标：" + target + " ────");
 
                 var r = rebuildCollectCd
-                    ? await UpdateAndRebuildCollectCdAsync(archive, target, log, progress, ct).ConfigureAwait(false)
-                    : await UpdateAsync(archive, target, log, progress, ct).ConfigureAwait(false);
+                    ? await UpdateAndRebuildCollectCdAsync(archive, target, log, progress, ct,
+                        settings.BackupBeforeReplace, beginCommit).ConfigureAwait(false)
+                    : await UpdateAsync(archive, target, log, progress, ct, settings.BackupBeforeReplace, beginCommit)
+                        .ConfigureAwait(false);
                 batch.Targets.Add(new KeyValuePair<string, Result>(target, r));
                 if (r.Ok) okCount++;
             }
@@ -669,7 +641,8 @@ namespace SoulLink.Services
         }
 
         private static async Task<Result> UpdateAndRebuildCollectCdAsync(
-            string archive, string target, Action<string> log, IProgress<Progress>? progress, CancellationToken ct)
+            string archive, string target, Action<string> log, IProgress<Progress>? progress, CancellationToken ct,
+            bool backupBeforeReplace, Action? beginCommit)
         {
             CollectCdRouteSync sync;
             try
@@ -688,7 +661,8 @@ namespace SoulLink.Services
             }
 
             log("│ 已定位采集 CD 管理路线工具：" + sync.ToolPath);
-            Result result = await UpdateAsync(archive, target, log, progress, ct).ConfigureAwait(false);
+            Result result = await UpdateAsync(archive, target, log, progress, ct, backupBeforeReplace, beginCommit)
+                .ConfigureAwait(false);
             if (!result.Ok) return result;
 
             const string rebuilding = "正在重建采集 CD 管理路径组…";
@@ -721,7 +695,7 @@ namespace SoulLink.Services
         /// <summary>压缩包扩展名（用于判断下载到的文件是"清单"还是"包本身"）。</summary>
         private static readonly string[] ArchiveExts = { ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz" };
 
-        private static bool LooksLikeArchive(string pathOrName)
+        internal static bool LooksLikeArchive(string pathOrName)
         {
             string ext = Path.GetExtension(pathOrName ?? "").ToLowerInvariant();
             return Array.IndexOf(ArchiveExts, ext) >= 0;

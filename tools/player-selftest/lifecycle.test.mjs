@@ -47,8 +47,15 @@ function fixture({ mobile = true, mediaSupported = true, webCodecs = true, proto
   let drawn = 0;
   const canvas = { width: 300, height: 150, classList: classes(),
     getContext: type => type === '2d' ? { drawImage: () => drawn++ } : null };
+  const diagnostics = Object.assign(new EventTarget(), {
+    open: false,
+    showModal() { this.open = true; },
+    close() { this.open = false; this.dispatchEvent(new Event('close')); },
+  });
   const elements = { liveVideo: video, vframe: canvas, ph: { style: {} }, phtxt: {},
-    reconn: { style: {} }, pauseBtn: { classList: classes() }, shortcutDockBtn: {} };
+    reconn: { style: {} }, pauseBtn: { classList: classes() }, shortcutDockBtn: {},
+    liveDiag: diagnostics, liveDiagClient: {}, liveDiagHost: {},
+    liveDiagOpen: new EventTarget(), liveDiagRefresh: new EventTarget(), liveDiagClose: new EventTarget() };
   const sources = [], appended = [], removed = [], revoked = [];
   class MediaSource extends EventTarget {
     static isTypeSupported(mime) { return mime === 'video/mp4; codecs="avc1.42C01E"'; }
@@ -99,7 +106,7 @@ function fixture({ mobile = true, mediaSupported = true, webCodecs = true, proto
     syncViewportReset: noop, syncVmouseVisibility: noop, clearViewportTouches: noop,
     stopVmouseEdgePan: noop, closeWsInput: noop, applyFullscreenUi: noop,
     refreshMobileGameLayout: noop, resetMobileViewport: noop, renderFpsInfo: noop,
-    hideRemoteCursor: noop, buildUserSwitch: noop, resetSavedList: noop, syncCapture: noop,
+    hideRemoteCursor: noop, buildUserSwitch: noop, resetSavedList: noop, syncCapture: noop, syncWorkspace: noop,
     renderMobileViewport: noop, sendInputOrdered: (...args) => ordered.push(args),
     updateRemoteCursor: (...args) => cursors.push(args),
   };
@@ -118,7 +125,9 @@ function fixture({ mobile = true, mediaSupported = true, webCodecs = true, proto
       timer.callback();
     },
     drawn: () => drawn, releases, pause: () => elements.pauseBtn.onclick(),
-    message: () => elements.phtxt.textContent, prompt: () => elements.reconn.onclick(), opened, ordered, cursors };
+    message: () => elements.phtxt.textContent, prompt: () => elements.reconn.onclick(), opened, ordered, cursors,
+    diagnostics, openDiagnostics: () => elements.liveDiagOpen.dispatchEvent(new Event('click')),
+    clientDiag: () => elements.liveDiagClient.textContent, hostDiag: () => elements.liveDiagHost.textContent };
 }
 
 const mp4Box = (type, payload) => {
@@ -145,6 +154,38 @@ function videoResponse(onCancel = noop) {
     } }) },
   };
 }
+
+test('diagnostics combine browser and PC progress and cancel the old session probe', async () => {
+  const firstProbe = deferred();
+  const secondProbe = deferred();
+  const f = fixture({ reply: url => {
+    if (url.startsWith('/api/live/diagnostics?')) {
+      return url.endsWith('=4') ? firstProbe.promise : secondProbe.promise;
+    }
+    return deferred().promise;
+  } });
+  const diagResponse = stage => ({
+    ok: true,
+    headers: new Headers({ 'Content-Type': 'application/json' }),
+    json: async () => ({ ok: true, stage }),
+  });
+
+  f.api.startPlayback();
+  f.openDiagnostics();
+  const firstRequest = f.requests.find(({ url }) => url.endsWith('sessionId=4'));
+  assert.match(f.clientDiag(), /fMP4.*等待 HTTP 响应/);
+  f.api.applyRemoteUser(second);
+  assert.equal(firstRequest.options.signal.aborted, true);
+  assert.equal(f.diagnostics.open, false);
+  f.openDiagnostics();
+  secondProbe.resolve(diagResponse('waiting_encode'));
+  await settle();
+  assert.match(f.hostDiag(), /等待视频输出/);
+  firstProbe.resolve(diagResponse('agent_rejected'));
+  await settle();
+  assert.match(f.hostDiag(), /等待视频输出/);
+  f.api.stopLive();
+});
 
 test('switching accounts aborts a delayed fMP4 response without replacing the new video', async () => {
   const pending = deferred();

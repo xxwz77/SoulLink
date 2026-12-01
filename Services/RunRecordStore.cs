@@ -1654,7 +1654,10 @@ WHERE e.run_id=$id AND {WithinRun("r", "e.ts_ms")} ORDER BY e.ts_ms,e.err_id;";
             {
                 using var cmd = db.CreateCommand();
                 cmd.CommandText = $@"SELECT group_name,COUNT(*) AS runs,
-                    SUM(CASE WHEN state IN ('Failed','Cancelled','Interrupted') THEN 1 ELSE 0 END) AS failures,
+                    SUM(CASE WHEN state IN ('Failed','Cancelled')
+                        OR (state='Interrupted' AND COALESCE(detail,'') NOT LIKE $hotkeyInterrupt
+                            AND COALESCE(detail,'') NOT LIKE $teaBagInterrupt)
+                        THEN 1 ELSE 0 END) AS failures,
                     CAST(ROUND(AVG(exp)) AS INTEGER),CAST(ROUND(AVG(mora)) AS INTEGER),
                     SUM(exp),SUM(mora),SUM({RunItemPickCount}),SUM(dur_ms),MAX(end_at_ms)
                     FROM run WHERE account=$account COLLATE NOCASE AND {RecordedRun()}
@@ -1663,6 +1666,8 @@ WHERE e.run_id=$id AND {WithinRun("r", "e.ts_ms")} ORDER BY e.ts_ms,e.err_id;";
                     ORDER BY failures DESC,group_name COLLATE NOCASE;";
                 cmd.Parameters.AddWithValue("$account", account);
                 cmd.Parameters.AddWithValue("$cutoff", cutoff);
+                cmd.Parameters.AddWithValue("$hotkeyInterrupt", BgiLogParser.HotkeyInterruption + "%");
+                cmd.Parameters.AddWithValue("$teaBagInterrupt", BgiLogParser.TeaBagInterruption + "%");
                 var result = new List<RunGroupSummary>();
                 using var reader = cmd.ExecuteReader();
                 while (reader.Read()) result.Add(new RunGroupSummary

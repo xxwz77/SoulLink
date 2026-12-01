@@ -14,6 +14,11 @@ internal static class Program
     private static async Task<int> Main()
     {
         Console.OutputEncoding = Encoding.UTF8;
+        if (Environment.GetEnvironmentVariable("RUN_COLLECT_INTERRUPTIONS_ONLY") == "1")
+        {
+            await ScenarioRequestedInterruptions();
+            return 0;
+        }
         if (Environment.GetEnvironmentVariable("RUN_COLLECT_COMBAT_FEEDBACK_ONLY") == "1")
         {
             await ScenarioCombatStrategyFeedback();
@@ -68,9 +73,97 @@ internal static class Program
         failures += await ScenarioCrossDayRestart();
         failures += await ScenarioRealLog();
         failures += await ScenarioIdempotentRescan();
+        await ScenarioRequestedInterruptions();
         Console.WriteLine();
         Console.WriteLine(failures == 0 ? "ALL-PASS" : "FAILURES=" + failures);
         return failures == 0 ? 0 : 1;
+    }
+
+    private static async Task ScenarioRequestedInterruptions()
+    {
+        const string account = "interrupt-test";
+        var day = DateTime.Today;
+        string file = $"better-genshin-impact{day:yyyyMMdd}.log";
+        string database = Path.Combine(Path.GetTempPath(), $"runcollect-interruption-{Guid.NewGuid():N}.db");
+        await RunRecordStore.UseIsolatedForTest(database, (tag, error) =>
+        {
+            if (error != null) Console.WriteLine($"[store-diag] {tag} {error.Message}");
+        });
+        RunRecordCollector.ResetForTest();
+        var stream = new BgiLogParser.Stream();
+        var lines = new List<BgiLogBatchLine>();
+        Feed("""
+            [01:00:00.000] [INF]
+            配置组 "测试组" 加载完成，共1个脚本，开始执行
+            [01:00:01.000] [INF]
+            → "任务启动！"
+            [01:00:02.000] [INF]
+            → 开始执行地图追踪任务: "测试路线.json"
+            [01:00:03.000] [INF]
+            检测到您配置的停止快捷键"F12"按下，停止当前执行任务
+            [01:00:03.020] [ERR] BetterGenshinImpact.Service.ScriptService
+            """);
+        Feed("""
+            执行脚本时发生异常: "Error: A task was canceled."
+            [01:00:03.040] [INF]
+            → 脚本执行结束: "测试路线.json"
+            [01:00:04.000] [INF]
+            → "任务结束"
+            [01:00:04.001] [WRN] BetterGenshinImpact.Service.ScriptService
+            """);
+        Feed("""
+            配置组 "测试组" 未成功完成，结果: Failed
+            [01:00:05.000] [INF]
+            配置组 "测试组" 加载完成，共1个脚本，开始执行
+            [01:00:06.000] [INF]
+            ["IPC task.suspend"] 已保存中断上下文: Type="group", Group="测试组", Index=0
+            [01:00:07.000] [INF]
+            → "任务结束"
+            [01:00:07.005] [INF]
+            配置组 "测试组" 已让位联机锄地批次，后续节点不再起步
+            [01:00:08.000] [INF]
+            配置组 "测试组" 加载完成，共1个脚本，开始执行
+            [01:00:09.000] [ERR] BetterGenshinImpact.Service.ScriptService
+            执行脚本时发生异常: "真正的脚本错误"
+            [01:00:10.000] [WRN] BetterGenshinImpact.Service.ScriptService
+            配置组 "测试组" 未成功完成，结果: Failed
+            """);
+
+        var runs = (await RunRecordStore.QueryRunDayAsync(account, day)).OrderBy(run => run.StartAtMs).ToArray();
+        Require(runs.Length == 3, "三次运行分别留存");
+        Require(runs[0].State == "Interrupted" && runs[0].Detail == BgiLogParser.HotkeyInterruption
+            && runs[0].EndAtMs == new DateTimeOffset(day.AddHours(1).AddMilliseconds(4_001)).ToUnixTimeMilliseconds(),
+            "取消异常跨块归入停止快捷键中断，结束时间对应配置组收尾");
+        Require(runs[1].State == "Interrupted" && runs[1].Detail == BgiLogParser.TeaBagInterruption,
+            "茶包让位归入中断");
+        Require(runs[2].State == "Failed", "再次运行发生真实故障仍统计为失败");
+        var routes = await RunRecordStore.QueryRoutesAsync(runs[0].RunId);
+        Require(routes.Any(route => route.Name == "测试路线.json" && route.State == "Interrupted"),
+            "取消后打印脚本结束的路线仍标记为中断");
+        Require((await RunRecordStore.QueryErrorsAsync(runs[0].RunId)).Count == 0
+            && (await RunRecordStore.QueryErrorsAsync(runs[2].RunId)).Count == 1,
+            "取消堆栈从错误明细剔除，真实脚本错误保留");
+        Require((await RunRecordStore.QueryGroupsAsync(account)).Single().Failures == 1, "汇总只计一次失败");
+        Require(lines.Count(line => (line.Issues & BgiLogIssues.Error) != 0) == 1
+            && lines.Count(line => (line.Issues & BgiLogIssues.Warning) != 0) == 1
+            && lines.Count(line => (line.Issues & BgiLogIssues.Failure) != 0) == 1,
+            "日志计数排除两次主动中断");
+        Require((await RunRecordStore.QueryRawEventsAsync(account, file))
+            .Any(line => line.Anchor == "run_interrupt_cleanup" && line.RawText.Contains("A task was canceled")),
+            "取消日志原文保留用于核对");
+        Console.WriteLine("INTERRUPTIONS-PASS");
+
+        void Feed(string text)
+        {
+            var batch = new BgiLogBatch(text + "\n", file, stream: stream);
+            lines.AddRange(batch.Lines);
+            RunRecordCollector.Feed(account, batch, file);
+        }
+
+        static void Require(bool condition, string description)
+        {
+            if (!condition) throw new InvalidOperationException(description);
+        }
     }
 
     private static async Task ScenarioCombatStrategyFeedback()

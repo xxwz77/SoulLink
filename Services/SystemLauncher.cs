@@ -199,6 +199,72 @@ namespace SoulLink.Services
             finally { LaunchGate.Release(); }
         }
 
+        internal static async Task<Result> LaunchUpdatedBgiTaskAsync(BgiEditorRuntime.Target target,
+            bool oneDragon, string name, BgiDragonContinuation? continuation, CancellationToken cancellationToken)
+        {
+            target.RequireUnchanged();
+            using var editorLock = oneDragon ? target.Lock() : null;
+            await LaunchGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                target.RequireUnchanged();
+                using var running = target.Inspect();
+                if (running != null) return Result.Fail("BGI 已启动，已跳过任务恢复");
+                using var image = File.OpenRead(target.Exe);
+                if (continuation == null)
+                {
+                    using var config = target.OpenNamedUpdateTask(oneDragon, name);
+                    string command = oneDragon ? "--startOneDragon" : "--startGroups";
+                    return await LaunchCoreAsync(target.SessionId, target.Exe, command + " \"" + name + "\"",
+                        "", true, null, cancellationToken, expectedOwnerSid: target.OwnerSid).ConfigureAwait(false);
+                }
+                if (!oneDragon || !BgiDragonContinuation.SupportsNativeResume(image, cancellationToken))
+                    return Result.Fail("无法验证新版 BetterGI 支持一条龙原生续跑");
+
+                string path;
+                using (var config = target.OpenDragon(name)) path = config.Name;
+                cancellationToken.ThrowIfCancellationRequested();
+                continuation.Arm(path);
+                bool launched = false;
+                try
+                {
+                    var result = await LaunchCoreAsync(target.SessionId, target.Exe, "--startOneDragon \"" + name + "\"",
+                        "", true, null, cancellationToken, expectedOwnerSid: target.OwnerSid).ConfigureAwait(false);
+                    launched = result.Ok;
+                    return result;
+                }
+                finally
+                {
+                    if (!launched) RollbackDragonIfStopped(target, continuation, path);
+                }
+            }
+            finally { LaunchGate.Release(); }
+        }
+
+        internal static async Task<bool> RollbackUnconsumedDragonAsync(BgiEditorRuntime.Target target,
+            string name, BgiDragonContinuation continuation)
+        {
+            target.RequireUnchanged();
+            using var editorLock = target.Lock();
+            await LaunchGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                target.RequireUnchanged();
+                string path;
+                using (var config = target.OpenDragon(name)) path = config.Name;
+                return RollbackDragonIfStopped(target, continuation, path);
+            }
+            finally { LaunchGate.Release(); }
+        }
+
+        private static bool RollbackDragonIfStopped(BgiEditorRuntime.Target target,
+            BgiDragonContinuation continuation, string path)
+        {
+            target.RequireUnchanged();
+            using var running = target.Inspect();
+            return running == null && continuation.TryRollback(path);
+        }
+
         internal static async Task<Result> LaunchBgiQueueHelperAsync(int sessionId, string ownerSid,
             string args, CancellationToken cancellationToken)
         {

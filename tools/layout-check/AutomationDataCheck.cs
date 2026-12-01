@@ -25,6 +25,22 @@ public static class AutomationDataCheck
   interrupted.Update("[2026-11-18 10:00:00] 配置组 \"砍树\" 加载完成，共2个脚本，开始执行");
   interrupted.Update("[2026-11-18 10:05:00] 配置组 \"CD采集-额外狗粮\" 加载完成，共1个脚本，开始执行");
   Check(interrupted.Get("砍树")!.State==ScriptGroupState.Interrupted,"砍树被后续配置组接替后显示已中断而非执行中");
+  Check(interrupted.Get("砍树")!.CountsAsFailure,"缺少结束日志的中断沿用既有失败条件");
+  var requested = new ScriptGroupTracker();
+  requested.Update("""
+      配置组 "测试" 加载完成，共1个脚本，开始执行
+      检测到您配置的停止快捷键"F12"按下，停止当前执行任务
+      配置组 "测试" 未成功完成，结果: Failed
+      """);
+  Check(requested.Get("测试") is { State: ScriptGroupState.Interrupted, CountsAsFailure: false },
+      "快捷键中断不满足配置组失败自动化条件");
+  requested.Update("""
+      配置组 "测试" 加载完成，共1个脚本，开始执行
+      ["IPC task.suspend"] 已保存中断上下文: Type="onedragon", Group="一条龙测试", Index=0
+      配置组 "测试" 未成功完成，结果: Failed
+      """);
+  Check(requested.Get("测试") is { State: ScriptGroupState.Interrupted, CountsAsFailure: false },
+      "茶包中断一条龙时按当前配置组匹配，排除失败自动化条件");
   Check(interrupted.Get("CD采集-额外狗粮")!.State==ScriptGroupState.Running,"只有最新启动的配置组显示执行中");
   Check(!ScriptGroupTracker.ValidGroupName("The operation was canceled."),"异常对象名不被当成配置组");
   var live=new BgiStatus();

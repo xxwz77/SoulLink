@@ -36,6 +36,7 @@ namespace SoulLink.Services
             {
                 string a = args[i] ?? "";
                 if (a.Length == 0) continue;
+                if (a.StartsWith("--identity=", StringComparison.OrdinalIgnoreCase)) continue;
 
                 if (a.StartsWith("/?") || a == "-?" || a == "-h" || a == "--help" || a == "help")
                 {

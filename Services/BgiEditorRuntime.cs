@@ -4,6 +4,8 @@ using System.IO;
 using System.Linq;
 using System.Security.Principal;
 using System.Text;
+using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace SoulLink.Services;
@@ -17,6 +19,30 @@ internal static class BgiEditorRuntime
 {
     internal static bool Equal(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
     internal static EditorFault Unknown() => new(503, "无法确认账号、会话、路径或进程归属，请刷新后重试");
+
+    internal static (string[] Dragons, string[] Groups) ReadUpdateTaskChoices(string user, string path,
+        CancellationToken token = default)
+    {
+        var target = Resolve(user);
+        if (!Equal(target.Exe, path)) throw Unknown();
+        var data = BgiDataCenter.ReadFiles(target.User, target.Exe);
+        return (data.OneDragonConfigs.Where(name => ValidName(name, true)).ToArray(),
+            data.ScriptGroups.Where(name => ValidName(name, false)).ToArray());
+
+        bool ValidName(string name, bool oneDragon)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                using var stream = target.OpenNamedUpdateTask(oneDragon, name);
+                return true;
+            }
+            catch (Exception ex) when (ex is EditorFault or IOException or UnauthorizedAccessException or JsonException)
+            {
+                return false;
+            }
+        }
+    }
 
     internal static Target Resolve(string user)
     {
@@ -38,7 +64,7 @@ internal static class BgiEditorRuntime
         return new Target(accounts[0].UserName, exe, sessions.Length == 0 ? -1 : sessions[0].Id, sid.Value);
     }
 
-    private static void CheckLocalPath(string path)
+    internal static void CheckLocalPath(string path)
     {
         for (string? item = path; item != null; item = Path.GetDirectoryName(item))
             if ((File.GetAttributes(item) & FileAttributes.ReparsePoint) != 0) throw Unknown();
@@ -91,6 +117,38 @@ internal static class BgiEditorRuntime
             if (!File.Exists(path)) throw new EditorFault(404, "该账号没有此一条龙配置");
             CheckLocalPath(path);
             return File.OpenRead(path);
+        }
+
+        internal FileStream OpenNamedUpdateTask(bool oneDragon, string name)
+        {
+            if (!SafeName(name)) throw new EditorFault(400, "任务名称无效");
+            string folder = oneDragon ? "OneDragon" : "ScriptGroup";
+            string path = Path.Combine(UserDir, folder, name + ".json");
+            if (!File.Exists(path)) throw new EditorFault(404, "更新后找不到同名任务");
+            CheckLocalPath(path);
+
+            var config = File.OpenRead(path);
+            try
+            {
+                using var json = JsonDocument.Parse(config, new JsonDocumentOptions
+                {
+                    AllowTrailingCommas = true,
+                    CommentHandling = JsonCommentHandling.Skip,
+                });
+                if (json.RootElement.ValueKind != JsonValueKind.Object)
+                    throw new EditorFault(409, "更新后的任务配置无效");
+                var names = json.RootElement.EnumerateObject()
+                    .Where(field => field.Name.Equals("name", StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (names.Length != 1 || names[0].Value.ValueKind != JsonValueKind.String
+                    || names[0].Value.GetString() != name)
+                    throw new EditorFault(409, "更新后的任务配置名称与原任务不一致");
+                return config;
+            }
+            catch
+            {
+                config.Dispose();
+                throw;
+            }
         }
 
         internal async Task Stop(Process target)

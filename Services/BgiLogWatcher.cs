@@ -721,10 +721,15 @@ namespace SoulLink.Services
                     FileShare.ReadWrite | FileShare.Delete);
                 using var sr = new StreamReader(fs, Encoding.UTF8);
 
+                var context = new BgiLogParser.Stream();
+                var now = DateTime.Now;
+                DateTime? fileDay = BgiLogParser.TryFileDate(path, out var day) ? day : null;
                 string? line;
                 while ((line = sr.ReadLine()) != null)
                 {
-                    var issues = BgiLogParser.FindIssues(line);
+                    var entry = new BgiLogBatchLine(0, line);
+                    context.Observe(ref entry, now, fileDay);
+                    var issues = entry.Issues;
                     if ((issues & BgiLogIssues.Error) != 0) errors++;
                     if ((issues & BgiLogIssues.Warning) != 0) warns++;
                     if ((issues & BgiLogIssues.Failure) != 0) fails++;

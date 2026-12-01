@@ -14,16 +14,10 @@ using System.Threading.Tasks;
 
 namespace SoulLink.Services
 {
-    public static class CloudUpdater
+    public static partial class CloudUpdater
     {
         private const string Repository = "xxwz77/SoulLink";
-        private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(20) };
-
-        static CloudUpdater()
-        {
-            Http.DefaultRequestHeaders.UserAgent.ParseAdd("SoulLink-Updater");
-            Http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
-        }
+        private static readonly HttpClient GitHub = CreateGitHubClient();
 
         public sealed class Manifest
         {
@@ -32,6 +26,7 @@ namespace SoulLink.Services
             internal Asset Core { get; init; } = null!;
             internal Asset Agent { get; init; } = null!;
             internal Asset Broker { get; init; } = null!;
+            internal Uri? UpdateEndpoint { get; init; }
         }
 
         internal sealed record Asset(string Name, Version Version, string Hash, long Size);
@@ -68,14 +63,40 @@ namespace SoulLink.Services
         }
 
         internal static async Task<Manifest?> FetchUpdateAsync(CancellationToken ct = default)
-            => GetUpdate(await FetchReleaseAsync(ct).ConfigureAwait(false), Version.Parse(CurrentVersion));
-
-        internal static async Task<Manifest?> FetchLatestReleaseAsync(CancellationToken ct = default)
-            => GetUpdate(await FetchReleaseAsync(ct).ConfigureAwait(false), null);
-
-        private static async Task<Release?> FetchReleaseAsync(CancellationToken ct)
         {
-            using var response = await Http.GetAsync($"https://api.github.com/repos/{Repository}/releases/latest",
+            var release = await FetchLatestReleaseAsync(ct).ConfigureAwait(false);
+            return release != null && IsNewer(release) ? release : null;
+        }
+
+        internal static Task<Manifest?> FetchLatestReleaseAsync(CancellationToken ct = default)
+            => FetchLatestReleaseAsync(ConfiguredUpdateEndpoint, ct);
+
+        internal static async Task<Manifest?> FetchLatestReleaseAsync(Uri? endpoint, CancellationToken ct)
+        {
+            if (endpoint != null)
+            {
+                try { return await FetchServerReleaseAsync(endpoint, ct).ConfigureAwait(false); }
+                catch (HttpRequestException error) when (!ct.IsCancellationRequested &&
+                    (error.StatusCode is null or HttpStatusCode.NotFound || (int?)error.StatusCode >= 500)) { }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+            }
+            return GetUpdate(await FetchGitHubReleaseAsync(ct).ConfigureAwait(false), null);
+        }
+
+        private static HttpClient CreateGitHubClient()
+        {
+            var client = new HttpClient(new SocketsHttpHandler { UseCookies = false })
+            {
+                Timeout = TimeSpan.FromSeconds(20)
+            };
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("SoulLink-Updater");
+            client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+            return client;
+        }
+
+        private static async Task<Release?> FetchGitHubReleaseAsync(CancellationToken ct)
+        {
+            using var response = await GitHub.GetAsync($"https://api.github.com/repos/{Repository}/releases/latest",
                 HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (response.StatusCode == HttpStatusCode.NotFound) return null;
             response.EnsureSuccessStatusCode();
@@ -131,10 +152,9 @@ namespace SoulLink.Services
         internal static bool NeedsComponent(string directory, string exeName, Version offered)
             => EngineComponentVersions.NeedsUpdate(Path.Combine(directory, exeName), exeName, offered);
 
-        internal static string CoreDownloadUrl(Manifest manifest) => DownloadUrl(manifest, manifest.Core);
-
-        private static string DownloadUrl(Manifest manifest, Asset asset)
-            => $"https://github.com/{Repository}/releases/download/v{manifest.Version}/{asset.Name}";
+        private static Uri DownloadAddress(Manifest manifest, Asset asset) => manifest.UpdateEndpoint is { } origin
+            ? new Uri(origin, $"/api/windows-update/files/{manifest.Version}/{asset.Name}")
+            : new Uri($"https://github.com/{Repository}/releases/download/v{manifest.Version}/{asset.Name}");
 
         internal static string? StartInstaller(string package)
         {
@@ -147,12 +167,29 @@ namespace SoulLink.Services
 
             try
             {
-                using var process = Process.Start(new ProcessStartInfo(updater)
+                var start = new ProcessStartInfo(updater)
                 {
-                    UseShellExecute = true,
-                    WorkingDirectory = directory,
-                    Arguments = $"--pid {Environment.ProcessId} --root \"{directory}\" --exe \"{Path.GetFileName(self)}\" --package \"{package}\""
-                });
+                    UseShellExecute = false,
+                    WorkingDirectory = directory
+                };
+                start.ArgumentList.Add("--pid");
+                start.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                start.ArgumentList.Add("--root");
+                start.ArgumentList.Add(directory);
+                start.ArgumentList.Add("--exe");
+                start.ArgumentList.Add(Path.GetFileName(self));
+                start.ArgumentList.Add("--package");
+                start.ArgumentList.Add(package);
+
+                var parsed = CommandLine.Parse(App.StartArgs);
+                var uiArguments = new List<string> { "--identity=" + AppIdentity.Name };
+                if (parsed.WantsQuiet) uiArguments.Add("--quiet");
+                foreach (string option in new[] { "page", "show", "verbose-log" })
+                    if (parsed.Options.TryGetValue(option, out string? value))
+                        uiArguments.Add("--" + option + "=" + value);
+                UpdateRestartContext.Set(start, AppIdentity.DataDir, ConfigStore.ConfigPath, uiArguments);
+
+                using var process = Process.Start(start);
                 if (process != null) return null;
             }
             catch { }
@@ -213,11 +250,14 @@ namespace SoulLink.Services
 
         private static async Task DownloadAssetAsync(Manifest manifest, Asset asset, string directory, Action<long> received, CancellationToken ct)
         {
-            string url = DownloadUrl(manifest, asset);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromMinutes(10));
-            using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+            var client = manifest.UpdateEndpoint == null ? GitHub : UpdateServer;
+            using var response = await client.GetAsync(DownloadAddress(manifest, asset),
+                HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
+            if (response.Content.Headers.ContentLength is long lengthOnWire && lengthOnWire != asset.Size)
+                throw new InvalidDataException("下载的文件校验不通过。");
             using var source = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
             using var output = File.Create(Path.Combine(directory, asset.Name));
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);

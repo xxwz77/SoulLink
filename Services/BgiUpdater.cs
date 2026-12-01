@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using SoulLink.Models;
 
 namespace SoulLink.Services
 {
@@ -17,7 +18,7 @@ namespace SoulLink.Services
     ///   · 茶包助手（MultiplayerHoeingAssistant）直接结束进程
     ///   · 进程本来就不在 → 跳过，不算失败
     /// </summary>
-    public static class BgiUpdater
+    public static partial class BgiUpdater
     {
         /// <summary>茶包助手的进程名。</summary>
         public const string TeaBagProcessName = "MultiplayerHoeingAssistant";
@@ -42,6 +43,7 @@ namespace SoulLink.Services
         public sealed class UpdateResult
         {
             public bool Ok;
+            public bool TaskRestartRequested;
             public string Message = "";
             public List<string> Steps = new List<string>();
         }
@@ -53,6 +55,9 @@ namespace SoulLink.Services
         {
             public string UserName = "";
             public string BgiExePath = "";
+            public BgiAfterUpdateAction AfterUpdate = new();
+            internal Action? RequireAccess;
+            internal Action? BeginCommit;
         }
 
         /// <summary>
@@ -85,8 +90,24 @@ namespace SoulLink.Services
             void Log(string s) => log(s);
 
             string? tempDir = null;
-            var totalSw = System.Diagnostics.Stopwatch.StartNew();   // 总耗时
+            bool hasAfterUpdateAction = targets.Any(t => t.AfterUpdate.StartsTask);
+            var totalSw = Stopwatch.StartNew();
+            async Task<string> StagePackageAsync()
+            {
+                var timer = Stopwatch.StartNew();
+                Log("正在解压更新包…");
+                tempDir = Directory.CreateTempSubdirectory("SoulLink_BgiUpdate_").FullName;
+                var (fileCount, root) = await ExtractToTempAsync(archivePath, tempDir, Log, progress, ct)
+                    .ConfigureAwait(false);
+                if (fileCount == 0)
+                    throw new InvalidOperationException("更新包里没有文件，包可能不对");
+                if ((requireClosedBgi || hasAfterUpdateAction) && !File.Exists(Path.Combine(root, "BetterGI.exe")))
+                    throw new InvalidDataException("便携包中未找到 BetterGI.exe，无法应用更新。");
+                Log("│ 解压耗时 " + Sec(timer) + " 秒，共 " + fileCount + " 个文件");
+                return root;
+            }
 
+            await DesktopUpdateGate.Instance.WaitAsync(ct).ConfigureAwait(false);
             try
             {
                 // ── 校验 ──
@@ -95,22 +116,48 @@ namespace SoulLink.Services
 
                 progress?.Report(new Progress { Text = "准备中…", IsLog = false });
 
-                // ── ① 停进程（并行）──
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                if (requireClosedBgi)
+                // 自动启动任务的更新先解压，避免包校验失败时提前打断 BGI。
+                string? stagedPackage = hasAfterUpdateAction ? await StagePackageAsync().ConfigureAwait(false) : null;
+                var captured = new Dictionary<string, UpdateTask>(StringComparer.OrdinalIgnoreCase);
+                var sw = Stopwatch.StartNew();
+                Log("═══ ① 准备各账号的 BGI 更新 ═══");
+                static string UpdateDirectory(Target t) => Path.GetDirectoryName(BgiPathResolver.Normalize(t.BgiExePath)) ?? "";
+                var duplicatePaths = targets.GroupBy(UpdateDirectory, StringComparer.OrdinalIgnoreCase)
+                    .Where(g => g.Skip(1).Any()).Select(g => g.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                bool stopLocalTargets = !requireClosedBgi && targets.Any(t => !t.AfterUpdate.StartsTask);
+                List<SessionInfo> sessions = stopLocalTargets
+                    ? await SessionService.QueryAsync().ConfigureAwait(false) : [];
+                var prepared = await Task.WhenAll(targets.Select(async t =>
                 {
-                    Log("═══ ① 检查目标 BGI 是否已退出 ═══");
-                    await Task.Run(() => EnsureUpdateTargetsClosed(targets), ct).ConfigureAwait(false);
-                }
-                else
-                {
-                    Log("═══ ① 停止 BGI 和茶包助手 ═══");
-                    await StopTargetsAsync(targets, Log, ct).ConfigureAwait(false);
+                    try
+                    {
+                        t.RequireAccess?.Invoke();
+                        if (duplicatePaths.Contains(UpdateDirectory(t)))
+                            throw new InvalidOperationException("多个所选账号使用同一个 BGI 路径");
+                        if (t.AfterUpdate.StartsTask)
+                            return await PrepareUpdateTaskAsync(t, Log, ct).ConfigureAwait(false);
+                        if (requireClosedBgi)
+                            await Task.Run(() => EnsureUpdateTargetsClosed([t]), ct).ConfigureAwait(false);
+                        else
+                            await StopTargetAsync(t, SessionService.Find(sessions, t.UserName), Log, ct)
+                                .ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        Fail(R(t.UserName), ex.Message);
+                        Log("│ [" + t.UserName + "] ✕ " + ex.Message);
+                    }
+                    return null;
+                })).ConfigureAwait(false);
+                foreach (var task in prepared.OfType<UpdateTask>())
+                    captured.Add(task.Target.User, task);
+                if (stopLocalTargets)
                     await Task.Delay(1200, ct).ConfigureAwait(false);
-                }
 
                 ct.ThrowIfCancellationRequested();
                 Log("│ ① 耗时 " + Sec(sw) + " 秒");
+                var readyTargets = targets.Where(t => R(t.UserName).Message.Length == 0).ToList();
+                if (readyTargets.Count == 0) return results.Values.ToList();
 
                 // ── ② 备份 User（并行）──
                 if (backupUser)
@@ -119,7 +166,7 @@ namespace SoulLink.Services
                     Log("═══ ② 备份 User 目录 ═══");
                     sw.Restart();
 
-                    await Task.WhenAll(targets.Select(async t =>
+                    await Task.WhenAll(readyTargets.Select(async t =>
                     {
                         string bgiDir = Path.GetDirectoryName(t.BgiExePath) ?? "";
                         string userDir = Path.Combine(bgiDir, "User");
@@ -143,27 +190,7 @@ namespace SoulLink.Services
 
                 ct.ThrowIfCancellationRequested();
 
-                // ── ③ 解压一次到临时目录 ──
-                Log("");
-                Log("═══ ③ 解压更新包（只解压一次）═══");
-                sw.Restart();
-
-                tempDir = Path.Combine(Path.GetTempPath(),
-                    "SoulLink_BgiUpdate_" + Guid.NewGuid().ToString("N").Substring(0, 8));
-                Directory.CreateDirectory(tempDir);
-
-                var (fileCount, contentRoot) = await ExtractToTempAsync(
-                    archivePath, tempDir, Log, progress, ct).ConfigureAwait(false);
-
-                if (fileCount == 0)
-                    throw new InvalidOperationException("更新包里没有文件，包可能不对");
-
-                if (requireClosedBgi && !File.Exists(Path.Combine(contentRoot, "BetterGI.exe")))
-                    throw new InvalidDataException("便携包中未找到 BetterGI.exe，无法应用更新。");
-                Log("│ ③ 耗时 " + Sec(sw) + " 秒，共 " + fileCount + " 个文件");
-
-                if (requireClosedBgi)
-                    await Task.Run(() => EnsureUpdateTargetsClosed(targets), ct).ConfigureAwait(false);
+                var contentRoot = stagedPackage ?? await StagePackageAsync().ConfigureAwait(false);
 
                 // ── ④ 并行复制到各 BGI 目录 ──
                 Log("");
@@ -172,7 +199,7 @@ namespace SoulLink.Services
 
                 int done = 0;
 
-                await Task.WhenAll(targets.Select(async t =>
+                await Task.WhenAll(readyTargets.Select(async t =>
                 {
                     var r = R(t.UserName);
                     string bgiDir = Path.GetDirectoryName(t.BgiExePath) ?? "";
@@ -187,8 +214,24 @@ namespace SoulLink.Services
 
                     Log("│ [" + t.UserName + "] 复制中…");
 
-                    int n = await Task.Run(() => CopyDirOverwrite(contentRoot, bgiDir, ct), ct)
-                                      .ConfigureAwait(false);
+                    int n;
+                    try
+                    {
+                        n = await Task.Run(() =>
+                        {
+                            t.RequireAccess?.Invoke();
+                            if (requireClosedBgi || t.AfterUpdate.StartsTask) EnsureUpdateTargetsClosed([t]);
+                            t.BeginCommit?.Invoke();
+                            return CopyDirOverwrite(contentRoot, bgiDir,
+                                t.BeginCommit == null ? ct : CancellationToken.None);
+                        }, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        Fail(r, ex.Message);
+                        Log("│ [" + t.UserName + "] ✕ " + ex.Message);
+                        return;
+                    }
 
                     // 记录版本
                     string ver = "";
@@ -202,13 +245,26 @@ namespace SoulLink.Services
                     int d = Interlocked.Increment(ref done);
                     progress?.Report(new Progress
                     {
-                        Text = "已复制 " + d + "/" + targets.Count,
-                        Percent = (int)(d * 100.0 / targets.Count)
+                        Text = "已复制 " + d + "/" + readyTargets.Count,
+                        Percent = (int)(d * 100.0 / readyTargets.Count)
                     });
                 })).ConfigureAwait(false);
 
-                totalSw.Stop();
                 Log("│ ④ 耗时 " + Sec(sw) + " 秒");
+                ct.ThrowIfCancellationRequested();
+                await Task.WhenAll(readyTargets.Select(async t =>
+                {
+                    if (!R(t.UserName).Ok || !captured.TryGetValue(t.UserName, out var task)) return;
+                    try { t.RequireAccess?.Invoke(); }
+                    catch (InvalidOperationException)
+                    {
+                        Log("│ [" + t.UserName + "] 更新目标或权限已变更，已跳过启动任务");
+                        return;
+                    }
+                    R(t.UserName).TaskRestartRequested = await RestartUpdateTaskAsync(task, Log, ct)
+                        .ConfigureAwait(false);
+                })).ConfigureAwait(false);
+                totalSw.Stop();
                 Log("");
                 Log("═══ 全部完成，总耗时 " + Sec(totalSw) + " 秒 ═══");
             }
@@ -231,29 +287,25 @@ namespace SoulLink.Services
                     try { Directory.Delete(tempDir, recursive: true); }
                     catch { }
                 }
+                DesktopUpdateGate.Instance.Release();
             }
 
             return results.Values.ToList();
         }
 
-        private static async Task StopTargetsAsync(List<Target> targets, Action<string> log, CancellationToken ct)
+        private static async Task StopTargetAsync(Target target, SessionInfo? session, Action<string> log, CancellationToken ct)
         {
-            var sessions = await SessionService.QueryAsync().ConfigureAwait(false);
-            await Task.WhenAll(targets.Select(async target =>
+            if (session == null)
             {
-                var session = SessionService.Find(sessions, target.UserName);
-                if (session == null)
-                {
-                    log("│ [" + target.UserName + "] 没有会话，跳过停机");
-                    return;
-                }
+                log("│ [" + target.UserName + "] 没有会话，跳过停机");
+                return;
+            }
 
-                log("│ [" + target.UserName + "] 停止当前脚本并关闭 BGI / 茶包助手…");
-                var guard = await BgiStartGuard.BeforeStartAsync(session.Id, target.BgiExePath, ct).ConfigureAwait(false);
-                log("│   [" + target.UserName + "] " + guard.Message);
-                if (!guard.Ok) throw new InvalidOperationException(target.UserName + "：" + guard.Message);
-                KillInSession(TeaBagProcessName, session.Id, s => log("│   [" + target.UserName + "] " + s));
-            })).ConfigureAwait(false);
+            log("│ [" + target.UserName + "] 停止当前脚本并关闭 BGI / 茶包助手…");
+            var guard = await BgiStartGuard.BeforeStartAsync(session.Id, target.BgiExePath, ct).ConfigureAwait(false);
+            log("│   [" + target.UserName + "] " + guard.Message);
+            if (!guard.Ok) throw new InvalidOperationException(target.UserName + "：" + guard.Message);
+            KillInSession(TeaBagProcessName, session.Id, s => log("│   [" + target.UserName + "] " + s));
         }
 
         internal static void EnsureUpdateTargetsClosed(List<Target> targets)
@@ -502,12 +554,8 @@ namespace SoulLink.Services
                 foreach (var f in Directory.GetFiles(s))
                 {
                     ct.ThrowIfCancellationRequested();
-                    try
-                    {
-                        File.Copy(f, Path.Combine(d, Path.GetFileName(f)), overwrite: true);
-                        n++;
-                    }
-                    catch { }
+                    File.Copy(f, Path.Combine(d, Path.GetFileName(f)), overwrite: true);
+                    n++;
                 }
 
                 foreach (var sub in Directory.GetDirectories(s))
@@ -562,7 +610,7 @@ namespace SoulLink.Services
         }
 
         /// <summary>结束该会话里所有同名进程。</summary>
-        private static void KillInSession(string name, int sessionId, Action<string> step)
+        private static void KillInSession(string name, int sessionId, Action<string> step, string? expectedOwnerSid = null)
         {
             var procs = FindInSession(name, sessionId);
             if (procs.Count == 0)
@@ -576,6 +624,12 @@ namespace SoulLink.Services
             {
                 try
                 {
+                    if (expectedOwnerSid != null)
+                    {
+                        _ = p.SafeHandle;
+                        var identity = BrokerSecurity.InspectProcess(p.Id);
+                        if (identity.SessionId != sessionId || identity.Sid != expectedOwnerSid) continue;
+                    }
                     p.Kill();
                     killed++;
                 }

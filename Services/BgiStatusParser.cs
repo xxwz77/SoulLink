@@ -692,7 +692,8 @@ namespace SoulLink.Services
                     // ⑦ 停止判定：脚本停了就不再显示"当前配置组/任务/路线"。
                     //   用户要求：日志出现停止即判为停止，不再保留运行状态。
                     //   锚点与 BgiLogCenter.RxStopped 保持一致。
-                    if (line.IndexOf("停止快捷键", StringComparison.Ordinal) >= 0
+                    if (lines[idx].IsInterruptionSignal
+                        || line.IndexOf("停止快捷键", StringComparison.Ordinal) >= 0
                         && line.IndexOf("按下", StringComparison.Ordinal) >= 0
                         || line.IndexOf("停止当前执行任务", StringComparison.Ordinal) >= 0
                         || line.IndexOf("任务已停止", StringComparison.Ordinal) >= 0

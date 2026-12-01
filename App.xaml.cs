@@ -181,6 +181,7 @@ namespace SoulLink
                 try { Services.AccountStateCenter.Stop(); } catch { }
                 try { Services.ScheduleRunnerHost.Shutdown(); } catch { }
                 try { Services.RouteUpdateSchedulerHost.Shutdown(); } catch { }
+                Services.WindowsTimeCalibration.Stop();
                 // ★ 3.3.45：WebHost.Stop 会一并停掉回环 WebServer 与独立服务子进程，
                 //   不留孤儿进程占着对外端口。
                 try { Services.WebHost.Stop(); } catch { }
@@ -242,7 +243,14 @@ namespace SoulLink
                 Breadcrumb("catalog self-check FAILED: " + ex.GetType().Name + " " + ex.Message);
             }
             StartArgs = e.Args ?? Array.Empty<string>();
-            Config = ConfigStore.Load();
+            try { Config = ConfigStore.Load(); }
+            catch (ConfigReadException ex)
+            {
+                MessageBox.Show("无法读取原配置，已停止启动以保留文件。\n\n" + ex.ConfigPath,
+                    "SoulLink 配置读取失败", MessageBoxButton.OK, MessageBoxImage.Error);
+                Shutdown(1);
+                return;
+            }
             ExceptionFeedback.Initialize();
             ThemeManager.Apply();
 
@@ -625,6 +633,10 @@ namespace SoulLink
             };
         }
 
+        internal void NotifyWindowsUpdate(string version)
+            => _tray?.Balloon("SoulLink 软件更新", $"发现新版本 v{version}，可在版本窗口查看。",
+                System.Windows.Forms.ToolTipIcon.Info);
+
         private async Task RunLastActionAsync()
         {
             var action = Config.Actions.FirstOrDefault();
@@ -719,6 +731,8 @@ namespace SoulLink
                 try { Services.MiyousheHost.Start(); }
                 catch (Exception ex) { LogBus.Error("启动米游社宿主失败：" + ex.Message); }
 
+                Services.WindowsTimeCalibration.Start();
+
                 // 启动进程内自动化流程扫描。
                 try
                 {
@@ -741,10 +755,7 @@ namespace SoulLink
                 {
                     try
                     {
-                        Services.WebHost.Apply(
-                            Config?.Settings?.WebPort ?? 0,
-                            Config?.Settings?.WebInternalPort ?? 0,
-                            Config?.Settings?.WebPassword);
+                        Services.WebHost.Apply(Config?.Settings);
                         Services.WebServer.EnsureLiveRefresh();
                     }
                     catch (Exception ex)
@@ -753,6 +764,8 @@ namespace SoulLink
                     }
                 });
                 App.Breadcrumb("WebHost.Apply dispatched");
+                Services.RemoteLink.StartSaved();
+                CloudUpdater.StartReleaseNotifications();
 
                 // 启动路线更新的定时调度器（与动作调度互不影响）
                 try
@@ -792,6 +805,8 @@ namespace SoulLink
 
         protected override void OnExit(ExitEventArgs e)
         {
+            CloudUpdater.StopReleaseNotifications();
+            Services.RemoteLink.Stop();
             BgiDataCenter.StopInventory();
             // ★ 兜底：任何路径退出都要把用户的系统设置还原，
             //   绝不能把「指针加速」留在关闭状态（这是污染系统设置）。

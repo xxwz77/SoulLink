@@ -175,6 +175,71 @@
                         </StackPanel>
                     </Border>
 
+                    <TextBlock Text="SoulLink 远程服务器" Style="{StaticResource Label}" Margin="0,18,0,6" />
+                    <Border x:Name="RemoteServerPanel" Style="{StaticResource GlassPanel}" Padding="14,12"
+                            IsVisibleChanged="RemoteServerPanel_IsVisibleChanged">
+                        <StackPanel>
+                            <TextBlock Text="登录同一个远程账号后，可查看该账号下已连接的设备。"
+                                       Style="{StaticResource Caption}" TextWrapping="Wrap" />
+                            <TextBlock Text="HTTPS 地址" Style="{StaticResource Caption}" Margin="0,10,0,4" />
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="RemoteEndpointBox" Style="{StaticResource GlassTextBox}" Height="36"
+                                         Padding="10,0" VerticalContentAlignment="Center" TextChanged="RemoteAuthInput_Changed"
+                                         AutomationProperties.Name="SoulLink 远程服务器 HTTPS 地址" />
+                                <Button Grid.Column="1" x:Name="RemoteTestButton" Content="测试连接" Style="{StaticResource GhostButton}"
+                                        Padding="14,7" Margin="8,0,0,0" Click="RemoteTest_Click" />
+                            </Grid>
+                            <StackPanel x:Name="RemoteSignInPanel" Margin="0,10,0,0">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Margin="0,0,5,0">
+                                        <TextBlock Text="用户名" Style="{StaticResource Caption}" Margin="0,0,0,4" />
+                                        <TextBox x:Name="RemoteUserBox" Style="{StaticResource GlassTextBox}" Height="36"
+                                                 Padding="10,0" VerticalContentAlignment="Center" TextChanged="RemoteAuthInput_Changed"
+                                                 AutomationProperties.Name="远程账号用户名" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Margin="5,0,0,0">
+                                        <TextBlock Text="密码" Style="{StaticResource Caption}" Margin="0,0,0,4" />
+                                        <PasswordBox x:Name="RemotePasswordBox" Style="{StaticResource GlassPasswordBox}" Height="36"
+                                                     Padding="10,0" VerticalContentAlignment="Center" PasswordChanged="RemoteAuthInput_Changed"
+                                                     AutomationProperties.Name="远程账号密码" />
+                                    </StackPanel>
+                                </Grid>
+                                <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                    <Button x:Name="RemoteLoginButton" Content="登录" Style="{StaticResource PrimaryButton}"
+                                            Padding="16,7" Click="RemoteLogin_Click" />
+                                    <Button x:Name="RemoteRegisterButton" Content="注册" Style="{StaticResource GhostButton}"
+                                            Padding="16,7" Margin="8,0,0,0" Click="RemoteRegister_Click" />
+                                    <Button x:Name="RemoteReviewButton" Content="刷新审核" Style="{StaticResource GhostButton}"
+                                            Padding="16,7" Margin="8,0,0,0" Visibility="Collapsed" Click="RemoteReview_Click" />
+                                </StackPanel>
+                            </StackPanel>
+                            <WrapPanel x:Name="RemoteAccountPanel" Margin="0,10,0,0" VerticalAlignment="Center" Visibility="Collapsed">
+                                <TextBlock x:Name="RemoteUsernameText" Style="{StaticResource Label}"
+                                           VerticalAlignment="Center" Margin="0,0,8,0" />
+                                <Border VerticalAlignment="Center" CornerRadius="9" Padding="7,3" BorderThickness="1"
+                                        BorderBrush="{DynamicResource StrokeMid}" Margin="0,0,14,0">
+                                    <TextBlock x:Name="RemoteVipText" Style="{StaticResource Caption}" />
+                                </Border>
+                                <Button x:Name="RemoteDevicesButton" Content="远程设备" Style="{StaticResource PrimaryButton}"
+                                        Padding="14,7" Click="RemoteDevices_Click" />
+                                <Button x:Name="RemoteLogoutButton" Content="退出登录" Style="{StaticResource GhostButton}"
+                                        Padding="14,7" Margin="8,0,0,0" Click="RemoteLogout_Click" />
+                            </WrapPanel>
+                            <TextBlock x:Name="RemoteDeviceStatus" Style="{StaticResource Caption}" Margin="0,7,0,0"
+                                       Visibility="Collapsed" TextWrapping="Wrap" />
+                            <TextBlock x:Name="RemoteAccountStatus" Style="{StaticResource Caption}" Margin="0,7,0,0"
+                                       TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+                        </StackPanel>
+                    </Border>
+
                     <!-- ══════════ 网页访问 ══════════
                          ★ 这是**全局**功能：不只是录像，将来还要看截图、状态等，
                            所以放在应用设置而不是 RDP 通用设置（那是单账号范围）。
@@ -182,8 +247,11 @@
                     <TextBlock Text="网页访问" Style="{StaticResource Label}" Margin="0,18,0,6" />
                     <Border Style="{StaticResource GlassPanel}" Padding="14,12">
                         <StackPanel>
-                            <TextBlock Text="在局域网内用浏览器查看录制回放。填 0 或不填 = 不开启。"
+                            <TextBlock Text="填写端口号和访问口令后开启，可在局域网内用浏览器访问。"
                                        Style="{StaticResource Caption}" TextWrapping="Wrap" LineHeight="18" />
+
+                            <CheckBox x:Name="WebAccessCheck" Content="开启网页访问" Margin="0,10,0,0"
+                                      Style="{StaticResource GlassCheckBox}" Click="WebAccess_Click" />
 
                             <Grid Margin="0,10,0,0">
                                 <Grid.ColumnDefinitions>
@@ -200,7 +268,7 @@
                                          VerticalContentAlignment="Center"
                                          TextChanged="WebPortBox_TextChanged" />
 
-                                <Button Grid.Column="2" Style="{StaticResource GhostButton}"
+                                <Button Grid.Column="2" x:Name="WebOpenButton" Style="{StaticResource GhostButton}"
                                         Padding="14,7" Margin="8,0,0,0" Click="WebOpen_Click">
                                     <TextBlock Text="打开网页" FontSize="11.5" />
                                 </Button>
@@ -219,7 +287,7 @@
                                          VerticalContentAlignment="Center"
                                          TextChanged="WebPasswordBox_TextChanged" />
                             </Grid>
-                            <TextBlock Text="留空 = 不校验，局域网内任何人可访问并操作。建议设置口令。"
+                            <TextBlock Text="开启后，局域网访问需要口令。关闭时会保留端口和口令。"
                                        Style="{StaticResource Caption}" Margin="0,6,0,0" TextWrapping="Wrap" />
 
                             <TextBlock x:Name="WebStatus" Style="{StaticResource Caption}"
@@ -272,6 +340,9 @@
                             <Button x:Name="BtnRepairAgent" Content="更新引擎组件" Visibility="Collapsed"
                                     Style="{StaticResource GhostButton}" HorizontalAlignment="Left"
                                     Margin="0,10,0,0" Click="RepairAgent_Click" />
+                            <Button x:Name="BtnStartBroker" Content="启动服务" Visibility="Collapsed"
+                                    Style="{StaticResource GhostButton}" HorizontalAlignment="Left"
+                                    Margin="0,10,0,0" Click="StartBroker_Click" />
 
                             <Border Style="{StaticResource Divider}" Margin="0,12" />
 

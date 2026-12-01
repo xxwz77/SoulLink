@@ -68,7 +68,6 @@ namespace SoulLink.Updater
             }
 
             InstallLayout.TryOrganize(rootDir);
-
             // 4. 清理备份与临时文件
             try
             {
@@ -84,11 +83,8 @@ namespace SoulLink.Updater
             try
             {
                 string mainExe = Path.Combine(rootDir, exeName);
-                Process.Start(new ProcessStartInfo(mainExe)
-                {
-                    UseShellExecute = true,
-                    WorkingDirectory = rootDir
-                });
+                using var restarted = Process.Start(UpdateRestartContext.CreateMainStartInfo(mainExe, rootDir));
+                if (restarted == null) throw new IOException("无法启动更新后的 SoulLink。");
             }
             catch (Exception ex)
             {
@@ -105,20 +101,19 @@ namespace SoulLink.Updater
             string suffix = ".old-" + Guid.NewGuid().ToString("N");
             try
             {
-                using var installLock = new FileStream(Path.Combine(rootDir, ".soullink-update.lock"),
-                    FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+                string lockPath = Path.Combine(rootDir, ".soullink-update.lock");
+                EnsureUnlinkedPath(lockPath);
+                using var installLock = new FileStream(lockPath, FileMode.CreateNew,
+                    FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
                 ZipFile.ExtractToDirectory(package, work.FullName);
                 var main = new FileInfo(Path.Combine(work.FullName, "SoulLink.exe"));
                 if (!main.Exists || main.Length == 0) throw new IOException("更新包缺少主程序。");
+                var files = PlanPackageFiles(work.FullName, rootDir, exeName);
                 try
                 {
-                    foreach (var source in Directory.EnumerateFiles(work.FullName, "*", SearchOption.AllDirectories))
+                    foreach (var (source, destination) in files)
                     {
-                        string relative = Path.GetRelativePath(work.FullName, source);
-                        string destination = Path.Combine(rootDir, relative.Equals("SoulLink.exe", StringComparison.OrdinalIgnoreCase)
-                            ? exeName : relative);
-                        if (!InstallLayout.IsUnlinkedPath(destination))
-                            throw new IOException("更新目标包含链接：" + relative);
+                        EnsureUnlinkedPath(destination);
                         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
                         string? backup = File.Exists(destination) ? destination + suffix : null;
                         if (backup != null) File.Move(destination, backup);
@@ -144,6 +139,61 @@ namespace SoulLink.Updater
                     if (backup != null) try { File.Delete(backup); } catch { }
             }
             finally { try { work.Delete(recursive: true); } catch { } }
+        }
+
+        private static List<(string Source, string Destination)> PlanPackageFiles(string staging, string rootDir, string exeName)
+        {
+            var protectedPaths = new List<string>
+            {
+                Path.Combine(rootDir, "data"),
+                Path.Combine(rootDir, "config.json"),
+                Path.Combine(rootDir, "config.portable.json")
+            };
+            string? selectedData = GetProtectedPath("SOULLINK_DATA_DIR");
+            string? selectedConfig = GetProtectedPath("SOULLINK_CONFIG");
+            if (selectedData != null) protectedPaths.Add(selectedData);
+            if (selectedConfig != null) protectedPaths.Add(selectedConfig);
+            var files = new List<(string Source, string Destination)>();
+            foreach (string source in Directory.EnumerateFileSystemEntries(staging, "*", SearchOption.AllDirectories))
+            {
+                string relative = Path.GetRelativePath(staging, source);
+                string destination = Path.Combine(rootDir, relative.Equals("SoulLink.exe", StringComparison.OrdinalIgnoreCase)
+                    ? exeName : relative);
+                bool isDirectory = Directory.Exists(source);
+                if (protectedPaths.Any(path => IsWithin(destination, path) || !isDirectory && IsWithin(path, destination)))
+                    throw new IOException("更新包尝试覆盖用户数据，已取消安装。");
+
+                EnsureUnlinkedPath(destination);
+                if (!isDirectory) files.Add((source, destination));
+            }
+            return files;
+        }
+
+        private static string? GetProtectedPath(string variable)
+        {
+            string? path = Environment.GetEnvironmentVariable(variable);
+            return string.IsNullOrWhiteSpace(path) ? null : Path.GetFullPath(path);
+        }
+
+        private static bool IsWithin(string path, string directory)
+        {
+            string relative = Path.GetRelativePath(directory, path);
+            return !Path.IsPathRooted(relative) && relative != ".."
+                && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+        }
+
+        private static void EnsureUnlinkedPath(string path)
+        {
+            for (string? candidate = path; candidate != null; candidate = Path.GetDirectoryName(candidate))
+            {
+                try
+                {
+                    if ((File.GetAttributes(candidate) & FileAttributes.ReparsePoint) != 0)
+                        throw new IOException("更新目标包含链接，已取消安装。");
+                }
+                catch (FileNotFoundException) { }
+                catch (DirectoryNotFoundException) { }
+            }
         }
 
         /// <summary>等待指定进程退出。返回 true = 已退出（或本就不存在）。</summary>

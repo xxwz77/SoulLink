@@ -1,4 +1,5 @@
 using System;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.ServiceProcess;
@@ -209,6 +210,57 @@ namespace SoulLink.Services
             => Task.Run(() => UpdateComponentsAsync(allowElevation));
 
         private static int _updating;
+
+        internal static Task<(bool ok, string message)> StartInstalledBrokerAsync()
+            => Task.Run(StartInstalledBroker);
+
+        private static (bool ok, string message) StartInstalledBroker()
+        {
+            if (!SystemLauncher.IsElevated) return (false, "请以管理员身份运行后启动服务。");
+            if (Interlocked.CompareExchange(ref _updating, 1, 0) != 0)
+                return (false, "正在处理引擎组件，请稍后重试。");
+
+            try
+            {
+                var state = Inspect(out _, out _);
+                if (state is EngineState.Ready or EngineState.ChannelDown) return (true, "Broker 服务已在运行。");
+                if (RequiresUpdate(state)) return (false, "请先更新引擎组件，再启动服务。");
+                if (state != EngineState.NotRunning || !EngineComponentVersions.IsRegisteredBroker(BrokerInstall.ServiceExe))
+                    return (false, "服务未安装或注册路径与安装目录不一致，请检查服务安装情况。");
+
+                using var service = new ServiceController(ServiceName);
+                var status = service.Status;
+                if (status == ServiceControllerStatus.Running) return (true, "Broker 服务已在运行。");
+                if (status == ServiceControllerStatus.Stopped)
+                {
+                    if (service.StartType == ServiceStartMode.Disabled)
+                        return (false, "Broker 服务已被禁用，请在 Windows 服务中核对启动类型。");
+                    try { service.Start(); }
+                    catch (InvalidOperationException ex) when (ex.InnerException is Win32Exception { NativeErrorCode: 1056 })
+                    {
+                        // SCM 已接受另一实例的启动请求，等待同一个服务即可。
+                    }
+                }
+                else if (status != ServiceControllerStatus.StartPending)
+                {
+                    return (false, "Broker 当前状态为 " + status + "，暂不能启动。");
+                }
+                service.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(20));
+                BrokerProtocol.InvalidateServiceVersionCache();
+                return (true, "Broker 服务已启动。");
+            }
+            catch (System.ServiceProcess.TimeoutException)
+            {
+                return (false, "等待 Broker 服务启动超时，请查看 Windows 事件查看器中的系统日志。");
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+            {
+                var nativeError = (ex as Win32Exception) ?? (ex.InnerException as Win32Exception);
+                return (false, "启动 Broker 服务失败：" + (nativeError == null
+                    ? ex.Message : $"Windows 错误 {nativeError.NativeErrorCode}，{nativeError.Message}"));
+            }
+            finally { Interlocked.Exchange(ref _updating, 0); }
+        }
 
         private static async Task<(bool ok, string message)> UpdateComponentsAsync(bool allowElevation)
         {

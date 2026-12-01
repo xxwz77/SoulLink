@@ -51,6 +51,11 @@ internal static class BgiLocalPackages
             .ThenBy(file => file.Key, StringComparer.OrdinalIgnoreCase).Select(file => file.Key).ToArray();
     }
 
+    internal static bool IsDirectoryPackage(string directory, string path)
+        => IsPackageName(Path.GetFileName(path))
+            && string.Equals(Path.GetDirectoryName(path), Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)),
+                StringComparison.OrdinalIgnoreCase);
+
     internal static async Task<PackageFile> SaveDownloadedAsync(string stagedArchive, string destinationDirectory,
         string requestedFileName, CancellationToken ct = default)
     {
@@ -112,9 +117,25 @@ internal static class BgiLocalPackages
         return new PackageFile(path, ReadIdentity(file));
     }
 
+    internal static FileIdentity? GetPackageIdentity(string path)
+    {
+        using var file = OpenForIdentity(path, delete: false);
+        return ReadIdentity(file);
+    }
+
+    internal static FileStream? OpenUnchangedPackage(string path, FileIdentity identity)
+    {
+        var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (ReadIdentity(file.SafeFileHandle) == identity) return file;
+        file.Dispose();
+        return null;
+    }
+
     internal sealed class PackageFile(string path, FileIdentity? identity)
     {
         public string Path { get; } = path;
+
+        internal FileStream? OpenVerified() => identity is { } expected ? OpenUnchangedPackage(Path, expected) : null;
 
         internal bool DeleteIfUnchanged()
         {

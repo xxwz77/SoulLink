@@ -40,9 +40,8 @@ namespace SoulLink.Services
         //  为什么③存在：exe 若装在 C:\Program Files\，普通用户没有写权限，
         //    DataDir 会抛异常或写失败，必须有个安全的落点。
         //
-        //  ★ 老数据不会自动迁移：旧目录里的东西还在原地，新目录是空的。
-        //    这是刻意的——自动搬 872 MB 有风险（中途断电、权限、文件被占用），
-        //    交给用户自己决定。设置页有「打开数据目录」按钮，搬不搬一目了然。
+        //  ★ 新便携目录没有配置时继续使用同一身份的旧配置目录。
+        //    两处都有配置时优先便携目录，既有数据不自动搬迁或合并。
         // ═══════════════════════════════════════════════════════════════════
 
         /// <summary>exe 所在目录（真实位置，不是 %TEMP% 解压目录）。</summary>
@@ -108,20 +107,27 @@ namespace SoulLink.Services
             }
             catch { }
 
-            // ② exe 同目录\data
+            string legacy = LegacyConfigDir;
+            // ② 既有配置优先，避免更新后的可写目录遮住原配置。
             try
             {
-                string portable = Path.Combine(ExeDir, "data");
+                string exeDirectory = ExeDir;
+                string portable = Path.Combine(exeDirectory, "data");
+                if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SOULLINK_CONFIG"))
+                    && ShouldKeepLegacyDataDirectory(exeDirectory, portable, legacy)) return legacy;
                 if (TryCreateWritable(portable)) return portable;
             }
             catch { }
 
             // ③ 回退 %LOCALAPPDATA%\身份
-            string legacy = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Name);
             try { Directory.CreateDirectory(legacy); } catch { }
             return legacy;
         }
+
+        internal static bool ShouldKeepLegacyDataDirectory(string exeDirectory, string portable, string legacy)
+            => File.Exists(Path.Combine(legacy, "config.json"))
+                && !File.Exists(Path.Combine(portable, "config.json"))
+                && !File.Exists(Path.Combine(exeDirectory, "config.portable.json"));
 
         /// <summary>
         /// 建目录并**实际写入一个探针文件**确认可写。
