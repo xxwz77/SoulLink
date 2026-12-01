@@ -166,12 +166,17 @@ namespace SoulLink.TaskEdit
         return;
       }
       TE.el('gSet').onclick = function () { group.pane = 'settings'; group.render(); };
-      TE.el('gMore').onclick = function () {
+      const canWrite = TE.api.canWrite('group');
+      const more = TE.el('gMore');
+      more.hidden = !!TE.cloudDevice;
+      more.onclick = function () {
         const bounds = this.getBoundingClientRect();
         TE.menu(bounds.left, bounds.bottom,
           [{ label: '本地目录', action: function () { group.showDir(); } }], { title: '更多' });
       };
-      TE.el('gAdd').onclick = function () {
+      const add = TE.el('gAdd');
+      add.hidden = !canWrite;
+      add.onclick = function () {
         const bounds = this.getBoundingClientRect();
         group.showAddMenu(bounds.left, bounds.bottom);
       };
@@ -182,7 +187,7 @@ namespace SoulLink.TaskEdit
         const row = event.target.closest('[data-project]');
         if (!row) return;
         const project = group.projects()[+row.dataset.project];
-        if (menu) {
+        if (menu && canWrite) {
           const bounds = menu.getBoundingClientRect();
           group.showRowMenu(project, bounds.left, bounds.bottom, menu);
         } else if (select) {
@@ -190,6 +195,7 @@ namespace SoulLink.TaskEdit
         }
       };
       list.onchange = function (event) {
+        if (!canWrite) return;
         const input = event.target.closest('[data-group-enable]');
         const row = event.target.closest('[data-project]');
         if (!input || !row) return;
@@ -199,16 +205,19 @@ namespace SoulLink.TaskEdit
         if (status && project === group.selected) status.checked = input.checked;
       };
       list.oncontextmenu = function (event) {
+        if (!canWrite) return;
         if (event.target.closest('[data-drag-handle]')) return;
         event.preventDefault();
         const row = event.target.closest('[data-project]');
         if (row) group.showRowMenu(group.projects()[+row.dataset.project], event.clientX, event.clientY, row.querySelector('[data-group-menu]'));
         else group.showAddMenu(event.clientX, event.clientY);
       };
-      TE.bindTaskDrag(list, '[data-project]', group.moveTo);
-      TE.bindTaskMenuPress(list, '[data-project]', function (row, x, y) {
-        group.showRowMenu(group.projects()[+row.dataset.project], x, y, row.querySelector('[data-group-menu]'));
-      });
+      if (canWrite) {
+        TE.bindTaskDrag(list, '[data-project]', group.moveTo);
+        TE.bindTaskMenuPress(list, '[data-project]', function (row, x, y) {
+          group.showRowMenu(group.projects()[+row.dataset.project], x, y, row.querySelector('[data-group-menu]'));
+        });
+      }
       group.bindInspector(TE.el('gInspector'));
     },
 

@@ -48,6 +48,7 @@ body{margin:0;background:var(--bg);color:var(--fg);
 
 /* ── 主体：左树 + 右画布 ── */
 .main{display:flex;flex-direction:column;flex:1;min-height:0;width:100%;max-width:1600px;margin:auto;overflow:hidden}
+#cloudPermission{margin:0;padding:6px 16px;color:var(--fg2);border-bottom:1px solid var(--line)}
 body{height:100dvh;display:flex;flex-direction:column;background-image:radial-gradient(ellipse at 8% 0%,color-mix(in srgb,var(--acc2) 23%,transparent),transparent 55%),radial-gradient(ellipse at 100% 100%,color-mix(in srgb,var(--acc) 15%,transparent),transparent 58%)}
 #objectPicker{margin:12px 20px 0;padding:7px 12px;background:var(--panel);border:1px solid var(--line);border-radius:10px;max-height:38vh;overflow:auto}
 #objectPicker summary{cursor:pointer;color:var(--fg2);font-weight:600}

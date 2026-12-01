@@ -255,31 +255,21 @@ namespace SoulLink.Services
         public async Task<(bool ok, string message)> DeployAsync(Account account, int timeoutMs = 20000)
         {
             AccountId = account.Id;
-            // 用 SoulLink.exe 自己当代理 —— 自包含单文件，目标会话里不需要任何运行时
             string self = SystemLauncher.ResolveSelfExe();
             if (!File.Exists(self)) return (false, "找不到 SoulLink.exe 本体：" + self);
 
-            // ★★ 只有**非 Broker** 通道才需要本地解析代理副本。★★
-            //
-            //   原来这里无条件算 agent 并在缺失时直接 return(false)，
-            //   于是便携版（dist 里的 exe）永远发不出 Broker 请求：
-            //     · IsFixedTestPath(dist 里的 exe) = false
-            //     · agent := ProxyHost.Resolve() → 目标目录里没有 → 空
-            //     · 第 140 行直接 return(false, "找不到可用于投送的代理副本：")
-            //   用户看到的现象就是「日志说通道投送成功，但根本没有代理进程」。
-            //
-            //   Broker 通道的代理由**服务自己**从固定目录（C:Program FilesSoulLinkDev）
-            //   启动，客户端根本不需要、也不允许指定代理路径。
-            //   所以只在走计划任务通道时才解析它。
+            // Broker 投送仍由服务解析自己的代理。计划任务投送使用独立代理，
+            // 主程序的单文件发布有外置视频依赖，复制主程序无法得到完整代理。
             bool useBroker = App.Config.Settings.UseBrokerChannel;
             string agent = "";
             if (!useBroker)
             {
                 agent = BrokerInstall.IsFixedTestPath(self)
                     ? BrokerInstall.AgentFor(self)
-                    : ProxyHost.Resolve();
-                if (!File.Exists(agent))
-                    return (false, "找不到可用于投送的代理副本：" + agent);
+                    : AgentSync.SourceAgent;
+                if (EngineComponentVersions.Read(agent, EngineComponentVersions.AgentFile) is not { } actual ||
+                    Version.TryParse(BrokerInstall.ReadRequiredAgentVersion(self), out var required) && actual < required)
+                    return (false, "计划任务投送缺少可用的 SoulLink.Agent.exe。请使用完整包修复安装，再重新投送。");
             }
             else
             {

@@ -46,8 +46,10 @@ public static partial class WebServer
                 var session = PickRemoteFields(row, RemoteSessionFields);
                 var sessionId = row["sessionId"]?.GetValue<int>() ?? 0;
                 bool videoEnabled = canLive && FindRemoteAgent(sessionId) != null;
+                bool canWrite = canControl && row["remoteControlEnabled"]?.GetValue<bool>() == true;
                 session["videoEnabled"] = videoEnabled;
-                session["remoteControlEnabled"] = videoEnabled && canControl;
+                session["remoteControlEnabled"] = videoEnabled && canWrite;
+                session["remoteFeatureWrites"] = canWrite;
                 string route = row["routeFile"]?.GetValue<string>() ?? "";
                 session["routeFile"] = route.Split('/', '\\').Last();
                 sessions.Add(session);
@@ -145,6 +147,12 @@ public static partial class WebServer
 
     internal static byte[] RemoteFeatureJson(RemoteFeatureRoute route, bool cloudCanControl, byte[] bytes)
     {
+        if (route.Path == "/taskedit/api/version")
+        {
+            var json = JsonNode.Parse(bytes) as JsonObject ?? throw new JsonException();
+            if (json.Remove("root")) json["configured"] = true;
+            return JsonSerializer.SerializeToUtf8Bytes(json);
+        }
         if ((route.Path is "/api/workbench" or "/api/workbench/item" or "/api/bgi/inventory" or "/api/updates" or "/api/updates/settings") && !cloudCanControl ||
             route.Path is "/taskedit/api/picklists" or "/taskedit/api/templatelists" ||
             route.Kind == RemoteFeatureKind.TaskWrite)

@@ -1015,6 +1015,8 @@ body.viewonly :is(#workspaceNav,#workspaceAccount){display:none !important}
 #workspaceNav a:hover{background:var(--card-hover)}
 #workspaceNav a[aria-current="page"]{color:var(--accent);background:var(--accent-bg);box-shadow:inset 3px 0 var(--accent)}
 #workspaceNav a[aria-disabled="true"]{opacity:.62;cursor:default}
+#workspaceNav a[hidden],html[data-soullink-device] [data-local-only]{display:none!important}
+html[data-soullink-device] body.hosted-view-only :is(#gameModeBtn,#gameEscBtn,#gameLayoutEditBtn,#shortcutDockBtn,#vmouse,#kbBadge){display:none!important}
 #workspaceAccount{display:flex;align-items:center;gap:7px;color:var(--txt3);font-size:12px;white-space:nowrap}
 #workspaceAccount[hidden]{display:none}
 #workspaceAccount select{max-width:160px;min-height:34px;padding:5px 8px;color:var(--txt);background:var(--card);border:1px solid var(--border);border-radius:7px;font:inherit}
@@ -1117,7 +1119,7 @@ body:not(.viewonly) #fpsinfo{display:none !important}
       <div class="settingswrap">
         <button id="settingsBtn" class="settingsbtn" type="button" aria-controls="settingsMenu" aria-expanded="false">设置</button>
         <div class="settingsmenu" id="settingsMenu" role="region" aria-label="实时画面设置">
-          <div class="mgroup">
+          <div class="mgroup" data-local-only>
             <div class="mtitle">抓屏方式（配置 vs 实际）</div>
             <select id="capMode" class="hfield select-mini">
               <option value="0">自动(DDA→WGC→BitBlt)</option>
@@ -1147,7 +1149,7 @@ body:not(.viewonly) #fpsinfo{display:none !important}
             <label class="qgroup"><span>灵敏度</span><input id="plSens" type="range" min="0.1" max="3" step="0.1" value="1.0"><span class="qval" id="plSensV">1.0</span></label>
             <div class="qguide">全屏短按 Esc 发送到游戏。长按 Esc 或使用逃生门快捷键退出游戏模式。</div>
           </div>
-          <div class="mgroup">
+          <div class="mgroup" data-local-only>
             <div class="mtitle">直播画质</div>
             <label class="qgroup"><span>码率</span><input id="qBitrate" type="range" min="1000" max="500000" step="1000" value="8000"><span class="qval" id="qBitrateV">8M</span></label>
             <label class="qgroup"><span>帧率</span><input id="qStreamFps" type="range" min="30" max="120" step="15" value="30"><span class="qval" id="qStreamFpsV">30fps</span></label>
@@ -1159,9 +1161,9 @@ body:not(.viewonly) #fpsinfo{display:none !important}
             </select></label>
             <label class="qgroup"><span>VBV</span><input id="qVbv" type="range" min="0" max="200" step="10" value="0"><span class="qval" id="qVbvV">0%</span></label>
             <div class="qguide">挂机用默认 · vbv 50-100% 画质更清晰 · preset 复杂画面调高</div>
-            <div class="qguide" id="fmp4LiveStats" hidden></div>
           </div>
-          <div class="mgroup">
+          <div class="qguide" id="fmp4LiveStats" hidden></div>
+          <div class="mgroup" data-local-only>
             <div class="mtitle">录制参数（影响所有观看者）</div>
             <label class="hfield"><span>帧率</span>
               <select id="selFps">
@@ -1209,6 +1211,7 @@ body:not(.viewonly) #fpsinfo{display:none !important}
   <a data-page="ledger">运行分析</a><a data-page="earnings">摩拉收益</a>
   <a data-page="miyoushe">米游社</a><a data-page="inventory">背包管理</a><a data-page="tasks">BGI 任务编辑</a>
 <!-- DESKTOP_PLUGIN_NAV -->
+  <a href="/api/remote/browser/" id="hostedDeviceSwitch" hidden>切换设备</a>
 </nav>
 <main>
   <!-- ══ 运行状态总览 ══ -->
@@ -1314,7 +1317,7 @@ body:not(.viewonly) #fpsinfo{display:none !important}
 
     <!-- ★ 3.3.17：录像列表改成**点了才取**。
          /api/list 要扫磁盘目录 + 读每个 meta.json，打开画面时不需要。 -->
-    <div class="sect-t sect-toggle" id="savedToggle">录像回放 <span class="chev">▸</span></div>
+    <div class="sect-t sect-toggle" id="savedToggle" data-local-only>录像回放 <span class="chev">▸</span></div>
     <div id="savedWrap" style="display:none"><div id="saved"></div></div>
     <div id="player">
       <video id="vid" controls playsinline preload="metadata"></video>
@@ -1426,6 +1429,32 @@ body:not(.viewonly) #fpsinfo{display:none !important}
 
 <script>
 const $ = id => document.getElementById(id);
+const hostedDevice = document.documentElement.dataset.soullinkDevice || '';
+const hostedRoot = '/api/remote/browser/';
+const hostedDeviceRoot = /^[a-f0-9]{32}$/i.test(hostedDevice) ? hostedRoot + 'devices/' + hostedDevice : '';
+
+async function workspaceFetch(path, options = {}) {
+  if (!hostedDeviceRoot) return fetch(path, options);
+  const headers = new Headers(options.headers);
+  if (options.method === 'POST') headers.set('X-SoulLink-Browser', '1');
+  const response = await fetch(hostedDeviceRoot + '/proxy' + path,
+    { ...options, headers, cache: 'no-store', credentials: 'same-origin' });
+  if (response.status === 401 && !options.signal?.aborted) location.replace(hostedRoot);
+  return response;
+}
+
+function workspaceCanView(session) {
+  return hostedDeviceRoot ? session?.videoEnabled === true : !!session?.remoteControlEnabled;
+}
+
+function workspaceCanWrite(session) {
+  return !hostedDeviceRoot || session?.remoteFeatureWrites === true;
+}
+
+function hostedStreamPath(action, session) {
+  return '/stream' + action + '?sessionId=' + encodeURIComponent(session.sessionId);
+}
+
 const workspaceHeader = document.querySelector('body>header');
 new ResizeObserver(([entry]) => {
   if (!document.body.classList.contains('viewonly')) {
@@ -1530,7 +1559,7 @@ async function loadUsers() {
   const request = new AbortController();
   overviewRequest = request;
   try {
-    const r = await fetch('/api/sessions?picks=1', { cache: 'no-store', signal: request.signal });
+    const r = await workspaceFetch('/api/sessions?picks=1', { cache: 'no-store', signal: request.signal });
     if (!r.ok) throw new Error('获取会话状态失败');
     const d = await r.json();
     if (overviewRequest !== request || document.hidden) return;
@@ -1538,7 +1567,7 @@ async function loadUsers() {
 
     // ★ 3.3.5：直连代理的口令（后端随会话列表下发，本接口本身已鉴权）
     //   必须拿到它，否则 <img src> 打到代理会 401（浏览器不会给 img 加请求头）。
-    window.__slToken = d.directToken || "";
+    window.__slToken = hostedDeviceRoot ? '' : d.directToken || '';
 
     // ★ 录制参数：以应用设置为准（用户要求「两边同步」）
     applySettings(d);
@@ -1667,8 +1696,10 @@ const ledgerViews = new Map();
 
 function workspaceUrl(page, user) {
   if (page === 'overview') return '#/';
-  if (!user || (page === 'remote' && !user.online)) return '';
-  if (page === 'tasks') return '/taskedit/?account=' + encodeURIComponent(user.user);
+  if (!user || (page === 'remote' && (!user.online || hostedDeviceRoot && !workspaceCanView(user)))) return '';
+  if (hostedDeviceRoot && page === 'miyoushe') return '';
+  if (page === 'tasks') return (hostedDeviceRoot ? hostedDeviceRoot + '/tasks/' : '/taskedit/') +
+    '?account=' + encodeURIComponent(user.user);
   const url = '#/' + page + '/' + encodeURIComponent(user.id);
   if (page !== 'ledger') return url;
   return ledgerViews.get(user.id)?.hash || url;
@@ -1688,6 +1719,7 @@ function syncWorkspace(page, user) {
   $('workspaceNav').querySelectorAll('[data-page]').forEach(link => {
     const key = link.dataset.page;
     const url = workspaceUrl(key, user);
+    link.hidden = !!hostedDeviceRoot && key === 'miyoushe';
     if (url) link.setAttribute('href', url); else link.removeAttribute('href');
     link.setAttribute('aria-disabled', String(!url));
     if (key === page) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
@@ -1999,11 +2031,15 @@ function stopLive() {
 function startLive() {
   stopLive();
   if (!cur) return;
-  if (!cur.remoteControlEnabled) { setPh('该账号的网页远控已关闭，请在桌面端的 RDP 通用设置中开启。', false); return; }
   if (!cur.online) { setPh('该账号不在线', false); return; }
+  if (!workspaceCanView(cur)) {
+    setPh(hostedDeviceRoot ? '当前会话不可观看，请检查直播权限和电脑端视频代理。'
+      : '该账号的网页远控已关闭，请在桌面端的 RDP 通用设置中开启。', false);
+    return;
+  }
   if (paused) { setPh('已暂停', false); return; }
   liveRunning = true;
-  if (mobileOrTablet) {
+  if (mobileOrTablet && cur.remoteControlEnabled) {
     $('shortcutDockBtn').hidden = false;
     void refreshMobileGameLayout();
   }
@@ -2027,6 +2063,7 @@ function canPlayLive() {
 }
 
 function useFmp4Playback(session) {
+  if (hostedDeviceRoot) return forceFmp4 || !webCodecsSupported || desktopVideoMode.get(session.id) === 'fmp4';
   return forceFmp4 || mobileOrTablet || !webCodecsSupported || location.protocol === 'https:' ||
     !directBase(session) || desktopVideoMode.get(session.id) === 'fmp4';
 }
@@ -2109,12 +2146,20 @@ function paintLiveDiagClient() {
   if (!$('liveDiag')?.open) return;
   const attempt = liveDiagAttempt;
   const status = $('ph').style.display === 'none' ? '画面已开始播放' : $('phtxt').textContent;
+  const h264 = attempt?.protocol === 'H.264' ? window.__slVideoMetrics : null;
+  const video = attempt?.protocol === 'fMP4' ? $('liveVideo') : null;
+  const quality = video?.getVideoPlaybackQuality?.();
+  const buffer = video?.buffered;
+  const bufferSeconds = buffer?.length ? Math.max(0, buffer.end(buffer.length - 1) - video.currentTime) : null;
   $('liveDiagClient').textContent = [
     status,
     attempt ? [attempt.protocol, attempt.phase,
       attempt.httpStatus === null ? '' : 'HTTP ' + attempt.httpStatus,
       ((performance.now() - attempt.started) / 1000).toFixed(1) + ' 秒'].filter(Boolean).join(' · ') : '',
     failStreak ? '连续重连次数 ' + failStreak : '',
+    h264 && (h264.decoded || h264.skipped) ? '本机解码 ' + h264.decoded + ' 帧 · 追帧跳过 ' + h264.skipped + ' 帧' : '',
+    quality?.totalVideoFrames ? '播放 ' + quality.totalVideoFrames + ' 帧 · 掉帧 ' + quality.droppedVideoFrames : '',
+    bufferSeconds !== null ? '距缓冲末端 ' + bufferSeconds.toFixed(2) + ' 秒' : '',
   ].filter(Boolean).join('\n');
 }
 
@@ -2131,7 +2176,7 @@ async function refreshLiveDiag() {
   const deadline = setTimeout(() => request.abort(), 5000);
   host.textContent = '正在读取电脑端状态…';
   try {
-    const response = await fetch('/api/live/diagnostics?sessionId=' + cur.sessionId,
+    const response = await workspaceFetch('/api/live/diagnostics?sessionId=' + cur.sessionId,
       { cache: 'no-store', credentials: 'same-origin', signal: request.signal });
     if (response.status === 404) throw new Error('电脑端未提供直播诊断接口。');
     if (!response.ok) throw new Error('电脑端诊断请求失败（HTTP ' + response.status + '）。');
@@ -2370,7 +2415,8 @@ async function startFmp4() {
     offerLiveRefresh('当前会话暂不可用，请刷新页面后重试。');
     return;
   }
-  const { base, headers } = webStreamRequest(cur);
+  const session = cur;
+  const { base, headers } = webStreamRequest(session);
   const video = $('liveVideo');
   const stopStats = observeFmp4(video);
   const request = new AbortController();
@@ -2448,17 +2494,24 @@ async function startFmp4() {
       fail(gotFrame ? 'fMP4 画面停止更新。' : 'fMP4 首帧超时，检查当前连接。', true);
     } else if (!idrRequested && now - lastAdvance >= 3500 && lastAppend && now - lastAppend < 1500) {
       idrRequested = true;
-      fetch(base + '/idr', { method: 'POST', headers, signal, credentials: 'same-origin' }).catch(() => {});
+      if (hostedDeviceRoot) void requestIdr('', '', signal, session);
+      else fetch(base + '/idr', { method: 'POST', headers, signal, credentials: 'same-origin' }).catch(() => {});
     }
   }, 1000);
 
   try {
-    const response = await fetch(base + '/fmp4', { headers, signal, cache: 'no-store', credentials: 'same-origin' });
+    const response = hostedDeviceRoot
+      ? await workspaceFetch(hostedStreamPath('/fmp4', session), { signal })
+      : await fetch(base + '/fmp4', { headers, signal, cache: 'no-store', credentials: 'same-origin' });
     awaitingResponse = false;
     if (!isCurrent()) { response.body?.cancel().catch(() => {}); return; }
     const issue = liveResponseIssue(response);
     markLiveDiag('fMP4', response.ok ? '等待初始化分片' : issue || 'HTTP 请求未成功', response.status);
-    if (response.status === 401) { stopFmp4(); offerFmp4Login(); return; }
+    if (response.status === 401) {
+      stopFmp4();
+      if (!hostedDeviceRoot) offerFmp4Login();
+      return;
+    }
     if (response.status === 403) {
       stopLive();
       setPh('网页远控已关闭或没有观看权限。', false);
@@ -2543,6 +2596,7 @@ async function startFmp4() {
 function directToken() { return window.__slToken || ''; }
 
 function directBase(sess) {
+  if (hostedDeviceRoot) return '';
   const p = sess && sess.directPort;
   if (!p || p <= 0) return '';
   return location.protocol + '//' + location.hostname + ':' + p;
@@ -2577,14 +2631,16 @@ async function resolveStreamVersion(base, token, signal) {
 
 // ── P0 传输层（2026-11-24）：客户端按需 IDR（限流 500ms，与服务端 300ms 双保险）──
 //   解码失败/花屏时先请求关键帧而非断流重连（重连 = 新订阅 + 等 IDR + 首帧，代价极大）。
-async function requestIdr(base, token, signal) {
-  if (!base || signal.aborted) return false;
+async function requestIdr(base, token, signal, session) {
+  if ((!base && !hostedDeviceRoot) || signal.aborted) return false;
   const now = Date.now();
   if (now - _lastIdrReqMs < 500) return false;   // 客户端限流
   _lastIdrReqMs = now;
   try {
     const headers = token ? { 'X-SoulLink-Token': token } : {};
-    const r = await fetch(base + '/api/idr', { method: 'POST', headers, signal });
+    const r = hostedDeviceRoot
+      ? await workspaceFetch(hostedStreamPath('/idr', session), { method: 'POST', signal })
+      : await fetch(base + '/api/idr', { method: 'POST', headers, signal });
     const d = await r.json();
     return !!(d && d.ok);
   } catch (e) { return false; }
@@ -2776,17 +2832,55 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
     return _glRenderer;
   }
 
+  function createFramedH264Reader(reader) {
+    const maxFrameBytes = 16 * 1024 * 1024;
+    let chunk = new Uint8Array(0), offset = 0;
+    async function readBytes(count, endAtBoundary = false) {
+      let bytes, written = 0;
+      while (written < count) {
+        if (offset === chunk.length) {
+          const { value, done } = await reader.read();
+          if (done) {
+            if (endAtBoundary && !written) return null;
+            throw new Error('H.264 视频帧不完整');
+          }
+          chunk = value;
+          offset = 0;
+        }
+        if (!bytes && chunk.length - offset >= count) {
+          const frame = chunk.subarray(offset, offset + count);
+          offset += count;
+          return frame;
+        }
+        bytes ??= new Uint8Array(count);
+        const take = Math.min(count - written, chunk.length - offset);
+        bytes.set(chunk.subarray(offset, offset + take), written);
+        offset += take;
+        written += take;
+      }
+      return bytes;
+    }
+    return async () => {
+      const header = await readBytes(4, true);
+      if (!header) return null;
+      const length = new DataView(header.buffer, header.byteOffset, header.byteLength).getUint32(0);
+      if (!length || length > maxFrameBytes) throw new Error('H.264 视频帧长度无效');
+      return readBytes(length);
+    };
+  }
+
   // H.264 主循环：拉 /stream → 切 NAL → 找 SPS 配置 decoder → 解码画 canvas
   async function startStream() {
     markLiveDiag('H.264', '等待 HTTP 响应');
-    if (!cur?.remoteControlEnabled || !canPlayLive() || h264Active) return;
+    if (!workspaceCanView(cur) || !canPlayLive() || h264Active) return;
     const myGen = ++h264Gen;
     h264Active = true;
-    const accountId = cur.id;
-    const base = directBase(cur);
+    const session = cur;
+    const accountId = session.id;
+    const base = directBase(session);
     const tok = directToken();
     const ac = new AbortController();
-    const requestStreamIdr = () => requestIdr(base, tok, ac.signal);
+    const requestStreamIdr = () => requestIdr(base, tok, ac.signal, session);
 
     let reader = null;
     let decoder = null;
@@ -2822,13 +2916,13 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
     // 解码帧直接画到 DOM 里的 <canvas id="vframe">，不再经过 <img>。
     // 旧版每帧 canvas.toDataURL('image/jpeg') 等于把省下的带宽又花回去
     //（JPEG 重编码 + base64 膨胀 1.33 倍），已删除。
-    const frameMetrics = { decoded: 0, decodedAt: [], renderMs: [], queueAtOutput: [], presented: 0 };
+    const frameMetrics = { decoded: 0, decodedAt: [], renderMs: [], queueAtOutput: [], presented: 0, skipped: 0 };
     window.__slVideoMetrics = frameMetrics;
     const canvas = $('vframe');
     const fail = (msg, e) => {
       if (myGen !== h264Gen) return;      // 已换代：静默退出，别干扰新流
       if (e) console.warn(msg, e); else console.warn(msg);
-      if (!gotFrame && base && fmp4MediaSources.length) {
+      if (!gotFrame && (base || hostedDeviceRoot) && fmp4MediaSources.length) {
         if (hasHeldInput()) releaseAllInputs();
         stopH264();
         desktopVideoMode.set(accountId, 'fmp4');
@@ -2894,11 +2988,11 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
 
     try {
       // 代理支持 streamVersion>=2 时走 /stream?v=2（4 字节大端长度前缀）。
-      const framed = (await resolveStreamVersion(base, tok, ac.signal)) >= 2;
+      const framed = !!hostedDeviceRoot || (await resolveStreamVersion(base, tok, ac.signal)) >= 2;
       if (myGen !== h264Gen || !canPlayLive()) return;
       let q = (base && tok) ? '?token=' + encodeURIComponent(tok) : '';
       if (framed) q += (q ? '&' : '?') + 'v=2';
-      const url = (base || '') + '/stream' + q;
+      const url = hostedDeviceRoot ? hostedStreamPath('', session) + '&v=2' : (base || '') + '/stream' + q;
       // 呈现层优先 WebGL2，不可用时使用 2D drawImage。
       const glR = getGlRenderer(canvas);
       const ctx = glR ? null : canvas.getContext('2d', { alpha: false });
@@ -2963,13 +3057,14 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
       }, FIRST_BYTE_MS);
       let resp;
       try {
-        resp = await fetch(url, { cache: 'no-store', signal: ac.signal });
+        resp = await workspaceFetch(url, { cache: 'no-store', signal: ac.signal });
       } finally {
         clearTimeout(firstByteTimer);
       }
       if (myGen !== h264Gen || !canPlayLive()) { resp.body?.cancel().catch(() => {}); return; }
       const issue = liveResponseIssue(resp);
       markLiveDiag('H.264', resp.ok ? '等待关键帧' : issue || 'HTTP 请求未成功', resp.status);
+      if (hostedDeviceRoot && resp.status === 401) { stopLive(); return; }
       if (resp.status === 403) {
         resp.body?.cancel().catch(() => {});
         stopLive();
@@ -3089,11 +3184,15 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
         if (!auHasData || !configured) { auNals = []; auHasKey = false; auHasData = false; return; }
 
         // ── 跳帧判定 ──
-        if (decoder.decodeQueueSize > SKIP_QUEUE && !auHasKey) {
+        if (!auHasKey && (skipping || decoder.decodeQueueSize > SKIP_QUEUE)) {
           // 积压且不是关键帧：整个 AU 丢弃（不解码旧画面）
           auNals = []; auHasKey = false; auHasData = false;
           skippedAUs++; skippedTotal++;
-          skipping = true;
+          frameMetrics.skipped++;
+          if (!skipping) {
+            skipping = true;
+            void requestStreamIdr();
+          }
           if (skippedAUs >= SKIP_RESET_LIMIT) {
             // 兜底：队列长期消化不动 → 重连式重同步（2026-11-23 修复 W2）
             //   无限 GOP 下 decoder.reset() 后服务端不会主动发 SPS/IDR，本地 reset
@@ -3126,15 +3225,7 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
             timestamp: ts,
             data
           }));
-          // ★★ 2026-11-24（T25 BUG-2）：decode() 在 closed/error 态返回 **undefined** ★★
-          //   原来直接链式写 .decode(...).catch(...)，decoder 处于 closed 时 decode() 返回 undefined，
-          //   于是读 undefined 的属性 catch 直接抛 TypeError：
-          //     "Cannot read properties of undefined (reading 'catch')"
-          //   **这个报错每帧都在刷**，既污染 console 又说明解码链在异常态空转，
-          //   会掩盖真正的问题（也干扰排障）。
-          //   规范里 decode() 正常返回 Promise，但实现允许在不可用状态下返回 undefined，
-          //   所以必须先判空再用。
-          //   ★ 同步错误（InvalidStateError/DataError）由外层 catch 处理，这里只管异步 rejection。
+          // WebCodecs decode() 正常返回 undefined。有些兼容实现返回 Promise。
           if (decP && typeof decP.catch === 'function') {
             decP.catch(e => {
               // 异步 rejection（decoder 已 close/error 态时 decode() 的 Promise 会 reject，
@@ -3145,20 +3236,6 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
                 console.warn('[H264] decode() 异步失败，丢弃本 AU:', e);
               }
             });
-          } else if (!decP) {
-            // decode() 返回 undefined = 解码器不可用（closed / 未就绪 / 正在 reset）。
-            decodeErrors++;
-            if (decodeErrors <= 3 || decodeErrors % 100 === 0) {
-              console.warn('[H264] decode() 返回 undefined（解码器状态: ' + (decoder && decoder.state) + '），丢弃本 AU');
-            }
-            // ★★ 2026-11-24（T26）：这条路径**必须触发恢复**，不能只记日志 ★★
-            //   原来这里只 console.warn，什么恢复动作都不做：
-            //   而 recoverViaIdr() 只由 decoder.error / 连续解码失败触发，
-            //   decode() 返回 undefined **既不抛异常也不触发 error 回调** →
-            //   firstKey 永远 false → 永远丢帧 → **永久黑屏，且无人请求 IDR**。
-            //   这就是死锁的第 4 环。
-            //   首次出现时立刻要一次 IDR（内部有 500ms 客户端限流，不会风暴）。
-            if (decodeErrors === 1) requestStreamIdr();
           }
         } catch (e) {
           // 同步抛错（InvalidStateError/DataError）：解码器饱和或状态异常时丢弃本 AU，
@@ -3177,46 +3254,27 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
       if (framed) {
         // ── framed 模式（v2）：读 [4B 大端长度][数据]，一帧 = 一完整 AU，立即 flush ──
         //   帧边界由长度前缀确定，网络块边界 ≠ 帧边界不再切错帧（花屏/卡死根因之一）。
-        let frameBuf = new Uint8Array(0);
-        let wantLen = 4, frameLen = 0;
+        const readFrame = createFramedH264Reader(reader);
         while (myGen === h264Gen) {
-          const { done, value } = await reader.read();
-          if (myGen !== h264Gen) break;
-          if (done) break;
-          const merged = new Uint8Array(frameBuf.length + value.length);
-          merged.set(frameBuf, 0);
-          merged.set(value, frameBuf.length);
-          frameBuf = merged;
-          while (true) {
-            if (wantLen === 4) {
-              if (frameBuf.length < 4) break;
-              frameLen = ((frameBuf[0] << 24) | (frameBuf[1] << 16) | (frameBuf[2] << 8) | frameBuf[3]) >>> 0;
-              frameBuf = frameBuf.subarray(4);
-              wantLen = frameLen;
-            }
-            if (frameBuf.length < frameLen) break;
-            const one = frameBuf.subarray(0, frameLen);
-            frameBuf = frameBuf.subarray(frameLen);
-            wantLen = 4;
-            // 一完整帧 = 一 AU：切 NAL（complete=true 连末 NAL 一起切出）→ 攒 auNals → 立即 flush
-            const nals = splitAnnexB(one, true).units;
-            if (!nals.length) continue;
-            auNals = []; auHasKey = false; auHasData = false;
-            for (const nal of nals) {
-              const type = nal[0] & 0x1f;
-              const isKey = (type === 5);
-              const isSps = (type === 7), isPps = (type === 8);
-              const isVcl = (type >= 1 && type <= 5);
-              if (isSps && !configured) tryConfigure(nal);
-              if (!configured) continue;
-              if (!firstKey && !isKey && !isSps && !isPps) continue;   // 首 key 前丢 delta
-              if (isKey && !firstKey) { firstKey = true; markLiveDiag('H.264', '已收到关键帧，等待解码'); }
-              auNals.push(nal);
-              if (isVcl) auHasData = true;
-              if (isKey) auHasKey = true;
-            }
-            flushAu();   // 帧边界 = AU 边界，立即解码（消除裸 Annex-B 的「等下一个 VCL」1 帧延迟）
+          const frame = await readFrame();
+          if (!frame || myGen !== h264Gen) break;
+          const nals = splitAnnexB(frame, true).units;
+          if (!nals.length) continue;
+          auNals = []; auHasKey = false; auHasData = false;
+          for (const nal of nals) {
+            const type = nal[0] & 0x1f;
+            const isKey = (type === 5);
+            const isSps = (type === 7), isPps = (type === 8);
+            const isVcl = (type >= 1 && type <= 5);
+            if (isSps && !configured) tryConfigure(nal);
+            if (!configured) continue;
+            if (!firstKey && !isKey && !isSps && !isPps) continue;
+            if (isKey && !firstKey) { firstKey = true; markLiveDiag('H.264', '已收到关键帧，等待解码'); }
+            auNals.push(nal);
+            if (isVcl) auHasData = true;
+            if (isKey) auHasKey = true;
           }
+          flushAu();
         }
       } else {
         // ── 老协议（裸 Annex-B）：扫起始码 + 跨读攒批（兼容旧 agent / 主程序代理）──
@@ -3428,7 +3486,7 @@ function pumpWs() {
 
 async function postInputRaw(body, httpOnly, session = cur, keepalive = false) {
   if (!session?.remoteControlEnabled) return null;
-  const relay = useFmp4Playback(session) ? webStreamRequest(session) : null;
+  const relay = !hostedDeviceRoot && useFmp4Playback(session) ? webStreamRequest(session) : null;
   const base = relay ? '' : directBase(session);
   const fullBody = base ? { ...body, sid: session.sessionId } : body;
   // Use HTTP for unload/release cleanup even if the active socket is closing.
@@ -3438,10 +3496,10 @@ async function postInputRaw(body, httpOnly, session = cur, keepalive = false) {
       return await wsSend(fullBody);
     }
   }
-  const url = (relay ? relay.base : base + '/api') + '/input';
+  const url = hostedDeviceRoot ? hostedStreamPath('/input', session) : (relay ? relay.base : base + '/api') + '/input';
   const headers = { 'Content-Type': 'application/json', ...relay?.headers };
   if (base && directToken()) headers['X-SoulLink-Token'] = directToken();
-  const r = await fetch(url, {
+  const r = await workspaceFetch(url, {
     method: 'POST', headers: headers,
     body: JSON.stringify(fullBody), keepalive,
     signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(3500) : undefined
@@ -3466,6 +3524,7 @@ function consumeCursorEcho(resp) {
 function initMobileLiveFrame() {
   if (!mobileOrTablet) return;
   renderMobileViewport();
+  if (hostedDeviceRoot && !cur?.remoteControlEnabled) return;
   // Prime the existing remote cursor echo once when a new mobile stream has a picture.
   void sendInputOrdered('noop', -1, -1);
 }
@@ -4108,6 +4167,19 @@ function readGameLayout() {
 }
 
 async function requestWebPlayerControls(kind, validate, update) {
+  if (hostedDeviceRoot) {
+    // Cloud player profiles belong to this browser and device. Host-global settings are kept local.
+    const key = 'soullink-hosted-controls:' + hostedDevice + ':' + kind;
+    let previous;
+    try { previous = JSON.parse(localStorage.getItem(key)); } catch { /* use defaults */ }
+    const record = previous && typeof previous.revision === 'string' && validate(previous.value)
+      ? previous : { revision: 'initial', value: null };
+    if (!update) return { ...record, conflict: false };
+    if (update.revision !== record.revision) return { ...record, conflict: true };
+    const next = { revision: crypto.randomUUID(), value: update.value };
+    localStorage.setItem(key, JSON.stringify(next));
+    return { ...next, conflict: false };
+  }
   const headers = { 'X-SoulLink-Web-Controls': '1' };
   const options = { cache: 'no-store', headers,
     signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(6000) : undefined };
@@ -5063,7 +5135,8 @@ bindViewportControl(viewportReset, resetMobileViewport);
 
 // 虚拟鼠标跟游戏按钮共用按键状态和输入队列，空隙仍可操作画面。
 function syncVmouseVisibility() {
-  const show = mobileOrTablet && canPlayLive() && !$('gameControls').classList.contains('editing');
+  const show = mobileOrTablet && canPlayLive() && (!hostedDeviceRoot || cur?.remoteControlEnabled) &&
+    !$('gameControls').classList.contains('editing');
   if (!show && !vmouse.hidden) {
     clearVmouseGesture(true);
     setVmouseExpanded(false);
@@ -5908,7 +5981,7 @@ function renderFpsInfo() {
 //     （定义在更早位置）调用时落到 let 的 TDZ。
 function startFpsPolling() {
   stopFpsPolling();
-  if (!cur || !canPlayLive()) return;
+  if (!cur || !canPlayLive() || hostedDeviceRoot) return;
   refreshCaptureBackend();
   if (useFmp4Playback(cur)) return;
   __fpsPollTimer = setInterval(refreshCaptureBackend, 2000);
@@ -6303,9 +6376,10 @@ let curId = '';   // 功能页当前选中的账号 id（用户切换器回显�
 
 // 拉取会话列表（token / 主题 / 录制参数 / 账号），供功能页复用。
 async function ensureSessions() {
-  const r = await fetch('/api/sessions');
+  const r = await workspaceFetch('/api/sessions');
+  if (!r.ok) throw new Error('无法读取会话状态（HTTP ' + r.status + '）');
   const d = await r.json();
-  window.__slToken = d.directToken || "";
+  window.__slToken = hostedDeviceRoot ? '' : d.directToken || '';
   if (typeof d.themeDark === 'boolean') { appIsDark = d.themeDark; applyTheme(); }
   applySettings(d);
   users = (d.sessions || []).filter(s => s.bound);
@@ -6350,9 +6424,10 @@ function buildUserSwitch(containerId, currentId, onPick) {
 // ── 查看画面（#/remote/:id）──────────────────────────────────
 async function showRemote(id) {
   const hash = location.hash;
-  await ensureSessions();
+  try { await ensureSessions(); }
+  catch { if (location.hash === hash) showOverview(); return; }
   if (location.hash !== hash) return;
-  const u = users.find(x => x.id === id) || users[0];
+  const u = users.find(x => x.id === id) || (!hostedDeviceRoot ? users[0] : null);
   if (!u) { showOverview(); return; }
   document.body.classList.add('viewonly');
   document.documentElement.classList.add('viewonly-root');
@@ -6361,6 +6436,7 @@ async function showRemote(id) {
   const v = $('viewer'); if (v) v.style.display = 'block';
   const p = $('player'); if (p) p.style.display = 'none';
   applyRemoteUser(u);
+  scheduleHostedStatus();
 }
 
 function applyRemoteUser(u) {
@@ -6368,6 +6444,7 @@ function applyRemoteUser(u) {
   if (cur?.id !== u.id || cur?.sessionId !== u.sessionId) resetMobileViewport();
   cur = u;
   curId = u.id;
+  if (hostedDeviceRoot) document.body.classList.toggle('hosted-view-only', !u.remoteControlEnabled);
   syncWorkspace('remote', u);
   document.title = (u.label || u.user) + ' · 实时画面';
   const t = $('viewerTitle'); if (t) t.textContent = '实时画面 · ' + (u.label || u.user);
@@ -6376,10 +6453,52 @@ function applyRemoteUser(u) {
   renderFpsInfo();
   const ph = $('ph'); if (ph) ph.style.display = 'none';
   hideRemoteCursor();   // 切账号：旧账号的光标回显清掉，等新回包再画
-  buildUserSwitch('remoteSwitch', u.id, applyRemoteUser);
+  buildUserSwitch('remoteSwitch', u.id, hostedDeviceRoot
+    ? next => { location.hash = '#/remote/' + encodeURIComponent(next.id); }
+    : applyRemoteUser);
   resetSavedList();
   syncCapture();
   startLive();
+}
+
+let hostedStatusTimer = 0;
+let hostedStatusRequest = null;
+
+function stopHostedStatus() {
+  clearTimeout(hostedStatusTimer);
+  hostedStatusTimer = 0;
+  hostedStatusRequest?.abort();
+  hostedStatusRequest = null;
+}
+
+function scheduleHostedStatus() {
+  if (!hostedDeviceRoot || document.hidden || hostedStatusTimer || hostedStatusRequest ||
+      !document.body.classList.contains('viewonly')) return;
+  hostedStatusTimer = setTimeout(async () => {
+    hostedStatusTimer = 0;
+    const request = new AbortController();
+    hostedStatusRequest = request;
+    const deadline = setTimeout(() => request.abort(), 7000);
+    try {
+      const response = await workspaceFetch('/api/sessions', { signal: request.signal });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (hostedStatusRequest !== request || data.snapshotComplete === false) return;
+      users = (data.sessions || []).filter(row => row.bound);
+      const previous = cur;
+      const current = users.find(row => row.id === previous?.id);
+      if (!current) { location.hash = '#/'; return; }
+      const fields = ['sessionId', 'online', 'videoEnabled', 'remoteControlEnabled'];
+      if (fields.some(key => current[key] !== previous[key])) applyRemoteUser(current);
+    } catch { /* playback and the next status poll continue independently */ }
+    finally {
+      clearTimeout(deadline);
+      if (hostedStatusRequest === request) {
+        hostedStatusRequest = null;
+        scheduleHostedStatus();
+      }
+    }
+  }, 5000);
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -6540,10 +6659,10 @@ async function raLoad(u) {
 
   const q = 'user=' + encodeURIComponent(u.user) + '&' + raPeriodQuery();
   const [runsR, picksR, moraR, rolesR] = await Promise.allSettled([
-    fetch('/api/bgi/runs?' + q + '&native=1').then(r => r.json()),
-    fetch('/api/bgi/picks?' + q + '&limit=500').then(r => r.json()),
-    fetch('/api/miyoushe/mora/summary?' + q + '&calendar=1').then(r => r.json()),
-    fetch('/api/miyoushe/roles?user=' + encodeURIComponent(u.user)).then(r => r.json()),
+    workspaceFetch('/api/bgi/runs?' + q + '&native=1').then(r => r.json()),
+    workspaceFetch('/api/bgi/picks?' + q + '&limit=500').then(r => r.json()),
+    workspaceFetch('/api/miyoushe/mora/summary?' + q + '&calendar=1').then(r => r.json()),
+    workspaceFetch('/api/miyoushe/roles?user=' + encodeURIComponent(u.user)).then(r => r.json()),
   ]);
 
   if (generation !== RA.generation) return;
@@ -6601,7 +6720,7 @@ async function raLoadRouteIndex() {
   raRenderRouteFilter();
   const q = 'user=' + encodeURIComponent(RA.user.user) + '&' + raPeriodQuery();
   try {
-    const response = await fetch('/api/bgi/runs/routes?' + q, {signal:request.signal});
+    const response = await workspaceFetch('/api/bgi/runs/routes?' + q, {signal:request.signal});
     if (response.status === 404) throw new Error('当前桌面端不支持路线筛选，请更新桌面端。');
     const data = await response.json();
     if (!response.ok || !data.ok) throw new Error(data.error || '路线状态读取失败');
@@ -6644,7 +6763,7 @@ function raRender() {
   if (RA.err) {
     body.innerHTML = raToolbarHtml() + '<div class="pageempty">加载失败：' + esc(RA.err) + '</div>'
       + '<div style="text-align:center;margin-top:10px">'
-      + '<button class="uact-btn" onclick="raReload()">重试</button></div>';
+      + '<button class="uact-btn" id="raRetry" type="button">重试</button></div>';
     raWire();
     return;
   }
@@ -7248,6 +7367,7 @@ function raMiyousheSectionHtml() {
 
 // ── 事件绑定 ─────────────────────────────────────────────────────────
 function raWire() {
+  if ($('raRetry')) $('raRetry').onclick = raReload;
   // 时间范围（后端参数 → 重请）
   const days = $('raDays');
   const selectDate = day => { RA.date = day; RA.days = 1; raSaveFilter(); raLoad(RA.user); };
@@ -7359,7 +7479,7 @@ function advanceAnalysisTab(direction, interaction) {
 const analysisBody = $('ledgerBody');
 const workspaceMain = document.querySelector('.workspace>main');
 let analysisSwipe = null;
-workspaceMain.addEventListener('touchstart', event => {
+workspaceMain?.addEventListener('touchstart', event => {
   analysisSwipe = null;
   if (workspacePage !== 'ledger' || event.touches.length !== 1 ||
       event.target.closest('.ra-scroll,.ra-filter-card,summary,input,select,textarea,a,[contenteditable]')) return;
@@ -7367,7 +7487,7 @@ workspaceMain.addEventListener('touchstart', event => {
   if (point.clientX < 18 || point.clientX > innerWidth - 18) return;
   analysisSwipe = {id:point.identifier, x:point.clientX, y:point.clientY, tab:RA.tab};
 }, {passive:true});
-workspaceMain.addEventListener('touchmove', event => {
+workspaceMain?.addEventListener('touchmove', event => {
   const start = analysisSwipe;
   const point = event.touches[0];
   if (!start || !point || point.identifier !== start.id) return;
@@ -7376,7 +7496,7 @@ workspaceMain.addEventListener('touchmove', event => {
   if (y > 14 && y >= x) analysisSwipe = null;
   else if (x > 16 && x > y * 1.4 && event.cancelable) event.preventDefault();
 }, {passive:false});
-workspaceMain.addEventListener('touchend', event => {
+workspaceMain?.addEventListener('touchend', event => {
   const start = analysisSwipe;
   analysisSwipe = null;
   if (!start || start.tab !== RA.tab || workspacePage !== 'ledger') return;
@@ -7386,7 +7506,7 @@ workspaceMain.addEventListener('touchend', event => {
   const y = point.clientY - start.y;
   if (Math.abs(x) >= 52 && Math.abs(x) > Math.abs(y) * 1.4) advanceAnalysisTab(x < 0 ? 1 : -1, 'swipe');
 });
-workspaceMain.addEventListener('touchcancel', () => { analysisSwipe = null; });
+workspaceMain?.addEventListener('touchcancel', () => { analysisSwipe = null; });
 let analysisWheel = { at: 0, distance: 0, switched: false };
 analysisBody.addEventListener('wheel', event => {
   if (!event.target.closest('.analysis-tabs') || Math.abs(event.deltaX) <= Math.abs(event.deltaY) * 1.4) return;
@@ -7501,7 +7621,7 @@ function raOpenLog(runId, routeId) {
     more.disabled = true; date.disabled = true; state.textContent = '正在读取原文…';
     try {
       q.set('offset',String(offset));
-      const resp = await fetch('/api/bgi/runs/log?' + q,{signal:controller.signal});
+      const resp = await workspaceFetch('/api/bgi/runs/log?' + q,{signal:controller.signal});
       if (resp.status === 404) throw new Error('当前桌面端不支持日志原文，请更新桌面端。');
       const d = await resp.json();
       if (controller.signal.aborted) return;
@@ -7529,7 +7649,7 @@ function raFetchDetail(runId) {
   if (pending) return pending;
   const generation = RA.generation;
   RA.details[runId] = 'loading';
-  const request = fetch('/api/bgi/runs/detail?id=' + encodeURIComponent(runId)).then(r => r.json()).then(detail => {
+  const request = workspaceFetch('/api/bgi/runs/detail?id=' + encodeURIComponent(runId)).then(r => r.json()).then(detail => {
     if (generation !== RA.generation) return;
     RA.details[runId] = detail;
     return detail;
@@ -7609,11 +7729,12 @@ function raLoadFilterFromHash() {
 // ── 新入口：showLedger 的替代实现 ────────────────────────────────────
 async function showRunAnalysis(id) {
   const hash = location.hash;
-  await ensureSessions();
+  try { await ensureSessions(); }
+  catch { if (location.hash === hash) showOverview(); return; }
   if (location.hash !== hash) return;
   raLoadFilterFromHash();
   const exact = users.find(x => x.id === id);
-  const u = exact || (RA.requestedRun ? null : users[0]);
+  const u = exact || (RA.requestedRun || (hostedDeviceRoot && id) ? null : users[0]);
   if (!u && !RA.requestedRun) { showOverview(); return; }
   document.body.classList.add('page-func');
   hideRemoteUi();
@@ -7642,9 +7763,10 @@ function showLedger(id) { return showRunAnalysis(id); }
 // ── 摩拉收益（#/earnings/:id）────────────────────────────────
 async function showEarnings(id) {
   const hash = location.hash;
-  await ensureSessions();
+  try { await ensureSessions(); }
+  catch { if (location.hash === hash) showOverview(); return; }
   if (location.hash !== hash) return;
-  const u = users.find(x => x.id === id) || users[0];
+  const u = users.find(x => x.id === id) || (!hostedDeviceRoot || !id ? users[0] : null);
   if (!u) { showOverview(); return; }
   document.body.classList.add('page-func');
   hideRemoteUi();
@@ -7665,7 +7787,7 @@ async function loadEarnings(u) {
   const body = $('earningsBody');
   body.innerHTML = '<div class="pageempty">加载中…</div>';
   try {
-    const r = await fetch('/api/bgi/stats?user=' + encodeURIComponent(u.user));
+    const r = await workspaceFetch('/api/bgi/stats?user=' + encodeURIComponent(u.user));
     const d = await r.json();
     if (generation === earningsGeneration) body.innerHTML = renderEarnings(d);
   } catch (e) {
@@ -7958,7 +8080,7 @@ function invWikiName(name) {
 }
 
 async function invApi(path, options) {
-  const response = await fetch('/api/bgi/inventory' + path, options);
+  const response = await workspaceFetch('/api/bgi/inventory' + path, options);
   const data = await response.json();
   if (!response.ok || !data.ok && !Array.isArray(data.items)) throw new Error(data.error || '无法读取背包数据');
   return data;
@@ -8138,7 +8260,7 @@ async function showInventory(id) {
   try { await ensureSessions(); }
   catch { if (location.hash === hash) showOverview(); return; }
   if (location.hash !== hash) return;
-  const user = users.find(u => u.id === id) || users[0];
+  const user = users.find(u => u.id === id) || (!hostedDeviceRoot || !id ? users[0] : null);
   if (!user) { showOverview(); return; }
   hideRemoteUi();
   hideFuncPages();
@@ -8232,7 +8354,7 @@ async function reloadInventory(profile = inventory.data?.profile, record = inven
     $('invProfileField').hidden = (data.profiles || []).length < 2;
     $('invRecordField').hidden = (data.records || []).length < 2;
     $('invRetention').value = data.retention || '1y';
-    $('invRetention').disabled = !data.canChangeRetention;
+    $('invRetention').disabled = !data.canChangeRetention || !workspaceCanWrite(inventory.user);
     renderInventory();
   } catch (error) {
     if (inventory.load !== request || request.signal.aborted) return;
@@ -8241,7 +8363,7 @@ async function reloadInventory(profile = inventory.data?.profile, record = inven
   } finally {
     if (inventory.load === request) {
       $('invRefresh').disabled = false;
-      $('invRetention').disabled = !inventory.data?.canChangeRetention;
+      $('invRetention').disabled = !inventory.data?.canChangeRetention || !workspaceCanWrite(inventory.user);
     }
   }
 }
@@ -8252,7 +8374,7 @@ async function updateInventoryRetention() {
   const select = $('invRetention');
   const period = select.value;
   const previous = data?.retention || '1y';
-  if (!user || !data?.profile || !data.canChangeRetention || period === previous) return;
+  if (!user || !workspaceCanWrite(user) || !data?.profile || !data.canChangeRetention || period === previous) return;
   const options = [...select.options];
   const shorter = select.selectedIndex < options.findIndex(option => option.value === previous);
   if (shorter && !window.confirm(`历史留存改为${options[select.selectedIndex].textContent}后，将清理超期的背包扫描快照。确认修改？`)) {
@@ -8368,8 +8490,9 @@ function renderInventory() {
     result = [...dropGroups.values()].flatMap(rows => rows.sort((a,b) =>
       Number(a.monsterDrop?.tier === '精英敌人掉落') - Number(b.monsterDrop?.tier === '精英敌人掉落') || a.rarity - b.rarity));
   }
+  const canWrite = workspaceCanWrite(inventory.user);
   const summary = result.length ? `显示 ${invNumber.format(result.length)} 项` : inventory.tab === 'followed' && !base.length ?
-    '还没有关注项。可在「全部材料」中点击星标。' : '没有符合条件的物品。';
+    (canWrite ? '还没有关注项。可在「全部材料」中点击星标。' : '还没有关注项。') : '没有符合条件的物品。';
   $('invResults').textContent = inventory.message || (inventory.ready ? summary : '');
   inventoryCardObserver.disconnect();
   inventoryVisibleCards.clear();
@@ -8389,7 +8512,7 @@ function renderInventory() {
       `<span class="inv-count">` +
       `<strong title="${countTitle}">${count}</strong>${invDelta(row.change, change)}</span></button>` +
       `<div class="inv-card-actions"><button type="button" class="inv-star" aria-label="${followed ? '取消关注' : '关注'} ${esc(row.name)}" ` +
-      `aria-pressed="${followed}" data-inv-star="${index}"${pending ? ' disabled' : ''}>${followed ? '★' : '☆'}</button>${pin}</div></li>`;
+      `aria-pressed="${followed}" data-inv-star="${index}"${pending || !canWrite ? ' disabled' : ''}>${followed ? '★' : '☆'}</button>${pin}</div></li>`;
   }).join('');
   for (const card of $('invItems').children) inventoryCardObserver.observe(card);
   $('invItems').onclick = event => {
@@ -8516,7 +8639,7 @@ function toggleInventoryPin(row) {
 
 async function toggleInventoryFollow(row) {
   const user = inventory.user;
-  if (!user) return;
+  if (!user || !workspaceCanWrite(user)) return;
   const key = invKey(user.id,row.key);
   const followed = !inventory.followed.has(row.key);
   inventory.pending.add(key);
@@ -8778,6 +8901,7 @@ new MutationObserver(drawInventoryHistory).observe(document.documentElement, {at
 
 // ── 路由分发 ─────────────────────────────────────────────────
 function route() {
+  stopHostedStatus();
   for (const plugin of desktopPluginPages.values()) plugin.stop();
   if (workspacePage === 'inventory') {
     inventory.load?.abort();
@@ -8799,7 +8923,7 @@ function route() {
   overviewVisible = false;
   stopOverviewRefresh();
   stopLive();                              // 任何路由切换先停流
-  document.body.classList.remove('viewonly', 'page-func');
+  document.body.classList.remove('viewonly', 'page-func', 'hosted-view-only');
   document.documentElement.classList.remove('viewonly-root');
   const parts = (location.hash || '').replace(/^#\/?/, '').split('/').filter(Boolean);
   const page = parts[0] || '';
@@ -8807,7 +8931,7 @@ function route() {
   if (page === 'remote' && id) { showRemote(id); return; }
   if (page === 'ledger') { showLedger(decodeURIComponent((parts[1] || '').split('?')[0])); return; }
   if (page === 'earnings') { showEarnings(id); return; }
-  if (page === 'miyoushe') { showMiyoushe(id); return; }
+  if (page === 'miyoushe' && !hostedDeviceRoot) { showMiyoushe(id); return; }
   if (desktopPluginPages.has(page)) { desktopPluginPages.get(page).show(id); return; }
   if (page === 'inventory') { showInventory(id); return; }
   showOverview();
@@ -8817,8 +8941,12 @@ const lb = $('ledgerBack'); if (lb) lb.onclick = () => { location.hash = '#/'; }
 const eb = $('earningsBack'); if (eb) eb.onclick = () => { location.hash = '#/'; };
 const mb = $('miyousheBack'); if (mb) mb.onclick = () => { location.hash = '#/'; };
 window.addEventListener('hashchange', route);
+window.addEventListener('pagehide', stopHostedStatus);
+window.addEventListener('pageshow', event => { if (event.persisted) scheduleHostedStatus(); });
 document.addEventListener('visibilitychange', () => {
   for (const plugin of desktopPluginPages.values()) plugin.visibilityChanged();
+  if (document.hidden) stopHostedStatus();
+  else scheduleHostedStatus();
   if (!overviewVisible) return;
   stopOverviewRefresh();
   if (!document.hidden) loadUsers();
@@ -8876,8 +9004,9 @@ function startPageVersionWatch() {
   poll();
 }
 
+$('hostedDeviceSwitch').hidden = !hostedDeviceRoot;
 route();
-startPageVersionWatch();
+if (!hostedDeviceRoot) startPageVersionWatch();
 </script>
 </body>
 </html>

@@ -24,20 +24,22 @@ namespace SoulLink.TaskEdit
   function paint() {
     const active = TE.tabs.cur === 'dragon';
     const locked = !!TE.app.saving;
+    const readOnly = !TE.api.canWrite('dragon');
     const run = TE.el('dRun');
     if (run) {
       run.hidden = !active || !TE.dragon.data || !TE.el('dLayout');
-      run.disabled = locked;
+      run.disabled = locked || readOnly;
     }
     const state = TE.el('dState');
     if (!active || !state) return;
-    state.textContent = 'BGI ' + labels[ops.state] + (detail ? '（' + detail + '）' : '');
+    const status = 'BGI ' + labels[ops.state] + (detail ? '（' + detail + '）' : '');
+    if (state.textContent !== status) state.textContent = status;
     TE.el('dStop').hidden = ops.state !== 'running';
     TE.el('dRefresh').disabled = !account() || !!TE.app.saving;
-    TE.el('dStop').disabled = !!TE.app.saving;
+    TE.el('dStop').disabled = locked || readOnly;
     ['dCreate', 'dChoose', 'dManage', 'dAdd', 'dTaskControls', 'dConfigControls'].forEach(id => {
       const control = TE.el(id);
-      if (control) control.disabled = locked;
+      if (control) control.disabled = locked || readOnly && id !== 'dChoose';
     });
     TE.dirty.paint();
   }
@@ -45,7 +47,8 @@ namespace SoulLink.TaskEdit
     if (!account()) throw Error('请从账号入口打开');
     const url = '/api/bgi/editor/' + action;
     const status = action === 'status';
-    const response = await fetch(status ? url + '?account=' + encodeURIComponent(account()) : url, {
+    if (!status && !TE.api.canWrite('dragon')) throw Error('当前页面为只读');
+    const response = await TE.fetch(status ? url + '?account=' + encodeURIComponent(account()) : url, {
       credentials:'same-origin', cache:'no-store', method:status ? 'GET' : 'POST',
       ...(status ? {} : {headers:{'Content-Type':'application/json'}, body:JSON.stringify({account:account(),name})})
     });
@@ -73,6 +76,7 @@ namespace SoulLink.TaskEdit
     finally { TE.app.saving = false; paint(); }
   }
   function requestWrite(label, message, work, confirmStopped = false) {
+    if (!TE.api.canWrite('dragon')) return;
     return locked(async () => {
       const state = await refresh();
       if (state === 'unknown') throw Error(detail || '无法确认 BGI 状态，请刷新后重试');

@@ -11,6 +11,7 @@ namespace SoulLink.TaskEdit
 
   TE.app = {
     version: '',
+    canWrite: false,
 
     init: function () {
       TE.tabs.init(); TE.dirty.paint();
@@ -38,13 +39,81 @@ namespace SoulLink.TaskEdit
       TE.el('reloadBtn').onclick = function () { TE.guardNavigation(TE.app.reload); };
       TE.el('accountLabel').onclick = TE.app.openAccounts;
       TE.app.reload();
+      if (TE.cloudDevice) {
+        const canvas = TE.el('canvas');
+        new MutationObserver(TE.app.paintAccess).observe(canvas, {childList: true, subtree: true});
+        let accessTimer = 0;
+        async function watchAccess() {
+          if (!document.hidden && TE.api.account()) {
+            await TE.app.refreshAccess();
+            if (!document.hidden && !accessTimer)
+              accessTimer = setTimeout(() => { accessTimer = 0; watchAccess(); }, 5000);
+          }
+        }
+        document.addEventListener('visibilitychange', () => {
+          clearTimeout(accessTimer);
+          accessTimer = 0;
+          if (!document.hidden) watchAccess();
+        });
+        watchAccess();
+      }
+    },
+
+    accounts: async function () {
+      var resp = await TE.fetch('/api/sessions', {
+        credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout?.(7000)
+      });
+      if (!resp.ok) throw new Error('账号列表不可用');
+      return ((await resp.json()).sessions || []).filter(s => s.bound && s.user);
     },
 
     accountNames: async function () {
-      var resp = await fetch('/api/sessions', { credentials: 'same-origin' });
-      if (!resp.ok) throw new Error('账号列表不可用');
-      var sessions = (await resp.json()).sessions || [];
-      return [...new Set(sessions.filter(s => s.bound && s.user).map(s => s.user))];
+      return [...new Set((await TE.app.accounts()).map(s => s.user))];
+    },
+
+    refreshAccess: function () {
+      if (TE.app.accessRequest) return TE.app.accessRequest;
+      TE.app.accessRequest = TE.app.accounts().then(sessions => {
+        const accounts = sessions.filter(s => s.user === TE.api.account());
+        const account = accounts.length === 1 ? accounts[0] : null;
+        TE.app.canWrite = (account?.remoteFeatureWrites ?? account?.remoteControlEnabled) === true;
+      }).catch(() => { TE.app.canWrite = false; }).finally(() => {
+        TE.app.accessRequest = null;
+        TE.app.paintAccess();
+      });
+      return TE.app.accessRequest;
+    },
+
+    paintAccess: function () {
+      const info = TE.el('cloudPermission');
+      if (!info) return;
+      const readOnly = !TE.api.canWrite();
+      info.hidden = !readOnly || !TE.api.account();
+      const message = TE.tabs.cur === 'group' ? '中转连接中的配置组为只读。' : '只读 · 当前账号未开启修改权限。';
+      if (info.textContent !== message) info.textContent = message;
+
+      const canvas = TE.el('canvas');
+      const mutations = TE.tabs.cur === 'group'
+        ? 'input,select:not(#gChoose),textarea,[data-drag-handle],[data-group-menu]'
+        : 'input:not(#pSearch),select:not(#pCategory,#pRegion,#pColor),[data-add],[data-del]';
+      if (TE.tabs.cur === 'dragon') {
+        TE.dragonOps.paint();
+        return;
+      }
+      if (readOnly) TE.$$(mutations, canvas).forEach(el => {
+        if (!el.disabled) { el.disabled = true; el.dataset.cloudLocked = '1'; }
+      });
+      else TE.$$('[data-cloud-locked]', canvas).forEach(el => {
+        el.disabled = false;
+        delete el.dataset.cloudLocked;
+      });
+      if (TE.el('dRun')) TE.el('dRun').disabled = readOnly || !!TE.app.saving;
+      TE.dirty.paint();
+    },
+
+    accountUrl: function (name) {
+      const page = TE.cloudPath ? TE.cloudPath + '/tasks/' : '/taskedit/';
+      return page + '?account=' + encodeURIComponent(name);
     },
 
     openAccounts: async function () {
@@ -60,7 +129,7 @@ namespace SoulLink.TaskEdit
             label: name, current: name === account,
             action: function () {
               if (name !== account) TE.guardNavigation(function () {
-                location.assign('/taskedit/?account=' + encodeURIComponent(name));
+                location.assign(TE.app.accountUrl(name));
               });
             }
           };
@@ -81,7 +150,7 @@ namespace SoulLink.TaskEdit
       select.hidden = false;
       TE.el('accountLabel').hidden = true;
       select.onchange = function () {
-        if (select.value) location.assign('/taskedit/?account=' + encodeURIComponent(select.value));
+        if (select.value) location.assign(TE.app.accountUrl(select.value));
       };
       TE.el('canvas').textContent = users.length ? '请选择要编辑的 BGI 账号。' : '当前没有已绑定的账号。';
     },
@@ -102,8 +171,11 @@ namespace SoulLink.TaskEdit
       try {
         if (hasAccount && !account.trim()) throw new Error('账号不能为空');
         if (!hasAccount && !TE.api.bgi()) { await TE.app.chooseAccount(); return; }
+        if (TE.cloudDevice) await TE.app.refreshAccess();
         var v = await TE.api.get('/version');
-        if (!v.root || v._status >= 400) throw new Error(v.error || '该账号未绑定可用的 BGI 目录');
+        if (TE.cloudDevice && v._status === 404) v = {};
+        else if (!(TE.cloudDevice ? v.configured : v.root) || v._status >= 400)
+          throw new Error(v.error || '该账号未绑定可用的 BGI 目录');
         TE.app.version = v;
         ver.textContent = [v.channel, v.productVersion || v.baseVersion].filter(Boolean).join(' · ');
         ver.title = [ver.textContent, v.root].filter(Boolean).join(' · ');
@@ -126,6 +198,7 @@ namespace SoulLink.TaskEdit
      *   前端要把错误**定位到具体字段并标红**（用户要求）。
      */
     save: function () {
+      if (!TE.api.canWrite()) { TE.toast('当前页面为只读', 'warn'); return; }
       if (!TE.dirty.any()) { TE.toast('没有需要保存的修改', 'warn'); return; }
 
       if (TE.app.saving) return;

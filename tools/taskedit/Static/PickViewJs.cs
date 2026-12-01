@@ -119,7 +119,7 @@ namespace SoulLink.TaskEdit
       const p = TE.pick, filter = p.filter;
       const colors = Array.from(new Set(m.templates.map(x => x.color).filter(Boolean))).sort();
       const categories = Array.from(new Set(m.templates.map(x => x.category || '未知'))).sort();
-      const groups = TE.tree.groups || [];
+      const groups = TE.cloudDevice ? [] : TE.tree.groups || [];
       const groupOptions = groups.map(name =>
         `<option value="${TE.attr(name)}"${p.scope === name ? ' selected' : ''}>${TE.esc(name)}</option>`
       ).join('');

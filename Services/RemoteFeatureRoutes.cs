@@ -88,7 +88,7 @@ internal static class RemoteFeatureRoutes
         Write("/api/updates/settings");
         Write("/api/updates/cancel");
 
-        foreach (string name in new[] { "groups", "onedragons", "picklists", "templatelists",
+        foreach (string name in new[] { "version", "groups", "onedragons", "picklists", "templatelists",
             "pickable/js", "pickable/pathing", "pickable/solotasks" })
             Get("/taskedit/api/" + name, RemoteFeatureKind.TaskRead, TaskAccount);
         Get("/taskedit/api/jssettings", RemoteFeatureKind.TaskRead, "account", "folder");

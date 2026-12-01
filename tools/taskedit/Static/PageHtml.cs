@@ -6,20 +6,27 @@ namespace SoulLink.TaskEdit
     // 任务编辑页 HTML 外壳（按 §3.1 账号 + 分页编辑布局）。
     internal static partial class TaskEditStatic
     {
-        internal static string Page()
+        internal static string Page(string? cloudDevice = null)
         {
+            string devicePath = cloudDevice == null ? "" : "/api/remote/browser/devices/" + Uri.EscapeDataString(cloudDevice);
+            string assetPath = cloudDevice == null ? "/taskedit/static/" : devicePath + "/tasks/static/";
             var sb = new StringBuilder(4096);
-            sb.Append("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
+            sb.Append("<!DOCTYPE html><html lang=\"zh-CN\"");
+            if (cloudDevice != null)
+                sb.Append(" data-soullink-device=\"").Append(Uri.EscapeDataString(cloudDevice)).Append('"');
+            sb.Append("><head><meta charset=\"utf-8\">");
             sb.Append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">");
             sb.Append("<title>SoulLink · 任务编辑</title>");
             sb.Append(Services.WebFavicon.Link);
             foreach (string css in Stylesheets)
-                sb.Append("<link rel=\"stylesheet\" href=\"/taskedit/static/").Append(css).Append(AssetVersion).Append("\">");
+                sb.Append("<link rel=\"stylesheet\" href=\"").Append(assetPath).Append(css).Append(AssetVersion).Append("\">");
             sb.Append("</head><body>");
 
             /* ── 顶栏 ── */
             sb.Append("<div class=\"top\">");
             sb.Append("<div class=\"editor-brand\"><span class=\"brand-mark\" aria-hidden=\"true\">∞</span><span class=\"brand\">SoulLink</span></div>");
+            if (cloudDevice != null)
+                sb.Append("<a class=\"btn\" href=\"").Append(devicePath).Append("/workspace/\">总览</a>");
             sb.Append("<nav class=\"tabs\" aria-label=\"任务编辑页面\">");
             sb.Append("<button class=\"tab on\" data-tab=\"dragon\" disabled>一条龙</button><button class=\"tab\" data-tab=\"group\" disabled>配置组</button>");
             sb.Append("<button class=\"tab\" data-tab=\"pick\" disabled>拾取名单</button>");
@@ -31,6 +38,8 @@ namespace SoulLink.TaskEdit
 
             /* ── 主体 ── */
             sb.Append("<div class=\"main\">");
+            if (cloudDevice != null)
+                sb.Append("<p id=\"cloudPermission\" role=\"status\" hidden></p>");
             sb.Append("<div class=\"canvas\" id=\"canvas\">");
             sb.Append("<div class=\"canvas-empty\">加载中…</div>");
             sb.Append("</div>");
@@ -57,7 +66,7 @@ namespace SoulLink.TaskEdit
 
             /* ── 脚本（顺序敏感：core 最先，app 最后）── */
             foreach (string js in Scripts)
-                sb.Append("<script src=\"/taskedit/static/").Append(js).Append(AssetVersion).Append("\"></script>");
+                sb.Append("<script src=\"").Append(assetPath).Append(js).Append(AssetVersion).Append("\"></script>");
 
             sb.Append("</body></html>");
             return sb.ToString();

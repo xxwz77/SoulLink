@@ -65,6 +65,19 @@ namespace SoulLink.TaskEdit
         internal static bool IsStaticPath(string path)
             => path.StartsWith("/taskedit/static/", StringComparison.OrdinalIgnoreCase);
 
+        internal static bool TryGetAsset(string name, out string contentType, out string content)
+        {
+            if (Map.TryGetValue(name, out var asset))
+            {
+                contentType = asset.ContentType;
+                content = asset.Content();
+                return true;
+            }
+            contentType = "";
+            content = "";
+            return false;
+        }
+
         /// <summary>
         /// 提供静态资源。走 gzip（都是文本，且体积可压）。
         /// 返回 false = 未知资源（调用方回 404）。
@@ -72,21 +85,21 @@ namespace SoulLink.TaskEdit
         internal static bool TryServe(HttpListenerContext ctx, string path)
         {
             string name = path.Substring("/taskedit/static/".Length).Trim('/');
-            if (name.Length == 0 || !Map.TryGetValue(name, out var asset)) return false;
+            if (!TryGetAsset(name, out string contentType, out string content)) return false;
 
-            byte[] plain = Encoding.UTF8.GetBytes(asset.Content() ?? "");
+            byte[] plain = Encoding.UTF8.GetBytes(content);
             byte[] body = plain;
             bool gzip = false;
 
             string ae = ctx.Request.Headers["Accept-Encoding"] ?? "";
-            if (Compression.ShouldCompress(ae, asset.ContentType, "", plain.Length, false))
+            if (Compression.ShouldCompress(ae, contentType, "", plain.Length, false))
             {
                 body = Compression.Gzip(plain);
                 gzip = true;
             }
 
             ctx.Response.StatusCode = 200;
-            ctx.Response.ContentType = asset.ContentType;
+            ctx.Response.ContentType = contentType;
             ctx.Response.Headers["Cache-Control"] = "public, max-age=3600";
             if (gzip)
             {

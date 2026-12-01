@@ -11,12 +11,17 @@ function fixture(fetch) {
   const dialogs = {open: false};
   const picker = {open: false, isConnected: true, contains: () => false, querySelectorAll: () => []};
   const summary = {focus: () => {}};
-  const ledgerBody = {innerHTML: ''};
+  const ledgerBody = {innerHTML: '', addEventListener: () => {}};
   const location = {hash: '#/ledger/demo'};
+  const workspaceMain = {addEventListener: () => {}};
   const context = createContext({
-    fetch, location, AbortController, URLSearchParams,
+    fetch, workspaceFetch: fetch, location, AbortController, URLSearchParams,
     history: {replaceState: (_, _title, url) => { location.hash = url; }},
-    document: {activeElement: null, querySelector: () => null, querySelectorAll: () => []},
+    document: {
+      activeElement: null,
+      querySelector: selector => selector === '.workspace>main' ? workspaceMain : null,
+      querySelectorAll: () => [],
+    },
     $: id => ({ledgerBody, raRouteSelect: picker, raRouteSummary: summary, raLogDialog: dialogs, raErrorDialog: dialogs})[id] || null,
   });
   const run = script => runInContext(script, context);
@@ -97,18 +102,18 @@ test('scopes matching runs, same-name route executions and errors by exact execu
       errors: [{routeId:'a-01',message:'匹配的原文'}, {routeId:'a-1',message:'非匹配原文'}],
       characterEvents: [{routeId:'a-01',kind:'revival',character:'匹配角色'}, {routeId:'a-1',kind:'death',character:'非匹配角色'}],
     }};
-    RA.open = {runs:true,'rg:run-a':true};
+    RA.selectedRun = 'run-a';
     raSetRouteMatches();
     raRunsSectionHtml();
   `);
-  assert.match(html, /1 次路线执行 · 1 次运行/);
+  assert.match(html, /匹配 1 次路线执行/);
   assert.match(html, /data-route="a-01"/);
   assert.doesNotMatch(html, /data-rt=|展开.*次明细/);
   assert.match(html, /匹配的原文/);
   assert.match(html, /匹配角色/);
   assert.doesNotMatch(html, /data-route="a-1"|非匹配原文|非匹配角色|第二组/);
   assert.equal(run(`raFilteredRuns().length`), 2);
-  assert.match(run(`RA.f.group = '第二组'; raRunsSectionHtml()`), /没有匹配路线/);
+  assert.match(run(`RA.f.group = '第二组'; raRunsSectionHtml()`), /没有匹配的运行记录/);
 });
 
 test('shows each saved execution on the requested run without opening route cards', async () => {
@@ -128,10 +133,10 @@ test('shows each saved execution on the requested run without opening route card
   });
   location.hash += '?date=2026-11-28&run=target';
   await run(`raLoadFilterFromHash(); raLoad({user:'sample'});`);
-  await run(`RA.detailRequests.get('target')`);
+  await run(`raFetchDetail('target')`);
   const html = run(`raRunsSectionHtml()`);
-  assert.match(html, /data-run="target"><button[^>]*aria-expanded="true"/);
-  assert.match(html, /data-run="early"><button[^>]*aria-expanded="false"/);
+  assert.match(html, /data-select-run="target"[^>]*aria-pressed="true"/);
+  assert.match(html, /data-select-run="early"[^>]*aria-pressed="false"/);
   assert.equal([...html.matchAll(/class="ra-exec"/g)].length, 3);
   assert.match(html, /data-route="a2".*data-route="a1"/);
   assert.match(html, /2 条路线或脚本/);

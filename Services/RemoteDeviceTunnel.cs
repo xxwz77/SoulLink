@@ -21,7 +21,8 @@ internal static class RemoteDeviceTunnel
         int? VideoBitrateKbps);
     private sealed record AgentInfo(bool Ok, string? Account, int Session, int Pid, int Port, bool RemoteControlEnabled,
         bool CloudEncoding);
-    private sealed record AgentResult(bool Ok);
+    private sealed record AgentCursor(double Nx, double Ny, bool Visible);
+    private sealed record AgentResult(bool Ok, AgentCursor? Cursor, string? State, string? Mask);
     private sealed record ReplyHeader(int Status, string ContentType,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? CloudEncoding);
 
@@ -405,7 +406,11 @@ internal static class RemoteDeviceTunnel
                         await response.Content.ReadAsStringAsync(localTimeout.Token).ConfigureAwait(false), Json);
                 }
                 catch (JsonException) { }
-                if (result?.Ok == true) await SendJsonAsync(reply, 200, new { ok = true }, ct).ConfigureAwait(false);
+                if (result?.Ok == true)
+                {
+                    if (input) await SendJsonAsync(reply, 200, result, ct).ConfigureAwait(false);
+                    else await SendJsonAsync(reply, 200, new { ok = true }, ct).ConfigureAwait(false);
+                }
                 else await ErrorAsync(reply, 502, "本机代理未能处理请求。", ct).ConfigureAwait(false);
                 return;
             }

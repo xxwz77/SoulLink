@@ -50,7 +50,7 @@ namespace SoulLink.TaskEdit
       TE.tree.remembered[kind] = name;
       if (kind === 'dragon') {
         TE.dragonOps.enter();
-        var draft = requested ? null : TE.draft.load('dragon-new');
+        var draft = requested || !TE.api.canWrite('dragon') ? null : TE.draft.load('dragon-new');
         if (draft?.Name) {
           TE.dragon.openDraft(draft.Name, draft);
           TE.toast('已恢复新建的一条龙草稿', 'warn');

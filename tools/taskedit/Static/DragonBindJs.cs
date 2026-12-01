@@ -36,7 +36,7 @@ namespace SoulLink.TaskEdit
     },
 
     canEdit: function (d) {
-      return TE.dragon.data === d && TE.tabs.cur === 'dragon' && !TE.app.saving;
+      return TE.dragon.data === d && TE.tabs.cur === 'dragon' && !TE.app.saving && TE.api.canWrite('dragon');
     },
 
     bindTaskList: function (d) {

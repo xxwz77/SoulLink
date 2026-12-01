@@ -79,7 +79,7 @@ async function extractPlayer() {
   }
 
   const names = ['splitAnnexB', 'avcCodecFromSps', 'startStream', 'abortStream',
-                 'setPh', 'canPlayLive', 'resolveStreamVersion', 'requestIdr'];
+                 'setPh', 'canPlayLive', 'resolveStreamVersion', 'requestIdr', 'createFramedH264Reader'];
   const fns = names.map(extractFn);
   const code = fns.join('\n');
 
@@ -97,6 +97,11 @@ async function extractPlayer() {
     'const cur={ id:"selftest", remoteControlEnabled:true, online:true, directPort:0 };\n' +
     'const desktopVideoMode=new Map([[cur.id, "direct"]]), streamFps=10;\n' +
     'const getGlRenderer=()=>null, retryLive=()=>{};\n' +
+    'const hostedDeviceRoot="", fmp4MediaSources=[], workspaceFetch=fetch;\n' +
+    'const workspaceCanView=session=>!!session?.remoteControlEnabled;\n' +
+    'const paintLiveDiagClient=()=>{}, markLiveDiag=()=>{}, initMobileLiveFrame=()=>{};\n' +
+    'const liveResponseIssue=()=>"", retryPlaybackFromPrompt=()=>{};\n' +
+    'const streamVersionsByBase=new Map(); let _lastIdrReqMs=0;\n' +
     'const $=$$, directBase=db, directToken=dt, VideoDecoder=VD, __st=st;\n' +
     code + '\n' +
     'return { splitAnnexB, avcCodecFromSps, startStream,\n' +

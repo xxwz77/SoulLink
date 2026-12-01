@@ -11,7 +11,9 @@ const through = (start, end) => {
   return html.slice(from, to);
 };
 const player = [
+  through('const hostedDevice =', 'const workspaceHeader ='),
   through('let liveRunning =', '// ═════════════ Annex-B'),
+  through('function avcCodecFromSps', 'let _glRenderer ='),
   through('let _glRenderer =', '// ── 输入 ──'),
   through('function startFpsPolling()', '// 直播画质滑杆'),
   through('function suspendPlayback()', '// 滚轮用真实鼠标滚轮'),
@@ -30,7 +32,11 @@ const session = (id, sessionId) => ({ id, sessionId, remoteControlEnabled: true,
 const first = session('first', 4);
 const second = session('second', 5);
 
-function fixture({ mobile = true, mediaSupported = true, webCodecs = true, protocol = 'http:', search = '', reply }) {
+const cloudDevice = '123456789012345678901234567890ab';
+const cloudProxy = '/api/remote/browser/devices/' + cloudDevice + '/proxy';
+
+function fixture({ mobile = true, mediaSupported = true, webCodecs = true, protocol = 'http:', search = '',
+    hosted = false, initial = first, reply }) {
   const classes = () => {
     const values = new Set();
     return { contains: value => values.has(value), add: value => values.add(value),
@@ -69,11 +75,12 @@ function fixture({ mobile = true, mediaSupported = true, webCodecs = true, proto
     }
     removeSourceBuffer(buffer) { removed.push(buffer); }
   }
-  const document = Object.assign(new EventTarget(), { hidden: false });
+  const document = Object.assign(new EventTarget(), { hidden: false,
+    documentElement: { dataset: hosted ? { soullinkDevice: cloudDevice } : {} }, body: { classList: classes() } });
   const opened = [];
   const window = Object.assign(new EventTarget(), { MediaSource: mediaSupported ? MediaSource : undefined,
     open: (...args) => opened.push(args) });
-  const requests = [], decoders = [], timers = new Map(), releases = [], ordered = [], cursors = [];
+  const requests = [], decoders = [], decodedChunks = [], timers = new Map(), releases = [], ordered = [], cursors = [];
   let nextTimerId = 0;
   const schedule = (callback, delay, kind = 'timer') => {
     const id = ++nextTimerId;
@@ -82,20 +89,22 @@ function fixture({ mobile = true, mediaSupported = true, webCodecs = true, proto
   };
   const cancel = id => timers.delete(id);
   const interpreter = {
-    window, document, AbortController, AbortSignal, DOMException, performance, Date, URLSearchParams,
+    window, document, AbortController, AbortSignal, DOMException, Headers, performance, Date, URLSearchParams,
     URL: { createObjectURL: () => 'blob:fixture-' + sources.length, revokeObjectURL: url => revoked.push(url) },
     navigator: { platform: mobile ? 'iPhone' : 'Win32', userAgent: mobile ? 'iPhone' : '' },
-    location: { protocol, hostname: '127.0.0.1', search },
-    console: { warn: noop }, $: id => elements[id], cur: first, paused: false, streamFps: 30,
+    location: { protocol, hostname: '127.0.0.1', search, replace: url => opened.push([url]) },
+    console: { warn: noop }, $: id => elements[id], cur: initial, paused: false, streamFps: 30,
     gameModeEnabled: false, streamFullscreen: null, look: null, curId: '',
     __fpsInfo: {},
     setTimeout: schedule, setInterval: schedule, clearTimeout: cancel, clearInterval: cancel,
     requestAnimationFrame: callback => schedule(callback, 0, 'frame'), cancelAnimationFrame: cancel,
     VideoDecoder: webCodecs ? class {
       constructor(callbacks) { this.callbacks = callbacks; this.state = 'unconfigured'; decoders.push(this); }
+      configure() { this.state = 'configured'; }
+      decode(chunk) { decodedChunks.push(chunk); }
       close() { assert.notEqual(this.state, 'closed'); this.state = 'closed'; }
     } : undefined,
-    EncodedVideoChunk: class {},
+    EncodedVideoChunk: class { constructor(config) { Object.assign(this, config); } },
     async fetch(url, options) {
       requests.push({ url, options });
       const response = await reply(url, options);
@@ -113,7 +122,7 @@ function fixture({ mobile = true, mediaSupported = true, webCodecs = true, proto
   };
   const api = runInNewContext(player + `\n liveRunning = true;
     ({ startPlayback, stopLive, applyRemoteUser, scheduleReconnect, startFpsPolling,
-      postInputRaw, createFmp4SegmentReader, fmp4KeyframeTime, consumeCursorEcho })`, interpreter);
+      postInputRaw, createFramedH264Reader, createFmp4SegmentReader, fmp4KeyframeTime, consumeCursorEcho })`, interpreter);
   return { api, document, window, canvas, video, timers, requests, decoders, sources, appended, removed, revoked,
     openSource() {
       const source = sources.at(-1);
@@ -127,7 +136,7 @@ function fixture({ mobile = true, mediaSupported = true, webCodecs = true, proto
     },
     drawn: () => drawn, releases, pause: () => elements.pauseBtn.onclick(),
     message: () => elements.phtxt.textContent, prompt: () => elements.reconn.onclick(), opened, ordered, cursors,
-    diagnostics, openDiagnostics: () => elements.liveDiagOpen.dispatchEvent(new Event('click')),
+    diagnostics, decodedChunks, openDiagnostics: () => elements.liveDiagOpen.dispatchEvent(new Event('click')),
     clientDiag: () => elements.liveDiagClient.textContent, hostDiag: () => elements.liveDiagHost.textContent };
 }
 
@@ -428,4 +437,97 @@ test('fMP4 authentication error points to the existing sign-in flow without star
   assert.equal(f.requests.length, 1);
   assert.equal(f.requests[0].options.signal.aborted, true);
   assert.equal(f.timers.size, 0);
+});
+
+test('hosted browser uses device-bound H.264, fMP4 fallback and the same input route', async () => {
+  const f = fixture({ hosted: true, protocol: 'https:', initial: { ...first, videoEnabled: true }, reply: async url => {
+    if (url.includes('/stream?')) return { ok: false, status: 503 };
+    if (url.includes('/input?')) return { json: async () => ({ ok: true }) };
+    return videoResponse();
+  } });
+  f.api.startPlayback();
+  await settle();
+  assert.equal(f.decoders[0].state, 'closed');
+  assert.equal(f.sources.length, 1);
+  assert.deepEqual(await f.api.postInputRaw({ action: 'keyup' }, true), { ok: true });
+  assert.deepEqual(f.requests.map(({ url }) => url), [cloudProxy + '/stream?sessionId=4&v=2',
+    cloudProxy + '/stream/fmp4?sessionId=4', cloudProxy + '/stream/input?sessionId=4']);
+  const input = f.requests.at(-1).options;
+  assert.equal(input.method, 'POST');
+  assert.equal(input.headers.get('X-SoulLink-Browser'), '1');
+  assert.equal(input.headers.get('X-SoulLink-Web-Session'), null);
+  assert.equal(input.credentials, 'same-origin');
+  f.pause();
+});
+
+test('hosted read-only session can watch and cannot send input', async () => {
+  const f = fixture({ hosted: true, protocol: 'https:', webCodecs: false,
+    initial: { ...first, videoEnabled: true, remoteControlEnabled: false }, reply: async () => videoResponse() });
+  f.api.startPlayback();
+  await settle();
+  f.openSource();
+  await settle();
+  f.video.dispatchEvent(new Event('playing'));
+  assert.deepEqual(f.appended, [initMp4, fragment]);
+  assert.deepEqual(f.ordered, []);
+  assert.equal(await f.api.postInputRaw({ action: 'keyup' }, true), null);
+  assert.deepEqual(f.requests.map(({ url }) => url), [cloudProxy + '/stream/fmp4?sessionId=4']);
+  f.pause();
+});
+
+const framedH264 = (...nals) => {
+  const data = Buffer.concat(nals.map(nal => Buffer.from([0, 0, 0, 1, ...nal])));
+  const header = Buffer.alloc(4);
+  header.writeUInt32BE(data.length);
+  return Buffer.concat([header, data]);
+};
+
+test('length-prefixed H.264 reader handles split headers and bounded payloads', async () => {
+  const { api } = fixture({ reply: noop });
+  const key = framedH264([0x67, 66, 192, 30], [0x65, 0xf0]);
+  const delta = framedH264([0x41, 0xf0]);
+  const chunks = [key.subarray(0, 2), key.subarray(2, 8), Buffer.concat([key.subarray(8), delta])];
+  const read = api.createFramedH264Reader({ async read() {
+    return chunks.length ? { value: chunks.shift() } : { done: true };
+  } });
+  assert.deepEqual(Buffer.from(await read()), key.subarray(4));
+  assert.deepEqual(Buffer.from(await read()), delta.subarray(4));
+  assert.equal(await read(), null);
+
+  for (const [input, expected] of [[Buffer.from([1, 0, 0, 1]), /长度无效/], [delta.subarray(0, 5), /视频帧不完整/]]) {
+    let next = input;
+    const bad = api.createFramedH264Reader({ async read() {
+      const value = next;
+      next = null;
+      return value ? { value } : { done: true };
+    } });
+    await assert.rejects(bad(), expected);
+  }
+});
+
+test('hosted WebCodecs requests one IDR and does not resume deltas after its decode queue drains', async () => {
+  const key = framedH264([0x67, 66, 192, 30], [0x65, 0xf0]);
+  const delta = framedH264([0x41, 0xf0]);
+  const frames = [[key, 0], [delta, 6], [delta, 0], [key, 0], [delta, 0]];
+  const pending = deferred();
+  const f = fixture({ hosted: true, protocol: 'https:', initial: { ...first, videoEnabled: true }, reply: async url => {
+    if (url.includes('/idr?')) return { ok: true, json: async () => ({ ok: true }) };
+    return { ok: true, body: { getReader: () => ({
+      read() {
+        if (!frames.length) return pending.promise;
+        const [value, queueSize] = frames.shift();
+        f.decoders[0].decodeQueueSize = queueSize;
+        return Promise.resolve({ value });
+      },
+      cancel: async () => pending.resolve({ done: true }),
+    }) } };
+  } });
+  f.api.startPlayback();
+  await settle();
+  assert.deepEqual(f.decodedChunks.map(frame => frame.type), ['key', 'key', 'delta']);
+  assert.equal(f.window.__slVideoMetrics.skipped, 2);
+  assert.deepEqual(f.requests.map(req => req.url), [cloudProxy + '/stream?sessionId=4&v=2',
+    cloudProxy + '/stream/idr?sessionId=4']);
+  assert.equal(f.requests.at(-1).options.headers.get('X-SoulLink-Browser'), '1');
+  f.pause();
 });

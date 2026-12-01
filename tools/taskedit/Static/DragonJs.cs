@@ -38,7 +38,7 @@ namespace SoulLink.TaskEdit
           TE.el('canvas').innerHTML = '<div class="banner err">读取失败：' + TE.esc((d && d.error) || '未知错误') + '</div>';
           return;
         }
-        var draft = TE.draft.load('dragon:' + name);
+        var draft = TE.api.canWrite('dragon') ? TE.draft.load('dragon:' + name) : null;
         TE.dragon.data = draft || d;
         if (draft) { TE.dragon.markDirty(); TE.toast('已恢复本账号的未保存草稿', 'warn'); }
         TE.dragon.render();

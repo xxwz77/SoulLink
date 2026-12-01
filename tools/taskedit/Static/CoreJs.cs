@@ -42,12 +42,24 @@ TE.qs = function (k) {
   return new URLSearchParams(location.search).get(k) || '';
 };
 
+TE.cloudDevice = document.documentElement.dataset.soullinkDevice || '';
+TE.cloudPath = TE.cloudDevice ? '/api/remote/browser/devices/' + encodeURIComponent(TE.cloudDevice) : '';
+TE.fetch = function (path, options = {}) {
+  if (!TE.cloudPath) return fetch(path, options);
+  const headers = new Headers(options.headers);
+  if (options.method === 'POST') headers.set('X-SoulLink-Browser', '1');
+  return fetch(TE.cloudPath + '/proxy' + path, { ...options, headers, credentials: 'same-origin' });
+};
+
 /* ── API 封装 ─────────────────────────────────────────────── */
 /* ★ 只在 /taskedit/api/* 下工作；bgi 根由 ?bgi= 指定（主程序/用户配置决定）。 */
 TE.api = {
   base: '/taskedit/api',
-  bgi: function () { return TE.qs('bgi'); },
+  bgi: function () { return TE.cloudDevice ? '' : TE.qs('bgi'); },
   account: function () { return TE.qs('account'); },
+  canWrite: function (section = TE.tabs.cur) {
+    return !TE.cloudDevice || TE.app.canWrite && section !== 'group';
+  },
 
   url: function (p) {
     var u = TE.api.base + p;
@@ -64,12 +76,14 @@ TE.api = {
   post: function (p, body) { return TE.api._req('POST', p, body); },
 
   _req: function (method, p, body) {
+    if (method === 'POST' && !TE.api.canWrite())
+      return Promise.resolve({ok: false, _status: 403, error: '当前页面为只读'});
     var opt = { method: method, credentials: 'same-origin', headers: {} };
     if (body !== null && body !== undefined) {
       opt.headers['Content-Type'] = 'application/json; charset=utf-8';
       opt.body = JSON.stringify(body);
     }
-    return fetch(TE.api.url(p), opt).then(function (r) {
+    return TE.fetch(TE.api.url(p), opt).then(function (r) {
       return r.text().then(function (t) {
         var data = null;
         try { data = t ? JSON.parse(t) : null; } catch (e) { data = { ok: false, error: t }; }
@@ -86,6 +100,7 @@ TE.api = {
 TE.dirty = {
   map: {},
   mark: function (key) {
+    if (!TE.api.canWrite()) return;
     TE.dirty.map[key] = true;
     if (key.startsWith('dragon:') || key === 'dragon-new') TE.draft.save(key, TE.dragon.data);
     TE.dirty.paint();
@@ -98,7 +113,7 @@ TE.dirty = {
     if (!b) return;
     var d = TE.dirty.any();
     b.classList.toggle('pri', d);
-    b.disabled = !d || !!TE.app.saving;
+    b.disabled = !d || !!TE.app.saving || !TE.api.canWrite();
     b.textContent = d ? '保存 *' : '保存';
     /* ★ 离开页面时拦一下（浏览器只允许这个文案，不能自定义） */
     window.onbeforeunload = d ? function () { return '有未保存的修改'; } : null;
@@ -250,7 +265,11 @@ TE.menu = function (x, y, items, options) {
 
 /* ── localStorage 草稿（断线/刷新不丢）────────────────────── */
 TE.draft = {
-  key: function (k) { return 'te.draft.' + JSON.stringify([TE.api.account(), TE.api.bgi(), k]); },
+  key: function (k) {
+    const parts = [TE.api.account(), TE.api.bgi(), k];
+    if (TE.cloudDevice) parts.unshift(TE.cloudDevice);
+    return 'te.draft.' + JSON.stringify(parts);
+  },
   save: function (k, v) { try { localStorage.setItem(TE.draft.key(k), JSON.stringify({ at: Date.now(), v: v })); } catch (e) { } },
   load: function (k) {
     try {
