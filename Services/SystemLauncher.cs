@@ -159,7 +159,7 @@ namespace SoulLink.Services
 
         public static async Task<Result> LaunchAsync(int sessionId, string exePath, string arguments,
             string workingDir = "", bool interactive = true, string? bootstrapExe = null,
-            CancellationToken ct = default, Dictionary<string, string>? env = null)
+            CancellationToken ct = default, Dictionary<string, string>? env = null, string expectedOwnerSid = "")
         {
             if (AccountScope.OnlyAutomationAccounts())
             {
@@ -176,7 +176,7 @@ namespace SoulLink.Services
             try
             {
                 return await LaunchCoreAsync(sessionId, exePath, arguments, workingDir,
-                    interactive, bootstrapExe, ct, env).ConfigureAwait(false);
+                    interactive, bootstrapExe, ct, env, expectedOwnerSid).ConfigureAwait(false);
             }
             finally { LaunchGate.Release(); }
         }
@@ -293,6 +293,7 @@ namespace SoulLink.Services
             exePath = (exePath ?? "").Trim().Trim('"');
             if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
                 return Result.Fail("目标程序不存在：" + exePath);
+            if (IsBatchFile(exePath)) exePath = Path.GetFullPath(exePath);
 
             // 1) 准备 job 文件
             string stamp = DateTime.Now.ToString("yyyyMMddHHmmssfff") + "_" + Guid.NewGuid().ToString("N").Substring(0, 6);
@@ -864,15 +865,24 @@ namespace SoulLink.Services
 
                 // ★ 3.2.8：把调用方指定的环境变量并进去（如录制回放目录）。
                 //   CreateEnvironmentBlock 只给用户默认环境，需要额外追加。
+                bool batch = IsBatchFile(job.ExePath);
+                if (batch)
+                {
+                    // cmd expands the quoted variable once, including when the file name itself contains a percent sign.
+                    job.Env["SOULLINK_BATCH_FILE"] = job.ExePath;
+                }
                 if (job.Env.Count > 0)
                 {
                     try { env = MergeEnvironment(env, job.Env); }
-                    catch { /* 合并失败不阻断启动，代理会回退到自己推导路径 */ }
+                    catch when (!batch) { /* 代理会回退到自己推导路径 */ }
                 }
 
                 // ④ 组装命令行
-                string cmd = QuoteArg(job.ExePath);
-                if (!string.IsNullOrWhiteSpace(job.Arguments)) cmd += " " + job.Arguments.Trim();
+                string? interpreter = batch ? Path.Combine(Environment.SystemDirectory, "cmd.exe") : null;
+                string args = string.IsNullOrWhiteSpace(job.Arguments) ? "" : " " + job.Arguments.Trim();
+                string cmd = batch
+                    ? QuoteArg(interpreter!) + " /d /v:off /s /c \"\"%SOULLINK_BATCH_FILE%\"" + args + "\""
+                    : QuoteArg(job.ExePath) + args;
 
                 cmdLine = Marshal.StringToHGlobalUni(cmd);
                 if (!string.IsNullOrWhiteSpace(job.WorkingDir)) workDir = Marshal.StringToHGlobalUni(job.WorkingDir);
@@ -884,10 +894,11 @@ namespace SoulLink.Services
                 si.lpDesktop = desktop;
 
                 var flags = CREATE_UNICODE_ENVIRONMENT;
-                if (job.Interactive) flags |= CREATE_NEW_CONSOLE;
+                if (batch) flags |= CREATE_NO_WINDOW | CREATE_SUSPENDED;
+                else if (job.Interactive) flags |= CREATE_NEW_CONSOLE;
 
                 bool ok = CreateProcessAsUser(primary,
-                    null, cmdLine,
+                    interpreter, cmdLine,
                     IntPtr.Zero, IntPtr.Zero,
                     false,
                     flags,
@@ -911,19 +922,38 @@ namespace SoulLink.Services
                 }
 
                 int newPid = pi.dwProcessId;
-                CloseHandle(pi.hThread);
-                if (job.RequireElevated)
+                try
                 {
-                    try
+                    if (job.RequireElevated)
                     {
-                        var target = BrokerSecurity.InspectProcess(newPid);
-                        if (target.SessionId != job.SessionId || !target.Elevated || !target.Administrator)
-                        { TerminateProcess(pi.hProcess, 5); CloseHandle(pi.hProcess); return (false, newPid, "目标程序未通过管理员、会话或身份校验，已终止。"); }
+                        try
+                        {
+                            var target = BrokerSecurity.InspectProcess(newPid);
+                            if (target.SessionId != job.SessionId || !target.Elevated || !target.Administrator)
+                            {
+                                TerminateProcess(pi.hProcess, 5);
+                                return (false, newPid, "目标程序未通过管理员、会话或身份校验，已终止。");
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            TerminateProcess(pi.hProcess, 5);
+                            return (false, newPid, "目标程序身份校验失败，已终止：" + ex.Message);
+                        }
                     }
-                    catch (Exception ex)
-                    { TerminateProcess(pi.hProcess, 5); CloseHandle(pi.hProcess); return (false, newPid, "目标程序身份校验失败，已终止：" + ex.Message); }
+                    // 短脚本可能立即退出，先完成进程身份校验再运行。
+                    if (batch && ResumeThread(pi.hThread) == uint.MaxValue)
+                    {
+                        int error = Marshal.GetLastWin32Error();
+                        TerminateProcess(pi.hProcess, 5);
+                        return (false, newPid, "无法运行批处理文件，错误 " + error);
+                    }
                 }
-                CloseHandle(pi.hProcess);
+                finally
+                {
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
 
                 // ⑤ 复核落点：进程真的在目标会话里吗？
                 try
@@ -1051,6 +1081,10 @@ namespace SoulLink.Services
 
         private static string QuoteArg(string s) => "\"" + (s ?? "").Trim('"') + "\"";
 
+        private static bool IsBatchFile(string path)
+            => Path.GetExtension(path).Equals(".bat", StringComparison.OrdinalIgnoreCase)
+                || Path.GetExtension(path).Equals(".cmd", StringComparison.OrdinalIgnoreCase);
+
         private static string Shorten(string s)
         {
             if (string.IsNullOrWhiteSpace(s)) return "（无输出）";
@@ -1071,6 +1105,8 @@ namespace SoulLink.Services
         private const uint SE_PRIVILEGE_ENABLED = 0x0002;
         private const uint CREATE_UNICODE_ENVIRONMENT = 0x0400;
         private const uint CREATE_NEW_CONSOLE = 0x0010;
+        private const uint CREATE_SUSPENDED = 0x0004;
+        private const uint CREATE_NO_WINDOW = 0x08000000;
 
         private enum SECURITY_IMPERSONATION_LEVEL { SecurityAnonymous, SecurityIdentification, SecurityImpersonation, SecurityDelegation }
         private enum TOKEN_TYPE { TokenPrimary = 1, TokenImpersonation = 2 }
@@ -1135,6 +1171,7 @@ namespace SoulLink.Services
         private static extern bool DestroyEnvironmentBlock(IntPtr env);
         [DllImport("advapi32.dll", SetLastError = true)] private static extern bool SetTokenInformation(IntPtr token, TOKEN_INFORMATION_CLASS cls, ref int value, int length);
         [DllImport("kernel32.dll")] private static extern bool TerminateProcess(IntPtr process, uint code);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern uint ResumeThread(IntPtr thread);
         [DllImport("wtsapi32.dll", SetLastError = true)]
         private static extern bool WTSQueryUserToken(uint sessionId, out IntPtr token);
     }

@@ -237,7 +237,7 @@ namespace SoulLink.Views
                 LobbyServerStatus.Text = "✓ 已保存";
                 LobbyServerStatus.Foreground = UiBrush.Get("MintBrush");
 
-                LogBus.Ok("服务器地址已更新");
+                LogBus.Ok("SoulLink互联服务器地址已更新");
             }
             catch (Exception ex)
             {
@@ -257,7 +257,7 @@ namespace SoulLink.Views
             ConfigPathText.Text = ConfigStore.ConfigPath;
             ShowDataDirInfo();
 
-            // 服务器地址（联机大厅 / 路线更新 / 客户端更新共用）
+            // SoulLink互联服务器地址
             try
             {
                 Services.LobbyApi.LoadFromConfig();

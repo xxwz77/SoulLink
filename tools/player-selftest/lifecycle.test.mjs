@@ -96,9 +96,10 @@ function fixture({ mobile = true, mediaSupported = true, webCodecs = true, proto
       close() { assert.notEqual(this.state, 'closed'); this.state = 'closed'; }
     } : undefined,
     EncodedVideoChunk: class {},
-    fetch(url, options) {
+    async fetch(url, options) {
       requests.push({ url, options });
-      return reply(url, options);
+      const response = await reply(url, options);
+      return { headers: new Headers(), ...response };
     },
     releaseAllInputs: keepalive => releases.push({ keepalive, session: interpreter.cur }),
     hasHeldInput: () => true,

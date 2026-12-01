@@ -31,6 +31,9 @@ namespace SoulLink.Views
         private LobbyRoom? _selected;
         private IDisposable? _autoSub;
         private CancellationTokenSource? _pageActivity;
+        private bool _pageActive;
+        private SoulLink.Plugins.ISoulLinkDesktopPlugin? _mojanViewPlugin;
+        private bool _mojanViewActive;
         private int _roomLoadsInFlight;
         private int _roomListRequest;
 
@@ -57,9 +60,16 @@ namespace SoulLink.Views
 
             Unloaded += (_, __) =>
             {
+                DesktopPlugins.Changed -= RefreshMojanAvailability;
                 LobbyConnection.Instance.StateChanged -= OnConnStateChanged;
                 OnPageDeactivated();
+                DetachMojanLobby();
                 LobbyConnection.Instance.StopRoomHeartbeat();
+            };
+            Loaded += (_, __) =>
+            {
+                DesktopPlugins.Changed += RefreshMojanAvailability;
+                RefreshMojanAvailability();
             };
 
             if (_rooms.Count == 0)
@@ -76,6 +86,13 @@ namespace SoulLink.Views
         /// </summary>
         public void OnPageActivated()
         {
+            if (_pageActive) return;
+            _pageActive = true;
+            RefreshMojanAvailability();
+        }
+
+        private void ActivateSoulLinkLobby()
+        {
             if (_pageActivity != null) return;
             LobbyApi.LoadFromConfig();
             _pageActivity = new CancellationTokenSource();
@@ -87,11 +104,124 @@ namespace SoulLink.Views
         /// <summary>离开或隐藏大厅时取消待完成的列表请求，只保留在线座位所需的心跳。</summary>
         public void OnPageDeactivated()
         {
+            _pageActive = false;
+            DeactivateSoulLinkLobby();
+            DeactivateMojanLobby();
+        }
+
+        private void DeactivateSoulLinkLobby()
+        {
             StopPolling();
             _pageActivity?.Cancel();
             _pageActivity?.Dispose();
             _pageActivity = null;
         }
+
+        private void RefreshMojanAvailability()
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                if (!Dispatcher.HasShutdownStarted) _ = Dispatcher.InvokeAsync(RefreshMojanAvailability);
+                return;
+            }
+
+            var plugin = DesktopPlugins.Mojan;
+            if (_mojanViewPlugin != null && !ReferenceEquals(_mojanViewPlugin, plugin))
+                DetachMojanLobby();
+
+            bool replacing = plugin == null && DesktopPlugins.IsReplacing && DesktopPlugins.IsSignedIn;
+            MojanTab.Visibility = plugin != null || replacing ? Visibility.Visible : Visibility.Collapsed;
+            if (MojanTab.IsChecked == true)
+                ShowLobby(plugin, replacing);
+            else
+                ShowLobby(null);
+        }
+
+        private void ActivateMojanLobby(SoulLink.Plugins.ISoulLinkDesktopPlugin plugin)
+        {
+            if (_mojanViewActive) return;
+            try
+            {
+                if (!ReferenceEquals(_mojanViewPlugin, plugin))
+                {
+                    MojanHostView.Content = DesktopPlugins.CreateMojanLobbyView(plugin);
+                    _mojanViewPlugin = plugin;
+                }
+
+                _mojanViewActive = true;
+                plugin.SetLobbyViewActive((FrameworkElement)MojanHostView.Content, true);
+            }
+            catch (Exception ex)
+            {
+                DetachMojanLobby();
+                MojanHostView.Content = CreateMojanStatus("无法打开莫酱大厅。");
+                App.AppendErrorLog("LobbyPage.ActivateMojan", ex);
+            }
+        }
+
+        private void DeactivateMojanLobby()
+        {
+            if (!_mojanViewActive) return;
+            _mojanViewActive = false;
+            try
+            {
+                if (MojanHostView.Content is FrameworkElement view)
+                    _mojanViewPlugin?.SetLobbyViewActive(view, false);
+            }
+            catch (Exception ex) { App.AppendErrorLog("LobbyPage.DeactivateMojan", ex); }
+        }
+
+        private void DetachMojanLobby()
+        {
+            DeactivateMojanLobby();
+            MojanHostView.Content = null;
+            _mojanViewPlugin = null;
+        }
+
+        private void LobbySection_Click(object sender, RoutedEventArgs e)
+        {
+            if (!ReferenceEquals(sender, MojanTab))
+            {
+                ShowLobby(null);
+                return;
+            }
+
+            var plugin = DesktopPlugins.Mojan;
+            ShowLobby(plugin, plugin == null && DesktopPlugins.IsReplacing && DesktopPlugins.IsSignedIn);
+        }
+
+        private void ShowLobby(SoulLink.Plugins.ISoulLinkDesktopPlugin? plugin, bool replacing = false)
+        {
+            bool showMojan = plugin != null || replacing;
+            MojanTab.IsChecked = showMojan;
+            SoulLinkTab.IsChecked = !showMojan;
+            MojanHostView.Visibility = showMojan ? Visibility.Visible : Visibility.Collapsed;
+            SoulLinkLobby.Visibility = showMojan ? Visibility.Collapsed : Visibility.Visible;
+            if (replacing)
+                MojanHostView.Content ??= CreateMojanStatus("正在切换莫酱插件版本…");
+            else if (_mojanViewPlugin == null)
+                MojanHostView.Content = null;
+
+            if (!_pageActive) return;
+            if (showMojan)
+            {
+                DeactivateSoulLinkLobby();
+                if (plugin != null) ActivateMojanLobby(plugin);
+            }
+            else
+            {
+                DeactivateMojanLobby();
+                ActivateSoulLinkLobby();
+            }
+        }
+
+        private static TextBlock CreateMojanStatus(string text) => new()
+        {
+            Text = text,
+            Foreground = UiBrush.Get("TextMuted"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
 
         /// <summary>启动房间列表轮询（每 5 秒，走 TickHub）。</summary>
         private void StartPolling()

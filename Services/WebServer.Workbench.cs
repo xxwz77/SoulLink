@@ -19,7 +19,7 @@ public static partial class WebServer
     private static readonly ConcurrentDictionary<string, WorkbenchJob> WorkbenchJobs = new(StringComparer.Ordinal);
 
     private sealed record WorkbenchRequest(string? Kind, string? Id, string? AccountId, string? Revision, JsonElement Item,
-        bool ConfirmMultiple = false);
+        bool ConfirmMultiple = false, string[]? PlanAccounts = null);
     private sealed record ActionDefinition(string Name, string ExePath, string Arguments, ActionKind Kind,
         int DelaySeconds, bool StopBgiFirst, bool CloseGenshin, int StopWaitSeconds, BgiQueueMode BgiQueueMode,
         bool ResumeAfterPreempt);
@@ -151,6 +151,7 @@ public static partial class WebServer
 
     private static object WorkbenchItem(AppConfig config, string kind, string id)
     {
+        if (kind == "mojan") return WorkbenchMojanItem(config, id);
         if (kind == "action" && config.Actions.FirstOrDefault(action => action.Id == id) is { } action &&
             WorkbenchAccount(config, action.AccountId) != null)
             return WorkbenchDetail(EditableAction(action));
@@ -175,6 +176,7 @@ public static partial class WebServer
             {
                 "action" => WorkbenchSaveAction(config, request, request.Item.Deserialize<ActionDefinition>(WorkbenchJson)!),
                 "automation" => WorkbenchSaveFlow(config, request, request.Item.Deserialize<FlowDefinition>(WorkbenchJson)!),
+                "mojan" => WorkbenchSaveMojan(config, request),
                 _ => WorkbenchError("项目类型无效")
             };
         }
@@ -294,6 +296,7 @@ public static partial class WebServer
     private static object WorkbenchStart(AppConfig config, WorkbenchRequest request)
     {
         if (!WorkbenchCanControl(config, request.AccountId)) return WorkbenchError("该账号未开启远控权限");
+        if (request.Kind == "mojan") return WorkbenchStartMojan(config, request);
         var action = request.Kind == "action" ? config.Actions.FirstOrDefault(item => item.Id == request.Id &&
             item.AccountId == request.AccountId) : null;
         var flow = request.Kind == "automation" ? config.Automations.FirstOrDefault(item => item.Id == request.Id &&
@@ -302,6 +305,11 @@ public static partial class WebServer
         if (flow != null && !WorkbenchCanControlFlow(config, flow))
             return WorkbenchError("流程包含未开启远控权限的目标账号");
 
+        return QueueWorkbenchJob(request, next => RunWorkbenchJobAsync(config, next, action, flow));
+    }
+
+    private static object QueueWorkbenchJob(WorkbenchRequest request, Func<WorkbenchJob, Task> run)
+    {
         lock (WorkbenchRunGate)
         {
             foreach (var (id, job) in WorkbenchJobs)
@@ -310,12 +318,12 @@ public static partial class WebServer
                     WorkbenchJobs.TryRemove(id, out _);
             }
             var pending = WorkbenchJobs.Values.FirstOrDefault(job =>
-                job.Result == null && job.Kind == request.Kind && job.ItemId == request.Id);
+                job.Result == null && job.Kind == request.Kind && job.ItemId == request.Id && job.AccountId == request.AccountId);
             if (pending != null) return new { ok = true, runId = pending.Id, message = "正在运行" };
 
             var next = new WorkbenchJob(Guid.NewGuid().ToString("N"), request.Kind!, request.Id!, request.AccountId!);
             WorkbenchJobs[next.Id] = next;
-            _ = Task.Run(() => RunWorkbenchJobAsync(config, next, action, flow));
+            _ = Task.Run(() => run(next));
             return new { ok = true, runId = next.Id, message = "已开始执行" };
         }
     }
@@ -350,6 +358,11 @@ public static partial class WebServer
             App.AppendErrorLog("WorkbenchRun", ex);
             result = new(false, "执行失败，请查看电脑端日志", []);
         }
+        FinishWorkbenchJob(job, result);
+    }
+
+    private static void FinishWorkbenchJob(WorkbenchJob job, WorkbenchResult result)
+    {
         job.FinishedAt = Environment.TickCount64;
         job.Result = result;
     }
@@ -361,5 +374,97 @@ public static partial class WebServer
         var result = job.Result;
         if (result == null) return new { ok = true, finished = false, message = "正在运行" };
         return new { ok = result.Ok, finished = true, message = result.Message, steps = result.Steps };
+    }
+
+    private static string? WorkbenchMojanUser(AppConfig config, string? accountId)
+    {
+        var account = WorkbenchAccount(config, accountId);
+        if (account == null || string.IsNullOrWhiteSpace(account.UserName)) return null;
+        var username = account.UserName;
+        return AccountScope.Accounts(config).Count(item =>
+            string.Equals(item.UserName, username, StringComparison.OrdinalIgnoreCase)) == 1 ? username : null;
+    }
+
+    private static object MojanPluginUnavailable() => WorkbenchError("请在电脑端登录 SoulLink 并启用莫酱插件。");
+
+    private static Func<string, JsonElement, string?, string[], object>? WorkbenchPlanBatch(SoulLink.Plugins.IMojanWorkbenchPlugin plugin)
+        => plugin.GetType().GetMethod("SaveWorkbenchPlans", [typeof(string), typeof(JsonElement), typeof(string), typeof(string[])])
+            ?.CreateDelegate<Func<string, JsonElement, string?, string[], object>>(plugin);
+
+    private static Account[] WorkbenchPlanTargets(AppConfig config)
+    {
+        var targets = AccountScope.Accounts(config).Where(account => !string.IsNullOrWhiteSpace(account.UserName)).ToArray();
+        return targets.All(account => !string.IsNullOrEmpty(account.Id) && WorkbenchCanControl(config, account.Id))
+            && targets.DistinctBy(account => account.UserName, StringComparer.OrdinalIgnoreCase).Count() == targets.Length
+            && targets.DistinctBy(account => account.Id).Count() == targets.Length ? targets : [];
+    }
+
+    private static object WorkbenchMojanItem(AppConfig config, string id)
+    {
+        if (DesktopPlugins.Mojan is not SoulLink.Plugins.IMojanWorkbenchPlugin plugin) return MojanPluginUnavailable();
+        var username = WorkbenchMojanUser(config, id);
+        if (username == null) return WorkbenchError("莫酱账号不可用");
+        var detail = plugin.ReadWorkbench(username);
+        if (WorkbenchPlanBatch(plugin) == null || detail is not JsonElement value ||
+            !value.TryGetProperty("item", out var item) || !value.TryGetProperty("revision", out var revision))
+            return detail;
+        var targets = WorkbenchCanControl(config, id) ? WorkbenchPlanTargets(config) : [];
+        return new { ok = true, item, revision, planAccounts = targets.Select(account => new { account.Id, label = account.Caption }) };
+    }
+
+    private static object WorkbenchSaveMojan(AppConfig config, WorkbenchRequest request)
+    {
+        if (DesktopPlugins.Mojan is not SoulLink.Plugins.IMojanWorkbenchPlugin plugin) return MojanPluginUnavailable();
+        if (request.Id != request.AccountId || WorkbenchMojanUser(config, request.AccountId) is not { } username)
+            return WorkbenchError("莫酱账号已变更");
+        if (request.PlanAccounts is { } confirmed)
+        {
+            var targets = WorkbenchPlanTargets(config);
+            if (targets.Length == 0 || targets.Length != confirmed.Length ||
+                !targets.Select(account => account.Id).ToHashSet(StringComparer.Ordinal).SetEquals(confirmed))
+                return WorkbenchError("会话列表或远控权限已变更，请重新确认。");
+            if (WorkbenchPlanBatch(plugin) is not { } apply)
+                return WorkbenchError("请更新电脑端的莫酱插件后再批量应用。");
+            return apply(username, request.Item, request.Revision, targets.Select(account => account.UserName).ToArray());
+        }
+        return plugin.SaveWorkbench(username, request.Item, request.Revision);
+    }
+
+    private static object WorkbenchStartMojan(AppConfig config, WorkbenchRequest request)
+    {
+        var activation = DesktopPlugins.Activation;
+        if (DesktopPlugins.Mojan is not SoulLink.Plugins.IMojanWorkbenchPlugin plugin || activation == null ||
+            !ReferenceEquals(activation, DesktopPlugins.Activation)) return MojanPluginUnavailable();
+        if (request.Id != request.AccountId || WorkbenchMojanUser(config, request.AccountId) is not { } username)
+            return WorkbenchError("莫酱账号不可用");
+        if (request.Item.ValueKind != JsonValueKind.Object || request.Item.EnumerateObject().Count() != 1 ||
+            !request.Item.TryGetProperty("operation", out var value) || value.ValueKind != JsonValueKind.String)
+            return WorkbenchError("未知的莫酱操作");
+        var operation = value.GetString();
+        if (operation is not ("login" or "disconnect" or "logout" or "online" or "offline" or "update-js")) return WorkbenchError("未知的莫酱操作");
+        return QueueWorkbenchJob(request, job => RunWorkbenchMojanJobAsync(job, username, operation, plugin, activation));
+    }
+
+    private static async Task RunWorkbenchMojanJobAsync(WorkbenchJob job, string username, string operation,
+        SoulLink.Plugins.IMojanWorkbenchPlugin plugin, object activation)
+    {
+        var result = new WorkbenchResult(false, "账号、插件或远控权限已变更", []);
+        bool CanRun() => Application.Current.Dispatcher.Invoke(() =>
+            ReferenceEquals(activation, DesktopPlugins.Activation) &&
+            WorkbenchCanControl(App.Config, job.AccountId) &&
+            string.Equals(WorkbenchMojanUser(App.Config, job.AccountId), username, StringComparison.OrdinalIgnoreCase));
+        try
+        {
+            if (CanRun())
+            {
+                var execution = await plugin.RunWorkbenchAsync(username, operation, CanRun).ConfigureAwait(false);
+                result = new(execution.Ok, execution.Message, []);
+            }
+        }
+        catch (Exception)
+        {
+            result = new(false, "莫酱操作失败，请查看电脑端详情", []);
+        }
+        FinishWorkbenchJob(job, result);
     }
 }

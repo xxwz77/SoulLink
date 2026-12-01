@@ -16,11 +16,21 @@ namespace SoulLink.Views;
 
 public partial class OverviewPage : UserControl
 {
-    private sealed record AccountSummary(string Caption, string Session, string Bgi, bool BgiRunning, string Group,
+    private enum AgentDelivery { Checking, NotDelivered, Connected, Disconnected }
+
+    private sealed record AccountSummary(string Caption, string Session, AgentDelivery Delivery, string Bgi, bool BgiRunning, string Group,
         string Ending = "—", string DogfoodExp = "—", string DogfoodMora = "—", string MoraIncome = "—",
         string Primogems = "—")
     {
-        public string AccessibleName => $"{Caption}，会话{Session}，BetterGI {Bgi}，当前配置组 {Group}，"
+        public string DeliveryText => Delivery switch
+        {
+            AgentDelivery.Connected => "代理在线",
+            AgentDelivery.Disconnected => "投送已断开",
+            AgentDelivery.NotDelivered => "代理未投送",
+            _ => "正在检测代理"
+        };
+        public string SessionDescription => $"Windows 会话{Session} · {DeliveryText}";
+        public string AccessibleName => $"{Caption}，{SessionDescription}，BetterGI {Bgi}，当前配置组 {Group}，"
             + $"今日 A/B 线 {Ending}，狗粮经验汇总 {DogfoodExp}，狗粮摩拉汇总 {DogfoodMora}，今日原石 {Primogems}，今日摩拉总收益 {MoraIncome}";
         public string DogfoodTotals => DogfoodExp == "—" && DogfoodMora == "—" ? "—" : $"{DogfoodExp} / {DogfoodMora}";
         public string MoraAccessibleName => $"{Caption}，今日摩拉总收益 {MoraIncome}，聚焦查看收益构成与明细";
@@ -29,7 +39,7 @@ public partial class OverviewPage : UserControl
     private sealed class AccountRow(string id) : INotifyPropertyChanged
     {
         public string Id { get; } = id;
-        public AccountSummary Summary { get; private set; } = new("", "检测中", "—", false, "—");
+        public AccountSummary Summary { get; private set; } = new("", "检测中", AgentDelivery.Checking, "—", false, "—");
         public event PropertyChangedEventHandler? PropertyChanged;
 
         public void Update(AccountSummary summary)
@@ -196,6 +206,9 @@ public partial class OverviewPage : UserControl
             : !state.HasSession ? "未登录"
             : state.SessionState.Equals("Disc", StringComparison.OrdinalIgnoreCase) ||
                 state.SessionState.Equals("Disconnected", StringComparison.OrdinalIgnoreCase) ? "已断开" : "已登录";
+        AgentDelivery delivery = state == null ? AgentDelivery.Checking
+            : RelayClient.FindLiveForAccount(account, state.SessionId, out bool delivered) != null ? AgentDelivery.Connected
+            : delivered ? AgentDelivery.Disconnected : AgentDelivery.NotDelivered;
         var runtime = BgiRuntimeStatus.ForDisplay(state);
         string group = BgiLogCenter.CurrentGroupForDisplay(state)?.Name
             ?? (runtime is { IsOneDragon: true, ExecutionName.Length: > 0 } ? "一条龙 " + runtime.ExecutionName : "—");
@@ -207,7 +220,7 @@ public partial class OverviewPage : UserControl
             { Running: true } => "执行中",
             _ => running ? "运行中" : state?.HasSession == true ? "未运行" : "—",
         };
-        return new(account.Caption, session, bgi, running, group);
+        return new(account.Caption, session, delivery, bgi, running, group);
     }
 
     private void RefreshSelectedData(Account? account)

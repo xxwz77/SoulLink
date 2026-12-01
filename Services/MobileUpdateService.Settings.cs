@@ -26,6 +26,7 @@ internal static partial class MobileUpdateService
     internal static async Task<object> GetSettingsAsync(string kind, string accountId)
     {
         if (kind is not (Bgi or Routes)) return Error("更新类型无效");
+        if (kind == Routes && !RouteModuleAvailable) return Error(RouteModuleDisabled);
         var request = ReadSettingsRequest(kind, accountId);
         if (request == null) return Error("该账号未配置可用的更新目标");
         var settings = request.Config.Settings;
@@ -91,6 +92,7 @@ internal static partial class MobileUpdateService
     internal static object SaveSettings(string kind, string accountId, string revision, JsonElement fields)
     {
         if (kind is not (Bgi or Routes) || fields.ValueKind != JsonValueKind.Object) return Error("设置格式无效");
+        if (kind == Routes && !RouteModuleAvailable) return Error(RouteModuleDisabled);
         var request = ReadSettingsRequest(kind, accountId);
         if (request == null || !request.Config.Settings.IsRemoteControlEnabledFor(accountId))
             return Error("该账号的更新目标或控制权限不可用");

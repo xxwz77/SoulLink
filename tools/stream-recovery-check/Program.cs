@@ -14,3 +14,16 @@ Check(!q.Offer(6, false, out _, out request) && request, "drained viewer request
 Check(q.Offer(7, true, out _, out _) && q.Offer(8, false, out _, out _) && q.Dequeue() == 7 && q.Dequeue() == 8, "fresh IDR recovers the viewer");
 var other = new ViewerFrameQueue<int>(2, true);
 Check(other.Offer(9, false, out _, out _) && other.Offer(10, true, out dropped, out _) && dropped == 1 && other.Dequeue() == 10, "new IDR supersedes any pending older frames");
+
+var slow = new ViewerFrameQueue<int>(6, false);
+var healthy = new ViewerFrameQueue<int>(6, false);
+Check(slow.Offer(11, true, out _, out _, queuedAt: 100) &&
+    slow.Offer(12, false, out _, out _, queuedAt: 130) &&
+    healthy.Offer(11, true, out _, out _, queuedAt: 320), "viewers queue independent frame chains");
+Check(slow.DropBacklogIfStale(349, 250) == 0 &&
+    slow.DropBacklogIfStale(350, 250) == 2 && slow.Count == 0 &&
+    healthy.DropBacklogIfStale(350, 250) == 0 && healthy.Dequeue() == 11,
+    "old backlog expires at the age budget without affecting the other viewer");
+Check(!slow.Offer(13, false, out _, out request, queuedAt: 351) && request &&
+    slow.Offer(14, true, out _, out _, queuedAt: 360) && slow.Dequeue() == 14,
+    "expired viewers wait for a new keyframe");

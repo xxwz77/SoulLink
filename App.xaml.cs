@@ -180,6 +180,7 @@ namespace SoulLink
             {
                 try { Services.AccountStateCenter.Stop(); } catch { }
                 try { Services.ScheduleRunnerHost.Shutdown(); } catch { }
+                try { Services.DesktopPlugins.Shutdown(); } catch { }
                 try { Services.RouteUpdateSchedulerHost.Shutdown(); } catch { }
                 Services.WindowsTimeCalibration.Stop();
                 // ★ 3.3.45：WebHost.Stop 会一并停掉回环 WebServer 与独立服务子进程，
@@ -765,17 +766,9 @@ namespace SoulLink
                 });
                 App.Breadcrumb("WebHost.Apply dispatched");
                 Services.RemoteLink.StartSaved();
+                Services.DesktopPlugins.Start();
                 CloudUpdater.StartReleaseNotifications();
 
-                // 启动路线更新的定时调度器（与动作调度互不影响）
-                try
-                {
-                    RouteUpdateSchedulerHost.StartOnce();
-                }
-                catch (Exception ex)
-                {
-                    LogBus.Error("启动路线更新定时失败：" + ex.Message);
-                }
             }
 
             App.Breadcrumb("window.Show begin");

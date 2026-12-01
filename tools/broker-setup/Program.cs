@@ -290,9 +290,7 @@ public static class Program
         SyncFile(Path.Combine(sourceDir, "web-index.html"), Path.Combine(root, "web-index.html"));
 
         // 2) 7za.exe：BGI 更新包解压依赖，必须随 exe 一起。
-        string bundled7za = Path.Combine(sourceDir, "tools", "7za.exe");
-        SyncFile(File.Exists(bundled7za) ? bundled7za : Path.Combine(sourceDir, "7za.exe"),
-            Path.Combine(root, "7za.exe"));
+        SyncFile(Path.Combine(sourceDir, "7za.exe"), Path.Combine(root, "7za.exe"));
 
         // 2b) P0-1（3.3.40）：随包 version 标记文件（版本号单行）。agent 由 source 复制而来，
         //      version 必须跟着走，否则单文件发布的 agent 读不到版本 → 投送全线 AGENT_INVALID。

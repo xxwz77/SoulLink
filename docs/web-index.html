@@ -1070,6 +1070,7 @@ body:not(.viewonly) #fpsinfo{display:none !important}
 .run-list-title span{font-weight:400;color:var(--txt3);font-size:12px}
 #ledgerPage .ra-sec-body{padding:12px 14px}
 #ledgerPage .ra-card-bd>.ra-exec+.ra-exec{border-top:1px solid var(--border)}
+/* DESKTOP_PLUGIN_STYLES */
 @media(max-width:960px){.workspace{grid-template-columns:147px minmax(0,1fr)}}
 @media(min-width:741px){.run-detail{position:sticky;top:calc(var(--workspace-header-height) + 14px);
     max-height:calc(100dvh - var(--workspace-header-height) - 30px);overflow:auto}
@@ -1207,6 +1208,7 @@ body:not(.viewonly) #fpsinfo{display:none !important}
   <a href="#/" data-page="overview">总览</a><a data-page="remote">远程</a>
   <a data-page="ledger">运行分析</a><a data-page="earnings">摩拉收益</a>
   <a data-page="miyoushe">米游社</a><a data-page="inventory">背包管理</a><a data-page="tasks">BGI 任务编辑</a>
+<!-- DESKTOP_PLUGIN_NAV -->
 </nav>
 <main>
   <!-- ══ 运行状态总览 ══ -->
@@ -1357,6 +1359,7 @@ body:not(.viewonly) #fpsinfo{display:none !important}
     <div class="sect-t">米游社</div>
     <div id="miyousheBody"></div>
   </div>
+<!-- DESKTOP_PLUGIN_MARKUP -->
   <section id="inventoryPage" hidden aria-label="背包管理">
     <div id="invFilterPanel">
       <div id="invPrimaryFilters" class="inv-primary-filters">
@@ -2073,6 +2076,26 @@ function setPh(msg, showReconn, buttonText = '重新连接', onClick = retryPlay
 }
 
 let liveDiagRequest = null, liveDiagAttempt = null;
+const videoIssueLabels = {
+  agent_unavailable: '找不到当前会话的视频代理',
+  agent_timeout: '等待电脑端视频代理响应超时',
+  agent_unreachable: '电脑端无法连接视频代理',
+  agent_error: '电脑端视频代理发生内部错误',
+  agent_identity: '视频代理与当前 Windows 会话不匹配',
+  agent_auth: '视频代理鉴权失败或当前会话已关闭远控',
+  first_frame_timeout: '视频代理已连接，但未能提供首帧',
+  video_protocol: '电脑端视频代理的协议或视频格式不兼容',
+  keyframe_unavailable: '已收到视频流，但没有可解码的 H.264 关键帧',
+};
+
+function liveResponseIssue(response) {
+  const issue = response.headers.get('X-SoulLink-Video-Issue');
+  if (!Object.hasOwn(videoIssueLabels, issue)) return '';
+  const upstream = Number(response.headers.get('X-SoulLink-Agent-Status'));
+  return videoIssueLabels[issue] + (Number.isInteger(upstream) && upstream >= 100 && upstream <= 599
+    ? '（视频代理 HTTP ' + upstream + '）' : '');
+}
+
 function markLiveDiag(protocol, phase, httpStatus) {
   if (!liveDiagAttempt || liveDiagAttempt.protocol !== protocol || phase === '等待 HTTP 响应') {
     liveDiagAttempt = { protocol, started: performance.now(), httpStatus: null, phase };
@@ -2122,18 +2145,33 @@ async function refreshLiveDiag() {
       ['agent_rejected', '视频代理拒绝请求或身份核验失败'],
       ['agent_disabled', '视频代理的网页远控已关闭'],
       ['waiting_capture', '视频代理在线，等待屏幕画面'],
+      ['capture_error', '电脑端无法初始化抓屏'],
       ['capturing', '抓屏有近期视频输出'],
       ['waiting_encode', '已进入编码阶段，等待视频输出'],
       ['encoding', '编码器有近期视频输出'],
-      ['encode_error', '云端视频管线发生错误'],
+      ['encode_error', '电脑端视频编码发生错误'],
     ]);
     if (liveDiagRequest !== request || !$('liveDiag').open) return;
     const size = data.captureWidth > 0 && data.captureHeight > 0 ? data.captureWidth + ' × ' + data.captureHeight : '';
+    const health = data.health;
+    const encoder = new Map([
+      ['NVENC-SDK', 'NVIDIA NVENC 硬编'],
+      ['MF-Frame-H264-HW', 'Windows H.264 硬编'],
+      ['MF-Frame-H264-SW', 'Windows H.264 软编'],
+    ]).get(health?.encoder);
+    const metric = (label, value, unit = '') => Number.isSafeInteger(value) && value >= 0
+      ? label + ' ' + value + unit : '';
     host.textContent = [
-      labels.get(data.stage) || '收到电脑端状态，暂无法识别阶段',
+      data.stage === 'agent_rejected' && data.agentHttpStatus >= 500
+        ? '电脑端视频代理发生内部错误'
+        : labels.get(data.stage) || '收到电脑端状态，暂无法识别阶段',
       [data.captureBackend, size, Number.isFinite(data.actualFps) && data.actualFps > 0
         ? data.actualFps.toFixed(1) + ' FPS' : '',
       Number.isInteger(data.agentHttpStatus) ? '代理 HTTP ' + data.agentHttpStatus : ''].filter(Boolean).join(' · '),
+      [encoder, metric('管线首个关键帧', health?.firstFrameMs, ' ms')].filter(Boolean).join(' · '),
+      [metric('抓屏未返回帧', health?.captureMisses, ' 次'), metric('编码无输出', health?.encoderWaits, ' 次')].filter(Boolean).join(' · '),
+      [metric('发送队列等待', health?.queueAgeMs, ' ms'), metric('最高', health?.queuePeakMs, ' ms'),
+        metric('积压丢弃', health?.queueDrops, ' 帧')].filter(Boolean).join(' · '),
     ].filter(Boolean).join('\n');
   } catch (error) {
     if (liveDiagRequest === request && $('liveDiag').open) {
@@ -2418,7 +2456,8 @@ async function startFmp4() {
     const response = await fetch(base + '/fmp4', { headers, signal, cache: 'no-store', credentials: 'same-origin' });
     awaitingResponse = false;
     if (!isCurrent()) { response.body?.cancel().catch(() => {}); return; }
-    markLiveDiag('fMP4', response.ok ? '等待初始化分片' : 'HTTP 请求未成功', response.status);
+    const issue = liveResponseIssue(response);
+    markLiveDiag('fMP4', response.ok ? '等待初始化分片' : issue || 'HTTP 请求未成功', response.status);
     if (response.status === 401) { stopFmp4(); offerFmp4Login(); return; }
     if (response.status === 403) {
       stopLive();
@@ -2427,11 +2466,12 @@ async function startFmp4() {
     }
     if (response.status === 409) {
       stopFmp4();
-      offerLiveRefresh('当前会话或代理已变更，请刷新页面后重试。');
+      offerLiveRefresh(issue || '当前会话或代理已变更，请刷新页面后重试。');
       return;
     }
     if (!response.ok) {
-      fail('直播暂不可用（HTTP ' + response.status + '）', response.status === 408 || response.status === 429 || response.status >= 500);
+      fail(issue || '视频请求失败（HTTP ' + response.status + '）',
+        response.status === 408 || response.status === 429 || response.status >= 500);
       return;
     }
     const codec = response.headers.get('X-SoulLink-Codec') || '';
@@ -2928,14 +2968,15 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
         clearTimeout(firstByteTimer);
       }
       if (myGen !== h264Gen || !canPlayLive()) { resp.body?.cancel().catch(() => {}); return; }
-      markLiveDiag('H.264', resp.ok ? '等待关键帧' : 'HTTP 请求未成功', resp.status);
+      const issue = liveResponseIssue(resp);
+      markLiveDiag('H.264', resp.ok ? '等待关键帧' : issue || 'HTTP 请求未成功', resp.status);
       if (resp.status === 403) {
         resp.body?.cancel().catch(() => {});
         stopLive();
         setPh('网页远控已关闭或没有观看权限。', false);
         return;
       }
-      if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status);
+      if (!resp.ok || !resp.body) throw new Error(issue || '视频请求失败（HTTP ' + resp.status + '）');
       reader = resp.body.getReader();
 
       // ── 拉流自愈：无数据超时 → 断流重连（2026-11-23）──
@@ -6284,6 +6325,7 @@ function hideFuncPages() {
   const lp = $('ledgerPage'); if (lp) lp.style.display = 'none';
   const ep = $('earningsPage'); if (ep) ep.style.display = 'none';
   const mp = $('miyoushePage'); if (mp) mp.style.display = 'none';
+  for (const plugin of desktopPluginPages.values()) plugin.hide();
   $('inventoryPage').hidden = true;
   $('invHeader').hidden = true;
 }
@@ -7849,6 +7891,9 @@ function wireMiyoushe(u, settings, current) {
     };
   });
 }
+const desktopPluginPages = new Map();
+/* DESKTOP_PLUGIN_SCRIPT */
+
 // ── 总览（#/）────────────────────────────────────────────────
 function showOverview() {
   hideRemoteUi();
@@ -8733,6 +8778,7 @@ new MutationObserver(drawInventoryHistory).observe(document.documentElement, {at
 
 // ── 路由分发 ─────────────────────────────────────────────────
 function route() {
+  for (const plugin of desktopPluginPages.values()) plugin.stop();
   if (workspacePage === 'inventory') {
     inventory.load?.abort();
     inventory.load = null;
@@ -8762,6 +8808,7 @@ function route() {
   if (page === 'ledger') { showLedger(decodeURIComponent((parts[1] || '').split('?')[0])); return; }
   if (page === 'earnings') { showEarnings(id); return; }
   if (page === 'miyoushe') { showMiyoushe(id); return; }
+  if (desktopPluginPages.has(page)) { desktopPluginPages.get(page).show(id); return; }
   if (page === 'inventory') { showInventory(id); return; }
   showOverview();
 }
@@ -8771,6 +8818,7 @@ const eb = $('earningsBack'); if (eb) eb.onclick = () => { location.hash = '#/';
 const mb = $('miyousheBack'); if (mb) mb.onclick = () => { location.hash = '#/'; };
 window.addEventListener('hashchange', route);
 document.addEventListener('visibilitychange', () => {
+  for (const plugin of desktopPluginPages.values()) plugin.visibilityChanged();
   if (!overviewVisible) return;
   stopOverviewRefresh();
   if (!document.hidden) loadUsers();

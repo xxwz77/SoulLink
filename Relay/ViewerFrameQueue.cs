@@ -7,7 +7,7 @@ namespace SoulLink.Relay;
 internal sealed class ViewerFrameQueue<T>
 {
     private readonly int _capacity;
-    private readonly Queue<T> _pending = new();
+    private readonly Queue<(T Frame, long QueuedAt)> _pending = new();
     private bool _waitingForIdr;
     internal int Count => _pending.Count;
 
@@ -17,7 +17,7 @@ internal sealed class ViewerFrameQueue<T>
         _waitingForIdr = !hasInitialIdr;
     }
 
-    internal bool Offer(T frame, bool idr, out int dropped, out bool requestIdr)
+    internal bool Offer(T frame, bool idr, out int dropped, out bool requestIdr, long queuedAt = 0)
     {
         dropped = 0;
         requestIdr = false;
@@ -36,9 +36,18 @@ internal sealed class ViewerFrameQueue<T>
             requestIdr = _pending.Count == 0;
             return false;
         }
-        _pending.Enqueue(frame);
+        _pending.Enqueue((frame, queuedAt));
         return true;
     }
 
-    internal T Dequeue() => _pending.Dequeue();
+    internal int DropBacklogIfStale(long now, long maxAgeMs)
+    {
+        if (!_pending.TryPeek(out var oldest) || now - oldest.QueuedAt < maxAgeMs) return 0;
+        int count = _pending.Count;
+        _pending.Clear();
+        _waitingForIdr = true;
+        return count;
+    }
+
+    internal T Dequeue() => _pending.Dequeue().Frame;
 }

@@ -38,14 +38,14 @@ internal sealed class WebAgentConnection
         return request;
     }
 
-    internal async Task<JsonDocument> ReadInfoAsync(CancellationToken ct)
+    internal async Task<(int Status, JsonDocument Info)> ReadInfoAsync(CancellationToken ct)
     {
         using var request = CreateRequest(HttpMethod.Get, "api/info");
         using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseContentRead, ct)
             .ConfigureAwait(false);
-        return response.IsSuccessStatusCode
+        return ((int)response.StatusCode, response.IsSuccessStatusCode
             ? JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false))
-            : null;
+            : null);
     }
 
     internal async Task RequestIdrAsync(CancellationToken ct)

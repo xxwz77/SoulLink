@@ -26,7 +26,7 @@ namespace SoulLink.Relay
         private sealed class Viewer
         {
             public readonly object Sync = new();
-            public readonly ViewerFrameQueue<(byte[] Nal, DateTime At)> Pending;
+            public readonly ViewerFrameQueue<(byte[] Nal, long QueuedAt)> Pending;
             public Viewer(bool hasInitialIdr) => Pending = new(ViewerQueueDepthValue, hasInitialIdr);
             public readonly SemaphoreSlim FrameReady = new(0, 1);
             public bool Closed;
@@ -34,7 +34,9 @@ namespace SoulLink.Relay
             public void Signal() { if (FrameReady.CurrentCount == 0) FrameReady.Release(); }
         }
 
-        private static IScreenCapture Capture = CreateCapture();
+        // Only create a backend when video starts. A capture failure must leave controls and diagnostics usable.
+        private static IScreenCapture? _capture;
+        private static IScreenCapture Capture => _capture!;
         private static readonly object Gate = new();
         private static readonly List<VideoFrame> Ring = new();
 
@@ -52,6 +54,7 @@ namespace SoulLink.Relay
         private static int _sessionId;
         private static string _status = "idle";
         private static string _lastError = "";
+        private static bool _captureInitializationFailed;
         private static long _totalFrames;
         private static int _width, _height;
         private static int _nextViewerId;
@@ -92,6 +95,10 @@ namespace SoulLink.Relay
         private static int _viewerQueueDepthMax;      // ★ P0 队列优化：入队瞬间观众队列最大深度（可观测）
         private static long _queueAgeMs;              // ★ P0 队列优化：最近一次出队帧龄（服务端队列等待）
         private static long _queueAgeMaxMs;           // ★ P0 队列优化：出队帧龄历史最大
+        private static long _healthStartMs, _healthCaptureAt, _healthCaptureMisses, _healthEncoderWaits, _healthQueueDrops;
+        private static string? _healthEncoder;
+        private static long? _healthFirstFrameMs;
+        private static bool _healthObservedQueue;
         // ★ P0（2026-11-24）：保活节拍可调（SOULLINK_KEEPALIVE_MS，1~2000，默认 250=4fps）。
         //   原 500（2fps）：静止画面「兜底出帧」最坏延迟 500ms——对秒表类低频跳变内容，
         //   当 DDA 事件驱动帧未覆盖时（真静止）用户要等保活帧才看到更新。降到 250 减半最坏等待。
@@ -106,6 +113,7 @@ namespace SoulLink.Relay
         /// <summary>每个观众的积压上限。超过上限后，下一段数据从完整 IDR 开始。</summary>
         private const int ViewerQueueDepth = 2;
         private static readonly int ViewerQueueDepthValue = ReadQueueDepth();
+        private const int ViewerQueueMaxAgeMs = 250;
 
         private static int ReadQueueDepth()
         {
@@ -150,7 +158,18 @@ namespace SoulLink.Relay
         }
 
         /// <summary>接收运行时编码参数；不改变录像/直播生命周期，不重建 agent 或 viewer。</summary>
-        public static string CaptureBackend { get { lock (Gate) return Capture.Name; } }
+        public static string CaptureBackend { get { lock (Gate) return CaptureBackendName; } }
+
+        private static string CaptureBackendName => _capture?.Name ?? (_captureMode switch
+        {
+            3 => "BitBlt",
+#if WGC
+            2 => "WGC",
+#else
+            2 => "BitBlt",
+#endif
+            _ => "DXGI-DDA"
+        });
 
         /// <summary>★ P0-A(D24)：最近一次抓屏降级原因（"" = 当前在首选后端）。供 /api/info 扩展使用。</summary>
         public static string CaptureFallbackReason { get { lock (Gate) return _captureFallbackReason; } }
@@ -179,15 +198,9 @@ namespace SoulLink.Relay
             lock (Gate)
             {
                 width = _width; height = _height;
-                switch (Capture)
-                {
-                    case DxgiDdaCapture dda: originX = dda.CaptureOriginX; originY = dda.CaptureOriginY; break;
-#if WGC
-                    case WgcCapture wgc: originX = wgc.CaptureOriginX; originY = wgc.CaptureOriginY; break;
-#endif
-                    case BitBltCapture b: originX = b.CaptureOriginX; originY = b.CaptureOriginY; break;
-                    default: originX = 0; originY = 0; break;
-                }
+                var capture = _capture;
+                originX = capture?.CaptureOriginX ?? 0;
+                originY = capture?.CaptureOriginY ?? 0;
                 return width > 0 && height > 0;
             }
         }
@@ -221,9 +234,17 @@ namespace SoulLink.Relay
             }
         }
 
-        private static IScreenCapture CreateCapture()
+        private static IScreenCapture CreateCapture(out string fallbackReason)
         {
-            return CreateCapture(_captureMode);
+            int mode = _captureMode;
+            fallbackReason = "";
+            try { return CreateCapture(mode); }
+            catch (Exception ex) when (mode == 0)
+            {
+                fallbackReason = "DXGI-DDA 初始化失败";
+                RelayAgent.LogQuiet("[capture] " + ex);
+                return CreateFallbackCapture(ref fallbackReason);
+            }
         }
 
         private static IScreenCapture CreateCapture(int mode)
@@ -243,6 +264,52 @@ namespace SoulLink.Relay
 #endif
                 default:  // 0 = auto：DDA → WGC → BitBlt
                     return new DxgiDdaCapture();
+            }
+        }
+
+        private static IScreenCapture CreateFallbackCapture(ref string reason)
+        {
+#if WGC
+            try { return new WgcCapture(); }
+            catch (Exception ex)
+            {
+                reason += "；WGC 初始化失败";
+                RelayAgent.LogQuiet("[capture] " + ex);
+            }
+#endif
+            return new BitBltCapture();
+        }
+
+        private static bool TryInitializeCapture(out string message)
+        {
+            try
+            {
+                _capture = CreateCapture(out string fallbackReason);
+                if (fallbackReason.Length > 0) ApplyCaptureFallback(fallbackReason);
+                lock (Gate)
+                {
+                    _captureInitializationFailed = false;
+                    _lastError = "";
+                    if (fallbackReason.Length == 0)
+                    {
+                        _captureFallbackReason = "";
+                        _captureFallbackAtUtc = default;
+                    }
+                }
+                message = "";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                message = "采集后端初始化失败";
+                lock (Gate)
+                {
+                    _captureInitializationFailed = true;
+                    _status = "error";
+                    _lastError = message;
+                }
+                RelayAgent.LogQuiet("[capture] " + message + Environment.NewLine + ex);
+                return false;
             }
         }
 
@@ -292,8 +359,7 @@ namespace SoulLink.Relay
             }
 
             // ── 起播探测：DDA → WGC → BitBlt ──
-            // ★ DDA 探测：DxgiDdaCapture 构造时即尝试 DuplicateOutput，失败抛异常
-            //   → 降级 WGC；WGC 无首帧 → 降级 BitBlt。
+            // DDA 在首次抓帧时建立 DuplicateOutput，失败后尝试 WGC，再降级 BitBlt。
             if (Capture is DxgiDdaCapture dda)
             {
                 if (_probeClock == null) { _probeClock = Stopwatch.StartNew(); _probeSeeded = false; }
@@ -335,16 +401,9 @@ namespace SoulLink.Relay
                 }
                 RelayAgent.LogQuiet("[capture] DXGI-DDA 降级：" + reason);
                 dda.Dispose();
-                _probeClock = null;
-                _captureSwapGeneration++;
-                lock (Gate) { _captureFallbackReason = SanitizePipe(reason); _captureFallbackAtUtc = DateTime.UtcNow; }
-#if WGC
-                Capture = new WgcCapture();
+                _capture = CreateFallbackCapture(ref reason);
+                ApplyCaptureFallback(reason);
                 return CaptureBgraWithProbe(out width, out height);
-#else
-                FallbackToBitBlt(reason);
-                return Capture.CaptureBgra(out width, out height);
-#endif
             }
 #if WGC
             if (Capture is WgcCapture wgc)
@@ -398,14 +457,15 @@ namespace SoulLink.Relay
         private static byte[]? TryAdoptDdaBackend(out int width, out int height)
         {
             width = 0; height = 0;
-            var candidate = new DxgiDdaCapture();
+            DxgiDdaCapture? candidate = null;
             try
             {
+                candidate = new DxgiDdaCapture();
                 byte[]? frame = candidate.CaptureBgra(out width, out height);
                 if (frame != null && frame.Length > 0 && candidate.IsActive)
                 {
                     Capture.Dispose();
-                    Capture = candidate;
+                    _capture = candidate;
                     _captureSwapGeneration++;
                     lock (Gate) { _captureFallbackReason = ""; _captureFallbackAtUtc = default; }
                     RelayAgent.LogQuiet("[capture] 周期重试成功，回到 DXGI-DDA（" + width + "x" + height + "）");
@@ -416,7 +476,7 @@ namespace SoulLink.Relay
             {
                 RelayAgent.LogQuiet("[capture] 周期重试 DDA 失败：" + ex.GetType().Name + "：" + ex.Message);
             }
-            candidate.Dispose();
+            candidate?.Dispose();
             return null;
         }
 
@@ -425,14 +485,15 @@ namespace SoulLink.Relay
         private static byte[]? TryAdoptWgcBackend(out int width, out int height)
         {
             width = 0; height = 0;
-            var candidate = new WgcCapture();
+            WgcCapture? candidate = null;
             try
             {
+                candidate = new WgcCapture();
                 byte[]? frame = candidate.CaptureBgra(out width, out height);
                 if (frame != null && frame.Length > 0 && candidate.IsActive && candidate.FrameSequence > 0)
                 {
                     Capture.Dispose();
-                    Capture = candidate;
+                    _capture = candidate;
                     _captureSwapGeneration++;
                     RelayAgent.LogQuiet("[capture] 周期重试成功，回到 WGC（" + width + "x" + height + "）");
                     return frame;
@@ -442,7 +503,7 @@ namespace SoulLink.Relay
             {
                 RelayAgent.LogQuiet("[capture] 周期重试 WGC 失败：" + ex.GetType().Name + "：" + ex.Message);
             }
-            candidate.Dispose();
+            candidate?.Dispose();
             return null;
         }
 #endif
@@ -451,12 +512,17 @@ namespace SoulLink.Relay
         /// 不再永久锁死：_nextGpuRetryAt 保证之后周期性重试 GPU 后端。</summary>
         private static void FallbackToBitBlt(string reason)
         {
+            Capture.Dispose();
+            _capture = new BitBltCapture();
+            ApplyCaptureFallback(reason);
+        }
+
+        private static void ApplyCaptureFallback(string reason)
+        {
             string clean = SanitizePipe(reason);
             if (clean.Length == 0) clean = "未知原因";
-            RelayAgent.LogQuiet("[capture] 降级 BitBlt 临时兜底：" + clean + "（每 " + GpuRetrySeconds + "s 自动重试 GPU 后端）");
-            Capture.Dispose();
-            Capture = new BitBltCapture();
-            _captureProbeComplete = true;
+            _captureProbeComplete = Capture is BitBltCapture;
+            RelayAgent.LogQuiet("[capture] 降级 " + Capture.Name + "：" + clean);
             _probeClock = null;
             _backendDeadStreak = 0;
             _captureSwapGeneration++;
@@ -481,19 +547,8 @@ namespace SoulLink.Relay
                 string reason = dda.LastError.Length > 0 ? dda.LastError : "DDA 停止出帧";
                 RelayAgent.LogQuiet("[capture] DDA 运行期失败，重新进入降级链：" + reason);
                 dda.Dispose();
-                _probeClock = null;
-                _backendDeadStreak = 0;
-                lock (Gate) { _captureFallbackReason = SanitizePipe(reason); _captureFallbackAtUtc = DateTime.UtcNow; }
-#if WGC
-                _captureProbeComplete = false;
-                _captureSwapGeneration++;
-                Capture = new WgcCapture();
-#else
-                Capture = new BitBltCapture();
-                _captureProbeComplete = true;
-                _captureSwapGeneration++;
-                _nextGpuRetryAt = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * (double)GpuRetrySeconds);
-#endif
+                _capture = CreateFallbackCapture(ref reason);
+                ApplyCaptureFallback(reason);
                 return;
             }
 #if WGC
@@ -513,7 +568,7 @@ namespace SoulLink.Relay
         /// <summary>距下一次 GPU 后端重试的毫秒数（仅当前处于兜底/降级后端时有意义，DDA 上恒 0）。</summary>
         private static long GpuRetryCountdown()
         {
-            if (Capture is DxgiDdaCapture) return 0;
+            if (_capture == null || _capture is DxgiDdaCapture) return 0;
             long remain = _nextGpuRetryAt - Stopwatch.GetTimestamp();
             return remain > 0 ? remain * 1000 / Stopwatch.Frequency : 0;
         }
@@ -555,7 +610,7 @@ namespace SoulLink.Relay
             return null!;
         }
 
-        private static IFrameH264Encoder CreateEncoder(int ew, int eh, int fps, VideoParameters parameters)
+        private static IFrameH264Encoder CreateEncoder(int ew, int eh, int fps, VideoParameters parameters, bool useMfSoftware)
         {
             string raw = Environment.GetEnvironmentVariable("SOULLINK_ENCODER_MODE") ?? "";
             int mode = int.TryParse(raw, out int m) ? m : 0;
@@ -578,7 +633,7 @@ namespace SoulLink.Relay
                     throw new InvalidOperationException("SOULLINK_ENCODER_MODE=1 强制 NVENC，但 NVENC 不可用：" + nvFail);
             }
 
-            var mf = TryInitializeCandidate(new MfFrameEncoder(), ew, eh, fps, parameters, out string mfFail);
+            var mf = TryInitializeCandidate(new MfFrameEncoder(useMfSoftware), ew, eh, fps, parameters, out string mfFail);
             if (mf != null) return mf;
             throw new InvalidOperationException("H.264 编码器初始化失败：" + mfFail);
         }
@@ -620,10 +675,27 @@ namespace SoulLink.Relay
             {
                 lock (Gate)
                 {
+                    if (_captureInitializationFailed) return "capture_error";
+                    if (_status == "error") return "encode_error";
                     if (_worker?.IsAlive != true) return "waiting_capture";
-                    if (Ring.Count > 0 && (DateTime.UtcNow - Ring[^1].At).TotalSeconds <= 5) return "capturing";
-                    return _lastCaptureAt != default && (DateTime.UtcNow - _lastCaptureAt).TotalSeconds <= 5
+                    if (Ring.Count > 0 && (DateTime.UtcNow - _lastNalAt).TotalSeconds <= 5) return "capturing";
+                    var lastFrame = Interlocked.Read(ref _healthCaptureAt);
+                    return lastFrame != 0 && Environment.TickCount64 - lastFrame <= 5000
                         ? "waiting_encode" : "waiting_capture";
+                }
+            }
+        }
+
+        internal static StreamHealthSnapshot? Health
+        {
+            get
+            {
+                lock (Gate)
+                {
+                    if (_healthStartMs == 0) return null;
+                    return new(_healthEncoder, _healthFirstFrameMs,
+                        Interlocked.Read(ref _healthCaptureMisses), Interlocked.Read(ref _healthEncoderWaits), _healthQueueDrops,
+                        _healthObservedQueue ? _queueAgeMs : null, _healthObservedQueue ? _queueAgeMaxMs : null);
                 }
             }
         }
@@ -657,7 +729,7 @@ namespace SoulLink.Relay
                 return (_worker?.IsAlive == true ? "running" : "stopped") + "|fps=" + _fps + "|quality=" + _quality
                     + "|frames=" + Ring.Count + "|bytes=" + bytes + "|total=" + _totalFrames
                     + "|size=" + _width + "x" + _height + "|session=" + _sessionId
-                    + "|capture=" + Capture.Name + "|codec=H264|viewers=" + Viewers.Count
+                    + "|capture=" + CaptureBackendName + "|codec=H264|viewers=" + Viewers.Count
                     + "|pipelineRunning=" + (_worker?.IsAlive == true ? 1 : 0)
                     + "|recording=" + (_recordRequested ? 1 : 0)
                     + "|currentFps=" + _fps
@@ -682,9 +754,10 @@ namespace SoulLink.Relay
         {
             lock (Gate)
             {
+                if (!StartCore(fps, quality, keepSeconds, sessionId, out message)) return false;
                 _recordRequested = true;
                 RecomputeLifecycle();
-                return StartCore(fps, quality, keepSeconds, sessionId, out message);
+                return true;
             }
         }
 
@@ -701,7 +774,13 @@ namespace SoulLink.Relay
                     message = "共享 H.264 管线已在运行，" + _fps + "fps，观众=" + Viewers.Count;
                     return true;
                 }
-                Capture = CreateCapture();
+                _healthStartMs = Environment.TickCount64;
+                _healthCaptureAt = _healthCaptureMisses = _healthEncoderWaits = _healthQueueDrops = 0;
+                _healthEncoder = null;
+                _healthFirstFrameMs = null;
+                _healthObservedQueue = false;
+                _queueAgeMs = _queueAgeMaxMs = 0;
+                if (!TryInitializeCapture(out message)) return false;
                 _captureSwitchRequested = false;
                 _stopRequested = false;
                 _status = "recording";
@@ -771,6 +850,8 @@ namespace SoulLink.Relay
             IFrameH264Encoder? encoder = null;
             GpuShaderConverter? gpuConverter = null;   // ★ P0-F：PS 着色器零拷贝转换器（与 encoder 同生命周期，取代 VideoProcessor 方案）
             int encodedWidth = 0, encodedHeight = 0;
+            bool waitingForMfKeyFrame = false;
+            bool useMfSoftware = false;
             long frameIndex = 0;
             byte[]? previousBgra = null;
             byte[]? nv12Buffer = null;
@@ -796,11 +877,12 @@ namespace SoulLink.Relay
                         if (version != appliedCaptureVersion)
                         {
                             RelayAgent.LogQuiet("[capture] worker 热切后端 → mode=" + _captureMode);
-                            Capture.Dispose(); _probeClock = null; _captureProbeComplete = false;
+                            Capture.Dispose(); _capture = null;
+                            _probeClock = null; _captureProbeComplete = false;
                             _captureSwapGeneration++;
                             _nvencUnavailable = false;   // ★ P0-G：显式热切后端时重置 NVENC 可用性标记，允许重试
-                            lock (Gate) { _captureFallbackReason = ""; _captureFallbackAtUtc = default; }
-                            Capture = CreateCapture();
+                            useMfSoftware = false;
+                            if (!TryInitializeCapture(out _)) return;
                             encoder?.Dispose(); encoder = null;
                             gpuConverter?.Dispose(); gpuConverter = null;
                             frameIndex = 0; previousBgra = null; previousFrameSeq = -1;
@@ -928,6 +1010,7 @@ namespace SoulLink.Relay
                                             var zFrame = new VideoFrame { Nal = zNal, At = DateTime.Now, KeyFrame = IsKeyFrame(zNal) };
                                             lock (Gate)
                                             {
+                                                Interlocked.Exchange(ref _healthCaptureAt, Environment.TickCount64);
                                                 Ring.Add(zFrame);
                                                 _totalFrames++;
                                                 _captureMs = 0; _convertMs = 0; _encodeMs = 0;   // 零拷贝：CPU 段为 0
@@ -1018,6 +1101,7 @@ namespace SoulLink.Relay
                     long captureMs = frameStart.ElapsedMilliseconds;
                     if (bgra == null || width <= 0 || height <= 0)
                     {
+                        Interlocked.Increment(ref _healthCaptureMisses);
                         lock (Gate) { _status = "waiting"; if (_probeClock == null) _lastError = "抓屏没有返回原始帧"; }
                         // ★ P0-A：探测窗口/静止桌面期间抓屏为 null 时，按需 IDR 不能被吞掉——
                         //   重新置位 _forceKeyFrame，下一拍继续尝试强制出帧（新观众首帧不挂死）。
@@ -1031,6 +1115,7 @@ namespace SoulLink.Relay
                         IdleWait();
                         continue;
                     }
+                    Interlocked.Exchange(ref _healthCaptureAt, Environment.TickCount64);
                     if (forceKeyFrame && encoder != null)
                     {
                         if (encoder is NvencSdkEncoder)
@@ -1038,9 +1123,9 @@ namespace SoulLink.Relay
                             // NVENC 精确按需 IDR：不重建，下一帧 FORCEIDR
                             encoder.RequestKeyFrame();
                         }
-                        else
+                        else if (!waitingForMfKeyFrame)
                         {
-                            // MF 无精确 IDR：Dispose 重建，首帧必 IDR
+                            // MF 无精确 IDR。只重建一次，之后继续向同一实例喂帧，直到它产出关键帧。
                             encoder.Dispose();
                             encoder = null;
                             frameIndex = 0;
@@ -1078,7 +1163,7 @@ namespace SoulLink.Relay
                     //   松手瞬间桌面静止 → 直接 continue → **inputTrigger 被白白消费掉**。
                     //   → 表现：点了没反应、松手不落位、要等 250ms 保温帧。
                     //   inputTrigger 是一次性标志，放行一次即止，**不会**破坏静止省 CPU 语义。
-                    if (!forceKeyFrame && !desktopChanged && !keepaliveDue && !inputTrigger)
+                    if (!forceKeyFrame && !waitingForMfKeyFrame && !desktopChanged && !keepaliveDue && !inputTrigger)
                     {
                         _skippedStaticFrames++;
                         IdleWait();
@@ -1095,7 +1180,10 @@ namespace SoulLink.Relay
                         previousBgra = null;
                         encoder?.Dispose();
                         gpuConverter?.Dispose(); gpuConverter = null;
-                        encoder = CreateEncoder(ew, eh, fps, parameters);
+                        encoder = CreateEncoder(ew, eh, fps, parameters, useMfSoftware);
+                        waitingForMfKeyFrame = encoder is MfFrameEncoder;
+                        useMfSoftware |= encoder is MfFrameEncoder { UsingSoftware: true };
+                        frameIndex = 0;
                         applied = parameters; appliedVersion = parameterVersion;
                         encodedWidth = ew; encodedHeight = eh;
                         // ★ P0-F 零拷贝伴生：编码器是 NVENC SDK 且抓屏源同为 NVIDIA（同 GPU）时创建 PS 着色器
@@ -1127,7 +1215,7 @@ namespace SoulLink.Relay
                             + "(" + GpuAdapter.VendorHex(captureVendor) + "); 编码器=" + encoder.Name
                             + "; 同GPU=" + (captureVendor == GpuAdapter.NvidiaVendorId && encoder is NvencSdkEncoder ? "true" : "false")
                             + "; 零拷贝=" + (gpuConverter != null ? "可用" : "禁用"));
-                        lock (Gate) { _width = ew; _height = eh; _configuredBitrate = encoder.ConfiguredBitrateKbps; _negotiatedBitrate = encoder.NegotiatedBitrateKbps; }
+                        lock (Gate) { _healthEncoder = encoder.Name; _width = ew; _height = eh; _configuredBitrate = encoder.ConfiguredBitrateKbps; _negotiatedBitrate = encoder.NegotiatedBitrateKbps; }
                     }
 
                     var convertStart = Stopwatch.StartNew();
@@ -1135,12 +1223,21 @@ namespace SoulLink.Relay
                     long convertMs = convertStart.ElapsedMilliseconds;
                     var encodeStart = Stopwatch.StartNew();
                     byte[]? nal = encoder.EncodeNv12(nv12Buffer, frameIndex * 1_000_000L / fps);
+                    if (!useMfSoftware && encoder is MfFrameEncoder { UsingSoftware: true })
+                    {
+                        useMfSoftware = true;
+                        waitingForMfKeyFrame = true;
+                        lock (Gate) _healthEncoder = encoder.Name;
+                        RelayAgent.LogQuiet("[video] 已切换至软件 H.264，等待新关键帧");
+                    }
                     long encodeMs = encodeStart.ElapsedMilliseconds;
                     _lastEncodeAt = DateTime.UtcNow;
-                    if (nal != null && nal.Length > 0)
+                    bool keyFrame = nal is { Length: > 0 } && IsKeyFrame(nal);
+                    if (keyFrame) waitingForMfKeyFrame = false;
+                    if (!waitingForMfKeyFrame && nal is { Length: > 0 })
                     {
                         frameIndex++; _noNalFrames = 0; _lastNalAt = DateTime.UtcNow;
-                        var frame = new VideoFrame { Nal = nal, At = DateTime.Now, KeyFrame = IsKeyFrame(nal) };
+                        var frame = new VideoFrame { Nal = nal, At = DateTime.Now, KeyFrame = keyFrame };
                         lock (Gate)
                         {
                             Ring.Add(frame);
@@ -1164,13 +1261,9 @@ namespace SoulLink.Relay
                     if (nal == null || nal.Length == 0)
                     {
                         _noNalFrames++;
-                        // ★ P0 死锁修复：MF 编码器需连续多帧才吐首个 IDR（AgentWebServer.cs:413 注释自证），
-                        //   但 _forceKeyFrame 是「一次性」标志，首帧喂给 MF 后即归零；静止画面第二帧起命中
-                        //   :461 的 !forceKeyFrame && !desktopChanged 直接 continue，不再喂帧 → MF 永远凑不齐
-                        //   输入帧 → Ring 永不产帧 → 首帧 25s 超时 503。
-                        //   修复：本帧若因 forceKeyFrame（按需 IDR）进入编码却仍未产出 NAL，重新置位 
-                        //   _forceKeyFrame，让下一轮继续强制喂帧，直到 MF 吐出首个 IDR（受 nextAt fps 节流约束不超速）。
-                        if (forceKeyFrame) { lock (Gate) { _forceKeyFrame = true; } }
+                        if (!waitingForMfKeyFrame) Interlocked.Increment(ref _healthEncoderWaits);
+                        // MF 等待状态会按正常帧率继续喂帧。NVENC 的按需请求无需重建，可重新请求。
+                        if (forceKeyFrame && encoder is NvencSdkEncoder) { lock (Gate) { _forceKeyFrame = true; } }
                     }
                     // ★ P0-D：本拍保活节拍到点（无论编码是否产出 NAL）→ 推进下一次保活时刻。
                     //   真实帧拍不推进（桌面活动期间保活不需要；静止恢复后立即补上）。
@@ -1201,11 +1294,14 @@ namespace SoulLink.Relay
                 try { gpuConverter?.Dispose(); } catch { }
                 lock (Gate)
                 {
-                    try { Capture.Dispose(); } catch { }
+                    try { _capture?.Dispose(); } catch { }
+                    _capture = null;
                     _probeClock = null;
                     _captureProbeComplete = false;
                     _width = _height = 0;
-                    Ring.Clear(); Ring.TrimExcess(); _status = "idle"; _worker = null;
+                    Ring.Clear(); Ring.TrimExcess();
+                    if (_status != "error") _status = "idle";
+                    _worker = null;
                     // A subscriber can arrive after the old worker observes the stop flag.
                     if (stoppedNormally && (_recordRequested || Viewers.Count > 0))
                         StartCore(_fps, _quality, _keepSeconds, _sessionId, out _);
@@ -1218,20 +1314,23 @@ namespace SoulLink.Relay
         // Both capture pipelines call this with Gate held. Only the slow viewer waits for resync.
         private static void PublishToViewers(VideoFrame frame)
         {
+            long now = Environment.TickCount64;
+            if (frame.KeyFrame) _healthFirstFrameMs ??= now - _healthStartMs;
             bool needsRecovery = false;
             foreach (var viewer in Viewers.Values)
             {
                 lock (viewer.Sync)
                 {
                     if (viewer.Closed) continue;
-                    bool queued = viewer.Pending.Offer((frame.Nal, frame.At), frame.KeyFrame, out int drops, out bool request);
+                    int before = viewer.Pending.Count;
+                    bool queued = viewer.Pending.Offer((frame.Nal, now), frame.KeyFrame, out int drops, out bool request, now);
                     _viewerQueueDrops += drops;
+                    if (!queued && before > 0) _healthQueueDrops += drops;
                     needsRecovery |= request;
                     if (queued) viewer.Signal();
                     _viewerQueueDepthMax = Math.Max(_viewerQueueDepthMax, viewer.Pending.Count);
                 }
             }
-            long now = Environment.TickCount64;
             if (needsRecovery && (_lastViewerRecoveryMs == 0 || now - _lastViewerRecoveryMs >= 1000))
             {
                 _lastViewerRecoveryMs = now;
@@ -1462,21 +1561,37 @@ namespace SoulLink.Relay
         {
             Viewer? viewer;
             lock (Gate) { if (!Viewers.TryGetValue(viewerId, out viewer)) return null; }
-            byte[]? nal;
-            int ageMs;
+            byte[]? nal = null;
+            long ageMs = 0;
+            int staleDrops;
             lock (viewer.Sync)
             {
                 if (viewer.Closed || viewer.Pending.Count == 0) return null;
-                var (n, at) = viewer.Pending.Dequeue();
-                ageMs = (int)(DateTime.Now - at).TotalMilliseconds;   // ★ P0 队列观测：帧龄 = 服务端队列等待
-                nal = n;
+                long now = Environment.TickCount64;
+                staleDrops = viewer.Pending.DropBacklogIfStale(now, ViewerQueueMaxAgeMs);
+                if (staleDrops == 0)
+                {
+                    var (n, at) = viewer.Pending.Dequeue();
+                    ageMs = now - at;
+                    nal = n;
+                }
             }
             // 锁序：Gate 在 viewer.Sync 之外取（入队侧是 Gate→viewer.Sync，避免 ABBA 死锁）
             lock (Gate)
             {
-                _queueAgeMs = ageMs;
-                if (ageMs > _queueAgeMaxMs) _queueAgeMaxMs = ageMs;
+                if (staleDrops > 0)
+                {
+                    _viewerQueueDrops += staleDrops;
+                    _healthQueueDrops += staleDrops;
+                }
+                else
+                {
+                    _queueAgeMs = ageMs;
+                    _healthObservedQueue = true;
+                    if (ageMs > _queueAgeMaxMs) _queueAgeMaxMs = ageMs;
+                }
             }
+            if (staleDrops > 0) RequestKeyFrame();
             return nal;
         }
 
@@ -1497,7 +1612,7 @@ namespace SoulLink.Relay
         public static string? LastError { get { lock (Gate) return _lastError; } }
         public static string StreamReadiness
         {
-            get { lock (Gate) return "状态=" + _status + " 帧=" + Ring.Count + " 采集=" + Capture.Name
+            get { lock (Gate) return "状态=" + _status + " 帧=" + Ring.Count + " 采集=" + CaptureBackendName
                     + (_captureFallbackReason.Length > 0 ? " 降级原因=" + _captureFallbackReason : "")
                     + " 错误=" + _lastError; }
         }
@@ -1508,7 +1623,7 @@ namespace SoulLink.Relay
 
         private static byte[]? CaptureStill(int quality, out int width, out int height)
         {
-            using var capture = CreateCapture();
+            using var capture = CreateCapture(out _);
             int clamped = Math.Clamp(quality, 30, 95);
             var jpeg = capture.CaptureJpeg(clamped, out width, out height);
             if (jpeg != null || capture is BitBltCapture) return jpeg;
@@ -1574,7 +1689,7 @@ namespace SoulLink.Relay
             return false;
         }
 
-        private static IEnumerable<(int Offset, int Length)> Nals(byte[] data)
+        internal static IEnumerable<(int Offset, int Length)> Nals(byte[] data)
         {
             int start = -1;
             for (int i = 0; i + 3 < data.Length; i++)

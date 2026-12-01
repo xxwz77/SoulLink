@@ -81,7 +81,8 @@ internal sealed partial class TaskEditServer
                 target.Port - _config.WebPort > 61 || target.Port == _proxy.InternalPort)
             {
                 int status = target.Status is 403 or 404 ? target.Status : 503;
-                await WriteWebInputErrorAsync(ctx, status, status == 403 ? "网页远控已关闭" : "直播暂不可用")
+                await WriteWebInputErrorAsync(ctx, status, status == 403 ? "网页远控已关闭" : "找不到当前会话的视频代理",
+                        status == 503 ? "agent_unavailable" : null)
                     .ConfigureAwait(false);
                 return true;
             }
@@ -92,13 +93,19 @@ internal sealed partial class TaskEditServer
             }
 
             var agent = new WebAgentConnection(target.Port, target.Token);
-            using var info = await agent.ReadInfoAsync(deadline.Token).ConfigureAwait(false);
-            if (info == null || !WebAgentConnection.MatchesAccount(info.RootElement, target.Account) ||
+            var reply = await agent.ReadInfoAsync(deadline.Token).ConfigureAwait(false);
+            using var info = reply.Info;
+            if (info == null)
+            {
+                await WriteAgentVideoErrorAsync(ctx, reply.Status, checkingIdentity: true).ConfigureAwait(false);
+                return true;
+            }
+            if (!WebAgentConnection.MatchesAccount(info.RootElement, target.Account) ||
                 ReadInfoInt(info.RootElement, "session") != target.Session ||
                 ReadInfoInt(info.RootElement, "port") != target.Port ||
                 (target.Pid > 0 && ReadInfoInt(info.RootElement, "pid") != target.Pid))
             {
-                await WriteWebInputErrorAsync(ctx, 503, "当前账号的远控代理不可用").ConfigureAwait(false);
+                await WriteWebInputErrorAsync(ctx, 503, "视频代理与当前 Windows 会话不匹配", "agent_identity").ConfigureAwait(false);
                 return true;
             }
 
@@ -127,7 +134,7 @@ internal sealed partial class TaskEditServer
                     })).ConfigureAwait(false);
                     break;
                 case "stream" or "fmp4" when (version == "2" || action == "fmp4") && streamVersion < 2:
-                    await WriteWebInputErrorAsync(ctx, 409, "当前代理不支持带帧边界的直播").ConfigureAwait(false);
+                    await WriteWebInputErrorAsync(ctx, 409, "当前代理不支持带帧边界的直播", "video_protocol").ConfigureAwait(false);
                     break;
                 case "stream":
                     await RelayWebVideoAsync(ctx, agent, version == "2" ? WebVideoFormat.FramedAnnexB : WebVideoFormat.AnnexB,
@@ -145,7 +152,14 @@ internal sealed partial class TaskEditServer
         catch (Exception ex) when (!ct.IsCancellationRequested &&
             ex is HttpRequestException or IOException or InvalidDataException or OperationCanceledException or JsonException or FormatException)
         {
-            await WriteWebInputErrorAsync(ctx, 503, "远控代理未响应").ConfigureAwait(false);
+            var (message, issue) = ex switch
+            {
+                OperationCanceledException => ("等待电脑端视频代理响应超时", "agent_timeout"),
+                JsonException or FormatException => ("电脑端视频代理返回了无效的会话信息", "agent_identity"),
+                InvalidDataException => ("电脑端视频代理返回了无效的视频数据", "video_protocol"),
+                _ => ("无法连接电脑端视频代理", "agent_unreachable")
+            };
+            await WriteWebInputErrorAsync(ctx, 503, message, issue).ConfigureAwait(false);
         }
 
         return true;
@@ -163,12 +177,14 @@ internal sealed partial class TaskEditServer
         using var request = agent.CreateRequest(HttpMethod.Get, format == WebVideoFormat.AnnexB ? "stream" : "stream?v=2");
         using var upstream = await WebAgentConnection.Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
             deadline.Token).ConfigureAwait(false);
-        if (upstream.StatusCode != HttpStatusCode.OK ||
-            !string.Equals(upstream.Content.Headers.ContentType?.MediaType, H264ContentType, StringComparison.OrdinalIgnoreCase))
+        if (upstream.StatusCode != HttpStatusCode.OK)
         {
-            bool disabled = upstream.StatusCode == HttpStatusCode.Forbidden;
-            await WriteWebInputErrorAsync(ctx, disabled ? 403 : 503, disabled ? "网页远控已关闭" : "直播暂不可用")
-                .ConfigureAwait(false);
+            await WriteAgentVideoErrorAsync(ctx, (int)upstream.StatusCode, checkingIdentity: false).ConfigureAwait(false);
+            return;
+        }
+        if (!string.Equals(upstream.Content.Headers.ContentType?.MediaType, H264ContentType, StringComparison.OrdinalIgnoreCase))
+        {
+            await WriteWebInputErrorAsync(ctx, 503, "电脑端视频代理返回的不是 H.264 视频", "video_protocol").ConfigureAwait(false);
             return;
         }
 
@@ -272,8 +288,25 @@ internal sealed partial class TaskEditServer
         await WriteWebInputResponseAsync(ctx, 200, result).ConfigureAwait(false);
     }
 
-    private static Task WriteWebInputErrorAsync(HttpListenerContext ctx, int status, string message) =>
-        WriteWebInputResponseAsync(ctx, status, JsonSerializer.SerializeToUtf8Bytes(new { ok = false, error = message }));
+    private static Task WriteAgentVideoErrorAsync(HttpListenerContext ctx, int agentStatus, bool checkingIdentity)
+    {
+        var (status, message, issue) = agentStatus switch
+        {
+            403 when !checkingIdentity => (403, "当前会话已关闭网页远控", "agent_auth"),
+            401 or 403 => (503, "电脑端未能通过视频代理的内部鉴权", "agent_auth"),
+            503 when !checkingIdentity => (503, "视频代理已连接，但未能提供首帧", "first_frame_timeout"),
+            >= 500 => (503, "电脑端视频代理发生内部错误", "agent_error"),
+            _ => (503, "电脑端视频代理返回了意外的响应", "video_protocol")
+        };
+        ctx.Response.Headers["X-SoulLink-Agent-Status"] = agentStatus.ToString(CultureInfo.InvariantCulture);
+        return WriteWebInputErrorAsync(ctx, status, message, issue);
+    }
+
+    private static Task WriteWebInputErrorAsync(HttpListenerContext ctx, int status, string message, string issue = null)
+    {
+        if (issue != null) ctx.Response.Headers["X-SoulLink-Video-Issue"] = issue;
+        return WriteWebInputResponseAsync(ctx, status, JsonSerializer.SerializeToUtf8Bytes(new { ok = false, error = message }));
+    }
 
     private static async Task WriteWebInputResponseAsync(HttpListenerContext ctx, int status, byte[] result)
     {

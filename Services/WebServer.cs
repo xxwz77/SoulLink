@@ -723,6 +723,16 @@ public static partial class WebServer
 
 	private static string LoadIndexHtml()
 	{
+		var shell = LoadIndexShell();
+		var page = (DesktopPlugins.Mojan as SoulLink.Plugins.IDesktopPluginWebContent)?.WebPage;
+		return shell.Replace("/* DESKTOP_PLUGIN_STYLES */", page?.Styles ?? "", StringComparison.Ordinal)
+			.Replace("<!-- DESKTOP_PLUGIN_NAV -->", page?.Navigation ?? "", StringComparison.Ordinal)
+			.Replace("<!-- DESKTOP_PLUGIN_MARKUP -->", page?.Markup ?? "", StringComparison.Ordinal)
+			.Replace("/* DESKTOP_PLUGIN_SCRIPT */", page?.Script ?? "", StringComparison.Ordinal);
+	}
+
+	private static string LoadIndexShell()
+	{
 		try
 		{
 			string text = Path.GetDirectoryName(Environment.ProcessPath ?? "") ?? "";
@@ -732,7 +742,7 @@ public static partial class WebServer
 				if (File.Exists(path))
 				{
 					string text2 = File.ReadAllText(path, Encoding.UTF8);
-					if (text2.Length > 100)
+					if (text2.Length > 100 && text2.Contains("/* DESKTOP_PLUGIN_SCRIPT */", StringComparison.Ordinal))
 					{
 						return text2;
 					}
@@ -2184,8 +2194,8 @@ public static partial class WebServer
 				BgiRuntimeStatus.RefreshVisible(accountState);
 				var runtime = BgiRuntimeStatus.ForDisplay(accountState);
 				int num = accountState?.SessionId ?? 0;
-				RelayClient relayClient = ((num > 0) ? RelayClient.FindBySession(num) : null);
-				bool flag = relayClient?.IsConnected ?? false;
+				RelayClient? relayClient = RelayClient.FindLiveForAccount(item, num, out _);
+				bool flag = relayClient != null;
 				bool remoteControlEnabled = config?.Settings?.IsRemoteControlEnabledFor(item.Id) == true;
 				anyRemoteControlEnabled |= remoteControlEnabled;
 				double bgiLogIdleMinutes = -1.0;

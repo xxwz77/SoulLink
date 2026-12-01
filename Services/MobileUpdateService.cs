@@ -18,6 +18,8 @@ internal static partial class MobileUpdateService
 {
     private const string Bgi = "bgi";
     private const string Routes = "routes";
+    private static bool RouteModuleAvailable => DesktopPlugins.GetActive(DesktopPlugins.RouteUpdateId) != null;
+    private const string RouteModuleDisabled = "请在电脑端登录 SoulLink 并启用「路线更新」模块。";
     private const int MaxOffers = 256;
     private const int MaxJobs = 32;
     private static readonly TimeSpan OfferLifetime = TimeSpan.FromMinutes(10);
@@ -66,6 +68,7 @@ internal static partial class MobileUpdateService
     internal static async Task<object> CatalogAsync(string kind, string? source)
     {
         if (kind is not (Bgi or Routes)) return Error("更新类型无效");
+        if (kind == Routes && !RouteModuleAvailable) return Error(RouteModuleDisabled);
         var config = App.Config;
         var candidates = AccountScope.Accounts(config)
             .Where(account => !string.IsNullOrWhiteSpace(account.Id) && !string.IsNullOrWhiteSpace(account.UserName))
@@ -131,6 +134,7 @@ internal static partial class MobileUpdateService
     internal static object Start(string kind, string accountId, string? packageId)
     {
         if (kind is not (Bgi or Routes)) return Error("更新类型无效");
+        if (kind == Routes && !RouteModuleAvailable) return Error(RouteModuleDisabled);
         var config = App.Config;
         var binding = ResolveBinding(config, accountId, kind);
         if (binding == null || !config.Settings.IsRemoteControlEnabledFor(accountId))

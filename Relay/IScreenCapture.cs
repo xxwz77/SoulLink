@@ -18,6 +18,10 @@ namespace SoulLink.Relay
         /// <summary>后端名（"BitBlt" / "WGC"），供 recordstatus 与日志回显，便于排障。</summary>
         string Name { get; }
 
+        /// <summary>抓屏区域左上角在虚拟桌面中的物理像素坐标。</summary>
+        int CaptureOriginX { get; }
+        int CaptureOriginY { get; }
+
         /// <summary>桌面真实出帧累计序号（静止时不递增）。BitBlt 无此语义，恒返回 0。</summary>
         long FrameSequence { get; }
 

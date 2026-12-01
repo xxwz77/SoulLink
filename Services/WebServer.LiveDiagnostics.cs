@@ -5,6 +5,7 @@ using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using SoulLink.Relay;
 
 namespace SoulLink.Services;
 
@@ -21,7 +22,8 @@ public static partial class WebServer
     private sealed record AgentLiveDiagnostics(bool Ok, string Account, int Session, int Pid, int Port,
         bool RemoteControlEnabled, bool CloudEncoding, int StreamVersion, string? CaptureBackend,
         int CaptureWidth, int CaptureHeight, double ActualFps, double ConfiguredFps,
-        string? LiveVideoStage, string? CloudVideoStage, string? CloudCaptureBackend, int CloudWidth, int CloudHeight);
+        string? LiveVideoStage, string? CloudVideoStage, string? CloudCaptureBackend, int CloudWidth, int CloudHeight,
+        StreamHealthSnapshot? LiveHealth, StreamHealthSnapshot? CloudHealth);
 
     private static async Task HandleLiveDiagnosticsAsync(HttpListenerContext context, string method)
     {
@@ -41,7 +43,7 @@ public static partial class WebServer
             .ConfigureAwait(false);
     }
 
-    internal static async Task<object> LiveDiagnosticsAsync(int session, CancellationToken cancellationToken)
+    internal static async Task<object> LiveDiagnosticsAsync(int session, CancellationToken cancellationToken, bool preferCloud = false)
     {
         var target = FindRemoteAgent(session);
         if (target == null) return new { ok = true, stage = "agent_unavailable" };
@@ -64,8 +66,8 @@ public static partial class WebServer
                 return new { ok = true, stage = "agent_rejected" };
             if (!info.RemoteControlEnabled) return new { ok = true, stage = "agent_disabled" };
 
-            bool cloud = info.CloudVideoStage is "waiting_capture" or "waiting_encode" or "encoding" or "encode_error";
-            string legacyStage = info.LiveVideoStage is "waiting_capture" or "waiting_encode" or "capturing"
+            bool cloud = preferCloud && info.CloudVideoStage is ("waiting_capture" or "waiting_encode" or "encoding" or "encode_error");
+            string legacyStage = info.LiveVideoStage is "waiting_capture" or "waiting_encode" or "capturing" or "capture_error" or "encode_error"
                 ? info.LiveVideoStage : info.ActualFps > 0 ? "capturing" : "waiting_capture";
             return new
             {
@@ -76,6 +78,7 @@ public static partial class WebServer
                 captureHeight = cloud ? info.CloudHeight : info.CaptureHeight,
                 actualFps = !cloud && legacyStage == "capturing" ? info.ActualFps : (double?)null,
                 configuredFps = cloud ? (double?)null : info.ConfiguredFps,
+                health = SafeHealth(cloud ? info.CloudHealth : info.LiveHealth),
                 cloudEncoding = info.CloudEncoding,
                 streamVersion = info.StreamVersion,
             };
@@ -93,6 +96,18 @@ public static partial class WebServer
             return new { ok = true, stage = "agent_rejected" };
         }
     }
+
+    private static object? SafeHealth(StreamHealthSnapshot? health)
+        => health is null ? null : new
+        {
+            encoder = health.Encoder is "NVENC-SDK" or "MF-Frame-H264-HW" or "MF-Frame-H264-SW" ? health.Encoder : null,
+            firstFrameMs = health.FirstFrameMs is >= 0 ? health.FirstFrameMs : null,
+            captureMisses = Math.Max(0, health.CaptureMisses),
+            encoderWaits = Math.Max(0, health.EncoderWaits),
+            queueDrops = Math.Max(0, health.QueueDrops),
+            queueAgeMs = health.QueueAgeMs is >= 0 ? health.QueueAgeMs : null,
+            queuePeakMs = health.QueuePeakMs is >= 0 ? health.QueuePeakMs : null,
+        };
 
     private static string? SafeCaptureBackend(string? backend) => backend switch
     {

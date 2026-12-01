@@ -565,7 +565,7 @@ namespace SoulLink.Services
                     }
                     case FlowNodeType.ActLaunchProcess:
                     {
-                        string path = a.Get("path").Trim();
+                        string path = a.Get("path").Trim().Trim('"');
                         if (!File.Exists(path)) return (false, "程序不存在：" + path);
                         var r = await SystemLauncher.LaunchAsync(sessionId, path, a.Get("args")).ConfigureAwait(false);
                         return (r.Ok, r.Message);

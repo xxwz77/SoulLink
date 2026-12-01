@@ -1,0 +1,125 @@
+<UserControl x:Class="SoulLink.Views.PluginRepositoryPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Foreground="{DynamicResource TextPrimary}">
+    <UserControl.Resources>
+        <BooleanToVisibilityConverter x:Key="ShowWhenTrue" />
+        <Style x:Key="PluginAction" TargetType="Button" BasedOn="{StaticResource GhostButton}">
+            <Setter Property="Margin" Value="8,0,0,0" />
+            <Setter Property="MinWidth" Value="58" />
+        </Style>
+    </UserControl.Resources>
+    <Grid Margin="22,12,22,0">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <DockPanel Margin="0,0,0,12">
+            <Button x:Name="RefreshButton" DockPanel.Dock="Right" VerticalAlignment="Center"
+                    Content="刷新" Style="{StaticResource GhostButton}" Click="Refresh_Click" />
+            <TextBlock Text="插件仓库" FontSize="34" FontWeight="SemiBold" />
+        </DockPanel>
+        <StackPanel Grid.Row="1">
+            <Border x:Name="LoginNotice" Style="{StaticResource DesktopCard}" Margin="0,0,0,12"
+                    Padding="14,10" Visibility="Collapsed">
+                <DockPanel>
+                    <Button DockPanel.Dock="Right" Content="前往设置" Style="{StaticResource GhostButton}"
+                            Margin="12,0,0,0" Click="LoginSettings_Click" />
+                    <TextBlock Text="请在设置的「网络设置」中登录 SoulLink 账号，以下载、更新和启用插件。"
+                               Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" TextWrapping="Wrap" />
+                </DockPanel>
+            </Border>
+            <TextBlock x:Name="OperationStatus" Margin="0,0,0,10" TextWrapping="Wrap"
+                       Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
+            <TextBlock x:Name="CatalogStatus" Margin="0,0,0,10" TextWrapping="Wrap"
+                       Visibility="Collapsed" Foreground="{DynamicResource AmberBrush}" />
+        </StackPanel>
+        <ScrollViewer x:Name="RepositoryCards" Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Margin="0,0,0,12">
+                <Border x:Name="EmptyState" Style="{StaticResource DesktopCard}" Visibility="Collapsed"
+                        Padding="18,16">
+                    <TextBlock x:Name="EmptyStateText" Foreground="{DynamicResource TextSecondary}" />
+                </Border>
+                <ItemsControl x:Name="PluginList">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border Style="{StaticResource DesktopCard}" Padding="18,14" Margin="0,0,0,8">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding Name}" FontSize="17" FontWeight="SemiBold"
+                                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
+                                        <TextBlock Text="{Binding Description}" Margin="0,4,0,0"
+                                                   Visibility="{Binding HasDescription, Converter={StaticResource ShowWhenTrue}}"
+                                                   Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding FeedbackNotice}" Margin="0,4,0,0"
+                                                   Visibility="{Binding FeedbackNoticeVisibility}"
+                                                   Foreground="{DynamicResource AmberBrush}" FontWeight="SemiBold"
+                                                   TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding Versions}" Margin="0,4,0,0"
+                                                   Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding Status}" Margin="0,4,0,0" TextWrapping="Wrap">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding Running}" Value="True">
+                                                            <Setter Property="Foreground" Value="{DynamicResource DesktopAccent}" />
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding HasError}" Value="True">
+                                                            <Setter Property="Foreground" Value="{DynamicResource RoseBrush}" />
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding UpdatePending}" Value="True">
+                                                            <Setter Property="Foreground" Value="{DynamicResource AmberBrush}" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                        <TextBlock Text="{Binding StatusDetail}" Margin="0,4,0,0" TextWrapping="Wrap"
+                                                   Foreground="{DynamicResource TextSecondary}"
+                                                   Visibility="{Binding HasStatusDetail, Converter={StaticResource ShowWhenTrue}}" />
+                                        <TextBlock Text="{Binding Error}" Margin="0,4,0,0" TextWrapping="Wrap"
+                                                   Foreground="{DynamicResource RoseBrush}"
+                                                   Visibility="{Binding HasError, Converter={StaticResource ShowWhenTrue}}" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button Content="打开" Style="{StaticResource PluginAction}" Click="Open_Click"
+                                                Visibility="{Binding CanOpen, Converter={StaticResource ShowWhenTrue}}" />
+                                        <Button Content="{Binding PackageActionText}" Style="{StaticResource PluginAction}"
+                                                Foreground="{DynamicResource DesktopAccent}" Click="Package_Click"
+                                                IsEnabled="{Binding CanDownloadOrUpdate}"
+                                                Visibility="{Binding HasDownloadOrUpdate, Converter={StaticResource ShowWhenTrue}}" />
+                                        <Button Content="{Binding ToggleActionText}" Style="{StaticResource PluginAction}"
+                                                Click="Toggle_Click"
+                                                Visibility="{Binding CanToggle, Converter={StaticResource ShowWhenTrue}}" />
+                                        <Button Content="删除" Style="{StaticResource PluginAction}" Click="Delete_Click"
+                                                Visibility="{Binding Installed, Converter={StaticResource ShowWhenTrue}}" />
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </StackPanel>
+        </ScrollViewer>
+        <Grid x:Name="ModuleWorkspace" Grid.Row="2" Visibility="Collapsed" Margin="0,0,0,12">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <DockPanel Margin="0,0,0,12">
+                <Button DockPanel.Dock="Right" Content="返回仓库" Style="{StaticResource GhostButton}"
+                        Margin="12,0,0,0" Click="Close_Click" />
+                <TextBlock x:Name="ModuleTitle" VerticalAlignment="Center" FontSize="18" FontWeight="SemiBold"
+                           TextTrimming="CharacterEllipsis" />
+            </DockPanel>
+            <ContentControl x:Name="ModuleContent" Grid.Row="1"
+                            HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+        </Grid>
+    </Grid>
+</UserControl>

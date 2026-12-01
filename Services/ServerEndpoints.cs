@@ -3,14 +3,7 @@ using System;
 namespace SoulLink.Services
 {
     /// <summary>
-    /// 联机大厅和路线更新共用的服务器地址设置。
-    ///
-    ///   · 代码里不再硬编码任何域名；
-    ///   · 地址只来自 <c>App.Config.Settings.ServerBaseUrl</c>；
-    ///   · 未配置时所有派生地址为空串，消费点据此静默短路，不发任何请求；
-    ///   · 子路径的拼接规则：
-    ///        联机大厅   = {base}/api/…
-    ///        路线更新   = {base}/pathing/update.txt
+    /// 从用户设置读取 SoulLink 互联与路线更新使用的地址。
     /// </summary>
     public static class ServerEndpoints
     {
@@ -38,8 +31,8 @@ namespace SoulLink.Services
 
         // ── 联机大厅：直接用 Base，路径前缀 /api/… ──
 
-        // ── 路线更新：{base}/pathing/update.txt ──
-        /// <summary>路线清单地址。</summary>
-        public static string RouteManifest => IsConfigured ? Base + "/pathing/update.txt" : "";
+        /// <summary>从 SoulLink 中转服务器读取路线清单。</summary>
+        public static string RouteManifest => RemoteLink.UpdateEndpoint is { } endpoint
+            ? new Uri(endpoint, "/pathing/update.txt").AbsoluteUri : "";
     }
 }

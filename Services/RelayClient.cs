@@ -99,10 +99,27 @@ namespace SoulLink.Services
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, RelayClient>
             LiveRegistry = new System.Collections.Concurrent.ConcurrentDictionary<int, RelayClient>();
 
+        private readonly record struct DeliveryBinding(int SessionId, string UserName, string? AccountId)
+        {
+            internal string HistoryKey => AccountId is { Length: > 0 }
+                ? "id:" + AccountId : "user:" + SessionService.BareName(UserName);
+
+            internal bool Matches(Account account, int sessionId)
+                => SessionId == sessionId
+                   && string.Equals(SessionService.BareName(UserName), SessionService.BareName(account.UserName),
+                       StringComparison.OrdinalIgnoreCase)
+                   && (string.IsNullOrEmpty(AccountId) || string.Equals(AccountId, account.Id, StringComparison.Ordinal));
+        }
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DeliveryBinding> LatestDelivery
+            = new(StringComparer.OrdinalIgnoreCase);
+
         /// <summary>登记一个在线通道（由 RdpConsole 在投送成功后调用）。</summary>
         public static void Register(int sessionId, RelayClient relay)
         {
             if (sessionId <= 0 || relay == null) return;
+            var binding = new DeliveryBinding(relay.SessionId, relay.UserName, relay.AccountId);
+            LatestDelivery[binding.HistoryKey] = binding;
             LiveRegistry[sessionId] = relay;
             _ = relay.UpdateRemoteControlAsync();
         }
@@ -179,6 +196,28 @@ namespace SoulLink.Services
         {
             if (LiveRegistry.TryGetValue(sessionId, out var r) && r.IsLiveNow()) return r;
             return null;
+        }
+
+        internal static RelayClient? FindLiveForAccount(Account account, int sessionId, out bool delivered)
+        {
+            delivered = false;
+            if (sessionId <= 0 || (account.SessionId != 0 && account.SessionId != sessionId)) return null;
+            string expectedUser = SessionService.BareName(account.UserName);
+            if (expectedUser.Length == 0) return null;
+            var relay = FindLiveBySession(sessionId);
+            if (relay != null && !new DeliveryBinding(relay.SessionId, relay.UserName, relay.AccountId).Matches(account, sessionId))
+                relay = null;
+            bool wasDelivered = relay != null ||
+                (LatestDelivery.TryGetValue("id:" + account.Id, out var history) && history.Matches(account, sessionId)) ||
+                (LatestDelivery.TryGetValue("user:" + expectedUser, out history) && history.Matches(account, sessionId));
+            if (!wasDelivered) return null;
+            var (user, domain) = WtsSessionQuery.AccountForSession(sessionId);
+            int slash = account.UserName.LastIndexOf('\\');
+            string expectedDomain = slash > 0 ? account.UserName[..slash] : Environment.MachineName;
+            if (!string.Equals(user, expectedUser, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(domain, expectedDomain, StringComparison.OrdinalIgnoreCase)) return null;
+            delivered = true;
+            return relay;
         }
 
         /// <summary>本进程里「真的活着」的通道数（IsConnected + AgentPid 存活）。</summary>

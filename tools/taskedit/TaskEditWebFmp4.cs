@@ -17,10 +17,16 @@ internal sealed partial class TaskEditServer
     {
         using var frames = new AgentAccessUnits(source);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
-        AccessUnit first = await frames.ReadAsync(deadline.Token).ConfigureAwait(false);
+        AccessUnit first;
+        try { first = await frames.ReadAsync(deadline.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            await WriteWebInputErrorAsync(ctx, 503, "等待可解码的 H.264 关键帧超时", "keyframe_unavailable").ConfigureAwait(false);
+            return;
+        }
         if (first == null)
         {
-            await WriteWebInputErrorAsync(ctx, 503, "直播未收到可用的 H.264 关键帧").ConfigureAwait(false);
+            await WriteWebInputErrorAsync(ctx, 503, "直播未收到可用的 H.264 关键帧", "keyframe_unavailable").ConfigureAwait(false);
             return;
         }
 

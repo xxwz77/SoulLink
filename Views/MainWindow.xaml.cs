@@ -35,6 +35,7 @@ namespace SoulLink.Views
     {
         private readonly Dictionary<string, UIElement> _pages = new Dictionary<string, UIElement>();
         private readonly MainPageCards _mainPageCards = new();
+        private readonly RouteModulePage[] _routeModules;
         private bool _closingToTray;
         private bool _initialized;
         private bool _suppressNav;
@@ -68,11 +69,25 @@ namespace SoulLink.Views
             _pages["console"] = PageConsole;
             _pages["update"] = PageUpdate;
             _pages["routeupdate"] = PageRouteUpdate;
+            _pages["routeupload"] = PageRouteUpload;
+            _routeModules =
+            [
+                new(DesktopPlugins.RouteUpdateId, "routeupdate", UpdateRouteTab, RouteUpdateHost),
+                new(DesktopPlugins.RouteUploadId, "routeupload", UploadRouteTab, RouteUploadHost)
+            ];
+            DesktopPlugins.Changed += RefreshRouteModules;
+            Closed += (_, _) =>
+            {
+                DesktopPlugins.Changed -= RefreshRouteModules;
+                foreach (var module in _routeModules) module.Detach();
+            };
+            RefreshRouteModules();
             _pages["datacenter"] = PageDataCenter;
             _pages["remote"] = PageRemote;
             _pages["sessions"] = PageSessions;
             _pages["procs"] = PageProcs;
             _pages["cli"] = PageCli;
+            _pages["plugins"] = PagePluginRepository;
             _pages["feedback"] = PageFeedback;
             _pages["settings"] = PageSettings;
 
@@ -104,6 +119,7 @@ namespace SoulLink.Views
                 CloudUpdater.ReleaseAnnounced -= OnReleaseAnnounced;
                 RemoteLink.UpdateEndpointChanged -= OnUpdateEndpointChanged;
                 _updateCheck?.Lifetime.Cancel();
+                PluginRepositoryView.OnPageDeactivated();
             };
             SilentUpdateCheck();
             // ★ 非默认身份（如挂机验证版 SoulLink-Stable.exe）在标题上加标识，
@@ -204,6 +220,7 @@ namespace SoulLink.Views
             string membership = state.Vip ? "已开通 " + state.TierLabel : "未开通 VIP";
             RemoteTitleVipBadge.ToolTip = membership;
             System.Windows.Automation.AutomationProperties.SetName(RemoteTitleVipBadge, membership);
+            PluginRepositoryView.OnAccountChanged(state.Endpoint, state.Username);
         }
 
         internal void ApplyMainPageCardTheme()
@@ -1230,7 +1247,7 @@ namespace SoulLink.Views
             foreach (var label in new[]
             {
                 NavTextOverview, NavTextConsole, NavTextRemote, NavTextDataCenter, NavTextUpdate,
-                NavTextProcs, NavTextSessions, NavTextCli, NavTextFeedback, NavTextSettings
+                NavTextProcs, NavTextSessions, NavTextCli, NavTextPluginRepository, NavTextFeedback, NavTextSettings
             })
                 label.Visibility = vis;
         }
@@ -1276,6 +1293,7 @@ namespace SoulLink.Views
                 bool visible = IsVisible && WindowState != WindowState.Minimized;
                 Services.AccountStateCenter.SetUiVisible(visible);
                 SyncLobbyVisibility();
+                SyncPluginRepositoryVisibility();
             }
             catch { }
         }
@@ -1286,6 +1304,14 @@ namespace SoulLink.Views
                 LobbyView.OnPageActivated();
             else
                 LobbyView.OnPageDeactivated();
+        }
+
+        private void SyncPluginRepositoryVisibility()
+        {
+            if (_activePage == "plugins" && IsVisible && WindowState != WindowState.Minimized)
+                PluginRepositoryView.OnPageActivated();
+            else
+                PluginRepositoryView.OnPageDeactivated();
         }
 
         private void BtnMin_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
@@ -1378,10 +1404,65 @@ namespace SoulLink.Views
         /// <summary>当前所在页面（用于导航按钮高亮）。</summary>
         private string _activePage = "overview";
 
+        private sealed class RouteModulePage(string id, string page, Button tab, ContentControl host)
+        {
+            internal string Id { get; } = id;
+            internal string Page { get; } = page;
+            internal Button Tab { get; } = tab;
+            internal ContentControl Host { get; } = host;
+            internal SoulLink.Plugins.ISoulLinkDesktopPlugin? Plugin;
+            internal bool Active;
+
+            internal void Detach()
+            {
+                SetActive(false);
+                Host.Content = null;
+                Plugin = null;
+            }
+
+            internal void SetActive(bool active)
+            {
+                if (Active == active) return;
+                Active = active;
+                if (Host.Content is FrameworkElement view) Plugin?.SetLobbyViewActive(view, active);
+            }
+        }
+
+        private void RefreshRouteModules()
+        {
+            foreach (var module in _routeModules)
+            {
+                var plugin = DesktopPlugins.GetActive(module.Id);
+                bool replacing = DesktopPlugins.IsReplacingModule(module.Id) && DesktopPlugins.IsSignedIn;
+                module.Tab.Visibility = plugin != null || replacing ? Visibility.Visible : Visibility.Collapsed;
+                if (!ReferenceEquals(module.Plugin, plugin))
+                {
+                    module.Detach();
+                    module.Plugin = plugin;
+                }
+                bool visible = _activePage == module.Page;
+                if (visible && plugin == null && !replacing)
+                {
+                    SetActivePage("update");
+                    return;
+                }
+                if (visible && replacing && plugin == null)
+                {
+                    module.Host.Content = new TextBlock { Text = "正在切换插件版本…", Margin = new Thickness(16) };
+                    continue;
+                }
+                if (visible && plugin != null && module.Host.Content == null)
+                    module.Host.Content = DesktopPlugins.CreateMojanLobbyView(plugin);
+                module.SetActive(visible && plugin != null);
+            }
+        }
+
         /// <summary>切页：只改 Visibility + 高亮图标，不重建页面。</summary>
         private void SetActivePage(string tag, string? accountId = null)
         {
             if (tag == "automation") tag = "launch";
+            if (Array.Find(_routeModules, module => module.Page == tag) is { } route &&
+                DesktopPlugins.GetActive(route.Id) == null) tag = "update";
             if (!_pages.ContainsKey(tag)) return;
 
             if (tag != "overview" && _activePage == "overview") OverviewView.OnPageDeactivated();
@@ -1400,7 +1481,7 @@ namespace SoulLink.Views
                 kv.Value.Visibility = kv.Key == tag ? Visibility.Visible : Visibility.Collapsed;
 
             _activePage = tag;
-            UpdateSection.Visibility = tag is "update" or "routeupdate" ? Visibility.Visible : Visibility.Collapsed;
+            UpdateSection.Visibility = tag is "update" or "routeupdate" or "routeupload" ? Visibility.Visible : Visibility.Collapsed;
             UpdateRailHighlight();
 
 
@@ -1422,6 +1503,8 @@ namespace SoulLink.Views
             }
 
             SyncLobbyVisibility();
+            SyncPluginRepositoryVisibility();
+            RefreshRouteModules();
 
             switch (tag)
             {
@@ -1436,10 +1519,11 @@ namespace SoulLink.Views
                 case "launch": LaunchView.Activate(accountId); break;
                 case "remote": RemoteView.ReloadAsync(); break;
                 case "update": UpdateView.Reload(); break;
-                case "routeupdate": RouteUpdateView.Reload(); break;
+                case "routeupdate" or "routeupload": break;
                 case "sessions": break;
                 case "procs": ProcsView.Activate(); break;
                 case "cli": CliView.Activate(); break;
+                case "plugins": break;
                 case "feedback": FeedbackView.OnPageActivated(); break;
                 case "settings":
                     SettingsView.Activate();
@@ -1455,15 +1539,17 @@ namespace SoulLink.Views
             string section = _activePage switch
             {
                 "launch" => "overview",
-                "routeupdate" => "update",
+                "routeupdate" or "routeupload" => "update",
                 _ => _activePage
             };
             foreach (var button in RailIcons.Children.OfType<Button>())
                 System.Windows.Controls.Primitives.Selector.SetIsSelected(button, (string)button.Tag == section);
+            System.Windows.Controls.Primitives.Selector.SetIsSelected(NavPluginRepository, section == "plugins");
             System.Windows.Controls.Primitives.Selector.SetIsSelected(NavFeedback, section == "feedback");
             System.Windows.Controls.Primitives.Selector.SetIsSelected(NavSettings, section == "settings");
             UpdateBgiTab.SetResourceReference(Control.ForegroundProperty, _activePage == "update" ? "DesktopAccent" : "TextPrimary");
             UpdateRouteTab.SetResourceReference(Control.ForegroundProperty, _activePage == "routeupdate" ? "DesktopAccent" : "TextPrimary");
+            UploadRouteTab.SetResourceReference(Control.ForegroundProperty, _activePage == "routeupload" ? "DesktopAccent" : "TextPrimary");
         }
 
         internal Task<(bool Ok, string Message)> RunOverviewActionAsync(ActionItem action) => LaunchView.RunOverviewActionAsync(action);

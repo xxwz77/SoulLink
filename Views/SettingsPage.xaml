@@ -129,10 +129,10 @@
             <ScrollViewer VerticalScrollBarVisibility="Auto">
                 <StackPanel>
                     <!-- ══════════ 服务器 ══════════ -->
-                    <TextBlock Text="服务器" Style="{StaticResource Label}" Margin="0,0,0,6" />
+                    <TextBlock Text="SoulLink互联服务器地址" Style="{StaticResource Label}" Margin="0,0,0,6" />
                     <Border Style="{StaticResource GlassPanel}" Padding="14,12">
                         <StackPanel>
-                            <TextBlock Text="服务器地址（联机大厅 / 路线更新 / 客户端更新三处共用）。留空 = 不联网。改完立即生效，不用重启。"
+                            <TextBlock Text="填写联机大厅中「SoulLink互联」使用的地址。保存后立即生效。"
                                        Style="{StaticResource Caption}" TextWrapping="Wrap" LineHeight="18" />
 
                             <Grid Margin="0,10,0,0">
@@ -150,7 +150,7 @@
                                              TextChanged="LobbyServerBox_TextChanged" />
 
                                     <TextBlock x:Name="LobbyServerPlaceholder"
-                                               Text="留空 = 未配置服务器（不联网）"
+                                               Text="留空时不连接 SoulLink互联"
                                                FontSize="12" Margin="12,0,0,0"
                                                VerticalAlignment="Center"
                                                IsHitTestVisible="False"

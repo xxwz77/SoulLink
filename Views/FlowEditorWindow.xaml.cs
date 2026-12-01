@@ -1201,8 +1201,8 @@ namespace SoulLink.Views
                     {
                         var dlg = new Microsoft.Win32.OpenFileDialog
                         {
-                            Title = "选择要打开的程序",
-                            Filter = "程序 (*.exe)|*.exe|所有文件 (*.*)|*.*",
+                            Title = "选择程序或批处理",
+                            Filter = "程序和批处理 (*.exe;*.bat;*.cmd)|*.exe;*.bat;*.cmd|所有文件 (*.*)|*.*",
                             CheckFileExists = true
                         };
                         try

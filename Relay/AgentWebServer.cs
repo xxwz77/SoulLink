@@ -227,9 +227,11 @@ namespace SoulLink.Relay
 
         private static string DescribeFailure(Exception ex)
         {
-            if (ex is FileNotFoundException or FileLoadException or TypeLoadException or DllNotFoundException)
-                return "视频服务启动失败：Agent 目录缺少视频运行库（Vortice.MediaFoundation.dll 等），请补齐旁挂 DLL 后重试。";
-            return "视频服务处理失败：" + ex.GetType().Name + "：" + ex.Message;
+            if (ex.GetBaseException() is FileNotFoundException or FileLoadException or TypeLoadException or DllNotFoundException)
+                return "电脑端视频代理缺少或无法加载视频运行库。请尝试安装或修复引擎组件。";
+            return ex is TypeInitializationException
+                ? "电脑端视频代理初始化失败，请查看电脑端日志。"
+                : "电脑端视频代理处理失败，请查看电脑端日志。";
         }
 
         private static async Task HandleAsync(HttpListenerContext ctx)
@@ -316,7 +318,9 @@ namespace SoulLink.Relay
             configuredFps = SessionRecorder.CurrentFps,
             actualFps = SessionRecorder.MeasuredFps,
             liveVideoStage = SessionRecorder.LiveDiagnosticStage,
+            liveHealth = SessionRecorder.Health,
             cloudVideoStage = video.Stage,
+            cloudHealth = CloudSessionVideo.Health,
             cloudCaptureBackend = video.Backend,
             cloudWidth = video.Width,
             cloudHeight = video.Height
@@ -567,7 +571,10 @@ namespace SoulLink.Relay
         {
             if (!SessionRecorder.TrySubscribe(out int viewerId, out byte[]? initial, out string error))
             {
-                await WriteText(ctx, SessionRecorder.RemoteControlEnabled ? 503 : 403, error).ConfigureAwait(false);
+                bool disabled = !SessionRecorder.RemoteControlEnabled;
+                if (!disabled) LogFailure("[stream] 无法启动视频管线：" + error);
+                await WriteText(ctx, disabled ? 403 : 500,
+                    disabled ? "网页远控已关闭" : "电脑端无法初始化抓屏，请查看电脑端日志。").ConfigureAwait(false);
                 return;
             }
             ActiveStreams.TryAdd(ctx.Response, 0);
@@ -601,7 +608,9 @@ namespace SoulLink.Relay
                 {
                     string detail = SessionRecorder.StreamReadiness;
                     LogFailure("[stream] 首帧等待超时：" + detail);
-                    await WriteText(ctx, 503, "视频尚未就绪：" + detail).ConfigureAwait(false);
+                    bool disabled = !SessionRecorder.HasViewer(viewerId) && !SessionRecorder.RemoteControlEnabled;
+                    await WriteText(ctx, disabled ? 403 : 503,
+                        disabled ? "网页远控已关闭" : "视频代理已连接，但未能提供首帧。").ConfigureAwait(false);
                     return;
                 }
                 if (!SessionRecorder.HasViewer(viewerId))

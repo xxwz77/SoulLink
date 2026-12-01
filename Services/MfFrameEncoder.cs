@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
+using SoulLink.Relay;
 using Vortice.MediaFoundation;
 using SharpGen.Runtime;
 
@@ -49,6 +50,7 @@ namespace SoulLink.Services
         private Vortice.MediaFoundation.IMFMediaBuffer? _outputBuffer;
         private bool _initialized, _disposed;
         private const int E_UNEXPECTED = unchecked((int)0x8000FFFF);
+        private const int MF_E_TRANSFORM_STREAM_CHANGE = unchecked((int)0xC00D6D61);
         private const int MF_E_TRANSFORM_NEED_MORE_INPUT = unchecked((int)0xC00D6D72);
         private const int MF_E_NOTACCEPTING = unchecked((int)0xC00D36B4);
         private const int MF_E_NO_MORE_TYPES = unchecked((int)0xC00D36B9);
@@ -56,13 +58,18 @@ namespace SoulLink.Services
         private bool _hardware;
         private bool _hardwareInputAccepted;
         private long _hardwareNoOutput;
+        private readonly bool _softwareOnly;
         private IMFMediaEventGenerator? _events;
         private MftEventCallback? _eventCallback;
         private readonly object _eventGate = new();
         private bool _eventPending, _needInput, _haveOutput;
         private int _eventError;
         private readonly AutoResetEvent _eventReady = new(false);
-        private long _hardwareStartedAt;
+        private long _hardwareNoOutputSince;
+        private const int HardwareStallMilliseconds = 1200;
+        private bool _waitingForInitialIdr;
+        private bool _transformAllocatesOutput;
+        private byte[]? _sequenceParameters, _pictureParameters;
 
         private sealed class MftEventCallback : CallbackBase, IMFAsyncCallback
         {
@@ -95,6 +102,10 @@ namespace SoulLink.Services
         }
 
         public string Name => _hardware ? "MF-Frame-H264-HW" : "MF-Frame-H264-SW";
+        internal bool UsingSoftware => _initialized && !_hardware;
+
+        public MfFrameEncoder(bool softwareOnly = false) => _softwareOnly = softwareOnly;
+
         /// <summary>MF 无 ICodecAPI 无法精确强制 IDR；按需关键帧由 SessionRecorder 的 Dispose 重建策略兜底。</summary>
         public void RequestKeyFrame() { }
         public int ConfiguredBitrateKbps { get; private set; }
@@ -124,7 +135,7 @@ namespace SoulLink.Services
         private static ulong Pack(uint hi, uint lo) => ((ulong)hi << 32) | lo;
 
         public bool TryInitialize(int width, int height, int fps, int bitrateKbps, int preset, int vbvPercent)
-            => TryInitializeCore(width, height, fps, bitrateKbps, allowHardware: true);
+            => TryInitializeCore(width, height, fps, bitrateKbps, allowHardware: !_softwareOnly);
 
         private bool TryInitializeCore(int width, int height, int fps, int bitrateKbps, bool allowHardware)
         {
@@ -135,6 +146,8 @@ namespace SoulLink.Services
             if ((height & 1) != 0) height--;
             if (width <= 0 || height <= 0) return false;
             bool attemptedHardware = false;
+            _waitingForInitialIdr = true;
+            _sequenceParameters = _pictureParameters = null;
 
             try
             {
@@ -166,15 +179,14 @@ namespace SoulLink.Services
                     foreach (var act in swColl) { _transform = act.ActivateObject<IMFTransform>(); _hardware = false; break; }
                 if (_transform == null) { LastError = "系统没有可用的 H.264 MFT"; return false; }
 
-                // ★ 非N卡低延迟：SetOutputType 之前用 ICodecAPI 设低延迟/关B帧/CBR（ffmpeg mfenc.c L869-870 的坑）。
-                //   失败静默降级（微软软 MFT 的 SetValue 返回 S_OK，但读回 E_NOTIMPL，靠码流实测验证生效）。
+                // 低延迟、B 帧和码控在协商输出类型前设置。部分驱动使用非标准的 UI4 类型。
                 try
                 {
                     using var codecApi = _transform.QueryInterface<CodecApi>();
                     if (codecApi != null && codecApi.NativePointer != IntPtr.Zero)
                     {
-                        // AVLowLatencyMode = TRUE（VT_UI4，对齐 ffmpeg mfenc.c L911，非 VT_BOOL）
-                        CodecApi.TrySet(codecApi, CodecApi.AVLowLatencyMode, 1, "AVLowLatencyMode", LogCodecApi);
+                        if (CodecApi.TrySetBoolean(codecApi, CodecApi.AVLowLatencyMode, true, "AVLowLatencyMode") < 0)
+                            CodecApi.TrySet(codecApi, CodecApi.AVLowLatencyMode, 1, "AVLowLatencyMode", LogCodecApi);
                         // AVEncMPVDefaultBPictureCount = 0（关 B 帧，mfenc.c L902）
                         CodecApi.TrySet(codecApi, CodecApi.AVEncMPVDefaultBPictureCount, 0, "DefaultBPictureCount", LogCodecApi);
                         // AVEncCommonRateControlMode = CBR（0，mf_utils.h L129）
@@ -215,18 +227,12 @@ namespace SoulLink.Services
                 {
                     _events = _transform.QueryInterface<IMFMediaEventGenerator>();
                     _eventCallback = new MftEventCallback(this);
-                    _hardwareStartedAt = Environment.TickCount64;
                     BeginGetEvent();
                 }
                 _transform.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, UIntPtr.Zero);
                 _transform.ProcessMessage(TMessageType.MessageNotifyStartOfStream, UIntPtr.Zero);
 
-                var outInfo2 = _transform.GetOutputStreamInfo(0);
-                // MFT 可能报告一个过小的建议值（本机 1920x1080 软编曾因此每帧 MF_E_BUFFERTOOSMALL）。
-                // 给关键帧留足够空间，不要用 NV12 输入大小作为 H.264 输出的上限。
-                _outBufferSize = Math.Max(outInfo2.Size, width * height * 2);
-                _outputSample = MediaFactory.MFCreateSample();
-                _outputBuffer = MediaFactory.MFCreateMemoryBuffer(_outBufferSize);
+                ConfigureOutputBuffer();
 
                 _initialized = true;
                 return true;
@@ -258,11 +264,11 @@ namespace SoulLink.Services
         public byte[]? EncodeNv12(byte[] nv12, long timestampUs)
         {
             if (!_initialized || _disposed || _transform == null) return null;
-            bool softwareOnly = !_hardware;
             if (nv12 == null || nv12.Length == 0) return null;
 
             try
             {
+                if (!_hardware) return PrepareOutput(EncodeSoftware(nv12));
                 // Vortice 的 IMFTransform/IMFSample/IMFMediaBuffer 都是 SharpGen ComObject，
                 // 实现 IDisposable，Dispose 会 Release 自己持有的 COM 引用。
                 // AddBuffer 只让 sample 增加自己的 buf 引用，不转移调用者的引用，故二者都释放。
@@ -282,24 +288,22 @@ namespace SoulLink.Services
                 sample.SampleDuration = _frameDuration;
                 _frameIndex++;
 
-                if (_hardware)
+                byte[]? hardwareNal = PrepareOutput(EncodeHardware(sample));
+                if (hardwareNal != null)
                 {
-                    byte[]? hardwareNal = EncodeHardware(sample);
-                    if (hardwareNal != null) { _hardwareNoOutput = 0; return hardwareNal; }
-                    _hardwareNoOutput++;
-                    if (Environment.TickCount64 - _hardwareStartedAt >= 3000 || _hardwareNoOutput >= 30)
-                    {
-                        if (FallbackToSoftware("硬编首帧超时或连续30帧无输出"))
-                            return EncodeSoftware(nv12);
-                        throw new InvalidOperationException("硬编失败且软编重建失败：" + LastError);
-                    }
-                    return null;
+                    _hardwareNoOutput = 0;
+                    return hardwareNal;
                 }
-                return EncodeSoftware(nv12);
+                long now = Environment.TickCount64;
+                if (_hardwareNoOutput++ == 0) _hardwareNoOutputSince = now;
+                if (now - _hardwareNoOutputSince < HardwareStallMilliseconds) return null;
+                if (FallbackToSoftware("硬编持续无输出，已切换软件 H.264"))
+                    return PrepareOutput(EncodeSoftware(nv12));
+                throw new InvalidOperationException("硬编失败且软编重建失败：" + LastError);
             }
-            catch (Exception ex) when (!softwareOnly)
+            catch (Exception ex) when (_hardware)
             {
-                if (FallbackToSoftware(ex)) return EncodeSoftware(nv12);
+                if (FallbackToSoftware(ex)) return PrepareOutput(EncodeSoftware(nv12));
                 throw new InvalidOperationException("硬编失败且软编重建失败：" + LastError, ex);
             }
             catch (Exception ex)
@@ -311,9 +315,66 @@ namespace SoulLink.Services
             }
         }
 
+        private byte[]? PrepareOutput(byte[]? packet)
+        {
+            if (packet == null || !_waitingForInitialIdr) return packet;
+            var (containsSps, containsPps, containsIdr) = CacheParameterSets(packet);
+            if (!containsIdr) return null;
+            if ((_sequenceParameters == null && !containsSps) || (_pictureParameters == null && !containsPps))
+            {
+                try
+                {
+                    using var outputType = _transform?.GetOutputCurrentType(0);
+                    if (outputType != null && outputType.GetBlobSize(MediaTypeAttributeKeys.MpegSequenceHeader) is > 0 and <= 128 * 1024)
+                        CacheParameterSets(outputType.GetBlob(MediaTypeAttributeKeys.MpegSequenceHeader));
+                }
+                catch (SharpGenException) { }  // 部分驱动只在码流中携带参数集。
+            }
+            if ((!containsSps && _sequenceParameters == null) || (!containsPps && _pictureParameters == null))
+                return null;
+            _waitingForInitialIdr = false;
+            if (containsSps && containsPps) return packet;
+
+            using var output = new MemoryStream();
+            if (_sequenceParameters is { } sps)
+            {
+                output.Write([0, 0, 0, 1]);
+                output.Write(sps);
+            }
+            if (_pictureParameters is { } pps)
+            {
+                output.Write([0, 0, 0, 1]);
+                output.Write(pps);
+            }
+            output.Write(packet);
+            return output.ToArray();
+        }
+
+        private (bool Sps, bool Pps, bool Idr) CacheParameterSets(byte[] packet)
+        {
+            bool containsSps = false, containsPps = false, containsIdr = false;
+            foreach (var (offset, length) in SessionRecorder.Nals(packet))
+            {
+                if (length <= 0) continue;
+                int type = packet[offset] & 0x1f;
+                if (type == 7)
+                {
+                    containsSps = true;
+                    if (length <= 64 * 1024) _sequenceParameters = packet.AsSpan(offset, length).ToArray();
+                }
+                else if (type == 8)
+                {
+                    containsPps = true;
+                    if (length <= 64 * 1024) _pictureParameters = packet.AsSpan(offset, length).ToArray();
+                }
+                else if (type == 5) containsIdr = true;
+            }
+
+            return (containsSps, containsPps, containsIdr);
+        }
+
         private byte[]? EncodeSoftware(byte[] nv12)
         {
-            _frameIndex--;
             using var sample = MediaFactory.MFCreateSample();
             using var buf = MediaFactory.MFCreateMemoryBuffer(nv12.Length);
             bool locked = false;
@@ -330,40 +391,10 @@ namespace SoulLink.Services
             sample.SampleDuration = _frameDuration;
             _frameIndex++;
             _transform!.ProcessInput(0, sample, 0);
-            if (_outputSample == null || _outputBuffer == null) throw new InvalidOperationException("输出缓冲未初始化");
-                // 同一编码器单线程使用：每帧复用缓冲，不把 2*w*h 的 MF 缓冲无限留在旧样本上。
-                // NAL 已复制成独立 byte[] 返回；下一次写入前才清空/解挂旧缓冲。
-                _outputSample.RemoveAllBuffers();
-                _outputBuffer.CurrentLength = 0;
-                _outputSample.AddBuffer(_outputBuffer);
-                var outBuf = new OutputDataBuffer { StreamID = 0, Sample = _outputSample };
-                try
-                {
-                    var status = new ProcessOutputStatus();
-                    byte[]? result = null;
-                    while (true)
-                    {
-                        var r = _transform.ProcessOutput(ProcessOutputFlags.None, 1, ref outBuf, out status);
-                        if (!r.Success) break;
-                        IMFSample? got = outBuf.Sample;
-                        outBuf.Sample = null;
-                        if (got == null) break;
-                        try { result = ExtractNals(got); }
-                        finally
-                        {
-                            // MFT 可能替换 Sample：必须释放实际返回的对象，包括其缓冲引用。
-                            got.RemoveAllBuffers();
-                            if (!ReferenceEquals(got, _outputSample))
-                            {
-                                // 若 MFT 换了 sample，旧字段不再代表本帧返回对象；替换前释放旧引用。
-                                _outputSample.Dispose();
-                                _outputSample = got;
-                            }
-                        }
-                    }
-                    return result;
-                }
-                finally { outBuf.Sample = null; }
+            byte[]? packet = ReadOutput(out int status);
+            if (status < 0 && status != MF_E_TRANSFORM_NEED_MORE_INPUT)
+                Marshal.ThrowExceptionForHR(status);
+            return packet;
         }
 
         private byte[]? EncodeHardware(IMFSample input)
@@ -464,41 +495,67 @@ namespace SoulLink.Services
 
         private byte[]? EncodeHardwareOutput()
         {
-            if (_outputSample == null || _outputBuffer == null || _transform == null) throw new InvalidOperationException("输出缓冲未初始化");
-            byte[]? result = null;
-            for (int guard = 0; guard < 64 && _haveOutput; guard++)
+            lock (_eventGate) _haveOutput = false;
+            byte[]? packet = ReadOutput(out int status);
+            if (status < 0 && status is not (E_UNEXPECTED or MF_E_TRANSFORM_NEED_MORE_INPUT or MF_E_NO_MORE_TYPES))
+                Marshal.ThrowExceptionForHR(status);
+            return packet;
+        }
+
+        private byte[]? ReadOutput(out int status)
+        {
+            var packet = ReadOutputSample(out status);
+            if (status != MF_E_TRANSFORM_STREAM_CHANGE) return packet;
+
+            using var outputType = _transform!.GetOutputAvailableType(0, 0);
+            if (outputType.GetGUID(MF_MT_SUBTYPE) != MFVideoFormat_H264 ||
+                (outputType.GetUInt64(MF_MT_FRAME_SIZE, out ulong size).Success && size != Pack((uint)_width, (uint)_height)))
+                return null;
+            _transform.SetOutputType(0, outputType, 0);
+            _waitingForInitialIdr = true;
+            _sequenceParameters = _pictureParameters = null;
+            ConfigureOutputBuffer();
+            return ReadOutputSample(out status);
+        }
+
+        private void ConfigureOutputBuffer()
+        {
+            var info = _transform!.GetOutputStreamInfo(0);
+            _outputSample?.Dispose();
+            _outputBuffer?.Dispose();
+            _outputSample = null;
+            _outputBuffer = null;
+            _transformAllocatesOutput = (info.Flags & (int)OutputStreamInfoFlags.OutputStreamProvidesSamples) != 0;
+            if (_transformAllocatesOutput) return;
+            // 给关键帧留出空间，部分 MFT 报告的缓冲区建议值偏小。
+            _outBufferSize = Math.Max(info.Size, _width * _height * 2);
+            _outputSample = MediaFactory.MFCreateSample();
+            _outputBuffer = MediaFactory.MFCreateMemoryBuffer(_outBufferSize);
+        }
+
+        private byte[]? ReadOutputSample(out int status)
+        {
+            if (!_transformAllocatesOutput)
             {
-                lock (_eventGate) _haveOutput = false;
+                if (_outputSample == null || _outputBuffer == null)
+                    throw new InvalidOperationException("输出缓冲未初始化");
                 _outputSample.RemoveAllBuffers();
                 _outputBuffer.CurrentLength = 0;
                 _outputSample.AddBuffer(_outputBuffer);
-                var outBuf = new OutputDataBuffer { StreamID = 0, Sample = _outputSample };
-                try
-                {
-                    var status = new ProcessOutputStatus();
-                    var hr = _transform.ProcessOutput(ProcessOutputFlags.None, 1, ref outBuf, out status);
-                    if (!hr.Success)
-                    {
-                        if (hr.Code == E_UNEXPECTED || hr.Code == MF_E_TRANSFORM_NEED_MORE_INPUT || hr.Code == MF_E_NO_MORE_TYPES) break;
-                        Marshal.ThrowExceptionForHR(hr.Code);
-                    }
-                    var got = outBuf.Sample;
-                    outBuf.Sample = null;
-                    if (got == null) break;
-                    try { result = ExtractNals(got); }
-                    finally
-                    {
-                        got.RemoveAllBuffers();
-                        if (!ReferenceEquals(got, _outputSample))
-                        {
-                            _outputSample.Dispose();
-                            _outputSample = got;
-                        }
-                    }
-                }
-                finally { outBuf.Sample = null; }
             }
-            return result;
+            var output = new OutputDataBuffer { StreamID = 0, Sample = _outputSample };
+            try
+            {
+                var result = _transform!.ProcessOutput(ProcessOutputFlags.None, 1, ref output, out _);
+                status = result.Code;
+                return result.Success && output.Sample is { } sample ? ExtractNals(sample) : null;
+            }
+            finally
+            {
+                if (!ReferenceEquals(output.Sample, _outputSample)) output.Sample?.Dispose();
+                output.Sample = null;
+                output.Events?.Dispose();
+            }
         }
 
         private static byte[]? ExtractNals(IMFSample sample)
@@ -516,7 +573,7 @@ namespace SoulLink.Services
                 Marshal.Copy(pData, bytes, 0, len);
             }
             finally { if (locked) buf.Unlock(); }
-            return bytes;
+            return NormalizeAnnexB(bytes);
         }
 
         /// <summary>
@@ -526,6 +583,16 @@ namespace SoulLink.Services
         ///   所以 /stream 生产路径**不调用此方法**，直接写原始 NAL。
         ///   此方法保留给「某些 MFT 输出长度前缀」的兼容场景（需按实际输出格式判断）。
         /// </summary>
+        internal static byte[]? NormalizeAnnexB(byte[] sample)
+        {
+            if (sample.Length >= 4 && sample[0] == 0 && sample[1] == 0
+                && sample[2] == 0 && sample[3] == 1)
+                return sample;
+            var converted = ToAnnexB(sample);
+            if (converted.Length != 0) return converted;
+            return sample.Length >= 4 && sample[0] == 0 && sample[1] == 0 && sample[2] == 1 ? sample : null;
+        }
+
         public static byte[] ToAnnexB(byte[] lengthPrefixed)
         {
             using var ms = new MemoryStream(lengthPrefixed.Length + 32);
@@ -535,12 +602,14 @@ namespace SoulLink.Services
             {
                 int len = (lengthPrefixed[i] << 24) | (lengthPrefixed[i + 1] << 16) | (lengthPrefixed[i + 2] << 8) | lengthPrefixed[i + 3];
                 i += 4;
-                if (len <= 0 || i + len > lengthPrefixed.Length) break;
+                if (len <= 0 || len > lengthPrefixed.Length - i || (lengthPrefixed[i] & 0x80) != 0
+                    || (lengthPrefixed[i] & 0x1f) is 0 or > 23)
+                    return Array.Empty<byte>();
                 ms.Write(startCode, 0, 4);
                 ms.Write(lengthPrefixed, i, len);
                 i += len;
             }
-            return ms.ToArray();
+            return i == lengthPrefixed.Length ? ms.ToArray() : Array.Empty<byte>();
         }
 
         public void Dispose()

@@ -4,6 +4,25 @@
              FontFamily="{StaticResource UiFont}">
 
     <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <StackPanel Margin="2,0,2,12">
+            <TextBlock Text="联机大厅" Style="{StaticResource H1}" Margin="0,0,0,9" />
+            <StackPanel Orientation="Horizontal">
+                <ToggleButton x:Name="SoulLinkTab" Content="SoulLink互联" IsChecked="True"
+                              Style="{StaticResource ChipToggle}" Click="LobbySection_Click" />
+                <ToggleButton x:Name="MojanTab" Content="莫酱-联机狗粮" Margin="8,0,0,0" Visibility="Collapsed"
+                              Style="{StaticResource ChipToggle}" Click="LobbySection_Click" />
+            </StackPanel>
+        </StackPanel>
+
+        <ContentControl x:Name="MojanHostView" Grid.Row="1" Visibility="Collapsed"
+                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+
+        <Grid x:Name="SoulLinkLobby" Grid.Row="1">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*" />
             <ColumnDefinition Width="18" />
@@ -23,7 +42,7 @@
                     <!-- 第一行：标题 + 连接状态 -->
                     <Grid Grid.Row="0" Margin="2,0,2,10">
                         <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="联机大厅" Style="{StaticResource Title}"
+                            <TextBlock Text="房间列表" Style="{StaticResource Title}"
                                        VerticalAlignment="Center" />
                             <Ellipse x:Name="ConnDot" Width="7" Height="7"
                                      VerticalAlignment="Center" Margin="14,3,5,0"
@@ -139,5 +158,6 @@
                 </StackPanel>
             </Grid>
         </Border>
+        </Grid>
     </Grid>
 </UserControl>

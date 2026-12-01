@@ -125,7 +125,14 @@ public static partial class WebServer
             byId ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
         if (matches.Length != 1) return false;
         error = "该账号未开启远控权限。";
-        return !route.RequiresControl || App.Config.Settings.IsRemoteControlEnabledFor(matches[0].Id);
+        if (route.RequiresControl && !App.Config.Settings.IsRemoteControlEnabledFor(matches[0].Id)) return false;
+        if (route.Path != "/api/workbench/save") return true;
+        var batch = body.EnumerateObject().Where(field => field.Name.Equals("planAccounts", StringComparison.OrdinalIgnoreCase))
+            .Take(2).ToArray();
+        if (batch.Length == 0) return true;
+        return batch.Length == 1 && batch[0].Value.ValueKind == JsonValueKind.Array
+            && batch[0].Value.EnumerateArray().All(item => item.ValueKind == JsonValueKind.String
+                && accounts.Any(account => account.Id == item.GetString() && App.Config.Settings.IsRemoteControlEnabledFor(account.Id)));
     }
 
     private static string? ReadRemoteTarget(JsonElement body, string key)
@@ -138,13 +145,14 @@ public static partial class WebServer
 
     internal static byte[] RemoteFeatureJson(RemoteFeatureRoute route, bool cloudCanControl, byte[] bytes)
     {
-        if ((route.Path is "/api/workbench" or "/api/bgi/inventory" or "/api/updates" or "/api/updates/settings") && !cloudCanControl ||
+        if ((route.Path is "/api/workbench" or "/api/workbench/item" or "/api/bgi/inventory" or "/api/updates" or "/api/updates/settings") && !cloudCanControl ||
             route.Path is "/taskedit/api/picklists" or "/taskedit/api/templatelists" ||
             route.Kind == RemoteFeatureKind.TaskWrite)
         {
             var json = JsonNode.Parse(bytes) as JsonObject ?? throw new JsonException();
             if (route.Path == "/api/workbench" && json["accounts"] is JsonArray accounts)
                 foreach (var item in accounts.OfType<JsonObject>()) item["canControl"] = false;
+            if (route.Path == "/api/workbench/item") json.Remove("planAccounts");
             if (route.Path == "/api/updates" && json["targets"] is JsonArray targets)
                 foreach (var item in targets.OfType<JsonObject>()) item["canControl"] = false;
             if (route.Path == "/api/updates/settings" && json["settings"] is JsonObject settings)

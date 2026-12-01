@@ -188,7 +188,7 @@ internal static class RemoteDeviceTunnel
                     break;
                 case RemoteFeatureKind.StreamDiagnostics:
                     int diagnosticSession = int.Parse(values["sessionId"], CultureInfo.InvariantCulture);
-                    var diagnostics = await WebServer.LiveDiagnosticsAsync(diagnosticSession, ct).ConfigureAwait(false);
+                    var diagnostics = await WebServer.LiveDiagnosticsAsync(diagnosticSession, ct, preferCloud: true).ConfigureAwait(false);
                     if (!permissions().CanLive)
                         await ErrorAsync(reply, 403, "当前账号没有远程直播权限。", ct).ConfigureAwait(false);
                     else
