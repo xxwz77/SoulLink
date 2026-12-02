@@ -16,8 +16,34 @@ public static partial class WebServer
         return matches.Length == 1 ? matches[0] : null;
     }
 
+    private static Account? FindBgiDataAccount(string? user, string? profile)
+    {
+        if (profile == null) return FindWebDataAccount(user);
+        if (string.IsNullOrWhiteSpace(user) || profile.Length is 0 or > 128) return null;
+        return AccountScope.Accounts().FirstOrDefault(account => account.Id == profile &&
+            string.Equals(account.UserName, user.Trim(), StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static Account? FindBgiDataAccount(HttpListenerContext ctx)
+        => FindBgiDataAccount(ctx.Request.QueryString["user"], ctx.Request.QueryString["profile"]);
+
     private static bool IsWebDataAccountCurrent(string user, string accountId)
-        => string.Equals(FindWebDataAccount(user)?.Id, accountId, StringComparison.Ordinal);
+        => FindBgiDataAccount(user, accountId) != null;
+
+    private static string BgiRecordAccount(string user, string accountId)
+        => LanAgentHost.IsPaired(accountId) ? LanAgentLogs.RecordAccount(accountId) : user;
+
+    private static Account? FindBgiRecordAccount(string key)
+    {
+        if (!key.StartsWith("lan:", StringComparison.OrdinalIgnoreCase))
+        {
+            var account = FindWebDataAccount(key);
+            return AccountScope.IsLanAgentPaired(account) ? null : account;
+        }
+
+        return AccountScope.Accounts().FirstOrDefault(account => AccountScope.IsLanAgentPaired(account)
+            && string.Equals(LanAgentLogs.RecordAccount(account.Id), key, StringComparison.OrdinalIgnoreCase));
+    }
 
     private static bool IsMiyousheWriteAuthorized(HttpListenerContext ctx)
     {

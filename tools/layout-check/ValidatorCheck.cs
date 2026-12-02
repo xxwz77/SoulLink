@@ -36,6 +36,20 @@ public static class ValidatorCheck
         Check(FlowActionBinding.Choices(cfg, owner).Select(choice => choice.Id).SequenceEqual(new[] { "legacy" })
             && FlowActionBinding.ResolveAction("batch", owner, cfg, out _) == null,
             "自动化节点继续只绑定所属账号的单项动作");
+        var sessionFlow = new AutomationFlow { AccountId = owner.Id };
+        var sessionContact = C("session-owner");
+        sessionContact.Type = FlowNodeType.TrigSessionOnline;
+        sessionContact.Set("user", owner.UserName);
+        var sessionOutput = A("session-output");
+        sessionFlow.Nodes.AddRange([sessionContact, sessionOutput]);
+        Link(sessionFlow, sessionContact, sessionOutput);
+        var structure = FlowValidator.ValidateStructure(sessionFlow);
+        Check(!structure.HasError && !FlowValidator.ValidateEnvironment(sessionFlow, cfg).HasError,
+            "结构通过后实时校验可用账号");
+        cfg.Accounts.Remove(owner);
+        Check(!structure.HasError && Error(FlowValidator.ValidateEnvironment(sessionFlow, cfg), "目标账号不存在"),
+            "复用结构结果时撤销的目标账号仍拒绝执行");
+        cfg.Accounts.Add(owner);
         var repeat=FlowValidator.Validate(f);
         Check(repeat.Issues.Any(i=>!i.IsError&&i.Message.StartsWith("未设置「当天完成」")),"无 END 提示循环执行");
         Check(repeat.Issues.All(i=>!i.Message.Contains("出口未连接")),"末尾动作不再误报出口未连接");
@@ -79,6 +93,32 @@ public static class ValidatorCheck
         var savedQueue = FlowEdits.Commit(legacyQueue, null, DateTime.Now, null).Nodes.Single();
         Check(savedQueue.Get("bgiQueueMode") == "Preempt" && !savedQueue.GetBool("bgiQueueResumeAfterPreempt", false),
             "旧插队配置保存为单一打断模式");
+        var notificationType = FlowNodeCatalog.Get(FlowNodeType.ActSendThirdPartyNotification)!;
+        Check((int)notificationType.Type == 51 && notificationType.Kind == FlowNodeKind.Action
+            && notificationType.Params.Single(p => p.Key == "channels").Kind == FlowParamKind.NotificationChannels
+            && notificationType.Params.Single(p => p.Key == "sendRawLog").Default == "true"
+            && notificationType.Params.Single(p => p.Key == "sendScreenshot").Default == "false"
+            && FlowNodeCatalog.Get(FlowNodeType.ActSendQqScreenshot)?.Title == "发送 QQ 截图",
+            "通知节点公开多选渠道、两个内容默认值，保留旧 QQ 截图节点");
+        var notificationFlow = new AutomationFlow();
+        var trigger = C("notification-trigger");
+        var notification = new FlowNode { Id = "notify", Type = FlowNodeType.ActSendThirdPartyNotification, Kind = FlowNodeKind.Action };
+        notificationFlow.Nodes.AddRange([trigger, notification]);
+        Link(notificationFlow, trigger, notification);
+        notification.Set("channels", " ,  ,");
+        Check(Error(FlowValidator.Validate(notificationFlow), "至少需要选择一个通知渠道"), "仅空白和分隔符也拒绝保存");
+        notification.Set("channels", "saved-offline,active-test,saved-offline");
+        Check(FlowNodeCatalog.ReadNotificationChannels(notification.Get("channels")).SequenceEqual(["saved-offline", "active-test"])
+            && !FlowValidator.Validate(notificationFlow).HasError, "保留已选择的渠道 ID，默认发送原文");
+        notification.Set("sendRawLog", "false");
+        Check(Error(FlowValidator.Validate(notificationFlow), "至少需要选择一项发送内容"), "关闭两项发送内容时拒绝保存");
+        notification.Set("sendScreenshot", "true");
+        Check(!FlowValidator.Validate(notificationFlow).HasError, "允许只发送截图");
+        notification.Set("sendRawLog", "true");
+        var notificationCopy = FlowEdits.Commit(FlowEdits.DraftOf(notificationFlow), null, DateTime.Now, null)
+            .Nodes.Single(node => node.Type == FlowNodeType.ActSendThirdPartyNotification);
+        Check(notificationCopy.Get("channels") == notification.Get("channels") && notificationCopy.GetBool("sendScreenshot", false)
+            && notificationCopy.GetBool("sendRawLog", false), "流程草稿保存保留未知渠道及并选内容");
         Console.WriteLine(fails==0?"ALL PASSED":"FAILURES="+fails);return fails;
     }
 }

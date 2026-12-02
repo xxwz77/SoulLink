@@ -24,7 +24,7 @@
     <!-- ★★ 必须与主程序 <Version> 同步（且 >= BrokerProtocol.MinimumServiceVersion = 2.17.13.0）。
          BrokerProtocol.SelfAppVersion / ServerExeVersion 读这里的 FileVersion 做服务版本自检；
          若这里低于 MinimumServiceVersion，服务会被判 OUTDATED、投送全被拦。语义未变，只是载体换成 Broker.exe。 -->
-    <Version>3.3.40</Version>
+    <Version>3.3.41</Version>
     <FileVersion>$(Version).0</FileVersion>
     <AssemblyVersion>$(Version).0</AssemblyVersion>
     <AssemblyTitle>SoulLink Broker 服务</AssemblyTitle>
@@ -42,6 +42,10 @@
     <Compile Include="../Services/SystemLauncher.cs" Link="Services/SystemLauncher.cs" />
     <Compile Include="../Services/BrokerService.cs" Link="Services/BrokerService.cs" />
     <Compile Include="../Services/BrokerProtocol.cs" Link="Services/BrokerProtocol.cs" />
+    <Compile Include="../Services/BrokerProgramProtocol.cs" Link="Services/BrokerProgramProtocol.cs" />
+    <Compile Include="../Services/BrokerProgramServer.cs" Link="Services/BrokerProgramServer.cs" />
+    <Compile Include="../Services/BrokerProgramJournal.cs" Link="Services/BrokerProgramJournal.cs" />
+    <Compile Include="../Services/BgiQueuePipe.cs" Link="Services/BgiQueuePipe.cs" />
     <Compile Include="../Services/BrokerInstall.cs" Link="Services/BrokerInstall.cs" />
     <Compile Include="../Services/BrokerArguments.cs" Link="Services/BrokerArguments.cs" />
     <Compile Include="../Services/SessionService.cs" Link="Services/SessionService.cs" />

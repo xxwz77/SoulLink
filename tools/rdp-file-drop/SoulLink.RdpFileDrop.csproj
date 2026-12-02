@@ -11,5 +11,6 @@
   <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="..\..\Services\RdpFileDropPortalWire.cs" Link="RdpFileDropPortalWire.cs" />
+    <Compile Include="..\..\Services\RdpFileDropViewport.cs" Link="RdpFileDropViewport.cs" />
   </ItemGroup>
 </Project>

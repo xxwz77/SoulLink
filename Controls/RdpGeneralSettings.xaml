@@ -20,11 +20,18 @@
       <TextBlock Text="忽略远端程序对本机光标的位置更新。修改此设置或启停实验功能模块后，已连接的 RDP 画面须断开并重新连接。"
                  Style="{StaticResource Caption}" Margin="28,6,0,0" TextWrapping="Wrap" />
 
+     </StackPanel>
+
+     <StackPanel x:Name="FileDropOptions" Visibility="Collapsed">
       <CheckBox x:Name="FileDropCheck" Style="{StaticResource GlassCheckBox}" Margin="0,14,0,0"
                 Content="拖入文件到 RDP（实验性）" Click="FileDrop_Click" />
-      <TextBlock Text="将本机文件或文件夹拖到远程桌面、打开的文件夹或文件夹图标。使用普通权限的资源管理器拖入时，确认后开始复制。"
+      <TextBlock Text="解锁同一台 Windows 上另一账号的 RDP 画面并退出键鼠捕获。从资源管理器把文件拖到远程桌面、打开的文件夹或文件夹图标，确认后开始复制。"
                  Style="{StaticResource Caption}" Margin="28,6,0,0" TextWrapping="Wrap" />
+      <TextBlock x:Name="FileDropStatusText" Style="{StaticResource Caption}" Margin="28,6,0,0" TextWrapping="Wrap" />
      </StackPanel>
+     <TextBlock x:Name="FileDropMigrationText" Style="{StaticResource Caption}" Margin="0,14,0,0"
+                TextWrapping="Wrap" Visibility="Collapsed"
+                Text="已保留此前开启的文件拖放设置。此功能现在是独立模块。请在「模块仓库 → SoulLink拓展」下载并启用「RDP 文件拖放」，并启用 Experimental。" />
 
      <!-- 灵敏度：标签左、数值右。
           ★ 两个 TextBlock 必须显式指定 Grid.Column，否则都落在第 0 列叠在一起（曾经踩过）。 -->

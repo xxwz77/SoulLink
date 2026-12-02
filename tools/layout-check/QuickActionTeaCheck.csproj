@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="QuickActionTeaCheck.cs" />
+    <Compile Include="..\..\Services\ActionService.cs" />
+    <Compile Include="..\..\Services\BgiTaskArguments.cs" />
+    <Compile Include="..\..\Models\BgiQueueMode.cs" />
+  </ItemGroup>
+</Project>

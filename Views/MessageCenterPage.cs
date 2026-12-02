@@ -39,10 +39,15 @@ public sealed class MessageCenterPage : UserControl
         Refresh();
     }
 
-    internal void Select(string id)
+    internal bool Select(string id)
     {
         foreach (TabItem tab in _tabs.Items)
-            if ((tab.Tag as ISoulLinkDesktopPlugin)?.Id == id) { _tabs.SelectedItem = tab; break; }
+        {
+            if (tab.Tag is not ISoulLinkDesktopPlugin plugin || plugin.Id != id) continue;
+            _tabs.SelectedItem = tab;
+            return ReferenceEquals(_current, plugin) && _view != null;
+        }
+        return false;
     }
 
     internal void Refresh()

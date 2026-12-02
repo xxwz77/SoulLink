@@ -11,6 +11,8 @@
     <NoWarn>$(NoWarn);CA1416;CA1420;SYSLIB1054;CS8618</NoWarn>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Remove="MfFrameLatencyCheck.cs" />
+    <Compile Remove="MfSyntheticWorkerCheck.cs" />
     <PackageReference Include="Vortice.MediaFoundation" Version="3.8.3" />
     <PackageReference Include="SharpGen.Runtime.COM" Version="2.4.2-beta" />
   </ItemGroup>

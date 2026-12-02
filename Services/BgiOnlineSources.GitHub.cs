@@ -14,10 +14,13 @@ internal static partial class BgiOnlineSources
     private const string GitHubApi = "https://api.github.com/repos/" + GitHubRepo;
     private const string ActionsArtifact = "BetterGI_7z";
 
-    internal static async Task<IReadOnlyList<Package>> GetCatalogAsync(Source source, string coordinator, CancellationToken ct)
+    internal static async Task<IReadOnlyList<Package>> GetCatalogAsync(Source source, string address, CancellationToken ct,
+        bool requirePublicManualSource = false)
     {
+        if (source == Source.Manual)
+            return [await CheckManualSourceAsync(address, requirePublicManualSource, ct).ConfigureAwait(false)];
         if (source != Source.GitHubReleases && source != Source.GitHubActions)
-            return [await CheckAsync(source, coordinator, ct).ConfigureAwait(false)];
+            return [await CheckAsync(source, address, ct).ConfigureAwait(false)];
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));

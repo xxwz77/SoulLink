@@ -9,6 +9,7 @@ namespace SoulLink.Plugins.Notifications;
 
 internal static class ChannelProvider
 {
+    internal const int MaxFlowScreenshotBytes = 8 * 1024 * 1024;
     public static string Id => "notify-email";
     public static string Name => "邮件";
     public static ChannelField[] Fields =>
@@ -80,9 +81,8 @@ internal static class ChannelProvider
         var mailBody = new BodyBuilder { TextBody = body };
         if (c.Image is { Length: > 0 } image)
         {
-            var png = image is [0x89, 0x50, 0x4e, 0x47, ..];
-            mailBody.Attachments.Add(png ? "screenshot.png" : "screenshot.jpg", image,
-                new ContentType("image", png ? "png" : "jpeg"));
+            mailBody.Attachments.Add(ChannelContext.ScreenshotFileName(image), image,
+                new ContentType("image", ChannelContext.IsJpeg(image) ? "jpeg" : "png"));
         }
         message.Body = mailBody.ToMessageBody();
 

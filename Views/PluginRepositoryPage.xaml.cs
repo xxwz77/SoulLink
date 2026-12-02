@@ -1,12 +1,19 @@
 using SoulLink.Services;
 using SoulLink.Plugins;
+using SoulLink.Controls;
+using SoulLink.ModuleSdk;
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Threading;
 
 namespace SoulLink.Views
 {
@@ -14,17 +21,34 @@ namespace SoulLink.Views
     {
         private bool _active;
         private CancellationTokenSource? _operation;
+        private CancellationTokenSource? _developerKitOperation;
         private (string Endpoint, string Username, bool SignedIn) _account;
-        private int _category;
+        private const string CategoryRegion = "module-repository:categories";
+        private string _category = "soullink";
+        private readonly Button[] _categoryTabs;
         private string? _moduleId;
+        private string? _detailsId;
         private ISoulLinkDesktopPlugin? _module;
+        private (string Id, string ButtonName)? _returnFocus;
 
-        public PluginRepositoryPage() => InitializeComponent();
+        public PluginRepositoryPage()
+        {
+            InitializeComponent();
+            _categoryTabs = [SoulLinkTab, OfficialTab, BgiTab, CommunicationsTab];
+            foreach (var tab in _categoryTabs)
+            {
+                tab.ToolTip = "拖动调整顺序，或按 Ctrl 加方向键移动";
+                ModuleOrderDrag.Attach(tab, CategoryRegion, (string)tab.Tag,
+                    () => CategoryTabs.Children.Cast<Button>().Select(item => (string)item.Tag).ToArray(), RefreshCategories);
+            }
+        }
 
         internal void OnPageActivated()
         {
             if (_active) return;
             _active = true;
+            RefreshDeveloperKit();
+            _category = OrderedCategoryIds()[0];
             DesktopPlugins.Changed += RefreshSnapshot;
             RefreshSnapshot();
             _ = RunAsync();
@@ -36,7 +60,9 @@ namespace SoulLink.Views
             _active = false;
             DesktopPlugins.Changed -= RefreshSnapshot;
             _operation?.Cancel();
+            _developerKitOperation?.Cancel();
             CloseModule();
+            _returnFocus = null;
         }
 
         internal void OnAccountChanged(string endpoint, string username)
@@ -44,8 +70,10 @@ namespace SoulLink.Views
             var account = (endpoint, username, DesktopPlugins.IsSignedIn);
             if (_account == account) return;
 
+            _developerKitOperation?.Cancel();
             _account = account;
             CloseModule();
+            _returnFocus = null;
             LoginNotice.Visibility = _account.SignedIn ? Visibility.Collapsed : Visibility.Visible;
             CatalogStatus.Visibility = EmptyState.Visibility = Visibility.Collapsed;
             PluginList.ItemsSource = null;
@@ -59,50 +87,191 @@ namespace SoulLink.Views
 
         private void Category_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is not Button { Tag: string tag } || !int.TryParse(tag, out int category)) return;
+            if (sender is not Button { Tag: string category }) return;
             _category = category;
             CloseModule();
+            _returnFocus = null;
             RefreshSnapshot();
         }
 
-        private static int CategoryFor(DesktopPluginInfo info) => info.Category switch
+        private void ResetCategoryOrder_Click(object sender, RoutedEventArgs e)
         {
-            "soullink" => 0, "official-data" => 1, "bgi" => 2, "communications" => 3,
-            _ => LegacyCategory(info.Id)
-        };
+            ModuleLayoutSettings.Reset(CategoryRegion);
+            RefreshCategories();
+        }
 
-        private static int LegacyCategory(string id) => id switch
+        private void RefreshCategories()
         {
-            DesktopPlugins.PrimarySessionRemoteId or BgiTrust.ModuleId or MessageSubscriptions.ModuleId or ExperimentalModule.Id or "time-calibration" => 0,
-            MiyousheModules.DomesticId or MiyousheModules.OverseasId => 1,
-            "qq-bot" => 3,
-            _ => 2
+            var focused = _categoryTabs.FirstOrDefault(tab => tab.IsKeyboardFocusWithin);
+            if (ResetCategoryOrderButton.IsKeyboardFocusWithin && !ModuleLayoutSettings.HasOrder(CategoryRegion))
+                focused = _categoryTabs.First(tab => (string)tab.Tag == _category);
+
+            var order = OrderedCategoryIds();
+            for (int i = 0; i < order.Length; i++)
+            {
+                var tab = _categoryTabs.First(item => (string)item.Tag == order[i]);
+                tab.SetResourceReference(ForegroundProperty, order[i] == _category ? "DesktopAccent" : "TextPrimary");
+                if (CategoryTabs.Children[i] == tab) continue;
+                CategoryTabs.Children.Remove(tab);
+                CategoryTabs.Children.Insert(i, tab);
+            }
+            ResetCategoryOrderButton.IsEnabled = ModuleLayoutSettings.HasOrder(CategoryRegion);
+            if (focused != null && !focused.IsKeyboardFocusWithin) focused.Focus();
+        }
+
+        private string[] OrderedCategoryIds() => ModuleLayoutSettings.Order(CategoryRegion, _categoryTabs.Select(tab => (string)tab.Tag));
+
+        private static string CategoryFor(DesktopPluginInfo info) => info.Category switch
+        {
+            "soullink" or "official-data" or "bgi" or "communications" => info.Category,
+            _ => info.Id switch
+            {
+                DesktopPlugins.PrimarySessionRemoteId or BgiTrust.ModuleId or MessageSubscriptions.ModuleId or
+                    ExperimentalModule.Id or RdpFileDropModule.Id or "time-calibration" or "rdp-explorer" => "soullink",
+                MiyousheModules.DomesticId or MiyousheModules.OverseasId => "official-data",
+                "qq-bot" => "communications",
+                _ => "bgi",
+            },
         };
 
         private static int CategoryOrder(string id) => id == MiyousheModules.DomesticId ? 0 : 1;
 
         private void Refresh_Click(object sender, RoutedEventArgs e) => _ = RunAsync();
 
-        private void Open_Click(object sender, RoutedEventArgs e)
+        private void RefreshDeveloperKit()
         {
-            if (!_active || sender is not Button { DataContext: PluginRow { CanOpen: true } row }) return;
-            if (row.Id is MessageSubscriptions.ModuleId or MessageSubscriptions.QqId)
-            {
-                (Window.GetWindow(this) as MainWindow)?.NavigateToMessages(row.Id);
-                return;
-            }
-            if (row.Id is MiyousheModules.DomesticId or MiyousheModules.OverseasId)
-            {
-                (Window.GetWindow(this) as MainWindow)?.NavigateToMiyoushe(
-                    row.Id == MiyousheModules.DomesticId ? "cn" : "os");
-                return;
-            }
-            OpenModule(row.Id, row.Name);
+            string? installed = CommunityDeveloperKit.InstalledDirectory();
+            bool busy = _developerKitOperation != null;
+            DeveloperKitAction.Text = busy ? "正在检查并下载…" : installed == null ? "点击下载开发资料" : "点击打开文件夹";
+            DeveloperKitLocation.Text = installed == null
+                ? $"下载位置　{CommunityDeveloperKit.Root}"
+                : $"文件位置　{installed}";
+            DeveloperKitCard.IsEnabled = !busy;
+            UpdateDeveloperKit.IsEnabled = installed != null && !busy;
+            DeveloperKitCard.ToolTip = installed == null ? "点击下载开发教程、接口说明和示例" : "点击打开文件夹，右键检查更新";
+            System.Windows.Automation.AutomationProperties.SetName(DeveloperKitCard, $"第三方模块开发，{DeveloperKitAction.Text}");
         }
 
-        internal void OpenModule(string id, string name)
+        private async void OpenDeveloperKit_Click(object sender, RoutedEventArgs e)
         {
-            if (!_active || DesktopPlugins.GetActive(id) == null) return;
+            if (!_active || _developerKitOperation != null) return;
+            if (CommunityDeveloperKit.InstalledDirectory() is not { } installed)
+            {
+                await DownloadDeveloperKitAsync();
+                return;
+            }
+            try
+            {
+                using var folder = Process.Start(new ProcessStartInfo(installed) { UseShellExecute = true });
+                DeveloperKitStatus.Visibility = Visibility.Collapsed;
+            }
+            catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                ShowDeveloperKitStatus($"无法打开文件夹。{ex.Message}", error: true);
+            }
+        }
+
+        private async void UpdateDeveloperKit_Click(object sender, RoutedEventArgs e) => await DownloadDeveloperKitAsync();
+
+        private async Task DownloadDeveloperKitAsync()
+        {
+            if (!_active || _developerKitOperation != null) return;
+            if (!DesktopPlugins.IsSignedIn)
+            {
+                ShowDeveloperKitStatus("登录 SoulLink 账号后即可下载开发资料。", error: true);
+                return;
+            }
+            using var operation = CancellationTokenSource.CreateLinkedTokenSource(RemoteLink.DesktopPluginAccountLifetime);
+            _developerKitOperation = operation;
+            DeveloperKitStatus.Visibility = Visibility.Collapsed;
+            RefreshDeveloperKit();
+            try
+            {
+                await CommunityDeveloperKit.DownloadAsync(operation.Token);
+                if (!operation.IsCancellationRequested)
+                    ShowDeveloperKitStatus("最新版开发资料已就绪。", error: false);
+            }
+            catch (OperationCanceledException) when (operation.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                if (!operation.IsCancellationRequested)
+                    ShowDeveloperKitStatus($"开发资料下载失败，可重试。{ex.Message}", error: true);
+            }
+            finally
+            {
+                _developerKitOperation = null;
+                if (_active) RefreshDeveloperKit();
+            }
+        }
+
+        private void ShowDeveloperKitStatus(string text, bool error)
+        {
+            DeveloperKitStatus.Text = text;
+            DeveloperKitStatus.SetResourceReference(TextBlock.ForegroundProperty, error ? "RoseBrush" : "TextSecondary");
+            DeveloperKitStatus.Visibility = Visibility.Visible;
+        }
+
+        private void Import_Click(object sender, RoutedEventArgs e)
+        {
+            if (!_active || _operation != null) return;
+            var dialog = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "导入经审核的社区模块",
+                Filter = $"SoulLink 模块包 (*{CommunityModulePackage.OfflineExtension})|*{CommunityModulePackage.OfflineExtension}",
+            };
+            if (dialog.ShowDialog(Window.GetWindow(this)) == true)
+                _ = RunAsync(importPath: dialog.FileName);
+        }
+
+        private void ModuleCard_Click(object sender, RoutedEventArgs e)
+        {
+            if (!_active || sender is not Button { DataContext: PluginRow row } button) return;
+            _returnFocus = (row.Id, button.Name);
+            if (row.OpensSettings && TryOpenDestination(row)) return;
+            ShowDetails(row);
+        }
+
+        private bool TryOpenDestination(PluginRow row) => row.CanNavigate && (Window.GetWindow(this) is MainWindow window
+            ? window.TryNavigateToModule(row.Id, row.Name) : OpenModule(row.Id, row.Name));
+
+        private void ModuleDetails_Click(object sender, RoutedEventArgs e)
+        {
+            if (!_active || sender is not Button { DataContext: PluginRow row } button) return;
+            _returnFocus = (row.Id, button.Name);
+            ShowDetails(row);
+        }
+
+        private void OpenDestination_Click(object sender, RoutedEventArgs e)
+        {
+            if (!_active || sender is not Button { DataContext: PluginRow row } || TryOpenDestination(row)) return;
+            ShowDetails(row);
+            SetOperationStatus("模块入口暂不可用，请检查模块当前状态。", error: true);
+        }
+
+        private void ShowDetails(PluginRow row)
+        {
+            CloseModule();
+            _detailsId = row.Id;
+            ModuleTitle.Text = row.Name;
+            RepositoryCards.Visibility = ModuleContent.Visibility = Visibility.Collapsed;
+            ModuleDetails.DataContext = row;
+            ModuleDetails.Visibility = ModuleWorkspace.Visibility = Visibility.Visible;
+            ModuleDetails.ScrollToTop();
+            SetOperationStatus(null);
+            BackToRepository.Focus();
+        }
+
+        private void Pin_Click(object sender, RoutedEventArgs e)
+        {
+            if (!_active || sender is not Button { DataContext: PluginRow { CanPin: true } row }) return;
+            bool pinned = !row.Pinned;
+            ModuleLayoutSettings.SetPinned(row.Id, pinned);
+            row.RefreshPinState(pinned);
+        }
+
+        internal bool OpenModule(string id, string name)
+        {
+            if (!_active || DesktopPlugins.GetActive(id) == null) return false;
             CloseModule();
             _moduleId = id;
             ModuleTitle.Text = name;
@@ -110,16 +279,48 @@ namespace SoulLink.Views
             ModuleWorkspace.Visibility = Visibility.Visible;
             SetOperationStatus(null);
             RefreshOpenModule();
+            if (_module != null) BackToRepository.Focus();
+            return _module != null;
         }
 
-        private void Close_Click(object sender, RoutedEventArgs e) => CloseModule();
+        private void Close_Click(object sender, RoutedEventArgs e) => CloseModule(restoreFocus: true);
 
-        private void CloseModule()
+        private void CloseModule(bool restoreFocus = false)
         {
+            var focus = _returnFocus;
+            if (focus == null && (_detailsId ?? _moduleId) is { } id) focus = (id, "CardOpenButton");
+            _detailsId = null;
+            ModuleDetails.DataContext = null;
+            ModuleDetails.Visibility = Visibility.Collapsed;
+            ModuleContent.Visibility = Visibility.Visible;
             _moduleId = null;
             DetachModuleView();
             ModuleWorkspace.Visibility = Visibility.Collapsed;
             RepositoryCards.Visibility = Visibility.Visible;
+            if (!restoreFocus) return;
+            _returnFocus = null;
+            RestoreListFocus(focus);
+        }
+
+        private void RestoreListFocus((string Id, string ButtonName)? target)
+        {
+            var focused = Keyboard.FocusedElement;
+            _ = Dispatcher.InvokeAsync(() =>
+            {
+                if (!_active || RepositoryCards.Visibility != Visibility.Visible ||
+                    (Keyboard.FocusedElement is FrameworkElement { IsVisible: true } current &&
+                     !ReferenceEquals(current, focused))) return;
+                if (target is { } key && PluginList.ItemsSource is PluginRow[] rows &&
+                    rows.FirstOrDefault(row => row.Id == key.Id) is { } row &&
+                    PluginList.ItemContainerGenerator.ContainerFromItem(row) is ContentPresenter container)
+                {
+                    var button = container.ContentTemplate?.FindName(key.ButtonName, container) as Button;
+                    if (button is not { IsVisible: true, IsEnabled: true })
+                        button = container.ContentTemplate?.FindName("CardOpenButton", container) as Button;
+                    if (button?.Focus() == true) return;
+                }
+                _categoryTabs.First(tab => (string)tab.Tag == _category).Focus();
+            }, DispatcherPriority.Loaded);
         }
 
         private void DetachModuleView()
@@ -141,10 +342,10 @@ namespace SoulLink.Views
             DetachModuleView();
             if (plugin == null)
             {
-                if (DesktopPlugins.IsReplacingModule(id) && DesktopPlugins.IsSignedIn)
+                if (DesktopPlugins.IsReplacingModule(id))
                     ModuleContent.Content = "正在切换模块版本…";
                 else
-                    CloseModule();
+                    CloseModule(restoreFocus: ModuleWorkspace.IsKeyboardFocusWithin);
                 return;
             }
             try
@@ -157,7 +358,7 @@ namespace SoulLink.Views
             catch (Exception ex)
             {
                 App.AppendErrorLog("PluginRepositoryPage.OpenModule", ex);
-                CloseModule();
+                CloseModule(restoreFocus: ModuleWorkspace.IsKeyboardFocusWithin);
                 SetOperationStatus($"「{ModuleTitle.Text}」暂时无法打开。", error: true);
             }
         }
@@ -199,18 +400,16 @@ namespace SoulLink.Views
                 _ = RunAsync((row, DesktopPluginAction.Delete));
         }
 
-        private async Task RunAsync((PluginRow Row, DesktopPluginAction Action)? request = null)
+        private async Task RunAsync((PluginRow Row, DesktopPluginAction Action)? request = null, string? importPath = null)
         {
             if (!_active || _operation != null) return;
-            if (request is { Action: DesktopPluginAction.Download or DesktopPluginAction.Update or DesktopPluginAction.Enable or DesktopPluginAction.Rollback }
-                && !DesktopPlugins.IsSignedIn)
-                return;
 
             using var operation = new CancellationTokenSource();
             _operation = operation;
             var cancellation = operation.Token;
-            RefreshButton.IsEnabled = PluginList.IsEnabled = false;
-            SetOperationStatus(request is { } pending
+            RefreshButton.IsEnabled = ImportButton.IsEnabled = false;
+            PluginList.IsEnabled = request == null && importPath == null;
+            SetOperationStatus(importPath != null ? "正在验证并导入模块包…" : request is { } pending
                 ? $"正在{ActionText(pending.Action)}「{pending.Row.Name}」…"
                 : "正在加载模块仓库…");
 
@@ -218,26 +417,36 @@ namespace SoulLink.Views
             bool actionFailed = false;
             try
             {
-                if (request is { } change)
+                if (importPath != null)
+                {
+                    try
+                    {
+                        var imported = await DesktopPlugins.ImportAsync(importPath, cancellation);
+                        cancellation.ThrowIfCancellationRequested();
+                        CloseModule();
+                        _category = CategoryFor(imported.Plugin);
+                        actionFailed = imported.Plugin.Error != null;
+                        result = PackageResult(imported.Plugin, imported.Version, "导入");
+                    }
+                    catch (Exception ex) when (!cancellation.IsCancellationRequested)
+                    {
+                        result = $"导入模块失败。{ex.Message}";
+                        actionFailed = true;
+                    }
+                }
+                else if (request is { } change)
                 {
                     string action = ActionText(change.Action);
                     try
                     {
                         await DesktopPlugins.ApplyAsync(change.Row.Id, change.Action, cancellation);
-                        var updated = change.Action == DesktopPluginAction.Update
+                        var updated = change.Action is DesktopPluginAction.Download or DesktopPluginAction.Update
                             ? DesktopPlugins.Snapshot().FirstOrDefault(plugin => plugin.Id == change.Row.Id)
                             : null;
-                        if (updated?.Error is { } updateError)
-                        {
-                            result = updateError;
-                            actionFailed = true;
-                        }
-                        else
-                        {
-                            result = updated?.UpdatePending == true
-                                ? $"「{change.Row.Name}」新版已下载"
-                                : $"「{change.Row.Name}」已{action}";
-                        }
+                        actionFailed = updated?.Error != null;
+                        result = updated is { InstalledVersion: { } installed }
+                            ? PackageResult(updated, installed, action)
+                            : $"「{change.Row.Name}」已{action}";
                     }
                     catch (Exception ex) when (!cancellation.IsCancellationRequested)
                     {
@@ -266,10 +475,21 @@ namespace SoulLink.Views
             finally
             {
                 _operation = null;
-                RefreshButton.IsEnabled = PluginList.IsEnabled = true;
+                RefreshButton.IsEnabled = ImportButton.IsEnabled = PluginList.IsEnabled = true;
                 if (_active && cancellation.IsCancellationRequested)
                     _ = RunAsync();
             }
+        }
+
+        private static string PackageResult(DesktopPluginInfo plugin, string version, string action)
+        {
+            if (plugin.Error is { } error)
+                return plugin.InstalledVersion == version && !plugin.Enabled
+                    ? $"「{plugin.Name}」{version} 已安装，启用失败。{error}"
+                    : $"「{plugin.Name}」{error}";
+            if (plugin.UpdatePending) return $"「{plugin.Name}」{version} 已{action}，等待切换。";
+            if (plugin.RunningVersion == version) return $"「{plugin.Name}」{version} 已{action}并运行。";
+            return $"「{plugin.Name}」{version} 已{action}。";
         }
 
         private void RefreshSnapshot()
@@ -282,21 +502,53 @@ namespace SoulLink.Views
             if (!_active) return;
 
             RefreshOpenModule();
-            var categories = new[] { SoulLinkTab, OfficialTab, BgiTab, CommunicationsTab };
-            for (int i = 0; i < categories.Length; i++)
-                categories[i].SetResourceReference(ForegroundProperty, i == _category ? "DesktopAccent" : "TextPrimary");
+            RefreshCategories();
+            var repositoryOrder = DesktopPlugins.ModuleEntrances().Where(entry => entry.Slot == ModuleUiSlots.Repository)
+                .ToDictionary(entry => entry.Id, entry => entry.Order, StringComparer.Ordinal);
             var plugins = DesktopPlugins.Snapshot().Where(plugin => CategoryFor(plugin) == _category)
-                .OrderBy(plugin => CategoryOrder(plugin.Id)).ToArray();
+                .OrderBy(plugin => CategoryOrder(plugin.Id))
+                .ThenBy(plugin => repositoryOrder.GetValueOrDefault(plugin.Id))
+                .ThenBy(plugin => repositoryOrder.ContainsKey(plugin.Id) ? plugin.Id : "", StringComparer.Ordinal)
+                .ToArray();
             bool signedIn = DesktopPlugins.IsSignedIn;
             LoginNotice.Visibility = signedIn ? Visibility.Collapsed : Visibility.Visible;
-            PluginList.ItemsSource = plugins.Select(plugin => new PluginRow(plugin, signedIn)).ToArray();
+            var previous = PluginList.ItemsSource as PluginRow[];
+            var byId = previous?.ToDictionary(row => row.Id, StringComparer.Ordinal);
+            var pinnedIds = ModuleLayoutSettings.PinnedIds().ToHashSet(StringComparer.Ordinal);
+            var rows = plugins.Select(plugin =>
+            {
+                bool pinned = pinnedIds.Contains(plugin.Id);
+                if (byId?.GetValueOrDefault(plugin.Id) is { } row && row.Matches(plugin, signedIn))
+                {
+                    row.RefreshPinState(pinned);
+                    return row;
+                }
+                return new PluginRow(plugin, signedIn, pinned);
+            }).ToArray();
+            if (previous == null || !previous.SequenceEqual(rows))
+            {
+                var focused = PluginList.IsKeyboardFocusWithin &&
+                              Keyboard.FocusedElement is Button { DataContext: PluginRow row } button
+                    ? (row.Id, button.Name) : ((string, string)?)null;
+                PluginList.ItemsSource = rows;
+                if (focused != null) RestoreListFocus(focused);
+            }
+            if (_detailsId != null)
+            {
+                if (rows.FirstOrDefault(row => row.Id == _detailsId) is { } current)
+                    ModuleDetails.DataContext = current;
+                else
+                    CloseModule(restoreFocus: ModuleWorkspace.IsKeyboardFocusWithin);
+            }
             string? catalogError = signedIn ? DesktopPlugins.CatalogError : null;
             CatalogStatus.Text = catalogError;
             CatalogStatus.Visibility = string.IsNullOrWhiteSpace(catalogError) ? Visibility.Collapsed : Visibility.Visible;
-            EmptyState.Visibility = plugins.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            bool showDeveloperKit = _category == "soullink";
+            DeveloperKitCard.Visibility = showDeveloperKit ? Visibility.Visible : Visibility.Collapsed;
+            EmptyState.Visibility = plugins.Length == 0 && !showDeveloperKit ? Visibility.Visible : Visibility.Collapsed;
             EmptyStateText.Text = signedIn && string.IsNullOrWhiteSpace(catalogError)
                 ? "仓库暂时没有模块。"
-                : "本机暂无已下载的模块。";
+                : "本机暂无已安装的模块。";
         }
 
         private void SetOperationStatus(string? text, bool error = false)
@@ -317,10 +569,25 @@ namespace SoulLink.Views
             _ => throw new ArgumentOutOfRangeException(nameof(action)),
         };
 
-        private sealed class PluginRow(DesktopPluginInfo plugin, bool signedIn)
+        private sealed class PluginRow(DesktopPluginInfo plugin, bool signedIn, bool pinned) : INotifyPropertyChanged
         {
+            public event PropertyChangedEventHandler? PropertyChanged;
             public string Id => plugin.Id;
             public string Name => plugin.Name;
+            private DesktopModuleEntryInfo? _entry;
+            // Placement for an inactive community module requires opening its signed bundle.
+            // Only the details view binds to Entry.
+            public DesktopModuleEntryInfo Entry => _entry ??= DesktopModuleEntries.Describe(plugin);
+            public bool CanNavigate { get; } = DesktopModuleEntries.CanNavigate(plugin);
+            public bool OpensSettings => DesktopModuleEntries.OpensSettingsDirectly(plugin) && CanNavigate;
+            public string CardHint => OpensSettings ? "点击打开设置" : "点击查看详情";
+            public string CardAccessibleName => Name + "，" + CardHint;
+            public string DestinationText => DesktopModuleEntries.OpensSettingsDirectly(plugin) ? "打开设置" : "前往功能";
+            public string AuthorLabel => string.IsNullOrEmpty(plugin.Author) ? "历史版本未提供作者署名" : "作者 · " + plugin.Author;
+            public string AuthorActionName => Name + "，" + AuthorLabel + "，查看签名详情";
+            public string? Fingerprint => plugin.AuthorFingerprint;
+            public bool HasFingerprint => !string.IsNullOrEmpty(Fingerprint);
+            public string FingerprintLabel => plugin.IsCommunity ? "作者公钥指纹（SHA-256）" : "官方发布公钥指纹（SHA-256）";
             public string Description => plugin.Description ?? (Id switch
             {
                 DesktopPlugins.MojanId => "在联机大厅管理多个 Windows 会话，可查看队友、安排发车和挂机占位。",
@@ -329,9 +596,10 @@ namespace SoulLink.Views
                 MiyousheModules.DomesticId => "绑定国服角色，设置米游社自动签到，查看签到结果和原神旅行札记的历史摩拉、原石收益。",
                 MiyousheModules.OverseasId => "通过 HoYoLAB 绑定国际服角色，管理签到，查看旅行札记的历史摩拉、原石收益。",
                 DesktopPlugins.PrimarySessionRemoteId => "从手机或网页查看和操作运行 SoulLink 的 Windows 主桌面。停用模块或退出账号即停止主桌面远控。",
-                "bgi-trusted-update" => "在 BGI 更新页授权好友为指定设备或会话更新 BetterGI，可分别添加或撤销授权。",
+                "bgi-trusted-update" => "在 BGI 更新页授权好友为指定设备或会话更新 BetterGI，也可单独允许好友按日期下载该会话的运行日志。",
                 "message-subscriptions" => "按账号订阅签到、任务和收益，在 Android 通知栏接收提醒。启用对应联机模块后可订阅发车通知。",
-                ExperimentalModule.Id => "启用 RDP 主会话光标保护、文件拖放及 BGI 更新后恢复原任务的选项，同时接收 SoulLink 补丁测试版和正式版更新。",
+                ExperimentalModule.Id => "提供 RDP 主会话光标保护和 BGI 更新后恢复原任务等实验选项，开放 SoulLink 补丁测试版更新。",
+                RdpFileDropModule.Id => "将本机文件和文件夹拖入同一台 Windows 上的 RDP 会话。",
                 "qq-bot" => "绑定 QQ 机器人，在 QQ 中接收订阅通知、查看已授权会话并调用快捷动作。",
                 "time-calibration" => "选择阿里云、国家授时中心或微软，按每日时刻或间隔校准本机时间，可查看偏差和校准结果。",
                 _ => "",
@@ -351,10 +619,25 @@ namespace SoulLink.Views
                 (!Installed || (Version.TryParse(plugin.Version, out var latest) &&
                     Version.TryParse(plugin.InstalledVersion, out var installed) && latest > installed));
             public bool CanDownloadOrUpdate => HasDownloadOrUpdate && plugin.Compatible;
-            public bool CanToggle => Installed && (plugin.Enabled || (signedIn && plugin.CanEnable));
-            public bool CanRollback => signedIn && plugin.RollbackVersion != null;
+            public bool CanToggle => Installed && (plugin.Enabled || ((signedIn || plugin.AllowsOffline) && plugin.CanEnable));
+            public bool CanRollback => (signedIn || plugin.AllowsOffline) && plugin.RollbackVersion != null;
             public string RollbackText => $"回退到 {plugin.RollbackVersion}";
-            public bool CanOpen => Running && Id != BgiTrust.ModuleId && DesktopPlugins.OpensInRepository(Id);
+            public bool Pinned { get; private set; } = pinned;
+            public bool CanPin => Pinned || Running;
+            public string PinText => Pinned ? "取消固定" : "固定到首页";
+
+            public bool Matches(DesktopPluginInfo current, bool currentSignedIn)
+                => plugin == current && signedIn == currentSignedIn && CanNavigate == DesktopModuleEntries.CanNavigate(current);
+
+            public void RefreshPinState(bool pinned)
+            {
+                if (pinned == Pinned) return;
+                Pinned = pinned;
+                _entry = null;
+                PropertyChanged?.Invoke(this, new(nameof(PinText)));
+                PropertyChanged?.Invoke(this, new(nameof(CanPin)));
+                PropertyChanged?.Invoke(this, new(nameof(Entry)));
+            }
 
             public DesktopPluginAction PackageAction => Installed ? DesktopPluginAction.Update : DesktopPluginAction.Download;
             public DesktopPluginAction ToggleAction => plugin.Enabled ? DesktopPluginAction.Disable : DesktopPluginAction.Enable;
@@ -366,7 +649,7 @@ namespace SoulLink.Views
                 get
                 {
                     var versions = new List<string>(3);
-                    if (plugin.InstalledVersion is { } installed) versions.Add($"已下载 {installed}");
+                    if (plugin.InstalledVersion is { } installed) versions.Add($"已安装 {installed}");
                     if (plugin.RunningVersion is { } running) versions.Add($"运行版本 {running}");
                     if (plugin.Version is { } latest && latest != plugin.InstalledVersion)
                         versions.Add($"仓库版本 {latest}");
@@ -374,10 +657,10 @@ namespace SoulLink.Views
                 }
             }
 
-            public string Status => UpdatePending ? "新版已下载，等待切换"
+            public string Status => UpdatePending ? "新版已就绪，等待切换"
                 : HasError ? "运行异常"
                 : Running ? "运行中"
-                : plugin.Enabled && !signedIn ? "登录后启用"
+                : plugin.Enabled && !signedIn && !plugin.AllowsOffline ? "登录后启用"
                 : plugin.Enabled ? "已启用"
                 : Installed ? "已停用"
                 : "未下载";

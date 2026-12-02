@@ -35,6 +35,7 @@ public partial class FlowEditorWindow
             FlowNodeType.ActLaunchProcess, FlowNodeType.ActKillProcess, FlowNodeType.ActCloseGenshin]),
         new("键盘和鼠标", [FlowNodeType.ActKeyPress, FlowNodeType.ActMouseClick, FlowNodeType.ActMouseMove, FlowNodeType.ActMouseWheel]),
         new("截图和录像", [FlowNodeType.ActScreenshot, FlowNodeType.ActSendQqScreenshot, FlowNodeType.ActSaveRecording]),
+        new("通知", [FlowNodeType.ActSendThirdPartyNotification]),
         new("快捷动作和流程", [FlowNodeType.ActRunAction, FlowNodeType.ActJoinRoom, FlowNodeType.ActDelay])
     ];
 

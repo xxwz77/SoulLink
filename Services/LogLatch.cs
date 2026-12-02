@@ -18,6 +18,10 @@ namespace SoulLink.Services
         /// </summary>
         public static bool Scan(AutomationFlow flow, FlowNode contact,
             IReadOnlyList<LogLineRef> tail, long tailSeq, DateTime now, bool mutable)
+            => Scan(flow, contact, tail, tailSeq, now, mutable, source: null);
+
+        internal static bool Scan(AutomationFlow flow, FlowNode contact, IReadOnlyList<LogLineRef> tail,
+            long tailSeq, DateTime now, bool mutable, FlowLogSource? source)
         {
             if (flow == null || contact == null) return false;
             tail ??= Array.Empty<LogLineRef>();
@@ -25,10 +29,10 @@ namespace SoulLink.Services
             var cutoff = now.AddSeconds(-Math.Max(1, contact.GetInt("withinSeconds", 10)));
             bool Fresh(DateTime at) => at >= cutoff && at <= now;
             flow.LogTriggers.TryGetValue(contact.Id, out var state);
-            if (mutable && (state == null || tailSeq < state.Cursor))
+            if (mutable && (state == null || state.Source != source || tailSeq < state.Cursor))
             {
                 // 开始监听或数据中心更换日志流时，从当前末尾开始，避免重放旧事件。
-                flow.LogTriggers[contact.Id] = new LogTriggerState { Cursor = tailSeq };
+                flow.LogTriggers[contact.Id] = new LogTriggerState { Cursor = tailSeq, Source = source };
                 return false;
             }
 
@@ -55,7 +59,10 @@ namespace SoulLink.Services
             if (hit is { } matched && (state.Events.Count == 0 || matched.At >= state.Events[0].At))
             {
                 state.Events.Clear();
-                state.Events.Add(new LogLatchEvent { Line = matched.Text, Seq = matched.Seq, At = matched.At });
+                state.Events.Add(new LogLatchEvent
+                {
+                    Line = matched.Text, Seq = matched.Seq, At = matched.At, Original = matched.Original, Source = source,
+                });
             }
             return state.Events.Count > 0;
         }
@@ -63,11 +70,16 @@ namespace SoulLink.Services
         /// <summary>
         /// 触点锁存时消耗待处理日志并保留游标。
         /// </summary>
-        public static void Consume(AutomationFlow flow, string contactId)
+        public static LogLatchEvent? Consume(AutomationFlow flow, string contactId)
         {
-            if (flow == null || !flow.LogTriggers.TryGetValue(contactId, out var state)) return;
+            if (flow == null || !flow.LogTriggers.TryGetValue(contactId, out var state) || state.Events.Count == 0) return null;
+            var match = state.Events[0];
             state.Events.Clear();
+            return match;
         }
+
+        internal static LogLatchEvent? Peek(AutomationFlow flow, string contactId)
+            => flow.LogTriggers.TryGetValue(contactId, out var state) && state.Events.Count > 0 ? state.Events[0] : null;
 
     }
 }

@@ -7,10 +7,11 @@ using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using SoulLink.Models;
+using SoulLink.Relay;
 
 namespace SoulLink.Services
 {
-    /// <summary>把「账号 + 动作」翻译成真正的跨会话投送调用（SYSTEM 通道）。</summary>
+    /// <summary>核实快捷动作的目标会话并执行对应任务。</summary>
     public static class ActionService
     {
         private static readonly SemaphoreSlim QuickActionGate = new(1, 1);
@@ -34,6 +35,11 @@ namespace SoulLink.Services
             bool allowCurrentSessionFallback, out string error)
         {
             error = "";
+            if (!string.IsNullOrEmpty(account.LanAgentBinding))
+            {
+                error = "该账号属于局域网代理，请使用已配对设备的快捷动作。";
+                return null;
+            }
             var list = sessions.ToList();
 
             string user = SessionService.BareName(account.UserName);
@@ -74,37 +80,56 @@ namespace SoulLink.Services
 
         // ── 打开 ──────────────────────────────────────────────────────────────
 
-        public static async Task<ExecResult> LaunchAsync(Target t, string exePath, string? arguments, CancellationToken ct = default)
+        public static Task<ExecResult> LaunchAsync(Target t, string exePath, string? arguments, CancellationToken ct = default)
+            => LaunchAsync(t, exePath, arguments, ct, bringToForeground: false, launchMode: null);
+
+        internal static Task<ExecResult> LaunchFromDesktopAsync(Target t, string exePath, string? arguments,
+            CancellationToken ct = default)
+            => LaunchAsync(t, exePath, arguments, ct, bringToForeground: true, launchMode: ProgramLaunchMode.Explorer);
+
+        private static async Task<ExecResult> LaunchAsync(Target t, string exePath, string? arguments,
+            CancellationToken ct, bool bringToForeground, ProgramLaunchMode? launchMode)
         {
+            var elapsed = Stopwatch.StartNew();
             ct.ThrowIfCancellationRequested();
             if (!QuickActionPlan.IsAuthorized(t.Authorize)) return ExecResult.Fail(QuickActionPlan.AuthorizationChangedMessage);
             if (string.IsNullOrWhiteSpace(exePath))
                 return ExecResult.Fail("没有配置要启动的程序路径。");
 
             string exe = exePath.Trim().Trim('"');
+            bool batch = SystemLauncher.IsBatchFile(exe);
+            if (launchMode != null && !RdpSessionOperation.UsesLocalSession(t.Account.RdpHost,
+                AccountScope.IsLanAgentPaired(t.Account)))
+                return ExecResult.Fail("此程序启动方式需要本机 Windows 会话。");
+            if (batch && (!IsLocalBatchPath(exe) ||
+                !RdpSessionOperation.UsesLocalSession(t.Account.RdpHost, AccountScope.IsLanAgentPaired(t.Account))))
+                return ExecResult.Fail("批处理快捷动作需要本机 Windows 会话和本机磁盘上的完整脚本路径。");
+            if (batch && launchMode != null) launchMode = ProgramLaunchMode.HiddenBat;
             if (!File.Exists(exe))
                 return ExecResult.Fail("目标程序不存在：" + exe);
 
-            // 所有 BGI 启动统一先停止脚本并确认进程退出，不能由某个页面绕过。
-            if (Path.GetFileName(exe).Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase))
-            {
-                var guard = await BgiStartGuard.BeforeStartAsync(t.Session.Id, exe, ct, authorize: t.Authorize).ConfigureAwait(false);
-                if (!guard.Ok) return ExecResult.Fail(guard.Message);
-            }
-            ct.ThrowIfCancellationRequested();
             string workingDir = Path.GetDirectoryName(exe) ?? "";
+            string ownerSid = t.ExpectedOwnerSid;
+            if (ownerSid.Length == 0 && (batch || launchMode != null || BrokerProgramProtocol.IsOrdinaryExecutable(exe)))
+                ownerSid = ReadSessionOwnerSid(t.Session.Id, t.Account.UserName) ?? "";
+            if ((batch || launchMode != null) && ownerSid.Length == 0)
+                return ExecResult.Fail("无法核实程序启动的目标 Windows 用户。");
+            bringToForeground &= !batch;
             var launch = t.IsPrimaryQuickAction || t.Authorize != null
-                ? await SystemLauncher.LaunchQuickActionAsync(t.Session.Id, t.ExpectedOwnerSid, t.IsPrimaryQuickAction,
-                    exe, arguments ?? "", workingDir, ct, t.Authorize).ConfigureAwait(false)
+                ? await SystemLauncher.LaunchQuickActionAsync(t.Session.Id, ownerSid, t.IsPrimaryQuickAction,
+                    exe, arguments ?? "", workingDir, ct, t.Authorize, bringToForeground, launchMode).ConfigureAwait(false)
                 : await SystemLauncher.LaunchAsync(t.Session.Id, exe, arguments ?? "",
-                    workingDir: workingDir, ct: ct, expectedOwnerSid: t.ExpectedOwnerSid).ConfigureAwait(false);
+                    workingDir: workingDir, ct: ct, expectedOwnerSid: ownerSid,
+                    bringToForeground: bringToForeground, launchMode: launchMode).ConfigureAwait(false);
 
+            string route = launch.DispatchRoute;
+            if (route.Length == 0 && launchMode == null) route = launch.ViaBroker ? "Broker" : "SYSTEM";
             var result = new ExecResult
             {
-                Command = "SYSTEM → session " + t.Session.Id + " : " + Path.GetFileName(exe)
+                Command = (route.Length == 0 ? "" : route + " → ") + "session " + t.Session.Id + " : " + Path.GetFileName(exe)
                           + (string.IsNullOrWhiteSpace(arguments) ? "" : " " + arguments),
                 ExitCode = launch.Ok ? 0 : 1,
-                ElapsedMs = launch.ElapsedMs
+                ElapsedMs = elapsed.ElapsedMilliseconds
             };
 
             if (!launch.Ok)
@@ -114,15 +139,17 @@ namespace SoulLink.Services
                 return result;
             }
 
-            await Task.Delay(600, ct).ConfigureAwait(false);
-            var running = ProcessService.MatchByExe(ProcessService.List(t.Session.Id, true), exe);
-
             result.Ok = true;
-            result.AffectedCount = running.Count;
-            result.Message = "已在 " + t.Account.UserName + " 的桌面（会话 " + t.Session.Id + "）打开 "
-                             + Path.GetFileName(exe) + " · PID " + launch.Pid
-                             + (running.Count > 0 ? "" : "（进程已退出或已改名，请确认）");
+            result.AffectedCount = launch.Pid > 0 ? 1 : 0;
+            result.Message = launchMode != null || launch.Pid <= 0 ? launch.Message
+                : "已在 " + t.Account.UserName + " 的会话 " + t.Session.Id + " 启动 " + Path.GetFileName(exe) + " · PID " + launch.Pid;
             return result;
+        }
+
+        internal static bool IsLocalBatchPath(string? path)
+        {
+            string fullPath = (path ?? "").Trim().Trim('"');
+            return RdpFileDropProtocol.IsDrivePath(fullPath) && RdpFileDropProtocol.IsLocalDrive(fullPath[..3]);
         }
 
         // ── 关闭 ──────────────────────────────────────────────────────────────
@@ -133,6 +160,7 @@ namespace SoulLink.Services
             if (!QuickActionPlan.IsAuthorized(t.Authorize)) return ExecResult.Fail(QuickActionPlan.AuthorizationChangedMessage);
             if (string.IsNullOrWhiteSpace(exePath))
                 return ExecResult.Fail("没有配置要关闭的程序路径。");
+            if (SystemLauncher.IsBatchFile(exePath)) return ExecResult.Fail("批处理脚本仅支持打开。关闭时请选择实际运行的程序。");
 
             string exe = exePath.Trim().Trim('"');
             var all = ProcessService.List(t.Session.Id, true);
@@ -194,27 +222,34 @@ namespace SoulLink.Services
 
         // ── 重启 ──────────────────────────────────────────────────────────────
 
-        private static Task<ExecResult> LaunchCoreWithoutRepeatGuardAsync(Target t, string exePath, string? arguments, CancellationToken ct)
-            => LaunchAsync(t, exePath, arguments, ct);
+        public static Task<ExecResult> RestartAsync(Target t, string exePath, string? arguments, CancellationToken ct = default)
+            => RestartAsync(t, exePath, arguments, ct, bringToForeground: false, launchMode: null);
 
-        public static async Task<ExecResult> RestartAsync(Target t, string exePath, string? arguments, CancellationToken ct = default)
+        private static async Task<ExecResult> RestartAsync(Target t, string exePath, string? arguments,
+            CancellationToken ct, bool bringToForeground, ProgramLaunchMode? launchMode)
         {
             ct.ThrowIfCancellationRequested();
             if (!QuickActionPlan.IsAuthorized(t.Authorize)) return ExecResult.Fail(QuickActionPlan.AuthorizationChangedMessage);
             if (string.IsNullOrWhiteSpace(exePath)) return ExecResult.Fail("没有配置要重启的程序路径。");
+            if (SystemLauncher.IsBatchFile(exePath)) return ExecResult.Fail("批处理脚本仅支持打开。重启时请选择实际运行的程序。");
             if (Path.GetFileName(exePath).Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase))
             {
                 var guard = await BgiStartGuard.BeforeStartAsync(t.Session.Id, exePath, ct, authorize: t.Authorize).ConfigureAwait(false);
                 if (!guard.Ok) return ExecResult.Fail(guard.Message);
             }
             var close = await CloseAsync(t, exePath, ct).ConfigureAwait(false);
-            if (!close.Ok && t.ExpectedOwnerSid.Length != 0) return close;
-            await Task.Delay(900, ct).ConfigureAwait(false);
-            var open = await LaunchCoreWithoutRepeatGuardAsync(t, exePath, arguments, ct).ConfigureAwait(false);
+            if (!close.Ok) return close;
+            ct.ThrowIfCancellationRequested();
+            string targetPath = ProcessService.Normalize(exePath.Trim().Trim('"'));
+            if (ProcessService.MatchByExe(ProcessService.List(t.Session.Id, true), exePath).Any(process =>
+                string.IsNullOrWhiteSpace(process.ExePath) || string.Equals(ProcessService.Normalize(process.ExePath), targetPath,
+                    StringComparison.OrdinalIgnoreCase)))
+                return ExecResult.Fail("原进程尚未退出，已取消重启。");
+            var open = await LaunchAsync(t, exePath, arguments, ct, bringToForeground, launchMode).ConfigureAwait(false);
             return new ExecResult
             {
                 Ok = open.Ok,
-                Message = "重启完成 · " + open.Message,
+                Message = (open.Ok && open.AffectedCount > 0 ? "重启完成 · " : "重启 · ") + open.Message,
                 Command = open.Command,
                 ExitCode = open.ExitCode,
                 ElapsedMs = close.ElapsedMs + open.ElapsedMs,
@@ -224,7 +259,7 @@ namespace SoulLink.Services
 
         /// <summary>供桌面快捷动作入口按保存的目标与任务顺序执行。</summary>
         internal static async Task<ExecResult> ExecuteQuickActionAsync(ActionItem action, AppConfig cfg,
-            CancellationToken ct = default, Func<bool>? authorize = null)
+            CancellationToken ct = default, Func<bool>? authorize = null, bool bringToForeground = false)
         {
             if (!await QuickActionGate.WaitAsync(0, ct).ConfigureAwait(false))
                 return ExecResult.Fail("已有快捷动作正在执行。");
@@ -238,29 +273,36 @@ namespace SoulLink.Services
                     return !revoked;
                 }
                 Func<bool>? recheck = authorize == null ? null : Recheck;
+                // Callers with a delegated authorization callback cannot request local input or focus.
+                bringToForeground &= authorize == null;
                 if (QuickActionPlan.IsBatch(action))
-                    return await ExecuteBatchAsync(action, cfg, ct, recheck).ConfigureAwait(false);
-                return await ExecuteSingleAsync(action, cfg, action.BgiQueueMode,
-                    verifyTarget: action.AccountId == QuickActionPlan.PrimaryId || recheck != null, ct, recheck).ConfigureAwait(false);
+                    return await ExecuteBatchAsync(action, cfg, ct, recheck, bringToForeground).ConfigureAwait(false);
+                return await ExecuteSingleAsync(action, cfg,
+                    verifyTarget: action.AccountId == QuickActionPlan.PrimaryId || recheck != null,
+                    ct, recheck, bringToForeground, desktopSavedAction: bringToForeground).ConfigureAwait(false);
             }
             finally { QuickActionGate.Release(); }
         }
 
         /// <summary>执行现有单账号入口绑定的快捷动作。</summary>
         public static Task<ExecResult> ExecuteAsync(ActionItem action, AppConfig cfg, CancellationToken ct = default)
-            => ExecuteAsync(action, cfg, action.BgiQueueMode, ct);
+            => ExecuteBoundActionAsync(action, cfg, ct, bringToForeground: false);
 
-        internal static Task<ExecResult> ExecuteAsync(
-            ActionItem action, AppConfig cfg, BgiQueueMode queueMode, CancellationToken ct = default)
+        internal static Task<ExecResult> ExecuteAutomationActionAsync(ActionItem action, AppConfig cfg,
+            CancellationToken ct = default, bool bringToForeground = true)
+            => ExecuteBoundActionAsync(action, cfg, ct, bringToForeground);
+
+        private static Task<ExecResult> ExecuteBoundActionAsync(ActionItem action, AppConfig cfg, CancellationToken ct,
+            bool bringToForeground)
         {
             ct.ThrowIfCancellationRequested();
             if (QuickActionPlan.IsBatch(action) || action.AccountId == QuickActionPlan.PrimaryId)
                 return Task.FromResult(ExecResult.Fail("请从桌面快捷动作入口执行此动作。"));
-            return ExecuteSingleAsync(action, cfg, queueMode, verifyTarget: false, ct);
+            return ExecuteSingleAsync(action, cfg, verifyTarget: false, ct, bringToForeground: bringToForeground);
         }
 
         private static async Task<ExecResult> ExecuteBatchAsync(ActionItem action, AppConfig cfg,
-            CancellationToken ct, Func<bool>? authorize)
+            CancellationToken ct, Func<bool>? authorize, bool bringToForeground)
         {
             var steps = action.Steps.ToArray();
             var failedTargets = new HashSet<string>(StringComparer.Ordinal);
@@ -295,7 +337,8 @@ namespace SoulLink.Services
                 try
                 {
                     result = QuickActionPlan.IsBatch(step) ? ExecResult.Fail("步骤不能包含其他步骤。")
-                        : await ExecuteSingleAsync(step, cfg, step.BgiQueueMode, verifyTarget: true, ct, authorize).ConfigureAwait(false);
+                        : await ExecuteSingleAsync(step, cfg, verifyTarget: true, ct, authorize,
+                            bringToForeground).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
                 {
@@ -321,17 +364,24 @@ namespace SoulLink.Services
         }
 
         private static async Task<ExecResult> ExecuteSingleAsync(
-            ActionItem action, AppConfig cfg, BgiQueueMode queueMode, bool verifyTarget, CancellationToken ct,
-            Func<bool>? authorize = null)
+            ActionItem action, AppConfig cfg, bool verifyTarget, CancellationToken ct,
+            Func<bool>? authorize = null, bool bringToForeground = false, bool desktopSavedAction = false)
         {
             ct.ThrowIfCancellationRequested();
+            var queueMode = action.BgiQueueMode;
             if (string.IsNullOrWhiteSpace(action.AccountId)) return ExecResult.Fail("没有指定目标账号。");
             bool primary = action.AccountId == QuickActionPlan.PrimaryId;
             Account? account = primary || verifyTarget ? null : cfg.Accounts.FirstOrDefault(a => a?.Id == action.AccountId);
             string missingAccount = "动作「" + action.Name + "」绑定的账号不存在。";
             if (!primary && !verifyTarget && account == null) return ExecResult.Fail(missingAccount);
             if (verifyTarget && !Enum.IsDefined(action.Kind)) return ExecResult.Fail("任务类型无效。");
-            if (verifyTarget && !Enum.IsDefined(queueMode)) return ExecResult.Fail("执行方式无效。");
+            if (!Enum.IsDefined(queueMode)) return ExecResult.Fail("执行方式无效。");
+            var launchMode = action.LaunchMode;
+            if (queueMode == BgiQueueMode.Off && (action.Kind is ActionKind.Launch or ActionKind.Restart) && !Enum.IsDefined(launchMode))
+                return ExecResult.Fail("程序启动方式无效。");
+            bool runBatch = SystemLauncher.IsBatchFile(action.ExePath);
+            if (runBatch && (action.Kind != ActionKind.Launch || queueMode != BgiQueueMode.Off))
+                return ExecResult.Fail("批处理脚本仅支持直接打开。");
 
             if (action.DelaySeconds > 0)
             {
@@ -340,8 +390,30 @@ namespace SoulLink.Services
             }
             if (!QuickActionPlan.IsAuthorized(authorize)) return ExecResult.Fail(QuickActionPlan.AuthorizationChangedMessage);
 
+            if (cfg.Accounts.FirstOrDefault(a => a?.Id == action.AccountId) is { LanAgentBinding.Length: > 0 } remote)
+            {
+                if (!AccountScope.IsAllowed(remote, cfg)) return ExecResult.Fail("目标账号未授权。");
+                if (runBatch) return ExecResult.Fail("批处理快捷动作仅支持本机 Windows 会话。");
+                if (queueMode != BgiQueueMode.Off || action.CloseGenshin || (action.Kind == ActionKind.Launch && action.StopBgiFirst))
+                    return ExecResult.Fail("局域网代理支持直接打开、关闭和重启授权程序。请关闭动作的茶包队列、停止 BGI 和关闭游戏选项。");
+                return await LanAgentHost.RunAsync(remote, action, authorize, ct).ConfigureAwait(false);
+            }
+
+            DesktopBgiLaunch.Route? desktopBgi = null;
+            if (desktopSavedAction && launchMode == ProgramLaunchMode.Explorer)
+            {
+                var prepared = await DesktopBgiLaunch.PrepareAsync(action, cfg, ct).ConfigureAwait(false);
+                if (prepared.Error != null) return prepared.Error;
+                desktopBgi = prepared.Route;
+            }
+
             Target target;
-            if (primary)
+            if (desktopBgi != null)
+            {
+                target = desktopBgi.Target;
+                verifyTarget = true;
+            }
+            else if (primary)
             {
                 var session = QuickActionPlan.ResolveCurrentPrimarySession();
                 if (session == null) return ExecResult.Fail("无法确认本机主会话。请以主会话的登录用户运行 SoulLink。");
@@ -362,6 +434,9 @@ namespace SoulLink.Services
                     if (accounts.Length > 1) return ExecResult.Fail("目标账号有重复标识，请修正账号配置。");
                     account = accounts[0];
                 }
+                if (queueMode == BgiQueueMode.Off && (action.Kind is ActionKind.Launch or ActionKind.Restart) &&
+                    !RdpSessionOperation.UsesLocalSession(account!.RdpHost, false))
+                    return ExecResult.Fail("此程序启动方式需要本机 Windows 会话。");
                 var sessions = SessionService.FilterUsers(await SessionService.QueryAsync().WaitAsync(ct).ConfigureAwait(false));
                 var resolved = Resolve(account!, sessions, cfg, allowCurrentSessionFallback: !verifyTarget, out string error);
                 if (resolved == null) return ExecResult.Fail(error);
@@ -377,12 +452,23 @@ namespace SoulLink.Services
                     target = new Target { Account = target.Account, Session = target.Session, ExpectedOwnerSid = ownerSid };
                 }
             }
-            target.Authorize = verifyTarget ? CreateDispatchAuthorization(target, cfg, authorize) : authorize;
+            if (runBatch && (!IsLocalBatchPath(action.ExePath) || !RdpSessionOperation.UsesLocalSession(target.Account.RdpHost, false)))
+                return ExecResult.Fail("批处理快捷动作需要本机 Windows 会话和本机磁盘上的完整脚本路径。");
+            if (queueMode == BgiQueueMode.Off && (action.Kind is ActionKind.Launch or ActionKind.Restart) &&
+                target.ExpectedOwnerSid.Length == 0)
+            {
+                string? owner = ReadSessionOwnerSid(target.Session.Id, target.Account.UserName);
+                if (owner == null) return ExecResult.Fail("无法核实程序启动的目标 Windows 用户。");
+                target = new Target { Account = target.Account, Session = target.Session, ExpectedOwnerSid = owner };
+            }
+            target.Authorize = desktopBgi?.Authorized ?? (verifyTarget ? CreateDispatchAuthorization(target, cfg, authorize) : authorize);
             ct.ThrowIfCancellationRequested();
             if (!QuickActionPlan.IsAuthorized(target.Authorize)) return ExecResult.Fail(QuickActionPlan.AuthorizationChangedMessage);
 
             if (queueMode != BgiQueueMode.Off)
             {
+                if (!RdpSessionOperation.UsesLocalSession(target.Account.RdpHost, false))
+                    return ExecResult.Fail("茶包助手接口仅支持本机 BetterGI。");
                 if (!TryGetBgiQueueTask(action, out var oneDragon, out var groups))
                     return ExecResult.Fail("茶包队列通道需要打开 BetterGI 并指定一条龙名称或配置组。");
                 if (verifyTarget)
@@ -433,14 +519,15 @@ namespace SoulLink.Services
             }
 
             ct.ThrowIfCancellationRequested();
+            if (desktopBgi != null) return await desktopBgi.StartAsync(ct).ConfigureAwait(false);
             switch (action.Kind)
             {
                 case ActionKind.Close:
                     return await CloseAsync(target, action.ExePath, ct).ConfigureAwait(false);
                 case ActionKind.Restart:
-                    return await RestartAsync(target, action.ExePath, action.Arguments, ct).ConfigureAwait(false);
+                    return await RestartAsync(target, action.ExePath, action.Arguments, ct, bringToForeground, launchMode).ConfigureAwait(false);
                 default:
-                    return await LaunchAsync(target, action.ExePath, action.Arguments, ct).ConfigureAwait(false);
+                    return await LaunchAsync(target, action.ExePath, action.Arguments, ct, bringToForeground, launchMode).ConfigureAwait(false);
             }
         }
 
@@ -454,10 +541,13 @@ namespace SoulLink.Services
             string accountId = target.Account.Id;
             string accountUser = target.Account.UserName;
             int configuredSession = target.Account.SessionId;
+            string? configuredHost = target.Account.RdpHost;
+            string? configuredLanBinding = target.Account.LanAgentBinding;
             return () => QuickActionPlan.IsAuthorized(authorize)
                 && cfg.Accounts.Count(account => account?.Id == accountId) == 1
                 && cfg.Accounts.Any(account => account?.Id == accountId
-                    && account.UserName == accountUser && account.SessionId == configuredSession)
+                    && account.UserName == accountUser && account.SessionId == configuredSession
+                    && account.RdpHost == configuredHost && account.LanAgentBinding == configuredLanBinding)
                 && AccountScope.Allows(accountUser, cfg)
                 && !QuickActionPlan.IsPhysicalConsoleSession(sessionId)
                 && QuickActionPlan.MatchesSessionOwner(sessionId, target.ExpectedOwnerSid);

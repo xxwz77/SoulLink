@@ -21,15 +21,17 @@ namespace SoulLink.Controls;
 internal static class RdpFileDropPortal
 {
     private static readonly HashSet<RdpConsole> Consoles = [];
+    private const string WaitingForWindow = "打开本机账号的 RDP 画面后，会启动文件拖放组件。";
     private static CancellationTokenSource? _lifetime;
+    internal static string Status { get; private set; } = WaitingForWindow;
+    internal static event Action? StatusChanged;
 
     // Called on the application's WPF dispatcher.
     internal static void SetRegistered(RdpConsole console, bool registered)
     {
         if (!registered)
         {
-            Consoles.Remove(console);
-            if (Consoles.Count == 0) Shutdown();
+            if (Consoles.Remove(console) && Consoles.Count == 0) Shutdown();
             return;
         }
         Consoles.Add(console);
@@ -39,7 +41,20 @@ internal static class RdpFileDropPortal
         dispatcher.ShutdownStarted += OnShutdown;
         var lifetime = new CancellationTokenSource();
         _lifetime = lifetime;
+        PublishStatus("正在启动普通权限的文件拖放组件…");
         _ = Task.Run(() => ListenAsync(dispatcher, lifetime));
+    }
+
+    internal static void ReportRegistrationFailure(string reason)
+    {
+        if (Consoles.Count == 0) PublishStatus(reason);
+    }
+
+    private static void PublishStatus(string status)
+    {
+        if (Status == status) return;
+        Status = status;
+        StatusChanged?.Invoke();
     }
 
     private static void OnShutdown(object? sender, EventArgs args) => Shutdown();
@@ -49,6 +64,7 @@ internal static class RdpFileDropPortal
         var lifetime = _lifetime;
         _lifetime = null;
         lifetime?.Cancel();
+        PublishStatus(WaitingForWindow);
     }
 
     private static async Task ListenAsync(Dispatcher dispatcher, CancellationTokenSource lifetime)
@@ -78,15 +94,32 @@ internal static class RdpFileDropPortal
                 PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
                 PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, 0, 0, access);
             token.ThrowIfCancellationRequested();
-            uint helperPid = Launch(executable, name, primary);
+            RdpFileDropPortalStatus status;
+            using (var helper = Launch(executable, name, primary, out uint helperPid))
             using (var connect = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
                 connect.CancelAfter(TimeSpan.FromSeconds(6));
-                await pipe.WaitForConnectionAsync(connect.Token).ConfigureAwait(false);
+                try
+                {
+                    await pipe.WaitForConnectionAsync(connect.Token).ConfigureAwait(false);
+                    if (!BgiQueuePipe.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint connectedPid)
+                        || helperPid != connectedPid)
+                        throw new UnauthorizedAccessException("文件拖放组件身份不匹配。");
+                    status = await RdpFileDropPortalWire.ReadStartupAsync(pipe, connect.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!token.IsCancellationRequested &&
+                    (ex is OperationCanceledException or IOException) &&
+                    GetExitCodeProcess(helper, out uint code) && code == RdpFileDropPortalWire.AccessDeniedExitCode)
+                {
+                    throw new UnauthorizedAccessException("普通权限的文件拖放组件未获准连接当前主程序。", ex);
+                }
             }
-            if (!BgiQueuePipe.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint connectedPid)
-                || helperPid != connectedPid)
-                throw new UnauthorizedAccessException("文件拖放组件身份不匹配。");
+
+            if (status != RdpFileDropPortalStatus.Ready)
+                throw new IOException(status == RdpFileDropPortalStatus.ExplorerTrackingUnavailable
+                    ? "无法监听资源管理器的拖动事件，请重新开启文件拖放。"
+                    : "Windows 拖放目标未能注册，请重新开启文件拖放。");
+            await PublishCurrentStatusAsync(dispatcher, lifetime, "文件拖放组件已就绪。").ConfigureAwait(false);
 
             while (await RdpFileDropPortalWire.ReadAsync(pipe, token).ConfigureAwait(false) is { } request)
             {
@@ -95,24 +128,50 @@ internal static class RdpFileDropPortal
                 await dispatcher.InvokeAsync(() => Dispatch(request), DispatcherPriority.Input, token).Task
                     .ConfigureAwait(false);
             }
+            token.ThrowIfCancellationRequested();
+            throw new IOException("文件拖放组件已退出，请重新开启文件拖放。");
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            LogBus.Warn("普通权限资源管理器拖放暂不可用",
-                ex is OperationCanceledException ? "文件拖放组件未能及时启动。" : ex.Message);
+            if (token.IsCancellationRequested) return;
+            string reason = ex switch
+            {
+                OperationCanceledException => "文件拖放组件未能及时启动，请重新开启文件拖放。",
+                EndOfStreamException => "文件拖放组件未完成启动，请检查安装包。",
+                _ => ex.Message,
+            };
+            LogBus.Warn("普通权限资源管理器拖放暂不可用", reason);
+            await PublishCurrentStatusAsync(dispatcher, lifetime, reason).ConfigureAwait(false);
         }
         finally
         {
-            if (!dispatcher.HasShutdownStarted)
+            try
             {
-                await dispatcher.InvokeAsync(() =>
+                if (!dispatcher.HasShutdownStarted)
                 {
-                    if (ReferenceEquals(_lifetime, lifetime)) _lifetime = null;
-                }).Task.ConfigureAwait(false);
+                    await dispatcher.InvokeAsync(() =>
+                    {
+                        if (ReferenceEquals(_lifetime, lifetime)) _lifetime = null;
+                    }).Task.ConfigureAwait(false);
+                }
             }
-            lifetime.Dispose();
+            catch (OperationCanceledException) when (dispatcher.HasShutdownStarted) { }
+            finally { lifetime.Dispose(); }
         }
+    }
+
+    private static async Task PublishCurrentStatusAsync(Dispatcher dispatcher, CancellationTokenSource lifetime, string status)
+    {
+        if (lifetime.IsCancellationRequested || dispatcher.HasShutdownStarted) return;
+        try
+        {
+            await dispatcher.InvokeAsync(() =>
+            {
+                if (ReferenceEquals(_lifetime, lifetime)) PublishStatus(status);
+            }).Task.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (dispatcher.HasShutdownStarted) { }
     }
 
     private static void Dispatch(RdpFileDropPortalRequest request)
@@ -125,13 +184,13 @@ internal static class RdpFileDropPortal
             }
             catch (Exception ex)
             {
-                LogBus.Warn("资源管理器文件拖放失败", ex.Message);
+                console.ReportFileDropFailure(ex.Message, showMessage: true);
                 return;
             }
         }
     }
 
-    private static uint Launch(string executable, string pipeKey, SafeAccessTokenHandle token)
+    private static SafeProcessHandle Launch(string executable, string pipeKey, SafeAccessTokenHandle token, out uint processId)
     {
         var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Desktop = "winsta0\\default" };
         string commandLine = $"\"{executable}\" {pipeKey} {Environment.ProcessId}";
@@ -143,8 +202,8 @@ internal static class RdpFileDropPortal
                 false, 0, IntPtr.Zero, directory, ref startup, out process))
             throw new Win32Exception(Marshal.GetLastWin32Error(), "无法以当前桌面的普通权限启动文件拖放组件。");
         CloseHandle(process.Thread);
-        CloseHandle(process.Process);
-        return process.ProcessId;
+        processId = process.ProcessId;
+        return new SafeProcessHandle(process.Process, ownsHandle: true);
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -180,4 +239,8 @@ internal static class RdpFileDropPortal
     [DllImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetExitCodeProcess(SafeProcessHandle process, out uint code);
 }

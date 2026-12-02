@@ -35,17 +35,18 @@ internal static partial class MobileUpdateService
         ("githubActions", BgiOnlineSources.Source.GitHubActions),
         ("cnb", BgiOnlineSources.Source.CnbMirror),
         ("coordinator", BgiOnlineSources.Source.Coordinator),
+        ("manual", BgiOnlineSources.Source.Manual),
     ];
 
     private sealed record Binding(string AccountId, string User, string Exe, string? Route);
     private sealed record Offer(BgiOnlineSources.Source Source, string Name, string Version, string? LocalPath = null,
         BgiLocalPackages.FileIdentity? File = null, BgiOnlineSources.Package? OnlinePackage = null,
-        string? Coordinator = null);
+        string? SourceAddress = null);
     private sealed record Lease(string Id, Offer Offer, DateTime ExpiresAt);
     private sealed record CatalogTarget(string accountId, string name, bool canControl, string afterUpdate, bool canGrantBgiTrust = false);
     private sealed record CatalogSource(string id, string name);
     private sealed record CatalogPackage(string id, string name, string version);
-    private sealed record CachedCatalog(string Coordinator, CatalogPackage[] Packages);
+    private sealed record CachedCatalog(string Address, CatalogPackage[] Packages);
     private sealed record Request(Binding Binding, string Kind, Offer? Offer, bool BackupBgi, bool DeletePackage, string PackageDirectory,
         BgiAfterUpdateAction AfterUpdate, RouteUpdateSettings? Routes, string? RouteUrl);
 
@@ -70,6 +71,11 @@ internal static partial class MobileUpdateService
         if (kind is not (Bgi or Routes)) return Error("更新类型无效");
         if (kind == Routes && !RouteModuleAvailable) return Error(RouteModuleDisabled);
         var config = App.Config;
+        source = string.IsNullOrEmpty(source) ? "local" : source;
+        int sourceIndex = Array.FindIndex(Sources, entry => entry.Id == source);
+        if (kind == Bgi && sourceIndex < 0) return Error("更新源无效");
+        var selected = kind == Bgi ? Sources[sourceIndex].Source : BgiOnlineSources.Source.Local;
+        string address = OnlineSourceAddress(config.Settings, selected);
         var candidates = AccountScope.Accounts(config)
             .Where(account => !string.IsNullOrWhiteSpace(account.Id) && !string.IsNullOrWhiteSpace(account.UserName))
             .Select(account =>
@@ -82,7 +88,6 @@ internal static partial class MobileUpdateService
             }).DistinctBy(candidate => candidate.Target.accountId).ToArray();
         string directory = PackageDirectory(config.Settings);
         string[] pinned = config.Settings.BgiPickedPackagePaths?.ToArray() ?? [];
-        string coordinator = config.Settings.BgiCoordinatorUrl?.Trim() ?? "";
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var token = deadline.Token;
         CatalogTarget[] targets;
@@ -103,32 +108,38 @@ internal static partial class MobileUpdateService
             return Catalog(targets, [], [], targets.Any(t => t.canControl) ? ""
                 : "请在电脑端为有控制权限的账号启用对应的路线目录");
 
-        source = string.IsNullOrEmpty(source) ? "local" : source;
-        int sourceIndex = Array.FindIndex(Sources, entry => entry.Id == source);
-        if (sourceIndex < 0) return Error("更新源无效");
-        var selected = Sources[sourceIndex].Source;
         var sources = Sources.Select(entry => new CatalogSource(entry.Id, BgiOnlineSources.Label(entry.Source))).ToArray();
+        if (selected == BgiOnlineSources.Source.Manual)
+        {
+            if (!targets.Any(t => t.canControl))
+                return Catalog(targets, sources, [], "请为目标账号启用手机控制权限");
+            if (address.Length == 0)
+                return Catalog(targets, sources, [], "请在更新设置中保存手动更新源地址");
+            if (!BgiOnlineSources.TryNormalizeManualSource(address, requirePublic: true, out _))
+                return Catalog(targets, sources, [], "手机端手动更新源需要公网 HTTPS 地址");
+        }
         try
         {
             var offers = selected == BgiOnlineSources.Source.Local
                 ? await Task.Run(() => LocalOffers(directory, pinned, token), token).WaitAsync(token).ConfigureAwait(false)
-                : (await BgiOnlineSources.GetCatalogAsync(selected, coordinator, token).WaitAsync(token).ConfigureAwait(false))
+                : (await BgiOnlineSources.GetCatalogAsync(selected, address, token, requirePublicManualSource: true)
+                    .WaitAsync(token).ConfigureAwait(false))
                     .Take(30).Select(package => new Offer(selected, Path.GetFileName(package.Name), package.Version,
-                        OnlinePackage: package, Coordinator: selected == BgiOnlineSources.Source.Coordinator ? coordinator : null))
+                        OnlinePackage: package, SourceAddress: address))
                     .ToArray();
             var packages = offers.Select(Register).ToArray();
             if (selected != BgiOnlineSources.Source.Local)
             {
-                lock (Sync) OnlineCatalogs[selected] = new CachedCatalog(coordinator, packages);
+                lock (Sync) OnlineCatalogs[selected] = new CachedCatalog(address, packages);
             }
             return Catalog(targets, sources, packages, packages.Length == 0 ? "没有可用的更新包" : "");
         }
         catch (Exception ex) when (ex is not StackOverflowException and not OutOfMemoryException)
         {
-            CatalogPackage[] cached = selected == BgiOnlineSources.Source.Local ? [] : CachedOffers(selected, coordinator);
+            CatalogPackage[] cached = selected == BgiOnlineSources.Source.Local ? [] : CachedOffers(selected, address);
             return Catalog(targets, sources, cached, cached.Length > 0 ? "查询暂不可用，显示最近一次获取的版本"
                 : selected == BgiOnlineSources.Source.Local
-                ? "无法读取电脑端本地安装包" : selected == BgiOnlineSources.Source.Coordinator && coordinator.Length == 0
+                ? "无法读取电脑端本地安装包" : selected == BgiOnlineSources.Source.Coordinator && address.Length == 0
                     ? "请在电脑端设置协调服务器" : "无法读取该更新源，请刷新后重试");
         }
     }
@@ -155,6 +166,8 @@ internal static partial class MobileUpdateService
                 if (string.IsNullOrEmpty(packageId) || !Offers.TryGetValue(packageId, out var lease))
                     return Error("更新包已失效，请刷新后重新选择");
                 offer = lease.Offer;
+                if (offer.SourceAddress != null && offer.SourceAddress != OnlineSourceAddress(config.Settings, offer.Source))
+                    return Error("更新源地址已变更，请刷新后重新选择");
             }
 
             var settings = config.Settings;
@@ -237,13 +250,12 @@ internal static partial class MobileUpdateService
         }
     }
 
-    private static CatalogPackage[] CachedOffers(BgiOnlineSources.Source source, string coordinator)
+    private static CatalogPackage[] CachedOffers(BgiOnlineSources.Source source, string address)
     {
         lock (Sync)
         {
             Prune(DateTime.UtcNow);
-            return OnlineCatalogs.TryGetValue(source, out var catalog)
-                && (source != BgiOnlineSources.Source.Coordinator || catalog.Coordinator == coordinator)
+            return OnlineCatalogs.TryGetValue(source, out var catalog) && catalog.Address == address
                 ? catalog.Packages.Where(package => Offers.ContainsKey(package.id)).ToArray() : [];
         }
     }
@@ -258,6 +270,13 @@ internal static partial class MobileUpdateService
 
     private static string PackageDirectory(AppSettings settings) => string.IsNullOrWhiteSpace(settings.BgiPackageDirectory)
         ? BgiLocalPackages.DefaultDirectory : settings.BgiPackageDirectory;
+
+    private static string OnlineSourceAddress(AppSettings settings, BgiOnlineSources.Source source) => source switch
+    {
+        BgiOnlineSources.Source.Coordinator => settings.BgiCoordinatorUrl?.Trim() ?? "",
+        BgiOnlineSources.Source.Manual => settings.BgiManualSourceUrl?.Trim() ?? "",
+        _ => "",
+    };
 
     private static Offer[] LocalOffers(string directory, string[] pinned, CancellationToken token)
     {
@@ -360,8 +379,8 @@ internal static partial class MobileUpdateService
                 || !string.Equals(current.Exe, request.Binding.Exe, StringComparison.OrdinalIgnoreCase)
                 || !string.Equals(current.Route, request.Binding.Route, StringComparison.OrdinalIgnoreCase)) return false;
 
-            if (request.Offer is { Source: BgiOnlineSources.Source.Coordinator } coordinator
-                && config.Settings.BgiCoordinatorUrl?.Trim() != coordinator.Coordinator) return false;
+            if (request.Offer is { SourceAddress: { } address } offer
+                && OnlineSourceAddress(config.Settings, offer.Source) != address) return false;
             if (request.Kind == Bgi)
             {
                 var settings = config.Settings;

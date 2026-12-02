@@ -4,6 +4,7 @@ namespace SoulLink.Plugins.Notifications;
 
 internal static class ChannelProvider
 {
+    internal const int MaxFlowScreenshotBytes = 8 * 1024 * 1024;
     public static string Id => "notify-webhook";
     public static string Name => "Webhook";
     public static ChannelField[] Fields =>

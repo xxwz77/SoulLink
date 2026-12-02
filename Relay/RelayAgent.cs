@@ -65,6 +65,9 @@ namespace SoulLink.Relay
         private static extern bool IsWindowVisible(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        private static extern bool IsWindowEnabled(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
         private static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
 
         [DllImport("user32.dll")]
@@ -473,12 +476,21 @@ namespace SoulLink.Relay
             }
         }
 
-        /// <summary>由 Web 直连层（AgentWebServer.HandleInputAsync）调用：以 Web 来源语义执行一条输入指令。</summary>
+        /// <summary>在目标会话执行网页输入，成功后通知该会话的采集线程。</summary>
         internal static Response ExecuteWeb(Request req)
         {
             if (!SessionRecorder.RemoteControlEnabled) return Fail("网页远控已关闭");
             Volatile.Write(ref _lastWebActivity, Environment.TickCount64);
             string cmd = (req.Cmd ?? "").ToLowerInvariant();
+            var response = ApplyWebInput(req, cmd);
+            if (response.Ok && cmd is ("move" or "moverel" or "wheel" or "down" or "up" or "click" or
+                "releaseall" or "key" or "keydown" or "keyup" or "text"))
+                SessionRecorder.NotifyInputActivity(cmd is "up" or "click" or "releaseall");
+            return response;
+        }
+
+        private static Response ApplyWebInput(Request req, string cmd)
+        {
             if (cmd is not ("down" or "up" or "keydown" or "keyup" or "releaseall"))
                 return Execute(req);
 
@@ -550,45 +562,75 @@ namespace SoulLink.Relay
         private static RelayHotkeyReceiver? _hotkeys;
         private static NamedPipeClientStream? _eventPipe;
         private static StreamWriter? _eventWriter;
-        private static readonly Lock EventWriteLock = new();
-        private static readonly System.Collections.Concurrent.BlockingCollection<string> HotkeyEvents
+        private static readonly System.Collections.Concurrent.BlockingCollection<RelayEvent> AgentEvents
             = new(128);
         private static Task? _eventSender;
+        private static int _pendingWindowObservations;
 
         private static void SendHotkey(string value)
         {
             // 钩子线程只入队，不执行序列化/管道 IO；队列满则丢弃过期通知，不阻塞系统输入。
             bool added = false;
-            try { added = HotkeyEvents.TryAdd(value); } catch { }
+            try { added = AgentEvents.TryAdd(new RelayEvent { Event = "hotkey", Value = value }); } catch { }
             // ★ 入队结果必须记录：以前这里静默丢弃，
             //   出现"代理已命中但宿主收不到"时完全看不出是哪一环断的。
             Log("热键入队 value=" + value + " ok=" + added
                 + " writer=" + (_eventWriter != null) + " sender=" + (_eventSender != null));
         }
 
-        private static async Task SendHotkeysAsync()
+        private static async Task SendAgentEventsAsync()
         {
             try
             {
-                foreach (string value in HotkeyEvents.GetConsumingEnumerable())
+                foreach (var message in AgentEvents.GetConsumingEnumerable())
                 {
                     try
                     {
                         if (_eventWriter == null)
                         {
-                            Log("热键发送跳过：_eventWriter 为空 value=" + value);
+                            Log("代理事件发送跳过：_eventWriter 为空 event=" + message.Event);
                             continue;
                         }
-                        await _eventWriter.WriteLineAsync(JsonSerializer.Serialize(new
-                        {
-                            Event = "hotkey", Value = value
-                        }, Json)).ConfigureAwait(false);
-                        Log("热键已写入事件管道 value=" + value);
+                        await _eventWriter.WriteLineAsync(JsonSerializer.Serialize(message, Json)).ConfigureAwait(false);
+                        if (message.Event == "hotkey") Log("热键已写入事件管道 value=" + message.Value);
                     }
                     catch (Exception ex) { Log("热键事件回传异常：" + ex.Message); }
                 }
             }
             catch { }
+        }
+
+        private static void ObserveProgramWindow(BrokerProgramProtocol.Request request, int pid, long submittedAt, CancellationToken ct)
+        {
+            if (Interlocked.Increment(ref _pendingWindowObservations) > 4)
+            {
+                Interlocked.Decrement(ref _pendingWindowObservations);
+                return;
+            }
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    using var process = Process.GetProcessById(pid);
+                    _ = process.SafeHandle;
+                    if (process.SessionId != request.SessionId || !string.Equals(process.MainModule?.FileName,
+                        request.ExePath, StringComparison.OrdinalIgnoreCase)) return;
+                    foreach (int delay in new[] { 0, 50, 100, 200, 400, 800, 1600 })
+                    {
+                        await Task.Delay(delay, ct).ConfigureAwait(false);
+                        process.Refresh();
+                        if (process.HasExited) return;
+                        IntPtr window = process.MainWindowHandle;
+                        if (window == IntPtr.Zero || !IsWindowVisible(window) || !IsWindowEnabled(window)) continue;
+                        AgentEvents.TryAdd(new RelayEvent { Event = "programWindow", Value = Path.GetFileName(request.ExePath)
+                            + " · PID " + pid + " · " + (long)Stopwatch.GetElapsedTime(submittedAt).TotalMilliseconds + " ms" });
+                        return;
+                    }
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or OperationCanceledException
+                    or System.ComponentModel.Win32Exception) { }
+                finally { Interlocked.Decrement(ref _pendingWindowObservations); }
+            });
         }
 
         private static string _logPath = "";
@@ -686,6 +728,9 @@ namespace SoulLink.Relay
             public string DropEndpoint { get; set; } = "";
             public string DropUserSid { get; set; } = "";
             public int DropSessionId { get; set; }
+            public SessionExplorer.LaunchRequest? Explorer { get; set; }
+            public BrokerProgramProtocol.Request? Program { get; set; }
+            public BgiSessionLaunch.Bootstrap? BgiLaunch { get; set; }
 
             /// <summary>
             /// 非 0 表示"先定位到 X,Y 再点击"。
@@ -727,6 +772,14 @@ namespace SoulLink.Relay
             public bool Elevated { get; set; }
             public bool DesktopOk { get; set; }
             public string Nonce { get; set; } = "";
+            public bool ProgramLaunch { get; set; }
+            public bool BgiSessionLaunchSupported { get; set; }
+            public bool BgiSessionRunAsAdminSupported { get; set; }
+            [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+            public uint ExplorerPid { get; set; }
+            [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+            public uint BgiHelperPid { get; set; }
+            public BrokerProgramProtocol.Reply? ProgramResult { get; set; }
             /// <summary>通用计数（录制保存时回传帧数等）。</summary>
             public int Count { get; set; }
             public List<string> Windows { get; set; } = new List<string>();
@@ -786,7 +839,7 @@ namespace SoulLink.Relay
                 eventPipe.Connect(3000);
                 _eventPipe = eventPipe;
                 _eventWriter = new StreamWriter(eventPipe, new UTF8Encoding(false), 4096, leaveOpen: true) { AutoFlush = true };
-                _eventSender = Task.Run(SendHotkeysAsync);
+                _eventSender = Task.Run(SendAgentEventsAsync);
                 Log("热键事件管道已连接");
             }
             catch (Exception ex) { Log("热键事件管道连接失败：" + ex.Message); }
@@ -848,7 +901,7 @@ namespace SoulLink.Relay
             ReleaseAllKeys();
             try { _hotkeys?.Dispose(); } catch { }
             _hotkeys = null;
-            HotkeyEvents.CompleteAdding();
+            AgentEvents.CompleteAdding();
             try { _eventWriter?.Dispose(); } catch { }
             try { _eventPipe?.Dispose(); } catch { }
             _eventWriter = null;
@@ -892,7 +945,11 @@ namespace SoulLink.Relay
                 {
                     if (!traceAlways) _traceCmdCount++;
                     InputTrace.Write("AGENT_RECV_CMD", "收到指令 pid=" + Process.GetCurrentProcess().Id
-                        + " cmd=" + (line.Length > 120 ? line.Substring(0, 120) : line)
+                        + " cmd=" + (line.Contains("\"launchProgram\"", StringComparison.Ordinal) ? "launchProgram"
+                            : line.Contains("\"sessionBgiLaunch\"", StringComparison.Ordinal) ||
+                              line.Contains("\"sessionBgiLaunchRunAsV1\"", StringComparison.Ordinal) ? BgiSessionLaunch.Command
+                            : line.Contains("\"sessionExplorerPath\"", StringComparison.Ordinal) ? SessionExplorer.Command
+                            : (line.Length > 120 ? line.Substring(0, 120) : line))
                         + " 握手后=" + _traceRelaySw.ElapsedMilliseconds + "ms");
                 }
 
@@ -903,11 +960,45 @@ namespace SoulLink.Relay
                     var req = JsonSerializer.Deserialize<Request>(line, Json);
                     if (req == null) resp = Fail("空指令");
                     else if (req.WebInput) resp = ExecuteWeb(req);
-                    else if (string.Equals(req.Cmd, "rdpFileDrop", StringComparison.OrdinalIgnoreCase))
+                    else if (req.Cmd == "launchProgram" && req.Program is { } program)
+                    {
+                        long submittedAt = Stopwatch.GetTimestamp();
+                        using var process = Process.GetCurrentProcess();
+                        var result = hostPid != 0 && !string.IsNullOrEmpty(_deploymentNonce)
+                            && Environment.IsPrivilegedProcess && process.SessionId == program.SessionId
+                            ? BrokerProgramProtocol.RequestFromAgentAsync(program with { HostPid = hostPid, Nonce = _deploymentNonce },
+                                relayLifetime.Token).GetAwaiter().GetResult()
+                            : new BrokerProgramProtocol.Reply(program.Id, BrokerProgramProtocol.Denied, "本机已登记代理不可用。");
+                        resp = new Response { Ok = result.Code == BrokerProgramProtocol.Launched, ProgramResult = result };
+                        if (resp.Ok && program.Operation == BrokerProgramProtocol.StartCommand)
+                            ObserveProgramWindow(program, result.Pid, submittedAt, relayLifetime.Token);
+                    }
+                    else if (string.Equals(req.Cmd, RdpFileDropProtocol.PreviewCommand, StringComparison.OrdinalIgnoreCase))
                     {
                         bool started = RdpFileDropReceiver.TryStart(pipeName, hostPid, req.DropEndpoint, req.DropSessionId,
                             req.DropUserSid, req.X, req.Y, relayLifetime.Token);
                         resp = started ? new Response { Ok = true } : Fail("目标会话已有拖放任务或文件通道不可用。");
+                        resp.Info = RdpFileDropProtocol.PreviewCommand;
+                    }
+                    else if (string.Equals(req.Cmd, "rdpFileDrop", StringComparison.OrdinalIgnoreCase))
+                        resp = Fail("请更新主程序，以在发送前确认拖放目录。");
+                    else if (req.Cmd == SessionExplorer.Command && req.Explorer is { } explorer && !req.NoReply)
+                    {
+                        uint child = SessionExplorer.StartInCurrentDesktop(AppIdentity.ResolveSelfExe(), explorer, hostPid);
+                        resp = child == 0 ? Fail("无法核实目标 Windows 会话。")
+                            : new Response { Ok = true, Info = SessionExplorer.Command, ExplorerPid = child };
+                    }
+                    else if (req.Cmd is BgiSessionLaunch.Command or BgiSessionLaunch.RunAsCommand &&
+                        req.BgiLaunch is { } bgi && !req.NoReply)
+                    {
+                        if (req.Cmd != BgiSessionLaunch.RelayCommand(bgi.RunAsAdmin))
+                            resp = Fail(BgiSessionLaunch.RunAsUnsupported);
+                        else
+                        {
+                            uint child = BgiSessionLaunch.StartHelper(AppIdentity.ResolveSelfExe(), bgi, hostPid, _deploymentNonce);
+                            resp = child == 0 ? Fail(BgiSessionLaunch.Unavailable)
+                                : new Response { Ok = true, Info = req.Cmd, BgiHelperPid = child };
+                        }
                     }
                     else resp = Execute(req);
                     noReply = req != null && req.NoReply;
@@ -954,6 +1045,8 @@ namespace SoulLink.Relay
                     return new Response { Ok = true, Message = "noop" };
 
                 case "ping":
+                    bool supportsBgiLaunch = BgiSessionLaunch.IsHelperImage(Environment.ProcessPath) &&
+                        (!Environment.IsPrivilegedProcess || _deploymentNonce is { Length: 32 });
                     return new Response
                     {
                         Ok = true,
@@ -962,6 +1055,9 @@ namespace SoulLink.Relay
                         Elevated = Environment.IsPrivilegedProcess,
                         DesktopOk = AgentSecurity.Validate(Process.GetCurrentProcess().SessionId, _deploymentNonce) == null,
                         Nonce = _deploymentNonce ?? "",
+                        ProgramLaunch = Environment.IsPrivilegedProcess && !string.IsNullOrEmpty(_deploymentNonce),
+                        BgiSessionLaunchSupported = supportsBgiLaunch,
+                        BgiSessionRunAsAdminSupported = supportsBgiLaunch,
                         ScreenWidth = GetSystemMetrics(SM_CXSCREEN),
                         ScreenHeight = GetSystemMetrics(SM_CYSCREEN),
                         Info = "pid=" + Process.GetCurrentProcess().Id + " session=" + Process.GetCurrentProcess().SessionId
@@ -977,6 +1073,19 @@ namespace SoulLink.Relay
                         ScreenWidth = GetSystemMetrics(SM_CXSCREEN),
                         ScreenHeight = GetSystemMetrics(SM_CYSCREEN)
                     };
+
+                case "inputready":
+                    using (var process = Process.GetCurrentProcess())
+                    {
+                        int sessionId = process.SessionId;
+                        bool ready = AgentSecurity.InputDesktopReady(sessionId) && GetCursorPos(out _);
+                        return new Response
+                        {
+                            Ok = ready, SessionId = sessionId, DesktopOk = ready,
+                            ScreenWidth = GetSystemMetrics(SM_CXSCREEN), ScreenHeight = GetSystemMetrics(SM_CYSCREEN),
+                            Message = ready ? "就绪" : "当前没有可交互的输入桌面"
+                        };
+                    }
 
                 // 绝对定位：点击/悬停都走这个
                 case "move":

@@ -34,6 +34,22 @@ namespace SoulLink.Views
     public partial class MainWindow : Window
     {
         private readonly Dictionary<string, UIElement> _pages = new Dictionary<string, UIElement>();
+        internal DataCenterPage DataCenterView => PageView<DataCenterPage>(PageDataCenter, nameof(DataCenterView));
+        internal RemoteAdminPage RemoteView => PageView<RemoteAdminPage>(PageRemote, nameof(RemoteView));
+        internal ProcessPage ProcsView => PageView<ProcessPage>(PageProcs, nameof(ProcsView));
+        internal CliPage CliView => PageView<CliPage>(PageCli, nameof(CliView));
+        internal MiyousheModulePage MiyousheModuleView => PageView<MiyousheModulePage>(PageMiyoushe, nameof(MiyousheModuleView));
+        internal MessageCenterPage MessageCenterView => PageView<MessageCenterPage>(PageMessages, nameof(MessageCenterView));
+        internal ExceptionFeedbackPage FeedbackView => PageView<ExceptionFeedbackPage>(PageFeedback, nameof(FeedbackView));
+
+        private T PageView<T>(Grid host, string name) where T : FrameworkElement, new()
+        {
+            if (host.Children.Count != 0) return (T)host.Children[0];
+            var view = new T { Name = name };
+            RegisterName(name, view);
+            host.Children.Add(view);
+            return view;
+        }
         private readonly MainPageCards _mainPageCards = new();
         private readonly RouteModulePage[] _routeModules;
         private bool _closingToTray;
@@ -77,12 +93,14 @@ namespace SoulLink.Views
             ];
             DesktopPlugins.Changed += RefreshRouteModules;
             DesktopPlugins.Changed += RefreshMiyousheModules;
+            ModuleLayoutSettings.Changed += RefreshModuleNavigation;
             Closed += (_, _) =>
             {
                 DesktopPlugins.Changed -= RefreshRouteModules;
                 DesktopPlugins.Changed -= RefreshMiyousheModules;
-                MiyousheModuleView.OnPageDeactivated();
-                MessageCenterView.SetActive(false);
+                ModuleLayoutSettings.Changed -= RefreshModuleNavigation;
+                if (PageMiyoushe.Children.Count != 0) MiyousheModuleView.OnPageDeactivated();
+                if (PageMessages.Children.Count != 0) MessageCenterView.SetActive(false);
                 foreach (var module in _routeModules) module.Detach();
             };
             RefreshRouteModules();
@@ -855,6 +873,10 @@ namespace SoulLink.Views
         private DateTime _engineRetryAfterUtc;
         private string _engineUpdateNote = "";
 
+        private static bool SkipAutomaticEngineSync =>
+            Environment.GetEnvironmentVariable("SOULLINK_DEV_SKIP_ENGINE_SYNC") == "1" &&
+            System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, ".soullink-dev"));
+
         private async Task EnsureEngineAsync()
         {
             SystemLauncher.EnablePrivileges();
@@ -876,7 +898,7 @@ namespace SoulLink.Views
                 var (state, detail, tooltip) = await Task.Run(InspectEngine).ConfigureAwait(false);
                 bool needsUpdate = AgentSync.RequiresUpdate(state);
                 if (!needsUpdate && state != EngineState.NotRunning) _engineUpdateNote = "";
-                else if (SystemLauncher.IsElevated && DateTime.UtcNow >= _engineRetryAfterUtc)
+                else if (!SkipAutomaticEngineSync && SystemLauncher.IsElevated && DateTime.UtcNow >= _engineRetryAfterUtc)
                 {
                     bool ok = true;
                     if (needsUpdate)
@@ -1317,7 +1339,7 @@ namespace SoulLink.Views
         /// <summary>
         /// 把当前窗口的可见性告诉状态中心。
         /// ★ 隐藏时它会停止通知 UI（但仍继续刷新数据，否则挂机自动化会停），
-        ///   恢复时立刻强制刷一轮，保证用户回来看到的是真实状态而不是旧数据。
+        ///   恢复时先显示已提交的快照，再由后台合并刷新。
         /// </summary>
         private void SyncUiVisible()
         {
@@ -1615,6 +1637,8 @@ namespace SoulLink.Views
 
         internal Task<(bool Ok, string Message)> RunOverviewActionAsync(ActionItem action) => LaunchView.RunOverviewActionAsync(action);
         internal void CreateOverviewAction(Account account) => LaunchView.CreateOverviewAction(account);
+        internal void ReloadManagedQuickActions() => LaunchView.ReloadActions();
+        internal void RefreshOverviewQuickActions() => OverviewView.RefreshQuickActions();
         internal void CreateOverviewFlow(Account account) => LaunchView.CreateOverviewFlow(account);
         internal void EditOverviewFlow(AutomationFlow flow, Account account) => LaunchView.EditOverviewFlow(flow, account);
         internal void EditOverviewProfile(AutomationProfile profile, Action onChanged)

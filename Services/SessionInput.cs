@@ -150,28 +150,37 @@ namespace SoulLink.Services
                    + " · 前台：" + fg;
         }
 
-        /// <summary>关键诊断：Disc 的会话没有可交互桌面，SetCursorPos 会被拒绝。</summary>
+        internal bool UsesLegacyReadiness { get; private set; }
+
+        /// <summary>只读确认该代理仍在可交互的桌面。</summary>
         public async Task<(bool usable, string message)> CheckUsableAsync()
         {
             if (!Relay.IsConnected) return (false, "注入代理未连接");
+            var result = UsesLegacyReadiness ? null : await Relay.InputReadyAsync().ConfigureAwait(false);
+            if (result is { Ok: false } && result.Message.StartsWith("未知指令", StringComparison.Ordinal))
+                UsesLegacyReadiness = true;
+            if (UsesLegacyReadiness) return await CheckLegacyDesktopAsync().ConfigureAwait(false);
+            if (result == null) return (false, "代理无响应");
+            if (!result.Ok || result.SessionId != Relay.SessionId || !result.DesktopOk)
+                return (false, "会话没有可交互的输入桌面");
+            if (result.ScreenWidth <= 0 || result.ScreenHeight <= 0)
+                return (false, "代理报告的分辨率异常");
+            return (true, "会话可交互 · 屏幕 " + result.ScreenWidth + "x" + result.ScreenHeight);
+        }
 
-            var cur = await Relay.CursorAsync().ConfigureAwait(false);
-            if (cur == null) return (false, "代理无响应");
+        private async Task<(bool usable, string message)> CheckLegacyDesktopAsync()
+        {
+            if (!WtsSessionQuery.IsActive(Relay.SessionId)) return (false, "会话没有活动输入桌面");
+            var cursor = await Relay.ReadCursorForLegacyInputAsync().ConfigureAwait(false);
+            if (cursor is not { Ok: true, ScreenWidth: > 0, ScreenHeight: > 0 }) return (false, "旧版代理光标检查无响应");
 
-            int w = cur.ScreenWidth, h = cur.ScreenHeight;
-            if (w <= 0 || h <= 0) return (false, "代理报告的分辨率异常：" + w + "x" + h);
-
-            // 探测：能不能真的移动光标
-            var before = await Relay.CursorAsync().ConfigureAwait(false);
-            var mv = await Relay.MoveAsync(w / 2, h / 2).ConfigureAwait(false);
-            var after = await Relay.CursorAsync().ConfigureAwait(false);
-
-            bool moved = mv?.Ok == true && after != null && Math.Abs(after.X - w / 2) <= 2 && Math.Abs(after.Y - h / 2) <= 2;
-            if (moved) return (true, "会话可交互 · 屏幕 " + w + "x" + h);
-
-            return (false,
-                "会话当前不可交互（光标被锁在 " + (after?.X ?? -1) + "," + (after?.Y ?? -1)
-                + "）。断开状态的会话没有活动桌面，必须先让画面连上（RDP 接管）才能注入。");
+            // The old agent returns SetCursorPos' success and the resulting coordinates in one reply.
+            // Use the observed position to verify desktop access without recentering the pointer.
+            var checkedPosition = await Relay.CheckLegacyCursorAtAsync(cursor.X, cursor.Y).ConfigureAwait(false);
+            if (checkedPosition is not { Ok: true } || Math.Abs((long)checkedPosition.X - cursor.X) > 2
+                || Math.Abs((long)checkedPosition.Y - cursor.Y) > 2)
+                return (false, "旧版代理无法确认活动输入桌面");
+            return (true, "会话可交互 · 旧版代理 · 屏幕 " + cursor.ScreenWidth + "x" + cursor.ScreenHeight);
         }
 
         public void Dispose()

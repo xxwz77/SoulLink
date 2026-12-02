@@ -6,9 +6,11 @@ using SoulLink.Services;
 
 namespace SoulLink.Plugins.Notifications;
 
-public sealed class NotificationChannel : ISoulLinkDesktopPlugin
+public sealed class NotificationChannel : IFlowNotificationChannel
 {
-    private sealed record Notice(string Account, string Title, string Body, DateTimeOffset Time);
+    private sealed record FlowSend(byte[]? Screenshot, CancellationToken Request,
+        TaskCompletionSource<DesktopPluginOperationResult> Finished);
+    private sealed record Notice(string Account, string Title, string Body, DateTimeOffset Time, FlowSend? Flow = null);
 
     private sealed class Delivery(CancellationToken token)
     {
@@ -29,6 +31,7 @@ public sealed class NotificationChannel : ISoulLinkDesktopPlugin
     private bool suspended;
     private string status = "";
     public string Id => ChannelProvider.Id;
+    public bool SupportsFlowScreenshot => ChannelProvider.MaxFlowScreenshotBytes > 0;
     internal string Status { get { lock (gate) return status; } }
 
     public void Start()
@@ -78,8 +81,9 @@ public sealed class NotificationChannel : ISoulLinkDesktopPlugin
 #endif
     }
 
-    private ChannelContext Context(IReadOnlyDictionary<string,string> fields, string account = "", DateTimeOffset? time = null)
-        => new(fields, http!, time ?? DateTimeOffset.Now, account);
+    private ChannelContext Context(IReadOnlyDictionary<string,string> fields, string account = "",
+        DateTimeOffset? time = null, FlowSend? flow = null)
+        => new(fields, http!, time ?? DateTimeOffset.Now, account, flow?.Screenshot, flow != null);
 
     internal ChannelContext ContextForEditor(IReadOnlyDictionary<string,string> fields)
     {
@@ -169,6 +173,34 @@ public sealed class NotificationChannel : ISoulLinkDesktopPlugin
         }
     }
 
+    public Task<DesktopPluginOperationResult> SendFlowNotificationAsync(string accountId, string title, string body,
+        byte[]? screenshot, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (gate)
+        {
+            if (lifetime is not { IsCancellationRequested: false } || suspended)
+                return Reject("通知模块已停用或正在更新。");
+            if (delivery == null || delivery.Lifetime.IsCancellationRequested)
+                return Reject("请先保存通知渠道的接收配置。");
+            if (screenshot != null)
+            {
+                if (!SupportsFlowScreenshot) return Reject("此通知渠道不支持发送截图。");
+                if (screenshot.Length == 0 || screenshot.Length > ChannelProvider.MaxFlowScreenshotBytes)
+                    return Reject($"截图为空或超过 {ChannelProvider.MaxFlowScreenshotBytes / (1024 * 1024)} MiB 的渠道限制。");
+                if (!ChannelContext.IsJpeg(screenshot) && !ChannelContext.IsPng(screenshot))
+                    return Reject("截图须为 JPEG 或 PNG 图像。");
+            }
+            var flow = new FlowSend(screenshot, cancellationToken,
+                new(TaskCreationOptions.RunContinuationsAsynchronously));
+            if (!delivery.Queue.Writer.TryWrite(new Notice(accountId, title, body, DateTimeOffset.Now, flow)))
+                return Reject("通知等待队列已满，本条未发送。");
+            return flow.Finished.Task.WaitAsync(cancellationToken);
+        }
+
+        static Task<DesktopPluginOperationResult> Reject(string message) => Task.FromResult(new DesktopPluginOperationResult(false, message));
+    }
+
     private async Task SendLoopAsync(Delivery current)
     {
         var ct = current.Lifetime.Token;
@@ -176,25 +208,54 @@ public sealed class NotificationChannel : ISoulLinkDesktopPlugin
         {
             await foreach (var notice in current.Queue.Reader.ReadAllAsync(ct))
             {
-                ct.ThrowIfCancellationRequested();
+                var flow = notice.Flow;
                 ChannelContext context;
                 lock (gate)
                 {
-                    if (delivery != current) return;
-                    context = Context(values, notice.Account, notice.Time);
+                    if (delivery != current || ct.IsCancellationRequested)
+                    {
+                        flow?.Finished.TrySetResult(new(false, "通知模块已停用或接收配置已变更。"));
+                        return;
+                    }
+                    if (flow != null && suspended)
+                    {
+                        flow.Finished.TrySetResult(new(false, "通知模块正在更新。"));
+                        continue;
+                    }
+                    context = Context(values, notice.Account, notice.Time, flow);
                 }
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct, flow?.Request ?? default);
                 timeout.CancelAfter(TimeSpan.FromSeconds(60));
                 try
                 {
+                    timeout.Token.ThrowIfCancellationRequested();
                     await ChannelProvider.SendAsync(context, notice.Title, notice.Body, timeout.Token);
                     Report(current, $"最近发送成功 · {DateTime.Now:HH:mm:ss}");
+                    flow?.Finished.TrySetResult(new(true, $"通知已通过 {ChannelProvider.Name} 提交。"));
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-                catch (Exception e) { Report(current, ErrorText(e)); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    flow?.Finished.TrySetResult(new(false, "通知模块已停用或接收配置已变更。"));
+                    return;
+                }
+                catch (OperationCanceledException) when (flow?.Request.IsCancellationRequested == true)
+                {
+                    flow.Finished.TrySetCanceled(flow.Request);
+                }
+                catch (Exception e)
+                {
+                    string error = ErrorText(e);
+                    Report(current, error);
+                    flow?.Finished.TrySetResult(new(false, error));
+                }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        finally
+        {
+            while (current.Queue.Reader.TryRead(out var queued))
+                queued.Flow?.Finished.TrySetResult(new(false, "通知模块已停用或接收配置已变更。"));
+        }
     }
 
     internal static string ErrorText(Exception error) => error switch

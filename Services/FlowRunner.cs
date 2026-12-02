@@ -6,6 +6,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using SoulLink.Models;
 using System.Threading;
+using System.Runtime.CompilerServices;
 
 namespace SoulLink.Services
 {
@@ -24,6 +25,78 @@ namespace SoulLink.Services
         public static DateTime? LastScanAt { get; private set; }
         private static readonly HashSet<string> Running = new(StringComparer.OrdinalIgnoreCase);
         private static readonly Lock Sync = new();
+        private static readonly ConditionalWeakTable<AutomationFlow, PreparedFlow> Prepared = new();
+        internal static event Action<AutomationFlow>? ManualScanCompleted;
+
+        private sealed class PreparedFlow
+        {
+            private sealed class NodeDefinition(FlowNode node)
+            {
+                private readonly string _id = node.Id;
+                private readonly FlowNodeKind _kind = node.Kind;
+                private readonly FlowNodeType _type = node.Type;
+                private readonly FlowLogicOp _logic = node.Logic;
+                private readonly bool _negated = node.Negated;
+                private readonly FlowBranchMode _branch = node.BranchMode;
+                private readonly int _boundary = node.DayBoundaryHour;
+                private readonly KeyValuePair<string, string>[] _params = node.Params.ToArray();
+                private readonly FlowNode _node = node;
+
+                public bool Matches(FlowNode other)
+                {
+                    if (!ReferenceEquals(_node, other) || _id != other.Id || _kind != other.Kind ||
+                        _type != other.Type || _logic != other.Logic || _negated != other.Negated ||
+                        _branch != other.BranchMode || _boundary != other.DayBoundaryHour ||
+                        other.Params?.Count != _params.Length) return false;
+                    foreach (var pair in _params)
+                        if (!other.Params.TryGetValue(pair.Key, out var value) || value != pair.Value) return false;
+                    return true;
+                }
+            }
+
+            private readonly NodeDefinition[] _nodes;
+            private readonly (string From, string To, string Branch)[] _edges;
+            public string? ValidationError { get; }
+            public PlcExecutionGraph? Graph { get; }
+            public bool HasEnvironmentRules { get; }
+            public bool UsesChannel { get; }
+
+            public PreparedFlow(AutomationFlow flow)
+            {
+                var report = FlowValidator.ValidateStructure(flow, migrated: true);
+                if (report.HasError) ValidationError = report.ToText();
+                else Graph = new PlcExecutionGraph(flow);
+                HasEnvironmentRules = flow.Nodes.Any(FlowValidator.HasEnvironmentRules);
+                UsesChannel = UsesInjection(flow);
+                _nodes = flow.Nodes.Select(node => new NodeDefinition(node)).ToArray();
+                _edges = flow.Edges.Select(edge => (edge.From, edge.To, edge.Branch)).ToArray();
+            }
+
+            public bool Matches(AutomationFlow flow)
+            {
+                if (flow.Nodes.Count != _nodes.Length || flow.Edges.Count != _edges.Length) return false;
+                for (int i = 0; i < _nodes.Length; i++) if (!_nodes[i].Matches(flow.Nodes[i])) return false;
+                for (int i = 0; i < _edges.Length; i++)
+                {
+                    var edge = flow.Edges[i];
+                    if (_edges[i] != (edge.From, edge.To, edge.Branch)) return false;
+                }
+                return true;
+            }
+        }
+
+        internal static AutomationFlow[] SnapshotScheduleFlows(AppConfig cfg, AutomationFlow[] previous)
+        {
+            lock (Sync)
+            {
+                var flows = cfg.Automations;
+                if (flows == null || flows.Count == 0) return Array.Empty<AutomationFlow>();
+                if (flows.Count != previous.Length) return flows.ToArray();
+                for (int i = 0; i < previous.Length; i++)
+                    if (!ReferenceEquals(flows[i], previous[i])) return flows.ToArray();
+                return previous;
+            }
+        }
 
         /// <summary>
         /// 会话操作执行桥（3.3.49）。
@@ -43,6 +116,8 @@ namespace SoulLink.Services
             public string Message = "";
             public List<string> Steps = new();
             public Dictionary<string, bool> ContactLit { get; } = new(StringComparer.OrdinalIgnoreCase);
+            internal FlowScanSchedule? NextScan;
+            internal string? ValidationError;
         }
 
         internal static bool TryEditIdleFlow(string id, Action edit)
@@ -65,8 +140,18 @@ namespace SoulLink.Services
             }
         }
 
-        public static async Task<RunResult> RunAsync(AutomationFlow flow, int sessionId, AppConfig cfg,
-            bool manual = false, bool allowDisabledManual = false)
+        public static Task<RunResult> RunAsync(AutomationFlow flow, int sessionId, AppConfig cfg,
+            bool manual = false, bool allowDisabledManual = false, bool bringToForeground = false)
+            => RunCoreAsync(flow, sessionId, cfg, manual, allowDisabledManual, scheduled: false, null, false, bringToForeground);
+
+        internal static Task<RunResult> RunScheduledAsync(AutomationFlow flow, int sessionId, AppConfig cfg,
+            DateTime? scheduleSample, bool clockChanged)
+            => RunCoreAsync(flow, sessionId, cfg, manual: false, allowDisabledManual: false, scheduled: true, scheduleSample,
+                clockChanged, bringToForeground: true);
+
+        private static async Task<RunResult> RunCoreAsync(AutomationFlow flow, int sessionId, AppConfig cfg,
+            bool manual, bool allowDisabledManual, bool scheduled, DateTime? scheduleSample, bool clockChanged,
+            bool bringToForeground)
         {
             lock (Sync)
             {
@@ -75,28 +160,44 @@ namespace SoulLink.Services
             }
             try
             {
-            // ★★ 这里**不**按 AccountScope 拦截。★★
-            //
-            //   「仅管理挂机账号」的语义是「界面只显示挂机账号、不把主用户当投送目标」，
-            //   不是「禁止主用户运行自动化」。
-            //
-            //   用户原话：「不能停啊，它是主控」
-            //   —— 主用户是操作者自己的桌面，它的自动化恰恰是最常用的控制入口，
-            //      拦掉等于把主控废了（而且定时触发会静默失败，极难发现）。
-            //
-            //   真正需要拦的是「把主用户的桌面当挂机目标去投送」，
-            //   那在 SystemLauncher / ActionService 的启动路径上已经拦了。
-            flow.EnsurePlcModel();
-            if (flow.MigrationNotes.Count > 0)
-                LogBus.Warn("自动化「" + flow.DisplayName + "」已升级流程格式", string.Join("\n", flow.MigrationNotes));
-            if (!manual)
-            {
-                var validation = FlowValidator.Validate(flow, cfg);
-                if (validation.HasError) return new RunResult { Message = "流程结构不完整，无法运行\n" + validation.ToText() };
-            }
-                DateTime time = DateTime.Now;
-                string stateBefore = System.Text.Json.JsonSerializer.Serialize(flow);
+                // ★★ 这里**不**按 AccountScope 拦截。★★
+                //
+                //   「仅管理挂机账号」的语义是「界面只显示挂机账号、不把主用户当投送目标」，
+                //   不是「禁止主用户运行自动化」。
+                //
+                //   用户原话：「不能停啊，它是主控」
+                //   —— 主用户是操作者自己的桌面，它的自动化恰恰是最常用的控制入口，
+                //      拦掉等于把主控废了（而且定时触发会静默失败，极难发现）。
+                //
+                //   真正需要拦的是「把主用户的桌面当挂机目标去投送」，
+                //   那在 SystemLauncher / ActionService 的启动路径上已经拦了。
+                flow.EnsurePlcModel();
+                if (flow.MigrationNotes.Count > 0)
+                    LogBus.Warn("自动化「" + flow.DisplayName + "」已升级流程格式", string.Join("\n", flow.MigrationNotes));
                 if (ScheduleRunnerHost.IsShuttingDown) return new RunResult { Message = "应用正在退出，已跳过扫描" };
+                if (clockChanged) flow.ResetScheduleScan();
+
+                PlcExecutionGraph? graph = null;
+                bool usesChannel = false;
+                if (!manual)
+                {
+                    var prepared = Prepared.GetValue(flow, static item => new PreparedFlow(item));
+                    if (!prepared.Matches(flow))
+                    {
+                        Prepared.Remove(flow);
+                        prepared = Prepared.GetValue(flow, static item => new PreparedFlow(item));
+                    }
+                    if (prepared.ValidationError is { } structureError)
+                        return Invalid(structureError, retry: TimeSpan.FromSeconds(5));
+                    if (prepared.HasEnvironmentRules)
+                    {
+                        var environment = FlowValidator.ValidateEnvironment(flow, cfg);
+                        if (environment.HasError) return Invalid(environment.ToText(), retry: TimeSpan.FromSeconds(1));
+                    }
+                    graph = prepared.Graph;
+                    usesChannel = prepared.UsesChannel;
+                }
+                DateTime time = DateTime.Now;
 
                 // ★★ 2.17.33：通道门控 —— 先建立通道，**再做条件判断** ★★
                 //
@@ -117,15 +218,21 @@ namespace SoulLink.Services
                 //
                 //   注意：只对"真的要用通道"的流程做门控（见 UsesInjection），
                 //   纯本地动作（等待/启动进程/关 BGI 等）不该被通道阻塞。
-                if (!manual && UsesInjection(flow))
+                if (usesChannel)
                 {
+                    // Channel gating uses actual scans only; a virtual sample cannot replay an old input.
+                    scheduleSample = null;
                     var gate = await EnsureChannelBeforeScanAsync(flow, sessionId, cfg).ConfigureAwait(false);
                     if (!gate.Ready)
                     {
                         // 通道还没好：**本轮不判定条件、不执行动作**，
                         // 只把等待态挂到流程上让界面显示黄灯 + 提示。
                         flow.EnsurePlcModel();
-                        var skipped = new RunResult { Message = gate.Message };
+                        var skipped = new RunResult
+                        {
+                            Message = gate.Message,
+                            NextScan = scheduled ? new FlowScanSchedule(FlowScanSchedule.NextSecond(DateTime.Now), Wake: FlowWake.Accounts) : null
+                        };
                         LastScanAt = DateTime.Now;
                         return skipped;
                     }
@@ -134,20 +241,81 @@ namespace SoulLink.Services
                 }
 
                 var previousScheduleScan = !manual && flow.Enabled && !flow.Paused ? flow.RecordScheduleScan(time) : null;
-                var r = await PlcScanEngine.ScanAsync(flow,
-                    n => ReadContactAsync(n, flow, sessionId, cfg, manual, time, mutable: true, previousScheduleScan),
-                    n => WriteOutputAsync(n, flow, sessionId, cfg), manual,
+                if (scheduleSample.HasValue && (!previousScheduleScan.HasValue || scheduleSample.Value > previousScheduleScan.Value))
+                    previousScheduleScan = scheduleSample;
+                var watchAccounts = scheduled && !usesChannel && graph != null ? WatchAccountInputs(graph, flow, cfg) : null;
+                string stateBefore = System.Text.Json.JsonSerializer.Serialize(flow);
+                var notificationAccounts = flow.Nodes.Where(SendsRawLog)
+                    .Select(node => TargetAccountId(node, flow.AccountId, cfg)).Where(id => id.Length > 0)
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                var r = await PlcScanEngine.ScanWithCausesAsync(flow,
+                    n => ReadContactAsync(n, flow, sessionId, cfg, manual, time, mutable: true, previousScheduleScan,
+                        retainOriginal: notificationAccounts.Length > 0),
+                    (n, cause) => WriteOutputAsync(n, flow, sessionId, cfg, cause, bringToForeground), notificationAccounts.Length > 0, manual,
                     now: time, checkpoint: async _ => { if (cfg.Automations.Contains(flow)) await Task.Run(() => ConfigStore.Save(cfg)).ConfigureAwait(false); },
-                    allowDisabledManual: allowDisabledManual).ConfigureAwait(false);
-                flow.EnsurePlcModel();
+                    allowDisabledManual: allowDisabledManual,
+                    snapshotAtTrigger: notificationAccounts.Length == 0 ? null :
+                        at => CaptureNotificationLogs(notificationAccounts, flow.AccountId, sessionId, at), graph: graph).ConfigureAwait(false);
                 string stateAfter = System.Text.Json.JsonSerializer.Serialize(flow);
                 if (stateBefore != stateAfter && cfg.Automations.Contains(flow)) ConfigStore.Save(cfg);
                 LastScanAt = DateTime.Now;
+                // An injection channel can disconnect independently of the account/log snapshot.
+                if (scheduled && graph != null)
+                    r.NextScan = !usesChannel
+                        ? FlowScanSchedule.AfterScan(flow, graph, time, r.Triggered, watchAccounts)
+                        : new FlowScanSchedule(FlowScanSchedule.NextSecond(time), Wake: FlowWake.Accounts | FlowWake.Logs,
+                            HoldEventsUntil: r.Triggered ? FlowScanSchedule.NextSecond(time) : null);
                 Scanned?.Invoke(flow);
                 if (manual && cfg.Automations.Contains(flow)) ConfigStore.Save(cfg);
                 return r;
             }
-            finally { lock (Sync) Running.Remove(flow.Id); }
+            finally
+            {
+                lock (Sync) Running.Remove(flow.Id);
+                if (manual) ManualScanCompleted?.Invoke(flow);
+            }
+
+            RunResult Invalid(string error, TimeSpan retry) => new()
+            {
+                ValidationError = error,
+                Message = "流程结构不完整，无法运行\n" + error,
+                NextScan = scheduled ? new FlowScanSchedule(DateTime.Now.Add(retry), Wake: FlowWake.Accounts | FlowWake.Logs) : null
+            };
+        }
+
+        private readonly record struct AccountContactValue(string? User, bool HasSession, int SessionId, string? SessionState,
+            bool BgiRunning, DogfoodEndingRoute Route);
+
+        private static Func<bool>? WatchAccountInputs(PlcExecutionGraph graph, AutomationFlow flow, AppConfig cfg)
+        {
+            if (!graph.Contacts.Any(node => FlowScanSchedule.IsAccountContact(node.Type))) return null;
+            string defaultAccount = flow.AccountId;
+            var accounts = graph.Contacts.Where(node => FlowScanSchedule.IsAccountContact(node.Type))
+                .Select(node => node.Get("user").Trim()).Distinct(StringComparer.OrdinalIgnoreCase)
+                .Select(requested =>
+                {
+                    string bare = requested.Length == 0 ? "" : SessionService.BareName(requested);
+                    string id = bare.Length == 0 ? defaultAccount : FindExactAccount(cfg, bare);
+                    string user = UserOf(id, cfg);
+                    return (bare, id, user, value: Read(id, user));
+                }).ToArray();
+            return () =>
+            {
+                if (flow.AccountId != defaultAccount) return true;
+                foreach (var (bare, id, user, value) in accounts)
+                {
+                    if (bare.Length != 0 && FindExactAccount(cfg, bare) != id) return true;
+                    if (Read(id, user) != value) return true;
+                }
+                return false;
+            };
+
+            static AccountContactValue Read(string id, string user)
+            {
+                var state = AccountStateCenter.Get(id) ?? AccountStateCenter.GetByUser(user);
+                return state == null ? default : new(state.UserName, state.HasSession, state.SessionId,
+                    state.SessionState, state.BgiRunning, state.DogfoodRoute);
+            }
         }
 
         /// <summary>
@@ -256,7 +424,8 @@ namespace SoulLink.Services
             => ReadContactAsync(n, flow, sessionId, cfg, false, time, mutable: false);
 
         private static async Task<PlcSignal> ReadContactAsync(FlowNode n, AutomationFlow flow, int flowSessionId,
-            AppConfig cfg, bool manual, DateTime time, bool mutable, DateTime? previousScheduleScan = null)
+            AppConfig cfg, bool manual, DateTime time, bool mutable, DateTime? previousScheduleScan = null,
+            bool retainOriginal = false)
         {
             string accountId = TargetAccountId(n, flow.AccountId, cfg);
             int sid = TargetSessionId(n, flow.AccountId, flowSessionId, cfg);
@@ -274,6 +443,7 @@ namespace SoulLink.Services
                 {
                     int seconds = Math.Max(1, n.GetInt("intervalSeconds", 600));
                     bool canAdvance = mutable && flow.RunDayKey.Length > 0;
+                    DateTime triggerAt = now;
                     if (flow.ContactPulseAt.TryGetValue(n.Id, out var last))
                     {
                         double elapsed = (now - last).TotalSeconds;
@@ -288,9 +458,10 @@ namespace SoulLink.Services
                             }
                             return false;
                         }
+                        triggerAt = last.AddSeconds(seconds);
                     }
                     if (canAdvance) flow.ContactPulseAt[n.Id] = now;
-                    return true;
+                    return new PlcSignal(true) { TriggerAt = triggerAt };
                 }
                 case FlowNodeType.TrigManual: return manual;
                 case FlowNodeType.TrigSessionOnline:
@@ -322,14 +493,16 @@ namespace SoulLink.Services
                 {
                     var tail = BgiLogCenter.ReadAutomationTail(accountId, user, refresh: mutable);
                     if (tail == null) return false;
-                    bool changed = !flow.LogTriggers.TryGetValue(n.Id, out var latch) || latch.Cursor != tail.LastSeq;
+                    FlowLogSource? source = tail.Source == null ? null : new(tail.AccountId,
+                        AccountStateCenter.Get(tail.AccountId)?.SessionId ?? sid, tail.Source);
+                    bool changed = !flow.LogTriggers.TryGetValue(n.Id, out var latch) || latch.Cursor != tail.LastSeq || latch.Source != source;
                     var refs = changed ? new LogLineRef[tail.Lines.Count] : Array.Empty<LogLineRef>();
                     for (int i = 0; i < refs.Length; i++)
                     {
                         var line = tail.Lines[i];
-                        refs[i] = new LogLineRef(line.Seq, line.At, line.Level, line.Text);
+                        refs[i] = new LogLineRef(line.Seq, line.At, line.Level, line.Text, retainOriginal ? line.Original : null);
                     }
-                    return LogLatch.Scan(flow, n, refs, tail.LastSeq, DateTime.Now, mutable);
+                    return LogLatch.Scan(flow, n, refs, tail.LastSeq, DateTime.Now, mutable, source);
                 }
                 case FlowNodeType.CondLogContains:
                 case FlowNodeType.CondLogMissing:
@@ -443,13 +616,49 @@ namespace SoulLink.Services
             return null; // 多上游时没有唯一“上一步”，禁止任选一个结果污染支路。
         }
 
-        private static async Task<FlowActionResult> WriteOutputAsync(FlowNode n, AutomationFlow flow, int sid, AppConfig cfg)
+        private static async Task<FlowActionResult> WriteOutputAsync(FlowNode n, AutomationFlow flow, int sid, AppConfig cfg,
+            FlowTriggerCause cause, bool bringToForeground)
         {
             bool runsShortcut = n.Type == FlowNodeType.ActRunAction;
             string account = runsShortcut ? flow.AccountId : TargetAccountId(n, flow.AccountId, cfg);
             int targetSid = runsShortcut ? sid : TargetSessionId(n, flow.AccountId, sid, cfg);
-            var (ok, message) = await RunActionAsync(n, account, targetSid, cfg, flow).ConfigureAwait(false);
+            IReadOnlyList<string>? rawLines = SendsRawLog(n)
+                ? NotificationLogLines(account, targetSid, cause) : null;
+            var (ok, message) = await RunActionAsync(n, account, targetSid, cfg, flow, rawLines, bringToForeground).ConfigureAwait(false);
             return new FlowActionResult { Ok = ok, Message = message };
+        }
+
+        private static bool SendsRawLog(FlowNode n) => n.Type == FlowNodeType.ActSendThirdPartyNotification &&
+            n.GetBool(FlowNodeCatalog.NotificationRawLogKey, true);
+
+        private static FlowTimedLogSnapshot[] CaptureNotificationLogs(string[] accounts, string flowAccount, int flowSid, DateTime at)
+        {
+            var snapshots = new FlowTimedLogSnapshot[accounts.Length];
+            for (int i = 0; i < accounts.Length; i++)
+            {
+                string id = accounts[i];
+                int sid = AccountStateCenter.Get(id)?.SessionId ?? (id == flowAccount ? flowSid : 0);
+                var tail = TryReadNotificationTail(id, refresh: true);
+                snapshots[i] = tail == null ? new(new FlowLogSource(id, sid, null), []) : tail.Capture(at, sid);
+            }
+            return snapshots;
+        }
+
+        private static IReadOnlyList<string> NotificationLogLines(string account, int targetSid, FlowTriggerCause cause)
+        {
+            if (account.Length == 0 || (cause.HasLogTrigger ? cause.Logs.Count == 0 : cause.TriggerTimes.Count == 0)) return [];
+            var tail = TryReadNotificationTail(account, refresh: !cause.HasLogTrigger);
+            return tail?.LinesForCause(account, AccountStateCenter.Get(account)?.SessionId ?? targetSid, cause) ?? [];
+        }
+
+        private static BgiLogTail? TryReadNotificationTail(string account, bool refresh)
+        {
+            try { return BgiLogCenter.ReadAutomationTail(account, "", refresh); }
+            catch (Exception ex)
+            {
+                App.AppendErrorLog("FlowRunner.NotificationLog", ex);
+                return null;
+            }
         }
 
         private static bool TryParseTime(string s, out double minutes)
@@ -462,12 +671,17 @@ namespace SoulLink.Services
 
         // ── 执行器 ──────────────────────────────────────────────────
 
-        private static async Task<(bool ok, string msg)> RunActionAsync(FlowNode a, string accountId, int sessionId, AppConfig cfg, AutomationFlow? flow = null)
+        private static async Task<(bool ok, string msg)> RunActionAsync(FlowNode a, string accountId, int sessionId, AppConfig cfg,
+            AutomationFlow flow, IReadOnlyList<string>? rawLines, bool bringToForeground)
         {
             try
             {
+                if (LanAgentHost.IsPaired(accountId) && a.Type is not (FlowNodeType.ActRunAction or FlowNodeType.ActDelay or FlowNodeType.ActSendThirdPartyNotification))
+                    return (false, "该目标位于局域网设备上，请选用已配对账号的快捷动作。");
                 switch (a.Type)
                 {
+                    case FlowNodeType.ActSendThirdPartyNotification:
+                        return await FlowNotificationDispatcher.SendAsync(accountId, a, rawLines ?? Array.Empty<string>()).ConfigureAwait(false);
                     case FlowNodeType.ActSessionLogin:
                     case FlowNodeType.ActSessionLogoff:
                     case FlowNodeType.ActSessionReconnect:
@@ -490,7 +704,8 @@ namespace SoulLink.Services
                     {
                         var act = FlowActionBinding.Resolve(a, accountId, cfg, out _, out string error);
                         if (act == null) return (false, error);
-                        var r = await ActionService.ExecuteAsync(act, cfg).ConfigureAwait(false);
+                        var r = await ActionService.ExecuteAutomationActionAsync(act, cfg,
+                            bringToForeground: bringToForeground).ConfigureAwait(false);
                         return (r.Ok, r.Message);
                     }
                     case FlowNodeType.ActStopBgi:
@@ -500,11 +715,16 @@ namespace SoulLink.Services
                     }
                     case FlowNodeType.ActStartBgi:
                     {
+                        if (ReadLaunchMode(a) is not { } launchMode) return (false, "程序启动方式无效。");
+                        if (LocalLaunchOwner(accountId, sessionId, cfg) is not { } ownerSid)
+                            return (false, "无法核实本机的目标 Windows 用户和会话。");
                         string exe = BgiExeOf(accountId, cfg);
                         if (!File.Exists(exe)) return (false, "找不到 BetterGI.exe");
                         var guard = await BgiStartGuard.BeforeStartAsync(sessionId, exe).ConfigureAwait(false);
                         if (!guard.Ok) return (false, guard.Message);
-                        var r = await SystemLauncher.LaunchAsync(sessionId, exe, a.Get("args")).ConfigureAwait(false);
+                        var r = await SystemLauncher.LaunchAsync(sessionId, exe, a.Get("args"),
+                            expectedOwnerSid: ownerSid, bringToForeground: bringToForeground,
+                            launchMode: launchMode).ConfigureAwait(false);
                         return (r.Ok, r.Message);
                     }
                     case FlowNodeType.ActStartOneDragon:
@@ -524,6 +744,9 @@ namespace SoulLink.Services
                                 groupName: oneDragon ? null : taskName, oneDragonName: oneDragon ? taskName : null,
                                 mode: BgiQueueMode.Preempt).ConfigureAwait(false);
                         }
+                        if (ReadLaunchMode(a) is not { } launchMode) return (false, "程序启动方式无效。");
+                        if (LocalLaunchOwner(accountId, sessionId, cfg) is not { } ownerSid)
+                            return (false, "无法核实本机的目标 Windows 用户和会话。");
                         string args;
                         if (a.Type == FlowNodeType.ActStartOneDragon)
                         {
@@ -538,7 +761,9 @@ namespace SoulLink.Services
                         }
                         var p = await BgiStartGuard.BeforeStartAsync(sessionId, exe).ConfigureAwait(false);
                         if (!p.Ok) return (false, "停止旧任务失败：" + p.Message);
-                        var r = await SystemLauncher.LaunchAsync(sessionId, exe, args).ConfigureAwait(false);
+                        var r = await SystemLauncher.LaunchAsync(sessionId, exe, args,
+                            expectedOwnerSid: ownerSid, bringToForeground: bringToForeground,
+                            launchMode: launchMode).ConfigureAwait(false);
                         // ★ 2026-11-26：成功时也带上清场过程（是否按下「停止当前脚本」快捷键、
                         //   是否确认停止、是否已关闭 BGI）。原来只在失败时显示，
                         //   用户在界面上看不到快捷键这一步，误以为没按。
@@ -565,9 +790,19 @@ namespace SoulLink.Services
                     }
                     case FlowNodeType.ActLaunchProcess:
                     {
+                        if (ReadLaunchMode(a) is not { } launchMode) return (false, "程序启动方式无效。");
+                        if (LocalLaunchOwner(accountId, sessionId, cfg) is not { } ownerSid)
+                            return (false, "无法核实本机的目标 Windows 用户和会话。");
                         string path = a.Get("path").Trim().Trim('"');
+                        if (SystemLauncher.IsBatchFile(path))
+                        {
+                            if (!ActionService.IsLocalBatchPath(path)) return (false, "批处理需要本机磁盘上的完整脚本路径。");
+                            launchMode = ProgramLaunchMode.HiddenBat;
+                        }
                         if (!File.Exists(path)) return (false, "程序不存在：" + path);
-                        var r = await SystemLauncher.LaunchAsync(sessionId, path, a.Get("args")).ConfigureAwait(false);
+                        var r = await SystemLauncher.LaunchAsync(sessionId, path, a.Get("args"),
+                            expectedOwnerSid: ownerSid, bringToForeground: bringToForeground,
+                            launchMode: launchMode).ConfigureAwait(false);
                         return (r.Ok, r.Message);
                     }
                     case FlowNodeType.ActKillProcess:
@@ -776,7 +1011,14 @@ namespace SoulLink.Services
             if (user.Length == 0) return flowAccountId;
             string bare = SessionService.BareName(user);
             // 严格目标解析：配错账号宁可不动作，也不能悄悄操作流程账号。
-            return cfg.Accounts.FirstOrDefault(a => string.Equals(a.UserName, bare, StringComparison.OrdinalIgnoreCase))?.Id ?? "";
+            return FindExactAccount(cfg, bare);
+        }
+
+        private static string FindExactAccount(AppConfig cfg, string user)
+        {
+            foreach (var account in cfg.Accounts)
+                if (string.Equals(account.UserName, user, StringComparison.OrdinalIgnoreCase)) return account.Id;
+            return "";
         }
 
         private static int TargetSessionId(FlowNode node, string flowAccountId, int flowSid, AppConfig cfg)
@@ -789,6 +1031,22 @@ namespace SoulLink.Services
         }
 
         private static string UserOf(string id, AppConfig cfg) => cfg.Accounts.FirstOrDefault(a => a.Id == id)?.UserName ?? "";
+
+        private static string? LocalLaunchOwner(string id, int sessionId, AppConfig cfg)
+        {
+            var account = cfg.Accounts.FirstOrDefault(account => account?.Id == id);
+            if (account == null || !RdpSessionOperation.UsesLocalSession(account.RdpHost, AccountScope.IsLanAgentPaired(account)))
+                return null;
+            string? ownerSid = RdpSessionOperation.ResolveOwner(account.UserName);
+            return ownerSid != null && QuickActionPlan.MatchesSessionOwner(sessionId, ownerSid) ? ownerSid : null;
+        }
+
+        private static ProgramLaunchMode? ReadLaunchMode(FlowNode node) => node.Get(FlowNodeCatalog.LaunchModeKey).Trim() switch
+        {
+            "" or FlowNodeCatalog.LaunchModeExplorer => ProgramLaunchMode.Explorer,
+            FlowNodeCatalog.LaunchModeHiddenBat => ProgramLaunchMode.HiddenBat,
+            _ => null
+        };
 
         /// <summary>录制回放目录用的标签：用户名-昵称。</summary>
         private static string UserTagOf(string id, AppConfig cfg)

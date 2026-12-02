@@ -1,6 +1,7 @@
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -15,12 +16,14 @@ namespace SoulLink.Services;
 
 internal static class RdpFileDropTransfer
 {
-    internal static Task<string> CopyAsync(string userName, int sid, int x, int y, string[] sourcePaths,
-        Func<bool> stillCurrent)
-        => Task.Run(() => CopyCoreAsync(userName, sid, x, y, sourcePaths, stillCurrent));
+    private const string UpdateRequired = "目标代理不支持在传输前确认目录，请一起更新主程序和会话代理。";
 
-    private static async Task<string> CopyCoreAsync(string userName, int sessionId, int x, int y,
-        string[] sourcePaths, Func<bool> stillCurrent)
+    internal static Task<string?> CopyAsync(string userName, int sid, int x, int y, string[] sourcePaths,
+        Func<bool> stillCurrent, Func<string, CancellationToken, Task<bool>> confirm)
+        => Task.Run(() => CopyCoreAsync(userName, sid, x, y, sourcePaths, stillCurrent, confirm));
+
+    private static async Task<string?> CopyCoreAsync(string userName, int sessionId, int x, int y,
+        string[] sourcePaths, Func<bool> stillCurrent, Func<string, CancellationToken, Task<bool>> confirm)
     {
         const string unavailable = "目标会话的注入代理尚未就绪，无法拖放文件。";
         if (!stillCurrent()) throw new OperationCanceledException();
@@ -51,26 +54,37 @@ internal static class RdpFileDropTransfer
 
         using var lifetime = new CancellationTokenSource(RdpFileDropProtocol.TransferLimit);
         var ct = lifetime.Token;
-        bool Authorized() => ReferenceEquals(RelayClient.FindBySession(sessionId), relay) && stillCurrent();
+        bool Authorized() => ReferenceEquals(RelayClient.FindLiveBySession(sessionId), relay) && stillCurrent();
+        bool SamePeer() => BgiQueuePipe.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint peer) && peer == agentPid &&
+            relay.MatchesFileDropPeer(guestSid, out uint currentPeer) && currentPeer == peer &&
+            WtsSessionQuery.AccountForSession(sessionId) == guest;
         var watch = WatchLifetimeAsync(Authorized, lifetime);
         try
         {
             ct.ThrowIfCancellationRequested();
             var started = await relay.BeginFileDropAsync(endpoint, guestSid, x, y, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
-            if (started?.Ok != true) throw new IOException(started?.Message ?? unavailable);
+            if (started == null) throw new IOException(unavailable);
+            if (started.Info != RdpFileDropProtocol.PreviewCommand) throw new IOException(UpdateRequired);
+            if (!started.Ok) throw new IOException(started.Message);
 
+            string destination;
             using (var connect = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
                 connect.CancelAfter(TimeSpan.FromSeconds(15));
-                await pipe.WaitForConnectionAsync(connect.Token).ConfigureAwait(false);
-                if (!BgiQueuePipe.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint peer) || peer != agentPid ||
-                    !relay.MatchesFileDropPeer(guestSid, out uint currentPeer) || currentPeer != peer ||
-                    WtsSessionQuery.AccountForSession(sessionId) != guest)
-                    throw new IOException("拖放文件通道的目标账号或 Windows 会话已变更。");
-                var ready = await BgiQueuePipe.ReadAsync<RdpFileDropProtocol.Frame>(pipe, connect.Token).ConfigureAwait(false);
-                if (ready.Kind != "ready") throw new IOException(ready.Kind == "error" ? ready.Name : unavailable);
+                try
+                {
+                    await pipe.WaitForConnectionAsync(connect.Token).ConfigureAwait(false);
+                    if (!SamePeer() || !Authorized()) throw new OperationCanceledException();
+                    destination = await ReadDestinationAsync(pipe, connect.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (connect.IsCancellationRequested && !ct.IsCancellationRequested)
+                {
+                    throw new IOException("目标会话未能及时准备文件拖放。");
+                }
             }
+            if (!await ApproveDestinationAsync(pipe, destination, confirm, () => Authorized() && SamePeer(), ct)
+                .ConfigureAwait(false)) return null;
 
             using var replyLifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var reply = BgiQueuePipe.ReadAsync<RdpFileDropProtocol.Frame>(pipe, replyLifetime.Token);
@@ -79,11 +93,11 @@ internal static class RdpFileDropTransfer
                 await WindowsIdentity.RunImpersonatedAsync(standardToken, () => SendAsync(pipe, sourcePaths, ct))
                     .ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
-                if (!Authorized()) throw new OperationCanceledException();
+                if (!Authorized() || !SamePeer()) throw new OperationCanceledException();
                 await BgiQueuePipe.WriteAsync(pipe, new RdpFileDropProtocol.Frame("finish"), ct).ConfigureAwait(false);
                 var result = await reply.ConfigureAwait(false);
-                return result.Kind == "done" && !string.IsNullOrEmpty(result.Name)
-                    ? result.Name
+                return result == new RdpFileDropProtocol.Frame("done", destination)
+                    ? destination
                     : throw new IOException(result.Kind == "error" ? result.Name : "代理未确认文件已复制。");
             }
             catch (IOException) when (reply.IsCompletedSuccessfully && reply.Result.Kind == "error")
@@ -97,14 +111,55 @@ internal static class RdpFileDropTransfer
                 catch { }
             }
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            throw new IOException("目标会话未能及时准备文件拖放。");
-        }
         finally
         {
+            // Release the receiving directory even if an authorization check is still on the UI dispatcher.
+            pipe.Dispose();
             await lifetime.CancelAsync().ConfigureAwait(false);
             await watch.ConfigureAwait(false);
+        }
+    }
+
+    internal static async Task<string> ReadDestinationAsync(Stream pipe, CancellationToken ct)
+    {
+        var proposal = await BgiQueuePipe.ReadAsync<RdpFileDropProtocol.Frame>(pipe, ct).ConfigureAwait(false);
+        if (proposal.Kind == "ready") throw new IOException(UpdateRequired);
+        if (proposal.Kind == "error") throw new IOException(proposal.Name);
+        if (proposal.Kind != "destination" || proposal.Length != 0 || proposal.Name is not { Length: <= 32767 } path ||
+            !RdpFileDropProtocol.IsDrivePath(path))
+            throw new IOException("目标代理未能确认文件夹。");
+        foreach (char ch in path)
+            if (char.IsControl(ch) || char.GetUnicodeCategory(ch) == UnicodeCategory.Format)
+                throw new IOException("拖放目标含有无法安全显示的目录字符。");
+        return path;
+    }
+
+    internal static async Task<bool> ApproveDestinationAsync(Stream pipe, string destination,
+        Func<string, CancellationToken, Task<bool>> confirm, Func<bool> authorized, CancellationToken ct)
+    {
+        using var approval = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        approval.CancelAfter(RdpFileDropProtocol.ApprovalLimit);
+        var token = approval.Token;
+        try
+        {
+            if (!authorized()) throw new OperationCanceledException();
+            if (!await confirm(destination, token).WaitAsync(token).ConfigureAwait(false))
+            {
+                await BgiQueuePipe.WriteAsync(pipe, new RdpFileDropProtocol.Frame("cancel"), token).ConfigureAwait(false);
+                return false;
+            }
+            token.ThrowIfCancellationRequested();
+            if (!authorized()) throw new OperationCanceledException();
+            await BgiQueuePipe.WriteAsync(pipe, new RdpFileDropProtocol.Frame("approve", destination), token).ConfigureAwait(false);
+            var ready = await BgiQueuePipe.ReadAsync<RdpFileDropProtocol.Frame>(pipe, token).ConfigureAwait(false);
+            if (ready != new RdpFileDropProtocol.Frame("ready"))
+                throw new IOException(ready.Kind == "error" ? ready.Name : "代理未确认准备好了文件通道。");
+            if (!authorized()) throw new OperationCanceledException();
+            return true;
+        }
+        catch (OperationCanceledException) when (approval.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            throw new IOException("拖放目录的确认已超时，请重新拖放。");
         }
     }
 

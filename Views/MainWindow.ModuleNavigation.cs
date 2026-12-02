@@ -1,51 +1,191 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Media;
+using SoulLink.Controls;
+using SoulLink.ModuleSdk;
 using SoulLink.Services;
 
 namespace SoulLink.Views;
 
 public partial class MainWindow
 {
-    private readonly Dictionary<string, Button> _moduleButtons = new();
+    private sealed record ModuleButton(DesktopModuleEntrance Entry, Panel Panel, Button Button);
+
+    private readonly Dictionary<(string Slot, string Id), ModuleButton> _moduleButtons = new();
+    private readonly Dictionary<string, string[]> _moduleOrders = new(StringComparer.Ordinal);
 
     private void RefreshModuleNavigation()
     {
-        var modules = DesktopPlugins.SidebarModules();
-        foreach (string id in _moduleButtons.Keys.Except(modules.Select(m => m.Id)).ToArray())
+        if (!Dispatcher.CheckAccess())
         {
-            RailIcons.Children.Remove(_moduleButtons[id]);
-            _moduleButtons.Remove(id);
+            if (!Dispatcher.HasShutdownStarted) _ = Dispatcher.InvokeAsync(RefreshModuleNavigation);
+            return;
         }
-        foreach (var module in modules)
+
+        var placed = DesktopPlugins.ModuleEntrances().ToLookup(module => module.Slot, StringComparer.Ordinal);
+        var running = DesktopPlugins.Snapshot().Where(module => module.Running).ToDictionary(module => module.Id, StringComparer.Ordinal);
+        var overview = ModuleLayoutSettings.PinnedIds()
+            .Where(running.ContainsKey)
+            .Select(id => new DesktopModuleEntrance(id, running[id].Name, ModuleUiSlots.OverviewActions, 0))
+            .Concat(placed[ModuleUiSlots.OverviewActions]).DistinctBy(module => module.Id, StringComparer.Ordinal);
+
+        RenderModuleRegion(ModuleUiSlots.SidebarBeforeOverview, RailIcons, NavOverview, placed[ModuleUiSlots.SidebarBeforeOverview]);
+        RenderModuleRegion(ModuleUiSlots.SidebarBeforeRemote, RailIcons, NavConsole, placed[ModuleUiSlots.SidebarBeforeRemote]);
+        RenderModuleRegion(ModuleUiSlots.SidebarBeforeUpdate, RailIcons, NavUpdate, placed[ModuleUiSlots.SidebarBeforeUpdate]);
+        RenderModuleRegion(ModuleUiSlots.SidebarBeforeCommand, RailIcons, NavCli, placed[ModuleUiSlots.SidebarBeforeCommand]);
+        RenderModuleRegion(ModuleUiSlots.OverviewActions, OverviewView.ModuleActionPanel, null, overview);
+        RenderModuleRegion(ModuleUiSlots.BgiUpdateActions, UpdateView.ModuleActionPanel, null, placed[ModuleUiSlots.BgiUpdateActions]);
+        RenderModuleRegion(ModuleUiSlots.SettingsActions, SettingsView.ModuleActionPanel, null, placed[ModuleUiSlots.SettingsActions]);
+        OverviewView.ModuleActionCard.Visibility = OverviewView.ModuleActionPanel.Children.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void RenderModuleRegion(string slot, Panel panel, Button? anchor, IEnumerable<DesktopModuleEntrance> modules)
+    {
+        string region = "module-placement:" + slot;
+        var defaults = modules.ToArray();
+        var entries = defaults.ToDictionary(module => module.Id, StringComparer.Ordinal);
+        var ids = ModuleLayoutSettings.Order(region, defaults.Select(module => module.Id));
+        _moduleOrders[slot] = ids;
+        foreach (var key in _moduleButtons.Keys.Where(key => key.Slot == slot).ToArray())
         {
-            if (_moduleButtons.TryGetValue(module.Id, out var old) && Equals(old.ToolTip, module.Name)) continue;
-            if (old != null) RailIcons.Children.Remove(old);
-            var button = new Button { Tag = "module/" + module.Id, ToolTip = module.Name };
-            button.SetResourceReference(StyleProperty, "DesktopNavButton");
-            var content = new Grid();
-            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
-            content.ColumnDefinitions.Add(new ColumnDefinition());
-            content.Children.Add(new TextBlock { Text = "\uE74C", FontFamily = new FontFamily("Segoe MDL2 Assets"),
-                FontSize = 19, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center });
-            var label = new TextBlock { Text = module.Name, FontSize = 15, VerticalAlignment = VerticalAlignment.Center,
-                TextTrimming = TextTrimming.CharacterEllipsis };
-            label.SetBinding(VisibilityProperty, new Binding("Visibility") { Source = NavTextCli });
-            Grid.SetColumn(label, 1);
-            content.Children.Add(label);
-            button.Content = content;
-            button.Click += (_, _) =>
+            var old = _moduleButtons[key];
+            if (entries.TryGetValue(key.Id, out var entry) && old.Entry.Name == entry.Name) continue;
+            old.Panel.Children.Remove(old.Button);
+            _moduleButtons.Remove(key);
+        }
+
+        Button? next = anchor;
+        for (int i = ids.Length - 1; i >= 0; i--)
+        {
+            var entry = entries[ids[i]];
+            var key = (slot, entry.Id);
+            if (!_moduleButtons.TryGetValue(key, out var item))
             {
-                if (DesktopPlugins.GetActive(module.Id) == null) return;
-                NavigateTo("plugins");
-                PluginRepositoryView.OpenModule(module.Id, module.Name);
-                if (_autoHide) SetNavCollapsed(true, "模块入口");
-            };
-            _moduleButtons[module.Id] = button;
-            RailIcons.Children.Insert(RailIcons.Children.IndexOf(NavCli), button);
+                var control = CreateModuleButton(entry, sidebar: anchor != null);
+                ModuleOrderDrag.Attach(control, region, entry.Id, () => _moduleOrders[slot],
+                    orientation: anchor == null ? Orientation.Horizontal : Orientation.Vertical);
+                var reset = new MenuItem { Header = "恢复此区域默认顺序" };
+                reset.Click += (_, _) => ModuleLayoutSettings.Reset(region);
+                var menu = new ContextMenu();
+                menu.Items.Add(reset);
+                menu.Opened += (_, _) => reset.IsEnabled = ModuleLayoutSettings.HasOrder(region);
+                control.ContextMenu = menu;
+                _moduleButtons.Add(key, item = new(entry, panel, control));
+            }
+            MoveBefore(panel.Children, item.Button, next);
+            next = item.Button;
         }
+
+        if (anchor == null) panel.Visibility = ids.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private static void MoveBefore(UIElementCollection elements, Button button, Button? next)
+    {
+        int oldPosition = elements.IndexOf(button);
+        int nextPosition = next == null ? elements.Count : elements.IndexOf(next);
+        if (oldPosition >= 0 && oldPosition + 1 == nextPosition) return;
+        bool focused = button.IsKeyboardFocusWithin;
+        if (oldPosition >= 0) elements.RemoveAt(oldPosition);
+        elements.Insert(next == null ? elements.Count : elements.IndexOf(next), button);
+        if (focused) button.Focus();
+    }
+
+    private Button CreateModuleButton(DesktopModuleEntrance module, bool sidebar)
+    {
+        var button = new Button { Tag = "module/" + module.Id, ToolTip = module.Name };
+        AutomationProperties.SetName(button, module.Name);
+        button.SetResourceReference(StyleProperty, sidebar ? "DesktopNavButton" : "GhostButton");
+        button.Content = sidebar ? SidebarModuleContent(module.Name) : new TextBlock
+        {
+            Text = module.Name, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 240,
+        };
+        if (!sidebar) button.Margin = new Thickness(0, 2, 7, 2);
+        button.Click += (_, _) =>
+        {
+            NavigateToModule(module.Id, module.Name);
+            if (sidebar && _autoHide) SetNavCollapsed(true, "模块入口");
+        };
+        return button;
+    }
+
+    private Grid SidebarModuleContent(string name)
+    {
+        var content = new Grid();
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
+        content.ColumnDefinitions.Add(new ColumnDefinition());
+        content.Children.Add(new TextBlock
+        {
+            Text = "\uE74C", FontFamily = new FontFamily("Segoe MDL2 Assets"), FontSize = 19,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+        });
+        var label = new TextBlock
+        {
+            Text = name, FontSize = 15, VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        label.SetBinding(VisibilityProperty, new Binding(nameof(Visibility)) { Source = NavTextCli });
+        Grid.SetColumn(label, 1);
+        content.Children.Add(label);
+        return content;
+    }
+
+    internal void NavigateToModule(string id, string name) => TryNavigateToModule(id, name);
+
+    internal bool TryNavigateToModule(string id, string name)
+    {
+        if (!DesktopPlugins.IsModuleRunning(id)) return false;
+        string previous = _activePage;
+        bool opened;
+        try
+        {
+            opened = DesktopModuleEntries.Destination(id) switch
+            {
+                DesktopModuleDestination.BetterGiTrust => NavigateToTrustSettings(),
+                DesktopModuleDestination.Messages => ShowModulePage("messages") && MessageCenterView.Select(id),
+                DesktopModuleDestination.Miyoushe => ShowModulePage("miyoushe") && MiyousheModuleView.SelectRegion("cn"),
+                DesktopModuleDestination.HoYoLab => ShowModulePage("miyoushe") && MiyousheModuleView.SelectRegion("os"),
+                DesktopModuleDestination.Lobby => ShowModulePage("sessions") && LobbyView.OpenMojanModule(),
+                DesktopModuleDestination.RouteUpdate => ShowModulePage("routeupdate"),
+                DesktopModuleDestination.RouteUpload => ShowModulePage("routeupload"),
+                DesktopModuleDestination.RdpFileDrop => NavigateToRdpFileDropSettings(),
+                _ => ShowModulePage("plugins") && PluginRepositoryView.OpenModule(id, name),
+            };
+        }
+        catch (Exception ex)
+        {
+            App.AppendErrorLog("ModuleNavigation.Open", ex);
+            opened = false;
+        }
+        if (!opened && _activePage != previous)
+        {
+            try { NavigateTo(previous); }
+            catch (Exception ex) { App.AppendErrorLog("ModuleNavigation.Restore", ex); }
+        }
+        return opened;
+    }
+
+    private bool ShowModulePage(string page)
+    {
+        if (_activePage != page) NavigateTo(page);
+        return _activePage == page;
+    }
+
+    private bool NavigateToRdpFileDropSettings()
+    {
+        if (!RdpFileDropModule.Current.SettingsAvailable || !ShowModulePage("console")) return false;
+        ConsoleView.ShowGeneralSettings();
+        return ConsoleView.GeneralSettingsPanel.ShowFileDropOption();
+    }
+
+    private bool NavigateToTrustSettings()
+    {
+        if (!BgiTrust.Enabled || !ShowModulePage("update")) return false;
+        UpdateView.ShowTrustSettings();
+        return BgiTrust.Enabled;
     }
 }

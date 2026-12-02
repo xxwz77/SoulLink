@@ -129,6 +129,7 @@ namespace SoulLink.Services
                     try { WriteAtomic(item.Json); }
                     catch (Exception ex)
                     {
+                        item.Done?.TrySetException(ex);
                         // 后台写失败无法抛回调用方（可能已经是几拍前的事了），
                         // 记录到 error.log，保证「不丢保存」的失败是可观测的。
                         try { App.AppendErrorLog("ConfigStore.SaveQueue", ex); } catch { }
@@ -334,6 +335,16 @@ namespace SoulLink.Services
                 : new List<string>();
             settings.RemoteControlEnabled = false;
             return needsSave;
+        }
+
+        // Pairing export/revocation must observe durable success before reporting it.
+        internal static void SaveConfirmed(AppConfig cfg)
+        {
+            var json = Serialize(cfg);
+            if (Volatile.Read(ref _exiting) != 0) { WriteAtomic(json); return; }
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            SaveQueue.Add(new SaveItem(json, done));
+            done.Task.GetAwaiter().GetResult();
         }
 
         public static void Save(AppConfig cfg)

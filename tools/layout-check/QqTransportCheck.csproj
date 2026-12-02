@@ -9,7 +9,11 @@
   <ItemGroup>
     <Compile Include="QqTransportCheck.cs" />
     <Compile Include="QqTransportCheck.Gateway.cs" />
+    <Compile Include="QqTransportCheck.Menu.cs" />
+    <Compile Include="QqTransportCheck.Panel.cs" />
     <Compile Include="..\..\Plugins\QqBot\QqTransport.cs" />
+    <Compile Include="..\..\Plugins\QqBot\QqTransport.Menu.cs" />
+    <Compile Include="..\..\Plugins\QqBot\QqTransport.GroupPanel.cs" />
     <Compile Include="..\..\Plugins\QqBot\QqGateway.cs" />
     <Compile Include="..\..\Plugins\QqBot\QqBotConfig.cs" />
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />

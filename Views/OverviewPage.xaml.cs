@@ -140,6 +140,8 @@ public partial class OverviewPage : UserControl
         RefreshSelectedData(selected);
     }
 
+    internal void RefreshQuickActions() => RefreshQuickActions(App.Config, FindSelectedAccount());
+
     private void RefreshQuickActions(AppConfig config, Account? selected)
     {
         var primary = ActionEditorWindow.PrimaryAccount;
@@ -166,7 +168,7 @@ public partial class OverviewPage : UserControl
 
     private static Account[] GetActionOwners(AppConfig config)
         => new[] { ActionEditorWindow.PrimaryAccount }.Concat(GetFlowOwners(config)
-            .Where(account => AccountScope.IsAllowed(account, config) && !AccountScope.IsPrimaryUser(account.UserName, config)))
+            .Where(account => AccountScope.IsAllowed(account, config) && !AccountScope.IsPrimaryUser(account, config)))
             .DistinctBy(account => account.Id).ToArray();
 
     private void UpdateAccountRows(Account[] accounts, DateTime gameDay)
@@ -321,6 +323,26 @@ public partial class OverviewPage : UserControl
     {
         if (sender is Button button)
             ShowOwnerMenu(button, GetActionOwners(App.Config), App.Config, owner => Host?.NavigateToAccountActions(owner.Id));
+    }
+
+    private void QuickActionMenu_Opened(object sender, RoutedEventArgs e)
+    {
+        if (sender is not ContextMenu { PlacementTarget: Button { Tag: ActionItem action } placement } menu) return;
+        var config = App.Config;
+        string? id = (LaunchPage.ResolveQuickActionOwner(action, _selectedAccountId, config) ??
+            LaunchPage.ResolveQuickActionOwner(action, QuickActionPlan.PrimaryId, config))?.Id;
+
+        Account? ResolveOwner(AppConfig current) => id == QuickActionPlan.PrimaryId || id == _selectedAccountId
+            ? LaunchPage.ResolveQuickActionOwner(action, id, current) : null;
+        void RefreshLists()
+        {
+            RefreshQuickActions();
+            Host?.ReloadManagedQuickActions();
+        }
+
+        WorkbenchCopyMenu.PopulateAction(menu, placement, action, RefreshLists, () => ResolveOwner(App.Config) != null,
+            () => LaunchPage.EditQuickAction(Window.GetWindow(this), action, ResolveOwner, _ => RefreshLists()),
+            () => LaunchPage.DeleteQuickAction(Window.GetWindow(this), action, ResolveOwner, RefreshLists));
     }
 
     private void NewAction_Click(object sender, RoutedEventArgs e)

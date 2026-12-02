@@ -34,6 +34,7 @@ namespace SoulLink.Views
         }
 
         private readonly List<UserRow> _rows = new List<UserRow>();
+        private readonly HashSet<string> _sessionOperations = new(StringComparer.Ordinal);
         private UserRow? _editing;    // 配置页正在编辑的用户
         private UserRow? _viewing;    // 画面页正在显示的用户
         private bool _initialized;
@@ -385,7 +386,7 @@ namespace SoulLink.Views
         {
             try
             {
-                if (account == null) return;
+                if (account == null || !RdpConsole.UsesLocalSession(account)) return;
                 var s = App.Config.Settings;
                 // ★ 临时诊断：把判定过程写进日志，确认到底卡在哪一步
                 LogBus.Info("录屏判定", account.Caption + " id=" + account.Id
@@ -456,6 +457,7 @@ namespace SoulLink.Views
         {
             try
             {
+                if (!RdpConsole.UsesLocalSession(account)) return;
                 int sid = AccountStateCenter.Get(account.Id)?.SessionId ?? 0;
                 if (sid <= 0) return;
                 var relay = SoulLink.Services.RelayClient.FindBySession(sid);
@@ -507,6 +509,7 @@ namespace SoulLink.Views
         {
             try
             {
+                if (!RdpConsole.UsesLocalSession(account)) return;
                 int sid = AccountStateCenter.Get(account.Id)?.SessionId ?? 0;
                 if (sid <= 0) { LogBus.Warn("保存失败", account.Caption + " 无会话"); return; }
                 var relay = SoulLink.Services.RelayClient.FindBySession(sid);
@@ -1051,6 +1054,7 @@ namespace SoulLink.Views
                         //   完全不碰 _activeState / HotkeyArmed / 捕获状态。
                         foreach (var t in _tiles)
                         {
+                            if (!RdpConsole.UsesLocalSession(t.Row.Account)) continue;
                             try { t.Console?.InvalidateAgentConnection(); } catch { }
                         }
 
@@ -1164,7 +1168,7 @@ namespace SoulLink.Views
                     UserRow? hit = null;
                     foreach (var r0 in _rows)
                         if (string.Equals(r0.Account.Id, handledId, StringComparison.Ordinal)) { hit = r0; break; }
-                    if (hit == null) continue;
+                    if (hit == null || !RdpConsole.UsesLocalSession(hit.Account)) continue;
 
                     int sid = hit.Console?.CurrentSessionId ?? 0;
                     if (sid <= 0) continue;   // 还没建立会话，交给 ScanAndDeployAsync 处理
@@ -1265,6 +1269,9 @@ namespace SoulLink.Views
 
                 var ids = App.Config.Settings.AutoConnectAccountIds;
                 if (ids == null || ids.Count == 0) return;
+                var localRows = ids.Select(id => _rows.Find(row => string.Equals(row.Account.Id, id, StringComparison.Ordinal)
+                    && RdpConsole.UsesLocalSession(row.Account))).OfType<UserRow>().ToList();
+                if (localRows.Count == 0) return;
 
                 // ★ 先查会话，用最新状态决定"要不要继续盯着"。
                 //   原来在查会话之前就用 _deployHandled 过滤掉了已投送的账号，
@@ -1284,15 +1291,11 @@ namespace SoulLink.Views
                 var existingChannels = BgiLogWatcher.DiscoverLiveAgentSessions();
 
                 var watching = new List<(UserRow row, string caption)>();
-                foreach (var id in ids)
+                foreach (var hit in localRows)
                 {
-                    // 取出该账号当前会话
-                    SessionInfo? cur = null;
-                    UserRow? hit = null;
-                    foreach (var r in _rows)
-                        if (string.Equals(r.Account.Id, id, StringComparison.Ordinal))
-                        { hit = r; cur = SessionService.Find(sessionsNow, r.Account.UserName); break; }
-                    if (hit == null) continue;
+                    if (!RdpConsole.UsesLocalSession(hit.Account)) continue;
+                    string id = hit.Account.Id;
+                    var cur = SessionService.Find(sessionsNow, hit.Account.UserName);
 
                     // 会话掉了（无会话 / Disc）→ 无论是否投送过，都要重新盯着
                     bool alive = cur != null && cur.Id > 0
@@ -1324,6 +1327,7 @@ namespace SoulLink.Views
 
                 foreach (var (row, caption) in watching)
                 {
+                    if (!RdpConsole.UsesLocalSession(row.Account)) continue;
                     var s = SessionService.Find(sessions, row.Account.UserName);
                     // ★ 没有会话 **或** 会话是断开（Disc）状态 → 都要主动连接。
                     //   Disc 只是"用户还登录着但没连"，RDP 连上即可恢复桌面；
@@ -1452,23 +1456,13 @@ namespace SoulLink.Views
         /// 在 UI 线程上完成"切画面 → 连接"，返回 (是否连上, 失败原因)。
         /// ★ 切画面与创建 RDP 控件都必须在 UI 线程执行。
         /// </summary>
-        private async Task<(bool ok, string reason)> ConnectOnUiAsync(UserRow row)
+        private async Task<(bool ok, string reason)> ConnectOnUiAsync(UserRow row, Func<bool>? authorize = null,
+            RdpSessionOperation.Session? expectedSession = null)
         {
             try
             {
-                if (row.Console == null) InitializeConsole(row);
-                await ShowViewPageAsync(row);
-
-                var console = row.Console;
-                if (console == null) return (false, "Console 为空");
-                console.BindAccount(row.Account);
-
-                // ShowViewPageAsync 内部可能已经连上
-                if (console.IsConnected) return (true, "");
-
-                var cr = await ConnectAsync(row);
-                if (cr.ok && console.IsConnected) return (true, "");
-                return (false, string.IsNullOrWhiteSpace(cr.reason) ? "连接未建立" : cr.reason);
+                if (!QuickActionPlan.IsAuthorized(authorize)) return (false, "会话授权已变更。");
+                return await ShowViewPageAsync(row, authorize, expectedSession);
             }
             catch (Exception ex) { return (false, "异常：" + ex.Message); }
         }
@@ -1571,6 +1565,7 @@ namespace SoulLink.Views
         private void RenderTabs()
         {
             TabBar.Children.Clear();
+            BtnLogoff.Visibility = RdpConsole.UsesLocalSession(_viewing?.Account) ? Visibility.Visible : Visibility.Collapsed;
 
             // 「配置」页签始终在第一位
             TabBar.Children.Add(MakeChip("配置", null));
@@ -1687,7 +1682,8 @@ namespace SoulLink.Views
             ShieldTrace("new-tab", row);
         }
 
-        private async Task ShowViewPageAsync(UserRow row)
+        private async Task<(bool ok, string reason)> ShowViewPageAsync(UserRow row, Func<bool>? authorize = null,
+            RdpSessionOperation.Session? expectedSession = null)
         {
             InputTrace.Write("SHOW_VIEW", "打开画面：" + row.Account.Caption + " 会话=" + row.Console?.CurrentSessionId
                 + " 已有Console=" + (row.Console != null));
@@ -1704,6 +1700,7 @@ namespace SoulLink.Views
             if (newTab) ArmShieldForNewTab(row);
 
             if (row.Console == null) InitializeConsole(row);
+            row.Console.BindAccount(row.Account);
 
             // 焦点格子立刻固定下来：即使还没连上，布局也知道该把谁放第一位。
             _focusTile = EnsureTile(row);
@@ -1743,10 +1740,10 @@ namespace SoulLink.Views
 
             if (!alreadyConnected)
             {
-                var (ok, _) = await ConnectAsync(row);
+                var result = await ConnectAsync(row, authorize, expectedSession);
                 // 连接完成（无论成功失败）才挂上控件；
                 // 失败时控件保持不显示，用户能看到我们的错误提示而不是黑屏。
-                if (ok && ReferenceEquals(row, _viewing))
+                if (result.ok && ReferenceEquals(row, _viewing))
                 {
                     EnsureTile(row);
                     ApplyLayout();
@@ -1762,7 +1759,9 @@ namespace SoulLink.Views
                     SetBusyVisible(false);
                     RefreshShieldAfterLayout(row);
                 }
+                return result;
             }
+            return (true, "画面已连接。");
         }
 
         /// <summary>
@@ -1770,7 +1769,8 @@ namespace SoulLink.Views
         /// ★ 返回原因是为了让自动连接能记录"为什么失败"，
         ///   否则日志只剩一个空的 "自动连接失败：A2 → "（用户反馈看不出原因）。
         /// </summary>
-        private async Task<(bool ok, string reason)> ConnectAsync(UserRow row)
+        private async Task<(bool ok, string reason)> ConnectAsync(UserRow row, Func<bool>? authorize = null,
+            RdpSessionOperation.Session? expectedSession = null)
         {
             if (row.Console == null) return (false, "Console 未初始化");
             SetBusyVisible(true);
@@ -1778,52 +1778,13 @@ namespace SoulLink.Views
 
             try
             {
-                var sessions = await SessionService.QueryAsync();
-                // 诊断：把查询到的会话列表打出来，便于定位"会话查不到"的根因
-                Debug("查询会话：共 " + sessions.Count + " 条 · "
-                      + string.Join(" | ", System.Linq.Enumerable.Select(sessions,
-                          x => x.UserName + "#" + x.Id + "=" + x.State)));
-                var s = SessionService.Find(sessions, row.Account.UserName);
-                Debug("匹配账号「" + row.Account.UserName + "」→ "
-                      + (s != null ? ("ID=" + s.Id + " 状态=" + s.State) : "未找到"));
-
-                // ★ 会话暂未出现时**要等一会儿**，不要立刻当成"未登录"。
-                //   实测：用户刚点登录，会话还没建立完（query user 里登录时间比
-                //   我们查询晚 1 秒），此时拿到 sessionId=0，
-                //   后续投送注入代理就会失败：无效的会话 ID：0（用户实测）。
-                //   这里轮询最多 15 秒，等会话真正出现。
-                if (s == null)
-                {
-                    _busyText!.Text = "等待用户「" + row.Account.Caption + "」的会话就绪…";
-                    Debug("会话暂未出现，开始轮询等待（最多 15 秒）");
-                    for (int i = 0; i < 15 && s == null; i++)
-                    {
-                        await Task.Delay(1000);
-                        try
-                        {
-                            var again = await SessionService.QueryAsync();
-                            s = SessionService.Find(again, row.Account.UserName);
-                            if (s != null)
-                                Debug("会话已出现：ID=" + s.Id + "（等待 " + (i + 1) + " 秒）");
-                        }
-                        catch { }
-                    }
-                }
-
-                // ★ 会话不存在**不是错误**——RDP 会用它自己的登录流程新建一个会话。
-                //   （HANDOFF 10.2 实测：用户注销时 Connect() 会自动登录并建出新会话）
-                int sessionId = s?.Id ?? 0;
-
-                if (s == null)
-                {
-                    _busyText!.Text = "用户「" + row.Account.Caption + "」当前未登录，正在尝试用保存的凭据登录…";
-                    Debug("等待 15 秒后仍无会话，走 RDP 自动登录流程");
-                }
-
-                var (ok, msg) = await row.Console.ConnectAsync(row.Account, App.Config.Settings, sessionId);
+                int sessionId = 0;
+                if (RdpConsole.UsesLocalSession(row.Account))
+                    sessionId = authorize != null ? expectedSession?.Id ?? 0 : await WaitForLocalRdpSessionAsync(row);
+                var (ok, msg) = await row.Console.ConnectAsync(row.Account, App.Config.Settings, sessionId, authorize, expectedSession);
                 // ★ T12：连接成功后请求一次延迟工作集回收（10s 静置后由 TickHub 执行，
-                //   只回收本进程 + Broker/agent 白名单；重复调用幂等，只前移计时）。
-                if (ok) Services.WorkingSetTrim.RequestTrim("会话连接成功");
+                //   仅整理本机宿主，重复调用只前移计时）。
+                if (ok && RdpConsole.UsesLocalSession(row.Account)) Services.WorkingSetTrim.RequestTrim("会话连接成功");
                 // 先在动画仍关闭不了 RDP 输入时锁定，再由 SetBusyVisible(false)
                 // 在动画结束边界立即把保护层交接到真实视口。
                 if (ok && ReferenceEquals(row, _viewing))
@@ -1835,7 +1796,7 @@ namespace SoulLink.Views
                 if (!ok) _busyText!.Text = msg;
                 if (ReferenceEquals(row, _viewing)) UpdateShield();
                 RenderTabs();
-                return (ok, ok ? "" : (string.IsNullOrWhiteSpace(msg) ? "未知原因（ConnectAsync 未返回消息）" : msg));
+                return (ok, string.IsNullOrWhiteSpace(msg) ? (ok ? "画面已连接。" : "连接未建立。") : msg);
             }
             catch (Exception ex)
             {
@@ -1844,6 +1805,39 @@ namespace SoulLink.Views
                 App.AppendErrorLog("ConsolePage.Connect", ex);
                 return (false, "异常：" + ex.Message);
             }
+        }
+
+        private async Task<int> WaitForLocalRdpSessionAsync(UserRow row)
+        {
+            if (!RdpConsole.UsesLocalSession(row.Account)) return 0;
+            var sessions = await SessionService.QueryAsync();
+            if (!RdpConsole.UsesLocalSession(row.Account)) return 0;
+            Debug("查询会话：共 " + sessions.Count + " 条 · "
+                  + string.Join(" | ", sessions.Select(x => x.UserName + "#" + x.Id + "=" + x.State)));
+            var session = SessionService.Find(sessions, row.Account.UserName);
+            if (session != null) return session.Id;
+
+            // 本地登录后会话可能尚未登记。等候一小段时间，再让 RDP 使用保存的凭据登录。
+            _busyText!.Text = "等待用户「" + row.Account.Caption + "」的会话就绪…";
+            Debug("会话暂未出现，开始轮询等待（最多 15 秒）");
+            for (int i = 0; i < 15; i++)
+            {
+                await Task.Delay(1000);
+                if (!RdpConsole.UsesLocalSession(row.Account)) return 0;
+                try
+                {
+                    var again = await SessionService.QueryAsync();
+                    if (!RdpConsole.UsesLocalSession(row.Account)) return 0;
+                    session = SessionService.Find(again, row.Account.UserName);
+                    if (session == null) continue;
+                    Debug("会话已出现：ID=" + session.Id + "（等待 " + (i + 1) + " 秒）");
+                    return session.Id;
+                }
+                catch { }
+            }
+            _busyText!.Text = "用户「" + row.Account.Caption + "」当前未登录，正在尝试用保存的凭据登录…";
+            Debug("等待 15 秒后仍无会话，走 RDP 自动登录流程");
+            return 0;
         }
 
         private void SetBusyVisible(bool visible)
@@ -2279,9 +2273,12 @@ namespace SoulLink.Views
 
             menu.Items.Add(new Separator());
 
-            var miCopy = new MenuItem { Header = "复制一份" };
-            miCopy.Click += (_, __) => DuplicateUser(row);
-            menu.Items.Add(miCopy);
+            if (!AccountScope.IsLanAgentPaired(row.Account))
+            {
+                var miCopy = new MenuItem { Header = "复制一份" };
+                miCopy.Click += (_, __) => DuplicateUser(row);
+                menu.Items.Add(miCopy);
+            }
 
             var miCheck = new MenuItem
             {
@@ -2305,6 +2302,7 @@ namespace SoulLink.Views
         private void DuplicateUser(UserRow row)
         {
             var src = row.Account;
+            if (AccountScope.IsLanAgentPaired(src)) return;
             var copy = new Account
             {
                 UserName = src.UserName,
@@ -2396,7 +2394,7 @@ namespace SoulLink.Views
             a.RdpAudioMode = TagOf(AudioCombo, a.RdpAudioMode);
             a.RdpKeyboardHookMode = TagOf(KeyboardCombo, a.RdpKeyboardHookMode);
 
-            a.RdpAutoDisconnect = AutoDiscCheck.IsChecked == true;
+            if (AutoDiscCheck.IsEnabled && RdpConsole.UsesLocalSession(a)) a.RdpAutoDisconnect = AutoDiscCheck.IsChecked == true;
             a.RdpAudioCapture = AudioCaptureCheck.IsChecked == true;
             a.RdpRedirectClipboard = ClipboardCheck.IsChecked == true;
             a.RdpRedirectPrinters = PrintersCheck.IsChecked == true;
@@ -2468,7 +2466,8 @@ namespace SoulLink.Views
             PortsCheck.IsChecked = a.RdpRedirectPorts;
             DrivesCheck.IsChecked = a.RdpRedirectDrives;
 
-            AutoDiscCheck.IsChecked = a.RdpAutoDisconnect;
+            AutoDiscCheck.IsEnabled = RdpConsole.UsesLocalSession(a);
+            AutoDiscCheck.IsChecked = AutoDiscCheck.IsEnabled && a.RdpAutoDisconnect;
             PasswordBox.Password = "";
 
             _loadingConfig = false;
@@ -2520,7 +2519,7 @@ namespace SoulLink.Views
             a.RdpHeight = int.TryParse((HeightBox.Text ?? "").Trim(), out int h) && h >= 200 && h <= 8192 ? h : 720;
             a.RdpColorDepth = TagOf(DepthCombo, 32);
             a.RdpScaleMode = TagOf(ScaleCombo, 0);
-            a.RdpAutoDisconnect = AutoDiscCheck.IsChecked == true;
+            if (AutoDiscCheck.IsEnabled && RdpConsole.UsesLocalSession(a)) a.RdpAutoDisconnect = AutoDiscCheck.IsChecked == true;
             a.RdpPerformanceMode = TagOf(PerformanceCombo, 3);
             a.RdpNetworkConnectionType = TagOf(NetworkCombo, 6);
             a.RdpAudioMode = TagOf(AudioCombo, 0);
@@ -2912,15 +2911,22 @@ namespace SoulLink.Views
         private async void BtnLogoff_Click(object sender, RoutedEventArgs e)
         {
             var row = _viewing;
-            if (row == null || _logoffInProgress) return;
+            if (row == null || _logoffInProgress || !RdpConsole.UsesLocalSession(row.Account)) return;
+            var target = ModuleMessaging.RdpTarget.From(row.Account);
+            if (!RdpSessionOperation.IsLocalHost(target.Host) || AccountScope.IsPrimaryUser(row.Account))
+            {
+                LogBus.Error("注销失败", "无法核实本机非控制台 RDP 会话。");
+                return;
+            }
             _logoffInProgress = true;
             BtnLogoff.IsEnabled = false;
 
-            SessionInfo? s = null;
+            RdpSessionOperation.Session? s = null;
             try
             {
-                var sessions = await SessionService.QueryAsync();
-                s = SessionService.Find(sessions, row.Account.UserName);
+                var result = RdpSessionOperation.FindLocal(target.User, target.Login, target.SessionId);
+                s = result.session;
+                if (result.error != null) LogBus.Error("注销前读取会话失败", result.error);
             }
             catch (Exception ex)
             {
@@ -2953,14 +2959,13 @@ namespace SoulLink.Views
                 // 独立 HWND 才能盖住 RDP 空域；先淡入，再断开和销毁控件，遮住默认白底。
                 transition = new LogoffTransitionWindow(ViewportHost, row.Account.Caption, () => ReferenceEquals(_viewing, row));
                 await transition.FadeInAsync();
+                bool Allowed() => _rows.Contains(row) && ReferenceEquals(_viewing, row) &&
+                    App.Config.Accounts.Any(account => ReferenceEquals(account, row.Account)) && ModuleMessaging.RdpTarget.From(row.Account) == target;
+                var (ok, msg) = await RdpSessionOperation.LogoffLocalAsync(s, Allowed);
+                if (!ok) throw new InvalidOperationException(msg);
 
-                // SetInputMode 现在是同步直达的"退出"分支（不再等管道），
-                // 退出路径永远当场完成，不会让注销流程卡在这里。
                 try { row.Console?.SetInputMode(ConsoleInputMode.Pointer); } catch { }
                 try { row.Console?.Disconnect(); } catch { }
-
-                var (ok, msg) = await SessionPrepare.LogoffAsync(s.Id);
-                if (!ok) throw new InvalidOperationException(msg);
                 LogBus.Ok("已注销 " + row.Account.Caption, msg);
 
                 // 过场仍盖住画面时销毁 RDP，避免露出 WindowsFormsHost 白底。
@@ -3024,7 +3029,7 @@ namespace SoulLink.Views
         public async Task AddSessionAsync(SessionInfo session)
         {
             var account = App.Config.Accounts.FirstOrDefault(x =>
-                string.Equals(x.UserName, session.UserName, StringComparison.OrdinalIgnoreCase));
+                RdpConsole.UsesLocalSession(x) && string.Equals(x.UserName, session.UserName, StringComparison.OrdinalIgnoreCase));
             if (account == null)
             {
                 account = new Account
@@ -3049,14 +3054,6 @@ namespace SoulLink.Views
         /// 由 FlowRunner.SessionOpBridge 调用；目标账号按用户名匹配行。
         /// ★ 必须在 UI 线程上执行（RDP 控件/切画面都要求 UI 线程）。
         /// </summary>
-        private static bool MayManageMessagingSession(int sessionId, string userName)
-        {
-            if (QuickActionPlan.IsPhysicalConsoleSession(sessionId)) return false;
-            var principal = userName.Contains('\\') || userName.Contains('@') ? userName : Environment.MachineName + "\\" + userName;
-            var sid = new System.Security.Principal.NTAccount(principal).Translate(typeof(System.Security.Principal.SecurityIdentifier));
-            return QuickActionPlan.MatchesSessionOwner(sessionId,sid.Value);
-        }
-
         public Task<(bool ok, string msg)> RunSessionOpAsync(string userName, SoulLink.Services.FlowRunner.SessionOpKind kind, int waitSeconds,
             string? targetId = null, Func<bool>? authorize = null)
         {
@@ -3075,79 +3072,75 @@ namespace SoulLink.Views
             string? targetId, Func<bool>? authorize)
         {
             if (string.IsNullOrWhiteSpace(userName)) return (false, "会话操作缺少目标账号");
-            if (authorize?.Invoke() == false) return (false, "会话授权已变更。");
-            var row = targetId != null ? _rows.FirstOrDefault(r => r.Account.Id == targetId && r.Account.UserName == userName) : _rows.FirstOrDefault(r =>
-                string.Equals(r.Account.UserName, userName, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(SessionService.BareName(r.Account.UserName), SessionService.BareName(userName), StringComparison.OrdinalIgnoreCase));
+            if (!QuickActionPlan.IsAuthorized(authorize)) return (false, "会话授权已变更。");
+            if (_rows.Count == 0) RebuildUserList();
+            var matchingRows = _rows.Where(r => targetId != null
+                ? r.Account.Id == targetId && r.Account.UserName == userName
+                : string.Equals(SessionService.BareName(r.Account.UserName), SessionService.BareName(userName), StringComparison.OrdinalIgnoreCase)).ToList();
+            if (matchingRows.Count > 1) return (false, "有同名账号，请指定目标账号配置。");
+            var row = matchingRows.FirstOrDefault();
             if (row == null) return (false, "找不到账号「" + userName + "」的画面行");
+            var target = ModuleMessaging.RdpTarget.From(row.Account);
+            bool Allowed() => QuickActionPlan.IsAuthorized(authorize) && _rows.Contains(row) &&
+                App.Config.Accounts.Any(account => ReferenceEquals(account, row.Account)) &&
+                ModuleMessaging.RdpTarget.From(row.Account) == target && AccountScope.IsAllowed(row.Account);
 
-            switch (kind)
+            if (!_sessionOperations.Add(target.Id)) return (false, "此 RDP 会话已有操作正在处理。");
+            try
             {
-                case SoulLink.Services.FlowRunner.SessionOpKind.Logoff:
-                {
-                    var s = (await SessionService.QueryAsync()).Find(si => si.Id > 0
-                        && string.Equals(SessionService.BareName(si.UserName), SessionService.BareName(userName), StringComparison.OrdinalIgnoreCase));
-                    if (s == null) return (true, "会话「" + userName + "」已不存在，无需注销");
-                    if (targetId != null && (!MayManageMessagingSession(s.Id, userName) || authorize?.Invoke() != true))
-                        return (false, "会话所有者或授权已变更。");
+                if (!Allowed()) return (false, "会话授权或目标配置已变更。");
+                bool paired = AccountScope.IsLanAgentPaired(row.Account);
+                if (!paired && (AccountScope.IsPrimaryUser(row.Account) || target.Id == PrimarySessionRemote.AccountId))
+                    return (false, "不能对物理主会话执行此操作。");
+                if (kind == FlowRunner.SessionOpKind.Login && row.Console?.IsConnected == true)
+                    return row.Console.MatchesConnectedTarget(row.Account)
+                        ? (true, "会话「" + row.Account.Caption + "」的 RDP 画面已连接。")
+                        : (false, "当前画面仍使用旧的连接配置，请先手动重新连接。");
+                if (!paired && !RdpSessionOperation.IsLocalHost(target.Host))
+                    return (false, "无法核实该远端主机。请先为此账号配对目标电脑的手动代理。");
 
-                    try { row.Console?.SetInputMode(ConsoleInputMode.Pointer); } catch { }
-                    try { row.Console?.Disconnect(); } catch { }
-                    var (ok, msg) = await SessionPrepare.LogoffAsync(s.Id);
-                    if (!ok) return (false, msg);
-                    _openedIds.Remove(row.Account.Id);
-                    RemoveTile(row);
-                    try { row.Console?.Dispose(); } catch { }
-                    row.Console = null;
-                    RecreateShieldAfterConsoleDisposal();
-                    if (ReferenceEquals(_viewing, row))
-                    {
-                        _viewing = null;
-                        SetBusyVisible(false);
-                        ShowConfigPage();
-                    }
-                    RebuildUserList();
-                    RenderTabs();
-                    return (true, msg);
-                }
-                case SoulLink.Services.FlowRunner.SessionOpKind.Reconnect:
+                RdpSessionOperation.Session? session = null;
+                if (!paired)
                 {
-                    try { row.Console?.Disconnect(); } catch { }
-                    var (ok, reason) = await ConnectOnUiAsync(row);
-                    return (ok, "会话「" + userName + "」已重连");
+                    var local = RdpSessionOperation.FindLocal(target.User, target.Login, target.SessionId);
+                    if (local.error != null) return (false, local.error);
+                    session = local.session;
                 }
-                case SoulLink.Services.FlowRunner.SessionOpKind.Login:
-                default:
-                {
-                    // 登录 = 确保会话存在；断开(无会话)时用 RDP 凭据拉起。
-                    var s = (await SessionService.QueryAsync()).Find(si => si.Id > 0
-                        && string.Equals(SessionService.BareName(si.UserName), SessionService.BareName(userName), StringComparison.OrdinalIgnoreCase));
-                    if (s == null)
-                    {
-                        if (authorize?.Invoke() == false) return (false, "会话授权已变更。");
-                        // 无会话：走 ConnectOnUiAsync（内部会按保存凭据自动登录建会话）
-                        var (ok, reason) = await ConnectOnUiAsync(row);
-                        if (!ok) return (false, reason);
-                    }
 
-                    // 可选等待：确认会话上线
-                    int waitMs = Math.Clamp(waitSeconds, 0, 60) * 1000;
-                    if (waitMs > 0)
+                if (targetId == null && kind == FlowRunner.SessionOpKind.Login && session is { State: "Active" })
+                    return (true, "会话「" + userName + "」已上线（会话 " + session.Id + "）。");
+
+                if (kind == FlowRunner.SessionOpKind.Logoff)
+                {
+                    if (paired)
                     {
-                        var deadline = DateTime.UtcNow.AddMilliseconds(waitMs);
-                        while (DateTime.UtcNow < deadline)
-                        {
-                            var again = await SessionService.QueryAsync();
-                            var cur = SessionService.Find(again, userName);
-                            if (cur != null && cur.Id > 0 && !string.Equals(cur.State, "Disc", StringComparison.OrdinalIgnoreCase))
-                                return (true, "会话「" + userName + "」已上线（会话 " + cur.Id + "）");
-                            await Task.Delay(500);
-                        }
-                        return (false, "等待 " + waitSeconds + " 秒后会话仍未上线");
+                        var result = await LanAgentHost.LogoffRdpAsync(row.Account, target, () => Dispatcher.Invoke(Allowed));
+                        if (!result.Ok) return (false, result.Message);
+                        if (Allowed()) CloseViewPage(row);
+                        return (true, result.Message);
                     }
-                    return (true, "会话「" + userName + "」登录请求已提交");
+                    if (session == null) return (true, "会话「" + userName + "」已不存在，无需注销。");
+                    var resultLocal = await RdpSessionOperation.LogoffLocalAsync(session, Allowed);
+                    if (resultLocal.ok && Allowed()) CloseViewPage(row);
+                    return resultLocal;
                 }
+
+                if (kind == FlowRunner.SessionOpKind.Reconnect)
+                {
+                    if (!Allowed()) return (false, "会话授权已变更。");
+                    row.Console?.Disconnect();
+                }
+                var connected = await ConnectOnUiAsync(row, Allowed, session);
+                if (!connected.ok) return connected;
+                if (targetId == null && waitSeconds > 0 && !paired && kind == FlowRunner.SessionOpKind.Login)
+                {
+                    var confirmed = RdpSessionOperation.FindLocal(target.User, target.Login, target.SessionId);
+                    if (confirmed.session is { State: "Active" } online)
+                        return (true, "会话「" + userName + "」已上线（会话 " + online.Id + "）。");
+                }
+                return (true, "会话「" + row.Account.Caption + "」的 RDP 画面已连接。");
             }
+            finally { _sessionOperations.Remove(target.Id); }
         }
 
         public void DisposeConsoles()

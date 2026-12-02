@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="RdpFileDropCheck.cs" />
+    <Compile Include="RdpFileDropNativeCheck.cs" />
+    <Compile Include="SessionExplorerCheck.cs" />
+    <Compile Include="..\..\Relay\SessionExplorer.cs" />
+    <Compile Include="..\..\Relay\RdpFileDropReceiver.cs" />
+    <Compile Include="..\..\Relay\RdpDropDestination.cs" />
+    <Compile Include="..\..\Services\BgiQueuePipe.cs" />
+    <Compile Include="..\..\Services\RdpFileDropTransfer.cs" />
+    <Compile Include="..\..\Services\RdpFileDropViewport.cs" />
+    <Compile Include="..\..\Services\RdpFileDropPortalWire.cs" />
+  </ItemGroup>
+</Project>

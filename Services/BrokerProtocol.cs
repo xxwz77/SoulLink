@@ -49,6 +49,7 @@ namespace SoulLink.Services
             public int Pid { get; set; }
             public int SessionId { get; set; }
             public int Version { get; set; } = BrokerProtocol.Version;
+            public bool ProgramLaunch { get; set; }
 
             /// <summary>
             /// 服务端**程序**版本（如 "2.11.0.0"）。

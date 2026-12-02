@@ -7,6 +7,7 @@ namespace SoulLink.Plugins.Notifications;
 
 internal static class ChannelProvider
 {
+    internal const int MaxFlowScreenshotBytes = 10 * 1024 * 1024;
     public static string Id => "notify-feishu";
     public static string Name => "飞书";
     public static ChannelField[] Fields =>
@@ -24,13 +25,15 @@ internal static class ChannelProvider
             throw new InvalidOperationException("飞书 Webhook 地址无效。");
         }
 
-        var text = string.IsNullOrWhiteSpace(body) ? title : body;
+        var text = c.HasBody(body) ? body : title;
         var timestamp = c.Timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss",
             System.Globalization.CultureInfo.InvariantCulture);
         var elements = new List<object> { new { tag = "markdown", content = EscapeMarkup(text) } };
         var appId = c.Get("appId").Trim();
         var appSecret = c.Get("appSecret").Trim();
-        if (c.Image is { Length: > 0 and <= 10 * 1024 * 1024 } image && appId.Length != 0 && appSecret.Length != 0)
+        if (c.IsFlowNotification && c.Image != null && (appId.Length == 0 || appSecret.Length == 0))
+            throw new InvalidOperationException("请先配置飞书截图上传的 App ID 和 App Secret。");
+        if (c.Image is { Length: > 0 and <= MaxFlowScreenshotBytes } image && appId.Length != 0 && appSecret.Length != 0)
         {
             var imageKey = await UploadImageAsync(c, appId, appSecret, image, ct).ConfigureAwait(false);
             elements.Add(new
@@ -77,12 +80,12 @@ internal static class ChannelProvider
             throw new InvalidOperationException("飞书响应缺少应用令牌。");
 
         var bytes = new ByteArrayContent(image);
-        bytes.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+        bytes.Headers.ContentType = new MediaTypeHeaderValue(ChannelContext.ScreenshotMediaType(image));
         using var request = new HttpRequestMessage(HttpMethod.Post, "https://open.feishu.cn/open-apis/im/v1/images")
         {
             Content = new MultipartFormDataContent
             {
-                { bytes, "image", "screenshot.png" },
+                { bytes, "image", ChannelContext.ScreenshotFileName(image) },
                 { new StringContent("message"), "image_type" },
             },
         };

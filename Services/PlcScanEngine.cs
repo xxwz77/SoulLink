@@ -10,20 +10,59 @@ namespace SoulLink.Services
     /// 每轮读取实时输入；已导通的触点在所在流程路径收尾前保持。
     /// 到达 END 只锁存与它相连的流程。普通结尾释放本轮状态，可再次触发。
     /// </summary>
+    internal sealed class PlcExecutionGraph
+    {
+        private readonly Dictionary<string, FlowNode> _nodes = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, IReadOnlyList<string>> _sources = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, IReadOnlyList<string>> _targets = new(StringComparer.Ordinal);
+
+        public PlcExecutionGraph(AutomationFlow flow)
+        {
+            Ordered = PlcLogic.Topological(flow);
+            Paths = PlcLogic.ConnectedPaths(flow);
+            Contacts = Ordered.Where(node => node.IsContact).ToArray();
+            Ends = flow.Nodes.Where(node => node.Kind == FlowNodeKind.Terminate).ToArray();
+            foreach (var node in flow.Nodes)
+            {
+                _nodes.Add(node.Id, node);
+                _sources.Add(node.Id, flow.SourcesOf(node.Id));
+                _targets.Add(node.Id, flow.TargetsOf(node.Id));
+            }
+        }
+
+        public IReadOnlyList<FlowNode> Ordered { get; }
+        public IReadOnlyList<FlowNode> Contacts { get; }
+        public IReadOnlyList<FlowNode> Ends { get; }
+        public IReadOnlyDictionary<string, HashSet<string>> Paths { get; }
+        public FlowNode? Find(string id) => _nodes.GetValueOrDefault(id);
+        public IReadOnlyList<string> Sources(string id) => _sources.GetValueOrDefault(id) ?? Array.Empty<string>();
+        public IReadOnlyList<string> Targets(string id) => _targets.GetValueOrDefault(id) ?? Array.Empty<string>();
+    }
+
     public static class PlcScanEngine
     {
         public delegate Task<PlcSignal> ContactReader(FlowNode node);
         public delegate Task<FlowActionResult> OutputWriter(FlowNode node);
+        internal delegate Task<FlowActionResult> CausalOutputWriter(FlowNode node, FlowTriggerCause cause);
 
-        public static async Task<FlowRunner.RunResult> ScanAsync(AutomationFlow flow, ContactReader read, OutputWriter write,
+        public static Task<FlowRunner.RunResult> ScanAsync(AutomationFlow flow, ContactReader read, OutputWriter write,
             bool manual = false, DateTime? now = null, Func<FlowActionResult, Task>? checkpoint = null,
             bool allowDisabledManual = false)
+            => ScanWithCausesAsync(flow, read, (n, _) => write(n), false, manual, now, checkpoint, allowDisabledManual);
+
+        internal static async Task<FlowRunner.RunResult> ScanWithCausesAsync(AutomationFlow flow, ContactReader read,
+            CausalOutputWriter write, bool trackCauses, bool manual = false, DateTime? now = null,
+            Func<FlowActionResult, Task>? checkpoint = null, bool allowDisabledManual = false,
+            Func<DateTime, IReadOnlyList<FlowTimedLogSnapshot>>? snapshotAtTrigger = null, PlcExecutionGraph? graph = null)
         {
             var r = new FlowRunner.RunResult();
             var time = now ?? DateTime.Now;
-            flow.EnsurePlcModel();
-
-            var paths = PlcLogic.ConnectedPaths(flow);
+            if (graph == null)
+            {
+                flow.EnsurePlcModel();
+                graph = new PlcExecutionGraph(flow);
+            }
+            var paths = graph.Paths;
             string? reopenedEnd = null;
             if (flow.ToggleTodayRequested.HasValue || flow.RunResetRequested)
             {
@@ -45,7 +84,7 @@ namespace SoulLink.Services
             if (flow.Paused) { r.Message = "流程已暂停"; return r; }
             if (flow.RunDayKey.Length == 0) FlowRunLifecycle.StartRun(flow, time);
 
-            foreach (var end in flow.Nodes.Where(n => n.Kind == FlowNodeKind.Terminate))
+            foreach (var end in graph.Ends)
             {
                 if (PlcLogic.EndLatchDay(flow, end).Length == 0 || PlcLogic.IsEndComplete(flow, end, time)) continue;
                 PlcLogic.SetEndToday(flow, end, time, enabled: true);
@@ -56,20 +95,30 @@ namespace SoulLink.Services
             bool Blocked(string id) => blockedPaths.Contains(paths[id]);
 
             var liveValues = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-            var signals = await ReadContacts(flow, read, Blocked, r, liveValues).ConfigureAwait(false);
+            var signals = await ReadContacts(flow, graph, read, Blocked, r, liveValues).ConfigureAwait(false);
             var states = new Dictionary<string, PlcNodeState>(StringComparer.OrdinalIgnoreCase);
+            var scanEvidence = trackCauses ? new Dictionary<string, FlowTriggerEvidence>(StringComparer.OrdinalIgnoreCase) : null;
+            var reachable = trackCauses ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : null;
+            var choices = trackCauses ? flow.Nodes.Where(node => node.BranchMode == FlowBranchMode.Choice && graph.Targets(node.Id).Count > 1)
+                .ToDictionary(node => node.Id, node => flow.TriggerChoices.TryGetValue(node.Id, out var selected) &&
+                    graph.Targets(node.Id).Contains(selected, StringComparer.OrdinalIgnoreCase) ? selected : null,
+                    StringComparer.OrdinalIgnoreCase) : null;
+            var timedSnapshots = snapshotAtTrigger != null ? new Dictionary<long, IReadOnlyList<FlowTimedLogSnapshot>>() : null;
             var pathsWaitingForReset = flow.ActionResults
                 .Where(kv => !kv.Value.Ok && paths.ContainsKey(kv.Key))
                 .Select(kv => paths[kv.Key]).ToHashSet();
             var failedPaths = new HashSet<HashSet<string>>();
-            foreach (var n in PlcLogic.Topological(flow))
+            foreach (var n in graph.Ordered)
             {
                 if (Blocked(n.Id))
                 {
                     states[n.Id] = new PlcNodeState();
                     continue;
                 }
-                var sources = flow.SourcesOf(n.Id).Where(states.ContainsKey).Select(id => states[id]).ToList();
+                var ancestors = graph.Sources(n.Id);
+                var sources = ancestors.Where(states.ContainsKey).Select(id => states[id]).ToList();
+                bool OnPath(string source) => reachable!.Contains(source) && FollowsChoice(choices!, source, n.Id);
+                bool onPath = trackCauses && (ancestors.Count == 0 || ancestors.Any(OnPath));
                 if (n.IsContact)
                 {
                     var signal = signals[n.Id];
@@ -81,20 +130,40 @@ namespace SoulLink.Services
                     {
                         bool latchable = n.Type != FlowNodeType.TrigManual && n.GetBool("latch", true);
                         bool newOccurrence = !latchable || flow.SatisfiedContacts.Add(n.Id);
-                        if (newOccurrence && latchable && n.Type == FlowNodeType.TrigLogMatch)
-                            LogLatch.Consume(flow, n.Id);
+                        LogLatchEvent? match = null;
+                        if (newOccurrence && n.Type == FlowNodeType.TrigLogMatch)
+                        {
+                            if (latchable) match = LogLatch.Consume(flow, n.Id);
+                            else if (trackCauses) match = LogLatch.Peek(flow, n.Id);
+                        }
+                        if (trackCauses && onPath && newOccurrence)
+                        {
+                            var moment = new FlowTriggerTime(signal.TriggerAt ?? time);
+                            if (timedSnapshots != null && n.Type != FlowNodeType.TrigLogMatch &&
+                                (IsTimedTrigger(n) || !ancestors.Any(source => OnPath(source) && states.TryGetValue(source, out var upstream) && upstream.Output)))
+                            {
+                                long second = moment.At.Ticks / TimeSpan.TicksPerSecond;
+                                if (!timedSnapshots.TryGetValue(second, out var snapshots))
+                                    timedSnapshots[second] = snapshots = snapshotAtTrigger!(moment.At);
+                                moment = moment with { Snapshots = snapshots };
+                            }
+                            var evidence = new FlowTriggerEvidence(moment, n.Negated ? null : match);
+                            if (latchable) flow.TriggerEvidence[n.Id] = evidence;
+                            else scanEvidence![n.Id] = evidence;
+                        }
                         if (newOccurrence && signal.ScheduleDay is { } scheduledDay)
                             PlcSchedule.MarkTriggered(flow, n, scheduledDay);
                     }
                     states[n.Id] = state;
-                    if (state.Output) PlanSuccessors(flow, n, states);
+                    if (onPath) reachable!.Add(n.Id);
+                    if (state.Output) PlanSuccessors(flow, graph, n, states, onPath ? choices : null);
                     r.Steps.Add(n.Title + "：" + (!signal.Available ? "数据不可用" : signal.Value ? "满足" : "不满足")
                         + "，" + (state.Output ? "继续" : "停止"));
                     continue;
                 }
 
                 bool input = sources.Count > 0 && sources.Any(s => s.Output);
-                bool selected = SelectPath(flow, n, input, paths[n.Id]);
+                bool selected = SelectPath(flow, graph, n, input, paths[n.Id]);
                 if (n.Kind == FlowNodeKind.Terminate)
                 {
                     flow.PlcPower[n.Id] = input && selected;
@@ -118,7 +187,8 @@ namespace SoulLink.Services
                     bool output = input && selected && flow.ActionResults.TryGetValue(n.Id, out var delayResult) && delayResult.Ok;
                     flow.PlcPower[n.Id] = input && selected;
                     states[n.Id] = new PlcNodeState { Value = input, Input = input, Output = output };
-                    if (output) PlanSuccessors(flow, n, states);
+                    if (onPath && selected) reachable!.Add(n.Id);
+                    if (output) PlanSuccessors(flow, graph, n, states, onPath ? choices : null);
                     continue;
                 }
 
@@ -139,7 +209,10 @@ namespace SoulLink.Services
                 {
                     flow.RunningActions[n.Id] = new FlowActionResult { Ok=false, At=time, Message="结果待确认" };
                     if (checkpoint != null) await checkpoint(new FlowActionResult { Ok = true, Message = "准备执行：" + n.Title }).ConfigureAwait(false);
-                    var result = await write(n).ConfigureAwait(false);
+                    var cause = trackCauses && onPath
+                        ? CollectCauses(flow, graph, n, states, reachable!, choices!, scanEvidence!)
+                        : new FlowTriggerCause(false, Array.Empty<LogLatchEvent>(), Array.Empty<FlowTriggerTime>());
+                    var result = await write(n, cause).ConfigureAwait(false);
                     flow.RunningActions.Remove(n.Id);
                     result.At = time;
                     flow.ActionResults[n.Id] = result;
@@ -170,15 +243,16 @@ namespace SoulLink.Services
                     flow.RunningActions[n.Id] = actionResult;
                 flow.PlcPower[n.Id] = input && selected;
                 states[n.Id] = new PlcNodeState { Value = input, Input = input, Output = input && selected && succeeded };
-                if (input && selected && succeeded) PlanSuccessors(flow, n, states);
+                if (onPath && selected) reachable!.Add(n.Id);
+                if (input && selected && succeeded) PlanSuccessors(flow, graph, n, states, onPath ? choices : null);
             }
 
-            var selectedNodes = flow.WaitingActions.Select(flow.FindNode).OfType<FlowNode>().ToList();
+            var selectedNodes = flow.WaitingActions.Select(graph.Find).OfType<FlowNode>().ToList();
             var reachedEnds = selectedNodes.Where(n => n.Kind == FlowNodeKind.Terminate
                 && states.TryGetValue(n.Id, out var state) && state.Output
                 && FlowRunLifecycle.EndInputsComplete(flow, n)).ToList();
             var completedPaths = selectedNodes
-                .Where(n => n.Kind == FlowNodeKind.Action && !flow.TargetsOf(n.Id).Any()
+                .Where(n => n.Kind == FlowNodeKind.Action && !graph.Targets(n.Id).Any()
                     && states.TryGetValue(n.Id, out var state) && state.Output)
                 .Concat(reachedEnds).Select(n => paths[n.Id]).ToHashSet();
 
@@ -208,9 +282,17 @@ namespace SoulLink.Services
             foreach (var path in failedPaths)
             {
                 bool logRound = path.Any(id => flow.SatisfiedContacts.Contains(id)
-                    && flow.FindNode(id)?.Type == FlowNodeType.TrigLogMatch);
+                    && graph.Find(id)?.Type == FlowNodeType.TrigLogMatch);
                 if (logRound) FlowRunLifecycle.ClearPath(flow, path);
-                else flow.SatisfiedContacts.ExceptWith(path);
+                else
+                {
+                    flow.SatisfiedContacts.ExceptWith(path);
+                    foreach (string id in path)
+                    {
+                        flow.TriggerEvidence.Remove(id);
+                        flow.TriggerChoices.Remove(id);
+                    }
+                }
             }
             if (r.Message.Length == 0) r.Message = flow.RunComplete ? "今日已完成" : "等待本轮条件或动作完成";
 
@@ -219,24 +301,25 @@ namespace SoulLink.Services
             return r;
         }
 
-        private static async Task<Dictionary<string, PlcSignal>> ReadContacts(AutomationFlow flow,
+        private static async Task<Dictionary<string, PlcSignal>> ReadContacts(AutomationFlow flow, PlcExecutionGraph graph,
             ContactReader read, Func<string, bool> blocked, FlowRunner.RunResult r,
             Dictionary<string, bool>? liveValues = null)
         {
             var signals = new Dictionary<string, PlcSignal>(StringComparer.OrdinalIgnoreCase);
             var states = new Dictionary<string, PlcNodeState>(StringComparer.OrdinalIgnoreCase);
-            foreach (var n in PlcLogic.Topological(flow).Where(n => n.IsContact && !blocked(n.Id)))
+            foreach (var n in graph.Contacts)
             {
+                if (blocked(n.Id)) continue;
                 PlcSignal signal;
                 try { signal = await read(n).ConfigureAwait(false); }
                 catch (Exception ex) { signal = new PlcSignal(false, false); r.Steps.Add(n.Title + "：读取失败 · " + ex.Message); }
                 bool live = signal.Available && (n.Negated ? !signal.Value : signal.Value);
 
-                var sources = flow.SourcesOf(n.Id).Where(states.ContainsKey).Select(id => states[id]).ToList();
+                var sources = graph.Sources(n.Id).Where(states.ContainsKey).Select(id => states[id]).ToList();
                 bool latchable = n.Type != FlowNodeType.TrigManual && n.GetBool("latch", true);
                 bool effective = live || (latchable && flow.SatisfiedContacts.Contains(n.Id));
                 var state = PlcLogic.Evaluate(n, sources, effective);
-                signal = new PlcSignal(effective, signal.Available) { ScheduleDay = signal.ScheduleDay };
+                signal = new PlcSignal(effective, signal.Available) { ScheduleDay = signal.ScheduleDay, TriggerAt = signal.TriggerAt };
                 signals[n.Id] = signal;
                 state.Value = live;
                 state.Available = signal.Available;
@@ -248,39 +331,99 @@ namespace SoulLink.Services
             return signals;
         }
 
-        private static void PlanSuccessors(AutomationFlow flow, FlowNode source,
-            Dictionary<string, PlcNodeState> states)
+        private static void PlanSuccessors(AutomationFlow flow, PlcExecutionGraph graph, FlowNode source,
+            Dictionary<string, PlcNodeState> states, Dictionary<string, string?>? choices)
         {
-            var targets = flow.TargetsOf(source.Id).Select(flow.FindNode).Where(n => n != null).ToList();
+            var targets = graph.Targets(source.Id).Select(graph.Find).Where(n => n != null).ToList();
             if (targets.Count == 0) return;
             bool choice = source.BranchMode == FlowBranchMode.Choice && targets.Count > 1;
             if (choice)
             {
                 var target = targets.FirstOrDefault(n => states.TryGetValue(n!.Id, out var s) && s.Output);
-                if (target != null) SelectSubtree(flow, target.Id);
+                if (choices != null && choices[source.Id] == null)
+                {
+                    // Main scan has not reached the successors yet. Use the same ordered live contact
+                    // values already sampled for this pass, without altering the existing action selection.
+                    var first = target ?? targets.FirstOrDefault(candidate => !candidate!.IsContact ||
+                        flow.RuntimeStates.TryGetValue(candidate.Id, out var value) && value.Output);
+                    if (first != null) choices[source.Id] = flow.TriggerChoices[source.Id] = first.Id;
+                }
+                if (target != null) SelectSubtree(flow, graph, target.Id);
                 return;
             }
-            foreach (var target in targets) SelectSubtree(flow, target!.Id);
+            foreach (var target in targets) SelectSubtree(flow, graph, target!.Id);
         }
 
-        private static void SelectSubtree(AutomationFlow flow, string id)
+        private static bool FollowsChoice(IReadOnlyDictionary<string, string?> choices, string source, string target)
+            => !choices.TryGetValue(source, out var selected) || string.Equals(selected, target, StringComparison.OrdinalIgnoreCase);
+
+        private static bool IsTimedTrigger(FlowNode node)
+            => node.Type is FlowNodeType.TrigSchedule or FlowNodeType.TrigInterval or FlowNodeType.TrigManual;
+
+        private static FlowTriggerCause CollectCauses(AutomationFlow flow, PlcExecutionGraph graph, FlowNode action,
+            IReadOnlyDictionary<string, PlcNodeState> states, IReadOnlySet<string> reachable,
+            IReadOnlyDictionary<string, string?> choices, IReadOnlyDictionary<string, FlowTriggerEvidence> scanEvidence)
         {
-            var node = flow.FindNode(id);
+            bool logTrigger = false;
+            var logs = new List<LogLatchEvent>();
+            var timed = new List<FlowTriggerTime>();
+            var manual = new List<FlowTriggerTime>();
+            var untimed = new List<FlowTriggerTime>();
+            var pending = new Stack<string>();
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            AddPoweredSources(action.Id);
+            while (pending.TryPop(out var id))
+            {
+                if (!visited.Add(id) || graph.Find(id) is not { } node) continue;
+                bool hasSource = AddPoweredSources(id);
+                bool hasEvidence = scanEvidence.TryGetValue(id, out var evidence) || flow.TriggerEvidence.TryGetValue(id, out evidence);
+                if (node.Type == FlowNodeType.TrigLogMatch)
+                {
+                    logTrigger = true;
+                    if (hasEvidence && evidence.Log is { } log) logs.Add(log);
+                }
+                else if (hasEvidence)
+                {
+                    if (node.Type is FlowNodeType.TrigSchedule or FlowNodeType.TrigInterval) timed.Add(evidence.Time);
+                    else if (node.Type == FlowNodeType.TrigManual) manual.Add(evidence.Time);
+                    else if (!hasSource) untimed.Add(evidence.Time);
+                }
+            }
+            return new(logTrigger, logs.OrderBy(log => log.At).ThenBy(log => log.Seq).ToArray(),
+                (timed.Count > 0 ? timed : manual.Count > 0 ? manual : untimed).Distinct().OrderBy(moment => moment.At).ToArray());
+
+            bool AddPoweredSources(string target)
+            {
+                bool added = false;
+                foreach (string source in graph.Sources(target))
+                {
+                    if (!reachable.Contains(source) || !states.TryGetValue(source, out var state) || !state.Output ||
+                        !FollowsChoice(choices, source, target)) continue;
+                    pending.Push(source);
+                    added = true;
+                }
+                return added;
+            }
+        }
+
+        private static void SelectSubtree(AutomationFlow flow, PlcExecutionGraph graph, string id)
+        {
+            var node = graph.Find(id);
             if (node == null) return;
             if (!node.IsContact) flow.WaitingActions.Add(id);
-            foreach (string next in flow.TargetsOf(id)) SelectSubtree(flow, next);
+            foreach (string next in graph.Targets(id)) SelectSubtree(flow, graph, next);
         }
 
-        private static bool SelectPath(AutomationFlow flow, FlowNode node, bool input, IReadOnlySet<string> path)
+        private static bool SelectPath(AutomationFlow flow, PlcExecutionGraph graph, FlowNode node, bool input, IReadOnlySet<string> path)
         {
             if (!input) return false;
             if (flow.WaitingActions.Contains(node.Id)) return true;
-            if (flow.WaitingActions.Any(path.Contains) && !IsDownstreamOfSelection(flow, node.Id)) return false;
+            if (flow.WaitingActions.Any(path.Contains) && !IsDownstreamOfSelection(flow, graph, node.Id)) return false;
             flow.WaitingActions.Add(node.Id);
             return true;
         }
 
-        private static bool IsDownstreamOfSelection(AutomationFlow flow, string target)
+        private static bool IsDownstreamOfSelection(AutomationFlow flow, PlcExecutionGraph graph, string target)
         {
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var pending = new Stack<string>(flow.WaitingActions);
@@ -289,7 +432,7 @@ namespace SoulLink.Services
                 string id = pending.Pop();
                 if (!seen.Add(id)) continue;
                 if (id == target) return true;
-                foreach (string next in flow.TargetsOf(id)) pending.Push(next);
+                foreach (string next in graph.Targets(id)) pending.Push(next);
             }
             return false;
         }

@@ -34,7 +34,7 @@ public static partial class BgiDataCenter
 
     private sealed record InventoryHeader(DateTime ScannedAt, double DurationSeconds);
     private readonly record struct InventorySourceStamp(DateTime ModifiedAt, long Bytes, long FileIndex, uint Volume);
-    private sealed record InventoryFile(InventoryRecord Record, InventoryScan Scan);
+    private sealed record InventoryFile(InventoryRecord Record, InventoryScan Scan, InventorySourceStamp? Source = null);
     private sealed record InventoryFolder(InventoryProfile Profile, InventoryFile[] Files, InventoryRecord[] Records,
         long ClearedThrough = 0);
 
@@ -177,7 +177,7 @@ public static partial class BgiDataCenter
         RequireInventoryDirectory(directory);
         var options = new EnumerationOptions { RecurseSubdirectories = false, AttributesToSkip = FileAttributes.ReparsePoint };
         return new DirectoryInfo(directory).EnumerateDirectories("*", options)
-            .Select(folder => new InventoryFolder(new(folder.Name, folder.Name), ReadInventoryRecords(folder, options, ct), []))
+            .Select(folder => ReadInventoryFolder(folder, ct))
             .ToArray();
     }
 
@@ -195,31 +195,41 @@ public static partial class BgiDataCenter
         }
     }
 
-    private static InventoryFile[] ReadInventoryRecords(DirectoryInfo folder, EnumerationOptions options, CancellationToken ct)
+    private static InventoryFolder ReadInventoryFolder(DirectoryInfo folder, CancellationToken ct)
     {
         RequireInventoryDirectory(folder.FullName);
         var sources = new List<InventoryFile>();
+        var options = new EnumerationOptions { RecurseSubdirectories = false, AttributesToSkip = FileAttributes.ReparsePoint };
         foreach (var file in folder.EnumerateFiles("扫描结果*.txt", options))
         {
             ct.ThrowIfCancellationRequested();
-            if (!file.Name.StartsWith("扫描结果", StringComparison.Ordinal) ||
-                file.Name.Equals(InventoryArchiveName, StringComparison.OrdinalIgnoreCase) ||
-                !file.Extension.Equals(".txt", StringComparison.OrdinalIgnoreCase))
-                continue;
-            try
-            {
-                using var stream = OpenInventoryFile(file.FullName, out var source);
-                if (stream == null) continue;
-                using var reader = new StreamReader(stream, InventoryEncoding, detectEncodingFromByteOrderMarks: false);
-                string id = GetInventoryRecordId(folder.Name, file.Name);
-                if (ParseInventory(reader, id, file.Name) is { } scan)
-                    sources.Add(new(new(id, file.Name, scan.ScannedAt, source.ModifiedAt), scan));
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or DecoderFallbackException) { }
+            if (IsInventoryScanName(file.Name) && ReadInventoryFile(folder.Name, file.FullName) is { } source)
+                sources.Add(source);
         }
-        return sources.OrderByDescending(file => file.Record.ScannedAt)
+        return new(new(folder.Name, folder.Name), SortInventoryFiles(sources), []);
+    }
+
+    private static bool IsInventoryScanName(string name) => name.StartsWith("扫描结果", StringComparison.Ordinal)
+        && !name.Equals(InventoryArchiveName, StringComparison.OrdinalIgnoreCase)
+        && Path.GetExtension(name).Equals(".txt", StringComparison.OrdinalIgnoreCase);
+
+    private static InventoryFile[] SortInventoryFiles(IEnumerable<InventoryFile> sources) =>
+        sources.OrderByDescending(file => file.Record.ScannedAt)
             .ThenByDescending(file => file.Record.ModifiedAt)
             .ThenBy(file => file.Record.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+
+    private static InventoryFile? ReadInventoryFile(string profile, string path)
+    {
+        try
+        {
+            using var stream = OpenInventoryFile(path, out var source);
+            if (stream == null) return null;
+            string name = Path.GetFileName(path);
+            using var reader = new StreamReader(stream, InventoryEncoding, detectEncodingFromByteOrderMarks: false);
+            return ParseInventory(reader, GetInventoryRecordId(profile, name), name) is { } scan
+                ? new(new(scan.Id, name, scan.ScannedAt, source.ModifiedAt), scan, source) : null;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or DecoderFallbackException) { return null; }
     }
 
     private static string GetInventoryRecordId(string profile, string key) =>
@@ -321,10 +331,11 @@ public static partial class BgiDataCenter
         return null;
     }
 
-    private static FileStream? OpenInventoryFile(string path, out InventorySourceStamp source, int limit = InventoryFileLimit)
+    private static FileStream? OpenInventoryFile(string path, out InventorySourceStamp source, int limit = InventoryFileLimit,
+        FileShare share = FileShare.Read | FileShare.Delete, bool allowEmpty = false)
     {
         source = default;
-        var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+        var stream = new FileStream(path, FileMode.Open, FileAccess.Read, share,
             4096, FileOptions.SequentialScan);
         try
         {
@@ -339,7 +350,7 @@ public static partial class BgiDataCenter
                 return null;
             }
             long length = ((long)info.SizeHigh << 32) | info.SizeLow;
-            if (length <= 0 || length > limit)
+            if ((!allowEmpty && length == 0) || length < 0 || length > limit)
             {
                 stream.Dispose();
                 return null;

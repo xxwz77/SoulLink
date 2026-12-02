@@ -1,6 +1,5 @@
 using System;
 using System.Diagnostics;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -26,11 +25,7 @@ namespace SoulLink.Services
     ///   4) **幂等**：重复 RequestTrim 只前移时间戳，不叠加订阅、不重复回收；
     ///      回收完成后清 _pending，直到下一次请求才可能再回收。
     ///
-    /// ★ 回收目标（白名单，精确路径匹配）：
-    ///   · 本进程（SoulLink 主程序，agent 的落点/宿主）；
-    ///   · Broker 服务进程（C:\Program Files\SoulLinkDev\SoulLink.exe）；
-    ///   · agent 进程（C:\Program Files\SoulLinkDev\SoulLink.Agent.exe）。
-    ///   其它进程（BGI/游戏/挂机版）一概不碰——跨会话权限与误伤风险。
+    /// 回收目标为桌面宿主；已连接代理与 Broker 保持工作集待命。
     ///
     /// ★ 开关（出问题能立刻停）：
     ///   · 配置 Settings.WorkingSetTrimEnabled（默认 true）；
@@ -42,8 +37,6 @@ namespace SoulLink.Services
         [DllImport("kernel32.dll")]
         private static extern IntPtr GetCurrentProcess();
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, int processId);
 
         // ★ EmptyWorkingSet 的导出在 psapi.dll（kernel32 只有 K32 前缀版）。
         //   实测（2026-11-24 probe）：kernel32 导入会抛 EntryPointNotFoundException
@@ -51,11 +44,6 @@ namespace SoulLink.Services
         [DllImport("psapi.dll", SetLastError = true)]
         private static extern bool EmptyWorkingSet(IntPtr hProcess);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool CloseHandle(IntPtr hObject);
-
-        private const uint PROCESS_SET_QUOTA = 0x0100;
-        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
         // ── 参数 ────────────────────────────────────────────────────────
         /// <summary>静置时长（秒）：最后一次连接动作后等这么久才回收。</summary>
@@ -175,64 +163,20 @@ namespace SoulLink.Services
             catch { /* 回收失败不影响下一轮 */ }
         }
 
-        /// <summary>
-        /// 实际回收：本进程 + 白名单路径的 Broker/agent 进程。
-        /// 每个目标独立 try/catch，权限不足/进程不存在/句柄打不开就跳过该目标。
-        /// </summary>
+        /// <summary>仅整理当前桌面宿主的工作集。会话代理和服务持续待命。</summary>
         private static void TrimCore()
         {
-            long selfBefore = 0;
-            try { using var p = Process.GetCurrentProcess(); selfBefore = p.WorkingSet64; } catch { }
-
-            int trimmed = 0;
-
-            // ① 本进程（agent 落点/宿主）：GetCurrentProcess 伪句柄，零权限问题。
             try
             {
-                if (EmptyWorkingSet(GetCurrentProcess())) trimmed++;
+                using var process = Process.GetCurrentProcess();
+                long before = process.WorkingSet64;
+                if (!EmptyWorkingSet(GetCurrentProcess())) return;
+                process.Refresh();
+                long after = process.WorkingSet64;
+                if (after < before)
+                    LogBus.Info("工作集回收完成", $"本进程 {before / 1048576} MB → {after / 1048576} MB · 静置 {IdleDelaySeconds}s 后执行");
             }
             catch { }
-
-            // ② 白名单进程：Broker 服务 + agent（按精确路径匹配，绝不误伤别的版本/目录）
-            foreach (string path in new[] { BrokerInstall.ServiceExe, BrokerInstall.AgentExe })
-            {
-                try
-                {
-                    string want = Path.GetFullPath(path);
-                    foreach (var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(path)))
-                    {
-                        try
-                        {
-                            string? actual = null;
-                            try { actual = p.MainModule?.FileName; } catch { }
-                            if (actual == null || !string.Equals(Path.GetFullPath(actual), want, StringComparison.OrdinalIgnoreCase))
-                                continue;   // 同名但不同路径（挂机版/临时副本）→ 不碰
-                            IntPtr h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, p.Id);
-                            if (h == IntPtr.Zero) continue;   // 权限不足（Broker 是 SYSTEM）→ 跳过
-                            try { if (EmptyWorkingSet(h)) trimmed++; }
-                            finally { try { CloseHandle(h); } catch { } }
-                        }
-                        finally { try { p.Dispose(); } catch { } }
-                    }
-                }
-                catch { }
-            }
-
-            // 一次回收一条日志（不是每拍刷屏：只有真正执行了回收才记）。
-            long selfAfter = 0;
-            try { using var p = Process.GetCurrentProcess(); selfAfter = p.WorkingSet64; } catch { }
-            long freed = selfBefore - selfAfter;
-            if (freed > 0)
-            {
-                try
-                {
-                    LogBus.Info("工作集回收完成",
-                        "目标 " + trimmed + " 个进程 · 本进程 " + (selfBefore / 1048576) + " MB → "
-                        + (selfAfter / 1048576) + " MB（回收 " + (freed / 1048576) + " MB）· 静置 "
-                        + IdleDelaySeconds + "s 后执行");
-                }
-                catch { }
-            }
         }
 
         /// <summary>诊断：距下一次回收还差多少秒（测试用；无请求返回 -1）。</summary>

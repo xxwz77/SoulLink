@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="AutomationScheduleCheck.cs" />
+    <Compile Include="AutomationScheduleFixture.cs" />
+    <Compile Include="..\..\Models\FlowModels.cs" />
+    <Compile Include="..\..\Models\FlowNodeCatalog.cs" />
+    <Compile Include="..\..\Models\FlowGraphRules.cs" />
+    <Compile Include="..\..\Models\PlcLogic.cs" />
+    <Compile Include="..\..\Services\ScheduleRunner.cs" />
+    <Compile Include="..\..\Services\PlcScanEngine.cs" />
+    <Compile Include="..\..\Services\FlowRunLifecycle.cs" />
+    <Compile Include="..\..\Services\LogLatch.cs" />
+    <Compile Include="..\..\Services\PlcLogMatcher.cs" />
+  </ItemGroup>
+</Project>

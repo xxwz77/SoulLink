@@ -30,6 +30,7 @@ internal sealed class CommunityDesktopModule : IDesktopSidebarModule
     private CommunityDesktopModule(string directory, ModulePackageManifest manifest)
         => (_directory, _manifest) = (directory, manifest);
     public string Id => _manifest.Id;
+    internal ModuleUiPlacement? UiPlacement => _manifest.UiPlacement;
 
     internal static CommunityDesktopModule Load(string directory, string id)
     {
@@ -122,20 +123,32 @@ internal sealed class CommunityDesktopModule : IDesktopSidebarModule
         content.Children.Add(rows);
         if (_queue != null)
         {
-            var selector = new ComboBox { MinWidth = 160, HorizontalAlignment = HorizontalAlignment.Left };
+            var session = RemoteLink.DesktopPluginSession;
+            var grant = _grant;
+            var selector = new ComboBox
+            {
+                MinWidth = 160,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                IsEnabled = session != null,
+            };
             selector.Items.Add(new ComboBoxItem { Content = "不共享任务事件" });
-            if (App.Config != null)
+            if (session != null && App.Config != null)
                 foreach (var account in AccountScope.Accounts())
                     selector.Items.Add(new ComboBoxItem { Content = account.Caption, Tag = account.Id });
-            selector.SelectedItem = selector.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string?)i.Tag == _grant?.AccountId);
+            string? authorizedId = grant != null && ReferenceEquals(grant.Session, session) ? grant.AccountId : null;
+            selector.SelectedItem = selector.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string?)i.Tag == authorizedId);
             selector.SelectionChanged += (_, _) =>
             {
                 var id = (selector.SelectedItem as ComboBoxItem)?.Tag as string;
                 var selected = id == null ? null : AccountScope.Accounts().Find(a => a.Id == id);
-                _grant = selected != null && RemoteLink.DesktopPluginSession is { } session && _process != null
-                    ? new(selected.Id, selected.UserName, session) : null;
+                _grant = selected != null && RemoteLink.DesktopPluginSession is { } currentSession && _process != null
+                    ? new(selected.Id, selected.UserName, currentSession) : null;
             };
-            content.Children.Add(new TextBlock { Text = "向此模块共享任务结束事件的账号", Margin = new Thickness(0,12,0,4) });
+            content.Children.Add(new TextBlock
+            {
+                Text = session == null ? "登录 SoulLink 后可向此模块共享任务结束事件" : "向此模块共享任务结束事件的账号",
+                Margin = new Thickness(0, 12, 0, 4),
+            });
             content.Children.Add(selector);
         }
         return new ScrollViewer { Content = content, Tag = rows };

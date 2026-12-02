@@ -36,7 +36,7 @@ const cloudDevice = '123456789012345678901234567890ab';
 const cloudProxy = '/api/remote/browser/devices/' + cloudDevice + '/proxy';
 
 function fixture({ mobile = true, mediaSupported = true, webCodecs = true, protocol = 'http:', search = '',
-    hosted = false, initial = first, reply }) {
+    hosted = false, initial = first, reply, clock = performance, mediaRanges }) {
   const classes = () => {
     const values = new Set();
     return { contains: value => values.has(value), add: value => values.add(value),
@@ -44,7 +44,7 @@ function fixture({ mobile = true, mediaSupported = true, webCodecs = true, proto
   };
   const video = Object.assign(new EventTarget(), {
     classList: classes(),
-    src: '', plays: 0, loads: 0, paused: true,
+    src: '', plays: 0, loads: 0, paused: true, playbackRate: 1, currentTime: 0,
     play() { this.plays++; this.paused = false; return Promise.resolve(); },
     pause() { this.paused = true; },
     removeAttribute(attr) { assert.equal(attr, 'src'); this.src = ''; },
@@ -66,9 +66,11 @@ function fixture({ mobile = true, mediaSupported = true, webCodecs = true, proto
   class MediaSource extends EventTarget {
     static isTypeSupported(mime) { return mime === 'video/mp4; codecs="avc1.42C01E"'; }
     constructor() { super(); sources.push(this); this.readyState = 'closed'; }
+    endOfStream() { this.readyState = 'ended'; }
     addSourceBuffer() {
       const buffer = Object.assign(new EventTarget(), { buffered: { length: 0 }, appendBuffer(bytes) {
         appended.push(Buffer.from(bytes));
+        if (mediaRanges) buffer.buffered = mediaRanges(bytes);
         queueMicrotask(() => buffer.dispatchEvent(new Event('updateend')));
       } });
       return buffer;
@@ -89,7 +91,7 @@ function fixture({ mobile = true, mediaSupported = true, webCodecs = true, proto
   };
   const cancel = id => timers.delete(id);
   const interpreter = {
-    window, document, AbortController, AbortSignal, DOMException, Headers, performance, Date, URLSearchParams,
+    window, document, AbortController, AbortSignal, DOMException, Headers, performance: clock, Date, URLSearchParams,
     URL: { createObjectURL: () => 'blob:fixture-' + sources.length, revokeObjectURL: url => revoked.push(url) },
     navigator: { platform: mobile ? 'iPhone' : 'Win32', userAgent: mobile ? 'iPhone' : '' },
     location: { protocol, hostname: '127.0.0.1', search, replace: url => opened.push([url]) },
@@ -123,7 +125,7 @@ function fixture({ mobile = true, mediaSupported = true, webCodecs = true, proto
   };
   const api = runInNewContext(player + `\n liveRunning = true;
     ({ startPlayback, stopLive, applyRemoteUser, scheduleReconnect, startFpsPolling,
-      postInputRaw, createFramedH264Reader, createFmp4SegmentReader, fmp4KeyframeTime, consumeCursorEcho })`, interpreter);
+      postInputRaw, createFramedH264Reader, createFmp4SegmentReader, fmp4FragmentInfo, fmp4CatchUpTarget, consumeCursorEcho })`, interpreter);
   return { api, document, window, canvas, video, timers, requests, decoders, sources, appended, removed, revoked,
     openSource() {
       const source = sources.at(-1);
@@ -149,6 +151,22 @@ const mp4Box = (type, payload) => {
 };
 const initMp4 = Buffer.concat([mp4Box('ftyp', [1]), mp4Box('moov', [2, 3])]);
 const fragment = Buffer.concat([mp4Box('moof', [4, 5]), mp4Box('mdat', [6, 7, 8])]);
+
+function mediaFragment(firstTicks, samples, keyFirst = true) {
+  const tfdt = Buffer.alloc(12);
+  tfdt.writeUInt32BE(1 << 24);
+  tfdt.writeBigUInt64BE(BigInt(firstTicks), 4);
+  const trun = Buffer.alloc(12 + samples.length * 12);
+  trun.writeUInt32BE(0x701);
+  trun.writeUInt32BE(samples.length, 4);
+  for (const [i, duration] of samples.entries()) {
+    trun.writeUInt32BE(duration, 12 + i * 12);
+    trun.writeUInt32BE(1, 16 + i * 12);
+    trun.writeUInt32BE(i === 0 && keyFirst ? 0x02000000 : 0x01010000, 20 + i * 12);
+  }
+  return Buffer.concat([mp4Box('moof', mp4Box('traf', Buffer.concat([mp4Box('tfdt', tfdt), mp4Box('trun', trun)]))),
+    mp4Box('mdat', new Uint8Array(samples.length))]);
+}
 
 function videoResponse(onCancel = noop) {
   let bytes = Buffer.concat([initMp4, fragment]);
@@ -196,6 +214,28 @@ test('diagnostics combine browser and PC progress and cancel the old session pro
   await settle();
   assert.match(f.hostDiag(), /等待视频输出/);
   f.api.stopLive();
+});
+
+test('pause preserves a single diagnostic snapshot for the selected Windows session', async () => {
+  const f = fixture({ reply: url => url.startsWith('/api/live/diagnostics?')
+    ? Promise.resolve({ status: 404 }) : Promise.resolve(videoResponse()) });
+  f.api.startPlayback();
+  await settle();
+  f.openSource();
+  await settle();
+  f.video.dispatchEvent(new Event('playing'));
+  f.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: 19, droppedVideoFrames: 1 });
+  f.pause();
+  f.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: 0, droppedVideoFrames: 0 });
+  f.openDiagnostics();
+  assert.match(f.clientDiag(), /^已暂停\n上次播放（暂停前）\nfMP4/);
+  assert.match(f.clientDiag(), /播放 19 帧 · 掉帧 1 帧/);
+  f.api.applyRemoteUser({ ...first, sessionId: second.sessionId });
+  f.openDiagnostics();
+  assert.equal(f.clientDiag(), '已暂停');
+  f.api.applyRemoteUser(second);
+  f.openDiagnostics();
+  assert.equal(f.clientDiag(), '已暂停');
 });
 
 test('switching accounts aborts a delayed fMP4 response without replacing the new video', async () => {
@@ -269,13 +309,18 @@ test('hiding a direct stream closes its decoder, cancels I/O and clears the canv
   const pendingIdr = deferred();
   const pendingInfo = deferred();
   let infoCount = 0, readerCancelled = 0;
+  let seed = framedH264([0x67, 66, 192, 30], [0x68, 0xaa], [0x65, 0xf0]);
   const f = fixture({ mobile: false, reply: url => {
     if (url.endsWith('/api/info')) {
-      return ++infoCount === 1 ? pendingInfo.promise : Promise.resolve({ ok: true, json: async () => ({ streamVersion: 1 }) });
+      return ++infoCount === 1 ? pendingInfo.promise : Promise.resolve({ ok: true, json: async () => ({ streamVersion: 2 }) });
     }
     if (url.endsWith('/api/idr')) return pendingIdr.promise;
     return Promise.resolve({ ok: true, body: { getReader: () => ({
-      read: () => read.promise,
+      read() {
+        const value = seed;
+        seed = null;
+        return value ? Promise.resolve({ value }) : read.promise;
+      },
       cancel: async () => { readerCancelled++; read.resolve({ done: true }); },
     }) } });
   } });
@@ -284,7 +329,7 @@ test('hiding a direct stream closes its decoder, cancels I/O and clears the canv
   await settle();
   const [decoder] = f.decoders;
   let framesClosed = 0;
-  const frame = { displayWidth: 1920, displayHeight: 1080, close: () => framesClosed++ };
+  const frame = { displayWidth: 1920, displayHeight: 1080, timestamp: f.decodedChunks[0].timestamp, close: () => framesClosed++ };
   decoder.callbacks.output(frame);
   decoder.callbacks.error(new Error('fixture decode error'));
   f.api.scheduleReconnect();
@@ -330,19 +375,52 @@ test('fMP4 parser separates complete media units across arbitrary HTTP read boun
 
 test('fMP4 back-buffer trimming recognizes the relay keyframe boundary only on sync samples', () => {
   const { api } = fixture({ reply: noop });
-  const tfdt = Buffer.alloc(12);
-  tfdt[0] = 1;
-  tfdt.writeUInt32BE(225000, 8);
-  const trun = Buffer.alloc(24);
-  trun.writeUInt32BE(0x701, 0);
-  trun.writeUInt32BE(1, 4);
-  const relaySegment = (flags) => {
-    trun.writeUInt32BE(flags, 20);
-    const traf = mp4Box('traf', Buffer.concat([mp4Box('tfdt', tfdt), mp4Box('trun', trun)]));
-    return Buffer.concat([mp4Box('moof', traf), mp4Box('mdat', [1])]);
-  };
-  assert.equal(api.fmp4KeyframeTime(relaySegment(0x02000000)), 2.5);
-  assert.equal(api.fmp4KeyframeTime(relaySegment(0x01010000)), null);
+  assert.deepEqual({ ...api.fmp4FragmentInfo(mediaFragment(225000, [9000, 90000])) },
+    { keyframe: 2.5, tail: 2.6, duration: 1 });
+  assert.equal(api.fmp4FragmentInfo(mediaFragment(225000, [9000], false)).keyframe, null);
+  assert.equal(api.fmp4FragmentInfo(mediaFragment(225000, [9000, 0])).tail, null);
+});
+
+test('fMP4 catches up from a sub-1.5 second backlog and leaves the last static sample playing', () => {
+  const { api } = fixture({ reply: noop });
+  const short = api.fmp4FragmentInfo(mediaFragment(90000, [9000, 9000]));
+  const staticSample = api.fmp4FragmentInfo(mediaFragment(90000, [9000, 90000]));
+  assert.ok(Math.abs(api.fmp4CatchUpTarget(.45, .1, 1.2, short) - .94) < 1e-9);
+  assert.equal(api.fmp4CatchUpTarget(1.15, .1, 2.1, staticSample), null);
+  assert.equal(api.fmp4CatchUpTarget(.8, .1, 1.2, short), null);
+  assert.equal(api.fmp4CatchUpTarget(.45, .1, 1.2, null), null);
+  assert.equal(api.fmp4CatchUpTarget(.4, 1, 2.1, staticSample), 1.11);
+});
+
+test('fMP4 drains through clean EOF and keeps its final frame before automatic reconnect', async () => {
+  const eof = deferred();
+  const f = fixture({ reply: () => ({
+    ok: true, headers: new Headers({ 'Content-Type': 'video/mp4', 'X-SoulLink-Codec': 'avc1.42C01E' }),
+    body: { getReader() {
+      let bytes = Buffer.concat([initMp4, mediaFragment(0, [90000])]);
+      return { read() {
+        const value = bytes;
+        bytes = null;
+        return value ? Promise.resolve({ value }) : eof.promise;
+      }, cancel: async () => eof.resolve({ done: true }) };
+    } },
+  }) });
+  f.api.startPlayback();
+  await settle();
+  f.openSource();
+  await settle();
+  Object.assign(f.video, { readyState: 2, videoWidth: 640, videoHeight: 360 });
+  f.video.dispatchEvent(new Event('playing'));
+  eof.resolve({ done: true });
+  await settle();
+  assert.equal(f.sources[0].readyState, 'ended');
+  assert.equal(f.drawn(), 0);
+  assert.equal(f.video.classList.contains('show'), true);
+  f.video.dispatchEvent(new Event('ended'));
+  assert.equal(f.video.classList.contains('show'), false);
+  assert.equal(f.canvas.classList.contains('show'), true);
+  assert.equal(f.drawn(), 1);
+  f.pause();
 });
 
 test('old mobile bookmark uses session-bound fMP4 video and input and releases them on pause', async () => {
@@ -499,6 +577,125 @@ test('a changed desktop SPS with the same AVC profile waits for an IDR and resto
   await settle();
   assert.deepEqual(f.decodedChunks.map(frame => frame.type), ['key', 'key']);
   assert.deepEqual(Buffer.from(f.decodedChunks[1].data), framedH264(replacement, pps, key).subarray(4));
+  f.pause();
+});
+
+function latencyFixture() {
+  let now = 0, waiting;
+  const ack = deferred();
+  const f = fixture({ mobile: false, clock: { now: () => now }, reply: url => {
+    if (url.endsWith('/api/info')) return { ok: true, json: async () => ({ streamVersion: 2 }) };
+    if (url.endsWith('/api/idr')) return ack.promise;
+    return { ok: true, body: { getReader: () => ({
+      read: () => (waiting = deferred()).promise,
+      cancel: async () => waiting?.resolve({ done: true }),
+    }) } };
+  } });
+  f.api.startPlayback();
+  return {
+    f, ack,
+    async push(value, at) { now = at; waiting.resolve({ value }); await settle(); },
+    output(chunk, at) {
+      now = at;
+      let closed = false;
+      const frame = { timestamp: chunk.timestamp, displayWidth: 320, displayHeight: 180,
+        close() { assert.equal(closed, false); closed = true; } };
+      f.decoders[0].callbacks.output(frame);
+      assert.equal(closed, true);
+    },
+  };
+}
+
+test('WebCodecs recovers shallow aged backlog before IDR acknowledgment and never feeds broken deltas', async () => {
+  const test = latencyFixture(), { f } = test;
+  await settle();
+  const key = framedH264([0x67, 66, 192, 30], [0x68, 0xaa], [0x65, 0xf0]);
+  const delta = framedH264([0x41, 0xf0]);
+  f.decoders[0].decodeQueueSize = 0;
+  await test.push(key, 100);
+  test.output(f.decodedChunks[0], 115);
+  await test.push(delta, 200);
+  await test.push(delta, 550);
+  await test.push(delta, 600);
+  assert.deepEqual(f.decodedChunks.map(chunk => chunk.type), ['key', 'delta']);
+  assert.equal(f.requests.filter(req => req.url.endsWith('/api/idr')).length, 1);
+  await test.push(key, 620);
+  await test.push(delta, 660);
+  test.ack.resolve({ ok: true, json: async () => ({ ok: true }) });
+  await settle();
+  test.output(f.decodedChunks[1], 665); // output from before reset
+  test.output(f.decodedChunks[2], 670);
+  assert.equal(f.drawn(), 2);
+  assert.deepEqual(f.decodedChunks.map(chunk => chunk.type), ['key', 'delta', 'key', 'delta']);
+  assert.equal(f.window.__slVideoMetrics.ageRecoveries, 1);
+  assert.equal(f.window.__slVideoMetrics.skipped, 2);
+  f.pause();
+});
+
+test('WebCodecs does not draw obsolete outputs but keeps a late final static picture', async () => {
+  const test = latencyFixture(), { f } = test;
+  await settle();
+  const key = framedH264([0x67, 66, 192, 30], [0x68, 0xaa], [0x65, 0xf0]);
+  const delta = framedH264([0x41, 0xf0]);
+  await test.push(key, 100);
+  test.output(f.decodedChunks[0], 115);
+  await test.push(delta, 200);
+  await test.push(delta, 250);
+  test.output(f.decodedChunks[1], 750);
+  assert.equal(f.drawn(), 1);
+  assert.equal(f.window.__slVideoMetrics.staleOutputs, 1);
+  test.output(f.decodedChunks[2], 900);
+  assert.equal(f.drawn(), 2);
+  assert.equal(f.window.__slVideoMetrics.decoded, 3);
+  assert.equal(f.window.__slVideoMetrics.presented, 2);
+  f.pause();
+});
+
+test('an initial decode burst preserves the first key output while dependent deltas wait', async () => {
+  const test = latencyFixture(), { f } = test;
+  await settle();
+  const key = framedH264([0x67, 66, 192, 30], [0x68, 0xaa], [0x65, 0xf0]);
+  await test.push(key, 100);
+  f.decoders[0].decodeQueueSize = 6;
+  await test.push(framedH264([0x41, 0xf0]), 130);
+  assert.equal(f.decodedChunks.length, 1);
+  test.output(f.decodedChunks[0], 650);
+  assert.equal(f.drawn(), 1);
+  f.pause();
+});
+
+test('legacy Annex-B submits the final complete keyframe and waits for codec output on EOF', async () => {
+  const bytes = deferred(), eof = deferred();
+  let firstRead = true;
+  const f = fixture({ mobile: false, reply: url => {
+    if (url.endsWith('/api/info')) return { ok: true, json: async () => ({ streamVersion: 1 }) };
+    return { ok: true, body: { getReader: () => ({
+      read() {
+        if (!firstRead) return eof.promise;
+        firstRead = false;
+        return bytes.promise;
+      },
+      cancel: async () => eof.resolve({ done: true }),
+    }) } };
+  } });
+  f.api.startPlayback();
+  await settle();
+  const decoder = f.decoders[0];
+  const drain = deferred();
+  decoder.flush = () => drain.promise;
+  bytes.resolve({ value: framedH264([0x67, 66, 192, 30], [0x68, 0xaa], [0x65, 0xf0]).subarray(4) });
+  await settle();
+  assert.equal(f.decodedChunks.length, 0);
+  eof.resolve({ done: true });
+  await settle();
+  assert.equal(f.decodedChunks.length, 1);
+  assert.equal(decoder.state, 'configured');
+  decoder.callbacks.output({ timestamp: f.decodedChunks[0].timestamp, displayWidth: 320, displayHeight: 180, close() {} });
+  drain.resolve();
+  await settle();
+  assert.equal(decoder.state, 'closed');
+  assert.equal(f.drawn(), 1);
+  assert.equal(f.canvas.classList.contains('show'), true);
   f.pause();
 });
 

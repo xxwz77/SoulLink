@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="LanAgentLogsCheck.cs" />
+    <Compile Include="..\..\Services\LanAgentLogs.cs" />
+    <Compile Include="..\..\Services\LanBgiLogName.cs" />
+    <Compile Include="..\..\Services\BgiLogParser.cs" />
+    <Compile Include="..\..\Services\BgiLogReadCursor.cs" />
+  </ItemGroup>
+</Project>

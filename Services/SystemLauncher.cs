@@ -40,6 +40,9 @@ namespace SoulLink.Services
             public string Message { get; set; } = "";
             public long ElapsedMs { get; set; }
             public bool SessionMismatch { get; set; }
+            public bool ViaBroker { get; set; }
+            public string DispatchRoute { get; set; } = "";
+            internal long LaunchFileTime { get; set; }
 
             public static Result Fail(string msg) => new Result { Ok = false, Message = msg };
         }
@@ -57,6 +60,10 @@ namespace SoulLink.Services
             public bool RequireElevated { get; set; } = true;
             public string ExpectedOwnerSid { get; set; } = "";
             public string Nonce { get; set; } = "";
+            [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+            public bool CaptureLaunchTime { get; set; }
+            [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+            public long LaunchFileTime { get; set; }
 
             /// <summary>
             /// 追加给目标进程的环境变量（会覆盖同名项）。
@@ -157,19 +164,34 @@ namespace SoulLink.Services
         private static readonly System.Threading.SemaphoreSlim LaunchGate =
             new System.Threading.SemaphoreSlim(1, 1);
 
+        // Installed modules bind to the exact signature of the host they were compiled against.
+        public static Task<Result> LaunchAsync(int sessionId, string exePath, string arguments,
+            string workingDir, bool interactive, string? bootstrapExe, CancellationToken ct,
+            Dictionary<string, string>? env, string expectedOwnerSid)
+            => LaunchAsync(sessionId, exePath, arguments, workingDir, interactive, bootstrapExe, ct, env, expectedOwnerSid, false, null);
+
+        public static Task<Result> LaunchAsync(int sessionId, string exePath, string arguments,
+            string workingDir, bool interactive, string? bootstrapExe, CancellationToken ct,
+            Dictionary<string, string>? env, string expectedOwnerSid, bool bringToForeground)
+            => LaunchAsync(sessionId, exePath, arguments, workingDir, interactive, bootstrapExe, ct, env, expectedOwnerSid, bringToForeground, null);
+
         public static async Task<Result> LaunchAsync(int sessionId, string exePath, string arguments,
             string workingDir = "", bool interactive = true, string? bootstrapExe = null,
-            CancellationToken ct = default, Dictionary<string, string>? env = null, string expectedOwnerSid = "")
+            CancellationToken ct = default, Dictionary<string, string>? env = null, string expectedOwnerSid = "",
+            bool bringToForeground = false, SoulLink.Models.ProgramLaunchMode? launchMode = null)
             => await LaunchGuardedAsync(sessionId, exePath, arguments, workingDir, interactive, bootstrapExe,
-                ct, env, expectedOwnerSid, verifyPrimary: false, authorize: null).ConfigureAwait(false);
+                ct, env, expectedOwnerSid, verifyPrimary: false, authorize: null, bringToForeground, launchMode).ConfigureAwait(false);
 
         internal static Task<Result> LaunchQuickActionAsync(int sessionId, string ownerSid, bool primary,
-            string exePath, string arguments, string workingDir, CancellationToken ct, Func<bool>? authorize)
-            => LaunchGuardedAsync(sessionId, exePath, arguments, workingDir, true, null, ct, null, ownerSid, primary, authorize);
+            string exePath, string arguments, string workingDir, CancellationToken ct, Func<bool>? authorize,
+            bool bringToForeground = false, SoulLink.Models.ProgramLaunchMode? launchMode = null)
+            => LaunchGuardedAsync(sessionId, exePath, arguments, workingDir, true, null, ct, null, ownerSid, primary,
+                authorize, bringToForeground, launchMode);
 
         private static async Task<Result> LaunchGuardedAsync(int sessionId, string exePath, string arguments,
             string workingDir, bool interactive, string? bootstrapExe, CancellationToken ct,
-            Dictionary<string, string>? env, string expectedOwnerSid, bool verifyPrimary, Func<bool>? authorize)
+            Dictionary<string, string>? env, string expectedOwnerSid, bool verifyPrimary, Func<bool>? authorize,
+            bool bringToForeground, SoulLink.Models.ProgramLaunchMode? launchMode)
         {
             if (!verifyPrimary && AccountScope.OnlyAutomationAccounts())
             {
@@ -181,21 +203,56 @@ namespace SoulLink.Services
             if (authorize?.Invoke() == false) return Result.Fail(QuickActionPlan.AuthorizationChangedMessage);
             if (verifyPrimary && !QuickActionPlan.MatchesCurrentPrimarySession(sessionId, expectedOwnerSid))
                 return Result.Fail("无法确认本机主会话，已取消启动。");
+            if (launchMode.HasValue && (!Enum.IsDefined(launchMode.Value) || !interactive || bootstrapExe != null ||
+                env is { Count: > 0 })) return Result.Fail("程序启动方式和执行上下文不匹配。");
+            var desktopProgram = launchMode.HasValue && !IsBatchFile(exePath)
+                ? SessionProgramDispatch.Prepare(sessionId, expectedOwnerSid, exePath, arguments, workingDir, launchMode.Value)
+                : null;
+            if (launchMode.HasValue && !IsBatchFile(exePath) && desktopProgram == null)
+                return Result.Fail("无法确认目标 Windows 桌面或本机程序路径。");
             if (Path.GetFileName(exePath).Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase))
             {
                 var guard = await BgiStartGuard.BeforeStartAsync(sessionId, exePath, ct, authorize: authorize).ConfigureAwait(false);
                 if (!guard.Ok) return Result.Fail(guard.Message);
             }
+            if (desktopProgram != null)
+                return await SessionProgramDispatch.RunAsync(desktopProgram, () => authorize?.Invoke() != false &&
+                    (!verifyPrimary || QuickActionPlan.MatchesCurrentPrimarySession(sessionId, expectedOwnerSid)), ct).ConfigureAwait(false);
+            if (IsElevated && interactive && bootstrapExe == null && env is not { Count: > 0 }
+                && expectedOwnerSid.Length > 0 && BrokerProgramProtocol.IsOrdinaryExecutable(exePath)
+                && string.Equals(workingDir, Path.GetDirectoryName(exePath), StringComparison.OrdinalIgnoreCase)
+                && RelayClient.FindBySession(sessionId) is { } relay)
+            {
+                if (authorize?.Invoke() == false) return Result.Fail(QuickActionPlan.AuthorizationChangedMessage);
+                var broker = await relay.TryLaunchOrdinaryProgramAsync(expectedOwnerSid, exePath, arguments, ct, authorize).ConfigureAwait(false);
+                if (broker != null)
+                    return new Result { Ok = broker.Code == BrokerProgramProtocol.Launched && broker.Pid > 0,
+                        Message = broker.Message, Pid = broker.Pid, ElapsedMs = broker.ElapsedMs, ViaBroker = true };
+            }
+
+            // The legacy bootstrap returns a creation time captured from its own process handle.
+            // The current Broker reply only carries a PID and does not authorize a focus handoff.
+            var desktop = bringToForeground && interactive && bootstrapExe == null && env is not { Count: > 0 } &&
+                sessionId == SessionService.CurrentSessionId &&
+                string.Equals(Path.GetExtension(exePath.Trim().Trim('"')), ".exe", StringComparison.OrdinalIgnoreCase)
+                ? LaunchForeground.CaptureDesktop(sessionId, expectedOwnerSid) : null;
             await LaunchGate.WaitAsync(ct).ConfigureAwait(false);
+            Result result;
             try
             {
                 if (authorize?.Invoke() == false) return Result.Fail(QuickActionPlan.AuthorizationChangedMessage);
                 if (verifyPrimary && !QuickActionPlan.MatchesCurrentPrimarySession(sessionId, expectedOwnerSid))
                     return Result.Fail("本机主会话已变化，已取消启动。");
-                return await LaunchCoreAsync(sessionId, exePath, arguments, workingDir,
-                    interactive, bootstrapExe, ct, env, expectedOwnerSid, authorize).ConfigureAwait(false);
+                result = await LaunchCoreAsync(sessionId, exePath, arguments, workingDir, interactive, bootstrapExe,
+                    ct, env, expectedOwnerSid, authorize, captureLaunchTime: desktop != null).ConfigureAwait(false);
             }
             finally { LaunchGate.Release(); }
+
+            if (result.Ok && result.LaunchFileTime > 0 && desktop != null && !ct.IsCancellationRequested)
+                await Task.Run(() => LaunchForeground.Activate(result.Pid, result.LaunchFileTime, desktop, ct, authorize))
+                    .ConfigureAwait(false);
+            if (launchMode.HasValue && IsBatchFile(exePath)) result.DispatchRoute = "隐藏 BAT";
+            return result;
         }
 
         // Editor preflight runs inside LaunchGate. The legacy guard would clear a newly
@@ -297,7 +354,8 @@ namespace SoulLink.Services
 
         private static async Task<Result> LaunchCoreAsync(int sessionId, string exePath, string arguments,
             string workingDir, bool interactive, string? bootstrapExe, CancellationToken ct,
-            Dictionary<string, string>? env = null, string expectedOwnerSid = "", Func<bool>? authorize = null)
+            Dictionary<string, string>? env = null, string expectedOwnerSid = "", Func<bool>? authorize = null,
+            bool captureLaunchTime = false)
         {
             ct.ThrowIfCancellationRequested();
             var sw = Stopwatch.StartNew();
@@ -333,6 +391,7 @@ namespace SoulLink.Services
                 RequireElevated = true,
                 ExpectedOwnerSid = expectedOwnerSid,
                 ResultPath = resultPath,
+                CaptureLaunchTime = captureLaunchTime,
                 Env = env ?? new Dictionary<string, string>()
             };
 
@@ -407,7 +466,8 @@ namespace SoulLink.Services
                         int pid = parts.Length > 1 && int.TryParse(parts[1], out int p) ? p : 0;
                         string note = parts.Length > 2 ? parts[2] : "";
                         sw.Stop();
-                        return new Result { Ok = true, Pid = pid, Message = note, ElapsedMs = sw.ElapsedMilliseconds };
+                        return new Result { Ok = true, Pid = pid, Message = note, ElapsedMs = sw.ElapsedMilliseconds,
+                            LaunchFileTime = captureLaunchTime ? res.LaunchFileTime : 0 };
                     }
 
                     sw.Stop();
@@ -611,6 +671,73 @@ namespace SoulLink.Services
             var r = LaunchAsUser(job); return new Result { Ok = r.ok, Pid = r.pid, Message = r.message };
         }
 
+        /// <summary>Only the Broker's registered-agent endpoint calls this with an authenticated request.</summary>
+        internal static BrokerProgramProtocol.Reply LaunchOrdinaryProgramFromBroker(BrokerProgramProtocol.Request request)
+        {
+            using var current = Process.GetCurrentProcess();
+            if (current.SessionId != 0 || BrokerSecurity.InspectProcess(current.Id).Sid != BrokerSecurity.SystemSid
+                || !BrokerInstall.IsFixedTestPath(ResolveSelfExe()) || !BrokerProgramProtocol.IsValidRequest(request)
+                || request.Operation != BrokerProgramProtocol.StartCommand)
+                return new(request.Id, BrokerProgramProtocol.Denied, "普通程序启动请求未经授权。");
+
+            var elapsed = Stopwatch.StartNew();
+            EnablePrivileges();
+            if (!WTSQueryUserToken((uint)request.SessionId, out IntPtr token))
+                return new(request.Id, BrokerProgramProtocol.Denied, "目标会话已注销或无法取得登录令牌。");
+            IntPtr env = IntPtr.Zero, command = IntPtr.Zero, workDir = IntPtr.Zero, desktop = IntPtr.Zero;
+            try
+            {
+                if (BrokerSecurity.ReadUserSid(token) != request.OwnerSid || request.OwnerSid == BrokerSecurity.SystemSid
+                    || !GetTokenInformation(token, TokenSessionId, out int tokenSession, sizeof(int), out _)
+                    || tokenSession != request.SessionId)
+                    return new(request.Id, BrokerProgramProtocol.Denied, "目标会话的登录用户已变化。");
+                if (BrokerSecurity.TokenElevation(token))
+                    return new(request.Id, BrokerProgramProtocol.Legacy, "目标会话没有可用的未提权登录令牌。");
+                if (!CreateEnvironmentBlock(out env, token, false))
+                    return new(request.Id, BrokerProgramProtocol.Denied, "无法创建目标账号的环境。");
+
+                var args = string.IsNullOrWhiteSpace(request.Arguments) ? "" : " " + request.Arguments.Trim();
+                command = Marshal.StringToHGlobalUni(QuoteArg(request.ExePath) + args);
+                workDir = Marshal.StringToHGlobalUni(Path.GetDirectoryName(request.ExePath));
+                desktop = Marshal.StringToHGlobalUni(@"winsta0\default");
+                var startup = new STARTUPINFO { cb = Marshal.SizeOf<STARTUPINFO>(), lpDesktop = desktop };
+
+                // Resolve the image and working directory with the target user's file permissions.
+                if (!ImpersonateLoggedOnUser(token))
+                    return new(request.Id, BrokerProgramProtocol.Denied, "无法以目标用户访问程序文件。");
+                PROCESS_INFORMATION process;
+                int error = 0;
+                try
+                {
+                    if (!CreateProcessAsUser(token, request.ExePath, command, IntPtr.Zero, IntPtr.Zero, false,
+                        CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE, env, workDir, ref startup, out process))
+                        error = Marshal.GetLastWin32Error();
+                }
+                finally
+                {
+                    if (!RevertToSelf()) Environment.FailFast("Broker could not revert target-user impersonation.");
+                }
+                if (error == 740)
+                    return new(request.Id, BrokerProgramProtocol.Legacy, "目标程序要求提升权限。");
+                if (error != 0)
+                    return new(request.Id, BrokerProgramProtocol.Denied, "目标用户无法启动此程序（Windows " + error + "）。");
+                if (process.dwProcessId <= 0)
+                    return new(request.Id, BrokerProgramProtocol.Unknown, BrokerProgramProtocol.UnconfirmedMessage);
+
+                CloseHandle(process.hThread);
+                CloseHandle(process.hProcess);
+                return new(request.Id, BrokerProgramProtocol.Launched, "已由 Broker 启动程序。", process.dwProcessId, elapsed.ElapsedMilliseconds);
+            }
+            finally
+            {
+                CloseHandle(token);
+                if (env != IntPtr.Zero) DestroyEnvironmentBlock(env);
+                if (command != IntPtr.Zero) Marshal.FreeHGlobal(command);
+                if (workDir != IntPtr.Zero) Marshal.FreeHGlobal(workDir);
+                if (desktop != IntPtr.Zero) Marshal.FreeHGlobal(desktop);
+            }
+        }
+
         /// <summary>
         /// 目标会话是否在线：返回 null 表示 Active 且用户匹配；否则返回可直接展示的失败原因。
         ///
@@ -720,7 +847,8 @@ namespace SoulLink.Services
             try
             {
                 var (ok, pid, message) = LaunchAsUser(job);
-                WriteResult(job.ResultPath, ok ? ("OK|" + pid + "|" + message) : message, pid);
+                WriteResult(job.ResultPath, ok ? ("OK|" + pid + "|" + message) : message, pid,
+                    ok ? job.LaunchFileTime : 0);
                 return ok ? 0 : 5;
             }
             catch (Exception ex)
@@ -730,7 +858,7 @@ namespace SoulLink.Services
             }
         }
 
-        private static void WriteResult(string path, string payload, int pid)
+        private static void WriteResult(string path, string payload, int pid, long launchFileTime = 0)
         {
             if (string.IsNullOrWhiteSpace(path)) return;
             try
@@ -740,6 +868,7 @@ namespace SoulLink.Services
                 if (payload.StartsWith("OK|", StringComparison.Ordinal)) res.Arguments = payload;
                 else res.ExePath = payload;
                 res.SessionId = pid;
+                res.LaunchFileTime = launchFileTime;
 
                 string tmp = path + ".tmp";
                 File.WriteAllText(tmp, JsonSerializer.Serialize(res), new UTF8Encoding(false));
@@ -915,6 +1044,7 @@ namespace SoulLink.Services
                 si.lpDesktop = desktop;
 
                 var flags = CREATE_UNICODE_ENVIRONMENT;
+                // Hide the interpreter's console without setting SW_HIDE, which could also hide a GUI it starts.
                 if (batch) flags |= CREATE_NO_WINDOW | CREATE_SUSPENDED;
                 else if (job.Interactive) flags |= CREATE_NEW_CONSOLE;
 
@@ -950,7 +1080,8 @@ namespace SoulLink.Services
                         try
                         {
                             var target = BrokerSecurity.InspectProcess(newPid);
-                            if (target.SessionId != job.SessionId || !target.Elevated || !target.Administrator)
+                            if (target.SessionId != job.SessionId || !target.Elevated || !target.Administrator ||
+                                job.ExpectedOwnerSid.Length > 0 && target.Sid != job.ExpectedOwnerSid)
                             {
                                 TerminateProcess(pi.hProcess, 5);
                                 return (false, newPid, "目标程序未通过管理员、会话或身份校验，已终止。");
@@ -962,6 +1093,9 @@ namespace SoulLink.Services
                             return (false, newPid, "目标程序身份校验失败，已终止：" + ex.Message);
                         }
                     }
+                    if (job.CaptureLaunchTime && job.Interactive && job.RequireElevated && !batch &&
+                        GetProcessTimes(pi.hProcess, out long launchFileTime, out _, out _, out _))
+                        job.LaunchFileTime = launchFileTime;
                     // 短脚本可能立即退出，先完成进程身份校验再运行。
                     if (batch && ResumeThread(pi.hThread) == uint.MaxValue)
                     {
@@ -1003,6 +1137,10 @@ namespace SoulLink.Services
                 if (desktop != IntPtr.Zero) Marshal.FreeHGlobal(desktop);
             }
         }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
 
         // ── 结束进程（管理员 + SeDebugPrivilege 即可跨会话） ─────────────────
 
@@ -1102,9 +1240,12 @@ namespace SoulLink.Services
 
         private static string QuoteArg(string s) => "\"" + (s ?? "").Trim('"') + "\"";
 
-        private static bool IsBatchFile(string path)
-            => Path.GetExtension(path).Equals(".bat", StringComparison.OrdinalIgnoreCase)
-                || Path.GetExtension(path).Equals(".cmd", StringComparison.OrdinalIgnoreCase);
+        internal static bool IsBatchFile(string? path)
+        {
+            string? extension = Path.GetExtension(path?.Trim().Trim('"'));
+            return string.Equals(extension, ".bat", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(extension, ".cmd", StringComparison.OrdinalIgnoreCase);
+        }
 
         private static string Shorten(string s)
         {
@@ -1191,6 +1332,10 @@ namespace SoulLink.Services
         [DllImport("userenv.dll", SetLastError = true)]
         private static extern bool DestroyEnvironmentBlock(IntPtr env);
         [DllImport("advapi32.dll", SetLastError = true)] private static extern bool SetTokenInformation(IntPtr token, TOKEN_INFORMATION_CLASS cls, ref int value, int length);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetTokenInformation(IntPtr token, TOKEN_INFORMATION_CLASS cls, out int info, int size, out int returned);
+        [DllImport("advapi32.dll", SetLastError = true)] private static extern bool ImpersonateLoggedOnUser(IntPtr token);
+        [DllImport("advapi32.dll", SetLastError = true)] private static extern bool RevertToSelf();
         [DllImport("kernel32.dll")] private static extern bool TerminateProcess(IntPtr process, uint code);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern uint ResumeThread(IntPtr thread);
         [DllImport("wtsapi32.dll", SetLastError = true)]

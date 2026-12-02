@@ -9,6 +9,7 @@ namespace SoulLink.Plugins.Notifications;
 
 internal static class ChannelProvider
 {
+    internal const int MaxFlowScreenshotBytes = 0;
     public static string Id => "notify-dingtalk";
     public static string Name => "钉钉";
     public static ChannelField[] Fields =>
@@ -45,7 +46,7 @@ internal static class ChannelProvider
         using var response = await c.Http.PostAsJsonAsync(endpoint.Uri, new
         {
             msgtype = "text",
-            text = new { content = string.IsNullOrWhiteSpace(body) ? title : title + "\n\n" + body },
+            text = new { content = c.HasBody(body) ? title + "\n\n" + body : title },
             at = new { atUserIds = Array.Empty<string>(), isAtAll = false },
         }, ct).ConfigureAwait(false);
         var result = await ChannelContext.ReadJsonAsync(response, ct).ConfigureAwait(false);

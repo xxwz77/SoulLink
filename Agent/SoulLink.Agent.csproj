@@ -27,7 +27,7 @@
          主程序升版不触发 agent 重铺；agent 行为变了才 +1。
          这个版本通过 FileVersion 与同目录 SoulLink.Agent.version 暴露，
          主程序用自己编译进的 <AgentVersion> 与之比对。 -->
-    <Version>1.0.15</Version>
+    <Version>1.0.24</Version>
     <FileVersion>$(Version).0</FileVersion>
     <AssemblyVersion>$(Version).0</AssemblyVersion>
     <AssemblyTitle>SoulLink 注入代理</AssemblyTitle>
@@ -37,6 +37,18 @@
 
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="LanAgent.cs" />
+    <Compile Include="LanDiagnostics.cs" />
+    <Compile Include="LanDiagnosticsWindow.cs" />
+    <Compile Include="LanAgentConfiguration.cs" />
+    <Compile Include="LanAgentConnection.cs" />
+    <Compile Include="LanAgentLogFeed.cs" />
+    <Compile Include="LanAgentPrograms.cs" />
+    <Compile Include="LanAgentRdpLogoff.cs" />
+    <Compile Include="../Services/RdpSessionOperation.cs" Link="Services/RdpSessionOperation.cs" />
+    <Compile Include="../Services/WtsSessionQuery.cs" Link="Services/WtsSessionQuery.cs" />
+    <Compile Include="../Services/BgiLogReadCursor.cs" Link="Services/BgiLogReadCursor.cs" />
+    <Compile Include="../Services/LanBgiLogName.cs" Link="Services/LanBgiLogName.cs" />
     <!-- Relay 源文件（引用，不复制，避免双份维护） -->
     <Compile Include="../Relay/AgentSecurity.cs" Link="Relay/AgentSecurity.cs" />
     <Compile Include="../Relay/IScreenCapture.cs" Link="Relay/IScreenCapture.cs" />
@@ -49,6 +61,11 @@
     <Compile Include="../Relay/StreamHealthSnapshot.cs" Link="Relay/StreamHealthSnapshot.cs" />
     <Compile Include="../Relay/ViewerFrameQueue.cs" Link="Relay/ViewerFrameQueue.cs" />
     <Compile Include="../Relay/RelayAgent.cs" Link="Relay/RelayAgent.cs" />
+    <Compile Include="../Relay/SessionExplorer.cs" Link="Relay/SessionExplorer.cs" />
+    <Compile Include="../Relay/BgiSessionLaunch.cs" Link="Relay/BgiSessionLaunch.cs" />
+    <Compile Include="../Relay/SessionProgramLaunch.cs" Link="Relay/SessionProgramLaunch.cs" />
+    <Compile Include="../Services/LaunchForeground.cs" Link="Services/LaunchForeground.cs" />
+    <Compile Include="../Services/BgiTaskArguments.cs" Link="Services/BgiTaskArguments.cs" />
     <Compile Include="../Relay/RdpDropDestination.cs" Link="Relay/RdpDropDestination.cs" />
     <Compile Include="../Relay/RdpFileDropReceiver.cs" Link="Relay/RdpFileDropReceiver.cs" />
     <Compile Include="../Services/BgiQueuePipe.cs" Link="Services/BgiQueuePipe.cs" />
@@ -69,6 +86,7 @@
     <Compile Include="../Services/GpuColorConverter.cs" Link="Services/GpuColorConverter.cs" />
     <Compile Include="../Services/Mp4Writer.cs" Link="Services/Mp4Writer.cs" />
     <Compile Include="../Services/BrokerArguments.cs" Link="Services/BrokerArguments.cs" />
+    <Compile Include="../Services/BrokerProgramProtocol.cs" Link="Services/BrokerProgramProtocol.cs" />
     <Compile Include="../Services/ManualAgent.cs" Link="Services/ManualAgent.cs" />
     <Compile Include="../Services/ManifestPatcher.cs" Link="Services/ManifestPatcher.cs" />
     <Compile Include="../Services/WebDirect.cs" Link="Services/WebDirect.cs" />

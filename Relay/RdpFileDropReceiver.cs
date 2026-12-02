@@ -6,6 +6,7 @@ using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
@@ -40,8 +41,7 @@ internal static class RdpFileDropReceiver
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(relayLifetime);
         deadline.CancelAfter(RdpFileDropProtocol.TransferLimit);
         var ct = deadline.Token;
-        using var pipe = new NamedPipeClientStream(".", endpoint, PipeDirection.InOut, PipeOptions.Asynchronous,
-            TokenImpersonationLevel.Identification);
+        using var pipe = CreateDropConnection(endpoint);
         try
         {
             await pipe.ConnectAsync(5000, ct).ConfigureAwait(false);
@@ -63,11 +63,10 @@ internal static class RdpFileDropReceiver
 
             using var standardToken = RdpFileDropProtocol.OpenDesktopToken(expectedUser, sessionId);
             string destination = RdpDropDestination.Resolve(x, y);
-            ct.ThrowIfCancellationRequested();
-            await BgiQueuePipe.WriteAsync(pipe, new RdpFileDropProtocol.Frame("ready"), ct).ConfigureAwait(false);
-            await WindowsIdentity.RunImpersonatedAsync(standardToken, () => StoreAsync(pipe, destination, ct))
-                .ConfigureAwait(false);
-            await BgiQueuePipe.WriteAsync(pipe, new RdpFileDropProtocol.Frame("done", destination), ct).ConfigureAwait(false);
+            string? stored = await WindowsIdentity.RunImpersonatedAsync(standardToken,
+                () => ReceiveApprovedAsync(pipe, destination, RdpDropDestination.RequireInputDesktop, ct)).ConfigureAwait(false);
+            if (stored != null)
+                await BgiQueuePipe.WriteAsync(pipe, new RdpFileDropProtocol.Frame("done", stored), ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -84,23 +83,66 @@ internal static class RdpFileDropReceiver
         }
     }
 
+    internal static NamedPipeClientStream CreateDropConnection(string endpoint)
+        => new(".", endpoint, PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize, PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Identification, HandleInheritability.None);
+
+    internal static async Task<string?> ReceiveApprovedAsync(Stream pipe, string destination, Action validateDesktop,
+        CancellationToken ct)
+    {
+        using var pin = OpenDestination(destination, ct, out string displayPath);
+        validateDesktop();
+        using (var approval = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            approval.CancelAfter(RdpFileDropProtocol.ApprovalLimit);
+            await BgiQueuePipe.WriteAsync(pipe, new RdpFileDropProtocol.Frame("destination", displayPath), approval.Token)
+                .ConfigureAwait(false);
+            var response = await BgiQueuePipe.ReadAsync<RdpFileDropProtocol.Frame>(pipe, approval.Token).ConfigureAwait(false);
+            if (response == new RdpFileDropProtocol.Frame("cancel")) return null;
+            if (response != new RdpFileDropProtocol.Frame("approve", displayPath))
+                throw new InvalidDataException("拖放目录未经确认。");
+        }
+        ct.ThrowIfCancellationRequested();
+        validateDesktop();
+        await BgiQueuePipe.WriteAsync(pipe, new RdpFileDropProtocol.Frame("ready"), ct).ConfigureAwait(false);
+        await StorePinnedAsync(pipe, pin, validateDesktop, ct).ConfigureAwait(false);
+        return displayPath;
+    }
+
     internal static async Task StoreAsync(Stream input, string destination, CancellationToken ct)
+    {
+        using var pin = OpenDestination(destination, ct, out _);
+        await StorePinnedAsync(input, pin, null, ct).ConfigureAwait(false);
+    }
+
+    private static DirectoryPin OpenDestination(string destination, CancellationToken ct, out string displayPath)
     {
         ct.ThrowIfCancellationRequested();
         if (!RdpFileDropProtocol.IsDrivePath(destination) || !RdpFileDropProtocol.IsLocalDrive(destination[..3]))
             throw new IOException("拖放目标不是可用的 Windows 文件夹。");
-        destination = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination));
-        using var destinationPin = new DirectoryPin();
-        destinationPin.Add(destination[..3]);
-        string parent = destination[..3];
-        foreach (string name in destination[3..].Split('\\', StringSplitOptions.RemoveEmptyEntries))
+        string fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination));
+        var pin = new DirectoryPin();
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            if (!RdpFileDropProtocol.IsSafeName(name)) throw new IOException("拖放目标路径无效。");
-            parent = Path.Combine(parent, name);
-            destinationPin.Add(parent);
+            pin.AddRoot(fullPath[..3]);
+            foreach (string name in fullPath[3..].Split('\\', StringSplitOptions.RemoveEmptyEntries))
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!RdpFileDropProtocol.IsSafeName(name)) throw new IOException("拖放目标路径无效。");
+                pin.AddRelative(name);
+            }
+            displayPath = pin.GetPath(useVolumeGuid: false);
+            pin.VolumePath = pin.GetPath(useVolumeGuid: true);
+            return pin;
         }
+        catch { pin.Dispose(); throw; }
+    }
 
+    private static async Task StorePinnedAsync(Stream input, DirectoryPin destinationPin, Action? validateDesktop,
+        CancellationToken ct)
+    {
+        // Keep staging, final moves and cleanup on the pinned volume if a drive letter is remapped.
+        string destination = destinationPin.VolumePath;
         var frame = await BgiQueuePipe.ReadAsync<RdpFileDropProtocol.Frame>(input, ct).ConfigureAwait(false);
         if (frame.Kind is not ("folder" or "file"))
             throw new InvalidDataException("文件拖放包含无效指令。");
@@ -133,6 +175,7 @@ internal static class RdpFileDropReceiver
                 frame = await BgiQueuePipe.ReadAsync<RdpFileDropProtocol.Frame>(input, ct).ConfigureAwait(false);
             }
 
+            validateDesktop?.Invoke();
             foreach (string name in roots)
             {
                 ct.ThrowIfCancellationRequested();
@@ -192,15 +235,43 @@ internal static class RdpFileDropReceiver
         private readonly Stack<SafeFileHandle> _handles = new();
 
         internal SafeFileHandle Current => _handles.Peek();
+        internal string VolumePath { get; set; } = "";
 
         internal void Push(SafeFileHandle handle) => _handles.Push(handle);
 
-        internal void Add(string path)
+        internal void AddRoot(string path)
         {
             const uint listDirectoryAndReadAttributes = 0x81, shareReadAndWrite = 3, openExisting = 3;
             const uint openReparsePointAndDirectory = 0x02200000;
             var handle = CreateFileW(RdpFileDropProtocol.ExtendedPath(path), listDirectoryAndReadAttributes, shareReadAndWrite,
                 IntPtr.Zero, openExisting, openReparsePointAndDirectory, IntPtr.Zero);
+            AddChecked(handle);
+        }
+
+        internal void AddRelative(string name) => AddChecked(RdpFileDropFileSystem.OpenDirectory(Current, name));
+
+        internal string GetPath(bool useVolumeGuid)
+        {
+            var path = new StringBuilder(1024);
+            uint flags = useVolumeGuid ? 1u : 0u; // VOLUME_NAME_GUID or VOLUME_NAME_DOS
+            uint length = GetFinalPathNameByHandleW(Current, path, (uint)path.Capacity, flags);
+            if (length >= path.Capacity && length <= 32768)
+            {
+                path.EnsureCapacity((int)length + 1);
+                length = GetFinalPathNameByHandleW(Current, path, (uint)path.Capacity, flags);
+            }
+            if (length == 0 || length >= path.Capacity)
+                throw new IOException("无法确认拖放目标的本机目录。");
+            string value = path.ToString();
+            if (useVolumeGuid && value.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase))
+                return value;
+            if (!useVolumeGuid && value.StartsWith(@"\\?\", StringComparison.Ordinal) && RdpFileDropProtocol.IsDrivePath(value[4..]))
+                return Path.TrimEndingDirectorySeparator(value[4..]);
+            throw new IOException("无法确认拖放目标的本机目录。");
+        }
+
+        private void AddChecked(SafeFileHandle handle)
+        {
             if (handle.IsInvalid || !GetFileInformationByHandleEx(handle, 9, out var info, Marshal.SizeOf<AttributeTagInfo>()) ||
                 (info.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
             {
@@ -229,6 +300,9 @@ internal static class RdpFileDropReceiver
     private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr attributes,
         uint creation, uint flags, IntPtr template);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint capacity, uint flags);
+
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass,
@@ -245,6 +319,10 @@ internal static class RdpFileDropFileSystem
     internal static SafeFileHandle OpenSource(SafeFileHandle parent, string name)
         => OpenRelative(parent, name, ReadFile, ShareReadAndWrite, OpenExisting, Synchronous,
             "无法按普通权限读取拖放项目或路径经过链接：");
+
+    internal static SafeFileHandle OpenDirectory(SafeFileHandle parent, string name)
+        => OpenRelative(parent, name, ReadDirectory, ShareReadAndWrite, OpenExisting, DirectoryFile | Synchronous,
+            "拖放目标包含链接、无法访问或已经更改：");
 
     internal static SafeFileHandle CreateDirectory(SafeFileHandle parent, string name)
         => OpenRelative(parent, name, ReadDirectory, ShareReadAndWrite, Create, DirectoryFile | Synchronous,
@@ -318,7 +396,9 @@ internal static class RdpFileDropFileSystem
 
 internal static class RdpFileDropProtocol
 {
+    internal const string PreviewCommand = "rdpFileDropPreview";
     internal const int BufferSize = 128 * 1024, MaxRoots = 512, MaxDepth = 64;
+    internal static readonly TimeSpan ApprovalLimit = TimeSpan.FromMinutes(1);
     internal static readonly TimeSpan TransferLimit = TimeSpan.FromHours(1);
     private const long MaxBytes = 64L * 1024 * 1024 * 1024;
     private const int MaxEntries = 100_000;
@@ -481,7 +561,7 @@ internal static class RdpFileDropProtocol
         });
     }
 
-    private static SafeAccessTokenHandle CreateOrdinaryToken(SafeAccessTokenHandle original,
+    internal static SafeAccessTokenHandle CreateOrdinaryToken(SafeAccessTokenHandle original,
         bool restrictCallerDirectly = false)
     {
         const string unavailable = "无法限制当前桌面账号的管理员权限，已取消文件拖放。";

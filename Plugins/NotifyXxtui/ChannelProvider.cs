@@ -5,6 +5,7 @@ namespace SoulLink.Plugins.Notifications;
 
 internal static class ChannelProvider
 {
+    internal const int MaxFlowScreenshotBytes = 0;
     private static readonly HashSet<string> SupportedChannels = new(StringComparer.Ordinal)
     {
         "WX_MP", "WX_QY_ROBOT", "DING_ROBOT", "BARK", "SMS_VOICE", "EMAIL", "FEI_SHU_ROBOT", "CUSTOM_HTTP"
@@ -30,6 +31,8 @@ internal static class ChannelProvider
             .Select(channel => channel.ToUpperInvariant()).Distinct(StringComparer.Ordinal).ToArray();
         if (channels.Any(channel => !SupportedChannels.Contains(channel)))
             throw new InvalidOperationException("xxtui 渠道应为 WX_MP、WX_QY_ROBOT、DING_ROBOT、BARK、SMS_VOICE、EMAIL、FEI_SHU_ROBOT 或 CUSTOM_HTTP。");
+        if (c.IsFlowNotification && (title.Length > 20 || body.Length > 4000))
+            throw new InvalidOperationException("通知标题或正文超过 xxtui 的 20／4000 字符限制，未发送。");
 
         using var content = new FormUrlEncodedContent(new Dictionary<string, string>
         {

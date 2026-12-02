@@ -3,7 +3,7 @@
     <TargetFramework>net11.0</TargetFramework>
     <PackageType>Template</PackageType>
     <PackageId>SoulLink.ModuleTemplates</PackageId>
-    <Version>1.0.0</Version>
+    <Version>1.2.0</Version>
     <Authors>SoulLink</Authors>
     <Description>Project template for a SoulLink desktop module with a declarative status page.</Description>
     <PackageTags>SoulLink;modules;dotnet-new;templates</PackageTags>

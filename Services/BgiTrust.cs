@@ -44,11 +44,16 @@ internal static class BgiTrust
         string? id = null;
         try
         {
-            var reply = await RemoteLink.TrustRequestAsync("claim/" + device, new { }, ct).ConfigureAwait(false);
+            var reply = await RemoteLink.TrustRequestAsync("claim/" + device + "?logs=1", new { }, ct).ConfigureAwait(false);
             if (reply.GetProperty("job") is not { ValueKind: JsonValueKind.Object } job) return;
             id = job.GetProperty("id").GetString();
             if (!RemoteLink.IsIdentifier(id)) return;
             var account = job.GetProperty("target").GetString()!;
+            if (job.TryGetProperty("kind", out var kind) && kind.GetString() == "logs")
+            {
+                await BgiTrustLogs.SendAsync(device, id, account, job.GetProperty("day").GetString(), ct).ConfigureAwait(false);
+                return;
+            }
             string version = job.GetProperty("version").GetString()!;
             var url = new Uri(job.GetProperty("url").GetString()!, UriKind.Absolute);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);

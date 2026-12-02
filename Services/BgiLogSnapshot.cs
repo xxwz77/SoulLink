@@ -46,6 +46,8 @@ namespace SoulLink.Services
 
         /// <summary>是否已绑定 BGI 路径。false 时调用方不该期待任何数据。</summary>
         public bool Bound { get; init; }
+        internal bool LanSource { get; init; }
+        internal string LastTaskLine { get; init; } = "";
         /// <summary>BGI.exe 完整路径。未绑定为空。</summary>
         public string BgiExe { get; init; } = "";
         /// <summary>当前跟随的日志文件。没有日志也为空。</summary>
@@ -124,7 +126,7 @@ namespace SoulLink.Services
             get
             {
                 long n = 0;
-                if (Tail != null) foreach (var l in Tail) n += l.Text.Length + 24;   // 24 ≈ 对象头 + 字段
+                if (Tail != null) foreach (var l in Tail) n += l.RetainedChars;
                 n += CurrentGroup.Length + OneDragon.Length + 64;
                 if (Today != null) { n += 64 + Today.Picks.Count * 32; }
                 return n;
@@ -161,18 +163,4 @@ namespace SoulLink.Services
     }
 
     /// <summary>尾窗里的一行日志。level 取自 [INF]/[WRN]/[ERR]，无则空。</summary>
-    public readonly struct BgiLogLine
-    {
-        public readonly DateTime At;
-        public readonly string Level;
-        public readonly string Text;
-        /// <summary>
-        /// 该账号日志流里单调递增的行序号（跨天滚动/文件重建后不归零）。
-        /// ★ 日志触点的「事件锁存」游标据此推进，而不是靠时间窗；
-        ///   快照每 refresh 一次，序号更大的行就是「新增」。
-        /// </summary>
-        public readonly long Seq;
-        public BgiLogLine(DateTime at, string level, string text, long seq)
-        { At = at; Level = level ?? ""; Text = text ?? ""; Seq = seq; }
-    }
 }

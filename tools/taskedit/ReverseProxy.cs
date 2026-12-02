@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -35,6 +36,7 @@ namespace SoulLink.TaskEdit
 
         /// <summary>主程序网页会话的 Cookie 名（Services/WebServer.cs 的 AuthCookie）。</summary>
         private const string UpstreamCookieName = "soullink_sid";
+        private const string PrimarySessionAccount = "primary-session";
 
         private volatile string _baseUrl;
         private volatile int _internalPort;
@@ -60,7 +62,7 @@ namespace SoulLink.TaskEdit
         internal int InternalPort => _internalPort;
 
         internal readonly record struct WebStreamTarget(int Status, string Account = "", int Port = 0,
-            string Token = "", int Session = 0, int Pid = 0);
+            string Token = "", int Session = 0, int Pid = 0, bool PrimarySession = false);
 
         internal async Task<WebStreamTarget> ResolveWebStreamSourceAsync(string account, CancellationToken ct)
         {
@@ -75,7 +77,7 @@ namespace SoulLink.TaskEdit
                 string token = UpstreamToken;
                 if (token.Length != 0)
                     request.Headers.TryAddWithoutValidation("Cookie", UpstreamCookieName + "=" + token);
-                using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                using var response = await WebAgentConnection.Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                     .ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                     return new((int)response.StatusCode);
@@ -89,7 +91,12 @@ namespace SoulLink.TaskEdit
                     return new(503);
                 int session = source.TryGetProperty("session", out var sessionValue) ? sessionValue.GetInt32() : 0;
                 int pid = source.TryGetProperty("pid", out var pidValue) ? pidValue.GetInt32() : 0;
-                return new(200, id, port, source.GetProperty("token").GetString() ?? "", session, pid);
+                string agentToken = source.GetProperty("token").GetString() ?? "";
+                bool primary = source.TryGetProperty("primarySession", out var role) && role.ValueKind == System.Text.Json.JsonValueKind.True;
+                if (primary != string.Equals(id, PrimarySessionAccount, StringComparison.Ordinal) ||
+                    (primary && (pid <= 0 || agentToken.Length != 64 || !agentToken.All(Uri.IsHexDigit))))
+                    return new(503);
+                return new(200, id, port, agentToken, session, pid, primary);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested &&
                 ex is HttpRequestException or IOException or OperationCanceledException or System.Text.Json.JsonException

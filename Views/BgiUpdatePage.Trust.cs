@@ -10,9 +10,17 @@ namespace SoulLink.Views;
 
 public partial class BgiUpdatePage
 {
-    private sealed record TrustEntry(string Id, string Target, string Label);
+    private sealed record TrustEntry(string Id, string Target, string Label, bool? Logs = null);
     private bool _trustBusy;
     private bool _experimentalVisible;
+
+    internal void ShowTrustSettings()
+    {
+        RefreshTrustVisibility();
+        if (!BgiTrust.Enabled) return;
+        TrustPanel.IsExpanded = true;
+        TrustPanel.BringIntoView();
+    }
 
     private void RefreshTrustVisibility()
     {
@@ -48,12 +56,14 @@ public partial class BgiUpdatePage
             var grants = reply.GetProperty("grants").EnumerateArray().ToArray();
             TrustEntry Entry(JsonElement g) => new(g.GetProperty("id").GetString()!,g.GetProperty("target").GetString()!,
                 g.GetProperty(g.GetProperty("canManage").GetBoolean() ? "username" : "owner").GetString() + " · " +
-                g.GetProperty("deviceName").GetString() + " · " + g.GetProperty("label").GetString());
+                g.GetProperty("deviceName").GetString() + " · " + g.GetProperty("label").GetString(),
+                g.TryGetProperty("canDownloadLogs", out var logs) ? logs.GetBoolean() : null);
             TrustEntries.ItemsSource = grants.Where(g => g.GetProperty("canManage").GetBoolean() &&
                 g.GetProperty("device").GetString() == RemoteLink.BgiTrustDevice).Select(Entry).ToArray();
             TrustEntries.SelectedIndex = 0;
             TrustReceived.ItemsSource = grants.Where(g => !g.GetProperty("canManage").GetBoolean()).Select(Entry).ToArray();
             TrustReceived.SelectedIndex = 0;
+            RefreshTrustLogActions();
             TrustStatus.Text = string.Join("\n", jobs.GetProperty("jobs").EnumerateArray().Take(3).Select(j =>
                 "BGI " + j.GetProperty("version").GetString() + " · " + (j.GetProperty("state").GetString() switch
                 { "queued" => "等待设备接收", "running" => "更新中", "expired" => "请求已过期",
@@ -65,6 +75,49 @@ public partial class BgiUpdatePage
 
     private async void TrustPanel_Expanded(object sender,RoutedEventArgs e) => await TrustOperationAsync();
     private async void TrustRefresh_Click(object sender,RoutedEventArgs e) => await TrustOperationAsync();
+    private void RefreshTrustLogActions()
+    {
+        var entry = TrustEntries.SelectedItem as TrustEntry;
+        TrustLogPermission.IsEnabled = entry?.Logs != null && entry.Target != "*";
+        TrustLogPermission.Content = entry?.Logs == true ? "关闭日志下载" : "允许下载日志";
+        TrustDownload.IsEnabled = TrustReceived.SelectedItem is TrustEntry { Logs: true };
+        TrustLogDate.SelectedDate ??= DateTime.Today;
+    }
+
+    private async void TrustLogPermission_Click(object sender, RoutedEventArgs e)
+    {
+        if (TrustEntries.SelectedItem is not TrustEntry { Logs: bool allowed } entry || entry.Target == "*") return;
+        await TrustOperationAsync(ct => RemoteLink.TrustRequestAsync("logs-permission/" + entry.Id, new { enabled = !allowed }, ct));
+    }
+
+    private async void TrustDownload_Click(object sender, RoutedEventArgs e)
+    {
+        if (_trustBusy || !BgiTrust.Enabled || TrustReceived.SelectedItem is not TrustEntry { Logs: true } entry ||
+            TrustLogDate.SelectedDate is not DateTime day) return;
+        string date = day.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        var dialog = new Microsoft.Win32.SaveFileDialog { Filter = "BGI 日志 (*.zip)|*.zip", FileName = $"BetterGI-{date}.zip" };
+        if (dialog.ShowDialog(Window.GetWindow(this)) != true) return;
+        string path = dialog.FileName;
+        string temp = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(path)!, System.IO.Path.GetRandomFileName());
+        _trustBusy = true;
+        TrustPanel.IsEnabled = false;
+        TrustStatus.Text = "等待设备打包并传输日志…";
+        try
+        {
+            await using (var output = new System.IO.FileStream(temp, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write, System.IO.FileShare.None))
+                await RemoteLink.TransferTrustLogAsync($"logs/{entry.Id}/{Uri.EscapeDataString(entry.Target)}/{date}", output, false,
+                    RemoteLink.DesktopPluginAccountLifetime);
+            System.IO.File.Move(temp, path, true);
+            TrustStatus.Text = "日志已保存。";
+        }
+        catch (Exception ex) { TrustStatus.Text = ex is OperationCanceledException ? "日志下载已取消或超时。" : ex.Message; }
+        finally
+        {
+            try { System.IO.File.Delete(temp); } catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException) { }
+            _trustBusy = false;
+            TrustPanel.IsEnabled = true;
+        }
+    }
     private async void TrustGrant_Click(object sender,RoutedEventArgs e)
     {
         if (TrustAccount.SelectedItem is not TrustEntry selected || string.IsNullOrWhiteSpace(TrustFriend.Text)) return;

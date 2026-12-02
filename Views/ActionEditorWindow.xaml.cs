@@ -18,8 +18,10 @@ namespace SoulLink.Views
         private readonly List<Account> _accounts;
         private const string PrimaryLabel = "主账号";
         private readonly List<TaskDraft> _tasks = new();
+        private readonly HashSet<string> _newTaskIds = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _pendingBgiPaths = new(StringComparer.OrdinalIgnoreCase);
         private string _targetAccountId = "";
+        private string? _localSessionPreset;
         private TextBlock? _currentTaskSummary;
         private int _taskIndex;
 
@@ -45,6 +47,7 @@ namespace SoulLink.Views
         /// <summary>选中的配置组名（User 下的 ScriptGroup 目录）。</summary>
         private string _scriptGroupName = "";
         private bool _buildingArgs;
+        private bool _clearingBgiQueue;
         /// <summary>构造函数跑完之前，ComboBox 的 IsSelected 也会触发 SelectionChanged</summary>
         private bool _ready;
 
@@ -57,7 +60,7 @@ namespace SoulLink.Views
         internal static bool TargetsOwner(ActionItem action, Account account, AppConfig config)
             => QuickActionPlan.IncludesTarget(action, account.Id) ||
                 account.Id == QuickActionPlan.PrimaryId && QuickActionPlan.Targets(action).Any(id =>
-                    config.Accounts.Any(saved => saved.Id == id && AccountScope.IsPrimaryUser(saved.UserName, config)));
+                    config.Accounts.Any(saved => saved.Id == id && AccountScope.IsPrimaryUser(saved, config)));
 
         public ActionEditorWindow(ActionItem? existing, AppConfig cfg) : this(existing, cfg, null)
         {
@@ -80,7 +83,7 @@ namespace SoulLink.Views
                 _tasks.Add(new TaskDraft(UserTextFor(existing.AccountId), existing));
             else
                 _tasks.Add(new TaskDraft(scopedAccount == null ? "" : UserTextFor(scopedAccount.Id),
-                    new ActionItem { AccountId = scopedAccount?.Id ?? "" }));
+                    NewTask(scopedAccount?.Id ?? "")));
 
             HeaderText.Text = existing == null ? "新建快捷动作" : "编辑快捷动作";
             NameBox.Text = _result.Name == "新动作" ? "" : _result.Name;
@@ -94,13 +97,21 @@ namespace SoulLink.Views
             if (id == QuickActionPlan.PrimaryId) return PrimaryLabel;
             var account = _cfg.Accounts.FirstOrDefault(account => account.Id == id);
             if (account == null) return "";
-            if (AccountScope.IsPrimaryUser(account.UserName, _cfg)) return PrimaryLabel;
+            if (AccountScope.IsPrimaryUser(account, _cfg)) return PrimaryLabel;
             return AccountScope.IsAllowed(account, _cfg) ? account.UserName : "";
+        }
+
+        private ActionItem NewTask(string accountId)
+        {
+            var task = new ActionItem { AccountId = accountId };
+            _newTaskIds.Add(task.Id);
+            return task;
         }
 
         /// <summary>从会话列表直接带入用户名。</summary>
         public void PresetAccount(string userName)
         {
+            _localSessionPreset = SessionService.BareName(userName);
             UserBox.Text = AccountScope.IsPrimaryUser(userName, _cfg) ? PrimaryLabel : userName;
             NameBox.Focus();
         }
@@ -120,7 +131,9 @@ namespace SoulLink.Views
                 StopBgiCheck.IsChecked = values.StopBgiFirst;
                 CloseGenshinCheck.IsChecked = values.CloseGenshin;
                 StopWaitBox.Text = values.StopWaitSeconds.ToString();
-                BgiQueueCheck.IsChecked = values.BgiQueueMode != BgiQueueMode.Off;
+                BgiQueueCheck.IsChecked = Enum.IsDefined(values.BgiQueueMode) && values.BgiQueueMode != BgiQueueMode.Off;
+                ProgramLaunchBox.SelectedValue = values.LaunchMode == ProgramLaunchMode.HiddenBat
+                    ? ProgramLaunchMode.HiddenBat : ProgramLaunchMode.Explorer;
                 KindOpen.IsChecked = values.Kind == ActionKind.Launch;
                 KindClose.IsChecked = values.Kind == ActionKind.Close;
                 KindRestart.IsChecked = values.Kind == ActionKind.Restart;
@@ -139,16 +152,19 @@ namespace SoulLink.Views
         {
             var previous = _tasks[_taskIndex];
             string user = UserBox.Text.Trim();
+            var target = MatchAccount(user);
+            bool paired = AccountScope.IsLanAgentPaired(target);
             var mode = CurrentBgiQueueMode;
             var values = new ActionItem
             {
                 Id = previous.Values.Id,
                 Name = BuildAutoName("").Trim(),
-                AccountId = AccountScope.IsPrimaryUser(user, _cfg) || user == PrimaryLabel
-                    ? QuickActionPlan.PrimaryId : MatchAccount(user)?.Id ?? "",
+                AccountId = paired ? target!.Id : AccountScope.IsPrimaryUser(user, _cfg) || user == PrimaryLabel
+                    ? QuickActionPlan.PrimaryId : target?.Id ?? "",
                 ExePath = ExeBox.Text.Trim().Trim('"'),
                 Arguments = BuildArguments(),
                 Kind = CurrentKind,
+                LaunchMode = paired ? ProgramLaunchMode.Explorer : CurrentLaunchMode,
                 BgiQueueMode = mode,
                 ResumeAfterPreempt = mode == previous.Values.BgiQueueMode && previous.Values.ResumeAfterPreempt,
                 DelaySeconds = int.TryParse(DelayBox.Text, out int delay) ? Math.Max(0, delay) : 0,
@@ -164,7 +180,7 @@ namespace SoulLink.Views
             ClearError();
             CaptureTask();
             var prior = _tasks[_taskIndex];
-            _tasks.Add(new TaskDraft(prior.UserText, new ActionItem { AccountId = prior.Values.AccountId }));
+            _tasks.Add(new TaskDraft(prior.UserText, NewTask(prior.Values.AccountId)));
             LoadTask(_tasks.Count - 1);
             UserBox.Focus();
         }
@@ -274,12 +290,22 @@ namespace SoulLink.Views
 
         private Account? MatchAccount(string user)
         {
+            if (user.Trim() == PrimaryLabel)
+                return _accounts.FirstOrDefault(account => account.Id == _targetAccountId &&
+                    AccountScope.IsLanAgentPaired(account) && account.UserName == PrimaryLabel);
             string bare = SessionService.BareName(user.Trim());
             if (bare.Length == 0) return null;
             var accounts = _accounts.Where(account =>
-                string.Equals(SessionService.BareName(account.UserName), bare, StringComparison.OrdinalIgnoreCase));
-            return accounts.FirstOrDefault(account => account.Id == _targetAccountId) ?? accounts.FirstOrDefault();
+                string.Equals(SessionService.BareName(account.UserName), bare, StringComparison.OrdinalIgnoreCase)).ToArray();
+            return accounts.FirstOrDefault(account => account.Id == _targetAccountId)
+                ?? accounts.FirstOrDefault(account => !AccountScope.IsLanAgentPaired(account))
+                ?? (accounts.Length == 1 && !AccountScope.IsPrimaryUser(user, _cfg) && !IsLocalSessionPreset(user) ? accounts[0] : null);
         }
+
+        private bool IsLocalSessionPreset(string user) =>
+            string.Equals(SessionService.BareName(user), _localSessionPreset, StringComparison.OrdinalIgnoreCase);
+
+        private bool IsPairedTarget => AccountScope.IsLanAgentPaired(MatchAccount(UserBox.Text));
 
         private string CurrentWindowsUser()
         {
@@ -290,6 +316,7 @@ namespace SoulLink.Views
         private void UserBox_TextChanged(object sender, TextChangedEventArgs e)
         {
             if (_loading || !_ready) return;
+            if (MatchAccount(UserBox.Text)?.Id != _targetAccountId) _targetAccountId = "";
             ClearError();          // 用户开始改输入 → 收起上次的错误提示
             UpdateHints();
         }
@@ -303,9 +330,10 @@ namespace SoulLink.Views
         {
             UserPopupList.Children.Clear();
             UserPopupList.Children.Add(BuildAccountRow(QuickActionPlan.PrimaryId, PrimaryLabel, PrimaryLabel));
-            foreach (var account in _accounts.Where(account => !AccountScope.IsPrimaryUser(account.UserName, _cfg)))
+            foreach (var account in _accounts.Where(account => !AccountScope.IsPrimaryUser(account, _cfg)))
                 UserPopupList.Children.Add(BuildAccountRow(account.Id, account.UserName,
-                    string.IsNullOrWhiteSpace(account.DisplayName) ? account.UserName : $"{account.DisplayName} · {account.UserName}"));
+                    (string.IsNullOrWhiteSpace(account.DisplayName) ? account.UserName : $"{account.DisplayName} · {account.UserName}")
+                    + (AccountScope.IsLanAgentPaired(account) ? " · 局域网" : "")));
 
             UserPopup.IsOpen = true;
             _ = Dispatcher.InvokeAsync(() =>
@@ -335,6 +363,7 @@ namespace SoulLink.Views
             {
                 _targetAccountId = id;
                 UserBox.Text = user;
+                UpdateHints();
                 UserPopup.IsOpen = false;
                 UserBox.Focus();
             };
@@ -404,11 +433,15 @@ namespace SoulLink.Views
 
         private void UpdateHints()
         {
-            if (UserBox == null || UserHint == null || CmdHint == null || NameBox == null) return;
+            if (!_ready || _loading) return;
             string user = (UserBox.Text ?? "").Trim();
             var acc = MatchAccount(user);
+            bool paired = AccountScope.IsLanAgentPaired(acc);
 
-            if (user == PrimaryLabel || AccountScope.IsPrimaryUser(user, _cfg))
+            if (paired)
+                UserHint.Text = "在「" + acc!.Caption + "」的局域网代理中执行。请填写目标电脑上已授权的 .exe 完整路径。" +
+                    (CurrentKind == ActionKind.Close ? "" : " 打开程序时沿用配对设备的 EXE 启动方式。");
+            else if (user == PrimaryLabel || AccountScope.IsPrimaryUser(user, _cfg))
                 UserHint.Text = "在当前主账号的 Windows 会话中执行。";
             else if (acc != null)
                 UserHint.Text = "使用该 Windows 账号当前的会话。";
@@ -420,6 +453,22 @@ namespace SoulLink.Views
                     : "账号：" + user + " —— 保存后请到通用设置中配置凭据。";
                 UserHint.Foreground = UiBrush.Get("TextMuted");
             }
+
+            var localPickerVisibility = paired ? Visibility.Collapsed : Visibility.Visible;
+            PickBgiButton.Visibility = BrowseExeButton.Visibility = PickRunningButton.Visibility = localPickerVisibility;
+            if (paired && _newTaskIds.Contains(_tasks[_taskIndex].Values.Id)) StopBgiCheck.IsChecked = false;
+            if (paired && (CloseGenshinCheck.IsChecked == true ||
+                CurrentKind == ActionKind.Launch && StopBgiCheck.IsChecked == true))
+                UserHint.Text += " 请取消自动清理选项。";
+            StopBgiCheck.IsEnabled = !paired || StopBgiCheck.IsChecked == true;
+            CloseGenshinCheck.IsEnabled = !paired || CloseGenshinCheck.IsChecked == true;
+            StopWaitBox.IsEnabled = !paired;
+            UpdateBgiQueueUi();
+            bool batchFile = IsBatchProgram;
+            ProgramLaunchPanel.Visibility = !paired && CurrentKind != ActionKind.Close && CurrentBgiQueueMode == BgiQueueMode.Off
+                ? Visibility.Visible : Visibility.Collapsed;
+            ProgramLaunchBox.Visibility = batchFile ? Visibility.Collapsed : Visibility.Visible;
+            BatchLaunchModeText.Visibility = batchFile ? Visibility.Visible : Visibility.Collapsed;
 
             // ★ 自动命名：名称空着或还是上次自动生成的就跟着刷新，
             //   这样"选一条龙 / 选配置组 / 换动作类型"之后名字都会自动变，
@@ -447,9 +496,10 @@ namespace SoulLink.Views
         private void UpdateCommandHint()
         {
             string user = CurrentWindowsUser();
-            bool savedCommand = _tasks.Count > 1 || UserBox.Text.Trim() == PrimaryLabel
-                || AccountScope.IsPrimaryUser(user, _cfg);
             var mode = CurrentBgiQueueMode;
+            bool savedCommand = _tasks.Count > 1 || IsPairedTarget || UserBox.Text.Trim() == PrimaryLabel
+                || (mode == BgiQueueMode.Off && CurrentLaunchMode == ProgramLaunchMode.HiddenBat)
+                || AccountScope.IsPrimaryUser(user, _cfg);
             CopyCmdButton.Visibility = savedCommand || mode == BgiQueueMode.Off ? Visibility.Visible : Visibility.Collapsed;
             string arguments = BuildArguments();
             if (savedCommand)
@@ -562,21 +612,41 @@ namespace SoulLink.Views
             {
                 _buildingArgs = false;
             }
-            UpdateBgiQueueUi();
             UpdateHints();
         }
 
-        private bool CanConfigureBgiQueue => CurrentKind == ActionKind.Launch && _presetIndex is 2 or 3;
+        private bool CanConfigureBgiQueue
+        {
+            get
+            {
+                var account = MatchAccount(UserBox.Text.Trim());
+                return RdpSessionOperation.UsesLocalSession(account?.RdpHost, AccountScope.IsLanAgentPaired(account))
+                    && CurrentKind == ActionKind.Launch && _presetIndex is 2 or 3
+                    && string.Equals(Path.GetFileName(ExeBox.Text.Trim().Trim('"')), "BetterGI.exe",
+                        StringComparison.OrdinalIgnoreCase);
+            }
+        }
 
         private BgiQueueMode CurrentBgiQueueMode => CanConfigureBgiQueue && BgiQueueCheck?.IsChecked == true
-            ? (_tasks[_taskIndex].Values.BgiQueueMode is var stored && stored != BgiQueueMode.Off
+            ? (_tasks[_taskIndex].Values.BgiQueueMode is var stored && Enum.IsDefined(stored) && stored != BgiQueueMode.Off
                 ? stored : BgiQueueMode.Preempt)
             : BgiQueueMode.Off;
 
         private void UpdateBgiQueueUi()
         {
             if (!_ready) return;
-            BgiQueuePanel.Visibility = CanConfigureBgiQueue ? Visibility.Visible : Visibility.Collapsed;
+            bool eligible = CanConfigureBgiQueue;
+            if (!eligible && BgiQueueCheck.IsChecked == true)
+            {
+                _clearingBgiQueue = true;
+                try { BgiQueueCheck.IsChecked = false; }
+                finally { _clearingBgiQueue = false; }
+            }
+            BgiQueueCheck.IsEnabled = eligible;
+            BgiQueueHint.Text = eligible
+                ? "默认直接执行。" + FlowNodeCatalog.BgiQueueHint
+                : "默认直接执行。选择本机 BetterGI.exe 的「一条龙」或「配置组」后可开启。";
+            BgiQueueCheck.ToolTip = BgiQueueHint.Text;
             var mode = CurrentBgiQueueMode;
             LegacyBgiPreparation.Visibility = mode == BgiQueueMode.Off ? Visibility.Visible : Visibility.Collapsed;
             ArgsHint.Text = _presetIndex switch
@@ -591,10 +661,9 @@ namespace SoulLink.Views
             };
         }
 
-        private void BgiQueue_Changed(object sender, RoutedEventArgs e)
+        private void ActionOptions_Changed(object sender, RoutedEventArgs e)
         {
-            if (!_ready || _loading) return;
-            UpdateBgiQueueUi();
+            if (!_ready || _loading || _clearingBgiQueue) return;
             UpdateHints();
         }
 
@@ -637,6 +706,7 @@ namespace SoulLink.Views
         private List<string> ListConfigNames(string sub)
         {
             var list = new List<string>();
+            if (IsPairedTarget) return list;
             try
             {
                 string exe = (ExeBox?.Text ?? "").Trim().Trim('"');
@@ -688,6 +758,7 @@ namespace SoulLink.Views
         /// </summary>
         private void PickBgi_Click(object sender, RoutedEventArgs e)
         {
+            if (IsPairedTarget) return;
             try
             {
                 string user = CurrentWindowsUser();
@@ -931,6 +1002,12 @@ namespace SoulLink.Views
             KindClose.IsChecked == true ? ActionKind.Close :
             KindRestart.IsChecked == true ? ActionKind.Restart : ActionKind.Launch;
 
+        private bool IsBatchProgram => SystemLauncher.IsBatchFile(ExeBox.Text.Trim().Trim('"'));
+
+        private ProgramLaunchMode CurrentLaunchMode => CurrentKind != ActionKind.Close &&
+            (IsBatchProgram || ProgramLaunchBox.SelectedValue is ProgramLaunchMode.HiddenBat)
+                ? ProgramLaunchMode.HiddenBat : ProgramLaunchMode.Explorer;
+
         private void Kind_Checked(object sender, RoutedEventArgs e)
         {
             // XAML 解析阶段（IsChecked="True" 写在标记里）也可能触发，此时其它控件还是 null
@@ -948,7 +1025,6 @@ namespace SoulLink.Views
                 ArgsRow.IsEnabled = argsUsed;
                 ArgsRow.Opacity = argsUsed ? 1 : 0.4;
             }
-            UpdateBgiQueueUi();
             UpdateHints();
         }
 
@@ -956,10 +1032,15 @@ namespace SoulLink.Views
 
         private void Browse_Click(object sender, RoutedEventArgs e)
         {
+            if (IsPairedTarget) return;
+            bool canBrowseBatch = CurrentKind == ActionKind.Launch &&
+                RdpSessionOperation.UsesLocalSession(MatchAccount(UserBox.Text.Trim())?.RdpHost, false);
             var dlg = new Microsoft.Win32.OpenFileDialog
             {
-                Title = "选择程序（路径必须在目标用户那边也存在）",
-                Filter = "程序 (*.exe)|*.exe|所有文件 (*.*)|*.*",
+                Title = canBrowseBatch ? "选择本机程序或批处理脚本" : "选择程序（路径必须在目标用户那边也存在）",
+                Filter = canBrowseBatch
+                    ? "程序和批处理 (*.exe;*.bat;*.cmd)|*.exe;*.bat;*.cmd|程序 (*.exe)|*.exe|批处理 (*.bat;*.cmd)|*.bat;*.cmd|所有文件 (*.*)|*.*"
+                    : "程序 (*.exe)|*.exe|所有文件 (*.*)|*.*",
                 CheckFileExists = false
             };
             if (File.Exists(ExeBox.Text))
@@ -967,6 +1048,12 @@ namespace SoulLink.Views
 
             if (dlg.ShowDialog() == true)
             {
+                if (SystemLauncher.IsBatchFile(dlg.FileName) &&
+                    (!canBrowseBatch || !ActionService.IsLocalBatchPath(dlg.FileName) || !File.Exists(dlg.FileName)))
+                {
+                    ShowError("请选择本机磁盘上已存在的批处理脚本，并使用打开动作。");
+                    return;
+                }
                 ExeBox.Text = dlg.FileName;
                 if (string.IsNullOrWhiteSpace(NameBox.Text)) { NameBox.Clear(); UpdateHints(); }
             }
@@ -974,6 +1061,7 @@ namespace SoulLink.Views
 
         private void PickRunning_Click(object sender, RoutedEventArgs e)
         {
+            if (IsPairedTarget) return;
             string user = CurrentWindowsUser();
             if (user.Length == 0)
             {
@@ -1026,7 +1114,8 @@ namespace SoulLink.Views
                     task.Values.AccountId = newAccounts[SessionService.BareName(task.UserText)].Id;
             _cfg.Accounts.AddRange(newAccounts.Values);
             foreach (var (user, path) in _pendingBgiPaths)
-                if (_tasks.Any(task => string.Equals(task.UserText == PrimaryLabel ? SessionService.CurrentUser :
+                if (_tasks.Any(task => !_accounts.Any(account => account.Id == task.Values.AccountId && AccountScope.IsLanAgentPaired(account))
+                    && string.Equals(task.UserText == PrimaryLabel ? SessionService.CurrentUser :
                     SessionService.BareName(task.UserText), user, StringComparison.OrdinalIgnoreCase)
                     && string.Equals(task.Values.ExePath, path, StringComparison.OrdinalIgnoreCase)))
                     SaveBgiPath(user, path);
@@ -1047,6 +1136,7 @@ namespace SoulLink.Views
                 _result.ExePath = task.ExePath;
                 _result.Arguments = task.Arguments;
                 _result.Kind = task.Kind;
+                _result.LaunchMode = task.LaunchMode;
                 _result.BgiQueueMode = task.BgiQueueMode;
                 _result.ResumeAfterPreempt = task.ResumeAfterPreempt;
                 _result.DelaySeconds = task.DelaySeconds;
@@ -1060,11 +1150,29 @@ namespace SoulLink.Views
             DialogResult = true;
         }
 
-        private static string? ValidateTask(TaskDraft task)
+        private string? ValidateTask(TaskDraft task)
         {
             if (SessionService.BareName(task.UserText).Length == 0) return "请选择或填写目标账号。";
             var values = task.Values;
             if (values.ExePath.Length == 0) return "请选择或填写要操作的程序路径。";
+            var target = _accounts.FirstOrDefault(account => account.Id == values.AccountId);
+            if (SystemLauncher.IsBatchFile(values.ExePath))
+            {
+                if (values.Kind != ActionKind.Launch) return "批处理脚本仅支持打开。关闭或重启时请选择实际运行的程序。";
+                if (!RdpSessionOperation.UsesLocalSession(target?.RdpHost, AccountScope.IsLanAgentPaired(target)) ||
+                    !ActionService.IsLocalBatchPath(values.ExePath))
+                    return "请选择本机磁盘上的 .bat 或 .cmd 完整路径。";
+            }
+            if (values.AccountId.Length == 0 && !IsLocalSessionPreset(task.UserText) && _accounts.Any(account => AccountScope.IsLanAgentPaired(account) &&
+                string.Equals(SessionService.BareName(account.UserName), SessionService.BareName(task.UserText), StringComparison.OrdinalIgnoreCase)))
+                return "请从账号列表选择局域网目标。";
+            if (_accounts.Any(account => account.Id == values.AccountId && AccountScope.IsLanAgentPaired(account)))
+            {
+                if (!Path.IsPathFullyQualified(values.ExePath) || !string.Equals(Path.GetExtension(values.ExePath), ".exe", StringComparison.OrdinalIgnoreCase))
+                    return "请填写目标电脑上已授权的 .exe 完整路径。";
+                if (values.BgiQueueMode != BgiQueueMode.Off || values.CloseGenshin || values.Kind == ActionKind.Launch && values.StopBgiFirst)
+                    return "局域网快捷动作支持打开、关闭和重启。请取消茶包助手接口及自动清理选项。";
+            }
             if (values.BgiQueueMode == BgiQueueMode.Off) return null;
             if (!string.Equals(Path.GetFileName(values.ExePath), "BetterGI.exe", StringComparison.OrdinalIgnoreCase))
                 return "茶包助手接口需要选择 BetterGI.exe。";

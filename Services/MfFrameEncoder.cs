@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using SoulLink.Relay;
@@ -18,11 +21,7 @@ namespace SoulLink.Services
     ///   Mp4Writer 手写 MF COM 接口翻车三轮（槽位错位 → AccessViolation），
     ///   Vortice 提供完整 IMFTransform/IMFSample/IMFMediaType 绑定，实测逐帧 NAL 跑通。
     ///
-    /// ★ 第一版：软件 H.264 MFT（同步）。硬件 MFT（NVENC）是异步的
-    ///   （MF_E_TRANSFORM_ASYNC_LOCKED），需事件驱动，属后续优化。
-    ///
-    /// ★ 输入：NV12（由调用方从 BGRA 转）。输出：每次 Encode 产出若干 NAL 字节
-    ///   （含 SPS/PPS 在首帧）。NAL 是长度前缀（MF 默认），调用方按需转 Annex-B。
+    /// 输入为 NV12。每次调用最多返回一个 Annex-B 访问单元，首个 IDR 带 SPS/PPS。
     /// </summary>
     public sealed class MfFrameEncoder : IDisposable, IFrameH264Encoder
     {
@@ -37,6 +36,7 @@ namespace SoulLink.Services
         private static readonly Guid MFVideoFormat_H264 = new("34363248-0000-0010-8000-00AA00389B71");
         private static readonly Guid MFVideoFormat_NV12 = new("3231564e-0000-0010-8000-00AA00389B71");
         private static readonly Guid MFT_CATEGORY_VIDEO_ENCODER = new("f79eac7d-e545-4387-bdee-d647d7bde42a");
+        private static readonly Guid MFT_FRIENDLY_NAME = new("314ffbae-5b41-4c95-9c19-4e7d586face3");
 
         private static bool _mfStarted;
         private static readonly object MfGate = new();
@@ -59,58 +59,181 @@ namespace SoulLink.Services
         private bool _hardwareInputAccepted;
         private long _hardwareNoOutput;
         private readonly bool _softwareOnly;
-        private IMFMediaEventGenerator? _events;
         private MftEventCallback? _eventCallback;
-        private readonly object _eventGate = new();
-        private bool _eventPending, _needInput, _haveOutput;
-        private int _eventError;
-        private readonly AutoResetEvent _eventReady = new(false);
         private long _hardwareNoOutputSince;
+        private long _lastInputTime = -1;
+        private long? _lastOutputTime;
+        private double _lastOutputAgeMs;
+        private string _transformName = "";
+        private readonly Queue<SubmittedFrame> _submitted = new();
+        private readonly record struct SubmittedFrame(long Time, long TimestampUs, long At);
+        private const int MaxPendingFrames = 4;
+        private const int StaleOutputMilliseconds = 250;
         private const int HardwareStallMilliseconds = 1200;
+        private const int MaxFramesBeforeRequestedIdr = 3;
         private bool _waitingForInitialIdr;
+        private long _keyFrameRequestedAt;
+        private int _outputsBeforeRequestedKeyFrame, _outputsWithoutRequestedKeyFrame;
         private bool _transformAllocatesOutput;
         private byte[]? _sequenceParameters, _pictureParameters;
 
         private sealed class MftEventCallback : CallbackBase, IMFAsyncCallback
         {
-            private readonly MfFrameEncoder _owner;
-            public MftEventCallback(MfFrameEncoder owner) => _owner = owner;
-            public Result GetParameters(out AsyncCallbackFlags flags, out int queue) { flags = 0; queue = 0; return Result.Ok; }
+            private readonly IMFMediaEventGenerator _generator;
+            private readonly object _gate = new();
+            private readonly AutoResetEvent _ready = new(false);
+            private readonly ManualResetEvent _outputReady = new(false);
+            private readonly WaitHandle[] _waits = new WaitHandle[2];
+            private int _input, _output, _error;
+            private bool _stopped;
+
+            internal MftEventCallback(IMFMediaEventGenerator generator) => _generator = generator;
+            internal void Start() => _generator.BeginGetEvent(this, null!);
+
+            public Result GetParameters(out AsyncCallbackFlags flags, out int queue)
+            {
+                flags = default;
+                queue = 0;
+                return new Result(unchecked((int)0x80004001)); // E_NOTIMPL requests MF's default work queue.
+            }
+
             public Result Invoke(IMFAsyncResult asyncResult)
             {
-                try
+                lock (_gate)
                 {
-                    using var ev = _owner._events?.EndGetEvent(asyncResult);
-                    lock (_owner._eventGate)
+                    if (_stopped) return Result.Ok;
+                    try
                     {
-                        _owner._eventPending = false;
-                        if (ev != null)
-                        {
-                            if (ev.EventType == MediaEventTypes.TransformNeedInput) _owner._needInput = true;
-                            else if (ev.EventType == MediaEventTypes.TransformHaveOutput) _owner._haveOutput = true;
-                        }
+                        using var ev = _generator.EndGetEvent(asyncResult);
+                        if (ev.Status.Failure) _error = ev.Status.Code;
+                        else if (ev.EventType == MediaEventTypes.TransformNeedInput) _input++;
+                        else if (ev.EventType == MediaEventTypes.TransformHaveOutput) _output++;
+                        // Only one event subscription is outstanding. Continue receiving while capture is idle.
+                        if (_error == 0) _generator.BeginGetEvent(this, null!);
+                    }
+                    catch (Exception ex) { _error = Marshal.GetHRForException(ex); }
+                    finally
+                    {
+                        _ready.Set();
+                        if (_output > 0 || _error < 0) _outputReady.Set();
                     }
                     return Result.Ok;
                 }
-                catch (Exception ex)
+            }
+
+            internal bool TakeInput()
+            {
+                lock (_gate) return Take(ref _input);
+            }
+            internal bool TakeOutput()
+            {
+                lock (_gate)
                 {
-                    lock (_owner._eventGate) { _owner._eventPending = false; _owner._eventError = Marshal.GetHRForException(ex); }
-                    return Result.Fail;
+                    if (!Take(ref _output)) return false;
+                    if (_output == 0) _outputReady.Reset();
+                    return true;
                 }
-                finally { try { _owner._eventReady.Set(); } catch (ObjectDisposedException) { } }
+            }
+
+            private bool Take(ref int count)
+            {
+                if (_error < 0) Marshal.ThrowExceptionForHR(_error);
+                if (count <= 0) return false;
+                count--;
+                return true;
+            }
+
+            internal bool Wait(TimeSpan duration, WaitHandle? lifecycle) => duration > TimeSpan.Zero &&
+                (lifecycle == null ? _ready.WaitOne(duration) : WaitFor(lifecycle, _ready, (int)Math.Ceiling(duration.TotalMilliseconds)) == 1);
+
+            internal bool WaitForOutputOrChange(WaitHandle lifecycle, int timeoutMs)
+                => WaitFor(lifecycle, _outputReady, timeoutMs) != WaitHandle.WaitTimeout;
+
+            private int WaitFor(WaitHandle lifecycle, WaitHandle signal, int timeoutMs)
+            {
+                _waits[0] = lifecycle;  // Shutdown, keyframe requests and input have priority.
+                _waits[1] = signal;
+                return WaitHandle.WaitAny(_waits, timeoutMs);
+            }
+
+            internal void Stop()
+            {
+                lock (_gate) _stopped = true;
+            }
+
+            internal void Close()
+            {
+                Stop();
+                _generator.Dispose();
+                _ready.Dispose();
+                _outputReady.Dispose();
+                Dispose();
             }
         }
 
         public string Name => _hardware ? "MF-Frame-H264-HW" : "MF-Frame-H264-SW";
         internal bool UsingSoftware => _initialized && !_hardware;
+        internal bool HasPendingOutput => _eventCallback != null && _submitted.Count != 0;
+        internal bool LastInputWasAccepted { get; private set; }
+        internal long LastOutputTimestampUs { get; private set; }
+        internal string BackendName => _transformName;
+        internal bool KeyFrameRequestPending => _keyFrameRequestedAt != 0;
+        internal bool KeyFrameRequestExpired => KeyFrameRequestPending &&
+            (_outputsWithoutRequestedKeyFrame >= MaxFramesBeforeRequestedIdr ||
+             Stopwatch.GetElapsedTime(_keyFrameRequestedAt).TotalMilliseconds >= Math.Clamp(4000d / _fps, 250, 1500));
+
+        internal bool WaitForOutputOrChange(WaitHandle lifecycle, int timeoutMs)
+            => HasPendingOutput && _eventCallback is { } callback
+                ? callback.WaitForOutputOrChange(lifecycle, timeoutMs)
+                : lifecycle.WaitOne(timeoutMs);
+
+        internal byte[]? TryTakeReadyOutput()
+        {
+            if (!HasPendingOutput || _eventCallback is not { } callback) return null;
+            try
+            {
+                while (callback.TakeOutput())
+                {
+                    var packet = PrepareOutput(ReadAsynchronousOutput());
+                    if (packet == null) continue;
+                    _hardwareNoOutput = 0;
+                    return packet;
+                }
+                return null;
+            }
+            catch (Exception ex) when (_hardware)
+            {
+                if (FallbackToSoftware(ex)) return null;
+                throw new InvalidOperationException("硬编失败且软编重建失败：" + LastError, ex);
+            }
+        }
 
         public MfFrameEncoder(bool softwareOnly = false) => _softwareOnly = softwareOnly;
 
-        /// <summary>MF 无 ICodecAPI 无法精确强制 IDR；按需关键帧由 SessionRecorder 的 Dispose 重建策略兜底。</summary>
-        public void RequestKeyFrame() { }
+        public void RequestKeyFrame() => TryRequestKeyFrame();
+
+        // Call on the encoding thread before ProcessInput. SetValue applies to the next accepted sample.
+        internal bool TryRequestKeyFrame()
+        {
+            if (!_initialized || _transform == null) return false;
+            if (KeyFrameRequestPending) return !KeyFrameRequestExpired;
+            try
+            {
+                using var codecApi = _transform.QueryInterface<CodecApi>();
+                if (CodecApi.TrySet(codecApi, CodecApi.AVEncVideoForceKeyFrame, 1, "ForceKeyFrame", LogCodecApi) < 0)
+                    return false;
+            }
+            catch (SharpGenException) { return false; }
+            _outputsBeforeRequestedKeyFrame = _submitted.Count;
+            _outputsWithoutRequestedKeyFrame = 0;
+            _keyFrameRequestedAt = Stopwatch.GetTimestamp();
+            return true;
+        }
         public int ConfiguredBitrateKbps { get; private set; }
         public int NegotiatedBitrateKbps { get; private set; }
-        public string HardwareStatus => _hardware ? "input=" + _hardwareInputAccepted + " noOutput=" + _hardwareNoOutput : "software";
+        public string HardwareStatus => _hardware
+            ? $"{_transformName} input={_hardwareInputAccepted} noOutput={_hardwareNoOutput} pending={_submitted.Count} pts={_lastOutputTime} ageMs={_lastOutputAgeMs:F1}"
+            : "software";
 
         /// <summary>最近一次初始化/编码失败原因；供 HTTP 500 和 Agent 日志诊断。</summary>
         public string LastError { get; private set; } = "";
@@ -141,169 +264,167 @@ namespace SoulLink.Services
         {
             if (_initialized) return true;
             LastError = "";
-            if (width <= 0 || height <= 0) { LastError = "帧尺寸无效"; return false; }
-            if ((width & 1) != 0) width--;
-            if ((height & 1) != 0) height--;
-            if (width <= 0 || height <= 0) return false;
-            bool attemptedHardware = false;
-            _waitingForInitialIdr = true;
-            _sequenceParameters = _pictureParameters = null;
+            _width = width & ~1;
+            _height = height & ~1;
+            if (_width <= 0 || _height <= 0) { LastError = "帧尺寸无效"; return false; }
+            _fps = Math.Max(1, fps);
+            _frameDuration = 10_000_000L / _fps;
+            ConfiguredBitrateKbps = Math.Clamp(bitrateKbps, 500, int.MaxValue / 1000);
 
             try
             {
                 EnsureStarted();
-                _width = width; _height = height; _fps = Math.Max(1, fps);
-                ConfiguredBitrateKbps = Math.Max(500, bitrateKbps);
-                _frameDuration = 10_000_000L / _fps;
-
-                var inInfo = new RegisterTypeInfo { GuidMajorType = MFMediaType_Video, GuidSubtype = MFVideoFormat_NV12 };
-                var outInfo = new RegisterTypeInfo { GuidMajorType = MFMediaType_Video, GuidSubtype = MFVideoFormat_H264 };
-
-                using var hwColl = MediaFactory.MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, 4, inInfo, outInfo);
-                using var swColl = MediaFactory.MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, 3, inInfo, outInfo);
-                if (!allowHardware) hwColl.Dispose();
-
-                // 硬编优先；硬件不可用时自动落到软件 MFT，不依赖额外的 NVENC SDK。
-                if (allowHardware) foreach (var act in hwColl)
+                if (allowHardware)
                 {
-                    try
-                    {
-                        _transform = act.ActivateObject<IMFTransform>();
-                        _transform.Attributes.Set(TransformAttributeKeys.TransformAsyncUnlock, true);
-                        _hardware = true;
-                        break;
-                    }
-                    catch { _transform?.Dispose(); _transform = null; _hardware = false; }
+                    try { if (TryInitializeCandidates(hardware: true)) return true; }
+                    catch (SharpGenException ex) { LastError = ex.Message; }
+                    if (LastError.Length == 0) LastError = "系统没有兼容的硬件 H.264 MFT";
                 }
-                if (_transform == null)
-                    foreach (var act in swColl) { _transform = act.ActivateObject<IMFTransform>(); _hardware = false; break; }
-                if (_transform == null) { LastError = "系统没有可用的 H.264 MFT"; return false; }
-
-                // 低延迟、B 帧和码控在协商输出类型前设置。部分驱动使用非标准的 UI4 类型。
-                try
+                string hardwareError = LastError;
+                if (!TryInitializeCandidates(hardware: false))
                 {
-                    using var codecApi = _transform.QueryInterface<CodecApi>();
-                    if (codecApi != null && codecApi.NativePointer != IntPtr.Zero)
-                    {
-                        if (CodecApi.TrySetBoolean(codecApi, CodecApi.AVLowLatencyMode, true, "AVLowLatencyMode") < 0)
-                            CodecApi.TrySet(codecApi, CodecApi.AVLowLatencyMode, 1, "AVLowLatencyMode", LogCodecApi);
-                        // AVEncMPVDefaultBPictureCount = 0（关 B 帧，mfenc.c L902）
-                        CodecApi.TrySet(codecApi, CodecApi.AVEncMPVDefaultBPictureCount, 0, "DefaultBPictureCount", LogCodecApi);
-                        // AVEncCommonRateControlMode = CBR（0，mf_utils.h L129）
-                        CodecApi.TrySet(codecApi, CodecApi.AVEncCommonRateControlMode, 0, "RateControlMode=CBR", LogCodecApi);
-                        // AVEncCommonMeanBitRate = 配置码率（mfenc.c L873）
-                        CodecApi.TrySet(codecApi, CodecApi.AVEncCommonMeanBitRate, (uint)(Math.Max(500, bitrateKbps) * 1000), "MeanBitRate", LogCodecApi);
-                    }
+                    if (LastError.Length == 0) LastError = "系统没有可用的 H.264 MFT";
+                    return false;
                 }
-                catch { /* ICodecAPI 不可用则静默跳过 */ }
-
-                using var outMediaType = MediaFactory.MFCreateMediaType();
-                outMediaType.Set(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                outMediaType.Set(MF_MT_SUBTYPE, MFVideoFormat_H264);
-                outMediaType.Set(MF_MT_AVG_BITRATE, (uint)(Math.Max(500, bitrateKbps) * 1000));
-                outMediaType.Set(MF_MT_INTERLACE_MODE, 2u);
-                outMediaType.Set(MF_MT_FRAME_SIZE, Pack((uint)width, (uint)height));
-                outMediaType.Set(MF_MT_FRAME_RATE, Pack((uint)_fps, 1));
-                outMediaType.Set(MF_MT_PIXEL_ASPECT_RATIO, Pack(1, 1));
-                // 无厂商参数的通用 MFT 路径：短 GOP 保证新观众及时重同步。
-                outMediaType.Set(MediaTypeAttributeKeys.MaxKeyframeSpacing, 60);
-                _transform.SetOutputType(0, outMediaType, 0);
-                try
-                {
-                    using var currentType = _transform.GetOutputCurrentType(0);
-                    NegotiatedBitrateKbps = (int)(currentType.GetUInt32(MF_MT_AVG_BITRATE) / 1000);
-                }
-                catch (Exception ex) { LastError = "码率读回失败：" + ex.Message; }
-
-                using var inMediaType = MediaFactory.MFCreateMediaType();
-                inMediaType.Set(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                inMediaType.Set(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-                inMediaType.Set(MF_MT_INTERLACE_MODE, 2u);
-                inMediaType.Set(MF_MT_FRAME_SIZE, Pack((uint)width, (uint)height));
-                inMediaType.Set(MF_MT_FRAME_RATE, Pack((uint)_fps, 1));
-                inMediaType.Set(MF_MT_PIXEL_ASPECT_RATIO, Pack(1, 1));
-                _transform.SetInputType(0, inMediaType, 0);
-                if (_hardware)
-                {
-                    _events = _transform.QueryInterface<IMFMediaEventGenerator>();
-                    _eventCallback = new MftEventCallback(this);
-                    BeginGetEvent();
-                }
-                _transform.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, UIntPtr.Zero);
-                _transform.ProcessMessage(TMessageType.MessageNotifyStartOfStream, UIntPtr.Zero);
-
-                ConfigureOutputBuffer();
-
-                _initialized = true;
+                if (hardwareError.Length != 0) LastError = "硬编初始化失败，已降级软编：" + hardwareError;
                 return true;
             }
             catch (Exception ex)
             {
                 LastError = ex.GetType().Name + "：" + ex.Message;
-                AsyncLog.Append(Path.Combine(Path.GetTempPath(), "soullink-mf-encoder.log"),
-                    DateTime.Now.ToString("HH:mm:ss.fff") + "  TryInitialize 失败: " + ex + Environment.NewLine);
+                LogCodecApi("初始化失败：" + ex);
                 ReleaseTransform();
-                if (attemptedHardware && allowHardware)
-                {
-                    _hardware = false;
-                    if (TryInitializeCore(width, height, fps, bitrateKbps, allowHardware: false))
-                    {
-                        LastError = "硬编初始化失败，已降级软编：" + ex.Message;
-                        return true;
-                    }
-                }
                 return false;
             }
         }
 
-        /// <summary>
-        /// 编码一帧 NV12。产出的是**长度前缀 NAL**（MF 默认），
-        /// 调用方通过 <see cref="ToAnnexB"/> 转成 Annex-B 起始码格式。
-        /// 返回 null 表示本帧无输出（流水线延迟，正常）。
-        /// </summary>
-        public byte[]? EncodeNv12(byte[] nv12, long timestampUs)
+        private bool TryInitializeCandidates(bool hardware)
         {
+            var input = new RegisterTypeInfo { GuidMajorType = MFMediaType_Video, GuidSubtype = MFVideoFormat_NV12 };
+            var output = new RegisterTypeInfo { GuidMajorType = MFMediaType_Video, GuidSubtype = MFVideoFormat_H264 };
+            using var candidates = MediaFactory.MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, hardware ? 4u : 3u, input, output);
+            foreach (var candidate in candidates)
+            {
+                using (candidate)
+                {
+                    try
+                    {
+                        _transformName = "";
+                        try { _transformName = candidate.GetString(MFT_FRIENDLY_NAME); }
+                        catch (SharpGenException) { }
+                        _transform = candidate.ActivateObject<IMFTransform>();
+                        _hardware = hardware;
+                        ConfigureTransform(_transform);
+                        _initialized = true;
+                        LastError = "";
+                        return true;
+                    }
+                    catch (Exception ex)
+                    {
+                        LastError = _transformName + " " + ex.GetType().Name + "：" + ex.Message;
+                        LogCodecApi("候选编码器不可用：" + LastError);
+                        ReleaseTransform();
+                    }
+                }
+            }
+            return false;
+        }
+
+        private void ConfigureTransform(IMFTransform transform)
+        {
+            bool asynchronous = _hardware;
+            // Hardware MFTs are asynchronous. A software MFT may also advertise the async attribute.
+            // Some synchronous encoders do not expose a global attribute store.
+            try
+            {
+                using var attributes = transform.Attributes;
+                asynchronous |= attributes.GetUInt32(TransformAttributeKeys.TransformAsync, out var asyncFlag).Success && asyncFlag != 0;
+                if (asynchronous) attributes.Set(TransformAttributeKeys.TransformAsyncUnlock, true);
+            }
+            catch (SharpGenException) when (!asynchronous) { }
+
+            uint bitrate = (uint)(ConfiguredBitrateKbps * 1000);
+            try
+            {
+                using var codecApi = transform.QueryInterface<CodecApi>();
+                if (CodecApi.TrySetBoolean(codecApi, CodecApi.AVLowLatencyMode, true, "AVLowLatencyMode") < 0)
+                    CodecApi.TrySet(codecApi, CodecApi.AVLowLatencyMode, 1, "AVLowLatencyMode", LogCodecApi);
+                CodecApi.TrySet(codecApi, CodecApi.AVEncMPVDefaultBPictureCount, 0, "DefaultBPictureCount", LogCodecApi);
+                CodecApi.TrySet(codecApi, CodecApi.AVEncCommonRateControlMode, 0, "RateControlMode=CBR", LogCodecApi);
+                CodecApi.TrySet(codecApi, CodecApi.AVEncCommonMeanBitRate, bitrate, "MeanBitRate", LogCodecApi);
+            }
+            catch (SharpGenException) { /* A driver may not expose ICodecAPI. */ }
+
+            using var outMediaType = CreateVideoType(MFVideoFormat_H264);
+            outMediaType.Set(MF_MT_AVG_BITRATE, bitrate);
+            outMediaType.Set(MediaTypeAttributeKeys.MaxKeyframeSpacing, 60);
+            transform.SetOutputType(0, outMediaType, 0);
+            NegotiatedBitrateKbps = 0;
+            try
+            {
+                using var currentType = transform.GetOutputCurrentType(0);
+                NegotiatedBitrateKbps = (int)(currentType.GetUInt32(MF_MT_AVG_BITRATE) / 1000);
+            }
+            catch (SharpGenException ex) { LogCodecApi("码率读回失败：" + ex.Message); }
+
+            using var inMediaType = CreateVideoType(MFVideoFormat_NV12);
+            transform.SetInputType(0, inMediaType, 0);
+            _waitingForInitialIdr = true;
+            _sequenceParameters = _pictureParameters = null;
+            if (asynchronous)
+            {
+                _eventCallback = new MftEventCallback(transform.QueryInterface<IMFMediaEventGenerator>());
+                _eventCallback.Start();
+            }
+            transform.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, UIntPtr.Zero);
+            transform.ProcessMessage(TMessageType.MessageNotifyStartOfStream, UIntPtr.Zero);
+            ConfigureOutputBuffer();
+        }
+
+        private IMFMediaType CreateVideoType(Guid format)
+        {
+            var type = MediaFactory.MFCreateMediaType();
+            try
+            {
+                type.Set(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                type.Set(MF_MT_SUBTYPE, format);
+                type.Set(MF_MT_INTERLACE_MODE, 2u);
+                type.Set(MF_MT_FRAME_SIZE, Pack((uint)_width, (uint)_height));
+                type.Set(MF_MT_FRAME_RATE, Pack((uint)_fps, 1));
+                type.Set(MF_MT_PIXEL_ASPECT_RATIO, Pack(1, 1));
+                return type;
+            }
+            catch { type.Dispose(); throw; }
+        }
+        /// <summary>
+        /// 编码一帧 NV12，返回一个 Annex-B 访问单元。驱动尚未输出时返回 null。
+        /// </summary>
+        public byte[]? EncodeNv12(byte[] nv12, long timestampUs) => EncodeNv12(nv12, timestampUs, null);
+
+        internal byte[]? EncodeNv12(byte[] nv12, long timestampUs, WaitHandle? lifecycle)
+        {
+            LastInputWasAccepted = false;
             if (!_initialized || _disposed || _transform == null) return null;
             if (nv12 == null || nv12.Length == 0) return null;
 
             try
             {
-                if (!_hardware) return PrepareOutput(EncodeSoftware(nv12));
-                // Vortice 的 IMFTransform/IMFSample/IMFMediaBuffer 都是 SharpGen ComObject，
-                // 实现 IDisposable，Dispose 会 Release 自己持有的 COM 引用。
-                // AddBuffer 只让 sample 增加自己的 buf 引用，不转移调用者的引用，故二者都释放。
-                using var sample = MediaFactory.MFCreateSample();
-                using var buf = MediaFactory.MFCreateMemoryBuffer(nv12.Length);
-                bool locked = false;
-                try
-                {
-                    buf.Lock(out IntPtr pData, out _, out _);
-                    locked = true;
-                    Marshal.Copy(nv12, 0, pData, nv12.Length);
-                }
-                finally { if (locked) buf.Unlock(); }
-                buf.CurrentLength = nv12.Length;
-                sample.AddBuffer(buf);
-                sample.SampleTime = _frameIndex * _frameDuration;
-                sample.SampleDuration = _frameDuration;
-                _frameIndex++;
-
-                byte[]? hardwareNal = PrepareOutput(EncodeHardware(sample));
-                if (hardwareNal != null)
+                byte[]? nal = PrepareOutput(_eventCallback is { } callback
+                    ? EncodeAsynchronous(nv12, timestampUs, callback, lifecycle) : EncodeSoftware(nv12, timestampUs));
+                if (!_hardware) return nal;
+                if (nal != null)
                 {
                     _hardwareNoOutput = 0;
-                    return hardwareNal;
+                    return nal;
                 }
-                long now = Environment.TickCount64;
-                if (_hardwareNoOutput++ == 0) _hardwareNoOutputSince = now;
-                if (now - _hardwareNoOutputSince < HardwareStallMilliseconds) return null;
-                if (FallbackToSoftware("硬编持续无输出，已切换软件 H.264"))
-                    return PrepareOutput(EncodeSoftware(nv12));
-                throw new InvalidOperationException("硬编失败且软编重建失败：" + LastError);
+                if (_hardwareNoOutput++ == 0) _hardwareNoOutputSince = Stopwatch.GetTimestamp();
+                if (Stopwatch.GetElapsedTime(_hardwareNoOutputSince).TotalMilliseconds < HardwareStallMilliseconds) return null;
+                throw new InvalidOperationException("硬编持续无输出");
             }
             catch (Exception ex) when (_hardware)
             {
-                if (FallbackToSoftware(ex)) return PrepareOutput(EncodeSoftware(nv12));
+                if (FallbackToSoftware(ex)) return PrepareOutput(_eventCallback is { } callback
+                    ? EncodeAsynchronous(nv12, timestampUs, callback, lifecycle) : EncodeSoftware(nv12, timestampUs));
                 throw new InvalidOperationException("硬编失败且软编重建失败：" + LastError, ex);
             }
             catch (Exception ex)
@@ -317,9 +438,15 @@ namespace SoulLink.Services
 
         private byte[]? PrepareOutput(byte[]? packet)
         {
-            if (packet == null || !_waitingForInitialIdr) return packet;
+            if (packet == null) return null;
+            bool afterRequestedInput = KeyFrameRequestPending && _outputsBeforeRequestedKeyFrame == 0;
+            if (!afterRequestedInput && _outputsBeforeRequestedKeyFrame > 0) _outputsBeforeRequestedKeyFrame--;
             var (containsSps, containsPps, containsIdr) = CacheParameterSets(packet);
-            if (!containsIdr) return null;
+            if (!containsIdr)
+            {
+                if (afterRequestedInput) _outputsWithoutRequestedKeyFrame++;
+                return _waitingForInitialIdr ? null : packet;
+            }
             if ((_sequenceParameters == null && !containsSps) || (_pictureParameters == null && !containsPps))
             {
                 try
@@ -331,8 +458,12 @@ namespace SoulLink.Services
                 catch (SharpGenException) { }  // 部分驱动只在码流中携带参数集。
             }
             if ((!containsSps && _sequenceParameters == null) || (!containsPps && _pictureParameters == null))
+            {
+                if (afterRequestedInput) _outputsWithoutRequestedKeyFrame++;
                 return null;
+            }
             _waitingForInitialIdr = false;
+            if (afterRequestedInput) _keyFrameRequestedAt = 0;
             if (containsSps && containsPps) return packet;
 
             using var output = new MemoryStream();
@@ -373,138 +504,148 @@ namespace SoulLink.Services
             return (containsSps, containsPps, containsIdr);
         }
 
-        private byte[]? EncodeSoftware(byte[] nv12)
+        private byte[]? EncodeSoftware(byte[] nv12, long timestampUs)
         {
-            using var sample = MediaFactory.MFCreateSample();
-            using var buf = MediaFactory.MFCreateMemoryBuffer(nv12.Length);
-            bool locked = false;
-            try
-            {
-                buf.Lock(out IntPtr pData, out _, out _);
-                locked = true;
-                Marshal.Copy(nv12, 0, pData, nv12.Length);
-            }
-            finally { if (locked) buf.Unlock(); }
-            buf.CurrentLength = nv12.Length;
-            sample.AddBuffer(buf);
-            sample.SampleTime = _frameIndex * _frameDuration;
-            sample.SampleDuration = _frameDuration;
+            using var input = CreateInputSample(nv12, _frameIndex * _frameDuration);
+            _transform!.ProcessInput(0, input, 0);
+            LastInputWasAccepted = true;
             _frameIndex++;
-            _transform!.ProcessInput(0, sample, 0);
-            byte[]? packet = ReadOutput(out int status);
+            byte[]? packet = ReadOutput(out int status, out _);
             if (status < 0 && status != MF_E_TRANSFORM_NEED_MORE_INPUT)
                 Marshal.ThrowExceptionForHR(status);
+            if (packet != null) LastOutputTimestampUs = timestampUs;
             return packet;
         }
 
-        private byte[]? EncodeHardware(IMFSample input)
+        private IMFSample CreateInputSample(byte[] nv12, long sampleTime)
         {
-            // 一个视频线程串行调用：只在 NeedInput 事件到达后喂入，在 HaveOutput 后取帧。
-            // BeginGetEvent 始终只挂一个，回调里绝不重入 ProcessInput/ProcessOutput。
-            WaitForHardwareEvent(needInput: false, haveOutput: true, timeoutMs: 8);
-            byte[]? result = null;
-            if (_haveOutput) result = EncodeHardwareOutput();
-            WaitForHardwareEvent(needInput: true, haveOutput: false, timeoutMs: 8);
-            if (_needInput)
+            var sample = MediaFactory.MFCreateSample();
+            try
             {
-                try
-                {
-                    _transform!.ProcessInput(0, input, 0);
-                    _hardwareInputAccepted = true;
-                    lock (_eventGate) _needInput = false;
-                }
-                catch (Exception ex) when (Marshal.GetHRForException(ex) == MF_E_NOTACCEPTING)
-                {
-                    _frameIndex--;
-                    _hardwareInputAccepted = false;
-                }
+                using var buffer = MediaFactory.MFCreateMemoryBuffer(nv12.Length);
+                buffer.Lock(out IntPtr data, out _, out _);
+                try { Marshal.Copy(nv12, 0, data, nv12.Length); }
+                finally { buffer.Unlock(); }
+                buffer.CurrentLength = nv12.Length;
+                sample.AddBuffer(buffer);
+                sample.SampleTime = sampleTime;
+                sample.SampleDuration = _frameDuration;
+                return sample;
             }
-            else _frameIndex--;
-            return result;
+            catch { sample.Dispose(); throw; }
+        }
+
+        private byte[]? EncodeAsynchronous(byte[] nv12, long timestampUs, MftEventCallback events, WaitHandle? lifecycle)
+        {
+            long started = Stopwatch.GetTimestamp();
+            var budget = TimeSpan.FromMilliseconds(Math.Clamp(1000d / _fps, 4, 34));
+            byte[]? packet = null;
+            bool triedInput = false;
+
+            while (true)
+            {
+                if (packet == null && events.TakeOutput())
+                    packet = ReadAsynchronousOutput();
+
+                if (!triedInput && _submitted.Count < MaxPendingFrames && events.TakeInput())
+                {
+                    triedInput = true;
+                    long sampleTime = Math.Max(Math.Clamp(timestampUs, 0, long.MaxValue / 10 - 10_000_000) * 10,
+                        _lastInputTime + 1);
+                    using var input = CreateInputSample(nv12, sampleTime);
+                    long at = Stopwatch.GetTimestamp();
+                    try
+                    {
+                        _transform!.ProcessInput(0, input, 0);
+                        LastInputWasAccepted = true;
+                        _lastInputTime = sampleTime;
+                        _submitted.Enqueue(new SubmittedFrame(sampleTime, timestampUs, at));
+                        _hardwareInputAccepted = true;
+                    }
+                    catch (Exception ex) when (Marshal.GetHRForException(ex) == MF_E_NOTACCEPTING)
+                    {
+                        _hardwareInputAccepted = false;
+                    }
+                }
+
+                // A ready packet leaves immediately. Otherwise wait for a driver event under one
+                // per-frame budget, including the output produced by the input submitted above.
+                if ((packet != null && triedInput) || !events.Wait(budget - Stopwatch.GetElapsedTime(started), lifecycle))
+                    return packet;
+            }
+        }
+
+        private byte[]? ReadAsynchronousOutput()
+        {
+            byte[]? packet = ReadOutput(out int status, out long? sampleTime);
+            if (status < 0 && status is not (E_UNEXPECTED or MF_E_TRANSFORM_NEED_MORE_INPUT or MF_E_NO_MORE_TYPES))
+                Marshal.ThrowExceptionForHR(status);
+            if (packet == null) return null;
+            if (!SessionRecorder.Nals(packet).Any(nal => nal.Length > 0 && (packet[nal.Offset] & 0x1f) is >= 1 and <= 5))
+            {
+                if (_waitingForInitialIdr || KeyFrameRequestPending) CacheParameterSets(packet);
+                return null;
+            }
+
+            if (!_submitted.TryDequeue(out var submitted)) return null;
+            double age = Stopwatch.GetElapsedTime(submitted.At).TotalMilliseconds;
+            _lastOutputTime = sampleTime ?? submitted.Time;
+            _lastOutputAgeMs = age;
+            LastOutputTimestampUs = submitted.TimestampUs;
+            if (_hardware && (age > Math.Max(StaleOutputMilliseconds, 4_000d / _fps)
+                || (sampleTime is { } time && time != submitted.Time && _submitted.Any(frame => frame.Time == time))))
+                throw new InvalidOperationException("硬件 H.264 输出过期或发生帧重排");
+            return packet;
         }
 
         private void ReleaseTransform()
         {
+            var callback = _eventCallback;
+            _eventCallback = null;
+            callback?.Stop();
             try { _transform?.ProcessMessage(TMessageType.MessageNotifyEndOfStream, UIntPtr.Zero); } catch { }
+            if (callback != null && _transform is { } transform)
+            {
+                try
+                {
+                    using var shutdown = transform.QueryInterface<IMFShutdown>();
+                    shutdown.Shutdown();
+                }
+                catch { }
+            }
             try { _transform?.Dispose(); } catch { }
-            try { _events?.Dispose(); } catch { }
-            try { _eventCallback?.Dispose(); } catch { }
+            try { callback?.Close(); } catch { }
             try { _outputSample?.RemoveAllBuffers(); } catch { }
             try { _outputSample?.Dispose(); } catch { }
             try { _outputBuffer?.Dispose(); } catch { }
-            _transform = null; _events = null; _eventCallback = null;
-            _outputSample = null; _outputBuffer = null;
-            lock (_eventGate)
-            {
-                _eventPending = _needInput = _haveOutput = false;
-                _eventError = 0;
-            }
-            while (_eventReady.WaitOne(0)) { }
+            _transform = null;
+            _outputSample = null;
+            _outputBuffer = null;
+            _submitted.Clear();
+            _keyFrameRequestedAt = 0;
+            _outputsBeforeRequestedKeyFrame = _outputsWithoutRequestedKeyFrame = 0;
+            _lastInputTime = -1;
+            _lastOutputTime = null;
+            _frameIndex = 0;
             _initialized = false;
+            _hardware = false;
+            _hardwareInputAccepted = false;
         }
 
         private bool FallbackToSoftware(Exception failure)
         {
             if (!_hardware) return false;
-            LastError = "硬编已降级软编：" + failure.GetType().Name + " " + failure.Message;
-            AsyncLog.Append(Path.Combine(Path.GetTempPath(), "soullink-mf-encoder.log"),
-                DateTime.Now.ToString("HH:mm:ss.fff") + "  硬编运行时降级: " + failure + Environment.NewLine);
+            string reason = "硬编已降级软编：" + _transformName + " " + failure.Message;
+            LogCodecApi(reason);
             ReleaseTransform();
-            _hardware = false;
             _hardwareNoOutput = 0;
-            _frameIndex = 0;
-            return TryInitializeCore(_width, _height, _fps, ConfiguredBitrateKbps, allowHardware: false);
+            bool ready = TryInitializeCore(_width, _height, _fps, ConfiguredBitrateKbps, allowHardware: false);
+            LastError = ready ? reason : reason + "；" + LastError;
+            return ready;
         }
-
-        private bool FallbackToSoftware(string reason) => FallbackToSoftware(new InvalidOperationException(reason));
-
-        private void BeginGetEvent()
+        private byte[]? ReadOutput(out int status, out long? sampleTime)
         {
-            if (_events == null || _eventCallback == null) throw new InvalidOperationException("硬件编码器不支持异步事件");
-            lock (_eventGate)
-            {
-                if (_disposed || _eventPending) return;
-                _eventPending = true;
-            }
-            try { _events.BeginGetEvent(_eventCallback, null!); }
-            catch
-            {
-                lock (_eventGate) _eventPending = false;
-                throw;
-            }
-        }
-
-        private bool WaitForHardwareEvent(bool needInput, bool haveOutput, int timeoutMs)
-        {
-            BeginGetEvent();
-            long deadline = Environment.TickCount64 + timeoutMs;
-            while (true)
-            {
-                lock (_eventGate)
-                {
-                    if (_disposed) return false;
-                    if (_eventError != 0) Marshal.ThrowExceptionForHR(_eventError);
-                    if ((needInput && _needInput) || (haveOutput && _haveOutput)) return true;
-
-                }
-                int remaining = (int)Math.Max(0, deadline - Environment.TickCount64);
-                if (remaining <= 0) return false;
-                _eventReady.WaitOne(Math.Min(remaining, 50));
-            }
-        }
-
-        private byte[]? EncodeHardwareOutput()
-        {
-            lock (_eventGate) _haveOutput = false;
-            byte[]? packet = ReadOutput(out int status);
-            if (status < 0 && status is not (E_UNEXPECTED or MF_E_TRANSFORM_NEED_MORE_INPUT or MF_E_NO_MORE_TYPES))
-                Marshal.ThrowExceptionForHR(status);
-            return packet;
-        }
-
-        private byte[]? ReadOutput(out int status)
-        {
-            var packet = ReadOutputSample(out status);
+            var packet = ReadOutputSample(out status, out sampleTime);
             if (status != MF_E_TRANSFORM_STREAM_CHANGE) return packet;
 
             using var outputType = _transform!.GetOutputAvailableType(0, 0);
@@ -515,7 +656,7 @@ namespace SoulLink.Services
             _waitingForInitialIdr = true;
             _sequenceParameters = _pictureParameters = null;
             ConfigureOutputBuffer();
-            return ReadOutputSample(out status);
+            return ReadOutputSample(out status, out sampleTime);
         }
 
         private void ConfigureOutputBuffer()
@@ -533,8 +674,9 @@ namespace SoulLink.Services
             _outputBuffer = MediaFactory.MFCreateMemoryBuffer(_outBufferSize);
         }
 
-        private byte[]? ReadOutputSample(out int status)
+        private byte[]? ReadOutputSample(out int status, out long? sampleTime)
         {
+            sampleTime = null;
             if (!_transformAllocatesOutput)
             {
                 if (_outputSample == null || _outputBuffer == null)
@@ -548,7 +690,13 @@ namespace SoulLink.Services
             {
                 var result = _transform!.ProcessOutput(ProcessOutputFlags.None, 1, ref output, out _);
                 status = result.Code;
-                return result.Success && output.Sample is { } sample ? ExtractNals(sample) : null;
+                if (!result.Success || output.Sample is not { } sample) return null;
+                if (_eventCallback != null)
+                {
+                    try { sampleTime = sample.SampleTime; }
+                    catch (SharpGenException) { }
+                }
+                return ExtractNals(sample);
             }
             finally
             {
@@ -616,21 +764,7 @@ namespace SoulLink.Services
         {
             if (_disposed) return;
             _disposed = true;
-            try
-            {
-                _transform?.ProcessMessage(TMessageType.MessageNotifyEndOfStream, UIntPtr.Zero);
-            }
-            catch { }
-            _eventReady.Set();
-            try { _transform?.Dispose(); } catch { }
-            try { _events?.Dispose(); } catch { }
-            _events = null; _eventCallback = null;
-            try { _outputSample?.RemoveAllBuffers(); } catch { }
-            try { _outputSample?.Dispose(); } catch { }
-            try { _outputBuffer?.Dispose(); } catch { }
-            _outputSample = null; _outputBuffer = null;
-            _eventReady.Dispose();
-            _transform = null;
+            ReleaseTransform();
         }
     }
 }

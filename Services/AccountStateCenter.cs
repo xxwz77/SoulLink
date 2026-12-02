@@ -89,6 +89,9 @@ namespace SoulLink.Services
 
         /// <summary>是否已绑定 BGI 路径。未绑定 = 不读日志、界面显示"未绑定"。</summary>
         public bool Bound;
+        public bool LanLogSource;
+        public bool LanAgentOnline;
+        internal string RunRecordAccount => LanLogSource ? LanAgentLogs.RecordAccount(AccountId) : UserName;
 
         /// <summary>
         /// **当前运行中的配置组名**（粘性快照：出现新的才替换，跨天滚动时继承）。
@@ -279,6 +282,7 @@ namespace SoulLink.Services
                 {
                     _timer?.Dispose();
                     _timer = null;
+                    _timerConfig = null;
                 }
             }
             catch { }
@@ -537,17 +541,17 @@ namespace SoulLink.Services
         //     数据刷新继续（BgiLogCenter.Tick 是自动化流程触发源，不能停）
         //     界面通知停止（没人看，重绘纯浪费）
         // ★ 恢复窗口时：
-        //     调用 SetUiVisible(true)，内部会强制刷一轮并通知 UI ——
-        //     否则界面停在最小化前的旧数据，用户不知道发生了什么。
+        //     从最近一次快照恢复，再由后台合并刷新。
 
         private static volatile bool _uiVisible = true;
+        private static int _restoreRefreshQueued;
 
         /// <summary>当前是否有可见窗口消费刷新结果。</summary>
         public static bool UiVisible() => _uiVisible;
 
         /// <summary>
         /// 由主窗口在显示/隐藏时调用。
-        /// 由隐藏变可见时会**立刻**查一轮并通知 UI（恢复窗口不显示旧数据）。
+        /// 恢复时先显示已有快照，再由后台补一轮系统状态。
         /// </summary>
         public static void SetUiVisible(bool visible)
         {
@@ -556,22 +560,26 @@ namespace SoulLink.Services
             if (!visible) return;
             if (!wasHidden) return;      // 一直可见，不用重复刷
 
-            try
-            {
-                var cfg = _timerConfig ?? App.Config;
-                if (cfg == null) return;
+            if (Interlocked.Increment(ref _restoreRefreshQueued) == 1)
+                ThreadPool.QueueUserWorkItem(_ => RefreshAfterRestore());
+        }
 
-                // 恢复窗口要立刻看到真实状态：强制查一次并推给界面。
-                //
-                // ★ 只刷一次，**不进快档**。
-                //   原来这里走的是 Kick()，它会顺带开启 KickFastWindow（45 秒）
-                //   的 1 秒/轮快刷。而"恢复窗口"是浏览行为，不是状态剧烈变化 ——
-                //   实测这条路径让恢复后 20-40 秒的 CPU 达到 16.9% 单核，
-                //   45 秒窗口过期后立刻回落到 0.7%。
-                //   快档只应由真实变化触发（RDP 连接成功 / 投送 / 代理启动）。
-                RefreshNow(cfg);
+        private static void RefreshAfterRestore()
+        {
+            do
+            {
+                // Several hide/show transitions before this point share the latest snapshot.
+                Interlocked.Exchange(ref _restoreRefreshQueued, 1);
+                try
+                {
+                    var cfg = Volatile.Read(ref _timerConfig);
+                    if (cfg == null || !UiVisible()) continue;
+                    try { Changed?.Invoke(); } catch { }
+                    if (ReferenceEquals(cfg, Volatile.Read(ref _timerConfig)) && UiVisible()) RefreshOnce(cfg);
+                }
+                catch (Exception ex) { App.AppendErrorLog("Restore account snapshot", ex); }
             }
-            catch { }
+            while (Interlocked.CompareExchange(ref _restoreRefreshQueued, 0, 1) != 1);
         }
 
         /// <summary>切换轮询周期（仅在变化时重建定时器）。</summary>
@@ -623,7 +631,7 @@ namespace SoulLink.Services
                 bool businessCurrent = DogfoodRecordReader.CurrentBusinessDay(refreshedAt) == businessDay;
                 foreach (var st in accounts)
                 {
-                    totals.TryGetValue(st.UserName, out var sum);
+                    totals.TryGetValue(st.RunRecordAccount, out var sum);
                     if (calendarCurrent) st.CollectedDogfood = new AccountState.DogfoodTotal(calendarDay, sum.CalendarExp, sum.CalendarMora);
                     if (businessCurrent) st.CollectedBusinessDogfood = new AccountState.DogfoodTotal(businessDay, sum.BusinessExp, sum.BusinessMora);
                 }
@@ -652,7 +660,8 @@ namespace SoulLink.Services
                 if (Interlocked.Exchange(ref _configurationDirty, 0) != 0)
                 {
                     lock (_sync) foreach (var st in _states.Values) { st.BgiPath = ""; st.BgiLogWrite = DateTime.MinValue; }
-                    BgiDataCenter.RefreshAll(AccountScope.Accounts(cfg).Select(a => a.UserName));
+                    BgiDataCenter.RefreshAll(AccountScope.Accounts(cfg)
+                        .Where(a => !AccountScope.IsLanAgentPaired(a)).Select(a => a.UserName));
                 }
 
                 // ① 一次查询会话（所有账号共用）
@@ -749,9 +758,45 @@ namespace SoulLink.Services
             Dictionary<int, BgiLogWatcher.Instance> bgi,
             AppConfig cfg, ref bool anyChanged)
         {
+            bool lan = LanAgentHost.IsPaired(st.AccountId);
+            bool agentOnline = lan && LanAgentHost.Online(st.AccountId);
+            if (st.LanLogSource != lan)
+            {
+                st.LanLogSource = lan;
+                st.BgiPath = "";
+                st.BgiLogFile = "";
+                st.BgiLogWrite = DateTime.MinValue;
+                st.RecentLog = "";
+                st.RecentLogAt = DateTime.MinValue;
+                st.LogTail = Array.Empty<BgiLogLine>();
+                st.LogTailSeq = 0;
+                st.LogTailFile = "";
+                st.LastTaskLine = "";
+                st.Groups = Array.Empty<ScriptGroupRun>();
+                st.GroupsSource = "";
+                st.GroupsReadError = "";
+                st.GroupsUpdatedAt = DateTime.MinValue;
+                st.Today = new DailyStats();
+                st.ErrorCount = st.WarnCount = st.FailCount = 0;
+                st.LogBytes = st.CenterChars = 0;
+                st.CurrentGroup = st.LastGroup = st.OneDragon = "";
+                st.CurrentGroupAt = st.StoppedAt = DateTime.MinValue;
+                st.DogfoodRecordStamp = "";
+                st.DogfoodDate = st.DogfoodRecordPath = "";
+                st.DogfoodReadAt = st.DogfoodFileWriteAt = DateTime.MinValue;
+                st.Bound = lan;
+                anyChanged = true;
+            }
+            if (st.LanAgentOnline != agentOnline)
+            {
+                st.LanAgentOnline = agentOnline;
+                anyChanged = true;
+            }
+
             // ── 会话 ──
             Models.SessionInfo? sess = null;
-            try { sess = SessionService.Find(sessions, st.UserName); } catch { }
+            if (!lan)
+                try { sess = SessionService.Find(sessions, st.UserName); } catch { }
             int newSid = sess?.Id ?? 0;
             string newState = sess?.State ?? "";
             if (newSid != st.SessionId || newState != st.SessionState)
@@ -791,16 +836,17 @@ namespace SoulLink.Services
             }
 
             // ── BGI 路径（统一解析，供各处取用）──
-            try
-            {
-                var info = BgiPathResolver.Resolve(st.UserName, sessions, persist: false);
-                if (!string.Equals(st.BgiPath, info.Path, StringComparison.OrdinalIgnoreCase))
+            if (!lan)
+                try
                 {
-                    st.BgiPath = info.Path;
-                    anyChanged = true;
+                    var info = BgiPathResolver.Resolve(st.UserName, sessions, persist: false);
+                    if (!string.Equals(st.BgiPath, info.Path, StringComparison.OrdinalIgnoreCase))
+                    {
+                        st.BgiPath = info.Path;
+                        anyChanged = true;
+                    }
                 }
-            }
-            catch { }
+                catch { }
 
             st.RuntimeTarget = inst is { StartTime: var started } && started != DateTime.MaxValue
                 && started != DateTime.MinValue && string.Equals(inst.ExePath, st.BgiPath, StringComparison.OrdinalIgnoreCase)
@@ -818,7 +864,7 @@ namespace SoulLink.Services
                 {
                     st.DogfoodRecords = new List<DogfoodRecord>();
                     st.DogfoodRoute = DogfoodEndingRoute.Unknown;
-                    st.DogfoodValid = false; st.DogfoodReason = "未配置 BGI 路径";
+                    st.DogfoodValid = false; st.DogfoodReason = lan ? "局域网代理同步 BGI 日志" : "未配置 BGI 路径";
                     st.DogfoodExp = 0; st.DogfoodMora = 0; st.DogfoodExpReachedLimit = false;
                 }
                 else
@@ -877,12 +923,11 @@ namespace SoulLink.Services
             //   现在日志只在 BgiLogCenter 里被**单遍流式**消费一次（130ms / 1MB 分配），
             //   这里只是一次无锁的结构拷贝。
             var snap = BgiLogCenter.Snapshot(st.AccountId);
-            if (snap != null)
+            if (snap != null && snap.LanSource == lan)
             {
-                bool changed = snap.CurrentGroup != st.CurrentGroup
+                bool changed = (!lan && (snap.CurrentGroup != st.CurrentGroup || snap.OneDragon != st.OneDragon))
                             || snap.LastGroup != st.LastGroup
                             || snap.StoppedAt != st.StoppedAt
-                            || snap.OneDragon != st.OneDragon
                             || snap.LogFile != st.BgiLogFile
                             || snap.ErrorCount != st.ErrorCount
                             || snap.WarnCount != st.WarnCount
@@ -890,11 +935,11 @@ namespace SoulLink.Services
                             || snap.Error != st.GroupsReadError;
 
                 st.Bound = snap.Bound;
-                st.CurrentGroup = snap.CurrentGroup;
-                st.CurrentGroupAt = snap.CurrentGroupAt;
+                st.CurrentGroup = lan ? "" : snap.CurrentGroup;
+                st.CurrentGroupAt = lan ? DateTime.MinValue : snap.CurrentGroupAt;
                 st.LastGroup = snap.LastGroup;
                 st.StoppedAt = snap.StoppedAt;
-                st.OneDragon = snap.OneDragon;
+                st.OneDragon = lan ? "" : snap.OneDragon;
                 st.ErrorCount = snap.ErrorCount;
                 st.WarnCount = snap.WarnCount;
                 st.FailCount = snap.FailCount;
@@ -908,6 +953,7 @@ namespace SoulLink.Services
                 st.LogTail = snap.Tail;
                 st.LogTailSeq = snap.LastSeq;
                 st.LogTailFile = snap.LogFile ?? "";
+                st.LastTaskLine = snap.LastTaskLine;
                 st.GroupsUpdatedAt = snap.UpdatedAt;
                 st.GroupsSource = snap.LogFile ?? "";
                 st.LogBytes = snap.FileLength;

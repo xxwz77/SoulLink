@@ -15,17 +15,23 @@ internal sealed class QqBotView : UserControl
     private readonly QqBotPlugin _plugin;
     private readonly StackPanel _panel = new() { MaxWidth=820, HorizontalAlignment=HorizontalAlignment.Left };
     private readonly StackPanel _editor = new(), _interactive = new(), _confirmation = new() { Visibility=Visibility.Collapsed };
+    private readonly StackPanel _callbackSettings = new(), _groupInteractive = new();
     private readonly ComboBox _bots=new(), _targets=new();
+    private readonly ComboBox _boundGroups=new(), _groupTargets=new();
     private readonly TextBox _app=new(), _port=new(), _openId=new(), _confirmationCode=new() { MaxLength=8 },
         _notificationAccount=new() { MaxLength=128 };
     private readonly PasswordBox _secret=new();
     private readonly CheckBox _webhook=new() { Content="启用 QQ 私聊指令（Webhook）", Margin=new Thickness(0,12,0,4) };
+    private readonly CheckBox _groupWebhook=new() { Content="启用 QQ 群聊指令（Webhook）", Margin=new Thickness(0,4,0,4) };
+    private readonly TextBox _groupMember=new() { MaxLength=256 };
     private readonly TextBlock _status=Label(""), _feedback=Label("");
     private readonly ListBox _grants=new() { MaxHeight=160 }, _bindings=new() { MaxHeight=160 };
+    private readonly ListBox _groupGrants=new() { MaxHeight=160 };
     private readonly Dictionary<BotPermission,CheckBox> _choices=[];
     private readonly List<Grant> _draft=[];
     private readonly List<NotificationBinding> _draftBindings=[];
-    private readonly Button _cancelOperation;
+    private readonly List<GroupRdpGrant> _draftGroupGrants=[];
+    private readonly Button _cancelOperation, _syncShortcutMenu, _syncGroupMenu;
     private CancellationTokenSource? _operation;
     private (QqBindingProof Proof, string AccountFilter)? _pending;
     private IInputElement? _previousFocus;
@@ -50,11 +56,20 @@ internal sealed class QqBotView : UserControl
         _editor.Children.Add(Row(Button("绑定 QQ 私聊",async (_,_)=>await BindAsync(QqDestinationKind.Personal)),
             Button("绑定 QQ 群",async (_,_)=>await BindAsync(QqDestinationKind.Group))));
         Field(_editor,"QQ 通知接收方",_bindings);
+        _syncGroupMenu=Button("为选中群同步指令面板",async (_,_)=>await SyncGroupMenuAsync());
+        _syncGroupMenu.ToolTip="先保存已验证的 QQ 群绑定，并启用 QQ 群聊指令。面板只对选中群生效。";
+        ToolTipService.SetShowOnDisabled(_syncGroupMenu,true);
         _editor.Children.Add(Row(Button("测试选中接收方",async (_,_)=>await TestAsync()),
-            Button("移除选中绑定",(_,_)=>RemoveBinding())));
+            Button("移除选中绑定",(_,_)=>RemoveBinding()),_syncGroupMenu));
         _editor.Children.Add(_webhook);
+        _editor.Children.Add(_groupWebhook);
+        _editor.Children.Add(_callbackSettings);
+        Field(_callbackSettings,"回调监听端口（本机）",_port);
         _editor.Children.Add(_interactive);
-        Field(_interactive,"回调监听端口（本机）",_port);
+        _syncShortcutMenu=Button("同步 QQ 快捷菜单",async (_,_)=>await SyncShortcutMenuAsync());
+        _syncShortcutMenu.ToolTip="先启用并保存私聊指令。同步将加入所有用户可见的 QQ 单聊菜单。";
+        ToolTipService.SetShowOnDisabled(_syncShortcutMenu,true);
+        _interactive.Children.Add(Row(_syncShortcutMenu));
         Field(_interactive,"已授权的用户和会话",_grants);
         Field(_interactive,"用户 OpenID（在 QQ 私聊发送「我的ID」获取）",_openId);
         Field(_interactive,"绑定会话",_targets);
@@ -68,6 +83,16 @@ internal sealed class QqBotView : UserControl
         }
         _interactive.Children.Add(permissions);
         _interactive.Children.Add(Row(Button("加入或更新授权",(_,_)=>EditGrant()),Button("移除选中授权",(_,_)=>RemoveGrant())));
+        _editor.Children.Add(_groupInteractive);
+        _groupInteractive.Children.Add(Label("群聊指令及回复对群成员可见。在 QQ 开放平台订阅群聊 @ 消息，使用私聊时另外订阅私聊消息。先绑定该群，再让成员在该群 @ 机器人发送「我的ID」，用返回的群内成员 OpenID 添加授权。主会话不能通过 RDP 启动或注销。"));
+        Field(_groupInteractive,"已绑定的 QQ 群",_boundGroups);
+        _boundGroups.DisplayMemberPath=nameof(GroupOption.Label);
+        Field(_groupInteractive,"群内成员 OpenID",_groupMember);
+        Field(_groupInteractive,"允许启动或注销的 RDP 会话",_groupTargets);
+        _groupTargets.DisplayMemberPath=nameof(MessagingTarget.Name);
+        _groupInteractive.Children.Add(Row(Button("加入或更新群成员授权",(_,_)=>EditGroupGrant()),
+            Button("移除选中群成员授权",(_,_)=>RemoveGroupGrant())));
+        Field(_groupInteractive,"已授权的群成员和会话",_groupGrants);
         _editor.Children.Add(Row(Button("保存",async (_,_)=>await SaveAsync()),Button("删除此机器人",async (_,_)=>await DeleteAsync())));
         _panel.Children.Add(_feedback);
         Field(_confirmation,"QQ 回复的确认码",_confirmationCode);
@@ -77,11 +102,15 @@ internal sealed class QqBotView : UserControl
         _cancelOperation=Button("取消",(_,_)=>CancelOperation());
         _cancelOperation.Visibility=Visibility.Collapsed;
         _panel.Children.Add(Row(_cancelOperation));
-        _webhook.Checked+=(_,_)=>_interactive.Visibility=Visibility.Visible;
-        _webhook.Unchecked+=(_,_)=>_interactive.Visibility=Visibility.Collapsed;
+        _webhook.Checked+=(_,_)=>RefreshInteractiveControls();
+        _webhook.Unchecked+=(_,_)=>RefreshInteractiveControls();
+        _groupWebhook.Checked+=(_,_)=>RefreshInteractiveControls();
+        _groupWebhook.Unchecked+=(_,_)=>RefreshInteractiveControls();
         _app.TextChanged+=(_,_)=>ClearBindingsForChangedApp();
         _bots.SelectionChanged+=(_,_)=>{ if (!_loading) LoadBot(SelectedId); };
         _grants.SelectionChanged+=(_,_)=>LoadGrant();
+        _groupGrants.SelectionChanged+=(_,_)=>LoadGroupGrant();
+        _bindings.SelectionChanged+=(_,_)=>RefreshGroupMenuState();
         RefreshBots(null);
     }
     private static TextBlock Label(string text) => new(){Text=text,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,5,0,3)};
@@ -131,16 +160,31 @@ internal sealed class QqBotView : UserControl
         _baseline=bot?.Config;
         _draftOwnerId=null;
         _app.Text=id??""; _app.IsReadOnly=id!=null; _secret.Clear();
-        var used=_plugin.Bots.Where(b=>b.Config.ReceivesCommands).Select(b=>b.Config.Port).ToHashSet();
+        var used=_plugin.Bots.Where(b=>b.Config.UsesWebhook).Select(b=>b.Config.Port).ToHashSet();
         _port.Text=(bot?.Config.Port??Enumerable.Range(18450,1024).FirstOrDefault(p=>!used.Contains(p))).ToString();
         _webhook.IsChecked=bot?.Config.ReceivesCommands==true;
-        _interactive.Visibility=_webhook.IsChecked==true?Visibility.Visible:Visibility.Collapsed;
-        _targets.ItemsSource=ModuleMessaging.Targets(); _targets.SelectedIndex=-1;
+        _groupWebhook.IsChecked=bot?.Config.GroupCommandsEnabled==true;
+        RefreshInteractiveControls();
+        var targets=ModuleMessaging.Targets();
+        _targets.ItemsSource=targets; _targets.SelectedIndex=-1;
+        _groupTargets.ItemsSource=targets.Where(t=>t.Id!=QuickActionPlan.PrimaryId).ToArray();
+        _groupTargets.SelectedIndex=-1; _groupMember.Clear();
         _openId.Clear(); foreach(var c in _choices.Values) c.IsChecked=false;
         _draft.Clear(); if (bot!=null) _draft.AddRange(bot.Config.Grants);
         _draftBindings.Clear(); if (bot!=null) _draftBindings.AddRange(bot.Config.Bindings);
+        _draftGroupGrants.Clear(); if (bot!=null) _draftGroupGrants.AddRange(bot.Config.GroupGrants);
         _notificationAccount.Clear();
         RebuildBindings(); RebuildGrants(); RefreshStatus(); _feedback.Text="";
+    }
+    private void RefreshInteractiveControls()
+    {
+        bool privateCommands = _webhook.IsChecked == true;
+        bool groupCommands = _groupWebhook.IsChecked == true;
+        _callbackSettings.Visibility = privateCommands || groupCommands ? Visibility.Visible : Visibility.Collapsed;
+        _interactive.Visibility = privateCommands ? Visibility.Visible : Visibility.Collapsed;
+        _groupInteractive.Visibility = groupCommands ? Visibility.Visible : Visibility.Collapsed;
+        _syncShortcutMenu.IsEnabled = privateCommands && _baseline?.ReceivesCommands == true;
+        RefreshGroupMenuState();
     }
     private void ClearBindingsForChangedApp()
     {
@@ -148,6 +192,7 @@ internal sealed class QqBotView : UserControl
         _draftOwnerId=null;
         _draftBindings.Clear();
         _draft.Clear();
+        _draftGroupGrants.Clear();
         RebuildBindings(); RebuildGrants();
         _feedback.Text="AppID 已更改，请用新机器人重新绑定。";
     }
@@ -162,6 +207,8 @@ internal sealed class QqBotView : UserControl
             _bindings.Items.Add(item);
             if (binding==select) _bindings.SelectedItem=item;
         }
+        RefreshBoundGroups();
+        RefreshGroupMenuState();
     }
     private static string AccountDescription(string account) => account.Length==0?"本登录账号的全部订阅":$"「{account}」的订阅";
     private CancellationToken BeginOperation()
@@ -248,6 +295,9 @@ internal sealed class QqBotView : UserControl
     {
         if (_bindings.SelectedItem is not ListBoxItem {Tag:NotificationBinding binding}) return;
         _draftBindings.Remove(binding);
+        if (binding.Recipient.Kind == QqDestinationKind.Group &&
+            !_draftBindings.Any(item => item.Recipient == binding.Recipient))
+            _draftGroupGrants.RemoveAll(grant => grant.GroupOpenId == binding.Recipient.OpenId);
         RebuildBindings();
         _feedback.Text="已移除绑定，保存后生效。";
     }
@@ -269,6 +319,48 @@ internal sealed class QqBotView : UserControl
     }
     private static string ErrorText(Exception error) => error is ArgumentException or InvalidOperationException or TimeoutException or HttpRequestException or InvalidDataException
         ? error.Message : error.GetType().Name;
+    private async Task SyncShortcutMenuAsync()
+    {
+        if (!_active || _busy || _webhook.IsChecked != true || _baseline is not { ReceivesCommands: true } saved) return;
+        var ct = BeginOperation();
+        _feedback.Text = "正在同步 QQ 单聊快捷菜单…";
+        try
+        {
+            bool updated = await _plugin.SyncShortcutMenuAsync(saved, ct);
+            _feedback.Text = updated ? "已同步 QQ 单聊快捷菜单，可在手机 QQ 私聊打开 SoulLink 菜单。"
+                : "QQ 单聊快捷菜单已是最新配置。";
+        }
+        catch (OperationCanceledException) { _feedback.Text = "快捷菜单同步已停止，可重新同步确认当前状态。"; }
+        catch (Exception ex) { _feedback.Text = "同步失败 · " + ErrorText(ex); }
+        finally { EndOperation(); }
+    }
+    private void RefreshGroupMenuState() => _syncGroupMenu.IsEnabled = _groupWebhook.IsChecked == true
+        && _baseline is { GroupCommandsEnabled: true } saved && SelectedGroup(saved) != null;
+
+    private QqDestination? SelectedGroup(BotConfig saved)
+    {
+        if (_bindings.SelectedItem is not ListBoxItem { Tag: NotificationBinding binding }
+            || binding.Recipient.Kind != QqDestinationKind.Group
+            || !saved.Bindings.Any(item => item.Recipient == binding.Recipient)) return null;
+        return binding.Recipient;
+    }
+
+    private async Task SyncGroupMenuAsync()
+    {
+        if (!_active || _busy || _groupWebhook.IsChecked != true || _baseline is not { GroupCommandsEnabled: true } saved
+            || SelectedGroup(saved) is not { } group) return;
+        var ct = BeginOperation();
+        _feedback.Text = "正在同步选中 QQ 群的指令面板…";
+        try
+        {
+            bool updated = await _plugin.SyncGroupPanelAsync(saved, group, ct);
+            _feedback.Text = updated ? "已同步选中 QQ 群的指令面板，在群聊中 @机器人 后可选指令。"
+                : "选中 QQ 群的指令面板已是最新配置。";
+        }
+        catch (OperationCanceledException) { _feedback.Text = "群指令面板同步已停止，可重新同步确认当前状态。"; }
+        catch (Exception ex) { _feedback.Text = "同步失败 · " + ErrorText(ex); }
+        finally { EndOperation(); }
+    }
     private void RebuildGrants()
     {
         _grants.Items.Clear();
@@ -304,6 +396,55 @@ internal sealed class QqBotView : UserControl
         if (_grants.SelectedItem is ListBoxItem {Tag:Grant g})
         { _draft.Remove(g); RebuildGrants(); _feedback.Text="已从草稿移除，保存后生效。"; }
     }
+    private sealed record GroupOption(string OpenId, string Label);
+    private static string GroupLabel(string openId) => "QQ群 · …" + openId[Math.Max(0,openId.Length-8)..];
+
+    private void RefreshBoundGroups()
+    {
+        var selected = (_boundGroups.SelectedItem as GroupOption)?.OpenId;
+        var options = _draftBindings.Where(binding => binding.Recipient.Kind == QqDestinationKind.Group)
+            .Select(binding => binding.Recipient.OpenId).Distinct(StringComparer.Ordinal)
+            .Select(id => new GroupOption(id, GroupLabel(id))).ToArray();
+        _boundGroups.ItemsSource=options;
+        _boundGroups.SelectedItem=options.FirstOrDefault(group=>group.OpenId==selected) ?? options.FirstOrDefault();
+        RebuildGroupGrants();
+    }
+    private void RebuildGroupGrants()
+    {
+        _groupGrants.Items.Clear();
+        foreach (var grant in _draftGroupGrants)
+        {
+            var target = _groupTargets.Items.Cast<MessagingTarget>().FirstOrDefault(t=>t.Id==grant.TargetId);
+            _groupGrants.Items.Add(new ListBoxItem { Tag=grant,
+                Content=$"{GroupLabel(grant.GroupOpenId)} · {grant.MemberOpenId} · {target?.Name ?? grant.TargetId}" });
+        }
+    }
+    private void LoadGroupGrant()
+    {
+        if (_groupGrants.SelectedItem is not ListBoxItem { Tag:GroupRdpGrant grant }) return;
+        _boundGroups.SelectedItem=_boundGroups.Items.Cast<GroupOption>().FirstOrDefault(group=>group.OpenId==grant.GroupOpenId);
+        _groupTargets.SelectedItem=_groupTargets.Items.Cast<MessagingTarget>().FirstOrDefault(target=>target.Id==grant.TargetId);
+        _groupMember.Text=grant.MemberOpenId;
+    }
+    private void EditGroupGrant()
+    {
+        var member = _groupMember.Text.Trim();
+        if (_boundGroups.SelectedItem is not GroupOption group || !QqTransport.ValidOpenId(member) ||
+            _groupTargets.SelectedItem is not MessagingTarget target)
+        { _feedback.Text="请选择已绑定的 QQ 群、群成员 OpenID 和一个 RDP 会话。"; return; }
+        _draftGroupGrants.RemoveAll(grant => grant.GroupOpenId==group.OpenId && grant.MemberOpenId==member && grant.TargetId==target.Id);
+        _draftGroupGrants.Add(new(group.OpenId,member,target.Id,target.User));
+        _draftOwnerId=_app.Text.Trim();
+        RebuildGroupGrants();
+        _feedback.Text="群成员授权已加入草稿，保存后生效。";
+    }
+    private void RemoveGroupGrant()
+    {
+        if (_groupGrants.SelectedItem is not ListBoxItem { Tag:GroupRdpGrant grant }) return;
+        _draftGroupGrants.Remove(grant);
+        RebuildGroupGrants();
+        _feedback.Text="群成员授权已从草稿移除，保存后生效。";
+    }
     private async Task SaveAsync()
     {
         if (_busy) return;
@@ -311,11 +452,13 @@ internal sealed class QqBotView : UserControl
         if (SelectedId==null && _plugin.Bots.Any(b=>b.Config.AppId==id))
         { _feedback.Text="此 AppID 已存在，请在上方选择后编辑。"; return; }
         bool webhook=_webhook.IsChecked==true;
-        if (!int.TryParse(_port.Text,out int port) && webhook) { _feedback.Text="请输入有效端口。"; return; }
+        bool groupWebhook=_groupWebhook.IsChecked==true;
+        if (!int.TryParse(_port.Text,out int port) && (webhook || groupWebhook)) { _feedback.Text="请输入有效端口。"; return; }
         _busy=true; _panel.IsEnabled=false;
         try
         {
-            await _plugin.SaveAsync(id,_secret.Password.Trim(),port,webhook,_draft.ToArray(),_draftBindings.ToArray(),_baseline);
+            await _plugin.SaveAsync(id,_secret.Password.Trim(),port,webhook,_draft.ToArray(),_draftBindings.ToArray(),
+                groupWebhook,_draftGroupGrants.ToArray(),_baseline);
             RefreshBots(id); _feedback.Text="已保存。";
         }
         catch(Exception ex) { _feedback.Text=ex is ArgumentException or InvalidOperationException?ex.Message:"保存失败 · "+ex.GetType().Name; }
@@ -357,7 +500,9 @@ internal sealed class Tutorial : Window
             ("取得机器人凭据","QQ 开放平台  →  机器人  →  开发管理","在 QQ 开放平台创建或选取个人机器人，将 AppID 和 AppSecret 填入 SoulLink。"),
             ("绑定私聊或群聊","发送桌面验证码  →  在桌面填写 QQ 确认码","先在手机 QQ 添加机器人或将它加入群。点击对应绑定按钮，按提示发验证码，再把机器人回复的确认码填回 SoulLink。"),
             ("测试并保存通知","选择接收方  →  测试  →  保存","收到测试通知后点击保存。在「消息订阅」启用要发送的订阅规则，并在 QQ 允许机器人发送主动消息。"),
-            ("配置 QQ 私聊指令",$"公网 HTTPS 回调  →  127.0.0.1:{port}/qqbot/","需要 QQ 菜单、截图或快捷动作时，启用 QQ 私聊指令。在开放平台配置你自己的 HTTPS 回调并订阅单聊事件，反代保留正文和签名头，上游 Host 设置为本机监听地址。私聊发送「我的ID」获取 OpenID，再在桌面逐项授予会话权限。")
+            ("配置 QQ 私聊指令",$"公网 HTTPS 回调  →  127.0.0.1:{port}/qqbot/","启用私聊指令，在 QQ 开放平台订阅单聊消息事件，并将公网 HTTPS 回调转发至所示本机地址。转发时保留正文和签名头，使用本机监听地址作为上游 Host。用户私聊机器人发送「我的ID」，管理员用返回的 OpenID 添加会话授权并保存。发送「菜单」可查看全部操作指令。"),
+            ("同步 QQ 单聊快捷菜单","SoulLink  →  会话状态 · 快捷动作 · 启动/注销 RDP","保存启用私聊的机器人，再点击「同步 QQ 快捷菜单」。在手机 QQ 单聊中点快捷按钮，命令会填进输入框，按发送后执行。RDP 指令会提示选择会话，注销还须确认。菜单对所有单聊用户可见，会话操作仍须授权。"),
+            ("同步 QQ 群指令面板","选中已绑定的群  →  同步面板  →  在群里 @机器人","启用并保存 QQ 群聊指令，在 QQ 开放平台订阅群 @机器人消息。选中已绑定并保存的群，点击「为选中群同步指令面板」。在群中 @机器人 选择指令并发送，随后按提示选择会话。注销还须确认。面板只在选中的群生效。")
         ];
         Title="QQ 机器人配置教程"; Width=610; Height=395; MinWidth=465; MinHeight=390;
         WindowStartupLocation=WindowStartupLocation.CenterOwner;
@@ -393,10 +538,10 @@ internal sealed class Tutorial : Window
         _step.Text=$"{index+1} / {_slides.Length}   {slide.Title}"; _example.Text=slide.Demo; _body.Text=slide.Body;
         _play.Content=_playing?"暂停演示":"播放演示";
         string sample=index switch { 0=>"AppID   10203040     AppSecret   ••••••••", 1=>"QQ 确认码   90126834",
-            2=>"SoulLink QQ 测试通知", _=>"菜单   →   截图 测试会话" };
+            2=>"SoulLink QQ 测试通知", 3=>"菜单   →   截图 测试会话", 4=>"会话状态   →   状态", _=>"@机器人   →   启动RDP" };
         _field.BeginAnimation(TextBlock.TextProperty,null);
         _field.Text=sample;
-        _result.Text=index switch{0=>"填入凭据",1=>"确认接收方",2=>"收到通知",_=>"收到截图"};
+        _result.Text=index switch{0=>"填入凭据",1=>"确认接收方",2=>"收到通知",3=>"收到截图",_=>"按发送"};
         _tap.BeginAnimation(OpacityProperty,null);
         if (!_playing) return;
         var typing=new StringAnimationUsingKeyFrames();

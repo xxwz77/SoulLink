@@ -44,9 +44,14 @@ internal sealed class ViewerFrameQueue<T>
     {
         if (!_pending.TryPeek(out var oldest) || now - oldest.QueuedAt < maxAgeMs) return 0;
         int count = _pending.Count;
+        ResetForIdr();
+        return count;
+    }
+
+    internal void ResetForIdr()
+    {
         _pending.Clear();
         _waitingForIdr = true;
-        return count;
     }
 
     internal T Dequeue() => _pending.Dequeue().Frame;

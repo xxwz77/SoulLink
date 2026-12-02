@@ -9,6 +9,7 @@ namespace SoulLink.Plugins.Notifications;
 
 internal static partial class ChannelProvider
 {
+    internal const int MaxFlowScreenshotBytes = 10 * 1024 * 1024;
     private const string ApiBase = "https://discord.com/api/v10";
     private static readonly char[] IdSeparators = [',', '，', ';', '；', ' ', '\r', '\n', '\t'];
 
@@ -32,8 +33,8 @@ internal static partial class ChannelProvider
             throw new InvalidOperationException("请至少填写一个 Discord 频道或私信用户 ID。");
 
         var format = c.Get("format").Trim();
-        var image = c.Image is { Length: > 0 and <= 10 * 1024 * 1024 } attachment ? attachment : null;
-        var payload = CreatePayload(format, title, body, c.Timestamp, image != null);
+        var image = c.Image is { Length: > 0 and <= MaxFlowScreenshotBytes } attachment ? attachment : null;
+        var payload = CreatePayload(c, format, title, body, image);
         var successfulChannels = new HashSet<string>(StringComparer.Ordinal);
         var failureCount = 0;
         var lastError = "";
@@ -76,13 +77,15 @@ internal static partial class ChannelProvider
         }
         if (successfulChannels.Count == 0)
             throw new InvalidOperationException($"Discord 的 {targets.Length} 个推送目标均发送失败。{lastError}");
+        if (c.IsFlowNotification && failureCount != 0)
+            throw new InvalidOperationException($"Discord 已提交至 {successfulChannels.Count} 个频道，{failureCount} 个推送目标失败。{lastError}");
         if (failureCount != 0)
             Trace.TraceWarning($"Discord 有 {failureCount} 个推送目标发送失败。{lastError}");
     }
 
-    private static Dictionary<string, object> CreatePayload(string format, string title, string body,
-        DateTimeOffset timestamp, bool hasImage)
+    private static Dictionary<string, object> CreatePayload(ChannelContext context, string format, string title, string body, byte[]? image)
     {
+        string? fileName = image == null ? null : ChannelContext.ScreenshotFileName(image);
         var payload = new Dictionary<string, object>
         {
             ["allowed_mentions"] = new { parse = Array.Empty<string>() },
@@ -91,24 +94,24 @@ internal static partial class ChannelProvider
         {
             var embed = new Dictionary<string, object>
             {
-                ["title"] = Limit(title, 256),
-                ["description"] = Limit(body, 4096),
+                ["title"] = Limit(title, 256, context.IsFlowNotification),
+                ["description"] = Limit(body, 4096, context.IsFlowNotification),
                 ["color"] = 0x3B82F6,
-                ["timestamp"] = timestamp.ToUniversalTime(),
+                ["timestamp"] = context.Timestamp.ToUniversalTime(),
             };
-            if (hasImage)
-                embed["image"] = new { url = "attachment://screenshot.png" };
+            if (fileName != null)
+                embed["image"] = new { url = "attachment://" + fileName };
             payload["embeds"] = new[] { embed };
         }
         else
         {
             if (format.Length != 0 && !format.Equals("Plain", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Discord Bot 消息格式可填写 Plain 或 Embed。");
-            var footer = $"-# {Limit(title, 256)}\n-# {timestamp.ToLocalTime():yyyy-MM-dd HH:mm:ss}";
-            payload["content"] = string.IsNullOrWhiteSpace(body) ? footer : Limit(body, 1999 - footer.Length) + "\n" + footer;
+            var footer = $"-# {Limit(title, 256, context.IsFlowNotification)}\n-# {context.Timestamp.ToLocalTime():yyyy-MM-dd HH:mm:ss}";
+            payload["content"] = context.HasBody(body) ? Limit(body, 1999 - footer.Length, context.IsFlowNotification) + "\n" + footer : footer;
         }
-        if (hasImage)
-            payload["attachments"] = new[] { new { id = 0, filename = "screenshot.png" } };
+        if (fileName != null)
+            payload["attachments"] = new[] { new { id = 0, filename = fileName } };
         return payload;
     }
 
@@ -117,11 +120,11 @@ internal static partial class ChannelProvider
         if (image == null)
             return JsonContent.Create(payload);
         var bytes = new ByteArrayContent(image);
-        bytes.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+        bytes.Headers.ContentType = new MediaTypeHeaderValue(ChannelContext.ScreenshotMediaType(image));
         return new MultipartFormDataContent
         {
             { JsonContent.Create(payload), "payload_json" },
-            { bytes, "files[0]", "screenshot.png" },
+            { bytes, "files[0]", ChannelContext.ScreenshotFileName(image) },
         };
     }
 
@@ -178,10 +181,11 @@ internal static partial class ChannelProvider
         ulong.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed) &&
         parsed != 0 && value![0] != '0';
 
-    private static string Limit(string value, int max)
+    private static string Limit(string value, int max, bool strict)
     {
         if (value.Length <= max)
             return value;
+        if (strict) throw new InvalidOperationException($"通知文字超过 Discord Bot 的 {max} 字符限制，未发送。");
         var length = char.IsHighSurrogate(value[max - 2]) ? max - 2 : max - 1;
         return value[..length] + "…";
     }

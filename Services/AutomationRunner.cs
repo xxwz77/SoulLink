@@ -18,7 +18,7 @@ namespace SoulLink.Services
     foreach (var action in actions)
     {
      total++;
-     var result = await Task.Run(() => ActionService.ExecuteAsync(action!, config)).ConfigureAwait(true);
+     var result = await Task.Run(() => ActionService.ExecuteAutomationActionAsync(action!, config)).ConfigureAwait(true);
      if (result.Ok) success++;
      LogBus.Write(result.Ok ? LogLevel.Ok : LogLevel.Error, "自动化 · " + action!.Name, result.Message);
      if (status != null) status.Text = action.Name + "：" + (result.Ok ? "成功" : "失败") + " · " + result.Message;

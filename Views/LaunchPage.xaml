@@ -89,12 +89,14 @@
                          MaxHeight="240"
                          ScrollViewer.VerticalScrollBarVisibility="Auto"
                          SelectionChanged="ActionList_SelectionChanged" Padding="0,2,4,2">
+                    <ListBox.ItemContainerStyle>
+                        <Style TargetType="ListBoxItem" BasedOn="{StaticResource ActionCardItem}">
+                            <EventSetter Event="Loaded" Handler="QuickActionCard_Loaded" />
+                        </Style>
+                    </ListBox.ItemContainerStyle>
                     <ListBox.ItemTemplate>
                         <DataTemplate>
-                            <Grid Tag="{Binding}">
-                                <Grid.ContextMenu>
-                                    <ContextMenu Opened="CopyActionMenu_Opened" />
-                                </Grid.ContextMenu>
+                            <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />

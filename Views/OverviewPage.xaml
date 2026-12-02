@@ -139,9 +139,18 @@
             </Button>
         </Grid>
 
-        <TextBlock Grid.Row="1" x:Name="MoraRefreshStatus" Margin="3,0,3,10" Visibility="Collapsed"
-                   Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap"
-                   AutomationProperties.LiveSetting="Polite" />
+        <StackPanel Grid.Row="1">
+            <Border x:Name="ModuleActionCard" Style="{StaticResource DesktopCard}" Visibility="Collapsed"
+                    Padding="10,6" Margin="0,0,0,8">
+                <DockPanel>
+                    <TextBlock DockPanel.Dock="Left" Text="常用模块" Margin="0,0,10,0" VerticalAlignment="Center" />
+                    <WrapPanel x:Name="ModuleActionPanel" />
+                </DockPanel>
+            </Border>
+            <TextBlock x:Name="MoraRefreshStatus" Margin="3,0,3,10" Visibility="Collapsed"
+                       Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap"
+                       AutomationProperties.LiveSetting="Polite" />
+        </StackPanel>
 
         <Grid Grid.Row="2">
             <Grid.ColumnDefinitions>
@@ -324,7 +333,7 @@
                                             HorizontalContentAlignment="Stretch" MinHeight="32" Tag="{Binding Model}"
                                             AutomationProperties.Name="{Binding AccessibleName}" ToolTip="{Binding AccessibleName}" Click="RunAction_Click">
                                         <Button.ContextMenu>
-                                            <ContextMenu Opened="WorkbenchCopyMenu_Opened" />
+                                            <ContextMenu Opened="QuickActionMenu_Opened" />
                                         </Button.ContextMenu>
                                         <DockPanel>
                                             <TextBlock DockPanel.Dock="Right" Text="执行中…" FontSize="11" Margin="8,0,0,0" VerticalAlignment="Center">

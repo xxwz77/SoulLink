@@ -116,10 +116,6 @@ public partial class OverviewPage
         if (sender is not ContextMenu { PlacementTarget: FrameworkElement placement } menu) return;
         switch (placement.Tag)
         {
-            case ActionItem action:
-                WorkbenchCopyMenu.Populate(menu, placement, "action", action.Id,
-                    () => RefreshQuickActions(App.Config, FindSelectedAccount()));
-                break;
             case FlowRow { Flow: { } flow } row:
                 WorkbenchCopyMenu.Populate(menu, placement, "automation", flow.Id,
                     () => RefreshFlows(App.Config), CanManageFlowOwner);

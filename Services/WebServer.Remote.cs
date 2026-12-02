@@ -207,6 +207,8 @@ public static partial class WebServer
             {
                 settings["canEditOptions"] = false;
                 settings["canEditTarget"] = false;
+                settings["canEditManualSource"] = false;
+                settings.Remove("manualSourceUrl");
             }
             if (route.Path == "/api/bgi/inventory")
             {

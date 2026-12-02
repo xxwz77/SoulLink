@@ -163,6 +163,8 @@ internal static class FlowEdits
         result.DelayUntil = Keep(result.DelayUntil);
         result.SatisfiedContacts = KeepSet(result.SatisfiedContacts);
         result.LogTriggers = Keep(result.LogTriggers);
+        result.TriggerEvidence = Keep(result.TriggerEvidence);
+        result.TriggerChoices = Keep(result.TriggerChoices);
         result.RuntimeStates = Keep(result.RuntimeStates);
     }
 }

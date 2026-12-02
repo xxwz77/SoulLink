@@ -51,6 +51,7 @@ namespace SoulLink.Views
             public int ScriptCount;
             public int Picks;
             public string Detail = "";
+            public bool EndUnconfirmed;
             // ── 轮次（2026-11-26）──────────────────────────────────────────
             //   锄地类：round_total>0，显示「N 轮」；好感/CD采集等无轮次概念，显示「N 次启动」。
             public int RoundIndex;
@@ -80,7 +81,7 @@ namespace SoulLink.Views
         private bool _sqliteLoading;
         private int _dataScopeGeneration;
         private int _todayRunsDirty = 1;
-        private (string Id, string UserName)[] _todayRunScope = [];
+        private (string Id, string UserName, string RecordAccount)[] _todayRunScope = [];
         private DateTime _todayRunDay = DateTime.MinValue;
         /// <summary>上次查询今日运行记录的时刻。</summary>
         private DateTime _lastSqliteQuery = DateTime.MinValue;
@@ -100,7 +101,7 @@ namespace SoulLink.Views
         ///   唯一正确的解：**只改这两个 Text 的字符串**，视觉树结构完全不动。
         ///   WPF 对一个 TextBlock 改 Text 只重排那一个元素，开销可忽略。
         /// </summary>
-        private readonly Dictionary<string, (TextBlock Bgi, TextBlock LogFile, TextBlock Center)> _liveStamps
+        private readonly Dictionary<string, (TextBlock Bgi, TextBlock LogFile, TextBlock TaskLine, TextBlock Center)> _liveStamps
             = new(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>原地刷新所有账号的时间戳文本（每次 Tick 调，开销 ~微秒级）。</summary>
@@ -112,18 +113,19 @@ namespace SoulLink.Views
                 foreach (var acc in accounts)
                 {
                     if (string.IsNullOrWhiteSpace(acc.UserName)) continue;
-                    if (!_liveStamps.TryGetValue(acc.UserName, out var refs)) continue;
+                    if (!_liveStamps.TryGetValue(acc.Id, out var refs)) continue;
                     var st = GetDisplayState(acc);
                     if (st == null) continue;
                     BgiRuntimeStatus.RefreshVisible(st);
                     string bgiText = BgiStatusText(st);
                     if (refs.Bgi.Text != bgiText) refs.Bgi.Text = bgiText;
 
-                    string logText = string.IsNullOrWhiteSpace(st.BgiLogFile) ? "—"
-                        : (System.IO.Path.GetFileName(st.BgiLogFile) + "  " + st.BgiLogWrite.ToString("HH:mm:ss"));
+                    string logText = LogFileText(st);
                     if (refs.LogFile.Text != logText) refs.LogFile.Text = logText;
+                    string taskLine = st.LastTaskLine.Length == 0 ? "—" : st.LastTaskLine;
+                    if (refs.TaskLine.Text != taskLine) refs.TaskLine.Text = taskLine;
 
-                    string centerText = (st.Bound ? "已绑定" : "未绑定（不读日志）")
+                    string centerText = LogBindingText(st)
                         + "  ·  " + FormatSize(BgiLogCenter.ResidentChars() * 2L) + "（全部账号）"
                         + "  ·  尾窗 " + CountLines(st.RecentLog) + " 行"
                         + "  ·  " + (st.RecentLogAt == DateTime.MinValue
@@ -155,6 +157,8 @@ namespace SoulLink.Views
                       .Append(st.BgiRunning).Append(',')
                       .Append(st.BgiPid).Append(',')
                       .Append(st.Bound).Append(',')
+                      .Append(st.LanLogSource).Append(',')
+                      .Append(st.LanAgentOnline).Append(',')
                       .Append(currentGroup?.Name).Append(',')
                       .Append(currentGroup?.StartedAt.Ticks ?? st.StoppedAt.Ticks).Append(',')
                       .Append(BgiRuntimeStatus.ForDisplay(st)?.Running).Append(',')
@@ -226,13 +230,15 @@ namespace SoulLink.Views
         private AccountState? GetDisplayState(Account account)
         {
             var state = AccountStateCenter.Get(account.Id);
-            if (state != null && string.Equals(state.UserName, account.UserName, StringComparison.OrdinalIgnoreCase))
+            if (state != null && state.LanLogSource == AccountScope.IsLanAgentPaired(account)
+                && string.Equals(state.UserName, account.UserName, StringComparison.OrdinalIgnoreCase))
                 return state;
-            return _focusedAccountId == null ? AccountStateCenter.GetByUser(account.UserName) : null;
+            return null;
         }
 
         private static AccountState EmptyState(Account account)
-            => new() { AccountId = account.Id, UserName = account.UserName, Caption = account.Caption };
+            => new() { AccountId = account.Id, UserName = account.UserName, Caption = account.Caption,
+                LanLogSource = AccountScope.IsLanAgentPaired(account), Bound = AccountScope.IsLanAgentPaired(account) };
 
         internal void OnPageActivated(string? accountId)
         {
@@ -297,10 +303,10 @@ namespace SoulLink.Views
                 var accounts = AccountScope.Accounts(App.Config);
                 var allStates = accounts
                     .Where(a => !string.IsNullOrWhiteSpace(a.UserName))
-                    .GroupBy(a => a.UserName, StringComparer.OrdinalIgnoreCase)
+                    .GroupBy(a => AccountScope.IsLanAgentPaired(a) ? LanAgentLogs.RecordAccount(a.Id) : a.UserName,
+                        StringComparer.OrdinalIgnoreCase)
                     .Select(g => g.First())
-                    .Select(a => AccountStateCenter.Get(a.Id) ?? AccountStateCenter.GetByUser(a.UserName)
-                        ?? EmptyState(a))
+                    .Select(a => GetDisplayState(a) ?? EmptyState(a))
                     .OrderBy(s => s.Caption, StringComparer.OrdinalIgnoreCase)
                     .ToArray();
 
@@ -377,7 +383,7 @@ namespace SoulLink.Views
             {
                 int generation = _dataScopeGeneration;
                 var config = App.Config;
-                string[] users = AccountScope.Accounts(config).Select(a => a.UserName)
+                string[] users = AccountScope.Accounts(config).Where(a => !AccountScope.IsLanAgentPaired(a)).Select(a => a.UserName)
                     .Where(user => !string.IsNullOrWhiteSpace(user)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
                 var snapshots = await Task.Run(() =>
                 {
@@ -411,10 +417,21 @@ namespace SoulLink.Views
 
         private static string BgiStatusText(AccountState state)
         {
+            if (state.LanLogSource) return "局域网代理 · " + (state.LanAgentOnline ? "已连接" : "离线") + " · BGI 进程状态未知";
             if (!state.BgiRunning) return "未运行";
             string text = "运行中  PID " + state.BgiPid;
             var runtime = BgiRuntimeStatus.ForDisplay(state);
             return runtime == null ? text : text + "  ·  " + runtime.DisplayText();
+        }
+
+        private static string LogBindingText(AccountState state) => state.LanLogSource ? "局域网日志"
+            : state.Bound ? "已绑定" : "未绑定（不读日志）";
+
+        private static string LogFileText(AccountState state)
+        {
+            if (!string.IsNullOrWhiteSpace(state.BgiLogFile))
+                return System.IO.Path.GetFileName(state.BgiLogFile) + "  " + state.BgiLogWrite.ToString("HH:mm:ss");
+            return state.LanLogSource && state.GroupsReadError.Length > 0 ? state.GroupsReadError : "—";
         }
 
         private UIElement BuildCard(AccountState st, bool alternate)
@@ -487,24 +504,26 @@ namespace SoulLink.Views
                 grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
             int row = 0;
-            AddRow(grid, row++, "会话", st.HasSession
+            AddRow(grid, row++, "会话", st.LanLogSource ? "局域网代理" : st.HasSession
                 ? ("#" + st.SessionId + "  " + st.SessionState)
                 : "无会话（未登录）");
             int rowBgi = row;
             AddRow(grid, row++, "BGI", BgiStatusText(st));
-            var shared = _bgiSnapshots.TryGetValue(st.UserName, out var snapshot)
+            var shared = !st.LanLogSource && _bgiSnapshots.TryGetValue(st.UserName, out var snapshot)
                 ? snapshot : new BgiAccountData { UserName = st.UserName, ExePath = st.BgiPath };
-            AddRow(grid, row++, "BGI 路径", shared.ExePath.Length == 0 ? "未设置" : shared.ExePath, mono: true);
-            AddRow(grid, row++, "配置目录", shared.RootPath.Length == 0 ? "—" : shared.DirectoryOf("User"), mono: true);
-            // ★ t61：恢复完整名单（我 t60 擅自改成只显示数量，用户要求还原）。
-            AddRow(grid, row++, "配置组", shared.ScriptGroups.Count + " 个：" + (shared.ScriptGroups.Count == 0 ? "未发现" : string.Join("、", shared.ScriptGroups)));
-            AddRow(grid, row++, "一条龙", shared.OneDragonConfigs.Count + " 个：" + (shared.OneDragonConfigs.Count == 0 ? "未发现" : string.Join("、", shared.OneDragonConfigs)));
-            AddRow(grid, row++, "停止快捷键", shared.HotkeyText);
-            AddRow(grid, row++, "配置读取", shared.Error.Length > 0 ? shared.Error : (shared.ConfigExists ? "正常" : "尚未读取") + " · " + shared.ReadAt.ToString("HH:mm:ss"));
+            if (!st.LanLogSource)
+            {
+                AddRow(grid, row++, "BGI 路径", shared.ExePath.Length == 0 ? "未设置" : shared.ExePath, mono: true);
+                AddRow(grid, row++, "配置目录", shared.RootPath.Length == 0 ? "—" : shared.DirectoryOf("User"), mono: true);
+                AddRow(grid, row++, "配置组", shared.ScriptGroups.Count + " 个：" + (shared.ScriptGroups.Count == 0 ? "未发现" : string.Join("、", shared.ScriptGroups)));
+                AddRow(grid, row++, "一条龙", shared.OneDragonConfigs.Count + " 个：" + (shared.OneDragonConfigs.Count == 0 ? "未发现" : string.Join("、", shared.OneDragonConfigs)));
+                AddRow(grid, row++, "停止快捷键", shared.HotkeyText);
+                AddRow(grid, row++, "配置读取", shared.Error.Length > 0 ? shared.Error : (shared.ConfigExists ? "正常" : "尚未读取") + " · " + shared.ReadAt.ToString("HH:mm:ss"));
+            }
             int rowLogFile = row;   // 记住行号，稍后取回 TextBlock 引用（t70 原地刷新用）
-            AddRow(grid, row++, "日志文件", string.IsNullOrWhiteSpace(st.BgiLogFile) ? "—"
-                : (System.IO.Path.GetFileName(st.BgiLogFile) + "  " + st.BgiLogWrite.ToString("HH:mm:ss")), mono: true);
-            AddRow(grid, row++, "任务原文", ExtractTaskLine(st), mono: true);
+            AddRow(grid, row++, "日志文件", LogFileText(st), mono: true);
+            int rowTaskLine = row;
+            AddRow(grid, row++, "任务原文", st.LastTaskLine.Length == 0 ? "—" : st.LastTaskLine, mono: true);
 
             // ── 数据中心占用（回归哨兵：改造后应稳定在百 KB 级）──
             //   ★ 2.17.45 起不再保留日志原文，这里改成数据中心常驻量；
@@ -514,7 +533,7 @@ namespace SoulLink.Views
             long centerBytes = centerChars * 2L;
             int rowCenter = row;
             AddRow(grid, row++, "数据中心占用",
-                (st.Bound ? "已绑定" : "未绑定（不读日志）")
+                LogBindingText(st)
                 + "  ·  " + FormatSize(centerBytes) + "（全部账号）"
                 + "  ·  尾窗 " + CountLines(st.RecentLog) + " 行"
                 + "  ·  " + (st.RecentLogAt == DateTime.MinValue
@@ -526,9 +545,10 @@ namespace SoulLink.Views
             {
                 TextBlock? tbBgi = FindCell(grid, rowBgi);
                 TextBlock? tbLog = FindCell(grid, rowLogFile);
+                TextBlock? tbTaskLine = FindCell(grid, rowTaskLine);
                 TextBlock? tbCen = FindCell(grid, rowCenter);
-                if (tbBgi != null && tbLog != null && tbCen != null)
-                    _liveStamps[st.UserName] = (tbBgi, tbLog, tbCen);
+                if (tbBgi != null && tbLog != null && tbTaskLine != null && tbCen != null)
+                    _liveStamps[st.AccountId] = (tbBgi, tbLog, tbTaskLine, tbCen);
             }
             catch { }
 
@@ -550,9 +570,14 @@ namespace SoulLink.Views
             panel.Children.Add(new TextBlock { Text="自动化使用的数据", FontSize=11.5, FontWeight=FontWeights.SemiBold, Foreground=UiBrush.Get("TextPrimary"), Margin=new Thickness(0,0,0,7) });
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width=new GridLength(1,GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width=new GridLength(360), MinWidth=280 });
             grid.Children.Add(BuildGroupRuns(st));
-            var dogfood = BuildDogfood(st); Grid.SetColumn(dogfood,1); grid.Children.Add(dogfood);
+            var dogfood = st.LanLogSource ? BuildDogfoodBreakdown(st) : BuildDogfood(st);
+            if (dogfood != null)
+            {
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(360), MinWidth = 280 });
+                Grid.SetColumn(dogfood, 1);
+                grid.Children.Add(dogfood);
+            }
             panel.Children.Add(grid); return panel;
         }
 
@@ -565,7 +590,7 @@ namespace SoulLink.Views
             TimeSpan sinceLast = now - _lastSqliteQuery;
             if (sinceLast.TotalMilliseconds < SqliteQueryMinIntervalMs) return;
             var scope = accounts.Where(account => !string.IsNullOrWhiteSpace(account.UserName))
-                .Select(account => (account.Id, account.UserName)).Distinct().ToArray();
+                .Select(account => (account.Id, account.UserName, RecordAccount: LanAgentLogs.RecordAccountFor(account))).Distinct().ToArray();
             bool dirty = Interlocked.Exchange(ref _todayRunsDirty, 0) != 0;
             DateTime today = now.ToLocalTime().Date;
             bool dayChanged = _todayRunDay != today;
@@ -579,31 +604,32 @@ namespace SoulLink.Views
             }
             _todayRunScope = scope;
             _lastSqliteQuery = now;
-            var removed = _sqliteTodayRuns.Keys.Except(scope.Select(account => account.UserName),
+            var removed = _sqliteTodayRuns.Keys.Except(scope.Select(account => account.RecordAccount),
                 StringComparer.OrdinalIgnoreCase).ToArray();
             foreach (var user in removed) _sqliteTodayRuns.Remove(user);
             if (removed.Length > 0) _lastSignature = "";
             if (scope.Length > 0) _ = RefreshTodayRunsAsync(scope, _dataScopeGeneration, today);
         }
 
-        private async Task RefreshTodayRunsAsync((string Id, string UserName)[] scope, int generation, DateTime today)
+        private async Task RefreshTodayRunsAsync((string Id, string UserName, string RecordAccount)[] scope, int generation, DateTime today)
         {
             _sqliteLoading = true;
             try
             {
                 long todayStart = new DateTimeOffset(today).ToUnixTimeMilliseconds();
                 bool changed = false;
-                foreach (var (accountId, user) in scope)
+                foreach (var (accountId, user, recordAccount) in scope)
                 {
                     if (generation != _dataScopeGeneration || !IsVisible) return;
                     try
                     {
-                        var runQuery = RunRecordStore.QueryRunsAsync(user, 1);
-                        var tasksQuery = BgiNativeTasks.QueryDayAsync(user, today);
+                        var runQuery = RunRecordStore.QueryRunsAsync(recordAccount, 1);
+                        var tasksQuery = BgiNativeTasks.QueryDayAsync(recordAccount, today);
                         await Task.WhenAll(runQuery, tasksQuery);
                         if (generation != _dataScopeGeneration || !IsVisible || DateTime.Today != today) return;
                         if (!AccountScope.Accounts(App.Config).Any(account => account.Id == accountId
-                            && string.Equals(account.UserName, user, StringComparison.OrdinalIgnoreCase))) continue;
+                            && string.Equals(account.UserName, user, StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(LanAgentLogs.RecordAccountFor(account), recordAccount, StringComparison.OrdinalIgnoreCase))) continue;
 
                         var current = (await runQuery).Where(run => run.StartAtMs >= todayStart
                             || (run.EndAtMs ?? run.StartAtMs) >= todayStart).ToList();
@@ -613,8 +639,8 @@ namespace SoulLink.Views
                             StartAtMs = task.StartAtMs, EndAtMs = task.EndAtMs,
                             DurMs = task.EndAtMs - task.StartAtMs, State = "Finished", Detail = "BetterGI 内置任务"
                         }));
-                        changed |= !_sqliteTodayRuns.TryGetValue(user, out var previous) || !previous.SequenceEqual(current);
-                        _sqliteTodayRuns[user] = current;
+                        changed |= !_sqliteTodayRuns.TryGetValue(recordAccount, out var previous) || !previous.SequenceEqual(current);
+                        _sqliteTodayRuns[recordAccount] = current;
                     }
                     catch (Exception ex) { App.AppendErrorLog("DataCenter.TodayRuns", ex); }
                 }
@@ -692,11 +718,12 @@ namespace SoulLink.Views
             var merged = new List<GroupRunView>();
             var seen = new HashSet<(string Name, long StartSec)>();
             long SecOf(DateTime dt) => dt == DateTime.MinValue ? 0 : ToMsLocal(dt) / 1000;
-            if (_sqliteTodayRuns.TryGetValue(st.UserName, out var sqlRuns) && sqlRuns != null)
+            if (_sqliteTodayRuns.TryGetValue(st.RunRecordAccount, out var sqlRuns) && sqlRuns != null)
             {
                 foreach (var r in sqlRuns)
                 {
                     var v = ToGroupRunView(r);
+                    v.EndUnconfirmed = st.LanLogSource && v.State == ScriptGroupState.Running;
                     if (BgiLogCenter.IsBogusGroupName(v.Name)) continue;   // 误识别的英文异常消息不进卡片
                     if (seen.Add((v.Name, SecOf(v.StartedAt)))) merged.Add(v);
                 }
@@ -704,11 +731,13 @@ namespace SoulLink.Views
             foreach (var tr in st.Groups)
             {
                 if (BgiLogCenter.IsBogusGroupName(tr.Name)) continue;
-                if (seen.Add((tr.Name, SecOf(tr.StartedAt))))
+                if ((!st.LanLogSource || tr.StartedAt.Date == DateTime.Today || tr.EndedAt.Date == DateTime.Today)
+                    && seen.Add((tr.Name, SecOf(tr.StartedAt))))
                     merged.Add(new GroupRunView
                     {
                         Name = tr.Name, State = tr.State, StartedAt = tr.StartedAt,
                         EndedAt = tr.EndedAt, ScriptCount = tr.ScriptCount, Detail = tr.Detail ?? "",
+                        EndUnconfirmed = st.LanLogSource && tr.State == ScriptGroupState.Running,
                     });
             }
             var runs = merged.OrderByDescending(x => x.StartedAt).ToList();
@@ -719,13 +748,13 @@ namespace SoulLink.Views
             // ★ t2：标题按「按组名合并后的卡片数」报，括号里补今日运行总次数，
             //   这样「22 个组 / 79 次运行」一眼可见，不再是 79 张看起来一样的卡片。
             string head = "今日配置组（" + groups.Count + " 个 · " + runs.Count + " 次运行）"
-                + (_sqliteTodayRuns.ContainsKey(st.UserName) ? " · SQLite" : "");
+                + (_sqliteTodayRuns.ContainsKey(st.RunRecordAccount) ? " · SQLite" : "");
             if (currentGroup is { } group)
                 head += " · 当前：" + group.Name
                      + (group.StartedAt == DateTime.MinValue ? "" : "（" + group.StartedAt.ToString("HH:mm:ss") + "）");
             else if (runtime is { Running: false })
                 head += " · 空闲";
-            else if (runtime is null && st.StoppedAt != DateTime.MinValue)
+            else if (!st.LanLogSource && runtime is null && st.StoppedAt != DateTime.MinValue)
                 head += " · 已停止"
                      + (st.LastGroup.Length > 0 ? "（上一个：" + st.LastGroup + "）" : "")
                      + "（" + st.StoppedAt.ToString("HH:mm:ss") + "）";
@@ -809,7 +838,7 @@ namespace SoulLink.Views
         private List<UIElement> BuildGroupCardChildren(GroupAggregate agg, string accountId, bool expanded)
         {
             var last = agg.Last;
-            string state = StateText(last.State);
+            string state = StateText(last);
             string times = TimeText(last);
             // ★ 2026-11-26 用户要求：「有轮次要记录轮次，没轮次只记录配置组启动次数」。
             //   锄地类有 `[第 N/M 轮]` 锚点 → 报「今日 N 轮」；
@@ -843,7 +872,7 @@ namespace SoulLink.Views
         private Border BuildGroupCard(GroupAggregate agg, string accountId, bool alternate, Dictionary<string, Action> redraw)
         {
             var last = agg.Last;
-            Brush accent = GroupAccent(last.State);
+            Brush accent = GroupAccent(last);
 
             var stack = new StackPanel();
             void Render()
@@ -888,7 +917,7 @@ namespace SoulLink.Views
                 };
             }
 
-            if (last.State == ScriptGroupState.Running && !ThemeManager.AnimationsDisabled)
+            if (last.State == ScriptGroupState.Running && !last.EndUnconfirmed && !ThemeManager.AnimationsDisabled)
             {
                 var outline = new SolidColorBrush();
                 UiBrush.BindColor(outline, SolidColorBrush.ColorProperty, "DesktopAccent");
@@ -947,7 +976,7 @@ namespace SoulLink.Views
                     roundText = " · " + rc + " 轮";
                     if (r.RoundHost.Length > 0) roundText += "（房主 " + r.RoundHost + "）";
                 }
-                string line = TimeText(r) + " · " + StateText(r.State)
+                string line = TimeText(r) + " · " + StateText(r)
                     + roundText
                     + (r.Duration.HasValue ? " · " + FmtDur(r.Duration.Value) : "")
                     + (r.Picks > 0 ? " · 拾取 " + r.Picks : "");
@@ -961,7 +990,7 @@ namespace SoulLink.Views
                 row.Children.Add(new TextBlock
                 {
                     Text = line, FontSize = 9.5, TextWrapping = TextWrapping.Wrap,
-                    Foreground = GroupAccent(r.State)
+                    Foreground = GroupAccent(r)
                 });
                 var background = new Border { Child = row, CornerRadius = new CornerRadius(4), Padding = new Thickness(5, 3, 5, 0) };
                 background.SetResourceReference(Border.BackgroundProperty, i % 2 == 0 ? "FieldBackground" : "PanelBackground");
@@ -976,7 +1005,7 @@ namespace SoulLink.Views
             return list;
         }
 
-        private static string StateText(ScriptGroupState state) => state switch
+        private static string StateText(GroupRunView run) => run.EndUnconfirmed ? "结束未确认" : run.State switch
         {
             ScriptGroupState.Running => "执行中",
             ScriptGroupState.Finished => "已完成",
@@ -997,9 +1026,10 @@ namespace SoulLink.Views
         private static string FmtDur(TimeSpan d)
             => d.TotalHours >= 1 ? ((int)d.TotalHours) + ":" + d.ToString(@"mm\:ss") : d.ToString(@"mm\:ss");
 
-        private static Brush GroupAccent(ScriptGroupState state)
+        private static Brush GroupAccent(GroupRunView run)
         {
-            return state switch
+            if (run.EndUnconfirmed) return UiBrush.Get("TextSecondary");
+            return run.State switch
             {
                 ScriptGroupState.Running => UiBrush.Get("DesktopAccent"),
                 ScriptGroupState.Finished => UiBrush.Get("MintBrush"),
@@ -1078,7 +1108,7 @@ namespace SoulLink.Views
         {
             try
             {
-                if (!_sqliteTodayRuns.TryGetValue(st.UserName, out var runs) || runs == null || runs.Count == 0)
+                if (!_sqliteTodayRuns.TryGetValue(st.RunRecordAccount, out var runs) || runs == null || runs.Count == 0)
                     return null;
 
                 // 只取有狗粮收益的 run，按组聚合（同组多次 → 累加，因为每次都是独立的一轮收益）
@@ -1191,60 +1221,6 @@ namespace SoulLink.Views
             "autoCookGameHotkey" => "自动烹饪",
             _ => "其它功能"
         };
-
-        /// <summary>
-        /// 从日志原文里取出最后一条"看起来像任务启动"的行。
-        /// ★ 只做展示，不做语义归类 —— BGI 的任务格式随配置组作者和版本变化，
-        ///   归类必然出错。真正需要判断的地方请自行匹配 RecentLog。
-        /// </summary>
-        private static string ExtractTaskLine(AccountState st)
-        {
-            try
-            {
-                var log = st.RecentLog;
-                if (string.IsNullOrEmpty(log)) return "—";
-
-                // 常见锚点（不追求穷举，只是取一行给人看）
-                string[] anchors =
-                {
-                    "开始执行地图追踪任务", "选用配队", "开始执行JS脚本",
-                    "锄地一条龙任务启动", "配对界面切换角色任务启动",
-                    "开始执行独立任务", "配置组 \"", "开始执行路线", "开始第"
-                };
-
-                var lines = log.Split('\n');
-                for (int i = lines.Length - 1; i >= 0; i--)
-                {
-                    string ln = lines[i].Trim();
-                    if (ln.Length == 0) continue;
-                    foreach (var a in anchors)
-                        if (ln.IndexOf(a, StringComparison.Ordinal) >= 0)
-                            return TrimNoise(ln);
-                }
-                return "—";
-            }
-            catch { return "—"; }
-        }
-
-        /// <summary>去掉日志行前缀（时间戳、级别、命名空间），只留正文。</summary>
-        private static string TrimNoise(string line)
-        {
-            try
-            {
-                // [21:52:52.484] [INF] [Primary:S2:P...] Namespace.Class
-                int cut = line.LastIndexOf(']');
-                if (cut >= 0 && cut + 1 < line.Length)
-                {
-                    string rest = line.Substring(cut + 1).Trim();
-                    // 有些行后面还跟着命名空间，去掉它
-                    int sp = rest.LastIndexOf("BetterGenshinImpact", StringComparison.Ordinal);
-                    if (sp >= 0 && sp + 20 < rest.Length) rest = rest.Substring(sp + 20).Trim();
-                    if (rest.Length > 0) return rest.Length > 110 ? rest.Substring(0, 110) + "…" : rest;
-                }
-                return line.Length > 110 ? line.Substring(0, 110) + "…" : line;
-            }
-            catch { return line; }
-        }
 
         private static int CountLines(string? s)
         {

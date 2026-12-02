@@ -809,6 +809,7 @@ namespace SoulLink.Views
             GeneralPanel.Visibility = ReferenceEquals(tab, GeneralTab) ? Visibility.Visible : Visibility.Collapsed;
             AppearancePanel.Visibility = ReferenceEquals(tab, AppearanceTab) ? Visibility.Visible : Visibility.Collapsed;
             NetworkPanel.Visibility = ReferenceEquals(tab, NetworkTab) ? Visibility.Visible : Visibility.Collapsed;
+            if (ReferenceEquals(tab, NetworkTab)) LoadLanSettings();
             SettingsHeading.Text = (string)tab.Content;
         }
 
@@ -935,34 +936,93 @@ namespace SoulLink.Views
             catch { }
         }
 
-        /// <summary>
-        /// 导出手动代理：生成一个 asInvoker 副本，用户放到目标账号的远程桌面里双击即可。
-        /// 不写服务、不建计划任务、不需要管理员权限。
-        /// </summary>
-        private void ExportAgent_Click(object sender, RoutedEventArgs e)
+        private static string ManualFolder => Path.Combine(AppIdentity.ExeDir, LanAgentHost.FolderName);
+
+        private void OpenManualAgentFolder_Click(object sender, RoutedEventArgs e)
         {
             try
             {
-                // 默认导到主程序旁边的 agent 目录，便于直接从远程桌面访问共享路径。
-                string self = Services.SystemLauncher.ResolveSelfExe();
-                string baseDir = string.IsNullOrWhiteSpace(self)
-                    ? AppContext.BaseDirectory
-                    : (System.IO.Path.GetDirectoryName(self) ?? AppContext.BaseDirectory);
-                string target = System.IO.Path.Combine(baseDir, "agent");
+                if (!File.Exists(Path.Combine(ManualFolder, "SoulLink.Agent.exe")))
+                    throw new IOException("手动代理文件夹不完整，请从当前版本的完整安装包补齐。");
+                Process.Start(new ProcessStartInfo(ManualFolder) { UseShellExecute = true });
+            }
+            catch (Exception ex) { ThemedMessage.Info(Window.GetWindow(this), "无法打开手动代理文件夹", ex.Message); }
+        }
 
-                var (ok, message) = Services.ManualAgent.Export(target);
-                string tip = ok
-                    ? "已生成手动代理：\n" + message +
-                      "\n\n用法：把这个 exe 复制到目标账号的远程桌面里，双击运行即可。\n" +
-                      "它会自动找到本机等待中的宿主管道（按会话号匹配），并在该会话内接管鼠标注入。\n\n" +
-                      "注意：运行前请先在主程序里对该账号发起过「连接」或「投送」，让宿主把管道建好。"
-                    : message;
-                ThemedMessage.Info(Window.GetWindow(this), ok ? "导出手动代理" : "导出失败", tip);
-            }
-            catch (Exception ex)
+        private void LoadLanSettings()
+        {
+            var settings = App.Config.Settings;
+            if (!string.IsNullOrEmpty(settings.LanAgentListenAddress)) LanAddress.Text = settings.LanAgentListenAddress;
+            if (string.IsNullOrEmpty(LanPort.Text)) LanPort.Text = settings.LanAgentPort.ToString();
+            var selectedId = (LanAccount.SelectedItem as Account)?.Id;
+            // Pairing is an explicit choice of a B account; its Windows name can also exist on A.
+            if (LanAccount.ItemsSource is not Account[] current || !current.SequenceEqual(App.Config.Accounts))
+                LanAccount.ItemsSource = App.Config.Accounts.ToArray();
+            LanAccount.SelectedItem = App.Config.Accounts.FirstOrDefault(a => a.Id == selectedId) ?? App.Config.Accounts.FirstOrDefault();
+            ShowLanStatus();
+        }
+
+        private void LanSelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (LanPrograms == null) return;
+            if (string.IsNullOrEmpty(App.Config.Settings.LanAgentListenAddress) &&
+                (string.IsNullOrEmpty(LanAddress.Text) || LanAddress.Text == LanAddress.Tag as string))
             {
-                ThemedMessage.Info(Window.GetWindow(this), "导出失败", ex.Message);
+                string suggested = LanAgentHost.SuggestAddress((LanAccount.SelectedItem as Account)?.RdpHost);
+                LanAddress.Tag = suggested;
+                LanAddress.Text = suggested;
             }
+            LanPrograms.Clear();
+            LanLogDirectory.Clear();
+            ShowLanStatus();
+        }
+
+        private void ShowLanStatus()
+        {
+            if (LanStatus == null) return;
+            var account = LanAccount.SelectedItem as Account;
+            LanUnpair.IsEnabled = account?.LanAgentBinding?.Length == 64;
+            LanStatus.Text = account == null ? "请先在远程控制中添加目标账号。"
+                : account.LanAgentBinding == "revoked" ? "配对已解除。重新导出配对文件后可恢复此远端账号。"
+                : !LanUnpair.IsEnabled ? "此账号尚未配对。"
+                : LanAgentHost.ListenFailure.Length > 0 ? "A 的局域网监听失败：" + LanAgentHost.ListenFailure
+                : (LanAgentHost.Online(account.Id) ? "已配对 · B 的代理在线。" : "已配对 · 等待 B 的代理连接。") + LanAgentHost.CheckTime(account.Id);
+        }
+
+        private void RefreshLanStatus_Click(object sender, RoutedEventArgs e)
+        {
+            LanAgentHost.StartConfigured();
+            ShowLanStatus();
+        }
+
+        private void ExportLanPairing_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                if (LanAccount.SelectedItem is not Account account) throw new ArgumentException("请选择 B 的目标账号。");
+                if (!int.TryParse(LanPort.Text, out var port)) throw new ArgumentException("请输入有效的监听端口。");
+                if (account.LanAgentBinding?.Length == 64 && !Dialogs.Confirm("重新配对会使这个账号原来的配对文件失效。继续吗？", "重新配对", true)) return;
+                var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "选择已复制的手动代理文件夹，保存此账号的局域网配对文件" };
+                if (dialog.ShowDialog(Window.GetWindow(this)) != true) return;
+                if (Path.TrimEndingDirectorySeparator(Path.GetFullPath(dialog.FolderName)).Equals(
+                    Path.TrimEndingDirectorySeparator(Path.GetFullPath(ManualFolder)), StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException("请先将手动代理文件夹复制一份，再选择副本保存账号专用配对文件。");
+                string path = Path.Combine(dialog.FolderName, LanAgentHost.PairingFile);
+                if (File.Exists(path) && !Dialogs.Confirm("这个文件夹已包含账号配对文件，是否替换？", "替换配对文件", true)) return;
+                var programs = LanPrograms.Text.Split(new[] { '\r', '\n' }, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+                LanAgentHost.ExportPairing(account, LanAddress.Text.Trim(), port, LanLogDirectory.Text, programs, path);
+                ShowLanStatus();
+                LanStatus.Text = "配对文件已保存。将它和手动代理一起复制到 B，在 " + account.EffectiveRdpUserName + " 的 Windows 会话中运行 SoulLink.Agent.exe。";
+            }
+            catch (Exception ex) { LanStatus.Text = "导出失败：" + ex.Message; }
+        }
+
+        private void UnpairLanAgent_Click(object sender, RoutedEventArgs e)
+        {
+            if (LanAccount.SelectedItem is not Account account || !Dialogs.Confirm(
+                "解除后 B 的配对文件将失效，此远端账号的快捷动作会停止。继续吗？", "解除配对", true)) return;
+            try { LanAgentHost.Unpair(account); ShowLanStatus(); }
+            catch (Exception ex) { LanStatus.Text = "解除失败：" + ex.Message; }
         }
         private async void Redetect_Click(object sender, RoutedEventArgs e) => await DetectAsync();
 
@@ -1056,7 +1116,11 @@ namespace SoulLink.Views
             ConfigStore.Save(App.Config);
             RefreshAccounts(); RebuildBgiPathList(); _ = RefreshAutoStartAsync();
             if (Application.Current?.MainWindow is MainWindow window)
-            { window.LaunchView.Activate(); window.DataCenterView.Activate(); window.ConsoleView.RebuildUserList(); }
+            {
+                window.LaunchView.Activate();
+                if (window.FindName(nameof(window.DataCenterView)) is DataCenterPage { IsVisible: true } page) page.Activate();
+                window.ConsoleView.RebuildUserList();
+            }
         }
 
         // ── 配置 ─────────────────────────────────────────────────────────────

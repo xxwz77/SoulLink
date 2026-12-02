@@ -32,7 +32,7 @@ namespace SoulLink.Models
         /// 运行时按目标账号的实际分辨率换算成像素坐标。
         /// 避免用户去猜 "960x540" 这种数字。
         /// </summary>
-        CursorPick = 11, WeekDays = 12, BgiQueueMode = 13
+        CursorPick = 11, WeekDays = 12, BgiQueueMode = 13, NotificationChannels = 14
     }
     public sealed class FlowParamDef
     {
@@ -47,12 +47,22 @@ namespace SoulLink.Models
     public static class FlowNodeCatalog
     {
         public const string BgiQueueHint = "茶包版切换任务时保持 BGI 运行。此方式会干扰茶包助手运行。联机前等待时请勿使用。";
+        internal const string LaunchModeKey = "launchMode";
+        internal const string LaunchModeExplorer = "Explorer";
+        internal const string LaunchModeHiddenBat = "HiddenBat";
         internal const string BgiQueueModeKey = "bgiQueueMode";
         internal const string BgiQueueResumeKey = "bgiQueueResumeAfterPreempt";
         internal const string BgiQueueOff = "Off";
         internal const string BgiQueueNormal = "Queue";
         internal const string BgiQueuePreempt = "Preempt";
         internal const string BgiQueueAfterGroup = "AfterGroup";
+        internal const string NotificationChannelsKey = "channels";
+        internal const string NotificationScreenshotKey = "sendScreenshot";
+        internal const string NotificationRawLogKey = "sendRawLog";
+
+        internal static string[] ReadNotificationChannels(string value) =>
+            value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Distinct(StringComparer.Ordinal).ToArray();
 
         public static string LastAddError = "";
         private static readonly Dictionary<FlowNodeType, FlowNodeDef> Map = new();
@@ -61,6 +71,8 @@ namespace SoulLink.Models
         internal static bool IsBgiAssistantEnabled(string mode) => mode is BgiQueuePreempt or BgiQueueNormal or BgiQueueAfterGroup;
         private static FlowParamDef BgiQueueOption() => P(BgiQueueModeKey, "茶包助手接口",
             BgiQueueOff, FlowParamKind.BgiQueueMode, BgiQueueHint, false, "打断立即执行|Preempt");
+        private static FlowParamDef LaunchModeOption() => P(LaunchModeKey, "程序启动方式", LaunchModeExplorer,
+            FlowParamKind.Select, required: false, options: ["资源管理器|" + LaunchModeExplorer, "隐藏 BAT|" + LaunchModeHiddenBat]);
         private static void D(FlowNodeType type,FlowNodeKind kind,string title,string desc,string glyph="\uE8B7",params FlowParamDef[] ps)
         {
             try
@@ -131,11 +143,12 @@ namespace SoulLink.Models
 
             D(FlowNodeType.ActRunAction,FlowNodeKind.Action,"执行快捷动作","执行目标账号下已保存的快捷动作","\uE768",P("actionId","选择动作","",FlowParamKind.ActionPicker));
             D(FlowNodeType.ActStopBgi,FlowNodeKind.Action,"停止 BGI","优先目标账号停止热键；超时可能结束目标 BGI 进程","\uE71A");
-            D(FlowNodeType.ActStartBgi,FlowNodeKind.Action,"启动 BGI","在目标会话启动 BetterGI；成功指启动请求已接受","\uE768",P("args","启动参数","",required:false));
+            D(FlowNodeType.ActStartBgi,FlowNodeKind.Action,"启动 BGI","在目标会话启动 BetterGI；成功指启动请求已接受","\uE768",
+                P("args","启动参数","",required:false), LaunchModeOption());
             D(FlowNodeType.ActStartOneDragon,FlowNodeKind.Action,"执行一条龙","按所选通道提交一条龙","\uE8FD",
-                P("name","一条龙名称","",FlowParamKind.OneDragonPicker,"勾选茶包助手接口时请选择具体方案。",false), BgiQueueOption());
+                P("name","一条龙名称","",FlowParamKind.OneDragonPicker,"勾选茶包助手接口时请选择具体方案。",false), BgiQueueOption(), LaunchModeOption());
             D(FlowNodeType.ActStartGroups,FlowNodeKind.Action,"执行配置组","按所选通道提交配置组","\uE8FD",
-                P("groups","配置组名","",FlowParamKind.ScriptGroupPicker,"从当前账号的 BGI 配置组中选择"), BgiQueueOption());
+                P("groups","配置组名","",FlowParamKind.ScriptGroupPicker,"从当前账号的 BGI 配置组中选择"), BgiQueueOption(), LaunchModeOption());
             D(FlowNodeType.ActCloseGenshin,FlowNodeKind.Action,"关闭原神","关闭目标会话的 YuanShen.exe","\uE711");
             // ★★ 2.17.37：坐标改为"选一张截图 → 图上点选 → 按目标分辨率自动换算" ★★
             //
@@ -163,7 +176,8 @@ namespace SoulLink.Models
                 P("keys", "按键", "", FlowParamKind.KeyCapture, "点一下输入框再按键；组合键直接一起按"),
                 P("times", "次数", "1", FlowParamKind.Number));
             D(FlowNodeType.ActMouseWheel,FlowNodeKind.Action,"鼠标滚轮","正数上滚，负数下滚","\uE8B0",P("delta","滚动量","120",FlowParamKind.Number));
-            D(FlowNodeType.ActLaunchProcess,FlowNodeKind.Action,"打开程序","在目标会话启动程序；启动成功不代表进程持续运行","\uE768",P("path","程序路径","",FlowParamKind.FilePath),P("args","启动参数","",required:false));
+            D(FlowNodeType.ActLaunchProcess,FlowNodeKind.Action,"打开程序","在目标会话启动程序；启动成功不代表进程持续运行","\uE768",
+                P("path","程序路径","",FlowParamKind.FilePath), P("args","启动参数","",required:false), LaunchModeOption());
             D(FlowNodeType.ActKillProcess,FlowNodeKind.Action,"关闭进程","只操作目标账号；不存在目标进程属于幂等成功","\uE711",P("process","进程名","",FlowParamKind.ProcessName),P("force","强制结束","true",FlowParamKind.Bool));
             D(FlowNodeType.ActJoinRoom,FlowNodeKind.Action,"上线房间","调用房间服务；成功以服务端响应为准","\uE8FA",P("code","房间码"));
             D(FlowNodeType.ActDelay,FlowNodeKind.Action,"等待","条件满足后开始等待，到时继续；条件中断则重新计时","\uE916",P("seconds","秒数","10",FlowParamKind.Number));
@@ -177,6 +191,14 @@ namespace SoulLink.Models
                 P("trigger", "触发标签", "", hint: "拼在文件夹名末尾，留空则只写时间", required: false));
             D(FlowNodeType.ActSendQqScreenshot, FlowNodeKind.Action, "发送 QQ 截图",
                 "截取目标会话画面，发送给此会话已配置的 QQ 截图接收人", "\uE722");
+            D(FlowNodeType.ActSendThirdPartyNotification, FlowNodeKind.Action, "发送第三方通知",
+                "将目标会话的截图、BGI 日志原文或两者发送到所选渠道", "\uE715",
+                P(NotificationChannelsKey, "通知渠道", "", FlowParamKind.NotificationChannels,
+                    "可多选。在模块仓库启用相应通讯模块后即可选择。"),
+                P(NotificationScreenshotKey, "会话截图", "false", FlowParamKind.Bool,
+                    "支持截图的渠道可接收目标会话画面。", false),
+                P(NotificationRawLogKey, "BGI 日志原文", "true", FlowParamKind.Bool,
+                    "有日志触发器时发送命中的原文。手动、定时、状态或其他触发方式发送目标会话在本次触发时刻的同秒日志原文。", false));
 
             D(FlowNodeType.ActSaveRecording, FlowNodeKind.Action, "保存录像",
                 "保存触发时刻前 N 秒 + 后 N 秒的画面（N 不超过保留时长的一半）",

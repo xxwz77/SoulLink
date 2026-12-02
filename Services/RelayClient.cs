@@ -37,16 +37,18 @@ namespace SoulLink.Services
         private readonly struct RelayRequest
         {
             public RelayRequest(object payload, TaskCompletionSource<RelayResponse?> completion, int timeoutMs,
-                bool noReply = false, CancellationToken cancellationToken = default)
+                bool noReply = false, CancellationToken cancellationToken = default, Func<bool>? authorize = null)
             {
                 Payload = payload; Completion = completion; TimeoutMs = timeoutMs; NoReply = noReply;
                 CancellationToken = cancellationToken;
+                Authorize = authorize;
             }
             public object Payload { get; }
             public TaskCompletionSource<RelayResponse?> Completion { get; }
             public int TimeoutMs { get; }
             public bool NoReply { get; }
             public CancellationToken CancellationToken { get; }
+            public Func<bool>? Authorize { get; }
         }
         private CancellationTokenSource? _cts;
         private volatile bool _disposed;
@@ -60,6 +62,9 @@ namespace SoulLink.Services
         public string AgentInfo { get; private set; } = "";
         public int AgentPid { get; private set; }
         public bool BrokerBacked { get; private set; }
+        private bool _brokerProgramSupported;
+        internal bool BgiSessionLaunchSupported { get; private set; }
+        internal bool BgiSessionRunAsAdminSupported { get; private set; }
         public string DeploymentNonce { get; private set; } = "";
         public int ScreenWidth { get; private set; }
         public int ScreenHeight { get; private set; }
@@ -302,6 +307,7 @@ namespace SoulLink.Services
             var events = AcceptEventsAsync(timeoutMs, _cts.Token);
 
             SystemLauncher.Result launch;
+            bool brokerProgramRegistered = false;
             if (useBroker)
             {
                 DeploymentNonce = Guid.NewGuid().ToString("N");
@@ -316,6 +322,7 @@ namespace SoulLink.Services
                     Ok = broker.Ok, Pid = broker.Pid, Message = broker.Message
                 };
                 BrokerBacked = broker.Ok;
+                brokerProgramRegistered = broker.ProgramLaunch;
                 if (!broker.Ok)
                     LogBus.Warn("Broker 拒绝了投送", "会话 " + SessionId + " · " + broker.Code + "：" + broker.Message);
             }
@@ -367,6 +374,9 @@ namespace SoulLink.Services
                 AgentInfo = pong.Info;
                 ScreenWidth = pong.ScreenWidth;
                 ScreenHeight = pong.ScreenHeight;
+                _brokerProgramSupported = BrokerBacked && brokerProgramRegistered && pong.ProgramLaunch;
+                BgiSessionLaunchSupported = pong.BgiSessionLaunchSupported;
+                BgiSessionRunAsAdminSupported = pong.BgiSessionRunAsAdminSupported;
                 return (true, "代理就绪 · " + AgentInfo + " · 屏幕 " + ScreenWidth + "x" + ScreenHeight);
             }
             return (false, "代理握手无响应，拒绝标记为就绪");
@@ -407,6 +417,8 @@ namespace SoulLink.Services
                 AgentInfo = pong.Info;
                 ScreenWidth = pong.ScreenWidth;
                 ScreenHeight = pong.ScreenHeight;
+                BgiSessionLaunchSupported = pong.BgiSessionLaunchSupported;
+                BgiSessionRunAsAdminSupported = pong.BgiSessionRunAsAdminSupported;
                 return (true, "手动代理就绪 · " + AgentInfo + " · 屏幕 " + ScreenWidth + "x" + ScreenHeight);
             }
             return (false, "手动代理连上了但没有响应握手");
@@ -511,6 +523,13 @@ namespace SoulLink.Services
                                 break;
                             }
                             using var json = JsonDocument.Parse(line);
+                            if (BrokerBacked && json.RootElement.TryGetProperty("Event", out var windowEvent)
+                                && windowEvent.GetString() == "programWindow"
+                                && json.RootElement.TryGetProperty("Value", out var windowMessage))
+                            {
+                                LogBus.Info("程序窗口已出现", "会话 " + SessionId + " · " + windowMessage.GetString());
+                                continue;
+                            }
                             if (json.RootElement.TryGetProperty("Event", out var ev)
                                 && string.Equals(ev.GetString(), "hotkey", StringComparison.OrdinalIgnoreCase)
                                 && json.RootElement.TryGetProperty("Value", out var value))
@@ -564,6 +583,14 @@ namespace SoulLink.Services
             public bool Elevated { get; set; }
             public bool DesktopOk { get; set; }
             public string Nonce { get; set; } = "";
+            public bool ProgramLaunch { get; set; }
+            public bool BgiSessionLaunchSupported { get; set; }
+            public bool BgiSessionRunAsAdminSupported { get; set; }
+            public uint BgiHelperPid { get; set; }
+            public uint ExplorerPid { get; set; }
+            [System.Text.Json.Serialization.JsonInclude]
+            internal BrokerProgramProtocol.Reply? ProgramResult { get; set; }
+            internal bool AuthorizationDenied { get; set; }
             public List<string> Windows { get; set; } = new List<string>();
         }
 
@@ -576,11 +603,11 @@ namespace SoulLink.Services
         public Task<RelayResponse?> SendAsync(object request, int timeoutMs = 4000)
             => SendAsync(request, timeoutMs, CancellationToken.None);
 
-        private async Task<RelayResponse?> SendAsync(object request, int timeoutMs, CancellationToken ct)
+        private async Task<RelayResponse?> SendAsync(object request, int timeoutMs, CancellationToken ct, Func<bool>? authorize = null)
         {
             if (_disposed || !IsConnected || _cts == null) return null;
             var completion = new TaskCompletionSource<RelayResponse?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var item = new RelayRequest(request, completion, timeoutMs, cancellationToken: ct);
+            var item = new RelayRequest(request, completion, timeoutMs, cancellationToken: ct, authorize: authorize);
             try
             {
                 // 队列满时短暂背压，调用方不等待网络响应；不会无限创建读任务。
@@ -661,6 +688,11 @@ namespace SoulLink.Services
                     try
                     {
                         string payload = JsonSerializer.Serialize(item.Payload, Json);
+                        if (!QuickActionPlan.IsAuthorized(item.Authorize))
+                        {
+                            item.Completion.TrySetResult(new RelayResponse { AuthorizationDenied = true });
+                            continue;
+                        }
                         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_cts!.Token);
                         timeout.CancelAfter(item.TimeoutMs);
                         await _writer.WriteLineAsync(payload.AsMemory(), timeout.Token).ConfigureAwait(false);
@@ -709,7 +741,26 @@ namespace SoulLink.Services
 
         internal Task<RelayResponse?> BeginFileDropAsync(string endpoint, System.Security.Principal.SecurityIdentifier user,
             int x, int y, CancellationToken ct)
-            => SendAsync(new { Cmd = "rdpFileDrop", X = x, Y = y, DropEndpoint = endpoint, DropUserSid = user.Value, DropSessionId = SessionId }, 4000, ct);
+            => SendAsync(new { Cmd = Relay.RdpFileDropProtocol.PreviewCommand, X = x, Y = y,
+                DropEndpoint = endpoint, DropUserSid = user.Value, DropSessionId = SessionId }, 4000, ct);
+
+        internal async Task<uint> StartSessionExplorerAsync(Relay.SessionExplorer.LaunchRequest request,
+            Func<bool> authorize, CancellationToken ct)
+        {
+            var reply = await SendAsync(new { Cmd = Relay.SessionExplorer.Command, Explorer = request }, 4000, ct, authorize)
+                .ConfigureAwait(false);
+            return reply is { Ok: true, Info: Relay.SessionExplorer.Command } ? reply.ExplorerPid : 0;
+        }
+
+        internal async Task<uint> StartBgiSessionHelperAsync(Relay.BgiSessionLaunch.Bootstrap request,
+            Func<bool> authorize, CancellationToken ct)
+        {
+            if (!BgiSessionLaunchSupported || (request.RunAsAdmin && !BgiSessionRunAsAdminSupported)) return 0;
+            string command = Relay.BgiSessionLaunch.RelayCommand(request.RunAsAdmin);
+            var reply = await SendAsync(new { Cmd = command, BgiLaunch = request },
+                4000, ct, authorize).ConfigureAwait(false);
+            return reply is { Ok: true } && reply.Info == command ? reply.BgiHelperPid : 0;
+        }
 
         public Task<RelayResponse?> MoveAsync(int x, int y)
             => SendAsync(new { Cmd = "move", X = x, Y = y });
@@ -757,7 +808,33 @@ namespace SoulLink.Services
             => SendAsync(new { Cmd = "hotkey", Hotkey = spec ?? "", Trace = trace });
 
         public Task<RelayResponse?> CursorAsync() => SendAsync(new { Cmd = "cursor" });
+        internal Task<RelayResponse?> InputReadyAsync() => SendAsync(new { Cmd = "inputready" }, 700);
+        internal Task<RelayResponse?> ReadCursorForLegacyInputAsync() => SendAsync(new { Cmd = "cursor" }, 700);
+        internal Task<RelayResponse?> CheckLegacyCursorAtAsync(int x, int y)
+            => SendAsync(new { Cmd = "move", X = x, Y = y }, 700);
         public Task<RelayResponse?> ForegroundAsync() => SendAsync(new { Cmd = "foreground" });
+
+        internal async Task<BrokerProgramProtocol.Reply?> TryLaunchOrdinaryProgramAsync(string ownerSid, string path,
+            string arguments, CancellationToken ct, Func<bool>? authorize = null)
+        {
+            if (!IsConnected || !_brokerProgramSupported || arguments.Length > 24000 || arguments.Contains('\0')) return null;
+            ct.ThrowIfCancellationRequested();
+            var request = new BrokerProgramProtocol.Request(Guid.NewGuid(), BrokerProgramProtocol.StartCommand,
+                SessionId, ownerSid, path, arguments);
+            var response = await SendAsync(new { Cmd = "launchProgram", Program = request }, 2500, ct, authorize).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (response?.AuthorizationDenied == true)
+                return new BrokerProgramProtocol.Reply(request.Id, BrokerProgramProtocol.Denied, QuickActionPlan.AuthorizationChangedMessage);
+            if (response?.ProgramResult is { } result && result.Id == request.Id && result.Code != BrokerProgramProtocol.Unknown)
+                return result.CanFallback ? null : result;
+
+            var query = request with { Operation = BrokerProgramProtocol.StatusCommand, ExePath = "", Arguments = "" };
+            response = await SendAsync(new { Cmd = "launchProgram", Program = query }, 1000, ct, authorize).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (response?.ProgramResult is { Recorded: true } observed && observed.Id == request.Id && !observed.CanFallback)
+                return observed;
+            return new BrokerProgramProtocol.Reply(request.Id, BrokerProgramProtocol.Unknown, BrokerProgramProtocol.UnconfirmedMessage);
+        }
 
         // ── 屏幕录制（3.2.8）────────────────────────────────────────────
         //

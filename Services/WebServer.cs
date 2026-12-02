@@ -323,6 +323,8 @@ public static partial class WebServer
 				return;
 			}
 			_listener = l;
+			Volatile.Write(ref _indexCache, new WebIndexCache(Path.Combine(
+				Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory, "web-index.html"), WebPages.Index));
 			_port = port;
 			LoopbackOnly = true;
 			_cts = new CancellationTokenSource();
@@ -364,6 +366,7 @@ public static partial class WebServer
 		_loop = null;
 		_port = 0;
 		LoopbackOnly = false;
+		Interlocked.Exchange(ref _indexCache, null)?.Dispose();
 	}
 
 	public static string LocalIp()
@@ -596,8 +599,7 @@ public static partial class WebServer
 			{
 			case "/":
 			case "/index.html":
-				string indexHtml = LoadIndexHtml();
-				await WriteHtml(ctx, indexHtml.Replace("__SOULLINK_PAGE_VERSION__", PageVersion(indexHtml), StringComparison.Ordinal));
+				await WriteHtml(ctx, CurrentIndex().Bytes);
 				return;
 			case "/api/list":
 				await WriteJson(ctx, ApiList());
@@ -674,7 +676,7 @@ public static partial class WebServer
 				await WriteJson(ctx, new
 				{
 					ok = true,
-					pageVer = PageVersion(LoadIndexHtml())
+					pageVer = CurrentIndex().Version
 				});
 			}
 			else if (text.StartsWith("/file/", StringComparison.OrdinalIgnoreCase))
@@ -698,45 +700,11 @@ public static partial class WebServer
 		}
 	}
 
-	private static string LoadIndexHtml()
-	{
-		var shell = LoadIndexShell();
-		var page = (DesktopPlugins.Mojan as SoulLink.Plugins.IDesktopPluginWebContent)?.WebPage;
-		return shell.Replace("/* DESKTOP_PLUGIN_STYLES */", page?.Styles ?? "", StringComparison.Ordinal)
-			.Replace("<!-- DESKTOP_PLUGIN_NAV -->", page?.Navigation ?? "", StringComparison.Ordinal)
-			.Replace("<!-- DESKTOP_PLUGIN_MARKUP -->", page?.Markup ?? "", StringComparison.Ordinal)
-			.Replace("/* DESKTOP_PLUGIN_SCRIPT */", page?.Script ?? "", StringComparison.Ordinal);
-	}
+	private static WebIndexCache? _indexCache;
 
-	private static string LoadIndexShell()
-	{
-		try
-		{
-			string text = Path.GetDirectoryName(Environment.ProcessPath ?? "") ?? "";
-			if (text.Length > 0)
-			{
-				string path = Path.Combine(text, "web-index.html");
-				if (File.Exists(path))
-				{
-					string text2 = File.ReadAllText(path, Encoding.UTF8);
-					if (text2.Length > 100 && text2.Contains("/* DESKTOP_PLUGIN_SCRIPT */", StringComparison.Ordinal))
-					{
-						return text2;
-					}
-				}
-			}
-		}
-		catch
-		{
-		}
-		return WebPages.Index;
-	}
-
-	private static string PageVersion(string html)
-	{
-		byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(html));
-		return Convert.ToHexStringLower(hash.AsSpan(0, 6));
-	}
+	private static WebIndexCache.Page CurrentIndex() =>
+		(Volatile.Read(ref _indexCache) ?? throw new OperationCanceledException()).Read(
+			(DesktopPlugins.Mojan as SoulLink.Plugins.IDesktopPluginWebContent)?.WebPage);
 
 	private static async Task WriteText(HttpListenerContext ctx, int code, string text)
 	{
@@ -758,9 +726,10 @@ public static partial class WebServer
 		ctx.Response.Close();
 	}
 
-	private static async Task WriteHtml(HttpListenerContext ctx, string html)
+	private static Task WriteHtml(HttpListenerContext ctx, string html) => WriteHtml(ctx, Encoding.UTF8.GetBytes(html));
+
+	private static async Task WriteHtml(HttpListenerContext ctx, byte[] bytes)
 	{
-		byte[] bytes = Encoding.UTF8.GetBytes(html);
 		ctx.Response.StatusCode = 200;
 		ctx.Response.ContentType = "text/html; charset=utf-8";
 		ctx.Response.Headers["Cache-Control"] = "no-store";
@@ -957,10 +926,10 @@ public static partial class WebServer
 
 	private static object ApiBgiLedger(HttpListenerContext ctx)
 	{
-		if (FindWebDataAccount(ctx.Request.QueryString["user"]) is not { UserName: var text, Id: var accountId })
+		if (FindBgiDataAccount(ctx) is not { UserName: var text, Id: var accountId })
 			return new { ok = false, error = "请指定有效的本机账号" };
 		int days = (int.TryParse(ctx.Request.QueryString["days"], out var result) ? Math.Clamp(result, 1, 365) : 7);
-		var records = RouteLedger.Query(text, days);
+		var records = RouteLedger.Query(BgiRecordAccount(text, accountId), days);
 		if (!IsWebDataAccountCurrent(text, accountId))
 			return new { ok = false, error = "账号已不在当前管理范围内" };
 		return new
@@ -988,19 +957,20 @@ public static partial class WebServer
 
 	private static async Task<object> ApiBgiRunsAsync(HttpListenerContext ctx)
 	{
-		if (FindWebDataAccount(ctx.Request.QueryString["user"]) is not { UserName: var user, Id: var accountId })
+		if (FindBgiDataAccount(ctx) is not { UserName: var user, Id: var accountId })
 			return new { ok = false, error = "请指定有效的本机账号" };
 		int days = (int.TryParse(ctx.Request.QueryString["days"], out var result) ? Math.Clamp(result, 1, 365) : 7);
 		if (!TryLedgerDate(ctx, out var day)) return new { ok = false, error = "date 须为 yyyy-MM-dd" };
 		IReadOnlyList<RunRecord> readOnlyList;
 		IReadOnlyList<BgiNativeTasks.Run> nativeRuns;
+		string recordAccount = BgiRecordAccount(user, accountId);
 		try
 		{
 			var nativeQuery = ctx.Request.QueryString["native"] == "1"
-				? BgiNativeTasks.QueryDaysAsync(user, day ?? DateTime.Today, day.HasValue ? 1 : Math.Min(days, 30))
+				? BgiNativeTasks.QueryDaysAsync(recordAccount, day ?? DateTime.Today, day.HasValue ? 1 : Math.Min(days, 30))
 				: Task.FromResult<IReadOnlyList<BgiNativeTasks.Run>>(Array.Empty<BgiNativeTasks.Run>());
-			readOnlyList = day.HasValue ? await RunRecordStore.QueryRunDayAsync(user, day.Value).ConfigureAwait(false)
-				: await RunRecordStore.QueryRunsAsync(user, days).ConfigureAwait(false);
+			readOnlyList = day.HasValue ? await RunRecordStore.QueryRunDayAsync(recordAccount, day.Value).ConfigureAwait(false)
+				: await RunRecordStore.QueryRunsAsync(recordAccount, days).ConfigureAwait(false);
 			nativeRuns = await nativeQuery.ConfigureAwait(false);
 		}
 		catch (Exception ex)
@@ -1020,14 +990,14 @@ public static partial class WebServer
 			list.Add(new
 			{
 				runId = item.RunId,
-				account = item.Account,
+				account = user,
 				group = item.GroupName,
 				startAt = Iso(item.StartAtMs),
 				startAtMs = item.StartAtMs,
 				endAt = (item.EndAtMs.HasValue ? Iso(item.EndAtMs.Value) : null),
 				endAtMs = item.EndAtMs,
 				durSec = (double)item.DurMs / 1000.0,
-				state = item.State,
+				state = LanAgentHost.IsPaired(accountId) && item.State == "Running" ? "Unknown" : item.State,
 				scriptCount = item.ScriptCount,
 				exp = item.Exp,
 				artifactExp = item.ArtifactExp,
@@ -1072,13 +1042,13 @@ public static partial class WebServer
 
 	private static async Task<object> ApiBgiRunRoutesAsync(HttpListenerContext ctx)
 	{
-		if (FindWebDataAccount(ctx.Request.QueryString["user"]) is not { UserName: var user, Id: var accountId })
+		if (FindBgiDataAccount(ctx) is not { UserName: var user, Id: var accountId })
 			return new { ok = false, error = "请指定有效的本机账号" };
 		if (!TryLedgerDate(ctx, out var day)) return new { ok = false, error = "date 须为 yyyy-MM-dd" };
 		int days = int.TryParse(ctx.Request.QueryString["days"], out int count) ? Math.Clamp(count, 1, 365) : 7;
 		try
 		{
-			var result = await RunRouteFilters.QueryAsync(user, day, days).ConfigureAwait(false);
+			var result = await RunRouteFilters.QueryAsync(BgiRecordAccount(user, accountId), day, days).ConfigureAwait(false);
 			if (!IsWebDataAccountCurrent(user, accountId))
 				return new { ok = false, error = "账号已不在当前管理范围内" };
 			return new
@@ -1100,7 +1070,7 @@ public static partial class WebServer
 		string runId = (ctx.Request.QueryString["id"] ?? "").Trim();
 		if (runId.Length == 0)
 		{
-			if (FindWebDataAccount(ctx.Request.QueryString["user"]) is not { UserName: var user, Id: var accountId })
+			if (FindBgiDataAccount(ctx) is not { UserName: var user, Id: var accountId })
 			{
 				return new
 				{
@@ -1112,7 +1082,7 @@ public static partial class WebServer
 			IReadOnlyList<RunRecord> readOnlyList;
 			try
 			{
-				readOnlyList = await RunRecordStore.QueryRunsAsync(user, days).ConfigureAwait(continueOnCapturedContext: false);
+				readOnlyList = await RunRecordStore.QueryRunsAsync(BgiRecordAccount(user, accountId), days).ConfigureAwait(continueOnCapturedContext: false);
 			}
 			catch (Exception ex)
 			{
@@ -1138,6 +1108,7 @@ public static partial class WebServer
 		}
 		RunRecord run;
 		string selectedAccountId;
+		string selectedUser;
 		IReadOnlyList<RouteRecord> routes;
 		IReadOnlyList<ErrorRecord> readOnlyList2;
 		IReadOnlyList<RunRecordStore.RunCharacterEvent> characterEvents;
@@ -1145,10 +1116,14 @@ public static partial class WebServer
 		{
 			run = await RunRecordStore.FindRunAsync(runId).ConfigureAwait(continueOnCapturedContext: false);
 			string? requestedUser = ctx.Request.QueryString["user"];
-			if (run == null || FindWebDataAccount(run.Account) is not { Id: var accountId } || requestedUser != null &&
-				!string.Equals(FindWebDataAccount(requestedUser)?.UserName, run.Account, StringComparison.OrdinalIgnoreCase))
+			var selected = requestedUser != null
+				? FindBgiDataAccount(requestedUser, ctx.Request.QueryString["profile"])
+				: run == null ? null : FindBgiRecordAccount(run.Account);
+			if (run == null || selected == null ||
+				!string.Equals(LanAgentLogs.RecordAccountFor(selected), run.Account, StringComparison.OrdinalIgnoreCase))
 				return new { ok = true, runId, found = false, error = "没有该运行记录（可能已被留存清理）" };
-			selectedAccountId = accountId;
+			selectedAccountId = selected.Id;
+			selectedUser = selected.UserName;
 			routes = await RunRecordStore.QueryRoutesAsync(runId).ConfigureAwait(continueOnCapturedContext: false);
 			readOnlyList2 = await RunRecordStore.QueryErrorsAsync(runId).ConfigureAwait(continueOnCapturedContext: false);
 			characterEvents = await RunRecordStore.QueryCharacterEventsAsync(run, routes).ConfigureAwait(false);
@@ -1161,7 +1136,8 @@ public static partial class WebServer
 				error = "查询失败：" + ex2.Message
 			};
 		}
-		if (!IsWebDataAccountCurrent(run.Account, selectedAccountId))
+		if (!IsWebDataAccountCurrent(selectedUser, selectedAccountId)
+			|| !string.Equals(BgiRecordAccount(selectedUser, selectedAccountId), run.Account, StringComparison.OrdinalIgnoreCase))
 			return new { ok = true, runId, found = false, error = "没有该运行记录（可能已被留存清理）" };
 		List<object> list = new List<object>(routes.Count);
 		foreach (RouteRecord item in routes)
@@ -1211,14 +1187,14 @@ public static partial class WebServer
 			run = ((run == null) ? null : new
 			{
 				runId = run.RunId,
-				account = run.Account,
+				account = selectedUser,
 				group = run.GroupName,
 				startAt = Iso(run.StartAtMs),
 				startAtMs = run.StartAtMs,
 				endAt = (run.EndAtMs.HasValue ? Iso(run.EndAtMs.Value) : null),
 				endAtMs = run.EndAtMs,
 				durSec = (double)run.DurMs / 1000.0,
-				state = run.State,
+				state = LanAgentHost.IsPaired(selectedAccountId) && run.State == "Running" ? "Unknown" : run.State,
 				scriptCount = run.ScriptCount,
 				exp = run.Exp,
 				artifactExp = run.ArtifactExp,
@@ -1248,13 +1224,13 @@ public static partial class WebServer
 
 	private static async Task<object> ApiBgiRunGroupsAsync(HttpListenerContext ctx)
 	{
-		if (FindWebDataAccount(ctx.Request.QueryString["user"]) is not { UserName: var user, Id: var accountId })
+		if (FindBgiDataAccount(ctx) is not { UserName: var user, Id: var accountId })
 			return new { ok = false, error = "请指定有效的本机账号" };
 		int days = (int.TryParse(ctx.Request.QueryString["days"], out var result) ? Math.Clamp(result, 1, 365) : 7);
 		IReadOnlyList<RunGroupSummary> readOnlyList;
 		try
 		{
-			readOnlyList = await RunRecordStore.QueryGroupsAsync(user, days).ConfigureAwait(continueOnCapturedContext: false);
+			readOnlyList = await RunRecordStore.QueryGroupsAsync(BgiRecordAccount(user, accountId), days).ConfigureAwait(continueOnCapturedContext: false);
 		}
 		catch (Exception ex)
 		{
@@ -1295,7 +1271,7 @@ public static partial class WebServer
 
 	private static async Task<object> ApiBgiPicksAsync(HttpListenerContext ctx)
 	{
-		if (FindWebDataAccount(ctx.Request.QueryString["user"]) is not { UserName: var user, Id: var accountId })
+		if (FindBgiDataAccount(ctx) is not { UserName: var user, Id: var accountId })
 			return new { ok = false, error = "请指定有效的本机账号" };
 		int days = (int.TryParse(ctx.Request.QueryString["days"], out var result) ? Math.Clamp(result, 1, 365) : 7);
 		int offset = (int.TryParse(ctx.Request.QueryString["offset"], out var result2) ? Math.Max(0, result2) : 0);
@@ -1321,7 +1297,7 @@ public static partial class WebServer
 		RunRecordStore.PickFactPage? page;
 		try
 		{
-			page = await RunRecordStore.QueryPickPageAsync(user, runId, routeId, kind, days, offset, limit, day).ConfigureAwait(false);
+			page = await RunRecordStore.QueryPickPageAsync(BgiRecordAccount(user, accountId), runId, routeId, kind, days, offset, limit, day).ConfigureAwait(false);
 		}
 		catch (Exception ex)
 		{
@@ -1828,7 +1804,7 @@ public static partial class WebServer
 
 	private static async Task<object> ApiBgiSpansAsync(HttpListenerContext ctx, string path)
 	{
-		if (FindWebDataAccount(ctx.Request.QueryString["user"]) is not { UserName: var user, Id: var accountId })
+		if (FindBgiDataAccount(ctx) is not { UserName: var user, Id: var accountId })
 			return new { ok = false, error = "请指定有效的本机账号" };
 		long num = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 		long start = (long.TryParse(ctx.Request.QueryString["start"], out var result) ? result : (num - 86400000));
@@ -1843,7 +1819,7 @@ public static partial class WebServer
 		}
 		if (path == "/api/bgi/spans")
 		{
-			var spans = await RunRecordStore.QuerySpansRangeAsync(user, start, end).ConfigureAwait(false);
+			var spans = await RunRecordStore.QuerySpansRangeAsync(BgiRecordAccount(user, accountId), start, end).ConfigureAwait(false);
 			if (!IsWebDataAccountCurrent(user, accountId))
 				return new { ok = false, error = "账号已不在当前管理范围内" };
 			return new
@@ -1857,7 +1833,7 @@ public static partial class WebServer
 		}
 		if (path == "/api/bgi/spans/totals")
 		{
-			RunRecordStore.SpanFactTotals spanFactTotals = await RunRecordStore.QuerySpanTotalsAsync(user, start, end).ConfigureAwait(continueOnCapturedContext: false);
+			RunRecordStore.SpanFactTotals spanFactTotals = await RunRecordStore.QuerySpanTotalsAsync(BgiRecordAccount(user, accountId), start, end).ConfigureAwait(continueOnCapturedContext: false);
 			if (!IsWebDataAccountCurrent(user, accountId))
 				return new { ok = false, error = "账号已不在当前管理范围内" };
 			return new
@@ -1872,7 +1848,7 @@ public static partial class WebServer
 			};
 		}
 		string day = ctx.Request.QueryString["day"] ?? DateTime.Now.ToString("yyyy-MM-dd");
-		RunRecordStore.DaySpan daySpan = await RunRecordStore.QueryDaySpanAsync(user, day).ConfigureAwait(continueOnCapturedContext: false);
+		RunRecordStore.DaySpan daySpan = await RunRecordStore.QueryDaySpanAsync(BgiRecordAccount(user, accountId), day).ConfigureAwait(continueOnCapturedContext: false);
 		if (!IsWebDataAccountCurrent(user, accountId))
 			return new { ok = false, error = "账号已不在当前管理范围内" };
 		return (daySpan == null) ? ((object)new
@@ -1939,9 +1915,9 @@ public static partial class WebServer
 
 	private static object ApiBgiStats(HttpListenerContext ctx)
 	{
-		if (FindWebDataAccount(ctx.Request.QueryString["user"]) is not { UserName: var text, Id: var accountId })
+		if (FindBgiDataAccount(ctx) is not { UserName: var text, Id: var accountId })
 			return new { ok = false, error = "请指定有效的本机账号" };
-		DailyStats dailyStats = BgiLogCenter.DailyStatsForWeb(text);
+		DailyStats dailyStats = BgiLogCenter.DailyStatsForWeb(accountId);
 		if (!IsWebDataAccountCurrent(text, accountId))
 			return new { ok = false, error = "账号已不在当前管理范围内" };
 		return new

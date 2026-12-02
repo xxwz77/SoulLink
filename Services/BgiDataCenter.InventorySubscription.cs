@@ -36,6 +36,7 @@ public static partial class BgiDataCenter
             foreach (var subscription in InventorySubscriptions.Values) subscription.Dispose();
             InventorySubscriptions.Clear();
         }
+        StopConfigurationWatchers();
     }
 
     private static void InventoryBindingChanged(string user) => _ = Task.Run(ReconcileInventoryBindings);
@@ -109,6 +110,10 @@ public static partial class BgiDataCenter
         private readonly string _target;
         private readonly CancellationTokenSource _stop = new();
         private readonly Lock _watcherGate = new();
+        private readonly Lock _changesGate = new();
+        private readonly HashSet<string> _changes = new(StringComparer.OrdinalIgnoreCase);
+        private bool _fullScan = true;
+        private readonly Dictionary<string, InventoryFolder> _sourceFolders = new(StringComparer.OrdinalIgnoreCase);
         private readonly Channel<byte> _events = Channel.CreateBounded<byte>(new BoundedChannelOptions(1)
         {
             SingleReader = true,
@@ -131,7 +136,7 @@ public static partial class BgiDataCenter
             Root = root;
             _target = InventoryDirectory(root);
             _ = Task.Run(() => RunAsync(_stop.Token));
-            Signal();
+            SignalFullScan();
         }
 
         internal async Task<InventoryFolder[]> ReadAsync()
@@ -145,7 +150,7 @@ public static partial class BgiDataCenter
         {
             lock (_watcherGate)
                 if (_watcher == null || _failure != null || Interlocked.Read(ref _retentionDay) < DateTime.Today.Ticks)
-                    Signal();
+                    SignalFullScan();
         }
 
         internal void ClearSnapshot(string profile, long clearedThrough)
@@ -155,7 +160,49 @@ public static partial class BgiDataCenter
                 ? folder with { Files = [], Records = [], ClearedThrough = clearedThrough } : folder).ToArray();
         }
 
-        private void Signal() => _events.Writer.TryWrite(0);
+        private void SignalFullScan()
+        {
+            lock (_changesGate)
+            {
+                _fullScan = true;
+                _changes.Clear();
+            }
+            _events.Writer.TryWrite(0);
+        }
+
+        private void SignalPath(string path)
+        {
+            if (!Relevant(path)) return;
+            if (!Under(path, _target))
+            {
+                SignalFullScan();
+                return;
+            }
+            string relative = Path.GetRelativePath(_target, path);
+            string[] parts = relative.Split(Path.DirectorySeparatorChar);
+            if (parts.Length > 2 || parts.Length == 2 && !IsInventoryScanName(parts[1]) &&
+                !parts[1].Equals(InventoryArchiveName, StringComparison.OrdinalIgnoreCase)) return;
+            lock (_changesGate)
+            {
+                if (!_fullScan && _changes.Add(relative) && _changes.Count > 1024)
+                {
+                    _fullScan = true;
+                    _changes.Clear();
+                }
+            }
+            _events.Writer.TryWrite(0);
+        }
+
+        private (bool Full, string[] Paths) TakeChanges()
+        {
+            lock (_changesGate)
+            {
+                var result = (_fullScan, _changes.ToArray());
+                _fullScan = false;
+                _changes.Clear();
+                return result;
+            }
+        }
 
         private async Task RunAsync(CancellationToken ct)
         {
@@ -165,12 +212,15 @@ public static partial class BgiDataCenter
                 {
                     await Task.Delay(250, ct).ConfigureAwait(false);
                     while (_events.Reader.TryRead(out _)) { }
+                    var (full, paths) = TakeChanges();
+                    if (!full && paths.Length == 0) continue;
                     try
                     {
                         RequireCurrentInventoryRoot(_account, Root);
-                        ArmWatcher(ct);
-                        var folders = DiscoverInventory(Root, ct);
-                        if (!folders.Any(folder => folder.Files.Length > 0) &&
+                        full |= ArmWatcher(ct);
+                        var delta = full ? null : await ReadChangedFoldersAsync(paths, ct).ConfigureAwait(false);
+                        var folders = delta == null ? DiscoverInventory(Root, ct) : delta.Folders;
+                        if (delta == null && !folders.Any(folder => folder.Files.Length > 0) &&
                             _snapshot.Any(folder => folder.Files.Length > 0) && Directory.Exists(_target))
                         {
                             // Writers can still hold the file on the first notification.
@@ -180,9 +230,20 @@ public static partial class BgiDataCenter
                         lock (InventoryHistoryGate)
                         {
                             RequireCurrentInventoryRoot(_account, Root);
-                            folders = CaptureInventoryHistory(_account, Root, folders, ct);
+                            var published = CaptureInventoryHistory(_account, Root, folders.ToArray(), ct, delta?.Changes);
                             ct.ThrowIfCancellationRequested();
-                            _snapshot = folders;
+                            if (delta == null)
+                            {
+                                _sourceFolders.Clear();
+                                _snapshot = published;
+                            }
+                            else
+                            {
+                                foreach (string profile in delta.Changes.Keys) _sourceFolders.Remove(profile);
+                                _snapshot = SortInventoryFolders(_snapshot.Where(folder =>
+                                    !delta.Changes.ContainsKey(folder.Profile.Id)).Concat(published));
+                            }
+                            foreach (var folder in folders) _sourceFolders[folder.Profile.Id] = folder;
                             _failure = null;
                             Interlocked.Exchange(ref _retentionDay, DateTime.Today.Ticks);
                         }
@@ -204,7 +265,67 @@ public static partial class BgiDataCenter
             }
         }
 
-        private void ArmWatcher(CancellationToken ct)
+        private sealed record InventoryDelta(InventoryFolder[] Folders, Dictionary<string, InventoryHistoryChange> Changes);
+
+        private async Task<InventoryDelta> ReadChangedFoldersAsync(string[] relativePaths, CancellationToken ct)
+        {
+            var parsed = new List<InventoryFolder>();
+            var changes = new Dictionary<string, InventoryHistoryChange>(StringComparer.OrdinalIgnoreCase);
+            foreach (var group in relativePaths.Select(relative => relative.Split(Path.DirectorySeparatorChar))
+                         .GroupBy(parts => parts[0], StringComparer.OrdinalIgnoreCase))
+            {
+                ct.ThrowIfCancellationRequested();
+                string profile = group.Key;
+                string folderPath = Path.Combine(_target, profile);
+                var folder = new DirectoryInfo(folderPath);
+                if (!folder.Exists || (folder.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    changes.Add(profile, new(null, false));
+                    continue;
+                }
+                RequireInventoryDirectory(folderPath);
+                if (!_sourceFolders.TryGetValue(profile, out var previous) || group.Any(parts => parts.Length == 1))
+                {
+                    changes.Add(profile, new(null, true));
+                    parsed.Add(ReadInventoryFolder(folder, ct));
+                    continue;
+                }
+
+                var files = previous.Files.ToDictionary(file => file.Record.Name, StringComparer.OrdinalIgnoreCase);
+                bool archiveChanged = false;
+                foreach (var parts in group)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string name = parts[1];
+                    if (name.Equals(InventoryArchiveName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        archiveChanged = true;
+                        continue;
+                    }
+                    string path = Path.Combine(folderPath, name);
+                    var file = ReadInventoryFile(profile, path);
+                    if (file == null && File.Exists(path))
+                    {
+                        // A writer may still own an incomplete version. Retry just this file.
+                        await Task.Delay(650, ct).ConfigureAwait(false);
+                        file = ReadInventoryFile(profile, path);
+                    }
+                    if (file == null) files.Remove(name);
+                    else files[name] = file;
+                }
+                var sorted = SortInventoryFiles(files.Values);
+                var oldByTime = previous.Files.DistinctBy(file => file.Scan.ScannedAt)
+                    .ToDictionary(file => file.Scan.ScannedAt);
+                var candidates = sorted.DistinctBy(file => file.Scan.ScannedAt)
+                    .Where(file => !oldByTime.TryGetValue(file.Scan.ScannedAt, out var old) || !ReferenceEquals(old, file))
+                    .Select(file => file.Scan.ScannedAt.Ticks).ToHashSet();
+                changes.Add(profile, new(candidates, archiveChanged));
+                parsed.Add(previous with { Files = sorted });
+            }
+            return new(parsed.ToArray(), changes);
+        }
+
+        private bool ArmWatcher(CancellationToken ct)
         {
             string? scope = Path.GetDirectoryName(Path.GetDirectoryName(_target)); // User/JsScript
             while (scope != null && (SameInventoryRoot(scope, Root) || Under(scope, Root)) && !Directory.Exists(scope))
@@ -215,10 +336,10 @@ public static partial class BgiDataCenter
             {
                 ct.ThrowIfCancellationRequested();
                 bool replace = Interlocked.Exchange(ref _replaceWatcher, 0) != 0;
-                if (!replace && _watcher != null && scope != null && SameInventoryRoot(_watcher.Path, scope)) return;
+                if (!replace && _watcher != null && scope != null && SameInventoryRoot(_watcher.Path, scope)) return false;
                 _watcher?.Dispose();
                 _watcher = null;
-                if (scope == null) return;
+                if (scope == null) return true;
 
                 var watch = new FileSystemWatcher(scope)
                 {
@@ -227,17 +348,21 @@ public static partial class BgiDataCenter
                 };
                 try
                 {
-                    watch.Changed += OnInventoryFileEvent;
+                    watch.Changed += (_, e) =>
+                    {
+                        if (Path.GetDirectoryName(e.FullPath) is { } parent && Under(parent, _target)) SignalPath(e.FullPath);
+                    };
                     watch.Created += OnInventoryFileEvent;
                     watch.Deleted += OnInventoryFileEvent;
                     watch.Renamed += OnInventoryRename;
                     watch.Error += (_, _) =>
                     {
                         Interlocked.Exchange(ref _replaceWatcher, 1);
-                        Signal();
+                        SignalFullScan();
                     };
                     watch.EnableRaisingEvents = true;
                     _watcher = watch;
+                    return true;
                 }
                 catch
                 {
@@ -252,14 +377,12 @@ public static partial class BgiDataCenter
 
         private bool Relevant(string path) => SameInventoryRoot(path, _target) || Under(path, _target) || Under(_target, path);
 
-        private void OnInventoryFileEvent(object sender, FileSystemEventArgs e)
-        {
-            if (Relevant(e.FullPath)) Signal();
-        }
+        private void OnInventoryFileEvent(object sender, FileSystemEventArgs e) => SignalPath(e.FullPath);
 
         private void OnInventoryRename(object sender, RenamedEventArgs e)
         {
-            if (Relevant(e.FullPath) || Relevant(e.OldFullPath)) Signal();
+            SignalPath(e.OldFullPath);
+            SignalPath(e.FullPath);
         }
 
         public void Dispose()

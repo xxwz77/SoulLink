@@ -72,6 +72,12 @@ public static partial class BgiDataCenter
                     duration REAL NOT NULL,
                     categories BLOB NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS inventory_scan_sources (
+                    scan INTEGER PRIMARY KEY REFERENCES inventory_scans(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL COLLATE NOCASE,
+                    file_index INTEGER NOT NULL,
+                    volume INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS inventory_archive_state (
                     account TEXT COLLATE NOCASE NOT NULL,
                     binding TEXT NOT NULL,
@@ -160,8 +166,10 @@ public static partial class BgiDataCenter
         }
     }
 
+    private sealed record InventoryHistoryChange(HashSet<long>? CandidateTimes, bool CheckArchive);
+
     private static InventoryFolder[] CaptureInventoryHistory(string account, string root, InventoryFolder[] folders,
-        CancellationToken ct)
+        CancellationToken ct, Dictionary<string, InventoryHistoryChange>? changes = null)
     {
         if (folders.Length == 0) return folders;
         string binding = InventoryBinding(root);
@@ -177,7 +185,10 @@ public static partial class BgiDataCenter
             ON CONFLICT(account,binding,profile,scanned_at) DO UPDATE SET
                 digest=excluded.digest, modified_at=excluded.modified_at
             WHERE $archive=0 AND excluded.digest != inventory_scans.digest
-                AND excluded.modified_at >= inventory_scans.modified_at
+                AND (excluded.modified_at >= inventory_scans.modified_at OR EXISTS(
+                    SELECT 1 FROM inventory_scan_sources
+                    WHERE scan=inventory_scans.id AND name=$sourceName
+                        AND (file_index<>$sourceIndex OR volume<>$sourceVolume)))
             RETURNING id;
             """;
         capture.Parameters.AddWithValue("$account", account);
@@ -187,6 +198,27 @@ public static partial class BgiDataCenter
         var digest = capture.Parameters.Add("$digest", SqliteType.Text);
         var modified = capture.Parameters.Add("$modified", SqliteType.Integer);
         var archive = capture.Parameters.Add("$archive", SqliteType.Integer);
+        var sourceName = capture.Parameters.Add("$sourceName", SqliteType.Text);
+        var sourceIndex = capture.Parameters.Add("$sourceIndex", SqliteType.Integer);
+        var sourceVolume = capture.Parameters.Add("$sourceVolume", SqliteType.Integer);
+
+        using var saveSource = db.CreateCommand();
+        saveSource.Transaction = tx;
+        saveSource.CommandText = """
+            INSERT INTO inventory_scan_sources(scan,name,file_index,volume)
+            SELECT id,$name,$index,$volume FROM inventory_scans
+            WHERE account=$account AND binding=$binding AND profile=$profile AND scanned_at=$at AND digest=$digest
+            ON CONFLICT(scan) DO UPDATE SET name=excluded.name,file_index=excluded.file_index,volume=excluded.volume
+            WHERE name<>excluded.name OR file_index<>excluded.file_index OR volume<>excluded.volume;
+            """;
+        saveSource.Parameters.AddWithValue("$account", account);
+        saveSource.Parameters.AddWithValue("$binding", binding);
+        var stampProfile = saveSource.Parameters.Add("$profile", SqliteType.Text);
+        var stampAt = saveSource.Parameters.Add("$at", SqliteType.Integer);
+        var stampDigest = saveSource.Parameters.Add("$digest", SqliteType.Text);
+        var stampName = saveSource.Parameters.Add("$name", SqliteType.Text);
+        var stampIndex = saveSource.Parameters.Add("$index", SqliteType.Integer);
+        var stampVolume = saveSource.Parameters.Add("$volume", SqliteType.Integer);
 
         using var missing = db.CreateCommand();
         missing.Transaction = tx;
@@ -255,6 +287,20 @@ public static partial class BgiDataCenter
             modified.Value = file.Record.ModifiedAt.Ticks;
             digest.Value = missingDigest.Value = Convert.ToHexString(SHA256.HashData(categories));
             archive.Value = fromArchive ? 1 : 0;
+            sourceName.Value = file.Source == null ? DBNull.Value : file.Record.Name;
+            sourceIndex.Value = file.Source is { } source ? source.FileIndex : DBNull.Value;
+            sourceVolume.Value = file.Source is { } volume ? (long)volume.Volume : DBNull.Value;
+            void SaveSource()
+            {
+                if (file.Source == null) return;
+                stampProfile.Value = profile.Value;
+                stampAt.Value = at.Value;
+                stampDigest.Value = digest.Value;
+                stampName.Value = sourceName.Value;
+                stampIndex.Value = sourceIndex.Value;
+                stampVolume.Value = sourceVolume.Value;
+                saveSource.ExecuteNonQuery();
+            }
             long scanId;
             if (capture.ExecuteScalar() is long captured)
             {
@@ -285,7 +331,11 @@ public static partial class BgiDataCenter
                 }
             }
             else if (missing.ExecuteScalar() is long legacy) scanId = legacy;
-            else return false;
+            else
+            {
+                SaveSource();
+                return false;
+            }
 
             using var buffer = new MemoryStream();
             using (var compressor = new BrotliStream(buffer, CompressionLevel.Fastest, leaveOpen: true))
@@ -295,6 +345,7 @@ public static partial class BgiDataCenter
             savedDuration.Value = file.Scan.DurationSeconds;
             savedCategories.Value = buffer.ToArray();
             save.ExecuteNonQuery();
+            SaveSource();
             return true;
         }
 
@@ -313,12 +364,14 @@ public static partial class BgiDataCenter
             long cutoff = scope.NormalCutoff(now);
             long newest = LatestInventoryScanAt(db, tx, account, binding, profileId);
             var changed = new HashSet<long>();
+            var update = changes?.GetValueOrDefault(profileId);
             string archivePath = Path.Combine(InventoryDirectory(root), profileId, InventoryArchiveName);
             foreach (var file in folder.Files.DistinctBy(item => item.Scan.ScannedAt)
+                .Where(file => update?.CandidateTimes?.Contains(file.Scan.ScannedAt.Ticks) != false)
                 .Where(file => !scope.HasChangeLedger || file.Scan.ScannedAt.Ticks >= cutoff ||
                     file == folder.Files[0] && file.Scan.ScannedAt.Ticks >= newest))
                 if (Capture(profileId, file, false)) changed.Add(file.Scan.ScannedAt.Ticks);
-            if (File.Exists(archivePath))
+            if (update?.CheckArchive != false && File.Exists(archivePath))
                 ImportInventoryArchive(db, tx, account, binding, profileId, archivePath, clearedThrough,
                     file => Capture(profileId, file, true), changed, ct);
             UpdateInventoryChangeLedger(db, tx, account, binding, profileId, scope, changed);
@@ -326,15 +379,19 @@ public static partial class BgiDataCenter
         }
         ct.ThrowIfCancellationRequested();
         tx.Commit();
-        return folders.Select(folder => folder with
+        return SortInventoryFolders(folders.Select(folder => folder with
         {
-            Files = folder.Files.Select(file => WithInventoryChanges(db, account, binding, folder.Profile.Id, file)).ToArray(),
+            Files = folder.Files.Chunk(16)
+                .SelectMany(files => WithInventoryChanges(db, account, binding, folder.Profile.Id, files)).ToArray(),
             Records = ListInventoryRecords(db, account, binding, folder)
-        }).Where(folder => folder.Records.Length > 0 || folder.ClearedThrough > 0)
+        }));
+    }
+
+    private static InventoryFolder[] SortInventoryFolders(IEnumerable<InventoryFolder> folders) =>
+        folders.Where(folder => folder.Records.Length > 0 || folder.ClearedThrough > 0)
             .OrderByDescending(folder => folder.Records.FirstOrDefault()?.ScannedAt)
             .ThenByDescending(folder => folder.Records.FirstOrDefault()?.ModifiedAt)
             .ThenBy(folder => folder.Profile.Id, StringComparer.OrdinalIgnoreCase).ToArray();
-    }
 
     private static bool IsInventoryArchiveCurrent(SqliteConnection db, SqliteTransaction tx, string account,
         string binding, string profile, InventorySourceStamp source)
@@ -488,43 +545,48 @@ public static partial class BgiDataCenter
     }
 
     private static InventoryFile WithInventoryChanges(SqliteConnection db, string account, string binding, string profile,
-        InventoryFile file)
+        InventoryFile file) => WithInventoryChanges(db, account, binding, profile, [file])[0];
+
+    private static InventoryFile[] WithInventoryChanges(SqliteConnection db, string account, string binding, string profile,
+        InventoryFile[] files)
     {
+        if (files.Length == 0) return files;
         using var cmd = db.CreateCommand();
         cmd.CommandText = """
-            SELECT i.category,i.name,c.quantity FROM inventory_counts c JOIN inventory_items i ON i.id=c.item
-            WHERE c.scan = (
+            SELECT t.value,i.category,i.name,c.quantity FROM json_each($dates) t
+            JOIN inventory_counts c ON c.scan = (
                 SELECT id FROM inventory_scans
-                WHERE account=$account AND binding=$binding AND profile=$profile AND scanned_at < $at
+                WHERE account=$account AND binding=$binding AND profile=$profile AND scanned_at < t.value
                 ORDER BY scanned_at DESC LIMIT 1
-            );
-            SELECT i.category,i.name,d.quantity_change FROM inventory_changes d JOIN inventory_items i ON i.id=d.item
-            WHERE d.account=$account AND d.binding=$binding AND d.profile=$profile AND d.scanned_at=$at;
+            ) JOIN inventory_items i ON i.id=c.item;
+            SELECT t.value,i.category,i.name,d.quantity_change FROM json_each($dates) t
+            JOIN inventory_changes d ON d.account=$account AND d.binding=$binding AND d.profile=$profile AND d.scanned_at=t.value
+            JOIN inventory_items i ON i.id=d.item;
             """;
         cmd.Parameters.AddWithValue("$account", account);
         cmd.Parameters.AddWithValue("$binding", binding);
         cmd.Parameters.AddWithValue("$profile", profile);
-        cmd.Parameters.AddWithValue("$at", file.Scan.ScannedAt.Ticks);
+        cmd.Parameters.AddWithValue("$dates", JsonSerializer.Serialize(files.Select(file => file.Scan.ScannedAt.Ticks).Distinct()));
         using var rows = cmd.ExecuteReader();
-        var previous = new Dictionary<(string, string), long>();
-        while (rows.Read()) previous[(rows.GetString(0), rows.GetString(1))] = rows.GetInt64(2);
-        var savedChanges = new Dictionary<(string, string), long>();
+        var previous = new Dictionary<(long, string, string), long>();
+        while (rows.Read()) previous[(rows.GetInt64(0), rows.GetString(1), rows.GetString(2))] = rows.GetInt64(3);
+        var savedChanges = new Dictionary<(long, string, string), long>();
         if (rows.NextResult())
-            while (rows.Read()) savedChanges[(rows.GetString(0), rows.GetString(1))] = rows.GetInt64(2);
-        if (previous.Count == 0 && savedChanges.Count == 0) return file;
-        return file with
+            while (rows.Read()) savedChanges[(rows.GetInt64(0), rows.GetString(1), rows.GetString(2))] = rows.GetInt64(3);
+        if (previous.Count == 0 && savedChanges.Count == 0) return files;
+        return files.Select(file => file with
         {
             Scan = file.Scan with
             {
                 Categories = file.Scan.Categories.Select(group => group with
                 {
                     Items = group.Items.Select(item => item.Count is not long count ? item :
-                        savedChanges.TryGetValue((group.Name, item.Name), out long change) ? item with { Change = change }
-                        : previous.TryGetValue((group.Name, item.Name), out long prior)
+                        savedChanges.TryGetValue((file.Scan.ScannedAt.Ticks, group.Name, item.Name), out long change) ? item with { Change = change }
+                        : previous.TryGetValue((file.Scan.ScannedAt.Ticks, group.Name, item.Name), out long prior)
                             ? item with { Change = count - prior } : item).ToList()
                 }).ToArray()
             }
-        };
+        }).ToArray();
     }
 
     private static IReadOnlyList<InventoryPoint> ReadInventoryHistory(string account, string root, string profile,

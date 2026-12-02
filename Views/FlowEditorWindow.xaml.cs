@@ -62,6 +62,8 @@ namespace SoulLink.Views
             Canvas.NodeDeleteRequested += OnNodeDelete;
             BgiDataCenter.AccountDataChanged += OnSharedBgiDataChanged;
             Closed += (_, __) => BgiDataCenter.AccountDataChanged -= OnSharedBgiDataChanged;
+            DesktopPlugins.Changed += OnNotificationChannelsChanged;
+            Closed += (_, __) => DesktopPlugins.Changed -= OnNotificationChannelsChanged;
             Canvas.Notice += OnCanvasNotice;
             Canvas.PaintStatusChanged += PaintStatus_Changed;
             FlowRunner.Scanned += OnFlowScanned;
@@ -692,6 +694,9 @@ namespace SoulLink.Views
                 case FlowParamKind.WeekDays:
                     block.Children.Add(BuildWeekDaysEditor(node, p.Key));
                     break;
+                case FlowParamKind.NotificationChannels:
+                    block.Children.Add(BuildNotificationChannelsEditor(node, p.Key));
+                    break;
                 case FlowParamKind.Bool:
                 {
                     var cb = new CheckBox
@@ -704,6 +709,7 @@ namespace SoulLink.Views
                     };
                     cb.Checked += (_, __) => { node.Set(p.Key, "true"); MarkDirty(); };
                     cb.Unchecked += (_, __) => { node.Set(p.Key, "false"); MarkDirty(); };
+                    if (node.Type == FlowNodeType.ActSendThirdPartyNotification) RegisterField(p.Key, cb);
                     block.Children.Add(cb);
                     _propUi.Add(cb);
                     break;
@@ -722,6 +728,7 @@ namespace SoulLink.Views
                     {
                         node.Set(p.Key, toggle.IsChecked == true ? FlowNodeCatalog.BgiQueuePreempt : FlowNodeCatalog.BgiQueueOff);
                         node.Params.Remove(FlowNodeCatalog.BgiQueueResumeKey);
+                        UpdateProgramLaunchModeEditor(node);
                         MarkDirty();
                         Canvas.Redraw();
                     }
@@ -1195,7 +1202,12 @@ namespace SoulLink.Views
                         Style = (Style)FindResource("InlineTextBox"),
                         VerticalContentAlignment = VerticalAlignment.Center
                     };
-                    box.TextChanged += (_, __) => { node.Set(p.Key, box.Text ?? ""); MarkDirty(); };
+                    box.TextChanged += (_, __) =>
+                    {
+                        node.Set(p.Key, box.Text ?? "");
+                        if (node.Type == FlowNodeType.ActLaunchProcess) UpdateProgramLaunchModeEditor(node);
+                        MarkDirty();
+                    };
                     Grid.SetColumn(box, 0);
                     var browse = new Button
                     {
@@ -1288,7 +1300,8 @@ namespace SoulLink.Views
                         BorderThickness = new Thickness(1)
                     };
 
-                    string curVal = node.Get(p.Key, p.Default);
+                    bool launchMode = p.Key == FlowNodeCatalog.LaunchModeKey;
+                    string curVal = launchMode && IsBatchProgram(node) ? FlowNodeCatalog.LaunchModeHiddenBat : node.Get(p.Key, p.Default);
                     var opts = p.Options != null && p.Options.Count > 0
                         ? p.Options : new System.Collections.Generic.List<string>();
 
@@ -1328,8 +1341,10 @@ namespace SoulLink.Views
                             Canvas.Redraw();
                         }
                     };
-                    if (node.Type == FlowNodeType.TrigSchedule) RegisterField(p.Key, combo);
+                    if (node.Type == FlowNodeType.TrigSchedule || launchMode) RegisterField(p.Key, combo);
+                    if (launchMode) System.Windows.Automation.AutomationProperties.SetName(combo, p.Label);
                     block.Children.Add(combo);
+                    if (launchMode) UpdateProgramLaunchModeEditor(node);
                     _propUi.Add(combo);
                     break;
                 }
@@ -1652,6 +1667,23 @@ namespace SoulLink.Views
                     || FindAncestor<System.Windows.Controls.Primitives.ButtonBase>(d) != null)) return;
             if (e.ClickCount == 2) ToggleMaximize();
             else if (WindowState != WindowState.Maximized) DragMove();
+        }
+
+        private static bool IsBatchProgram(FlowNode node) => node.Type == FlowNodeType.ActLaunchProcess &&
+            SystemLauncher.IsBatchFile(node.Get("path").Trim().Trim('"'));
+
+        private void UpdateProgramLaunchModeEditor(FlowNode node)
+        {
+            if (!_fieldTargets.TryGetValue(FlowNodeCatalog.LaunchModeKey, out var editor) ||
+                editor is not ComboBox combo || combo.Parent is not StackPanel block) return;
+
+            block.Visibility = FlowNodeCatalog.IsBgiAssistantEnabled(node.Get(FlowNodeCatalog.BgiQueueModeKey))
+                ? Visibility.Collapsed : Visibility.Visible;
+            bool batchFile = IsBatchProgram(node);
+            combo.IsEnabled = !batchFile;
+            if (batchFile)
+                combo.SelectedItem = combo.Items.OfType<ComboBoxItem>().FirstOrDefault(item =>
+                    Equals(item.Tag, FlowNodeCatalog.LaunchModeHiddenBat));
         }
 
         /// <summary>这些执行器要启动 BGI，需要知道 BGI 在哪。</summary>
@@ -2231,7 +2263,7 @@ namespace SoulLink.Views
                 int sid = s?.Id ?? 0; // 无会话的触点也能判断；真正需要会话的 OUT 会报告明确错误。
 
                 LogBus.Info("手动运行流程：" + live.DisplayName);
-                var result = await FlowRunner.RunAsync(live, sid, _cfg, manual: true);
+                var result = await FlowRunner.RunAsync(live, sid, _cfg, manual: true, bringToForeground: true);
                 SyncDraftRuntime();
                 Canvas.Redraw();
                 RefreshDailyState();

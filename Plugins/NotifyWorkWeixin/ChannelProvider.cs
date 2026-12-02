@@ -8,6 +8,7 @@ namespace SoulLink.Plugins.Notifications;
 
 internal static class ChannelProvider
 {
+    internal const int MaxFlowScreenshotBytes = 2 * 1024 * 1024;
     public static string Id => "notify-work-weixin";
     public static string Name => "企业微信";
     public static ChannelField[] Fields => [new("webhookUrl", "群机器人 Webhook 地址", Secret: true)];
@@ -20,7 +21,7 @@ internal static class ChannelProvider
             throw new InvalidOperationException("企业微信 Webhook 地址无效。");
         }
 
-        if (c.Image is { Length: > 0 and <= 2 * 1024 * 1024 } attachment)
+        if (c.Image is { Length: > 0 and <= MaxFlowScreenshotBytes } attachment)
         {
             await PostAsync(c, uri, new
             {
@@ -36,7 +37,7 @@ internal static class ChannelProvider
 
         var timestamp = c.Timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss",
             System.Globalization.CultureInfo.InvariantCulture);
-        var content = string.IsNullOrWhiteSpace(body) ? title : title + "\n\n" + body;
+        var content = c.HasBody(body) ? title + "\n\n" + body : title;
         var message = timestamp + "\n\n" + content;
         var parts = SplitMessage(message);
         foreach (var part in parts)

@@ -21,6 +21,8 @@ namespace SoulLink.Models
         Restart = 2
     }
 
+    public enum ProgramLaunchMode { Explorer = 0, HiddenBat = 1 }
+
     /// <summary>
     /// 一条快捷动作。旧动作直接保存目标与任务，新动作可按顺序保存多个步骤。
     /// </summary>
@@ -34,6 +36,8 @@ namespace SoulLink.Models
         /// <summary>启动参数（Launch / Restart 时附加）</summary>
         public string Arguments { get; set; } = "";
         public ActionKind Kind { get; set; } = ActionKind.Launch;
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public ProgramLaunchMode LaunchMode { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public BgiQueueMode BgiQueueMode { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -231,6 +235,9 @@ namespace SoulLink.Models
     /// <summary>账号：user + password + 可选的固定会话 ID</summary>
     public class Account
     {
+        // SHA-256 of this account's LAN pairing credential. Only the exported B-side file holds the token.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public string? LanAgentBinding { get; set; }
         public string Id { get; set; } = Guid.NewGuid().ToString("N");
         public string UserName { get; set; } = "";
         /// <summary>DPAPI 加密后的密码（Base64）</summary>
@@ -336,6 +343,9 @@ namespace SoulLink.Models
 
     public class AppSettings : IJsonOnDeserialized
     {
+        public string LanAgentListenAddress { get; set; } = "";
+        public int LanAgentPort { get; set; } = 19443;
+        public string LanAgentCertificateCipher { get; set; } = "";
         public string FeedbackNickname { get; set; } = "";
         public string[] FeedbackDevelopers { get; set; } = Array.Empty<string>();
 
@@ -499,7 +509,7 @@ namespace SoulLink.Models
         public bool ShowFlowGuide { get; set; } = true;
 
         /// <summary>
-        /// 会话连接后延迟回收工作集（t12）。默认开启。
+        /// 会话连接后延迟整理桌面宿主工作集。默认开启，已投送代理持续待命。
         /// 硬关：环境变量 SOULLINK_TRIM_DISABLED=1（不落盘即可停）。
         /// </summary>
         public bool WorkingSetTrimEnabled { get; set; } = true;
@@ -593,6 +603,7 @@ namespace SoulLink.Models
         public string LobbyServerUrl { get; set; } = "";
 
         public string BgiCoordinatorUrl { get; set; } = "";
+        public string BgiManualSourceUrl { get; set; } = "";
         public string BgiPackageDirectory { get; set; } = "";
         public List<string> BgiPickedPackagePaths { get; set; } = new();
         public bool BgiBackupUserBeforeUpdate { get; set; } = true;
@@ -851,6 +862,8 @@ namespace SoulLink.Models
         public string DarkThemeId { get; set; } = "D3";
         public CustomDesktopArtwork? LightCustomArtwork { get; set; }
         public CustomDesktopArtwork? DarkCustomArtwork { get; set; }
+        public List<string> DesktopPinnedModuleIds { get; set; } = [];
+        public Dictionary<string, List<string>> DesktopModuleOrder { get; set; } = new(StringComparer.Ordinal);
 
         private int _cardTransparency = 40;
 

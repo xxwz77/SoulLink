@@ -11,6 +11,7 @@ namespace SoulLink.Plugins.Notifications;
 
 internal static partial class ChannelProvider
 {
+    internal const int MaxFlowScreenshotBytes = 10 * 1024 * 1024;
     private const string ApiBase = "https://ilinkai.weixin.qq.com";
     private const int PollTimeoutMilliseconds = 40_000;
 
@@ -33,10 +34,10 @@ internal static partial class ChannelProvider
             throw new InvalidOperationException("请先扫码绑定微信 ClawBot。");
 
         var timestamp = c.Timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
-        var message = string.IsNullOrWhiteSpace(body) ? title : title + "\n\n" + body;
+        var message = c.HasBody(body) ? title + "\n\n" + body : title;
         var text = $"[SoulLink] {message}\n🕐 {timestamp}";
         await SendItemAsync(c, account, contextToken, new { type = 1, text_item = new { text } }, ct).ConfigureAwait(false);
-        if (c.Image is { Length: > 0 and <= 10 * 1024 * 1024 } image)
+        if (c.Image is { Length: > 0 and <= MaxFlowScreenshotBytes } image)
             await SendImageAsync(c, account, contextToken, image, ct).ConfigureAwait(false);
     }
 

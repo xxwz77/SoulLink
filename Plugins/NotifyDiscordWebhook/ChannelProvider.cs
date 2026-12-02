@@ -6,6 +6,7 @@ namespace SoulLink.Plugins.Notifications;
 
 internal static class ChannelProvider
 {
+    internal const int MaxFlowScreenshotBytes = 10 * 1024 * 1024;
     public static string Id => "notify-discord-webhook";
     public static string Name => "Discord Webhook";
     public static ChannelField[] Fields =>
@@ -36,13 +37,13 @@ internal static class ChannelProvider
 
         var timestamp = c.Timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss",
             System.Globalization.CultureInfo.InvariantCulture);
-        var message = string.IsNullOrWhiteSpace(body) ? title : body;
+        var message = c.HasBody(body) ? body : title;
         object[] content =
         [
-            new { type = 10, content = Limit(message, 3650) },
-            new { type = 10, content = $"-# {Limit(title, 256)}\n-# {timestamp}" },
+            new { type = 10, content = Limit(message, 3650, c.IsFlowNotification) },
+            new { type = 10, content = $"-# {Limit(title, 256, c.IsFlowNotification)}\n-# {timestamp}" },
         ];
-        var image = c.Image is { Length: > 0 and <= 10 * 1024 * 1024 } attachment ? attachment : null;
+        var image = c.Image is { Length: > 0 and <= MaxFlowScreenshotBytes } attachment ? attachment : null;
         if (image != null)
         {
             content =
@@ -54,7 +55,7 @@ internal static class ChannelProvider
                     accessory = new
                     {
                         type = 11,
-                        media = new { url = "attachment://screenshot.png" },
+                        media = new { url = "attachment://" + ChannelContext.ScreenshotFileName(image) },
                         description = "通知截图",
                     },
                 },
@@ -91,20 +92,22 @@ internal static class ChannelProvider
         if (image == null)
             return JsonContent.Create(payload);
 
-        payload["attachments"] = new[] { new { id = 0, filename = "screenshot.png" } };
+        string filename = ChannelContext.ScreenshotFileName(image);
+        payload["attachments"] = new[] { new { id = 0, filename } };
         var bytes = new ByteArrayContent(image);
-        bytes.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+        bytes.Headers.ContentType = new MediaTypeHeaderValue(ChannelContext.ScreenshotMediaType(image));
         return new MultipartFormDataContent
         {
             { JsonContent.Create(payload), "payload_json" },
-            { bytes, "files[0]", "screenshot.png" },
+            { bytes, "files[0]", filename },
         };
     }
 
-    private static string Limit(string value, int max)
+    private static string Limit(string value, int max, bool strict = false)
     {
         if (value.Length <= max)
             return value;
+        if (strict) throw new InvalidOperationException($"通知文字超过 Discord Webhook 的 {max} 字符限制，未发送。");
         var length = char.IsHighSurrogate(value[max - 2]) ? max - 2 : max - 1;
         return value[..length] + "…";
     }

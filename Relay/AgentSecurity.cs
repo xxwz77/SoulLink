@@ -8,6 +8,29 @@ namespace SoulLink.Relay
     /// <summary>管理员代理启动自检；不提供提升操作。</summary>
     internal static class AgentSecurity
     {
+        internal static bool InputDesktopReady(int sessionId)
+        {
+            if (!WTSQuerySessionInformationW(IntPtr.Zero, sessionId, 8, out IntPtr state, out int length)) return false;
+            try
+            {
+                if (state == IntPtr.Zero || length < sizeof(int) || Marshal.ReadInt32(state) != 0) return false;
+            }
+            finally { if (state != IntPtr.Zero) WTSFreeMemory(state); }
+
+            IntPtr thread = GetThreadDesktop(GetCurrentThreadId());
+            IntPtr input = OpenInputDesktop(0, false, 1); // DESKTOP_READOBJECTS
+            if (input == IntPtr.Zero) return false;
+            try { return IsDefault(thread) && IsDefault(input); }
+            finally { CloseDesktop(input); }
+
+            static bool IsDefault(IntPtr desktop)
+            {
+                var name = new StringBuilder(32);
+                return desktop != IntPtr.Zero && GetUserObjectInformationW(desktop, 2, name, name.Capacity * sizeof(char), out _)
+                    && name.ToString().Equals("Default", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
         internal static string? Validate(int session, string? nonce)
         {
             if (!SystemLauncherSessionIsElevated()) return "代理未获得管理员提权令牌";
@@ -50,5 +73,10 @@ namespace SoulLink.Relay
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool GetUserObjectInformation(IntPtr obj, int index, StringBuilder info, int length, out int needed);
         [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
         [DllImport("user32.dll")] private static extern bool CloseDesktop(IntPtr desktop);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern bool GetUserObjectInformationW(IntPtr obj, int index, StringBuilder name, int bytes, out int needed);
+        [DllImport("wtsapi32.dll", ExactSpelling = true)]
+        private static extern bool WTSQuerySessionInformationW(IntPtr server, int sessionId, int info, out IntPtr data, out int bytes);
+        [DllImport("wtsapi32.dll")] private static extern void WTSFreeMemory(IntPtr data);
     }
 }

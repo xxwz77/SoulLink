@@ -93,15 +93,22 @@ rem   ★ 待办：后续会拆成真正的独立 exe（去掉 WPF 依赖、体�
 rem     届时这里改为复制 SoulLink.Agent 项目产物，路径不变，无需改调用方。
 rem ★ t7a（2026-11-24）：注入代理拆成独立无 UI 工程，不再是主程序字节副本。
 rem   产物由 Agent\SoulLink.Agent.csproj 单独 publish（含 SoulLink.Agent.version）。
-dotnet publish "Agent\SoulLink.Agent.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -o "!STAGE!\agent" --nologo
+rem 手动代理目录包含完整的独立代理发布输出，可整目录复制到目标用户会话。
+set "MANUAL_AGENT=!STAGE!\手动代理"
+dotnet publish "Agent\SoulLink.Agent.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -o "!MANUAL_AGENT!" --nologo
 if errorlevel 1 goto :fail
+copy /y "docs\manual-agent.txt" "!MANUAL_AGENT!\使用说明.txt" >nul || goto :fail
+copy /y "scripts\check-lan-agent.cmd" "!MANUAL_AGENT!\检查连接.cmd" >nul || goto :fail
+copy /y "THIRD-PARTY-NOTICES.txt" "!MANUAL_AGENT!\THIRD-PARTY-NOTICES.txt" >nul || goto :fail
+xcopy "!MANUAL_AGENT!\*" "dist\手动代理\" /e /i /y >nul || goto :fail
+echo   手动代理：dist\手动代理\
 rem ★ t16（T7b）：Broker 服务本体独立 publish（无 UI）。产物直接进 STAGE 根，与主程序/agent 平级。
 dotnet publish "Agent\SoulLink.Broker.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -o "!STAGE!\broker" --nologo
 if errorlevel 1 goto :fail
 rem ★ copy 失败断言：上一轮踩过「dist\SoulLink.exe 被占用、copy 静默失败停在旧版」。
 rem   这里每个产物复制后立即校验目标存在，失败即报错退出，绝不静默。
-copy /y "!STAGE!\agent\SoulLink.Agent.exe" "dist\SoulLink.Agent.exe" >nul || (echo [失败] 复制 dist\SoulLink.Agent.exe 失败（文件被占用？） & goto :fail)
-copy /y "!STAGE!\agent\SoulLink.Agent.version" "dist\SoulLink.Agent.version" >nul || (echo [失败] 复制 dist\SoulLink.Agent.version 失败 & goto :fail)
+copy /y "!MANUAL_AGENT!\SoulLink.Agent.exe" "dist\SoulLink.Agent.exe" >nul || (echo [失败] 复制 dist\SoulLink.Agent.exe 失败（文件被占用？） & goto :fail)
+copy /y "!MANUAL_AGENT!\SoulLink.Agent.version" "dist\SoulLink.Agent.version" >nul || (echo [失败] 复制 dist\SoulLink.Agent.version 失败 & goto :fail)
 copy /y "!STAGE!\SoulLink.Agent.required.version" "dist\SoulLink.Agent.required.version" >nul || (echo [失败] 复制 dist\SoulLink.Agent.required.version 失败 & goto :fail)
 rem ★ t16（T7b）：Broker 服务本体进 STAGE 根 + dist（服务路径迁移后 SCM 启动它）。copy 失败即报错，不静默。
 copy /y "!STAGE!\broker\SoulLink.Broker.exe" "!STAGE!\SoulLink.Broker.exe" >nul || (echo [失败] 复制 !STAGE!\SoulLink.Broker.exe 失败 & goto :fail)
@@ -129,10 +136,6 @@ if exist "!STAGE!\sl-rescue.exe" (
 
 if not exist "dist\tools" mkdir "dist\tools"
 copy /y "!STAGE!\tools\SoulLink.RdpFileDrop.exe" "dist\tools\SoulLink.RdpFileDrop.exe" >nul || goto :fail
-if not exist "dist\community-runner" mkdir "dist\community-runner"
-for %%F in (SoulLink.CommunityRunner.exe SoulLink.CommunityRunner.dll SoulLink.CommunityRunner.deps.json SoulLink.CommunityRunner.runtimeconfig.json SoulLink.ModuleSdk.dll) do (
-    copy /y "!STAGE!\community-runner\%%F" "dist\community-runner\%%F" >nul || goto :fail
-)
 if exist "!STAGE!\SoulLink.Updater.exe" (
     copy /y "!STAGE!\SoulLink.Updater.exe" "dist\SoulLink.Updater.exe" >nul
     echo   更新器：dist\SoulLink.Updater.exe

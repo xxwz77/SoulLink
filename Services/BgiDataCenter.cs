@@ -45,6 +45,12 @@ namespace SoulLink.Services
             internal BgiAccountData? Snapshot;
             internal string Stamp = "";
             internal long VerifiedAt;
+            internal long Revision;
+            internal long ReadRevision;
+            internal long WatchAttemptAt;
+            internal int WatchFailed;
+            internal FileSystemWatcher? Watcher;
+            internal bool Retired;
         }
         private static readonly ConcurrentDictionary<string, AccountCache> Cache = new(StringComparer.OrdinalIgnoreCase);
         public static event Action<string>? AccountDataChanged;
@@ -72,7 +78,7 @@ namespace SoulLink.Services
         public static void Invalidate(string userName)
         {
             if (string.IsNullOrWhiteSpace(userName)) return;
-            Cache.TryRemove(userName.Trim(), out _);
+            if (Cache.TryRemove(userName.Trim(), out var previous)) RetireConfiguration(previous);
             AccountStateCenter.MarkConfigurationDirty();
             AccountDataChanged?.Invoke(userName);
         }
@@ -89,11 +95,16 @@ namespace SoulLink.Services
                 string path = BgiPathResolver.GetPath(user);
                 var previous = entry.Snapshot;
                 bool samePath = previous != null && previous.ExePath.Equals(path, StringComparison.OrdinalIgnoreCase);
-                if (!force && samePath && Stopwatch.GetElapsedTime(entry.VerifiedAt) < TimeSpan.FromSeconds(1))
+                EnsureConfigurationWatcher(entry, path, !samePath);
+                bool watching = entry.Watcher != null && Volatile.Read(ref entry.WatchFailed) == 0;
+                long revision = Interlocked.Read(ref entry.Revision);
+                bool currentRevision = samePath && entry.ReadRevision == revision;
+                var elapsed = Stopwatch.GetElapsedTime(entry.VerifiedAt);
+                if (!force && currentRevision && elapsed < TimeSpan.FromSeconds(watching ? 60 : 1))
                     return Clone(previous!);
 
-                string stamp = Stamp(path);
-                if (!force && samePath && string.Equals(entry.Stamp, stamp, StringComparison.Ordinal))
+                string stamp = watching ? "" : Stamp(path);
+                if (!force && currentRevision && !watching && string.Equals(entry.Stamp, stamp, StringComparison.Ordinal))
                 {
                     // A successful revalidation renews the cache without falsifying ReadAt.
                     entry.VerifiedAt = Stopwatch.GetTimestamp();
@@ -101,14 +112,92 @@ namespace SoulLink.Services
                 }
 
                 data = ReadFiles(user, path);
-                changed = previous != null && Signature(previous) != Signature(data);
+                changed = previous != null && !SameConfiguration(previous, data);
                 entry.Snapshot = Clone(data);
                 entry.Stamp = stamp;
+                entry.ReadRevision = revision;
                 entry.VerifiedAt = Stopwatch.GetTimestamp();
             }
             if (changed && Cache.TryGetValue(user, out var current) && ReferenceEquals(current, entry))
                 AccountDataChanged?.Invoke(user);
             return data;
+        }
+
+        private static void EnsureConfigurationWatcher(AccountCache entry, string path, bool pathChanged)
+        {
+            bool failed = Interlocked.Exchange(ref entry.WatchFailed, 0) != 0;
+            if (pathChanged || failed)
+            {
+                entry.Watcher?.Dispose();
+                entry.Watcher = null;
+                entry.WatchAttemptAt = 0;
+            }
+            if (entry.Retired || entry.Watcher != null || path.Length == 0 ||
+                (entry.WatchAttemptAt != 0 && Stopwatch.GetElapsedTime(entry.WatchAttemptAt) < TimeSpan.FromSeconds(30))) return;
+            entry.WatchAttemptAt = Stopwatch.GetTimestamp();
+            FileSystemWatcher? watcher = null;
+            try
+            {
+                string root = Path.GetDirectoryName(path) ?? "";
+                if (!Directory.Exists(root)) return;
+                string user = Path.Combine(root, "User");
+                string config = Path.Combine(user, "config.json");
+                string dragon = Path.Combine(user, "OneDragon");
+                string group = Path.Combine(user, "ScriptGroup");
+                bool Relevant(string name) =>
+                    name.Equals(user, StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals(config, StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals(dragon, StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals(group, StringComparison.OrdinalIgnoreCase) ||
+                    (Path.GetExtension(name).Equals(".json", StringComparison.OrdinalIgnoreCase) &&
+                        (string.Equals(Path.GetDirectoryName(name), dragon, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(Path.GetDirectoryName(name), group, StringComparison.OrdinalIgnoreCase)));
+                watcher = new(root)
+                {
+                    IncludeSubdirectories = true,
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size
+                };
+                foreach (string filter in new[] { "User", "OneDragon", "ScriptGroup", "*.json" }) watcher.Filters.Add(filter);
+                void Changed(object sender, FileSystemEventArgs args)
+                {
+                    if (Relevant(args.FullPath)) Interlocked.Increment(ref entry.Revision);
+                }
+                watcher.Changed += Changed;
+                watcher.Created += Changed;
+                watcher.Deleted += Changed;
+                watcher.Renamed += (_, args) =>
+                {
+                    if (Relevant(args.FullPath) || Relevant(args.OldFullPath)) Interlocked.Increment(ref entry.Revision);
+                };
+                watcher.Error += (_, _) =>
+                {
+                    Volatile.Write(ref entry.WatchFailed, 1);
+                    Interlocked.Increment(ref entry.Revision);
+                };
+                watcher.EnableRaisingEvents = true;
+                entry.Watcher = watcher;
+                Interlocked.Increment(ref entry.Revision);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                watcher?.Dispose();
+            }
+        }
+
+        private static void RetireConfiguration(AccountCache entry)
+        {
+            lock (entry.Gate)
+            {
+                entry.Retired = true;
+                entry.Watcher?.Dispose();
+                entry.Watcher = null;
+            }
+        }
+
+        private static void StopConfigurationWatchers()
+        {
+            foreach (string user in Cache.Keys)
+                if (Cache.TryRemove(user, out var entry)) RetireConfiguration(entry);
         }
 
         private static string Stamp(string path)
@@ -134,7 +223,11 @@ namespace SoulLink.Services
             catch { return ""; }
         }
 
-        private static string Signature(BgiAccountData d) => d.ExePath + "|" + d.ConfigPath + "|" + d.CancelTaskHotkey + "|" + d.CancelTaskHotkeyType + "|" + d.Error + "|" + string.Join(",", d.OneDragonConfigs) + "|" + string.Join(",", d.ScriptGroups);
+        private static bool SameConfiguration(BgiAccountData a, BgiAccountData b) =>
+            a.ExePath == b.ExePath && a.ConfigPath == b.ConfigPath && a.ConfigExists == b.ConfigExists &&
+            a.Error == b.Error && a.CancelTaskHotkey == b.CancelTaskHotkey && a.CancelTaskHotkeyType == b.CancelTaskHotkeyType &&
+            a.OneDragonConfigs.SequenceEqual(b.OneDragonConfigs) && a.ScriptGroups.SequenceEqual(b.ScriptGroups) &&
+            a.Hotkeys.Count == b.Hotkeys.Count && a.Hotkeys.All(pair => b.Hotkeys.GetValueOrDefault(pair.Key) == pair.Value);
 
         internal static BgiAccountData ReadFiles(string user, string path)
         {

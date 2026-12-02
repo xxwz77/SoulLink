@@ -18,6 +18,13 @@
       "replaces": "soullink-status-example",
       "defaultValue": "example-status-module",
       "description": "Use the ID reserved for this module (lowercase ASCII letters, digits and hyphens)."
+    },
+    "moduleAuthor": {
+      "type": "parameter",
+      "datatype": "text",
+      "replaces": "Example Author",
+      "defaultValue": "Example Author",
+      "description": "Use your own author name for all releases signed with your author key."
     }
   }
 }

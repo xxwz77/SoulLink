@@ -178,6 +178,13 @@ namespace SoulLink.Views
             _mojanViewPlugin = null;
         }
 
+        internal bool OpenMojanModule()
+        {
+            if (!_pageActive || DesktopPlugins.Mojan is not { } plugin) return false;
+            ShowLobby(plugin);
+            return _mojanViewActive && ReferenceEquals(_mojanViewPlugin, plugin);
+        }
+
         private void LobbySection_Click(object sender, RoutedEventArgs e)
         {
             if (!ReferenceEquals(sender, MojanTab))
@@ -1441,7 +1448,6 @@ namespace SoulLink.Views
                 }
                 if (accountMatches.Length == 1) user = accountMatches[0];
 
-                var queueMode = App.Config.Settings.GetDepartBgiQueueMode(user);
                 switch (d.Mode)
                 {
                     case "action":
@@ -1452,8 +1458,8 @@ namespace SoulLink.Views
                             LogBus.Warn("发车动作失败：" + user + " 的快捷动作不存在");
                             return;
                         }
-                        var r = await ActionService.ExecuteAsync(act, App.Config, queueMode);
-                        string succeeded = queueMode == BgiQueueMode.Off ? "已执行" : "已提交";
+                        var r = await ActionService.ExecuteAsync(act, App.Config);
+                        string succeeded = act.BgiQueueMode == BgiQueueMode.Off ? "已执行" : "已提交";
                         LogBus.Write(r.Ok ? LogLevel.Ok : LogLevel.Error,
                             "发车动作「" + user + " · " + act.Name + "」" + (r.Ok ? succeeded : "失败"),
                             r.Message);
@@ -1463,6 +1469,7 @@ namespace SoulLink.Views
                     case "dragon":
                     case "groups":
                     {
+                        var queueMode = App.Config.Settings.GetDepartBgiQueueMode(user);
                         // ★ 严格按这个账号查 BGI 路径
                         // ★ 统一走解析器：手动指定 > 正在运行 > 记忆
                         string exe = BgiPathResolver.GetPath(user);

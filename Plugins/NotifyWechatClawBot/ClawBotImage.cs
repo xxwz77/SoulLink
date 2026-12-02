@@ -63,10 +63,12 @@ internal static partial class ChannelProvider
         }
         catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or JsonException)
         {
+            if (c.IsFlowNotification) throw new InvalidOperationException("微信 ClawBot 已提交文本，截图发送失败。");
             Trace.TraceWarning("微信 ClawBot 文本已发送，截图发送失败。");
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
+            if (c.IsFlowNotification) throw new InvalidOperationException("微信 ClawBot 已提交文本，截图发送超时。");
             Trace.TraceWarning("微信 ClawBot 文本已发送，截图发送超时。");
         }
     }

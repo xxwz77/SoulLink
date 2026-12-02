@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Globalization;
+using System.Text;
 
 namespace SoulLink.ModuleSdk;
 
@@ -7,6 +9,27 @@ public static class ModuleCapabilities
 {
     public const string StatusPage = "ui.status";
     public const string TaskCompleted = "events.taskCompleted";
+}
+
+public static class ModuleUiSlots
+{
+    public const string SidebarBeforeOverview = "sidebar.before-overview";
+    public const string SidebarBeforeRemote = "sidebar.before-remote";
+    public const string SidebarBeforeUpdate = "sidebar.before-update";
+    public const string SidebarBeforeCommand = "sidebar.before-command";
+    public const string OverviewActions = "overview.actions";
+    public const string BgiUpdateActions = "bgi-update.actions";
+    public const string SettingsActions = "settings.actions";
+    public const string Repository = "repository";
+}
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record ModuleUiPlacement
+{
+    public const string MinimumHostVersion = "5.5.1";
+
+    [JsonRequired] public string Slot { get; init; } = "";
+    public int Order { get; init; }
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
@@ -26,6 +49,8 @@ public sealed class ModulePackageManifest
     [JsonRequired] public string EntryType { get; init; } = "";
     [JsonRequired] public string[] Capabilities { get; init; } = [];
     public bool Experimental { get; init; }
+    public ModuleUiPlacement? UiPlacement { get; init; }
+    public string? Author { get; init; }
 
     public static ModulePackageManifest Read(Stream stream)
     {
@@ -49,12 +74,9 @@ public sealed class ModulePackageManifest
             if (document.RootElement.ValueKind != JsonValueKind.Object)
                 throw new InvalidDataException("The module manifest must be a JSON object.");
 
-            var names = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var property in document.RootElement.EnumerateObject())
-            {
-                if (!names.Add(property.Name))
-                    throw new InvalidDataException("The module manifest contains a duplicate property.");
-            }
+            RejectDuplicateProperties(document.RootElement);
+            if (document.RootElement.TryGetProperty("uiPlacement", out var placement) && placement.ValueKind == JsonValueKind.Object)
+                RejectDuplicateProperties(placement);
 
             var manifest = document.RootElement.Deserialize<ModulePackageManifest>(ModuleJson.Options)
                 ?? throw new InvalidDataException("The module manifest is missing.");
@@ -75,6 +97,8 @@ public sealed class ModulePackageManifest
             throw new InvalidDataException("The module version must have three numeric parts (major.minor.patch).");
         if (!IsManifestText(Name, 64) || !IsManifestText(Description, 240))
             throw new InvalidDataException("The module name or description is invalid.");
+        if (Author != null && !IsValidAuthor(Author))
+            throw new InvalidDataException("Enter a visible author name. SoulLink names are reserved for official modules.");
         if (Category is not ("soullink" or "official-data" or "bgi" or "communications"))
             throw new InvalidDataException("The module category is not supported.");
         if (SdkVersion != CurrentSdkVersion)
@@ -87,11 +111,49 @@ public sealed class ModulePackageManifest
             Capabilities.Any(capability => capability is not (ModuleCapabilities.StatusPage or ModuleCapabilities.TaskCompleted)) ||
             Capabilities.Distinct(StringComparer.Ordinal).Count() != Capabilities.Length)
             throw new InvalidDataException("The module capabilities contain an unsupported or duplicate value.");
+        if (UiPlacement != null && UiPlacement.Slot is not (ModuleUiSlots.SidebarBeforeOverview or ModuleUiSlots.SidebarBeforeRemote or
+            ModuleUiSlots.SidebarBeforeUpdate or ModuleUiSlots.SidebarBeforeCommand or ModuleUiSlots.OverviewActions or
+            ModuleUiSlots.BgiUpdateActions or ModuleUiSlots.SettingsActions or ModuleUiSlots.Repository))
+            throw new InvalidDataException("The module UI slot is not supported.");
+    }
+
+    private static void RejectDuplicateProperties(JsonElement data)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var property in data.EnumerateObject())
+            if (!names.Add(property.Name))
+                throw new InvalidDataException("The module manifest contains a duplicate property.");
     }
 
     public static bool IsValidId(string? value) =>
         value is { Length: > 0 and <= 64 } && char.IsAsciiLetterLower(value[0]) &&
         value.All(character => char.IsAsciiLetterLower(character) || char.IsAsciiDigit(character) || character == '-');
+
+    public static bool IsValidAuthor(string? value)
+    {
+        if (value is not { Length: > 0 and <= 64 } || value != value.Trim() ||
+            !value.Any(char.IsLetterOrDigit) || value.Any(c => char.IsControl(c) ||
+                char.GetUnicodeCategory(c) is UnicodeCategory.Format or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator))
+            return false;
+
+        string normalized = value.Normalize(NormalizationForm.FormKC).ToLowerInvariant();
+        var skeleton = new StringBuilder(normalized.Length);
+        foreach (char c in normalized.Normalize(NormalizationForm.FormD))
+        {
+            if (!char.IsLetterOrDigit(c)) continue;
+            skeleton.Append(c switch
+            {
+                'ѕ' or '5' => 's',
+                'о' or 'ο' or '0' => 'o',
+                'υ' or 'ս' => 'u',
+                'ӏ' or 'ⅼ' or '1' or 'i' or 'і' or 'ı' => 'l',
+                'ո' or 'η' => 'n',
+                'κ' or 'к' => 'k',
+                _ => c
+            });
+        }
+        return !skeleton.ToString().Contains("soulllnk", StringComparison.Ordinal);
+    }
 
     public static bool IsValidVersion(string? value)
     {

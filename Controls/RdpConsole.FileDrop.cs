@@ -2,8 +2,8 @@ using System;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Net;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
@@ -29,7 +29,7 @@ namespace SoulLink.Controls
         private int _fileDropTransportVersion;
         private bool _fileDropInProgress;
 
-        private static bool FileDropEnabled => ExperimentalModule.Enabled && App.Config.Settings.RdpFileDropEnabled;
+        private static bool FileDropEnabled => RdpFileDropModule.Current.Enabled;
 
         private void UpdateFileDropRegistration(bool forceDisabled = false)
         {
@@ -48,7 +48,11 @@ namespace SoulLink.Controls
                 if (_fileDropDisconnected == null)
                 {
                     _fileDropDisconnected = _ => InvalidateFileDropTransport();
-                    _fileDropDesktopResized = (width, height) => _fileDropRemoteSize = (width, height);
+                    _fileDropDesktopResized = (width, height) =>
+                    {
+                        if (_fileDropRemoteSize != (width, height)) _fileDropTransportVersion++;
+                        _fileDropRemoteSize = (width, height);
+                    };
                     _fileDropReconnected = InvalidateFileDropTransport;
                     ComEventsHelper.Combine(ocx, RdpEventInterface, RdpDisconnectedEvent, _fileDropDisconnected);
                     ComEventsHelper.Combine(ocx, RdpEventInterface, RdpDesktopResizedEvent, _fileDropDesktopResized);
@@ -62,7 +66,9 @@ namespace SoulLink.Controls
             {
                 RdpFileDropPortal.SetRegistered(this, false);
                 DetachFileDropEvents();
-                LogBus.Warn("RDP 文件拖放暂不可用", ex.Message);
+                string reason = "无法注册 RDP 拖放事件（" + ex.Message + "）";
+                RdpFileDropPortal.ReportRegistrationFailure(reason);
+                ReportFileDropFailure(reason);
             }
         }
 
@@ -97,19 +103,19 @@ namespace SoulLink.Controls
             => string.Equals(SessionService.BareName(user), SessionService.BareName(expected),
                 StringComparison.OrdinalIgnoreCase);
 
-        private void BindFileDropSession(string accountName, string loginName, string host, int sessionId)
+        private async Task BindFileDropSessionAsync(string accountName, string loginName, string host, int sessionId, int generation)
         {
             // The copy service works in this machine's Windows session namespace.
-            if (sessionId <= 0 ||
-                !(string.Equals(host.Trim(), "localhost", StringComparison.OrdinalIgnoreCase)
-                  || (IPAddress.TryParse(host.Trim(), out var address) && IPAddress.IsLoopback(address))))
+            if (sessionId <= 0 || !await RdpSessionOperation.IsVerifiedFileDropHostAsync(host)
+                || _disposed || ConnectionGeneration != generation || Account is not { } account
+                || !MatchesConnectedTarget(account))
                 return;
             var actual = WtsSessionQuery.AccountForSession(sessionId);
             if (string.IsNullOrEmpty(actual.User) || string.IsNullOrEmpty(actual.Domain)
                 || !MatchesFileDropWindowsAccount(loginName, actual)
                 || !MatchesFileDropWindowsAccount(accountName, actual)) return;
 
-            _fileDropSession = new FileDropSession(accountName, sessionId, ConnectionGeneration);
+            _fileDropSession = new FileDropSession(accountName, sessionId, generation);
         }
 
         private static bool MatchesFileDropWindowsAccount(string configured, (string User, string Domain) actual)
@@ -126,77 +132,134 @@ namespace SoulLink.Controls
                 && !_fullScreenViewportPending && !_captured && _fileDropDisconnected != null
                 && ReferenceEquals(_fileDropSession, session)
                 && session.Generation == ConnectionGeneration
-                && string.Equals(Account?.UserName, session.UserName, StringComparison.OrdinalIgnoreCase)
-                && IsConnected;
+                && Account is { } account && string.Equals(account.UserName, session.UserName, StringComparison.OrdinalIgnoreCase)
+                && MatchesConnectedTarget(account);
 
         internal bool TryAcceptExplorerFileDrop(RdpFileDropPortalRequest request)
         {
-            IntPtr view = NativeViewportHandle;
-            if (view == IntPtr.Zero || new IntPtr(request.Window) != FindWindowEx(view, IntPtr.Zero, "UIMainClass", null))
-                return false;
-            if (_fileDropSession is not { } session
-                || !TryQueueFileDrop(session, new ScreenPoint { X = request.X, Y = request.Y }, request.Paths))
-                LogBus.Warn("RDP 文件拖放未接收", "请在本机已连接且已解锁的 RDP 画面内松手。");
+            IntPtr viewport = NativeViewportHandle;
+            var main = new IntPtr(request.Window);
+            if (!RdpFileDropViewport.OwnsWindow(viewport, main)) return false;
+            if (!FileDropEnabled) return true;
+            if (_fileDropInProgress)
+                ReportFileDropFailure("请等当前的文件复制结束再重试。", showMessage: true);
+            else if (_fileDropSession is not { } session)
+                ReportFileDropFailure("需要通过本机地址连接已核实的 Windows 账号。请检查账号配置和会话状态。", showMessage: true);
+            else if (!FileDropSurfaceReady(session))
+                ReportFileDropFailure("请先进入已连接的 RDP 画面，解锁并退出键鼠捕获，再拖入文件。", showMessage: true);
+            else
+                QueueFileDrop(session, viewport, main, request);
             return true;
         }
 
-        private bool TryQueueFileDrop(FileDropSession session, ScreenPoint point, string[] paths)
+        internal void ReportFileDropFailure(string reason, bool showMessage = false)
         {
-            if (_fileDropInProgress || !FileDropSurfaceReady(session)
-                || !TryMapFileDropPoint(point, out var remotePoint, out var desktopSize)) return false;
+            LogBus.Warn("RDP 文件拖放未接收", reason);
+            if (showMessage && !Dispatcher.HasShutdownStarted)
+                _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+                {
+                    if (FileDropEnabled && !_disposed && IsVisible && _ownerWindow is { IsVisible: true } owner)
+                        MessageBox.Show(owner, reason, "RDP 文件拖放", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }));
+        }
+
+        private void QueueFileDrop(FileDropSession session, IntPtr viewport, IntPtr main, RdpFileDropPortalRequest request)
+        {
+            var desktopSize = ReadFileDropDesktopSize();
+            var screenPoint = new RdpFileDropViewport.Point(request.X, request.Y);
+            RdpFileDropViewport.Point point;
+            bool smartSizing;
+            try
+            {
+                smartSizing = _ocx is object && (bool)_ocx.AdvancedSettings2.SmartSizing;
+                if (!RdpFileDropViewport.TryGetRemotePoint(viewport, main, screenPoint,
+                    desktopSize.width, desktopSize.height, smartSizing, out point))
+                {
+                    ReportFileDropFailure("未找到有效的画面落点，请在远程桌面内容上松手。", showMessage: true);
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                ReportFileDropFailure("无法读取 RDP 画面坐标（" + ex.Message + "）", showMessage: true);
+                return;
+            }
             int transportVersion = _fileDropTransportVersion;
-            IntPtr viewport = NativeViewportHandle;
             object? moduleSession = RemoteLink.DesktopPluginSession;
             _fileDropInProgress = true;
-            _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
-                _ = CopyFileDropAsync(session, transportVersion, viewport, desktopSize, remotePoint, paths, moduleSession)));
-            return true;
+            _ = CopyFileDropAsync(session, transportVersion, viewport, main, desktopSize, screenPoint,
+                point, smartSizing, request.Paths, moduleSession);
         }
 
-        private async Task CopyFileDropAsync(FileDropSession session, int transportVersion, IntPtr viewport,
-            (int width, int height) desktopSize, ScreenPoint point, string[] paths, object? moduleSession)
+        private async Task CopyFileDropAsync(FileDropSession session, int transportVersion, IntPtr viewport, IntPtr main,
+            (int width, int height) desktopSize, RdpFileDropViewport.Point screenPoint, RdpFileDropViewport.Point point,
+            bool smartSizing, string[] paths, object? moduleSession)
         {
             // Transfer checks can run on a worker. ActiveX and WPF state belong to the UI thread.
             bool StillCurrent()
             {
                 bool Check() => FileDropSurfaceReady(session) && viewport == NativeViewportHandle
+                    && RdpFileDropViewport.OwnsWindow(viewport, main)
                     && ReferenceEquals(moduleSession, RemoteLink.DesktopPluginSession)
                     && transportVersion == _fileDropTransportVersion && desktopSize == ReadFileDropDesktopSize();
                 if (Dispatcher.CheckAccess()) return Check();
                 if (Dispatcher.HasShutdownStarted) return false;
-                try { return Dispatcher.Invoke(Check); }
-                catch (OperationCanceledException) { return false; }
+                try { return Dispatcher.Invoke(Check, DispatcherPriority.Send, CancellationToken.None, TimeSpan.FromSeconds(2)); }
+                catch (Exception ex) when (ex is OperationCanceledException or TimeoutException) { return false; }
+            }
+
+            Task<bool>? confirmation = null;
+            Task<bool> ConfirmDestination(string destination, CancellationToken token)
+                => confirmation = Dispatcher.InvokeAsync(() =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (!StillCurrent() || _ownerWindow is not { IsVisible: true } owner || _ocx is null ||
+                        smartSizing != (bool)_ocx.AdvancedSettings2.SmartSizing ||
+                        !RdpFileDropViewport.TryGetRemotePoint(viewport, main, screenPoint, desktopSize.width,
+                            desktopSize.height, smartSizing, out var currentPoint) || currentPoint != point)
+                        throw new OperationCanceledException();
+
+                    string first = Path.GetFileName(Path.TrimEndingDirectorySeparator(paths[0]));
+                    if (first.Length > 120) first = first[..120] + "…";
+                    first = new string(first.Select(c => char.IsControl(c)
+                        || char.GetUnicodeCategory(c) == UnicodeCategory.Format ? '�' : c).ToArray());
+                    string items = paths.Length == 1 ? first : first + $" 等 {paths.Length} 项";
+                    return MessageBox.Show(owner, $"将 {items} 复制到 {session.UserName} 的以下目录？\n\n{destination}",
+                        "RDP 文件拖放", MessageBoxButton.OKCancel, MessageBoxImage.Question,
+                        MessageBoxResult.Cancel) == MessageBoxResult.OK;
+                }, DispatcherPriority.Normal, token).Task;
+
+            async Task WaitForDialogAsync()
+            {
+                if (confirmation == null) return;
+                try { await confirmation; }
+                catch { } // The transfer already handles cancellation and confirmation errors.
             }
 
             try
             {
-                if (!StillCurrent() || _ownerWindow is not { IsVisible: true } owner) return;
-                // The ordinary-privilege drop process proposes a cross-account copy for the user to authorize.
-                string first = Path.GetFileName(Path.TrimEndingDirectorySeparator(paths[0]));
-                if (first.Length > 120) first = first[..120] + "…";
-                first = new string(first.Select(c => char.IsControl(c)
-                    || char.GetUnicodeCategory(c) == UnicodeCategory.Format ? '�' : c).ToArray());
-                string items = paths.Length == 1 ? first : first + $" 等 {paths.Length} 项";
-                if (MessageBox.Show(owner, $"将 {items} 复制到 {session.UserName} 的画面落点？",
-                    "RDP 文件拖放", MessageBoxButton.OKCancel, MessageBoxImage.Question,
-                    MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
-                if (!StillCurrent()) return;
-                string destination = await RdpFileDropTransfer.CopyAsync(session.UserName, session.Id,
-                    point.X, point.Y, paths, StillCurrent);
-                LogBus.Ok("RDP 文件复制完成", session.UserName + " · " + destination);
+                if (!StillCurrent() || _ownerWindow is not { IsVisible: true })
+                    throw new OperationCanceledException();
+                string? destination = await RdpFileDropTransfer.CopyAsync(session.UserName, session.Id,
+                    point.X, point.Y, paths, StillCurrent, ConfirmDestination);
+                if (destination != null) LogBus.Ok("RDP 文件复制完成", session.UserName + " · " + destination);
             }
             catch (OperationCanceledException)
             {
-                LogBus.Warn("RDP 文件复制已取消", session.UserName + (FileDropEnabled
-                    ? " · 画面或会话已变化。" : " · 文件拖放已关闭。"));
+                ReportFileDropFailure(FileDropEnabled ? "画面或会话已变化，文件复制已取消。" : "文件拖放已关闭，文件复制已取消。");
             }
             catch (Exception ex)
             {
                 LogBus.Warn("RDP 文件复制未完成", session.UserName + " · " + ex.Message);
+                await WaitForDialogAsync();
                 if (!_disposed && _ownerWindow is { IsVisible: true } owner)
                     MessageBox.Show(owner, ex.Message, "RDP 文件复制未完成", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
-            finally { _fileDropInProgress = false; }
+            finally
+            {
+                await WaitForDialogAsync();
+                _fileDropInProgress = false;
+            }
         }
 
         private (int width, int height) ReadFileDropDesktopSize()
@@ -210,78 +273,5 @@ namespace SoulLink.Controls
             return default;
         }
 
-        private bool TryMapFileDropPoint(ScreenPoint point, out ScreenPoint remote,
-            out (int width, int height) desktopSize)
-        {
-            remote = default;
-            desktopSize = ReadFileDropDesktopSize();
-            if (desktopSize.width <= 0 || desktopSize.height <= 0 || _ocx == null) return false;
-            if (!TryGetFileDropSurface(point, out var container, out var renderer)) return false;
-
-            bool smartSizing = (bool)_ocx.AdvancedSettings2.SmartSizing;
-            if (smartSizing)
-            {
-                remote.X = (int)((long)(point.X - renderer.Left) * desktopSize.width / renderer.Width);
-                remote.Y = (int)((long)(point.Y - renderer.Top) * desktopSize.height / renderer.Height);
-            }
-            else
-            {
-                // Without SmartSizing the UI container is positioned by the ActiveX
-                // scroll bars and represents the 1:1 remote desktop origin.
-                remote.X = point.X - container.Left;
-                remote.Y = point.Y - container.Top;
-            }
-            return remote.X >= 0 && remote.X < desktopSize.width && remote.Y >= 0 && remote.Y < desktopSize.height;
-        }
-
-        private bool TryGetFileDropSurface(ScreenPoint point, out FileDropRect container, out FileDropRect renderer)
-        {
-            container = default;
-            renderer = default;
-            IntPtr root = NativeViewportHandle;
-            if (root == IntPtr.Zero || !GetWindowRect(root, out var viewport) || !viewport.Contains(point))
-                return false;
-
-            IntPtr main = FindWindowEx(root, IntPtr.Zero, "UIMainClass", null);
-            if (main == IntPtr.Zero) return false;
-            IntPtr inputArea = FindWindowEx(main, IntPtr.Zero, "UIContainerClass", null);
-            IntPtr hit = WindowFromPoint(point);
-            if (inputArea == IntPtr.Zero || hit == IntPtr.Zero
-                || (hit != inputArea && !IsChild(inputArea, hit))
-                || !GetWindowRect(inputArea, out container) || !container.Contains(point)) return false;
-
-            // mstscax can keep an inactive software renderer next to the visible
-            // renderer. Use the visible output surface to exclude margins and scrollbars.
-            IntPtr output = FindWindowEx(inputArea, IntPtr.Zero, "OPContainerClass", null);
-            if (output == IntPtr.Zero) return false;
-            for (IntPtr window = FindWindowEx(output, IntPtr.Zero, "OPWindowClass", null);
-                window != IntPtr.Zero;
-                window = FindWindowEx(output, window, "OPWindowClass", null))
-            {
-                if (IsWindowVisible(window) && GetWindowRect(window, out renderer) && renderer.Contains(point)) return true;
-            }
-            return false;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct FileDropRect
-        {
-            public int Left, Top, Right, Bottom;
-            public readonly int Width => Right - Left;
-            public readonly int Height => Bottom - Top;
-            public readonly bool Contains(ScreenPoint point)
-                => point.X >= Left && point.X < Right && point.Y >= Top && point.Y < Bottom;
-        }
-
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string? windowName);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool GetWindowRect(IntPtr window, out FileDropRect rect);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool IsWindowVisible(IntPtr window);
     }
 }

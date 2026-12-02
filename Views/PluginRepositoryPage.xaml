@@ -16,27 +16,35 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
         <DockPanel Margin="0,0,0,12">
-            <Button x:Name="RefreshButton" DockPanel.Dock="Right" VerticalAlignment="Center"
-                    Content="刷新" Style="{StaticResource GhostButton}" Click="Refresh_Click" />
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                <Button x:Name="ImportButton" Margin="0,0,8,0" Content="从文件导入"
+                        Style="{StaticResource GhostButton}" Click="Import_Click" />
+                <Button x:Name="RefreshButton" Content="刷新" Style="{StaticResource GhostButton}" Click="Refresh_Click" />
+            </StackPanel>
             <TextBlock Text="模块仓库" FontSize="34" FontWeight="SemiBold" />
         </DockPanel>
         <StackPanel Grid.Row="1">
-            <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
-                <Button x:Name="SoulLinkTab" Content="SoulLink拓展" Tag="0" Style="{StaticResource GhostButton}"
-                        Margin="0,0,8,0" Click="Category_Click" />
-                <Button x:Name="OfficialTab" Content="官方数据接口" Tag="1" Style="{StaticResource GhostButton}"
-                        Margin="0,0,8,0" Click="Category_Click" />
-                <Button x:Name="BgiTab" Content="BGI功能拓展" Tag="2" Style="{StaticResource GhostButton}"
-                        Margin="0,0,8,0" Click="Category_Click" />
-                <Button x:Name="CommunicationsTab" Content="第三方通讯" Tag="3" Style="{StaticResource GhostButton}"
-                        Click="Category_Click" />
-            </StackPanel>
+            <DockPanel Margin="0,0,0,12">
+                <Button x:Name="ResetCategoryOrderButton" DockPanel.Dock="Right" Content="恢复标签顺序"
+                        Style="{StaticResource GhostButton}" Margin="8,0,0,4" VerticalAlignment="Top"
+                        IsEnabled="False" Click="ResetCategoryOrder_Click" />
+                <WrapPanel x:Name="CategoryTabs">
+                    <Button x:Name="SoulLinkTab" Content="SoulLink拓展" Tag="soullink" Style="{StaticResource GhostButton}"
+                            Margin="0,0,8,4" Click="Category_Click" />
+                    <Button x:Name="OfficialTab" Content="官方数据接口" Tag="official-data" Style="{StaticResource GhostButton}"
+                            Margin="0,0,8,4" Click="Category_Click" />
+                    <Button x:Name="BgiTab" Content="BGI功能拓展" Tag="bgi" Style="{StaticResource GhostButton}"
+                            Margin="0,0,8,4" Click="Category_Click" />
+                    <Button x:Name="CommunicationsTab" Content="第三方通讯" Tag="communications" Style="{StaticResource GhostButton}"
+                            Margin="0,0,8,4" Click="Category_Click" />
+                </WrapPanel>
+            </DockPanel>
             <Border x:Name="LoginNotice" Style="{StaticResource DesktopCard}" Margin="0,0,0,12"
                     Padding="14,10" Visibility="Collapsed">
                 <DockPanel>
                     <Button DockPanel.Dock="Right" Content="前往设置" Style="{StaticResource GhostButton}"
                             Margin="12,0,0,0" Click="LoginSettings_Click" />
-                    <TextBlock Text="请在设置的「网络设置」中登录 SoulLink 账号，以下载、更新和启用模块。"
+                    <TextBlock Text="登录 SoulLink 账号后可从在线仓库下载和更新模块。经审核的社区模块包可以从文件导入并离线使用。"
                                Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" TextWrapping="Wrap" />
                 </DockPanel>
             </Border>
@@ -47,6 +55,32 @@
         </StackPanel>
         <ScrollViewer x:Name="RepositoryCards" Grid.Row="2" Focusable="False" IsTabStop="False" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <StackPanel Margin="0,0,0,12">
+                <Button x:Name="DeveloperKitCard" Click="OpenDeveloperKit_Click" Visibility="Collapsed"
+                        Style="{StaticResource DesktopButton}" Padding="18,14" Margin="0,0,0,8"
+                        HorizontalContentAlignment="Stretch" Background="{DynamicResource DesktopPanel}"
+                        BorderBrush="{DynamicResource StrokeMid}" Foreground="{DynamicResource TextPrimary}"
+                        AutomationProperties.Name="第三方模块开发">
+                    <Button.ContextMenu>
+                        <ContextMenu>
+                            <MenuItem x:Name="UpdateDeveloperKit" Header="检查开发资料更新" Click="UpdateDeveloperKit_Click" />
+                        </ContextMenu>
+                    </Button.ContextMenu>
+                    <DockPanel>
+                        <TextBlock x:Name="DeveloperKitAction" DockPanel.Dock="Right" Text="下载开发资料" Margin="12,0,0,0"
+                                   VerticalAlignment="Center" Foreground="{DynamicResource DesktopAccent}" />
+                        <StackPanel>
+                            <TextBlock Text="第三方模块开发" FontSize="17" FontWeight="SemiBold" />
+                            <TextBlock Text="作者 · SoulLink" Foreground="{DynamicResource TextSecondary}" Margin="0,3,0,0" />
+                            <TextBlock Text="开发教程、接口说明、项目模板和可运行的示例模块。" Margin="0,4,0,0"
+                                       Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+                            <TextBlock x:Name="DeveloperKitLocation" Margin="0,4,0,0"
+                                       Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+                            <TextBlock x:Name="DeveloperKitStatus" Margin="0,4,0,0" Visibility="Collapsed"
+                                       Foreground="{DynamicResource RoseBrush}" TextWrapping="Wrap"
+                                       AutomationProperties.LiveSetting="Polite" />
+                        </StackPanel>
+                    </DockPanel>
+                </Button>
                 <Border x:Name="EmptyState" Style="{StaticResource DesktopCard}" Visibility="Collapsed"
                         Padding="18,16">
                     <TextBlock x:Name="EmptyStateText" Foreground="{DynamicResource TextSecondary}" />
@@ -61,11 +95,18 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <StackPanel>
+                                      <Button x:Name="CardOpenButton" Style="{StaticResource DesktopLink}" Padding="4,3"
+                                              HorizontalContentAlignment="Stretch" Click="ModuleCard_Click"
+                                              AutomationProperties.Name="{Binding CardAccessibleName}">
+                                       <StackPanel>
                                         <TextBlock Text="{Binding Name}" FontSize="17" FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource TextPrimary}"
                                                    TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
                                         <TextBlock Text="{Binding Description}" Margin="0,4,0,0"
                                                    Visibility="{Binding HasDescription, Converter={StaticResource ShowWhenTrue}}"
                                                    Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding CardHint}" Margin="0,4,0,0"
+                                                   Foreground="{DynamicResource DesktopAccent}" />
                                         <TextBlock Text="{Binding FeedbackNotice}" Margin="0,4,0,0"
                                                    Visibility="{Binding FeedbackNoticeVisibility}"
                                                    Foreground="{DynamicResource AmberBrush}" FontWeight="SemiBold"
@@ -96,20 +137,26 @@
                                         <TextBlock Text="{Binding Error}" Margin="0,4,0,0" TextWrapping="Wrap"
                                                    Foreground="{DynamicResource RoseBrush}"
                                                    Visibility="{Binding HasError, Converter={StaticResource ShowWhenTrue}}" />
+                                       </StackPanel>
+                                      </Button>
+                                      <Button x:Name="CardAuthorButton" Content="{Binding AuthorLabel}" AutomationProperties.Name="{Binding AuthorActionName}"
+                                              ToolTip="查看作者和签名详情" HorizontalAlignment="Left"
+                                              Foreground="{DynamicResource TextSecondary}" Style="{StaticResource DesktopLink}"
+                                              Padding="4,2" Click="ModuleDetails_Click" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                        <Button Content="打开" Style="{StaticResource PluginAction}" Click="Open_Click"
-                                                Visibility="{Binding CanOpen, Converter={StaticResource ShowWhenTrue}}" />
-                                        <Button Content="{Binding PackageActionText}" Style="{StaticResource PluginAction}"
+                                        <Button x:Name="CardPinButton" Content="{Binding PinText}" Style="{StaticResource PluginAction}" Click="Pin_Click"
+                                                Visibility="{Binding CanPin, Converter={StaticResource ShowWhenTrue}}" />
+                                        <Button x:Name="CardPackageButton" Content="{Binding PackageActionText}" Style="{StaticResource PluginAction}"
                                                 Foreground="{DynamicResource DesktopAccent}" Click="Package_Click"
                                                 IsEnabled="{Binding CanDownloadOrUpdate}"
                                                 Visibility="{Binding HasDownloadOrUpdate, Converter={StaticResource ShowWhenTrue}}" />
-                                        <Button Content="{Binding ToggleActionText}" Style="{StaticResource PluginAction}"
+                                        <Button x:Name="CardToggleButton" Content="{Binding ToggleActionText}" Style="{StaticResource PluginAction}"
                                                 Click="Toggle_Click"
                                                 Visibility="{Binding CanToggle, Converter={StaticResource ShowWhenTrue}}" />
-                                        <Button Content="{Binding RollbackText}" Style="{StaticResource PluginAction}" Click="Rollback_Click"
+                                        <Button x:Name="CardRollbackButton" Content="{Binding RollbackText}" Style="{StaticResource PluginAction}" Click="Rollback_Click"
                                                 Visibility="{Binding CanRollback, Converter={StaticResource ShowWhenTrue}}" />
-                                        <Button Content="删除" Style="{StaticResource PluginAction}" Click="Delete_Click"
+                                        <Button x:Name="CardDeleteButton" Content="删除" Style="{StaticResource PluginAction}" Click="Delete_Click"
                                                 Visibility="{Binding Installed, Converter={StaticResource ShowWhenTrue}}" />
                                     </StackPanel>
                                 </Grid>
@@ -125,13 +172,38 @@
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
             <DockPanel Margin="0,0,0,12">
-                <Button DockPanel.Dock="Right" Content="返回仓库" Style="{StaticResource GhostButton}"
+                <Button x:Name="BackToRepository" DockPanel.Dock="Right" Content="返回仓库" Style="{StaticResource GhostButton}"
                         Margin="12,0,0,0" Click="Close_Click" />
                 <TextBlock x:Name="ModuleTitle" VerticalAlignment="Center" FontSize="18" FontWeight="SemiBold"
                            TextTrimming="CharacterEllipsis" />
             </DockPanel>
             <ContentControl x:Name="ModuleContent" Grid.Row="1"
                             HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+            <ScrollViewer x:Name="ModuleDetails" Grid.Row="1" Visibility="Collapsed" Focusable="False"
+                          VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <Border Style="{StaticResource DesktopCard}" Padding="18,14" VerticalAlignment="Top">
+                    <StackPanel>
+                        <TextBlock Text="{Binding Entry.Purpose}" FontSize="15" TextWrapping="Wrap" />
+                        <TextBlock Text="启用后的入口" FontWeight="SemiBold" Margin="0,14,0,4" />
+                        <ItemsControl ItemsSource="{Binding Entry.Locations}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,2" /></DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <TextBlock Text="{Binding Status}" Foreground="{DynamicResource TextSecondary}" Margin="0,8,0,0" />
+                        <Button Content="{Binding DestinationText}" Style="{StaticResource GhostButton}"
+                                Click="OpenDestination_Click" HorizontalAlignment="Left" Margin="0,7,0,0"
+                                Visibility="{Binding Entry.CanNavigate, Converter={StaticResource ShowWhenTrue}}" />
+                        <TextBlock Text="{Binding AuthorLabel}" FontWeight="SemiBold" Margin="0,16,0,3" />
+                        <StackPanel Visibility="{Binding HasFingerprint, Converter={StaticResource ShowWhenTrue}}">
+                            <TextBlock Text="{Binding FingerprintLabel}" Foreground="{DynamicResource TextSecondary}" />
+                            <TextBox Text="{Binding Fingerprint, Mode=OneWay}" IsReadOnly="True" Margin="0,4,0,0"
+                                     HorizontalAlignment="Left" MinWidth="200" MaxWidth="620" TextWrapping="Wrap"
+                                     Style="{StaticResource GlassTextBox}" AutomationProperties.Name="完整公钥指纹，可选择并复制" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </ScrollViewer>
         </Grid>
     </Grid>
 </UserControl>

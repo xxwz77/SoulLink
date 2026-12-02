@@ -346,6 +346,7 @@ namespace SoulLink.Services
             public long LastRawMs;       // 最近一行的“当日时刻”用于跨日判定
             public string VersionSourceFile = "";
             public bool? TeaBagVersion;
+            public TimeSpan? SourceUtcOffset;
         }
         private static Dictionary<string, DayClock> Clocks => CurrentState.Clocks;
 
@@ -365,7 +366,7 @@ namespace SoulLink.Services
             }
         }
 
-        internal static void RestoreIngestState(string user, string path, string json)
+        internal static void RestoreIngestState(string user, string path, string json, TimeSpan? sourceUtcOffset = null)
         {
             if (json.Length == 0) return;
             DurableIngestState? state;
@@ -384,7 +385,8 @@ namespace SoulLink.Services
                 else OpenRuns.Remove(user);
                 var clock = GetClock(user);
                 clock.LastMs = state.LastLogMs;
-                if (TryFileDay(path, out long day)) clock.FileDayMs = day;
+                clock.SourceUtcOffset = sourceUtcOffset;
+                if (TryFileDay(path, out long day, sourceUtcOffset)) clock.FileDayMs = day;
                 CurrentState.RestoredIngestAccounts.Add(user);
             }
         }
@@ -429,19 +431,25 @@ namespace SoulLink.Services
 
         /// <summary>t44：与 ToMs 配套——真 UTC ms → 本地日期（跨天判定用本地日）。</summary>
         private static string DayOf(long ms)
-        {
-            var local = UnixEpoch.AddMilliseconds(ms);
-            var offset = TimeZoneInfo.Local.GetUtcOffset(local);
-            return local.Add(offset).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-        }
+            => DateTimeOffset.FromUnixTimeMilliseconds(ms).LocalDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
         /// <summary>从日志文件名解析日期锚（better-genshin-impactYYYYMMDD.log）。</summary>
-        internal static bool TryFileDay(string srcFile, out long fileDayMs)
+        internal static bool TryFileDay(string srcFile, out long fileDayMs, TimeSpan? sourceUtcOffset = null)
         {
             fileDayMs = 0;
             if (!BgiLogParser.TryFileDate(srcFile, out var day)) return false;
-            fileDayMs = ToMs(day);
+            fileDayMs = FileDayMs(day, sourceUtcOffset);
             return true;
+        }
+
+        private static long FileDayMs(DateTime day, TimeSpan? sourceUtcOffset)
+            => sourceUtcOffset is TimeSpan offset ? new DateTimeOffset(day, offset).ToUnixTimeMilliseconds() : ToMs(day);
+
+        private static bool IsInFileDay(long eventMs, long fileDayMs, TimeSpan? sourceUtcOffset)
+        {
+            if (sourceUtcOffset.HasValue) return eventMs >= fileDayMs && eventMs < fileDayMs + 86_400_000;
+            var localDay = DateTimeOffset.FromUnixTimeMilliseconds(eventMs).LocalDateTime.Date;
+            return ToMs(localDay) == fileDayMs;
         }
 
         /// <summary>
@@ -477,6 +485,15 @@ namespace SoulLink.Services
             clock.LastRawMs = raw;
             clock.LastMs = raw;
             ms = raw;
+            return true;
+        }
+
+        private static bool TryResolveLanTimestamp(BgiLogBatch batch, Match stamp, DayClock clock, out long ms)
+        {
+            ms = 0;
+            if (!batch.TryWallTime(stamp, out var at)) return false;
+            ms = new DateTimeOffset(at).ToUnixTimeMilliseconds();
+            clock.LastMs = ms;
             return true;
         }
 
@@ -642,15 +659,16 @@ namespace SoulLink.Services
         /// 内存有 open 窗口且 gap ≤ 300s → 续跑（不改名不改时刻）；
         /// gap &gt; 300s → close(Interrupted)，窗口移除。
         /// </summary>
-        public static void OnFileChanged(string userName, string srcFile)
+        public static void OnFileChanged(string userName, string srcFile, TimeSpan? sourceUtcOffset = null)
         {
             if (string.IsNullOrWhiteSpace(userName)) return;
 
-            long fileDayMs = TryFileDay(srcFile, out long day) ? day : 0;
+            long fileDayMs = TryFileDay(srcFile, out long day, sourceUtcOffset) ? day : 0;
 
             lock (StateLock)
             {
                 var clock = GetClock(userName);
+                clock.SourceUtcOffset = sourceUtcOffset;
                 if (fileDayMs > 0)
                 {
                     // 天轴跳到新文件日期；LastRawMs 用 -∞ 重置，避免跨日误判
@@ -665,7 +683,8 @@ namespace SoulLink.Services
                 //           才 AddRun（start=首行 ts，确定性可重扫复现）；90s 无事件不建。
                 if (OpenRuns.TryGetValue(userName, out var run) && run != null
                     && fileDayMs > 0 && clock.LastMs > 0
-                    && DayOf(clock.LastMs) != DayOf(fileDayMs))   // 日期确实换了
+                    && (sourceUtcOffset.HasValue ? !IsInFileDay(clock.LastMs, fileDayMs, sourceUtcOffset)
+                        : DayOf(clock.LastMs) != DayOf(fileDayMs)))   // 日期确实换了
                 {
                     // ★★ t71 修复（实测：今天正在跑的「联机锄地-混合精英」被误判为中断）：
                     //
@@ -794,7 +813,8 @@ namespace SoulLink.Services
                     }
                 }
                 // t6 P)：有产出 = running（状态时段观测；不额外记段）
-                if (!BackfillMode.Value) ObserveBgiState(userName, clockLastMs(userName), null, srcFile);
+                if (!BackfillMode.Value && !batch.SourceUtcOffset.HasValue)
+                    ObserveBgiState(userName, clockLastMs(userName), null, srcFile);
 
                 // ★ t6 H/L 守恒自检：sum(route.picked)+run级 picked == run.picks（pick 口径）。
                 //   三类之和守恒在验证工程对 pick_event 表断言（行数=日志行数）。
@@ -850,7 +870,8 @@ namespace SoulLink.Services
             //
             //   修法：**每次 Feed 都按 srcFile 校验**。文件名日期与 clock 不一致就重置天轴
             //   （LastRawMs 也归零，避免时钟倒退误判）。日志文件名自带日期是权威依据。
-            long feedFileDay = batch.FileDay is DateTime fileDay ? ToMs(fileDay) : 0;
+            long feedFileDay = batch.FileDay is DateTime fileDay ? FileDayMs(fileDay, batch.SourceUtcOffset) : 0;
+            clock.SourceUtcOffset = batch.SourceUtcOffset;
             if (feedFileDay > 0)
             {
                 if (clock.FileDayMs != feedFileDay)
@@ -877,7 +898,7 @@ namespace SoulLink.Services
             clock.TeaBagVersion ??= batch.TeaBagVersion;
             var lines = batch.Lines;
             ReadOnlySpan<int> lineEnds = source == null ? default : source.LineEnds.Span;
-            string sourceDay = feedFileDay > 0 ? DayOf(feedFileDay) : "";
+            string sourceDay = batch.FileDay?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? "";
             long? firstLineMs = null;
 
             // Only LF-terminated lines are considered in the collector. Other consumers can use the last partial line.
@@ -893,7 +914,11 @@ namespace SoulLink.Services
                 var stamp = logLine.Timestamp;
                 string level = stamp.Success ? stamp.Groups["level"].Value : "";
 
-                if (stamp.Success && ResolveTs(clock, stamp.Groups["time"].ValueSpan, out long ms))
+                long ms = 0;
+                bool resolved = stamp.Success && (batch.SourceUtcOffset.HasValue
+                    ? TryResolveLanTimestamp(batch, stamp, clock, out ms)
+                    : ResolveTs(clock, stamp.Groups["time"].ValueSpan, out ms));
+                if (resolved)
                 {
                     if (source == null && ms < lastMs - 12 * 3600_000)
                     {
@@ -1562,13 +1587,9 @@ namespace SoulLink.Services
                 //   不同天 = 跨文件串扰，必须忽略。
                 //   （日志文件名自带日期，TryFileDay 解析，这是最权威的依据 ——
                 //     用户原话「每份日志文件名自带日期」。）
-                long eventDayMs = TryFileDay(srcFile, out long fd) ? fd : 0;
-                long runDayMs = prev.StartAtMs > 0
-                    ? new DateTimeOffset(DateTime.SpecifyKind(
-                        DateTimeOffset.FromUnixTimeMilliseconds(prev.StartAtMs).LocalDateTime.Date,
-                        DateTimeKind.Local)).ToUnixTimeMilliseconds()
-                    : 0;
-                if (eventDayMs > 0 && runDayMs > 0 && eventDayMs != runDayMs)
+                var sourceOffset = GetClock(user).SourceUtcOffset;
+                if (TryFileDay(srcFile, out long eventDayMs, sourceOffset) && prev.StartAtMs > 0
+                    && !IsInFileDay(prev.StartAtMs, eventDayMs, sourceOffset))
                 {
                     // 跨文件串扰：历史文件的事件不得操作今天的窗口（反之亦然）
                     return;
@@ -1647,13 +1668,9 @@ namespace SoulLink.Services
                 // ★★ t75：与 StartGroup 同理 —— 跨文件串扰必须拦住。
                 //   回填历史文件（如 11-23）时扫到的结束锚点，绝不能关闭今天的窗口。
                 //   判据：事件所属文件日期 vs open run 的开始日期，不同天就忽略。
-                long evDay = TryFileDay(srcFile, out long efd) ? efd : 0;
-                long rnDay = run.StartAtMs > 0
-                    ? new DateTimeOffset(DateTime.SpecifyKind(
-                        DateTimeOffset.FromUnixTimeMilliseconds(run.StartAtMs).LocalDateTime.Date,
-                        DateTimeKind.Local)).ToUnixTimeMilliseconds()
-                    : 0;
-                if (evDay > 0 && rnDay > 0 && evDay != rnDay) return;
+                var sourceOffset = GetClock(user).SourceUtcOffset;
+                if (TryFileDay(srcFile, out long evDay, sourceOffset) && run.StartAtMs > 0
+                    && !IsInFileDay(run.StartAtMs, evDay, sourceOffset)) return;
                 if (run.StartAtMs > 0 && atMs > 0 && atMs < run.StartAtMs) return;
 
                 RecordRouteActivity(user, srcFile, atMs, BgiRouteEvidenceKind.RouteStop, long.MaxValue);
@@ -1674,7 +1691,7 @@ namespace SoulLink.Services
         {
             if (endMs <= 0) return;
             long from = 0, until = 0;
-            if (TryFileDay(srcFile, out long fileDay))
+            if (TryFileDay(srcFile, out long fileDay, GetClock(user).SourceUtcOffset))
             {
                 from = fileDay;
                 until = fileDay + 24L * 60 * 60 * 1000;
@@ -2088,11 +2105,9 @@ namespace SoulLink.Services
             try
             {
                 if (run == null || run.StartAtMs <= 0) return true;   // 无基线时不拦（保持旧行为）
-                if (!TryFileDay(srcFile, out long fileDay)) return true;  // 解析不出日期时不拦
-                long runDay = new DateTimeOffset(DateTime.SpecifyKind(
-                    DateTimeOffset.FromUnixTimeMilliseconds(run.StartAtMs).LocalDateTime.Date,
-                    DateTimeKind.Local)).ToUnixTimeMilliseconds();
-                return fileDay == runDay;
+                var sourceOffset = GetClock(run.Account).SourceUtcOffset;
+                if (!TryFileDay(srcFile, out long fileDay, sourceOffset)) return true;  // 解析不出日期时不拦
+                return IsInFileDay(run.StartAtMs, fileDay, sourceOffset);
             }
             catch { return true; }
         }
@@ -2376,6 +2391,26 @@ namespace SoulLink.Services
                 RawChunkSequences.Clear();
                 RawByteOffsets.Clear();
                 SpanStates.Clear();
+            }
+        }
+
+        internal static void ResetAccountSource(string account)
+        {
+            if (account.Length == 0) return;
+            lock (StateLock)
+            {
+                foreach (var state in new[] { LiveState, HistoryState })
+                {
+                    state.PendingSplits.Remove(account);
+                    state.OpenRuns.Remove(account);
+                    state.FirstLineTs.Remove(account);
+                    state.OrphanPicks.Remove(account);
+                    state.Clocks.Remove(account);
+                    state.ErrBlocks.Remove(account);
+                    state.RestoredIngestAccounts.Remove(account);
+                    state.RecentCombatStrategyErrors.Remove(account);
+                }
+                if (SpanStates.Remove(account)) CloseSpanOpen(account, NowMs());
             }
         }
 

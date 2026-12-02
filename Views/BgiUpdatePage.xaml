@@ -32,6 +32,7 @@
                     <TextBlock Text="更新 BGI" Style="{StaticResource Title}" />
                     <TextBlock x:Name="SubText" Text="把本地更新包解压覆盖到各账号的 BGI 目录"
                                Style="{StaticResource Caption}" Margin="0,3,0,0" />
+                    <WrapPanel x:Name="ModuleActionPanel" Margin="0,6,0,0" Visibility="Collapsed" />
                     <Expander x:Name="TrustPanel" Header="授信更新" Visibility="Collapsed" Margin="0,8,0,0"
                               Expanded="TrustPanel_Expanded">
                         <StackPanel Margin="8,4">
@@ -44,6 +45,7 @@
                             <WrapPanel Margin="0,5,0,0">
                                 <ComboBox x:Name="TrustEntries" MinWidth="150" DisplayMemberPath="Label" AutomationProperties.Name="已授权的好友" />
                                 <Button Content="撤销授权" Margin="6,0" Click="TrustRevoke_Click" />
+                                <Button x:Name="TrustLogPermission" Margin="6,0" Content="允许下载日志" IsEnabled="False" Click="TrustLogPermission_Click" />
                                 <Button Content="刷新" Click="TrustRefresh_Click" />
                             </WrapPanel>
                             <WrapPanel Margin="0,8,0,0">
@@ -55,6 +57,10 @@
                                 <Button DockPanel.Dock="Right" Content="请求更新" Margin="6,0,0,0" Click="TrustUpdate_Click" />
                                 <TextBox x:Name="TrustUrl" AutomationProperties.Name="HTTPS 安装包下载地址" ToolTip="可填写镜像链接；安装包须与所选 BGI 发布版本一致。" />
                             </DockPanel>
+                            <WrapPanel Margin="0,5,0,0">
+                                <DatePicker x:Name="TrustLogDate" AutomationProperties.Name="BGI 日志日期" Width="135" />
+                                <Button x:Name="TrustDownload" Content="下载 BGI 日志" Margin="6,0" IsEnabled="False" Click="TrustDownload_Click" />
+                            </WrapPanel>
                             <TextBlock x:Name="TrustStatus" Style="{StaticResource Caption}" TextWrapping="Wrap" />
                         </StackPanel>
                     </Expander>
@@ -70,6 +76,7 @@
                         <ComboBoxItem Tag="GitHubReleases" Content="GitHub Releases" />
                         <ComboBoxItem Tag="GitHubActions" Content="GitHub Actions 构建" />
                         <ComboBoxItem Tag="CnbMirror" Content="CNB 茶包镜像（H工源）" />
+                        <ComboBoxItem Tag="Manual" Content="手动更新源" />
                     </ComboBox>
                     <Grid Margin="0,7,0,0">
                         <Grid.ColumnDefinitions>
@@ -105,6 +112,18 @@
                             <TextBox x:Name="CoordinatorAddressBox" Height="35" Margin="0,4,0,0"
                                      Style="{StaticResource GlassTextBox}" Padding="9,7"
                                      AutomationProperties.Name="BGI 协调服务器地址" />
+                        </StackPanel>
+                        <StackPanel x:Name="ManualSourcePanel" Visibility="Collapsed" Margin="0,0,0,6">
+                            <TextBlock Text="手动更新源地址" Style="{StaticResource Caption}" />
+                            <DockPanel Margin="0,4,0,0">
+                                <Button DockPanel.Dock="Right" Style="{StaticResource GhostButton}"
+                                        Padding="12,7" Margin="8,0,0,0" Click="SaveManualSource_Click" Content="保存" />
+                                <TextBox x:Name="ManualSourceAddressBox" Height="35" MaxLength="2048"
+                                         Style="{StaticResource GlassTextBox}" Padding="9,7"
+                                         AutomationProperties.Name="手动更新源地址"
+                                         ToolTip="支持 BetterGI 7z 直链、JSON 清单或协调服务器地址"
+                                         KeyDown="ManualSourceAddress_KeyDown" />
+                            </DockPanel>
                         </StackPanel>
                         <Grid>
                             <Grid.ColumnDefinitions>

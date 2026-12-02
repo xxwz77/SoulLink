@@ -140,7 +140,7 @@ namespace SoulLink.Views
             if (!tool) { Toast("需要管理员权限才能投送进程。"); return; }
 
             LogBus.Write(LogLevel.Run, "在 " + s.UserName + " 的会话中打开 " + System.IO.Path.GetFileName(exe));
-            var r = await Task.Run(() => ActionService.LaunchAsync(target, exe, args));
+            var r = await Task.Run(() => ActionService.LaunchFromDesktopAsync(target, exe, args));
             LogBus.Write(r.Ok ? LogLevel.Ok : LogLevel.Error, r.Message);
             Toast(r.Message);
         }

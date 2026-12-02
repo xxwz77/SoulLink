@@ -28,7 +28,8 @@ public static partial class WebServer
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     private sealed record ActionStepDefinition(string AccountId, string Name, string ExePath, string Arguments,
         ActionKind Kind, int DelaySeconds, bool StopBgiFirst, bool CloseGenshin, int StopWaitSeconds,
-        BgiQueueMode BgiQueueMode, bool ResumeAfterPreempt);
+        BgiQueueMode BgiQueueMode, bool ResumeAfterPreempt,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Id = null);
     private sealed record WorkbenchActionTarget(string Id, string Name, string User, bool CanControl, bool PrimarySession);
     private sealed record FlowDefinition(string Name, bool Enabled, bool Paused, List<FlowNode> Nodes, List<FlowEdge> Edges);
     private sealed record WorkbenchResult(bool Ok, string Message, string[] Steps);
@@ -179,16 +180,19 @@ public static partial class WebServer
             actionTargets.Add(new(primary.Id, primary.Caption, primary.UserName, true, true));
         var ids = accounts.Select(account => account.Id).ToHashSet();
         var now = DateTime.Now;
+        var channelOptions = FlowNotificationDispatcher.Channels().Select(channel =>
+            channel.Name.Replace('|', '｜') + (channel.SupportsScreenshot ? "" : "（仅支持日志）") + "|" + channel.Id).ToArray();
         var nodeTypes = Enum.GetValues<FlowNodeType>().Select(FlowNodeCatalog.Get).OfType<FlowNodeDef>()
             .DistinctBy(definition => definition.Type).Select(definition => new
             {
                 id = (int)definition.Type,
                 name = definition.Title,
                 kind = (int)definition.Kind,
-                @params = definition.Params.Select(param => new
+                @params = definition.Params.Where(param => param.Key != FlowNodeCatalog.LaunchModeKey).Select(param => new
                 {
                     key = param.Key, label = param.Label, @default = param.Default, kind = (int)param.Kind,
-                    hint = param.Hint, required = param.Required, options = param.Options
+                    hint = param.Hint, required = param.Required,
+                    options = param.Kind == FlowParamKind.NotificationChannels ? channelOptions : param.Options.ToArray()
                 }).ToArray()
             }).ToArray();
         return new
@@ -225,10 +229,12 @@ public static partial class WebServer
         action.StopWaitSeconds, action.BgiQueueMode == BgiQueueMode.Off ? BgiQueueMode.Off : BgiQueueMode.Preempt, false,
         QuickActionPlan.IsBatch(action) ? action.Steps.Select(step => new ActionStepDefinition(step.AccountId, step.Name,
             step.ExePath, step.Arguments, step.Kind, step.DelaySeconds, step.StopBgiFirst, step.CloseGenshin,
-            step.StopWaitSeconds, step.BgiQueueMode, step.ResumeAfterPreempt)).ToArray() : null);
+            step.StopWaitSeconds, step.BgiQueueMode, step.ResumeAfterPreempt, step.Id)).ToArray() : null);
 
     private static string WorkbenchActionRevision(ActionItem action, ActionDefinition definition)
-        => QuickActionPlan.IsBatch(action) ? WorkbenchRevision(new { action.AccountId, definition }) : WorkbenchRevision(definition);
+        => QuickActionPlan.IsBatch(action)
+            ? WorkbenchRevision(new { action.AccountId, definition, launchModes = action.Steps.Select(step => step.LaunchMode).ToArray() })
+            : WorkbenchRevision(new { definition, action.LaunchMode });
 
     private static FlowDefinition EditableFlow(AutomationFlow flow)
     {
@@ -294,11 +300,15 @@ public static partial class WebServer
             Id = old?.Id ?? Guid.NewGuid().ToString("N"), AccountId = request.AccountId!, Name = name,
             ExePath = input.ExePath?.Trim() ?? "", Arguments = input.Arguments ?? "", Kind = input.Kind,
             DelaySeconds = input.DelaySeconds, StopBgiFirst = input.StopBgiFirst, CloseGenshin = input.CloseGenshin,
-            StopWaitSeconds = input.StopWaitSeconds, BgiQueueMode = input.BgiQueueMode, LegacySchedule = old?.LegacySchedule
+            StopWaitSeconds = input.StopWaitSeconds, BgiQueueMode = input.BgiQueueMode, LegacySchedule = old?.LegacySchedule,
+            LaunchMode = old?.LaunchMode ?? ProgramLaunchMode.Explorer
         };
         if (input.Steps is { } steps)
         {
             if (steps.Length == 0) return WorkbenchError("请至少添加一项任务");
+            List<ActionItem> remaining = old == null ? [] : QuickActionPlan.IsBatch(old) ? [.. old.Steps] : [old];
+            var suppliedIds = steps.Where(step => !string.IsNullOrWhiteSpace(step?.Id)).Select(step => step.Id!)
+                .ToHashSet(StringComparer.Ordinal);
             for (int i = 0; i < steps.Length; i++)
             {
                 var step = steps[i];
@@ -311,6 +321,16 @@ public static partial class WebServer
                     StopBgiFirst = step.StopBgiFirst, CloseGenshin = step.CloseGenshin, StopWaitSeconds = step.StopWaitSeconds,
                     BgiQueueMode = step.BgiQueueMode, ResumeAfterPreempt = step.ResumeAfterPreempt
                 };
+                if (!MatchPreviousWorkbenchStep(task, step.Id, remaining, suppliedIds, out var previous))
+                    return WorkbenchError($"第 {i + 1} 项任务无法对应原有启动方式，请在电脑端编辑此任务。");
+                if (!CanKeepWorkbenchScript(task, previous))
+                    return WorkbenchError($"第 {i + 1} 项任务：请在电脑端配置本机批处理。");
+                if (previous != null)
+                {
+                    task.Id = previous.Id;
+                    task.LaunchMode = previous.LaunchMode;
+                    remaining.Remove(previous);
+                }
                 if (task.Name.Length == 0) task.Name = task.Kind switch { ActionKind.Close => "关闭", ActionKind.Restart => "重启", _ => "启动" };
                 if (task.Name.Length > 128) return WorkbenchError($"第 {i + 1} 项任务的名称超过 128 个字符");
                 if (ValidateWorkbenchActionTask(task, requirePath: true) is { } error)
@@ -320,6 +340,7 @@ public static partial class WebServer
         }
         else
         {
+            if (!CanKeepWorkbenchScript(action, old)) return WorkbenchError("请在电脑端配置本机批处理。");
             if (ValidateWorkbenchActionTask(action, requirePath: action.AccountId == QuickActionPlan.PrimaryId) is { } error)
                 return WorkbenchError(error);
             if (action.BgiQueueMode != BgiQueueMode.Off) action.BgiQueueMode = BgiQueueMode.Preempt;
@@ -328,6 +349,40 @@ public static partial class WebServer
         ConfigStore.Save(config);
         RefreshWorkbenchActions();
         return new { ok = true, id = action.Id, message = "快捷动作已保存" };
+    }
+
+    private static bool SameWorkbenchProgram(ActionItem first, ActionItem second)
+        => first.AccountId == second.AccountId && first.Kind == second.Kind && string.Equals(
+            first.ExePath?.Trim().Trim('"'), second.ExePath?.Trim().Trim('"'), StringComparison.OrdinalIgnoreCase);
+
+    private static bool CanKeepWorkbenchScript(ActionItem task, ActionItem? previous)
+        => !SystemLauncher.IsBatchFile(task.ExePath) || previous != null && SameWorkbenchProgram(task, previous) &&
+            string.Equals(task.Arguments ?? "", previous.Arguments ?? "", StringComparison.Ordinal);
+
+    private static bool MatchPreviousWorkbenchStep(ActionItem task, string? id, List<ActionItem> remaining,
+        HashSet<string> suppliedIds, out ActionItem? previous)
+    {
+        previous = null;
+        if (!string.IsNullOrWhiteSpace(id))
+        {
+            var matchingIds = remaining.Where(step => step.Id == id).Take(2).ToArray();
+            if (matchingIds.Length != 1) return false;
+            previous = matchingIds[0];
+            return true;
+        }
+
+        // Older clients omit step IDs. Match only within the same target and program.
+        var candidates = remaining.Where(step => !suppliedIds.Contains(step.Id) && SameWorkbenchProgram(step, task)).ToArray();
+        var named = candidates.Where(step => step.Name == task.Name && step.Arguments == task.Arguments).ToArray();
+        if (named.Length != 0) candidates = named;
+        else
+        {
+            var withArguments = candidates.Where(step => step.Arguments == task.Arguments).ToArray();
+            if (withArguments.Length != 0) candidates = withArguments;
+        }
+        if (candidates.Select(step => step.LaunchMode).Distinct().Skip(1).Any()) return false;
+        previous = candidates.FirstOrDefault();
+        return true;
     }
 
     private static string? ValidateWorkbenchActionTask(ActionItem task, bool requirePath)
@@ -375,6 +430,8 @@ public static partial class WebServer
                 FlowNodeCatalog.Get(node.Type) == null) ||
             input.Edges.Any(edge => edge == null || edge.From == null || edge.To == null || edge.Branch == null))
             return WorkbenchError("节点或连线格式无效");
+        if (!PreserveWorkbenchLaunchModes(input.Nodes, old, request.AccountId!))
+            return WorkbenchError("请在电脑端配置流程中的本机批处理。");
         var draft = old == null ? new AutomationFlow { CreatedAt = DateTime.Now } : FlowEdits.DraftOf(old);
         if (name != draft.DisplayName) draft.AutoName = false;
         draft.Name = name;
@@ -395,6 +452,23 @@ public static partial class WebServer
         })) return WorkbenchError("流程正在扫描，请稍后保存");
         ConfigStore.Save(config);
         return new { ok = true, id = draft.Id, message = "自动化已保存" };
+    }
+
+    private static bool PreserveWorkbenchLaunchModes(List<FlowNode> nodes, AutomationFlow? old, string accountId)
+    {
+        foreach (var node in nodes)
+        {
+            var previous = old?.Nodes.FirstOrDefault(item => item.Id == node.Id && item.Type == node.Type);
+            if (node.Type == FlowNodeType.ActLaunchProcess && SystemLauncher.IsBatchFile(node.Get("path")) &&
+                (previous == null || old!.AccountId != accountId || previous.Get("user") != node.Get("user") ||
+                    !string.Equals(previous.Get("path").Trim().Trim('"'), node.Get("path").Trim().Trim('"'), StringComparison.OrdinalIgnoreCase) ||
+                    previous.Get("args") != node.Get("args"))) return false;
+
+            string mode = previous?.Get(FlowNodeCatalog.LaunchModeKey) ?? "";
+            if (mode.Length == 0) node.Params?.Remove(FlowNodeCatalog.LaunchModeKey);
+            else node.Set(FlowNodeCatalog.LaunchModeKey, mode);
+        }
+        return true;
     }
 
     private static bool WorkbenchCanControlFlow(AppConfig config, AutomationFlow flow)

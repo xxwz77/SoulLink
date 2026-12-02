@@ -1,0 +1,315 @@
+#nullable enable
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+using SoulLink.Services;
+
+namespace SoulLink.Relay;
+
+internal static partial class SessionProgramLaunch
+{
+    internal const string HelperArgument = "--session-desktop-program-v1";
+    internal const string BatChildArgument = "--desktop-bat-child-v1";
+    private const string EnvironmentPrefix = "SOULLINK_DESKTOP_BAT_";
+    private const string NoDesktop = "无法确认目标 Windows 会话及其桌面权限。";
+    private const string UnknownLaunch = "未确认程序是否已启动。请先查看目标会话中的程序和 Windows 授权提示。";
+
+    internal sealed record Request(SessionExplorer.Binding Session, string Exe, string Arguments, string WorkingDirectory, bool HiddenBat);
+    internal sealed record Reply(bool Ok, string Message);
+
+    internal static string PipeName(string key) => "SoulLink_DesktopProgram_" + key;
+
+    internal static int RunHelper(string[] args)
+    {
+        if (args.Length != 3 || args[0] != HelperArgument || !Guid.TryParseExact(args[1], "N", out var key) ||
+            !uint.TryParse(args[2], NumberStyles.None, CultureInfo.InvariantCulture, out uint host) || host == 0)
+            return 2;
+
+        using var current = Process.GetCurrentProcess();
+        if (SessionExplorer.InspectLoggedOn(current.SessionId) is not { } binding || !MatchesCurrentUser(binding))
+            return 5;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        try
+        {
+            using var pipe = SessionExplorer.OpenPipe(PipeName(key.ToString("N")));
+            pipe.Connect(4000);
+            if (!BgiQueuePipe.GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint peer) || peer != host) return 5;
+            var request = BgiQueuePipe.ReadAsync<Request>(pipe, deadline.Token).GetAwaiter().GetResult();
+            bool Authorized() => !deadline.IsCancellationRequested && request.Session == binding && MatchesCurrentUser(binding);
+            var result = Execute(request, Authorized);
+            BgiQueuePipe.WriteAsync(pipe, result, deadline.Token).GetAwaiter().GetResult();
+            return result.Ok ? 0 : 5;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TimeoutException or
+            OperationCanceledException or JsonException or Win32Exception)
+        {
+            return 5;
+        }
+    }
+
+    internal static Reply Execute(Request request, Func<bool> authorize)
+    {
+        if (request.Session == null || !authorize()) return new(false, NoDesktop);
+        if (!TryPrepare(request, out string exe, out string directory))
+            return new(false, "请选择本机磁盘上的 EXE 文件及有效的工作目录。");
+        try
+        {
+            using var image = File.Open(exe, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (!authorize()) return new(false, NoDesktop);
+            string manifest = BgiSessionLaunch.ReadManifestLevel(exe);
+            using var identity = WindowsIdentity.GetCurrent();
+            bool desktopAdmin = HasExistingAdministratorAuthority(identity);
+            if (request.HiddenBat)
+            {
+                bool direct = string.IsNullOrWhiteSpace(request.Arguments) && (desktopAdmin || manifest == "asInvoker");
+                return StartThroughBat(request, exe, directory, direct, authorize);
+            }
+
+            bool useConsent = manifest == "requireAdministrator" && !desktopAdmin;
+            if (useConsent && !CanRequestSameUserConsent()) return new(false, "目标会话无法为本账号确认 Windows 管理员授权。");
+            var submitted = RdpDropDestination.SubmitDesktopProgramLaunch(exe, request.Arguments, directory, useConsent,
+                pid => authorize() && MatchesExplorer(pid, request.Session, desktopAdmin) && (!useConsent || CanRequestSameUserConsent()));
+            return submitted switch
+            {
+                RdpDropDestination.ExplorerLaunch.Submitted => new(true, "资源管理器已接受启动请求。"),
+                RdpDropDestination.ExplorerLaunch.Cancelled => new(false, "目标会话取消了 Windows 管理员授权。"),
+                RdpDropDestination.ExplorerLaunch.Unknown => new(false, UnknownLaunch),
+                _ => new(false, NoDesktop)
+            };
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            return new(false, "目标会话取消了 Windows 管理员授权。");
+        }
+        catch (Win32Exception ex)
+        {
+            return new(false, $"Windows 拒绝启动程序（错误 {ex.NativeErrorCode}）。");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
+        {
+            return new(false, "目标 Windows 用户无法读取程序、工作目录或启动脚本。");
+        }
+    }
+
+    private static bool TryPrepare(Request request, out string exe, out string directory)
+    {
+        exe = directory = "";
+        if (!SessionExplorer.TryNormalizePath(request.Exe, out exe) || !RdpFileDropProtocol.IsLocalDrive(exe[..3]) ||
+            !Path.GetExtension(exe).Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
+            request.Arguments is not { Length: <= 24000 } || request.Arguments.Contains('\0')) return false;
+        string? working = string.IsNullOrEmpty(request.WorkingDirectory) ? Path.GetDirectoryName(exe) : request.WorkingDirectory;
+        return SessionExplorer.TryNormalizePath(working, out directory) && RdpFileDropProtocol.IsLocalDrive(directory[..3]) &&
+            HasLocalAttributes(exe, directory: false) && HasLocalAttributes(directory, directory: true);
+    }
+
+    private static bool HasLocalAttributes(string path, bool directory)
+    {
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            if (((attributes & FileAttributes.Directory) != 0) != directory) return false;
+            for (string? part = path; part != null; part = Path.GetDirectoryName(part))
+                if ((File.GetAttributes(part) & FileAttributes.ReparsePoint) != 0) return false;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static Reply StartThroughBat(Request request, string exe, string directory, bool direct, Func<bool> authorize)
+    {
+        string? self = Environment.ProcessPath;
+        if (!BgiSessionLaunch.IsHelperImage(self) || !SessionExplorer.TryNormalizePath(self, out string helper))
+            return new(false, "找不到目标会话的受保护启动助手。");
+        var temp = Directory.CreateTempSubdirectory("sl-program-");
+        string script = Path.Combine(temp.FullName, "launch.bat");
+        try
+        {
+            string dispatch = direct
+                ? "start \"\" /b \"%" + EnvironmentPrefix + "EXE%\""
+                : "\"%" + EnvironmentPrefix + "HELPER%\" " + BatChildArgument;
+            File.WriteAllText(script, "@echo off\r\n" + dispatch + "\r\nexit /b %errorlevel%\r\n", Encoding.ASCII);
+            if (!HasLocalAttributes(script, directory: false)) return new(false, "无法验证隐藏 BAT 的临时路径。");
+            using var stableScript = File.Open(script, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var start = BuildHiddenCommand(directory, script);
+            start.Environment[EnvironmentPrefix + "EXE"] = exe;
+            if (!direct)
+            {
+                start.Environment[EnvironmentPrefix + "HELPER"] = helper;
+                start.Environment[EnvironmentPrefix + "ARGS"] = request.Arguments;
+                start.Environment[EnvironmentPrefix + "DIRECTORY"] = directory;
+                start.Environment[EnvironmentPrefix + "OWNER"] = request.Session.OwnerSid;
+                start.Environment[EnvironmentPrefix + "SESSION"] = request.Session.SessionId.ToString(CultureInfo.InvariantCulture);
+                start.Environment[EnvironmentPrefix + "LOGON"] = request.Session.LogonTime.ToString(CultureInfo.InvariantCulture);
+            }
+            if (!authorize()) return new(false, NoDesktop);
+            using var command = Process.Start(start);
+            if (command == null || !command.WaitForExit(52_000)) return new(false, UnknownLaunch);
+            return command.ExitCode switch
+            {
+                0 when direct => new(true, "已通过隐藏 BAT 提交程序启动请求。"),
+                0 => new(true, "已通过隐藏 BAT 启动程序。"),
+                12 => new(false, "目标会话取消了 Windows 管理员授权。"),
+                13 => new(false, "目标会话无法为本账号确认 Windows 管理员授权。"),
+                _ => new(false, UnknownLaunch)
+            };
+        }
+        finally
+        {
+            try { File.Delete(script); temp.Delete(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    private static ProcessStartInfo BuildHiddenCommand(string directory, string script)
+    {
+        var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"))
+        {
+            WorkingDirectory = directory, UseShellExecute = false, CreateNoWindow = true,
+            Arguments = "/d /v:off /s /c \"\"%" + EnvironmentPrefix + "TARGET%\"\""
+        };
+        start.Environment[EnvironmentPrefix + "TARGET"] = script;
+        return start;
+    }
+
+    internal static int RunBatChild(string[] args)
+    {
+        if (args is not [BatChildArgument]) return 2;
+        string Read(string key) => Environment.GetEnvironmentVariable(EnvironmentPrefix + key) ?? "";
+        if (!int.TryParse(Read("SESSION"), NumberStyles.None, CultureInfo.InvariantCulture, out int session) ||
+            !long.TryParse(Read("LOGON"), NumberStyles.None, CultureInfo.InvariantCulture, out long logon)) return 5;
+        var binding = new SessionExplorer.Binding(session, Read("OWNER"), logon);
+        var request = new Request(binding, Read("EXE"), Read("ARGS"), Read("DIRECTORY"), HiddenBat: true);
+        if (!MatchesCurrentUser(binding) || !TryPrepare(request, out string exe, out string directory))
+            return 5;
+        try
+        {
+            foreach (string key in new[] { "TARGET", "HELPER", "EXE", "ARGS", "DIRECTORY", "OWNER", "SESSION", "LOGON" })
+                Environment.SetEnvironmentVariable(EnvironmentPrefix + key, null);
+            var start = new ProcessStartInfo(exe) { WorkingDirectory = directory, Arguments = request.Arguments,
+                UseShellExecute = false, CreateNoWindow = true };
+            using var image = File.Open(exe, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (!MatchesCurrentUser(binding)) return 5;
+            try
+            {
+                using var process = Process.Start(start);
+                return process == null ? 5 : 0;
+            }
+            catch (Win32Exception ex) when (ex.NativeErrorCode == 740)
+            {
+                // No process was created. Windows, acting for the same logged-on account, may request consent.
+                if (!MatchesCurrentUser(binding) || !CanRequestSameUserConsent()) return 13;
+                start.UseShellExecute = true;
+                start.Verb = "runas";
+                using var process = Process.Start(start);
+                return process == null ? 5 : 0;
+            }
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) { return 12; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or Win32Exception)
+        { return 5; }
+    }
+
+    private static bool MatchesCurrentUser(SessionExplorer.Binding binding)
+    {
+        if (SessionExplorer.InspectLoggedOn(binding.SessionId) != binding) return false;
+        using var process = Process.GetCurrentProcess();
+        using var identity = WindowsIdentity.GetCurrent();
+        if (identity.IsSystem || identity.User?.Value != binding.OwnerSid || process.SessionId != binding.SessionId) return false;
+        if (SessionExplorer.IsOrdinary(identity)) return true;
+        IntPtr desktop = GetShellWindow();
+        return HasExistingAdministratorAuthority(identity) && desktop != IntPtr.Zero &&
+            GetWindowThreadProcessId(desktop, out uint pid) != 0 && MatchesExplorer(pid, binding, desktopAdmin: true);
+    }
+
+    private static bool MatchesExplorer(uint pid, SessionExplorer.Binding binding, bool desktopAdmin)
+    {
+        try
+        {
+            using var process = OpenProcess(0x1000, false, pid);
+            using var current = WindowsIdentity.GetCurrent();
+            string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            var image = new StringBuilder(1024);
+            int length = image.Capacity;
+            if (process.IsInvalid || windows.Length == 0 || !QueryFullProcessImageNameW(process, 0, image, ref length) ||
+                !string.Equals(image.ToString(), Path.Combine(windows, "explorer.exe"), StringComparison.OrdinalIgnoreCase) ||
+                !OpenProcessToken(process, 8, out var token)) return false;
+            using (token)
+            using (var shell = new WindowsIdentity(token.DangerousGetHandle()))
+                return !shell.IsSystem && shell.User?.Value == binding.OwnerSid &&
+                    GetTokenInformation(token, 12, out int sessionId, sizeof(int), out _) && sessionId == binding.SessionId &&
+                    ReadAuthenticationId(token) is { } logon && logon == ReadAuthenticationId(current.AccessToken) &&
+                    (desktopAdmin ? HasExistingAdministratorAuthority(shell) : SessionExplorer.IsOrdinary(shell));
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException or System.Security.SecurityException or Win32Exception)
+        {
+            return false;
+        }
+    }
+
+    private static bool HasExistingAdministratorAuthority(WindowsIdentity identity)
+    {
+        if (!GetTokenInformation(identity.AccessToken, 18, out int type, sizeof(int), out _) || type != 1 ||
+            !GetTokenInformation(identity.AccessToken, 20, out int elevated, sizeof(int), out _) || elevated != 1 ||
+            IsTokenRestricted(identity.AccessToken) || SessionExplorer.HasEnabledAdministratorGroup(identity) != true)
+            return false;
+        using var policy = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System");
+        return policy?.GetValue("EnableLUA") is 0;
+    }
+
+    private static bool CanRequestSameUserConsent()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        if (!GetTokenInformation(identity.AccessToken, 18, out int type, sizeof(int), out _) || type != 3) return false;
+        using var policy = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System");
+        return policy?.GetValue("EnableLUA") is 1 && policy.GetValue("ConsentPromptBehaviorAdmin") is 2 or 4 or 5;
+    }
+
+    private static long? ReadAuthenticationId(SafeAccessTokenHandle token) =>
+        GetTokenStatistics(token, 10, out var stats, Marshal.SizeOf<TokenStatistics>(), out _) && stats.AuthenticationId != 0
+            ? stats.AuthenticationId : null;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TokenStatistics
+    {
+        public long TokenId, AuthenticationId, ExpirationTime;
+        public int TokenType, ImpersonationLevel;
+        public uint DynamicCharged, DynamicAvailable, GroupCount, PrivilegeCount;
+        public long ModifiedId;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int kind, out int value, int length, out int required);
+
+    [DllImport("advapi32.dll", EntryPoint = "GetTokenInformation", SetLastError = true)]
+    private static extern bool GetTokenStatistics(SafeAccessTokenHandle token, int kind, out TokenStatistics value, int length, out int required);
+
+    [DllImport("advapi32.dll")]
+    private static extern bool IsTokenRestricted(SafeAccessTokenHandle token);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool QueryFullProcessImageNameW(SafeProcessHandle process, int flags, StringBuilder image, ref int length);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+}

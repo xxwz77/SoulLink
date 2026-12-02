@@ -21,6 +21,16 @@ namespace SoulLink.Relay
 
         internal BitBltCapture(bool reuseBgraBuffer = false) => _reuseBgraBuffer = reuseBgraBuffer;
 
+        // The encoder retains the latest pixels; the next capture may overwrite the older buffer.
+        internal void ReturnPreviousBuffer(byte[]? previous) => _bgraBuffer = previous;
+
+        internal byte[] GetWriteBuffer(int size)
+        {
+            if (!_reuseBgraBuffer) return new byte[size];
+            if (_bgraBuffer?.Length != size) _bgraBuffer = new byte[size];
+            return _bgraBuffer;
+        }
+
         public string Name => "BitBlt";
         public long FrameSequence => 0;
 
@@ -39,7 +49,7 @@ namespace SoulLink.Relay
             return true;
         }
 
-        public void Dispose() { }
+        public void Dispose() => _bgraBuffer = null;
 
         // ── Win32 ────────────────────────────────────────────────────────────
         [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hWnd);
@@ -168,8 +178,7 @@ namespace SoulLink.Relay
                 try
                 {
                     int size = w * h * 4;
-                    var pixels = _reuseBgraBuffer && _bgraBuffer?.Length == size ? _bgraBuffer : new byte[size];
-                    if (_reuseBgraBuffer) _bgraBuffer = pixels;
+                    var pixels = GetWriteBuffer(size);
                     for (int y = 0; y < h; y++)
                         Marshal.Copy(IntPtr.Add(bd.Scan0, y * bd.Stride), pixels, y * w * 4, w * 4);
                     width = w; height = h;

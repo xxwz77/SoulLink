@@ -452,6 +452,17 @@ namespace SoulLink.Services
         internal static readonly Regex LineTimestamp = new(
             "^" + Timestamp + @"\s*(?:\[(?<level>[A-Za-z]{3,5})\])?", RegexOptions.Compiled);
 
+        private static readonly string[] TaskDetailAnchors =
+        ["开始执行地图追踪任务", "选用配队", "开始执行JS脚本", "锄地一条龙任务启动", "配对界面切换角色任务启动",
+            "开始执行独立任务", "配置组 \"", "开始执行路线", "开始第"];
+
+        internal static bool IsTaskDetail(string line)
+        {
+            foreach (var anchor in TaskDetailAnchors)
+                if (line.Contains(anchor, StringComparison.Ordinal)) return true;
+            return false;
+        }
+
         internal static bool TryFileDate(string sourceFile, out DateTime day)
         {
             day = default;
@@ -519,13 +530,14 @@ namespace SoulLink.Services
         private readonly BgiLogParser.Stream _stream;
 
         internal BgiLogBatch(string text, string sourceFile = "", DateTime previousTimestamp = default,
-            bool? teaBagVersion = null, BgiLogParser.Stream? stream = null)
+            bool? teaBagVersion = null, BgiLogParser.Stream? stream = null, TimeSpan? sourceUtcOffset = null)
         {
             Text = text;
             Now = DateTime.Now;
             FileDay = BgiLogParser.TryFileDate(sourceFile, out var fileDay) ? fileDay : null;
             _previousTimestamp = previousTimestamp;
             TeaBagVersion = teaBagVersion;
+            SourceUtcOffset = sourceUtcOffset;
             _stream = stream ?? new BgiLogParser.Stream();
         }
 
@@ -533,6 +545,7 @@ namespace SoulLink.Services
         internal DateTime Now { get; }
         internal DateTime? FileDay { get; }
         internal bool? TeaBagVersion { get; }
+        internal TimeSpan? SourceUtcOffset { get; }
         internal BgiLogBatchLine[] Lines => _lines ??= SplitLines();
         internal MatchCollection PickMatches => _pickMatches ??= BgiLogParser.Pick.Matches(Text);
         internal MatchCollection ExpMatches => _expMatches ??= BgiLogParser.Exp.Matches(Text);
@@ -540,7 +553,15 @@ namespace SoulLink.Services
         internal IReadOnlyList<BgiGroupEvent> GroupEvents => _groupEvents ??= ReadGroupEvents();
 
         internal bool TryWallTime(Match timestamp, out DateTime at)
-            => BgiLogParser.TryWallTime(timestamp, Now, FileDay, out at);
+        {
+            if (!BgiLogParser.TryWallTime(timestamp, Now, FileDay, out at)) return false;
+            if (SourceUtcOffset is TimeSpan offset)
+            {
+                if (at.Year is < 2000 or > 2999) return false;
+                at = new DateTimeOffset(at, offset).LocalDateTime;
+            }
+            return true;
+        }
 
         internal DateTime TimestampAt(int position)
         {
@@ -589,6 +610,7 @@ namespace SoulLink.Services
         internal int Start { get; } = start;
         internal string Raw { get; } = raw;
         internal string Text => _text ??= Raw.TrimEnd('\r');
+        internal string OriginalText => Raw.Length - Text.Length <= 1 ? Text : Raw[..^1];
         internal Match Timestamp => _timestamp ??= Raw.StartsWith('[') ? BgiLogParser.LineTimestamp.Match(Text) : Match.Empty;
         internal Match Pick => _pick ??= BgiLogParser.Pick.Match(Text);
         internal BgiLogIssues Issues { get; set; }

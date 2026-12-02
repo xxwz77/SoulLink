@@ -14,29 +14,41 @@ public static partial class WebServer
         var q = ctx.Request.QueryString;
         string? runId = q["runId"], routeId = q["routeId"], day = q["day"];
         if (ctx.Request.HttpMethod != "GET" || q.GetValues("user") is not [var requestedUser] ||
-            FindWebDataAccount(requestedUser) is not { UserName: var user, Id: var accountId } ||
+            FindBgiDataAccount(requestedUser, q["profile"]) is not { UserName: var user, Id: var accountId } ||
             string.IsNullOrWhiteSpace(runId) || runId.Length > 4096 || routeId is { Length: 0 or > 8192 } ||
             !DateTime.TryParseExact(day, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date) ||
             date.Year is < 2000 or > 2999)
             return new { ok = false, error = "请指定账号、运行 ID 和有效日志日期" };
 
+        bool lan = LanAgentHost.IsPaired(accountId);
+        string recordAccount = BgiRecordAccount(user, accountId);
         string file = "better-genshin-impact" + date.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".log";
-        if (q["srcFile"] is string requested && !string.Equals(file, requested, StringComparison.Ordinal))
-            return new { ok = false, error = "文件来源与日期不符" };
+        var sourceDay = date;
+        if (q["srcFile"] is string requested)
+        {
+            if (lan && LanBgiLogName.TryParse(requested, out sourceDay, out _) && sourceDay.Year is >= 2000 and <= 2999)
+                file = requested.ToLowerInvariant();
+            else if (!string.Equals(file, requested, StringComparison.Ordinal))
+                return new { ok = false, error = "文件来源与日期不符" };
+        }
         if (!int.TryParse(q["offset"] ?? "0", NumberStyles.None, CultureInfo.InvariantCulture, out int offset) || offset > 1000000 ||
             !int.TryParse(q["limit"] ?? "100", NumberStyles.None, CultureInfo.InvariantCulture, out int limit) || limit is < 1 or > 200)
             return new { ok = false, error = "分页参数超出范围" };
 
         string scope = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-            new[] { accountId, user, runId, routeId, day })));
+            new[] { accountId, recordAccount, runId, routeId, file, day })));
         RunRecordStore.RunLogCursor? after = null;
         if (q.GetValues("after") is { } values &&
             (values is not [var cursor] || offset != 0 || !TryReadRunLogCursor(cursor, scope, out after)))
             return new { ok = false, error = "日志分页游标无效，请重新打开日志" };
-        var page = await RunRecordStore.ReadRunLogAsync(user, runId, routeId, day!, file,
-            new DateTimeOffset(date).ToUnixTimeMilliseconds(), new DateTimeOffset(date.AddDays(1)).ToUnixTimeMilliseconds(),
+        // LAN source days come from the agent's filename. The run's actual UTC interval
+        // bounds attribution, including when a B-side day straddles A's local midnight.
+        var page = await RunRecordStore.ReadRunLogAsync(recordAccount, runId, routeId,
+            sourceDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), file,
+            new DateTimeOffset(lan ? sourceDay.AddDays(-1) : date).ToUnixTimeMilliseconds(),
+            new DateTimeOffset(lan ? sourceDay.AddDays(2) : date.AddDays(1)).ToUnixTimeMilliseconds(),
             offset, limit, after).ConfigureAwait(false);
-        if (!IsWebDataAccountCurrent(user, accountId))
+        if (!IsWebDataAccountCurrent(user, accountId) || BgiRecordAccount(user, accountId) != recordAccount)
             return new { ok = false, error = "账号已不在当前管理范围内" };
         if (page == null) return new { ok = false, error = "日志索引暂不可用" };
         string? nextCursor = page.Next == null ? null : Convert.ToBase64String(

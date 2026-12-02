@@ -64,9 +64,63 @@ namespace SoulLink.Services
         private const int WTSDomainName = 7;
         private const int WTSConnectState = 8;
         private const int WTSClientName = 10;
+        private const int WTSClientProtocolType = 16;
+        private const int WTSSessionInfo = 24;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct SessionInformation
+        {
+            public int State, Id, IncomingBytes, OutgoingBytes, IncomingFrames, OutgoingFrames, IncomingCompressedBytes, OutgoingCompressedBytes;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Station;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 17)] public string Domain;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 21)] public string User;
+            public long ConnectTime, DisconnectTime, LastInputTime, LogonTime, CurrentTime;
+        }
+
+        [DllImport("kernel32.dll")]
+        internal static extern uint WTSGetActiveConsoleSessionId();
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        internal static extern bool WTSLogoffSession(IntPtr server, int sessionId, bool wait);
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        internal static extern bool WTSDisconnectSession(IntPtr server, int sessionId, bool wait);
+
+        internal static (long LogonTime, short Protocol, string Station, string State)? ReadIdentity(int sessionId)
+        {
+            IntPtr info = IntPtr.Zero, protocol = IntPtr.Zero;
+            try
+            {
+                if (!WTSQuerySessionInformation(IntPtr.Zero, sessionId, WTSSessionInfo, out info, out int bytes) ||
+                    info == IntPtr.Zero || bytes < Marshal.SizeOf<SessionInformation>() ||
+                    !WTSQuerySessionInformation(IntPtr.Zero, sessionId, WTSClientProtocolType, out protocol, out bytes) ||
+                    protocol == IntPtr.Zero || bytes < sizeof(short)) return null;
+                var session = Marshal.PtrToStructure<SessionInformation>(info);
+                return session.Id == sessionId && session.LogonTime > 0
+                    ? (session.LogonTime, Marshal.ReadInt16(protocol), session.Station, StateText(session.State)) : null;
+            }
+            finally
+            {
+                if (info != IntPtr.Zero) WTSFreeMemory(info);
+                if (protocol != IntPtr.Zero) WTSFreeMemory(protocol);
+            }
+        }
 
         internal static (string User, string Domain) AccountForSession(int sessionId)
             => (QueryString(sessionId, WTSUserName), QueryString(sessionId, WTSDomainName));
+
+        internal static bool IsActive(int sessionId)
+        {
+            if (sessionId <= 0) return false;
+            IntPtr data = IntPtr.Zero;
+            try
+            {
+                return WTSQuerySessionInformation(IntPtr.Zero, sessionId, WTSConnectState, out data, out int bytes)
+                    && data != IntPtr.Zero && bytes >= sizeof(int) && Marshal.ReadInt32(data) == 0;
+            }
+            catch { return false; }
+            finally { if (data != IntPtr.Zero) WTSFreeMemory(data); }
+        }
 
         // WTS_CONNECTSTATE_CLASS → 界面用词
         private static string StateText(int state) => state switch

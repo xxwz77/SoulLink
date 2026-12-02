@@ -145,55 +145,35 @@ namespace SoulLink.Services
             return null;
         }
 
-        /// <summary>
-        /// 导出可直接双击运行的手动代理到指定目录。
-        /// 用主程序副本改名为 SoulLink.Agent.exe 并改写清单为 asInvoker，
-        /// 这样普通用户令牌也能启动（主程序本身是 requireAdministrator）。
-        /// </summary>
+        /// <summary>复制发行包附带的独立代理和使用说明，保留目标目录里的账号配对文件。</summary>
         public static (bool ok, string message) Export(string targetDirectory)
         {
             try
             {
-                string self = AppIdentity.ResolveSelfExe();
-                if (string.IsNullOrWhiteSpace(self) || !File.Exists(self))
-                    return (false, "找不到 SoulLink.exe 本体");
-
-                if (string.IsNullOrWhiteSpace(targetDirectory))
-                    return (false, "未指定导出目录");
-                Directory.CreateDirectory(targetDirectory);
-
-                string target = Path.Combine(targetDirectory, "SoulLink.Agent.exe");
-                // 已存在且内容一致就不用重复写（避免占用中的文件写失败）
-                if (File.Exists(target))
+                if (string.IsNullOrWhiteSpace(targetDirectory)) return (false, "未指定导出目录。");
+                string source = Path.Combine(AppIdentity.ExeDir, "手动代理");
+                string target = Path.TrimEndingDirectorySeparator(Path.GetFullPath(targetDirectory));
+                string[] files = { "使用说明.txt", "检查连接.cmd", "THIRD-PARTY-NOTICES.txt",
+                    AppIdentity.AgentVersionFileName, "SoulLink.Agent.exe" };
+                foreach (string name in files)
+                    if (!File.Exists(Path.Combine(source, name))) return (false, "随包手动代理缺少 " + name + "。");
+                if (!string.Equals(source, target, StringComparison.OrdinalIgnoreCase))
                 {
-                    try
+                    Directory.CreateDirectory(target);
+                    foreach (string name in files)
                     {
-                        var a = new FileInfo(self); var b = new FileInfo(target);
-                        if (a.Length == b.Length) return (true, "已存在同尺寸代理：" + target);
+                        string temp = Path.Combine(target, Guid.NewGuid().ToString("N") + ".tmp");
+                        try
+                        {
+                            File.Copy(Path.Combine(source, name), temp);
+                            File.Move(temp, Path.Combine(target, name), true);
+                        }
+                        finally { if (File.Exists(temp)) File.Delete(temp); }
                     }
-                    catch { }
                 }
-                if (File.Exists(target)) { try { File.SetAttributes(target, FileAttributes.Normal); File.Delete(target); } catch { } }
-
-                File.Copy(self, target, true);
-
-                // ★ P0-1：随包 version 标记文件必须跟着手动代理一起导出，否则单文件代理读不到版本。
-                string selfVer = AppIdentity.VersionFileFor(self);
-                if (File.Exists(selfVer))
-                {
-                    try { File.Copy(selfVer, Path.Combine(targetDirectory, AppIdentity.AgentVersionFileName), true); } catch { }
-                }
-
-
-                if (!ManifestPatcher.MakeAsInvoker(target))
-                {
-                    byte[] bytes = File.ReadAllBytes(target);
-                    if (!System.Text.Encoding.ASCII.GetString(bytes).Contains("level=\"asInvoker\""))
-                        return (false, "代理清单改写失败，生成的文件无法以普通权限启动");
-                }
-                return (true, "已生成：" + target);
+                return (true, "手动代理文件夹：" + target);
             }
-            catch (Exception ex) { return (false, "生成代理失败：" + ex.Message); }
+            catch (Exception ex) { return (false, "复制手动代理失败：" + ex.Message); }
         }
 
         // ── 进程识别 ─────────────────────────────────────────────────────────

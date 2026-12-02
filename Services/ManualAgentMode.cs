@@ -81,6 +81,8 @@ namespace SoulLink.Services
         {
             var started = new List<int>();
             if (!Enabled) return started;
+            var localAccounts = AccountScope.Accounts().Where(account => !AccountScope.IsLanAgentPaired(account)).ToList();
+            if (localAccounts.Count == 0) return started;
 
             List<SessionInfo> sessions;
             try { sessions = await SessionService.QueryAsync().ConfigureAwait(false); }
@@ -89,8 +91,9 @@ namespace SoulLink.Services
             // ★ 必须走 AccountScope：它负责"仅管理挂机账号"策略（排除主用户）。
             //   直接遍历 App.Config.Accounts 会给主用户（自己的桌面会话）
             //   也建一条永远不会有人连接的管道，既浪费又误导排查。
-            foreach (var acc in AccountScope.Accounts())
+            foreach (var acc in localAccounts)
             {
+                if (AccountScope.IsLanAgentPaired(acc)) continue;
                 var s = SessionService.Find(sessions, acc.UserName);
                 if (s == null || s.Id <= 0) continue;
                 if (string.Equals(s.State, "Disc", StringComparison.OrdinalIgnoreCase)) continue;
@@ -103,6 +106,8 @@ namespace SoulLink.Services
         public static async Task<bool> StartWaitingAsync(int sessionId, string userName, string? accountId = null)
         {
             if (!Enabled || sessionId <= 0) return false;
+            if (accountId != null && App.Config.Accounts.Any(account => account.Id == accountId && AccountScope.IsLanAgentPaired(account)))
+                return false;
 
             // 主用户不在"仅管理挂机账号"允许范围内时，不为其建管道。
             if (!AccountScope.Allows(userName))

@@ -250,24 +250,42 @@ namespace SoulLink.Services
     /// </summary>
     public static class RunRecordStore
     {
+        internal sealed record MoraRevision(long Connection, long Revision);
+
+        internal static Task<Dictionary<string, MoraRevision>?> ReadMoraRevisionsAsync(IReadOnlyList<string> accounts)
+            => Core.Value.EnqueueQuery<Dictionary<string, MoraRevision>?>(db =>
+            {
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = "SELECT revision FROM run_mora_revision WHERE account=$account;";
+                var account = cmd.Parameters.AddWithValue("$account", "");
+                var result = new Dictionary<string, MoraRevision>(StringComparer.Ordinal);
+                foreach (string user in accounts)
+                {
+                    account.Value = user;
+                    result[user] = new(Core.Value.ConnectionRevision, cmd.ExecuteScalar() is long revision ? revision : 0);
+                }
+                return result;
+            }, null, default);
         private const char KeySeparator = '\u001f';
         private static Lazy<RunRecordStoreCore> Core = CreateDefaultCore();
         [ThreadStatic] private static IngestBatch? _ingestCapture;
         [ThreadStatic] private static List<Action>? _ingestAfterCommit;
+        [ThreadStatic] private static string? _moraIngestAccount;
 
         internal readonly record struct IngestCheckpoint(string Identity, string Fingerprint, long Offset, long Length,
             long WriteTicks, string OpenRunId = "", string OpenState = "");
 
-        internal sealed class IngestBatch
+        internal sealed class IngestBatch(string? account)
         {
             internal readonly List<Action<SqliteConnection>> Writes = new();
             internal readonly List<Action> Notifications = new();
+            internal string? Account { get; } = account;
         }
 
-        internal static IngestBatch CaptureIngest(Action collect)
+        internal static IngestBatch CaptureIngest(Action collect, string? account = null)
         {
             var previous = _ingestCapture;
-            var batch = new IngestBatch();
+            var batch = new IngestBatch(account);
             _ingestCapture = batch;
             try { collect(); }
             finally { _ingestCapture = previous; }
@@ -284,7 +302,25 @@ namespace SoulLink.Services
                 _ingestAfterCommit = notifications;
                 try
                 {
+                    // The parser writes one recording account per transaction. Record a single
+                    // committed revision for this batch rather than touching the same index per row.
+                    long before = 0;
+                    if (batch.Account is { Length: > 0 } actor && batch.Writes.Count > 0)
+                    {
+                        _moraIngestAccount = actor;
+                        using var enter = db.CreateCommand();
+                        enter.CommandText = "INSERT INTO run_mora_ingest(active) VALUES(1);";
+                        enter.ExecuteNonQuery();
+                        before = CountChangedRows(db);
+                    }
                     foreach (var write in batch.Writes) write(db);
+                    if (_moraIngestAccount is { } revised)
+                    {
+                        if (CountChangedRows(db) != before) ReviseMoraAccounts(db, tx, [revised]);
+                        using var exit = db.CreateCommand();
+                        exit.CommandText = "DELETE FROM run_mora_ingest;";
+                        exit.ExecuteNonQuery();
+                    }
                     using var cmd = db.CreateCommand();
                     cmd.CommandText = """
                         INSERT INTO bgi_ingest_progress(account,source_path,identity,fingerprint,byte_offset,file_length,write_ticks,open_run_id,open_state)
@@ -302,7 +338,11 @@ namespace SoulLink.Services
                     cmd.ExecuteNonQuery();
                     tx.Commit();
                 }
-                finally { _ingestAfterCommit = null; }
+                finally
+                {
+                    _moraIngestAccount = null;
+                    _ingestAfterCommit = null;
+                }
                 foreach (var notify in notifications)
                     try { notify(); } catch { }
                 return true;
@@ -841,15 +881,40 @@ WHERE e.account=$account AND e.src_file=$file AND e.source_day=$day AND e.ts_ms 
             string[] names = { "$id","$account","$file","$chunk","$lineOffset","$lineNo",
                 "$ts","$level","$logger","$raw","$chars","$truncated","$anchor","$collected","$hash","$occurrence","$sourceDay","$byteOffset","$byteLength","$fileSize","$fileWrite" };
             foreach (string name in names) cmd.Parameters.Add(name, SqliteType.Text);
+            HashSet<string>? changed = null;
             foreach (var row in rows)
             {
                 object?[] values = { row.RawId,row.Account,row.SrcFile,row.ChunkOffset,row.LineOffset,row.LineNo,
                     row.TsMs,row.Level,row.Logger,row.RawText,row.RawChars,row.RawTruncated?1:0,
                     row.Anchor,row.CollectedAtMs,row.ContentHash,row.Occurrence,row.SourceDay,row.ByteOffset,row.ByteLength,row.FileSizeAtCollection,row.FileWriteAtCollectionTicks };
                 for (int i = 0; i < names.Length; i++) cmd.Parameters[names[i]].Value = values[i] ?? DBNull.Value;
-                cmd.ExecuteNonQuery();
+                if (cmd.ExecuteNonQuery() != 0 && row.TsMs.HasValue &&
+                    !string.Equals(row.Account, _moraIngestAccount, StringComparison.Ordinal))
+                    (changed ??= new(StringComparer.Ordinal)).Add(row.Account);
             }
+            if (changed != null) ReviseMoraAccounts(db, cmd.Transaction, changed);
             tx?.Commit();
+        }
+
+        private static long CountChangedRows(SqliteConnection db)
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "SELECT total_changes();";
+            return (long)cmd.ExecuteScalar()!;
+        }
+
+        private static void ReviseMoraAccounts(SqliteConnection db, SqliteTransaction? transaction, IEnumerable<string> accounts)
+        {
+            using var revision = db.CreateCommand();
+            revision.Transaction = transaction;
+            revision.CommandText = "INSERT INTO run_mora_revision(account,revision) VALUES($account,1) " +
+                "ON CONFLICT(account) DO UPDATE SET revision=revision+1;";
+            var account = revision.Parameters.AddWithValue("$account", "");
+            foreach (string user in accounts)
+            {
+                account.Value = user;
+                revision.ExecuteNonQuery();
+            }
         }
 
         public static void CloseRun(RunClose close)
@@ -2236,10 +2301,12 @@ WHERE e.run_id=$id AND {WithinRun("r", "e.ts_ms")} ORDER BY e.ts_ms,e.err_id;";
             => Core.Value.EnqueueQuery(db =>
             {
                 long deleted = 0;
+                using (var tx = db.BeginTransaction())
                 using (var del = db.CreateCommand())
                 {
-                    del.CommandText = "DELETE FROM raw_event WHERE anchor='' AND level NOT IN ('ERR','WRN','FTL');";
-                    deleted = del.ExecuteNonQuery();
+                    del.Transaction = tx;
+                    deleted = DeleteRawWithRevision(del, "anchor='' AND level NOT IN ('ERR','WRN','FTL')");
+                    tx.Commit();
                 }
                 // ★ SQLite 删除行不自动缩文件，必须 VACUUM（事务外）。
                 //   EnqueueWrite 的写循环不在显式事务里，直接执行即可。
@@ -2528,13 +2595,12 @@ WHERE e.run_id=$id AND {WithinRun("r", "e.ts_ms")} ORDER BY e.ts_ms,e.err_id;";
                 // state_span/pick_event/day_span 与 run 同期留存；pick_event 走 run 外键级联。
                 cmd.CommandText=@"DELETE FROM state_span WHERE COALESCE(end_at_ms,start_at_ms)<$cutoff;
 DELETE FROM day_span WHERE day<$dayCutoff;
-DELETE FROM bgi_native_task_index WHERE day<$dayCutoff;
-DELETE FROM raw_event WHERE
-                    (source_day<>'' AND source_day<$dayCutoff)
-                    OR (source_day='' AND collected_at_ms<$cutoff);";
+DELETE FROM bgi_native_task_index WHERE day<$dayCutoff;";
                 cmd.Parameters.Clear();Add(cmd,"$cutoff",cutoff);
                 Add(cmd,"$dayCutoff",now.AddDays(-days).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
                 deletedHistory = cmd.ExecuteNonQuery();
+                deletedHistory += DeleteRawWithRevision(cmd,
+                    "(source_day<>'' AND source_day<$dayCutoff) OR (source_day='' AND collected_at_ms<$cutoff)");
                 tx.Commit();
             }
             if (deleted > 0 || deletedHistory > 0)
@@ -2561,6 +2627,16 @@ DELETE FROM raw_event WHERE
         private static void Add(SqliteCommand cmd, string name, object? value)
             => cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
 
+        private static int DeleteRawWithRevision(SqliteCommand cmd, string condition)
+        {
+            cmd.CommandText = $"INSERT INTO run_mora_revision(account,revision) SELECT DISTINCT account,1 " +
+                $"FROM raw_event WHERE ts_ms IS NOT NULL AND ({condition}) " +
+                "ON CONFLICT(account) DO UPDATE SET revision=revision+1;";
+            cmd.ExecuteNonQuery();
+            cmd.CommandText = $"DELETE FROM raw_event WHERE {condition};";
+            return cmd.ExecuteNonQuery();
+        }
+
         // 内部实例使隔离数据库和“重启”测试无需依赖全局状态。生产只使用上方静态门面。
         internal sealed class RunRecordStoreCore
         {
@@ -2576,6 +2652,7 @@ DELETE FROM raw_event WHERE
             private bool _disabled;
             private bool _warningWritten;
             private int _queueWarning;
+            internal long ConnectionRevision { get; private set; }
 
             internal RunRecordStoreCore(Func<string> getPath)
             {
@@ -2763,6 +2840,7 @@ DELETE FROM raw_event WHERE
                     }
                     EnsureSchema(db);
                     _db = db;
+                    ConnectionRevision++;
                     lock (_healthLock) _disabled = false;
                 }
                 catch { db.Dispose(); throw; }
@@ -2937,10 +3015,12 @@ CREATE TABLE IF NOT EXISTS raw_event (
             using var index = db.CreateCommand();
             index.CommandText = $@"
 CREATE INDEX IF NOT EXISTS ix_run_account_end ON run(account,end_at_ms DESC);
+CREATE INDEX IF NOT EXISTS ix_run_mora_scope ON run(account COLLATE NOCASE,start_at_ms);
 CREATE INDEX IF NOT EXISTS ix_run_group ON run(group_name);
 CREATE INDEX IF NOT EXISTS ix_run_end_day ON run(end_day);
 CREATE INDEX IF NOT EXISTS ix_run_open ON run(account) WHERE end_at_ms IS NULL;
 CREATE INDEX IF NOT EXISTS ix_route_run ON route(run_id);
+CREATE INDEX IF NOT EXISTS ix_route_mora_sibling ON route(run_id,kind,parent_route_id,start_at_ms);
 CREATE INDEX IF NOT EXISTS ix_err_run ON err(run_id);
 CREATE INDEX IF NOT EXISTS ix_err_route ON err(route_id);
 CREATE INDEX IF NOT EXISTS ix_err_ts ON err(ts_ms);
@@ -2960,6 +3040,37 @@ CREATE INDEX IF NOT EXISTS ix_raw_ts ON raw_event(ts_ms);
 CREATE INDEX IF NOT EXISTS ix_raw_source_day ON raw_event(source_day);";
             index.ExecuteNonQuery();
             BgiRouteArchiveRepair.Upgrade(db);
+            EnsureMoraRevisions(db);
+        }
+
+        private static void EnsureMoraRevisions(SqliteConnection db)
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE IF NOT EXISTS run_mora_revision(account TEXT PRIMARY KEY COLLATE NOCASE, revision INTEGER NOT NULL) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS run_mora_ingest(active INTEGER PRIMARY KEY CHECK(active=1)) WITHOUT ROWID;
+                """;
+            cmd.ExecuteNonQuery();
+            foreach (string table in new[] { "run", "route", "route_evidence", "bgi_native_task_index" })
+            foreach (string operation in new[] { "INSERT", "UPDATE", "DELETE" })
+            {
+                string Account(string row) => table switch
+                {
+                    "route" => $"(SELECT account FROM run WHERE run_id={row}.run_id)",
+                    "route_evidence" => $"(SELECT r.account FROM route t JOIN run r ON r.run_id=t.run_id WHERE t.route_id={row}.route_id)",
+                    _ => row + ".account"
+                };
+                string Bump(string actor, string guard) =>
+                    $"INSERT INTO run_mora_revision(account,revision) SELECT {actor},1 WHERE {actor} IS NOT NULL {guard} " +
+                    "ON CONFLICT(account) DO UPDATE SET revision=revision+1;";
+                string owner = Account(operation == "DELETE" ? "OLD" : "NEW");
+                string body = Bump(owner, "");
+                if (operation == "UPDATE")
+                    body += Bump(Account("OLD"), $"AND {Account("OLD")} IS NOT {owner} COLLATE NOCASE");
+                cmd.CommandText = $"CREATE TRIGGER IF NOT EXISTS {table}_mora_{operation} AFTER {operation} ON {table} " +
+                    $"WHEN NOT EXISTS(SELECT 1 FROM run_mora_ingest) BEGIN {body} END;";
+                cmd.ExecuteNonQuery();
+            }
         }
 
         private static void EnsureColumn(SqliteConnection db, string table, string column, string ddl)

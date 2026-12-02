@@ -49,11 +49,12 @@ public sealed class MiyousheModulePage : UserControl
         return button;
     }
 
-    internal void SelectRegion(string region)
+    internal bool SelectRegion(string region)
     {
-        if (MiyousheModules.GetActive(region) == null) return;
+        if (MiyousheModules.GetActive(region) is not { } requested) return false;
         _region = region;
         RefreshModules();
+        return ReferenceEquals(_module, requested) && _view != null;
     }
 
     internal void OnPageActivated()

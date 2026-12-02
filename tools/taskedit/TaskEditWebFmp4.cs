@@ -34,6 +34,7 @@ internal sealed partial class TaskEditServer
         response.Headers["X-SoulLink-Codec"] = frames.Avc.Codec;
         using var requests = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
         Task idrRequest = Task.CompletedTask;
+        Task<AccessUnit> nextRead = null;
         try
         {
             deadline.CancelAfter(TimeSpan.FromSeconds(8));
@@ -44,18 +45,50 @@ internal sealed partial class TaskEditServer
 
             var fragment = new PendingFragment(output);
             AccessUnit pending = first;
-            // Agent v2 carries frame boundaries but no timestamps. Use monotonic arrivals and one sample of lookahead.
+            // v2 carries whole pictures without timestamps. Use arrival deltas while pictures are flowing.
+            // A first picture or a quiet desktop must not wait for an unrelated future change to become visible.
             var clock = new H264ArrivalClock(0);
             long pendingPts = clock.GetPts(first.ReceivedAt);
             long lastIdrActivity = first.ReceivedAt;
+            long lastArrival = first.ReceivedAt;
+            bool sendImmediately = true;
             while (true)
             {
                 deadline.CancelAfter(TimeSpan.FromSeconds(8));
-                AccessUnit next = await frames.ReadAsync(deadline.Token).ConfigureAwait(false);
+                if (sendImmediately)
+                {
+                    fragment.Add(pending, (uint)clock.FrameStep);
+                    await fragment.FlushAsync(deadline.Token).ConfigureAwait(false);
+                    pending = null;
+                }
+
+                nextRead = frames.ReadAsync(requests.Token);
+                if (pending != null && !nextRead.IsCompleted)
+                {
+                    var remaining = PendingFragment.MaxHold - Stopwatch.GetElapsedTime(fragment.FirstArrival ?? pending.ReceivedAt);
+                    if (remaining > TimeSpan.Zero)
+                    {
+                        try { await nextRead.WaitAsync(remaining, deadline.Token).ConfigureAwait(false); }
+                        catch (TimeoutException) { } // A timed-out upstream read itself is observed by the await below.
+                    }
+                    if (!nextRead.IsCompleted)
+                    {
+                        fragment.Add(pending, (uint)clock.FrameStep);
+                        await fragment.FlushAsync(deadline.Token).ConfigureAwait(false);
+                        pending = null;
+                    }
+                }
+                AccessUnit next = await nextRead.ConfigureAwait(false);
+                nextRead = null;
                 if (next == null) break;
                 long nextPts = clock.GetPts(next.ReceivedAt);
-                fragment.Add(pending, (uint)Math.Min(nextPts - pendingPts, FragmentedMp4.Timescale));
-                if (fragment.ShouldFlush(next)) await fragment.FlushAsync(deadline.Token).ConfigureAwait(false);
+                if (pending != null)
+                {
+                    fragment.Add(pending, (uint)Math.Min(nextPts - pendingPts, FragmentedMp4.Timescale));
+                    if (fragment.ShouldFlush(next)) await fragment.FlushAsync(deadline.Token).ConfigureAwait(false);
+                }
+                sendImmediately = next.Key || Stopwatch.GetElapsedTime(lastArrival, next.ReceivedAt) >= PendingFragment.MaxHold;
+                lastArrival = next.ReceivedAt;
                 pending = next;
                 pendingPts = nextPts;
 
@@ -69,8 +102,8 @@ internal sealed partial class TaskEditServer
             }
 
             // Clean EOF and SPS/PPS replacement both finish the previous configuration and close this HTTP stream.
-            fragment.Add(pending, (uint)clock.FrameStep);
-            await fragment.FlushAsync(deadline.Token).ConfigureAwait(false);
+            if (pending != null) fragment.Add(pending, (uint)clock.FrameStep);
+            if (fragment.FirstArrival.HasValue) await fragment.FlushAsync(deadline.Token).ConfigureAwait(false);
             deadline.CancelAfter(Timeout.InfiniteTimeSpan);
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or HttpListenerException or
@@ -81,6 +114,12 @@ internal sealed partial class TaskEditServer
         finally
         {
             await requests.CancelAsync().ConfigureAwait(false);
+            if (nextRead != null)
+            {
+                // The pending read owns the pooled frame buffer until it completes.
+                try { await nextRead.ConfigureAwait(false); }
+                catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException or InvalidDataException) { }
+            }
             await idrRequest.ConfigureAwait(false);
         }
     }
@@ -125,21 +164,23 @@ internal sealed partial class TaskEditServer
 
     private sealed class PendingFragment(Stream output)
     {
-        private const int TargetTicks = FragmentedMp4.Timescale * 180 / 1000;
+        internal static readonly TimeSpan MaxHold = TimeSpan.FromMilliseconds(40);
         private const int MaxSamples = 64;
         private readonly List<FragmentedMp4.Sample> _samples = new();
+        internal long? FirstArrival { get; private set; }
         private int _bytes;
         private uint _duration, _sequence = 1;
         private ulong _decodeTime;
 
         internal void Add(AccessUnit sample, uint duration)
         {
+            FirstArrival ??= sample.ReceivedAt;
             _samples.Add(new FragmentedMp4.Sample(sample.Data, duration, sample.Key));
             _bytes += sample.Data.Length;
             _duration += duration;
         }
 
-        internal bool ShouldFlush(AccessUnit next) => next.Key || _duration >= TargetTicks ||
+        internal bool ShouldFlush(AccessUnit next) => next.Key || Stopwatch.GetElapsedTime(FirstArrival.Value, next.ReceivedAt) >= MaxHold ||
             _bytes + next.Data.Length > AvcAccessUnit.MaxBytes || _samples.Count >= MaxSamples;
 
         internal async Task FlushAsync(CancellationToken ct)
@@ -150,6 +191,7 @@ internal sealed partial class TaskEditServer
             await output.FlushAsync(ct).ConfigureAwait(false);
             _decodeTime += _duration;
             _samples.Clear();
+            FirstArrival = null;
             _duration = 0;
             _bytes = 0;
         }

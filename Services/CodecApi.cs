@@ -18,6 +18,7 @@ namespace SoulLink.Services
         // CODECAPI GUID（与 ffmpeg mf_utils.h 完全一致）
         public static readonly Guid AVLowLatencyMode = new("9c27891a-ed7a-40e1-88e8-b22727a024ee");
         public static readonly Guid AVEncMPVDefaultBPictureCount = new("8d390aac-dc5c-4200-b57f-814d04babab2");
+        public static readonly Guid AVEncVideoForceKeyFrame = new("398c1b98-8353-475a-9ef2-8f265d260345");
         public static readonly Guid AVEncCommonRateControlMode = new("1c0608e9-370c-4710-8a58-cb6181c42423");
         public static readonly Guid AVEncCommonMeanBitRate = new("f7222374-2144-4815-b550-a37f8e12ee52");
         public static readonly Guid AVEncCommonMaxBitRate = new("0f9652a7-8a6c-4a0b-8b0a-a86d3a4c4d00");  // 待核（不用于本轮）

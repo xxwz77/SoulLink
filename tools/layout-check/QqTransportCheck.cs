@@ -20,6 +20,8 @@ reserve.Start();
 int port = ((IPEndPoint)reserve.LocalEndpoint).Port;
 reserve.Stop();
 var delivered = new ConcurrentQueue<(string User, string Text, string Id)>();
+var groupDelivered = new ConcurrentQueue<(QqGroupSender Sender, string Text, string Id)>();
+string? groupBeingRemoved = null;
 var status = new ConcurrentQueue<string>();
 var slow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 var draining = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -40,7 +42,11 @@ var transport = new QqTransport(appId, exampleSecret, port, async (user, text, i
         draining.TrySetResult();
         await releaseDrain.Task.WaitAsync(ct);
     }
-}, status.Enqueue, api, () => fixedTime);
+}, status.Enqueue, api, () => fixedTime, (sender, text, id, _) =>
+{
+    groupDelivered.Enqueue((sender, text, id));
+    return Task.CompletedTask;
+}, sender => sender.GroupOpenId is ("group-one" or "group-two") && sender.GroupOpenId != Volatile.Read(ref groupBeingRemoved));
 Require(transport.TrySuspendForUpdate(), "Stopping for an update does not require a listening transport.");
 transport.ResumeAfterFailedUpdate();
 transport.Start();
@@ -75,6 +81,27 @@ try
     Require(delivered.ToArray().SequenceEqual([("fixture-user", "hello", "m1"), ("fixture-user", "second", "m1")]),
         "Retries only dispatch once and distinct private messages retain identity and text.");
 
+    using var group = await Callback(GroupMessage("m1", "index1", "group-one", "fixture-user", "<@bot> 我的ID"));
+    using var groupRetry = await Callback(GroupMessage("m1", "index1", "group-one", "fixture-user", "<@bot> 我的ID"));
+    using var otherGroup = await Callback(GroupMessage("m1", "index1", "group-two", "fixture-user", "启动RDP 目标"));
+    using var unknownGroup = await Callback(GroupMessage("m1", "index1", "group-unknown", "fixture-user", "注销RDP 目标"));
+    using var wrongAuthor = await Callback(new { op = 0, t = "GROUP_AT_MESSAGE_CREATE",
+        d = new { id = "fake-member", content = "注销RDP 目标", group_openid = "group-one", author = new { user_openid = "fixture-user" } } });
+    using var ordinaryGroup = await Callback(GroupMessage("ordinary", "index", "group-one", "fixture-user", "启动RDP 目标",
+        type: "GROUP_MESSAGE_CREATE"));
+    using var unsignedGroup = await Callback(GroupMessage("unsigned", "index", "group-one", "fixture-user", "登录"), sign: false);
+    using var nextGroup = await Callback(GroupMessage("m2", "index1", "group-one", "different-member", "我的ID"));
+    Require(group.IsSuccessStatusCode && groupRetry.IsSuccessStatusCode && otherGroup.IsSuccessStatusCode &&
+        unknownGroup.IsSuccessStatusCode && wrongAuthor.IsSuccessStatusCode && ordinaryGroup.IsSuccessStatusCode &&
+        unsignedGroup.StatusCode == HttpStatusCode.Unauthorized && nextGroup.IsSuccessStatusCode, "Group callbacks share the signed ingress and ACK contract.");
+    await WaitFor(() => groupDelivered.Count >= 3);
+    Require(groupDelivered.ToArray().SequenceEqual(
+        [
+            (new QqGroupSender("group-one", "fixture-user"), "我的ID", "m1"),
+            (new QqGroupSender("group-two", "fixture-user"), "启动RDP 目标", "m1"),
+            (new QqGroupSender("group-one", "different-member"), "我的ID", "m2"),
+        ]) && delivered.Count == 2, "Only authenticated bound-group @ events dispatch, with isolated group and member keys.");
+
     using var cancelled = new CancellationTokenSource(TimeSpan.FromSeconds(5));
     var ct = cancelled.Token;
     await transport.SendTextAsync("fixture-user", "reply", "m1", ct);
@@ -98,6 +125,53 @@ try
         image.GetProperty("media").GetProperty("file_info").GetString() == "opaque-fixture-info" &&
         image.GetProperty("msg_seq").GetInt32() == 2, "The uploaded file is sent with a separate reply index.");
     await Expect<ArgumentException>(() => transport.SendImageAsync("fixture-user", new byte[QqTransport.MaximumImageBytes + 1], null, ct));
+
+    var config = new BotConfig(appId, "", port,
+        [
+            new Grant("fixture-text", "session", "user", BotPermission.Notifications),
+            new Grant("fixture-image", "session", "User", BotPermission.FlowPictures),
+            new Grant("fixture-other-user", "session", "former-user", BotPermission.Notifications | BotPermission.FlowPictures),
+            new Grant("fixture-other-session", "another-session", "User", BotPermission.Notifications | BotPermission.FlowPictures),
+        ],
+        Notifications:
+        [
+            new NotificationBinding(new QqDestination(QqDestinationKind.Group, "fixture-group"), "USER"),
+            new NotificationBinding(new QqDestination(QqDestinationKind.Personal, "fixture-text"), ""),
+            new NotificationBinding(new QqDestination(QqDestinationKind.Personal, "fixture-filtered"), "another-user"),
+        ]);
+    var flow = config.FlowRecipients("session", "User", text: true, images: true);
+    Require(flow.Text.Select(item => item.OpenId).SequenceEqual(["fixture-group", "fixture-text"]) &&
+        flow.Images.SequenceEqual(["fixture-image"]), "Flow text and screenshots use independent grants for the exact account.");
+    flow = (config with { WebhookEnabled = false }).FlowRecipients("session", "User", text: true, images: true);
+    Require(flow.Text.Length == 2 && flow.Images.Length == 0, "Disabled commands retain explicit outbound bindings and disable legacy screenshot grants.");
+    var member = new QqGroupSender("fixture-group", "fixture-text");
+    Require(!config.AllowsGroup(member), "An existing notification group stays disabled for commands after migration.");
+    var groupConfig = config with { GroupCommandsEnabled = true, WebhookEnabled = false };
+    Require(groupConfig.UsesWebhook && groupConfig.AllowsGroup(member) &&
+        !groupConfig.HasGroupRdpPermission(member, "session", "User"), "Binding the group does not grant member RDP permission.");
+    groupConfig = groupConfig with { GroupRdpGrants = [new GroupRdpGrant(member.GroupOpenId, member.MemberOpenId, "session", "user")] };
+    Require(groupConfig.HasGroupRdpPermission(member, "session", "USER") &&
+        !groupConfig.HasGroupRdpPermission(member with { MemberOpenId = "fixture-image" }, "session", "User") &&
+        !groupConfig.HasGroupRdpPermission(member with { GroupOpenId = "group-two" }, "session", "User") &&
+        !groupConfig.HasGroupRdpPermission(member, "session", "replacement") &&
+        !(groupConfig with { Notifications = [] }).HasGroupRdpPermission(member, "session", "User"),
+        "RDP group grants require an exact group, member, target ID and live target user.");
+
+    await transport.SendTextAsync(new QqDestination(QqDestinationKind.Group, "group-one"), "群内回复", "m1", ct);
+    var groupReply = mock.Requests.Last();
+    Require(groupReply.Path == "/v2/groups/group-one/messages" && groupReply.Body.GetProperty("msg_id").GetString() == "m1",
+        "Group replies use the source group and its passive reply ID.");
+
+    int beforePermissionChange = mock.Requests.Count;
+    int permissionChecks = 0;
+    await Expect<InvalidOperationException>(() => transport.SendTextAsync(
+        new QqDestination(QqDestinationKind.Personal, "fixture-text"), "full text", null, ct, () => ++permissionChecks == 1));
+    Require(mock.Requests.Count == beforePermissionChange, "Permission change before the OpenAPI request prevents text disclosure.");
+    permissionChecks = 0;
+    await Expect<InvalidOperationException>(() => transport.SendImageAsync(
+        "fixture-image", jpeg, null, ct, () => ++permissionChecks <= 2));
+    var afterUpload = mock.Requests.Skip(beforePermissionChange).ToArray();
+    Require(afterUpload is [{ Path: "/v2/users/fixture-image/files" }], "Image permission is rechecked before sending an uploaded image.");
     await Expect<ArgumentException>(() => transport.SendTextAsync("other/../user", "bad", null, ct));
     fixedTime = fixedTime.AddSeconds(1000);
     await transport.SendTextAsync("fixture-user", "after expiration", null, ct);
@@ -109,12 +183,16 @@ try
     fixedTime = DateTimeOffset.FromUnixTimeSeconds(long.Parse(now));
     using var inProgress = await Callback(Message("drain", "index", "drain"));
     await draining.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    using var queuedGroup = await Callback(GroupMessage("revoked", "index", "group-two", "fixture-user", "注销RDP 目标"));
+    Volatile.Write(ref groupBeingRemoved, "group-two");
     using var inQueue = await Callback(Message("queued", "index", "finish before update"));
     Require(inProgress.IsSuccessStatusCode && inQueue.IsSuccessStatusCode && !transport.TrySuspendForUpdate(),
         "An update cannot suspend a transport that has running and queued commands.");
     releaseDrain.TrySetResult();
     await WaitFor(transport.TrySuspendForUpdate);
     Require(delivered.Any(item => item.Id == "queued"), "A successful suspension waits for the entire queue.");
+    Require(queuedGroup.IsSuccessStatusCode && groupDelivered.All(item => item.Id != "revoked"),
+        "A queued group event is ignored when the group was unbound before dispatch.");
     using var paused = await Callback(Message("retry", "index", "retry after rollback"));
     using var known = await Callback(Message("queued", "index", "finish before update"));
     Require(paused.StatusCode == HttpStatusCode.ServiceUnavailable && known.IsSuccessStatusCode,
@@ -137,6 +215,8 @@ try
 }
 finally { await transport.StopAsync(); }
 await QqGatewayFixture.CheckAsync(appId, exampleSecret);
+await QqMenuFixture.CheckAsync(appId, exampleSecret);
+await QqGroupPanelFixture.CheckAsync(appId, exampleSecret);
 
 async Task<HttpResponseMessage> Callback(object payload, bool sign = true, string app = appId, string timestamp = now, bool modifyAfterSigning = false)
 {
@@ -160,6 +240,12 @@ async Task<HttpResponseMessage> Callback(object payload, bool sign = true, strin
 static object Message(string id, string index, string content) => new
 {
     op = 0, t = "C2C_MESSAGE_CREATE", d = new { id, content, author = new { user_openid = "fixture-user" },
+        message_scene = new { ext = new[] { "msg_idx=" + index } } }
+};
+
+static object GroupMessage(string id, string index, string group, string member, string content, string type = "GROUP_AT_MESSAGE_CREATE") => new
+{
+    op = 0, t = type, d = new { id, content, group_openid = group, author = new { member_openid = member },
         message_scene = new { ext = new[] { "msg_idx=" + index } } }
 };
 

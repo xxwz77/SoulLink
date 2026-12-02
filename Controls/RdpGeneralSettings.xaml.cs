@@ -31,6 +31,7 @@ namespace SoulLink.Controls
     App.SettingsChanged += OnSettingsChanged;
     DesktopPlugins.Changed += RefreshExperimentalOptions;
     RemoteLink.Changed += RefreshExperimentalOptions;
+    RdpFileDropPortal.StatusChanged += RefreshFileDropStatus;
     LoadSettings();
     StartStatusPolling();
    };
@@ -39,6 +40,7 @@ namespace SoulLink.Controls
     App.SettingsChanged -= OnSettingsChanged;
     DesktopPlugins.Changed -= RefreshExperimentalOptions;
     RemoteLink.Changed -= RefreshExperimentalOptions;
+    RdpFileDropPortal.StatusChanged -= RefreshFileDropStatus;
     StopStatusPolling();
    };
   }
@@ -50,10 +52,28 @@ namespace SoulLink.Controls
     if (!Dispatcher.HasShutdownStarted) _ = Dispatcher.InvokeAsync(RefreshExperimentalOptions);
     return;
    }
-   bool available = ExperimentalModule.Enabled;
+   var drop = RdpFileDropModule.Current;
    ProtectLocalPointerCheck.IsChecked = App.Config.Settings.RdpProtectLocalPointer;
-   FileDropCheck.IsChecked = App.Config.Settings.RdpFileDropEnabled;
-   ExperimentalRdpOptions.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
+   FileDropCheck.IsChecked = drop.PreferenceEnabled;
+   ExperimentalRdpOptions.Visibility = drop.ExperimentalEnabled ? Visibility.Visible : Visibility.Collapsed;
+   FileDropOptions.Visibility = drop.SettingsAvailable ? Visibility.Visible : Visibility.Collapsed;
+   FileDropMigrationText.Visibility = drop.ShowRetainedPreference ? Visibility.Visible : Visibility.Collapsed;
+   RefreshFileDropStatus();
+  }
+
+  internal bool ShowFileDropOption()
+  {
+   RefreshExperimentalOptions();
+   if (FileDropOptions.Visibility != Visibility.Visible) return false;
+   FileDropCheck.BringIntoView();
+   FileDropCheck.Focus();
+   return true;
+  }
+
+  private void RefreshFileDropStatus()
+  {
+   FileDropStatusText.Visibility = RdpFileDropModule.Current.Enabled ? Visibility.Visible : Visibility.Collapsed;
+   FileDropStatusText.Text = RdpFileDropPortal.Status;
   }
 
   private IDisposable? _statusTick;
@@ -544,9 +564,11 @@ namespace SoulLink.Controls
 
   private void FileDrop_Click(object sender, RoutedEventArgs e)
   {
-   if (_loading || !ExperimentalModule.Enabled) return;
+   if (_loading || !RdpFileDropModule.Current.SettingsAvailable) return;
    App.Config.Settings.RdpFileDropEnabled = FileDropCheck.IsChecked == true;
-   Save();
+   ConfigStore.Save(App.Config);
+   App.NotifySettingsChanged();
+   ShowSaved();
   }
   private void Sensitivity_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
   {

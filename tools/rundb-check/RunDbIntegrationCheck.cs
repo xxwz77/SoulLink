@@ -34,6 +34,56 @@ public static class RunDbIntegrationCheck
         if (!ok) fails++;
     }
 
+    private static int CheckTrayRestore()
+    {
+        // Two isolated configurations avoid running a real Windows session scan in this test process.
+        var serviceConfig = typeof(AccountStateCenter).GetField("_timerConfig", BindingFlags.NonPublic | BindingFlags.Static)!;
+        serviceConfig.SetValue(null, new AppConfig());
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var done = new ManualResetEventSlim();
+        int notifications = 0;
+        int uiThread = Environment.CurrentManagedThreadId;
+        int callbackThread = uiThread;
+        void Observer()
+        {
+            callbackThread = Environment.CurrentManagedThreadId;
+            if (Interlocked.Increment(ref notifications) == 1)
+            {
+                entered.Set();
+                release.Wait(TimeSpan.FromSeconds(5));
+                serviceConfig.SetValue(null, new AppConfig());
+            }
+            else
+            {
+                serviceConfig.SetValue(null, null);
+                done.Set();
+            }
+        }
+        AccountStateCenter.Changed += Observer;
+        try
+        {
+            AccountStateCenter.SetUiVisible(false);
+            AccountStateCenter.SetUiVisible(true);
+            if (!entered.Wait(TimeSpan.FromSeconds(5)) || callbackThread == uiThread) return 1;
+            for (int i = 0; i < 20; i++)
+            {
+                AccountStateCenter.SetUiVisible(false);
+                AccountStateCenter.SetUiVisible(true);
+            }
+            release.Set();
+            if (!done.Wait(TimeSpan.FromSeconds(5)) || notifications != 2) return 1;
+            Console.WriteLine("PASS restore returns before a blocked snapshot subscriber, 20 restores coalesced into one follow-up");
+            return 0;
+        }
+        finally
+        {
+            release.Set();
+            serviceConfig.SetValue(null, null);
+            AccountStateCenter.Changed -= Observer;
+        }
+    }
+
     static void UseConfig(string user, int retention)
     {
         var cfg = new AppConfig();
@@ -44,6 +94,9 @@ public static class RunDbIntegrationCheck
 
     public static int Main(string[] args)
     {
+        if (Environment.GetEnvironmentVariable("SOULLINK_LAN_TEST_HELPER") == "1" && args.Length == 0)
+        { Thread.Sleep(TimeSpan.FromSeconds(75)); return 0; }
+        if (args.Length == 2 && args[0] == "lan-agent") return LanAgentRoundTrip.RunAsync(args[1]).GetAwaiter().GetResult();
         string mode = args.Length > 0 ? args[0] : "hostonly";
         try
         {
@@ -53,8 +106,19 @@ public static class RunDbIntegrationCheck
             if (mode == "archive-routes") return ArchiveRoutes();
             if (mode == "db-lifecycle") return DbLifecycle();
             if (mode == "data-center-load") return DataCenterLoad.RunAsync(args.Length > 1 ? int.Parse(args[1]) : 960).GetAwaiter().GetResult();
+            if (mode == "log-hotspot") return DataCenterLoad.RunLogHotspotAsync(int.Parse(args[1])).GetAwaiter().GetResult();
+            if (mode == "mora-hotspot") return DataCenterLoad.RunMoraHotspotAsync(int.Parse(args[1]), false).GetAwaiter().GetResult();
+            if (mode == "inventory-hotspot") return DataCenterLoad.RunInventoryHotspotAsync().GetAwaiter().GetResult();
+            if (mode == "data-revisions") return DataCenterLoad.RunMoraHotspotAsync(4, true).GetAwaiter().GetResult();
             if (mode == "log-pagination") return DataCenterLoad.CheckLogPaginationAsync().GetAwaiter().GetResult();
             if (mode == "binding-access") return BindingAccess();
+            if (mode == "module-layout") return ModuleLayoutCheck.Run();
+            if (mode == "community-sdk") return CommunityDeveloperKitCheck.RunAsync().GetAwaiter().GetResult();
+            if (mode == "flow-delivery") return FlowNotificationDeliveryCheck.RunAsync().GetAwaiter().GetResult();
+            if (mode == "qq-rdp") return QqRdpCommandCheck.RunAsync().GetAwaiter().GetResult();
+            if (mode == "web-cache") return WebIndexCacheCheck.Run(args[1]);
+            if (mode == "stream-buffer") return StreamBufferCheck.Run();
+            if (mode == "tray-restore") return CheckTrayRestore();
             if (mode == "web-access") return WebAccess(args.ElementAtOrDefault(1));
             if (mode == "hostonly") return HostOnly();
             if (mode == "feed") return Feed(args[1], args[2],

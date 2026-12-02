@@ -38,6 +38,7 @@ namespace SoulLink.Views
         private CancellationTokenSource? _cts;
         private CancellationTokenSource? _lookupCts;
         private CancellationTokenSource? _localScanCts;
+        private string _manualSourceAddress = "";
         private int _addAccountRequest;
         private sealed record LocalPackage(string Path)
         {
@@ -49,7 +50,10 @@ namespace SoulLink.Views
         public BgiUpdatePage()
         {
             InitializeComponent();
+            TrustEntries.SelectionChanged += (_, _) => RefreshTrustLogActions();
+            TrustReceived.SelectionChanged += (_, _) => RefreshTrustLogActions();
             CoordinatorAddressBox.Text = App.Config.Settings.BgiCoordinatorUrl;
+            RefreshSavedManualSource();
             BackupUserCheck.IsChecked = App.Config.Settings.BgiBackupUserBeforeUpdate;
             LoadPackageCleanupOption();
             LocalPackageBox.SelectionChanged += (_, _) => UpdateButtonEnabled();
@@ -57,6 +61,11 @@ namespace SoulLink.Views
             UpdateSourceBox.SelectionChanged += (_, _) => RefreshUpdateSource();
             OnlinePackageBox.SelectionChanged += (_, _) => UpdateButtonEnabled();
             CoordinatorAddressBox.TextChanged += (_, _) => InvalidateOnlineVersion("地址已更改，按 Enter 或点击刷新");
+            ManualSourceAddressBox.TextChanged += (_, _) =>
+            {
+                if (SelectedSource == BgiOnlineSources.Source.Manual)
+                    InvalidateOnlineVersion("请保存地址后刷新");
+            };
             CoordinatorAddressBox.KeyDown += async (_, e) =>
             {
                 if (e.Key != Key.Enter) return;
@@ -69,6 +78,7 @@ namespace SoulLink.Views
                 RefreshTrustVisibility();
                 BgiDataCenter.AccountDataChanged += OnSharedDataChanged;
                 MobileUpdateService.SettingsSaved += OnMobileUpdateSettingsSaved;
+                RefreshSavedManualSource();
                 Reload();
                 if (!UsesOnline) _ = RefreshLocalPackagesAsync();
             };
@@ -86,6 +96,7 @@ namespace SoulLink.Views
             Dispatcher.InvokeAsync(() =>
             {
                 if (!IsLoaded || _running) return;
+                RefreshSavedManualSource();
                 BackupUserCheck.IsChecked = App.Config.Settings.BgiBackupUserBeforeUpdate;
                 LoadPackageCleanupOption();
                 Reload();
@@ -480,6 +491,8 @@ namespace SoulLink.Views
             LoadPackageCleanupOption();
             CoordinatorPanel.Visibility = SelectedSource == BgiOnlineSources.Source.Coordinator
                 ? Visibility.Visible : Visibility.Collapsed;
+            ManualSourcePanel.Visibility = SelectedSource == BgiOnlineSources.Source.Manual
+                ? Visibility.Visible : Visibility.Collapsed;
             SubText.Text = UsesOnline ? "查询所选来源的云端版本，下载并校验安装包"
                                      : "把本地更新包解压覆盖到各账号的 BGI 目录";
             InvalidateOnlineVersion("");
@@ -503,13 +516,59 @@ namespace SoulLink.Views
 
         private async void CheckOnlineSource_Click(object sender, RoutedEventArgs e) => await CheckOnlineSourceAsync();
 
+        private void RefreshSavedManualSource()
+        {
+            string address = App.Config.Settings.BgiManualSourceUrl ?? "";
+            if (_manualSourceAddress == address) return;
+            _manualSourceAddress = address;
+            ManualSourceAddressBox.Text = address;
+            if (SelectedSource == BgiOnlineSources.Source.Manual)
+                InvalidateOnlineVersion(address.Length == 0 ? "请保存手动更新源地址" : "地址已更改，可刷新检查");
+        }
+
+        private async void SaveManualSource_Click(object sender, RoutedEventArgs e) => await SaveManualSourceAsync();
+
+        private async void ManualSourceAddress_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key != Key.Enter) return;
+            e.Handled = true;
+            await SaveManualSourceAsync();
+        }
+
+        private async Task SaveManualSourceAsync()
+        {
+            if (_running || SelectedSource != BgiOnlineSources.Source.Manual) return;
+            if (!BgiOnlineSources.TryNormalizeManualSource(ManualSourceAddressBox.Text, requirePublic: false, out var address))
+            {
+                InvalidateOnlineVersion("请输入有效的 HTTP 或 HTTPS 安装包、清单或协调服务器地址");
+                return;
+            }
+
+            var settings = App.Config.Settings;
+            if (settings.BgiManualSourceUrl != address)
+            {
+                settings.BgiManualSourceUrl = address;
+                ConfigStore.Save(App.Config);
+            }
+            _manualSourceAddress = address;
+            ManualSourceAddressBox.Text = address;
+            await CheckOnlineSourceAsync();
+        }
+
         private async Task CheckOnlineSourceAsync()
         {
             var source = SelectedSource;
             if (_running || source == BgiOnlineSources.Source.Local) return;
             InvalidateOnlineVersion("正在查询云端版本…");
-            string coordinator = CoordinatorAddressBox.Text.Trim();
-            if (source == BgiOnlineSources.Source.Coordinator && coordinator.Length == 0)
+            string address = source == BgiOnlineSources.Source.Manual
+                ? App.Config.Settings.BgiManualSourceUrl ?? "" : CoordinatorAddressBox.Text.Trim();
+            if (source == BgiOnlineSources.Source.Manual &&
+                (address.Length == 0 || ManualSourceAddressBox.Text.Trim() != address))
+            {
+                OnlineVersionText.Text = "请先保存手动更新源地址";
+                return;
+            }
+            if (source == BgiOnlineSources.Source.Coordinator && address.Length == 0)
             {
                 OnlineVersionText.Text = "请填写 BGI 协调服务器地址";
                 return;
@@ -519,20 +578,21 @@ namespace SoulLink.Views
             _lookupCts = lookup;
             try
             {
-                var versions = await BgiOnlineSources.GetCatalogAsync(source, coordinator, lookup.Token);
+                var versions = await BgiOnlineSources.GetCatalogAsync(source, address, lookup.Token);
                 if (_lookupCts != lookup) return;
                 if (versions.Count == 0)
                 {
                     OnlineVersionText.Text = "此来源暂无可下载的云端版本";
                     return;
                 }
-                OnlineVersionText.Text = "最新云端版本 " + versions[0].Version;
+                OnlineVersionText.Text = source == BgiOnlineSources.Source.Manual
+                    ? "可下载 · " + versions[0].Name : "最新云端版本 " + versions[0].Version;
                 OnlinePackageBox.ItemsSource = versions;
                 OnlinePackageBox.SelectedIndex = 0;
                 OnlinePackageBox.Visibility = Visibility.Visible;
-                if (source == BgiOnlineSources.Source.Coordinator && App.Config.Settings.BgiCoordinatorUrl != coordinator)
+                if (source == BgiOnlineSources.Source.Coordinator && App.Config.Settings.BgiCoordinatorUrl != address)
                 {
-                    App.Config.Settings.BgiCoordinatorUrl = coordinator;
+                    App.Config.Settings.BgiCoordinatorUrl = address;
                     ConfigStore.Save(App.Config);
                 }
             }
@@ -759,6 +819,7 @@ namespace SoulLink.Views
                 {
                     string accounts = string.Join("、", targets.Select(target => target.UserName));
                     var notices = new List<string>();
+                    if (SelectedSource == BgiOnlineSources.Source.Manual) notices.Add("请确认手动更新源由可信发布者提供。");
                     if (startsTask) notices.Add("安装包验证通过后，会关闭选择自动启动任务的 BGI，并在更新成功后执行其设置。");
                     if (list.Any(t => !t.AfterUpdate.StartsTask)) notices.Add("选择「不启动」的账号请先退出 BGI。");
                     string stopNotice = string.Join("\n", notices);
@@ -878,6 +939,7 @@ namespace SoulLink.Views
         private void SetRunning(bool running)
         {
             _running = running;
+            if (!running) RefreshSavedManualSource();
             UpdateButtonEnabled();
             BtnCancel.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
             UpdateSourceBox.IsEnabled = !running;

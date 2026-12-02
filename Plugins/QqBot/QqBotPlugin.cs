@@ -12,7 +12,7 @@ namespace SoulLink.Plugins.QqBot;
 
 internal sealed record Notice(string User,string Title,string Body);
 
-public sealed class QqBotPlugin : ISessionPictureMessenger
+public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationChannel
 {
     private readonly Dictionary<string,BotSession> _bots = new();
     private CancellationTokenSource? _stop;
@@ -27,6 +27,7 @@ public sealed class QqBotPlugin : ISessionPictureMessenger
     private string _path = "";
     internal event Action? Changed;
     public string Id => "qq-bot";
+    public bool SupportsFlowScreenshot => true;
     public void Start()
     {
         if (_stop != null) return;
@@ -114,6 +115,34 @@ public sealed class QqBotPlugin : ISessionPictureMessenger
     public void SetLobbyViewActive(FrameworkElement view,bool active)
     { if (view is QqBotView editor) editor.SetActive(active); }
 
+    internal async Task<bool> SyncShortcutMenuAsync(BotConfig expected, CancellationToken request)
+    {
+        if (!TryEnter(out var moduleToken)) throw new InvalidOperationException("QQ 模块正在停止或更新。");
+        try
+        {
+            if (!expected.ReceivesCommands || FindExpected(expected.AppId, expected) is not { } bot)
+                throw new InvalidOperationException("请先启用并保存机器人的 QQ 私聊指令。");
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(request, moduleToken);
+            return await bot.SyncShortcutMenuAsync(expected, lifetime.Token);
+        }
+        finally { Leave(); }
+    }
+
+    internal async Task<bool> SyncGroupPanelAsync(BotConfig expected, QqDestination group, CancellationToken request)
+    {
+        if (!TryEnter(out var moduleToken)) throw new InvalidOperationException("QQ 模块正在停止或更新。");
+        try
+        {
+            if (!expected.GroupCommandsEnabled || group.Kind != QqDestinationKind.Group || !group.IsValid
+                || !expected.Bindings.Any(binding => binding.Recipient == group)
+                || FindExpected(expected.AppId, expected) is not { } bot)
+                throw new InvalidOperationException("请先启用并保存 QQ 群聊指令及所选群的绑定。");
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(request, moduleToken);
+            return await bot.SyncGroupPanelAsync(expected, group, lifetime.Token);
+        }
+        finally { Leave(); }
+    }
+
     internal BotSession[] Bots => _bots.Values.ToArray();
     private void Attach(BotConfig config)
     {
@@ -172,28 +201,36 @@ public sealed class QqBotPlugin : ISessionPictureMessenger
         return old;
     }
     internal async Task SaveAsync(string appId,string newSecret,int port,bool webhook,Grant[] grants,
-        NotificationBinding[] bindings,BotConfig? expected)
+        NotificationBinding[] bindings,bool groupWebhook,GroupRdpGrant[] groupGrants,BotConfig? expected)
     {
         if (_stop == null || _stop.IsCancellationRequested) throw new InvalidOperationException("请重新打开模块。");
         if (_editing || _suspended) throw new InvalidOperationException("正在保存或更新模块。");
         if (appId.Length is < 1 or > 32 || !appId.All(char.IsAsciiDigit)) throw new ArgumentException("请填写数字 AppID。");
         if (newSecret.Length > 512) throw new ArgumentException("QQ AppSecret 无效。");
-        if (webhook && port is < 1024 or > 65535) throw new ArgumentException("请填写 1024–65535 范围内的本机端口。");
-        if (webhook && _bots.Values.Any(b => b.Config.AppId != appId && b.Config.ReceivesCommands && b.Config.Port == port))
-            throw new ArgumentException("启用 QQ 私聊指令的机器人需要独立的本机端口。");
+        bool usesWebhook = webhook || groupWebhook;
+        if (usesWebhook && port is < 1024 or > 65535) throw new ArgumentException("请填写 1024–65535 范围内的本机端口。");
+        if (usesWebhook && _bots.Values.Any(b => b.Config.AppId != appId && b.Config.UsesWebhook && b.Config.Port == port))
+            throw new ArgumentException("启用 QQ 指令的机器人需要独立的本机端口。");
         var old = FindExpected(appId,expected);
         if (bindings.Any(b => !b.Recipient.IsValid || b.AccountFilter.Length > 128 || b.AccountFilter.Any(char.IsControl)))
             throw new ArgumentException("通知接收方或账号筛选无效。");
+        var groups = bindings.Where(b => b.Recipient.Kind == QqDestinationKind.Group)
+            .Select(b => b.Recipient.OpenId).ToHashSet(StringComparer.Ordinal);
+        var grantKeys = new HashSet<(string Group, string Member, string Target)>();
+        if (groupGrants.Any(grant => !groups.Contains(grant.GroupOpenId) || !QqTransport.ValidOpenId(grant.MemberOpenId) ||
+            grant.TargetId == QuickActionPlan.PrimaryId || string.IsNullOrWhiteSpace(grant.TargetId) ||
+            string.IsNullOrWhiteSpace(grant.TargetUser) || !grantKeys.Add((grant.GroupOpenId, grant.MemberOpenId, grant.TargetId))))
+            throw new ArgumentException("群聊授权须指定已绑定群、有效的群内成员 OpenID 和 RDP 会话。");
         var secret = newSecret.Length == 0 ? old?.Config.Secret : SecretBox.Protect(newSecret);
         if (string.IsNullOrWhiteSpace(secret)) throw new ArgumentException("请填写机器人的 AppSecret。");
-        var next = new BotConfig(appId,secret,port,grants,webhook,bindings);
+        var next = new BotConfig(appId,secret,port,grants,webhook,bindings,groupWebhook,groupGrants);
         var configs = Bots.Select(b => b.Config).Where(c => c.AppId != appId).Append(next).ToArray();
         _editing=true;
         try
         {
             Persist(configs);
             if (old is { Started:true } && old.Config.Port == port && old.Config.Secret == secret &&
-                old.Config.ReceivesCommands == webhook) old.Update(next);
+                old.Config.UsesWebhook == usesWebhook) old.Update(next);
             else
             {
                 if (old != null) { _bots.Remove(appId); await old.StopAsync(); }
@@ -259,6 +296,49 @@ public sealed class QqBotPlugin : ISessionPictureMessenger
     {
         if (!TryEnter()) return new(false,"机器人暂停接收新任务。");
         try { return await SendToRecipientsAsync(accountId).ConfigureAwait(false); }
+        finally { Leave(); }
+    }
+
+    public async Task<DesktopPluginOperationResult> SendFlowNotificationAsync(string accountId, string title, string body,
+        byte[]? screenshot, CancellationToken cancellationToken)
+    {
+        if (!TryEnter(out var moduleToken)) return new(false, "QQ 模块已停用或正在更新。");
+        try
+        {
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, moduleToken);
+            lifetime.CancelAfter(TimeSpan.FromSeconds(60));
+            var ct = lifetime.Token;
+            ct.ThrowIfCancellationRequested();
+            string text = body.Length == 0 ? "" : title + "\n" + body;
+            if (text.Length > QqTransport.MaximumTextLength)
+                return new(false, $"通知文字超过 QQ 的 {QqTransport.MaximumTextLength} 字符限制，未发送。");
+            if (screenshot != null && !QqTransport.IsSupportedImage(screenshot))
+                return new(false, "QQ 截图须为 5 MB 内的 JPEG，未发送。");
+            if (text.Length == 0 && screenshot == null) return new(false, "QQ 通知没有可发送内容。");
+
+            var target = ModuleMessaging.Targets().SingleOrDefault(target => target.Id == accountId);
+            if (target == null) return new(false, "QQ 通知的目标会话不可用。");
+            var bots = await Application.Current.Dispatcher.InvokeAsync(() => Bots);
+            var plans = bots.Select(bot => (Bot: bot, Recipients: bot.FlowRecipients(target, text.Length != 0, screenshot != null))).ToArray();
+            if (text.Length != 0 && plans.All(plan => plan.Recipients.Text.Length == 0))
+                return new(false, "此会话没有允许通知的 QQ 接收方。");
+            if (screenshot != null && plans.All(plan => plan.Recipients.Images.Length == 0))
+                return new(false, "此会话没有启用自动化截图的 QQ 接收人。");
+
+            int texts = 0, images = 0, failed = 0;
+            foreach (var (bot, recipients) in plans)
+            {
+                var result = await bot.SendFlowNotificationAsync(target, recipients, text, screenshot, ct).ConfigureAwait(false);
+                texts += result.Text;
+                images += result.Images;
+                failed += result.Failed;
+            }
+            return new(failed == 0, $"QQ 已提交文本 {texts} 条、截图 {images} 张，失败 {failed} 条。");
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return new(false, "QQ 通知超时或模块已停用，未确认全部送达。");
+        }
         finally { Leave(); }
     }
     private async Task<DesktopPluginOperationResult> SendToRecipientsAsync(string accountId)

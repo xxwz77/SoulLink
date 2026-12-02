@@ -5,6 +5,7 @@ namespace SoulLink.Plugins.Notifications;
 
 internal static class ChannelProvider
 {
+    internal const int MaxFlowScreenshotBytes = 0;
     public static string Id => "notify-gotify";
     public static string Name => "Gotify";
     public static ChannelField[] Fields =>

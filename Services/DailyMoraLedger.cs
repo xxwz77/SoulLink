@@ -266,17 +266,112 @@ internal static class DailyMoraLedger
     internal static async Task<Dictionary<(string Account, string Role), Composition>?> QueryDiaryCompositionsAsync(
         IReadOnlyList<(string Account, string Role)> accounts, DateTime day)
     {
+        var scopes = accounts.Distinct().ToArray();
+        if (scopes.Length == 0) return [];
+        var store = MiyousheStore.Shared;
+        var users = scopes.Select(scope => scope.Account).Distinct(StringComparer.Ordinal).ToArray();
+        var diaryRevisionTask = store.ReadDiaryRevisionsAsync(scopes);
+        var runRevisionTask = RunRecordStore.ReadMoraRevisionsAsync(users);
+        await Task.WhenAll(diaryRevisionTask, runRevisionTask).ConfigureAwait(false);
+        var diaryRevisions = await diaryRevisionTask.ConfigureAwait(false);
+        var runRevisions = await runRevisionTask.ConfigureAwait(false);
+        if (diaryRevisions == null || runRevisions == null)
+            return (await ReadDiaryCompositionsAsync(store, scopes, day, null).ConfigureAwait(false))?.Results;
+
+        int nativeDays = DateTime.Today > day.Date ? 2 : 1;
+        var tasks = scopes.Select(scope =>
+        {
+            string? run = CurrentRun(scope.Account);
+            var key = new CompositionCacheKey(store, scope.Account, scope.Role, day.Date, nativeDays,
+                DayRange(day, DogfoodRecordReader.DayBoundaryHour).Start,
+                diaryRevisions[scope], runRevisions[scope.Account], run);
+            return ReadCachedCompositionAsync(scope, key);
+        }).ToArray();
+        var values = await Task.WhenAll(tasks).ConfigureAwait(false);
+        if (values.Any(value => value == null)) return null;
+        var result = new Dictionary<(string Account, string Role), Composition>();
+        for (int i = 0; i < scopes.Length; i++)
+            if (values[i]!.Value is { } value) result[scopes[i]] = value;
+        return result;
+    }
+
+    private sealed record CompositionCacheKey(MiyousheStore Store, string Account, string Role, DateTime Day, int NativeDays, long BusinessStart,
+        MiyousheStore.DiaryRevision Diary, RunRecordStore.MoraRevision Run, string? CurrentRun);
+    private sealed record CompositionRead(Composition? Value, bool Cacheable);
+    private sealed record CompositionBatch(Dictionary<(string Account, string Role), Composition> Results, bool Cacheable);
+    private static readonly Lock CompositionGate = new();
+    private static readonly Dictionary<CompositionCacheKey, Lazy<Task<CompositionRead?>>> Compositions = new();
+    private const int CompositionCapacity = 64;
+
+    private static string? CurrentRun(string account) =>
+        BgiLogCenter.CurrentRunForDisplay(AccountStateCenter.GetByUser(account))?.RunId;
+
+    private static async Task<CompositionRead?> ReadCachedCompositionAsync((string Account, string Role) scope, CompositionCacheKey key)
+    {
+        Lazy<Task<CompositionRead?>> pending;
+        lock (CompositionGate)
+        {
+            if (!Compositions.TryGetValue(key, out pending!))
+            {
+                if (Compositions.Count >= CompositionCapacity)
+                {
+                    var evict = Compositions.FirstOrDefault(pair => pair.Value.IsValueCreated && pair.Value.Value.IsCompleted);
+                    if (evict.Key != null) Compositions.Remove(evict.Key);
+                }
+                pending = new(() => ReadVerifiedCompositionAsync(scope, key));
+                if (Compositions.Count < CompositionCapacity) Compositions.Add(key, pending);
+            }
+        }
+        CompositionRead? result = null;
+        try
+        {
+            result = await pending.Value.ConfigureAwait(false);
+            return result;
+        }
+        finally
+        {
+            if (result?.Cacheable != true)
+            {
+                lock (CompositionGate)
+                    if (Compositions.TryGetValue(key, out var existing) && ReferenceEquals(existing, pending))
+                        Compositions.Remove(key);
+            }
+        }
+    }
+
+    private static async Task<CompositionRead?> ReadVerifiedCompositionAsync((string Account, string Role) scope,
+        CompositionCacheKey key)
+    {
+        var batch = await ReadDiaryCompositionsAsync(key.Store, [scope], key.Day, key).ConfigureAwait(false);
+        if (batch == null) return null;
+        var composition = batch.Results.GetValueOrDefault(scope);
+        if (!batch.Cacheable || composition?.Entries.Count > 4096)
+            return new(composition, false);
+
+        // The queries below can span both stores. Cache only a result bracketed by the
+        // same committed revisions on each store and the same volatile active-run hint.
+        var diary = key.Store.ReadDiaryRevisionsAsync([scope]);
+        var run = RunRecordStore.ReadMoraRevisionsAsync([scope.Account]);
+        await Task.WhenAll(diary, run).ConfigureAwait(false);
+        return new(composition, (await diary.ConfigureAwait(false))?.GetValueOrDefault(scope) == key.Diary &&
+            (await run.ConfigureAwait(false))?.GetValueOrDefault(scope.Account) == key.Run &&
+            CurrentRun(scope.Account) == key.CurrentRun);
+    }
+
+    private static async Task<CompositionBatch?> ReadDiaryCompositionsAsync(MiyousheStore store,
+        IReadOnlyList<(string Account, string Role)> accounts, DateTime day, CompositionCacheKey? scope)
+    {
         var (lo, hi) = DayRange(day, DogfoodRecordReader.DayBoundaryHour);
         var (diaryStart, diaryEnd) = DiaryDayRange(day);
         var (_, endFollowingDay) = DiaryDayRange(day.AddDays(1));
-        var data = await MiyousheStore.Shared.RunAsync<Dictionary<(string Account, string Role), (Composition, List<Entry>)>?>(db =>
+        var data = await store.RunAsync<Dictionary<(string Account, string Role), (Composition, List<Entry>)>?>(db =>
         {
             using var cmd = db.CreateCommand();
-            cmd.CommandText = @"WITH daily AS (SELECT rowid,account,game_uid,num,ts_ms,action,single_mora,count,action_id,time_text,pull_confirmed
+            cmd.CommandText = @"WITH daily AS (SELECT rowid,account,game_uid,region,num,ts_ms,action,single_mora,count,action_id,time_text,pull_confirmed
                     FROM my_ledger_entry WHERE " + DayEntries + @"),
-                diary_details AS (SELECT game_uid,SUM(num) AS amount,COUNT(*) AS records,COUNT(*)-COUNT(num) AS missing
+                diary_details AS (SELECT game_uid,region,SUM(num) AS amount,COUNT(*) AS records,COUNT(*)-COUNT(num) AS missing
                     FROM my_ledger_entry WHERE account=$a COLLATE NOCASE AND kind=2
-                      AND ts_ms >= $diaryStart AND ts_ms < $diaryEnd GROUP BY game_uid),
+                      AND ts_ms >= $diaryStart AND ts_ms < $diaryEnd GROUP BY game_uid,region),
                 official AS (SELECT game_uid,mora,primogems,fetched_at_ms,raw_json,day=$day AS matches_day FROM my_ledger_day
                     WHERE account=$a COLLATE NOCASE AND day IN ($day,$tomorrow) AND source='ys_ledger/monthInfo'
                         AND (mora IS NOT NULL OR primogems IS NOT NULL)
@@ -286,19 +381,29 @@ internal static class DailyMoraLedger
                     UNION SELECT game_uid FROM diary_details WHERE game_uid<>''
                     UNION SELECT game_uid FROM official WHERE game_uid<>''),
                 selected(uid) AS (SELECT COALESCE(NULLIF($uid,''),(SELECT MIN(game_uid) FROM roles HAVING COUNT(*)=1))),
+                selected_region(region) AS (SELECT COALESCE(NULLIF($region,''),
+                    (SELECT region FROM my_role WHERE account=$a COLLATE NOCASE AND game_uid=(SELECT uid FROM selected)
+                        AND region<>'' ORDER BY fetched_at_ms DESC,region LIMIT 1),
+                    (SELECT CASE WHEN COUNT(*)<=1 THEN COALESCE(MIN(region),'') END FROM
+                        (SELECT DISTINCT region FROM my_ledger_entry WHERE account=$a COLLATE NOCASE
+                         AND game_uid=(SELECT uid FROM selected) AND region<>'' LIMIT 2)))),
                 ledger_roles AS (SELECT DISTINCT game_uid FROM my_ledger_entry WHERE account=$a COLLATE NOCASE)
                 SELECT 0 AS source,mora,fetched_at_ms AS ts_ms,raw_json,NULL,NULL,0 AS rowid,NULL,NULL,0,0,matches_day,primogems
-                FROM official WHERE game_uid=(SELECT uid FROM selected)
+                FROM official WHERE game_uid=(SELECT uid FROM selected) AND (SELECT region FROM selected_region) IS NOT NULL
                 UNION ALL
                 SELECT 1,d.num,d.ts_ms,d.action,d.single_mora,d.count,d.rowid,d.game_uid,d.time_text,d.action_id,d.pull_confirmed,
                     (SELECT count(*) FROM ledger_roles)=1 AND (d.game_uid=$uid OR (SELECT count(*) FROM roles)=1),NULL FROM daily d
                 WHERE d.game_uid=(SELECT uid FROM selected)
+                    AND (d.region='' OR (SELECT region FROM selected_region) IN ('',d.region))
                 UNION ALL
-                SELECT 2,amount,0,NULL,records,missing,0,NULL,NULL,0,0,0,NULL
+                SELECT 2,SUM(amount),0,NULL,SUM(records),SUM(missing),0,NULL,NULL,0,0,0,NULL
                 FROM diary_details WHERE game_uid=(SELECT uid FROM selected)
+                    AND (region='' OR (SELECT region FROM selected_region) IN ('',region))
+                GROUP BY game_uid
                 ORDER BY source,ts_ms DESC,rowid DESC";
             var accountParam = cmd.Parameters.AddWithValue("$a", "");
             var roleParam = cmd.Parameters.AddWithValue("$uid", "");
+            cmd.Parameters.AddWithValue("$region", scope?.Diary.Region ?? "");
             cmd.Parameters.AddWithValue("$lo", lo);
             cmd.Parameters.AddWithValue("$hi", hi);
             cmd.Parameters.AddWithValue("$diaryStart", diaryStart);
@@ -377,12 +482,14 @@ internal static class DailyMoraLedger
                     amounts[(int)kind], counts[(int)kind], monsters[(int)kind])).ToArray();
                 var tiers = eliteTiers.OrderByDescending(pair => pair.Key)
                     .Select(pair => new EliteTier(pair.Key, pair.Value)).ToArray();
-                compositions[account] = (new(total, recorded, missing, parts, entries, tiers, primogems, naturalDayDetails), receipts);
+                compositions[account] = (new(total, recorded, missing, Array.AsReadOnly(parts), entries.AsReadOnly(),
+                    Array.AsReadOnly(tiers), primogems, naturalDayDetails), receipts);
             }
             return compositions;
         }, null).ConfigureAwait(false);
         if (data == null) return null;
         var result = new Dictionary<(string Account, string Role), Composition>();
+        bool cacheable = true;
         foreach (var (account, (composition, entries)) in data)
         {
             var categories = new Dictionary<int, IncomeKind>();
@@ -392,7 +499,9 @@ internal static class DailyMoraLedger
             if (entries.Any(entry => entry.CanAttribute && BgiNativeTasks.IsVerifiedOtherReceipt(entry))
                 && entries.Any(entry => entry.CanAttribute && BgiNativeTasks.RewardKind(entry.Action) != BgiNativeTasks.ClaimKind.None))
             {
-                int days = DateTime.Today > day.Date ? 2 : 1;
+                // Native-task attribution can depend on a log file that has not been committed to the run store yet.
+                cacheable = false;
+                int days = scope?.NativeDays ?? (DateTime.Today > day.Date ? 2 : 1);
                 var taskRuns = await BgiNativeTasks.QueryDaysAsync(account.Account, day.Date.AddDays(days - 1), days).ConfigureAwait(false);
                 taskLinks = BgiNativeTasks.MatchRewards(entries, taskRuns);
                 foreach (int index in taskLinks.Keys)
@@ -406,10 +515,11 @@ internal static class DailyMoraLedger
             if (hasChest || jars.Length > 0 || routeSensitiveKills.Length > 0)
             {
                 string? currentRunId = routeSensitiveKills.Length == 0 ? null :
-                    BgiLogCenter.CurrentRunForDisplay(AccountStateCenter.GetByUser(account.Account))?.RunId;
+                    scope == null ? CurrentRun(account.Account) : scope.CurrentRun;
                 var windows = await RunRecordStore.QueryLedgerWindowsAsync(account.Account, lo, hi,
                     forIncrementalLinker: true, includeDogfood: hasChest,
                     currentRunId: currentRunId, includeRunHistory: routeSensitiveKills.Length > 0).ConfigureAwait(false);
+                cacheable &= windows != null;
                 if (windows != null && hasChest)
                     foreach (int index in MoraDogfoodIncome.Match(entries, windows, lo, hi).Keys)
                         categories[index] = IncomeKind.Dogfood;
@@ -440,7 +550,7 @@ internal static class DailyMoraLedger
             result[account] = categories.Count == 0 && additionalEliteMonsters == 0 ? composition
                 : MoveIncome(composition, categories, jarRouteNames, additionalEliteMonsters);
         }
-        return result;
+        return new(result, cacheable);
     }
 
     private static Composition MoveIncome(Composition composition, Dictionary<int, IncomeKind> categories,
@@ -461,7 +571,7 @@ internal static class DailyMoraLedger
         int eliteIndex = (int)IncomeKind.Elite;
         var elite = parts[eliteIndex];
         parts[eliteIndex] = elite with { MonsterCount = elite.MonsterCount + additionalEliteMonsters };
-        return composition with { Parts = parts, Entries = entries };
+        return composition with { Parts = Array.AsReadOnly(parts), Entries = Array.AsReadOnly(entries) };
     }
 
     private static (IncomeKind Kind, long? EliteTier, int MonsterCount) Categorize(string action, long? single,

@@ -1,0 +1,386 @@
+using SoulLink.Models;
+using SoulLink.Services;
+using System.Text.Json;
+
+string temporary = Directory.CreateTempSubdirectory("SoulLink-QuickActionTea-").FullName;
+try
+{
+    string executable = Path.Combine(temporary, "BetterGI.exe");
+    File.WriteAllText(executable, "inert test placeholder");
+    var account = new Account { Id = "fixture", UserName = Environment.UserName, SessionId = 42 };
+    var cfg = new AppConfig { Accounts = [account] };
+    var action = new ActionItem { AccountId = account.Id, ExePath = executable,
+        Arguments = "--startOneDragon \"中文 计划\"" };
+
+    cfg.Settings.StandaloneDepart = BgiQueueMode.AfterGroup;
+    Check((await ActionService.ExecuteAsync(action, cfg)).Ok, "lobby shortcut with its own default Off");
+    Expect("direct:42:--startOneDragon \"中文 计划\"");
+    Check(cfg.Settings.StandaloneDepart == BgiQueueMode.AfterGroup, "legacy standalone departure mode is preserved");
+
+    var legacy = JsonSerializer.Deserialize<ActionItem>("{\"UseBgiSessionAgent\":true,\"BgiSessionRunAsAdmin\":true," +
+        JsonSerializer.Serialize(action, new JsonSerializerOptions
+        { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault })[1..])!;
+    Check((await ActionService.ExecuteAsync(legacy, cfg)).Ok, "removed DEV fields return to normal launch");
+    Expect("direct:42:--startOneDragon \"中文 计划\"");
+    ExpectModes(ProgramLaunchMode.Explorer, ProgramLaunchMode.Explorer);
+    Check((await ActionService.ExecuteAutomationActionAsync(action, cfg)).Ok, "local automation requests focus");
+    Expect("direct-focus:42:--startOneDragon \"中文 计划\"");
+    Fixture.SubmittedOnly = true;
+    var submission = await ActionService.ExecuteAsync(action, cfg);
+    Check(submission.Ok && submission.AffectedCount == 0 && submission.Message == "submitted by Explorer" &&
+        submission.Command.StartsWith("资源管理器 →", StringComparison.Ordinal), "an Explorer receipt without a PID is presented as a submission");
+    Fixture.SubmittedOnly = false;
+    Expect("direct:42:--startOneDragon \"中文 计划\"");
+    ExpectModes(ProgramLaunchMode.Explorer, ProgramLaunchMode.Explorer);
+
+    action.Arguments = "";
+    Fixture.UseDesktopHelper = true;
+    Check((await ActionService.ExecuteQuickActionAsync(action, cfg, bringToForeground: true)).Ok,
+        "local saved shortcut may take the target helper route");
+    Expect("helper:42");
+    action.LaunchMode = ProgramLaunchMode.HiddenBat;
+    Check((await ActionService.ExecuteQuickActionAsync(action, cfg, bringToForeground: true)).Ok,
+        "hidden BAT bypasses the Explorer-only target helper");
+    Expect("direct-focus:42:");
+    ExpectModes(ProgramLaunchMode.HiddenBat);
+    action.LaunchMode = ProgramLaunchMode.Explorer;
+    action.StopBgiFirst = true;
+    Fixture.HelperFails = true;
+    Check(!(await ActionService.ExecuteQuickActionAsync(action, cfg, bringToForeground: true)).Ok,
+        "unknown helper dispatch is surfaced without a regular launch retry");
+    Expect("prepare:42", "helper:42");
+    action.StopBgiFirst = false;
+    action.Arguments = "--startOneDragon \"中文 计划\"";
+    Check((await ActionService.ExecuteAutomationActionAsync(action, cfg)).Ok, "automation keeps its original dispatcher");
+    Expect("direct-focus:42:--startOneDragon \"中文 计划\"");
+    Check((await ActionService.ExecuteQuickActionAsync(action, cfg)).Ok,
+        "a background quick action cannot take the desktop helper route");
+    Expect("direct:42:--startOneDragon \"中文 计划\"");
+    ExpectModes(ProgramLaunchMode.Explorer, ProgramLaunchMode.Explorer);
+    Fixture.UseDesktopHelper = false;
+
+    cfg.Settings.StandaloneDepart = BgiQueueMode.Off;
+    action.BgiQueueMode = BgiQueueMode.Preempt;
+    action.LaunchMode = ProgramLaunchMode.HiddenBat;
+    Check((await ActionService.ExecuteAsync(action, cfg)).Ok, "lobby shortcut with its own Tea helper enabled");
+    Expect("tea:42:中文 计划");
+    Check(cfg.Settings.StandaloneDepart == BgiQueueMode.Off, "shortcut did not alter standalone departure preference");
+    Check((await ActionService.SubmitBgiTasksAsync(42, executable, null, ["standalone group"])).Ok,
+        "standalone departure retains a separate submission entry");
+    Expect("tea:42:standalone group");
+    ExpectModes();
+
+    var direct = new ActionItem { AccountId = QuickActionPlan.PrimaryId, ExePath = executable,
+        Arguments = "--startGroups \"direct group\"" };
+    var tea = new ActionItem { AccountId = QuickActionPlan.PrimaryId, ExePath = executable,
+        Arguments = "--startGroups \"tea group\"", BgiQueueMode = BgiQueueMode.Preempt };
+    string ordinary = Path.Combine(temporary, "ordinary.exe");
+    File.WriteAllText(ordinary, "inert test placeholder");
+    var restart = new ActionItem { AccountId = QuickActionPlan.PrimaryId, ExePath = ordinary,
+        Arguments = "--ordinary", Kind = ActionKind.Restart, LaunchMode = ProgramLaunchMode.HiddenBat };
+    var batch = new ActionItem { Steps = [direct, tea, restart], BgiQueueMode = BgiQueueMode.Queue };
+    Check((await ActionService.ExecuteQuickActionAsync(batch, cfg, bringToForeground: true)).Ok,
+        "local batch executes each step with its own setting, including restart");
+    Expect("direct-focus:77:--startGroups \"direct group\"", "tea:77:tea group", "direct-focus:77:--ordinary");
+    ExpectModes(ProgramLaunchMode.Explorer, ProgramLaunchMode.HiddenBat);
+    Fixture.UseDesktopHelper = true;
+    Check((await ActionService.ExecuteQuickActionAsync(direct, cfg, authorize: () => true, bringToForeground: true)).Ok,
+        "delegated quick action execution cannot take the desktop helper route or request focus");
+    Expect("direct:77:--startGroups \"direct group\"");
+    ExpectModes(ProgramLaunchMode.Explorer);
+    Fixture.UseDesktopHelper = false;
+
+    restart.LaunchMode = (ProgramLaunchMode)123;
+    Check(!(await ActionService.ExecuteQuickActionAsync(restart, cfg, bringToForeground: true)).Ok,
+        "invalid mode is rejected before restart dispatch");
+    Expect();
+    ExpectModes();
+
+    action.Arguments = "--startGroups first second";
+    Check(!(await ActionService.ExecuteAsync(action, cfg)).Ok, "Tea helper rejects multiple groups");
+    Expect();
+    action.Arguments = "start";
+    Check(!(await ActionService.ExecuteAsync(action, cfg)).Ok, "Tea helper requires a named task");
+    Expect();
+    action.Arguments = "--startOneDragon fixture";
+    action.Kind = ActionKind.Close;
+    Check(!(await ActionService.ExecuteAsync(action, cfg)).Ok, "Tea helper is available only for opening a named task");
+    Expect();
+    action.Kind = ActionKind.Launch;
+    action.BgiQueueMode = (BgiQueueMode)123;
+    Check(!(await ActionService.ExecuteAsync(action, cfg)).Ok, "undefined settings cannot implicitly activate Tea");
+    Expect();
+    action.BgiQueueMode = BgiQueueMode.Preempt;
+    account.RdpHost = "not-the-host.invalid";
+    Check(!(await ActionService.ExecuteAsync(action, cfg)).Ok, "Tea helper is unavailable for an external RDP host");
+    Expect();
+    action.BgiQueueMode = BgiQueueMode.Off;
+    action.StopBgiFirst = true;
+    Check(!(await ActionService.ExecuteAsync(action, cfg)).Ok, "an external RDP host cannot prepare a local launch");
+    Expect();
+    action.StopBgiFirst = false;
+    action.BgiQueueMode = BgiQueueMode.Preempt;
+    account.RdpHost = "";
+    account.LanAgentBinding = "paired";
+    Check(!(await ActionService.ExecuteAsync(action, cfg)).Ok, "paired computers do not use the local Tea helper");
+    Expect();
+
+    string script = Path.Combine(temporary, "inert.CMD");
+    File.WriteAllText(script, "inert test placeholder");
+    var batchScript = new ActionItem { AccountId = QuickActionPlan.PrimaryId, ExePath = script };
+    Check((await ActionService.ExecuteQuickActionAsync(batchScript, cfg, bringToForeground: true)).Ok,
+        "a legacy local script uses HiddenBat without asking to focus the interpreter");
+    Expect("direct:77:");
+    ExpectModes(ProgramLaunchMode.HiddenBat);
+    batchScript.Kind = ActionKind.Restart;
+    Check(!(await ActionService.ExecuteQuickActionAsync(batchScript, cfg, bringToForeground: true)).Ok,
+        "a script cannot be restarted as a persistent process");
+    Expect();
+    ExpectModes();
+    batchScript.Kind = ActionKind.Launch;
+    batchScript.AccountId = account.Id;
+    Check(!(await ActionService.ExecuteQuickActionAsync(batchScript, cfg, bringToForeground: true)).Ok,
+        "local script support does not enter the paired LAN dispatcher");
+    Expect();
+    Console.WriteLine("Quick action Tea routing passed with inert files and fake execution boundaries.");
+}
+finally { Directory.Delete(temporary, recursive: true); }
+
+static void Check(bool valid, string description)
+{
+    if (!valid) throw new InvalidOperationException(description);
+}
+
+static void Expect(params string[] calls)
+{
+    Check(Fixture.Calls.SequenceEqual(calls), "unexpected executor calls: " + string.Join(", ", Fixture.Calls));
+    Fixture.Calls.Clear();
+}
+
+static void ExpectModes(params ProgramLaunchMode?[] modes)
+{
+    Check(Fixture.LaunchModes.SequenceEqual(modes), "unexpected launch modes: " + string.Join(", ", Fixture.LaunchModes));
+    Fixture.LaunchModes.Clear();
+}
+
+namespace SoulLink.Models
+{
+    public enum ActionKind { Launch, Close, Restart }
+    public enum ProgramLaunchMode { Explorer, HiddenBat }
+    public sealed class ActionItem
+    {
+        public string AccountId { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string ExePath { get; set; } = "";
+        public string Arguments { get; set; } = "";
+        public ActionKind Kind { get; set; }
+        public ProgramLaunchMode LaunchMode { get; set; }
+        public int DelaySeconds { get; set; }
+        public bool StopBgiFirst { get; set; }
+        public bool CloseGenshin { get; set; }
+        public int StopWaitSeconds { get; set; }
+        public BgiQueueMode BgiQueueMode { get; set; }
+        public List<ActionItem> Steps { get; set; } = [];
+    }
+    public sealed class AppConfig
+    {
+        public List<Account> Accounts { get; set; } = [];
+        public AppSettings Settings { get; } = new();
+    }
+    public sealed class AppSettings
+    {
+        public bool AllowCurrentSessionFallback { get; set; }
+        public bool OnlyAutomationAccounts { get; set; }
+        public BgiQueueMode StandaloneDepart { get; set; }
+    }
+    public sealed class Account
+    {
+        public string Id { get; set; } = "";
+        public string UserName { get; set; } = "";
+        public int SessionId { get; set; }
+        public string RdpHost { get; set; } = "";
+        public string? LanAgentBinding { get; set; }
+    }
+    public sealed class SessionInfo
+    {
+        public int Id { get; set; }
+        public string UserName { get; set; } = "";
+        public string State { get; set; } = "";
+        public string SessionName { get; set; } = "";
+    }
+    public sealed class RemoteProcess
+    {
+        public int Pid { get; set; }
+        public string ExePath { get; set; } = "";
+        public long StartFileTime { get; set; }
+    }
+    public sealed class ExecResult
+    {
+        public bool Ok { get; set; }
+        public string Message { get; set; } = "";
+        public int ExitCode { get; set; }
+        public string Command { get; set; } = "";
+        public long ElapsedMs { get; set; }
+        public int AffectedCount { get; set; }
+        public static ExecResult Fail(string message) => new() { Message = message };
+        public static ExecResult Success(string message) => new() { Ok = true, Message = message };
+    }
+}
+
+namespace SoulLink.Services
+{
+    internal static class Fixture
+    {
+        internal static readonly List<string> Calls = [];
+        internal static readonly List<ProgramLaunchMode?> LaunchModes = [];
+        internal static bool UseDesktopHelper, HelperFails, SubmittedOnly;
+    }
+    internal static class SessionService
+    {
+        internal static string CurrentUser => "primary-fixture";
+        internal static int CurrentSessionId => 77;
+        internal static string BareName(string value) => value.Split('\\')[^1];
+        internal static SessionInfo? Find(IEnumerable<SessionInfo> values, string user)
+            => values.FirstOrDefault(value => value.UserName == user);
+        internal static IEnumerable<SessionInfo> FilterUsers(IEnumerable<SessionInfo> sessions) => sessions;
+        internal static Task<List<SessionInfo>> QueryAsync()
+            => Task.FromResult(new List<SessionInfo> { new() { Id = 42, UserName = Environment.UserName } });
+    }
+    internal static class WtsSessionQuery
+    {
+        internal static (string User, string Domain) AccountForSession(int id)
+            => id == 42 ? (Environment.UserName, Environment.UserDomainName) : ("", "");
+    }
+    internal static class QuickActionPlan
+    {
+        internal const string PrimaryId = "@primary";
+        internal const string AuthorizationChangedMessage = "permission changed";
+        internal sealed record PrimarySession(int Id, string UserName, string OwnerSid);
+        internal static PrimarySession ResolveCurrentPrimarySession() => new(77, "primary-fixture", "fixture-sid");
+        internal static bool IsBatch(ActionItem action) => action.Steps.Count > 0;
+        internal static bool IsAuthorized(Func<bool>? authorize) => authorize?.Invoke() != false;
+        internal static bool MatchesCurrentPrimarySession(int id, string sid) => id == 77 && sid == "fixture-sid";
+        internal static bool MatchesSessionOwner(int _, string __) => false;
+        internal static bool IsPhysicalConsoleSession(int id) => id == 77;
+    }
+    internal static class SystemLauncher
+    {
+        internal record Result(bool Ok, int Pid, string Message, bool ViaBroker, string DispatchRoute = "");
+        internal static void EnablePrivileges() { }
+        internal static bool IsElevated => true;
+        internal static bool IsBatchFile(string? path)
+            => string.Equals(Path.GetExtension(path), ".bat", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(Path.GetExtension(path), ".cmd", StringComparison.OrdinalIgnoreCase);
+        internal static Task<Result> LaunchAsync(int session, string path, string args,
+            string workingDir, CancellationToken ct, string expectedOwnerSid, bool bringToForeground, ProgramLaunchMode? launchMode)
+            => Record(session, args, bringToForeground, launchMode);
+        internal static Task<Result> LaunchQuickActionAsync(int session, string sid, bool primary, string path, string args,
+            string dir, CancellationToken ct, Func<bool>? authorize, bool bringToForeground, ProgramLaunchMode? launchMode)
+            => Record(session, args, bringToForeground, launchMode);
+        private static Task<Result> Record(int session, string args, bool bringToForeground, ProgramLaunchMode? launchMode)
+        {
+            Fixture.Calls.Add($"{(bringToForeground ? "direct-focus" : "direct")}:{session}:{args}");
+            Fixture.LaunchModes.Add(launchMode);
+            if (Fixture.SubmittedOnly) return Task.FromResult(new Result(true, 0, "submitted by Explorer", false, "资源管理器"));
+            return Task.FromResult(new Result(true, 123, "fake launch", false));
+        }
+    }
+    internal static class ProcessService
+    {
+        internal static List<RemoteProcess> List(int _, bool __) => [];
+        internal static List<RemoteProcess> MatchByExe(IEnumerable<RemoteProcess> values, string _) => values.ToList();
+        internal static Task<ExecResult> KillAsync(RemoteProcess _, CancellationToken ct) => throw new NotSupportedException();
+        internal static string Normalize(string path) => path;
+        internal static string FirstLine(string text) => text;
+    }
+    internal static class DesktopBgiLaunch
+    {
+        internal sealed record Route(ActionService.Target Target)
+        {
+            internal Func<bool> Authorized => () => true;
+            internal Task<ExecResult> StartAsync(CancellationToken ct)
+            {
+                Fixture.Calls.Add($"helper:{Target.Session.Id}");
+                return Task.FromResult(Fixture.HelperFails ? ExecResult.Fail("unconfirmed") : ExecResult.Success("fake helper"));
+            }
+        }
+
+        internal static Task<(Route? Route, ExecResult? Error)> PrepareAsync(ActionItem action, AppConfig config, CancellationToken ct)
+        {
+            if (!Fixture.UseDesktopHelper) return Task.FromResult<(Route?, ExecResult?)>(default);
+            var account = config.Accounts.Single(a => a.Id == action.AccountId);
+            return Task.FromResult<(Route?, ExecResult?)>((new Route(new ActionService.Target
+            {
+                Account = account, Session = new SessionInfo { Id = account.SessionId, UserName = account.UserName, State = "Active" }
+            }), null));
+        }
+    }
+    internal static class BrokerSecurity
+    {
+        internal static (int SessionId, string Sid) InspectProcess(int _) => throw new NotSupportedException();
+    }
+    internal static class BrokerProgramProtocol
+    {
+        internal static bool IsOrdinaryExecutable(string _) => false;
+    }
+    internal static class AccountScope
+    {
+        internal static bool Allows(string _, AppConfig __) => true;
+        internal static bool IsAllowed(Account _, AppConfig __) => true;
+        internal static bool IsLanAgentPaired(Account? account) => !string.IsNullOrEmpty(account?.LanAgentBinding);
+    }
+    internal static class LanAgentHost
+    {
+        internal static Task<ExecResult> RunAsync(Account _, ActionItem __, Func<bool>? authorize, CancellationToken ct)
+            => throw new NotSupportedException();
+    }
+    internal static class RdpSessionOperation
+    {
+        internal static bool UsesLocalSession(string? host, bool paired) => !paired && string.IsNullOrEmpty(host);
+    }
+    internal static class BgiStartGuard
+    {
+        internal static Task<ExecResult> BeforeStartAsync(int session, string path, CancellationToken ct, Func<bool>? authorize)
+            => throw new NotSupportedException();
+    }
+    internal static class BgiTaskPreparer
+    {
+        internal static Task<(bool Ok, string Message, string StopMethod)> PrepareAsync(int session, string path, bool stopBgi,
+            bool closeGenshin, int extraWaitSeconds, CancellationToken ct, Func<bool>? authorize)
+        {
+            Fixture.Calls.Add($"prepare:{session}");
+            return Task.FromResult((true, "fake preparation", "fixture"));
+        }
+    }
+    internal static class BgiQueueDispatcher
+    {
+        internal static Task<(bool, string)> SubmitQuickActionAsync(int session, string sid, bool primary, string path,
+            string? dragon, string[] groups, CancellationToken ct, Func<bool>? authorize)
+            => Record(session, dragon ?? groups.Single());
+        internal static Task<(bool, string)> SubmitGroupsAsync(int session, string path, string[] groups,
+            BgiQueueMode mode, CancellationToken ct) => Record(session, groups.Single());
+        internal static Task<(bool, string)> SubmitAsync(int session, string path, string? group, string dragon,
+            BgiQueueMode mode, CancellationToken ct) => Record(session, dragon);
+        private static Task<(bool, string)> Record(int session, string task)
+        {
+            Fixture.Calls.Add($"tea:{session}:{task}");
+            return Task.FromResult((true, "fake Tea receipt"));
+        }
+    }
+    internal enum LogLevel { Info, Error }
+    internal static class LogBus
+    {
+        internal static void Info(string _) { }
+        internal static void Error(string _) { }
+        internal static void Write(LogLevel _, string __, string ___) { }
+    }
+}
+
+namespace SoulLink.Relay
+{
+    internal static class RdpFileDropProtocol
+    {
+        internal static bool IsDrivePath(string path) => path.Length >= 3 && path[1] == ':' && path[2] == '\\';
+        internal static bool IsLocalDrive(string path) => path.Length == 3;
+    }
+}

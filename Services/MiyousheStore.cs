@@ -51,6 +51,7 @@ namespace SoulLink.Services
         private SqliteConnection? _db;
         private bool _warned;
         private bool _healthy;
+        private long _connectionRevision;
         private Exception? _lastFailure;
         internal string LastErrorForTest { get; private set; } = "";        internal bool IsHealthy => _healthy && _db != null;
         internal Exception? LastFailure => _lastFailure;
@@ -103,6 +104,33 @@ namespace SoulLink.Services
             }
             return result;
         }
+
+        internal sealed record DiaryRevision(long Connection, long Revision, string Region);
+
+        internal Task<Dictionary<(string Account, string Role), DiaryRevision>?> ReadDiaryRevisionsAsync(
+            IReadOnlyList<(string Account, string Role)> scopes) =>
+            RunAsync<Dictionary<(string Account, string Role), DiaryRevision>?>(db =>
+            {
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = """
+                    SELECT COALESCE((SELECT revision FROM my_diary_revision WHERE account=$account),0),
+                        COALESCE((SELECT region FROM my_role WHERE account=$account COLLATE NOCASE AND game_uid=$uid
+                            AND region<>'' ORDER BY fetched_at_ms DESC,region LIMIT 1),
+                            (SELECT MIN(region) FROM (SELECT DISTINCT region FROM my_ledger_entry
+                                WHERE account=$account COLLATE NOCASE AND game_uid=$uid AND region<>'' LIMIT 2) HAVING COUNT(*)=1),'');
+                    """;
+                var account = cmd.Parameters.AddWithValue("$account", "");
+                var uid = cmd.Parameters.AddWithValue("$uid", "");
+                var result = new Dictionary<(string Account, string Role), DiaryRevision>();
+                foreach (var scope in scopes)
+                {
+                    account.Value = scope.Account;
+                    uid.Value = scope.Role;
+                    using var reader = cmd.ExecuteReader();
+                    if (reader.Read()) result[scope] = new(_connectionRevision, reader.GetInt64(0), reader.GetString(1));
+                }
+                return result;
+            }, null);
 
         private void EnsureOpen()
         {
@@ -176,6 +204,27 @@ CREATE INDEX IF NOT EXISTS ix_my_sign_date ON my_sign_log(account,sign_date);";
             EnsureColumn("my_ledger_month", "source", "TEXT NOT NULL DEFAULT 'ys_ledger/monthInfo'");
             if (!_migrationChecked) { CopyLegacyFacts(); _migrationChecked=true; }
             MigrateLedgerReceiptTimes();
+            EnsureDiaryRevisions(_db);
+            _connectionRevision++;
+        }
+
+        private static void EnsureDiaryRevisions(SqliteConnection db)
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "CREATE TABLE IF NOT EXISTS my_diary_revision(account TEXT PRIMARY KEY COLLATE NOCASE, revision INTEGER NOT NULL) WITHOUT ROWID;" +
+                "CREATE INDEX IF NOT EXISTS ix_my_entry_role_region ON my_ledger_entry(account COLLATE NOCASE,game_uid,region) WHERE region<>'';";
+            cmd.ExecuteNonQuery();
+            foreach (string table in new[] { "my_role", "my_ledger_entry", "my_ledger_day" })
+            foreach (string operation in new[] { "INSERT", "UPDATE", "DELETE" })
+            {
+                string Bump(string row) => $"INSERT INTO my_diary_revision(account,revision) VALUES({row}.account,1) ON CONFLICT(account) DO UPDATE SET revision=revision+1;";
+                string body = operation == "DELETE" ? Bump("OLD") : Bump("NEW");
+                if (operation == "UPDATE")
+                    body += "INSERT INTO my_diary_revision(account,revision) SELECT OLD.account,1 " +
+                        "WHERE OLD.account<>NEW.account COLLATE NOCASE ON CONFLICT(account) DO UPDATE SET revision=revision+1;";
+                cmd.CommandText = $"CREATE TRIGGER IF NOT EXISTS {table}_diary_{operation} AFTER {operation} ON {table} BEGIN {body} END;";
+                cmd.ExecuteNonQuery();
+            }
         }
 
         private void MigrateLedgerEntryIdentity()

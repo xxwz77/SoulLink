@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Windows;
 using System.Windows.Threading;
+using System.Xml;
 using System.Xml.Linq;
 using Windows.UI.Notifications;
 using ToastXml = Windows.Data.Xml.Dom.XmlDocument;
@@ -11,12 +12,18 @@ namespace SoulLink.Plugins.Notifications;
 
 internal static class ChannelProvider
 {
+    internal const int MaxFlowScreenshotBytes = 0;
     public static string Id => "notify-windows";
     public static string Name => "Windows 通知";
     public static ChannelField[] Fields => [];
 
     public static Task SendAsync(ChannelContext c, string title, string body, CancellationToken ct)
     {
+        if (c.IsFlowNotification)
+        {
+            try { XmlConvert.VerifyXmlChars(title); XmlConvert.VerifyXmlChars(body); }
+            catch (XmlException) { throw new InvalidOperationException("通知包含 Windows 无法显示的字符，未发送。"); }
+        }
         var dispatcher = Application.Current?.Dispatcher
             ?? throw new InvalidOperationException("Windows 通知需要在 SoulLink 桌面会话内运行。");
         return dispatcher.InvokeAsync(() => ShowToast(title, body, ct), DispatcherPriority.Background, ct).Task;

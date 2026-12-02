@@ -14,7 +14,10 @@ using SoulLink.Plugins;
 
 namespace SoulLink.Services;
 
-public sealed record MessagingTarget(string Id, string Name, string User, bool Online);
+public sealed record MessagingTarget(string Id, string Name, string User, bool Online)
+{
+    public string RdpTargetStamp { get; init; } = "";
+}
 public sealed record MessagingAction(string Id, string Name, string[] Targets);
 public interface ISessionPictureMessenger : ISoulLinkDesktopPlugin
 {
@@ -24,6 +27,7 @@ public interface ISessionPictureMessenger : ISoulLinkDesktopPlugin
 /// <summary>通讯模块仅使用已配置的会话与快捷动作，通过工作台的授权检查。</summary>
 public static class ModuleMessaging
 {
+    private static readonly byte[] RdpStampKey = RandomNumberGenerator.GetBytes(32);
     public static CancellationToken AccountLifetime => RemoteLink.DesktopPluginAccountLifetime;
     public static string ProfileKey
     {
@@ -42,6 +46,13 @@ public static class ModuleMessaging
             try { handler(user,title,body); } catch (Exception ex) { App.AppendErrorLog("ModuleMessaging.Notify", ex); }
     }
     internal static Func<string,string,bool,Func<bool>,Task<(bool ok,string msg)>>? SessionOperation;
+    internal sealed record RdpTarget(string Id, string User, string Login, string Host, int Port, int SessionId, string? Binding)
+    {
+        internal static RdpTarget From(Account account) => new(account.Id, account.UserName, account.EffectiveRdpUserName,
+            RdpSessionOperation.NormalizeHost(account.RdpHost), account.RdpPort, account.SessionId, account.LanAgentBinding);
+
+        internal string Stamp() => Convert.ToHexString(HMACSHA256.HashData(RdpStampKey, JsonSerializer.SerializeToUtf8Bytes(this)));
+    }
     public static MessagingTarget[] Targets() => Application.Current.Dispatcher.Invoke(WebServer.MessagingTargets);
     public static MessagingAction[] Actions() => Application.Current.Dispatcher.Invoke(WebServer.MessagingActions);
     public static async Task<string> RunAsync(string id, Func<string,bool> grants, CancellationToken ct)
@@ -49,19 +60,24 @@ public static class ModuleMessaging
 
     public static async Task<string> SetRdpAsync(string id, bool start, Func<bool> grants, CancellationToken ct)
     {
-        var target = Targets().SingleOrDefault(t => t.Id == id);
-        if (target == null || id == PrimarySessionRemote.AccountId || SessionOperation == null)
+        var dispatcher = Application.Current.Dispatcher;
+        var operation = SessionOperation;
+        RdpTarget? Current() => dispatcher.Invoke(() => WebServer.MessagingRdpAccount(id) is { } account ? RdpTarget.From(account) : null);
+        var target = Current();
+        if (target == null || id == PrimarySessionRemote.AccountId || operation == null)
             throw new InvalidOperationException("只能对已授权的 RDP 会话执行此操作。");
-        bool Allowed() => !ct.IsCancellationRequested && grants() && Targets().Any(t => t == target ||
-            t.Id == id && t.User == target.User);
+        bool Allowed() => !ct.IsCancellationRequested && QuickActionPlan.IsAuthorized(grants) && Current() == target;
         if (!Allowed()) throw new InvalidOperationException("会话授权已变更。");
-        var result = await SessionOperation(id,target.User,start,Allowed).ConfigureAwait(false);
+        var result = await operation(id,target.User,start,Allowed).ConfigureAwait(false);
         return result.msg;
     }
 
     public static async Task<byte[]> CaptureAsync(string id, Func<bool> grants, CancellationToken ct)
     {
-        bool Allowed() => !ct.IsCancellationRequested && grants() && Targets().Any(t => t.Id == id);
+        bool Allowed() => !ct.IsCancellationRequested && grants() && Application.Current.Dispatcher.Invoke(() =>
+            !LanAgentHost.IsPaired(id) && WebServer.MessagingTargets().Any(t => t.Id == id));
+        if (Application.Current.Dispatcher.Invoke(() => LanAgentHost.IsPaired(id)))
+            throw new InvalidOperationException("目标在另一台电脑，局域网手动代理尚未提供会话截图。");
         if (!Allowed()) throw new InvalidOperationException("没有该会话的截图权限。");
         var session = Application.Current.Dispatcher.Invoke(() => id == PrimarySessionRemote.AccountId
             ? PrimarySessionRemote.GetTarget()?.SessionId : AccountStateCenter.Get(id)?.SessionId);
@@ -72,12 +88,24 @@ public static class ModuleMessaging
 
 public static partial class WebServer
 {
+    internal static Account? MessagingRdpAccount(string id)
+    {
+        var cfg = App.Config;
+        if (id == PrimarySessionRemote.AccountId) return null;
+        var account = AccountScope.Accounts(cfg).SingleOrDefault(candidate => candidate.Id == id);
+        return account != null && CanMessageRdpAccount(cfg, account) ? account : null;
+    }
+
+    private static bool CanMessageRdpAccount(AppConfig config, Account account) =>
+        WorkbenchCanControl(config, account.Id) && !AccountScope.IsPrimaryUser(account);
+
     internal static MessagingTarget[] MessagingTargets()
     {
         var cfg = App.Config;
-        var targets = AccountScope.Accounts(cfg).Where(a => WorkbenchCanControl(cfg,a.Id) &&
-            !AccountScope.IsPrimaryUser(a.UserName,cfg)).Select(a =>
-            new MessagingTarget(a.Id,a.Caption,a.UserName,AccountStateCenter.Get(a.Id)?.HasSession == true)).ToList();
+        var targets = AccountScope.Accounts(cfg).Where(a => CanMessageRdpAccount(cfg, a)).Select(a =>
+            new MessagingTarget(a.Id, a.Caption, a.UserName, AccountScope.IsLanAgentPaired(a)
+                ? LanAgentHost.Online(a.Id) : AccountStateCenter.Get(a.Id)?.HasSession == true)
+            { RdpTargetStamp = ModuleMessaging.RdpTarget.From(a).Stamp() }).ToList();
         if (WorkbenchPrimary(cfg,true) is { } main)
             targets.Insert(0,new(main.Id,main.Caption,main.UserName,true));
         return targets.ToArray();

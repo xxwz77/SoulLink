@@ -267,7 +267,7 @@ namespace SoulLink.Models
         {
             if (Read(node, out var period) != null) return new(false, false);
             var occurrence = Find(flow, node, period, now, includeFuture: false, previousScan);
-            return new(occurrence.HasValue) { ScheduleDay = occurrence?.BaseDay };
+            return new(occurrence.HasValue) { ScheduleDay = occurrence?.BaseDay, TriggerAt = occurrence?.At };
         }
 
         public static Occurrence? Next(AutomationFlow flow, FlowNode node, DateTime now)

@@ -8,6 +8,7 @@ namespace SoulLink.Plugins.Notifications;
 
 internal static class ChannelProvider
 {
+    internal const int MaxFlowScreenshotBytes = 10 * 1024 * 1024;
     public static string Id => "notify-telegram";
     public static string Name => "Telegram";
     public static ChannelField[] Fields =>
@@ -31,16 +32,16 @@ internal static class ChannelProvider
         var endpoint = GetApiPrefix(c.Get("apiBaseUrl")) + token;
         using var proxyClient = CreateProxyClient(c.Get("proxyUrl"));
         var http = proxyClient ?? c.Http;
-        var message = string.IsNullOrWhiteSpace(body) ? title : title + "\n\n" + body;
+        var message = c.HasBody(body) ? title + "\n\n" + body : title;
         if (string.IsNullOrWhiteSpace(message))
             throw new InvalidOperationException("Telegram 通知内容为空。");
 
-        if (c.Image is { Length: > 0 and <= 10 * 1024 * 1024 } image)
+        if (c.Image is { Length: > 0 and <= MaxFlowScreenshotBytes } image)
         {
             using var photo = new MultipartFormDataContent();
             var bytes = new ByteArrayContent(image);
-            bytes.Headers.ContentType = new MediaTypeHeaderValue("image/png");
-            photo.Add(bytes, "photo", "screenshot.png");
+            bytes.Headers.ContentType = new MediaTypeHeaderValue(ChannelContext.ScreenshotMediaType(image));
+            photo.Add(bytes, "photo", ChannelContext.ScreenshotFileName(image));
             photo.Add(new StringContent(chatId), "chat_id");
             if (message.Length <= 1024)
                 photo.Add(new StringContent(message), "caption");

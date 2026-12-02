@@ -7,6 +7,7 @@ namespace SoulLink.Plugins.Notifications;
 
 internal static class ChannelProvider
 {
+    internal const int MaxFlowScreenshotBytes = 8 * 1024 * 1024;
     public static string Id => "notify-onebot";
     public static string Name => "OneBot";
     public static ChannelField[] Fields =>

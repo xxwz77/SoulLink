@@ -49,6 +49,8 @@ internal static partial class MobileUpdateService
                 experimentalEnabled = ExperimentalModule.Enabled,
                 canEditOptions = request.CanEditOptions,
                 canEditTarget,
+                canEditManualSource = request.CanEditOptions,
+                manualSourceUrl = request.CanEditOptions ? settings.BgiManualSourceUrl ?? "" : "",
                 backupUser = bgi.BackupUser,
                 deleteLocalPackage = bgi.DeleteLocalPackage,
                 deleteDownloadedPackage = bgi.DeleteDownloadedPackage,
@@ -141,6 +143,7 @@ internal static partial class MobileUpdateService
             bgi = kind == Bgi ? new
             {
                 experimentalEnabled = ExperimentalModule.Enabled,
+                settings.BgiManualSourceUrl,
                 settings.BgiPackageDirectory,
                 settings.BgiBackupUserBeforeUpdate,
                 settings.BgiDeleteLocalPackageAfterSuccess,
@@ -199,11 +202,16 @@ internal static partial class MobileUpdateService
 
     private static void SaveBgiSettings(SettingsRequest request, Dictionary<string, JsonElement> changes)
     {
-        ValidateChanges(changes, "afterMode", "taskName", "backupUser", "deleteLocalPackage", "deleteDownloadedPackage");
+        ValidateChanges(changes, "afterMode", "taskName", "backupUser", "deleteLocalPackage", "deleteDownloadedPackage", "manualSourceUrl");
         if (!request.CanEditOptions && changes.Keys.Any(field => field is not ("afterMode" or "taskName")))
             throw new UpdateSettingsException("修改通用 BGI 设置需要所有更新目标的控制权限");
         var settings = request.Config.Settings;
         var prior = ReadBgiSettings(settings, request.Binding);
+        string? manualSource = null;
+        if (changes.ContainsKey("manualSourceUrl")
+            && !BgiOnlineSources.TryNormalizeManualSource(
+                ReadString(changes, "manualSourceUrl", "", BgiOnlineSources.MaxManualSourceLength), requirePublic: true, out manualSource))
+            throw new UpdateSettingsException("手机端手动更新源需要有效的公网 HTTPS 地址");
         bool backup = ReadBoolean(changes, "backupUser", prior.BackupUser);
         bool deleteLocal = ReadBoolean(changes, "deleteLocalPackage", prior.DeleteLocalPackage);
         bool deleteDownload = ReadBoolean(changes, "deleteDownloadedPackage", prior.DeleteDownloadedPackage);
@@ -232,6 +240,7 @@ internal static partial class MobileUpdateService
         settings.BgiBackupUserBeforeUpdate = backup;
         settings.BgiDeleteLocalPackageAfterSuccess = deleteLocal;
         settings.BgiDeleteDownloadedPackageAfterSuccess = deleteDownload;
+        if (manualSource != null) settings.BgiManualSourceUrl = manualSource;
     }
 
     private static void SaveRouteSettings(SettingsRequest request, Dictionary<string, JsonElement> changes)

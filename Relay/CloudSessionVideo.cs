@@ -23,6 +23,7 @@ internal static class CloudSessionVideo
     private static readonly HashSet<Viewer> Viewers = new();
     private static readonly AutoResetEvent Changed = new(false);
     private static Thread? _worker;
+    private static long _viewerGeneration;
     private static int _bitrate;
     private static int _requestedBitrate;
     private static long _bitrateChangedAt;
@@ -38,6 +39,7 @@ internal static class CloudSessionVideo
     private static long? _firstFrameMs;
     private static long _captureMisses, _encoderWaits, _queueDrops;
     private static long? _queueAgeMs, _queuePeakMs;
+    private static long? _captureMs, _convertMs, _encodeCallMs, _timingAt;
 
     internal static StreamHealthSnapshot Health
     {
@@ -45,7 +47,8 @@ internal static class CloudSessionVideo
         {
             lock (Gate)
                 return new(Volatile.Read(ref _diagnosticEncoder), _firstFrameMs, Interlocked.Read(ref _captureMisses),
-                    _encoderWaits, _queueDrops, _queueAgeMs, _queuePeakMs);
+                    _encoderWaits, _queueDrops, _queueAgeMs, _queuePeakMs,
+                    _captureMs, _convertMs, _encodeCallMs, Environment.TickCount64 - _timingAt);
         }
     }
 
@@ -66,7 +69,7 @@ internal static class CloudSessionVideo
         private const int QueueCapacity = 6;
         private readonly record struct QueuedFrame(byte[] Data, long QueuedAt);
 
-        private ViewerFrameQueue<QueuedFrame> _frames = new(QueueCapacity, false);
+        private readonly ViewerFrameQueue<QueuedFrame> _frames = new(QueueCapacity, false);
         private readonly SemaphoreSlim _ready = new(0, 1);
         private bool _closed;
         private bool _recoveringFromOverload;
@@ -103,7 +106,7 @@ internal static class CloudSessionVideo
 
         internal void Reset()
         {
-            _frames = new(QueueCapacity, false);
+            _frames.ResetForIdr();
             _recoveringFromOverload = false;
         }
 
@@ -154,7 +157,11 @@ internal static class CloudSessionVideo
         {
             lock (Gate)
             {
-                if (Viewers.Remove(this)) Close();
+                if (Viewers.Remove(this))
+                {
+                    Close();
+                    if (Viewers.Count == 0) _viewerGeneration++;
+                }
                 Changed.Set();
             }
         }
@@ -166,6 +173,7 @@ internal static class CloudSessionVideo
     {
         lock (Gate)
         {
+            if (Viewers.Count > 0) _viewerGeneration++;
             foreach (var viewer in Viewers) viewer.Close();
             Viewers.Clear();
             Changed.Set();
@@ -186,7 +194,7 @@ internal static class CloudSessionVideo
             }
             Viewers.Add(viewer);
             _requestIdr = true;
-            if (_worker == null) StartWorkerLocked();
+            if (_worker == null) StartWorkerLocked(CreateCapture);
             Changed.Set();
             return viewer;
         }
@@ -262,21 +270,23 @@ internal static class CloudSessionVideo
         Changed.Set();
     }
 
-    private static void StartWorkerLocked()
+    private static void StartWorkerLocked(Func<IScreenCapture> createCapture, bool enableNvenc = true)
     {
         Volatile.Write(ref _diagnosticEncoder, null);
         _firstFrameMs = _queueAgeMs = _queuePeakMs = null;
+        _captureMs = _convertMs = _encodeCallMs = _timingAt = null;
         Interlocked.Exchange(ref _captureMisses, 0);
         _encoderWaits = _queueDrops = 0;
         Volatile.Write(ref _diagnosticStage, "waiting_capture");
         Volatile.Write(ref _diagnosticCapture, "");
         Volatile.Write(ref _diagnosticWidth, 0);
         Volatile.Write(ref _diagnosticHeight, 0);
-        _worker = new Thread(Encode) { IsBackground = true, Name = "SoulLink Cloud Video" };
+        long generation = _viewerGeneration;
+        _worker = new Thread(() => Encode(generation, createCapture, enableNvenc)) { IsBackground = true, Name = "SoulLink Cloud Video" };
         _worker.Start();
     }
 
-    private static void Encode()
+    private static void Encode(long generation, Func<IScreenCapture> createCapture, bool enableNvenc)
     {
         IScreenCapture? capture = null;
         IFrameH264Encoder? encoder = null;
@@ -288,14 +298,15 @@ internal static class CloudSessionVideo
         long started = Stopwatch.GetTimestamp();
         long nextFrame = started;
         long nextKeepalive = started;
-        bool tryNvenc = true;
+        bool tryNvenc = enableNvenc;
         bool useMfSoftware = false;
         bool waitingForKeyFrame = true;
         bool waitingForEncoderOutput = false;
+        bool waitingForEncoderInput = false;
         bool stoppedWithoutViewers = false;
         try
         {
-            capture = CreateCapture();
+            capture = createCapture();
             Volatile.Write(ref _diagnosticCapture, CaptureLabel(capture));
             var settings = SessionRecorder.CloudEncodingDefaults;
             int fps = Math.Clamp(settings.Fps, 1, 30);
@@ -303,9 +314,10 @@ internal static class CloudSessionVideo
             {
                 int bitrate;
                 long bitrateRevision;
+                bool drainCurrentEncoder;
                 lock (Gate)
                 {
-                    if (Viewers.Count == 0)
+                    if (Viewers.Count == 0 || generation != _viewerGeneration)
                     {
                         stoppedWithoutViewers = true;
                         return;
@@ -313,17 +325,35 @@ internal static class CloudSessionVideo
                     AdjustBitrateLocked(Environment.TickCount64);
                     bitrate = _bitrate;
                     bitrateRevision = _bitrateRevision;
+                    drainCurrentEncoder = encodedRevision == bitrateRevision;
+                }
+
+                if (drainCurrentEncoder && encoder is MfFrameEncoder { HasPendingOutput: true } pending)
+                {
+                    byte[]? ready = pending.TryTakeReadyOutput();
+                    if (ready != null || pending.UsingSoftware)
+                    {
+                        if (ready != null) waitingForEncoderOutput = false;
+                        PublishOutput(ready, false, false);
+                        continue;
+                    }
                 }
 
                 long now = Stopwatch.GetTimestamp();
                 if (now < nextFrame)
                 {
-                    Changed.WaitOne((int)Math.Max(1, Stopwatch.GetElapsedTime(now, nextFrame).TotalMilliseconds));
+                    int wait = (int)Math.Ceiling(Stopwatch.GetElapsedTime(now, nextFrame).TotalMilliseconds);
+                    if (drainCurrentEncoder && encoder is MfFrameEncoder mf)
+                        mf.WaitForOutputOrChange(Changed, wait);
+                    else
+                        Changed.WaitOne(wait);
                     continue;
                 }
                 nextFrame = now + Stopwatch.Frequency / fps;
 
                 byte[]? bgra = capture.CaptureBgra(out int width, out int height);
+                long capturedAt = Stopwatch.GetTimestamp();
+                long captureMs = (long)Stopwatch.GetElapsedTime(now, capturedAt).TotalMilliseconds;
                 if (bgra == null || width < 2 || height < 2)
                 {
                     Interlocked.Increment(ref _captureMisses);
@@ -335,6 +365,11 @@ internal static class CloudSessionVideo
                         Volatile.Write(ref _diagnosticCapture, CaptureLabel(capture));
                         captureFailures = 0;
                         previousBgra = null;
+                        if (encoder is MfFrameEncoder { HasPendingOutput: true })
+                        {
+                            encoder.Dispose();
+                            encoder = null;
+                        }
                     }
                     continue;
                 }
@@ -344,24 +379,20 @@ internal static class CloudSessionVideo
                 bool forceIdr;
                 lock (Gate)
                 {
-                    if (bitrateRevision != _bitrateRevision) continue;
+                    if (generation != _viewerGeneration || bitrateRevision != _bitrateRevision) continue;
                     forceIdr = _requestIdr;
                     _requestIdr = false;
                 }
 
                 bool rebuild = encoder == null || encodedWidth != evenWidth || encodedHeight != evenHeight ||
-                    encodedRevision != bitrateRevision || (forceIdr && encoder is MfFrameEncoder && !waitingForKeyFrame);
-                bool staticFrame = previousBgra != null && bgra.AsSpan().SequenceEqual(previousBgra);
-                if (staticFrame && !rebuild && !forceIdr && !waitingForKeyFrame && !waitingForEncoderOutput && now < nextKeepalive)
+                    encodedRevision != bitrateRevision || encoder is MfFrameEncoder { KeyFrameRequestExpired: true };
+                if (!rebuild && forceIdr && !waitingForKeyFrame && encoder is MfFrameEncoder mfKeyFrame)
+                    rebuild = !mfKeyFrame.TryRequestKeyFrame();
+                bool staticFrame = IsRepeatedFrame(bgra, ref previousBgra, capture as BitBltCapture);
+                if (staticFrame && !rebuild && !forceIdr && !waitingForKeyFrame && !waitingForEncoderOutput &&
+                    !waitingForEncoderInput && now < nextKeepalive && encoder is not MfFrameEncoder { KeyFrameRequestPending: true })
                     continue;
 
-                if (!staticFrame)
-                {
-                    // Both capture backends can recycle their output array. Keep a separate
-                    // baseline so new pixels in a reused buffer always reach the encoder.
-                    if (previousBgra?.Length != bgra.Length) previousBgra = new byte[bgra.Length];
-                    bgra.AsSpan().CopyTo(previousBgra);
-                }
                 if (rebuild)
                 {
                     Volatile.Write(ref _diagnosticEncoder, null);
@@ -376,50 +407,32 @@ internal static class CloudSessionVideo
                     encodedHeight = evenHeight;
                     encodedRevision = bitrateRevision;
                     waitingForKeyFrame = true;
-                    RelayAgent.LogQuiet($"[cloud-video] {encoder.Name} {encodedWidth}x{encodedHeight} {fps}fps {bitrate}kbps");
+                    string backend = encoder is MfFrameEncoder mediaFoundation ? " / " + mediaFoundation.BackendName : "";
+                    RelayAgent.LogQuiet($"[cloud-video] {encoder.Name}{backend} {encodedWidth}x{encodedHeight} {fps}fps {bitrate}kbps");
                 }
                 else if (forceIdr && encoder is not MfFrameEncoder) encoder!.RequestKeyFrame();
 
+                long convertStart = Stopwatch.GetTimestamp();
                 nv12 = SessionRecorder.BgraToNv12(bgra, evenWidth, evenHeight, width * 4, nv12);
-                byte[]? packet = encoder!.EncodeNv12(nv12, (long)Stopwatch.GetElapsedTime(started).TotalMicroseconds);
-                waitingForEncoderOutput = packet is not { Length: > 0 };
-                bool softwareStarted = !useMfSoftware && encoder is MfFrameEncoder { UsingSoftware: true };
-                if (softwareStarted)
-                {
-                    useMfSoftware = true;
-                    waitingForKeyFrame = true;
-                    Volatile.Write(ref _diagnosticEncoder, encoder.Name);
-                    Volatile.Write(ref _diagnosticStage, "waiting_encode");
-                    if (!rebuild) RelayAgent.LogQuiet("[cloud-video] H.264 硬编无可用输出，已切到软件编码");
-                }
-                bool keyFrame = packet is { Length: > 0 } && SessionRecorder.IsKeyFrame(packet);
+                long encodeStart = Stopwatch.GetTimestamp();
+                long timestampUs = (long)Stopwatch.GetElapsedTime(started, capturedAt).TotalMicroseconds;
+                byte[]? packet = encoder is MfFrameEncoder mfEncoder
+                    ? mfEncoder.EncodeNv12(nv12, timestampUs, Changed)
+                    : encoder!.EncodeNv12(nv12, timestampUs);
+                long encodeMs = (long)Stopwatch.GetElapsedTime(encodeStart).TotalMilliseconds;
                 lock (Gate)
                 {
-                    if (bitrateRevision != _bitrateRevision) continue;
-                    if (rebuild || softwareStarted)
-                        foreach (var viewer in Viewers) viewer.Reset();
-                    if (packet is not { Length: > 0 })
+                    if (generation == _viewerGeneration && bitrateRevision == _bitrateRevision)
                     {
-                        // A new encoder may buffer input before its first IDR.
-                        if (!waitingForKeyFrame) _encoderWaits++;
-                        continue;
+                        _captureMs = captureMs;
+                        _convertMs = (long)Stopwatch.GetElapsedTime(convertStart, encodeStart).TotalMilliseconds;
+                        _encodeCallMs = encodeMs;
+                        _timingAt = Environment.TickCount64;
                     }
-                    if (waitingForKeyFrame && !keyFrame) continue;
-                    long publishedAt = Stopwatch.GetTimestamp();
-                    long queuedAt = Environment.TickCount64;
-                    nextKeepalive = publishedAt + KeepaliveInterval;
-                    if (keyFrame)
-                    {
-                        _firstFrameMs ??= (long)Stopwatch.GetElapsedTime(started, publishedAt).TotalMilliseconds;
-                        // 当前 IDR 会送到所有现有观众，合并此帧编码期间收到的关键帧请求。
-                        waitingForKeyFrame = false;
-                        _requestIdr = false;
-                    }
-                    Volatile.Write(ref _diagnosticLastPacket, Environment.TickCount64);
-                    Volatile.Write(ref _diagnosticStage, "encoding");
-                    foreach (var viewer in Viewers)
-                        if (viewer.Offer(packet, keyFrame, queuedAt)) RequestKeyFrameLocked();
                 }
+                waitingForEncoderOutput = packet is not { Length: > 0 };
+                waitingForEncoderInput = encoder is MfFrameEncoder { LastInputWasAccepted: false };
+                PublishOutput(packet, rebuild, true);
             }
         }
         catch (Exception error)
@@ -437,7 +450,7 @@ internal static class CloudSessionVideo
                 if (Volatile.Read(ref _diagnosticStage) != "encode_error")
                     Volatile.Write(ref _diagnosticStage, "");
                 if (stoppedWithoutViewers && Viewers.Count > 0 && SessionRecorder.RemoteControlEnabled)
-                    StartWorkerLocked();
+                    StartWorkerLocked(createCapture, enableNvenc);
                 else
                 {
                     foreach (var viewer in Viewers) viewer.Close();
@@ -446,14 +459,66 @@ internal static class CloudSessionVideo
                 }
             }
         }
+
+        void PublishOutput(byte[]? packet, bool rebuild, bool submitted)
+        {
+            bool softwareStarted = !useMfSoftware && encoder is MfFrameEncoder { UsingSoftware: true };
+            if (softwareStarted)
+            {
+                useMfSoftware = true;
+                waitingForKeyFrame = true;
+                Volatile.Write(ref _diagnosticEncoder, encoder!.Name);
+                Volatile.Write(ref _diagnosticStage, "waiting_encode");
+                if (encoder is MfFrameEncoder { LastError.Length: > 0 } fallback)
+                    RelayAgent.LogQuiet("[cloud-video] H.264 硬编已切到软件编码：" + fallback.LastError);
+            }
+            bool keyFrame = packet is { Length: > 0 } && SessionRecorder.IsKeyFrame(packet);
+            lock (Gate)
+            {
+                if (generation != _viewerGeneration || encodedRevision != _bitrateRevision ||
+                    Viewers.Count == 0 || !SessionRecorder.RemoteControlEnabled) return;
+                if (rebuild || softwareStarted)
+                    foreach (var viewer in Viewers) viewer.Reset();
+                if (packet is not { Length: > 0 })
+                {
+                    if (submitted && !waitingForKeyFrame) _encoderWaits++;
+                    return;
+                }
+                if (waitingForKeyFrame && !keyFrame) return;
+                long publishedAt = Stopwatch.GetTimestamp();
+                long queuedAt = Environment.TickCount64;
+                nextKeepalive = publishedAt + KeepaliveInterval;
+                if (keyFrame)
+                {
+                    _firstFrameMs ??= (long)Stopwatch.GetElapsedTime(started, publishedAt).TotalMilliseconds;
+                    // 当前 IDR 会送到所有现有观众，合并此帧编码期间收到的关键帧请求。
+                    waitingForKeyFrame = false;
+                    _requestIdr = false;
+                }
+                Volatile.Write(ref _diagnosticLastPacket, queuedAt);
+                Volatile.Write(ref _diagnosticStage, "encoding");
+                foreach (var viewer in Viewers)
+                    if (viewer.Offer(packet, keyFrame, queuedAt)) RequestKeyFrameLocked();
+            }
+        }
     }
 
     private static string CaptureLabel(IScreenCapture capture) => capture is BitBltCapture ? "BitBlt" : "WGC";
 
+    internal static bool IsRepeatedFrame(byte[] pixels, ref byte[]? previous, BitBltCapture? gdi)
+    {
+        if (ReferenceEquals(previous, pixels)) return true;
+        bool equal = previous != null && pixels.AsSpan().SequenceEqual(previous);
+        // BitBlt writes its next frame into the old comparison buffer. WGC owns immutable readbacks.
+        gdi?.ReturnPreviousBuffer(previous);
+        previous = pixels;
+        return equal;
+    }
+
     private static IScreenCapture CreateCapture()
     {
 #if WGC
-        try { return new WgcCapture(); }
+        try { return new WgcCapture(reuseUnchangedBgra: true); }
         catch (Exception error) { RelayAgent.LogQuiet("[cloud-video] WGC: " + error.Message); }
 #endif
         return new BitBltCapture(reuseBgraBuffer: true);

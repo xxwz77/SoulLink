@@ -642,7 +642,7 @@ namespace SoulLink
         {
             var action = Config.Actions.FirstOrDefault();
             if (action == null) { ShowMainWindow(); return; }
-            var r = await ActionService.ExecuteQuickActionAsync(action, Config);
+            var r = await ActionService.ExecuteQuickActionAsync(action, Config, bringToForeground: true);
             LogBus.Write(r.Ok ? LogLevel.Ok : LogLevel.Error, r.Message);
             _tray?.Balloon(action.Name, r.Message, r.Ok ? System.Windows.Forms.ToolTipIcon.Info : System.Windows.Forms.ToolTipIcon.Warning);
         }
@@ -759,6 +759,7 @@ namespace SoulLink
                     }
                 });
                 App.Breadcrumb("WebHost.Apply dispatched");
+                Services.LanAgentHost.StartConfigured();
                 Services.RemoteLink.StartSaved();
                 Services.DesktopPlugins.Start();
                 CloudUpdater.StartReleaseNotifications();
@@ -792,6 +793,7 @@ namespace SoulLink
 
         protected override void OnExit(ExitEventArgs e)
         {
+            Services.LanAgentHost.Stop();
             CloudUpdater.StopReleaseNotifications();
             Services.RemoteLink.Stop();
             BgiDataCenter.StopInventory();

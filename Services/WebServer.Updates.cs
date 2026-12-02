@@ -23,7 +23,7 @@ public static partial class WebServer
         if (method == "GET" && path == "/api/updates"
             && TryUpdateQuery(request, out var kind, "kind") && kind is "bgi" or "routes"
             && TryUpdateQuery(request, out var source, "source", optional: true)
-            && source is null or "local" or "githubReleases" or "githubActions" or "cnb" or "coordinator")
+            && source is null or "local" or "githubReleases" or "githubActions" or "cnb" or "coordinator" or "manual")
         {
             response = await dispatcher.InvokeAsync(() => MobileUpdateService.CatalogAsync(kind!, source))
                 .Task.Unwrap().ConfigureAwait(false);

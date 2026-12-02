@@ -6,6 +6,7 @@ namespace SoulLink.Plugins.Notifications;
 
 internal static class ChannelProvider
 {
+    internal const int MaxFlowScreenshotBytes = 8 * 1024 * 1024;
     public static string Id => "notify-websocket";
     public static string Name => "WebSocket";
     public static ChannelField[] Fields => [new("endpoint", "WebSocket URL（ws:// 或 wss://）", Secret: true)];

@@ -25,6 +25,7 @@
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="104" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
         <Grid>
@@ -47,7 +48,8 @@
                              Style="{StaticResource DesktopChoice}" Margin="6,0,0,0" Click="SettingsSection_Click" />
             </StackPanel>
         </Grid>
-        <Grid Grid.Row="1" x:Name="AppearancePanel" Visibility="Collapsed" TextElement.Foreground="{DynamicResource TextPrimary}">
+        <WrapPanel Grid.Row="1" x:Name="ModuleActionPanel" Margin="0,0,0,8" Visibility="Collapsed" />
+        <Grid Grid.Row="2" x:Name="AppearancePanel" Visibility="Collapsed" TextElement.Foreground="{DynamicResource TextPrimary}">
             <ctl:DesktopArtwork Region="Log" Height="90" VerticalAlignment="Bottom" Opacity=".64" />
             <ScrollViewer VerticalScrollBarVisibility="Auto">
                 <StackPanel>
@@ -124,7 +126,7 @@
             </ScrollViewer>
         </Grid>
 
-        <Border Grid.Row="1" x:Name="NetworkPanel" Visibility="Collapsed"
+        <Border Grid.Row="2" x:Name="NetworkPanel" Visibility="Collapsed"
                 TextElement.Foreground="{DynamicResource TextPrimary}" Style="{StaticResource GlassCardStrong}" Padding="20,18">
             <ScrollViewer VerticalScrollBarVisibility="Auto">
                 <StackPanel>
@@ -240,6 +242,31 @@
                         </StackPanel>
                     </Border>
 
+                    <TextBlock Text="局域网手动代理" Style="{StaticResource Label}" Margin="0,18,0,6" />
+                    <Border Style="{StaticResource GlassPanel}" Padding="14,12">
+                        <StackPanel>
+                            <TextBlock Text="在 A 为 B 的 Windows 账号导出配对文件。B 的日志和快捷动作会出现在 A 的对应账号下。"
+                                       Style="{StaticResource Caption}" TextWrapping="Wrap" />
+                            <TextBlock Text="目标账号" Style="{StaticResource Label}" Margin="0,10,0,4" />
+                            <ComboBox x:Name="LanAccount" DisplayMemberPath="Caption" SelectionChanged="LanSelectionChanged"/>
+                            <TextBlock Text="A 的局域网 IPv4 地址和监听端口" Style="{StaticResource Label}" Margin="0,10,0,4" />
+                            <DockPanel>
+                                <TextBox x:Name="LanPort" DockPanel.Dock="Right" Width="78" Margin="8,0,0,0" Style="{StaticResource GlassTextBox}"/>
+                                <TextBox x:Name="LanAddress" Style="{StaticResource GlassTextBox}"/>
+                            </DockPanel>
+                            <TextBlock Text="B 的 BGI 日志目录" Style="{StaticResource Label}" Margin="0,10,0,4" />
+                            <TextBox x:Name="LanLogDirectory" Style="{StaticResource GlassTextBox}"/>
+                            <TextBlock Text="允许快捷动作操作的程序（B 上的完整 EXE 路径，每行一个）" Style="{StaticResource Label}" Margin="0,10,0,4" TextWrapping="Wrap" />
+                            <TextBox x:Name="LanPrograms" Style="{StaticResource GlassTextBox}" AcceptsReturn="True" MinLines="2" MaxLines="5" VerticalScrollBarVisibility="Auto"/>
+                            <WrapPanel Margin="0,10,0,0">
+                                <Button Content="打开手动代理文件夹" Style="{StaticResource GhostButton}" Click="OpenManualAgentFolder_Click"/>
+                                <Button Content="导出账号配对文件" Style="{StaticResource PrimaryButton}" Margin="8,0,0,0" Click="ExportLanPairing_Click"/>
+                                <Button x:Name="LanUnpair" Content="解除配对" Style="{StaticResource GhostButton}" Margin="8,0,0,0" Click="UnpairLanAgent_Click"/>
+                                <Button Content="刷新状态" Style="{StaticResource GhostButton}" Margin="8,0,0,0" Click="RefreshLanStatus_Click"/>
+                            </WrapPanel>
+                            <TextBlock x:Name="LanStatus" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,7,0,0" AutomationProperties.LiveSetting="Polite"/>
+                        </StackPanel>
+                    </Border>
                     <!-- ══════════ 网页访问 ══════════
                          ★ 这是**全局**功能：不只是录像，将来还要看截图、状态等，
                            所以放在应用设置而不是 RDP 通用设置（那是单账号范围）。
@@ -298,7 +325,7 @@
             </ScrollViewer>
         </Border>
 
-        <Grid Grid.Row="1" x:Name="GeneralPanel" TextElement.Foreground="{DynamicResource TextPrimary}">
+        <Grid Grid.Row="2" x:Name="GeneralPanel" TextElement.Foreground="{DynamicResource TextPrimary}">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*" />
             <ColumnDefinition Width="18" />
@@ -370,7 +397,7 @@
 
                             <!-- 手动代理专用 -->
                             <StackPanel x:Name="ManualPanel" Visibility="Collapsed" Margin="0,10,0,0">
-                                <Button Content="导出手动代理" Style="{StaticResource GhostButton}" HorizontalAlignment="Left" Click="ExportAgent_Click" />
+                                <Button Content="打开手动代理文件夹" Style="{StaticResource GhostButton}" HorizontalAlignment="Left" Click="OpenManualAgentFolder_Click" />
                             </StackPanel>
 
                             <StackPanel Orientation="Horizontal" Margin="0,10,0,0">

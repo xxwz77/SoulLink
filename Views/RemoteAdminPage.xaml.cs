@@ -39,7 +39,8 @@ namespace SoulLink.Views
             // ★ 3.1.11：按钮被挡住时用户点了，就把原因写到提示行（并让提示行闪一下）。
             //   以前是 IsEnabled=false，点击被 WPF 直接吞掉，用户只看到"点了没反应"。
             BtnCreateUser.BlockedFeedback = ShowNewUserHint;
-            Loaded += (_, __) => { if (_loaded) return; _loaded = true; NewHostText.Text = "连接地址：" + AccountProvisioner.NextLoopbackHost(App.Config.Accounts); ValidateNewUser(); _ = ReloadAsync(); };
+            NewHostText.Text = "连接地址：" + AccountProvisioner.NextLoopbackHost(App.Config.Accounts);
+            ValidateNewUser();
         }
 
         /// <summary>把「为什么点不动」显示到提示行，并让这一行短暂高亮，避免用户漏看。</summary>
@@ -60,7 +61,6 @@ namespace SoulLink.Views
             catch { }
         }
 
-        private bool _loaded;
 
         // ── 日志 ─────────────────────────────────────────────────────────
 

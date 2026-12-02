@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="BgiInventoryClearCheck.cs" />
+    <Compile Include="..\..\Services\BgiDataCenter.Inventory.cs" />
+    <Compile Include="..\..\Services\BgiDataCenter.InventoryHistory.cs" />
+    <Compile Include="..\..\Services\BgiDataCenter.InventoryRetention.cs" />
+    <Compile Include="..\..\Services\BgiDataCenter.InventorySubscription.cs" />
+    <Compile Include="..\..\Services\RemoteFeatureRoutes.cs" />
+    <Compile Include="..\..\Services\WebServer.BgiInventory.cs" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
+  </ItemGroup>
+</Project>

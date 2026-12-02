@@ -65,6 +65,8 @@
                           Padding="11,0,6,0" FontSize="13"
                           Foreground="{DynamicResource TextPrimary}"
                           Background="{DynamicResource SubtleSurface}" BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1" />
+                <TextBlock Text="发车会按快捷动作中保存的执行方式运行。"
+                           Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,5,0,0" />
             </StackPanel>
 
             <!-- 一条龙：和「快捷动作」一样用普通 ComboBox（原生模板能正常显示选中项） -->

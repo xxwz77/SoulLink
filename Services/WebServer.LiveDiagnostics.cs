@@ -107,6 +107,10 @@ public static partial class WebServer
             queueDrops = Math.Max(0, health.QueueDrops),
             queueAgeMs = health.QueueAgeMs is >= 0 ? health.QueueAgeMs : null,
             queuePeakMs = health.QueuePeakMs is >= 0 ? health.QueuePeakMs : null,
+            captureMs = health.CaptureMs is >= 0 ? health.CaptureMs : null,
+            convertMs = health.ConvertMs is >= 0 ? health.ConvertMs : null,
+            encodeCallMs = health.EncodeCallMs is >= 0 ? health.EncodeCallMs : null,
+            timingAgeMs = health.TimingAgeMs is >= 0 ? health.TimingAgeMs : null,
         };
 
     private static string? SafeCaptureBackend(string? backend) => backend switch

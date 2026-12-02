@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -28,6 +29,68 @@ namespace SoulLink.Relay
         private static readonly Guid AutomationClass = new("FF48DBA4-60EF-4201-AA87-54103EEF594E");
         private static readonly Guid TopLevelBrowserService = new("4C96BE40-915C-11CF-99D3-00AA004AE837");
         private static readonly SemaphoreSlim ResolverSlot = new(1, 1);
+
+        internal enum ExplorerLaunch { Unavailable, Submitted, Cancelled, Unknown }
+
+        internal static ExplorerLaunch SubmitDesktopBgiLaunch(string exe, string arguments, bool consent, Func<uint, bool> authorized)
+            => SubmitDesktopProgramLaunch(exe, arguments, Path.GetDirectoryName(exe)!, consent, authorized);
+
+        internal static ExplorerLaunch SubmitDesktopProgramLaunch(string exe, string arguments, string workingDirectory,
+            bool consent, Func<uint, bool> authorized)
+        {
+            // The protected launch helper runs on an STA in the target user's interactive desktop.
+            if (Thread.CurrentThread.GetApartmentState() != ApartmentState.STA)
+                return ExplorerLaunch.Unavailable;
+            IntPtr desktop = GetShellWindow();
+            if (desktop == IntPtr.Zero || GetWindowThreadProcessId(desktop, out uint shellPid) == 0 || !authorized(shellPid))
+                return ExplorerLaunch.Unavailable;
+
+            IShellWindows? windows = null;
+            IBrowser? browser = null;
+            IShellView? view = null;
+            object? background = null;
+            object? shell = null;
+            bool invoking = false;
+            try
+            {
+                windows = CreateCom<IShellWindows>(ShellWindowsClass);
+                (browser, view, IntPtr viewWindow) = FindView(windows, desktop, desktop, isDesktop: true);
+                if (GetWindowThreadProcessId(viewWindow, out uint viewPid) == 0 || viewPid != shellPid)
+                    return ExplorerLaunch.Unavailable;
+
+                // Follow the desktop view to its own Shell.Application, rather than creating one in this process.
+                Guid dispatch = new("00020400-0000-0000-C000-000000000046");
+                if (view.GetItemObject(0, ref dispatch, out background) < 0 ||
+                    background is not IShellFolderViewDual folderView ||
+                    folderView.GetApplication(out shell) < 0 || shell is not IShellDispatch2)
+                    return ExplorerLaunch.Unavailable;
+
+                if (GetShellWindow() != desktop || GetWindowThreadProcessId(desktop, out uint currentPid) == 0 ||
+                    currentPid != shellPid || !authorized(shellPid))
+                    return ExplorerLaunch.Unavailable;
+
+                // IShellDispatch2 does not return a process handle. Issue exactly one call from the real shell.
+                invoking = true;
+                shell.GetType().InvokeMember("ShellExecute", BindingFlags.InvokeMethod, null, shell,
+                    [exe, arguments, workingDirectory, consent ? "runas" : "open", 1]);
+                return ExplorerLaunch.Submitted;
+            }
+            catch (Exception ex) when (ex is COMException or TargetInvocationException or InvalidOperationException or
+                MissingMethodException or InvalidCastException)
+            {
+                if (!invoking) return ExplorerLaunch.Unavailable;
+                const int userCancelled = unchecked((int)0x800704C7);
+                return (ex.InnerException ?? ex).HResult == userCancelled ? ExplorerLaunch.Cancelled : ExplorerLaunch.Unknown;
+            }
+            finally
+            {
+                Release(shell);
+                Release(background);
+                Release(view);
+                Release(browser);
+                Release(windows);
+            }
+        }
 
         internal static string Resolve(int x, int y)
         {
@@ -332,7 +395,7 @@ namespace SoulLink.Relay
             finally { Marshal.FreeCoTaskMem(name); }
         }
 
-        private static void RequireInputDesktop()
+        internal static void RequireInputDesktop()
         {
             IntPtr input = OpenInputDesktop(0, false, 1); // DESKTOP_READOBJECTS
             try
@@ -404,7 +467,18 @@ namespace SoulLink.Relay
         private interface IShellView
         {
             [PreserveSig] int GetWindow(out IntPtr window);
+            void _VtblGap1_11();
+            [PreserveSig] int GetItemObject(uint item, ref Guid iid, [MarshalAs(UnmanagedType.IDispatch)] out object? dispatch);
         }
+
+        [ComImport, Guid("E7A1AF80-4D96-11CF-960C-0080C7F4EE85"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+        private interface IShellFolderViewDual
+        {
+            [PreserveSig] int GetApplication([MarshalAs(UnmanagedType.IDispatch)] out object? shell);
+        }
+
+        [ComImport, Guid("A4C6892C-3BA9-11D2-9DEA-00C04FB16162"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+        private interface IShellDispatch2 { }
 
         [ComImport, Guid("CDE725B0-CCC9-4519-917E-325D72FAB4CE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface IFolderView

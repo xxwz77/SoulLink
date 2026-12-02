@@ -10,7 +10,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="$(ModuleSdkProject)" Condition="'$(ModuleSdkProject)' != ''" />
-    <PackageReference Include="SoulLink.ModuleSdk" Version="1.0.0" Condition="'$(ModuleSdkProject)' == ''" />
+    <PackageReference Include="SoulLink.ModuleSdk" Version="1.2.0" Condition="'$(ModuleSdkProject)' == ''" />
     <None Update="module.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

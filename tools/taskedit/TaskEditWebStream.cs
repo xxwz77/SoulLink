@@ -77,8 +77,9 @@ internal sealed partial class TaskEditServer
             if (action == "input" && content == null) return true;
 
             var target = await _proxy.ResolveWebStreamSourceAsync(account, deadline.Token).ConfigureAwait(false);
-            if (target.Status != 200 || target.Session <= 0 || target.Port <= _config.WebPort ||
-                target.Port - _config.WebPort > 61 || target.Port == _proxy.InternalPort)
+            // Account agents have a fixed adjacent port. The authenticated primary listener leases a loopback port.
+            if (target.Status != 200 || target.Session <= 0 || target.Port == _config.WebPort || target.Port == _proxy.InternalPort ||
+                (!target.PrimarySession && (target.Port < _config.WebPort || target.Port - _config.WebPort > 61)))
             {
                 int status = target.Status is 403 or 404 ? target.Status : 503;
                 await WriteWebInputErrorAsync(ctx, status, status == 403 ? "网页远控已关闭" : "找不到当前会话的视频代理",
@@ -103,14 +104,16 @@ internal sealed partial class TaskEditServer
             if (!WebAgentConnection.MatchesAccount(info.RootElement, target.Account) ||
                 ReadInfoInt(info.RootElement, "session") != target.Session ||
                 ReadInfoInt(info.RootElement, "port") != target.Port ||
-                (target.Pid > 0 && ReadInfoInt(info.RootElement, "pid") != target.Pid))
+                (target.Pid > 0 && ReadInfoInt(info.RootElement, "pid") != target.Pid) ||
+                (target.PrimarySession && (!info.RootElement.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True)))
             {
                 await WriteWebInputErrorAsync(ctx, 503, "视频代理与当前 Windows 会话不匹配", "agent_identity").ConfigureAwait(false);
                 return true;
             }
 
             var metadata = info.RootElement;
-            if (metadata.TryGetProperty("remoteControlEnabled", out var enabled) && enabled.ValueKind != JsonValueKind.True)
+            bool hasRemoteState = metadata.TryGetProperty("remoteControlEnabled", out var enabled);
+            if ((hasRemoteState || target.PrimarySession) && enabled.ValueKind != JsonValueKind.True)
             {
                 await WriteWebInputErrorAsync(ctx, 403, "网页远控已关闭").ConfigureAwait(false);
                 return true;

@@ -17,6 +17,7 @@ namespace SoulLink.Services
     public static partial class CloudUpdater
     {
         private const string Repository = "xxwz77/SoulLink";
+        private const string ManualAgentDirectory = "手动代理";
         private static readonly HttpClient GitHub = CreateGitHubClient();
 
         public sealed class Manifest
@@ -245,7 +246,10 @@ namespace SoulLink.Services
             if (!CanInstall(manifest)) throw new InvalidOperationException("此版本已不符合当前更新设置，请重新检查。");
             var assets = new List<Asset> { manifest.Core };
             string installDir = AppContext.BaseDirectory;
-            if (NeedsComponent(installDir, EngineComponentVersions.AgentFile, manifest.Agent.Version)) assets.Add(manifest.Agent);
+            bool updateRootAgent = NeedsComponent(installDir, EngineComponentVersions.AgentFile, manifest.Agent.Version);
+            bool updateManualAgent = NeedsComponent(Path.Combine(installDir, ManualAgentDirectory),
+                EngineComponentVersions.AgentFile, manifest.Agent.Version);
+            if (updateRootAgent || updateManualAgent) assets.Add(manifest.Agent);
             if (NeedsComponent(installDir, EngineComponentVersions.BrokerFile, manifest.Broker.Version)) assets.Add(manifest.Broker);
 
             var directory = Directory.CreateTempSubdirectory("SoulLinkUpdate-");
@@ -266,7 +270,7 @@ namespace SoulLink.Services
                 {
                     // The existing standalone updater accepts a single ZIP.
                     string combined = Path.Combine(directory.FullName, "combined.zip");
-                    await MergeAsync(combined, directory.FullName, assets, ct).ConfigureAwait(false);
+                    await MergeAsync(combined, directory.FullName, assets, IncludeEntry, ct).ConfigureAwait(false);
                     foreach (var asset in assets) File.Delete(Path.Combine(directory.FullName, asset.Name));
                     File.Move(combined, package);
                 }
@@ -278,6 +282,9 @@ namespace SoulLink.Services
                 try { directory.Delete(recursive: true); } catch { }
                 throw;
             }
+
+            bool IncludeEntry(Asset asset, string path) => asset != manifest.Agent
+                || (path.StartsWith(ManualAgentDirectory + "/", StringComparison.OrdinalIgnoreCase) ? updateManualAgent : updateRootAgent);
         }
 
         private static async Task DownloadAssetAsync(Manifest manifest, Asset asset, string directory, Action<long> received, CancellationToken ct)
@@ -308,7 +315,8 @@ namespace SoulLink.Services
                 throw new InvalidDataException("下载的文件校验不通过。");
         }
 
-        private static async Task MergeAsync(string target, string directory, List<Asset> assets, CancellationToken ct)
+        private static async Task MergeAsync(string target, string directory, List<Asset> assets,
+            Func<Asset, string, bool> includeEntry, CancellationToken ct)
         {
             using var output = ZipFile.Open(target, ZipArchiveMode.Create);
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -319,6 +327,7 @@ namespace SoulLink.Services
                 {
                     if (entry.Name.Length == 0) continue;
                     string name = entry.FullName.Replace('\\', '/');
+                    if (!includeEntry(asset, name)) continue;
                     if (!names.Add(name)) throw new InvalidDataException("发布包包含重复文件。");
                     using var source = entry.Open();
                     using var destination = output.CreateEntry(name, CompressionLevel.Fastest).Open();

@@ -111,16 +111,16 @@
                         <TextBox Grid.Column="0" x:Name="ExeBox" Style="{StaticResource GlassTextBox}"
                                  TextChanged="ExeBox_TextChanged" />
                         <!-- BGI 快捷按钮：首次点提示绑定路径，之后同用户默认记住 -->
-                        <Button Grid.Column="1" Style="{StaticResource GhostButton}" Margin="8,0,0,0"
+                        <Button Grid.Column="1" x:Name="PickBgiButton" Style="{StaticResource GhostButton}" Margin="8,0,0,0"
                                 Padding="12,0" Height="40" Click="PickBgi_Click"
                                 ToolTip="一键填入该用户的 BetterGI 路径（首次需要指定）">
                             <TextBlock Text="BGI" FontSize="12" FontWeight="SemiBold" />
                         </Button>
-                        <Button Grid.Column="2" Style="{StaticResource GhostButton}" Margin="8,0,0,0"
+                        <Button Grid.Column="2" x:Name="BrowseExeButton" Style="{StaticResource GhostButton}" Margin="8,0,0,0"
                                 Padding="12,0" Height="40" Click="Browse_Click">
                             <TextBlock Text="浏览" FontSize="12" />
                         </Button>
-                        <Button Grid.Column="3" Style="{StaticResource GhostButton}" Margin="8,0,0,0"
+                        <Button Grid.Column="3" x:Name="PickRunningButton" Style="{StaticResource GhostButton}" Margin="8,0,0,0"
                                 Padding="12,0" Height="40" Click="PickRunning_Click" ToolTip="从该用户当前运行的程序里选">
                             <TextBlock Text="从运行中选择" FontSize="12" />
                         </Button>
@@ -136,7 +136,7 @@
 
                         <!-- 左：启动参数 -->
                         <TextBlock x:Name="ArgsTitle" Grid.Column="0"
-                                   Text="③ 启动方式"
+                                   Text="③ 启动参数"
                                    Style="{StaticResource Label}" VerticalAlignment="Center" />
                         <!-- 右：动作（选了一条龙/配置组时整块隐藏） -->
                         <TextBlock x:Name="KindTitle" Grid.Column="2"
@@ -165,7 +165,7 @@
                              自定义：原样传入 -->
                         <ComboBox Grid.Column="0" x:Name="PresetCombo" Width="160" Height="44"
                                   FontSize="13.5"
-                                  ToolTip="选择启动方式，参数由 SoulLink 按 BGI 官方命令行规则拼好"
+                                  ToolTip="选择参数预设，SoulLink 按 BGI 命令行规则生成参数"
                                   SelectionChanged="PresetCombo_SelectionChanged">
                             <ComboBoxItem Content="无参数" IsSelected="True" Tag="" />
                             <ComboBoxItem Content="启动" Tag="__start__" />
@@ -249,12 +249,23 @@
                                Text="选一个预设，前缀参数由 SoulLink 自动拼好；后面的配置名由你自己填。"
                                TextWrapping="Wrap" />
 
-                    <StackPanel x:Name="BgiQueuePanel" Margin="0,14,0,0" Visibility="Collapsed">
+                    <StackPanel x:Name="BgiQueuePanel" Margin="0,14,0,0">
                         <CheckBox x:Name="BgiQueueCheck" Style="{StaticResource GlassCheckBox}"
-                                  Content="茶包助手接口"
-                                  Checked="BgiQueue_Changed" Unchecked="BgiQueue_Changed" />
-                        <TextBlock Style="{StaticResource Caption}" Margin="2,5,0,0"
-                                   Text="{x:Static models:FlowNodeCatalog.BgiQueueHint}" TextWrapping="Wrap" />
+                                  Content="使用茶包助手接口" ToolTipService.ShowOnDisabled="True"
+                                  Checked="ActionOptions_Changed" Unchecked="ActionOptions_Changed" />
+                        <TextBlock x:Name="BgiQueueHint" Style="{StaticResource Caption}" Margin="2,5,0,0"
+                                   Text="默认直接执行。仅支持用本机 BetterGI 打开一条龙或配置组。" TextWrapping="Wrap" />
+                    </StackPanel>
+
+                    <StackPanel x:Name="ProgramLaunchPanel" Margin="0,12,0,0">
+                        <TextBlock Text="程序启动方式" Style="{StaticResource Label}" />
+                        <ComboBox x:Name="ProgramLaunchBox" SelectedValuePath="Tag" Margin="0,5,0,0" MinHeight="32"
+                                  AutomationProperties.Name="程序启动方式" SelectionChanged="ActionOptions_Changed">
+                            <ComboBoxItem Content="资源管理器" Tag="{x:Static models:ProgramLaunchMode.Explorer}" />
+                            <ComboBoxItem Content="隐藏 BAT" Tag="{x:Static models:ProgramLaunchMode.HiddenBat}" />
+                        </ComboBox>
+                        <TextBlock x:Name="BatchLaunchModeText" Text="隐藏 BAT（当前程序为批处理脚本）"
+                                   Style="{StaticResource Caption}" Margin="2,5,0,0" Visibility="Collapsed" />
                     </StackPanel>
 
                     <!-- 高级 -->
@@ -280,6 +291,7 @@
                             <StackPanel x:Name="LegacyBgiPreparation">
                             <CheckBox x:Name="StopBgiCheck" Style="{StaticResource GlassCheckBox}"
                                       Margin="0,14,0,0" IsChecked="True"
+                                      Checked="ActionOptions_Changed" Unchecked="ActionOptions_Changed"
                                       Content="执行前先停止正在运行的 BGI（一条龙需要 BGI 处于停止状态）" />
                             <TextBlock Style="{StaticResource Caption}" Margin="24,3,0,0" TextWrapping="Wrap"
                                        Text="优先发该账号 BGI 里的「停止当前脚本」快捷键；未配置快捷键则直接结束该账号的 BetterGI 进程。只影响目标账号。" />
@@ -287,6 +299,7 @@
                             <!-- 关闭原神 -->
                             <CheckBox x:Name="CloseGenshinCheck" Style="{StaticResource GlassCheckBox}"
                                       Margin="0,10,0,0"
+                                      Checked="ActionOptions_Changed" Unchecked="ActionOptions_Changed"
                                       Content="同时关闭该账号的原神（YuanShen.exe）" />
                             <TextBlock Style="{StaticResource Caption}" Margin="24,3,0,0" TextWrapping="Wrap"
                                        Text="只结束目标账号会话里的游戏进程，其他账号不受影响。" />

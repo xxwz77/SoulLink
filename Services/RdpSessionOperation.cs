@@ -1,0 +1,148 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace SoulLink.Services;
+
+internal static class RdpSessionOperation
+{
+    internal const string SelfLogoffCapability = "own-rdp-logoff-v1";
+
+    internal sealed record Session(int Id, string OwnerSid, long LogonTime, short Protocol, string Station, string State);
+
+    internal static string NormalizeHost(string? host) => (host ?? "").Trim().TrimEnd('.').Trim('[', ']');
+
+    internal static bool IsLocalHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return true;
+        string name = NormalizeHost(host);
+        if (name.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals(Environment.MachineName, StringComparison.OrdinalIgnoreCase)) return true;
+        return IPAddress.TryParse(name, out var address) && IPAddress.IsLoopback(WithoutMappedPrefix(address));
+    }
+
+    internal static bool UsesLocalSession(string? host, bool paired)
+        => !paired && IsLocalHost(host);
+
+    internal static async Task<bool> IsVerifiedFileDropHostAsync(string host,
+        Func<string, CancellationToken, Task<IPAddress[]>>? resolve = null, Func<IEnumerable<IPAddress>>? local = null)
+    {
+        string name = NormalizeHost(host);
+        if (name.Equals("localhost", StringComparison.OrdinalIgnoreCase)) return true;
+        if (IPAddress.TryParse(name, out var address)) return IPAddress.IsLoopback(WithoutMappedPrefix(address));
+        if (!name.Equals(Environment.MachineName, StringComparison.OrdinalIgnoreCase)) return false;
+
+        // Use the same local computer name as RDP session setup, after checking where it resolves.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        try
+        {
+            var resolved = await (resolve ?? Dns.GetHostAddressesAsync)(name, deadline.Token)
+                .WaitAsync(deadline.Token).ConfigureAwait(false);
+            var localAddresses = (local ?? LocalAddresses)().Select(WithoutMappedPrefix).ToHashSet();
+            return resolved.Length > 0 && resolved.Select(WithoutMappedPrefix).All(ip =>
+                IPAddress.IsLoopback(ip) || localAddresses.Contains(ip));
+        }
+        catch (Exception ex) when (ex is SocketException or NetworkInformationException or OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    private static IPAddress WithoutMappedPrefix(IPAddress address)
+        => address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+
+    private static IEnumerable<IPAddress> LocalAddresses()
+        => NetworkInterface.GetAllNetworkInterfaces().SelectMany(adapter =>
+            adapter.GetIPProperties().UnicastAddresses.Select(info => info.Address));
+
+    internal static string? ResolveOwner(string configuredUser)
+    {
+        try
+        {
+            string principal = configuredUser.Trim();
+            if (principal.StartsWith(@".\", StringComparison.Ordinal)) principal = Environment.MachineName + principal[1..];
+            if (!principal.Contains('\\') && !principal.Contains('@')) principal = Environment.MachineName + "\\" + principal;
+            return ((SecurityIdentifier)new NTAccount(principal).Translate(typeof(SecurityIdentifier))).Value;
+        }
+        catch (SystemException) { return null; }
+    }
+
+    internal static Session? Inspect(int id)
+    {
+        if (id <= 0 || WtsSessionQuery.ReadIdentity(id) is not { } info) return null;
+        var (user, domain) = WtsSessionQuery.AccountForSession(id);
+        if (user.Length == 0 || domain.Length == 0 || ResolveOwner(domain + "\\" + user) is not { } sid) return null;
+        return new(id, sid, info.LogonTime, info.Protocol, info.Station, info.State);
+    }
+
+    internal static bool IsSafeRdp(Session session, uint console)
+        => session.Id > 0 && console != uint.MaxValue && (uint)session.Id != console && session.Protocol == 2 && session.LogonTime > 0 &&
+            !session.Station.StartsWith("console", StringComparison.OrdinalIgnoreCase) && session.State is "Active" or "Disc";
+
+    internal static (Session? session, string? error) Select(IEnumerable<Session?>? candidates, string ownerSid, int configuredId, uint console)
+    {
+        if (candidates == null) return (null, "无法核实本机 Windows 会话。");
+        var sessions = candidates.ToArray();
+        if (sessions.Any(session => session == null)) return (null, "无法核实同名 Windows 会话的身份。");
+        var matches = sessions.OfType<Session>().Where(session => session.OwnerSid == ownerSid &&
+            (configuredId <= 0 || session.Id == configuredId)).ToArray();
+        if (matches.Length == 0) return (null, null);
+        if (matches.Length != 1 || !IsSafeRdp(matches[0], console))
+            return (null, "无法唯一核实一个非控制台 RDP 会话。");
+        return (matches[0], null);
+    }
+
+    internal static (Session? session, string? error) FindLocal(string user, string rdpUser, int configuredId)
+    {
+        string? owner = ResolveOwner(user);
+        if (owner == null || ResolveOwner(rdpUser) != owner) return (null, "无法核实 RDP 登录名和配置账号属于同一 Windows 用户。");
+        string bare = user.Split('\\')[^1].Split('@')[0];
+        var roster = WtsSessionQuery.Enumerate();
+        if (configuredId > 0 && roster?.Any(session => session.Id == configuredId &&
+            !string.Equals(session.UserName, bare, StringComparison.OrdinalIgnoreCase)) == true)
+            return (null, "配置会话号已由其他 Windows 用户占用。");
+        return Select(roster?.Where(session => string.Equals(session.UserName, bare, StringComparison.OrdinalIgnoreCase))
+            .Select(session => Inspect(session.Id)), owner, configuredId, WtsSessionQuery.WTSGetActiveConsoleSessionId());
+    }
+
+    internal static (bool ok, string reason) Commit(Session expected, Func<bool> authorized,
+        Func<int, Session?> inspect, Func<uint> console, Func<int, bool> apply, bool disconnect = false)
+    {
+        if (!authorized() || inspect(expected.Id) is not { } current || current.Id != expected.Id || current.OwnerSid != expected.OwnerSid ||
+            current.LogonTime != expected.LogonTime || !IsSafeRdp(current, console()) || !authorized())
+            return (false, "会话身份或授权已变更。");
+        if (disconnect && current.State == "Disc") return (true, "会话已断开，直接连接。");
+        if (apply(current.Id)) return (true, disconnect ? "已请求断开原 RDP 连接。" : "Windows 已接受注销请求。");
+        return (false, (disconnect ? "断开会话失败" : "注销会话失败") + "（Windows 错误 " + Marshal.GetLastWin32Error() + "）。");
+    }
+
+    internal static (bool ok, string reason) Disconnect(Session expected, Func<bool> authorized)
+        => Commit(expected, authorized, Inspect, WtsSessionQuery.WTSGetActiveConsoleSessionId,
+            id => WtsSessionQuery.WTSDisconnectSession(IntPtr.Zero, id, wait: true), disconnect: true);
+
+    internal static (bool ok, string reason) RequestLogoff(Session expected, Func<bool> authorized)
+        => Commit(expected, authorized, Inspect, WtsSessionQuery.WTSGetActiveConsoleSessionId,
+            id => WtsSessionQuery.WTSLogoffSession(IntPtr.Zero, id, wait: false));
+
+    internal static async Task<(bool ok, string reason)> LogoffLocalAsync(Session expected, Func<bool> authorized)
+    {
+        var request = RequestLogoff(expected, authorized);
+        if (!request.ok) return request;
+        for (int attempt = 0; attempt < 20; attempt++)
+        {
+            await Task.Delay(250).ConfigureAwait(true);
+            var remaining = WtsSessionQuery.Enumerate();
+            if (remaining?.All(session => session.Id != expected.Id) == true ||
+                Inspect(expected.Id) is { } current && current.LogonTime != expected.LogonTime)
+                return (true, "会话 " + expected.Id + " 已注销。");
+        }
+        return (true, "Windows 已接受注销请求，会话尚未确认退出。");
+    }
+}

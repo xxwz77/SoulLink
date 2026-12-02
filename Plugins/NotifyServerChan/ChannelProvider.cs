@@ -6,6 +6,7 @@ namespace SoulLink.Plugins.Notifications;
 
 internal static class ChannelProvider
 {
+    internal const int MaxFlowScreenshotBytes = 0;
     public static string Id => "notify-serverchan";
     public static string Name => "Server酱";
     public static ChannelField[] Fields => [new("sendKey", "Server酱 SendKey", Secret: true)];

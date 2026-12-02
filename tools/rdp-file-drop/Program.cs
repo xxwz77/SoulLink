@@ -3,6 +3,7 @@ using System.Drawing;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -12,24 +13,39 @@ using SoulLink.Services;
 internal static class Program
 {
     [STAThread]
-    private static void Main(string[] args)
+    private static int Main(string[] args)
     {
         if (args.Length != 2 || !Guid.TryParseExact(args[0], "N", out var id)
-            || !uint.TryParse(args[1], out uint parentPid) || parentPid == 0) return;
-        ApplicationConfiguration.Initialize();
-        using var pipe = new NamedPipeClientStream(".", RdpFileDropPortalWire.PipePrefix + id.ToString("N"),
-            PipeDirection.InOut, PipeOptions.Asynchronous);
+            || !uint.TryParse(args[1], out uint parentPid) || parentPid == 0) return 1;
         try
         {
+            using var pipe = new NamedPipeClientStream(".", RdpFileDropPortalWire.PipePrefix + id.ToString("N"),
+                PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize, PipeOptions.Asynchronous,
+                TokenImpersonationLevel.Identification, HandleInheritability.None);
             pipe.Connect(5000);
             if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint actualParent)
-                || actualParent != parentPid) return;
+                || actualParent != parentPid) return RdpFileDropPortalWire.AccessDeniedExitCode;
+            ApplicationConfiguration.Initialize();
             using var context = new ApplicationContext();
-            using var target = new ExplorerDropTarget(context, pipe, parentPid);
-            Application.Run(context);
+            ExplorerDropTarget target;
+            try { target = new ExplorerDropTarget(context, pipe, parentPid); }
+            catch (Exception ex) when (ex is InvalidOperationException or ExternalException)
+            {
+                RdpFileDropPortalWire.WriteStartupAsync(pipe, RdpFileDropPortalStatus.DropTargetUnavailable)
+                    .GetAwaiter().GetResult();
+                return 1;
+            }
+            using (target)
+            {
+                RdpFileDropPortalWire.WriteStartupAsync(pipe, target.Status).GetAwaiter().GetResult();
+                if (target.Status != RdpFileDropPortalStatus.Ready) return 1;
+                Application.Run(context);
+                return 0;
+            }
         }
-        catch (IOException) { }
-        catch (TimeoutException) { }
+        catch (UnauthorizedAccessException) { return RdpFileDropPortalWire.AccessDeniedExitCode; }
+        catch (IOException) { return 1; }
+        catch (TimeoutException) { return 1; }
     }
 
     [DllImport("kernel32.dll")]
@@ -40,7 +56,7 @@ internal static class Program
 
 internal sealed class ExplorerDropTarget : Form
 {
-    private const uint CaptureStart = 8, CaptureEnd = 9;
+    private const uint CaptureStart = 8, CaptureEnd = 9, DragDropStart = 14, DragDropEnd = 15;
     private const int MouseMoveMessage = 0x0200, LowLevelMouseHook = 14;
     private const int TargetSize = 30;
     private static readonly IntPtr Topmost = new(-1);
@@ -57,6 +73,8 @@ internal sealed class ExplorerDropTarget : Form
     private Rectangle _targetBounds;
     private bool _moveQueued;
     private bool _sending;
+    internal RdpFileDropPortalStatus Status => _captureHook != IntPtr.Zero
+        ? RdpFileDropPortalStatus.Ready : RdpFileDropPortalStatus.ExplorerTrackingUnavailable;
 
     internal ExplorerDropTarget(ApplicationContext context, NamedPipeClientStream pipe, uint parentPid)
     {
@@ -72,9 +90,8 @@ internal sealed class ExplorerDropTarget : Form
 
         _captureChanged = CaptureChanged;
         _mouseMoved = MouseMoved;
-        _captureHook = SetWinEventHook(CaptureStart, CaptureEnd, IntPtr.Zero, _captureChanged, 0, 0, 2);
-        if (_captureHook == IntPtr.Zero) throw new IOException("Cannot monitor Explorer drag and drop.");
-        _ = WatchOwnerAsync();
+        _captureHook = SetWinEventHook(CaptureStart, DragDropEnd, IntPtr.Zero, _captureChanged, 0, 0, 2);
+        if (_captureHook != IntPtr.Zero) _ = WatchOwnerAsync();
     }
 
     protected override bool ShowWithoutActivation => true;
@@ -153,19 +170,24 @@ internal sealed class ExplorerDropTarget : Form
 
     private void CaptureChanged(IntPtr hook, uint type, IntPtr window, int objectId, int childId, uint thread, uint time)
     {
-        if (type == CaptureEnd)
+        if (type == CaptureEnd || type == DragDropEnd)
         {
-            if (window != _capturedWindow) return;
+            if (_capturedWindow == IntPtr.Zero || (window != _capturedWindow
+                && (type != DragDropEnd || GetWindowThreadProcessId(_capturedWindow, out _) != thread))) return;
             StopTracking();
             _ = HideAfterDropAsync();
             return;
         }
-        if (window == IntPtr.Zero || objectId != 0 || childId != 0
-            || !ClassName(window, "CLIPBRDWNDCLASS") || !IsExplorerWindow(window)) return;
+        if ((type != CaptureStart && type != DragDropStart)
+            || window == IntPtr.Zero || objectId != 0 || childId != 0
+            || (type == CaptureStart && !ClassName(window, "CLIPBRDWNDCLASS"))
+            || !IsExplorerWindow(window)) return;
 
         var info = new ThreadInfo { Size = Marshal.SizeOf<ThreadInfo>() };
-        if (!GetGUIThreadInfo(thread, ref info) || info.Capture != window) return;
-        _capturedWindow = window;
+        if (!GetGUIThreadInfo(thread, ref info) || info.Capture == IntPtr.Zero) return;
+        if (type == CaptureStart && info.Capture != window) return;
+        if (type == DragDropStart && GetWindowThreadProcessId(info.Capture, out _) != thread) return;
+        _capturedWindow = info.Capture;
         if (_mouseHook == IntPtr.Zero)
             _mouseHook = SetWindowsHookEx(LowLevelMouseHook, _mouseMoved, GetModuleHandle(null), 0);
         UpdateTarget();
@@ -226,11 +248,7 @@ internal sealed class ExplorerDropTarget : Form
     {
         if (hit == IntPtr.Zero || GetWindowThreadProcessId(hit, out uint pid) == 0 || pid != _parentPid)
             return IntPtr.Zero;
-        for (IntPtr window = hit; window != IntPtr.Zero; window = GetAncestor(window, 1))
-        {
-            if (ClassName(window, "UIMainClass")) return window;
-        }
-        return IntPtr.Zero;
+        return RdpFileDropViewport.FindMainWindow(hit);
     }
 
     private void HideTarget()
@@ -298,8 +316,6 @@ internal sealed class ExplorerDropTarget : Form
     private static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")]
     private static extern IntPtr WindowFromPoint(Point point);
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetAncestor(IntPtr window, uint flag);
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]

@@ -9,11 +9,33 @@ namespace SoulLink.Services;
 
 internal sealed record RdpFileDropPortalRequest(long Window, int X, int Y, string[] Paths);
 
+internal enum RdpFileDropPortalStatus : byte
+{
+    Ready = 1,
+    DropTargetUnavailable = 2,
+    ExplorerTrackingUnavailable = 3,
+}
+
 internal static class RdpFileDropPortalWire
 {
     internal const string PipePrefix = "SoulLink_RdpFileDrop_";
+    internal const int AccessDeniedExitCode = 5; // ERROR_ACCESS_DENIED
     internal const int MaxPaths = 512;
     private const int MaxMessage = 2 * 1024 * 1024;
+    private const byte StartupMarker = 0xA6;
+
+    internal static Task WriteStartupAsync(Stream stream, RdpFileDropPortalStatus status)
+        => stream.WriteAsync(new byte[] { StartupMarker, (byte)status }).AsTask();
+
+    internal static async Task<RdpFileDropPortalStatus> ReadStartupAsync(Stream stream, CancellationToken ct)
+    {
+        byte[] bytes = new byte[2];
+        await stream.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
+        var status = (RdpFileDropPortalStatus)bytes[1];
+        if (bytes[0] != StartupMarker || !Enum.IsDefined(status))
+            throw new InvalidDataException("文件拖放组件与当前版本不匹配，请重新安装完整更新包。");
+        return status;
+    }
 
     internal static async Task WriteAsync(Stream stream, RdpFileDropPortalRequest request)
     {

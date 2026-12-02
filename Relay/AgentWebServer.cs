@@ -721,11 +721,7 @@ namespace SoulLink.Relay
         }
 
         /// <summary>
-        /// ★ P0 传输层（2026-11-24）：按需 IDR。POST /api/idr → SessionRecorder.RequestKeyFrame()。
-        /// 前端解码失败/花屏时先请求 IDR 而非断流重连（重连代价极大：新订阅 + 等按需 IDR + 首帧）。
-        /// ★ 必须限流：Moonlight 教训——网络不稳时前端会狂请求 IDR，不限流会把
-        ///   RequestKeyFrame（置位 _forceKeyFrame + 唤醒 worker）打成风暴 → 编码器反复重建拥塞。
-        ///   这里服务端按「距上次 ≥ IdrMinIntervalMs」限流（客户端也有一层，双保险）。
+        /// 播放器可在当前连接中请求关键帧恢复解码。按 IdrMinIntervalMs 合并短时间内的重复请求。
         /// </summary>
         private static async Task HandleIdrAsync(HttpListenerContext ctx)
         {
@@ -867,43 +863,6 @@ namespace SoulLink.Relay
             };
 
             var resp = RelayAgent.ExecuteWeb(req);
-            // ★ P0 输入触发（2026-11-24）：注入成功 → 立即安排抓帧（方案 B）。
-            //   光标/界面变化是用户预期马上看到的；节流与开关在 NotifyInputActivity 内部。
-            //
-            //   ★★ 2026-11-24（t24 P0-3）：up / click 必须**无视 50ms 限流** ★★
-            //     原实现所有动作一视同仁，而 NotifyInputActivity 内部有
-            //     「50ms 内重复调用直接丢弃」（SessionRecorder.cs:1179）。
-            //     拖动时 pointermove 每 8ms 一条、每条都刷新 _lastInputTriggerMs，
-            //     于是**松手那一帧的触发极可能落进 50ms 窗口被丢弃** ——
-            //     远端其实已经松开了，但**画面没有刷新**，
-            //     用户看到的正是「判定我没松开、要等很久才落位」。
-            //
-            //     up / releaseall / click 是用户唯一能直接感知的操作终点，
-            //     它们必须无条件刷新一次画面（代价只是多编一帧）。
-            bool urgent = cmd == "up" || cmd == "releaseall" || cmd == "click";
-            if (resp.Ok)
-            {
-                SessionRecorder.NotifyInputActivity(urgent);
-                // ★★ 2026-11-24（T26 第④处）：urgent 动作必须**同时升级为关键帧** ★★
-                //
-                //   【为什么只抓帧不够】
-                //     NotifyInputActivity 只是置 _inputActivityPending → worker 抓一帧，
-                //     但编出来的是**普通 P 帧（delta）**。
-                //     而客户端在 firstKey === false 状态（web-index.html:1536）时
-                //     **只接受 key/SPS/PPS，丢弃所有 delta**。
-                //   ⇒ 服务端「抓了帧、也发了」，客户端「收到、但整帧丢弃」，
-                //     用户看到的仍然是「松手没反应」。
-                //     这正是用户说的「输出操作会触发关键帧，但没有松开这个触发」。
-                //
-                //   【为什么是 urgent 而不是全部】
-                //     up/releaseall/click 发生在「画面即将静止」的时刻（松手后桌面不再变化），
-                //     也是客户端最可能处在等 IDR 窗口里的时刻；
-                //     而 move 是连续高频的，给它升 IDR 只会打出 IDR 风暴。
-                //
-                //   【节流】RequestKeyFrame 内部已有 200ms 进程内节流（防止连点/拖拽尾部风暴），
-                //     这里直接调用即可；返回 false 表示被节流，属预期，不影响抓帧。
-                if (urgent) SessionRecorder.RequestKeyFrame();
-            }
             // ★ 2026-11-24 光标回传（一步到位修复「网页没有光标」）：
             //   前端 #scr 设了 cursor:none（防本机影子与帧内光标双影），
             //   因此必须由服务端把**宿主真实光标位置**回传，前端画 rcCursor。

@@ -39,6 +39,8 @@ namespace SoulLink.Relay
         private static IScreenCapture Capture => _capture!;
         private static readonly object Gate = new();
         private static readonly List<VideoFrame> Ring = new();
+        private static int _publishedParameterVersion = -1;
+        private static long _publishedCaptureGeneration = -1;
 
         // ★ P0-E：1ms 系统定时器精度——WaitOne(ms) 在默认 15.6ms 粒度下每次节拍超调 0~15ms，
         //   30fps 节拍会被拖到 ~25fps；timeBeginPeriod(1) 后粒度 ~1ms。Windows 全局引用计数，
@@ -62,6 +64,7 @@ namespace SoulLink.Relay
         private static volatile bool _remoteControlEnabled = Environment.GetEnvironmentVariable("SOULLINK_REMOTE_CONTROL") == "1";
         public static bool RemoteControlEnabled => _remoteControlEnabled;
         private static long _captureMs, _convertMs, _encodeMs;
+        private static long? _timingAt;
         private static long _zeroMs;   // ★ P0-F：零拷贝单帧总耗时（抓取→着色器转换→编码，可观测）
         private static long _zeroConvertMs;   // ★ P0-F：零拷贝纯 GPU 转换耗时（不含等帧）
         private static int _configuredBitrate, _negotiatedBitrate;
@@ -214,6 +217,7 @@ namespace SoulLink.Relay
                 if (_captureMode == mode) return;
                 int old = _captureMode;
                 _captureMode = mode; _captureModeVersion++; _captureSwitchRequested = true;
+                ResetViewerBacklogs();
                 RelayAgent.LogQuiet("[capture] 请求热切后端 mode=" + old + " → " + mode + "；等待视频线程切换");
                 RecomputeLifecycle();
             }
@@ -229,9 +233,16 @@ namespace SoulLink.Relay
                 if (_videoParameters == value) return;
                 _videoParameters = value;
                 _videoParameterVersion++;
+                ResetViewerBacklogs();
                 // 空闲时只保存参数；下次有观众/录像才用新值创建编码器。
                 RecomputeLifecycle();
             }
+        }
+
+        private static void ResetViewerBacklogs()
+        {
+            foreach (var viewer in Viewers.Values)
+                lock (viewer.Sync) viewer.Pending.ResetForIdr();
         }
 
         private static IScreenCapture CreateCapture(out string fallbackReason)
@@ -723,7 +734,9 @@ namespace SoulLink.Relay
                     if (_healthStartMs == 0) return null;
                     return new(_healthEncoder, _healthFirstFrameMs,
                         Interlocked.Read(ref _healthCaptureMisses), Interlocked.Read(ref _healthEncoderWaits), _healthQueueDrops,
-                        _healthObservedQueue ? _queueAgeMs : null, _healthObservedQueue ? _queueAgeMaxMs : null);
+                        _healthObservedQueue ? _queueAgeMs : null, _healthObservedQueue ? _queueAgeMaxMs : null,
+                        _timingAt.HasValue ? _captureMs : null, _timingAt.HasValue ? _convertMs : null,
+                        _timingAt.HasValue ? _encodeMs : null, Environment.TickCount64 - _timingAt);
                 }
             }
         }
@@ -806,6 +819,7 @@ namespace SoulLink.Relay
                 _healthCaptureAt = _healthCaptureMisses = _healthEncoderWaits = _healthQueueDrops = 0;
                 _healthEncoder = null;
                 _healthFirstFrameMs = null;
+                _timingAt = null;
                 _healthObservedQueue = false;
                 _queueAgeMs = _queueAgeMaxMs = 0;
                 if (!TryInitializeCapture(out message)) return false;
@@ -881,6 +895,9 @@ namespace SoulLink.Relay
             bool waitingForMfKeyFrame = false;
             bool useMfSoftware = false;
             long frameIndex = 0;
+            long workerStarted = Stopwatch.GetTimestamp();
+            long lastMfTimestampUs = -1;
+            var submittedMfFrames = new Queue<(long TimestampUs, DateTime CapturedAt, bool Keepalive)>();
             byte[]? previousBgra = null;
             byte[]? nv12Buffer = null;
             long previousFrameSeq = -1;   // DDA 后端上一次的 FrameSequence（-1=尚未取得）
@@ -912,6 +929,7 @@ namespace SoulLink.Relay
                             useMfSoftware = false;
                             if (!TryInitializeCapture(out _)) return;
                             encoder?.Dispose(); encoder = null;
+                            submittedMfFrames.Clear();
                             gpuConverter?.Dispose(); gpuConverter = null;
                             frameIndex = 0; previousBgra = null; previousFrameSeq = -1;
                             appliedCaptureVersion = version;
@@ -923,6 +941,12 @@ namespace SoulLink.Relay
                     if (captureGeneration != appliedCaptureGeneration)
                     {
                         previousBgra = null; previousFrameSeq = -1; previousZeroSeq = -1;
+                        if (encoder is MfFrameEncoder { HasPendingOutput: true })
+                        {
+                            encoder.Dispose(); encoder = null;
+                            submittedMfFrames.Clear();
+                            waitingForMfKeyFrame = true;
+                        }
                         appliedCaptureGeneration = captureGeneration;
                     }
                     VideoParameters parameters;
@@ -932,15 +956,15 @@ namespace SoulLink.Relay
                     {
                         string oldDescription = applied?.Describe() ?? "未记录";
                         RelayAgent.LogQuiet("[video] 参数热更新：" + oldDescription + " → " + parameters.Describe());
-                        // 仅 worker 替换编码器；保留观众 HTTP 连接、字典和各自 Pending 队列。
+                        // 仅 worker 替换编码器；保留观众 HTTP 连接，后续由新 IDR 恢复。
                         encoder.Dispose(); encoder = null;
+                        submittedMfFrames.Clear();
                         gpuConverter?.Dispose(); gpuConverter = null;
                         frameIndex = 0; previousBgra = null;
                         // ★ 热切后强制按需 IDR：与 432 行静止判定解耦。即使画面完全静止，
                         //   也必须让重建后的编码器首帧必出 SPS/PPS+IDR，否则前端 10s 看门狗
                         //   在「热切后静止」场景等不到新关键帧而断流（W8 根因）。
                         lock (Gate) { _forceKeyFrame = true; }
-                        // 保留 Pending：旧帧之后由新 IDR 续接，viewer 不重建、不断开。
                     }
                     int fps, keepSec;
                     bool hasViewers;
@@ -958,15 +982,23 @@ namespace SoulLink.Relay
                     //   ★ P0 输入触发（2026-11-24）：输入活动同样绕过节拍立即抓帧——
                     //     注入后的光标/界面变化是用户「预期马上看到」的内容，不能等下一拍。
                     //     只消费一次性标志；真实帧仍走 fps 节流（不破坏节拍器累计语义）。
-                    bool inputTrigger = _inputActivityPending;
-                    _inputActivityPending = false;
+                    int inputActivity = Interlocked.Exchange(ref _pendingInputActivity, 0);
+                    bool inputTrigger = inputActivity != 0;
                     // ★ T29：只有 urgent（up/click/releaseall）才允许抓屏走短超时，
                     //   move 触发的普通 inputTrigger 仍走完整 100ms —— 否则拖动会退化成复用旧帧。
-                    bool urgentInput = ConsumeUrgentInput();
-                    bool forceKeyFrame = ConsumeKeyFrameRequest();
-                    if (!forceKeyFrame && !inputTrigger && !WaitUntilNextSlot(ref nextAt))
+                    bool urgentInput = (inputActivity & UrgentInput) != 0;
+                    bool mfKeyFrameTimedOut = encoder is MfFrameEncoder { KeyFrameRequestExpired: true };
+                    bool forceKeyFrame = ConsumeKeyFrameRequest() || mfKeyFrameTimedOut;
+                    if (!forceKeyFrame && !inputTrigger)
                     {
-                        continue;
+                        if (encoder is MfFrameEncoder { HasPendingOutput: true } pending)
+                        {
+                            byte[]? ready = pending.TryTakeReadyOutput();
+                            DetectSoftwareFallback();
+                            if (ready != null)
+                                PublishCpuPacket(ready, fps, keepSec, parameterVersion, captureGeneration);
+                        }
+                        if (!WaitUntilNextSlot(nextAt, encoder as MfFrameEncoder)) continue;
                     }
                     // ★★ 零拷贝分支（GPU 零拷贝阶段B）：WGC/DDA 纹理直通 NVENC，不读回 CPU、不做 CPU 转换。
                     //   ★ 触发条件：converter 已建 + GPU 后端（WGC/DDA，接口 TryCaptureBgraTexture 支持）+ NVENC SDK。
@@ -1011,6 +1043,7 @@ namespace SoulLink.Relay
                             if (Capture.TryCaptureBgraTexture(out IntPtr sharedHandle, out int zw, out int zh)
                                 && sharedHandle != IntPtr.Zero && zw > 0 && zh > 0)
                             {
+                                long textureCaptureMs = zeroClock.ElapsedMilliseconds;
                                 // 静止判定：后端 FrameSequence 变化才编码（DDA 的 WAIT_TIMEOUT 已在此前返回 false，
                                 //   WGC 靠 FrameSequence 判定静止；不读回 CPU 字节比对）
                                 long curSeq = Capture.FrameSequence;
@@ -1032,7 +1065,9 @@ namespace SoulLink.Relay
                                     {
                                         convClock.Stop();
                                         _zeroConvertMs = convClock.ElapsedMilliseconds;
+                                        long textureEncodeStart = Stopwatch.GetTimestamp();
                                         byte[]? zNal = nvencZero.EncodeD3D11Texture(nv12Tex, frameIndex * 1_000_000L / fps);
+                                        long textureEncodeMs = (long)Stopwatch.GetElapsedTime(textureEncodeStart).TotalMilliseconds;
                                         if (zNal != null && zNal.Length > 0)
                                         {
                                             nv12Buffer = null;
@@ -1041,10 +1076,17 @@ namespace SoulLink.Relay
                                             var zFrame = new VideoFrame { Nal = zNal, At = DateTime.Now, KeyFrame = IsKeyFrame(zNal) };
                                             lock (Gate)
                                             {
+                                                if (_stopRequested || parameterVersion != _videoParameterVersion || _captureSwitchRequested)
+                                                    continue;
                                                 Interlocked.Exchange(ref _healthCaptureAt, Environment.TickCount64);
                                                 Ring.Add(zFrame);
+                                                _publishedParameterVersion = parameterVersion;
+                                                _publishedCaptureGeneration = captureGeneration;
                                                 _totalFrames++;
-                                                _captureMs = 0; _convertMs = 0; _encodeMs = 0;   // 零拷贝：CPU 段为 0
+                                                _captureMs = textureCaptureMs;
+                                                _convertMs = _zeroConvertMs;
+                                                _encodeMs = textureEncodeMs;
+                                                _timingAt = Environment.TickCount64;
                                                 _zeroMs = zeroClock.ElapsedMilliseconds;        // ★ P0-F：零拷贝整段耗时
                                                 _status = "recording"; _lastError = "";
                                                 if (_totalFrames % 30 == 0)
@@ -1126,6 +1168,7 @@ namespace SoulLink.Relay
 
                     var frameStart = Stopwatch.StartNew();
                     var bgra = CaptureBgraWithProbe(out int width, out int height, checkDdaBlackFrames);
+                    long capturedAtTicks = Stopwatch.GetTimestamp();
                     // ★ T29：抓完立刻复位，避免影响后续拍（下一拍若不是输入触发就该等满超时）
                     if (Capture is DxgiDdaCapture ddaReset) ddaReset.InputTriggeredFrame = false;
                     _loopSequence++; _lastCaptureAt = DateTime.UtcNow;
@@ -1142,12 +1185,18 @@ namespace SoulLink.Relay
                         //   若就此 continue，这次输入活动就白丢了 —— 用户点一下、松一下，
                         //   恰好撞上抓屏空转那一拍，画面就永远不刷新。
                         //   与上面 forceKeyFrame 同法：**重新置位**，下一拍继续强制出帧。
-                        if (inputTrigger) _inputActivityPending = true;
-                        IdleWait();
+                        if (inputTrigger) Interlocked.Or(ref _pendingInputActivity, inputActivity);
+                        IdleWait(forceKeyFrame || inputTrigger ? null : encoder as MfFrameEncoder);
                         continue;
                     }
                     Interlocked.Exchange(ref _healthCaptureAt, Environment.TickCount64);
                     bool captureChanged = captureGeneration != _captureSwapGeneration;
+                    captureGeneration = _captureSwapGeneration;
+                    if (captureChanged)
+                    {
+                        appliedCaptureGeneration = captureGeneration;
+                        previousZeroSeq = -1;
+                    }
                     forceKeyFrame |= captureChanged;
                     if (forceKeyFrame && encoder != null)
                     {
@@ -1156,11 +1205,13 @@ namespace SoulLink.Relay
                             // NVENC 精确按需 IDR：不重建，下一帧 FORCEIDR
                             encoder.RequestKeyFrame();
                         }
-                        else if (!waitingForMfKeyFrame)
+                        else if (encoder is MfFrameEncoder mfKeyFrame && (captureChanged || mfKeyFrameTimedOut ||
+                            (!waitingForMfKeyFrame && !mfKeyFrame.TryRequestKeyFrame())))
                         {
-                            // MF 无精确 IDR。只重建一次，之后继续向同一实例喂帧，直到它产出关键帧。
+                            // Keep the previous rebuild fallback for drivers that reject or ignore the request.
                             encoder.Dispose();
                             encoder = null;
+                            submittedMfFrames.Clear();
                             frameIndex = 0;
                         }
                     }
@@ -1196,10 +1247,11 @@ namespace SoulLink.Relay
                     //   松手瞬间桌面静止 → 直接 continue → **inputTrigger 被白白消费掉**。
                     //   → 表现：点了没反应、松手不落位、要等 250ms 保温帧。
                     //   inputTrigger 是一次性标志，放行一次即止，**不会**破坏静止省 CPU 语义。
-                    if (!forceKeyFrame && !waitingForMfKeyFrame && !desktopChanged && !keepaliveDue && !inputTrigger)
+                    if (!forceKeyFrame && !waitingForMfKeyFrame && !desktopChanged && !keepaliveDue && !inputTrigger &&
+                        encoder is not MfFrameEncoder { KeyFrameRequestPending: true })
                     {
                         _skippedStaticFrames++;
-                        IdleWait();
+                        IdleWait(encoder as MfFrameEncoder);
                         continue;
                     }
                     // 到拍或按需 IDR：提交 previous 供下一轮静止判定（latest-wins）。
@@ -1212,6 +1264,7 @@ namespace SoulLink.Relay
                     {
                         previousBgra = null;
                         encoder?.Dispose();
+                        submittedMfFrames.Clear();
                         gpuConverter?.Dispose(); gpuConverter = null;
                         encoder = CreateEncoder(ew, eh, fps, parameters, useMfSoftware);
                         waitingForMfKeyFrame = encoder is MfFrameEncoder;
@@ -1241,8 +1294,10 @@ namespace SoulLink.Relay
                             }
                             catch (Exception ex) { RelayAgent.LogQuiet("[video] GPU 着色器转换器创建失败，降级 CPU：" + ex.Message); }
                         }
-                        RelayAgent.LogQuiet("[video] 编码器=" + encoder.Name + " 配置码率=" + encoder.ConfiguredBitrateKbps
+                        string backend = encoder is MfFrameEncoder mediaFoundation ? " / " + mediaFoundation.BackendName : "";
+                        RelayAgent.LogQuiet("[video] 编码器=" + encoder.Name + backend + " 配置码率=" + encoder.ConfiguredBitrateKbps
                             + "kbps MFT读回=" + encoder.NegotiatedBitrateKbps + "kbps fps=" + fps + " 尺寸=" + ew + "x" + eh);
+                        if (encoder.LastError.Length > 0) RelayAgent.LogQuiet("[video] " + encoder.LastError);
                         // ★ P0-H 可观测性：抓屏源/编码器/同 GPU/零拷贝路由一览（用户排障全靠这行）
                         RelayAgent.LogQuiet("[gpu] 抓屏源=" + (captureName.Length > 0 ? captureName : "未知")
                             + "(" + GpuAdapter.VendorHex(captureVendor) + "); 编码器=" + encoder.Name
@@ -1255,42 +1310,40 @@ namespace SoulLink.Relay
                     nv12Buffer = BgraToNv12(bgra, ew, eh, width * 4, nv12Buffer);
                     long convertMs = convertStart.ElapsedMilliseconds;
                     var encodeStart = Stopwatch.StartNew();
-                    byte[]? nal = encoder.EncodeNv12(nv12Buffer, frameIndex * 1_000_000L / fps);
-                    if (!useMfSoftware && encoder is MfFrameEncoder { UsingSoftware: true })
+                    byte[]? nal;
+                    if (encoder is MfFrameEncoder mf)
                     {
-                        useMfSoftware = true;
-                        waitingForMfKeyFrame = true;
-                        lock (Gate) _healthEncoder = encoder.Name;
-                        RelayAgent.LogQuiet("[video] 已切换至软件 H.264，等待新关键帧");
-                    }
-                    long encodeMs = encodeStart.ElapsedMilliseconds;
-                    _lastEncodeAt = DateTime.UtcNow;
-                    bool keyFrame = nal is { Length: > 0 } && IsKeyFrame(nal);
-                    if (keyFrame) waitingForMfKeyFrame = false;
-                    if (!waitingForMfKeyFrame && nal is { Length: > 0 })
-                    {
-                        frameIndex++; _noNalFrames = 0; _lastNalAt = DateTime.UtcNow;
-                        var frame = new VideoFrame { Nal = nal, At = DateTime.Now, KeyFrame = keyFrame };
-                        lock (Gate)
+                        long captureTimestamp = (long)Stopwatch.GetElapsedTime(workerStarted, capturedAtTicks).TotalMicroseconds;
+                        long timestampUs = lastMfTimestampUs = Math.Max(lastMfTimestampUs + 1, captureTimestamp);
+                        if (submittedMfFrames.Count == 8) submittedMfFrames.Dequeue();
+                        submittedMfFrames.Enqueue((timestampUs, _lastCaptureAt.ToLocalTime(), keepaliveFrame));
+                        nal = mf.EncodeNv12(nv12Buffer, timestampUs, LifecycleChanged);
+                        if (!mf.LastInputWasAccepted)
                         {
-                            Ring.Add(frame);
-                            _totalFrames++;
-                            if (keepaliveFrame) _keepaliveFrames++;   // ★ P0-D：保活帧计数（验证指标）
-                            _captureMs = captureMs; _convertMs = convertMs; _encodeMs = encodeMs;
-                            _status = "recording"; _lastError = "";
-                            if (_totalFrames % 30 == 0)
-                                RelayAgent.LogQuiet("[video] 共享管线 total=" + _totalFrames + " viewers=" + Viewers.Count
-                                    + " captureMs=" + captureMs + " convertMs=" + convertMs + " encodeMs=" + encodeMs
-                    + ((Capture is DxgiDdaCapture lc) ? (" acqMs=" + lc.LastAcquireTimeoutMs) : "")
-                                    + " loop=" + _loopSequence + " lastCapture=" + _lastCaptureAt.ToString("HH:mm:ss.fff")
-                                    + " lastEncode=" + _lastEncodeAt.ToString("HH:mm:ss.fff") + " lastNal=" + _lastNalAt.ToString("HH:mm:ss.fff")
-                                    + " staticSkipped=" + _skippedStaticFrames + " keepalive=" + _keepaliveFrames
-                                    + " queueDrops=" + _viewerQueueDrops + " queueDepthMax=" + _viewerQueueDepthMax
-                                    + " queueAge=" + _queueAgeMs + " queueAgeMax=" + _queueAgeMaxMs);
-                            TrimFrames(frame.At, fps, keepSec);
-                            PublishToViewers(frame);
+                            // The MFT had no input credit this time. Retain the user's update for the next capture.
+                            previousBgra = null;
+                            previousFrameSeq = -1;
                         }
                     }
+                    else
+                    {
+                        nal = encoder.EncodeNv12(nv12Buffer, frameIndex * 1_000_000L / fps);
+                    }
+                    long encodeMs = encodeStart.ElapsedMilliseconds;
+                    lock (Gate)
+                    {
+                        if (parameterVersion == _videoParameterVersion && !_captureSwitchRequested)
+                        {
+                            _captureMs = captureMs;
+                            _convertMs = convertMs;
+                            _encodeMs = encodeMs;
+                            _timingAt = Environment.TickCount64;
+                        }
+                    }
+                    DetectSoftwareFallback();
+                    _lastEncodeAt = DateTime.UtcNow;
+                    if (nal is { Length: > 0 })
+                        PublishCpuPacket(nal, fps, keepSec, parameterVersion, captureGeneration, keepalive: keepaliveFrame);
                     if (nal == null || nal.Length == 0)
                     {
                         _noNalFrames++;
@@ -1340,6 +1393,60 @@ namespace SoulLink.Relay
                         StartCore(_fps, _quality, _keepSeconds, _sessionId, out _);
                 }
             }
+
+            void DetectSoftwareFallback()
+            {
+                if (useMfSoftware || encoder is not MfFrameEncoder { UsingSoftware: true } mf) return;
+                useMfSoftware = true;
+                waitingForMfKeyFrame = true;
+                lock (Gate) _healthEncoder = mf.Name;
+                RelayAgent.LogQuiet("[video] 已切换至软件 H.264，等待新关键帧：" + mf.LastError);
+            }
+
+            void PublishCpuPacket(byte[] nal, int fps, int keepSec, int parameterVersion, long captureGeneration,
+                bool keepalive = false)
+            {
+                DateTime capturedAt = DateTime.Now;
+                if (encoder is MfFrameEncoder mf)
+                {
+                    long timestampUs = mf.LastOutputTimestampUs;
+                    while (submittedMfFrames.TryPeek(out var frameInfo) && frameInfo.TimestampUs <= timestampUs)
+                    {
+                        submittedMfFrames.Dequeue();
+                        if (frameInfo.TimestampUs != timestampUs) continue;
+                        capturedAt = frameInfo.CapturedAt;
+                        keepalive = frameInfo.Keepalive;
+                        break;
+                    }
+                }
+                bool keyFrame = IsKeyFrame(nal);
+                if (waitingForMfKeyFrame && !keyFrame) return;
+                lock (Gate)
+                {
+                    if (_stopRequested || parameterVersion != _videoParameterVersion || _captureSwitchRequested ||
+                        captureGeneration != _captureSwapGeneration) return;
+                    if (keyFrame) waitingForMfKeyFrame = false;
+                    frameIndex++; _noNalFrames = 0; _lastNalAt = DateTime.UtcNow;
+                    var frame = new VideoFrame { Nal = nal, At = capturedAt, KeyFrame = keyFrame };
+                    Ring.Add(frame);
+                    _publishedParameterVersion = parameterVersion;
+                    _publishedCaptureGeneration = captureGeneration;
+                    _totalFrames++;
+                    if (keepalive) _keepaliveFrames++;
+                    _status = "recording"; _lastError = "";
+                    if (_totalFrames % 30 == 0)
+                        RelayAgent.LogQuiet("[video] 共享管线 total=" + _totalFrames + " viewers=" + Viewers.Count
+                            + " captureMs=" + _captureMs + " convertMs=" + _convertMs + " encodeMs=" + _encodeMs
+                            + ((Capture is DxgiDdaCapture lc) ? (" acqMs=" + lc.LastAcquireTimeoutMs) : "")
+                            + " loop=" + _loopSequence + " lastCapture=" + _lastCaptureAt.ToString("HH:mm:ss.fff")
+                            + " lastEncode=" + _lastEncodeAt.ToString("HH:mm:ss.fff") + " lastNal=" + _lastNalAt.ToString("HH:mm:ss.fff")
+                            + " staticSkipped=" + _skippedStaticFrames + " keepalive=" + _keepaliveFrames
+                            + " queueDrops=" + _viewerQueueDrops + " queueDepthMax=" + _viewerQueueDepthMax
+                            + " queueAge=" + _queueAgeMs + " queueAgeMax=" + _queueAgeMaxMs);
+                    TrimFrames(DateTime.Now, fps, keepSec);
+                    PublishToViewers(frame);
+                }
+            }
         }
 
         private static long _lastViewerRecoveryMs;
@@ -1386,7 +1493,8 @@ namespace SoulLink.Relay
                 }
                 viewerId = ++_nextViewerId;
                 // An older cached IDR cannot be followed by a live P-frame: the intervening references are missing.
-                if (Ring.Count > 0 && Ring[^1].KeyFrame) initial = Ring[^1].Nal;
+                if (_publishedParameterVersion == _videoParameterVersion && _publishedCaptureGeneration == _captureSwapGeneration &&
+                    !_captureSwitchRequested && Ring.Count > 0 && Ring[^1].KeyFrame) initial = Ring[^1].Nal;
                 Viewers[viewerId] = new Viewer(initial != null);
                 _forceKeyFrame = true;
                 RecomputeLifecycle();
@@ -1409,35 +1517,11 @@ namespace SoulLink.Relay
 
         public static bool HasViewer(int viewerId) { lock (Gate) return Viewers.ContainsKey(viewerId); }
 
-        // ── 按需 IDR 的进程内节流（2026-11-24，T26 第④处修复）──────────────
-        //
-        //  【为什么必须有】
-        //    RequestKeyFrame() 原本只置位 _forceKeyFrame，**没有任何节流**。
-        //    HTTP 的 POST /api/idr 有 300ms 限流（AgentWebServer.cs:73 IdrMinIntervalMs），
-        //    但**输入路径直接调用会绕过那道 HTTP 限流**。
-        //    拖动结束/连点时 urgent 动作可能 10Hz 以上，若每次都强制 IDR：
-        //      · IDR 体积是 P 帧的数倍 → 带宽暴涨；
-        //      · NVENC 每帧重建 GOP → 编码耗时飙升 → 反而更卡
-        //      · Moonlight 的教训（代码里原话）：「狂请求会拥塞崩溃」。
-        //
-        //  【阈值为什么取 200ms】
-        //    · 必须 > 客户端 requestIdr 限流(500ms)? 不必 —— 那是**客户端**发的，与本进程内路径互不相干；
-        //    · 必须 > 服务端 HTTP 限流(300ms)? 也不必 —— 两条路径独立计数，取小一点更稳；
-        //    · 取 200ms 的理由：urgent 动作（松手/点击）的真实发生频率是人手级别（≤5Hz，即 ≥200ms 间隔），
-        //      200ms 恰好覆盖「人手正常操作」而不丢，同时把机械重复（脚本连点、拖拽尾部的抖动）压掉；
-        //    · 与保活 250ms 同量级，不会引入比现有节拍更密的 IDR。
-        //    → 稳态下最多 5 次 IDR/秒，且只在真有 urgent 输入时；静止时一次都不发。
+        // 多个观看者同时清空过期队列时可以共享下一张关键帧。
         private const long KeyFrameMinIntervalMs = 200;
         private static long _lastKeyFrameReqMs;
 
-        /// <summary>
-        /// ★ P1 加固：供首帧等待方（AgentWebServer.WriteStreamAsync）主动再触发一次按需 IDR。
-        /// 置位 _forceKeyFrame 并唤醒 worker，让 worker 即使画面静止也强制编码下一帧（双保险）。
-        ///
-        /// ★ 2026-11-24（T26）：加**进程内 200ms 节流**（见上方 KeyFrameMinIntervalMs 的说明）。
-        ///   需要无条件置位的老调用方（HTTP /api/idr 已自带 300ms 限流）请用 RequestKeyFrameUnthrottled。
-        /// </summary>
-        /// <returns>true = 本次确实置位了；false = 被节流跳过。</returns>
+        /// <summary>合并短时间内的关键帧恢复请求，唤醒当前会话的编码线程。</summary>
         public static bool RequestKeyFrame()
         {
             long now = Environment.TickCount64;
@@ -1449,10 +1533,7 @@ namespace SoulLink.Relay
             return true;
         }
 
-        /// <summary>
-        /// 无条件请求关键帧（不做进程内节流）。
-        /// 仅供**已经有自己限流**的调用方使用：目前是 HTTP POST /api/idr（300ms 限流）。
-        /// </summary>
+        /// <summary>首帧等待和 HTTP 恢复端点各自限流后，直接唤醒编码线程。</summary>
         internal static void RequestKeyFrameUnthrottled()
         {
             lock (Gate) { _forceKeyFrame = true; }
@@ -1473,40 +1554,11 @@ namespace SoulLink.Relay
             string? raw = Environment.GetEnvironmentVariable("SOULLINK_INPUT_TRIGGER");
             return !(raw == "0");
         }
-        private static volatile bool _inputActivityPending;   // worker 侧消费的一次性标志
+        private const int NormalInput = 1, UrgentInput = 2;
+        private static int _pendingInputActivity;
 
-        /// <summary>输入通道成功注入后调用：立即安排一次抓帧编码（限流 50ms，绕过 fps 节拍）。</summary>
-        /// <param name="urgent">
-        /// true = 跳过 50ms 限流，无条件触发一次抓帧。
-        ///
-        /// ★ 2026-11-24（t24 P0-3）：**松手 up / click / releaseall 必须传 true**。
-        ///   拖动时 pointermove 每 8ms 一条、每条都刷新限流时间戳，
-        ///   松手那一帧极可能落进 50ms 窗口被丢掉 —— 远端松开了但**画面不刷新**，
-        ///   用户看到的就是「判定我没松开、要等很久才落位」。
-        ///   这类动作是用户唯一能直接感知的操作终点，多编一帧的代价远小于「看起来卡住」。
-        /// </param>
-        /// <summary>
-        /// ★ 2026-11-24（T29）：本拍是否由 **urgent** 动作（up/click/releaseall）触发。
-        ///
-        ///   【为什么必须与 inputTrigger 分开】**
-        ///     move 也会调 NotifyInputActivity（50ms 限流 ≈ 20Hz），所以拖动期间
-        ///     「每一拍都是 inputTrigger」。如果抓屏层按 inputTrigger 走短超时/跳过零拷贝，
-        ///     **拖动会退化成「复用旧帧」** —— 正好破坏「拖动必须流畅」这条唯一做对的地方。
-        ///
-        ///   【urgent 才是「桌面即将静止」的信号】
-        ///     松手/点击是操作终点，之后桌面大概率静下来 → 值得用短超时立刻收一帧；
-        ///     而 move 期间桌面一直在变，100ms 内必拿到新帧，**根本不需要特殊处理**。
-        /// </summary>
-        private static volatile bool _urgentInputPending;
-
-        /// <summary>worker 侧消费：本拍是否来自 urgent 动作（消费后立即清）。</summary>
-        private static bool ConsumeUrgentInput()
-        {
-            if (!_urgentInputPending) return false;
-            _urgentInputPending = false;
-            return true;
-        }
-
+        /// <summary>输入成功后唤醒采集线程，连续移动按 50ms 合并。编码器沿用当前参考帧。</summary>
+        /// <param name="urgent">松手、点击或释放全部输入时跳过合并，尽快读取操作结束后的桌面。</param>
         public static void NotifyInputActivity(bool urgent = false)
         {
             if (!_inputTriggerArmed) return;
@@ -1517,8 +1569,7 @@ namespace SoulLink.Relay
             Interlocked.Exchange(ref _lastInputTriggerMs, now);
             Interlocked.Increment(ref _inputTriggerCount);
             // ★ urgent 单独记一个标志：只有它才允许抓屏层走「短超时/跳过零拷贝」
-            if (urgent) _urgentInputPending = true;
-            _inputActivityPending = true;
+            Interlocked.Or(ref _pendingInputActivity, urgent ? UrgentInput : NormalInput);
             LifecycleChanged.Set();   // 唤醒 worker（可能在 WaitUntilNextSlot/IdleWait 里）
         }
 
@@ -1570,12 +1621,12 @@ namespace SoulLink.Relay
         /// 到拍立即 true；未到拍挂起，期间被生命周期事件（stop/热切/参数更新/IDR，
         /// 均经 RecomputeLifecycle→LifecycleChanged.Set）唤醒返回 false，调用方回顶重新判断。
         /// </summary>
-        private static bool WaitUntilNextSlot(ref long nextAt)
+        private static bool WaitUntilNextSlot(long nextAt, MfFrameEncoder? encoder)
         {
             long now = Stopwatch.GetTimestamp();
             if (now >= nextAt) return true;
             int wait = (int)Math.Ceiling((nextAt - now) * 1000d / Stopwatch.Frequency);
-            if (LifecycleChanged.WaitOne(wait)) return false;   // 被唤醒 → 回顶重新判断
+            if (encoder?.WaitForOutputOrChange(LifecycleChanged, wait) ?? LifecycleChanged.WaitOne(wait)) return false;
             return true;   // 到拍
         }
 
@@ -1584,9 +1635,10 @@ namespace SoulLink.Relay
         ///   （stop/热切/参数更新/IDR 请求）立即唤醒；短超时兜底后回循环顶重试抓屏，
         ///   绝不退化成 while(true) 空转（BitBlt/WGC 抓屏不阻塞，必须靠这里兜底）。
         /// </summary>
-        private static void IdleWait()
+        private static void IdleWait(MfFrameEncoder? encoder)
         {
-            LifecycleChanged.WaitOne(5);
+            if (encoder == null) LifecycleChanged.WaitOne(5);
+            else encoder.WaitForOutputOrChange(LifecycleChanged, 5);
         }
 
         /// <summary>取一个已编码帧；没有新帧时返回 null，不做抓屏或编码。</summary>

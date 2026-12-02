@@ -31,7 +31,7 @@ namespace SoulLink.Relay
     ///   · CreateForWindow 优先，CreateForMonitor 降级；运行时失败也降级。
     ///   · 生命周期：引用计数 = 观众数 + (录制?1:0)，归零后 30 秒宽限再停。
     /// </summary>
-    internal sealed class WgcCapture : IScreenCapture, IDisposable
+    internal sealed class WgcCapture(bool reuseUnchangedBgra = false) : IScreenCapture, IDisposable
     {
         public string Name => "WGC";
 
@@ -97,6 +97,9 @@ namespace SoulLink.Relay
         private ID3D11Texture2D? _gpuTexture;
         private int _gpuWidth, _gpuHeight;
         private long _gpuFrameTs;           // _gpuTexture 内容对应的帧时间戳（0=无有效帧）
+        private long _textureRevision;
+        private long _readbackRevision;
+        private byte[]? _readbackPixels;
 
         // ★ B：帧池真实尺寸（item.Size，非 ContentSize）
         private Windows.Graphics.SizeInt32 _poolSize;
@@ -277,6 +280,7 @@ namespace SoulLink.Relay
                 _gpuTexture = null;
                 _gpuWidth = _gpuHeight = 0;
                 _gpuFrameTs = 0;
+                _readbackPixels = null;
             }
 
             try { _winrtDevice?.Dispose(); } catch { }
@@ -434,6 +438,8 @@ namespace SoulLink.Relay
                     return null;   // 尚未收到有效帧
 
                 width = _gpuWidth; height = _gpuHeight;
+                if (reuseUnchangedBgra && _readbackPixels != null && _readbackRevision == _textureRevision)
+                    return _readbackPixels;
                 var bgra = ReadBackTexture(device, context, gpuTex, width, height);
                 if (bgra == null) return null;
 
@@ -450,6 +456,11 @@ namespace SoulLink.Relay
                     }
                     width = height = 0;
                     return null;
+                }
+                if (reuseUnchangedBgra)
+                {
+                    _readbackPixels = bgra;
+                    _readbackRevision = _textureRevision;
                 }
                 return bgra;
             }
@@ -537,6 +548,7 @@ namespace SoulLink.Relay
             var context = _context;
             if (gpuTex == null || context == null) return;
             context.CopyResource(gpuTex, srcTex);
+            _textureRevision++;
             _gpuFrameTs = frame.SystemRelativeTime.Ticks;
         }
 

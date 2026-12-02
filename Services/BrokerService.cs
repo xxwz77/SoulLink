@@ -12,7 +12,7 @@ using Microsoft.Extensions.Logging;
 
 namespace SoulLink.Services
 {
-    /// <summary>LocalSystem 服务：仅部署测试版管理员代理，不执行任何输入。</summary>
+    /// <summary>LocalSystem 服务：部署固定的会话代理，并按已登记代理的请求启动普通软件。</summary>
     public static class BrokerService
     {
         internal static void Trace(string stage, string detail = "")
@@ -49,7 +49,11 @@ namespace SoulLink.Services
         {
             private readonly SemaphoreSlim _gate = new(1, 1);
             private readonly System.Collections.Concurrent.ConcurrentDictionary<int, int> _agents = new();
-            protected override async Task ExecuteAsync(CancellationToken ct)
+            private readonly BrokerProgramServer _programs = new();
+            protected override Task ExecuteAsync(CancellationToken ct)
+                => Task.WhenAll(ListenLegacyAsync(ct), _programs.ListenAsync(ct));
+
+            private async Task ListenLegacyAsync(CancellationToken ct)
             {
                 Trace("WORKER_READY", "pipe accept loop");
                 while (!ct.IsCancellationRequested)
@@ -82,12 +86,13 @@ namespace SoulLink.Services
                         string? line = await Task.Run(() => reader.ReadLine(), ct).ConfigureAwait(false);
                         Trace("READ_DONE", "request bytes=" + (line?.Length ?? 0));
                         var request = JsonSerializer.Deserialize<BrokerProtocol.Request>(line ?? "");
+                        int clientPid = 0;
                         if (request?.Command != "health")
                         {
                             // ★ 逐项记录认证过程：以前只写一行 AUTH_FAIL，看不出到底是
                             //   OpenProcess / OpenProcessToken / 管理员判定 哪一步失败。
                             Trace("AUTH_BEGIN", "deploy client verification");
-                            string? denied = BrokerSecurity.ValidateClient(pipe, allowSystem: true, out int clientPid);
+                            string? denied = BrokerSecurity.ValidateClient(pipe, allowSystem: true, out clientPid);
                             Trace("AUTH_CLIENT", BrokerSecurity.DescribeProcess(clientPid));
                             if (denied != null)
                             {
@@ -135,13 +140,14 @@ namespace SoulLink.Services
                                 InputTrace.Write("BROKER_STOP_KILL", "★ Broker 正在杀死代理 会话=" + request.SessionId + " pid=" + request.Pid);
                                 process.Kill();
                                 _agents.TryRemove(request.SessionId, out _);
+                                _programs.Forget(request.SessionId);
                                 response = new BrokerProtocol.Response { Ok = true, Code = "STOPPED" };
                             }
                         }
                         else if (request.Command == "ensure")
                         {
                             await _gate.WaitAsync(ct).ConfigureAwait(false);
-                            try { response = Ensure(request); }
+                            try { response = Ensure(request, clientPid); }
                             finally { _gate.Release(); }
                         }
                         else response = BrokerProtocol.Fail("COMMAND", "不支持的 Broker 命令");
@@ -169,7 +175,7 @@ namespace SoulLink.Services
                 catch { }
             }
 
-            private BrokerProtocol.Response Ensure(BrokerProtocol.Request request)
+            private BrokerProtocol.Response Ensure(BrokerProtocol.Request request, int clientPid)
             {
                 if (request.SessionId <= 0 || string.IsNullOrWhiteSpace(request.UserName))
                     return BrokerProtocol.Fail("SESSION", "无效目标会话或用户");
@@ -222,10 +228,11 @@ namespace SoulLink.Services
                     return BrokerProtocol.Fail("VERIFY_AGENT", mismatch);
                 }
                 _agents[request.SessionId] = result.Pid;
+                bool programLaunch = _programs.Register(request.SessionId, result.Pid, identity.Sid, clientPid, request.Nonce);
                 return new BrokerProtocol.Response
                 {
                     Ok = true, Code = "AGENT_STARTED", Pid = result.Pid,
-                    SessionId = identity.SessionId, Message = "管理员代理已启动并完成身份校验"
+                    SessionId = identity.SessionId, Message = "管理员代理已启动并完成身份校验", ProgramLaunch = programLaunch
                 };
             }
 

@@ -1515,6 +1515,10 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
       <form id="bgiUpdateFields" class="bgi-update-fields" hidden>
         <label class="quick-action-field">目标会话<select id="bgiUpdateTarget" required></select></label>
         <label class="quick-action-field">下载来源<select id="bgiUpdateSource" required></select></label>
+        <div id="bgiManualEditor" hidden>
+          <label class="quick-action-field">手动源地址<input id="bgiManualUrl" type="url" maxlength="2048" autocomplete="off" placeholder="HTTPS 安装包、清单或站点地址"></label>
+          <button class="hbtn" id="bgiManualSave" type="button">保存地址</button>
+        </div>
         <label class="quick-action-field">更新包<select id="bgiUpdatePackage" required></select></label>
         <p class="bgi-update-note" id="bgiUpdateAfter"></p>
         <button class="hbtn on" id="bgiUpdateStart" type="submit">开始更新</button>
@@ -1547,6 +1551,10 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
         <label class="quick-action-field">BGI 版本<input data-bgi-trust="version" maxlength="128" autocomplete="off" required></label>
         <label class="quick-action-field">HTTPS 安装包链接<input data-bgi-trust="url" type="url" maxlength="2048" autocomplete="off" required></label>
         <button class="hbtn on" type="submit">提交受托更新</button>
+      <div data-bgi-trust="logTools" hidden>
+          <label>日志日期<input type="date" data-bgi-trust="logDay"></label>
+          <button type="button" data-bgi-trust="logDownload">下载 BGI 日志</button>
+        </div>
       </form>
       <section data-bgi-trust="history" hidden aria-label="受托更新记录"><ul data-bgi-trust="jobs"></ul></section>
       <p class="bgi-update-note" data-bgi-trust="status" role="status"></p>
@@ -2147,6 +2155,7 @@ if (taskWorkspace) $('workspaceNav').addEventListener('click', event => {
 function closeViewer() {
   plLifecycleExit();
   stopLive();
+  pausedLiveDiag = null;
   resetMobileViewport();
   $('player').style.display = 'none';
   const v = $('vid'); v.pause(); v.removeAttribute('src'); v.load();
@@ -2266,7 +2275,7 @@ function startLive() {
       : '该账号的网页远控已关闭，请在桌面端的 RDP 通用设置中开启。', false);
     return;
   }
-  if (paused) { setPh('已暂停', false); return; }
+  if (paused) { showPausedPlayback(); return; }
   liveRunning = true;
   if (mobileOrTablet && cur.remoteControlEnabled) {
     $('shortcutDockBtn').hidden = false;
@@ -2341,7 +2350,7 @@ function setPh(msg, showReconn, buttonText = '重新连接', onClick = retryPlay
   button.style.display = showReconn ? 'inline-flex' : 'none';
 }
 
-let liveDiagRequest = null, liveDiagAttempt = null;
+let liveDiagRequest = null, liveDiagAttempt = null, pausedLiveDiag = null;
 const videoIssueLabels = {
   agent_unavailable: '找不到当前会话的视频代理',
   agent_timeout: '等待电脑端视频代理响应超时',
@@ -2371,25 +2380,34 @@ function markLiveDiag(protocol, phase, httpStatus) {
   paintLiveDiagClient();
 }
 
-function paintLiveDiagClient() {
-  if (!$('liveDiag')?.open) return;
-  const attempt = liveDiagAttempt;
-  const status = $('ph').style.display === 'none' ? '画面已开始播放' : $('phtxt').textContent;
-  const h264 = attempt?.protocol === 'H.264' ? window.__slVideoMetrics : null;
-  const video = attempt?.protocol === 'fMP4' ? $('liveVideo') : null;
+function liveDiagDetails(attempt) {
+  const h264 = attempt.protocol === 'H.264' ? window.__slVideoMetrics : null;
+  const video = attempt.protocol === 'fMP4' ? $('liveVideo') : null;
   const quality = video?.getVideoPlaybackQuality?.();
   const buffer = video?.buffered;
   const bufferSeconds = buffer?.length ? Math.max(0, buffer.end(buffer.length - 1) - video.currentTime) : null;
-  $('liveDiagClient').textContent = [
-    status,
-    attempt ? [attempt.protocol, attempt.phase,
+  return [
+    [attempt.protocol, attempt.phase,
       attempt.httpStatus === null ? '' : 'HTTP ' + attempt.httpStatus,
-      ((performance.now() - attempt.started) / 1000).toFixed(1) + ' 秒'].filter(Boolean).join(' · ') : '',
+      ((performance.now() - attempt.started) / 1000).toFixed(1) + ' 秒'].filter(Boolean).join(' · '),
     failStreak ? '连续重连次数 ' + failStreak : '',
-    h264 && (h264.decoded || h264.skipped) ? '本机解码 ' + h264.decoded + ' 帧 · 追帧跳过 ' + h264.skipped + ' 帧' : '',
-    quality?.totalVideoFrames ? '播放 ' + quality.totalVideoFrames + ' 帧 · 掉帧 ' + quality.droppedVideoFrames : '',
+    h264 && (h264.decoded || h264.skipped) ? '本机解码 ' + h264.decoded + ' 帧 · 绘制 ' + h264.presented +
+      ' 帧 · 跳过 ' + h264.skipped + ' 帧 · 丢弃过期输出 ' + h264.staleOutputs + ' 帧' : '',
+    Number.isFinite(h264?.lastDecodeAgeMs) ? '浏览器接收至最近解码 ' +
+      h264.lastDecodeAgeMs.toFixed(0) + ' 毫秒 · 按帧龄恢复 ' + h264.ageRecoveries + ' 次' : '',
+    quality?.totalVideoFrames ? '播放 ' + quality.totalVideoFrames + ' 帧 · 掉帧 ' + quality.droppedVideoFrames + ' 帧' : '',
     bufferSeconds !== null ? '距缓冲末端 ' + bufferSeconds.toFixed(2) + ' 秒' : '',
   ].filter(Boolean).join('\n');
+}
+
+function paintLiveDiagClient() {
+  if (!$('liveDiag')?.open) return;
+  const status = $('ph').style.display === 'none' ? '画面已开始播放' : $('phtxt').textContent;
+  let details = '';
+  if (liveDiagAttempt) details = liveDiagDetails(liveDiagAttempt);
+  else if (paused && pausedLiveDiag && cur && cur.id === pausedLiveDiag.id && cur.sessionId === pausedLiveDiag.sessionId)
+    details = '上次播放（暂停前）\n' + pausedLiveDiag.details;
+  $('liveDiagClient').textContent = [status, details].filter(Boolean).join('\n');
 }
 
 async function refreshLiveDiag() {
@@ -2443,6 +2461,9 @@ async function refreshLiveDiag() {
         ? data.actualFps.toFixed(1) + ' FPS' : '',
       Number.isInteger(data.agentHttpStatus) ? '代理 HTTP ' + data.agentHttpStatus : ''].filter(Boolean).join(' · '),
       [encoder, metric('管线首个关键帧', health?.firstFrameMs, ' ms')].filter(Boolean).join(' · '),
+      [metric('采集调用', health?.captureMs, ' ms'), metric('色彩转换', health?.convertMs, ' ms'),
+        metric('编码调用', health?.encodeCallMs, ' ms'),
+        metric('距采样', health?.timingAgeMs, ' ms')].filter(Boolean).join(' · '),
       [metric('抓屏未返回帧', health?.captureMisses, ' 次'), metric('编码无输出', health?.encoderWaits, ' 次')].filter(Boolean).join(' · '),
       [metric('发送队列等待', health?.queueAgeMs, ' ms'), metric('最高', health?.queuePeakMs, ' ms'),
         metric('积压丢弃', health?.queueDrops, ' 帧')].filter(Boolean).join(' · '),
@@ -2571,7 +2592,9 @@ function createFmp4SegmentReader(reader) {
   };
 }
 
-function fmp4KeyframeTime(segment) {
+// The relay's decode/presentation clock is 90 kHz. Its samples have no
+// composition offsets. The buffer endpoint also includes the last frame's hold time.
+function fmp4FragmentInfo(segment) {
   const view = new DataView(segment.buffer, segment.byteOffset, segment.byteLength);
   function findBox(type, start, end) {
     for (let offset = start; offset + 8 <= end;) {
@@ -2583,24 +2606,71 @@ function fmp4KeyframeTime(segment) {
     return null;
   }
 
+  if (view.byteLength < 8 || view.getUint32(0) > view.byteLength) return null;
   const traf = findBox(0x74726166, 8, view.getUint32(0)); // traf
   if (!traf) return null;
   const trun = findBox(0x7472756e, traf.start, traf.end); // trun
   const tfdt = findBox(0x74666474, traf.start, traf.end); // tfdt
   if (!trun || trun.end - trun.start < 8 || !tfdt || tfdt.end - tfdt.start < 8) return null;
 
-  const flags = view.getUint32(trun.start) & 0xffffff;
-  let sampleFlags = trun.start + 8 + (flags & 0x1 ? 4 : 0); // optional data offset
-  if (!(flags & 0x4)) { // optional first-sample flags take precedence
-    if (!(flags & 0x400)) return null;
-    sampleFlags += (flags & 0x100 ? 4 : 0) + (flags & 0x200 ? 4 : 0);
-  }
-  if (sampleFlags + 4 > trun.end || (view.getUint32(sampleFlags) & 0x10000)) return null;
+  const version = view.getUint8(tfdt.start);
+  if (version > 1 || (version === 1 && tfdt.end - tfdt.start < 12)) return null;
+  const first = version === 0 ? view.getUint32(tfdt.start + 4)
+    : view.getUint32(tfdt.start + 4) * 0x100000000 + view.getUint32(tfdt.start + 8);
+  if (!Number.isSafeInteger(first)) return null;
 
-  if (view.getUint8(tfdt.start) === 0) return view.getUint32(tfdt.start + 4) / 90000;
-  if (tfdt.end - tfdt.start < 12) return null;
-  const ticks = view.getUint32(tfdt.start + 4) * 0x100000000 + view.getUint32(tfdt.start + 8);
-  return ticks / 90000;
+  const flags = view.getUint32(trun.start) & 0xffffff;
+  const count = view.getUint32(trun.start + 4);
+  if (count === 0 || count > 64) return null;
+  let offset = trun.start + 8 + (flags & 0x1 ? 4 : 0);
+  let firstFlags = null;
+  if (flags & 0x4) {
+    if (offset + 4 > trun.end) return null;
+    firstFlags = view.getUint32(offset);
+    offset += 4;
+  }
+  let defaultDuration = 0, defaultFlags = null;
+  const tfhd = findBox(0x74666864, traf.start, traf.end);
+  if (tfhd && tfhd.end - tfhd.start >= 8) {
+    const headerFlags = view.getUint32(tfhd.start) & 0xffffff;
+    let optional = tfhd.start + 8 + (headerFlags & 0x1 ? 8 : 0) + (headerFlags & 0x2 ? 4 : 0);
+    if (headerFlags & 0x8) {
+      if (optional + 4 > tfhd.end) return null;
+      defaultDuration = view.getUint32(optional);
+      optional += 4;
+    }
+    if (headerFlags & 0x10) optional += 4;
+    if (headerFlags & 0x20) {
+      if (optional + 4 > tfhd.end) return null;
+      defaultFlags = view.getUint32(optional);
+    }
+  }
+  const stride = (flags & 0x100 ? 4 : 0) + (flags & 0x200 ? 4 : 0)
+    + (flags & 0x400 ? 4 : 0) + (flags & 0x800 ? 4 : 0);
+  if (offset + stride * count > trun.end) return null;
+  const sampleFlags = offset + (flags & 0x100 ? 4 : 0) + (flags & 0x200 ? 4 : 0);
+  firstFlags ??= flags & 0x400 ? view.getUint32(sampleFlags) : defaultFlags;
+  const keyframe = firstFlags !== null && !(firstFlags & 0x10000) ? first / 90000 : null;
+  let start = first, duration = 0;
+  let timingKnown = true;
+  for (let i = 0; i < count; i++, offset += stride) {
+    start += duration;
+    duration = flags & 0x100 ? view.getUint32(offset) : defaultDuration;
+    if (!duration || (flags & 0x800 && view.getUint32(offset + stride - 4))) timingKnown = false;
+  }
+  return { keyframe, tail: timingKnown ? start / 90000 : null, duration: timingKnown ? duration / 90000 : null };
+}
+
+function fmp4CatchUpTarget(position, rangeStart, rangeEnd, sample) {
+  const timed = Number.isFinite(sample?.tail) && sample.tail >= rangeStart && sample.tail < rangeEnd;
+  const edge = timed ? sample.tail : rangeEnd;
+  const behind = Math.max(0, edge - position);
+  if (position < rangeStart - 0.05 || behind > (timed ? 0.45 : 1.5)) {
+    const longHold = timed && sample.duration >= 0.18;
+    const target = longHold ? Math.min(rangeEnd - 0.002, edge + 0.01) : edge - (timed ? 0.16 : 0.35);
+    return Math.max(rangeStart, target);
+  }
+  return null;
 }
 
 function waitForFmp4Event(target, eventName, signal, begin) {
@@ -2651,16 +2721,33 @@ async function startFmp4() {
   const request = new AbortController();
   const { signal } = request;
   const startedAt = performance.now();
-  let lastAppend = 0, lastAdvance = startedAt, lastPosition = 0, idrRequested = false;
+  let lastAppend = null, lastAdvance = startedAt, lastPosition = 0, idrRequested = false;
   let reader, source, buffer, objectUrl;
   let awaitingResponse = true;
   let gotFrame = false;
+  let firstFrameCallback = null, catchUpReady = false;
+  let latestSample = null, lastSeekAt = -Infinity;
   const playback = { play, stop, playBlocked: false };
   fmp4Playback = playback;
   const isCurrent = () => fmp4Playback === playback && canPlayLive();
 
   function fail(message, reconnect = false) {
     if (!isCurrent()) return;
+    if (gotFrame && video.readyState >= 2 && video.videoWidth && video.videoHeight) {
+      // Keep the last displayed video frame across reconnect while the new MediaSource warms up.
+      const canvas = $('vframe');
+      try {
+        const gl = getGlRenderer(canvas);
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const context = gl ? null : canvas.getContext('2d');
+        if (gl || context) {
+          if (gl) gl.draw(video, canvas.width, canvas.height);
+          else context.drawImage(video, 0, 0);
+          canvas.classList.add('show');
+        }
+      } catch {}
+    }
     stopFmp4();
     if (reconnect) retryLive(gotFrame, message);
     else setPh(message, true);
@@ -2670,11 +2757,23 @@ async function startFmp4() {
     if (!isCurrent()) return;
     const firstFrame = !gotFrame;
     gotFrame = true;
+    video.classList.add('show');
+    $('vframe').classList.remove('show');
     if (firstFrame) markLiveDiag('fMP4', '浏览器开始播放');
     lastAdvance = performance.now();
     failStreak = 0;
     setPh(null, false);
-    if (firstFrame) initMobileLiveFrame();
+    if (firstFrame) {
+      initMobileLiveFrame();
+      if (typeof video.requestVideoFrameCallback === 'function') {
+        firstFrameCallback = video.requestVideoFrameCallback(() => {
+          firstFrameCallback = null;
+          catchUpReady = true;
+          updateLiveEdge();
+        });
+      } else catchUpReady = true;
+    }
+    updateLiveEdge();
   }
 
   function onAdvance() {
@@ -2682,10 +2781,27 @@ async function startFmp4() {
       lastPosition = video.currentTime;
       lastAdvance = performance.now();
       idrRequested = false;
+      if (gotFrame && !video.seeking) catchUpReady = true;
     }
+    updateLiveEdge();
   }
 
   function onError() { fail('浏览器无法解码实时视频。请更新浏览器或重新连接。'); }
+  function onEnded() { fail('fMP4 视频流已结束。', true); }
+
+  function updateLiveEdge() {
+    if (!isCurrent() || !catchUpReady || video.seeking || !video.readyState) return;
+    const ranges = buffer?.buffered;
+    if (!ranges?.length) return;
+    const now = performance.now();
+    if (now - lastSeekAt < 600) return;
+    const start = ranges.start(ranges.length - 1), end = ranges.end(ranges.length - 1);
+    const target = fmp4CatchUpTarget(video.currentTime, start, end, latestSample);
+    if (target !== null) {
+      lastSeekAt = now;
+      video.currentTime = target;
+    }
+  }
 
   function play() {
     if (!isCurrent()) return;
@@ -2702,11 +2818,13 @@ async function startFmp4() {
   function stop() {
     clearInterval(watchdog);
     stopStats();
+    if (firstFrameCallback !== null) video.cancelVideoFrameCallback?.(firstFrameCallback);
     request.abort();
     reader?.cancel().catch(() => {});
     video.removeEventListener('playing', onPlaying);
     video.removeEventListener('timeupdate', onAdvance);
     video.removeEventListener('error', onError);
+    video.removeEventListener('ended', onEnded);
     video.pause();
     if (buffer && source.readyState === 'open') {
       try { source.removeSourceBuffer(buffer); } catch {}
@@ -2719,10 +2837,11 @@ async function startFmp4() {
 
   const watchdog = setInterval(() => {
     if (!isCurrent() || playback.playBlocked) return;
+    updateLiveEdge();
     const now = performance.now();
     if (gotFrame ? now - lastAdvance >= 8000 : now - startedAt >= 36000) {
       fail(gotFrame ? 'fMP4 画面停止更新。' : 'fMP4 首帧超时，检查当前连接。', true);
-    } else if (!idrRequested && now - lastAdvance >= 3500 && lastAppend) {
+    } else if (!idrRequested && now - lastAdvance >= 3500 && lastAppend !== null) {
       idrRequested = true;
       if (hostedDeviceRoot) void requestIdr('', '', signal, session);
       else fetch(base + '/idr', { method: 'POST', headers, signal, credentials: 'same-origin' }).catch(() => {});
@@ -2770,10 +2889,11 @@ async function startFmp4() {
     objectUrl = URL.createObjectURL(source);
     video.muted = true;
     video.disableRemotePlayback = true;
-    video.classList.add('show');
+    if (!$('vframe').classList.contains('show')) video.classList.add('show');
     video.addEventListener('playing', onPlaying);
     video.addEventListener('timeupdate', onAdvance);
     video.addEventListener('error', onError);
+    video.addEventListener('ended', onEnded);
     await waitForFmp4Event(source, 'sourceopen', signal, () => { video.src = objectUrl; });
     buffer = source.addSourceBuffer(mime);
 
@@ -2782,21 +2902,27 @@ async function startFmp4() {
     while (isCurrent()) {
       const segment = await readSegment(initial);
       if (!isCurrent()) return;
-      if (!segment) { fail('fMP4 视频流已结束。', true); return; }
+      if (!segment) {
+        if (lastAppend !== null && source.readyState === 'open') {
+          source.endOfStream();
+          return;
+        }
+        fail('fMP4 视频流已结束。', true);
+        return;
+      }
       await waitForFmp4Event(buffer, 'updateend', signal, () => buffer.appendBuffer(segment));
       if (!isCurrent()) return;
       if (initial) { initial = false; markLiveDiag('fMP4', '等待媒体分片'); continue; }
       lastAppend = performance.now();
       if (!requestedPlay) { requestedPlay = true; markLiveDiag('fMP4', '媒体已入缓冲，等待播放'); play(); }
-      const keyframe = fmp4KeyframeTime(segment);
+      latestSample = fmp4FragmentInfo(segment);
+      const keyframe = latestSample?.keyframe ?? null;
       if (keyframe !== null) keyframes.push(keyframe);
 
       const ranges = buffer.buffered;
       if (!ranges.length) continue;
-      const edge = ranges.end(ranges.length - 1), rangeStart = ranges.start(ranges.length - 1);
-      if (video.readyState && !video.seeking && (video.currentTime < rangeStart - 0.05 || edge - video.currentTime > 1.5)) {
-        video.currentTime = Math.max(rangeStart, edge - 0.35);
-      }
+      const edge = ranges.end(ranges.length - 1);
+      updateLiveEdge();
       // Keep a confirmed keyframe behind playback so eviction cannot discard its dependent frames.
       const backBufferStart = video.currentTime - 3;
       while (keyframes.length > 1 && keyframes[1] <= backBufferStart) keyframes.shift();
@@ -3116,21 +3242,29 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
     let decoder = null;
     let firstByteTimer = null;
     let presentFrame = null;
+    let endDrainTimer = null;
     let configured = false;
     let firstKey = false;
     let gotFrame = false;        // 本轮是否已出过画面（区分「连不上」和「断了」）
     let stallTimer = null;       // 画面看门狗 setInterval 句柄（函数级声明，finally 才能安全 clear）
-    let lastFrameAt = 0;         // 最近一次解码出帧时间戳（函数级声明，output/finally 共用）
     // ★ 2026-11-24（T26）：首关键帧兜底（修 firstKey 死锁）—— 必须在函数级声明，finally 才能清
     let firstKeyWaitTimer = null;   // 「还没拿到首 key」时的 IDR 重试定时器
     let firstKeyIdrTries = 0;       // 已请求次数（上限 5）
     let noFrameSince = 0;           // 本轮「从未出过画面」的起始时刻（看门狗用）
     let noFrameIdrSent = false;     // 5s 未出画面时是否已补发过 IDR（只发一次）
-    let lastCodec = '';          // 最近一次 SPS 解析出的 codec 串（IDR 恢复时 reconfigure 用）
-    let idrRecoveryCount = 0;    // 本轮已尝试按需 IDR 恢复次数（≥2 次失败则断流重连）
     let auNals = [];             // 当前 AU 的 NAL（纯 NAL 体，无起始码；framed 下 = 一帧的 NAL）
     let auHasKey = false, auHasData = false;
     let sps = null, pps = null;
+    const pendingPictures = new Map(); // synthetic codec timestamp -> complete AU arrival at this browser
+    let lastAuAt = -Infinity, lastPaintedTs = -Infinity;
+    let waitingForKeySince = null, lastKeyRequestAt = -Infinity;
+    let lastFrameAtMs = performance.now();
+
+    function clearAu() {
+      auNals = [];
+      auHasKey = false;
+      auHasData = false;
+    }
 
     function cleanup() {
       if (ac.signal.aborted) return;
@@ -3138,16 +3272,19 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
       if (reader) reader.cancel().catch(() => {});
       if (decoder && decoder.state !== 'closed') decoder.close();
       clearTimeout(firstByteTimer);
+      clearTimeout(endDrainTimer);
       clearInterval(stallTimer);
       clearInterval(firstKeyWaitTimer);
       if (presentFrame !== null) cancelAnimationFrame(presentFrame);
+      pendingPictures.clear();
     }
     h264Cleanup = cleanup;
 
     // 解码帧直接画到 DOM 里的 <canvas id="vframe">，不再经过 <img>。
     // 旧版每帧 canvas.toDataURL('image/jpeg') 等于把省下的带宽又花回去
     //（JPEG 重编码 + base64 膨胀 1.33 倍），已删除。
-    const frameMetrics = { decoded: 0, decodedAt: [], renderMs: [], queueAtOutput: [], presented: 0, skipped: 0 };
+    const frameMetrics = { decoded: 0, decodedAt: [], renderMs: [], queueAtOutput: [], presented: 0, skipped: 0,
+      decodeAgeMs: [], staleOutputs: 0, ageRecoveries: 0, lastDecodeAgeMs: null };
     window.__slVideoMetrics = frameMetrics;
     const canvas = $('vframe');
     const fail = (msg, e) => {
@@ -3174,8 +3311,7 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
     function tryConfigure(nal) {
       const codec = avcCodecFromSps(nal);
       if (!codec) console.warn('[H264] SPS 解析失败，用兜底 avc1.4D4028（Main@4.0）');
-      lastCodec = codec || 'avc1.4D4028';
-      const cfg = { codec: lastCodec, optimizeForLatency: true };
+      const cfg = { codec: codec || 'avc1.4D4028', optimizeForLatency: true };
       try {
         decoder.configure(Object.assign({}, cfg, { hardwareAcceleration: 'prefer-hardware' }));
         configured = true;
@@ -3195,40 +3331,38 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
       if (old && old.length === nal.length && old.every((value, i) => value === nal[i])) return;
       if (isSps) sps = nal.slice(); else pps = nal.slice();
       if (old && configured) {
-        decoder.reset();
-        configured = false;
-        firstKey = false;
-        void requestStreamIdr();
+        resetForKey();
+        askForRecoveryKey(performance.now());
       }
       if (!configured && sps) tryConfigure(sps);
     }
 
-    // ★ P0 传输层（2026-11-24）：解码错误先按需 IDR 恢复，而非直接断流重连。
-    //   请求 IDR（限流）→ reset 解码器 → 用已知 codec reconfigure → firstKey=false 等新 IDR。
-    //   连续 ≥2 次仍失败才 fail()（重连 = 新订阅 + 等 IDR + 首帧，代价大，留作兜底）。
-    async function recoverViaIdr() {
-      if (myGen !== h264Gen) return;
-      console.warn('[H264] 尝试按需 IDR 恢复（第 ' + (idrRecoveryCount + 1) + ' 次）');
-      const ok = await requestStreamIdr();
-      if (myGen !== h264Gen) return;
-      if (!ok) { fail('[H264] IDR 请求失败，断开重连', null); return; }
-      if (decoder && decoder.state !== 'closed') {
-        try { await decoder.reset(); } catch (e) {}
-      }
-      if (myGen !== h264Gen) return;
+    function resetForKey() {
       configured = false;
-      firstKey = false;                 // 丢首 key 前的 delta，等新 IDR
-      auNals = []; auHasKey = false; auHasData = false;
-      if (lastCodec && decoder) {
-        try {
-          decoder.configure({ codec: lastCodec, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware' });
-          configured = true;
-        } catch (e) {
-          try { decoder.configure({ codec: lastCodec, optimizeForLatency: true }); configured = true; }
-          catch (e2) { fail('[H264] IDR 恢复 reconfigure 失败:', e2); return; }
-        }
+      firstKey = false;
+      pendingPictures.clear();
+      if (decoder.state === 'closed') { fail('[H264] 解码器已关闭'); return false; }
+      try { decoder.reset(); }
+      catch (error) { fail('[H264] 无法重置解码器', error); return false; }
+      return true;
+    }
+
+    function askForRecoveryKey(now) {
+      if (now - lastKeyRequestAt < 700) return;
+      lastKeyRequestAt = now;
+      void requestStreamIdr();
+    }
+
+    function beginCatchUp(now, agePressure, needKey) {
+      if (waitingForKeySince === null) {
+        waitingForKeySince = now;
+        if (agePressure) frameMetrics.ageRecoveries++;
+        if (!resetForKey()) return false;
+        if (sps) tryConfigure(sps);
       }
-      lastFrameAt = Date.now();         // 给看门狗一个恢复窗口
+      // Reset before asking. An IDR can arrive before its HTTP acknowledgement.
+      if (needKey) askForRecoveryKey(now);
+      return configured && myGen === h264Gen;
     }
 
     try {
@@ -3246,10 +3380,25 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
         output: (frame) => {
           if (myGen !== h264Gen || !canPlayLive()) { frame.close(); return; }
           const outputAt = performance.now();
+          const arrived = pendingPictures.get(frame.timestamp);
+          if (arrived === undefined) { frame.close(); return; }
+          for (const timestamp of pendingPictures.keys()) {
+            if (timestamp > frame.timestamp) break;
+            pendingPictures.delete(timestamp);
+          }
+          const age = outputAt - arrived;
           frameMetrics.decoded++;
+          frameMetrics.lastDecodeAgeMs = age;
+          frameMetrics.decodeAgeMs.push(age);
+          if (frameMetrics.decodeAgeMs.length > 512) frameMetrics.decodeAgeMs.shift();
           frameMetrics.decodedAt.push(outputAt);
           frameMetrics.queueAtOutput.push(decoder.decodeQueueSize);
           if (frameMetrics.decodedAt.length > 512) { frameMetrics.decodedAt.shift(); frameMetrics.queueAtOutput.shift(); }
+          if (frame.timestamp <= lastPaintedTs || (gotFrame && lastAuAt > arrived && age >= 500)) {
+            frameMetrics.staleOutputs++;
+            frame.close();
+            return;
+          }
           try {
             if (canvas.width !== frame.displayWidth
                 || canvas.height !== frame.displayHeight) {
@@ -3268,7 +3417,9 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
             });
             canvas.classList.add('show');
             setPh(null, false);
-            lastFrameAt = Date.now();     // 真的画出一帧 → 重置画面看门狗
+            lastPaintedTs = frame.timestamp;
+            frameMetrics.presented++;
+            lastFrameAtMs = performance.now();
             if (!gotFrame) {
               gotFrame = true;
               markLiveDiag('H.264', '已绘制首帧');
@@ -3281,14 +3432,9 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
           } finally { frame.close(); }
         },
         error: (e) => {
-          // ★ P0 传输层（2026-11-24）：解码错误先按需 IDR 恢复（≤2 次），失败才断流重连。
-          console.warn('[H264] 解码错误:', e);
-          if (idrRecoveryCount < 2) {
-            idrRecoveryCount++;
-            recoverViaIdr();
-          } else {
-            fail('[H264] 解码错误，IDR 恢复失败，断开重连:', e);
-          }
+          if (myGen !== h264Gen || !canPlayLive()) return;
+          if (decoder.state === 'closed') fail('[H264] 解码器出错，正在重连', e);
+          else beginCatchUp(performance.now(), false, true);
         }
       });
 
@@ -3329,11 +3475,19 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
       //   编码器停转时 read() 会永久 pending；更糟的是即便连接还活着，也可能只吐
       //   SPS/PPS/SEI 等非画面字节 —— 这些字节一直刷新 lastDataAt，看门狗永远不触发。
       //   改为 lastFrameAt：只有 decoder output 真的画出一帧才更新，画面卡住必重连。
-      lastFrameAt = Date.now();
-      noFrameSince = Date.now();   // ★ T26：本轮「从未出过画面」的起点（看门狗用）
+      lastFrameAtMs = performance.now();
+      noFrameSince = lastFrameAtMs;
       stallTimer = setInterval(() => {
         if (myGen !== h264Gen) return;
-        if (gotFrame && Date.now() - lastFrameAt >= STALL_MS) {
+        const now = performance.now();
+        if (waitingForKeySince !== null && now - lastAuAt < 1000) {
+          if (now - waitingForKeySince >= 2500) {
+            fail('[H264] 解码积压后等待关键帧超时');
+            return;
+          }
+          askForRecoveryKey(now);
+        }
+        if (gotFrame && now - lastFrameAtMs >= STALL_MS) {
           console.warn('[H264] 画面 ' + STALL_MS + 'ms 无新帧，自动重连');
           fail('[H264] 画面无新帧超时', null);
           return;
@@ -3345,7 +3499,7 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
         //     5s 仍未出画面 → 再要一次 IDR（可能是 500ms 限流吞掉了首次请求）
         //     10s 仍未出画面 → 断流重连（重连 = 新订阅 = 服务端按需 IDR，最可靠的兜底）
         if (!gotFrame) {
-          const stuck = Date.now() - noFrameSince;
+          const stuck = now - noFrameSince;
           if (stuck >= 10000) {
             console.warn('[H264] 10s 未出任何画面，断流重连');
             fail('[H264] 首帧超时', null);
@@ -3401,63 +3555,49 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
       //   auNals / auHasKey / auHasData 已在 startStream 顶部声明（framed/裸流/IDR 恢复共用）。
       let ts = 0;                // AU 时间戳（单调微秒）
 
-      // ── P0：落后检测 + 主动跳帧（2026-11-23，用户实测 4.3 秒画面延迟）──
-      //
-      // 根因链：服务端 200ms 批量推流 + 解码跟不上 → decodeQueue 积压
-      // → WebCodecs 不会主动丢帧 → 每帧落后 66ms 逐帧累积 → 4.3 秒。
-      //
-      // 策略（直播标准做法）：
-      //   · decodeQueueSize > SKIP_QUEUE 阈值 → 停止喂 delta 帧（在 AU 层丢，
-      //     不浪费带宽解码再扔），只放行 key 帧；
-      //   · 丢帧期间若来了 key AU → 立刻恢复喂（解码链从关键帧重建）；
-      //   · 连续跳帧计数达 SKIP_RESET_LIMIT → 直接断流重连重同步
-      //     （无限 GOP 下本地 reset 等不到 IDR，重连=新订阅=按需 IDR，兜底手段）。
-      //   丢的是「追赶过去的旧画面」，用户看到的永远是较新的帧。
-      // ── 阈值跟随 streamFps（2026-11-24 修复：原 SKIP_QUEUE=2 / RESET=10 过激）──
-      // · SKIP_QUEUE：解码队列积压超过约 100~133ms 的帧数才丢 delta —— 单帧解码抖动
-      //   （1 帧）不误杀，持续积压仍被有界兜住，不会重现 4.3s 累积；
-      // · SKIP_RESET_LIMIT：连续跳帧达约 1 秒（帧数）仍无法消化 → 断流重连重同步
-      //   （原 10 帧 ≈ 330ms@30fps 过激，易被瞬时抖动误触发整段重连）。
-      const SKIP_QUEUE = Math.max(4, Math.round((streamFps > 0 ? streamFps : 30) / 10));  // 30→4(~133ms) 60→6 120→12
-      const SKIP_RESET_LIMIT = Math.max(30, (streamFps > 0 ? streamFps : 30));            // 30→30(~1s) 60→60 120→120
-      let skipping = false;          // 是否处于跳帧模式
-      let skippedAUs = 0;            // 本轮连续跳过的 AU 数
-      let skippedTotal = 0;          // 累计跳过（日志用）
-      let decodeErrors = 0;          // 本轮 decode() 同步失败计数（日志用）
+      // decodeQueueSize counts queued decode requests, not outstanding output.
+      // A sparse stream may present old frames indefinitely below the count limit.
+      const skipQueue = Math.max(4, Math.round((streamFps > 0 ? streamFps : 30) / 10));
+
+      const lostPicture = (timestamp, error) => {
+        if (myGen !== h264Gen || !pendingPictures.delete(timestamp)) return;
+        console.warn('[H264] 无法解码当前视频单元，等待关键帧:', error);
+        waitingForKeySince = null;
+        beginCatchUp(performance.now(), false, true);
+      };
 
       const flushAu = () => {
-        if (!auHasData || !configured) { auNals = []; auHasKey = false; auHasData = false; return; }
+        if (!auHasData || !configured) { clearAu(); return; }
+        const arrival = performance.now();
+        lastAuAt = arrival;
+        const oldest = pendingPictures.values().next().value;
+        const agePressure = gotFrame && oldest !== undefined && arrival - oldest >= 350;
+        const countPressure = decoder.decodeQueueSize > skipQueue || pendingPictures.size >= Math.max(8, skipQueue + 2);
+        if (agePressure || countPressure) {
+          if (!gotFrame && pendingPictures.size) {
+            // A startup burst must not continually reset the pending first key before it decodes.
+            waitingForKeySince ??= arrival;
+            if (!auHasKey || pendingPictures.size >= Math.max(16, skipQueue * 2)) {
+              askForRecoveryKey(arrival);
+              frameMetrics.skipped++;
+              clearAu();
+              return;
+            }
+          } else if (waitingForKeySince === null && !beginCatchUp(arrival, agePressure, !auHasKey)) {
+            clearAu();
+            return;
+          }
+        }
+        if (!auHasKey && (waitingForKeySince !== null || !firstKey)) {
+          frameMetrics.skipped++;
+          clearAu();
+          return;
+        }
         if (auHasKey && sps && pps) {
           // A static desktop may resume with its parameter sets and IDR in separate transport frames.
           auNals = [sps, pps, ...auNals.filter(nal => ![7, 8].includes(nal[0] & 31))];
         }
 
-        // ── 跳帧判定 ──
-        if (!auHasKey && (skipping || decoder.decodeQueueSize > SKIP_QUEUE)) {
-          // 积压且不是关键帧：整个 AU 丢弃（不解码旧画面）
-          auNals = []; auHasKey = false; auHasData = false;
-          skippedAUs++; skippedTotal++;
-          frameMetrics.skipped++;
-          if (!skipping) {
-            skipping = true;
-            void requestStreamIdr();
-          }
-          if (skippedAUs >= SKIP_RESET_LIMIT) {
-            // 兜底：队列长期消化不动 → 重连式重同步（2026-11-23 修复 W2）
-            //   无限 GOP 下 decoder.reset() 后服务端不会主动发 SPS/IDR，本地 reset
-            //   干等新 IDR 是死路（每轮白付 10s 黑屏）。改为直接断流重连：
-            //   重连 = 新订阅，服务端按需发 IDR，立刻重建解码链。
-            console.warn('[H264] 解码积压 ' + skippedAUs + ' 帧，直接断流重连重同步');
-            fail('[H264] 解码积压过重，重连重同步', null);
-            return;
-          }
-          return;
-        }
-        if (auHasKey) {
-          // 关键帧永远放行：既是恢复点，也顺带清掉跳帧状态
-          if (skipping) console.warn('[H264] 跳帧 ' + skippedAUs + ' 个 AU 后由 IDR 恢复');
-          skipping = false; skippedAUs = 0;
-        }
         // AU → 单个 annexb 字节块（4 字节起始码 + 各 NAL）
         let total = 0;
         for (const n of auNals) total += 4 + n.length;
@@ -3468,37 +3608,43 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
           data.set(n, off + 4);
           off += 4 + n.length;
         }
+        // This is an ordering timestamp for the decoder. Neither Annex-B
+        // transport carries a host capture timestamp or authoritative duration.
+        const timestamp = ts;
+        ts += Math.round(1000000 / (streamFps > 0 ? streamFps : 30));
+        const key = auHasKey;
+        clearAu();
+        pendingPictures.set(timestamp, arrival);
         try {
-          const decP = decoder.decode(new EncodedVideoChunk({
-            type: auHasKey ? 'key' : 'delta',
-            timestamp: ts,
-            data
-          }));
-          // WebCodecs decode() 正常返回 undefined。有些兼容实现返回 Promise。
-          if (decP && typeof decP.catch === 'function') {
-            decP.catch(e => {
-              // 异步 rejection（decoder 已 close/error 态时 decode() 的 Promise 会 reject，
-              // 同步 try 捕不到，不接会成未处理 Promise）→ 计数 + 限频日志，不吞。
-              // 真正的解码错误仍由 decoder.error 回调统一走 fail() 重连。
-              decodeErrors++;
-              if (decodeErrors <= 3 || decodeErrors % 100 === 0) {
-                console.warn('[H264] decode() 异步失败，丢弃本 AU:', e);
-              }
-            });
+          const result = decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data }));
+          if (key) {
+            if (!firstKey) markLiveDiag('H.264', '已收到关键帧，等待解码');
+            firstKey = true;
+            waitingForKeySince = null;
           }
-        } catch (e) {
-          // 同步抛错（InvalidStateError/DataError）：解码器饱和或状态异常时丢弃本 AU，
-          // 等下一帧；异步错误仍由 decoder.error 回调统一走 fail() 重连。
-          decodeErrors++;
-          if (decodeErrors <= 3 || decodeErrors % 100 === 0) {
-            console.warn('[H264] decode() 同步失败，丢弃本 AU:', e);
-          }
-        }
-        ts += Math.round(1000000 / (streamFps > 0 ? streamFps : 30));  // 跟随服务端 streamFps（默认 30fps）；单调微秒
-        auNals = [];
-        auHasKey = false;
-        auHasData = false;
+          result?.catch?.(error => lostPicture(timestamp, error));
+        } catch (error) { lostPicture(timestamp, error); }
       };
+
+      function acceptNal(nal, framed) {
+        const type = nal[0] & 31;
+        const isKey = type === 5, isParameter = type === 7 || type === 8, isVcl = type >= 1 && type <= 5;
+        if (!framed && (isParameter || isVcl) && auHasData) flushAu();
+        if (myGen !== h264Gen) return;
+        if (isParameter) updateParameter(nal);
+        if (!configured) return;
+        if (isVcl && !isKey && !firstKey && !auHasKey) {
+          // Count activity while awaiting a key, even though dependent frames cannot be decoded.
+          if (waitingForKeySince !== null) {
+            if (!framed || !auHasData) frameMetrics.skipped++;
+            lastAuAt = performance.now();
+          }
+          return;
+        }
+        auNals.push(nal);
+        if (isVcl) auHasData = true;
+        if (isKey) auHasKey = true;
+      }
 
       if (framed) {
         // ── framed 模式（v2）：读 [4B 大端长度][数据]，一帧 = 一完整 AU，立即 flush ──
@@ -3509,20 +3655,7 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
           if (!frame || myGen !== h264Gen) break;
           const nals = splitAnnexB(frame, true).units;
           if (!nals.length) continue;
-          auNals = []; auHasKey = false; auHasData = false;
-          for (const nal of nals) {
-            const type = nal[0] & 0x1f;
-            const isKey = (type === 5);
-            const isSps = (type === 7), isPps = (type === 8);
-            const isVcl = (type >= 1 && type <= 5);
-            if (isSps || isPps) updateParameter(nal);
-            if (!configured) continue;
-            if (!firstKey && !isKey && !isSps && !isPps) continue;
-            if (isKey && !firstKey) { firstKey = true; markLiveDiag('H.264', '已收到关键帧，等待解码'); }
-            auNals.push(nal);
-            if (isVcl) auHasData = true;
-            if (isKey) auHasKey = true;
-          }
+          for (const nal of nals) acceptNal(nal, true);
           flushAu();
         }
       } else {
@@ -3531,7 +3664,10 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
         while (myGen === h264Gen) {
           const { done, value } = await reader.read();
           if (myGen !== h264Gen) break;      // 换代：立刻退出，不碰已换人的 reader
-          if (done) break;
+          if (done) {
+            for (const nal of splitAnnexB(pending, true).units) acceptNal(nal, false);
+            break;
+          }
 
           const merged = new Uint8Array(pending.length + value.length);
           merged.set(pending, 0);
@@ -3542,41 +3678,20 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
           pending = nals.pending;
           if (!nals.units.length) continue;
 
-          for (const nal of nals.units) {
-            if (myGen !== h264Gen) break;
-            const type = nal[0] & 0x1f;
-            const isKey = (type === 5);
-            const isSps = (type === 7), isPps = (type === 8);
-            const isVcl = (type >= 1 && type <= 5);   // slice/IDR = 图像数据
-
-            // ── AU 边界判定：SPS/PPS/新 VCL = 新 AU 开始 ──
-            if (isVcl && auHasData) flushAu();   // 新图像数据 → 先结上一 AU
-            if (isSps || isPps) {
-              // 参数集挂在「即将开始的 AU」上：若已攒着 AU 尾巴，先结掉
-              if (auHasData) flushAu();
-              updateParameter(nal);
-            }
-            if (!configured) continue;
-
-            // ★ 从 IDR 起播：重连后第一个 key 之前的 delta 一律丢弃 ——
-            //   半个 GOP 的 delta 帧缺参考帧，喂进去只会花屏/报错。
-            if (!firstKey && !isKey && !isSps && !isPps) continue;
-            if (isKey && !firstKey) { firstKey = true; markLiveDiag('H.264', '已收到关键帧，等待解码'); }
-
-            auNals.push(nal);
-            if (isVcl) auHasData = true;   // ★ 只有 VCL 算「AU 有图像」；SPS/PPS/SEI
-                                          //   是参数，单独不能成 AU（否则会 flush
-                                          //   出没有图像数据的非法 chunk）
-            if (isKey) auHasKey = true;
-          }
+          for (const nal of nals.units) acceptNal(nal, false);
           // network chunk 边界不等于 AU 边界，攒批的 AU 留到下一个 VCL 到达
           // 或流结束时 flush（见下方 done 分支）。
         }
       }
-      // 流结束：把攒着的最后一个 AU 喂掉
+      // Clean EOF: allow the decoder to deliver the final, possibly static picture.
       if (myGen === h264Gen) {
         flushAu();
-        if (skippedTotal > 0) console.info('[H264] 本轮累计跳帧 ' + skippedTotal + ' 个 AU（解码积压保护）');
+        if (configured && pendingPictures.size && decoder.flush) {
+          try {
+            await Promise.race([decoder.flush(), new Promise(resolve => { endDrainTimer = setTimeout(resolve, 600); })]);
+          } catch {}
+          clearTimeout(endDrainTimer);
+        }
         fail('[H264] 流结束', null);
       }
     } catch (e) {
@@ -6512,16 +6627,26 @@ window.addEventListener('pageshow', event => {
   if (event.persisted) resumePlayback();
 });
 
-$('pauseBtn').onclick = () => {
-  paused = !paused;
+function showPausedPlayback() {
+  setPh('已暂停', true, '继续播放', () => setPlaybackPaused(false));
+}
+
+function setPlaybackPaused(value) {
+  if (paused === value) return;
+  paused = value;
   $('pauseBtn').classList.toggle('on', paused);
   $('pauseBtn').textContent = paused ? '继续' : '暂停';
-  // 暂停 = 断流（不是空转跳帧），继续 = 立刻重连
   if (paused) {
+    pausedLiveDiag = liveDiagAttempt && cur
+      ? { id: cur.id, sessionId: cur.sessionId, details: liveDiagDetails(liveDiagAttempt) } : null;
     stopLive();
-    setPh('已暂停', false);
-  } else { startLive(); }
-};
+    showPausedPlayback();
+  } else {
+    pausedLiveDiag = null;
+    startLive();
+  }
+}
+$('pauseBtn').onclick = () => setPlaybackPaused(!paused);
 // 滚轮用真实鼠标滚轮（见 #scr 的 wheel 监听），不需要按钮
 
 // ── 录像 ────────────────────────────────────────────────────
@@ -6722,7 +6847,10 @@ async function showRemote(id) {
 
 function applyRemoteUser(u) {
   if (cur && cur !== u) stopLive();
-  if (cur?.id !== u.id || cur?.sessionId !== u.sessionId) resetMobileViewport();
+  if (cur?.id !== u.id || cur?.sessionId !== u.sessionId) {
+    pausedLiveDiag = null;
+    resetMobileViewport();
+  }
   cur = u;
   curId = u.id;
   if (hostedDeviceRoot) document.body.classList.toggle('hosted-view-only', !u.remoteControlEnabled);
@@ -6874,6 +7002,7 @@ function raState(st, count) {
     'Cancelled': ['取消', 'ra-status-warn'],
     'Interrupted': ['中断', 'ra-status-warn'],
     'Running': ['进行中', 'ra-status-run'],
+    'Unknown': ['结束未确认', ''],
   };
   const it = map[s] || [s || '未知', ''];
   return '<span class="ra-status ' + it[1] + '">' + esc(it[0]) + (count == null ? '' : ' ' + raNum(count)) + '</span>';
@@ -6944,10 +7073,11 @@ async function raLoad(u) {
   if (body) body.innerHTML = raLoadingHtml();
 
   const q = 'user=' + encodeURIComponent(u.user) + '&' + raPeriodQuery();
+  const bgiQuery = q + '&profile=' + encodeURIComponent(u.id);
   const region = RA.miyousheRegion = selectedMiyousheRegion(u);
   const [runsR, picksR, moraR, rolesR] = await Promise.allSettled([
-    workspaceFetch('/api/bgi/runs?' + q + '&native=1').then(r => r.json()),
-    workspaceFetch('/api/bgi/picks?' + q + '&limit=500').then(r => r.json()),
+    workspaceFetch('/api/bgi/runs?' + bgiQuery + '&native=1').then(r => r.json()),
+    workspaceFetch('/api/bgi/picks?' + bgiQuery + '&limit=500').then(r => r.json()),
     region && workspaceFetch('/api/miyoushe/mora/summary?' + q + '&calendar=1&region=' + region).then(r => r.json()),
     region && workspaceFetch('/api/miyoushe/roles?' + new URLSearchParams({user:u.user, region})).then(r => r.json()),
   ]);
@@ -7007,7 +7137,7 @@ async function raLoadRouteIndex() {
   RA.routeIndexRequest = request;
   RA.routeIndexError = '';
   raRenderRouteFilter();
-  const q = 'user=' + encodeURIComponent(RA.user.user) + '&' + raPeriodQuery();
+  const q = new URLSearchParams({user:RA.user.user, profile:RA.user.id}) + '&' + raPeriodQuery();
   try {
     const response = await workspaceFetch('/api/bgi/runs/routes?' + q, {signal:request.signal});
     if (response.status === 404) throw new Error('当前桌面端不支持路线筛选，请更新桌面端。');
@@ -7108,7 +7238,7 @@ function raToolbarHtml() {
   // 状态（前端）
   h += '<label class="ra-f ra-f-menu"><span>状态</span><select id="raState"><option value="">全部</option>';
   states.forEach(s => {
-    const label = { Finished: '成功', Failed: '失败', Cancelled: '取消', Interrupted: '中断', Running: '进行中' }[s] || s;
+    const label = { Finished: '成功', Failed: '失败', Cancelled: '取消', Interrupted: '中断', Running: '进行中', Unknown: '结束未确认' }[s] || s;
     h += '<option value="' + esc(s) + '"' + (f.state === s ? ' selected' : '') + '>' + esc(label) + '</option>';
   });
   h += '</select></label>';
@@ -7887,12 +8017,13 @@ function raOpenLog(runId, routeId) {
   if (!run) return;
   const dialog = $('raLogDialog'), more = $('raLogMore'), lines = $('raLogLines'), state = $('raLogState');
   const route = routeId && RA.details[runId]?.routes?.find(r => String(r.routeId) === routeId);
-  const file = route ? route.srcFile : RA.details[runId]?.run?.srcFileStart || run.srcFileStart;
-  const source = (file || '').match(/^better-genshin-impact(\d{4})(\d{2})(\d{2})\.log$/i);
+  const file = route ? route.srcFile : RA.details[runId]?.run?.srcFileStart || run.srcFileStart || run.srcFile;
+  const source = (file || '').match(/^better-genshin-impact(\d{4})(\d{2})(\d{2})(?:_\d{3,6})?\.log$/i);
   const startDay = (route?.startAt || run.startAt).slice(0,10);
   const endDay = (route?.endAt || run.endAt || raToday()).slice(0,10);
   const day = source ? source.slice(1).join('-') : startDay;
-  const q = new URLSearchParams({user:RA.user.user,runId,day,limit:'100'});
+  const q = new URLSearchParams({user:RA.user.user,profile:RA.user.id,runId,day,limit:'100'});
+  if (source) q.set('srcFile', file);
   if (routeId) q.set('routeId',routeId);
   let offset = 0;
   let cursor = null;
@@ -7905,7 +8036,12 @@ function raOpenLog(runId, routeId) {
   date.disabled = false;
   date.value = day; date.min = day < startDay ? day : startDay;
   date.max = day > endDay ? day : endDay;
-  date.onchange = () => { if (date.value && date.validity.valid) { offset = 0; cursor = null; lines.replaceChildren(); q.set('day',date.value); load(); } };
+  date.onchange = () => {
+    if (!date.value || !date.validity.valid) return;
+    offset = 0; cursor = null; lines.replaceChildren(); q.set('day',date.value);
+    if (source && date.value === day) q.set('srcFile', file); else q.delete('srcFile');
+    load();
+  };
   dialog.showModal(); dialog.onclose = () => controller.abort();
   $('raLogClose').onclick = () => dialog.close();
   async function load() {
@@ -7943,7 +8079,8 @@ function raFetchDetail(runId) {
   if (pending) return pending;
   const generation = RA.generation;
   RA.details[runId] = 'loading';
-  const request = workspaceFetch('/api/bgi/runs/detail?id=' + encodeURIComponent(runId)).then(r => r.json()).then(detail => {
+  const q = new URLSearchParams({id:runId, user:RA.user.user, profile:RA.user.id});
+  const request = workspaceFetch('/api/bgi/runs/detail?' + q).then(r => r.json()).then(detail => {
     if (generation !== RA.generation) return;
     RA.details[runId] = detail;
     return detail;
@@ -8081,7 +8218,7 @@ async function loadEarnings(u) {
   const body = $('earningsBody');
   body.innerHTML = '<div class="pageempty">加载中…</div>';
   try {
-    const r = await workspaceFetch('/api/bgi/stats?user=' + encodeURIComponent(u.user));
+    const r = await workspaceFetch('/api/bgi/stats?' + new URLSearchParams({user:u.user, profile:u.id}));
     const d = await r.json();
     if (generation === earningsGeneration) body.innerHTML = renderEarnings(d);
   } catch (e) {
@@ -8724,10 +8861,13 @@ function newQuickActionStep(accountId = '') {
 }
 
 function readQuickActionSteps() {
-  return [...$('quickActionSteps').children].map(group => Object.fromEntries(
-    [...group.querySelectorAll('[data-field]')].map(field => [field.dataset.field,
+  return [...$('quickActionSteps').children].map(group => {
+    const task = Object.fromEntries([...group.querySelectorAll('[data-field]')].map(field => [field.dataset.field,
       field.type === 'checkbox' ? field.checked : field.type === 'number' ? field.valueAsNumber :
-        ['kind','bgiQueueMode'].includes(field.dataset.field) ? Number(field.value) : field.value])));
+        ['kind','bgiQueueMode'].includes(field.dataset.field) ? Number(field.value) : field.value]));
+    if (group.dataset.stepId) task.id = group.dataset.stepId;
+    return task;
+  });
 }
 
 function renderQuickActionSteps(tasks) {
@@ -8740,6 +8880,7 @@ function renderQuickActionSteps(tasks) {
   quickActionOptions(owner, targets, edit.owner || tasks[0].accountId);
   const groups = tasks.map((task, index) => {
     const group = $('quickActionStepTemplate').content.firstElementChild.cloneNode(true);
+    if (task.id) group.dataset.stepId = task.id;
     group.querySelector('legend').textContent = batch ? '任务 ' + (index + 1) : '任务';
     group.querySelector('[data-order]').hidden = !edit.writable || !batch;
     group.querySelector('[data-step-name]').hidden = !batch;
@@ -8979,6 +9120,12 @@ function createBgiTrustPanel(panel, request) {
     fields.targetField.hidden = !wildcard;
     fields.target.required = wildcard;
     fields.target.disabled = !wildcard;
+    fields.logTools.hidden = selected?.canDownloadLogs !== true || wildcard;
+    fields.logDownload.disabled = busy || fields.logTools.hidden;
+    if (!fields.logDay.value) {
+      const d = new Date();
+      fields.logDay.value = [d.getFullYear(), String(d.getMonth()+1).padStart(2,'0'), String(d.getDate()).padStart(2,'0')].join('-');
+    }
   }
 
   function render() {
@@ -9003,7 +9150,17 @@ function createBgiTrustPanel(panel, request) {
         if (owner?.device !== grant.device || owner.target !== grant.target || !window.confirm('撤销「' + grant.username + '」的更新授权？')) return;
         void mutate('revoke/' + grant.id, {}, '已撤销 ' + grant.username + ' 的授权。');
       };
-      row.append(name, button);
+      row.append(name);
+      if (typeof grant.canDownloadLogs === 'boolean' && grant.target !== '*') {
+        const permission = document.createElement('button');
+        permission.type = 'button';
+        permission.className = fields.refresh.className;
+        permission.disabled = busy;
+        permission.textContent = grant.canDownloadLogs ? '关闭日志下载' : '允许下载日志';
+        permission.onclick = () => void mutate('logs-permission/' + grant.id, {enabled:!grant.canDownloadLogs}, '日志权限已更新。');
+        row.append(permission);
+      }
+      row.append(button);
       return row;
     }));
     const old = fields.grant.value;
@@ -9069,6 +9226,33 @@ function createBgiTrustPanel(panel, request) {
     }
   }
 
+  fields.logDownload.onclick = async () => {
+    const current = scope, day = fields.logDay.value;
+    const selected = grants.find(g => !g.canManage && g.id === fields.grant.value && g.canDownloadLogs === true);
+    if (!current || busy || !selected || !targetPattern.test(selected.target) || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return;
+    busy = true;
+    render();
+    status('等待设备传输日志…');
+    try {
+      const path = [selected.id, selected.target, day].map(encodeURIComponent).join('/');
+      const response = await fetch('/api/remote/browser/bgi-trust/logs/' + path,
+        {credentials:'same-origin', cache:'no-store', redirect:'error', signal:current.signal});
+      if (!response.ok || response.headers.get('Content-Type')?.split(';')[0] !== 'application/zip')
+        throw new Error((await response.json().catch(() => null))?.error || '日志下载失败。');
+      const archive = await response.blob();
+      if (scope !== current) return;
+      const link = document.createElement('a');
+      const url = URL.createObjectURL(archive);
+      link.href = url;
+      link.download = 'BetterGI-' + day + '.zip';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      status('日志已交给浏览器保存。');
+    } catch (error) { if (scope === current) status(error.message || '日志下载失败。',true); }
+    finally { if (scope === current) { busy = false; render(); } }
+  };
   fields.refresh.onclick = () => void reload();
   fields.grant.onchange = () => { fields.target.value = ''; updateRecipientTarget(); };
   fields.owner.onsubmit = event => {
@@ -9138,6 +9322,39 @@ async function hostedBgiTrustRequest(path, {post, signal} = {}) {
 
 const bgiTrust = createBgiTrustPanel($('bgiTrustPanel'), hostedBgiTrustRequest);
 const bgiUpdates = {scope:null, catalog:null, source:'local', load:0, loading:false, busy:false, job:null, timer:0};
+let manualSourceSettings = null;
+let manualSourceLoad = 0;
+
+async function loadManualSource() {
+  const serial = ++manualSourceLoad, scope = bgiUpdates.scope, accountId = $('bgiUpdateTarget').value;
+  manualSourceSettings = null;
+  $('bgiManualEditor').hidden = true;
+  $('bgiManualUrl').value = '';
+  if (!scope || bgiUpdates.source !== 'manual' ||
+      !bgiUpdates.catalog?.targets.some(t => t.accountId === accountId && t.canControl)) return;
+  try {
+    const {settings} = await bgiUpdateRequest('/settings', {query:{kind:'bgi',accountId},signal:scope.signal});
+    if (serial !== manualSourceLoad || scope !== bgiUpdates.scope || settings?.canEditManualSource !== true) return;
+    manualSourceSettings = {accountId, revision:settings.revision};
+    $('bgiManualUrl').value = settings.manualSourceUrl || '';
+    $('bgiManualEditor').hidden = false;
+  } catch (error) {
+    if (serial === manualSourceLoad && scope === bgiUpdates.scope) bgiUpdateNotice(error.message,true);
+  }
+}
+
+$('bgiManualSave').onclick = async () => {
+  const selected = manualSourceSettings, scope = bgiUpdates.scope;
+  if (!selected || !scope || bgiUpdates.busy || bgiUpdates.job?.running) return;
+  bgiUpdates.busy = true;
+  renderBgiUpdateControls();
+  try {
+    await bgiUpdateRequest('/settings', {body:{kind:'bgi', ...selected, settings:{manualSourceUrl:$('bgiManualUrl').value.trim()}},signal:scope.signal});
+    if (scope === bgiUpdates.scope) await loadBgiUpdates();
+  } catch (error) {
+    if (scope === bgiUpdates.scope) bgiUpdateNotice(error.message,true);
+  } finally { bgiUpdates.busy = false; renderBgiUpdateControls(); }
+};
 
 async function bgiUpdateRequest(path, {query, body, signal} = {}) {
   const options = {cache:'no-store', signal};
@@ -9168,6 +9385,7 @@ function renderBgiUpdateControls() {
   const target = catalog?.targets.find(account => account.accountId === $('bgiUpdateTarget').value);
   const disabled = !catalog || bgiUpdates.loading || bgiUpdates.busy || bgiUpdates.job?.running === true;
   for (const id of ['bgiUpdateTarget', 'bgiUpdateSource', 'bgiUpdatePackage']) $(id).disabled = disabled;
+  $('bgiManualSave').disabled = $('bgiManualUrl').disabled = disabled;
   $('bgiUpdateStart').disabled = disabled || target?.canControl !== true || !$('bgiUpdatePackage').value;
   $('bgiUpdateAfter').textContent = target?.afterUpdate ? '更新后：' + target.afterUpdate : '';
   if (hostedDeviceRoot) {
@@ -9215,6 +9433,7 @@ async function loadBgiUpdates() {
     setBgiUpdateOptions(pack, catalog.packages, 'id', item =>
       [item.name, item.version !== item.name ? item.version : ''].filter(Boolean).join(' · '), pack.value);
     bgiUpdates.catalog = catalog;
+    void loadManualSource();
     $('bgiUpdateFields').hidden = !catalog.targets.length;
     renderBgiTrustAccount(catalog);
     bgiUpdateNotice(catalog.targets.length ? catalog.message || '' : '当前设备没有可查看的更新会话。');
@@ -9283,6 +9502,7 @@ function stopBgiUpdates() {
   if (!bgiUpdates.scope) return;
   bgiUpdates.scope.abort();
   bgiUpdates.scope = bgiUpdates.catalog = null;
+  void loadManualSource();
   bgiUpdates.loading = false;
   clearTimeout(bgiUpdates.timer);
   bgiTrust.close();
@@ -9292,10 +9512,13 @@ $('bgiUpdateRefresh').onclick = () => {
   void loadBgiUpdates();
   if (hostedDeviceRoot) void bgiTrust.reload();
 };
-$('bgiUpdateTarget').onchange = renderBgiUpdateControls;
+$('bgiUpdateTarget').onchange = () => { renderBgiUpdateControls(); void loadManualSource(); };
 $('bgiUpdatePackage').onchange = renderBgiUpdateControls;
 $('bgiUpdateSource').onchange = () => {
   bgiUpdates.source = $('bgiUpdateSource').value;
+  manualSourceLoad++;
+  manualSourceSettings = null;
+  $('bgiManualEditor').hidden = true;
   void loadBgiUpdates();
 };
 $('bgiUpdateFields').onsubmit = async event => {

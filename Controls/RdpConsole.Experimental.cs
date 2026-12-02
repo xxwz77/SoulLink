@@ -14,17 +14,19 @@ public sealed partial class RdpConsole
         _experimentalRdpAvailable = ExperimentalModule.Enabled;
         DesktopPlugins.Changed += OnExperimentalRdpChanged;
         RemoteLink.Changed += OnExperimentalRdpChanged;
+        App.SettingsChanged += OnExperimentalRdpChanged;
     }
 
     private void DetachExperimentalRdp()
     {
         DesktopPlugins.Changed -= OnExperimentalRdpChanged;
         RemoteLink.Changed -= OnExperimentalRdpChanged;
+        App.SettingsChanged -= OnExperimentalRdpChanged;
     }
 
     private void OnExperimentalRdpChanged()
     {
-        bool observedAvailable = ExperimentalModule.Enabled;
+        bool observedFileDropEnabled = FileDropEnabled;
         if (Dispatcher.CheckAccess()) Refresh();
         else if (!Dispatcher.HasShutdownStarted) _ = Dispatcher.InvokeAsync(Refresh);
 
@@ -33,9 +35,9 @@ public sealed partial class RdpConsole
             if (_disposed) return;
             // Invalidate existing drops even if the module restarted before this
             // dispatcher callback was reached.
-            if (!observedAvailable) UpdateFileDropRegistration(forceDisabled: true);
+            if (!observedFileDropEnabled) UpdateFileDropRegistration(forceDisabled: true);
+            if (FileDropEnabled) UpdateFileDropRegistration();
             bool available = ExperimentalModule.Enabled;
-            if (available) UpdateFileDropRegistration();
             if (_experimentalRdpAvailable == available) return;
             _experimentalRdpAvailable = available;
             if (IsConnected && (_pointerProtectionProperty != null) != WantsLocalPointerProtection(App.Config.Settings))

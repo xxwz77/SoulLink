@@ -15,9 +15,11 @@ namespace SoulLink.Services;
 
 internal static partial class BgiOnlineSources
 {
-    internal enum Source { Local, Coordinator, GitHubReleases, GitHubActions, CnbMirror }
+    internal enum Source { Local, Coordinator, GitHubReleases, GitHubActions, CnbMirror, Manual }
+    internal enum ManualSourcePolicy { BuiltIn, Desktop, Public }
     internal sealed record Package(string Version, string Name, Uri Url, long? Size, string? Sha256,
-        EntityTagHeaderValue? Tag = null, bool IsActionsArchive = false)
+        EntityTagHeaderValue? Tag = null, bool IsActionsArchive = false,
+        ManualSourcePolicy ManualPolicy = ManualSourcePolicy.BuiltIn)
     {
         public string DisplayLabel => Size is long size ? $"{Version} · {size / 1048576.0:F0} MiB" : Version;
     }
@@ -38,6 +40,7 @@ internal static partial class BgiOnlineSources
         Source.GitHubReleases => "GitHub Releases",
         Source.GitHubActions => "GitHub Actions 构建",
         Source.CnbMirror => "CNB 茶包镜像（H工源）",
+        Source.Manual => "手动更新源",
         _ => "本地安装包"
     };
 
@@ -108,7 +111,7 @@ internal static partial class BgiOnlineSources
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromMinutes(30));
         ct = timeout.Token;
-        using var response = await OpenAsync(package.Url, ct, tag: package.Tag).ConfigureAwait(false);
+        using var response = await OpenAsync(package.Url, ct, tag: package.Tag, manualPolicy: package.ManualPolicy).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.OK ||
             (package.Tag != null && !package.Tag.Equals(response.Headers.ETag)) ||
             (package.Size is long size && response.Content.Headers.ContentLength is long length && size != length))
@@ -191,7 +194,7 @@ internal static partial class BgiOnlineSources
     }
 
     private static async Task<HttpResponseMessage> OpenAsync(Uri initial, CancellationToken ct,
-        bool probe = false, EntityTagHeaderValue? tag = null)
+        bool probe = false, EntityTagHeaderValue? tag = null, ManualSourcePolicy manualPolicy = ManualSourcePolicy.BuiltIn)
     {
         var current = initial;
         for (int hop = 0; hop < 5; hop++)
@@ -199,14 +202,25 @@ internal static partial class BgiOnlineSources
             using var request = new HttpRequestMessage(HttpMethod.Get, current);
             if (probe) request.Headers.Range = new RangeHeaderValue(0, 63);
             if (tag != null) request.Headers.IfMatch.Add(tag);
-            var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            var client = Http;
+            if (manualPolicy != ManualSourcePolicy.BuiltIn)
+            {
+                bool requirePublic = manualPolicy == ManualSourcePolicy.Public || !SameOrigin(initial, current);
+                if (requirePublic && !IsPublicManualUrl(current))
+                    throw new InvalidDataException("手动更新源需要可验证的公网 HTTPS 地址。");
+                request.Headers.UserAgent.ParseAdd("SoulLink-BGI-Updater/1.0");
+                client = requirePublic ? MirrorDownloads : ManualDownloads;
+            }
+            var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (response.IsSuccessStatusCode) return response;
             using (response)
             {
                 if ((int)response.StatusCode is < 300 or >= 400)
                     response.EnsureSuccessStatusCode();
-                if (response.Headers.Location is not { } location || !Uri.TryCreate(current, location, out var target) ||
-                    !IsHttp(target) || !IsDownloadRedirect(initial, target))
+                if (response.Headers.Location is not { } location || !Uri.TryCreate(current, location, out var target)
+                    || !IsHttp(target) || !(manualPolicy == ManualSourcePolicy.BuiltIn
+                        ? IsDownloadRedirect(initial, target)
+                        : SameOrigin(initial, target) || IsPublicManualUrl(target)))
                     throw new InvalidDataException("更新源返回了无法验证的跳转。");
                 current = target;
             }

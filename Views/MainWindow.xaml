@@ -221,6 +221,8 @@
                                     <RowDefinition Height="54" />
                                 </Grid.RowDefinitions>
                                 <ctl:DesktopArtwork Region="Sidebar" Height="300" VerticalAlignment="Bottom" />
+                                <ScrollViewer Focusable="False" IsTabStop="False" VerticalScrollBarVisibility="Auto"
+                                              HorizontalScrollBarVisibility="Disabled">
                                 <StackPanel x:Name="RailIcons" VerticalAlignment="Top" Margin="0,15,0,0">
                                 <Button x:Name="NavOverview" Tag="overview" ToolTip="概览" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click">
@@ -340,6 +342,7 @@
                                     </Grid>
                                 </Button>
                                 </StackPanel>
+                                </ScrollViewer>
                                 <Button x:Name="NavPluginRepository" Grid.Row="1" Tag="plugins" ToolTip="模块仓库"
                                         AutomationProperties.Name="模块仓库" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click" Margin="0">
@@ -404,9 +407,7 @@
                             <Grid x:Name="PageConsole" Visibility="Collapsed">
                                 <vm:ConsolePage x:Name="ConsoleView" />
                             </Grid>
-                            <Grid x:Name="PageDataCenter" Visibility="Collapsed">
-                                <vm:DataCenterPage x:Name="DataCenterView" />
-                            </Grid>
+                            <Grid x:Name="PageDataCenter" Visibility="Collapsed" />
                             <Grid x:Name="UpdateSection" Visibility="Collapsed">
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto" />
@@ -427,33 +428,21 @@
                                     <ContentControl x:Name="RouteUploadHost" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
                                 </Grid>
                             </Grid>
-                            <Grid x:Name="PageRemote" Visibility="Collapsed">
-                                <vm:RemoteAdminPage x:Name="RemoteView" />
-                            </Grid>
+                            <Grid x:Name="PageRemote" Visibility="Collapsed" />
                             <Grid x:Name="PageSessions" Visibility="Collapsed">
                                 <vm:LobbyPage x:Name="LobbyView" />
                             </Grid>
-                            <Grid x:Name="PageProcs" Visibility="Collapsed">
-                                <vm:ProcessPage x:Name="ProcsView" />
-                            </Grid>
-                            <Grid x:Name="PageCli" Visibility="Collapsed">
-                                <vm:CliPage x:Name="CliView" />
-                            </Grid>
+                            <Grid x:Name="PageProcs" Visibility="Collapsed" />
+                            <Grid x:Name="PageCli" Visibility="Collapsed" />
                             <Grid x:Name="PageSettings" Visibility="Collapsed">
                                 <vm:SettingsPage x:Name="SettingsView" />
                             </Grid>
-                            <Grid x:Name="PageMiyoushe" Visibility="Collapsed">
-                                <vm:MiyousheModulePage x:Name="MiyousheModuleView" />
-                            </Grid>
-                            <Grid x:Name="PageMessages" Visibility="Collapsed">
-                                <vm:MessageCenterPage x:Name="MessageCenterView" />
-                            </Grid>
+                            <Grid x:Name="PageMiyoushe" Visibility="Collapsed" />
+                            <Grid x:Name="PageMessages" Visibility="Collapsed" />
                             <Grid x:Name="PagePluginRepository" Visibility="Collapsed">
                                 <vm:PluginRepositoryPage x:Name="PluginRepositoryView" />
                             </Grid>
-                            <Grid x:Name="PageFeedback" Visibility="Collapsed">
-                                <vm:ExceptionFeedbackPage x:Name="FeedbackView" />
-                            </Grid>
+                            <Grid x:Name="PageFeedback" Visibility="Collapsed" />
                         </Grid>
                     </Grid>
                 </Grid>

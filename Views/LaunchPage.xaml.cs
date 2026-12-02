@@ -1875,7 +1875,8 @@ namespace SoulLink.Views
         internal Task<(bool Ok, string Message)> RunOverviewActionAsync(ActionItem action)
             => RunAsync(action, showRunHint: false);
 
-        internal void CreateOverviewAction(Account account) => ShowEditor(null, account);
+        internal void CreateOverviewAction(Account account)
+            => ShowEditor(Window.GetWindow(this), null, account, RefreshActionLists);
 
         internal void EditOverviewFlow(AutomationFlow flow, Account account) => OpenFlowEditor(flow, account);
 
@@ -1889,7 +1890,7 @@ namespace SoulLink.Views
             try
             {
                 LogBus.Write(LogLevel.Run, "执行「" + action.Name + "」");
-                var result = await Task.Run(() => ActionService.ExecuteQuickActionAsync(action, App.Config));
+                var result = await Task.Run(() => ActionService.ExecuteQuickActionAsync(action, App.Config, bringToForeground: true));
                 LogBus.Write(result.Ok ? LogLevel.Ok : LogLevel.Error, result.Message,
                     result.Command + Environment.NewLine + "耗时 " + result.ElapsedMs + " ms");
 
@@ -1949,60 +1950,88 @@ namespace SoulLink.Views
             if ((sender as Button)?.Tag is ActionVm vm) ShowManagedActionEditor(vm.Model);
         }
 
-        private void CopyActionMenu_Opened(object sender, RoutedEventArgs e)
+        private void QuickActionCard_Loaded(object sender, RoutedEventArgs e)
         {
-            if (sender is ContextMenu { PlacementTarget: FrameworkElement { Tag: ActionVm vm } placement } menu)
-                WorkbenchCopyMenu.Populate(menu, placement, "action", vm.Model.Id, ReloadActions);
+            if (sender is not ListBoxItem { ContextMenu: null } card) return;
+            var menu = new ContextMenu();
+            menu.Opened += QuickActionMenu_Opened;
+            card.ContextMenu = menu;
+        }
+
+        private void QuickActionMenu_Opened(object sender, RoutedEventArgs e)
+        {
+            if (sender is not ContextMenu { PlacementTarget: ListBoxItem { Content: ActionVm vm } placement } menu) return;
+            var resolveOwner = CaptureActionScope(vm.Model);
+            WorkbenchCopyMenu.PopulateAction(menu, placement, vm.Model, () => RefreshActionLists(),
+                () => resolveOwner(App.Config) != null,
+                () => EditQuickAction(Window.GetWindow(this), vm.Model, resolveOwner, RefreshActionLists),
+                () => DeleteQuickAction(Window.GetWindow(this), vm.Model, resolveOwner, () => RefreshActionLists()));
         }
 
         private void ShowManagedActionEditor(ActionItem? existing)
         {
-            if (existing != null && !CanManageAction(existing)) return;
-            if (FindActionAccount() is { } account) ShowEditor(existing, account);
+            if (existing != null)
+                EditQuickAction(Window.GetWindow(this), existing, CaptureActionScope(existing), RefreshActionLists);
+            else if (FindActionAccount() is { } account)
+                ShowEditor(Window.GetWindow(this), null, account, RefreshActionLists);
         }
 
-        private void ShowEditor(ActionItem? existing, Account? scopedAccount)
+        private Func<AppConfig, Account?> CaptureActionScope(ActionItem action)
         {
-            var dlg = new ActionEditorWindow(existing, App.Config, scopedAccount) { Owner = Window.GetWindow(this) };
-            if (dlg.ShowDialog() == true)
+            string? id = FindActionAccount()?.Id;
+            return config => FindActionAccount()?.Id == id ? ResolveQuickActionOwner(action, id, config) : null;
+        }
+
+        internal static Account? ResolveQuickActionOwner(ActionItem action, string? id, AppConfig config)
+        {
+            if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(action.Id) ||
+                config.Actions.Where(item => item?.Id == action.Id).Take(2).ToArray() is not [var current] ||
+                !ReferenceEquals(current, action)) return null;
+
+            if (id == QuickActionPlan.PrimaryId)
             {
-                if (existing == null)
-                {
-                    App.Config.Actions.Add(dlg.Result);
-                }
-                else
-                {
-                    // ★ 编辑已有动作：把窗口里改好的值**写回原对象**。
-                    //   原来这里什么都不做，只有新建才保存，导致
-                    //   "编辑后保存无效"（定时设置尤其明显，用户实测）。
-                    //   注意保留 Id（dlg.Result 里已带上原 Id）。
-                    var target = App.Config.Actions.FirstOrDefault(a => a.Id == existing.Id);
-                    if (target != null)
-                    {
-                        target.Name = dlg.Result.Name;
-                        target.AccountId = dlg.Result.AccountId;
-                        target.ExePath = dlg.Result.ExePath;
-                        target.Arguments = dlg.Result.Arguments;
-                        target.Kind = dlg.Result.Kind;
-                        target.BgiQueueMode = dlg.Result.BgiQueueMode;
-                        target.ResumeAfterPreempt = dlg.Result.ResumeAfterPreempt;
-                        target.DelaySeconds = dlg.Result.DelaySeconds;
-                        target.StopBgiFirst = dlg.Result.StopBgiFirst;
-                        target.CloseGenshin = dlg.Result.CloseGenshin;
-                        target.StopWaitSeconds = dlg.Result.StopWaitSeconds;
-                        target.Steps = dlg.Result.Steps;
-                    }
-                    else
-                    {
-                        App.Config.Actions.Add(dlg.Result);
-                    }
-                }
-
-                ReloadActions();
-                ConfigStore.Save(App.Config);
-                ActionList.SelectedItem = _actions.FirstOrDefault(v => v.Model.Id == dlg.Result.Id);
-
+                var primary = ActionEditorWindow.PrimaryAccount;
+                return ActionEditorWindow.TargetsOwner(action, primary, config) ? primary : null;
             }
+
+            return config.Accounts.Where(account => account?.Id == id).Take(2).ToArray() is [var owner] &&
+                AccountScope.IsAllowed(owner, config) && ActionEditorWindow.TargetsOwner(action, owner, config)
+                ? owner : null;
+        }
+
+        internal static void EditQuickAction(Window? window, ActionItem action, Func<AppConfig, Account?> resolveOwner,
+            Action<string> refresh)
+        {
+            if (resolveOwner(App.Config) is { } owner) ShowEditor(window, action, owner, refresh, resolveOwner);
+        }
+
+        private static void ShowEditor(Window? window, ActionItem? existing, Account scopedAccount, Action<string> refresh,
+            Func<AppConfig, Account?>? resolveOwner = null)
+        {
+            var config = App.Config;
+            var dlg = new ActionEditorWindow(existing, config, scopedAccount) { Owner = window };
+            if (dlg.ShowDialog() != true) return;
+
+            int index = existing == null ? -1 : config.Actions.IndexOf(existing);
+            if (!ReferenceEquals(config, App.Config) || existing != null && (index < 0 || resolveOwner?.Invoke(config) == null))
+            {
+                if (existing != null) refresh(existing.Id);
+                ThemedMessage.Info(window, "快捷动作已变更", "编辑期间此动作已变更或没有管理权限，请重新打开。");
+                return;
+            }
+
+            if (existing == null) config.Actions.Add(dlg.Result);
+            else config.Actions[index] = dlg.Result;
+            ConfigStore.Save(config);
+            refresh(dlg.Result.Id);
+        }
+
+        private void RefreshActionLists(string? selectedId = null)
+        {
+            ReloadActions();
+            if (selectedId != null && _actions.FirstOrDefault(vm => vm.Model.Id == selectedId) is { } selected)
+                ActionList.SelectedItem = selected;
+            MainWindowRef?.RefreshOverviewQuickActions();
         }
 
         // Compare the rendered values, including command targets (configuration objects can be replaced).
@@ -2448,7 +2477,7 @@ namespace SoulLink.Views
 
                 SetRunHint("正在运行「" + flow.DisplayName + "」…", true);
 
-                var result = await FlowRunner.RunAsync(flow, sess.Id, App.Config, manual: true);
+                var result = await FlowRunner.RunAsync(flow, sess.Id, App.Config, manual: true, bringToForeground: true);
                 ConfigStore.Save(App.Config);
                 string detail = string.Join(Environment.NewLine, result.Steps);
 
@@ -2471,15 +2500,24 @@ namespace SoulLink.Views
 
         private void DeleteAction_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is not Button { Tag: ActionVm vm } || !CanManageAction(vm.Model)) return;
-            string prompt = QuickActionPlan.IsBatch(vm.Model)
-                ? $"确定删除整个快捷动作「{vm.Model.Name}」及其 {vm.Model.Steps.Count} 项任务？"
-                : $"确定删除动作「{vm.Model.Name}」？";
-            var r = MessageBox.Show(prompt, "SoulLink",
-                MessageBoxButton.OKCancel, MessageBoxImage.Question);
-            if (r != MessageBoxResult.OK || !CanManageAction(vm.Model) || !App.Config.Actions.Remove(vm.Model)) return;
-            ConfigStore.Save(App.Config);
-            ReloadActions();
+            if (sender is Button { Tag: ActionVm vm })
+                DeleteQuickAction(Window.GetWindow(this), vm.Model, CaptureActionScope(vm.Model), () => RefreshActionLists());
+        }
+
+        internal static void DeleteQuickAction(Window? window, ActionItem action, Func<AppConfig, Account?> resolveOwner,
+            Action refresh)
+        {
+            var config = App.Config;
+            if (resolveOwner(config) == null) return;
+            string prompt = QuickActionPlan.IsBatch(action)
+                ? $"确定删除整个快捷动作「{action.Name}」及其 {action.Steps.Count} 项任务？"
+                : $"确定删除动作「{action.Name}」？";
+            if (!ThemedMessage.Confirm(window, "删除快捷动作", prompt, danger: true)) return;
+
+            if (ReferenceEquals(config, App.Config) && resolveOwner(config) != null && config.Actions.Remove(action))
+                ConfigStore.Save(config);
+
+            refresh();
         }
 
         private void BrowseExe_Click(object sender, RoutedEventArgs e)

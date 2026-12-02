@@ -14,10 +14,11 @@ using Org.BouncyCastle.Crypto.Signers;
 
 namespace SoulLink.Plugins.QqBot;
 
-internal sealed class QqTransport
+internal sealed partial class QqTransport
 {
     internal const string CallbackPath = "/qqbot/";
     internal const int MaximumImageBytes = 5_000_000;
+    internal const int MaximumTextLength = 2000;
     private const int MaximumCallbackBytes = 256 * 1024;
     private const int MaximumReplyBytes = 128 * 1024;
     private const int MaximumRememberedMessages = 4096;
@@ -29,7 +30,10 @@ internal sealed class QqTransport
     }) { Timeout = TimeSpan.FromSeconds(25) };
 
     private sealed record Authorization(string Value, DateTimeOffset RefreshAfter);
-    private sealed record Inbound(string OpenId, string Text, string MessageId, string Index);
+    private sealed record Inbound(string OpenId, string Text, string MessageId, string Index, string? GroupOpenId)
+    {
+        internal QqGroupSender? GroupSender => GroupOpenId == null ? null : new(GroupOpenId, OpenId);
+    }
     private sealed class ListenerRun(HttpListener listener)
     {
         internal readonly HttpListener Listener = listener;
@@ -38,8 +42,8 @@ internal sealed class QqTransport
         {
             SingleReader = true, FullMode = BoundedChannelFullMode.Wait
         });
-        internal readonly Dictionary<(string User, string Message, string Index), long> Seen = new();
-        internal readonly Queue<((string User, string Message, string Index) Key, long Until)> Expirations = new();
+        internal readonly Dictionary<(string? Group, string User, string Message, string Index), long> Seen = new();
+        internal readonly Queue<((string? Group, string User, string Message, string Index) Key, long Until)> Expirations = new();
         internal int PendingDispatches;
         internal bool Suspended;
         internal Task Completion = Task.CompletedTask;
@@ -49,6 +53,8 @@ internal sealed class QqTransport
     private readonly string _secret;
     private readonly int _port;
     private readonly Func<string, string, string, CancellationToken, Task> _onMessage;
+    private readonly Func<QqGroupSender, string, string, CancellationToken, Task>? _onGroupMessage;
+    private readonly Func<QqGroupSender, bool>? _acceptGroup;
     private readonly Action<string> _status;
     private readonly HttpClient _http;
     private readonly Func<DateTimeOffset> _now;
@@ -63,11 +69,15 @@ internal sealed class QqTransport
     private int _messageSequence;
 
     internal QqTransport(string appId, string secret, int port,
-        Func<string, string, string, CancellationToken, Task> onMessage, Action<string> status, HttpClient http)
-        : this(appId, secret, port, onMessage, status, http, () => DateTimeOffset.UtcNow) { }
+        Func<string, string, string, CancellationToken, Task> onMessage, Action<string> status, HttpClient http,
+        Func<QqGroupSender, string, string, CancellationToken, Task>? onGroupMessage = null,
+        Func<QqGroupSender, bool>? acceptGroup = null)
+        : this(appId, secret, port, onMessage, status, http, () => DateTimeOffset.UtcNow, onGroupMessage, acceptGroup) { }
 
     internal QqTransport(string appId, string secret, int port, Func<string, string, string, CancellationToken, Task> onMessage,
-        Action<string> status, HttpClient http, Func<DateTimeOffset> now)
+        Action<string> status, HttpClient http, Func<DateTimeOffset> now,
+        Func<QqGroupSender, string, string, CancellationToken, Task>? onGroupMessage = null,
+        Func<QqGroupSender, bool>? acceptGroup = null)
     {
         if (appId.Length is < 1 or > 32 || !appId.All(char.IsAsciiDigit)) throw new ArgumentException("QQ AppID 无效。", nameof(appId));
         if (string.IsNullOrWhiteSpace(secret) || secret.Length > 512) throw new ArgumentException("QQ AppSecret 无效。", nameof(secret));
@@ -76,6 +86,8 @@ internal sealed class QqTransport
         _secret = secret;
         _port = port;
         _onMessage = onMessage;
+        _onGroupMessage = onGroupMessage;
+        _acceptGroup = acceptGroup;
         _status = status;
         _http = http;
         _now = now;
@@ -220,9 +232,20 @@ internal sealed class QqTransport
         }
 
         if (!Verify(request, body)) { response.StatusCode = 401; return; }
-        if (Int(root, "op") == 0 && String(root, "t") == "C2C_MESSAGE_CREATE" &&
-            ReadMessage(Member(root, "d")) is { } message && !QueueMessage(run, message))
-        { response.StatusCode = 503; return; }
+        if (Int(root, "op") == 0)
+        {
+            var type = String(root, "t");
+            var data = Member(root, "d");
+            var message = type switch
+            {
+                "C2C_MESSAGE_CREATE" => ReadMessage(data, group: false),
+                "GROUP_AT_MESSAGE_CREATE" when _onGroupMessage != null => ReadMessage(data, group: true),
+                _ => null,
+            };
+            if (message != null && (message.GroupSender is not { } sender || _acceptGroup?.Invoke(sender) == true) &&
+                !QueueMessage(run, message))
+            { response.StatusCode = 503; return; }
+        }
         await ReplyAsync(response, new { op = 12, d = 0 }, ct).ConfigureAwait(false);
     }
 
@@ -256,15 +279,25 @@ internal sealed class QqTransport
     private static string? SingleHeader(HttpListenerRequest request, string name)
         => request.Headers.GetValues(name) is [var value] ? value : null;
 
-    private static Inbound? ReadMessage(JsonElement data)
+    private static Inbound? ReadMessage(JsonElement data, bool group)
     {
         if (Int(data, "message_type") is { } type && type != 0) return null;
         var author = Member(data, "author");
         if (Member(author, "bot").ValueKind == JsonValueKind.True) return null;
-        string? openId = String(author, "user_openid") ?? String(author, "id");
+        string? groupOpenId = group ? String(data, "group_openid") : null;
+        if (group && !ValidOpenId(groupOpenId)) return null;
+        string? openId = group ? String(author, "member_openid") : String(author, "user_openid") ?? String(author, "id");
         string? id = String(data, "id");
         string? text = String(data, "content");
         if (!ValidOpenId(openId) || !VisibleAscii(id, 512) || string.IsNullOrWhiteSpace(text) || text.Length > 4096) return null;
+        if (group)
+        {
+            text = text.TrimStart();
+            int end = text.IndexOf('>');
+            if (text.StartsWith("<@", StringComparison.Ordinal) && end > 2)
+                text = text[(end + 1)..].TrimStart();
+            if (string.IsNullOrWhiteSpace(text)) return null;
+        }
         var ext = Member(Member(data, "message_scene"), "ext");
         string? index = null;
         if (ext.ValueKind == JsonValueKind.Array)
@@ -272,7 +305,7 @@ internal sealed class QqTransport
                 if (item.ValueKind == JsonValueKind.String && item.GetString() is { } value && value.StartsWith("msg_idx=", StringComparison.Ordinal))
                 { index = value[8..]; break; }
         if (!VisibleAscii(index, 256)) index = Int(data, "msg_seq")?.ToString(CultureInfo.InvariantCulture) ?? "";
-        return new(openId!, text, id!, index!);
+        return new(openId!, text, id!, index!, groupOpenId);
     }
 
     private bool QueueMessage(ListenerRun run, Inbound message)
@@ -286,7 +319,7 @@ internal sealed class QqTransport
                 run.Expirations.Dequeue();
                 run.Seen.Remove(entry.Key);
             }
-            var key = (message.OpenId, message.MessageId, message.Index);
+            var key = (message.GroupOpenId, message.OpenId, message.MessageId, message.Index);
             if (run.Seen.ContainsKey(key)) return true;
             if (run.Suspended || run.Seen.Count >= MaximumRememberedMessages || !run.Queue.Writer.TryWrite(message)) return false;
             run.PendingDispatches++;
@@ -312,10 +345,15 @@ internal sealed class QqTransport
                     }
                     // The handler may synchronously invoke the host dispatcher.
                     ct.ThrowIfCancellationRequested();
-                    await _onMessage(message.OpenId, message.Text, message.MessageId, ct).ConfigureAwait(false);
+                    if (message.GroupSender is { } sender)
+                    {
+                        if (_onGroupMessage != null && _acceptGroup?.Invoke(sender) == true)
+                            await _onGroupMessage(sender, message.Text, message.MessageId, ct).ConfigureAwait(false);
+                    }
+                    else await _onMessage(message.OpenId, message.Text, message.MessageId, ct).ConfigureAwait(false);
                 }
                 catch (Exception) when (ct.IsCancellationRequested) { return; }
-                catch (Exception) { Report("处理 QQ 私聊消息失败。"); }
+                catch (Exception) { Report(message.GroupOpenId == null ? "处理 QQ 私聊消息失败。" : "处理 QQ 群聊消息失败。"); }
                 finally { lock (_lifecycle) { run.PendingDispatches--; } }
             }
         }
@@ -325,13 +363,14 @@ internal sealed class QqTransport
     internal async Task SendTextAsync(string openId, string text, string? msgId, CancellationToken ct)
         => await SendTextAsync(new QqDestination(QqDestinationKind.Personal, openId), text, msgId, ct).ConfigureAwait(false);
 
-    internal async Task SendTextAsync(QqDestination recipient, string text, string? msgId, CancellationToken ct)
+    internal async Task SendTextAsync(QqDestination recipient, string text, string? msgId, CancellationToken ct,
+        Func<bool>? authorized = null)
     {
-        if (string.IsNullOrWhiteSpace(text) || text.Length > 2000) throw new ArgumentException("QQ 消息文字须为 1–2000 字符。", nameof(text));
+        if (string.IsNullOrWhiteSpace(text) || text.Length > MaximumTextLength) throw new ArgumentException("QQ 消息文字须为 1–2000 字符。", nameof(text));
         using var lifetime = LinkLifetime(ct);
         var fields = MessageFields(0, msgId);
         fields["content"] = text;
-        await SendMessageAsync(RecipientPath(recipient), fields, lifetime.Token).ConfigureAwait(false);
+        await SendMessageAsync(RecipientPath(recipient), fields, lifetime.Token, authorized).ConfigureAwait(false);
     }
 
     internal async Task<QqBindingProof> BindAsync(QqDestinationKind kind, Action<string> showCode, CancellationToken ct,
@@ -392,20 +431,24 @@ internal sealed class QqTransport
         }
     }
 
-    internal async Task SendImageAsync(string openId, byte[] jpeg, string? msgId, CancellationToken ct)
+    internal static bool IsSupportedImage(byte[] jpeg)
+        => jpeg is [0xff, 0xd8, _, _, ..] && jpeg.Length <= MaximumImageBytes;
+
+    internal async Task SendImageAsync(string openId, byte[] jpeg, string? msgId, CancellationToken ct,
+        Func<bool>? authorized = null)
     {
-        if (jpeg.Length is < 4 or > MaximumImageBytes || jpeg[0] != 0xff || jpeg[1] != 0xd8)
+        if (!IsSupportedImage(jpeg))
             throw new ArgumentException("QQ 图片须为 5 MB 内的 JPEG。", nameof(jpeg));
         using var lifetime = LinkLifetime(ct);
         string user = RecipientPath(new(QqDestinationKind.Personal, openId));
         var fields = MessageFields(7, msgId);
         using var upload = await ApiAsync(user + "/files",
             new { file_type = 1, file_name = "image.jpg", file_data = Convert.ToBase64String(jpeg), srv_send_msg = false },
-            lifetime.Token).ConfigureAwait(false);
+            lifetime.Token, authorized).ConfigureAwait(false);
         if (String(upload.RootElement, "file_info") is not { Length: > 0 } info)
             throw new InvalidDataException("QQ 图片上传未返回文件信息。");
         fields["media"] = new { file_info = info };
-        await SendMessageAsync(user, fields, lifetime.Token).ConfigureAwait(false);
+        await SendMessageAsync(user, fields, lifetime.Token, authorized).ConfigureAwait(false);
     }
 
     private CancellationTokenSource LinkLifetime(CancellationToken caller)
@@ -429,24 +472,38 @@ internal sealed class QqTransport
         return fields;
     }
 
-    private async Task SendMessageAsync(string user, Dictionary<string, object> fields, CancellationToken ct)
+    private async Task SendMessageAsync(string user, Dictionary<string, object> fields, CancellationToken ct, Func<bool>? authorized)
     {
-        using var sent = await ApiAsync(user + "/messages", fields, ct).ConfigureAwait(false);
+        using var sent = await ApiAsync(user + "/messages", fields, ct, authorized).ConfigureAwait(false);
         if (String(sent.RootElement, "id") is not { Length: > 0 })
             throw new InvalidDataException("QQ 接口未确认消息发送。");
     }
 
-    private async Task<JsonDocument> ApiAsync(string path, object body, CancellationToken ct)
+    private Task<JsonDocument> ApiAsync(string path, object body, CancellationToken ct, Func<bool>? authorized)
+        => ApiAsync(HttpMethod.Post, path, body, "调用 QQ 接口", ct, authorized);
+
+    private async Task<JsonDocument> ApiAsync(HttpMethod method, string path, object? body, string operation,
+        CancellationToken ct, Func<bool>? authorized, bool retryUnauthorized = true)
     {
+        EnsureAuthorized();
         var token = await AccessTokenAsync(ct).ConfigureAwait(false);
-        using var first = await PostAsync(path, body, token, ct).ConfigureAwait(false);
+        EnsureAuthorized();
+        using var first = await RequestAsync(method, path, body, token, ct).ConfigureAwait(false);
         if (first.StatusCode != HttpStatusCode.Unauthorized)
-            return await ReadApiResultAsync(first, "调用 QQ 接口", ct).ConfigureAwait(false);
+            return await ReadApiResultAsync(first, operation, ct).ConfigureAwait(false);
 
         Interlocked.CompareExchange(ref _token, null, token);
+        if (!retryUnauthorized) return await ReadApiResultAsync(first, operation, ct).ConfigureAwait(false);
         token = await AccessTokenAsync(ct).ConfigureAwait(false);
-        using var second = await PostAsync(path, body, token, ct).ConfigureAwait(false);
-        return await ReadApiResultAsync(second, "调用 QQ 接口", ct).ConfigureAwait(false);
+        EnsureAuthorized();
+        using var second = await RequestAsync(method, path, body, token, ct).ConfigureAwait(false);
+        return await ReadApiResultAsync(second, operation, ct).ConfigureAwait(false);
+
+        void EnsureAuthorized()
+        {
+            ct.ThrowIfCancellationRequested();
+            if (authorized?.Invoke() == false) throw new InvalidOperationException("QQ 操作授权已变更。");
+        }
     }
 
     private async Task<Authorization> AccessTokenAsync(CancellationToken ct)
@@ -456,7 +513,7 @@ internal sealed class QqTransport
         try
         {
             if (_token is { } current && current.RefreshAfter > _now()) return current;
-            using var response = await PostAsync("app/getAppAccessToken", new { appId = _appId, clientSecret = _secret }, null, ct)
+            using var response = await RequestAsync(HttpMethod.Post, "app/getAppAccessToken", new { appId = _appId, clientSecret = _secret }, null, ct)
                 .ConfigureAwait(false);
             using var result = await ReadApiResultAsync(response, "获取 QQ 访问凭证", ct).ConfigureAwait(false);
             string? value = String(result.RootElement, "access_token");
@@ -471,9 +528,10 @@ internal sealed class QqTransport
         finally { _tokenGate.Release(); }
     }
 
-    private async Task<HttpResponseMessage> PostAsync(string path, object body, Authorization? token, CancellationToken ct)
+    private async Task<HttpResponseMessage> RequestAsync(HttpMethod method, string path, object? body, Authorization? token, CancellationToken ct)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(ApiBase, path)) { Content = JsonContent.Create(body) };
+        using var request = new HttpRequestMessage(method, new Uri(ApiBase, path));
+        if (body != null) request.Content = JsonContent.Create(body);
         if (token != null) AddAuthorization(request, token);
         return await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
     }

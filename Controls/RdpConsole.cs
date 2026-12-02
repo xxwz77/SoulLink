@@ -37,6 +37,9 @@ namespace SoulLink.Controls
         private readonly WindowsFormsHost _host = new WindowsFormsHost();
         private RdpAxHost? _ax;
         private dynamic? _ocx;
+        private bool _lanConnection;
+        private bool _localSessionConnection;
+        private ModuleMessaging.RdpTarget? _connectedTarget;
         private bool _disposed;
 
         public Account? Account { get; private set; }
@@ -55,7 +58,7 @@ namespace SoulLink.Controls
         {
             if (account == null) return;
             _boundAccount = account;
-            Account ??= account;
+            if (Account == null || Account.Id == account.Id) Account = account;
         }
 
         /// <summary>当前会话的输入控制器（注入代理 + 坐标换算）。没连上时为 null。</summary>
@@ -451,7 +454,13 @@ namespace SoulLink.Controls
             }
         }
 
-        public bool IsConnected
+        public bool IsConnected => HasNativeConnection && _lanConnection == AccountScope.IsLanAgentPaired(Account)
+            && _localSessionConnection == UsesLocalSession(Account);
+
+        internal static bool UsesLocalSession(Account? account) => account != null
+            && RdpSessionOperation.UsesLocalSession(account.RdpHost, AccountScope.IsLanAgentPaired(account));
+
+        private bool HasNativeConnection
         {
             get
             {
@@ -627,6 +636,9 @@ namespace SoulLink.Controls
         private readonly System.Collections.Generic.HashSet<string> _injectedButtons
             = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private bool _inputUsable;
+        private long _inputReadyAt;
+        private SessionInput? _probingInput;
+        private Task<(bool Usable, string Message)>? _inputReadiness;
         private int _inputGeneration;
         private int _connectionGeneration;
         private int _inputStartPending;
@@ -681,6 +693,7 @@ namespace SoulLink.Controls
                 //   停掉后切回来不会自动重建，表现为"按侧键没反应/进不去自由视角"。
                 //   真正需要停止的场景（断开、销毁）由 Disconnect/Dispose 负责。
             }
+            else PrewarmRelativeInput();
         }
 
         private bool InputAllowed => _activeState == 0 && !_disposed && IsVisible;
@@ -714,6 +727,7 @@ namespace SoulLink.Controls
                 //   多账号挂机时后台账号可能从未连接，这里从外部绑定的账号兜底。
                 var acc = Account ?? _boundAccount;
                 if (acc == null) { Debug("投送通道：Account 为空（未绑定）"); return false; }
+                if (!UsesLocalSession(acc)) return false;
                 if (Input?.Relay.IsConnected == true)
                 {
                     Debug("投送通道：已有连接，直接复用");
@@ -725,6 +739,7 @@ namespace SoulLink.Controls
                 //   "在线满 12 秒"由会话监控层统一计时（见 ConsolePage.ScanAndDeployAsync），
                 //   否则两处各自计时会互相打架、重复等待。
                 var sessions = await SessionService.QueryAsync().ConfigureAwait(true);
+                if (!UsesLocalSession(acc)) return false;
                 var s = SessionService.Find(sessions, acc.UserName);
                 if (s == null || s.Id <= 0)
                 {
@@ -803,7 +818,7 @@ namespace SoulLink.Controls
                 if (Input?.Relay.IsConnected == true) return;
                 if (CurrentSessionId <= 0) return;
                 var acc = Account;
-                if (acc == null) return;
+                if (acc == null || !UsesLocalSession(acc)) return;
                 InputTrace.Write("ENSURE_RESTORE", "切回画面触发重建 会话=" + CurrentSessionId
                     + " 旧Input=" + TraceId(Input) + " IsConnected=" + IsConnected
                     + " 调用方=" + InputTrace.Caller(3));
@@ -1236,7 +1251,7 @@ namespace SoulLink.Controls
                 //   至于"谁是前台"，由 ConsolePage 在页面恢复时显式指定
                 //   （见 ConsolePage.IsVisibleChanged 里的 SetForegroundActive(true)），
                 //   本类不再自己推断，避免两处互相打架。
-                if (IsVisible) { InstallMouseHook(); EnsureToggleHotkey(); }
+                if (IsVisible) { InstallMouseHook(); EnsureToggleHotkey(); PrewarmRelativeInput(); }
                 else if (!IsVisible)
                 {
                     // 调整保护层时可短暂隐藏画面。自由视角要保留 Raw Input 和原生鼠标拦截。
@@ -1295,6 +1310,7 @@ namespace SoulLink.Controls
                 UpdateHotkeyWindows();
                 InstallMouseHook();
                 EnsureToggleHotkey();
+                PrewarmRelativeInput();
             }
         }
         private void OnOwnerDeactivated(object? sender, EventArgs e)
@@ -1387,9 +1403,7 @@ namespace SoulLink.Controls
         {
             int requestId = ++_captureRequestId;
             // ★★ 这里曾经是同步方法，内部用 GetAwaiter().GetResult() 等管道探测，
-            //   CheckUsableAsync 串行发 4 个 relay 请求、每条故障超时 4.25s ——
-            //   代理假死（TCP 还在、对端不响应）时会把 UI 线程按住十几秒，
-            //   而调用它的正是热键"解锁退出"这条救命通道。
+            //   代理异常时不能阻塞 UI 和退出热键。
             //   现在：热点路径（退出/已就绪）同步直达，只有"需要重新探测"才异步。
             InputTrace.Write("SET_MODE", "请求切换模式 会话=" + CurrentSessionId + " target=" + mode
                 + " 当前=" + InputMode + " _captured=" + _captured
@@ -1413,6 +1427,11 @@ namespace SoulLink.Controls
         /// </summary>
         private (bool done, bool ok, string message) TrySetInputModeNow(ConsoleInputMode mode)
         {
+            if (mode == ConsoleInputMode.FreeLook && Account != null && !UsesLocalSession(Account))
+            {
+                if (_captured) ReleaseCapture("局域网账号");
+                return (true, false, "此远端画面使用 RDP 的键鼠输入。");
+            }
             if (mode == InputMode && (mode != ConsoleInputMode.FreeLook || _captured))
                 return (true, true, mode == ConsoleInputMode.FreeLook ? "已进入自由视角" : "已切回指针模式");
 
@@ -1427,7 +1446,7 @@ namespace SoulLink.Controls
             if (!IsConnected || Input == null || !Input.Relay.IsConnected)
                 return (true, false, "相对输入通道尚未连接，不能进入自由视角。请等待「注入就绪」。");
 
-            if (!_inputUsable)
+            if (!HasFreshInputProbe)
             {
                 Debug("输入标志为 false，转后台探测");
                 return (false, false, "");
@@ -1447,7 +1466,7 @@ namespace SoulLink.Controls
             try
             {
                 if (probing == null) return;
-                (usable, why) = await probing.CheckUsableAsync().ConfigureAwait(true);
+                (usable, why) = await ProbeRelativeInputAsync(probing).ConfigureAwait(true);
             }
             catch (Exception ex) { why = "异常：" + ex.Message; }
             Debug("重新探测结果 usable=" + usable + " · " + why);
@@ -1461,15 +1480,67 @@ namespace SoulLink.Controls
                 Debug("探测结果作废：输入上下文已变化");
                 return;
             }
-            _inputUsable = usable;
+            SetInputReadiness(usable);
             if (!usable)
             {
-                InputActivity?.Invoke(this, "相对输入通道尚未就绪，不能进入自由视角。请点「重新连接」后再试。");
+                InputActivity?.Invoke(this, "相对输入通道尚未就绪 · " + why);
                 Debug("拒绝进入自由视角：探测后仍不可用");
                 return;
             }
             if (!BeginCapture("异步探测完成", out string message))
                 InputActivity?.Invoke(this, message);
+        }
+
+        private bool HasFreshInputProbe => _inputUsable && Environment.TickCount64 - _inputReadyAt < 2000;
+
+        private void SetInputReadiness(bool usable)
+        {
+            _inputUsable = usable;
+            if (usable) _inputReadyAt = Environment.TickCount64;
+        }
+
+        private async void PrewarmRelativeInput()
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                try { if (!Dispatcher.HasShutdownStarted) Dispatcher.BeginInvoke(new Action(PrewarmRelativeInput)); }
+                catch (InvalidOperationException) { }
+                return;
+            }
+            if (HasFreshInputProbe || !InputAllowed || !IsConnected || _ownerWindow?.IsActive != true
+                || Input is not { } input || !input.Relay.IsConnected) return;
+            if (ReferenceEquals(_probingInput, input) && _inputReadiness is { IsCompleted: false }) return;
+
+            var (usable, why) = await ProbeRelativeInputAsync(input).ConfigureAwait(true);
+            if (!ReferenceEquals(Input, input) || !InputAllowed || !IsConnected) return;
+            SetInputReadiness(usable && input.Relay.IsConnected);
+            if (_inputUsable) ResetRebuildCounter();
+            InputTrace.Write("PROBE", "会话=" + CurrentSessionId + " usable=" + _inputUsable + " why=" + why
+                + " 距投送开始=" + (_traceSw == null ? "n/a" : _traceSw.ElapsedMilliseconds + "ms"));
+            InputActivity?.Invoke(this, (_inputUsable ? "注入就绪 · " : "注入待命 · ") + why);
+        }
+
+        private Task<(bool Usable, string Message)> ProbeRelativeInputAsync(SessionInput input)
+        {
+            if (ReferenceEquals(_probingInput, input) && _inputReadiness is { IsCompleted: false }) return _inputReadiness;
+            _probingInput = input;
+            return _inputReadiness = ProbeRelativeInputUntilReadyAsync(input);
+        }
+
+        private async Task<(bool Usable, string Message)> ProbeRelativeInputUntilReadyAsync(SessionInput input)
+        {
+            (bool Usable, string Message) result = (false, "相对输入通道已变化");
+            int legacyAttempts = 0;
+            foreach (int delay in new[] { 0, 125, 375, 1000, 1750 })
+            {
+                if (delay != 0) await Task.Delay(delay).ConfigureAwait(true);
+                if (!ReferenceEquals(Input, input) || !InputAllowed || !IsConnected || !input.Relay.IsConnected) break;
+                try { result = await input.CheckUsableAsync().ConfigureAwait(true); }
+                catch (Exception ex) { result = (false, ex.Message); }
+                if (result.Usable) break;
+                if (input.UsesLegacyReadiness && ++legacyAttempts >= 2) break;
+            }
+            return result;
         }
 
         private bool BeginCapture(string reason, out string message)
@@ -2138,7 +2209,7 @@ namespace SoulLink.Controls
         }
 
         public bool IsLooking => _captured;
-        private bool IsRelativeInputReady => Input?.Relay.IsConnected == true && _inputUsable;
+        private bool IsRelativeInputReady => UsesLocalSession(Account) && Input?.Relay.IsConnected == true && _inputUsable;
 
         private int _hotkeyConfigVersion;
 
@@ -2378,20 +2449,43 @@ namespace SoulLink.Controls
         /// <summary>
         /// 连接到指定账号的会话。会按设置决定是否先 tsdiscon。
         /// </summary>
-        public async Task<(bool ok, string message)> ConnectAsync(Account account, AppSettings settings, int sessionId)
+        public Task<(bool ok, string message)> ConnectAsync(Account account, AppSettings settings, int sessionId)
+            => ConnectAsync(account, settings, sessionId, null, null);
+
+        internal bool MatchesConnectedTarget(Account account) => IsConnected && _connectedTarget == ModuleMessaging.RdpTarget.From(account);
+
+        internal async Task<(bool ok, string message)> ConnectAsync(Account account, AppSettings settings, int sessionId,
+            Func<bool>? authorize, RdpSessionOperation.Session? expectedSession)
         {
-            // 已经连着就别再连：同一会话的第二个客户端会把第一个踢下线
-            if (IsConnected)
+            if (!QuickActionPlan.IsAuthorized(authorize)) return (false, "会话授权已变更。");
+            var requestedTarget = ModuleMessaging.RdpTarget.From(account);
+            bool lanAgent = AccountScope.IsLanAgentPaired(account);
+            string configuredHost = account.RdpHost?.Trim() ?? "";
+            bool localSession = RdpSessionOperation.UsesLocalSession(configuredHost, lanAgent);
+            bool ConfigurationMatches() => ModuleMessaging.RdpTarget.From(account) == requestedTarget
+                && AccountScope.IsLanAgentPaired(account) == lanAgent;
+            if (lanAgent && RdpSessionOperation.IsLocalHost(configuredHost))
             {
+                const string message = "请填写目标电脑的 RDP 地址。";
+                SetStatus(message);
+                return (false, message);
+            }
+
+            // 已经连着就别再连：同一会话的第二个客户端会把第一个踢下线
+            if (HasNativeConnection)
+            {
+                if (_lanConnection != lanAgent || _localSessionConnection != localSession || _connectedTarget != requestedTarget)
+                    return (false, "当前画面仍使用旧的连接配置，请先手动重新连接。");
                 Debug("已有连接，跳过重复 ConnectAsync");
                 return (true, "已连接");
             }
 
             int connection = System.Threading.Interlocked.Increment(ref _connectionGeneration);
+            _connectedTarget = null;
             _fileDropSession = null;
             _fileDropRemoteSize = default;
             _ = StopInputAsync();
-
+            if (!localSession) { CurrentSessionId = 0; sessionId = 0; }
 
             Account = account;
             CaptureOnClick = App.Config.Settings.RdpCaptureOnClick;
@@ -2426,7 +2520,7 @@ namespace SoulLink.Controls
             //     · 配置有地址 → 就用它，原样使用，不纠正、不回写；
             //     · 配置为空   → 才去探测（RdpHostProbe）。
             //   地址是否过期由用户自己维护；程序只在**连接结果**上做判断。
-            bool autoHost = string.IsNullOrWhiteSpace(account.RdpHost);
+            bool autoHost = localSession && configuredHost.Length == 0;
             string? probed = null;
             if (autoHost)
             {
@@ -2434,7 +2528,8 @@ namespace SoulLink.Controls
                 probed = await RdpHostProbe.ProbeAsync(sessionId, null).ConfigureAwait(true);
             }
 
-            string host = account.ResolveHost(sessionId, probed);
+            if (!ConfigurationMatches()) return (false, "账号连接配置已变更，请重新连接。");
+            string host = localSession ? account.ResolveHost(sessionId, probed) : configuredHost;
             string hostSource = autoHost
                 ? (probed == null ? "自动探测（没找到）" : "自动探测")
                 : "手动配置";
@@ -2442,21 +2537,25 @@ namespace SoulLink.Controls
             string user = account.EffectiveRdpUserName;
             string password = ConfigStore.GetPassword(account);
 
-            SetStatus("准备会话 " + sessionId + " …");
+            SetStatus(localSession ? "准备会话 " + sessionId + " …" : "准备连接 " + host + " …");
             LogBus.Info("连接 RDP " + host + " ← " + user,
-                "会话 " + sessionId + "｜" + hostSource);
+                localSession ? "会话 " + sessionId + "｜" + hostSource : hostSource);
 
             // ── 1. 会话准备 ──
             // 只有目标**还连着（Active）**时才需要踢下线，否则 RDP 会新建空会话。
             // 已经 Disc 的会话绝对不能再 tsdiscon —— 那会把它直接注销掉（HANDOFF 10.7）。
-            if (account.RdpAutoDisconnect && sessionId > 0)
+            if (localSession && account.RdpAutoDisconnect && sessionId > 0)
             {
-                var (prepOk, prepMsg) = await SessionPrepare.DisconnectAsync(sessionId).ConfigureAwait(true);
+                var (prepOk, prepMsg) = authorize != null && expectedSession != null
+                    ? RdpSessionOperation.Disconnect(expectedSession, authorize)
+                    : await SessionPrepare.DisconnectAsync(sessionId).ConfigureAwait(true);
+                if (!prepOk && authorize != null) return (false, prepMsg);
                 Debug("SessionPrepare: " + prepMsg);
                 LogBus.Write(prepOk ? LogLevel.Info : LogLevel.Warn, "会话准备：" + prepMsg);
                 if (!prepOk) SetStatus(prepMsg);
             }
 
+            if (!ConfigurationMatches()) return (false, "账号连接配置已变更，请重新连接。");
             // ── 2. 配置控件（顺序很重要）──
             try
             {
@@ -2490,6 +2589,10 @@ namespace SoulLink.Controls
                 if (protectPointer != currentProtection
                     && ConfigureLocalPointerProtection(currentProtection) is { } changedPointerError)
                     return (false, changedPointerError);
+                if (!ConfigurationMatches() || !QuickActionPlan.IsAuthorized(authorize))
+                    return (false, "会话授权或连接配置已变更。");
+                _lanConnection = lanAgent;
+                _localSessionConnection = localSession;
                 _ocx!.Connect();
                 Debug("Connect() 返回");
             }
@@ -2536,23 +2639,48 @@ namespace SoulLink.Controls
                         stableHits++;
                         if (stableHits >= 2)
                         {
-                            RdpHostProbe.Remember(sessionId, host);
+                            if (!ConfigurationMatches() || !QuickActionPlan.IsAuthorized(authorize))
+                            {
+                                Disconnect();
+                                return (false, "会话授权或连接配置已变更。");
+                            }
+                            _connectedTarget = requestedTarget;
                             _hasConnected = true;
 
                             ApplyDpiScale();
                             GiveKeyboardFocus();
                             ConnectionChanged?.Invoke(this, true);
+                            PrewarmRelativeInput();
+                            if (!localSession)
+                            {
+                                SetStatus("已连接 · " + host + " · " + user);
+                                LogBus.Ok("RDP 已连上 " + account.Caption, "地址 " + host + " · 耗时 " + sw.ElapsedMilliseconds + " ms");
+                                return (true, "已连接（" + sw.ElapsedMilliseconds + " ms）");
+                            }
+                            RdpHostProbe.Remember(sessionId, host);
                             // 自动登录会新建会话：连接成功后必须重新解析真实会话号，不能继续用 0。
                             // ★ 必须轮询等会话出现：刚 Connect() 成功时，
                             //   RDP 服务端可能还没把新会话登记到会话列表里，
                             //   立刻查询会拿不到 → sessionId 仍是 0 →
                             //   BeginInput(0) 报「无效的会话 ID：0」（用户实测）。
                             int activeSessionId = sessionId;
-                            for (int attempt = 0; attempt < 20; attempt++)
+                            if (authorize != null)
+                            {
+                                var verified = await WaitForVerifiedRdpAsync(requestedTarget, expectedSession, authorize);
+                                if (verified.session == null)
+                                {
+                                    Disconnect();
+                                    return (false, verified.error ?? "已建立画面连接，未能核实指定 Windows 会话。");
+                                }
+                                activeSessionId = verified.session.Id;
+                            }
+                            for (int attempt = 0; authorize == null && attempt < 20; attempt++)
                             {
                                 try
                                 {
                                     var activeSessions = await SessionService.QueryAsync().ConfigureAwait(true);
+                                    if (!ConfigurationMatches())
+                                        return (false, "账号连接方式已变更，请点「重新连接」。");
                                     var activeSession = SessionService.Find(activeSessions, account.UserName);
                                     if (activeSession != null && activeSession.Id > 0)
                                     {
@@ -2578,6 +2706,8 @@ namespace SoulLink.Controls
                             try
                             {
                                 var verifySessions = await SessionService.QueryAsync().ConfigureAwait(true);
+                                if (!ConfigurationMatches())
+                                    return (false, "账号连接方式已变更，请点「重新连接」。");
                                 SessionInfo? actual = null;
                                 foreach (var s in verifySessions)
                                     if (s.Id == activeSessionId) { actual = s; break; }
@@ -2585,42 +2715,29 @@ namespace SoulLink.Controls
                                 bool mismatch = !string.IsNullOrWhiteSpace(actualUser)
                                     && !string.Equals(actualUser, account.UserName, StringComparison.OrdinalIgnoreCase);
 
-                                if (mismatch)
+                                if (mismatch && authorize == null)
                                 {
-                                    // 定位目标账号真正所在的会话，自动纠正配置的地址。
+                                    // 只提示现状。显式 RDP 地址还可能被其他功能使用。
                                     SessionInfo? target = SessionService.Find(verifySessions, account.UserName);
                                     string hint = target != null
-                                        ? "该账号当前在会话 " + target.Id + "，地址应为 127.0.0." + target.Id
+                                        ? "该账号当前在会话 " + target.Id + "，请核对配置的 RDP 地址"
                                         : "该账号当前未登录";
                                     Debug("账号不匹配：配置=" + account.UserName + " 实际=" + actualUser
                                           + " 地址=" + host + " 会话=" + activeSessionId + " · " + hint);
                                     LogBus.Warn("RDP 地址与账号不匹配",
                                         host + " 实际登录的是 " + actualUser + "，不是 " + account.UserName + " · " + hint);
 
-                                    // 自动写回正确地址，下次连接直接生效
-                                    if (target != null && target.Id > 0)
-                                    {
-                                        string fixedHost = "127.0.0." + target.Id;
-                                        try
-                                        {
-                                            account.RdpHost = fixedHost;
-                                            ConfigStore.Save(App.Config);
-                                            Debug("已自动修正地址：" + host + " → " + fixedHost);
-                                        }
-                                        catch (Exception ex) { Debug("自动修正地址失败：" + ex.Message); }
-
-                                        SetStatus("地址已自动更正为 " + fixedHost + " · 请点「重新连接」");
-                                        LogBus.Ok("已自动更正 RDP 地址",
-                                            account.Caption + " → " + fixedHost + "（会话 " + target.Id + "）");
-                                        return (false, "RDP 地址与账号不符，已自动更正为 " + fixedHost
-                                                     + "，请点「重新连接」。");
-                                    }
                                     SetStatus("地址不匹配 · " + host + " 实际是 " + actualUser);
+                                    return (false, "RDP 地址与账号不符。" + hint + "。");
                                 }
                                 if (connection == ConnectionGeneration && actual?.IsActive == true
                                     && verifySessions.FindAll(s => s.IsActive
                                         && IsFileDropAccount(s.UserName, account.UserName)).Count == 1)
-                                    BindFileDropSession(account.UserName, user, host, activeSessionId);
+                                {
+                                    await BindFileDropSessionAsync(account.UserName, user, host, activeSessionId, connection);
+                                    if (connection != ConnectionGeneration || !ConfigurationMatches())
+                                        return (false, "账号连接方式已变更，请点「重新连接」。");
+                                }
                             }
                             catch (Exception ex) { Debug("账号校验失败: " + ex.Message); }
 
@@ -2648,11 +2765,28 @@ namespace SoulLink.Controls
                 }
             }
 
-            RdpHostProbe.Forget(sessionId, host);
+            if (localSession) RdpHostProbe.Forget(sessionId, host);
             ConnectionChanged?.Invoke(this, false);
             SetStatus("连接超时");
+            if (!localSession) return (false, "连接 " + host + " 超时（30 秒）。请核对目标电脑的 RDP 地址和端口。");
             return (false, "连接超时（30 秒）。地址 " + host + " 可能无法落到该会话；"
                          + "请在账号设置里手动指定 RDP 地址（例如 127.0.0.3），或用 1Remote 里能连的那个地址。");
+        }
+
+        private static async Task<(RdpSessionOperation.Session? session, string? error)> WaitForVerifiedRdpAsync(
+            ModuleMessaging.RdpTarget target, RdpSessionOperation.Session? expected, Func<bool> authorize)
+        {
+            string? error = null;
+            for (int attempt = 0; attempt < 20; attempt++)
+            {
+                if (!QuickActionPlan.IsAuthorized(authorize)) return (null, "会话授权已变更。");
+                var resolved = RdpSessionOperation.FindLocal(target.User, target.Login, expected?.Id ?? target.SessionId);
+                if (resolved.session is { State: "Active" } current && (expected == null || current.LogonTime == expected.LogonTime))
+                    return (current, null);
+                error = resolved.error;
+                await Task.Delay(500).ConfigureAwait(true);
+            }
+            return (null, error);
         }
 
         private void Configure(Account account, AppSettings settings, string host, string user, string password)
@@ -3096,6 +3230,7 @@ namespace SoulLink.Controls
         /// </summary>
         private async void BeginInput(int sessionId, Account account)
         {
+            if (!UsesLocalSession(account)) return;
             // ★ 不能要求 InputAllowed（前台 + 可见）。
             //   多账号挂机时后台账号的 Console 不在 ViewportHost 里、也不是前台，
             //   InputAllowed 恒为 false，导致通道根本建不起来 → 监控层反复重试
@@ -3195,6 +3330,7 @@ namespace SoulLink.Controls
                 + " IsVisible=" + _uiVisibleCache + " IsConnected=" + IsConnected
                 + " 调用方=" + InputTrace.Caller());
             await StopInputAsync().ConfigureAwait(true);
+            if (!UsesLocalSession(account)) return;
             int generation = System.Threading.Interlocked.Increment(ref _inputGeneration);
 
             // ★ 投送前清理该会话遗留的孤儿代理进程。
@@ -3250,132 +3386,50 @@ namespace SoulLink.Controls
                 // ★ 这里只判"是否过期/已销毁"，不判 InputAllowed。
                 //   否则后台账号投送成功后会被立刻丢弃，代理成了孤儿进程，
                 //   监控层又重试 → 同一会话出现多个 --relay（实测会话 3 有两个）。
-                if (generation != _inputGeneration || _disposed)
+                if (generation != _inputGeneration || _disposed || !UsesLocalSession(account))
                 {
                     relay.Dispose();
                     return;
                 }
 
-                // ★ 登记到全局注册表：自动化流程的鼠键执行器靠它拿到通道
-                RelayClient.Register(sessionId, relay);
-
-                // 投送在后台线程完成，这里切回 UI 线程再继续操作控件
-                await Dispatcher.InvokeAsync(() => { }).Task.ConfigureAwait(true);
-                var input = new SessionInput(relay) { Sensitivity = 1.0 };
-                LookSensitivity = App.Config.Settings.LookSensitivity > 0
-                    ? App.Config.Settings.LookSensitivity
-                    : AppSettings.DefaultLookSensitivity;
-
-                // 先设远端尺寸，再按物理视口算比例
-                input.Mapper.RemoteWidth = relay.ScreenWidth;
-                input.Mapper.RemoteHeight = relay.ScreenHeight;
-                Input = input;
-                input.Activity += (i, text) => InputActivity?.Invoke(this, text);
-                input.Relay.HotkeyPressed += (_, key) =>
+                // 界面所有权与注册表同步提交。即使账号在后台，也保留代理供自动化接单。
+                bool installed = await Dispatcher.InvokeAsync(() =>
                 {
-                    try { OnRelayHotkey(input, key); } catch { }
-                };
+                    if (generation != _inputGeneration || _disposed || !UsesLocalSession(account))
+                        return false;
 
-                // ★ 通道断开后自动重建。
-                //   原来通道只在"连接成功那一刻"建一次，代理中途挂掉或首次失败后
-                //   没有任何自愈能力，只能靠用户手动点「重新连接」——
-                //   表现为"按热键没反应 / 无法进入自由视角"（实测多次）。
-                input.Relay.StateChanged += (_, up) =>
-                {
-                    if (up) return;
-                    // ★ 只有当前这条通道断开才重试。
-                    //   若 Input 已被替换/置空（主动重连、切会话），说明是我们自己
-                    //   在停它，不应再触发重建（否则会无限循环）。
-                    try
+                    RelayClient.Register(sessionId, relay);
+                    var input = new SessionInput(relay) { Sensitivity = 1.0 };
+                    LookSensitivity = App.Config.Settings.LookSensitivity > 0
+                        ? App.Config.Settings.LookSensitivity
+                        : AppSettings.DefaultLookSensitivity;
+                    input.Mapper.RemoteWidth = relay.ScreenWidth;
+                    input.Mapper.RemoteHeight = relay.ScreenHeight;
+                    Input = input;
+                    input.Activity += (i, text) => InputActivity?.Invoke(this, text);
+                    relay.HotkeyPressed += (_, key) =>
                     {
+                        try { OnRelayHotkey(input, key); } catch { }
+                    };
+                    relay.StateChanged += (_, connected) =>
+                    {
+                        if (connected) return;
                         Dispatcher.BeginInvoke(new Action(() =>
                         {
                             if (!ReferenceEquals(Input, input)) return;
+                            _inputUsable = false;
                             if (_captured) ReleaseCapture("相对输入通道断开");
                             ScheduleInputRebuild("通道断开");
                         }));
-                    }
-                    catch { }
-                };
-                RefreshViewport();
+                    };
 
-                // 等画面真正稳定再探测。刚连上时远端桌面还没切过来，
-                // 立刻探测会误判成「不可交互」（实测）。
-                await Task.Delay(1500).ConfigureAwait(true);
-
-                var (usable, why) = await input.CheckUsableAsync().ConfigureAwait(true);
-                if (!usable)
-                {
-                    // 再给一次机会：有些会话要 2~3 秒才把桌面切过来
-                    await Task.Delay(2000).ConfigureAwait(true);
-                    if (ReferenceEquals(Input, input))
-                        (usable, why) = await input.CheckUsableAsync().ConfigureAwait(true);
-                }
-
-                if (!ReferenceEquals(Input, input))
-                {
-                    InputTrace.Write("BIC_ABANDON", "通道已被替换，放弃本次投送 会话=" + sessionId
-                        + " 当前Input=" + TraceId(Input) + " 本次Input=" + TraceId(input)
-                        + " 距投送开始=" + (_traceSw == null ? "n/a" : _traceSw.ElapsedMilliseconds + "ms"));
-                    return;
-                }
-                // ★★ 这里**绝对不能**再按 InputAllowed 停通道。★★
-                //
-                //   2.17.20 取证结论（交接文档 4.1 的根因）：
-                //   会话监控投送前会显式 SetForegroundActive(false)（#1079），
-                //   于是后台账号的 _activeState 恒为 1、IsVisible 恒为 false，
-                //   InputAllowed 永远为 false —— 而这条分支正好在
-                //   "投送成功 + 握手完成"之后执行，等于把刚建好、已经连上的代理当场杀掉。
-                //
-                //   实测日志（input-trace）：
-                //     02:54:42.200 DEPLOY_RESULT ok=True IsConnected=True
-                //     02:54:43.708 KILL_INPUTALLOWED _activeState=1 IsVisible=False   ← 在这里被杀
-                //     02:54:43.710 RL_SEND_EXIT
-                //     代理侧：02:54:42.021 已连上宿主管道 → 02:54:43.713 宿主断开（存活 1.7 秒）
-                //
-                //   通道属于**连接状态**，与"是否正在看这个画面"解耦 ——
-                //   这与 BeginInput 顶部（#2576）以及 SetForegroundActive（#554）的注释完全一致，
-                //   是这一条判断把它们推翻了。前台限制只用于拦截键鼠消息，
-                //   InputAllowed 在消息处理路径里仍然生效（#870 / #1388）。
-                //
-                //   真正的清理仍然由 Disconnect / Dispose 负责。
-                RefreshUiCache();
-                InputTrace.Write("PROBE", "实例=" + _inst + " 会话=" + sessionId + " usable=" + usable + " why=" + why
-                    + " _activeState=" + _activeState + " IsVisible=" + _uiVisibleCache
-                    + " 距投送开始=" + (_traceSw == null ? "n/a" : _traceSw.ElapsedMilliseconds + "ms"));
-                _inputUsable = usable;
-                SyncRelayHotkey("代理就绪");
-
-                if (usable)
-                {
-                    // 通道真正可用 → 清零重试计数
-                    ResetRebuildCounter();
-                }
-                else
-                {
-                    // 通道建立了但探测不可用（会话桌面还没切过来等），也安排重试
-                    ScheduleInputRebuild("探测不可用");
-                }
-
-                InputTrace.Write("BIC_OK", "实例=" + _inst + " 会话=" + sessionId + " usable=" + usable
-                    + " Input=" + TraceId(Input) + " 距投送开始=" + (_traceSw == null ? "n/a" : _traceSw.ElapsedMilliseconds + "ms"));
-
-                // ★★ 这里曾经有一段"兜底恢复前台资格"的代码，已删除。★★
-                //   它读 IsVisible 并调 SetForegroundActive —— 两者都是 UI 线程专属，
-                //   而本方法在后台线程继续（DeployAsync 用 ConfigureAwait(false)）。
-                //   实测抛出 "The calling thread cannot access this object because a
-                //   different thread owns it."，被外层 catch 判成"建立输入通道异常"，
-                //   于是投送明明成功却被当作失败并触发重建，HotkeyArmed 永远停在 false
-                //   （表现为"重装服务后按侧键完全没反应"）。
-                //
-                //   前台资格的归属由 ConsolePage 负责（ShowViewPageAsync / SetFocusFromShield），
-                //   这里不该越权修改，更不该在后台线程碰 UI。
-                InputActivity?.Invoke(this, usable ? ("注入就绪 · " + why) : ("注入待命 · " + why));
-                Debug("输入探测：" + (usable ? "就绪 · " : "待命 · ") + why);
-
-                // ★ 注入就绪后**不自动进入自由视角**。
-                //   第一版就是自动捕获，用户一进去就被困住，只能 Win+D 逃命。
-                //   现在默认停留在指针模式，由用户点按钮主动进入。
+                    RefreshViewport();
+                    SyncRelayHotkey("代理就绪");
+                    InputActivity?.Invoke(this, "注入通道已连接");
+                    PrewarmRelativeInput();
+                    return true;
+                }).Task.ConfigureAwait(false);
+                if (!installed) relay.Dispose();
             }
             catch (Exception ex)
             {
@@ -3431,6 +3485,8 @@ namespace SoulLink.Controls
             var old = Input;
             Input = null;
             _inputUsable = false;
+            _probingInput = null;
+            _inputReadiness = null;
             if (old != null)
             {
                 void ReleaseStoppedCapture()
@@ -3616,7 +3672,7 @@ namespace SoulLink.Controls
             _ = StopInputAsync();
             try
             {
-                if (_ocx != null && IsConnected) _ocx.Disconnect();
+                if (_ocx != null && HasNativeConnection) _ocx.Disconnect();
             }
             catch { }
             ConnectionChanged?.Invoke(this, false);

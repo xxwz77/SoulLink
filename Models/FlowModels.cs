@@ -174,6 +174,7 @@ namespace SoulLink.Models
             return previous == 0 ? null : new DateTime(previous, now.Kind);
         }
 
+        internal bool HasScheduleScan => Interlocked.Read(ref _lastScheduleScanTicks) != 0;
         internal void ResetScheduleScan() => Interlocked.Exchange(ref _lastScheduleScanTicks, 0);
 
         /// <summary>TON 等待线圈的截止时刻；输入断开后清除。</summary>
@@ -189,6 +190,11 @@ namespace SoulLink.Models
         /// </summary>
         [JsonIgnore]
         public Dictionary<string, LogTriggerState> LogTriggers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+        [JsonIgnore]
+        internal Dictionary<string, FlowTriggerEvidence> TriggerEvidence { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        [JsonIgnore]
+        internal Dictionary<string, string> TriggerChoices { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>本轮实时值，仅用于界面亮/灭及导线通/断，不是历史条件锁存。</summary>
         [JsonIgnore] public Dictionary<string, PlcNodeState> RuntimeStates { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -395,7 +401,7 @@ namespace SoulLink.Models
         /// <summary>注销目标会话（关闭其中所有程序，不可恢复）。</summary>
         ActSessionLogoff = 48,
         /// <summary>重连目标会话（连接/恢复 RDP 画面）。</summary>
-        ActSessionReconnect = 49, ActSendQqScreenshot = 50
+        ActSessionReconnect = 49, ActSendQqScreenshot = 50, ActSendThirdPartyNotification = 51
     }
 
     public class FlowNode
@@ -449,6 +455,7 @@ namespace SoulLink.Models
         public bool Available { get; }
         public PlcSignal(bool value, bool available = true) { Value = value; Available = available; }
         internal DateTime? ScheduleDay { get; init; }
+        internal DateTime? TriggerAt { get; init; }
         public static implicit operator PlcSignal(bool value) => new(value, true);
     }
 
@@ -463,9 +470,19 @@ namespace SoulLink.Models
         public readonly DateTime At;
         public readonly string Level;
         public readonly string Text;
+        internal string? Original { get; }
         public LogLineRef(long seq, DateTime at, string level, string text)
-        { Seq = seq; At = at; Level = level ?? ""; Text = text ?? ""; }
+            : this(seq, at, level, text, text) { }
+        internal LogLineRef(long seq, DateTime at, string level, string text, string? original)
+        { Seq = seq; At = at; Level = level ?? ""; Text = text ?? ""; Original = original; }
     }
+
+    internal readonly record struct FlowLogSource(string AccountId, int SessionId, object? Identity);
+    internal readonly record struct FlowTimedLogSnapshot(FlowLogSource Source, IReadOnlyList<LogLatchEvent> Lines);
+    internal readonly record struct FlowTriggerTime(DateTime At, IReadOnlyList<FlowTimedLogSnapshot>? Snapshots = null);
+    internal readonly record struct FlowTriggerEvidence(FlowTriggerTime Time, LogLatchEvent? Log);
+    internal readonly record struct FlowTriggerCause(bool HasLogTrigger, IReadOnlyList<LogLatchEvent> Logs,
+        IReadOnlyList<FlowTriggerTime> TriggerTimes);
 
     public sealed class FlowActionResult
     {
@@ -485,15 +502,18 @@ namespace SoulLink.Models
         public long Cursor { get; set; }
         /// <summary>已锁存、待消费的匹配事件（可为空 = 没有待处理事件）。</summary>
         public List<LogLatchEvent> Events { get; set; } = new();
+        internal FlowLogSource? Source { get; set; }
     }
 
     /// <summary>锁存下来的一条日志匹配事件（含序号指纹，供界面/调试展示）。</summary>
     public sealed class LogLatchEvent
     {
-        /// <summary>命中行的内容（截断后）。</summary>
+        /// <summary>命中行的展示文本。</summary>
         public string Line { get; set; } = "";
         /// <summary>该行在日志流里的序号。</summary>
         public long Seq { get; set; }
         public DateTime At { get; set; }
+        internal string? Original { get; init; }
+        internal FlowLogSource? Source { get; init; }
     }
 }

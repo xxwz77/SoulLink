@@ -35,6 +35,8 @@ namespace SoulLink.Services
             // ★ 事件锁存：新一轮开始，丢弃上一轮残留的待消费日志事件与游标。
             //   游标会在下一轮扫描按「当前尾窗末尾」重建（= 不补历史，重启/跨日语义）。
             flow.LogTriggers.Clear();
+            flow.TriggerEvidence.Clear();
+            flow.TriggerChoices.Clear();
         }
 
         public static void CompleteRun(AutomationFlow flow, DateTime now, bool daily)
@@ -45,6 +47,8 @@ namespace SoulLink.Services
                 hasEnd ? PlcLogic.EndBoundaryHour(flow) : 0);
             flow.SatisfiedContacts.Clear(); flow.WaitingActions.Clear(); flow.RunningActions.Clear();
             flow.PlcPower.Clear(); flow.DelayUntil.Clear(); flow.ActionResults.Clear();
+            flow.TriggerEvidence.Clear();
+            flow.TriggerChoices.Clear();
             if (daily) PlcLogic.CompleteToday(flow, now);
         }
 
@@ -67,6 +71,8 @@ namespace SoulLink.Services
             foreach (string id in path)
             {
                 flow.SatisfiedContacts.Remove(id);
+                flow.TriggerEvidence.Remove(id);
+                flow.TriggerChoices.Remove(id);
                 flow.WaitingActions.Remove(id);
                 flow.RunningActions.Remove(id);
                 flow.PlcPower.Remove(id);
