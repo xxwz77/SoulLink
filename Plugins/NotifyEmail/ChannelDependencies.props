@@ -1,0 +1,9 @@
+<Project>
+  <ItemGroup>
+    <PackageReference Include="MailKit" Version="5.0.0" GeneratePathProperty="true" PrivateAssets="all" ExcludeAssets="runtime" />
+    <PackageReference Include="MimeKit.Core" Version="5.0.0" GeneratePathProperty="true" PrivateAssets="all" ExcludeAssets="runtime" />
+    <EmbeddedResource Include="$(PkgMailKit)/lib/net10.0/MailKit.dll" LogicalName="MailKit.dll" />
+    <EmbeddedResource Include="$(PkgMimeKit_Core)/lib/net10.0/MimeKit.Core.dll" LogicalName="MimeKit.Core.dll" />
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)MailLibraries.LICENSE.txt" LogicalName="MailLibraries.LICENSE.txt" />
+  </ItemGroup>
+</Project>

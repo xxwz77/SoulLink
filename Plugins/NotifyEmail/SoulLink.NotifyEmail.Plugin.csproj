@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../NotificationChannels/Channel.props" />
+  <Import Project="ChannelDependencies.props" />
+</Project>

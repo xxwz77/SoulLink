@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../NotificationChannels/Channel.props" />
+  <PropertyGroup><DefineConstants>$(DefineConstants);CHANNEL_EDITOR</DefineConstants></PropertyGroup>
+</Project>

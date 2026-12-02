@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net.Http;
 using System.Security.Cryptography;
 using SoulLink.Core;
 using SoulLink.Services;
@@ -10,6 +11,7 @@ internal sealed class BotSession
     private volatile BotConfig _config;
     private readonly CancellationTokenSource _lifetime;
     private readonly CancellationToken _token;
+    private readonly HttpClient _http;
     private readonly Action _changed;
     private readonly ConcurrentDictionary<string,Confirmation> _confirmations = new(StringComparer.Ordinal);
     private QqTransport? _transport;
@@ -19,11 +21,12 @@ internal sealed class BotSession
     internal string Status => _status;
     internal bool Started { get; private set; }
 
-    internal BotSession(BotConfig config,CancellationToken lifetime,Action changed)
+    internal BotSession(BotConfig config,CancellationToken lifetime,HttpClient http,Action changed)
     {
         _config=config;
         _lifetime=CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         _token=_lifetime.Token;
+        _http=http;
         _changed=changed;
     }
     internal void Update(BotConfig config) { _config=config; _confirmations.Clear(); }
@@ -34,7 +37,8 @@ internal sealed class BotSession
     {
         try
         {
-            _transport=new(_config.AppId,SecretBox.Unprotect(_config.Secret),_config.Port,DispatchAsync,SetStatus);
+            _transport=new(_config.AppId,SecretBox.Unprotect(_config.Secret),_config.ReceivesCommands ? _config.Port : 0,
+                DispatchAsync,SetStatus,_http);
             _transport.Start();
             Started=true;
         }
@@ -56,12 +60,16 @@ internal sealed class BotSession
         _lifetime.Dispose();
     }
     internal static bool Has(BotConfig config,string openId,MessagingTarget target,BotPermission permission) =>
-        config.Grants.Any(g => g.OpenId == openId && g.TargetId == target.Id &&
+        config.ReceivesCommands && config.Grants.Any(g => g.OpenId == openId && g.TargetId == target.Id &&
             string.Equals(g.TargetUser,target.User,StringComparison.OrdinalIgnoreCase) && g.Permissions.HasFlag(permission));
     private bool Allowed(string openId,string id,BotPermission permission) =>
         !_lifetime.IsCancellationRequested && ModuleMessaging.Targets().Any(t=>t.Id==id && Has(_config,openId,t,permission));
-    private string[] Recipients(string id,BotPermission permission) => _config.Grants
-        .Where(g => g.TargetId == id && g.Permissions.HasFlag(permission)).Select(g => g.OpenId).Distinct().ToArray();
+    private string[] Recipients(string id,BotPermission permission)
+    {
+        var config = _config;
+        return config.ReceivesCommands ? config.Grants.Where(g => g.TargetId == id && g.Permissions.HasFlag(permission))
+            .Select(g => g.OpenId).Distinct().ToArray() : [];
+    }
     private static MessagingTarget? Resolve(MessagingTarget[] targets,string entry)
     {
         var exact = targets.Where(t => t.Id == entry).ToArray();
@@ -143,18 +151,32 @@ internal sealed class BotSession
             await Reply($"注销「{target.Name}」将关闭此会话中的程序。60 秒内回复「确认注销 {code}」。");
         }
     }
-    internal async Task NotifyAsync(string id,string text,CancellationToken ct)
+    internal async Task NotifyAsync(MessagingTarget? legacy,string account,string text,CancellationToken ct)
     {
         var api=_transport;
-        if (api==null || _lifetime.IsCancellationRequested) return;
+        if (api==null || _token.IsCancellationRequested) return;
         using var linked=CancellationTokenSource.CreateLinkedTokenSource(ct,_token);
-        foreach (var openId in Recipients(id,BotPermission.Notifications))
+        var recipients = _config.Bindings.Where(b => b.Matches(account)).Select(b => b.Recipient).ToArray();
+        var old = legacy == null ? [] : Recipients(legacy.Id,BotPermission.Notifications)
+            .Select(id => new QqDestination(QqDestinationKind.Personal,id)).ToArray();
+        int sent = 0, failed = 0;
+        foreach (var recipient in recipients.Union(old))
         {
-            if (!Allowed(openId,id,BotPermission.Notifications) || !ModuleMessaging.Targets().Any(t=>t.Id==id)) continue;
-            try { await api.SendTextAsync(openId,text.TruncateForQq(),null,linked.Token).ConfigureAwait(false); }
-            catch (Exception ex) when (!linked.IsCancellationRequested) { SetStatus("通知发送失败 · "+ex.GetType().Name); }
-            catch (OperationCanceledException) { return; }
+            if (linked.IsCancellationRequested) return;
+            bool isBound = _config.Bindings.Any(b => b.Recipient == recipient && b.Matches(account));
+            bool hasLegacyGrant = recipient.Kind == QqDestinationKind.Personal && legacy != null &&
+                Has(_config,recipient.OpenId,legacy,BotPermission.Notifications) && ModuleMessaging.Targets().Any(t =>
+                    t.Id == legacy.Id && string.Equals(t.User,legacy.User,StringComparison.OrdinalIgnoreCase));
+            if (!isBound && !hasLegacyGrant) continue;
+            try
+            {
+                await api.SendTextAsync(recipient,text.TruncateForQq(),null,linked.Token).ConfigureAwait(false);
+                sent++;
+            }
+            catch (Exception) when (linked.IsCancellationRequested) { return; }
+            catch (Exception) { failed++; }
         }
+        if (sent+failed > 0) SetStatus(failed == 0 ? $"QQ 通知已发送至 {sent} 个接收方。" : $"QQ 通知已发送至 {sent} 个接收方，{failed} 个发送失败。");
     }
     internal async Task<(int Sent,int Failed)> SendFlowPicturesAsync(string id)
     {

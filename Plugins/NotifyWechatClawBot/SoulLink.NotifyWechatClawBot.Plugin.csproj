@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../NotificationChannels/Channel.props" />
+  <PropertyGroup><DefineConstants>$(DefineConstants);CHANNEL_BIND</DefineConstants></PropertyGroup>
+  <ItemGroup><PackageReference Include="QRCoder" Version="1.6.0" /></ItemGroup>
+</Project>

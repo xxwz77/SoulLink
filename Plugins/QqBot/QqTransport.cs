@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -22,7 +23,7 @@ internal sealed class QqTransport
     private const int MaximumRememberedMessages = 4096;
     private const int CallbackSkewSeconds = 600;
     private static readonly Uri ApiBase = new("https://api.bot.qq.com/");
-    private static readonly HttpClient SharedHttp = new(new SocketsHttpHandler
+    internal static HttpClient CreateHttpClient() => new(new SocketsHttpHandler
     {
         AllowAutoRedirect = false, UseCookies = false, ConnectTimeout = TimeSpan.FromSeconds(8)
     }) { Timeout = TimeSpan.FromSeconds(25) };
@@ -51,25 +52,26 @@ internal sealed class QqTransport
     private readonly Action<string> _status;
     private readonly HttpClient _http;
     private readonly Func<DateTimeOffset> _now;
-    private readonly Ed25519PrivateKeyParameters _privateKey;
-    private readonly Ed25519PublicKeyParameters _publicKey;
+    private readonly Ed25519PrivateKeyParameters? _privateKey;
+    private readonly Ed25519PublicKeyParameters? _publicKey;
     private readonly object _lifecycle = new();
     private readonly SemaphoreSlim _tokenGate = new(1);
     private ListenerRun? _active;
+    private CancellationTokenSource? _outboundLifetime;
     private Task _stopping = Task.CompletedTask;
     private Authorization? _token;
     private int _messageSequence;
 
     internal QqTransport(string appId, string secret, int port,
-        Func<string, string, string, CancellationToken, Task> onMessage, Action<string> status)
-        : this(appId, secret, port, onMessage, status, SharedHttp, () => DateTimeOffset.UtcNow) { }
+        Func<string, string, string, CancellationToken, Task> onMessage, Action<string> status, HttpClient http)
+        : this(appId, secret, port, onMessage, status, http, () => DateTimeOffset.UtcNow) { }
 
     internal QqTransport(string appId, string secret, int port, Func<string, string, string, CancellationToken, Task> onMessage,
         Action<string> status, HttpClient http, Func<DateTimeOffset> now)
     {
         if (appId.Length is < 1 or > 32 || !appId.All(char.IsAsciiDigit)) throw new ArgumentException("QQ AppID 无效。", nameof(appId));
         if (string.IsNullOrWhiteSpace(secret) || secret.Length > 512) throw new ArgumentException("QQ AppSecret 无效。", nameof(secret));
-        if (port is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(port), "QQ 回调端口无效。");
+        if (port is < 0 or > 65535) throw new ArgumentOutOfRangeException(nameof(port), "QQ 回调端口无效。");
         _appId = appId;
         _secret = secret;
         _port = port;
@@ -77,6 +79,7 @@ internal sealed class QqTransport
         _status = status;
         _http = http;
         _now = now;
+        if (port == 0) return;
         byte[] source = Encoding.UTF8.GetBytes(secret);
         var seed = new byte[Ed25519PrivateKeyParameters.KeySize];
         for (int i = 0; i < seed.Length; i++) seed[i] = source[i % source.Length];
@@ -90,8 +93,14 @@ internal sealed class QqTransport
     {
         lock (_lifecycle)
         {
-            if (_active != null) return;
+            if (_active != null || _outboundLifetime != null) return;
             if (!_stopping.IsCompleted) throw new InvalidOperationException("QQ 回调服务正在停止。");
+            if (_port == 0)
+            {
+                _outboundLifetime = new();
+                Report("已启用 QQ 通知模式。");
+                return;
+            }
             var listener = new HttpListener { IgnoreWriteExceptions = true };
             listener.Prefixes.Add($"http://127.0.0.1:{_port}/");
             try { listener.Start(); }
@@ -107,11 +116,21 @@ internal sealed class QqTransport
     {
         lock (_lifecycle)
         {
+            if (_outboundLifetime is { } outbound)
+            {
+                _outboundLifetime = null;
+                return _stopping = StopOutboundAsync(outbound);
+            }
             if (_active is not { } run) return _stopping;
             _active = null;
             _stopping = StopRunAsync(run);
             return _stopping;
         }
+    }
+
+    private static async Task StopOutboundAsync(CancellationTokenSource lifetime)
+    {
+        using (lifetime) await lifetime.CancelAsync().ConfigureAwait(false);
     }
 
     internal bool TrySuspendForUpdate()
@@ -304,12 +323,73 @@ internal sealed class QqTransport
     }
 
     internal async Task SendTextAsync(string openId, string text, string? msgId, CancellationToken ct)
+        => await SendTextAsync(new QqDestination(QqDestinationKind.Personal, openId), text, msgId, ct).ConfigureAwait(false);
+
+    internal async Task SendTextAsync(QqDestination recipient, string text, string? msgId, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(text) || text.Length > 2000) throw new ArgumentException("QQ 私聊文字须为 1–2000 字符。", nameof(text));
+        if (string.IsNullOrWhiteSpace(text) || text.Length > 2000) throw new ArgumentException("QQ 消息文字须为 1–2000 字符。", nameof(text));
         using var lifetime = LinkLifetime(ct);
         var fields = MessageFields(0, msgId);
         fields["content"] = text;
-        await SendMessageAsync(UserPath(openId), fields, lifetime.Token).ConfigureAwait(false);
+        await SendMessageAsync(RecipientPath(recipient), fields, lifetime.Token).ConfigureAwait(false);
+    }
+
+    internal async Task<QqBindingProof> BindAsync(QqDestinationKind kind, Action<string> showCode, CancellationToken ct,
+        Func<Uri, CancellationToken, Task<WebSocket>>? connect = null, TimeSpan? verificationTimeout = null)
+    {
+        using var lifetime = LinkLifetime(ct);
+        using var binding = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        binding.CancelAfter(TimeSpan.FromSeconds(25));
+        var confirmationTime = verificationTimeout ?? TimeSpan.FromMinutes(1);
+        QqBindingMatch match;
+        try
+        {
+            var gateway = await GetGatewayAsync(binding.Token).ConfigureAwait(false);
+            using var socket = await (connect ?? ConnectGatewayAsync)(gateway.Address, binding.Token).ConfigureAwait(false);
+            match = await QqGateway.WaitForBindingAsync(socket, gateway.Token, kind, code =>
+            {
+                binding.CancelAfter(confirmationTime);
+                showCode(code);
+            }, binding.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (binding.IsCancellationRequested && !lifetime.IsCancellationRequested)
+        {
+            throw new TimeoutException("QQ 绑定已超时，请重新开始。");
+        }
+        lifetime.Token.ThrowIfCancellationRequested();
+        var confirm = QqBindingProof.Create(match, _now());
+        await SendTextAsync(match.Destination, $"SoulLink 通知绑定确认码：{confirm.Code}。请在 2 分钟内回到 SoulLink 输入此码。",
+            match.MessageId, lifetime.Token).ConfigureAwait(false);
+        return confirm;
+    }
+
+    private async Task<(Uri Address, string Token)> GetGatewayAsync(CancellationToken ct)
+    {
+        var token = await AccessTokenAsync(ct).ConfigureAwait(false);
+        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(ApiBase, "gateway"));
+        AddAuthorization(request, token);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        using var body = await ReadApiResultAsync(response, "获取 QQ 网关", ct).ConfigureAwait(false);
+        if (!Uri.TryCreate(String(body.RootElement, "url"), UriKind.Absolute, out var address) ||
+            address.Scheme != "wss" || address.IdnHost is not ("api.bot.qq.com" or "api.sgroup.qq.com") ||
+            !address.IsDefaultPort || address.UserInfo.Length != 0 || address.Fragment.Length != 0)
+            throw new InvalidDataException("QQ 网关地址无效。");
+        return (address, token.Value);
+    }
+
+    private async Task<WebSocket> ConnectGatewayAsync(Uri address, CancellationToken ct)
+    {
+        var socket = new ClientWebSocket();
+        try
+        {
+            await socket.ConnectAsync(address, _http, ct).ConfigureAwait(false);
+            return socket;
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
     }
 
     internal async Task SendImageAsync(string openId, byte[] jpeg, string? msgId, CancellationToken ct)
@@ -317,7 +397,7 @@ internal sealed class QqTransport
         if (jpeg.Length is < 4 or > MaximumImageBytes || jpeg[0] != 0xff || jpeg[1] != 0xd8)
             throw new ArgumentException("QQ 图片须为 5 MB 内的 JPEG。", nameof(jpeg));
         using var lifetime = LinkLifetime(ct);
-        string user = UserPath(openId);
+        string user = RecipientPath(new(QqDestinationKind.Personal, openId));
         var fields = MessageFields(7, msgId);
         using var upload = await ApiAsync(user + "/files",
             new { file_type = 1, file_name = "image.jpg", file_data = Convert.ToBase64String(jpeg), srv_send_msg = false },
@@ -332,8 +412,8 @@ internal sealed class QqTransport
     {
         lock (_lifecycle)
         {
-            if (_active == null) throw new InvalidOperationException("QQ 机器人回调未运行。");
-            return CancellationTokenSource.CreateLinkedTokenSource(caller, _active.Lifetime.Token);
+            var lifetime = _active?.Lifetime ?? _outboundLifetime ?? throw new InvalidOperationException("QQ 机器人未运行。");
+            return CancellationTokenSource.CreateLinkedTokenSource(caller, lifetime.Token);
         }
     }
 
@@ -394,12 +474,14 @@ internal sealed class QqTransport
     private async Task<HttpResponseMessage> PostAsync(string path, object body, Authorization? token, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(ApiBase, path)) { Content = JsonContent.Create(body) };
-        if (token != null)
-        {
-            request.Headers.Authorization = new AuthenticationHeaderValue("QQBot", token.Value);
-            request.Headers.TryAddWithoutValidation("X-Union-Appid", _appId);
-        }
+        if (token != null) AddAuthorization(request, token);
         return await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+    }
+
+    private void AddAuthorization(HttpRequestMessage request, Authorization token)
+    {
+        request.Headers.Authorization = new AuthenticationHeaderValue("QQBot", token.Value);
+        request.Headers.TryAddWithoutValidation("X-Union-Appid", _appId);
     }
 
     private static async Task<JsonDocument> ReadApiResultAsync(HttpResponseMessage response, string operation, CancellationToken ct)
@@ -442,17 +524,18 @@ internal sealed class QqTransport
         await response.OutputStream.WriteAsync(bytes, ct).ConfigureAwait(false);
     }
 
-    private static string UserPath(string id) => ValidOpenId(id)
-        ? "v2/users/" + id : throw new ArgumentException("QQ 用户 OpenID 无效。", nameof(id));
-    private static bool ValidOpenId(string? id) => id is { Length: > 0 and <= 256 } &&
+    private static string RecipientPath(QqDestination recipient) => recipient.IsValid
+        ? (recipient.Kind == QqDestinationKind.Personal ? "v2/users/" : "v2/groups/") + recipient.OpenId
+        : throw new ArgumentException("QQ 接收者 OpenID 无效。", nameof(recipient));
+    internal static bool ValidOpenId(string? id) => id is { Length: > 0 and <= 256 } &&
         id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
-    private static bool VisibleAscii(string? text, int max) => text is { Length: > 0 } &&
+    internal static bool VisibleAscii(string? text, int max) => text is { Length: > 0 } &&
         text.Length <= max && text.All(c => c is >= '!' and <= '~');
-    private static JsonElement Member(JsonElement data, string key)
+    internal static JsonElement Member(JsonElement data, string key)
         => data.ValueKind == JsonValueKind.Object && data.TryGetProperty(key, out var next) ? next : default;
-    private static string? String(JsonElement data, string key) => Member(data, key) is { ValueKind: JsonValueKind.String } text
+    internal static string? String(JsonElement data, string key) => Member(data, key) is { ValueKind: JsonValueKind.String } text
         ? text.GetString() : null;
-    private static int? Int(JsonElement data, string key) => Member(data, key) is { ValueKind: JsonValueKind.Number } number &&
+    internal static int? Int(JsonElement data, string key) => Member(data, key) is { ValueKind: JsonValueKind.Number } number &&
         number.TryGetInt32(out int value) ? value : null;
 
     private void Report(string value)

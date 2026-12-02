@@ -1,7 +1,11 @@
 using System.Windows;
+using System.IO;
+using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Net.Http;
 using SoulLink.Services;
 
 namespace SoulLink.Plugins.QqBot;
@@ -10,14 +14,23 @@ internal sealed class QqBotView : UserControl
 {
     private readonly QqBotPlugin _plugin;
     private readonly StackPanel _panel = new() { MaxWidth=820, HorizontalAlignment=HorizontalAlignment.Left };
+    private readonly StackPanel _editor = new(), _interactive = new(), _confirmation = new() { Visibility=Visibility.Collapsed };
     private readonly ComboBox _bots=new(), _targets=new();
-    private readonly TextBox _app=new(), _port=new(), _openId=new();
+    private readonly TextBox _app=new(), _port=new(), _openId=new(), _confirmationCode=new() { MaxLength=8 },
+        _notificationAccount=new() { MaxLength=128 };
     private readonly PasswordBox _secret=new();
+    private readonly CheckBox _webhook=new() { Content="启用 QQ 私聊指令（Webhook）", Margin=new Thickness(0,12,0,4) };
     private readonly TextBlock _status=Label(""), _feedback=Label("");
-    private readonly ListBox _grants=new() { MaxHeight=160 };
+    private readonly ListBox _grants=new() { MaxHeight=160 }, _bindings=new() { MaxHeight=160 };
     private readonly Dictionary<BotPermission,CheckBox> _choices=[];
     private readonly List<Grant> _draft=[];
+    private readonly List<NotificationBinding> _draftBindings=[];
+    private readonly Button _cancelOperation;
+    private CancellationTokenSource? _operation;
+    private (QqBindingProof Proof, string AccountFilter)? _pending;
+    private IInputElement? _previousFocus;
     private BotConfig? _baseline;
+    private string? _draftOwnerId;
     private bool _loading, _active, _busy;
     private Tutorial? _tutorial;
     private string? SelectedId => _bots.SelectedItem as string;
@@ -26,16 +39,25 @@ internal sealed class QqBotView : UserControl
     {
         _plugin=plugin;
         Content=new ScrollViewer{ Content=_panel, VerticalScrollBarVisibility=ScrollBarVisibility.Auto, Padding=new Thickness(12) };
+        _panel.Children.Add(_editor);
         var bar=Row(_bots,Button("新增机器人",(_,_)=>NewBot()),Button("配置教程",(_,_)=>OpenTutorial()));
-        _panel.Children.Add(bar);
-        _panel.Children.Add(_status);
-        Field("AppID",_app);
-        Field("AppSecret",_secret);
+        _editor.Children.Add(bar);
+        _editor.Children.Add(_status);
+        Field(_editor,"AppID",_app);
+        Field(_editor,"AppSecret",_secret);
         _secret.ToolTip="编辑已有机器人时，留空可沿用已保存的凭据";
-        Field("回调监听端口（本机）",_port);
-        Field("已授权的用户和会话",_grants);
-        Field("用户 OpenID（在 QQ 私聊发送「我的ID」获取）",_openId);
-        Field("绑定会话",_targets);
+        Field(_editor,"通知账号筛选（填 Windows 用户名，留空接收本登录账号的全部订阅）",_notificationAccount);
+        _editor.Children.Add(Row(Button("绑定 QQ 私聊",async (_,_)=>await BindAsync(QqDestinationKind.Personal)),
+            Button("绑定 QQ 群",async (_,_)=>await BindAsync(QqDestinationKind.Group))));
+        Field(_editor,"QQ 通知接收方",_bindings);
+        _editor.Children.Add(Row(Button("测试选中接收方",async (_,_)=>await TestAsync()),
+            Button("移除选中绑定",(_,_)=>RemoveBinding())));
+        _editor.Children.Add(_webhook);
+        _editor.Children.Add(_interactive);
+        Field(_interactive,"回调监听端口（本机）",_port);
+        Field(_interactive,"已授权的用户和会话",_grants);
+        Field(_interactive,"用户 OpenID（在 QQ 私聊发送「我的ID」获取）",_openId);
+        Field(_interactive,"绑定会话",_targets);
         _targets.DisplayMemberPath="Name";
         var permissions=new WrapPanel();
         foreach(var (p,title) in new[]{(BotPermission.Screenshot,"请求截图"),(BotPermission.Actions,"执行快捷动作"),
@@ -44,10 +66,20 @@ internal sealed class QqBotView : UserControl
             var check=new CheckBox{Content=title,Margin=new Thickness(0,3,14,3)};
             _choices[p]=check; permissions.Children.Add(check);
         }
-        _panel.Children.Add(permissions);
-        _panel.Children.Add(Row(Button("加入或更新授权",(_,_)=>EditGrant()),Button("移除选中授权",(_,_)=>RemoveGrant())));
-        _panel.Children.Add(Row(Button("保存",async (_,_)=>await SaveAsync()),Button("删除此机器人",async (_,_)=>await DeleteAsync())));
+        _interactive.Children.Add(permissions);
+        _interactive.Children.Add(Row(Button("加入或更新授权",(_,_)=>EditGrant()),Button("移除选中授权",(_,_)=>RemoveGrant())));
+        _editor.Children.Add(Row(Button("保存",async (_,_)=>await SaveAsync()),Button("删除此机器人",async (_,_)=>await DeleteAsync())));
         _panel.Children.Add(_feedback);
+        Field(_confirmation,"QQ 回复的确认码",_confirmationCode);
+        _confirmation.Children.Add(Row(Button("确认通知接收方",(_,_)=>ConfirmBinding())));
+        _confirmationCode.KeyDown+=(_,e)=>{ if (e.Key==Key.Enter) { ConfirmBinding(); e.Handled=true; } };
+        _panel.Children.Add(_confirmation);
+        _cancelOperation=Button("取消",(_,_)=>CancelOperation());
+        _cancelOperation.Visibility=Visibility.Collapsed;
+        _panel.Children.Add(Row(_cancelOperation));
+        _webhook.Checked+=(_,_)=>_interactive.Visibility=Visibility.Visible;
+        _webhook.Unchecked+=(_,_)=>_interactive.Visibility=Visibility.Collapsed;
+        _app.TextChanged+=(_,_)=>ClearBindingsForChangedApp();
         _bots.SelectionChanged+=(_,_)=>{ if (!_loading) LoadBot(SelectedId); };
         _grants.SelectionChanged+=(_,_)=>LoadGrant();
         RefreshBots(null);
@@ -60,17 +92,23 @@ internal sealed class QqBotView : UserControl
     }
     private static WrapPanel Row(params FrameworkElement[] items)
     { var row=new WrapPanel(); foreach(var item in items) row.Children.Add(item); return row; }
-    private void Field(string text,Control input)
+    private static void Field(Panel panel,string text,Control input)
     {
-        _panel.Children.Add(Label(text)); input.MinWidth=280;
-        input.HorizontalAlignment=HorizontalAlignment.Stretch; _panel.Children.Add(input);
+        var label=Label(text);
+        panel.Children.Add(label); input.MinWidth=280;
+        AutomationProperties.SetLabeledBy(input,label);
+        input.HorizontalAlignment=HorizontalAlignment.Stretch; panel.Children.Add(input);
     }
     internal void SetActive(bool active)
     {
         if (_active==active) return;
         _active=active;
-        if (active) { _plugin.Changed+=RefreshStatus; RefreshStatus(); }
-        else { _plugin.Changed-=RefreshStatus; _tutorial?.Close(); _tutorial=null; }
+        if (active)
+        {
+            _plugin.Changed+=RefreshStatus;
+            RefreshStatus();
+        }
+        else { _plugin.Changed-=RefreshStatus; CancelOperation(); _tutorial?.Close(); _tutorial=null; }
     }
     private void RefreshStatus()
     {
@@ -91,14 +129,146 @@ internal sealed class QqBotView : UserControl
     {
         var bot=_plugin.Bots.FirstOrDefault(b=>b.Config.AppId==id);
         _baseline=bot?.Config;
+        _draftOwnerId=null;
         _app.Text=id??""; _app.IsReadOnly=id!=null; _secret.Clear();
-        var used=_plugin.Bots.Select(b=>b.Config.Port).ToHashSet();
+        var used=_plugin.Bots.Where(b=>b.Config.ReceivesCommands).Select(b=>b.Config.Port).ToHashSet();
         _port.Text=(bot?.Config.Port??Enumerable.Range(18450,1024).FirstOrDefault(p=>!used.Contains(p))).ToString();
+        _webhook.IsChecked=bot?.Config.ReceivesCommands==true;
+        _interactive.Visibility=_webhook.IsChecked==true?Visibility.Visible:Visibility.Collapsed;
         _targets.ItemsSource=ModuleMessaging.Targets(); _targets.SelectedIndex=-1;
         _openId.Clear(); foreach(var c in _choices.Values) c.IsChecked=false;
         _draft.Clear(); if (bot!=null) _draft.AddRange(bot.Config.Grants);
-        RebuildGrants(); RefreshStatus(); _feedback.Text="";
+        _draftBindings.Clear(); if (bot!=null) _draftBindings.AddRange(bot.Config.Bindings);
+        _notificationAccount.Clear();
+        RebuildBindings(); RebuildGrants(); RefreshStatus(); _feedback.Text="";
     }
+    private void ClearBindingsForChangedApp()
+    {
+        if (_draftOwnerId == null || _draftOwnerId == _app.Text.Trim()) return;
+        _draftOwnerId=null;
+        _draftBindings.Clear();
+        _draft.Clear();
+        RebuildBindings(); RebuildGrants();
+        _feedback.Text="AppID 已更改，请用新机器人重新绑定。";
+    }
+    private void RebuildBindings(NotificationBinding? select=null)
+    {
+        _bindings.Items.Clear();
+        foreach (var binding in _draftBindings)
+        {
+            var account=AccountDescription(binding.AccountFilter);
+            var id=binding.Recipient.OpenId;
+            var item=new ListBoxItem{Tag=binding,Content=$"{binding.Recipient.Label} · …{id[Math.Max(0,id.Length-8)..]} · {account}"};
+            _bindings.Items.Add(item);
+            if (binding==select) _bindings.SelectedItem=item;
+        }
+    }
+    private static string AccountDescription(string account) => account.Length==0?"本登录账号的全部订阅":$"「{account}」的订阅";
+    private CancellationToken BeginOperation()
+    {
+        _operation=new();
+        _busy=true;
+        _previousFocus=Keyboard.FocusedElement;
+        _editor.IsEnabled=false;
+        _cancelOperation.Visibility=Visibility.Visible;
+        _feedback.BringIntoView();
+        _cancelOperation.Focus();
+        return _operation.Token;
+    }
+    private void EndOperation()
+    {
+        _pending=null;
+        _operation?.Dispose();
+        _operation=null;
+        _busy=false;
+        _editor.IsEnabled=true;
+        _confirmation.Visibility=Visibility.Collapsed;
+        _confirmationCode.Clear();
+        _cancelOperation.Visibility=Visibility.Collapsed;
+        if (_active && _previousFocus is { } previous) Keyboard.Focus(previous);
+        _previousFocus=null;
+    }
+    private void CancelOperation()
+    {
+        if (_pending!=null)
+        {
+            EndOperation();
+            _feedback.Text="已取消绑定。";
+        }
+        else _operation?.Cancel();
+    }
+    private async Task BindAsync(QqDestinationKind kind)
+    {
+        if (_busy) return;
+        var account=_notificationAccount.Text.Trim();
+        if (account.Any(char.IsControl)) { _feedback.Text="请输入单行 Windows 用户名。"; return; }
+        var id=_app.Text.Trim();
+        var ct=BeginOperation();
+        _feedback.Text="正在连接 QQ 网关…";
+        try
+        {
+            var proof=await _plugin.BindRecipientAsync(id,_secret.Password.Trim(),_baseline,kind,code=>
+            {
+                Dispatcher.InvokeAsync(()=>
+                {
+                    if (ct.IsCancellationRequested || _operation?.Token!=ct || _pending!=null) return;
+                    _feedback.Text=kind==QqDestinationKind.Personal
+                        ? $"请在 60 秒内用手机 QQ 私聊机器人，发送验证码 {code}。"
+                        : $"请在 60 秒内到目标群 @机器人，发送验证码 {code}。";
+                });
+            },ct);
+            ct.ThrowIfCancellationRequested();
+            _pending=(proof,account);
+            _feedback.Text=kind==QqDestinationKind.Personal
+                ? $"请从目标私聊读取机器人回复的确认码，在 2 分钟内填入。此私聊将接收{AccountDescription(account)}。"
+                : $"请从目标群读取机器人回复的确认码，在 2 分钟内填入。群成员将看到{AccountDescription(account)}。";
+            _confirmation.Visibility=Visibility.Visible;
+            _confirmationCode.Focus();
+        }
+        catch (OperationCanceledException) { EndOperation(); _feedback.Text="已取消绑定。"; }
+        catch (Exception ex) { EndOperation(); _feedback.Text="绑定失败 · "+ErrorText(ex); }
+    }
+    private void ConfirmBinding()
+    {
+        if (_pending is not { } pending) return;
+        var now=DateTimeOffset.UtcNow;
+        if (pending.Proof.IsExpired(now)) { EndOperation(); _feedback.Text="确认码已过期，请重新绑定。"; return; }
+        if (pending.Proof.Confirm(_confirmationCode.Text.Trim(),now) is not { } recipient)
+        { _feedback.Text="确认码不匹配，请核对目标 QQ 对话里机器人的回复。"; return; }
+        var binding=new NotificationBinding(recipient,pending.AccountFilter);
+        _draftBindings.RemoveAll(b=>b.Recipient==recipient && string.Equals(b.AccountFilter,binding.AccountFilter,StringComparison.OrdinalIgnoreCase));
+        _draftBindings.Add(binding);
+        _draftOwnerId=_app.Text.Trim();
+        EndOperation();
+        RebuildBindings(binding);
+        _bindings.Focus();
+        _feedback.Text="已确认接收方，点击保存后即可接收已启用的订阅通知。";
+    }
+    private void RemoveBinding()
+    {
+        if (_bindings.SelectedItem is not ListBoxItem {Tag:NotificationBinding binding}) return;
+        _draftBindings.Remove(binding);
+        RebuildBindings();
+        _feedback.Text="已移除绑定，保存后生效。";
+    }
+    private async Task TestAsync()
+    {
+        if (_busy) return;
+        if (_bindings.SelectedItem is not ListBoxItem {Tag:NotificationBinding binding})
+        { _feedback.Text="请先选择要测试的通知接收方。"; return; }
+        var ct=BeginOperation();
+        _feedback.Text="正在发送测试通知…";
+        try
+        {
+            await _plugin.TestNotificationAsync(_app.Text.Trim(),_secret.Password.Trim(),_baseline,binding,ct);
+            _feedback.Text="已发送测试通知，请查看目标 QQ 对话。";
+        }
+        catch (OperationCanceledException) { _feedback.Text="已取消测试。"; }
+        catch (Exception ex) { _feedback.Text="测试失败 · "+ErrorText(ex); }
+        finally { EndOperation(); }
+    }
+    private static string ErrorText(Exception error) => error is ArgumentException or InvalidOperationException or TimeoutException or HttpRequestException or InvalidDataException
+        ? error.Message : error.GetType().Name;
     private void RebuildGrants()
     {
         _grants.Items.Clear();
@@ -125,6 +295,7 @@ internal sealed class QqBotView : UserControl
         if (t.Id==QuickActionPlan.PrimaryId && flags.HasFlag(BotPermission.Rdp))
         { _feedback.Text="主会话不能执行 RDP 登录或注销，请取消该权限。"; return; }
         _draft.RemoveAll(g=>g.OpenId==openId&&g.TargetId==t.Id);
+        _draftOwnerId=_app.Text.Trim();
         _draft.Add(new(openId,t.Id,t.User,flags)); RebuildGrants();
         _feedback.Text="授权已加入草稿，保存后生效。";
     }
@@ -139,11 +310,12 @@ internal sealed class QqBotView : UserControl
         var id=_app.Text.Trim();
         if (SelectedId==null && _plugin.Bots.Any(b=>b.Config.AppId==id))
         { _feedback.Text="此 AppID 已存在，请在上方选择后编辑。"; return; }
-        if (!int.TryParse(_port.Text,out int port)) { _feedback.Text="请输入有效端口。"; return; }
+        bool webhook=_webhook.IsChecked==true;
+        if (!int.TryParse(_port.Text,out int port) && webhook) { _feedback.Text="请输入有效端口。"; return; }
         _busy=true; _panel.IsEnabled=false;
         try
         {
-            await _plugin.SaveAsync(id,_secret.Password.Trim(),port,_draft.ToArray(),_baseline);
+            await _plugin.SaveAsync(id,_secret.Password.Trim(),port,webhook,_draft.ToArray(),_draftBindings.ToArray(),_baseline);
             RefreshBots(id); _feedback.Text="已保存。";
         }
         catch(Exception ex) { _feedback.Text=ex is ArgumentException or InvalidOperationException?ex.Message:"保存失败 · "+ex.GetType().Name; }
@@ -161,7 +333,7 @@ internal sealed class QqBotView : UserControl
     private void OpenTutorial()
     {
         _tutorial?.Close();
-        _tutorial=new Tutorial(){Owner=Window.GetWindow(this)};
+        _tutorial=new Tutorial(_port.Text){Owner=Window.GetWindow(this)};
         _tutorial.Show();
     }
 }
@@ -179,13 +351,13 @@ internal sealed class Tutorial : Window
     private readonly (string Title,string Demo,string Body)[] _slides;
     private int _index;
     private bool _playing;
-    internal Tutorial()
+    internal Tutorial(string port)
     {
         _slides=[
-            ("取得机器人凭据","QQ 开放平台  →  机器人  →  开发管理","创建或选取你的机器人。将 AppID 和 AppSecret 填入 SoulLink，然后保存。"),
-            ("设置回调与事件","QQ 开放平台  →  回调配置  →  单聊消息事件","在 QQ 开放平台填写该机器人的回调地址，再订阅单聊消息事件。"),
-            ("绑定用户和会话","QQ 私聊发送「我的ID」  →  复制 OpenID","在 QQ 中添加该机器人。在 SoulLink 粘贴机器人回复的 OpenID，选择目标会话与权限，点击「加入或更新授权」和「保存」。"),
-            ("验证菜单与通知","菜单  →  截图 会话名","在 QQ 私聊先发送「菜单」。发送自动化截图时，勾选「接收自动化截图」并在流程中加入「发送 QQ 截图」。主动订阅消息还需要启用「消息订阅」并开启相应规则。")
+            ("取得机器人凭据","QQ 开放平台  →  机器人  →  开发管理","在 QQ 开放平台创建或选取个人机器人，将 AppID 和 AppSecret 填入 SoulLink。"),
+            ("绑定私聊或群聊","发送桌面验证码  →  在桌面填写 QQ 确认码","先在手机 QQ 添加机器人或将它加入群。点击对应绑定按钮，按提示发验证码，再把机器人回复的确认码填回 SoulLink。"),
+            ("测试并保存通知","选择接收方  →  测试  →  保存","收到测试通知后点击保存。在「消息订阅」启用要发送的订阅规则，并在 QQ 允许机器人发送主动消息。"),
+            ("配置 QQ 私聊指令",$"公网 HTTPS 回调  →  127.0.0.1:{port}/qqbot/","需要 QQ 菜单、截图或快捷动作时，启用 QQ 私聊指令。在开放平台配置你自己的 HTTPS 回调并订阅单聊事件，反代保留正文和签名头，上游 Host 设置为本机监听地址。私聊发送「我的ID」获取 OpenID，再在桌面逐项授予会话权限。")
         ];
         Title="QQ 机器人配置教程"; Width=610; Height=395; MinWidth=465; MinHeight=390;
         WindowStartupLocation=WindowStartupLocation.CenterOwner;
@@ -220,11 +392,11 @@ internal sealed class Tutorial : Window
         var slide=_slides[index];
         _step.Text=$"{index+1} / {_slides.Length}   {slide.Title}"; _example.Text=slide.Demo; _body.Text=slide.Body;
         _play.Content=_playing?"暂停演示":"播放演示";
-        string sample=index switch { 0=>"AppID   10203040     AppSecret   ••••••••", 1=>"回调地址   ☑ 单聊消息事件",
-            2=>"演示用户   →   测试会话   ☑ 请求截图", _=>"截图 测试会话" };
+        string sample=index switch { 0=>"AppID   10203040     AppSecret   ••••••••", 1=>"QQ 确认码   90126834",
+            2=>"SoulLink QQ 测试通知", _=>"菜单   →   截图 测试会话" };
         _field.BeginAnimation(TextBlock.TextProperty,null);
         _field.Text=sample;
-        _result.Text=index switch{0=>"保存凭据",1=>"验证回调",2=>"保存授权",_=>"收到截图"};
+        _result.Text=index switch{0=>"填入凭据",1=>"确认接收方",2=>"收到通知",_=>"收到截图"};
         _tap.BeginAnimation(OpacityProperty,null);
         if (!_playing) return;
         var typing=new StringAnimationUsingKeyFrames();
