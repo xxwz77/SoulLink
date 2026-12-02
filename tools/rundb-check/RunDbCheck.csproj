@@ -11,5 +11,6 @@
   <ItemGroup>
     <ProjectReference Include="..\..\SoulLink.csproj" />
     <Compile Include="RunDbIntegrationCheck.cs" />
+    <Compile Include="DataCenterLoad.cs" />
   </ItemGroup>
 </Project>

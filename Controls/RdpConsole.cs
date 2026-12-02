@@ -21,7 +21,7 @@ namespace SoulLink.Controls
     /// 3. 连接前先把目标会话 tsdiscon，否则 RDP 会新建一个空会话（HANDOFF 10.3）；
     /// 4. 初始化顺序：ServerInfo → Static → Redirect → Display → Performance → 密码 → Connect。
     /// </summary>
-    public sealed class RdpConsole : Grid, IDisposable
+    public sealed partial class RdpConsole : Grid, IDisposable
     {
         /// <summary>Microsoft RDP Client Control - version 9</summary>
         public const string ClsidV9 = "{A3BC03A0-041D-42E3-AD22-882B7865C9C5}";
@@ -179,6 +179,7 @@ namespace SoulLink.Controls
             PointerCaptureEnabled = false;
             if (changed)
             {
+                Interlocked.Increment(ref _hotkeyContext);
                 try { System.Windows.Input.Keyboard.ClearFocus(); } catch { }
                 Debug("保护层锁定（" + reason + "）→ 禁用 RDP 原生窗口");
             }
@@ -187,7 +188,9 @@ namespace SoulLink.Controls
         }
 
         /// <summary>解锁：恢复原生窗口，把键鼠交给 RDP。</summary>
-        public void UnlockShield(string reason)
+        public void UnlockShield(string reason) => UnlockShield(reason, restoreFocus: true);
+
+        internal void UnlockShield(string reason, bool restoreFocus)
         {
             bool was = ShieldLocked || _hostDisabled;
             ShieldLocked = false;
@@ -196,12 +199,13 @@ namespace SoulLink.Controls
             ApplyHostEnabled(true);
             if (was)
             {
+                Interlocked.Increment(ref _hotkeyContext);
                 Debug("保护层解锁（" + reason + "）→ 恢复 RDP 原生窗口");
                 try { ShieldLockChanged?.Invoke(this, false); } catch { }
             }
             // ★ 恢复后必须显式把键盘焦点交回 RDP：
             //   禁用期间 SetFocus 全部失败，不补这一步用户会觉得"点了没反应"。
-            try { GiveKeyboardFocus(); } catch { }
+            if (restoreFocus) GiveKeyboardFocus();
         }
 
         /// <summary>
@@ -219,7 +223,7 @@ namespace SoulLink.Controls
                 if (handle == IntPtr.Zero)
                 {
                     // 句柄还没建好：先记状态，看门狗下一轮再来。
-                    if (enabled) _hostDisabled = false;
+                    _hostDisabled = false;
                     return;
                 }
 
@@ -232,10 +236,10 @@ namespace SoulLink.Controls
                     return;
                 }
 
-                bool ok = EnableWindow(handle, want);
-                _hostDisabled = !want;
+                EnableWindow(handle, want);
+                _hostDisabled = !IsWindowEnabled(handle);
                 Debug("保护层：" + (want ? "恢复" : "禁用") + " RDP 宿主窗口 hwnd=" + handle
-                      + " ok=" + ok + " nowEnabled=" + IsWindowEnabled(handle));
+                      + " nowEnabled=" + !_hostDisabled);
             }
             catch (Exception ex)
             {
@@ -251,13 +255,8 @@ namespace SoulLink.Controls
         public void EnsureShieldEnforced()
         {
             if (_disposed) return;
-            if (!ShieldActive)
-            {
-                if (ShieldLocked) UnlockShield("保护层已关闭");
-                return;
-            }
-            if (ShieldLocked && !_hostDisabled) ApplyHostEnabled(false);
-            else if (!ShieldLocked && _hostDisabled) ApplyHostEnabled(true);
+            if (ShieldLocked) ApplyHostEnabled(false);
+            else if (_hostDisabled) ApplyHostEnabled(true);
         }
 
         // ── 焦点归属识别 ────────────────────────────────────────────────────
@@ -294,6 +293,44 @@ namespace SoulLink.Controls
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
         private static extern bool IsChild(IntPtr hWndParent, IntPtr hWnd);
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct ScreenPoint
+        {
+            public int X;
+            public int Y;
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(ScreenPoint point);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        private static extern bool GetCursorPos(out ScreenPoint point);
+
+        private sealed record HotkeyWindows(IntPtr Owner, IntPtr Surface)
+        {
+            public bool HasFocus()
+            {
+                if (!IsForeground()) return false;
+                var gui = new GUITHREADINFO { cbSize = System.Runtime.InteropServices.Marshal.SizeOf<GUITHREADINFO>() };
+                return GetGUIThreadInfo(0, ref gui)
+                    && Contains(gui.hwndFocus != IntPtr.Zero ? gui.hwndFocus : gui.hwndActive);
+            }
+
+            public bool HitTest(int x, int y)
+                => IsForeground() && Contains(WindowFromPoint(new ScreenPoint { X = x, Y = y }));
+
+            private bool IsForeground()
+            {
+                if (Owner == IntPtr.Zero || Surface == IntPtr.Zero || !IsWindowEnabled(Surface)) return false;
+                IntPtr foreground = GetForegroundWindow();
+                return foreground == Owner || Contains(foreground);
+            }
+
+            private bool Contains(IntPtr window)
+                => window != IntPtr.Zero && (window == Surface || IsChild(Surface, window));
+        }
 
         /// <summary>
         /// 本画面（的 ActiveX 子树）当前是否持有键盘焦点。
@@ -382,6 +419,7 @@ namespace SoulLink.Controls
             {
                 if (_disposed || _ax == null || !_ax.IsHandleCreated) return;
                 if (_hostDisabled) return;   // 还锁着就不抢焦点
+                UpdateHotkeyWindows();
 
                 _host.Focusable = false;
                 var form = System.Windows.Forms.Control.FromChildHandle(_ax.Handle);
@@ -473,13 +511,18 @@ namespace SoulLink.Controls
         private bool _captured;
         /// <summary>锁定期间补焦点的重试次数（避免无限制调用 Focus）。</summary>
         private int _keyboardFocusRetry = 20;
-        private int _captureCenterX;
-        private int _captureCenterY;
         private RawMouseInput? _rawInput;
+        private SessionInput? _captureInput;
         private LookInputQueue? _lookQueue;
-        private readonly Lock _lookQueueSync = new();
-        private int _lastMoveX = int.MinValue;
-        private int _lastMoveY = int.MinValue;
+        private Task? _previousLookCapture;
+        private System.Drawing.Rectangle? _captureClip;
+        private bool _captureClipRefreshPending;
+        private bool _captureReleasePending;
+        private int _captureRequestId;
+        private long? _movementWithoutRawInputSince;
+        private long _lastUnmatchedMoveAt;
+        private const int RawInputLossTimeoutMs = 1000;
+        private const int RawInputMovementGapMs = 250;
 
         /// <summary>锁定看门狗：自由视角下长时间没有任何输入事件就自动解锁。</summary>
         private IDisposable? _lockWatchdog;
@@ -532,34 +575,27 @@ namespace SoulLink.Controls
             ReleaseCapture("看门狗超时");
         }
 
-        private LookInputQueue LookQueue
-        {
-            get
-            {
-                lock (_lookQueueSync)
-                    return _lookQueue ??= new LookInputQueue(() => Input!, () => LookSensitivity, Debug);
-            }
-        }
-
         /// <summary>Raw Input 位移回调：只入队，不做 IO。</summary>
         private void OnRawDelta(int dx, int dy)
         {
-            if (!_captured) return;
+            if (!_captured || _captureReleasePending || _ownerWindow?.IsActive != true) return;
+            if (!ReferenceEquals(Input, _captureInput) || !IsRelativeInputReady)
+            {
+                DeferCaptureRelease("相对输入通道断开");
+                return;
+            }
+            _movementWithoutRawInputSince = null;
             _lastInputAt = DateTime.UtcNow;
-            LookQueue.EnqueueMove(dx, dy);
+            _lookQueue?.EnqueueMove(dx, dy);
         }
 
-        private void ResetLookQueue()
+        private void StopLookInput()
         {
-            LookInputQueue? queue;
-            lock (_lookQueueSync)
-            {
-                queue = _lookQueue;
-                _lookQueue = null;
-            }
-            // Dispose 内部会先取消位移、保留按键释放语义；不阻塞 UI。
-            queue?.Dispose();
-            _lastMoveX = _lastMoveY = int.MinValue;
+            var queue = _lookQueue;
+            _lookQueue = null;
+            if (queue == null) return;
+            queue.Dispose();
+            _previousLookCapture = queue.Completion;
         }
 
         private uint _scaleFactor = 100;
@@ -571,17 +607,20 @@ namespace SoulLink.Controls
         /// <summary>系统热键：开启锁定时注册，按一下就退出（默认 Ctrl+Alt+Q）。</summary>
         private NativeHotkey? _escapeHotkey;
         private bool _hotkeyArmed;
+        private int _hotkeyContext;
+        private HotkeyWindows? _hotkeyWindows;
         internal bool HotkeyArmed
         {
             get => _hotkeyArmed;
             set
             {
                 if (_hotkeyArmed == value) return;
+                Interlocked.Increment(ref _hotkeyContext);
                 // ★ 临时诊断：记录每一次翻转，用来回答"热键为什么判成非当前控制台"。
                 InputTrace.Write("ARMED", "实例=" + _inst + " 会话=" + CurrentSessionId + " HotkeyArmed " + _hotkeyArmed + " → " + value
                     + " _activeState=" + _activeState + " IsVisible=" + _uiVisibleCache
                     + " ownerActive=" + _ownerActiveCache + " 调用方=" + InputTrace.Caller(3));
-                _hotkeyArmed = value;
+                Volatile.Write(ref _hotkeyArmed, value);
             }
         }
         private int _hotkeyToggleVersion;
@@ -635,31 +674,6 @@ namespace SoulLink.Controls
             HotkeyArmed = active;
             if (!active)
             {
-                // ★★ 自由视角期间必须整体跳过。★★
-                //
-                //   实测（rdp-debug 2026-11-20 03:33）：
-                //     03:33:26~03:33:34 连续 5 次都是"进入自由视角 captured=True"，
-                //     没有一次是"退出" —— 说明每次进入后 _captured 立刻又被清回 false。
-                //
-                //   链路：进入自由视角 → 撤保护层 → 画面控件 IsVisible=false
-                //        → IsVisibleChanged 触发 → SetForegroundActive(false)
-                //        → 这里的 _captured = false 把刚设上的捕获清掉
-                //        → 下一次按侧键又变成"进入"，永远出不来；
-                //          同时 HotkeyArmed 被打成 false，热键逐渐失效。
-                //
-                //   守卫必须排在 _captured = false 之前：
-                //   自由视角是"用户主动接管输入"的状态，与"画面是否可见"无关。
-                //   画面不可见只影响鼠标钩子（看不见就别吞输入），仅此而已。
-                if (_captured)
-                {
-                    InputTrace.Write("SET_ACTIVE_SKIP", "实例=" + _inst + " 会话=" + CurrentSessionId
-                        + " 正在自由视角 → 不撤销捕获/热键资格（_activeState 已置 1）");
-                    UninstallMouseHook();
-                    return;
-                }
-                _captured = false;
-                InputMode = ConsoleInputMode.Pointer;
-                InputModeChanged?.Invoke(this, InputMode);
                 ReleaseCapture("离开当前控制台");
                 UninstallMouseHook();
                 // ★ 不要在这里停注入代理。
@@ -1079,49 +1093,51 @@ namespace SoulLink.Controls
             _rebuildAttempt = 0;
         }
 
-        /// <summary>只有前台可见控制台可接收热键；退出自由视角不受连接状态限制。</summary>
-        public bool CanUseToggleHotkey
+        internal int HotkeyContext => Volatile.Read(ref _hotkeyContext);
+
+        private bool IsHotkeySurfaceReady => !_disposed && IsVisible && _host.IsVisible
+            && _nativeVisibleState != false && !_hostDisabled && !ShieldLocked
+            && _ownerWindow is { IsVisible: true } owner && owner.WindowState != WindowState.Minimized;
+
+        /// <summary>键盘焦点必须落在前台窗口的这个 ActiveX 画面。</summary>
+        public bool RdpSurfaceHasFocus => IsHotkeySurfaceReady && Volatile.Read(ref _hotkeyWindows)?.HasFocus() == true;
+
+        internal bool RdpSurfaceContainsPoint(int x, int y)
+            => IsHotkeySurfaceReady && Volatile.Read(ref _hotkeyWindows)?.HitTest(x, y) == true;
+
+        internal bool IsCurrentHotkeySurface => Volatile.Read(ref _hotkeyArmed) && Volatile.Read(ref _activeState) == 0;
+
+        public bool CanUseToggleHotkey => !NativeHotkey.HotkeysSuppressed && IsCurrentHotkeySurface
+            && (_captured || IsConnected) && RdpSurfaceHasFocus;
+
+        private bool CanUseMouseToggleHotkey(int x, int y)
+            => !NativeHotkey.HotkeysSuppressed && IsCurrentHotkeySurface
+                && (_captured || IsConnected) && RdpSurfaceContainsPoint(x, y);
+
+        private bool CanUseMouseToggleHotkey()
+            => GetCursorPos(out var point) && CanUseMouseToggleHotkey(point.X, point.Y);
+
+        private void UpdateHotkeyWindows()
         {
-            get
-            {
-                try
-                {
-                    // ★ 退出永远放行：只要正在自由视角，任何条件都不能挡住解锁。
-                    //   这是"进了出不来"事故的直接教训——锁定状态下必须无条件可退。
-                    if (_captured) return true;
-                    // ★ 临时诊断：每个拒绝分支都留痕，否则"按了没反应"无从排查。
-                    RefreshUiCache();   // 本属性由 UI 线程读取，刷新缓存供埋点使用
-                    string deny = null;
-                    if (_disposed || !IsVisible) deny = "_disposed=" + _disposed + " IsVisible=" + IsVisible;
-                    else if (_ownerWindow == null || !_ownerWindow.IsActive) deny = "_ownerWindow=" + (_ownerWindow == null ? "null" : "有") + " IsActive=" + (_ownerWindow?.IsActive);
-                    else if (_ownerWindow.WindowState == WindowState.Minimized) deny = "窗口已最小化";
-                    else if (!(HotkeyArmed && IsConnected)) deny = "HotkeyArmed=" + HotkeyArmed + " IsConnected=" + IsConnected + " _activeState=" + _activeState;
-                    if (deny != null)
-                    {
-                        InputTrace.Write("HOTKEY_DENY", "实例=" + _inst + " 会话=" + CurrentSessionId + " 原因=" + deny
-                            + " 调用方=" + InputTrace.Caller(3));
-                        return false;
-                    }
-                    // ActiveX 不会让 WPF 稳定看到 ContainsFocus / Mouse.DirectlyOver。
-                    // 不能用这两个条件阻断热键，否则用户按了也被判为"不属于画面"。
-                    return true;
-                }
-                catch { return false; }
-            }
+            IntPtr owner = _ownerWindow == null ? IntPtr.Zero : new System.Windows.Interop.WindowInteropHelper(_ownerWindow).Handle;
+            IntPtr surface = _ax?.IsHandleCreated == true ? _host.Handle : IntPtr.Zero;
+            var current = Volatile.Read(ref _hotkeyWindows);
+            if (current is not null && current.Owner == owner && current.Surface == surface) return;
+            Volatile.Write(ref _hotkeyWindows, new HotkeyWindows(owner, surface));
+            Interlocked.Increment(ref _hotkeyContext);
         }
 
-        /// <summary>
-        /// 自由视角灵敏度倍率。
-        /// 实测：高 DPI 鼠标（1600+）在原神里用 1.0 明显偏慢，默认给 4.0 比较跟手。
-        /// </summary>
-        public double LookSensitivity { get; set; } = 4.0;
+        /// <summary>原始鼠标相对位移的倍率。</summary>
+        public double LookSensitivity { get; set; } = AppSettings.DefaultLookSensitivity;
 
         /// <summary>把全局 RDP 交互设置立即应用到已打开的画面。</summary>
         public void ApplyGlobalSettings()
         {
-            LookSensitivity = App.Config.Settings.LookSensitivity;
+            LookSensitivity = App.Config.Settings.LookSensitivity > 0
+                ? App.Config.Settings.LookSensitivity : AppSettings.DefaultLookSensitivity;
             ToggleHotkey = App.Config.Settings.LockHotkey;
             CaptureOnClick = App.Config.Settings.RdpCaptureOnClick;
+            UpdateFileDropRegistration();
             if (!CaptureOnClick)
             {
                 _pointerCaptured = true;
@@ -1144,6 +1160,7 @@ namespace SoulLink.Controls
                 if (HotkeySpec.Parse(requested)?.IsBareEscape == true) requested = "Ctrl+Alt+Q";
                 if (requested == _toggleHotkey) return;
                 _toggleHotkey = requested;
+                Interlocked.Increment(ref _hotkeyContext);
 
                 var old = _escapeHotkey;
                 _escapeHotkey = null;
@@ -1173,16 +1190,10 @@ namespace SoulLink.Controls
         {
             _host.SizeChanged += (s, e) =>
             {
-                RefreshViewport();
-                // ★ 不再直接 RequestResize()。
-                //   原来每次 SizeChanged 都立刻 UpdateSessionDisplaySettings：
-                //   · 拖动主窗口边缘 → 每帧一次远端分辨率重协商；
-                //   · 切标签时控件会被摘出/挂回视觉树，SizeChanged 连续触发，
-                //     于是「切一次标签就改一次远端分辨率」；
-                //   · 事故报告把「拖动/缩放时反复 UpdateSessionDisplaySettings」
-                //     列为高风险组合（0x119）。
-                //   改为：只记目标，停手 ResizeSettleMs 后由串行队列统一协商。
-                NoteViewportSizeChanged();
+                QueueCaptureClipRefresh();
+                if (_fullScreenViewportPending || ViewportScreenRect() is not { } rect) return;
+                SyncMapperViewport(rect.width, rect.height);
+                ScheduleViewportResize(rect.width, rect.height);
 
                 // ★ 拉伸模式：窗口变大后必须让控件重新按宿主尺寸铺开。
                 //
@@ -1209,6 +1220,8 @@ namespace SoulLink.Controls
 
             IsVisibleChanged += (_, __) =>
             {
+                QueueCaptureClipRefresh();
+                Interlocked.Increment(ref _hotkeyContext);
                 RefreshUiCache();
                 // ★ 恢复分支**不能**再要求 _activeState == 0。★★
                 //
@@ -1226,26 +1239,9 @@ namespace SoulLink.Controls
                 if (IsVisible) { InstallMouseHook(); EnsureToggleHotkey(); }
                 else if (!IsVisible)
                 {
-                    // ★★ 自由视角期间画面"本来就该不可见"，绝不能因此撤销捕获。★★
-                    //
-                    //   实测（input-trace 2026-11-20 03:23）：
-                    //     03:23:07 LOCAL_HOTKEY 进入自由视角
-                    //     03:23:09 ARMED True → False  调用方=<HookInput>b__172_2 < OnIsVisibleChanged
-                    //   进自由视角 → 撤保护层 → 画面控件 IsVisible=false → 触发本订阅
-                    //   → SetForegroundActive(false) 里有 _captured = false
-                    //   → **刚设上的 _captured 被自己抹掉**，自由视角从未真正生效；
-                    //     同时 HotkeyArmed 被打成 false，之后每次按侧键都被拒。
-                    //
-                    //   这是"进入动作触发退出逻辑"的自毁回路。
-                    //   画面不可见只影响鼠标钩子（看不见就别吞输入），
-                    //   与"是否处于自由视角""热键资格"无关。
-                    if (_captured)
-                    {
-                        InputTrace.Write("VISIBLE_SKIP", "画面不可见但正在自由视角 → 不撤销捕获 会话=" + CurrentSessionId
-                            + " _activeState=" + _activeState + " HotkeyArmed=" + HotkeyArmed);
-                        UninstallMouseHook();
-                        return;
-                    }
+                    // 调整保护层时可短暂隐藏画面。自由视角要保留 Raw Input 和原生鼠标拦截。
+                    // 真的切页或切画面由外层 SetForegroundActive(false) 结束捕获。
+                    if (_captured) return;
                     SetForegroundActive(false);
                 }
             };
@@ -1269,7 +1265,10 @@ namespace SoulLink.Controls
             _ownerWindow.Activated += OnOwnerActivated;
             _ownerWindow.Deactivated += OnOwnerDeactivated;
             _ownerWindow.StateChanged += OnOwnerStateChanged;
+            _ownerWindow.LocationChanged += OnOwnerLocationChanged;
+            _ownerWindow.DpiChanged += OnOwnerDpiChanged;
             _ownerWindow.Closing += OnOwnerClosing;
+            UpdateHotkeyWindows();
         }
 
         private void DetachOwnerWindow()
@@ -1279,28 +1278,40 @@ namespace SoulLink.Controls
                 _ownerWindow.Activated -= OnOwnerActivated;
                 _ownerWindow.Deactivated -= OnOwnerDeactivated;
                 _ownerWindow.StateChanged -= OnOwnerStateChanged;
+                _ownerWindow.LocationChanged -= OnOwnerLocationChanged;
+                _ownerWindow.DpiChanged -= OnOwnerDpiChanged;
                 _ownerWindow.Closing -= OnOwnerClosing;
             }
             _ownerHooked = false;
+            _ownerWindow = null;
+            Volatile.Write(ref _hotkeyWindows, null);
+            Interlocked.Increment(ref _hotkeyContext);
         }
 
         private void OnOwnerActivated(object? sender, EventArgs e)
         {
-            if (IsVisible) EnsureToggleHotkey();
+            if (IsVisible)
+            {
+                UpdateHotkeyWindows();
+                InstallMouseHook();
+                EnsureToggleHotkey();
+            }
         }
         private void OnOwnerDeactivated(object? sender, EventArgs e)
         {
+            Interlocked.Increment(ref _hotkeyContext);
             ReleasePointerCapture();
             try { ShieldRearmRequested?.Invoke(this); } catch { }
-            _captured = false;
-            InputMode = ConsoleInputMode.Pointer;
             ReleaseCapture("窗口失去焦点");
             UninstallMouseHook();
         }
         private void OnOwnerStateChanged(object? sender, EventArgs e)
         {
             if (_ownerWindow?.WindowState != WindowState.Normal) ReleaseCapture("窗口状态变化");
+            else QueueCaptureClipRefresh();
         }
+        private void OnOwnerLocationChanged(object? sender, EventArgs e) => QueueCaptureClipRefresh();
+        private void OnOwnerDpiChanged(object? sender, DpiChangedEventArgs e) => QueueCaptureClipRefresh();
         private void OnOwnerClosing(object? sender, System.ComponentModel.CancelEventArgs e) => ReleaseCapture("窗口关闭");
 
         /// <summary>
@@ -1326,18 +1337,11 @@ namespace SoulLink.Controls
 
                 int left = (int)Math.Round(tl.X);
                 int top = (int)Math.Round(tl.Y);
-                int width = (int)Math.Round(br.X - tl.X);
-                int height = (int)Math.Round(br.Y - tl.Y);
-
-                // 窗口最小化时 PointToScreen 会返回 -3xxxx 这种垃圾值
-                if (left < -20000 || top < -20000) return null;
+                int width = (int)Math.Round(br.X) - left;
+                int height = (int)Math.Round(br.Y) - top;
                 if (width < 4 || height < 4) return null;
-                if (left + width <= 0 || top + height <= 0) return null;
-
-                var screen = new Rect(0, 0,
-                    System.Windows.Forms.SystemInformation.VirtualScreen.Width,
-                    System.Windows.Forms.SystemInformation.VirtualScreen.Height);
-                if (!screen.IntersectsWith(new Rect(left, top, width, height))) return null;
+                var viewport = new System.Drawing.Rectangle(left, top, width, height);
+                if (!System.Windows.Forms.SystemInformation.VirtualScreen.IntersectsWith(viewport)) return null;
 
                 return (left, top, width, height);
             }
@@ -1362,6 +1366,7 @@ namespace SoulLink.Controls
         private void UninstallMouseHook()
         {
             // 本方案不隐藏、不定位、不裁剪本机光标，也不修改系统鼠标加速。
+            _passingMouseHotkey = null;
 
             var hk = _escapeHotkey;
             _escapeHotkey = null;
@@ -1376,8 +1381,11 @@ namespace SoulLink.Controls
         }
 
         /// <summary>切换输入模式。进入自由视角前会先确认一切就绪。</summary>
-        public void SetInputMode(ConsoleInputMode mode)
+        public void SetInputMode(ConsoleInputMode mode) => SetInputMode(mode, null);
+
+        private void SetInputMode(ConsoleInputMode mode, Func<bool>? stillOwnsShortcut)
         {
+            int requestId = ++_captureRequestId;
             // ★★ 这里曾经是同步方法，内部用 GetAwaiter().GetResult() 等管道探测，
             //   CheckUsableAsync 串行发 4 个 relay 请求、每条故障超时 4.25s ——
             //   代理假死（TCP 还在、对端不响应）时会把 UI 线程按住十几秒，
@@ -1396,7 +1404,7 @@ namespace SoulLink.Controls
             }
 
             // 只可能是 FreeLook 且 _inputUsable 为 false：放到后台探测，UI 永不阻塞
-            SetInputModeAsync(mode);
+            SetInputModeAsync(requestId, stillOwnsShortcut);
         }
 
         /// <summary>
@@ -1412,8 +1420,6 @@ namespace SoulLink.Controls
             {
                 // ★ 退出无条件放行（原语义保留）：不检查连接、不检查标志。
                 ReleaseCapture("手动切换");
-                InputMode = mode;
-                InputModeChanged?.Invoke(this, mode);
                 return (true, true, "已切回指针模式");
             }
 
@@ -1427,16 +1433,12 @@ namespace SoulLink.Controls
                 return (false, false, "");
             }
 
-            if (!BeginCapture("手动切换"))
-                return (true, false, "画面不在可用状态，无法进入自由视角");
-
-            InputMode = mode;
-            InputModeChanged?.Invoke(this, mode);
-            return (true, true, "已进入自由视角");
+            bool captured = BeginCapture("手动切换", out string message);
+            return (true, captured, message);
         }
 
         /// <summary>后台探测后完成进入自由视角；探测期间 UI 线程可以做任何事。</summary>
-        private async void SetInputModeAsync(ConsoleInputMode mode)
+        private async void SetInputModeAsync(int requestId, Func<bool>? stillOwnsShortcut)
         {
             bool usable = false;
             string why = "";
@@ -1450,21 +1452,15 @@ namespace SoulLink.Controls
             catch (Exception ex) { why = "异常：" + ex.Message; }
             Debug("重新探测结果 usable=" + usable + " · " + why);
 
-            if (_disposed) return;
+            if (_disposed || requestId != _captureRequestId) return;
 
             // ★ 探测期间通道可能被替换、会话可能切走、用户可能已经放弃进入：
             //   结果只对"发起探测的那条通道"有效，否则会把旧结论写进新状态。
-            if (!ReferenceEquals(Input, probing))
+            if (!ReferenceEquals(Input, probing) || stillOwnsShortcut?.Invoke() == false)
             {
-                Debug("探测结果作废：通道已更换");
+                Debug("探测结果作废：输入上下文已变化");
                 return;
             }
-            if (mode != ConsoleInputMode.FreeLook)
-            {
-                Debug("探测结果作废：用户已切回指针模式");
-                return;
-            }
-
             _inputUsable = usable;
             if (!usable)
             {
@@ -1472,117 +1468,75 @@ namespace SoulLink.Controls
                 Debug("拒绝进入自由视角：探测后仍不可用");
                 return;
             }
-            if (InputMode == ConsoleInputMode.FreeLook && _captured) return;
-            if (!BeginCapture("异步探测完成"))
-            {
-                InputActivity?.Invoke(this, "画面不在可用状态，无法进入自由视角");
-                return;
-            }
-            InputMode = mode;
-            InputModeChanged?.Invoke(this, mode);
+            if (!BeginCapture("异步探测完成", out string message))
+                InputActivity?.Invoke(this, message);
         }
 
-        private bool BeginCapture(string reason)
+        private bool BeginCapture(string reason, out string message)
         {
+            message = "已进入自由视角";
             if (_captured) return true;
 
+            var window = _ownerWindow;
             var rect = ViewportScreenRect();
-            if (rect == null)
+            if (_disposed || _activeState != 0 || window?.IsActive != true || rect == null)
             {
-                Debug("拒绝进入自由视角：画面不可用（" + reason + "） hostVisible=" + _host.IsVisible
-                    + " size=" + _host.ActualWidth + "x" + _host.ActualHeight
-                    + " owner=" + (_ownerWindow?.IsVisible) + " state=" + _ownerWindow?.WindowState);
+                message = "画面不在可用状态，无法进入自由视角";
                 return false;
             }
-            var r = rect.Value;
-
-            _captureCenterX = r.left + r.width / 2;
-            _captureCenterY = r.top + r.height / 2;
-
-            // 中心点必须落在虚拟屏幕内，否则绝对不捕获
-            var vs = System.Windows.Forms.SystemInformation.VirtualScreen;
-            if (_captureCenterX < vs.Left || _captureCenterX > vs.Right - 1 ||
-                _captureCenterY < vs.Top || _captureCenterY > vs.Bottom - 1)
+            if (!IsRelativeInputReady || Input is not { } input)
             {
-                Debug("拒绝进入自由视角：中心点非法 " + _captureCenterX + "," + _captureCenterY);
+                message = "相对输入通道尚未连接，不能进入自由视角";
                 return false;
             }
 
-            // 已实测：本机 RelativeMouseMode 仅连接前可设置，连接后修改返回 E_FAIL。
-            // 当前仍使用已验证的目标会话相对注入；后续用专用相对模式连接解决光标捕获。
-            _captured = true;
-            InputMode = ConsoleInputMode.FreeLook;
-            InputModeChanged?.Invoke(this, InputMode);
-            // 自由视角要接管鼠标，请外层撤掉保护层（否则 Popup 会盖在上面挡住操作）
-            try { ShieldVisibleRequested?.Invoke(this, false); } catch { }
-
-            // 不在自由视角开关时修改系统鼠标加速。
-            // SystemParametersInfo 会向所有顶层窗口广播设置变化，实测可造成系统级卡顿。
-            // 灵敏度只在目标会话的相对位移上计算，不污染用户全局设置。
-
-            // ★★★ 不碰光标！★★★
-            //
-            //   用户明确要求"真实状态"：转视角时游戏自己隐藏光标，
-            //   任务/地图/桌面时游戏自己显示光标。我们**绝不能**制造假光标。
-            //
-            //   所以这里什么都不做：
-            //     · 不 ClipCursor（那会在画面里造出一个被约束的光标）
-            //     · 不 Cursor.Hide（那是假的隐藏，游戏并不知道）
-            //     · 不 SetCursorPos 居中（那是假的定位）
-            //
-            //   真正的转视角靠 RelayAgent 在原地调 mouse_event 相对位移，
-            //   游戏读 Raw Input 后自己转、自己决定光标显不显示 ——
-            //   和"人在那个会话里手动转视角"完全一样。
-            _captureCenterX = r.left + r.width / 2;
-            _captureCenterY = r.top + r.height / 2;
-
-            // ── 采集硬件级相对位移（只读，不拦截、不动光标）──
-            // 失败不影响进入：回退到旧的坐标差分。
-            try
+            if (!_nativeRelativeMouse)
             {
-                var win = _ownerWindow ?? Window.GetWindow(this);
-                if (win != null)
+                InstallMouseHook();
+                if (_mouseHook?.IsHooked != true)
                 {
-                    _rawInput ??= RawMouseInput.TryCreate(win);
+                    message = "无法捕获本机鼠标，已保留指针模式";
+                    return false;
+                }
+
+                try
+                {
+                    _rawInput = RawMouseInput.TryCreate(window);
                     if (_rawInput != null)
                     {
                         _rawInput.Diagnostic = Debug;
                         _rawInput.Moved = OnRawDelta;
-                        if (!_rawInput.Start())
-                        {
-                            _rawInput.Dispose();
-                            _rawInput = null;
-                        }
+                        if (_rawInput.Start())
+                            _lookQueue = new LookInputQueue(() => input, () => LookSensitivity, Debug, _previousLookCapture);
                     }
                 }
-            }
-            catch (Exception ex) { Debug("Raw Input 初始化失败（回退差分）：" + ex.Message); }
+                catch (Exception ex) { Debug("Raw Input 初始化失败：" + ex.Message); }
 
-            // ── 把光标约束在 RDP 视口内（不缩小区域、不钉中心）──
-            // 位移已由 Raw Input 提供，这里只防止光标跑到别的窗口。
-            try
-            {
-                if (CursorClip.Apply(r.left, r.top, r.width, r.height))
-                    Debug("光标已约束在视口内：" + r.left + "," + r.top + " " + r.width + "x" + r.height);
-                else
-                    Debug("光标约束失败（不影响转视角）");
+                if (_lookQueue == null)
+                {
+                    StopRawInput();
+                    message = "无法读取鼠标的原始位移，已保留指针模式";
+                    return false;
+                }
             }
-            catch (Exception ex) { Debug("光标约束异常：" + ex.Message); }
 
+            _movementWithoutRawInputSince = null;
             _lastInputAt = DateTime.UtcNow;
+            _captureInput = input;
+            _captured = true;
+            InputMode = ConsoleInputMode.FreeLook;
+            if (!_nativeRelativeMouse) UpdateCaptureClip(rect);
+
             StartLockWatchdog();
             EnsureToggleHotkey();
+            try { ShieldVisibleRequested?.Invoke(this, false); } catch { }
+            InputModeChanged?.Invoke(this, InputMode);
 
-            // ★ 把键盘焦点交回 RDP 控件。
-            //   转视角期间键盘应该照常送到游戏（我们只接管鼠标）。
             GiveKeyboardFocus();
-
-            // 兜底：个别情况下焦点同步要等一帧，稍后再补一次
-            Dispatcher.InvokeAsync(() => GiveKeyboardFocus(),
+            Dispatcher.InvokeAsync(() => { if (_captured) GiveKeyboardFocus(); },
                 System.Windows.Threading.DispatcherPriority.Input);
 
-            Debug("进入自由视角（" + reason + "）中心=" + _captureCenterX + "," + _captureCenterY
-                  + " 焦点=" + (_ax?.ContainsFocus == true));
+            Debug("进入自由视角（" + reason + "）焦点=" + (_ax?.ContainsFocus == true));
             return true;
         }
 
@@ -1612,7 +1566,7 @@ namespace SoulLink.Controls
                 Debug("热键配置无效：" + ToggleHotkey);
                 return;
             }
-            _escapeHotkey = NativeHotkey.RegisterForConsole(spec, OnToggleHotkey, this);
+            _escapeHotkey = NativeHotkey.RegisterForConsole(spec, () => OnToggleHotkey(null), this);
             SyncRelayHotkey("配置更新");
 
             if (_escapeHotkey == null)
@@ -1623,19 +1577,20 @@ namespace SoulLink.Controls
 
         private string _hotkeySpec = "";
 
-        private void OnToggleHotkey()
+        private void OnToggleHotkey(Func<bool>? stillOwnsShortcut)
         {
+            if (!(stillOwnsShortcut?.Invoke() ?? CanUseToggleHotkey)) return;
             InputTrace.Write("LOCAL_HOTKEY", "实例=" + _inst + " 会话=" + CurrentSessionId
                 + " _captured=" + _captured + " _activeState=" + _activeState
                 + " HotkeyArmed=" + HotkeyArmed + " 调用方=" + InputTrace.Caller(3));
             Debug("执行热键切换 · guard=" + _hotkeyToggleVersion + " UI线程=" + Dispatcher.CheckAccess());
             // 只有空闲状态(0)才能进入；原实现把比较结果当成 -1 标记，导致所有事件直接返回。
             if (System.Threading.Interlocked.CompareExchange(ref _hotkeyToggleVersion, 1, 0) != 0) return;
-            try { ToggleFromHotkey(); }
+            try { ToggleFromHotkey(stillOwnsShortcut); }
             finally { System.Threading.Interlocked.Exchange(ref _hotkeyToggleVersion, 0); }
         }
 
-        private void ToggleFromHotkey()
+        private void ToggleFromHotkey(Func<bool>? stillOwnsShortcut)
         {
             var target = _captured ? ConsoleInputMode.Pointer : ConsoleInputMode.FreeLook;
 
@@ -1655,46 +1610,89 @@ namespace SoulLink.Controls
                 InputActivity?.Invoke(this, "画面尚未连接，无法进入自由视角");
                 return;
             }
-            SetInputMode(target);
+            SetInputMode(target, stillOwnsShortcut);
             Debug("热键切换结果 captured=" + _captured + " mode=" + InputMode);
         }
 
-        private void ReleaseCapture(string reason)
+        private void ReleaseCapture(string reason, bool restoreShield = true)
         {
+            _captureRequestId++;
             bool wasCaptured = _captured;
             _captured = false;
+            _captureInput = null;
+            _captureReleasePending = false;
+            _movementWithoutRawInputSince = null;
             InputMode = ConsoleInputMode.Pointer;
-            InputModeChanged?.Invoke(this, InputMode);
             StopLockWatchdog();
-            // 任何退出路径都必须松开光标约束（含失焦、切页、断开、看门狗、异常）
-            try { CursorClip.Release(); } catch { }
-            try { _rawInput?.Stop(); } catch { }
+            ReleaseCursorClip();
+            StopRawInput();
+            StopLookInput();
+            _injectedButtons.Clear();
             ReleasePointerCapture();
-            ReleaseInjectedButtonsAsync();
-            // 先排队抬起；代理断开仍会 releaseall，不把释放指令自己清掉。
-            ResetLookQueue();
-            // ★ 只有**退出自由视角**才需要请求恢复保护层。
-            //
-            //   原实现无条件发 ShieldVisibleRequested(true)，而这条消息的含义是
-            //   "请重新上锁"。于是多画面切换焦点时（旧焦点 Console 会收到
-            //   SetForegroundActive(false) → ReleaseCapture），整块画面区被重新锁住，
-            //   表现就是"点 B 之后焦点再也切不回 A，必须重新上锁一次"（用户实测）。
-            //
-            //   自由视角期间本来就隐藏保护层，所以 wasCaptured 才是需要恢复的场景。
-            if (!wasCaptured) return;   // 非自由视角：不动保护层状态，直接返回
-            try { ShieldVisibleRequested?.Invoke(this, true); } catch { }
+
+            if (!wasCaptured) return;
+            InputModeChanged?.Invoke(this, InputMode);
+            if (restoreShield)
+            {
+                try { ShieldVisibleRequested?.Invoke(this, true); } catch { }
+            }
             _keyboardFocusRetry = 20;
             Debug("退出自由视角（" + reason + "）");
         }
 
-        private void ReleaseInjectedButtonsAsync()
+        private void ReleaseCursorClip()
         {
-            _injectedButtons.Clear();
-            var input = Input;
-            if (input?.Relay.IsConnected != true) return;
-            // 退出/断开/销毁三条路径都走这里：无条件释放，避免远端留下按下态。
-            _ = input.Relay.ReleaseAllAsync();
-            Debug("已请求代理释放所有鼠标按键");
+            if (_captureClip == null) return;
+            _captureClip = null;
+            CursorClip.Release();
+        }
+
+        private void QueueCaptureClipRefresh()
+        {
+            if (!_captured || _nativeRelativeMouse || _captureReleasePending || _captureClipRefreshPending) return;
+            _captureClipRefreshPending = true;
+            Dispatcher.InvokeAsync(() =>
+            {
+                _captureClipRefreshPending = false;
+                if (_captured && !_nativeRelativeMouse && !_captureReleasePending)
+                    UpdateCaptureClip(ViewportScreenRect());
+            }, System.Windows.Threading.DispatcherPriority.Loaded);
+        }
+
+        private void UpdateCaptureClip((int left, int top, int width, int height)? viewport)
+        {
+            if (viewport is { } r)
+            {
+                var clip = new System.Drawing.Rectangle(r.left, r.top, r.width, r.height);
+                if (_captureClip == clip) return;
+                if (CursorClip.Apply(r.left, r.top, r.width, r.height))
+                {
+                    _captureClip = clip;
+                    return;
+                }
+            }
+            ReleaseCursorClip();
+        }
+
+        private void StopRawInput()
+        {
+            var rawInput = _rawInput;
+            _rawInput = null;
+            try { rawInput?.Dispose(); } catch { }
+        }
+
+        private void DeferCaptureRelease(string reason)
+        {
+            if (!_captured || _captureReleasePending) return;
+            _captureReleasePending = true;
+            var currentQueue = _lookQueue;
+            currentQueue?.Dispose();
+            ReleaseCursorClip();
+            Dispatcher.InvokeAsync(() =>
+            {
+                if (_captureReleasePending && ReferenceEquals(_lookQueue, currentQueue))
+                    ReleaseCapture(reason);
+            }, System.Windows.Threading.DispatcherPriority.Input);
         }
 
         /// <summary>
@@ -1713,7 +1711,7 @@ namespace SoulLink.Controls
         /// </summary>
         private void WatchPointerCaptureEventDriven(int cursorX, int cursorY)
         {
-            if (!_pointerCaptured || _captured) return;
+            if (!CaptureOnClick || !_pointerCaptured || _captured || _activeState != 0) return;
             if (!IsConnected || !IsVisible) { ReleasePointerCapture(); return; }
 
             // ★ 画布矩形每 120ms 才重算一次：PointToScreen 有一定成本，
@@ -1740,15 +1738,11 @@ namespace SoulLink.Controls
         /// <summary>失焦/原生画面变化时完整撤销输入权限，必须重新点击才能恢复。</summary>
         public void ReleasePointerForRearm()
         {
+            Interlocked.Increment(ref _hotkeyContext);
             _pointerCaptured = false;
             PointerCaptureEnabled = false;
-            _captured = false;
-            InputMode = ConsoleInputMode.Pointer;
+            ReleaseCapture("重新保护画面", restoreShield: false);
             try { System.Windows.Input.Keyboard.ClearFocus(); } catch { }
-            try { CursorClip.Release(); } catch { }
-            try { _rawInput?.Stop(); } catch { }
-            ReleaseInjectedButtonsAsync();
-            ResetLookQueue();
         }
 
         private void ReleasePointerCapture()
@@ -1760,226 +1754,106 @@ namespace SoulLink.Controls
             InputActivity?.Invoke(this, "键鼠已释放 · 点击画面可重新捕获");
         }
 
-        /// <summary>
-        /// 全局鼠标回调。返回 true = 吞掉（不传给宿主桌面和 RDP 控件）。
-        ///
-        /// ★ 两种模式，语义要清楚：
-        ///   锁定关闭（默认）：**完全放行**，鼠标事件走 RDP 原生通道，行为跟直接开游戏窗口一样。
-        ///   自由视角：吞掉本机鼠标，在目标会话内做相对位移与 down/up 注入；
-        ///             不隐藏、不定位、不裁剪本机光标。
-        ///
-        /// 任何异常都立刻放行，绝不让用户动不了鼠标。
-        /// </summary>
-        /// <summary>硬兜底：自由视角持续时，窗口失焦超过该时长就自动退出。</summary>
-        private DateTime _captureEnteredAt = DateTime.MinValue;
-
+        /// <summary>自由视角将鼠标输入交给相对通道。指针模式使用原生 RDP 鼠标。</summary>
         private bool OnGlobalMouse(MouseHookEvent ev)
         {
             try
             {
-                // ★ 释放态光标出界检测（事件驱动，替代原 60ms 轮询）。
-                //   只在真正有鼠标移动时检查，光标不动就零开销。
-                //   钩子回调跑在 UI 线程，直接改 UI 状态安全。
+                if (_disposed || _captureReleasePending) return false;
                 if (ev.IsMove) WatchPointerCaptureEventDriven(ev.X, ev.Y);
 
-                // ★★★ 自由视角期间：退出热键必须在本机完成 ★★★
-                //
-                // 事故根因：进入自由视角后本机钩子吞掉鼠标，A2 会话永远收不到侧键，
-                // 于是"目标会话接收器"那条退出通道彻底失效 —— 必然进得去出不来。
-                // 因此锁定时直接在本机判定并解锁，不再依赖目标会话。
-                if (_captured && !ev.IsInjected)
+                if (_captured && _ownerWindow?.IsActive != true)
                 {
-                    var spec = HotkeySpec.Parse(ToggleHotkey);
-                    bool isMouseSpec = spec?.IsMouse == true;
-                    bool down = ev.IsLeftDown || ev.IsRightDown || ev.IsMiddleDown
-                                || ev.IsXButton1Down || ev.IsXButton2Down;
-
-                    // ① 配置的热键就是鼠标键：本机判定
-                    if (isMouseSpec && down && spec != null
-                        && spec.MatchesMouse(ev) && spec.ModifiersMatch())
-                    {
-                        Debug("自由视角中，本机热键鼠标退出：" + spec);
-                        _localHotkeyHandledAt = DateTime.UtcNow;   // 让目标会话忽略回声
-                        _captured = false;
-                        InputMode = ConsoleInputMode.Pointer;
-                        Dispatcher.BeginInvoke(new Action(() => ReleaseCapture("本机热键退出")));
-                        return false;
-                    }
-
-                    // ② 固定应急出口：XButton1（鼠标侧键4）始终可退出。
-                    //    热键配成键盘时键盘可能直达 RDP，这条是唯一可靠的本机出口。
-                    if (ev.IsXButton1Down)
-                    {
-                        Debug("自由视角中，本机应急侧键退出（XButton1）");
-                        _localHotkeyHandledAt = DateTime.UtcNow;   // 让目标会话忽略回声
-                        _captured = false;
-                        InputMode = ConsoleInputMode.Pointer;
-                        Dispatcher.BeginInvoke(new Action(() => ReleaseCapture("本机应急侧键退出")));
-                        return false;
-                    }
-
-                    // 热键鼠标按钮不注入游戏，避免重复触发
-                    if (isMouseSpec && spec != null && (spec.MatchesMouse(ev)
-                        || (spec.MouseButton == "X1" && ev.Message == 0x020C)))
-                        return false;
-                }
-
-                // ── 硬兜底（与 RDP/热键完全无关）──
-                // 自由视角下若窗口已不是前台，说明用户在别处；
-                // 这里直接解锁并放行，避免"进了出不来"。
-                // 任何真实鼠标事件都算"有人在操作"，刷新看门狗
-                if (_captured) _lastInputAt = DateTime.UtcNow;
-
-                if (_captured && _ownerWindow != null && !_ownerWindow.IsActive)
-                {
-                    _captured = false;
-                    InputMode = ConsoleInputMode.Pointer;
-                    // 立即解除约束，不等 UI 线程
-                    try { CursorClip.Release(); } catch { }
-                    Dispatcher.BeginInvoke(new Action(() => ReleaseCapture("窗口不在前台（兜底）")));
+                    DeferCaptureRelease("窗口不在前台");
                     return false;
                 }
-                if (_disposed) { _captured = false; return false; }
-                if (IsConfiguredHotkeyMouse(ev))
-                {
-                    // 该按钮已分配给 SoulLink 模式开关，不再交给 RDP 或游戏注入。
-                    // 这里只吞掉热键按钮自己的 down/up，不转换成任何其他鼠标键。
-                    return _captured && _activeState == 0;
-                }
-                if (ev.IsInjected) return false;
-                if (_captured && _disposed) { _captured = false; return false; }
-                if (_captured && _ownerWindow != null && !_ownerWindow.IsActive)
-                {
-                    _captured = false;
-                    InputMode = ConsoleInputMode.Pointer;
-                    Dispatcher.BeginInvoke(new Action(() => ReleaseCapture("窗口失焦")));
-                    return false;
-                }
-                if (!_captured && CaptureOnClick)
-                {
-                    // 不在低级钩子里解锁：MouseDown 时提前撤掉保护层，会让同一次
-                    // 点击的后续事件穿透到远端游戏。首次 Down/Up 由保护层完整消费，
-                    // MouseUp 后才调用 OnShieldReleased。这里不吞任何本机鼠标事件。
-                    return false;
-                }
-                // 原生相对模式由 RDP 自己捕获窗口内鼠标并发送位移；
-                // 不再吞掉移动，也不再重复调用 moverel。
-                if (_nativeRelativeMouse && _captured) return false;
+                if (!ev.IsInjected && PassLocalMouseHotkey(ev)) return false;
+                if (!_captured || _nativeRelativeMouse) return false;
 
-                // ── 未锁定：放行，交给 RDP 自己处理 ──
-                if (!_captured)
+                var queue = _lookQueue;
+                if (queue == null || !ReferenceEquals(Input, _captureInput) || !IsRelativeInputReady)
+                {
+                    DeferCaptureRelease("相对输入通道断开");
                     return false;
+                }
 
-                // ── 自由视角：只向目标会话喂相对鼠标输入，不再走 RDP 绝对坐标 ──
-                // 游戏自行决定转视角、显示光标与处理菜单，我们不造虚拟光标。
                 if (ev.IsMove)
                 {
-                    // ── 自由视角转视角 ──────────────────────────────────────────
-                    //
-                    // ★ 为什么必须在**目标会话内部**做相对位移：
-                    //   游戏读 Raw Input（原始输入），只认硬件式的相对移动。
-                    //   RDP 原生通道送过去的是绝对坐标（SetCursorPos 语义），
-                    //   游戏视角完全不转 —— 这就是"视角无法转动"的根因。
-                    //   唯一有效的办法是让 RelayAgent 在那个会话里调 mouse_event(MOVE)，
-                    //   和人在那台机器上真实转鼠标完全等价。
-                    //
-                    // ★ 光标：我们**不碰**。
-                    //   转视角时游戏自己隐藏光标（它认为鼠标正在被"锁定"），
-                    //   任务/地图时游戏自己显示光标 —— 这是真实状态。
-                    //   之前用 ClipCursor / Cursor.Hide 造出来的都是假光标，用户明确否决。
-                    //
-                    // ★ 不做任何"这个场景该不该转"的判断。
-                    //
-                    //   用户明确：转不转是**游戏自己**决定的（任务界面不该转、大地图该转，
-                    //   游戏比我们清楚）。我们唯一要做的是把**真实鼠标数据**喂给它，
-                    //   做法和人在那台机器上真实移动鼠标完全一致：
-                    //     · 相对位移 → mouse_event(MOVE, dx, dy)（Raw Input 认这个）
-                    //     · 按键     → mouse_event(DOWN/UP)
-                    //   全部在目标会话内部执行（RelayAgent），所以游戏收到的是
-                    //   完整的真实输入流，它自己决定转视角还是拖拽、要不要显示光标。
-                    // Raw Input 生效时：位移已由 OnRawDelta 处理，
-                    // 这里只吞掉旧式移动，避免 RDP 再发一份绝对坐标。
-                    if (_rawInput?.IsActive == true) return true;
-
-                    // 回退路径：Raw Input 不可用时才用坐标差分。
-                    if (_lastMoveX == int.MinValue) { _lastMoveX = ev.X; _lastMoveY = ev.Y; return true; }
-                    int dwx = ev.X - _lastMoveX;
-                    int dwy = ev.Y - _lastMoveY;
-                    _lastMoveX = ev.X; _lastMoveY = ev.Y;
-                    if (dwx == 0 && dwy == 0) return true;
-                    LookQueue.EnqueueMove(dwx, dwy);
-                    return true;
-                }
-
-                // ── 按键：同样走注入，让游戏收到完整的真实输入流 ──
-                //
-                // ★ 为什么不能放行给 RDP 原生通道：
-                //   那条路发的是**绝对坐标**语义，而我们的光标是由相对位移驱动的，
-                //   两边位置对不上，点击会落错地方。走注入才能保证 down/up
-                //   发生在游戏认为的光标位置上。
-                if (ev.IsLeftDown || ev.IsRightDown || ev.IsMiddleDown)
-                {
-                    if (!IsRelativeInputReady)
-                    {
-                        _captured = false;
-                        InputMode = ConsoleInputMode.Pointer;
-                        Dispatcher.BeginInvoke(new Action(() => ReleaseCapture("相对输入通道断开")));
-                        return false;
-                    }
-                    string button = ButtonNameOf(ev);
-                    _injectedButtons.Add(button);
-                    LookQueue.EnqueueButton(button, true);
-                    return true;
-                }
-                if (ev.IsLeftUp || ev.IsRightUp || ev.IsMiddleUp)
-                {
-                    string button = ButtonNameOf(ev);
-                    if (Input?.Relay.IsConnected == true)
-                    {
-                        LookQueue.EnqueueButton(button, false);
-                        _injectedButtons.Remove(button);
-                        return true;
-                    }
-                    _injectedButtons.Clear();
-                    _captured = false;
-                    InputMode = ConsoleInputMode.Pointer;
-                    Dispatcher.BeginInvoke(new Action(() => ReleaseCapture("相对输入通道断开")));
+                    // WM_INPUT 发送原始位移，拦住旧式移动可防止 RDP 同步绝对光标。
+                    // 设备持续只发旧式坐标时解除捕获，本机和 RDP 恢复正常指针操作。
+                    long now = Environment.TickCount64;
+                    if (_movementWithoutRawInputSince == null || now - _lastUnmatchedMoveAt > RawInputMovementGapMs)
+                        _movementWithoutRawInputSince = now;
+                    _lastUnmatchedMoveAt = now;
+                    if (now - _movementWithoutRawInputSince.Value < RawInputLossTimeoutMs) return true;
+                    DeferCaptureRelease("设备未提供原始鼠标位移");
                     return false;
                 }
+                bool down = ev.IsLeftDown || ev.IsRightDown || ev.IsMiddleDown;
+                bool up = ev.IsLeftUp || ev.IsRightUp || ev.IsMiddleUp;
+                if (!(down || up || ev.IsWheel)) return false;
+                if (ev.IsInjected) return RdpSurfaceContainsPoint(ev.X, ev.Y);
 
-                // 滚轮也注入当前远端位置，不能让 RDP 再补一份本机绝对坐标。
-                if (ev.IsWheel && IsRelativeInputReady)
+                if (up)
                 {
-                    LookQueue.EnqueueWheel(ev.WheelDelta);
+                    string button = ButtonNameOf(ev);
+                    if (!_injectedButtons.Remove(button)) return false;
+                    _lastInputAt = DateTime.UtcNow;
+                    queue.EnqueueButton(button, false);
                     return true;
+                }
+
+                if (!RdpSurfaceContainsPoint(ev.X, ev.Y)) return false;
+                _lastInputAt = DateTime.UtcNow;
+                if (down)
+                {
+                    string button = ButtonNameOf(ev);
+                    _injectedButtons.Add(button);
+                    queue.EnqueueButton(button, true);
+                }
+                else
+                {
+                    queue.EnqueueWheel(ev.WheelDelta);
                 }
                 return true;
             }
             catch (Exception ex)
             {
-                // 低级钩子中不等待 UI、不写文件。但**必须**解除光标约束，否则鼠标被困。
-                _captured = false;
-                InputMode = ConsoleInputMode.Pointer;
-                try { CursorClip.Release(); } catch { }
-                try { Dispatcher.BeginInvoke(new Action(() => ReleaseCapture("回调异常：" + ex.GetType().Name))); } catch { }
+                try { DeferCaptureRelease("回调异常：" + ex.GetType().Name); } catch { }
                 return false;
             }
         }
 
-        private bool IsConfiguredHotkeyMouse(MouseHookEvent ev)
+        private HotkeySpec? _passingMouseHotkey;
+
+        // 自由视角钩子先于 RDP 收到鼠标键。放行配对事件，Relay 回传由本机命中时间去重。
+        private bool PassLocalMouseHotkey(MouseHookEvent ev)
         {
-            var spec = HotkeySpec.Parse(ToggleHotkey);
-            if (spec == null || !spec.IsMouse) return false;
-            return spec.MouseButton switch
+            if (_passingMouseHotkey?.MatchesMouseRelease(ev) == true)
             {
-                "Left" => ev.IsLeftDown || ev.IsLeftUp,
-                "Right" => ev.IsRightDown || ev.IsRightUp,
-                "Middle" => ev.IsMiddleDown || ev.IsMiddleUp,
-                "X1" => ev.Message is 0x020B or 0x020C && ev.IsXButton1,
-                "X2" => ev.Message is 0x020B or 0x020C && !ev.IsXButton1,
-                _ => false
-            };
+                _passingMouseHotkey = null;
+                return true;
+            }
+
+            if (!_captured || !(ev.IsLeftDown || ev.IsRightDown || ev.IsMiddleDown
+                  || ev.IsXButton1Down || ev.IsXButton2Down)) return false;
+            var spec = HotkeySpec.Parse(ToggleHotkey);
+            if (spec?.MatchesMouse(ev) != true || !spec.ModifiersMatch())
+                spec = ev.IsXButton1Down ? EmergencyMouseHotkey : null;
+            if (spec == null || !CanUseMouseToggleHotkey(ev.X, ev.Y)) return false;
+
+            _passingMouseHotkey = spec;
+            Volatile.Write(ref _localHotkeyHandledAt, Environment.TickCount64);
+            int context = HotkeyContext;
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, new Action(() =>
+            {
+                if (_captured && context == HotkeyContext && CanUseMouseToggleHotkey())
+                    SetInputMode(ConsoleInputMode.Pointer);
+            }));
+            return true;
         }
+
+        private static readonly HotkeySpec EmergencyMouseHotkey = new() { MouseButton = "X1" };
 
         private async Task InjectClickAsync(double uiX, double uiY, string button = "left")
         {
@@ -2038,6 +1912,7 @@ namespace SoulLink.Controls
             {
                 if (CaptureOnClick && !_pointerCaptured && !_captured) return;
                 if (!IsVisible || _ax == null || !_ax.IsHandleCreated) return;
+                UpdateHotkeyWindows();
 
                 _host.Focusable = false;
 
@@ -2095,6 +1970,13 @@ namespace SoulLink.Controls
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
             int X, int Y, int cx, int cy, uint uFlags);
 
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr GetParent(IntPtr hWnd);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        private static extern bool ScreenToClient(IntPtr hWnd, ref ScreenPoint point);
+
         /// <summary>
         /// 显式显示/隐藏 RDP 的原生窗口。
         ///
@@ -2113,6 +1995,7 @@ namespace SoulLink.Controls
         /// ★ 用于幂等：状态没变就**不要**再动窗口。
         /// </summary>
         private bool? _nativeVisibleState;
+        private IntPtr _nativeVisibilityHandle;
 
         public void SetNativeVisible(bool visible)
         {
@@ -2128,9 +2011,13 @@ namespace SoulLink.Controls
             //   几何最终不变（实测切页前后窗口/内容区尺寸完全一致），但中间有瞬移+重排+重绘，
             //   视觉上就是「按左上角缩放了一下」。
             //
-            //   状态没变就什么都不做 —— 既不移动窗口，也不触发重新布局。
-            if (_nativeVisibleState == visible) return;
-            _nativeVisibleState = visible;
+            //   同一 HWND 已应用此状态时，跳过移动和布局。
+            if (_nativeVisibleState != visible)
+            {
+                _nativeVisibleState = visible;
+                _nativeVisibilityHandle = IntPtr.Zero;
+                Interlocked.Increment(ref _hotkeyContext);
+            }
 
             // ★ 不再用 SW_HIDE 来"藏"RDP 窗口。
             //
@@ -2142,23 +2029,26 @@ namespace SoulLink.Controls
             try
             {
                 var hostHwnd = _host?.Handle ?? IntPtr.Zero;
-                if (hostHwnd == IntPtr.Zero) return;
+                if (hostHwnd == IntPtr.Zero || _nativeVisibilityHandle == hostHwnd) return;
 
-                if (visible)
-                {
-                    // ★ 恢复：必须让 WPF 重新把宿主窗口放回它自己的布局位置。
-                    //   之前这里写的是 SWP_NOMOVE（"不要移动"），结果窗口停在
-                    //   屏幕外的 -32000 一直不动 —— 表现为"最小化再回来，画面消失"。
-                    RestoreHostToLayout(hostHwnd);
-                }
-                else
-                {
-                    // 藏到屏幕外：尺寸保持（SWP_NOSIZE），避免触发 RDP 重协商。
-                    SetWindowPos(hostHwnd, IntPtr.Zero, ParkX, ParkY, 0, 0,
+                // 恢复窗口可能同步触发布局。先缓存 HWND 防止重入，失败时允许重试。
+                _nativeVisibilityHandle = hostHwnd;
+                bool moved = visible
+                    ? RestoreHostToLayout(hostHwnd)
+                    : SetWindowPos(hostHwnd, IntPtr.Zero, ParkX, ParkY, 0, 0,
                         SwpNosize | SwpNozorder | SwpNoactivate);
+                if (_nativeVisibleState != visible || _nativeVisibilityHandle != hostHwnd) return;
+                if (!moved)
+                {
+                    _nativeVisibilityHandle = IntPtr.Zero;
+                    return;
                 }
             }
-            catch { }
+            catch
+            {
+                _nativeVisibilityHandle = IntPtr.Zero;
+                return;
+            }
 
             if (visible)
             {
@@ -2176,7 +2066,7 @@ namespace SoulLink.Controls
         /// 再读宿主相对屏幕的真实位置，用 SetWindowPos 显式纠正。
         /// 这样即使 WPF 之后自己重排，也不会把窗口留在屏幕外。
         /// </summary>
-        private void RestoreHostToLayout(IntPtr hostHwnd)
+        private bool RestoreHostToLayout(IntPtr hostHwnd)
         {
             try
             {
@@ -2208,29 +2098,22 @@ namespace SoulLink.Controls
                     try { UpdateLayout(); } catch { }
                 }
 
-                // ② 读 WPF 认为它应该在的屏幕位置（物理像素）。
-                int x = 0, y = 0;
-                try
-                {
-                    if (_host.IsVisible && _host.ActualWidth > 0 && _host.ActualHeight > 0)
-                    {
-                        var tl = _host.PointToScreen(new Point(0, 0));
-                        x = (int)Math.Round(tl.X);
-                        y = (int)Math.Round(tl.Y);
+                if (_nativeVisibleState != true || !_host.IsVisible || _host.ActualWidth <= 0 || _host.ActualHeight <= 0)
+                    return false;
+                var screen = _host.PointToScreen(new Point(0, 0));
+                var position = new ScreenPoint { X = (int)Math.Round(screen.X), Y = (int)Math.Round(screen.Y) };
 
-                        // PointToScreen 在窗口最小化时会返回垃圾值，丢掉。
-                        if (x < -20000 || y < -20000) { x = 0; y = 0; }
-                    }
-                }
-                catch { }
-
-                // ③ 显式移回（SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE）。
-                SetWindowPos(hostHwnd, IntPtr.Zero, x, y, 0, 0,
+                // SetWindowPos 对子 HWND 使用父窗口客户区坐标。
+                var parent = GetParent(hostHwnd);
+                if (parent == IntPtr.Zero || !ScreenToClient(parent, ref position)) return false;
+                return SetWindowPos(hostHwnd, IntPtr.Zero, position.X, position.Y, 0, 0,
                     SwpNosize | SwpNozorder | SwpNoactivate);
-
-                Debug("RDP 宿主窗口移回 (" + x + "," + y + ")");
             }
-            catch (Exception ex) { Debug("恢复宿主窗口位置失败：" + ex.Message); }
+            catch (Exception ex)
+            {
+                Debug("恢复宿主窗口位置失败：" + ex.Message);
+                return false;
+            }
         }
 
         private bool SetNativeRelativeMouse(bool enabled)
@@ -2278,34 +2161,40 @@ namespace SoulLink.Controls
         }
 
         /// <summary>本机刚处理过热键的时间点，用于让目标会话忽略同一次按键。</summary>
-        private DateTime _localHotkeyHandledAt = DateTime.MinValue;
+        private long _localHotkeyHandledAt = long.MinValue;
 
-        private void OnRelayHotkey()
+        private void OnRelayHotkey(SessionInput input, string key)
         {
-            // ★ 同一次侧键会被两条通道各收一次：
-            //   本机钩子（立即生效）+ A2 会话接收器（IPC 转发）。
-            //   本机处理过之后，目标会话的回声必须在短时间内忽略，
-            //   否则会出现"退出后马上又被锁回去"（按钮闪一下）。
-            if ((DateTime.UtcNow - _localHotkeyHandledAt).TotalMilliseconds < 400)
+            if (key != "toggle" || NativeHotkey.HotkeysSuppressed || !_uiVisibleCache
+                || !IsCurrentHotkeySurface || _hostDisabled || !ReferenceEquals(Input, input)) return;
+
+            // 管道线程只读快照和 Win32 状态。收到通知时，输入必须已经属于这个画面。
+            int context = HotkeyContext;
+            int generation = ConnectionGeneration;
+            bool looking = Volatile.Read(ref _captured);
+            var spec = HotkeySpec.Parse(ToggleHotkey);
+            var windows = Volatile.Read(ref _hotkeyWindows);
+            if (spec == null || windows == null) return;
+            if (spec.IsMouse && IsLocalHotkeyEcho()) return;
+
+            bool overSurface = spec.IsMouse
+                ? GetCursorPos(out var point) && windows.HitTest(point.X, point.Y)
+                : windows.HasFocus();
+            if (!overSurface) return;
+
+            bool OwnsShortcut()
             {
-                Debug("忽略目标会话热键回声（本机刚处理过）");
-                return;
+                if (context != HotkeyContext || generation != ConnectionGeneration
+                    || !ReferenceEquals(Input, input) || !input.Relay.IsConnected || looking != _captured) return false;
+                if (!spec.IsMouse) return CanUseToggleHotkey;
+                return !IsLocalHotkeyEcho() && CanUseMouseToggleHotkey();
             }
-            // 锁定状态下的退出无条件放行；只有"进入"才需要当前控制台资格。
-            if (!_captured && !CanUseToggleHotkey)
-            {
-                RefreshUiCache();
-                InputTrace.Write("RELAY_HOTKEY_DROP", "丢弃目标会话热键 会话=" + CurrentSessionId
-                    + " _captured=" + _captured + " IsVisible=" + _uiVisibleCache
-                    + " ownerActive=" + _ownerActiveCache + " HotkeyArmed=" + HotkeyArmed
-                    + " IsConnected=" + IsConnected + " _activeState=" + _activeState);
-                Debug("丢弃非当前控制台热键事件（非锁定态）");
-                return;
-            }
-            Debug("收到目标会话热键事件 · UI线程=" + Dispatcher.CheckAccess()
-                + " connected=" + IsConnected + " input=" + _inputUsable + " captured=" + _captured);
-            OnToggleHotkey();
+
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,
+                new Action(() => OnToggleHotkey(OwnsShortcut)));
         }
+
+        private bool IsLocalHotkeyEcho() => Volatile.Read(ref _localHotkeyHandledAt) >= Environment.TickCount64 - 400;
 
         private void SetStatus(string text)
         {
@@ -2423,6 +2312,9 @@ namespace SoulLink.Controls
 
                     _ax = ax;
                     _ocx = ax.Ocx;
+                    AttachExperimentalRdp();
+                    UpdateFileDropRegistration();
+                    UpdateHotkeyWindows();
                     LogBus.Info("RDP 控件就绪", "CLSID " + clsid);
                     return;
                 }
@@ -2496,6 +2388,8 @@ namespace SoulLink.Controls
             }
 
             int connection = System.Threading.Interlocked.Increment(ref _connectionGeneration);
+            _fileDropSession = null;
+            _fileDropRemoteSize = default;
             _ = StopInputAsync();
 
 
@@ -2512,6 +2406,11 @@ namespace SoulLink.Controls
                 SetStatus("控件不可用");
                 return (false, ex.Message);
             }
+
+            // Check before session preparation, which may disconnect a working client.
+            bool protectPointer = WantsLocalPointerProtection(settings);
+            if (ConfigureLocalPointerProtection(protectPointer) is { } pointerError)
+                return (false, pointerError);
 
             // ── 0. 地址：**完全按配置**（用户明确要求：填多少就是多少）──
             //
@@ -2587,6 +2486,10 @@ namespace SoulLink.Controls
                 catch (Exception ex) { Debug("尺寸读取失败: " + ex.Message); }
 
 
+                bool currentProtection = WantsLocalPointerProtection(settings);
+                if (protectPointer != currentProtection
+                    && ConfigureLocalPointerProtection(currentProtection) is { } changedPointerError)
+                    return (false, changedPointerError);
                 _ocx!.Connect();
                 Debug("Connect() 返回");
             }
@@ -2714,6 +2617,10 @@ namespace SoulLink.Controls
                                     }
                                     SetStatus("地址不匹配 · " + host + " 实际是 " + actualUser);
                                 }
+                                if (connection == ConnectionGeneration && actual?.IsActive == true
+                                    && verifySessions.FindAll(s => s.IsActive
+                                        && IsFileDropAccount(s.UserName, account.UserName)).Count == 1)
+                                    BindFileDropSession(account.UserName, user, host, activeSessionId);
                             }
                             catch (Exception ex) { Debug("账号校验失败: " + ex.Message); }
 
@@ -3012,6 +2919,9 @@ namespace SoulLink.Controls
 
         /// <summary>尺寸停止变化后等待多久才协商（毫秒）。</summary>
         public const int ResizeSettleMs = 500;
+        // A discrete fullscreen toggle already has final local bounds at Loaded. Keep a
+        // shorter debounce for consecutive toggles before asking the remote to resize.
+        private const int FullScreenResizeSettleMs = 100;
 
         // ★ 一次性防抖：改用 CancellationTokenSource + Task.Delay 等待，
         //   不再新建 DispatcherTimer（AGENTS.md 性能约束）。
@@ -3035,18 +2945,24 @@ namespace SoulLink.Controls
         internal void EndFullScreenViewportChange()
         {
             int version = _fullScreenViewportVersion;
+            if (!IsVisible || !_hasConnected)
+            {
+                _fullScreenViewportPending = false;
+                return;
+            }
             if (Dispatcher.HasShutdownStarted) return;
 
             Dispatcher.BeginInvoke(new Action(() =>
             {
                 if (_disposed || version != _fullScreenViewportVersion) return;
                 _fullScreenViewportPending = false;
+                QueueCaptureClipRefresh();
                 if (ViewportScreenRect() is not { } rect) return;
 
                 Debug("全屏切换视口已稳定 · x=" + rect.left + " y=" + rect.top
                     + " " + rect.width + "x" + rect.height);
-                RefreshViewport();
-                NoteViewportSizeChanged();
+                SyncMapperViewport(rect.width, rect.height);
+                ScheduleViewportResize(rect.width, rect.height, FullScreenResizeSettleMs);
                 // WPF has already applied the new native size. Preserve SmartSizing
                 // and repaint without briefly changing the host dimensions again.
                 ApplyStretchRefit(resizeHost: false);
@@ -3062,14 +2978,14 @@ namespace SoulLink.Controls
         /// </summary>
         public void NoteViewportSizeChanged()
         {
-            if (_disposed || _fullScreenViewportPending || !_hasConnected || _ocx == null) return;
+            if (!_fullScreenViewportPending && ViewportScreenRect() is { } rect)
+                ScheduleViewportResize(rect.width, rect.height);
+        }
+
+        private void ScheduleViewportResize(int width, int height, int settleMs = ResizeSettleMs)
+        {
+            if (_disposed || !_hasConnected || _ocx == null || width < 200 || height < 200) return;
             if ((Account?.RdpScaleMode ?? App.Config.Settings.RdpScaleMode) != 0) return;
-
-            var rect = ViewportScreenRect();
-            if (rect == null) return;
-            if (rect.Value.width < 200 || rect.Value.height < 200) return;
-
-            var size = (rect.Value.width, rect.Value.height);
             int generation = ConnectionGeneration;
 
             _resizeDebounceCts?.Cancel();
@@ -3078,13 +2994,13 @@ namespace SoulLink.Controls
             var token = _resizeDebounceCts.Token;
             _ = Task.Run(async () =>
             {
-                try { await Task.Delay(ResizeSettleMs, token).ConfigureAwait(false); }
+                try { await Task.Delay(settleMs, token).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return; }
                 try
                 {
                     if (Dispatcher.HasShutdownStarted) return;
                     await Dispatcher.InvokeAsync(
-                        () => CommitPendingResizeAsync(size.width, size.height, generation, token)).Task.Unwrap();
+                        () => CommitPendingResizeAsync(width, height, generation, token)).Task.Unwrap();
                 }
                 catch { }
             });
@@ -3348,7 +3264,7 @@ namespace SoulLink.Controls
                 var input = new SessionInput(relay) { Sensitivity = 1.0 };
                 LookSensitivity = App.Config.Settings.LookSensitivity > 0
                     ? App.Config.Settings.LookSensitivity
-                    : 4.0;
+                    : AppSettings.DefaultLookSensitivity;
 
                 // 先设远端尺寸，再按物理视口算比例
                 input.Mapper.RemoteWidth = relay.ScreenWidth;
@@ -3357,7 +3273,7 @@ namespace SoulLink.Controls
                 input.Activity += (i, text) => InputActivity?.Invoke(this, text);
                 input.Relay.HotkeyPressed += (_, key) =>
                 {
-                    try { Dispatcher.BeginInvoke(new Action(OnRelayHotkey)); } catch { }
+                    try { OnRelayHotkey(input, key); } catch { }
                 };
 
                 // ★ 通道断开后自动重建。
@@ -3375,12 +3291,13 @@ namespace SoulLink.Controls
                         Dispatcher.BeginInvoke(new Action(() =>
                         {
                             if (!ReferenceEquals(Input, input)) return;
+                            if (_captured) ReleaseCapture("相对输入通道断开");
                             ScheduleInputRebuild("通道断开");
                         }));
                     }
                     catch { }
                 };
-                SyncMapperViewport();
+                RefreshViewport();
 
                 // 等画面真正稳定再探测。刚连上时远端桌面还没切过来，
                 // 立刻探测会误判成「不可交互」（实测）。
@@ -3514,6 +3431,15 @@ namespace SoulLink.Controls
             var old = Input;
             Input = null;
             _inputUsable = false;
+            if (old != null)
+            {
+                void ReleaseStoppedCapture()
+                {
+                    if (ReferenceEquals(_captureInput, old)) ReleaseCapture("相对输入通道关闭");
+                }
+                if (Dispatcher.CheckAccess()) ReleaseStoppedCapture();
+                else Dispatcher.InvokeAsync(ReleaseStoppedCapture, System.Windows.Threading.DispatcherPriority.Input);
+            }
 
             // 从全局注册表注销，避免自动化流程拿到已断开的通道
             try { if (CurrentSessionId > 0) RelayClient.Unregister(CurrentSessionId); } catch { }
@@ -3537,20 +3463,16 @@ namespace SoulLink.Controls
         /// 不能用 ActualWidth（DIP）：本机 150% DPI 下会小 1/3，
         /// 换算出来的远端坐标就整体偏大 → 点击位置向右下偏移。
         /// </summary>
-        private void SyncMapperViewport()
+        private void SyncMapperViewport(int width, int height)
         {
             var input = Input;
             if (input == null) return;
 
-            var rect = ViewportScreenRect();
-            if (rect == null) return;
-            var r = rect.Value;
-
             int remoteW = input.Mapper.RemoteWidth > 0 ? input.Mapper.RemoteWidth : 1280;
             int remoteH = input.Mapper.RemoteHeight > 0 ? input.Mapper.RemoteHeight : 720;
 
-            input.Mapper.Update(remoteW, remoteH, r.width, r.height);
-            Debug("坐标视口(物理像素)=" + r.width + "x" + r.height
+            input.Mapper.Update(remoteW, remoteH, width, height);
+            if (VerboseLog) Debug("坐标视口(物理像素)=" + width + "x" + height
                   + " 远端=" + remoteW + "x" + remoteH + " · " + input.Mapper.Describe());
         }
 
@@ -3673,23 +3595,8 @@ namespace SoulLink.Controls
         /// <summary>画面尺寸变化时同步坐标换算。</summary>
         public void RefreshViewport()
         {
-            if (_fullScreenViewportPending) return;
-            var input = Input;
-            if (input == null) return;
-
-            // 尺寸变化后立即重算（用物理像素）
-            var rect = ViewportScreenRect();
-            if (rect != null)
-            {
-                var r = rect.Value;
-                int rw = input.Mapper.RemoteWidth > 0 ? input.Mapper.RemoteWidth : 1280;
-                int rh = input.Mapper.RemoteHeight > 0 ? input.Mapper.RemoteHeight : 720;
-                // 拉伸（含 EnableZoom 后的放大铺满）都是全幅 ↔ 全幅的线性映射，
-                // 与缩放系数无关，按视口全尺寸换算即可。
-                input.Mapper.Update(rw, rh, r.width, r.height);
-            }
-
-            SyncMapperViewport();
+            if (!_fullScreenViewportPending && Input != null && ViewportScreenRect() is { } rect)
+                SyncMapperViewport(rect.width, rect.height);
         }
 
         /// <summary>鼠标在画面内的位置 → 远端坐标。</summary>
@@ -3703,6 +3610,7 @@ namespace SoulLink.Controls
         public void Disconnect()
         {
             System.Threading.Interlocked.Increment(ref _connectionGeneration);
+            _fileDropSession = null;
             ReleaseCapture("断开画面");
             UninstallMouseHook();
             _ = StopInputAsync();
@@ -3730,6 +3638,9 @@ namespace SoulLink.Controls
         {
             if (_disposed) return;
             _disposed = true;
+            DetachExperimentalRdp();
+            RdpFileDropPortal.SetRegistered(this, false);
+            DetachFileDropEvents();
             try { _resizeDebounceCts?.Cancel(); } catch { }
             try { _resizeDebounceCts?.Dispose(); } catch { }
             _resizeDebounceCts = null;
@@ -3739,10 +3650,8 @@ namespace SoulLink.Controls
             // ★ P0-3：释放自动恢复订阅（TickHub 句柄），销毁的 Console 不再复检。
             StopAutoResumeWatch();
             ReleaseCapture("释放控制台");
-            ReleaseInjectedButtonsAsync();   // 兜底：即使 ReleaseCapture 提前返回也要释放
             UninstallMouseHook();
             DetachOwnerWindow();
-            ResetLookQueue();
             _ = StopInputAsync();
             try
             {

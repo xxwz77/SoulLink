@@ -175,6 +175,8 @@ namespace SoulLink.Models
                 "触发即截取目标会话当前画面，存进「录制回放」目录",
                 "\uE722",
                 P("trigger", "触发标签", "", hint: "拼在文件夹名末尾，留空则只写时间", required: false));
+            D(FlowNodeType.ActSendQqScreenshot, FlowNodeKind.Action, "发送 QQ 截图",
+                "截取目标会话画面，发送给此会话已配置的 QQ 截图接收人", "\uE722");
 
             D(FlowNodeType.ActSaveRecording, FlowNodeKind.Action, "保存录像",
                 "保存触发时刻前 N 秒 + 后 N 秒的画面（N 不超过保留时长的一半）",

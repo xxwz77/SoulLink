@@ -194,11 +194,13 @@ namespace SoulLink.Views
         private Account? FindActionAccount()
         {
             var accounts = AccountScope.Accounts();
+            if (_managedActionAccountId == QuickActionPlan.PrimaryId) return ActionEditorWindow.PrimaryAccount;
             if (_managedActionAccountId is { } id) return accounts.FirstOrDefault(account => account.Id == id);
             if (SessionList.SelectedItem is not SessionVm session) return null;
 
             string user = SessionService.BareName(session.Session.UserName);
             if (string.IsNullOrWhiteSpace(user)) return null;
+            if (session.Session.IsConsoleSession && AccountScope.IsPrimaryUser(user)) return ActionEditorWindow.PrimaryAccount;
             var matches = accounts.Where(account => !string.IsNullOrWhiteSpace(account.Id) &&
                 string.Equals(SessionService.BareName(account.UserName), user, StringComparison.OrdinalIgnoreCase))
                 .Take(2).ToArray();
@@ -207,7 +209,7 @@ namespace SoulLink.Views
 
         private bool CanManageAction(ActionItem action)
             => FindActionAccount() is { } account &&
-                action.AccountId == account.Id && App.Config.Actions.Contains(action);
+                ActionEditorWindow.TargetsOwner(action, account, App.Config) && App.Config.Actions.Contains(action);
 
         private bool SelectManagedActionSession()
         {
@@ -228,7 +230,8 @@ namespace SoulLink.Views
             string? keepId = (ActionList.SelectedItem as ActionVm)?.Model.Id;
             _actions.Clear();
             if (account != null)
-                foreach (var action in config.Actions.Where(action => action?.AccountId == account.Id))
+                foreach (var action in config.Actions.Where(action =>
+                    action != null && ActionEditorWindow.TargetsOwner(action, account, config)))
                     _actions.Add(new ActionVm(action));
 
             ActionHeading.Text = account == null ? "快捷动作" : $"快捷动作 · {account.Caption}";
@@ -1012,10 +1015,13 @@ namespace SoulLink.Views
                                 }
 
                                 // ③ 路线 / 进度（三种格式都由 RouteDisplay 统一处理）
-                                string routeLine = st.RouteDisplay;
-                                if (!string.IsNullOrEmpty(st.EtaDisplay))
-                                    routeLine += (routeLine == "—" ? "" : "  ·  ") + st.EtaDisplay;
-                                if (routeLine == "—") routeLine = "";
+                                string route = st.RouteDisplay;
+                                string routeLine = route == "—" ? "" : route;
+                                string estimate = st.EtaDisplay;
+                                if (estimate.Length > 0)
+                                    routeLine += (routeLine.Length == 0 ? "" : "  ·  ") + estimate;
+                                BgiRuntimeStatus.RefreshVisible(accountState);
+                                routeLine = AppendTaskElapsed(routeLine, accountState);
                                 if (row.Line3 != null)
                                 {
                                     if (row.Line3.Text != routeLine) row.Line3.Text = routeLine;
@@ -1586,6 +1592,13 @@ namespace SoulLink.Views
         /// <summary>当前状态面板对应的用户名。</summary>
         private string _currentStatusUser = "";
 
+        private static string AppendTaskElapsed(string text, AccountState? state)
+        {
+            string elapsed = BgiLogCenter.TaskElapsedForDisplay(state);
+            if (elapsed.Length == 0) return text;
+            return (text.Length == 0 ? "" : text + Environment.NewLine) + "当前任务累计运行时间 " + elapsed;
+        }
+
         private void ApplyStatusToUi()
         {
             try
@@ -1644,7 +1657,8 @@ namespace SoulLink.Views
                     SetText(StatusRound, string.IsNullOrWhiteSpace(_bgiStatus.SafeRoundDisplay)
                         ? "—" : _bgiStatus.SafeRoundDisplay);
                     SetText(StatusRoute, _bgiStatus.RouteDisplay);
-                    SetText(StatusEta, _bgiStatus.EtaDisplay);
+                    BgiRuntimeStatus.RefreshVisible(stStop);
+                    SetText(StatusEta, AppendTaskElapsed(_bgiStatus.EtaDisplay, stStop));
                 }
 
                 // 今日报错：只显示错误/失败（纯警告太多，不占版面）
@@ -1875,14 +1889,14 @@ namespace SoulLink.Views
             try
             {
                 LogBus.Write(LogLevel.Run, "执行「" + action.Name + "」");
-                var result = await Task.Run(() => ActionService.ExecuteAsync(action, App.Config));
+                var result = await Task.Run(() => ActionService.ExecuteQuickActionAsync(action, App.Config));
                 LogBus.Write(result.Ok ? LogLevel.Ok : LogLevel.Error, result.Message,
                     result.Command + Environment.NewLine + "耗时 " + result.ElapsedMs + " ms");
 
                 if (showRunHint && CanManageAction(action))
                     SetRunHint((result.Ok ? "✓ " : "✕ ") + action.Name + " · " + result.Message, result.Ok);
 
-                if (result.Ok && action.Kind != ActionKind.Launch)
+                if (QuickActionPlan.IsBatch(action) || result.Ok && action.Kind != ActionKind.Launch)
                     RefreshSessions();
                 return (result.Ok, result.Message);
             }
@@ -1976,6 +1990,7 @@ namespace SoulLink.Views
                         target.StopBgiFirst = dlg.Result.StopBgiFirst;
                         target.CloseGenshin = dlg.Result.CloseGenshin;
                         target.StopWaitSeconds = dlg.Result.StopWaitSeconds;
+                        target.Steps = dlg.Result.Steps;
                     }
                     else
                     {
@@ -2457,7 +2472,10 @@ namespace SoulLink.Views
         private void DeleteAction_Click(object sender, RoutedEventArgs e)
         {
             if (sender is not Button { Tag: ActionVm vm } || !CanManageAction(vm.Model)) return;
-            var r = MessageBox.Show("确定删除动作「" + vm.Model.Name + "」？", "SoulLink",
+            string prompt = QuickActionPlan.IsBatch(vm.Model)
+                ? $"确定删除整个快捷动作「{vm.Model.Name}」及其 {vm.Model.Steps.Count} 项任务？"
+                : $"确定删除动作「{vm.Model.Name}」？";
+            var r = MessageBox.Show(prompt, "SoulLink",
                 MessageBoxButton.OKCancel, MessageBoxImage.Question);
             if (r != MessageBoxResult.OK || !CanManageAction(vm.Model) || !App.Config.Actions.Remove(vm.Model)) return;
             ConfigStore.Save(App.Config);
@@ -2467,6 +2485,11 @@ namespace SoulLink.Views
         private void BrowseExe_Click(object sender, RoutedEventArgs e)
         {
             if (ActionList.SelectedItem is not ActionVm vm) return;
+            if (QuickActionPlan.IsBatch(vm.Model))
+            {
+                ShowManagedActionEditor(vm.Model);
+                return;
+            }
             var dlg = new Microsoft.Win32.OpenFileDialog
             {
                 Title = "选择目标程序（路径必须是目标用户那边也存在的路径）",
@@ -2516,7 +2539,9 @@ namespace SoulLink.Views
         public string Name => Model.Name;
         public string AccessibleName => $"执行快捷动作，{Name}";
 
-        public string ExeName => string.IsNullOrWhiteSpace(Model.ExePath) ? "未设置程序" : Path.GetFileName(Model.ExePath);
+        public string ExeName => QuickActionPlan.IsBatch(Model)
+            ? $"{QuickActionPlan.Targets(Model).Distinct().Count()} 个目标 · {Model.Steps.Count} 项任务"
+            : string.IsNullOrWhiteSpace(Model.ExePath) ? "未设置程序" : Path.GetFileName(Model.ExePath);
 
         public string Icon
         {
@@ -2535,6 +2560,7 @@ namespace SoulLink.Views
         {
             get
             {
+                if (QuickActionPlan.IsBatch(Model)) return "批量";
                 switch (Model.Kind)
                 {
                     case ActionKind.Close: return "关闭";

@@ -1,0 +1,115 @@
+using System;
+using System.Windows;
+using System.Windows.Controls;
+using SoulLink.Plugins;
+using SoulLink.Services;
+
+namespace SoulLink.Views;
+
+public sealed class MiyousheModulePage : UserControl
+{
+    private readonly Button _domestic;
+    private readonly Button _overseas;
+    private readonly ContentControl _host = new();
+    private readonly StackPanel _tabs = new() { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 12) };
+    private FrameworkElement? _view;
+    private IOfficialDataModule? _module;
+    private string _region = "cn";
+    private bool _active;
+
+    public MiyousheModulePage()
+    {
+        var root = new DockPanel { Margin = new Thickness(22, 12, 22, 0) };
+        var heading = new TextBlock
+        {
+            Text = "米游社",
+            FontSize = 34,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 12)
+        };
+        heading.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+        DockPanel.SetDock(heading, Dock.Top);
+        root.Children.Add(heading);
+        _domestic = AddTab("米游社国服", "cn");
+        _overseas = AddTab("HoYoLAB 国际服", "os");
+        DockPanel.SetDock(_tabs, Dock.Top);
+        root.Children.Add(_tabs);
+        _host.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        _host.VerticalContentAlignment = VerticalAlignment.Stretch;
+        root.Children.Add(_host);
+        Content = root;
+    }
+
+    private Button AddTab(string name, string region)
+    {
+        var button = new Button { Content = name, Margin = new Thickness(0, 0, 8, 0) };
+        button.SetResourceReference(StyleProperty, "GhostButton");
+        button.Click += (_, _) => SelectRegion(region);
+        _tabs.Children.Add(button);
+        return button;
+    }
+
+    internal void SelectRegion(string region)
+    {
+        if (MiyousheModules.GetActive(region) == null) return;
+        _region = region;
+        RefreshModules();
+    }
+
+    internal void OnPageActivated()
+    {
+        _active = true;
+        RefreshModules();
+    }
+
+    internal void OnPageDeactivated()
+    {
+        _active = false;
+        DetachModule();
+    }
+
+    internal void RefreshModules()
+    {
+        if (!_active) return;
+        var domestic = MiyousheModules.GetActive("cn");
+        var overseas = MiyousheModules.GetActive("os");
+        _tabs.Visibility = domestic != null && overseas != null ? Visibility.Visible : Visibility.Collapsed;
+        var selected = _region == "os" ? overseas : domestic;
+        if (selected == null)
+        {
+            _region = domestic != null ? "cn" : "os";
+            selected = domestic ?? overseas;
+        }
+        _domestic.SetResourceReference(ForegroundProperty, _region == "cn" ? "DesktopAccent" : "TextPrimary");
+        _overseas.SetResourceReference(ForegroundProperty, _region == "os" ? "DesktopAccent" : "TextPrimary");
+
+        if (ReferenceEquals(_module, selected)) return;
+        DetachModule();
+        if (selected == null) return;
+        try
+        {
+            _view = DesktopPlugins.CreateModuleView(selected);
+            _module = selected;
+            _host.Content = _view;
+            selected.SetLobbyViewActive(_view, true);
+        }
+        catch (Exception ex)
+        {
+            App.AppendErrorLog("MiyousheModulePage.Open", ex);
+            DetachModule();
+            _host.Content = "暂时无法打开这个模块，请在模块仓库检查运行状态。";
+        }
+    }
+
+    private void DetachModule()
+    {
+        var view = _view;
+        var module = _module;
+        _view = null;
+        _module = null;
+        _host.Content = null;
+        if (view == null || module == null) return;
+        try { module.SetLobbyViewActive(view, false); }
+        catch (Exception ex) { App.AppendErrorLog("MiyousheModulePage.Close", ex); }
+    }
+}

@@ -12,9 +12,10 @@ internal static class WorkbenchCopyMenu
     internal static void Populate(ContextMenu menu, FrameworkElement placement, string kind, string id, Action refresh,
         Func<Account, AppConfig, bool>? canManage = null)
     {
-        canManage ??= AccountScope.IsAllowed;
+        canManage ??= (account, config) => account.Id == QuickActionPlan.PrimaryId || AccountScope.IsAllowed(account, config);
         var config = App.Config;
-        var preview = WorkbenchCopyService.Preview(config, kind, id, account => canManage(account, config));
+        var primary = kind == "action" ? ActionEditorWindow.PrimaryAccount : null;
+        var preview = WorkbenchCopyService.Preview(config, kind, id, account => canManage(account, config), primary);
         var copy = new MenuItem { Header = "复制到会话", IsEnabled = preview.Ok && preview.Targets.Any() };
         menu.Items.Clear();
         menu.Items.Add(copy);
@@ -42,7 +43,7 @@ internal static class WorkbenchCopyMenu
 
                 var current = App.Config;
                 var result = WorkbenchCopyService.Copy(current, kind, id, target.Id, preview.Revision, preview.MultipleSessions,
-                    account => canManage(account, current));
+                    account => canManage(account, current), primary);
                 if (!result.Ok)
                 {
                     ThemedMessage.Error(owner, "复制失败", result.Message);

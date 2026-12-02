@@ -24,7 +24,7 @@
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <SatelliteResourceLanguages>zh-CN;en-US</SatelliteResourceLanguages>
     <NoWarn>$(NoWarn);CA1416;CS8618;CS1591;CS0649;CS8632</NoWarn>
-    <Version>1.0.16</Version>
+    <Version>1.0.18</Version>
     <FileVersion>$(Version).0</FileVersion>
     <AssemblyVersion>$(Version).0</AssemblyVersion>
     <AssemblyTitle>SoulLink 任务编辑服务</AssemblyTitle>
@@ -39,6 +39,7 @@
     <Compile Include="ServiceKey.cs" />
     <Compile Include="ManagedWebAuthentication.cs" />
     <Compile Include="../../Services/WebAccessPolicy.cs" Link="WebAccessPolicy.cs" />
+    <Compile Include="../../Services/LocalWebPeer.cs" Link="LocalWebPeer.cs" />
     <Compile Include="Compression.cs" />
     <Compile Include="Pages.cs" />
     <Compile Include="ReverseProxy.cs" />

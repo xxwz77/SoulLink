@@ -30,9 +30,9 @@ namespace SoulLink.Services
     internal static class MoraClassifier
     {
         // ── 规则版本与规则表（数据驱动：调档位改这里，不动采集代码）────────
-        /// <summary>当前规则 v4.2：action 击杀前置过滤 + v4.1 的 single_morale 数值规则。</summary>
-        internal const int RuleVersion = 42;   // 展示层可格式化为 "4.2"
-        internal const int PreviousRuleVersion = 41;
+        /// <summary>v4.3 结合地图追踪、战斗进度与联机证据归属击杀流水。</summary>
+        internal const int RuleVersion = 43;
+        internal const int PreviousRuleVersion = 42;
 
         /// <summary>精英档位；800 虽仅 55/86641=0.06%，极稀有但合法，绝不能删。</summary>
         internal static readonly long[] EliteTierSet = { 200, 400, 600, 800, 1200, 3000 };
@@ -104,7 +104,7 @@ namespace SoulLink.Services
 
         /// <summary>归属枚举字符串。</summary>
         internal const string
-            AttrProject = "project",          // 项目级（group_name+project_name，高置信）
+            AttrProject = "project",          // 配置组或执行记录项目级归属
             AttrRoute = "route",              // 路线文件级（低置信，分钟窗口）
             AttrUnattributed = "unattributed"; // 匹配不上，保留原始记录
         // ── v4.1 数值纯函数保留作对照；v4.2 生产统一带 action 前置过滤 ──────
@@ -293,7 +293,7 @@ CREATE TABLE IF NOT EXISTS my_mora_summary(
         /// <summary>
         /// 对某账号（可选限制时间范围）跑一轮分类。步骤：
         ///   ① 读 my_ledger_entry 原始行（kind=2 摩拉）；
-        ///   ② 读 BGI ExecutionRecords 项目窗 + 日志路线窗（若可解析）；
+        ///   ② 读 BGI ExecutionRecords 项目窗和数据中心的逐笔击杀路线归属；
         ///   ③ 逐条 ClassifyWithFallback + 两档归属；
         ///   ④ INSERT OR REPLACE my_mora_class（同 rule_version 幂等；其他版本结果不动）；
         ///   ⑤ 重算该账号该版本全部 my_mora_summary（先删后写，程序算好查询零减法）。
@@ -302,13 +302,21 @@ CREATE TABLE IF NOT EXISTS my_mora_summary(
         internal static async Task<MoraClassRunResult> ClassifyAsync(string account,
             CancellationToken ct = default)
         {
-            var (projects, routes) = await Task.Run(() => BuildWindows(account), ct).ConfigureAwait(false);
-            return await MiyousheStore.Shared.RunAsync(db => ClassifyCore(db, account, projects, routes),
+            if (WindowSourceForTest is { } fixtures)
+            {
+                var (fixtureProjects, fixtureRoutes) = await Task.Run(() => fixtures(account), ct).ConfigureAwait(false);
+                return await MiyousheStore.Shared.RunAsync(db => ClassifyCore(db, account, fixtureProjects, null, fixtureRoutes),
+                    MoraClassRunResult.Failed, ct).ConfigureAwait(false);
+            }
+            var projects = await Task.Run(() => BuildProjectWindows(account), ct).ConfigureAwait(false);
+            var routes = await DailyMoraLedger.QueryDiagnosticKillsAsync(account, ct).ConfigureAwait(false);
+            return await MiyousheStore.Shared.RunAsync(db => ClassifyCore(db, account, projects, routes, null),
                 MoraClassRunResult.Failed, ct).ConfigureAwait(false);
         }
 
         private static MoraClassRunResult ClassifyCore(SqliteConnection db, string account,
-            IReadOnlyList<ProjectWindow> projects, IReadOnlyList<RouteWindow> routes)
+            IReadOnlyList<ProjectWindow> projects, IReadOnlyDictionary<long, DailyMoraLedger.KillAssignment>? routes,
+            IReadOnlyList<RouteWindow>? fixtureRoutes)
         {
             long started = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             if (!EnsureTables(db)) return MoraClassRunResult.Failed;
@@ -344,20 +352,43 @@ FROM my_ledger_entry WHERE account=$a AND kind=2 ORDER BY COALESCE(ts_ms,0),rowi
                 string g = "", p = "", rn = "";
 
                 // 非击杀事实保留 non_kill，但不进入击杀路线/项目归属。
-                if (category != CatNonKill && e.ts.HasValue && e.singleUid && e.uid.Length > 0)
+                if (category != CatNonKill && e.ts.HasValue && e.uid.Length > 0)
                 {
-                    string pAttr = AttributeProject(projects, e.ts.Value, out var pw, out string pConf);
-                    if (pw != null) { g = pw.GroupName; p = pw.ProjectName; }
-                    string rAttr = AttributeRoute(routes, e.ts.Value, out var rw, out string rConf, out string rMark);
-                    if (rw != null)
+                    if (e.singleUid && AttributeProject(projects, e.ts.Value, out var project, out string pConf) == AttrProject)
                     {
-                        rn = rw.RouteName;
-                        if (g.Length == 0) g = rw.GroupName;
+                        attr = AttrProject;
+                        conf = pConf;
+                        g = project?.GroupName ?? "";
+                        p = project?.ProjectName ?? "";
                     }
-                    // 归属优先路线档；路线档失败则项目档；都失败 unattributed
-                    if (rAttr == AttrRoute) { attr = AttrRoute; conf = rConf; }
-                    else if (pAttr == AttrProject) { attr = AttrProject; conf = pConf; mark = rMark; }
-                    else { attr = AttrUnattributed; conf = "none"; mark = rMark; }
+                    if (fixtureRoutes != null && e.singleUid)
+                    {
+                        if (AttributeRoute(fixtureRoutes, e.ts.Value, out var fixtureRoute, out string rConf, out mark) == AttrRoute)
+                        {
+                            attr = AttrRoute;
+                            conf = rConf;
+                            rn = fixtureRoute?.RouteName ?? "";
+                            if (g.Length == 0) g = fixtureRoute?.GroupName ?? "";
+                        }
+                    }
+                    else if (routes?.TryGetValue(e.rowid, out var route) == true)
+                    {
+                        mark = route.Mark;
+                        if (route.RouteName.Length > 0)
+                        {
+                            attr = AttrRoute;
+                            conf = route.Confidence;
+                            rn = route.RouteName;
+                            g = route.GroupName;
+                        }
+                        else if (route.GroupName.Length > 0)
+                        {
+                            if (!string.Equals(g, route.GroupName, StringComparison.Ordinal)) p = "";
+                            attr = AttrProject;
+                            conf = route.Confidence;
+                            g = route.GroupName;
+                        }
+                    }
                 }
 
                 // 路线名只在 600 细分用（v4.1：路线名降级为可选信号）
@@ -504,26 +535,22 @@ VALUES($a,$u,$d,$rv,$g,$rn,$le,$e,$lm,$m,$uk,$nk,$rc,$krc,$tm);";
             }
             tx.Commit();
         }
-        // ── 窗口构建（文件 IO 只在这里，且经后台线程调用）─────────────────
+        // ── 项目窗口构建 ────────────────────────────────────────────────
 
         /// <summary>测试注入点：窗口来源可替换（不读真实文件）。</summary>
         internal static Func<string, (IReadOnlyList<ProjectWindow>, IReadOnlyList<RouteWindow>)>? WindowSourceForTest;
 
-        private static (IReadOnlyList<ProjectWindow>, IReadOnlyList<RouteWindow>) BuildWindows(string account)
+        private static IReadOnlyList<ProjectWindow> BuildProjectWindows(string account)
         {
-            if (WindowSourceForTest != null) return WindowSourceForTest(account);
             try
             {
                 string exe = BgiPathResolver.GetBoundPath(account);
                 string? dir = Path.GetDirectoryName(exe);
                 if (!string.IsNullOrWhiteSpace(dir))
-                {
-                    string logDir = Path.Combine(dir, "log");
-                    return (LoadProjectWindows(logDir), LoadRouteWindows(logDir));
-                }
+                    return LoadProjectWindows(Path.Combine(dir, "log"));
             }
             catch { }
-            return (Array.Empty<ProjectWindow>(), Array.Empty<RouteWindow>());
+            return Array.Empty<ProjectWindow>();
         }
 
         /// <summary>读 BGI ExecutionRecords/YYYYMMDD.json（项目窗，近 8 天）。</summary>
@@ -556,20 +583,6 @@ VALUES($a,$u,$d,$rv,$g,$rn,$le,$e,$lm,$m,$uk,$nk,$rc,$krc,$tm);";
                         });
                     }
                 }
-                catch { }
-            }
-            return result;
-        }
-
-        /// <summary>读 BGI 当日日志的路线窗（进入路线循环 → 脚本执行结束，近 2 天）。</summary>
-        private static List<RouteWindow> LoadRouteWindows(string dir)
-        {
-            var result = new List<RouteWindow>();
-            if (!Directory.Exists(dir)) return result;
-            foreach (string file in Directory.GetFiles(dir, "better-genshin-impact*.log")
-                         .OrderByDescending(f => f).Take(2))
-            {
-                try { result.AddRange(MoraRouteWindowScanner.Scan(file)); }
                 catch { }
             }
             return result;
@@ -630,6 +643,7 @@ VALUES($a,$u,$d,$rv,$g,$rn,$le,$e,$lm,$m,$uk,$nk,$rc,$krc,$tm);";
                 cmd.CommandText = @"SELECT entry_rowid,category,kill_count,attribution,confidence,attr_mark,
 group_name,project_name,route_name,entry_ts_ms,entry_day,entry_action,entry_single_mora,entry_count,entry_morale
 FROM my_mora_class WHERE account=$a AND rule_version=$rv AND COALESCE(entry_ts_ms,0)>=$c
+AND EXISTS(SELECT 1 FROM my_ledger_entry WHERE id=my_mora_class.entry_rowid)
 ORDER BY COALESCE(entry_ts_ms,0),entry_rowid LIMIT 20000;";
                 cmd.Parameters.AddWithValue("$a", account);
                 cmd.Parameters.AddWithValue("$rv", ruleVersion);
@@ -650,12 +664,16 @@ ORDER BY COALESCE(entry_ts_ms,0),entry_rowid LIMIT 20000;";
             {
                 if (!EnsureTables(db)) return Array.Empty<MoraSummaryRow>();
                 using var cmd = db.CreateCommand();
-                cmd.CommandText = @"SELECT account,game_uid,day,rule_version,group_name,route_name,
-legendary_elite,elite,legendary_minion,minion,unknown,non_kill,record_count,kill_record_count,total_morale
-FROM my_mora_summary WHERE account=$a AND rule_version=$rv AND day>=$d"
+                cmd.CommandText = @"SELECT account,game_uid,entry_day,rule_version,group_name,route_name,
+SUM(category='legendary_elite'),SUM(category='elite'),SUM(category='legendary_minion'),SUM(category='minion'),
+SUM(category='unknown'),SUM(category='non_kill'),COUNT(*),SUM(category NOT IN ('non_kill','unknown')),
+SUM(COALESCE(entry_morale,0))
+FROM my_mora_class WHERE account=$a AND rule_version=$rv AND entry_day>=$d
+AND EXISTS(SELECT 1 FROM my_ledger_entry WHERE id=my_mora_class.entry_rowid)"
                     + (string.IsNullOrEmpty(groupName) ? "" : " AND group_name=$g")
                     + (string.IsNullOrEmpty(routeName) ? "" : " AND route_name=$rn")
-                    + " ORDER BY day DESC,group_name,route_name LIMIT 20000;";
+                    + " GROUP BY account,game_uid,entry_day,rule_version,group_name,route_name"
+                    + " ORDER BY entry_day DESC,group_name,route_name LIMIT 20000;";
                 cmd.Parameters.AddWithValue("$a", account);
                 cmd.Parameters.AddWithValue("$rv", ruleVersion);
                 cmd.Parameters.AddWithValue("$d", CutoffDay(days));

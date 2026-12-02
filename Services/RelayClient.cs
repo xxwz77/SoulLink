@@ -36,14 +36,17 @@ namespace SoulLink.Services
         private Task? _sender;
         private readonly struct RelayRequest
         {
-            public RelayRequest(object payload, TaskCompletionSource<RelayResponse?> completion, int timeoutMs, bool noReply = false)
+            public RelayRequest(object payload, TaskCompletionSource<RelayResponse?> completion, int timeoutMs,
+                bool noReply = false, CancellationToken cancellationToken = default)
             {
                 Payload = payload; Completion = completion; TimeoutMs = timeoutMs; NoReply = noReply;
+                CancellationToken = cancellationToken;
             }
             public object Payload { get; }
             public TaskCompletionSource<RelayResponse?> Completion { get; }
             public int TimeoutMs { get; }
             public bool NoReply { get; }
+            public CancellationToken CancellationToken { get; }
         }
         private CancellationTokenSource? _cts;
         private volatile bool _disposed;
@@ -466,6 +469,24 @@ namespace SoulLink.Services
             catch (Exception ex) { return "校验管理员代理失败：" + ex.Message; }
         }
 
+        internal bool MatchesFileDropPeer(System.Security.Principal.SecurityIdentifier user, out uint processId)
+        {
+            processId = 0;
+            int agentPid = AgentPid;
+            var pipe = _pipe;
+            if (_disposed || !IsConnected || agentPid <= 0 || pipe == null) return false;
+            try
+            {
+                if (!BgiQueuePipe.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint peer) || peer != agentPid)
+                    return false;
+                var identity = BrokerSecurity.InspectProcess(agentPid);
+                if (identity.SessionId != SessionId || identity.Sid != user.Value) return false;
+                processId = peer;
+                return true;
+            }
+            catch { return false; }
+        }
+
         private async Task<bool> AcceptEventsAsync(int timeoutMs, CancellationToken ct)
         {
             try
@@ -552,33 +573,39 @@ namespace SoulLink.Services
         };
 
         /// <summary>发一条指令并等待回复。未连接返回 null。</summary>
-        public async Task<RelayResponse?> SendAsync(object request, int timeoutMs = 4000)
+        public Task<RelayResponse?> SendAsync(object request, int timeoutMs = 4000)
+            => SendAsync(request, timeoutMs, CancellationToken.None);
+
+        private async Task<RelayResponse?> SendAsync(object request, int timeoutMs, CancellationToken ct)
         {
             if (_disposed || !IsConnected || _cts == null) return null;
             var completion = new TaskCompletionSource<RelayResponse?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var item = new RelayRequest(request, completion, timeoutMs);
+            var item = new RelayRequest(request, completion, timeoutMs, cancellationToken: ct);
             try
             {
                 // 队列满时短暂背压，调用方不等待网络响应；不会无限创建读任务。
-                using var timeout = new CancellationTokenSource(Math.Min(timeoutMs, 150));
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(Math.Min(timeoutMs, 150));
                 await _requests.Writer.WriteAsync(item, timeout.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                LogBus.Warn("注入队列已满，丢弃控制请求", "会话 " + SessionId);
+                if (!ct.IsCancellationRequested)
+                    LogBus.Warn("注入队列已满，丢弃控制请求", "会话 " + SessionId);
                 return null;
             }
-            using var responseTimeout = new CancellationTokenSource(timeoutMs + 250);
+            using var responseTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            responseTimeout.CancelAfter(timeoutMs + 250);
             try { return await completion.Task.WaitAsync(responseTimeout.Token).ConfigureAwait(false); }
             catch (OperationCanceledException) { return null; }
         }
 
         /// <summary>
-        /// 单向发送（fire-and-forget）：写一行后**不读回复**，立即返回。
+        /// 单向发送：完成管道写入后返回，无需等待代理回复。
         ///
         /// ★ 为什么 moverel 要用它：位移是连续流，等一条 45~64ms 的回复既无意义
         ///   又拉低了有效注入频率（20ms 节流下，串行等待意味着实际最高 ~15Hz）。
-        ///   去掉等待后单条 moverel 的开销只剩一次 WriteLineAsync 到管道缓冲。
+        ///   单条 moverel 只等待 WriteLineAsync 把数据写入管道缓冲。
         ///
         /// ★ 语义安全：请求必须带 NoReply=true（代理据此不回写），
         ///   否则代理写的回复会堆在管道里、错位污染下一条指令的回复。
@@ -588,25 +615,35 @@ namespace SoulLink.Services
         ///   排在它前面的请求回复会先被读走，之后才轮到它写；它写完后下一轮
         ///   请求照常 write→read，通道不会错位。
         /// </summary>
-        public async Task SendAsyncNoReply(object request, int timeoutMs = 4000)
+        public async Task<bool> SendAsyncNoReply(object request, int timeoutMs = 4000,
+            CancellationToken cancellationToken = default)
         {
-            if (_disposed || !IsConnected || _cts == null || _writer == null) return;
+            if (_disposed || !IsConnected || _cts == null || _writer == null) return false;
             var payload = new Dictionary<string, object?>();
             foreach (var p in request.GetType().GetProperties())
                 payload[p.Name] = p.GetValue(request);
             payload["NoReply"] = true;
 
             var completion = new TaskCompletionSource<RelayResponse?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var item = new RelayRequest(payload, completion, timeoutMs, noReply: true);
+            var item = new RelayRequest(payload, completion, timeoutMs,
+                noReply: true, cancellationToken: cancellationToken);
             try
             {
-                using var timeout = new CancellationTokenSource(Math.Min(timeoutMs, 150));
-                await _requests.Writer.WriteAsync(item, timeout.Token).ConfigureAwait(false);
+                using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                {
+                    timeout.CancelAfter(Math.Min(timeoutMs, 150));
+                    await _requests.Writer.WriteAsync(item, timeout.Token).ConfigureAwait(false);
+                }
+                // 只等管道写入，让上游在阻塞时继续合并位移，避免积压成几百条旧移动。
+                return (await completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false))?.Ok == true;
             }
             catch (OperationCanceledException)
             {
-                LogBus.Warn("注入队列已满，丢弃单向请求", "会话 " + SessionId);
+                if (!cancellationToken.IsCancellationRequested)
+                    LogBus.Warn("注入队列已满，丢弃单向请求", "会话 " + SessionId);
+                return false;
             }
+            catch (ChannelClosedException) { return false; }
         }
 
         private async Task ProcessRequestsAsync()
@@ -615,7 +652,8 @@ namespace SoulLink.Services
             {
                 await foreach (var item in _requests.Reader.ReadAllAsync().ConfigureAwait(false))
                 {
-                    if (_disposed || !IsConnected || _writer == null || _reader == null)
+                    if (item.CancellationToken.IsCancellationRequested || _disposed || !IsConnected ||
+                        _writer == null || _reader == null)
                     {
                         item.Completion.TrySetResult(null);
                         continue;
@@ -669,6 +707,10 @@ namespace SoulLink.Services
 
         // ── 便捷方法 ─────────────────────────────────────────────────────────
 
+        internal Task<RelayResponse?> BeginFileDropAsync(string endpoint, System.Security.Principal.SecurityIdentifier user,
+            int x, int y, CancellationToken ct)
+            => SendAsync(new { Cmd = "rdpFileDrop", X = x, Y = y, DropEndpoint = endpoint, DropUserSid = user.Value, DropSessionId = SessionId }, 4000, ct);
+
         public Task<RelayResponse?> MoveAsync(int x, int y)
             => SendAsync(new { Cmd = "move", X = x, Y = y });
 
@@ -676,8 +718,8 @@ namespace SoulLink.Services
             => SendAsync(new { Cmd = "moverel", Dx = dx, Dy = dy });
 
         /// <summary>moverel 单向发送：不等待回复（转视角高频位移专用）。</summary>
-        public Task MoveRelNoReplyAsync(int dx, int dy)
-            => SendAsyncNoReply(new { Cmd = "moverel", Dx = dx, Dy = dy });
+        public Task<bool> MoveRelNoReplyAsync(int dx, int dy, CancellationToken cancellationToken = default)
+            => SendAsyncNoReply(new { Cmd = "moverel", Dx = dx, Dy = dy }, cancellationToken: cancellationToken);
 
         /// <summary>
         /// 定位 + 点击，**一次往返完成**。

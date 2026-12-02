@@ -72,13 +72,16 @@ namespace SoulLink.Services
             public string LogFile = "";
             public string MissingPath = "";
             public readonly object StepGate = new();
-            public long Cursor;
+            public readonly BgiLogReadCursor ReadCursor = new();
+            public long Cursor => ReadCursor.Offset;
+            public string SourceIdentity = "";
+            public string SourceFingerprint = "";
+            public PendingIngest? PendingIngest;
+            public bool NotifyFileChanged;
+            public bool RescanFromStart;
+            public string RestoreIngestState = "";
             public long FileLength;
             public DateTime LastWrite = DateTime.MinValue;
-
-            /// <summary>上一行没写完的残字节（等下次补齐再解析）。</summary>
-            public byte[] Pending = new byte[64 * 1024];
-            public int PendingLen;
 
             /// <summary>
             /// 该账号日志文件的 FileSystemWatcher（事件驱动）。
@@ -142,11 +145,13 @@ namespace SoulLink.Services
             public BgiStatus Status = new();
             public BgiSessionProgress? SessionProgress;
             public string StatusSourceFile = "";
+            public BgiSessionProgress? PausedTask;
 
             public void ClearSessionStatus()
             {
                 Status = new BgiStatus();
                 StatusSourceFile = "";
+                Volatile.Write(ref PausedTask, null);
                 Volatile.Write(ref SessionProgress, null);
             }
 
@@ -202,23 +207,14 @@ namespace SoulLink.Services
                 GroupRevision++;
                 LogFile = file;
                 LogStream.Reset();
-                // ★ t45 断点续传：换文件/新文件时从持久化游标继续，而不是从 0 重扫。
-                //   首次见到该文件（无持久化记录）LoadCursor 返回 -1 → 落回 0。
-                long persisted = IngestCursorStore.LoadCursor(AccountId, file);
-                Cursor = persisted >= 0 ? persisted : 0;
-                ResumedFile = persisted > 0;
-                // ★ t52：持久化游标 > 0 意味着「本次启动不会全量重扫」，标记并计数（可观测）。
-                //   注意：Primed 仍置 false，因为 Tracker 内存状态确需重建，但重建走 SQLite 而非日志扫描。
-                if (persisted > 0 && !SkippedRescan)
-                {
-                    SkippedRescan = true;
-                    SkippedRescanBytes = persisted;
-                    Interlocked.Increment(ref _skippedRescanCount);
-                    Interlocked.Add(ref _skippedRescanTotalBytes, persisted);
-                    LogBus.Ok("采集·跳过重扫", UserName + " 持久化游标 " + persisted + " 字节，启动不读历史日志");
-                }
+                SourceIdentity = "";
+                SourceFingerprint = "";
+                ReadCursor.Reset();
+                ResumedFile = false;
+                NotifyFileChanged = true;
+                RestoreIngestState = "";
                 FileLength = 0;
-                PendingLen = 0;
+                LastWrite = DateTime.MinValue;
                 // ★ 注意：CurrentGroup / OneDragon **不清空**。
                 //   用户要求：当前配置组做快照，跨天滚动时延续，出现新的才丢弃。
                 //   但如果它已经被"停止"标记清空过，这里保持空 —— 停止状态同样跨天延续。
@@ -248,6 +244,7 @@ namespace SoulLink.Services
                         RoundRunning = previous.RoundRunning
                     };
                     Status.InheritMapActivityFrom(previous);
+                    Status.InheritActiveTaskTimingFrom(previous);
                 }
                 else ClearSessionStatus();
                 StatusSourceFile = file;
@@ -256,9 +253,40 @@ namespace SoulLink.Services
                 // 行序号**不**归零：跨天滚动后新文件首行接着上一行的序号，
                 // 触点事件游标才不会被「同一天的文件重建」误判成回退。
                 _ = NextSeq;
-                if (ResumedFile && UserName.Length > 0)
-                    _ = SeedGroupsFromDbAsync(this, file, GroupRevision);
             }
+        }
+
+        private sealed class PendingIngest(string account, string path, RunRecordStore.IngestCheckpoint checkpoint,
+            RunRecordStore.IngestBatch batch, bool flushStatus)
+        {
+            private Task<bool> _write = RunRecordStore.CommitIngestAsync(account, path, checkpoint, batch);
+
+            internal bool TryComplete()
+            {
+                if (!_write.IsCompleted) return false;
+                if (!_write.IsCompletedSuccessfully || !_write.Result)
+                {
+                    if (RunRecordStore.IsHealthy)
+                        _write = RunRecordStore.CommitIngestAsync(account, path, checkpoint, batch);
+                    return false;
+                }
+
+                if (flushStatus)
+                    IngestCursorStore.Flush(account, path, checkpoint.Identity, checkpoint.Fingerprint,
+                        checkpoint.Offset, checkpoint.Length, checkpoint.WriteTicks, projectionOnly: true);
+                else
+                    IngestCursorStore.Advance(account, path, checkpoint.Identity, checkpoint.Fingerprint,
+                        checkpoint.Offset, checkpoint.Length, checkpoint.WriteTicks, projectionOnly: true);
+                return true;
+            }
+        }
+
+        private static bool FinishPendingIngest(ref PendingIngest? pending)
+        {
+            if (pending == null) return true;
+            if (!pending.TryComplete()) return false;
+            pending = null;
+            return true;
         }
 
         private static readonly Lock Sync = new();
@@ -271,6 +299,22 @@ namespace SoulLink.Services
         /// <summary>本次启动因持久化游标而免于全量读取的历史字节总数。</summary>
         public static long SkippedRescanTotalBytes => Interlocked.Read(ref _skippedRescanTotalBytes);
         private static long _skippedRescanTotalBytes;
+
+        internal static (int Accounts, long Bytes) ScopedSkippedRescans(IReadOnlySet<string> accountIds)
+        {
+            int count = 0;
+            long bytes = 0;
+            lock (Sync)
+            {
+                foreach (var entry in Entries.Values)
+                {
+                    if (!entry.SkippedRescan || !accountIds.Contains(entry.AccountId)) continue;
+                    count++;
+                    bytes += entry.SkippedRescanBytes;
+                }
+            }
+            return (count, bytes);
+        }
         private static Dictionary<int, BgiLogWatcher.Instance> _instances = new();
         private static DateTime _instancesAt = DateTime.MinValue;
 
@@ -336,7 +380,8 @@ namespace SoulLink.Services
                 try
                 {
                     var info = new FileInfo(file);
-                    if (info.Exists && info.Length != Interlocked.Read(ref entry.Cursor))
+                    if (info.Exists && (info.Length != entry.Cursor || info.LastWriteTime != entry.LastWrite ||
+                        Volatile.Read(ref entry.Dirty) != 0))
                         lock (entry.StepGate)
                             if (string.Equals(entry.LogFile, file, StringComparison.OrdinalIgnoreCase))
                                 changed = Pump(entry, new FileInfo(file));
@@ -422,6 +467,32 @@ namespace SoulLink.Services
             if (string.IsNullOrWhiteSpace(accountId)) return null;
             lock (Sync)
                 return Entries.TryGetValue(accountId, out var entry) ? Volatile.Read(ref entry.SessionProgress) : null;
+        }
+
+        internal static string TaskElapsedForDisplay(AccountState? state)
+            => state == null ? "" : TaskElapsedForDisplay(state, SessionProgressFor(state.AccountId),
+                BgiRuntimeStatus.ForDisplay(state));
+
+        internal static string TaskElapsedForDisplay(AccountState? state, BgiSessionProgress? progress,
+            BgiRuntimeStatus.Snapshot? runtime)
+        {
+            if (state is not { BgiRunning: true, BgiPid: > 0 } || progress == null || progress.ProcessId != state.BgiPid
+                || runtime is { Running: false } or { ExecutionStopRequested: true } || !progress.MatchesTask(runtime?.TaskName))
+                return "";
+
+            bool allowEstimate;
+            lock (Sync)
+            {
+                if (!Entries.TryGetValue(state.AccountId, out var entry) || entry.BgiPid != progress.ProcessId
+                    || !ReferenceEquals(Volatile.Read(ref entry.SessionProgress), progress)) return "";
+                // A paused task can still report its own elapsed time. A wall-clock estimate cannot account for a pause.
+                if (runtime is { TaskPaused: true } && progress.TaskStartedAt != DateTime.MinValue)
+                    Volatile.Write(ref entry.PausedTask, progress);
+                var paused = Volatile.Read(ref entry.PausedTask);
+                allowEstimate = runtime is { Running: true, TaskPaused: false } && (paused == null || paused.ProcessId != progress.ProcessId
+                    || paused.TaskStartedAt != progress.TaskStartedAt || paused.TimedTaskName != progress.TimedTaskName);
+            }
+            return BgiStatus.FormatTaskElapsed(progress.ReportedElapsed, progress.TaskStartedAt, DateTime.Now, allowEstimate);
         }
 
         // Only the earnings endpoint needs a detached daily aggregate. Copy it under
@@ -640,7 +711,8 @@ namespace SoulLink.Services
                             //   PumpBackfill 内部只读 1MB/tick，且会自行判断是否还有待办，开销可忽略。
                             lock (e.StepGate)
                             {
-                                if (string.Equals(e.BgiExe, BgiPathResolver.GetBoundPath(e.UserName), StringComparison.OrdinalIgnoreCase))
+                                if (string.Equals(e.BgiExe, BgiPathResolver.GetBoundPath(e.UserName), StringComparison.OrdinalIgnoreCase)
+                                    && !BgiPathResolver.HasSharedBoundDirectory(e.UserName, e.BgiExe))
                                     try { PumpBackfill(e, e.BgiExe); } catch { }
                             }
                             continue;
@@ -829,7 +901,7 @@ namespace SoulLink.Services
         {
             public List<string> Pending = new();   // 待回填文件（按日期升序）
             public int FileIndex;
-            public long Offset;                    // 当前文件内的读取偏移
+            public readonly BgiLogReadCursor ReadCursor = new();
             public bool Initialized;               // 是否已扫描过待办列表
 
             // ★★ t68（用户明确要求的三条保护机制）：
@@ -866,11 +938,14 @@ namespace SoulLink.Services
             /// ★ B1（断点续传）：文件名 → 入队时确定的「期望起始读取偏移」。
             ///   两种来源：① 游标没读完 → ResumeFrom[f] = 持久化游标（续读）；
             ///   ② 库里该天零记录（CheckMissingDaysAsync 补入）→ 0（重读，幂等去重兜底）。
-            ///   开始处理某文件时按它初始化 bs.Offset，处理完移除。
+            ///   开始处理某文件时初始化读取位置，处理完移除。
             /// </summary>
             public readonly Dictionary<string, long> ResumeFrom = new(StringComparer.OrdinalIgnoreCase);
             public readonly BgiLogParser.Stream LogStream = new();
             public string LogStreamFile = "";
+            public string SourceIdentity = "";
+            public string SourceFingerprint = "";
+            public PendingIngest? PendingIngest;
         }
 
 
@@ -932,6 +1007,7 @@ namespace SoulLink.Services
             if (string.IsNullOrWhiteSpace(exe)) return false;
 
             var bs = e.Backfill;
+            if (!FinishPendingIngest(ref bs.PendingIngest)) return false;
 
             // ① 首次：扫描待回填文件列表（只扫一次，很轻）
             if (!bs.Initialized)
@@ -971,8 +1047,16 @@ namespace SoulLink.Services
                         //     ① 日志文件存在且非空；
                         //     ② 游标 < 文件长度（没读完）；**或** 该日期在库里零记录（库缺失）；
                         //     ③ 文件名日期在回填窗口内（RecentHistory 已保证）。
-                        long cur = IngestCursorStore.LoadCursor(e.AccountId, f);
                         long lenNow = file.Length;
+                        long cur = -1;
+                        try
+                        {
+                            using var input = OpenLog(f);
+                            lenNow = input.Length;
+                            cur = ResumeOffset(e.AccountId, f, BgiLogFileIdentity.Read(input), input, out _);
+                        }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
 
                         bool notFullyRead = cur < 0 || cur < lenNow;     // ② 没读完
 
@@ -1035,117 +1119,72 @@ namespace SoulLink.Services
                 if (fi == null && !missing)
                 {
                     // Unavailable, not confirmed absent: keep its persisted progress for re-entry.
-                    bs.FileIndex++; bs.Offset = 0; bs.FailStreak = 0;
+                    bs.FileIndex++; bs.ReadCursor.Reset(); bs.FailStreak = 0;
                     return false;
                 }
                 if (fi == null || fi.Length <= 0)
                 {
-                    bs.FileIndex++; bs.Offset = 0;
+                    bs.FileIndex++; bs.ReadCursor.Reset();
                     bs.FailStreak = 0;
                     return false;
                 }
-                long len = fi.Length;
+                long len;
+                string identity;
+                long writeTicks;
+                bool notifyFileChanged;
+                string restoreState = "";
 
                 // ★★ B1（2026-11-26 修复断点续传重复）：开始处理某文件时，按入队时记录的
                 //   期望起始偏移初始化 bs.Offset。原实现只判断「游标 < 文件长度」就把文件塞进
                 //   待办，却**从 0 开始重读** —— 重启一次，历史文件就从头回填一遍，叠加
                 //   chunk_offset 去重失效造成海量重复（实测 11426 组 pick + 32936 组 raw）。
                 //   恢复后：中断的文件从游标处续读，不漏不重。
-                if (bs.ResumeFrom.TryGetValue(current, out long resumeFrom))
-                {
-                    bs.ResumeFrom.Remove(current);
-                    if (resumeFrom >= 0 && resumeFrom < len)
-                        bs.Offset = resumeFrom;
-                    else if (resumeFrom >= len)
-                        bs.Offset = len;   // 已读完（上一会话推进到结尾但未来得及 FileIndex++）
-                }
-
                 // ③ 读一小片（严格限量，不阻塞）
-                long remain = len - bs.Offset;
-                if (remain <= 0)
+                string chunk = "";
+                using (var fs = OpenLog(current))
                 {
-                    // 本文件读完 → 下一个
-                    List<string> doneList;
-                    lock (Sync) doneList = new(bs.Pending);
-                    bs.FileIndex++; bs.Offset = 0;
-                    LogBus.Ok("采集·历史回填完成", e.UserName + " " + Path.GetFileName(current));
-                    return true;
-                }
-
-                int want = (int)Math.Min(remain, BackfillBytesPerTick);
-                byte[] buf = new byte[want];
-                int got;
-                using (var fs = new FileStream(current, FileMode.Open, FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan))
-                {
-                    if (!string.Equals(bs.LogStreamFile, current, StringComparison.OrdinalIgnoreCase))
+                    len = fs.Length;
+                    identity = BgiLogFileIdentity.Read(fs);
+                    writeTicks = File.GetLastWriteTime(fs.SafeFileHandle).Ticks;
+                    bool samePath = string.Equals(bs.LogStreamFile, current, StringComparison.OrdinalIgnoreCase);
+                    bool replaced = samePath && (bs.SourceIdentity != identity || bs.ReadCursor.Offset > len ||
+                        PrefixChanged(fs, bs.ReadCursor.CommittedOffset, bs.SourceFingerprint));
+                    notifyFileChanged = !samePath || replaced;
+                    if (notifyFileChanged)
                     {
-                        PrimeLogStream(fs, bs.Offset, current, bs.LogStream);
+                        bool replay = bs.ResumeFrom.Remove(current, out long wanted) && wanted == 0;
+                        if (replaced || replay) IngestCursorStore.Reset(e.AccountId, current);
+                        long offset = replaced || replay ? 0 : ResumeOffset(e.AccountId, current, identity, fs, out restoreState);
+                        bs.ReadCursor.Reset(offset);
+                        PrimeLogStream(fs, bs.ReadCursor.Offset, current, bs.LogStream);
                         bs.LogStreamFile = current;
+                        bs.SourceIdentity = identity;
                     }
-                    fs.Seek(bs.Offset, SeekOrigin.Begin);
-                    got = fs.Read(buf, 0, want);
+                    int want = (int)Math.Min(len - bs.ReadCursor.Offset, BackfillBytesPerTick);
+                    if (want > 0) chunk = bs.ReadCursor.Read(fs, new byte[want], want);
+                    bs.SourceFingerprint = BgiLogFileIdentity.Fingerprint(fs, bs.ReadCursor.CommittedOffset);
                 }
-                if (got <= 0) { bs.FileIndex++; bs.Offset = 0; return false; }
+                bool atEnd = bs.ReadCursor.Offset >= len;
+                (string RunId, string Json) openState = default;
+                var batch = RunRecordStore.CaptureIngest(() => {
+                    using var _ = RunRecordCollector.EnterBackfillMode();
+                    RunRecordCollector.RestoreIngestState(e.UserName, current, restoreState);
+                    if (notifyFileChanged) RunRecordCollector.OnFileChanged(e.UserName, current);
+                    if (chunk.Length > 0)
+                        RunRecordCollector.Feed(e.UserName, new BgiLogBatch(chunk, current, stream: bs.LogStream),
+                            current, len, writeTicks, IngestSource(current, identity, bs.ReadCursor));
+                    if (atEnd && BgiDailyLogProbe.IsHistory(current, DateTime.Today))
+                        RunRecordCollector.CloseOpenForBackfill(e.UserName, current, bs.FileIndex >= bs.Pending.Count - 1);
+                    openState = RunRecordCollector.CaptureIngestState(e.UserName, current);
+                });
+                bs.PendingIngest = new(e.AccountId, current,
+                    new(identity, bs.SourceFingerprint, bs.ReadCursor.CommittedOffset, len, writeTicks, openState.RunId, openState.Json), batch, atEnd);
+                bs.FailStreak = 0;
 
-                // 只取到最后一个换行，避免把半行喂进去
-                int lastNl = Array.LastIndexOf(buf, (byte)'\n', got - 1);
-                int use = lastNl >= 0 ? lastNl + 1 : 0;
-                if (use == 0)
+                // 等待本文件的事务成功后，下一批才会开始。
+                if (atEnd)
                 {
-                    // 这一片里没有完整行（超长行）→ 跳过这一片
-                    bs.Offset += got;
-                    IngestCursorStore.Advance(e.AccountId, current, bs.Offset, len, 0);
-                    return false;
-                }
-
-                // ④ 首次进这个文件时建立该文件的时钟基线（每份文件独立）
-                if (bs.Offset == 0)
-                {
-                    using (RunRecordCollector.EnterBackfillMode())
-                        RunRecordCollector.OnFileChanged(e.UserName, current);
-                }
-
-                string chunk = Encoding.UTF8.GetString(buf, 0, use);
-                // ★ t56：回填必须进「回填模式」——否则 PendingSplit 的 90s 墙钟兜底
-                //   会把历史跨天分段全部判成「来晚了」，导致后续日志的 run 不建。
-                using (RunRecordCollector.EnterBackfillMode())
-                {
-                    RunRecordCollector.Feed(e.UserName, new BgiLogBatch(chunk, current, stream: bs.LogStream), current, len, 0);
-                }
-
-                bs.Offset += use;
-                IngestCursorStore.Advance(e.AccountId, current, bs.Offset, len, 0);
-
-                // 本文件读完 → 收尾 + 下一 tick 自动进入下一个
-                if (bs.Offset >= len)
-                {
-                    // ★★ t56 修复：**每份历史文件处理完必须收尾**。
-                    //   否则该文件里最后一个没写「执行结束」的组会永远停在 Running
-                    //   （实测残留 4 条 end=NULL：11-20 的联机锄地/小怪、11-21 的CD、11-22 的混合精英）。
-                    //   这是回填**特有**的问题：实时采集时文件不会中途换，组的状态由 BGI 的下一个
-                    //   锚点自然关闭；而回填是「按文件推进」，跨文件时上一个文件的 open 组无人关闭。
-                    // ★★ 2026-11-26 修复「今天正在跑的组被回填强行收尾」：
-                    //   实测：13:07 启动的「联机锄地-小怪-队员」日志里只有开始锚点、
-                    //   至今（13:49）仍在跑，但库里被写成 Finished 13:48:09，
-                    //   detail=「历史回填收尾（日志文件结束，未见结束锚点）」。
-                    //   根因：本函数是**回填**路径，把「读到当前 EOF」当成「文件结束」，
-                    //   但**今天的日志文件仍在实时增长** —— 读到 EOF 只是读到了此刻。
-                    //   修法：回填收尾只对**历史文件**（非今天）做。今天的 open 组
-                    //   交给实时采集，由 BGI 的下一个锚点自然关闭。
-                    bool isToday = string.Equals(
-                        Path.GetFileName(current),
-                        "better-genshin-impact" + DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".log",
-                        StringComparison.OrdinalIgnoreCase);
-                    if (!isToday)
-                    {
-                        bool isLast = bs.FileIndex >= bs.Pending.Count - 1;
-                        using (RunRecordCollector.EnterBackfillMode())
-                            RunRecordCollector.CloseOpenForBackfill(e.UserName, current, isLast);
-                    }
-
-                    bs.FileIndex++; bs.Offset = 0;
-                    LogBus.Ok("采集·历史回填完成", e.UserName + " " + Path.GetFileName(current));
+                    bs.FileIndex++; bs.ReadCursor.Reset();
                 }
                 return true;
             }
@@ -1160,7 +1199,7 @@ namespace SoulLink.Services
                     bs.GaveUp.Add(Path.GetFileName(current));
                     LogBus.Warn("采集·历史回填放弃", e.UserName + " " + Path.GetFileName(current)
                         + " 连续失败 " + bs.FailStreak + " 次（" + ex.GetType().Name + "），本会话不再重试");
-                    bs.FileIndex++; bs.Offset = 0; bs.FailStreak = 0;
+                    bs.FileIndex++; bs.ReadCursor.Reset(); bs.FailStreak = 0;
                 }
                 else
                 {
@@ -1199,7 +1238,16 @@ namespace SoulLink.Services
 
         private static bool StepBound(Entry e, string user, bool bound, BgiLogWatcher.Instance? process, bool observeProcess)
         {
-            bool wasUnbound = false;
+            if (!FinishPendingIngest(ref e.PendingIngest))
+            {
+                Interlocked.Exchange(ref e.Dirty, 1);
+                return false;
+            }
+            string exe = bound ? BgiPathResolver.GetBoundPath(user) : "";
+            string bindingError = BgiPathResolver.HasSharedBoundDirectory(user, exe)
+                ? "多个账号共用该 BGI 日志目录，无法确认日志归属" : "";
+            bool unavailable = !bound || bindingError.Length > 0;
+            bool bindingChanged = false;
             lock (Sync)
             {
                 if (!string.Equals(e.UserName, user, StringComparison.OrdinalIgnoreCase))
@@ -1209,22 +1257,21 @@ namespace SoulLink.Services
                     e.Version++;
                 }
                 e.UserName = user;
-                if (!bound)
+                if (unavailable)
                 {
-                    // ★ 未绑定：清空并**不做任何 IO**。
-                    bool had = e.Primed || e.BgiExe.Length > 0 || e.LogFile.Length > 0 || e.Error.Length > 0;
-                    if (had) e.Version++;
+                    bindingChanged = e.Primed || e.BgiExe.Length > 0 || e.LogFile.Length > 0 || e.Error != bindingError;
+                    if (bindingChanged) e.Version++;
                     e.MissingPath = "";
                     e.BgiPid = 0;
                     e.BgiProcessStart = DateTime.MinValue;
                     e.ProcessObserved = false;
                     e.BgiExe = "";
                     e.LogFile = "";
-                    e.Cursor = 0;
+                    e.ReadCursor.Reset();
                     e.FileLength = 0;
                     e.Primed = false;
-                    e.Error = "";
-                    if (had)
+                    e.Error = bindingError;
+                    if (bindingChanged)
                     {
                         e.DisplaySourceChangedAt = DateTime.Now;
                         e.ClearCurrentGroup();
@@ -1232,22 +1279,21 @@ namespace SoulLink.Services
                         e.TailChars = 0;
                         e.PublishedTail = new(Array.Empty<BgiLogLine>(), e.NextSeq - 1);
                     }
-                    wasUnbound = true;
                 }
             }
-            if (wasUnbound)
+            if (unavailable)
             {
                 // ★★ t63（P0-3）：未绑定必须停掉 watcher —— 否则它继续监听一个
                 //   已不该采集的文件，每次写入都触发回调（白烧 CPU），且句柄不释放。
                 try { StopWatcher(e); } catch { }
-                return true;
+                return bindingChanged;
             }
 
             // 绑定了：解析路径（不写回配置），再找该会话里正在跑的 BGI 日志。
-            string exe = BgiPathResolver.GetBoundPath(user);
             string expected = BgiDailyLogProbe.ExpectedPath(exe, DateTime.Today);
             var file = BgiLogWatcher.ProbeDailyPath(expected, out bool confirmedMissing);
             bool rebound = !string.Equals(e.BgiExe, exe, StringComparison.OrdinalIgnoreCase);
+            if (rebound && !FinishPendingIngest(ref e.Backfill.PendingIngest)) return false;
             bool processChanged = false;
             lock (Sync)
             {
@@ -1297,14 +1343,12 @@ namespace SoulLink.Services
                             e.DisplaySourceChangedAt = DateTime.Now;
                             e.ClearCurrentGroup();
                         }
-                        else
-                            IngestCursorStore.Flush(e.AccountId, e.LogFile, Math.Max(0, e.Cursor - e.PendingLen), e.FileLength, e.LastWrite.Ticks);
                     }
                     e.LogFile = "";
                     if (changed) e.GroupRevision++;
                     e.ResumedFile = false;
-                    e.Cursor = e.FileLength = 0;
-                    e.PendingLen = 0;
+                    e.ReadCursor.Reset();
+                    e.FileLength = 0;
                     e.Primed = false;
                     e.LastWrite = DateTime.MinValue;
                     e.Error = error;
@@ -1327,13 +1371,7 @@ namespace SoulLink.Services
                 e.Error = "";
                 if (!string.Equals(e.LogFile, logFile, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (e.LogFile.Length > 0)
-                        IngestCursorStore.Flush(e.AccountId, e.LogFile, Math.Max(0, e.Cursor - e.PendingLen), e.FileLength, e.LastWrite.Ticks);
                     e.ResetForNewFile(logFile);
-                    ReportBacklog(e, file.Length);
-
-                    // 先收尾上一文件的运行，再等当天日志确认是否要建立续跑段。
-                    try { RunRecordCollector.OnFileChanged(e.UserName, logFile); } catch { }
                 }
                 else if (processChanged && e.BgiPid > 0 && e.ResumedFile)
                 {
@@ -1358,139 +1396,112 @@ namespace SoulLink.Services
         /// <summary>把文件从 cursor 读到 EOF。返回是否有可见变化。</summary>
         private static bool Pump(Entry e, FileInfo fi)
         {
-            long len;
-            DateTime write;
-            try
-            {
-                len = fi.Length;
-                write = fi.LastWriteTime;
-            }
-            catch { return false; }
+            if (!FinishPendingIngest(ref e.PendingIngest)) return false;
+            using var fs = OpenLog(fi.FullName);
+            long len = fs.Length;
+            DateTime write = File.GetLastWriteTime(fs.SafeFileHandle);
+            string identity = BgiLogFileIdentity.Read(fs);
 
-            // 文件变短 = 被轮转 / 重建 → 从头重扫，但保留粘性配置组。
-            if (len < e.Cursor)
+            bool rotated = e.SourceIdentity.Length > 0 && (e.SourceIdentity != identity || len < e.Cursor ||
+                ((len != e.FileLength || write != e.LastWrite) &&
+                    PrefixChanged(fs, e.ReadCursor.CommittedOffset, e.SourceFingerprint)));
+            if (rotated)
             {
-                lock (Sync) { e.Cursor = 0; e.PendingLen = 0; e.ResumedFile = false; e.GroupRevision++; e.LogStream.Reset(); }
-                // ★ t45 轮转处理：重置持久化游标并记录一次轮转事件（可观测）。
                 IngestCursorStore.Reset(e.AccountId, e.LogFile);
+                lock (Sync)
+                {
+                    e.DisplaySourceChangedAt = DateTime.Now;
+                    e.ClearCurrentGroup();
+                    e.ResetForNewFile(e.LogFile);
+                }
                 LogBus.Warn("采集·轮转", e.UserName + " 日志被轮转/变小，游标已重置从头补采");
             }
-            if (len == e.Cursor && write == e.LastWrite) return false;
+            if (e.SourceIdentity.Length == 0)
+            {
+                long persisted = rotated || e.RescanFromStart ? 0 : ResumeOffset(e.AccountId, e.LogFile, identity, fs,
+                    out e.RestoreIngestState);
+                e.RescanFromStart = false;
+                e.SourceFingerprint = BgiLogFileIdentity.Fingerprint(fs, persisted);
+                lock (Sync)
+                {
+                    e.SourceIdentity = identity;
+                    e.ReadCursor.Reset(persisted);
+                    e.ResumedFile = persisted > 0;
+                    if (e.ResumedFile && !e.SkippedRescan)
+                    {
+                        e.SkippedRescan = true;
+                        e.SkippedRescanBytes = persisted;
+                        Interlocked.Increment(ref _skippedRescanCount);
+                        Interlocked.Add(ref _skippedRescanTotalBytes, persisted);
+                        LogBus.Ok("采集·跳过重扫", e.UserName + " 持久化游标 " + persisted + " 字节，启动不读历史日志");
+                    }
+                    if (e.ResumedFile && e.UserName.Length > 0)
+                        _ = SeedGroupsFromDbAsync(e, e.LogFile, e.GroupRevision);
+                }
+                ReportBacklog(e, len);
+            }
 
             long budget = Math.Min(len - e.Cursor, MaxBytesPerTick);
-            if (budget <= 0) { lock (Sync) e.LastWrite = write; return false; }
+            if (budget <= 0 && !e.NotifyFileChanged) return rotated;
 
             // Let the writer catch up before consuming more real-time input. Retry the same offset.
             if (!RunRecordStore.IsHealthy || RunRecordStore.PendingWriteCount > 2000)
             {
                 Interlocked.Exchange(ref e.Dirty, 1);
-                return false;
+                return rotated;
             }
 
-            var buf = new byte[Math.Min(budget, 4 * 1024 * 1024)];
-            bool changed = false;
-            try
+            long previous = e.ReadCursor.CommittedOffset;
+            string chunk = "";
+            if (budget > 0)
             {
-                using var fs = new FileStream(e.LogFile, FileMode.Open, FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.SequentialScan);
                 if (!e.Primed && e.ResumedFile) PrimeLogStream(fs, e.Cursor, e.LogFile, e.LogStream);
-                long pos = e.Cursor;
-                long end = e.Cursor + budget;
-                while (pos < end)
-                {
-                    int want = (int)Math.Min(buf.Length, end - pos);
-                    fs.Seek(pos, SeekOrigin.Begin);
-                    int got = fs.Read(buf, 0, want);
-                    if (got <= 0) break;
-
-                    // 补上上一块留下的残行，拼成本次可解析的完整行。
-                    int start = 0, carry = 0;
-                    byte[]? combined = null;
-                    if (e.PendingLen > 0)
-                    {
-                        combined = new byte[e.PendingLen + got];
-                        Buffer.BlockCopy(e.Pending, 0, combined, 0, e.PendingLen);
-                        Buffer.BlockCopy(buf, 0, combined, e.PendingLen, got);
-                        start = 0; carry = e.PendingLen;
-                    }
-
-                    byte[] work = combined ?? buf;
-                    int total = combined != null ? combined.Length : got;
-                    if (total <= 0) { pos += got; continue; }
-                    int lastNl = Array.LastIndexOf(work, (byte)'\n', total - 1);
-                    if (lastNl < 0)
-                    {
-                        // 整块都没有换行：先攒着（超长行直接丢弃，防爆内存）。
-                        if (total < e.Pending.Length) { Buffer.BlockCopy(work, 0, e.Pending, 0, total); e.PendingLen = total; }
-                        else e.PendingLen = 0;
-                        pos += got;
-                        continue;
-                    }
-
-                    int completeLen = lastNl + 1;
-                    // 只剩"残行"部分留到下块。
-                    int restLen = total - completeLen;
-                    if (restLen > 0 && restLen < e.Pending.Length)
-                    {
-                        Buffer.BlockCopy(work, completeLen, e.Pending, 0, restLen);
-                        e.PendingLen = restLen;
-                    }
-                    else e.PendingLen = 0;
-
-                    string chunk = Encoding.UTF8.GetString(work, start, completeLen);
-                    ProcessChunk(e, chunk, len, write.Ticks);
-                    changed = true;
-
-                    pos += got;
-                    _ = carry;
-                }
-                // The file can shrink after we sample its size. Persist only bytes actually read.
-                lock (Sync) { e.Cursor = pos; e.FileLength = len; e.LastWrite = write; }
-                if (pos < len) Interlocked.Exchange(ref e.Dirty, 1);
-                // ★ t45/t52 断点续传：持久化「行对齐游标」= 实际读到的位置 - 残行字节。
-                //   内存 e.Cursor 保留实际读取位置（残行 bytes 在 e.Pending 里，下次 Pump 拼回）；
-                //   持久化必须回到上一个完整换行之后，否则重启后 cursor 落在半行中间，
-                //   从半行起读会解析出乱码/错锚点。ResetForNewFile 时 PendingLen=0，
-                //   重新从行首读这半行，天然对齐。
-                long aligned = Math.Max(0, pos - e.PendingLen);
-                IngestCursorStore.Advance(e.AccountId, e.LogFile, aligned, len, write.Ticks);
-                bool wasPrimed = e.Primed;
+                int want = (int)budget;
+                chunk = e.ReadCursor.Read(fs, new byte[want], want);
                 e.Primed = true;
-
-                // ★ 首次全量扫完：请求「下一次自然 GC 时压缩 LOH」。
-                //
-                // ★★ t65（architect 审查 P1-1）：**不再主动调 GC.Collect(2)**。
-                //
-                //   原实现：CompactOnce + GC.Collect(2, Optimized, blocking:false, compacting:true)
-                //   问题：
-                //     · GC.Collect(2) 即使 blocking:false 也会安排一次**全代**回收，
-                //       而 full GC 有 STW 阶段；它发生在 Pump() 里，而 Pump 在
-                //       ServiceTick 的串行路径上 —— 首扫大日志时正好把该线程钉住。
-                //     · 叠加「启动首帧」就是用户看到的启动期卡顿。
-                //
-                //   现在：**只设 CompactOnce 标志就返回**，让它在下一次
-                //   .NET 自己认为合适的时候顺带压缩 —— 我们不主动打断运行时。
-                //   效果一样（LOH 碎片会被清掉），但不再由我们制造停顿。
-                //
-                //   至于「不压缩 LOH 会涨到 Priv 1.5GB」的旧问题：那来自旧实现的
-                //   大缓冲未释放；如今 buf 在 finally 里立刻置空，碎片自然少得多。
-                if (!wasPrimed && budget > 8 * 1024 * 1024)
-                {
-                    try
-                    {
-                        System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
-                            System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-                    }
-                    catch { }
-                }
             }
-            finally
+            lock (Sync) { e.FileLength = len; e.LastWrite = write; }
+            if (e.Cursor < len) Interlocked.Exchange(ref e.Dirty, 1);
+            e.SourceFingerprint = BgiLogFileIdentity.Fingerprint(fs, e.ReadCursor.CommittedOffset);
+            if (chunk.Length > 0 || e.NotifyFileChanged || previous != e.ReadCursor.CommittedOffset)
             {
-                // ★ 大缓冲用完立刻放开，并压一次 LOH，让内存及时还给系统。
-                buf = Array.Empty<byte>();
+                var batch = RunRecordStore.CaptureIngest(() => {
+                    RunRecordCollector.RestoreIngestState(e.UserName, e.LogFile, e.RestoreIngestState);
+                    if (e.NotifyFileChanged) RunRecordCollector.OnFileChanged(e.UserName, e.LogFile);
+                    if (chunk.Length > 0) ProcessChunk(e, chunk, len, write.Ticks);
+                });
+                e.NotifyFileChanged = false;
+                e.RestoreIngestState = "";
+                var (runId, openState) = RunRecordCollector.CaptureIngestState(e.UserName, e.LogFile);
+                e.PendingIngest = new(e.AccountId, e.LogFile,
+                    new(identity, e.SourceFingerprint, e.ReadCursor.CommittedOffset, len, write.Ticks, runId, openState), batch, false);
+                Interlocked.Exchange(ref e.Dirty, 1);
             }
-            return changed;
+            return rotated || chunk.Length > 0;
         }
+
+        private static FileStream OpenLog(string path) => new(path, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.SequentialScan);
+
+        private static RunRecordCollector.IngestSource IngestSource(string path, string identity, BgiLogReadCursor cursor) =>
+            RunRecordCollector.IngestSource.Create(path, identity, cursor.LastChunkOffset, cursor.LastLineEnds);
+
+        private static long ResumeOffset(string account, string path, string identity, FileStream input, out string openState)
+        {
+            openState = "";
+            var current = RunRecordStore.ReadIngestCheckpoint(account, path);
+            var (saved, fingerprint) = current is { } checkpoint
+                ? checkpoint.Identity == identity && checkpoint.Offset <= input.Length ? (checkpoint.Offset, checkpoint.Fingerprint) : (0, "")
+                : IngestCursorStore.LoadCursor(account, path, identity, input.Length);
+            if (saved <= 0) return 0;
+            input.Position = saved - 1;
+            if (input.ReadByte() != '\n' || PrefixChanged(input, saved, fingerprint)) return 0;
+            openState = current?.OpenState ?? "";
+            return saved;
+        }
+
+        private static bool PrefixChanged(FileStream stream, long offset, string fingerprint) =>
+            fingerprint.Length > 0 && BgiLogFileIdentity.Fingerprint(stream, offset) != fingerprint;
 
         // Restore only parser context at a resumed cursor. Previously collected records stay untouched.
         private static void PrimeLogStream(FileStream input, long cursor, string source, BgiLogParser.Stream stream)
@@ -1501,10 +1512,12 @@ namespace SoulLink.Services
             int count = (int)Math.Min(cursor, maxContextBytes);
             long start = cursor - count;
             var buffer = new byte[count];
-            input.Seek(start, SeekOrigin.Begin);
+            input.Seek(Math.Max(0, start - 1), SeekOrigin.Begin);
+            bool aligned = start == 0 || input.ReadByte() == '\n';
             input.ReadExactly(buffer);
-            int skip = start > 0 ? Array.IndexOf(buffer, (byte)'\n') + 1 : 0;
-            if (start > 0 && skip == 0) return;
+            int skip = aligned ? 0 : Array.IndexOf(buffer, (byte)'\n') + 1;
+            if (!aligned && skip == 0) return;
+            if (start == 0 && buffer.AsSpan().StartsWith(Encoding.UTF8.Preamble)) skip = Encoding.UTF8.Preamble.Length;
             _ = new BgiLogBatch(Encoding.UTF8.GetString(buffer, skip, count - skip), source, stream: stream).Lines;
         }
 
@@ -1528,7 +1541,8 @@ namespace SoulLink.Services
             try { DailyStatsCache.Accumulate(e.Today, batch); } catch { }
             // 两个台账消费同一增量块，落盘各自仍走后台写入队列。
             try { RouteLedger.Feed(e.UserName, batch); } catch { }
-            try { RunRecordCollector.Feed(e.UserName, batch, e.LogFile, fileLen, writeTicks); } catch { }
+            try { RunRecordCollector.Feed(e.UserName, batch, e.LogFile, fileLen, writeTicks,
+                IngestSource(e.LogFile, e.SourceIdentity, e.ReadCursor)); } catch { }
 
             var lines = batch.Lines;
             var processStart = e.BgiProcessStart == DateTime.MaxValue ? DateTime.MinValue : GroupLogStart(e.BgiProcessStart);
@@ -1651,9 +1665,11 @@ namespace SoulLink.Services
         private static void PublishSessionProgress(Entry e)
         {
             var status = e.Status;
+            // Seeding the current log can replay records from an earlier instance of the executable.
+            var (reported, taskStart) = status.TaskTimingForProcess(e.BgiPid > 0 ? e.BgiProcessStart : default);
             Volatile.Write(ref e.SessionProgress, new BgiSessionProgress(e.BgiPid, e.CurrentGroup,
                 status.TaskName, status.RouteFile, status.RouteProgress, status.Round, status.RoleName, status.RouteEta,
-                status.RoundRemain, status.PickTotal, status.LiveActivity));
+                status.RoundRemain, status.PickTotal, status.LiveActivity, reported, taskStart, status.TimedTaskName));
         }
 
         private static void PushTail(Entry e, DateTime at, string level, string text)
@@ -1824,32 +1840,26 @@ namespace SoulLink.Services
         }
 
         /// <summary>
-        /// t52 手动全量重扫：清除某账号（或全部）的持久化游标并重置内存状态，
-        /// 下次 Pump 会从 0 重新全量读该账号日志。默认关闭，仅用户怀疑数据不对时用。
-        /// 传 null/空 = 全部账号。
+        /// 清除指定账号的持久化游标并重置内存状态，下次 Pump 从头重读该账号日志。
         /// </summary>
-        public static void ForceFullRescan(string? account)
+        internal static void ForceFullRescan(string accountId)
         {
-            lock (Sync)
+            Entry? entry;
+            lock (Sync) Entries.TryGetValue(accountId, out entry);
+            if (entry == null) return;
+            lock (entry.StepGate)
             {
-                foreach (var e in Entries.Values)
+                IngestCursorStore.Reset(entry.AccountId, entry.LogFile);
+                lock (Sync)
                 {
-                    if (!string.IsNullOrWhiteSpace(account)
-                        && !string.Equals(e.AccountId, account, StringComparison.OrdinalIgnoreCase)
-                        && !string.Equals(e.UserName, account, StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    IngestCursorStore.Reset(e.AccountId, e.LogFile);
-                    e.Cursor = 0;
-                    e.LogStream.Reset();
-                    e.PendingLen = 0;
-                    e.Primed = false;
-                    e.ResumedFile = false;
-                    e.GroupRevision++;
-                    e.SkippedRescan = false;
-                    e.SkippedRescanBytes = 0;
+                    entry.ResetForNewFile(entry.LogFile);
+                    entry.RescanFromStart = true;
+                    entry.SkippedRescan = false;
+                    entry.SkippedRescanBytes = 0;
                 }
+                Interlocked.Exchange(ref entry.Dirty, 1);
             }
-            LogBus.Info("采集·手动重扫", string.IsNullOrWhiteSpace(account) ? "全部账号已重置游标，将全量重扫" : account + " 已重置游标，将全量重扫");
+            LogBus.Info("采集·手动重扫", entry.UserName + " 已重置游标，将全量重扫");
         }
 
         public static void Clear()
@@ -1857,13 +1867,7 @@ namespace SoulLink.Services
             // ★ 必须先释放 watcher：Entries.Clear() 只是丢引用，
             //   FileSystemWatcher 内部持有系统句柄，不 Dispose 会泄漏。
             StopAllWatchers();
-            // ★ t45 退出前强制落盘游标，保证下次启动从断点继续。
-            lock (Sync)
-            {
-                foreach (var e in Entries.Values)
-                    if (e.LogFile.Length > 0)
-                        IngestCursorStore.Flush(e.AccountId, e.LogFile, Math.Max(0, e.Cursor - e.PendingLen), e.FileLength, e.LastWrite.Ticks);
-            }
+            // Pending writes advance their own checkpoint on commit. Never flush the read position here.
             lock (Sync) Entries.Clear();
         }
     }

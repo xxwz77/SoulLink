@@ -69,6 +69,9 @@ namespace SoulLink.Services
             long start=NowMs();string id=task.Id+"@"+task.Region;
             if(!MiyousheCatalog.Regions[task.Region].CommunitySupported)
                 return new(batch,account,task.Region,id,"","skipped",0,"该区域社区任务端点未核实，未发送请求",0,0,NowMs());
+            if (task.Id == "share")
+                return new(batch, account, task.Region, id, "", "skipped", 0,
+                    "分享需在米游社完成，读取分享配置不会完成任务", 0, 0, NowMs());
             if(task.Id=="forum" && forums.Count==0)
                 return new(batch,account,task.Region,id,"","skipped",0,"请至少选择一个讨论区",0,0,NowMs());
             int attempts=0;
@@ -87,15 +90,24 @@ namespace SoulLink.Services
                         try { await SendAsync(request,credential,null,null,ct).ConfigureAwait(false); break; }
                         catch(Exception ex) when(ex is not OperationCanceledException)
                         {
-                            if(IsRisk(ex)) return new(batch,account,task.Region,id,"","risk",Code(ex),"触发风控，停止且不解验证码",attempts,NowMs()-start,NowMs());
-                            if(retry>=maxRetries) return new(batch,account,task.Region,id,"","failed",Code(ex),"达到失败重试上限",attempts,NowMs()-start,NowMs());
+                            string state = StateFor(ex);
+                            if (state == "risk") return new(batch, account, task.Region, id, "", state, Code(ex),
+                                "触发风控，任务已停止", attempts, NowMs() - start, NowMs());
+                            if (state == "needs_login") return new(batch, account, task.Region, id, "", state, Code(ex),
+                                "请重新登录对应区服", attempts, NowMs() - start, NowMs());
+                            if (retry >= maxRetries) return new(batch,account,task.Region,id,"","failed",Code(ex),
+                                "达到失败重试上限",attempts,NowMs()-start,NowMs());
                             int seconds=Math.Min(1800,baseBackoff*(1<<retry));
                             await delay(seconds).ConfigureAwait(false);
                         }
                     }
                     if(i+1<needed) await delay(0).ConfigureAwait(false);
                 }
-                return new(batch,account,task.Region,id,"","success",0,"社区子任务完成",attempts,NowMs()-start,NowMs());
+                return task.Id == "read"
+                    ? new(batch, account, task.Region, id, "", "unverified", 0,
+                        "已打开帖子，米游社未返回酒馆任务完成状态", attempts, NowMs() - start, NowMs())
+                    : new(batch, account, task.Region, id, "", "success", 0,
+                        task.Id == "forum" ? "讨论区签到已获确认" : "点赞操作已获确认", attempts, NowMs() - start, NowMs());
             }
             catch(Exception ex) when(ex is not OperationCanceledException)
             { return new(batch,account,task.Region,id,"",StateFor(ex),Code(ex),"社区子任务失败",attempts,NowMs()-start,NowMs()); }
@@ -129,7 +141,6 @@ namespace SoulLink.Services
             }
             string post=posts[Math.Min(index,posts.Count-1)];
             if(task.Id=="read") return new HttpRequestMessage(HttpMethod.Get,baseUrl+task.Path+"?post_id="+Uri.EscapeDataString(post));
-            if(task.Id=="share") return new HttpRequestMessage(HttpMethod.Get,baseUrl+task.Path+"?entity_id="+Uri.EscapeDataString(post)+"&entity_type=1");
             return new HttpRequestMessage(HttpMethod.Post,baseUrl+task.Path)
             { Content=new StringContent(JsonSerializer.Serialize(new{post_id=post,is_cancel=false}),Encoding.UTF8,"application/json") };
         }
@@ -138,22 +149,25 @@ namespace SoulLink.Services
             string? query,string? body,CancellationToken ct)
         {
             var profile=MiyousheCatalog.Regions[_region];
+            if (credential.Region != _region) throw new InvalidOperationException("登录区域与请求区域不一致");
             request.Headers.TryAddWithoutValidation("Cookie",Cookie(credential,profile));
             request.Headers.TryAddWithoutValidation("x-rpc-device_id",credential.DeviceId);
             request.Headers.TryAddWithoutValidation("x-rpc-client_type",_region=="cn"?"5":"4");
             request.Headers.TryAddWithoutValidation("x-rpc-app_version","2.70.1");
             request.Headers.TryAddWithoutValidation("Referer",profile.Referer);
             request.Headers.TryAddWithoutValidation("User-Agent","SoulLink/3.3");
-            string salt=_region=="cn"?App.Config?.Settings?.MiyousheDsSalt??"":App.Config?.Settings?.MiyousheOsDsSalt??"";
-            if(salt.Length==0) throw new InvalidOperationException("该区域 DS salt 未配置");
-            request.Headers.TryAddWithoutValidation("DS",MiyousheClient.CreateDs(salt,body,query));
-            using var response=await _http.SendAsync(request,ct).ConfigureAwait(false);
+            string salt = MiyousheService.EffectiveDsSalt(App.Config.Settings, _region);
+            if(salt.Length==0 && _region=="cn") throw new InvalidOperationException("该区域 DS salt 未配置");
+            if(salt.Length>0) request.Headers.TryAddWithoutValidation("DS",MiyousheClient.CreateDs(salt,body,query));
+            using var response=await _http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,ct).ConfigureAwait(false);
+            await response.Content.LoadIntoBufferAsync(1_000_000,ct).ConfigureAwait(false);
             string text=await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            if(text.Length>1_000_000) throw new InvalidDataException("响应过大");
             if(!response.IsSuccessStatusCode) throw new MiyousheRequestException((int)response.StatusCode,"请求失败");
             try
             {
-                using var doc=JsonDocument.Parse(text);int code=Int(doc.RootElement,"retcode");
+                using var doc = JsonDocument.Parse(text);
+                if (!int.TryParse(Text(doc.RootElement, "retcode"), out int code))
+                    throw new InvalidDataException("缺少接口状态");
                 if(code!=0) throw new MiyousheRequestException(code,"请求失败");
                 if(!doc.RootElement.TryGetProperty("data",out var data)) throw new InvalidDataException("缺少 data");
                 return data.Clone();
@@ -162,11 +176,10 @@ namespace SoulLink.Services
         }
 
         private static string Cookie(MiyousheCredential c,MiyousheRegionProfile p)
-            => string.Join("; ",new[]{p.LTokenName+"="+c.LToken,p.LtUidName+"="+c.LtUid,
+            => !string.IsNullOrEmpty(c.RawCookie) ? c.RawCookie : string.Join("; ",new[]{p.LTokenName+"="+c.LToken,p.LtUidName+"="+c.LtUid,
                 p.CookieTokenName+"="+c.CookieToken,p.AccountIdName+"="+c.AccountId,p.StokenName+"="+c.SToken}
                 .Where(v=>!v.EndsWith("=",StringComparison.Ordinal)));
         private static string Text(JsonElement e,string name)=>e.TryGetProperty(name,out var v)?v.ValueKind==JsonValueKind.String?v.GetString()??"":v.GetRawText():"";
-        private static int Int(JsonElement e,string name)=>int.TryParse(Text(e,name),out int v)?v:0;
         private static bool Bool(JsonElement e,string name)=>e.TryGetProperty(name,out var v)&&(v.ValueKind==JsonValueKind.True||Text(e,name)=="1");
         private static int Code(Exception ex)=>ex is MiyousheRequestException r?r.Retcode:-1;
         private static bool IsRisk(Exception ex)=>ex is MiyousheRequestException r&&(r.Retcode is 1034 or 10035 or 5003 or 10041 or 429);

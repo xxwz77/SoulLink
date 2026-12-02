@@ -12,9 +12,10 @@ public static partial class CloudUpdater
 {
     private sealed record ReleaseAnnouncement(string? Type, string? Version);
 
-    private sealed class ReleaseListener(Uri endpoint)
+    private sealed class ReleaseListener(Uri endpoint, bool experimental)
     {
         internal readonly Uri Endpoint = endpoint;
+        internal readonly bool Experimental = experimental;
         internal readonly CancellationTokenSource Lifetime = new();
 
         internal void Stop()
@@ -28,6 +29,7 @@ public static partial class CloudUpdater
     private static readonly TimeSpan ReleaseIdleTimeout = TimeSpan.FromSeconds(50);
     private static bool _releaseNotificationsStarted;
     private static ReleaseListener? _releaseListener;
+    private static ReleaseListener? _experimentalListener;
 
     internal static event Action<Uri, Version>? ReleaseAnnounced;
 
@@ -38,6 +40,7 @@ public static partial class CloudUpdater
             if (_releaseNotificationsStarted) return;
             _releaseNotificationsStarted = true;
             RemoteLink.UpdateEndpointChanged += RefreshReleaseNotifications;
+            DesktopPlugins.Changed += RefreshReleaseNotifications;
         }
         RefreshReleaseNotifications();
     }
@@ -48,8 +51,11 @@ public static partial class CloudUpdater
         {
             _releaseNotificationsStarted = false;
             RemoteLink.UpdateEndpointChanged -= RefreshReleaseNotifications;
+            DesktopPlugins.Changed -= RefreshReleaseNotifications;
             _releaseListener?.Stop();
+            _experimentalListener?.Stop();
             _releaseListener = null;
+            _experimentalListener = null;
         }
     }
 
@@ -59,11 +65,19 @@ public static partial class CloudUpdater
         {
             if (!_releaseNotificationsStarted) return;
             var endpoint = ConfiguredUpdateEndpoint;
-            if (_releaseListener?.Endpoint == endpoint) return;
-            _releaseListener?.Stop();
-            _releaseListener = endpoint == null ? null : new ReleaseListener(endpoint);
-            if (_releaseListener is { } listener) _ = Task.Run(() => ListenForReleasesAsync(listener));
+            _releaseListener = RefreshListener(_releaseListener, endpoint, experimental: false);
+            _experimentalListener = RefreshListener(_experimentalListener, IncludesExperimentalUpdates ? endpoint : null, experimental: true);
         }
+    }
+
+    private static ReleaseListener? RefreshListener(ReleaseListener? current, Uri? endpoint, bool experimental)
+    {
+        if (current?.Endpoint == endpoint) return current;
+        current?.Stop();
+        if (endpoint == null) return null;
+        var listener = new ReleaseListener(endpoint, experimental);
+        _ = Task.Run(() => ListenForReleasesAsync(listener));
+        return listener;
     }
 
     private static async Task ListenForReleasesAsync(ReleaseListener listener)
@@ -76,7 +90,7 @@ public static partial class CloudUpdater
             try
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get,
-                    new Uri(listener.Endpoint, "/api/windows-update/events"));
+                    new Uri(listener.Endpoint, ServerFeedPath(listener.Experimental) + "/events"));
                 request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/x-ndjson"));
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 deadline.CancelAfter(TimeSpan.FromSeconds(12));
@@ -99,7 +113,8 @@ public static partial class CloudUpdater
                     if (notice?.Type != "release" || notice.Version == null || !TryVersion(notice.Version, out var version))
                         continue;
                     failures = 0;
-                    if (version > Version.Parse(CurrentVersion) && !ct.IsCancellationRequested)
+                    if (version > Version.Parse(CurrentVersion) && !ct.IsCancellationRequested &&
+                        (!(listener.Experimental || version.Build > 0) || IncludesExperimentalUpdates))
                         ReleaseAnnounced?.Invoke(listener.Endpoint, version);
                 }
             }

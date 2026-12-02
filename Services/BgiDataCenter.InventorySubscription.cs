@@ -88,10 +88,16 @@ public static partial class BgiDataCenter
         return subscription;
     }
 
-    private static async Task<InventoryFolder[]> ReadInventorySnapshotAsync(string account, string root)
+    private static InventorySubscription GetInventorySubscription(string account, string root)
     {
-        InventorySubscription subscription;
-        lock (InventorySubscriptionsGate) subscription = GetOrStartInventorySubscription(account, root);
+        lock (InventorySubscriptionsGate) return GetOrStartInventorySubscription(account, root);
+    }
+
+    private static Task<InventoryFolder[]> ReadInventorySnapshotAsync(string account, string root) =>
+        ReadInventorySnapshotAsync(GetInventorySubscription(account, root));
+
+    private static async Task<InventoryFolder[]> ReadInventorySnapshotAsync(InventorySubscription subscription)
+    {
         try { return await subscription.ReadAsync().ConfigureAwait(false); }
         catch (TimeoutException) { throw new InventoryFault(503, "正在读取背包扫描，请稍后刷新"); }
         catch (OperationCanceledException) { throw new InventoryFault(409, "账号绑定已更改，请稍后重试"); }
@@ -117,6 +123,7 @@ public static partial class BgiDataCenter
         private bool _disposed;
 
         internal string Root { get; }
+        internal InventoryFolder[] Snapshot => _snapshot;
 
         internal InventorySubscription(string account, string root)
         {
@@ -141,6 +148,13 @@ public static partial class BgiDataCenter
                     Signal();
         }
 
+        internal void ClearSnapshot(string profile, long clearedThrough)
+        {
+            // Capture and clear both publish under InventoryHistoryGate.
+            _snapshot = _snapshot.Select(folder => folder.Profile.Id == profile
+                ? folder with { Files = [], Records = [], ClearedThrough = clearedThrough } : folder).ToArray();
+        }
+
         private void Signal() => _events.Writer.TryWrite(0);
 
         private async Task RunAsync(CancellationToken ct)
@@ -163,12 +177,15 @@ public static partial class BgiDataCenter
                             await Task.Delay(650, ct).ConfigureAwait(false);
                             folders = DiscoverInventory(Root, ct);
                         }
-                        RequireCurrentInventoryRoot(_account, Root);
-                        folders = CaptureInventoryHistory(_account, Root, folders, ct);
-                        ct.ThrowIfCancellationRequested();
-                        _snapshot = folders;
-                        _failure = null;
-                        Interlocked.Exchange(ref _retentionDay, DateTime.Today.Ticks);
+                        lock (InventoryHistoryGate)
+                        {
+                            RequireCurrentInventoryRoot(_account, Root);
+                            folders = CaptureInventoryHistory(_account, Root, folders, ct);
+                            ct.ThrowIfCancellationRequested();
+                            _snapshot = folders;
+                            _failure = null;
+                            Interlocked.Exchange(ref _retentionDay, DateTime.Today.Ticks);
+                        }
                     }
                     catch (InventoryFault error) { _failure = error; }
                     catch (Exception error) when (error is IOException or UnauthorizedAccessException or SqliteException)

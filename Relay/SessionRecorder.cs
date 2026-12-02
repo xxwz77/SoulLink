@@ -323,7 +323,7 @@ namespace SoulLink.Relay
         ///      WGC 上也会周期重试 DDA（故障恢复后爬回首选后端）；
         ///   3) 运行期 GPU 后端死掉（D04：连续 Start 失败 / 持续不健康）→ 重新进入降级链；
         ///   4) 每次降级记录 fallbackReason/fallbackAt，进 StatusText（可观测）。</summary>
-        private static byte[]? CaptureBgraWithProbe(out int width, out int height)
+        private static byte[]? CaptureBgraWithProbe(out int width, out int height, bool checkDdaBlackFrames = false)
         {
             width = 0; height = 0;
             if (_captureMode != 0) return Capture.CaptureBgra(out width, out height);   // 显式模式：不探测、不自动降级
@@ -332,7 +332,7 @@ namespace SoulLink.Relay
             {
                 CheckCaptureHealth();   // ★ P0-A(D04)：运行期健康检查，必要时重进降级链
                 if (!_captureProbeComplete)
-                    return CaptureBgraWithProbe(out width, out height);
+                    return CaptureBgraWithProbe(out width, out height, checkDdaBlackFrames);
                 // ★ P0-A(D01)：BitBlt/WGC 上周期性重试更优 GPU 后端；成功即热切并返回其首帧，
                 //   失败则继续用当前后端出本拍，GpuRetrySeconds 后再试。RequestCaptureRetry 可立即触发。
 #if WGC
@@ -344,7 +344,7 @@ namespace SoulLink.Relay
                 _captureRetryRequested = false;
                 if (onFallbackBackend && (retryRequested || Stopwatch.GetTimestamp() >= _nextGpuRetryAt))
                 {
-                    byte[]? adopted = TryAdoptDdaBackend(out width, out height);
+                    byte[]? adopted = TryAdoptDdaBackend(checkDdaBlackFrames, out width, out height);
                     if (adopted != null) return adopted;
 #if WGC
                     if (Capture is BitBltCapture)
@@ -355,55 +355,28 @@ namespace SoulLink.Relay
 #endif
                     _nextGpuRetryAt = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * (double)GpuRetrySeconds);
                 }
-                return Capture.CaptureBgra(out width, out height);
+                byte[]? frame = Capture is DxgiDdaCapture activeDda
+                    ? CaptureDdaVideoBgra(activeDda, checkDdaBlackFrames, out width, out height)
+                    : Capture.CaptureBgra(out width, out height);
+                if (frame == null && Capture is DxgiDdaCapture { IsActive: true, HasCapturedFrame: false } restartedDda)
+                {
+                    // 独占全屏切换后 duplication 已重建，静止桌面可能尚未给出第一帧。
+                    _captureProbeComplete = false;
+                    _captureSwapGeneration++;
+                    return EvaluateDdaProbe(restartedDda, frame, "", ref width, ref height);
+                }
+                return frame;
             }
 
             // ── 起播探测：DDA → WGC → BitBlt ──
             // DDA 在首次抓帧时建立 DuplicateOutput，失败后尝试 WGC，再降级 BitBlt。
             if (Capture is DxgiDdaCapture dda)
             {
-                if (_probeClock == null) { _probeClock = Stopwatch.StartNew(); _probeSeeded = false; }
                 byte[]? frame = null;
                 string reason = "";
-                try { frame = dda.CaptureBgra(out width, out height); }
+                try { frame = CaptureDdaVideoBgra(dda, checkDdaBlackFrames, out width, out height); }
                 catch (Exception ex) { width = height = 0; reason = ex.GetType().Name + "：" + ex.Message; }
-                if (frame != null && frame.Length > 0 && dda.IsActive)
-                {
-                    RelayAgent.LogQuiet("[capture] 采用 DXGI-DDA（出帧 " + width + "x" + height + "）");
-                    _captureProbeComplete = true;
-                    _probeClock = null;
-                    lock (Gate) { _captureFallbackReason = ""; _captureFallbackAtUtc = default; }
-                    return frame;
-                }
-                if (reason.Length == 0) reason = dda.LastError.Length > 0 ? dda.LastError : "DDA 未出帧";
-                // ★ P0-A：DDA 尚未出首帧（静止桌面 WAIT_TIMEOUT / 建立中）≠ 后端不可用：给足窗口继续等，
-                //   窗口内先用一次性 BitBlt 垫首帧（观众不黑屏干等），桌面一动立即由 DDA 出帧。
-                //   仅当「连续 Start 失败达阈值」或「窗口耗尽」才降级 WGC，且之后仍周期性重试回 DDA。
-                bool ddaWindowExpired = dda.IsActive
-                    ? _probeClock.ElapsedMilliseconds >= DdaFirstFrameWindowMs
-                    : _probeClock.ElapsedMilliseconds >= DdaEstablishWindowMs;
-                if (!ddaWindowExpired && dda.ConsecutiveFailures < DdaDeadFailureCount)
-                {
-                    if (!_probeSeeded)
-                    {
-                        _probeSeeded = true;
-                        var seeder = new BitBltCapture();
-                        byte[]? seed = seeder.CaptureBgra(out width, out height);
-                        seeder.Dispose();
-                        if (seed != null)
-                        {
-                            RelayAgent.LogQuiet("[capture] DXGI-DDA 首帧前 BitBlt 垫帧，继续等 DDA 首帧");
-                            return seed;
-                        }
-                    }
-                    Thread.Sleep(10);
-                    return null;
-                }
-                RelayAgent.LogQuiet("[capture] DXGI-DDA 降级：" + reason);
-                dda.Dispose();
-                _capture = CreateFallbackCapture(ref reason);
-                ApplyCaptureFallback(reason);
-                return CaptureBgraWithProbe(out width, out height);
+                return EvaluateDdaProbe(dda, frame, reason, ref width, ref height);
             }
 #if WGC
             if (Capture is WgcCapture wgc)
@@ -452,9 +425,63 @@ namespace SoulLink.Relay
             return Capture.CaptureBgra(out width, out height);
         }
 
+        private static byte[]? CaptureDdaVideoBgra(DxgiDdaCapture dda, bool checkDdaBlackFrames, out int width, out int height)
+        {
+            bool wasUsingBitBlt = dda.UsingBitBltFallback;
+            byte[]? frame = dda.CaptureVideoBgra(checkDdaBlackFrames, out width, out height);
+            if (wasUsingBitBlt != dda.UsingBitBltFallback)
+            {
+                _captureSwapGeneration++;
+                lock (Gate)
+                {
+                    _captureFallbackReason = dda.UsingBitBltFallback ? "DDA 持续黑帧，主显示器 BitBlt 有画面" : "";
+                    _captureFallbackAtUtc = dda.UsingBitBltFallback ? DateTime.UtcNow : default;
+                }
+            }
+            return frame;
+        }
+
+        private static byte[]? EvaluateDdaProbe(DxgiDdaCapture dda, byte[]? frame, string reason, ref int width, ref int height)
+        {
+            if (frame is { Length: > 0 } && dda.IsActive)
+            {
+                RelayAgent.LogQuiet("[capture] 采用 DXGI-DDA（出帧 " + width + "x" + height + "）");
+                _captureProbeComplete = true;
+                _probeClock = null;
+                lock (Gate) { _captureFallbackReason = ""; _captureFallbackAtUtc = default; }
+                return frame;
+            }
+
+            if (_probeClock == null) { _probeClock = Stopwatch.StartNew(); _probeSeeded = false; }
+            long waitMs = dda.IsActive ? DdaFirstFrameWindowMs : DdaEstablishWindowMs;
+            if (_probeClock.ElapsedMilliseconds < waitMs && dda.ConsecutiveFailures < DdaDeadFailureCount)
+            {
+                if (!_probeSeeded && !dda.HasProtectedContent)
+                {
+                    _probeSeeded = true;
+                    using var seeder = new BitBltCapture();
+                    byte[]? seed = seeder.CaptureBgra(out width, out height);
+                    if (seed != null)
+                    {
+                        RelayAgent.LogQuiet("[capture] DXGI-DDA 首帧前 BitBlt 垫帧，继续等 DDA 首帧");
+                        return seed;
+                    }
+                }
+                Thread.Sleep(10);
+                return null;
+            }
+
+            if (reason.Length == 0) reason = dda.LastError.Length > 0 ? dda.LastError : "DDA 未出帧";
+            RelayAgent.LogQuiet("[capture] DXGI-DDA 降级：" + reason);
+            dda.Dispose();
+            _capture = CreateFallbackCapture(ref reason);
+            ApplyCaptureFallback(reason);
+            return CaptureBgraWithProbe(out width, out height);
+        }
+
         /// <summary>★ P0-A(D01)：BitBlt/WGC 兜底期间尝试重新接管 DDA。成功（拿到首帧）即热切 Capture 并返回该帧；
         /// 失败销毁候选并返回 null（保持现后端）。静止桌面拿不到新帧 → 接管失败，等下一周期。</summary>
-        private static byte[]? TryAdoptDdaBackend(out int width, out int height)
+        private static byte[]? TryAdoptDdaBackend(bool checkDdaBlackFrames, out int width, out int height)
         {
             width = 0; height = 0;
             DxgiDdaCapture? candidate = null;
@@ -462,7 +489,8 @@ namespace SoulLink.Relay
             {
                 candidate = new DxgiDdaCapture();
                 byte[]? frame = candidate.CaptureBgra(out width, out height);
-                if (frame != null && frame.Length > 0 && candidate.IsActive)
+                if (frame is { Length: > 0 } && candidate.IsActive &&
+                    (!checkDdaBlackFrames || candidate.CanAdoptForVideo(frame, width, height)))
                 {
                     Capture.Dispose();
                     _capture = candidate;
@@ -579,7 +607,7 @@ namespace SoulLink.Relay
         {
             switch (Capture)
             {
-                case DxgiDdaCapture dda: return (dda.CaptureAdapterVendorId, dda.CaptureAdapterName);
+                case DxgiDdaCapture { UsingBitBltFallback: false } dda: return (dda.CaptureAdapterVendorId, dda.CaptureAdapterName);
 #if WGC
                 case WgcCapture wgc: return (wgc.CaptureAdapterVendorId, wgc.CaptureAdapterName);
 #endif
@@ -971,7 +999,10 @@ namespace SoulLink.Relay
                         }
                     }
 
-                    if (gpuConverter != null && encoder is NvencSdkEncoder nvencZero)
+                    bool checkDdaBlackFrames = hasViewers && _captureMode == 0;
+                    bool needsDdaCpuFrame = _captureMode == 0 && Capture is DxgiDdaCapture ddaVideo &&
+                        (ddaVideo.UsingBitBltFallback || (checkDdaBlackFrames && ddaVideo.NeedsCpuVideoFrame(Environment.TickCount64)));
+                    if (gpuConverter != null && encoder is NvencSdkEncoder nvencZero && !needsDdaCpuFrame)
                     {
                         bool zeroHandled = false;   // 本拍是否已由零拷贝成功产出 NAL
                         var zeroClock = Stopwatch.StartNew();   // ★ P0-F：零拷贝单帧耗时埋点
@@ -1094,7 +1125,7 @@ namespace SoulLink.Relay
                     }
 
                     var frameStart = Stopwatch.StartNew();
-                    var bgra = CaptureBgraWithProbe(out int width, out int height);
+                    var bgra = CaptureBgraWithProbe(out int width, out int height, checkDdaBlackFrames);
                     // ★ T29：抓完立刻复位，避免影响后续拍（下一拍若不是输入触发就该等满超时）
                     if (Capture is DxgiDdaCapture ddaReset) ddaReset.InputTriggeredFrame = false;
                     _loopSequence++; _lastCaptureAt = DateTime.UtcNow;
@@ -1116,6 +1147,8 @@ namespace SoulLink.Relay
                         continue;
                     }
                     Interlocked.Exchange(ref _healthCaptureAt, Environment.TickCount64);
+                    bool captureChanged = captureGeneration != _captureSwapGeneration;
+                    forceKeyFrame |= captureChanged;
                     if (forceKeyFrame && encoder != null)
                     {
                         if (encoder is NvencSdkEncoder)
@@ -1137,15 +1170,15 @@ namespace SoulLink.Relay
                     //   DDA 出帧序号增长 = 桌面确实更新 → 绝不跳过（操作画面绝不误判静止）。
                     bool desktopChanged;
                     long currentFrameSeq = -1;
-                    if (Capture is DxgiDdaCapture ddaBackend)
+                    if (Capture is DxgiDdaCapture { UsingBitBltFallback: false } ddaBackend)
                     {
                         currentFrameSeq = ddaBackend.FrameSequence;
-                        desktopChanged = previousFrameSeq < 0 || currentFrameSeq != previousFrameSeq;
+                        desktopChanged = captureChanged || previousFrameSeq < 0 || currentFrameSeq != previousFrameSeq;
                     }
                     else
                     {
                         // 其它后端（BitBlt / WGC）无 DDA 的 FRAME_INFO，沿用全帧字节比较。
-                        desktopChanged = previousBgra == null || !previousBgra.AsSpan().SequenceEqual(bgra);
+                        desktopChanged = captureChanged || previousBgra == null || !previousBgra.AsSpan().SequenceEqual(bgra);
                     }
                     int ew = width & ~1, eh = height & ~1;
                     // ★ P0-D（2026-11-24）帧 pacing 与保活策略：

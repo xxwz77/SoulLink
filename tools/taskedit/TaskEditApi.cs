@@ -51,7 +51,8 @@ namespace SoulLink.TaskEdit
             bool dragonWrite = ctx.Request.HttpMethod == "POST" && (path.Equals(dragonRoute, StringComparison.OrdinalIgnoreCase) || path.StartsWith(dragonRoute + "/", StringComparison.OrdinalIgnoreCase));
             bool templateListWrite = ctx.Request.HttpMethod == "POST" && path.Equals("/taskedit/api/templatelists", StringComparison.OrdinalIgnoreCase);
             bool pickListWrite = ctx.Request.HttpMethod == "POST" && path.Equals("/taskedit/api/picklists", StringComparison.OrdinalIgnoreCase);
-            if (dragonWrite || templateListWrite || pickListWrite)
+            bool groupWrite = ctx.Request.HttpMethod == "POST" && path.StartsWith("/taskedit/api/groups/", StringComparison.OrdinalIgnoreCase);
+            if (dragonWrite || templateListWrite || pickListWrite || groupWrite)
             {
                 if (!auth.MatchesAnyCookie(ctx)) return Json(ctx, new { ok = false, error = "请先登录后再修改配置" }, 401);
                 if (!SameOrigin(ctx.Request))

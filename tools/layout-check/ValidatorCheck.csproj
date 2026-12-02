@@ -14,6 +14,7 @@
     <Compile Include="..\..\Models\FlowEdits.cs" />
     <Compile Include="..\..\Services\FlowValidator.cs" />
     <Compile Include="..\..\Services\FlowActionBinding.cs" />
+    <Compile Include="..\..\Services\QuickActionPlan.cs" />
     <Compile Include="..\..\Services\WorkbenchMergeService.cs" />
     <!-- BgiPathResolver 依赖 App.Config 等运行时设施，做最小替身 -->
     <Compile Include="ValidatorStubs.cs" /><Compile Include="..\..\Models\PlcLogic.cs" /><Compile Include="..\..\Services\BgiDataDependency.cs" />

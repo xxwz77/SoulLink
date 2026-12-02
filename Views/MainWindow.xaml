@@ -38,10 +38,6 @@
                                 <Setter TargetName="Plate" Property="Background" Value="{DynamicResource DesktopSelection}" />
                                 <Setter TargetName="Marker" Property="Visibility" Value="Visible" />
                             </Trigger>
-                            <Trigger Property="IsKeyboardFocused" Value="True">
-                                <Setter TargetName="Plate" Property="BorderBrush" Value="{DynamicResource DesktopAccent}" />
-                                <Setter TargetName="Plate" Property="BorderThickness" Value="1" />
-                            </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -105,6 +101,11 @@
                                             Background="Transparent" BorderBrush="{DynamicResource DesktopAccent}" BorderThickness="1">
                                         <TextBlock x:Name="IdentityBadgeText" Text="挂机版" FontSize="9.5"
                                                    Foreground="{DynamicResource DesktopAccent}" />
+                                    </Border>
+                                    <Border x:Name="ExperimentalBadge" Visibility="Collapsed" CornerRadius="5" Padding="6,1"
+                                            VerticalAlignment="Center" Margin="7,0,0,0"
+                                            BorderBrush="{DynamicResource DesktopAccent}" BorderThickness="1">
+                                        <TextBlock Text="Experimental" FontSize="10" Foreground="{DynamicResource DesktopAccent}" />
                                     </Border>
                                 </StackPanel>
                                 <!-- 版本号：点击检查更新；有新版时变琥珀色并显示红点 -->
@@ -260,19 +261,6 @@
                                                    VerticalAlignment="Center" FontSize="15" />
                                     </Grid>
                                 </Button>
-                                <Button x:Name="NavDataCenter" Tag="datacenter" ToolTip="数据中心" Style="{StaticResource DesktopNavButton}"
-                                        Click="RailIcon_Click">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="46" />
-                                            <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Text="&#xE1D3;" FontFamily="Segoe MDL2 Assets" FontSize="19"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                        <TextBlock x:Name="NavTextDataCenter" Grid.Column="1" Text="数据中心"
-                                                   VerticalAlignment="Center" FontSize="15" />
-                                    </Grid>
-                                </Button>
                                 <Button x:Name="NavUpdate" Tag="update" ToolTip="更新" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click">
                                     <Grid>
@@ -312,6 +300,32 @@
                                                    VerticalAlignment="Center" FontSize="15" />
                                     </Grid>
                                 </Button>
+                                <Button x:Name="NavMiyoushe" Tag="miyoushe" ToolTip="米游社" Visibility="Collapsed" Style="{StaticResource DesktopNavButton}"
+                                        Click="RailIcon_Click">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="&#xE77B;" FontFamily="Segoe MDL2 Assets" FontSize="19"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="NavTextMiyoushe" Grid.Column="1" Text="米游社"
+                                                   VerticalAlignment="Center" FontSize="15" />
+                                    </Grid>
+                                </Button>
+                                <Button x:Name="NavMessages" Tag="messages" ToolTip="消息通知" Visibility="Collapsed" Style="{StaticResource DesktopNavButton}"
+                                        Click="RailIcon_Click">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="&#xE715;" FontFamily="Segoe MDL2 Assets" FontSize="19"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="NavTextMessages" Grid.Column="1" Text="消息通知"
+                                                   VerticalAlignment="Center" FontSize="15" />
+                                    </Grid>
+                                </Button>
                                 <Button x:Name="NavCli" Tag="cli" ToolTip="命令行" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click">
                                     <Grid>
@@ -326,8 +340,8 @@
                                     </Grid>
                                 </Button>
                                 </StackPanel>
-                                <Button x:Name="NavPluginRepository" Grid.Row="1" Tag="plugins" ToolTip="插件仓库"
-                                        AutomationProperties.Name="插件仓库" Style="{StaticResource DesktopNavButton}"
+                                <Button x:Name="NavPluginRepository" Grid.Row="1" Tag="plugins" ToolTip="模块仓库"
+                                        AutomationProperties.Name="模块仓库" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click" Margin="0">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
@@ -336,7 +350,7 @@
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Text="&#xE74C;" FontFamily="Segoe MDL2 Assets" FontSize="19"
                                                    HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                        <TextBlock x:Name="NavTextPluginRepository" Grid.Column="1" Text="插件仓库"
+                                        <TextBlock x:Name="NavTextPluginRepository" Grid.Column="1" Text="模块仓库"
                                                    VerticalAlignment="Center" FontSize="15" />
                                     </Grid>
                                 </Button>
@@ -427,6 +441,12 @@
                             </Grid>
                             <Grid x:Name="PageSettings" Visibility="Collapsed">
                                 <vm:SettingsPage x:Name="SettingsView" />
+                            </Grid>
+                            <Grid x:Name="PageMiyoushe" Visibility="Collapsed">
+                                <vm:MiyousheModulePage x:Name="MiyousheModuleView" />
+                            </Grid>
+                            <Grid x:Name="PageMessages" Visibility="Collapsed">
+                                <vm:MessageCenterPage x:Name="MessageCenterView" />
                             </Grid>
                             <Grid x:Name="PagePluginRepository" Visibility="Collapsed">
                                 <vm:PluginRepositoryPage x:Name="PluginRepositoryView" />

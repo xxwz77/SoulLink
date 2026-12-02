@@ -17,6 +17,7 @@ namespace SoulLink.Services
     /// </summary>
     public static class LobbyApi
     {
+        internal static event Action<string>? RoomDeparted;
         private static readonly HttpClient _http;
         /// <summary>
         /// 内置默认地址：**空**。服务器地址来自单一设置（ServerEndpoints），
@@ -274,6 +275,7 @@ namespace SoulLink.Services
         public sealed class DepartResult
         {
             public bool Ok { get; set; }
+            public string DispatchId { get; set; } = "";
             public string Message { get; set; } = "";
             public List<DepartTarget> Targets { get; set; } = new();
         }
@@ -323,8 +325,14 @@ namespace SoulLink.Services
             try
             {
                 using var req = Req(HttpMethod.Post, "/api/rooms/depart");
+                var notify = RoomDeparted;
                 var r = await SendAsync<DepartResult>(req,
                     new { roomId }, ct).ConfigureAwait(false);
+                if (r?.Ok == true)
+                {
+                    string dispatch = Guid.TryParseExact(r.DispatchId, "N", out var id) ? id.ToString("N") : Guid.NewGuid().ToString("N");
+                    notify?.Invoke(roomId + "/" + dispatch);
+                }
                 return r ?? new DepartResult { Ok = false, Message = "服务器无响应" };
             }
             catch (Exception ex) { return new DepartResult { Ok = false, Message = ex.Message }; }

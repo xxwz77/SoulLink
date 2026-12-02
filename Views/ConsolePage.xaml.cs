@@ -95,6 +95,7 @@ namespace SoulLink.Views
                     window.Deactivated += (_, __) =>
                     {
                         CancelRdpEscape();
+                        EnsureFullScreenMenuWatch(false);
                         // 只释放输入，不隐藏保护层。真实 Win32 Owner + 非 Topmost
                         // 已保证它随主窗口沉到其他应用下面；Hide() 会让保护层消失。
                         _busyOverlayWindow?.HideForOwnerState();
@@ -104,7 +105,8 @@ namespace SoulLink.Views
                     };
                     window.Activated += (_, __) => Dispatcher.InvokeAsync(() =>
                     {
-                        InstallRdpEscapeHook();
+                        if (_isFullScreen && IsVisible) EnsureFullScreenMenuWatch(true);
+                        RearmFullScreenHooks();
                         if (_busyVisible) SetBusyVisible(true);
                         UpdateShield();
                     });
@@ -173,6 +175,7 @@ namespace SoulLink.Views
             };
             Unloaded += (_, __) =>
             {
+                EnsureFullScreenMenuWatch(false);
                 CancelRdpEscape();
                 _rdpEscapeHook?.Dispose();
                 _rdpEscapeHook = null;
@@ -205,7 +208,6 @@ namespace SoulLink.Views
                         //   表现为"画面全空，必须切页再回来才好"。
                         //   现在无条件走恢复路径，具体谁能显示由 ApplyLayout 按 IsConnected 决定。
                         SetHiddenForPageSwitch(false);
-                        ApplyLayout();
                         _viewing?.Console?.OnShown();
 
                         // ★ 页面重新可见时必须**显式**恢复当前画面的前台资格。
@@ -241,12 +243,14 @@ namespace SoulLink.Views
             };
             Loaded += (_, __) => Activate();
 
-            double sens = App.Config.Settings.LookSensitivity > 0 ? App.Config.Settings.LookSensitivity : 4.0;
+            double sens = App.Config.Settings.LookSensitivity > 0
+                ? App.Config.Settings.LookSensitivity
+                : AppSettings.DefaultLookSensitivity;
             if (SensSlider != null)
             {
                 // ★ 必须先屏蔽 ValueChanged 再赋值：
                 //   工具栏浮层里的 SensSlider 和「RDP 通用设置」共用同一个设置项，
-                //   而 XAML 里写死 Value="4"。构造时直接赋值会触发 SensSlider_ValueChanged，
+                //   构造时直接赋值会触发 SensSlider_ValueChanged，
                 //   它无脑 ConfigStore.Save(...) —— 结果用户保存的灵敏度在下次启动时被覆盖。
                 //   （实测：写入 9.5 → 重启后变成 1/4）
                 _suppressSensSave = true;
@@ -563,6 +567,7 @@ namespace SoulLink.Views
             try
             {
                 CancelRdpEscape();
+                _viewing?.Console?.SetForegroundActive(false);
                 _shieldWatch?.Stop();
                 // 全屏菜单定时器同理：只有本页可见时才需要
                 EnsureFullScreenMenuWatch(false);
@@ -580,7 +585,7 @@ namespace SoulLink.Views
                 try
                 {
                     var console = _viewing?.Console;
-                    if (console == null || ViewPage.Visibility != Visibility.Visible || !IsVisible)
+                    if (console == null || !ViewPage.IsVisible || !IsVisible)
                     {
                         _shieldWatchedConsole = null;
                         _shieldWatchedGeneration = -1;
@@ -619,7 +624,7 @@ namespace SoulLink.Views
                         //   单纯换焦点不算，用户已经在操作了。
                         bool mustReprotect = !hadIdentity || generationChanged || handleChanged;
 
-                        if (mustReprotect && !_shieldReleased)
+                        if (mustReprotect && ShouldLockVisibleTiles(Window.GetWindow(this)))
                         {
                             SetShieldReleased(false);
                             console.ReleasePointerForRearm();
@@ -628,12 +633,9 @@ namespace SoulLink.Views
                         }
                     }
 
-                    // ★ 自愈：确认"该锁的时候宿主窗口真的被禁用了"。
-                    //   保护层是"拦截"能力，失效必须能自愈，不能指望某次回调。
-                    console.EnsureShieldEnforced();
-
                     // 鼠标离开画布 / 窗口失活 → 重新上锁（全屏时不锁）。
-                    if (!_isFullScreen && _shieldReleased && ShouldRelockByPointer(Window.GetWindow(this)))
+                    var owner = Window.GetWindow(this);
+                    if (!_isFullScreen && App.Config.Settings.RdpCaptureOnClick && _shieldReleased && ShouldRelockByPointer(owner))
                     {
                         Debug("鼠标离开画布或窗口失活 → 重新上锁");
                         RearmShield(force: true);
@@ -642,38 +644,31 @@ namespace SoulLink.Views
                     // 只有解锁态才跟随 RDP 焦点（锁定态焦点会残留原处）。
                     if (_shieldReleased && !IsShieldLockedNow()) FollowRdpFocus();
 
-                    // 持续满足保护条件就保持锁定，不依赖连接/动画的某次回调。
-                    if (!_shieldReleased && !console.ShieldLocked)
+                    // 每个可见格子的原生窗口都要自检，包括未取得焦点的格子。
+                    bool want = ShouldLockVisibleTiles(owner);
+                    if (!_isFullScreen && !_changingFullScreenLayout && ApplyShieldToAllTiles(want) && want
+                        && (DateTime.UtcNow - _lastShieldRecoveryLog).TotalSeconds > 5)
                     {
-                        UpdateShield();
-                        if ((DateTime.UtcNow - _lastShieldRecoveryLog).TotalSeconds > 5)
-                        {
-                            _lastShieldRecoveryLog = DateTime.UtcNow;
-                            Debug("保护层看门狗恢复锁定（无需切页）");
-                        }
+                        _lastShieldRecoveryLog = DateTime.UtcNow;
+                        Debug("保护层看门狗恢复锁定（无需切页）");
                     }
                     RefreshInputIndicator();
                 }
                 catch (Exception ex) { App.AppendErrorLog("保护层看门狗", ex); }
             };
-            _shieldWatch.Start();
+            if (IsVisible) _shieldWatch.Start();
         }
 
         private void RecreateShieldAfterConsoleDisposal()
         {
-            // 注销销毁整个 ActiveX 时同步销毁保护层 HWND，下次新建不复用旧状态。
-            _shieldWatch?.Stop();
-            _shieldWatch = null;
+            // 销毁 ActiveX 后重置已移除画面的观察状态，剩余画面立即按当前布局同步。
             _shieldWatchedConsole = null;
             _shieldWatchedGeneration = -1;
             _shieldWatchedHandle = IntPtr.Zero;
             _shieldPendingNewTab = null;
             _shieldPendingAfterBusy = false;
             SetShieldReleased(false);
-            // 保护层没有 HWND 了，注销时只需解掉禁用状态，
-            // 否则新会话的宿主窗口会一上来就是禁用的。
-            try { _viewing?.Console?.UnlockShield("注销后复位"); } catch { }
-            EnsureShieldWatch();
+            UpdateShield();
         }
 
         // ★ 保护层不再有原生浮层窗口。
@@ -736,7 +731,7 @@ namespace SoulLink.Views
                 var win = Window.GetWindow(this);
                 bool pageVisible = win != null && win.IsVisible
                                    && win.WindowState != WindowState.Minimized
-                                   && ViewPage.Visibility == Visibility.Visible
+                                   && ViewPage.IsVisible
                                    && ConfigPage.Visibility != Visibility.Visible;
 
                 // ★ 读**真实**锁定态，不再自己按 _shieldReleased 推一遍。
@@ -744,9 +739,7 @@ namespace SoulLink.Views
                 //   原实现用 needShield = ... && !_shieldReleased 反推，
                 //   于是锁定态永远显示"未接管"，用户根本看不出保护层在工作
                 //   （实测：解锁后也一直显示未接管）。
-                //   唯一真源是 console.ShieldLocked —— 宿主窗口是否真被禁用。
-                var console = _viewing?.Console;
-                bool locked = console?.ShieldLocked == true;
+                bool locked = pageVisible && IsShieldLockedNow();
                 bool armed = locked && !_shieldReleased;
 
                 UpdateInputIndicator(connected && pageVisible && !armed, armed);
@@ -771,11 +764,16 @@ namespace SoulLink.Views
         /// <summary>保护层是否已被用户点掉（离开视口或切页后重置）。</summary>
         private bool _shieldReleased;
 
-        /// <summary>
-        /// 同步保护层显示状态。
-        /// 条件：勾选「点击画面才捕获」+ 已连接 + 非自由视角 + 未点掉 + 主窗口在前台。
-        /// 真实 Win32 Owner 保证浮层不会越过主窗口；失活时同步隐藏并重新锁定。
-        /// </summary>
+        private bool ShouldLockVisibleTiles(Window? owner)
+            => !_isFullScreen
+               && App.Config.Settings.RdpCaptureOnClick
+               && _viewing?.Console?.IsLooking != true
+               && !_shieldReleased
+               && !_pageHidden
+               && ViewPage.IsVisible
+               && ConfigPage.Visibility != Visibility.Visible
+               && owner is { IsVisible: true, WindowState: not WindowState.Minimized };
+
         /// <summary>
         /// 同步保护层状态：锁定全部可见画面（禁用其 RDP 宿主窗口）。
         ///
@@ -788,27 +786,10 @@ namespace SoulLink.Views
         {
             try
             {
-                var console = _viewing?.Console;
-                bool connected = console?.IsConnected == true;
-                var win = Window.GetWindow(this);
-                bool visible = win != null && win.IsVisible && win.WindowState != WindowState.Minimized;
-
-                // 需要锁定 = 勾选了点击捕获 + 有画面 + 非自由视角 + 用户未接管 + 页面可见 + 非全屏
-                bool want = !_isFullScreen
-                            && App.Config.Settings.RdpCaptureOnClick
-                            && console != null
-                            && !console.IsLooking
-                            && !_shieldReleased
-                            && ViewPage.Visibility == Visibility.Visible
-                            && ConfigPage.Visibility != Visibility.Visible
-                            && visible;
-
-                UpdateInputIndicator(connected && !want);
-                ShieldTrace(want ? "lock" : "unlock", _viewing);
-
-                // ★★ 锁**全部**可见画面，不能只锁焦点那个 ★★
-                //   保护层的语义是"整个画面区都还没接管"。
+                bool want = ShouldLockVisibleTiles(Window.GetWindow(this));
                 ApplyShieldToAllTiles(want);
+                RefreshInputIndicator();
+                ShieldTrace(want ? "lock" : "unlock", _viewing);
             }
             catch (Exception ex) { App.AppendErrorLog("UpdateShield", ex); }
         }
@@ -819,34 +800,28 @@ namespace SoulLink.Views
         /// ★ 只处理"当前真正显示着 RDP"的格子：未连接/折叠的没有可交互画面，
         ///   锁它没有意义，还会在它们连上时留下"一上来就被禁用"的怪状态。
         /// </summary>
-        private void ApplyShieldToAllTiles(bool want)
+        private bool ApplyShieldToAllTiles(bool want)
         {
+            bool changed = false;
             foreach (var t in _tiles)
             {
                 var c = t.Console;
-                if (c == null) continue;
-
-                bool reachable = t.Chrome != null
-                                 && t.Chrome.Visibility == Visibility.Visible
-                                 && c.IsConnected;
                 try
                 {
-                    if (want && reachable)
-                    {
-                        if (!c.ShieldLocked) c.LockShield("UpdateShield");
-                        else c.EnsureShieldEnforced();
-                    }
-                    else if (c.ShieldLocked)
-                    {
-                        c.UnlockShield("UpdateShield");
-                    }
+                    bool locked = c.ShieldLocked;
+                    bool shouldLock = want && t.Chrome.IsVisible && !c.IsLooking && (locked || c.IsConnected);
+                    if (shouldLock == locked) c.EnsureShieldEnforced();
+                    else if (shouldLock) c.LockShield("UpdateShield");
+                    else c.UnlockShield("UpdateShield", restoreFocus: false);
+                    changed |= locked != c.ShieldLocked;
                 }
                 catch (Exception ex) { App.AppendErrorLog("ApplyShieldToAllTiles", ex); }
             }
 
             // ★ 锁定态变化后必须重画边框，否则保护层框不会出现/消失。
             //   原来这里没有这一步，用户看到的是"锁着但没有框"。
-            try { UpdateTileChrome(); } catch { }
+            if (changed) UpdateTileChrome();
+            return changed;
         }
 
         /// <summary>当前是否处于锁定态（任一格子锁着即算）。</summary>
@@ -1668,11 +1643,13 @@ namespace SoulLink.Views
                 else if (CurrentLayoutMode != ConsoleLayoutMode.Single && _openedIds.Contains(row.Account.Id))
                 {
                     // 多画面下点标签 = 把焦点移到那一格，布局不变
+                    bool returningToView = !ViewPage.IsVisible;
                     _showGeneralSettings = false;
                     ConfigPage.Visibility = Visibility.Collapsed;
                     ViewPage.Visibility = Visibility.Visible;
                     ViewOps.Visibility = Visibility.Visible;
                     SetFocus(row, reason: "tab-click");
+                    if (returningToView) SyncNativeVisibility();
                 }
                 else { _showGeneralSettings = false; _ = ShowViewPageAsync(row); }
             };
@@ -1693,6 +1670,7 @@ namespace SoulLink.Views
             SetBusyVisible(false);
             ViewPage.Visibility = Visibility.Collapsed;
             ViewOps.Visibility = Visibility.Collapsed;
+            SyncNativeVisibility();
             RenderTabs();
             RebuildUserList();
         }
@@ -1717,6 +1695,7 @@ namespace SoulLink.Views
                 item.Console?.SetForegroundActive(ReferenceEquals(item, row));
             _viewing = row;
             bool newTab = _openedIds.Add(row.Account.Id); // 首次打开才创建新标签
+            SetShieldReleased(false);
             ConfigPage.Visibility = Visibility.Collapsed;
             ViewPage.Visibility = Visibility.Visible;
             ViewOps.Visibility = Visibility.Visible;
@@ -1758,7 +1737,6 @@ namespace SoulLink.Views
             }
 
             row.Console.SetForegroundActive(true);
-            SetShieldReleased(false);
             if (!newTab) _shieldPendingAfterBusy = !alreadyConnected;
             UpdateShield();
             row.Console.EnsureInputRestored();
@@ -2028,8 +2006,6 @@ namespace SoulLink.Views
                     ? UiBrush.Get("DesktopAccent", 0x77)
                     : UiBrush.Get("TextPrimary", 0x18),
                 BorderThickness = new Thickness(1),
-                // 去掉焦点虚线框（用户反馈）
-                FocusVisualStyle = null,
                 AllowDrop = true
             };
 
@@ -2130,8 +2106,6 @@ namespace SoulLink.Views
                 try { DragDrop.DoDragDrop(dragHandle, new DataObject("SoulLinkAccount", row.Account.Id), DragDropEffects.Move); } catch { }
             };
 
-            // 单独设置空白卡片的焦点样式；内部 CheckBox 不能替换为 null 模板。
-            border.FocusVisualStyle = (Style)FindResource("NoFocusVisual");
             border.Child = grid;
 
             // 卡片空白区可拖动排序；单击、勾选和右键仍保持各自行为。
@@ -2220,7 +2194,6 @@ namespace SoulLink.Views
                 Padding = new Thickness(10, 8, 10, 8),
                 Margin = new Thickness(0, 0, 0, 8),
                 Cursor = Cursors.Hand,
-                FocusVisualStyle = (Style)FindResource("NoFocusVisual"),
                 Background = on
                     ? UiBrush.Get("DesktopAccent", 0x2E)
                     : UiBrush.Get("TextPrimary", 0x0E),
@@ -2266,6 +2239,7 @@ namespace SoulLink.Views
             _showGeneralSettings = true;
             _editing = null;
             _viewing = null;
+            SetShieldReleased(false);
             ConfigPage.Visibility = Visibility.Visible;
             ViewPage.Visibility = Visibility.Collapsed;
             ViewOps.Visibility = Visibility.Collapsed;
@@ -2277,6 +2251,7 @@ namespace SoulLink.Views
             //   而且用户随手一改就会把旧值回写覆盖掉网页的设置。
             try { GeneralSettingsPanel.Reload(); } catch { }
             SetBusyVisible(false);
+            SyncNativeVisibility();
             RebuildUserList();
             RenderTabs();
         }
@@ -2708,7 +2683,7 @@ namespace SoulLink.Views
             c.ShieldVisibleRequested += (_, visible) =>
                 Dispatcher.InvokeAsync(() =>
                 {
-                    if (!ReferenceEquals(row, _viewing)) return;
+                    if (!ReferenceEquals(row, _viewing) || c.IsLooking == visible) return;
 
                     // ★★ 3.2.6：自由视角切换后**重挂全屏热键钩子** ★★
                     //   实测故障：全屏 → 开自由视角 → 关自由视角 → F11 再也退不出。
@@ -2717,10 +2692,12 @@ namespace SoulLink.Views
                     //   true，但回调不再命中原有热键。
                     //   Windows 的 LL 钩子链按安装顺序排队，重挂才能回到链首
                     //   （LowLevelKeyboardHook.Rearm 的注释也是这个意思）。
-                    try { InstallFullScreenHooks(); } catch { }
+                    try { RearmFullScreenHooks(); } catch { }
 
                     if (!visible)
                     {
+                        UpdateShield();
+                        if (Window.GetWindow(this)?.IsActive == true) c.ForceKeyboardFocus();
                         return;
                     }
                     // 退出自由视角：视为"操作完毕"，重新进入需点击状态
@@ -2748,7 +2725,7 @@ namespace SoulLink.Views
                         if (!_initialized) return;
                         if (ReferenceEquals(row, _viewing))
                         {
-                            if (connected) InstallRdpEscapeHook();
+                            if (connected) RearmFullScreenHooks();
                             else CancelRdpEscape();
                         }
                         Debug("连接状态变化 → 重排：" + ownerRow.Account.Caption
@@ -3072,12 +3049,21 @@ namespace SoulLink.Views
         /// 由 FlowRunner.SessionOpBridge 调用；目标账号按用户名匹配行。
         /// ★ 必须在 UI 线程上执行（RDP 控件/切画面都要求 UI 线程）。
         /// </summary>
-        public Task<(bool ok, string msg)> RunSessionOpAsync(string userName, SoulLink.Services.FlowRunner.SessionOpKind kind, int waitSeconds)
+        private static bool MayManageMessagingSession(int sessionId, string userName)
+        {
+            if (QuickActionPlan.IsPhysicalConsoleSession(sessionId)) return false;
+            var principal = userName.Contains('\\') || userName.Contains('@') ? userName : Environment.MachineName + "\\" + userName;
+            var sid = new System.Security.Principal.NTAccount(principal).Translate(typeof(System.Security.Principal.SecurityIdentifier));
+            return QuickActionPlan.MatchesSessionOwner(sessionId,sid.Value);
+        }
+
+        public Task<(bool ok, string msg)> RunSessionOpAsync(string userName, SoulLink.Services.FlowRunner.SessionOpKind kind, int waitSeconds,
+            string? targetId = null, Func<bool>? authorize = null)
         {
             var tcs = new TaskCompletionSource<(bool, string)>(TaskCreationOptions.RunContinuationsAsynchronously);
             async void Work()
             {
-                try { tcs.TrySetResult(await RunSessionOpCoreAsync(userName, kind, waitSeconds)); }
+                try { tcs.TrySetResult(await RunSessionOpCoreAsync(userName, kind, waitSeconds, targetId, authorize)); }
                 catch (Exception ex) { tcs.TrySetResult((false, "异常：" + ex.Message)); }
             }
             if (Dispatcher.CheckAccess()) Work();
@@ -3085,10 +3071,12 @@ namespace SoulLink.Views
             return tcs.Task;
         }
 
-        private async Task<(bool ok, string msg)> RunSessionOpCoreAsync(string userName, SoulLink.Services.FlowRunner.SessionOpKind kind, int waitSeconds)
+        private async Task<(bool ok, string msg)> RunSessionOpCoreAsync(string userName, SoulLink.Services.FlowRunner.SessionOpKind kind, int waitSeconds,
+            string? targetId, Func<bool>? authorize)
         {
             if (string.IsNullOrWhiteSpace(userName)) return (false, "会话操作缺少目标账号");
-            var row = _rows.FirstOrDefault(r =>
+            if (authorize?.Invoke() == false) return (false, "会话授权已变更。");
+            var row = targetId != null ? _rows.FirstOrDefault(r => r.Account.Id == targetId && r.Account.UserName == userName) : _rows.FirstOrDefault(r =>
                 string.Equals(r.Account.UserName, userName, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(SessionService.BareName(r.Account.UserName), SessionService.BareName(userName), StringComparison.OrdinalIgnoreCase));
             if (row == null) return (false, "找不到账号「" + userName + "」的画面行");
@@ -3100,6 +3088,8 @@ namespace SoulLink.Views
                     var s = (await SessionService.QueryAsync()).Find(si => si.Id > 0
                         && string.Equals(SessionService.BareName(si.UserName), SessionService.BareName(userName), StringComparison.OrdinalIgnoreCase));
                     if (s == null) return (true, "会话「" + userName + "」已不存在，无需注销");
+                    if (targetId != null && (!MayManageMessagingSession(s.Id, userName) || authorize?.Invoke() != true))
+                        return (false, "会话所有者或授权已变更。");
 
                     try { row.Console?.SetInputMode(ConsoleInputMode.Pointer); } catch { }
                     try { row.Console?.Disconnect(); } catch { }
@@ -3134,6 +3124,7 @@ namespace SoulLink.Views
                         && string.Equals(SessionService.BareName(si.UserName), SessionService.BareName(userName), StringComparison.OrdinalIgnoreCase));
                     if (s == null)
                     {
+                        if (authorize?.Invoke() == false) return (false, "会话授权已变更。");
                         // 无会话：走 ConnectOnUiAsync（内部会按保存凭据自动登录建会话）
                         var (ok, reason) = await ConnectOnUiAsync(row);
                         if (!ok) return (false, reason);
@@ -3181,18 +3172,14 @@ namespace SoulLink.Views
         //      所以菜单占真实 Grid 行，RDP 同步缩小。
         //   ③ 平时菜单高度为 0（画面满屏），鼠标移到顶部才撑开。
         //   ④ 切到别的应用**不退出全屏**（用户明确要求）。
-        //   ⑤ 不用快捷键退出 —— 按键会被 RDP 吞掉，只能点菜单。
+        //   ⑤ 前台画面可用快捷键退出，也可从顶部菜单退出。
         // ══════════════════════════════════════════════════════════════════
 
         /// <summary>菜单条高度（DIP）。</summary>
         private const double FullScreenMenuHeight = 46;
 
-        /// <summary>
-        /// 鼠标距顶部多少像素以内算"想用菜单"。
-        /// ★ 3.2.4：从 6 放宽到 12 —— 6px 太苛刻，实测用户很难命中，
-        ///   配合"窗口激活"判定失效，导致全屏后完全呼不出菜单。
-        /// </summary>
-        private const double FullScreenHotZone = 24;   // 3.2.7：12→24，更接近任务栏自动隐藏手感
+        /// <summary>全屏菜单顶部热区高度（DIP）。</summary>
+        private const double FullScreenHotZone = 24;
 
         private System.Windows.Threading.DispatcherTimer? _fullScreenMenuWatch;
         private DateTime _fullScreenMenuHideAt = DateTime.MinValue;
@@ -3203,13 +3190,14 @@ namespace SoulLink.Views
         private Thickness _preFullScreenMargin;
         private Thickness _preFullScreenResizeBorder;
         private Visibility _preFullScreenTopBarVisibility;
+        private bool _preFullScreenShieldReleased;
         private bool _preFsTopmost;
         private System.Windows.Shell.WindowChrome? _chrome;
 
         /// <summary>
         /// F11 全屏开关：本机低级键盘钩子。
         /// ★ 必须用 LL 钩子而不是 WPF KeyDown——键盘焦点常在 RDP 的子 HWND 里，
-        ///   WPF 的键盘事件收不到。CanTrigger 绑定本页可见性：其它应用里 F11 原样透传。
+        ///   WPF 的键盘事件收不到。只有当前 RDP 画面持有前台键盘焦点时才处理 F11。
         /// </summary>
         private LowLevelKeyboardHook? _fsKeyHook;
 
@@ -3220,6 +3208,7 @@ namespace SoulLink.Views
         private LowLevelMouseHook? _fsMouseToggleHook;
         /// <summary>退出全屏热键的鼠标版。</summary>
         private LowLevelMouseHook? _fsMouseExitHook;
+        private int _fullScreenHotkeyConfigVersion;
 
         /// <summary>全局设置里的全屏热键改了 → 所有画面重新装钩子。</summary>
         public static void NotifyFullScreenHotkeysChanged()
@@ -3239,39 +3228,27 @@ namespace SoulLink.Views
             catch { }
         }
 
-        /// <summary>
-        /// 本页当前是否应当响应全屏热键。
-        ///
-        /// ★★ 3.2.6 修正（第二次）★★
-        ///   第一次改成 Visibility == Visible 仍然失效，原因：
-        ///   本页真实可见性由三层叠加决定 ——
-        ///     ① MainWindow 的 PageConsole 容器（SetActivePage 切这个）
-        ///     ② 本页内部的 ViewPage / ConfigPage（点和面切换）
-        ///     ③ 本页自身
-        ///   而且 IsVisible 要求整条视觉树都可见；全屏 + 自由视角切换时
-        ///   会有瞬时折叠，导致钩子"装了但 canTrigger=false"，按键直接被丢弃
-        ///   （HotkeyMatcher.Key 第 102 行：!canTrigger 就 return false，连匹配都不算）。
-        ///
-        ///   现在改为：**只要本进程窗口没最小化、且本页加载过就允许触发**。
-        ///   理由：这个钩子只在「控制台页」这一份 ConsolePage 上安装，
-        ///   而它的作用就是全屏开关 —— 没有其它窗口会因此误触发。
-        ///   宁可多响应一点，也不能在全屏里按不动。
-        /// </summary>
-        private bool IsPageUsable()
+        private RdpConsole? GetRdpHotkeyTarget((int X, int Y)? mouse = null)
         {
-            try
+            var console = _viewing?.Console;
+            if (NativeHotkey.HotkeysSuppressed || !IsLoaded || !IsVisible || !ViewPage.IsVisible
+                || _changingFullScreenLayout || console?.IsCurrentHotkeySurface != true) return null;
+
+            bool belongsToSurface = mouse is { } point
+                ? console.RdpSurfaceContainsPoint(point.X, point.Y)
+                : console.RdpSurfaceHasFocus;
+            return belongsToSurface && console.IsConnected ? console : null;
+        }
+
+        private void RearmFullScreenHooks()
+        {
+            if (_fsKeyHook?.Rearm() == false || _fsEscHook?.Rearm() == false
+                || _fsMouseToggleHook?.Rearm() == false || _fsMouseExitHook?.Rearm() == false)
             {
-                if (!IsLoaded) return false;
-                var win = Window.GetWindow(this);
-                if (win == null) return false;
-                if (win.WindowState == WindowState.Minimized) return false;
-                // 全屏时（本页主导）一定允许；非全屏时也允许，交给下面的额外约束
-                if (_isFullScreen) return true;
-                // 非全屏：要求本页确实是当前显示的页（含内部 ViewPage 判断）
-                return Visibility == Visibility.Visible
-                       && ViewPage != null && ViewPage.Visibility == Visibility.Visible;
+                InstallFullScreenHooks();
+                return;
             }
-            catch { return false; }
+            InstallRdpEscapeHook();
         }
 
         /// <summary>
@@ -3291,6 +3268,7 @@ namespace SoulLink.Views
         /// </summary>
         private void InstallFullScreenHooks()
         {
+            _fullScreenHotkeyConfigVersion++;
             try { _fsKeyHook?.Dispose(); _fsKeyHook = null; } catch { }
             try { _fsEscHook?.Dispose(); _fsEscHook = null; } catch { }
             try { _fsMouseToggleHook?.Dispose(); _fsMouseToggleHook = null; } catch { }
@@ -3308,14 +3286,7 @@ namespace SoulLink.Views
             {
                 try
                 {
-                    InstallOneFullScreenHotkey(toggleSpec, "toggle",
-                        () => IsPageUsable(),
-                        () =>
-                        {
-                            RdpConsole.Debug("全屏热键命中：" + toggleSpec + "（" + (toggleSpec.IsMouse ? "鼠标" : "键盘")
-                                + "）→ 切换全屏，当前 " + (_isFullScreen ? "全屏" : "非全屏"));
-                            Dispatcher.BeginInvoke(new Action(ToggleFullScreen));
-                        });
+                    InstallOneFullScreenHotkey(toggleSpec, exitOnly: false);
                 }
                 catch (Exception ex) { App.AppendErrorLog("ConsolePage.FullScreenHook", ex); }
             }
@@ -3325,13 +3296,7 @@ namespace SoulLink.Views
             {
                 try
                 {
-                    InstallOneFullScreenHotkey(exitSpec, "exit",
-                        () => _isFullScreen && IsPageUsable(),
-                        () =>
-                        {
-                            RdpConsole.Debug("退出全屏热键命中：" + exitSpec);
-                            Dispatcher.BeginInvoke(new Action(() => ExitFullScreen("ExitHotkey")));
-                        });
+                    InstallOneFullScreenHotkey(exitSpec, exitOnly: true);
                 }
                 catch (Exception ex) { App.AppendErrorLog("ConsolePage.ExitFullScreenHook", ex); }
             }
@@ -3339,13 +3304,9 @@ namespace SoulLink.Views
             InstallRdpEscapeHook();
         }
 
-        /// <summary>
-        /// 安装**一个**全屏热键：鼠标键走 WH_MOUSE_LL，键盘键走 WH_KEYBOARD_LL。
-        /// role = "toggle" | "exit"，用于分配字段与日志。
-        /// </summary>
-        private void InstallOneFullScreenHotkey(HotkeySpec spec, string role,
-            Func<bool> canTrigger, Action pressed)
+        private void InstallOneFullScreenHotkey(HotkeySpec spec, bool exitOnly)
         {
+            string role = exitOnly ? "exit" : "toggle";
             if (spec.IsMouse)
             {
                 var hook = new LowLevelMouseHook();
@@ -3359,44 +3320,77 @@ namespace SoulLink.Views
                         // ★ 抬起必须与按下成对处理：
                         //   只吞 Down 会让目标程序/游戏收到一个孤立的 Up，
                         //   侧键绑定的动作可能因此"粘住"（实测这类 bug 很隐蔽）。
-                        if (ev.IsXButtonUp)
+                        if (spec.MatchesMouseRelease(ev))
                         {
                             bool swallowThisUp = swallowUp;
                             swallowUp = false;
                             return swallowThisUp;
                         }
 
-                        if (NativeHotkey.HotkeysSuppressed || !canTrigger()) return false;
                         if (!spec.MatchesMouse(ev)) return false;   // 只看 Down
-                        if (spec.ToModifiers() != LowLevelKeyboardHook.CurrentModifiers) return false;
+                        if (swallowUp) return true;
+                        if (!spec.ModifiersMatch() || (exitOnly && !_isFullScreen)) return false;
+                        var target = GetRdpHotkeyTarget((ev.X, ev.Y));
+                        if (target == null) return false;
 
+                        QueueFullScreenHotkey(target, mouse: true, exitOnly: exitOnly);
                         swallowUp = true;
-                        pressed();
-                        return true;                               // 吞掉这一次侧键按下
+                        return true;
                     }
                     catch { return false; }
                 };
                 if (hook.Install())
                 {
-                    if (role == "exit") _fsMouseExitHook = hook; else _fsMouseToggleHook = hook;
+                    if (exitOnly) _fsMouseExitHook = hook; else _fsMouseToggleHook = hook;
                     RdpConsole.Debug("全屏热键已安装：" + spec + "（鼠标，WH_MOUSE_LL）role=" + role);
                 }
                 else hook.Dispose();
                 return;
             }
 
+            RdpConsole? keyboardTarget = null;
             var kb = new LowLevelKeyboardHook
             {
                 Spec = spec,
-                CanTrigger = () => !NativeHotkey.HotkeysSuppressed && canTrigger(),
-                Pressed = pressed,
+                CanTrigger = () =>
+                {
+                    keyboardTarget = exitOnly && !_isFullScreen ? null : GetRdpHotkeyTarget();
+                    return keyboardTarget != null;
+                },
+                Pressed = () =>
+                {
+                    if (keyboardTarget is { } target) QueueFullScreenHotkey(target, mouse: false, exitOnly: exitOnly);
+                },
             };
             if (kb.Install())
             {
-                if (role == "exit") _fsEscHook = kb; else _fsKeyHook = kb;
+                if (exitOnly) _fsEscHook = kb; else _fsKeyHook = kb;
                 RdpConsole.Debug("全屏热键已安装：" + spec + "（键盘，WH_KEYBOARD_LL）role=" + role);
             }
             else kb.Dispose();
+        }
+
+        private void QueueFullScreenHotkey(RdpConsole target, bool mouse, bool exitOnly)
+        {
+            int generation = target.ConnectionGeneration;
+            int context = target.HotkeyContext;
+            int configVersion = _fullScreenHotkeyConfigVersion;
+            bool wasFullScreen = _isFullScreen;
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, new Action(() =>
+            {
+                if (configVersion != _fullScreenHotkeyConfigVersion || context != target.HotkeyContext
+                    || generation != target.ConnectionGeneration
+                    || wasFullScreen != _isFullScreen) return;
+                (int, int)? position = null;
+                if (mouse)
+                {
+                    var cursor = System.Windows.Forms.Cursor.Position;
+                    position = (cursor.X, cursor.Y);
+                }
+                if (!ReferenceEquals(target, GetRdpHotkeyTarget(position))) return;
+                if (exitOnly) ExitFullScreen("ExitHotkey");
+                else ToggleFullScreen();
+            }));
         }
 
         private void BtnFullScreen_Click(object sender, RoutedEventArgs e)
@@ -3439,6 +3433,12 @@ namespace SoulLink.Views
             [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
             public static extern bool SetWindowPlacement(IntPtr hwnd, ref WindowPlacement placement);
 
+            [System.Runtime.InteropServices.DllImport("user32.dll")]
+            public static extern IntPtr GetForegroundWindow();
+
+            [System.Runtime.InteropServices.DllImport("user32.dll")]
+            public static extern bool IsChild(IntPtr parent, IntPtr child);
+
             [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
             public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
                 int x, int y, int cx, int cy, uint flags);
@@ -3469,6 +3469,7 @@ namespace SoulLink.Views
                 _preFullScreenResize = win.ResizeMode;
                 _preFsTopmost = win.Topmost;
                 _preFullScreenTopBarVisibility = TopBar?.Visibility ?? Visibility.Visible;
+                _preFullScreenShieldReleased = _shieldReleased;
                 if (win.Content is FrameworkElement root) _preFullScreenMargin = root.Margin;
                 _chrome = System.Windows.Shell.WindowChrome.GetWindowChrome(win);
                 if (_chrome != null) _preFullScreenResizeBorder = _chrome.ResizeBorderThickness;
@@ -3476,10 +3477,10 @@ namespace SoulLink.Views
                 consoles = BeginFullScreenLayoutChange();
                 _isFullScreen = true;
                 RdpConsole.Debug("进入全屏 · 钩子 hooked=" + (_fsKeyHook?.IsHooked == true)
-                    + " canTrigger=" + IsPageUsable());
+                    + " canTrigger=" + (GetRdpHotkeyTarget() != null));
 
                 // 全屏不保护：直接解锁。
-                try { console.UnlockShield("进入全屏"); } catch { }
+                ApplyShieldToAllTiles(false);
                 SetShieldReleased(true);
 
                 win.WindowStyle = WindowStyle.None;
@@ -3498,13 +3499,14 @@ namespace SoulLink.Views
                 win.Topmost = true;
                 SoulLink.Services.WindowCorners.RemoveRounded(hwnd);
                 EnsureFullScreenMenuWatch(true);
+                if (win.IsActive && !console.RdpSurfaceHasFocus) console.ForceKeyboardFocus();
                 entered = true;
                 Debug("进入全屏 " + screen.Width + "x" + screen.Height);
             }
             catch (Exception ex) { App.AppendErrorLog("EnterFullScreen", ex); }
             finally
             {
-                if (consoles != null) CompleteFullScreenLayoutChange(win, consoles);
+                if (consoles != null) CompleteFullScreenLayoutChange(consoles);
                 if (!entered && _isFullScreen) ExitFullScreen();
             }
         }
@@ -3523,6 +3525,8 @@ namespace SoulLink.Views
                 RdpConsole.Debug("退出全屏 · from=" + from + " 当前_isFullScreen=" + _isFullScreen);
                 consoles = BeginFullScreenLayoutChange();
                 _isFullScreen = false;
+                SetShieldReleased(_preFullScreenShieldReleased && _shieldReleased);
+                UpdateShield();
 
                 EnsureFullScreenMenuWatch(false);
                 SetFullScreenMenuRowImmediate(false);
@@ -3546,7 +3550,7 @@ namespace SoulLink.Views
             catch (Exception ex) { App.AppendErrorLog("ExitFullScreen", ex); }
             finally
             {
-                if (consoles != null) CompleteFullScreenLayoutChange(win, consoles);
+                if (consoles != null) CompleteFullScreenLayoutChange(consoles);
             }
         }
 
@@ -3557,14 +3561,14 @@ namespace SoulLink.Views
                 if (!on)
                 {
                     _fullScreenMenuWatch?.Stop();
-                    _fullScreenMenuWatch = null;
                     return;
                 }
-                // 3.2.7：120→60ms（每拍只读一次光标位置，开销可忽略）
-                _fullScreenMenuWatch ??= new System.Windows.Threading.DispatcherTimer
-                { Interval = TimeSpan.FromMilliseconds(60) };
-                _fullScreenMenuWatch.Tick -= OnFullScreenMenuTick;
-                _fullScreenMenuWatch.Tick += OnFullScreenMenuTick;
+                if (_fullScreenMenuWatch == null)
+                {
+                    _fullScreenMenuWatch = new System.Windows.Threading.DispatcherTimer
+                    { Interval = TimeSpan.FromMilliseconds(60) };
+                    _fullScreenMenuWatch.Tick += OnFullScreenMenuTick;
+                }
                 _fullScreenMenuWatch.Start();
             }
             catch (Exception ex) { App.AppendErrorLog("EnsureFullScreenMenuWatch", ex); }
@@ -3576,18 +3580,18 @@ namespace SoulLink.Views
             {
                 if (!_isFullScreen) { EnsureFullScreenMenuWatch(false); return; }
                 var win = Window.GetWindow(this);
-                // ★★ 3.2.4 修「鼠标移到顶部呼不出退出栏」★★
-                //   原来这里要求 win.IsActive —— 但全屏时焦点常在 RDP 的子 HWND 里，
-                //   用户点到别的应用后 IsActive 也会变 false，于是**永远不会响应**，
-                //   表现为"进去了出不来"。只看窗口是否可见即可。
                 if (win == null || !win.IsVisible) return;
+                // Ignore pointer activity in other applications. The foreground RDP child
+                // still belongs to this window even if WPF does not report keyboard focus.
+                var hwnd = new System.Windows.Interop.WindowInteropHelper(win).Handle;
+                var foreground = FsNative.GetForegroundWindow();
+                if (foreground == IntPtr.Zero || (foreground != hwnd && !FsNative.IsChild(hwnd, foreground))) return;
 
                 var cursor = System.Windows.Forms.Cursor.Position;
-                var topLeft = PointToScreen(new Point(0, 0));
-                double y = cursor.Y - topLeft.Y;
-
-                // 热区放宽到 12px（6px 太苛刻，手抖就错过）
-                bool inHotZone = y >= -FullScreenHotZone && y <= FullScreenHotZone;
+                var position = PointFromScreen(new Point(cursor.X, cursor.Y));
+                bool insideWidth = position.X >= 0 && position.X < ActualWidth;
+                double y = position.Y;
+                bool inHotZone = insideWidth && y >= 0 && y <= FullScreenHotZone;
                 if (inHotZone)
                 {
                     SetFullScreenMenuVisible(true);
@@ -3596,7 +3600,7 @@ namespace SoulLink.Views
                 }
 
                 // 菜单显示中且鼠标停在菜单上 → 保持
-                if (_fullScreenMenuVisible && y >= 0 && y <= FullScreenMenuHeight)
+                if (_fullScreenMenuVisible && insideWidth && y >= 0 && y <= FullScreenMenuHeight)
                 {
                     _fullScreenMenuHideAt = DateTime.UtcNow.AddSeconds(0.3);
                     return;
@@ -3633,20 +3637,8 @@ namespace SoulLink.Views
             try
             {
                 if (_fullScreenMenuVisible == visible) return;
-                _fullScreenMenuVisible = visible;
-
-                if (FullScreenMenuBar != null)
-                    FullScreenMenuBar.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
-                if (FullScreenMenuRow != null)
-                    FullScreenMenuRow.Height = visible
-                        ? new GridLength(FullScreenMenuHeight)
-                        : new GridLength(0);
-
-                // ★ 3.2.7：立刻强制布局，让 RDP 宿主尺寸在本帧内就位。
-                //   原来直接 ApplyLayout()，但 RDP 原生窗口要等布局跑完才知道新尺寸，
-                //   中间会空一拍 —— 用户感知就是"菜单慢慢出来/慢慢隐藏"。
-                UpdateLayout();
-                ApplyLayout();
+                // ViewportScroll.SizeChanged arranges tiles for the new row height.
+                SetFullScreenMenuRowImmediate(visible);
             }
             catch (Exception ex) { App.AppendErrorLog("SetFullScreenMenuVisible", ex); }
         }

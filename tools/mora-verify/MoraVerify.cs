@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Reflection;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using SoulLink.Models;
@@ -22,9 +24,23 @@ public static class MoraVerify
         if (!ok) _fail++;
     }
 
+    private static void RecordFight(string route, long start, long? end)
+    {
+        RunRecordStore.AddRouteEvidence(route, start, BgiRouteEvidenceKind.Tracking);
+        RunRecordStore.AddRouteEvidence(route, start, BgiRouteEvidenceKind.CombatStart);
+        if (end > start) RunRecordStore.AddRouteEvidence(route, end.Value, BgiRouteEvidenceKind.CombatEnd);
+    }
+
     public static int Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
+        if (args.Contains("--time-calibration"))
+            return TimeCalibrationCheck.RunAsync(args.Contains("--query-live-status")).GetAwaiter().GetResult();
+        if (args.Contains("--miyoushe-http")) return MiyousheHttpCheck.RunAsync().GetAwaiter().GetResult();
+        if (args.Contains("--hoyolab-check")) return HoYoLabCheck.RunAsync().GetAwaiter().GetResult();
+        if (args.Contains("--route-ledger-pipeline")) return RouteLedgerPipelineCheck.RunAsync().GetAwaiter().GetResult();
+        if (args.Contains("--mora-diagnostic")) return MoraDiagnosticCheck.RunAsync().GetAwaiter().GetResult();
+        if (args.Contains("--route-combat-evidence")) return RouteCombatEvidenceCheck.RunAsync().GetAwaiter().GetResult();
         string dbDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
             "mora-verify-" + Guid.NewGuid().ToString("N")[..8]);
         System.IO.Directory.CreateDirectory(dbDir);
@@ -35,6 +51,8 @@ public static class MoraVerify
 
         // ★ 指向隔离 DB：MiyousheStore.Shared 可 set
         MiyousheStore.Shared = new MiyousheStore(() => System.IO.Path.Combine(dbDir, "miyoushe", "miyoushe.db"));
+        if (args.Contains("--ledger-time-migration"))
+            return LedgerTimeMigrationCheck.RunAsync(dbDir).GetAwaiter().GetResult();
 
         if (args.Contains("--daily") || args.Contains("--route-income") || args.Contains("--overview") || args.Contains("--resume")
             || args.Contains("--native-rewards") || args.Contains("--route-filters"))
@@ -62,7 +80,7 @@ public static class MoraVerify
     {
         const string uid = "uid-resume";
         var month = new DateTime(2026, 11, 1);
-        var since = new DateTime(2026, 11, 24, 4, 0, 0);
+        var since = new DateTime(2026, 11, 24, 0, 0, 0);
         var credential = new MiyousheCredential { AccountId = "test", DeviceId = "fixture", CookieToken = "fixture" };
 
         MiyousheLedgerScope Scope(string account) => new(account, uid, "cn_fixture", "2026-11", 2,
@@ -95,15 +113,15 @@ public static class MoraVerify
         await Interrupt(unchanged, new ResumeLedgerHttp { ErrorPage = 4 });
         var before = await MiyousheStore.Shared.QueryAsync(unchanged);
         Check((await MiyousheStore.Shared.LoadLedgerCursorAsync(Scope(unchanged), default))?.Page == 3 &&
-            before.Entries.Count == 4, "中断后已提交的三页和断点均可从 SQLite 读取");
+            before.Entries.Count == 0, "中断后三页只存暂存区，公开账本保留原状");
         Reopen();
         var resumed = new ResumeLedgerHttp();
         var progress = new List<int>();
         int added = await Pull(unchanged, resumed, progress: progress);
         var archive = await MiyousheStore.Shared.QueryAsync(unchanged);
-        Check(added == 2 && resumed.Pages.SequenceEqual(new[] { 1, 3, 4, 5 }) &&
+        Check(added == 6 && resumed.Pages.SequenceEqual(new[] { 1, 3, 4, 5, 1 }) &&
             progress.SequenceEqual(new[] { 1, 4, 5, 6 }),
-            "新客户端与数据库连接只核对首页、断点页，再从下一页继续");
+            "新客户端与数据库连接核对首页和断点页再继续，完成后复核首页并一次发布完整流水");
         Check(archive.Entries.Where(entry => entry.Num == 150).Select(entry => entry.SourceOrdinal)
             .Order().SequenceEqual(new[] { 0, 1 }), "同一秒的相同真流水跨页续传保留原始序号和两笔金额");
         Check(archive.Days.Single().Mora == 1540 &&
@@ -114,29 +132,29 @@ public static class MoraVerify
         await Interrupt(changedHead, new ResumeLedgerHttp { ErrorPage = 4 });
         Reopen();
         var headReplay = new ResumeLedgerHttp { ChangeHead = true };
-        Check(await Pull(changedHead, headReplay) == 3 && headReplay.Pages.SequenceEqual(new[] { 1, 2, 3, 4, 5 }),
+        Check(await Pull(changedHead, headReplay) == 7 && headReplay.Pages.SequenceEqual(new[] { 1, 2, 3, 4, 5, 1 }),
             "首页有新流水导致指纹改变时，从第一页安全重读并去重");
 
         const string changedTail = "changed-tail";
         await Interrupt(changedTail, new ResumeLedgerHttp { ErrorPage = 4 });
         Reopen();
         var tailReplay = new ResumeLedgerHttp { ChangeTail = true };
-        Check(await Pull(changedTail, tailReplay) == 3 && tailReplay.Pages.SequenceEqual(new[] { 1, 3, 2, 3, 4, 5 }),
+        Check(await Pull(changedTail, tailReplay) == 7 && tailReplay.Pages.SequenceEqual(new[] { 1, 3, 2, 3, 4, 5, 1 }),
             "断点页指纹改变时重读原始前缀");
 
         const string changedScope = "changed-window";
         await Interrupt(changedScope, new ResumeLedgerHttp { ErrorPage = 4 });
         Reopen();
         var newWindow = new ResumeLedgerHttp();
-        Check(await Pull(changedScope, newWindow, since.AddHours(1)) == 2 &&
-            newWindow.Pages.SequenceEqual(new[] { 1, 2, 3, 4, 5 }), "业务窗口发生变化时独立重读");
+        Check(await Pull(changedScope, newWindow, since.AddHours(1)) == 6 &&
+            newWindow.Pages.SequenceEqual(new[] { 1, 2, 3, 4, 5, 1 }), "业务窗口发生变化时独立重读");
 
         const string wrongOrder = "changed-order";
         await Interrupt(wrongOrder, new ResumeLedgerHttp { ErrorPage = 4 });
         Reopen();
         var disordered = new ResumeLedgerHttp { ChangeOrder = true };
-        Check(await Pull(wrongOrder, disordered) == 2 &&
-            disordered.Pages.SequenceEqual(new[] { 1, 3, 4, 1, 2, 3, 4, 5 }) &&
+        Check(await Pull(wrongOrder, disordered) == 6 &&
+            disordered.Pages.SequenceEqual(new[] { 1, 3, 4, 1, 2, 3, 4, 5, 1 }) &&
             await MiyousheStore.Shared.LoadLedgerCursorAsync(Scope(wrongOrder), default) == null,
             "续传后出现逆序时先丢弃断点并完整重读，逆序前缀不留下断点");
 
@@ -146,7 +164,7 @@ public static class MoraVerify
             "单次分页上限保留第 512 页的安全断点");
         Reopen();
         var afterCap = new ResumeLedgerHttp { LongStream = true };
-        Check(await Pull(large, afterCap) == 2 && afterCap.Pages.SequenceEqual(new[] { 1, 512, 513, 514, 515 }),
+        Check(await Pull(large, afterCap) == 514 && afterCap.Pages.SequenceEqual(new[] { 1, 512, 513, 514, 515, 1 }),
             "续传每轮只限制新增页数，可超过原分页上限");
 
         const string atomic = "atomic-stream";
@@ -161,16 +179,62 @@ public static class MoraVerify
         Check((await MiyousheStore.Shared.QueryAsync(atomic)).Entries.Count == 0 &&
             await MiyousheStore.Shared.LoadLedgerCursorAsync(Scope(atomic), default) == null,
             "断点事务写入失败时同一页流水也回滚");
+
+        const string freshDrift = "fresh-drift";
+        var drift = new ResumeLedgerHttp { ChangeOrder = true };
+        Check(await Pull(freshDrift, drift) == 6 && drift.Pages.SequenceEqual(new[] { 1, 2, 3, 4, 1, 2, 3, 4, 5, 1 }),
+            "无断点首拉遇逆序也丢弃暂存并重试，重叠前缀只能入账一次");
+
+        const string sameSecondDrift = "same-second-drift";
+        var changedDuringRead = new ResumeLedgerHttp { InsertHeadDuringPull = true };
+        Check(await Pull(sameSecondDrift, changedDuringRead) == 7 &&
+            changedDuringRead.Pages.SequenceEqual(new[] { 1, 2, 3, 4, 5, 1, 1, 2, 3, 4, 5, 1 }),
+            "即使分页仍按相同秒数排列，完成时首页移位也会重读整段");
+
+        const string repair = "historical-extra-occurrences";
+        long time = new DateTimeOffset(since.AddHours(9).AddSeconds(2)).ToUnixTimeMilliseconds();
+        var duplicate = new MiyousheLedgerEntry(repair, uid, "cn_fixture", "2026-11", 2, 4, "其他", 150,
+            null, null, "11/24 09:00:02", time, ResumeLedgerHttp.RepeatedReceipt, "ys_ledger/monthDetail", time);
+        await MiyousheStore.Shared.SaveLedgerFactsAsync(new[]
+        {
+            duplicate, duplicate with { SourceOrdinal = 1 }, duplicate with { SourceOrdinal = 2 },
+            duplicate with { RawJson = """{ "num" : 150, "action":"其他", "action_id":4, "time":"11/24 09:00:02" }""" }
+        }, []);
+        var verifyInterrupted = new ResumeLedgerHttp { ErrorPage = 4, ErrorDuringVerification = true };
+        await Interrupt(repair, verifyInterrupted);
+        Check((await MiyousheStore.Shared.QueryAsync(repair)).Entries.Count == 4,
+            "待校正的第二次拉取中断时原有效账本保留，新增和归档均未发布");
+
+        var verified = new ResumeLedgerHttp();
+        Check(await Pull(repair, verified) == 4, "两次完整响应一致后发布修复后的流水");
+        var repaired = await MiyousheStore.Shared.QueryAsync(repair);
+        var archived = await MiyousheStore.Shared.RunAsync(db =>
+        {
+            using var command = db.CreateCommand();
+            command.CommandText = "SELECT COUNT(*) FROM my_ledger_entry_reconciled WHERE account=$account AND num=150 AND generation<>''";
+            command.Parameters.AddWithValue("$account", repair);
+            return Convert.ToInt32(command.ExecuteScalar());
+        }, -1);
+        Check(repaired.Entries.Count == 6 && repaired.Entries.Count(row => row.Num == 150) == 2 && archived == 2,
+            "同秒合法两笔仍在账本，JSON 排序和空格差异匹配同一身份，超量两笔原文保留在归档");
+
+        const string multipleYears = "same-short-date-different-years";
+        var oldYear = duplicate with { Account = multipleYears, YearMonth = "2025-11", TsMs = time - 365L * 86400000 };
+        await MiyousheStore.Shared.SaveLedgerFactsAsync(new[] { oldYear, duplicate with { Account = multipleYears } }, [], stableOccurrences: true);
+        Check((await MiyousheStore.Shared.QueryAsync(multipleYears)).Entries.Select(row => row.YearMonth).Distinct().Count() == 2,
+            "无年份原始时间相同的不同年流水保持独立");
         return _fail;
     }
 
     private sealed class ResumeLedgerHttp : HttpMessageHandler
     {
-        private const string RepeatedReceipt = """{"time":"11/24 09:00:02","action_id":4,"action":"其他","num":150}""";
+        internal const string RepeatedReceipt = """{"time":"11/24 09:00:02","action_id":4,"action":"其他","num":150}""";
         internal int ErrorPage { get; init; }
         internal bool ChangeHead { get; init; }
         internal bool ChangeTail { get; init; }
         internal bool ChangeOrder { get; init; }
+        internal bool InsertHeadDuringPull { get; init; }
+        internal bool ErrorDuringVerification { get; init; }
         internal bool LongStream { get; init; }
         internal List<int> Pages { get; } = new();
 
@@ -181,7 +245,8 @@ public static class MoraVerify
             if (args["type"] == "1") return Reply("");
             int page = int.Parse(args["page"]);
             Pages.Add(page);
-            if (ErrorPage == page) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+            if (ErrorPage == page && (!ErrorDuringVerification || Pages.Count(value => value == page) > 1))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
             if (LongStream)
             {
                 string time = new DateTime(2026, 11, 24, 18, 0, 0).AddMinutes(-page).ToString("MM/dd HH:mm:ss");
@@ -189,10 +254,12 @@ public static class MoraVerify
             }
             return Reply(page switch
             {
-                1 => (ChangeHead ? Entry("11/24 13:00", 123) + "," : "") + Entry("11/24 12:00", 1000),
+                1 => (ChangeHead || (InsertHeadDuringPull && Pages.Count(value => value == 1) > 1)
+                    ? Entry("11/24 12:00", 123) + "," : "") + Entry("11/24 12:00", 1000),
                 2 => Entry("11/24 11:00", 90),
                 3 => Entry("11/24 10:00", 80) + "," + (ChangeTail ? Entry("11/24 09:30", 50) + "," : "") + RepeatedReceipt,
-                4 => RepeatedReceipt + "," + Entry(ChangeOrder ? "11/24 10:30" : "11/24 08:00", 70),
+                4 => RepeatedReceipt + "," + Entry(ChangeOrder && Pages.Count(value => value == 4) == 1
+                    ? "11/24 10:30" : "11/24 08:00", 70),
                 _ => ""
             });
         }
@@ -227,7 +294,7 @@ public static class MoraVerify
 
         const string account = "mora-overview-fixture", second = "mora-other-fixture", role = "900000001";
         const string manual = "mora-manual-fixture";
-        var config = new AppConfig();
+        var config = new AppConfig { Accounts = { new() { UserName = account }, new() { UserName = second } } };
         config.Settings.MiyousheDefaultRole[account] = role;
         config.Settings.MiyousheDefaultRole[second] = role;
         typeof(App).GetProperty("Config", BindingFlags.Public | BindingFlags.Static)!.SetValue(null, config);
@@ -272,30 +339,63 @@ public static class MoraVerify
                 new MiyousheLedgerEntry(account, role, "cn_fixture", "2026-12", 2, 5, "任务", 20,
                     null, null, "2026-12-31 08:00", old, "{}", "fixture", old)
             }, Array.Empty<MiyousheLedgerDay>());
+            foreach (var seed in new[]
+            {
+                new MiyousheLedgerMonth(account, role, "2026-09", 0, null, null, null, null, null,
+                    "{\"current_primogems\":0}", "ys_ledger/monthInfo", old),
+                new MiyousheLedgerMonth(account, role, "2026-12", 135, 900000, null, null, null, null,
+                    "{\"current_primogems\":135,\"current_mora\":900000}", "ys_ledger/monthInfo", old),
+                new MiyousheLedgerMonth(account, "900000002", "2026-08", 5, 20, null, null, null, null,
+                    "{}", "ys_ledger/monthInfo", old),
+                new MiyousheLedgerMonth(second, role, "2026-08", 5, 20, null, null, null, null,
+                    "{}", "ys_ledger/monthInfo", old)
+            })
+                await MiyousheStore.Shared.SaveLedgerMonthAsync(seed);
             var before = await ReadTotal();
             var updated = await Pull();
             var fetched = await ReadTotal();
             Check(before?.Amount == 20 && updated.ok && fetched?.Amount == 200, "真实拉取逻辑从隔离 HTTP 替身入库，04 点游戏日从 20 更新到 200");
             var paginatedArchive = await MiyousheStore.Shared.QueryAsync(account);
-            long previousYearWithSeconds = new DateTimeOffset(new DateTime(2026, 12, 30, 23, 59, 26)).ToUnixTimeMilliseconds();
+            long previousYearWithSeconds = new DateTimeOffset(new DateTime(2026, 12, 31, 0, 0, 26)).ToUnixTimeMilliseconds();
             Check(paginatedArchive.Entries.Any(entry => entry.Kind == 2 && entry.TimeText == "1/01 00:30" && entry.Num == 150) &&
-                paginatedArchive.Entries.Any(entry => entry.Kind == 2 && entry.TsMs == previousYearWithSeconds && entry.Num == 100),
-                "国服 page/limit 请求将第二页的摩拉原始流水分别存入本月和上月");
-            Check(fixture.Months.SequenceEqual(new[] { 1, 12 }), "元旦 04 点前拉取当前月和上年 12 月");
-            Check(fixture.MoraPages.SequenceEqual(new[] { (1, 1), (1, 2), (1, 3), (12, 1), (12, 2) }),
-                "无分页大小的非空短页继续拉取，跨过最近日期范围后结束");
+                paginatedArchive.Entries.Any(entry => entry.Kind == 2 && entry.TsMs == previousYearWithSeconds && entry.Num == 100) &&
+                !paginatedArchive.Entries.Any(entry => entry.Num == 42 || entry.Num == 900),
+                "国服分页各月保留复核窗口内的秒级明细，窗口外原始流水不计入");
+            Check(fixture.Months.SequenceEqual(new[] { 1, 12, 11 }), "元旦首次补齐三个月官方汇总，明细窗口仍只跨两月");
+            Check(fixture.MoraPages.SequenceEqual(new[] { (1, 1), (1, 2), (1, 3), (1, 1), (12, 1), (12, 2), (12, 1) }),
+                "非空短页继续翻页，空页或跨出窗口后复核首页");
             Check(events > 0 && summaryReadyBeforeDetails, "拉取明细前可从通知读到已入库的札记今日获得 513517");
             var acrossMidnight = (await DailyMoraLedger.QueryDiaryCompositionsAsync(new[] { (account, role) }, day))
                 ?.GetValueOrDefault((account, role));
-            Check(acrossMidnight is { Total.Amount: 513517, Total.IsPartial: false, RecordedAmount: 200 } &&
+            Check(acrossMidnight is { Total.Amount: 513517, Total.IsPartial: false, RecordedAmount: 200,
+                NaturalDayDetails.Amount: 950, NaturalDayDetails.RecordCount: 4 } &&
                 acrossMidnight.Entries.Count == 3,
                 "元旦 04 点前的最新官方汇总归上年 12 月 31 日，构成纳入午夜前后两月流水");
             Check(OverviewPage.MoraReceipt(updated, true, true, before, fetched) == "今日摩拉已更新", "概览显示今日金额已更新");
 
+            var history = await MiyousheStore.Shared.QueryMonthlyHistoryAsync(account, role);
+            Check(history.SequenceEqual(new MiyousheMonthlyIncome[]
+            {
+                new("2026-09", 0, null), new("2026-11", 130, 800000), new("2026-12", 140, 910000), new("2027-01", 0, 300000)
+            }), "历史跨年份并按账号和 UID 隔离，零值、未知、跨月结算与超出官方窗口的比较占位正确处理");
+            var diary = await MiyousheStore.Shared.QueryDiaryIncomeAsync(account, role, new DateTimeOffset(now));
+            Check(diary.Single(item => item.Key == "lastMonth") is { Mora: 910000, Primogems: 140 },
+                "月汇总卡片与历史使用相同的已结算数据");
+            Check(SoulLink.RemoteProtocol.RemoteFeatureRoutes.TryMatch("GET", "/api/miyoushe/history", out var route) &&
+                SoulLink.RemoteProtocol.RemoteFeatureRoutes.TryNormalizeQuery(route, $"?account={account}&uid={role}", out _, out var query) &&
+                WebServer.CheckRemoteFeatureTarget(route, query, default, out _) &&
+                !WebServer.CheckRemoteFeatureTarget(route, new Dictionary<string, string> { ["account"] = "not-configured" }, default, out _),
+                "转发允许历史只读查询且检查本机已配置账号");
+            int monthRequestsBeforeHistory = fixture.Months.Count;
+            await CheckMonthlyHistoryApiAsync(config, account, role);
+            Check(fixture.Months.Count == monthRequestsBeforeHistory, "读取历史接口不发送远端札记请求");
+
+            int priorClosedRequests = fixture.Months.Count;
             var unchanged = await Pull();
             Check(unchanged.ok && unchanged.entries == 0 && await ReadTotal() == fetched &&
                 OverviewPage.MoraReceipt(unchanged, true, true, fetched, fetched).Contains("未变化"),
                 "重复分页不翻倍，回执明确已拉取但今日金额未变化");
+            Check(fixture.Months.Skip(priorClosedRequests).SequenceEqual(new[] { 1 }), "重复同步跳过已完整结算的历史月汇总");
 
             fixture.BlockRoles = true;
             var running = Pull();
@@ -328,9 +428,9 @@ public static class MoraVerify
             int priorDetailRequests = fixture.MoraPages.Count;
             var repeatedPage = await Pull(second);
             var archive = await MiyousheStore.Shared.QueryAsync(second);
-            Check(!repeatedPage.ok && archive.Entries.Count == 1 &&
-                fixture.MoraPages.Skip(priorDetailRequests).SequenceEqual(new[] { (1, 1), (1, 2) }),
-                "重复整页会中止并报告流水未读完整");
+            Check(!repeatedPage.ok && archive.Entries.Count == 0 &&
+                fixture.MoraPages.Skip(priorDetailRequests).SequenceEqual(new[] { (1, 1), (1, 2), (1, 1), (1, 2) }),
+                "连续两次遇重复整页会报告未读完整，暂存流水未发布");
             Check(await ReadDiaryTotal(second) is { Amount: 513517, IsPartial: false },
                 "明细拉取失败时仍保留刚拉到的札记今日获得");
 
@@ -346,6 +446,7 @@ public static class MoraVerify
                 StartAtMs = occurred - 120_000, EndAtMs = occurred + 120_000, State = "Finished" });
             RunRecordStore.AddRoute(new() { RunId = "manual-route-run", RouteId = "manual-route", Name = "路线",
                 Kind = "route", StartAtMs = occurred - 60_000, EndAtMs = occurred + 60_000 });
+            RecordFight("manual-route", occurred - 60_000, occurred + 60_000);
 
             var partial = await ReadDiaryTotal(manual);
             int priorMonthRequests = fixture.Months.Count;
@@ -367,7 +468,7 @@ public static class MoraVerify
                 cmd.Parameters.AddWithValue("$account", manual);
                 return cmd.ExecuteScalar() as long?;
             }, null);
-            Check(details.ok && link == 103728 && fixture.Months.Skip(priorMonthRequests).SequenceEqual(new[] { 1, 12 }),
+            Check(details.ok && link == 103728 && fixture.Months.Skip(priorMonthRequests).SequenceEqual(new[] { 1, 12, 11 }),
                 "明细阶段复用本月汇总请求，并把已确认的摩拉写入对应路线");
 
             fixture.OfficialMora = null;
@@ -381,8 +482,8 @@ public static class MoraVerify
             async Task<DailyMoraLedger.Total> ReadNewDay()
                 => (await DailyMoraLedger.QueryDiaryTotalsAsync(new[] { (manual, role) }, afterRollover.Date))
                     ?.GetValueOrDefault((manual, role));
-            Check(await ReadNewDay() is { Amount: 900, IsPartial: true },
-                "旧版本误记到新自然日的 04 点前快照不作为新业务日官方总额");
+            Check(await ReadNewDay() is { Amount: 321, IsPartial: false },
+                "元旦真实自然日快照已保存在新日期，早于 04 点的旧业务日流水不会冒充新业务日明细");
             fixture.OfficialMora = 4321;
             var beforeRollover = now;
             now = afterRollover;
@@ -425,13 +526,19 @@ public static class MoraVerify
                 Fact(compositionRole, 24 * 60, "任务奖励", 15_000),
                 Fact("uid-other", 8, "任务奖励", 15_000)
             }, new[] { new MiyousheLedgerDay(compositionAccount, compositionRole, day.ToString("yyyy-MM-dd"),
-                0, null, 20_000, "{}", "ys_ledger/monthInfo", occurred) });
+                0, null, 20_000, """{"last_mora":20000}""", "ys_ledger/monthInfo", occurred) });
             var reports = await DailyMoraLedger.QueryDiaryCompositionsAsync(
                 new[] { (compositionAccount, compositionRole), (compositionAccount, "") }, day);
             var composition = reports.GetValueOrDefault((compositionAccount, compositionRole));
             Check(composition is { Total.Amount: 20000, Total.IsPartial: false, RecordedAmount: 11140, MissingAmountCount: 1 } &&
                 composition.Entries.Count == 11 && !reports.ContainsKey((compositionAccount, "")),
                 "业务日构成只取指定角色，04 点范围外或其他 UID 不计入，缺少金额和汇总差额独立保留");
+            var (breakdown, breakdownNotes) = MoraCompositionPresentation.Breakdown(composition);
+            Check(composition?.NaturalDayDetails is { Amount: 26140, RecordCount: 11, MissingAmountCount: 0 } &&
+                breakdown.Single(part => part.Kind == DailyMoraLedger.IncomeKind.Other).Summary.StartsWith(3000L.ToString("N0")) &&
+                breakdownNotes.Any(note => note.Contains(6140L.ToString("N0"))) &&
+                breakdownNotes.Any(note => note.Contains(11140L.ToString("N0"))),
+                "按北京时间自然日明细核对札记，差额不会转成其他收益，04 点业务日金额单独可见");
             Check(composition?.Parts.Select(part => (part.Kind, part.Amount, part.RecordCount)).SequenceEqual(new[]
             {
                 (DailyMoraLedger.IncomeKind.Elite, 7200L, 5),
@@ -456,8 +563,20 @@ public static class MoraVerify
                 AccountId = "offline-fixture", CookieToken = "offline-fixture", DeviceId = Guid.NewGuid().ToString("D")
             }, rolloverRole, now.Date, day, default, new DateTimeOffset(now));
             var rolloverArchive = await MiyousheStore.Shared.QueryAsync(rolloverRole.Account);
-            Check(stored && rolloverArchive.Days.Single().Mora == 513597,
-                "午夜至 04 点刷新上一业务日，数据库保存札记昨日获得");
+            Check(stored && rolloverArchive.Days.Count == 2 &&
+                rolloverArchive.Days.Single(entry => entry.Day == day.ToString("yyyy-MM-dd")).Mora == 513597 &&
+                rolloverArchive.Days.Single(entry => entry.Day == now.ToString("yyyy-MM-dd")).Mora == 235,
+                "午夜到 04 点同时按自然日保存札记今日与昨日获得");
+
+            now = new DateTime(2027, 2, 1, 12, 0, 0, DateTimeKind.Local);
+            config.Settings.MiyousheDefaultRole[manual] = role;
+            var nextMonth = await Pull(manual);
+            MiyousheStore.Shared.CloseForTest();
+            var persisted = await MiyousheStore.Shared.QueryMonthlyHistoryAsync(manual, role);
+            Check(nextMonth.ok && persisted.SequenceEqual(new MiyousheMonthlyIncome[]
+            {
+                new("2026-11", 130, 800000), new("2026-12", 140, 910000), new("2027-01", 180, 410000), new("2027-02", 8, null)
+            }), "后续跨月补齐上月最终金额，超出三个月的旧汇总在数据库重开后仍在");
         }
         finally
         {
@@ -467,13 +586,48 @@ public static class MoraVerify
         return _fail;
     }
 
+    private static async Task CheckMonthlyHistoryApiAsync(AppConfig config, string account, string role)
+    {
+        using var modules = new MiyousheHttpCheck.ModuleFixture();
+        modules.Enable("cn");
+        using var portProbe = new TcpListener(IPAddress.Loopback, 0);
+        portProbe.Start();
+        int port = ((IPEndPoint)portProbe.LocalEndpoint).Port;
+        portProbe.Stop();
+        WebServer.Apply(port);
+        try
+        {
+            Check(WebServer.RunningPort == port, "在隔离回环端口启动网页 API");
+            if (WebServer.RunningPort != port) return;
+            const string token = "isolated-monthly-history-fixture";
+            config.Settings.WebAuthToken = token;
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(5) };
+            http.DefaultRequestHeaders.Add("Sec-Fetch-Site", "cross-site");
+            string path = $"/api/miyoushe/history?account={account}";
+            using var unauthorized = await http.GetAsync(path + "&uid=" + role);
+            Check(unauthorized.StatusCode == HttpStatusCode.Unauthorized, "没有网页授权的历史请求被拒绝");
+            http.DefaultRequestHeaders.Add("Cookie", "soullink_sid=" + token);
+            using var invalidAccount = await http.GetAsync("/api/miyoushe/history?account=not-configured&uid=" + role);
+            Check(invalidAccount.StatusCode == HttpStatusCode.Forbidden, "实际 HTTP 路由拒绝未配置账号");
+            using var success = JsonDocument.Parse(await http.GetStringAsync(path + "&uid=" + role));
+            var history = success.RootElement.GetProperty("months");
+            Check(success.RootElement.GetProperty("ok").GetBoolean() && history.GetArrayLength() == 4 &&
+                history[0].GetProperty("month").GetString() == "2026-09" &&
+                history[0].GetProperty("primogems").GetInt64() == 0 && history[0].GetProperty("mora").ValueKind == JsonValueKind.Null,
+                "实际 HTTP 路由返回升序月份、真实零值和未知 null");
+            using var denied = await http.GetAsync(path + "&uid=900000002");
+            Check(denied.StatusCode == HttpStatusCode.Forbidden, "没有当前账号角色绑定的 UID 被拒绝");
+        }
+        finally { WebServer.Stop(); }
+    }
+
     private sealed class OverviewLedgerHttp : HttpMessageHandler
     {
         internal bool BlockRoles { get; set; }
         internal bool RejectLogin { get; set; }
         internal bool RepeatFirstMoraPage { get; set; }
-        internal long? OfficialMora { get; set; } = 513517;
-        internal long? YesterdayMora { get; set; }
+        internal long? OfficialMora { get; set; } = 321;
+        internal long? YesterdayMora { get; set; } = 513517;
         internal int RoleRequests { get; private set; }
         internal int DetailRequests { get; private set; }
         internal List<int> Months { get; } = new();
@@ -502,10 +656,14 @@ public static class MoraVerify
             if (path.EndsWith("/monthInfo", StringComparison.Ordinal))
             {
                 Months.Add(month);
-                if (month == 12) return Reply("""{"day_data":{"current_mora":40000}}""");
-                return OfficialMora.HasValue ? Reply(System.Text.Json.JsonSerializer.Serialize(
-                    new { day_data = new { current_mora = OfficialMora.Value, last_mora = YesterdayMora } }))
-                    : Reply("""{"day_data":{}}""");
+                if (month == 11) return Reply("""{"month_data":{"current_primogems":130,"current_mora":800000,"last_mora":0}}""");
+                if (month == 12) return Reply("""{"day_data":{"current_mora":40000},"month_data":{"current_primogems":140}}""");
+                if (month == 2) return Reply("""{"month_data":{"current_primogems":8,"last_primogems":180,"last_mora":410000}}""");
+                return Reply(System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    day_data = new { current_mora = OfficialMora, last_mora = OfficialMora.HasValue ? YesterdayMora : null },
+                    month_data = new { current_primogems = 0, current_mora = 300000, last_mora = 910000 }
+                }));
             }
             if (!path.EndsWith("/monthDetail", StringComparison.Ordinal))
                 throw new InvalidOperationException("未知的模拟请求");
@@ -522,7 +680,7 @@ public static class MoraVerify
                 (1, 1) => Reply("""{"page":1,"list":[{"time":"1/01 04:00","num":900}]}"""),
                 (1, 2) => Reply("""{"page":"2","list":[{"time":"1/01 00:30","num":150}]}"""),
                 (12, 1) => Reply("""{"list":[{"time":"12/31 23:55","num":30}]}"""),
-                (12, 2) => Reply("""{"current_page":2,"list":[{"time":"12/31 03:59","num":800},{"time":"12/30 23:59:26","num":100}]}"""),
+                (12, 2) => Reply("""{"current_page":2,"list":[{"time":"12/31 03:59","num":800},{"time":"12/31 00:00:26","num":100},{"time":"12/30 23:59:26","num":42}]}"""),
                 _ => Reply("""{"list":[]}""")
             };
         }
@@ -796,6 +954,14 @@ public static class MoraVerify
         TimeRoute("confirmed-zero", 120, 180);
         TimeRoute("near-first", 180, 205);
         TimeRoute("near-next", 205, 240);
+        RecordFight("first-second", at, at + 24_000);
+        RunRecordStore.AddRouteEvidence("second-second", at + 25_000, BgiRouteEvidenceKind.Tracking);
+        RunRecordStore.AddRouteEvidence("second-second", at + 25_100, BgiRouteEvidenceKind.TeleportStart);
+        RunRecordStore.AddRouteEvidence("second-second", at + 29_000, BgiRouteEvidenceKind.TeleportArrival);
+        RunRecordStore.AddRouteEvidence("second-second", at + 30_000, BgiRouteEvidenceKind.CombatStart);
+        RunRecordStore.AddRouteEvidence("second-second", at + 55_000, BgiRouteEvidenceKind.CombatEnd);
+        RecordFight("near-first", at + 180_000, at + 199_000);
+        RecordFight("near-next", at + 205_500, at + 239_000);
         RawEvent TransitionLog(int offset, string message) => new()
         {
             RawId = "transition-" + offset, Account = timeAccount, SrcFile = file, SourceDay = date,
@@ -902,6 +1068,8 @@ public static class MoraVerify
             Name = "same-route", Kind="route", StartAtMs=d+from,EndAtMs=d+to });
         Run("late",360000,86460000); Run("previous",-60000,60000); Run("early",60000,360000);
         Route("first",60000,150000); Route("second",150000,360000);
+        RecordFight("first", d + 60000, d + 150000);
+        RecordFight("second", d + 150000, d + 360000);
         var runs = await RunRecordStore.QueryRunDayAsync(account, day);
         Check(runs.Select(r=>r.RunId).SequenceEqual(new[]{"early","late"}), "开始日隔离，升序，同名组保留独立运行");
         var next = await RunRecordStore.QueryRunDayAsync(account,day.AddDays(1));
@@ -967,10 +1135,11 @@ public static class MoraVerify
         {
             Account = owner, RunId = id, GroupName = "group", StartAtMs = from, EndAtMs = to, State = "Finished"
         });
-        void Route(string run, string id, long from, long? to, string kind = "route") => RunRecordStore.AddRoute(new()
+        void Route(string run, string id, long from, long? to, string kind = "route")
         {
-            RunId = run, RouteId = id, Name = id, Kind = kind, StartAtMs = from, EndAtMs = to
-        });
+            RunRecordStore.AddRoute(new() { RunId = run, RouteId = id, Name = id, Kind = kind, StartAtMs = from, EndAtMs = to });
+            if (to != from) RecordFight(id, from, to);
+        }
         Run(account, "earlier", occurred - 3 * minute, occurred + 6 * minute);
         Route("earlier", "earlier-route", occurred - minute, occurred + minute);
         Route("earlier", "cd-before-replay", occurred + 2 * minute, occurred + 3 * minute, "cd_line");
@@ -1144,6 +1313,7 @@ public static class MoraVerify
         Run(monsters, "monster-run", occurred, occurred + 10 * minute);
         Route("monster-run", "普通精英路线", occurred, occurred + minute);
         Route("monster-run", "传奇精英路线", occurred + minute, occurred + 2 * minute);
+        RunRecordStore.AddRouteEvidence("普通精英路线", occurred + minute - 5000, BgiRouteEvidenceKind.CombatEnd);
         facts.Clear();
         long[] amounts = [600, 600, 600, 200, 400, 800, 1200, 3000, 40];
         for (int index = 0; index < amounts.Length; index++) Fact(monsters, "uid1", occurred + index * minute, amounts[index]);

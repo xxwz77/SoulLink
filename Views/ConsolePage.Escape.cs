@@ -1,9 +1,6 @@
 using System;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Windows;
-using System.Windows.Interop;
 using System.Windows.Threading;
 using SoulLink.Controls;
 using SoulLink.Services;
@@ -19,7 +16,7 @@ public partial class ConsolePage
     private CancellationTokenSource? _escapeHold;
     private int _escapeContext;
 
-    private sealed record EscapePress(RdpConsole Console, int Generation, int Context, bool FullScreen, bool Looking);
+    private sealed record EscapePress(RdpConsole Console, int Generation, int Context, int FocusContext, bool FullScreen, bool Looking);
 
     private void InstallRdpEscapeHook()
     {
@@ -52,7 +49,8 @@ public partial class ConsolePage
             bool swallow = _escapeGesture.Down(console != null, now, out bool started);
             if (started && console != null)
             {
-                var press = new EscapePress(console, console.ConnectionGeneration, _escapeContext, _isFullScreen, console.IsLooking);
+                var press = new EscapePress(console, console.ConnectionGeneration, _escapeContext, console.HotkeyContext,
+                    _isFullScreen, console.IsLooking);
                 _escapePress = press;
                 _escapeHold = new CancellationTokenSource();
                 _ = FinishEscapeHoldAsync(press, _escapeHold.Token);
@@ -101,19 +99,14 @@ public partial class ConsolePage
 
     private RdpConsole? GetRdpEscapeTarget()
     {
-        if (NativeHotkey.HotkeysSuppressed || !IsLoaded || !IsVisible ||
-            ViewPage?.Visibility != Visibility.Visible) return null;
-        var console = _viewing?.Console;
-        if (console == null || (!_isFullScreen && !console.IsLooking)) return null;
-        var window = Window.GetWindow(this);
-        if (window == null || window.WindowState == WindowState.Minimized) return null;
-        IntPtr owner = new WindowInteropHelper(window).Handle;
-        return owner != IntPtr.Zero && owner == GetEscapeForegroundWindow() ? console : null;
+        var console = GetRdpHotkeyTarget();
+        return console != null && (_isFullScreen || console.IsLooking) ? console : null;
     }
 
     private void ApplyEscapeAction(EscapePress press, RdpEscapeAction action)
     {
-        if (press.Context != _escapeContext || !ReferenceEquals(GetRdpEscapeTarget(), press.Console) ||
+        if (press.Context != _escapeContext || press.FocusContext != press.Console.HotkeyContext ||
+            !ReferenceEquals(GetRdpEscapeTarget(), press.Console) ||
             press.Generation != press.Console.ConnectionGeneration ||
             press.FullScreen != _isFullScreen || press.Looking != press.Console.IsLooking) return;
 
@@ -126,7 +119,4 @@ public partial class ConsolePage
         if (press.Looking) press.Console.SetInputMode(ConsoleInputMode.Pointer);
         if (press.FullScreen) ExitFullScreen("EscapeHold");
     }
-
-    [DllImport("user32.dll", EntryPoint = "GetForegroundWindow", ExactSpelling = true)]
-    private static extern IntPtr GetEscapeForegroundWindow();
 }

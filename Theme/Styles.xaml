@@ -3,13 +3,38 @@
                     xmlns:sys="clr-namespace:System;assembly=mscorlib"
                     xmlns:ctl="clr-namespace:SoulLink.Controls">
 
-    <!-- ════════════ 全局：点击不留虚线焦点框 ════════════ -->
-    <!--
-        WPF 默认的 FocusVisualStyle 会在按钮/列表项获得焦点时画一个虚线矩形，
-        用户反馈「点击按钮出现虚线框」。这里定义一个空样式，各处显式引用。
-    -->
-    <Style x:Key="NoFocusVisual">
-        <Setter Property="Control.Template" Value="{x:Null}" />
+    <Style x:Key="KeyboardFocusCue" TargetType="Border">
+        <Setter Property="IsHitTestVisible" Value="False" />
+        <Setter Property="SnapsToDevicePixels" Value="True" />
+        <Setter Property="Visibility" Value="Collapsed" />
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding FromKeyboard, Source={x:Static ctl:KeyboardFocusPresentation.Current}}" Value="True">
+                <Setter Property="Visibility" Value="Visible" />
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+
+    <Style x:Key="{x:Static SystemParameters.FocusVisualStyleKey}" TargetType="Control">
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Control">
+                    <Border Style="{StaticResource KeyboardFocusCue}" Margin="1" CornerRadius="4"
+                            BorderThickness="2" BorderBrush="{DynamicResource DesktopAccent}" />
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="CompactKeyboardFocusVisual" TargetType="Control">
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Control">
+                    <Border Style="{StaticResource KeyboardFocusCue}" Margin="0,3,7,0" CornerRadius="1"
+                            HorizontalAlignment="Right" VerticalAlignment="Top" Width="16" Height="3"
+                            Background="{DynamicResource DesktopAccent}" />
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
     </Style>
 
     <!-- ════════════ 色板 ════════════ -->
@@ -321,8 +346,6 @@
                     <Grid>
                         <Border x:Name="Shell" CornerRadius="11" Background="{DynamicResource FieldBackground}"
                                 BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1" />
-                        <Border x:Name="FocusRing" CornerRadius="11" BorderThickness="1"
-                                BorderBrush="{DynamicResource CyanBrush}" Opacity="0" />
                         <!-- ★★ 2.17.48：GlassTextBox 与 PasswordBox 同款的双层内边距坑。★★
                              原来这里写 Margin="{TemplateBinding Padding}"，而样式本身已有
                              Padding="12,9"，TextBox 内部又把 Padding 应用一次 ——
@@ -337,10 +360,6 @@
                                       HorizontalAlignment="Stretch" />
                     </Grid>
                     <ControlTemplate.Triggers>
-                        <Trigger Property="IsKeyboardFocused" Value="True">
-                            <Setter TargetName="FocusRing" Property="Opacity" Value="1" />
-                            <Setter TargetName="Shell" Property="Background" Value="{DynamicResource FieldBackground}" />
-                        </Trigger>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="Shell" Property="BorderBrush" Value="{DynamicResource StrokeMid}" />
                         </Trigger>
@@ -375,17 +394,12 @@
                     <Grid>
                         <Border x:Name="Shell" CornerRadius="9" Background="{DynamicResource FieldBackground}"
                                 BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1" />
-                        <Border x:Name="FocusRing" CornerRadius="9" BorderThickness="1"
-                                BorderBrush="{DynamicResource CyanBrush}" Opacity="0" />
                         <ScrollViewer x:Name="PART_ContentHost"
                                       Margin="{TemplateBinding Padding}"
                                       VerticalAlignment="Center"
                                       HorizontalAlignment="Stretch" />
                     </Grid>
                     <ControlTemplate.Triggers>
-                        <Trigger Property="IsKeyboardFocused" Value="True">
-                            <Setter TargetName="FocusRing" Property="Opacity" Value="1" />
-                        </Trigger>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="Shell" Property="BorderBrush" Value="{DynamicResource StrokeMid}" />
                         </Trigger>
@@ -419,8 +433,6 @@
                         <Border x:Name="Shell" CornerRadius="10"
                                 Background="{DynamicResource FieldBackground}"
                                 BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1" />
-                        <Border x:Name="FocusRing" CornerRadius="10" BorderThickness="1"
-                                BorderBrush="{DynamicResource CyanBrush}" Opacity="0" />
                         <!-- ★ 关键1：Margin 为 0，文字不会被内边距挤出去。
                              ★ 关键2：ScrollViewer 必须**撑满整个框**（Stretch），
                                否则它的可点击区域只有文字那么宽，
@@ -431,9 +443,6 @@
                                       HorizontalAlignment="Stretch" />
                     </Grid>
                     <ControlTemplate.Triggers>
-                        <Trigger Property="IsKeyboardFocused" Value="True">
-                            <Setter TargetName="FocusRing" Property="Opacity" Value="1" />
-                        </Trigger>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="Shell" Property="BorderBrush" Value="{DynamicResource StrokeMid}" />
                         </Trigger>
@@ -461,8 +470,6 @@
                     <Grid>
                         <Border x:Name="Shell" CornerRadius="11" Background="{DynamicResource FieldBackground}"
                                 BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1" />
-                        <Border x:Name="FocusRing" CornerRadius="11" BorderThickness="1"
-                                BorderBrush="{DynamicResource CyanBrush}" Opacity="0" />
                         <!-- ★★ 2.17.47 修复：密码框内容不可见 / 无光标。★★
                              这里原来写 Margin="{TemplateBinding Padding}" —— 而 PasswordBox 会把
                              Padding 再应用一次到内部内容宿主，等于上下各叠 18px。
@@ -472,10 +479,6 @@
                         <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Center" />
                     </Grid>
                     <ControlTemplate.Triggers>
-                        <Trigger Property="IsKeyboardFocused" Value="True">
-                            <Setter TargetName="FocusRing" Property="Opacity" Value="1" />
-                            <Setter TargetName="Shell" Property="Background" Value="{DynamicResource FieldBackground}" />
-                        </Trigger>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="Shell" Property="BorderBrush" Value="{DynamicResource StrokeMid}" />
                         </Trigger>
@@ -487,7 +490,6 @@
 
     <!-- 侧栏浮层里的纯文字导航项：和图标栏的行严格等高（38px），左内边距与图标居中位置对齐 -->
     <Style x:Key="NavTextButton" TargetType="Button">
-        <Setter Property="FocusVisualStyle" Value="{StaticResource NoFocusVisual}" />
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="BorderThickness" Value="0" />
         <Setter Property="Padding" Value="10,0" />
@@ -516,7 +518,6 @@
 
     <!-- ════════════ 按钮 ════════════ -->
     <Style x:Key="GhostButton" TargetType="Button">
-        <Setter Property="FocusVisualStyle" Value="{StaticResource NoFocusVisual}" />
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
         <Setter Property="FontSize" Value="12.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
@@ -556,7 +557,6 @@
     </Style>
 
     <Style x:Key="IconButton" TargetType="Button" BasedOn="{StaticResource GhostButton}">
-        <Setter Property="FocusVisualStyle" Value="{StaticResource NoFocusVisual}" />
         <Setter Property="Width" Value="34" />
         <Setter Property="Height" Value="34" />
         <Setter Property="Padding" Value="0" />
@@ -569,7 +569,6 @@
          会把 Bg 的 Background 直接替换成 ButtonBorder，于是
          "自动运行=绿 / 已停止=灰" 这种**状态色**一悬停就看不见了。 -->
     <Style x:Key="PillButton" TargetType="Button">
-        <Setter Property="FocusVisualStyle" Value="{StaticResource NoFocusVisual}" />
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
         <Setter Property="FontSize" Value="10.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
@@ -606,7 +605,6 @@
     </Style>
 
     <Style x:Key="WindowButton" TargetType="Button" BasedOn="{StaticResource GhostButton}">
-        <Setter Property="FocusVisualStyle" Value="{StaticResource NoFocusVisual}" />
         <Setter Property="Width" Value="44" />
         <Setter Property="Height" Value="32" />
         <Setter Property="Padding" Value="0" />
@@ -617,7 +615,6 @@
 
     <!-- 主按钮：渐变霓虹 -->
     <Style x:Key="PrimaryButton" TargetType="Button">
-        <Setter Property="FocusVisualStyle" Value="{StaticResource NoFocusVisual}" />
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
         <Setter Property="FontSize" Value="13.5" />
         <Setter Property="FontWeight" Value="SemiBold" />
@@ -849,7 +846,6 @@
 
     <!-- ════════════ 列表项 ════════════ -->
     <Style x:Key="NavItem" TargetType="ListBoxItem">
-        <Setter Property="FocusVisualStyle" Value="{StaticResource NoFocusVisual}" />
         <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
         <Setter Property="FontSize" Value="13" />
@@ -880,7 +876,6 @@
     </Style>
 
     <Style x:Key="GlassListBox" TargetType="ListBox">
-        <Setter Property="FocusVisualStyle" Value="{StaticResource NoFocusVisual}" />
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="BorderThickness" Value="0" />
         <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
@@ -1113,9 +1108,9 @@
             <Setter.Value>
                 <ControlTemplate TargetType="ComboBox">
                     <Grid>
-                        <ToggleButton x:Name="Toggle" Style="{StaticResource ComboToggle}"
+                        <ToggleButton x:Name="Toggle" Style="{StaticResource ComboToggle}" Focusable="False" IsTabStop="False"
                                       IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}" />
-                        <Border x:Name="FocusRing" CornerRadius="10" BorderThickness="1" BorderBrush="{DynamicResource CyanBrush}" Opacity="0" />
+                        <Border x:Name="DropDownBorder" CornerRadius="10" BorderThickness="1" BorderBrush="{DynamicResource CyanBrush}" Opacity="0" />
                         <Grid Margin="{TemplateBinding Padding}">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -1146,7 +1141,7 @@
                             <Setter TargetName="Toggle" Property="Opacity" Value="0.85" />
                         </Trigger>
                         <Trigger Property="IsDropDownOpen" Value="True">
-                            <Setter TargetName="FocusRing" Property="Opacity" Value="1" />
+                            <Setter TargetName="DropDownBorder" Property="Opacity" Value="1" />
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -1184,7 +1179,6 @@
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
         <Setter Property="FontSize" Value="12" />
-        <Setter Property="FocusVisualStyle" Value="{StaticResource NoFocusVisual}" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="MenuItem">
@@ -1229,10 +1223,6 @@
     <Style x:Key="DialogHost" TargetType="Grid">
         <Setter Property="Margin" Value="16" />
         <Setter Property="Effect" Value="{DynamicResource CardShadow}" />
-    </Style>
-
-    <Style TargetType="Control">
-        <Setter Property="FocusVisualStyle" Value="{StaticResource NoFocusVisual}" />
     </Style>
 
     <Style TargetType="GroupBox">

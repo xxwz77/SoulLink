@@ -497,15 +497,19 @@ namespace SoulLink.Views
             {
                 if (node.Kind == FlowNodeKind.Trigger)
                 {
-                    if (!ThemedMessage.Confirm(this, "确认", "删除触发器后整个流程就不会触发了，确定吗？")) return;
+                    if (!ThemedMessage.Confirm(this, "删除触发器", "确定删除此触发器及其连线吗？")) return;
                 }
 
                 _flow.Nodes.RemoveAll(n => n.Id == node.Id);
                 _flow.Edges.RemoveAll(e => e.From == node.Id || e.To == node.Id);
+                _todayEdits.Remove(node.Id);
+                _previewVersion++;
                 Canvas.Load(_flow);
                 ShowPropPanel(null);
                 UpdateEmptyHint();
                 RefreshCondModeRow();
+                RefreshValidateHint();
+                _ = RefreshConditionPreview();
             }
             catch { }
         }
@@ -563,7 +567,8 @@ namespace SoulLink.Views
 
             // 原触发器和条件已统一成触点，可在同一池里切换数据源。
             foreach (var cand in FlowNodeCatalog.ByKind(node.IsContact ? FlowNodeKind.Condition : node.Kind))
-                typeCombo.Items.Add(new ComboBoxItem { Content = cand.Title, Tag = cand.Type });
+                if (cand.Type != FlowNodeType.ActSendQqScreenshot || node.Type == cand.Type || DesktopPlugins.IsModuleRunning("qq-bot"))
+                    typeCombo.Items.Add(new ComboBoxItem { Content = cand.Title, Tag = cand.Type });
 
             foreach (ComboBoxItem it in typeCombo.Items)
                 if (it.Tag is FlowNodeType t && t == node.Type) { it.IsSelected = true; break; }
@@ -2188,7 +2193,12 @@ namespace SoulLink.Views
 
         private void Close_Click(object sender, RoutedEventArgs e) => Close();
 
-        private void Save_Click(object? sender, RoutedEventArgs e) => SaveFlow();
+        private void Save_Click(object? sender, RoutedEventArgs e)
+        {
+            if (!SaveFlow(showMessage: false)) return;
+            _closeWithoutPrompt = true;
+            Close();
+        }
 
 
 

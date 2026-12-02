@@ -7,6 +7,7 @@ using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -19,6 +20,7 @@ namespace SoulLink.Services
     {
         internal int Retcode { get; }
         internal bool RequiresLogin => IsLoginError(Retcode);
+        internal bool IsRisk => Retcode is 1034 or 10035 or 5003 or 10041;
         internal static bool IsLoginError(int code) => code is -100 or -10001;
         internal MiyousheRequestException(int code, string message) : base(message) { Retcode = code; }
     }
@@ -44,7 +46,7 @@ namespace SoulLink.Services
 
         private static HttpClient CreateHttp()
         {
-            var handler = new HttpClientHandler { UseCookies = false, AutomaticDecompression = System.Net.DecompressionMethods.All };
+            var handler = new HttpClientHandler { UseCookies = false, AllowAutoRedirect = false, AutomaticDecompression = System.Net.DecompressionMethods.All };
             return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };
         }
 
@@ -93,37 +95,88 @@ namespace SoulLink.Services
 
         internal async Task<List<MiyousheRole>> GetRolesAsync(string account, MiyousheCredential credential, CancellationToken ct)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get,RolesUrl);
-            AddAuthorized(request,credential,"game_biz=hk4e_cn",null);
+            string query = "game_biz=" + (_region == "os" ? "hk4e_global" : "hk4e_cn");
+            using var request = new HttpRequestMessage(HttpMethod.Get,Profile.ApiBase + "/binding/api/getUserGameRolesByCookie?" + query);
+            AddAuthorized(request,credential,query,null);
             var reply = await SendAsync(request,ct).ConfigureAwait(false);
             var data = Data(reply);
             if (!data.TryGetProperty("list",out var list) || list.ValueKind != JsonValueKind.Array)
-                return new List<MiyousheRole>();
+                throw new InvalidDataException("绑定角色列表格式无效");
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var roles = new List<MiyousheRole>();
+            var facts = new List<(MiyousheRole Role, string Raw)>();
             foreach (var item in list.EnumerateArray())
             {
-                string uid = String(item,"game_uid"); if (uid.Length == 0) continue;
+                string uid = String(item,"game_uid");
                 var role = new MiyousheRole(account,uid,String(item,"region"),String(item,"nickname"),Int(item,"level") ?? 0);
-                roles.Add(role); await MiyousheStore.Shared.SaveRoleAsync(role,item.GetRawText(),now,ct).ConfigureAwait(false);
+                if (uid.Length == 0 || role.Region.Length == 0 || role.Region.StartsWith("os_", StringComparison.OrdinalIgnoreCase) != (_region == "os"))
+                    throw new InvalidDataException("角色缺少 UID 或区服与登录区域不符");
+                roles.Add(role);
+                facts.Add((role, item.GetRawText()));
             }
+            if (!await MiyousheStore.Shared.ReplaceRoleListAsync(account, _region, facts, now, ct).ConfigureAwait(false))
+                throw new IOException("角色列表保存失败");
             return roles;
         }
         internal async Task<(bool IsSign,string Raw)> GetSignInfoAsync(MiyousheCredential credential, MiyousheRole role, CancellationToken ct)
         {
-            string query = Query(new[]{("act_id","e202311201442471"),("uid",role.GameUid),("region",role.Region)});
-            using var request = new HttpRequestMessage(HttpMethod.Get,SignInfoUrl+"?"+query);
+            var game = MiyousheCatalog.Games[_region == "os" ? "hk4e_global@os" : "hk4e_cn@cn"];
+            string query = Query(new[]{("act_id",game.ActId),("uid",role.GameUid),("region",role.Region)});
+            string endpoint = _region == "os" ? game.EndpointBase + "/info" : SignInfoUrl;
+            if (_region == "os") query += "&lang=zh-cn";
+            using var request = new HttpRequestMessage(HttpMethod.Get,endpoint+"?"+query);
             AddAuthorized(request,credential,query,null);
             var reply = await SendAsync(request,ct).ConfigureAwait(false);
             var data = Data(reply);
             return (Bool(data,"is_sign") == true,data.GetRawText());
         }
 
+        internal async Task<object> ReadSignCalendarAsync(string account, MiyousheCredential credential,
+            MiyousheRole role, CancellationToken ct)
+        {
+            var game = MiyousheCatalog.Games[_region == "os" ? "hk4e_global@os" : "hk4e_cn@cn"];
+            string query = Query(new[]{("act_id",game.ActId),("lang","zh-cn")});
+            string home = _region == "os" ? game.EndpointBase + "/home" : "https://api-takumi.mihoyo.com/event/luna/hk4e/home";
+            using var req = new HttpRequestMessage(HttpMethod.Get, home + "?" + query);
+            if (_region == "cn") req.Headers.TryAddWithoutValidation("x-rpc-signgame", "hk4e");
+            var awards = Data(await SendAsync(req,ct).ConfigureAwait(false));
+            var (_, raw) = await GetSignInfoAsync(credential, role, ct).ConfigureAwait(false);
+            using var info = JsonDocument.Parse(raw);
+            var status = info.RootElement;
+            if (!DateOnly.TryParseExact(String(status,"today"), "yyyy-MM-dd", CultureInfo.InvariantCulture,
+                    DateTimeStyles.None, out var date))
+                date = DateOnly.FromDateTime(DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(8)).Date);
+            if (!awards.TryGetProperty("awards", out var list) || list.ValueKind != JsonValueKind.Array ||
+                Int(awards,"month") != date.Month || list.GetArrayLength() == 0)
+                throw new InvalidDataException("官方奖励列表与当前签到月份不匹配，请刷新");
+            string month = date.ToString("yyyy-MM", CultureInfo.InvariantCulture);
+            var dates = await MiyousheStore.Shared.RunAsync(db => {
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = @"SELECT sign_date FROM my_sign_log WHERE account=$a AND game_uid=$u
+                    AND sign_date >= $lo AND sign_date < $hi AND state IN ('success','already') ORDER BY sign_date";
+                cmd.Parameters.AddWithValue("$a", account);
+                cmd.Parameters.AddWithValue("$u", role.GameUid);
+                cmd.Parameters.AddWithValue("$lo", month + "-01");
+                cmd.Parameters.AddWithValue("$hi", date.AddMonths(1).ToString("yyyy-MM", CultureInfo.InvariantCulture) + "-01");
+                using var r = cmd.ExecuteReader();
+                var result = new List<string>();
+                while (r.Read()) result.Add(r.GetString(0));
+                return result;
+            }, new List<string>(), ct).ConfigureAwait(false);
+            return new { ok = true, month, today = date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                signedDays = Int(status,"total_sign_day"), isSignedToday = Bool(status,"is_sign"), signedDates = dates,
+                rewards = list.EnumerateArray().Take(31).Select(item => new { name = String(item,"name"),
+                    icon = String(item,"icon"), count = Int(item,"cnt") }).ToArray() };
+        }
+
         internal async Task<MiyousheSignResult> SignAsync(string account, MiyousheCredential credential, MiyousheRole role,
             string date, CancellationToken ct)
         {
-            string body = JsonSerializer.Serialize(new { act_id = "e202311201442471", region = role.Region, uid = role.GameUid });
-            using var request = new HttpRequestMessage(HttpMethod.Post,SignUrl) { Content = JsonContent(body) };
+            var game = MiyousheCatalog.Games[_region == "os" ? "hk4e_global@os" : "hk4e_cn@cn"];
+            string body = _region == "os" ? JsonSerializer.Serialize(new { act_id = game.ActId })
+                : JsonSerializer.Serialize(new { act_id = game.ActId, region = role.Region, uid = role.GameUid });
+            string endpoint = _region == "os" ? game.EndpointBase + "/sign?lang=zh-cn" : SignUrl;
+            using var request = new HttpRequestMessage(HttpMethod.Post,endpoint) { Content = JsonContent(body) };
             AddAuthorized(request,credential,null,body);
             try
             {
@@ -143,45 +196,56 @@ namespace SoulLink.Services
         {
             int month = requestedMonth.Month;
             string ym = requestedMonth.ToString("yyyy-MM", CultureInfo.InvariantCulture);
-            string infoQuery = Query(new[]{("bind_uid",role.GameUid),("bind_region",role.Region),("month",month.ToString())});
-            using var request = new HttpRequestMessage(HttpMethod.Get,MonthInfoUrl+"?"+infoQuery);
-            AddAuthorized(request,credential,infoQuery,null);
+            var requestedAt = fetchedAtOverride ?? DateTimeOffset.Now;
+            using var request = LedgerRequest(credential, role, month);
             var reply = await SendAsync(request,ct).ConfigureAwait(false);
             var fetchedAt = fetchedAtOverride ?? DateTimeOffset.Now;
             var data = Data(reply);
+            ValidateLedgerScope(data, role, month);
+            var sent = requestedAt.ToOffset(TimeSpan.FromHours(8)).DateTime;
+            var received = fetchedAt.ToOffset(TimeSpan.FromHours(8)).DateTime;
+            var receivedMonth = new DateTime(received.Year, received.Month, 1);
+            var monthStart = new DateTime(requestedMonth.Year, month, 1);
+            var oldestMonth = receivedMonth.AddMonths(1 - MiyousheStore.LedgerAvailableMonths);
+            // Requests carry a month number without a year. Do not attribute a response crossing the
+            // official month boundary, or one outside the official window, to the caller's year.
+            if (sent.Year != received.Year || sent.Month != received.Month || monthStart > receivedMonth ||
+                monthStart < oldestMonth) return false;
             if (data.TryGetProperty("month_data",out var m) && m.ValueKind == JsonValueKind.Object)
             {
-                await MiyousheStore.Shared.SaveLedgerMonthAsync(new(account,role.GameUid,ym,
-                    Long(m,"current_primogems"),Long(m,"current_mora"),Long(m,"last_primogems"),Long(m,"last_mora"),
-                    Int(m,"primogem_rate"),Int(m,"mora_rate"),m.GetRawText(),"ys_ledger/monthInfo",NowMs()),ct).ConfigureAwait(false);
+                // The oldest selectable month can carry placeholder comparison fields for its unavailable predecessor.
+                bool hasPreviousMonth = monthStart > oldestMonth;
+                int saved = await MiyousheStore.Shared.SaveLedgerMonthAsync(new(account,role.GameUid,ym,
+                    Long(m,"current_primogems"),Long(m,"current_mora"),
+                    hasPreviousMonth ? Long(m,"last_primogems") : null, hasPreviousMonth ? Long(m,"last_mora") : null,
+                    Int(m,"primogem_rate"),Int(m,"mora_rate"),m.GetRawText(),"ys_ledger/monthInfo",fetchedAt.ToUnixTimeMilliseconds()),ct).ConfigureAwait(false);
+                if (saved < 0) throw new IOException("札记月汇总写入失败");
             }
-            var received = fetchedAt.LocalDateTime;
+            if (sent.Date != received.Date) return false;
             if (diaryDay is not DateTime snapshotDay || received.Year != requestedMonth.Year || received.Month != month ||
-                DogfoodRecordReader.CurrentBusinessDay(received) != snapshotDay ||
                 !data.TryGetProperty("day_data", out var dayData) || dayData.ValueKind != JsonValueKind.Object)
                 return false;
 
-            long? currentMora = Long(dayData, "current_mora");
-            long? currentPrimogems = Long(dayData, "current_primogems");
-            if (received.Date > snapshotDay.Date)
+            var snapshots = new List<MiyousheLedgerDay>(2);
+            void AddSnapshot(DateTime date, string prefix)
             {
-                // 午夜后札记的今日获得已换日，SoulLink 的业务日仍显示前一天。
-                currentMora = Long(dayData, "last_mora") ?? currentMora;
-                currentPrimogems = Long(dayData, "last_primogems") ?? currentPrimogems;
+                long? mora = Long(dayData, prefix + "_mora"), gems = Long(dayData, prefix + "_primogems");
+                if (mora.HasValue || gems.HasValue)
+                    snapshots.Add(new(account, role.GameUid, date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                        0, gems, mora, dayData.GetRawText(), "ys_ledger/monthInfo", fetchedAt.ToUnixTimeMilliseconds()));
             }
-            if (!currentMora.HasValue && !currentPrimogems.HasValue) return false;
-            string day = snapshotDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            await MiyousheStore.Shared.SaveLedgerFactsAsync(Array.Empty<MiyousheLedgerEntry>(),
-                new[] { new MiyousheLedgerDay(account, role.GameUid, day, 0, currentPrimogems, currentMora,
-                    dayData.GetRawText(), "ys_ledger/monthInfo", fetchedAt.ToUnixTimeMilliseconds()) }, ct).ConfigureAwait(false);
-            if (!MiyousheStore.Shared.IsHealthy) throw new IOException("米游社札记汇总写入失败");
-            return currentMora.HasValue;
+            AddSnapshot(received.Date, "current");
+            AddSnapshot(received.Date.AddDays(-1), "last");
+            if (snapshots.Count == 0) return false;
+            var savedDay = await MiyousheStore.Shared.SaveLedgerFactsAsync(Array.Empty<MiyousheLedgerEntry>(), snapshots, ct).ConfigureAwait(false);
+            if (savedDay < 0) throw new IOException("札记日汇总写入失败");
+            return snapshots.Any(s => s.Day == snapshotDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) && s.Mora.HasValue);
         }
 
         internal async Task PullLedgerAsync(string account, MiyousheCredential credential, MiyousheRole role,
             DateTime requestedMonth, DateTime? diaryDay, Func<int,int,CancellationToken,Task> progress,
             CancellationToken ct, DateTime? detailsSince = null, Action? onDailySummarySaved = null,
-            bool skipMonthInfo = false, DateTimeOffset? fetchedAtOverride = null)
+            bool skipMonthInfo = false, DateTimeOffset? fetchedAtOverride = null, DateTime? detailsUntil = null)
         {
             if (!skipMonthInfo &&
                 await PullLedgerMonthInfoAsync(account, credential, role, requestedMonth, diaryDay, ct, fetchedAtOverride)
@@ -195,7 +259,7 @@ namespace SoulLink.Services
                 {
                     if (kind==1) { allPages=pages; allInserted=inserted; }
                     await progress(allPages+(kind==2?pages:0),allInserted+(kind==2?inserted:0),token).ConfigureAwait(false);
-                },ct, detailsSince).ConfigureAwait(false);
+                },ct, detailsSince, detailsUntil).ConfigureAwait(false);
                 if (kind == 1) await DelayBetweenRequestsAsync(ct).ConfigureAwait(false);
             }
         }
@@ -206,211 +270,214 @@ namespace SoulLink.Services
         {
             internal bool Matches(int page) => Items.GetArrayLength() > 0 && (!Number.HasValue || Number.Value == page);
         }
-        private sealed record BoundaryOccurrence(int ActionId, string Time, string Raw, int Count);
-        private sealed record DetailCursorState(string[] Fingerprints, long BoundaryMs,
-            BoundaryOccurrence[] BoundaryOccurrences, Dictionary<string, long> Daily);
+        private sealed record DetailCursorState(string[] Fingerprints, long BoundaryMs);
 
         private async Task PullDetailPagesAsync(string account, MiyousheCredential credential, MiyousheRole role,
             string ym, DateTime month, int kind, Func<int,int,CancellationToken,Task> progress, CancellationToken ct,
-            DateTime? since)
+            DateTime? since, DateTime? until)
         {
-            int? replay = await PullDetailPassAsync(account, credential, role, ym, month, kind, progress, ct, since,
-                allowResume: true, totalInserted: 0).ConfigureAwait(false);
-            if (replay.HasValue)
-            {
-                await DelayBetweenRequestsAsync(ct).ConfigureAwait(false);
-                await PullDetailPassAsync(account, credential, role, ym, month, kind, progress, ct, since,
-                    allowResume: false, totalInserted: replay.Value).ConfigureAwait(false);
-            }
+            DateTimeOffset monthStart = new(month.Year, month.Month, 1, 0, 0, 0, TimeSpan.FromHours(8));
+            DateTimeOffset monthEnd = monthStart.AddMonths(1);
+            var from = since is DateTime start ? new DateTimeOffset(start) : monthStart;
+            var to = (until ?? since?.AddDays(1)) is DateTime end ? new DateTimeOffset(end) : monthEnd;
+            if (from < monthStart) from = monthStart;
+            if (to > monthEnd) to = monthEnd;
+            if (from >= to) return;
+            var scope = new MiyousheLedgerScope(account, role.GameUid, role.Region, ym, kind,
+                from.ToUnixTimeMilliseconds(), to.ToUnixTimeMilliseconds());
+
+            var saved = await MiyousheStore.Shared.LoadLedgerCursorAsync(scope, ct).ConfigureAwait(false);
+            if (await PullDetailPassAsync(credential, role, month, scope, progress, ct, saved).ConfigureAwait(false)) return;
+            await DelayBetweenRequestsAsync(ct).ConfigureAwait(false);
+            if (!await PullDetailPassAsync(credential, role, month, scope, progress, ct, null).ConfigureAwait(false))
+                throw new InvalidDataException("米游社流水分页在读取期间发生变化，请稍后重试");
         }
 
-        // Returns inserted count only when a resumed stream has changed and must be replayed once.
-        private async Task<int?> PullDetailPassAsync(string account, MiyousheCredential credential, MiyousheRole role,
-            string ym, DateTime month, int kind, Func<int,int,CancellationToken,Task> progress, CancellationToken ct,
-            DateTime? since, bool allowResume, int totalInserted)
+        private async Task<bool> PullDetailPassAsync(MiyousheCredential credential, MiyousheRole role, DateTime month,
+            MiyousheLedgerScope scope, Func<int,int,CancellationToken,Task> progress, CancellationToken ct,
+            MiyousheLedgerCursor? cursor)
         {
-            // Dense game days can contain more than 2,000 receipts. The time boundary stops normal pulls.
             const int maxPagesPerPass = 512;
-            int firstPage = 1;
-            var occurrences = new Dictionary<(int ActionId, string Time, string Raw), int>();
-            var boundaryOccurrences = new Dictionary<(int ActionId, string Time, string Raw), int>();
-            var daily = new Dictionary<string, long>();
+            var store = MiyousheStore.Shared;
             var fingerprints = new List<string>();
             var seenPages = new HashSet<string>(StringComparer.Ordinal);
-            DateTimeOffset? cutoff = since.HasValue ? new DateTimeOffset(since.Value) : null;
-            DateTimeOffset? previousTime = null;
-            bool descending = cutoff.HasValue;
-            MiyousheLedgerScope? scope = since is DateTime startDay && cutoff is DateTimeOffset begins
-                ? new(account, role.GameUid, role.Region, ym, kind, begins.ToUnixTimeMilliseconds(),
-                    new DateTimeOffset(startDay.AddDays(1)).ToUnixTimeMilliseconds()) : null;
-            bool resumed = false;
-            bool cursorExists = false;
-            DetailPage? firstResponse = null;
-            if (allowResume && scope != null &&
-                await MiyousheStore.Shared.LoadLedgerCursorAsync(scope, ct).ConfigureAwait(false) is { } saved)
+            long? boundary = null;
+            int firstPage = 1;
+            var head = await ReadDetailPageAsync(credential, role, month, scope.Kind, 1, ct).ConfigureAwait(false);
+            if (cursor != null)
             {
-                var state = ReadDetailCursor(saved, maxPagesPerPass);
-                if (state != null)
+                var state = ReadDetailCursor(cursor, maxPagesPerPass);
+                if (state != null && head.Matches(1) && head.Fingerprint == state.Fingerprints[0])
                 {
-                    firstResponse = await ReadDetailPageAsync(credential, role, month, kind, 1, ct).ConfigureAwait(false);
-                    if (firstResponse.Matches(1) && firstResponse.Fingerprint == state.Fingerprints[0])
+                    var tail = cursor.Page == 1 ? head :
+                        await RetryDetailPageAsync(credential, role, month, scope.Kind, cursor.Page, ct).ConfigureAwait(false);
+                    if (tail.Matches(cursor.Page) && tail.Fingerprint == state.Fingerprints[^1])
                     {
-                        var tail = firstResponse;
-                        if (saved.Page > 1)
-                        {
-                            await DelayBetweenRequestsAsync(ct).ConfigureAwait(false);
-                            tail = await ReadDetailPageAsync(credential, role, month, kind, saved.Page, ct).ConfigureAwait(false);
-                        }
-                        if (tail.Matches(saved.Page) && tail.Fingerprint == state.Fingerprints[^1] &&
-                            ParseMinute(String(tail.Items[tail.Items.GetArrayLength() - 1], "time"), month.Year)
-                                ?.ToUnixTimeMilliseconds() == state.BoundaryMs)
-                        {
-                            resumed = cursorExists = true;
-                            firstPage = saved.Page + 1;
-                            previousTime = DateTimeOffset.FromUnixTimeMilliseconds(state.BoundaryMs);
-                            daily = state.Daily;
-                            fingerprints.AddRange(state.Fingerprints);
-                            seenPages.UnionWith(fingerprints);
-                            foreach (var occurrence in state.BoundaryOccurrences)
-                            {
-                                var key = (occurrence.ActionId, occurrence.Time, occurrence.Raw);
-                                occurrences[key] = boundaryOccurrences[key] = occurrence.Count;
-                            }
-                            await progress(saved.Page, totalInserted, ct).ConfigureAwait(false);
-                        }
-                        if (saved.Page > 1 || resumed) await DelayBetweenRequestsAsync(ct).ConfigureAwait(false);
+                        boundary = state.BoundaryMs;
+                        firstPage = cursor.Page + 1;
+                        fingerprints.AddRange(state.Fingerprints);
+                        seenPages.UnionWith(fingerprints);
+                        await progress(cursor.Page, 0, ct).ConfigureAwait(false);
+                        await DelayBetweenRequestsAsync(ct).ConfigureAwait(false);
                     }
                 }
-                if (!resumed) await ClearDetailCursorAsync(scope, ct).ConfigureAwait(false);
+                if (firstPage == 1)
+                {
+                    EnsureDetailCommit(await store.ClearLedgerStageAsync(cursor, ct).ConfigureAwait(false));
+                    cursor = null;
+                }
             }
 
-            for (int page = firstPage; !(descending && previousTime < cutoff); page++)
+            string generation = cursor?.Generation ?? Guid.NewGuid().ToString("N");
+            bool reachedCutoff = boundary < scope.WindowStartMs;
+            int terminalPage = reachedCutoff ? firstPage - 1 : firstPage;
+            for (int page = firstPage; !reachedCutoff; page++)
             {
-                DetailPage response = page == 1 && firstResponse != null ? firstResponse :
-                    await ReadDetailPageAsync(credential, role, month, kind, page, ct).ConfigureAwait(false);
-                bool empty = response.Items.GetArrayLength() == 0;
-                bool invalidPage = empty ? response.Number is > 0 && response.Number != page
-                    : !response.Matches(page) || !seenPages.Add(response.Fingerprint);
-                if (invalidPage)
-                {
-                    if (resumed)
-                    {
-                        await ClearDetailCursorAsync(scope!, ct).ConfigureAwait(false);
-                        return totalInserted;
-                    }
-                    throw new InvalidDataException("米游社返回了重复或不匹配的流水分页");
-                }
-                // 列表可能少于请求数量，在收到空页前继续拉取。
-                if (empty)
-                {
-                    await progress(page, totalInserted, ct).ConfigureAwait(false);
+                var response = page == 1 ? head :
+                    await ReadDetailPageAsync(credential, role, month, scope.Kind, page, ct).ConfigureAwait(false);
+                terminalPage = page;
+                if (response.Items.GetArrayLength() == 0 && (response.Number is null or 0 || response.Number == page))
                     break;
-                }
-                fingerprints.Add(response.Fingerprint);
+                if (!response.Matches(page) || !seenPages.Add(response.Fingerprint) ||
+                    !TryAdvanceBoundary(response.Items, month.Year, ref boundary))
+                    return await DiscardChangedStageAsync(store, cursor, ct).ConfigureAwait(false);
 
-                var entries = new List<MiyousheLedgerEntry>();
-                foreach (var item in response.Items.EnumerateArray())
-                {
-                    string time = String(item,"time");
-                    var occurredAt = ParseMinute(time, month.Year);
-                    if (descending)
-                    {
-                        descending = occurredAt.HasValue && (!previousTime.HasValue || occurredAt <= previousTime);
-                        if (occurredAt != previousTime) boundaryOccurrences.Clear();
-                        previousTime = occurredAt;
-                    }
-                    long? num = Long(item,"num"); int actionId = Int(item,"action_id") ?? 0;
-                    // Count identical facts across the pull. An inserted row on page one must not renumber other facts.
-                    string raw = item.GetRawText();
-                    var identity = (actionId, time, raw);
-                    occurrences.TryGetValue(identity, out int ordinal);
-                    occurrences[identity] = ordinal + 1;
-                    if (descending) boundaryOccurrences[identity] = ordinal + 1;
-                    entries.Add(new(account,role.GameUid,role.Region,ym,kind,actionId,String(item,"action"),num,
-                        Long(item,"single_morale") ?? Long(item,"single_mora"),Int(item,"count"),
-                        time,occurredAt?.ToUnixTimeMilliseconds(),raw,"ys_ledger/monthDetail",NowMs(),ordinal));
-                    if (num.HasValue && occurredAt is DateTimeOffset at)
-                    {
-                        string day = at.LocalDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-                        daily.TryGetValue(day, out long sum);
-                        daily[day] = checked(sum + num.Value);
-                    }
-                }
-                if (resumed && !descending)
-                {
-                    await ClearDetailCursorAsync(scope!, ct).ConfigureAwait(false);
-                    return totalInserted;
-                }
-                MiyousheLedgerCursor? nextCursor = null;
-                if (descending && scope != null && previousTime is DateTimeOffset boundary)
-                {
-                    var state = new DetailCursorState(fingerprints.ToArray(), boundary.ToUnixTimeMilliseconds(),
-                        boundaryOccurrences.Select(pair => new BoundaryOccurrence(
-                            pair.Key.ActionId, pair.Key.Time, pair.Key.Raw, pair.Value)).ToArray(), daily);
-                    nextCursor = new(scope, page, JsonSerializer.Serialize(state));
-                }
-                int inserted = await MiyousheStore.Shared.SaveLedgerFactsAsync(entries, Array.Empty<MiyousheLedgerDay>(),
-                    ct, stableOccurrences: true, cursor: nextCursor,
-                    clearCursor: nextCursor == null && cursorExists ? scope : null).ConfigureAwait(false);
-                EnsureDetailCommit(inserted);
-                cursorExists = nextCursor != null;
-                totalInserted += inserted;
-                await progress(page, totalInserted, ct).ConfigureAwait(false);
-                if (descending && previousTime < cutoff) break;
+                fingerprints.Add(response.Fingerprint);
+                cursor = new(scope, page, JsonSerializer.Serialize(new DetailCursorState(fingerprints.ToArray(), boundary!.Value)),
+                    generation);
+                EnsureDetailCommit(await store.StageLedgerPageAsync(cursor, new(response.Items.GetRawText(), NowMs()), ct)
+                    .ConfigureAwait(false));
+                await progress(page, 0, ct).ConfigureAwait(false);
+                reachedCutoff = boundary < scope.WindowStartMs;
+                if (reachedCutoff) break;
                 if (page - firstPage + 1 == maxPagesPerPass)
                     throw new InvalidDataException("米游社流水达到分页上限，尚未读完整");
                 await DelayBetweenRequestsAsync(ct).ConfigureAwait(false);
             }
-
-            // A date-window pull can finish partway through an older calendar day.
-            string? firstCompleteDay = null;
-            if (descending && previousTime < cutoff && since is DateTime start)
+            if (cursor == null)
             {
-                DateTime firstCompleteDate = start.TimeOfDay == TimeSpan.Zero ? start.Date : start.Date.AddDays(1);
-                firstCompleteDay = firstCompleteDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                await progress(terminalPage, 0, ct).ConfigureAwait(false);
+                return true;
             }
-            var days = daily.Where(pair => firstCompleteDay == null || string.CompareOrdinal(pair.Key, firstCompleteDay) >= 0)
-                .Select(pair => new MiyousheLedgerDay(account, role.GameUid, pair.Key, kind,
-                    kind == 1 ? pair.Value : null, kind == 2 ? pair.Value : null,
-                    JsonSerializer.Serialize(new { sum = pair.Value }), "ys_ledger/monthDetail", NowMs())).ToArray();
-            if (days.Length > 0 || cursorExists)
-                EnsureDetailCommit(await MiyousheStore.Shared.SaveLedgerFactsAsync(Array.Empty<MiyousheLedgerEntry>(),
-                    days, ct, clearCursor: cursorExists ? scope : null).ConfigureAwait(false));
-            return null;
+
+            // Changing offsets can look sorted at a same-second boundary. Recheck the first page before publishing.
+            var checkedHead = await RetryDetailPageAsync(credential, role, month, scope.Kind, 1, ct).ConfigureAwait(false);
+            if (!checkedHead.Matches(1) || checkedHead.Fingerprint != fingerprints[0])
+                return await DiscardChangedStageAsync(store, cursor, ct).ConfigureAwait(false);
+            var pages = await store.ReadLedgerStageAsync(cursor, ct).ConfigureAwait(false);
+            if (pages == null) return await DiscardChangedStageAsync(store, cursor, ct).ConfigureAwait(false);
+            var entries = ReadLedgerSnapshot(scope, month.Year, pages);
+            bool reconcile = await store.LedgerSnapshotWouldReconcileAsync(scope, entries, ct).ConfigureAwait(false)
+                ?? throw new IOException("米游社流水复核失败");
+            if (reconcile)
+            {
+                for (int page = 2; page <= terminalPage; page++)
+                {
+                    var verified = await RetryDetailPageAsync(credential, role, month, scope.Kind, page, ct).ConfigureAwait(false);
+                    bool same = page <= fingerprints.Count
+                        ? verified.Matches(page) && verified.Fingerprint == fingerprints[page - 1]
+                        : verified.Items.GetArrayLength() == 0 && (verified.Number is null or 0 || verified.Number == page);
+                    if (!same) return await DiscardChangedStageAsync(store, cursor, ct).ConfigureAwait(false);
+                }
+                // Keep the second traversal independently bounded by a stable head as well.
+                var finalHead = await RetryDetailPageAsync(credential, role, month, scope.Kind, 1, ct).ConfigureAwait(false);
+                if (!finalHead.Matches(1) || finalHead.Fingerprint != fingerprints[0])
+                    return await DiscardChangedStageAsync(store, cursor, ct).ConfigureAwait(false);
+            }
+
+            var chinaOffset = TimeSpan.FromHours(8);
+            var start = DateTimeOffset.FromUnixTimeMilliseconds(scope.WindowStartMs).ToOffset(chinaOffset);
+            var end = DateTimeOffset.FromUnixTimeMilliseconds(scope.WindowEndMs).ToOffset(chinaOffset);
+            var days = entries.Where(row => row.Num.HasValue)
+                .GroupBy(row => DateTimeOffset.FromUnixTimeMilliseconds(row.TsMs!.Value).ToOffset(chinaOffset).Date)
+                .Where(group => group.Key >= start.DateTime && group.Key.AddDays(1) <= end.DateTime)
+                .Select(group =>
+                {
+                    long sum = group.Sum(row => row.Num!.Value);
+                    return new MiyousheLedgerDay(scope.Account, scope.GameUid, group.Key.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), scope.Kind,
+                        scope.Kind == 1 ? sum : null, scope.Kind == 2 ? sum : null,
+                        JsonSerializer.Serialize(new { sum }), "ys_ledger/monthDetail", NowMs());
+                }).ToArray();
+            int inserted = await store.CommitLedgerSnapshotAsync(cursor, entries, days, reconcile, ct).ConfigureAwait(false);
+            EnsureDetailCommit(inserted);
+            await progress(terminalPage, inserted, ct).ConfigureAwait(false);
+            return true;
         }
+
+        private async Task<DetailPage> RetryDetailPageAsync(MiyousheCredential credential, MiyousheRole role,
+            DateTime month, int kind, int page, CancellationToken ct)
+        {
+            await DelayBetweenRequestsAsync(ct).ConfigureAwait(false);
+            return await ReadDetailPageAsync(credential, role, month, kind, page, ct).ConfigureAwait(false);
+        }
+
+        private static bool TryAdvanceBoundary(JsonElement items, int year, ref long? boundary)
+        {
+            foreach (var item in items.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object || ParseLedgerTime(String(item, "time"), year) is not DateTimeOffset time)
+                    return false;
+                long next = time.ToUnixTimeMilliseconds();
+                if (boundary < next) return false;
+                boundary = next;
+            }
+            return true;
+        }
+
+        private static List<MiyousheLedgerEntry> ReadLedgerSnapshot(MiyousheLedgerScope scope, int year,
+            IReadOnlyList<MiyousheLedgerPage> pages)
+        {
+            var entries = new List<MiyousheLedgerEntry>();
+            foreach (var page in pages)
+            {
+                using var json = JsonDocument.Parse(page.RawList);
+                foreach (var item in json.RootElement.EnumerateArray())
+                {
+                    string time = String(item, "time");
+                    long at = ParseLedgerTime(time, year)?.ToUnixTimeMilliseconds()
+                        ?? throw new InvalidDataException("米游社流水时间无效");
+                    if (at < scope.WindowStartMs || at >= scope.WindowEndMs) continue;
+                    entries.Add(new(scope.Account, scope.GameUid, scope.Region, scope.YearMonth, scope.Kind,
+                        Int(item, "action_id") ?? 0, String(item, "action"), Long(item, "num"),
+                        Long(item, "single_morale") ?? Long(item, "single_mora"), Int(item, "count"),
+                        time, at, item.GetRawText(), "ys_ledger/monthDetail", page.FetchedAtMs));
+                }
+            }
+            return entries;
+        }
+
+        private static async Task<bool> DiscardChangedStageAsync(MiyousheStore store,
+            MiyousheLedgerCursor? cursor, CancellationToken ct)
+        {
+            if (cursor != null) EnsureDetailCommit(await store.ClearLedgerStageAsync(cursor, ct).ConfigureAwait(false));
+            return false;
+        }
+
 
         private async Task<DetailPage> ReadDetailPageAsync(MiyousheCredential credential, MiyousheRole role,
             DateTime month, int kind, int page, CancellationToken ct)
         {
-            // 国服札记用 page/limit。传 current_page/page_size 时接口仍返回第一页。
-            string query = Query(new[] { ("bind_uid", role.GameUid), ("bind_region", role.Region),
-                ("month", month.Month.ToString(CultureInfo.InvariantCulture)), ("type", kind.ToString(CultureInfo.InvariantCulture)),
-                ("page", page.ToString(CultureInfo.InvariantCulture)), ("limit", "20") });
-            using var request = new HttpRequestMessage(HttpMethod.Get, MonthDetailUrl + "?" + query);
-            AddAuthorized(request, credential, query, null);
+            using var request = LedgerRequest(credential, role, month.Month, kind, page);
             var data = Data(await SendAsync(request, ct).ConfigureAwait(false));
+            ValidateLedgerScope(data, role, month.Month);
             if (!data.TryGetProperty("list", out var list) || list.ValueKind != JsonValueKind.Array)
                 throw new InvalidDataException("米游社流水分页格式无效");
-            string fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(list.GetRawText())));
+            string fingerprint = MiyousheStore.CanonicalLedgerHash(list);
             return new(list, Int(data, "page") ?? Int(data, "current_page"), fingerprint);
         }
 
         private static DetailCursorState? ReadDetailCursor(MiyousheLedgerCursor saved, int maxPagesPerPass)
         {
-            if (saved.Page < 1 || saved.Page > int.MaxValue - maxPagesPerPass - 1) return null;
+            if (saved.Generation.Length == 0 || saved.Page < 1 || saved.Page > int.MaxValue - maxPagesPerPass - 1)
+                return null;
             try
             {
                 var state = JsonSerializer.Deserialize<DetailCursorState>(saved.StateJson);
-                return state?.Fingerprints?.Length == saved.Page && state.Daily != null &&
-                    state.BoundaryOccurrences != null && state.BoundaryOccurrences.All(item => item is { Count: > 0 })
-                    ? state : null;
+                return state?.Fingerprints?.Length == saved.Page ? state : null;
             }
             catch (JsonException) { return null; }
         }
 
-        private static async Task ClearDetailCursorAsync(MiyousheLedgerScope scope, CancellationToken ct)
-            => EnsureDetailCommit(await MiyousheStore.Shared.SaveLedgerFactsAsync(Array.Empty<MiyousheLedgerEntry>(),
-                Array.Empty<MiyousheLedgerDay>(), ct, clearCursor: scope).ConfigureAwait(false));
 
         private static void EnsureDetailCommit(int result)
         {
@@ -420,17 +487,20 @@ namespace SoulLink.Services
         {
             using var response = await _http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,ct).ConfigureAwait(false);
             string text;
-            try { text = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false); }
-            catch { throw new IOException("米游社响应不可读"); }
-            if (text.Length > 4_000_000) throw new InvalidDataException("米游社响应过大");
+            try
+            {
+                await response.Content.LoadIntoBufferAsync(4_000_000, ct).ConfigureAwait(false);
+                text = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            }
+            catch (HttpRequestException) { throw new IOException("米游社响应不可读或超过大小限制"); }
             if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
-                throw new MiyousheRequestException(-10001,"登录已失效，请重新扫码");
+                throw new MiyousheRequestException(-10001,"登录已失效，请重新登录");
             if (!response.IsSuccessStatusCode)
                 throw new IOException("米游社接口暂不可用（HTTP "+(int)response.StatusCode+"）");
             try
             {
                 using var doc = JsonDocument.Parse(text);
-                int code = Int(doc.RootElement,"retcode") ?? 0;
+                int code = Int(doc.RootElement,"retcode") ?? throw new InvalidDataException("米游社响应缺少状态码");
                 if (code != 0) throw new MiyousheRequestException(code,SafeServerMessage(String(doc.RootElement,"message"),code));
                 if (!doc.RootElement.TryGetProperty("data",out var data))
                     throw new InvalidDataException("米游社响应缺少 data");
@@ -441,6 +511,35 @@ namespace SoulLink.Services
         }
 
         private static JsonElement Data(MiyousheReply response) => response.Data;
+
+        private HttpRequestMessage LedgerRequest(MiyousheCredential credential, MiyousheRole role, int month, int? kind = null, int page = 1)
+        {
+            bool overseas = _region == "os";
+            var parameters = new List<(string, string)> {
+                (overseas ? "uid" : "bind_uid", role.GameUid), (overseas ? "region" : "bind_region", role.Region),
+                ("month", month.ToString(CultureInfo.InvariantCulture)) };
+            if (overseas) parameters.Add(("lang", "zh-cn"));
+            if (kind.HasValue)
+            {
+                parameters.Add(("type", kind.Value.ToString(CultureInfo.InvariantCulture)));
+                parameters.Add((overseas ? "current_page" : "page", page.ToString(CultureInfo.InvariantCulture)));
+                parameters.Add((overseas ? "page_size" : "limit", "20"));
+            }
+            string url = overseas ? Profile.LedgerBase + (kind.HasValue ? "/month_detail" : "/month_info")
+                : kind.HasValue ? MonthDetailUrl : MonthInfoUrl;
+            string query = Query(parameters);
+            var request = new HttpRequestMessage(HttpMethod.Get, url + "?" + query);
+            AddAuthorized(request, credential, query, null);
+            return request;
+        }
+
+        private static void ValidateLedgerScope(JsonElement data, MiyousheRole role, int month)
+        {
+            string uid = String(data, "uid"), region = String(data, "region");
+            if ((uid.Length != 0 && uid != role.GameUid) || (region.Length != 0 && region != role.Region)
+                || (Int(data, "data_month") is int returnedMonth && returnedMonth != month))
+                throw new InvalidDataException("札记返回的角色、区服或月份与请求不一致");
+        }
 
         /// <summary>
         /// 公共请求头。★ t37：x-rpc-app_id **统一在此处添加一次**（此前 CreateQrAsync 加了两遍
@@ -455,11 +554,12 @@ namespace SoulLink.Services
             request.Headers.TryAddWithoutValidation("x-rpc-client_type","4");
             request.Headers.TryAddWithoutValidation("x-rpc-app_version","2.70.1");
             request.Headers.TryAddWithoutValidation("x-rpc-app_id", Profile.AppId);
-            request.Headers.TryAddWithoutValidation("Referer","https://www.miyoushe.com/");
+            request.Headers.TryAddWithoutValidation("Referer",Profile.Referer);
         }
 
         private void AddAuthorized(HttpRequestMessage request, MiyousheCredential credential, string? query, string? body)
         {
+            if (credential.Region != _region) throw new InvalidOperationException("登录区域与请求区域不一致");
             AddCommon(request,credential.DeviceId);
             request.Headers.Remove("Referer"); request.Headers.TryAddWithoutValidation("Referer",Profile.Referer);
             request.Headers.TryAddWithoutValidation("Cookie",CookieHeader(credential));
@@ -510,6 +610,7 @@ namespace SoulLink.Services
                     if (eq <= 0) continue;
                     Put(item[..eq].Trim(), item[(eq+1)..].Trim());
                 }
+            if (raw && _region == "os") return string.Join("; ", list);
 
             // 原文已带旧键名（ltoken/ltuid/cookie_token/account_id/mid）时，
             // **绝不**再把同一批值挂到 v2 名下 —— 那正是「服务端判无效」的根因。
@@ -596,17 +697,29 @@ namespace SoulLink.Services
             if (value.ValueKind == JsonValueKind.False) return false;
             return String(element,name) == "1";
         }
-        private static DateTimeOffset? ParseMinute(string value, int year)
+        private static readonly Regex LedgerTimePattern = new(
+            @"^(?<year>\d{4}[-/])?\d{1,2}[-/]\d{1,2}[T\s]+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*(?<offset>[zZ]|[+-]\d\d:?\d\d)?$",
+            RegexOptions.CultureInvariant);
+
+        internal static DateTimeOffset? ParseLedgerTime(string value, int? year)
         {
-            if (System.Text.RegularExpressions.Regex.IsMatch(value,@"^\d{1,2}/\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?$"))
-                value=year.ToString("0000", CultureInfo.InvariantCulture)+"-"+value.Replace('/','-');
-            return DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out var at)
-                ? at : null;
+            value = value.Trim();
+            var match = LedgerTimePattern.Match(value);
+            if (!match.Success) return null;
+            if (!match.Groups["year"].Success)
+            {
+                if (!year.HasValue) return null;
+                value = year.Value.ToString("0000", CultureInfo.InvariantCulture) + "-" + value.Replace('/', '-');
+            }
+            if (match.Groups["offset"].Success)
+                return DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.None, out var explicitTime) ? explicitTime : null;
+            return DateTime.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.None, out var wallTime)
+                ? new DateTimeOffset(DateTime.SpecifyKind(wallTime, DateTimeKind.Unspecified), TimeSpan.FromHours(8)) : null;
         }
         private static string SafeServerMessage(string message,int code)
         {
             if (code == -5003) return "今日已签到";
-            if (MiyousheRequestException.IsLoginError(code)) return "米游社拒绝了当前登录凭据，请重新扫码";
+            if (MiyousheRequestException.IsLoginError(code)) return "当前登录凭据已失效，请重新登录";
             if (code is 1034 or 10035 or 5003 or 10041) return "触发服务端风控，请人工处理并重新扫码";
             // 不回显可能包含票据/URL 的服务端文本，只保留有限长度的通用失败描述。
             return "米游社请求失败（retcode="+code+"）";

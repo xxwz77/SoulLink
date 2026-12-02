@@ -43,9 +43,30 @@ internal static partial class BgiOnlineSources
     }
 
     internal static IReadOnlyList<Package> ParseReleases(JsonElement releases)
+        => ParseReleaseEntries(releases.EnumerateArray());
+
+    internal static async Task<Package> FindTrustedReleaseAsync(string requested, CancellationToken token)
+    {
+        string version = ValidateVersion(requested.TrimStart('v', 'V'));
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(20));
+        foreach (string prefix in new[] { "v", "", "V" })
+        {
+            try
+            {
+                var release = await ReadGitHubAsync("/releases/tags/" + Uri.EscapeDataString(prefix + version), timeout.Token)
+                    .ConfigureAwait(false);
+                if (ParseReleaseEntries([release]).FirstOrDefault(p => p.Version == version) is { } package) return package;
+            }
+            catch (System.Net.Http.HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound) { }
+        }
+        throw new InvalidOperationException("该版本没有可校验的 BGI 正式发布包。");
+    }
+
+    private static IReadOnlyList<Package> ParseReleaseEntries(IEnumerable<JsonElement> releases)
     {
         List<Package> packages = [];
-        foreach (var release in releases.EnumerateArray())
+        foreach (var release in releases)
         {
             if (!HasFalse(release, "draft") || !HasFalse(release, "prerelease")) continue;
             string tag = ReadString(release, "tag_name");

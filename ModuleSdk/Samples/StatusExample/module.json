@@ -1,0 +1,12 @@
+{
+  "id": "soullink-status-example",
+  "version": "1.0.0",
+  "name": "状态示例",
+  "description": "显示最近一次任务完成事件和累计次数。",
+  "category": "soullink",
+  "sdkVersion": 1,
+  "entryAssembly": "SoulLink.StatusExample.dll",
+  "entryType": "SoulLink.StatusExample.StatusExampleModule",
+  "capabilities": [ "ui.status", "events.taskCompleted" ],
+  "experimental": false
+}

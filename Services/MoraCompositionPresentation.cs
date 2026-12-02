@@ -15,8 +15,6 @@ internal static class MoraCompositionPresentation
 
     internal static (Part[] Parts, string[] Notes) Breakdown(DailyMoraLedger.Composition composition)
     {
-        var total = composition.Total;
-        decimal gap = total is { IsPartial: false } ? (decimal)total.Amount - composition.RecordedAmount : 0;
         string eliteTiers = string.Join("  ", composition.EliteTiers.Select(tier => $"{tier.Value}×{tier.RecordCount}"));
         var parts = composition.Parts
             .Where(part => part.Kind != DailyMoraLedger.IncomeKind.Unknown)
@@ -26,27 +24,37 @@ internal static class MoraCompositionPresentation
                 DailyMoraLedger.IncomeKind.Chest => DailyMoraLedger.IncomeKind.Jar,
                 _ => part.Kind
             })
-            .Select(part => FormatPart(part, total?.Amount ?? 0,
-                part.Kind == DailyMoraLedger.IncomeKind.Other ? Math.Max(0, gap) : 0,
+            .Select(part => FormatPart(part, composition.RecordedAmount,
                 part.Kind == DailyMoraLedger.IncomeKind.Elite ? eliteTiers : "")).ToArray();
 
         var notes = new List<string>();
+        if (composition.Entries.Count > 0) notes.Add($"业务日明细 {composition.RecordedAmount:N0} 摩拉");
         var unknown = composition.Parts.Single(part => part.Kind == DailyMoraLedger.IncomeKind.Unknown);
         if (unknown.RecordCount > 0) notes.Add($"未分类 {unknown.Amount:N0} 摩拉 · {unknown.RecordCount:N0} 条");
         if (composition.MissingAmountCount > 0) notes.Add($"{composition.MissingAmountCount:N0} 条流水缺少金额");
-        if (gap > 0) notes.Add($"其他收益含札记汇总差额 {gap:N0} 摩拉，暂无对应流水明细");
-        if (gap < 0) notes.Add($"本地流水比札记汇总多 {-gap:N0} 摩拉");
+        if (composition.Total is { IsPartial: false } total)
+        {
+            notes.Add(NaturalDayNote(new(total.Amount, composition.NaturalDayDetails)));
+        }
         return (parts, notes.ToArray());
     }
 
-    private static Part FormatPart(DailyMoraLedger.IncomePart part, long total, decimal extraAmount, string eliteTiers)
+    internal static string NaturalDayNote(DailyMoraLedger.DiaryReconciliation reconciliation)
     {
-        decimal amount = part.Amount + extraAmount;
-        double share = total > 0 ? 100.0 * (double)amount / total : 0;
+        if (reconciliation.Details is not { } detail) return "暂无可与札记核对的北京时间自然日明细";
+        decimal gap = (decimal)detail.Amount - reconciliation.Total;
+        string difference = gap > 0 ? $"，比札记多 {gap:N0}" : gap < 0 ? $"，比札记少 {-gap:N0}" : "，与札记一致";
+        string amountsMissing = detail.MissingAmountCount > 0 ? $"（{detail.MissingAmountCount:N0} 条缺少金额，按已知金额核对）" : "";
+        return $"北京时间自然日明细 {detail.Amount:N0} 摩拉 · {detail.RecordCount:N0} 条{difference}{amountsMissing}";
+    }
+
+    private static Part FormatPart(DailyMoraLedger.IncomePart part, long total, string eliteTiers)
+    {
+        double share = total > 0 ? 100.0 * part.Amount / total : 0;
         string count = part.MonsterDailyLimit is int limit
             ? $"{part.MonsterCount:N0} 只" + (part.MonsterCountInvalid ? $"（数据错误，日上限 {limit:N0} 只）" : "")
             : $"{part.RecordCount:N0} 条";
-        return new(part.Kind, Labels[(int)part.Kind], $"{amount:N0} 摩拉 · {count}",
+        return new(part.Kind, Labels[(int)part.Kind], $"{part.Amount:N0} 摩拉 · {count}",
             total > 0 ? $"{share:N2}%" : "—", Math.Clamp(share, 0, 100), eliteTiers);
     }
 

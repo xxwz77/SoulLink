@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>SoulLink.Miyoushe.Plugin</AssemblyName>
+    <DefineConstants>$(DefineConstants);MIYOUSHE</DefineConstants>
+  </PropertyGroup>
+  <Import Project="..\OfficialData\OfficialData.targets" />
+</Project>

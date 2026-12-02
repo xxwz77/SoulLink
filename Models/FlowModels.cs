@@ -395,7 +395,7 @@ namespace SoulLink.Models
         /// <summary>注销目标会话（关闭其中所有程序，不可恢复）。</summary>
         ActSessionLogoff = 48,
         /// <summary>重连目标会话（连接/恢复 RDP 画面）。</summary>
-        ActSessionReconnect = 49
+        ActSessionReconnect = 49, ActSendQqScreenshot = 50
     }
 
     public class FlowNode

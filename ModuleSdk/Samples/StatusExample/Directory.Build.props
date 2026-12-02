@@ -1,0 +1,5 @@
+<Project>
+  <PropertyGroup>
+    <ModuleSdkProject>$(MSBuildThisFileDirectory)..\..\SoulLink.ModuleSdk\SoulLink.ModuleSdk.csproj</ModuleSdkProject>
+  </PropertyGroup>
+</Project>

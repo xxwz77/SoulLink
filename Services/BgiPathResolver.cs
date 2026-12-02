@@ -349,6 +349,17 @@ namespace SoulLink.Services
             return "";
         }
 
+        internal static bool HasSharedBoundDirectory(string userName, string exe)
+        {
+            string? directory = Path.GetDirectoryName(exe);
+            if (string.IsNullOrEmpty(directory)) return false;
+            var config = App.Config;
+            return config.Accounts.Any(other => !string.IsNullOrWhiteSpace(other?.UserName) &&
+                !string.Equals(other.UserName, userName, StringComparison.OrdinalIgnoreCase) &&
+                config.Settings.BgiPaths.TryGetValue(other.UserName, out var path) &&
+                string.Equals(Path.GetDirectoryName(Normalize(path)), directory, StringComparison.OrdinalIgnoreCase));
+        }
+
         /// <summary>
         /// 一次性迁移：把"已有路径 + 该路径对应的进程正在运行"的账号标记为已绑定。
         ///

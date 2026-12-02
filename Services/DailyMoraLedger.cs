@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace SoulLink.Services;
@@ -13,14 +14,14 @@ internal static class DailyMoraLedger
     internal sealed record RouteLink(string RunId, string RouteId, string RouteName);
     internal sealed record Entry(string Uid, long Minute, long? Amount, bool Eligible, RouteLink? Link = null,
         string? JarTimeText = null, string Action = "", int ActionId = 0, bool CanAttribute = false,
-        bool HasSeconds = false, bool PullConfirmed = false);
+        bool HasSeconds = false, bool PullConfirmed = false, long RowId = 0);
+    internal sealed record KillAssignment(string GroupName, string RouteName, string Confidence, string Mark);
     internal sealed record Bin(string Day, string GameUid, string RunId, string GroupName, string RouteId,
         string RouteName, int RecordCount, long? TotalMorale, int MissingAmountCount, string IncomeCategory = "");
     internal sealed record Unassigned(string Day, string GameUid, string Action, string Reason,
         int RecordCount, long? TotalMorale, int MissingAmountCount, string IncomeCategory = "");
     internal sealed record Analysis(List<Bin> Bins, List<Unassigned> Unassigned, HashSet<string> UncertainRouteIds);
-    private sealed record RouteTransition(RunRecordStore.LedgerWindow Previous, long ArrivedAt);
-    private const long KillReceiptTransitionMs = 5_000;
+    internal const long KillReceiptTransitionMs = 3_000;
     internal sealed record Total(long Amount, bool IsPartial);
     internal enum IncomeKind { Elite, Minion, Chest, Jar, DailyReward, Dogfood, ResinReward, Other, Unknown }
     internal sealed record IncomeEntry(IncomeKind Kind, long TimeMs, string Action, long? Amount, string? RouteName);
@@ -35,9 +36,11 @@ internal static class DailyMoraLedger
         internal bool MonsterCountInvalid => MonsterDailyLimit is int limit && MonsterCount > limit;
     }
     internal sealed record EliteTier(long Value, int RecordCount);
+    internal sealed record DiaryDetails(long Amount, int RecordCount, int MissingAmountCount);
+    internal sealed record DiaryReconciliation(long Total, DiaryDetails? Details);
     internal sealed record Composition(Total? Total, long RecordedAmount, int MissingAmountCount,
         IReadOnlyList<IncomePart> Parts, IReadOnlyList<IncomeEntry> Entries, IReadOnlyList<EliteTier> EliteTiers,
-        long? Primogems);
+        long? Primogems, DiaryDetails? NaturalDayDetails = null);
 
     private const string DayEntries = "account=$a COLLATE NOCASE AND kind=2 AND ts_ms >= $lo AND ts_ms < $hi";
 
@@ -48,25 +51,50 @@ internal static class DailyMoraLedger
             new DateTimeOffset(start.AddDays(1)).ToUnixTimeMilliseconds());
     }
 
+    private static (long Start, long End) DiaryDayRange(DateTime day)
+    {
+        var start = new DateTimeOffset(DateTime.SpecifyKind(day.Date, DateTimeKind.Unspecified), TimeSpan.FromHours(8));
+        return (start.ToUnixTimeMilliseconds(), start.AddDays(1).ToUnixTimeMilliseconds());
+    }
+
     internal static async Task<List<Bin>> QueryAsync(string account, DateTime day)
         => (await QueryAnalysisAsync(account, day).ConfigureAwait(false)).Bins;
 
     internal static async Task<Analysis> QueryAnalysisAsync(string account, DateTime day)
     {
         var (lo, hi) = DayRange(day);
-        var entries = await MiyousheStore.Shared.RunAsync<List<Entry>?>(db =>
+        var entries = await ReadEntriesAsync(account, lo, hi, default).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("米游社流水查询失败");
+        return await AnalyzeEntriesAsync(account, day, entries).ConfigureAwait(false);
+    }
+
+    internal static async Task<Dictionary<long, KillAssignment>> QueryDiagnosticKillsAsync(string account, CancellationToken ct)
+    {
+        var assignments = new Dictionary<long, KillAssignment>();
+        var entries = await ReadEntriesAsync(account, long.MinValue, long.MaxValue, ct).ConfigureAwait(false);
+        if (entries == null) return assignments;
+        foreach (var day in entries.GroupBy(entry => DateTimeOffset.FromUnixTimeMilliseconds(entry.Minute).LocalDateTime.Date))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (day.Any(entry => entry.Eligible))
+                await AnalyzeEntriesAsync(account, day.Key, day.ToList(), assignments).ConfigureAwait(false);
+        }
+        return assignments;
+    }
+
+    private static Task<List<Entry>?> ReadEntriesAsync(string account, long lo, long hi, CancellationToken ct)
+    {
+        return MiyousheStore.Shared.RunAsync<List<Entry>?>(db =>
         {
             using var cmd = db.CreateCommand();
             // BGI 窗口只记 Windows 账号。选中的默认角色可排除没有流水的绑定角色。
             cmd.CommandText = @"WITH ledger_roles AS (SELECT DISTINCT game_uid FROM my_ledger_entry WHERE account=$a COLLATE NOCASE),
                 roles AS (SELECT game_uid FROM my_role WHERE account=$a COLLATE NOCASE UNION SELECT game_uid FROM ledger_roles),
-                daily AS (SELECT rowid,account,game_uid,ts_ms,num,action,single_mora,count,time_text,action_id,pull_confirmed
+                daily AS (SELECT rowid,game_uid,ts_ms,num,action,single_mora,count,time_text,action_id,pull_confirmed
                     FROM my_ledger_entry WHERE " + DayEntries + @")
                 SELECT d.game_uid,d.ts_ms,d.num,d.action,(SELECT count(*) FROM ledger_roles)=1
                     AND (d.game_uid=$default OR (SELECT count(*) FROM roles)=1),
-                    m.run_id,m.route_id,m.route_name,d.single_mora,d.count,d.time_text,d.action_id,d.pull_confirmed FROM daily d
-                LEFT JOIN my_mora_route_income m ON m.entry_rowid=d.rowid AND m.account=d.account
-                    AND m.game_uid=d.game_uid AND m.entry_ts_ms=d.ts_ms AND m.amount=d.num AND m.route_id<>''
+                    d.single_mora,d.count,d.time_text,d.action_id,d.pull_confirmed,d.rowid FROM daily d
                 ORDER BY d.ts_ms,d.rowid";
             cmd.Parameters.AddWithValue("$a",account);
             cmd.Parameters.AddWithValue("$default",MiyousheService.GetDefaultRole(account));
@@ -81,55 +109,72 @@ internal static class DailyMoraLedger
                 string action = reader.GetString(3).Trim();
                 bool canAttribute = reader.GetBoolean(4) && uid.Length > 0;
                 bool kill = MoraClassifier.IsKillAction(action);
+                string timeText = reader.GetString(7);
+                int actionId = reader.GetInt32(8);
                 bool jar = canAttribute && MoraRouteIncome.IsIndividualJarReceipt(action, amount,
-                    reader.IsDBNull(8) ? null : reader.GetInt64(8), reader.IsDBNull(9) ? null : reader.GetInt64(9));
-                RouteLink? link = null;
-                if (canAttribute && !reader.IsDBNull(5) && !reader.IsDBNull(7))
-                {
-                    string routeName = reader.GetString(7);
-                    if (kill || (jar && MoraRouteIncome.IsJarRoute(routeName)))
-                        link = new(reader.GetString(5), reader.GetString(6), routeName);
-                }
-                string timeText = reader.GetString(10);
-                rows.Add(new(uid, reader.GetInt64(1), amount, canAttribute && kill, link,
-                    jar && link == null ? timeText : null, action, reader.GetInt32(11), canAttribute,
-                    (kill || action == "宝箱奖励" || BgiNativeTasks.RewardKind(action) != BgiNativeTasks.ClaimKind.None || reader.GetInt32(11) == 93)
-                    && BgiNativeTasks.HasSeconds(timeText), reader.GetBoolean(12)));
+                    reader.IsDBNull(5) ? null : reader.GetInt64(5), reader.IsDBNull(6) ? null : reader.GetInt64(6));
+                rows.Add(new(uid, reader.GetInt64(1), amount, canAttribute && kill,
+                    JarTimeText: jar ? timeText : null, Action: action, ActionId: actionId, CanAttribute: canAttribute,
+                    HasSeconds: (kill || action == "宝箱奖励" || BgiNativeTasks.RewardKind(action) != BgiNativeTasks.ClaimKind.None || actionId == 93)
+                        && BgiNativeTasks.HasSeconds(timeText), PullConfirmed: reader.GetBoolean(9), RowId: reader.GetInt64(10)));
             }
             return rows;
-        }, null).ConfigureAwait(false) ?? throw new InvalidOperationException("米游社流水查询失败");
-        if (entries.Count == 0) return new(new(), new(), new(StringComparer.Ordinal));
-        var unlinkedJars = entries.Select((entry, index) => (entry, index)).Where(row => row.entry.JarTimeText != null);
-        bool hasUnlinkedJars = unlinkedJars.Any();
-        bool hasChest = entries.Any(entry => entry.CanAttribute && entry.Action == "宝箱奖励");
-        string? currentRunId = BgiLogCenter.CurrentRunForDisplay(AccountStateCenter.GetByUser(account))?.RunId;
-        var windows = await RunRecordStore.QueryLedgerWindowsAsync(account, lo, hi, forIncrementalLinker: hasUnlinkedJars,
-            includeDogfood: hasChest, currentRunId: currentRunId).ConfigureAwait(false)
-            ?? throw new InvalidOperationException("运行窗口查询失败");
-        var dogfoodLinks = hasChest ? MoraDogfoodIncome.Match(entries, windows, lo, hi) : null;
-        windows.RemoveAll(window => window.Kind == "script");
-        if (hasUnlinkedJars)
-        {
-            var links = MoraRouteIncome.FindJarLinks(
-                unlinkedJars.Select(row => (row.index, row.entry.Minute, row.entry.JarTimeText!)), windows);
-            foreach (var (index, link) in links) entries[index] = entries[index] with { Link = link };
-            windows.RemoveAll(window => (window.IsOpen && window.RunId != currentRunId) || window.Kind == "cd_line");
-        }
-        var taskLinks = entries.Any(entry => entry.CanAttribute && BgiNativeTasks.RewardKind(entry.Action) != BgiNativeTasks.ClaimKind.None)
-            ? BgiNativeTasks.MatchRewards(entries, await BgiNativeTasks.QueryDayAsync(account, day).ConfigureAwait(false)) : null;
-        var transitions = await QueryRouteTransitionsAsync(account, entries, windows).ConfigureAwait(false);
-        return AttributeAnalysis(day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), entries, windows,
-            taskLinks, dogfoodLinks, transitions);
+        }, null, ct);
     }
 
-    internal static Task<Dictionary<string, long>?> QueryCalendarDiaryMoraAsync(string account, DateTime day)
+    private static async Task<Analysis> AnalyzeEntriesAsync(string account, DateTime day, List<Entry> entries,
+        Dictionary<long, KillAssignment>? assignments = null)
     {
+        if (entries.Count == 0) return new(new(), new(), new(StringComparer.Ordinal));
         var (lo, hi) = DayRange(day);
-        var (_, endFollowingDay) = DayRange(day.AddDays(1));
-        return MiyousheStore.Shared.RunAsync<Dictionary<string, long>?>(db =>
+        // Route attribution follows the current recorded windows, which can change when the BGI log is backfilled.
+        var jarReceipts = entries.Select((entry, index) => (entry, index)).Where(row => row.entry.JarTimeText != null);
+        bool hasJars = jarReceipts.Any();
+        bool hasChest = entries.Any(entry => entry.CanAttribute && entry.Action == "宝箱奖励");
+        bool hasKills = entries.Any(entry => entry.Eligible);
+        string? currentRunId = BgiLogCenter.CurrentRunForDisplay(AccountStateCenter.GetByUser(account))?.RunId;
+        // A receipt just after midnight can still belong to the previous route in the same run.
+        var windows = await RunRecordStore.QueryLedgerWindowsAsync(account, lo,
+            hi, forIncrementalLinker: hasJars, includeDogfood: hasChest, currentRunId: currentRunId,
+            includeCdLines: hasKills, includeRunHistory: hasKills).ConfigureAwait(false);
+        if (windows == null)
+        {
+            if (assignments != null) return new(new(), new(), new(StringComparer.Ordinal));
+            throw new InvalidOperationException("运行窗口查询失败");
+        }
+        var dogfoodLinks = hasChest && assignments == null ? MoraDogfoodIncome.Match(entries, windows, lo, hi) : null;
+        windows.RemoveAll(window => window.Kind == "script");
+        if (hasJars)
+        {
+            if (assignments == null)
+            {
+                var links = MoraRouteIncome.FindJarLinks(
+                    jarReceipts.Select(row => (row.index, row.entry.Minute, row.entry.JarTimeText!)), windows);
+                foreach (var (index, link) in links) entries[index] = entries[index] with { Link = link };
+            }
+            windows.RemoveAll(window => (window.IsOpen && window.RunId != currentRunId) || (!hasKills && window.Kind == "cd_line"));
+        }
+        var taskLinks = assignments == null && entries.Any(entry => entry.CanAttribute && BgiNativeTasks.RewardKind(entry.Action) != BgiNativeTasks.ClaimKind.None)
+            ? BgiNativeTasks.MatchRewards(entries, await BgiNativeTasks.QueryDayAsync(account, day).ConfigureAwait(false)) : null;
+        var matcher = hasKills ? await MoraRouteIncome.KillRouteMatcher.CreateAsync(account, windows).ConfigureAwait(false) : null;
+        return AttributeAnalysis(day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), entries, windows,
+            taskLinks, dogfoodLinks, matcher, assignments);
+    }
+
+    internal static async Task<Dictionary<string, long>?> QueryCalendarDiaryMoraAsync(string account, DateTime day)
+    {
+        var comparisons = await QueryCalendarDiaryReconciliationsAsync(account, day).ConfigureAwait(false);
+        return comparisons?.ToDictionary(pair => pair.Key, pair => pair.Value.Total);
+    }
+
+    internal static Task<Dictionary<string, DiaryReconciliation>?> QueryCalendarDiaryReconciliationsAsync(string account, DateTime day)
+    {
+        var (lo, hi) = DiaryDayRange(day);
+        var (_, endFollowingDay) = DiaryDayRange(day.AddDays(1));
+        return MiyousheStore.Shared.RunAsync<Dictionary<string, DiaryReconciliation>?>(db =>
         {
             using var cmd = db.CreateCommand();
-            cmd.CommandText = @"SELECT game_uid,raw_json,fetched_at_ms FROM my_ledger_day
+            cmd.CommandText = @"SELECT game_uid,raw_json,fetched_at_ms,day=$day,mora FROM my_ledger_day
                 WHERE account=$a COLLATE NOCASE AND source='ys_ledger/monthInfo'
                     AND (day=$day OR day=$tomorrow) AND fetched_at_ms >= $lo AND fetched_at_ms < $end
                 ORDER BY fetched_at_ms DESC";
@@ -137,16 +182,31 @@ internal static class DailyMoraLedger
             cmd.Parameters.AddWithValue("$day", day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
             cmd.Parameters.AddWithValue("$tomorrow", day.AddDays(1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
             cmd.Parameters.AddWithValue("$lo", lo);
+            cmd.Parameters.AddWithValue("$hi", hi);
             cmd.Parameters.AddWithValue("$end", endFollowingDay);
-            using var reader = cmd.ExecuteReader();
-            var totals = new Dictionary<string, long>();
-            while (reader.Read())
+            var totals = new Dictionary<string, DiaryReconciliation>();
+            using (var reader = cmd.ExecuteReader())
             {
-                string uid = reader.GetString(0);
-                string field = reader.GetInt64(2) < hi ? "current_mora" : "last_mora";
-                if (!totals.ContainsKey(uid) && ReadSnapshotAmount(reader.GetString(1), field) is long amount)
-                    totals.Add(uid, amount);
+                while (reader.Read())
+                {
+                    string uid = reader.GetString(0);
+                    bool sameDay = reader.GetInt64(2) < hi;
+                    long? amount = ReadSnapshotAmount(reader.GetString(1), sameDay ? "current_mora" : "last_mora");
+                    if (amount == null && sameDay && reader.GetBoolean(3) && !reader.IsDBNull(4)) amount = reader.GetInt64(4);
+                    if (!totals.ContainsKey(uid) && amount.HasValue)
+                        totals.Add(uid, new(amount.Value, null));
+                }
             }
+            if (totals.Count == 0) return totals;
+            cmd.CommandText = @"SELECT game_uid,SUM(num),COUNT(*),COUNT(*)-COUNT(num) FROM my_ledger_entry
+                WHERE " + DayEntries + " GROUP BY game_uid";
+            using var details = cmd.ExecuteReader();
+            while (details.Read())
+                if (totals.TryGetValue(details.GetString(0), out var total))
+                    totals[details.GetString(0)] = total with
+                    {
+                        Details = new(details.IsDBNull(1) ? 0 : details.GetInt64(1), details.GetInt32(2), details.GetInt32(3))
+                    };
             return totals;
         }, null);
     }
@@ -207,36 +267,45 @@ internal static class DailyMoraLedger
         IReadOnlyList<(string Account, string Role)> accounts, DateTime day)
     {
         var (lo, hi) = DayRange(day, DogfoodRecordReader.DayBoundaryHour);
-        var (_, midnight) = DayRange(day);
+        var (diaryStart, diaryEnd) = DiaryDayRange(day);
+        var (_, endFollowingDay) = DiaryDayRange(day.AddDays(1));
         var data = await MiyousheStore.Shared.RunAsync<Dictionary<(string Account, string Role), (Composition, List<Entry>)>?>(db =>
         {
             using var cmd = db.CreateCommand();
             cmd.CommandText = @"WITH daily AS (SELECT rowid,account,game_uid,num,ts_ms,action,single_mora,count,action_id,time_text,pull_confirmed
                     FROM my_ledger_entry WHERE " + DayEntries + @"),
-                official AS (SELECT game_uid,mora,primogems,fetched_at_ms,raw_json FROM my_ledger_day
-                    WHERE account=$a COLLATE NOCASE AND day=$day AND source='ys_ledger/monthInfo'
+                diary_details AS (SELECT game_uid,SUM(num) AS amount,COUNT(*) AS records,COUNT(*)-COUNT(num) AS missing
+                    FROM my_ledger_entry WHERE account=$a COLLATE NOCASE AND kind=2
+                      AND ts_ms >= $diaryStart AND ts_ms < $diaryEnd GROUP BY game_uid),
+                official AS (SELECT game_uid,mora,primogems,fetched_at_ms,raw_json,day=$day AS matches_day FROM my_ledger_day
+                    WHERE account=$a COLLATE NOCASE AND day IN ($day,$tomorrow) AND source='ys_ledger/monthInfo'
                         AND (mora IS NOT NULL OR primogems IS NOT NULL)
-                        AND fetched_at_ms >= $lo AND fetched_at_ms < $hi),
+                        AND fetched_at_ms >= $diaryStart AND fetched_at_ms < $endFollowingDay),
                 roles AS (SELECT game_uid FROM my_role WHERE account=$a COLLATE NOCASE AND game_uid<>''
                     UNION SELECT game_uid FROM daily WHERE game_uid<>''
+                    UNION SELECT game_uid FROM diary_details WHERE game_uid<>''
                     UNION SELECT game_uid FROM official WHERE game_uid<>''),
                 selected(uid) AS (SELECT COALESCE(NULLIF($uid,''),(SELECT MIN(game_uid) FROM roles HAVING COUNT(*)=1))),
                 ledger_roles AS (SELECT DISTINCT game_uid FROM my_ledger_entry WHERE account=$a COLLATE NOCASE)
-                SELECT 0 AS source,mora,fetched_at_ms AS ts_ms,raw_json,NULL,NULL,NULL,0 AS rowid,NULL,NULL,0,0,0,primogems FROM (
-                    SELECT mora,primogems,fetched_at_ms,raw_json FROM official WHERE game_uid=(SELECT uid FROM selected)
-                    ORDER BY fetched_at_ms DESC LIMIT 1)
+                SELECT 0 AS source,mora,fetched_at_ms AS ts_ms,raw_json,NULL,NULL,0 AS rowid,NULL,NULL,0,0,matches_day,primogems
+                FROM official WHERE game_uid=(SELECT uid FROM selected)
                 UNION ALL
-                SELECT 1,d.num,d.ts_ms,d.action,d.single_mora,d.count,m.route_name,d.rowid,d.game_uid,d.time_text,d.action_id,d.pull_confirmed,
+                SELECT 1,d.num,d.ts_ms,d.action,d.single_mora,d.count,d.rowid,d.game_uid,d.time_text,d.action_id,d.pull_confirmed,
                     (SELECT count(*) FROM ledger_roles)=1 AND (d.game_uid=$uid OR (SELECT count(*) FROM roles)=1),NULL FROM daily d
-                LEFT JOIN my_mora_route_income m ON m.entry_rowid=d.rowid AND m.account=d.account
-                    AND m.game_uid=d.game_uid AND m.entry_ts_ms=d.ts_ms AND m.amount=d.num AND m.route_id<>''
                 WHERE d.game_uid=(SELECT uid FROM selected)
+                UNION ALL
+                SELECT 2,amount,0,NULL,records,missing,0,NULL,NULL,0,0,0,NULL
+                FROM diary_details WHERE game_uid=(SELECT uid FROM selected)
                 ORDER BY source,ts_ms DESC,rowid DESC";
             var accountParam = cmd.Parameters.AddWithValue("$a", "");
             var roleParam = cmd.Parameters.AddWithValue("$uid", "");
             cmd.Parameters.AddWithValue("$lo", lo);
             cmd.Parameters.AddWithValue("$hi", hi);
+            cmd.Parameters.AddWithValue("$diaryStart", diaryStart);
+            cmd.Parameters.AddWithValue("$diaryEnd", diaryEnd);
+            cmd.Parameters.AddWithValue("$endFollowingDay", endFollowingDay);
             cmd.Parameters.AddWithValue("$day", day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+            cmd.Parameters.AddWithValue("$tomorrow", day.AddDays(1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
 
             var compositions = new Dictionary<(string Account, string Role), (Composition, List<Entry>)>();
             foreach (var account in accounts)
@@ -252,36 +321,45 @@ internal static class DailyMoraLedger
                 var eliteTiers = new Dictionary<long, int>();
                 long? official = null;
                 long? primogems = null;
+                DiaryDetails? naturalDayDetails = null;
                 long recorded = 0;
                 int missing = 0;
                 while (reader.Read())
                 {
                     if (reader.GetInt32(0) == 0)
                     {
-                        official = reader.IsDBNull(1) ? null : reader.GetInt64(1);
-                        primogems = reader.IsDBNull(13) ? null : reader.GetInt64(13);
-                        if (reader.GetInt64(2) >= midnight)
+                        string snapshot = reader.GetString(3);
+                        bool sameDay = reader.GetInt64(2) < diaryEnd;
+                        official ??= ReadSnapshotAmount(snapshot, sameDay ? "current_mora" : "last_mora");
+                        primogems ??= ReadSnapshotAmount(snapshot, sameDay ? "current_primogems" : "last_primogems");
+                        if (sameDay && reader.GetBoolean(11))
                         {
-                            string snapshot = reader.GetString(3);
-                            official = ReadSnapshotAmount(snapshot, "last_mora") ?? official;
-                            primogems = ReadSnapshotAmount(snapshot, "last_primogems") ?? primogems;
+                            official ??= reader.IsDBNull(1) ? null : reader.GetInt64(1);
+                            primogems ??= reader.IsDBNull(12) ? null : reader.GetInt64(12);
                         }
+                        continue;
+                    }
+                    if (reader.GetInt32(0) == 2)
+                    {
+                        naturalDayDetails = new(reader.IsDBNull(1) ? 0 : reader.GetInt64(1), reader.GetInt32(4), reader.GetInt32(5));
                         continue;
                     }
                     long? amount = reader.IsDBNull(1) ? null : reader.GetInt64(1);
                     string action = reader.GetString(3).Trim();
                     long? single = reader.IsDBNull(4) ? null : reader.GetInt64(4);
                     long? count = reader.IsDBNull(5) ? null : reader.GetInt64(5);
-                    string? routeName = reader.IsDBNull(6) ? null : reader.GetString(6);
-                    var (category, eliteTier, monsterCount) = Categorize(action, single, count, amount, routeName);
-                    entries.Add(new(category, reader.GetInt64(2), action, amount,
-                        category == IncomeKind.Jar ? routeName : null));
-                    int actionId = reader.GetInt32(10);
-                    string uid = reader.GetString(8);
-                    receipts.Add(new(uid, reader.GetInt64(2), amount, false, Action: action, ActionId: actionId,
-                        CanAttribute: uid.Length > 0 && reader.GetBoolean(12),
-                        HasSeconds: (category is IncomeKind.DailyReward or IncomeKind.ResinReward or IncomeKind.Chest || actionId == 93)
-                            && BgiNativeTasks.HasSeconds(reader.GetString(9)), PullConfirmed: reader.GetBoolean(11)));
+                    string uid = reader.GetString(7);
+                    bool canAttribute = uid.Length > 0 && reader.GetBoolean(11);
+                    string timeText = reader.GetString(8);
+                    var (category, eliteTier, monsterCount) = Categorize(action, single, count, amount);
+                    entries.Add(new(category, reader.GetInt64(2), action, amount, null));
+                    int actionId = reader.GetInt32(9);
+                    bool routeSensitiveKill = canAttribute && eliteTier == 600;
+                    receipts.Add(new(uid, reader.GetInt64(2), amount, routeSensitiveKill, Action: action, ActionId: actionId,
+                        JarTimeText: canAttribute && MoraRouteIncome.IsIndividualJarReceipt(action, amount, single, count) ? timeText : null,
+                        CanAttribute: canAttribute,
+                        HasSeconds: (routeSensitiveKill || category is IncomeKind.DailyReward or IncomeKind.ResinReward or IncomeKind.Chest || actionId == 93)
+                            && BgiNativeTasks.HasSeconds(timeText), PullConfirmed: reader.GetBoolean(10)));
                     counts[(int)category]++;
                     monsters[(int)category] += monsterCount;
                     if (eliteTier is long tier) eliteTiers[tier] = eliteTiers.GetValueOrDefault(tier) + 1;
@@ -299,7 +377,7 @@ internal static class DailyMoraLedger
                     amounts[(int)kind], counts[(int)kind], monsters[(int)kind])).ToArray();
                 var tiers = eliteTiers.OrderByDescending(pair => pair.Key)
                     .Select(pair => new EliteTier(pair.Key, pair.Value)).ToArray();
-                compositions[account] = (new(total, recorded, missing, parts, entries, tiers, primogems), receipts);
+                compositions[account] = (new(total, recorded, missing, parts, entries, tiers, primogems, naturalDayDetails), receipts);
             }
             return compositions;
         }, null).ConfigureAwait(false);
@@ -308,6 +386,8 @@ internal static class DailyMoraLedger
         foreach (var (account, (composition, entries)) in data)
         {
             var categories = new Dictionary<int, IncomeKind>();
+            var jarRouteNames = new Dictionary<int, string>();
+            int additionalEliteMonsters = 0;
             Dictionary<int, BgiNativeTasks.Run>? taskLinks = null;
             if (entries.Any(entry => entry.CanAttribute && BgiNativeTasks.IsVerifiedOtherReceipt(entry))
                 && entries.Any(entry => entry.CanAttribute && BgiNativeTasks.RewardKind(entry.Action) != BgiNativeTasks.ClaimKind.None))
@@ -319,50 +399,83 @@ internal static class DailyMoraLedger
                     if (entries[index].Action == "其他") categories[index] = IncomeKind.DailyReward;
             }
             foreach (int index in MatchDomainCompanions(entries, taskLinks)) categories[index] = IncomeKind.ResinReward;
-            if (entries.Any(entry => entry.CanAttribute && entry.Action == "宝箱奖励"))
+            bool hasChest = entries.Any(entry => entry.CanAttribute && entry.Action == "宝箱奖励");
+            var indexed = entries.Select((entry, index) => (entry, index));
+            var jars = indexed.Where(row => row.entry.JarTimeText != null).ToArray();
+            var routeSensitiveKills = indexed.Where(row => row.entry.Eligible).ToArray();
+            if (hasChest || jars.Length > 0 || routeSensitiveKills.Length > 0)
             {
+                string? currentRunId = routeSensitiveKills.Length == 0 ? null :
+                    BgiLogCenter.CurrentRunForDisplay(AccountStateCenter.GetByUser(account.Account))?.RunId;
                 var windows = await RunRecordStore.QueryLedgerWindowsAsync(account.Account, lo, hi,
-                    forIncrementalLinker: true, includeDogfood: true).ConfigureAwait(false);
-                if (windows != null)
+                    forIncrementalLinker: true, includeDogfood: hasChest,
+                    currentRunId: currentRunId, includeRunHistory: routeSensitiveKills.Length > 0).ConfigureAwait(false);
+                if (windows != null && hasChest)
                     foreach (int index in MoraDogfoodIncome.Match(entries, windows, lo, hi).Keys)
                         categories[index] = IncomeKind.Dogfood;
+                if (windows != null)
+                {
+                    windows.RemoveAll(window => window.Kind == "script");
+                    if (jars.Length > 0)
+                    {
+                        foreach (var (index, link) in MoraRouteIncome.FindJarLinks(
+                            jars.Select(row => (row.index, row.entry.Minute, row.entry.JarTimeText!)), windows))
+                        {
+                            categories[index] = IncomeKind.Jar;
+                            jarRouteNames[index] = link.RouteName;
+                        }
+                    }
+                    if (routeSensitiveKills.Length > 0)
+                    {
+                        windows.RemoveAll(window => window.IsOpen && window.RunId != currentRunId);
+                        var matcher = await MoraRouteIncome.KillRouteMatcher.CreateAsync(account.Account, windows).ConfigureAwait(false);
+                        var links = MoraRouteIncome.FindKillLinks(routeSensitiveKills.Select(row =>
+                            (row.index, row.entry.Minute, row.entry.HasSeconds && row.entry.PullConfirmed)), windows, matcher);
+                        // A route confirmed as legendary adds two monsters to the standard count for a 600 receipt.
+                        additionalEliteMonsters = 2 * links.Values.Count(link =>
+                            MoraClassifier.ClassifyValue(600, link.RouteName) == MoraClassifier.CatLegendaryElite);
+                    }
+                }
             }
-            result[account] = categories.Count == 0 ? composition : MoveIncome(composition, categories);
+            result[account] = categories.Count == 0 && additionalEliteMonsters == 0 ? composition
+                : MoveIncome(composition, categories, jarRouteNames, additionalEliteMonsters);
         }
         return result;
     }
 
-    private static Composition MoveIncome(Composition composition, Dictionary<int, IncomeKind> categories)
+    private static Composition MoveIncome(Composition composition, Dictionary<int, IncomeKind> categories,
+        Dictionary<int, string> jarRouteNames, int additionalEliteMonsters)
     {
         var entries = composition.Entries.ToArray();
         var parts = composition.Parts.ToArray();
         foreach (var (index, kind) in categories)
         {
             var entry = entries[index];
-            entries[index] = entry with { Kind = kind };
+            entries[index] = entry with { Kind = kind, RouteName = jarRouteNames.GetValueOrDefault(index) ?? entry.RouteName };
+            if (entry.Kind == kind) continue;
             var old = parts[(int)entry.Kind];
             var changed = parts[(int)kind];
             parts[(int)entry.Kind] = old with { Amount = old.Amount - (entry.Amount ?? 0), RecordCount = old.RecordCount - 1 };
             parts[(int)kind] = changed with { Amount = changed.Amount + (entry.Amount ?? 0), RecordCount = changed.RecordCount + 1 };
         }
+        int eliteIndex = (int)IncomeKind.Elite;
+        var elite = parts[eliteIndex];
+        parts[eliteIndex] = elite with { MonsterCount = elite.MonsterCount + additionalEliteMonsters };
         return composition with { Parts = parts, Entries = entries };
     }
 
     private static (IncomeKind Kind, long? EliteTier, int MonsterCount) Categorize(string action, long? single,
-        long? count, long? amount, string? routeName)
+        long? count, long? amount)
     {
         if (action.Length == 0) return (IncomeKind.Unknown, null, 0);
         if (action == "宝箱奖励") return (IncomeKind.Chest, null, 0);
         var rewardKind = BgiNativeTasks.RewardKind(action);
         if (rewardKind == BgiNativeTasks.ClaimKind.Domain) return (IncomeKind.ResinReward, null, 0);
         if (rewardKind != BgiNativeTasks.ClaimKind.None) return (IncomeKind.DailyReward, null, 0);
-        if (MoraRouteIncome.IsJarReceipt(action, amount) && MoraRouteIncome.IsJarRoute(routeName))
-            return (IncomeKind.Jar, null, 0);
-
         // 国服击杀流水的简版格式每笔仅提供 num。概览与移动端按该笔数值归档。
         long? unitValue = action == "击杀怪物奖励" && !single.HasValue && !count.HasValue
             ? amount : MoraClassifier.ResolveSingleMora(single, count, amount);
-        string classification = MoraClassifier.Classify(action, unitValue, routeName);
+        string classification = MoraClassifier.Classify(action, unitValue, null);
         return classification switch
         {
             MoraClassifier.CatLegendaryElite or MoraClassifier.CatElite =>
@@ -424,43 +537,6 @@ internal static class DailyMoraLedger
         return first.Date == second.Date && first.AddHours(-resetHour).Date == second.AddHours(-resetHour).Date;
     }
 
-    private static async Task<Dictionary<string, RouteTransition>?> QueryRouteTransitionsAsync(string account,
-        List<Entry> entries, List<RunRecordStore.LedgerWindow> windows)
-    {
-        var killSeconds = entries.Where(entry => entry.Eligible && entry.HasSeconds && entry.PullConfirmed && entry.Link == null)
-            .Select(entry => entry.Minute - entry.Minute % 1000).ToHashSet();
-        if (killSeconds.Count == 0) return null;
-
-        var previousByRoute = new Dictionary<string, RunRecordStore.LedgerWindow>(StringComparer.Ordinal);
-        var choices = new List<RunRecordStore.LedgerWindow>();
-        foreach (var group in windows.Where(window => window.Kind == "route").GroupBy(window => window.RunId))
-        {
-            RunRecordStore.LedgerWindow? previous = null;
-            foreach (var route in group)
-            {
-                if (!route.IsOpen && previous is { IsOpen: false }
-                    && previous.End <= route.Start && route.Start < previous.End + KillReceiptTransitionMs)
-                {
-                    long firstSecond = route.Start - route.Start % 1000;
-                    long until = Math.Min(route.End, previous.End + KillReceiptTransitionMs);
-                    for (long second = firstSecond; second + 1000 <= until; second += 1000)
-                    {
-                        if (!killSeconds.Contains(second)) continue;
-                        previousByRoute.Add(route.RouteId, previous);
-                        choices.Add(route);
-                        break;
-                    }
-                }
-                previous = route;
-            }
-        }
-        if (choices.Count == 0) return null;
-
-        var arrived = await RunRecordStore.QueryInitialRouteTeleportsAsync(account, choices).ConfigureAwait(false);
-        return arrived?.ToDictionary(pair => pair.Key, pair => new RouteTransition(previousByRoute[pair.Key], pair.Value),
-            StringComparer.Ordinal);
-    }
-
     // Both inputs are ordered by time. Sweep the windows once and retain only the active minute.
     internal static List<Bin> Attribute(string day, List<Entry> entries, List<RunRecordStore.LedgerWindow> windows)
         => AttributeAnalysis(day, entries, windows, null, null).Bins;
@@ -468,18 +544,19 @@ internal static class DailyMoraLedger
     private static Analysis AttributeAnalysis(string day, List<Entry> entries, List<RunRecordStore.LedgerWindow> windows,
         Dictionary<int, BgiNativeTasks.Run>? taskLinks,
         Dictionary<int, (RunRecordStore.LedgerWindow Run, RunRecordStore.LedgerWindow? Route)>? dogfoodLinks,
-        Dictionary<string, RouteTransition>? transitions = null)
+        MoraRouteIncome.KillRouteMatcher? matcher = null, Dictionary<long, KillAssignment>? assignments = null)
     {
         var active = new List<RunRecordStore.LedgerWindow>();
         var runs = windows.Where(w => w.RouteId.Length == 0).ToDictionary(w => w.RunId);
         var bins = new Dictionary<(string Uid, string Run, string Route, string Category), Bin>();
         var unassigned = new Dictionary<(string Uid, string Action, string Reason, string Category), Unassigned>();
-        var resinCompanions = MatchDomainCompanions(entries, taskLinks);
+        var resinCompanions = assignments == null ? MatchDomainCompanions(entries, taskLinks) : null;
         var uncertainRoutes = new HashSet<string>(StringComparer.Ordinal);
         int next = 0;
         for (int i = 0; i < entries.Count; i++)
         {
             var entry = entries[i];
+            if (assignments != null && !entry.Eligible) continue;
             long start = entry.Minute - entry.Minute % 60_000;
             long end = start + 60_000;
             while (next < windows.Count && windows[next].Start < end) active.Add(windows[next++]);
@@ -487,14 +564,27 @@ internal static class DailyMoraLedger
             // Keep the minute-wide sweep for older receipts, including those in the same minute.
             IEnumerable<RunRecordStore.LedgerWindow> candidates = active;
             long second = entry.Minute - entry.Minute % 1000;
-            if (entry.HasSeconds && entry.PullConfirmed)
+            bool exact = entry.HasSeconds && entry.PullConfirmed;
+            if (exact)
                 candidates = active.Where(window => window.Start < second + 1000 && window.End > second);
-            var (run, route) = ResolveWindows(candidates, entry.Eligible);
-            if (entry.Eligible && entry.Link == null && entry.HasSeconds && entry.PullConfirmed && route != null
-                && transitions?.TryGetValue(route.RouteId, out var edge) == true
-                && second >= edge.Previous.End && second + 1000 <= edge.Previous.End + KillReceiptTransitionMs
-                && second + 1000 <= edge.ArrivedAt)
-                route = edge.Previous;
+            var (run, _) = ResolveWindows(candidates, entry.Eligible);
+            var kill = entry.Eligible && matcher != null
+                ? matcher.Match(run, exact ? second : start, exact ? second + 1000 : end, exact)
+                : MoraRouteIncome.KillMatch.None;
+            var route = kill.Route;
+            if (assignments != null)
+            {
+                if (route != null)
+                    assignments.Add(entry.RowId, new(route.GroupName, route.RouteName, kill.Confidence, kill.Mark));
+                else if (run != null && run.Start <= (exact ? second : start) && run.End >= (exact ? second + 1000 : end))
+                    assignments.Add(entry.RowId, new(run.GroupName, "", exact ? "high" : "medium",
+                        kill.Mark.Length > 0 ? kill.Mark : "group_only"));
+                else if (kill.Mark.Length > 0)
+                    assignments.Add(entry.RowId, new("", "", "none", kill.Mark));
+                else if (run == null && candidates.Any(window => window.RouteId.Length > 0))
+                    assignments.Add(entry.RowId, new("", "", "none", "run_overlap"));
+                continue;
+            }
             string routeId = route?.RouteId ?? "";
             string routeName = route?.RouteName ?? "";
             string category = "";
@@ -519,11 +609,14 @@ internal static class DailyMoraLedger
                 && (entry.Eligible || MoraClassifier.IsKillAction(entry.Action) || entry.JarTimeText != null
                     || dogfoodLinks?.ContainsKey(i) == true))
             {
-                foreach (var window in candidates)
-                    if (window.RouteId.Length > 0 && (run == null || window.RunId == run.RunId))
-                        uncertainRoutes.Add(window.RouteId);
+                if (entry.Eligible && run != null)
+                    uncertainRoutes.UnionWith(kill.PossibleRoutes);
+                else
+                    foreach (var window in candidates)
+                        if (window.RouteId.Length > 0 && (run == null || window.RunId == run.RunId))
+                            uncertainRoutes.Add(window.RouteId);
             }
-            if (rewardKind == BgiNativeTasks.ClaimKind.Domain || resinCompanions.Contains(i))
+            if (rewardKind == BgiNativeTasks.ClaimKind.Domain || resinCompanions!.Contains(i))
                 category = BgiNativeTasks.ResinRewardCategory;
             var key = (entry.Uid, task?.Id ?? run?.RunId ?? "", routeId, category);
             if (!bins.TryGetValue(key, out var bin)) bin = new(day, entry.Uid, key.Item2,
@@ -535,7 +628,8 @@ internal static class DailyMoraLedger
             string reason = !entry.CanAttribute ? "无法唯一确认账目角色"
                 : rewardKind != BgiNativeTasks.ClaimKind.None ? "未找到唯一的领取记录"
                 : entry.Action == "宝箱奖励" ? "缺少可确认的狗粮运行或拾取路线"
-                : entry.Eligible || entry.JarTimeText != null ? "无法唯一匹配配置组或路线"
+                : entry.Eligible ? "缺少唯一可确认的战斗路线"
+                : entry.JarTimeText != null ? "无法唯一匹配配置组或路线"
                 : "流水来源不足以匹配运行记录";
             var unassignedKey = (entry.Uid, entry.Action, reason, category);
             if (!unassigned.TryGetValue(unassignedKey, out var row))

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text.Json;
 using System.Threading;
 using Microsoft.Data.Sqlite;
 
@@ -41,63 +42,84 @@ namespace SoulLink.Services
         private sealed class SavedState
         {
             public long Cursor;
-            public long WriteTicks;
+            public long FileLength;
+            public string Identity = "";
             public long SavedWallMs;   // 最近一次写盘墙钟（Unix ms）
         }
         private static readonly Dictionary<string, SavedState> Saved
             = new(StringComparer.OrdinalIgnoreCase);
 
-        private static string Key(string account, string srcFile)
-            => (account ?? "") + "\u001f" + BaseName(srcFile);
+        private static string SourceKey(string srcFile) => Path.GetFullPath(srcFile).ToUpperInvariant();
 
         private static string BaseName(string p)
             => string.IsNullOrWhiteSpace(p) ? "" : Path.GetFileName(p);
 
-        /// <summary>读回某账号+文件的游标；无记录返回 -1。</summary>
-        public static long LoadCursor(string account, string srcFile)
+        /// <summary>读回当前文件身份对应的游标及已读前缀校验值。</summary>
+        internal static (long Offset, string Fingerprint) LoadCursor(string account, string srcFile, string identity, long length)
         {
-            if (string.IsNullOrWhiteSpace(account)) return -1;
+            if (string.IsNullOrWhiteSpace(account) || string.IsNullOrWhiteSpace(srcFile)) return (-1, "");
             try
             {
                 lock (Gate)
                 {
                     var db = Open();
+                    string source = SourceKey(srcFile);
                     using var cmd = db.CreateCommand();
-                    cmd.CommandText = "SELECT cursor FROM ingest_cursor WHERE account=$a AND src_file=$f";
+                    cmd.CommandText = "SELECT cursor, file_identity, fingerprint FROM ingest_cursor WHERE account=$a AND src_file=$f AND projection_only=0";
                     cmd.Parameters.AddWithValue("$a", account);
-                    cmd.Parameters.AddWithValue("$f", BaseName(srcFile));
-                    var v = cmd.ExecuteScalar();
-                    if (v == null || v is DBNull) return -1;
-                    return Convert.ToInt64(v);
+                    var file = cmd.Parameters.AddWithValue("$f", source);
+                    using (var reader = cmd.ExecuteReader())
+                        if (reader.Read())
+                            return reader.GetString(1) == identity && reader.GetInt64(0) <= length
+                                ? (reader.GetInt64(0), reader.GetString(2)) : (-1, "");
+
+                    // Legacy rows identified the daily file by its name alone. Claim each once for
+                    // the current binding so future rebinds never reuse the same legacy offset.
+                    file.Value = BaseName(srcFile);
+                    long oldCursor;
+                    using (var reader = cmd.ExecuteReader())
+                    {
+                        if (!reader.Read()) return (-1, "");
+                        oldCursor = reader.GetInt64(0);
+                    }
+                    cmd.CommandText = "UPDATE ingest_cursor SET src_file=$source,file_identity=$identity WHERE account=$a AND src_file=$f AND projection_only=0";
+                    cmd.Parameters.AddWithValue("$source", source);
+                    cmd.Parameters.AddWithValue("$identity", identity);
+                    return (cmd.ExecuteNonQuery() == 1 && oldCursor <= length ? oldCursor : -1, "");
                 }
             }
-            catch { return -1; }
+            catch { return (-1, ""); }
         }
 
         /// <summary>
         /// 推进游标（节流写盘）。只在「推进 ≥1MB 或距上次 ≥30s」时真正落盘。
-        /// 幂等：同 account+file 的 cursor 只前进不回退（除非显式 Reset）。
+        /// 文件发生轮转或记录回填时，采集方可以提交新的游标基线。
         /// </summary>
-        public static void Advance(string account, string srcFile, long cursor, long fileLength, long writeTicks)
+        internal static void Advance(string account, string srcFile, string identity, string fingerprint,
+            long cursor, long fileLength, long writeTicks, bool projectionOnly = false)
         {
-            if (string.IsNullOrWhiteSpace(account) || cursor < 0) return;
-            string key = Key(account, srcFile);
+            if (string.IsNullOrWhiteSpace(account) || string.IsNullOrWhiteSpace(srcFile) || cursor < 0) return;
+            string source = SourceKey(srcFile);
+            string key = account + "\u001f" + source;
             long now = UnixMs();
             lock (Gate)
             {
                 if (!Saved.TryGetValue(key, out var st))
                 {
-                    st = new SavedState { Cursor = -1, WriteTicks = 0, SavedWallMs = 0 };
+                    st = new SavedState { Cursor = -1 };
                     Saved[key] = st;
                 }
                 long advance = cursor - st.Cursor;
-                bool due = advance >= PersistAdvanceBytes || (now - st.SavedWallMs) >= PersistMaxDelaySeconds * 1000;
+                bool due = st.Identity != identity || advance >= PersistAdvanceBytes
+                    || ((cursor != st.Cursor || fileLength != st.FileLength) &&
+                        (now - st.SavedWallMs) >= PersistMaxDelaySeconds * 1000);
                 if (!due) return;
                 try
                 {
-                    Upsert(account, BaseName(srcFile), cursor, fileLength, writeTicks);
+                    Upsert(account, source, identity, fingerprint, cursor, fileLength, writeTicks, projectionOnly);
                     st.Cursor = cursor;
-                    st.WriteTicks = writeTicks;
+                    st.FileLength = fileLength;
+                    st.Identity = identity;
                     st.SavedWallMs = now;
                 }
                 catch { /* 游标写失败不阻塞解析主流程；下次再试 */ }
@@ -105,34 +127,35 @@ namespace SoulLink.Services
         }
 
         /// <summary>强制落盘（退出前调用，保证断点不丢）。</summary>
-        public static void Flush(string account, string srcFile, long cursor, long fileLength, long writeTicks)
+        internal static void Flush(string account, string srcFile, string identity, string fingerprint,
+            long cursor, long fileLength, long writeTicks, bool projectionOnly = false)
         {
-            if (string.IsNullOrWhiteSpace(account)) return;
-            string key = Key(account, srcFile);
+            if (string.IsNullOrWhiteSpace(account) || string.IsNullOrWhiteSpace(srcFile)) return;
+            string source = SourceKey(srcFile);
+            string key = account + "\u001f" + source;
             lock (Gate)
             {
-                try { Upsert(account, BaseName(srcFile), cursor, fileLength, writeTicks); }
+                try
+                {
+                    Upsert(account, source, identity, fingerprint, cursor, fileLength, writeTicks, projectionOnly);
+                    Saved[key] = new SavedState
+                    {
+                        Cursor = cursor, FileLength = fileLength, Identity = identity, SavedWallMs = UnixMs()
+                    };
+                }
                 catch { }
-                if (Saved.TryGetValue(key, out var st)) { st.Cursor = cursor; st.WriteTicks = writeTicks; st.SavedWallMs = UnixMs(); }
             }
         }
 
         /// <summary>轮转/文件变小：显式重置游标为 0，并保留一条轮转痕迹。</summary>
-        public static void Reset(string account, string srcFile)
-        {
-            if (string.IsNullOrWhiteSpace(account)) return;
-            string key = Key(account, srcFile);
-            lock (Gate)
-            {
-                try { Upsert(account, BaseName(srcFile), 0, 0, 0); }
-                catch { }
-                Saved[key] = new SavedState { Cursor = 0, WriteTicks = 0, SavedWallMs = UnixMs() };
-            }
-        }
+        internal static void Reset(string account, string srcFile) => Flush(account, srcFile, "", "", 0, 0, 0);
 
         /// <summary>全量状态（可观测 API 用）：每账号+文件的 cursor/长度/更新时间。</summary>
-        public static IReadOnlyList<IngestCursorStatus> All()
+        public static IReadOnlyList<IngestCursorStatus> All() => ReadStatuses(null);
+
+        internal static IReadOnlyList<IngestCursorStatus> ReadStatuses(IReadOnlyCollection<string>? accounts)
         {
+            if (accounts is { Count: 0 }) return Array.Empty<IngestCursorStatus>();
             var list = new List<IngestCursorStatus>();
             try
             {
@@ -140,18 +163,36 @@ namespace SoulLink.Services
                 {
                     var db = Open();
                     using var cmd = db.CreateCommand();
-                    cmd.CommandText = "SELECT account, src_file, cursor, file_length, file_write_ticks, updated_at_ms, first_seen_ms FROM ingest_cursor ORDER BY account, src_file";
+                    string scope = accounts == null ? "" :
+                        " WHERE account COLLATE NOCASE IN (SELECT value FROM json_each($accounts))";
+                    cmd.CommandText = "SELECT account, src_file, cursor, file_length, file_write_ticks, updated_at_ms, first_seen_ms " +
+                        "FROM ingest_cursor" + scope + " ORDER BY account, src_file";
+                    if (accounts != null) cmd.Parameters.AddWithValue("$accounts", JsonSerializer.Serialize(accounts));
                     using var r = cmd.ExecuteReader();
                     while (r.Read())
                     {
                         list.Add(new IngestCursorStatus(
-                            r.GetString(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3),
+                            r.GetString(0), BaseName(r.GetString(1)).ToLowerInvariant(), r.GetInt64(2), r.GetInt64(3),
                             r.GetInt64(4), r.GetInt64(5), r.GetInt64(6)));
                     }
                 }
             }
             catch { }
             return list;
+        }
+
+        /// <summary>只清理闲置的写节流状态，保留 SQLite 中已经落盘的游标。</summary>
+        internal static int TrimWriteThrottleCache(DateTimeOffset now)
+        {
+            long cutoff = now.AddHours(-2).ToUnixTimeMilliseconds();
+            lock (Gate)
+            {
+                var stale = new List<string>();
+                foreach (var entry in Saved)
+                    if (entry.Value.SavedWallMs < cutoff) stale.Add(entry.Key);
+                foreach (string key in stale) Saved.Remove(key);
+                return stale.Count;
+            }
         }
 
         /// <summary>测试隔离：切换到临时 DB 并清空内存缓存。</summary>
@@ -189,21 +230,29 @@ namespace SoulLink.Services
                     Cache = SqliteCacheMode.Private, Pooling = false, DefaultTimeout = 5
                 };
                 var db = new SqliteConnection(csb.ToString());
-                db.Open();
-                using (var pragma = db.CreateCommand())
+                try
                 {
+                    db.Open();
+                    using var pragma = db.CreateCommand();
                     pragma.CommandText = "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;";
                     pragma.ExecuteNonQuery();
+                    EnsureSchema(db);
+                    _conn = db;
+                    return db;
                 }
-                EnsureSchema(db);
-                _conn = db;
-                return db;
+                catch
+                {
+                    db.Dispose();
+                    throw;
+                }
             }
         }
 
         private static void EnsureSchema(SqliteConnection db)
         {
+            using var tx = db.BeginTransaction();
             using var cmd = db.CreateCommand();
+            cmd.Transaction = tx;
             cmd.CommandText = @"
 CREATE TABLE IF NOT EXISTS ingest_cursor (
  account TEXT NOT NULL,
@@ -213,26 +262,44 @@ CREATE TABLE IF NOT EXISTS ingest_cursor (
  file_write_ticks INTEGER NOT NULL DEFAULT 0,
  updated_at_ms INTEGER NOT NULL DEFAULT 0,
  first_seen_ms INTEGER NOT NULL DEFAULT 0,
+ file_identity TEXT NOT NULL DEFAULT '',
+ fingerprint TEXT NOT NULL DEFAULT '',
+ projection_only INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(account, src_file)
 );";
             cmd.ExecuteNonQuery();
+            foreach (string column in new[] { "file_identity", "fingerprint", "projection_only" })
+            {
+                cmd.CommandText = $"SELECT count(*) FROM pragma_table_info('ingest_cursor') WHERE name='{column}'";
+                if (Convert.ToInt64(cmd.ExecuteScalar()) == 0)
+                {
+                    string type = column == "projection_only" ? "INTEGER NOT NULL DEFAULT 0" : "TEXT NOT NULL DEFAULT ''";
+                    cmd.CommandText = $"ALTER TABLE ingest_cursor ADD COLUMN {column} {type}";
+                    cmd.ExecuteNonQuery();
+                }
+            }
+            tx.Commit();
         }
 
-        private static void Upsert(string account, string srcFile, long cursor, long fileLength, long writeTicks)
+        private static void Upsert(string account, string srcFile, string identity, string fingerprint,
+            long cursor, long fileLength, long writeTicks, bool projectionOnly)
         {
             var db = Open();
             long now = UnixMs();
             using var cmd = db.CreateCommand();
             cmd.CommandText = @"
-INSERT INTO ingest_cursor(account, src_file, cursor, file_length, file_write_ticks, updated_at_ms, first_seen_ms)
-VALUES($a,$f,$c,$l,$w,$u,$u)
+INSERT INTO ingest_cursor(account, src_file, cursor, file_length, file_write_ticks, updated_at_ms, first_seen_ms,file_identity,fingerprint,projection_only)
+VALUES($a,$f,$c,$l,$w,$u,$u,$i,$p,$projection)
 ON CONFLICT(account, src_file) DO UPDATE SET
- cursor=$c, file_length=$l, file_write_ticks=$w, updated_at_ms=$u;";
+ cursor=$c, file_length=$l, file_write_ticks=$w, updated_at_ms=$u, file_identity=$i, fingerprint=$p, projection_only=$projection;";
             cmd.Parameters.AddWithValue("$a", account);
             cmd.Parameters.AddWithValue("$f", srcFile);
             cmd.Parameters.AddWithValue("$c", cursor);
             cmd.Parameters.AddWithValue("$l", fileLength);
             cmd.Parameters.AddWithValue("$w", writeTicks);
+            cmd.Parameters.AddWithValue("$i", identity);
+            cmd.Parameters.AddWithValue("$p", fingerprint);
+            cmd.Parameters.AddWithValue("$projection", projectionOnly ? 1 : 0);
             cmd.Parameters.AddWithValue("$u", now);
             cmd.ExecuteNonQuery();
         }

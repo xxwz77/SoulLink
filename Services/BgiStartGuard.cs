@@ -35,6 +35,8 @@ namespace SoulLink.Services
     /// </summary>
     public static class BgiStartGuard
     {
+        internal const string AuthorizationChangedMessage = "任务的执行权限已变更。";
+
         public sealed class Ports
         {
             public Func<int, string, bool> IsRunning { get; init; } = (sessionId, exePath) => BgiTaskPreparer.HasRunningProcess(sessionId, exePath);
@@ -81,7 +83,7 @@ namespace SoulLink.Services
         internal static void MarkStopBaseline(DateTime value) => BgiTaskPreparer._stopBaselineUtc = value;
 
         public static async Task<BgiTaskPreparer.Result> BeforeStartAsync(int sessionId, string exePath,
-            CancellationToken ct = default, Ports? ports = null)
+            CancellationToken ct = default, Ports? ports = null, Func<bool>? authorize = null)
         {
             var p = ports ?? new Ports();
             var result = new BgiTaskPreparer.Result();
@@ -106,6 +108,10 @@ namespace SoulLink.Services
                     int pid = p.FindPid(sessionId, exePath);
 
                     // ③ 发快捷键（投送通道优先）→ 等日志出现「按下了这个快捷键」
+                    ct.ThrowIfCancellationRequested();
+                    if (authorize?.Invoke() == false)
+                        return new BgiTaskPreparer.Result { Ok = false, Message = AuthorizationChangedMessage };
+                    ct.ThrowIfCancellationRequested();
                     BgiTaskPreparer._stopBaselineUtc = DateTime.UtcNow;
                     var sent = await p.StopScript(sessionId, pid, hotkey, ct).ConfigureAwait(false);
                     if (!sent.Sent)
@@ -125,6 +131,10 @@ namespace SoulLink.Services
                 }
 
                 // ④ 杀进程（无论脚本是否确认停止都继续 —— 用户明确要求"直接杀进程与游戏"）
+                ct.ThrowIfCancellationRequested();
+                if (authorize?.Invoke() == false)
+                    return new BgiTaskPreparer.Result { Ok = false, Message = AuthorizationChangedMessage };
+                ct.ThrowIfCancellationRequested();
                 if (!await p.CloseProcesses(sessionId, exePath, ct).ConfigureAwait(false))
                 {
                     result.Ok = false;

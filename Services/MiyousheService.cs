@@ -18,7 +18,7 @@ namespace SoulLink.Services
         private sealed class QrState { internal string Account=""; internal string Ticket=""; internal string Region="cn"; internal DateTime Expires; }
         private static readonly ConcurrentDictionary<string,QrState> QrSessions = new();
         private static readonly ConcurrentDictionary<string,MiyoushePullStatus> PullStatuses = new();
-        private static readonly ConcurrentDictionary<string,DateTime> PausedUntil = new();
+        private static readonly ConcurrentDictionary<(string Account, string Region),long> PausedUntilTick = new();
         private static readonly SemaphoreSlim NetworkGate = new(1,1);
         internal static event Action<string, string>? LedgerRefreshed;
         private static int _running;
@@ -45,6 +45,7 @@ namespace SoulLink.Services
         internal static async Task<MiyousheQrSession> BeginQrAsync(string account,string region,CancellationToken ct)
         {
             RequireAccount(account);
+            if (region != "cn") throw new InvalidOperationException("国际服请在米游社页面选择 HoYoLAB 网页登录");
             // ★ t40：按账号取持久化 device_id（老账号沿用凭据值；新账号生成一次落盘），
             //   不再每次 NewGuid（风控特征：服务端视角=每秒一台新设备）
             string device = await MiyousheCredentialStore.GetOrCreateDeviceIdAsync(account, ct).ConfigureAwait(false);
@@ -54,6 +55,8 @@ namespace SoulLink.Services
             return new(id,account,"Created",MiyousheClient.CreateQrPng(pair.Url),
                 "请用米游社 App 扫码，并在手机端确认；二维码约 5 分钟有效");
         }
+
+        internal static void CancelQr(string id) => QrSessions.TryRemove(id, out _);
 
         internal static async Task<MiyousheQrSession> PollQrAsync(string id,CancellationToken ct)
         {
@@ -65,8 +68,8 @@ namespace SoulLink.Services
                 if (result.Credential != null)
                 {
                     QrSessions.TryRemove(id,out _);
-                    PausedUntil.TryRemove(state.Account,out _);
-                    await MiyousheStore.Shared.SetCredentialStateAsync(state.Account,"ok","扫码确认成功，凭据已加密保存",NowMs(),ct).ConfigureAwait(false);
+                    SelectLoginRegion(state.Account, "cn");
+                    await MiyousheStore.Shared.SetCredentialStateAsync(state.Account,"ok","扫码确认成功，凭据已加密保存",NowMs(),ct,"cn").ConfigureAwait(false);
                     return new(id,state.Account,"Confirmed","", "扫码成功，凭据已加密保存",
                         result.Credential.AccountId,MiyousheCredentialStore.Mask(result.Credential.Aid));
                 }
@@ -76,89 +79,153 @@ namespace SoulLink.Services
             { QrSessions.TryRemove(id,out _); throw new InvalidOperationException(ex.Retcode == -3501 ? "二维码已过期，请重新生成" : "用户已取消扫码"); }
         }
 
-        internal static async Task<MiyousheLoginStatus> LoginStatusAsync(string account,CancellationToken ct)
+        internal static async Task<MiyousheLoginStatus> LoginStatusAsync(string account, CancellationToken ct, string? region = null)
         {
-            var status = await MiyousheCredentialStore.StatusAsync(account,ct).ConfigureAwait(false);
+            region ??= RegionFor(account);
+            var status = await MiyousheCredentialStore.StatusAsync(account,ct,region).ConfigureAwait(false);
             if (status.State != "stored") return status;
-            var lastCheck = await MiyousheStore.Shared.GetCredentialStateAsync(account,ct).ConfigureAwait(false);
+            var lastCheck = await MiyousheStore.Shared.GetCredentialStateAsync(account,ct,region).ConfigureAwait(false);
             return lastCheck is { State: "needs_login" } && lastCheck.UpdatedAtMs >= status.UpdatedAtMs
                 ? status with { State = lastCheck.State, Detail = lastCheck.Detail }
                 : status;
         }
 
-        // ── t59：角色列表与默认角色（主程序数据中心要用）─────────────────
-        //
-        //  为什么放这里：主程序的 DataCenterPage 直接调，不走 HTTP 回环端口 ——
-        //  避免「TaskEdit 没起来就不可用」的耦合。
-        //  读的是**本地 my_role 表**，不现场请求米游社（避免风控）。
-
         /// <summary>读该账号绑定的原神角色（本地库，不联网）。无角色时返回空列表 + 原因。</summary>
         public static async Task<(List<MiyousheRole> Roles, string Reason)> GetRolesForUiAsync(
-            string account, CancellationToken ct = default)
+            string account, CancellationToken ct = default, string? region = null)
         {
             var roles = new List<MiyousheRole>();
+            region ??= RegionFor(account);
             try
             {
-                roles.AddRange(await MiyousheStore.Shared.QueryRolesAsync(account, ct).ConfigureAwait(false));
+                roles.AddRange((await MiyousheStore.Shared.QueryRolesAsync(account, ct).ConfigureAwait(false))
+                    .Where(role => MatchesRegion(role, region)));
             }
-            catch { }
+            catch (Exception ex) when (ex is not OperationCanceledException) { }
             if (roles.Count > 0) return (roles, "");
 
             string reason;
             try
             {
-                var credential = await MiyousheCredentialStore.LoadAsync(account, "", ct).ConfigureAwait(false);
+                var credential = await MiyousheCredentialStore.LoadAsync(account, region, ct).ConfigureAwait(false);
                 reason = credential == null
                     ? "需要重新登录米游社"
                     : "已登录，但还没有角色数据（等一次拉取或签到后就有了）";
             }
-            catch { reason = "需要重新登录米游社"; }
+            catch (Exception ex) when (ex is not OperationCanceledException) { reason = "需要重新登录米游社"; }
             return (roles, reason);
         }
 
-        /// <summary>当前默认角色的 gameUid（没有则空串）。</summary>
-        public static string GetDefaultRole(string account)
+        public static string GetDefaultRole(string account, string? region = null)
         {
-            try
-            {
-                var map = App.Config?.Settings?.MiyousheDefaultRole;
-                if (map != null && map.TryGetValue(account, out var uid)) return uid ?? "";
-            }
-            catch { }
-            return "";
+            if (App.Config?.Settings is not { } settings) return "";
+            string selected = MiyousheSignPreferences.RegionFor(settings, account);
+            region ??= selected;
+            if (settings.MiyousheRegionalDefaultRoles.TryGetValue(RoleKey(account, region), out var uid))
+                return uid;
+            return region == selected ? settings.MiyousheDefaultRole.GetValueOrDefault(account, "") : "";
         }
 
-        /// <summary>
-        /// 设为默认角色（持久化到 Settings.MiyousheDefaultRole）。
-        /// ★ 写入前校验 UID 确实属于该账号的角色列表 —— 防止前端传错。
-        /// </summary>
-        public static async Task<bool> SetDefaultRoleAsync(string account, string gameUid, CancellationToken ct = default)
+        public static async Task<bool> SetDefaultRoleAsync(string account, string gameUid,
+            CancellationToken ct = default, string? region = null)
         {
             if (string.IsNullOrWhiteSpace(account) || string.IsNullOrWhiteSpace(gameUid)) return false;
-            var (roles, _) = await GetRolesForUiAsync(account, ct).ConfigureAwait(false);
-            if (!roles.Any(r => string.Equals(r.GameUid, gameUid, StringComparison.OrdinalIgnoreCase)))
-                return false;   // UID 不属于该账号，拒绝
-            return SaveDefaultRole(account, gameUid);
+            string targetRegion = region ?? RegionFor(account);
+            var (roles, _) = await GetRolesForUiAsync(account, ct, targetRegion).ConfigureAwait(false);
+            if (!roles.Any(role => string.Equals(role.GameUid, gameUid, StringComparison.OrdinalIgnoreCase))) return false;
+            ct.ThrowIfCancellationRequested();
+            return SaveDefaultRole(account, gameUid, targetRegion, requireSelectedRegion: region == null);
         }
 
         private static readonly object DefaultRoleGate = new();
 
+        internal static async Task BindOverseasAsync(string account, MiyousheCredential credential, CancellationToken ct)
+        {
+            RequireAccount(account);
+            if (credential.Region != "os") throw new InvalidDataException("请使用国际服账号");
+            await NetworkGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var roles = await Client(null, "os").GetRolesAsync(account, credential, ct).ConfigureAwait(false);
+                await MiyousheCredentialStore.SaveAsync(account, "os", credential, ct).ConfigureAwait(false);
+                SelectLoginRegion(account, "os", roles);
+                await MiyousheStore.Shared.SetCredentialStateAsync(account,"ok","HoYoLAB 登录已验证",NowMs(),ct,"os").ConfigureAwait(false);
+            }
+            finally { NetworkGate.Release(); }
+        }
+
+        internal static string RegionFor(string account) => App.Config?.Settings is { } settings
+            ? MiyousheSignPreferences.RegionFor(settings, account) : "cn";
+        internal static string RoleRegion(MiyousheRole role)
+            => role.Region.StartsWith("os_", StringComparison.OrdinalIgnoreCase) ? "os" : "cn";
+
+        internal static bool MatchesRegion(MiyousheRole role, string region) => RoleRegion(role) == region;
+
+        internal static bool TryGetQrTarget(string id, out string account, out string region)
+        {
+            if (QrSessions.TryGetValue(id, out var state))
+            {
+                account = state.Account;
+                region = state.Region;
+                return true;
+            }
+            account = region = "";
+            return false;
+        }
+
+        private static string RoleKey(string account, string region) => region + ":" + account;
+
+        internal static void SelectLoginRegion(string account, string region, IReadOnlyList<MiyousheRole>? verifiedRoles = null)
+        {
+            lock (DefaultRoleGate)
+            {
+                var config = App.Config ?? throw new InvalidOperationException("账号配置不可用");
+                var settings = config.Settings;
+                string previousRegion = RegionFor(account);
+                string previousRole = GetDefaultRole(account, previousRegion);
+                string role = GetDefaultRole(account, region);
+                if (verifiedRoles != null && !verifiedRoles.Any(item => item.GameUid == role))
+                    role = verifiedRoles.Count == 1 ? verifiedRoles[0].GameUid : "";
+
+                settings.MiyousheRegionalDefaultRoles = new(settings.MiyousheRegionalDefaultRoles, StringComparer.OrdinalIgnoreCase)
+                {
+                    [RoleKey(account, previousRegion)] = previousRole,
+                    [RoleKey(account, region)] = role
+                };
+                settings.MiyousheAccountRegions = new(settings.MiyousheAccountRegions, StringComparer.OrdinalIgnoreCase)
+                {
+                    [account] = region
+                };
+                WriteLegacyDefault(settings, account, role);
+                PausedUntilTick.TryRemove((account, region), out _);
+                ConfigStore.Save(config);
+            }
+        }
+
         // Callers validate the UID against the account's stored roles before saving.
-        internal static bool SaveDefaultRole(string account, string gameUid)
+        internal static bool SaveDefaultRole(string account, string gameUid, string expectedRegion, bool requireSelectedRegion = true)
         {
             lock (DefaultRoleGate)
             {
                 var config = App.Config;
-                if (config?.Settings == null) return false;
-                if (string.Equals(GetDefaultRole(account), gameUid, StringComparison.OrdinalIgnoreCase)) return true;
-
-                var roles = new Dictionary<string, string>(config.Settings.MiyousheDefaultRole, StringComparer.OrdinalIgnoreCase);
-                if (gameUid.Length == 0) roles.Remove(account);
-                else roles[account] = gameUid;
-                config.Settings.MiyousheDefaultRole = roles;
+                if (config?.Settings == null || (requireSelectedRegion && RegionFor(account) != expectedRegion)) return false;
+                if (string.Equals(GetDefaultRole(account, expectedRegion), gameUid, StringComparison.OrdinalIgnoreCase)) return true;
+                config.Settings.MiyousheRegionalDefaultRoles = new(config.Settings.MiyousheRegionalDefaultRoles, StringComparer.OrdinalIgnoreCase)
+                {
+                    [RoleKey(account, expectedRegion)] = gameUid
+                };
+                if (RegionFor(account) == expectedRegion) WriteLegacyDefault(config.Settings, account, gameUid);
                 ConfigStore.Save(config);
                 return true;
             }
+        }
+
+        private static void WriteLegacyDefault(AppSettings settings, string account, string gameUid)
+        {
+            var roles = new Dictionary<string, string>(settings.MiyousheDefaultRole, StringComparer.OrdinalIgnoreCase);
+            if (gameUid.Length == 0) roles.Remove(account);
+            else roles[account] = gameUid;
+            settings.MiyousheDefaultRole = roles;
         }
 
         internal sealed record WorkResult(bool ok, string? error = null, string? state = null,
@@ -168,8 +235,8 @@ namespace SoulLink.Services
         private enum LedgerWork { Full, Summary, Details }
 
         internal static Task<WorkResult> RunForAccountAsync(string account,bool sign,bool ledger,CancellationToken ct,
-            bool retryLogin = false, string? expectedLedgerUid = null)
-            => RunForAccountCoreAsync(account, sign, ledger, ct, retryLogin, expectedLedgerUid, LedgerWork.Full);
+            bool retryLogin = false, string? expectedLedgerUid = null, string? region = null)
+            => RunForAccountCoreAsync(account, sign, ledger, ct, retryLogin, expectedLedgerUid, LedgerWork.Full, targetRegion: region);
 
         internal static Task<WorkResult> RefreshDailyMoraAsync(string account, string expectedLedgerUid, CancellationToken ct)
             => RunForAccountCoreAsync(account, false, true, ct, false, expectedLedgerUid, LedgerWork.Summary);
@@ -179,23 +246,24 @@ namespace SoulLink.Services
             => RunForAccountCoreAsync(account, false, true, ct, false, expectedLedgerUid, LedgerWork.Details, summaryAt);
 
         private static async Task<WorkResult> RunForAccountCoreAsync(string account, bool sign, bool ledger,
-            CancellationToken ct, bool retryLogin, string? expectedLedgerUid, LedgerWork work, DateTime? priorSummaryAt = null)
+            CancellationToken ct, bool retryLogin, string? expectedLedgerUid, LedgerWork work, DateTime? priorSummaryAt = null, string? targetRegion = null)
         {
             bool dailySummaryOnly = work == LedgerWork.Summary;
             RequireAccount(account);
-            var credential = await MiyousheCredentialStore.LoadAsync(account,ct).ConfigureAwait(false);
+            string region = targetRegion ?? RegionFor(account);
+            var credential = await MiyousheCredentialStore.LoadAsync(account,region,ct).ConfigureAwait(false);
             if (credential == null || (ledger && string.IsNullOrWhiteSpace(credential.CookieToken) &&
                 string.IsNullOrWhiteSpace(credential.RawCookie)))
-                return new WorkResult(false, "未登录，请先扫码", "needs_login");
-            var lastCheck = await MiyousheStore.Shared.GetCredentialStateAsync(account,ct).ConfigureAwait(false);
+                return new WorkResult(false, region == "os" ? "请先在米游社页面登录 HoYoLAB" : "未登录，请先扫码", "needs_login");
+            var lastCheck = await MiyousheStore.Shared.GetCredentialStateAsync(account,ct,region).ConfigureAwait(false);
             bool rejected = lastCheck is { State: "needs_login" } && lastCheck.UpdatedAtMs >= credential.UpdatedAt.ToUnixTimeMilliseconds();
             if (rejected && !retryLogin)
                 return new WorkResult(false, lastCheck!.Detail, "needs_login");
             if (dailySummaryOnly && string.IsNullOrWhiteSpace(expectedLedgerUid))
                 return new WorkResult(false, "请先为此账号设置默认原神角色", "default_role");
-            if (!(rejected && retryLogin) && PausedUntil.TryGetValue(account,out var until) && until > DateTime.Now)
+            if (!(rejected && retryLogin) && ActivePauseEnd(account, region) is DateTime until)
                 return new WorkResult(false, "账号处于退避期，请稍后重试或重新扫码", "failed", retryAfter: until);
-            if (expectedLedgerUid != null && GetDefaultRole(account) != expectedLedgerUid)
+            if (expectedLedgerUid != null && GetDefaultRole(account, region) != expectedLedgerUid)
                 return new WorkResult(false, "默认角色已更改", "changed");
             if (work == LedgerWork.Details)
                 await NetworkGate.WaitAsync(ct).ConfigureAwait(false);
@@ -206,17 +274,18 @@ namespace SoulLink.Services
             try
             {
                 if (work == LedgerWork.Details &&
-                    PausedUntil.TryGetValue(account, out var pausedWhileWaiting) && pausedWhileWaiting > DateTime.Now)
+                    ActivePauseEnd(account, region) is DateTime pausedWhileWaiting)
                     return new WorkResult(false, "账号处于退避期，请稍后重试或重新扫码", "failed", retryAfter: pausedWhileWaiting);
-                var client = Client();
+                if (targetRegion == null && RegionFor(account) != region) return new WorkResult(false, "账号区服已更改", "changed");
+                var client = Client(null, region);
                 var cachedRole = work != LedgerWork.Full
                     ? (await MiyousheStore.Shared.QueryRolesAsync(account, ct).ConfigureAwait(false))
-                        .FirstOrDefault(role => role.GameUid == expectedLedgerUid && !string.IsNullOrWhiteSpace(role.Region))
+                        .FirstOrDefault(role => role.GameUid == expectedLedgerUid && !string.IsNullOrWhiteSpace(role.Region) && MatchesRegion(role, region))
                     : null;
                 List<MiyousheRole> roles = cachedRole != null ? [cachedRole]
                     : await client.GetRolesAsync(account,credential,ct).ConfigureAwait(false);
                 if (roles.Count == 0) return new WorkResult(false, "米游社账号未绑定原神角色", "skipped");
-                string ledgerUid = ledger ? GetDefaultRole(account) : "";
+                string ledgerUid = ledger ? GetDefaultRole(account, region) : "";
                 if (expectedLedgerUid != null && ledgerUid != expectedLedgerUid)
                     return new WorkResult(false, "默认角色已更改", "changed");
                 string ledgerError = "";
@@ -245,7 +314,7 @@ namespace SoulLink.Services
                             catch (Exception ex) when (ex is not OperationCanceledException)
                             {
                                 result=SignFailure(account,role.GameUid,day,ex);
-                                await HandleFailureAsync(account,ex,ct).ConfigureAwait(false);
+                                await HandleFailureAsync(account,region,ex,ct).ConfigureAwait(false);
                             }
                             await MiyousheStore.Shared.SaveSignAsync(result,ct).ConfigureAwait(false);
                             if (result.State is "success" or "already") signed++;
@@ -258,11 +327,11 @@ namespace SoulLink.Services
                         var now = LedgerNowForTest?.Invoke() ?? DateTime.Now;
                         if (dailySummaryOnly)
                         {
-                            dailySummarySaved = await client.PullLedgerMonthInfoAsync(account, credential, role, now.Date,
+                            dailySummarySaved = await client.PullLedgerMonthInfoAsync(account, credential, role, LedgerCalendar(now).Date,
                                 DogfoodRecordReader.CurrentBusinessDay(now), ct,
                                 LedgerNowForTest == null ? null : new DateTimeOffset(now)).ConfigureAwait(false);
                             summaryAt = now;
-                            if (GetDefaultRole(account) != expectedLedgerUid)
+                            if (GetDefaultRole(account, region) != expectedLedgerUid)
                                 return new WorkResult(false, "默认角色已更改", "changed");
                             if (dailySummarySaved) NotifyLedgerRefreshed(account, ledgerUid);
                             break;
@@ -274,7 +343,7 @@ namespace SoulLink.Services
                         }
                         finally
                         {
-                            // Pages already committed before a failed request are still available for attribution.
+                            // Only published receipts are eligible for attribution, including earlier completed months.
                             if (!ct.IsCancellationRequested)
                             {
                                 try
@@ -296,9 +365,9 @@ namespace SoulLink.Services
                 if (healthAtStart && !MiyousheStore.Shared.IsHealthy) throw new IOException("米游社数据库写入失败");
                 if (signError != null)
                     return new WorkResult(false, "部分原神角色未完成签到", signError, account, roles.Count, signed, entries);
-                PausedUntil.TryRemove(account,out _);
+                PausedUntilTick.TryRemove((account, region),out _);
                 // 查询期间可能已重新登录；这里只记任务状态，避免用旧 Cookie 覆写新凭据。
-                await MiyousheStore.Shared.SetCredentialStateAsync(account,"ok","最近请求成功",NowMs(),ct).ConfigureAwait(false);
+                await MiyousheStore.Shared.SetCredentialStateAsync(account,"ok","最近请求成功",NowMs(),ct,region).ConfigureAwait(false);
                 if (ledgerError.Length > 0) return new WorkResult(false, ledgerError, account: account, signed: signed, entries: entries);
                 if (dailySummaryOnly && !dailySummarySaved)
                     return new WorkResult(false, "札记暂未返回今日获得", "summary_unavailable", account, summaryAt: summaryAt);
@@ -306,9 +375,9 @@ namespace SoulLink.Services
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
-                var latest = await MiyousheCredentialStore.LoadAsync(account,ct).ConfigureAwait(false);
-                if (latest?.UpdatedAt == credential.UpdatedAt)
-                    await HandleFailureAsync(account,ex,ct).ConfigureAwait(false);
+                var latest = await MiyousheCredentialStore.LoadAsync(account,region,ct).ConfigureAwait(false);
+                if ((targetRegion != null || RegionFor(account) == region) && latest?.UpdatedAt == credential.UpdatedAt)
+                    await HandleFailureAsync(account,region,ex,ct).ConfigureAwait(false);
                 string state = ex is MiyousheRequestException request && request.RequiresLogin ? "needs_login" : "failed";
                 return new WorkResult(false, SafeError(ex), state);
             }
@@ -327,46 +396,66 @@ namespace SoulLink.Services
 
         internal static DateTime[] LedgerMonthsForBusinessDay(DateTime now)
         {
-            DateTime month = now.Date.AddDays(1 - now.Day);
-            DateTime businessDay = DogfoodRecordReader.CurrentBusinessDay(now);
-            return businessDay < month ? [month, month.AddMonths(-1)] : [month];
+            DateTime current = LedgerCalendar(now);
+            DateTime month = new(current.Year, current.Month, 1);
+            DateTime earliest = LedgerCalendar(LedgerWindow(now).Start);
+            return earliest < month ? [month, month.AddMonths(-1)] : [month];
+        }
+
+        private static DateTime LedgerCalendar(DateTime local) => new DateTimeOffset(local).ToOffset(TimeSpan.FromHours(8)).DateTime;
+
+        private static (DateTime Start, DateTime End) LedgerWindow(DateTime now)
+        {
+            DateTime day = DogfoodRecordReader.CurrentBusinessDay(now);
+            DateTime businessStart = day.AddHours(DogfoodRecordReader.DayBoundaryHour);
+            DateTime officialStart = new DateTimeOffset(DateTime.SpecifyKind(day, DateTimeKind.Unspecified), TimeSpan.FromHours(8)).LocalDateTime;
+            DateTime officialEnd = new DateTimeOffset(DateTime.SpecifyKind(day.AddDays(1), DateTimeKind.Unspecified), TimeSpan.FromHours(8)).LocalDateTime;
+            DateTime businessEnd = businessStart.AddDays(1);
+            return (officialStart < businessStart ? officialStart : businessStart, officialEnd > businessEnd ? officialEnd : businessEnd);
         }
 
         internal static IReadOnlyList<MiyoushePullStatus> Statuses() => new List<MiyoushePullStatus>(PullStatuses.Values);
-        internal static void ResetTest() { PausedUntil.Clear(); PullStatuses.Clear(); ClientFactoryForTest=null; DelayForTest=null; LedgerNowForTest=null; }
+        internal static void ResetTest() { PausedUntilTick.Clear(); PullStatuses.Clear(); ClientFactoryForTest=null; DelayForTest=null; LedgerNowForTest=null; }
         private static async Task<int> PullWithStatusAsync(MiyousheClient client,string account,MiyousheCredential credential,
             MiyousheRole role,DateTime now,CancellationToken ct,DateTime? priorSummaryAt)
         {
+            long startedTick = Environment.TickCount64;
             long start=NowMs(); string id=Guid.NewGuid().ToString("N");
             var status=new MiyoushePullStatus(id,account,role.GameUid,"running","逐条流水拉取中",0,0,start,start);
             PullStatuses[account+"\u001f"+role.GameUid]=status;
             await MiyousheStore.Shared.SavePullStatusAsync(status,ct).ConfigureAwait(false);
-            MiyousheHost.NoteLedgerAttempt(account, role.GameUid, DateTimeOffset.FromUnixTimeMilliseconds(start));
+            MiyousheHost.NoteLedgerAttempt(account, role.GameUid, startedTick);
             try
             {
                 DateTime gameDay = DogfoodRecordReader.CurrentBusinessDay(now);
-                DateTime moraSince = gameDay.AddHours(DogfoodRecordReader.DayBoundaryHour);
+                DateTime calendar = LedgerCalendar(now);
+                DateTime currentMonth = new(calendar.Year, calendar.Month, 1);
+                DateTimeOffset? fetchedAt = LedgerNowForTest == null ? null : new DateTimeOffset(now);
+                bool summaryAlreadyRead = priorSummaryAt is DateTime prior && LedgerCalendar(prior).Date == calendar.Date &&
+                    DogfoodRecordReader.CurrentBusinessDay(prior) == gameDay;
+                if (!summaryAlreadyRead && await client.PullLedgerMonthInfoAsync(account, credential, role, currentMonth,
+                    gameDay, ct, fetchedAt).ConfigureAwait(false))
+                    NotifyLedgerRefreshed(account, role.GameUid);
+                await PullClosedMonthSummariesAsync(client, account, credential, role, currentMonth, fetchedAt, ct)
+                    .ConfigureAwait(false);
+
+                var window = LedgerWindow(now);
                 foreach (DateTime month in LedgerMonthsForBusinessDay(now))
                 {
                     int previousPages = status.Pages, previousInserted = status.Inserted;
-                    bool currentMonth = month.Month == now.Month && month.Year == now.Year;
-                    bool summaryAlreadyRead = currentMonth && priorSummaryAt is DateTime prior &&
-                        prior.Month == month.Month && prior.Year == month.Year &&
-                        DogfoodRecordReader.CurrentBusinessDay(prior) == gameDay;
-                    await client.PullLedgerAsync(account,credential,role,month,currentMonth ? gameDay : null,async (pages,inserted,token) =>
+                    await client.PullLedgerAsync(account,credential,role,month,null,async (pages,inserted,token) =>
                     {
                         status=status with { Pages=previousPages+pages,Inserted=previousInserted+inserted,UpdatedAtMs=NowMs() };
                         PullStatuses[account+"\u001f"+role.GameUid]=status;
                         await MiyousheStore.Shared.SavePullStatusAsync(status,token).ConfigureAwait(false);
-                    }, ct, detailsSince: moraSince, onDailySummarySaved: () => NotifyLedgerRefreshed(account, role.GameUid),
-                        skipMonthInfo: summaryAlreadyRead, fetchedAtOverride: LedgerNowForTest == null ? null : new DateTimeOffset(now))
+                    }, ct, detailsSince: window.Start, detailsUntil: window.End, skipMonthInfo: true)
                         .ConfigureAwait(false);
                 }
-                status=status with { State=status.Inserted>0?"inserted":"skipped",Detail=status.Inserted>0?"分页原始流水已入库":"接口无新增原始流水",UpdatedAtMs=NowMs() };
+                status=status with { State=status.Inserted>0?"inserted":"completed",Detail=status.Inserted>0?"流水已复核并入库":"流水已复核，无新增记录",UpdatedAtMs=NowMs() };
             }
             catch (Exception ex)
             {
-                string detail = ex is MiyousheRequestException request ? request.Message : "拉取中断，已完成页面保留";
+                string detail = ex is MiyousheRequestException request ? request.Message : "拉取中断，保留上次已确认的流水";
                 status=status with { State="failed",Detail=detail,UpdatedAtMs=NowMs() };
                 PullStatuses[account+"\u001f"+role.GameUid]=status;
                 await MiyousheStore.Shared.SavePullStatusAsync(status,CancellationToken.None).ConfigureAwait(false);
@@ -377,6 +466,27 @@ namespace SoulLink.Services
             return status.Inserted;
         }
 
+        private static async Task PullClosedMonthSummariesAsync(MiyousheClient client, string account,
+            MiyousheCredential credential, MiyousheRole role, DateTime currentMonth, DateTimeOffset? fetchedAt,
+            CancellationToken ct)
+        {
+            var settled = await MiyousheStore.Shared.QuerySettledMonthsAsync(account, role.GameUid, currentMonth, ct)
+                .ConfigureAwait(false) ?? throw new IOException("札记月汇总读取失败");
+            for (int offset = 1; offset < MiyousheStore.LedgerAvailableMonths; offset++)
+            {
+                DateTime month = currentMonth.AddMonths(-offset);
+                if (settled.Contains(month)) continue;
+                await DelayAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    await client.PullLedgerMonthInfoAsync(account, credential, role, month, null, ct, fetchedAt)
+                        .ConfigureAwait(false);
+                }
+                catch (MiyousheRequestException ex) when (!ex.RequiresLogin && !ex.IsRisk) { }
+                catch (InvalidDataException) { }
+            }
+        }
+
         private static MiyousheSignResult SignFailure(string account,string uid,string day,Exception ex)
         {
             int code=ex is MiyousheRequestException request?request.Retcode:-1;
@@ -384,21 +494,28 @@ namespace SoulLink.Services
             return new(account,uid,day,state,code,"签到失败；详见账号状态（不记录凭据或请求内容）","",0,NowMs());
         }
 
-        private static async Task HandleFailureAsync(string account,Exception ex,CancellationToken ct)
+        private static async Task HandleFailureAsync(string account,string region,Exception ex,CancellationToken ct)
         {
             string state="failed", detail="网络请求失败，稍后自动重试";
             int minutes=Math.Clamp(App.Config?.Settings?.MiyousheRetryMinutes??60,1,1440);
             if (ex is MiyousheRequestException request)
             {
                 if (request.RequiresLogin) { state="needs_login";detail=request.Message; }
-                else if (request.Retcode is 1034 or 10035 or 5003 or 10041)
+                else if (request.IsRisk)
                 { state="risk";detail="触发风控，自动任务已暂停，请人工处理";minutes=Math.Max(minutes,1440); }
                 else detail="接口返回失败（retcode="+request.Retcode+"）";
             }
-            PausedUntil[account]=DateTime.Now.AddMinutes(minutes);
-            await MiyousheStore.Shared.SetCredentialStateAsync(account,state,detail,NowMs(),ct).ConfigureAwait(false);
+            PausedUntilTick[(account, region)] = Environment.TickCount64 + minutes * 60_000L;
+            await MiyousheStore.Shared.SetCredentialStateAsync(account,state,detail,NowMs(),ct,region).ConfigureAwait(false);
             // 固定文本：禁止 ex.ToString()/请求 URI/响应头，避免凭据经日志泄漏。
             App.AppendErrorLog("Miyoushe."+state,new InvalidOperationException("米游社任务失败；账号状态已更新，不记录请求或凭据"));
+        }
+
+        private static DateTime? ActivePauseEnd(string account, string region)
+        {
+            if (!PausedUntilTick.TryGetValue((account, region), out long retryAt)) return null;
+            long remaining = retryAt - Environment.TickCount64;
+            return remaining > 0 ? DateTime.UtcNow.AddMilliseconds(remaining).ToLocalTime() : null;
         }
 
         private static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();

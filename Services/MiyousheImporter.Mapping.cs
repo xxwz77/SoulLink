@@ -54,9 +54,13 @@ namespace SoulLink.Services
         {
             try
             {
-                var info = new FileInfo(path);
-                if (!info.Exists || info.Length > 4 * 1024 * 1024) return "";
-                return File.ReadAllText(path, Encoding.UTF8);
+                using var input = File.OpenRead(path);
+                long length = input.Length;
+                if (length is <= 0 or > 4 * 1024 * 1024) return "";
+                byte[] bytes = new byte[(int)length];
+                input.ReadExactly(bytes);
+                using var reader = new StreamReader(new MemoryStream(bytes), Encoding.UTF8);
+                return reader.ReadToEnd();
             }
             catch { return ""; }
         }

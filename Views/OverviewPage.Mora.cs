@@ -167,11 +167,12 @@ public partial class OverviewPage
     private static async Task<MiyousheService.WorkResult> PullMoraAsync(AppConfig config, MoraTarget target)
     {
         if (!MoraTargetIsCurrent(config, target)) return new(false, state: "changed");
-        if (target.Region != "cn") return new(false, state: "unsupported");
+        if (!MiyousheModules.IsEnabled(target.Region)) return new(false, state: "module_disabled");
         try
         {
-            return await MiyousheService.RefreshDailyMoraAsync(target.Name, target.Role, default);
+            return await MiyousheService.RefreshDailyMoraAsync(target.Name, target.Role, MiyousheModules.ActivityToken(target.Region));
         }
+        catch (OperationCanceledException) { return new(false, state: "module_disabled"); }
         catch (Exception ex)
         {
             LogBus.Warn("概览摩拉拉取失败", ex.GetType().Name);
@@ -188,8 +189,9 @@ public partial class OverviewPage
         {
             foreach (var (target, summaryAt) in targets)
             {
-                if (!MoraTargetIsCurrent(config, target)) continue;
-                var result = await MiyousheService.RefreshMoraDetailsAsync(target.Name, target.Role, summaryAt, default);
+                if (!MoraTargetIsCurrent(config, target) || !MiyousheModules.IsEnabled(target.Region)) continue;
+                var result = await MiyousheService.RefreshMoraDetailsAsync(target.Name, target.Role, summaryAt,
+                    MiyousheModules.ActivityToken(target.Region));
                 if (!MoraTargetIsCurrent(config, target)) continue;
                 receipts.Add(target.Caption + (result.ok ? "：路线摩拉明细已同步" : "：路线摩拉明细未同步完成"));
             }
@@ -214,6 +216,7 @@ public partial class OverviewPage
                 "default_role" => "请在数据中心选择默认原神角色",
                 "skipped" => "米游社账号未绑定原神角色",
                 "unsupported" => "该地区暂不支持摩拉拉取",
+                "module_disabled" => "读取本地札记，启用区服模块后可联网刷新",
                 "changed" => "账号或默认角色已更改",
                 "summary_unavailable" when after is { IsPartial: true } => "札记暂未返回今日获得，仅显示已采集流水",
                 "summary_unavailable" when after != null => "札记暂未返回今日获得，保留上次统计",

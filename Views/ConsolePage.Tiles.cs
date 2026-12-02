@@ -349,15 +349,13 @@ namespace SoulLink.Views
             return consoles;
         }
 
-        private void CompleteFullScreenLayoutChange(Window window, RdpConsole[] consoles)
+        private void CompleteFullScreenLayoutChange(RdpConsole[] consoles)
         {
             try
             {
-                // Chrome and window bounds are final. Measure the viewport before arranging its tiles.
-                window.UpdateLayout();
-                _lastViewportW = ViewportScroll.ActualWidth;
-                _lastViewportH = ViewportScroll.ActualHeight;
-                ApplyLayout();
+                // A native state change can deliver SizeChanged synchronously. Consume that
+                // size now. WPF's next arrange delivers any later size through the same path.
+                OnViewportResized();
             }
             catch (Exception ex) { App.AppendErrorLog("CompleteFullScreenLayoutChange", ex); }
             finally
@@ -370,9 +368,6 @@ namespace SoulLink.Views
             SyncShieldSize();
             Dispatcher.BeginInvoke(new Action(UpdateShield), System.Windows.Threading.DispatcherPriority.Loaded);
         }
-
-        // 全屏过渡只暂缓 SizeChanged，最终尺寸仍显式调用 ApplyLayout。
-        // 普通布局继续由 OnViewportResized 按尺寸去重。
 
         private void ApplyLayout()
         {
@@ -495,19 +490,23 @@ namespace SoulLink.Views
         {
             if (_pageHidden) return;
             if (!IsVisible) return;   // 本页整体不可见时由 SetHiddenForPageSwitch 负责
+            Window? win;
             try
             {
-                var win = Window.GetWindow(this);
+                win = Window.GetWindow(this);
                 if (win != null && win.WindowState == WindowState.Minimized) return;
             }
-            catch { }
+            catch { return; }
+
+            // 新显示的格子在移回原位前就必须继承画布的保护状态。
+            if (!_isFullScreen && !_changingFullScreenLayout) UpdateShield();
 
             bool visibleNow = false;
             foreach (var t in _tiles)
             {
                 try
                 {
-                    bool show = t.Chrome.Visibility == Visibility.Visible;
+                    bool show = t.Chrome.IsVisible;
                     if (show) visibleNow = true;
                     t.Console?.SetNativeVisible(show);
                 }
@@ -522,9 +521,11 @@ namespace SoulLink.Views
                 {
                     try
                     {
+                        if (_pageHidden || !ViewPage.IsVisible || win?.WindowState == WindowState.Minimized) return;
+                        if (!_isFullScreen && !_changingFullScreenLayout) UpdateShield();
                         foreach (var t in _tiles)
                         {
-                            if (t.Chrome.Visibility != Visibility.Visible) continue;
+                            if (!t.Chrome.IsVisible) continue;
                             t.Console?.SetNativeVisible(true);
                         }
                     }
@@ -748,32 +749,22 @@ namespace SoulLink.Views
             if (hidden) { _pageHiddenAt = DateTime.UtcNow; }
             if (!_initialized) { SyncNativeVisibility(); return; }
 
+            if (!hidden)
+            {
+                ApplyLayout();
+                return;
+            }
+
             foreach (var t in _tiles)
             {
                 try
                 {
-                    if (hidden)
-                    {
-                        t.Chrome.Visibility = Visibility.Collapsed;
-                        t.Console?.SetNativeVisible(false);
-                    }
-                    else
-                    {
-                        // 恢复时交给 ApplyLayout 决定谁该可见，
-                        // 再由 SetNativeVisible(true) 把原生窗口显示回来。
-                        t.Console?.SetNativeVisible(
-                            t.Console.IsConnected && ReferenceEquals(t, _focusTile));
-                    }
+                    t.Chrome.Visibility = Visibility.Collapsed;
+                    t.Console?.SetNativeVisible(false);
                 }
                 catch { }
             }
-
-            if (!hidden)
-            {
-                ApplyLayout();
-                // 恢复后再同步一次，确保"布局说可见"与"原生真可见"一致
-                SyncNativeVisibility();
-            }
+            UpdateShield();
         }
 
         // ── 移除 ─────────────────────────────────────────────────────────
@@ -835,6 +826,7 @@ namespace SoulLink.Views
             if (next == ConsoleLayoutMode.Single && _focusTile == null && _tiles.Count > 0)
                 _focusTile = _tiles[0];
 
+            SetShieldReleased(false);
             ApplyLayout();
             UpdateTileChrome();
             UpdateLayoutUi();

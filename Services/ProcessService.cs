@@ -117,6 +117,7 @@ namespace SoulLink.Services
                 using (var p = Process.GetProcessById(target.Pid))
                 {
                     int sid = p.SessionId;
+                    ct.ThrowIfCancellationRequested();
                     p.Kill(true);
                     await p.WaitForExitAsync(ct).ConfigureAwait(false);
                     return ExecResult.Success("已结束 " + target.Name + " (PID " + target.Pid + " · 会话 " + sid + ")");
@@ -124,6 +125,7 @@ namespace SoulLink.Services
             }
             catch (Exception ex)
             {
+                ct.ThrowIfCancellationRequested();
                 var (ok, msg) = SystemLauncher.Kill(target.Pid);
                 if (ok) return ExecResult.Success(msg);
                 return ExecResult.Fail("结束 PID " + target.Pid + " 失败：" + ex.Message

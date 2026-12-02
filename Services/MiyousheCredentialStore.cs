@@ -66,7 +66,7 @@ namespace SoulLink.Services
         //   与真实客户端一致）；手动重置=删 <DataDir>\miyoushe\<账号>.device。
         //   ★ device_id 与凭据同级敏感：绝不写日志/异常/API 响应。
         private static string DeviceFile(string account)
-            => Path.Combine(Root, account + ".device");
+            => Path.Combine(Root, SafeAccount(account) + ".device");
 
         /// <summary>取该账号的持久化 device_id（无则生成并落盘）。并发安全（进程内锁 + 文件级 try）。</summary>
         internal static async Task<string> GetOrCreateDeviceIdAsync(string account, CancellationToken ct = default)
@@ -140,9 +140,13 @@ namespace SoulLink.Services
                 if (!cipher.StartsWith("dpapi:", StringComparison.Ordinal))
                     throw new InvalidOperationException("凭据加密未生效");
                 Directory.CreateDirectory(Root);
-                string file = PathFor(safe,region), temp = file + ".tmp";
-                File.WriteAllText(temp, cipher, new UTF8Encoding(false));
-                File.Move(temp, file, true);
+                string file = PathFor(safe,region), temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllText(temp, cipher, new UTF8Encoding(false));
+                    File.Move(temp, file, true);
+                }
+                finally { if (File.Exists(temp)) File.Delete(temp); }
             }, ct).ConfigureAwait(false);
         }
 
@@ -168,13 +172,15 @@ namespace SoulLink.Services
             }, ct).ConfigureAwait(false);
         }
 
-        internal static async Task<MiyousheLoginStatus> StatusAsync(string account, CancellationToken ct = default)
+        internal static async Task<MiyousheLoginStatus> StatusAsync(string account, CancellationToken ct = default, string region = "cn")
         {
             string state = "not_logged_in", detail = "请使用米游社 App 扫码并在手机端确认";
-            var credential = await LoadAsync(account, ct).ConfigureAwait(false);
+            if (region == "os") detail = "请在米游社页面使用 HoYoLAB 官方网页登录";
+            var credential = await LoadAsync(account, region, ct).ConfigureAwait(false);
             if (credential != null)
             {
-                state = string.IsNullOrWhiteSpace(credential.CookieToken) ? "needs_login" : "stored";
+                state = string.IsNullOrWhiteSpace(credential.CookieToken) && (region != "os" || string.IsNullOrWhiteSpace(credential.LToken))
+                    ? "needs_login" : "stored";
                 detail = state == "stored" ? "凭据已加密保存；状态将在下次请求时校验" : "凭据不完整，请重新扫码";
             }
             return new MiyousheLoginStatus(account, state,
@@ -183,18 +189,19 @@ namespace SoulLink.Services
         }
 
         /// <summary>删除某账号某区域的凭据（DataDir/miyoushe 下的 dpapi 密文文件）。</summary>
-        internal static void Delete(string account, string region = "cn")
+        internal static bool Delete(string account, string region = "cn")
         {
             string safe = SafeAccount(account);
-            if (safe.Length == 0) return;
+            if (safe.Length == 0) return false;
             try
             {
                 string file = PathFor(safe, region);
                 if (File.Exists(file)) File.Delete(file);
                 string legacy = LegacyPathFor(account);
-                if (File.Exists(legacy)) File.Delete(legacy);
+                if (region != "os" && File.Exists(legacy)) File.Delete(legacy);
+                return true;
             }
-            catch { }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
         }
 
         internal static string Mask(string? value)

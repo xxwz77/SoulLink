@@ -1,0 +1,77 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using SoulLink.Services;
+
+namespace SoulLink.Plugins;
+
+public sealed class TrustedBgiPlugin : ISoulLinkDesktopPlugin
+{
+    private readonly object _gate = new();
+    private CancellationTokenSource? _lifetime;
+    private IDisposable? _tick;
+    private Task _work = Task.CompletedTask;
+    private Task _presence = Task.CompletedTask;
+    private string _device = "";
+    private object? _session;
+    public string Id => BgiTrust.ModuleId;
+
+    public void Start()
+    {
+        lock (_gate)
+        {
+            if (_lifetime != null) return;
+            _lifetime = CancellationTokenSource.CreateLinkedTokenSource(RemoteLink.DesktopPluginAccountLifetime);
+            _session = RemoteLink.DesktopPluginSession;
+            _device = RemoteLink.BgiTrustDevice;
+            _presence = SetPresenceAsync(true, _lifetime.Token);
+            _tick = TickHub.RegisterBackground(Id, 45, () =>
+            {
+                lock (_gate)
+                {
+                    if (_lifetime is not { IsCancellationRequested: false } life) return;
+                    if (_work.IsCompleted) _work = BgiTrust.ReceiveAsync(life.Token);
+                    else if (_presence.IsCompleted) _presence = SetPresenceAsync(true, life.Token);
+                }
+            });
+        }
+    }
+    public async Task StopAsync()
+    {
+        CancellationTokenSource? life;
+        Task pending;
+        lock (_gate)
+        {
+            life = _lifetime;
+            _lifetime = null;
+            _tick?.Dispose();
+            _tick = null;
+            pending = Task.WhenAll(_work, _presence);
+        }
+        if (life == null) return;
+        using (life)
+        {
+            await life.CancelAsync().ConfigureAwait(false);
+            await pending.ConfigureAwait(false);
+            await SetPresenceAsync(false, CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    private async Task SetPresenceAsync(bool online, CancellationToken token)
+    {
+        if (!RemoteLink.IsIdentifier(_device) || !ReferenceEquals(_session, RemoteLink.DesktopPluginSession)) return;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            await RemoteLink.TrustRequestAsync((online ? "pulse/" : "offline/") + _device, new { }, timeout.Token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { App.AppendErrorLog("BgiTrust.Presence", ex); }
+    }
+
+    public FrameworkElement CreateLobbyView() => new System.Windows.Controls.TextBlock { Text = "授信用户在 BGI 更新页管理。" };
+    public void SetLobbyViewActive(FrameworkElement view, bool active) { }
+}

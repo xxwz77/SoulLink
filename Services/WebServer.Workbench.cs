@@ -5,6 +5,7 @@ using System.Linq;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading.Tasks;
 using System.Windows;
 using SoulLink.Models;
@@ -22,15 +23,22 @@ public static partial class WebServer
         bool ConfirmMultiple = false, string[]? PlanAccounts = null);
     private sealed record ActionDefinition(string Name, string ExePath, string Arguments, ActionKind Kind,
         int DelaySeconds, bool StopBgiFirst, bool CloseGenshin, int StopWaitSeconds, BgiQueueMode BgiQueueMode,
-        bool ResumeAfterPreempt);
+        bool ResumeAfterPreempt,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ActionStepDefinition[]? Steps = null);
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    private sealed record ActionStepDefinition(string AccountId, string Name, string ExePath, string Arguments,
+        ActionKind Kind, int DelaySeconds, bool StopBgiFirst, bool CloseGenshin, int StopWaitSeconds,
+        BgiQueueMode BgiQueueMode, bool ResumeAfterPreempt);
+    private sealed record WorkbenchActionTarget(string Id, string Name, string User, bool CanControl, bool PrimarySession);
     private sealed record FlowDefinition(string Name, bool Enabled, bool Paused, List<FlowNode> Nodes, List<FlowEdge> Edges);
     private sealed record WorkbenchResult(bool Ok, string Message, string[] Steps);
-    private sealed class WorkbenchJob(string id, string kind, string itemId, string accountId)
+    private sealed class WorkbenchJob(string id, string kind, string itemId, string accountId, string[]? actionTargetIds)
     {
         internal readonly string Id = id;
         internal readonly string Kind = kind;
         internal readonly string ItemId = itemId;
         internal readonly string AccountId = accountId;
+        internal readonly string[]? ActionTargetIds = actionTargetIds;
         internal volatile WorkbenchResult? Result;
         internal long FinishedAt;
     }
@@ -60,46 +68,115 @@ public static partial class WebServer
             }
         }
 
-        var kind = ctx.Request.QueryString["kind"] ?? "";
-        var id = ctx.Request.QueryString["id"] ?? "";
+        object response = await DispatchWorkbenchAsync(method, path, ctx.Request.QueryString["kind"] ?? "",
+            ctx.Request.QueryString["id"] ?? "", request, () => true).ConfigureAwait(false);
+        await WriteJson(ctx, response);
+    }
+
+    internal static Task<object> RemoteWorkbenchAsync(string method, string path, IReadOnlyDictionary<string, string> query,
+        JsonElement body, Func<bool> canWrite)
+    {
+        WorkbenchRequest? request = null;
+        try { if (method == "POST") request = body.Deserialize<WorkbenchRequest>(WorkbenchJson); }
+        catch (JsonException) { return Task.FromResult(WorkbenchError("请求格式无效")); }
+        return DispatchWorkbenchAsync(method, path, query.GetValueOrDefault("kind", ""),
+            query.GetValueOrDefault("id", ""), request, canWrite);
+    }
+
+    private static async Task<object> DispatchWorkbenchAsync(string method, string path, string kind, string id,
+        WorkbenchRequest? request, Func<bool> canWrite)
+    {
         object response = await Application.Current.Dispatcher.InvokeAsync<object>(() => (method, path) switch
         {
-            ("GET", "/api/workbench") => WorkbenchList(App.Config),
-            ("GET", "/api/workbench/item") => WorkbenchItem(App.Config, kind, id),
-            ("GET", "/api/workbench/copy") => WorkbenchCopyService.Preview(App.Config, kind, id,
-                account => WorkbenchCanControl(App.Config, account.Id)),
-            ("GET", "/api/workbench/run") => WorkbenchJobStatus(App.Config, id),
-            ("POST", "/api/workbench/save") when request != null => WorkbenchSave(App.Config, request),
-            ("POST", "/api/workbench/run") when request != null => WorkbenchStart(App.Config, request),
-            ("POST", "/api/workbench/delete") when request != null => WorkbenchDeleteAction(App.Config, request),
-            ("POST", "/api/workbench/copy") when request != null => WorkbenchCopy(App.Config, request),
+            ("GET", "/api/workbench") => WorkbenchList(App.Config, canWrite()),
+            ("GET", "/api/workbench/item") => WorkbenchItem(App.Config, kind, id, canWrite()),
+            ("GET", "/api/workbench/copy") => WorkbenchPreviewCopy(App.Config, kind, id, canWrite()),
+            ("GET", "/api/workbench/run") => WorkbenchJobStatus(App.Config, id, canWrite()),
+            ("POST", "/api/workbench/save") when request != null && canWrite() => WorkbenchSave(App.Config, request),
+            ("POST", "/api/workbench/run") when request != null && canWrite() => WorkbenchStart(App.Config, request, canWrite),
+            ("POST", "/api/workbench/delete") when request != null && canWrite() => WorkbenchDeleteAction(App.Config, request),
+            ("POST", "/api/workbench/copy") when request != null && canWrite() => WorkbenchCopy(App.Config, request),
+            ("POST", _) when request != null => WorkbenchError("当前账号没有此设备功能的权限"),
             _ => WorkbenchError("请求方式不匹配")
         }).Task.ConfigureAwait(false);
         if (response is WorkbenchCopyPreview or WorkbenchCopyResult)
             response = JsonSerializer.SerializeToElement(response, WorkbenchJson);
-        await WriteJson(ctx, response);
+        return response;
     }
 
     private static object WorkbenchError(string message) => new { ok = false, error = message, message };
 
     private static Account? WorkbenchAccount(AppConfig config, string? id)
-        => AccountScope.Accounts(config).FirstOrDefault(account => account.Id == id);
+    {
+        if (string.IsNullOrWhiteSpace(id) || id == QuickActionPlan.PrimaryId) return null;
+        var matches = config.Accounts.Where(account => string.Equals(account?.Id, id, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        return matches.Length == 1 && matches[0].Id == id && !string.IsNullOrWhiteSpace(matches[0].UserName) &&
+            AccountScope.IsAllowed(matches[0], config) ? matches[0] : null;
+    }
 
     private static bool WorkbenchCanControl(AppConfig config, string? id)
         => WorkbenchAccount(config, id) != null && config.Settings.IsRemoteControlEnabledFor(id);
 
+    private static Account? WorkbenchPrimary(AppConfig config, bool canWrite)
+        => canWrite && !AccountScope.OnlyAutomationAccounts(config) && PrimarySessionRemote.GetTarget() is { } primary
+            ? new Account { Id = primary.AccountId, UserName = primary.UserName, DisplayName = "主会话" } : null;
+
+    private static bool WorkbenchCanControlActionTarget(AppConfig config, string? id, bool canWrite)
+        => canWrite && (id == QuickActionPlan.PrimaryId ? WorkbenchPrimary(config, canWrite) != null
+            : WorkbenchCanControl(config, id));
+
+    private static string WorkbenchActionOwner(ActionItem action) => !string.IsNullOrWhiteSpace(action.AccountId)
+        ? action.AccountId : QuickActionPlan.Targets(action).FirstOrDefault() ?? "";
+
+    private static IEnumerable<string> WorkbenchActionTargetIds(ActionItem action)
+        => QuickActionPlan.Targets(action).Prepend(WorkbenchActionOwner(action)).Distinct(StringComparer.Ordinal);
+
+    private static bool WorkbenchCanAccessAction(AppConfig config, ActionItem action, bool canWrite, bool write = false)
+    {
+        if (write && !canWrite) return false;
+        if (!QuickActionPlan.IsBatch(action) && action.AccountId != QuickActionPlan.PrimaryId)
+            return write ? WorkbenchCanControlActionTarget(config, action.AccountId, canWrite)
+                : WorkbenchAccount(config, action.AccountId) != null;
+        if (QuickActionPlan.IsBatch(action) && action.Steps.Any(step =>
+            step == null || QuickActionPlan.IsBatch(step) || string.IsNullOrWhiteSpace(step.AccountId))) return false;
+        return WorkbenchActionTargetIds(action).All(id => id == QuickActionPlan.PrimaryId
+            ? WorkbenchPrimary(config, canWrite) != null : WorkbenchCanControl(config, id));
+    }
+
+    private static ActionItem? FindWorkbenchAction(AppConfig config, string? id)
+        => string.IsNullOrWhiteSpace(id) ? null : config.Actions.Where(action => action?.Id == id)
+            .Take(2).ToArray() is [var unique] ? unique : null;
+
+    private static WorkbenchCopyPreview WorkbenchPreviewCopy(AppConfig config, string kind, string id, bool canWrite)
+    {
+        var primary = kind == "action" ? WorkbenchPrimary(config, canWrite) : null;
+        return WorkbenchCopyService.Preview(config, kind, id, account => canWrite &&
+            (account.Id == primary?.Id || WorkbenchCanControl(config, account.Id)), primary);
+    }
+
     private static WorkbenchCopyResult WorkbenchCopy(AppConfig config, WorkbenchRequest request)
     {
+        var primary = request.Kind == "action" ? WorkbenchPrimary(config, true) : null;
         var result = WorkbenchCopyService.Copy(config, request.Kind ?? "", request.Id ?? "", request.AccountId ?? "",
-            request.Revision ?? "", request.ConfirmMultiple, account => WorkbenchCanControl(config, account.Id));
-        if (result.Ok && Application.Current.MainWindow is MainWindow window && window.LaunchView.IsVisible)
-            window.LaunchView.ReloadActions();
+            request.Revision ?? "", request.ConfirmMultiple,
+            account => account.Id == primary?.Id || WorkbenchCanControl(config, account.Id), primary);
+        if (result.Ok) RefreshWorkbenchActions();
         return result;
     }
 
-    private static object WorkbenchList(AppConfig config)
+    private static void RefreshWorkbenchActions()
     {
-        var accounts = AccountScope.Accounts(config).Where(account => !string.IsNullOrWhiteSpace(account.UserName)).ToArray();
+        if (Application.Current?.MainWindow is MainWindow window && window.LaunchView.IsVisible)
+            window.LaunchView.ReloadActions();
+    }
+
+    private static object WorkbenchList(AppConfig config, bool canWrite)
+    {
+        var accounts = AccountScope.Accounts(config).Where(account => WorkbenchAccount(config, account.Id) != null).ToArray();
+        var actionTargets = accounts.Select(account => new WorkbenchActionTarget(account.Id, account.Caption, account.UserName,
+            canWrite && WorkbenchCanControl(config, account.Id), false)).ToList();
+        if (WorkbenchPrimary(config, canWrite) is { } primary)
+            actionTargets.Add(new(primary.Id, primary.Caption, primary.UserName, true, true));
         var ids = accounts.Select(account => account.Id).ToHashSet();
         var now = DateTime.Now;
         var nodeTypes = Enum.GetValues<FlowNodeType>().Select(FlowNodeCatalog.Get).OfType<FlowNodeDef>()
@@ -118,11 +195,18 @@ public static partial class WebServer
         {
             ok = true,
             accounts = accounts.Select(account => new { id = account.Id, name = account.Caption, user = account.UserName,
-                canControl = config.Settings.IsRemoteControlEnabledFor(account.Id) }).ToArray(),
-            actions = config.Actions.Where(action => ids.Contains(action.AccountId)).Select(action => new
+                canControl = canWrite && WorkbenchCanControl(config, account.Id) }).ToArray(),
+            actionTargets = JsonSerializer.SerializeToElement(actionTargets, WorkbenchJson),
+            actions = config.Actions.Where(action => action != null && !string.IsNullOrWhiteSpace(action.Id))
+                .GroupBy(action => action.Id, StringComparer.Ordinal).Where(group => group.Count() == 1)
+                .Select(group => group.First()).Where(action => WorkbenchCanAccessAction(config, action, canWrite)).Select(action => new
             {
-                id = action.Id, accountId = action.AccountId, name = action.Name,
-                summary = action.Kind switch { ActionKind.Close => "关闭", ActionKind.Restart => "重启", _ => "启动" }
+                id = action.Id, accountId = WorkbenchActionOwner(action), name = action.Name,
+                targetIds = QuickActionPlan.Targets(action).ToArray(),
+                isBatch = QuickActionPlan.IsBatch(action), stepCount = QuickActionPlan.IsBatch(action) ? action.Steps.Count : 1,
+                canControl = WorkbenchCanAccessAction(config, action, canWrite, write: true),
+                summary = QuickActionPlan.IsBatch(action) ? $"{action.Steps.Count} 项任务" :
+                    action.Kind switch { ActionKind.Close => "关闭", ActionKind.Restart => "重启", _ => "启动" }
             }).ToArray(),
             automations = config.Automations.Where(flow => ids.Contains(flow.AccountId)).Select(flow =>
             {
@@ -138,7 +222,13 @@ public static partial class WebServer
 
     private static ActionDefinition EditableAction(ActionItem action) => new(action.Name, action.ExePath,
         action.Arguments, action.Kind, action.DelaySeconds, action.StopBgiFirst, action.CloseGenshin,
-        action.StopWaitSeconds, action.BgiQueueMode == BgiQueueMode.Off ? BgiQueueMode.Off : BgiQueueMode.Preempt, false);
+        action.StopWaitSeconds, action.BgiQueueMode == BgiQueueMode.Off ? BgiQueueMode.Off : BgiQueueMode.Preempt, false,
+        QuickActionPlan.IsBatch(action) ? action.Steps.Select(step => new ActionStepDefinition(step.AccountId, step.Name,
+            step.ExePath, step.Arguments, step.Kind, step.DelaySeconds, step.StopBgiFirst, step.CloseGenshin,
+            step.StopWaitSeconds, step.BgiQueueMode, step.ResumeAfterPreempt)).ToArray() : null);
+
+    private static string WorkbenchActionRevision(ActionItem action, ActionDefinition definition)
+        => QuickActionPlan.IsBatch(action) ? WorkbenchRevision(new { action.AccountId, definition }) : WorkbenchRevision(definition);
 
     private static FlowDefinition EditableFlow(AutomationFlow flow)
     {
@@ -149,25 +239,29 @@ public static partial class WebServer
     private static string WorkbenchRevision<T>(T definition)
         => Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(definition, WorkbenchJson)));
 
-    private static object WorkbenchItem(AppConfig config, string kind, string id)
+    private static object WorkbenchItem(AppConfig config, string kind, string id, bool canWrite)
     {
-        if (kind == "mojan") return WorkbenchMojanItem(config, id);
-        if (kind == "action" && config.Actions.FirstOrDefault(action => action.Id == id) is { } action &&
-            WorkbenchAccount(config, action.AccountId) != null)
-            return WorkbenchDetail(EditableAction(action));
+        if (kind == "mojan") return WorkbenchMojanItem(config, id, canWrite);
+        if (kind == "action" && FindWorkbenchAction(config, id) is { } action &&
+            WorkbenchCanAccessAction(config, action, canWrite))
+        {
+            var definition = EditableAction(action);
+            return WorkbenchDetail(definition, WorkbenchActionRevision(action, definition));
+        }
         if (kind == "automation" && config.Automations.FirstOrDefault(flow => flow.Id == id) is { } flow &&
             WorkbenchAccount(config, flow.AccountId) != null)
             return WorkbenchDetail(EditableFlow(flow));
         return WorkbenchError("项目不存在或账号不可用");
     }
 
-    private static object WorkbenchDetail<T>(T definition)
+    private static object WorkbenchDetail<T>(T definition, string? revision = null)
         => new { ok = true, item = JsonSerializer.SerializeToElement(definition, WorkbenchJson),
-            revision = WorkbenchRevision(definition) };
+            revision = revision ?? WorkbenchRevision(definition) };
 
     private static object WorkbenchSave(AppConfig config, WorkbenchRequest request)
     {
-        if (!WorkbenchCanControl(config, request.AccountId))
+        if (!(request.Kind == "action" ? WorkbenchCanControlActionTarget(config, request.AccountId, true)
+            : WorkbenchCanControl(config, request.AccountId)))
             return WorkbenchError("该账号未开启远控权限");
         if (request.Item.ValueKind != JsonValueKind.Object) return WorkbenchError("缺少编辑内容");
         try
@@ -185,58 +279,83 @@ public static partial class WebServer
 
     private static object WorkbenchSaveAction(AppConfig config, WorkbenchRequest request, ActionDefinition input)
     {
-        int index = string.IsNullOrEmpty(request.Id) ? -1 : config.Actions.FindIndex(action => action.Id == request.Id);
-        var old = index < 0 ? null : config.Actions[index];
-        if (!string.IsNullOrEmpty(request.Id) && (old == null || !WorkbenchCanControl(config, old.AccountId)))
+        var old = FindWorkbenchAction(config, request.Id);
+        if (!string.IsNullOrEmpty(request.Id) && (old == null || !WorkbenchCanAccessAction(config, old, true, write: true)))
             return WorkbenchError("动作不存在或账号未开启远控权限");
-        if (old != null && request.Revision != WorkbenchRevision(EditableAction(old)))
+        if (old != null && request.Revision != WorkbenchActionRevision(old, EditableAction(old)))
             return WorkbenchError("动作已在电脑端更新，请重新打开");
+        if (input.Steps == null && old != null && QuickActionPlan.IsBatch(old))
+            return WorkbenchError("请使用支持批量快捷动作的客户端编辑此动作");
 
         var name = input.Name?.Trim();
-        var path = input.ExePath?.Trim() ?? "";
         if (string.IsNullOrWhiteSpace(name) || name.Length > 128) return WorkbenchError("请输入 1–128 个字符的动作名称");
-        if (!Enum.IsDefined(input.Kind) || !Enum.IsDefined(input.BgiQueueMode) ||
-            input.DelaySeconds is < 0 or > 86400 || input.StopWaitSeconds is < 0 or > 86400)
-            return WorkbenchError("动作类型或等待时间无效");
-        if (input.Kind != ActionKind.Close && string.IsNullOrWhiteSpace(path))
-            return WorkbenchError("请输入电脑上的程序路径");
-
         var action = new ActionItem
         {
             Id = old?.Id ?? Guid.NewGuid().ToString("N"), AccountId = request.AccountId!, Name = name,
-            ExePath = path, Arguments = input.Arguments ?? "", Kind = input.Kind,
+            ExePath = input.ExePath?.Trim() ?? "", Arguments = input.Arguments ?? "", Kind = input.Kind,
             DelaySeconds = input.DelaySeconds, StopBgiFirst = input.StopBgiFirst, CloseGenshin = input.CloseGenshin,
-            StopWaitSeconds = input.StopWaitSeconds,
-            BgiQueueMode = input.BgiQueueMode == BgiQueueMode.Off ? BgiQueueMode.Off : BgiQueueMode.Preempt,
-            LegacySchedule = old?.LegacySchedule
+            StopWaitSeconds = input.StopWaitSeconds, BgiQueueMode = input.BgiQueueMode, LegacySchedule = old?.LegacySchedule
         };
-        if (action.BgiQueueMode != BgiQueueMode.Off)
+        if (input.Steps is { } steps)
         {
-            if (!ActionService.TryGetBgiQueueTask(action, out _, out var groups))
-                return WorkbenchError("茶包助手接口需要选择 BetterGI，并指定具体的一条龙或配置组。");
-            if (groups.Length > 1)
-                return WorkbenchError("茶包助手接口只支持一个配置组。");
+            if (steps.Length == 0) return WorkbenchError("请至少添加一项任务");
+            for (int i = 0; i < steps.Length; i++)
+            {
+                var step = steps[i];
+                if (step == null || !WorkbenchCanControlActionTarget(config, step.AccountId, true))
+                    return WorkbenchError($"第 {i + 1} 项任务的目标未开启远控权限");
+                var task = new ActionItem
+                {
+                    AccountId = step.AccountId, Name = step.Name?.Trim() ?? "", ExePath = step.ExePath?.Trim() ?? "",
+                    Arguments = step.Arguments ?? "", Kind = step.Kind, DelaySeconds = step.DelaySeconds,
+                    StopBgiFirst = step.StopBgiFirst, CloseGenshin = step.CloseGenshin, StopWaitSeconds = step.StopWaitSeconds,
+                    BgiQueueMode = step.BgiQueueMode, ResumeAfterPreempt = step.ResumeAfterPreempt
+                };
+                if (task.Name.Length == 0) task.Name = task.Kind switch { ActionKind.Close => "关闭", ActionKind.Restart => "重启", _ => "启动" };
+                if (task.Name.Length > 128) return WorkbenchError($"第 {i + 1} 项任务的名称超过 128 个字符");
+                if (ValidateWorkbenchActionTask(task, requirePath: true) is { } error)
+                    return WorkbenchError($"第 {i + 1} 项任务：{error}");
+                action.Steps.Add(task);
+            }
         }
-        if (index < 0) config.Actions.Add(action); else config.Actions[index] = action;
+        else
+        {
+            if (ValidateWorkbenchActionTask(action, requirePath: action.AccountId == QuickActionPlan.PrimaryId) is { } error)
+                return WorkbenchError(error);
+            if (action.BgiQueueMode != BgiQueueMode.Off) action.BgiQueueMode = BgiQueueMode.Preempt;
+        }
+        if (old == null) config.Actions.Add(action); else config.Actions[config.Actions.IndexOf(old)] = action;
         ConfigStore.Save(config);
+        RefreshWorkbenchActions();
         return new { ok = true, id = action.Id, message = "快捷动作已保存" };
+    }
+
+    private static string? ValidateWorkbenchActionTask(ActionItem task, bool requirePath)
+    {
+        if (!Enum.IsDefined(task.Kind) || !Enum.IsDefined(task.BgiQueueMode) ||
+            task.DelaySeconds is < 0 or > 86400 || task.StopWaitSeconds is < 0 or > 86400)
+            return "动作类型或等待时间无效";
+        if ((requirePath || task.Kind != ActionKind.Close) && task.ExePath.Length == 0)
+            return "请输入电脑上的程序路径";
+        if (task.BgiQueueMode == BgiQueueMode.Off) return null;
+        if (!ActionService.TryGetBgiQueueTask(task, out _, out var groups))
+            return "茶包助手接口需要选择 BetterGI，并指定具体的一条龙或配置组。";
+        return groups.Length > 1 ? "茶包助手接口只支持一个配置组。" : null;
     }
 
     private static object WorkbenchDeleteAction(AppConfig config, WorkbenchRequest request)
     {
         if (request.Kind != "action") return WorkbenchError("此入口仅支持删除快捷动作");
-        if (!WorkbenchCanControl(config, request.AccountId))
-            return WorkbenchError("该账号未开启远控权限");
-
-        var action = config.Actions.FirstOrDefault(action => action.Id == request.Id && action.AccountId == request.AccountId);
-        if (action == null) return WorkbenchError("快捷动作不存在或所属账号已变更");
-        if (request.Revision != WorkbenchRevision(EditableAction(action)))
+        var action = FindWorkbenchAction(config, request.Id);
+        if (action == null || WorkbenchActionOwner(action) != request.AccountId ||
+            !WorkbenchCanAccessAction(config, action, true, write: true))
+            return WorkbenchError("快捷动作不存在或目标账号未开启远控权限");
+        if (request.Revision != WorkbenchActionRevision(action, EditableAction(action)))
             return WorkbenchError("快捷动作已在电脑端更新，请重新确认");
 
         config.Actions.Remove(action);
         ConfigStore.Save(config);
-        if (Application.Current.MainWindow is MainWindow window && window.LaunchView.IsVisible)
-            window.LaunchView.ReloadActions();
+        RefreshWorkbenchActions();
         return new { ok = true, message = "快捷动作已删除" };
     }
 
@@ -284,7 +403,7 @@ public static partial class WebServer
         {
             if (node.Type == FlowNodeType.ActRunAction &&
                 FlowActionBinding.Resolve(node, flow.AccountId, config, out _, out _) is { } action &&
-                !WorkbenchCanControl(config, action.AccountId)) return false;
+                !WorkbenchCanAccessAction(config, action, true, write: true)) return false;
             var username = node.Get("user");
             if (!string.IsNullOrWhiteSpace(username) && !AccountScope.Accounts(config).Any(account =>
                 string.Equals(SessionService.BareName(account.UserName), SessionService.BareName(username),
@@ -293,22 +412,29 @@ public static partial class WebServer
         return true;
     }
 
-    private static object WorkbenchStart(AppConfig config, WorkbenchRequest request)
+    private static object WorkbenchStart(AppConfig config, WorkbenchRequest request, Func<bool> canWrite)
     {
+        if (request.Kind == "action")
+        {
+            var action = FindWorkbenchAction(config, request.Id);
+            if (action == null || WorkbenchActionOwner(action) != request.AccountId ||
+                !WorkbenchCanAccessAction(config, action, true, write: true))
+                return WorkbenchError("快捷动作不存在或目标账号未开启远控权限");
+            var definition = JsonSerializer.SerializeToUtf8Bytes(action, WorkbenchJson);
+            var snapshot = JsonSerializer.Deserialize<ActionItem>(definition, WorkbenchJson)!;
+            return QueueWorkbenchJob(request, next => RunWorkbenchJobAsync(config, next, snapshot, null, canWrite, definition),
+                WorkbenchActionTargetIds(snapshot).ToArray());
+        }
         if (!WorkbenchCanControl(config, request.AccountId)) return WorkbenchError("该账号未开启远控权限");
-        if (request.Kind == "mojan") return WorkbenchStartMojan(config, request);
-        var action = request.Kind == "action" ? config.Actions.FirstOrDefault(item => item.Id == request.Id &&
-            item.AccountId == request.AccountId) : null;
+        if (request.Kind == "mojan") return WorkbenchStartMojan(config, request, canWrite);
         var flow = request.Kind == "automation" ? config.Automations.FirstOrDefault(item => item.Id == request.Id &&
             item.AccountId == request.AccountId) : null;
-        if (action == null && flow == null) return WorkbenchError("要运行的项目已删除或账号已变更");
-        if (flow != null && !WorkbenchCanControlFlow(config, flow))
-            return WorkbenchError("流程包含未开启远控权限的目标账号");
-
-        return QueueWorkbenchJob(request, next => RunWorkbenchJobAsync(config, next, action, flow));
+        if (flow == null) return WorkbenchError("要运行的项目已删除或账号已变更");
+        if (!WorkbenchCanControlFlow(config, flow)) return WorkbenchError("流程包含未开启远控权限的目标账号");
+        return QueueWorkbenchJob(request, next => RunWorkbenchJobAsync(config, next, null, flow, canWrite));
     }
 
-    private static object QueueWorkbenchJob(WorkbenchRequest request, Func<WorkbenchJob, Task> run)
+    private static object QueueWorkbenchJob(WorkbenchRequest request, Func<WorkbenchJob, Task> run, string[]? actionTargetIds = null)
     {
         lock (WorkbenchRunGate)
         {
@@ -321,28 +447,38 @@ public static partial class WebServer
                 job.Result == null && job.Kind == request.Kind && job.ItemId == request.Id && job.AccountId == request.AccountId);
             if (pending != null) return new { ok = true, runId = pending.Id, message = "正在运行" };
 
-            var next = new WorkbenchJob(Guid.NewGuid().ToString("N"), request.Kind!, request.Id!, request.AccountId!);
+            var next = new WorkbenchJob(Guid.NewGuid().ToString("N"), request.Kind!, request.Id!, request.AccountId!, actionTargetIds);
             WorkbenchJobs[next.Id] = next;
             _ = Task.Run(() => run(next));
             return new { ok = true, runId = next.Id, message = "已开始执行" };
         }
     }
 
-    private static async Task RunWorkbenchJobAsync(AppConfig config, WorkbenchJob job, ActionItem? action, AutomationFlow? flow)
+    private static async Task RunWorkbenchJobAsync(AppConfig config, WorkbenchJob job, ActionItem? action, AutomationFlow? flow,
+        Func<bool> canWrite, byte[]? actionDefinition = null)
     {
         WorkbenchResult result;
         try
         {
             if (action != null)
             {
-                var execution = await ActionService.ExecuteAsync(action, config).ConfigureAwait(false);
-                result = new(execution.Ok, execution.Message, []);
+                bool Authorized() => Application.Current.Dispatcher.Invoke(() => canWrite() &&
+                    ReferenceEquals(config, App.Config) && FindWorkbenchAction(config, job.ItemId) is { } current &&
+                    WorkbenchCanAccessAction(config, current, true, write: true) &&
+                    JsonSerializer.SerializeToUtf8Bytes(current, WorkbenchJson).AsSpan().SequenceEqual(actionDefinition));
+                var execution = await ActionService.ExecuteQuickActionAsync(action, config, authorize: Authorized).ConfigureAwait(false);
+                var lines = QuickActionPlan.IsBatch(action)
+                    ? execution.Message.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries) : [];
+                result = lines.Length > 1 ? new(execution.Ok,lines[0],lines[1..]) : new(execution.Ok,execution.Message,[]);
             }
             else
             {
                 var sessions = SessionService.FilterUsers(await SessionService.QueryAsync().ConfigureAwait(false));
-                var account = WorkbenchAccount(config, job.AccountId);
-                string reason = "目标账号已移除";
+                var account = await Application.Current.Dispatcher.InvokeAsync(() => canWrite() &&
+                    ReferenceEquals(config, App.Config) && WorkbenchCanControl(config, job.AccountId) &&
+                    config.Automations.Contains(flow!) && WorkbenchCanControlFlow(config, flow!)
+                    ? WorkbenchAccount(config, job.AccountId) : null).Task.ConfigureAwait(false);
+                string reason = "目标账号或远控权限已变更";
                 var target = account == null ? null : ActionService.Resolve(account, sessions, config, out reason);
                 if (target == null) result = new(false, reason, []);
                 else
@@ -367,9 +503,11 @@ public static partial class WebServer
         job.Result = result;
     }
 
-    private static object WorkbenchJobStatus(AppConfig config, string id)
+    private static object WorkbenchJobStatus(AppConfig config, string id, bool canWrite)
     {
-        if (!WorkbenchJobs.TryGetValue(id, out var job) || !WorkbenchCanControl(config, job.AccountId))
+        if (!WorkbenchJobs.TryGetValue(id, out var job) || (job.ActionTargetIds is { } targets
+            ? !targets.All(target => WorkbenchCanControlActionTarget(config, target, canWrite))
+            : !WorkbenchCanControl(config, job.AccountId)))
             return new { ok = false, finished = true, message = "执行记录已失效或账号未开启远控权限" };
         var result = job.Result;
         if (result == null) return new { ok = true, finished = false, message = "正在运行" };
@@ -399,7 +537,7 @@ public static partial class WebServer
             && targets.DistinctBy(account => account.Id).Count() == targets.Length ? targets : [];
     }
 
-    private static object WorkbenchMojanItem(AppConfig config, string id)
+    private static object WorkbenchMojanItem(AppConfig config, string id, bool canWrite)
     {
         if (DesktopPlugins.Mojan is not SoulLink.Plugins.IMojanWorkbenchPlugin plugin) return MojanPluginUnavailable();
         var username = WorkbenchMojanUser(config, id);
@@ -408,6 +546,7 @@ public static partial class WebServer
         if (WorkbenchPlanBatch(plugin) == null || detail is not JsonElement value ||
             !value.TryGetProperty("item", out var item) || !value.TryGetProperty("revision", out var revision))
             return detail;
+        if (!canWrite) return new { ok = true, item, revision };
         var targets = WorkbenchCanControl(config, id) ? WorkbenchPlanTargets(config) : [];
         return new { ok = true, item, revision, planAccounts = targets.Select(account => new { account.Id, label = account.Caption }) };
     }
@@ -430,7 +569,7 @@ public static partial class WebServer
         return plugin.SaveWorkbench(username, request.Item, request.Revision);
     }
 
-    private static object WorkbenchStartMojan(AppConfig config, WorkbenchRequest request)
+    private static object WorkbenchStartMojan(AppConfig config, WorkbenchRequest request, Func<bool> canWrite)
     {
         var activation = DesktopPlugins.Activation;
         if (DesktopPlugins.Mojan is not SoulLink.Plugins.IMojanWorkbenchPlugin plugin || activation == null ||
@@ -442,14 +581,14 @@ public static partial class WebServer
             return WorkbenchError("未知的莫酱操作");
         var operation = value.GetString();
         if (operation is not ("login" or "disconnect" or "logout" or "online" or "offline" or "update-js")) return WorkbenchError("未知的莫酱操作");
-        return QueueWorkbenchJob(request, job => RunWorkbenchMojanJobAsync(job, username, operation, plugin, activation));
+        return QueueWorkbenchJob(request, job => RunWorkbenchMojanJobAsync(job, username, operation, plugin, activation, canWrite));
     }
 
     private static async Task RunWorkbenchMojanJobAsync(WorkbenchJob job, string username, string operation,
-        SoulLink.Plugins.IMojanWorkbenchPlugin plugin, object activation)
+        SoulLink.Plugins.IMojanWorkbenchPlugin plugin, object activation, Func<bool> canWrite)
     {
         var result = new WorkbenchResult(false, "账号、插件或远控权限已变更", []);
-        bool CanRun() => Application.Current.Dispatcher.Invoke(() =>
+        bool CanRun() => Application.Current.Dispatcher.Invoke(() => canWrite() &&
             ReferenceEquals(activation, DesktopPlugins.Activation) &&
             WorkbenchCanControl(App.Config, job.AccountId) &&
             string.Equals(WorkbenchMojanUser(App.Config, job.AccountId), username, StringComparison.OrdinalIgnoreCase));

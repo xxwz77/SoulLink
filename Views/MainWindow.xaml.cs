@@ -76,9 +76,13 @@ namespace SoulLink.Views
                 new(DesktopPlugins.RouteUploadId, "routeupload", UploadRouteTab, RouteUploadHost)
             ];
             DesktopPlugins.Changed += RefreshRouteModules;
+            DesktopPlugins.Changed += RefreshMiyousheModules;
             Closed += (_, _) =>
             {
                 DesktopPlugins.Changed -= RefreshRouteModules;
+                DesktopPlugins.Changed -= RefreshMiyousheModules;
+                MiyousheModuleView.OnPageDeactivated();
+                MessageCenterView.SetActive(false);
                 foreach (var module in _routeModules) module.Detach();
             };
             RefreshRouteModules();
@@ -87,9 +91,12 @@ namespace SoulLink.Views
             _pages["sessions"] = PageSessions;
             _pages["procs"] = PageProcs;
             _pages["cli"] = PageCli;
+            _pages["miyoushe"] = PageMiyoushe;
+            _pages["messages"] = PageMessages;
             _pages["plugins"] = PagePluginRepository;
             _pages["feedback"] = PageFeedback;
             _pages["settings"] = PageSettings;
+            RefreshMiyousheModules();
 
             var state = ConfigStore.LoadState();
             if (state.Width > 900 && state.Height > 600)
@@ -112,12 +119,15 @@ namespace SoulLink.Views
             UpdateRemoteTitleAccount();
 
             _activeUpdateEndpoint = CloudUpdater.ConfiguredUpdateEndpoint;
+            _activeExperimentalUpdates = CloudUpdater.IncludesExperimentalUpdates;
             CloudUpdater.ReleaseAnnounced += OnReleaseAnnounced;
             RemoteLink.UpdateEndpointChanged += OnUpdateEndpointChanged;
+            DesktopPlugins.Changed += OnUpdateEndpointChanged;
             Closed += (_, __) =>
             {
                 CloudUpdater.ReleaseAnnounced -= OnReleaseAnnounced;
                 RemoteLink.UpdateEndpointChanged -= OnUpdateEndpointChanged;
+                DesktopPlugins.Changed -= OnUpdateEndpointChanged;
                 _updateCheck?.Lifetime.Cancel();
                 PluginRepositoryView.OnPageDeactivated();
             };
@@ -169,6 +179,8 @@ namespace SoulLink.Views
             // ★ 3.3.49：自动化「会话操作」执行器桥接 —— 由控制台页真正掌握 RDP 控件。
             Services.FlowRunner.SessionOpBridge =
                 (user, kind, wait) => ConsoleView.RunSessionOpAsync(user, kind, wait);
+            ModuleMessaging.SessionOperation = (id,user,start,authorize) => ConsoleView.RunSessionOpAsync(user,
+                start ? FlowRunner.SessionOpKind.Login : FlowRunner.SessionOpKind.Logoff, 0, id, authorize);
 
             UpdateMaxGlyph();
             Microsoft.Win32.SystemEvents.UserPreferenceChanged += (_, __) =>
@@ -288,7 +300,8 @@ namespace SoulLink.Views
                 _fsNavRailVisibility = NavRail.Visibility;
                 _fsNavWasCollapsed = _navCollapsed;
 
-                if (!_navCollapsed) SetNavCollapsed(true, "进入全屏");
+                if (!_navCollapsed || _navDockedInOverlay)
+                    SetNavCollapsed(true, "进入全屏", animateTransition: false);
 
                 ChromeGrid.Margin = new Thickness(0);
                 TitleRow.Height = new GridLength(0);
@@ -307,7 +320,7 @@ namespace SoulLink.Views
                 NavColumn.Width = _fsNavWidth;
                 NavRail.Visibility = _fsNavRailVisibility;
 
-                if (!_fsNavWasCollapsed) SetNavCollapsed(false, "退出全屏");
+                if (!_fsNavWasCollapsed) SetNavCollapsed(false, "退出全屏", animateTransition: false);
             }
         }
 
@@ -598,12 +611,13 @@ namespace SoulLink.Views
 
         // ── 云端更新 ────────────────────────────────────────────────
         // 并行的主动检查和发布通知共用一条清单请求。
-        private sealed record PendingUpdateCheck(Uri? Endpoint, CancellationTokenSource Lifetime,
+        private sealed record PendingUpdateCheck(Uri? Endpoint, bool IncludeExperimental, CancellationTokenSource Lifetime,
             Task<CloudUpdater.Manifest?> Result);
 
         private PendingUpdateCheck? _updateCheck;
         private ReleaseNotesWindow? _updateWindow;
         private Uri? _activeUpdateEndpoint;
+        private bool _activeExperimentalUpdates;
         private bool _updateChecked;
         private CloudUpdater.Manifest? _checkedRelease;
         private readonly HashSet<string> _notifiedUpdateVersions = new(StringComparer.Ordinal);
@@ -627,18 +641,20 @@ namespace SoulLink.Views
         private async Task<CloudUpdater.Manifest?> CheckUpdateAsync()
         {
             var endpoint = CloudUpdater.ConfiguredUpdateEndpoint;
-            if (_updateCheck == null || _updateCheck.Endpoint != endpoint)
+            var includeExperimental = CloudUpdater.IncludesExperimentalUpdates;
+            if (_updateCheck == null || _updateCheck.Endpoint != endpoint || _updateCheck.IncludeExperimental != includeExperimental)
             {
                 _updateCheck?.Lifetime.Cancel();
                 var lifetime = new CancellationTokenSource();
-                _updateCheck = new PendingUpdateCheck(endpoint, lifetime,
-                    CloudUpdater.FetchLatestReleaseAsync(endpoint, lifetime.Token));
+                _updateCheck = new PendingUpdateCheck(endpoint, includeExperimental, lifetime,
+                    CloudUpdater.FetchLatestReleaseAsync(endpoint, includeExperimental, lifetime.Token));
             }
             var check = _updateCheck;
             try
             {
                 var release = await check.Result;
-                if (endpoint != CloudUpdater.ConfiguredUpdateEndpoint) return null;
+                if (endpoint != CloudUpdater.ConfiguredUpdateEndpoint ||
+                    includeExperimental != CloudUpdater.IncludesExperimentalUpdates) return null;
                 if (ReferenceEquals(_updateCheck, check))
                 {
                     _updateChecked = true;
@@ -663,8 +679,10 @@ namespace SoulLink.Views
             _ = Dispatcher.BeginInvoke(new Action(() =>
             {
                 var source = CloudUpdater.ConfiguredUpdateEndpoint;
-                if (_activeUpdateEndpoint == source) return;
+                var includeExperimental = CloudUpdater.IncludesExperimentalUpdates;
+                if (_activeUpdateEndpoint == source && _activeExperimentalUpdates == includeExperimental) return;
                 _activeUpdateEndpoint = source;
+                _activeExperimentalUpdates = includeExperimental;
                 _updateChecked = false;
                 _checkedRelease = null;
                 _updateCheck?.Lifetime.Cancel();
@@ -682,7 +700,8 @@ namespace SoulLink.Views
 
         private async Task VerifyAnnouncedReleaseAsync(Uri endpoint, Version version)
         {
-            if (endpoint != CloudUpdater.ConfiguredUpdateEndpoint || HasVerifiedAnnouncement(_checkedRelease, endpoint, version)) return;
+            if (endpoint != CloudUpdater.ConfiguredUpdateEndpoint || version.Build > 0 && !CloudUpdater.IncludesExperimentalUpdates ||
+                HasVerifiedAnnouncement(_checkedRelease, endpoint, version)) return;
             try
             {
                 bool joinedExistingCheck = _updateCheck?.Endpoint == endpoint;
@@ -695,7 +714,8 @@ namespace SoulLink.Views
         }
 
         private static bool HasVerifiedAnnouncement(CloudUpdater.Manifest? release, Uri endpoint, Version version)
-            => release != null && release.UpdateEndpoint == endpoint && Version.Parse(release.Version) >= version;
+            => release != null && release.UpdateEndpoint == endpoint &&
+                CloudUpdater.IsEligible(release, CloudUpdater.IncludesExperimentalUpdates) && Version.Parse(release.Version) >= version;
 
         /// <summary>把版本号标记为「有更新」。不暴露任何发布地址。</summary>
         private void ApplyUpdateBadge(string? version)
@@ -1170,7 +1190,7 @@ namespace SoulLink.Views
             _navAnimationSync.Start();
         }
 
-        private void SetNavCollapsed(bool collapsed, string reason)
+        private void SetNavCollapsed(bool collapsed, string reason, bool animateTransition = true)
         {
             if (_navStartupLayout) return;
             CancelHideTimer();
@@ -1197,7 +1217,13 @@ namespace SoulLink.Views
                 double currentWidth = NavRail.ActualWidth > 0 ? NavRail.ActualWidth : target;
                 NavRail.BeginAnimation(FrameworkElement.WidthProperty, null);
                 NavRail.Width = target;
-                bool animate = _autoHide && !ThemeManager.AnimationsDisabled;
+                if (!animateTransition)
+                {
+                    _navTransitionVersion++;
+                    _navAnimationSync?.Stop();
+                    _navOverlayHidePending = false;
+                }
+                bool animate = animateTransition && _autoHide && !ThemeManager.AnimationsDisabled;
                 if (animate && Math.Abs(currentWidth - target) > .5)
                 {
                     var animation = new DoubleAnimation(currentWidth, target, TimeSpan.FromMilliseconds(160))
@@ -1216,6 +1242,13 @@ namespace SoulLink.Views
                     {
                         _navOverlayWindow?.ShowOverlay(target, SideNavHost.ActualHeight);
                         _navOverlayWindow?.BringToFront();
+                        if (!animateTransition)
+                            Dispatcher.InvokeAsync(() =>
+                            {
+                                if (_chromeFullscreen || _navCollapsed || !_navDockedInOverlay) return;
+                                NavHomeHost.Height = SideNavHost.ActualHeight;
+                                _navOverlayWindow?.UpdateOverlaySize(target, SideNavHost.ActualHeight);
+                            }, DispatcherPriority.Loaded);
                     }
                 }
 
@@ -1246,7 +1279,7 @@ namespace SoulLink.Views
             var vis = _navTextVisible ? Visibility.Visible : Visibility.Collapsed;
             foreach (var label in new[]
             {
-                NavTextOverview, NavTextConsole, NavTextRemote, NavTextDataCenter, NavTextUpdate,
+                NavTextOverview, NavTextConsole, NavTextRemote, NavTextMiyoushe, NavTextMessages, NavTextUpdate,
                 NavTextProcs, NavTextSessions, NavTextCli, NavTextPluginRepository, NavTextFeedback, NavTextSettings
             })
                 label.Visibility = vis;
@@ -1458,14 +1491,40 @@ namespace SoulLink.Views
         }
 
         /// <summary>切页：只改 Visibility + 高亮图标，不重建页面。</summary>
+        private void RefreshMiyousheModules()
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                if (!Dispatcher.HasShutdownStarted) _ = Dispatcher.InvokeAsync(RefreshMiyousheModules);
+                return;
+            }
+            ExperimentalBadge.Visibility = ExperimentalModule.Enabled ? Visibility.Visible : Visibility.Collapsed;
+            RefreshModuleNavigation();
+            NavMessages.Visibility = MessageCenterPage.Available ? Visibility.Visible : Visibility.Collapsed;
+            if (_activePage == "messages")
+            {
+                if (MessageCenterPage.Available) MessageCenterView.Refresh();
+                else SetActivePage("overview");
+            }
+            bool available = MiyousheModules.AnyEnabled;
+            NavMiyoushe.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
+            if (_activePage != "miyoushe") return;
+            if (available) MiyousheModuleView.RefreshModules();
+            else SetActivePage("overview");
+        }
+
         private void SetActivePage(string tag, string? accountId = null)
         {
             if (tag == "automation") tag = "launch";
+            if (tag == "messages" && !MessageCenterPage.Available) return;
+            if (tag == "miyoushe" && !MiyousheModules.AnyEnabled) return;
             if (Array.Find(_routeModules, module => module.Page == tag) is { } route &&
                 DesktopPlugins.GetActive(route.Id) == null) tag = "update";
             if (!_pages.ContainsKey(tag)) return;
 
+            if (tag != "messages" && _activePage == "messages") MessageCenterView.SetActive(false);
             if (tag != "overview" && _activePage == "overview") OverviewView.OnPageDeactivated();
+            if (tag != "miyoushe" && _activePage == "miyoushe") MiyousheModuleView.OnPageDeactivated();
             if (tag != "datacenter" && _activePage == "datacenter") DataCenterView.OnPageDeactivated();
             if (tag != "feedback" && _activePage == "feedback") FeedbackView.OnPageDeactivated();
             if (tag != "settings" && _activePage == "settings") SettingsView.OnPageDeactivated();
@@ -1515,6 +1574,8 @@ namespace SoulLink.Views
                     ConsoleView.Activate();
                     ConsoleView.OnPageActivated();
                     break;
+                case "messages": MessageCenterView.SetActive(true); break;
+                case "miyoushe": MiyousheModuleView.OnPageActivated(); break;
                 case "datacenter": DataCenterView.OnPageActivated(accountId); break;
                 case "launch": LaunchView.Activate(accountId); break;
                 case "remote": RemoteView.ReloadAsync(); break;
@@ -1575,6 +1636,18 @@ namespace SoulLink.Views
                 _legacyProfileEditor = null;
             };
             editor.Show();
+        }
+
+        internal void NavigateToMessages(string module)
+        {
+            SetActivePage("messages");
+            if (_activePage == "messages") MessageCenterView.Select(module);
+        }
+
+        internal void NavigateToMiyoushe(string region)
+        {
+            SetActivePage("miyoushe");
+            if (_activePage == "miyoushe") MiyousheModuleView.SelectRegion(region);
         }
 
         internal void NavigateToAccountData(string accountId) => SetActivePage("datacenter", accountId);

@@ -1,0 +1,22 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Version>1.0.1</Version>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)*.cs" />
+    <Reference Include="SoulLink">
+      <HintPath>$(SoulLinkHostAssembly)</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+  <Target Name="RequireSoulLinkHostAssembly" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="'$(SoulLinkHostAssembly)' == '' or !Exists('$(SoulLinkHostAssembly)')"
+           Text="Set SoulLinkHostAssembly to the path of a built SoulLink.dll." />
+  </Target>
+</Project>

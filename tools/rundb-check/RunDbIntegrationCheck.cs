@@ -1,8 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
 using System.Reflection;
+using System.Text.Json;
 using System.Threading;
+using Microsoft.Data.Sqlite;
 using SoulLink;
 using SoulLink.Models;
 using SoulLink.Services;
@@ -42,6 +48,14 @@ public static class RunDbIntegrationCheck
         try
         {
             if (mode == "missing-log") return MissingLog();
+            if (mode == "incremental-log") return IncrementalLog();
+            if (mode == "incremental-commit") return IncrementalCommit();
+            if (mode == "archive-routes") return ArchiveRoutes();
+            if (mode == "db-lifecycle") return DbLifecycle();
+            if (mode == "data-center-load") return DataCenterLoad.RunAsync(args.Length > 1 ? int.Parse(args[1]) : 960).GetAwaiter().GetResult();
+            if (mode == "log-pagination") return DataCenterLoad.CheckLogPaginationAsync().GetAwaiter().GetResult();
+            if (mode == "binding-access") return BindingAccess();
+            if (mode == "web-access") return WebAccess(args.ElementAtOrDefault(1));
             if (mode == "hostonly") return HostOnly();
             if (mode == "feed") return Feed(args[1], args[2],
                 args.Length > 3 && args[3].Equals("expectPicks", StringComparison.OrdinalIgnoreCase));
@@ -55,6 +69,53 @@ public static class RunDbIntegrationCheck
             Console.WriteLine("EXCEPTION: " + ex);
             return 3;
         }
+    }
+
+    static int ArchiveRoutes()
+    {
+        var root = Directory.CreateTempSubdirectory("SoulLink-ArchiveRoutes-");
+        Environment.SetEnvironmentVariable("SOULLINK_DATA_DIR", root.FullName);
+        Environment.SetEnvironmentVariable("SOULLINK_CONFIG", Path.Combine(root.FullName, "config.json"));
+        const string run = "historic", user = "archive-user", date = "2026-12-01", file = "better-genshin-impact20261201.log";
+        var start = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.FromHours(8)).ToUnixTimeMilliseconds();
+        RunRecordStore.AddRun(new() { Account=user, GroupName="档案路线验证", RunId=run, StartAtMs=start, EndAtMs=start+100_000,
+            SrcFileStart=file, SrcFileEnd=file, StartDay=date, EndDay=date, State="Finished" });
+        RunRecordStore.AddRoute(new() { RunId=run, RouteId="keep-id", Name="A.json", Kind="route",
+            StartAtMs=start+1_000, SrcFile=file, State="Running", PickCount=7 });
+        RunRecordStore.AddRoute(new() { RunId=run, RouteId="conflict", Name="other.json", Kind="route",
+            StartAtMs=start+32_000, EndAtMs=start+38_000, SrcFile=file, State="Finished" });
+        var raw = new List<RawEvent>();
+        void Line(int second, string tag, string message) => raw.Add(new() { Account=user,
+            SrcFile=file, SourceDay=date, TsMs=start+1000*second, RawId="line-"+second, LineOffset=second,
+            Anchor=tag, RawText=message });
+        void Map(int begins, int ends, string name)
+        {
+            Line(begins,"map_tracking",$"→ 开始执行地图追踪任务: \"{name}.json\"");
+            Line(ends,"script_end",$"→ 脚本执行结束: \"{name}.json\"");
+        }
+        Line(1,"route_start","进入路线循环 count=1 route=\"A.json\"");
+        Map(2,10,"A"); Map(11,20,"B"); Map(31,39,"C");
+        Line(41,"map_tracking","→ 开始执行地图追踪任务: \"unclosed.json\"");
+        Line(45,"script_end","→ 脚本执行结束: \"different.json\"");
+        RunRecordStore.AddRawEvents(raw);
+        RunRecordStore.FlushAsync().GetAwaiter().GetResult();
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder {
+            DataSource=RunRecordStore.DatabasePath, Pooling=false }.ToString()))
+        {
+            db.Open();
+            using var old = db.CreateCommand(); old.CommandText="PRAGMA user_version=1"; old.ExecuteNonQuery();
+            BgiRouteArchiveRepair.Upgrade(db);
+            BgiRouteArchiveRepair.Upgrade(db);
+        }
+        var routes = RunRecordStore.QueryRoutesAsync(run).GetAwaiter().GetResult();
+        Check(routes.Any(r => r.RouteId=="keep-id" && r.EndAtMs==start+10_000 && r.PickCount==7),
+            "legacy open route closed without changing its ID or picks");
+        Check(routes.Any(r => r.RouteId==RunRecordStore.MakeRouteId(run,"route","B.json",start+11_000) &&
+            r.EndAtMs==start+20_000), "missing, fully witnessed execution recovered");
+        Check(routes.Count==3, "conflicting, mismatched and duplicate executions excluded");
+        RunRecordStore.ShutdownAsync().GetAwaiter().GetResult();
+        root.Delete(recursive: true);
+        return fails;
     }
 
     // ── ① 宿主启动 + 配置归一 ───────────────────────────────────────
@@ -86,6 +147,8 @@ public static class RunDbIntegrationCheck
             var first = BgiLogCenter.Snapshot(acc.Id);
             Check(first?.LogFile == log && first.Cursor == new FileInfo(log).Length && first.Tail.Count == 1, "recovered file parsed to EOF");
             File.Delete(log);
+            // The live reader finishes its queued write before detaching the deleted source on the next tick.
+            RunRecordStore.FlushAsync().GetAwaiter().GetResult();
             Tick();
             Check(BgiLogCenter.Snapshot(acc.Id)?.LogFile == "", "deletion detaches active file");
             File.WriteAllText(log, "[02:03:04] [INF] new file prefix\n[02:03:05] [INF] new file suffix\n");
@@ -101,6 +164,225 @@ public static class RunDbIntegrationCheck
         {
             BgiLogCenter.StopServiceTick();
             BgiLogCenter.Clear();
+            try { root.Delete(true); } catch (IOException) { Console.WriteLine("temp fixture: " + root.FullName); }
+        }
+    }
+
+    static int IncrementalLog()
+    {
+        var root = Directory.CreateTempSubdirectory("SoulLink-Ingest-Integration-");
+        Environment.SetEnvironmentVariable("SOULLINK_DATA_DIR", root.FullName);
+        Environment.SetEnvironmentVariable("SOULLINK_CONFIG", Path.Combine(root.FullName, "config.json"));
+        const string user = "incremental-log-fixture";
+        UseConfig(user, 7);
+        var config = App.Config;
+        var accounts = config.Accounts;
+        var today = DateTime.Today;
+
+        string Install(string directory, DateTime day, string text)
+        {
+            string logDirectory = Directory.CreateDirectory(Path.Combine(root.FullName, directory, "log")).FullName;
+            string file = Path.Combine(logDirectory, $"better-genshin-impact{day:yyyyMMdd}.log");
+            File.WriteAllText(file, text);
+            return file;
+        }
+
+        void Bind(string name) => config.Settings.BgiPaths[user] = Path.Combine(root.FullName, name, "BetterGI.exe");
+        void Tick() => BgiLogCenter.Tick(accounts);
+        BgiLogSnapshot Snapshot() => BgiLogCenter.Snapshot(accounts[0].Id);
+        bool TailContains(string text, bool last = false) => Snapshot()?.Tail is { Count: > 0 } tail &&
+            (last ? tail[^1] : tail[0]).Text.Contains(text, StringComparison.Ordinal);
+
+        try
+        {
+            const string incomplete = "[01:01:02] [INF] 第二";
+            string original = Install("original", today, "[01:01:01] [INF] 第一行\n" + incomplete);
+            _ = Install("original", today.AddDays(-1),
+                "[00:10:00.000] [INF] 配置组 \"历史残尾\" 加载完成，共1个脚本，开始执行\n历史半行");
+            Bind("original");
+            config.Settings.BgiPinnedUsers.Add(user);
+
+            Tick();
+            Check(Snapshot()?.Tail.Count == 1, "live EOF keeps the unfinished line out of the published snapshot");
+            RunRecordStore.FlushAsync().GetAwaiter().GetResult();
+            File.AppendAllText(original, "行\n");
+            Tick();
+            Check(TailContains("第二行", last: true), "live append completes the same line");
+
+            RunRecordStore.FlushAsync().GetAwaiter().GetResult();
+            var history = RunRecordStore.QueryRunsAsync(user, 7).GetAwaiter().GetResult();
+            Check(history.Any(run => run.GroupName == "历史残尾" && run.EndAtMs.HasValue),
+                "historical EOF closes its open run even when the last line is unfinished");
+
+            string replacement = Path.Combine(root.FullName, "replacement.log");
+            string oldText = File.ReadAllText(original);
+            File.WriteAllText(replacement, oldText.Replace("第一行", "新首行").Replace("第二行", "新末行"));
+            File.SetLastWriteTime(replacement, File.GetLastWriteTime(original));
+            File.Move(replacement, original, overwrite: true);
+            Tick();
+            Check(TailContains("新首行"),
+                "same-path, same-length replacement starts from its new first line");
+            RunRecordStore.FlushAsync().GetAwaiter().GetResult();
+
+            _ = Install("other", today, "[02:01:01] [INF] 独立日志文件首行\n[02:01:02] [INF] 独立日志文件末行\n");
+            Bind("other");
+            Tick();
+            Check(TailContains("独立日志文件首行"),
+                "rebinding the same daily filename in a different directory starts from byte zero");
+            return fails;
+        }
+        finally
+        {
+            BgiLogCenter.StopServiceTick();
+            BgiLogCenter.Clear();
+            RunRecordHost.Shutdown();
+            try { root.Delete(true); } catch (IOException) { Console.WriteLine("temp fixture: " + root.FullName); }
+        }
+    }
+
+    static int IncrementalCommit()
+    {
+        var root = Directory.CreateTempSubdirectory("SoulLink-Ingest-Commit-");
+        Environment.SetEnvironmentVariable("SOULLINK_DATA_DIR", root.FullName);
+        Environment.SetEnvironmentVariable("SOULLINK_CONFIG", Path.Combine(root.FullName, "config.json"));
+        const string user = "commit-fixture";
+        UseConfig(user, 7);
+        var config = App.Config;
+        config.Settings.BgiPinnedUsers.Add(user);
+        config.Settings.BgiPaths[user] = Path.Combine(root.FullName, "BetterGI.exe");
+        string logDirectory = Directory.CreateDirectory(Path.Combine(root.FullName, "log")).FullName;
+        string path = Path.Combine(logDirectory, $"better-genshin-impact{DateTime.Today:yyyyMMdd}.log");
+        File.WriteAllText(path, "[01:00:00.001] [WRN] first committed warning 中文\n");
+        long oldOffset = new FileInfo(path).Length;
+
+        long ReadOrExecute(string sql)
+        {
+            using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = RunRecordStore.DatabasePath,
+                Mode = SqliteOpenMode.ReadWrite,
+                Pooling = false
+            }.ToString());
+            db.Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = sql;
+            return Convert.ToInt64(cmd.ExecuteScalar());
+        }
+        void Tick() => BgiLogCenter.Tick(config.Accounts);
+        void Flush() => RunRecordStore.FlushAsync().GetAwaiter().GetResult();
+        long Offset() => ReadOrExecute("SELECT byte_offset FROM bgi_ingest_progress");
+        long RawCount() => ReadOrExecute("SELECT COUNT(*) FROM raw_event");
+        long PickCount() => ReadOrExecute("SELECT COUNT(*) FROM pick_event");
+
+        try
+        {
+            Tick();
+            Flush();
+            Check(Offset() == oldOffset && RawCount() == 1, "first batch commits its raw row and cursor together");
+
+            _ = ReadOrExecute("""
+                CREATE TRIGGER stop_fixture_pick BEFORE INSERT ON pick_event
+                BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;
+                """);
+            File.AppendAllText(path, """
+                [01:00:01.001] [INF] 配置组 "事务测试" 加载完成，共1个脚本，开始执行
+                [01:00:02.001] [INF] 交互或拾取:"白萝卜"
+                [01:00:03.001] [INF] 配置组 "事务测试" 执行结束
+                """ + "\n");
+            long nextOffset = new FileInfo(path).Length;
+            Tick();
+            try { Flush(); } catch (InvalidOperationException) { }
+            Check(!RunRecordStore.IsHealthy && Offset() == oldOffset && RawCount() == 1 && PickCount() == 0 &&
+                ReadOrExecute("SELECT COUNT(*) FROM run") == 0,
+                "a failed pick insert rolls back its preceding raw rows and run together with the cursor");
+
+            _ = ReadOrExecute("DROP TRIGGER stop_fixture_pick");
+            RunRecordStore.RetryDatabase();
+            Flush();
+            Tick();
+            Flush();
+            long rawBeforeRestart = RawCount();
+            Check(Offset() == nextOffset && rawBeforeRestart > 1 && PickCount() == 1,
+                "database recovery retries the same batch once and commits the saved byte boundary");
+
+            // Re-create the in-memory reader before its diagnostic cursor mirror is refreshed.
+            BgiLogCenter.Clear();
+            File.AppendAllText(path, "[01:00:04.001] [WRN] warning after restart\n");
+            Tick();
+            Flush();
+            Check(Offset() == new FileInfo(path).Length && RawCount() == rawBeforeRestart + 1 && PickCount() == 1,
+                "restart resumes at the authoritative cursor and does not discard the first new raw row");
+            Check(ReadOrExecute("SELECT byte_offset FROM raw_event WHERE raw_text LIKE '%warning after restart%'") == nextOffset,
+                "the archived warning stores its absolute byte position");
+
+            BgiLogCenter.ForceFullRescan(user);
+            Tick();
+            Flush();
+            Check(RawCount() == rawBeforeRestart + 1 && PickCount() == 1,
+                "replaying the file in a different chunk layout keeps raw and pick keys stable");
+
+            long activeStart = new DateTimeOffset(DateTime.Today.AddHours(1).AddSeconds(5)).ToUnixTimeMilliseconds();
+            RunRecordStore.AddRun(new RunRecord
+            {
+                Account = user, GroupName = "恢复组", StartAtMs = activeStart,
+                RunId = RunRecordStore.MakeRunId(user, "恢复组", activeStart), SrcFileStart = Path.GetFileName(path)
+            });
+            Flush();
+            long beforeEnd = Offset();
+            _ = ReadOrExecute("""
+                CREATE TRIGGER stop_fixture_end BEFORE UPDATE OF end_at_ms ON run
+                WHEN OLD.group_name='恢复组' BEGIN SELECT RAISE(ABORT, 'fixture terminal failure'); END;
+                """);
+            File.AppendAllText(path, "[01:00:06.000] [INF] 配置组 \"恢复组\" 执行结束\n");
+            Tick();
+            try { Flush(); } catch (InvalidOperationException) { }
+            Check(!RunRecordStore.IsHealthy && Offset() == beforeEnd &&
+                ReadOrExecute("SELECT COUNT(*) FROM run WHERE group_name='恢复组' AND end_at_ms IS NULL") == 1,
+                "closing a restored run participates in the same checkpoint transaction");
+            _ = ReadOrExecute("DROP TRIGGER stop_fixture_end");
+            RunRecordStore.RetryDatabase();
+            Flush();
+            Tick();
+            Flush();
+            Check(Offset() == new FileInfo(path).Length &&
+                ReadOrExecute("SELECT COUNT(*) FROM run WHERE group_name='恢复组' AND end_at_ms IS NOT NULL") == 1,
+                "the recovered terminal record closes the stored run before advancing its cursor");
+
+            File.AppendAllText(path, """
+                [01:00:07.000] [INF] 配置组 "路线续采" 加载完成，共1个脚本，开始执行
+                [01:00:08.000] [INF] → 开始执行地图追踪任务: "断点路线.json"
+                [01:00:09.000] [INF] 交互或拾取:"白萝卜"
+                """ + "\n");
+            Tick();
+            Flush();
+            var running = RunRecordStore.QueryRunsAsync(user, 7).GetAwaiter().GetResult().Single(run => run.GroupName == "路线续采");
+            var route = RunRecordStore.QueryRoutesAsync(running.RunId).GetAwaiter().GetResult().Single();
+            Check(!route.EndAtMs.HasValue &&
+                RunRecordStore.QueryPickEventsAsync(running.RunId, route.RouteId).GetAwaiter().GetResult().Count == 1,
+                "first pickup is committed against the open route before the simulated restart");
+
+            BgiLogCenter.StopServiceTick();
+            BgiLogCenter.Clear();
+            typeof(RunRecordCollector).GetMethod("ResetForTest", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, null);
+            File.AppendAllText(path, """
+                [01:00:10.000] [INF] 交互或拾取:"薄荷"
+                [01:00:11.000] [INF] → 脚本执行结束: "断点路线.json"
+                [01:00:12.000] [INF] 配置组 "路线续采" 执行结束
+                """ + "\n");
+            Tick();
+            Flush();
+            var resumed = RunRecordStore.QueryRoutesAsync(running.RunId).GetAwaiter().GetResult().Single();
+            var picks = RunRecordStore.QueryPickEventsAsync(running.RunId, route.RouteId).GetAwaiter().GetResult();
+            Check(resumed.RouteId == route.RouteId && resumed.EndAtMs.HasValue && resumed.State == "Finished" &&
+                resumed.PickCount == 2 && picks.Select(pick => pick.Item).SequenceEqual(new[] { "白萝卜", "薄荷" }),
+                "rebuilding the collector restores the exact route and both pickups before closing it");
+            return fails;
+        }
+        finally
+        {
+            BgiLogCenter.StopServiceTick();
+            BgiLogCenter.Clear();
+            RunRecordHost.Shutdown();
             try { root.Delete(true); } catch (IOException) { Console.WriteLine("temp fixture: " + root.FullName); }
         }
     }
@@ -303,6 +585,174 @@ public static class RunDbIntegrationCheck
         RunRecordHost.Shutdown();
         Console.WriteLine("done");
         return 0;
+    }
+
+    static int BindingAccess()
+    {
+        var root = Directory.CreateTempSubdirectory("SoulLink-DataBinding-");
+        Environment.SetEnvironmentVariable("SOULLINK_DATA_DIR", root.FullName);
+        Environment.SetEnvironmentVariable("SOULLINK_CONFIG", Path.Combine(root.FullName, "config.json"));
+        UseConfig("binding-one", 7);
+        var first = App.Config.Accounts[0];
+        var second = new Account { Id = "binding-two-id", UserName = "binding-two" };
+        App.Config.Accounts.Add(second);
+        int changes = 0;
+        void ObserveChange() => Interlocked.Increment(ref changes);
+        BgiLogCenter.Changed += ObserveChange;
+        try
+        {
+            for (int i = 0; i < 30; i++) BgiLogCenter.Tick(App.Config.Accounts);
+            Check(changes == 0, "unbound accounts produce no idle log-update notifications");
+            string exe = Path.Combine(root.FullName, "BetterGI.exe");
+            BgiPathResolver.Pin(first.UserName, exe);
+            BgiPathResolver.Pin(second.UserName, Path.Combine(root.FullName, "AnotherBetterGI.exe"));
+            BgiLogCenter.Tick(App.Config.Accounts);
+            var snapshots = new[] { BgiLogCenter.Snapshot(first.Id), BgiLogCenter.Snapshot(second.Id) };
+            Check(snapshots.All(snapshot => snapshot?.Error.Contains("无法确认日志归属") == true && snapshot.LogFile == ""),
+                "the log collector refuses shared directories for both accounts");
+            for (int i = 0; i < 30; i++) BgiLogCenter.Tick(App.Config.Accounts);
+            Check(changes == 1, "a persistent shared binding produces one notification");
+            Check(!MiyousheImporter.Probe(first.UserName, "").Ok, "default credential import refuses a shared account directory");
+            BgiPathResolver.Pin(second.UserName, Path.Combine(root.FullName, "other", "BetterGI.exe"));
+            string configFile = Path.Combine(root.FullName, "config-fixture.json");
+            File.WriteAllText(configFile, """{"otherConfig":{"miyousheConfig":{"cookie":"account_id=fixture"}}}""");
+            Check(MiyousheImporter.Probe(first.UserName, configFile).Ok, "an explicitly selected local fixture can be probed");
+            Check(!MiyousheImporter.Probe(second.UserName, "").Ok, "blank path cannot fall back to a different account's explicit import");
+            Check(!MiyousheImporter.Probe(first.UserName, "config-fixture.json").Ok, "a relative import path is rejected");
+            return fails == 0 ? 0 : 1;
+        }
+        finally
+        {
+            BgiLogCenter.Changed -= ObserveChange;
+            BgiLogCenter.StopServiceTick();
+            BgiLogCenter.Clear();
+            Directory.Delete(root.FullName, recursive: true);
+        }
+    }
+
+    static int DbLifecycle()
+    {
+        var root = Directory.CreateTempSubdirectory("SoulLink-RunDbLifecycle-");
+        var store = new RunRecordStore.RunRecordStoreCore(() => Path.Combine(root.FullName, "isolated.db"));
+        using var started = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        using var cancel = new CancellationTokenSource();
+        bool canceledQueryRan = false;
+        bool lastWriteRan = false;
+        try
+        {
+            Check(store.EnqueueWrite(db =>
+            {
+                started.Set();
+                if (!resume.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+            }), "first writer operation accepted");
+            Check(started.Wait(TimeSpan.FromSeconds(5)), "isolated writer operation started");
+            var canceledQuery = store.EnqueueQuery(db => { canceledQueryRan = true; return 1; }, -1, cancel.Token);
+            Check(store.EnqueueWrite(db => lastWriteRan = true), "subsequent writer operation accepted");
+            cancel.Cancel();
+            var firstStop = store.ShutdownAsync();
+            var secondStop = store.ShutdownAsync();
+            Check(!store.EnqueueWrite(db => throw new InvalidOperationException()), "shutdown closes admission");
+            resume.Set();
+            Check(firstStop.Wait(TimeSpan.FromSeconds(5)) && secondStop.Wait(TimeSpan.FromSeconds(5)),
+                "concurrent shutdown callers finish after the accepted queue drains");
+            Check(canceledQuery.IsCanceled && !canceledQueryRan && lastWriteRan, "canceled query skipped while accepted write drained");
+            return fails == 0 ? 0 : 1;
+        }
+        finally
+        {
+            resume.Set();
+            store.ShutdownAsync().GetAwaiter().GetResult();
+            Directory.Delete(root.FullName, recursive: true);
+        }
+    }
+
+    static int WebAccess(string fixtureDirectory)
+    {
+        var root = Directory.CreateTempSubdirectory("SoulLink-WebAccess-");
+        Environment.SetEnvironmentVariable("SOULLINK_DATA_DIR", root.FullName);
+        Environment.SetEnvironmentVariable("SOULLINK_CONFIG", Path.Combine(root.FullName, "config.json"));
+        const string account = "data-audit-example";
+        const string hidden = "data-audit-unconfigured";
+        UseConfig(account, 7);
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        string hiddenRun = RunRecordStore.MakeRunId(hidden, "fixture", now - 6000);
+        Seed(hidden, "fixture", now - 6000, now, "Finished");
+        RunRecordStore.FlushAsync().GetAwaiter().GetResult();
+        using var reservation = new TcpListener(IPAddress.Loopback, 0);
+        reservation.Start();
+        int port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+        reservation.Stop();
+        WebServer.Apply(port);
+        try
+        {
+            using var http = new HttpClient(new SocketsHttpHandler { UseCookies = false, UseProxy = false })
+            {
+                BaseAddress = new Uri($"http://127.0.0.1:{port}"),
+                Timeout = TimeSpan.FromSeconds(5)
+            };
+            using var first = http.GetAsync("/api/bgi/runs?user=" + account).GetAwaiter().GetResult();
+            Check(first.IsSuccessStatusCode, "same Windows user opens local API without a password");
+            Check(!first.Headers.Contains("Set-Cookie"), "implicit local access does not mint a shared cookie");
+            App.Config.Settings.WebPassword = "isolated-fixture-password";
+            using var login = http.GetAsync("/api/login?pw=isolated-fixture-password").GetAwaiter().GetResult();
+            string session = login.Headers.GetValues("Set-Cookie").Single();
+            Check(session.EndsWith("; HttpOnly", StringComparison.Ordinal), "the browser receives an HttpOnly session cookie");
+            session = session.Split(';', 2)[0];
+
+            HttpResponseMessage Request(HttpMethod method, string path, bool cookie, string origin = null, string site = null,
+                HttpContent content = null)
+            {
+                using var request = new HttpRequestMessage(method, path);
+                if (cookie) request.Headers.TryAddWithoutValidation("Cookie", session);
+                if (origin != null) request.Headers.TryAddWithoutValidation("Origin", origin);
+                if (site != null) request.Headers.TryAddWithoutValidation("Sec-Fetch-Site", site);
+                request.Content = content;
+                return http.Send(request);
+            }
+            using var crossSite = Request(HttpMethod.Get, "/api/bgi/runs?user=" + account, false, site: "cross-site");
+            Check(crossSite.StatusCode == HttpStatusCode.Unauthorized, "cross-site requests cannot obtain local implicit authorization");
+            using var withCookie = Request(HttpMethod.Get, "/api/bgi/runs?user=" + account, true, site: "cross-site");
+            Check(withCookie.IsSuccessStatusCode, "an authenticated bridge request uses its explicit session");
+            using var getRescan = Request(HttpMethod.Get, "/api/bgi/ingest/rescan?user=" + account, true);
+            Check(getRescan.StatusCode == HttpStatusCode.MethodNotAllowed, "GET cannot start an ingest rescan");
+            using var crossRescan = Request(HttpMethod.Post, "/api/bgi/ingest/rescan?user=" + account, true);
+            Check(crossRescan.StatusCode == HttpStatusCode.Forbidden, "an ingest rescan requires a matching Origin");
+            string origin = http.BaseAddress.GetLeftPart(UriPartial.Authority);
+            using var missingAccount = Request(HttpMethod.Post, "/api/bgi/ingest/rescan", true, origin, "same-origin");
+            Check(missingAccount.StatusCode == HttpStatusCode.BadRequest, "an ingest rescan requires an explicit configured account");
+            using var validRescan = Request(HttpMethod.Post, "/api/bgi/ingest/rescan?user=" + account, true, origin, "same-origin");
+            Check(validRescan.IsSuccessStatusCode, "same-origin rescan accepts the selected fixture account");
+            using var crossMiyoushe = Request(HttpMethod.Post, "/api/miyoushe/import", true);
+            Check(crossMiyoushe.StatusCode == HttpStatusCode.Forbidden, "Miyoushe writes require a matching Origin");
+            HttpContent ImportProbe() => new StringContent($$"""{"user":"{{account}}","probeOnly":true}""",
+                System.Text.Encoding.UTF8, "application/json");
+            using var nativeMiyoushe = Request(HttpMethod.Post, "/api/miyoushe/import", true, content: ImportProbe());
+            Check(nativeMiyoushe.IsSuccessStatusCode, "a native JSON client can write using its explicit session");
+            using var browserMiyoushe = Request(HttpMethod.Post, "/api/miyoushe/import", true,
+                site: "cross-site", content: ImportProbe());
+            Check(browserMiyoushe.StatusCode == HttpStatusCode.Forbidden, "a browser cannot use native JSON authorization across origins");
+            using var hiddenDetail = Request(HttpMethod.Get, "/api/bgi/runs/detail?id=" + Uri.EscapeDataString(hiddenRun), true);
+            using var detailJson = JsonDocument.Parse(hiddenDetail.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+            Check(!detailJson.RootElement.GetProperty("found").GetBoolean(), "id-only run details honor the configured account scope");
+
+            if (fixtureDirectory != null)
+            {
+                File.WriteAllText(Path.Combine(fixtureDirectory, "ready.txt"), port.ToString());
+                string done = Path.Combine(fixtureDirectory, "done.txt");
+                DateTime stop = DateTime.UtcNow.AddSeconds(30);
+                while (!File.Exists(done) && DateTime.UtcNow < stop) Thread.Sleep(100);
+                Check(File.Exists(done), "external Windows principal finished the access check");
+            }
+            return fails == 0 ? 0 : 1;
+        }
+        finally
+        {
+            WebServer.Stop();
+            RunRecordStore.ShutdownAsync().GetAwaiter().GetResult();
+            ConfigStore.Flush();
+            Directory.Delete(root.FullName, recursive: true);
+        }
     }
 
     static void Seed(string account, string group, long startMs, long? endMs, string state)

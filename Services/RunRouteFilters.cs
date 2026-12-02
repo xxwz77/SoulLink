@@ -38,7 +38,9 @@ internal static class RunRouteFilters
         var runs = day.HasValue ? await RunRecordStore.QueryRunDayAsync(account, day.Value).ConfigureAwait(false)
             : await RunRecordStore.QueryRunsAsync(account, days).ConfigureAwait(false);
         var matches = new List<Match>();
-        var possibleZero = new List<RouteRecord>();
+        var possibleZero = new HashSet<string>(StringComparer.Ordinal);
+        var receiptDays = new SortedSet<DateTime>();
+        string? currentRunId = BgiLogCenter.CurrentRunForDisplay(AccountStateCenter.GetByUser(account))?.RunId;
 
         foreach (var run in runs)
         {
@@ -57,10 +59,16 @@ internal static class RunRouteFilters
                 matches.Add(new(run.RunId, route.RouteId, FilterIds(route, errors[route.RouteId], events[route.RouteId],
                     signals.Diagnostics.GetValueOrDefault(route.RouteId))));
             foreach (var route in candidates)
-                if (!signals.LoggedMora.Contains(route.RouteId)) possibleZero.Add(route);
+            {
+                if (signals.LoggedMora.Contains(route.RouteId)) continue;
+                possibleZero.Add(route.RouteId);
+                var start = DateTimeOffset.FromUnixTimeMilliseconds(route.StartAtMs).LocalDateTime.Date;
+                var end = RunMoraDays.LastDay(run, currentRunId, route.EndAtMs!.Value);
+                for (var date = start; date <= end; date = date.AddDays(1)) receiptDays.Add(date);
+            }
         }
 
-        var zeroRoutes = await FindZeroRoutesAsync(account, possibleZero).ConfigureAwait(false);
+        var zeroRoutes = await FindZeroRoutesAsync(account, possibleZero, receiptDays).ConfigureAwait(false);
         for (int index = 0; index < matches.Count; index++)
         {
             var match = matches[index];
@@ -146,16 +154,8 @@ internal static class RunRouteFilters
         return !ZeroIncomeExcludedRouteMarkers.Any(marker => name.Contains(marker, StringComparison.OrdinalIgnoreCase));
     }
 
-    private static async Task<HashSet<string>> FindZeroRoutesAsync(string account, List<RouteRecord> candidates)
+    private static async Task<HashSet<string>> FindZeroRoutesAsync(string account, HashSet<string> zeroRoutes, SortedSet<DateTime> dates)
     {
-        var zeroRoutes = candidates.Select(route => route.RouteId).ToHashSet(StringComparer.Ordinal);
-        var dates = new SortedSet<DateTime>();
-        foreach (var route in candidates)
-        {
-            var start = DateTimeOffset.FromUnixTimeMilliseconds(route.StartAtMs).LocalDateTime.Date;
-            var end = DateTimeOffset.FromUnixTimeMilliseconds(route.EndAtMs!.Value).LocalDateTime.Date;
-            for (var date = start; date <= end; date = date.AddDays(1)) dates.Add(date);
-        }
         foreach (var date in dates)
         {
             var history = await DailyMoraLedger.QueryAnalysisAsync(account, date).ConfigureAwait(false);

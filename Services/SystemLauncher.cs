@@ -160,23 +160,40 @@ namespace SoulLink.Services
         public static async Task<Result> LaunchAsync(int sessionId, string exePath, string arguments,
             string workingDir = "", bool interactive = true, string? bootstrapExe = null,
             CancellationToken ct = default, Dictionary<string, string>? env = null, string expectedOwnerSid = "")
+            => await LaunchGuardedAsync(sessionId, exePath, arguments, workingDir, interactive, bootstrapExe,
+                ct, env, expectedOwnerSid, verifyPrimary: false, authorize: null).ConfigureAwait(false);
+
+        internal static Task<Result> LaunchQuickActionAsync(int sessionId, string ownerSid, bool primary,
+            string exePath, string arguments, string workingDir, CancellationToken ct, Func<bool>? authorize)
+            => LaunchGuardedAsync(sessionId, exePath, arguments, workingDir, true, null, ct, null, ownerSid, primary, authorize);
+
+        private static async Task<Result> LaunchGuardedAsync(int sessionId, string exePath, string arguments,
+            string workingDir, bool interactive, string? bootstrapExe, CancellationToken ct,
+            Dictionary<string, string>? env, string expectedOwnerSid, bool verifyPrimary, Func<bool>? authorize)
         {
-            if (AccountScope.OnlyAutomationAccounts())
+            if (!verifyPrimary && AccountScope.OnlyAutomationAccounts())
             {
                 var sessions = await SessionService.QueryAsync().ConfigureAwait(false);
                 var target = sessions.FirstOrDefault(s => s.Id == sessionId);
                 if (target != null && !AccountScope.Allows(target.UserName)) return Result.Fail("主用户已被全局挂机账号模式排除");
             }
+            ct.ThrowIfCancellationRequested();
+            if (authorize?.Invoke() == false) return Result.Fail(QuickActionPlan.AuthorizationChangedMessage);
+            if (verifyPrimary && !QuickActionPlan.MatchesCurrentPrimarySession(sessionId, expectedOwnerSid))
+                return Result.Fail("无法确认本机主会话，已取消启动。");
             if (Path.GetFileName(exePath).Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase))
             {
-                var guard = await BgiStartGuard.BeforeStartAsync(sessionId, exePath, ct).ConfigureAwait(false);
+                var guard = await BgiStartGuard.BeforeStartAsync(sessionId, exePath, ct, authorize: authorize).ConfigureAwait(false);
                 if (!guard.Ok) return Result.Fail(guard.Message);
             }
             await LaunchGate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
+                if (authorize?.Invoke() == false) return Result.Fail(QuickActionPlan.AuthorizationChangedMessage);
+                if (verifyPrimary && !QuickActionPlan.MatchesCurrentPrimarySession(sessionId, expectedOwnerSid))
+                    return Result.Fail("本机主会话已变化，已取消启动。");
                 return await LaunchCoreAsync(sessionId, exePath, arguments, workingDir,
-                    interactive, bootstrapExe, ct, env, expectedOwnerSid).ConfigureAwait(false);
+                    interactive, bootstrapExe, ct, env, expectedOwnerSid, authorize).ConfigureAwait(false);
             }
             finally { LaunchGate.Release(); }
         }
@@ -280,8 +297,9 @@ namespace SoulLink.Services
 
         private static async Task<Result> LaunchCoreAsync(int sessionId, string exePath, string arguments,
             string workingDir, bool interactive, string? bootstrapExe, CancellationToken ct,
-            Dictionary<string, string>? env = null, string expectedOwnerSid = "")
+            Dictionary<string, string>? env = null, string expectedOwnerSid = "", Func<bool>? authorize = null)
         {
+            ct.ThrowIfCancellationRequested();
             var sw = Stopwatch.StartNew();
 
             if (!IsElevated)
@@ -331,7 +349,7 @@ namespace SoulLink.Services
 
             // 2) 用一个一次性的计划任务把它拉成 SYSTEM
             string taskName = AppIdentity.TaskPrefix + Guid.NewGuid().ToString("N").Substring(0, 12);
-            bool taskCreated = false;
+            bool taskCreationAttempted = false;
             try
             {
                 // /st 必须给一个"还没到"的时间，否则 schtasks 会拒绝排程。
@@ -341,9 +359,12 @@ namespace SoulLink.Services
                 try { bootCmd = BuildBootstrapCmd(jobPath, bootstrapExe); }
                 catch (Exception ex) { return Result.Fail(ex.Message); }
 
+                ct.ThrowIfCancellationRequested();
+                taskCreationAttempted = true;
                 var (createOk, createMsg) = await RunToolAsync("schtasks.exe",
                     "/create /tn " + Q(taskName) + " /tr " + Q(bootCmd) +
-                    " /sc once /st " + st + " /ru SYSTEM /rl HIGHEST /f", 30000, ct).ConfigureAwait(false);
+                    " /sc once /st " + st + " /ru SYSTEM /rl HIGHEST /f", 30000, CancellationToken.None).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
 
                 if (!createOk)
                 {
@@ -351,8 +372,8 @@ namespace SoulLink.Services
                     TryDelete(jobPath);
                     return Result.Fail("创建 SYSTEM 计划任务失败：" + Shorten(createMsg));
                 }
-                taskCreated = true;
-
+                if (authorize?.Invoke() == false) return Result.Fail("快捷动作的执行权限已变更。");
+                ct.ThrowIfCancellationRequested();
                 var (runOk, runMsg) = await RunToolAsync("schtasks.exe",
                     "/run /tn " + Q(taskName), 15000, ct).ConfigureAwait(false);
                 if (!runOk)
@@ -408,11 +429,11 @@ namespace SoulLink.Services
             }
             finally
             {
-                if (taskCreated)
+                if (taskCreationAttempted)
                 {
                     try
                     {
-                        await RunToolAsync("schtasks.exe", "/delete /tn " + Q(taskName) + " /f", 10000, ct)
+                        await RunToolAsync("schtasks.exe", "/delete /tn " + Q(taskName) + " /f", 10000, CancellationToken.None)
                             .ConfigureAwait(false);
                     }
                     catch { }

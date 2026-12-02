@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace SoulLink.TaskEdit
@@ -59,7 +61,8 @@ namespace SoulLink.TaskEdit
               "jssettings.js", "pick.js", "pickview.js", "app.js" };
 
         private static readonly string[] Stylesheets = { "shell.css", "editor.css", "dragon.css", "group.css", "pick.css" };
-        private static readonly string AssetVersion = "?v=" + typeof(TaskEditStatic).Assembly.GetName().Version;
+        private static readonly string AssetVersion = "?v=" + Convert.ToHexString(SHA256.HashData(
+            Encoding.UTF8.GetBytes(string.Join("\n", Map.Values.Select(asset => asset.Content())))))[..12];
 
         /// <summary>是否为静态资源路径。</summary>
         internal static bool IsStaticPath(string path)

@@ -16,7 +16,7 @@ namespace SoulLink.Services;
 
 public static partial class BgiDataCenter
 {
-    internal sealed record InventoryItem(string Name, long Count, long? Change = null);
+    internal sealed record InventoryItem(string Name, long? Count, long? Change = null);
     internal sealed record InventoryCategory(string Name, int Found, int Total, List<InventoryItem> Items);
     internal sealed record InventoryProfile(string Id, string Name);
     internal sealed record InventoryRecord(string Id, string Name, DateTime ScannedAt, DateTime ModifiedAt);
@@ -26,15 +26,17 @@ public static partial class BgiDataCenter
     internal sealed record InventoryPoint(DateTime ScannedAt, long? Count);
     internal sealed record InventoryResult(bool Ok, string User, IReadOnlyList<InventoryProfile> Profiles,
         string? Profile, IReadOnlyList<InventoryRecord> Records, InventoryScan? Record,
-        IReadOnlyList<InventoryFollow> Followed, string Retention, bool CanChangeRetention);
+        IReadOnlyList<InventoryFollow> Followed, string Retention, bool CanChangeRetention, string? ClearToken);
     internal sealed class InventoryFault(int status, string message) : Exception(message)
     {
         internal int Status => status;
     }
 
     private sealed record InventoryHeader(DateTime ScannedAt, double DurationSeconds);
+    private readonly record struct InventorySourceStamp(DateTime ModifiedAt, long Bytes, long FileIndex, uint Volume);
     private sealed record InventoryFile(InventoryRecord Record, InventoryScan Scan);
-    private sealed record InventoryFolder(InventoryProfile Profile, InventoryFile[] Files, InventoryRecord[] Records);
+    private sealed record InventoryFolder(InventoryProfile Profile, InventoryFile[] Files, InventoryRecord[] Records,
+        long ClearedThrough = 0);
 
     private const int InventoryFileLimit = 2 * 1024 * 1024;
     private const int InventoryArchiveLimit = 32 * 1024 * 1024;
@@ -49,7 +51,7 @@ public static partial class BgiDataCenter
         @"^【([^】]+)】\s*(\d+)\s*/\s*(\d+)\s*种$",
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     private static readonly Regex InventoryItemLine = new(
-        @"^(.+?)\s*×\s*(\d+|\d{1,3}(?:,\d{3})+)$",
+        @"^(.+?)\s*×\s*(\d+|\d{1,3}(?:,\d{3})+|\?)$",
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     private static readonly Regex InventoryArchiveSeparator = new(
         @"^=====\s*第\s*\d+\s*次\s*·\s*\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s*·\s*耗时\s*\d+(?:\.\d+)?\s*s\s*=====$",
@@ -68,24 +70,23 @@ public static partial class BgiDataCenter
         var scope = current == null ? new InventoryRetentionState(DefaultInventoryRetention, 0, false)
             : ReadInventoryRetention(account, root, current.Profile.Id);
         long cutoff = scope.NormalCutoff(DateTime.Now);
-        var latest = current?.Files.FirstOrDefault()?.Record ?? current?.Records.FirstOrDefault();
-        var visible = current?.Records.Where(entry => entry.Id == latest?.Id || entry.ScannedAt.Ticks >= cutoff)
+        var latest = current?.Records.FirstOrDefault();
+        var visible = current?.Records.Where(item => item.Id == latest?.Id || item.ScannedAt.Ticks >= cutoff)
             .ToArray() ?? [];
-        if (record != null && !visible.Any(entry => entry.Id == record))
-            throw new InventoryFault(404, "未找到此背包扫描记录");
-        var selected = record == null ? current?.Files.FirstOrDefault()
-            : current?.Files.FirstOrDefault(file => file.Record.Id == record);
-        if (selected == null && current != null)
+        var entry = record == null ? latest : visible.FirstOrDefault(item => item.Id == record);
+        InventoryFile? selected = null;
+        if (current != null && entry != null)
         {
-            var saved = record == null ? visible.FirstOrDefault() : visible.FirstOrDefault(entry => entry.Id == record);
-            if (saved != null)
-                selected = ReadSavedInventoryRecord(account, root, current.Profile.Id, saved);
+            selected = current.Files.FirstOrDefault(file => file.Record.Id == entry.Id)
+                ?? ReadSavedInventoryRecord(account, root, current.Profile.Id, entry);
         }
         if (record != null && selected == null)
             throw new InventoryFault(404, "未找到此背包扫描记录");
         RequireCurrentInventoryRoot(account, root);
+        string? clearToken = current != null && visible.Length > 0
+            ? InventoryClearToken(account, InventoryBinding(root), current.Profile.Id, current.ClearedThrough) : null;
         return new(true, account, folders.Select(folder => folder.Profile).ToArray(), current?.Profile.Id,
-            visible, selected?.Scan, ReadInventoryFollows(account), scope.Period, CanChangeRetention: current != null);
+            visible, selected?.Scan, ReadInventoryFollows(account), scope.Period, CanChangeRetention: current != null, clearToken);
     }
 
     internal static async Task<IReadOnlyList<InventoryFollow>> SetInventoryFollowAsync(string user, string category, string name, bool followed)
@@ -134,7 +135,9 @@ public static partial class BgiDataCenter
         var (account, root) = FindInventoryRoot(user);
         if (!ValidInventoryToken(profile, 255) || !ValidInventoryToken(category, 120) || !ValidInventoryToken(name, 160))
             throw new InventoryFault(400, "须指定扫描目录、分类和物品");
-        return ReadInventoryHistory(account, root, profile, category, name);
+        var points = ReadInventoryHistory(account, root, profile, category, name);
+        RequireCurrentInventoryRoot(account, root);
+        return points;
     }
 
     internal static bool ValidInventoryToken(string? value, int maxLength) =>
@@ -160,15 +163,10 @@ public static partial class BgiDataCenter
             throw new InventoryFault(409, "请先绑定该账号的本机 BGI 路径");
         string? root = Path.GetDirectoryName(Path.GetFullPath(exe));
         if (root == null || new DriveInfo(Path.GetPathRoot(root)!).DriveType != DriveType.Fixed ||
-            config.Accounts.Any(other => other != null &&
-                !string.Equals(other.UserName, accountName, StringComparison.OrdinalIgnoreCase) &&
-                PathsShareInventoryRoot(BgiPathResolver.GetBoundPath(other.UserName), root)))
+            BgiPathResolver.HasSharedBoundDirectory(accountName, exe))
             throw new InventoryFault(409, "无法确认该账号独立的本机 BGI 目录");
         return (accountName, root);
     }
-
-    private static bool PathsShareInventoryRoot(string path, string root) => Path.IsPathFullyQualified(path) &&
-        string.Equals(Path.GetDirectoryName(Path.GetFullPath(path)), root, StringComparison.OrdinalIgnoreCase);
 
     private static string InventoryDirectory(string root) => Path.Combine(root, "User", "JsScript", "背包扫描", "record");
 
@@ -210,12 +208,12 @@ public static partial class BgiDataCenter
                 continue;
             try
             {
-                using var stream = OpenInventoryFile(file.FullName, out var modifiedAt);
+                using var stream = OpenInventoryFile(file.FullName, out var source);
                 if (stream == null) continue;
                 using var reader = new StreamReader(stream, InventoryEncoding, detectEncodingFromByteOrderMarks: false);
                 string id = GetInventoryRecordId(folder.Name, file.Name);
                 if (ParseInventory(reader, id, file.Name) is { } scan)
-                    sources.Add(new(new(id, file.Name, scan.ScannedAt, modifiedAt), scan));
+                    sources.Add(new(new(id, file.Name, scan.ScannedAt, source.ModifiedAt), scan));
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or DecoderFallbackException) { }
         }
@@ -273,6 +271,11 @@ public static partial class BgiDataCenter
             if (line.StartsWith('【'))
             {
                 var category = InventoryCategoryLine.Match(line);
+                // 扫描脚本在首个分类前列出识别诊断，里面的“×2”是重复次数。
+                if (current == null && !category.Success &&
+                    (line.StartsWith("【异常重复】", StringComparison.Ordinal) ||
+                     line.StartsWith("【问题】", StringComparison.Ordinal)))
+                    continue;
                 if (!category.Success ||
                     !int.TryParse(category.Groups[2].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int found) ||
                     !int.TryParse(category.Groups[3].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int total) ||
@@ -284,9 +287,15 @@ public static partial class BgiDataCenter
             else if (current != null)
             {
                 var item = InventoryItemLine.Match(line);
-                if (!item.Success || !long.TryParse(item.Groups[2].Value, NumberStyles.AllowThousands,
-                    CultureInfo.InvariantCulture, out long count))
-                    return null;
+                if (!item.Success) return null;
+                string quantity = item.Groups[2].Value;
+                long? count = null;
+                if (quantity != "?")
+                {
+                    if (!long.TryParse(quantity, NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out long parsed))
+                        return null;
+                    count = parsed;
+                }
                 current.Items.Add(new(item.Groups[1].Value.Trim(), count));
             }
         }
@@ -312,9 +321,9 @@ public static partial class BgiDataCenter
         return null;
     }
 
-    private static FileStream? OpenInventoryFile(string path, out DateTime modifiedAt, int limit = InventoryFileLimit)
+    private static FileStream? OpenInventoryFile(string path, out InventorySourceStamp source, int limit = InventoryFileLimit)
     {
-        modifiedAt = default;
+        source = default;
         var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
             4096, FileOptions.SequentialScan);
         try
@@ -324,13 +333,19 @@ public static partial class BgiDataCenter
             if (chars == 0 || chars >= finalPath.Capacity ||
                 !string.Equals(finalPath.ToString(), @"\\?\" + path, StringComparison.OrdinalIgnoreCase) ||
                 !GetFileInformationByHandle(stream.SafeFileHandle, out var info) || info.Links != 1 ||
-                (info.Attributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0 ||
-                stream.Length <= 0 || stream.Length > limit)
+                (info.Attributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
             {
                 stream.Dispose();
                 return null;
             }
-            modifiedAt = DateTime.FromFileTimeUtc(((long)info.WriteHigh << 32) | info.WriteLow);
+            long length = ((long)info.SizeHigh << 32) | info.SizeLow;
+            if (length <= 0 || length > limit)
+            {
+                stream.Dispose();
+                return null;
+            }
+            source = new(DateTime.FromFileTimeUtc(((long)info.WriteHigh << 32) | info.WriteLow), length,
+                ((long)info.IndexHigh << 32) | info.IndexLow, info.Volume);
             return stream;
         }
         catch

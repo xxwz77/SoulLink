@@ -39,6 +39,11 @@ internal static class BgiQueueDispatcher
         bool resumeAfterPreempt = false)
         => SubmitInternalAsync(sessionId, exePath, groups.ToArray(), null, mode, ct, resumeAfterPreempt);
 
+    internal static Task<(bool Ok, string Message)> SubmitQuickActionAsync(int sessionId, string ownerSid,
+        bool primary, string exePath, string? oneDragon, string[] groups, CancellationToken ct, Func<bool>? authorize)
+        => SubmitInternalAsync(sessionId, exePath, groups, oneDragon, BgiQueueMode.Preempt, ct,
+            resumeAfterPreempt: false, expectedOwnerSid: ownerSid, verifyPrimary: primary, authorize: authorize);
+
     private static bool ValidName(string name) => BgiEditorRuntime.SafeName(name);
 
     private static bool ValidTasks(string[]? groups, string? oneDragonName, BgiQueueMode mode)
@@ -48,7 +53,8 @@ internal static class BgiQueueDispatcher
                     && groups.All(ValidName));
 
     private static async Task<(bool Ok, string Message)> SubmitInternalAsync(int sessionId, string exePath,
-        string[] groups, string? oneDragonName, BgiQueueMode mode, CancellationToken ct, bool resumeAfterPreempt)
+        string[] groups, string? oneDragonName, BgiQueueMode mode, CancellationToken ct, bool resumeAfterPreempt,
+        string? expectedOwnerSid = null, bool verifyPrimary = false, Func<bool>? authorize = null)
     {
         if (mode is BgiQueueMode.Preempt or BgiQueueMode.AfterGroup && groups.Length > 1)
             return (false, "打断或插队时请选择一个配置组或一条龙。多个配置组请选择排队。");
@@ -60,11 +66,15 @@ internal static class BgiQueueDispatcher
         NamedPipeServerStream? pipe = null;
         try
         {
+            if (authorize?.Invoke() == false) return (false, QuickActionPlan.AuthorizationChangedMessage);
             var session = WtsSessionQuery.Enumerate(includeDomain: true)?.SingleOrDefault(s => s.Id == sessionId);
             if (session == null || !BgiEditorRuntime.Equal(session.Domain, Environment.MachineName)
-                || !AccountScope.Allows(session.UserName))
+                || (!verifyPrimary && !AccountScope.Allows(session.UserName)))
                 return (false, "无法确认目标 Windows 会话");
             string sid = new NTAccount(session.Domain, session.UserName).Translate(typeof(SecurityIdentifier)).Value;
+            if ((expectedOwnerSid != null && sid != expectedOwnerSid)
+                || (verifyPrimary && !QuickActionPlan.MatchesCurrentPrimarySession(sessionId, sid)))
+                return (false, "目标 Windows 会话已变化");
             string exe = Path.GetFullPath(exePath);
             if (!Path.IsPathFullyQualified(exePath) || exe.StartsWith(@"\\", StringComparison.Ordinal)
                 || !BgiEditorRuntime.Equal(Path.GetFileName(exe), "BetterGI.exe"))
@@ -102,6 +112,7 @@ internal static class BgiQueueDispatcher
             pipe = NamedPipeServerStreamAcl.Create(endpoint, PipeDirection.InOut, 1,
                 PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, 0, 0, security);
             ct.ThrowIfCancellationRequested();
+            if (authorize?.Invoke() == false) return (false, QuickActionPlan.AuthorizationChangedMessage);
             int childPid;
             if (sameSession)
             {
@@ -128,11 +139,13 @@ internal static class BgiQueueDispatcher
             var child = BrokerSecurity.InspectProcess(childPid);
             if (child.SessionId != sessionId || child.Sid != sid)
                 return (false, "任务中转进程不在目标账号会话");
+            if (authorize?.Invoke() == false) return (false, QuickActionPlan.AuthorizationChangedMessage);
             sent = true;
             await BgiQueuePipe.WriteAsync(pipe, request, deadline.Token).ConfigureAwait(false);
             var reply = await BgiQueuePipe.ReadAsync<Result>(pipe, deadline.Token).ConfigureAwait(false);
             if (reply.NeedsStopHotkey && mode == BgiQueueMode.Preempt)
             {
+                if (authorize?.Invoke() == false) return (false, QuickActionPlan.AuthorizationChangedMessage);
                 var stop = await SendConfiguredStopAsync(target, request, deadline.Token).ConfigureAwait(false);
                 await BgiQueuePipe.WriteAsync(pipe, stop, deadline.Token).ConfigureAwait(false);
                 reply = await BgiQueuePipe.ReadAsync<Result>(pipe, deadline.Token).ConfigureAwait(false);

@@ -42,7 +42,7 @@ internal static partial class MobileUpdateService
         BgiLocalPackages.FileIdentity? File = null, BgiOnlineSources.Package? OnlinePackage = null,
         string? Coordinator = null);
     private sealed record Lease(string Id, Offer Offer, DateTime ExpiresAt);
-    private sealed record CatalogTarget(string accountId, string name, bool canControl, string afterUpdate);
+    private sealed record CatalogTarget(string accountId, string name, bool canControl, string afterUpdate, bool canGrantBgiTrust = false);
     private sealed record CatalogSource(string id, string name);
     private sealed record CatalogPackage(string id, string name, string version);
     private sealed record CachedCatalog(string Coordinator, CatalogPackage[] Packages);
@@ -76,7 +76,7 @@ internal static partial class MobileUpdateService
             {
                 var binding = ResolveBinding(config, account.Id, kind);
                 var afterUpdate = kind == Bgi && binding != null
-                    ? ActionName(config.Settings.GetBgiUpdateAction(binding.User, binding.Exe)) : "";
+                    ? ActionName(ExperimentalModule.EffectiveAction(config.Settings, binding.User, binding.Exe)) : "";
                 return (Target: new CatalogTarget(account.Id, account.Caption,
                     binding != null && config.Settings.IsRemoteControlEnabledFor(account.Id), afterUpdate), Binding: binding);
             }).DistinctBy(candidate => candidate.Target.accountId).ToArray();
@@ -88,9 +88,11 @@ internal static partial class MobileUpdateService
         CatalogTarget[] targets;
         try
         {
-            targets = await Task.Run(() => candidates.Select(candidate => candidate.Target with
+            bool trustEnabled = kind == Bgi && BgiTrust.Enabled;
+            targets = await Task.Run(() => candidates.Select(candidate =>
             {
-                canControl = candidate.Target.canControl && candidate.Binding != null && BindingAvailable(candidate.Binding),
+                bool available = candidate.Binding != null && (candidate.Target.canControl || trustEnabled) && BindingAvailable(candidate.Binding);
+                return candidate.Target with { canControl = candidate.Target.canControl && available, canGrantBgiTrust = trustEnabled && available };
             }).ToArray(), token).WaitAsync(token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -160,7 +162,7 @@ internal static partial class MobileUpdateService
                 ? settings.BgiDeleteLocalPackageAfterSuccess : settings.BgiDeleteDownloadedPackageAfterSuccess);
             var request = new Request(binding, kind, offer, settings.BgiBackupUserBeforeUpdate,
                 deletePackage, kind == Bgi ? PackageDirectory(settings) : "",
-                kind == Bgi ? settings.GetBgiUpdateAction(binding.User, binding.Exe) : new BgiAfterUpdateAction(),
+                kind == Bgi ? ExperimentalModule.EffectiveAction(settings, binding.User, binding.Exe) : new BgiAfterUpdateAction(),
                 kind == Routes ? RouteSettings(settings.RouteUpdate, binding.Route!) : null,
                 kind == Routes ? settings.RouteUpdate.EffectiveCloudUrl : null);
             if (Jobs.Count >= MaxJobs)
@@ -206,7 +208,9 @@ internal static partial class MobileUpdateService
     }
 
     private static object Catalog(CatalogTarget[] targets, CatalogSource[] sources, CatalogPackage[] packages, string message)
-        => new { ok = true, targets, sources, packages, message };
+        => new { ok = true, targets, sources, packages, message,
+            bgiTrustEnabled = BgiTrust.Enabled, bgiTrustDevice = BgiTrust.Enabled ? RemoteLink.BgiTrustDevice : "",
+            bgiTrustAccountUrl = BgiTrust.AccountPageUrl(), experimentalEnabled = ExperimentalModule.Enabled };
 
     private static object Error(string message) => new { ok = false, message, error = message };
 
@@ -363,7 +367,7 @@ internal static partial class MobileUpdateService
                 var settings = config.Settings;
                 bool deleteCurrent = request.Offer?.Source == BgiOnlineSources.Source.Local
                     ? settings.BgiDeleteLocalPackageAfterSuccess : settings.BgiDeleteDownloadedPackageAfterSuccess;
-                if (settings.GetBgiUpdateAction(current.User, current.Exe) != request.AfterUpdate
+                if (ExperimentalModule.EffectiveAction(settings, current.User, current.Exe) != request.AfterUpdate
                     || settings.BgiBackupUserBeforeUpdate != request.BackupBgi || deleteCurrent != request.DeletePackage
                     || PackageDirectory(settings) != request.PackageDirectory) return false;
             }

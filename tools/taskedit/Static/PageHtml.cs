@@ -18,23 +18,25 @@ namespace SoulLink.TaskEdit
             sb.Append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">");
             sb.Append("<title>SoulLink · 任务编辑</title>");
             sb.Append(Services.WebFavicon.Link);
+            sb.Append("<script>").Append(ThemeBootstrap).Append("</script>");
             foreach (string css in Stylesheets)
                 sb.Append("<link rel=\"stylesheet\" href=\"").Append(assetPath).Append(css).Append(AssetVersion).Append("\">");
             sb.Append("</head><body>");
 
             /* ── 顶栏 ── */
-            sb.Append("<div class=\"top\">");
-            sb.Append("<div class=\"editor-brand\"><span class=\"brand-mark\" aria-hidden=\"true\">∞</span><span class=\"brand\">SoulLink</span></div>");
+            sb.Append("<header class=\"top\">");
+            sb.Append("<div class=\"editor-brand\"><span class=\"brand-mark\" aria-hidden=\"true\">S</span><span class=\"brand\">SoulLink</span>");
             if (cloudDevice != null)
-                sb.Append("<a class=\"btn\" href=\"").Append(devicePath).Append("/workspace/\">总览</a>");
+                sb.Append("<a class=\"btn editor-overview\" href=\"").Append(devicePath).Append("/workspace/\">总览</a>");
+            sb.Append("</div>");
             sb.Append("<nav class=\"tabs\" aria-label=\"任务编辑页面\">");
             sb.Append("<button class=\"tab on\" data-tab=\"dragon\" disabled>一条龙</button><button class=\"tab\" data-tab=\"group\" disabled>配置组</button>");
             sb.Append("<button class=\"tab\" data-tab=\"pick\" disabled>拾取名单</button>");
             sb.Append("</nav>");
             sb.Append("<div class=\"top-tools\"><button type=\"button\" class=\"btn account-choice\" id=\"accountLabel\" aria-haspopup=\"true\"></button><select id=\"accountSelect\" aria-label=\"选择账号\" hidden></select>");
-            sb.Append("<button type=\"button\" class=\"btn icon-btn\" id=\"themeBtn\" aria-label=\"切换亮暗主题\">☀</button>");
+            sb.Append("<button type=\"button\" class=\"btn icon-btn\" id=\"themeBtn\" aria-label=\"切换明暗主题\">🌙</button>");
             sb.Append("<button type=\"button\" class=\"btn icon-btn\" id=\"reloadBtn\" aria-label=\"重新加载\" title=\"重新加载\">↻</button></div>");
-            sb.Append("</div>");
+            sb.Append("</header>");
 
             /* ── 主体 ── */
             sb.Append("<div class=\"main\">");
@@ -71,5 +73,20 @@ namespace SoulLink.TaskEdit
             sb.Append("</body></html>");
             return sb.ToString();
         }
+
+        private const string ThemeBootstrap = """
+(() => {
+  const root = document.documentElement;
+  if (window.frameElement?.id === 'taskEditorFrame') {
+    root.dataset.embedded = '';
+    root.dataset.theme = parent.document.documentElement.dataset.theme || 'dark';
+    return;
+  }
+  let saved;
+  try { saved = localStorage.getItem('soullink-theme'); } catch {}
+  root.dataset.theme = saved === 'dark' || saved === 'light' ? saved :
+    (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+})();
+""";
     }
 }

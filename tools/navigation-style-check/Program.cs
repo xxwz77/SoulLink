@@ -9,8 +9,10 @@ using SoulLink.Controls;
 internal static class Program
 {
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
+        if (args is ["--focus"]) return FocusVisualCheck.Run();
+
         string root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "design", "navigation-icons"));
         Directory.CreateDirectory(root);
         string[] keys = { "launch", "console", "datacenter", "update", "routeupdate", "remote", "sessions", "procs", "cli" };

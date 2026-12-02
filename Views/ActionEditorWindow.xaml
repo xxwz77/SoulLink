@@ -26,7 +26,7 @@
                         <StackPanel>
                             <TextBlock x:Name="HeaderText" Text="新建快捷动作" FontSize="18" FontWeight="Bold"
                                        Foreground="{DynamicResource TextPrimary}" />
-                            <TextBlock Text="选择账号与程序，直接复用账号已保存的加密凭据"
+                            <TextBlock Text="设置任务的目标账号、程序和执行顺序"
                                        FontSize="11.5" Foreground="{DynamicResource TextMuted}" Margin="0,4,0,0" />
                         </StackPanel>
                         <Button Style="{StaticResource WindowButton}" HorizontalAlignment="Right" Height="28"
@@ -40,6 +40,9 @@
                     <!-- ① 动作名称 -->
                     <TextBlock Text="动作名称" Style="{StaticResource Label}" />
                     <TextBox x:Name="NameBox" Style="{StaticResource GlassTextBox}" />
+
+                    <TextBlock x:Name="CurrentTaskText" Margin="0,12,0,0"
+                               Foreground="{DynamicResource DesktopAccent}" Visibility="Collapsed" />
 
                     <TextBlock Text="① 以哪个用户身份运行" Style="{StaticResource Label}" Margin="0,16,0,6" />
                     <!-- 用户名：输入区 + 下拉按钮合成一个整体，下拉列表用 Popup 贴在该框正下方 -->
@@ -81,6 +84,8 @@
                                Placement="Bottom" StaysOpen="False" AllowsTransparency="True"
                                PopupAnimation="{DynamicResource DesktopPopupAnimation}" VerticalOffset="4">
                             <Border CornerRadius="12" Padding="4"
+                                    PreviewKeyDown="UserPopup_PreviewKeyDown"
+                                    KeyboardNavigation.TabNavigation="Cycle"
                                     Background="{DynamicResource PopupBackground}"
                                     BorderBrush="{DynamicResource StrokeMid}" BorderThickness="1"
                                     MinWidth="{Binding ActualWidth, ElementName=UserFieldShell}" Effect="{DynamicResource CardShadow}">
@@ -93,9 +98,6 @@
                     <TextBlock x:Name="UserHint" Style="{StaticResource Caption}" Margin="2,6,0,0"
                                Text="输入 Windows 用户名（不带域名），已有的账号会自动带出。"
                                TextWrapping="Wrap" />
-
-                    <TextBlock Text="使用账号配置中已保存的加密凭据；修改密码请到通用设置 → 已保存的账号。"
-                               Style="{StaticResource Caption}" Margin="2,10,0,0" />
 
                     <TextBlock x:Name="ExeTitle" Text="② 要操作的程序"
                                Style="{StaticResource Label}" Margin="0,16,0,6" />
@@ -307,6 +309,10 @@
                             </StackPanel>
                         </StackPanel>
                     </Expander>
+
+                    <Button x:Name="AddTaskButton" HorizontalAlignment="Left" Margin="0,14,0,0"
+                            Style="{StaticResource GhostButton}" Content="＋ 添加任务" Click="AddTask_Click" />
+                    <StackPanel x:Name="TaskList" Margin="0,5,0,5" />
 
                 </StackPanel>
                 </ScrollViewer>

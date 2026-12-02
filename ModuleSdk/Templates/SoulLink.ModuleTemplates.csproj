@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <PackageType>Template</PackageType>
+    <PackageId>SoulLink.ModuleTemplates</PackageId>
+    <Version>1.0.0</Version>
+    <Authors>SoulLink</Authors>
+    <Description>Project template for a SoulLink desktop module with a declarative status page.</Description>
+    <PackageTags>SoulLink;modules;dotnet-new;templates</PackageTags>
+    <PackageReadmeFile>COMMUNITY-MODULE-SDK.md</PackageReadmeFile>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <IncludeContentInPack>true</IncludeContentInPack>
+    <NoDefaultExcludes>true</NoDefaultExcludes>
+    <NoWarn>$(NoWarn);NU5128</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="..\..\docs\COMMUNITY-MODULE-SDK.md" Pack="true" PackagePath="/" />
+    <Content Include="..\Samples\StatusExample\**\*"
+             Exclude="..\Samples\StatusExample\Directory.Build.props;..\Samples\StatusExample\bin\**;..\Samples\StatusExample\obj\**"
+             Pack="true" PackagePath="content\StatusExample\%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

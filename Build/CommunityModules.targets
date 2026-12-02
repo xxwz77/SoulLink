@@ -1,0 +1,19 @@
+<Project>
+  <ItemGroup>
+    <ProjectReference Include="$(MSBuildThisFileDirectory)../ModuleSdk/SoulLink.ModuleSdk/SoulLink.ModuleSdk.csproj" />
+    <ProjectReference Include="$(MSBuildThisFileDirectory)../CommunityRuntime/Runner/SoulLink.CommunityRunner.csproj" ReferenceOutputAssembly="false" PrivateAssets="all" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;PublishSingleFile" />
+    <Compile Include="$(MSBuildThisFileDirectory)../CommunityRuntime/Host/**/*.cs" />
+  </ItemGroup>
+  <Target Name="CopyCommunityRunner" AfterTargets="Build" Condition="'$(TargetFramework)' != ''">
+    <PropertyGroup>
+      <CommunityRunnerOut>$(MSBuildThisFileDirectory)../CommunityRuntime/Runner/bin/$(Configuration)/net11.0/</CommunityRunnerOut>
+    </PropertyGroup>
+    <ItemGroup>
+      <CommunityRunnerFile Include="$(CommunityRunnerOut)SoulLink.CommunityRunner.exe;$(CommunityRunnerOut)SoulLink.CommunityRunner.dll;$(CommunityRunnerOut)SoulLink.CommunityRunner.deps.json;$(CommunityRunnerOut)SoulLink.CommunityRunner.runtimeconfig.json;$(CommunityRunnerOut)SoulLink.ModuleSdk.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(CommunityRunnerFile)" DestinationFolder="$(TargetDir)community-runner" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="PublishCommunityRunnerFiles" AfterTargets="Publish">
+    <Copy SourceFiles="@(CommunityRunnerFile)" DestinationFolder="$(PublishDir)community-runner" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

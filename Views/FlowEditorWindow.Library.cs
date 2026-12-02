@@ -34,7 +34,7 @@ public partial class FlowEditorWindow
         new("会话和程序", [FlowNodeType.ActSessionLogin, FlowNodeType.ActSessionReconnect, FlowNodeType.ActSessionLogoff,
             FlowNodeType.ActLaunchProcess, FlowNodeType.ActKillProcess, FlowNodeType.ActCloseGenshin]),
         new("键盘和鼠标", [FlowNodeType.ActKeyPress, FlowNodeType.ActMouseClick, FlowNodeType.ActMouseMove, FlowNodeType.ActMouseWheel]),
-        new("截图和录像", [FlowNodeType.ActScreenshot, FlowNodeType.ActSaveRecording]),
+        new("截图和录像", [FlowNodeType.ActScreenshot, FlowNodeType.ActSendQqScreenshot, FlowNodeType.ActSaveRecording]),
         new("快捷动作和流程", [FlowNodeType.ActRunAction, FlowNodeType.ActJoinRoom, FlowNodeType.ActDelay])
     ];
 
@@ -72,6 +72,8 @@ public partial class FlowEditorWindow
     private void AddLibraryCategory(FlowNodeKind kind, string title, string description, ModuleGroup[] groups)
     {
         var definitions = FlowNodeCatalog.ByKind(kind);
+        if (!SoulLink.Services.DesktopPlugins.IsModuleRunning("qq-bot"))
+            definitions.RemoveAll(d => d.Type == FlowNodeType.ActSendQqScreenshot);
         if (definitions.Count == 0) return;
         string accent = FlowCanvas.AccentResource(kind);
         var card = LibraryButton(title, description, accent, isCategory: true);

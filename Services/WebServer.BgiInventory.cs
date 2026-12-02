@@ -23,7 +23,8 @@ public static partial class WebServer
         {
             if (!IsAuthorized(ctx)) throw new InventoryFault(401, "未登录");
             bool retention = path == "/api/bgi/inventory/retention";
-            bool write = retention || path == "/api/bgi/inventory/follow";
+            bool clear = path == "/api/bgi/inventory/clear";
+            bool write = retention || clear || path == "/api/bgi/inventory/follow";
             if (method != (write ? "POST" : "GET")) throw new InventoryFault(405, "请求方法错误");
             var request = ctx.Request;
             if (write)
@@ -35,6 +36,14 @@ public static partial class WebServer
                 var bytes = new byte[InventoryWriteBodyLimit + 1];
                 int size = await request.InputStream.ReadAtLeastAsync(bytes, bytes.Length, false).ConfigureAwait(false);
                 if (size is 0 or > InventoryWriteBodyLimit) throw new InventoryFault(400, "背包请求长度无效");
+                if (clear)
+                {
+                    var requestScope = ReadInventoryClearRequest(bytes.AsMemory(0, size));
+                    await ClearInventoryScansAsync(requestScope.User, requestScope.Profile, requestScope.Token,
+                        requestScope.Confirmed).ConfigureAwait(false);
+                    await WriteJson(ctx, new { ok = true });
+                    return;
+                }
                 if (retention)
                 {
                     var update = ReadInventoryRetentionUpdate(bytes.AsMemory(0, size));
@@ -72,6 +81,19 @@ public static partial class WebServer
         {
             await WriteJson(ctx, new { ok = false, error = "无法读取或保存背包数据" }, 503);
         }
+    }
+
+    internal static (string User, string Profile, string Token, bool Confirmed) ReadInventoryClearRequest(ReadOnlyMemory<byte> bytes)
+    {
+        using var doc = JsonDocument.Parse(bytes);
+        var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object || root.EnumerateObject().Count() != 4 ||
+            !root.TryGetProperty("user", out var user) || user.ValueKind != JsonValueKind.String ||
+            !root.TryGetProperty("profile", out var profile) || profile.ValueKind != JsonValueKind.String ||
+            !root.TryGetProperty("token", out var token) || token.ValueKind != JsonValueKind.String ||
+            !root.TryGetProperty("confirmed", out var confirmed) || confirmed.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            throw new InventoryFault(400, "背包清理字段无效");
+        return (user.GetString()!, profile.GetString()!, token.GetString()!, confirmed.GetBoolean());
     }
 
     internal static (string User, string Profile, string Period, bool Confirmed) ReadInventoryRetentionUpdate(ReadOnlyMemory<byte> bytes)

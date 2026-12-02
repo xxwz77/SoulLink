@@ -1,13 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace SoulLink.Services
 {
-    /// <summary>
-    /// 自由视角的有界输入队列：钩子只入队，不执行 IPC/IO/等待。
-    /// 位移合并为最新累积值；按键按顺序发送，避免丢失 down/up 状态。
-    /// </summary>
+    /// <summary>同一段连续位移可以合并，按钮和滚轮保留与位移的先后顺序。</summary>
     public sealed class LookInputQueue : IDisposable
     {
         private readonly Func<SessionInput> _input;
@@ -15,127 +13,174 @@ namespace SoulLink.Services
         private readonly Action<string>? _diagnostic;
         private readonly Lock _sync = new();
         private readonly CancellationTokenSource _cts = new();
-        private readonly AutoResetEvent _wake = new(false);
-        private readonly Task _worker;
-        private int _dx, _dy;
-        private bool _dirty;
+        private readonly SemaphoreSlim _wake = new(0, 1);
+        private readonly Queue<Command> _commands = new();
+        private readonly HashSet<string> _queuedDowns = new(StringComparer.OrdinalIgnoreCase);
+        private long _dx, _dy;
+        private int _queuedButtons;
         private bool _disposed;
-        private bool _accepting = true;
-        private long _buttonsSent;
-        private long _movesSent;
+        private long _buttonsSent, _movesSent;
 
-        /// <summary>
-        /// 位移合并窗口（毫秒）。原 20ms（50Hz）上限。
-        ///
-        /// ★ 2026-11-22 提到 8ms（≈125Hz）：前提是 moverel 已改单向发送
-        ///   （见 RelayClient.SendAsyncNoReply / SessionInput.LookRawNoReplyAsync）。
-        ///   否则每条 moverel 仍要等一个 45~64ms 的 RTT，提频只会让队列背压更糟。
-        ///   8ms 与 125Hz 鼠标上报速率相当，位移在合并窗口内聚合后一次下发，
-        ///   不会打爆 256 容量的有界通道。
-        /// </summary>
-        private const int WakeIntervalMs = 8;
+        private const int MaxQueuedButtons = 64;
+        private readonly record struct Command(long Dx, long Dy, string? Button = null, bool Down = false, int Wheel = 0);
 
-        public LookInputQueue(Func<SessionInput> input, Func<double> sensitivity, Action<string>? diagnostic = null)
+        public LookInputQueue(Func<SessionInput> input, Func<double> sensitivity, Action<string>? diagnostic = null,
+            Task? previousCapture = null)
         {
             _input = input;
             _sensitivity = sensitivity;
             _diagnostic = diagnostic;
-            _worker = Task.Run(WorkAsync);
+            Completion = Task.Run(() => WorkAsync(previousCapture));
         }
+
+        public Task Completion { get; }
 
         public void EnqueueMove(int dx, int dy)
         {
             lock (_sync)
             {
-                if (!_accepting) return;
-                _dx += dx; _dy += dy;
-                _dirty = true;
-                _wake.Set();
+                if (_disposed) return;
+                _dx += dx;
+                _dy += dy;
+                Wake();
             }
         }
 
-        public void EnqueueButton(string button, bool down) => Enqueue(new Command(button, down));
-        public void EnqueueWheel(int delta) => Enqueue(new Command(delta));
+        public void EnqueueButton(string button, bool down) => Enqueue(new Command(0, 0, button, down));
+        public void EnqueueWheel(int delta)
+        {
+            if (delta != 0) Enqueue(new Command(0, 0, Wheel: delta));
+        }
 
         private void Enqueue(Command command)
         {
             lock (_sync)
             {
-                if (!_accepting) return;
-                // down/up 是状态，不能像位移一样任意丢弃。满时合并只保留最新释放，
-                // 队列清空由后台按序完成，不会变成“每次点击一个新任务”。
-                if (_buttons.Count >= 64) return;
-                _buttons.Enqueue(command);
-                _wake.Set();
+                if (_disposed) return;
+                if (command.Button is { } button && !command.Down)
+                {
+                    // 每个已接收的 down 都保留对应 up，满载时也要松开按键。
+                    if (!_queuedDowns.Remove(button)) return;
+                }
+                else if (_queuedButtons >= MaxQueuedButtons ||
+                    (command.Button is { } pressed && !_queuedDowns.Add(pressed))) return;
+                if (_dx != 0 || _dy != 0) _commands.Enqueue(TakeMove());
+                _commands.Enqueue(command);
+                _queuedButtons++;
+                Wake();
             }
         }
 
-        private readonly System.Collections.Generic.Queue<Command> _buttons = new();
-        private readonly struct Command
+        private void Wake()
         {
-            public Command(string button, bool down) { Button = button; Down = down; Wheel = 0; }
-            public Command(int wheel) { Button = ""; Wheel = wheel; Down = false; }
-            public string Button { get; }
-            public bool Down { get; }
-            public int Wheel { get; }
+            if (_wake.CurrentCount == 0) _wake.Release();
         }
 
-        private async Task WorkAsync()
+        private Command TakeMove()
         {
+            var move = new Command(_dx, _dy);
+            _dx = _dy = 0;
+            return move;
+        }
+
+        private bool TryTake(out Command command)
+        {
+            lock (_sync)
+            {
+                if (_commands.TryDequeue(out command))
+                {
+                    if (command.Button != null || command.Wheel != 0) _queuedButtons--;
+                    return true;
+                }
+
+                command = TakeMove();
+                return command.Dx != 0 || command.Dy != 0;
+            }
+        }
+
+        private async Task WorkAsync(Task? previousCapture)
+        {
+            SessionInput? input = null;
+            var heldButtons = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var token = _cts.Token;
+            double remainderX = 0, remainderY = 0;
             try
             {
-                while (!_cts.IsCancellationRequested || HasPending)
-                {
-                    _wake.WaitOne(WakeIntervalMs);
-                    while (true)
-                    {
-                        Command? command = null;
-                        int dx = 0, dy = 0;
-                        lock (_sync)
-                        {
-                            if (_buttons.Count > 0) command = _buttons.Dequeue();
-                            else if (_dirty)
-                            {
-                                dx = _dx; dy = _dy;
-                                _dx = _dy = 0; _dirty = false;
-                            }
-                            else break;
-                        }
+                // 快速重新进入时，先等上次捕获释放按住的按钮。
+                if (previousCapture != null) await previousCapture.ConfigureAwait(false);
+                if (token.IsCancellationRequested) return;
+                input = _input();
 
-                        try
+                while (true)
+                {
+                    await _wake.WaitAsync(token).ConfigureAwait(false);
+                    while (!token.IsCancellationRequested && TryTake(out var command))
+                    {
+                        if (command.Button is { } button)
                         {
-                            var input = _input();
-                            if (!input.Relay.IsConnected) continue;
-                            if (command is { } c)
+                            // 即使取消碰上正在写入的 down，最终也会补发释放。
+                            if (command.Down) heldButtons.Add(button);
+                            bool sent = await input.Relay.SendAsyncNoReply(
+                                new { Cmd = command.Down ? "down" : "up", Button = button },
+                                cancellationToken: token).ConfigureAwait(false);
+                            if (!command.Down && !sent && !token.IsCancellationRequested)
+                                sent = (await input.Relay.UpAsync(button).ConfigureAwait(false))?.Ok == true;
+                            if (sent)
                             {
-                                if (c.Wheel != 0) await input.Relay.WheelAsync(c.Wheel).ConfigureAwait(false);
-                                else if (c.Down) await input.Relay.DownAsync(c.Button).ConfigureAwait(false);
-                                else await input.Relay.UpAsync(c.Button).ConfigureAwait(false);
+                                if (!command.Down) heldButtons.Remove(button);
                                 Interlocked.Increment(ref _buttonsSent);
                             }
-                            else
-                            {
-                                double sensitivity = _sensitivity();
-                                int sx = (int)Math.Round(dx * sensitivity);
-                                int sy = (int)Math.Round(dy * sensitivity);
-                                // ★ 单向发送：位移不需要确认，省掉 RTT 等待，
-                                //   让 8ms 合并窗口真正能达到 ~125Hz 上限。
-                                await input.LookRawNoReplyAsync(sx, sy).ConfigureAwait(false);
-                                Interlocked.Increment(ref _movesSent);
-                            }
                         }
-                        catch (Exception ex) { _diagnostic?.Invoke("视角队列发送失败：" + ex.Message); }
+                        else if (command.Wheel != 0)
+                        {
+                            if (await input.Relay.SendAsyncNoReply(new { Cmd = "wheel", Delta = command.Wheel },
+                                cancellationToken: token).ConfigureAwait(false)) Interlocked.Increment(ref _buttonsSent);
+                        }
+                        else
+                        {
+                            double sensitivity = _sensitivity();
+                            double x = command.Dx * sensitivity + remainderX;
+                            double y = command.Dy * sensitivity + remainderY;
+                            int dx = (int)Math.Round(x);
+                            int dy = (int)Math.Round(y);
+                            remainderX = x - dx;
+                            remainderY = y - dy;
+                            if ((dx != 0 || dy != 0) &&
+                                await input.LookRawNoReplyAsync(dx, dy, token).ConfigureAwait(false))
+                                Interlocked.Increment(ref _movesSent);
+                        }
                     }
                 }
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception ex) { _diagnostic?.Invoke("视角队列退出：" + ex.Message); }
+            finally
+            {
+                try
+                {
+                    if (input?.Relay.IsConnected == true)
+                    {
+                        foreach (string button in heldButtons)
+                            await input.Relay.SendAsyncNoReply(new { Cmd = "up", Button = button }, 250).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception ex) { _diagnostic?.Invoke("视角队列释放按键失败：" + ex.Message); }
+                finally
+                {
+                    lock (_sync) _disposed = true;
+                    _wake.Dispose();
+                    _cts.Dispose();
+                }
+            }
         }
-
-        private bool HasPending { get { lock (_sync) return _dirty || _buttons.Count > 0; } }
 
         public (long buttons, long moves, int queued) Statistics
         {
-            get { lock (_sync) return (_buttonsSent, _movesSent, _buttons.Count + (_dirty ? 1 : 0)); }
+            get
+            {
+                lock (_sync)
+                    return (_buttonsSent, _movesSent, _commands.Count + (_dx != 0 || _dy != 0 ? 1 : 0));
+            }
         }
 
         public void Dispose()
@@ -144,19 +189,12 @@ namespace SoulLink.Services
             {
                 if (_disposed) return;
                 _disposed = true;
-                // 退出自由视角不再追赶旧位移；按键释放由 releaseall 独立保证。
                 _dx = _dy = 0;
-                _dirty = false;
-                _buttons.Clear();
+                _commands.Clear();
+                _queuedDowns.Clear();
+                _queuedButtons = 0;
+                _cts.Cancel();
             }
-            _cts.Cancel();
-            _wake.Set();
-            // 不阻塞 UI 等待网络或消息循环；资源由后台发送循环结束时回收。
-            _ = _worker.ContinueWith(_ =>
-            {
-                try { _wake.Dispose(); } catch { }
-                try { _cts.Dispose(); } catch { }
-            }, TaskScheduler.Default);
         }
     }
 }

@@ -5,18 +5,6 @@ namespace SoulLink.Services
 {
     /// <summary>
     /// 把系统光标限制在一个屏幕矩形内（ClipCursor）。
-    ///
-    /// ★ 这是"自由视角"真正该用的模型，和"钉中心 + 相对注入"完全不同：
-    ///
-    ///   钉中心模型：光标隐藏并锁死在画面中心，靠 mouse_event 相对位移转视角。
-    ///              拖拽时远端光标被相对位移推着走、本地光标却每帧被拽回中心，
-    ///              两个位置互相打架 —— 拖地图就是一顿一顿的（用户实测反馈）。
-    ///
-    ///   ClipCursor：光标**真实可见地移动**，只是不许离开画面矩形。
-    ///              移动走 RDP 原生通道（绝对坐标），落点、拖拽、点击全是真实位置，
-    ///              手感和"游戏无边框窗口化"完全一致；到边上也不会跑到别的窗口。
-    ///
-    /// 这就是用户要的效果：鼠标不会从 RDP 窗口出来，但在窗口内跟真鼠标一样。
     /// </summary>
     public static class CursorClip
     {
@@ -34,7 +22,7 @@ namespace SoulLink.Services
 
         /// <summary>
         /// 把光标限制在 (left,top)-(right,bottom) 屏幕矩形内。
-        /// right/bottom 是**开区间**的右下角（ClipCursor 语义），内部会 -1 让光标能到达最后一行/列。
+        /// right/bottom 是开区间的右下边界，全部使用物理屏幕坐标。
         /// </summary>
         public static bool Apply(int left, int top, int width, int height)
         {
@@ -45,8 +33,8 @@ namespace SoulLink.Services
                 {
                     Left = left,
                     Top = top,
-                    Right = left + width - 1,
-                    Bottom = top + height - 1
+                    Right = left + width,
+                    Bottom = top + height
                 };
                 if (ClipCursor(ref r))
                 {

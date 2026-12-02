@@ -35,8 +35,11 @@ internal static class FlowActionBinding
     internal static IEnumerable<ActionItem> Choices(AppConfig config, Account target)
         => config.Actions.Where(action => action != null && !string.IsNullOrWhiteSpace(action.Id))
             .GroupBy(action => action.Id, StringComparer.Ordinal)
-            .Where(group => group.Count() == 1 && group.First().AccountId == target.Id)
+            .Where(group => group.Count() == 1 && IsBoundTo(group.First(), target.Id))
             .Select(group => group.First());
+
+    private static bool IsBoundTo(ActionItem action, string targetId)
+        => !QuickActionPlan.IsBatch(action) && action.AccountId != QuickActionPlan.PrimaryId && action.AccountId == targetId;
 
     internal static ActionItem? Resolve(FlowNode node, string flowAccountId, AppConfig config, out string field, out string error)
     {
@@ -57,7 +60,7 @@ internal static class FlowActionBinding
         }
 
         var matches = config.Actions.Where(action => action?.Id == actionId).Take(2).ToArray();
-        if (matches.Length == 1 && matches[0].AccountId == target.Id)
+        if (matches.Length == 1 && IsBoundTo(matches[0], target.Id))
         {
             error = "";
             return matches[0];
@@ -66,6 +69,8 @@ internal static class FlowActionBinding
         error = matches.Length switch
         {
             0 => "原快捷动作已不存在，请重新选择。",
+            1 when QuickActionPlan.IsBatch(matches[0]) || matches[0].AccountId == QuickActionPlan.PrimaryId
+                => "流程节点需要绑定此账号的单项快捷动作，请重新选择。",
             1 => "原快捷动作不属于当前目标账号，请重新选择。",
             _ => "原快捷动作的标识有重复记录，请重新选择。"
         };

@@ -32,6 +32,7 @@ internal readonly record struct RemoteFeatureRoute(string Path, RemoteFeatureKin
 internal static class RemoteFeatureRoutes
 {
     private static readonly string[] TaskAccount = ["account"];
+    private static readonly string[] TaskPickLists = ["account", "group"];
     private static readonly Dictionary<(string Method, string Path), RemoteFeatureRoute> Fixed = CreateRoutes();
 
     private static Dictionary<(string, string), RemoteFeatureRoute> CreateRoutes()
@@ -52,7 +53,7 @@ internal static class RemoteFeatureRoutes
         Read("/api/bgi/runs", "user", "days", "date", "native");
         Read("/api/bgi/runs/routes", "user", "days", "date");
         Read("/api/bgi/runs/detail", "id");
-        Read("/api/bgi/runs/log", "user", "runId", "day", "routeId", "offset", "limit");
+        Read("/api/bgi/runs/log", "user", "runId", "day", "routeId", "offset", "limit", "after");
         Read("/api/bgi/picks", "user", "days", "date", "kind", "offset", "limit");
         Read("/api/bgi/stats", "user");
         Read("/api/bgi/inventory", "user", "profile", "record");
@@ -60,15 +61,21 @@ internal static class RemoteFeatureRoutes
         Read("/api/bgi/inventory/history", "user", "profile", "category", "name");
         Write("/api/bgi/inventory/follow");
         Write("/api/bgi/inventory/retention");
+        Write("/api/bgi/inventory/clear");
         Read("/api/bgi/editor/status", "account");
         Write("/api/bgi/editor/start");
         Write("/api/bgi/editor/stop");
 
-        Read("/api/miyoushe/mora/summary", "user", "days", "date", "calendar");
-        Read("/api/miyoushe/mora/composition", "accountId");
-        Read("/api/miyoushe/roles", "user");
-        Read("/api/miyoushe/sign/settings", "user");
-        Read("/api/miyoushe/diary-income", "user", "gameUid");
+        Read("/api/miyoushe/mora/summary", "user", "days", "date", "calendar", "region");
+        Read("/api/miyoushe/mora/composition", "accountId", "region");
+        Read("/api/miyoushe/roles", "user", "region");
+        Read("/api/miyoushe/sign/settings", "user", "region");
+        Read("/api/miyoushe/sign/logs", "user", "region", "limit", "batchId");
+        Read("/api/miyoushe/sign/calendar", "user", "region", "uid");
+        Read("/api/miyoushe/login/status", "user", "region");
+        Write("/api/miyoushe/sign/run");
+        Read("/api/miyoushe/diary-income", "user", "region", "gameUid");
+        Read("/api/miyoushe/history", "account", "region", "uid");
         Write("/api/miyoushe/roles");
         Write("/api/miyoushe/sign/settings");
 
@@ -82,18 +89,25 @@ internal static class RemoteFeatureRoutes
         Write("/api/workbench/copy");
 
         Read("/api/updates", "kind", "source");
+        Read("/api/messages/feed", "after", "user");
+        Read("/api/updates/android-experimental");
         Read("/api/updates/status", "accountId", "jobId");
         Read("/api/updates/settings", "kind", "accountId");
         Write("/api/updates/run");
         Write("/api/updates/settings");
         Write("/api/updates/cancel");
 
-        foreach (string name in new[] { "version", "groups", "onedragons", "picklists", "templatelists",
-            "pickable/js", "pickable/pathing", "pickable/solotasks" })
+        foreach (string name in new[] { "version", "capabilities", "groups", "onedragons",
+            "pickable/pathing", "pickable/keymouse", "pickable/solotasks" })
             Get("/taskedit/api/" + name, RemoteFeatureKind.TaskRead, TaskAccount);
+        Get("/taskedit/api/pickable/js", RemoteFeatureKind.TaskRead, "account", "details");
         Get("/taskedit/api/jssettings", RemoteFeatureKind.TaskRead, "account", "folder");
-        foreach (string name in new[] { "onedragons", "picklists", "templatelists" })
-            Post("/taskedit/api/" + name, RemoteFeatureKind.TaskWrite, TaskAccount);
+        Post("/taskedit/api/onedragons", RemoteFeatureKind.TaskWrite, TaskAccount);
+        foreach (string name in new[] { "picklists", "templatelists" })
+        {
+            Get("/taskedit/api/" + name, RemoteFeatureKind.TaskRead, TaskPickLists);
+            Post("/taskedit/api/" + name, RemoteFeatureKind.TaskWrite, TaskPickLists);
+        }
         return routes;
     }
 
@@ -150,6 +164,16 @@ internal static class RemoteFeatureRoutes
         if (route.Kind is RemoteFeatureKind.TaskRead or RemoteFeatureKind.TaskWrite &&
             (!values.TryGetValue("account", out string? account) || string.IsNullOrWhiteSpace(account)))
             return false;
+        if (values.TryGetValue("details", out string? details) && details != "1") return false;
+        if (values.TryGetValue("group", out string? group) && !TryName(Uri.EscapeDataString(group), out _)) return false;
+
+        if (values.TryGetValue("region", out string? region) && !IsOfficialDataRegion(region))
+            return false;
+        if (values.TryGetValue("batchId", out string? batchId))
+        {
+            if (!Guid.TryParseExact(batchId, "N", out var batch)) return false;
+            values["batchId"] = batch.ToString("N");
+        }
 
         var canonical = new StringBuilder();
         foreach (var (key, value) in values)
@@ -160,6 +184,8 @@ internal static class RemoteFeatureRoutes
         query = canonical.ToString();
         return true;
     }
+
+    internal static bool IsOfficialDataRegion(string? region) => region is "cn" or "os";
 
     private static bool TryName(string segment, out string encoded)
     {

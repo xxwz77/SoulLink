@@ -43,15 +43,10 @@ namespace SoulLink.Services
         /// 识别 BetterGI 配置并返回该次探测的详情。
         /// </summary>
         private static (Target? Source, List<string> Probed, string Detail) Resolve(
-            string inputPath, string account, string preferredPath)
+            string inputPath, string account)
         {
             var probed = new List<string>();
             string input = (inputPath ?? "").Trim().Trim('"');
-            if (input.Length == 0 && !string.IsNullOrWhiteSpace(preferredPath))
-            {
-                var preferred = Resolve(preferredPath, account, "");
-                if (preferred.Source != null) return preferred;
-            }
             if (input.Length == 0 || string.Equals(input, "@bound", StringComparison.OrdinalIgnoreCase))
             {
                 string bound = "";
@@ -61,11 +56,15 @@ namespace SoulLink.Services
                     probed.Add("账号「" + account + "」没有已绑定的 BetterGI 路径");
                     return (null, probed, "未指定路径，且该账号没有已绑定的 BetterGI 路径");
                 }
-                input = File.Exists(bound) && string.Equals(Path.GetExtension(bound), ".exe", StringComparison.OrdinalIgnoreCase)
+                if (BgiPathResolver.HasSharedBoundDirectory(account, bound))
+                    return (null, probed, "多个账号共用该 BetterGI 目录，请为所选账号绑定独立目录");
+                input = string.Equals(Path.GetExtension(bound), ".exe", StringComparison.OrdinalIgnoreCase)
                     ? Path.GetDirectoryName(bound) ?? bound : bound;
                 probed.Add("使用已绑定路径：" + bound);
             }
 
+            if (!IsLocalPath(input))
+                return (null, probed, "请选择本机 BetterGI 目录或配置 JSON 的绝对路径");
             if (File.Exists(input)) return ResolveFile(input, probed);
             if (!Directory.Exists(input))
             {
@@ -82,6 +81,14 @@ namespace SoulLink.Services
                 probed.Add("config.json：存在（同级）");
             }
             return ResolveFile(config, probed);
+        }
+
+        private static bool IsLocalPath(string path)
+        {
+            if (!Path.IsPathFullyQualified(path) || path.StartsWith(@"\\", StringComparison.Ordinal)) return false;
+            string? root = Path.GetPathRoot(path);
+            try { return root != null && new DriveInfo(root).DriveType is DriveType.Fixed or DriveType.Removable or DriveType.Ram; }
+            catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException) { return false; }
         }
 
         private static (Target?, List<string>, string) ResolveFile(string input, List<string> probed)

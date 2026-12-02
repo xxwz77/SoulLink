@@ -101,6 +101,7 @@ function fixture({ mobile = true, mediaSupported = true, webCodecs = true, proto
     VideoDecoder: webCodecs ? class {
       constructor(callbacks) { this.callbacks = callbacks; this.state = 'unconfigured'; decoders.push(this); }
       configure() { this.state = 'configured'; }
+      reset() { this.state = 'unconfigured'; }
       decode(chunk) { decodedChunks.push(chunk); }
       close() { assert.notEqual(this.state, 'closed'); this.state = 'closed'; }
     } : undefined,
@@ -481,6 +482,25 @@ const framedH264 = (...nals) => {
   header.writeUInt32BE(data.length);
   return Buffer.concat([header, data]);
 };
+
+test('a changed desktop SPS with the same AVC profile waits for an IDR and restores separate parameter packets', async () => {
+  const sps = [0x67, 66, 192, 30, 0x11], replacement = [0x67, 66, 192, 30, 0x22];
+  const pps = [0x68, 0xaa], key = [0x65, 0xf0];
+  const frames = [framedH264(sps, pps, key), framedH264(replacement), framedH264([0x41, 0xaa]), framedH264(key)];
+  const pending = deferred();
+  const f = fixture({ hosted: true, protocol: 'https:', initial: { ...first, videoEnabled: true }, reply: async url => {
+    if (url.includes('/idr?')) return { ok: true, json: async () => ({ ok: true }) };
+    return { ok: true, body: { getReader: () => ({
+      read: () => frames.length ? Promise.resolve({ value: frames.shift() }) : pending.promise,
+      cancel: async () => pending.resolve({ done: true }),
+    }) } };
+  } });
+  f.api.startPlayback();
+  await settle();
+  assert.deepEqual(f.decodedChunks.map(frame => frame.type), ['key', 'key']);
+  assert.deepEqual(Buffer.from(f.decodedChunks[1].data), framedH264(replacement, pps, key).subarray(4));
+  f.pause();
+});
 
 test('length-prefixed H.264 reader handles split headers and bounded payloads', async () => {
   const { api } = fixture({ reply: noop });

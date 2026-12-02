@@ -23,15 +23,26 @@ namespace SoulLink.Services
     public sealed record MiyousheCredentialState(string Account, string State, string Detail, long UpdatedAtMs);
     internal sealed record MiyousheLedgerScope(string Account, string GameUid, string Region, string YearMonth, int Kind,
         long WindowStartMs, long WindowEndMs);
-    internal sealed record MiyousheLedgerCursor(MiyousheLedgerScope Scope, int Page, string StateJson);
+    internal sealed record MiyousheLedgerCursor(MiyousheLedgerScope Scope, int Page, string StateJson,
+        string Generation = "");
+    internal sealed record MiyousheLedgerPage(string RawList, long FetchedAtMs);
     public sealed record MiyousheArchive(IReadOnlyList<MiyousheRole> Roles,
         IReadOnlyList<MiyousheLedgerEntry> Entries, IReadOnlyList<MiyousheLedgerDay> Days,
         IReadOnlyList<MiyousheLedgerMonth> Months, IReadOnlyList<MiyousheSignResult> Signs,
         MiyousheCredentialState? CredentialState);
 
     /// <summary>独立米游社事实库。原始流水不做分类、过滤或击杀数推断。</summary>
-    internal sealed class MiyousheStore
+    internal sealed partial class MiyousheStore
     {
+        private const string LedgerEntryColumns = "account,game_uid,region,year_month,kind,action_id,action,num,single_mora," +
+            "count,time_text,ts_ms,raw_json,source,fetched_date,source_ordinal,pull_confirmed,fetched_at_ms";
+        private const string LedgerEntryDefinition = @"(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,game_uid TEXT NOT NULL,region TEXT NOT NULL DEFAULT '',
+ year_month TEXT NOT NULL,kind INTEGER NOT NULL,action_id INTEGER NOT NULL,action TEXT NOT NULL DEFAULT '',
+ num INTEGER,single_mora INTEGER,count INTEGER,time_text TEXT NOT NULL DEFAULT '',ts_ms INTEGER,raw_json TEXT NOT NULL,source TEXT NOT NULL,
+ fetched_date TEXT NOT NULL DEFAULT '',source_ordinal INTEGER NOT NULL DEFAULT 0,
+ pull_confirmed INTEGER NOT NULL DEFAULT 0,fetched_at_ms INTEGER NOT NULL,
+ UNIQUE(account,game_uid,region,year_month,kind,action_id,time_text,raw_json,source_ordinal))";
         internal static MiyousheStore Shared { get; set; } = new(() =>
             System.IO.Path.Combine(AppIdentity.DataDir, "miyoushe", "miyoushe.db"));
         private readonly Func<string> _path;
@@ -45,6 +56,13 @@ namespace SoulLink.Services
         internal Exception? LastFailure => _lastFailure;
         internal int ErrorCountForTest { get; private set; }
         internal MiyousheStore(Func<string> path) { _path = path; }
+
+        internal void CloseForTest()
+        {
+            _db?.Dispose();
+            _db = null;
+            _healthy = false;
+        }
 
         internal async Task<T> RunAsync<T>(Func<SqliteConnection, T> action, T fallback, CancellationToken ct = default)
         {
@@ -108,11 +126,7 @@ CREATE TABLE IF NOT EXISTS my_sign_log(id INTEGER PRIMARY KEY AUTOINCREMENT,acco
  game_uid TEXT NOT NULL DEFAULT '',sign_date TEXT NOT NULL,state TEXT NOT NULL,retcode INTEGER NOT NULL DEFAULT 0,
  message TEXT NOT NULL DEFAULT '',reward_name TEXT NOT NULL DEFAULT '',reward_cnt INTEGER NOT NULL DEFAULT 0,
  ts_ms INTEGER NOT NULL,UNIQUE(account,game_uid,sign_date));
-CREATE TABLE IF NOT EXISTS my_ledger_entry(account TEXT NOT NULL,game_uid TEXT NOT NULL,region TEXT NOT NULL DEFAULT '',
- year_month TEXT NOT NULL,kind INTEGER NOT NULL,action_id INTEGER NOT NULL,action TEXT NOT NULL DEFAULT '',
- num INTEGER,single_mora INTEGER,count INTEGER,time_text TEXT NOT NULL DEFAULT '',ts_ms INTEGER,raw_json TEXT NOT NULL,source TEXT NOT NULL,
- fetched_date TEXT NOT NULL DEFAULT '',source_ordinal INTEGER NOT NULL DEFAULT 0,
- pull_confirmed INTEGER NOT NULL DEFAULT 0,fetched_at_ms INTEGER NOT NULL,PRIMARY KEY(account,game_uid,kind,action_id,time_text,raw_json,source_ordinal));
+CREATE TABLE IF NOT EXISTS my_ledger_entry" + LedgerEntryDefinition + @";
 CREATE TABLE IF NOT EXISTS my_ledger_day(account TEXT NOT NULL,game_uid TEXT NOT NULL,day TEXT NOT NULL,kind INTEGER NOT NULL,
  primogems INTEGER,mora INTEGER,raw_json TEXT NOT NULL,source TEXT NOT NULL,fetched_at_ms INTEGER NOT NULL,
  PRIMARY KEY(account,game_uid,day));
@@ -122,8 +136,8 @@ CREATE TABLE IF NOT EXISTS my_ledger_month(account TEXT NOT NULL,game_uid TEXT N
  PRIMARY KEY(account,game_uid,year_month));
 CREATE TABLE IF NOT EXISTS my_cred_state(account TEXT PRIMARY KEY,state TEXT NOT NULL DEFAULT 'ok',
  detail TEXT NOT NULL DEFAULT '',updated_at_ms INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS ix_my_entry_account_time ON my_ledger_entry(account,game_uid,ts_ms);
-CREATE INDEX IF NOT EXISTS ix_my_mora_account_day ON my_ledger_entry(account COLLATE NOCASE,ts_ms) WHERE kind=2;
+CREATE TABLE IF NOT EXISTS my_os_cred_state(account TEXT PRIMARY KEY,state TEXT NOT NULL DEFAULT 'ok',
+ detail TEXT NOT NULL DEFAULT '',updated_at_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS my_mora_route_income(
  entry_rowid INTEGER PRIMARY KEY,account TEXT NOT NULL,game_uid TEXT NOT NULL,entry_ts_ms INTEGER NOT NULL,
  amount INTEGER NOT NULL,run_id TEXT,route_id TEXT,route_name TEXT,route_start_ms INTEGER,route_end_ms INTEGER,
@@ -135,7 +149,9 @@ state TEXT NOT NULL,detail TEXT NOT NULL DEFAULT '',pages INTEGER NOT NULL DEFAU
 started_at_ms INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS my_ledger_cursor(account TEXT NOT NULL,game_uid TEXT NOT NULL,region TEXT NOT NULL,
  year_month TEXT NOT NULL,kind INTEGER NOT NULL,window_start_ms INTEGER NOT NULL,window_end_ms INTEGER NOT NULL,
- page INTEGER NOT NULL,state_json TEXT NOT NULL,PRIMARY KEY(account,game_uid,year_month,kind));
+ page INTEGER NOT NULL,state_json TEXT NOT NULL,generation TEXT NOT NULL DEFAULT '',PRIMARY KEY(account,game_uid,year_month,kind));
+CREATE TABLE IF NOT EXISTS my_ledger_stage(generation TEXT NOT NULL,page INTEGER NOT NULL,raw_list TEXT NOT NULL,
+ fetched_at_ms INTEGER NOT NULL,PRIMARY KEY(generation,page));
 CREATE INDEX IF NOT EXISTS ix_my_pull_account_role_time ON my_pull_log(account,game_uid,started_at_ms DESC);
 CREATE TABLE IF NOT EXISTS my_sign_batch(batch_id TEXT PRIMARY KEY,account TEXT NOT NULL,state TEXT NOT NULL,
 started_at_ms INTEGER NOT NULL,ended_at_ms INTEGER NOT NULL);
@@ -153,12 +169,36 @@ CREATE INDEX IF NOT EXISTS ix_my_sign_date ON my_sign_log(account,sign_date);";
             EnsureColumn("my_ledger_entry", "fetched_date", "TEXT NOT NULL DEFAULT ''");
             EnsureColumn("my_ledger_entry", "single_mora", "INTEGER");
             EnsureColumn("my_ledger_entry", "count", "INTEGER");
+            EnsureColumn("my_ledger_cursor", "generation", "TEXT NOT NULL DEFAULT ''");
+            MigrateLedgerEntryIdentity();
             EnsureColumn("my_ledger_month", "year_month", "TEXT NOT NULL DEFAULT ''");
             EnsureColumn("my_ledger_month", "raw_json", "TEXT NOT NULL DEFAULT '{}'");
             EnsureColumn("my_ledger_month", "source", "TEXT NOT NULL DEFAULT 'ys_ledger/monthInfo'");
             if (!_migrationChecked) { CopyLegacyFacts(); _migrationChecked=true; }
-            cmd.CommandText = "PRAGMA user_version=4;";
+            MigrateLedgerReceiptTimes();
+        }
+
+        private void MigrateLedgerEntryIdentity()
+        {
+            bool preserveRowIds = !HasColumn("my_ledger_entry", "id");
+            using var tx = _db!.BeginTransaction();
+            using var cmd = _db.CreateCommand();
+            cmd.Transaction = tx;
+            if (preserveRowIds)
+            {
+                // Keep existing route and classification references valid.
+                cmd.CommandText = "ALTER TABLE my_ledger_entry RENAME TO my_ledger_entry_old;" +
+                    "CREATE TABLE my_ledger_entry" + LedgerEntryDefinition + ";" +
+                    "INSERT INTO my_ledger_entry(id," + LedgerEntryColumns + ") SELECT rowid," + LedgerEntryColumns +
+                    " FROM my_ledger_entry_old; DROP TABLE my_ledger_entry_old;";
+                cmd.ExecuteNonQuery();
+            }
+            cmd.CommandText = "CREATE INDEX IF NOT EXISTS ix_my_entry_account_time ON my_ledger_entry(account,game_uid,ts_ms);" +
+                "CREATE INDEX IF NOT EXISTS ix_my_mora_account_day ON my_ledger_entry(account COLLATE NOCASE,ts_ms) WHERE kind=2;" +
+                "CREATE TABLE IF NOT EXISTS my_ledger_entry_reconciled AS SELECT id AS original_entry_id," + LedgerEntryColumns +
+                ",CAST(0 AS INTEGER) AS reconciled_at_ms,CAST('' AS TEXT) AS generation FROM my_ledger_entry WHERE 0;";
             cmd.ExecuteNonQuery();
+            tx.Commit();
         }
 
         private void PreserveLegacyTables()
@@ -215,16 +255,35 @@ CASE WHEN kind='mora' THEN amount ELSE NULL END,'{}','legacy/my_ledger_day',ts_m
             alter.ExecuteNonQuery();
         }
         internal Task<int> SaveRoleAsync(MiyousheRole role, string raw, long fetchedAt, CancellationToken ct = default)
+            => RunAsync(db => WriteRole(db, null, role, raw, fetchedAt), 0, ct);
+
+        internal Task<bool> ReplaceRoleListAsync(string account, string region, List<(MiyousheRole Role, string Raw)> roles,
+            long fetchedAt, CancellationToken ct)
             => RunAsync(db =>
             {
+                using var tx = db.BeginTransaction();
+                using var remove = db.CreateCommand();
+                remove.Transaction = tx;
+                remove.CommandText = "DELETE FROM my_role WHERE account=$a AND (substr(region,1,3)='os_')=$os;";
+                Add(remove, "$a", account);
+                Add(remove, "$os", region == "os" ? 1 : 0);
+                remove.ExecuteNonQuery();
+                foreach (var item in roles) WriteRole(db, tx, item.Role, item.Raw, fetchedAt);
+                tx.Commit();
+                return true;
+            }, false, ct);
+
+        private static int WriteRole(SqliteConnection db, SqliteTransaction? transaction, MiyousheRole role, string raw, long fetchedAt)
+        {
                 using var cmd = db.CreateCommand();
+                cmd.Transaction = transaction;
                 cmd.CommandText = @"INSERT INTO my_role(account,game_uid,region,nickname,level,raw_json,fetched_at_ms)
 VALUES($a,$u,$r,$n,$l,$raw,$at) ON CONFLICT(account,game_uid) DO UPDATE SET region=excluded.region,
 nickname=excluded.nickname,level=excluded.level,raw_json=excluded.raw_json,fetched_at_ms=excluded.fetched_at_ms;";
                 Add(cmd,"$a",role.Account); Add(cmd,"$u",role.GameUid); Add(cmd,"$r",role.Region);
                 Add(cmd,"$n",role.Nickname); Add(cmd,"$l",role.Level); Add(cmd,"$raw",raw); Add(cmd,"$at",fetchedAt);
                 return cmd.ExecuteNonQuery();
-            }, 0, ct);
+        }
 
         internal Task<int> SaveSignAsync(MiyousheSignResult row, CancellationToken ct = default)
             => RunAsync(db =>
@@ -251,23 +310,25 @@ AND sign_date=$d AND state IN('success','already'));";
                 return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 1;
             }, false, ct);
 
-        internal Task<MiyousheCredentialState?> GetCredentialStateAsync(string account, CancellationToken ct)
-            => RunAsync(db => ReadCredentialState(db, account), null, ct);
+        internal Task<MiyousheCredentialState?> GetCredentialStateAsync(string account, CancellationToken ct, string? region = null)
+            => RunAsync(db => ReadCredentialState(db, account, region ?? MiyousheService.RegionFor(account)), null, ct);
 
-        private static MiyousheCredentialState? ReadCredentialState(SqliteConnection db, string account)
+        private static string CredentialStateTable(string region) => region == "os" ? "my_os_cred_state" : "my_cred_state";
+
+        private static MiyousheCredentialState? ReadCredentialState(SqliteConnection db, string account, string region)
         {
             using var cmd = db.CreateCommand();
-            cmd.CommandText = "SELECT account,state,detail,updated_at_ms FROM my_cred_state WHERE account=$a;";
+            cmd.CommandText = "SELECT account,state,detail,updated_at_ms FROM " + CredentialStateTable(region) + " WHERE account=$a;";
             Add(cmd,"$a",account);
             using var reader = cmd.ExecuteReader();
             return reader.Read() ? new(reader.GetString(0),reader.GetString(1),reader.GetString(2),reader.GetInt64(3)) : null;
         }
 
-        internal Task SetCredentialStateAsync(string account, string state, string detail, long now, CancellationToken ct = default)
+        internal Task SetCredentialStateAsync(string account, string state, string detail, long now, CancellationToken ct = default, string? region = null)
             => RunAsync(db =>
             {
                 using var cmd = db.CreateCommand();
-                cmd.CommandText = @"INSERT INTO my_cred_state(account,state,detail,updated_at_ms) VALUES($a,$s,$d,$at)
+                cmd.CommandText = "INSERT INTO " + CredentialStateTable(region ?? MiyousheService.RegionFor(account)) + @"(account,state,detail,updated_at_ms) VALUES($a,$s,$d,$at)
 ON CONFLICT(account) DO UPDATE SET state=excluded.state,detail=excluded.detail,updated_at_ms=excluded.updated_at_ms;";
                 Add(cmd,"$a",account); Add(cmd,"$s",state); Add(cmd,"$d",detail); Add(cmd,"$at",now);
                 return cmd.ExecuteNonQuery();
@@ -280,19 +341,20 @@ ON CONFLICT(account) DO UPDATE SET state=excluded.state,detail=excluded.detail,u
                 cmd.CommandText = @"INSERT INTO my_ledger_month(account,game_uid,year_month,current_primogems,current_mora,
 last_primogems,last_mora,primogem_rate,mora_rate,raw_json,source,fetched_at_ms)
 VALUES($a,$u,$ym,$p,$m,$lp,$lm,$pr,$mr,$raw,$src,$at)
-ON CONFLICT(account,game_uid,year_month) DO UPDATE SET current_primogems=excluded.current_primogems,
-current_mora=excluded.current_mora,last_primogems=excluded.last_primogems,last_mora=excluded.last_mora,
-primogem_rate=excluded.primogem_rate,mora_rate=excluded.mora_rate,raw_json=excluded.raw_json,
-source=excluded.source,fetched_at_ms=excluded.fetched_at_ms;";
+ON CONFLICT(account,game_uid,year_month) DO UPDATE SET current_primogems=COALESCE(excluded.current_primogems,my_ledger_month.current_primogems),
+current_mora=COALESCE(excluded.current_mora,my_ledger_month.current_mora),last_primogems=COALESCE(excluded.last_primogems,my_ledger_month.last_primogems),
+last_mora=COALESCE(excluded.last_mora,my_ledger_month.last_mora),primogem_rate=COALESCE(excluded.primogem_rate,my_ledger_month.primogem_rate),
+mora_rate=COALESCE(excluded.mora_rate,my_ledger_month.mora_rate),raw_json=excluded.raw_json,
+source=excluded.source,fetched_at_ms=excluded.fetched_at_ms
+WHERE excluded.fetched_at_ms >= my_ledger_month.fetched_at_ms;";
                 Add(cmd,"$a",row.Account); Add(cmd,"$u",row.GameUid); Add(cmd,"$ym",row.YearMonth);
                 Add(cmd,"$p",row.CurrentPrimogems); Add(cmd,"$m",row.CurrentMora); Add(cmd,"$lp",row.LastPrimogems);
                 Add(cmd,"$lm",row.LastMora); Add(cmd,"$pr",row.PrimogemRate); Add(cmd,"$mr",row.MoraRate);
                 Add(cmd,"$raw",row.RawJson); Add(cmd,"$src",row.Source); Add(cmd,"$at",row.FetchedAtMs);
                 return cmd.ExecuteNonQuery();
-            }, 0, ct);
+            }, -1, ct);
         internal Task<int> SaveLedgerFactsAsync(IReadOnlyList<MiyousheLedgerEntry> entries,
-            IReadOnlyList<MiyousheLedgerDay> days, CancellationToken ct = default, bool stableOccurrences = false,
-            MiyousheLedgerCursor? cursor = null, MiyousheLedgerScope? clearCursor = null)
+            IReadOnlyList<MiyousheLedgerDay> days, CancellationToken ct = default, bool stableOccurrences = false)
             => RunAsync(db =>
             {
                 using var tx = db.BeginTransaction();
@@ -300,7 +362,7 @@ source=excluded.source,fetched_at_ms=excluded.fetched_at_ms;";
                 using var confirm = db.CreateCommand();
                 confirm.Transaction = tx;
                 confirm.CommandText = @"SELECT rowid,pull_confirmed FROM my_ledger_entry
- WHERE account=$a AND game_uid=$u AND kind=$k AND action_id=$ai AND time_text=$tt AND raw_json=$raw
+ WHERE account=$a AND game_uid=$u AND region=$r AND year_month=$ym AND kind=$k AND action_id=$ai AND time_text=$tt AND raw_json=$raw
  ORDER BY source_ordinal LIMIT 1 OFFSET $ord;";
                 using var mark = db.CreateCommand();
                 mark.Transaction = tx;
@@ -312,6 +374,7 @@ source=excluded.source,fetched_at_ms=excluded.fetched_at_ms;";
                     {
                         confirm.Parameters.Clear();
                         Add(confirm, "$a", row.Account); Add(confirm, "$u", row.GameUid);
+                        Add(confirm, "$r", row.Region); Add(confirm, "$ym", row.YearMonth);
                         Add(confirm, "$k", row.Kind); Add(confirm, "$ai", row.ActionId);
                         Add(confirm, "$tt", row.TimeText); Add(confirm, "$raw", row.RawJson);
                         Add(confirm, "$ord", row.SourceOrdinal);
@@ -330,25 +393,39 @@ source=excluded.source,fetched_at_ms=excluded.fetched_at_ms;";
                         }
                     }
 
-                    using var cmd = db.CreateCommand(); cmd.Transaction = tx;
-                    cmd.CommandText = @"INSERT OR IGNORE INTO my_ledger_entry(account,game_uid,region,year_month,kind,
+                    inserted += InsertLedgerEntry(db, tx, row, stableOccurrences);
+                }
+                SaveLedgerDays(db, tx, days);
+                tx.Commit();
+                return inserted;
+            }, -1, ct);
+
+        private static int InsertLedgerEntry(SqliteConnection db, SqliteTransaction tx,
+            MiyousheLedgerEntry row, bool confirmed)
+        {
+            using var cmd = db.CreateCommand(); cmd.Transaction = tx;
+            cmd.CommandText = @"INSERT OR IGNORE INTO my_ledger_entry(account,game_uid,region,year_month,kind,
 action_id,action,num,single_mora,count,time_text,ts_ms,raw_json,source,fetched_at_ms,fetched_date,source_ordinal,pull_confirmed)
 VALUES($a,$u,$r,$ym,$k,$ai,$an,$n,$sm,$cnt,$tt,$ts,$raw,$src,$at,$fd,
  CASE WHEN $stable=0 THEN $ord ELSE COALESCE((SELECT MAX(source_ordinal) FROM my_ledger_entry
- WHERE account=$a AND game_uid=$u AND kind=$k AND action_id=$ai AND time_text=$tt AND raw_json=$raw),-1)+1 END,$stable);";
-                    Add(cmd,"$a",row.Account); Add(cmd,"$u",row.GameUid); Add(cmd,"$r",row.Region);
-                    Add(cmd,"$ym",row.YearMonth); Add(cmd,"$k",row.Kind); Add(cmd,"$ai",row.ActionId);
-                    Add(cmd,"$an",row.Action); Add(cmd,"$n",row.Num); Add(cmd,"$sm",row.SingleMora); Add(cmd,"$cnt",row.Count);
-                    Add(cmd,"$tt",row.TimeText); Add(cmd,"$ts",row.TsMs);
-                    Add(cmd,"$raw",row.RawJson); Add(cmd,"$src",row.Source); Add(cmd,"$at",row.FetchedAtMs);
-                    Add(cmd,"$fd",row.TsMs.HasValue?DateTimeOffset.FromUnixTimeMilliseconds(row.TsMs.Value).LocalDateTime.ToString("yyyy-MM-dd"):"");
-                    Add(cmd,"$ord",row.SourceOrdinal); Add(cmd,"$stable",stableOccurrences ? 1 : 0);
-                    inserted += cmd.ExecuteNonQuery();
-                }
-                foreach (var row in days)
-                {
-                    using var cmd = db.CreateCommand(); cmd.Transaction = tx;
-                    cmd.CommandText = @"INSERT INTO my_ledger_day(account,game_uid,day,kind,primogems,mora,raw_json,source,fetched_at_ms)
+ WHERE account=$a AND game_uid=$u AND region=$r AND year_month=$ym AND kind=$k AND action_id=$ai AND time_text=$tt AND raw_json=$raw),-1)+1 END,$stable);";
+            Add(cmd,"$a",row.Account); Add(cmd,"$u",row.GameUid); Add(cmd,"$r",row.Region);
+            Add(cmd,"$ym",row.YearMonth); Add(cmd,"$k",row.Kind); Add(cmd,"$ai",row.ActionId);
+            Add(cmd,"$an",row.Action); Add(cmd,"$n",row.Num); Add(cmd,"$sm",row.SingleMora); Add(cmd,"$cnt",row.Count);
+            Add(cmd,"$tt",row.TimeText); Add(cmd,"$ts",row.TsMs);
+            Add(cmd,"$raw",row.RawJson); Add(cmd,"$src",row.Source); Add(cmd,"$at",row.FetchedAtMs);
+            Add(cmd,"$fd",row.TsMs.HasValue ? LedgerDate(DateTimeOffset.FromUnixTimeMilliseconds(row.TsMs.Value)) : "");
+            Add(cmd,"$ord",row.SourceOrdinal); Add(cmd,"$stable",confirmed ? 1 : 0);
+            return cmd.ExecuteNonQuery();
+        }
+
+        private static void SaveLedgerDays(SqliteConnection db, SqliteTransaction tx,
+            IReadOnlyList<MiyousheLedgerDay> days)
+        {
+            foreach (var row in days)
+            {
+                using var cmd = db.CreateCommand(); cmd.Transaction = tx;
+                cmd.CommandText = @"INSERT INTO my_ledger_day(account,game_uid,day,kind,primogems,mora,raw_json,source,fetched_at_ms)
 VALUES($a,$u,$d,$k,$p,$m,$raw,$src,$at) ON CONFLICT(account,game_uid,day) DO UPDATE SET
 kind=CASE WHEN excluded.source='ys_ledger/monthInfo' THEN excluded.kind ELSE my_ledger_day.kind END,
 primogems=CASE WHEN excluded.source='ys_ledger/monthInfo' AND my_ledger_day.source<>'ys_ledger/monthInfo' THEN excluded.primogems
@@ -358,31 +435,11 @@ mora=CASE WHEN excluded.source='ys_ledger/monthInfo' AND my_ledger_day.source<>'
 raw_json=excluded.raw_json,source=excluded.source,fetched_at_ms=excluded.fetched_at_ms
 WHERE my_ledger_day.source<>'ys_ledger/monthInfo' OR
  (excluded.source='ys_ledger/monthInfo' AND excluded.fetched_at_ms>=my_ledger_day.fetched_at_ms);";
-                    Add(cmd,"$a",row.Account); Add(cmd,"$u",row.GameUid); Add(cmd,"$d",row.Day); Add(cmd,"$k",row.Kind);
-                    Add(cmd,"$p",row.Primogems); Add(cmd,"$m",row.Mora); Add(cmd,"$raw",row.RawJson);
-                    Add(cmd,"$src",row.Source); Add(cmd,"$at",row.FetchedAtMs); cmd.ExecuteNonQuery();
-                }
-                if (cursor != null)
-                {
-                    using var cmd = LedgerScopeCommand(db, cursor.Scope);
-                    cmd.Transaction = tx;
-                    cmd.CommandText = @"INSERT INTO my_ledger_cursor(account,game_uid,region,year_month,kind,window_start_ms,
-window_end_ms,page,state_json) VALUES($a,$uid,$r,$month,$kind,$lo,$hi,$page,$state)
-ON CONFLICT(account,game_uid,year_month,kind) DO UPDATE SET region=excluded.region,window_start_ms=excluded.window_start_ms,
-window_end_ms=excluded.window_end_ms,page=excluded.page,state_json=excluded.state_json;";
-                    Add(cmd, "$page", cursor.Page);
-                    Add(cmd, "$state", cursor.StateJson);
-                    cmd.ExecuteNonQuery();
-                }
-                if (clearCursor != null)
-                {
-                    using var cmd = LedgerScopeCommand(db, clearCursor);
-                    cmd.Transaction = tx;
-                    cmd.CommandText = "DELETE FROM my_ledger_cursor WHERE " + LedgerScopeFilter;
-                    cmd.ExecuteNonQuery();
-                }
-                tx.Commit(); return inserted;
-            }, cursor != null || clearCursor != null ? -1 : 0, ct);
+                Add(cmd,"$a",row.Account); Add(cmd,"$u",row.GameUid); Add(cmd,"$d",row.Day); Add(cmd,"$k",row.Kind);
+                Add(cmd,"$p",row.Primogems); Add(cmd,"$m",row.Mora); Add(cmd,"$raw",row.RawJson);
+                Add(cmd,"$src",row.Source); Add(cmd,"$at",row.FetchedAtMs); cmd.ExecuteNonQuery();
+            }
+        }
 
         private const string LedgerScopeFilter = "account=$a AND game_uid=$uid AND region=$r AND year_month=$month AND kind=$kind "
             + "AND window_start_ms=$lo AND window_end_ms=$hi";
@@ -404,16 +461,16 @@ window_end_ms=excluded.window_end_ms,page=excluded.page,state_json=excluded.stat
             => RunAsync<MiyousheLedgerCursor?>(db =>
             {
                 using var cmd = LedgerScopeCommand(db, scope);
-                cmd.CommandText = "SELECT page,state_json FROM my_ledger_cursor WHERE " + LedgerScopeFilter;
+                cmd.CommandText = "SELECT page,state_json,generation FROM my_ledger_cursor WHERE " + LedgerScopeFilter;
                 using var reader = cmd.ExecuteReader();
-                return reader.Read() ? new(scope, reader.GetInt32(0), reader.GetString(1)) : null;
+                return reader.Read() ? new(scope, reader.GetInt32(0), reader.GetString(1), reader.GetString(2)) : null;
             }, null, ct);
 
         internal Task<IReadOnlyList<string>> ListAccountsAsync(CancellationToken ct = default)
             => RunAsync<IReadOnlyList<string>>(db =>
             {
                 using var cmd = db.CreateCommand();
-                cmd.CommandText = @"SELECT account FROM my_role UNION SELECT account FROM my_cred_state
+                cmd.CommandText = @"SELECT account FROM my_role UNION SELECT account FROM my_cred_state UNION SELECT account FROM my_os_cred_state
 UNION SELECT account FROM my_sign_log ORDER BY account COLLATE NOCASE;";
                 var list = new List<string>();
                 using var reader = cmd.ExecuteReader();
@@ -442,21 +499,15 @@ UNION SELECT account FROM my_sign_log ORDER BY account COLLATE NOCASE;";
             var month = new DateTime(day.Year, day.Month, 1);
             string today = day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             var monthKeys = new[] { "currentMonth", "lastMonth", "twoMonthsAgo" };
-            var months = new string[monthKeys.Length];
-            for (var i = 0; i < months.Length; i++)
-                months[i] = month.AddMonths(-i).ToString("yyyy-MM", CultureInfo.InvariantCulture);
-
             return RunAsync<IReadOnlyList<MiyousheDiaryIncome>?>(db =>
             {
                 var dayIncome = ReadDiaryDay(db, account, uid, today, midnight);
                 var periods = new List<MiyousheDiaryIncome> { new("today", today, dayIncome.Mora, dayIncome.Primogems) };
-                var stored = ReadDiaryMonths(db, account, uid, months[^1], months[0]);
-                for (var i = 0; i < months.Length; i++)
+                var stored = ReadMonthlySnapshots(db, account, uid, month.AddMonths(1 - monthKeys.Length), month);
+                for (var i = 0; i < monthKeys.Length; i++)
                 {
-                    var value = stored.GetValueOrDefault(months[i]);
-                    var following = i == 0 ? default : stored.GetValueOrDefault(months[i - 1]);
-                    periods.Add(new(monthKeys[i], months[i], value.Mora ?? following.LastMora,
-                        value.Primogems ?? following.LastPrimogems));
+                    var income = ResolveMonthlyIncome(month.AddMonths(-i), stored);
+                    periods.Add(new(monthKeys[i], income.Month, income.Mora, income.Primogems));
                 }
                 return periods;
             }, null, ct);
@@ -501,26 +552,6 @@ UNION SELECT account FROM my_sign_log ORDER BY account COLLATE NOCASE;";
                 catch (JsonException) { }
             }
             return (mora, primogems);
-        }
-
-        private static Dictionary<string, (long? Mora, long? Primogems, long? LastMora, long? LastPrimogems)> ReadDiaryMonths(
-            SqliteConnection db, string account, string uid, string first, string latest)
-        {
-            using var cmd = db.CreateCommand();
-            cmd.CommandText = """
-                SELECT year_month,current_mora,current_primogems,last_mora,last_primogems FROM my_ledger_month
-                WHERE account=$account COLLATE NOCASE AND game_uid=$uid AND year_month BETWEEN $first AND $latest
-                ORDER BY fetched_at_ms DESC;
-                """;
-            Add(cmd, "$account", account);
-            Add(cmd, "$uid", uid);
-            Add(cmd, "$first", first);
-            Add(cmd, "$latest", latest);
-            using var reader = cmd.ExecuteReader();
-            var months = new Dictionary<string, (long?, long?, long?, long?)>();
-            while (reader.Read())
-                months.TryAdd(reader.GetString(0), (OptLong(reader, 1), OptLong(reader, 2), OptLong(reader, 3), OptLong(reader, 4)));
-            return months;
         }
 
         internal async Task<MiyousheArchive> QueryAsync(string account, int limit = 5000, CancellationToken ct = default)
@@ -585,7 +616,8 @@ FROM my_sign_log WHERE account=$a ORDER BY ts_ms DESC LIMIT 400;";
             => RunAsync<long?>(db =>
             {
                 using var cmd = db.CreateCommand();
-                cmd.CommandText = "SELECT started_at_ms FROM my_pull_log WHERE account=$a AND game_uid=$u ORDER BY started_at_ms DESC LIMIT 1;";
+                // Insertion order still identifies the most recent pull after a backwards clock correction.
+                cmd.CommandText = "SELECT started_at_ms FROM my_pull_log WHERE account=$a AND game_uid=$u ORDER BY rowid DESC LIMIT 1;";
                 Add(cmd, "$a", account);
                 Add(cmd, "$u", uid);
                 return cmd.ExecuteScalar() is long start ? start : null;
@@ -603,22 +635,84 @@ pages=excluded.pages,inserted=excluded.inserted,updated_at_ms=excluded.updated_a
                 Add(cmd,"$st",row.StartedAtMs); Add(cmd,"$at",row.UpdatedAtMs); return cmd.ExecuteNonQuery();
             },0,ct);
 
-        internal Task<int> SaveBatchAsync(MiyousheBatch row,CancellationToken ct=default)
-            => RunAsync(db=>{using var cmd=db.CreateCommand();cmd.CommandText=@"INSERT INTO my_sign_batch(batch_id,account,state,started_at_ms,ended_at_ms)
-VALUES($id,$a,$s,$st,$end) ON CONFLICT(batch_id) DO UPDATE SET state=excluded.state,ended_at_ms=excluded.ended_at_ms;";
-            Add(cmd,"$id",row.BatchId);Add(cmd,"$a",row.Account);Add(cmd,"$s",row.State);Add(cmd,"$st",row.StartedAtMs);Add(cmd,"$end",row.EndedAtMs);
-            return cmd.ExecuteNonQuery();},0,ct);
-        internal Task<int> SaveTaskResultAsync(MiyousheTaskExecution row,CancellationToken ct=default)
-            => RunAsync(db=>{using var cmd=db.CreateCommand();cmd.CommandText=@"INSERT INTO my_sign_task(batch_id,account,region,task_id,game_uid,state,retcode,detail,attempts,duration_ms,ts_ms)
-VALUES($b,$a,$r,$t,$u,$s,$code,$d,$n,$dur,$ts) ON CONFLICT(batch_id,account,region,task_id) DO UPDATE SET state=excluded.state,
-retcode=excluded.retcode,detail=excluded.detail,attempts=excluded.attempts,duration_ms=excluded.duration_ms,ts_ms=excluded.ts_ms;";
-            Add(cmd,"$b",row.BatchId);Add(cmd,"$a",row.Account);Add(cmd,"$r",row.Region);Add(cmd,"$t",row.TaskId);Add(cmd,"$u",row.GameUid);
-            Add(cmd,"$s",row.State);Add(cmd,"$code",row.Retcode);Add(cmd,"$d",row.Detail);Add(cmd,"$n",row.Attempts);Add(cmd,"$dur",row.DurationMs);Add(cmd,"$ts",row.TsMs);
-            return cmd.ExecuteNonQuery();},0,ct);
-        internal Task<IReadOnlyList<MiyousheTaskExecution>> QueryTasksAsync(string account,int limit=1000,CancellationToken ct=default)
-            => RunAsync<IReadOnlyList<MiyousheTaskExecution>>(db=>{using var cmd=db.CreateCommand();cmd.CommandText=@"SELECT batch_id,account,region,task_id,game_uid,state,retcode,detail,attempts,duration_ms,ts_ms
-FROM my_sign_task WHERE account=$a ORDER BY ts_ms DESC LIMIT $n;";Add(cmd,"$a",account);Add(cmd,"$n",Math.Clamp(limit,1,10000));
-            var list=new List<MiyousheTaskExecution>();using var reader=cmd.ExecuteReader();while(reader.Read())list.Add(new(reader.GetString(0),reader.GetString(1),reader.GetString(2),reader.GetString(3),reader.GetString(4),reader.GetString(5),reader.GetInt32(6),reader.GetString(7),reader.GetInt32(8),reader.GetInt64(9),reader.GetInt64(10)));return list;},Array.Empty<MiyousheTaskExecution>(),ct);
+        internal Task<int> SaveBatchAsync(MiyousheBatch row, CancellationToken ct = default)
+            => RunAsync(db => UpsertSignBatch(db, null, row), 0, ct);
+
+        internal Task<bool> CompleteSignBatchAsync(MiyousheBatch batch, IReadOnlyList<MiyousheTaskExecution> results)
+            => RunAsync(db =>
+            {
+                using var transaction = db.BeginTransaction();
+                foreach (var row in results) UpsertSignTask(db, transaction, row);
+                UpsertSignBatch(db, transaction, batch);
+                transaction.Commit();
+                return true;
+            }, false, CancellationToken.None);
+
+        private static int UpsertSignBatch(SqliteConnection db, SqliteTransaction? transaction, MiyousheBatch row)
+        {
+            using var cmd = db.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.CommandText = """
+                INSERT INTO my_sign_batch(batch_id, account, state, started_at_ms, ended_at_ms)
+                VALUES($id, $account, $state, $start, $end)
+                ON CONFLICT(batch_id) DO UPDATE SET state=excluded.state, ended_at_ms=excluded.ended_at_ms;
+                """;
+            Add(cmd, "$id", row.BatchId);
+            Add(cmd, "$account", row.Account);
+            Add(cmd, "$state", row.State);
+            Add(cmd, "$start", row.StartedAtMs);
+            Add(cmd, "$end", row.EndedAtMs);
+            return cmd.ExecuteNonQuery();
+        }
+
+        private static void UpsertSignTask(SqliteConnection db, SqliteTransaction transaction, MiyousheTaskExecution row)
+        {
+            using var cmd = db.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.CommandText = """
+                INSERT INTO my_sign_task(batch_id, account, region, task_id, game_uid, state, retcode, detail, attempts, duration_ms, ts_ms)
+                VALUES($batch, $account, $region, $task, $uid, $state, $code, $detail, $attempts, $duration, $time)
+                ON CONFLICT(batch_id, account, region, task_id) DO UPDATE SET game_uid=excluded.game_uid,
+                    state=excluded.state, retcode=excluded.retcode, detail=excluded.detail, attempts=excluded.attempts,
+                    duration_ms=excluded.duration_ms, ts_ms=excluded.ts_ms;
+                """;
+            Add(cmd, "$batch", row.BatchId);
+            Add(cmd, "$account", row.Account);
+            Add(cmd, "$region", row.Region);
+            Add(cmd, "$task", row.TaskId);
+            Add(cmd, "$uid", row.GameUid);
+            Add(cmd, "$state", row.State);
+            Add(cmd, "$code", row.Retcode);
+            Add(cmd, "$detail", row.Detail);
+            Add(cmd, "$attempts", row.Attempts);
+            Add(cmd, "$duration", row.DurationMs);
+            Add(cmd, "$time", row.TsMs);
+            cmd.ExecuteNonQuery();
+        }
+
+        internal Task<IReadOnlyList<MiyousheTaskExecution>> QueryTasksAsync(string account, int limit = 1000,
+            CancellationToken ct = default, string? region = null, string? batchId = null)
+            => RunAsync<IReadOnlyList<MiyousheTaskExecution>>(db =>
+            {
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = """
+                    SELECT batch_id, account, region, task_id, game_uid, state, retcode, detail, attempts, duration_ms, ts_ms
+                    FROM my_sign_task WHERE account=$account COLLATE NOCASE AND ($region IS NULL OR region=$region)
+                      AND ($batch IS NULL OR batch_id=$batch)
+                    ORDER BY ts_ms DESC, rowid DESC LIMIT $limit;
+                    """;
+                Add(cmd, "$account", account);
+                Add(cmd, "$region", region);
+                Add(cmd, "$batch", batchId);
+                Add(cmd, "$limit", Math.Clamp(limit, 1, 10000));
+                var list = new List<MiyousheTaskExecution>();
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                    list.Add(new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
+                        reader.GetString(4), reader.GetString(5), reader.GetInt32(6), reader.GetString(7),
+                        reader.GetInt32(8), reader.GetInt64(9), reader.GetInt64(10)));
+                return list;
+            }, Array.Empty<MiyousheTaskExecution>(), ct);
 
         internal Task<bool> HasTaskSuccessAsync(string account,string taskId,string day,CancellationToken ct=default)
             => RunAsync(db=>{using var cmd=db.CreateCommand();cmd.CommandText=@"SELECT EXISTS(SELECT 1 FROM my_sign_task

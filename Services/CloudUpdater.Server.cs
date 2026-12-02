@@ -68,11 +68,24 @@ public static partial class CloudUpdater
         catch (Exception error) when (error is JsonException or ArgumentException) { return null; }
     }
 
-    private static async Task<Manifest?> FetchServerReleaseAsync(Uri endpoint, CancellationToken ct)
+    internal static string ServerFeedPath(bool experimental)
+        => experimental ? "/api/windows-update/experimental" : "/api/windows-update";
+
+    private static async Task<Manifest?> FetchOptionalExperimentalReleaseAsync(Uri endpoint, CancellationToken ct)
+    {
+        try { return await FetchServerReleaseAsync(endpoint, experimental: true, ct).ConfigureAwait(false); }
+        catch (Exception error) when (!ct.IsCancellationRequested &&
+            (error is HttpRequestException or IOException or InvalidDataException or OperationCanceledException))
+        {
+            return null;
+        }
+    }
+
+    private static async Task<Manifest?> FetchServerReleaseAsync(Uri endpoint, bool experimental, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(12));
-        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(endpoint, "/api/windows-update/update.json"));
+        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(endpoint, ServerFeedPath(experimental) + "/update.json"));
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         using var response = await UpdateServer.SendAsync(request,
             HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
@@ -80,22 +93,22 @@ public static partial class CloudUpdater
         response.EnsureSuccessStatusCode();
 
         if (response.Content.Headers.ContentLength > MaximumManifestSize)
-            throw new InvalidDataException("正式版发布清单过大。");
+            throw new InvalidDataException("更新发布清单过大。");
         using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
         var bytes = new byte[MaximumManifestSize + 1];
         int size = await stream.ReadAtLeastAsync(bytes.AsMemory(), bytes.Length, throwOnEndOfStream: false,
             timeout.Token).ConfigureAwait(false);
-        if (size > MaximumManifestSize) throw new InvalidDataException("正式版发布清单过大。");
-        return ParseServerRelease(bytes.AsSpan(0, size), endpoint);
+        if (size > MaximumManifestSize) throw new InvalidDataException("更新发布清单过大。");
+        return ParseServerRelease(bytes.AsSpan(0, size), endpoint, experimental);
     }
 
-    internal static Manifest ParseServerRelease(ReadOnlySpan<byte> bytes, Uri endpoint)
+    internal static Manifest ParseServerRelease(ReadOnlySpan<byte> bytes, Uri endpoint, bool experimental = false)
     {
         ServerRelease? release;
         try { release = JsonSerializer.Deserialize<ServerRelease>(bytes, ServerJson); }
-        catch (JsonException) { throw new InvalidDataException("正式版发布清单无效。"); }
-        if (release?.Version is not { } version || !TryVersion(version, out var main))
-            throw new InvalidDataException("正式版发布清单缺少有效版本。");
+        catch (JsonException) { throw new InvalidDataException("更新发布清单无效。"); }
+        if (release?.Version is not { } version || !TryVersion(version, out var main) || experimental && main.Build == 0)
+            throw new InvalidDataException("更新发布清单缺少有效版本。");
 
         var core = ReadServerAsset(release.Core, v => $"update-{v}.zip", main);
         var agent = ReadServerAsset(release.Agent, v => $"agent-{v}.zip");
@@ -104,7 +117,7 @@ public static partial class CloudUpdater
         return new Manifest
         {
             Version = version, Notes = release.Notes ?? "", Core = core, Agent = agent, Broker = broker,
-            UpdateEndpoint = endpoint
+            UpdateEndpoint = endpoint, UsesExperimentalFeed = experimental
         };
     }
 
@@ -113,7 +126,7 @@ public static partial class CloudUpdater
         if (asset?.Version is not { } version || !TryVersion(version, out var parsed) ||
             (expected != null && parsed != expected) || asset.Name != fileName(version) ||
             asset.Size is <= 0 or > MaximumAssetSize || asset.Sha256 is not { Length: 64 } hash || !hash.All(Uri.IsHexDigit))
-            throw new InvalidDataException("正式版发布清单缺少有效的组件校验信息。");
+            throw new InvalidDataException("更新发布清单缺少有效的组件校验信息。");
         return new Asset(asset.Name, parsed, hash, asset.Size);
     }
 }

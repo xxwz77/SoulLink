@@ -477,10 +477,10 @@
                     <StackPanel Orientation="Horizontal">
                         <TextBlock Text="灵敏度" FontSize="10.5" VerticalAlignment="Center"
                                    Foreground="{DynamicResource TextMuted}" Margin="0,0,6,0" />
-                        <Slider x:Name="SensSlider" Width="100" Minimum="1" Maximum="12" Value="4"
+                        <Slider x:Name="SensSlider" Width="100" Minimum="1" Maximum="12"
                                 IsSnapToTickEnabled="True" TickFrequency="0.5" SmallChange="0.5"
                                 VerticalAlignment="Center" ValueChanged="SensSlider_ValueChanged" />
-                        <TextBlock x:Name="SensText" Text="4.0x" FontSize="10.5" VerticalAlignment="Center"
+                        <TextBlock x:Name="SensText" Text="1.0x" FontSize="10.5" VerticalAlignment="Center"
                                    Foreground="{DynamicResource CyanBrush}" Margin="6,0,14,0" Width="34" />
                         <Border Width="1" Background="{DynamicResource HoverFill}" Margin="0,2" />
                         <TextBlock Text="锁定热键" FontSize="10.5" VerticalAlignment="Center"

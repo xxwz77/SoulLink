@@ -2,6 +2,8 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -12,16 +14,23 @@ namespace SoulLink.Services;
 internal static class WebHost
 {
     private static readonly object State = new();
-    private static readonly Version ManagedHelperVersion = new(1, 0, 13);
+    private static readonly Version ManagedHelperVersion = new(1, 0, 17);
+    private static readonly Version RelayOnlyHelperVersion = new(1, 0, 18);
     private static Process? _proc;
     private static Channel<ManagedWebAuthentication>? _authenticationUpdates;
     private static ManagedWebAuthentication? _authentication;
+    private static TaskCompletionSource<bool>? _helperStarted;
     private static bool _helperReady;
-    private static int _externalPort;
+    private static int _editorPort;
     private static int _internalPort;
+    private static bool _relayOnly;
+    private static int _relayUsers;
+    private static int _relayTaskUsers;
+    private static bool _stopping;
 
     internal static int InternalPort => Volatile.Read(ref _internalPort);
-    internal static int ExternalPort => Volatile.Read(ref _externalPort);
+    internal static int TaskEditPort => Volatile.Read(ref _editorPort);
+    private static int ExternalPort => Volatile.Read(ref _relayOnly) ? 0 : TaskEditPort;
     internal static int BrowserPort => App.Config?.Settings?.IsWebAccessEnabled == true
         ? ServiceRunning ? ExternalPort : InternalPort : 0;
     internal static event Action? StatusChanged;
@@ -38,74 +47,195 @@ internal static class WebHost
         }
     }
 
-    internal static bool HasManagedTaskEdit(int port) => port == ExternalPort && InternalPort > 0
+    internal static bool HasManagedTaskEdit(int port) => port > 0 && port == TaskEditPort && InternalPort > 0
         && WebServer.RunningPort == InternalPort && ServiceRunning;
 
-    internal static void Apply(AppSettings? settings)
+    internal static async Task<bool> WaitForManagedTaskEditAsync(int port, CancellationToken ct)
     {
+        Task<bool>? started;
         lock (State)
         {
-            if (settings?.IsWebAccessEnabled != true)
+            if (HasManagedTaskEdit(port)) return true;
+            started = port == _editorPort ? _helperStarted?.Task : null;
+        }
+        if (started == null) return false;
+        try { return await started.WaitAsync(TimeSpan.FromSeconds(8), ct).ConfigureAwait(false) && HasManagedTaskEdit(port); }
+        catch (TimeoutException) { return false; }
+    }
+
+    internal static OfficialRelayLease UseOfficialRelay() => new();
+
+    internal sealed class OfficialRelayLease : IDisposable
+    {
+        private bool _usesMain;
+        private bool _usesTaskEdit;
+        private bool _disposed;
+
+        internal int GetBackendPort(bool taskEdit, CancellationToken ct)
+        {
+            lock (State)
             {
-                StopCore();
-                return;
-            }
-            int externalPort = settings.WebPort;
-            int configuredInternal = settings.WebInternalPort;
-            var authentication = new ManagedWebAuthentication(settings.WebPassword, WebServer.EnsureAuthToken());
-            bool sameBackend = externalPort == _externalPort && _internalPort > 0
-                && WebServer.RunningPort == _internalPort && (configuredInternal == 0 || configuredInternal == _internalPort);
-            if (sameBackend && HasHelperProcess)
-            {
-                if (_authentication == authentication || _authenticationUpdates?.Writer.TryWrite(authentication) == true)
+                ct.ThrowIfCancellationRequested();
+                if (_disposed || _stopping) return 0;
+                if (!_usesMain)
                 {
-                    _authentication = authentication;
-                    return;
+                    _usesMain = true;
+                    _relayUsers++;
                 }
-                StopHelper();
-            }
+                if (taskEdit && !_usesTaskEdit)
+                {
+                    _usesTaskEdit = true;
+                    _relayTaskUsers++;
+                }
 
-            if (!sameBackend) StopCore();
-            // A different process on this port has no managed credential channel. Do not start a backend it could inherit.
-            if (WebServer.IsAnywhereListening(externalPort))
-            {
-                StopCore();
-                LogBus.Error("网页入口未启动", "网页端口已被其他进程占用，请关闭原网页服务或更换端口");
-                return;
+                int port = CurrentBackendPort(taskEdit);
+                if (port != 0) return port;
+                ApplyCore(App.Config?.Settings);
+                return CurrentBackendPort(taskEdit);
             }
-            int internalPort = sameBackend ? _internalPort
-                : configuredInternal > 0 ? configuredInternal : ResolveInternalPort(externalPort);
-            if (internalPort <= 0)
-            {
-                LogBus.Error("网页入口未启动", "找不到可用的回环内部端口");
-                return;
-            }
+        }
 
-            try
+        public void Dispose()
+        {
+            lock (State)
             {
-                if (!sameBackend) WebServer.Apply(internalPort);
-                if (WebServer.RunningPort != internalPort) throw new IOException("主程序回环端口绑定失败");
-                _externalPort = externalPort;
-                _internalPort = internalPort;
-                StartService(externalPort, internalPort, authentication);
-            }
-            catch (Exception ex)
-            {
-                DisableExternal(ex.Message);
+                if (_disposed) return;
+                _disposed = true;
+                if (!_usesMain) return;
+                _relayUsers--;
+                if (_usesTaskEdit) _relayTaskUsers--;
+                if (_stopping || !_relayOnly) return;
+                if (_relayUsers == 0) StopCore();
+                else if (_usesTaskEdit && _relayTaskUsers == 0)
+                {
+                    StopHelper();
+                    _editorPort = 0;
+                }
             }
         }
     }
 
+    private static int CurrentBackendPort(bool taskEdit)
+    {
+        if (_internalPort <= 0 || WebServer.RunningPort != _internalPort) return 0;
+        if (!taskEdit) return _internalPort;
+        return HasHelperProcess ? _editorPort : 0;
+    }
+
+    internal static void Apply(AppSettings? settings)
+    {
+        lock (State)
+            if (!_stopping) ApplyCore(settings);
+    }
+
+    private static void ApplyCore(AppSettings? settings)
+    {
+        if (settings?.IsWebAccessEnabled != true)
+        {
+            if (_relayUsers == 0) StopCore();
+            else ApplyRelayCore();
+            return;
+        }
+
+        try
+        {
+            int editorPort = settings.WebPort;
+            int configuredInternal = settings.WebInternalPort;
+            var authentication = new ManagedWebAuthentication(settings.WebPassword, WebServer.EnsureAuthToken());
+            bool sameBackend = !_relayOnly && editorPort == _editorPort && _internalPort > 0 &&
+                WebServer.RunningPort == _internalPort && (configuredInternal == 0 || configuredInternal == _internalPort);
+            if (sameBackend && HasHelperProcess)
+            {
+                if (UpdateAuthentication(authentication)) return;
+                StopHelper();
+            }
+            if (!sameBackend) StopCore();
+            // A different process on this port has no managed credential channel.
+            if (editorPort <= 0 || WebServer.IsAnywhereListening(editorPort))
+                throw new IOException("网页端口已被其他进程占用，请关闭原网页服务或更换端口");
+
+            int internalPort = sameBackend ? _internalPort
+                : configuredInternal > 0 ? configuredInternal : ResolveInternalPort(editorPort);
+            if (internalPort <= 0) throw new IOException("找不到可用的回环内部端口");
+
+            if (!sameBackend) WebServer.Apply(internalPort);
+            if (WebServer.RunningPort != internalPort) throw new IOException("主程序回环端口绑定失败");
+            _editorPort = editorPort;
+            _internalPort = internalPort;
+            StartService(editorPort, internalPort, authentication, relayOnly: false);
+        }
+        catch (Exception ex)
+        {
+            StopFailedHelper(ex.Message, relayOnly: false);
+        }
+    }
+
+    private static void ApplyRelayCore()
+    {
+        try
+        {
+            string token = WebServer.EnsureAuthToken();
+            if (!_relayOnly || CurrentBackendPort(taskEdit: false) == 0)
+            {
+                StopCore();
+                int internalPort = FindLoopbackPort();
+                if (internalPort <= 0) throw new IOException("找不到可用的回环内部端口");
+                WebServer.Apply(internalPort);
+                if (WebServer.RunningPort != internalPort) throw new IOException("主程序回环端口绑定失败");
+                _internalPort = internalPort;
+                _relayOnly = true;
+            }
+            if (_relayTaskUsers == 0) return;
+
+            var authentication = new ManagedWebAuthentication("", token);
+            if (HasHelperProcess && UpdateAuthentication(authentication)) return;
+            StopHelper();
+            _editorPort = FindLoopbackPort(_internalPort);
+            if (_editorPort <= 0) throw new IOException("任务编辑回环端口不可用");
+            StartService(_editorPort, _internalPort, authentication, relayOnly: true);
+        }
+        catch (Exception ex)
+        {
+            StopFailedHelper(ex.Message, relayOnly: true);
+        }
+    }
+
+    private static bool UpdateAuthentication(ManagedWebAuthentication authentication)
+    {
+        if (_authentication != authentication && _authenticationUpdates?.Writer.TryWrite(authentication) != true)
+            return false;
+        _authentication = authentication;
+        return true;
+    }
+
+    private static int FindLoopbackPort(int except = 0)
+    {
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            using var reservation = new TcpListener(IPAddress.Loopback, 0);
+            reservation.Start();
+            int port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+            reservation.Stop();
+            if (port != except && WebServer.CanBindLoopback(port)) return port;
+        }
+        return 0;
+    }
+
     internal static void Stop()
     {
-        lock (State) StopCore();
+        lock (State)
+        {
+            _stopping = true;
+            StopCore();
+        }
     }
 
     private static void StopCore()
     {
         StopHelper();
-        _externalPort = 0;
+        _editorPort = 0;
         _internalPort = 0;
+        _relayOnly = false;
         WebServer.Stop();
     }
 
@@ -114,6 +244,8 @@ internal static class WebHost
         var process = _proc;
         _proc = null;
         _helperReady = false;
+        _helperStarted?.TrySetResult(false);
+        _helperStarted = null;
         _authenticationUpdates?.Writer.TryComplete();
         _authenticationUpdates = null;
         _authentication = null;
@@ -131,13 +263,18 @@ internal static class WebHost
         finally { process.Dispose(); }
     }
 
-    private static void DisableExternal(string reason)
+    private static void StopFailedHelper(string reason, bool relayOnly)
     {
         StopHelper();
-        if (_internalPort <= 0 || WebServer.RunningPort != _internalPort || WebServer.IsAnywhereListening(_externalPort))
+        if (_internalPort <= 0 || WebServer.RunningPort != _internalPort || !relayOnly && WebServer.IsAnywhereListening(_editorPort))
         {
             StopCore();
-            LogBus.Error("网页入口未启动", reason);
+            LogBus.Error(relayOnly ? "中转回环未启动" : "网页入口未启动", reason);
+        }
+        else if (relayOnly)
+        {
+            _editorPort = 0;
+            LogBus.Error("中转任务编辑未启动", reason);
         }
         else
         {
@@ -149,12 +286,13 @@ internal static class WebHost
     internal static int ResolveInternalPort(int externalPort) => WebServer.ResolveInternalPort(externalPort);
     internal static string ServiceExePath => Path.Combine(AppIdentity.ExeDir, "SoulLink.TaskEdit.exe");
 
-    private static void StartService(int externalPort, int internalPort, ManagedWebAuthentication authentication)
+    private static void StartService(int editorPort, int internalPort, ManagedWebAuthentication authentication, bool relayOnly)
     {
         string exe = ServiceExePath;
         if (!File.Exists(exe)) throw new FileNotFoundException("网页服务程序缺失，请使用完整安装包");
         var info = FileVersionInfo.GetVersionInfo(exe);
-        if (new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart) < ManagedHelperVersion)
+        if (new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart) <
+            (relayOnly ? RelayOnlyHelperVersion : ManagedHelperVersion))
             throw new InvalidOperationException("网页服务程序版本过低，请使用完整安装包更新");
         var start = new ProcessStartInfo(exe)
         {
@@ -166,11 +304,12 @@ internal static class WebHost
             StandardInputEncoding = new System.Text.UTF8Encoding(false),
         };
         start.ArgumentList.Add("--port");
-        start.ArgumentList.Add(externalPort.ToString(CultureInfo.InvariantCulture));
+        start.ArgumentList.Add(editorPort.ToString(CultureInfo.InvariantCulture));
         start.ArgumentList.Add("--internal-port");
         start.ArgumentList.Add(internalPort.ToString(CultureInfo.InvariantCulture));
         start.ArgumentList.Add("--parent-pid");
         start.ArgumentList.Add(Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+        if (relayOnly) start.ArgumentList.Add("--relay-only");
         start.Environment["SOULLINK_CONFIG"] = Path.GetFullPath(ConfigStore.ConfigPath);
         start.Environment["SOULLINK_DATA_DIR"] = Path.GetFullPath(AppIdentity.DataDir);
         start.Environment[ManagedWebAuthentication.EnvironmentName] = authentication.Encode();
@@ -182,6 +321,7 @@ internal static class WebHost
         });
         var process = Process.Start(start) ?? throw new IOException("无法启动网页服务");
         _proc = process;
+        _helperStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         _authentication = authentication;
         _authenticationUpdates = updates;
         _ = Task.Run(() => SendAuthenticationAsync(process, updates.Reader));
@@ -205,7 +345,7 @@ internal static class WebHost
             lock (State)
             {
                 if (!ReferenceEquals(_proc, process)) return;
-                DisableExternal("无法同步更新后的网页鉴权配置");
+                StopFailedHelper("无法同步更新后的网页鉴权配置", _relayOnly);
             }
         }
     }
@@ -221,7 +361,9 @@ internal static class WebHost
                 {
                     if (!ReferenceEquals(_proc, process)) return;
                     _helperReady = true;
-                    LogBus.Ok("网页入口已就绪", "http://" + WebServer.LocalIp() + ":" + _externalPort + "/");
+                    _helperStarted?.TrySetResult(true);
+                    if (_relayOnly) LogBus.Ok("中转任务编辑回环已就绪", "仅本机连接");
+                    else LogBus.Ok("网页入口已就绪", "http://" + WebServer.LocalIp() + ":" + ExternalPort + "/");
                     StatusChanged?.Invoke();
                 }
             }
@@ -237,7 +379,7 @@ internal static class WebHost
         {
             if (!ReferenceEquals(_proc, process)) return;
             int exitCode = process.ExitCode;
-            DisableExternal("网页服务已退出（退出代码 " + exitCode + "）");
+            StopFailedHelper("网页服务已退出（退出代码 " + exitCode + "）", _relayOnly);
         }
     }
 }

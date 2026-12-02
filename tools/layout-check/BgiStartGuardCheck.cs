@@ -60,6 +60,16 @@ public static class BgiStartGuardCheck
   ok=await BgiStartGuard.BeforeStartAsync(2,"BetterGI.exe",default,noKey);
   Check(ok.Ok&&string.Join(",",steps)=="direct-close,exit","没有快捷键时直接关闭");
 
+  steps.Clear();
+  int authorizations = 0;
+  ok = await BgiStartGuard.BeforeStartAsync(2, "BetterGI.exe", default, ports,
+      authorize: () => ++authorizations == 1);
+  Check(!ok.Ok && steps.Contains("send:relay:4321") && !steps.Contains("close"), "发停止键后撤销授权时不再关闭 BGI");
+
+  steps.Clear();
+  ok = await BgiStartGuard.BeforeStartAsync(2, "BetterGI.exe", default, noKey, authorize: () => false);
+  Check(!ok.Ok && steps.Count == 0, "关闭前授权不通过时无进程操作");
+
   steps.Clear();running=false;
   ok=await BgiStartGuard.BeforeStartAsync(2,"BetterGI.exe",default,noKey);
   Check(ok.Ok&&steps.Count==0,"BGI 未运行时直接继续");

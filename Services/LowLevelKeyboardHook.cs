@@ -90,7 +90,9 @@ namespace SoulLink.Services
 
         internal static bool IsPhysicalKeyDown(int key) => (GetAsyncKeyState(key) & 0x8000) != 0;
 
-        public bool Install()
+        public bool Install() => Install(preserveKeyPress: false);
+
+        private bool Install(bool preserveKeyPress)
         {
             if (_hook != IntPtr.Zero) return true;
             _proc = Callback;
@@ -98,7 +100,9 @@ namespace SoulLink.Services
             {
                 // 新安装的 LL 钩子会排在已安装的 RDP 钩子之前；重挂见 Rearm()。
                 _modifiers = ReadPhysicalModifiers();
-                _matcher.SynchronizeModifiers(_modifiers);
+                _matcher.SynchronizeModifiers(_modifiers, preserveKeyPress);
+                if (!preserveKeyPress && _spec is { IsMouse: false, Key: > 0 } spec)
+                    _matcher.SynchronizeKeyDown(IsPhysicalKeyDown((int)spec.Key));
                 Volatile.Write(ref _sharedModifiers, _modifiers);
                 _hook = SetWindowsHookEx(WH_KEYBOARD_LL, _proc, GetModuleHandle(null), 0);
                 if (_hook == IntPtr.Zero) return false;
@@ -120,7 +124,7 @@ namespace SoulLink.Services
         {
             if (_hook == IntPtr.Zero) return false;
             Uninstall();
-            return Install();
+            return Install(preserveKeyPress: true);
         }
 
         public void Uninstall()
@@ -149,9 +153,10 @@ namespace SoulLink.Services
 
                 var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
                 bool injected = (info.flags & LLKHF_INJECTED) != 0;
+                bool canTrigger = !injected && isDown && _spec?.Key == info.vkCode && CanTrigger?.Invoke() == true;
                 bool swallow = _matcher.Key(info.vkCode, isDown,
                     injected,
-                    CanTrigger?.Invoke() == true,
+                    canTrigger,
                     CanSuppressModifiers?.Invoke() == true,
                     out bool matched);
                 _modifiers = _matcher.Modifiers;

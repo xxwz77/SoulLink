@@ -63,6 +63,7 @@ namespace SoulLink
 
         protected override async void OnStartup(StartupEventArgs e)
         {
+            Controls.KeyboardFocusPresentation.Install();
             if (e.Args is ["--bgi-queue", var queuePipe, var queueParent] && int.TryParse(queueParent, out int parentPid))
             {
                 Shutdown(await BgiQueueDispatcher.RunInSessionAsync(queuePipe, parentPid));
@@ -182,7 +183,6 @@ namespace SoulLink
                 try { Services.ScheduleRunnerHost.Shutdown(); } catch { }
                 try { Services.DesktopPlugins.Shutdown(); } catch { }
                 try { Services.RouteUpdateSchedulerHost.Shutdown(); } catch { }
-                Services.WindowsTimeCalibration.Stop();
                 // ★ 3.3.45：WebHost.Stop 会一并停掉回环 WebServer 与独立服务子进程，
                 //   不留孤儿进程占着对外端口。
                 try { Services.WebHost.Stop(); } catch { }
@@ -642,12 +642,12 @@ namespace SoulLink
         {
             var action = Config.Actions.FirstOrDefault();
             if (action == null) { ShowMainWindow(); return; }
-            var r = await ActionService.ExecuteAsync(action, Config);
+            var r = await ActionService.ExecuteQuickActionAsync(action, Config);
             LogBus.Write(r.Ok ? LogLevel.Ok : LogLevel.Error, r.Message);
             _tray?.Balloon(action.Name, r.Message, r.Ok ? System.Windows.Forms.ToolTipIcon.Info : System.Windows.Forms.ToolTipIcon.Warning);
         }
 
-        private async Task<IpcResponse> HandleIpcAsync(InvokeRequest req)
+        private async Task<IpcResponse> HandleIpcAsync(InvokeRequest req, bool sameWindowsUser)
         {
             if (req.Show)
             {
@@ -664,7 +664,7 @@ namespace SoulLink
             if (!Config.Settings.AllowRemoteInvoke)
                 return new IpcResponse { Ok = false, Message = "设置中已禁止命令调用。" };
             await Dispatcher.InvokeAsync(() => { }); // 保证在 UI 线程外安全执行
-            return await Task.Run(() => RequestHandler.HandleAsync(req, Config)).ConfigureAwait(false);
+            return await Task.Run(() => RequestHandler.HandleAsync(req, Config, sameWindowsUser)).ConfigureAwait(false);
         }
 
         public void ShowMainWindow()
@@ -727,12 +727,6 @@ namespace SoulLink
                     Breadcrumb("RunRecordHost started: retention=" + Services.RunRecordHost.RetentionDays + "d");
                 }
                 catch (Exception ex) { LogBus.Error("启动运行记录宿主失败：" + ex.Message); }
-
-                // 米游社：TickHub 每 60 拍检查开关/到点；默认关闭，Start 本身不做 IO/网络。
-                try { Services.MiyousheHost.Start(); }
-                catch (Exception ex) { LogBus.Error("启动米游社宿主失败：" + ex.Message); }
-
-                Services.WindowsTimeCalibration.Start();
 
                 // 启动进程内自动化流程扫描。
                 try

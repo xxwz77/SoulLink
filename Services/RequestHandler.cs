@@ -13,12 +13,15 @@ namespace SoulLink.Services
     {
         private static readonly SemaphoreSlim Gate = new SemaphoreSlim(1, 1);
 
-        public static async Task<IpcResponse> HandleAsync(InvokeRequest req, AppConfig shared)
+        public static Task<IpcResponse> HandleAsync(InvokeRequest req, AppConfig shared)
+            => HandleAsync(req, shared, sameWindowsUser: true);
+
+        internal static async Task<IpcResponse> HandleAsync(InvokeRequest req, AppConfig shared, bool sameWindowsUser)
         {
             await Gate.WaitAsync().ConfigureAwait(false);
             try
             {
-                return await HandleCoreAsync(req, shared).ConfigureAwait(false);
+                return await HandleCoreAsync(req, shared, sameWindowsUser).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -31,7 +34,7 @@ namespace SoulLink.Services
             }
         }
 
-        private static async Task<IpcResponse> HandleCoreAsync(InvokeRequest req, AppConfig cfg)
+        private static async Task<IpcResponse> HandleCoreAsync(InvokeRequest req, AppConfig cfg, bool sameWindowsUser)
         {
             if (req.Show && string.IsNullOrEmpty(req.Action) && string.IsNullOrEmpty(req.Process)
                 && string.IsNullOrEmpty(req.User) && string.IsNullOrEmpty(req.Account))
@@ -41,16 +44,11 @@ namespace SoulLink.Services
             string? name = req.Action;
             ActionItem? saved = null;
             if (!string.IsNullOrWhiteSpace(name))
-                saved = cfg.Actions.FirstOrDefault(a =>
-                    string.Equals(a.Name, name, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(a.Id, name, StringComparison.OrdinalIgnoreCase));
+                saved = cfg.Actions.FirstOrDefault(a => string.Equals(a?.Id, name, StringComparison.OrdinalIgnoreCase))
+                    ?? cfg.Actions.FirstOrDefault(a => string.Equals(a?.Name, name, StringComparison.OrdinalIgnoreCase));
 
             if (saved != null)
-            {
-                LogBus.Write(LogLevel.Run, "命令执行动作「" + saved.Name + "」");
-                var r = await ActionService.ExecuteAsync(saved, cfg).ConfigureAwait(false);
-                return ToResponse(r, new List<string> { "动作：" + saved.Name });
-            }
+                return await ExecuteSavedAsync(saved, req, cfg, sameWindowsUser).ConfigureAwait(false);
 
             // --action 也可能是 open / close / restart 这类类型关键字（兼容写法）
             if (!string.IsNullOrWhiteSpace(name) && IsKindKeyword(name!))
@@ -85,11 +83,8 @@ namespace SoulLink.Services
                 var byAccountAction = cfg.Actions.FirstOrDefault(a =>
                     string.Equals(a.Name, req.Account, StringComparison.OrdinalIgnoreCase));
                 if (byAccountAction != null)
-                {
-                    LogBus.Write(LogLevel.Run, "命令执行动作「" + byAccountAction.Name + "」");
-                    var r = await ActionService.ExecuteAsync(byAccountAction, cfg).ConfigureAwait(false);
-                    return ToResponse(r, new List<string> { "动作：" + byAccountAction.Name });
-                }
+                    return await ExecuteSavedAsync(byAccountAction, req, cfg, sameWindowsUser, accountIsAction: true)
+                        .ConfigureAwait(false);
             }
 
             // 3) 临时目标：--user / --account / 位置参数
@@ -177,6 +172,66 @@ namespace SoulLink.Services
                 "程序：" + req.Process
             };
             return ToResponse(result, detail);
+        }
+
+        private static async Task<IpcResponse> ExecuteSavedAsync(ActionItem action, InvokeRequest request, AppConfig config,
+            bool sameWindowsUser, bool accountIsAction = false)
+        {
+            var targets = QuickActionPlan.Targets(action).ToArray();
+            bool expanded = QuickActionPlan.IsBatch(action) || QuickActionPlan.IncludesTarget(action, QuickActionPlan.PrimaryId);
+            if (expanded && !sameWindowsUser)
+                return new IpcResponse { Ok = false, ExitCode = 2, Message = "此快捷动作要求命令发自 SoulLink 所在的 Windows 账号。" };
+
+            string? accountSelector = accountIsAction ? null : request.Account;
+            bool hasScope = !string.IsNullOrWhiteSpace(accountSelector) || !string.IsNullOrWhiteSpace(request.User)
+                || request.Session.HasValue;
+            if (hasScope && (targets.Length != 1 || !MatchesAccount(targets[0], accountSelector, config)
+                || !MatchesAccount(targets[0], request.User, config)))
+                return SavedTargetError();
+
+            bool CheckScope() => QuickActionPlan.Targets(action).SequenceEqual(targets)
+                && MatchesAccount(targets[0], accountSelector, config) && MatchesAccount(targets[0], request.User, config)
+                && (request.Session is not { } id || MatchesSession(targets[0], id, config));
+            if (request.Session.HasValue)
+            {
+                if (!sameWindowsUser || !CheckScope()) return SavedTargetError();
+            }
+
+            LogBus.Write(LogLevel.Run, "命令执行动作「" + action.Name + "」");
+            var result = sameWindowsUser
+                ? await ActionService.ExecuteQuickActionAsync(action, config, authorize: hasScope ? CheckScope : null).ConfigureAwait(false)
+                : await ActionService.ExecuteAsync(action, config).ConfigureAwait(false);
+            return ToResponse(result, new List<string> { "动作：" + action.Name });
+        }
+
+        private static IpcResponse SavedTargetError()
+            => new() { Ok = false, ExitCode = 2, Message = "快捷动作的目标超出命令指定的账号或会话范围。" };
+
+        private static bool MatchesAccount(string targetId, string? selector, AppConfig config)
+        {
+            if (string.IsNullOrWhiteSpace(selector)) return true;
+            selector = selector.Trim();
+            if (string.Equals(targetId, selector, StringComparison.OrdinalIgnoreCase)) return true;
+            if (targetId == QuickActionPlan.PrimaryId)
+                return selector is "主账号" or "主会话" || AccountScope.IsPrimaryUser(selector, config);
+
+            var account = config.Accounts.FirstOrDefault(candidate => candidate.Id == targetId);
+            return account != null && string.Equals(SessionService.BareName(account.UserName),
+                SessionService.BareName(selector), StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool MatchesSession(string targetId, int sessionId, AppConfig config)
+        {
+            if (sessionId <= 0) return false;
+            if (targetId == QuickActionPlan.PrimaryId)
+                return QuickActionPlan.ResolveCurrentPrimarySession()?.Id == sessionId;
+            var account = config.Accounts.FirstOrDefault(candidate => candidate.Id == targetId);
+            if (account == null || WtsSessionQuery.Enumerate(includeDomain: true) is not { } sessions) return false;
+            var candidates = sessions.Select(session => new SessionInfo
+            {
+                Id = session.Id, UserName = session.UserName, SessionName = session.Station, State = session.State
+            });
+            return ActionService.Resolve(account, candidates, config, out _)?.Session.Id == sessionId;
         }
 
         private static bool IsKindKeyword(string s) => s.ToLowerInvariant() is

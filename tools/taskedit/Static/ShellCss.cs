@@ -7,20 +7,23 @@ namespace SoulLink.TaskEdit
     {
         private const string ShellCss = """
 :root{
-  color-scheme:dark;--bg:#05060c;--panel:#121a2e;--panel2:#0e1526;--line:#25314b;--line2:#3b4c6e;
-  --fg:#f2f5ff;--fg2:rgba(194,232,255,.78);--fg3:#a5abcd;--acc:#4fe3ff;--acc2:#8b6bff;--hover:#182236;
-  --ok:#41f0c0;--warn:#ffd699;--err:#ff6b8b;--tag:#1a3050;--tagfg:var(--acc);--okbg:#163328;--errbg:#341f28;--warnbg:#332a13;
+  color-scheme:dark;--bg:#111a29;--panel:#182438;--panel2:#1d2b40;--line:#344359;--line2:#3b4c6e;
+  --fg:#edf3ff;--fg2:#dce6f7;--fg3:#aab9d1;--acc:#a5bcff;--acc2:#8b6bff;--hover:#22334b;
+  --ok:#8ce5b9;--warn:#ffd699;--err:#ffadc0;--tag:#263e75;--tagline:#4b66a3;--tagfg:var(--acc);
+  --okbg:#1d4139;--errbg:#4d2b3a;--warnbg:#332a13;
   --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
 }
 :root[data-theme="light"]{
-  color-scheme:light;--bg:#faf2fc;--panel:#fff;--panel2:#fdf9ff;--line:#e2d6f0;--line2:#c9b4e4;
-  --fg:#30254c;--fg2:#392b56;--fg3:#5c4c78;--acc:#0087a7;--acc2:#7649c4;--hover:#f7f0ff;
-  --ok:#008869;--warn:#77510d;--err:#c02753;--tag:#e0f4fa;--okbg:#dff7ef;--errbg:#fbe4eb;--warnbg:#fff2cd;
+  color-scheme:light;--bg:#f3f5f9;--panel:#fff;--panel2:#f7f9fc;--line:#dce4ef;--line2:#aab9d1;
+  --fg:#16263e;--fg2:#283d59;--fg3:#52627a;--acc:#2856d8;--acc2:#7649c4;--hover:#f0f4fa;
+  --ok:#187654;--warn:#77510d;--err:#a52f47;--tag:#eaf0ff;--tagline:#c9d6ff;
+  --okbg:#e7f5ed;--errbg:#ffedf0;--warnbg:#fff2cd;
 }
 *{box-sizing:border-box}
 html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--fg);
-  font:14px/1.6 -apple-system,'Segoe UI','Microsoft YaHei',sans-serif;overflow:hidden}
+  font:14px/1.6 -apple-system,BlinkMacSystemFont,"Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased;overflow:hidden}
 
 /* ── 顶栏 ── */
 .top{display:flex;align-items:center;gap:10px;padding:8px 14px;background:var(--panel);
@@ -29,19 +32,19 @@ body{margin:0;background:var(--bg);color:var(--fg);
 .tabs{display:flex;gap:2px;background:var(--panel2);padding:2px;border-radius:9px}
 .tab{padding:5px 14px;border-radius:7px;cursor:pointer;color:var(--fg2);font-size:13px;
   border:0;background:transparent}
-.tab.on{background:var(--acc);color:var(--bg)}
+.tab.on{background:var(--tag);color:var(--acc)}
 .tab:hover:not(.on){background:var(--hover);color:var(--fg)}
 .spacer{flex:1}
 .ver{color:var(--fg3);font-size:12px;font-family:var(--mono)}
 .pill{padding:2px 9px;border-radius:999px;background:var(--tag);color:var(--tagfg);font-size:12px}
 
 /* ── 按钮 ── */
-.btn{padding:5px 12px;border-radius:8px;border:1px solid var(--line2);background:var(--panel2);
-  color:var(--fg);cursor:pointer;font-size:13px;white-space:nowrap}
+.btn{padding:5px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel);
+  color:var(--fg2);cursor:pointer;font-size:13px;white-space:nowrap;text-decoration:none}
 .btn:hover{background:var(--hover);border-color:var(--line2)}
 .btn:disabled{opacity:.45;cursor:not-allowed}
-.btn.pri,.btn[data-template-mode][aria-pressed="true"]{background:var(--acc);border-color:var(--acc);color:var(--bg)}
-.btn.pri:hover{background:var(--acc2)}
+.btn.pri,.btn[data-template-mode][aria-pressed="true"]{background:var(--tag);border-color:var(--tagline);color:var(--acc)}
+.btn.pri:hover:not(:disabled){border-color:var(--acc)}
 .btn.danger{background:var(--errbg);border-color:var(--err);color:var(--err)}
 .btn.danger:hover{background:var(--errbg)}
 .btn.sm{padding:3px 9px;font-size:12px}
@@ -49,7 +52,7 @@ body{margin:0;background:var(--bg);color:var(--fg);
 /* ── 主体：左树 + 右画布 ── */
 .main{display:flex;flex-direction:column;flex:1;min-height:0;width:100%;max-width:1600px;margin:auto;overflow:hidden}
 #cloudPermission{margin:0;padding:6px 16px;color:var(--fg2);border-bottom:1px solid var(--line)}
-body{height:100dvh;display:flex;flex-direction:column;background-image:radial-gradient(ellipse at 8% 0%,color-mix(in srgb,var(--acc2) 23%,transparent),transparent 55%),radial-gradient(ellipse at 100% 100%,color-mix(in srgb,var(--acc) 15%,transparent),transparent 58%)}
+body{height:100dvh;display:flex;flex-direction:column}
 #objectPicker{margin:12px 20px 0;padding:7px 12px;background:var(--panel);border:1px solid var(--line);border-radius:10px;max-height:38vh;overflow:auto}
 #objectPicker summary{cursor:pointer;color:var(--fg2);font-weight:600}
 .object-grid,.group-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,225px),1fr));gap:6px 12px}
@@ -98,6 +101,7 @@ table.grid tr.drop-after td{border-bottom:2px solid var(--acc)}
   background:var(--fg3);border-radius:50%;transition:.16s}
 .sw input:checked + i{background:var(--acc)}
 .sw input:checked + i:before{transform:translateX(16px);background:var(--bg)}
+:root[data-theme="light"] .sw input:checked + i:before{background:var(--panel)}
 .sw input:disabled + i{opacity:.4;cursor:not-allowed}
 
 /* ── 表单 ── */
@@ -126,13 +130,13 @@ input.bad,select.bad,textarea.bad{border-color:var(--err);background:var(--errbg
 .card .badge{margin-left:auto}
 :is(#sec-config,#dConfigControls)>details.card{cursor:pointer;background:var(--panel)}
 :is(#sec-config,#dConfigControls)>details.card:nth-child(even of details.card){
-  background:color-mix(in srgb,var(--panel),var(--acc2) 10%);
+  background:var(--panel2);
 }
 :is(#sec-config,#dConfigControls)>details.card>.body{
   margin:0 8px 8px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);
 }
 :is(#sec-config,#dConfigControls)>details.card .field:nth-child(even){
-  background:color-mix(in srgb,var(--panel2),var(--acc2) 7%);border-radius:6px;
+  background:var(--hover);border-radius:6px;
 }
 
 /* ── 一周表格 ── */

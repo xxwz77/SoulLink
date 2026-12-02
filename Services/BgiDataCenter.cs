@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -37,10 +39,14 @@ namespace SoulLink.Services
     /// </summary>
     public static partial class BgiDataCenter
     {
-        private static readonly Lock Sync = new();
-        private static readonly Dictionary<string, BgiAccountData> Cache = new(StringComparer.OrdinalIgnoreCase);
-        /// <summary>每个账号上次算出的 Stamp（命中就不用再扫目录）。</summary>
-        private static readonly Dictionary<string, string> _stamps = new(StringComparer.OrdinalIgnoreCase);
+        private sealed class AccountCache
+        {
+            internal readonly Lock Gate = new();
+            internal BgiAccountData? Snapshot;
+            internal string Stamp = "";
+            internal long VerifiedAt;
+        }
+        private static readonly ConcurrentDictionary<string, AccountCache> Cache = new(StringComparer.OrdinalIgnoreCase);
         public static event Action<string>? AccountDataChanged;
 
         public static BgiAccountData Get(string userName) => Read(userName, false);
@@ -66,7 +72,7 @@ namespace SoulLink.Services
         public static void Invalidate(string userName)
         {
             if (string.IsNullOrWhiteSpace(userName)) return;
-            lock (Sync) Cache.Remove(userName);
+            Cache.TryRemove(userName.Trim(), out _);
             AccountStateCenter.MarkConfigurationDirty();
             AccountDataChanged?.Invoke(userName);
         }
@@ -75,35 +81,33 @@ namespace SoulLink.Services
         {
             string user = userName?.Trim() ?? "";
             if (user.Length == 0) return new BgiAccountData { UserName = "", Error = "未指定账号", ReadAt = DateTime.Now };
-            string path = BgiPathResolver.GetPath(user);
-
-            // ★ 2.17.45：缓存命中时**不要**再算 Stamp()。
-            //   Stamp() 会对 User、User\OneDragon、User\ScriptGroup 三个目录
-            //   各做一次 Directory.GetFiles + 逐文件 stat —— 而它本来就是为了
-            //   "判断要不要重新读"，缓存命中时算两遍是纯浪费。
-            //   改成：1 秒内直接命中缓存；超过 1 秒才算 Stamp 比对。
-            lock (Sync)
+            AccountCache entry = Cache.GetOrAdd(user, static _ => new AccountCache());
+            BgiAccountData data;
+            bool changed;
+            lock (entry.Gate)
             {
-                if (!force && Cache.TryGetValue(user, out var cached)
-                    && cached.ExePath.Equals(path, StringComparison.OrdinalIgnoreCase)
-                    && (DateTime.UtcNow - cached.ReadAt.ToUniversalTime()) < TimeSpan.FromSeconds(1))
-                    return Clone(cached);
-            }
+                string path = BgiPathResolver.GetPath(user);
+                var previous = entry.Snapshot;
+                bool samePath = previous != null && previous.ExePath.Equals(path, StringComparison.OrdinalIgnoreCase);
+                if (!force && samePath && Stopwatch.GetElapsedTime(entry.VerifiedAt) < TimeSpan.FromSeconds(1))
+                    return Clone(previous!);
 
-            // 超过 1 秒才做一次目录比对；比对通过就复用缓存。
-            string stamp = Stamp(path);
-            lock (Sync)
-            {
-                if (!force && Cache.TryGetValue(user, out var cached2)
-                    && cached2.ExePath.Equals(path, StringComparison.OrdinalIgnoreCase)
-                    && string.Equals(_stamps.GetValueOrDefault(user, ""), stamp, StringComparison.Ordinal))
-                    return Clone(cached2);
-                _stamps[user] = stamp;
+                string stamp = Stamp(path);
+                if (!force && samePath && string.Equals(entry.Stamp, stamp, StringComparison.Ordinal))
+                {
+                    // A successful revalidation renews the cache without falsifying ReadAt.
+                    entry.VerifiedAt = Stopwatch.GetTimestamp();
+                    return Clone(previous!);
+                }
+
+                data = ReadFiles(user, path);
+                changed = previous != null && Signature(previous) != Signature(data);
+                entry.Snapshot = Clone(data);
+                entry.Stamp = stamp;
+                entry.VerifiedAt = Stopwatch.GetTimestamp();
             }
-            var data = ReadFiles(user, path);
-            BgiAccountData? previous;
-            lock (Sync) { Cache.TryGetValue(user, out previous); Cache[user] = Clone(data); }
-            if (previous != null && Signature(previous) != Signature(data)) AccountDataChanged?.Invoke(user);
+            if (changed && Cache.TryGetValue(user, out var current) && ReferenceEquals(current, entry))
+                AccountDataChanged?.Invoke(user);
             return data;
         }
 

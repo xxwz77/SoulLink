@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
+    <Version>1.0.0</Version>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="SoulLink" HintPath="$(SoulLinkHostAssembly)" Private="false" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" GeneratePathProperty="true" PrivateAssets="all" ExcludeAssets="runtime" />
+    <EmbeddedResource Include="$(PkgBouncyCastle_Cryptography)/lib/net6.0/BouncyCastle.Cryptography.dll" LogicalName="BouncyCastle.Cryptography.dll" />
+    <EmbeddedResource Include="$(PkgBouncyCastle_Cryptography)/LICENSE.md" LogicalName="BouncyCastle.LICENSE.md" />
+  </ItemGroup>
+</Project>

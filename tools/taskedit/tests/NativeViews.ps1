@@ -51,9 +51,9 @@ var savedDragon = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(dragonP
 if (!System.Text.Json.Nodes.JsonNode.DeepEquals(newDragon["configuration"],savedDragon))
     throw new Exception("OneDragon draft changed during atomic creation");
 Console.WriteLine("PASS native draft creation writes edited fields only when BGI is stopped");
-var html = (string)type.GetMethod("Page", flags).Invoke(null, null);
+var html = (string)type.GetMethod("Page", flags).Invoke(null, new object[] { null });
 foreach (var field in type.GetFields(flags)) {
-    if (field.IsLiteral && field.FieldType == typeof(string)) {
+    if (field.IsLiteral && field.FieldType == typeof(string) && (field.Name.EndsWith("Js") || field.Name.EndsWith("Css"))) {
         var name = field.Name.ToLowerInvariant();
         var ext = name.EndsWith("js") ? ".js" : ".css";
         var filename = name[..^(ext.Length-1)] + ext;

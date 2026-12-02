@@ -14,8 +14,8 @@ namespace SoulLink.Relay
     /// 规则：
     ///   1) 枚举所有 DXGI 硬件适配器（VendorId：0x10DE=NVIDIA / 0x8086=Intel / 0x1002=AMD），
     ///      用 EnumOutputs 判断「是否有显示输出」——抓屏源必须是真有输出的那块；
-    ///   2) 抓屏（DDA）优先选「有输出的 NVIDIA」（与 NVENC 同 GPU → 零拷贝可用），
-    ///      否则选第一个有输出的硬件适配器（Intel/AMD/虚拟显示）；
+    ///   2) DDA 按当前会话主显示器匹配输出。多个适配器可提供同一目标时优先 NVIDIA，
+    ///      以便与 NVENC 使用同一 GPU；
     ///   3) NVENC 只在机器确实有 NVIDIA GPU 时尝试；Intel/AMD/核显一律走 MF（vendor 中立 MFT 枚举，
     ///      天然支持 Intel QSV / AMD AMF / NVIDIA MFT）；
     ///   4) 零拷贝只在「抓屏与编码同 GPU」时可用（物理限制，Sunshine 同构）；跨 GPU 直接 CPU 路径，
@@ -121,9 +121,8 @@ namespace SoulLink.Relay
         };
 
         /// <summary>
-        /// 抓屏候选适配器（按优先级排序，返回新引用由调用方持有）：
-        /// 1) 有输出的 NVIDIA（与 NVENC 同 GPU → 零拷贝可用）；2) 其余有输出的硬件适配器（枚举序）；
-        /// 3) 无输出的 NVIDIA（最后兜底，DuplicateOutput 大概率失败，但保留机会）。
+        /// 返回有输出的硬件适配器，NVIDIA 排在前面。显示器匹配由 DDA 完成。
+        /// 返回的新引用由调用方持有。
         /// </summary>
         public static List<IDXGIAdapter1> PickCaptureCandidates()
         {

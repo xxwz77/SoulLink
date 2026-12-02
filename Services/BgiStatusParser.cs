@@ -82,6 +82,39 @@ namespace SoulLink.Services
         public string RouteCd { get; set; } = "";
         /// <summary>已累计执行时长，例如 "1时13分03秒"。</summary>
         public string Elapsed { get; set; } = "";
+        internal DateTime TaskElapsedReportedAt { get; set; }
+        internal DateTime TaskStartedAt { get; set; }
+        internal string TimedTaskName { get; set; } = "";
+
+        internal static string FormatTaskElapsed(string reported, DateTime started, DateTime now, bool allowEstimate)
+        {
+            if (!string.IsNullOrEmpty(reported)) return reported;
+            if (!allowEstimate || started == DateTime.MinValue || started > now) return "";
+            int minutes = (int)(now - started).TotalMinutes;
+            string duration = minutes < 1 ? "不足 1 分钟" : minutes < 60 ? $"{minutes} 分钟"
+                : $"{minutes / 60} 小时 {minutes % 60} 分钟";
+            return duration + "（按任务开始时间估算）";
+        }
+
+        internal static bool TaskNamesMatch(string? first, string? second)
+            => !string.IsNullOrWhiteSpace(first) && !string.IsNullOrWhiteSpace(second)
+                && string.Equals(StripJson(first.Trim()), StripJson(second.Trim()), StringComparison.OrdinalIgnoreCase);
+
+        internal (string Reported, DateTime StartedAt) TaskTimingForProcess(DateTime processStartedAt)
+        {
+            if (processStartedAt == DateTime.MinValue || Stopped || TaskEnded) return ("", default);
+            return (TaskElapsedReportedAt >= processStartedAt ? Elapsed : "",
+                TaskStartedAt >= processStartedAt ? TaskStartedAt : default);
+        }
+
+        internal void InheritActiveTaskTimingFrom(BgiStatus previous)
+        {
+            if (previous.Stopped || previous.TaskEnded) return;
+            TimedTaskName = previous.TimedTaskName;
+            TaskStartedAt = previous.TaskStartedAt;
+            Elapsed = previous.Elapsed;
+            TaskElapsedReportedAt = previous.TaskElapsedReportedAt;
+        }
         /// <summary>本线路预计用时。</summary>
         public string RouteEta { get; set; } = "";
         /// <summary>本轮预计剩余。</summary>
@@ -455,14 +488,34 @@ namespace SoulLink.Services
                     string mapRoute = mapStart.Success
                         ? StripJson((mapStart.Groups["route"].Success ? mapStart.Groups["route"] : mapStart.Groups["route2"]).Value.Trim())
                         : "";
-                    if (mapRoute.Length > 0) StartMap(mapRoute, batch, lines[idx].Start);
+                    if (mapRoute.Length > 0)
+                    {
+                        StartMap(mapRoute, batch, lines[idx].Start);
+                        if (_activityScript.Length == 0 && (TaskName.Length == 0 || TaskName == "地图追踪"))
+                        {
+                            TimedTaskName = mapRoute;
+                            TaskStartedAt = batch.TimestampAt(lines[idx].Start);
+                            Elapsed = "";
+                            TaskElapsedReportedAt = default;
+                        }
+                    }
+                    if (TimedTaskName.Length > 0 && line.Contains("脚本执行结束", StringComparison.Ordinal))
+                    {
+                        var ending = BgiLogParser.ScriptEndPlain.Match(line);
+                        if (ending.Success && TaskNamesMatch(ending.Groups["name"].Value, TimedTaskName))
+                        {
+                            TaskStartedAt = TaskElapsedReportedAt = default;
+                            TimedTaskName = Elapsed = "";
+                        }
+                    }
                     if (_liveMap != null && line.Contains("脚本执行结束", StringComparison.Ordinal))
                         FinishMapIfMatching(line);
 
                     // 把「本行 + 下一行」也作为候选：BGI 头行与正文分属两个物理行
                     string merged = (idx + 1 < lines.Length) ? (line + " " + lines[idx + 1].Raw) : line;
 
-                    bool matched = false;
+                    // 优先处理本行任务启动，避免下一行的路线进度覆盖启动锚点。
+                    bool matched = ReadTaskStart(batch, lines[idx].Start, line);
 
                     // ★ 当前动作：BGI 大量任务是"只报动作不报进度"的
                     //   （挖矿、下落攻击、切换角色…），之前完全没解析，
@@ -501,7 +554,7 @@ namespace SoulLink.Services
                     }
 
                     // ① 联机锄地（带轮次）
-                    var m = RxRound().Match(merged);
+                    var m = matched ? Match.Empty : RxRound().Match(merged);
                     if (m.Success)
                     {
                         string round = m.Groups["round"].Value.Replace(" ", "");
@@ -538,7 +591,12 @@ namespace SoulLink.Services
                             SetRoute(t.Groups["route"].Value);
                             if (t.Groups["total"].Success) RouteTotal = t.Groups["total"].Value;
                             if (t.Groups["cd"].Success) RouteCd = t.Groups["cd"].Value;
-                            if (t.Groups["elapsed"].Success) Elapsed = t.Groups["elapsed"].Value;
+                            if (t.Groups["elapsed"].Success)
+                            {
+                                Elapsed = t.Groups["elapsed"].Value;
+                                TimedTaskName = task;
+                                TaskElapsedReportedAt = batch.TimestampAt(lines[idx].Start + t.Groups["elapsed"].Index);
+                            }
                             Round = RoleName = RoundRemain = RouteProgress = "";
                             Recovered = true;
                             matched = true;
@@ -569,43 +627,6 @@ namespace SoulLink.Services
                         if (TaskName.Length == 0) TaskName = "地图追踪";
                         Recovered = true;
                         matched = true;
-                    }
-
-                    // ③d JS 脚本 / 独立任务
-                    if (!matched)
-                    {
-                        var js = RxJsScript().Match(line);
-                        if (js.Success)
-                        {
-                            StartScript("JS脚本", js.Groups["name"].Value);
-                            Recovered = true;
-                            matched = true;
-                        }
-                        else
-                        {
-                            var sd = RxStandalone().Match(line);
-                            if (sd.Success)
-                            {
-                                StartScript("独立任务", sd.Groups["name"].Value);
-                                Recovered = true;
-                                matched = true;
-                            }
-                        }
-                    }
-
-                    // ③e 一条龙任务启动 [配置组: "X"]
-                    if (!matched)
-                    {
-                        var od = RxOneDragonStart2().Match(line);
-                        if (od.Success)
-                        {
-                            BeginActivity();
-                            TaskName = od.Groups["task"].Value;
-                            OneDragonConfig = od.Groups["g"].Value;
-                            _activityGroup = OneDragonConfig;
-                            Recovered = true;
-                            matched = true;
-                        }
                     }
 
                     // ③b 极简计数（只有"当前进度：9个"，没有路线名和总数）
@@ -836,6 +857,8 @@ namespace SoulLink.Services
         private void ClearProgress()
         {
             TaskName = Round = RoleName = RouteFile = RouteProgress = RouteEta = RoundRemain = "";
+            TaskStartedAt = TaskElapsedReportedAt = default;
+            TimedTaskName = "";
             RouteTotal = RouteCd = Elapsed = AreaName = PickCount = CurrentAction = "";
             RoundRunning = false;
         }
@@ -854,11 +877,39 @@ namespace SoulLink.Services
             if (remain.Length > 0) RoundRemain = remain;
         }
 
-        private void StartScript(string type, string name)
+        private void StartScript(string type, string name, DateTime started)
         {
             if (_activityStopped || TaskName != type || RouteFile != name) BeginActivity();
             TaskName = type;
-            RouteFile = _activityScript = name;
+            RouteFile = _activityScript = TimedTaskName = name;
+            TaskStartedAt = started;
+            Elapsed = "";
+            TaskElapsedReportedAt = default;
+        }
+
+        private bool ReadTaskStart(BgiLogBatch batch, int position, string line)
+        {
+            if (!line.Contains("开始执行", StringComparison.Ordinal) && !line.Contains("任务启动", StringComparison.Ordinal))
+                return false;
+            var start = RxJsScript().Match(line);
+            string type = "JS脚本";
+            if (!start.Success)
+            {
+                start = RxStandalone().Match(line);
+                type = "独立任务";
+            }
+            if (start.Success) StartScript(type, start.Groups["name"].Value, batch.TimestampAt(position));
+            else
+            {
+                var dragon = RxOneDragonStart2().Match(line);
+                if (!dragon.Success) return false;
+                BeginActivity();
+                TaskName = TimedTaskName = dragon.Groups["task"].Value;
+                TaskStartedAt = batch.TimestampAt(position);
+                OneDragonConfig = _activityGroup = dragon.Groups["g"].Value;
+            }
+            Recovered = true;
+            return true;
         }
 
         private void StartMap(string route, BgiLogBatch batch, int lineStart)
@@ -1337,7 +1388,7 @@ namespace SoulLink.Services
             }
         }
 
-        /// <summary>附加信息行（预计时间 / 累计时长 / 队伍）。</summary>
+        /// <summary>附加信息行（预计时间 / 队伍）。</summary>
         public string EtaDisplay
         {
             get
@@ -1345,7 +1396,6 @@ namespace SoulLink.Services
                 var parts = new System.Collections.Generic.List<string>();
                 if (!string.IsNullOrEmpty(RouteEta)) parts.Add("本线路 " + RouteEta);
                 if (!string.IsNullOrEmpty(RoundRemain)) parts.Add("本轮剩余 " + RoundRemain);
-                if (!string.IsNullOrEmpty(Elapsed)) parts.Add("已累计 " + Elapsed);
                 if (!string.IsNullOrEmpty(Team)) parts.Add("队伍 " + Team);
                 return string.Join(" · ", parts);
             }

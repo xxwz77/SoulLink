@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.Sqlite;
@@ -19,10 +18,286 @@ internal static class MoraRouteIncome
 
     private sealed record Entry(long RowId, long Time, long Amount, bool JarCandidate, bool PreciseTime)
     {
-        internal long WindowStart => PreciseTime ? Time : Time - Time % MinuteMs;
-        internal long WindowEnd => WindowStart + (PreciseTime ? 1 : MinuteMs);
+        private long Precision => !PreciseTime ? MinuteMs : JarCandidate ? 1 : 1000;
+        internal long WindowStart => Time - Time % Precision;
+        internal long WindowEnd => WindowStart + Precision;
     }
     private sealed record Match(Entry Entry, RunRecordStore.LedgerWindow? Route);
+
+    internal sealed record KillMatch(RunRecordStore.LedgerWindow? Route, string Confidence, string Mark,
+        IReadOnlyList<string> PossibleRoutes)
+    {
+        internal static readonly KillMatch None = new(null, "none", "", []);
+    }
+
+    internal sealed class KillRouteMatcher
+    {
+        private const long LegacyInitialLandingMs = 15_000;
+        private enum Kind { MissingEvidence, InheritedTracking, Tracking, Combat, ContinuationTransfer,
+            ArchivedCompletion, InheritedTransfer, Transfer }
+        private sealed record Range(RunRecordStore.LedgerWindow Route, long Start, long End, Kind Kind);
+        private sealed record Handoff(long Start, long End, Kind Kind);
+        private readonly Dictionary<string, List<Range>> _ranges = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, long[]> _latestEnds = new(StringComparer.Ordinal);
+
+        internal static async Task<KillRouteMatcher> CreateAsync(string account, List<RunRecordStore.LedgerWindow> windows)
+        {
+            var routes = windows.Where(window => window.Kind is "route" or "cd_line").ToArray();
+            var evidence = routes.Length == 0 ? null
+                : await RunRecordStore.QueryRouteCombatAsync(account, routes).ConfigureAwait(false);
+            var matcher = new KillRouteMatcher();
+            var runs = windows.Where(window => window.RouteId.Length == 0).ToDictionary(window => window.RunId);
+            foreach (var run in routes.GroupBy(route => route.RunId))
+            {
+                var previousByKind = new Dictionary<string, RunRecordStore.LedgerWindow>(StringComparer.Ordinal);
+                foreach (var route in run)
+                {
+                    var previous = previousByKind.GetValueOrDefault(route.Kind);
+                    var combat = evidence?.GetValueOrDefault(route.RouteId);
+                    matcher.AddRouteRanges(route, combat);
+                    if (combat != null)
+                    {
+                        if (combat.FollowingScriptTeleport is { } script && runs.TryGetValue(run.Key, out var scriptRun))
+                        {
+                            long end = Math.Min(scriptRun.End, Math.Min(script.End, script.ArrivedAt + DailyMoraLedger.KillReceiptTransitionMs));
+                            if (end >= script.ArrivedAt && IsUniqueHandoff(route, null, end, windows))
+                                matcher.Add(route, route.End, end, script.HasStart ? Kind.Transfer : Kind.InheritedTransfer);
+                        }
+                        foreach (var teleport in combat.Teleports)
+                        {
+                            if (teleport.ArrivedAtMs is not long arrived || arrived <= teleport.StartedAtMs) continue;
+                            var point = MostRecentPoint(combat, teleport.StartedAtMs);
+                            // A subsequent teleport belongs to this route even if a teammate did the fighting.
+                            if (HasEarlierRouteActivity(combat, teleport.StartedAtMs) ||
+                                combat.InitialTeleportArrivedAtMs < teleport.StartedAtMs ||
+                                combat.Teleports.Any(earlier => earlier.ArrivedAtMs < teleport.StartedAtMs))
+                                matcher.Add(route, point?.EndedAtMs is long ended && ended <= teleport.StartedAtMs
+                                    ? ended : teleport.StartedAtMs, arrived + DailyMoraLedger.KillReceiptTransitionMs,
+                                    Kind.ContinuationTransfer);
+                        }
+                        if (previous != null && evidence != null && runs.TryGetValue(run.Key, out var runWindow) &&
+                            GetHandoff(previous, route, runWindow, combat, evidence.GetValueOrDefault(previous.RouteId),
+                                windows) is { } handoff)
+                            matcher.Add(previous, handoff.Start, handoff.End, handoff.Kind);
+                    }
+                    // CD lines and route files can overlap, so each uses its own preceding window.
+                    previousByKind[route.Kind] = route;
+                }
+            }
+            matcher.IndexRanges();
+            return matcher;
+        }
+
+        private static Handoff? GetHandoff(RunRecordStore.LedgerWindow previous,
+            RunRecordStore.LedgerWindow next, RunRecordStore.LedgerWindow run, RunRecordStore.RouteCombat nextCombat,
+            RunRecordStore.RouteCombat? previousCombat, List<RunRecordStore.LedgerWindow> windows)
+        {
+            if (previous.IsOpen || previousCombat == null ||
+                previousCombat.RoundStartedAtMs != nextCombat.RoundStartedAtMs ||
+                nextCombat.TrackingStartedAtMs is not long tracking ||
+                tracking < previous.End || tracking < next.Start)
+                return null;
+
+            bool namedCompletion = previousCombat.CompletedAtMs == previous.End && previousCombat.CompletionKind.HasValue;
+            bool legacyHandoff = namedCompletion && previousCombat.SawTrackingStart && !previousCombat.TrackingInferredFromLoop &&
+                !nextCombat.TrackingInferredFromLoop && tracking / 1000 - previous.End / 1000 <= 1;
+            long completionSecondEnd = previous.End - previous.End % 1000 + 1000;
+            if (nextCombat.InitialTeleportArrivedAtMs is not long arrived || arrived <= tracking || arrived > next.End ||
+                (nextCombat.InitialTeleportStartedAtMs == null && arrived - tracking > LegacyInitialLandingMs))
+            {
+                // An archived co-op finish can resolve its ledger second if the next route has
+                // no distinct activity in that second and its opening transfer is unverified.
+                return legacyHandoff && previousCombat.IsCoopTracking && nextCombat.IsCoopTracking &&
+                    (previousCombat.InitialTeleportArrivedAtMs < previous.End ||
+                     previousCombat.Points.Any(point => point.EndedAtMs <= previous.End)) &&
+                    tracking < completionSecondEnd && completionSecondEnd <= run.End &&
+                    !HasEarlierRouteActivity(nextCombat, completionSecondEnd - 1) &&
+                    nextCombat.Teleports.All(teleport => teleport.StartedAtMs >= completionSecondEnd) &&
+                    IsUniqueHandoff(previous, next, completionSecondEnd, windows)
+                    ? new(previous.End, completionSecondEnd, Kind.ArchivedCompletion) : null;
+            }
+
+            bool observedCombatEnd = MostRecentPoint(previousCombat, previous.End)?.EndedAtMs <= previous.End &&
+                !previousCombat.TerminatedAtMs.HasValue;
+            Kind kind;
+            if (nextCombat.InitialTeleportStartedAtMs is long launch)
+            {
+                if ((!namedCompletion && !observedCombatEnd) || launch < tracking ||
+                    HasEarlierRouteActivity(nextCombat, launch) || !nextCombat.Teleports.Any(teleport =>
+                    teleport.StartedAtMs == launch && teleport.ArrivedAtMs == arrived)) return null;
+                kind = Kind.Transfer;
+            }
+            else
+            {
+                if (!legacyHandoff || HasEarlierRouteActivity(nextCombat, arrived - 1) ||
+                    nextCombat.Teleports.Any(teleport => teleport.StartedAtMs < arrived)) return null;
+                kind = Kind.InheritedTransfer;
+            }
+
+            long end = Math.Min(run.End, Math.Min(next.End, arrived + DailyMoraLedger.KillReceiptTransitionMs));
+            return end >= arrived && IsUniqueHandoff(previous, next, end, windows) ? new(previous.End, end, kind) : null;
+        }
+
+        private static bool IsUniqueHandoff(RunRecordStore.LedgerWindow previous, RunRecordStore.LedgerWindow? next,
+            long end, List<RunRecordStore.LedgerWindow> windows)
+        {
+            foreach (var window in windows)
+            {
+                if (window.Start >= end || window.End <= previous.End) continue;
+                if (window.RouteId.Length == 0 && window.RunId != previous.RunId) return false;
+                if (window.RunId == previous.RunId && window.Kind == previous.Kind &&
+                    window.RouteId != previous.RouteId && window.RouteId != next?.RouteId)
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool HasEarlierRouteActivity(RunRecordStore.RouteCombat combat, long before)
+            => combat.CombatIntentAtMs <= before || MostRecentPoint(combat, before) != null;
+
+        private static RunRecordStore.CombatWindow? MostRecentPoint(RunRecordStore.RouteCombat? combat, long before)
+            => combat?.Points.LastOrDefault(point => point.StartedAtMs <= before);
+
+        private void AddRouteRanges(RunRecordStore.LedgerWindow route, RunRecordStore.RouteCombat? combat)
+        {
+            if (combat == null || (!combat.SawTrackingStart && !combat.IsCombatRoute))
+            {
+                // Missing or old logs cannot establish that a route was a source of this receipt.
+                Add(route, route.Start, route.End, Kind.MissingEvidence);
+                return;
+            }
+
+            long routeEnd = Math.Min(route.End, combat.TerminatedAtMs ?? route.End);
+            if (combat.TrackingStartedAtMs is long tracking)
+            {
+                long start = Math.Max(route.Start, tracking);
+                var kind = combat.TrackingInferredFromLoop ? Kind.InheritedTracking : Kind.Tracking;
+                foreach (var teleport in combat.Teleports)
+                {
+                    Add(route, start, Math.Min(routeEnd, teleport.StartedAtMs), kind);
+                    start = Math.Max(start, teleport.ArrivedAtMs ?? teleport.StoppedAtMs ?? routeEnd);
+                }
+                Add(route, start, routeEnd, kind);
+            }
+            else Add(route, route.Start, Math.Min(routeEnd, combat.Points.FirstOrDefault()?.StartedAtMs ?? routeEnd),
+                Kind.MissingEvidence);
+
+            foreach (var point in combat.Points)
+            {
+                long start = Math.Max(route.Start, point.StartedAtMs);
+                if (point.EndedAtMs is long ended)
+                    Add(route, start, Math.Min(routeEnd, ended) + DailyMoraLedger.KillReceiptTransitionMs, Kind.Combat);
+                else if (point.StoppedAtMs is long stopped)
+                    Add(route, start, Math.Min(routeEnd, stopped), Kind.Combat);
+                else
+                    Add(route, start, routeEnd, Kind.MissingEvidence);
+            }
+            if (combat.CompletedAtMs is long completed && (combat.CombatIntentAtMs <= completed ||
+                combat.Points.Any(point => point.EndedAtMs.HasValue)))
+                Add(route, completed, completed + DailyMoraLedger.KillReceiptTransitionMs, Kind.Combat);
+        }
+
+        private void Add(RunRecordStore.LedgerWindow route, long start, long end, Kind kind)
+        {
+            if (start >= end) return;
+            if (!_ranges.TryGetValue(route.RunId, out var ranges)) _ranges[route.RunId] = ranges = [];
+            ranges.Add(new(route, start, end, kind));
+        }
+
+        internal KillMatch Match(RunRecordStore.LedgerWindow? run, long start, long end, bool exact)
+        {
+            if (run == null || !_ranges.TryGetValue(run.RunId, out var ranges)) return KillMatch.None;
+            var overlapping = new List<Range>();
+            var latest = _latestEnds[run.RunId];
+            int first = 0, after = latest.Length;
+            while (first < after)
+            {
+                int index = first + (after - first) / 2;
+                if (latest[index] <= start) first = index + 1;
+                else after = index;
+            }
+            for (int i = first; i < ranges.Count && ranges[i].Start < end; i++)
+            {
+                var range = ranges[i];
+                // The ledger displays whole seconds. Landing at :54.003 uses :57 as the next-route cutoff.
+                if (exact && end - start == 1000 && range.Kind is (Kind.Transfer or Kind.InheritedTransfer or Kind.ContinuationTransfer))
+                    range = range with { End = range.End - range.End % 1000 };
+                if (range.End > start) overlapping.Add(range);
+            }
+            if (overlapping.Count == 0) return KillMatch.None;
+            var transitions = overlapping.Where(range => range.Kind == Kind.Transfer).ToList();
+            if (transitions.Count > 0 && transitions.All(range => range.Route.RouteId == transitions[0].Route.RouteId) &&
+                run.Start <= start && run.End >= end &&
+                Covers(overlapping.Where(range => range.Route.RouteId == transitions[0].Route.RouteId &&
+                    range.Kind is not (Kind.MissingEvidence or Kind.InheritedTransfer)), start, end))
+                return new(transitions[0].Route, exact ? "high" : "medium", "", []);
+
+            var inferred = overlapping.Where(range => range.Kind == Kind.InheritedTransfer).ToList();
+            if (exact && transitions.Count == 0 && inferred.Count > 0 &&
+                inferred.All(range => range.Route.RouteId == inferred[0].Route.RouteId) && run.Start <= start && run.End >= end &&
+                Covers(overlapping.Where(range => range.Route.RouteId == inferred[0].Route.RouteId &&
+                    range.Kind != Kind.MissingEvidence), start, end))
+                return new(inferred[0].Route, "medium", "legacy_transfer", []);
+
+            var completions = overlapping.Where(range => range.Kind == Kind.ArchivedCompletion && range.End == end).ToList();
+            if (exact && transitions.Count == 0 && inferred.Count == 0 && completions.Count > 0 &&
+                completions.All(range => range.Route.RouteId == completions[0].Route.RouteId) && run.Start <= start &&
+                run.End >= end && Covers(overlapping.Where(range => range.Route.RouteId == completions[0].Route.RouteId &&
+                    range.Kind is Kind.Tracking or Kind.Combat or Kind.ArchivedCompletion), start, end))
+                return new(completions[0].Route, "medium", "legacy_completion_second", []);
+
+            var continuing = overlapping.Where(range => range.Kind == Kind.ContinuationTransfer).ToList();
+            if (transitions.Count == 0 && inferred.Count == 0 && continuing.Count > 0 &&
+                continuing.All(range => range.Route.RouteId == continuing[0].Route.RouteId) &&
+                Covers(continuing, start, end) && run.Start <= start && run.End >= end)
+                return new(continuing[0].Route, exact ? "high" : "medium", "", []);
+
+            bool hasFileRoute = overlapping.Any(range => range.Route.Kind == "route" &&
+                range.Route.Start < end && range.Route.End > start);
+            if (hasFileRoute) overlapping.RemoveAll(range => range.Route.Kind == "cd_line" &&
+                range.Kind is not (Kind.Transfer or Kind.InheritedTransfer or Kind.ContinuationTransfer) &&
+                range.Route.Start < end && range.Route.End > start);
+            var routes = overlapping.Select(range => range.Route.RouteId).Distinct(StringComparer.Ordinal).ToArray();
+            if (routes.Length != 1)
+                return new(null, "none", "combat_source_ambiguous", routes);
+
+            var supported = overlapping.Where(range =>
+                range.Kind is not (Kind.MissingEvidence or Kind.ArchivedCompletion) &&
+                (exact || range.Kind != Kind.InheritedTransfer)).ToArray();
+            if (supported.Length == 0)
+                return new(null, "none", "combat_evidence_missing", routes);
+            if (run.Start > start || run.End < end || !Covers(supported, start, end))
+                return new(null, "none", exact ? "second_overlap" : "minute_overlap", routes);
+            bool high = exact && Covers(supported.Where(range => range.Kind is Kind.Combat or Kind.Transfer or Kind.ContinuationTransfer),
+                start, end);
+            bool inheritedTracking = !Covers(supported.Where(range => range.Kind != Kind.InheritedTracking), start, end);
+            return new(supported[0].Route, high ? "high" : "medium", inheritedTracking ? "legacy_route_tracking" : "", []);
+        }
+
+        private void IndexRanges()
+        {
+            foreach (var (runId, ranges) in _ranges)
+            {
+                ranges.Sort((left, right) => left.Start.CompareTo(right.Start));
+                var latest = new long[ranges.Count];
+                long end = long.MinValue;
+                for (int i = 0; i < ranges.Count; i++)
+                    latest[i] = end = Math.Max(end, ranges[i].End);
+                _latestEnds[runId] = latest;
+            }
+        }
+
+        private static bool Covers(IEnumerable<Range> ranges, long start, long end)
+        {
+            foreach (var range in ranges.OrderBy(range => range.Start))
+            {
+                if (range.Start > start) return false;
+                start = Math.Max(start, range.End);
+                if (start >= end) return true;
+            }
+            return false;
+        }
+    }
 
     internal static bool IsJarReceipt(string action, long? amount)
         => action == JarAction && amount == JarAmount;
@@ -44,6 +319,7 @@ internal static class MoraRouteIncome
         long cutoff = now - 48 * 60 * MinuteMs;
         long firstMinute = cutoff - cutoff % MinuteMs;
         List<RunRecordStore.LedgerWindow>? windows = null;
+        KillRouteMatcher? matcher = null;
         bool retryUnmatched = false;
 
         for (int batch = 0; batch < MaxBatchesPerPull; batch++)
@@ -58,12 +334,14 @@ internal static class MoraRouteIncome
             if (entries == null || entries.Count == 0) return;
 
             // Route windows come from the BGI database. Do not retain the ledger database gate while reading them.
-            windows ??= await RunRecordStore.QueryLedgerWindowsAsync(account, firstMinute, now + MinuteMs,
-                    forIncrementalLinker: true, ct)
+            windows ??= await RunRecordStore.QueryLedgerWindowsAsync(account,
+                    firstMinute, now + MinuteMs, forIncrementalLinker: true, ct, includeRunHistory: true)
                 .ConfigureAwait(false);
             if (windows == null) return;
 
-            var matches = MatchBatch(entries, windows);
+            if (matcher == null && entries.Any(entry => !entry.JarCandidate))
+                matcher = await KillRouteMatcher.CreateAsync(account, windows).ConfigureAwait(false);
+            var matches = MatchBatch(entries, windows, matcher);
             if (!await WriteBatchAsync(account, uid, now, matches, ct).ConfigureAwait(false)) return;
         }
     }
@@ -89,7 +367,7 @@ SELECT ($selected=1 OR NOT EXISTS(SELECT 1 FROM my_role WHERE account=$account C
             using var cmd = db.CreateCommand();
             string[] actionParameters = MoraClassifier.KillActions.Select((_, index) => "$action" + index).ToArray();
             cmd.CommandText = @"
-SELECT e.rowid,e.ts_ms,e.num,CASE WHEN TRIM(e.action)=$jarAction THEN e.time_text END FROM my_ledger_entry e
+SELECT e.rowid,e.ts_ms,e.num,TRIM(e.action)=$jarAction,e.time_text FROM my_ledger_entry e
 LEFT JOIN my_mora_route_income m ON m.entry_rowid=e.rowid
 WHERE e.account=$account AND e.game_uid=$uid AND e.kind=2 AND e.num IS NOT NULL AND e.pull_confirmed=1
   AND e.ts_ms >= $cutoff AND e.ts_ms <= $now
@@ -97,7 +375,7 @@ WHERE e.account=$account AND e.game_uid=$uid AND e.kind=2 AND e.num IS NOT NULL 
       OR (TRIM(e.action)=$jarAction AND e.num=$jarAmount AND COALESCE(e.count,1)=1
           AND COALESCE(e.single_mora,$jarAmount)=$jarAmount))
   AND " + (retryUnmatched
-                ? "m.route_id IS NULL AND m.checked_at_ms < $retry"
+                ? "(m.checked_at_ms < $retry OR m.checked_at_ms > $now)"
                 : "m.entry_rowid IS NULL") + @"
 ORDER BY e.ts_ms DESC,e.rowid DESC LIMIT $limit;";
             cmd.Parameters.AddWithValue("$account", account);
@@ -114,34 +392,37 @@ ORDER BY e.ts_ms DESC,e.rowid DESC LIMIT $limit;";
             var rows = new List<Entry>(BatchSize);
             while (reader.Read())
             {
-                bool jar = !reader.IsDBNull(3);
-                bool precise = jar && HasSeconds(reader.GetString(3));
-                rows.Add(new(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), jar, precise));
+                rows.Add(new(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2),
+                    reader.GetBoolean(3), BgiNativeTasks.HasSeconds(reader.GetString(4))));
             }
             return rows;
         }, null, ct);
 
     internal static Dictionary<int, DailyMoraLedger.RouteLink> FindJarLinks(
         IEnumerable<(int Index, long Time, string TimeText)> receipts, List<RunRecordStore.LedgerWindow> windows)
-    {
-        var entries = receipts.Select(receipt =>
-            new Entry(receipt.Index, receipt.Time, JarAmount, true, HasSeconds(receipt.TimeText))).ToList();
-        return MatchBatch(entries, windows).Where(match => match.Route != null)
+        => FindLinks(receipts.Select(receipt => new Entry(receipt.Index, receipt.Time, JarAmount, true,
+            BgiNativeTasks.HasSeconds(receipt.TimeText))).ToList(), windows);
+
+    internal static Dictionary<int, DailyMoraLedger.RouteLink> FindKillLinks(
+        IEnumerable<(int Index, long Time, bool HasConfirmedSeconds)> receipts, List<RunRecordStore.LedgerWindow> windows,
+        KillRouteMatcher matcher)
+        => FindLinks(receipts.Select(receipt => new Entry(receipt.Index, receipt.Time, 0, false,
+            receipt.HasConfirmedSeconds)).ToList(), windows, matcher);
+
+    private static Dictionary<int, DailyMoraLedger.RouteLink> FindLinks(List<Entry> entries,
+        List<RunRecordStore.LedgerWindow> windows, KillRouteMatcher? matcher = null)
+        => MatchBatch(entries, windows, matcher, requireClosedKills: false).Where(match => match.Route != null)
             .ToDictionary(match => (int)match.Entry.RowId,
                 match => new DailyMoraLedger.RouteLink(match.Route!.RunId, match.Route.RouteId, match.Route.RouteName));
-    }
 
-    private static bool HasSeconds(string text)
-        => Regex.IsMatch(text, @"(?:^|[\sT])\d{1,2}:\d{2}:\d{2}\b", RegexOptions.CultureInvariant);
-
-    private static List<Match> MatchBatch(List<Entry> entries, List<RunRecordStore.LedgerWindow> windows)
+    private static List<Match> MatchBatch(List<Entry> entries, List<RunRecordStore.LedgerWindow> windows,
+        KillRouteMatcher? matcher, bool requireClosedKills = true)
     {
         var matches = new List<Match>(entries.Count);
         var active = new List<RunRecordStore.LedgerWindow>();
         int next = 0;
         foreach (var entry in entries.OrderBy(e => e.WindowStart))
         {
-            // Kill entries keep minute-level matching. Jar receipts with source seconds can use the exact instant.
             long start = entry.WindowStart;
             long end = entry.WindowEnd;
             while (next < windows.Count && windows[next].Start < end) active.Add(windows[next++]);
@@ -149,9 +430,13 @@ ORDER BY e.ts_ms DESC,e.rowid DESC LIMIT $limit;";
             var overlapping = next > 0 && windows[next - 1].Start >= end
                 ? active.FindAll(window => window.Start < end) : active;
             var (run, route) = DailyMoraLedger.ResolveWindows(overlapping, eligible: true);
-            if (run == null || run.Start > start || run.End < end
-                || route == null || route.IsOpen || route.Start > start || route.End < end
-                || (entry.JarCandidate && !IsJarRoute(route.RouteName)))
+            if (!entry.JarCandidate)
+            {
+                route = matcher?.Match(run, start, end, entry.PreciseTime).Route;
+                if (requireClosedKills && route?.IsOpen == true) route = null;
+            }
+            else if (run == null || run.Start > start || run.End < end || route == null || route.IsOpen ||
+                route.Start > start || route.End < end || !IsJarRoute(route.RouteName))
                 route = null;
             matches.Add(new(entry, route));
         }
@@ -167,10 +452,13 @@ ORDER BY e.ts_ms DESC,e.rowid DESC LIMIT $limit;";
             cmd.CommandText = @"
 INSERT INTO my_mora_route_income(entry_rowid,account,game_uid,entry_ts_ms,amount,
  run_id,route_id,route_name,route_start_ms,route_end_ms,checked_at_ms)
-VALUES($id,$account,$uid,$ts,$amount,$run,$route,$name,$start,$end,$now)
-ON CONFLICT(entry_rowid) DO UPDATE SET run_id=excluded.run_id,route_id=excluded.route_id,
+SELECT $id,$account,$uid,$ts,$amount,$run,$route,$name,$start,$end,$now
+FROM my_ledger_entry WHERE id=$id AND account=$account AND game_uid=$uid AND ts_ms=$ts
+ AND num=$amount AND pull_confirmed=1
+ON CONFLICT(entry_rowid) DO UPDATE SET account=excluded.account,game_uid=excluded.game_uid,
+ entry_ts_ms=excluded.entry_ts_ms,amount=excluded.amount,run_id=excluded.run_id,route_id=excluded.route_id,
  route_name=excluded.route_name,route_start_ms=excluded.route_start_ms,route_end_ms=excluded.route_end_ms,
- checked_at_ms=excluded.checked_at_ms WHERE my_mora_route_income.route_id IS NULL;";
+ checked_at_ms=excluded.checked_at_ms;";
             cmd.Parameters.AddWithValue("$account", account);
             cmd.Parameters.AddWithValue("$uid", uid);
             cmd.Parameters.AddWithValue("$now", now);

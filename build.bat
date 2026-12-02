@@ -127,6 +127,12 @@ if exist "!STAGE!\sl-rescue.exe" (
     echo   救援程序：dist\sl-rescue.exe
 )
 
+if not exist "dist\tools" mkdir "dist\tools"
+copy /y "!STAGE!\tools\SoulLink.RdpFileDrop.exe" "dist\tools\SoulLink.RdpFileDrop.exe" >nul || goto :fail
+if not exist "dist\community-runner" mkdir "dist\community-runner"
+for %%F in (SoulLink.CommunityRunner.exe SoulLink.CommunityRunner.dll SoulLink.CommunityRunner.deps.json SoulLink.CommunityRunner.runtimeconfig.json SoulLink.ModuleSdk.dll) do (
+    copy /y "!STAGE!\community-runner\%%F" "dist\community-runner\%%F" >nul || goto :fail
+)
 if exist "!STAGE!\SoulLink.Updater.exe" (
     copy /y "!STAGE!\SoulLink.Updater.exe" "dist\SoulLink.Updater.exe" >nul
     echo   更新器：dist\SoulLink.Updater.exe

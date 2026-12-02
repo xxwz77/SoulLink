@@ -9,7 +9,7 @@ using SoulLink.Services;
 namespace SoulLink.Views
 {
     /// <summary>
-    /// 米游社扫码登录二维码窗口（主程序数据中心入口，需求 t33）。
+    /// 米游社扫码登录二维码窗口。
     /// 只做展示与轮询；所有网络/IO 均异步，不阻塞 UI 线程。
     /// </summary>
     public partial class MiyousheQrWindow : Window
@@ -27,7 +27,12 @@ namespace SoulLink.Views
             _region = region == "os" ? "os" : "cn";
             AccountText.Text = account + " · " + (_region == "os" ? "国际服" : "国服");
             Loaded += async (_, __) => await BeginAsync();
-            Closed += (_, __) => { _closed = true; try { _cts.Cancel(); } catch { } };
+            Closed += (_, _) =>
+            {
+                _closed = true;
+                _cts.Cancel();
+                MiyousheService.CancelQr(_session);
+            };
         }
 
         private async Task BeginAsync()
@@ -36,11 +41,17 @@ namespace SoulLink.Views
             {
                 StatusText.Text = "正在生成二维码…";
                 var qr = await MiyousheService.BeginQrAsync(_account, _region, _cts.Token).ConfigureAwait(true);
+                if (_closed)
+                {
+                    MiyousheService.CancelQr(qr.Session);
+                    return;
+                }
                 _session = qr.Session;
                 ShowQr(qr.QrPngBase64);
                 StatusText.Text = "请用米游社 App 扫码，并在手机端确认";
                 _ = PollLoopAsync();
             }
+            catch (OperationCanceledException) when (_closed) { }
             catch (Exception ex)
             {
                 StatusText.Text = "二维码生成失败：" + ex.Message;

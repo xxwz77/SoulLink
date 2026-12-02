@@ -44,11 +44,14 @@ internal static partial class RemoteLink
         internal Task? PermissionFeed;
         internal bool HasEventSnapshot;
         internal Task? RelayTask;
+        internal Action? AbortControl;
+        internal long NextPresenceCheck;
     }
 
     internal const string PlatformHeader = "X-SoulLink-Platform";
     internal const string VersionHeader = "X-SoulLink-Version";
     internal const string ClientPlatform = "windows";
+    private const int PresenceCheckIntervalMs = 120_000;
     internal static readonly string ClientVersion = typeof(RemoteLink).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly HttpClient Client = new(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false })
@@ -359,24 +362,35 @@ internal static partial class RemoteLink
         finally { account.Lifetime.Dispose(); }
     }
 
+    private static string BoundDeviceId(ActiveAccount account)
+    {
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(
+            $"{account.Profile.DeviceId}\n{account.Endpoint.AbsoluteUri}\n{account.Profile.Username}"));
+        return new Guid(hash.AsSpan(0, 16)).ToString("N");
+    }
+
     private static async Task MaintainDeviceAsync(ActiveAccount account)
     {
         CancellationToken ct = account.Lifetime.Token;
+        if (ct.IsCancellationRequested) return;
+        using var localFeatures = WebHost.UseOfficialRelay();
         string? deviceToken = null;
         int failures = 0;
         var endpoint = account.Endpoint;
-        var profile = account.Profile;
-        byte[] deviceHash = SHA256.HashData(Encoding.UTF8.GetBytes(
-            $"{profile.DeviceId}\n{endpoint.AbsoluteUri}\n{profile.Username}"));
-        string deviceId = new Guid(deviceHash.AsSpan(0, 16)).ToString("N");
+        string deviceId = BoundDeviceId(account);
         while (!ct.IsCancellationRequested)
         {
             try
             {
                 if (string.IsNullOrWhiteSpace(deviceToken))
                 {
-                    var binding = await RequestAsync<BindReply>(endpoint, "devices/bind", HttpMethod.Post, account.Token,
+                    var (binding, status) = await RequestWithStatusAsync<BindReply>(endpoint, "devices/bind", HttpMethod.Post, account.Token,
                         new { id = deviceId, name = Environment.MachineName }, ct).ConfigureAwait(false);
+                    if (status == HttpStatusCode.Unauthorized)
+                    {
+                        ExpireAccount(account);
+                        return;
+                    }
                     if (!binding.Ok || string.IsNullOrWhiteSpace(binding.DeviceToken))
                     {
                         ReportDevice(account, false, binding.Error ?? "本机绑定失败，稍后重试。");
@@ -387,19 +401,65 @@ internal static partial class RemoteLink
                 }
 
                 await RemoteDeviceTunnel.RunAsync(endpoint, deviceId, deviceToken,
-                    () => Permissions(account), account.CloudRate,
-                    () =>
+                    () => Permissions(account), account.CloudRate, localFeatures,
+                    abort =>
                     {
+                        lock (Sync)
+                        {
+                            if (_activeAccount != account) return;
+                            account.AbortControl = abort;
+                            account.NextPresenceCheck = Environment.TickCount64 + PresenceCheckIntervalMs;
+                        }
                         failures = 0;
                         ReportDevice(account, true, "本机已连接");
                     }, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
-            catch (Exception) { deviceToken = null; }
+            catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Unauthorized)
+            {
+                App.AppendDiagLog("RemoteLink: device authorization rejected; renewing binding.");
+                deviceToken = null;
+            }
+            catch (Exception error)
+            {
+                if (failures == 0)
+                    App.AppendDiagLog($"RemoteLink: connection interrupted ({error.GetType().Name}); retrying.");
+            }
+            finally { lock (Sync) account.AbortControl = null; }
             ReportDevice(account, false, "远程连接中断，正在重连…");
             try { await Task.Delay(TimeSpan.FromSeconds(Math.Min(25, 1 << Math.Min(failures++, 5))), ct).ConfigureAwait(false); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
         }
+    }
+
+    // A proxy can keep the client socket open after the relay has lost the registered device.
+    // Reuse the account heartbeat and check the same presence that the mobile clients see.
+    private static async Task CheckDevicePresenceAsync(ActiveAccount account, CancellationToken ct)
+    {
+        Action abort;
+        lock (Sync)
+        {
+            long now = Environment.TickCount64;
+            if (_activeAccount != account || account.AbortControl is not { } current || now < account.NextPresenceCheck) return;
+            account.NextPresenceCheck = now + PresenceCheckIntervalMs;
+            abort = current;
+        }
+        var deviceId = BoundDeviceId(account);
+        try
+        {
+            var (reply, status) = await RequestWithStatusAsync<DevicesReply>(account.Endpoint, "devices", HttpMethod.Get,
+                account.Token, null, ct).ConfigureAwait(false);
+            if (status != HttpStatusCode.OK || !reply.Ok ||
+                reply.Devices?.Find(device => device.Id == deviceId) is not { Online: false }) return;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or IOException ||
+            ex is OperationCanceledException && !ct.IsCancellationRequested) { return; }
+        lock (Sync)
+        {
+            if (_activeAccount != account || account.AbortControl != abort) return;
+        }
+        App.AppendDiagLog("RemoteLink: relay reported this connected device offline; reopening control connection.");
+        abort();
     }
 
     private static (bool CanLive, bool CanControl) Permissions(ActiveAccount account)

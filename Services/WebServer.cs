@@ -14,6 +14,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
 using SoulLink.Models;
+using SoulLink.RemoteProtocol;
 
 namespace SoulLink.Services;
 
@@ -27,6 +28,7 @@ public static partial class WebServer
 		public bool? accountSignEnabled { get; set; }
 		public string? signTime { get; set; }
 		public List<string>? signProjects { get; set; }
+		public bool? background { get; set; }
 
 		/// <summary>t50：设默认角色时传该账号下某个角色的 GameUid；空串/缺省 = 清除默认。</summary>
 		public string? gameUid { get; set; }
@@ -113,6 +115,7 @@ public static partial class WebServer
 	public const int WebDirectReservedSpan = 61;
 
 	private const string AuthCookie = "soullink_sid";
+	private static readonly Lock AuthTokenGate = new();
 
 	private static readonly object _sessionsGate = new object();
 
@@ -234,52 +237,28 @@ public static partial class WebServer
 
 	internal static string EnsureAuthToken()
 	{
-		try
+		lock (AuthTokenGate)
 		{
-			string text = App.Config?.Settings?.WebAuthToken ?? "";
-			if (!string.IsNullOrWhiteSpace(text))
-			{
-				return text;
-			}
-			text = Guid.NewGuid().ToString("N");
-			if (App.Config?.Settings != null)
-			{
-				App.Config.Settings.WebAuthToken = text;
-				try
-				{
-					ConfigStore.Save(App.Config);
-				}
-				catch
-				{
-				}
-			}
-			return text;
-		}
-		catch
-		{
-			return Guid.NewGuid().ToString("N");
+			var config = App.Config;
+			if (config?.Settings is not { } settings) return Guid.NewGuid().ToString("N");
+			if (!string.IsNullOrWhiteSpace(settings.WebAuthToken)) return settings.WebAuthToken;
+			settings.WebAuthToken = Guid.NewGuid().ToString("N");
+			try { ConfigStore.Save(config); } catch { }
+			return settings.WebAuthToken;
 		}
 	}
 
 	private static bool IsAuthorized(HttpListenerContext ctx)
+		=> HasAuthCookie(ctx) || LocalWebPeer.IsCurrentUser(ctx.Request);
+
+	private static bool HasAuthCookie(HttpListenerContext ctx)
 	{
-		if (IsLoopbackRequest(ctx))
-		{
-			return true;
-		}
 		try
 		{
-			Cookie cookie = ctx.Request.Cookies["soullink_sid"];
-			if (cookie == null || string.IsNullOrEmpty(cookie.Value))
-			{
-				return false;
-			}
-			string text = (PasswordEnabled() ? EnsureAuthToken() : "");
-			if (text.Length == 0)
-			{
-				return false;
-			}
-			return string.Equals(cookie.Value, text, StringComparison.Ordinal);
+			string? cookie = ctx.Request.Cookies[AuthCookie]?.Value;
+			string? token = App.Config?.Settings?.WebAuthToken;
+			return !string.IsNullOrEmpty(token) && cookie?.Length == token.Length &&
+				CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(cookie), Encoding.UTF8.GetBytes(token));
 		}
 		catch
 		{
@@ -288,29 +267,7 @@ public static partial class WebServer
 	}
 
 	private static bool IsLoopbackRequest(HttpListenerContext ctx)
-	{
-		try
-		{
-			IPAddress iPAddress = ctx.Request.RemoteEndPoint?.Address;
-			if (iPAddress == null)
-			{
-				return false;
-			}
-			if (IPAddress.IsLoopback(iPAddress))
-			{
-				return true;
-			}
-			if (iPAddress.IsIPv4MappedToIPv6)
-			{
-				return IPAddress.IsLoopback(iPAddress.MapToIPv4());
-			}
-			return false;
-		}
-		catch
-		{
-			return false;
-		}
-	}
+		=> LocalWebPeer.IsLoopback(ctx.Request.RemoteEndPoint?.Address);
 
 	private static void IssueSession(HttpListenerContext ctx)
 	{
@@ -318,7 +275,7 @@ public static partial class WebServer
 		{
 			string text = EnsureAuthToken();
 			DateTime dateTime = DateTime.UtcNow.AddYears(1);
-			ctx.Response.Headers["Set-Cookie"] = "soullink_sid=" + text + "; Path=/; Expires=" + dateTime.ToString("R") + "; Max-Age=31536000; SameSite=Lax";
+			ctx.Response.Headers["Set-Cookie"] = AuthCookie + "=" + text + "; Path=/; Expires=" + dateTime.ToString("R") + "; Max-Age=31536000; SameSite=Lax; HttpOnly";
 		}
 		catch
 		{
@@ -509,6 +466,31 @@ public static partial class WebServer
 				await HandleWorkbenchAsync(ctx, text, text2);
 				return;
 			}
+            if (text == "/api/updates/android-experimental" && text2 == "GET")
+            {
+                ctx.Response.Headers["Cache-Control"] = "no-store";
+                if (!IsAuthorized(ctx)) await WriteJson(ctx, new { ok = false, error = "未登录" }, 401);
+                else await WriteJson(ctx, await RemoteLink.AndroidExperimentalGrantAsync());
+                return;
+            }
+            if (text == "/api/messages/feed" && ctx.Request.HttpMethod == "GET")
+			{
+				if (!IsAuthorized(ctx)) { await WriteJson(ctx, new { ok=false, error="未登录" },401); return; }
+				var values = ctx.Request.QueryString.GetValues("after");
+				long? after=null;
+				if (values is { Length: > 0 } && !(values.Length==1 && values[0]=="latest"))
+				{
+					if (values.Length!=1 || !long.TryParse(values[0],out long number) || number<0)
+					{ await WriteJson(ctx,new {ok=false,error="消息游标无效"},400); return; }
+					after=number;
+				}
+				string? user=ctx.Request.QueryString["user"];
+				var allowed=await Application.Current.Dispatcher.InvokeAsync(()=>AccountScope.Accounts(App.Config)
+					.Where(a=>string.IsNullOrWhiteSpace(user) || string.Equals(user,a.UserName,StringComparison.OrdinalIgnoreCase))
+					.Select(a=>a.UserName).ToHashSet(StringComparer.OrdinalIgnoreCase));
+				await WriteJson(ctx,MessageSubscriptions.Feed(after,allowed));
+				return;
+			}
 			if (text is "/api/updates" or "/api/updates/run" or "/api/updates/status" or "/api/updates/settings" or "/api/updates/cancel")
 			{
 				await HandleMobileUpdatesAsync(ctx, text, text2);
@@ -520,9 +502,14 @@ public static partial class WebServer
 				else await WriteJson(ctx, new { ok = false, state = "unknown", error = "未登录" }, 401);
 				return;
 			}
-			if (text is "/api/bgi/inventory" or "/api/bgi/inventory/catalog" or "/api/bgi/inventory/history" or "/api/bgi/inventory/follow" or "/api/bgi/inventory/retention")
+			if (text is "/api/bgi/inventory" or "/api/bgi/inventory/catalog" or "/api/bgi/inventory/history" or "/api/bgi/inventory/follow" or "/api/bgi/inventory/retention" or "/api/bgi/inventory/clear")
 			{
 				await HandleBgiInventoryAsync(ctx, text, text2);
+				return;
+			}
+			if (text == "/api/bgi/ingest/rescan")
+			{
+				await HandleBgiIngestRescanAsync(ctx);
 				return;
 			}
 			if (text2.Equals("POST", StringComparison.OrdinalIgnoreCase))
@@ -574,16 +561,9 @@ public static partial class WebServer
 			if (text == "/api/login")
 			{
 				string text3 = ctx.Request.QueryString["pw"] ?? "";
-				if (!PasswordEnabled())
+				if (text3.Length == 0 ? IsAuthorized(ctx) : PasswordEnabled() && text3 == App.Config.Settings.WebPassword)
 				{
-					await WriteJson(ctx, new
-					{
-						ok = true
-					});
-				}
-				else if (text3 == App.Config.Settings.WebPassword)
-				{
-					IssueSession(ctx);
+					if (PasswordEnabled()) IssueSession(ctx);
 					await WriteJson(ctx, new
 					{
 						ok = true
@@ -672,9 +652,6 @@ public static partial class WebServer
 			}
 			case "/api/bgi/ingest/status":
 				await WriteJson(ctx, ApiBgiIngestStatus());
-				return;
-			case "/api/bgi/ingest/rescan":
-				await WriteJson(ctx, ApiBgiIngestRescan(ctx));
 				return;
 			case "/api/bgi/spans":
 			case "/api/bgi/spans/totals":
@@ -980,17 +957,12 @@ public static partial class WebServer
 
 	private static object ApiBgiLedger(HttpListenerContext ctx)
 	{
-		string text = (ctx.Request.QueryString["user"] ?? "").Trim();
-		if (text.Length == 0)
-		{
-			return new
-			{
-				ok = false,
-				error = "缺少 user"
-			};
-		}
+		if (FindWebDataAccount(ctx.Request.QueryString["user"]) is not { UserName: var text, Id: var accountId })
+			return new { ok = false, error = "请指定有效的本机账号" };
 		int days = (int.TryParse(ctx.Request.QueryString["days"], out var result) ? Math.Clamp(result, 1, 365) : 7);
 		var records = RouteLedger.Query(text, days);
+		if (!IsWebDataAccountCurrent(text, accountId))
+			return new { ok = false, error = "账号已不在当前管理范围内" };
 		return new
 		{
 			ok = true,
@@ -1016,15 +988,8 @@ public static partial class WebServer
 
 	private static async Task<object> ApiBgiRunsAsync(HttpListenerContext ctx)
 	{
-		string user = (ctx.Request.QueryString["user"] ?? "").Trim();
-		if (user.Length == 0)
-		{
-			return new
-			{
-				ok = false,
-				error = "缺少 user"
-			};
-		}
+		if (FindWebDataAccount(ctx.Request.QueryString["user"]) is not { UserName: var user, Id: var accountId })
+			return new { ok = false, error = "请指定有效的本机账号" };
 		int days = (int.TryParse(ctx.Request.QueryString["days"], out var result) ? Math.Clamp(result, 1, 365) : 7);
 		if (!TryLedgerDate(ctx, out var day)) return new { ok = false, error = "date 须为 yyyy-MM-dd" };
 		IReadOnlyList<RunRecord> readOnlyList;
@@ -1047,6 +1012,8 @@ public static partial class WebServer
 			};
 		}
 		var errorCounts = await RunRecordStore.QueryRunErrorCountsAsync(readOnlyList).ConfigureAwait(false);
+		if (!IsWebDataAccountCurrent(user, accountId))
+			return new { ok = false, error = "账号已不在当前管理范围内" };
 		List<object> list = new List<object>(readOnlyList.Count + nativeRuns.Count);
 		foreach (RunRecord item in readOnlyList)
 		{
@@ -1105,13 +1072,15 @@ public static partial class WebServer
 
 	private static async Task<object> ApiBgiRunRoutesAsync(HttpListenerContext ctx)
 	{
-		string user = (ctx.Request.QueryString["user"] ?? "").Trim();
-		if (user.Length == 0) return new { ok = false, error = "缺少 user" };
+		if (FindWebDataAccount(ctx.Request.QueryString["user"]) is not { UserName: var user, Id: var accountId })
+			return new { ok = false, error = "请指定有效的本机账号" };
 		if (!TryLedgerDate(ctx, out var day)) return new { ok = false, error = "date 须为 yyyy-MM-dd" };
 		int days = int.TryParse(ctx.Request.QueryString["days"], out int count) ? Math.Clamp(count, 1, 365) : 7;
 		try
 		{
 			var result = await RunRouteFilters.QueryAsync(user, day, days).ConfigureAwait(false);
+			if (!IsWebDataAccountCurrent(user, accountId))
+				return new { ok = false, error = "账号已不在当前管理范围内" };
 			return new
 			{
 				ok = true,
@@ -1131,8 +1100,7 @@ public static partial class WebServer
 		string runId = (ctx.Request.QueryString["id"] ?? "").Trim();
 		if (runId.Length == 0)
 		{
-			string user = (ctx.Request.QueryString["user"] ?? "").Trim();
-			if (user.Length == 0)
+			if (FindWebDataAccount(ctx.Request.QueryString["user"]) is not { UserName: var user, Id: var accountId })
 			{
 				return new
 				{
@@ -1154,6 +1122,8 @@ public static partial class WebServer
 					error = "查询失败：" + ex.Message
 				};
 			}
+			if (!IsWebDataAccountCurrent(user, accountId))
+				return new { ok = false, error = "账号已不在当前管理范围内" };
 			if (readOnlyList.Count == 0)
 			{
 				return new
@@ -1167,16 +1137,21 @@ public static partial class WebServer
 			runId = readOnlyList[0].RunId;
 		}
 		RunRecord run;
+		string selectedAccountId;
 		IReadOnlyList<RouteRecord> routes;
 		IReadOnlyList<ErrorRecord> readOnlyList2;
 		IReadOnlyList<RunRecordStore.RunCharacterEvent> characterEvents;
 		try
 		{
 			run = await RunRecordStore.FindRunAsync(runId).ConfigureAwait(continueOnCapturedContext: false);
+			string? requestedUser = ctx.Request.QueryString["user"];
+			if (run == null || FindWebDataAccount(run.Account) is not { Id: var accountId } || requestedUser != null &&
+				!string.Equals(FindWebDataAccount(requestedUser)?.UserName, run.Account, StringComparison.OrdinalIgnoreCase))
+				return new { ok = true, runId, found = false, error = "没有该运行记录（可能已被留存清理）" };
+			selectedAccountId = accountId;
 			routes = await RunRecordStore.QueryRoutesAsync(runId).ConfigureAwait(continueOnCapturedContext: false);
 			readOnlyList2 = await RunRecordStore.QueryErrorsAsync(runId).ConfigureAwait(continueOnCapturedContext: false);
-			characterEvents = run == null ? Array.Empty<RunRecordStore.RunCharacterEvent>()
-				: await RunRecordStore.QueryCharacterEventsAsync(run, routes).ConfigureAwait(false);
+			characterEvents = await RunRecordStore.QueryCharacterEventsAsync(run, routes).ConfigureAwait(false);
 		}
 		catch (Exception ex2)
 		{
@@ -1186,16 +1161,8 @@ public static partial class WebServer
 				error = "查询失败：" + ex2.Message
 			};
 		}
-		if (run == null && routes.Count == 0 && readOnlyList2.Count == 0)
-		{
-			return new
-			{
-				ok = true,
-				runId = runId,
-				found = false,
-				error = "没有该运行记录（可能已被留存清理）"
-			};
-		}
+		if (!IsWebDataAccountCurrent(run.Account, selectedAccountId))
+			return new { ok = true, runId, found = false, error = "没有该运行记录（可能已被留存清理）" };
 		List<object> list = new List<object>(routes.Count);
 		foreach (RouteRecord item in routes)
 		{
@@ -1281,15 +1248,8 @@ public static partial class WebServer
 
 	private static async Task<object> ApiBgiRunGroupsAsync(HttpListenerContext ctx)
 	{
-		string user = (ctx.Request.QueryString["user"] ?? "").Trim();
-		if (user.Length == 0)
-		{
-			return new
-			{
-				ok = false,
-				error = "缺少 user"
-			};
-		}
+		if (FindWebDataAccount(ctx.Request.QueryString["user"]) is not { UserName: var user, Id: var accountId })
+			return new { ok = false, error = "请指定有效的本机账号" };
 		int days = (int.TryParse(ctx.Request.QueryString["days"], out var result) ? Math.Clamp(result, 1, 365) : 7);
 		IReadOnlyList<RunGroupSummary> readOnlyList;
 		try
@@ -1304,6 +1264,8 @@ public static partial class WebServer
 				error = "查询失败：" + ex.Message
 			};
 		}
+		if (!IsWebDataAccountCurrent(user, accountId))
+			return new { ok = false, error = "账号已不在当前管理范围内" };
 		List<object> list = new List<object>(readOnlyList.Count);
 		foreach (RunGroupSummary item in readOnlyList)
 		{
@@ -1333,15 +1295,8 @@ public static partial class WebServer
 
 	private static async Task<object> ApiBgiPicksAsync(HttpListenerContext ctx)
 	{
-		string user = (ctx.Request.QueryString["user"] ?? "").Trim();
-		if (user.Length == 0)
-		{
-			return new
-			{
-				ok = false,
-				error = "缺少 user"
-			};
-		}
+		if (FindWebDataAccount(ctx.Request.QueryString["user"]) is not { UserName: var user, Id: var accountId })
+			return new { ok = false, error = "请指定有效的本机账号" };
 		int days = (int.TryParse(ctx.Request.QueryString["days"], out var result) ? Math.Clamp(result, 1, 365) : 7);
 		int offset = (int.TryParse(ctx.Request.QueryString["offset"], out var result2) ? Math.Max(0, result2) : 0);
 		int limit = (int.TryParse(ctx.Request.QueryString["limit"], out var result3) ? Math.Clamp(result3, 1, 500) : 100);
@@ -1363,12 +1318,10 @@ public static partial class WebServer
 			kind = "";
 		}
 		if (!TryLedgerDate(ctx, out var day)) return new { ok = false, error = "date 须为 yyyy-MM-dd" };
-		IReadOnlyList<PickEvent> rows;
-		RunRecordStore.PickFactCounts pickFactCounts;
+		RunRecordStore.PickFactPage? page;
 		try
 		{
-			rows = await RunRecordStore.QueryPickFactsAsync(runId, routeId, (kind.Length > 0) ? kind : null, user, days, offset, limit, day: day).ConfigureAwait(continueOnCapturedContext: false);
-			pickFactCounts = await RunRecordStore.QueryPickCountsAsync(runId, routeId, user, days, day: day).ConfigureAwait(continueOnCapturedContext: false);
+			page = await RunRecordStore.QueryPickPageAsync(user, runId, routeId, kind, days, offset, limit, day).ConfigureAwait(false);
 		}
 		catch (Exception ex)
 		{
@@ -1378,6 +1331,11 @@ public static partial class WebServer
 				error = "查询失败：" + ex.Message
 			};
 		}
+		if (!IsWebDataAccountCurrent(user, accountId))
+			return new { ok = false, error = "账号已不在当前管理范围内" };
+		if (page == null) return new { ok = false, error = "拾取记录暂不可用" };
+		var rows = page.Items;
+		var pickFactCounts = page.Counts;
 		List<object> list = new List<object>(rows.Count);
 		foreach (PickEvent item in rows)
 		{
@@ -1414,45 +1372,87 @@ public static partial class WebServer
 
 	private static async Task HandleMiyousheAsync(HttpListenerContext ctx, string path)
 	{
-		string account = (ctx.Request.QueryString["user"] ?? "").Trim();
+		string accountKey = path == "/api/miyoushe/history" ? "account" : "user";
+		var query = ctx.Request.QueryString;
+		string account = (query[accountKey] ?? "").Trim();
+		string? requestedRegion = query["region"];
+		if (query.GetValues(accountKey) is { Length: > 1 } || query.GetValues("region") is { Length: > 1 } ||
+			requestedRegion != null && !RemoteFeatureRoutes.IsOfficialDataRegion(requestedRegion))
+		{
+			await WriteJson(ctx, new { ok = false, error = "区服须为 cn 或 os，账号和区服只能分别指定一次" }, 400);
+			return;
+		}
+		string region = requestedRegion ?? "cn";
 		try
 		{
-			if (ctx.Request.HttpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase))
+			if (!ctx.Request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase))
 			{
+				if (path is not ("/api/miyoushe/catalog" or "/api/miyoushe/pull/status" or
+					"/api/miyoushe/login/poll" or "/api/miyoushe/mora/composition"))
+				{
+					if (FindWebDataAccount(account) is not { } target)
+					{
+						await WriteJson(ctx, new { ok = false, error = "请指定有效的本机账号" }, 403);
+						return;
+					}
+					account = target.UserName;
+				}
+				string qrSession = query["session"] ?? "";
+				if (path == "/api/miyoushe/login/poll")
+				{
+					if (!MiyousheService.TryGetQrTarget(qrSession, out string qrAccount, out string qrRegion) ||
+						FindWebDataAccount(qrAccount) == null || requestedRegion != null && requestedRegion != qrRegion)
+					{
+						await WriteJson(ctx, new { ok = false, error = "二维码会话不存在，请重新生成" }, 403);
+						return;
+					}
+					region = qrRegion;
+				}
+				else
+				{
+					string? uid = path switch
+					{
+						"/api/miyoushe/history" or "/api/miyoushe/sign/calendar" => query["uid"],
+						"/api/miyoushe/diary-income" => query["gameUid"],
+						_ => null
+					};
+					region = await ResolveMiyousheRegionAsync(account, requestedRegion, uid).ConfigureAwait(false);
+				}
+				if (requestedRegion != null && path is "/api/miyoushe/mora/rows" or "/api/miyoushe/mora/versions")
+				{
+					await WriteJson(ctx, new { ok = false, error = "请通过摩拉汇总按区服查询" }, 400);
+					return;
+				}
+				var activity = MiyousheModules.ActivityToken(region);
+				bool historical = IsHistoricalMoraPath(path) && requestedRegion == null;
+				if (!historical && activity.IsCancellationRequested)
+				{
+					await WriteMiyousheUnavailableAsync(ctx, region);
+					return;
+				}
 				switch (path)
 				{
 				case "/api/miyoushe/login/status":
-				{
-					HttpListenerContext ctx2 = ctx;
-					await WriteJson(ctx2, await MiyousheService.LoginStatusAsync(account, default));
+					await WriteJson(ctx, await MiyousheService.LoginStatusAsync(account, activity, region).ConfigureAwait(false));
 					return;
-				}
-				// ★★ t50：原神角色列表 + 默认角色（GET）★★
-				//   用户原话：「米游社那里显示一个17什么的账号，但是没有名字，分不清啊。
-				//             而且如果有绑定多个原神账号，应该要可以切换，设为默认，
-				//             不然要取哪个数据呢？」
 				case "/api/miyoushe/roles":
-					await HandleMiyousheRolesAsync(ctx, account).ConfigureAwait(continueOnCapturedContext: false);
+					await HandleMiyousheRolesAsync(ctx, account, region, activity).ConfigureAwait(false);
 					return;
 				case "/api/miyoushe/diary-income":
-					await WriteMiyousheDiaryIncomeAsync(ctx, account).ConfigureAwait(false);
+					await WriteMiyousheDiaryIncomeAsync(ctx, account, region, activity).ConfigureAwait(false);
+					return;
+				case "/api/miyoushe/history":
+					await WriteMiyousheMonthlyHistoryAsync(ctx, account, region, activity).ConfigureAwait(false);
 					return;
 				case "/api/miyoushe/mora/composition":
-					await WriteMiyousheMoraCompositionAsync(ctx).ConfigureAwait(false);
+					await WriteMiyousheMoraCompositionAsync(ctx, requestedRegion).ConfigureAwait(false);
 					return;
 				case "/api/miyoushe/archive":
 				{
-					int limit = (int.TryParse(ctx.Request.QueryString["limit"], out var result) ? Math.Clamp(result, 1, 50000) : 5000);
-					MiyousheArchive miyousheArchive = await MiyousheStore.Shared.QueryAsync(account, limit).ConfigureAwait(continueOnCapturedContext: false);
-					await WriteJson(ctx, new
-					{
-						ok = true,
-						account = account,
-						archive = miyousheArchive,
-						entries = miyousheArchive.Entries.Count,
-						source = "miyoushe.db",
-						classification = "none; raw facts only"
-					});
+					int limit = int.TryParse(query["limit"], out int size) ? Math.Clamp(size, 1, 50000) : 5000;
+					var archive = await ReadMiyousheArchiveAsync(account, region, limit, activity).ConfigureAwait(false);
+					await WriteJson(ctx, new { ok = true, account, region, archive, entries = archive.Entries.Count,
+						source = "miyoushe.db", classification = "none; raw facts only" });
 					return;
 				}
 				case "/api/miyoushe/catalog":
@@ -1460,39 +1460,44 @@ public static partial class WebServer
 					{
 						ok = true,
 						missing = MiyousheCatalog.Validate(),
-						regions = MiyousheCatalog.Regions.Values,
-						games = MiyousheCatalog.Games.Values,
-						community = MiyousheCatalog.Community.Values,
+						regions = MiyousheCatalog.Regions.Values.Where(item => MiyousheModules.IsEnabled(item.Id) &&
+							(requestedRegion == null || item.Id == region)),
+						games = MiyousheCatalog.Games.Values.Where(item => MiyousheModules.IsEnabled(item.Region) &&
+							(requestedRegion == null || item.Region == region)),
+						community = MiyousheCatalog.Community.Values.Where(item => MiyousheModules.IsEnabled(item.Region) &&
+							(requestedRegion == null || item.Region == region)),
 						forums = MiyousheCatalog.Forums
 					});
 					return;
 				case "/api/miyoushe/sign/settings":
-					await HandleMiyousheSignSettingsAsync(ctx, account).ConfigureAwait(false);
+					await HandleMiyousheSignSettingsAsync(ctx, account, region).ConfigureAwait(false);
 					return;
-				case "/api/miyoushe/sign/logs":
+				case "/api/miyoushe/sign/calendar":
 				{
-					int limit2 = (int.TryParse(ctx.Request.QueryString["limit"], out var result4) ? result4 : 1000);
-					HttpListenerContext ctx2 = ctx;
-					string account2 = account;
-					await WriteJson(ctx2, new
+					var (roles, _) = await MiyousheService.GetRolesForUiAsync(account, activity, region).ConfigureAwait(false);
+					string uid = (query["uid"] ?? "").Trim();
+					var role = roles.FirstOrDefault(item => item.GameUid == uid);
+					if (role == null)
 					{
-						ok = true,
-						account = account2,
-						items = await MiyousheStore.Shared.QueryTasksAsync(account, limit2).ConfigureAwait(continueOnCapturedContext: false)
-					});
+						await WriteJson(ctx, new { ok = false, error = "该角色不属于所选账号和区服" }, 403);
+						return;
+					}
+					var credential = await MiyousheCredentialStore.LoadAsync(account, region, activity).ConfigureAwait(false);
+					if (credential == null) { await WriteJson(ctx, new { ok = false, error = "请先登录对应区服" }); return; }
+					await WriteJson(ctx, await MiyousheService.Client(null, region)
+						.ReadSignCalendarAsync(account, credential, role, activity).ConfigureAwait(false));
 					return;
 				}
+				case "/api/miyoushe/sign/logs":
+					await WriteMiyousheSignLogsAsync(ctx, account, region).ConfigureAwait(false);
+					return;
 				case "/api/miyoushe/pull/status":
-					await WriteJson(ctx, new
-					{
-						ok = true,
-						items = MiyousheService.Statuses()
-					});
+					await WriteJson(ctx, new { ok = true, items = await ReadMiyoushePullStatusesAsync(region, activity) });
 					return;
 				case "/api/miyoushe/mora/rows":
 				{
 					int days2 = (int.TryParse(ctx.Request.QueryString["days"], out var result5) ? Math.Clamp(result5, 1, 365) : 7);
-					int rv = (int.TryParse(ctx.Request.QueryString["rule"], out var result6) ? result6 : 42);
+					int rv = (int.TryParse(ctx.Request.QueryString["rule"], out var result6) ? result6 : MoraClassifier.RuleVersion);
 					IReadOnlyList<MoraClassifier.MoraClassRow> readOnlyList2 = await MoraClassifier.QueryRowsAsync(account, days2, rv).ConfigureAwait(continueOnCapturedContext: false);
 					await WriteJson(ctx, new
 					{
@@ -1507,6 +1512,8 @@ public static partial class WebServer
 				}
 				case "/api/miyoushe/mora/summary":
 				{
+					var regionUids = requestedRegion == null ? null : await MiyousheRoleUidsAsync(account, region, activity);
+					bool MatchesRequestedRegion(string uid) => regionUids == null || regionUids.Contains(uid);
 					if (!TryLedgerDate(ctx, out var day)) { await WriteJson(ctx, new { ok = false, error = "date 须为 yyyy-MM-dd" }); return; }
 					if (day.HasValue || ctx.Request.QueryString["calendar"] == "1")
 					{
@@ -1519,27 +1526,34 @@ public static partial class WebServer
 						for (int i = calendarDays - 1; i >= 0; i--)
 						{
 							var analysis = await DailyMoraLedger.QueryAnalysisAsync(account, end.AddDays(-i)).ConfigureAwait(false);
-							bins.AddRange(analysis.Bins);
-							unassigned.AddRange(analysis.Unassigned);
+							bins.AddRange(analysis.Bins.Where(item => MatchesRequestedRegion(item.GameUid)));
+							unassigned.AddRange(analysis.Unassigned.Where(item => MatchesRequestedRegion(item.GameUid)));
 						}
-						var diaryMora = day.HasValue ? await DailyMoraLedger.QueryCalendarDiaryMoraAsync(account, day.Value).ConfigureAwait(false) : null;
+						var diary = day.HasValue ? await DailyMoraLedger.QueryCalendarDiaryReconciliationsAsync(account, day.Value).ConfigureAwait(false) : null;
+						var requestedDiary = diary?.Where(pair => MatchesRequestedRegion(pair.Key));
+						var diaryMora = requestedDiary?.ToDictionary(pair => pair.Key, pair => pair.Value.Total);
+						var diaryReconciliation = requestedDiary?.ToDictionary(pair => pair.Key, pair => MoraCompositionPresentation.NaturalDayNote(pair.Value));
 						var items = bins.Where(b => (ctx.Request.QueryString["group"] is not string g || b.GroupName == g)
 							&& (ctx.Request.QueryString["route"] is not string r || b.RouteName == r)).ToList();
-						await WriteJson(ctx, new { ok = true, account, source = "my_ledger_entry", items, count = items.Count, diaryMora, unassigned });
+						var laterRunReceipts = day.HasValue ? await RunMoraDays.LaterReceiptsAsync(account, day.Value).ConfigureAwait(false) : null;
+						await WriteJson(ctx, new { ok = true, account, source = "my_ledger_entry", items, count = items.Count,
+							diaryMora, diaryReconciliation, unassigned,
+							laterRunReceipts = laterRunReceipts?.Where(item => MatchesRequestedRegion(item.GameUid)) });
 						return;
 					}
 					int days = (int.TryParse(ctx.Request.QueryString["days"], out var result2) ? Math.Clamp(result2, 1, 365) : 7);
-					int rv = (int.TryParse(ctx.Request.QueryString["rule"], out var result3) ? result3 : 42);
+					int rv = (int.TryParse(ctx.Request.QueryString["rule"], out var result3) ? result3 : MoraClassifier.RuleVersion);
 					string groupName = ctx.Request.QueryString["group"];
 					string routeName = ctx.Request.QueryString["route"];
-					IReadOnlyList<MoraClassifier.MoraSummaryRow> readOnlyList = await MoraClassifier.QuerySummaryAsync(account, days, groupName, routeName, rv).ConfigureAwait(continueOnCapturedContext: false);
+					var readOnlyList = (await MoraClassifier.QuerySummaryAsync(account, days, groupName, routeName, rv)
+						.ConfigureAwait(false)).Where(item => MatchesRequestedRegion(item.GameUid)).ToArray();
 					await WriteJson(ctx, new
 					{
 						ok = true,
 						account = account,
 						rule_version = rv,
 						items = readOnlyList,
-						count = readOnlyList.Count,
+						count = readOnlyList.Length,
 						semantics = "四类均为记录条数(record_count)，非击杀数"
 					});
 					return;
@@ -1557,13 +1571,18 @@ public static partial class WebServer
 					await WriteJson(ctx, new
 					{
 						ok = true,
-						result = await MiyousheService.PollQrAsync(ctx.Request.QueryString["session"] ?? "", default).ConfigureAwait(continueOnCapturedContext: false)
+						result = await MiyousheService.PollQrAsync(qrSession, activity).ConfigureAwait(false)
 					});
 					return;
 				}
 			}
 			else
 			{
+				if (!IsMiyousheWriteAuthorized(ctx))
+				{
+					await WriteJson(ctx, new { ok = false, error = "须从同源页面操作" }, 403);
+					return;
+				}
 				string json;
 				using (StreamReader reader = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding, detectEncodingFromByteOrderMarks: false, 1024, leaveOpen: true))
 				{
@@ -1580,25 +1599,51 @@ public static partial class WebServer
 					}
 					json = new string(buffer, 0, num);
 				}
-				MiyousheApiRequest miyousheApiRequest = JsonSerializer.Deserialize<MiyousheApiRequest>(json, new JsonSerializerOptions
+				MiyousheApiRequest? miyousheApiRequest;
+				if (json.Length == 0 && path == "/api/miyoushe/sign/run") miyousheApiRequest = new();
+				else if (!TryReadMiyousheRequest(json, out miyousheApiRequest) || miyousheApiRequest == null)
 				{
-					PropertyNameCaseInsensitive = true
-				});
-				if (miyousheApiRequest == null)
-				{
-					await WriteJson(ctx, new
-					{
-						ok = false,
-						error = "格式错误"
-					});
+					await WriteJson(ctx, new { ok = false, error = "格式错误或重复指定账号或区服" }, 400);
 					return;
 				}
-				account = (miyousheApiRequest.account ?? miyousheApiRequest.user ?? account).Trim();
+
+				string? bodyAccount = miyousheApiRequest.account ?? miyousheApiRequest.user;
+				string? bodyRegion = miyousheApiRequest.region;
+				if (bodyAccount != null && account.Length != 0 &&
+						!string.Equals(bodyAccount.Trim(), account, StringComparison.OrdinalIgnoreCase) ||
+					bodyRegion != null && (!RemoteFeatureRoutes.IsOfficialDataRegion(bodyRegion) ||
+						requestedRegion != null && bodyRegion != requestedRegion))
+				{
+					await WriteJson(ctx, new { ok = false, error = "请求账号或区服不一致，区服须为 cn 或 os" }, 400);
+					return;
+				}
+
+				if (FindWebDataAccount(bodyAccount ?? account) is not { } target)
+				{
+					await WriteJson(ctx, new { ok = false, error = "请指定有效的本机账号" }, 403);
+					return;
+				}
+				account = target.UserName;
+				requestedRegion = bodyRegion ?? requestedRegion;
+				if (requestedRegion != null && path == "/api/miyoushe/mora/classify")
+				{
+					await WriteJson(ctx, new { ok = false, error = "历史分类以账号为范围，请省略区服" }, 400);
+					return;
+				}
+				// The legacy local QR and BetterGI import actions default to the domestic login.
+				string? targetRegion = requestedRegion ?? (path is "/api/miyoushe/login/begin" or "/api/miyoushe/import" ? "cn" : null);
+				region = await ResolveMiyousheRegionAsync(account, targetRegion).ConfigureAwait(false);
+				var activity = MiyousheModules.ActivityToken(region);
+				if (!(IsHistoricalMoraPath(path) && requestedRegion == null) && activity.IsCancellationRequested)
+				{
+					await WriteMiyousheUnavailableAsync(ctx, region);
+					return;
+				}
 				switch (path)
 				{
 				// ★★ t50：设默认角色（POST body {gameUid:"..."}，空串=清除）★★
 				case "/api/miyoushe/roles":
-					await HandleMiyousheRolesAsync(ctx, account, miyousheApiRequest.gameUid).ConfigureAwait(continueOnCapturedContext: false);
+					await HandleMiyousheRolesAsync(ctx, account, region, activity, miyousheApiRequest.gameUid?.Trim() ?? "").ConfigureAwait(continueOnCapturedContext: false);
 					return;
 				case "/api/miyoushe/login/begin":
 				{
@@ -1606,7 +1651,7 @@ public static partial class WebServer
 					await WriteJson(ctx2, new
 					{
 						ok = true,
-						result = await MiyousheService.BeginQrAsync(account, miyousheApiRequest.region ?? "cn", default).ConfigureAwait(continueOnCapturedContext: false)
+						result = await MiyousheService.BeginQrAsync(account, region, activity).ConfigureAwait(continueOnCapturedContext: false)
 					});
 					return;
 				}
@@ -1640,7 +1685,8 @@ public static partial class WebServer
 					}
 					if (miyousheApiRequest.region == "os" || miyousheApiRequest.region == "cn")
 					{
-						appSettings2.MiyousheAccountRegions[account] = miyousheApiRequest.region;
+						if (MiyousheService.RegionFor(account) != miyousheApiRequest.region)
+							MiyousheService.SelectLoginRegion(account, miyousheApiRequest.region);
 					}
 					if (!string.IsNullOrWhiteSpace(miyousheApiRequest.task) && miyousheApiRequest.enabled.HasValue)
 					{
@@ -1693,22 +1739,12 @@ public static partial class WebServer
 				case "/api/miyoushe/import":
 				{
 					string importPath = miyousheApiRequest.path?.Trim() ?? "";
-					string preferredPath = App.Config?.Settings?.MiyousheImportPath ?? "";
 					if (miyousheApiRequest.probeOnly == true)
 					{
-						await WriteJson(ctx, MiyousheImporter.Probe(account, importPath, preferredPath));
+						await WriteJson(ctx, MiyousheImporter.Probe(account, importPath));
 						return;
 					}
-					MiyousheImportOutcome miyousheImportOutcome = await MiyousheImporter.ImportAsync(account, importPath, miyousheApiRequest.verify != false, default, preferredPath).ConfigureAwait(continueOnCapturedContext: false);
-					if (miyousheImportOutcome.Ok && importPath.Length > 0 && !importPath.Equals("@bound", StringComparison.OrdinalIgnoreCase))
-					{
-						AppSettings appSettings = App.Config?.Settings;
-						if (appSettings != null && appSettings.MiyousheImportPath != importPath)
-						{
-							appSettings.MiyousheImportPath = importPath;
-							ConfigStore.Save(App.Config);
-						}
-					}
+					MiyousheImportOutcome miyousheImportOutcome = await MiyousheImporter.ImportAsync(account, importPath, miyousheApiRequest.verify != false, activity, region).ConfigureAwait(continueOnCapturedContext: false);
 					if (miyousheImportOutcome.OkCount > 0)
 					{
 						LogBus.Ok("米游社凭据导入", "账号 " + account + " 导入 " + miyousheImportOutcome.OkCount + " 份（来源 " + miyousheImportOutcome.SourceKind + "，未记录凭据内容）");
@@ -1717,18 +1753,12 @@ public static partial class WebServer
 					return;
 				}
 				case "/api/miyoushe/sign/settings":
-					await HandleMiyousheSignSettingsAsync(ctx, account, miyousheApiRequest).ConfigureAwait(false);
+					await HandleMiyousheSignSettingsAsync(ctx, account, region, miyousheApiRequest, activity).ConfigureAwait(false);
 					return;
 				case "/api/miyoushe/sign/run":
-				{
-					HttpListenerContext ctx2 = ctx;
-					await WriteJson(ctx2, new
-					{
-						ok = true,
-						items = await MiyousheBatchService.RunAsync(account, scheduled: false, default).ConfigureAwait(continueOnCapturedContext: false)
-					});
+					await RunMiyousheSignAsync(ctx, account, region, miyousheApiRequest.background == true, activity)
+						.ConfigureAwait(false);
 					return;
-				}
 				case "/api/miyoushe/run":
 				{
 					string action = miyousheApiRequest.action;
@@ -1745,7 +1775,7 @@ public static partial class WebServer
 						return;
 					}
 					HttpListenerContext ctx2 = ctx;
-					await WriteJson(ctx2, await MiyousheService.RunForAccountAsync(account, flag, flag2, default, retryLogin: flag2 && !flag).ConfigureAwait(continueOnCapturedContext: false));
+					await WriteJson(ctx2, await MiyousheService.RunForAccountAsync(account, flag, flag2, activity, retryLogin: flag2 && !flag, region: region).ConfigureAwait(continueOnCapturedContext: false));
 					return;
 				}
 				case "/api/miyoushe/mora/classify":
@@ -1782,7 +1812,11 @@ public static partial class WebServer
 				error = "未知米游社接口"
 			});
 		}
-		catch (Exception ex) when (!(ex is OperationCanceledException))
+		catch (OperationCanceledException) when (!MiyousheModules.IsEnabled(region))
+		{
+			await WriteMiyousheUnavailableAsync(ctx, region);
+		}
+		catch (Exception ex)
 		{
 			await WriteJson(ctx, new
 			{
@@ -1794,28 +1828,38 @@ public static partial class WebServer
 
 	private static async Task<object> ApiBgiSpansAsync(HttpListenerContext ctx, string path)
 	{
-		string user = (ctx.Request.QueryString["user"] ?? "").Trim();
+		if (FindWebDataAccount(ctx.Request.QueryString["user"]) is not { UserName: var user, Id: var accountId })
+			return new { ok = false, error = "请指定有效的本机账号" };
 		long num = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 		long start = (long.TryParse(ctx.Request.QueryString["start"], out var result) ? result : (num - 86400000));
 		long end = (long.TryParse(ctx.Request.QueryString["end"], out var result2) ? result2 : num);
+		long earliest = DateTimeOffset.MinValue.ToUnixTimeMilliseconds();
+		long latest = DateTimeOffset.MaxValue.ToUnixTimeMilliseconds();
+		if (start < earliest || start >= latest || end < earliest || end > latest)
+			return new { ok = false, error = "时间范围无效" };
 		if (end <= start)
 		{
 			end = start + 1;
 		}
 		if (path == "/api/bgi/spans")
 		{
+			var spans = await RunRecordStore.QuerySpansRangeAsync(user, start, end).ConfigureAwait(false);
+			if (!IsWebDataAccountCurrent(user, accountId))
+				return new { ok = false, error = "账号已不在当前管理范围内" };
 			return new
 			{
 				ok = true,
 				account = user,
 				startAtMs = start,
 				endAtMs = end,
-				items = (await RunRecordStore.QuerySpansRangeAsync(user, start, end).ConfigureAwait(continueOnCapturedContext: false)).Select((StateSpan x) => new { x.SpanId, x.Account, x.State, x.StartAtMs, x.EndAtMs, x.DurMs, x.DurMsSoFar, x.IsOngoing, x.SrcFile })
+				items = spans.Select((StateSpan x) => new { x.SpanId, x.Account, x.State, x.StartAtMs, x.EndAtMs, x.DurMs, x.DurMsSoFar, x.IsOngoing, x.SrcFile })
 			};
 		}
 		if (path == "/api/bgi/spans/totals")
 		{
 			RunRecordStore.SpanFactTotals spanFactTotals = await RunRecordStore.QuerySpanTotalsAsync(user, start, end).ConfigureAwait(continueOnCapturedContext: false);
+			if (!IsWebDataAccountCurrent(user, accountId))
+				return new { ok = false, error = "账号已不在当前管理范围内" };
 			return new
 			{
 				ok = true,
@@ -1829,6 +1873,8 @@ public static partial class WebServer
 		}
 		string day = ctx.Request.QueryString["day"] ?? DateTime.Now.ToString("yyyy-MM-dd");
 		RunRecordStore.DaySpan daySpan = await RunRecordStore.QueryDaySpanAsync(user, day).ConfigureAwait(continueOnCapturedContext: false);
+		if (!IsWebDataAccountCurrent(user, accountId))
+			return new { ok = false, error = "账号已不在当前管理范围内" };
 		return (daySpan == null) ? ((object)new
 		{
 			ok = true,
@@ -1865,17 +1911,21 @@ public static partial class WebServer
 
 	private static object ApiBgiIngestStatus()
 	{
-		IReadOnlyList<IngestCursorStatus> readOnlyList = IngestCursorStore.All();
+		var accounts = AccountScope.Accounts().Select(account => account.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+		var pages = IngestCursorStore.ReadStatuses(accounts);
+		accounts.IntersectWith(AccountScope.Accounts().Select(account => account.Id));
+		var statuses = pages.Where(status => accounts.Contains(status.Account)).ToArray();
+		var skipped = BgiLogCenter.ScopedSkippedRescans(accounts);
 		return new
 		{
 			ok = true,
-			count = readOnlyList.Count,
+			count = statuses.Length,
 			skippedRescan = new
 			{
-				accounts = BgiLogCenter.SkippedRescanCount,
-				skippedBytes = BgiLogCenter.SkippedRescanTotalBytes
+				accounts = skipped.Accounts,
+				skippedBytes = skipped.Bytes
 			},
-			items = readOnlyList.Select((IngestCursorStatus s) => new
+			items = statuses.Select(s => new
 			{
 				account = s.Account,
 				srcFile = s.SrcFile,
@@ -1887,30 +1937,13 @@ public static partial class WebServer
 		};
 	}
 
-	/// <summary>t52：手动全量重扫（清游标+重置内存状态）。默认不触发。</summary>
-	private static object ApiBgiIngestRescan(HttpListenerContext ctx)
-	{
-		string text = (ctx.Request.QueryString["user"] ?? "").Trim();
-		BgiLogCenter.ForceFullRescan(text.Length == 0 ? null : text);
-		return new
-		{
-			ok = true,
-			rescan = text.Length == 0 ? "all" : text
-		};
-	}
-
 	private static object ApiBgiStats(HttpListenerContext ctx)
 	{
-		string text = (ctx.Request.QueryString["user"] ?? "").Trim();
-		if (text.Length == 0)
-		{
-			return new
-			{
-				ok = false,
-				error = "缺少 user"
-			};
-		}
+		if (FindWebDataAccount(ctx.Request.QueryString["user"]) is not { UserName: var text, Id: var accountId })
+			return new { ok = false, error = "请指定有效的本机账号" };
 		DailyStats dailyStats = BgiLogCenter.DailyStatsForWeb(text);
+		if (!IsWebDataAccountCurrent(text, accountId))
+			return new { ok = false, error = "账号已不在当前管理范围内" };
 		return new
 		{
 			ok = true,
@@ -2035,6 +2068,7 @@ public static partial class WebServer
 		return new
 		{
 			ok = true,
+			modules = CurrentMobileModules(),
 			sessions = list
 		};
 	}
@@ -2265,7 +2299,8 @@ public static partial class WebServer
 					bgiRunning = (accountState?.BgiRunning ?? false),
 					bgiPid = (accountState?.BgiPid ?? 0),
 					currentRunId,
-					runtimeComplete = stopped || progress != null,
+					taskElapsed = BgiLogCenter.TaskElapsedForDisplay(accountState, progress, runtime),
+                    runtimeComplete = stopped || progress != null,
 					bgiLogIdleMinutes = bgiLogIdleMinutes,
 					today = AccountOverviewData.ForSession(accountState, businessDay, diaries.GetValueOrDefault(diaryKeys[index])),
 					recording = list2.Contains(item.Id),
@@ -2304,6 +2339,27 @@ public static partial class WebServer
 		catch
 		{
 			snapshotComplete = false;
+		}
+		if (PrimarySessionRemote.GetTarget() is { } primary)
+		{
+			anyRemoteControlEnabled = true;
+			list.Add(new
+			{
+				id = primary.AccountId,
+				user = primary.UserName,
+				nick = "主会话",
+				label = "主会话 · " + primary.UserName,
+				sessionId = primary.SessionId,
+				bound = true,
+				online = true,
+				primarySession = true,
+				bgiRunning = false,
+				bgiLogIdleMinutes = -1,
+				recording = false,
+				remoteControlEnabled = true,
+				directPort = 0,
+				screen = ""
+			});
 		}
 		string version = "";
 		try
@@ -2366,6 +2422,7 @@ public static partial class WebServer
 		return new
 		{
 			ok = true,
+			modules = CurrentMobileModules(),
 			snapshotComplete,
 			version = version,
 			themeDark = themeDark,
@@ -2520,7 +2577,7 @@ public static partial class WebServer
 
 	private static async Task WriteWebStreamSourceAsync(HttpListenerContext ctx)
 	{
-		if (!IsLoopbackRequest(ctx))
+		if (!IsLoopbackRequest(ctx) || !HasAuthCookie(ctx))
 		{
 			await WriteText(ctx, 404, "404");
 			return;
@@ -2528,6 +2585,25 @@ public static partial class WebServer
 
 		AppConfig config = App.Config;
 		string accountId = ctx.Request.QueryString["account"] ?? "";
+		if (string.Equals(accountId, PrimarySessionRemote.AccountId, StringComparison.Ordinal))
+		{
+			string expected = config.Settings.WebAuthToken ?? "";
+			string supplied = ctx.Request.Cookies["soullink_sid"]?.Value ?? "";
+			if (!PasswordEnabled() || expected.Length == 0 || supplied.Length != expected.Length ||
+				!CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(supplied)))
+			{
+				await WriteText(ctx, 403, "需要已验证的内部网页连接");
+				return;
+			}
+			if (PrimarySessionRemote.GetTarget() is not { } primary)
+			{
+				await WriteText(ctx, 404, "主会话远控当前不可用");
+				return;
+			}
+			await WriteJson(ctx, new { id = primary.AccountId, port = primary.Port, token = primary.Token,
+				session = primary.SessionId, pid = primary.Pid, primarySession = true });
+			return;
+		}
 		Account? account = AccountScope.Accounts(config).Find(a =>
 			string.Equals(a.Id, accountId, StringComparison.OrdinalIgnoreCase));
 		if (account == null || string.IsNullOrWhiteSpace(account.UserName) || !BgiPathResolver.IsPinned(account.UserName))

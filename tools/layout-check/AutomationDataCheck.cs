@@ -145,6 +145,7 @@ public static class AutomationDataCheck
   Check(hoeing.RoundRemain=="", "新一轮没有预计时不沿用上一轮时间");
   hoeing.Update(new BgiLogBatch("[12:00:04.000] [INF] 配置组 \"下一组\" 加载完成，共1个脚本，开始执行\n",secondFile));
   Check(hoeing.RoundRemain=="", "切换配置组清理上一组的轮次预计");
+  CheckTaskTiming(firstFile, secondFile);
   var unknownActor=new BgiStatus();
   unknownActor.Update(new BgiLogBatch("[12:00:00.000] [INF] 动作：下落攻击\n",secondFile));
   Check(unknownActor.GetLiveActivity(eventTime).Action?.Text=="下落攻击","没有已确认角色时只展示原动作");
@@ -211,5 +212,49 @@ public static class AutomationDataCheck
   Check(progress.TaskName=="JS脚本"&&progress.RouteFile=="新任务"&&progress.Round==""&&progress.RouteEta=="","明确的新任务清理上一任务的轮次和预计用时");
   var unknown=new DogfoodRecord();unknown.Reason="找不到记录文件";Check(!unknown.IsValid&&unknown.Route==DogfoodEndingRoute.Unknown,"无狗粮记录不会误判为 A 或 B");
   Console.WriteLine(fails==0?"ALL PASSED":"FAILURES="+fails);return fails;
+ }
+
+ static void CheckTaskTiming(string firstFile, string secondFile)
+ {
+  var scriptStart = new DateTime(2026, 11, 25, 23, 58, 0);
+  var midnight = scriptStart.AddMinutes(2);
+  var script = new BgiStatus();
+  script.Update(new BgiLogBatch("[23:58:00.000] [INF] → 开始执行JS脚本: \"父脚本.js\"\n"
+      + "[23:58:01.000] [INF] [第 1/2 轮 联机身份] 开始第 1/3 条线路: \"子路线.json\"\n", firstFile));
+  script.Update(new BgiLogBatch("[23:59:00.000] [INF] → 开始执行地图追踪任务: \"子路线.json\"\n"
+      + "[23:59:10.000] [INF] → 脚本执行结束: \"子路线.json\", 耗时: 0分10.000秒\n", firstFile));
+  Check(script.TimedTaskName == "父脚本.js" && script.TaskStartedAt == scriptStart,
+      "JS 启动下一行紧接进度，子地图的启动和结束都不影响父脚本计时");
+  var rolled = new BgiStatus { TaskName = script.TaskName };
+  rolled.InheritActiveTaskTimingFrom(script);
+  rolled.Update(new BgiLogBatch("[00:00:10.000] [INF] → 开始执行地图追踪任务: \"跨天子路线.json\"\n", secondFile));
+  var beforePause = rolled.TaskTimingForProcess(scriptStart.AddHours(-1));
+  Check(beforePause.StartedAt == scriptStart && rolled.TimedTaskName == "父脚本.js"
+      && BgiStatus.FormatTaskElapsed(beforePause.Reported, beforePause.StartedAt, midnight.AddMinutes(1), true)
+          == "3 分钟（按任务开始时间估算）", "跨午夜延续父任务，明确标注按开始时间估算");
+  Check(BgiStatus.FormatTaskElapsed("", beforePause.StartedAt, midnight.AddMinutes(1), false) == ""
+      && BgiStatus.FormatTaskElapsed("1分08秒", beforePause.StartedAt, midnight.AddMinutes(1), false) == "1分08秒",
+      "暂停或同一任务已观测到暂停时，不推算墙钟时长，只可保留日志明报值");
+  Check(rolled.TaskTimingForProcess(midnight) == ("", DateTime.MinValue), "前一个 BGI 进程的开始时间不迁移");
+  rolled.Update(new BgiLogBatch("[00:01:02.000] [INF] → 开始执行JS脚本: \"后继任务.js\"\n"
+      + "[00:01:03.000] [INF] → 脚本执行结束: \"父脚本.js\", 耗时: 3分03.000秒\n", secondFile));
+  Check(rolled.TimedTaskName == "后继任务.js" && rolled.TaskStartedAt == midnight.AddSeconds(62),
+      "切换到新脚本后，新任务单独计时，迟到的旧脚本结束行不会清除它");
+  rolled.Update(new BgiLogBatch("[00:01:04.000] [INF] → 脚本执行结束: \"后继任务.js\", 耗时: 0分02.000秒\n", secondFile));
+  Check(rolled.TaskTimingForProcess(midnight) == ("", DateTime.MinValue), "匹配的脚本完成后清除当前任务计时");
+
+  var standalone = new BgiStatus();
+  standalone.Update(new BgiLogBatch("[00:02:00.000] [INF] → 开始执行地图追踪任务: \"地图单跑.json\"\n", secondFile));
+  Check(standalone.TimedTaskName == "地图单跑" && standalone.TaskStartedAt == midnight.AddMinutes(2),
+      "独立地图追踪采用本路线明确启动时间");
+  standalone.Update(new BgiLogBatch("[00:04:00.000] [INF] 当前进度：任务「每日采集」，执行路线「甲」；任务累计执行时长：2分11秒\n", secondFile));
+  Check(standalone.TaskTimingForProcess(midnight) == ("2分11秒", DateTime.MinValue)
+      && standalone.TaskTimingForProcess(midnight.AddMinutes(5)) == ("", DateTime.MinValue),
+      "优先使用本进程日志明报值，显示身份不沿用原地图任务时间");
+  standalone.Update(new BgiLogBatch("[00:05:00.000] [INF] 任务已停止\n", secondFile));
+  var ended = new BgiStatus();
+  ended.InheritActiveTaskTimingFrom(standalone);
+  Check(standalone.TaskTimingForProcess(midnight) == ("", DateTime.MinValue)
+      && ended.TaskTimingForProcess(midnight) == ("", DateTime.MinValue), "停止后清除时长，日切也不继承旧任务");
  }
 }

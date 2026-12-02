@@ -357,6 +357,36 @@
     .inv-categories button{flex:none}
     .inv-controls select,.inv-filters select{max-width:100%}
     .inv-open{grid-template-columns:38px minmax(0,1fr);padding-inline-start:8px}.inv-icon{width:38px;height:38px}.inv-star{width:33px;margin-inline-end:1px}}
+  .mys-layout{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;align-items:start}
+  #workspaceNav [data-page=miyoushe][hidden],.mys-regions[hidden]{display:none!important}
+  .mys-regions{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+  .mys-regions button[aria-pressed=true]{color:var(--accent);background:var(--accent-bg);border-color:var(--accent-border)}
+  .mys-run-feedback{display:block;margin-top:8px}
+  @media(min-width:1020px){.mys-layout{grid-template-columns:minmax(280px,0.85fr) minmax(350px,1.15fr)}}
+  .mys-account,.mys-history{min-width:0;border:1px solid var(--border);border-radius:12px;padding:16px;background:var(--card)}
+  .mys-history header,.mys-history-controls,.mys-history-key{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .mys-history header{justify-content:space-between;margin-bottom:14px}
+  .mys-history h2{font-size:16px;margin:0}
+  .mys-history select{max-width:100%;font:inherit;color:var(--txt);background:var(--card2);border:1px solid var(--border);border-radius:7px;padding:5px 7px}
+  .mys-history-key{justify-content:space-between;font-size:12px;font-weight:600}
+  .mys-gems{color:var(--accent)}.mys-mora{color:var(--violet)}
+  .mys-history svg{width:100%;display:block;touch-action:pan-y;color:var(--txt3);overflow:visible}
+  .mys-history svg:focus-visible{outline:2px solid var(--accent)}
+  .mys-history output{display:block;text-align:center;font-variant-numeric:tabular-nums;font-size:13px;color:var(--txt2);margin-top:4px}
+  .mys-side{min-width:0;display:grid;gap:14px}
+  .mys-zoom{position:fixed;inset:3dvh 2vw;z-index:12000;overflow:auto;box-shadow:0 0 0 100vmax #0009}
+  .mys-zoom svg{height:min(64dvh,65vw);min-height:210px}
+  .mys-calendar{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px;min-width:0}
+  .mys-calendar h2{margin:0;font-size:16px}.mys-calendar header,.mys-cal-month{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+  .mys-cal-month{margin:14px 0 9px;font-size:13px;color:var(--txt2)}
+  .mys-cal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px}
+  .mys-cal-dow{font-size:12px;color:var(--txt3);text-align:center;padding:4px 0}
+  .mys-cal-day{position:relative;display:grid;place-content:start center;justify-items:center;min-height:60px;min-width:0;border:1px solid var(--border);background:var(--card2);border-radius:7px;padding:4px 2px;color:var(--txt2);font-size:12px}
+  .mys-cal-cell{min-width:0;text-align:center;margin:0 0 4px}.mys-cal-cell figcaption{margin-top:3px;font-size:12px;font-variant-numeric:tabular-nums;color:var(--txt2)}.mys-cal-cell [aria-current=date]{color:var(--accent);font-weight:700}
+  .mys-cal-day{min-height:46px;place-content:center}.mys-cal-day.today{border:2px solid var(--accent);padding:3px 1px}
+  .mys-cal-day.done:after{content:'✓';color:var(--mint);font-size:11px;position:absolute;right:3px;top:2px}
+  .mys-cal-day img{width:22px;height:22px;object-fit:contain}.mys-cal-day small{font-size:10px;font-variant-numeric:tabular-nums}
+  .mys-sign-log{margin:14px 0 0}.mys-sign-log summary{cursor:pointer}.mys-sign-row{display:grid;gap:3px;border-bottom:1px solid var(--border);padding:8px 0;font-size:13px}.mys-sign-row small{color:var(--txt3)}
   .mys-sign-settings{display:grid;gap:12px;padding:14px;border:1px solid var(--border);border-radius:12px;
     background:var(--card);font-size:12px;color:var(--txt2)}
   .mys-sign-settings label{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
@@ -371,6 +401,7 @@
   .ucard-field{display:grid;grid-template-columns:4em minmax(0,1fr);align-items:baseline;gap:6px;min-width:0;font-size:12px;line-height:1.5}
   .ucard-field.wide{grid-column:1/-1}
   .ucard-field-secondary{grid-column:2}
+  .ucard-field-elapsed{grid-template-columns:max-content minmax(0,1fr)}
   .ucard-field dt{color:var(--txt4)}
   .ucard-field dd{color:var(--txt2);margin:0;min-width:0;overflow-wrap:anywhere}
   .ucard-pick-items{display:flex;flex-wrap:wrap;gap:2px 12px;list-style:none;margin:0;padding:0}
@@ -1072,6 +1103,49 @@ body:not(.viewonly) #fpsinfo{display:none !important}
 .run-list-title span{font-weight:400;color:var(--txt3);font-size:12px}
 #ledgerPage .ra-sec-body{padding:12px 14px}
 #ledgerPage .ra-card-bd>.ra-exec+.ra-exec{border-top:1px solid var(--border)}
+.quick-action-head,.quick-action-buttons,.quick-action-item,.quick-action-dialog-head{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap
+}
+.quick-action-head .workspace-title{margin:0}
+.quick-action-buttons{justify-content:flex-end}
+.quick-action-list,.quick-action-steps{display:grid;gap:10px;padding:0;margin:14px 0;list-style:none}
+.quick-action-item,.quick-action-step{min-width:0;padding:12px;border:1px solid var(--border);border-radius:11px;background:var(--card)}
+.quick-action-item strong,.quick-action-item small{display:block;overflow-wrap:anywhere}
+.quick-action-item small{margin-top:5px;color:var(--txt3)}
+.quick-action-result{margin:12px 0;color:var(--txt2);white-space:pre-wrap;overflow-wrap:anywhere}
+.quick-action-result[data-error=true]{color:var(--rose)}
+.quick-action-buttons button,.quick-action-head button{min-height:42px}
+.quick-action-dialog{width:min(calc(100% - 20px),640px);max-height:calc(100dvh - 26px);padding:16px;
+  overflow:auto;color:var(--txt);background:var(--bg0);border:1px solid var(--border);border-radius:12px}
+.quick-action-dialog::backdrop{background:rgba(4,9,18,.66)}
+.quick-action-dialog form,.quick-action-field{display:grid;gap:6px}
+.quick-action-dialog form{gap:12px}
+.quick-action-dialog-head h2{margin:0;font-size:20px}
+.quick-action-field{color:var(--txt2);min-width:0}
+.quick-action-field:is([hidden]),.quick-action-dialog [hidden]{display:none!important}
+.quick-action-field :is(input:not([type=checkbox]),select){width:100%;min-height:40px;padding:6px 9px;
+  border:1px solid var(--border);border-radius:7px;background:var(--card2);color:var(--txt);font:inherit}
+.quick-action-field:has(input[type=checkbox]){display:flex;align-items:center;gap:8px}
+.quick-action-field input[type=checkbox]{width:18px;height:18px;accent-color:var(--accent)}
+.quick-action-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.quick-action-step .quick-action-grid{margin-top:10px}
+.quick-action-step legend{padding:0 5px;color:var(--txt);font-weight:700}
+.quick-action-wide{grid-column:1/-1}
+@media(max-width:560px){.quick-action-item{align-items:stretch;flex-direction:column}
+  .quick-action-item .quick-action-buttons{justify-content:flex-start}
+  .quick-action-item button{flex:1}}
+.bgi-update-card{padding:14px;margin:12px 0;border:1px solid var(--border);border-radius:12px;background:var(--card)}
+.bgi-update-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.bgi-update-head h2,.bgi-trust form h3{margin:0;color:var(--txt);font-size:16px}
+.bgi-update-fields,.bgi-trust form{display:grid;gap:10px;margin-top:12px}
+.bgi-update-fields button,.bgi-trust button,.bgi-update-head .hbtn{min-height:42px;justify-self:start}
+.bgi-trust :is(ul,ol){padding:0;margin:8px 0 0;list-style:none}
+.bgi-trust li{display:flex;justify-content:space-between;align-items:center;gap:10px;min-width:0;overflow-wrap:anywhere}
+.bgi-trust li+li{margin-top:8px}
+.bgi-trust :is(form, label)[hidden],#bgiUpdateFields[hidden]{display:none}
+.bgi-update-note{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--txt2);margin:10px 0 0}
+.bgi-update-note:empty{display:none}
+.bgi-update-note[data-error="true"]{color:var(--rose)}
 /* DESKTOP_PLUGIN_STYLES */
 @media(max-width:960px){.workspace{grid-template-columns:147px minmax(0,1fr)}}
 @media(min-width:741px){.run-detail{position:sticky;top:calc(var(--workspace-header-height) + 14px);
@@ -1081,6 +1155,18 @@ body:not(.viewonly) #fpsinfo{display:none !important}
   display:flex;flex-wrap:wrap;padding:6px 10px}#workspaceNav a{min-height:36px;padding:5px 9px}#workspaceNav a:nth-of-type(5){margin-top:0}
   .analysis-columns.has-detail{grid-template-columns:1fr}.run-detail{scroll-margin-top:6px}}
 @media(max-width:400px){#workspaceAccount select{max-width:100px}body:not(.viewonly) #liveCount{display:none}}
+body.task-workspace{overflow:hidden}
+.task-workspace .workspace{height:calc(100dvh - var(--workspace-header-height));min-height:0;grid-template-rows:minmax(0,1fr)}
+.task-workspace #workspaceNav{min-height:0;height:100%;overflow-y:auto}
+body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;max-width:none;padding:0}
+#taskEditorPage{display:flex;flex:1;min-height:0;flex-direction:column}
+#taskEditorPage[hidden]{display:none}
+#taskEditorPage .workspace-title{margin:18px clamp(14px,3vw,36px) 0}
+#taskEditorFrame{display:block;flex:1;width:100%;min-height:0;border:0}
+@media(max-width:740px){.task-workspace .workspace{display:flex;flex-direction:column;align-items:stretch}
+  .task-workspace #workspaceNav{flex:0 0 auto;height:auto}
+  body.task-workspace:not(.viewonly) main{height:auto;flex:1}
+  #taskEditorPage .workspace-title{margin-top:10px;font-size:20px}}
 </style>
 </head>
 <body>
@@ -1209,11 +1295,16 @@ body:not(.viewonly) #fpsinfo{display:none !important}
 <nav id="workspaceNav" aria-label="主导航">
   <a href="#/" data-page="overview">总览</a><a data-page="remote">远程</a>
   <a data-page="ledger">运行分析</a><a data-page="earnings">摩拉收益</a>
-  <a data-page="miyoushe">米游社</a><a data-page="inventory">背包管理</a><a data-page="tasks">BGI 任务编辑</a>
+  <a data-page="miyoushe" hidden>米游社</a><a data-page="inventory">背包管理</a><a data-page="tasks">BGI 任务编辑</a>
+  <a href="#/actions" data-page="actions">快捷动作</a>
+  <a href="#/updates" data-page="updates">BGI 更新</a>
 <!-- DESKTOP_PLUGIN_NAV -->
   <a href="/api/remote/browser/" id="hostedDeviceSwitch" hidden>切换设备</a>
 </nav>
 <main>
+  <section id="taskEditorPage" aria-labelledby="taskEditorTitle" hidden>
+    <h1 id="taskEditorTitle" class="workspace-title">BGI 任务编辑</h1>
+  </section>
   <!-- ══ 运行状态总览 ══ -->
   <h1 id="overviewTitle" class="workspace-title">总览</h1>
   <div class="stat" aria-label="运行状态">
@@ -1353,15 +1444,114 @@ body:not(.viewonly) #fpsinfo{display:none !important}
     <div id="earningsBody"></div>
   </div>
 
-  <!-- ══ 米游社页（#/miyoushe/:id，t58 补回）══
-       为什么单独一页：米游社是「账号运维」（扫码/凭据/签到/角色），
-       与运行分析的数据分析不是一类；混在 ledger 的折叠区里用户找不到。
-       ★ 按用户要求：只放运维操作 + 摘要，数据明细仍在「运行分析 → 米游社摩拉」区。 -->
+  <!-- 米游社和 HoYoLAB 账号页 -->
   <div id="miyoushePage" style="display:none">
     <button class="page-back" id="miyousheBack" type="button">‹ 返回总览</button>
-    <div class="sect-t">米游社</div>
+    <h1 class="workspace-title" id="miyousheTitle">米游社</h1>
+    <div class="mys-regions" id="miyousheRegions" role="group" aria-label="选择米游社区域" hidden></div>
     <div id="miyousheBody"></div>
   </div>
+  <section id="quickActionsPage" hidden aria-labelledby="quickActionsTitle">
+    <header class="quick-action-head">
+      <h1 class="workspace-title" id="quickActionsTitle">快捷动作</h1>
+      <div class="quick-action-buttons">
+        <button class="hbtn" id="quickActionsRefresh" type="button">刷新</button>
+        <button class="hbtn on" id="quickActionNew" type="button" hidden>新建动作</button>
+      </div>
+    </header>
+    <p class="quick-action-result" id="quickActionsStatus" role="status"></p>
+    <ul class="quick-action-list" id="quickActionsList"></ul>
+    <dialog class="quick-action-dialog" id="quickActionDialog" aria-labelledby="quickActionDialogTitle">
+      <div class="quick-action-dialog-head">
+        <h2 id="quickActionDialogTitle">快捷动作</h2>
+        <button class="hbtn" id="quickActionClose" type="button">关闭</button>
+      </div>
+      <p class="quick-action-result" id="quickActionDialogStatus" role="status"></p>
+      <form id="quickActionForm">
+        <label class="quick-action-field">动作名称<input id="quickActionName" maxlength="128" required></label>
+        <label class="quick-action-field" id="quickActionOwnerLabel" hidden>所属会话<select id="quickActionOwner"></select></label>
+        <div class="quick-action-steps" id="quickActionSteps"></div>
+        <div class="quick-action-buttons">
+          <button class="hbtn" id="quickActionAddStep" type="button">添加任务</button>
+          <button class="hbtn on" id="quickActionSave" type="submit">保存</button>
+        </div>
+      </form>
+      <form id="quickActionCopyForm" hidden>
+        <label class="quick-action-field">复制到<select id="quickActionCopyTarget" required></select></label>
+        <label class="quick-action-field" id="quickActionCopyConfirmLabel" hidden><input id="quickActionCopyConfirm" type="checkbox">将所有任务改为所选会话</label>
+        <div class="quick-action-buttons"><button class="hbtn on" id="quickActionCopySave" type="submit">复制</button></div>
+      </form>
+    </dialog>
+    <template id="quickActionStepTemplate">
+      <fieldset class="quick-action-step">
+        <legend></legend>
+        <div class="quick-action-buttons" data-order>
+          <button class="hbtn" type="button" data-move="-1">上移</button>
+          <button class="hbtn" type="button" data-move="1">下移</button>
+          <button class="hbtn" type="button" data-remove>移除</button>
+        </div>
+        <div class="quick-action-grid">
+          <label class="quick-action-field">目标会话<select data-field="accountId" required></select></label>
+          <label class="quick-action-field" data-step-name>任务名称<input data-field="name" maxlength="128"></label>
+          <label class="quick-action-field">操作<select data-field="kind"><option value="0">启动</option><option value="1">关闭</option><option value="2">重启</option></select></label>
+          <label class="quick-action-field">执行前等待（秒）<input data-field="delaySeconds" type="number" min="0" max="86400" required></label>
+          <label class="quick-action-field quick-action-wide">程序路径<input data-field="exePath" spellcheck="false" autocomplete="off"></label>
+          <label class="quick-action-field quick-action-wide">启动参数<input data-field="arguments" spellcheck="false" autocomplete="off"></label>
+          <label class="quick-action-field">执行方式<select data-field="bgiQueueMode"><option value="0">直接执行</option><option value="2">茶包助手接口</option></select></label>
+          <label class="quick-action-field">关闭后等待（秒）<input data-field="stopWaitSeconds" type="number" min="0" max="86400" required></label>
+          <label class="quick-action-field"><input data-field="stopBgiFirst" type="checkbox">先停止 BetterGI</label>
+          <label class="quick-action-field"><input data-field="closeGenshin" type="checkbox">同时关闭原神</label>
+          <label class="quick-action-field" data-resume hidden><input data-field="resumeAfterPreempt" type="checkbox">完成后恢复任务</label>
+        </div>
+      </fieldset>
+    </template>
+  </section>
+  <section id="bgiUpdatesPage" hidden aria-labelledby="bgiUpdatesTitle">
+    <div class="bgi-update-head">
+      <h1 class="workspace-title" id="bgiUpdatesTitle">BGI 更新</h1>
+      <button class="hbtn" id="bgiUpdateRefresh" type="button">刷新</button>
+    </div>
+    <div class="bgi-update-card">
+      <form id="bgiUpdateFields" class="bgi-update-fields" hidden>
+        <label class="quick-action-field">目标会话<select id="bgiUpdateTarget" required></select></label>
+        <label class="quick-action-field">下载来源<select id="bgiUpdateSource" required></select></label>
+        <label class="quick-action-field">更新包<select id="bgiUpdatePackage" required></select></label>
+        <p class="bgi-update-note" id="bgiUpdateAfter"></p>
+        <button class="hbtn on" id="bgiUpdateStart" type="submit">开始更新</button>
+      </form>
+      <p class="bgi-update-note" id="bgiUpdateStatus" role="status"></p>
+      <div id="bgiUpdateJob" hidden>
+        <p class="bgi-update-note" id="bgiUpdateProgress" role="status"></p>
+        <button class="hbtn" id="bgiUpdateCancel" type="button" hidden>取消更新</button>
+      </div>
+    </div>
+    <section class="bgi-update-card" id="bgiTrustAccount" hidden aria-labelledby="bgiTrustAccountTitle">
+      <h2 id="bgiTrustAccountTitle">BGI 授信</h2>
+      <a id="bgiTrustAccountLink" target="_blank" rel="noopener noreferrer">在 SoulLink 账号页管理授信</a>
+    </section>
+    <section class="bgi-update-card bgi-trust" id="bgiTrustPanel" hidden aria-labelledby="bgiTrustTitle">
+      <div class="bgi-update-head">
+        <h2 id="bgiTrustTitle">BGI 授信</h2>
+        <button class="hbtn" type="button" data-bgi-trust="refresh">刷新授信</button>
+      </div>
+      <form data-bgi-trust="owner" hidden>
+        <h3 data-bgi-trust="ownerTitle"></h3>
+        <label class="quick-action-field">对方的 SoulLink 用户名<input data-bgi-trust="username" maxlength="32" autocomplete="off" required></label>
+        <button class="hbtn" type="submit">添加授权</button>
+        <ul data-bgi-trust="owned" aria-label="已授权用户"></ul>
+      </form>
+      <form data-bgi-trust="recipient" hidden>
+        <h3>收到的更新授权</h3>
+        <label class="quick-action-field">受托更新目标<select data-bgi-trust="grant" required></select></label>
+        <label class="quick-action-field" data-bgi-trust="targetField" hidden>目标会话编号<input data-bgi-trust="target" maxlength="128" autocomplete="off"></label>
+        <label class="quick-action-field">BGI 版本<input data-bgi-trust="version" maxlength="128" autocomplete="off" required></label>
+        <label class="quick-action-field">HTTPS 安装包链接<input data-bgi-trust="url" type="url" maxlength="2048" autocomplete="off" required></label>
+        <button class="hbtn on" type="submit">提交受托更新</button>
+      </form>
+      <section data-bgi-trust="history" hidden aria-label="受托更新记录"><ul data-bgi-trust="jobs"></ul></section>
+      <p class="bgi-update-note" data-bgi-trust="status" role="status"></p>
+    </section>
+  </section>
 <!-- DESKTOP_PLUGIN_MARKUP -->
   <section id="inventoryPage" hidden aria-label="背包管理">
     <div id="invFilterPanel">
@@ -1373,6 +1563,7 @@ body:not(.viewonly) #fpsinfo{display:none !important}
               <option value="7d">7 天</option><option value="30d">30 天</option>
               <option value="6mo">6 个月</option><option value="1y" selected>1 年</option><option value="forever">永久</option>
             </select></label>
+            <button id="invClearScans" type="button" disabled>清空扫描记录</button>
           </div>
         </div>
         <div id="invCategories" class="inv-categories" role="group" aria-label="材料标签"></div>
@@ -1444,6 +1635,7 @@ async function workspaceFetch(path, options = {}) {
 }
 
 function workspaceCanView(session) {
+  if (session?.primarySession && !workspaceModules.primarySessionRemote) return false;
   return hostedDeviceRoot ? session?.videoEnabled === true : !!session?.remoteControlEnabled;
 }
 
@@ -1563,7 +1755,7 @@ async function loadUsers() {
     if (!r.ok) throw new Error('获取会话状态失败');
     const d = await r.json();
     if (overviewRequest !== request || document.hidden) return;
-    users = (d.sessions || []).filter(s => s.bound);
+    users = workspaceSessionUsers(d);
 
     // ★ 3.3.5：直连代理的口令（后端随会话列表下发，本接口本身已鉴权）
     //   必须拿到它，否则 <img src> 打到代理会 401（浏览器不会给 img 加请求头）。
@@ -1638,6 +1830,8 @@ function updateUserCard(card, u) {
     const round = [u.round, u.role].filter(Boolean).join(' · ');
     const main = pair('配置组', u.configGroup, '任务', u.taskName)
       + pair('路线进度', route, '路线预计', u.eta || (route ? '—' : ''))
+      + (u.taskElapsed ? '<dl class="ucard-detail">' +
+        field('当前任务累计运行时间', u.taskElapsed, 'ucard-field-secondary ucard-field-elapsed') + '</dl>' : '')
       + pair('轮次', round, '本轮预计', u.roundRemain);
     const parts = [];
     const addActivity = (label, value, at, outcome, wide = false) => {
@@ -1692,34 +1886,47 @@ function updateUserCard(card, u) {
 
 let workspaceAccountId = '';
 let workspacePage = 'overview';
+let workspaceModules = {};
 const ledgerViews = new Map();
+const taskWorkspace = /^\/taskedit(?:\/|$)/i.test(location.pathname);
+const workspaceHome = taskWorkspace ? '/' : '';
+
+function workspaceSessionUsers(data) {
+  workspaceModules = data.modules || {};
+  return (data.sessions || []).filter(session => session.bound &&
+    (!session.primarySession || workspaceModules.primarySessionRemote === true));
+}
 
 function workspaceUrl(page, user) {
-  if (page === 'overview') return '#/';
-  if (!user || (page === 'remote' && (!user.online || hostedDeviceRoot && !workspaceCanView(user)))) return '';
-  if (hostedDeviceRoot && page === 'miyoushe') return '';
+  if (page === 'overview') return workspaceHome + '#/';
+  if (page === 'actions' || page === 'updates') return workspaceHome + '#/' + page;
+  if (!user || user.primarySession && page !== 'remote' ||
+      page === 'remote' && (!user.online || (hostedDeviceRoot || user.primarySession) && !workspaceCanView(user))) return '';
+  if (page === 'miyoushe' && !enabledMiyousheRegions().length) return '';
   if (page === 'tasks') return (hostedDeviceRoot ? hostedDeviceRoot + '/tasks/' : '/taskedit/') +
     '?account=' + encodeURIComponent(user.user);
   const url = '#/' + page + '/' + encodeURIComponent(user.id);
-  if (page !== 'ledger') return url;
-  return ledgerViews.get(user.id)?.hash || url;
+  return workspaceHome + (page === 'ledger' ? ledgerViews.get(user.id)?.hash || url : url);
 }
 
 function syncWorkspace(page, user) {
   workspacePage = page;
   workspaceAccountId = user?.id || '';
   const picker = $('selectedAccount');
-  const options = users.map(u => '<option value="' + esc(u.id) + '">' + esc(u.label || u.user || u.id) + '</option>').join('');
+  const accounts = page === 'miyoushe' ? users.filter(account => !account.primarySession) : users;
+  const options = accounts.map(u => '<option value="' + esc(u.id) + '">' + esc(u.label || u.user || u.id) + '</option>').join('');
   if (picker.lastOptions !== options) {
     picker.innerHTML = options;
     picker.lastOptions = options;
   }
-  $('workspaceAccount').hidden = !user;
+  $('workspaceAccount').hidden = !user || page === 'actions' || page === 'updates';
   picker.value = workspaceAccountId;
   $('workspaceNav').querySelectorAll('[data-page]').forEach(link => {
     const key = link.dataset.page;
     const url = workspaceUrl(key, user);
-    link.hidden = !!hostedDeviceRoot && key === 'miyoushe';
+    link.hidden = (key === 'miyoushe' && !enabledMiyousheRegions().length) ||
+      (!!user?.primarySession && !['overview', 'remote', 'actions', 'updates'].includes(key));
+    if (key === 'miyoushe') link.textContent = miyoushePageTitle();
     if (url) link.setAttribute('href', url); else link.removeAttribute('href');
     link.setAttribute('aria-disabled', String(!url));
     if (key === page) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
@@ -1912,7 +2119,29 @@ $('selectedAccount').addEventListener('change', event => {
   if (workspacePage === 'overview') {
     workspaceAccountId = user.id;
     renderUsers();
+  } else if (workspacePage === 'tasks') {
+    event.target.value = workspaceAccountId;
+    leaveTaskEditor(workspaceUrl('tasks', user));
   } else location.hash = workspaceUrl(workspacePage, user);
+});
+
+function taskEditor() {
+  const frame = $('taskEditorFrame');
+  if (frame?.contentDocument) return frame.contentWindow.TE;
+}
+
+function leaveTaskEditor(url) {
+  const go = () => location.assign(url);
+  const editor = taskEditor();
+  if (editor?.guardNavigation) editor.guardNavigation(go);
+  else go();
+}
+
+if (taskWorkspace) $('workspaceNav').addEventListener('click', event => {
+  const link = event.target.closest('a[href]');
+  if (!link || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  if (link.dataset.page !== 'tasks') leaveTaskEditor(link.href);
 });
 
 function closeViewer() {
@@ -2452,6 +2681,7 @@ async function startFmp4() {
     if (video.currentTime !== lastPosition) {
       lastPosition = video.currentTime;
       lastAdvance = performance.now();
+      idrRequested = false;
     }
   }
 
@@ -2492,7 +2722,7 @@ async function startFmp4() {
     const now = performance.now();
     if (gotFrame ? now - lastAdvance >= 8000 : now - startedAt >= 36000) {
       fail(gotFrame ? 'fMP4 画面停止更新。' : 'fMP4 首帧超时，检查当前连接。', true);
-    } else if (!idrRequested && now - lastAdvance >= 3500 && lastAppend && now - lastAppend < 1500) {
+    } else if (!idrRequested && now - lastAdvance >= 3500 && lastAppend) {
       idrRequested = true;
       if (hostedDeviceRoot) void requestIdr('', '', signal, session);
       else fetch(base + '/idr', { method: 'POST', headers, signal, credentials: 'same-origin' }).catch(() => {});
@@ -2900,6 +3130,7 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
     let idrRecoveryCount = 0;    // 本轮已尝试按需 IDR 恢复次数（≥2 次失败则断流重连）
     let auNals = [];             // 当前 AU 的 NAL（纯 NAL 体，无起始码；framed 下 = 一帧的 NAL）
     let auHasKey = false, auHasData = false;
+    let sps = null, pps = null;
 
     function cleanup() {
       if (ac.signal.aborted) return;
@@ -2956,6 +3187,20 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
           fail('[H264] decoder.configure 失败:', e2);
         }
       }
+    }
+
+    function updateParameter(nal) {
+      const isSps = (nal[0] & 31) === 7;
+      const old = isSps ? sps : pps;
+      if (old && old.length === nal.length && old.every((value, i) => value === nal[i])) return;
+      if (isSps) sps = nal.slice(); else pps = nal.slice();
+      if (old && configured) {
+        decoder.reset();
+        configured = false;
+        firstKey = false;
+        void requestStreamIdr();
+      }
+      if (!configured && sps) tryConfigure(sps);
     }
 
     // ★ P0 传输层（2026-11-24）：解码错误先按需 IDR 恢复，而非直接断流重连。
@@ -3182,6 +3427,10 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
 
       const flushAu = () => {
         if (!auHasData || !configured) { auNals = []; auHasKey = false; auHasData = false; return; }
+        if (auHasKey && sps && pps) {
+          // A static desktop may resume with its parameter sets and IDR in separate transport frames.
+          auNals = [sps, pps, ...auNals.filter(nal => ![7, 8].includes(nal[0] & 31))];
+        }
 
         // ── 跳帧判定 ──
         if (!auHasKey && (skipping || decoder.decodeQueueSize > SKIP_QUEUE)) {
@@ -3266,7 +3515,7 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
             const isKey = (type === 5);
             const isSps = (type === 7), isPps = (type === 8);
             const isVcl = (type >= 1 && type <= 5);
-            if (isSps && !configured) tryConfigure(nal);
+            if (isSps || isPps) updateParameter(nal);
             if (!configured) continue;
             if (!firstKey && !isKey && !isSps && !isPps) continue;
             if (isKey && !firstKey) { firstKey = true; markLiveDiag('H.264', '已收到关键帧，等待解码'); }
@@ -3300,17 +3549,14 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
             const isSps = (type === 7), isPps = (type === 8);
             const isVcl = (type >= 1 && type <= 5);   // slice/IDR = 图像数据
 
-            // 首个 SPS 之前绝不能 decode —— 没 configure 的 decoder 会抛 InvalidStateError。
-            if (isSps && !configured) tryConfigure(nal);
-
-            if (!configured) continue;       // 等 SPS
-
             // ── AU 边界判定：SPS/PPS/新 VCL = 新 AU 开始 ──
             if (isVcl && auHasData) flushAu();   // 新图像数据 → 先结上一 AU
             if (isSps || isPps) {
               // 参数集挂在「即将开始的 AU」上：若已攒着 AU 尾巴，先结掉
               if (auHasData) flushAu();
+              updateParameter(nal);
             }
+            if (!configured) continue;
 
             // ★ 从 IDR 起播：重连后第一个 key 之前的 delta 一律丢弃 ——
             //   半个 GOP 的 delta 帧缺参考帧，喂进去只会花屏/报错。
@@ -6375,14 +6621,15 @@ function esc(s) {
 let curId = '';   // 功能页当前选中的账号 id（用户切换器回显用）
 
 // 拉取会话列表（token / 主题 / 录制参数 / 账号），供功能页复用。
-async function ensureSessions() {
-  const r = await workspaceFetch('/api/sessions');
+async function ensureSessions(signal) {
+  const r = await workspaceFetch('/api/sessions', {signal});
   if (!r.ok) throw new Error('无法读取会话状态（HTTP ' + r.status + '）');
   const d = await r.json();
+  if (signal?.aborted) return users;
   window.__slToken = hostedDeviceRoot ? '' : d.directToken || '';
   if (typeof d.themeDark === 'boolean') { appIsDark = d.themeDark; applyTheme(); }
   applySettings(d);
-  users = (d.sessions || []).filter(s => s.bound);
+  users = workspaceSessionUsers(d);
   return users;
 }
 
@@ -6399,9 +6646,43 @@ function hideFuncPages() {
   const lp = $('ledgerPage'); if (lp) lp.style.display = 'none';
   const ep = $('earningsPage'); if (ep) ep.style.display = 'none';
   const mp = $('miyoushePage'); if (mp) mp.style.display = 'none';
+  $('quickActionsPage').hidden = true;
+  $('bgiUpdatesPage').hidden = true;
   for (const plugin of desktopPluginPages.values()) plugin.hide();
   $('inventoryPage').hidden = true;
   $('invHeader').hidden = true;
+}
+
+async function showTaskEditor() {
+  if ($('taskEditorFrame')) return;
+  hideRemoteUi();
+  hideFuncPages();
+  document.body.classList.add('page-func', 'task-workspace');
+  document.title = 'BGI 任务编辑 · SoulLink';
+  const panel = $('taskEditorPage');
+  panel.hidden = false;
+  syncWorkspace('tasks', null);
+
+  const query = new URLSearchParams(location.search);
+  const frameQuery = new URLSearchParams({frame:'1'});
+  if (query.has('account')) frameQuery.set('account', query.get('account'));
+  else if (query.has('bgi')) frameQuery.set('bgi', query.get('bgi'));
+  const frame = document.createElement('iframe');
+  frame.id = 'taskEditorFrame';
+  frame.title = 'BGI 任务编辑器';
+  frame.src = '/taskedit/?' + frameQuery;
+  panel.append(frame);
+
+  try {
+    await ensureSessions();
+    const account = query.get('account');
+    const user = users.find(user => user.user === account) || (account
+      ? users.find(user => user.user?.toLowerCase() === account.toLowerCase()) : null);
+    syncWorkspace('tasks', user);
+    $('liveCount').textContent = users.filter(user => user.online).length + ' 在线';
+  } catch {
+    // The editor reports its own availability and account errors.
+  }
 }
 
 // 用户切换器：容器 + 当前账号 + 选中回调。无账号时隐藏。
@@ -6427,7 +6708,7 @@ async function showRemote(id) {
   try { await ensureSessions(); }
   catch { if (location.hash === hash) showOverview(); return; }
   if (location.hash !== hash) return;
-  const u = users.find(x => x.id === id) || (!hostedDeviceRoot ? users[0] : null);
+  const u = users.find(x => x.id === id) || (!hostedDeviceRoot && id !== 'primary-session' ? users[0] : null);
   if (!u) { showOverview(); return; }
   document.body.classList.add('viewonly');
   document.documentElement.classList.add('viewonly-root');
@@ -6484,7 +6765,7 @@ function scheduleHostedStatus() {
       if (!response.ok) return;
       const data = await response.json();
       if (hostedStatusRequest !== request || data.snapshotComplete === false) return;
-      users = (data.sessions || []).filter(row => row.bound);
+      users = workspaceSessionUsers(data);
       const previous = cur;
       const current = users.find(row => row.id === previous?.id);
       if (!current) { location.hash = '#/'; return; }
@@ -6533,6 +6814,7 @@ const RA = {
   moraRows: null,
   unassignedMora: [],
   diaryMora: {},
+  diaryReconciliation: {},
   roles: [],
   roleUids: [],
   picks: [],
@@ -6607,6 +6889,10 @@ function raNum(n) {
 function raMoraRows() {
   return (RA.moraRows || []).filter(x => x.GameUid === RA.miyousheRole && (!RA.date || x.Day === RA.date));
 }
+function raRunMoraRows(runId) {
+  return [...raMoraRows(), ...(RA.laterRunReceipts || [])]
+    .filter(row => row.RunId === runId && row.GameUid === RA.miyousheRole);
+}
 function raMoraAmount(rows) {
   const known = rows.filter(row => row.TotalMorale != null);
   if (!known.length) return '—';
@@ -6658,17 +6944,20 @@ async function raLoad(u) {
   if (body) body.innerHTML = raLoadingHtml();
 
   const q = 'user=' + encodeURIComponent(u.user) + '&' + raPeriodQuery();
+  const region = RA.miyousheRegion = selectedMiyousheRegion(u);
   const [runsR, picksR, moraR, rolesR] = await Promise.allSettled([
     workspaceFetch('/api/bgi/runs?' + q + '&native=1').then(r => r.json()),
     workspaceFetch('/api/bgi/picks?' + q + '&limit=500').then(r => r.json()),
-    workspaceFetch('/api/miyoushe/mora/summary?' + q + '&calendar=1').then(r => r.json()),
-    workspaceFetch('/api/miyoushe/roles?user=' + encodeURIComponent(u.user)).then(r => r.json()),
+    region && workspaceFetch('/api/miyoushe/mora/summary?' + q + '&calendar=1&region=' + region).then(r => r.json()),
+    region && workspaceFetch('/api/miyoushe/roles?' + new URLSearchParams({user:u.user, region})).then(r => r.json()),
   ]);
 
   if (generation !== RA.generation) return;
   RA.moraRows = moraR.value?.ok ? moraR.value.items : null;
+  RA.laterRunReceipts = moraR.value?.ok ? moraR.value.laterRunReceipts : null;
   RA.unassignedMora = moraR.value?.ok ? (moraR.value.unassigned || []) : [];
   RA.diaryMora = moraR.value?.diaryMora || {};
+  RA.diaryReconciliation = moraR.value?.diaryReconciliation || {};
   RA.roles = rolesR.value?.roles || [];
   const uids = [...new Set([...(RA.moraRows || []).map(x => x.GameUid), ...Object.keys(RA.diaryMora), ...RA.roles.map(x => x.gameUid)].filter(Boolean))];
   RA.roleUids = uids;
@@ -6776,8 +7065,9 @@ function raRender() {
     ['problems', '失败运行', raRunsSectionHtml],
     ['groups', '配置组汇总', raGroupsSectionHtml],
     ['picks', '拾取明细', raPicksSectionHtml],
-    ['miyoushe', '米游社摩拉', raMiyousheSectionHtml],
   ];
+  if (RA.miyousheRegion) tabs.push(['miyoushe', RA.miyousheRegion === 'os' ? 'HoYoLAB 摩拉' : '米游社摩拉', raMiyousheSectionHtml]);
+  if (!tabs.some(([key]) => key === RA.tab)) RA.tab = 'runs';
   html += '<div class="analysis-tabs" role="group" aria-label="分析视图">'
     + tabs.map(([key, label]) => '<button type="button" data-analysis-tab="' + key
       + '" aria-pressed="' + (RA.tab === key) + '">' + label + '</button>').join('') + '</div>';
@@ -6996,7 +7286,7 @@ function raRunMetrics(r, mora) {
 }
 
 function raRunPanelHtml(run) {
-  const mora = raMoraRows().filter(row => row.RunId === run.runId);
+  const mora = raRunMoraRows(run.runId);
   const actions = raErrorAction(run.errorCount ?? RA.details[run.runId]?.errors?.length, '报错汇总')
     + (run.native ? '' : '<button type="button" class="ra-link-action" data-raw>日志原文</button>');
   return '<section class="ra-sec run-detail" id="runDetail" data-run="' + esc(run.runId)
@@ -7023,8 +7313,8 @@ function raRouteCardsHtml(routes, runId, errors, characterEvents) {
     map.get(k).push(rt);
   }
   const moraByRoute = new Map();
-  for (const row of raMoraRows()) {
-    if (row.RunId !== runId || !row.RouteId) continue;
+  for (const row of raRunMoraRows(runId)) {
+    if (!row.RouteId) continue;
     if (!moraByRoute.has(row.RouteId)) moraByRoute.set(row.RouteId, []);
     moraByRoute.get(row.RouteId).push(row);
   }
@@ -7349,11 +7639,9 @@ function raMiyousheSectionHtml() {
     + ' · 00:00 换日。按可确认的配置组、任务和路线归属。';
   const diaryMora = RA.date && !RA.f.group ? RA.diaryMora[RA.miyousheRole] : null;
   if (diaryMora != null) {
-    const localSum = rows.reduce((sum,row) => sum + (Number(row.TotalMorale) || 0), 0);
-    const delta = diaryMora - localSum;
-    h += '<br>札记 ' + raNum(diaryMora) + '，本地已入库 ' + raNum(localSum) + '。';
-    if (delta > 0) h += '相差 ' + raNum(delta) + ' 摩拉。';
-    if (delta < 0) h += '本地流水比札记多 ' + raNum(-delta) + ' 摩拉。';
+    h += '<br>札记 ' + raNum(diaryMora) + ' 摩拉。';
+    const reconciliation = RA.diaryReconciliation[RA.miyousheRole];
+    if (reconciliation) h += esc(reconciliation) + '。';
   }
   h += '</div>';
   if (!rows.length) h += '<div class="pageempty">' + (RA.moraRows ? '当前角色和日期没有匹配账目。' : '米游社账目暂不可用。') + '</div>';
@@ -7607,24 +7895,29 @@ function raOpenLog(runId, routeId) {
   const q = new URLSearchParams({user:RA.user.user,runId,day,limit:'100'});
   if (routeId) q.set('routeId',routeId);
   let offset = 0;
+  let cursor = null;
+  const generation = RA.generation;
   const controller = new AbortController();
-  lines.replaceChildren(); more.hidden = true;
+  lines.replaceChildren(); more.hidden = true; more.disabled = false;
   $('raLogTitle').textContent = routeId ? '路线日志原文' : '分组日志原文';
   $('raLogMeta').textContent = [run.group,route?.name,'已收录的日志原文'].filter(Boolean).join(' · ');
   const date = $('raLogDate');
+  date.disabled = false;
   date.value = day; date.min = day < startDay ? day : startDay;
   date.max = day > endDay ? day : endDay;
-  date.onchange = () => { if (date.value && date.validity.valid) { offset = 0; lines.replaceChildren(); q.set('day',date.value); load(); } };
+  date.onchange = () => { if (date.value && date.validity.valid) { offset = 0; cursor = null; lines.replaceChildren(); q.set('day',date.value); load(); } };
   dialog.showModal(); dialog.onclose = () => controller.abort();
   $('raLogClose').onclick = () => dialog.close();
   async function load() {
+    if (controller.signal.aborted || generation !== RA.generation || more.disabled) return;
     more.disabled = true; date.disabled = true; state.textContent = '正在读取原文…';
     try {
-      q.set('offset',String(offset));
+      q.set('offset',String(cursor ? 0 : offset));
+      if (cursor) q.set('after',cursor); else q.delete('after');
       const resp = await workspaceFetch('/api/bgi/runs/log?' + q,{signal:controller.signal});
       if (resp.status === 404) throw new Error('当前桌面端不支持日志原文，请更新桌面端。');
       const d = await resp.json();
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || generation !== RA.generation) return;
       if (!resp.ok || !d.ok) throw new Error(d.error || '日志查询失败');
       for (const row of d.items) {
         const el = document.createElement('div'), n = document.createElement('span'), text = document.createElement('pre');
@@ -7633,6 +7926,7 @@ function raOpenLog(runId, routeId) {
         el.append(n,text); lines.append(el);
       }
       offset += d.items.length;
+      cursor = typeof d.nextCursor === 'string' ? d.nextCursor : null;
       more.textContent = '加载更多'; more.hidden = !d.hasMore || !d.items.length;
       state.textContent = offset ? '已显示 ' + offset + ' 条' : '未找到可归属的日志原文。';
     } catch (e) {
@@ -7813,85 +8107,147 @@ function renderEarnings(d) {
 }
 
 
-// ── 米游社（#/miyoushe/:id，t58 补回）────────────────────────
-//   ★ 只放「账号运维」：凭据状态 / 扫码登录 / 一键导入 / 角色列表与切换 / 签到开关。
-//     数据明细（摩拉账目）仍在「运行分析 → 米游社摩拉（账目侧）」折叠区，不重复。
-let miyousheLoad = 0;
+// ── 米游社和 HoYoLAB ─────────────────────────────────────────
+const miyousheRegionLabels = {cn: '米游社国服', os: 'HoYoLAB 国际服'};
+const miyousheRegionByAccount = new Map();
+let miyousheView = null;
+
+function enabledMiyousheRegions() {
+  return [workspaceModules.miyoushe === true ? 'cn' : '', workspaceModules.hoyolab === true ? 'os' : ''].filter(Boolean);
+}
+
+function miyoushePageTitle(regions = enabledMiyousheRegions()) {
+  return regions.length === 2 ? '米游社 / HoYoLAB' : regions[0] === 'os' ? 'HoYoLAB' : '米游社';
+}
+
+function selectedMiyousheRegion(user, regions = enabledMiyousheRegions()) {
+  const preferred = miyousheRegionByAccount.get(user.id);
+  return regions.includes(preferred) ? preferred : regions[0];
+}
+
+function stopMiyousheView() {
+  miyousheView?.controller.abort();
+  miyousheView = null;
+}
 
 async function showMiyoushe(id) {
   const hash = location.hash;
-  await ensureSessions();
-  if (location.hash !== hash) return;
-  const u = users.find(x => x.id === id) || users[0];
-  if (!u) { showOverview(); return; }
+  stopMiyousheView();
+  $('miyousheRegions').hidden = true;
+  $('miyousheBody').innerHTML = '<div class="pageempty">加载中…</div>';
+  const entry = miyousheView = {controller: new AbortController()};
+  const current = () => miyousheView === entry && location.hash === hash;
+  try { await ensureSessions(entry.controller.signal); }
+  catch { if (current()) showOverview(); return; }
+  if (!current()) return;
+  const u = users.find(x => x.id === id && !x.primarySession) || (!id ? users.find(x => !x.primarySession) : null);
+  if (!u || !enabledMiyousheRegions().length) { showOverview(); return; }
   document.body.classList.add('page-func');
   hideRemoteUi();
   hideFuncPages();
   const mp = $('miyoushePage'); if (mp) mp.style.display = 'block';
-  applyMiyousheUser(u);
-}
-
-function applyMiyousheUser(u) {
   curId = u.id;
   syncWorkspace('miyoushe', u);
-  document.title = '米游社 · ' + (u.label || u.user);
   loadMiyoushe(u);
 }
 
-async function loadMiyoushe(u) {
+async function loadMiyoushe(u, preferred) {
   const body = $('miyousheBody');
   const hash = location.hash;
   if (!body || curId !== u.id || !hash.startsWith('#/miyoushe')) return;
-  const version = ++miyousheLoad;
-  const current = () => version === miyousheLoad && curId === u.id && location.hash === hash;
+  const regions = enabledMiyousheRegions();
+  const region = regions.includes(preferred) ? preferred : selectedMiyousheRegion(u, regions);
+  if (!region) return;
+  stopMiyousheView();
+  const view = miyousheView = {user: u.user, region, controller: new AbortController()};
+  const current = () => miyousheView === view && curId === u.id && location.hash === hash;
+  const canWrite = workspaceCanWrite(u);
+  miyousheRegionByAccount.set(u.id, region);
+  $('miyousheTitle').textContent = miyoushePageTitle(regions);
+  document.title = miyousheRegionLabels[region] + ' · ' + (u.label || u.user);
+  const tabs = $('miyousheRegions');
+  tabs.hidden = regions.length < 2;
+  tabs.innerHTML = regions.length < 2 ? '' : regions.map(key => '<button class="uact-btn" type="button" data-mys-region="' + key +
+    '" aria-pressed="' + (key === region) + '">' + (key === 'cn' ? '国服' : '国际服 · HoYoLAB') + '</button>').join('');
+  tabs.querySelectorAll('[data-mys-region]').forEach(button => {
+    button.onclick = () => {
+      if (!current() || button.dataset.mysRegion === region) return;
+      const next = button.dataset.mysRegion;
+      loadMiyoushe(u, next);
+      tabs.querySelector('[data-mys-region="' + next + '"]')?.focus();
+    };
+  });
   body.innerHTML = '<div class="pageempty">加载中…</div>';
   try {
-    const q = '?user=' + encodeURIComponent(u.user);
     const [status, roles, settings] = await Promise.all([
-      miyousheJson('/api/miyoushe/login/status' + q),
-      miyousheJson('/api/miyoushe/roles' + q),
-      miyousheJson('/api/miyoushe/sign/settings' + q).catch(e => ({ error: e.message })),
+      miyousheJson(view, 'login/status'),
+      miyousheJson(view, 'roles'),
+      miyousheJson(view, 'sign/settings').catch(e => ({error: e.message})),
     ]);
     if (!current()) return;
-    body.innerHTML = renderMiyoushe(status, roles, settings);
-    wireMiyoushe(u, settings, current);
+    body.innerHTML = renderMiyoushe(status, roles, settings, region, canWrite);
+    const trackSign = wireMiyousheSignLog(view, current);
+    wireMiyoushe(u, view, settings, current, trackSign);
+    wireMiyousheHistory(view, current);
   } catch (e) {
     if (current()) body.innerHTML = '<div class="pageempty">加载失败：' + esc(e.message) + '</div>';
   }
 }
 
-async function miyousheJson(url, body) {
-  const response = await fetch(url, body === undefined ? undefined : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+async function miyousheJson(view, action, {query, body, timeout} = {}) {
+  const {user, region, controller} = view;
+  const params = new URLSearchParams({...query, region, [action === 'history' ? 'account' : 'user']: user});
+  const request = timeout ? new AbortController() : controller;
+  const abort = () => request.abort();
+  let deadline;
+  if (timeout) {
+    if (controller.signal.aborted) abort();
+    else controller.signal.addEventListener('abort', abort, {once:true});
+    deadline = setTimeout(abort, timeout);
+  }
+  const options = {signal:request.signal, cache:'no-store'};
+  if (body !== undefined) Object.assign(options, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({...body, account: user, region})
   });
-  if (!response.ok) throw new Error('HTTP ' + response.status);
-  return response.json();
+  try {
+    const response = await workspaceFetch('/api/miyoushe/' + action + (body === undefined ? '?' + params : ''), options);
+    const result = await response.json().catch(() => null);
+    if (!response.ok || !result || result.ok === false || result.Ok === false)
+      throw new Error(result?.error || result?.detail || result?.Detail || 'HTTP ' + response.status);
+    return result;
+  } finally {
+    if (timeout) {
+      clearTimeout(deadline);
+      controller.signal.removeEventListener('abort', abort);
+    }
+  }
 }
 
-function renderMiyoushe(status, roles, settings) {
+function renderMiyoushe(status, roles, settings, region, canWrite) {
   const st = (status && (status.state || status.State)) || '';
   const stateText = ({ ok: '已登录', stored: '凭据已保存', needs_login: '需要重新登录' })[st] || '未登录';
   const uid = (status && (status.uid || status.Uid)) || '';
   const aid = (status && (status.aidMasked || status.AidMasked)) || '';
   const detail = (status && (status.detail || status.Detail)) || '';
-  let h = '<div class="metrics">'
+  let h = '<div class="mys-layout"><section class="mys-account"><div class="metrics">'
     + '<div class="metric"><div class="v">' + stateText + '</div><div class="k">凭据状态</div></div>'
-    + '<div class="metric"><div class="v">' + esc(aid || uid || '-') + '</div><div class="k">米游社 UID</div></div>'
+    + '<div class="metric"><div class="v">' + esc(aid || uid || '-') + '</div><div class="k">账号 UID</div></div>'
     + '<div class="metric"><div class="v num">' + ((roles && roles.count) || 0) + '</div><div class="k">原神角色</div></div>'
     + '</div>';
   if (detail) h += '<div class="dline" style="margin-top:10px"><span class="dk">详情</span><span class="dv">' + esc(detail) + '</span></div>';
 
   // 操作区
   h += '<div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap">'
-    + '<button class="uact-btn" id="myQrBtn">扫码登录</button>'
-    + '<button class="uact-btn" id="myImportBtn">从 BetterGI 导入</button>'
-    + '<button class="uact-btn" id="mySignBtn">立即签到</button>'
+    + '<button class="uact-btn" type="button" id="myQrBtn">登录方式</button>'
+    + (!hostedDeviceRoot && region === 'cn' && canWrite ? '<button class="uact-btn" type="button" id="myImportBtn">从 BetterGI 导入</button>' : '')
+    + (canWrite ? '<button class="uact-btn" type="button" id="mySignBtn">立即签到</button>' : '')
     + '</div>';
+  if (canWrite) h += '<span class="qguide mys-run-feedback" id="myRunFeedback" role="status"></span>';
 
   // 角色列表（用户要求：能切换、能设默认）
   const list = (roles && roles.roles) || [];
   if (list.length > 0) {
-    h += '<div class="sect-t" style="margin-top:18px">原神角色（点击设为默认）</div>';
+    h += '<div class="sect-t" style="margin-top:18px">原神角色</div>';
     h += '<div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">';
     for (const r of list) {
       const guid = r.gameUid || r.GameUid || '';
@@ -7902,7 +8258,7 @@ function renderMiyoushe(status, roles, settings) {
       h += '<div class="dline" style="align-items:center">'
         + '<span class="dv">' + esc(nick) + ' <span style="opacity:.6">Lv.' + lvl + ' · ' + esc(reg) + ' · ' + esc(guid) + '</span>'
         + (isDef ? ' <span class="badge-ok">默认</span>' : '') + '</span>'
-        + (isDef ? '' : '<button class="uact-btn" data-defrole="' + esc(guid) + '">设为默认</button>')
+        + (isDef || !canWrite ? '' : '<button class="uact-btn" type="button" data-defrole="' + esc(guid) + '">设为默认</button>')
         + '</div>';
     }
     h += '</div>';
@@ -7910,47 +8266,282 @@ function renderMiyoushe(status, roles, settings) {
     h += '<div class="pageempty" style="margin-top:14px">' + esc(roles.reason) + '</div>';
   }
 
-  return h + renderMiyousheSignSettings(settings);
+  return h + renderMiyousheSignSettings(settings, canWrite) + '<details id="mySignLog" class="mys-sign-log"><summary>' +
+    (region === 'cn' ? '签到与酒馆任务记录' : '签到记录') + '</summary><div></div></details></section><div class="mys-side">' +
+    renderMiyousheHistory(roles) + '<section class="mys-calendar"><header><h2>签到日历</h2>' +
+    (list.length ? '<button id="myCalOpen" class="uact-btn" type="button">查看本月</button>' : '') +
+    '</header><div id="myCalBody">' + (list.length ? '' : '暂无可查看的角色') + '</div></section></div></div>';
 }
 
-function renderMiyousheSignSettings(settings) {
+function renderMiyousheHistory(roles) {
+  const list = roles?.roles || [];
+  const roleOptions = list.map(r => {
+    const uid = r.gameUid || r.GameUid;
+    return '<option value="' + esc(uid) + '"' + (uid === roles.defaultRole || r.isDefault ? ' selected' : '') + '>' +
+      esc((r.nickname || r.Nickname || '角色') + ' · ' + uid) + '</option>';
+  }).join('');
+  return '<section class="mys-history"><header><h2>历史流水</h2><div class="mys-history-controls">' +
+    (list.length ? '<select id="myHistRole" aria-label="流水角色">' + roleOptions + '</select>' : '') +
+    '<select id="myHistYear" aria-label="流水年份" hidden></select><button class="uact-btn" type="button" id="myHistZoom" aria-expanded="false">放大</button></div></header>' +
+    '<div id="myHistPlot" aria-live="polite">' + (list.length ? '正在读取月度流水…' : '暂无可查看的角色') + '</div></section>';
+}
+
+function renderLedgerPlot(rows, year) {
+  const data = Array.from({length:12}, (_, i) => rows.find(row => row.month === year + '-' + String(i + 1).padStart(2, '0')));
+  const known = value => Number.isSafeInteger(value) && value >= 0;
+  const series = [{key:'primogems', label:'原石', color:'var(--accent)'}, {key:'mora', label:'摩拉', color:'var(--violet)'}];
+  const x = i => 62 + i * 40;
+  const compact = value => new Intl.NumberFormat('zh-CN', {notation:'compact', maximumFractionDigits:1}).format(value);
+  let graph = '<div class="mys-history-key"><span class="mys-gems">● 原石 · 左轴</span><span class="mys-mora">◆ 摩拉 · 右轴</span></div>' +
+    '<svg viewBox="0 0 564 220" tabindex="0" role="slider" aria-label="查看月份流水" aria-valuemin="1" aria-valuemax="12">';
+  for (let i = 0; i <= 4; i++) graph += '<path d="M62 ' + (18+i*41) + 'h440" stroke="var(--border)" fill="none"/>';
+  for (const [side, s] of series.entries()) {
+    const max = Math.max(1, ...data.map(row => known(row?.[s.key]) ? row[s.key] : 0));
+    const step = Math.pow(10, Math.floor(Math.log10(max)));
+    const top = Math.ceil(max / step) * step;
+    for (let i = 0; i <= 4; i+=2) graph += '<text x="' + (side ? 511 : 53) + '" y="' + (22+i*41) +
+      '" text-anchor="' + (side ? 'start' : 'end') + '" fill="' + s.color + '" font-size="12">' + compact(top*(1-i/4)) + '</text>';
+    let path = '', dots = '', joined = false;
+    data.forEach((row, i) => {
+      const value = row?.[s.key];
+      if (!known(value)) { joined = false; return; }
+      const y = 182 - 164*value/top;
+      path += (joined ? ' L' : ' M') + x(i) + ' ' + y;
+      dots += side ? '<path fill="' + s.color + '" d="M' + x(i) + ' ' + (y-4) + 'l4 4 -4 4 -4 -4z"/>' :
+        '<circle fill="' + s.color + '" cx="' + x(i) + '" cy="' + y + '" r="3.5"/>';
+      joined = true;
+    });
+    graph += '<path d="' + path + '" stroke="' + s.color + '" stroke-width="2.5" fill="none"/>' + dots;
+  }
+  data.forEach((_, i) => graph += '<text x="' + x(i) + '" y="206" text-anchor="middle" fill="currentColor" font-size="12">' + (i+1) + '月</text>');
+  graph += '<path data-cursor d="M0 12v174" stroke="currentColor" stroke-dasharray="3 4"/></svg><output></output>';
+  return {data, graph};
+}
+
+function wireMiyousheHistory(view, current) {
+  const role = $('myHistRole'), year = $('myHistYear'), plot = $('myHistPlot');
+  if (!role || !year || !plot) return;
+  let request = 0, rows = [];
+  const zoom = $('myHistZoom'), card = zoom.closest('section');
+  function toggleZoom(expand) {
+    card.classList.toggle('mys-zoom', expand);
+    zoom.textContent = expand ? '收起' : '放大';
+    zoom.setAttribute('aria-expanded', String(expand));
+  }
+  zoom.onclick = () => { toggleZoom(!card.classList.contains('mys-zoom')); zoom.focus(); };
+  card.onkeydown = event => { if (event.key === 'Escape') { toggleZoom(false); zoom.focus(); } };
+  const calendar = $('myCalBody'), open = $('myCalOpen');
+  let calendarOpen = false, calendarRequest = 0;
+  async function showCalendar() {
+    const sequence = ++calendarRequest, uid = role.value;
+    calendar.textContent = '正在读取签到日历…';
+    try {
+      const result = await miyousheJson(view, 'sign/calendar', {query:{uid}});
+      if (sequence !== calendarRequest || !current() || !calendarOpen) return;
+      calendar.innerHTML = renderSignCalendar(result);
+    } catch (e) { if (sequence === calendarRequest && current() && calendarOpen) calendar.textContent = '日历读取失败：' + e.message; }
+  }
+  open.onclick = () => {
+    calendarOpen = !calendarOpen;
+    open.textContent = calendarOpen ? '收起' : '查看本月';
+    if (calendarOpen) showCalendar();
+    else { calendarRequest++; calendar.replaceChildren(); }
+  };
+  function draw() {
+    const {data, graph} = renderLedgerPlot(rows, year.value);
+    plot.innerHTML = graph;
+    const svg = plot.querySelector('svg'), cursor = svg.querySelector('[data-cursor]'), output = plot.querySelector('output');
+    let selected;
+    function inspect(index) {
+      index = Math.max(0, Math.min(11, index));
+      if (selected === index) return;
+      selected = index;
+      const row = data[index], format = v => Number.isSafeInteger(v) && v >= 0 ? v.toLocaleString('zh-CN') : '暂无数据';
+      const text = year.value + '年' + (index+1) + '月 · 原石 ' + format(row?.primogems) + ' · 摩拉 ' + format(row?.mora);
+      output.textContent = text;
+      cursor.setAttribute('transform', 'translate(' + (62+index*40) + ' 0)');
+      svg.setAttribute('aria-valuenow', index+1);
+      svg.setAttribute('aria-valuetext', text);
+    }
+    svg.onpointerdown = svg.onpointermove = event => {
+      const matrix = svg.getScreenCTM();
+      if (matrix) inspect(Math.round((new DOMPoint(event.clientX,event.clientY).matrixTransform(matrix.inverse()).x-62)/40));
+    };
+    svg.onkeydown = event => {
+      if (!['ArrowRight','ArrowLeft','Home','End'].includes(event.key)) return;
+      event.preventDefault();
+      inspect(event.key === 'Home' ? 0 : event.key === 'End' ? 11 : selected + (event.key === 'ArrowRight' ? 1 : -1));
+    };
+    inspect(Math.max(0, data.findLastIndex(Boolean)));
+  }
+  year.onchange = draw;
+  role.onchange = async () => {
+    const sequence = ++request, uid = role.value;
+    if (calendarOpen) showCalendar();
+    year.hidden = true;
+    plot.textContent = '正在读取月度流水…';
+    try {
+      const result = await miyousheJson(view, 'history', {query:{uid}});
+      if (!current() || sequence !== request) return;
+      rows = (result.months || []).filter(row => /^\d{4}-(0[1-9]|1[0-2])$/.test(row.month));
+      if (!rows.length) { plot.textContent = '此角色暂无已保存的月度流水'; return; }
+      const years = [...new Set(rows.map(row => row.month.slice(0,4)))].sort().reverse();
+      year.innerHTML = years.map(y => '<option value="' + y + '">' + y + ' 年</option>').join('');
+      year.hidden = false;
+      draw();
+    } catch (e) { if (current() && sequence === request) plot.textContent = '历史流水读取失败：' + e.message; }
+  };
+  role.onchange();
+}
+
+function renderSignCalendar(model) {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(model.month)) return '本月签到日历暂不可用';
+  const [year, month] = model.month.split('-').map(Number);
+  const start = new Date(Date.UTC(year, month-1, 1)), days = new Date(Date.UTC(year,month,0)).getUTCDate();
+  const today = model.today?.startsWith(model.month+'-') ? Number(model.today.slice(-2)) : 0;
+  const dates = new Set(model.signedDates || []), total = model.signedDays;
+  const signedToday = model.isSignedToday;
+  if (signedToday === true && today) dates.add(model.today);
+  let html = '<div class="mys-cal-month"><strong>' + year + ' 年 ' + month + ' 月</strong><span>' +
+    (Number.isInteger(total) ? '累计签到 ' + total + ' 天' : '累计天数待确认') + '</span></div><div class="mys-cal-grid">';
+  for (const week of '一二三四五六日') html += '<span class="mys-cal-dow">周' + week + '</span>';
+  for (let i=0; i<(start.getUTCDay()+6)%7; i++) html += '<span></span>';
+  for (let day=1; day<=days; day++) {
+    const date = model.month+'-'+String(day).padStart(2,'0'), done = dates.has(date);
+    const index = today && day >= today && Number.isInteger(total) && typeof signedToday === 'boolean'
+      ? total - (signedToday ? 1 : 0) + day - today : -1;
+    const reward = model.rewards?.[index], desc = [date, done ? '已签到' : '', reward ? (done ? '' : '预计')+reward.name+' ×'+reward.count : ''].filter(Boolean).join(' ');
+    let icon = '';
+    if (reward) {
+      try { const url = new URL(reward.icon); if (url.protocol==='https:' && /(^|\.)(hoyoverse\.com|mihoyo\.com|miyoushe\.com|hoyolab\.com)$/.test(url.hostname))
+        icon = '<img src="'+esc(url.href)+'" alt="'+esc(reward.name)+'" loading="lazy" referrerpolicy="no-referrer">'; } catch {}
+    }
+    html += '<figure class="mys-cal-cell" aria-label="'+esc(desc)+'" title="'+esc(desc)+'"><div class="mys-cal-day'+(done?' done':'')+(day===today?' today':'')+'">'+
+      (reward ? (icon || '<small>'+esc(reward.name)+'</small>')+'<small>×'+esc(reward.count)+'</small>' : '')+'</div><figcaption'+(day===today?' aria-current="date"':'')+'>'+day+'</figcaption></figure>';
+  }
+  return html+'</div><p class="qguide">✓ 已签到　·　后续奖励按连续签到预计</p>';
+}
+
+function miyousheSignState(item) { return item.state ?? item.State ?? ''; }
+
+function renderMiyousheSignItems(items) {
+  const labels = {forum:'酒馆签到',read:'酒馆浏览',like:'酒馆点赞',share:'酒馆分享',all:'整批任务',
+    hk4e:'原神',hkrpg:'崩坏：星穹铁道',bh3:'崩坏3',bh2:'崩坏学园2',nap:'绝区零'};
+  const states = {success:'成功',already:'今日已完成',failed:'失败',needs_login:'需要重新登录',risk:'需要验证',
+    skipped:'已跳过',queued:'未执行',unverified:'完成状态待确认',cancelled:'已取消'};
+  return items.map(item => {
+    const id = item.taskId ?? item.TaskId ?? '', state = miyousheSignState(item);
+    const date = new Date(item.tsMs ?? item.TsMs);
+    const detail = [Number.isFinite(date.getTime()) ? date.toLocaleString('zh-CN',{hour12:false}) : '',
+      item.detail ?? item.Detail].filter(Boolean).join('　');
+    return '<div class="mys-sign-row"><strong>' + esc(labels[id.split(/[@_]/)[0]] || id) + ' · ' +
+      esc(states[state] || state || '状态待确认') + '</strong><small>' + esc(detail) + '</small></div>';
+  }).join('') || '暂无执行记录';
+}
+
+function miyousheSignSummary(items) {
+  const states = items.map(miyousheSignState);
+  if (states.every(state => state === 'queued')) return '已有签到在执行，本次未执行';
+  const completed = states.filter(state => state === 'success' || state === 'already').length;
+  const skipped = states.filter(state => state === 'skipped').length;
+  return `成功或今日已完成 ${completed} 项，跳过 ${skipped} 项，未确认完成 ${states.length - completed - skipped} 项`;
+}
+
+function waitMiyousheSign(delay, signal) {
+  return new Promise(resolve => {
+    if (signal.aborted) { resolve(false); return; }
+    const cancel = () => { clearTimeout(timer); resolve(false); };
+    const timer = setTimeout(() => { signal.removeEventListener('abort', cancel); resolve(true); }, delay);
+    signal.addEventListener('abort', cancel, {once:true});
+  });
+}
+
+function wireMiyousheSignLog(view, current) {
+  const logs = $('mySignLog'), body = logs.querySelector('div');
+  let reading = 0, tracking = false;
+  const read = query => miyousheJson(view, 'sign/logs', {query:{limit:30, ...query}, timeout:7000});
+  logs.ontoggle = async () => {
+    const request = ++reading;
+    if (!logs.open || tracking) return;
+    body.textContent = '读取中…';
+    try {
+      const {items = []} = await read();
+      if (current() && request === reading) body.innerHTML = renderMiyousheSignItems(items);
+    } catch (e) { if (current() && request === reading) body.textContent = '记录读取失败：' + e.message; }
+  };
+  return async (batchId, feedback) => {
+    tracking = true;
+    reading++;
+    logs.open = true;
+    body.textContent = '后台签到处理中…';
+    try {
+      for (const delay of [1200, 2500, 4500, 7000, 9500, 12000, 15000, 18000, 20000]) {
+        if (!await waitMiyousheSign(delay, view.controller.signal) || !current()) return;
+        if (document.hidden) break;
+        let reply;
+        try { reply = await read({batchId}); } catch { continue; }
+        if (!current()) return;
+        const items = (reply.items || []).filter(item => (item.batchId ?? item.BatchId) === batchId);
+        if (!items.length) continue;
+        body.innerHTML = renderMiyousheSignItems(items);
+        feedback.textContent = miyousheSignSummary(items);
+        return;
+      }
+      if (!current()) return;
+      body.textContent = '暂未收到此批执行结果。重新展开记录可刷新。';
+      feedback.textContent = '已提交后台签到，结果待确认';
+    } finally {
+      tracking = false;
+    }
+  };
+}
+
+function renderMiyousheSignSettings(settings, canWrite) {
   let h = '<div class="sect-t">自动签到</div>';
   if (!settings || !settings.ok)
     return h + '<div class="pageempty">' + esc(settings?.error || '读取签到设置失败') + '</div>';
 
+  const disabled = canWrite ? '' : ' disabled';
   h += '<form id="mySignSettings" class="mys-sign-settings">'
-    + '<label><input id="mySignGlobal" type="checkbox"' + (settings.globalEnabled ? ' checked' : '') + '> 自动签到总开关</label>'
-    + '<label><input id="mySignAccount" type="checkbox"' + (settings.accountEnabled ? ' checked' : '') + '> 此账号参与自动签到</label>'
-    + '<label>每日签到时间（主程序本地时间，所有账号共用） <input id="mySignTime" type="time" required value="' + esc(settings.time) + '"></label>'
-    + '<fieldset><legend>此账号的签到项目</legend>';
-  for (const project of settings.projects || [])
-    h += '<label><input type="checkbox" name="myProject" value="' + esc(project.id) + '"'
-      + (project.enabled ? ' checked' : '') + '> ' + esc(project.name) + '</label>';
-  return h + '</fieldset><div class="uact"><button class="uact-btn" type="submit">保存设置</button>'
-    + '<span id="mySignFeedback" class="qguide" role="status"></span></div></form>';
+    + '<label><input id="mySignGlobal" type="checkbox"' + disabled + (settings.globalEnabled ? ' checked' : '') + '> 自动签到总开关</label>'
+    + '<label><input id="mySignAccount" type="checkbox"' + disabled + (settings.accountEnabled ? ' checked' : '') + '> 此账号参与自动签到</label>'
+    + '<label>每日签到时间（主程序本地时间，所有账号共用） <input id="mySignTime" type="time" required' + disabled + ' value="' + esc(settings.time) + '"></label>';
+  const projects = settings.projects || [];
+  for (const [title, items] of [
+    ['游戏签到项目', projects.filter(project => project.kind !== 'community')],
+    ['酒馆任务（手动签到时执行）', projects.filter(project => project.kind === 'community')]
+  ]) {
+    if (!items.length) continue;
+    h += '<fieldset><legend>' + title + '</legend>';
+    for (const project of items)
+      h += '<label><input type="checkbox" name="myProject" value="' + esc(project.id) + '"' + disabled +
+        (project.enabled ? ' checked' : '') + '> ' + esc(project.name) + '</label>';
+    h += '</fieldset>';
+  }
+  return h + (canWrite ? '<div class="uact"><button class="uact-btn" type="submit">保存设置</button>' +
+    '<span id="mySignFeedback" class="qguide" role="status"></span></div>' : '') + '</form>';
 }
 
-function wireMiyoushe(u, settings, current) {
+function wireMiyoushe(u, view, settings, current, trackSign) {
   const form = $('mySignSettings');
-  if (form) form.onsubmit = async event => {
+  if (form && workspaceCanWrite(u)) form.onsubmit = async event => {
     event.preventDefault();
     const button = form.querySelector('button[type=submit]');
     const feedback = $('mySignFeedback');
-    const selected = [...form.querySelectorAll('input[name=myProject]:checked')].map(box => box.value);
-    const oldSelected = settings.projects.filter(project => project.enabled).map(project => project.id);
-    const payload = { account: u.user };
+    const selected = [...form.querySelectorAll('input[name=myProject]:checked')].map(box => box.value).sort();
+    const oldSelected = (settings.projects || []).filter(project => project.enabled).map(project => project.id).sort();
+    const payload = {};
     if ($('mySignGlobal').checked !== settings.globalEnabled) payload.globalSignEnabled = $('mySignGlobal').checked;
     if ($('mySignAccount').checked !== settings.accountEnabled) payload.accountSignEnabled = $('mySignAccount').checked;
     if ($('mySignTime').value !== settings.time) payload.signTime = $('mySignTime').value;
     if (selected.join('|') !== oldSelected.join('|')) payload.signProjects = selected;
-    if (Object.keys(payload).length === 1) { feedback.textContent = '没有修改'; return; }
+    if (Object.keys(payload).length === 0) { feedback.textContent = '没有修改'; return; }
 
     const controls = [...form.querySelectorAll('input'), button];
     controls.forEach(control => { control.disabled = true; });
     feedback.textContent = '保存中…';
     try {
-      const result = await miyousheJson('/api/miyoushe/sign/settings', payload);
-      if (!result.ok) throw new Error(result.error || '保存失败');
+      const result = await miyousheJson(view, 'sign/settings', {body:payload});
       if (!current()) return;
       settings = result;
       $('mySignGlobal').checked = result.globalEnabled;
@@ -7967,49 +8558,45 @@ function wireMiyoushe(u, settings, current) {
     }
   };
   const qr = $('myQrBtn');
-  if (qr) qr.onclick = () => { location.hash = '#/'; alert('扫码登录请在主程序「数据中心 → 米游社」点「扫码登录」，或使用下方「一键导入」。'); };
+  if (qr) qr.onclick = () => alert(view.region === 'cn' ? '在电脑端打开米游社插件，使用国服扫码登录。' :
+    '在电脑端打开 HoYoLAB 插件，使用国际服网页登录。');
 
   const imp = $('myImportBtn');
   if (imp) imp.onclick = async () => {
-    const p = prompt('输入 BetterGI 目录或配置 JSON 路径（留空则尝试上次导入路径或账号绑定路径）', '');
+    const p = prompt('输入本机 BetterGI 目录或配置 JSON 的绝对路径（留空则使用所选账号的绑定路径）', '');
     if (p === null) return;
     try {
-      const r = await fetch('/api/miyoushe/import', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ account: u.user, path: p, verify: true }),
-      });
-      const d = await r.json();
-      alert(d.ok ? ('导入成功 ' + (d.okCount || 0) + ' 项（来源 ' + (d.sourceKind || '?') + '）') : ('导入失败：' + (d.detail || d.error || '未知')));
-      loadMiyoushe(u);
-    } catch (e) { alert('导入出错：' + e.message); }
+      const d = await miyousheJson(view, 'import', {body:{path:p, verify:true}});
+      if (!current()) return;
+      alert('导入成功 ' + (d.okCount ?? d.OkCount ?? 0) + ' 项');
+      loadMiyoushe(u, view.region);
+    } catch (e) { if (current()) alert('导入失败：' + e.message); }
   };
 
   const sign = $('mySignBtn');
   if (sign) sign.onclick = async () => {
-    if (!confirm('现在为该账号执行签到？')) return;
+    if (sign.disabled || !confirm('现在为该账号执行「' + miyousheRegionLabels[view.region] + '」签到？')) return;
+    const feedback = $('myRunFeedback');
+    sign.disabled = true;
+    feedback.textContent = '正在提交…';
     try {
-      const r = await fetch('/api/miyoushe/sign/run?user=' + encodeURIComponent(u.user), { method: 'POST' });
-      const d = await r.json();
+      const d = await miyousheJson(view, 'sign/run', {body:{background:true}, timeout:10000});
       if (!current()) return;
-      const done = (d.items || []).filter(item => ['success', 'already'].includes(item.state || item.State)).length;
-      const failed = (d.items || []).filter(item => ['failed', 'risk', 'needs_login', 'queued'].includes(item.state || item.State)).length;
-      alert(d.ok ? ('完成 ' + done + ' 项，未完成 ' + failed + ' 项') : ('失败：' + (d.error || '未知')));
-      loadMiyoushe(u);
-    } catch (e) { alert('签到出错：' + e.message); }
+      if (d.accepted !== true || typeof d.batchId !== 'string' || !d.batchId)
+        throw new Error('未收到有效的签到批次回执');
+      feedback.textContent = '已提交后台签到，正在等待执行结果…';
+      await trackSign(d.batchId, feedback);
+    } catch (e) { if (current()) feedback.textContent = '无法确认签到申请：' + e.message; }
+    finally { if (current()) sign.disabled = false; }
   };
 
-  document.querySelectorAll('[data-defrole]').forEach(btn => {
+  $('miyousheBody').querySelectorAll('[data-defrole]').forEach(btn => {
     btn.onclick = async () => {
       const uid = btn.getAttribute('data-defrole');
       try {
-        const r = await fetch('/api/miyoushe/roles', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ account: u.user, gameUid: uid }),
-        });
-        const d = await r.json();
-        if (!current()) return;
-        if (d.ok) { loadMiyoushe(u); } else { alert('设置失败：' + (d.error || '未知')); }
-      } catch (e) { alert('请求出错：' + e.message); }
+        await miyousheJson(view, 'roles', {body:{gameUid:uid}});
+        if (current()) loadMiyoushe(u, view.region);
+      } catch (e) { if (current()) alert('设置失败：' + e.message); }
     };
   });
 }
@@ -8028,11 +8615,732 @@ function showOverview() {
   loadUsers();
 }
 
+const quickActions = {
+  targets: [], rows: [], page: null, refresh: 0, dialog: 0, editor: null, copy: null, run: null
+};
+
+async function quickActionRequest(path = '', body, signal) {
+  const options = {cache:'no-store', signal};
+  if (body !== undefined) Object.assign(options, {method:'POST',
+    headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  const response = await workspaceFetch('/api/workbench' + path, options);
+  const data = await response.json().catch(() => null);
+  if (!response.ok || data?.ok !== true && data?.finished !== true)
+    throw new Error(data?.message || data?.error || '无法读取电脑端快捷动作');
+  return data;
+}
+
+function setQuickActionStatus(id, message = '', error = false) {
+  const status = $(id);
+  status.textContent = message;
+  status.dataset.error = String(error);
+}
+
+function quickActionButton(text, click) {
+  const button = document.createElement('button');
+  button.textContent = text;
+  button.className = 'hbtn';
+  button.type = 'button';
+  button.onclick = click;
+  return button;
+}
+
+function renderQuickActions() {
+  const labels = new Map(quickActions.targets.map(target => [target.id, target.name || target.user]));
+  $('quickActionNew').hidden = !quickActions.targets.some(target => target.canControl);
+  $('quickActionsList').replaceChildren(...quickActions.rows.map(action => {
+    const row = document.createElement('li');
+    row.className = 'quick-action-item';
+    const title = document.createElement('div');
+    const name = document.createElement('strong');
+    name.textContent = action.name;
+    const detail = document.createElement('small');
+    const targets = (action.targetIds || [action.accountId]).map(id => labels.get(id)).filter(Boolean);
+    detail.textContent = [action.summary, targets.join('、')].filter(Boolean).join(' · ');
+    title.append(name, detail);
+    const buttons = document.createElement('div');
+    buttons.className = 'quick-action-buttons';
+    const writable = action.canControl ?? quickActions.targets.some(target => target.id === action.accountId && target.canControl);
+    const run = quickActionButton('执行', () => startQuickAction(action));
+    run.disabled = !!quickActions.run;
+    if (writable) buttons.append(run);
+    buttons.append(quickActionButton(writable ? '编辑' : '查看', () => openQuickActionEditor(action, writable)));
+    if (writable) buttons.append(quickActionButton('复制', () => openQuickActionCopy(action)),
+      quickActionButton('删除', () => deleteQuickAction(action)));
+    row.append(title, buttons);
+    return row;
+  }));
+}
+
+async function refreshQuickActions(keepStatus = false) {
+  const page = quickActions.page;
+  const refresh = ++quickActions.refresh;
+  if (!page) return;
+  if (!keepStatus && !quickActions.run) setQuickActionStatus('quickActionsStatus', '正在读取快捷动作…');
+  try {
+    const list = await quickActionRequest('', undefined, page.signal);
+    if (page !== quickActions.page || refresh !== quickActions.refresh) return;
+    quickActions.targets = list.actionTargets || list.accounts || [];
+    quickActions.rows = list.actions || [];
+    renderQuickActions();
+    if (!keepStatus && !quickActions.run)
+      setQuickActionStatus('quickActionsStatus', quickActions.rows.length ? '' : '暂无快捷动作');
+  } catch (error) {
+    if (page === quickActions.page && refresh === quickActions.refresh)
+      setQuickActionStatus('quickActionsStatus', error.message, true);
+  }
+}
+
+function showQuickActions() {
+  hideRemoteUi();
+  hideFuncPages();
+  document.body.classList.add('page-func');
+  document.title = '快捷动作 · SoulLink';
+  syncWorkspace('actions', users.find(user => user.id === workspaceAccountId) || users[0]);
+  $('quickActionsPage').hidden = false;
+  quickActions.page = new AbortController();
+  renderQuickActions();
+  void refreshQuickActions();
+  if (quickActions.run?.id) void pollQuickAction(quickActions.run, quickActions.page);
+}
+
+function stopQuickActions() {
+  if (!quickActions.page) return;
+  quickActions.page.abort();
+  quickActions.page = null;
+  quickActions.dialog++;
+  if ($('quickActionDialog').open) $('quickActionDialog').close();
+}
+
+function quickActionOptions(select, targets, current = '') {
+  select.replaceChildren(...targets.map(target => new Option(target.name || target.user || target.id, target.id)));
+  if (!targets.some(target => target.id === current) && current) select.add(new Option(current, current));
+  if (current) select.value = current;
+}
+
+function newQuickActionStep(accountId = '') {
+  return {accountId, name:'', exePath:'', arguments:'', kind:0, delaySeconds:0,
+    stopBgiFirst:true, closeGenshin:false, stopWaitSeconds:2, bgiQueueMode:0, resumeAfterPreempt:false};
+}
+
+function readQuickActionSteps() {
+  return [...$('quickActionSteps').children].map(group => Object.fromEntries(
+    [...group.querySelectorAll('[data-field]')].map(field => [field.dataset.field,
+      field.type === 'checkbox' ? field.checked : field.type === 'number' ? field.valueAsNumber :
+        ['kind','bgiQueueMode'].includes(field.dataset.field) ? Number(field.value) : field.value])));
+}
+
+function renderQuickActionSteps(tasks) {
+  const edit = quickActions.editor;
+  const batch = edit.isBatch || tasks.length > 1;
+  $('quickActionOwnerLabel').hidden = !batch;
+  const owner = $('quickActionOwner');
+  owner.disabled = !edit.writable || !batch;
+  const targets = quickActions.targets.filter(target => !edit.writable || target.canControl);
+  quickActionOptions(owner, targets, edit.owner || tasks[0].accountId);
+  const groups = tasks.map((task, index) => {
+    const group = $('quickActionStepTemplate').content.firstElementChild.cloneNode(true);
+    group.querySelector('legend').textContent = batch ? '任务 ' + (index + 1) : '任务';
+    group.querySelector('[data-order]').hidden = !edit.writable || !batch;
+    group.querySelector('[data-step-name]').hidden = !batch;
+    group.querySelector('[data-move="-1"]').disabled = index === 0;
+    group.querySelector('[data-move="1"]').disabled = index === tasks.length - 1;
+    group.querySelector('[data-remove]').disabled = tasks.length === 1;
+    for (const button of group.querySelectorAll('[data-move], [data-remove]')) button.onclick = () => {
+      const draft = readQuickActionSteps();
+      edit.owner = owner.value;
+      const [moved] = draft.splice(index, 1);
+      if (button.dataset.move) draft.splice(index + Number(button.dataset.move), 0, moved);
+      renderQuickActionSteps(draft);
+      const nextIndex = Math.min(draft.length - 1, index + Number(button.dataset.move || 0));
+      $('quickActionSteps').children[nextIndex]?.querySelector('[data-field="accountId"]').focus();
+    };
+    for (const field of group.querySelectorAll('[data-field]')) {
+      field.disabled = !edit.writable;
+      const key = field.dataset.field;
+      if (key === 'accountId') quickActionOptions(field, targets, task.accountId);
+      else if (field.type === 'checkbox') field.checked = !!task[key];
+      else {
+        if (key === 'bgiQueueMode' && task[key] === 1) field.add(new Option('加入茶包队列', '1'));
+        if (key === 'bgiQueueMode' && task[key] === 3) field.add(new Option('当前配置组后执行', '3'));
+        field.value = task[key] ?? '';
+      }
+    }
+    const field = key => group.querySelector('[data-field="' + key + '"]');
+    const update = () => {
+      const launch = field('kind').value === '0' && field('bgiQueueMode').value === '0';
+      const prepare = launch && field('stopBgiFirst').checked;
+      field('exePath').required = batch || field('accountId').value === 'primary-session' || field('kind').value !== '1';
+      field('arguments').closest('label').hidden = field('kind').value === '1';
+      field('stopBgiFirst').closest('label').hidden = !launch;
+      field('closeGenshin').closest('label').hidden = !prepare;
+      const stopWait = field('stopWaitSeconds');
+      stopWait.closest('label').hidden = !prepare;
+      stopWait.required = prepare;
+      if (!prepare && !stopWait.validity.valid) stopWait.value = '2';
+      if (!prepare && !stopWait.value) stopWait.value = '2';
+      group.querySelector('[data-resume]').hidden = !field('resumeAfterPreempt').checked;
+    };
+    group.onchange = update;
+    update();
+    return group;
+  });
+  $('quickActionSteps').replaceChildren(...groups);
+}
+
+function showQuickActionDialog(title, isCopy) {
+  $('quickActionDialogTitle').textContent = title;
+  $('quickActionForm').hidden = isCopy;
+  $('quickActionCopyForm').hidden = !isCopy;
+  setQuickActionStatus('quickActionDialogStatus');
+  $('quickActionDialog').showModal();
+}
+
+async function openQuickActionEditor(action = null, writable = true) {
+  const page = quickActions.page;
+  const dialog = ++quickActions.dialog;
+  try {
+    const data = action ? await quickActionRequest('/item?' + new URLSearchParams({kind:'action', id:action.id}),
+      undefined, page?.signal) : null;
+    if (dialog !== quickActions.dialog || page !== quickActions.page) return;
+    const item = data?.item;
+    const owner = action?.accountId || '';
+    const defaultTarget = quickActions.targets.find(target => target.canControl)?.id || '';
+    const tasks = item?.steps || [item ? {...item, accountId:owner} : newQuickActionStep(defaultTarget)];
+    quickActions.editor = {action, writable, owner, isBatch:!!item?.steps?.length, revision:data?.revision};
+    $('quickActionName').value = item?.name || '';
+    $('quickActionName').disabled = !writable;
+    $('quickActionAddStep').hidden = $('quickActionSave').hidden = !writable;
+    $('quickActionSave').disabled = false;
+    renderQuickActionSteps(tasks);
+    showQuickActionDialog(action ? writable ? '编辑快捷动作' : '查看快捷动作' : '新建快捷动作', false);
+    if (writable) $('quickActionName').focus();
+  } catch (error) {
+    if (dialog === quickActions.dialog) setQuickActionStatus('quickActionsStatus', error.message, true);
+  }
+}
+
+async function saveQuickAction(event) {
+  event.preventDefault();
+  const edit = quickActions.editor;
+  const button = $('quickActionSave');
+  if (!edit?.writable || button.disabled) return;
+  const tasks = readQuickActionSteps();
+  const batch = edit.isBatch || tasks.length > 1;
+  const name = $('quickActionName').value.trim();
+  const accountId = batch ? $('quickActionOwner').value : tasks[0].accountId;
+  const item = batch ? {name, steps:tasks} : {...tasks[0], name};
+  const page = quickActions.page;
+  const dialog = quickActions.dialog;
+  button.disabled = true;
+  try {
+    const result = await quickActionRequest('/save', {kind:'action', id:edit.action?.id,
+      accountId, revision:edit.revision, item}, page?.signal);
+    if (dialog !== quickActions.dialog) return;
+    $('quickActionDialog').close();
+    setQuickActionStatus('quickActionsStatus', result.message);
+    void refreshQuickActions(true);
+  } catch (error) {
+    if (dialog === quickActions.dialog) setQuickActionStatus('quickActionDialogStatus', error.message, true);
+  } finally { if (dialog === quickActions.dialog) button.disabled = false; }
+}
+
+async function openQuickActionCopy(action) {
+  const page = quickActions.page;
+  const dialog = ++quickActions.dialog;
+  try {
+    const preview = await quickActionRequest('/copy?' + new URLSearchParams({kind:'action', id:action.id}),
+      undefined, page?.signal);
+    if (dialog !== quickActions.dialog || page !== quickActions.page) return;
+    quickActions.copy = {action, preview};
+    const label = $('quickActionCopyConfirmLabel');
+    const confirm = $('quickActionCopyConfirm');
+    label.hidden = !preview.multipleSessions;
+    confirm.checked = false;
+    confirm.required = !!preview.multipleSessions;
+    $('quickActionCopySave').disabled = !preview.targets?.length;
+    quickActionOptions($('quickActionCopyTarget'), preview.targets || []);
+    showQuickActionDialog('复制快捷动作', true);
+    const names = (preview.sessions || []).map(session => session.name || session.user).join('、');
+    setQuickActionStatus('quickActionDialogStatus', names ? '原会话　' + names : '');
+  } catch (error) {
+    if (dialog === quickActions.dialog) setQuickActionStatus('quickActionsStatus', error.message, true);
+  }
+}
+
+async function copyQuickAction(event) {
+  event.preventDefault();
+  const copy = quickActions.copy;
+  const button = $('quickActionCopySave');
+  if (!copy || button.disabled) return;
+  const dialog = quickActions.dialog;
+  button.disabled = true;
+  try {
+    const result = await quickActionRequest('/copy', {kind:'action', id:copy.action.id,
+      accountId:$('quickActionCopyTarget').value, revision:copy.preview.revision,
+      confirmMultiple:$('quickActionCopyConfirm').checked}, quickActions.page?.signal);
+    if (dialog !== quickActions.dialog) return;
+    $('quickActionDialog').close();
+    setQuickActionStatus('quickActionsStatus', result.message);
+    void refreshQuickActions(true);
+  } catch (error) {
+    if (dialog === quickActions.dialog) setQuickActionStatus('quickActionDialogStatus', error.message, true);
+  } finally { if (dialog === quickActions.dialog) button.disabled = false; }
+}
+
+async function deleteQuickAction(action) {
+  const page = quickActions.page;
+  try {
+    const key = {kind:'action', id:action.id};
+    const detail = await quickActionRequest('/item?' + new URLSearchParams(key), undefined, page?.signal);
+    if (page !== quickActions.page || !window.confirm('删除「' + detail.item.name + '」？')) return;
+    const result = await quickActionRequest('/delete', {...key, accountId:action.accountId,
+      revision:detail.revision}, page?.signal);
+    if (page !== quickActions.page) return;
+    setQuickActionStatus('quickActionsStatus', result.message);
+    void refreshQuickActions(true);
+  } catch (error) {
+    if (page === quickActions.page) setQuickActionStatus('quickActionsStatus', error.message, true);
+  }
+}
+
+async function startQuickAction(action) {
+  if (quickActions.run) return;
+  const page = quickActions.page;
+  const run = {id:'', action};
+  quickActions.run = run;
+  renderQuickActions();
+  setQuickActionStatus('quickActionsStatus', '正在执行「' + action.name + '」…');
+  try {
+    const result = await quickActionRequest('/run', {kind:'action', id:action.id, accountId:action.accountId});
+    run.id = result.runId;
+    if (quickActions.page) void pollQuickAction(run, quickActions.page);
+  } catch (error) {
+    quickActions.run = null;
+    if (quickActions.page) {
+      renderQuickActions();
+      setQuickActionStatus('quickActionsStatus', error.message, true);
+    }
+  }
+}
+
+async function pollQuickAction(run, page) {
+  if (quickActions.run !== run || quickActions.page !== page || page.signal.aborted) return;
+  try {
+    const result = await quickActionRequest('/run?' + new URLSearchParams({id:run.id}), undefined, page.signal);
+    if (quickActions.page !== page) return;
+    if (!result.finished) {
+      setTimeout(() => void pollQuickAction(run, page), 1000);
+      return;
+    }
+    quickActions.run = null;
+    renderQuickActions();
+    setQuickActionStatus('quickActionsStatus', [run.action.name, result.message, ...(result.steps || [])].join('\n'), !result.ok);
+  } catch (error) {
+    if (quickActions.page !== page) return;
+    quickActions.run = null;
+    renderQuickActions();
+    setQuickActionStatus('quickActionsStatus', error.message, true);
+  }
+}
+
+$('quickActionsRefresh').onclick = () => void refreshQuickActions();
+$('quickActionNew').onclick = () => void openQuickActionEditor();
+$('quickActionClose').onclick = () => $('quickActionDialog').close();
+$('quickActionForm').onsubmit = saveQuickAction;
+$('quickActionCopyForm').onsubmit = copyQuickAction;
+$('quickActionDialog').onclose = () => { quickActions.dialog++; quickActions.editor = quickActions.copy = null; };
+$('quickActionAddStep').onclick = () => {
+  const edit = quickActions.editor;
+  if (!edit?.writable) return;
+  const draft = readQuickActionSteps();
+  edit.owner = draft.length > 1 || edit.isBatch ? $('quickActionOwner').value : draft[0].accountId;
+  draft.push(newQuickActionStep(draft.at(-1).accountId));
+  renderQuickActionSteps(draft);
+  $('quickActionSteps').lastElementChild.querySelector('[data-field="accountId"]').focus();
+};
+
+// BGI_TRUST_PANEL_START
+function createBgiTrustPanel(panel, request) {
+  const fields = Object.fromEntries([...panel.querySelectorAll('[data-bgi-trust]')].map(field => [field.dataset.bgiTrust, field]));
+  const statusNames = {queued:'等待电脑接收', running:'正在更新', success:'已完成', failed:'更新失败', expired:'已过期'};
+  const idPattern = /^[a-f0-9]{32}$/i;
+  const targetPattern = /^[A-Za-z0-9_-]{1,128}$/;
+  let scope = null, owner = null, grants = [], jobs = [], busy = false, revision = 0;
+
+  function status(message = '', error = false) {
+    fields.status.textContent = message;
+    fields.status.dataset.error = String(error);
+  }
+
+  function updateRecipientTarget() {
+    const selected = grants.find(grant => !grant.canManage && grant.id === fields.grant.value);
+    const wildcard = selected?.target === '*';
+    fields.targetField.hidden = !wildcard;
+    fields.target.required = wildcard;
+    fields.target.disabled = !wildcard;
+  }
+
+  function render() {
+    const owned = owner ? grants.filter(grant => grant.canManage && grant.device === owner.device && grant.target === owner.target) : [];
+    const received = grants.filter(grant => !grant.canManage);
+    panel.hidden = !scope || (!owner && !received.length);
+    fields.refresh.disabled = busy;
+    fields.owner.hidden = !owner;
+    fields.ownerTitle.textContent = owner ? '授权更新 · ' + owner.label : '';
+    fields.owner.querySelector('button').disabled = busy;
+    fields.owned.replaceChildren(...owned.map(grant => {
+      const row = document.createElement('li');
+      const name = document.createElement('span');
+      name.textContent = grant.username;
+      const button = document.createElement('button');
+      button.className = fields.refresh.className;
+      button.type = 'button';
+      button.textContent = '撤销';
+      button.setAttribute('aria-label', '撤销 ' + grant.username + ' 的授权');
+      button.disabled = busy;
+      button.onclick = () => {
+        if (owner?.device !== grant.device || owner.target !== grant.target || !window.confirm('撤销「' + grant.username + '」的更新授权？')) return;
+        void mutate('revoke/' + grant.id, {}, '已撤销 ' + grant.username + ' 的授权。');
+      };
+      row.append(name, button);
+      return row;
+    }));
+    const old = fields.grant.value;
+    fields.grant.replaceChildren(...received.map(grant =>
+      new Option([grant.deviceName || grant.device, grant.label || grant.target, grant.owner].join(' · '), grant.id)));
+    if (received.some(grant => grant.id === old)) fields.grant.value = old;
+    else fields.target.value = '';
+    fields.recipient.hidden = !received.length;
+    fields.recipient.querySelector('button').disabled = busy;
+    updateRecipientTarget();
+    const history = jobs.flatMap(job => {
+      const grant = received.find(item => item.device === job.device && (item.target === job.target || item.target === '*')) ||
+        owned.find(item => item.device === job.device && item.target === job.target);
+      if (!grant) return [];
+      const row = document.createElement('li');
+      const content = document.createElement('span');
+      const label = grant.target === '*' ? job.target : grant.label || job.target;
+      content.textContent = [grant.deviceName || job.device, label, job.version, statusNames[job.state] || '状态待确认',
+        job.message].filter(Boolean).join(' · ');
+      row.append(content);
+      return [row];
+    });
+    fields.history.hidden = !history.length;
+    fields.jobs.replaceChildren(...history);
+  }
+
+  async function reload(keepStatus = false) {
+    const current = scope;
+    if (!current) return;
+    const number = ++revision;
+    try {
+      const data = await request('bgi-trust/list', {signal:current.signal});
+      if (scope !== current || number !== revision) return;
+      grants = (Array.isArray(data.grants) ? data.grants : []).filter(grant => idPattern.test(grant?.id || '') &&
+        idPattern.test(grant.device || '') && (grant.target === '*' || targetPattern.test(grant.target || '')));
+      render();
+      const result = await request('bgi-trust/jobs', {signal:current.signal});
+      if (scope !== current || number !== revision) return;
+      jobs = Array.isArray(result.jobs) ? result.jobs : [];
+      if (!keepStatus) status();
+      render();
+    } catch (error) {
+      if (scope === current && number === revision) status(error.message || '暂时无法读取 BGI 授信。', true);
+    }
+  }
+
+  async function mutate(path, post, message, onSuccess) {
+    const current = scope;
+    if (!current || busy) return;
+    busy = true;
+    render();
+    status('正在提交…');
+    try {
+      await request('bgi-trust/' + path, {post, signal:current.signal});
+      if (scope !== current) return;
+      onSuccess?.();
+      status(message);
+      await reload(true);
+    } catch (error) {
+      if (scope === current) status(error.message || '暂时无法提交，请重试。', true);
+    } finally {
+      if (scope === current) { busy = false; render(); }
+    }
+  }
+
+  fields.refresh.onclick = () => void reload();
+  fields.grant.onchange = () => { fields.target.value = ''; updateRecipientTarget(); };
+  fields.owner.onsubmit = event => {
+    event.preventDefault();
+    const username = fields.username.value.trim();
+    if (!owner || !username || username.length > 32) return;
+    const label = owner.label.replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+      .slice(0, 96).replace(/[\ud800-\udbff]$/, '');
+    void mutate('grant', {device:owner.device, target:owner.target, label, username},
+      '已授权 ' + username + ' 更新 BGI。', () => { fields.username.value = ''; });
+  };
+  fields.recipient.onsubmit = event => {
+    event.preventDefault();
+    const grant = grants.find(item => !item.canManage && item.id === fields.grant.value);
+    if (!grant) return;
+    const target = grant.target === '*' ? fields.target.value.trim() : grant.target;
+    const version = fields.version.value.trim();
+    const url = fields.url.value.trim();
+    let address;
+    try { address = new URL(url); } catch {}
+    if (!targetPattern.test(target) || !version || version.length > 128 || url.length > 2048 ||
+        address?.protocol !== 'https:' || address.username || address.password || url.includes('#')) {
+      status('请填写目标会话、BGI 版本和有效的 HTTPS 安装包链接。', true);
+      return;
+    }
+    void mutate('request', {grantId:grant.id, target, version, url},
+      '受托更新已提交，等待目标电脑接收。', () => { fields.url.value = ''; });
+  };
+
+  return {
+    open() {
+      scope?.abort();
+      scope = new AbortController();
+      void reload();
+    },
+    close() {
+      scope?.abort();
+      scope = owner = null;
+      grants = jobs = [];
+      busy = false;
+      fields.owner.reset();
+      fields.recipient.reset();
+      status();
+      render();
+    },
+    setOwner(next) {
+      if (owner?.device !== next?.device || owner?.target !== next?.target) fields.username.value = '';
+      owner = next;
+      render();
+    },
+    reload,
+    hasDraft() { return !panel.hidden && (busy || fields.username.value || fields.version.value || fields.url.value); }
+  };
+}
+// BGI_TRUST_PANEL_END
+
+async function hostedBgiTrustRequest(path, {post, signal} = {}) {
+  const options = {credentials:'same-origin', cache:'no-store', redirect:'error', signal};
+  if (post !== undefined) Object.assign(options, {method:'POST', body:JSON.stringify(post),
+    headers:{'X-SoulLink-Browser':'1', 'Content-Type':'application/json'}});
+  const response = await fetch(hostedRoot + path, options);
+  if (response.status === 401 && !signal?.aborted) location.replace(hostedRoot);
+  const data = await response.json().catch(() => null);
+  if (!response.ok || data?.ok !== true) throw new Error(data?.error || '暂时无法读取 BGI 授信。');
+  return data;
+}
+
+const bgiTrust = createBgiTrustPanel($('bgiTrustPanel'), hostedBgiTrustRequest);
+const bgiUpdates = {scope:null, catalog:null, source:'local', load:0, loading:false, busy:false, job:null, timer:0};
+
+async function bgiUpdateRequest(path, {query, body, signal} = {}) {
+  const options = {cache:'no-store', signal};
+  if (body !== undefined) Object.assign(options, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  const response = await workspaceFetch('/api/updates' + path + (query ? '?' + new URLSearchParams(query) : ''), options);
+  const data = await response.json().catch(() => null);
+  if (!response.ok || data?.ok !== true) {
+    const error = new Error(data?.error || '暂时无法读取电脑端更新服务。');
+    error.terminal = response.ok && data?.ok === false || [401, 403, 404, 405, 410, 501].includes(response.status);
+    throw error;
+  }
+  return data;
+}
+
+function bgiUpdateNotice(message = '', error = false) {
+  const status = $('bgiUpdateStatus');
+  status.textContent = message;
+  status.dataset.error = String(error);
+}
+
+function setBgiUpdateOptions(select, rows, key, caption, next) {
+  select.replaceChildren(...rows.map(row => new Option(caption(row), row[key])));
+  if (rows.some(row => row[key] === next)) select.value = next;
+}
+
+function renderBgiUpdateControls() {
+  const catalog = bgiUpdates.catalog;
+  const target = catalog?.targets.find(account => account.accountId === $('bgiUpdateTarget').value);
+  const disabled = !catalog || bgiUpdates.loading || bgiUpdates.busy || bgiUpdates.job?.running === true;
+  for (const id of ['bgiUpdateTarget', 'bgiUpdateSource', 'bgiUpdatePackage']) $(id).disabled = disabled;
+  $('bgiUpdateStart').disabled = disabled || target?.canControl !== true || !$('bgiUpdatePackage').value;
+  $('bgiUpdateAfter').textContent = target?.afterUpdate ? '更新后：' + target.afterUpdate : '';
+  if (hostedDeviceRoot) {
+    const enabled = catalog?.bgiTrustEnabled === true && catalog.bgiTrustDevice === hostedDevice;
+    bgiTrust.setOwner(enabled && (target?.canGrantBgiTrust ?? target?.canControl) === true ? {
+      device:hostedDevice, target:target.accountId, label:target.name || target.accountId
+    } : null);
+  }
+}
+
+function renderBgiTrustAccount(catalog) {
+  const link = $('bgiTrustAccountLink');
+  let origin = null;
+  try {
+    const url = new URL(catalog.bgiTrustAccountUrl);
+    if (url.protocol === 'https:' && ['/', hostedRoot].includes(url.pathname) && !url.search && !url.hash &&
+        !url.username && !url.password) origin = url.origin;
+  } catch {}
+  const visible = !hostedDeviceRoot && catalog.bgiTrustEnabled === true && !!origin;
+  $('bgiTrustAccount').hidden = !visible;
+  const device = /^[a-f0-9]{32}$/i.test(catalog.bgiTrustDevice || '') ? '/' + catalog.bgiTrustDevice : '';
+  if (visible) link.href = origin + hostedRoot + '#/updates' + device;
+  else link.removeAttribute('href');
+}
+
+async function loadBgiUpdates() {
+  const scope = bgiUpdates.scope;
+  if (!scope) return;
+  const load = ++bgiUpdates.load;
+  bgiUpdates.loading = true;
+  $('bgiUpdateRefresh').disabled = true;
+  renderBgiUpdateControls();
+  bgiUpdateNotice('正在读取电脑端更新设置…');
+  try {
+    const catalog = await bgiUpdateRequest('', {query:{kind:'bgi', source:bgiUpdates.source}, signal:scope.signal});
+    if (scope !== bgiUpdates.scope || load !== bgiUpdates.load) return;
+    if (![catalog.targets, catalog.sources, catalog.packages].every(Array.isArray)) throw new Error('电脑端未返回完整更新设置。');
+    const target = $('bgiUpdateTarget');
+    const selected = target.value || workspaceAccountId;
+    const defaultTarget = catalog.targets.find(account => account.canControl === true)?.accountId;
+    const chosen = catalog.targets.some(account => account.accountId === selected) ? selected : defaultTarget;
+    setBgiUpdateOptions(target, catalog.targets, 'accountId', account => account.name || account.accountId, chosen);
+    setBgiUpdateOptions($('bgiUpdateSource'), catalog.sources, 'id', source => source.name || source.id, bgiUpdates.source);
+    const pack = $('bgiUpdatePackage');
+    setBgiUpdateOptions(pack, catalog.packages, 'id', item =>
+      [item.name, item.version !== item.name ? item.version : ''].filter(Boolean).join(' · '), pack.value);
+    bgiUpdates.catalog = catalog;
+    $('bgiUpdateFields').hidden = !catalog.targets.length;
+    renderBgiTrustAccount(catalog);
+    bgiUpdateNotice(catalog.targets.length ? catalog.message || '' : '当前设备没有可查看的更新会话。');
+  } catch (error) {
+    if (scope !== bgiUpdates.scope || load !== bgiUpdates.load) return;
+    bgiUpdates.catalog = null;
+    $('bgiUpdateFields').hidden = $('bgiTrustAccount').hidden = true;
+    bgiUpdateNotice(error.message, true);
+  } finally {
+    if (scope === bgiUpdates.scope && load === bgiUpdates.load) {
+      bgiUpdates.loading = false;
+      $('bgiUpdateRefresh').disabled = false;
+      renderBgiUpdateControls();
+    }
+  }
+}
+
+function renderBgiUpdateJob() {
+  const job = bgiUpdates.job;
+  $('bgiUpdateJob').hidden = !job;
+  $('bgiUpdateProgress').textContent = job?.message || '';
+  $('bgiUpdateProgress').dataset.error = String(job?.success === false && !job.cancelled);
+  $('bgiUpdateCancel').hidden = !job?.running || job.canCancel === false || !job.jobId;
+  $('bgiUpdateCancel').disabled = bgiUpdates.busy;
+  renderBgiUpdateControls();
+}
+
+function scheduleBgiUpdateStatus() {
+  clearTimeout(bgiUpdates.timer);
+  const scope = bgiUpdates.scope, current = bgiUpdates.job;
+  if (!scope || !current?.running || document.hidden) return;
+  bgiUpdates.timer = setTimeout(async () => {
+    try {
+      const reply = await bgiUpdateRequest('/status', {query:{accountId:current.accountId, jobId:current.jobId}, signal:scope.signal});
+      if (scope !== bgiUpdates.scope || current !== bgiUpdates.job || bgiUpdates.busy) return;
+      bgiUpdates.job = {...current, ...reply};
+      renderBgiUpdateJob();
+    } catch (error) {
+      if (scope !== bgiUpdates.scope || current !== bgiUpdates.job || bgiUpdates.busy) return;
+      if (error.terminal) {
+        bgiUpdates.job = {...current, running:false, success:false, message:error.message};
+        renderBgiUpdateJob();
+      } else {
+        bgiUpdateNotice('读取更新进度失败。' + error.message, true);
+      }
+    }
+    scheduleBgiUpdateStatus();
+  }, 2000);
+}
+
+function showBgiUpdates() {
+  hideRemoteUi();
+  hideFuncPages();
+  document.body.classList.add('page-func');
+  document.title = 'BGI 更新 · SoulLink';
+  syncWorkspace('updates', users.find(user => user.id === workspaceAccountId) || users[0]);
+  $('bgiUpdatesPage').hidden = false;
+  bgiUpdates.scope = new AbortController();
+  if (hostedDeviceRoot) bgiTrust.open();
+  renderBgiUpdateJob();
+  void loadBgiUpdates();
+  scheduleBgiUpdateStatus();
+}
+
+function stopBgiUpdates() {
+  if (!bgiUpdates.scope) return;
+  bgiUpdates.scope.abort();
+  bgiUpdates.scope = bgiUpdates.catalog = null;
+  bgiUpdates.loading = false;
+  clearTimeout(bgiUpdates.timer);
+  bgiTrust.close();
+}
+
+$('bgiUpdateRefresh').onclick = () => {
+  void loadBgiUpdates();
+  if (hostedDeviceRoot) void bgiTrust.reload();
+};
+$('bgiUpdateTarget').onchange = renderBgiUpdateControls;
+$('bgiUpdatePackage').onchange = renderBgiUpdateControls;
+$('bgiUpdateSource').onchange = () => {
+  bgiUpdates.source = $('bgiUpdateSource').value;
+  void loadBgiUpdates();
+};
+$('bgiUpdateFields').onsubmit = async event => {
+  event.preventDefault();
+  if ($('bgiUpdateStart').disabled || !bgiUpdates.scope) return;
+  const accountId = $('bgiUpdateTarget').value, packageId = $('bgiUpdatePackage').value;
+  const account = $('bgiUpdateTarget').selectedOptions[0]?.textContent;
+  const pack = $('bgiUpdatePackage').selectedOptions[0]?.textContent;
+  if (!window.confirm('为「' + account + '」安装「' + pack + '」？')) return;
+  bgiUpdates.busy = true;
+  bgiUpdateNotice('正在提交更新请求…');
+  renderBgiUpdateJob();
+  try {
+    bgiUpdates.job = {...await bgiUpdateRequest('/run', {body:{kind:'bgi', accountId, packageId}}), accountId};
+    if (bgiUpdates.scope) bgiUpdateNotice();
+  } catch (error) {
+    if (bgiUpdates.scope) bgiUpdateNotice(error.message, true);
+  } finally {
+    bgiUpdates.busy = false;
+    renderBgiUpdateJob();
+    scheduleBgiUpdateStatus();
+  }
+};
+$('bgiUpdateCancel').onclick = async () => {
+  const job = bgiUpdates.job;
+  if (!job?.running || job.canCancel === false || bgiUpdates.busy || !window.confirm('取消当前 BGI 更新？')) return;
+  bgiUpdates.busy = true;
+  renderBgiUpdateJob();
+  try {
+    bgiUpdates.job = {...job, ...await bgiUpdateRequest('/cancel', {body:{accountId:job.accountId, jobId:job.jobId}})};
+  } catch (error) {
+    if (bgiUpdates.scope) bgiUpdateNotice(error.message, true);
+  } finally {
+    bgiUpdates.busy = false;
+    renderBgiUpdateJob();
+    scheduleBgiUpdateStatus();
+  }
+};
+document.addEventListener('visibilitychange', scheduleBgiUpdateStatus);
+
 const inventory = {
   user: null, data: null, rows: [], followed: new Map(), tab: 'all', preferences: null,
   ingredientCounts: new Map(),
   load: null, history: null, selected: null, points: [], chartSamples: [], chartPoint: null,
-  pending: new Set(), ready: false, message: ''
+  pending: new Set(), clearing: new Set(), ready: false, message: ''
 };
 const invNumber = new Intl.NumberFormat('zh-CN');
 const invNames = new Intl.Collator('zh-CN', {numeric:true});
@@ -8272,11 +9580,13 @@ async function showInventory(id) {
   const preferences = readInventoryPreferences(user);
   Object.assign(inventory, {user, data:null, rows:[], followed:new Map(), tab:preferences.tab || 'all',
     preferences, ready:false, message:''});
-  $('invScanMeta').textContent = '';
+  $('invProfile').replaceChildren();
+  $('invRecord').replaceChildren();
   $('invProfileField').hidden = true;
   $('invRecordField').hidden = true;
   $('invRetention').value = '1y';
   $('invRetention').disabled = true;
+  updateInventoryClearButton();
   $('invSearch').value = preferences.search;
   $('invFoodKind').value = preferences.foodKind;
   $('invStock').value = preferences.stock;
@@ -8323,7 +9633,7 @@ function invSetOptions(id, values, selected) {
   $(id).value = selected ?? '';
 }
 
-async function reloadInventory(profile = inventory.data?.profile, record = inventory.data?.record?.id, initial = false) {
+async function reloadInventory(profile, record, initial = false) {
   if (!inventory.user) return;
   inventory.load?.abort();
   closeInventoryHistory();
@@ -8331,8 +9641,12 @@ async function reloadInventory(profile = inventory.data?.profile, record = inven
   const query = new URLSearchParams({user:inventory.user.user});
   if (profile) query.set('profile', profile);
   if (record) query.set('record', record);
+  Object.assign(inventory, {data:null, rows:[], ready:false});
+  inventory.ingredientCounts.clear();
+  $('invScanMeta').textContent = '';
   $('invRefresh').disabled = true;
   $('invRetention').disabled = true;
+  updateInventoryClearButton();
   inventory.message = '正在读取扫描记录…';
   renderInventory();
   try {
@@ -8364,6 +9678,7 @@ async function reloadInventory(profile = inventory.data?.profile, record = inven
     if (inventory.load === request) {
       $('invRefresh').disabled = false;
       $('invRetention').disabled = !inventory.data?.canChangeRetention || !workspaceCanWrite(inventory.user);
+      updateInventoryClearButton();
     }
   }
 }
@@ -8395,6 +9710,34 @@ async function updateInventoryRetention() {
   }
 }
 
+function updateInventoryClearButton() {
+  const token = inventory.data?.clearToken;
+  $('invClearScans').disabled = !token || !workspaceCanWrite(inventory.user) || inventory.clearing.has(token);
+}
+
+async function clearInventoryScans() {
+  const user = inventory.user;
+  const data = inventory.data;
+  const token = data?.clearToken;
+  if (!user || !workspaceCanWrite(user) || !data?.profile || !token || inventory.clearing.has(token)) return;
+  const label = data.profiles.find(profile => profile.id === data.profile)?.name || data.profile;
+  if (!window.confirm(`清空 SoulLink 中扫描档案「${label}」的全部扫描记录和库存变化历史？`)) return;
+  inventory.clearing.add(token);
+  updateInventoryClearButton();
+  try {
+    await invApi('/clear', {method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({user:user.user,profile:data.profile,token,confirmed:true})});
+    if (inventory.user === user && $('invProfile').value === data.profile) await reloadInventory(data.profile, '');
+  } catch (error) {
+    if (inventory.user !== user || inventory.data !== data) return;
+    inventory.message = error.message;
+    renderInventory();
+  } finally {
+    inventory.clearing.delete(token);
+    updateInventoryClearButton();
+  }
+}
+
 function fullInventoryRow(row) { return row.count != null && row.limit != null && row.count >= row.limit; }
 
 function inventoryGroups() {
@@ -8402,7 +9745,8 @@ function inventoryGroups() {
   const recent = new Map(all.map(row => [row.key, row]));
   return {
     all,
-    followed: [...inventory.followed].map(([key, item]) => recent.get(key) || invRow(item.category, {...item,count:null,change:null})),
+    followed: inventory.ready ? [...inventory.followed].map(([key, item]) =>
+      recent.get(key) || invRow(item.category, {...item,count:null,change:null})) : [],
     full: all.filter(fullInventoryRow),
     unfilled: all.filter(row => row.count != null && row.limit != null && row.count < row.limit)
   };
@@ -8640,6 +9984,7 @@ function toggleInventoryPin(row) {
 async function toggleInventoryFollow(row) {
   const user = inventory.user;
   if (!user || !workspaceCanWrite(user)) return;
+  const data = inventory.data;
   const key = invKey(user.id,row.key);
   const followed = !inventory.followed.has(row.key);
   inventory.pending.add(key);
@@ -8652,7 +9997,7 @@ async function toggleInventoryFollow(row) {
     if (followed) inventory.followed.set(row.key, {category:row.category,name:row.name});
     else inventory.followed.delete(row.key);
   } catch (error) {
-    if (inventory.user === user) inventory.message = error.message;
+    if (inventory.user === user && inventory.data === data) inventory.message = error.message;
   } finally {
     inventory.pending.delete(key);
     if (inventory.user === user) renderInventory();
@@ -8840,10 +10185,15 @@ for (const [id,key] of Object.entries({invSort:'sort',invStock:'stock',invMethod
   $(id).onchange = event => { inventory.preferences[key] = event.target.value; changedInventoryFilter(); };
 }
 $('invSearch').oninput = event => { inventory.preferences.search = event.target.value; changedInventoryFilter(); };
-$('invRefresh').onclick = () => reloadInventory(inventory.data?.profile, '');
-$('invProfile').onchange = event => reloadInventory(event.target.value, '');
-$('invRecord').onchange = event => reloadInventory(inventory.data?.profile, event.target.value);
+$('invRefresh').onclick = () => reloadInventory($('invProfile').value, '');
+$('invProfile').onchange = event => {
+  $('invRecordField').hidden = true;
+  $('invRecord').replaceChildren();
+  return reloadInventory(event.target.value, '');
+};
+$('invRecord').onchange = event => reloadInventory($('invProfile').value, event.target.value);
 $('invRetention').onchange = updateInventoryRetention;
+$('invClearScans').onclick = clearInventoryScans;
 $('invChartClose').onclick = () => closeInventoryHistory(true);
 $('invFilterToggle').onclick = event => {
   setInventoryFiltersExpanded(event.pointerType === 'mouse' || !inventoryFiltersExpanded());
@@ -8901,7 +10251,11 @@ new MutationObserver(drawInventoryHistory).observe(document.documentElement, {at
 
 // ── 路由分发 ─────────────────────────────────────────────────
 function route() {
+  if (taskWorkspace) { showTaskEditor(); return; }
   stopHostedStatus();
+  stopMiyousheView();
+  stopQuickActions();
+  stopBgiUpdates();
   for (const plugin of desktopPluginPages.values()) plugin.stop();
   if (workspacePage === 'inventory') {
     inventory.load?.abort();
@@ -8931,7 +10285,9 @@ function route() {
   if (page === 'remote' && id) { showRemote(id); return; }
   if (page === 'ledger') { showLedger(decodeURIComponent((parts[1] || '').split('?')[0])); return; }
   if (page === 'earnings') { showEarnings(id); return; }
-  if (page === 'miyoushe' && !hostedDeviceRoot) { showMiyoushe(id); return; }
+  if (page === 'miyoushe') { showMiyoushe(id); return; }
+  if (page === 'actions') { showQuickActions(); return; }
+  if (page === 'updates') { showBgiUpdates(); return; }
   if (desktopPluginPages.has(page)) { desktopPluginPages.get(page).show(id); return; }
   if (page === 'inventory') { showInventory(id); return; }
   showOverview();
@@ -8971,8 +10327,11 @@ function startPageVersionWatch() {
 
   function tryReload() {
     const now = Date.now();
+    const editor = taskEditor();
     if (!pendingVersion || document.hidden || gameModeEnabled || pointerLocked || plLockPending || gameLook ||
         hasHeldInput() || inputSending || inputQueue.length || wsInflight || wsQueue.length ||
+        editor?.dirty?.any() || editor?.app?.saving || $('quickActionDialog').open || bgiUpdates.busy ||
+        (bgiUpdates.scope && bgiUpdates.job?.running) || bgiTrust.hasDraft() ||
         now - lastInputAt < IDLE_MS ||
         now - (guard.t || 0) < RELOAD_GAP_MS) return;
     const attempts = guard.target === pendingVersion ? (guard.n || 0) : 0;

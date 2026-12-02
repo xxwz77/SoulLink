@@ -57,8 +57,8 @@ TE.api = {
   base: '/taskedit/api',
   bgi: function () { return TE.cloudDevice ? '' : TE.qs('bgi'); },
   account: function () { return TE.qs('account'); },
-  canWrite: function (section = TE.tabs.cur) {
-    return !TE.cloudDevice || TE.app.canWrite && section !== 'group';
+  canWrite: function () {
+    return !TE.cloudDevice || TE.app.canWrite;
   },
 
   url: function (p) {
@@ -116,7 +116,10 @@ TE.dirty = {
     b.disabled = !d || !!TE.app.saving || !TE.api.canWrite();
     b.textContent = d ? '保存 *' : '保存';
     /* ★ 离开页面时拦一下（浏览器只允许这个文案，不能自定义） */
-    window.onbeforeunload = d ? function () { return '有未保存的修改'; } : null;
+    window.onbeforeunload = d ? function (event) {
+      event.preventDefault();
+      event.returnValue = true;
+    } : null;
   }
 };
 

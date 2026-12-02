@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -82,6 +83,7 @@ namespace SoulLink.Services
             internal readonly Dictionary<string, int[]> OrphanPicks = new(StringComparer.OrdinalIgnoreCase);
             internal readonly Dictionary<string, DayClock> Clocks = new(StringComparer.OrdinalIgnoreCase);
             internal readonly Dictionary<string, ErrAccum> ErrBlocks = new(StringComparer.OrdinalIgnoreCase);
+            internal readonly HashSet<string> RestoredIngestAccounts = new(StringComparer.OrdinalIgnoreCase);
             internal readonly Dictionary<string, (string RunId, string? RouteId, string File, long Ts, string Cause, bool Direct)>
                 RecentCombatStrategyErrors = new(StringComparer.OrdinalIgnoreCase);
 
@@ -93,6 +95,7 @@ namespace SoulLink.Services
                 OrphanPicks.Clear();
                 Clocks.Clear();
                 ErrBlocks.Clear();
+                RestoredIngestAccounts.Clear();
                 RecentCombatStrategyErrors.Clear();
             }
         }
@@ -216,6 +219,7 @@ namespace SoulLink.Services
         /// <summary>当前打开的配置组运行窗口（每账号至多 1 个）。</summary>
         private sealed class OpenRun
         {
+            public OpenRun() { }
             public string Account = "";
             public string Group = "";
             public long StartAtMs;
@@ -230,6 +234,7 @@ namespace SoulLink.Services
             public bool DirtyRoute;       // 拾取后需重投 route 行
             public bool DirtyRun;         // 收益后需重投 run 行
             public bool FromDb;           // 启动重建/跨天补全来源（is_backfilled 语义）
+            public bool ExplicitCoopRun;
             // ── t6 ─────────────────────────────────────────────────────────
             public int Picked;           // run 级三类计数（守恒自检 H/L 用）
             public int Skipped;
@@ -253,6 +258,7 @@ namespace SoulLink.Services
             public string RoundHost = "";
             /// <summary>本 run 内已见过的最大轮序号（收尾时作为 round_count）。</summary>
             public int RoundSeen;
+            public long RoundStartedAtMs;
             // ── 狗粮收益（2026-11-26）────────────────────────────────────
             //   取「最后一次」而非累加：开跑前清空背包那次分解不是本轮收益。
             /// <summary>狗粮经验（分解可获得经验，后写覆盖前写 = 取最后一次）。</summary>
@@ -264,6 +270,7 @@ namespace SoulLink.Services
         /// <summary>当前打开的路线/脚本窗口（嵌套：route 挂在 script 下）。</summary>
         private sealed class OpenRoute
         {
+            public OpenRoute() { }
             public string RouteId = "";
             public string RunId = "";
             public string Kind = "";      // "script" | "route"
@@ -272,10 +279,12 @@ namespace SoulLink.Services
             public long StartAtMs;
             public string SrcFile = "";
             public int PickCount;
-            public readonly Dictionary<string, int> PickDetail = new(StringComparer.Ordinal);
+            public Dictionary<string, int> PickDetail = new(StringComparer.Ordinal);
             public bool HasFailure;
             public bool TeleportRetried;
             public bool TeleportRetryPending;
+            public bool TrackingObserved;
+            public long RoundStartedAtMs;
             public string AbandonReason = "";
             // ── t6 硬要求二：三类拾取计数（picked=PickCount 语义不变）────────
             public int Picked;
@@ -339,6 +348,46 @@ namespace SoulLink.Services
             public bool? TeaBagVersion;
         }
         private static Dictionary<string, DayClock> Clocks => CurrentState.Clocks;
+
+        private sealed record DurableIngestState(OpenRun? Run, long LastLogMs);
+        private static readonly JsonSerializerOptions IngestJson = new() { IncludeFields = true };
+
+        internal static (string RunId, string Json) CaptureIngestState(string user, string path)
+        {
+            lock (StateLock)
+            {
+                OpenRuns.TryGetValue(user, out var run);
+                if (run != null && (!string.Equals(run.SrcFileStart, BaseName(path), StringComparison.OrdinalIgnoreCase) ||
+                    (run.LiveSourcePath.Length > 0 && !string.Equals(run.LiveSourcePath, path, StringComparison.OrdinalIgnoreCase))))
+                    run = null;
+                return (run?.RunId ?? "", JsonSerializer.Serialize(new DurableIngestState(run,
+                    Clocks.TryGetValue(user, out var clock) ? clock.LastMs : 0), IngestJson));
+            }
+        }
+
+        internal static void RestoreIngestState(string user, string path, string json)
+        {
+            if (json.Length == 0) return;
+            DurableIngestState? state;
+            try { state = JsonSerializer.Deserialize<DurableIngestState>(json, IngestJson); }
+            catch (JsonException) { return; }
+            if (state == null) return;
+            lock (StateLock)
+            {
+                var run = state.Run;
+                if (run != null && string.Equals(run.Account, user, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(run.SrcFileStart, BaseName(path), StringComparison.OrdinalIgnoreCase))
+                {
+                    run.LiveSourcePath = path;
+                    OpenRuns[user] = run;
+                }
+                else OpenRuns.Remove(user);
+                var clock = GetClock(user);
+                clock.LastMs = state.LastLogMs;
+                if (TryFileDay(path, out long day)) clock.FileDayMs = day;
+                CurrentState.RestoredIngestAccounts.Add(user);
+            }
+        }
 
         /// <summary>跨 chunk 的 [ERR] 块累积器（key=account）。</summary>
         private sealed class ErrAccum
@@ -438,24 +487,42 @@ namespace SoulLink.Services
         private static string RawHashOf(string text)
             => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..32];
 
+        internal sealed record IngestSource(string Key, long PickScope, long FirstByte, ReadOnlyMemory<int> LineEnds)
+        {
+            internal static IngestSource Create(string path, string identity, long firstByte, ReadOnlyMemory<int> lineEnds)
+            {
+                byte[] hash = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(
+                    System.IO.Path.GetFullPath(path).ToUpperInvariant() + "\u001f" + identity));
+                // Legacy feed used only nonnegative chunk numbers. Reserve negative values for file identity.
+                long pickScope = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(hash) | long.MinValue;
+                return new(Convert.ToHexString(hash.AsSpan(0, 16)), pickScope, firstByte, lineEnds);
+            }
+        }
+
         private static void ArchiveRawLine(string user, string raw, string line, int lineStart, long lineMs,
             string level, string srcFile, List<RawEvent> output, long chunkOffset, string anchor, Match stamp,
-            string rawFileKey, string sourceDay, long fileSize, long fileWriteTicks)
+            string rawFileKey, string sourceDay, long fileSize, long fileWriteTicks,
+            IngestSource? source, long sourceOffset, int sourceLength)
         {
             // The raw line includes CR when present. The batch only gives the collector LF-terminated lines.
-            int byteLength = Encoding.UTF8.GetByteCount(raw) + 1;
-            long byteOffset;
-            lock (StateLock)
+            int byteLength = source != null ? sourceLength : Encoding.UTF8.GetByteCount(raw) + 1;
+            long byteOffset = sourceOffset;
+            if (source == null)
             {
-                byteOffset = RawByteOffsets.TryGetValue(rawFileKey, out long prior) ? prior : 0;
-                RawByteOffsets[rawFileKey] = byteOffset + byteLength;
+                lock (StateLock)
+                {
+                    byteOffset = RawByteOffsets.TryGetValue(rawFileKey, out long prior) ? prior : 0;
+                    RawByteOffsets[rawFileKey] = byteOffset + byteLength;
+                }
             }
             // Even discarded lines consume bytes, but they do not need a content hash or logger.
             if (anchor.Length == 0 && level is not ("ERR" or "WRN" or "FTL")) return;
 
             string hash = RawHashOf(line);
             long collected = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            string rawId = string.Join('\u001f', user, BaseName(srcFile), "chunk", chunkOffset, lineStart);
+            string rawId = source == null
+                ? string.Join('\u001f', user, BaseName(srcFile), "chunk", chunkOffset, lineStart)
+                : string.Join('\u001f', user, BaseName(srcFile), source.Key, byteOffset, hash);
             string logger = "";
             if (stamp.Success)
             {
@@ -466,7 +533,8 @@ namespace SoulLink.Services
             output.Add(new RawEvent
             {
                 RawId = rawId, Account = user, SrcFile = BaseName(srcFile),
-                ChunkOffset = chunkOffset, LineOffset = lineStart, LineNo = lineStart,
+                ChunkOffset = source == null ? chunkOffset : byteOffset, LineOffset = lineStart,
+                LineNo = source == null ? lineStart : byteOffset,
                 TsMs = lineMs > 0 ? lineMs : null, Level = level, Logger = logger,
                 // ★ t44 修复：原硬编码 RawText="" 导致 raw_text 全空（raw_chars 却有值，
                 //   11.7 万条 A1 事件全不可诊断）。存原文并按 RawLineCharLimit 截断。
@@ -490,7 +558,7 @@ namespace SoulLink.Services
             List<RunRecord> rows;
             try
             {
-                var open = await RunRecordStore.LoadOpenRunsAsync(null, ct).ConfigureAwait(false);
+                var open = await RunRecordStore.LoadLegacyOpenRunsAsync(ct).ConfigureAwait(false);
                 rows = open?.ToList() ?? new List<RunRecord>();
             }
             catch { return; }   // DB 暂不可用：等下次调用再试
@@ -515,7 +583,6 @@ namespace SoulLink.Services
                 {
                     if (string.IsNullOrWhiteSpace(row.Account) || string.IsNullOrWhiteSpace(row.GroupName))
                         continue;
-
                     // 属于更早日期 → 陈旧，直接收尾（不进 OpenRuns）
                     if (row.StartAtMs > 0 && row.StartAtMs < todayStart)
                     {
@@ -537,6 +604,10 @@ namespace SoulLink.Services
                         catch { }
                         continue;
                     }
+
+                    if (CurrentState.RestoredIngestAccounts.Contains(row.Account) ||
+                        (OpenRuns.TryGetValue(row.Account, out var existing) && existing.StartAtMs >= row.StartAtMs))
+                        continue;
 
                     var run = new OpenRun
                     {
@@ -695,12 +766,12 @@ namespace SoulLink.Services
         }
 
         internal static void Feed(string userName, BgiLogBatch batch, string srcFile,
-            long fileSize = 0, long fileWriteTicks = 0)
+            long fileSize = 0, long fileWriteTicks = 0, IngestSource? source = null)
         {
             if (string.IsNullOrWhiteSpace(userName) || batch.Text.Length == 0) return;
             try
             {
-                List<Ev> events = ScanEvents(userName, batch, srcFile, fileSize, fileWriteTicks);
+                List<Ev> events = ScanEvents(userName, batch, srcFile, fileSize, fileWriteTicks, source);
                 if (events.Count > 0)
                 {
                     events.Sort((a, b) => a.Pos.CompareTo(b.Pos));
@@ -744,19 +815,22 @@ namespace SoulLink.Services
         }
 
         /// <summary>扫一个 chunk：逐行解析时间戳 + 错误块 + 全部锚点匹配。</summary>
-        private static List<Ev> ScanEvents(string user, BgiLogBatch batch, string srcFile, long fileSize = 0, long fileWriteTicks = 0)
+        private static List<Ev> ScanEvents(string user, BgiLogBatch batch, string srcFile, long fileSize,
+            long fileWriteTicks, IngestSource? source)
         {
             var events = new List<Ev>();
             var rawEvents = new List<RawEvent>();
             string rawFileKey = user + "\u001f" + BaseName(srcFile);
-            long rawChunkOffset;
-            lock (StateLock)
+            long rawChunkOffset = 0;
+            if (source == null)
             {
-                // 整文件重扫时（DayClock 基线尚未建立或 LastMs=0）从 0 开始；
-                // 普通连续 chunk 顺序递增，同一次扫描与重扫的 rawId 完全一致。
-                bool rawRescan = !Clocks.TryGetValue(user, out var previousClock) || previousClock.LastMs <= 0;
-                rawChunkOffset = rawRescan ? 0 : RawChunkSequences.TryGetValue(rawFileKey, out long seq) ? seq + 1 : 0;
-                RawChunkSequences[rawFileKey] = rawChunkOffset;
+                lock (StateLock)
+                {
+                    // Standalone text feed has no physical file offset and retains the legacy sequence.
+                    bool rawRescan = !Clocks.TryGetValue(user, out var previousClock) || previousClock.LastMs <= 0;
+                    rawChunkOffset = rawRescan ? 0 : RawChunkSequences.TryGetValue(rawFileKey, out long seq) ? seq + 1 : 0;
+                    RawChunkSequences[rawFileKey] = rawChunkOffset;
+                }
             }
 
             DayClock clock;
@@ -802,6 +876,7 @@ namespace SoulLink.Services
             }
             clock.TeaBagVersion ??= batch.TeaBagVersion;
             var lines = batch.Lines;
+            ReadOnlySpan<int> lineEnds = source == null ? default : source.LineEnds.Span;
             string sourceDay = feedFileDay > 0 ? DayOf(feedFileDay) : "";
             long? firstLineMs = null;
 
@@ -811,13 +886,16 @@ namespace SoulLink.Services
                 ref var logLine = ref lines[i];
                 string line = logLine.Text;
                 int lineStart = logLine.Start;
+                int relativeByte = source == null || i == 0 ? 0 : lineEnds[i - 1];
+                long sourceOffset = source == null ? 0 : source.FirstByte + relativeByte;
+                int sourceLength = source == null ? 0 : lineEnds[i] - relativeByte;
                 long lineMs = lastMs;
                 var stamp = logLine.Timestamp;
                 string level = stamp.Success ? stamp.Groups["level"].Value : "";
 
                 if (stamp.Success && ResolveTs(clock, stamp.Groups["time"].ValueSpan, out long ms))
                 {
-                    if (ms < lastMs - 12 * 3600_000)
+                    if (source == null && ms < lastMs - 12 * 3600_000)
                     {
                         rawChunkOffset = 0;
                         lock (StateLock) { RawChunkSequences[rawFileKey] = 0; RawByteOffsets[rawFileKey] = 0; }
@@ -841,15 +919,17 @@ namespace SoulLink.Services
                 }
 
                 int firstEvent = events.Count;
-                var anchor = ScanAnchors(user, line, logLine.Pick, lineMs, lineStart, srcFile, events, rawChunkOffset,
-                    errors.InBlock && errors.TeaBagError, logLine.GroupEvent, logLine.InterruptionDetail);
+                var anchor = ScanAnchors(user, line, logLine.Pick, lineMs, lineStart, srcFile, events,
+                    source?.PickScope ?? rawChunkOffset, source == null ? lineStart : sourceOffset,
+                    errors.InBlock && errors.TeaBagError, logLine.GroupEvent, logLine.InterruptionDetail, logLine.IsInterruptionSignal);
                 for (int j = firstEvent; j < events.Count; j++) events[j].TsMs = lineMs;
 
                 // Keep the syntactic anchor even when the state machine rejects its captured values.
                 if (logLine.IsInterruptionSignal) anchor = "run_interrupt_request";
                 else if (logLine.IsInterruptionCleanup && anchor.Length == 0) anchor = "run_interrupt_cleanup";
                 ArchiveRawLine(user, logLine.Raw, line, lineStart, lineMs, level, srcFile, rawEvents,
-                    rawChunkOffset, anchor, stamp, rawFileKey, sourceDay, fileSize, fileWriteTicks);
+                    rawChunkOffset, anchor, stamp, rawFileKey, sourceDay, fileSize, fileWriteTicks,
+                    source, sourceOffset, sourceLength);
             }
 
             lock (StateLock)
@@ -875,8 +955,8 @@ namespace SoulLink.Services
 
         /// <summary>单行锚点匹配（除 ERR 块外全部边界事件）。</summary>
         private static string ScanAnchors(string user, string line, Match pick, long lineMs, int lineStart,
-            string srcFile, List<Ev> events, long chunkOffset, bool teaBagError,
-            BgiGroupEvent? groupEvent, string? interruptionDetail)
+            string srcFile, List<Ev> events, long chunkOffset, long pickLine, bool teaBagError,
+            BgiGroupEvent? groupEvent, string? interruptionDetail, bool interruptionSignal)
         {
             if (line.Length == 0) return "";
             List<string>? tags = null;
@@ -950,7 +1030,7 @@ namespace SoulLink.Services
             {
                 string name = meDur.Groups["name"].Value.Trim();
                 if (name.Length > 0)
-                    events.Add(new Ev { Pos = lineStart + meDur.Index, Apply = () => EndRoute(user, name, "script", lineMs, meDur.Groups["dur"].Value, interruption: interruptionDetail) });
+                    events.Add(new Ev { Pos = lineStart + meDur.Index, Apply = () => EndRoute(user, name, "script", lineMs, srcFile, meDur.Groups["dur"].Value, interruption: interruptionDetail) });
             }
             else
             {
@@ -958,7 +1038,7 @@ namespace SoulLink.Services
                 {
                     string name = m.Groups["name"].Value.Trim();
                     if (name.Length == 0) continue;
-                    events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => EndRoute(user, name, null, lineMs, "", interruption: interruptionDetail) });
+                    events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => EndRoute(user, name, null, lineMs, srcFile, "", interruption: interruptionDetail) });
                 }
             }
 
@@ -969,34 +1049,12 @@ namespace SoulLink.Services
                 events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => StartRoute(user, "route", name, CurrentScriptId(user), lineMs, srcFile) });
             }
 
-            // ── t6 A) 新锚点族：地图追踪任务（script 层，第三类 script）────────
-            //   ★ 与「进入路线循环 route="X"」成对出现（相隔约 12 行，同一事实的两个阶段）：
-            //     若当前窗口已是同名路线 → 视为该路线的执行阶段（Touch），不另开 script 窗。
+            // Match the named map start against the active execution when applying the event.
             for (Match m = Tag(BgiLogParser.MapTrackingStart.Match(line), "map_tracking"); m.Success; m = m.NextMatch())
             {
                 string name = m.Groups["name"].Value.Trim();
                 if (name.Length == 0) continue;
-                bool sameAsOpenRoute = false;
-                lock (StateLock)
-                {
-                    if (OpenRuns.TryGetValue(user, out var r) && r?.Route != null
-                        && string.Equals(r.Route.Name, name, StringComparison.OrdinalIgnoreCase)
-                        && r.Route.Kind != "script")
-                        sameAsOpenRoute = true;
-                }
-                if (sameAsOpenRoute)
-                    events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => TouchRun(user, lineMs) });
-                else
-                {
-                    // ★ t51 问题2：名字以 .json 结尾 = **路线文件**，不是脚本。
-                    //   真正的脚本是「全自动周一」「世界权限」「等待到指定时间」这类无扩展名中文名。
-                    //   原来一律记成 script，导致同一个 .json 既出现在 route 行、又出现在 script 行。
-                    //   （若上面 StartRoute 的实时同名合并已生效，这一条会被吞掉不重复落库；
-                    //     这里只保证**单独出现**的 map 锚点也不会被误标成 script。）
-                    bool isRouteFile = name.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
-                    string mapKind = isRouteFile ? "route" : "script";
-                    events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => StartRoute(user, mapKind, name, null, lineMs, srcFile) });
-                }
+                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => StartMapTracking(user, name, lineMs, srcFile, pickLine) });
             }
 
             // ── t6 A) 激活CD 线路层（kind="cd_line"；独立于 script/route 两层）──
@@ -1012,7 +1070,7 @@ namespace SoulLink.Services
             {
                 string name = m.Groups["name"].Value.Trim();
                 if (name.Length == 0) continue;
-                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => EndRoute(user, name, null, lineMs, "", completed: true) });
+                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => EndRoute(user, name, null, lineMs, srcFile, "", completed: true) });
             }
 
             // ── t6 锄地补充锚点 ─────────────────────────────────────────────
@@ -1034,18 +1092,37 @@ namespace SoulLink.Services
             {
                 string name = m.Groups["name"].Value.Trim();
                 if (name.Length == 0) continue;
-                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => EndRoute(user, name, null, lineMs, "", completed: true) });
+                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => EndRoute(user, name, null, lineMs, srcFile, "", completed: true) });
             }
-            if (BgiLogParser.IsTeleportCompleted(line))
+            if (line.Contains("战斗", StringComparison.Ordinal) || line.Contains("传送", StringComparison.Ordinal) ||
+                line.Contains("联机", StringComparison.Ordinal) || line.Contains("[多世界]", StringComparison.Ordinal))
             {
-                AddTag("teleport_completed");
-                events.Add(new Ev
+                string body = BgiLogParser.Body(line);
+                if (BgiLogParser.RouteActivity(body) is { } activity)
                 {
-                    Pos = lineStart,
-                    Apply = () => SetRouteOutcome(user, srcFile, "", ""),
-                });
+                    AddTag(activity switch
+                    {
+                        BgiRouteEvidenceKind.CombatStart => "route_combat_start",
+                        BgiRouteEvidenceKind.CombatEnd => "route_combat_end",
+                        BgiRouteEvidenceKind.CombatStop => "route_combat_stop",
+                        BgiRouteEvidenceKind.CombatIntent => "route_combat_intent",
+                        BgiRouteEvidenceKind.TeleportStart => "teleport_started",
+                        BgiRouteEvidenceKind.TeleportArrival => "teleport_completed",
+                        BgiRouteEvidenceKind.TeleportRetry => "teleport_retry",
+                        BgiRouteEvidenceKind.TeleportCancel => "teleport_cancelled",
+                        _ => "teleport_failed"
+                    });
+                    events.Add(new Ev { Pos = lineStart, Apply = () => {
+                        RecordRouteActivity(user, srcFile, lineMs, activity, pickLine);
+                        if (activity == BgiRouteEvidenceKind.TeleportArrival) SetRouteOutcome(user, srcFile, "", "");
+                    } });
+                }
+                if (BgiLogParser.IsExplicitCoopRun(body))
+                {
+                    AddTag("route_coop_context");
+                    events.Add(new Ev { Pos = lineStart, Apply = () => MarkCoopRun(user, srcFile) });
+                }
             }
-            if (BgiLogParser.IsRouteCombatStarted(line)) AddTag("route_combat_start");
             var abandoned = Tag(BgiLogParser.RouteAbandoned.Match(line), "route_abandoned");
             if (abandoned.Success)
             {
@@ -1053,9 +1130,15 @@ namespace SoulLink.Services
                 events.Add(new Ev
                 {
                     Pos = lineStart,
-                    Apply = () => SetRouteOutcome(user, srcFile, name, line),
+                    Apply = () => {
+                        SetRouteOutcome(user, srcFile, name, line);
+                        RecordRouteActivity(user, srcFile, lineMs, BgiRouteEvidenceKind.RouteStop, long.MaxValue, name);
+                    }
                 });
             }
+            if (interruptionSignal)
+                events.Add(new Ev { Pos = lineStart, Apply = () => RecordRouteActivity(user, srcFile, lineMs,
+                    BgiRouteEvidenceKind.RouteStop, long.MaxValue) });
             //   数量型（共加载 N 条路线 / 上报路线列表 N 条）：落到 run.planned_routes（C）
             var plan = Tag(RxRoutePlanCount.Match(line), "route_plan");
             if (plan.Success)
@@ -1087,14 +1170,14 @@ namespace SoulLink.Services
                 if (!int.TryParse(m.Groups["idx"].Value, out int ri)) continue;
                 int rt = int.TryParse(m.Groups["total"].Value, out int t) ? t : 0;
                 string rh = m.Groups["host"].Value.Trim();
-                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => TouchRound(user, ri, rt, rh, srcFile) });
+                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => TouchRound(user, ri, rt, rh, srcFile, lineMs) });
             }
             for (Match m = RxRoundMultiWorld.Match(line); m.Success; m = m.NextMatch())
             {
                 if (!int.TryParse(m.Groups["idx"].Value, out int ri)) continue;
                 int rt = int.TryParse(m.Groups["total"].Value, out int t) ? t : 0;
                 string rh = m.Groups["host"].Value.Trim();
-                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => TouchRound(user, ri, rt, rh, srcFile) });
+                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => TouchRound(user, ri, rt, rh, srcFile, lineMs) });
             }
 
             // 路径组头 / 开始遍历：仅记录上下文（不生成路线行）
@@ -1114,7 +1197,7 @@ namespace SoulLink.Services
                 events.Add(new Ev
                 {
                     Pos = lineStart + m.Index,
-                    Apply = () => AccumPick(user, item, lineMs, "picked", lineStart, matchOffset, srcFile, chunkOffset),
+                    Apply = () => AccumPick(user, item, lineMs, "picked", pickLine, matchOffset, srcFile, chunkOffset),
                 });
             }
             for (Match m = Tag(RxNoTarget.Match(line), "no_target"); m.Success; m = m.NextMatch())
@@ -1123,7 +1206,7 @@ namespace SoulLink.Services
                 events.Add(new Ev
                 {
                     Pos = lineStart + m.Index,
-                    Apply = () => AccumPick(user, "无有效结果", lineMs, "no_target", lineStart, matchOffset, srcFile, chunkOffset),
+                    Apply = () => AccumPick(user, "无有效结果", lineMs, "no_target", pickLine, matchOffset, srcFile, chunkOffset),
                 });
             }
             for (Match m = Tag(RxSkipped.Match(line), "skipped"); m.Success; m = m.NextMatch())
@@ -1133,7 +1216,7 @@ namespace SoulLink.Services
                 events.Add(new Ev
                 {
                     Pos = lineStart + m.Index,
-                    Apply = () => AccumPick(user, item, lineMs, "skipped", lineStart, matchOffset, srcFile, chunkOffset),
+                    Apply = () => AccumPick(user, item, lineMs, "skipped", pickLine, matchOffset, srcFile, chunkOffset),
                 });
             }
             for (Match m = Tag(BgiLogParser.Exp.Match(line), "exp"); m.Success; m = m.NextMatch())
@@ -1155,6 +1238,47 @@ namespace SoulLink.Services
         {
             if (!OpenRuns.TryGetValue(user, out var run) || run?.Route == null) return null;
             return run.Route.Kind == "script" ? run.Route.RouteId : run.Route.ParentRouteId;
+        }
+
+        private static void StartMapTracking(string user, string name, long at, string path, long sourcePos)
+        {
+            if (!OpenRuns.TryGetValue(user, out var run) || !MatchesEvidenceSource(run, path)) return;
+            var route = run.Route;
+            bool same = route is { Kind: "route" or "cd_line" } &&
+                route.RoundStartedAtMs == run.RoundStartedAtMs &&
+                string.Equals(route.Name, name, StringComparison.OrdinalIgnoreCase);
+            if (!same)
+            {
+                string kind = name.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ? "route" : "script";
+                StartRoute(user, kind, name, kind == "route" ? CurrentScriptId(user) : null, at, path);
+                route = run.Route;
+            }
+            if (at <= 0 || route is not { Kind: "route" or "cd_line" } ||
+                at < route.StartAtMs || !string.Equals(route.Name, name, StringComparison.OrdinalIgnoreCase)) return;
+            run.LastEventMs = Math.Max(run.LastEventMs, at);
+            if (route.TrackingObserved) return;
+            route.TrackingObserved = true;
+            if (run.RoundStartedAtMs > 0 && run.RoundStartedAtMs <= at)
+                RunRecordStore.AddRouteEvidence(route.RouteId, run.RoundStartedAtMs, BgiRouteEvidenceKind.RoundStart, sourcePos);
+            RunRecordStore.AddRouteEvidence(route.RouteId, at, run.ExplicitCoopRun
+                ? BgiRouteEvidenceKind.CoopTracking : BgiRouteEvidenceKind.Tracking, sourcePos);
+        }
+
+        private static void MarkCoopRun(string user, string path)
+        {
+            if (OpenRuns.TryGetValue(user, out var run) && MatchesEvidenceSource(run, path)) run.ExplicitCoopRun = true;
+        }
+
+        private static bool MatchesEvidenceSource(OpenRun run, string path) => IsSameDayAsOpenRun(run, path) &&
+            (run.LiveSourcePath.Length == 0 || string.Equals(run.LiveSourcePath, path, StringComparison.OrdinalIgnoreCase));
+
+        private static void RecordRouteActivity(string user, string path, long at, BgiRouteEvidenceKind kind,
+            long sourcePos, string name = "")
+        {
+            if (!OpenRuns.TryGetValue(user, out var run) || run.Route is not { Kind: "route" or "cd_line" } route ||
+                at <= 0 || at < route.StartAtMs || !MatchesEvidenceSource(run, path) ||
+                (name.Length > 0 && !string.Equals(name, route.Name, StringComparison.OrdinalIgnoreCase))) return;
+            RunRecordStore.AddRouteEvidence(route.RouteId, at, kind, sourcePos);
         }
 
         /// <summary>
@@ -1454,6 +1578,7 @@ namespace SoulLink.Services
 
                 bool sameGroup = string.Equals(prev.Group, g, StringComparison.OrdinalIgnoreCase);
                 if (sameGroup && atMs > 0 && atMs == prev.StartAtMs) return;
+                RecordRouteActivity(user, srcFile, atMs, BgiRouteEvidenceKind.RouteStop, long.MaxValue);
                 if (!sameGroup)
                 {
                     // 上一窗口是别的组：Interrupted 收尾（不丢 start 事实）
@@ -1531,53 +1656,37 @@ namespace SoulLink.Services
                 if (evDay > 0 && rnDay > 0 && evDay != rnDay) return;
                 if (run.StartAtMs > 0 && atMs > 0 && atMs < run.StartAtMs) return;
 
+                RecordRouteActivity(user, srcFile, atMs, BgiRouteEvidenceKind.RouteStop, long.MaxValue);
                 CloseRunLocked(run, state, detail, atMs, srcFile, run.FromDb, run.DaySplitSeg);
                 OpenRuns.Remove(user);
                 return;
             }
 
-            // 内存无窗口却有结束事件（重启/首捕）→ 走 DB open 行补全（异步查询，回调收尾）
-            BackfillCloseAsync(user, g, state, detail, atMs, srcFile);
+            // 内存无窗口时，在同一写队列内查找已记录的开始事件并收尾。
+            BackfillClose(user, g, state, detail, atMs, srcFile);
         }
 
         /// <summary>
         /// 补全已知开始的运行。仅有结束锚点时，原文已经归档，不构造一条运行记录。
         /// </summary>
-        private static void BackfillCloseAsync(string user, string g, string state, string detail,
+        private static void BackfillClose(string user, string g, string state, string detail,
             long endMs, string srcFile)
         {
             if (endMs <= 0) return;
-            _ = Task.Run(async () =>
+            long from = 0, until = 0;
+            if (TryFileDay(srcFile, out long fileDay))
             {
-                try
-                {
-                    long from = 0, until = 0;
-                    if (TryFileDay(srcFile, out long fileDay))
-                    {
-                        from = fileDay;
-                        until = fileDay + 24L * 60 * 60 * 1000;
-                    }
-                    var row = await RunRecordStore.FindOpenRunAsync(user, g, default, from, until, endMs)
-                        .ConfigureAwait(false);
-                    if (row == null) return;
-
-                    string endDay = DayOf(endMs);
-                    RunRecordStore.CloseRun(new RunClose
-                    {
-                        RunId = row.RunId,
-                        EndAtMs = endMs,
-                        State = state,
-                        Detail = detail,
-                        SrcFileEnd = BaseName(srcFile),
-                        EndDay = endDay,
-                        IsCrossDay = row.StartDay != endDay,
-                        IsBackfilled = true,
-                        Exp = row.Exp,
-                        Mora = row.Mora,
-                        Picks = row.Picks,
-                    });
-                }
-                catch { /* 补全失败不阻塞主流程 */ }
+                from = fileDay;
+                until = fileDay + 24L * 60 * 60 * 1000;
+            }
+            RunRecordStore.CloseMatchingOpenRun(user, g, from, until, new RunClose
+            {
+                EndAtMs = endMs,
+                State = state,
+                Detail = detail,
+                SrcFileEnd = BaseName(srcFile),
+                EndDay = DayOf(endMs),
+                IsBackfilled = true,
             });
         }
 
@@ -1643,6 +1752,8 @@ namespace SoulLink.Services
                 RoundCount = run.RoundSeen,
                 DogfoodExp = run.DogfoodExp,
                 DogfoodMora = run.DogfoodMora,
+                LiveAccount = BackfillMode.Value ? "" : run.Account,
+                GroupName = run.Group,
                 EndDay = DayOf(end),
                 // O5：跨天分段两段都置 1（「参与跨天分段」语义，非纯日历判断）
                 IsCrossDay = daySplit || DayOf(run.StartAtMs) != DayOf(end),
@@ -1731,6 +1842,7 @@ namespace SoulLink.Services
             if (run.Route != null
                 && string.Equals(run.Route.Name, name, StringComparison.OrdinalIgnoreCase)
                 && run.Route.Kind != "script"
+                && run.Route.RoundStartedAtMs == run.RoundStartedAtMs
                 && kind != "route")          // route 锚点自身仍然开新窗（它是真正的边界）
             {
                 run.LastEventMs = Math.Max(run.LastEventMs, atMs);
@@ -1746,6 +1858,7 @@ namespace SoulLink.Services
             if (run.Route != null
                 && string.Equals(run.Route.Kind, kind, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(run.Route.Name, name, StringComparison.OrdinalIgnoreCase)
+                && run.Route.RoundStartedAtMs == run.RoundStartedAtMs
                 && atMs > 0 && run.Route.StartAtMs > 0
                 && Math.Abs(atMs - run.Route.StartAtMs) < 2000)
             {
@@ -1760,6 +1873,8 @@ namespace SoulLink.Services
             if (run.Route != null)
             {
                 string evictState = run.Route.HasFailure ? "Failed" : "Interrupted";
+                if (run.Route.Kind is "route" or "cd_line" && atMs >= run.Route.StartAtMs)
+                    RunRecordStore.AddRouteEvidence(run.Route.RouteId, atMs, BgiRouteEvidenceKind.RouteStop);
 
                 // ★★ t69 修复（route 层负时长，实测 -1651s / -28047s）：
                 //
@@ -1796,6 +1911,7 @@ namespace SoulLink.Services
                 ParentRouteId = parentRouteId,
                 StartAtMs = startMs,
                 SrcFile = BaseName(srcFile),
+                RoundStartedAtMs = run.RoundStartedAtMs,
             };
             run.Route = route;
             run.LastEventMs = Math.Max(run.LastEventMs, startMs);
@@ -1819,7 +1935,7 @@ namespace SoulLink.Services
         /// 路线/脚本结束。kindHint="script"（带耗时）只关 script 窗口；
         /// kindHint=null 时：name 匹配当前 route 窗口 → 关 route；匹配 script → 关 script。
         /// </summary>
-        private static void EndRoute(string user, string name, string? kindHint, long atMs, string durText,
+        private static void EndRoute(string user, string name, string? kindHint, long atMs, string srcFile, string durText,
             bool completed = false, string? interruption = null)
         {
             if (!OpenRuns.TryGetValue(user, out var run) || run?.Route == null) return;
@@ -1839,6 +1955,9 @@ namespace SoulLink.Services
                     ? "传送报错后路线已完成" : "传送重试成功，路线已完成",
                 _ => "",
             };
+            if (route.Kind is "route" or "cd_line" && atMs >= route.StartAtMs && MatchesEvidenceSource(run, srcFile))
+                RunRecordStore.AddRouteEvidence(route.RouteId, atMs, state != "Finished" ? BgiRouteEvidenceKind.RouteStop :
+                    completed ? BgiRouteEvidenceKind.RouteCompleted : BgiRouteEvidenceKind.TrackingTaskEnded);
             CloseRouteLocked(run, route, state, end, dur, outcomeDetail);
             run.Route = null;
         }
@@ -1985,7 +2104,7 @@ namespace SoulLink.Services
         /// 有 route 打开就计入（含激活CD 线路），不论 kind。M) 行序号+偏移入自然键。
         /// </summary>
         private static void AccumPick(string user, string item, long atMs, string kind,
-            int lineStart, int matchOffset, string srcFile, long chunkOffset)
+            long lineStart, int matchOffset, string srcFile, long chunkOffset)
         {
             if (!OpenRuns.TryGetValue(user, out var run) || run == null)
             {
@@ -2072,12 +2191,23 @@ namespace SoulLink.Services
         /// 用户要求：有轮次记轮次，无轮次只记配置组启动次数；一次启动内多轮仍算「1 次运行」。
         /// 同一 run 内 N 会递增（1,2,3,4），取最新值写入 round_index，RoundSeen 记最大轮号。
         /// </summary>
-        private static void TouchRound(string user, int idx, int total, string host, string srcFile)
+        private static void TouchRound(string user, int idx, int total, string host, string srcFile, long atMs)
         {
             if (!OpenRuns.TryGetValue(user, out var run) || run == null) return;
             // 跨文件串扰保护：历史文件的轮次不能改写今天 run 的轮次。
-            if (!IsSameDayAsOpenRun(run, srcFile)) return;
+            if (!MatchesEvidenceSource(run, srcFile)) return;
             if (idx <= 0) return;
+            if (atMs > 0 && (run.RoundIndex != idx || run.RoundStartedAtMs == 0))
+            {
+                if (run.RoundIndex > 0 && run.RoundIndex != idx)
+                    RecordRouteActivity(user, srcFile, atMs, BgiRouteEvidenceKind.RouteStop, long.MaxValue);
+                else if (run.Route is { Kind: "route" or "cd_line" } route)
+                {
+                    route.RoundStartedAtMs = atMs;
+                    if (route.TrackingObserved) RunRecordStore.AddRouteEvidence(route.RouteId, atMs, BgiRouteEvidenceKind.RoundStart);
+                }
+                run.RoundStartedAtMs = atMs;
+            }
             run.RoundIndex = idx;
             if (total > 0) run.RoundTotal = total;
             if (host.Length > 0) run.RoundHost = host;
@@ -2180,6 +2310,7 @@ namespace SoulLink.Services
 
             RunRecordStore.AddError(new ErrorRecord
             {
+                Account = user,
                 RunId = runId,
                 RouteId = routeId,
                 TsMs = ts,

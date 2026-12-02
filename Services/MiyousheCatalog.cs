@@ -25,9 +25,8 @@ namespace SoulLink.Services
                     "https://www.miyoushe.com/","https://passport-api.miyoushe.com/account/ma-cn-passport/web/createQRLogin",
                     "https://passport-api.miyoushe.com/account/ma-cn-passport/web/queryQRLoginStatus","https://bbs-api.miyoushe.com",
                     "ltoken_v2","ltuid_v2","cookie_token_v2","account_id_v2","stoken_v2","cn",true),
-                ["os"]=new("os","https://sg-public-api.hoyolab.com","","k4zvksw6yn4c",
-                    "https://act.hoyolab.com/","https://passport-api.hoyoverse.com/account/ma-cn-passport/web/createQRLogin",
-                    "https://passport-api.hoyoverse.com/account/ma-cn-passport/web/queryQRLoginStatus","https://bbs-api-os.hoyolab.com",
+                ["os"]=new("os","https://sg-public-api.hoyolab.com","https://sg-hk4e-api.hoyolab.com/event/ysledgeros","k4zvksw6yn4c",
+                    "https://act.hoyolab.com/","","","https://bbs-api-os.hoyolab.com",
                     "ltoken","ltuid","cookie_token","account_id","stoken","os",false)
             };
 

@@ -20,6 +20,7 @@ namespace SoulLink.Controls
         public event Action<FlowNode?>? NodeSelected;
         public event Action? Changed;
         public event Action<FlowNode>? NodeDeleteRequested;
+        private readonly ContextMenu _nodeMenu = new();
         /// <summary>连线操作的人话提示（建立成功 / 被拒绝的原因）。</summary>
         public event Action<string>? Notice;
         /// <summary>画笔开关、连续连接的当前起点及结束原因。</summary>
@@ -131,6 +132,14 @@ namespace SoulLink.Controls
 
         public FlowCanvas()
         {
+            var delete = new MenuItem { Header = "删除节点" };
+            delete.Click += (_, _) =>
+            {
+                if (_nodeMenu.PlacementTarget is FrameworkElement { Tag: FlowNode node } &&
+                    _flow?.Nodes.Contains(node) == true)
+                    NodeDeleteRequested?.Invoke(node);
+            };
+            _nodeMenu.Items.Add(delete);
             Background = Brushes.Transparent;
             ClipToBounds = true;
             Focusable = true;
@@ -337,6 +346,7 @@ namespace SoulLink.Controls
                 Background = UiBrush.Get("DialogSurface", 0xF2),
                 Cursor = PaintMode ? Cursors.Cross : Cursors.Hand,
                 Tag = n,
+                ContextMenu = _nodeMenu,
                 Effect = glow
             };
 
@@ -402,6 +412,8 @@ namespace SoulLink.Controls
             if (n.Kind != FlowNodeKind.Terminate)
             {
                 var outPort = BuildPort(accent);
+                outPort.Tag = n;
+                outPort.ContextMenu = _nodeMenu;
                 SetLeft(outPort, n.X + NodeW / 2 - 12);
                 SetTop(outPort, n.Y + NodeH - 12);
                 Children.Add(outPort);
@@ -418,6 +430,8 @@ namespace SoulLink.Controls
             // ★ 入口放顶边中间（用户要求）：判定节点左右两侧被"是/否"占用，
             //   输入若还在左边会和输出挤在一起，分不清哪条是进哪条是出。
             var inPort = BuildPort(accent, false);
+            inPort.Tag = n;
+            inPort.ContextMenu = _nodeMenu;
             SetLeft(inPort, n.X + NodeW / 2 - 6);
             SetTop(inPort, n.Y - 6);
             Children.Add(inPort);
@@ -425,7 +439,6 @@ namespace SoulLink.Controls
             if (n.Kind == FlowNodeKind.Terminate) _statusViews[n.Id] = (border, statusView, null);
 
             border.MouseLeftButtonDown += (_, e) => BeginDrag(n, e);
-            border.MouseRightButtonUp += (_, __) => NodeDeleteRequested?.Invoke(n);
         }
 
         private static Ellipse BuildPort(string accent, bool filled = true)

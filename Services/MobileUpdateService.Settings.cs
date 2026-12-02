@@ -46,6 +46,7 @@ internal static partial class MobileUpdateService
             return new { ok = true, settings = new
             {
                 revision = request.Revision,
+                experimentalEnabled = ExperimentalModule.Enabled,
                 canEditOptions = request.CanEditOptions,
                 canEditTarget,
                 backupUser = bgi.BackupUser,
@@ -139,11 +140,12 @@ internal static partial class MobileUpdateService
             canEditTarget = settings.IsRemoteControlEnabledFor(accountId),
             bgi = kind == Bgi ? new
             {
+                experimentalEnabled = ExperimentalModule.Enabled,
                 settings.BgiPackageDirectory,
                 settings.BgiBackupUserBeforeUpdate,
                 settings.BgiDeleteLocalPackageAfterSuccess,
                 settings.BgiDeleteDownloadedPackageAfterSuccess,
-                after = settings.GetBgiUpdateAction(binding.User, binding.Exe)
+                after = ExperimentalModule.EffectiveAction(settings, binding.User, binding.Exe)
             } : null,
             route = kind == Routes ? new
             {
@@ -180,7 +182,7 @@ internal static partial class MobileUpdateService
         settings.BgiBackupUserBeforeUpdate, settings.BgiDeleteLocalPackageAfterSuccess,
         settings.BgiDeleteDownloadedPackageAfterSuccess,
         string.IsNullOrWhiteSpace(settings.BgiPackageDirectory) ? "电脑默认下载目录" : "电脑自定义安装包目录",
-        settings.GetBgiUpdateAction(binding.User, binding.Exe));
+        ExperimentalModule.EffectiveAction(settings, binding.User, binding.Exe));
 
     private static RouteSettingsSnapshot ReadRouteSettings(RouteUpdateSettings settings, Binding binding)
     {
@@ -209,7 +211,8 @@ internal static partial class MobileUpdateService
         var mode = modeId switch
         {
             "none" => BgiAfterUpdateMode.None,
-            "resume" => BgiAfterUpdateMode.ResumeOriginal,
+            "resume" when ExperimentalModule.Enabled => BgiAfterUpdateMode.ResumeOriginal,
+            "resume" => throw new UpdateSettingsException("请先在电脑端启用 Experimental 模块"),
             "oneDragon" => BgiAfterUpdateMode.StartOneDragon,
             "group" => BgiAfterUpdateMode.StartGroup,
             _ => throw new UpdateSettingsException("更新后操作无效"),

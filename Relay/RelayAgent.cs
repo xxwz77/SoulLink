@@ -525,21 +525,23 @@ namespace SoulLink.Relay
         private static void StartIdleReleaseWatchdog()
         {
             if (_idleReleaseTimer != null) return;
-            _idleReleaseTimer = new Timer(_ =>
+            _idleReleaseTimer = new Timer(_ => ReleaseIdleWebInputs(), null, WebIdleReleaseMs, WebIdleReleaseMs);
+        }
+
+        internal static void ReleaseIdleWebInputs()
+        {
+            try
             {
-                try
+                if (Environment.TickCount64 - Volatile.Read(ref _lastWebActivity) < WebIdleReleaseMs) return;
+                lock (WebInputGate)
                 {
+                    if (WebHeldButtons.Count == 0 && WebHeldKeys.Count == 0) return;
                     if (Environment.TickCount64 - Volatile.Read(ref _lastWebActivity) < WebIdleReleaseMs) return;
-                    lock (WebInputGate)
-                    {
-                        if (WebHeldButtons.Count == 0 && WebHeldKeys.Count == 0) return;
-                        if (Environment.TickCount64 - Volatile.Read(ref _lastWebActivity) < WebIdleReleaseMs) return;
-                        Log("Web 前端断连看门狗：无输入活动超时，释放按键");
-                        ReleaseWebHeldInputs();
-                    }
+                    Log("Web 前端断连看门狗：无输入活动超时，释放按键");
+                    ReleaseWebHeldInputs();
                 }
-                catch { }
-            }, null, WebIdleReleaseMs, WebIdleReleaseMs);
+            }
+            catch { }
         }
 
         private const int SM_CXSCREEN = 0;
@@ -681,6 +683,9 @@ namespace SoulLink.Relay
             public int StreamFps { get; set; }
             public int RecordFps { get; set; }
             public int CaptureMode { get; set; }
+            public string DropEndpoint { get; set; } = "";
+            public string DropUserSid { get; set; } = "";
+            public int DropSessionId { get; set; }
 
             /// <summary>
             /// 非 0 表示"先定位到 X,Y 再点击"。
@@ -817,7 +822,7 @@ namespace SoulLink.Relay
                         InputTrace.Write("AGENT_CONNECT", "已连上宿主管道 pid=" + Process.GetCurrentProcess().Id
                             + " 会话=" + Process.GetCurrentProcess().SessionId + " 管道=" + pipeName);
                         idleRounds = 0;
-                        ServePipe(pipe, stop);
+                        ServePipe(pipe, pipeName, stop);
                         break; // 宿主消失后不保留孤儿代理和输入状态。
                     }
                 }
@@ -856,10 +861,12 @@ namespace SoulLink.Relay
         private static Stopwatch _traceRelaySw = Stopwatch.StartNew();
         private static int _traceCmdCount;
 
-        private static void ServePipe(Stream pipe, ManualResetEventSlim stop)
+        private static void ServePipe(NamedPipeClientStream pipe, string pipeName, ManualResetEventSlim stop)
         {
             var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, leaveOpen: true);
             var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, leaveOpen: true) { AutoFlush = true };
+            using var relayLifetime = new CancellationTokenSource();
+            if (!BgiQueuePipe.GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint hostPid)) hostPid = 0;
 
             while (!stop.IsSet)
             {
@@ -894,7 +901,15 @@ namespace SoulLink.Relay
                 try
                 {
                     var req = JsonSerializer.Deserialize<Request>(line, Json);
-                    resp = req == null ? Fail("空指令") : req.WebInput ? ExecuteWeb(req) : Execute(req);
+                    if (req == null) resp = Fail("空指令");
+                    else if (req.WebInput) resp = ExecuteWeb(req);
+                    else if (string.Equals(req.Cmd, "rdpFileDrop", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool started = RdpFileDropReceiver.TryStart(pipeName, hostPid, req.DropEndpoint, req.DropSessionId,
+                            req.DropUserSid, req.X, req.Y, relayLifetime.Token);
+                        resp = started ? new Response { Ok = true } : Fail("目标会话已有拖放任务或文件通道不可用。");
+                    }
+                    else resp = Execute(req);
                     noReply = req != null && req.NoReply;
                 }
                 catch (Exception ex)
@@ -909,6 +924,7 @@ namespace SoulLink.Relay
                 catch { break; }
             }
 
+            relayLifetime.Cancel();
             ReleaseAllMouseButtons();
             ReleaseAllKeys();
             Log("宿主断开，释放鼠标/键盘并退出");

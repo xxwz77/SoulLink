@@ -37,7 +37,7 @@ namespace SoulLink.Services
         /// </summary>
         public static async Task<Result> PrepareAsync(
             int sessionId, string bgiExePath, bool stopBgi, bool closeGenshin,
-            int extraWaitSeconds, CancellationToken ct = default)
+            int extraWaitSeconds, CancellationToken ct = default, Func<bool>? authorize = null)
         {
             var log = new StringBuilder();
             string method = "none";
@@ -47,7 +47,7 @@ namespace SoulLink.Services
                 // 所有 stopBgi 调用都走全局启动守卫，不再把停止脚本快捷键当成关闭进程快捷键。
                 if (stopBgi)
                 {
-                    var guard = await BgiStartGuard.BeforeStartAsync(sessionId, bgiExePath, ct).ConfigureAwait(false);
+                    var guard = await BgiStartGuard.BeforeStartAsync(sessionId, bgiExePath, ct, authorize: authorize).ConfigureAwait(false);
                     if (!guard.Ok) return guard;
                     log.Append(guard.Message + "；"); method = guard.StopMethod;
                 }
@@ -62,6 +62,10 @@ namespace SoulLink.Services
                     }
                     else
                     {
+                        ct.ThrowIfCancellationRequested();
+                        if (authorize?.Invoke() == false)
+                            return new Result { Ok = false, Message = BgiStartGuard.AuthorizationChangedMessage, StopMethod = method };
+                        ct.ThrowIfCancellationRequested();
                         log.Append("结束原神进程 " + games.Count + " 个；");
                         KillAllInSession("YuanShen", sessionId);
                         if (!await WaitAllExitAsync("YuanShen", sessionId, 15000, ct).ConfigureAwait(false))

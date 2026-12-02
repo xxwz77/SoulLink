@@ -26,6 +26,16 @@ public static class ValidatorCheck
         Check(Error(FlowValidator.Validate(edit,cfg),"选择动作"),"未选动作时明确提示");
         action.Set("actionId","action-1");
         Check(!Error(FlowValidator.Validate(edit,cfg),"选择动作"),"选择动作后重新校验，不再提示未填写");
+        var owner = new Account { Id = "owner", UserName = "test-owner" };
+        cfg.Accounts.Add(owner);
+        cfg.Actions.AddRange([
+            new ActionItem { Id = "legacy", AccountId = owner.Id },
+            new ActionItem { Id = "batch", AccountId = owner.Id, Steps = [new ActionItem { AccountId = owner.Id }] },
+            new ActionItem { Id = "primary", AccountId = QuickActionPlan.PrimaryId }
+        ]);
+        Check(FlowActionBinding.Choices(cfg, owner).Select(choice => choice.Id).SequenceEqual(new[] { "legacy" })
+            && FlowActionBinding.ResolveAction("batch", owner, cfg, out _) == null,
+            "自动化节点继续只绑定所属账号的单项动作");
         var repeat=FlowValidator.Validate(f);
         Check(repeat.Issues.Any(i=>!i.IsError&&i.Message.StartsWith("未设置「当天完成」")),"无 END 提示循环执行");
         Check(repeat.Issues.All(i=>!i.Message.Contains("出口未连接")),"末尾动作不再误报出口未连接");

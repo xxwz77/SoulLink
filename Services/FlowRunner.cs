@@ -597,6 +597,13 @@ namespace SoulLink.Services
                         return (true, killed > 0 ? "已请求结束 " + killed + " 个 " + name + " 进程" : "目标账号下没有 " + name + " 进程");
                     }
                     // ★★ 3.2.8：录制回放执行器 ★★
+                    case FlowNodeType.ActSendQqScreenshot:
+                    {
+                        if (DesktopPlugins.GetActive(MessageSubscriptions.QqId) is not ISessionPictureMessenger messenger)
+                            return (false, "QQ 机器人模块尚未启用。");
+                        var sent = await messenger.SendScreenshotAsync(accountId).ConfigureAwait(false);
+                        return (sent.Ok, sent.Message);
+                    }
                     case FlowNodeType.ActScreenshot:
                     {
                         string tag = UserTagOf(accountId, cfg);

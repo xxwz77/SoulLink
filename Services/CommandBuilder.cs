@@ -24,9 +24,14 @@ namespace SoulLink.Services
 
         public static string ForAction(ActionItem a)
         {
-            string verb = a.Kind == ActionKind.Close ? "close" : a.Kind == ActionKind.Restart ? "restart" : "open";
-            string exe = Quote(ExePath);
-            return exe + " " + verb + " --action " + Quote(a.Name) + " --quiet";
+            bool useId = QuickActionPlan.IsBatch(a) || a.AccountId == QuickActionPlan.PrimaryId;
+            return ForSavedAction(useId ? a.Id : a.Name, a.Kind);
+        }
+
+        internal static string ForSavedAction(string selector, ActionKind kind)
+        {
+            string verb = kind == ActionKind.Close ? "close" : kind == ActionKind.Restart ? "restart" : "open";
+            return Quote(ExePath) + " " + verb + " --action " + Quote(selector) + " --quiet";
         }
 
         public static string ForTarget(string user, string exePath, ActionKind kind, int? session = null, string? args = null)
@@ -44,15 +49,16 @@ namespace SoulLink.Services
         public static string BatchFor(ActionItem a, AppConfig cfg)
         {
             var account = cfg.Accounts.FirstOrDefault(x => x.Id == a.AccountId);
-            string verb = a.Kind == ActionKind.Close ? "close" : a.Kind == ActionKind.Restart ? "restart" : "open";
-            string user = account?.UserName ?? "用户名";
+            string user = QuickActionPlan.IsBatch(a) ? string.Join("、", QuickActionPlan.Targets(a).Select(id =>
+                id == QuickActionPlan.PrimaryId ? "主账号" : cfg.Accounts.FirstOrDefault(x => x.Id == id)?.UserName ?? id))
+                : a.AccountId == QuickActionPlan.PrimaryId ? "主账号" : account?.UserName ?? "用户名";
 
             var sb = new System.Text.StringBuilder();
             sb.AppendLine("@echo off");
             sb.AppendLine("chcp 65001 >nul");
             sb.AppendLine("rem SoulLink 生成的命令 · 无需手填会话 ID");
             sb.AppendLine("rem 目标账号：" + user);
-            sb.AppendLine(Quote(ExePath) + " " + verb + " --action " + Quote(a.Name) + " --quiet");
+            sb.AppendLine(ForAction(a));
             sb.AppendLine("exit /b %errorlevel%");
             return sb.ToString();
         }

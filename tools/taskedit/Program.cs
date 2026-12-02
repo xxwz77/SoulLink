@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using SoulLink.Services;
 
 namespace SoulLink.TaskEdit
 {
@@ -83,7 +84,14 @@ namespace SoulLink.TaskEdit
                 Console.WriteLine("[TaskEdit] 配置：" + config.ConfigPath);
                 foreach (string w in config.Warnings) Console.WriteLine("[TaskEdit] 警告：" + w);
 
-                if (!config.MayListen(config.WebPort, authentication != null))
+                if (opts.RelayOnly && (authentication == null || opts.ParentPid <= 0 || opts.Port == opts.InternalPort ||
+                    !WebAccessPolicy.IsValidPort(opts.Port) || !WebAccessPolicy.IsValidPort(opts.InternalPort) ||
+                    !Guid.TryParseExact(authentication.Token, "N", out _)))
+                {
+                    Console.Error.WriteLine("[TaskEdit] 中转回环模式需要主程序管理和有效端口。");
+                    return 3;
+                }
+                if (!opts.RelayOnly && !config.MayListen(config.WebPort, authentication != null))
                 {
                     Console.WriteLine("[TaskEdit] 网页访问未开启，或缺少有效端口及访问口令。");
                     return 3;
@@ -100,12 +108,13 @@ namespace SoulLink.TaskEdit
                     parent.EnableRaisingEvents = true;
                 }
 
-                var server = new TaskEditServer(config, auth, authentication != null) { ConfigureFirewall = !opts.NoFirewall };
+                var server = new TaskEditServer(config, auth, authentication != null, relayOnly: opts.RelayOnly)
+                    { ConfigureFirewall = !opts.NoFirewall && !opts.RelayOnly };
                 if (!server.Start()) return 6;
                 if (authentication != null)
                 {
                     Console.WriteLine(ManagedWebAuthentication.ReadySignal);
-                    _ = Task.Run(() => ReadAuthenticationUpdates(server, quit));
+                    _ = Task.Run(() => ReadAuthenticationUpdates(server, quit, opts.RelayOnly));
                 }
 
                 // ── 优雅退出：Ctrl+C / Ctrl+Break / 进程关闭 ──
@@ -141,14 +150,15 @@ namespace SoulLink.TaskEdit
             }
         }
 
-        private static async Task ReadAuthenticationUpdates(TaskEditServer server, ManualResetEventSlim quit)
+        private static async Task ReadAuthenticationUpdates(TaskEditServer server, ManualResetEventSlim quit, bool relayOnly)
         {
             try
             {
                 while (await Console.In.ReadLineAsync().ConfigureAwait(false) is { } line)
                 {
                     var settings = ManagedWebAuthentication.Decode(line);
-                    if (string.IsNullOrWhiteSpace(settings.Password)) return;
+                    if (relayOnly ? !Guid.TryParseExact(settings.Token, "N", out _) : string.IsNullOrWhiteSpace(settings.Password))
+                        return;
                     server.ApplyAuthentication(settings);
                 }
             }
@@ -168,6 +178,7 @@ namespace SoulLink.TaskEdit
             internal int InternalPort;
             internal int ParentPid;
             internal bool NoFirewall;
+            internal bool RelayOnly;
             internal bool Check;
         }
 
@@ -190,6 +201,7 @@ namespace SoulLink.TaskEdit
                 else if (a.Equals("--parent-pid", StringComparison.OrdinalIgnoreCase) && int.TryParse(next, out int parentPid))
                 { o.ParentPid = parentPid; i++; }
                 else if (a.Equals("--no-firewall", StringComparison.OrdinalIgnoreCase)) o.NoFirewall = true;
+                else if (a.Equals("--relay-only", StringComparison.OrdinalIgnoreCase)) o.RelayOnly = true;
                 else if (a.Equals("--check", StringComparison.OrdinalIgnoreCase)) o.Check = true;
             }
             return o;

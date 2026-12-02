@@ -43,35 +43,36 @@ namespace SoulLink.Views
                 if (_closed) return;
                 if (release == null)
                 {
-                    ShowStatus("暂未找到可下载的正式版。当前版本 v" + CloudUpdater.CurrentVersion);
+                    ShowStatus("暂未找到可下载的更新。当前版本 v" + CloudUpdater.CurrentVersion);
                     return;
                 }
 
+                string channel = release.IsExperimental ? "内测版" : "正式版";
                 if (CloudUpdater.IsNewer(release))
                 {
                     ShowHistory(release);
-                    if (!CloudUpdater.IsDevelopmentBuild)
+                    if (CloudUpdater.CanInstall(release))
                     {
                         _installableUpdate = release;
-                        ShowStatus($"发现新版本 v{release.Version} · 当前 v{CloudUpdater.CurrentVersion}");
+                        ShowStatus($"发现{channel} v{release.Version} · 当前 v{CloudUpdater.CurrentVersion}");
                     }
                     else
                     {
-                        ShowStatus($"最新正式版 v{release.Version} · 当前 DEV v{CloudUpdater.CurrentVersion}");
+                        ShowStatus($"最新{channel} v{release.Version} · 当前 v{CloudUpdater.CurrentVersion}");
                     }
                 }
                 else
                 {
                     string status = release.Version == CloudUpdater.CurrentVersion
                         ? $"当前 v{CloudUpdater.CurrentVersion} 已是最新版本"
-                        : $"当前 v{CloudUpdater.CurrentVersion} · 最新正式版 v{release.Version}";
+                        : $"当前 v{CloudUpdater.CurrentVersion} · 最新{channel} v{release.Version}";
                     ShowStatus(status);
                 }
             }
             catch (Exception ex)
             {
                 if (!_closed)
-                    ShowStatus(ex is InvalidDataException ? "正式版缺少可验证的更新包，请稍后重试。"
+                    ShowStatus(ex is InvalidDataException ? "发布缺少可验证的更新包，请稍后重试。"
                         : "暂时无法检查更新，请检查网络后重试。", error: true);
             }
             finally
@@ -103,7 +104,8 @@ namespace SoulLink.Views
         private async void Update_Click(object sender, RoutedEventArgs e)
         {
             if (_download != null || _checking) return;
-            if (_installableUpdate == null)
+            var manifest = _installableUpdate;
+            if (manifest == null || !CloudUpdater.CanInstall(manifest))
             {
                 await CheckAsync();
                 return;
@@ -128,12 +130,13 @@ namespace SoulLink.Views
             string? package = null;
             try
             {
-                package = await CloudUpdater.DownloadAsync(_installableUpdate, progress, download.Token);
+                package = await CloudUpdater.DownloadAsync(manifest, progress, download.Token);
                 download.Token.ThrowIfCancellationRequested();
                 ShowStatus("校验完成，正在启动更新…");
-                string? failure = CloudUpdater.StartInstaller(package);
+                string? failure = CloudUpdater.StartInstaller(package, manifest);
                 if (failure != null)
                 {
+                    if (!CloudUpdater.CanInstall(manifest)) _installableUpdate = null;
                     ShowStatus(failure, error: true);
                     return;
                 }
@@ -147,7 +150,9 @@ namespace SoulLink.Views
             }
             catch (Exception ex)
             {
-                if (!_closed) ShowStatus(DownloadError(ex), error: true);
+                if (!CloudUpdater.CanInstall(manifest)) _installableUpdate = null;
+                if (!_closed) ShowStatus(_installableUpdate == null
+                    ? "此版本已不符合当前更新设置，请重新检查。" : DownloadError(ex), error: true);
             }
             finally
             {
@@ -158,7 +163,7 @@ namespace SoulLink.Views
                     DownloadProgress.IsIndeterminate = false;
                     DownloadProgress.Value = 0;
                     CancelDownloadButton.Visibility = Visibility.Collapsed;
-                    UpdateButton.Content = "重试更新";
+                    UpdateButton.Content = _installableUpdate == null ? "重新检查" : "重试更新";
                     UpdateButton.IsEnabled = true;
                 }
             }

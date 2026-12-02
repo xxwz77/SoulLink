@@ -37,45 +37,6 @@ namespace SoulLink.Views
         /// <summary>t64：两次整页重建之间的最小间隔（毫秒）。3 秒是实测安全的：状态显示延迟可接受，DWM 压力可忽略。</summary>
         private const int RebuildMinIntervalMs = 3000;
 
-        // ══ t2 问题1：米游社摘要「每秒闪一次」═══════════════════════════════
-        //
-        // 根因（实测确认）：
-        //   BuildMiyousheRow 每次都先把 TextBlock 建成「…」，
-        //   然后 _ = RefreshMiyousheAsync(status, ...) 异步回来再改 Text；
-        //   而页面每秒（或每次数据变化）都要 Rebuild() → Children.Clear() → 重建，
-        //   于是每重建一次就重演一遍「… → 已存储 · 12***34」，
-        //   用户看到的就是「一会儿省略号、一会儿 uid，一闪一闪」。
-        //
-        // 修法（三层一起）：
-        //   ① 缓存结果：重建时直接用上次的结果渲染，不再先画占位；
-        //   ② 只在缓存为空时才发起异步读取（原来每重建一次就多一个在途读取）；
-        //   ③ 异步回来后值没变就不碰 UI；值变了也只改那一个 TextBlock，
-        //      不整页 Rebuild —— 整页重建本身就是一次可见的重绘。
-        /// <summary>账号 → 上次读到的米游社摘要（重建时直接按它渲染）。</summary>
-        private readonly Dictionary<string, MiyousheView> _miyoushe
-            = new(StringComparer.OrdinalIgnoreCase);
-        /// <summary>账号 → 在途读取标记（同一账号同时只允许一次读取）。</summary>
-        private readonly HashSet<string> _miyousheLoading = new(StringComparer.OrdinalIgnoreCase);
-
-        /// <summary>t59：每账号的原神角色列表缓存（账号 → 角色 + 默认角色）。</summary>
-        private readonly Dictionary<string, (List<MiyousheRole> Roles, string DefaultRole, string Reason)> _miyousheRoles
-            = new(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> _miyousheRolesLoading = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, ComboBox> _miyousheRoleBoxes = new(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<ComboBox> _fillingMiyousheRoles = new();
-        /// <summary>账号 → 当前活在视觉树里的状态文本块（异步回来只改它自己）。</summary>
-        private readonly Dictionary<string, TextBlock> _miyousheBlocks
-            = new(StringComparer.OrdinalIgnoreCase);
-
-        /// <summary>米游社摘要的渲染快照：文案 + 是否已存储（决定颜色）+ 是否已拿到真值。</summary>
-        private sealed class MiyousheView
-        {
-            public string Text = "…";
-            public bool Stored;
-            /// <summary>false = 还只是占位，没读到过真值。</summary>
-            public bool Ready;
-        }
-
         // ══ t2 问题2：配置组卡片按组名合并 ═══════════════════════════════════
         private readonly Dictionary<string, string> _expandedGroupByAccount = new(StringComparer.OrdinalIgnoreCase);
 
@@ -117,8 +78,11 @@ namespace SoulLink.Views
         private readonly Dictionary<string, IReadOnlyList<SoulLink.Services.RunRecord>> _sqliteTodayRuns
             = new(StringComparer.OrdinalIgnoreCase);
         private bool _sqliteLoading;
-        private bool _sqliteLoaded;   // t62：是否已成功加载过一次今日 run
-        /// <summary>t71：上次查库的时刻 —— 节流用，避免每次 Rebuild 都打 DB。</summary>
+        private int _dataScopeGeneration;
+        private int _todayRunsDirty = 1;
+        private (string Id, string UserName)[] _todayRunScope = [];
+        private DateTime _todayRunDay = DateTime.MinValue;
+        /// <summary>上次查询今日运行记录的时刻。</summary>
         private DateTime _lastSqliteQuery = DateTime.MinValue;
         /// <summary>t71：查库最小间隔。3 秒足够跟上「配置组切换」这类低频变化。</summary>
         private const int SqliteQueryMinIntervalMs = 3000;
@@ -213,10 +177,6 @@ namespace SoulLink.Views
                     //   赋成 DateTime.Now，等于签名每秒都变，去重完全失效
                     //   （实测：加了它 CPU 从 13% 反弹到 52%）。
 
-                    // ★★ t61：角色数据也要进签名 —— 否则角色列表读回来后签名没变，
-                    //   界面不会刷新，下拉框永远停在「读取中…」。
-                    if (_miyousheRoles.TryGetValue(a.UserName, out var rv))
-                        sb.Append("roles=").Append(rv.Roles.Count).Append('/').Append(rv.DefaultRole).Append(';');
                 }
 
                 // 展开状态由卡片原地更新，不触发全页重建。
@@ -237,6 +197,7 @@ namespace SoulLink.Views
             _ = RefreshBgiSnapshotsAsync();
 
             var accounts = AccountScope.Accounts(App.Config);
+            ScheduleTodayRunsRefresh(accounts);
             var focused = FindFocusedAccount(accounts);
             // 删除或管理范围变化时优先移除旧卡片，常规状态更新仍使用重建冷却时间。
             if (_focusedAccountId != null && focused?.UserName != _shownFocusUser)
@@ -265,8 +226,9 @@ namespace SoulLink.Views
         private AccountState? GetDisplayState(Account account)
         {
             var state = AccountStateCenter.Get(account.Id);
-            if (_focusedAccountId == null) return state ?? AccountStateCenter.GetByUser(account.UserName);
-            return state != null && string.Equals(state.UserName, account.UserName, StringComparison.OrdinalIgnoreCase) ? state : null;
+            if (state != null && string.Equals(state.UserName, account.UserName, StringComparison.OrdinalIgnoreCase))
+                return state;
+            return _focusedAccountId == null ? AccountStateCenter.GetByUser(account.UserName) : null;
         }
 
         private static AccountState EmptyState(Account account)
@@ -274,14 +236,34 @@ namespace SoulLink.Views
 
         internal void OnPageActivated(string? accountId)
         {
-            if (_focusedAccountId != accountId) AccountCardsScroll.ScrollToTop();
+            if (_focusedAccountId != accountId)
+            {
+                AccountCardsScroll.ScrollToTop();
+                _dataScopeGeneration++;
+            }
             _focusedAccountId = accountId;
-            _refreshTick ??= TickHub.Register("DataCenter", 1, RefreshVisibleData);
+            if (_refreshTick == null)
+            {
+                BgiLogCenter.Changed += MarkTodayRunsDirty;
+                _refreshTick = TickHub.Register("DataCenter", 1, RefreshVisibleData);
+            }
             Activate();
+        }
+
+        public void Activate()
+        {
+            if (!IsVisible) return;
+            _ = RefreshBgiSnapshotsAsync();
+            ScheduleTodayRunsRefresh(AccountScope.Accounts(App.Config));
+            _lastSignature = "";
+            Rebuild();
         }
 
         internal void OnPageDeactivated()
         {
+            _dataScopeGeneration++;
+            _lastSqliteQuery = DateTime.MinValue;
+            BgiLogCenter.Changed -= MarkTodayRunsDirty;
             _refreshTick?.Dispose();
             _refreshTick = null;
         }
@@ -292,41 +274,14 @@ namespace SoulLink.Views
         private void ShowAllAccounts_Click(object sender, RoutedEventArgs e)
             => (Window.GetWindow(this) as MainWindow)?.NavigateTo("datacenter");
 
-        private bool _loadingMoraInterval;
-
-        public void Activate()
-        {
-            _loadingMoraInterval = true;
-            try
-            {
-                int minutes = App.Config?.Settings?.MiyousheLedgerIntervalMinutes ?? 60;
-                MoraIntervalBox.SelectedIndex = MiyousheHost.LedgerIntervalHours(minutes) - 1;
-            }
-            finally { _loadingMoraInterval = false; }
-
-            _ = RefreshBgiSnapshotsAsync();
-            _lastSignature = "";
-            Rebuild();
-        }
-
-        private void MoraInterval_Changed(object sender, SelectionChangedEventArgs e)
-        {
-            if (_loadingMoraInterval || MoraIntervalBox.SelectedIndex < 0 || App.Config?.Settings == null) return;
-
-            int minutes = (MoraIntervalBox.SelectedIndex + 1) * 60;
-            if (App.Config.Settings.MiyousheLedgerIntervalMinutes == minutes) return;
-            App.Config.Settings.MiyousheLedgerIntervalMinutes = minutes;
-            ConfigStore.Save(App.Config);
-        }
-
         private async void BtnRefresh_Click(object sender, RoutedEventArgs e)
         {
             BtnRefresh.IsEnabled = false;
             try
             {
                 await RefreshBgiSnapshotsAsync(force: true);
-                _miyoushe.Clear();
-                _miyousheRoles.Clear();
+                _lastSqliteQuery = DateTime.MinValue;
+                ScheduleTodayRunsRefresh(AccountScope.Accounts(App.Config));
                 _lastSignature = "";
             }
             finally { BtnRefresh.IsEnabled = true; }
@@ -368,11 +323,6 @@ namespace SoulLink.Views
                 FootNote.Text = "这里汇总每个账号的运行状态、BGI 路径、配置目录和快捷键。流程编辑器、启动台、更新页使用同一份账号数据。\n"
                     + "更换账号或路径会重新读取对应目录；BGI 的配置文件变更也会自动刷新。";
 
-                // ★ t2：清掉「在树上的米游社状态块」索引 —— 旧块即将被丢弃，
-                //   留着只会让异步结果写到一个已脱离视觉树的 TextBlock（既无效又占内存）。
-                //   缓存 _miyoushe 本身**不清**：它就是用来跨重建保持值稳定的。
-                _miyousheBlocks.Clear();
-                _miyousheRoleBoxes.Clear();
                 _liveStamps.Clear();   // t70：旧 TextBlock 即将丢弃，引用不能留
                 CardList.Children.Clear();
 
@@ -388,16 +338,6 @@ namespace SoulLink.Views
                         TextWrapping = TextWrapping.Wrap,
                         Foreground = UiBrush.Get("TextMuted")
                     });
-                }
-
-                // ★ t52：异步预载 run.db 今日记录（不阻塞首帧）。
-                // ★ t71：加 3 秒节流 —— 原来每次 Rebuild 都查一遍 DB，
-                //   而签名变化时 Rebuild 可能连续触发（配置组切换、状态变化…），
-                //   查询过于频繁。3 秒足够跟上「配置组切换」这种低频变化。
-                if (allStates.Length > 0 && (DateTime.UtcNow - _lastSqliteQuery).TotalMilliseconds >= SqliteQueryMinIntervalMs)
-                {
-                    _lastSqliteQuery = DateTime.UtcNow;
-                    _ = EnsureSqliteTodayRunsAsync(allStates);
                 }
 
                 for (int i = 0; i < states.Length; i++) CardList.Children.Add(BuildCard(states[i], i % 2 != 0));
@@ -435,6 +375,7 @@ namespace SoulLink.Views
             _lastBgiSnapshotAt = DateTime.UtcNow;
             try
             {
+                int generation = _dataScopeGeneration;
                 var config = App.Config;
                 string[] users = AccountScope.Accounts(config).Select(a => a.UserName)
                     .Where(user => !string.IsNullOrWhiteSpace(user)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -443,6 +384,10 @@ namespace SoulLink.Views
                     if (force) AccountStateCenter.RefreshNow(config);
                     return users.Select(user => force ? BgiDataCenter.Refresh(user) : BgiDataCenter.Get(user)).ToArray();
                 });
+                if (generation != _dataScopeGeneration || !IsVisible) return;
+                var allowed = AccountScope.Accounts(App.Config).Select(account => account.UserName)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                snapshots = snapshots.Where(snapshot => allowed.Contains(snapshot.UserName)).ToArray();
                 bool changed = _bgiSnapshots.Count != snapshots.Length;
                 foreach (var snapshot in snapshots)
                 {
@@ -595,334 +540,8 @@ namespace SoulLink.Views
             var automation = BuildAutomationData(st);
             Grid.SetRow(automation,2);
             root.Children.Add(automation);
-            var miyoushe = BuildMiyousheRow(st);
-            Grid.SetRow(miyoushe,3);
-            root.Children.Add(miyoushe);
             card.Child = root;
             return card;
-        }
-
-        /// <summary>
-        /// 米游社摘要行（t33 需求1 + t2 修复闪烁）。只放「一行放得下」的摘要 + 操作入口，
-        /// 详情全部在网页。
-        ///
-        /// ★ t2 关键：**先按缓存渲染**，只有缓存为空时才异步读取。
-        ///   旧实现每次都先画「…」再异步改，配合每秒整页重建 = 每秒闪一次。
-        /// </summary>
-        private UIElement BuildMiyousheRow(AccountState st)
-        {
-            var border = new Border
-            {
-                Margin = new Thickness(0, 12, 0, 0),
-                Padding = new Thickness(0, 8, 0, 0),
-                BorderThickness = new Thickness(0, 1, 0, 0),
-                BorderBrush = UiBrush.Get("TextPrimary", 0x20)
-            };
-            var panel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-
-            panel.Children.Add(new TextBlock
-            {
-                Text = "米游社",
-                FontSize = 11,
-                FontWeight = FontWeights.SemiBold,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 10, 0),
-                Foreground = UiBrush.Get("TextPrimary")
-            });
-
-            // ★ t2：有缓存就按缓存值渲染（不先画占位，因此没有「…→uid」的跳变）
-            bool cached = _miyoushe.TryGetValue(st.UserName, out var view) && view != null;
-            var status = new TextBlock
-            {
-                Text = cached ? view!.Text : "…",
-                FontSize = 10.5,
-                VerticalAlignment = VerticalAlignment.Center,
-                Foreground = cached && view!.Stored
-                    ? UiBrush.Get("MintBrush")
-                    : UiBrush.Get("TextSecondary")
-            };
-            panel.Children.Add(status);
-            // 记下「当前活在视觉树里」的那个块：异步回来只改它，不改整页。
-            _miyousheBlocks[st.UserName] = status;
-
-            // 操作按钮（扫码登录 / 一键导入 / 删除凭据 / 查看详情→）
-            var btnQr = new Button
-            {
-                Content = "扫码登录",
-                Style = (Style)FindResource("GhostButton"),
-                Padding = new Thickness(10, 4, 10, 4),
-                Margin = new Thickness(10, 0, 6, 0),
-                FontSize = 10.5
-            };
-            btnQr.Click += async (_, __) => await OpenQrAsync(st.UserName);
-            panel.Children.Add(btnQr);
-
-            var btnImport = new Button
-            {
-                Content = "一键导入",
-                Style = (Style)FindResource("GhostButton"),
-                Padding = new Thickness(10, 4, 10, 4),
-                Margin = new Thickness(0, 0, 6, 0),
-                FontSize = 10.5
-            };
-            btnImport.Click += async (_, __) => await ImportAsync(st.UserName);
-            panel.Children.Add(btnImport);
-
-            var btnDel = new Button
-            {
-                Content = "删除凭据",
-                Style = (Style)FindResource("GhostButton"),
-                Padding = new Thickness(10, 4, 10, 4),
-                Margin = new Thickness(0, 0, 6, 0),
-                FontSize = 10.5
-            };
-            btnDel.Click += (_, __) =>
-            {
-                MiyousheCredentialStore.Delete(st.UserName, "cn");
-                MiyousheCredentialStore.Delete(st.UserName, "os");
-                // 删除后强制重读一次（缓存作废，但**不**整页重建）
-                _miyoushe.Remove(st.UserName);
-                _miyousheRoles.Remove(st.UserName);
-                _ = RefreshMiyousheAsync(st.UserName, force: true);
-            };
-            panel.Children.Add(btnDel);
-
-            // ★★ t59：**原神角色切换**（用户明确要求「绑定多个原神账号应该可以切换、设为默认」）。
-            //   之前只做了网页版（#/miyoushe），主程序这里一行都没有 —— 用户在主程序里完全找不到。
-            //   设计：一个 ComboBox 列出该米游社账号绑定的所有原神角色；
-            //   选中即调 POST /api/miyoushe/roles 设为默认（持久化到 Settings.MiyousheDefaultRole）。
-            var roleBox = new ComboBox
-            {
-                MinWidth = 170,
-                MaxWidth = 240,
-                FontSize = 10.5,
-                Margin = new Thickness(10, 0, 6, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-                ToolTip = "选择用来拉取摩拉流水的默认原神角色",
-                Visibility = Visibility.Collapsed   // 读到角色后再显示
-            };
-            _miyousheRoleBoxes[st.UserName] = roleBox;
-            roleBox.SelectionChanged += async (_, __) =>
-            {
-                if (_fillingMiyousheRoles.Contains(roleBox)) return;
-                if (roleBox.SelectedItem is ComboBoxItem item && item.Tag is string uid && uid.Length > 0)
-                {
-                    if (string.Equals(MiyousheService.GetDefaultRole(st.UserName), uid, StringComparison.OrdinalIgnoreCase))
-                        return;
-                    roleBox.IsEnabled = false;
-                    try
-                    {
-                        bool saved = await MiyousheService.SetDefaultRoleAsync(st.UserName, uid, default).ConfigureAwait(true);
-                        if (!saved) ThemedMessage.Error(Window.GetWindow(this), "米游社", "设置默认角色失败。");
-                        await RefreshMiyousheRolesAsync(st.UserName).ConfigureAwait(true);
-                    }
-                    catch (Exception ex) { App.AppendErrorLog("DataCenter.DefaultRole", ex); }
-                    finally { roleBox.IsEnabled = true; }
-                }
-            };
-            panel.Children.Add(roleBox);
-
-            border.Child = panel;
-
-            // ★★ t61 修复（角色下拉框刷新时消失）：
-            //   旧代码无条件走异步（除非已有缓存），而 Rebuild 每次重建 roleBox 都是新的、
-            //   初始 Visibility=Collapsed，要等异步回来才 Visible —— 期间它就是「消失」状态。
-            //   而每秒的定时器只要签名变了一次就会 Rebuild → 下拉框反复消失/出现，
-            //   用户根本点不中（这也解释了他说的「无法切换」）。
-            //
-            //   现在的修法：
-            //     ① 有缓存 → **同步**填充 + 显示（重建当拍就有内容，零等待）；
-            //     ② 无缓存 → 先给一个「读取中…」占位项让它**立刻可见**，异步回来再替换；
-            //     ③ 角色数据参与 BuildSignature（见下方），避免无意义的整页重建。
-            if (_miyousheRoles.TryGetValue(st.UserName, out var cachedRoles))
-            {
-                FillRoleBox(roleBox, cachedRoles.Roles, cachedRoles.DefaultRole);   // 同步，当拍可见
-            }
-            else
-            {
-                // 立刻可见的占位（避免「先消失再出现」）
-                roleBox.Items.Clear();
-                roleBox.Items.Add(new ComboBoxItem { Content = "（读取角色中…）", IsEnabled = false });
-                roleBox.SelectedIndex = 0;
-                roleBox.Visibility = Visibility.Visible;
-                _ = RefreshMiyousheRolesAsync(st.UserName);
-            }
-            // ★ t2：只有「还没有缓存」或「强制刷新」时才发起异步读取。
-            //   原来无条件 `_ = RefreshMiyousheAsync(status, ...)`：页面每次重建都多发一次
-            //   读取，回来又各自改一次 Text —— 闪烁的直接来源。
-            if (!cached || !view!.Ready) _ = RefreshMiyousheAsync(st.UserName);
-            return border;
-        }
-
-
-        /// <summary>
-        /// t59：把角色列表填进 ComboBox。有多个角色才显示，只有一个角色时隐藏（没什么可切换的）。
-        /// ★ 填充时先解绑事件，避免程序化选中触发「设为默认」请求。
-        /// </summary>
-        private void FillRoleBox(ComboBox box, List<MiyousheRole> roles, string defaultRole)
-        {
-            _fillingMiyousheRoles.Add(box);
-            try
-            {
-                box.Items.Clear();
-                if (roles.Count == 0)
-                {
-                    box.Visibility = Visibility.Collapsed;
-                    return;
-                }
-
-                ComboBoxItem? pick = null;
-                foreach (var r in roles)
-                {
-                    // ★ t61：用户明确「cn_gf01 是多余的」——只显示昵称 + 等级，
-                    //   区服代码（cn_gf01/cn_qd01）是技术内码，对用户没有意义。
-                    string label = r.Nickname + "  Lv." + r.Level;
-                    var item = new ComboBoxItem { Content = label, Tag = r.GameUid };
-                    box.Items.Add(item);
-                    if (!string.IsNullOrEmpty(defaultRole)
-                        && string.Equals(r.GameUid, defaultRole, StringComparison.OrdinalIgnoreCase))
-                        pick = item;
-                }
-                if (pick == null)
-                {
-                    pick = new ComboBoxItem { Content = "请选择默认角色", IsEnabled = false };
-                    box.Items.Insert(0, pick);
-                }
-                box.SelectedItem = pick;
-                box.Visibility = Visibility.Visible;
-            }
-            finally { _fillingMiyousheRoles.Remove(box); }
-        }
-
-        /// <summary>
-        /// t59：异步读角色并填充。不整页重建（沿用 t2 的不闪烁原则）。
-        /// 同一账号只允许一次在途读取。
-        /// </summary>
-        private async Task RefreshMiyousheRolesAsync(string account)
-        {
-            if (string.IsNullOrWhiteSpace(account)) return;
-            if (!_miyousheRolesLoading.Add(account)) return;   // 在途去重
-            try
-            {
-                var (roles, reason) = await MiyousheService.GetRolesForUiAsync(account, default).ConfigureAwait(true);
-                string defaultRole = MiyousheService.GetDefaultRole(account);
-                _miyousheRoles[account] = (roles, defaultRole, reason);
-                if (_miyousheRoleBoxes.TryGetValue(account, out var box)) FillRoleBox(box, roles, defaultRole);
-            }
-            catch { }
-            finally { _miyousheRolesLoading.Remove(account); }
-        }
-
-        /// <summary>
-        /// 读一次米游社登录状态并写进缓存。
-        ///
-        /// ★ t2：签名从 (TextBlock, account) 改成 (account, force)。
-        ///   旧签名把「改哪个控件」当成参数传进来，导致异步结果只能写死到
-        ///   建它时那个 TextBlock —— 页面一重建，那个块已经不在树上了，
-        ///   新块又画回占位，于是每重建一次就闪一次。
-        ///   现在只更新缓存，然后找**当前**在树上的块改文字；值没变就什么都不做。
-        /// </summary>
-        private async Task RefreshMiyousheAsync(string account, bool force = false)
-        {
-            if (string.IsNullOrWhiteSpace(account)) return;
-            if (!force && _miyousheLoading.Contains(account)) return;   // 同一账号只允许一次在途读取
-            _miyousheLoading.Add(account);
-            try
-            {
-                var st = await MiyousheService.LoginStatusAsync(account, default).ConfigureAwait(true);
-                string stateText = st.State switch
-                {
-                    "stored" => "已存储",
-                    "needs_login" => "需重扫",
-                    _ => "未登录"
-                };
-                string uid = st.AidMasked.Length > 0
-                    ? st.AidMasked
-                    : (st.Uid.Length > 0 ? MiyousheCredentialStore.Mask(st.Uid) : "");
-                ApplyMiyousheView(account, stateText + (uid.Length > 0 ? " · " + uid : ""),
-                    st.State == "stored", ready: true);
-            }
-            catch
-            {
-                // ★ 读取失败**不**覆盖已缓存的好值：网络抖动不该把「已存储」变成「读取失败」，
-                //   那同样是一次可见的闪烁。只有从来没读到过才显示失败。
-                if (!_miyoushe.TryGetValue(account, out var cachedView) || cachedView == null || !cachedView.Ready)
-                    ApplyMiyousheView(account, "状态读取失败", false, ready: true);
-            }
-            finally { _miyousheLoading.Remove(account); }
-        }
-
-        /// <summary>
-        /// 把一次读取结果落到缓存，并**只在值变化时**改当前在树上的那个 TextBlock。
-        /// ★ 刻意不调用 Rebuild()：整页重建本身是一次全量重绘，正是闪烁的表现形式。
-        /// </summary>
-        private void ApplyMiyousheView(string account, string text, bool stored, bool ready)
-        {
-            if (_miyoushe.TryGetValue(account, out var prev) && prev != null
-                && prev.Text == text && prev.Stored == stored && prev.Ready == ready)
-                return;                                     // 值没变：连缓存都不动
-
-            _miyoushe[account] = new MiyousheView { Text = text, Stored = stored, Ready = ready };
-
-            TextBlock? live = null;
-            try { _miyousheBlocks.TryGetValue(account, out live); } catch { }
-            if (live == null) return;                       // 卡片不在树上：下次重建自然用缓存
-            live.Text = text;
-            try
-            {
-                live.Foreground = stored
-                    ? UiBrush.Get("MintBrush")
-                    : UiBrush.Get("TextSecondary");
-            }
-            catch { }
-        }
-
-        private async Task OpenQrAsync(string account)
-        {
-            try
-            {
-                var w = new MiyousheQrWindow(account, "cn") { Owner = Window.GetWindow(this) };
-                w.ShowDialog();
-                // 扫码后凭据可能变了：作废缓存并强制重读（一次性用户动作）
-                // ★ t62：**不再主动 Rebuild** —— 与 EnsureSqliteTodayRunsAsync 的死循环教训一致：
-                //   任何「异步回来又触发整页重建」的路径都可能自激。这里只作废缓存，
-                //   下一次定时器刷新（1 秒、签名去重）自然会用新数据。最多晚 1 秒，绝不会卡死。
-                _miyoushe.Remove(account);
-                _miyousheRoles.Remove(account);
-                _ = RefreshMiyousheAsync(account, force: true);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show("扫码窗口打开失败：" + ex.Message, "米游社", MessageBoxButton.OK, MessageBoxImage.Warning);
-            }
-        }
-
-        private async Task ImportAsync(string account)
-        {
-            try
-            {
-                var dlg = new Microsoft.Win32.OpenFolderDialog { Title = "选择 BetterGI 目录" };
-                if (dlg.ShowDialog() != true) return;
-                string path = dlg.FolderName;
-                var probe = MiyousheImporter.Probe(account, path);
-                if (!probe.Ok)
-                {
-                    MessageBox.Show("未识别到有效凭据：\n" + probe.Detail, "一键导入", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
-                }
-                var confirm = MessageBox.Show("已找到米游社凭据，是否导入到当前账号？", "一键导入", MessageBoxButton.YesNo, MessageBoxImage.Question);
-                if (confirm != MessageBoxResult.Yes) return;
-                var outcome = await MiyousheImporter.ImportAsync(account, path, true, default).ConfigureAwait(true);
-                MessageBox.Show("导入完成：" + outcome.OkCount + " 成功 / " + outcome.FailedCount + " 失败\n" + outcome.Detail, "一键导入", MessageBoxButton.OK, MessageBoxImage.Information);
-                // 导入后凭据变了：作废缓存并强制重读（同样不主动 Rebuild，理由同上）
-                _miyoushe.Remove(account);
-                _miyousheRoles.Remove(account);
-                _ = RefreshMiyousheAsync(account, force: true);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show("导入失败：" + ex.Message, "一键导入", MessageBoxButton.OK, MessageBoxImage.Warning);
-            }
         }
 
         private UIElement BuildAutomationData(AccountState st)
@@ -937,59 +556,69 @@ namespace SoulLink.Views
             panel.Children.Add(grid); return panel;
         }
 
-        /// <summary>
-        /// t52：异步加载各账号「今日」的 run.db 记录（run 表），不阻塞 UI。
-        /// 加载完刷新一次（若页面可见）。SQLite 查询走 RunRecordStore 后台队列。
-        /// </summary>
-        private async System.Threading.Tasks.Task EnsureSqliteTodayRunsAsync(System.Collections.Generic.IReadOnlyList<AccountState> states)
+        private void MarkTodayRunsDirty() => Interlocked.Exchange(ref _todayRunsDirty, 1);
+
+        private void ScheduleTodayRunsRefresh(IEnumerable<Account> accounts)
         {
-            if (_sqliteLoading) return;
+            if (!IsVisible || _sqliteLoading) return;
+            DateTime now = DateTime.UtcNow;
+            TimeSpan sinceLast = now - _lastSqliteQuery;
+            if (sinceLast.TotalMilliseconds < SqliteQueryMinIntervalMs) return;
+            var scope = accounts.Where(account => !string.IsNullOrWhiteSpace(account.UserName))
+                .Select(account => (account.Id, account.UserName)).Distinct().ToArray();
+            bool dirty = Interlocked.Exchange(ref _todayRunsDirty, 0) != 0;
+            DateTime today = now.ToLocalTime().Date;
+            bool dayChanged = _todayRunDay != today;
+            // Fall back occasionally for writes that did not originate in the live log collector.
+            if (!dirty && !dayChanged && scope.SequenceEqual(_todayRunScope) && sinceLast < TimeSpan.FromSeconds(30)) return;
+            if (dayChanged)
+            {
+                _sqliteTodayRuns.Clear();
+                _lastSignature = "";
+                _todayRunDay = today;
+            }
+            _todayRunScope = scope;
+            _lastSqliteQuery = now;
+            var removed = _sqliteTodayRuns.Keys.Except(scope.Select(account => account.UserName),
+                StringComparer.OrdinalIgnoreCase).ToArray();
+            foreach (var user in removed) _sqliteTodayRuns.Remove(user);
+            if (removed.Length > 0) _lastSignature = "";
+            if (scope.Length > 0) _ = RefreshTodayRunsAsync(scope, _dataScopeGeneration, today);
+        }
+
+        private async Task RefreshTodayRunsAsync((string Id, string UserName)[] scope, int generation, DateTime today)
+        {
             _sqliteLoading = true;
             try
             {
+                long todayStart = new DateTimeOffset(today).ToUnixTimeMilliseconds();
                 bool changed = false;
-                foreach (var st in states)
+                foreach (var (accountId, user) in scope)
                 {
-                    if (string.IsNullOrWhiteSpace(st.UserName)) continue;
+                    if (generation != _dataScopeGeneration || !IsVisible) return;
                     try
                     {
-                        _sqliteTodayRuns.TryGetValue(st.UserName, out var previous);
-                        var snapshot = await Task.Run(async () =>
+                        var runQuery = RunRecordStore.QueryRunsAsync(user, 1);
+                        var tasksQuery = BgiNativeTasks.QueryDayAsync(user, today);
+                        await Task.WhenAll(runQuery, tasksQuery);
+                        if (generation != _dataScopeGeneration || !IsVisible || DateTime.Today != today) return;
+                        if (!AccountScope.Accounts(App.Config).Any(account => account.Id == accountId
+                            && string.Equals(account.UserName, user, StringComparison.OrdinalIgnoreCase))) continue;
+
+                        var current = (await runQuery).Where(run => run.StartAtMs >= todayStart
+                            || (run.EndAtMs ?? run.StartAtMs) >= todayStart).ToList();
+                        current.AddRange((await tasksQuery).Select(task => new SoulLink.Services.RunRecord
                         {
-                            var today = DateTime.Today;
-                            var runs = await RunRecordStore.QueryRunsAsync(st.UserName, 1).ConfigureAwait(false);
-                            var tasks = await BgiNativeTasks.QueryDayAsync(st.UserName, today).ConfigureAwait(false);
-                            long today0 = new DateTimeOffset(today).ToUnixTimeMilliseconds();
-                            var current = runs.Where(run => run.StartAtMs >= today0
-                                || (run.EndAtMs ?? run.StartAtMs) >= today0).ToList();
-                            current.AddRange(tasks.Select(task => new SoulLink.Services.RunRecord
-                            {
-                                RunId = task.Id, Account = st.UserName, GroupName = task.Name,
-                                StartAtMs = task.StartAtMs, EndAtMs = task.EndAtMs,
-                                DurMs = task.EndAtMs - task.StartAtMs, State = "Finished", Detail = "BetterGI 内置任务"
-                            }));
-                            return (Current: current, Changed: previous == null || !previous.SequenceEqual(current));
-                        }).ConfigureAwait(true);
-                        changed |= snapshot.Changed;
-                        _sqliteTodayRuns[st.UserName] = snapshot.Current;
-
-
+                            RunId = task.Id, Account = user, GroupName = task.Name,
+                            StartAtMs = task.StartAtMs, EndAtMs = task.EndAtMs,
+                            DurMs = task.EndAtMs - task.StartAtMs, State = "Finished", Detail = "BetterGI 内置任务"
+                        }));
+                        changed |= !_sqliteTodayRuns.TryGetValue(user, out var previous) || !previous.SequenceEqual(current);
+                        _sqliteTodayRuns[user] = current;
                     }
-                    catch { _sqliteTodayRuns[st.UserName] = Array.Empty<SoulLink.Services.RunRecord>(); }
+                    catch (Exception ex) { App.AppendErrorLog("DataCenter.TodayRuns", ex); }
                 }
-                // ★★ t62 教训 + t71 补全：
-                //
-                //   t62 修的是「Rebuild -> 查DB -> 回来 -> Rebuild -> 查DB」的无限递归。
-                //   当时把「回来后 Rebuild」整个删掉了，但**删过了头**：
-                //   缓存更新了、界面却不知道，于是配置组卡片永远停在启动那一刻的数据
-                //   （用户实测：卡片停在 08:32，标题却显示当前在跑 09:45 的组）。
-                //
-                //   正确的做法不是「不通知」，而是**只通知一次、且不递归**：
-                //     · 读回数据后若内容确实变了 → 让签名失效；
-                //     · 但**不直接调 Rebuild**，而是交给下一次 Tick 的签名比对去决定；
-                //     · 加「同一轮内只标记一次」的标志，杜绝自激。
-                _sqliteLoaded = true;
-                if (changed) _lastSignature = "";   // 让下一拍 Tick 自然重建（不在这里 Rebuild）
+                if (changed) _lastSignature = "";
             }
             finally { _sqliteLoading = false; }
         }

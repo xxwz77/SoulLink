@@ -26,25 +26,34 @@ namespace SoulLink.Controls
   public RdpGeneralSettings()
   {
    InitializeComponent();
-   Loaded += (_, __) => LoadSettings();
-
-   // 订阅全局配置变更：网页改设置后立刻刷新本面板（不用切页）。
-   // ★ 在构造函数里订阅、Unloaded 时退订：
-   //   如果放在 Loaded 里订阅，页面来回切换 N 次就会挂 N 个处理器。
-   //   退订用 -= 是安全的（未订阅时移除不报错），所以不会被重复加成问题。
-   App.SettingsChanged += OnSettingsChanged;
-
-   // ★ 2026-11-22：状态轮询（显示「实际在用的抓屏后端」）
-   //   为什么需要：配置里选了 WGC，也可能因显存不足/身份不对而静默降级到 BitLlt，
-   //   光看下拉框看不出来。这里每 5 秒问一次代理，把真实后端显示出来。
-   //   ★ 用 TickHub 而不是新建 DispatcherTimer（AGENTS.md 性能约束）。
-   //   ★ Unloaded 必须退订，否则页面来回切换会挂 N 个订阅者。
-   Loaded += (_, __) => StartStatusPolling();
+   Loaded += (_, __) =>
+   {
+    App.SettingsChanged += OnSettingsChanged;
+    DesktopPlugins.Changed += RefreshExperimentalOptions;
+    RemoteLink.Changed += RefreshExperimentalOptions;
+    LoadSettings();
+    StartStatusPolling();
+   };
    Unloaded += (_, __) =>
    {
     App.SettingsChanged -= OnSettingsChanged;
+    DesktopPlugins.Changed -= RefreshExperimentalOptions;
+    RemoteLink.Changed -= RefreshExperimentalOptions;
     StopStatusPolling();
    };
+  }
+
+  private void RefreshExperimentalOptions()
+  {
+   if (!Dispatcher.CheckAccess())
+   {
+    if (!Dispatcher.HasShutdownStarted) _ = Dispatcher.InvokeAsync(RefreshExperimentalOptions);
+    return;
+   }
+   bool available = ExperimentalModule.Enabled;
+   ProtectLocalPointerCheck.IsChecked = App.Config.Settings.RdpProtectLocalPointer;
+   FileDropCheck.IsChecked = App.Config.Settings.RdpFileDropEnabled;
+   ExperimentalRdpOptions.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
   }
 
   private IDisposable? _statusTick;
@@ -173,6 +182,7 @@ namespace SoulLink.Controls
   private void LoadSettingsCore()
   {
    CaptureClickCheck.IsChecked = App.Config.Settings.RdpCaptureOnClick;
+   RefreshExperimentalOptions();
 
    // 保护层边框：空配置表示"跟主题默认色"，输入框也保持为空，
    // 不要把默认色写成具体值 —— 否则用户切主题后就不跟随了。
@@ -521,6 +531,21 @@ namespace SoulLink.Controls
   {
    if (_loading) return;
    App.Config.Settings.RdpCaptureOnClick = CaptureClickCheck.IsChecked == true;
+   Save();
+  }
+  private void ProtectLocalPointer_Click(object sender, RoutedEventArgs e)
+  {
+   if (_loading || !ExperimentalModule.Enabled) return;
+   App.Config.Settings.RdpProtectLocalPointer = ProtectLocalPointerCheck.IsChecked == true;
+   ConfigStore.Save(App.Config);
+   ShowSaved();
+   if (SavedText != null) SavedText.Text += " · 已连接的 RDP 画面重连后生效";
+  }
+
+  private void FileDrop_Click(object sender, RoutedEventArgs e)
+  {
+   if (_loading || !ExperimentalModule.Enabled) return;
+   App.Config.Settings.RdpFileDropEnabled = FileDropCheck.IsChecked == true;
    Save();
   }
   private void Sensitivity_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)

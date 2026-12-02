@@ -259,7 +259,7 @@ namespace SoulLink.TaskEdit
         items.push({ label: '修改JS脚本自定义配置', action: () => TE.js.open(project) });
       if (type === 'solotask')
         items.push({ label: '修改独立任务配置', action: () => group.showInspector(project, 'solo') });
-      if (['javascript', 'pathing', 'keymouse'].includes(type))
+      if (!TE.cloudDevice && ['javascript', 'pathing', 'keymouse'].includes(type))
         items.push({ label: '打开所在目录', action: () => group.showDir(project) });
       items.push({ label: '移除', danger: true, action: () => group.remove(project) });
       if (type === 'pathing')

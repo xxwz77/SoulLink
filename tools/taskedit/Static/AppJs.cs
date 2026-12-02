@@ -15,26 +15,7 @@ namespace SoulLink.TaskEdit
 
     init: function () {
       TE.tabs.init(); TE.dirty.paint();
-      var media = window.matchMedia('(prefers-color-scheme: light)');
-      var theme;
-      try { theme = localStorage.getItem('soullink-theme'); } catch (_) {}
-      var followsSystem = theme !== 'dark' && theme !== 'light';
-      var toggle = TE.el('themeBtn');
-      function paintTheme() {
-        if (followsSystem) theme = media.matches ? 'light' : 'dark';
-        document.documentElement.setAttribute('data-theme', theme);
-        var label = theme === 'dark' ? '切换亮色' : '切换暗色';
-        toggle.textContent = theme === 'dark' ? '☀' : '☾';
-        toggle.title = label;
-        toggle.setAttribute('aria-label', label);
-      }
-      paintTheme();
-      media.addEventListener?.('change', paintTheme);
-      toggle.onclick = function () {
-        followsSystem = false;
-        theme = theme === 'dark' ? 'light' : 'dark'; paintTheme();
-        try { localStorage.setItem('soullink-theme', theme); } catch (_) {}
-      };
+      TE.app.initTheme();
       TE.el('saveBtn').onclick = TE.app.save;
       TE.el('reloadBtn').onclick = function () { TE.guardNavigation(TE.app.reload); };
       TE.el('accountLabel').onclick = TE.app.openAccounts;
@@ -57,6 +38,56 @@ namespace SoulLink.TaskEdit
         });
         watchAccess();
       }
+    },
+
+    initTheme: function () {
+      const root = document.documentElement;
+      if (root.hasAttribute('data-embedded')) {
+        const shell = parent.document.documentElement;
+        const palette = {
+          bg:'bg0', panel:'card', panel2:'card2', hover:'card-hover', line:'border',
+          fg:'txt', fg2:'txt2', fg3:'txt3', acc:'accent', acc2:'violet', tag:'accent-bg', tagline:'accent-border',
+          ok:'mint', okbg:'mint-bg', err:'rose', errbg:'rose-bg'
+        };
+        const sync = () => {
+          root.dataset.theme = shell.dataset.theme;
+          const styles = parent.getComputedStyle(shell);
+          for (const [editor, workspace] of Object.entries(palette)) {
+            root.style.setProperty('--' + editor, styles.getPropertyValue('--' + workspace));
+          }
+        };
+        sync();
+        const observer = new MutationObserver(sync);
+        observer.observe(shell, {attributes:true, attributeFilter:['data-theme']});
+        window.addEventListener('pagehide', () => observer.disconnect());
+        window.addEventListener('pageshow', event => {
+          if (event.persisted) {
+            sync();
+            observer.observe(shell, {attributes:true, attributeFilter:['data-theme']});
+          }
+        });
+        return;
+      }
+      var media = window.matchMedia('(prefers-color-scheme: light)');
+      var theme;
+      try { theme = localStorage.getItem('soullink-theme'); } catch (_) {}
+      var followsSystem = theme !== 'dark' && theme !== 'light';
+      var toggle = TE.el('themeBtn');
+      function paintTheme() {
+        if (followsSystem) theme = media.matches ? 'light' : 'dark';
+        root.dataset.theme = theme;
+        var label = theme === 'dark' ? '切换亮色' : '切换暗色';
+        toggle.textContent = theme === 'dark' ? '🌙' : '☀️';
+        toggle.title = label;
+        toggle.setAttribute('aria-label', label);
+      }
+      paintTheme();
+      media.addEventListener?.('change', paintTheme);
+      toggle.onclick = function () {
+        followsSystem = false;
+        theme = theme === 'dark' ? 'light' : 'dark'; paintTheme();
+        try { localStorage.setItem('soullink-theme', theme); } catch (_) {}
+      };
     },
 
     accounts: async function () {
@@ -89,7 +120,7 @@ namespace SoulLink.TaskEdit
       if (!info) return;
       const readOnly = !TE.api.canWrite();
       info.hidden = !readOnly || !TE.api.account();
-      const message = TE.tabs.cur === 'group' ? '中转连接中的配置组为只读。' : '只读 · 当前账号未开启修改权限。';
+      const message = '只读 · 当前账号未开启修改权限。';
       if (info.textContent !== message) info.textContent = message;
 
       const canvas = TE.el('canvas');
@@ -150,7 +181,10 @@ namespace SoulLink.TaskEdit
       select.hidden = false;
       TE.el('accountLabel').hidden = true;
       select.onchange = function () {
-        if (select.value) location.assign(TE.app.accountUrl(select.value));
+        if (select.value) {
+          const target = document.documentElement.hasAttribute('data-embedded') ? parent : window;
+          target.location.assign(TE.app.accountUrl(select.value));
+        }
       };
       TE.el('canvas').textContent = users.length ? '请选择要编辑的 BGI 账号。' : '当前没有已绑定的账号。';
     },

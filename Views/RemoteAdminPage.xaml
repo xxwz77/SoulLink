@@ -48,7 +48,7 @@
                             <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="6,0,0,0">
                                 <Button x:Name="BtnBrowseWrap" Style="{StaticResource GhostButton}" Padding="8,3" Click="BtnBrowseWrap_Click" Content="选择" />
                                 <Button x:Name="BtnRestoreWrap" Style="{StaticResource GhostButton}" Padding="8,3" Margin="4,0,0,0" Click="BtnRestoreWrap_Click" Content="恢复" />
-                                <Button x:Name="BtnInstallWrap" Style="{StaticResource PrimaryButton}" Padding="10,3" Margin="4,0,0,0" Click="BtnInstallWrap_Click" Content="安装并重启" />
+                                <Button x:Name="BtnInstallWrap" Style="{StaticResource PrimaryButton}" Padding="10,3" Margin="4,0,0,0" Click="BtnInstallWrap_Click" Content="安装并重启服务" />
                             </StackPanel>
                         </Grid>
                         <Grid Margin="0,4,0,0">

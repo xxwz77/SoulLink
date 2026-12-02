@@ -154,7 +154,7 @@ namespace SoulLink.TaskEdit
         }
 
         /// <summary>转发一个请求。</summary>
-        internal async Task ForwardAsync(HttpListenerContext ctx, CancellationToken ct)
+        internal async Task ForwardAsync(HttpListenerContext ctx, CancellationToken ct, string upstreamPath = null)
         {
             if (!HasBackend)
             {
@@ -166,7 +166,7 @@ namespace SoulLink.TaskEdit
             HttpResponseMessage response = null;
             try
             {
-                request = BuildRequest(ctx);
+                request = BuildRequest(ctx, upstreamPath);
                 // ★ ResponseHeadersRead：拿到头就返回，body 后面边读边写。
                 response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
                     .ConfigureAwait(false);
@@ -196,9 +196,9 @@ namespace SoulLink.TaskEdit
             }
         }
 
-        private HttpRequestMessage BuildRequest(HttpListenerContext ctx)
+        private HttpRequestMessage BuildRequest(HttpListenerContext ctx, string upstreamPath)
         {
-            string rawPath = ctx.Request.RawUrl ?? "/";
+            string rawPath = upstreamPath ?? ctx.Request.RawUrl ?? "/";
             if (!rawPath.StartsWith("/", StringComparison.Ordinal)) rawPath = "/" + rawPath;
             var request = new HttpRequestMessage(new HttpMethod(ctx.Request.HttpMethod), _baseUrl + rawPath);
 

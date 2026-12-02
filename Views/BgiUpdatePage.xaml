@@ -32,6 +32,32 @@
                     <TextBlock Text="更新 BGI" Style="{StaticResource Title}" />
                     <TextBlock x:Name="SubText" Text="把本地更新包解压覆盖到各账号的 BGI 目录"
                                Style="{StaticResource Caption}" Margin="0,3,0,0" />
+                    <Expander x:Name="TrustPanel" Header="授信更新" Visibility="Collapsed" Margin="0,8,0,0"
+                              Expanded="TrustPanel_Expanded">
+                        <StackPanel Margin="8,4">
+                            <WrapPanel>
+                                <TextBlock Text="好友账号" VerticalAlignment="Center" />
+                                <TextBox x:Name="TrustFriend" Width="110" Margin="6,0" AutomationProperties.Name="好友的 SoulLink 账号" />
+                                <ComboBox x:Name="TrustAccount" MinWidth="110" DisplayMemberPath="Label" AutomationProperties.Name="授权会话" />
+                                <Button Content="添加授权" Margin="6,0" Click="TrustGrant_Click" />
+                            </WrapPanel>
+                            <WrapPanel Margin="0,5,0,0">
+                                <ComboBox x:Name="TrustEntries" MinWidth="150" DisplayMemberPath="Label" AutomationProperties.Name="已授权的好友" />
+                                <Button Content="撤销授权" Margin="6,0" Click="TrustRevoke_Click" />
+                                <Button Content="刷新" Click="TrustRefresh_Click" />
+                            </WrapPanel>
+                            <WrapPanel Margin="0,8,0,0">
+                                <ComboBox x:Name="TrustReceived" MinWidth="140" DisplayMemberPath="Label" AutomationProperties.Name="好友授信的设备及会话" />
+                                <TextBlock Text="BGI 版本" Margin="6,0" VerticalAlignment="Center" />
+                                <TextBox x:Name="TrustVersion" Width="85" AutomationProperties.Name="BGI 发布版本" />
+                            </WrapPanel>
+                            <DockPanel Margin="0,5,0,0">
+                                <Button DockPanel.Dock="Right" Content="请求更新" Margin="6,0,0,0" Click="TrustUpdate_Click" />
+                                <TextBox x:Name="TrustUrl" AutomationProperties.Name="HTTPS 安装包下载地址" ToolTip="可填写镜像链接；安装包须与所选 BGI 发布版本一致。" />
+                            </DockPanel>
+                            <TextBlock x:Name="TrustStatus" Style="{StaticResource Caption}" TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Expander>
                 </StackPanel>
 
                 <!-- 更新包 -->

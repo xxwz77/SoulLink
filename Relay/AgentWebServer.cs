@@ -49,6 +49,14 @@ namespace SoulLink.Relay
         private static int _port;
         private static readonly ConcurrentDictionary<HttpListenerResponse, byte> ActiveStreams = new();
         private static readonly ConcurrentDictionary<WebSocket, byte> ActiveInputs = new();
+        private static readonly Lock LoopbackInputGate = new();
+        private sealed record LoopbackAccess(string Token, Func<bool> Available);
+
+        internal static void RevokeLoopbackConnections()
+        {
+            CloseRemoteConnections();
+            lock (LoopbackInputGate) RelayAgent.ReleaseAllInputs();
+        }
 
         internal static void CloseRemoteConnections()
         {
@@ -87,38 +95,46 @@ namespace SoulLink.Relay
         /// 顺延会让网页拿到的映射表与实际不符。占用了就报错，由日志暴露问题。
         /// </summary>
         internal static bool Start(int port, string token, string accountId, Action<string> log)
+            => StartCore(port, token, accountId, log, null);
+
+        internal static bool StartLoopback(int port, string token, string accountId, Action<string> log, Func<bool> available)
+            => token.Length > 0 && StartCore(port, token, accountId, log, new(token, available));
+
+        private static bool StartCore(int port, string token, string accountId, Action<string> log, LoopbackAccess? access)
         {
             if (port <= 0) return false;
-            if (_listener != null && Port == port) return true;
+            if (_listener != null && Port > 0) return access == null && Port == port;
 
+            HttpListener? listener = null;
             try
             {
                 _token = token ?? "";
                 // ★ 外网安全（2026-11-23）：默认拒绝无口令访问。
                 //   主程序在配置 WebAllowNoToken=true 时经 SOULLINK_WEB_ALLOW_NO_TOKEN=1 下发豁免。
-                _allowNoToken = string.Equals(
+                _allowNoToken = access == null && string.Equals(
                     Environment.GetEnvironmentVariable("SOULLINK_WEB_ALLOW_NO_TOKEN") ?? "",
                     "1", StringComparison.Ordinal);
                 _accountId = accountId ?? "";
                 _sessionId = System.Diagnostics.Process.GetCurrentProcess().SessionId;
 
-                var l = new HttpListener();
+                listener = new HttpListener();
                 // 代理是提权进程，绑任意前缀不需要 urlacl（实测）。
-                l.Prefixes.Add("http://+:" + port + "/");
-                l.Start();
+                listener.Prefixes.Add($"http://{(access == null ? "+" : "127.0.0.1")}:{port}/");
+                listener.Start();
 
-                _listener = l;
+                _listener = listener;
                 _port = port;
-                _cts = new CancellationTokenSource();
+                var stop = new CancellationTokenSource();
+                _cts = stop;
 
-                _ = Task.Run(() => LoopAsync(l, _cts.Token));
+                _ = Task.Run(() => LoopAsync(listener, access, stop.Token));
                 log("网页直连已启动 port=" + port + " account=" + _accountId + " session=" + _sessionId);
                 return true;
             }
             catch (Exception ex)
             {
                 log("网页直连启动失败 port=" + port + "：" + ex.Message);
-                try { _listener?.Close(); } catch { }
+                try { listener?.Close(); } catch { }
                 _listener = null;
                 _port = 0;
                 return false;
@@ -134,7 +150,7 @@ namespace SoulLink.Relay
             _port = 0;
         }
 
-        private static async Task LoopAsync(HttpListener listener, CancellationToken ct)
+        private static async Task LoopAsync(HttpListener listener, LoopbackAccess? access, CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
             {
@@ -148,7 +164,7 @@ namespace SoulLink.Relay
                 catch (Exception ex) { LogFailure("监听循环异常：" + ex); continue; }
 
                 // 每条请求独立处理；HandleSafe 是同步入口，异步路由由它接管。
-                _ = Task.Run(() => HandleSafe(ctx));
+                _ = Task.Run(() => HandleSafe(ctx, access));
             }
         }
 
@@ -158,11 +174,11 @@ namespace SoulLink.Relay
             _ = System.Reflection.Assembly.Load("Vortice.MediaFoundation");
         }
 
-        private static void HandleSafe(HttpListenerContext ctx)
+        private static void HandleSafe(HttpListenerContext ctx, LoopbackAccess? access)
         {
             try
             {
-                Task task = HandleAsync(ctx);
+                Task task = HandleAsync(ctx, access);
                 if (task.IsCompleted) task.GetAwaiter().GetResult();
                 else _ = task.ContinueWith(t => OnRequestFailed(ctx, t.Exception?.GetBaseException()
                     ?? new InvalidOperationException("未知请求错误")), CancellationToken.None,
@@ -234,14 +250,37 @@ namespace SoulLink.Relay
                 : "电脑端视频代理处理失败，请查看电脑端日志。";
         }
 
-        private static async Task HandleAsync(HttpListenerContext ctx)
+        private static async Task HandleAsync(HttpListenerContext ctx, LoopbackAccess? access)
         {
             var req = ctx.Request;
             string path = req.Url?.AbsolutePath ?? "/";
 
+            if (access != null)
+            {
+                var remote = req.RemoteEndPoint?.Address;
+                if (remote == null || !IPAddress.IsLoopback(remote) || req.Headers["Origin"] != null ||
+                    !string.Equals(req.Headers[WebDirectTokenHeader], access.Token, StringComparison.Ordinal) ||
+                    !access.Available())
+                {
+                    await WriteText(ctx, 403, "主会话远控请求已拒绝。").ConfigureAwait(false);
+                    return;
+                }
+                bool allowed = path switch
+                {
+                    "/api/info" or "/stream" or "/live" => req.HttpMethod == "GET",
+                    "/api/input" or "/api/idr" => req.HttpMethod == "POST",
+                    _ => Services.WebDirect.IsCloudVideoPath(path)
+                };
+                if (!allowed)
+                {
+                    await WriteText(ctx, 404, "404").ConfigureAwait(false);
+                    return;
+                }
+            }
+
             if (Services.WebDirect.IsCloudVideoPath(path))
             {
-                await HandleCloudVideoAsync(ctx, path).ConfigureAwait(false);
+                await HandleCloudVideoAsync(ctx, path, access).ConfigureAwait(false);
                 return;
             }
 
@@ -249,11 +288,14 @@ namespace SoulLink.Relay
             //   `*` 会让任意来源网页（含恶意站）跨源调 /api/input 注入键鼠。
             //   改为只回显「与请求 Host 同主机」或本机回环地址的 Origin，
             //   覆盖「主程序页面(同机不同端口) → 代理」的合法跨源；其余来源不发 CORS 头。
-            string? corsOrigin = ResolveCorsOrigin(ctx);
-            if (corsOrigin != null)
-                ctx.Response.Headers["Access-Control-Allow-Origin"] = corsOrigin;
-            ctx.Response.Headers["Access-Control-Allow-Headers"] = WebDirectTokenHeader + ", Content-Type";
-            ctx.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+            if (access == null)
+            {
+                string? corsOrigin = ResolveCorsOrigin(ctx);
+                if (corsOrigin != null)
+                    ctx.Response.Headers["Access-Control-Allow-Origin"] = corsOrigin;
+                ctx.Response.Headers["Access-Control-Allow-Headers"] = WebDirectTokenHeader + ", Content-Type";
+                ctx.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+            }
 
             if (req.HttpMethod.Equals("OPTIONS", StringComparison.OrdinalIgnoreCase))
             {
@@ -263,7 +305,7 @@ namespace SoulLink.Relay
             }
 
             // ── 口令 ──
-            string? authError = CheckToken(ctx);
+            string? authError = access == null ? CheckToken(ctx) : null;
             if (authError != null)
             {
                 await WriteText(ctx, 401, authError).ConfigureAwait(false);
@@ -330,7 +372,7 @@ namespace SoulLink.Relay
 
             if (path == "/live")
             {
-                await WriteLiveAsync(ctx).ConfigureAwait(false);
+                await WriteLiveAsync(ctx, access).ConfigureAwait(false);
                 return;
             }
 
@@ -343,7 +385,7 @@ namespace SoulLink.Relay
                     await WriteText(ctx, 500, DescribeFailure(ex)).ConfigureAwait(false);
                     return;
                 }
-                try { await RunStreamAsync(ctx).ConfigureAwait(false); }
+                try { await RunStreamAsync(ctx, access).ConfigureAwait(false); }
                 catch (Exception ex)
                 {
                     string message = DescribeFailure(ex);
@@ -356,7 +398,7 @@ namespace SoulLink.Relay
 
             if (path == "/api/input" && req.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase))
             {
-                await HandleInputAsync(ctx).ConfigureAwait(false);
+                await HandleInputAsync(ctx, access).ConfigureAwait(false);
                 return;
             }
 
@@ -440,12 +482,12 @@ namespace SoulLink.Relay
         /// ★ 这是直连最大的收益：原来要"代理写盘 → 主程序轮询等文件变化
         ///   （最多 600ms）→ 主程序读回"，现在一次调用就返回。
         /// </summary>
-        private static async Task WriteLiveAsync(HttpListenerContext ctx)
+        private static async Task WriteLiveAsync(HttpListenerContext ctx, LoopbackAccess? access)
         {
             byte[]? jpeg = null;
             try { jpeg = SessionRecorder.CaptureJpegOnce(75); } catch { }
 
-            if (!SessionRecorder.RemoteControlEnabled)
+            if (!SessionRecorder.RemoteControlEnabled || access?.Available() == false)
             {
                 await WriteText(ctx, 403, "网页远控已关闭").ConfigureAwait(false);
                 return;
@@ -470,9 +512,9 @@ namespace SoulLink.Relay
         /// 新客户端从最近 IDR 起播，客户端断开后仅退订自己的队列。
         /// 复用 CheckToken（在 HandleAsync 统一校验），/stream 已在 WebDirect 白名单。
         /// </summary>
-        private static Task RunStreamAsync(HttpListenerContext ctx)
+        private static Task RunStreamAsync(HttpListenerContext ctx, LoopbackAccess? access)
         {
-            try { return WriteStreamAsync(ctx); }
+            try { return WriteStreamAsync(ctx, access); }
             catch (Exception ex)
             {
                 // 捕获 WriteStreamAsync 被 JIT 时发生的依赖加载失败。
@@ -481,7 +523,7 @@ namespace SoulLink.Relay
             }
         }
 
-        private static async Task HandleCloudVideoAsync(HttpListenerContext ctx, string path)
+        private static async Task HandleCloudVideoAsync(HttpListenerContext ctx, string path, LoopbackAccess? access)
         {
             var request = ctx.Request;
             var address = request.RemoteEndPoint?.Address;
@@ -522,11 +564,11 @@ namespace SoulLink.Relay
                 await WriteText(ctx, 400, "云端编码参数无效。").ConfigureAwait(false);
                 return;
             }
-            if (stream) await WriteCloudVideoAsync(ctx, bitrate).ConfigureAwait(false);
+            if (stream) await WriteCloudVideoAsync(ctx, bitrate, access).ConfigureAwait(false);
             else await WriteJson(ctx, new { ok = CloudSessionVideo.SetBitrate(bitrate) }).ConfigureAwait(false);
         }
 
-        private static async Task WriteCloudVideoAsync(HttpListenerContext ctx, int bitrate)
+        private static async Task WriteCloudVideoAsync(HttpListenerContext ctx, int bitrate, LoopbackAccess? access)
         {
             using var viewer = CloudSessionVideo.Subscribe(bitrate);
             if (viewer == null)
@@ -541,7 +583,7 @@ namespace SoulLink.Relay
             {
                 lifetime.CancelAfter(TimeSpan.FromSeconds(10));
                 byte[]? frame = await viewer.ReadAsync(lifetime.Token).ConfigureAwait(false);
-                if (frame == null || !SessionRecorder.RemoteControlEnabled)
+                if (frame == null || !SessionRecorder.RemoteControlEnabled || access?.Available() == false)
                 {
                     await WriteText(ctx, 503, "云端编码尚未就绪。").ConfigureAwait(false);
                     return;
@@ -557,7 +599,7 @@ namespace SoulLink.Relay
                     await WriteFramedAsync(output, frame, lifetime.Token).ConfigureAwait(false);
                     await output.FlushAsync(lifetime.Token).ConfigureAwait(false);
                     frame = await viewer.ReadAsync(lifetime.Token).ConfigureAwait(false);
-                } while (frame != null && SessionRecorder.RemoteControlEnabled);
+                } while (frame != null && SessionRecorder.RemoteControlEnabled && access?.Available() != false);
             }
             catch (Exception error) when (error is OperationCanceledException or IOException or HttpListenerException or ObjectDisposedException) { }
             finally
@@ -567,7 +609,7 @@ namespace SoulLink.Relay
             }
         }
 
-        private static async Task WriteStreamAsync(HttpListenerContext ctx)
+        private static async Task WriteStreamAsync(HttpListenerContext ctx, LoopbackAccess? access)
         {
             if (!SessionRecorder.TrySubscribe(out int viewerId, out byte[]? initial, out string error))
             {
@@ -585,7 +627,8 @@ namespace SoulLink.Relay
                     var wait = System.Diagnostics.Stopwatch.StartNew();
                     // 软件 MFT 可能先缓冲若干输入帧才产生 IDR；等待期不占用编码线程。
                     long lastNudge = -1000;   // ★ P1 加固：距上次主动请求 IDR 的毫秒，防高频重复
-                    while (initial == null && SessionRecorder.HasViewer(viewerId) && wait.ElapsedMilliseconds < 25000)
+                    while (initial == null && SessionRecorder.HasViewer(viewerId) &&
+                        access?.Available() != false && wait.ElapsedMilliseconds < 25000)
                     {
                         initial = SessionRecorder.ReadViewerFrame(viewerId);
                         if (initial == null)
@@ -613,7 +656,7 @@ namespace SoulLink.Relay
                         disabled ? "网页远控已关闭" : "视频代理已连接，但未能提供首帧。").ConfigureAwait(false);
                     return;
                 }
-                if (!SessionRecorder.HasViewer(viewerId))
+                if (!SessionRecorder.HasViewer(viewerId) || access?.Available() == false)
                 {
                     await WriteText(ctx, 403, "网页远控已关闭").ConfigureAwait(false);
                     return;
@@ -638,7 +681,7 @@ namespace SoulLink.Relay
                 {
                     await WriteFrameAsync(initial).ConfigureAwait(false);
                     frames++;
-                    while (SessionRecorder.HasViewer(viewerId))
+                    while (SessionRecorder.HasViewer(viewerId) && access?.Available() != false)
                     {
                         byte[]? nal = SessionRecorder.ReadViewerFrame(viewerId);
                         if (nal != null)
@@ -722,14 +765,21 @@ namespace SoulLink.Relay
         ///              "key":"Ctrl+Shift+A", "text":"你好", "dx":10, "dy":-5, "count":1 }
         ///   坐标是 **0~1 的相对值**，由代理按本会话实际分辨率换算。
         /// </summary>
-        private static async Task HandleInputAsync(HttpListenerContext ctx)
+        private static async Task HandleInputAsync(HttpListenerContext ctx, LoopbackAccess? access)
         {
             try
             {
                 string body;
                 using (var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8))
                     body = await sr.ReadToEndAsync().ConfigureAwait(false);
-                await WriteJson(ctx, ExecuteInput(body)).ConfigureAwait(false);
+                object response;
+                if (access == null) response = ExecuteInput(body);
+                else
+                {
+                    lock (LoopbackInputGate)
+                        response = access.Available() ? ExecuteInput(body) : new { ok = false, error = "主会话远控已停止。" };
+                }
+                await WriteJson(ctx, response).ConfigureAwait(false);
             }
             catch (Exception ex)
             {

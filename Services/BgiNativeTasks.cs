@@ -154,12 +154,7 @@ internal static class BgiNativeTasks
     private static string AccountExe(string account)
     {
         string exe = BgiPathResolver.GetBoundPath(account);
-        if (exe.Length == 0) return "";
-        string? directory = Path.GetDirectoryName(exe);
-        return App.Config.Accounts.Any(other => other != null
-            && !string.Equals(other.UserName, account, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(Path.GetDirectoryName(BgiPathResolver.GetBoundPath(other.UserName)), directory, StringComparison.OrdinalIgnoreCase))
-            ? "" : exe;
+        return BgiPathResolver.HasSharedBoundDirectory(account, exe) ? "" : exe;
     }
 
     internal static IReadOnlyList<Run> QueryFile(string path, DateTime day)

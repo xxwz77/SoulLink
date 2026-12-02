@@ -27,6 +27,8 @@ namespace SoulLink.Services
             internal Asset Agent { get; init; } = null!;
             internal Asset Broker { get; init; } = null!;
             internal Uri? UpdateEndpoint { get; init; }
+            internal bool UsesExperimentalFeed { get; init; }
+            internal bool IsExperimental => System.Version.Parse(Version).Build > 0;
         }
 
         internal sealed record Asset(string Name, Version Version, string Hash, long Size);
@@ -51,7 +53,11 @@ namespace SoulLink.Services
         public static string CurrentVersion => typeof(CloudUpdater).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
         internal static bool IsDevelopmentBuild => Environment.GetEnvironmentVariable("SOULLINK_DEV_BUILD") == "1"
             || File.Exists(Path.Combine(AppContext.BaseDirectory, ".soullink-dev"));
+        internal static bool IncludesExperimentalUpdates => !IsDevelopmentBuild && ExperimentalModule.Enabled;
         internal static bool IsNewer(Manifest manifest) => Version.Parse(manifest.Version) > Version.Parse(CurrentVersion);
+        internal static bool IsEligible(Manifest manifest, bool includeExperimental) => includeExperimental || !manifest.IsExperimental;
+        internal static bool CanInstall(Manifest manifest) => !IsDevelopmentBuild && IsNewer(manifest) &&
+            IsEligible(manifest, IncludesExperimentalUpdates);
 
         public static async Task<Manifest?> CheckAsync(CancellationToken ct = default)
         {
@@ -65,17 +71,39 @@ namespace SoulLink.Services
         internal static async Task<Manifest?> FetchUpdateAsync(CancellationToken ct = default)
         {
             var release = await FetchLatestReleaseAsync(ct).ConfigureAwait(false);
-            return release != null && IsNewer(release) ? release : null;
+            return release != null && IsNewer(release) && IsEligible(release, IncludesExperimentalUpdates) ? release : null;
         }
 
         internal static Task<Manifest?> FetchLatestReleaseAsync(CancellationToken ct = default)
-            => FetchLatestReleaseAsync(ConfiguredUpdateEndpoint, ct);
+            => FetchLatestReleaseAsync(ConfiguredUpdateEndpoint, IncludesExperimentalUpdates, ct);
 
-        internal static async Task<Manifest?> FetchLatestReleaseAsync(Uri? endpoint, CancellationToken ct)
+        internal static async Task<Manifest?> FetchLatestReleaseAsync(Uri? endpoint, bool includeExperimental, CancellationToken ct)
+        {
+            var stable = FetchStableReleaseAsync(endpoint, ct);
+            if (!includeExperimental || endpoint == null)
+                return SelectLatest(await stable.ConfigureAwait(false), null, includeExperimental);
+
+            var experimental = await FetchOptionalExperimentalReleaseAsync(endpoint, ct).ConfigureAwait(false);
+            try { return SelectLatest(await stable.ConfigureAwait(false), experimental, includeExperimental); }
+            catch (Exception error) when (experimental != null && !ct.IsCancellationRequested &&
+                (error is HttpRequestException or IOException or InvalidDataException or JsonException or OperationCanceledException))
+            {
+                return experimental;
+            }
+        }
+
+        internal static Manifest? SelectLatest(Manifest? stable, Manifest? experimental, bool includeExperimental)
+        {
+            if (stable != null && !IsEligible(stable, includeExperimental)) stable = null;
+            if (!includeExperimental || experimental == null) return stable;
+            return stable == null || Version.Parse(experimental.Version) > Version.Parse(stable.Version) ? experimental : stable;
+        }
+
+        private static async Task<Manifest?> FetchStableReleaseAsync(Uri? endpoint, CancellationToken ct)
         {
             if (endpoint != null)
             {
-                try { return await FetchServerReleaseAsync(endpoint, ct).ConfigureAwait(false); }
+                try { return await FetchServerReleaseAsync(endpoint, experimental: false, ct).ConfigureAwait(false); }
                 catch (HttpRequestException error) when (!ct.IsCancellationRequested &&
                     (error.StatusCode is null or HttpStatusCode.NotFound || (int?)error.StatusCode >= 500)) { }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
@@ -152,13 +180,14 @@ namespace SoulLink.Services
         internal static bool NeedsComponent(string directory, string exeName, Version offered)
             => EngineComponentVersions.NeedsUpdate(Path.Combine(directory, exeName), exeName, offered);
 
-        private static Uri DownloadAddress(Manifest manifest, Asset asset) => manifest.UpdateEndpoint is { } origin
-            ? new Uri(origin, $"/api/windows-update/files/{manifest.Version}/{asset.Name}")
+        internal static Uri DownloadAddress(Manifest manifest, Asset asset) => manifest.UpdateEndpoint is { } origin
+            ? new Uri(origin, $"{ServerFeedPath(manifest.UsesExperimentalFeed)}/files/{manifest.Version}/{asset.Name}")
             : new Uri($"https://github.com/{Repository}/releases/download/v{manifest.Version}/{asset.Name}");
 
-        internal static string? StartInstaller(string package)
+        internal static string? StartInstaller(string package, Manifest manifest)
         {
             if (IsDevelopmentBuild) return "DEV 版由开发构建更新。";
+            if (!CanInstall(manifest)) return "此版本已不符合当前更新设置，请重新检查。";
             string? self = Environment.ProcessPath;
             if (string.IsNullOrEmpty(self)) return "无法定位当前程序，请手动下载更新。";
             string directory = Path.GetDirectoryName(self) ?? "";
@@ -189,6 +218,7 @@ namespace SoulLink.Services
                         uiArguments.Add("--" + option + "=" + value);
                 UpdateRestartContext.Set(start, AppIdentity.DataDir, ConfigStore.ConfigPath, uiArguments);
 
+                if (!CanInstall(manifest)) return "此版本已不符合当前更新设置，请重新检查。";
                 using var process = Process.Start(start);
                 if (process != null) return null;
             }
@@ -212,6 +242,7 @@ namespace SoulLink.Services
 
         public static async Task<string> DownloadAsync(Manifest manifest, IProgress<double>? progress, CancellationToken ct = default)
         {
+            if (!CanInstall(manifest)) throw new InvalidOperationException("此版本已不符合当前更新设置，请重新检查。");
             var assets = new List<Asset> { manifest.Core };
             string installDir = AppContext.BaseDirectory;
             if (NeedsComponent(installDir, EngineComponentVersions.AgentFile, manifest.Agent.Version)) assets.Add(manifest.Agent);
@@ -239,6 +270,7 @@ namespace SoulLink.Services
                     foreach (var asset in assets) File.Delete(Path.Combine(directory.FullName, asset.Name));
                     File.Move(combined, package);
                 }
+                if (!CanInstall(manifest)) throw new InvalidOperationException("此版本已不符合当前更新设置，请重新检查。");
                 return package;
             }
             catch

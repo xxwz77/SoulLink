@@ -14,12 +14,11 @@ namespace SoulLink.Services
         public string Registered { get; private set; } = "";
         private NativeHotkey(string label) => Registered = label;
 
-        public static bool HotkeysSuppressed { get; private set; }
+        public static bool HotkeysSuppressed => System.Threading.Volatile.Read(ref _recordingCount) > 0;
         private static int _recordingCount;
 
         public static int BeginRecording()
         {
-            HotkeysSuppressed = true;
             return System.Threading.Interlocked.Increment(ref _recordingCount);
         }
 
@@ -28,7 +27,6 @@ namespace SoulLink.Services
             if (System.Threading.Interlocked.Decrement(ref _recordingCount) <= 0)
             {
                 System.Threading.Interlocked.Exchange(ref _recordingCount, 0);
-                HotkeysSuppressed = false;
             }
         }
 

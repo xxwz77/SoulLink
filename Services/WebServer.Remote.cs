@@ -23,10 +23,10 @@ public static partial class WebServer
     [
         "id", "user", "nick", "label", "sessionId", "bound", "online", "bgiRunning", "currentRunId",
         "runtimeComplete", "bgiLogIdleMinutes", "today", "recording", "screen", "taskName", "configGroup",
-        "routeProgress", "round", "role", "eta", "roundRemain", "action", "actionAt", "actionOutcome",
+        "taskElapsed", "routeProgress", "round", "role", "eta", "roundRemain", "action", "actionAt", "actionOutcome",
         "activeCharacter", "activeCharacterAt", "recentSkill", "recentSkillOutcome", "recentSkillAt",
         "recentAttack", "recentAttackAt", "recentFood", "recentFoodOutcome", "recentFoodAt", "errorCount",
-        "pickTotal", "currentPicks"
+        "pickTotal", "currentPicks", "primarySession"
     ];
 
     internal static async Task<JsonObject> RemoteOverviewAsync(bool includePicks, bool canLive, bool canControl)
@@ -38,6 +38,7 @@ public static partial class WebServer
     private static JsonObject ProjectRemoteOverview(JsonObject source, bool canLive, bool canControl)
     {
         var result = PickRemoteFields(source, RemoteRootFields);
+        result["modules"] = ProjectRemoteModules(source["modules"] as JsonObject);
         var sessions = new JsonArray();
         if (source["sessions"] is JsonArray rows)
         {
@@ -45,11 +46,14 @@ public static partial class WebServer
             {
                 var session = PickRemoteFields(row, RemoteSessionFields);
                 var sessionId = row["sessionId"]?.GetValue<int>() ?? 0;
-                bool videoEnabled = canLive && FindRemoteAgent(sessionId) != null;
+                bool primary = row["primarySession"]?.GetValue<bool>() == true;
+                var target = canLive ? FindRemoteAgent(sessionId) : null;
+                bool videoEnabled = target is { } agent && string.Equals(agent.AccountId,
+                    row["id"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
                 bool canWrite = canControl && row["remoteControlEnabled"]?.GetValue<bool>() == true;
                 session["videoEnabled"] = videoEnabled;
                 session["remoteControlEnabled"] = videoEnabled && canWrite;
-                session["remoteFeatureWrites"] = canWrite;
+                session["remoteFeatureWrites"] = canWrite && !primary;
                 string route = row["routeFile"]?.GetValue<string>() ?? "";
                 session["routeFile"] = route.Split('/', '\\').Last();
                 sessions.Add(session);
@@ -62,6 +66,27 @@ public static partial class WebServer
         return result;
     }
 
+    internal static object RemoteStatus() => new { ok = true, modules = CurrentMobileModules() };
+
+    private static object CurrentMobileModules() => new
+    {
+        miyoushe = MiyousheModules.IsEnabled("cn"),
+        hoyolab = MiyousheModules.IsEnabled("os"),
+        primarySessionRemote = DesktopPlugins.IsModuleRunning(DesktopPlugins.PrimarySessionRemoteId)
+    };
+
+    private static JsonObject ProjectRemoteModules(JsonObject? modules)
+    {
+        bool Enabled(string name) => modules?[name] is JsonValue value &&
+            value.TryGetValue<bool>(out bool enabled) && enabled;
+        return new JsonObject
+        {
+            ["miyoushe"] = Enabled("miyoushe"),
+            ["hoyolab"] = Enabled("hoyolab"),
+            ["primarySessionRemote"] = Enabled("primarySessionRemote")
+        };
+    }
+
     private static JsonObject PickRemoteFields(JsonObject source, IEnumerable<string> fields)
     {
         var result = new JsonObject();
@@ -70,23 +95,27 @@ public static partial class WebServer
         return result;
     }
 
-    internal static int RemoteFeaturePort(RemoteFeatureRoute route)
-    {
-        int mainPort = RunningPort;
-        if (mainPort <= 0 || WebHost.InternalPort != mainPort) return 0;
-        if (route.Kind is not (RemoteFeatureKind.TaskRead or RemoteFeatureKind.TaskWrite)) return mainPort;
-        int editorPort = WebHost.ExternalPort;
-        return editorPort == mainPort ? 0 : editorPort;
-    }
-
     internal static bool CheckRemoteFeatureTarget(RemoteFeatureRoute route, IReadOnlyDictionary<string, string> query,
         JsonElement body, out string error)
     {
+        if (route.Kind == RemoteFeatureKind.MainWrite && route.Path.StartsWith("/api/miyoushe/", StringComparison.Ordinal)
+            && body.ValueKind == JsonValueKind.Object)
+        {
+            var regions = body.EnumerateObject().Where(field => field.Name.Equals("region", StringComparison.OrdinalIgnoreCase))
+                .Take(2).ToArray();
+            if (regions.Length > 1 || regions.Length == 1 && (regions[0].Value.ValueKind != JsonValueKind.String ||
+                !RemoteFeatureRoutes.IsOfficialDataRegion(regions[0].Value.GetString())))
+            {
+                error = "区服须为 cn 或 os。";
+                return false;
+            }
+        }
         error = "请求没有指定有效的本机账号。";
         List<Account> accounts = AccountScope.Accounts(App.Config);
         bool byId = false;
         string? identity;
-        if (route.Kind is RemoteFeatureKind.TaskRead or RemoteFeatureKind.TaskWrite || route.Path == "/api/bgi/editor/status")
+        if (route.Kind is RemoteFeatureKind.TaskRead or RemoteFeatureKind.TaskWrite ||
+            route.Path is "/api/bgi/editor/status" or "/api/miyoushe/history")
             query.TryGetValue("account", out identity);
         else if (route.Path is "/api/miyoushe/mora/composition" or "/api/updates/status"
             || (route.Path == "/api/updates/settings" && route.Kind == RemoteFeatureKind.MainRead))
@@ -106,14 +135,15 @@ public static partial class WebServer
             }
             else if (route.Path.StartsWith("/api/bgi/editor/", StringComparison.Ordinal))
                 key = "account";
+            else if (route.Path.StartsWith("/api/miyoushe/", StringComparison.Ordinal))
+                key = "";
             else
             {
-                // The local Miyoushe handler gives the 'account' alias precedence over 'user'.
                 if (body.EnumerateObject().Any(field => field.Name.Equals("account", StringComparison.OrdinalIgnoreCase)))
                     return false;
                 key = "user";
             }
-            identity = ReadRemoteTarget(body, key);
+            identity = key.Length == 0 ? ReadRemoteMiyousheTarget(body) : ReadRemoteTarget(body, key);
         }
         else if (route.Path.StartsWith("/api/miyoushe/", StringComparison.Ordinal) ||
             (route.Path.StartsWith("/api/bgi/", StringComparison.Ordinal) &&
@@ -123,6 +153,12 @@ public static partial class WebServer
             return true;
 
         if (string.IsNullOrWhiteSpace(identity) || identity != identity.Trim()) return false;
+        if (route.Kind == RemoteFeatureKind.MainWrite && route.Path.StartsWith("/api/workbench/", StringComparison.Ordinal) &&
+            ReadRemoteTarget(body, "kind") == "action")
+        {
+            error = "该账号未开启远控权限。";
+            return WorkbenchCanControlActionTarget(App.Config, identity, true);
+        }
         var matches = accounts.Where(account => string.Equals(byId ? account.Id : account.UserName, identity,
             byId ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
         if (matches.Length != 1) return false;
@@ -135,6 +171,13 @@ public static partial class WebServer
         return batch.Length == 1 && batch[0].Value.ValueKind == JsonValueKind.Array
             && batch[0].Value.EnumerateArray().All(item => item.ValueKind == JsonValueKind.String
                 && accounts.Any(account => account.Id == item.GetString() && App.Config.Settings.IsRemoteControlEnabledFor(account.Id)));
+    }
+
+    private static string? ReadRemoteMiyousheTarget(JsonElement body)
+    {
+        var fields = body.EnumerateObject().Where(field => field.Name.Equals("account", StringComparison.OrdinalIgnoreCase) ||
+            field.Name.Equals("user", StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        return fields.Length == 1 && fields[0].Value.ValueKind == JsonValueKind.String ? fields[0].Value.GetString() : null;
     }
 
     private static string? ReadRemoteTarget(JsonElement body, string key)
@@ -153,14 +196,11 @@ public static partial class WebServer
             if (json.Remove("root")) json["configured"] = true;
             return JsonSerializer.SerializeToUtf8Bytes(json);
         }
-        if ((route.Path is "/api/workbench" or "/api/workbench/item" or "/api/bgi/inventory" or "/api/updates" or "/api/updates/settings") && !cloudCanControl ||
+        if ((route.Path is "/api/bgi/inventory" or "/api/updates" or "/api/updates/settings") && !cloudCanControl ||
             route.Path is "/taskedit/api/picklists" or "/taskedit/api/templatelists" ||
             route.Kind == RemoteFeatureKind.TaskWrite)
         {
             var json = JsonNode.Parse(bytes) as JsonObject ?? throw new JsonException();
-            if (route.Path == "/api/workbench" && json["accounts"] is JsonArray accounts)
-                foreach (var item in accounts.OfType<JsonObject>()) item["canControl"] = false;
-            if (route.Path == "/api/workbench/item") json.Remove("planAccounts");
             if (route.Path == "/api/updates" && json["targets"] is JsonArray targets)
                 foreach (var item in targets.OfType<JsonObject>()) item["canControl"] = false;
             if (route.Path == "/api/updates/settings" && json["settings"] is JsonObject settings)
@@ -168,7 +208,11 @@ public static partial class WebServer
                 settings["canEditOptions"] = false;
                 settings["canEditTarget"] = false;
             }
-            if (route.Path == "/api/bgi/inventory") json["canChangeRetention"] = false;
+            if (route.Path == "/api/bgi/inventory")
+            {
+                json["canChangeRetention"] = false;
+                json.Remove("clearToken");
+            }
             if (route.Kind is RemoteFeatureKind.TaskRead or RemoteFeatureKind.TaskWrite)
             {
                 json.Remove("root");
@@ -181,6 +225,8 @@ public static partial class WebServer
 
     internal static RemoteAgent? FindRemoteAgent(int sessionId)
     {
+        if (PrimarySessionRemote.GetTarget() is { } primary && primary.SessionId == sessionId)
+            return new RemoteAgent(primary.AccountId, primary.Pid, primary.Port, primary.Token);
         if (sessionId <= 0 || RelayClient.FindBySession(sessionId) is not { AgentPid: > 0 } relay) return null;
         var config = App.Config;
         var account = AccountScope.Accounts(config).FirstOrDefault(item =>

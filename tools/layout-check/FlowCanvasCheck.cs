@@ -40,6 +40,21 @@ public static class FlowCanvasCheck
   Check(handledAtHost == false, "指定节点范围的可见请求仍然有效");
 
   var visuals = canvas.Children.Cast<UIElement>().ToArray();
+  canvas.Select(a);
+  var otherNode = canvas.Children.OfType<System.Windows.Controls.Border>().Single(box => ReferenceEquals(box.Tag, b));
+  var menu = otherNode.ContextMenu!;
+  menu.PlacementTarget = otherNode;
+  FlowNode? requested = null;
+  canvas.NodeDeleteRequested += node => requested = node;
+  var delete = menu.Items.OfType<System.Windows.Controls.MenuItem>().Single(item => Equals(item.Header, "删除节点"));
+  Check(requested == null && f.Nodes.Contains(b), "打开节点菜单时保留草稿");
+  delete.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.MenuItem.ClickEvent));
+  Check(ReferenceEquals(requested, b), "删除命中右键节点，即使另一个节点已选中");
+  menu.PlacementTarget = canvas;
+  requested = null;
+  delete.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.MenuItem.ClickEvent));
+  Check(requested == null, "空白画布无法删除此前的节点");
+  visuals = canvas.Children.Cast<UIElement>().ToArray();
   var edgePath = visuals.OfType<System.Windows.Shapes.Path>().First();
   double widthBefore = canvas.Width, heightBefore = canvas.Height;
   double movedX = a.X + 75, movedY = a.Y + 42;

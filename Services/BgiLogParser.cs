@@ -29,6 +29,13 @@ namespace SoulLink.Services
 
     internal enum BgiCharacterEventKind { Death, Revival }
 
+    internal enum BgiRouteEvidenceKind
+    {
+        Tracking = 1, CoopTracking, CombatStart, CombatEnd, CombatStop, RouteStop,
+        TeleportStart, TeleportArrival, TeleportFailure, TeleportRetry, TeleportCancel,
+        RouteCompleted, TrackingTaskEnded, CombatIntent, RoundStart, InheritedTracking
+    }
+
     internal readonly record struct BgiCharacterEvent(long TsMs, string SrcFile, BgiCharacterEventKind Kind,
         string Character, string Message);
 
@@ -385,11 +392,58 @@ namespace SoulLink.Services
         internal static bool IsRevivalControllableConfirmation(ReadOnlySpan<char> line)
             => line.StartsWith("[联机][重试模式] 强制复活结束、角色已可控", StringComparison.Ordinal);
 
-        internal static bool IsTeleportCompleted(string line)
-            => line is "传送完成，返回主界面" or "传送完成,返回主界面";
+        private static readonly Regex ConfirmedCombatEnd = new(
+            @"^(?:(?:检测到|识别到)战斗结束(?=$|[，。,！!：:\s])|(?:二次检查\s*[:：]\s*)?战斗(?:已)?结束[。！!]?\s*$|战斗结束[，,]\s*战斗结果\s*[:：]\s*成功(?:[。！!]|$))",
+            RegexOptions.Compiled);
+        private static readonly Regex CombatStart = new(
+            @"^开始战斗[！!。]?\s*$", RegexOptions.Compiled);
+        private static readonly Regex CombatIntent = new(
+            @"^执行\s*[""“]自动战斗[""”]\s*$", RegexOptions.Compiled);
+        private static readonly Regex CoopRunEvidence = new(
+            @"^(?:\[联机\]\s*上报路线列表\s*[:：]\s*[1-9]\d*\s*条\s*$|当前处于联机状态[，,]\s*且(?:在别人世界中|当前账号是房主)[，,]\s*联机人数[2-4]人\s*$|\[多世界\]\s*第\s*\d+\s*/\s*\d+\s*轮[，,]\s*房主\s*[:：]\s*""[^""]+""[，,]\s*我是""[^""]+""\s*$)",
+            RegexOptions.Compiled);
+        private static readonly Regex TeleportStart = new(
+            @"^开始传送\s*[:：]\s*[""“][^""”\r\n]+[""”]\s*$", RegexOptions.Compiled);
+        private static readonly Regex TeleportArrival = new(
+            @"^传送完成(?:[，,]\s*(?:返回主界面|用时\s*\d+(?:\.\d+)?\s*秒))?\s*[。！!]?\s*$", RegexOptions.Compiled);
+
+        internal static string Body(string line)
+        {
+            var stamp = line.StartsWith('[') ? LineTimestamp.Match(line) : Match.Empty;
+            return stamp.Success ? line[stamp.Length..].Trim() : line.Trim();
+        }
+
+        internal static bool IsTeleportCompleted(string line) => TeleportArrival.IsMatch(Body(line));
 
         internal static bool IsRouteCombatStarted(string line)
-            => line.StartsWith("开始战斗", StringComparison.Ordinal);
+            => CombatStart.IsMatch(Body(line));
+
+        internal static bool IsExplicitCoopRun(string body) => CoopRunEvidence.IsMatch(body);
+
+        internal static BgiRouteEvidenceKind? RouteActivity(string body)
+        {
+            if (body.Contains("战斗", StringComparison.Ordinal))
+            {
+                if (CombatStart.IsMatch(body)) return BgiRouteEvidenceKind.CombatStart;
+                if (ConfirmedCombatEnd.IsMatch(body)) return BgiRouteEvidenceKind.CombatEnd;
+                if (CombatIntent.IsMatch(body)) return BgiRouteEvidenceKind.CombatIntent;
+                if (body.StartsWith("战斗超时结束", StringComparison.Ordinal) ||
+                    body.StartsWith("自动战斗线程结束", StringComparison.Ordinal) ||
+                    body.StartsWith("结束战斗操作线程", StringComparison.Ordinal) ||
+                    body.StartsWith("战斗失败", StringComparison.Ordinal) ||
+                    body.StartsWith("战斗结束，战斗结果：失败", StringComparison.Ordinal)) return BgiRouteEvidenceKind.CombatStop;
+            }
+            if (body.Contains("传送", StringComparison.Ordinal))
+            {
+                if (TeleportStart.IsMatch(body)) return BgiRouteEvidenceKind.TeleportStart;
+                if (TeleportArrival.IsMatch(body)) return BgiRouteEvidenceKind.TeleportArrival;
+                if (IsTeleportRetry(body)) return BgiRouteEvidenceKind.TeleportRetry;
+                if (body.StartsWith("传送失败", StringComparison.Ordinal) || body.StartsWith("传送超时", StringComparison.Ordinal))
+                    return BgiRouteEvidenceKind.TeleportFailure;
+                if (body.StartsWith("取消传送", StringComparison.Ordinal)) return BgiRouteEvidenceKind.TeleportCancel;
+            }
+            return null;
+        }
 
         internal static bool IsNamedOutcome(Match match, string name)
             => match.Success && string.Equals(match.Groups["name"].Value, name, StringComparison.OrdinalIgnoreCase);

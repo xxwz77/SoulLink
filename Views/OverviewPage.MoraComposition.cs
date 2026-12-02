@@ -141,9 +141,10 @@ public partial class OverviewPage
         }
 
         var total = composition.Total;
-        MoraCompositionTotal.Text = total == null
-            ? $"{composition.Entries.Count:N0} 条来源记录"
-            : $"{total.Amount:N0} 摩拉{(total.IsPartial ? "（部分）" : "")} · {composition.Entries.Count:N0} 条来源记录";
+        string sources = $"业务日 {composition.Entries.Count:N0} 条流水";
+        MoraCompositionTotal.Text = total is { IsPartial: false }
+            ? $"札记 {total.Amount:N0} 摩拉 · {sources}"
+            : sources;
         var (parts, notes) = MoraCompositionPresentation.Breakdown(composition);
         MoraCompositionParts.ItemsSource = parts.Select(part =>
         {

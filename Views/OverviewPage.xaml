@@ -23,9 +23,6 @@
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="Grip" Property="Background" Value="{DynamicResource DesktopAccent}" />
                             </Trigger>
-                            <Trigger Property="IsKeyboardFocused" Value="True">
-                                <Setter TargetName="Grip" Property="Background" Value="{DynamicResource DesktopAccent}" />
-                            </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -45,7 +42,6 @@
             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
             <Setter Property="VerticalContentAlignment" Value="Stretch" />
             <Setter Property="Cursor" Value="Hand" />
-            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
             <Setter Property="AutomationProperties.Name" Value="{Binding Summary.AccessibleName}" />
             <Setter Property="Template">
                 <Setter.Value>
@@ -62,9 +58,6 @@
                             </Trigger>
                             <Trigger Property="IsSelected" Value="True">
                                 <Setter TargetName="RowPlate" Property="Background" Value="{DynamicResource DesktopSelection}" />
-                            </Trigger>
-                            <Trigger Property="IsKeyboardFocused" Value="True">
-                                <Setter TargetName="RowPlate" Property="BorderBrush" Value="{DynamicResource DesktopAccent}" />
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -87,7 +80,6 @@
         <Style x:Key="MoraCompositionHoverTarget" TargetType="Label">
             <Setter Property="Focusable" Value="True" />
             <Setter Property="IsTabStop" Value="True" />
-            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
             <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
             <Setter Property="FontSize" Value="12" />
             <Setter Property="FontWeight" Value="SemiBold" />
@@ -102,9 +94,6 @@
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="HoverPlate" Property="Background" Value="{DynamicResource HoverFill}" />
-                            </Trigger>
-                            <Trigger Property="IsKeyboardFocused" Value="True">
-                                <Setter TargetName="HoverPlate" Property="Background" Value="{DynamicResource DesktopSelection}" />
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -326,14 +315,14 @@
                                 <TextBlock Text="快捷动作" Style="{StaticResource SectionTitle}" />
                             </DockPanel>
                         </Border>
-                        <TextBlock DockPanel.Dock="Top" x:Name="NoActions" Text="请选择一个账号" Foreground="{DynamicResource TextSecondary}" Margin="2,13,0,0" />
+                        <TextBlock DockPanel.Dock="Top" x:Name="NoActions" Text="暂无快捷动作" Foreground="{DynamicResource TextSecondary}" Margin="2,13,0,0" />
                         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                         <ItemsControl x:Name="QuickActionsList">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
                                     <Button Style="{StaticResource DesktopButton}" Padding="8,6" Margin="0,4,3,0"
                                             HorizontalContentAlignment="Stretch" MinHeight="32" Tag="{Binding Model}"
-                                            AutomationProperties.Name="{Binding AccessibleName}" ToolTip="{Binding Name}" Click="RunAction_Click">
+                                            AutomationProperties.Name="{Binding AccessibleName}" ToolTip="{Binding AccessibleName}" Click="RunAction_Click">
                                         <Button.ContextMenu>
                                             <ContextMenu Opened="WorkbenchCopyMenu_Opened" />
                                         </Button.ContextMenu>
@@ -352,7 +341,20 @@
                                             </TextBlock>
                                             <TextBlock DockPanel.Dock="Left" FontFamily="Segoe MDL2 Assets" Text="{Binding Icon}"
                                                        VerticalAlignment="Center" FontSize="13" Foreground="{DynamicResource DesktopAccent}" Margin="0,0,8,0" />
-                                            <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                            <StackPanel VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="{Binding Detail}" FontSize="11" Foreground="{DynamicResource TextSecondary}">
+                                                    <TextBlock.Style>
+                                                        <Style TargetType="TextBlock">
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding Detail}" Value="">
+                                                                    <Setter Property="Visibility" Value="Collapsed" />
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </TextBlock.Style>
+                                                </TextBlock>
+                                            </StackPanel>
                                         </DockPanel>
                                     </Button>
                                 </DataTemplate>

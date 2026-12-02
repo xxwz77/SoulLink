@@ -31,6 +31,7 @@ namespace SoulLink.Views
             public string BgiPath = "";
             public CheckBox? Check;
             public TextBlock? PathText;
+            public Button? AfterUpdateButton;
         }
 
         private readonly List<UserRowVm> _rows = new List<UserRowVm>();
@@ -64,6 +65,8 @@ namespace SoulLink.Views
             };
             Loaded += (_, __) =>
             {
+                DesktopPlugins.Changed += RefreshTrustVisibility;
+                RefreshTrustVisibility();
                 BgiDataCenter.AccountDataChanged += OnSharedDataChanged;
                 MobileUpdateService.SettingsSaved += OnMobileUpdateSettingsSaved;
                 Reload();
@@ -71,6 +74,7 @@ namespace SoulLink.Views
             };
             Unloaded += (_, __) =>
             {
+                DesktopPlugins.Changed -= RefreshTrustVisibility;
                 BgiDataCenter.AccountDataChanged -= OnSharedDataChanged;
                 MobileUpdateService.SettingsSaved -= OnMobileUpdateSettingsSaved;
             };
@@ -734,7 +738,7 @@ namespace SoulLink.Views
             {
                 UserName = t.UserName,
                 BgiExePath = t.BgiPath,
-                AfterUpdate = App.Config.Settings.GetBgiUpdateAction(t.UserName, t.BgiPath)
+                AfterUpdate = ExperimentalModule.EffectiveAction(App.Config.Settings, t.UserName, t.BgiPath)
             }).ToList();
             bool startsTask = list.Any(t => t.AfterUpdate.StartsTask);
 

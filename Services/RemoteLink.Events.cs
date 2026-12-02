@@ -89,6 +89,7 @@ internal static partial class RemoteLink
                             }
                             await ObservePermissionRequestAsync(current).ConfigureAwait(false);
                         }
+                        await CheckDevicePresenceAsync(account, ct).ConfigureAwait(false);
                         // Older services can start serving push after a server update. Probe the event route at a low rate.
                         await Task.Delay(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
                         continue;
@@ -123,6 +124,8 @@ internal static partial class RemoteLink
                             SetUpgradeMessage(account, UpgradeMessage(update.MinVersion));
                             return;
                     }
+                    if (update?.Type is "account" or "heartbeat")
+                        await CheckDevicePresenceAsync(account, ct).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }

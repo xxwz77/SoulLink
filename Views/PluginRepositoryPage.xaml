@@ -18,15 +18,25 @@
         <DockPanel Margin="0,0,0,12">
             <Button x:Name="RefreshButton" DockPanel.Dock="Right" VerticalAlignment="Center"
                     Content="刷新" Style="{StaticResource GhostButton}" Click="Refresh_Click" />
-            <TextBlock Text="插件仓库" FontSize="34" FontWeight="SemiBold" />
+            <TextBlock Text="模块仓库" FontSize="34" FontWeight="SemiBold" />
         </DockPanel>
         <StackPanel Grid.Row="1">
+            <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                <Button x:Name="SoulLinkTab" Content="SoulLink拓展" Tag="0" Style="{StaticResource GhostButton}"
+                        Margin="0,0,8,0" Click="Category_Click" />
+                <Button x:Name="OfficialTab" Content="官方数据接口" Tag="1" Style="{StaticResource GhostButton}"
+                        Margin="0,0,8,0" Click="Category_Click" />
+                <Button x:Name="BgiTab" Content="BGI功能拓展" Tag="2" Style="{StaticResource GhostButton}"
+                        Margin="0,0,8,0" Click="Category_Click" />
+                <Button x:Name="CommunicationsTab" Content="第三方通讯" Tag="3" Style="{StaticResource GhostButton}"
+                        Click="Category_Click" />
+            </StackPanel>
             <Border x:Name="LoginNotice" Style="{StaticResource DesktopCard}" Margin="0,0,0,12"
                     Padding="14,10" Visibility="Collapsed">
                 <DockPanel>
                     <Button DockPanel.Dock="Right" Content="前往设置" Style="{StaticResource GhostButton}"
                             Margin="12,0,0,0" Click="LoginSettings_Click" />
-                    <TextBlock Text="请在设置的「网络设置」中登录 SoulLink 账号，以下载、更新和启用插件。"
+                    <TextBlock Text="请在设置的「网络设置」中登录 SoulLink 账号，以下载、更新和启用模块。"
                                Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" TextWrapping="Wrap" />
                 </DockPanel>
             </Border>
@@ -35,7 +45,7 @@
             <TextBlock x:Name="CatalogStatus" Margin="0,0,0,10" TextWrapping="Wrap"
                        Visibility="Collapsed" Foreground="{DynamicResource AmberBrush}" />
         </StackPanel>
-        <ScrollViewer x:Name="RepositoryCards" Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <ScrollViewer x:Name="RepositoryCards" Grid.Row="2" Focusable="False" IsTabStop="False" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <StackPanel Margin="0,0,0,12">
                 <Border x:Name="EmptyState" Style="{StaticResource DesktopCard}" Visibility="Collapsed"
                         Padding="18,16">
@@ -97,6 +107,8 @@
                                         <Button Content="{Binding ToggleActionText}" Style="{StaticResource PluginAction}"
                                                 Click="Toggle_Click"
                                                 Visibility="{Binding CanToggle, Converter={StaticResource ShowWhenTrue}}" />
+                                        <Button Content="{Binding RollbackText}" Style="{StaticResource PluginAction}" Click="Rollback_Click"
+                                                Visibility="{Binding CanRollback, Converter={StaticResource ShowWhenTrue}}" />
                                         <Button Content="删除" Style="{StaticResource PluginAction}" Click="Delete_Click"
                                                 Visibility="{Binding Installed, Converter={StaticResource ShowWhenTrue}}" />
                                     </StackPanel>

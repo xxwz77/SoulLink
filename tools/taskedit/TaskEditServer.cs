@@ -22,6 +22,7 @@ namespace SoulLink.TaskEdit
     internal sealed partial class TaskEditServer
     {
         private readonly ServiceConfig _config;
+        private readonly bool _relayOnly;
         private volatile AuthGate _auth;
         private readonly ReverseProxy _proxy;
         /// <summary>与主程序的进程间共享密钥（见 <see cref="ServiceKey"/>）。</summary>
@@ -30,10 +31,11 @@ namespace SoulLink.TaskEdit
         private HttpListener _listener;
         internal bool ConfigureFirewall { get; init; } = true;
 
-        internal TaskEditServer(ServiceConfig config, AuthGate auth, bool managed = false)
+        internal TaskEditServer(ServiceConfig config, AuthGate auth, bool managed = false, bool relayOnly = false)
         {
             _config = config;
             _auth = auth;
+            _relayOnly = relayOnly;
             _key = managed ? new ServiceKey(null) : ServiceKey.FromEnvironment();
             // ★ 3.3.46（t36）：把主程序的 webAuthToken 交给反代。
             //   反代用它注入 soullink_sid，主程序才会把请求当作「已认证」。
@@ -69,7 +71,8 @@ namespace SoulLink.TaskEdit
 
             var listener = new HttpListener();
             // ★ 绑 http://+:<port>/ = 所有网卡，远程（端口转发/openP2P/组网）才可达。
-            listener.Prefixes.Add("http://+:" + port + "/");
+            string prefix = $"http://{(_relayOnly ? "127.0.0.1" : "+")}:{port}/";
+            listener.Prefixes.Add(prefix);
             try
             {
                 listener.Start();
@@ -95,9 +98,9 @@ namespace SoulLink.TaskEdit
             _listener = listener;
             _ = Task.Run(() => LoopAsync(listener, _cts.Token));
 
-            if (ConfigureFirewall)
+            if (ConfigureFirewall && !_relayOnly)
                 try { SoulLink.Services.WebFirewall.EnsureAllowed(port); } catch { }
-            Console.WriteLine("[TaskEdit] 已监听 http://+:" + port + "/  （对外唯一入口）");
+            Console.WriteLine("[TaskEdit] 已监听 " + prefix);
             if (_proxy.HasBackend) Console.WriteLine("[TaskEdit] 反代目标 http://127.0.0.1:" + _config.InternalPort + "/");
             else Console.WriteLine("[TaskEdit] ⚠ 未收到主程序内部端口：所有代理请求都会返回「主程序未运行」页");
             return true;
@@ -109,7 +112,7 @@ namespace SoulLink.TaskEdit
             try { _listener?.Stop(); } catch { }
             try { _listener?.Close(); } catch { }
             _listener = null;
-            if (ConfigureFirewall) try { SoulLink.Services.WebFirewall.Remove(_config.WebPort); } catch { }
+            if (ConfigureFirewall && !_relayOnly) try { SoulLink.Services.WebFirewall.Remove(_config.WebPort); } catch { }
             Console.WriteLine("[TaskEdit] 已停止监听。");
         }
 
@@ -135,6 +138,11 @@ namespace SoulLink.TaskEdit
             try
             {
                 string path = (ctx.Request.Url?.AbsolutePath ?? "/").Trim();
+                if (_relayOnly)
+                {
+                    await HandleRelayTaskAsync(ctx, path).ConfigureAwait(false);
+                    return;
+                }
 
                 // ── /taskedit/* ：本服务自处理 ──
                 if (path.StartsWith("/taskedit", StringComparison.OrdinalIgnoreCase))
@@ -181,6 +189,30 @@ namespace SoulLink.TaskEdit
             }
         }
 
+        private async Task HandleRelayTaskAsync(HttpListenerContext ctx, string path)
+        {
+            var auth = _auth;
+            if (!AuthGate.IsLoopback(ctx) || !auth.MatchesAnyCookie(ctx))
+            {
+                await WriteJsonAsync(ctx, "{\"ok\":false,\"error\":\"任务编辑回环未授权\"}", 401).ConfigureAwait(false);
+                return;
+            }
+            if (!path.StartsWith("/taskedit/api/", StringComparison.OrdinalIgnoreCase))
+            {
+                await WriteJsonAsync(ctx, "{\"ok\":false,\"error\":\"未知的任务编辑路径\"}", 404).ConfigureAwait(false);
+                return;
+            }
+            var query = ctx.Request.QueryString;
+            if (query.GetValues("account")?.Length != 1 || string.IsNullOrWhiteSpace(query["account"]) ||
+                query.GetValues("bgi") != null)
+            {
+                await WriteJsonAsync(ctx, "{\"ok\":false,\"error\":\"必须指定唯一账号，不能覆盖安装路径\"}", 400).ConfigureAwait(false);
+                return;
+            }
+            if (!TaskEditApi.TryHandle(ctx, path, "", _config.ConfigPath, auth, _proxy.EditorState))
+                await WriteJsonAsync(ctx, "{\"ok\":false,\"error\":\"未知的任务编辑路径\"}", 404).ConfigureAwait(false);
+        }
+
         private async Task HandleTaskEditAsync(HttpListenerContext ctx, string path, CancellationToken ct)
         {
             // 健康检查：对外**不鉴权**（穿透工具保活/负载均衡探活用），但分层返回。
@@ -217,6 +249,12 @@ namespace SoulLink.TaskEdit
                 path.Equals("/taskedit/", StringComparison.OrdinalIgnoreCase) ||
                 path.StartsWith("/taskedit/index", StringComparison.OrdinalIgnoreCase))
             {
+                if (_proxy.HasBackend && ctx.Request.QueryString["frame"] != "1")
+                {
+                    await _proxy.ForwardAsync(ctx, ct, "/index.html").ConfigureAwait(false);
+                    return;
+                }
+
                 byte[] bytes = Encoding.UTF8.GetBytes(TaskEditStatic.Page());
                 long len = bytes.Length;
                 ctx.Response.StatusCode = 200;

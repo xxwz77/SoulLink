@@ -1,5 +1,6 @@
 using System;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 
@@ -12,6 +13,14 @@ public interface ISoulLinkDesktopPlugin
     Task StopAsync();
     FrameworkElement CreateLobbyView();
     void SetLobbyViewActive(FrameworkElement view, bool active);
+}
+
+/// <summary>启用时将模块的主视图加入桌面侧栏。</summary>
+public interface IDesktopSidebarModule : ISoulLinkDesktopPlugin { }
+
+public interface IOfficialDataModule : ISoulLinkDesktopPlugin
+{
+    CancellationToken ActivityToken { get; }
 }
 
 public interface IMojanWorkbenchPlugin

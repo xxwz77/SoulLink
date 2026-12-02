@@ -30,9 +30,10 @@ namespace SoulLink.Services
         }
 
         /// <summary>安装钩子或模式切换时同步已按下的物理修饰键。</summary>
-        public void SynchronizeModifiers(uint modifiers)
+        public void SynchronizeModifiers(uint modifiers, bool preserveKeyPress = false)
         {
             _modifiers = modifiers;
+            if (preserveKeyPress) return;
             _keyDown = false;
             _matchedHotkey = false;
             _matchedModifiers = false;
@@ -95,7 +96,8 @@ namespace SoulLink.Services
 
             if (spec == null || spec.IsMouse || spec.Key == 0 || vk != spec.Key || !down)
                 return false;
-            if (_keyDown && _matchedHotkey) return true;
+            // 重复按下沿用此次物理按键的首个判定，即使期间焦点已改变。
+            if (_keyDown) return _matchedHotkey;
             _keyDown = true;
             _matchedHotkey = false;
 
@@ -103,5 +105,7 @@ namespace SoulLink.Services
             _matchedHotkey = matched = true;
             return true;
         }
+
+        internal void SynchronizeKeyDown(bool down) => _keyDown = down;
     }
 }

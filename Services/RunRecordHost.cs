@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -114,11 +115,12 @@ namespace SoulLink.Services
             int deleted;
             try
             {
+                IngestCursorStore.TrimWriteThrottleCache(DateTimeOffset.UtcNow);
                 deleted = await RunRecordStore.PurgeOlderThanAsync(days).ConfigureAwait(false);
                 // t11/t12：沿用既有小时 TickHub，只重算今天/昨天；昨天封盘后不重复写历史。
-                foreach (string account in await RunRecordStore.QuerySpanAccountsAsync().ConfigureAwait(false))
-                    await RunRecordStore.UpdateDaySpansForAccountAsync(account).ConfigureAwait(false);
-                foreach (string account in await RunRecordStore.QueryRunAccountsForDaySpanAsync().ConfigureAwait(false))
+                var spanAccounts = await RunRecordStore.QuerySpanAccountsAsync().ConfigureAwait(false);
+                var runAccounts = await RunRecordStore.QueryRunAccountsForDaySpanAsync().ConfigureAwait(false);
+                foreach (string account in spanAccounts.Union(runAccounts, StringComparer.OrdinalIgnoreCase))
                     await RunRecordStore.UpdateDaySpansForAccountAsync(account).ConfigureAwait(false);
             }
             catch (Exception ex)

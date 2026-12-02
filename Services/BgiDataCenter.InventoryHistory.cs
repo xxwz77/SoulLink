@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Data.Sqlite;
 
 namespace SoulLink.Services;
@@ -15,6 +16,7 @@ namespace SoulLink.Services;
 public static partial class BgiDataCenter
 {
     private static readonly Lock InventoryHistoryGate = new();
+    private const int InventoryArchiveParserVersion = 2;
 
     private static string InventoryHistoryPath => Path.Combine(AppIdentity.DataDir, "bgi-inventory.sqlite");
 
@@ -59,16 +61,33 @@ public static partial class BgiDataCenter
                     quantity INTEGER NOT NULL,
                     PRIMARY KEY (scan, item)
                 ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS inventory_unknown_counts (
+                    scan INTEGER NOT NULL REFERENCES inventory_scans(id) ON DELETE CASCADE,
+                    item INTEGER NOT NULL REFERENCES inventory_items(id),
+                    PRIMARY KEY (scan, item)
+                ) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS inventory_snapshots (
                     scan INTEGER PRIMARY KEY REFERENCES inventory_scans(id) ON DELETE CASCADE,
                     name TEXT NOT NULL,
                     duration REAL NOT NULL,
                     categories BLOB NOT NULL
                 );
-                CREATE TABLE IF NOT EXISTS inventory_archive_imports (
+                CREATE TABLE IF NOT EXISTS inventory_archive_state (
                     account TEXT COLLATE NOCASE NOT NULL,
                     binding TEXT NOT NULL,
                     profile TEXT COLLATE NOCASE NOT NULL,
+                    version INTEGER NOT NULL,
+                    modified_at INTEGER NOT NULL,
+                    bytes INTEGER NOT NULL,
+                    file_index INTEGER NOT NULL,
+                    volume INTEGER NOT NULL,
+                    PRIMARY KEY (account, binding, profile)
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS inventory_clear_watermarks (
+                    account TEXT COLLATE NOCASE NOT NULL,
+                    binding TEXT NOT NULL,
+                    profile TEXT COLLATE NOCASE NOT NULL,
+                    cleared_through INTEGER NOT NULL,
                     PRIMARY KEY (account, binding, profile)
                 ) WITHOUT ROWID;
                 """ + InventoryRetentionSchema;
@@ -82,209 +101,305 @@ public static partial class BgiDataCenter
         }
     }
 
+    private static string InventoryClearToken(string account, string binding, string profile, long clearedThrough) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            FormattableString.Invariant($"{account}\n{binding}\n{profile}\n{clearedThrough}"))));
+
+    private static long ReadInventoryClearWatermark(SqliteConnection db, SqliteTransaction tx,
+        string account, string binding, string profile)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT cleared_through FROM inventory_clear_watermarks
+            WHERE account=$account AND binding=$binding AND profile=$profile;
+            """;
+        SetInventoryScope(cmd, account, binding, profile);
+        return cmd.ExecuteScalar() is long clearedThrough ? clearedThrough : 0;
+    }
+
+    internal static async Task ClearInventoryScansAsync(string user, string profile, string token, bool confirmed)
+    {
+        if (!ValidInventoryToken(profile, 255) || token is not { Length: 64 } || !token.All(char.IsAsciiHexDigit))
+            throw new InventoryFault(400, "背包清理字段无效");
+        if (!confirmed) throw new InventoryFault(409, "请确认清空所选扫描档案的记录");
+        var (account, root) = FindInventoryRoot(user);
+        string binding = InventoryBinding(root);
+        var subscription = GetInventorySubscription(account, root);
+        await ReadInventorySnapshotAsync(subscription).ConfigureAwait(false);
+
+        lock (InventoryHistoryGate)
+        {
+            RequireCurrentInventoryRoot(account, root);
+            if (subscription.Snapshot.FirstOrDefault(folder =>
+                string.Equals(folder.Profile.Id, profile, StringComparison.OrdinalIgnoreCase)) is not { } selected)
+                throw new InventoryFault(404, "未找到此扫描目录");
+            profile = selected.Profile.Id;
+            using var db = OpenInventoryHistory();
+            using var tx = db.BeginTransaction();
+            long previousClear = ReadInventoryClearWatermark(db, tx, account, binding, profile);
+            if (selected.Records.Length == 0 || token != InventoryClearToken(account, binding, profile, previousClear))
+                throw new InventoryFault(409, "扫描档案已变更，请刷新后重试");
+            long clearedThrough = Math.Max(DateTime.Now.Ticks, LatestInventoryScanAt(db, tx, account, binding, profile));
+
+            using var cmd = db.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO inventory_clear_watermarks(account,binding,profile,cleared_through)
+                VALUES($account,$binding,$profile,$cutoff)
+                ON CONFLICT(account,binding,profile) DO UPDATE SET cleared_through=excluded.cleared_through;
+                DELETE FROM inventory_protected_counts WHERE account=$account AND binding=$binding AND profile=$profile;
+                DELETE FROM inventory_changes WHERE account=$account AND binding=$binding AND profile=$profile;
+                DELETE FROM inventory_scans WHERE account=$account AND binding=$binding AND profile=$profile;
+                """;
+            SetInventoryScope(cmd, account, binding, profile);
+            cmd.Parameters.AddWithValue("$cutoff", clearedThrough);
+            cmd.ExecuteNonQuery();
+            tx.Commit();
+            subscription.ClearSnapshot(profile, clearedThrough);
+        }
+    }
+
     private static InventoryFolder[] CaptureInventoryHistory(string account, string root, InventoryFolder[] folders,
         CancellationToken ct)
     {
         if (folders.Length == 0) return folders;
         string binding = InventoryBinding(root);
-        lock (InventoryHistoryGate)
+        ct.ThrowIfCancellationRequested();
+        Directory.CreateDirectory(AppIdentity.DataDir);
+        using var db = OpenInventoryHistory();
+        using var tx = db.BeginTransaction();
+        using var capture = db.CreateCommand();
+        capture.Transaction = tx;
+        capture.CommandText = """
+            INSERT INTO inventory_scans(account,binding,profile,scanned_at,digest,modified_at)
+            VALUES($account,$binding,$profile,$at,$digest,$modified)
+            ON CONFLICT(account,binding,profile,scanned_at) DO UPDATE SET
+                digest=excluded.digest, modified_at=excluded.modified_at
+            WHERE $archive=0 AND excluded.digest != inventory_scans.digest
+                AND excluded.modified_at >= inventory_scans.modified_at
+            RETURNING id;
+            """;
+        capture.Parameters.AddWithValue("$account", account);
+        capture.Parameters.AddWithValue("$binding", binding);
+        var profile = capture.Parameters.Add("$profile", SqliteType.Text);
+        var at = capture.Parameters.Add("$at", SqliteType.Integer);
+        var digest = capture.Parameters.Add("$digest", SqliteType.Text);
+        var modified = capture.Parameters.Add("$modified", SqliteType.Integer);
+        var archive = capture.Parameters.Add("$archive", SqliteType.Integer);
+
+        using var missing = db.CreateCommand();
+        missing.Transaction = tx;
+        missing.CommandText = """
+            SELECT s.id FROM inventory_scans s LEFT JOIN inventory_snapshots p ON p.scan=s.id
+            WHERE s.account=$account AND s.binding=$binding AND s.profile=$profile
+                AND s.scanned_at=$at AND s.digest=$digest AND p.scan IS NULL;
+            """;
+        missing.Parameters.AddWithValue("$account", account);
+        missing.Parameters.AddWithValue("$binding", binding);
+        var missingProfile = missing.Parameters.Add("$profile", SqliteType.Text);
+        var missingAt = missing.Parameters.Add("$at", SqliteType.Integer);
+        var missingDigest = missing.Parameters.Add("$digest", SqliteType.Text);
+
+        using var save = db.CreateCommand();
+        save.Transaction = tx;
+        save.CommandText = """
+            INSERT INTO inventory_snapshots(scan,name,duration,categories) VALUES($scan,$name,$duration,$categories)
+            ON CONFLICT(scan) DO UPDATE SET
+                name=excluded.name, duration=excluded.duration, categories=excluded.categories;
+            """;
+        var savedScan = save.Parameters.Add("$scan", SqliteType.Integer);
+        var savedName = save.Parameters.Add("$name", SqliteType.Text);
+        var savedDuration = save.Parameters.Add("$duration", SqliteType.Real);
+        var savedCategories = save.Parameters.Add("$categories", SqliteType.Blob);
+
+        using var clear = db.CreateCommand();
+        clear.Transaction = tx;
+        clear.CommandText = "DELETE FROM inventory_counts WHERE scan=$scan; DELETE FROM inventory_unknown_counts WHERE scan=$scan;";
+        var clearScan = clear.Parameters.Add("$scan", SqliteType.Integer);
+
+        using var entry = db.CreateCommand();
+        entry.Transaction = tx;
+        entry.CommandText = "INSERT OR IGNORE INTO inventory_items(category,name) VALUES($category,$name);";
+        var itemCategory = entry.Parameters.Add("$category", SqliteType.Text);
+        var itemName = entry.Parameters.Add("$name", SqliteType.Text);
+
+        using var count = db.CreateCommand();
+        count.Transaction = tx;
+        count.CommandText = """
+            INSERT INTO inventory_counts(scan,item,quantity)
+            SELECT $scan,id,$quantity FROM inventory_items WHERE category=$category AND name=$name
+            ON CONFLICT(scan,item) DO UPDATE SET quantity=excluded.quantity;
+            """;
+        var countScan = count.Parameters.Add("$scan", SqliteType.Integer);
+        var countCategory = count.Parameters.Add("$category", SqliteType.Text);
+        var countName = count.Parameters.Add("$name", SqliteType.Text);
+        var quantity = count.Parameters.Add("$quantity", SqliteType.Integer);
+
+        using var unknown = db.CreateCommand();
+        unknown.Transaction = tx;
+        unknown.CommandText = """
+            INSERT OR IGNORE INTO inventory_unknown_counts(scan,item)
+            SELECT $scan,id FROM inventory_items WHERE category=$category AND name=$name;
+            """;
+        var unknownScan = unknown.Parameters.Add("$scan", SqliteType.Integer);
+        var unknownCategory = unknown.Parameters.Add("$category", SqliteType.Text);
+        var unknownName = unknown.Parameters.Add("$name", SqliteType.Text);
+
+        bool Capture(string profileId, InventoryFile file, bool fromArchive)
         {
             ct.ThrowIfCancellationRequested();
-            Directory.CreateDirectory(AppIdentity.DataDir);
-            using var db = OpenInventoryHistory();
-            using var tx = db.BeginTransaction();
-            using var capture = db.CreateCommand();
-            capture.Transaction = tx;
-            capture.CommandText = """
-                INSERT INTO inventory_scans(account,binding,profile,scanned_at,digest,modified_at)
-                VALUES($account,$binding,$profile,$at,$digest,$modified)
-                ON CONFLICT(account,binding,profile,scanned_at) DO UPDATE SET
-                    digest=excluded.digest, modified_at=excluded.modified_at
-                WHERE $archive=0 AND excluded.digest != inventory_scans.digest
-                    AND excluded.modified_at >= inventory_scans.modified_at
-                RETURNING id;
-                """;
-            capture.Parameters.AddWithValue("$account", account);
-            capture.Parameters.AddWithValue("$binding", binding);
-            var profile = capture.Parameters.Add("$profile", SqliteType.Text);
-            var at = capture.Parameters.Add("$at", SqliteType.Integer);
-            var digest = capture.Parameters.Add("$digest", SqliteType.Text);
-            var modified = capture.Parameters.Add("$modified", SqliteType.Integer);
-            var archive = capture.Parameters.Add("$archive", SqliteType.Integer);
-
-            using var missing = db.CreateCommand();
-            missing.Transaction = tx;
-            missing.CommandText = """
-                SELECT s.id FROM inventory_scans s LEFT JOIN inventory_snapshots p ON p.scan=s.id
-                WHERE s.account=$account AND s.binding=$binding AND s.profile=$profile
-                    AND s.scanned_at=$at AND s.digest=$digest AND p.scan IS NULL;
-                """;
-            missing.Parameters.AddWithValue("$account", account);
-            missing.Parameters.AddWithValue("$binding", binding);
-            var missingProfile = missing.Parameters.Add("$profile", SqliteType.Text);
-            var missingAt = missing.Parameters.Add("$at", SqliteType.Integer);
-            var missingDigest = missing.Parameters.Add("$digest", SqliteType.Text);
-
-            using var save = db.CreateCommand();
-            save.Transaction = tx;
-            save.CommandText = """
-                INSERT INTO inventory_snapshots(scan,name,duration,categories) VALUES($scan,$name,$duration,$categories)
-                ON CONFLICT(scan) DO UPDATE SET
-                    name=excluded.name, duration=excluded.duration, categories=excluded.categories;
-                """;
-            var savedScan = save.Parameters.Add("$scan", SqliteType.Integer);
-            var savedName = save.Parameters.Add("$name", SqliteType.Text);
-            var savedDuration = save.Parameters.Add("$duration", SqliteType.Real);
-            var savedCategories = save.Parameters.Add("$categories", SqliteType.Blob);
-
-            using var clear = db.CreateCommand();
-            clear.Transaction = tx;
-            clear.CommandText = "DELETE FROM inventory_counts WHERE scan=$scan;";
-            var clearScan = clear.Parameters.Add("$scan", SqliteType.Integer);
-
-            using var entry = db.CreateCommand();
-            entry.Transaction = tx;
-            entry.CommandText = "INSERT OR IGNORE INTO inventory_items(category,name) VALUES($category,$name);";
-            var itemCategory = entry.Parameters.Add("$category", SqliteType.Text);
-            var itemName = entry.Parameters.Add("$name", SqliteType.Text);
-
-            using var count = db.CreateCommand();
-            count.Transaction = tx;
-            count.CommandText = """
-                INSERT INTO inventory_counts(scan,item,quantity)
-                SELECT $scan,id,$quantity FROM inventory_items WHERE category=$category AND name=$name
-                ON CONFLICT(scan,item) DO UPDATE SET quantity=excluded.quantity;
-                """;
-            var countScan = count.Parameters.Add("$scan", SqliteType.Integer);
-            var countCategory = count.Parameters.Add("$category", SqliteType.Text);
-            var countName = count.Parameters.Add("$name", SqliteType.Text);
-            var quantity = count.Parameters.Add("$quantity", SqliteType.Integer);
-
-            bool Capture(string profileId, InventoryFile file, bool fromArchive)
+            byte[] categories = JsonSerializer.SerializeToUtf8Bytes(file.Scan.Categories);
+            profile.Value = missingProfile.Value = profileId;
+            at.Value = missingAt.Value = file.Scan.ScannedAt.Ticks;
+            modified.Value = file.Record.ModifiedAt.Ticks;
+            digest.Value = missingDigest.Value = Convert.ToHexString(SHA256.HashData(categories));
+            archive.Value = fromArchive ? 1 : 0;
+            long scanId;
+            if (capture.ExecuteScalar() is long captured)
             {
-                ct.ThrowIfCancellationRequested();
-                byte[] categories = JsonSerializer.SerializeToUtf8Bytes(file.Scan.Categories);
-                profile.Value = missingProfile.Value = profileId;
-                at.Value = missingAt.Value = file.Scan.ScannedAt.Ticks;
-                modified.Value = file.Record.ModifiedAt.Ticks;
-                digest.Value = missingDigest.Value = Convert.ToHexString(SHA256.HashData(categories));
-                archive.Value = fromArchive ? 1 : 0;
-                long scanId;
-                if (capture.ExecuteScalar() is long captured)
+                scanId = captured;
+                clearScan.Value = scanId;
+                clear.ExecuteNonQuery();
+                countScan.Value = unknownScan.Value = scanId;
+                foreach (var group in file.Scan.Categories)
+                foreach (var item in group.Items)
                 {
-                    scanId = captured;
-                    clearScan.Value = scanId;
-                    clear.ExecuteNonQuery();
-                    countScan.Value = scanId;
-                    foreach (var group in file.Scan.Categories)
-                    foreach (var item in group.Items)
+                    ct.ThrowIfCancellationRequested();
+                    itemCategory.Value = group.Name;
+                    itemName.Value = item.Name;
+                    entry.ExecuteNonQuery();
+                    if (item.Count is long known)
                     {
-                        ct.ThrowIfCancellationRequested();
-                        itemCategory.Value = countCategory.Value = group.Name;
-                        itemName.Value = countName.Value = item.Name;
-                        quantity.Value = item.Count;
-                        entry.ExecuteNonQuery();
+                        countCategory.Value = group.Name;
+                        countName.Value = item.Name;
+                        quantity.Value = known;
                         count.ExecuteNonQuery();
                     }
+                    else
+                    {
+                        unknownCategory.Value = group.Name;
+                        unknownName.Value = item.Name;
+                        unknown.ExecuteNonQuery();
+                    }
                 }
-                else if (missing.ExecuteScalar() is long legacy) scanId = legacy;
-                else return false;
-
-                using var buffer = new MemoryStream();
-                using (var compressor = new BrotliStream(buffer, CompressionLevel.Fastest, leaveOpen: true))
-                    compressor.Write(categories);
-                savedScan.Value = scanId;
-                savedName.Value = file.Scan.Name;
-                savedDuration.Value = file.Scan.DurationSeconds;
-                savedCategories.Value = buffer.ToArray();
-                save.ExecuteNonQuery();
-                return true;
             }
+            else if (missing.ExecuteScalar() is long legacy) scanId = legacy;
+            else return false;
 
-            foreach (var folder in folders)
-            {
-                string profileId = folder.Profile.Id;
-                var scope = ReadInventoryRetention(db, tx, account, binding, profileId);
-                var now = DateTime.Now;
-                long cutoff = scope.NormalCutoff(now);
-                long newest = LatestInventoryScanAt(db, tx, account, binding, profileId);
-                var changed = new HashSet<long>();
-                bool CaptureChange(string id, InventoryFile file, bool isArchive)
-                {
-                    if (!Capture(id, file, isArchive)) return false;
-                    changed.Add(file.Scan.ScannedAt.Ticks);
-                    return true;
-                }
-                string archivePath = Path.Combine(InventoryDirectory(root), profileId, InventoryArchiveName);
-                bool seed = File.Exists(archivePath) && ShouldImportInventoryArchive(db, tx, account, binding, profileId);
-                foreach (var file in folder.Files.DistinctBy(item => item.Scan.ScannedAt)
-                    .Where(file => !scope.HasChangeLedger || file.Scan.ScannedAt.Ticks >= cutoff ||
-                        file == folder.Files[0] && file.Scan.ScannedAt.Ticks >= newest))
-                    CaptureChange(profileId, file, false);
-                if (seed)
-                    ImportInventoryArchive(db, tx, account, binding, profileId, archivePath, CaptureChange, ct);
-                UpdateInventoryChangeLedger(db, tx, account, binding, profileId, scope, changed);
-                ApplyInventoryRetention(db, tx, account, binding, profileId, scope, now);
-            }
-            ct.ThrowIfCancellationRequested();
-            tx.Commit();
-            return folders.Select(folder => folder with
-            {
-                Files = folder.Files.Select(file => WithInventoryChanges(db, account, binding, folder.Profile.Id, file)).ToArray(),
-                Records = ListInventoryRecords(db, account, binding, folder)
-            }).Where(folder => folder.Records.Length > 0)
-                .OrderByDescending(folder => (folder.Files.FirstOrDefault()?.Record ?? folder.Records[0]).ScannedAt)
-                .ThenByDescending(folder => (folder.Files.FirstOrDefault()?.Record ?? folder.Records[0]).ModifiedAt)
-                .ThenBy(folder => folder.Profile.Id, StringComparer.OrdinalIgnoreCase).ToArray();
+            using var buffer = new MemoryStream();
+            using (var compressor = new BrotliStream(buffer, CompressionLevel.Fastest, leaveOpen: true))
+                compressor.Write(categories);
+            savedScan.Value = scanId;
+            savedName.Value = file.Scan.Name;
+            savedDuration.Value = file.Scan.DurationSeconds;
+            savedCategories.Value = buffer.ToArray();
+            save.ExecuteNonQuery();
+            return true;
         }
+
+        for (int index = 0; index < folders.Length; index++)
+        {
+            var folder = folders[index];
+            string profileId = folder.Profile.Id;
+            var scope = ReadInventoryRetention(db, tx, account, binding, profileId);
+            long clearedThrough = ReadInventoryClearWatermark(db, tx, account, binding, profileId);
+            if (clearedThrough > 0)
+            {
+                var files = folder.Files.Where(file => file.Scan.ScannedAt.Ticks > clearedThrough).ToArray();
+                folders[index] = folder = folder with { Files = files, ClearedThrough = clearedThrough };
+            }
+            var now = DateTime.Now;
+            long cutoff = scope.NormalCutoff(now);
+            long newest = LatestInventoryScanAt(db, tx, account, binding, profileId);
+            var changed = new HashSet<long>();
+            string archivePath = Path.Combine(InventoryDirectory(root), profileId, InventoryArchiveName);
+            foreach (var file in folder.Files.DistinctBy(item => item.Scan.ScannedAt)
+                .Where(file => !scope.HasChangeLedger || file.Scan.ScannedAt.Ticks >= cutoff ||
+                    file == folder.Files[0] && file.Scan.ScannedAt.Ticks >= newest))
+                if (Capture(profileId, file, false)) changed.Add(file.Scan.ScannedAt.Ticks);
+            if (File.Exists(archivePath))
+                ImportInventoryArchive(db, tx, account, binding, profileId, archivePath, clearedThrough,
+                    file => Capture(profileId, file, true), changed, ct);
+            UpdateInventoryChangeLedger(db, tx, account, binding, profileId, scope, changed);
+            ApplyInventoryRetention(db, tx, account, binding, profileId, scope, now);
+        }
+        ct.ThrowIfCancellationRequested();
+        tx.Commit();
+        return folders.Select(folder => folder with
+        {
+            Files = folder.Files.Select(file => WithInventoryChanges(db, account, binding, folder.Profile.Id, file)).ToArray(),
+            Records = ListInventoryRecords(db, account, binding, folder)
+        }).Where(folder => folder.Records.Length > 0 || folder.ClearedThrough > 0)
+            .OrderByDescending(folder => folder.Records.FirstOrDefault()?.ScannedAt)
+            .ThenByDescending(folder => folder.Records.FirstOrDefault()?.ModifiedAt)
+            .ThenBy(folder => folder.Profile.Id, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
-    private static bool ShouldImportInventoryArchive(SqliteConnection db, SqliteTransaction tx, string account,
-        string binding, string profile)
+    private static bool IsInventoryArchiveCurrent(SqliteConnection db, SqliteTransaction tx, string account,
+        string binding, string profile, InventorySourceStamp source)
     {
         using var cmd = db.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
-            SELECT NOT EXISTS (
-                SELECT 1 FROM inventory_archive_imports WHERE account=$account AND binding=$binding AND profile=$profile
-            ) AND NOT EXISTS (
-                SELECT 1 FROM inventory_scans s JOIN inventory_snapshots p ON p.scan=s.id
-                WHERE s.account=$account AND s.binding=$binding AND s.profile=$profile
-                LIMIT 1 OFFSET 1
-            );
+            SELECT 1 FROM inventory_archive_state
+            WHERE account=$account AND binding=$binding AND profile=$profile AND version=$version
+                AND modified_at=$modified AND bytes=$bytes AND file_index=$file AND volume=$volume;
             """;
         SetInventoryScope(cmd, account, binding, profile);
+        SetInventoryArchiveStamp(cmd, source);
         return cmd.ExecuteScalar() is 1L;
     }
 
     private static void ImportInventoryArchive(SqliteConnection db, SqliteTransaction tx, string account, string binding,
-        string profile, string path, Func<string, InventoryFile, bool, bool> capture, CancellationToken ct)
+        string profile, string path, long clearedThrough, Func<InventoryFile, bool> capture, HashSet<long> changed,
+        CancellationToken ct)
     {
+        FileStream? archiveStream;
+        InventorySourceStamp source;
+        try { archiveStream = OpenInventoryFile(path, out source, InventoryArchiveLimit); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return; }
+        using var stream = archiveStream;
+        if (stream == null || IsInventoryArchiveCurrent(db, tx, account, binding, profile, source)) return;
+
+        var imported = new HashSet<long>();
         tx.Save("inventory_archive");
         try
         {
-            using var stream = OpenInventoryFile(path, out _, InventoryArchiveLimit);
-            if (stream != null)
-            {
-                using var reader = new StreamReader(stream, InventoryEncoding, detectEncodingFromByteOrderMarks: false);
-                bool imported = false;
-                foreach (var record in ReadInventoryArchive(reader, profile, ct))
-                    imported |= capture(profile, record, true);
-                if (imported)
-                {
-                    using var cmd = db.CreateCommand();
-                    cmd.Transaction = tx;
-                    cmd.CommandText = "INSERT OR IGNORE INTO inventory_archive_imports(account,binding,profile) VALUES($account,$binding,$profile);";
-                    SetInventoryScope(cmd, account, binding, profile);
-                    cmd.ExecuteNonQuery();
-                }
-            }
+            using var reader = new StreamReader(stream, InventoryEncoding, detectEncodingFromByteOrderMarks: false);
+            foreach (var record in ReadInventoryArchive(reader, profile, ct))
+                if (record.Scan.ScannedAt.Ticks > clearedThrough && capture(record))
+                    imported.Add(record.Scan.ScannedAt.Ticks);
+
+            // A completed read is keyed by the parser and the file, including archives filtered by a clear watermark.
+            using var cmd = db.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO inventory_archive_state(account,binding,profile,version,modified_at,bytes,file_index,volume)
+                VALUES($account,$binding,$profile,$version,$modified,$bytes,$file,$volume)
+                ON CONFLICT(account,binding,profile) DO UPDATE SET version=excluded.version,
+                    modified_at=excluded.modified_at, bytes=excluded.bytes, file_index=excluded.file_index, volume=excluded.volume;
+                """;
+            SetInventoryScope(cmd, account, binding, profile);
+            SetInventoryArchiveStamp(cmd, source);
+            cmd.ExecuteNonQuery();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or DecoderFallbackException)
         {
             tx.Rollback("inventory_archive");
+            imported.Clear();
         }
         tx.Release("inventory_archive");
+        changed.UnionWith(imported);
+    }
+
+    private static void SetInventoryArchiveStamp(SqliteCommand cmd, InventorySourceStamp source)
+    {
+        cmd.Parameters.AddWithValue("$version", InventoryArchiveParserVersion);
+        cmd.Parameters.AddWithValue("$modified", source.ModifiedAt.Ticks);
+        cmd.Parameters.AddWithValue("$bytes", source.Bytes);
+        cmd.Parameters.AddWithValue("$file", source.FileIndex);
+        cmd.Parameters.AddWithValue("$volume", (long)source.Volume);
     }
 
     private static InventoryRecord[] ListInventoryRecords(SqliteConnection db, string account, string binding, InventoryFolder folder)
@@ -345,10 +460,11 @@ public static partial class BgiDataCenter
             using var db = OpenInventoryHistory();
             using var cmd = db.CreateCommand();
             cmd.CommandText = """
+                WITH item AS (SELECT id FROM inventory_items WHERE category=$category AND name=$name)
                 SELECT 1 FROM inventory_scans s JOIN inventory_snapshots p ON p.scan=s.id
-                JOIN inventory_counts c ON c.scan=s.id
-                WHERE s.account=$account AND s.binding=$binding AND s.profile=$profile AND c.item=(
-                    SELECT id FROM inventory_items WHERE category=$category AND name=$name
+                WHERE s.account=$account AND s.binding=$binding AND s.profile=$profile AND (
+                    EXISTS (SELECT 1 FROM inventory_counts c WHERE c.scan=s.id AND c.item=(SELECT id FROM item)) OR
+                    EXISTS (SELECT 1 FROM inventory_unknown_counts u WHERE u.scan=s.id AND u.item=(SELECT id FROM item))
                 ) LIMIT 1;
                 """;
             SetInventoryScope(cmd, account, InventoryBinding(root), "");
@@ -402,10 +518,10 @@ public static partial class BgiDataCenter
             {
                 Categories = file.Scan.Categories.Select(group => group with
                 {
-                    Items = group.Items.Select(item => savedChanges.TryGetValue((group.Name, item.Name), out long change)
-                        ? item with { Change = change }
+                    Items = group.Items.Select(item => item.Count is not long count ? item :
+                        savedChanges.TryGetValue((group.Name, item.Name), out long change) ? item with { Change = change }
                         : previous.TryGetValue((group.Name, item.Name), out long prior)
-                            ? item with { Change = item.Count - prior } : item).ToList()
+                            ? item with { Change = count - prior } : item).ToList()
                 }).ToArray()
             }
         };

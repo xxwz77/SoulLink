@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
@@ -72,12 +73,17 @@ public partial class OverviewPage
         if (sender is not Button button) return;
         var config = App.Config;
         var owners = GetFlowOwners(config).Where(owner => CanManageFlowOwner(owner, config)).ToArray();
-        if (owners.Length == 1)
+        ShowOwnerMenu(button, owners, config, CreateFlow);
+    }
+
+    private static void ShowOwnerMenu(Button button, IReadOnlyList<Account> owners, AppConfig config, Action<Account> select)
+    {
+        if (owners.Count == 1)
         {
-            CreateFlow(owners[0]);
+            select(owners[0]);
             return;
         }
-        if (owners.Length == 0) return;
+        if (owners.Count == 0) return;
 
         var menu = new ContextMenu { PlacementTarget = button, Placement = PlacementMode.Bottom };
         foreach (var owner in owners)
@@ -86,7 +92,7 @@ public partial class OverviewPage
             item.Click += (_, _) =>
             {
                 menu.IsOpen = false;
-                CreateFlow(owner);
+                select(owner);
             };
             menu.Items.Add(item);
         }
@@ -114,9 +120,27 @@ public partial class OverviewPage
                 WorkbenchCopyMenu.Populate(menu, placement, "action", action.Id,
                     () => RefreshQuickActions(App.Config, FindSelectedAccount()));
                 break;
-            case FlowRow { Flow: { } flow }:
+            case FlowRow { Flow: { } flow } row:
                 WorkbenchCopyMenu.Populate(menu, placement, "automation", flow.Id,
                     () => RefreshFlows(App.Config), CanManageFlowOwner);
+                var delete = new MenuItem { Header = "删除流程", IsEnabled = row.CanEdit };
+                delete.Click += (_, _) =>
+                {
+                    var config = App.Config;
+                    if (GetFlowOwner(flow, config) is not { } owner) return;
+                    var window = Window.GetWindow(this);
+                    if (!ThemedMessage.Confirm(window, "删除流程",
+                        $"确定删除「{FlowOwnerLabel(owner, config)}」的流程「{flow.DisplayName}」吗？")) return;
+                    if (GetFlowOwner(flow, config) == null) return;
+                    if (!FlowRunner.TryEditIdleFlow(flow.Id, () => config.Automations.Remove(flow)))
+                    {
+                        ThemedMessage.Info(window, "无法删除", "流程正在执行，完成后可以删除。");
+                        return;
+                    }
+                    ConfigStore.Save(config);
+                    RefreshFlows(config);
+                };
+                menu.Items.Add(delete);
                 break;
             default:
                 menu.IsOpen = false;

@@ -162,6 +162,16 @@ internal static class CloudSessionVideo
 
     private static bool ValidBitrate(int bitrate) => bitrate is >= MinBitrateKbps and <= MaxBitrateKbps;
 
+    internal static void CloseViewers()
+    {
+        lock (Gate)
+        {
+            foreach (var viewer in Viewers) viewer.Close();
+            Viewers.Clear();
+            Changed.Set();
+        }
+    }
+
     internal static Viewer? Subscribe(int bitrateKbps)
     {
         if (!SessionRecorder.RemoteControlEnabled || !ValidBitrate(bitrateKbps)) return null;

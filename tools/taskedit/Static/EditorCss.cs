@@ -7,10 +7,10 @@ namespace SoulLink.TaskEdit
   --editor-primary: var(--acc);
   --editor-primary-fg: var(--bg);
   --editor-shadow: 0 2px 4px color-mix(in srgb, var(--fg) 5%, transparent);
-  --editor-float: 0 12px 32px color-mix(in srgb, var(--bg) 60%, #161125);
+  --editor-float: 0 12px 32px color-mix(in srgb, var(--bg) 85%, #000);
 }
 :root[data-theme="light"] {
-  --editor-primary: color-mix(in srgb, var(--acc) 86%, #182438);
+  --editor-primary: var(--acc);
   --editor-primary-fg: var(--panel);
   --editor-float: 0 10px 32px color-mix(in srgb, var(--fg) 20%, transparent);
 }
@@ -20,9 +20,6 @@ button:focus-visible, summary:focus-visible {
   outline: 2px solid var(--acc);
   outline-offset: 2px;
 }
-body {
-  background-image: radial-gradient(ellipse at 12% 0%, color-mix(in srgb, var(--acc2) 10%, transparent), transparent 65%);
-}
 .top {
   position: relative;
   z-index: 1;
@@ -30,11 +27,21 @@ body {
   grid-template-columns: minmax(130px, 1fr) auto minmax(130px, 1fr);
   gap: 12px;
   padding: max(9px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right)) 9px max(18px, env(safe-area-inset-left));
-  box-shadow: var(--editor-shadow);
+  min-height: 60px;
 }
 .editor-brand, .top-tools { display: flex; min-width: 0; align-items: center; gap: 8px; }
-.editor-brand .brand { font-size: 18px; letter-spacing: .15px; }
-.brand-mark { color: var(--acc); font: 700 32px/1 "Segoe UI Symbol", sans-serif; }
+.editor-brand .brand { font-size: 15px; font-weight: 650; letter-spacing: .2px; }
+.brand-mark {
+  display: grid;
+  place-items: center;
+  flex: 0 0 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, var(--acc2), var(--acc));
+  color: #fff;
+  font-weight: 700;
+  font-size: 15px;
+}
 .top-tools { justify-content: flex-end; }
 .top-tools .account-choice, .top-tools select { max-width: min(180px, 100%); }
 .account-choice {
@@ -46,11 +53,26 @@ body {
 .account-choice:not(:disabled)::after { content: " ▾"; color: var(--fg3); }
 .top .tabs { display: flex; overflow: visible; border: 1px solid var(--line); padding: 3px; gap: 3px; }
 .top .tab { min-height: 34px; white-space: nowrap; font-weight: 600; }
-.top .tab.on { background: var(--tag); color: var(--fg); box-shadow: inset 0 -2px var(--acc); }
+.top .tab.on { background: var(--tag); color: var(--acc); }
 .top .tab:disabled { cursor: default; }
 .icon-btn, .task-menu { min-width: 36px; min-height: 36px; padding: 0 7px; }
 .icon-btn { font-size: 21px; line-height: 1; }
+#themeBtn { min-width: 32px; min-height: 32px; font-size: 15px; }
 .canvas { width: 100%; }
+html[data-embedded] :is(.editor-brand, .editor-overview, #themeBtn, #accountLabel) { display: none; }
+html[data-embedded] .top {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 8px;
+  min-height: 48px;
+  padding: 0 clamp(14px, 3vw, 36px);
+  background: var(--bg);
+}
+html[data-embedded] .top-tools { margin-inline-start: auto; }
+html[data-embedded] .top .tabs { gap: clamp(4px, 2vw, 15px); padding: 0; border: 0; background: transparent; }
+html[data-embedded] .top .tab { padding: 5px 3px; min-height: 40px; border-radius: 0; border-bottom: 2px solid transparent; }
+html[data-embedded] .top .tab.on { background: transparent; border-bottom-color: var(--acc); }
+html[data-embedded] .canvas { padding-inline: clamp(14px, 3vw, 36px); }
 .editor-footer {
   display: flex;
   align-items: center;
@@ -124,7 +146,7 @@ input[type=checkbox], input[type=radio] { accent-color: var(--acc); }
 .menu .item:disabled { cursor: default; opacity: .58; }
 .menu .item.danger { color: var(--err); }
 .menu .item small { display: block; color: var(--fg3); margin-top: 2px; }
-.menu-backdrop { position: fixed; z-index: 8999; inset: 0; background: #07051080; }
+.menu-backdrop { position: fixed; z-index: 8999; inset: 0; background: #0008; }
 .menu.sheet {
   inset: auto 0 0;
   width: min(100%, 520px);

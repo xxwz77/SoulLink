@@ -95,7 +95,7 @@ namespace SoulLink.Views
                 RenderUsers();
 
                 WrapDirBox.Text = string.IsNullOrWhiteSpace(WrapDirBox.Text)
-                    ? RdpWrapService.DefaultWrapDir
+                    ? RdpWrapService.ConfiguredWrapDir() ?? RdpWrapService.DefaultWrapDir
                     : WrapDirBox.Text;
                 RefreshWrapStatus();
             }
@@ -464,7 +464,7 @@ namespace SoulLink.Views
                 WrapStatusText.Foreground = st.Installed && st.DllLoaded
                     ? UiBrush.Get("MintBrush")
                     : st.Installed ? UiBrush.Get("AmberBrush")
-                                   : UiBrush.Get("RoseBrush");
+                                   : UiBrush.Get("TextSecondary");
 
                 WrapDetail.Text =
                     (st.DllExists ? "DLL✓" : "DLL✗") +
@@ -482,7 +482,7 @@ namespace SoulLink.Views
             {
                 var dlg = new System.Windows.Forms.FolderBrowserDialog
                 {
-                    Description = "选择 RDP Wrap 所在目录（应包含 TermWrap.dll）",
+                    Description = "选择 RDP Wrapper 安装目录",
                     SelectedPath = System.IO.Directory.Exists(WrapDirBox.Text)
                         ? WrapDirBox.Text : RdpWrapService.DefaultWrapDir
                 };
@@ -512,30 +512,20 @@ namespace SoulLink.Views
             // ① 目录：优先用输入框；为空时自动探测；都找不到就用默认目录（会自动创建+释放）
             string dir = WrapDirBox.Text?.Trim() ?? "";
 
-            if (dir.Length == 0 || !System.IO.File.Exists(System.IO.Path.Combine(dir, "TermWrap.dll")))
+            if (dir.Length == 0)
+                dir = RdpWrapService.ConfiguredWrapDir() ?? RdpWrapService.DefaultWrapDir;
+            if (!Path.IsPathFullyQualified(dir))
             {
-                string? found = RdpWrapService.FindWrapDir();
-
-                if (found != null)
-                {
-                    dir = found;
-                    Log("自动找到已有的 RDP Wrap 目录：" + dir);
-                }
-                else
-                {
-                    // ★ 全新机器：目录不存在也没关系，安装时会自动创建并释放内嵌文件
-                    dir = RdpWrapService.DefaultWrapDir;
-                    Log("未找到已有安装，将使用默认目录并自动部署：" + dir);
-                }
-
-                WrapDirBox.Text = dir;
+                Log("请选择完整的本地安装目录。", true);
+                return;
             }
+            WrapDirBox.Text = dir;
 
             int running = RdpWrapService.CountActiveRdpSessions();
 
             string tip = running > 0
                 ? "检测到 " + running + " 个正在活动的远程会话。\n\n" +
-                  "重启远程桌面服务会让这些会话短暂断开（约几秒后自动重连）。\n" +
+                  "重启远程桌面服务会让这些会话短暂断开，服务恢复后可重新连接。\n" +
                   "如果现在正在挂机，建议稍后再操作。\n\n"
                 : "";
 
@@ -547,25 +537,39 @@ namespace SoulLink.Views
                 "安装 / 更新 RDP Wrapper", false))
                 return;
 
-            Log("开始安装 RDP Wrapper：" + dir);
-            var (ok, msg) = await RdpWrapService.InstallAsync(dir, autoRestart: true);
-
-            // ② 如实回报，并给出下一步（不要求重启电脑）
-            if (ok)
-            {
-                Log("✔ " + msg);
-                Log("✔ 完成。多用户远程登录现在应已可用，不需要重启电脑。");
-            }
-            else
-            {
-                Log("✘ " + msg, true);
-                Log("提示：注册表已经写好了。如果只是服务重启这一步失败，" +
-                    "多用户能力不受影响 —— 下次重启电脑或手动重启「远程桌面服务」后即可生效。");
-            }
-
-            RefreshWrapStatus();
+            await RunWrapOperationAsync("正在安装并重启服务…", () => RdpWrapService.InstallAsync(dir, autoRestart: true));
         }
 
+        private async Task RunWrapOperationAsync(string progress, Func<Task<(bool ok, string message)>> operation)
+        {
+            BtnInstallWrap.IsEnabled = BtnRestoreWrap.IsEnabled = BtnBrowseWrap.IsEnabled = WrapDirBox.IsEnabled = false;
+            Log(progress);
+            WrapStatusText.Text = progress;
+            string? error = null;
+            try
+            {
+                var (ok, message) = await operation();
+                Log((ok ? "✔ " : "✘ ") + message, !ok);
+                if (!ok) error = message;
+            }
+            catch (Exception ex)
+            {
+                error = ex.GetBaseException().Message;
+                Log(error, true);
+            }
+            finally
+            {
+                RefreshWrapStatus();
+                if (error != null)
+                {
+                    WrapStatusText.Text = "操作失败";
+                    WrapStatusText.Foreground = UiBrush.Get("RoseBrush");
+                    WrapDetail.Text = error;
+                }
+                WrapDetail.ToolTip = WrapDetail.Text;
+                BtnInstallWrap.IsEnabled = BtnRestoreWrap.IsEnabled = BtnBrowseWrap.IsEnabled = WrapDirBox.IsEnabled = true;
+            }
+        }
 
         private async void BtnRestoreWrap_Click(object sender, RoutedEventArgs e)
         {
@@ -575,10 +579,7 @@ namespace SoulLink.Views
                 "恢复默认配置", true))
                 return;
 
-            Log("恢复默认配置…");
-            var (ok, msg) = await RdpWrapService.RestoreAsync(autoRestart: true);
-            Log((ok ? "✔ " : "✘ ") + msg, !ok);
-            RefreshWrapStatus();
+            await RunWrapOperationAsync("正在恢复配置并重启服务…", () => RdpWrapService.RestoreAsync(autoRestart: true));
         }
     }
 }

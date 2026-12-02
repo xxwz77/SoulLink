@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using SharpGen.Runtime;
@@ -25,8 +26,7 @@ namespace SoulLink.Relay
     ///   3. Optimus hook 仅 Intel+NVIDIA 混合本需要，单 N 卡跳过。
     ///
     /// ★ 边界处理：
-    ///   · 脏矩形/静止不产帧：AcquireNextFrame 超时（DXGI_ERROR_WAIT_TIMEOUT）是正常的，
-    ///     此时返回 null（调用方跳过，或按上一帧处理）；
+    ///   · 静止桌面上 AcquireNextFrame 超时，复用最近成功抓到的帧；
     ///   · 独占全屏切换：AcquireNextFrame 返回 ACCESS_LOST 时重建 duplication；
     ///   · DPI：用模式列表（Description.ModeDescription）取物理尺寸，不用 GetSystemMetrics；
     ///   · 显存失败：DuplicateOutput 失败/设备创建失败 → 抛异常，由 SessionRecorder 降级链接住；
@@ -35,13 +35,18 @@ namespace SoulLink.Relay
     /// </summary>
     internal sealed class DxgiDdaCapture : IScreenCapture
     {
-        public string Name => "DXGI-DDA";
+        public string Name => UsingBitBltFallback ? "BitBlt" : "DXGI-DDA";
 
         [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
         [DllImport("user32.dll")] static extern bool SetThreadDesktop(IntPtr hDesktop);
         [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr hDesktop);
+        [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(POINT point, uint flags);
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT { public int X, Y; }
+
         const uint DF_ALLOWOTHERACCOUNTHOOK = 0x0001;
         const uint GENERIC_ALL = 0x10000000;
+        const uint MONITOR_DEFAULTTOPRIMARY = 0x00000001;
         const int DXGI_ERROR_WAIT_TIMEOUT = unchecked((int)0x887A0027);
         const int DXGI_ERROR_ACCESS_LOST = unchecked((int)0x887A0026);
         /// <summary>
@@ -207,9 +212,22 @@ namespace SoulLink.Relay
         private bool _active;
         private bool _disposed;
         private readonly object _gate = new();
-        /// <summary>最近一次成功抓到的 BGRA 帧（静止画面 AcquireNextFrame 超时时复用）。</summary>
+        /// <summary>最近一帧的 CPU 像素。若最新一帧只在共享纹理中，则在需要 CPU 回退时读回。</summary>
         private byte[]? _lastBgra;
         private int _lastWidth, _lastHeight;
+        private bool? _desktopProtection;
+        private const int BlackFrameCheckIntervalMs = 1000;
+        private const int BlackFrameRecoveryIntervalMs = 2000;
+        private const int RequiredBlackFrameChecks = 2;
+        private const int VisibleSampleThreshold = 24;
+        private const int VisibleDesktopSamples = 24;
+        private long _nextBlackFrameCheck;
+        private int _blackFrameChecks;
+        private BitBltCapture? _bitBltReference;
+        private volatile bool _usingBitBltFallback;
+        internal bool UsingBitBltFallback => _usingBitBltFallback;
+        internal bool HasProtectedContent => _desktopProtection == true;
+
         /// <summary>桌面真实出帧累计序号：AcquireNextFrame 返回新帧（FRAME_INFO.AccumulatedFrames≥1）时递增，
         /// 超时复用旧帧不递增。供 SessionRecorder 替代全帧 SequenceEqual 判静止。</summary>
         private long _frameSequence;
@@ -228,6 +246,7 @@ namespace SoulLink.Relay
 
         /// <summary>是否已成功建立 duplication（供 SessionRecorder 探测降级用）。</summary>
         public bool IsActive => _active;
+        internal bool HasCapturedFrame => _lastWidth > 0;
 
         /// <summary>★ P1-A2：抓屏区域左上角的虚拟桌面物理 X（网页 0~1 坐标反算基准）。</summary>
         public int CaptureOriginX { get { lock (_gate) return _originX; } }
@@ -281,42 +300,16 @@ namespace SoulLink.Relay
             // 前提1：syncThreadDesktop（Sunshine misc.cpp L247-264）
             SyncThreadDesktop();
 
-            // ★ P0-G/P0-H：前提2 —— 通用自适应抓屏适配器选择：优先「有输出的 NVIDIA」（与 NVENC
-            //   同 GPU → 零拷贝可用）；否则第一个有输出的硬件适配器（Intel/AMD/虚拟显示）。
-            //   跨 GPU 时零拷贝由上层禁用（物理限制），抓屏本身不受影响。
+            // 主显示器的句柄优先级高于 GPU 厂商。虚拟/RDP 输出句柄无法匹配时按桌面原点识别。
+            IntPtr primaryMonitor = MonitorFromPoint(default, MONITOR_DEFAULTTOPRIMARY);
             var candidates = GpuAdapter.PickCaptureCandidates();
             try
             {
-                string failReason = "0 个可枚举输出";
-                foreach (var candidate in candidates)
-                {
-                    if (!GpuAdapter.TryCreateDevice(candidate, out var dev, out var ctx, out _) || dev == null || ctx == null)
-                        continue;
-                    _device = dev; _context = ctx;
-                    using (var a = dev.QueryInterface<IDXGIDevice>().GetAdapter())
-                    {
-                        if (TryEstablishDuplication(a, out failReason))
-                        {
-                            // ★ P0-H：记录抓屏 GPU（VendorId/名称）供编码器路由与零拷贝门控
-                            try
-                            {
-                                using var a1 = a.QueryInterface<IDXGIAdapter1>();
-                                var d1 = a1.Description1;
-                                _captureAdapterVendorId = d1.VendorId;
-                                _captureAdapterName = d1.Description.Trim();
-                            }
-                            catch { }
-                            RelayAgent.LogQuiet("[capture] DXGI-DDA 抓屏源=" + _captureAdapterName
-                                + "(" + GpuAdapter.VendorHex(_captureAdapterVendorId) + ")"
-                                + (_captureAdapterVendorId == GpuAdapter.NvidiaVendorId ? " 与 NVENC 同 GPU" : ""));
-                            return;
-                        }
-                    }
-                    // 该候选建立 duplication 失败 → 释放设备，试下一个候选
-                    _context?.Dispose(); _device?.Dispose();
-                    _context = null; _device = null;
-                }
-                throw new InvalidOperationException("DDA 建立失败：" + failReason + "（无可用抓屏适配器，降级 WGC/BitBlt）");
+                string failReason = "没有与当前会话主显示器匹配的输出";
+                if ((primaryMonitor != IntPtr.Zero && TryEstablishDuplication(candidates, primaryMonitor, useDesktopOrigin: false, ref failReason))
+                    || TryEstablishDuplication(candidates, primaryMonitor, useDesktopOrigin: true, ref failReason))
+                    return;
+                throw new InvalidOperationException("DDA 建立失败：" + failReason + "（降级 WGC/BitBlt）");
             }
             finally
             {
@@ -324,58 +317,93 @@ namespace SoulLink.Relay
             }
         }
 
-        /// <summary>在指定适配器上枚举输出并建立 DuplicateOutput（前提3，Sunshine display_base.cpp L427）。</summary>
-        private bool TryEstablishDuplication(IDXGIAdapter adapter, out string failReason)
+        private static bool IsPrimaryOutput(OutputDescription output, IntPtr primaryMonitor, bool useDesktopOrigin)
         {
-            failReason = "0 个可枚举输出";
-            if (_device == null) return false;
-            for (int oi = 0; ; oi++)
+            if (!output.AttachedToDesktop) return false;
+            bool exactMatch = primaryMonitor != IntPtr.Zero && output.Monitor == primaryMonitor;
+            if (!useDesktopOrigin) return exactMatch;
+            if (exactMatch) return false; // 句柄匹配阶段已试过此输出。
+
+            var bounds = output.DesktopCoordinates;
+            return bounds.Left <= 0 && bounds.Top <= 0 && bounds.Right > 0 && bounds.Bottom > 0;
+        }
+
+        private bool TryEstablishDuplication(IReadOnlyList<IDXGIAdapter1> adapters, IntPtr primaryMonitor,
+            bool useDesktopOrigin, ref string failReason)
+        {
+            foreach (var adapter in adapters)
             {
-                Result ohr = adapter.EnumOutputs((uint)oi, out IDXGIOutput output);
-                if (!ohr.Success || output == null) break;
-                using (output)
+                for (uint index = 0; ; index++)
                 {
-                    try
+                    Result result = adapter.EnumOutputs(index, out IDXGIOutput output);
+                    if (!result.Success || output == null) break;
+                    using (output)
                     {
-                        using var output1 = output.QueryInterface<IDXGIOutput1>();
                         try
                         {
-                            var dup = output1.DuplicateOutput(_device);
-                            _duplication = dup;
-                            var dd = dup.Description;
-                            // 用模式列表取物理尺寸（DPI 缩放安全）
-                            _width = (int)dd.ModeDescription.Width;
-                            _height = (int)dd.ModeDescription.Height;
-                            // ★ P1-A2：保留该输出在虚拟桌面的物理原点（网页坐标反算用）
-                            var od = output.Description;
-                            _originX = od.DesktopCoordinates.Left;
-                            _originY = od.DesktopCoordinates.Top;
-                            if (_width <= 0 || _height <= 0)
-                            {
-                                // 回退到 DesktopCoordinates
-                                _width = od.DesktopCoordinates.Right - od.DesktopCoordinates.Left;
-                                _height = od.DesktopCoordinates.Bottom - od.DesktopCoordinates.Top;
-                            }
-                            _active = true;
-                            LastError = "";
-                            // ★ P0-A(D04)：成功建立即清零失败计数与退避
-                            _consecutiveFailures = 0;
-                            _startBackoffMs = 0;
-                            RelayAgent.LogQuiet("[capture] DXGI-DDA 建立成功：" + _width + "x" + _height);
-                            return true;
+                            var description = output.Description;
+                            if (IsPrimaryOutput(description, primaryMonitor, useDesktopOrigin) &&
+                                TryDuplicateOutput(adapter, output, description, ref failReason))
+                                return true;
                         }
                         catch (SharpGenException ex)
                         {
-                            failReason = "DuplicateOutput 0x" + ex.ResultCode.Code.ToString("X8");
+                            failReason = "DXGI 0x" + ex.ResultCode.Code.ToString("X8");
                         }
-                    }
-                    catch (Exception ex)
-                    {
-                        failReason = ex.GetType().Name + "：" + ex.Message;
+                        catch (Exception ex)
+                        {
+                            failReason = ex.GetType().Name + "：" + ex.Message;
+                        }
                     }
                 }
             }
             return false;
+        }
+
+        private bool TryDuplicateOutput(IDXGIAdapter1 adapter, IDXGIOutput output, OutputDescription description, ref string failReason)
+        {
+            bool created = GpuAdapter.TryCreateDevice(adapter, out var device, out var context, out string deviceError);
+            IDXGIOutputDuplication? duplication = null;
+            try
+            {
+                if (!created || device == null || context == null)
+                {
+                    failReason = deviceError;
+                    return false;
+                }
+
+                using var output1 = output.QueryInterface<IDXGIOutput1>();
+                duplication = output1.DuplicateOutput(device);
+                var adapterDescription = adapter.Description1;
+                var mode = duplication.Description.ModeDescription;
+                var bounds = description.DesktopCoordinates;
+                bool useModeSize = mode.Width > 0 && mode.Height > 0;
+                // 抓屏尺寸优先取模式的物理像素。坐标原点来自同一个输出。
+                _width = useModeSize ? (int)mode.Width : bounds.Right - bounds.Left;
+                _height = useModeSize ? (int)mode.Height : bounds.Bottom - bounds.Top;
+                _originX = bounds.Left;
+                _originY = bounds.Top;
+                _captureAdapterVendorId = adapterDescription.VendorId;
+                _captureAdapterName = adapterDescription.Description.Trim();
+                _device = device;
+                _context = context;
+                _duplication = duplication;
+                LastError = "";
+                _consecutiveFailures = 0;
+                _startBackoffMs = 0;
+                _active = true;
+                RelayAgent.LogQuiet($"[capture] DXGI-DDA 主显示器 {description.DeviceName} {_width}x{_height}，显卡 {_captureAdapterName} ({GpuAdapter.VendorHex(_captureAdapterVendorId)})");
+                return true;
+            }
+            finally
+            {
+                if (!_active)
+                {
+                    duplication?.Dispose();
+                    context?.Dispose();
+                    device?.Dispose();
+                }
+            }
         }
 
         /// <summary>Sunshine 的 syncThreadDesktop：把线程绑到输入桌面。</summary>
@@ -415,10 +443,7 @@ namespace SoulLink.Relay
             if (_disposed) return null;
             EnsureRunning();
             if (!_active || _duplication == null || _device == null || _context == null)
-            {
-                width = _lastWidth; height = _lastHeight;
-                return _lastBgra;   // 降级后返回上一帧，让调用方继续
-            }
+                return null;
 
             lock (_gate)
             {
@@ -438,6 +463,7 @@ namespace SoulLink.Relay
                     {
                         try
                         {
+                            ObserveProtection(frameInfo);
                             // IDXGIResource → ID3D11Texture2D
                             using var tex = resource.QueryInterface<ID3D11Texture2D>();
                             var desc = tex.Description;
@@ -459,8 +485,6 @@ namespace SoulLink.Relay
                                 width = w; height = h;
                                 return bgra;
                             }
-                            width = _lastWidth; height = _lastHeight;
-                            return _lastBgra;
                         }
                         finally
                         {
@@ -468,26 +492,17 @@ namespace SoulLink.Relay
                             _duplication.ReleaseFrame();
                         }
                     }
-                    else if (hr.Code == DXGI_ERROR_WAIT_TIMEOUT)
-                    {
-                        // 静止画面：复用上一帧
-                        width = _lastWidth; height = _lastHeight;
-                        return _lastBgra;
-                    }
                     else if (hr.Code == DXGI_ERROR_ACCESS_LOST)
                     {
                         // 独占全屏切换/模式变化：重建 duplication
                         LastError = "ACCESS_LOST（模式切换），重建 duplication";
                         RelayAgent.LogQuiet("[capture] DXGI-DDA ACCESS_LOST，重建");
                         Rebuild();
-                        width = _lastWidth; height = _lastHeight;
-                        return _lastBgra;
                     }
-                    else
+                    else if (hr.Code != DXGI_ERROR_WAIT_TIMEOUT)
                     {
+                        _desktopProtection = null;
                         LastError = "AcquireNextFrame 0x" + hr.Code.ToString("X8");
-                        width = _lastWidth; height = _lastHeight;
-                        return _lastBgra;
                     }
                 }
                 catch (SharpGenException ex) when (ex.ResultCode.Code == DXGI_ERROR_ACCESS_LOST)
@@ -495,15 +510,13 @@ namespace SoulLink.Relay
                     LastError = "ACCESS_LOST（异常），重建 duplication";
                     RelayAgent.LogQuiet("[capture] DXGI-DDA ACCESS_LOST 异常，重建");
                     Rebuild();
-                    width = _lastWidth; height = _lastHeight;
-                    return _lastBgra;
                 }
                 catch (Exception ex)
                 {
+                    _desktopProtection = null;
                     LastError = ex.GetType().Name + "：" + ex.Message;
-                    width = _lastWidth; height = _lastHeight;
-                    return _lastBgra;
                 }
+                return ReadLatestBgra(out width, out height);
             }
         }
 
@@ -513,6 +526,9 @@ namespace SoulLink.Relay
         /// 在 ReleaseFrame 前拷贝到私有 Shared 纹理。静止画面（WAIT_TIMEOUT）返回 false，调用方回退 CPU。
         /// </summary>
         public bool TryCaptureBgraTexture(out IntPtr sharedHandle, out int width, out int height)
+            => CaptureDesktopTexture(share: true, out sharedHandle, out width, out height);
+
+        private bool CaptureDesktopTexture(bool share, out IntPtr sharedHandle, out int width, out int height)
         {
             sharedHandle = IntPtr.Zero; width = 0; height = 0;
             if (_disposed) return false;
@@ -526,49 +542,31 @@ namespace SoulLink.Relay
                     // ★ T31：零拷贝与 CPU 路径**共用同一个动态超时**，避免两条路径行为不一致。
                     //   （任务特别要求检查这一点：原实现两处各自写死，改一处漏一处就会出现
                     //     “CPU 路径快了但零拷贝还慢 100ms”的隐蔽不一致。）
-                    uint zeroTimeout = CurrentAcquireTimeoutMs();
+                    uint zeroTimeout = share ? CurrentAcquireTimeoutMs() : 0;
                     Result hr = _duplication.AcquireNextFrame(zeroTimeout, out OutduplFrameInfo frameInfo, out IDXGIResource resource);
-                    if (!hr.Success || resource == null) return false;   // 静止（WAIT_TIMEOUT）或失败 → 回退 CPU
+                    if (!hr.Success || resource == null)
+                    {
+                        if (hr.Code != DXGI_ERROR_WAIT_TIMEOUT) _desktopProtection = null;
+                        return false;
+                    }
 
                     try
                     {
+                        ObserveProtection(frameInfo);
                         using var tex = resource.QueryInterface<ID3D11Texture2D>();
                         var desc = tex.Description;
                         int w = (int)desc.Width, h = (int)desc.Height;
                         if (w <= 0 || h <= 0) return false;
 
-                        // 惰性创建/重建私有 Shared 纹理
-                        if (_sharedBgraTexture == null || _sharedWidth != w || _sharedHeight != h)
-                        {
-                            _sharedBgraTexture?.Dispose();
-                            _sharedBgraTexture = _device.CreateTexture2D(new Texture2DDescription
-                            {
-                                Width = (uint)w, Height = (uint)h, MipLevels = 1, ArraySize = 1,
-                                Format = Format.B8G8R8A8_UNorm,
-                                SampleDescription = new SampleDescription(1, 0),
-                                Usage = ResourceUsage.Default,
-                                BindFlags = BindFlags.None,
-                                CPUAccessFlags = CpuAccessFlags.None,
-                                MiscFlags = ResourceOptionFlags.Shared
-                            });
-                            _sharedWidth = w; _sharedHeight = h;
-                        }
-
-                        // DDA 临时纹理 → 私有 Shared 纹理（显存内拷贝，ReleaseFrame 前完成）
-                        _context.CopyResource(_sharedBgraTexture, tex);
+                        var latest = CopyToSharedTexture(tex, w, h, frameInfo.AccumulatedFrames);
+                        if (!share) return true;
                         // ★ P0-F：跨设备共享前 Flush，保证拷贝结果对编码设备可见
                         _context.Flush();
 
                         // 拿共享句柄
-                        using var dxgiRes = _sharedBgraTexture.QueryInterface<IDXGIResource>();
+                        using var dxgiRes = latest.QueryInterface<IDXGIResource>();
                         sharedHandle = dxgiRes.SharedHandle;
                         if (sharedHandle == IntPtr.Zero) return false;   // Shared 句柄拿不到 → 回退 CPU
-
-                        // ★ 与 CaptureBgra 一致：桌面真实出帧序号递增，供静止判定用。
-                        //   （零拷贝分支消费了本帧，序号必须同步增长，否则 fall through 到 CPU 路径时静止判定错乱。）
-                        _frameSequence += Math.Max(1L, (long)frameInfo.AccumulatedFrames);
-                        // ★ T34：零拷贝成功拿到新帧 → 同样更新 EMA
-                        NoteNewFrame();
 
                         width = w; height = h;
                         return true;
@@ -579,8 +577,195 @@ namespace SoulLink.Relay
                         _duplication.ReleaseFrame();
                     }
                 }
-                catch { return false; }   // 任何异常 → 回退 CPU，不抛
+                catch
+                {
+                    _desktopProtection = null;
+                    return false;
+                }
             }
+        }
+
+        private void ObserveProtection(OutduplFrameInfo info)
+        {
+            // 只更新鼠标的通知不代表桌面内容已经变更，不能清掉之前的保护标记。
+            if (info.ProtectedContentMaskedOut || info.LastPresentTime != 0 || info.AccumulatedFrames > 0)
+                _desktopProtection = info.ProtectedContentMaskedOut;
+        }
+
+        internal bool NeedsCpuVideoFrame(long now) =>
+            UsingBitBltFallback || (_desktopProtection != true && now >= _nextBlackFrameCheck);
+
+        internal byte[]? CaptureVideoBgra(bool allowBlackFallback, out int width, out int height)
+        {
+            if (!allowBlackFallback)
+            {
+                StopBitBltFallback();
+                return CaptureBgra(out width, out height);
+            }
+            if (UsingBitBltFallback) return CaptureGuardedBitBlt(out width, out height);
+
+            byte[]? ddaFrame = CaptureBgra(out width, out height);
+            long now = Environment.TickCount64;
+            if (now < _nextBlackFrameCheck) return ddaFrame;
+            _nextBlackFrameCheck = now + BlackFrameCheckIntervalMs;
+            if (_desktopProtection != false || !IsBlackFrame(ddaFrame, width, height))
+            {
+                _blackFrameChecks = 0;
+                return ddaFrame;
+            }
+
+            // 这里和恢复期间都只在已确认未被 DXGI 屏蔽时抓取同一主屏。
+            var bitBltFrame = CaptureVisibleBitBltReference(width, height);
+            if (_desktopProtection != false)
+            {
+                _blackFrameChecks = 0;
+                return ReadLatestBgra(out width, out height);
+            }
+            if (!ObserveBlackFrameCheck(bitBltFrame != null)) return ddaFrame;
+
+            _usingBitBltFallback = true;
+            _blackFrameChecks = 0;
+            _nextBlackFrameCheck = now + BlackFrameRecoveryIntervalMs;
+            RelayAgent.LogQuiet("[capture] DDA 持续黑帧，使用同一主显示器的 BitBlt");
+            return bitBltFrame;
+        }
+
+        internal bool CanAdoptForVideo(byte[] frame, int width, int height) =>
+            _desktopProtection != false || !IsBlackFrame(frame, width, height) ||
+            CaptureVisibleBitBltReference(width, height) == null;
+
+        private byte[]? CaptureVisibleBitBltReference(int width, int height)
+        {
+            var frame = CaptureBitBltReference(out int bitBltWidth, out int bitBltHeight);
+            return bitBltWidth == width && bitBltHeight == height &&
+                IsUsableBitBltFrame(frame, width, height) &&
+                CountVisibleSamples(frame, width, height) >= VisibleDesktopSamples
+                ? frame : null;
+        }
+
+        private byte[]? CaptureGuardedBitBlt(out int width, out int height)
+        {
+            CaptureDesktopTexture(share: false, out _, out _, out _);
+            if (_desktopProtection != false)
+            {
+                StopBitBltFallback();
+                return CaptureBgra(out width, out height);
+            }
+
+            long now = Environment.TickCount64;
+            if (now >= _nextBlackFrameCheck)
+            {
+                _nextBlackFrameCheck = now + BlackFrameRecoveryIntervalMs;
+                byte[]? ddaFrame = ReadLatestBgra(out width, out height);
+                if (ObserveBlackFrameCheck(CountVisibleSamples(ddaFrame, width, height) >= VisibleDesktopSamples))
+                {
+                    StopBitBltFallback();
+                    return ddaFrame;
+                }
+            }
+
+            var frame = CaptureBitBltReference(out width, out height);
+            if (IsUsableBitBltFrame(frame, width, height))
+                return frame;
+            StopBitBltFallback();
+            return ReadLatestBgra(out width, out height);
+        }
+
+        private byte[]? CaptureBitBltReference(out int width, out int height)
+        {
+            _bitBltReference ??= new BitBltCapture();
+            var frame = _bitBltReference.CaptureBgra(out width, out height);
+            // GDI 抓取期间如果桌面进入受保护状态，此帧不得交给编码器。
+            CaptureDesktopTexture(share: false, out _, out _, out _);
+            return frame;
+        }
+
+        private bool IsUsableBitBltFrame(byte[]? frame, int width, int height) =>
+            _desktopProtection == false && frame is { Length: > 0 } && width == _lastWidth && height == _lastHeight;
+
+        private bool ObserveBlackFrameCheck(bool confirmed)
+        {
+            _blackFrameChecks = confirmed ? _blackFrameChecks + 1 : 0;
+            return _blackFrameChecks >= RequiredBlackFrameChecks;
+        }
+
+        private void StopBitBltFallback()
+        {
+            if (UsingBitBltFallback)
+                RelayAgent.LogQuiet("[capture] 结束 DDA 黑帧的 BitBlt 回退");
+            _usingBitBltFallback = false;
+            _blackFrameChecks = 0;
+        }
+
+        private static bool IsBlackFrame(byte[]? frame, int width, int height) =>
+            CountVisibleSamples(frame, width, height) is >= 0 and <= 1;
+
+        private static int CountVisibleSamples(byte[]? frame, int width, int height)
+        {
+            if (frame == null || width < 2 || height < 2 || (long)width * height * 4 > frame.Length) return -1;
+            int visible = 0;
+            const int columns = 24, rows = 14;
+            for (int y = 0; y < rows; y++)
+            {
+                int rowStart = ((y * 2 + 1) * height / (rows * 2)) * width * 4;
+                for (int x = 0; x < columns; x++)
+                {
+                    int pixel = rowStart + ((x * 2 + 1) * width / (columns * 2)) * 4;
+                    if (frame[pixel] > VisibleSampleThreshold || frame[pixel + 1] > VisibleSampleThreshold ||
+                        frame[pixel + 2] > VisibleSampleThreshold)
+                        visible++;
+                }
+            }
+            return visible;
+        }
+
+        private ID3D11Texture2D CopyToSharedTexture(ID3D11Texture2D source, int width, int height, long accumulatedFrames)
+        {
+            var previous = _sharedBgraTexture;
+            var latest = previous;
+            if (latest == null || _sharedWidth != width || _sharedHeight != height)
+            {
+                latest = _device!.CreateTexture2D(new Texture2DDescription
+                {
+                    Width = (uint)width, Height = (uint)height,
+                    MipLevels = 1, ArraySize = 1,
+                    Format = Format.B8G8R8A8_UNorm,
+                    SampleDescription = new SampleDescription(1, 0),
+                    Usage = ResourceUsage.Default,
+                    BindFlags = BindFlags.None,
+                    CPUAccessFlags = CpuAccessFlags.None,
+                    MiscFlags = ResourceOptionFlags.Shared
+                });
+            }
+            try { _context!.CopyResource(latest, source); }
+            catch
+            {
+                if (latest != previous) latest.Dispose();
+                throw;
+            }
+
+            if (latest != previous)
+            {
+                _sharedBgraTexture = latest;
+                _sharedWidth = width; _sharedHeight = height;
+                previous?.Dispose();
+            }
+            // 新帧在 GPU 上。CPU 回退只读这张图，即使跨设备共享句柄取不到。
+            _lastBgra = null;
+            _lastWidth = width; _lastHeight = height;
+            _frameSequence += Math.Max(1L, accumulatedFrames);
+            NoteNewFrame();
+            return latest;
+        }
+
+        private byte[]? ReadLatestBgra(out int width, out int height)
+        {
+            if (_lastBgra == null && _sharedBgraTexture is { } latest)
+                _lastBgra = ReadBackTexture(latest, _lastWidth, _lastHeight);
+
+            width = _lastBgra == null ? 0 : _lastWidth;
+            height = _lastBgra == null ? 0 : _lastHeight;
+            return _lastBgra;
         }
 
         /// <summary>重建 duplication（独占全屏切换后）。失败则标记 inactive，由调用方降级。</summary>
@@ -588,9 +773,7 @@ namespace SoulLink.Relay
         {
             try
             {
-                _duplication?.Dispose();
-                _duplication = null;
-                _active = false;
+                ReleaseCaptureResources();
                 Start();
             }
             catch (Exception ex)
@@ -683,11 +866,23 @@ namespace SoulLink.Relay
         {
             if (_disposed) return;
             _disposed = true;
+            ReleaseCaptureResources();
+        }
+
+        private void ReleaseCaptureResources()
+        {
             try { _duplication?.Dispose(); } catch { }
             try { _sharedBgraTexture?.Dispose(); } catch { }
             try { _context?.Dispose(); } catch { }
             try { _device?.Dispose(); } catch { }
             _duplication = null; _sharedBgraTexture = null; _context = null; _device = null;
+            _lastBgra = null;
+            _lastWidth = _lastHeight = _sharedWidth = _sharedHeight = 0;
+            _desktopProtection = null;
+            _nextBlackFrameCheck = 0;
+            StopBitBltFallback();
+            _bitBltReference?.Dispose();
+            _bitBltReference = null;
             _active = false;
         }
     }

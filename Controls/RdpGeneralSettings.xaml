@@ -14,6 +14,18 @@
      <TextBlock Text="切页、失焦、最小化、断开时也会释放；自由视角需手动开启。用于防止意外滑动影响 BGI 地图拖动。"
                 Style="{StaticResource Caption}" Margin="28,8,0,0" TextWrapping="Wrap" />
 
+     <StackPanel x:Name="ExperimentalRdpOptions" Visibility="Collapsed">
+      <CheckBox x:Name="ProtectLocalPointerCheck" Style="{StaticResource GlassCheckBox}" Margin="0,14,0,0"
+                Content="保护主会话光标（实验性）" Click="ProtectLocalPointer_Click" />
+      <TextBlock Text="忽略远端程序对本机光标的位置更新。修改此设置或启停实验功能模块后，已连接的 RDP 画面须断开并重新连接。"
+                 Style="{StaticResource Caption}" Margin="28,6,0,0" TextWrapping="Wrap" />
+
+      <CheckBox x:Name="FileDropCheck" Style="{StaticResource GlassCheckBox}" Margin="0,14,0,0"
+                Content="拖入文件到 RDP（实验性）" Click="FileDrop_Click" />
+      <TextBlock Text="将本机文件或文件夹拖到远程桌面、打开的文件夹或文件夹图标。使用普通权限的资源管理器拖入时，确认后开始复制。"
+                 Style="{StaticResource Caption}" Margin="28,6,0,0" TextWrapping="Wrap" />
+     </StackPanel>
+
      <!-- 灵敏度：标签左、数值右。
           ★ 两个 TextBlock 必须显式指定 Grid.Column，否则都落在第 0 列叠在一起（曾经踩过）。 -->
      <Grid Margin="0,18,0,0">
@@ -21,8 +33,9 @@
        <ColumnDefinition Width="*" />
        <ColumnDefinition Width="Auto" />
       </Grid.ColumnDefinitions>
-      <TextBlock Grid.Column="0" Text="自由视角灵敏度" Style="{StaticResource Label}" VerticalAlignment="Center" />
-      <TextBlock Grid.Column="1" x:Name="SensitivityText" Text="4.0x" Style="{StaticResource Mono}"
+      <TextBlock Grid.Column="0" Text="自由视角灵敏度" Style="{StaticResource Label}" VerticalAlignment="Center"
+                 ToolTip="1.0x 使用鼠标原始位移，不受显示缩放影响。" />
+      <TextBlock Grid.Column="1" x:Name="SensitivityText" Text="1.0x" Style="{StaticResource Mono}"
                  Foreground="{DynamicResource CyanBrush}" VerticalAlignment="Center" />
      </Grid>
      <Slider x:Name="SensitivitySlider" Style="{StaticResource GlassSlider}"

@@ -22,8 +22,7 @@ namespace SoulLink.Models
     }
 
     /// <summary>
-    /// 一条“快捷动作”：绑定某个账号 + 某个程序 + 打开/关闭。
-    /// 对应批处理里的 TARGET / TARGET_EXE 两行。
+    /// 一条快捷动作。旧动作直接保存目标与任务，新动作可按顺序保存多个步骤。
     /// </summary>
     public class ActionItem
     {
@@ -65,6 +64,8 @@ namespace SoulLink.Models
         [JsonIgnore]
         public bool IsClose => Kind == ActionKind.Close;
 
+        /// <summary>批次的执行顺序。每项必须绑定一个目标并配置一个任务。</summary>
+        public List<ActionItem> Steps { get; set; } = new List<ActionItem>();
     }
 
     /// <summary>定时类型。</summary>
@@ -459,6 +460,8 @@ namespace SoulLink.Models
         /// <summary>每账号自动签到独立开关；缺省跟随全局开关。</summary>
         public Dictionary<string, bool> MiyousheSignAccounts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, string[]> MiyousheSignProjects { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, bool> MiyousheRegionalSignAccounts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string[]> MiyousheRegionalSignProjects { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         /// <summary>米游社拉取状态配置（鉴权失败/风控退避分钟数，默认 60）。</summary>
         public int MiyousheRetryMinutes { get; set; } = 60;
         /// <summary>国际服 DS salt 独立配置。t20 仅确认其极简请求不需 DS，未找到独立 x4 值，故不伪造默认 salt；需要时可覆盖。</summary>
@@ -478,15 +481,6 @@ namespace SoulLink.Models
         public int MiyousheCommunityBackoffBaseSeconds { get; set; } = 30;
 
         /// <summary>
-        /// 上次用过的米游社凭据导入路径（BetterGI 目录或配置 JSON）。
-        ///
-        /// ★ 用途：用户下次点「一键导入」时不用再选一遍路径（`path` 留空即用它）。
-        /// ★ 只存路径字符串，**不存任何 cookie/stoken**；凭据本体只在
-        ///   `&lt;DataDir&gt;\miyoushe\&lt;账号&gt;.cn.json` 以 DPAPI 密文保存。
-        /// </summary>
-        public string MiyousheImportPath { get; set; } = "";
-
-        /// <summary>
         /// 米游社**默认原神角色**（t50）：账号名 → GameUid。
         ///
         /// ★ 用户需求原文：「如果有绑定多个原神账号，应该要可以切换，设为默认，
@@ -498,6 +492,7 @@ namespace SoulLink.Models
         /// ★ 只存 GameUid 字符串，**不存任何凭据**。
         /// </summary>
         public Dictionary<string, string> MiyousheDefaultRole { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string> MiyousheRegionalDefaultRoles { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
         public string LastExportPath { get; set; } = "";
         /// <summary>自动化编辑器首次打开时显示引导动画；用户勾选“不再弹出”后置为 false。</summary>
@@ -681,8 +676,9 @@ namespace SoulLink.Models
         public int RdpScaleMode { get; set; } = 1;
         /// <summary>30 位色/字体平滑等性能标志</summary>
         public bool RdpLowBandwidth { get; set; } = false;
-        /// <summary>自由视角灵敏度倍率（高 DPI 鼠标调大）</summary>
-        public double LookSensitivity { get; set; } = 4.0;
+        /// <summary>1.0 表示按采集到的原始鼠标位移发送。</summary>
+        public const double DefaultLookSensitivity = 1.0;
+        public double LookSensitivity { get; set; } = DefaultLookSensitivity;
         /// <summary>鼠标锁定开关热键，例如 "Ctrl+Alt+Q"</summary>
         public string LockHotkey { get; set; } = "Ctrl+Alt+Q";
 
@@ -867,6 +863,10 @@ namespace SoulLink.Models
 
         /// <summary>true=点击 RDP 画面才接收键鼠，移出画面立即释放</summary>
         public bool RdpCaptureOnClick { get; set; } = false;
+
+        public bool RdpProtectLocalPointer { get; set; }
+
+        public bool RdpFileDropEnabled { get; set; }
 
         /// <summary>
         /// 界面动效档位（性能 vs 观感）。

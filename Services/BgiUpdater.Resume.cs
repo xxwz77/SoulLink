@@ -9,15 +9,15 @@ namespace SoulLink.Services;
 
 public static partial class BgiUpdater
 {
-    private sealed record UpdateExecution(bool OneDragon, string Name, string? CurrentStep, string Identity, bool FromLog);
+    internal sealed record UpdateExecution(bool OneDragon, string Name, string? CurrentStep, string Identity, bool FromLog);
 
-    private sealed record UpdateTask(BgiEditorRuntime.Target Target, UpdateExecution Execution,
+    internal sealed record UpdateTask(BgiEditorRuntime.Target Target, UpdateExecution Execution,
         BgiDragonContinuation? Continuation, bool Specified = false)
     {
         internal string Label => (Execution.OneDragon ? "一条龙" : "配置组") + "「" + Execution.Name + "」";
     }
 
-    private static async Task<(UpdateExecution? Task, string? Note)> ReadUpdateExecutionAsync(
+    internal static async Task<(UpdateExecution? Task, string? Note)> ReadUpdateExecutionAsync(
         BgiEditorRuntime.Target target, int processId, long started, CancellationToken ct)
     {
         var runtime = await BgiRuntimeStatus.ReadAsync(processId, target.SessionId, started, ct)
@@ -88,36 +88,9 @@ public static partial class BgiUpdater
         long started = process.StartTime.ToUniversalTime().Ticks;
         if (!specify)
         {
-            var observed = await ReadUpdateExecutionAsync(target, process.Id, started, ct).ConfigureAwait(false);
-            if (observed.Task is { } execution)
-            {
-                string source = execution.FromLog ? "（运行日志）" : "（实时状态）";
-                if (execution.OneDragon)
-                {
-                    try
-                    {
-                        if (string.IsNullOrWhiteSpace(execution.CurrentStep))
-                            throw new InvalidDataException("没有确认正在执行的一条龙项目");
-                        using var config = target.OpenDragon(execution.Name);
-                        var continuation = BgiDragonContinuation.Capture(config, execution.Name, execution.CurrentStep);
-                        task = new UpdateTask(target, execution, continuation);
-                        log(prefix + "已记录" + task.Label + source + "的待执行任务：" + string.Join(" → ", continuation.RemainingNames));
-                    }
-                    catch (Exception ex) when (ex is EditorFault or IOException or InvalidDataException or UnauthorizedAccessException
-                        or System.Text.Json.JsonException)
-                    {
-                        log(prefix + "跳过一条龙任务恢复：" + ex.Message);
-                    }
-                }
-                else
-                {
-                    task = new UpdateTask(target, execution, null);
-                    string step = string.IsNullOrWhiteSpace(execution.CurrentStep)
-                        ? "" : "，当前项目「" + execution.CurrentStep + "」";
-                    log(prefix + "已记录" + task.Label + source + step + "，更新成功后将重新启动");
-                }
-            }
-            else if (observed.Note is { } note) log(prefix + note);
+            if (ExperimentalModule.Active is not { } module)
+                throw new InvalidOperationException("Experimental 已停用，请重新确认更新后操作。");
+            task = await module.CaptureAsync(target, process.Id, started, log, ct).ConfigureAwait(false);
         }
 
         ct.ThrowIfCancellationRequested();
@@ -189,6 +162,11 @@ public static partial class BgiUpdater
         CancellationToken ct)
     {
         string prefix = "│ [" + task.Target.User + "] ";
+        if (!task.Specified && !ExperimentalModule.Enabled)
+        {
+            log(prefix + "Experimental 已停用，跳过恢复原任务。");
+            return false;
+        }
         string action = task.Specified ? "启动指定的" : "恢复";
         SystemLauncher.Result result;
         try

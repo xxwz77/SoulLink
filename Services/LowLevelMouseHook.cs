@@ -98,6 +98,13 @@ namespace SoulLink.Services
             _hook = IntPtr.Zero;
         }
 
+        internal bool Rearm()
+        {
+            if (!IsHooked) return false;
+            Uninstall();
+            return Install();
+        }
+
         private IntPtr Callback(int nCode, IntPtr wParam, IntPtr lParam)
         {
             if (nCode < 0) return CallNextHookEx(_hook, nCode, wParam, lParam);

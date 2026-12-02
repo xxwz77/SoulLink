@@ -111,6 +111,10 @@ try {
     Copy-Required 'tools/7za/7za.exe' "$core/tools"
     Copy-Required 'README.md' "$core/docs"
     Copy-Required 'THIRD-PARTY-NOTICES.txt' "$core/docs"
+    New-Item -ItemType Directory -Path "$core/licenses/WebView2" -Force | Out-Null
+    foreach ($notice in 'LICENSE.txt','NOTICE.txt') {
+        Copy-Required "$client/licenses/WebView2/$notice" "$core/licenses/WebView2"
+    }
     Copy-Required 'scripts/check-runtime.ps1' "$core/tools"
     Set-Content -LiteralPath "$core/tools/SoulLink.InstallLayout.version" -Value '1' -Encoding ascii
     Copy-Required 'docs/web-index.html' $core
@@ -118,6 +122,11 @@ try {
     Copy-Required "$built/updater/SoulLink.Updater.exe" $core
     Copy-Required "$built/rescue/sl-rescue.exe" "$core/tools"
     Copy-Required "$built/watchdog/sl-watchdog.exe" "$core/tools"
+    Copy-Required "$client/tools/SoulLink.RdpFileDrop.exe" "$core/tools"
+    New-Item -ItemType Directory -Path "$core/community-runner" -Force | Out-Null
+    foreach ($name in 'SoulLink.CommunityRunner.exe','SoulLink.CommunityRunner.dll','SoulLink.CommunityRunner.deps.json','SoulLink.CommunityRunner.runtimeconfig.json','SoulLink.ModuleSdk.dll') {
+        Copy-Required "$client/community-runner/$name" "$core/community-runner"
+    }
     Copy-Required "$built/taskedit/SoulLink.TaskEdit.exe" $core
     Copy-Required "$built/taskedit/SoulLink.TaskEdit.version" $core
     Copy-Required "$built/broker-setup/SoulLink.BrokerSetup.exe" "$core/tools"

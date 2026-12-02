@@ -93,6 +93,16 @@ namespace SoulLink.Services
             _ => false
         };
 
+        public bool MatchesMouseRelease(MouseHookEvent ev) => MouseButton switch
+        {
+            "Left" => ev.IsLeftUp,
+            "Right" => ev.IsRightUp,
+            "Middle" => ev.IsMiddleUp,
+            "X1" => ev.IsXButtonUp && ev.IsXButton1,
+            "X2" => ev.IsXButtonUp && !ev.IsXButton1,
+            _ => false
+        };
+
         private static readonly Dictionary<uint, string> VkNames = Build();
 
         private static Dictionary<uint, string> Build()

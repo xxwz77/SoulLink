@@ -50,9 +50,9 @@ public partial class OverviewPage : UserControl
         }
     }
 
-    private sealed record QuickAction(ActionItem Model, string Name, string Icon)
+    private sealed record QuickAction(ActionItem Model, string Name, string Icon, string Detail)
     {
-        public string AccessibleName => $"执行快捷动作，{Name}";
+        public string AccessibleName => Detail.Length > 0 ? $"执行快捷动作，{Name}，{Detail}" : $"执行快捷动作，{Name}";
     }
 
     private readonly record struct LogTailKey(string? AccountId, string? File, long Seq, int LineCount, bool? Bound, string? Error);
@@ -142,22 +142,32 @@ public partial class OverviewPage : UserControl
 
     private void RefreshQuickActions(AppConfig config, Account? selected)
     {
-        var actions = selected is { Id.Length: > 0 } account
-            ? config.Actions.Where(action => action?.AccountId == account.Id)
-                .Select(action => new QuickAction(action, action.Name, action.Kind switch
-                {
-                    ActionKind.Close => "\uE71A",
-                    ActionKind.Restart => "\uE72C",
-                    _ => "\uE768"
-                })).ToArray()
-            : Array.Empty<QuickAction>();
-        bool hasAccount = selected is { Id.Length: > 0 };
+        var primary = ActionEditorWindow.PrimaryAccount;
+        var actions = config.Actions.Where(action => action != null && VisibleQuickAction(action, selected, primary, config))
+            .Select(action => new QuickAction(action, action.Name, action.Kind switch
+            {
+                ActionKind.Close => "\uE71A",
+                ActionKind.Restart => "\uE72C",
+                _ => "\uE768"
+            }, QuickActionPlan.IsBatch(action)
+                ? $"{QuickActionPlan.Targets(action).Distinct().Count()} 个目标 · {action.Steps.Count} 项任务"
+                : ActionEditorWindow.TargetsOwner(action, primary, config) ? "主账号" : ""))
+            .ToArray();
         ShowRows(QuickActionsList, actions);
-        NoActions.Text = hasAccount ? "当前账号暂无快捷动作" : "请选择一个账号";
+        NoActions.Text = "暂无快捷动作";
         NoActions.Visibility = actions.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-        NewActionButton.IsEnabled = hasAccount;
-        ManageActionsButton.IsEnabled = hasAccount;
+        NewActionButton.IsEnabled = true;
+        ManageActionsButton.IsEnabled = true;
     }
+
+    private static bool VisibleQuickAction(ActionItem action, Account? selected, Account primary, AppConfig config)
+        => (selected != null && ActionEditorWindow.TargetsOwner(action, selected, config)) ||
+            ActionEditorWindow.TargetsOwner(action, primary, config);
+
+    private static Account[] GetActionOwners(AppConfig config)
+        => new[] { ActionEditorWindow.PrimaryAccount }.Concat(GetFlowOwners(config)
+            .Where(account => AccountScope.IsAllowed(account, config) && !AccountScope.IsPrimaryUser(account.UserName, config)))
+            .DistinctBy(account => account.Id).ToArray();
 
     private void UpdateAccountRows(Account[] accounts, DateTime gameDay)
     {
@@ -309,20 +319,25 @@ public partial class OverviewPage : UserControl
 
     private void ManageActions_Click(object sender, RoutedEventArgs e)
     {
-        if (FindSelectedAccount() is { Id.Length: > 0 } account) Host?.NavigateToAccountActions(account.Id);
+        if (sender is Button button)
+            ShowOwnerMenu(button, GetActionOwners(App.Config), App.Config, owner => Host?.NavigateToAccountActions(owner.Id));
     }
 
     private void NewAction_Click(object sender, RoutedEventArgs e)
     {
-        if (FindSelectedAccount() is { Id.Length: > 0 } account) Host?.CreateOverviewAction(account);
-        RefreshOverview();
+        if (sender is not Button button) return;
+        ShowOwnerMenu(button, GetActionOwners(App.Config), App.Config, owner =>
+        {
+            Host?.CreateOverviewAction(owner);
+            RefreshOverview();
+        });
     }
 
     private async void RunAction_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { Tag: ActionItem action } button || Host is not { } host) return;
-        if (FindSelectedAccount() is not { Id.Length: > 0 } account || action.AccountId != account.Id ||
-            !App.Config.Actions.Contains(action)) return;
+        if (!VisibleQuickAction(action, FindSelectedAccount(), ActionEditorWindow.PrimaryAccount, App.Config)
+            || !App.Config.Actions.Contains(action)) return;
         button.IsEnabled = false;
         try
         {

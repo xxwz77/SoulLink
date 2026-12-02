@@ -15,7 +15,7 @@ using SoulLink.RemoteProtocol;
 
 namespace SoulLink.Services;
 
-internal static class RemoteDeviceTunnel
+internal static partial class RemoteDeviceTunnel
 {
     private sealed record Request(string? RequestId, string? Method, string? Path, string? Query, string? Body,
         int? VideoBitrateKbps);
@@ -76,8 +76,8 @@ internal static class RemoteDeviceTunnel
     };
 
     internal static async Task RunAsync(Uri endpoint, string deviceId, string deviceToken,
-        Func<(bool CanLive, bool CanControl)> permissions, CloudRelayRate rate,
-        Action connected, CancellationToken ct)
+        Func<(bool CanLive, bool CanControl)> permissions, CloudRelayRate rate, WebHost.OfficialRelayLease localFeatures,
+        Action<Action> connected, CancellationToken ct)
     {
         if (!RemoteLink.IsIdentifier(deviceId)) throw new InvalidOperationException("设备编号无效。");
         Uri root = new UriBuilder(endpoint) { Scheme = "wss", Port = endpoint.Port }.Uri;
@@ -86,10 +86,11 @@ internal static class RemoteDeviceTunnel
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
         using var cloudStreams = new CloudStreams(rate);
         Task rateUpdates = cloudStreams.ApplyRatesAsync(permissions, linked.Token);
+        Task experimentalUpdates = PublishExperimentalStateAsync(control, linked.Token);
         var active = new List<(Task Task, bool Stream)>();
-        connected();
         try
         {
+            connected(control.Abort);
             while (control.State == WebSocketState.Open)
             {
                 byte[]? json = await ReceiveMessageAsync(control, linked.Token).ConfigureAwait(false);
@@ -104,7 +105,7 @@ internal static class RemoteDeviceTunnel
                 bool stream = request.Path == "/stream";
                 bool overloaded = active.Count >= ConcurrentLimit ||
                     (stream && active.FindAll(job => job.Stream).Count >= StreamLimit);
-                var work = ReplyAsync(reply, deviceToken, request, permissions, cloudStreams, overloaded, linked.Token);
+                var work = ReplyAsync(reply, deviceToken, request, permissions, cloudStreams, localFeatures, overloaded, linked.Token);
                 if (overloaded) await work.ConfigureAwait(false);
                 else active.Add((work, stream));
             }
@@ -114,12 +115,13 @@ internal static class RemoteDeviceTunnel
             linked.Cancel();
             foreach (var job in active) await job.Task.ConfigureAwait(false);
             await rateUpdates.ConfigureAwait(false);
+            await experimentalUpdates.ConfigureAwait(false);
         }
     }
 
     private static async Task ReplyAsync(Uri replyUri, string deviceToken, Request request,
         Func<(bool CanLive, bool CanControl)> permissions,
-        CloudStreams cloudStreams, bool overloaded, CancellationToken ct)
+        CloudStreams cloudStreams, WebHost.OfficialRelayLease localFeatures, bool overloaded, CancellationToken ct)
     {
         try
         {
@@ -128,7 +130,7 @@ internal static class RemoteDeviceTunnel
             Task peer = WatchReplyAsync(reply, lifetime);
             try
             {
-                await RespondAsync(reply, request, permissions, cloudStreams, overloaded, lifetime.Token).ConfigureAwait(false);
+                await RespondAsync(reply, request, permissions, cloudStreams, localFeatures, overloaded, lifetime.Token).ConfigureAwait(false);
                 using var closeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 closeTimeout.CancelAfter(TimeSpan.FromSeconds(2));
                 await reply.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", closeTimeout.Token).ConfigureAwait(false);
@@ -145,7 +147,7 @@ internal static class RemoteDeviceTunnel
     }
 
     private static async Task RespondAsync(ClientWebSocket reply, Request request, Func<(bool CanLive, bool CanControl)> permissions,
-        CloudStreams cloudStreams, bool overloaded, CancellationToken ct)
+        CloudStreams cloudStreams, WebHost.OfficialRelayLease localFeatures, bool overloaded, CancellationToken ct)
     {
         if (overloaded)
         {
@@ -180,7 +182,7 @@ internal static class RemoteDeviceTunnel
             switch (route.Kind)
             {
                 case RemoteFeatureKind.Status:
-                    await SendJsonAsync(reply, 200, new { ok = true }, ct).ConfigureAwait(false);
+                    await SendJsonAsync(reply, 200, WebServer.RemoteStatus(), ct).ConfigureAwait(false);
                     break;
                 case RemoteFeatureKind.Sessions:
                     var overview = await WebServer.RemoteOverviewAsync(values.ContainsKey("picks"), canLive, canControl)
@@ -204,7 +206,7 @@ internal static class RemoteDeviceTunnel
                     break;
                 default:
                     await ProxyFeatureAsync(reply, route, request.Method, query, values, body, json?.RootElement ?? default,
-                        permissions, ct).ConfigureAwait(false);
+                        permissions, localFeatures, ct).ConfigureAwait(false);
                     break;
             }
         }
@@ -231,14 +233,33 @@ internal static class RemoteDeviceTunnel
 
     private static async Task ProxyFeatureAsync(ClientWebSocket reply, RemoteFeatureRoute route, string method,
         string query, IReadOnlyDictionary<string, string> values, byte[]? body, JsonElement json,
-        Func<(bool CanLive, bool CanControl)> permissions, CancellationToken ct)
+        Func<(bool CanLive, bool CanControl)> permissions, WebHost.OfficialRelayLease localFeatures, CancellationToken ct)
     {
         if (!WebServer.CheckRemoteFeatureTarget(route, values, json, out string reason))
         {
             await ErrorAsync(reply, 403, reason, ct).ConfigureAwait(false);
             return;
         }
-        int port = WebServer.RemoteFeaturePort(route);
+        if (route.Path == "/api/workbench" || route.Path.StartsWith("/api/workbench/", StringComparison.Ordinal))
+        {
+            bool CanWrite() => !ct.IsCancellationRequested && permissions().CanControl;
+            if (route.RequiresControl && !CanWrite())
+            {
+                await ErrorAsync(reply, 403, "当前账号没有此设备功能的权限。", ct).ConfigureAwait(false);
+                return;
+            }
+            bool includedControl = false;
+            bool CanReadWithControl() => includedControl = CanWrite();
+            var result = await WebServer.RemoteWorkbenchAsync(method, route.Path, values, json,
+                method == "GET" ? CanReadWithControl : CanWrite).ConfigureAwait(false);
+            if (includedControl && !CanWrite())
+                result = await WebServer.RemoteWorkbenchAsync(method, route.Path, values, json, () => false).ConfigureAwait(false);
+            await SendFeatureJsonAsync(reply, 200, JsonSerializer.SerializeToUtf8Bytes(result), ct).ConfigureAwait(false);
+            return;
+        }
+
+        bool taskEdit = route.Kind is RemoteFeatureKind.TaskRead or RemoteFeatureKind.TaskWrite;
+        int port = localFeatures.GetBackendPort(taskEdit, ct);
         if (port == 0)
         {
             await ErrorAsync(reply, 503, "电脑端网页访问或任务编辑服务未启动。", ct).ConfigureAwait(false);
@@ -249,19 +270,18 @@ internal static class RemoteDeviceTunnel
         using var request = new HttpRequestMessage(method == "POST" ? HttpMethod.Post : HttpMethod.Get,
             new Uri(origin, route.Path + query));
         request.Headers.Add("Origin", origin.GetLeftPart(UriPartial.Authority));
-        if (route.Kind == RemoteFeatureKind.TaskWrite)
+        if (route.Kind is RemoteFeatureKind.MainRead or RemoteFeatureKind.MainWrite or RemoteFeatureKind.TaskRead or RemoteFeatureKind.TaskWrite)
         {
-            // TaskEdit writes check the app's web session even for local requests.
+            // The local listeners use the app session for trusted proxy requests.
             string? cookie = App.Config.Settings.WebAuthToken;
             if (!RemoteLink.IsIdentifier(cookie))
             {
-                await ErrorAsync(reply, 503, "电脑端任务编辑会话未准备好。", ct).ConfigureAwait(false);
+                await ErrorAsync(reply, 503, "电脑端网页会话未准备好。", ct).ConfigureAwait(false);
                 return;
             }
             request.Headers.Add("Cookie", "soullink_sid=" + cookie);
         }
-        if (route.Kind is RemoteFeatureKind.TaskRead or RemoteFeatureKind.TaskWrite &&
-            !WebHost.HasManagedTaskEdit(port))
+        if (taskEdit && !await WebHost.WaitForManagedTaskEditAsync(port, ct).ConfigureAwait(false))
         {
             await ErrorAsync(reply, 503, "无法确认运行中的任务编辑服务及其账号绑定。", ct).ConfigureAwait(false);
             return;
@@ -296,15 +316,20 @@ internal static class RemoteDeviceTunnel
 
             var payload = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
             payload = WebServer.RemoteFeatureJson(route, permissions().CanControl, payload);
-            await SendHeaderAsync(reply, status, "application/json; charset=utf-8", ct).ConfigureAwait(false);
-            for (int offset = 0; offset < payload.Length; offset += 32 * 1024)
-                await reply.SendAsync(payload.AsMemory(offset, Math.Min(payload.Length - offset, 32 * 1024)),
-                    WebSocketMessageType.Binary, endOfMessage: true, ct).ConfigureAwait(false);
+            await SendFeatureJsonAsync(reply, status, payload, ct).ConfigureAwait(false);
         }
         catch (Exception error) when (error is HttpRequestException or JsonException or OperationCanceledException && !ct.IsCancellationRequested)
         {
             await ErrorAsync(reply, 502, "电脑端功能接口没有响应或数据无效。", ct).ConfigureAwait(false);
         }
+    }
+
+    private static async Task SendFeatureJsonAsync(ClientWebSocket reply, int status, byte[] payload, CancellationToken ct)
+    {
+        await SendHeaderAsync(reply, status, "application/json; charset=utf-8", ct).ConfigureAwait(false);
+        for (int offset = 0; offset < payload.Length; offset += 32 * 1024)
+            await reply.SendAsync(payload.AsMemory(offset, Math.Min(payload.Length - offset, 32 * 1024)),
+                WebSocketMessageType.Binary, endOfMessage: true, ct).ConfigureAwait(false);
     }
 
     private static async Task WatchReplyAsync(ClientWebSocket socket, CancellationTokenSource lifetime)
@@ -548,7 +573,11 @@ internal static class RemoteDeviceTunnel
         socket.Options.SetRequestHeader("Authorization", "Bearer " + token);
         socket.Options.SetRequestHeader(RemoteLink.PlatformHeader, RemoteLink.ClientPlatform);
         socket.Options.SetRequestHeader(RemoteLink.VersionHeader, RemoteLink.ClientVersion);
-        if (controlChannel) socket.Options.SetRequestHeader("X-SoulLink-Cloud-Encoding", "1");
+        if (controlChannel)
+        {
+            socket.Options.SetRequestHeader("X-SoulLink-Cloud-Encoding", "1");
+            socket.Options.CollectHttpResponseDetails = true;
+        }
         socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
         socket.Options.KeepAliveTimeout = TimeSpan.FromSeconds(10);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -557,6 +586,11 @@ internal static class RemoteDeviceTunnel
         {
             await socket.ConnectAsync(endpoint, SocketTransport, timeout.Token).ConfigureAwait(false);
             return socket;
+        }
+        catch (WebSocketException ex) when (controlChannel && socket.HttpStatusCode == System.Net.HttpStatusCode.Unauthorized)
+        {
+            socket.Dispose();
+            throw new HttpRequestException("设备授权已失效。", ex, System.Net.HttpStatusCode.Unauthorized);
         }
         catch
         {

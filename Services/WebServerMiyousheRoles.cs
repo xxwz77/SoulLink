@@ -1,125 +1,61 @@
 using System;
-using System.Collections.Generic;
 using System.Linq;
 using System.Net;
-using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
-using SoulLink.Models;
 
-namespace SoulLink.Services
+namespace SoulLink.Services;
+
+public static partial class WebServer
 {
-    /// <summary>
-    /// 米游社原神角色列表与「默认角色」（t50）。
-    ///
-    /// ── 用户原话 ─────────────────────────────────────────────────────
-    ///   「米游社那里显示一个17什么的账号，但是没有名字，分不清啊。
-    ///    而且如果有绑定多个原神账号，应该要可以切换，设为默认，
-    ///    不然要取哪个数据呢？」
-    ///
-    /// ── 为什么需要这个接口 ───────────────────────────────────────────
-    ///   一个米游社账号可以绑定**多个原神角色**（不同区服 / 大号小号）。
-    ///   `MiyousheService` 的拉取与签到**本来就会遍历全部角色**（不跳过任何一个），
-    ///   但网页没有任何角色列表 UI —— 用户既看不到绑了几个号，也无法指定
-    ///   「默认看哪个」，摩拉数据是谁的也不清楚。
-    ///
-    /// ── 设计取舍 ────────────────────────────────────────────────────
-    ///   · 角色来源 = **本地米游社库**（`miyoushe.db` 的 roles 表），
-    ///     **不现场请求米游社**：现场请求有延迟、会触发风控、离线时看不了。
-    ///   · 默认角色只存 GameUid（`Settings.MiyousheDefaultRole`，账号→Uid），
-    ///     不存任何凭据；写入前**校验该 Uid 确实在角色列表里**，防手滑写脏数据。
-    ///   · 无凭据 / 无角色一律 `ok=true` + 空列表 + `reason`，
-    ///     让界面能优雅降级（显示「需重新登录」而不是报错白屏）。
-    /// </summary>
-    public static partial class WebServer
+    private static async Task HandleMiyousheRolesAsync(HttpListenerContext ctx, string account, string region,
+        CancellationToken ct, string? setToUid = null)
     {
-        /// <summary>GET /api/miyoushe/roles?user=账号 —— 角色列表 + 当前默认。</summary>
-        private static async Task HandleMiyousheRolesAsync(HttpListenerContext ctx, string account)
+        var (roles, reason) = await MiyousheService.GetRolesForUiAsync(account, ct, region).ConfigureAwait(false);
+        if (!MiyousheStore.Shared.IsHealthy)
         {
-            await WriteMiyousheRolesAsync(ctx, account, null).ConfigureAwait(false);
+            await WriteJson(ctx, new { ok = false, account, region, error = "角色读取失败" }, 503).ConfigureAwait(false);
+            return;
         }
 
-        /// <summary>POST /api/miyoushe/roles —— 设默认；<paramref name="wantUid"/> 空串表示清除。</summary>
-        private static async Task HandleMiyousheRolesAsync(HttpListenerContext ctx, string account, string? wantUid)
+        if (setToUid != null)
         {
-            await WriteMiyousheRolesAsync(ctx, account, wantUid ?? "").ConfigureAwait(false);
-        }
-
-        /// <summary>
-        /// 统一实现：<paramref name="setToUid"/> 为 null = 只读；非 null = 先写再返回。
-        /// </summary>
-        private static async Task WriteMiyousheRolesAsync(HttpListenerContext ctx, string account, string? setToUid)
-        {
-            if (string.IsNullOrWhiteSpace(account))
+            if (setToUid.Length > 0 && !roles.Any(role => string.Equals(role.GameUid, setToUid, StringComparison.Ordinal)))
             {
-                await WriteJson(ctx, new { ok = false, error = "缺少 user" }).ConfigureAwait(false);
+                await WriteJson(ctx, new { ok = false, account, region, error = "该角色不属于所选账号和区服" }, 403)
+                    .ConfigureAwait(false);
                 return;
             }
-
-            AppSettings? settings = App.Config?.Settings;
-
-            IReadOnlyList<MiyousheRole> roles;
-            try { roles = await MiyousheStore.Shared.QueryRolesAsync(account).ConfigureAwait(false); }
-            catch (Exception ex)
+            ct.ThrowIfCancellationRequested();
+            if (!MiyousheService.SaveDefaultRole(account, setToUid, region, requireSelectedRegion: false))
             {
-                await WriteJson(ctx, new { ok = false, account, error = "读取米游社库失败：" + ex.Message }).ConfigureAwait(false);
+                await WriteJson(ctx, new { ok = false, account, region, error = "默认角色保存失败" }, 503)
+                    .ConfigureAwait(false);
                 return;
             }
-
-            // ── 写入默认角色 ──────────────────────────────────────────
-            string? writeError = null;
-            if (setToUid != null)
-            {
-                if (setToUid.Length > 0 && !roles.Any(r =>
-                    string.Equals(r.GameUid, setToUid, StringComparison.OrdinalIgnoreCase)))
-                    writeError = "该 UID 不在此账号的角色列表里";
-                else if (!MiyousheService.SaveDefaultRole(account, setToUid))
-                    writeError = "配置未加载";
-            }
-
-            // ── 读当前默认 ────────────────────────────────────────────
-            string def = "";
-            try { settings?.MiyousheDefaultRole.TryGetValue(account, out def); } catch { }
-            def ??= "";
-
-            var items = new List<object>(roles.Count);
-            foreach (MiyousheRole r in roles)
-            {
-                items.Add(new
-                {
-                    gameUid = r.GameUid,
-                    nickname = r.Nickname,
-                    level = r.Level,
-                    region = r.Region,
-                    // 显示名：昵称优先，缺了退回 UID（绝不只剩一串数字却没有可辨识信息）
-                    display = string.IsNullOrWhiteSpace(r.Nickname) ? r.GameUid : r.Nickname,
-                    isDefault = string.Equals(r.GameUid, def, StringComparison.OrdinalIgnoreCase),
-                });
-            }
-
-            string reason = "";
-            if (roles.Count == 0)
-            {
-                string credState = (await MiyousheService.LoginStatusAsync(account, default).ConfigureAwait(false)).State;
-                reason = credState is not ("ok" or "stored")
-                    ? "需要重新登录米游社（凭据不可用）"
-                    : "凭据有效，但还没有拉取到角色数据（点「立即拉取」或等待定时任务）";
-            }
-            else if (def.Length == 0)
-            {
-                reason = "有多个角色但未设默认，界面默认展示第一个";
-            }
-
-            await WriteJson(ctx, new
-            {
-                ok = writeError == null,
-                account,
-                count = items.Count,
-                hasDefault = def.Length > 0,
-                defaultRole = def,
-                roles = items,
-                reason,
-                error = writeError,
-            }).ConfigureAwait(false);
         }
+
+        string selected = MiyousheService.GetDefaultRole(account, region);
+        if (!roles.Any(role => role.GameUid == selected)) selected = "";
+        var items = roles.Select(role => new
+        {
+            gameUid = role.GameUid,
+            nickname = role.Nickname,
+            level = role.Level,
+            region = role.Region,
+            display = string.IsNullOrWhiteSpace(role.Nickname) ? role.GameUid : role.Nickname,
+            isDefault = role.GameUid == selected
+        }).ToArray();
+        await WriteJson(ctx, new
+        {
+            ok = true,
+            account,
+            region,
+            count = items.Length,
+            hasDefault = selected.Length > 0,
+            defaultRole = selected,
+            roles = items,
+            reason = roles.Count > 0 && selected.Length == 0 ? "请设置默认角色" : reason
+        }).ConfigureAwait(false);
     }
 }

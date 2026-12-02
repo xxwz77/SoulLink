@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using SoulLink.Services;
 
 namespace SoulLink.TaskEdit
 {
@@ -10,8 +11,7 @@ namespace SoulLink.TaskEdit
     /// 对外访问的鉴权闸门（设计文档 §17.2 定稿，2026-11-26 统一凭据修订）。
     ///
     /// ── 规则 ───────────────────────────────────────────────────────────
-    ///   · **仅回环**（127.0.0.1 / ::1 / localhost）免密 —— 本机用户点开就能用；
-    ///   · **非回环一律强制令牌**，没有例外，也没有「口令为空就放行」的短路。
+    ///   · 经 Windows 验证为当前用户的回环连接可免密，其他连接必须提交凭据。
     ///   · 凭据现在**两套等效**：
     ///       ① 主程序 /api/login 下发的 soullink_sid（值 = config.json 的 webAuthToken）；
     ///       ② 本服务 /taskedit/login 下发的 soullink_te（值 = Hash(口令) 或 webAuthToken）。
@@ -74,21 +74,9 @@ namespace SoulLink.TaskEdit
         /// <summary>是否处于「强制鉴权」状态（非回环必须过这一关）。</summary>
         internal bool RequireToken => _token.Length > 0 || _password.Length > 0;
 
-        /// <summary>是否回环来源（免密）。</summary>
+        /// <summary>是否回环来源。调用者还需验证身份。</summary>
         internal static bool IsLoopback(HttpListenerContext ctx)
-        {
-            try
-            {
-                var ep = ctx.Request.RemoteEndPoint;
-                if (ep == null) return false;
-                var addr = ep.Address;
-                if (IPAddress.IsLoopback(addr)) return true;
-                // IPv4-mapped IPv6（::ffff:127.0.0.1）
-                if (addr.IsIPv4MappedToIPv6) return IPAddress.IsLoopback(addr.MapToIPv4());
-                return false;
-            }
-            catch { return false; }
-        }
+            => LocalWebPeer.IsLoopback(ctx.Request.RemoteEndPoint?.Address);
 
         /// <summary>来源标识（用于失败计数；回环统一记 "loopback"）。</summary>
         internal static string ClientKey(HttpListenerContext ctx)
@@ -104,14 +92,14 @@ namespace SoulLink.TaskEdit
         internal bool Check(HttpListenerContext ctx, out string rejectReason)
         {
             rejectReason = "";
-            if (IsLoopback(ctx)) return true;            // ★ 唯一的免密例外
+            string key = ClientKey(ctx);
+            if (MatchesAnyCookie(ctx)) { ClearFailures(key); return true; }
+            if (LocalWebPeer.IsCurrentUser(ctx.Request)) return true;
             if (!RequireToken)
             {
                 rejectReason = "未配置访问口令：请在主程序设置中填写网页口令后重试";
                 return false;
             }
-
-            string key = ClientKey(ctx);
 
             // ── ?pw= 显式明文口令：不走锁定计数（已持有明文口令，不是会话劫持猜测）──
             string pw = ctx.Request.QueryString["pw"] ?? "";
@@ -138,8 +126,6 @@ namespace SoulLink.TaskEdit
                 return false;
             }
 
-            if (MatchesAnyCookie(ctx)) { ClearFailures(key); return true; }
-
             string q = ctx.Request.QueryString["token"] ?? "";
             if (q.Length > 0 && MatchesAnyToken(q)) { ClearFailures(key); return true; }
 
@@ -151,7 +137,7 @@ namespace SoulLink.TaskEdit
         /// <summary>登录尝试（供 /taskedit/login 使用）。返回 null 表示成功。</summary>
         internal string TryLogin(HttpListenerContext ctx, string password)
         {
-            if (IsLoopback(ctx)) return null;
+            if (MatchesAnyCookie(ctx) || LocalWebPeer.IsCurrentUser(ctx.Request)) return null;
             if (!RequireToken) return "未配置访问口令：请在主程序设置中填写网页口令";
             string key = ClientKey(ctx);
 
@@ -245,7 +231,7 @@ namespace SoulLink.TaskEdit
                 ctx.Response.Headers["Set-Cookie"] =
                     CookieName + "=" + SessionValue
                     + "; Path=/; Expires=" + DateTime.UtcNow.AddYears(1).ToString("R")
-                    + "; Max-Age=31536000; SameSite=Lax";
+                    + "; Max-Age=31536000; SameSite=Lax; HttpOnly";
             }
             catch { }
         }

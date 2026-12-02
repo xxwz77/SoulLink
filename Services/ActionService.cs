@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using SoulLink.Models;
@@ -11,16 +13,25 @@ namespace SoulLink.Services
     /// <summary>把「账号 + 动作」翻译成真正的跨会话投送调用（SYSTEM 通道）。</summary>
     public static class ActionService
     {
+        private static readonly SemaphoreSlim QuickActionGate = new(1, 1);
+
         public sealed class Target
         {
             public Account Account { get; set; } = new Account();
             public SessionInfo Session { get; set; } = new SessionInfo();
+            internal string ExpectedOwnerSid { get; init; } = "";
+            internal bool IsPrimaryQuickAction { get; init; }
+            internal Func<bool>? Authorize { get; set; }
             // 密码字段已移除：投送/启动走 SYSTEM 计划任务 + WTSQueryUserToken，
             // 目标会话不需要任何凭据。
         }
 
         /// <summary>解析账号对应的会话；失败的友好提示。</summary>
         public static Target? Resolve(Account account, IEnumerable<SessionInfo> sessions, AppConfig cfg, out string error)
+            => Resolve(account, sessions, cfg, allowCurrentSessionFallback: true, out error);
+
+        private static Target? Resolve(Account account, IEnumerable<SessionInfo> sessions, AppConfig cfg,
+            bool allowCurrentSessionFallback, out string error)
         {
             error = "";
             var list = sessions.ToList();
@@ -34,7 +45,7 @@ namespace SoulLink.Services
             // 会话 ID 可在注销后被其他用户复用；旧配置的固定会话必须核对用户名。
             s ??= SessionService.Find(list, account.UserName);
 
-            if (s == null && cfg.Settings.AllowCurrentSessionFallback && !cfg.Settings.OnlyAutomationAccounts
+            if (s == null && allowCurrentSessionFallback && cfg.Settings.AllowCurrentSessionFallback && !cfg.Settings.OnlyAutomationAccounts
                 && string.Equals(SessionService.BareName(account.UserName), SessionService.CurrentUser,
                     StringComparison.OrdinalIgnoreCase))
             {
@@ -65,6 +76,8 @@ namespace SoulLink.Services
 
         public static async Task<ExecResult> LaunchAsync(Target t, string exePath, string? arguments, CancellationToken ct = default)
         {
+            ct.ThrowIfCancellationRequested();
+            if (!QuickActionPlan.IsAuthorized(t.Authorize)) return ExecResult.Fail(QuickActionPlan.AuthorizationChangedMessage);
             if (string.IsNullOrWhiteSpace(exePath))
                 return ExecResult.Fail("没有配置要启动的程序路径。");
 
@@ -75,12 +88,16 @@ namespace SoulLink.Services
             // 所有 BGI 启动统一先停止脚本并确认进程退出，不能由某个页面绕过。
             if (Path.GetFileName(exe).Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase))
             {
-                var guard = await BgiStartGuard.BeforeStartAsync(t.Session.Id, exe, ct).ConfigureAwait(false);
+                var guard = await BgiStartGuard.BeforeStartAsync(t.Session.Id, exe, ct, authorize: t.Authorize).ConfigureAwait(false);
                 if (!guard.Ok) return ExecResult.Fail(guard.Message);
             }
-            var launch = await SystemLauncher.LaunchAsync(
-                t.Session.Id, exe, arguments ?? "",
-                workingDir: Path.GetDirectoryName(exe) ?? "").ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            string workingDir = Path.GetDirectoryName(exe) ?? "";
+            var launch = t.IsPrimaryQuickAction || t.Authorize != null
+                ? await SystemLauncher.LaunchQuickActionAsync(t.Session.Id, t.ExpectedOwnerSid, t.IsPrimaryQuickAction,
+                    exe, arguments ?? "", workingDir, ct, t.Authorize).ConfigureAwait(false)
+                : await SystemLauncher.LaunchAsync(t.Session.Id, exe, arguments ?? "",
+                    workingDir: workingDir, ct: ct, expectedOwnerSid: t.ExpectedOwnerSid).ConfigureAwait(false);
 
             var result = new ExecResult
             {
@@ -112,6 +129,8 @@ namespace SoulLink.Services
 
         public static async Task<ExecResult> CloseAsync(Target t, string exePath, CancellationToken ct = default)
         {
+            ct.ThrowIfCancellationRequested();
+            if (!QuickActionPlan.IsAuthorized(t.Authorize)) return ExecResult.Fail(QuickActionPlan.AuthorizationChangedMessage);
             if (string.IsNullOrWhiteSpace(exePath))
                 return ExecResult.Fail("没有配置要关闭的程序路径。");
 
@@ -124,24 +143,53 @@ namespace SoulLink.Services
 
             int killed = 0;
             var errors = new List<string>();
+            bool verifyOwner = t.ExpectedOwnerSid.Length != 0;
             foreach (var m in matches)
             {
-                var r = await ProcessService.KillAsync(m, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                if (!QuickActionPlan.IsAuthorized(t.Authorize))
+                {
+                    errors.Add(QuickActionPlan.AuthorizationChangedMessage);
+                    break;
+                }
+                var r = verifyOwner
+                    ? await CloseVerifiedProcessAsync(t, m, ct).ConfigureAwait(false)
+                    : await ProcessService.KillAsync(m, ct).ConfigureAwait(false);
                 if (r.Ok) killed++;
                 else errors.Add(r.Message);
             }
 
             var res = new ExecResult
             {
-                Ok = killed > 0,
+                Ok = verifyOwner ? killed == matches.Count : killed > 0,
                 AffectedCount = killed,
                 Command = "taskkill /f  " + Path.GetFileName(exe) + "  @session " + t.Session.Id
             };
-            res.Message = killed > 0
+            res.Message = res.Ok
                 ? "已在 " + t.Account.UserName + " 的桌面关闭 " + Path.GetFileName(exe) +
                   (matches.Count > killed ? "（" + killed + "/" + matches.Count + "）" : "（" + killed + " 个进程）")
-                : "关闭失败：" + (errors.FirstOrDefault() ?? "未知原因");
+                : (killed > 0 ? $"关闭失败（已关闭 {killed}/{matches.Count} 个进程）：" : "关闭失败：")
+                    + (errors.FirstOrDefault() ?? "未知原因");
             return res;
+        }
+
+        private static async Task<ExecResult> CloseVerifiedProcessAsync(Target target, RemoteProcess match, CancellationToken ct)
+        {
+            try
+            {
+                using var process = Process.GetProcessById(match.Pid);
+                _ = process.SafeHandle;
+                var owner = BrokerSecurity.InspectProcess(match.Pid);
+                if (owner.SessionId != target.Session.Id || owner.Sid != target.ExpectedOwnerSid || match.StartFileTime <= 0
+                    || process.StartTime.ToFileTimeUtc() != match.StartFileTime || match.Pid == Environment.ProcessId)
+                    return ExecResult.Fail("无法确认目标进程的归属或目标进程是 SoulLink 本身。");
+                ct.ThrowIfCancellationRequested();
+                return await ProcessService.KillAsync(match, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                return ExecResult.Fail("无法核对目标进程 PID " + match.Pid + "：" + ex.Message);
+            }
         }
 
         // ── 重启 ──────────────────────────────────────────────────────────────
@@ -151,9 +199,16 @@ namespace SoulLink.Services
 
         public static async Task<ExecResult> RestartAsync(Target t, string exePath, string? arguments, CancellationToken ct = default)
         {
-            if (Path.GetFileName(exePath).Equals("BetterGI.exe",StringComparison.OrdinalIgnoreCase))
-            { var guard=await BgiStartGuard.BeforeStartAsync(t.Session.Id,exePath,ct).ConfigureAwait(false); if(!guard.Ok)return ExecResult.Fail(guard.Message); }
+            ct.ThrowIfCancellationRequested();
+            if (!QuickActionPlan.IsAuthorized(t.Authorize)) return ExecResult.Fail(QuickActionPlan.AuthorizationChangedMessage);
+            if (string.IsNullOrWhiteSpace(exePath)) return ExecResult.Fail("没有配置要重启的程序路径。");
+            if (Path.GetFileName(exePath).Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                var guard = await BgiStartGuard.BeforeStartAsync(t.Session.Id, exePath, ct, authorize: t.Authorize).ConfigureAwait(false);
+                if (!guard.Ok) return ExecResult.Fail(guard.Message);
+            }
             var close = await CloseAsync(t, exePath, ct).ConfigureAwait(false);
+            if (!close.Ok && t.ExpectedOwnerSid.Length != 0) return close;
             await Task.Delay(900, ct).ConfigureAwait(false);
             var open = await LaunchCoreWithoutRepeatGuardAsync(t, exePath, arguments, ct).ConfigureAwait(false);
             return new ExecResult
@@ -167,34 +222,177 @@ namespace SoulLink.Services
             };
         }
 
-        /// <summary>执行一条快捷动作。</summary>
+        /// <summary>供桌面快捷动作入口按保存的目标与任务顺序执行。</summary>
+        internal static async Task<ExecResult> ExecuteQuickActionAsync(ActionItem action, AppConfig cfg,
+            CancellationToken ct = default, Func<bool>? authorize = null)
+        {
+            if (!await QuickActionGate.WaitAsync(0, ct).ConfigureAwait(false))
+                return ExecResult.Fail("已有快捷动作正在执行。");
+            try
+            {
+                if (!QuickActionPlan.IsAuthorized(authorize)) return ExecResult.Fail(QuickActionPlan.AuthorizationChangedMessage);
+                bool revoked = false;
+                bool Recheck()
+                {
+                    if (!revoked) revoked = !QuickActionPlan.IsAuthorized(authorize);
+                    return !revoked;
+                }
+                Func<bool>? recheck = authorize == null ? null : Recheck;
+                if (QuickActionPlan.IsBatch(action))
+                    return await ExecuteBatchAsync(action, cfg, ct, recheck).ConfigureAwait(false);
+                return await ExecuteSingleAsync(action, cfg, action.BgiQueueMode,
+                    verifyTarget: action.AccountId == QuickActionPlan.PrimaryId || recheck != null, ct, recheck).ConfigureAwait(false);
+            }
+            finally { QuickActionGate.Release(); }
+        }
+
+        /// <summary>执行现有单账号入口绑定的快捷动作。</summary>
         public static Task<ExecResult> ExecuteAsync(ActionItem action, AppConfig cfg, CancellationToken ct = default)
             => ExecuteAsync(action, cfg, action.BgiQueueMode, ct);
 
-        internal static async Task<ExecResult> ExecuteAsync(
+        internal static Task<ExecResult> ExecuteAsync(
             ActionItem action, AppConfig cfg, BgiQueueMode queueMode, CancellationToken ct = default)
         {
-            var account = cfg.Accounts.FirstOrDefault(a => a.Id == action.AccountId);
-            // ★ 不按 AccountScope 拦截快捷动作。
-            //   「仅管理挂机账号」只是界面显示策略 + 不把主用户当投送目标，
-            //   不是禁止用户在自己的主控桌面上执行动作。
-            //   用户原话：「不能停啊，它是主控」。
-            if (account == null) return ExecResult.Fail("动作「" + action.Name + "」绑定的账号不存在。");
+            ct.ThrowIfCancellationRequested();
+            if (QuickActionPlan.IsBatch(action) || action.AccountId == QuickActionPlan.PrimaryId)
+                return Task.FromResult(ExecResult.Fail("请从桌面快捷动作入口执行此动作。"));
+            return ExecuteSingleAsync(action, cfg, queueMode, verifyTarget: false, ct);
+        }
+
+        private static async Task<ExecResult> ExecuteBatchAsync(ActionItem action, AppConfig cfg,
+            CancellationToken ct, Func<bool>? authorize)
+        {
+            var steps = action.Steps.ToArray();
+            var failedTargets = new HashSet<string>(StringComparer.Ordinal);
+            var lines = new List<string>(steps.Length);
+            var elapsed = Stopwatch.StartNew();
+            int succeeded = 0, affected = 0;
+            for (int index = 0; index < steps.Length; index++)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!QuickActionPlan.IsAuthorized(authorize))
+                {
+                    lines.Add($"{index + 1}. 跳过 · {QuickActionPlan.AuthorizationChangedMessage}");
+                    continue;
+                }
+                var step = steps[index];
+                string? targetId = step?.AccountId;
+                string targetName = targetId == QuickActionPlan.PrimaryId ? "主会话"
+                    : cfg.Accounts.FirstOrDefault(account => account?.Id == targetId)?.UserName ?? targetId ?? "";
+                string label = $"{index + 1}. {(string.IsNullOrWhiteSpace(targetName) ? "未选目标" : targetName)} · {step?.Name ?? "未配置任务"}";
+                if (string.IsNullOrWhiteSpace(targetId) || step == null)
+                {
+                    lines.Add(label + " · 失败 · 没有指定目标账号。");
+                    continue;
+                }
+                if (failedTargets.Contains(targetId))
+                {
+                    lines.Add(label + " · 跳过 · 此目标的前一步执行失败。");
+                    continue;
+                }
+
+                ExecResult result;
+                try
+                {
+                    result = QuickActionPlan.IsBatch(step) ? ExecResult.Fail("步骤不能包含其他步骤。")
+                        : await ExecuteSingleAsync(step, cfg, step.BgiQueueMode, verifyTarget: true, ct, authorize).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                {
+                    result = ExecResult.Fail(ex.Message);
+                }
+                ct.ThrowIfCancellationRequested();
+
+                if (result.Ok) succeeded++;
+                else failedTargets.Add(targetId);
+                affected += result.AffectedCount;
+                lines.Add(label + (result.Ok ? " · 成功 · " : " · 失败 · ") + result.Message);
+            }
+
+            return new ExecResult
+            {
+                Ok = succeeded == steps.Length,
+                ExitCode = succeeded == steps.Length ? 0 : 1,
+                Message = $"已完成 {succeeded}/{steps.Length} 项" + Environment.NewLine
+                    + string.Join(Environment.NewLine, lines),
+                ElapsedMs = elapsed.ElapsedMilliseconds,
+                AffectedCount = affected
+            };
+        }
+
+        private static async Task<ExecResult> ExecuteSingleAsync(
+            ActionItem action, AppConfig cfg, BgiQueueMode queueMode, bool verifyTarget, CancellationToken ct,
+            Func<bool>? authorize = null)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(action.AccountId)) return ExecResult.Fail("没有指定目标账号。");
+            bool primary = action.AccountId == QuickActionPlan.PrimaryId;
+            Account? account = primary || verifyTarget ? null : cfg.Accounts.FirstOrDefault(a => a?.Id == action.AccountId);
+            string missingAccount = "动作「" + action.Name + "」绑定的账号不存在。";
+            if (!primary && !verifyTarget && account == null) return ExecResult.Fail(missingAccount);
+            if (verifyTarget && !Enum.IsDefined(action.Kind)) return ExecResult.Fail("任务类型无效。");
+            if (verifyTarget && !Enum.IsDefined(queueMode)) return ExecResult.Fail("执行方式无效。");
 
             if (action.DelaySeconds > 0)
             {
                 LogBus.Info("等待 " + action.DelaySeconds + " 秒后执行「" + action.Name + "」");
                 await Task.Delay(TimeSpan.FromSeconds(action.DelaySeconds), ct).ConfigureAwait(false);
             }
+            if (!QuickActionPlan.IsAuthorized(authorize)) return ExecResult.Fail(QuickActionPlan.AuthorizationChangedMessage);
 
-            var sessions = SessionService.FilterUsers(await SessionService.QueryAsync().ConfigureAwait(false));
-            var target = Resolve(account, sessions, cfg, out string error);
-            if (target == null) return ExecResult.Fail(error);
+            Target target;
+            if (primary)
+            {
+                var session = QuickActionPlan.ResolveCurrentPrimarySession();
+                if (session == null) return ExecResult.Fail("无法确认本机主会话。请以主会话的登录用户运行 SoulLink。");
+                target = new Target
+                {
+                    Account = new Account { Id = QuickActionPlan.PrimaryId, UserName = session.UserName },
+                    Session = new SessionInfo { Id = session.Id, UserName = session.UserName, State = "Active", SessionName = "Console" },
+                    ExpectedOwnerSid = session.OwnerSid,
+                    IsPrimaryQuickAction = true
+                };
+            }
+            else
+            {
+                if (verifyTarget)
+                {
+                    var accounts = cfg.Accounts.Where(a => a?.Id == action.AccountId).Take(2).ToArray();
+                    if (accounts.Length == 0) return ExecResult.Fail(missingAccount);
+                    if (accounts.Length > 1) return ExecResult.Fail("目标账号有重复标识，请修正账号配置。");
+                    account = accounts[0];
+                }
+                var sessions = SessionService.FilterUsers(await SessionService.QueryAsync().WaitAsync(ct).ConfigureAwait(false));
+                var resolved = Resolve(account!, sessions, cfg, allowCurrentSessionFallback: !verifyTarget, out string error);
+                if (resolved == null) return ExecResult.Fail(error);
+                target = resolved;
+                if (verifyTarget)
+                {
+                    if (!AccountScope.IsAllowed(target.Account, cfg))
+                        return ExecResult.Fail("主用户已被全局挂机账号模式排除。");
+                    if (QuickActionPlan.IsPhysicalConsoleSession(target.Session.Id))
+                        return ExecResult.Fail("此账号当前在主会话中，请直接选择主会话。");
+                    string? ownerSid = ReadSessionOwnerSid(target.Session.Id, target.Account.UserName);
+                    if (ownerSid == null) return ExecResult.Fail("无法确认目标账号及会话归属。");
+                    target = new Target { Account = target.Account, Session = target.Session, ExpectedOwnerSid = ownerSid };
+                }
+            }
+            target.Authorize = verifyTarget ? CreateDispatchAuthorization(target, cfg, authorize) : authorize;
+            ct.ThrowIfCancellationRequested();
+            if (!QuickActionPlan.IsAuthorized(target.Authorize)) return ExecResult.Fail(QuickActionPlan.AuthorizationChangedMessage);
 
             if (queueMode != BgiQueueMode.Off)
             {
                 if (!TryGetBgiQueueTask(action, out var oneDragon, out var groups))
                     return ExecResult.Fail("茶包队列通道需要打开 BetterGI 并指定一条龙名称或配置组。");
+                if (verifyTarget)
+                {
+                    if (groups.Length > 1) return ExecResult.Fail("茶包助手接口只支持一个配置组，请重新选择。");
+                    var (ok, message) = await BgiQueueDispatcher.SubmitQuickActionAsync(target.Session.Id,
+                        target.ExpectedOwnerSid, target.IsPrimaryQuickAction, action.ExePath, oneDragon, groups, ct, target.Authorize)
+                        .ConfigureAwait(false);
+                    return ok ? ExecResult.Success(message) : ExecResult.Fail(message);
+                }
                 return await SubmitBgiTasksAsync(target.Session.Id, action.ExePath, oneDragon, groups, ct)
                     .ConfigureAwait(false);
             }
@@ -218,7 +416,7 @@ namespace SoulLink.Services
                         stopBgi: true,
                         closeGenshin: action.CloseGenshin,
                         extraWaitSeconds: action.StopWaitSeconds,
-                        ct).ConfigureAwait(false);
+                        ct, authorize: target.Authorize).ConfigureAwait(false);
 
                     LogBus.Write(prep.Ok ? LogLevel.Info : LogLevel.Error,
                         "清场" + (prep.Ok ? "完成" : "失败"), prep.Message + "（方式：" + prep.StopMethod + "）");
@@ -228,10 +426,13 @@ namespace SoulLink.Services
                 }
                 catch (Exception ex)
                 {
+                    ct.ThrowIfCancellationRequested();
                     LogBus.Error("清场异常：" + ex.Message);
+                    if (verifyTarget) return ExecResult.Fail("清场失败：" + ex.Message);
                 }
             }
 
+            ct.ThrowIfCancellationRequested();
             switch (action.Kind)
             {
                 case ActionKind.Close:
@@ -243,11 +444,51 @@ namespace SoulLink.Services
             }
         }
 
+        private static Func<bool> CreateDispatchAuthorization(Target target, AppConfig cfg, Func<bool>? authorize)
+        {
+            int sessionId = target.Session.Id;
+            if (target.IsPrimaryQuickAction)
+                return () => QuickActionPlan.IsAuthorized(authorize)
+                    && QuickActionPlan.MatchesCurrentPrimarySession(sessionId, target.ExpectedOwnerSid);
+
+            string accountId = target.Account.Id;
+            string accountUser = target.Account.UserName;
+            int configuredSession = target.Account.SessionId;
+            return () => QuickActionPlan.IsAuthorized(authorize)
+                && cfg.Accounts.Count(account => account?.Id == accountId) == 1
+                && cfg.Accounts.Any(account => account?.Id == accountId
+                    && account.UserName == accountUser && account.SessionId == configuredSession)
+                && AccountScope.Allows(accountUser, cfg)
+                && !QuickActionPlan.IsPhysicalConsoleSession(sessionId)
+                && QuickActionPlan.MatchesSessionOwner(sessionId, target.ExpectedOwnerSid);
+        }
+
+        private static string? ReadSessionOwnerSid(int sessionId, string configuredUser)
+        {
+            var (user, domain) = WtsSessionQuery.AccountForSession(sessionId);
+            if (string.IsNullOrWhiteSpace(domain) || string.IsNullOrWhiteSpace(user)
+                || !string.Equals(user, SessionService.BareName(configuredUser), StringComparison.OrdinalIgnoreCase))
+                return null;
+            try
+            {
+                var owner = (SecurityIdentifier)new NTAccount(domain, user).Translate(typeof(SecurityIdentifier));
+                if (configuredUser.Contains('\\'))
+                {
+                    string qualifiedUser = configuredUser.StartsWith(".\\", StringComparison.Ordinal)
+                        ? Environment.MachineName + configuredUser[1..] : configuredUser;
+                    var configured = new NTAccount(qualifiedUser).Translate(typeof(SecurityIdentifier));
+                    if (!owner.Equals(configured)) return null;
+                }
+                return owner.Value;
+            }
+            catch (IdentityNotMappedException) { return null; }
+        }
+
         internal static bool TryGetBgiQueueTask(ActionItem action, out string? oneDragon, out string[] groups)
         {
             oneDragon = null;
             groups = [];
-            return action.Kind == ActionKind.Launch
+            return !QuickActionPlan.IsBatch(action) && action.Kind == ActionKind.Launch
                 && string.Equals(Path.GetFileName(action.ExePath?.Trim().Trim('"')),
                     "BetterGI.exe", StringComparison.OrdinalIgnoreCase)
                 && BgiTaskArguments.TryParseNamedTask(action.Arguments, out oneDragon, out groups);

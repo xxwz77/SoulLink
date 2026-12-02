@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.IO.Pipes;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -59,7 +60,8 @@ namespace SoulLink.Services
         {
             try
             {
-                using (var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.None))
+                using (var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.None,
+                    TokenImpersonationLevel.Identification))
                 {
                     pipe.Connect(5000);
 
@@ -103,7 +105,7 @@ namespace SoulLink.Services
         }
 
         /// <summary>服务端：收到请求后交给 handler 处理。</summary>
-        public static async Task ListenAsync(Func<InvokeRequest, Task<IpcResponse>> handler, CancellationToken ct)
+        internal static async Task ListenAsync(Func<InvokeRequest, bool, Task<IpcResponse>> handler, CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
             {
@@ -126,7 +128,8 @@ namespace SoulLink.Services
                                 if (string.IsNullOrWhiteSpace(line)) { IpcLog("server: empty request"); return; }
                                 IpcLog("server: request " + (line!.Length > 200 ? line.Substring(0, 200) : line));
                                 var req = JsonSerializer.Deserialize<InvokeRequest>(line!, Opt) ?? new InvokeRequest();
-                                var resp = await handler(req).ConfigureAwait(false);
+                                bool sameWindowsUser = MatchesServerUser(server);
+                                var resp = await handler(req, sameWindowsUser).ConfigureAwait(false);
                                 IpcLog("server: response ok=" + resp.Ok + " msg=" + resp.Message);
                                 await writer.WriteLineAsync(JsonSerializer.Serialize(resp, Opt)).ConfigureAwait(false);
                                 await writer.FlushAsync().ConfigureAwait(false);
@@ -149,6 +152,24 @@ namespace SoulLink.Services
                     try { await Task.Delay(500, ct).ConfigureAwait(false); } catch { break; }
                 }
             }
+        }
+
+        private static bool MatchesServerUser(NamedPipeServerStream server)
+        {
+            try
+            {
+                using var owner = WindowsIdentity.GetCurrent();
+                string? ownerSid = owner.User?.Value;
+                if (ownerSid == null) return false;
+                bool match = false;
+                server.RunAsClient(() =>
+                {
+                    using var client = WindowsIdentity.GetCurrent(true);
+                    match = client?.User?.Value == ownerSid;
+                });
+                return match;
+            }
+            catch { return false; }
         }
     }
 }

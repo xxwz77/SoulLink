@@ -7,7 +7,13 @@ namespace SoulLink.Services
 {
     // Published after a log chunk finishes. Web and mobile readers never traverse live parser state.
     internal sealed record BgiSessionProgress(int ProcessId, string Group, string Task, string Route, string RouteProgress,
-        string Round, string RunRole, string Eta, string RoundRemain, int PickTotal, BgiLiveActivity Activity);
+        string Round, string RunRole, string Eta, string RoundRemain, int PickTotal, BgiLiveActivity Activity,
+        string ReportedElapsed, DateTime TaskStartedAt, string TimedTaskName)
+    {
+        internal bool MatchesTask(string? runtimeTask)
+            => string.IsNullOrWhiteSpace(runtimeTask) || BgiStatus.TaskNamesMatch(runtimeTask, Task)
+                || BgiStatus.TaskNamesMatch(runtimeTask, TimedTaskName);
+    }
 
     /// <summary>
     /// BGI 日志的**唯一读取者**与**不可变快照**。
