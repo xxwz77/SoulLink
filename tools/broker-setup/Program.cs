@@ -16,28 +16,37 @@ public static class Program
     private static string InstallRoot => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "SoulLinkDev");
     private const uint ScmAll = 0xF003F, ServiceAll = 0xF01FF, ServiceChange = 0x0002;
     private const uint OwnProcess = 0x10, AutoStart = 0x2, ErrorNormal = 0x1;
-    private static string LogPath => Path.Combine(Path.GetTempPath(), "SoulLink-Broker-install-current.log");
-    private static void Log(string text) { try { File.AppendAllText(LogPath, DateTime.Now.ToString("O") + " " + text + Environment.NewLine, new UTF8Encoding(false)); } catch { } }
+    private static void Log(string text) => ApplicationLog.Write("broker-setup", text);
 
     public static int Main(string[] args)
     {
         try
         {
-            File.WriteAllText(LogPath, "", new UTF8Encoding(false));
             // 干跑验证模式：只把源目录的旁挂文件同步到目标目录，不动服务/ACL/固定安装目录。
             // 用于在临时目录里验证复制逻辑与幂等性（不触碰生产环境）。
             if (args.Length == 3 && args[0] == "--sync-runtime")
             {
-                SyncRuntimeFiles(Path.GetFullPath(args[1]), Path.GetFullPath(args[2]));
+                string target = Path.GetFullPath(args[2]);
+                ApplicationLog.Configure(target);
+                SyncRuntimeFiles(Path.GetFullPath(args[1]), target);
                 return 0;
             }
-            if (args.Length == 1 && args[0] == "--uninstall") return Uninstall();
+            if (args.Length == 1 && args[0] == "--uninstall")
+            {
+                ApplicationLog.Configure(InstallRoot);
+                return Uninstall();
+            }
             if (args.Length != 2 || args[0] is not ("--install" or "--update")) return 2;
             string source = Path.GetFullPath(args[1]);
+            string sourceDir = Path.GetDirectoryName(source) ?? "";
+            ApplicationLog.Configure(sourceDir);
+            Log("BEGIN " + args[0]);
             if (args[0] == "--update")
             {
                 if (!IsAdministrator()) return 5;
-                return UpdateExisting(Path.GetDirectoryName(source) ?? "");
+                int result = UpdateExisting(sourceDir);
+                Log("END exit=" + result);
+                return result;
             }
 
             // ★ 2.17.45：不再写死 "SoulLink.exe"。
@@ -55,7 +64,6 @@ public static class Program
             if (!baseName.Equals("SoulLink", StringComparison.OrdinalIgnoreCase)
                 && !baseName.Equals("SoulLink-Stable", StringComparison.OrdinalIgnoreCase)) return 3;
             if (!IsAdministrator()) return 5;
-            string sourceDir = Path.GetDirectoryName(source) ?? "";
             string standaloneBroker = Path.Combine(sourceDir, "SoulLink.Broker.exe");
             string standaloneAgent = Path.Combine(sourceDir, "SoulLink.Agent.exe");
             if (EngineComponentVersions.Read(standaloneBroker, EngineComponentVersions.BrokerFile) == null
@@ -87,7 +95,7 @@ public static class Program
             }
             return 0;
         }
-        catch (Exception ex) { Log("FAILED " + ex); return 1; }
+        catch (Exception ex) { ApplicationLog.WriteCritical("broker-setup", "FAILED " + ex); return 1; }
     }
 
     private static bool IsAdministrator()

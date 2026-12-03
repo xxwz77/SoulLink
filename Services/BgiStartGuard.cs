@@ -151,6 +151,7 @@ namespace SoulLink.Services
                 }
 
                 result.Ok = true;
+                result.ProcessExited = true;
                 result.Message = stopNote + "；已关闭 BGI 且进程已全部退出";
 
                 // 未等到停止确认时，消息里明确标出来（用户在日志/界面上能看见原因）

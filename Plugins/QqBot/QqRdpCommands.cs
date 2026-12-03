@@ -20,7 +20,8 @@ internal sealed class QqRdpCommands
 
     internal async Task<string> ExecuteAsync(QqCommandOwner owner, string command, string arg,
         MessagingTarget[] authorizedTargets, Func<MessagingTarget, bool> isAllowed,
-        Func<string, bool, Func<bool>, CancellationToken, Task<string>> setRdp, CancellationToken ct)
+        Func<string, bool, Func<bool>, CancellationToken, Task<string>> setRdp, CancellationToken ct,
+        bool useScopeTarget = false)
     {
         ct.ThrowIfCancellationRequested();
         var available = authorizedTargets.Where(t => t.Id != QuickActionPlan.PrimaryId).ToArray();
@@ -37,6 +38,11 @@ internal sealed class QqRdpCommands
         if (command is not ("启动RDP" or "注销RDP")) throw new ArgumentException("无法识别 RDP 操作。", nameof(command));
         if (available.Length == 0) return "你在此对话中没有获准操作的 RDP 会话。";
         string send = owner.GroupId == null ? "发送" : "@机器人发送";
+        if (arg.Length == 0 && useScopeTarget)
+        {
+            if (available.Length != 1) return "无法唯一确定已授权的会话。";
+            arg = available[0].Id;
+        }
         if (arg.Length == 0)
         {
             var list = string.Join("\n", available.Select(t => t.Name + " · " + t.Id));

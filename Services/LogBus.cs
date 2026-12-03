@@ -82,6 +82,8 @@ namespace SoulLink.Services
         public static void Write(LogLevel level, string text, string detail = "")
         {
             var e = new LogEntry { Level = level, Text = text, Detail = detail ?? "" };
+            ApplicationLog.WriteAt(new DateTimeOffset(e.Time), "app",
+                $"[{level}] {e.Text}" + (e.HasDetail ? Environment.NewLine + e.Detail : ""));
             App.Current?.Dispatcher?.InvokeAsync(() =>
             {
                 Entries.Insert(0, e);

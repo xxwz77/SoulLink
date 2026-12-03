@@ -127,11 +127,25 @@ try
 
     string script = Path.Combine(temporary, "inert.CMD");
     File.WriteAllText(script, "inert test placeholder");
-    var batchScript = new ActionItem { AccountId = QuickActionPlan.PrimaryId, ExePath = script };
+    Check(ActionService.ResolveProgramPath("CMD") == Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+        "the Windows command interpreter resolves from the system directory");
+    string workingDirectory = Directory.CreateDirectory(Path.Combine(temporary, "working folder")).FullName;
+    var batchScript = new ActionItem
+    {
+        AccountId = QuickActionPlan.PrimaryId, ExePath = script, Arguments = "\"two words\"",
+        WorkingDirectory = $"\"{workingDirectory}\""
+    };
     Check((await ActionService.ExecuteQuickActionAsync(batchScript, cfg, bringToForeground: true)).Ok,
         "a legacy local script uses HiddenBat without asking to focus the interpreter");
-    Expect("direct:77:");
+    Expect("direct:77:\"two words\"");
     ExpectModes(ProgramLaunchMode.HiddenBat);
+    Check(Fixture.LastWorkingDirectory == workingDirectory, "explicit working directory is passed to the selected session");
+    batchScript.WorkingDirectory = Path.Combine(workingDirectory, "missing");
+    var invalidDirectory = await ActionService.ExecuteQuickActionAsync(batchScript, cfg);
+    Check(!invalidDirectory.Ok && invalidDirectory.Message == ActionService.InvalidWorkingDirectory,
+        "invalid working directory fails before dispatch");
+    Expect();
+    batchScript.WorkingDirectory = null;
     batchScript.Kind = ActionKind.Restart;
     Check(!(await ActionService.ExecuteQuickActionAsync(batchScript, cfg, bringToForeground: true)).Ok,
         "a script cannot be restarted as a persistent process");
@@ -173,6 +187,7 @@ namespace SoulLink.Models
         public string Name { get; set; } = "";
         public string ExePath { get; set; } = "";
         public string Arguments { get; set; } = "";
+        public string? WorkingDirectory { get; set; }
         public ActionKind Kind { get; set; }
         public ProgramLaunchMode LaunchMode { get; set; }
         public int DelaySeconds { get; set; }
@@ -234,6 +249,7 @@ namespace SoulLink.Services
         internal static readonly List<string> Calls = [];
         internal static readonly List<ProgramLaunchMode?> LaunchModes = [];
         internal static bool UseDesktopHelper, HelperFails, SubmittedOnly;
+        internal static string LastWorkingDirectory = "";
     }
     internal static class SessionService
     {
@@ -273,14 +289,15 @@ namespace SoulLink.Services
                 string.Equals(Path.GetExtension(path), ".cmd", StringComparison.OrdinalIgnoreCase);
         internal static Task<Result> LaunchAsync(int session, string path, string args,
             string workingDir, CancellationToken ct, string expectedOwnerSid, bool bringToForeground, ProgramLaunchMode? launchMode)
-            => Record(session, args, bringToForeground, launchMode);
+            => Record(session, args, workingDir, bringToForeground, launchMode);
         internal static Task<Result> LaunchQuickActionAsync(int session, string sid, bool primary, string path, string args,
             string dir, CancellationToken ct, Func<bool>? authorize, bool bringToForeground, ProgramLaunchMode? launchMode)
-            => Record(session, args, bringToForeground, launchMode);
-        private static Task<Result> Record(int session, string args, bool bringToForeground, ProgramLaunchMode? launchMode)
+            => Record(session, args, dir, bringToForeground, launchMode);
+        private static Task<Result> Record(int session, string args, string directory, bool bringToForeground, ProgramLaunchMode? launchMode)
         {
             Fixture.Calls.Add($"{(bringToForeground ? "direct-focus" : "direct")}:{session}:{args}");
             Fixture.LaunchModes.Add(launchMode);
+            Fixture.LastWorkingDirectory = directory;
             if (Fixture.SubmittedOnly) return Task.FromResult(new Result(true, 0, "submitted by Explorer", false, "资源管理器"));
             return Task.FromResult(new Result(true, 123, "fake launch", false));
         }

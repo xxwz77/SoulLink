@@ -1711,7 +1711,7 @@ namespace SoulLink.Services
         private static void CloseRunLocked(OpenRun run, string state, string detail, long endMs,
             string srcFile, bool backfilled, bool daySplit = false)
         {
-            // ★★ t74：诊断 —— 记录每次关闭的调用来源，直接写文件（LogBus 不落盘）。
+            // 记录每次关闭的调用来源，用于核对运行记录的结束状态。
             //   用户已多次反馈同一现象，之前靠推断改了 3 次都没改对，这次必须拿到证据。
             try
             {
@@ -1722,14 +1722,13 @@ namespace SoulLink.Services
                     var m = st.GetFrame(fi)?.GetMethod();
                     if (m != null) frames.Add(m.DeclaringType?.Name + "." + m.Name);
                 }
-                string line = DateTime.Now.ToString("HH:mm:ss.fff") + "  CLOSE  " + run.Group
+                string line = "CLOSE  " + run.Group
                     + "  state=" + state
                     + "  start=" + DateTimeOffset.FromUnixTimeMilliseconds(run.StartAtMs).ToLocalTime().ToString("HH:mm:ss")
                     + "  end=" + (endMs > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(endMs).ToLocalTime().ToString("HH:mm:ss") : "0")
                     + "  by=" + string.Join(" <- ", frames)
                     + "  detail=" + detail;
-                string p = Path.Combine(AppContext.BaseDirectory ?? ".", "close-trace.log");
-                File.AppendAllText(p, line + Environment.NewLine);
+                ApplicationLog.Write("run-record-close", line);
             }
             catch { }
             long end = endMs > 0 ? endMs : NowMs();

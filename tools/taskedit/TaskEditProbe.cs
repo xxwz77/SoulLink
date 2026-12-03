@@ -90,7 +90,7 @@ namespace SoulLink.TaskEdit
                 return true;
             }
             _proxy.Rebind(port);
-            Console.WriteLine("[TaskEdit] 上游已切换到 127.0.0.1:" + port + "（主程序重启后复用本实例）");
+            Program.Log("[TaskEdit] 上游已切换到 127.0.0.1:" + port + "（主程序重启后复用本实例）");
             await WriteJsonAsync(ctx, "{\"ok\":true,\"internalPort\":" + port + "}").ConfigureAwait(false);
             return true;
         }

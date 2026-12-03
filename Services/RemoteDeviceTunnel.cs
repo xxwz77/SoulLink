@@ -121,17 +121,19 @@ internal static partial class RemoteDeviceTunnel
 
     private static async Task ReplyAsync(Uri replyUri, string deviceToken, Request request,
         Func<(bool CanLive, bool CanControl)> permissions,
-        CloudStreams cloudStreams, WebHost.OfficialRelayLease localFeatures, bool overloaded, CancellationToken ct)
+        CloudStreams cloudStreams, WebHost.OfficialRelayLease localFeatures, bool overloaded, CancellationToken tunnelLifetime)
     {
+        // A queued workbench job can outlive its reply. Its grant belongs to this control connection.
+        (bool CanLive, bool CanControl) TunnelPermissions() => tunnelLifetime.IsCancellationRequested ? default : permissions();
         try
         {
-            using var reply = await ConnectAsync(replyUri, deviceToken, ct).ConfigureAwait(false);
-            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            using var reply = await ConnectAsync(replyUri, deviceToken, tunnelLifetime).ConfigureAwait(false);
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(tunnelLifetime);
             Task peer = WatchReplyAsync(reply, lifetime);
             try
             {
-                await RespondAsync(reply, request, permissions, cloudStreams, localFeatures, overloaded, lifetime.Token).ConfigureAwait(false);
-                using var closeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                await RespondAsync(reply, request, TunnelPermissions, cloudStreams, localFeatures, overloaded, lifetime.Token).ConfigureAwait(false);
+                using var closeTimeout = CancellationTokenSource.CreateLinkedTokenSource(tunnelLifetime);
                 closeTimeout.CancelAfter(TimeSpan.FromSeconds(2));
                 await reply.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", closeTimeout.Token).ConfigureAwait(false);
                 // Keep the pending receive alive for the relay's close acknowledgement.
@@ -242,7 +244,7 @@ internal static partial class RemoteDeviceTunnel
         }
         if (route.Path == "/api/workbench" || route.Path.StartsWith("/api/workbench/", StringComparison.Ordinal))
         {
-            bool CanWrite() => !ct.IsCancellationRequested && permissions().CanControl;
+            bool CanWrite() => permissions().CanControl;
             if (route.RequiresControl && !CanWrite())
             {
                 await ErrorAsync(reply, 403, "当前账号没有此设备功能的权限。", ct).ConfigureAwait(false);
@@ -251,9 +253,9 @@ internal static partial class RemoteDeviceTunnel
             bool includedControl = false;
             bool CanReadWithControl() => includedControl = CanWrite();
             var result = await WebServer.RemoteWorkbenchAsync(method, route.Path, values, json,
-                method == "GET" ? CanReadWithControl : CanWrite).ConfigureAwait(false);
+                method == "GET" ? CanReadWithControl : CanWrite, ct).ConfigureAwait(false);
             if (includedControl && !CanWrite())
-                result = await WebServer.RemoteWorkbenchAsync(method, route.Path, values, json, () => false).ConfigureAwait(false);
+                result = await WebServer.RemoteWorkbenchAsync(method, route.Path, values, json, () => false, ct).ConfigureAwait(false);
             await SendFeatureJsonAsync(reply, 200, JsonSerializer.SerializeToUtf8Bytes(result), ct).ConfigureAwait(false);
             return;
         }

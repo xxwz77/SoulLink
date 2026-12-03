@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -1202,6 +1203,7 @@ namespace SoulLink.Views
                         Style = (Style)FindResource("InlineTextBox"),
                         VerticalContentAlignment = VerticalAlignment.Center
                     };
+                    AutomationProperties.SetLabeledBy(box, label);
                     box.TextChanged += (_, __) =>
                     {
                         node.Set(p.Key, box.Text ?? "");
@@ -1218,8 +1220,8 @@ namespace SoulLink.Views
                     {
                         var dlg = new Microsoft.Win32.OpenFileDialog
                         {
-                            Title = "选择程序或批处理",
-                            Filter = "程序和批处理 (*.exe;*.bat;*.cmd)|*.exe;*.bat;*.cmd|所有文件 (*.*)|*.*",
+                            Title = "选择程序或脚本",
+                            Filter = "程序和批处理 (*.exe;*.bat;*.cmd)|*.exe;*.bat;*.cmd",
                             CheckFileExists = true
                         };
                         try
@@ -1608,6 +1610,7 @@ namespace SoulLink.Views
                         // ★ 2.17.38：把参数名挂在 Tag 上，图片点选后要回来刷新 X/Y 显示
                         Tag = p.Key
                     };
+                    AutomationProperties.SetLabeledBy(tb, label);
                     tb.TextChanged += (_, __) =>
                     {
                         node.Set(p.Key, tb.Text ?? "");

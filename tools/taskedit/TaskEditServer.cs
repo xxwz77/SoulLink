@@ -60,12 +60,12 @@ namespace SoulLink.TaskEdit
             int port = _config.WebPort;
             if (port <= 0)
             {
-                Console.WriteLine("[TaskEdit] WebPort=0（未启用网页），本服务不启动。");
+                Program.Log("[TaskEdit] WebPort=0（未启用网页），本服务不启动。");
                 return false;
             }
             if (port < 1024 || port > 65535)
             {
-                Console.Error.WriteLine("[TaskEdit] WebPort=" + port + " 不合法：必须是 1024~65535。");
+                Program.Log("[TaskEdit] WebPort=" + port + " 不合法：必须是 1024~65535。", error: true);
                 return false;
             }
 
@@ -80,18 +80,18 @@ namespace SoulLink.TaskEdit
             catch (HttpListenerException ex)
             {
                 try { listener.Close(); } catch { }
-                Console.Error.WriteLine("[TaskEdit] 无法监听端口 " + port + "：" + ex.Message);
+                Program.Log("[TaskEdit] 无法监听端口 " + port + "：" + ex.Message, error: true);
                 if (ex.ErrorCode == 5)
-                    Console.Error.WriteLine("         权限不足：绑定 + 前缀需要管理员权限（或先执行 netsh http add urlacl）。");
+                    Program.Log("         权限不足：绑定 + 前缀需要管理员权限（或先执行 netsh http add urlacl）。", error: true);
                 else
-                    Console.Error.WriteLine("         端口可能已被占用。请在主程序设置里换一个网页端口后重试" +
-                                            "（本服务不会自动换端口：该端口是你端口转发的目标，必须稳定）。");
+                    Program.Log("         端口可能已被占用。请在主程序设置里换一个网页端口后重试" +
+                                "（本服务不会自动换端口：该端口是你端口转发的目标，必须稳定）。", error: true);
                 return false;
             }
             catch (Exception ex)
             {
                 try { listener.Close(); } catch { }
-                Console.Error.WriteLine("[TaskEdit] 监听失败：" + ex.GetType().Name + " " + ex.Message);
+                Program.Log("[TaskEdit] 监听失败：" + ex.GetType().Name + " " + ex.Message, error: true);
                 return false;
             }
 
@@ -100,9 +100,9 @@ namespace SoulLink.TaskEdit
 
             if (ConfigureFirewall && !_relayOnly)
                 try { SoulLink.Services.WebFirewall.EnsureAllowed(port); } catch { }
-            Console.WriteLine("[TaskEdit] 已监听 " + prefix);
-            if (_proxy.HasBackend) Console.WriteLine("[TaskEdit] 反代目标 http://127.0.0.1:" + _config.InternalPort + "/");
-            else Console.WriteLine("[TaskEdit] ⚠ 未收到主程序内部端口：所有代理请求都会返回「主程序未运行」页");
+            Program.Log("[TaskEdit] 已监听 " + prefix);
+            if (_proxy.HasBackend) Program.Log("[TaskEdit] 反代目标 http://127.0.0.1:" + _config.InternalPort + "/");
+            else Program.Log("[TaskEdit] ⚠ 未收到主程序内部端口：所有代理请求都会返回「主程序未运行」页");
             return true;
         }
 
@@ -113,7 +113,7 @@ namespace SoulLink.TaskEdit
             try { _listener?.Close(); } catch { }
             _listener = null;
             if (ConfigureFirewall && !_relayOnly) try { SoulLink.Services.WebFirewall.Remove(_config.WebPort); } catch { }
-            Console.WriteLine("[TaskEdit] 已停止监听。");
+            Program.Log("[TaskEdit] 已停止监听。");
         }
 
         private async Task LoopAsync(HttpListener listener, CancellationToken ct)

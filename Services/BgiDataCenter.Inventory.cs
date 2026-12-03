@@ -40,6 +40,8 @@ public static partial class BgiDataCenter
 
     private const int InventoryFileLimit = 2 * 1024 * 1024;
     private const int InventoryArchiveLimit = 32 * 1024 * 1024;
+    private const string InventoryScannerName = "BackpackScanner";
+    private const string LegacyInventoryScannerName = "背包扫描";
     private const string InventoryArchiveName = "扫描结果历史记录.txt";
     private const int InventoryFollowLimit = 3000;
     private static readonly Lock InventoryFollowGate = new();
@@ -168,11 +170,8 @@ public static partial class BgiDataCenter
         return (accountName, root);
     }
 
-    private static string InventoryDirectory(string root) => Path.Combine(root, "User", "JsScript", "背包扫描", "record");
-
-    private static InventoryFolder[] DiscoverInventory(string root, CancellationToken ct)
+    private static InventoryFolder[] DiscoverInventory(string directory, CancellationToken ct)
     {
-        string directory = InventoryDirectory(root);
         if (!Directory.Exists(directory)) return [];
         RequireInventoryDirectory(directory);
         var options = new EnumerationOptions { RecurseSubdirectories = false, AttributesToSkip = FileAttributes.ReparsePoint };

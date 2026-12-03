@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 #if CHANNEL_BIND
 using System.Windows.Media.Imaging;
@@ -10,11 +11,10 @@ namespace SoulLink.Plugins.Notifications;
 internal sealed class ChannelView : ScrollViewer
 {
     private readonly NotificationChannel module;
-    private readonly StackPanel panel = new() { Margin = new Thickness(16), MaxWidth = 680,
-        HorizontalAlignment = HorizontalAlignment.Left };
+    private readonly StackPanel panel = new();
     private readonly Dictionary<string, Control> inputs = [];
     private readonly TextBlock result = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0,12,0,4) };
-    private readonly StackPanel actions = new() { Orientation = Orientation.Horizontal };
+    private readonly WrapPanel actions = new();
     private CancellationTokenSource? current;
 #if CHANNEL_BIND
     private readonly Image qr = new() { Width = 172, Height = 172, Visibility = Visibility.Collapsed };
@@ -24,26 +24,51 @@ internal sealed class ChannelView : ScrollViewer
     {
         this.module = module;
         VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
-        Content = panel;
-        panel.Children.Add(new TextBlock { Text = ChannelProvider.Name, FontSize = 22,
-            FontWeight = FontWeights.SemiBold, Margin = new Thickness(0,0,0,8) });
-        panel.Children.Add(new TextBlock { Text = "在「消息订阅」勾选事件后，此渠道会推送匹配的通知。",
-            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0,0,0,12) });
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+        SetResourceReference(FontFamilyProperty, "UiFont");
+        SetResourceReference(ForegroundProperty, "TextPrimary");
+        var card = new Border
+        {
+            Child = panel,
+        };
+        card.SetResourceReference(StyleProperty, "DesktopCard");
+        Content = new ModuleSettingsColumns(card, ChannelSetupGuide.Create())
+        {
+            Margin = new Thickness(0, 0, 12, 10),
+            MaxWidth = 1120,
+        };
+        result.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        AutomationProperties.SetLiveSetting(result, AutomationLiveSetting.Polite);
         var saved = module.Settings();
 #if CHANNEL_BIND
         // WeChat supplies all of these values on scan. Keep the refreshed cursor and token out of editable UI.
         panel.Children.Add(qr);
         AddButton("扫码绑定微信", BindAsync);
 #else
+        var optional = new StackPanel();
         foreach (var field in ChannelProvider.Fields)
         {
             var value = saved.GetValueOrDefault(field.Key, field.Default);
             Control input = field.Secret ? new PasswordBox { Password = value } : new TextBox { Text = value };
-            input.MinWidth = 260;
             input.HorizontalContentAlignment = HorizontalAlignment.Left;
-            panel.Children.Add(new Label { Content = field.Label, Target = input, Padding = new Thickness(0,6,0,3) });
-            panel.Children.Add(input);
+            var label = new Label
+            {
+                Content = new TextBlock { Text = field.Label, TextWrapping = TextWrapping.Wrap },
+                Target = input, Padding = new Thickness(0, 8, 0, 4),
+            };
+            label.SetResourceReference(ForegroundProperty, "TextSecondary");
+            AutomationProperties.SetLabeledBy(input, label);
+            var form = field.Required || ShowWithRequiredFields(field.Key) ? panel : optional;
+            form.Children.Add(label);
+            form.Children.Add(input);
             inputs[field.Key] = input;
+        }
+        if (optional.Children.Count > 0)
+        {
+            var options = new Expander { Header = "可选设置", Content = optional, Margin = new Thickness(0, 10, 0, 0) };
+            options.SetResourceReference(StyleProperty, "DesktopExpander");
+            options.SetResourceReference(ForegroundProperty, "TextPrimary");
+            panel.Children.Add(options);
         }
 #if CHANNEL_EDITOR
         AddButton("选择 Discord 推送目标", EditAsync);
@@ -64,6 +89,16 @@ internal sealed class ChannelView : ScrollViewer
         result.Text = module.Status;
     }
 
+    private static bool ShowWithRequiredFields(string key) => ChannelProvider.Id switch
+    {
+        "notify-discord-bot" => key is "channelIds" or "userIds",
+        "notify-email" => key is "username" or "password",
+        "notify-onebot" => key is "userId" or "groupId",
+        "notify-webhook" => key == "sendTo",
+        "notify-xxtui" => key == "channels",
+        _ => false,
+    };
+
     private Dictionary<string,string> ReadFields()
     {
         var fields = module.Settings();
@@ -75,6 +110,7 @@ internal sealed class ChannelView : ScrollViewer
     private void AddButton(string title, Func<CancellationToken,Task> execute)
     {
         var button = new Button { Content = title, Margin = new Thickness(0,12,8,0), Padding = new Thickness(12,5,12,5) };
+        button.SetResourceReference(StyleProperty, "GhostButton");
         actions.Children.Add(button);
         button.Click += async (_, _) =>
         {

@@ -127,6 +127,7 @@ namespace SoulLink.Views
                 _targetAccountId = values.AccountId;
                 UserBox.Text = task.UserText;
                 ExeBox.Text = values.ExePath;
+                WorkingDirectoryBox.Text = values.WorkingDirectory ?? "";
                 DelayBox.Text = values.DelaySeconds.ToString();
                 StopBgiCheck.IsChecked = values.StopBgiFirst;
                 CloseGenshinCheck.IsChecked = values.CloseGenshin;
@@ -154,15 +155,20 @@ namespace SoulLink.Views
             string user = UserBox.Text.Trim();
             var target = MatchAccount(user);
             bool paired = AccountScope.IsLanAgentPaired(target);
+            bool local = RdpSessionOperation.UsesLocalSession(target?.RdpHost, paired);
             var mode = CurrentBgiQueueMode;
+            string path = ExeBox.Text.Trim().Trim('"');
+            string workingDirectory = WorkingDirectoryBox.Text.Trim().Trim('"');
             var values = new ActionItem
             {
                 Id = previous.Values.Id,
                 Name = BuildAutoName("").Trim(),
                 AccountId = paired ? target!.Id : AccountScope.IsPrimaryUser(user, _cfg) || user == PrimaryLabel
                     ? QuickActionPlan.PrimaryId : target?.Id ?? "",
-                ExePath = ExeBox.Text.Trim().Trim('"'),
+                ExePath = local ? ActionService.ResolveProgramPath(path) : path,
                 Arguments = BuildArguments(),
+                WorkingDirectory = local && CurrentKind != ActionKind.Close && mode == BgiQueueMode.Off && workingDirectory.Length > 0
+                    ? workingDirectory : null,
                 Kind = CurrentKind,
                 LaunchMode = paired ? ProgramLaunchMode.Explorer : CurrentLaunchMode,
                 BgiQueueMode = mode,
@@ -437,6 +443,7 @@ namespace SoulLink.Views
             string user = (UserBox.Text ?? "").Trim();
             var acc = MatchAccount(user);
             bool paired = AccountScope.IsLanAgentPaired(acc);
+            bool local = RdpSessionOperation.UsesLocalSession(acc?.RdpHost, paired);
 
             if (paired)
                 UserHint.Text = "在「" + acc!.Caption + "」的局域网代理中执行。请填写目标电脑上已授权的 .exe 完整路径。" +
@@ -456,6 +463,7 @@ namespace SoulLink.Views
 
             var localPickerVisibility = paired ? Visibility.Collapsed : Visibility.Visible;
             PickBgiButton.Visibility = BrowseExeButton.Visibility = PickRunningButton.Visibility = localPickerVisibility;
+            ProgramPathHint.Visibility = local && CurrentKind == ActionKind.Launch ? Visibility.Visible : Visibility.Collapsed;
             if (paired && _newTaskIds.Contains(_tasks[_taskIndex].Values.Id)) StopBgiCheck.IsChecked = false;
             if (paired && (CloseGenshinCheck.IsChecked == true ||
                 CurrentKind == ActionKind.Launch && StopBgiCheck.IsChecked == true))
@@ -465,7 +473,7 @@ namespace SoulLink.Views
             StopWaitBox.IsEnabled = !paired;
             UpdateBgiQueueUi();
             bool batchFile = IsBatchProgram;
-            ProgramLaunchPanel.Visibility = !paired && CurrentKind != ActionKind.Close && CurrentBgiQueueMode == BgiQueueMode.Off
+            ProgramLaunchPanel.Visibility = local && CurrentKind != ActionKind.Close && CurrentBgiQueueMode == BgiQueueMode.Off
                 ? Visibility.Visible : Visibility.Collapsed;
             ProgramLaunchBox.Visibility = batchFile ? Visibility.Collapsed : Visibility.Visible;
             BatchLaunchModeText.Visibility = batchFile ? Visibility.Visible : Visibility.Collapsed;
@@ -499,6 +507,7 @@ namespace SoulLink.Views
             var mode = CurrentBgiQueueMode;
             bool savedCommand = _tasks.Count > 1 || IsPairedTarget || UserBox.Text.Trim() == PrimaryLabel
                 || (mode == BgiQueueMode.Off && CurrentLaunchMode == ProgramLaunchMode.HiddenBat)
+                || (CurrentKind != ActionKind.Close && WorkingDirectoryBox.Text.Trim().Length > 0)
                 || AccountScope.IsPrimaryUser(user, _cfg);
             CopyCmdButton.Visibility = savedCommand || mode == BgiQueueMode.Off ? Visibility.Visible : Visibility.Collapsed;
             string arguments = BuildArguments();
@@ -509,7 +518,7 @@ namespace SoulLink.Views
             }
             else
                 CmdHint.Text = mode == BgiQueueMode.Off
-                    ? CommandBuilder.ForTarget(user, string.IsNullOrWhiteSpace(ExeBox.Text) ? "程序路径" : ExeBox.Text.Trim(),
+                    ? CommandBuilder.ForTarget(user, string.IsNullOrWhiteSpace(ExeBox.Text) ? "程序路径" : ActionService.ResolveProgramPath(ExeBox.Text),
                         CurrentKind, null, arguments)
                     : BgiQueueModePresentation.Label(mode) + " · " + arguments;
         }
@@ -520,6 +529,12 @@ namespace SoulLink.Views
         private void ApplyExistingArgs(string? args)
         {
             string raw = (args ?? "").Trim();
+            if (!IsBgiProgram)
+            {
+                _presetIndex = 4;
+                ArgsBox.Text = raw;
+                return;
+            }
             if (raw.Length == 0)
             {
                 _presetIndex = 0;
@@ -568,6 +583,7 @@ namespace SoulLink.Views
             try
             {
                 PresetCombo.SelectedIndex = Math.Max(0, Math.Min(4, _presetIndex));
+                PresetCombo.Visibility = IsBgiProgram ? Visibility.Visible : Visibility.Collapsed;
 
                 // 索引：0=无参数 1=启动 2=一条龙 3=配置组 4=自定义
                 bool dragon = _presetIndex == 2;
@@ -576,7 +592,11 @@ namespace SoulLink.Views
 
                 if (DragonPickShell != null) DragonPickShell.Visibility = dragon ? Visibility.Visible : Visibility.Collapsed;
                 if (GroupPickShell != null) GroupPickShell.Visibility = group ? Visibility.Visible : Visibility.Collapsed;
-                if (ArgsBox != null) ArgsBox.Visibility = custom ? Visibility.Visible : Visibility.Collapsed;
+                if (ArgsBox != null)
+                {
+                    ArgsBox.Visibility = custom ? Visibility.Visible : Visibility.Collapsed;
+                    ArgsBox.Margin = IsBgiProgram ? new Thickness(8, 0, 0, 0) : new Thickness(0);
+                }
 
                 // ★ 选了一条龙 / 配置组时，"打开/关闭/重启"整块隐藏：
                 //   这两种方式的语义就是"启动"某个任务，不存在关闭或重启的概念。
@@ -734,6 +754,14 @@ namespace SoulLink.Views
         {
             if (_buildingArgs || _loading || !_ready) return;
             ClearError();
+            if (IsBgiProgram != (PresetCombo.Visibility == Visibility.Visible))
+            {
+                _buildingArgs = true;
+                try { ApplyExistingArgs(BuildArguments()); }
+                finally { _buildingArgs = false; }
+                ApplyPresetUi();
+                return;
+            }
             try
             {
                 if (_presetIndex == 2)
@@ -1004,6 +1032,9 @@ namespace SoulLink.Views
 
         private bool IsBatchProgram => SystemLauncher.IsBatchFile(ExeBox.Text.Trim().Trim('"'));
 
+        private bool IsBgiProgram => string.Equals(Path.GetFileName(ExeBox.Text.Trim().Trim('"')), "BetterGI.exe",
+            StringComparison.OrdinalIgnoreCase);
+
         private ProgramLaunchMode CurrentLaunchMode => CurrentKind != ActionKind.Close &&
             (IsBatchProgram || ProgramLaunchBox.SelectedValue is ProgramLaunchMode.HiddenBat)
                 ? ProgramLaunchMode.HiddenBat : ProgramLaunchMode.Explorer;
@@ -1033,13 +1064,12 @@ namespace SoulLink.Views
         private void Browse_Click(object sender, RoutedEventArgs e)
         {
             if (IsPairedTarget) return;
-            bool canBrowseBatch = CurrentKind == ActionKind.Launch &&
-                RdpSessionOperation.UsesLocalSession(MatchAccount(UserBox.Text.Trim())?.RdpHost, false);
+            bool canBrowseBatch = RdpSessionOperation.UsesLocalSession(MatchAccount(UserBox.Text.Trim())?.RdpHost, false);
             var dlg = new Microsoft.Win32.OpenFileDialog
             {
                 Title = canBrowseBatch ? "选择本机程序或批处理脚本" : "选择程序（路径必须在目标用户那边也存在）",
                 Filter = canBrowseBatch
-                    ? "程序和批处理 (*.exe;*.bat;*.cmd)|*.exe;*.bat;*.cmd|程序 (*.exe)|*.exe|批处理 (*.bat;*.cmd)|*.bat;*.cmd|所有文件 (*.*)|*.*"
+                    ? "程序和批处理 (*.exe;*.bat;*.cmd)|*.exe;*.bat;*.cmd|程序 (*.exe)|*.exe|批处理 (*.bat;*.cmd)|*.bat;*.cmd"
                     : "程序 (*.exe)|*.exe|所有文件 (*.*)|*.*",
                 CheckFileExists = false
             };
@@ -1048,11 +1078,14 @@ namespace SoulLink.Views
 
             if (dlg.ShowDialog() == true)
             {
-                if (SystemLauncher.IsBatchFile(dlg.FileName) &&
-                    (!canBrowseBatch || !ActionService.IsLocalBatchPath(dlg.FileName) || !File.Exists(dlg.FileName)))
+                if (SystemLauncher.IsBatchFile(dlg.FileName))
                 {
-                    ShowError("请选择本机磁盘上已存在的批处理脚本，并使用打开动作。");
-                    return;
+                    if (!canBrowseBatch || !ActionService.IsLocalBatchPath(dlg.FileName) || !File.Exists(dlg.FileName))
+                    {
+                        ShowError("请选择本机磁盘上已存在的批处理脚本。");
+                        return;
+                    }
+                    KindOpen.IsChecked = true;
                 }
                 ExeBox.Text = dlg.FileName;
                 if (string.IsNullOrWhiteSpace(NameBox.Text)) { NameBox.Clear(); UpdateHints(); }
@@ -1135,6 +1168,7 @@ namespace SoulLink.Views
                 _result.AccountId = task.AccountId;
                 _result.ExePath = task.ExePath;
                 _result.Arguments = task.Arguments;
+                _result.WorkingDirectory = task.WorkingDirectory;
                 _result.Kind = task.Kind;
                 _result.LaunchMode = task.LaunchMode;
                 _result.BgiQueueMode = task.BgiQueueMode;
@@ -1156,6 +1190,8 @@ namespace SoulLink.Views
             var values = task.Values;
             if (values.ExePath.Length == 0) return "请选择或填写要操作的程序路径。";
             var target = _accounts.FirstOrDefault(account => account.Id == values.AccountId);
+            if (!ActionService.TryResolveWorkingDirectory(values.WorkingDirectory, out _))
+                return ActionService.InvalidWorkingDirectory;
             if (SystemLauncher.IsBatchFile(values.ExePath))
             {
                 if (values.Kind != ActionKind.Launch) return "批处理脚本仅支持打开。关闭或重启时请选择实际运行的程序。";

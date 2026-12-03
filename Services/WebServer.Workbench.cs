@@ -6,8 +6,10 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Threading;
 using SoulLink.Models;
 using SoulLink.Views;
 
@@ -75,17 +77,17 @@ public static partial class WebServer
     }
 
     internal static Task<object> RemoteWorkbenchAsync(string method, string path, IReadOnlyDictionary<string, string> query,
-        JsonElement body, Func<bool> canWrite)
+        JsonElement body, Func<bool> canWrite, CancellationToken requestAborted = default)
     {
         WorkbenchRequest? request = null;
         try { if (method == "POST") request = body.Deserialize<WorkbenchRequest>(WorkbenchJson); }
         catch (JsonException) { return Task.FromResult(WorkbenchError("请求格式无效")); }
         return DispatchWorkbenchAsync(method, path, query.GetValueOrDefault("kind", ""),
-            query.GetValueOrDefault("id", ""), request, canWrite);
+            query.GetValueOrDefault("id", ""), request, canWrite, requestAborted);
     }
 
     private static async Task<object> DispatchWorkbenchAsync(string method, string path, string kind, string id,
-        WorkbenchRequest? request, Func<bool> canWrite)
+        WorkbenchRequest? request, Func<bool> canWrite, CancellationToken requestAborted = default)
     {
         object response = await Application.Current.Dispatcher.InvokeAsync<object>(() => (method, path) switch
         {
@@ -99,7 +101,7 @@ public static partial class WebServer
             ("POST", "/api/workbench/copy") when request != null && canWrite() => WorkbenchCopy(App.Config, request),
             ("POST", _) when request != null => WorkbenchError("当前账号没有此设备功能的权限"),
             _ => WorkbenchError("请求方式不匹配")
-        }).Task.ConfigureAwait(false);
+        }, DispatcherPriority.Normal, requestAborted).Task.ConfigureAwait(false);
         if (response is WorkbenchCopyPreview or WorkbenchCopyResult)
             response = JsonSerializer.SerializeToElement(response, WorkbenchJson);
         return response;
@@ -188,7 +190,7 @@ public static partial class WebServer
                 id = (int)definition.Type,
                 name = definition.Title,
                 kind = (int)definition.Kind,
-                @params = definition.Params.Where(param => param.Key != FlowNodeCatalog.LaunchModeKey).Select(param => new
+                @params = definition.Params.Where(param => param.Key is not (FlowNodeCatalog.LaunchModeKey or FlowNodeCatalog.WorkingDirectoryKey)).Select(param => new
                 {
                     key = param.Key, label = param.Label, @default = param.Default, kind = (int)param.Kind,
                     hint = param.Hint, required = param.Required,
@@ -233,8 +235,8 @@ public static partial class WebServer
 
     private static string WorkbenchActionRevision(ActionItem action, ActionDefinition definition)
         => QuickActionPlan.IsBatch(action)
-            ? WorkbenchRevision(new { action.AccountId, definition, launchModes = action.Steps.Select(step => step.LaunchMode).ToArray() })
-            : WorkbenchRevision(new { definition, action.LaunchMode });
+            ? WorkbenchRevision(new { action.AccountId, definition, launchSettings = action.Steps.Select(step => new { step.LaunchMode, step.WorkingDirectory }).ToArray() })
+            : WorkbenchRevision(new { definition, action.LaunchMode, action.WorkingDirectory });
 
     private static FlowDefinition EditableFlow(AutomationFlow flow)
     {
@@ -303,6 +305,7 @@ public static partial class WebServer
             StopWaitSeconds = input.StopWaitSeconds, BgiQueueMode = input.BgiQueueMode, LegacySchedule = old?.LegacySchedule,
             LaunchMode = old?.LaunchMode ?? ProgramLaunchMode.Explorer
         };
+        if (old != null && SameWorkbenchProgram(action, old)) action.WorkingDirectory = old.WorkingDirectory;
         if (input.Steps is { } steps)
         {
             if (steps.Length == 0) return WorkbenchError("请至少添加一项任务");
@@ -329,6 +332,7 @@ public static partial class WebServer
                 {
                     task.Id = previous.Id;
                     task.LaunchMode = previous.LaunchMode;
+                    if (SameWorkbenchProgram(task, previous)) task.WorkingDirectory = previous.WorkingDirectory;
                     remaining.Remove(previous);
                 }
                 if (task.Name.Length == 0) task.Name = task.Kind switch { ActionKind.Close => "关闭", ActionKind.Restart => "重启", _ => "启动" };
@@ -430,7 +434,7 @@ public static partial class WebServer
                 FlowNodeCatalog.Get(node.Type) == null) ||
             input.Edges.Any(edge => edge == null || edge.From == null || edge.To == null || edge.Branch == null))
             return WorkbenchError("节点或连线格式无效");
-        if (!PreserveWorkbenchLaunchModes(input.Nodes, old, request.AccountId!))
+        if (!PreserveWorkbenchLaunchSettings(input.Nodes, old, request.AccountId!))
             return WorkbenchError("请在电脑端配置流程中的本机批处理。");
         var draft = old == null ? new AutomationFlow { CreatedAt = DateTime.Now } : FlowEdits.DraftOf(old);
         if (name != draft.DisplayName) draft.AutoName = false;
@@ -454,19 +458,24 @@ public static partial class WebServer
         return new { ok = true, id = draft.Id, message = "自动化已保存" };
     }
 
-    private static bool PreserveWorkbenchLaunchModes(List<FlowNode> nodes, AutomationFlow? old, string accountId)
+    private static bool PreserveWorkbenchLaunchSettings(List<FlowNode> nodes, AutomationFlow? old, string accountId)
     {
         foreach (var node in nodes)
         {
             var previous = old?.Nodes.FirstOrDefault(item => item.Id == node.Id && item.Type == node.Type);
+            bool sameProgram = node.Type == FlowNodeType.ActLaunchProcess && previous != null &&
+                old!.AccountId == accountId && previous.Get("user") == node.Get("user") &&
+                string.Equals(previous.Get("path").Trim().Trim('"'), node.Get("path").Trim().Trim('"'), StringComparison.OrdinalIgnoreCase);
             if (node.Type == FlowNodeType.ActLaunchProcess && SystemLauncher.IsBatchFile(node.Get("path")) &&
-                (previous == null || old!.AccountId != accountId || previous.Get("user") != node.Get("user") ||
-                    !string.Equals(previous.Get("path").Trim().Trim('"'), node.Get("path").Trim().Trim('"'), StringComparison.OrdinalIgnoreCase) ||
-                    previous.Get("args") != node.Get("args"))) return false;
+                (!sameProgram || previous!.Get("args") != node.Get("args"))) return false;
 
             string mode = previous?.Get(FlowNodeCatalog.LaunchModeKey) ?? "";
             if (mode.Length == 0) node.Params?.Remove(FlowNodeCatalog.LaunchModeKey);
             else node.Set(FlowNodeCatalog.LaunchModeKey, mode);
+
+            string directory = sameProgram ? previous!.Get(FlowNodeCatalog.WorkingDirectoryKey) : "";
+            if (directory.Length == 0) node.Params?.Remove(FlowNodeCatalog.WorkingDirectoryKey);
+            else node.Set(FlowNodeCatalog.WorkingDirectoryKey, directory);
         }
         return true;
     }

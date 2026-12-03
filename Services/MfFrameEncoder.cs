@@ -241,7 +241,7 @@ namespace SoulLink.Services
         /// <summary>ICodecAPI SetValue 失败静默降级日志（进 temp 文件，不刷 UI）。</summary>
         private static void LogCodecApi(string msg)
         {
-            try { AsyncLog.Append(Path.Combine(Path.GetTempPath(), "soullink-mf-encoder.log"), DateTime.Now.ToString("HH:mm:ss.fff") + "  " + msg + Environment.NewLine); }
+            try { ApplicationLog.Write("mf-encoder", msg); }
             catch { }
         }
 
@@ -430,8 +430,7 @@ namespace SoulLink.Services
             catch (Exception ex)
             {
                 LastError = ex.GetType().Name + "：" + ex.Message;
-                AsyncLog.Append(Path.Combine(Path.GetTempPath(), "soullink-mf-encoder.log"),
-                    DateTime.Now.ToString("HH:mm:ss.fff") + "  Encode 失败: " + ex + Environment.NewLine);
+                ApplicationLog.Write("mf-encoder", "Encode 失败: " + ex);
                 throw;
             }
         }

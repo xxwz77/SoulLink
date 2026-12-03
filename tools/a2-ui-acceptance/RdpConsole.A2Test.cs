@@ -1297,10 +1297,7 @@ namespace SoulLink.Controls
             try
             {
                 if (!VerboseLog && !IsImportant(message)) return;
-                // 按日期分文件：rdp-debug-20261116.log
-                AsyncLog.Append(
-                    ConfigStore.DailyLogPath("rdp-debug"),
-                    DateTime.Now.ToString("HH:mm:ss.fff") + "  " + message + Environment.NewLine);
+                ApplicationLog.Write("rdp-debug", message);
             }
             catch { }
         }

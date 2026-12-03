@@ -27,6 +27,8 @@ internal sealed class TimeCalibrationView : UserControl
     internal TimeCalibrationView(TimeCalibrationPlugin plugin)
     {
         _plugin = plugin;
+        SetResourceReference(ForegroundProperty, "TextPrimary");
+        SetResourceReference(FontFamilyProperty, "UiFont");
         var panel = new StackPanel { MaxWidth = 620, HorizontalAlignment = HorizontalAlignment.Left };
         Content = new ScrollViewer
         {
@@ -47,6 +49,7 @@ internal sealed class TimeCalibrationView : UserControl
         panel.Children.Add(Field("授时源", _source));
 
         _automatic.Margin = new Thickness(0, 14, 0, 0);
+        _automatic.SetResourceReference(StyleProperty, "GlassCheckBox");
         panel.Children.Add(_automatic);
         _mode.Items.Add(new ComboBoxItem { Tag = TimeCalibrationMode.Daily, Content = "每天固定时间" });
         _mode.Items.Add(new ComboBoxItem { Tag = TimeCalibrationMode.Interval, Content = "按时间间隔" });

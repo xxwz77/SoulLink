@@ -331,14 +331,12 @@ namespace SoulLink.Services
             if (!SoulLink.Controls.RdpConsole.VerboseLog) return;
             try
             {
-                string text = DateTime.Now.ToString("HH:mm:ss.fff") + " [" + _diagnosticName + "] " + stage
+                string text = "[" + _diagnosticName + "] " + stage
                     + " requested=" + _requested + " visible=" + IsVisible
                     + " ownerActive=" + _owner.IsActive + " ownerVisible=" + _owner.IsVisible
                     + " anchorVisible=" + _anchor.IsVisible + " anchorLoaded=" + _anchor.IsLoaded
                     + (stack ? "\n" + Environment.StackTrace : "");
-                string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "SoulLink-Overlay-Diagnostics");
-                System.IO.Directory.CreateDirectory(dir);
-                System.IO.File.AppendAllText(System.IO.Path.Combine(dir, "overlay-window.log"), text + Environment.NewLine);
+                ApplicationLog.Write("overlay-window", text);
             }
             catch { }
         }

@@ -75,7 +75,7 @@ public static class PrimarySessionRemote
                 throw new InvalidOperationException("本机远控已在运行。");
 
             var settings = App.Config.Settings;
-            SessionRecorder.UpdateCaptureMode(settings.CaptureMode);
+            SessionRecorder.UpdateCaptureMode(settings.CaptureMode, capturePrimaryDisplay: true);
             SessionRecorder.UpdateVideoParameters(settings.VideoBitrateKbps, settings.NvencPreset,
                 settings.VbvBufferIncreasePercent, settings.StreamFps, settings.RecordFps);
             string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));

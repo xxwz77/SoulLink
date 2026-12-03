@@ -214,10 +214,11 @@ internal sealed class LanAgentStatus(string directory, string filename)
     internal void Set(string message)
     {
         if (_lastMessage == message) return;
+        Services.ApplicationLog.Write("lan", message);
+        _lastMessage = message;
         try
         {
             File.WriteAllText(Path.Combine(directory, filename), $"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}\r\n{message}\r\n");
-            _lastMessage = message;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }

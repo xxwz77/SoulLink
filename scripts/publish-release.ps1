@@ -50,6 +50,11 @@ function Copy-Required([string]$Source, [string]$Target) {
     Copy-Item -LiteralPath $Source -Destination $Target
 }
 
+function Compress-ReleaseArchive([string]$Stage, [string]$Destination) {
+    $entries = @(Get-ChildItem -LiteralPath $Stage | Where-Object Name -ne 'LOG')
+    Compress-Archive -LiteralPath $entries.FullName -DestinationPath $Destination -CompressionLevel Optimal -Force
+}
+
 function Assert-Version([string]$Path, [string]$Name, [string]$Version) {
     $info = (Get-Item -LiteralPath $Path).VersionInfo
     if ($info.OriginalFilename -cne "$Name.dll" -or $info.FileVersion -cne "$Version.0") {
@@ -132,6 +137,13 @@ try {
     Copy-Required "$built/broker-setup/SoulLink.BrokerSetup.exe" "$core/tools"
     Copy-Required "$built/agent/SoulLink.Agent.exe" $agent
     Copy-Required "$built/agent/SoulLink.Agent.version" $agent
+    $manualAgent = Join-Path $agent '手动代理'
+    New-Item -ItemType Directory -Path $manualAgent | Out-Null
+    Copy-Required "$built/agent/SoulLink.Agent.exe" $manualAgent
+    Copy-Required "$built/agent/SoulLink.Agent.version" $manualAgent
+    Copy-Required 'docs/manual-agent.txt' (Join-Path $manualAgent '使用说明.txt')
+    Copy-Required 'scripts/check-lan-agent.cmd' (Join-Path $manualAgent '检查连接.cmd')
+    Copy-Required 'THIRD-PARTY-NOTICES.txt' $manualAgent
     Copy-Required "$built/broker/SoulLink.Broker.exe" $broker
 
     $assets = [ordered]@{
@@ -140,13 +152,12 @@ try {
         "broker-$brokerVersion.zip" = $broker
     }
     foreach ($name in $assets.Keys) {
-        $target = Join-Path $output $name
-        Compress-Archive -Path "$($assets[$name])/*" -DestinationPath $target -CompressionLevel Optimal -Force
+        Compress-ReleaseArchive $assets[$name] (Join-Path $output $name)
     }
 
-    Get-ChildItem -LiteralPath $agent, $broker -File | Copy-Item -Destination $core
+    Get-ChildItem -LiteralPath $agent, $broker | Copy-Item -Destination $core -Recurse
     $full = "SoulLink-$version-win-x64.zip"
-    Compress-Archive -Path "$core/*" -DestinationPath (Join-Path $output $full) -CompressionLevel Optimal -Force
+    Compress-ReleaseArchive $core (Join-Path $output $full)
     foreach ($name in @($assets.Keys) + $full) {
         $file = Get-Item -LiteralPath (Join-Path $output $name)
         Write-Host "$($file.Name)  $($file.Length) bytes"

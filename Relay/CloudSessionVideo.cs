@@ -518,7 +518,7 @@ internal static class CloudSessionVideo
     private static IScreenCapture CreateCapture()
     {
 #if WGC
-        try { return new WgcCapture(reuseUnchangedBgra: true); }
+        try { return SessionRecorder.CreateWgcCapture(reuseUnchangedBgra: true); }
         catch (Exception error) { RelayAgent.LogQuiet("[cloud-video] WGC: " + error.Message); }
 #endif
         return new BitBltCapture(reuseBgraBuffer: true);

@@ -16,23 +16,19 @@ namespace SoulLink.Services
     public static class BrokerService
     {
         internal static void Trace(string stage, string detail = "")
-        {
-            try
-            {
-                Directory.CreateDirectory(BrokerInstall.Root);
-                File.AppendAllText(Path.Combine(BrokerInstall.Root, "broker.log"), DateTime.Now.ToString("O") + " " + stage + " " + detail + Environment.NewLine, new UTF8Encoding(false));
-            }
-            catch { }
-        }
+            => ApplicationLog.Write("service", stage + " " + detail);
 
         public static async Task RunAsync(CancellationToken ct)
         {
-            Trace("START", "broker entry");
             using (var identity = WindowsIdentity.GetCurrent())
             {
                 var self = new BrokerSecurity.ProcessIdentity { Sid = identity.User?.Value ?? "", SessionId = System.Diagnostics.Process.GetCurrentProcess().SessionId };
                 if (self.SessionId != 0 || self.Sid != "S-1-5-18")
                     throw new InvalidOperationException("Broker 只能以会话 0 的 LocalSystem 运行");
+                // The LocalSystem service only writes to its own protected installation. The desktop imports these logs.
+                ApplicationLog.Configure(BrokerInstall.Root);
+                ApplicationLog.ConfigureProcess("broker");
+                Trace("START", "broker entry");
                 Trace("IDENTITY", self.Sid + " session=" + self.SessionId);
             }
             var builder = Host.CreateApplicationBuilder();
@@ -159,8 +155,6 @@ namespace SoulLink.Services
                 catch (Exception ex)
                 {
                     response = BrokerProtocol.Fail(ex is UnauthorizedAccessException ? "CLIENT_DENIED" : "BROKER_ERROR", ex.Message);
-                    // ★ t16（T7b）：Broker 是无 UI 服务，只落 broker.log；LogBus 是 WPF（System.Windows.Media）
-                    //   在这里本就只会写进 UI 日志总线（服务进程无 UI，等于白写）。改成 Trace 落盘并去掉重复行。
                     Trace("REQUEST_ERROR", response.Code + " " + response.Message);
                 }
                 // 错误在关闭前尽力返回；不会把异常当作已启动。

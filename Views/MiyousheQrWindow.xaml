@@ -3,7 +3,8 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="米游社扫码登录" Width="460" SizeToContent="Height"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
-        FontFamily="{StaticResource UiFont}">
+        FontFamily="{DynamicResource UiFont}" Background="{DynamicResource WindowBackground}"
+        Foreground="{DynamicResource TextPrimary}">
     <StackPanel Margin="20">
         <TextBlock x:Name="AccountText" FontSize="13" FontWeight="SemiBold"
                    Foreground="{DynamicResource TextPrimary}" />

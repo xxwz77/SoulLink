@@ -13,6 +13,7 @@ namespace SoulLink.Agent
         {
             try
             {
+                Services.ApplicationLog.ConfigureProcess("agent", useHostRoot: true);
                 if ((args == null || args.Length == 0)
                     && string.Equals(Path.GetFileNameWithoutExtension(Environment.ProcessPath ?? ""),
                         "SoulLink.Agent", StringComparison.OrdinalIgnoreCase))
@@ -82,13 +83,7 @@ namespace SoulLink.Agent
             }
             catch (Exception ex)
             {
-                try
-                {
-                    File.WriteAllText(
-                        Path.Combine(Path.GetTempPath(), "soullink-agent-crash.log"),
-                        ex.ToString());
-                }
-                catch { }
+                Services.ApplicationLog.WriteCritical("crash", ex.ToString());
                 return 1;
             }
         }

@@ -233,12 +233,7 @@ namespace SoulLink.Relay
         {
             Log(message);
             // 请求级错误很少，允许同步落盘；异步队列未及时排空也不能丢失根因。
-            try
-            {
-                File.AppendAllText(Path.Combine(Path.GetTempPath(), "soullink-agent-web-error.log"),
-                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + message + Environment.NewLine);
-            }
-            catch { }
+            SoulLink.Services.ApplicationLog.WriteCritical("web-error", message);
         }
 
         private static string DescribeFailure(Exception ex)
@@ -773,7 +768,8 @@ namespace SoulLink.Relay
                 else
                 {
                     lock (LoopbackInputGate)
-                        response = access.Available() ? ExecuteInput(body) : new { ok = false, error = "主会话远控已停止。" };
+                        response = access.Available() ? ExecuteInput(body, capturePrimaryDisplay: true)
+                            : new { ok = false, error = "主会话远控已停止。" };
                 }
                 await WriteJson(ctx, response).ConfigureAwait(false);
             }
@@ -787,7 +783,7 @@ namespace SoulLink.Relay
         /// 把一条输入指令的 JSON 文本解析并执行，返回给客户端的结果对象（HTTP 与 WebSocket 共用）。
         /// 返回 { ok, error } 匿名对象；调用方（WriteJson / WebSocket 文本回写）负责序列化。
         /// </summary>
-        private static object ExecuteInput(string body)
+        private static object ExecuteInput(string body, bool capturePrimaryDisplay = false)
         {
             if (!SessionRecorder.RemoteControlEnabled) return new { ok = false, error = "网页远控已关闭" };
             var dto = System.Text.Json.JsonSerializer.Deserialize<InputDto>(body,
@@ -798,14 +794,7 @@ namespace SoulLink.Relay
             //   网页 norm() 按抓屏帧（canvas 物理分辨率）归一化到 [0,1]，agent 必须用同一基准反算。
             //   旧实现用 GetSystemMetrics(0/1)（主屏宽高）+ clamp 到主屏，当抓屏后端尺寸/原点 ≠ 主屏时
             //   （DDA 抓第一个枚举输出、WGC 抓前台窗口、多屏主屏原点非 0,0）落点必偏、副屏永远点不到。
-            int w, h, ox, oy;
-            if (!SessionRecorder.TryGetCaptureGeometry(out w, out h, out ox, out oy))
-            {
-                // 兜底：尚未出帧 / 几何未知 → 回退主屏尺寸、原点 (0,0)（等价旧行为，仅保证不 NRE）
-                w = Math.Max(1, GetSystemMetrics(0));
-                h = Math.Max(1, GetSystemMetrics(1));
-                ox = 0; oy = 0;
-            }
+            GetInputGeometry(capturePrimaryDisplay, out int w, out int h, out int ox, out int oy);
             bool hasX = dto.x >= 0;
             bool hasY = dto.y >= 0;
             int px = hasX ? ox + (int)Math.Round(dto.x * w) : ox;
@@ -871,13 +860,7 @@ namespace SoulLink.Relay
             //     nx/ny = 相对抓屏矩形的归一化坐标（与前端 norm() 同一基准）；
             //     visible = 光标是否在抓屏区域内。
             //   ★ 必须在执行完注入之后再读（读到的是注入后的新位置），否则回显永远慢一拍。
-            int cw, ch, cox, coy;
-            if (!SessionRecorder.TryGetCaptureGeometry(out cw, out ch, out cox, out coy))
-            {
-                cw = Math.Max(1, GetSystemMetrics(0));
-                ch = Math.Max(1, GetSystemMetrics(1));
-                cox = 0; coy = 0;
-            }
+            GetInputGeometry(capturePrimaryDisplay, out int cw, out int ch, out int cox, out int coy);
             object cursorInfo = CursorEcho(cw, ch, cox, coy);
             // ★★ FIX-2026-11-24（KEYBOARD-TOGGLE-SYNC）：keystate / keysync 需要把
             //   「读到的三锁状态」回给调用方，而通用响应只带 ok/error/cursor。
@@ -893,6 +876,17 @@ namespace SoulLink.Relay
                     mask = resp.Info                 // "mask=3"
                 };
             return new { ok = resp.Ok, error = resp.Ok ? null : resp.Message, cursor = cursorInfo };
+        }
+
+        private static void GetInputGeometry(bool capturePrimaryDisplay, out int width, out int height, out int x, out int y)
+        {
+            // 主会话的中转编码有独立的帧管线。按双方使用的主显示器归一化，不依赖本地直播是否已出帧。
+            bool known = capturePrimaryDisplay ? BitBltCapture.TryGetPrimaryMonitorGeometry(out width, out height, out x, out y)
+                : SessionRecorder.TryGetCaptureGeometry(out width, out height, out x, out y);
+            if (known) return;
+            width = Math.Max(1, GetSystemMetrics(0));
+            height = Math.Max(1, GetSystemMetrics(1));
+            x = y = 0;
         }
 
         /// <summary>

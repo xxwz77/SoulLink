@@ -5,6 +5,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Windows.Forms;
+using SoulLink.Services;
 
 namespace SoulLink.Updater
 {
@@ -45,16 +46,17 @@ namespace SoulLink.Updater
 
             if (string.IsNullOrWhiteSpace(rootDir) || string.IsNullOrWhiteSpace(package))
                 return ShowError("更新参数不完整，无法继续。");
-            if (!File.Exists(package))
-                return ShowError("找不到已下载的更新包。");
-
             rootDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootDir));
             if (!Directory.Exists(rootDir))
                 return ShowError("找不到程序安装目录。");
+            ApplicationLog.Configure(rootDir);
+            if (!File.Exists(package))
+                return ShowError("找不到已下载的更新包。");
             if (Path.GetFileName(exeName) != exeName || exeName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
                 || !exeName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                 return ShowError("无法识别要更新的程序文件。");
 
+            ApplicationLog.Write("updater", $"开始更新 {exeName}。");
             if (!int.TryParse(pidText, out int pid) || pid <= 0 || !WaitForExit(pid, TimeSpan.FromSeconds(30)))
                 return ShowError("SoulLink 尚未退出，请关闭主程序后重新检查更新。");
 
@@ -85,6 +87,7 @@ namespace SoulLink.Updater
                 string mainExe = Path.Combine(rootDir, exeName);
                 using var restarted = Process.Start(UpdateRestartContext.CreateMainStartInfo(mainExe, rootDir));
                 if (restarted == null) throw new IOException("无法启动更新后的 SoulLink。");
+                ApplicationLog.Write("updater", $"已完成更新并启动 {exeName}。");
             }
             catch (Exception ex)
             {
@@ -131,7 +134,10 @@ namespace SoulLink.Updater
                             File.Delete(destination);
                             if (backup != null) File.Move(backup, destination);
                         }
-                        catch { }
+                        catch (Exception error)
+                        {
+                            ApplicationLog.Write("updater", $"无法回滚 {Path.GetRelativePath(rootDir, destination)}：{error.Message}");
+                        }
                     }
                     throw;
                 }
@@ -149,6 +155,7 @@ namespace SoulLink.Updater
                 Path.Combine(rootDir, "config.json"),
                 Path.Combine(rootDir, "config.portable.json")
             };
+            string logDirectory = Path.Combine(rootDir, "LOG");
             string? selectedData = GetProtectedPath("SOULLINK_DATA_DIR");
             string? selectedConfig = GetProtectedPath("SOULLINK_CONFIG");
             if (selectedData != null) protectedPaths.Add(selectedData);
@@ -160,6 +167,8 @@ namespace SoulLink.Updater
                 string destination = Path.Combine(rootDir, relative.Equals("SoulLink.exe", StringComparison.OrdinalIgnoreCase)
                     ? exeName : relative);
                 bool isDirectory = Directory.Exists(source);
+                if (IsWithin(destination, logDirectory))
+                    throw new IOException("更新包尝试覆盖运行日志，已取消安装。");
                 if (protectedPaths.Any(path => IsWithin(destination, path) || !isDirectory && IsWithin(path, destination)))
                     throw new IOException("更新包尝试覆盖用户数据，已取消安装。");
 
@@ -210,6 +219,7 @@ namespace SoulLink.Updater
 
         private static int ShowError(string message)
         {
+            ApplicationLog.Write("updater", message);
             MessageBox.Show(message, "SoulLink 更新",
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return 1;

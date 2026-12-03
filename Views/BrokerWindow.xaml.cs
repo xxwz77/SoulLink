@@ -130,9 +130,8 @@ namespace SoulLink.Views
             }
             catch (Exception ex)
             {
-                string log = Path.Combine(Path.GetTempPath(), "SoulLink-Broker-install-current.log");
-                string text = File.Exists(log) ? File.ReadAllText(log) : "没有本次安装日志。";
-                Show("操作未完成", ex.Message, "日志：" + log + "\n" + text, false);
+                Services.ApplicationLog.Write("broker-setup", "安装未完成：" + ex.Message);
+                Show("操作未完成", ex.Message, "可在设置中打开日志文件夹查看安装日志。", false);
             }
             finally
             {

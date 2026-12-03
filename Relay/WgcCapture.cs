@@ -31,7 +31,7 @@ namespace SoulLink.Relay
     ///   · CreateForWindow 优先，CreateForMonitor 降级；运行时失败也降级。
     ///   · 生命周期：引用计数 = 观众数 + (录制?1:0)，归零后 30 秒宽限再停。
     /// </summary>
-    internal sealed class WgcCapture(bool reuseUnchangedBgra = false) : IScreenCapture, IDisposable
+    internal sealed class WgcCapture(bool reuseUnchangedBgra = false, bool capturePrimaryDisplay = false) : IScreenCapture, IDisposable
     {
         public string Name => "WGC";
 
@@ -58,9 +58,9 @@ namespace SoulLink.Relay
                 x = r.Left; y = r.Top;
                 return true;
             }
-            // monitor 降级：DisplayId(0) 即主显示器，取其 rcMonitor 虚拟坐标
             var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
-            if (!GetMonitorInfo(MonitorFromPoint(new POINT { X = 0, Y = 0 }, MONITOR_DEFAULTTOPRIMARY), ref info)) return false;
+            var monitor = _monitor != IntPtr.Zero ? _monitor : MonitorFromPoint(default, MONITOR_DEFAULTTOPRIMARY);
+            if (!GetMonitorInfo(monitor, ref info)) return false;
             x = info.rcMonitor.Left; y = info.rcMonitor.Top;
             return true;
         }
@@ -104,6 +104,7 @@ namespace SoulLink.Relay
         // ★ B：帧池真实尺寸（item.Size，非 ContentSize）
         private Windows.Graphics.SizeInt32 _poolSize;
         private IntPtr _hWnd;               // 捕获目标窗口句柄（monitor 降级时为 0，跳过 IsIconic 保护）
+        private IntPtr _monitor;
 
         // 消费侧串行化（单飞闸门）：CaptureBgra/CaptureJpeg 与 Stop 销毁 _gpuTexture 互斥
         private readonly object _captureGate = new();
@@ -195,13 +196,11 @@ namespace SoulLink.Relay
             _winrtDevice = WinRT.ComWrappersSupport.CreateRcwForComObject<Windows.Graphics.DirectX.Direct3D11.IDirect3DDevice>(winrtPtr);
             Marshal.Release(winrtPtr); // CreateRcwForComObject 已取得自己的引用
 
-            // CreateForWindow 优先，CreateForMonitor 降级
-            IntPtr hwnd = GetForegroundWindow();
-            var item = TryCreateFromWindowId(hwnd);
-            if (item == null) { item = TryCreateFromMonitor(); hwnd = IntPtr.Zero; }
-            if (item == null) throw new InvalidOperationException("无捕获目标");
+            var item = CreateCaptureItem(out var window, out var monitor)
+                ?? throw new InvalidOperationException("无捕获目标");
             _captureItem = item;
-            _hWnd = hwnd;
+            _hWnd = window;
+            _monitor = monitor;
 
             // 帧池必须与捕获目标的实际尺寸一致；前台窗口小于整屏时用整屏会产生空帧/黑帧。
             int w = item.Size.Width, h = item.Size.Height;
@@ -289,6 +288,7 @@ namespace SoulLink.Relay
             try { _device?.Dispose(); } catch { }
             _context = null; _device = null;
             _captureItem = null;
+            _monitor = IntPtr.Zero;
         }
 
         private void StopOnPumpThread()
@@ -303,6 +303,41 @@ namespace SoulLink.Relay
             if (hwnd == IntPtr.Zero) return null;
             try { return Windows.Graphics.Capture.GraphicsCaptureItem.TryCreateFromWindowId(new Windows.UI.WindowId((ulong)hwnd)); }
             catch { return null; }
+        }
+
+        private Windows.Graphics.Capture.GraphicsCaptureItem? CreateCaptureItem(out IntPtr window, out IntPtr monitor)
+        {
+            window = IntPtr.Zero;
+            monitor = IntPtr.Zero;
+            if (capturePrimaryDisplay)
+            {
+                monitor = MonitorFromPoint(default, MONITOR_DEFAULTTOPRIMARY);
+                return monitor == IntPtr.Zero ? null : CreateForMonitor(monitor);
+            }
+
+            window = GetForegroundWindow();
+            var item = TryCreateFromWindowId(window);
+            if (item != null) return item;
+            window = IntPtr.Zero;
+            return TryCreateFromMonitor();
+        }
+
+        [ComImport, Guid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IGraphicsCaptureItemInterop
+        {
+            IntPtr CreateForWindow(IntPtr window, in Guid iid);
+            IntPtr CreateForMonitor(IntPtr monitor, in Guid iid);
+        }
+
+        private static Windows.Graphics.Capture.GraphicsCaptureItem CreateForMonitor(IntPtr monitor)
+        {
+            using var factory = WinRT.ActivationFactory.Get("Windows.Graphics.Capture.GraphicsCaptureItem",
+                typeof(IGraphicsCaptureItemInterop).GUID);
+            var interop = (IGraphicsCaptureItemInterop)Marshal.GetObjectForIUnknown(factory.ThisPtr);
+            var item = interop.CreateForMonitor(monitor, new Guid("79C3F95B-31F7-4EC2-A464-632EF5D30760"));
+            try { return WinRT.ComWrappersSupport.CreateRcwForComObject<Windows.Graphics.Capture.GraphicsCaptureItem>(item); }
+            finally { Marshal.Release(item); }
         }
 
         private static Windows.Graphics.Capture.GraphicsCaptureItem? TryCreateFromMonitor()
@@ -380,6 +415,7 @@ namespace SoulLink.Relay
         public bool TryCaptureBgraTexture(out IntPtr sharedHandle, out int width, out int height)
         {
             sharedHandle = IntPtr.Zero; width = 0; height = 0;
+            ReopenChangedPrimaryMonitor();
             if (!_running) return false;
             lock (_captureGate)
             {
@@ -423,6 +459,7 @@ namespace SoulLink.Relay
         private byte[]? ConsumeBgra(bool ensureRunning, out int width, out int height)
         {
             width = 0; height = 0;
+            ReopenChangedPrimaryMonitor();
             if (ensureRunning && !_running) AddRef();
             if (!_running) return null;
 
@@ -464,6 +501,13 @@ namespace SoulLink.Relay
                 }
                 return bgra;
             }
+        }
+
+        private void ReopenChangedPrimaryMonitor()
+        {
+            if (!capturePrimaryDisplay || !_running || _monitor == MonitorFromPoint(default, MONITOR_DEFAULTTOPRIMARY)) return;
+            Stop();
+            Start();
         }
 
         /// <summary>
@@ -638,7 +682,7 @@ namespace SoulLink.Relay
                 if (ch < 0) return null;
                 var winrtDev = WinRT.ComWrappersSupport.CreateRcwForComObject<Windows.Graphics.DirectX.Direct3D11.IDirect3DDevice>(winrtPtr);
 
-                var item = TryCreateFromWindowId(GetForegroundWindow()) ?? TryCreateFromMonitor();
+                var item = CreateCaptureItem(out _, out _);
                 if (item == null) return null;
 
                 int w = item.Size.Width, h = item.Size.Height;

@@ -13,8 +13,7 @@
 // 行为边界（与 Yomori 一致——只观测不动进程）：
 //   发现假死：写日志 + NtQuerySystemInformation 线程快照 + 假死持续>90s 抓一次全内存 dump
 //             （cooldown 10min，防磁盘写满）。**绝不杀/重启主程序**（救援交给 sl-rescue 人工决策）。
-//   日志：%ProgramData%SoulLinkwatchdogwatchdog.log（5MB 截断保留末尾）——
-//             不写 exe 同级：安装目录标准用户无写权限（Yomori 实测踩坑，静默失败一行不留）。
+//   文本诊断写入主程序安装目录的 LOG，内存转储保存在 ProgramData。
 // ============================================================================
 using System;
 using System.Diagnostics;
@@ -24,6 +23,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using SoulLink.Services;
 
 namespace SoulLink.Watchdog;
 
@@ -74,15 +74,8 @@ public static class Program
     private const string TargetProcessName = "SoulLink";                        // 不含 .exe
     private const string StartupIndicator = "SoulLink.exe";                     // 排除 Updater/Agent/Watchdog 自身
 
-    // ── 数据目录（ProgramData，标准用户可写）──────────────────────────
-    private static readonly string DataDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "SoulLink", "watchdog");
-    private const string WatchdogLogName = "watchdog.log";
-    private const string DumpDirName = "crashdumps";
-    private const long MaxLogBytes = 5 * 1024 * 1024;
-
-    private static readonly object Gate = new();
-    private static StreamWriter _log;   // null = 未打开（disable nullable 下用 null 初始化）
+    private static readonly string DumpDirectory = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "SoulLink", "watchdog", "crashdumps");
 
     private static int _consecutiveFailures;
     private static bool _reported;
@@ -93,6 +86,9 @@ public static class Program
     public static int Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        if (directory.Name.Equals("tools", StringComparison.OrdinalIgnoreCase) && directory.Parent is { } root)
+            ApplicationLog.Configure(root.FullName);
         bool once = args.Contains("--once", StringComparer.OrdinalIgnoreCase);
         int? forcedPid = ReadIntArg(args, "--pid");
 
@@ -106,10 +102,6 @@ public static class Program
             try { Log("看门狗异常退出：" + ex); } catch { }
             Console.Error.WriteLine("watchdog crashed: " + ex);
             return 1;
-        }
-        finally
-        {
-            try { _log?.Dispose(); } catch { }
         }
     }
 
@@ -134,7 +126,6 @@ public static class Program
     private static int RunLoop(int? forcedPid)
     {
         FreeConsole();   // 常驻无人值守，别闪黑窗（开机自启场景）
-        EnsureDataDirs();
 
         int? trackedPid = forcedPid;
         Log($"sl-watchdog 启动（常驻）。目标={TargetProcessName} 探测间隔={ProbeInterval.TotalSeconds:0}s 超时={ProbeTimeoutMs}ms 防抖={FailuresBeforeReport} dump={DumpAfter.TotalSeconds:0}s/{DumpCooldown.TotalMinutes:0}min");
@@ -358,9 +349,8 @@ public static class Program
     // ── MiniDump（假死持续超阈值，留可分析的全内存栈）─────────────────
     private static string TryTakeDump(int pid)
     {
-        var dir = Path.Combine(DataDir, DumpDirName);
-        Directory.CreateDirectory(dir);
-        var path = Path.Combine(dir, $"SoulLink-{pid}-{DateTime.Now:yyyyMMdd-HHmmss}.dmp");
+        Directory.CreateDirectory(DumpDirectory);
+        var path = Path.Combine(DumpDirectory, $"SoulLink-{pid}-{DateTime.Now:yyyyMMdd-HHmmss}.dmp");
         var handle = OpenProcess(ProcessAccessForDump, false, (uint)pid);
         if (handle == IntPtr.Zero) return null;
         try
@@ -381,53 +371,7 @@ public static class Program
         }
     }
 
-    // ── 日志（ProgramData + 5MB 截断）─────────────────────────────────
-    private static void EnsureDataDirs()
-    {
-        Directory.CreateDirectory(DataDir);
-        Directory.CreateDirectory(Path.Combine(DataDir, DumpDirName));
-    }
-
-    private static void Log(string message)
-    {
-        lock (Gate)
-        {
-            try
-            {
-                var path = Path.Combine(DataDir, WatchdogLogName);
-                if (_log == null)
-                {
-                    TruncateIfNeeded(path);
-                    _log = new StreamWriter(path, true, new UTF8Encoding(false)) { AutoFlush = true };
-                }
-                _log.WriteLine($"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}");
-            }
-            catch
-            {
-                // 日志失败不致命：探测照跑
-            }
-        }
-    }
-
-    private static void TruncateIfNeeded(string path)
-    {
-        try
-        {
-            if (!File.Exists(path)) return;
-            var info = new FileInfo(path);
-            if (info.Length <= MaxLogBytes) return;
-            // 截断保留末尾一半
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            fs.Seek(-MaxLogBytes / 2, SeekOrigin.End);
-            using var reader = new StreamReader(fs, Encoding.UTF8);
-            var tail = reader.ReadToEnd();
-            File.WriteAllText(path, tail, new UTF8Encoding(false));
-        }
-        catch
-        {
-            // 截断失败就任由它继续长
-        }
-    }
+    private static void Log(string message) => ApplicationLog.Write("watchdog", message);
 
     private static int? ReadIntArg(string[] args, string name)
     {

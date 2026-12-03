@@ -50,6 +50,7 @@ namespace SoulLink.Models
         internal const string LaunchModeKey = "launchMode";
         internal const string LaunchModeExplorer = "Explorer";
         internal const string LaunchModeHiddenBat = "HiddenBat";
+        internal const string WorkingDirectoryKey = "workingDirectory";
         internal const string BgiQueueModeKey = "bgiQueueMode";
         internal const string BgiQueueResumeKey = "bgiQueueResumeAfterPreempt";
         internal const string BgiQueueOff = "Off";
@@ -176,8 +177,10 @@ namespace SoulLink.Models
                 P("keys", "按键", "", FlowParamKind.KeyCapture, "点一下输入框再按键；组合键直接一起按"),
                 P("times", "次数", "1", FlowParamKind.Number));
             D(FlowNodeType.ActMouseWheel,FlowNodeKind.Action,"鼠标滚轮","正数上滚，负数下滚","\uE8B0",P("delta","滚动量","120",FlowParamKind.Number));
-            D(FlowNodeType.ActLaunchProcess,FlowNodeKind.Action,"打开程序","在目标会话启动程序；启动成功不代表进程持续运行","\uE768",
-                P("path","程序路径","",FlowParamKind.FilePath), P("args","启动参数","",required:false), LaunchModeOption());
+            D(FlowNodeType.ActLaunchProcess,FlowNodeKind.Action,"打开程序或脚本","在目标 Windows 会话提交启动请求","\uE768",
+                P("path","程序或脚本","",FlowParamKind.FilePath,"选择 EXE、BAT、CMD，也可填写 cmd、powershell 或其他解释器的完整路径。"),
+                P("args","启动参数","",required:false),
+                P(WorkingDirectoryKey,"工作目录（可选）","",hint:"留空时使用程序或脚本所在的文件夹。",required:false), LaunchModeOption());
             D(FlowNodeType.ActKillProcess,FlowNodeKind.Action,"关闭进程","只操作目标账号；不存在目标进程属于幂等成功","\uE711",P("process","进程名","",FlowParamKind.ProcessName),P("force","强制结束","true",FlowParamKind.Bool));
             D(FlowNodeType.ActJoinRoom,FlowNodeKind.Action,"上线房间","调用房间服务；成功以服务端响应为准","\uE8FA",P("code","房间码"));
             D(FlowNodeType.ActDelay,FlowNodeKind.Action,"等待","条件满足后开始等待，到时继续；条件中断则重新计时","\uE916",P("seconds","秒数","10",FlowParamKind.Number));

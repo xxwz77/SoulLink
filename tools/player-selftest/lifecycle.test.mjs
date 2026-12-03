@@ -36,7 +36,7 @@ const cloudDevice = '123456789012345678901234567890ab';
 const cloudProxy = '/api/remote/browser/devices/' + cloudDevice + '/proxy';
 
 function fixture({ mobile = true, mediaSupported = true, webCodecs = true, protocol = 'http:', search = '',
-    hosted = false, initial = first, reply, clock = performance, mediaRanges }) {
+    secureContext = true, hosted = false, initial = first, reply, clock = performance, mediaRanges }) {
   const classes = () => {
     const values = new Set();
     return { contains: value => values.has(value), add: value => values.add(value),
@@ -81,7 +81,7 @@ function fixture({ mobile = true, mediaSupported = true, webCodecs = true, proto
     documentElement: { dataset: hosted ? { soullinkDevice: cloudDevice } : {} }, body: { classList: classes() } });
   const opened = [];
   const window = Object.assign(new EventTarget(), { MediaSource: mediaSupported ? MediaSource : undefined,
-    open: (...args) => opened.push(args) });
+    isSecureContext: secureContext, open: (...args) => opened.push(args) });
   const requests = [], decoders = [], decodedChunks = [], timers = new Map(), releases = [], ordered = [], cursors = [];
   let nextTimerId = 0;
   const schedule = (callback, delay, kind = 'timer') => {
@@ -217,25 +217,77 @@ test('diagnostics combine browser and PC progress and cancel the old session pro
 });
 
 test('pause preserves a single diagnostic snapshot for the selected Windows session', async () => {
-  const f = fixture({ reply: url => url.startsWith('/api/live/diagnostics?')
-    ? Promise.resolve({ status: 404 }) : Promise.resolve(videoResponse()) });
+  let now = 100;
+  const pending = deferred();
+  const f = fixture({ clock: { now: () => now }, reply: url => url.startsWith('/api/live/diagnostics?')
+    ? Promise.resolve({ status: 404 }) : pending.promise });
   f.api.startPlayback();
+  now = 220;
+  pending.resolve({ ...videoResponse(), status: 200 });
   await settle();
+  now = 300;
   f.openSource();
   await settle();
+  now = 450;
   f.video.dispatchEvent(new Event('playing'));
   f.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: 19, droppedVideoFrames: 1 });
+  now = 5900;
   f.pause();
+  now = 7500;
   f.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: 0, droppedVideoFrames: 0 });
   f.openDiagnostics();
   assert.match(f.clientDiag(), /^已暂停\n上次播放（暂停前）\nfMP4/);
-  assert.match(f.clientDiag(), /播放 19 帧 · 掉帧 1 帧/);
+  assert.match(f.clientDiag(), /本次连接 5\.8 秒/);
+  assert.match(f.clientDiag(), /HTTP 响应 120 ms · 首个媒体分片 200 ms · 开始播放 350 ms/);
+  assert.match(f.clientDiag(), /总帧 19 · 掉帧 1（5\.3%）/);
   f.api.applyRemoteUser({ ...first, sessionId: second.sessionId });
   f.openDiagnostics();
   assert.equal(f.clientDiag(), '已暂停');
   f.api.applyRemoteUser(second);
   f.openDiagnostics();
   assert.equal(f.clientDiag(), '已暂停');
+});
+
+test('fMP4 diagnostics report video dimensions and count only actual catch-up seeks', async () => {
+  let now = 100;
+  const f = fixture({ clock: { now: () => now },
+    mediaRanges: () => ({ length: 1, start: () => 0, end: () => 4 }),
+    reply: async url => url.startsWith('/api/live/diagnostics?') ? { status: 404 } : videoResponse() });
+  f.api.startPlayback();
+  await settle();
+  f.openSource();
+  await settle();
+  Object.assign(f.video, { readyState: 2, videoWidth: 1920, videoHeight: 1080, currentTime: 3.8 });
+  f.video.dispatchEvent(new Event('playing'));
+  f.openDiagnostics();
+  assert.match(f.clientDiag(), /视频尺寸 1920 × 1080 · 主动追帧跳转 0 次/);
+
+  f.video.currentTime = 1;
+  f.video.dispatchEvent(new Event('timeupdate'));
+  assert.equal(f.video.currentTime, 3.65);
+  assert.match(f.clientDiag(), /主动追帧跳转 1 次/);
+  f.video.currentTime = 2;
+  now += 200;
+  f.video.dispatchEvent(new Event('timeupdate'));
+  assert.equal(f.video.currentTime, 2);
+  assert.match(f.clientDiag(), /主动追帧跳转 1 次/);
+  now += 600;
+  f.video.dispatchEvent(new Event('timeupdate'));
+  assert.equal(f.video.currentTime, 3.65);
+  assert.match(f.clientDiag(), /主动追帧跳转 2 次/);
+
+  f.pause();
+  f.video.videoWidth = 0;
+  f.openDiagnostics();
+  assert.match(f.clientDiag(), /视频尺寸 1920 × 1080 · 主动追帧跳转 2 次/);
+  f.pause();
+  await settle();
+  f.openSource();
+  await settle();
+  f.video.dispatchEvent(new Event('playing'));
+  f.openDiagnostics();
+  assert.match(f.clientDiag(), /主动追帧跳转 0 次/);
+  f.api.stopLive();
 });
 
 test('switching accounts aborts a delayed fMP4 response without replacing the new video', async () => {
@@ -480,14 +532,107 @@ test('desktop falls back to authenticated fMP4 and input after direct startup fa
   f.pause();
 });
 
-test('desktop uses the same-origin relay on HTTPS or without WebCodecs', async () => {
-  for (const overrides of [{ protocol: 'https:' }, { webCodecs: false }, { search: '?live=fmp4' }]) {
+test('insecure LAN pages, unsupported browsers and explicit fMP4 use the compatibility path', async () => {
+  const cases = [
+    [{ secureContext: false }, /安全上下文/],
+    [{ webCodecs: false }, /浏览器不支持 WebCodecs/],
+    [{ search: '?live=fmp4' }, /网址指定 fMP4/],
+  ];
+  for (const [overrides, reason] of cases) {
     const f = fixture({ mobile: false, ...overrides, reply: async () => videoResponse() });
+    f.diagnostics.showModal();
     f.api.startPlayback();
     await settle();
     assert.deepEqual(f.requests.map(({ url }) => url), ['/api/web-stream/first/fmp4']);
+    assert.match(f.clientDiag(), reason);
     f.pause();
   }
+});
+
+test('HTTPS desktop routes raw H.264, keyframe requests and input through its authenticated origin', async () => {
+  const waiting = deferred();
+  let canceled = 0;
+  const f = fixture({ mobile: false, protocol: 'https:', reply: async url => {
+    if (!url.endsWith('/stream?v=2')) return { json: async () => ({ ok: true }) };
+    return { ok: true, body: { getReader: () => ({ read: () => waiting.promise, cancel: async () => {
+      canceled++;
+      waiting.resolve({ done: true });
+    } }) } };
+  } });
+  f.api.startPlayback();
+  await settle();
+  f.runTimer(2000);
+  assert.deepEqual(await f.api.postInputRaw({ action: 'keyup' }, false), { ok: true });
+  assert.deepEqual(f.requests.map(({ url }) => url), ['/api/web-stream/first/stream?v=2',
+    '/api/web-stream/first/idr', '/api/web-stream/first/input']);
+  for (const { options } of f.requests) {
+    assert.equal(options.headers['X-SoulLink-Web-Stream'], '1');
+    assert.equal(options.headers['X-SoulLink-Web-Session'], '4');
+    assert.equal(options.headers['X-SoulLink-Token'], undefined);
+  }
+  assert.equal(f.requests[0].options.credentials, 'same-origin');
+  assert.equal(f.requests[1].options.credentials, 'same-origin');
+  assert.equal(f.sources.length, 0);
+  f.pause();
+  assert.equal(canceled, 1);
+  assert.equal(f.requests[0].options.signal.aborted, true);
+  assert.equal(f.requests[1].options.signal.aborted, true);
+  assert.equal(f.decoders[0].state, 'closed');
+  assert.equal(f.timers.size, 0);
+});
+
+test('HTTPS desktop falls back to Annex-B only for the older agent protocol response', async () => {
+  const waiting = deferred();
+  let canceled = 0;
+  const f = fixture({ mobile: false, protocol: 'https:', reply: async url => {
+    if (url.endsWith('/stream?v=2')) return { status: 409, ok: false,
+      headers: new Headers({ 'X-SoulLink-Video-Issue': 'video_protocol' }),
+      body: { cancel: async () => canceled++ } };
+    return { ok: true, body: { getReader: () => ({ read: () => waiting.promise,
+      cancel: async () => waiting.resolve({ done: true }) }) } };
+  } });
+  f.api.startPlayback();
+  await settle();
+  assert.deepEqual(f.requests.map(({ url }) => url), ['/api/web-stream/first/stream?v=2', '/api/web-stream/first/stream']);
+  assert.equal(canceled, 1);
+  assert.equal(f.decoders[0].state, 'unconfigured');
+  assert.equal(f.sources.length, 0);
+  f.pause();
+});
+
+test('HTTPS desktop respects same-origin authentication, permission and session failures', async () => {
+  for (const [status, message] of [[401, /需要网页登录/], [403, /关闭或没有观看权限/], [409, /会话或代理已变更/]]) {
+    let canceled = 0;
+    const f = fixture({ mobile: false, protocol: 'https:', reply: async () => ({ status, ok: false,
+      body: { cancel: async () => canceled++ } }) });
+    f.api.startPlayback();
+    await settle();
+    assert.match(f.message(), message);
+    assert.deepEqual(f.requests.map(({ url }) => url), ['/api/web-stream/first/stream?v=2']);
+    assert.equal(f.requests[0].options.signal.aborted, true);
+    assert.equal(canceled, 1);
+    assert.equal(f.decoders[0].state, 'closed');
+    assert.equal(f.timers.size, 0);
+  }
+});
+
+test('HTTPS desktop falls back to fMP4 after raw startup fails and retries raw video for a new Windows session', async () => {
+  const f = fixture({ mobile: false, protocol: 'https:', reply: async url =>
+    url.endsWith('/stream?v=2') ? { status: 503, ok: false } : videoResponse() });
+  f.diagnostics.showModal();
+  f.api.startPlayback();
+  await settle();
+  assert.match(f.clientDiag(), /WebCodecs 起播失败/);
+  assert.equal(f.decoders[0].state, 'closed');
+  f.api.applyRemoteUser({ ...first, sessionId: 8 });
+  await settle();
+  assert.deepEqual(f.requests.filter(req => req.url.startsWith('/api/web-stream/')).map(({ url, options }) =>
+    [url, options.headers['X-SoulLink-Web-Session']]), [
+    ['/api/web-stream/first/stream?v=2', '4'], ['/api/web-stream/first/fmp4', '4'],
+    ['/api/web-stream/first/stream?v=2', '8'], ['/api/web-stream/first/fmp4', '8'],
+  ]);
+  assert.equal(f.requests[1].options.signal.aborted, true);
+  f.pause();
 });
 
 test('initial fMP4 transient failure backs off and reconnects', async () => {

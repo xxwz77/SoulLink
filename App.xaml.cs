@@ -38,18 +38,8 @@ namespace SoulLink
             try { SettingsChanged?.Invoke(); } catch { }
         }
 
-        private static readonly StringBuilder Boot = new StringBuilder();
         /// <summary>启动阶段面包屑，出问题时第一手线索。</summary>
-        public static void Breadcrumb(string step)
-        {
-            try
-            {
-                Boot.AppendLine(DateTime.Now.ToString("HH:mm:ss.fff") + "  " + step);
-                Directory.CreateDirectory(ConfigStore.ConfigDir);
-                File.WriteAllText(Path.Combine(ConfigStore.ConfigDir, "boot.log"), Boot.ToString(), new UTF8Encoding(false));
-            }
-            catch { }
-        }
+        public static void Breadcrumb(string step) => ApplicationLog.Write("boot", step);
         public static string[] StartArgs { get; private set; } = Array.Empty<string>();
         public static bool QuietStart { get; private set; }
         /// <summary>启动时要直接打开的页面（--page）. </summary>
@@ -59,6 +49,7 @@ namespace SoulLink
         private Mutex? _instanceMutex;
         private MainWindow? _window;
         private InvokeRequest? _startupRequest;
+        private IDisposable? _logMaintenance;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
 
         protected override async void OnStartup(StartupEventArgs e)
@@ -77,18 +68,10 @@ namespace SoulLink
                 && Path.GetFileNameWithoutExtension(Environment.ProcessPath ?? "")
                     .Equals("SoulLink.Agent", StringComparison.OrdinalIgnoreCase))
             {
+                ApplicationLog.ConfigureProcess("agent");
                 int agentCode = 1;
                 try { agentCode = ManualAgent.Run(Array.Empty<string>()); }
-                catch (Exception ex)
-                {
-                    try
-                    {
-                        File.WriteAllText(
-                            Path.Combine(Path.GetTempPath(), "soullink-agent-crash.log"),
-                            ex.ToString());
-                    }
-                    catch { }
-                }
+                catch (Exception ex) { ApplicationLog.WriteCritical("crash", ex.ToString()); }
                 Shutdown(agentCode);
                 return;
             }
@@ -112,18 +95,12 @@ namespace SoulLink
                 && e.Args.Length >= 1
                 && e.Args[0].Equals("--system-run", StringComparison.OrdinalIgnoreCase))
             {
+                // The scheduled bootstrap runs as SYSTEM. Keep its own diagnostics under the engine installation.
+                ApplicationLog.Configure(BrokerInstall.Root);
+                ApplicationLog.ConfigureProcess("system-launcher");
                 int code = 1;
                 try { code = SystemLauncher.RunBootstrap(e.Args); }
-                catch (Exception ex)
-                {
-                    try
-                    {
-                        File.WriteAllText(
-                            Path.Combine(Path.GetTempPath(), "soullink-sysrun-crash.log"),
-                            ex.ToString());
-                    }
-                    catch { }
-                }
+                catch (Exception ex) { ApplicationLog.WriteCritical("crash", ex.ToString()); }
                 Shutdown(code);
                 return;
             }
@@ -134,18 +111,10 @@ namespace SoulLink
                 && e.Args.Length >= 1
                 && e.Args[0].Equals("--agent", StringComparison.OrdinalIgnoreCase))
             {
+                ApplicationLog.ConfigureProcess("agent", useHostRoot: true);
                 int code = 1;
                 try { code = ManualAgent.Run(e.Args); }
-                catch (Exception ex)
-                {
-                    try
-                    {
-                        File.WriteAllText(
-                            Path.Combine(Path.GetTempPath(), "soullink-agent-crash.log"),
-                            ex.ToString());
-                    }
-                    catch { }
-                }
+                catch (Exception ex) { ApplicationLog.WriteCritical("crash", ex.ToString()); }
                 Shutdown(code);
                 return;
             }
@@ -154,20 +123,12 @@ namespace SoulLink
                 && e.Args.Length >= 1
                 && e.Args[0].Equals("--relay", StringComparison.OrdinalIgnoreCase))
             {
+                ApplicationLog.ConfigureProcess("agent", useHostRoot: true);
                 try
                 {
                     Relay.RelayAgent.Run(e.Args);
                 }
-                catch (Exception ex)
-                {
-                    try
-                    {
-                        File.WriteAllText(
-                            Path.Combine(Path.GetTempPath(), "soullink-relay-crash.log"),
-                            ex.ToString());
-                    }
-                    catch { }
-                }
+                catch (Exception ex) { ApplicationLog.WriteCritical("crash", ex.ToString()); }
                 Shutdown(0);
                 return;
             }
@@ -179,6 +140,7 @@ namespace SoulLink
             //   （用户实测：点了关闭，流程还在执行）。
             Exit += (_, __) =>
             {
+                _logMaintenance?.Dispose();
                 try { Services.AccountStateCenter.Stop(); } catch { }
                 try { Services.ScheduleRunnerHost.Shutdown(); } catch { }
                 try { Services.DesktopPlugins.Shutdown(); } catch { }
@@ -200,7 +162,7 @@ namespace SoulLink
 
             AppDomain.CurrentDomain.UnhandledException += (_, args) =>
             {
-                AppendErrorLog("AppDomain", args.ExceptionObject as Exception);
+                ApplicationLog.WriteCritical("error", "[AppDomain] " + args.ExceptionObject);
             };
 
             TaskScheduler.UnobservedTaskException += (_, args) =>
@@ -361,6 +323,8 @@ namespace SoulLink
 
             Breadcrumb("single instance acquired");
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            _ = Task.Run(MaintainLogs);
+            _logMaintenance = TickHub.RegisterBackground("ApplicationLog", 30, MaintainLogs);
             CreateTray();
             Breadcrumb("tray created");
             _ = Ipc.ListenAsync(HandleIpcAsync, _cts.Token);
@@ -426,27 +390,11 @@ namespace SoulLink
             }
         }
 
-        /// <summary>
-        /// 命令模式下把结果写进 last-command.log —— 无窗口运行时用户看不到任何提示，
-        /// 出问题时可以直接打开这个文件排查。
-        /// </summary>
+        internal static void MaintainLogs() => ApplicationLog.Maintain(BrokerInstall.Root);
+
         private static void WriteCommandLog(InvokeRequest req, IpcResponse resp)
         {
-            try
-            {
-                Directory.CreateDirectory(ConfigStore.ConfigDir);
-                string path = Path.Combine(ConfigStore.ConfigDir, "last-command.log");
-                var sb = new StringBuilder();
-                sb.AppendLine("────── " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ──────");
-                sb.AppendLine("参数  : " + string.Join(" ", StartArgs).Replace(
-                    string.IsNullOrEmpty(req.Password) ? "\u0000" : req.Password, "***"));
-                sb.AppendLine("结果  : " + (resp.Ok ? "成功" : "失败") + "  (exit " + resp.ExitCode + ", " + resp.ElapsedMs + " ms)");
-                sb.AppendLine("消息  : " + resp.Message);
-                if (!string.IsNullOrWhiteSpace(resp.Command)) sb.AppendLine("命令  : " + resp.Command);
-                sb.AppendLine();
-                File.AppendAllText(path, sb.ToString(), new UTF8Encoding(false));
-            }
-            catch { }
+            ApplicationLog.Write("command", $"{req.Kind} · {(resp.Ok ? "成功" : "失败")} · exit {resp.ExitCode} · {resp.ElapsedMs} ms");
         }
 
         /// <summary>
@@ -458,20 +406,12 @@ namespace SoulLink
         ///   真出故障时反而找不到。正常事件就该走这里。
         ///
         /// 默认不落盘（保持 error.log 干净），需要时设环境变量
-        /// SOULLINK_DIAG_LOG=1 打开，写入 diag-yyyyMMdd.log。
+        /// SOULLINK_DIAG_LOG=1 打开，写入当天的诊断日志。
         /// </summary>
         public static void AppendDiagLog(string message)
         {
             if (!DiagLogEnabled) return;
-            try
-            {
-                Directory.CreateDirectory(ConfigStore.ConfigDir);
-                File.AppendAllText(
-                    Path.Combine(ConfigStore.ConfigDir, "diag-" + DateTime.Now.ToString("yyyyMMdd") + ".log"),
-                    "[" + DateTime.Now.ToString("HH:mm:ss.fff") + "] " + message + Environment.NewLine,
-                    new UTF8Encoding(false));
-            }
-            catch { }
+            ApplicationLog.Write("diag", message);
         }
 
         private static readonly bool DiagLogEnabled = DetectDiagLog();
@@ -482,18 +422,7 @@ namespace SoulLink
             catch { return false; }
         }
 
-        // ── 错误日志的磁盘上限与重复抑制（2026-11-24，t15 问题 B）────────────
-        //
-        // 为什么必须加（审计 AUDIT-20261124-HOTPATH-IO.md §3-B）：
-        //   TickHub 的节拍固定 1 秒（TickHub.cs:136），UI 订阅者抛异常时
-        //   （TickHub.cs:190）会立刻调到这里。某个订阅者一旦**持续**抛异常，
-        //   就变成「每秒写一条完整 ex.ToString()（1~5 KB）」→ 约 3.6~18 MB/小时，
-        //   而这里原先**既没有上限也没有轮转** —— 全仓唯一能把磁盘写满的路径。
-        //   对比：AsyncLog 一直有 5 MB + .old 轮转。
-
-        /// <summary>本进程内已确认「未超限」的文件路径（与 AsyncLog 同一套轮转策略）。</summary>
-        private static readonly System.Collections.Generic.HashSet<string> ErrorLogRotateSeen
-            = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Lock ErrorLogGate = new();
 
         /// <summary>
         /// 相同异常的连续重复抑制：记住上一条的「指纹」，同一指纹在窗口内只写第一条 + 一条计数。
@@ -541,60 +470,30 @@ namespace SoulLink
             return (nowUtc - lastAtUtc) >= window;
         }
 
-        /// <summary>
-        /// 把未处理异常写进 %LOCALAPPDATA%\SoulLink\error.log，出问题时好排查。
-        ///
-        /// ★ 三条纪律（t15 加）：
-        ///   ① **有上限**：超过 5 MB 轮转为 error.log.old（与 AsyncLog 同一策略）；
-        ///   ② **有降频**：同一 (source+异常类型+Message) 60 秒内只写第一条；
-        ///      被抑制的条数会在下一条落盘时以 "[另有 N 条相同异常被抑制]" 一并写出，
-        ///      **信息不丢，只是不再逐条刷屏**；
-        ///   ③ **绝不抛**：写日志失败最坏是少一条记录，绝不能让异常处理路径本身炸掉。
-        /// </summary>
+        /// <summary>把异常记入当天的错误日志，并合并短时间内重复出现的异常。</summary>
         public static void AppendErrorLog(string source, Exception? ex)
         {
             try
             {
-                string path = Path.Combine(ConfigStore.ConfigDir, "error.log");
-
-                // ① 上限 + 轮转
-                AsyncLog.RotateIfOversized(path, ErrorLogRotateSeen);
-
-                // ② 相同异常降频
-                string fp = ErrorFingerprint(source, ex);
-                var now = DateTime.UtcNow;
-                if (!ShouldWriteError(fp, _errorLogLastFingerprint, _errorLogLastAt, now, ErrorLogDedupWindow))
+                lock (ErrorLogGate)
                 {
-                    _errorLogSuppressed++;
-                    return;
-                }
+                    string fingerprint = ErrorFingerprint(source, ex);
+                    var now = DateTime.UtcNow;
+                    if (!ShouldWriteError(fingerprint, _errorLogLastFingerprint, _errorLogLastAt, now, ErrorLogDedupWindow))
+                    {
+                        _errorLogSuppressed++;
+                        return;
+                    }
 
-                // 换了指纹（新异常）→ 抑制计数归零，避免把上一个异常的计数带过来
-                if (!string.Equals(fp, _errorLogLastFingerprint, StringComparison.Ordinal))
+                    var message = new StringBuilder().Append('[').Append(source).Append("] ").Append(ex?.ToString() ?? "unknown");
+                    if (string.Equals(fingerprint, _errorLogLastFingerprint, StringComparison.Ordinal) && _errorLogSuppressed > 0)
+                        message.AppendLine().Append("    （自上次记录以来，另有 ").Append(_errorLogSuppressed).Append(" 条相同异常被抑制）");
+                    ApplicationLog.Write("error", message.ToString());
+
+                    _errorLogLastFingerprint = fingerprint;
+                    _errorLogLastAt = now;
                     _errorLogSuppressed = 0;
-
-                Directory.CreateDirectory(ConfigStore.ConfigDir);
-                var sb = new StringBuilder();
-                sb.Append('[').Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"))
-                  .Append("] [").Append(source).Append("] ")
-                  .Append(ex?.ToString() ?? "unknown")
-                  .Append(Environment.NewLine);
-                if (_errorLogSuppressed > 0)
-                {
-                    sb.Append("    （自上次记录以来，另有 ")
-                      .Append(_errorLogSuppressed)
-                      .Append(" 条相同异常被抑制，窗口 ")
-                      .Append((int)ErrorLogDedupWindow.TotalSeconds)
-                      .Append(" 秒）")
-                      .Append(Environment.NewLine);
                 }
-                sb.Append(Environment.NewLine);
-
-                File.AppendAllText(path, sb.ToString(), new UTF8Encoding(false));
-
-                _errorLogLastFingerprint = fp;
-                _errorLogLastAt = now;
-                _errorLogSuppressed = 0;
             }
             catch { }
         }
@@ -806,6 +705,7 @@ namespace SoulLink
 
             _tray?.Dispose();
             base.OnExit(e);
+            ApplicationLog.Flush();
         }
 
         private static void ShowHelp()

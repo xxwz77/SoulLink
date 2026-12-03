@@ -13,4 +13,7 @@
     <RollForward>LatestMajor</RollForward>
     <NoWarn>$(NoWarn);CS8618</NoWarn>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\Services\ApplicationLog.cs" Link="ApplicationLog.cs" />
+  </ItemGroup>
 </Project>

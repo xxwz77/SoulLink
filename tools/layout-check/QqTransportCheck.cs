@@ -156,6 +156,18 @@ try
         !groupConfig.HasGroupRdpPermission(member, "session", "replacement") &&
         !(groupConfig with { Notifications = [] }).HasGroupRdpPermission(member, "session", "User"),
         "RDP group grants require an exact group, member, target ID and live target user.");
+    var legacy = JsonSerializer.Deserialize<BotConfig>("""{"AppId":"11111111","Secret":"","Port":1024,"Grants":[]}""")!;
+    Require(legacy.Scope == null && legacy.Nickname == null && legacy.ReceivesCommands && !legacy.GroupCommandsEnabled,
+        "Configs saved before nickname/scope retain the legacy global and command switch defaults.");
+    var scopedConfig = groupConfig with { Nickname = "Fixture bot", Scope = new("session", "USER") };
+    var stored = JsonSerializer.Deserialize<BotConfig>(JsonSerializer.SerializeToUtf8Bytes(scopedConfig))!;
+    Require(stored.Scope == scopedConfig.Scope && stored.Nickname == scopedConfig.Nickname &&
+        stored.HasGroupRdpPermission(member, "session", "user") && !stored.HasGroupRdpPermission(member, "other-session", "user"),
+        "Persisted scopes match exact target IDs and Windows usernames independently from group grants.");
+    var unrelated = (scopedConfig with { WebhookEnabled = true }).FlowRecipients("another-session", "User", true, true);
+    var replaced = (scopedConfig with { WebhookEnabled = true }).FlowRecipients("session", "former-user", true, true);
+    Require(unrelated.Text.Length + unrelated.Images.Length + replaced.Text.Length + replaced.Images.Length == 0,
+        "Global recipient bindings and explicit grants yield no scoped delivery for another or replaced account.");
 
     await transport.SendTextAsync(new QqDestination(QqDestinationKind.Group, "group-one"), "群内回复", "m1", ct);
     var groupReply = mock.Requests.Last();

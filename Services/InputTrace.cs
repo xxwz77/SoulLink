@@ -12,7 +12,7 @@ namespace SoulLink.Services
     ///   埋点随之改为默认关闭 —— 正常使用不写任何诊断日志。
     ///
     /// 需要重新取证时：启动加 --input-trace，或设环境变量 SOULLINK_INPUT_TRACE=1。
-    /// 日志位置：%LOCALAPPDATA%\SoulLink\input-trace-yyyyMMdd.log
+    /// 日志位置：当天的 LOG 日期目录。
     ///
     /// ★ 约束（务必遵守）：本类只**记录**，不参与控制流；
     ///   且传入的字符串参数必须是纯值拼接，**不得**在参数里读 UI 属性
@@ -42,16 +42,7 @@ namespace SoulLink.Services
         {
             // ★ 默认关闭：不做任何字符串拼接之外的额外开销，也不写文件。
             if (!Enabled) return;
-            try
-            {
-                AsyncLog.Append(
-                    AppIdentity.DailyLogPath("input-trace"),
-                    DateTime.Now.ToString("HH:mm:ss.fff")
-                        + "  [" + Environment.CurrentManagedThreadId.ToString("D3") + "]"
-                        + "  " + Prefix + " " + (tag ?? "?") + " | " + message
-                        + Environment.NewLine);
-            }
-            catch { }
+            ApplicationLog.Write("input-trace", $"[{Environment.CurrentManagedThreadId:D3}] {Prefix} {tag ?? "?"} | {message}");
         }
 
         /// <summary>

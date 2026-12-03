@@ -19,6 +19,8 @@ public sealed class MiyousheModulePage : UserControl
 
     public MiyousheModulePage()
     {
+        SetResourceReference(ForegroundProperty, "TextPrimary");
+        SetResourceReference(FontFamilyProperty, "UiFont");
         var root = new DockPanel { Margin = new Thickness(22, 12, 22, 0) };
         var heading = new TextBlock
         {
@@ -27,7 +29,6 @@ public sealed class MiyousheModulePage : UserControl
             FontWeight = FontWeights.SemiBold,
             Margin = new Thickness(0, 0, 0, 12)
         };
-        heading.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
         DockPanel.SetDock(heading, Dock.Top);
         root.Children.Add(heading);
         _domestic = AddTab("米游社国服", "cn");

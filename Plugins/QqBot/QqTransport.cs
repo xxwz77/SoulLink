@@ -373,33 +373,29 @@ internal sealed partial class QqTransport
         await SendMessageAsync(RecipientPath(recipient), fields, lifetime.Token, authorized).ConfigureAwait(false);
     }
 
-    internal async Task<QqBindingProof> BindAsync(QqDestinationKind kind, Action<string> showCode, CancellationToken ct,
+    internal async Task<QqDestination> BindAsync(QqDestinationKind kind, Action<string> showCode, CancellationToken ct,
         Func<Uri, CancellationToken, Task<WebSocket>>? connect = null, TimeSpan? verificationTimeout = null)
     {
         using var lifetime = LinkLifetime(ct);
         using var binding = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         binding.CancelAfter(TimeSpan.FromSeconds(25));
-        var confirmationTime = verificationTimeout ?? TimeSpan.FromMinutes(1);
-        QqBindingMatch match;
+        var verificationTime = verificationTimeout ?? TimeSpan.FromMinutes(1);
         try
         {
             var gateway = await GetGatewayAsync(binding.Token).ConfigureAwait(false);
             using var socket = await (connect ?? ConnectGatewayAsync)(gateway.Address, binding.Token).ConfigureAwait(false);
-            match = await QqGateway.WaitForBindingAsync(socket, gateway.Token, kind, code =>
+            var destination = await QqGateway.WaitForBindingAsync(socket, gateway.Token, kind, code =>
             {
-                binding.CancelAfter(confirmationTime);
+                binding.CancelAfter(verificationTime);
                 showCode(code);
-            }, binding.Token).ConfigureAwait(false);
+            }, verificationTime, binding.Token).ConfigureAwait(false);
+            lifetime.Token.ThrowIfCancellationRequested();
+            return destination;
         }
         catch (OperationCanceledException) when (binding.IsCancellationRequested && !lifetime.IsCancellationRequested)
         {
             throw new TimeoutException("QQ 绑定已超时，请重新开始。");
         }
-        lifetime.Token.ThrowIfCancellationRequested();
-        var confirm = QqBindingProof.Create(match, _now());
-        await SendTextAsync(match.Destination, $"SoulLink 通知绑定确认码：{confirm.Code}。请在 2 分钟内回到 SoulLink 输入此码。",
-            match.MessageId, lifetime.Token).ConfigureAwait(false);
-        return confirm;
     }
 
     private async Task<(Uri Address, string Token)> GetGatewayAsync(CancellationToken ct)

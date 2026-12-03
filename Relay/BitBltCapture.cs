@@ -35,18 +35,20 @@ namespace SoulLink.Relay
         public long FrameSequence => 0;
 
         /// <summary>★ P1-A2：BitBlt 抓主屏，原点 = 主显示器 rcMonitor 在虚拟桌面的物理坐标。</summary>
-        public int CaptureOriginX { get { TryGetPrimaryMonitorOrigin(out int x, out _); return x; } }
+        public int CaptureOriginX { get { TryGetPrimaryMonitorGeometry(out _, out _, out int x, out _); return x; } }
 
         /// <summary>★ P1-A2：同上 Y。</summary>
-        public int CaptureOriginY { get { TryGetPrimaryMonitorOrigin(out _, out int y); return y; } }
+        public int CaptureOriginY { get { TryGetPrimaryMonitorGeometry(out _, out _, out _, out int y); return y; } }
 
-        private static bool TryGetPrimaryMonitorOrigin(out int x, out int y)
+        internal static bool TryGetPrimaryMonitorGeometry(out int width, out int height, out int x, out int y)
         {
-            x = y = 0;
+            width = height = x = y = 0;
             var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
             if (!GetMonitorInfo(MonitorFromPoint(new POINT(), MONITOR_DEFAULTTOPRIMARY), ref info)) return false;
             x = info.rcMonitor.Left; y = info.rcMonitor.Top;
-            return true;
+            width = info.rcMonitor.Right - x;
+            height = info.rcMonitor.Bottom - y;
+            return width > 0 && height > 0;
         }
 
         public void Dispose() => _bgraBuffer = null;

@@ -593,12 +593,15 @@
                 <Grid Grid.Row="0" Margin="2,0,2,12">
                     <StackPanel>
                         <TextBlock Text="运行日志" Style="{StaticResource Title}" />
-                        <TextBlock Text="最近 600 条 · 实时" Style="{StaticResource Caption}" Margin="0,3,0,0" />
+                        <TextBlock Text="最近 600 条实时记录 · 日志按日期保留 7 天" Style="{StaticResource Caption}"
+                                   TextWrapping="Wrap" Margin="0,3,0,0" />
+                        <WrapPanel Margin="0,8,0,0">
+                            <Button Content="打开日志文件夹" Style="{StaticResource GhostButton}"
+                                    Margin="0,0,8,0" Padding="10,5" Click="OpenLogFolder_Click" />
+                            <Button Content="清空此视图" Style="{StaticResource GhostButton}"
+                                    Padding="10,5" Click="ClearLog_Click" />
+                        </WrapPanel>
                     </StackPanel>
-                    <Button Style="{StaticResource IconButton}" HorizontalAlignment="Right" VerticalAlignment="Center"
-                            Click="ClearLog_Click" ToolTip="清空">
-                        <TextBlock Text="&#xE74D;" FontFamily="Segoe MDL2 Assets" FontSize="12" />
-                    </Button>
                 </Grid>
 
                 <Border Grid.Row="1" CornerRadius="13" BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1" Padding="10,8">

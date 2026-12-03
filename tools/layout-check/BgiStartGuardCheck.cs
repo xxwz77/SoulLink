@@ -38,7 +38,7 @@ public static class BgiStartGuardCheck
     CloseProcesses=(s,e,c)=>{steps.Add("close");return Task.FromResult(true);},
     ConfirmExited=(s,e,c)=>{steps.Add("exit");return Task.FromResult(true);}};
   ok=await BgiStartGuard.BeforeStartAsync(2,"BetterGI.exe",default,noSend);
-  Check(ok.Ok&&steps.Contains("close"),"两条通道都失败时仍然杀进程");
+  Check(ok.Ok&&ok.ProcessExited&&steps.Contains("close"),"两条通道都失败时仍然关闭并确认进程退出");
 
   // 关闭失败 → 阻止
   steps.Clear(); allowClose=false;
@@ -48,7 +48,7 @@ public static class BgiStartGuardCheck
   // 没退干净 → 阻止
   steps.Clear();allowClose=true;allowExit=false;
   ok=await BgiStartGuard.BeforeStartAsync(2,"BetterGI.exe",default,ports);
-  Check(!ok.Ok,"进程未退出时启动被拒绝");
+  Check(!ok.Ok&&!ok.ProcessExited,"进程未退出时启动被拒绝");
 
   // 没有快捷键 → 直接杀进程
   steps.Clear();
@@ -72,7 +72,17 @@ public static class BgiStartGuardCheck
 
   steps.Clear();running=false;
   ok=await BgiStartGuard.BeforeStartAsync(2,"BetterGI.exe",default,noKey);
-  Check(ok.Ok&&steps.Count==0,"BGI 未运行时直接继续");
+  Check(ok.Ok&&!ok.ProcessExited&&steps.Count==0,"BGI 未运行时直接继续");
+
+  // A negative session ID cannot match any running Windows process.
+  using var idleCancellation = new CancellationTokenSource();
+  var preparation = BgiTaskPreparer.PrepareAsync(-1, "BetterGI.exe", stopBgi: true,
+      closeGenshin: true, extraWaitSeconds: 30, idleCancellation.Token);
+  bool completedWithoutWaiting = preparation.IsCompletedSuccessfully;
+  if (!completedWithoutWaiting) idleCancellation.Cancel();
+  var idle = await preparation;
+  Check(completedWithoutWaiting && idle.Ok && !idle.ProcessExited &&
+      !idle.Message.Contains("额外等待", StringComparison.Ordinal), "BGI 和原神未运行时跳过清场缓冲");
 
   Console.WriteLine(fails==0?"ALL PASSED":"FAILURES="+fails);return fails;
  }

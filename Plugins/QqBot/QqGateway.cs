@@ -1,4 +1,4 @@
-using System.Globalization;
+using System.Diagnostics;
 using System.IO;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
@@ -15,41 +15,13 @@ internal sealed record QqDestination(QqDestinationKind Kind, string OpenId)
     internal string Label => Kind == QqDestinationKind.Group ? "QQ群" : "QQ 私聊";
 }
 
-internal sealed class QqBindingProof
-{
-    private readonly QqDestination _destination;
-    private readonly DateTimeOffset _expires;
-    private int _confirmed;
-
-    private QqBindingProof(QqDestination destination, string code, DateTimeOffset expires)
-    {
-        _destination = destination;
-        _expires = expires;
-        Code = code;
-    }
-
-    internal string Code { get; }
-    internal static QqBindingProof Create(QqBindingMatch match, DateTimeOffset now)
-    {
-        string code;
-        do { code = NewCode(); } while (code == match.Challenge);
-        return new(match.Destination, code, now.AddMinutes(2));
-    }
-    internal static string NewCode() => RandomNumberGenerator.GetInt32(100_000_000).ToString("D8", CultureInfo.InvariantCulture);
-    internal bool IsExpired(DateTimeOffset now) => now >= _expires;
-    internal QqDestination? Confirm(string value, DateTimeOffset now) => !IsExpired(now) && value == Code &&
-        Interlocked.Exchange(ref _confirmed, 1) == 0 ? _destination : null;
-}
-
-internal sealed record QqBindingMatch(QqDestination Destination, string MessageId, string Challenge);
-
 internal static class QqGateway
 {
     private const int GroupAndC2CIntent = 1 << 25;
     private const int MaximumFrameBytes = 256 * 1024;
 
-    internal static async Task<QqBindingMatch> WaitForBindingAsync(WebSocket socket, string accessToken,
-        QqDestinationKind kind, Action<string> showCode, CancellationToken ct)
+    internal static async Task<QqDestination> WaitForBindingAsync(WebSocket socket, string accessToken,
+        QqDestinationKind kind, Action<string> showCode, TimeSpan verificationTime, CancellationToken ct)
     {
         var hello = await ReceiveAsync(socket, ct).ConfigureAwait(false);
         if (Int(hello, "op") != 10)
@@ -61,6 +33,7 @@ internal static class QqGateway
         await SendAsync(socket, new { op = 2, d = new { token = $"QQBot {accessToken}", intents = GroupAndC2CIntent, shard = new[] { 0, 1 } } }, ct)
             .ConfigureAwait(false);
         string? code = null;
+        long issuedAt = 0;
         long? sequence = null;
         using var exchange = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var nextFrame = ReceiveAsync(socket, exchange.Token);
@@ -90,13 +63,15 @@ internal static class QqGateway
                         string? type = String(frame, "t");
                         if (code == null && type == "READY")
                         {
-                            code = QqBindingProof.NewCode();
+                            code = "SL-" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+                            issuedAt = Stopwatch.GetTimestamp();
                             showCode(code);
                         }
-                        else if (code != null && Match(kind, type, Member(frame, "d"), code) is { } match)
+                        else if (code != null && Stopwatch.GetElapsedTime(issuedAt) < verificationTime &&
+                            Match(kind, type, Member(frame, "d"), code) is { } destination)
                         {
                             ct.ThrowIfCancellationRequested();
-                            return match;
+                            return destination;
                         }
                         break;
                 }
@@ -111,31 +86,35 @@ internal static class QqGateway
         }
     }
 
-    internal static QqBindingMatch? Match(QqDestinationKind kind, string? type, JsonElement data, string code)
+    private static QqDestination? Match(QqDestinationKind kind, string? type, JsonElement data, string code)
     {
         var author = Member(data, "author");
         if (author.ValueKind != JsonValueKind.Object || Member(author, "bot").ValueKind == JsonValueKind.True ||
             Int(data, "message_type") is { } messageType && messageType != 0) return null;
-        string? id = null;
-        if (kind == QqDestinationKind.Personal && type == "C2C_MESSAGE_CREATE")
-            id = String(author, "user_openid") ?? String(author, "id");
-        else if (kind == QqDestinationKind.Group && type is ("GROUP_AT_MESSAGE_CREATE" or "GROUP_MESSAGE_CREATE"))
-            id = String(data, "group_openid");
+        string? id = (kind, type) switch
+        {
+            (QqDestinationKind.Personal, "C2C_MESSAGE_CREATE") => String(author, "user_openid") ?? String(author, "id"),
+            (QqDestinationKind.Group, "GROUP_AT_MESSAGE_CREATE" or "GROUP_MESSAGE_CREATE") => String(data, "group_openid"),
+            _ => null,
+        };
         string? message = String(data, "id");
         if (!ValidOpenId(id) || !VisibleAscii(message, 512) || String(data, "content") is not { } content)
             return null;
 
         content = content.Trim();
-        if (type == "GROUP_MESSAGE_CREATE")
+        if (kind == QqDestinationKind.Group)
         {
-            var mentions = Member(data, "mentions");
-            if (mentions.ValueKind != JsonValueKind.Array || !mentions.EnumerateArray().Any(x =>
-                    Member(x, "is_you").ValueKind == JsonValueKind.True)) return null;
+            if (type == "GROUP_MESSAGE_CREATE")
+            {
+                var mentions = Member(data, "mentions");
+                if (mentions.ValueKind != JsonValueKind.Array || !mentions.EnumerateArray().Any(x =>
+                        Member(x, "is_you").ValueKind == JsonValueKind.True)) return null;
+            }
             int end = content.IndexOf('>');
-            if (content.StartsWith("<@", StringComparison.Ordinal) && end > 2)
+            if (end > 2 && content.StartsWith("<@", StringComparison.Ordinal))
                 content = content[(end + 1)..].TrimStart();
         }
-        return content == code ? new(new(kind, id!), message!, code) : null;
+        return content == code ? new(kind, id!) : null;
     }
 
     private static async Task<JsonElement> ReceiveAsync(WebSocket socket, CancellationToken ct)

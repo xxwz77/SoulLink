@@ -8,7 +8,7 @@ namespace SoulLink.Views;
 
 public sealed class MessageCenterPage : UserControl
 {
-    private readonly TabControl _tabs = new();
+    private readonly TabControl _tabs = new() { IsTabStop = false };
     private bool _active;
     private bool _refreshing;
     private ISoulLinkDesktopPlugin? _current;
@@ -19,6 +19,9 @@ public sealed class MessageCenterPage : UserControl
 
     public MessageCenterPage()
     {
+        SetResourceReference(FontFamilyProperty, "UiFont");
+        SetResourceReference(ForegroundProperty, "TextPrimary");
+        System.Windows.Automation.AutomationProperties.SetName(_tabs, "消息通知模块");
         var layout = new DockPanel { Margin = new Thickness(22, 12, 22, 0) };
         var heading = new TextBlock { Text = "消息通知", FontSize = 34, FontWeight = FontWeights.SemiBold,
             Margin = new Thickness(0, 0, 0, 12) };
@@ -98,7 +101,12 @@ public sealed class MessageCenterPage : UserControl
         {
             App.AppendErrorLog("MessageCenter.Open", ex);
             CloseView();
-            tab.Content = "暂时无法打开，请在模块仓库检查运行状态。";
+            tab.Content = new TextBlock
+            {
+                Text = "暂时无法打开，请在模块仓库检查运行状态。",
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(16),
+            };
         }
     }
 

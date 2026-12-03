@@ -202,6 +202,51 @@ try
         "同一修改时间和长度的新归档未检测到");
     Console.WriteLine("PASS 归档追加与同一时间和长度的替换");
 
+    string scannerRoot = Directory.CreateDirectory(Path.Combine(sandbox.FullName, "scanner-path")).FullName;
+    string scripts = Path.Combine(scannerRoot, "User", "JsScript");
+    string legacy = Path.Combine(scripts, "背包扫描");
+    string preferred = Path.Combine(scripts, "BackpackScanner");
+    BgiPathResolver.Bind(account, scannerRoot);
+    Check((await BgiDataCenter.GetInventoryAsync(account, null, null)).Profiles.Count == 0, "初始没有扫描目录");
+
+    string legacyProfile = ProfileFolder(scannerRoot, profile);
+    File.WriteAllText(Path.Combine(legacyProfile, sourceName), Scan(today.AddDays(-2), 110));
+    File.WriteAllText(Path.Combine(legacyProfile, archiveName), Archive(today.AddDays(-3), 100));
+    await WaitForScanner(result => result.Records.Count == 2 && result.Record?.Categories[0].Items[0].Count == 110);
+
+    Directory.Move(legacy, preferred);
+    string preferredProfile = Path.Combine(preferred, "record", profile);
+    string preferredArchive = Path.Combine(preferredProfile, archiveName);
+    File.AppendAllText(preferredArchive, "\n" + Archive(today.AddDays(-1), 120));
+    await WaitForScanner(result => result.Records.Count == 3 && result.Record?.Categories[0].Items[0].Count == 120);
+
+    string fallbackProfile = ProfileFolder(scannerRoot, otherProfile);
+    File.WriteAllText(Path.Combine(fallbackProfile, sourceName), Scan(today.AddDays(1), 900));
+    File.WriteAllText(Path.Combine(ProfileFolder(scannerRoot, profile), archiveName), Archive(today.AddDays(2), 999));
+    WriteScan(Path.Combine(preferredProfile, sourceName), today, 130);
+    var preferredResult = await WaitForScanner(result => result.Record?.Categories[0].Items[0].Count == 130);
+    Check(preferredResult.Profiles is [{ Id: profile }] && preferredResult.Records.Count == 4 &&
+          BgiDataCenter.GetInventoryHistory(account, profile, category, item).Select(point => point.Count)
+              .SequenceEqual(new long?[] { 100, 110, 120, 130 }), "新旧目录共存时只能导入新目录");
+
+    Directory.Move(preferred, Path.Combine(sandbox.FullName, "renamed-scanner"));
+    await WaitForScanner(result => result.Record?.Categories[0].Items[0].Count == 999 &&
+        result.Profiles.Any(entry => entry.Id == otherProfile));
+    Directory.CreateDirectory(preferred);
+    await WaitForScanner(result => result.Profiles.Count == 0);
+    Console.WriteLine("PASS BackpackScanner 目录优先、实时重命名、归档续读与旧目录回退");
+
+    async Task<BgiDataCenter.InventoryResult> WaitForScanner(Func<BgiDataCenter.InventoryResult, bool> ready)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        while (true)
+        {
+            var result = await BgiDataCenter.GetInventoryAsync(account, null, null);
+            if (ready(result)) return result;
+            await Task.Delay(50, limit.Token);
+        }
+    }
+
     async Task CheckCleared()
     {
         var empty = await BgiDataCenter.GetInventoryAsync(account, profile, null);

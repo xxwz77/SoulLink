@@ -17,6 +17,7 @@
     <Compile Include="NavigationStubs.cs" />
     <Compile Include="..\..\Views\MainWindow.xaml.cs" Link="Views\MainWindow.xaml.cs" />
     <Compile Include="..\..\Services\OwnedOverlayWindow.cs" Link="Services\OwnedOverlayWindow.cs" />
+    <Compile Include="..\..\Services\ApplicationLog.cs" Link="Services\ApplicationLog.cs" />
     <Compile Include="..\..\Services\WindowCorners.cs" Link="Services\WindowCorners.cs" />
     <Compile Include="..\..\Services\ThemeManager.cs" Link="Services\ThemeManager.cs" />
     <Compile Include="..\..\Services\ConfigStore.cs" Link="Services\ConfigStore.cs" />

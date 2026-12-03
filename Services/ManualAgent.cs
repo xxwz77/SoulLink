@@ -254,17 +254,6 @@ namespace SoulLink.Services
 
 
 
-        private static void Log(string message)
-        {
-            try
-            {
-                string path = Path.Combine(Path.GetTempPath(),
-                    "soullink-agent-" + Process.GetCurrentProcess().Id + ".log");
-                File.AppendAllText(path,
-                    DateTime.Now.ToString("HH:mm:ss.fff") + "  " + message + Environment.NewLine,
-                    new System.Text.UTF8Encoding(false));
-            }
-            catch { }
-        }
+        private static void Log(string message) => ApplicationLog.Write("manual", message);
     }
 }

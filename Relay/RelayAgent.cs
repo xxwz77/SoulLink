@@ -386,7 +386,7 @@ namespace SoulLink.Relay
                     if (sent != 1)
                     {
                         int err = Marshal.GetLastWin32Error();
-                        Log("SendUnicode 失败 char=0x" + ((ushort)unit[i]).ToString("X4")
+                        Log("SendUnicode 失败 index=" + i
                             + " phase=" + phase + " err=" + err);
                         return false;
                     }
@@ -566,6 +566,7 @@ namespace SoulLink.Relay
             = new(128);
         private static Task? _eventSender;
         private static int _pendingWindowObservations;
+        private static bool _verifiedLogReceiver;
 
         private static void SendHotkey(string value)
         {
@@ -586,15 +587,16 @@ namespace SoulLink.Relay
                 {
                     try
                     {
+                        if (message.Event == "appLog" && !Volatile.Read(ref _verifiedLogReceiver)) continue;
                         if (_eventWriter == null)
                         {
-                            Log("代理事件发送跳过：_eventWriter 为空 event=" + message.Event);
+                            if (message.Event != "appLog") Log("代理事件发送跳过：_eventWriter 为空 event=" + message.Event);
                             continue;
                         }
                         await _eventWriter.WriteLineAsync(JsonSerializer.Serialize(message, Json)).ConfigureAwait(false);
                         if (message.Event == "hotkey") Log("热键已写入事件管道 value=" + message.Value);
                     }
-                    catch (Exception ex) { Log("热键事件回传异常：" + ex.Message); }
+                    catch (Exception ex) { if (message.Event != "appLog") Log("热键事件回传异常：" + ex.Message); }
                 }
             }
             catch { }
@@ -633,7 +635,6 @@ namespace SoulLink.Relay
             });
         }
 
-        private static string _logPath = "";
         private static readonly StringBuilder LogBuf = new StringBuilder();
         private static readonly Lock LogLock = new();
 
@@ -646,7 +647,7 @@ namespace SoulLink.Relay
                 if (LogBuf.Length > 20000) LogBuf.Remove(0, LogBuf.Length - 16000);
             }
             // 不在低级钩子回调中打开/重写日志文件。
-            if (_logPath.Length > 0) SoulLink.Services.AsyncLog.Append(_logPath, line + Environment.NewLine);
+            SoulLink.Services.ApplicationLog.Write("relay", msg);
         }
 
         /// <summary>供 SessionSlimmer 等 Services 层在不引用 Relay 内部状态时安静记日志。</summary>
@@ -757,6 +758,16 @@ namespace SoulLink.Relay
         {
             public string Event { get; set; } = "";
             public string Value { get; set; } = "";
+            [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+            public Services.ApplicationLog.AgentLine? Log { get; set; }
+        }
+
+        private static void ForwardApplicationLog(Services.ApplicationLog.AgentLine line)
+        {
+            // Keep space for incoming hotkeys and control notifications if the reader is slow.
+            if (!Volatile.Read(ref _verifiedLogReceiver) || AgentEvents.Count >= 32) return;
+            try { AgentEvents.TryAdd(new RelayEvent { Event = "appLog", Log = line }); }
+            catch (InvalidOperationException) { }
         }
 
         internal sealed class Response
@@ -798,8 +809,6 @@ namespace SoulLink.Relay
             string pipeName = args.Length > 1 ? args[1] : "SoulLink.Relay";
             _deploymentNonce = Services.BrokerArguments.NonceFromArgs(args);
             _deploymentNonce = Services.BrokerArguments.NonceFromArgs(args);
-            try { _logPath = Path.Combine(Path.GetTempPath(), "soullink-relay-" + Process.GetCurrentProcess().Id + ".log"); }
-            catch { }
 
             try { SetProcessDPIAware(); } catch { }
             if (args.Any(a => a == "--require-elevated"))
@@ -871,11 +880,18 @@ namespace SoulLink.Relay
                         // 第一次连不上的话快速失败，交给宿主重试
                         pipe.Connect(3000);
                         _traceRelaySw = Stopwatch.StartNew();
+                        Volatile.Write(ref _verifiedLogReceiver, CanForwardApplicationLog(pipe));
+                        ApplicationLog.AgentLineWrittenOutsideHost += ForwardApplicationLog;
                         Log("已连上宿主管道");
                         InputTrace.Write("AGENT_CONNECT", "已连上宿主管道 pid=" + Process.GetCurrentProcess().Id
                             + " 会话=" + Process.GetCurrentProcess().SessionId + " 管道=" + pipeName);
                         idleRounds = 0;
-                        ServePipe(pipe, pipeName, stop);
+                        try { ServePipe(pipe, pipeName, stop); }
+                        finally
+                        {
+                            ApplicationLog.AgentLineWrittenOutsideHost -= ForwardApplicationLog;
+                            Volatile.Write(ref _verifiedLogReceiver, false);
+                        }
                         break; // 宿主消失后不保留孤儿代理和输入状态。
                     }
                 }
@@ -908,6 +924,31 @@ namespace SoulLink.Relay
             _eventPipe = null;
             Log("relay 退出");
             return 0;
+        }
+
+        private static bool CanForwardApplicationLog(NamedPipeClientStream commandPipe)
+        {
+            try
+            {
+                if (_eventPipe is not { IsConnected: true } events
+                    || !BgiQueuePipe.GetNamedPipeServerProcessId(events.SafePipeHandle, out uint eventPid)
+                    || !BgiQueuePipe.GetNamedPipeServerProcessId(commandPipe.SafePipeHandle, out uint commandPid)
+                    || eventPid != commandPid || commandPid == 0) return false;
+
+                // Auto-deployment supplies the desktop PID independently of the named pipes.
+                if (uint.TryParse(Environment.GetEnvironmentVariable(ApplicationLog.AgentHostEnvironmentVariable), out uint expected))
+                    return expected == commandPid;
+
+                // Manual launch can use the main executable shipped beside this copy of the agent.
+                using var host = Process.GetProcessById(checked((int)commandPid));
+                string? image = host.MainModule?.FileName;
+                return image is not null && string.Equals(image, Path.Combine(AppIdentity.ExeDir, AppIdentity.Name + ".exe"),
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or System.ComponentModel.Win32Exception)
+            {
+                return false;
+            }
         }
 
         // ★ 临时诊断（交接文档 4.1 取证）：记录从"连上宿主"到"被断开"的真实时长。

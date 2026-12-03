@@ -94,6 +94,7 @@
          · AppIdentity：数据目录/exe 目录/互斥体名的**单一来源**，保证与主程序同一套路径规则；
          · WebFirewall：单端口防火墙放行（主程序侧同名规则，删的时候能一起清干净）。 -->
     <Compile Include="../../Services/AppIdentity.cs" Link="Shared/AppIdentity.cs" />
+    <Compile Include="../../Services/ApplicationLog.cs" Link="Shared/ApplicationLog.cs" />
     <Compile Include="../../Services/WebFirewall.cs" Link="Shared/WebFirewall.cs" />
     <Compile Include="../../Services/WebFavicon.cs" Link="Shared/WebFavicon.cs" />
     <Compile Include="../../Services/InputActions.cs" Link="Shared/InputActions.cs" />

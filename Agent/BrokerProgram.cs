@@ -24,7 +24,7 @@ namespace SoulLink.Broker
             }
             catch (Exception ex)
             {
-                SoulLink.Services.BrokerService.Trace("FATAL", ex.ToString());
+                SoulLink.Services.ApplicationLog.WriteCritical("fatal", ex.ToString());
                 return 1;
             }
         }

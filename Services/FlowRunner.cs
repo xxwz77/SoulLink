@@ -793,15 +793,18 @@ namespace SoulLink.Services
                         if (ReadLaunchMode(a) is not { } launchMode) return (false, "程序启动方式无效。");
                         if (LocalLaunchOwner(accountId, sessionId, cfg) is not { } ownerSid)
                             return (false, "无法核实本机的目标 Windows 用户和会话。");
-                        string path = a.Get("path").Trim().Trim('"');
+                        string path = ActionService.ResolveProgramPath(a.Get("path"));
                         if (SystemLauncher.IsBatchFile(path))
                         {
                             if (!ActionService.IsLocalBatchPath(path)) return (false, "批处理需要本机磁盘上的完整脚本路径。");
                             launchMode = ProgramLaunchMode.HiddenBat;
                         }
-                        if (!File.Exists(path)) return (false, "程序不存在：" + path);
+                        if (!File.Exists(path)) return (false, "程序或脚本不存在：" + path);
+                        if (!ActionService.TryResolveWorkingDirectory(a.Get(FlowNodeCatalog.WorkingDirectoryKey), out string directory))
+                            return (false, ActionService.InvalidWorkingDirectory);
+                        if (directory.Length == 0) directory = Path.GetDirectoryName(path) ?? "";
                         var r = await SystemLauncher.LaunchAsync(sessionId, path, a.Get("args"),
-                            expectedOwnerSid: ownerSid, bringToForeground: bringToForeground,
+                            workingDir: directory, expectedOwnerSid: ownerSid, bringToForeground: bringToForeground,
                             launchMode: launchMode).ConfigureAwait(false);
                         return (r.Ok, r.Message);
                     }

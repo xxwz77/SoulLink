@@ -1,1 +1,44 @@
-using System;using System.Threading;using System.Threading.Tasks;namespace SoulLink.Services{public static class BgiTaskPreparer{public static bool HasRunningProcess(int s,string p)=>false;public sealed class Result{public bool Ok=true;public string Message="";public string StopMethod="";}public static string ReadCancelHotkey(string p)=>"";public static string ReadCancelHotkeyFor(int s,string p)=>"";public static int FindBgiPid(int s,string p)=>0;public static void SendHotkeyToSessionPublic(int pid,string k){}public static Task<(bool Sent,string Via,string Note)> SendStopHotkeyAsync(int s,int pid,string hk,CancellationToken c)=>Task.FromResult((true,"relay","投送通道"));public static Task<bool> WaitForScriptStoppedAsync(int s,TimeSpan t,CancellationToken c,string hk="")=>Task.FromResult(false);public static Task<bool> CloseProcessesAsync(int s,string e,CancellationToken c)=>Task.FromResult(false);public static Task<bool> ConfirmAllExitedAsync(int s,string e,TimeSpan t,CancellationToken c)=>Task.FromResult(false);internal static DateTime _stopBaselineUtc;}}
+namespace SoulLink.Services;
+
+internal static class BgiLogWatcher
+{
+    internal sealed record LogInstance(string LogFile);
+    internal static Dictionary<int, LogInstance> Discover() => [];
+    internal static (string text, int lines) TailLines(string path, int limit) => ("", 0);
+}
+
+internal sealed record RelayClient(bool IsConnected, bool Ok)
+{
+    internal static RelayClient? FindBySession(int sessionId) => null;
+    internal Task<RelayClient?> KeyAsync(string hotkey, int count) => Task.FromResult<RelayClient?>(null);
+}
+
+internal sealed record HotkeySpec(uint Key)
+{
+    internal static HotkeySpec? Parse(string key) => null;
+}
+
+internal static class BgiPathResolver
+{
+    internal static string Normalize(string? path) => path ?? "";
+    internal static string GetPath(string user) => "";
+}
+
+internal static class AccountStateCenter
+{
+    internal sealed record State(int SessionId, string UserName);
+    internal static State[] All() => [];
+}
+
+internal sealed record BgiDataCenter(string CancelTaskHotkey)
+{
+    internal static BgiDataCenter Refresh(string user) => new("");
+}
+
+internal static class App
+{
+    internal sealed record Account(string UserName);
+    internal sealed record Settings(Account[] Accounts);
+    internal static Settings Config { get; } = new([]);
+    internal static void AppendErrorLog(string message, Exception? exception) { }
+}

@@ -289,7 +289,7 @@ namespace SoulLink.Services
         private static void Log(string msg)
         {
             // 复用现有异步日志，避免编码线程做文件 IO。
-            try { AsyncLog.Append(Path.Combine(Path.GetTempPath(), "soullink-relay-" + System.Diagnostics.Process.GetCurrentProcess().Id + ".log"), DateTime.Now.ToString("HH:mm:ss.fff") + "  " + msg + Environment.NewLine); }
+            try { ApplicationLog.Write("h264-encoder", msg); }
             catch { }
         }
 

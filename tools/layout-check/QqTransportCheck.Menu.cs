@@ -87,7 +87,30 @@ internal sealed class QqMenuFixture(string appId) : HttpMessageHandler
             fixture._onGet = null;
             await Reject<InvalidOperationException>(() => transport.SyncShortcutMenuAsync(ct, () => false));
             Require(fixture._puts == affectedWrites, "Cancellation or revoked local authorization prevents further writes.");
-            Console.WriteLine("QQ native C2C menu sync passed OAuth, merge, limits, conflicting changes, cancellation and idempotent retry.");
+
+            fixture.Set([other.DeepClone(), installed.DeepClone()]);
+            Task<bool> Sync(QqShortcutScope scope) => transport.SyncShortcutMenuAsync(ct, scope: scope);
+            string[] CurrentCommands() => fixture._items![1]!["sub_menu_items"]!.AsArray()
+                .Select(item => item!["send_message"]!.GetValue<string>()).ToArray();
+            Require(await Sync(QqShortcutScope.Session) && CurrentCommands().ToHashSet().SetEquals(
+                ["我的ID", "当前会话", "动作列表", "启动本会话", "注销本会话"]) &&
+                JsonNode.DeepEquals(fixture._items![0], other) && !await Sync(QqShortcutScope.Session),
+                "Global shortcuts migrate in place to the session commands without altering other menus.");
+            Require(await Sync(QqShortcutScope.PrimarySession) && CurrentCommands().ToHashSet().SetEquals(
+                ["我的ID", "当前会话", "动作列表", "截图"]), "The primary session menu switches RDP commands for its screenshot command.");
+            var primary = fixture._items!.DeepClone().AsArray();
+            primary[1]!["sub_menu_items"]!.AsArray().Add(customChild.DeepClone());
+            fixture.Set(primary);
+            int beforeScopeConflict = fixture._puts;
+            await Reject<InvalidOperationException>(() => Sync(QqShortcutScope.Global), "5 项");
+            Require(fixture._puts == beforeScopeConflict && JsonNode.DeepEquals(fixture._items![1]!["sub_menu_items"]![4], customChild),
+                "When a new layout cannot fit beside a custom submenu, leave the remote menu untouched.");
+            primary[1]!["sub_menu_items"]!.AsArray().RemoveAt(4);
+            fixture.Set(primary);
+            Require(await Sync(QqShortcutScope.Global) && CurrentCommands().ToHashSet().SetEquals(
+                ["我的ID", "状态", "动作列表", "启动RDP", "注销RDP"]) && JsonNode.DeepEquals(fixture._items![0], other),
+                "Switching a scoped app back to global removes its scope-only shortcuts.");
+            Console.WriteLine("QQ native C2C menu sync passed OAuth, scope migration, merge, limits, conflicting changes, cancellation and idempotent retry.");
         }
         finally { await transport.StopAsync(); }
     }

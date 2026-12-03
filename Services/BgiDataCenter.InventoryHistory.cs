@@ -168,7 +168,7 @@ public static partial class BgiDataCenter
 
     private sealed record InventoryHistoryChange(HashSet<long>? CandidateTimes, bool CheckArchive);
 
-    private static InventoryFolder[] CaptureInventoryHistory(string account, string root, InventoryFolder[] folders,
+    private static InventoryFolder[] CaptureInventoryHistory(string account, string root, string directory, InventoryFolder[] folders,
         CancellationToken ct, Dictionary<string, InventoryHistoryChange>? changes = null)
     {
         if (folders.Length == 0) return folders;
@@ -365,7 +365,7 @@ public static partial class BgiDataCenter
             long newest = LatestInventoryScanAt(db, tx, account, binding, profileId);
             var changed = new HashSet<long>();
             var update = changes?.GetValueOrDefault(profileId);
-            string archivePath = Path.Combine(InventoryDirectory(root), profileId, InventoryArchiveName);
+            string archivePath = Path.Combine(directory, profileId, InventoryArchiveName);
             foreach (var file in folder.Files.DistinctBy(item => item.Scan.ScannedAt)
                 .Where(file => update?.CandidateTimes?.Contains(file.Scan.ScannedAt.Ticks) != false)
                 .Where(file => !scope.HasChangeLedger || file.Scan.ScannedAt.Ticks >= cutoff ||

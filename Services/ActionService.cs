@@ -88,7 +88,7 @@ namespace SoulLink.Services
             => LaunchAsync(t, exePath, arguments, ct, bringToForeground: true, launchMode: ProgramLaunchMode.Explorer);
 
         private static async Task<ExecResult> LaunchAsync(Target t, string exePath, string? arguments,
-            CancellationToken ct, bool bringToForeground, ProgramLaunchMode? launchMode)
+            CancellationToken ct, bool bringToForeground, ProgramLaunchMode? launchMode, string? workingDirectory = null)
         {
             var elapsed = Stopwatch.StartNew();
             ct.ThrowIfCancellationRequested();
@@ -96,7 +96,7 @@ namespace SoulLink.Services
             if (string.IsNullOrWhiteSpace(exePath))
                 return ExecResult.Fail("没有配置要启动的程序路径。");
 
-            string exe = exePath.Trim().Trim('"');
+            string exe = launchMode.HasValue ? ResolveProgramPath(exePath) : exePath.Trim().Trim('"');
             bool batch = SystemLauncher.IsBatchFile(exe);
             if (launchMode != null && !RdpSessionOperation.UsesLocalSession(t.Account.RdpHost,
                 AccountScope.IsLanAgentPaired(t.Account)))
@@ -108,7 +108,9 @@ namespace SoulLink.Services
             if (!File.Exists(exe))
                 return ExecResult.Fail("目标程序不存在：" + exe);
 
-            string workingDir = Path.GetDirectoryName(exe) ?? "";
+            if (!TryResolveWorkingDirectory(workingDirectory, out string workingDir))
+                return ExecResult.Fail(InvalidWorkingDirectory);
+            if (workingDir.Length == 0) workingDir = Path.GetDirectoryName(exe) ?? "";
             string ownerSid = t.ExpectedOwnerSid;
             if (ownerSid.Length == 0 && (batch || launchMode != null || BrokerProgramProtocol.IsOrdinaryExecutable(exe)))
                 ownerSid = ReadSessionOwnerSid(t.Session.Id, t.Account.UserName) ?? "";
@@ -150,6 +152,29 @@ namespace SoulLink.Services
         {
             string fullPath = (path ?? "").Trim().Trim('"');
             return RdpFileDropProtocol.IsDrivePath(fullPath) && RdpFileDropProtocol.IsLocalDrive(fullPath[..3]);
+        }
+
+        internal const string InvalidWorkingDirectory = "工作目录必须是本机磁盘上已存在的文件夹完整路径。";
+
+        internal static bool TryResolveWorkingDirectory(string? value, out string directory)
+        {
+            directory = (value ?? "").Trim().Trim('"');
+            return directory.Length == 0 || RdpFileDropProtocol.IsDrivePath(directory) &&
+                RdpFileDropProtocol.IsLocalDrive(directory[..3]) && Directory.Exists(directory);
+        }
+
+        internal static string ResolveProgramPath(string value)
+        {
+            string path = value.Trim().Trim('"');
+            // Resolve common Windows interpreters from the system directory, without searching the host's PATH.
+            return path.ToLowerInvariant() switch
+            {
+                "cmd" or "cmd.exe" => Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                "powershell" or "powershell.exe" => Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+                "wscript" or "wscript.exe" => Path.Combine(Environment.SystemDirectory, "wscript.exe"),
+                "cscript" or "cscript.exe" => Path.Combine(Environment.SystemDirectory, "cscript.exe"),
+                _ => path
+            };
         }
 
         // ── 关闭 ──────────────────────────────────────────────────────────────
@@ -226,12 +251,13 @@ namespace SoulLink.Services
             => RestartAsync(t, exePath, arguments, ct, bringToForeground: false, launchMode: null);
 
         private static async Task<ExecResult> RestartAsync(Target t, string exePath, string? arguments,
-            CancellationToken ct, bool bringToForeground, ProgramLaunchMode? launchMode)
+            CancellationToken ct, bool bringToForeground, ProgramLaunchMode? launchMode, string? workingDirectory = null)
         {
             ct.ThrowIfCancellationRequested();
             if (!QuickActionPlan.IsAuthorized(t.Authorize)) return ExecResult.Fail(QuickActionPlan.AuthorizationChangedMessage);
             if (string.IsNullOrWhiteSpace(exePath)) return ExecResult.Fail("没有配置要重启的程序路径。");
             if (SystemLauncher.IsBatchFile(exePath)) return ExecResult.Fail("批处理脚本仅支持打开。重启时请选择实际运行的程序。");
+            if (launchMode.HasValue) exePath = ResolveProgramPath(exePath);
             if (Path.GetFileName(exePath).Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase))
             {
                 var guard = await BgiStartGuard.BeforeStartAsync(t.Session.Id, exePath, ct, authorize: t.Authorize).ConfigureAwait(false);
@@ -245,7 +271,7 @@ namespace SoulLink.Services
                 string.IsNullOrWhiteSpace(process.ExePath) || string.Equals(ProcessService.Normalize(process.ExePath), targetPath,
                     StringComparison.OrdinalIgnoreCase)))
                 return ExecResult.Fail("原进程尚未退出，已取消重启。");
-            var open = await LaunchAsync(t, exePath, arguments, ct, bringToForeground, launchMode).ConfigureAwait(false);
+            var open = await LaunchAsync(t, exePath, arguments, ct, bringToForeground, launchMode, workingDirectory).ConfigureAwait(false);
             return new ExecResult
             {
                 Ok = open.Ok,
@@ -382,6 +408,10 @@ namespace SoulLink.Services
             bool runBatch = SystemLauncher.IsBatchFile(action.ExePath);
             if (runBatch && (action.Kind != ActionKind.Launch || queueMode != BgiQueueMode.Off))
                 return ExecResult.Fail("批处理脚本仅支持直接打开。");
+            string workingDirectory = "";
+            if (queueMode == BgiQueueMode.Off && action.Kind != ActionKind.Close &&
+                !TryResolveWorkingDirectory(action.WorkingDirectory, out workingDirectory))
+                return ExecResult.Fail(InvalidWorkingDirectory);
 
             if (action.DelaySeconds > 0)
             {
@@ -393,14 +423,15 @@ namespace SoulLink.Services
             if (cfg.Accounts.FirstOrDefault(a => a?.Id == action.AccountId) is { LanAgentBinding.Length: > 0 } remote)
             {
                 if (!AccountScope.IsAllowed(remote, cfg)) return ExecResult.Fail("目标账号未授权。");
-                if (runBatch) return ExecResult.Fail("批处理快捷动作仅支持本机 Windows 会话。");
+                if (runBatch || workingDirectory.Length > 0)
+                    return ExecResult.Fail("批处理和自定义工作目录需要本机 Windows 会话。");
                 if (queueMode != BgiQueueMode.Off || action.CloseGenshin || (action.Kind == ActionKind.Launch && action.StopBgiFirst))
                     return ExecResult.Fail("局域网代理支持直接打开、关闭和重启授权程序。请关闭动作的茶包队列、停止 BGI 和关闭游戏选项。");
                 return await LanAgentHost.RunAsync(remote, action, authorize, ct).ConfigureAwait(false);
             }
 
             DesktopBgiLaunch.Route? desktopBgi = null;
-            if (desktopSavedAction && launchMode == ProgramLaunchMode.Explorer)
+            if (desktopSavedAction && launchMode == ProgramLaunchMode.Explorer && workingDirectory.Length == 0)
             {
                 var prepared = await DesktopBgiLaunch.PrepareAsync(action, cfg, ct).ConfigureAwait(false);
                 if (prepared.Error != null) return prepared.Error;
@@ -525,9 +556,11 @@ namespace SoulLink.Services
                 case ActionKind.Close:
                     return await CloseAsync(target, action.ExePath, ct).ConfigureAwait(false);
                 case ActionKind.Restart:
-                    return await RestartAsync(target, action.ExePath, action.Arguments, ct, bringToForeground, launchMode).ConfigureAwait(false);
+                    return await RestartAsync(target, action.ExePath, action.Arguments, ct, bringToForeground, launchMode,
+                        workingDirectory).ConfigureAwait(false);
                 default:
-                    return await LaunchAsync(target, action.ExePath, action.Arguments, ct, bringToForeground, launchMode).ConfigureAwait(false);
+                    return await LaunchAsync(target, action.ExePath, action.Arguments, ct, bringToForeground, launchMode,
+                        workingDirectory).ConfigureAwait(false);
             }
         }
 

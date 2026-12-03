@@ -64,7 +64,21 @@ internal sealed class QqGroupPanelFixture(string appId) : HttpMessageHandler
             await Reject<InvalidOperationException>(() => transport.SyncGroupPanelAsync(Group, ct, () => false));
             Require(fixture._created == 1 && fixture._updated == 2 && fixture._unrelated["items"]!.AsArray().Count == 1,
                 "Unknown pagination, conflicts, broader group scope or missing authorization leave remote panels alone.");
-            Console.WriteLine("QQ group panel sync passed group-scoped create, pagination, idempotent retry, merge, and association safety.");
+
+            conflicting.RemoveAt(2);
+            conflicting.Add(personal.DeepClone());
+            Task<bool> Sync(QqShortcutScope scope) => transport.SyncGroupPanelAsync(Group, ct, scope: scope);
+            JsonArray CurrentItems() => fixture._owned!["items"]!.AsArray();
+            string[] CurrentCommands() => CurrentItems().Where(item => item!["type"]!.GetValue<string>() == "command")
+                .Select(item => item!["name"]!.GetValue<string>()).ToArray();
+            Require(await Sync(QqShortcutScope.Session) && CurrentCommands().SequenceEqual(["我的ID", "当前会话", "启动本会话", "注销本会话"]) &&
+                CurrentItems().Any(item => JsonNode.DeepEquals(item, personal)) && !await Sync(QqShortcutScope.Session),
+                "The owned group panel migrates from global to scope-local commands and preserves its custom link.");
+            Require(await Sync(QqShortcutScope.PrimarySession) && CurrentCommands().SequenceEqual(["我的ID"]) &&
+                await Sync(QqShortcutScope.Global) && CurrentCommands().SequenceEqual(Commands) &&
+                CurrentItems().Any(item => JsonNode.DeepEquals(item, personal)) && fixture._created == 1 && fixture._targets.SequenceEqual([Group]),
+                "Primary and global layouts can reuse the specific-group panel without altering its identity, targets, or custom entries.");
+            Console.WriteLine("QQ group panel sync passed group-scoped create, scope migration, pagination, idempotent retry, merge, and association safety.");
         }
         finally { await transport.StopAsync(); }
     }

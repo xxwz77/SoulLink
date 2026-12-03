@@ -151,7 +151,7 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
         _bots.Add(config.AppId,bot);
         bot.Start();
     }
-    internal async Task<QqBindingProof> BindRecipientAsync(string appId,string newSecret,BotConfig? expected,
+    internal async Task<QqDestination> BindRecipientAsync(string appId,string newSecret,BotConfig? expected,
         QqDestinationKind kind,Action<string> showCode,CancellationToken request)
     {
         if (!TryEnter(out var moduleToken)) throw new InvalidOperationException("QQ 模块正在停止或更新。");
@@ -201,12 +201,22 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
         return old;
     }
     internal async Task SaveAsync(string appId,string newSecret,int port,bool webhook,Grant[] grants,
-        NotificationBinding[] bindings,bool groupWebhook,GroupRdpGrant[] groupGrants,BotConfig? expected)
+        NotificationBinding[] bindings,bool groupWebhook,GroupRdpGrant[] groupGrants,BotConfig? expected,
+        string? nickname, BotTargetScope? scope)
     {
         if (_stop == null || _stop.IsCancellationRequested) throw new InvalidOperationException("请重新打开模块。");
         if (_editing || _suspended) throw new InvalidOperationException("正在保存或更新模块。");
         if (appId.Length is < 1 or > 32 || !appId.All(char.IsAsciiDigit)) throw new ArgumentException("请填写数字 AppID。");
         if (newSecret.Length > 512) throw new ArgumentException("QQ AppSecret 无效。");
+        nickname = nickname?.Trim();
+        if (nickname?.Length > 64 || nickname?.Any(char.IsControl) == true)
+            throw new ArgumentException("机器人昵称须为 64 个字符以内，且不能包含控制字符。");
+        if (scope != null)
+        {
+            var target = ModuleMessaging.Targets().SingleOrDefault(t => scope.Matches(t.Id, t.User));
+            if (target == null) throw new ArgumentException("请选择当前可用的 Windows 会话。");
+            scope = new(target.Id, target.User);
+        }
         bool usesWebhook = webhook || groupWebhook;
         if (usesWebhook && port is < 1024 or > 65535) throw new ArgumentException("请填写 1024–65535 范围内的本机端口。");
         if (usesWebhook && _bots.Values.Any(b => b.Config.AppId != appId && b.Config.UsesWebhook && b.Config.Port == port))
@@ -223,7 +233,8 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
             throw new ArgumentException("群聊授权须指定已绑定群、有效的群内成员 OpenID 和 RDP 会话。");
         var secret = newSecret.Length == 0 ? old?.Config.Secret : SecretBox.Protect(newSecret);
         if (string.IsNullOrWhiteSpace(secret)) throw new ArgumentException("请填写机器人的 AppSecret。");
-        var next = new BotConfig(appId,secret,port,grants,webhook,bindings,groupWebhook,groupGrants);
+        var next = new BotConfig(appId,secret,port,grants,webhook,bindings,groupWebhook,groupGrants,
+            string.IsNullOrEmpty(nickname) ? null : nickname, scope);
         var configs = Bots.Select(b => b.Config).Where(c => c.AppId != appId).Append(next).ToArray();
         _editing=true;
         try
@@ -277,12 +288,10 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
                 try
                 {
                     var bots = await Application.Current.Dispatcher.InvokeAsync(() => Bots);
-                    MessagingTarget? legacy = null;
-                    if (bots.Any(b=>b.Config.ReceivesCommands) && !string.IsNullOrWhiteSpace(notice.User) && ModuleMessaging.Targets().Where(t =>
-                        string.Equals(t.User,notice.User,StringComparison.OrdinalIgnoreCase)).Take(2).ToArray() is [var target])
-                        legacy = target;
+                    var target = bots.Any(bot => bot.Config.Scope != null || bot.Config.ReceivesCommands)
+                        ? BotSession.ResolveNoticeTarget(notice.User) : null;
                     foreach (var bot in bots)
-                        await bot.NotifyAsync(legacy,notice.User,notice.Title + "\n" + notice.Body,ct).ConfigureAwait(false);
+                        await bot.NotifyAsync(target,notice.User,notice.Title + "\n" + notice.Body,ct).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 { LogBus.Warn("QQ 订阅通知发送失败",ex.GetType().Name); }

@@ -87,7 +87,7 @@ internal sealed class OfficialIncomeHistory : StackPanel
         _plot.Children.Clear();
         var legend = new WrapPanel { Margin = new Thickness(0, 6, 0, 1) };
         legend.Children.Add(Label("● 原石 · 左轴", "DesktopAccent", new Thickness(0, 0, 15, 0)));
-        legend.Children.Add(Label("◆ 摩拉 · 右轴", "VioletBrush"));
+        legend.Children.Add(Label("◆ 摩拉 · 右轴", "AmberBrush"));
         _plot.Children.Add(legend);
         _plot.Children.Add(chart);
         _chart = chart;
@@ -124,7 +124,7 @@ internal sealed class MonthlyIncomeChart : Control
     private int _selected;
 
     private static readonly DependencyProperty GemsBrush = ChartBrush("GemsBrush", Brushes.DeepSkyBlue);
-    private static readonly DependencyProperty MoraBrush = ChartBrush("MoraBrush", Brushes.MediumPurple);
+    private static readonly DependencyProperty MoraBrush = ChartBrush("MoraBrush", Brushes.Goldenrod);
     private static readonly DependencyProperty LinesBrush = ChartBrush("LinesBrush", Brushes.DimGray);
     private static readonly DependencyProperty LabelBrush = ChartBrush("LabelBrush", Brushes.WhiteSmoke);
     private static DependencyProperty ChartBrush(string name, Brush fallback) => DependencyProperty.Register(name,
@@ -138,7 +138,7 @@ internal sealed class MonthlyIncomeChart : Control
         _gemsStep = AxisStep(income => income.Primogems);
         _moraStep = AxisStep(income => income.Mora);
         SetResourceReference(GemsBrush, "DesktopAccent");
-        SetResourceReference(MoraBrush, "VioletBrush");
+        SetResourceReference(MoraBrush, "AmberBrush");
         SetResourceReference(LinesBrush, "StrokeMid");
         SetResourceReference(LabelBrush, "TextSecondary");
         Focusable = true;

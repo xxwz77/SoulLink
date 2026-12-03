@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
+using SoulLink.Plugins;
 using SoulLink.Services;
 
 namespace SoulLink.Views;
@@ -15,12 +16,25 @@ internal sealed class MessageSubscriptionsView : UserControl
     private readonly TextBox _amount = new();
     private readonly TextBox _cooldown = new();
     private readonly FrameworkElement _amountRow;
-    private readonly TextBlock _status = new();
+    private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0,8,0,0) };
 
     internal MessageSubscriptionsView()
     {
-        var panel = new StackPanel { MaxWidth = 580, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(16) };
-        Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        var panel = new StackPanel();
+        SetResourceReference(ForegroundProperty, "TextPrimary");
+        _status.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        System.Windows.Automation.AutomationProperties.SetLiveSetting(_status, System.Windows.Automation.AutomationLiveSetting.Polite);
+        var card = new Border { Child = panel };
+        card.SetResourceReference(StyleProperty, "DesktopCard");
+        var guide = ModuleSettingsColumns.CreateGuide("设置指引",
+            ("选择事件", "从左侧选择一个通知事件。不同事件的账号、关键词和提醒间隔分别保存。"),
+            ("缩小提醒范围", "只关注某个 Windows 账号时填入其用户名。关键词留空时会匹配所有内容。"),
+            ("检查接收端", "Android 通知需要手机端有通知权限。使用第三方通讯渠道时，可在对应模块里先发送一条测试通知。"));
+        Content = new ScrollViewer
+        {
+            Content = new ModuleSettingsColumns(card, guide) { Margin = new Thickness(16), MaxWidth = 1120 },
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+        };
         AddField(panel, "通知事件", _topics);
         panel.Children.Add(_enabled);
         AddField(panel, "Windows 账号（留空表示全部）", _account);
@@ -37,8 +51,16 @@ internal sealed class MessageSubscriptionsView : UserControl
 
     private static FrameworkElement AddField(Panel panel, string label, Control input)
     {
-        var row = new StackPanel { Margin = new Thickness(0, 4, 0, 10), MinWidth = 300 };
-        row.Children.Add(new Label { Content = label, Target = input });
+        var row = new StackPanel { Margin = new Thickness(0, 4, 0, 10) };
+        var caption = new Label
+        {
+            Content = new TextBlock { Text = label, TextWrapping = TextWrapping.Wrap },
+            Target = input,
+            Padding = new Thickness(0, 0, 0, 4),
+        };
+        caption.SetResourceReference(StyleProperty, "ModuleLabel");
+        System.Windows.Automation.AutomationProperties.SetLabeledBy(input, caption);
+        row.Children.Add(caption);
         row.Children.Add(input);
         panel.Children.Add(row);
         return row;
@@ -79,14 +101,20 @@ internal sealed class MessageSubscriptionsView : UserControl
         if (!int.TryParse(_cooldown.Text, out int seconds) || seconds is < 0 or > 86400 ||
             (topic.Id == "dogfood" && (!long.TryParse(_amount.Text, out amount) || amount < 0)))
         {
+            _status.SetResourceReference(TextBlock.ForegroundProperty, "RoseBrush");
             _status.Text = "提醒间隔可填 0 至 86400 秒，最低摩拉须为非负整数。";
             return;
         }
         try
         {
             MessageSubscriptions.SetRule(topic.Id, new(_enabled.IsChecked == true, _account.Text, _keyword.Text, amount, seconds));
+            _status.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
             _status.Text = "订阅已保存";
         }
-        catch (Exception ex) { _status.Text = ex.Message; }
+        catch (Exception ex)
+        {
+            _status.SetResourceReference(TextBlock.ForegroundProperty, "RoseBrush");
+            _status.Text = ex.Message;
+        }
     }
 }

@@ -16,6 +16,7 @@ const string secret = "qq-session-fixture";
 const string group = "verified-group";
 const string member = "first-member";
 const string peer = "another-member";
+const string personal = "private-openid";
 const string otherGroup = "second-verified-group";
 using var reservation = new TcpListener(IPAddress.Loopback, 0);
 reservation.Start();
@@ -82,32 +83,91 @@ try
     Require((await Command("still-bound", group, member, "我的ID")).Contains(member, StringComparison.Ordinal)
         && apiFixture.Replies.All(item => item.MessageId != "unbound") && ModuleMessaging.Calls.Count == 2,
         "A signed @ event for an unbound group cannot enter BotSession or call the target delegate.");
-    Console.WriteLine("QQ bound-group webhook → BotSession → fake RDP integration passed.");
+    const string newMember = "member-without-rdp-grants";
+    Require((await Command("lowercase-id", group, newMember, "我的id")).Contains(newMember, StringComparison.Ordinal)
+        && (await Command("spaced-id", group, newMember, "我的 Id")).Contains(newMember, StringComparison.Ordinal)
+        && ModuleMessaging.Calls.Count == 2,
+        "The group ID lookup accepts mixed case and returns an ID before the member has any RDP grants.");
+
+    var scoped = configuration with { WebhookEnabled = true, Scope = new("session-a", "USER-A"), Grants =
+    [
+        new(personal, "session-a", "user-a", BotPermission.Actions | BotPermission.Rdp | BotPermission.Screenshot | BotPermission.FlowPictures),
+        new(personal, "session-b", "user-b", BotPermission.Actions | BotPermission.Rdp | BotPermission.Screenshot | BotPermission.FlowPictures),
+        new(personal, "session-a", "replacement", BotPermission.Actions | BotPermission.Rdp | BotPermission.Screenshot | BotPermission.FlowPictures),
+    ] };
+    session.Update(scoped);
+    Require(await Command("start-scoped", group, member, "启动本会话") == "已记录启动 session-a" &&
+        (await Command("scoped-other-target", group, member, "启动RDP session-b")).Contains("已授权", StringComparison.Ordinal) &&
+        ModuleMessaging.Calls.Count == 3, "The scoped group shortcut executes exactly the independently granted session.");
+    Require((await Command("scoped-other-member", group, newMember, "启动本会话")).Contains("没有获准", StringComparison.Ordinal) &&
+        ModuleMessaging.Calls.Count == 3, "Binding a bot to a session grants no member access.");
+    string privateMenu = await Command("private-menu", null, personal, "当前会话");
+    Require(privateMenu.Contains("甲会话", StringComparison.Ordinal) && !privateMenu.Contains("乙会话", StringComparison.Ordinal),
+        "A scoped bot with broader saved personal grants shows only its one account.");
+    Require(await Command("private-start", null, personal, "启动本会话") == "已记录启动 session-a" && ModuleMessaging.Calls.Count == 4,
+        "The personal shortcut uses the bot scope and the recipient's separate RDP permission.");
+    string actions = await Command("private-actions", null, personal, "动作列表");
+    string mixedAction = await Command("private-mixed-action", null, personal, "执行 mixed");
+    Require(actions.Contains("单会话", StringComparison.Ordinal) && !actions.Contains("跨会话", StringComparison.Ordinal) &&
+        mixedAction.Contains("动作列表", StringComparison.Ordinal) && ModuleMessaging.ActionsRun.IsEmpty,
+        "A mixed-session action cannot run or appear in a session-specific action list.");
+    Require(await Command("private-allowed-action", null, personal, "执行 single") == "已记录动作 single" &&
+        ModuleMessaging.ActionsRun.ToArray().SequenceEqual(["single"]), "An action confined to the scoped session is usable.");
+
+    string picture = await Command("private-picture", null, personal, "截图");
+    string otherPicture = await Command("private-other-picture", null, personal, "截图 session-b");
+    Require(picture == "fixture-image" && otherPicture.Contains("授权", StringComparison.Ordinal) &&
+        ModuleMessaging.Captures.ToArray().SequenceEqual(["session-a"]), "The no-argument screenshot uses only the scoped target.");
+    var other = ModuleMessaging.Targets().Single(t => t.Id == "session-b");
+    var staleRecipients = (scoped with { Scope = null }).FlowRecipients(other.Id, other.User, true, true);
+    var deliveries = await session.SendFlowNotificationAsync(other, staleRecipients, "secret sample", [255, 216, 255, 217], token);
+    Require(deliveries == (0, 0, staleRecipients.Text.Length + staleRecipients.Images.Length),
+        "An automation's stale global recipients cannot send text or pictures outside the current scope.");
+    int notices = apiFixture.Replies.Count;
+    await session.NotifyAsync(other, "user-b", "wrong session", token);
+    await session.NotifyAsync(null, "user-a", "unresolved session", token);
+    Require(apiFixture.Replies.Count == notices, "Scoped account notices require the source to be identified as the exact scoped session.");
+    var matching = BotSession.ResolveNoticeTarget("User-a");
+    await session.NotifyAsync(matching, "User-a", "right session", token);
+    Require(apiFixture.Replies.Count == notices + 2 && apiFixture.Replies.Last().Content == "right session",
+        "The scoped source still delivers to configured recipients.");
+
+    ModuleMessaging.FirstUser = "replacement";
+    Require((await Command("reused-id", null, personal, "当前会话")).Contains("暂无", StringComparison.Ordinal) &&
+        (await Command("reused-group-id", group, member, "启动本会话")).Contains("没有获准", StringComparison.Ordinal) &&
+        ModuleMessaging.Calls.Count == 4, "Reusing an account ID with a different Windows user cannot expand the bot scope.");
+    ModuleMessaging.FirstUser = "user-a";
+    ModuleMessaging.BeforeRdpAuthorization = () => session.Update(scoped with { Scope = new("session-b", "user-b") });
+    await Post("changed-before-side-effect", group, member, "启动本会话");
+    await Command("after-change-drain", group, member, "我的ID");
+    Require(ModuleMessaging.Calls.Count == 4 && apiFixture.Replies.All(item => item.MessageId != "changed-before-side-effect"),
+        "Changing scope at the actual RDP dispatch invalidates both the operation and its success reply.");
+    Console.WriteLine("QQ group and personal webhook → BotSession → fake actions, notices, screenshots and RDP integration passed.");
 }
 finally { await session.StopAsync(); }
 
-async Task<string> Command(string id, string room, string sender, string command)
+async Task<string> Command(string id, string? room, string sender, string command)
 {
     await Post(id, room, sender, command);
     while (!apiFixture.Replies.TryPeek(out _) || !apiFixture.Replies.Any(item => item.MessageId == id))
         await Task.Delay(15, token);
     var reply = apiFixture.Replies.Single(item => item.MessageId == id);
-    Require(reply.Group == room, "Send the reply to the source group and original message.");
+    Require(reply.Destination == (room ?? sender), "Send the reply to the source conversation and original message.");
     return reply.Content;
 }
 
-async Task Post(string id, string room, string sender, string command)
+async Task Post(string id, string? room, string sender, string command)
 {
     var body = JsonSerializer.SerializeToUtf8Bytes(new
     {
         op = 0,
-        t = "GROUP_AT_MESSAGE_CREATE",
+        t = room == null ? "C2C_MESSAGE_CREATE" : "GROUP_AT_MESSAGE_CREATE",
         d = new
         {
             id,
-            content = "<@fixture-bot> " + command,
+            content = room == null ? command : "<@fixture-bot> " + command,
             group_openid = room,
-            author = new { member_openid = sender },
+            author = new { member_openid = sender, user_openid = sender },
             message_scene = new { ext = new[] { "msg_idx=1" } }
         }
     });
@@ -133,7 +193,7 @@ static void Require(bool condition, string description)
 
 internal sealed class QqApiFixture(string app) : HttpMessageHandler
 {
-    internal sealed record Reply(string Group, string MessageId, string Content);
+    internal sealed record Reply(string Destination, string? MessageId, string Content);
     internal readonly ConcurrentQueue<Reply> Replies = new();
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -142,13 +202,16 @@ internal sealed class QqApiFixture(string app) : HttpMessageHandler
             throw new InvalidOperationException("Unexpected QQ test request.");
         if (uri.AbsolutePath == "/app/getAppAccessToken")
             return Result(new { access_token = "qq-session-token", expires_in = 3600 });
-        if (uri.Segments is not ["/", "v2/", "groups/", var room, "messages"] ||
+        if (uri.Segments is not ["/", "v2/", "groups/" or "users/", var destination, var endpoint] ||
             request.Headers.Authorization?.ToString() != "QQBot qq-session-token" ||
             request.Headers.GetValues("X-Union-Appid").Single() != app)
-            throw new InvalidOperationException("Unexpected destination for a passive group reply.");
+            throw new InvalidOperationException("Unexpected QQ destination.");
+        if (endpoint == "files") return Result(new { file_info = "fixture-image" });
+        if (endpoint != "messages") throw new InvalidOperationException("Unexpected QQ endpoint.");
         using var body = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync(ct));
-        Replies.Enqueue(new(room.TrimEnd('/'), body.RootElement.GetProperty("msg_id").GetString()!,
-            body.RootElement.GetProperty("content").GetString()!));
+        var payload = body.RootElement;
+        Replies.Enqueue(new(destination.TrimEnd('/'), payload.TryGetProperty("msg_id", out var id) ? id.GetString() : null,
+            payload.TryGetProperty("content", out var content) ? content.GetString()! : payload.GetProperty("media").GetProperty("file_info").GetString()!));
         return Result(new { id = "fixture-reply" });
     }
 
@@ -179,9 +242,13 @@ namespace SoulLink.Services
     internal static class ModuleMessaging
     {
         internal static readonly ConcurrentQueue<(string Id, bool Start)> Calls = new();
+        internal static readonly ConcurrentQueue<string> ActionsRun = new();
+        internal static readonly ConcurrentQueue<string> Captures = new();
+        internal static string FirstUser = "user-a";
+        internal static Action? BeforeRdpAuthorization;
         internal static MessagingTarget[] Targets() =>
         [
-            new("session-a", "甲会话", "user-a", true),
+            new("session-a", "甲会话", FirstUser, true),
             new("session-b", "乙会话", "user-b", false),
             new("session-c", "未授权会话", "user-c", false),
             new(QuickActionPlan.PrimaryId, "主会话", "master-user", true),
@@ -189,14 +256,26 @@ namespace SoulLink.Services
         internal static Task<string> SetRdpAsync(string id, bool start, Func<bool> allowed, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
+            Interlocked.Exchange(ref BeforeRdpAuthorization, null)?.Invoke();
             if (!allowed()) throw new InvalidOperationException("The fake target did not receive current authorization.");
             Calls.Enqueue((id, start));
             return Task.FromResult("已记录" + (start ? "启动 " : "注销 ") + id);
         }
-        internal static MessagingAction[] Actions() => throw new InvalidOperationException("No real actions are available.");
+        internal static MessagingAction[] Actions() =>
+        [new("single", "单会话", ["session-a"]), new("mixed", "跨会话", ["session-a", "session-b"])];
         internal static Task<string> RunAsync(string id, Func<string, bool> allowed, CancellationToken ct)
-            => throw new InvalidOperationException("No real actions are executed.");
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!Actions().Single(action => action.Id == id).Targets.All(allowed)) throw new InvalidOperationException("Unapproved fixture action.");
+            ActionsRun.Enqueue(id);
+            return Task.FromResult("已记录动作 " + id);
+        }
         internal static Task<byte[]> CaptureAsync(string id, Func<bool> allowed, CancellationToken ct)
-            => throw new InvalidOperationException("No real screenshots are captured.");
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!allowed()) throw new InvalidOperationException("Unapproved fixture screenshot.");
+            Captures.Enqueue(id);
+            return Task.FromResult<byte[]>([255, 216, 255, 217]);
+        }
     }
 }

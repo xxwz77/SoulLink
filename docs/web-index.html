@@ -1187,7 +1187,7 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
   </div>
   <div id="remoteSwitch" class="userswitch" style="display:none" aria-label="切换查看账号"></div>
   <div class="right">
-    <label id="workspaceAccount" hidden>当前账号 <select id="selectedAccount"></select></label>
+    <label id="workspaceAccount" hidden><span id="workspaceAccountLabel">当前账号</span> <select id="selectedAccount"></select></label>
     <!-- ★ 3.3.8：实时画面的操作全部移到顶栏。
          原来它们在画面下方单独占一整行，白吃掉可视高度（用户明确要求）。 -->
     <span id="kbBadge">⌨ 键盘已开</span>
@@ -1300,6 +1300,7 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
   <a href="#/updates" data-page="updates">BGI 更新</a>
 <!-- DESKTOP_PLUGIN_NAV -->
   <a href="/api/remote/browser/" id="hostedDeviceSwitch" hidden>切换设备</a>
+  <button type="button" id="workspaceNavRetry" hidden>重新加载导航账号</button>
 </nav>
 <main>
   <section id="taskEditorPage" aria-labelledby="taskEditorTitle" hidden>
@@ -1907,7 +1908,10 @@ function workspaceSessionUsers(data) {
 
 function workspaceUrl(page, user) {
   if (page === 'overview') return workspaceHome + '#/';
-  if (page === 'actions' || page === 'updates') return workspaceHome + '#/' + page;
+  if (page === 'actions' || page === 'updates') {
+    const accountId = user?.id || workspaceAccountId;
+    return workspaceHome + '#/' + page + (accountId ? '/' + encodeURIComponent(accountId) : '');
+  }
   if (!user || user.primarySession && page !== 'remote' ||
       page === 'remote' && (!user.online || (hostedDeviceRoot || user.primarySession) && !workspaceCanView(user))) return '';
   if (page === 'miyoushe' && !enabledMiyousheRegions().length) return '';
@@ -1917,17 +1921,18 @@ function workspaceUrl(page, user) {
   return workspaceHome + (page === 'ledger' ? ledgerViews.get(user.id)?.hash || url : url);
 }
 
-function syncWorkspace(page, user) {
+function syncWorkspace(page, user, requestedId = '') {
   workspacePage = page;
-  workspaceAccountId = user?.id || '';
+  workspaceAccountId = user?.id || requestedId;
   const picker = $('selectedAccount');
-  const accounts = page === 'miyoushe' ? users.filter(account => !account.primarySession) : users;
+  const accounts = page === 'miyoushe' || page === 'tasks' ? users.filter(account => !account.primarySession) : users;
   const options = accounts.map(u => '<option value="' + esc(u.id) + '">' + esc(u.label || u.user || u.id) + '</option>').join('');
   if (picker.lastOptions !== options) {
     picker.innerHTML = options;
     picker.lastOptions = options;
   }
   $('workspaceAccount').hidden = !user || page === 'actions' || page === 'updates';
+  $('workspaceAccountLabel').textContent = '当前账号';
   picker.value = workspaceAccountId;
   $('workspaceNav').querySelectorAll('[data-page]').forEach(link => {
     const key = link.dataset.page;
@@ -2168,7 +2173,7 @@ function closeViewer() {
 }
 
 // ══════════ 视频流播放 ══════════
-// 桌面优先用 WebCodecs 解码直连流，移动设备和直连未能起播的桌面用同源 fMP4。
+// 桌面优先用 WebCodecs，HTTPS 使用同源 H.264，兼容播放通过同源 fMP4。
 // 暂停或页面隐藏时断流，恢复时重新连接。
 let liveRunning = false;      // 是否处于「应播放」状态（true 时才允许重连）
 let pageInactive = false;     // pagehide 与 pageshow 之间页面可能仍报告可见
@@ -2189,8 +2194,8 @@ const mobileOrTablet = navigator.userAgentData?.mobile === true
     || (navigator.maxTouchPoints > 0 && window.matchMedia?.('(pointer: coarse)')?.matches);
 const fmp4MediaSources = [window.ManagedMediaSource, window.MediaSource, window.WebKitMediaSource].filter(Boolean);
 const forceFmp4 = new URLSearchParams(location.search).get('live') === 'fmp4';
-// 记住本页每个账号使用的播放通道。
-const desktopVideoMode = new Map();
+// 记住本页已回退的 Windows 会话，避免重连时反复尝试起播失败的流。
+const fmp4FallbackSessions = new Map();
 let fmp4Playback = null;
 
 // ═════════════ 播放器状态必须放在模块级（2026-11-23 修复）═════════════
@@ -2301,9 +2306,21 @@ function canPlayLive() {
 }
 
 function useFmp4Playback(session) {
-  if (hostedDeviceRoot) return forceFmp4 || !webCodecsSupported || desktopVideoMode.get(session.id) === 'fmp4';
-  return forceFmp4 || mobileOrTablet || !webCodecsSupported || location.protocol === 'https:' ||
-    !directBase(session) || desktopVideoMode.get(session.id) === 'fmp4';
+  return !!fmp4PlaybackReason(session);
+}
+
+function fmp4PlaybackReason(session) {
+  if (forceFmp4) return '网址指定 fMP4';
+  if (!window.isSecureContext) return '当前网址不是安全上下文，浏览器无法启用 WebCodecs';
+  if (!webCodecsSupported) return '当前浏览器不支持 WebCodecs';
+  if (!hostedDeviceRoot && mobileOrTablet) return '移动设备兼容模式';
+  if (!hostedDeviceRoot && location.protocol !== 'https:' && !directBase(session)) return '当前会话没有视频直连端口';
+  if (fmp4FallbackSessions.get(session.id) === session.sessionId) return 'WebCodecs 起播失败，已切换兼容播放';
+  return '';
+}
+
+function useSameOriginWebStream(session) {
+  return !hostedDeviceRoot && (location.protocol === 'https:' || useFmp4Playback(session));
 }
 
 function reconnectDelay() {
@@ -2371,12 +2388,18 @@ function liveResponseIssue(response) {
     ? '（视频代理 HTTP ' + upstream + '）' : '');
 }
 
-function markLiveDiag(protocol, phase, httpStatus) {
+function markLiveDiag(protocol, phase, httpStatus, milestone) {
+  const now = performance.now();
   if (!liveDiagAttempt || liveDiagAttempt.protocol !== protocol || phase === '等待 HTTP 响应') {
-    liveDiagAttempt = { protocol, started: performance.now(), httpStatus: null, phase };
+    liveDiagAttempt = { protocol, started: now, httpStatus: null, phase };
   }
   liveDiagAttempt.phase = phase;
-  if (Number.isInteger(httpStatus)) liveDiagAttempt.httpStatus = httpStatus;
+  const elapsed = now - liveDiagAttempt.started;
+  if (Number.isInteger(httpStatus)) {
+    liveDiagAttempt.httpStatus = httpStatus;
+    liveDiagAttempt.responseMs ??= elapsed;
+  }
+  if (milestone) liveDiagAttempt[milestone] ??= elapsed;
   paintLiveDiagClient();
 }
 
@@ -2386,16 +2409,25 @@ function liveDiagDetails(attempt) {
   const quality = video?.getVideoPlaybackQuality?.();
   const buffer = video?.buffered;
   const bufferSeconds = buffer?.length ? Math.max(0, buffer.end(buffer.length - 1) - video.currentTime) : null;
+  const timing = (label, ms) => Number.isFinite(ms) ? label + ' ' + Math.round(ms) + ' ms' : '';
   return [
     [attempt.protocol, attempt.phase,
       attempt.httpStatus === null ? '' : 'HTTP ' + attempt.httpStatus,
-      ((performance.now() - attempt.started) / 1000).toFixed(1) + ' 秒'].filter(Boolean).join(' · '),
+      '本次连接 ' + ((performance.now() - attempt.started) / 1000).toFixed(1) + ' 秒'].filter(Boolean).join(' · '),
+    h264 ? '浏览器解码 · WebCodecs' : '',
+    attempt.playbackReason ? '兼容播放原因 · ' + attempt.playbackReason : '',
+    [timing('HTTP 响应', attempt.responseMs), timing('首个媒体分片', attempt.firstMediaMs),
+      timing(attempt.protocol === 'H.264' ? '首帧绘制' : '开始播放', attempt.playingMs)].filter(Boolean).join(' · '),
     failStreak ? '连续重连次数 ' + failStreak : '',
     h264 && (h264.decoded || h264.skipped) ? '本机解码 ' + h264.decoded + ' 帧 · 绘制 ' + h264.presented +
       ' 帧 · 跳过 ' + h264.skipped + ' 帧 · 丢弃过期输出 ' + h264.staleOutputs + ' 帧' : '',
     Number.isFinite(h264?.lastDecodeAgeMs) ? '浏览器接收至最近解码 ' +
       h264.lastDecodeAgeMs.toFixed(0) + ' 毫秒 · 按帧龄恢复 ' + h264.ageRecoveries + ' 次' : '',
-    quality?.totalVideoFrames ? '播放 ' + quality.totalVideoFrames + ' 帧 · 掉帧 ' + quality.droppedVideoFrames + ' 帧' : '',
+    quality?.totalVideoFrames ? '总帧 ' + quality.totalVideoFrames + ' · 掉帧 ' + quality.droppedVideoFrames +
+      '（' + (quality.droppedVideoFrames / quality.totalVideoFrames * 100).toFixed(1) + '%）' : '',
+    [video?.videoWidth && video.videoHeight ? '视频尺寸 ' + video.videoWidth + ' × ' + video.videoHeight : '',
+      video && Number.isFinite(attempt.playingMs) ? '主动追帧跳转 ' + attempt.catchUpSeeks + ' 次' : '']
+      .filter(Boolean).join(' · '),
     bufferSeconds !== null ? '距缓冲末端 ' + bufferSeconds.toFixed(2) + ' 秒' : '',
   ].filter(Boolean).join('\n');
 }
@@ -2697,8 +2729,8 @@ function offerLiveRefresh(message) {
   setPh(message, true, '刷新页面', () => location.reload());
 }
 
-function offerFmp4Login() {
-  setPh('fMP4 需要网页登录。登录后回到此页重新连接。', true, '打开登录', () => {
+function offerWebStreamLogin() {
+  setPh('视频播放需要网页登录。登录后回到此页重新连接。', true, '打开登录', () => {
     window.open('/taskedit/login', '_blank', 'noopener');
     setPh('登录后回到此页，点击重新连接。', true);
   });
@@ -2706,6 +2738,10 @@ function offerFmp4Login() {
 
 async function startFmp4() {
   markLiveDiag('fMP4', '等待 HTTP 响应');
+  const diagnostic = liveDiagAttempt;
+  diagnostic.playbackReason = fmp4PlaybackReason(cur);
+  diagnostic.catchUpSeeks = 0;
+  paintLiveDiagClient();
   if (!fmp4MediaSources.length) {
     setPh('当前浏览器不支持实时视频播放。请使用新版 Chrome、Edge，或更新 iPhone/iPad 上的 Safari。', false);
     return;
@@ -2759,7 +2795,7 @@ async function startFmp4() {
     gotFrame = true;
     video.classList.add('show');
     $('vframe').classList.remove('show');
-    if (firstFrame) markLiveDiag('fMP4', '浏览器开始播放');
+    if (firstFrame) markLiveDiag('fMP4', '浏览器开始播放', undefined, 'playingMs');
     lastAdvance = performance.now();
     failStreak = 0;
     setPh(null, false);
@@ -2800,6 +2836,8 @@ async function startFmp4() {
     if (target !== null) {
       lastSeekAt = now;
       video.currentTime = target;
+      diagnostic.catchUpSeeks++;
+      paintLiveDiagClient();
     }
   }
 
@@ -2858,7 +2896,7 @@ async function startFmp4() {
     markLiveDiag('fMP4', response.ok ? '等待初始化分片' : issue || 'HTTP 请求未成功', response.status);
     if (response.status === 401) {
       stopFmp4();
-      if (!hostedDeviceRoot) offerFmp4Login();
+      if (!hostedDeviceRoot) offerWebStreamLogin();
       return;
     }
     if (response.status === 403) {
@@ -2910,6 +2948,7 @@ async function startFmp4() {
         fail('fMP4 视频流已结束。', true);
         return;
       }
+      if (!initial && !requestedPlay) markLiveDiag('fMP4', '正在写入首个媒体分片', undefined, 'firstMediaMs');
       await waitForFmp4Event(buffer, 'updateend', signal, () => buffer.appendBuffer(segment));
       if (!isCurrent()) return;
       if (initial) { initial = false; markLiveDiag('fMP4', '等待媒体分片'); continue; }
@@ -2987,8 +3026,8 @@ async function resolveStreamVersion(base, token, signal) {
 
 // ── P0 传输层（2026-11-24）：客户端按需 IDR（限流 500ms，与服务端 300ms 双保险）──
 //   解码失败/花屏时先请求关键帧而非断流重连（重连 = 新订阅 + 等 IDR + 首帧，代价极大）。
-async function requestIdr(base, token, signal, session) {
-  if ((!base && !hostedDeviceRoot) || signal.aborted) return false;
+async function requestIdr(base, token, signal, session, relay) {
+  if ((!base && !hostedDeviceRoot && !relay) || signal.aborted) return false;
   const now = Date.now();
   if (now - _lastIdrReqMs < 500) return false;   // 客户端限流
   _lastIdrReqMs = now;
@@ -2996,6 +3035,7 @@ async function requestIdr(base, token, signal, session) {
     const headers = token ? { 'X-SoulLink-Token': token } : {};
     const r = hostedDeviceRoot
       ? await workspaceFetch(hostedStreamPath('/idr', session), { method: 'POST', signal })
+      : relay ? await fetch(relay.base + '/idr', { method: 'POST', headers: relay.headers, signal, credentials: 'same-origin' })
       : await fetch(base + '/api/idr', { method: 'POST', headers, signal });
     const d = await r.json();
     return !!(d && d.ok);
@@ -3229,14 +3269,18 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
   async function startStream() {
     markLiveDiag('H.264', '等待 HTTP 响应');
     if (!workspaceCanView(cur) || !canPlayLive() || h264Active) return;
+    const session = cur;
+    const relay = !hostedDeviceRoot && location.protocol === 'https:' ? webStreamRequest(session) : null;
+    if (relay && (!Number.isInteger(session.sessionId) || session.sessionId <= 0)) {
+      offerLiveRefresh('当前会话暂不可用，请刷新页面后重试。');
+      return;
+    }
     const myGen = ++h264Gen;
     h264Active = true;
-    const session = cur;
-    const accountId = session.id;
-    const base = directBase(session);
-    const tok = directToken();
+    const base = relay ? '' : directBase(session);
+    const tok = base ? directToken() : '';
     const ac = new AbortController();
-    const requestStreamIdr = () => requestIdr(base, tok, ac.signal, session);
+    const requestStreamIdr = () => requestIdr(base, tok, ac.signal, session, relay);
 
     let reader = null;
     let decoder = null;
@@ -3290,10 +3334,10 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
     const fail = (msg, e) => {
       if (myGen !== h264Gen) return;      // 已换代：静默退出，别干扰新流
       if (e) console.warn(msg, e); else console.warn(msg);
-      if (!gotFrame && (base || hostedDeviceRoot) && fmp4MediaSources.length) {
+      if (!gotFrame && (base || hostedDeviceRoot || relay) && fmp4MediaSources.length) {
         if (hasHeldInput()) releaseAllInputs();
         stopH264();
-        desktopVideoMode.set(accountId, 'fmp4');
+        fmp4FallbackSessions.set(session.id, session.sessionId);
         closeWsInput();
         hideRemoteCursor();
         stopFpsPolling();
@@ -3367,11 +3411,12 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
 
     try {
       // 代理支持 streamVersion>=2 时走 /stream?v=2（4 字节大端长度前缀）。
-      const framed = !!hostedDeviceRoot || (await resolveStreamVersion(base, tok, ac.signal)) >= 2;
+      let framed = !!(hostedDeviceRoot || relay) || (await resolveStreamVersion(base, tok, ac.signal)) >= 2;
       if (myGen !== h264Gen || !canPlayLive()) return;
       let q = (base && tok) ? '?token=' + encodeURIComponent(tok) : '';
       if (framed) q += (q ? '&' : '?') + 'v=2';
-      const url = hostedDeviceRoot ? hostedStreamPath('', session) + '&v=2' : (base || '') + '/stream' + q;
+      const url = hostedDeviceRoot ? hostedStreamPath('', session) + '&v=2'
+        : relay ? relay.base + '/stream?v=2' : base + '/stream' + q;
       // 呈现层优先 WebGL2，不可用时使用 2D drawImage。
       const glR = getGlRenderer(canvas);
       const ctx = glR ? null : canvas.getContext('2d', { alpha: false });
@@ -3422,8 +3467,7 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
             lastFrameAtMs = performance.now();
             if (!gotFrame) {
               gotFrame = true;
-              markLiveDiag('H.264', '已绘制首帧');
-              desktopVideoMode.set(accountId, 'direct');
+              markLiveDiag('H.264', '已绘制首帧', undefined, 'playingMs');
               failStreak = 0;             // 出画面了，失败计数清零
               initMobileLiveFrame();
             }
@@ -3448,18 +3492,38 @@ void main(){ outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)); }`;
       }, FIRST_BYTE_MS);
       let resp;
       try {
-        resp = await workspaceFetch(url, { cache: 'no-store', signal: ac.signal });
+        const options = { cache: 'no-store', signal: ac.signal };
+        if (relay) Object.assign(options, { headers: relay.headers, credentials: 'same-origin' });
+        resp = await workspaceFetch(url, options);
+        // Older agents can still supply Annex-B through the authenticated relay.
+        if (relay && resp.status === 409 && resp.headers.get('X-SoulLink-Video-Issue') === 'video_protocol'
+            && myGen === h264Gen && canPlayLive()) {
+          resp.body?.cancel().catch(() => {});
+          framed = false;
+          resp = await workspaceFetch(relay.base + '/stream', options);
+        }
       } finally {
         clearTimeout(firstByteTimer);
       }
       if (myGen !== h264Gen || !canPlayLive()) { resp.body?.cancel().catch(() => {}); return; }
       const issue = liveResponseIssue(resp);
       markLiveDiag('H.264', resp.ok ? '等待关键帧' : issue || 'HTTP 请求未成功', resp.status);
-      if (hostedDeviceRoot && resp.status === 401) { stopLive(); return; }
+      if ((hostedDeviceRoot || relay) && resp.status === 401) {
+        resp.body?.cancel().catch(() => {});
+        if (hostedDeviceRoot) stopLive();
+        else { stopH264(); offerWebStreamLogin(); }
+        return;
+      }
       if (resp.status === 403) {
         resp.body?.cancel().catch(() => {});
         stopLive();
         setPh('网页远控已关闭或没有观看权限。', false);
+        return;
+      }
+      if (relay && resp.status === 409) {
+        resp.body?.cancel().catch(() => {});
+        stopH264();
+        offerLiveRefresh(issue || '当前会话或代理已变更，请刷新页面后重试。');
         return;
       }
       if (!resp.ok || !resp.body) throw new Error(issue || '视频请求失败（HTTP ' + resp.status + '）');
@@ -3847,7 +3911,7 @@ function pumpWs() {
 
 async function postInputRaw(body, httpOnly, session = cur, keepalive = false) {
   if (!session?.remoteControlEnabled) return null;
-  const relay = !hostedDeviceRoot && useFmp4Playback(session) ? webStreamRequest(session) : null;
+  const relay = useSameOriginWebStream(session) ? webStreamRequest(session) : null;
   const base = relay ? '' : directBase(session);
   const fullBody = base ? { ...body, sid: session.sessionId } : body;
   // Use HTTP for unload/release cleanup even if the active socket is closing.
@@ -6344,7 +6408,7 @@ function startFpsPolling() {
   stopFpsPolling();
   if (!cur || !canPlayLive() || hostedDeviceRoot) return;
   refreshCaptureBackend();
-  if (useFmp4Playback(cur)) return;
+  if (useSameOriginWebStream(cur)) return;
   __fpsPollTimer = setInterval(refreshCaptureBackend, 2000);
 }
 function stopFpsPolling() {
@@ -6356,7 +6420,7 @@ function stopFpsPolling() {
 async function refreshCaptureBackend() {
   const session = cur;
   if (!session || !canPlayLive() || fpsPollRequest) return;
-  const base = useFmp4Playback(session) ? '' : directBase(session);
+  const base = useSameOriginWebStream(session) ? '' : directBase(session);
   const backend = $('capBackend');
   if (!base) {
     if (backend) backend.textContent = '—';
@@ -6778,7 +6842,40 @@ function hideFuncPages() {
   $('invHeader').hidden = true;
 }
 
-async function showTaskEditor() {
+function taskEditorAccount(query, accounts) {
+  const name = query.get('account');
+  const ordinary = accounts.filter(user => !user.primarySession);
+  if (name) {
+    return ordinary.find(user => user.user === name) ||
+      ordinary.find(user => user.user?.toLowerCase() === name.toLowerCase());
+  }
+  const path = query.get('bgi');
+  if (!path) return null;
+  const directory = value => (value || '').trim().replaceAll('\\', '/')
+    .replace(/\/+$/, '').replace(/\/[^/]+\.exe$/i, '').toLowerCase();
+  const matches = ordinary.filter(user => user.bgiPath && directory(user.bgiPath) === directory(path));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+async function refreshTaskNavigation() {
+  const retry = $('workspaceNavRetry');
+  retry.disabled = true;
+  try {
+    await ensureSessions();
+    const edited = taskEditorAccount(new URLSearchParams(location.search), users);
+    const navAccount = edited || users.find(user => !user.primarySession);
+    syncWorkspace('tasks', navAccount);
+    if (!edited && navAccount) $('workspaceAccountLabel').textContent = '导航账号';
+    $('liveCount').textContent = users.filter(user => user.online).length + ' 在线';
+    retry.hidden = true;
+  } catch {
+    retry.hidden = false;
+  } finally {
+    retry.disabled = false;
+  }
+}
+
+function showTaskEditor() {
   if ($('taskEditorFrame')) return;
   hideRemoteUi();
   hideFuncPages();
@@ -6798,16 +6895,8 @@ async function showTaskEditor() {
   frame.src = '/taskedit/?' + frameQuery;
   panel.append(frame);
 
-  try {
-    await ensureSessions();
-    const account = query.get('account');
-    const user = users.find(user => user.user === account) || (account
-      ? users.find(user => user.user?.toLowerCase() === account.toLowerCase()) : null);
-    syncWorkspace('tasks', user);
-    $('liveCount').textContent = users.filter(user => user.online).length + ' 在线';
-  } catch {
-    // The editor reports its own availability and account errors.
-  }
+  $('workspaceNavRetry').onclick = refreshTaskNavigation;
+  void refreshTaskNavigation();
 }
 
 // 用户切换器：容器 + 当前账号 + 选中回调。无账号时隐藏。
@@ -8828,14 +8917,36 @@ async function refreshQuickActions(keepStatus = false) {
   }
 }
 
-function showQuickActions() {
+function syncGlobalNavigation(page, requestedId, signal) {
+  const id = requestedId || workspaceAccountId;
+  const sync = () => syncWorkspace(page, users.find(user => user.id === id) || users[0], id);
+  sync();
+  const retry = $('workspaceNavRetry');
+  const load = async () => {
+    retry.disabled = true;
+    try {
+      await ensureSessions(signal);
+      if (signal.aborted) return;
+      sync();
+      retry.hidden = true;
+    } catch {
+      if (!signal.aborted) retry.hidden = false;
+    } finally {
+      if (!signal.aborted) retry.disabled = false;
+    }
+  };
+  retry.onclick = load;
+  void load();
+}
+
+function showQuickActions(accountId) {
   hideRemoteUi();
   hideFuncPages();
   document.body.classList.add('page-func');
   document.title = '快捷动作 · SoulLink';
-  syncWorkspace('actions', users.find(user => user.id === workspaceAccountId) || users[0]);
   $('quickActionsPage').hidden = false;
   quickActions.page = new AbortController();
+  syncGlobalNavigation('actions', accountId, quickActions.page.signal);
   renderQuickActions();
   void refreshQuickActions();
   if (quickActions.run?.id) void pollQuickAction(quickActions.run, quickActions.page);
@@ -9484,14 +9595,14 @@ function scheduleBgiUpdateStatus() {
   }, 2000);
 }
 
-function showBgiUpdates() {
+function showBgiUpdates(accountId) {
   hideRemoteUi();
   hideFuncPages();
   document.body.classList.add('page-func');
   document.title = 'BGI 更新 · SoulLink';
-  syncWorkspace('updates', users.find(user => user.id === workspaceAccountId) || users[0]);
   $('bgiUpdatesPage').hidden = false;
   bgiUpdates.scope = new AbortController();
+  syncGlobalNavigation('updates', accountId, bgiUpdates.scope.signal);
   if (hostedDeviceRoot) bgiTrust.open();
   renderBgiUpdateJob();
   void loadBgiUpdates();
@@ -10474,6 +10585,7 @@ new MutationObserver(drawInventoryHistory).observe(document.documentElement, {at
 
 // ── 路由分发 ─────────────────────────────────────────────────
 function route() {
+  $('workspaceNavRetry').hidden = true;
   if (taskWorkspace) { showTaskEditor(); return; }
   stopHostedStatus();
   stopMiyousheView();
@@ -10509,8 +10621,8 @@ function route() {
   if (page === 'ledger') { showLedger(decodeURIComponent((parts[1] || '').split('?')[0])); return; }
   if (page === 'earnings') { showEarnings(id); return; }
   if (page === 'miyoushe') { showMiyoushe(id); return; }
-  if (page === 'actions') { showQuickActions(); return; }
-  if (page === 'updates') { showBgiUpdates(); return; }
+  if (page === 'actions') { showQuickActions(id); return; }
+  if (page === 'updates') { showBgiUpdates(id); return; }
   if (desktopPluginPages.has(page)) { desktopPluginPages.get(page).show(id); return; }
   if (page === 'inventory') { showInventory(id); return; }
   showOverview();

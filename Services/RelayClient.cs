@@ -513,6 +513,7 @@ namespace SoulLink.Services
                 {
                     try
                     {
+                        uint logPeer = 0;
                         using var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, leaveOpen: true);
                         while (!_disposed)
                         {
@@ -523,6 +524,13 @@ namespace SoulLink.Services
                                 break;
                             }
                             using var json = JsonDocument.Parse(line);
+                            if (json.RootElement.TryGetProperty("Event", out var logEvent) && logEvent.GetString() == "appLog")
+                            {
+                                if (logPeer == 0) logPeer = VerifyLogPeer(pipe);
+                                if (logPeer != 0 && json.RootElement.TryGetProperty("Log", out var log))
+                                    SaveAgentLog(log, logPeer);
+                                continue;
+                            }
                             if (BrokerBacked && json.RootElement.TryGetProperty("Event", out var windowEvent)
                                 && windowEvent.GetString() == "programWindow"
                                 && json.RootElement.TryGetProperty("Value", out var windowMessage))
@@ -566,6 +574,35 @@ namespace SoulLink.Services
                 LogBus.Warn("建立目标热键事件管道失败", ex.Message);
                 return false;
             }
+        }
+
+        private uint VerifyLogPeer(NamedPipeServerStream events)
+        {
+            try
+            {
+                if (_pipe is not { IsConnected: true } commands
+                    || !BgiQueuePipe.GetNamedPipeClientProcessId(events.SafePipeHandle, out uint eventPid)
+                    || !BgiQueuePipe.GetNamedPipeClientProcessId(commands.SafePipeHandle, out uint commandPid)
+                    || eventPid == 0 || eventPid != commandPid || (AgentPid > 0 && eventPid != AgentPid)) return 0;
+                using var peer = Process.GetProcessById(checked((int)eventPid));
+                return peer.SessionId == SessionId ? eventPid : 0;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or System.ComponentModel.Win32Exception)
+            {
+                return 0;
+            }
+        }
+
+        private void SaveAgentLog(JsonElement log, uint peer)
+        {
+            ApplicationLog.AgentLine? entry;
+            try { entry = log.Deserialize<ApplicationLog.AgentLine>(Json); }
+            catch (JsonException) { return; }
+            if (entry is null || entry.Root is null || entry.Message is null || entry.Component is null
+                || !entry.Component.StartsWith("agent-", StringComparison.Ordinal) || entry.Component.Length > 70) return;
+            if (string.Equals(entry.Root, ApplicationLog.RootDirectory, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(entry.Root, Path.Combine(BrokerInstall.Root, "LOG"), StringComparison.OrdinalIgnoreCase)) return;
+            ApplicationLog.WriteAt(entry.Time, entry.Component, entry.Message, $"session-{SessionId}-pid-{peer}");
         }
 
         // ── 指令 ─────────────────────────────────────────────────────────────
@@ -964,6 +1001,8 @@ namespace SoulLink.Services
                     ["SOULLINK_WEB_PORT"] = "0",
                     ["SOULLINK_WEB_REMOTE_PORT"] = "0"
                 };
+                env[ApplicationLog.AgentRootEnvironmentVariable] = ApplicationLog.RootDirectory;
+                env[ApplicationLog.AgentHostEnvironmentVariable] = Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
                 // ── 用户级启动项策略（路径A）：代理在目标会话内写自己的 HKCU ──
                 //   开关来自配置 SessionSlimUserPolicyEnabled；1=写禁用，0=删值恢复。

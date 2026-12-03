@@ -120,23 +120,41 @@ internal static class BgiSessionHelperBootstrap
 
     internal static SafeProcessHandle? OpenPeer(uint pid, string helper, SessionExplorer.Binding binding, DateTime requestedAt,
         bool isWorker, bool runAsAdmin)
+        => OpenPeer(pid, helper, binding, requestedAt, isWorker, runAsAdmin, out _);
+
+    internal enum PeerRejection { None, Process, StartTime, Image, Identity, Exited }
+
+    internal static SafeProcessHandle? OpenPeer(uint pid, string helper, SessionExplorer.Binding binding, DateTime requestedAt,
+        bool isWorker, bool runAsAdmin, out PeerRejection rejection)
     {
+        rejection = PeerRejection.Process;
         if (pid == 0 || pid > int.MaxValue) return null;
         const uint queryLimitedInformation = 0x1000, stillActive = 259;
         var process = OpenProcess(queryLimitedInformation, false, pid);
-        bool valid = false;
         try
         {
-            if (process.IsInvalid || !GetProcessTimes(process, out long created, out _, out _, out _) ||
-                created < requestedAt.ToFileTimeUtc() || !BrokerProgramProtocol.MatchesProtectedImage(process, helper)) return null;
+            if (process.IsInvalid || !GetProcessTimes(process, out long created, out _, out _, out _)) return null;
+
+            rejection = PeerRejection.StartTime;
+            if (created < requestedAt.ToFileTimeUtc()) return null;
+
+            rejection = PeerRejection.Image;
+            if (!BrokerProgramProtocol.MatchesProtectedImage(process, helper)) return null;
+
+            rejection = PeerRejection.Identity;
             var owner = BrokerSecurity.InspectProcess((int)pid);
-            valid = owner.SessionId == binding.SessionId && owner.Sid == binding.OwnerSid && owner.Sid != BrokerSecurity.SystemSid &&
-                (!isWorker || !owner.Elevated && !owner.Administrator ||
-                 runAsAdmin && BgiSessionLaunch.MatchesFullAdministratorProcess(pid, binding)) &&
-                GetExitCodeProcess(process, out uint exit) && exit == stillActive;
-            return valid ? process : null;
+            if (owner.SessionId != binding.SessionId || owner.Sid != binding.OwnerSid || owner.Sid == BrokerSecurity.SystemSid)
+                return null;
+            if (isWorker && (owner.Elevated || owner.Administrator) &&
+                !(runAsAdmin && BgiSessionLaunch.MatchesFullAdministratorProcess(pid, binding))) return null;
+
+            rejection = PeerRejection.Exited;
+            if (!GetExitCodeProcess(process, out uint exit) || exit != stillActive) return null;
+
+            rejection = PeerRejection.None;
+            return process;
         }
-        finally { if (!valid) process.Dispose(); }
+        finally { if (rejection != PeerRejection.None) process.Dispose(); }
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]

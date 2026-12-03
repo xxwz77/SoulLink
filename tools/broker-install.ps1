@@ -2,7 +2,6 @@
 [CmdletBinding()]
 param([Parameter(Mandatory=$true)][string]$SourceExe)
 $ErrorActionPreference = 'Stop'
-$log = Join-Path $env:TEMP 'SoulLink-Broker-install.log'
 
 # 2026-11-23 重写：本脚本不再手工复制 exe / 改清单 / 建服务，
 # 这些逻辑的唯一正源是 tools\broker-setup\SoulLink.BrokerSetup.exe（--install <source>）。
@@ -29,14 +28,13 @@ try {
 
     & $tool --install $source
     if ($LASTEXITCODE -ne 0) {
-        throw "独立安装器返回 $LASTEXITCODE；请查看 $log 与 $env:TEMP\SoulLink-Broker-install-current.log"
+        throw "独立安装器返回 $LASTEXITCODE；请在 SoulLink 设置中打开日志文件夹查看安装记录。"
     }
 
     Write-Output 'SoulLink.DevBroker 已安装/更新并启动（含旁挂运行库与 web-index.html）'
     exit 0
 }
 catch {
-    try { [IO.File]::AppendAllText($log, $_.Exception.ToString() + [Environment]::NewLine, [Text.UTF8Encoding]::new($false)) } catch { }
     Write-Error $_
     exit 1
 }

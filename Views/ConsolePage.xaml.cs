@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -28,7 +29,7 @@ namespace SoulLink.Views
         {
             public Account Account = new Account();
             public RdpConsole? Console;
-            public Border? Chip;
+            public Button? Chip;
             public TextBlock? ChipText;
             public TextBlock? ChipDot;
         }
@@ -337,8 +338,7 @@ namespace SoulLink.Views
             {
                 var console = row?.Console ?? _viewing?.Console;
                 var owner = Window.GetWindow(this);
-                string text = DateTime.Now.ToString("HH:mm:ss.fff")
-                    + " stage=" + stage
+                string text = "stage=" + stage
                     + " user=" + (row?.Account.Caption ?? _viewing?.Account.Caption ?? "-")
                     + " setting=" + App.Config.Settings.RdpCaptureOnClick
                     + " connected=" + (console?.IsConnected == true)
@@ -352,13 +352,7 @@ namespace SoulLink.Views
                     + " anchor=" + ViewportHost.ActualWidth.ToString("0") + "x" + ViewportHost.ActualHeight.ToString("0")
                     + " locked=" + (console?.ShieldLocked == true)
                     + " enforced=" + (console?.ShieldEnforced == true);
-                // ★ 写 IO 绝不在 UI 线程（2026-11-24，t15 问题 A）：
-                //   保护层看门狗是 150ms 定时器，本方法虽只在 --verbose-log 下生效，
-                //   但仍必须走队列 —— 诊断开关一开，同步写盘就挂在 UI 线程上。
-                //   行为等价：同一文件、同一行格式；建目录由 AsyncLog 内部代劳。
-                SoulLink.Services.AsyncLog.Append(
-                    System.IO.Path.Combine(ConfigStore.ConfigDir, "shield-trace.log"),
-                    text + Environment.NewLine);
+                ApplicationLog.Write("shield-trace", text);
             }
             catch { }
         }
@@ -998,8 +992,6 @@ namespace SoulLink.Views
             if (!_autoConnectTried)
             {
                 _autoConnectTried = true;
-                // 清理超过 7 天的历史日志，避免长期挂机堆积
-                try { ConfigStore.PruneDailyLogs("rdp-debug", 7); } catch { }
                 // ★ 后台执行，绝不 await：开机自启时界面必须立即可操作。
                 //   上次卡死的教训：任何会话查询/连接上的同步等待都会冻住 UI。
                 // ★ 只保留会话监控这一条投送路径。
@@ -1562,13 +1554,12 @@ namespace SoulLink.Views
         /// <summary>多选：被勾选的用户（可以批量打开画面）。</summary>
         private readonly HashSet<string> _checkedIds = new HashSet<string>(StringComparer.Ordinal);
 
+        private Button? _configChip;
+        private Button? _selectedChip;
+
         private void RenderTabs()
         {
-            TabBar.Children.Clear();
             BtnLogoff.Visibility = RdpConsole.UsesLocalSession(_viewing?.Account) ? Visibility.Visible : Visibility.Collapsed;
-
-            // 「配置」页签始终在第一位
-            TabBar.Children.Add(MakeChip("配置", null));
 
             // 只为「打开过」的用户显示页签，没打开的不占位。
             // 顺序跟随画面流式布局的顺序，保证"标签顺序 == 双列里的顺序"。
@@ -1582,28 +1573,68 @@ namespace SoulLink.Views
                 if (ib < 0) ib = int.MaxValue;
                 return ia.CompareTo(ib);
             });
+
+            _configChip ??= MakeChip("配置", null);
+            var chips = new List<Button>(opened.Count + 1) { _configChip };
+            var selectedChip = _configChip;
             foreach (var row in opened)
-                TabBar.Children.Add(MakeChip(row.Account.Caption, row));
+            {
+                var caption = row.Account.Caption;
+                var chip = row.Chip ??= MakeChip(caption, row);
+                row.ChipText!.Text = caption;
+                chip.ToolTip = caption;
+                AutomationProperties.SetName(chip, caption);
+                row.ChipDot!.Foreground = row.Console?.IsConnected == true
+                    ? UiBrush.Get("MintBrush")
+                    : UiBrush.Get("TextSecondary");
+                chips.Add(chip);
+                if (ReferenceEquals(_viewing, row)) selectedChip = chip;
+            }
+
+            var focusedChip = Keyboard.FocusedElement as Button;
+            for (int i = TabBar.Children.Count - 1; i >= 0; i--)
+            {
+                if (!chips.Contains((Button)TabBar.Children[i])) TabBar.Children.RemoveAt(i);
+            }
+            for (int i = 0; i < chips.Count; i++)
+            {
+                var chip = chips[i];
+                UpdateChipAppearance(chip, ReferenceEquals(chip, selectedChip));
+                if (i < TabBar.Children.Count && ReferenceEquals(TabBar.Children[i], chip)) continue;
+                TabBar.Children.Remove(chip);
+                TabBar.Children.Insert(i, chip);
+            }
+            if (focusedChip != null && chips.Contains(focusedChip) && !focusedChip.IsKeyboardFocused)
+                focusedChip.Focus();
+
+            if (!ReferenceEquals(_selectedChip, selectedChip))
+            {
+                _selectedChip = selectedChip;
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (ReferenceEquals(_selectedChip, selectedChip) && selectedChip.IsVisible)
+                        selectedChip.BringIntoView();
+                }), System.Windows.Threading.DispatcherPriority.Loaded);
+            }
         }
 
-        private UIElement MakeChip(string text, UserRow? row)
+        private static void UpdateChipAppearance(Button chip, bool selected)
         {
-            bool on = row == null ? _viewing == null : ReferenceEquals(_viewing, row);
+            chip.Background = selected ? UiBrush.Get("DesktopAccent", 0x2E) : UiBrush.Get("TextPrimary", 0x12);
+            chip.BorderBrush = selected ? UiBrush.Get("DesktopAccent", 0x77) : UiBrush.Get("TextPrimary", 0x1C);
+            chip.Foreground = UiBrush.Get(selected ? "TextPrimary" : "TextSecondary");
+            AutomationProperties.SetItemStatus(chip, selected ? "当前页签" : string.Empty);
+        }
 
-            var border = new Border
+        private Button MakeChip(string text, UserRow? row)
+        {
+            var chip = new Button
             {
-                CornerRadius = new CornerRadius(9),
+                Style = (Style)FindResource("GhostButton"),
                 Padding = new Thickness(11, 6, 11, 6),
                 Margin = new Thickness(0, 0, 6, 0),
-                Cursor = Cursors.Hand,
-                Background = on
-                    ? UiBrush.Get("DesktopAccent", 0x2E)
-                    : UiBrush.Get("TextPrimary", 0x12),
-                BorderBrush = on
-                    ? UiBrush.Get("DesktopAccent", 0x77)
-                    : UiBrush.Get("TextPrimary", 0x1C),
-                BorderThickness = new Thickness(1)
             };
+            AutomationProperties.SetName(chip, text);
 
             var sp = new StackPanel { Orientation = Orientation.Horizontal };
             if (row != null)
@@ -1613,10 +1644,7 @@ namespace SoulLink.Views
                     Text = "\u25CF",
                     FontSize = 7,
                     VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(0, 0, 6, 0),
-                    Foreground = row.Console?.IsConnected == true
-                        ? UiBrush.Get("MintBrush")
-                        : UiBrush.Get("TextSecondary")
+                    Margin = new Thickness(0, 0, 6, 0)
                 };
                 sp.Children.Add(dot);
                 row.ChipDot = dot;
@@ -1626,13 +1654,12 @@ namespace SoulLink.Views
             {
                 Text = text,
                 FontSize = 11.5,
-                VerticalAlignment = VerticalAlignment.Center,
-                Foreground = on ? UiBrush.Get("TextPrimary") : UiBrush.Get("TextSecondary")
+                VerticalAlignment = VerticalAlignment.Center
             };
             sp.Children.Add(label);
-            border.Child = sp;
+            chip.Content = sp;
 
-            border.MouseLeftButtonUp += (_, __) =>
+            chip.Click += (_, __) =>
             {
                 if (row == null) ShowConfigPage();
                 else if (CurrentLayoutMode != ConsoleLayoutMode.Single && _openedIds.Contains(row.Account.Id))
@@ -1649,8 +1676,8 @@ namespace SoulLink.Views
                 else { _showGeneralSettings = false; _ = ShowViewPageAsync(row); }
             };
 
-            if (row != null) { row.Chip = border; row.ChipText = label; }
-            return border;
+            if (row != null) row.ChipText = label;
+            return chip;
         }
 
         // ── 页面切换 ─────────────────────────────────────────────────────────
@@ -1882,23 +1909,7 @@ namespace SoulLink.Views
             try
             {
                 if (!RdpConsole.VerboseLog && !IsImportant(msg)) return;
-                // ★★ 写 IO 绝不在 UI 线程（2026-11-24，t15 问题 A）★★
-                //
-                //   原来这里是 Directory.CreateDirectory + File.AppendAllText 同步写盘。
-                //   ConsolePage 有 52 个 Debug() 调用点，其中若干在 150ms 保护层看门狗里
-                //   （:610/:622/:636 附近）；当前靠「仅状态跃迁才触发」压住，
-                //   但那是**业务逻辑的偶然属性，不是频率保证** ——
-                //   谁给看门狗再加一行 Debug，立刻变成 6.7Hz 的 UI 线程同步写盘。
-                //
-                //   改为走 AsyncLog（有界队列 512 + 后台单线程消费 + 5MB 轮转）。
-                //   行为完全等价：同一个文件名、同样的 "HH:mm:ss.fff  [Console] msg" 格式；
-                //   Directory.CreateDirectory 由 AsyncLog 内部代劳（AsyncLog.cs:23-24）。
-                //
-                //   ★ 与 RouteLedger 的既有标杆一致（RouteLedger.cs:90-92
-                //     「写 IO 绝不在 UI 线程：Feed 只做内存归因，把成品记录丢进队列」）。
-                SoulLink.Services.AsyncLog.Append(
-                    ConfigStore.DailyLogPath("rdp-debug"),
-                    DateTime.Now.ToString("HH:mm:ss.fff") + "  [Console] " + msg + Environment.NewLine);
+                ApplicationLog.Write("rdp-debug", "[Console] " + msg);
             }
             catch { }
         }
@@ -3168,9 +3179,6 @@ namespace SoulLink.Views
         //   ⑤ 前台画面可用快捷键退出，也可从顶部菜单退出。
         // ══════════════════════════════════════════════════════════════════
 
-        /// <summary>菜单条高度（DIP）。</summary>
-        private const double FullScreenMenuHeight = 46;
-
         /// <summary>全屏菜单顶部热区高度（DIP）。</summary>
         private const double FullScreenHotZone = 24;
 
@@ -3481,7 +3489,7 @@ namespace SoulLink.Views
                 if (win.Content is FrameworkElement r) r.Margin = new Thickness(0);
                 if (_chrome != null) _chrome.ResizeBorderThickness = new Thickness(0);
                 (MainWindowRef ?? win as MainWindow)?.SetChromeFullscreen(true);
-                SetFullScreenMenuRowImmediate(false);
+                SetFullScreenMenuVisibleImmediate(false);
                 if (TopBar != null) TopBar.Visibility = Visibility.Collapsed;
 
                 // The monitor bounds and SetWindowPos both use device pixels.
@@ -3522,7 +3530,7 @@ namespace SoulLink.Views
                 UpdateShield();
 
                 EnsureFullScreenMenuWatch(false);
-                SetFullScreenMenuRowImmediate(false);
+                SetFullScreenMenuVisibleImmediate(false);
 
                 if (_chrome != null) _chrome.ResizeBorderThickness = _preFullScreenResizeBorder;
                 win.ResizeMode = _preFullScreenResize;
@@ -3592,8 +3600,10 @@ namespace SoulLink.Views
                     return;
                 }
 
-                // 菜单显示中且鼠标停在菜单上 → 保持
-                if (_fullScreenMenuVisible && insideWidth && y >= 0 && y <= FullScreenMenuHeight)
+                // 鼠标在菜单上、正在使用下拉菜单，或用键盘操作时保持显示。
+                if (_fullScreenMenuVisible &&
+                    ((insideWidth && y >= 0 && y <= FullScreenMenuBar.ActualHeight) || FullScreenSwitchMenu.IsOpen ||
+                     (FullScreenMenuBar.IsKeyboardFocusWithin && KeyboardFocusPresentation.Current.FromKeyboard)))
                 {
                     _fullScreenMenuHideAt = DateTime.UtcNow.AddSeconds(0.3);
                     return;
@@ -3606,20 +3616,16 @@ namespace SoulLink.Views
         }
 
         /// <summary>
-        /// 只设菜单条占位高度与可见性，**不触发 ApplyLayout**。
+        /// 只切换菜单条可见性，由布局测量占位高度。
         /// 用于进入全屏时先让布局落定，再与其它元素一起刷新。
         /// </summary>
-        private void SetFullScreenMenuRowImmediate(bool visible)
+        private void SetFullScreenMenuVisibleImmediate(bool visible)
         {
             try
             {
                 _fullScreenMenuVisible = visible;
                 if (FullScreenMenuBar != null)
                     FullScreenMenuBar.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
-                if (FullScreenMenuRow != null)
-                    FullScreenMenuRow.Height = visible
-                        ? new GridLength(FullScreenMenuHeight)
-                        : new GridLength(0);
             }
             catch { }
         }
@@ -3630,8 +3636,8 @@ namespace SoulLink.Views
             try
             {
                 if (_fullScreenMenuVisible == visible) return;
-                // ViewportScroll.SizeChanged arranges tiles for the new row height.
-                SetFullScreenMenuRowImmediate(visible);
+                // ViewportHost.SizeChanged arranges tiles for the new row height.
+                SetFullScreenMenuVisibleImmediate(visible);
             }
             catch (Exception ex) { App.AppendErrorLog("SetFullScreenMenuVisible", ex); }
         }

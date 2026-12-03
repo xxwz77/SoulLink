@@ -24,7 +24,7 @@
     <!-- ★★ 必须与主程序 <Version> 同步（且 >= BrokerProtocol.MinimumServiceVersion = 2.17.13.0）。
          BrokerProtocol.SelfAppVersion / ServerExeVersion 读这里的 FileVersion 做服务版本自检；
          若这里低于 MinimumServiceVersion，服务会被判 OUTDATED、投送全被拦。语义未变，只是载体换成 Broker.exe。 -->
-    <Version>3.3.41</Version>
+    <Version>3.3.42</Version>
     <FileVersion>$(Version).0</FileVersion>
     <AssemblyVersion>$(Version).0</AssemblyVersion>
     <AssemblyTitle>SoulLink Broker 服务</AssemblyTitle>
@@ -37,7 +37,7 @@
     <!-- Services 依赖闭包（引用，不复制）。BrokerService/Protocol/Install/Arguments 为核心，
          SystemLauncher 只走服务内 LaunchAdminAgentFromBroker 直投路径（LaunchAsync 已被 #if !SOULLINK_BROKER 排除）。 -->
     <Compile Include="../Services/AppIdentity.cs" Link="Services/AppIdentity.cs" />
-    <Compile Include="../Services/AsyncLog.cs" Link="Services/AsyncLog.cs" />
+    <Compile Include="../Services/ApplicationLog.cs" Link="Services/ApplicationLog.cs" />
     <Compile Include="../Services/InputTrace.cs" Link="Services/InputTrace.cs" />
     <Compile Include="../Services/SystemLauncher.cs" Link="Services/SystemLauncher.cs" />
     <Compile Include="../Services/BrokerService.cs" Link="Services/BrokerService.cs" />

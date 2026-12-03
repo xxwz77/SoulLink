@@ -52,12 +52,12 @@ namespace SoulLink.TaskEdit
             {
                 var probe = ServiceConfig.Load(opts.InternalPort > 0 ? opts.InternalPort : 0);
                 int port = opts.Port > 0 ? opts.Port : probe.WebPort;
-                Console.WriteLine("[TaskEdit] config=" + probe.ConfigPath);
-                Console.WriteLine("[TaskEdit] webPort=" + port + "  internalPort=" + probe.InternalPort);
-                foreach (string w in probe.Warnings) Console.WriteLine("[TaskEdit] 警告：" + w);
-                if (!probe.MayListen(port)) { Console.WriteLine("[TaskEdit] 网页访问未开启，或缺少有效端口及访问口令。"); return 3; }
+                Log("[TaskEdit] config=" + probe.ConfigPath);
+                Log("[TaskEdit] webPort=" + port + "  internalPort=" + probe.InternalPort);
+                foreach (string w in probe.Warnings) Log("[TaskEdit] 警告：" + w);
+                if (!probe.MayListen(port)) { Log("[TaskEdit] 网页访问未开启，或缺少有效端口及访问口令。"); return 3; }
                 bool free = IsPortFree(port);
-                Console.WriteLine("[TaskEdit] 端口 " + port + (free ? " 可用" : " 已被占用"));
+                Log("[TaskEdit] 端口 " + port + (free ? " 可用" : " 已被占用"));
                 return free ? 0 : 4;
             }
 
@@ -69,8 +69,8 @@ namespace SoulLink.TaskEdit
                 {
                     // ★ 单实例：两个进程抢同一端口只会有一个静默失效（Windows 端口独占），
                     //   必须**明确告诉用户**而不是假装启动成功。
-                    Console.Error.WriteLine("[TaskEdit] 已经有一个 SoulLink.TaskEdit 实例在运行，本进程退出。");
-                    Console.Error.WriteLine("           如需重启，请先关闭现有实例（或退出主程序后再试）。");
+                    Log("[TaskEdit] 已经有一个 SoulLink.TaskEdit 实例在运行，本进程退出。", error: true);
+                    Log("           如需重启，请先关闭现有实例（或退出主程序后再试）。", error: true);
                     return 5;
                 }
 
@@ -81,19 +81,19 @@ namespace SoulLink.TaskEdit
                 var config = ServiceConfig.Load(opts.InternalPort, authentication);
                 if (opts.Port > 0) configOverridePort(config, opts.Port);
 
-                Console.WriteLine("[TaskEdit] 配置：" + config.ConfigPath);
-                foreach (string w in config.Warnings) Console.WriteLine("[TaskEdit] 警告：" + w);
+                Log("[TaskEdit] 配置：" + config.ConfigPath);
+                foreach (string w in config.Warnings) Log("[TaskEdit] 警告：" + w);
 
                 if (opts.RelayOnly && (authentication == null || opts.ParentPid <= 0 || opts.Port == opts.InternalPort ||
                     !WebAccessPolicy.IsValidPort(opts.Port) || !WebAccessPolicy.IsValidPort(opts.InternalPort) ||
                     !Guid.TryParseExact(authentication.Token, "N", out _)))
                 {
-                    Console.Error.WriteLine("[TaskEdit] 中转回环模式需要主程序管理和有效端口。");
+                    Log("[TaskEdit] 中转回环模式需要主程序管理和有效端口。", error: true);
                     return 3;
                 }
                 if (!opts.RelayOnly && !config.MayListen(config.WebPort, authentication != null))
                 {
-                    Console.WriteLine("[TaskEdit] 网页访问未开启，或缺少有效端口及访问口令。");
+                    Log("[TaskEdit] 网页访问未开启，或缺少有效端口及访问口令。");
                     return 3;
                 }
 
@@ -121,12 +121,12 @@ namespace SoulLink.TaskEdit
                 Console.CancelKeyPress += (_, e) =>
                 {
                     e.Cancel = true;    // 阻止默认的强制终止，走我们自己的清理
-                    Console.WriteLine("[TaskEdit] 收到 Ctrl+C，正在停止…");
+                    Log("[TaskEdit] 收到 Ctrl+C，正在停止…");
                     quit.Set();
                 };
                 AppDomain.CurrentDomain.ProcessExit += (_, __) => { try { server.Stop(); } catch { } };
 
-                Console.WriteLine("[TaskEdit] 就绪。按 Ctrl+C 退出。");
+                Log("[TaskEdit] 就绪。按 Ctrl+C 退出。");
                 quit.Wait();
                 server.Stop();
                 return 0;
@@ -134,13 +134,7 @@ namespace SoulLink.TaskEdit
             catch (Exception ex)
             {
                 Console.Error.WriteLine("[TaskEdit] 致命错误：" + ex.GetType().Name + " " + ex.Message);
-                try
-                {
-                    File.WriteAllText(
-                        Path.Combine(Path.GetTempPath(), "soullink-taskedit-crash.log"),
-                        ex.ToString(), new UTF8Encoding(false));
-                }
-                catch { }
+                ApplicationLog.Write("taskedit", "致命错误：" + ex);
                 return 1;
             }
             finally
@@ -148,6 +142,12 @@ namespace SoulLink.TaskEdit
                 try { mutex?.ReleaseMutex(); } catch { }
                 try { mutex?.Dispose(); } catch { }
             }
+        }
+
+        internal static void Log(string message, bool error = false)
+        {
+            ApplicationLog.Write("taskedit", message);
+            (error ? Console.Error : Console.Out).WriteLine(message);
         }
 
         private static async Task ReadAuthenticationUpdates(TaskEditServer server, ManualResetEventSlim quit, bool relayOnly)
@@ -164,7 +164,7 @@ namespace SoulLink.TaskEdit
             }
             catch (Exception ex) when (ex is IOException or InvalidOperationException or System.Text.Json.JsonException)
             {
-                Console.Error.WriteLine("[TaskEdit] 网页鉴权配置同步中断，停止对外监听。");
+                Log("[TaskEdit] 网页鉴权配置同步中断，停止对外监听。", error: true);
             }
             finally
             {

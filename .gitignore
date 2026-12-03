@@ -23,6 +23,7 @@ sysdiag/
 systest/
 *.tmp
 *.log
+/LOG/
 *.pdb
 
 # Local application configuration and credentials

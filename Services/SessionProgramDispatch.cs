@@ -42,15 +42,19 @@ internal static class SessionProgramDispatch
             Ok = ok, Message = message, DispatchRoute = route, ElapsedMs = elapsed.ElapsedMilliseconds
         };
         var binding = request.Session;
-        bool Current() => !ct.IsCancellationRequested && authorized() &&
-            SessionExplorer.InspectLoggedOn(binding.SessionId) == binding;
+        string? CheckSession()
+        {
+            if (ct.IsCancellationRequested) return "启动操作已取消。";
+            if (!authorized()) return "程序启动权限已变化。";
+            return SessionExplorer.InspectLoggedOn(binding.SessionId) == binding ? null : "目标 Windows 登录会话已变化。";
+        }
         string key = Guid.NewGuid().ToString("N");
         string task = "SoulLink.DesktopLaunch." + key;
         bool registered = false, sent = false;
+        var rejection = BgiSessionHelperBootstrap.PeerRejection.None;
         try
         {
-            ct.ThrowIfCancellationRequested();
-            if (!Current()) return Result(false, "启动前目标会话或授权已变化。");
+            if (CheckSession() is { } initialRejection) return Result(false, initialRejection);
             string helper = CloudUpdater.IsDevelopmentBuild ? BgiSessionHelperBootstrap.InstalledHelper :
                 Path.Combine(BrokerInstall.Root, EngineComponentVersions.AgentFile);
             if (string.IsNullOrEmpty(helper) || EngineComponentVersions.Read(helper, EngineComponentVersions.AgentFile)
@@ -64,14 +68,17 @@ internal static class SessionProgramDispatch
             DateTime createdAfter = DateTime.UtcNow;
             string helperArgs = FormattableString.Invariant($"{SessionProgramLaunch.HelperArgument} {key} {Environment.ProcessId}");
             await Task.Run(() => BgiSessionHelperBootstrap.RegisterDesktopTask(task, helper, helperArgs,
-                binding.SessionId, account, () => registered = true, () => !connect.IsCancellationRequested && Current(),
+                binding.SessionId, account, () => registered = true, () => !connect.IsCancellationRequested && CheckSession() == null,
                 "PT2M"), connect.Token).ConfigureAwait(false);
-            if (!registered || !Current()) return Result(false, "启动前目标会话或授权已变化。");
+            if (CheckSession() is { } registrationRejection) return Result(false, registrationRejection);
+            if (!registered) return Result(false, "未能登记目标会话的程序启动助手。");
             await pipe.WaitForConnectionAsync(connect.Token).ConfigureAwait(false);
             if (!BgiQueuePipe.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint pid))
-                return Result(false, "无法验证会话启动助手的身份。");
-            using var peer = BgiSessionHelperBootstrap.OpenPeer(pid, helper, binding, createdAfter, isWorker: false, runAsAdmin: false);
-            if (peer == null || !Current()) return Result(false, "目标会话或启动助手已变化。");
+                return Result(false, "无法读取会话启动助手的进程标识。");
+            using var peer = BgiSessionHelperBootstrap.OpenPeer(pid, helper, binding, createdAfter, isWorker: false,
+                runAsAdmin: false, out rejection);
+            if (peer == null) return Result(false, DescribeRejection(rejection));
+            if (CheckSession() is { } dispatchRejection) return Result(false, dispatchRejection);
             using var receipt = CancellationTokenSource.CreateLinkedTokenSource(ct);
             receipt.CancelAfter(TimeSpan.FromSeconds(80));
             sent = true;
@@ -83,11 +90,21 @@ internal static class SessionProgramDispatch
             OperationCanceledException or SecurityException or ArgumentException or InvalidOperationException or
             JsonException or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException)
         {
-            return Result(false, sent ? "启动已提交，未收到执行回执。请查看目标桌面。" : "无法连接目标会话的程序启动助手。");
+            return Result(false, sent ? "启动已提交，未收到执行回执。请查看目标桌面。" : DescribeRejection(rejection));
         }
         finally
         {
             if (registered) await Task.Run(() => BgiSessionHelperBootstrap.DeleteTask(task)).ConfigureAwait(false);
         }
     }
+
+    private static string DescribeRejection(BgiSessionHelperBootstrap.PeerRejection reason) => reason switch
+    {
+        BgiSessionHelperBootstrap.PeerRejection.Process => "无法读取会话启动助手的进程信息。",
+        BgiSessionHelperBootstrap.PeerRejection.StartTime => "会话启动助手的启动时间与本次请求不匹配。",
+        BgiSessionHelperBootstrap.PeerRejection.Image => "会话启动助手的文件路径或保护权限校验未通过。",
+        BgiSessionHelperBootstrap.PeerRejection.Identity => "无法核实会话启动助手的 Windows 用户与会话。",
+        BgiSessionHelperBootstrap.PeerRejection.Exited => "会话启动助手已退出或无法确认仍在运行。",
+        _ => "无法连接目标会话的程序启动助手。"
+    };
 }

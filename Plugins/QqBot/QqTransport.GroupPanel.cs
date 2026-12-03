@@ -13,26 +13,43 @@ internal sealed partial class QqTransport
     private const int MaxPanelItems = 20;
     private const int MaxPanelPages = 20;
     private const string GroupPanelPrefix = "SoulLink group shortcuts v1:";
-    private static readonly (string Command, string Description)[] GroupShortcuts =
+    private static readonly (string Command, string Description)[] GlobalGroupShortcuts =
     [
         ("我的ID", "查看机器人用户标识"),
         ("启动RDP", "选择需要启动的会话"),
         ("注销RDP", "选择会话并确认注销"),
     ];
+    private static readonly (string Command, string Description)[] SessionGroupShortcuts =
+    [
+        GlobalGroupShortcuts[0],
+        ("当前会话", "查看本机器人绑定的会话"),
+        ("启动本会话", "启动本机器人绑定的会话"),
+        ("注销本会话", "确认后注销本机器人绑定的会话"),
+    ];
+    private static readonly (string Command, string Description)[] PrimaryGroupShortcuts = [GlobalGroupShortcuts[0]];
+    private static readonly (string Command, string Description)[] KnownGroupShortcuts =
+        GlobalGroupShortcuts.Union(SessionGroupShortcuts).ToArray();
 
-    internal async Task<bool> SyncGroupPanelAsync(string groupOpenId, CancellationToken ct, Func<bool>? authorized = null)
+    internal async Task<bool> SyncGroupPanelAsync(string groupOpenId, CancellationToken ct, Func<bool>? authorized = null,
+        QqShortcutScope scope = QqShortcutScope.Global)
     {
         if (!ValidOpenId(groupOpenId)) throw new ArgumentException("QQ 群标识无效。", nameof(groupOpenId));
         string remark = GroupPanelPrefix + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(groupOpenId)));
         using var lifetime = LinkLifetime(ct);
         var token = lifetime.Token;
+        var shortcuts = scope switch
+        {
+            QqShortcutScope.Session => SessionGroupShortcuts,
+            QqShortcutScope.PrimarySession => PrimaryGroupShortcuts,
+            _ => GlobalGroupShortcuts,
+        };
         await _menuGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
             string? panelId = await FindGroupPanelAsync(remark, token, authorized).ConfigureAwait(false);
             if (panelId == null)
             {
-                var panel = new JsonObject { ["remark"] = remark, ["items"] = new JsonArray(GroupShortcuts.Select(GroupShortcut).ToArray()) };
+                var panel = new JsonObject { ["remark"] = remark, ["items"] = new JsonArray(shortcuts.Select(GroupShortcut).ToArray()) };
                 using var result = await ApiAsync(HttpMethod.Post, PanelPath,
                     new { scope = "group", target_type = "specific", group_openids = new[] { groupOpenId }, panel },
                     "创建 QQ 群指令面板", token, authorized, retryUnauthorized: false).ConfigureAwait(false);
@@ -42,7 +59,7 @@ internal sealed partial class QqTransport
             }
 
             var existing = await GetGroupPanelAsync(panelId, groupOpenId, remark, token, authorized).ConfigureAwait(false);
-            var merged = MergeGroupPanel(existing.Panel);
+            var merged = MergeGroupPanel(existing.Panel, shortcuts);
             if (merged == null) return false;
 
             var latest = await GetGroupPanelAsync(panelId, groupOpenId, remark, token, authorized).ConfigureAwait(false);
@@ -105,21 +122,25 @@ internal sealed partial class QqTransport
         return (version, panel);
     }
 
-    private static JsonObject? MergeGroupPanel(JsonObject original)
+    private static JsonObject? MergeGroupPanel(JsonObject original, (string Command, string Description)[] shortcuts)
     {
         var panel = original.DeepClone().AsObject();
         var items = panel["items"]!.AsArray();
         var missing = new List<(string Command, string Description)>();
-        foreach (var command in GroupShortcuts)
+        foreach (var command in shortcuts)
         {
             var found = items.Where(item => Name(item) == command.Command).ToArray();
             if (found.Length == 0) missing.Add(command);
             else if (found is not [JsonObject item] || Text(item, "type") != "command")
                 throw new InvalidOperationException("QQ 群指令面板中已有同名元素，请检查现有配置。");
         }
-        if (missing.Count == 0) return null;
-        if (items.Count + missing.Count > MaxPanelItems)
+        var retired = KnownGroupShortcuts.Except(shortcuts).ToArray();
+        var removed = items.OfType<JsonObject>().Where(item => Text(item, "type") == "command" &&
+            retired.Any(command => Name(item) == command.Command && Text(item, "desc") == command.Description)).ToArray();
+        if (missing.Count == 0 && removed.Length == 0) return null;
+        if (items.Count - removed.Length + missing.Count > MaxPanelItems)
             throw new InvalidOperationException("QQ 群指令面板最多 20 项，请整理现有面板后重试。");
+        foreach (var item in removed) items.Remove(item);
         foreach (var command in missing) items.Add(GroupShortcut(command));
         return panel;
     }

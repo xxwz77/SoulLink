@@ -99,7 +99,7 @@
                                Text="输入 Windows 用户名（不带域名），已有的账号会自动带出。"
                                TextWrapping="Wrap" />
 
-                    <TextBlock x:Name="ExeTitle" Text="② 要操作的程序"
+                    <TextBlock x:Name="ExeTitle" Text="② 程序或脚本"
                                Style="{StaticResource Label}" Margin="0,16,0,6" />
                     <Grid>
                         <Grid.ColumnDefinitions>
@@ -109,6 +109,7 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <TextBox Grid.Column="0" x:Name="ExeBox" Style="{StaticResource GlassTextBox}"
+                                 AutomationProperties.LabeledBy="{Binding ElementName=ExeTitle}"
                                  TextChanged="ExeBox_TextChanged" />
                         <!-- BGI 快捷按钮：首次点提示绑定路径，之后同用户默认记住 -->
                         <Button Grid.Column="1" x:Name="PickBgiButton" Style="{StaticResource GhostButton}" Margin="8,0,0,0"
@@ -125,6 +126,8 @@
                             <TextBlock Text="从运行中选择" FontSize="12" />
                         </Button>
                     </Grid>
+                    <TextBlock x:Name="ProgramPathHint" Style="{StaticResource Caption}" Margin="2,5,0,0" TextWrapping="Wrap"
+                               Text="选择 EXE、BAT、CMD，也可填写 cmd、powershell 或其他解释器的完整路径。" />
 
                     <!-- ③ 启动参数（左）+ 动作（右）：两栏**各占一半** -->
                     <Grid Margin="0,16,0,6">
@@ -227,6 +230,7 @@
 
                         <!-- 自定义参数 -->
                         <TextBox Grid.Column="1" x:Name="ArgsBox" Style="{StaticResource GlassTextBox}" Margin="8,0,0,0"
+                                 AutomationProperties.LabeledBy="{Binding ElementName=ArgsTitle}"
                                  Visibility="Collapsed" TextChanged="ArgsBox_TextChanged" />
                         </Grid>
 
@@ -266,6 +270,10 @@
                         </ComboBox>
                         <TextBlock x:Name="BatchLaunchModeText" Text="隐藏 BAT（当前程序为批处理脚本）"
                                    Style="{StaticResource Caption}" Margin="2,5,0,0" Visibility="Collapsed" />
+                        <TextBlock x:Name="WorkingDirectoryLabel" Text="工作目录（可选）" Style="{StaticResource Label}" Margin="0,10,0,5" />
+                        <TextBox x:Name="WorkingDirectoryBox" Style="{StaticResource GlassTextBox}"
+                                 AutomationProperties.LabeledBy="{Binding ElementName=WorkingDirectoryLabel}"
+                                 ToolTip="留空时使用程序或脚本所在的文件夹。" TextChanged="ActionOptions_Changed" />
                     </StackPanel>
 
                     <!-- 高级 -->

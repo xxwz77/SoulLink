@@ -124,6 +124,7 @@ namespace SoulLink.Relay
             return int.TryParse(raw, out int v) ? Math.Clamp(v, 1, 8) : ViewerQueueDepth;
         }
         private static int _captureMode = int.TryParse(Environment.GetEnvironmentVariable("SOULLINK_CAPTURE_MODE"), out int initialMode) ? Math.Clamp(initialMode, 0, 3) : 0;
+        private static volatile bool _capturePrimaryDisplay;
         private static int _captureModeVersion;
         private static volatile bool _captureSwitchRequested;
         // ★ P0-G：NVENC 探测失败后本进程内不再重试（真机曾因 NVENC 每建必败 + 编码器按需 IDR 重建
@@ -209,19 +210,25 @@ namespace SoulLink.Relay
         }
 
         /// <summary>消息线程只记录热切版本；worker 在帧边界释放/创建 Capture，viewer 不变。</summary>
-        public static void UpdateCaptureMode(int mode)
+        public static void UpdateCaptureMode(int mode, bool capturePrimaryDisplay = false)
         {
             mode = Math.Clamp(mode, 0, 3);
             lock (Gate)
             {
-                if (_captureMode == mode) return;
+                if (_captureMode == mode && _capturePrimaryDisplay == capturePrimaryDisplay) return;
                 int old = _captureMode;
+                _capturePrimaryDisplay = capturePrimaryDisplay;
                 _captureMode = mode; _captureModeVersion++; _captureSwitchRequested = true;
                 ResetViewerBacklogs();
                 RelayAgent.LogQuiet("[capture] 请求热切后端 mode=" + old + " → " + mode + "；等待视频线程切换");
                 RecomputeLifecycle();
             }
         }
+
+#if WGC
+        internal static WgcCapture CreateWgcCapture(bool reuseUnchangedBgra = false)
+            => new(reuseUnchangedBgra, capturePrimaryDisplay: _capturePrimaryDisplay);
+#endif
 
         public static void UpdateVideoParameters(int bitrateKbps, int preset, int vbvPercent, int streamFps, int recordFps)
         {
@@ -269,7 +276,7 @@ namespace SoulLink.Relay
                     return new DxgiDdaCapture();
                 case 2:   // 显式 WGC（跳过 DDA 探测）
 #if WGC
-                    return new WgcCapture();
+                    return CreateWgcCapture();
 #else
                     return new BitBltCapture();
 #endif
@@ -281,7 +288,7 @@ namespace SoulLink.Relay
         private static IScreenCapture CreateFallbackCapture(ref string reason)
         {
 #if WGC
-            try { return new WgcCapture(); }
+            try { return CreateWgcCapture(); }
             catch (Exception ex)
             {
                 reason += "；WGC 初始化失败";
@@ -527,7 +534,7 @@ namespace SoulLink.Relay
             WgcCapture? candidate = null;
             try
             {
-                candidate = new WgcCapture();
+                candidate = CreateWgcCapture();
                 byte[]? frame = candidate.CaptureBgra(out width, out height);
                 if (frame != null && frame.Length > 0 && candidate.IsActive && candidate.FrameSequence > 0)
                 {

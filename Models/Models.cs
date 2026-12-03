@@ -35,6 +35,8 @@ namespace SoulLink.Models
         public string ExePath { get; set; } = "";
         /// <summary>启动参数（Launch / Restart 时附加）</summary>
         public string Arguments { get; set; } = "";
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? WorkingDirectory { get; set; }
         public ActionKind Kind { get; set; } = ActionKind.Launch;
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public ProgramLaunchMode LaunchMode { get; set; }

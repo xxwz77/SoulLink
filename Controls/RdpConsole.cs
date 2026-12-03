@@ -570,18 +570,10 @@ namespace SoulLink.Controls
             }
             double idle = (DateTime.UtcNow - _lastInputAt).TotalSeconds;
             if (idle < LockWatchdogSeconds) return;
-            // 同步落盘：这是关键安全事件，必须能在异步日志队列未刷盘时查到。
-            try
-            {
-                System.IO.File.AppendAllText(
-                    System.IO.Path.Combine(ConfigStore.ConfigDir, "watchdog.log"),
-                    DateTime.Now.ToString("HH:mm:ss.fff") + " 自动解锁 idle=" + (int)idle + "s" + Environment.NewLine,
-                    new System.Text.UTF8Encoding(false));
-            }
-            catch { }
             Debug("看门狗：自由视角空闲 " + (int)idle + " 秒，自动解锁");
             InputActivity?.Invoke(this, "自由视角空闲超时，已自动解除锁定");
             ReleaseCapture("看门狗超时");
+            ApplicationLog.WriteCritical("rdp-watchdog", $"自动解锁 idle={(int)idle}s");
         }
 
         /// <summary>Raw Input 位移回调：只入队，不做 IO。</summary>
@@ -2293,10 +2285,7 @@ namespace SoulLink.Controls
             try
             {
                 if (!VerboseLog && !IsImportant(message)) return;
-                // 按日期分文件：rdp-debug-20261116.log
-                AsyncLog.Append(
-                    ConfigStore.DailyLogPath("rdp-debug"),
-                    DateTime.Now.ToString("HH:mm:ss.fff") + "  " + message + Environment.NewLine);
+                ApplicationLog.Write("rdp-debug", message);
             }
             catch { }
         }

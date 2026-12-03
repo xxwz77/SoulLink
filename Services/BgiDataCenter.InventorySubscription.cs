@@ -107,7 +107,10 @@ public static partial class BgiDataCenter
     private sealed class InventorySubscription : IDisposable
     {
         private readonly string _account;
-        private readonly string _target;
+        private readonly string _scripts;
+        private readonly string _preferred;
+        private readonly string _legacy;
+        private volatile string _target;
         private readonly CancellationTokenSource _stop = new();
         private readonly Lock _watcherGate = new();
         private readonly Lock _changesGate = new();
@@ -134,7 +137,10 @@ public static partial class BgiDataCenter
         {
             _account = account;
             Root = root;
-            _target = InventoryDirectory(root);
+            _scripts = Path.Combine(root, "User", "JsScript");
+            _preferred = Path.Combine(_scripts, InventoryScannerName, "record");
+            _legacy = Path.Combine(_scripts, LegacyInventoryScannerName, "record");
+            _target = _legacy;
             _ = Task.Run(() => RunAsync(_stop.Token));
             SignalFullScan();
         }
@@ -172,19 +178,21 @@ public static partial class BgiDataCenter
 
         private void SignalPath(string path)
         {
-            if (!Relevant(path)) return;
-            if (!Under(path, _target))
+            string target = _target;
+            if (!Under(path, target))
             {
-                SignalFullScan();
+                if (SameInventoryRoot(path, _preferred) || Under(_preferred, path) ||
+                    SameInventoryRoot(path, _legacy) || Under(_legacy, path))
+                    SignalFullScan();
                 return;
             }
-            string relative = Path.GetRelativePath(_target, path);
+            string relative = Path.GetRelativePath(target, path);
             string[] parts = relative.Split(Path.DirectorySeparatorChar);
             if (parts.Length > 2 || parts.Length == 2 && !IsInventoryScanName(parts[1]) &&
                 !parts[1].Equals(InventoryArchiveName, StringComparison.OrdinalIgnoreCase)) return;
             lock (_changesGate)
             {
-                if (!_fullScan && _changes.Add(relative) && _changes.Count > 1024)
+                if (!_fullScan && _changes.Add(path) && _changes.Count > 1024)
                 {
                     _fullScan = true;
                     _changes.Clear();
@@ -218,19 +226,22 @@ public static partial class BgiDataCenter
                     {
                         RequireCurrentInventoryRoot(_account, Root);
                         full |= ArmWatcher(ct);
-                        var delta = full ? null : await ReadChangedFoldersAsync(paths, ct).ConfigureAwait(false);
-                        var folders = delta == null ? DiscoverInventory(Root, ct) : delta.Folders;
+                        string target = Directory.Exists(Path.GetDirectoryName(_preferred)) ? _preferred : _legacy;
+                        full |= !SameInventoryRoot(target, _target);
+                        _target = target;
+                        var delta = full ? null : await ReadChangedFoldersAsync(target, paths, ct).ConfigureAwait(false);
+                        var folders = delta == null ? DiscoverInventory(target, ct) : delta.Folders;
                         if (delta == null && !folders.Any(folder => folder.Files.Length > 0) &&
-                            _snapshot.Any(folder => folder.Files.Length > 0) && Directory.Exists(_target))
+                            _snapshot.Any(folder => folder.Files.Length > 0) && Directory.Exists(target))
                         {
                             // Writers can still hold the file on the first notification.
                             await Task.Delay(650, ct).ConfigureAwait(false);
-                            folders = DiscoverInventory(Root, ct);
+                            folders = DiscoverInventory(target, ct);
                         }
                         lock (InventoryHistoryGate)
                         {
                             RequireCurrentInventoryRoot(_account, Root);
-                            var published = CaptureInventoryHistory(_account, Root, folders.ToArray(), ct, delta?.Changes);
+                            var published = CaptureInventoryHistory(_account, Root, target, folders.ToArray(), ct, delta?.Changes);
                             ct.ThrowIfCancellationRequested();
                             if (delta == null)
                             {
@@ -267,16 +278,17 @@ public static partial class BgiDataCenter
 
         private sealed record InventoryDelta(InventoryFolder[] Folders, Dictionary<string, InventoryHistoryChange> Changes);
 
-        private async Task<InventoryDelta> ReadChangedFoldersAsync(string[] relativePaths, CancellationToken ct)
+        private async Task<InventoryDelta> ReadChangedFoldersAsync(string directory, string[] paths, CancellationToken ct)
         {
             var parsed = new List<InventoryFolder>();
             var changes = new Dictionary<string, InventoryHistoryChange>(StringComparer.OrdinalIgnoreCase);
-            foreach (var group in relativePaths.Select(relative => relative.Split(Path.DirectorySeparatorChar))
+            foreach (var group in paths.Where(path => Under(path, directory))
+                         .Select(path => Path.GetRelativePath(directory, path).Split(Path.DirectorySeparatorChar))
                          .GroupBy(parts => parts[0], StringComparer.OrdinalIgnoreCase))
             {
                 ct.ThrowIfCancellationRequested();
                 string profile = group.Key;
-                string folderPath = Path.Combine(_target, profile);
+                string folderPath = Path.Combine(directory, profile);
                 var folder = new DirectoryInfo(folderPath);
                 if (!folder.Exists || (folder.Attributes & FileAttributes.ReparsePoint) != 0)
                 {
@@ -327,7 +339,7 @@ public static partial class BgiDataCenter
 
         private bool ArmWatcher(CancellationToken ct)
         {
-            string? scope = Path.GetDirectoryName(Path.GetDirectoryName(_target)); // User/JsScript
+            string? scope = _scripts;
             while (scope != null && (SameInventoryRoot(scope, Root) || Under(scope, Root)) && !Directory.Exists(scope))
                 scope = Path.GetDirectoryName(scope);
             if (scope != null && !SameInventoryRoot(scope, Root) && !Under(scope, Root)) scope = null;
@@ -374,8 +386,6 @@ public static partial class BgiDataCenter
 
         private static bool Under(string path, string root) => path.StartsWith(
             Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
-
-        private bool Relevant(string path) => SameInventoryRoot(path, _target) || Under(path, _target) || Under(_target, path);
 
         private void OnInventoryFileEvent(object sender, FileSystemEventArgs e) => SignalPath(e.FullPath);
 

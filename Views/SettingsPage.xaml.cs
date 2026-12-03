@@ -1681,6 +1681,23 @@ namespace SoulLink.Views
             LogBus.Entries.Clear();
         }
 
+        private async void OpenLogFolder_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                string path = await Task.Run(() =>
+                {
+                    App.MaintainLogs();
+                    return Directory.CreateDirectory(ApplicationLog.RootDirectory).FullName;
+                });
+                Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                Dialogs.Info(ex.Message, "无法打开日志文件夹");
+            }
+        }
+
     }
 
     public class AccountVm

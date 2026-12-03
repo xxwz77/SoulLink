@@ -46,6 +46,8 @@ internal sealed class OfficialDataView : UserControl
     {
         _region = region;
         _moduleActivity = moduleActivity;
+        SetResourceReference(ForegroundProperty, "TextPrimary");
+        SetResourceReference(FontFamilyProperty, "UiFont");
         var content = new StackPanel { Margin = new Thickness(0, 0, 4, 16) };
         var card = new Border { Child = content, Padding = new Thickness(18, 16, 18, 12) };
         card.SetResourceReference(StyleProperty, "DesktopCard");
@@ -79,6 +81,7 @@ internal sealed class OfficialDataView : UserControl
         content.Children.Add(historyControls);
         content.Children.Add(_history);
         _calendarSection.Content = _calendar;
+        _calendarSection.SetResourceReference(StyleProperty, "DesktopExpander");
         _calendarSection.SetResourceReference(ForegroundProperty, "TextPrimary");
         content.Children.Add(_calendarSection);
 

@@ -22,10 +22,10 @@ internal static class WorkbenchCopyService
     private sealed record Source(ActionItem? Action, AutomationFlow? Flow,
         WorkbenchCopySession[] Sessions, Dictionary<string, ActionItem> LinkedActions, string Revision);
 
-    private sealed record ActionSettings(string ExePath, string Arguments, ActionKind Kind, int DelaySeconds,
+    private sealed record ActionSettings(string ExePath, string Arguments, string? WorkingDirectory, ActionKind Kind, int DelaySeconds,
         bool StopBgiFirst, bool CloseGenshin, int StopWaitSeconds, BgiQueueMode QueueMode, bool Resume, ProgramLaunchMode LaunchMode)
     {
-        internal static ActionSettings Of(ActionItem action) => new(action.ExePath, action.Arguments, action.Kind,
+        internal static ActionSettings Of(ActionItem action) => new(action.ExePath, action.Arguments, action.WorkingDirectory, action.Kind,
             action.DelaySeconds, action.StopBgiFirst, action.CloseGenshin, action.StopWaitSeconds,
             action.BgiQueueMode, action.ResumeAfterPreempt, action.LaunchMode);
     }
@@ -208,6 +208,7 @@ internal static class WorkbenchCopyService
     private static ActionItem NewAction(string name, string accountId, ActionSettings settings) => new()
         {
             Name = name, AccountId = accountId, ExePath = settings.ExePath, Arguments = settings.Arguments,
+            WorkingDirectory = settings.WorkingDirectory,
             Kind = settings.Kind, DelaySeconds = settings.DelaySeconds, StopBgiFirst = settings.StopBgiFirst,
             CloseGenshin = settings.CloseGenshin, StopWaitSeconds = settings.StopWaitSeconds,
             BgiQueueMode = settings.QueueMode, ResumeAfterPreempt = settings.Resume, LaunchMode = settings.LaunchMode

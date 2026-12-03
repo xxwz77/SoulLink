@@ -168,9 +168,19 @@ internal static class DesktopPlugins
 
     internal static System.Windows.FrameworkElement CreateModuleView(ISoulLinkDesktopPlugin plugin)
     {
-        if (plugin is CommunityDesktopModule) return plugin.CreateLobbyView();
-        using var scope = AssemblyLoadContext.EnterContextualReflection(plugin.GetType().Assembly);
-        return plugin.CreateLobbyView();
+        using var scope = plugin is CommunityDesktopModule
+            ? default : AssemblyLoadContext.EnterContextualReflection(plugin.GetType().Assembly);
+        var view = plugin.CreateLobbyView();
+        if (System.Windows.Application.Current is { } app)
+        {
+            var defaults = new System.Windows.ResourceDictionary();
+            if (app.TryFindResource("ModuleLabel") is System.Windows.Style label)
+                defaults[typeof(System.Windows.Controls.Label)] = label;
+            if (app.TryFindResource("ModuleListBox") is System.Windows.Style list)
+                defaults[typeof(System.Windows.Controls.ListBox)] = list;
+            if (defaults.Count > 0) view.Resources.MergedDictionaries.Insert(0, defaults);
+        }
+        return view;
     }
 
     private static void RestoreModuleSlots()

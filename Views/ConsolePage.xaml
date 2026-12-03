@@ -13,120 +13,116 @@
         <!-- ═══ 顶部标签卡：配置页 + 各用户画面 ═══
              ★ 全屏时整条隐藏（代码里切 Visibility），把空间全部让给画面。 -->
         <Border x:Name="TopBar" Grid.Row="0" Style="{StaticResource GlassCard}" Padding="8,6" Margin="0,0,0,10">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-
-                <ScrollViewer Grid.Column="0" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+            <WrapPanel>
+                <ScrollViewer x:Name="TabScroll" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled"
+                              Focusable="False" IsTabStop="False" ClipToBounds="True" Margin="0,2,8,2"
+                              VerticalAlignment="Center">
                     <StackPanel x:Name="TabBar" Orientation="Horizontal" />
                 </ScrollViewer>
 
-                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                    <!-- 画面操作（只在用户页显示）-->
-                    <StackPanel x:Name="ViewOps" Orientation="Horizontal" Visibility="Collapsed">
-                        <!-- 画面排列：点开菜单选择，不再循环切换（循环点击容易点错） -->
-                        <Button x:Name="BtnLayout" Style="{StaticResource GhostButton}" Padding="12,5"
-                                Click="BtnLayout_Click"
-                                ToolTip="画面排列方式">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock x:Name="LayoutGlyph" Text="&#xE8A9;" FontFamily="Segoe MDL2 Assets"
-                                           FontSize="11.5" VerticalAlignment="Center" Margin="0,0,6,0" />
-                                <TextBlock x:Name="LayoutLabel" Text="单个" FontSize="11" VerticalAlignment="Center"
-                                           Margin="0,0,4,0" />
-                                <TextBlock Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" FontSize="8"
-                                           VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}" />
-                            </StackPanel>
-                            <Button.ContextMenu>
-                                <ContextMenu x:Name="LayoutMenu">
-                                    <MenuItem x:Name="MenuLayoutSingle" Header="单个（只显示当前画面）"
-                                              Tag="0" Click="LayoutMenu_Click" />
-                                    <MenuItem x:Name="MenuLayoutOne" Header="单列（上下滚动，画面最清晰）"
-                                              Tag="3" Click="LayoutMenu_Click" />
-                                    <MenuItem x:Name="MenuLayoutTwo" Header="双列（上下滚动）"
-                                              Tag="1" Click="LayoutMenu_Click" />
-                                    <MenuItem x:Name="MenuLayoutGrid" Header="网格（等分铺满，不滚动）"
-                                              Tag="2" Click="LayoutMenu_Click" />
-                                </ContextMenu>
-                            </Button.ContextMenu>
-                        </Button>
+                <!-- 画面操作在当前行空间不足时换行，给账号标签保留完整的一行。 -->
+                <WrapPanel x:Name="ViewOps" VerticalAlignment="Center" Visibility="Collapsed">
+                    <!-- 画面排列：点开菜单选择，不再循环切换（循环点击容易点错） -->
+                    <Button x:Name="BtnLayout" Style="{StaticResource GhostButton}" Padding="12,5"
+                            Click="BtnLayout_Click" Margin="0,2,8,2"
+                            ToolTip="画面排列方式">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock x:Name="LayoutGlyph" Text="&#xE8A9;" FontFamily="Segoe MDL2 Assets"
+                                       FontSize="11.5" VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <TextBlock x:Name="LayoutLabel" Text="单个" FontSize="11" VerticalAlignment="Center"
+                                       Margin="0,0,4,0" />
+                            <TextBlock Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" FontSize="8"
+                                       VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}" />
+                        </StackPanel>
+                        <Button.ContextMenu>
+                            <ContextMenu x:Name="LayoutMenu">
+                                <MenuItem x:Name="MenuLayoutSingle" Header="单个（只显示当前画面）"
+                                          Tag="0" Click="LayoutMenu_Click" />
+                                <MenuItem x:Name="MenuLayoutOne" Header="单列（上下滚动，画面最清晰）"
+                                          Tag="3" Click="LayoutMenu_Click" />
+                                <MenuItem x:Name="MenuLayoutTwo" Header="双列（上下滚动）"
+                                          Tag="1" Click="LayoutMenu_Click" />
+                                <MenuItem x:Name="MenuLayoutGrid" Header="网格（等分铺满，不滚动）"
+                                          Tag="2" Click="LayoutMenu_Click" />
+                            </ContextMenu>
+                        </Button.ContextMenu>
+                    </Button>
 
-                        <Button x:Name="BtnGameMode" Style="{StaticResource GhostButton}" Padding="10,5"
-                                Margin="8,0,0,0" Click="BtnGameMode_Click"
-                                ToolTip="显式开启/关闭游戏自由视角">
-                            <TextBlock x:Name="BtnGameModeLabel" Text="游戏模式" FontSize="11" />
-                        </Button>
-                        <!-- 自由视角状态指示；快捷键仍可随时退出。 -->
-                        <Border x:Name="ModeIndicator" Background="{DynamicResource HoverFill}"
-                                BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1" CornerRadius="9"
-                                Padding="10,5" Margin="8,0,0,0" VerticalAlignment="Center"
-                                ToolTip="当前输入模式（只作提示，切换请用热键）">
-                            <StackPanel Orientation="Horizontal">
-                                <Ellipse x:Name="ModeDot" Width="7" Height="7" VerticalAlignment="Center"
-                                         Margin="0,0,6,0" Fill="{DynamicResource TextSecondary}" />
-                                <TextBlock x:Name="ModeLabel" Text="指针模式" FontSize="11" VerticalAlignment="Center"
-                                           Foreground="{DynamicResource TextSecondary}" />
-                            </StackPanel>
-                        </Border>
-                        <Button x:Name="BtnSens" Style="{StaticResource GhostButton}" Padding="8,5"
-                                Margin="6,0,0,0" Click="BtnSens_Click" ToolTip="灵敏度与热键">
-                            <TextBlock Text="&#xE713;" FontFamily="Segoe MDL2 Assets" FontSize="11.5" />
-                        </Button>
-                        <Button x:Name="BtnReconnect" Style="{StaticResource GhostButton}" Padding="8,5"
-                                Margin="6,0,0,0" Click="BtnReconnect_Click" ToolTip="重新连接">
-                            <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="11.5" />
-                        </Button>
-                        <!-- P0-C（2026-11-24）：显式「全部重投」。原来用户唯一的自救方式是点单行「打开画面」，
-                             界面没告诉他这能修复。这里给一个明确的全局按钮：清投送记录 + 立刻重扫。 -->
-                        <Button x:Name="BtnRedeployAll" Style="{StaticResource GhostButton}" Padding="8,5"
-                                Margin="6,0,0,0" Click="BtnRedeployAll_Click" ToolTip="清空投送记录并重新投送所有自动连接账号">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="11.5"
-                                           VerticalAlignment="Center" Margin="0,0,5,0" />
-                                <TextBlock Text="全部重投" FontSize="11" VerticalAlignment="Center" />
-                            </StackPanel>
-                        </Button>
-                        <!-- 全屏：只显示当前 RDP 画面，鼠标移到屏幕顶部呼出菜单 -->
-                        <Button x:Name="BtnFullScreen" Style="{StaticResource GhostButton}" Padding="8,5"
-                                Margin="6,0,0,0" Click="BtnFullScreen_Click"
-                                ToolTip="全屏（F11 进入 / 退出；鼠标移到屏幕顶部呼出菜单）">
-                            <TextBlock Text="&#xE740;" FontFamily="Segoe MDL2 Assets" FontSize="11.5" />
-                        </Button>
-                        <Button x:Name="BtnDisconnect" Style="{StaticResource GhostButton}" Padding="8,5"
-                                Margin="6,0,0,0" Click="BtnDisconnect_Click" ToolTip="只断开画面，会话继续挂机">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="&#xE711;" FontFamily="Segoe MDL2 Assets" FontSize="11.5"
-                                           VerticalAlignment="Center" Margin="0,0,5,0" />
-                                <TextBlock Text="断开" FontSize="11" VerticalAlignment="Center" />
-                            </StackPanel>
-                        </Button>
-                        <!-- 键鼠状态：固定指示器（只显示当前状态，不承载一次性消息） -->
-                        <Border x:Name="InputIndicator" Background="{DynamicResource HoverFill}"
-                                BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1" CornerRadius="9"
-                                Padding="10,5" Margin="8,0,10,0" VerticalAlignment="Center"
-                                ToolTip="当前键鼠接管状态">
-                            <StackPanel Orientation="Horizontal">
-                                <Ellipse x:Name="InputDot" Width="7" Height="7" VerticalAlignment="Center"
-                                         Margin="0,0,6,0" Fill="{DynamicResource TextSecondary}" />
-                                <TextBlock x:Name="InputLabel" Text="未接管" FontSize="11"
-                                           VerticalAlignment="Center"
-                                           Foreground="{DynamicResource TextSecondary}" />
-                            </StackPanel>
-                        </Border>
-                        <Button x:Name="BtnLogoff" Style="{StaticResource DangerButton}" Padding="10,5"
-                                Margin="6,0,0,0" Click="BtnLogoff_Click"
-                                ToolTip="注销该用户并关闭他的所有程序（不可恢复）">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="&#xE7E8;" FontFamily="Segoe MDL2 Assets" FontSize="11.5"
-                                           VerticalAlignment="Center" Margin="0,0,5,0" />
-                                <TextBlock Text="注销" FontSize="11" VerticalAlignment="Center" />
-                            </StackPanel>
-                        </Button>
-                    </StackPanel>
-
-                </StackPanel>
-            </Grid>
+                    <Button x:Name="BtnGameMode" Style="{StaticResource GhostButton}" Padding="10,5"
+                            Margin="0,2,8,2" Click="BtnGameMode_Click"
+                            ToolTip="显式开启/关闭游戏自由视角">
+                        <TextBlock x:Name="BtnGameModeLabel" Text="游戏模式" FontSize="11" />
+                    </Button>
+                    <!-- 自由视角状态指示；快捷键仍可随时退出。 -->
+                    <Border x:Name="ModeIndicator" Background="{DynamicResource HoverFill}"
+                            BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1" CornerRadius="9"
+                            Padding="10,5" Margin="0,2,6,2" VerticalAlignment="Center"
+                            ToolTip="当前输入模式（只作提示，切换请用热键）">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse x:Name="ModeDot" Width="7" Height="7" VerticalAlignment="Center"
+                                     Margin="0,0,6,0" Fill="{DynamicResource TextSecondary}" />
+                            <TextBlock x:Name="ModeLabel" Text="指针模式" FontSize="11" VerticalAlignment="Center"
+                                       Foreground="{DynamicResource TextSecondary}" />
+                        </StackPanel>
+                    </Border>
+                    <Button x:Name="BtnSens" Style="{StaticResource GhostButton}" Padding="8,5"
+                            Margin="0,2,6,2" Click="BtnSens_Click" ToolTip="灵敏度与热键"
+                            AutomationProperties.Name="灵敏度与热键">
+                        <TextBlock Text="&#xE713;" FontFamily="Segoe MDL2 Assets" FontSize="11.5" />
+                    </Button>
+                    <Button x:Name="BtnReconnect" Style="{StaticResource GhostButton}" Padding="8,5"
+                            Margin="0,2,6,2" Click="BtnReconnect_Click" ToolTip="重新连接"
+                            AutomationProperties.Name="重新连接">
+                        <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="11.5" />
+                    </Button>
+                    <!-- P0-C（2026-11-24）：显式「全部重投」。原来用户唯一的自救方式是点单行「打开画面」，
+                         界面没告诉他这能修复。这里给一个明确的全局按钮：清投送记录 + 立刻重扫。 -->
+                    <Button x:Name="BtnRedeployAll" Style="{StaticResource GhostButton}" Padding="8,5"
+                            Margin="0,2,6,2" Click="BtnRedeployAll_Click" ToolTip="清空投送记录并重新投送所有自动连接账号">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="11.5"
+                                       VerticalAlignment="Center" Margin="0,0,5,0" />
+                            <TextBlock Text="全部重投" FontSize="11" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <!-- 全屏：只显示当前 RDP 画面，鼠标移到屏幕顶部呼出菜单 -->
+                    <Button x:Name="BtnFullScreen" Style="{StaticResource GhostButton}" Padding="8,5"
+                            Margin="0,2,6,2" Click="BtnFullScreen_Click" AutomationProperties.Name="全屏"
+                            ToolTip="全屏（F11 进入 / 退出；鼠标移到屏幕顶部呼出菜单）">
+                        <TextBlock Text="&#xE740;" FontFamily="Segoe MDL2 Assets" FontSize="11.5" />
+                    </Button>
+                    <Button x:Name="BtnDisconnect" Style="{StaticResource GhostButton}" Padding="8,5"
+                            Margin="0,2,8,2" Click="BtnDisconnect_Click" ToolTip="只断开画面，会话继续挂机">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE711;" FontFamily="Segoe MDL2 Assets" FontSize="11.5"
+                                       VerticalAlignment="Center" Margin="0,0,5,0" />
+                            <TextBlock Text="断开" FontSize="11" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <!-- 键鼠状态：固定指示器（只显示当前状态，不承载一次性消息） -->
+                    <Border x:Name="InputIndicator" Background="{DynamicResource HoverFill}"
+                            BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1" CornerRadius="9"
+                            Padding="10,5" Margin="0,2,12,2" VerticalAlignment="Center"
+                            ToolTip="当前键鼠接管状态">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse x:Name="InputDot" Width="7" Height="7" VerticalAlignment="Center"
+                                     Margin="0,0,6,0" Fill="{DynamicResource TextSecondary}" />
+                            <TextBlock x:Name="InputLabel" Text="未接管" FontSize="11"
+                                       VerticalAlignment="Center"
+                                       Foreground="{DynamicResource TextSecondary}" />
+                        </StackPanel>
+                    </Border>
+                    <Button x:Name="BtnLogoff" Style="{StaticResource DangerButton}" Padding="10,5"
+                            Margin="0,2,0,2" Click="BtnLogoff_Click"
+                            ToolTip="注销该用户并关闭他的所有程序（不可恢复）">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE7E8;" FontFamily="Segoe MDL2 Assets" FontSize="11.5"
+                                       VerticalAlignment="Center" Margin="0,0,5,0" />
+                            <TextBlock Text="注销" FontSize="11" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                </WrapPanel>
+            </WrapPanel>
         </Border>
 
         <!-- ═══ 内容区 ═══ -->
@@ -212,10 +208,10 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0">
-                                        <TextBlock x:Name="CfgTitle" Text="用户" FontSize="16" FontWeight="Bold"
+                                    <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                        <TextBlock x:Name="CfgTitle" Text="用户" FontSize="16" FontWeight="Bold" TextWrapping="Wrap"
                                                    Foreground="{DynamicResource TextPrimary}" />
-                                        <TextBlock x:Name="CfgSub" Text="" FontSize="11"
+                                        <TextBlock x:Name="CfgSub" Text="" FontSize="11" TextWrapping="Wrap"
                                                    Foreground="{DynamicResource TextMuted}" Margin="0,4,0,0" />
                                     </StackPanel>
                                     <Button Grid.Column="1" x:Name="BtnOpenView" Style="{StaticResource PrimaryButton}"
@@ -392,16 +388,14 @@
                     <!-- 全屏菜单：**占真实空间**，不是浮层。
                          ★ 不能用浮层：RDP 是 DirectComposition 表面，
                            任何分层窗口压上去都会让那块区域退出硬件合成 → 变黑
-                           （这正是本轮修复的核心结论，别再踩）。
-                         高度由代码在"显示/隐藏"之间切换：显示=46，隐藏=0。 -->
-                    <RowDefinition x:Name="FullScreenMenuRow" Height="0" />
+                           （这正是本轮修复的核心结论，别再踩）。 -->
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
                 <!-- ═══ 全屏菜单条（方案 B：鼠标移到顶部才出现）═══
-                     平时高度为 0（完全不影响画面），鼠标进入顶部热区后
-                     把这一行撑到 46px，RDP 同步下移让出空间。 -->
-                <Border x:Name="FullScreenMenuBar" Grid.Row="0" Visibility="Collapsed"
+                     鼠标进入顶部热区后显示，RDP 同步下移让出空间。 -->
+                <Border x:Name="FullScreenMenuBar" Grid.Row="0" Visibility="Collapsed" MinHeight="46"
                         Background="{DynamicResource DialogSurface}" BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="0,0,0,1"
                         Padding="12,6" ClipToBounds="True">
                     <Grid>
@@ -411,26 +405,31 @@
                         </Grid.ColumnDefinitions>
 
                         <!-- 左：切换画面（下拉） -->
-                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Button x:Name="BtnFullScreenSwitch" Style="{StaticResource GhostButton}"
-                                    Padding="12,5" Click="BtnFullScreenSwitch_Click"
-                                    ToolTip="切换到其它 RDP 画面">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE8A9;" FontFamily="Segoe MDL2 Assets"
-                                               FontSize="11.5" VerticalAlignment="Center" Margin="0,0,6,0" />
-                                    <TextBlock x:Name="FullScreenTitle" Text="全屏" FontSize="11.5"
-                                               VerticalAlignment="Center" Margin="0,0,4,0" />
-                                    <TextBlock Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" FontSize="8"
-                                               VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}" />
-                                </StackPanel>
-                                <Button.ContextMenu>
-                                    <ContextMenu x:Name="FullScreenSwitchMenu" />
-                                </Button.ContextMenu>
-                            </Button>
-                        </StackPanel>
+                        <Button x:Name="BtnFullScreenSwitch" Grid.Column="0" Style="{StaticResource GhostButton}"
+                                Padding="12,5" Margin="0,0,8,0" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                Click="BtnFullScreenSwitch_Click"
+                                AutomationProperties.Name="{Binding Text, ElementName=FullScreenTitle}"
+                                ToolTip="切换到其它 RDP 画面">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="&#xE8A9;" FontFamily="Segoe MDL2 Assets"
+                                           FontSize="11.5" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                <TextBlock x:Name="FullScreenTitle" Grid.Column="1" Text="全屏" FontSize="11.5" TextWrapping="Wrap"
+                                           VerticalAlignment="Center" Margin="0,0,4,0" />
+                                <TextBlock Grid.Column="2" Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" FontSize="8"
+                                           VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}" />
+                            </Grid>
+                            <Button.ContextMenu>
+                                <ContextMenu x:Name="FullScreenSwitchMenu" />
+                            </Button.ContextMenu>
+                        </Button>
 
                         <!-- 右：退出全屏 -->
-                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                             <Button x:Name="BtnFullScreenGameMode" Content="游戏模式"
                                     Style="{StaticResource GhostButton}" Padding="12,5" Margin="0,0,8,0"
                                     Click="BtnGameMode_Click" ToolTip="切换自由视角；也可用已配置热键退出" />

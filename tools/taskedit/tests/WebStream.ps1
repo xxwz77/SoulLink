@@ -66,7 +66,7 @@ configType.GetProperty("WebAuthToken", members)!.SetValue(config, "fixture-main-
 var authType = serviceAssembly.GetType("SoulLink.TaskEdit.AuthGate", throwOnError: true)!;
 var auth = authType.GetConstructors(members).Single().Invoke(new object?[] { "fixture-password", "fixture-main-session", null, false });
 var hostType = serviceAssembly.GetType("SoulLink.TaskEdit.TaskEditServer", throwOnError: true)!;
-var host = hostType.GetConstructors(members).Single().Invoke(new object?[] { config, auth, false });
+var host = hostType.GetConstructors(members).Single().Invoke(new object?[] { config, auth, false, false });
 var handle = hostType.GetMethod("HandleAsync", members)!;
 _ = PumpAsync(front, ctx => (Task)handle.Invoke(host, new object[] { ctx, lifetime.Token })!);
 _ = PumpAsync(main, async ctx =>

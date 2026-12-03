@@ -34,17 +34,21 @@ internal sealed class BotSession
     {
         if (!Started || _transport is not { } transport)
             throw new InvalidOperationException("QQ 机器人未启动，请检查本机回调状态。");
-        return transport.SyncShortcutMenuAsync(ct, () => !_token.IsCancellationRequested
-            && ReferenceEquals(_config, expected) && _config.ReceivesCommands);
+        return transport.SyncShortcutMenuAsync(ct, () => MenuScopeIsCurrent(expected) && expected.ReceivesCommands,
+            ShortcutScope(expected));
     }
     internal Task<bool> SyncGroupPanelAsync(BotConfig expected, QqDestination group, CancellationToken ct)
     {
         if (!Started || _transport is not { } transport)
             throw new InvalidOperationException("QQ 机器人未启动，请检查本机回调状态。");
-        return transport.SyncGroupPanelAsync(group.OpenId, ct, () => !_token.IsCancellationRequested
-            && ReferenceEquals(_config, expected) && _config.GroupCommandsEnabled
-            && _config.Bindings.Any(binding => binding.Recipient == group));
+        return transport.SyncGroupPanelAsync(group.OpenId, ct, () => MenuScopeIsCurrent(expected) && expected.GroupCommandsEnabled
+            && expected.Bindings.Any(binding => binding.Recipient == group), ShortcutScope(expected));
     }
+    private bool MenuScopeIsCurrent(BotConfig expected) => !_token.IsCancellationRequested &&
+        (expected.Scope is not { } scope || ModuleMessaging.Targets().Any(t => scope.Matches(t.Id, t.User))) &&
+        ReferenceEquals(_config, expected);
+    private static QqShortcutScope ShortcutScope(BotConfig config) => config.Scope == null ? QqShortcutScope.Global :
+        config.Scope.TargetId == QuickActionPlan.PrimaryId ? QqShortcutScope.PrimarySession : QqShortcutScope.Session;
     internal void Start()
     {
         try
@@ -72,25 +76,22 @@ internal sealed class BotSession
         _lifetime.Dispose();
     }
     internal static bool Has(BotConfig config,string openId,MessagingTarget target,BotPermission permission) =>
-        config.ReceivesCommands && config.Grants.Any(g => g.OpenId == openId && g.TargetId == target.Id &&
+        config.ReceivesCommands && config.AllowsTarget(target.Id, target.User) && config.Grants.Any(g => g.OpenId == openId && g.TargetId == target.Id &&
             string.Equals(g.TargetUser,target.User,StringComparison.OrdinalIgnoreCase) && g.Permissions.HasFlag(permission));
     internal bool IsGroupBound(QqGroupSender sender) => !_token.IsCancellationRequested && _config.AllowsGroup(sender);
-    internal MessagingTarget[] GroupTargets(QqGroupSender sender) =>
-        !IsGroupBound(sender) ? [] : ModuleMessaging.Targets().Where(target => target.Id != QuickActionPlan.PrimaryId &&
-            _config.HasGroupRdpPermission(sender, target.Id, target.User)).ToArray();
-    private bool Allowed(string openId,string id,BotPermission permission) =>
-        !_lifetime.IsCancellationRequested && ModuleMessaging.Targets().Any(t=>t.Id==id && Has(_config,openId,t,permission));
-    private string[] Recipients(string id,BotPermission permission)
-    {
-        var config = _config;
-        return config.ReceivesCommands ? config.Grants.Where(g => g.TargetId == id && g.Permissions.HasFlag(permission))
-            .Select(g => g.OpenId).Distinct().ToArray() : [];
-    }
+    private MessagingTarget[] GroupTargets(BotConfig config, QqGroupSender sender) =>
+        _token.IsCancellationRequested || !config.AllowsGroup(sender) ? [] : ModuleMessaging.Targets().Where(target => target.Id != QuickActionPlan.PrimaryId &&
+            config.HasGroupRdpPermission(sender, target.Id, target.User)).ToArray();
+    private static bool SameTarget(MessagingTarget left, MessagingTarget right) => left.Id == right.Id &&
+        string.Equals(left.User, right.User, StringComparison.OrdinalIgnoreCase);
+    private static bool TargetStillExists(MessagingTarget expected) => ModuleMessaging.Targets().Any(t => SameTarget(t, expected));
+    private static string SessionStatus(MessagingTarget target) =>
+        target.Name + " · " + (target.Online ? "在线" : "离线") + " · " + target.Id;
     private static MessagingTarget? Resolve(MessagingTarget[] targets,string entry)
     {
         var exact = targets.Where(t => t.Id == entry).ToArray();
         if (exact.Length == 1) return exact[0];
-        var matches = targets.Where(t => t.Name == entry || t.User == entry).Take(2).ToArray();
+        var matches = targets.Where(t => t.Name == entry || string.Equals(t.User, entry, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
         return matches.Length == 1 ? matches[0] : null;
     }
     private static (string Command, string Argument) ParseCommand(string raw)
@@ -99,6 +100,13 @@ internal sealed class BotSession
             StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         return (words.FirstOrDefault() ?? "", words.ElementAtOrDefault(1) ?? "");
     }
+    private static string ResolveRdpCommand(BotConfig config, string command, string arg) =>
+        config.Scope != null && arg.Length == 0 ? command switch
+        {
+            "启动本会话" => "启动RDP",
+            "注销本会话" => "注销RDP",
+            _ => command,
+        } : command;
 
     private async Task DispatchGroupAsync(QqGroupSender sender, string raw, string messageId, CancellationToken request)
     {
@@ -112,18 +120,25 @@ internal sealed class BotSession
         Task Reply(string text) => api.SendTextAsync(destination, text, messageId, ct, CanReply);
         try
         {
-            if (command is "我的ID" or "绑定" || command == "我的" && arg == "ID")
+            if (command == "绑定" || command.Equals("我的ID", StringComparison.OrdinalIgnoreCase) ||
+                command == "我的" && arg.Equals("ID", StringComparison.OrdinalIgnoreCase))
             {
                 await Reply("你的本群机器人用户标识（成员 OpenID）\n" + sender.MemberOpenId);
                 return;
             }
+            if (command == "当前会话" && config.Scope != null)
+            {
+                var scoped = GroupTargets(config, sender);
+                await Reply(scoped is [var target] ? SessionStatus(target) : "你在此对话中没有获准操作的 RDP 会话。");
+                return;
+            }
+            command = ResolveRdpCommand(config, command, arg);
             if (!QqRdpCommands.Handles(command)) return;
-            var targets = GroupTargets(sender);
-            bool StillAllowed(MessagingTarget expected) => CanReply() && GroupTargets(sender).Any(t =>
-                t.Id == expected.Id && t.RdpTargetStamp == expected.RdpTargetStamp &&
-                string.Equals(t.User, expected.User, StringComparison.OrdinalIgnoreCase));
+            var targets = GroupTargets(config, sender);
+            bool StillAllowed(MessagingTarget expected) => GroupTargets(config, sender).Any(t =>
+                SameTarget(t, expected) && t.RdpTargetStamp == expected.RdpTargetStamp) && CanReply();
             var result = await _rdp.ExecuteAsync(new(sender.GroupOpenId, sender.MemberOpenId), command, arg,
-                targets, StillAllowed, ModuleMessaging.SetRdpAsync, ct).ConfigureAwait(false);
+                targets, StillAllowed, ModuleMessaging.SetRdpAsync, ct, config.Scope != null).ConfigureAwait(false);
             if (CanReply()) await Reply(result);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
@@ -135,39 +150,52 @@ internal sealed class BotSession
     }
     private async Task DispatchAsync(string openId,string text,string messageId,CancellationToken ct)
     {
-        if (!_config.ReceivesCommands) return;
-        try { await HandleAsync(openId,text,messageId,ct).ConfigureAwait(false); }
+        var config = _config;
+        if (!config.ReceivesCommands) return;
+        try { await HandleAsync(config,openId,text,messageId,ct).ConfigureAwait(false); }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested || ct.IsCancellationRequested) { }
         catch (Exception ex)
         {
             SetStatus("指令处理失败 · "+ex.GetType().Name);
-            if (_transport != null && !_lifetime.IsCancellationRequested && _config.Grants.Any(g=>g.OpenId==openId))
-                await _transport.SendTextAsync(openId,"操作未完成，请检查会话在线状态、授权和机器人状态。",messageId,ct).ConfigureAwait(false);
+            bool CanReply() => !_token.IsCancellationRequested &&
+                ModuleMessaging.Targets().Any(t => Has(config, openId, t, BotPermission.None)) && ReferenceEquals(_config, config);
+            if (_transport is { } api && CanReply())
+                await api.SendTextAsync(new(QqDestinationKind.Personal, openId),
+                    "操作未完成，请检查会话在线状态、授权和机器人状态。",messageId,ct,CanReply).ConfigureAwait(false);
         }
     }
-    private async Task HandleAsync(string openId,string raw,string messageId,CancellationToken request)
+    private async Task HandleAsync(BotConfig config,string openId,string raw,string messageId,CancellationToken request)
     {
         using var life = CancellationTokenSource.CreateLinkedTokenSource(_token,request);
         var ct=life.Token;
         var api=_transport ?? throw new OperationCanceledException();
-        Task Reply(string text) => api.SendTextAsync(openId,text,messageId,ct);
-        if (raw.Length > 512 || ct.IsCancellationRequested) return;
+        bool CanReply() => !ct.IsCancellationRequested && ReferenceEquals(_config, config);
+        Task Reply(string text) => api.SendTextAsync(new(QqDestinationKind.Personal, openId),text,messageId,ct,CanReply);
+        if (raw.Length > 512 || !CanReply()) return;
         var input=raw.Trim().TrimStart('/').Trim();
-        if (input is "我的ID" or "我的 ID" or "绑定")
+        if (input == "绑定" || input.Equals("我的ID", StringComparison.OrdinalIgnoreCase) ||
+            input.Equals("我的 ID", StringComparison.OrdinalIgnoreCase))
         { await Reply("你的机器人用户标识（OpenID）\n"+openId); return; }
-        if (!_config.Grants.Any(g => g.OpenId == openId)) return;
-        var targets=ModuleMessaging.Targets().Where(t => Has(_config,openId,t,BotPermission.None)).ToArray();
+        if (!config.Grants.Any(g => g.OpenId == openId && config.AllowsTarget(g.TargetId, g.TargetUser))) return;
+        var targets=ModuleMessaging.Targets().Where(t => Has(config,openId,t,BotPermission.None)).ToArray();
         var (command, arg) = ParseCommand(input);
-        if (command is "菜单" or "帮助" or "会话" or "状态")
+        bool Allowed(MessagingTarget target, BotPermission permission) =>
+            Has(config, openId, target, permission) && TargetStillExists(target) && CanReply();
+        if (command is "菜单" or "帮助" or "会话" or "状态" || config.Scope != null && command == "当前会话")
         {
-            var items=targets.Select(t => t.Name+" · "+(t.Online?"在线":"离线")+" · "+t.Id);
-            await Reply(string.Join("\n",items).TruncateForQq() + "\n可用指令按授权执行\n截图 会话名\n动作列表\n执行 动作名\n启动RDP 会话名\n注销RDP 会话名");
+            if (targets.Length == 0) { await Reply("暂无可用的已授权会话。"); return; }
+            var items=targets.Select(SessionStatus);
+            string screenshotCommand = config.Scope == null ? "截图 会话名" : "截图";
+            string rdpCommands = config.Scope == null ? "\n启动RDP 会话名\n注销RDP 会话名" :
+                config.Scope.TargetId == QuickActionPlan.PrimaryId ? "" : "\n启动本会话\n注销本会话";
+            await Reply(string.Join("\n",items).TruncateForQq() + "\n可用指令按授权执行\n" +
+                screenshotCommand + "\n动作列表\n执行 动作名" + rdpCommands);
             return;
         }
         if (command is "动作列表" or "执行")
         {
-            var actions=ModuleMessaging.Actions().Where(a => a.Targets.Length>0 &&
-                a.Targets.All(id => targets.Any(t=>t.Id==id) && Allowed(openId,id,BotPermission.Actions))).ToArray();
+            bool CanRunOn(string id) => targets.Any(t => t.Id == id && Allowed(t,BotPermission.Actions));
+            var actions=ModuleMessaging.Actions().Where(a => a.Targets.Length>0 && a.Targets.All(CanRunOn)).ToArray();
             if (command == "动作列表")
             {
                 await Reply(actions.Length == 0 ? "暂无已授权的快捷动作。" :
@@ -176,51 +204,57 @@ internal sealed class BotSession
             }
             var found=actions.Where(a=>a.Id==arg || a.Name==arg).Take(2).ToArray();
             if (found.Length != 1) { await Reply("请从动作列表选取唯一名称或 ID。"); return; }
-            await Reply(await ModuleMessaging.RunAsync(found[0].Id,id=>Allowed(openId,id,BotPermission.Actions),ct));
+            await Reply(await ModuleMessaging.RunAsync(found[0].Id,CanRunOn,ct));
             return;
         }
+        command = ResolveRdpCommand(config, command, arg);
         if (QqRdpCommands.Handles(command))
         {
-            var config = _config;
-            bool Current() => !ct.IsCancellationRequested && ReferenceEquals(config, _config) && config.ReceivesCommands;
-            bool CanControl(MessagingTarget target) => Current() && ModuleMessaging.Targets().Any(t =>
-                t.Id == target.Id && t.RdpTargetStamp == target.RdpTargetStamp &&
-                string.Equals(t.User, target.User, StringComparison.OrdinalIgnoreCase) &&
-                Has(config, openId, t, BotPermission.Rdp));
+            bool CanControl(MessagingTarget target) => ModuleMessaging.Targets().Any(t =>
+                SameTarget(t, target) && t.RdpTargetStamp == target.RdpTargetStamp && Has(config, openId, t, BotPermission.Rdp)) && CanReply();
             var permitted = targets.Where(t => Has(config, openId, t, BotPermission.Rdp)).ToArray();
-            var reply = await _rdp.ExecuteAsync(new(null, openId), command, arg, permitted, CanControl, ModuleMessaging.SetRdpAsync, ct);
-            if (Current()) await api.SendTextAsync(new(QqDestinationKind.Personal, openId), reply, messageId, ct, Current);
+            var reply = await _rdp.ExecuteAsync(new(null, openId), command, arg, permitted, CanControl,
+                ModuleMessaging.SetRdpAsync, ct, config.Scope != null);
+            if (CanReply()) await Reply(reply);
             return;
         }
         if (command != "截图") { await Reply("发送「菜单」查看可用指令。"); return; }
-        var target=Resolve(targets,arg);
-        var permission=BotPermission.Screenshot;
-        if (target==null || !Allowed(openId,target.Id,permission))
+        var target=arg.Length == 0 && config.Scope != null ? targets.SingleOrDefault() : Resolve(targets,arg);
+        if (target==null || !Allowed(target,BotPermission.Screenshot))
         { await Reply("请确认会话标识以及此指令的授权。"); return; }
-        bool StillAllowed() => Allowed(openId,target.Id,permission);
+        bool StillAllowed() => Allowed(target,BotPermission.Screenshot);
         var jpeg=await ModuleMessaging.CaptureAsync(target.Id,StillAllowed,ct);
-        if (StillAllowed()) await api.SendImageAsync(openId,jpeg,messageId,ct);
+        if (StillAllowed()) await api.SendImageAsync(openId,jpeg,messageId,ct,StillAllowed);
     }
-    internal async Task NotifyAsync(MessagingTarget? legacy,string account,string text,CancellationToken ct)
+    internal static MessagingTarget? ResolveNoticeTarget(string account) => !string.IsNullOrWhiteSpace(account) &&
+        ModuleMessaging.Targets().Where(t => string.Equals(t.User, account, StringComparison.OrdinalIgnoreCase))
+            .Take(2).ToArray() is [var target] ? target : null;
+
+    internal async Task NotifyAsync(MessagingTarget? target,string account,string text,CancellationToken ct)
     {
         var api=_transport;
         if (api==null || _token.IsCancellationRequested) return;
+        var config = _config;
+        if (config.Scope != null && (target == null || !config.AllowsTarget(target.Id, target.User))) return;
         using var linked=CancellationTokenSource.CreateLinkedTokenSource(ct,_token);
-        var recipients = _config.Bindings.Where(b => b.Matches(account)).Select(b => b.Recipient).ToArray();
-        var old = legacy == null ? [] : Recipients(legacy.Id,BotPermission.Notifications)
-            .Select(id => new QqDestination(QqDestinationKind.Personal,id)).ToArray();
+        var recipients = target is { } source ? config.FlowRecipients(source.Id, source.User, text: true, images: false).Text :
+            config.Bindings.Where(b => b.Matches(account)).Select(b => b.Recipient).Where(r => r.IsValid).Distinct().ToArray();
         int sent = 0, failed = 0;
-        foreach (var recipient in recipients.Union(old))
+        foreach (var recipient in recipients)
         {
             if (linked.IsCancellationRequested) return;
-            bool isBound = _config.Bindings.Any(b => b.Recipient == recipient && b.Matches(account));
-            bool hasLegacyGrant = recipient.Kind == QqDestinationKind.Personal && legacy != null &&
-                Has(_config,recipient.OpenId,legacy,BotPermission.Notifications) && ModuleMessaging.Targets().Any(t =>
-                    t.Id == legacy.Id && string.Equals(t.User,legacy.User,StringComparison.OrdinalIgnoreCase));
-            if (!isBound && !hasLegacyGrant) continue;
+            bool Authorized()
+            {
+                if (config.Scope != null && (target == null || ResolveNoticeTarget(account) is not { } current || !SameTarget(current, target)))
+                    return false;
+                return (config.Bindings.Any(b => b.Recipient == recipient && b.Matches(account)) ||
+                    recipient.Kind == QqDestinationKind.Personal && target != null &&
+                    Has(config, recipient.OpenId, target, BotPermission.Notifications) && TargetStillExists(target)) && ReferenceEquals(_config, config);
+            }
             try
             {
-                await api.SendTextAsync(recipient,text.TruncateForQq(),null,linked.Token).ConfigureAwait(false);
+                if (!Authorized()) continue;
+                await api.SendTextAsync(recipient,text.TruncateForQq(),null,linked.Token,Authorized).ConfigureAwait(false);
                 sent++;
             }
             catch (Exception) when (linked.IsCancellationRequested) { return; }
@@ -230,18 +264,22 @@ internal sealed class BotSession
     }
     internal async Task<(int Sent,int Failed)> SendFlowPicturesAsync(string id)
     {
-        var recipients=Recipients(id,BotPermission.FlowPictures);
+        if (ModuleMessaging.Targets().SingleOrDefault(t => t.Id == id) is not { } target) return (0,0);
+        var config = _config;
+        var recipients = config.FlowRecipients(target.Id, target.User, text: false, images: true).Images;
         if (recipients.Length==0) return (0,0);
         var api=_transport;
-        if (api==null || _lifetime.IsCancellationRequested) return (0,recipients.Length);
+        if (api==null || _token.IsCancellationRequested) return (0,recipients.Length);
+        bool Allowed(string openId) => !_token.IsCancellationRequested &&
+            Has(config, openId, target, BotPermission.FlowPictures) && TargetStillExists(target) && ReferenceEquals(_config, config);
         byte[] jpeg;
-        try { jpeg=await ModuleMessaging.CaptureAsync(id,()=>recipients.Any(r=>Allowed(r,id,BotPermission.FlowPictures)),_token); }
+        try { jpeg=await ModuleMessaging.CaptureAsync(id,()=>recipients.Any(Allowed),_token); }
         catch { return (0,recipients.Length); }
         int sent=0;
         foreach(var r in recipients)
         {
-            if (!Allowed(r,id,BotPermission.FlowPictures) || !ModuleMessaging.Targets().Any(t=>t.Id==id)) continue;
-            try { await api.SendImageAsync(r,jpeg,null,_token).ConfigureAwait(false); sent++; }
+            if (!Allowed(r)) continue;
+            try { await api.SendImageAsync(r,jpeg,null,_token,() => Allowed(r)).ConfigureAwait(false); sent++; }
             catch (Exception ex) { SetStatus("截图发送失败 · "+ex.GetType().Name); }
         }
         return (sent,recipients.Length-sent);
@@ -257,15 +295,16 @@ internal sealed class BotSession
             return (0, 0, recipients.Text.Length + recipients.Images.Length);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _token);
         int texts = 0, pictures = 0, failures = 0;
-        bool CurrentTarget() => !linked.IsCancellationRequested && ModuleMessaging.Targets().Any(current =>
-            current.Id == target.Id && string.Equals(current.User, target.User, StringComparison.OrdinalIgnoreCase));
+        bool CurrentTarget() => !linked.IsCancellationRequested && TargetStillExists(target);
         foreach (var recipient in recipients.Text)
         {
             bool Authorized()
             {
                 var config = _config;
-                return CurrentTarget() && (config.Bindings.Any(binding => binding.Recipient == recipient && binding.Matches(target.User)) ||
-                    recipient.Kind == QqDestinationKind.Personal && Has(config, recipient.OpenId, target, BotPermission.Notifications));
+                return config.AllowsTarget(target.Id, target.User) && CurrentTarget() &&
+                    (config.Bindings.Any(binding => binding.Recipient == recipient && binding.Matches(target.User)) ||
+                    recipient.Kind == QqDestinationKind.Personal && Has(config, recipient.OpenId, target, BotPermission.Notifications)) &&
+                    ReferenceEquals(_config, config);
             }
             try
             {

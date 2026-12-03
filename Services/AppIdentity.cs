@@ -69,7 +69,7 @@ namespace SoulLink.Services
 
         private static readonly Lazy<string> _dataDir = new Lazy<string>(ResolveDataDir);
 
-        /// <summary>数据目录（配置、日志、BGI 备份都在这里）。</summary>
+        /// <summary>数据目录（配置与 BGI 备份存放位置）。</summary>
         public static string DataDir => _dataDir.Value;
 
         /// <summary>是否处于「便携模式」（数据在 exe 旁边）。</summary>
@@ -217,15 +217,6 @@ namespace SoulLink.Services
             catch { }
 
             return path;
-        }
-
-        /// <summary>
-        /// 按日期分文件的日志路径（t7a 从 ConfigStore.DailyLogPath 抽出；agent 的 InputTrace 需要，但不需要整份 ConfigStore）。
-        /// </summary>
-        public static string DailyLogPath(string prefix)
-        {
-            try { return Path.Combine(ConfigDir, prefix + "-" + DateTime.Now.ToString("yyyyMMdd") + ".log"); }
-            catch { return Path.Combine(ConfigDir, prefix + ".log"); }
         }
 
         /// <summary>当前进程是不是"手动代理"副本（按文件名判断，不看参数）。</summary>

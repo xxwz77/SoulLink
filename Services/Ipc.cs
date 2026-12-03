@@ -89,20 +89,7 @@ namespace SoulLink.Services
             }
         }
 
-        private static readonly Lock LogLock = new();
-
-        public static void IpcLog(string text)
-        {
-            try
-            {
-                Directory.CreateDirectory(ConfigStore.ConfigDir);
-                lock (LogLock)
-                    File.AppendAllText(Path.Combine(ConfigStore.ConfigDir, "ipc.log"),
-                        DateTime.Now.ToString("HH:mm:ss.fff") + "  [pid " + Environment.ProcessId + "]  " + text + Environment.NewLine,
-                        new UTF8Encoding(false));
-            }
-            catch { }
-        }
+        public static void IpcLog(string text) => ApplicationLog.Write("ipc", $"[pid {Environment.ProcessId}] {text}");
 
         /// <summary>服务端：收到请求后交给 handler 处理。</summary>
         internal static async Task ListenAsync(Func<InvokeRequest, bool, Task<IpcResponse>> handler, CancellationToken ct)
@@ -126,11 +113,11 @@ namespace SoulLink.Services
                             {
                                 string? line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
                                 if (string.IsNullOrWhiteSpace(line)) { IpcLog("server: empty request"); return; }
-                                IpcLog("server: request " + (line!.Length > 200 ? line.Substring(0, 200) : line));
+                                IpcLog("server: request received");
                                 var req = JsonSerializer.Deserialize<InvokeRequest>(line!, Opt) ?? new InvokeRequest();
                                 bool sameWindowsUser = MatchesServerUser(server);
                                 var resp = await handler(req, sameWindowsUser).ConfigureAwait(false);
-                                IpcLog("server: response ok=" + resp.Ok + " msg=" + resp.Message);
+                                IpcLog("server: response ok=" + resp.Ok + " exit=" + resp.ExitCode);
                                 await writer.WriteLineAsync(JsonSerializer.Serialize(resp, Opt)).ConfigureAwait(false);
                                 await writer.FlushAsync().ConfigureAwait(false);
                                 // 等客户端把数据读走再关闭管道，否则对方会拿到 “closed pipe”

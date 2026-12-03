@@ -30,10 +30,11 @@ namespace SoulLink.Services
             public string Message = "";
             /// <summary>实际用了哪种方式停止：hotkey / kill / none。</summary>
             public string StopMethod = "";
+            internal bool ProcessExited;
         }
 
         /// <summary>
-        /// 清场：停 BGI（可选关原神），等进程真正退出，再额外等 extraWait 秒。
+        /// 清场：停 BGI（可选关原神），有进程退出时再额外等待。
         /// </summary>
         public static async Task<Result> PrepareAsync(
             int sessionId, string bgiExePath, bool stopBgi, bool closeGenshin,
@@ -41,6 +42,7 @@ namespace SoulLink.Services
         {
             var log = new StringBuilder();
             string method = "none";
+            bool processExited = false;
 
             try
             {
@@ -50,6 +52,7 @@ namespace SoulLink.Services
                     var guard = await BgiStartGuard.BeforeStartAsync(sessionId, bgiExePath, ct, authorize: authorize).ConfigureAwait(false);
                     if (!guard.Ok) return guard;
                     log.Append(guard.Message + "；"); method = guard.StopMethod;
+                    processExited = guard.ProcessExited;
                 }
 
                 // ── ② 关闭原神（可选）─────────────────────────────────────
@@ -70,11 +73,12 @@ namespace SoulLink.Services
                         KillAllInSession("YuanShen", sessionId);
                         if (!await WaitAllExitAsync("YuanShen", sessionId, 15000, ct).ConfigureAwait(false))
                             return new Result { Ok=false, Message="原神进程未全部退出，已阻止继续", StopMethod=method };
+                        processExited = true;
                     }
                 }
 
                 // ── ③ 额外缓冲 ────────────────────────────────────────────
-                if (extraWaitSeconds > 0)
+                if (processExited && extraWaitSeconds > 0)
                 {
                     log.Append("额外等待 " + extraWaitSeconds + " 秒；");
                     await Task.Delay(TimeSpan.FromSeconds(extraWaitSeconds), ct).ConfigureAwait(false);
@@ -84,7 +88,8 @@ namespace SoulLink.Services
                 {
                     Ok = true,
                     Message = log.ToString().TrimEnd('；'),
-                    StopMethod = method
+                    StopMethod = method,
+                    ProcessExited = processExited
                 };
             }
             catch (OperationCanceledException) { return new Result { Ok = false, Message = "已取消" }; }

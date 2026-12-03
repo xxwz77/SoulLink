@@ -16,18 +16,21 @@ internal static class QqGatewayFixture
         var now = DateTimeOffset.FromUnixTimeSeconds(1800000000);
         var transport = new QqTransport(appId, secret, 0, (_, _, _, _) =>
             throw new InvalidOperationException("Notification-only mode must not dispatch commands."), _ => { }, http, () => now);
+        string? previousChallenge = null;
         transport.Start();
         try
         {
             var personal = await BindAsync(QqDestinationKind.Personal, "personal", "fixture-user");
             var group = await BindAsync(QqDestinationKind.Group, "group-at", "fixture-group");
             await BindAsync(QqDestinationKind.Group, "group-all", "fixture-group-all", fullGroupEvent: true);
+            Require(fixture.Requests.IsEmpty, "Binding uses the authenticated gateway without posting an outbound proof message.");
             await transport.SendTextAsync(personal, "private subscription", null, ct);
             await transport.SendTextAsync(group, "group subscription", null, ct);
             var sends = fixture.Requests.ToArray().TakeLast(2).ToArray();
             Require(sends[0].Path == "/v2/users/fixture-user/messages" && sends[1].Path == "/v2/groups/fixture-group/messages" &&
                 sends.All(s => s.Body.GetProperty("msg_type").GetInt32() == 0 && !s.Body.TryGetProperty("msg_id", out _) &&
                     !s.Body.TryGetProperty("msg_seq", out _)), "Proactive notices use the exact private and group API routes.");
+            int noticeRequests = fixture.Requests.Count;
             await ExpectAsync<ArgumentException>(() => transport.SendTextAsync(new QqDestination(QqDestinationKind.Group, "../fixture"),"unsafe",null,ct));
 
             fixture.GatewayUri = "wss://api.bot.qq.com.foreign.test/websocket/";
@@ -51,9 +54,26 @@ internal static class QqGatewayFixture
             var expired = new FakeSocket();
             expired.Queue(new { op = 10 });
             expired.Queue(new { op = 0, t = "READY", s = 1 });
-            await ExpectAsync<TimeoutException>(() => transport.BindAsync(QqDestinationKind.Group, _ => { }, ct,
+            await ExpectAsync<TimeoutException>(() => transport.BindAsync(QqDestinationKind.Group, code =>
+            {
+                Thread.Sleep(80);
+                expired.Queue(GroupBindingEvent(code));
+            }, ct,
                 (_, _) => Task.FromResult<WebSocket>(expired), TimeSpan.FromMilliseconds(35)));
-            Require(expired.Disposed, "An expired gateway challenge closes the temporary socket.");
+            Require(expired.Disposed && fixture.Requests.Count == noticeRequests, "A valid code received after its deadline cannot bind or send a message.");
+
+            var canceled = new FakeSocket();
+            canceled.Queue(new { op = 10 });
+            canceled.Queue(new { op = 0, t = "READY", s = 1 });
+            using (var request = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                await ExpectAsync<OperationCanceledException>(() => transport.BindAsync(QqDestinationKind.Group, code =>
+                {
+                    request.Cancel();
+                    canceled.Queue(GroupBindingEvent(code));
+                }, request.Token, (_, _) => Task.FromResult<WebSocket>(canceled)));
+            }
+            Require(canceled.Disposed && fixture.Requests.Count == noticeRequests, "A canceled binding ignores a subsequent valid code and closes the socket.");
 
             var stopped = new FakeSocket();
             stopped.Queue(new { op = 10 });
@@ -68,7 +88,13 @@ internal static class QqGatewayFixture
             await ExpectAsync<InvalidOperationException>(() => transport.SendTextAsync(group, "stopped", null, ct));
         }
         finally { await transport.StopAsync(); }
-        Console.WriteLine("QQ gateway and group notifications passed fixture tests for receiving, destination confirmation, expiry and shutdown.");
+        Console.WriteLine("QQ gateway passed fixture tests for single-message recipient binding, replay, expiry, cancellation, and shutdown.");
+
+        static object GroupBindingEvent(string content) => new
+        {
+            op = 0, t = "GROUP_AT_MESSAGE_CREATE", s = 2,
+            d = new { id = "late-group-event", author = new { member_openid = "fixture-sender" }, group_openid = "fixture-group", content },
+        };
 
         async Task<QqDestination> BindAsync(QqDestinationKind kind, string name, string recipient, bool fullGroupEvent = false)
         {
@@ -87,7 +113,9 @@ internal static class QqGatewayFixture
             Require(!showCode.Task.IsCompleted, "Challenge remains hidden until READY.");
             socket.Queue(new { op = 0, t = "READY", s = 42 });
             var code = await showCode.Task.WaitAsync(ct);
-            Require(code.Length == 8 && code.All(char.IsAsciiDigit), "The challenge is an eight-digit code.");
+            Require(code.Length == 35 && code.StartsWith("SL-", StringComparison.Ordinal) &&
+                code[3..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f') && code != previousChallenge,
+                "Every session gets a new 128-bit copyable challenge.");
             var heartbeat = await socket.Outbound.Reader.ReadAsync(ct);
             Require(heartbeat.GetProperty("op").GetInt32() == 1 && heartbeat.GetProperty("d").GetInt64() == 42,
                 "Gateway heartbeat carries the latest sequence from READY.");
@@ -98,6 +126,8 @@ internal static class QqGatewayFixture
                 d = new { id = "prefix-not-exact", author = new { user_openid = "unexpected" }, content = "see " + code } });
             socket.Queue(new { op = 0, t = "GROUP_AT_MESSAGE_CREATE", s = 46,
                 d = new { id = "bot-sender", author = new { bot = true }, group_openid = "unexpected", content = code } });
+            if (previousChallenge != null) socket.Queue(GroupBindingEvent(previousChallenge));
+            previousChallenge = code;
             if (kind == QqDestinationKind.Personal)
             {
                 socket.Queue(new { op = 0, t = "GROUP_AT_MESSAGE_CREATE", s = 47,
@@ -114,26 +144,19 @@ internal static class QqGatewayFixture
                     id = "no-mention", author = new { member_openid = "fixture-sender" }, group_openid = "unexpected",
                     content = code, mentions = Array.Empty<object>()
                 } });
+                socket.Queue(new { op = 0, t = "GROUP_AT_MESSAGE_CREATE", s = 48,
+                    d = new { id = "invalid-openid", author = new { member_openid = "fixture-sender" }, group_openid = "../unexpected", content = code } });
                 socket.Queue(new { op = 0, t = fullGroupEvent ? "GROUP_MESSAGE_CREATE" : "GROUP_AT_MESSAGE_CREATE", s = 49, d = new
                 {
                     id = name + "-event", author = new { member_openid = "fixture-sender" }, group_openid = recipient,
-                    content = fullGroupEvent ? "<@fixture-bot> " + code : " " + code + " ",
+                    content = "<@fixture-bot> " + code,
                     mentions = new[] { new { member_openid = "fixture-bot", is_you = true } }
                 } });
             }
-            var proof = await binding.WaitAsync(ct);
-            var reply = fixture.Requests.Last();
-            var collection = kind == QqDestinationKind.Personal ? "users" : "groups";
-            Require(socket.Disposed && reply.Path == $"/v2/{collection}/{recipient}/messages" &&
-                reply.Body.GetProperty("msg_id").GetString() == name + "-event" &&
-                reply.Body.GetProperty("content").GetString()!.Contains(proof.Code, StringComparison.Ordinal),
-                "The temporary socket closes and confirmation is delivered passively to the conversation that returned the exact challenge.");
-            Require(proof.Code != code && proof.Confirm(code,now) == null && proof.Confirm(proof.Code,now.AddMinutes(2)) == null,
-                "Wrong and expired confirmation codes cannot approve a destination.");
-            var confirmed = proof.Confirm(proof.Code, now);
-            Require(confirmed == new QqDestination(kind, recipient) && proof.Confirm(proof.Code, now) == null,
-                "The valid confirmation is single-use and preserves the destination type.");
-            return confirmed!;
+            var destination = await binding.WaitAsync(ct);
+            Require(socket.Disposed && destination == new QqDestination(kind, recipient) && fixture.Requests.IsEmpty,
+                "The exact current challenge verifies only its selected destination type and closes the socket without a reply.");
+            return destination;
         }
     }
 

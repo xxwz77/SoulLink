@@ -44,11 +44,14 @@ public static class FlowEditorCheck
      {
          Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
      };
-     var batch = new ActionItem { Steps = [legacy, new() { LaunchMode = ProgramLaunchMode.HiddenBat }] };
+     string directory = Environment.SystemDirectory;
+     var batch = new ActionItem { Steps = [legacy, new() { LaunchMode = ProgramLaunchMode.HiddenBat, WorkingDirectory = directory }] };
      string serialized = System.Text.Json.JsonSerializer.Serialize(batch, jsonOptions);
      var reloaded = System.Text.Json.JsonSerializer.Deserialize<ActionItem>(serialized, jsonOptions)!;
      Check(reloaded.Steps[0].LaunchMode == ProgramLaunchMode.Explorer && reloaded.Steps[1].LaunchMode == ProgramLaunchMode.HiddenBat,
          "批量快捷动作按步骤保留不同的启动方式");
+     Check(reloaded.Steps[0].WorkingDirectory == null && reloaded.Steps[1].WorkingDirectory == directory,
+         "批量快捷动作保留自定义工作目录，旧动作继续使用默认目录");
 
      var action = new ActionItem
      {
@@ -69,13 +72,17 @@ public static class FlowEditorCheck
          Check(panel.Visibility == Visibility.Visible && Equals(mode.SelectedValue, ProgramLaunchMode.Explorer), "重启支持选择资源管理器");
          ActionField<System.Windows.Controls.Primitives.ToggleButton>("KindOpen").IsChecked = true;
          ActionField<TextBox>("ExeBox").Text = @"C:\Test\test.BAT";
+         var arguments = ActionField<TextBox>("ArgsBox");
          Check(ActionField<TextBlock>("BatchLaunchModeText").Visibility == Visibility.Visible &&
-             mode.Visibility == Visibility.Collapsed, "批处理路径固定显示隐藏 BAT");
+             mode.Visibility == Visibility.Collapsed && arguments.Visibility == Visibility.Visible, "批处理路径显示隐藏 BAT 和参数输入框");
+         arguments.Text = "\"含空格的参数\"";
+         ActionField<TextBox>("WorkingDirectoryBox").Text = directory;
          typeof(ActionEditorWindow).GetMethod("CaptureTask", privateInstance)!.Invoke(actionEditor, null);
          var captured = ActionField<System.Collections.IList>("_tasks")[0]!;
          var saved = (ActionItem)captured.GetType().GetProperty("Values")!.GetValue(captured)!;
          Check(saved.LaunchMode == ProgramLaunchMode.HiddenBat && saved.Kind == ActionKind.Launch,
              "批处理路径捕获隐藏 BAT 作为实际保存值");
+         Check(saved.Arguments == arguments.Text && saved.WorkingDirectory == directory, "快捷动作保存脚本参数和工作目录");
          ActionField<System.Windows.Controls.Primitives.ToggleButton>("KindClose").IsChecked = true;
          Check(panel.Visibility == Visibility.Collapsed, "关闭动作不显示启动方式");
      }
@@ -113,6 +120,9 @@ public static class FlowEditorCheck
                  var path = Descendants(panel).OfType<TextBox>().First();
                  path.Text = @"C:\Test\a.cmd";
                  Check(!mode.IsEnabled && node.Get("launchMode") == "HiddenBat", "打开 .cmd 固定使用隐藏 BAT");
+                 var workingDirectory = Descendants(panel).OfType<TextBox>().Single(box => Equals(box.Tag, "workingDirectory"));
+                 workingDirectory.Text = directory;
+                 Check(node.Get("workingDirectory") == directory, "自动化打开程序保存工作目录");
                  path.Text = @"C:\Test\a.exe";
                  Check(mode.IsEnabled, "改回程序路径后可选择启动方式");
              }

@@ -9,6 +9,7 @@
     <Compile Include="SplitLayoutTest.cs" />
     <Compile Include="..\..\Views\RdpSplitLayout.cs" Link="RdpSplitLayout.cs" />
     <Compile Include="..\..\Services\OwnedOverlayWindow.cs" Link="OwnedOverlayWindow.cs" />
+    <Compile Include="..\..\Services\ApplicationLog.cs" Link="ApplicationLog.cs" />
     <Compile Include="..\..\Controls\IRdpViewport.cs" Link="IRdpViewport.cs" />
   </ItemGroup>
 </Project>
