@@ -64,6 +64,7 @@ internal sealed class BotSession
     {
         if (value == _status) return;
         _status=value;
+        if (value.StartsWith("未处理 QQ 群聊 ID 请求：", StringComparison.Ordinal)) LogBus.Warn(value);
         _changed();
     }
     internal async Task StopAsync()
@@ -108,6 +109,23 @@ internal sealed class BotSession
             _ => command,
         } : command;
 
+    private async Task ReplyIdentityAsync(Func<Task> reply, string channel, CancellationToken ct)
+    {
+        try
+        {
+            await reply().ConfigureAwait(false);
+            LogBus.Info($"QQ {channel} ID 回复已确认");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            if (ct.IsCancellationRequested) return;
+            string detail = QqTransport.LookupFailure(error);
+            LogBus.Warn($"QQ {channel} ID 回复失败", detail);
+            SetStatus($"QQ {channel} ID 回复失败 · {detail}");
+        }
+    }
+
     private async Task DispatchGroupAsync(QqGroupSender sender, string raw, string messageId, CancellationToken request)
     {
         using var life = CancellationTokenSource.CreateLinkedTokenSource(_token, request);
@@ -120,10 +138,9 @@ internal sealed class BotSession
         Task Reply(string text) => api.SendTextAsync(destination, text, messageId, ct, CanReply);
         try
         {
-            if (command == "绑定" || command.Equals("我的ID", StringComparison.OrdinalIgnoreCase) ||
-                command == "我的" && arg.Equals("ID", StringComparison.OrdinalIgnoreCase))
+            if (QqCommandText.IsIdentityRequest(raw))
             {
-                await Reply("你的本群机器人用户标识（成员 OpenID）\n" + sender.MemberOpenId);
+                await ReplyIdentityAsync(() => Reply("你的本群机器人用户标识（成员 OpenID）\n" + sender.MemberOpenId), "群聊", ct);
                 return;
             }
             if (command == "当前会话" && config.Scope != null)
@@ -173,9 +190,11 @@ internal sealed class BotSession
         Task Reply(string text) => api.SendTextAsync(new(QqDestinationKind.Personal, openId),text,messageId,ct,CanReply);
         if (raw.Length > 512 || !CanReply()) return;
         var input=raw.Trim().TrimStart('/').Trim();
-        if (input == "绑定" || input.Equals("我的ID", StringComparison.OrdinalIgnoreCase) ||
-            input.Equals("我的 ID", StringComparison.OrdinalIgnoreCase))
-        { await Reply("你的机器人用户标识（OpenID）\n"+openId); return; }
+        if (QqCommandText.IsIdentityRequest(raw))
+        {
+            await ReplyIdentityAsync(() => Reply("你的机器人用户标识（OpenID）\n" + openId), "私聊", ct);
+            return;
+        }
         if (!config.Grants.Any(g => g.OpenId == openId && config.AllowsTarget(g.TargetId, g.TargetUser))) return;
         var targets=ModuleMessaging.Targets().Where(t => Has(config,openId,t,BotPermission.None)).ToArray();
         var (command, arg) = ParseCommand(input);

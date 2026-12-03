@@ -86,8 +86,37 @@ try
     const string newMember = "member-without-rdp-grants";
     Require((await Command("lowercase-id", group, newMember, "我的id")).Contains(newMember, StringComparison.Ordinal)
         && (await Command("spaced-id", group, newMember, "我的 Id")).Contains(newMember, StringComparison.Ordinal)
+        && (await Command("group-alias", group, newMember, "／获取 ID")).Contains(newMember, StringComparison.Ordinal)
         && ModuleMessaging.Calls.Count == 2,
         "The group ID lookup accepts mixed case and returns an ID before the member has any RDP grants.");
+
+    const string fullGroup = "GROUP_MESSAGE_CREATE";
+    var self = new[] { new { member_openid = "fixture-bot", is_you = true, scope = "single" } };
+    var otherMention = new[] { new { member_openid = "other-bot", is_you = false, scope = "single" } };
+    var all = new[] { new { member_openid = "all", is_you = true, scope = "all" } };
+    Require((await Command("full-legacy-tag", group, newMember, "<@fixture-bot> 我的ID", fullGroup, self)).Contains(newMember)
+        && (await Command("full-new-tag", group, newMember, "<qqbot-at-user id=\"fixture-bot\" /> 我的ID", fullGroup, self)).Contains(newMember)
+        && (await Command("full-plain-text", group, newMember, "我的ID", fullGroup, self)).Contains(newMember),
+        "Only a Tencent-signed self mention in full group mode routes both tag forms and plain identity text.");
+    await Post("full-other-mention", group, newMember, "<@other-bot> 我的ID", fullGroup, otherMention);
+    await Post("full-contradiction", group, newMember, "<@other-bot> 我的ID", fullGroup, self);
+    await Post("full-ambiguous", group, newMember, "我的ID", fullGroup, self.Concat(otherMention).ToArray());
+    await Post("full-unaddressed", group, newMember, "我的ID", fullGroup);
+    await Post("full-all", group, newMember, "<@all> 我的ID", fullGroup, all);
+    await Post("full-all-plain", group, newMember, "我的ID", fullGroup, all);
+    await Post("full-unbound", "other-group", newMember, "<@fixture-bot> 我的ID", fullGroup, self);
+    await Post("full-rdp", group, member, "<@fixture-bot> 启动RDP session-a", fullGroup, self);
+    await Post("full-legacy-tag", group, newMember, "我的ID");
+    await Post("lookup-rejected", group, newMember, "我的ID");
+    await Command("drain-identity-tests", group, newMember, "我的ID");
+    Require(apiFixture.Replies.All(item => item.MessageId is not ("full-other-mention" or "full-contradiction" or "full-ambiguous"
+        or "full-unaddressed" or "full-all" or "full-all-plain" or "full-unbound" or "full-rdp")) &&
+        apiFixture.Replies.Count(item => item.MessageId == "full-legacy-tag") == 1 && ModuleMessaging.Calls.Count == 2,
+        "Unsupported, unbound and ambiguous full-mode events stay silent; dual delivery and RDP grants cannot widen the route.");
+    Require(apiFixture.Replies.Count(item => item.MessageId == "lookup-rejected") == 1 &&
+        LogBus.Diagnostics.Contains("QQ 群聊 ID 回复失败 · HTTP 400 · QQ 错误码 304103") &&
+        LogBus.Diagnostics.All(line => !line.Contains(newMember)),
+        "A failed passive reply is reported with a safe Tencent error code and has no follow-up send.");
 
     var scoped = configuration with { WebhookEnabled = true, Scope = new("session-a", "USER-A"), Grants =
     [
@@ -96,6 +125,8 @@ try
         new(personal, "session-a", "replacement", BotPermission.Actions | BotPermission.Rdp | BotPermission.Screenshot | BotPermission.FlowPictures),
     ] };
     session.Update(scoped);
+    Require((await Command("private-alias", null, "private-without-any-grant", "/获取id")).Contains("private-without-any-grant"),
+        "Identity aliases also work before authorization in a personal conversation.");
     Require(await Command("start-scoped", group, member, "启动本会话") == "已记录启动 session-a" &&
         (await Command("scoped-other-target", group, member, "启动RDP session-b")).Contains("已授权", StringComparison.Ordinal) &&
         ModuleMessaging.Calls.Count == 3, "The scoped group shortcut executes exactly the independently granted session.");
@@ -146,9 +177,9 @@ try
 }
 finally { await session.StopAsync(); }
 
-async Task<string> Command(string id, string? room, string sender, string command)
+async Task<string> Command(string id, string? room, string sender, string command, string? eventType = null, object? mentions = null)
 {
-    await Post(id, room, sender, command);
+    await Post(id, room, sender, command, eventType, mentions);
     while (!apiFixture.Replies.TryPeek(out _) || !apiFixture.Replies.Any(item => item.MessageId == id))
         await Task.Delay(15, token);
     var reply = apiFixture.Replies.Single(item => item.MessageId == id);
@@ -156,19 +187,21 @@ async Task<string> Command(string id, string? room, string sender, string comman
     return reply.Content;
 }
 
-async Task Post(string id, string? room, string sender, string command)
+async Task Post(string id, string? room, string sender, string command, string? eventType = null, object? mentions = null)
 {
     var body = JsonSerializer.SerializeToUtf8Bytes(new
     {
         op = 0,
-        t = room == null ? "C2C_MESSAGE_CREATE" : "GROUP_AT_MESSAGE_CREATE",
+        t = eventType ?? (room == null ? "C2C_MESSAGE_CREATE" : "GROUP_AT_MESSAGE_CREATE"),
         d = new
         {
             id,
-            content = room == null ? command : "<@fixture-bot> " + command,
+            content = command,
             group_openid = room,
             author = new { member_openid = sender, user_openid = sender },
-            message_scene = new { ext = new[] { "msg_idx=1" } }
+            message_type = 0,
+            mentions,
+            message_scene = new { ext = new[] { eventType == "GROUP_MESSAGE_CREATE" ? "msg_idx=2" : "msg_idx=1" } }
         }
     });
     string time = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
@@ -212,6 +245,8 @@ internal sealed class QqApiFixture(string app) : HttpMessageHandler
         var payload = body.RootElement;
         Replies.Enqueue(new(destination.TrimEnd('/'), payload.TryGetProperty("msg_id", out var id) ? id.GetString() : null,
             payload.TryGetProperty("content", out var content) ? content.GetString()! : payload.GetProperty("media").GetProperty("file_info").GetString()!));
+        if (id.ValueKind == JsonValueKind.String && id.GetString() == "lookup-rejected")
+            return new(HttpStatusCode.BadRequest) { Content = JsonContent.Create(new { code = 304103 }) };
         return Result(new { id = "fixture-reply" });
     }
 
@@ -228,6 +263,14 @@ namespace SoulLink.Core
 
 namespace SoulLink.Services
 {
+    internal static class LogBus
+    {
+        internal static readonly ConcurrentQueue<string> Diagnostics = new();
+        internal static void Info(string text) => Diagnostics.Enqueue(text);
+        internal static void Warn(string text, string detail = "") =>
+            Diagnostics.Enqueue(detail.Length == 0 ? text : text + " · " + detail);
+    }
+
     internal sealed record MessagingTarget(string Id, string Name, string User, bool Online)
     {
         public string RdpTargetStamp { get; init; } = "fixture-target";

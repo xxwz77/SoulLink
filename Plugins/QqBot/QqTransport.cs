@@ -30,6 +30,11 @@ internal sealed partial class QqTransport
     }) { Timeout = TimeSpan.FromSeconds(25) };
 
     private sealed record Authorization(string Value, DateTimeOffset RefreshAfter);
+    private sealed class ApiException(string operation, int code, HttpStatusCode status)
+        : HttpRequestException($"{operation}失败（{(code == 0 ? $"HTTP {(int)status}" : $"QQ 错误码 {code}")}）。", null, status)
+    {
+        internal int Code { get; } = code;
+    }
     private sealed record Inbound(string OpenId, string Text, string MessageId, string Index, string? GroupOpenId)
     {
         internal QqGroupSender? GroupSender => GroupOpenId == null ? null : new(GroupOpenId, OpenId);
@@ -240,11 +245,19 @@ internal sealed partial class QqTransport
             {
                 "C2C_MESSAGE_CREATE" => ReadMessage(data, group: false),
                 "GROUP_AT_MESSAGE_CREATE" when _onGroupMessage != null => ReadMessage(data, group: true),
+                "GROUP_MESSAGE_CREATE" when _onGroupMessage != null => ReadMessage(data, group: true, fullGroup: true),
                 _ => null,
             };
-            if (message != null && (message.GroupSender is not { } sender || _acceptGroup?.Invoke(sender) == true) &&
-                !QueueMessage(run, message))
-            { response.StatusCode = 503; return; }
+            if (message != null)
+            {
+                if (message.GroupSender is { } sender && _acceptGroup?.Invoke(sender) != true)
+                {
+                    if (QqCommandText.IsIdentityRequest(message.Text))
+                        Report("未处理 QQ 群聊 ID 请求：请检查是否已启用群聊指令并绑定该群。");
+                }
+                else if (!QueueMessage(run, message))
+                { response.StatusCode = 503; return; }
+            }
         }
         await ReplyAsync(response, new { op = 12, d = 0 }, ct).ConfigureAwait(false);
     }
@@ -279,7 +292,7 @@ internal sealed partial class QqTransport
     private static string? SingleHeader(HttpListenerRequest request, string name)
         => request.Headers.GetValues(name) is [var value] ? value : null;
 
-    private static Inbound? ReadMessage(JsonElement data, bool group)
+    private static Inbound? ReadMessage(JsonElement data, bool group, bool fullGroup = false)
     {
         if (Int(data, "message_type") is { } type && type != 0) return null;
         var author = Member(data, "author");
@@ -294,9 +307,11 @@ internal sealed partial class QqTransport
         {
             text = text.TrimStart();
             int end = text.IndexOf('>');
-            if (text.StartsWith("<@", StringComparison.Ordinal) && end > 2)
+            string? mentionedId = LeadingMention(text, end);
+            if (fullGroup && !IsMentionOfThisBot(data, mentionedId)) return null;
+            if (mentionedId != null)
                 text = text[(end + 1)..].TrimStart();
-            if (string.IsNullOrWhiteSpace(text)) return null;
+            if (string.IsNullOrWhiteSpace(text) || fullGroup && !QqCommandText.IsIdentityRequest(text)) return null;
         }
         var ext = Member(Member(data, "message_scene"), "ext");
         string? index = null;
@@ -305,7 +320,32 @@ internal sealed partial class QqTransport
                 if (item.ValueKind == JsonValueKind.String && item.GetString() is { } value && value.StartsWith("msg_idx=", StringComparison.Ordinal))
                 { index = value[8..]; break; }
         if (!VisibleAscii(index, 256)) index = Int(data, "msg_seq")?.ToString(CultureInfo.InvariantCulture) ?? "";
+        // The same group message can reach the identity route through either event envelope.
+        if (group && QqCommandText.IsIdentityRequest(text)) index = "";
         return new(openId!, text, id!, index!, groupOpenId);
+    }
+
+    private static string? LeadingMention(string text, int end)
+    {
+        if (end <= 2) return null;
+        if (text.StartsWith("<@", StringComparison.Ordinal)) return text[2..end];
+        const string prefix = "<qqbot-at-user id=\"";
+        if (end <= prefix.Length || !text.StartsWith(prefix, StringComparison.Ordinal) || text[end - 1] != '/') return null;
+        var value = text.AsSpan(prefix.Length, end - prefix.Length - 1).TrimEnd();
+        return value is { Length: > 1 } && value[^1] == '"' ? value[..^1].ToString() : null;
+    }
+
+    private static bool IsMentionOfThisBot(JsonElement data, string? mentionedId)
+    {
+        var mentions = Member(data, "mentions");
+        if (mentions.ValueKind != JsonValueKind.Array || mentions.GetArrayLength() != 1) return false;
+        var mention = mentions[0];
+        if (Member(mention, "is_you").ValueKind != JsonValueKind.True) return false;
+        var scope = Member(mention, "scope");
+        if (mentionedId == null) return String(mention, "scope") == "single";
+        if (!ValidOpenId(mentionedId) || mentionedId.Equals("all", StringComparison.OrdinalIgnoreCase)) return false;
+        return (scope.ValueKind == JsonValueKind.Undefined || String(mention, "scope") == "single") &&
+            (String(mention, "member_openid") == mentionedId || String(mention, "id") == mentionedId);
     }
 
     private bool QueueMessage(ListenerRun run, Inbound message)
@@ -552,9 +592,16 @@ internal sealed partial class QqTransport
         int code = result == null ? 0 : Int(result.RootElement, "code") ?? 0;
         if (response.IsSuccessStatusCode && code == 0 && result != null) return result;
         result?.Dispose();
-        string reason = code == 0 ? $"HTTP {(int)response.StatusCode}" : $"QQ 错误码 {code}";
-        throw new HttpRequestException($"{operation}失败（{reason}）。", null, response.StatusCode);
+        throw new ApiException(operation, code, response.StatusCode);
     }
+
+    internal static string LookupFailure(Exception error) => error switch
+    {
+        ApiException { StatusCode: { } status, Code: not 0 } api => $"HTTP {(int)status} · QQ 错误码 {api.Code}",
+        HttpRequestException { StatusCode: { } status } => $"HTTP {(int)status}",
+        InvalidDataException => "QQ 接口未返回有效的发送确认",
+        _ => error.GetType().Name,
+    };
 
     private static async Task<byte[]> ReadLimitedAsync(Stream source, int maximum, CancellationToken ct)
     {
@@ -596,5 +643,16 @@ internal sealed partial class QqTransport
     {
         try { _status(value); }
         catch { /* A UI observer cannot interrupt the callback service. */ }
+    }
+}
+
+internal static class QqCommandText
+{
+    internal static bool IsIdentityRequest(string raw)
+    {
+        string text = raw.Trim().TrimStart('/', '／').Trim();
+        if (text == "绑定") return true;
+        if (!text.EndsWith("ID", StringComparison.OrdinalIgnoreCase)) return false;
+        return text[..^2].TrimEnd() is "我的" or "获取";
     }
 }
