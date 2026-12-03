@@ -485,6 +485,15 @@ namespace SoulLink.Views
             SyncNativeVisibility();
         }
 
+        private void SyncRdpViewportClips()
+        {
+            if (_pageHidden || !ViewPage.IsVisible) return;
+            var viewport = ViewportScroll.Template?.FindName("PART_ScrollContentPresenter", ViewportScroll)
+                as ScrollContentPresenter ?? (FrameworkElement)OverlayAnchor;
+            foreach (var tile in _tiles)
+                if (tile.Chrome.IsVisible) tile.Console?.UpdateViewportClip(viewport);
+        }
+
         /// <summary>按当前可见性显式同步每个画面的原生窗口。</summary>
         private void SyncNativeVisibility()
         {
@@ -500,6 +509,7 @@ namespace SoulLink.Views
 
             // 新显示的格子在移回原位前就必须继承画布的保护状态。
             if (!_isFullScreen && !_changingFullScreenLayout) UpdateShield();
+            SyncRdpViewportClips();
 
             bool visibleNow = false;
             foreach (var t in _tiles)

@@ -1,0 +1,5 @@
+<Project>
+  <ItemGroup Condition="Exists('$(MSBuildProjectDirectory)/CHANGELOG.md')">
+    <EmbeddedResource Include="$(MSBuildProjectDirectory)/CHANGELOG.md" LogicalName="SoulLink.Module.CHANGELOG.md" />
+  </ItemGroup>
+</Project>

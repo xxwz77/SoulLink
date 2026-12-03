@@ -8,6 +8,30 @@
             <Setter Property="Margin" Value="8,0,0,0" />
             <Setter Property="MinWidth" Value="58" />
         </Style>
+        <Style x:Key="PluginPackageAction" TargetType="Button" BasedOn="{StaticResource PluginAction}">
+            <Setter Property="Foreground" Value="{DynamicResource DesktopAccent}" />
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding PackageAction}" Value="Update">
+                    <Setter Property="Foreground" Value="{DynamicResource MintBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource MintBrush}" />
+                    <Setter Property="Background" Value="{DynamicResource ModuleUpdateTint}" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="PluginToggleAction" TargetType="Button" BasedOn="{StaticResource PluginAction}">
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding ToggleAction}" Value="Disable">
+                    <Setter Property="Foreground" Value="{DynamicResource ModuleDisableBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource ModuleDisableBrush}" />
+                    <Setter Property="Background" Value="{DynamicResource ModuleDisableTint}" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="PluginDeleteAction" TargetType="Button" BasedOn="{StaticResource PluginAction}">
+                <Setter Property="Foreground" Value="{DynamicResource ModuleDeleteBrush}" />
+                <Setter Property="BorderBrush" Value="{DynamicResource ModuleDeleteBrush}" />
+                <Setter Property="Background" Value="{DynamicResource ModuleDeleteTint}" />
+        </Style>
     </UserControl.Resources>
     <Grid Margin="22,12,22,0">
         <Grid.RowDefinitions>
@@ -139,24 +163,28 @@
                                                    Visibility="{Binding HasError, Converter={StaticResource ShowWhenTrue}}" />
                                        </StackPanel>
                                       </Button>
-                                      <Button x:Name="CardAuthorButton" Content="{Binding AuthorLabel}" AutomationProperties.Name="{Binding AuthorActionName}"
-                                              ToolTip="查看作者和签名详情" HorizontalAlignment="Left"
-                                              Foreground="{DynamicResource TextSecondary}" Style="{StaticResource DesktopLink}"
-                                              Padding="4,2" Click="ModuleDetails_Click" />
+                                      <WrapPanel>
+                                          <Button x:Name="CardAuthorButton" Content="{Binding AuthorLabel}" AutomationProperties.Name="{Binding AuthorActionName}"
+                                                  ToolTip="查看作者和签名详情" Foreground="{DynamicResource TextSecondary}"
+                                                  Style="{StaticResource DesktopLink}" Padding="4,2" Click="ModuleDetails_Click" />
+                                          <Button Content="更新日志" AutomationProperties.Name="{Binding ChangelogActionName}"
+                                                  Style="{StaticResource DesktopLink}" Padding="4,2" Margin="8,0,0,0"
+                                                  Click="OpenChangelog_Click" />
+                                      </WrapPanel>
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                                         <Button x:Name="CardPinButton" Content="{Binding PinText}" Style="{StaticResource PluginAction}" Click="Pin_Click"
                                                 Visibility="{Binding CanPin, Converter={StaticResource ShowWhenTrue}}" />
-                                        <Button x:Name="CardPackageButton" Content="{Binding PackageActionText}" Style="{StaticResource PluginAction}"
-                                                Foreground="{DynamicResource DesktopAccent}" Click="Package_Click"
+                                        <Button x:Name="CardPackageButton" Content="{Binding PackageActionText}" Style="{StaticResource PluginPackageAction}"
+                                                Click="Package_Click"
                                                 IsEnabled="{Binding CanDownloadOrUpdate}"
                                                 Visibility="{Binding HasDownloadOrUpdate, Converter={StaticResource ShowWhenTrue}}" />
-                                        <Button x:Name="CardToggleButton" Content="{Binding ToggleActionText}" Style="{StaticResource PluginAction}"
+                                        <Button x:Name="CardToggleButton" Content="{Binding ToggleActionText}" Style="{StaticResource PluginToggleAction}"
                                                 Click="Toggle_Click"
                                                 Visibility="{Binding CanToggle, Converter={StaticResource ShowWhenTrue}}" />
                                         <Button x:Name="CardRollbackButton" Content="{Binding RollbackText}" Style="{StaticResource PluginAction}" Click="Rollback_Click"
                                                 Visibility="{Binding CanRollback, Converter={StaticResource ShowWhenTrue}}" />
-                                        <Button x:Name="CardDeleteButton" Content="删除" Style="{StaticResource PluginAction}" Click="Delete_Click"
+                                        <Button x:Name="CardDeleteButton" Content="删除" Style="{StaticResource PluginDeleteAction}" Click="Delete_Click"
                                                 Visibility="{Binding Installed, Converter={StaticResource ShowWhenTrue}}" />
                                     </StackPanel>
                                 </Grid>
@@ -174,6 +202,8 @@
             <DockPanel Margin="0,0,0,12">
                 <Button x:Name="BackToRepository" DockPanel.Dock="Right" Content="返回仓库" Style="{StaticResource GhostButton}"
                         Margin="12,0,0,0" Click="Close_Click" />
+                <Button x:Name="WorkspaceChangelog" DockPanel.Dock="Right" Content="更新日志" Style="{StaticResource GhostButton}"
+                        Margin="12,0,0,0" Click="OpenChangelog_Click" />
                 <TextBlock x:Name="ModuleTitle" VerticalAlignment="Center" FontSize="18" FontWeight="SemiBold"
                            TextTrimming="CharacterEllipsis" />
             </DockPanel>

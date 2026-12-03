@@ -22,7 +22,7 @@ internal static class BgiSessionHelperBootstrap
 
     internal static string InstalledHelper =>
         Version.TryParse(BrokerInstall.ReadRequiredAgentVersion(AgentSync.SelfExe), out var version) && version >= new Version(1, 0, 23)
-            ? Path.Combine(BrokerInstall.Root, "development-helpers", "bgi-" + version.ToString(3), EngineComponentVersions.AgentFile)
+            ? ProtectedScheduledHelpers.PathFor(BrokerInstall.Root, version)
             : "";
 
     internal static async Task<uint> StartAsync(string helper, BgiSessionLaunch.Bootstrap bootstrap, bool runAsAdmin,
@@ -75,7 +75,7 @@ internal static class BgiSessionHelperBootstrap
         }
     }
 
-    internal static FileStream? HoldHelper(string path)
+    internal static FileStream? HoldHelper(string path, Version? minimumVersion = null)
     {
         var file = new FileInfo(path);
         string root = BrokerInstall.Root;
@@ -85,37 +85,21 @@ internal static class BgiSessionHelperBootstrap
             if (!directory.Exists || (directory.Attributes & FileAttributes.ReparsePoint) != 0) return null;
             if ((string.Equals(directory.FullName, root, StringComparison.OrdinalIgnoreCase) ||
                 directory.FullName.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) &&
-                !AdministratorsControl(directory.GetAccessControl(aclSections))) return null;
+                !ProtectedScheduledHelpers.AdministratorsControl(directory.GetAccessControl(aclSections))) return null;
         }
         if (!file.Exists || (file.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) return null;
         var stream = file.Open(FileMode.Open, FileAccess.Read, FileShare.Read);
         bool valid = false;
         try
         {
-            valid = AdministratorsControl(stream.GetAccessControl()) &&
+            valid = ProtectedScheduledHelpers.AdministratorsControl(stream.GetAccessControl()) &&
                 EngineComponentVersions.Read(path, EngineComponentVersions.AgentFile) is { } version &&
-                (file.Directory?.Name == "bgi-" + version.ToString(3) ||
+                (minimumVersion == null || version >= minimumVersion) &&
+                (file.Directory?.Name == ProtectedScheduledHelpers.VersionDirectoryName(version) ||
                  string.Equals(file.Directory?.FullName, root, StringComparison.OrdinalIgnoreCase));
             return valid ? stream : null;
         }
         finally { if (!valid) stream.Dispose(); }
-    }
-
-    private static bool AdministratorsControl(FileSystemSecurity security)
-    {
-        static bool Trusted(SecurityIdentifier sid) => sid.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
-            sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
-
-        if (security.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner || !Trusted(owner)) return false;
-        const FileSystemRights updates = FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.WriteAttributes |
-            FileSystemRights.WriteExtendedAttributes | FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.Delete |
-            FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
-        const uint genericWriteOrAll = 0x50000000;
-        foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
-            if (rule.AccessControlType == AccessControlType.Allow && (rule.PropagationFlags & PropagationFlags.InheritOnly) == 0 &&
-                ((uint)rule.FileSystemRights & ((uint)updates | genericWriteOrAll)) != 0 &&
-                !Trusted((SecurityIdentifier)rule.IdentityReference)) return false;
-        return true;
     }
 
     internal static SafeProcessHandle? OpenPeer(uint pid, string helper, SessionExplorer.Binding binding, DateTime requestedAt,

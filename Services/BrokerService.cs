@@ -52,6 +52,7 @@ namespace SoulLink.Services
             private async Task ListenLegacyAsync(CancellationToken ct)
             {
                 Trace("WORKER_READY", "pipe accept loop");
+                bool runtimeReported = false;
                 while (!ct.IsCancellationRequested)
                 {
                     try
@@ -59,6 +60,25 @@ namespace SoulLink.Services
                         using var pipe = NamedPipeServerStreamAcl.Create(BrokerProtocol.PipeName,
                             PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
                             PipeOptions.Asynchronous, 0, 0, BrokerProtocol.AdministratorPipeSecurity());
+                        if (!runtimeReported)
+                        {
+                            for (int reportAttempt = 0; !runtimeReported && reportAttempt < 3; reportAttempt++)
+                            {
+                                try
+                                {
+                                    if (typeof(BrokerService).Assembly.GetName().Version is { } version)
+                                    {
+                                        EngineComponentVersions.RecordRunningBroker(BrokerInstall.ServiceExe, version);
+                                        runtimeReported = true;
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    Trace("RUNTIME_VERSION_FAILED", ex.GetType().Name);
+                                    await Task.Delay(250, ct).ConfigureAwait(false);
+                                }
+                            }
+                        }
                         await pipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
                         Trace("CLIENT_ACCEPTED", "pipe connected");
                         // 在当前服务后台任务直接处理，避免额外线程调度吞掉管道生命周期。
@@ -143,7 +163,15 @@ namespace SoulLink.Services
                         else if (request.Command == "ensure")
                         {
                             await _gate.WaitAsync(ct).ConfigureAwait(false);
-                            try { response = Ensure(request, clientPid); }
+                            try
+                            {
+                                using var updateLock = EngineComponentVersions.LockComponentUpdate(BrokerInstall.Root);
+                                response = Ensure(request, clientPid);
+                            }
+                            catch (IOException)
+                            {
+                                response = BrokerProtocol.Fail("ENGINE_BUSY", "引擎组件正在更换，请稍后重试投送。");
+                            }
                             finally { _gate.Release(); }
                         }
                         else response = BrokerProtocol.Fail("COMMAND", "不支持的 Broker 命令");

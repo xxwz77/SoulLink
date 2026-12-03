@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -19,7 +18,7 @@ namespace SoulLink.Services
     public static class BrokerProtocol
     {
         public const string ServiceName = "SoulLink.DevBroker";
-        public const string PipeName = "SoulLink.DevBroker.v1";
+        public const string PipeName = EngineComponentVersions.BrokerPipeName;
         public const int Version = 1;
 
         public sealed class Request
@@ -64,18 +63,11 @@ namespace SoulLink.Services
             public string AppVersion { get; set; } = "";
         }
 
-        /// <summary>本程序的 FileVersion（"2.17.11.0"）。取不到就返回空串。</summary>
+        /// <summary>当前进程已经加载的程序集版本。</summary>
         public static string SelfAppVersion
         {
             get
             {
-                try
-                {
-                    var p = Environment.ProcessPath;
-                    if (!string.IsNullOrEmpty(p) && File.Exists(p))
-                        return FileVersionInfo.GetVersionInfo(p).FileVersion ?? "";
-                }
-                catch { }
                 try
                 {
                     var asm = typeof(BrokerProtocol).Assembly;
@@ -86,31 +78,8 @@ namespace SoulLink.Services
             }
         }
 
-        /// <summary>
-        /// 取 Broker 服务实际运行的 exe 版本。
-        ///
-        /// ★ 为什么不只靠 health 响应里的 AppVersion：
-        ///   旧版服务（例如 2.11.0）根本不认识那个字段，永远返回空，
-        ///   于是"版本不一致"永远检测不出来 —— 正是用户当前遇到的情况。
-        ///   直接读服务 exe 的文件版本对旧服务同样有效。
-        /// </summary>
-        public static string ServerExeVersion()
-        {
-            try
-            {
-                // 服务配置里的 BINARY_PATH_NAME 指向真实 exe
-                string path = BrokerInstall.ServiceExe;
-                if (File.Exists(path))
-                    return FileVersionInfo.GetVersionInfo(path).FileVersion ?? "";
-
-                // 兜底：查服务注册的路径
-                using var service = new ServiceController(ServiceName);
-                string? registered = service.ServiceName;  // 触发一次访问，服务不存在会抛
-                _ = registered;
-            }
-            catch { }
-            return "";
-        }
+        /// <summary>读取与当前 SCM 运行实例关联的 Broker 版本。</summary>
+        public static string ServerExeVersion() => EngineComponentVersions.ReadRunningBroker(BrokerInstall.ServiceExe)?.ToString(3) ?? "";
 
         // ══════════════════════════════════════════════════════════════════
         //  最低可用服务版本
@@ -135,7 +104,7 @@ namespace SoulLink.Services
         ///   2.17.12 起启用该检查；2.11.0 及更早的旧服务不认识此机制，
         ///   客户端通过读服务 exe 文件版本自行判断（对旧服务同样有效）。
         /// </summary>
-        public const string MinimumServiceVersion = "2.17.13.0";
+        public const string MinimumServiceVersion = EngineComponentVersions.MinimumBrokerVersion;
 
         /// <summary>
         /// 把 "2.17.12.0" 这类版本串解析成可比较的四段数字。
@@ -152,14 +121,9 @@ namespace SoulLink.Services
                 int cut = s.IndexOfAny(new[] { '+', ' ', '(', '（' });
                 if (cut > 0) s = s.Substring(0, cut);
 
-                if (System.Version.TryParse(s, out var v)) return v;
+                if (System.Version.TryParse(s, out var v))
+                    return new Version(v.Major, v.Minor, Math.Max(0, v.Build), Math.Max(0, v.Revision));
 
-                // "2.17" 这种两段式，补齐成四段
-                var parts = s.Split('.');
-                if (parts.Length == 2
-                    && int.TryParse(parts[0], out int a)
-                    && int.TryParse(parts[1], out int b))
-                    return new Version(a, b, 0, 0);
             }
             catch { }
             return null;
@@ -174,10 +138,8 @@ namespace SoulLink.Services
             var min = ParseVersion(MinimumServiceVersion);
             var actual = ParseVersion(serviceVersion);
 
-            if (min == null) return (true, null);          // 常量写错不该阻断用户
-            if (actual == null)
-                return (true, null);                       // 判断不出来就不下结论
-
+            if (min == null || actual == null)
+                return (false, "无法确认正在运行的 Broker 版本。请在设置中检查或更新引擎组件。");
             if (actual >= min) return (true, null);
 
             return (false,
@@ -201,7 +163,6 @@ namespace SoulLink.Services
             {
                 string server = (response.AppVersion ?? "").Trim();
                 if (server.Length == 0) server = ServerExeVersion();
-                if (server.Length == 0) return null;       // 真的判断不出来
 
                 var (ok, message) = CheckServiceVersion(server);
                 if (!ok) return message;
@@ -246,50 +207,6 @@ namespace SoulLink.Services
                 @"^(?:SoulLink|SoulLink-Stable)_Relay_[1-9][0-9]*_[0-9a-f]{8}$",
                 System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
-        /// <summary>缓存的"服务版本是否达标"结果，避免每条请求都读文件。</summary>
-        private static bool? _serviceVersionOk;
-        private static DateTime _serviceVersionCheckedAt = DateTime.MinValue;
-
-        /// <summary>
-        /// 让版本闸门缓存失效。
-        /// ★ 服务刚被更新过时必须调用：否则 30 秒内仍按"旧版本不可用"拦投送，
-        ///   用户会以为"装了服务也没用"（用户实测过这个感受）。
-        /// </summary>
-        public static void InvalidateServiceVersionCache()
-        {
-            _serviceVersionOk = null;
-            _serviceVersionCheckedAt = DateTime.MinValue;
-        }
-
-        /// <summary>
-        /// 投送前的最低版本闸门（用户要求：用最低可用版本，而不是要求完全相同）。
-        /// ★ 只拦"低于最低版本"的服务；高于或等于一律放行。
-        /// ★ 结果缓存 30 秒：服务可能被就地更新，不要永久记住坏结果。
-        /// </summary>
-        private static bool EnsureServiceVersionOk(out string message)
-        {
-            message = "";
-            try
-            {
-                if (_serviceVersionOk.HasValue
-                    && (DateTime.UtcNow - _serviceVersionCheckedAt).TotalSeconds < 30)
-                {
-                    if (_serviceVersionOk.Value) return true;
-                    var (_, cached) = CheckServiceVersion(ServerExeVersion());
-                    message = cached ?? "";
-                    return _serviceVersionOk.Value;
-                }
-
-                string version = ServerExeVersion();
-                var (ok, msg) = CheckServiceVersion(version);
-                _serviceVersionOk = ok;
-                _serviceVersionCheckedAt = DateTime.UtcNow;
-                if (!ok) message = msg ?? ("Broker 服务版本 " + version + " 过低");
-                return ok;
-            }
-            catch { return true; }   // 判断不出来就不阻断
-        }
-
         public static async Task<Response> SendAsync(Request request, int timeoutMs = 12000)
         {
             try
@@ -298,21 +215,20 @@ namespace SoulLink.Services
                 if (service.Status != ServiceControllerStatus.Running)
                     return Fail("NOT_RUNNING", "Broker 服务已安装但未运行（状态：" + service.Status + "）");
 
-                // ★ 最低版本闸门：只对**投送类**命令生效。
-                //   health 必须放行 —— 否则界面连"服务版本过低"这个信息都拿不到。
-                if (request.Command != "health" && !EnsureServiceVersionOk(out string verMsg))
-                    return Fail("SERVICE_OUTDATED", verMsg);
+                if (request.Command == "ensure")
+                {
+                    var (valid, message) = CheckServiceVersion(ServerExeVersion());
+                    if (!valid) return Fail("SERVICE_OUTDATED", message ?? "无法确认正在运行的 Broker 版本。");
+                }
                 using var timeout = new CancellationTokenSource(timeoutMs);
                 using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut,
                     PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
-                pipe.Connect(timeoutMs);
-                var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, true) { AutoFlush = true };
-                var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, true);
-                string payload = JsonSerializer.Serialize(request) + "\n";
-                byte[] bytes = Encoding.UTF8.GetBytes(payload);
-                pipe.Write(bytes, 0, bytes.Length);
-                pipe.Flush();
-                string? line = reader.ReadLine();
+                await pipe.ConnectAsync(timeoutMs, timeout.Token).ConfigureAwait(false);
+                using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, true);
+                using var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, true);
+                await writer.WriteLineAsync(JsonSerializer.Serialize(request).AsMemory(), timeout.Token).ConfigureAwait(false);
+                await writer.FlushAsync(timeout.Token).ConfigureAwait(false);
+                string? line = await reader.ReadLineAsync(timeout.Token).ConfigureAwait(false);
                 if (line == null) return Fail("BROKER_CLOSED", "Broker 关闭了连接");
                 return JsonSerializer.Deserialize<Response>(line) ?? Fail("BAD_RESPONSE", "Broker 返回空响应");
             }

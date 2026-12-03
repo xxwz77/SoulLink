@@ -136,6 +136,11 @@ public partial class MainWindow
 
     internal void NavigateToModule(string id, string name) => TryNavigateToModule(id, name);
 
+    internal void ReturnToModuleRepository(string? moduleId)
+    {
+        if (ShowModulePage("plugins")) PluginRepositoryView.ShowModuleCard(moduleId);
+    }
+
     internal bool TryNavigateToModule(string id, string name)
     {
         if (!DesktopPlugins.IsModuleRunning(id)) return false;

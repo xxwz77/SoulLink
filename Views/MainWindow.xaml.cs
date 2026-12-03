@@ -182,10 +182,14 @@ namespace SoulLink.Views
             SelfSessionText.Text = "Session " + SessionService.CurrentSessionId;
             SelfUserText.Text = SessionService.CurrentUser;
 
-            LaunchView.StatusChanged += OnEngineStatus;
-            SettingsView.StatusChanged += OnEngineStatus;
+            SettingsView.DeliveryStatusChanged += OnDeliveryStatusChanged;
             // ★ 2026-11-24 修「引擎状态只查一次」：投送失败/手动重试随时触发重查（订阅一次，全局静态事件）
             Services.AgentSync.RecheckRequested += OnEngineRecheck;
+            Closed += (_, _) =>
+            {
+                Services.AgentSync.RecheckRequested -= OnEngineRecheck;
+                _engineRecheckTimer?.Dispose();
+            };
             LaunchView.MainWindowRef = this;
 
 
@@ -197,8 +201,10 @@ namespace SoulLink.Views
             // ★ 3.3.49：自动化「会话操作」执行器桥接 —— 由控制台页真正掌握 RDP 控件。
             Services.FlowRunner.SessionOpBridge =
                 (user, kind, wait) => ConsoleView.RunSessionOpAsync(user, kind, wait);
-            ModuleMessaging.SessionOperation = (id,user,start,authorize) => ConsoleView.RunSessionOpAsync(user,
-                start ? FlowRunner.SessionOpKind.Login : FlowRunner.SessionOpKind.Logoff, 0, id, authorize);
+            ModuleMessaging.SessionOperation = (id, user, start, authorize, logoffStamp) => ConsoleView.RunSessionOpAsync(user,
+                start ? FlowRunner.SessionOpKind.Login : FlowRunner.SessionOpKind.Logoff, 0, id, authorize, logoffStamp);
+            ModuleMessaging.SessionRestart = (id, user, authorize, logoffStamp) =>
+                ConsoleView.RestartSessionAsync(user, id, authorize, logoffStamp);
 
             UpdateMaxGlyph();
             Microsoft.Win32.SystemEvents.UserPreferenceChanged += (_, __) =>
@@ -799,73 +805,21 @@ namespace SoulLink.Views
         /// </summary>
         private void OnEngineRecheck(string reason) => _ = RefreshEngineAsync();
 
-        private void OnEngineStatus(bool ok, string detail)
+        private void RenderEngine(AgentDeliveryMode mode, AgentDeliveryStatus status)
         {
-            // ★ 注入代理版本自检只对 **Broker 通道** 有意义：schtasks 通道用 %TEMP% 里的
-            //   proxy 副本，不走 C:\Program Files\SoulLinkDev。
-            bool broker = App.Config.Settings.UseBrokerChannel;
-            if (!broker)
-            {
-                if (ok)
-                {
-                    UiBrush.BindColor(EngineDot, GlowDot.ColorProperty, "MintBrush");
-                    EngineText.Text = "引擎就绪";
-                    SetEngineTooltip(detail);
-                }
-                else
-                {
-                    UiBrush.BindColor(EngineDot, GlowDot.ColorProperty, "RoseBrush");
-                    EngineText.Text = "引擎异常";
-                    SetEngineTooltip(detail.Length > 0 ? detail : "需要管理员权限");
-                }
-                return;
-            }
-
-            _ = RefreshEngineAsync();
-        }
-
-        /// <summary>把引擎 5 态渲染到顶栏（EngineDot + EngineText + Tooltip）。
-        /// ★ 2026-11-24 P0-2：Tooltip 挂在 EngineBadge（Border）上，正文 = Inspect 给出的
-        ///   三方版本行「当前程序 X · 服务 Y · 注入代理 Z」+ 判据/依据，detail 附在后面。
-        ///   版本数据全部来自 AgentSync.Inspect / AgentSync.SelfVersion（t1 收敛的单一判据），
-        ///   本类不另算任何版本口径。
-        /// </summary>
-        private void RenderEngine(EngineState state, string detail, string tooltip)
-        {
-            var (resource, text) = state switch
-            {
-                EngineState.Ready => ("MintBrush", "引擎就绪"),
-                EngineState.NotInstalled => ("AmberBrush", "引擎待安装"),
-                EngineState.NotRunning => ("AmberBrush", "引擎未运行"),
-                EngineState.AgentNeedsUpdate => ("AmberBrush", "注入代理待更新"),
-                EngineState.ServiceNeedsUpdate => ("AmberBrush", "Windows 服务待更新"),
-                EngineState.ComponentsNeedUpdate => ("AmberBrush", "服务与代理待更新"),
-                // ★ 2026-11-24 P0-A：通道断 = 非绿（琥珀）。用户原话「界面一片绿，啥也用不了」——
-                //   服务在跑、版本对，但 relay 管道断了/代理死了，绝不能显示绿色。
-                EngineState.ChannelDown => ("AmberBrush", "通道未建立"),
-                _ => ("RoseBrush", "引擎异常"),
-            };
+            var (resource, title) = status.Presentation(mode);
             UiBrush.BindColor(EngineDot, GlowDot.ColorProperty, resource);
-            EngineText.Text = text;
-            EngineBadge.Cursor = AgentSync.RequiresUpdate(state)
-                || (state == EngineState.NotRunning && App.Config.Settings.UseBrokerChannel) ? Cursors.Hand : null;
-            SetEngineTooltip(string.IsNullOrWhiteSpace(detail) ? tooltip : tooltip + "\n" + detail);
+            EngineText.Text = title;
+            System.Windows.Automation.AutomationProperties.SetName(EngineBadge, title + "，打开跨会话投送设置");
+            string tooltip = string.IsNullOrWhiteSpace(status.Versions)
+                ? status.Detail : status.Versions + "\n" + status.Detail;
+            EngineBadge.ToolTip = tooltip;
         }
 
-        private void EngineBadge_Click(object sender, MouseButtonEventArgs e)
+        private void EngineBadge_Click(object sender, RoutedEventArgs e)
         {
-            if (EngineBadge.Cursor == Cursors.Hand)
-            {
-                NavigateTo("settings");
-                SettingsView.ShowGeneralSettings();
-            }
-        }
-
-        /// <summary>把三方版本 Tooltip 写到 EngineBadge；非 Broker 通道只有说明文字。</summary>
-        private void SetEngineTooltip(string tooltip)
-        {
-            if (EngineBadge != null) EngineBadge.ToolTip = tooltip;
-            if (EngineText != null) EngineText.ToolTip = null;   // ★ 避免两层 Tooltip 叠加重复
+            NavigateTo("settings");
+            SettingsView.ShowGeneralSettings(scrollToDelivery: true);
         }
 
         private IDisposable? _engineRecheckTimer;
@@ -877,61 +831,79 @@ namespace SoulLink.Views
             Environment.GetEnvironmentVariable("SOULLINK_DEV_SKIP_ENGINE_SYNC") == "1" &&
             System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, ".soullink-dev"));
 
+        private void UpdateEngineRecheck(AgentDeliveryMode mode)
+        {
+            if (mode == AgentDeliveryMode.WindowsService)
+                _engineRecheckTimer ??= TickHub.RegisterBackground("EnginePeriodicRecheck", 30, () => _ = RefreshEngineAsync());
+            else
+            {
+                _engineRecheckTimer?.Dispose();
+                _engineRecheckTimer = null;
+            }
+        }
+
+        private void OnDeliveryStatusChanged(AgentDeliveryMode mode, AgentDeliveryStatus status)
+        {
+            UpdateEngineRecheck(mode);
+            RenderEngine(mode, status);
+        }
+
         private async Task EnsureEngineAsync()
         {
-            SystemLauncher.EnablePrivileges();
-            if (!App.Config.Settings.UseBrokerChannel)
-            {
-                await Dispatcher.InvokeAsync(() =>
-                    RenderEngine(EngineState.NotRunning, "当前投送方式为计划任务", "计划任务通道"));
-                return;
-            }
-            _engineRecheckTimer ??= TickHub.RegisterBackground("EnginePeriodicRecheck", 30, () => _ = RefreshEngineAsync());
+            await Dispatcher.InvokeAsync(() => UpdateEngineRecheck(App.Config.Settings.DeliveryMode));
             await RefreshEngineAsync().ConfigureAwait(false);
         }
 
         private async Task RefreshEngineAsync()
         {
-            if (!App.Config.Settings.UseBrokerChannel || Interlocked.CompareExchange(ref _engineCheckInProgress, 1, 0) != 0) return;
+            if (Interlocked.CompareExchange(ref _engineCheckInProgress, 1, 0) != 0) return;
+            var mode = App.Config.Settings.DeliveryMode;
             try
             {
-                var (state, detail, tooltip) = await Task.Run(InspectEngine).ConfigureAwait(false);
-                bool needsUpdate = AgentSync.RequiresUpdate(state);
-                if (!needsUpdate && state != EngineState.NotRunning) _engineUpdateNote = "";
-                else if (!SkipAutomaticEngineSync && SystemLauncher.IsElevated && DateTime.UtcNow >= _engineRetryAfterUtc)
+                var status = await Task.Run(() => AgentDeliveryStatus.Inspect(mode)).ConfigureAwait(false);
+                if (mode == AgentDeliveryMode.WindowsService && App.Config.Settings.DeliveryMode == mode)
                 {
-                    bool ok = true;
-                    if (needsUpdate)
+                    bool needsUpdate = AgentSync.RequiresUpdate(status.State);
+                    if (!needsUpdate && status.State != EngineState.NotRunning) _engineUpdateNote = "";
+                    else if (!SkipAutomaticEngineSync && SystemLauncher.IsElevated &&
+                        !AgentSync.InstallingComponents && DateTime.UtcNow >= _engineRetryAfterUtc)
                     {
-                        await Dispatcher.InvokeAsync(() => RenderEngine(state, "正在更新引擎组件…", tooltip));
-                        (ok, _engineUpdateNote) = await AgentSync.RepairAsync(allowElevation: false).ConfigureAwait(false);
-                        (state, detail, tooltip) = await Task.Run(InspectEngine).ConfigureAwait(false);
+                        bool ok = true;
+                        if (needsUpdate)
+                        {
+                            await Dispatcher.InvokeAsync(() => ShowCurrentMode(status with { Detail = "正在更新引擎组件…" }));
+                            if (App.Config.Settings.DeliveryMode != mode) return;
+                            (ok, _engineUpdateNote) = await AgentSync.RepairAsync(allowElevation: false).ConfigureAwait(false);
+                            status = await Task.Run(() => AgentDeliveryStatus.Inspect(mode)).ConfigureAwait(false);
+                        }
+                        if (ok && status.State == EngineState.NotRunning && App.Config.Settings.DeliveryMode == mode)
+                        {
+                            await Dispatcher.InvokeAsync(() => ShowCurrentMode(status with { Detail = "正在启动 Windows 服务…" }));
+                            if (App.Config.Settings.DeliveryMode != mode) return;
+                            var (started, message) = await AgentSync.StartInstalledBrokerAsync().ConfigureAwait(false);
+                            if (!started && _engineUpdateNote != message) LogBus.Warn("启动 Windows 服务失败", message);
+                            (ok, _engineUpdateNote) = (started, message);
+                            status = await Task.Run(() => AgentDeliveryStatus.Inspect(mode)).ConfigureAwait(false);
+                        }
+                        _engineRetryAfterUtc = ok ? DateTime.MinValue : DateTime.UtcNow.AddMinutes(2);
                     }
-                    if (ok && state == EngineState.NotRunning && App.Config.Settings.UseBrokerChannel)
-                    {
-                        await Dispatcher.InvokeAsync(() => RenderEngine(state, "正在启动 Broker 服务…", tooltip));
-                        var (started, message) = await AgentSync.StartInstalledBrokerAsync().ConfigureAwait(false);
-                        if (!started && _engineUpdateNote != message) LogBus.Warn("启动 Broker 服务失败", message);
-                        (ok, _engineUpdateNote) = (started, message);
-                        (state, detail, tooltip) = await Task.Run(InspectEngine).ConfigureAwait(false);
-                    }
-                    _engineRetryAfterUtc = ok ? DateTime.MinValue : DateTime.UtcNow.AddMinutes(2);
+                    if (_engineUpdateNote.Length > 0)
+                        status = status with { Detail = status.Detail + "\n" + _engineUpdateNote };
                 }
-
-                string shown = _engineUpdateNote.Length > 0 ? detail + "。 " + _engineUpdateNote : detail;
-                await Dispatcher.InvokeAsync(() =>
-                {
-                    if (App.Config.Settings.UseBrokerChannel) RenderEngine(state, shown, tooltip);
-                });
+                await Dispatcher.InvokeAsync(() => ShowCurrentMode(status));
             }
-            catch (Exception ex) { App.AppendErrorLog("RefreshEngine", ex); }
+            catch (Exception error)
+            {
+                App.AppendErrorLog("RefreshEngine", error);
+                if (!Dispatcher.HasShutdownStarted)
+                    await Dispatcher.InvokeAsync(() => ShowCurrentMode(new(EngineState.Error, "无法检测跨会话投送。请从设置重新检测。", "")));
+            }
             finally { Interlocked.Exchange(ref _engineCheckInProgress, 0); }
-        }
 
-        private static (EngineState State, string Detail, string Tooltip) InspectEngine()
-        {
-            var state = AgentSync.Inspect(out string detail, out string tooltip);
-            return (state, detail, tooltip);
+            void ShowCurrentMode(AgentDeliveryStatus result)
+            {
+                if (App.Config.Settings.DeliveryMode == mode) RenderEngine(mode, result);
+            }
         }
 
         private void TryBeginStoryboard(Storyboard? sb)

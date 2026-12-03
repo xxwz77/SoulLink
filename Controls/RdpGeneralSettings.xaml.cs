@@ -96,8 +96,7 @@ namespace SoulLink.Controls
   }
 
   /// <summary>
-  /// 问代理「你现在实际用哪个抓屏后端」，只对**开了录制的账号**有意义
-  ///（没开录制时代理根本不抓屏，问也是 idle）。
+  /// 显示持续录像采集使用的抓屏后端。按需截图无需运行录像或直播采集。
   /// </summary>
   private async Task RefreshBackendStatusAsync()
   {
@@ -111,7 +110,7 @@ namespace SoulLink.Controls
     if (recIds.Count == 0)
     {
      bool hasRemoteControl = App.Config.Accounts.Any(a => s.IsRemoteControlEnabledFor(a.Id));
-     BackendStatusText.Text = hasRemoteControl ? "当前没有账号开启录像。观看远控时才会启动采集。" : "录像和网页远控均已关闭。";
+     BackendStatusText.Text = hasRemoteControl ? "当前没有账号开启录像。有人观看网页远控时才启动直播。" : "当前未开启持续录像或网页远控。";
      return;
     }
 
@@ -455,8 +454,9 @@ namespace SoulLink.Controls
         _ => "自动（优先 GPU，失败降级到兼容模式）"
     };
 
-    double hourGb = s.VideoBitrateKbps / 8.0 * 3600 / 1024.0;
-    string brText = (s.VideoBitrateKbps / 1000.0).ToString("0") + " Mbps（约 "
+    double bitrateMbps = s.VideoBitrateKbps / 1000.0;
+    double hourGb = bitrateMbps * 3600 / 8 / 1000;
+    string brText = bitrateMbps.ToString("0") + " Mbps（约 "
         + hourGb.ToString("0.0") + " GB/小时）";
 
     string presetName = s.NvencPreset switch
@@ -533,7 +533,7 @@ namespace SoulLink.Controls
     int count = s.RecordAccountIds.Count;
     if (count == 0)
     {
-     RecordHintText.Text = "未选择任何账号 —— 不录制。勾选上面的账号后，代理会在该账号的会话内开始录制。";
+     RecordHintText.Text = "勾选账号的「屏幕录制」后，代理会在该会话内循环录制。";
      return;
     }
     // 1920x1080 质量60≈126KB、75≈159KB、90≈206KB /帧

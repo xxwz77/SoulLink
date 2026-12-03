@@ -343,6 +343,8 @@ namespace SoulLink.Models
         }
     }
 
+    internal enum AgentDeliveryMode { WindowsService, SystemTask, Manual }
+
     public class AppSettings : IJsonOnDeserialized
     {
         public string LanAgentListenAddress { get; set; } = "";
@@ -515,7 +517,17 @@ namespace SoulLink.Models
         /// 硬关：环境变量 SOULLINK_TRIM_DISABLED=1（不落盘即可停）。
         /// </summary>
         public bool WorkingSetTrimEnabled { get; set; } = true;
-        public bool UseBrokerChannel { get; set; }
+
+        // Keep explicit choices and the original automatic-channel value in manual-only legacy JSON.
+        private bool? _useBrokerChannel;
+        public bool UseBrokerChannel
+        {
+            get => _useBrokerChannel ?? !ManualAgentMode;
+            set => _useBrokerChannel = value;
+        }
+
+        internal AgentDeliveryMode DeliveryMode => ManualAgentMode ? AgentDeliveryMode.Manual :
+            UseBrokerChannel ? AgentDeliveryMode.WindowsService : AgentDeliveryMode.SystemTask;
 
         /// <summary>
         /// 手动代理模式。

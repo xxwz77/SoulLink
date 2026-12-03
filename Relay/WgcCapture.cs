@@ -1,8 +1,5 @@
 using System;
 using System.Collections.Concurrent;
-using System.Drawing;
-using System.Drawing.Imaging;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -446,10 +443,13 @@ namespace SoulLink.Relay
             if (_running)
             {
                 var bgra = ConsumeBgra(false, out width, out height);
-                return bgra == null ? null : EncodeJpeg(bgra, width, height, quality);
+                return bgra == null ? null : StillCaptureImage.EncodeOpaqueJpeg(bgra, width, height, quality);
             }
             // 无常驻 → 临时单帧抓取
-            return CaptureOnce(quality, out width, out height);
+            var pixels = CaptureStillBgra(CancellationToken.None);
+            width = pixels.Width;
+            height = pixels.Height;
+            return pixels.Bgra == null ? null : StillCaptureImage.EncodeOpaqueJpeg(pixels.Bgra, width, height, quality);
         }
 
         /// <summary>
@@ -663,9 +663,8 @@ namespace SoulLink.Relay
             return samples > 0 && black * 2 > samples;
         }
 
-        private byte[]? CaptureOnce(int quality, out int width, out int height)
+        internal StillCaptureImage.Pixels CaptureStillBgra(CancellationToken ct)
         {
-            width = 0; height = 0;
             ID3D11Device? device = null;
             ID3D11DeviceContext? context = null;
             IntPtr winrtPtr = IntPtr.Zero;
@@ -675,48 +674,49 @@ namespace SoulLink.Relay
                 var hr = Vortice.Direct3D11.D3D11.D3D11CreateDevice(IntPtr.Zero, DriverType.Hardware, DeviceCreationFlags.BgraSupport, levels, out device, out _, out context);
                 if (!hr.Success || device == null)
                     hr = Vortice.Direct3D11.D3D11.D3D11CreateDevice(IntPtr.Zero, DriverType.Warp, DeviceCreationFlags.BgraSupport, levels, out device, out _, out context);
-                if (!hr.Success || device == null) return null;
+                if (!hr.Success || device == null || context == null) return new(null, Status: StillCaptureStatus.BackendUnavailable);
 
                 using var dxgiDevice = device.QueryInterface<IDXGIDevice>();
                 int ch = CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice.NativePointer, out winrtPtr);
-                if (ch < 0) return null;
+                if (ch < 0) return new(null, Status: StillCaptureStatus.BackendUnavailable);
                 var winrtDev = WinRT.ComWrappersSupport.CreateRcwForComObject<Windows.Graphics.DirectX.Direct3D11.IDirect3DDevice>(winrtPtr);
 
-                var item = CreateCaptureItem(out _, out _);
-                if (item == null) return null;
+                var item = CreateCaptureItem(out _, out IntPtr monitor);
+                if (item == null) return new(null, Status: StillCaptureStatus.BackendUnavailable);
 
                 int w = item.Size.Width, h = item.Size.Height;
-                if (w <= 0 || h <= 0) return null;
+                if (w <= 0 || h <= 0) return default;
+                if (capturePrimaryDisplay && (!BitBltCapture.TryGetPrimaryMonitorGeometry(out int screenWidth,
+                    out int screenHeight, out _, out _) || screenWidth != w || screenHeight != h)) return default;
 
-                var pool = Windows.Graphics.Capture.Direct3D11CaptureFramePool.CreateFreeThreaded(
+                using var pool = Windows.Graphics.Capture.Direct3D11CaptureFramePool.CreateFreeThreaded(
                     winrtDev, Windows.Graphics.DirectX.DirectXPixelFormat.B8G8R8A8UIntNormalized, 2,
                     new Windows.Graphics.SizeInt32 { Width = w, Height = h });
-                var sess = pool.CreateCaptureSession(item);
+                using var sess = pool.CreateCaptureSession(item);
                 TrySetIsBorderRequired(sess, false);
-                TrySetCursorCaptureEnabled(sess, true);   // ★ P0：探针路径与主通路一致，光标入帧
+                TrySetCursorCaptureEnabled(sess, false);
                 sess.StartCapture();
 
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                Windows.Graphics.Capture.Direct3D11CaptureFrame? frame = null;
-                while (sw.ElapsedMilliseconds < 5000)
+                StillCaptureImage.Pixels result = default;
+                while (sw.ElapsedMilliseconds < 750)
                 {
-                    frame = pool.TryGetNextFrame();
-                    if (frame != null) break;
-                    Thread.Sleep(5);
-                }
-                if (frame == null) return null;
-
-                using (frame)
-                {
-                    width = frame.ContentSize.Width;
-                    height = frame.ContentSize.Height;
+                    ct.ThrowIfCancellationRequested();
+                    using var frame = pool.TryGetNextFrame();
+                    if (frame == null) { Thread.Sleep(15); continue; }
+                    if (frame.ContentSize.Width != w || frame.ContentSize.Height != h) return default;
                     using var srcTex = GetSurfaceTexture(frame);
-                    if (srcTex == null) return null;
-                    var bgra = ReadBackTexture(device, context, srcTex, width, height);
-                    return bgra == null ? null : EncodeJpeg(bgra, width, height, quality);
+                    if (srcTex == null) continue;
+                    var bgra = ReadBackTexture(device, context, srcTex, w, h);
+                    if (bgra == null) continue;
+                    if (capturePrimaryDisplay && monitor != MonitorFromPoint(default, MONITOR_DEFAULTTOPRIMARY)) return default;
+                    if (StillCaptureImage.HasColor(bgra)) return new(bgra, w, h);
+                    result = new(null, Status: StillCaptureStatus.Blank);
                 }
+                return result;
             }
-            catch { return null; }
+            catch (UnauthorizedAccessException) { return new(null, Status: StillCaptureStatus.DesktopUnavailable); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { return new(null, Status: StillCaptureStatus.BackendUnavailable); }
             finally
             {
                 if (winrtPtr != IntPtr.Zero) Marshal.Release(winrtPtr);
@@ -768,32 +768,6 @@ namespace SoulLink.Relay
                 finally { staging.Dispose(); }
             }
             catch { return null; }
-        }
-
-        private static byte[]? EncodeJpeg(byte[] bgra, int width, int height, int quality)
-        {
-            try
-            {
-                using var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-                var bd = bmp.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
-                try { Marshal.Copy(bgra, 0, bd.Scan0, bgra.Length); }
-                finally { bmp.UnlockBits(bd); }
-                using var ms = new MemoryStream();
-                using var ep = new EncoderParameters(1);
-                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
-                bmp.Save(ms, JpegCodecStatic(), ep);
-                return ms.ToArray();
-            }
-            catch { return null; }
-        }
-
-        private static ImageCodecInfo? _jpegStatic;
-        private static ImageCodecInfo JpegCodecStatic()
-        {
-            if (_jpegStatic != null) return _jpegStatic;
-            foreach (var c in ImageCodecInfo.GetImageEncoders())
-                if (c.FormatID == ImageFormat.Jpeg.Guid) { _jpegStatic = c; break; }
-            return _jpegStatic ?? throw new InvalidOperationException("找不到 JPEG 编码器");
         }
 
         // ── 版本检测后的属性设置 ───────────────────────────────────────────

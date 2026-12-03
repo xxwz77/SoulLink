@@ -15,15 +15,13 @@ using System.Windows.Media;
 using SoulLink.Models;
 using SoulLink.Services;
 using SoulLink.Theme;
-// ★ P0-2：XAML 字段 EngineState（TextBlock）会遮蔽同名枚举 EngineState，
-//   本文件里所有 5 态判断统一用别名 EngState 引用枚举，避免二义性编译错误。
 using EngState = SoulLink.Services.EngineState;
 
 namespace SoulLink.Views
 {
     public partial class SettingsPage : UserControl
     {
-        public event Action<bool, string>? StatusChanged;
+        internal event Action<AgentDeliveryMode, AgentDeliveryStatus>? DeliveryStatusChanged;
 
         private readonly ObservableCollection<AccountVm> _accounts = new ObservableCollection<AccountVm>();
         private readonly List<RadioButton> _desktopThemeChoices = new();
@@ -520,285 +518,167 @@ namespace SoulLink.Views
                 _accounts.Add(new AccountVm(a));
         }
 
-        /// <summary>兜底：手动点「修复注入代理」触发 AgentSync 修复。</summary>
-        private async void RepairAgent_Click(object sender, RoutedEventArgs e)
+        private bool _deliveryBusy;
+        private int _deliveryCheck;
+        private Func<Task<(bool ok, string message)>>? _engineAction;
+
+        private async void EngineAction_Click(object sender, RoutedEventArgs e)
         {
-            if (BtnRepairAgent != null) BtnRepairAgent.IsEnabled = false;
-            EngineState.Text = "正在更新引擎组件…";
+            if (_deliveryBusy || _engineAction is not { } action) return;
+            string operation = (string)EngineAction.Content;
+            bool restoreFocus = EngineAction.IsKeyboardFocused;
+            SetDeliveryBusy(true);
+            ShowDeliveryResult(operation + "中…", "TextMuted");
             try
             {
-                var (ok, msg) = await AgentSync.RepairAsync().ConfigureAwait(true);
-                await DetectAsync();
-                EnginePath.Text = msg + " · " + EnginePath.Text;
-                if (ok) LogBus.Ok("引擎组件", msg);
-                else LogBus.Info("引擎组件", msg);
+                var (ok, message) = await action();
+                ShowDeliveryResult(message, ok ? "TextPrimary" : "RoseBrush");
+                if (ok) LogBus.Ok(operation, message);
+                else LogBus.Warn(operation + "未完成", message);
             }
-            catch (Exception ex)
+            catch (Exception error)
             {
-                EngineState.Text = "引擎组件更新失败";
-                EnginePath.Text = ex.Message;
-                UiBrush.BindColor(EngineDot, GlowDot.ColorProperty, "RoseBrush");
+                App.AppendErrorLog("AgentDeliveryAction", error);
+                ShowDeliveryResult(operation + "失败 · " + error.Message, "RoseBrush");
             }
-            finally { if (BtnRepairAgent != null) BtnRepairAgent.IsEnabled = true; }
+            finally
+            {
+                SetDeliveryBusy(false);
+                await DetectAsync();
+                if (restoreFocus && EngineAction.IsVisible && Window.GetWindow(this)?.IsActive == true &&
+                    (Keyboard.FocusedElement == null || Keyboard.FocusedElement == EngineAction))
+                    EngineAction.Focus();
+            }
         }
 
-        private async void StartBroker_Click(object sender, RoutedEventArgs e)
+        private void SetDeliveryBusy(bool busy)
         {
-            if (!App.Config.Settings.UseBrokerChannel) return;
-            BtnStartBroker.IsEnabled = false;
-            EngineState.Text = "正在启动 Broker 服务…";
-            try
-            {
-                var (ok, message) = await AgentSync.StartInstalledBrokerAsync();
-                await DetectAsync();
-                EnginePath.Text = message + " · " + EnginePath.Text;
-                if (ok) LogBus.Ok("Broker 服务", message);
-                else LogBus.Warn("启动 Broker 服务失败", message);
-            }
-            catch (Exception ex)
-            {
-                App.AppendErrorLog("StartBroker", ex);
-                EngineState.Text = "启动 Broker 服务失败";
-                EnginePath.Text = ex.Message;
-            }
-            finally { BtnStartBroker.IsEnabled = true; }
+            _deliveryBusy = busy;
+            EngineAction.IsEnabled = !busy;
+            EngineRedetect.IsEnabled = !busy;
+            DeliveryModeCombo.IsEnabled = !busy;
+            BrokerPanel.IsEnabled = !busy;
         }
 
-        /// <summary>
-        /// 检测投送引擎状态。
-        ///
-        /// 现在的引擎是 **SYSTEM 计划任务通道**（schtasks /ru SYSTEM → CreateProcessAsUser），
-        /// 不再依赖任何外部工具，唯一的硬性条件是「以管理员身份运行」。
-        ///
-        /// ★ 2026-11-24 P0-2：Broker 分支的「引擎可用/绿色」必须以 AgentSync.Inspect 的
-        ///   统一判据为准（服务在跑 + agent 存在 + 版本通过），health 探测不再单独放绿。
-        ///   版本三方行/Tooltip 数据同样取自 Inspect（含 LastVerdict 依据来源）。
-        /// </summary>
+        private void ShowDeliveryResult(string message, string color = "TextPrimary")
+        {
+            EngineActionResult.Text = message;
+            EngineActionResult.Visibility = message.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            EngineActionResult.SetResourceReference(TextBlock.ForegroundProperty, color);
+        }
+
         private async Task DetectAsync()
         {
-            // ★ 三选一：手动代理优先于 Broker（手动模式下不投送任何东西）
-            ApplyDeliveryModeToUi();
+            if (_deliveryBusy) return;
+            int request = ++_deliveryCheck;
+            var mode = ApplyDeliveryModeToUi();
             EngineState.Text = "检测中…";
-            // （字段名与枚举同名：5 态判断用 EngState 别名，控件操作用 EngineState 字段）
-            bool elevated = SystemLauncher.IsElevated;
-            if (App.Config.Settings.UseBrokerChannel)
+            EnginePath.Text = "";
+            EngineVer.Visibility = Visibility.Collapsed;
+            EngineAction.Visibility = Visibility.Collapsed;
+            EngineRestartAsAdmin.Visibility = Visibility.Collapsed;
+            UiBrush.BindColor(EngineDot, GlowDot.ColorProperty, "TextMuted");
+
+            AgentDeliveryStatus status;
+            try { status = await Task.Run(() => AgentDeliveryStatus.Inspect(mode)).ConfigureAwait(false); }
+            catch (Exception error)
             {
-                var health = elevated ? await BrokerProtocol.SendAsync(new BrokerProtocol.Request { Command = "health" }, 2500) : null;
-
-                // ★ 版本不一致时：**照常可用，但要明说**。
-                //   用户实测：服务跑 2.11.0、客户端 2.17.11，协议都是 v1，
-                //   所以这里原本显示"服务可用"，可投送全部失败，非常误导。
-                //   用户选择「只提示、不拦截」。
-                string? versionNote = health?.Ok == true
-                    ? BrokerProtocol.DescribeAppVersionMismatch(health)
-                    : null;
-                if (versionNote != null)
-                    LogBus.Warn("Broker 版本不一致", versionNote);
-
-                // ★ P0-2：5 态由 AgentSync.Inspect 统一给出（t1 收敛的单一判据）：
-                //   服务未安装→NotInstalled；非 Running→NotRunning；agent 缺失/判据不过→
-                //   AgentNeedsUpdate；全过→Ready。绿灯只有 Ready 一条路。
-                //   Inspect 纯读取（ServiceController + 文件元数据），放后台线程不卡 UI。
-                string agentDetail = "";
-                string verLine = "";
-                EngState state = await Task.Run(() =>
-                {
-                    EngState s = AgentSync.Inspect(out agentDetail, out verLine);
-                    return s;
-                });
-
-                string healthNote = health == null ? "当前程序未以管理员身份运行"
-                    : !health.Ok ? health.Message : versionNote ?? "服务健康；账号通道仍需单独投送";
-
-                // health 探测失败（管道/超时）而服务管理器说 Running → 引擎异常（可能是
-                // 服务假死），这是 Inspect 覆盖不到的维度，只有这里能发现。
-                EngState finalState = state;
-                if (health?.Ok == false && state == EngState.Ready)
-                    finalState = EngState.Error;
-
-                string engineResource = finalState switch
-                {
-                    EngState.Ready => "MintBrush",
-                    EngState.NotInstalled => "AmberBrush",
-                    EngState.NotRunning => "AmberBrush",
-                    EngState.AgentNeedsUpdate or EngState.ServiceNeedsUpdate or EngState.ComponentsNeedUpdate => "AmberBrush",
-                    EngState.ChannelDown => "AmberBrush",   // ★ P0-A：通道断非绿
-                    _ => "RoseBrush",
-                };
-
-                UiBrush.BindColor(EngineDot, GlowDot.ColorProperty, engineResource);
-
-                EngineState.Text = finalState switch
-                {
-                    EngState.Ready => "引擎就绪",
-                    EngState.NotInstalled => "引擎待安装（Broker 未安装）",
-                    EngState.NotRunning => "引擎未运行（服务已安装未启动）",
-                    EngState.AgentNeedsUpdate => "注入代理待更新",
-                    EngState.ServiceNeedsUpdate => "Windows 服务待更新",
-                    EngState.ComponentsNeedUpdate => "服务与代理待更新",
-                    EngState.ChannelDown => "引擎运行中 · 通道未建立",
-                    _ => "引擎异常",
-                };
-
-                EnginePath.Text = finalState == EngState.Ready
-                    ? (versionNote ?? healthNote)
-                    : (agentDetail.Length > 0 ? agentDetail + " · " + healthNote : healthNote);
-                BtnRepairAgent.Visibility = AgentSync.RequiresUpdate(state) ? Visibility.Visible : Visibility.Collapsed;
-                BtnStartBroker.Visibility = state == EngState.NotRunning ? Visibility.Visible : Visibility.Collapsed;
-
-                // ★ P0-2：三方版本行 + Tooltip（数据源 = AgentSync，不另算口径）。
-                RenderEngineVerFromVerdict(verLine);
-
-                StatusChanged?.Invoke(finalState == EngState.Ready, EnginePath.Text);
-                return;
+                App.AppendErrorLog("InspectAgentDelivery", error);
+                status = new(EngState.Error, "无法检测跨会话投送。请重新检测或查看应用日志。", "");
             }
-            var (ok, detail) = await Task.Run(() =>
+            if (Dispatcher.HasShutdownStarted) return;
+            await Dispatcher.InvokeAsync(() =>
             {
-                SystemLauncher.EnablePrivileges();
-                bool elevated = SystemLauncher.IsElevated;
-                string msg = elevated
-                    ? (App.Config.Settings.UseBrokerChannel ? "SYSTEM Broker · 管理员代理（测试）" : "SYSTEM 计划任务通道 · 计划任务 " + (CanUseSchtasks() ? "可用" : "受限"))
-                    : "需要管理员权限";
-                return (elevated, msg);
+                if (request == _deliveryCheck && !_deliveryBusy && mode == App.Config.Settings.DeliveryMode)
+                    RenderDeliveryStatus(mode, status);
             });
-
-            BtnRepairAgent.Visibility = Visibility.Collapsed;
-            BtnStartBroker.Visibility = Visibility.Collapsed;
-            UiBrush.BindColor(EngineDot, GlowDot.ColorProperty, ok ? "MintBrush" : "AmberBrush");
-            EngineState.Text = ok ? "可用" : "需要管理员权限";
-            EnginePath.Text = detail;
-            StatusChanged?.Invoke(ok, detail);
         }
 
-        /// <summary>
-        /// ★ 2026-11-24 P0-2：把三方版本写到 EngineVer 行 + EngineState Tooltip。
-        ///   正文用 Inspect 返回的三方版本行（「当前程序 X · 服务 Y · 注入代理 Z · 判据 …（依据…）」，
-        ///   它由 LastVerdict 同源数据拼成，且在服务未安装/未运行的早退分支同样新鲜）；
-        ///   判据/依据补充段读 AgentSync.LastVerdict。
-        ///   ★ 硬约束：本方法不自行读 FileVersionInfo、不做任何版本比较（判据唯一来源 = AgentSync）。
-        /// </summary>
-        private void RenderEngineVerFromVerdict(string inspectTooltip)
+        private void RenderDeliveryStatus(AgentDeliveryMode mode, AgentDeliveryStatus status)
         {
-            try
+            var (color, title) = status.Presentation(mode);
+            UiBrush.BindColor(EngineDot, GlowDot.ColorProperty, color);
+            EngineState.Text = title;
+            EnginePath.Text = status.Detail;
+            EngineVer.Text = status.Versions;
+            EngineVer.Visibility = status.Versions.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            bool canRestart = mode == AgentDeliveryMode.SystemTask ||
+                mode == AgentDeliveryMode.WindowsService && status.State != EngState.NotInstalled;
+            EngineRestartAsAdmin.Visibility = canRestart && !SystemLauncher.IsElevated ? Visibility.Visible : Visibility.Collapsed;
+
+            (string? Label, Func<Task<(bool ok, string message)>>? Run) action = (mode, status.State) switch
             {
-                var v = Services.AgentSync.LastVerdict;
-                string line = string.IsNullOrWhiteSpace(inspectTooltip)
-                    ? "当前程序 " + (Services.AgentSync.SelfVersion.Length > 0 ? Services.AgentSync.SelfVersion : "?")
-                      + " · 服务 缺失 · 注入代理 缺失"
-                    : inspectTooltip;
-                // ★ LastVerdict 只在判据分支（服务 Running 且 agent 存在）更新；
-                //   早退分支（未安装/未运行）它保持空 —— 此时 Inspect 的 tooltip 正文
-                //   已含「判据 …（依据…）」结论，不再追加空的 verdictNote 免得误导。
-                string verdictNote = v.Source.Length > 0
-                    ? "判据 " + (v.Passed ? "通过" : "不通过")
-                      + "（依据：" + v.Source + "）"
-                    : "";
-                if (EngineVer != null)
-                {
-                    EngineVer.Text = line;
-                    if (verdictNote.Length > 0) EngineVer.ToolTip = verdictNote;
-                }
-                if (EngineState != null && verdictNote.Length > 0)
-                    EngineState.ToolTip = line + "\n" + verdictNote;
-            }
-            catch { }
+                (AgentDeliveryMode.WindowsService, EngState.NotInstalled) =>
+                    ("安装 Windows 服务", AgentSync.InstallBrokerAsync),
+                (AgentDeliveryMode.WindowsService, EngState.NotRunning) =>
+                    ("启动 Windows 服务", AgentSync.InstallBrokerAsync),
+                (AgentDeliveryMode.WindowsService, var state) when AgentSync.RequiresUpdate(state) =>
+                    ("更新引擎组件", () => AgentSync.RepairAsync()),
+                (AgentDeliveryMode.WindowsService, EngState.Error) when SystemLauncher.IsElevated =>
+                    ("修复 Windows 服务", AgentSync.InstallBrokerAsync),
+                (AgentDeliveryMode.SystemTask, var state) when state != EngState.Ready && state != EngState.ChannelDown &&
+                    (SystemLauncher.IsElevated || state != EngState.Error) =>
+                    ("修复计划任务投送", SystemLauncher.RepairScheduledDeploymentAsync),
+                _ => (null, null),
+            };
+            _engineAction = action.Run;
+            EngineAction.Content = action.Label;
+            EngineAction.Visibility = action.Label == null ? Visibility.Collapsed : Visibility.Visible;
+            DeliveryStatusChanged?.Invoke(mode, status);
         }
 
-        /// <summary>确认 schtasks 存在（SYSTEM 通道要用）。</summary>
-        private static bool CanUseSchtasks()
+        private AgentDeliveryMode ApplyDeliveryModeToUi()
         {
-            try
-            {
-                string sys = Environment.SystemDirectory;
-                return File.Exists(Path.Combine(sys, "schtasks.exe"));
-            }
-            catch { return false; }
-        }
-
-        // ── 引擎 ─────────────────────────────────────────────────────────────
-
-        // ── 投送方式（三选一）────────────────────────────────────────────────
-        //
-        // ★ 为什么从两个 CheckBox 改成下拉单选：
-        //   原来「Broker」和「手动代理」是两个独立复选框，可以同时勾上，
-        //   但它们的语义是互斥的（一个自动投送、一个拒绝自动投送）。
-        //   用户实测反馈：「现在能同时勾选多种」。
-        //   下拉单选从结构上杜绝这种非法组合。
-
-        /// <summary>当前投送方式：0=SYSTEM 计划任务 1=Broker 2=手动代理。</summary>
-        private int CurrentDeliveryMode()
-        {
-            if (App.Config.Settings.ManualAgentMode) return 2;
-            if (App.Config.Settings.UseBrokerChannel) return 1;
-            return 0;
-        }
-
-        /// <summary>把配置反映到界面（不触发保存逻辑）。</summary>
-        private void ApplyDeliveryModeToUi()
-        {
-            if (DeliveryModeCombo == null) return;
-            int mode = CurrentDeliveryMode();
-            if (DeliveryModeCombo.SelectedIndex != mode)
-                DeliveryModeCombo.SelectedIndex = mode;
-            UpdateDeliveryPanels(mode);
-        }
-
-        /// <summary>按模式显示对应的操作按钮与说明。</summary>
-        private void UpdateDeliveryPanels(int mode)
-        {
-            if (BrokerPanel != null) BrokerPanel.Visibility = mode == 1 ? Visibility.Visible : Visibility.Collapsed;
-            if (ManualPanel != null) ManualPanel.Visibility = mode == 2 ? Visibility.Visible : Visibility.Collapsed;
-
-            if (DeliveryModeHint == null) return;
+            var mode = App.Config.Settings.DeliveryMode;
+            DeliveryModeCombo.SelectedIndex = (int)mode;
+            BrokerPanel.Visibility = mode == AgentDeliveryMode.WindowsService ? Visibility.Visible : Visibility.Collapsed;
+            ManualPanel.Visibility = mode == AgentDeliveryMode.Manual ? Visibility.Visible : Visibility.Collapsed;
             DeliveryModeHint.Text = mode switch
             {
-                1 => "Broker 通道需要先用「安装 / 管理服务」装好后台服务。所有跨会话启动的程序强制管理员权限，不降级。",
-                2 => "手动模式：不自动投送、清理自动代理，只在本机准备管道等待。随后在目标账号桌面里运行 SoulLink.Agent.exe 即可接入。",
-                _ => "默认通道：用 SYSTEM 计划任务启动代理。所有跨会话启动的程序和管理员代理均强制管理员权限；无法取得管理员令牌时拒绝执行，不降级。"
+                AgentDeliveryMode.WindowsService => "首次使用请点击「安装 Windows 服务」，需要时按 Windows 提示授权。SoulLink 以管理员身份运行时，服务会自动投送代理。",
+                AgentDeliveryMode.Manual => "请在目标 Windows 账户中手动运行 SoulLink.Agent.exe。",
+                _ => "沿用 SYSTEM 计划任务投送。检测会核对当前程序实际使用的启动助手和代理版本。",
             };
+            return mode;
         }
 
         private async void DeliveryMode_Changed(object sender, SelectionChangedEventArgs e)
         {
+            if (_loading || _deliveryBusy || DeliveryModeCombo is not { SelectedIndex: >= 0 } combo) return;
+            var settings = App.Config.Settings;
+            var wanted = (AgentDeliveryMode)combo.SelectedIndex;
+            if (wanted == settings.DeliveryMode) return;
+
+            SetDeliveryBusy(true);
+            ShowDeliveryResult("");
             try
             {
-                if (DeliveryModeCombo == null || DeliveryModeCombo.SelectedIndex < 0) return;
-                int wanted = DeliveryModeCombo.SelectedIndex;
-                int current = CurrentDeliveryMode();
-                UpdateDeliveryPanels(wanted);
-                if (wanted == current) return;   // 初始化赋值不重复处理
-
-                bool wantManual = wanted == 2;
-                bool wantBroker = wanted == 1;
-
-                // ① 先落盘两个互斥开关
-                App.Config.Settings.UseBrokerChannel = wantBroker;
-                ConfigStore.Save(App.Config);
-
-                // ② 手动模式的启停要走它自己的流程（会清理/恢复自动代理）
-                string? message = null;
-                if (wantManual != App.Config.Settings.ManualAgentMode)
-                    message = await Services.ManualAgentMode.SetEnabledAsync(wantManual);
-
-                Services.LogBus.Info("投送方式已切换",
-                    "现在是：" + DeliveryModeCombo.Text + (message != null ? "\n" + message : ""));
-
-                if (DeliveryModeHint != null && message != null)
-                    DeliveryModeHint.Text = message.Replace("\n\n", "  ");
-
-                // ③ 切回自动模式时立刻重新检测，让状态栏反映真实可用性
-                await DetectAsync();
+                bool manual = wanted == AgentDeliveryMode.Manual;
+                if (!manual) settings.UseBrokerChannel = wanted == AgentDeliveryMode.WindowsService;
+                if (manual != settings.ManualAgentMode)
+                    ShowDeliveryResult(await Services.ManualAgentMode.SetEnabledAsync(manual));
+                else ConfigStore.Save(App.Config);
+                LogBus.Info("投送方式已切换", ((ComboBoxItem)combo.SelectedItem).Content.ToString() ?? "");
             }
-            catch (Exception ex)
+            catch (Exception error)
             {
-                Services.LogBus.Error("切换投送方式失败", ex.Message);
-                ThemedMessage.Info(Window.GetWindow(this), "切换失败", ex.Message);
+                App.AppendErrorLog("ChangeAgentDeliveryMode", error);
+                ShowDeliveryResult("切换投送方式失败 · " + error.Message, "RoseBrush");
+            }
+            finally
+            {
+                SetDeliveryBusy(false);
+                await DetectAsync();
             }
         }
 
         private void BrokerManage_Click(object sender, RoutedEventArgs e) => new BrokerWindow { Owner = Window.GetWindow(this) }.Show();
 
-        internal void ShowGeneralSettings() => ShowSettingsSection(GeneralTab);
+        internal void ShowGeneralSettings(bool scrollToDelivery = false)
+        {
+            ShowSettingsSection(GeneralTab);
+            if (scrollToDelivery) GeneralSettingsScroll.ScrollToTop();
+        }
 
         private void SettingsSection_Click(object sender, RoutedEventArgs e) =>
             ShowSettingsSection((RadioButton)sender);
@@ -1026,7 +906,6 @@ namespace SoulLink.Views
         }
         private async void Redetect_Click(object sender, RoutedEventArgs e) => await DetectAsync();
 
-        /// <summary>以管理员身份重启自己（跨会话投送必须提权）。</summary>
         private void RestartAsAdmin_Click(object sender, RoutedEventArgs e)
         {
             try
@@ -1040,7 +919,12 @@ namespace SoulLink.Views
                     Verb = "runas",
                     Arguments = "--page settings --show"
                 };
-                Process.Start(psi);
+                using var process = Process.Start(psi);
+                if (process == null)
+                {
+                    ShowDeliveryResult("无法启动管理员实例，请重试。", "RoseBrush");
+                    return;
+                }
 
                 // 交给新的管理员实例，本进程退出
                 Application.Current.Shutdown();
@@ -1048,6 +932,7 @@ namespace SoulLink.Views
             catch (Exception ex)
             {
                 LogBus.Error("无法以管理员身份重启", ex.Message);
+                ShowDeliveryResult("无法以管理员身份重启 · " + ex.Message, "RoseBrush");
             }
         }
 

@@ -846,11 +846,10 @@ namespace SoulLink.Services
                     {
                         string tag = UserTagOf(accountId, cfg);
                         string trig = a.Get("trigger").Trim();
-                        var relay0 = SoulLink.Services.RelayClient.FindBySession(sessionId);
-                        if (relay0 == null || !relay0.IsConnected)
-                            return (false, "注入通道未就绪，无法截图");
-                        var r0 = await relay0.ScreenshotAsync(tag, trig).ConfigureAwait(false);
-                        return (r0?.Ok == true, r0?.Ok == true ? (r0.Message ?? "已截图") : (r0?.Message ?? "截图失败"));
+                        await ModuleMessaging.SaveAutomationScreenshotAsync(accountId, sessionId, tag, trig,
+                            () => ReferenceEquals(cfg, App.Config) && LocalLaunchOwner(accountId, sessionId, cfg) != null,
+                            CancellationToken.None).ConfigureAwait(false);
+                        return (true, "已保存截图");
                     }
 
                     case FlowNodeType.ActSaveRecording:

@@ -15,7 +15,7 @@ namespace SoulLink.Services;
 
 internal static class SessionProgramDispatch
 {
-    private static readonly Version FirstHelper = new(1, 0, 24);
+    private static readonly Version FirstHelper = ProtectedScheduledHelpers.MinimumVersion;
 
     internal static SessionProgramLaunch.Request? Prepare(int sessionId, string expectedOwnerSid, string exe,
         string arguments, string workingDirectory, ProgramLaunchMode mode)
@@ -55,12 +55,11 @@ internal static class SessionProgramDispatch
         try
         {
             if (CheckSession() is { } initialRejection) return Result(false, initialRejection);
-            string helper = CloudUpdater.IsDevelopmentBuild ? BgiSessionHelperBootstrap.InstalledHelper :
-                Path.Combine(BrokerInstall.Root, EngineComponentVersions.AgentFile);
-            if (string.IsNullOrEmpty(helper) || EngineComponentVersions.Read(helper, EngineComponentVersions.AgentFile)
-                is not { } version || version < FirstHelper) return Result(false, "目标会话需要 1.0.24 或更新版本的启动助手。");
-            using var image = BgiSessionHelperBootstrap.HoldHelper(helper);
-            if (image == null) return Result(false, "无法验证会话启动助手。");
+            var requestedMinimum = App.Config.Settings.DeliveryMode == AgentDeliveryMode.SystemTask &&
+                Version.TryParse(BrokerInstall.ReadRequiredAgentVersion(AgentSync.SelfExe), out var scheduledMinimum)
+                ? scheduledMinimum : null;
+            using var image = OpenHelper(out string helper, out string failure, requestedMinimum);
+            if (image == null) return Result(false, failure);
             using var pipe = SessionExplorer.CreatePipe(SessionProgramLaunch.PipeName(key), binding.OwnerSid);
             string account = new SecurityIdentifier(binding.OwnerSid).Translate(typeof(NTAccount)).Value;
             using var connect = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -96,6 +95,53 @@ internal static class SessionProgramDispatch
         {
             if (registered) await Task.Run(() => BgiSessionHelperBootstrap.DeleteTask(task)).ConfigureAwait(false);
         }
+    }
+
+    internal static FileStream? OpenHelper(out string path, out string failure, Version? minimumVersion = null)
+    {
+        Version minimum = minimumVersion is { } requested && requested > FirstHelper ? requested : FirstHelper;
+        // The engine installs the shared agent independently of the versioned development helper.
+        string[] candidates = App.Config.Settings.DeliveryMode == AgentDeliveryMode.SystemTask
+            ? [..ProtectedScheduledHelpers.InstalledCandidates(BrokerInstall.Root), BrokerInstall.AgentExe]
+            : CloudUpdater.IsDevelopmentBuild
+                ? [BgiSessionHelperBootstrap.InstalledHelper, BrokerInstall.AgentExe]
+                : [BrokerInstall.AgentExe];
+        Version? newestFound = null;
+        bool unrecognizedFile = false;
+        foreach (string candidate in candidates)
+        {
+            if (EngineComponentVersions.Read(candidate, EngineComponentVersions.AgentFile) is not { } version)
+            {
+                unrecognizedFile |= File.Exists(candidate);
+                continue;
+            }
+            if (newestFound == null || version > newestFound) newestFound = version;
+            if (version < minimum) continue;
+
+            try
+            {
+                // Recheck the actual binary with the read handle held so an update cannot replace it before dispatch.
+                var image = BgiSessionHelperBootstrap.HoldHelper(candidate, minimum);
+                if (image == null) continue;
+                path = candidate;
+                failure = "";
+                return image;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
+            {
+                // Try another installed candidate before registering any task or writing any request.
+            }
+        }
+
+        path = "";
+        failure = newestFound switch
+        {
+            { } found when found >= minimum => "已发现兼容的会话启动助手，但无法验证受保护的安装文件。请在设置中修复启动助手。",
+            { } outdated => $"本机的会话启动助手为 {outdated}，需要 {minimum} 或更新版本。请在设置中更新启动助手。",
+            null when unrecognizedFile => $"无法识别本机会话启动助手的文件版本。请在设置中修复启动助手，版本须为 {minimum} 或更新版本。",
+            _ => $"本机缺少会话启动助手。请在设置中安装启动助手，版本须为 {minimum} 或更新版本。"
+        };
+        return null;
     }
 
     private static string DescribeRejection(BgiSessionHelperBootstrap.PeerRejection reason) => reason switch

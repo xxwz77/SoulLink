@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
@@ -21,10 +22,23 @@ internal static partial class SessionProgramLaunch
     internal const string BatChildArgument = "--desktop-bat-child-v1";
     private const string EnvironmentPrefix = "SOULLINK_DESKTOP_BAT_";
     private const string NoDesktop = "无法确认目标 Windows 会话及其桌面权限。";
+    private const string NoExplorer = "无法核实资源管理器与目标 Windows 账户属于同一次登录。请在目标会话打开桌面后重试。";
+    private const string UserCancelled = "目标会话取消了 Windows 管理员授权。";
     private const string UnknownLaunch = "未确认程序是否已启动。请先查看目标会话中的程序和 Windows 授权提示。";
 
     internal sealed record Request(SessionExplorer.Binding Session, string Exe, string Arguments, string WorkingDirectory, bool HiddenBat);
     internal sealed record Reply(bool Ok, string Message);
+    internal enum ConsentCheck
+    {
+        Allowed = 0,
+        NoLinkedAdministrator = 13,
+        UnverifiedToken,
+        CredentialsRequired,
+        SilentElevation,
+        UacDisabled,
+        UnverifiedPolicy,
+        UnverifiedSession,
+    }
 
     internal static string PipeName(string key) => "SoulLink_DesktopProgram_" + key;
 
@@ -75,20 +89,13 @@ internal static partial class SessionProgramLaunch
             }
 
             bool useConsent = manifest == "requireAdministrator" && !desktopAdmin;
-            if (useConsent && !CanRequestSameUserConsent()) return new(false, "目标会话无法为本账号确认 Windows 管理员授权。");
-            var submitted = RdpDropDestination.SubmitDesktopProgramLaunch(exe, request.Arguments, directory, useConsent,
-                pid => authorize() && MatchesExplorer(pid, request.Session, desktopAdmin) && (!useConsent || CanRequestSameUserConsent()));
-            return submitted switch
-            {
-                RdpDropDestination.ExplorerLaunch.Submitted => new(true, "资源管理器已接受启动请求。"),
-                RdpDropDestination.ExplorerLaunch.Cancelled => new(false, "目标会话取消了 Windows 管理员授权。"),
-                RdpDropDestination.ExplorerLaunch.Unknown => new(false, UnknownLaunch),
-                _ => new(false, NoDesktop)
-            };
+            return SubmitThroughExplorer(useConsent, authorize, pid => MatchesExplorer(pid, request.Session, desktopAdmin),
+                InspectSameUserConsent, verify => RdpDropDestination.SubmitDesktopProgramLaunch(exe,
+                    request.Arguments, directory, useConsent, verify));
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
         {
-            return new(false, "目标会话取消了 Windows 管理员授权。");
+            return new(false, UserCancelled);
         }
         catch (Win32Exception ex)
         {
@@ -98,6 +105,39 @@ internal static partial class SessionProgramLaunch
         {
             return new(false, "目标 Windows 用户无法读取程序、工作目录或启动脚本。");
         }
+    }
+
+    internal static Reply SubmitThroughExplorer(bool useConsent, Func<bool> authorize, Func<uint, bool> matchesExplorer,
+        Func<ConsentCheck> checkConsent, Func<Func<uint, bool>, RdpDropDestination.ExplorerLaunch> submit)
+    {
+        if (!authorize()) return new(false, DescribeConsent(ConsentCheck.UnverifiedSession));
+        var initial = useConsent ? checkConsent() : ConsentCheck.Allowed;
+        if (initial != ConsentCheck.Allowed) return new(false, DescribeConsent(initial));
+
+        string failure = NoExplorer;
+        var submitted = submit(pid =>
+        {
+            if (!authorize())
+            {
+                failure = DescribeConsent(ConsentCheck.UnverifiedSession);
+                return false;
+            }
+            if (!matchesExplorer(pid)) return false;
+            var current = useConsent ? checkConsent() : ConsentCheck.Allowed;
+            if (current != ConsentCheck.Allowed)
+            {
+                failure = DescribeConsent(current);
+                return false;
+            }
+            return true;
+        });
+        return submitted switch
+        {
+            RdpDropDestination.ExplorerLaunch.Submitted => new(true, "资源管理器已接受启动请求。"),
+            RdpDropDestination.ExplorerLaunch.Cancelled => new(false, UserCancelled),
+            RdpDropDestination.ExplorerLaunch.Unknown => new(false, UnknownLaunch),
+            _ => new(false, failure),
+        };
     }
 
     private static bool TryPrepare(Request request, out string exe, out string directory)
@@ -156,14 +196,7 @@ internal static partial class SessionProgramLaunch
             if (!authorize()) return new(false, NoDesktop);
             using var command = Process.Start(start);
             if (command == null || !command.WaitForExit(52_000)) return new(false, UnknownLaunch);
-            return command.ExitCode switch
-            {
-                0 when direct => new(true, "已通过隐藏 BAT 提交程序启动请求。"),
-                0 => new(true, "已通过隐藏 BAT 启动程序。"),
-                12 => new(false, "目标会话取消了 Windows 管理员授权。"),
-                13 => new(false, "目标会话无法为本账号确认 Windows 管理员授权。"),
-                _ => new(false, UnknownLaunch)
-            };
+            return DescribeBatResult(command.ExitCode, direct);
         }
         finally
         {
@@ -171,6 +204,17 @@ internal static partial class SessionProgramLaunch
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
     }
+
+    internal static Reply DescribeBatResult(int exitCode, bool direct) => exitCode switch
+    {
+        0 when direct => new(true, "已通过隐藏 BAT 提交程序启动请求。"),
+        _ when direct => new(false, $"隐藏 BAT 未能提交程序启动请求（退出码 {exitCode}）。"),
+        0 => new(true, "已通过隐藏 BAT 启动程序。"),
+        12 => new(false, UserCancelled),
+        >= (int)ConsentCheck.NoLinkedAdministrator and <= (int)ConsentCheck.UnverifiedSession =>
+            new(false, DescribeConsent((ConsentCheck)exitCode)),
+        _ => new(false, UnknownLaunch),
+    };
 
     private static ProcessStartInfo BuildHiddenCommand(string directory, string script)
     {
@@ -191,8 +235,8 @@ internal static partial class SessionProgramLaunch
             !long.TryParse(Read("LOGON"), NumberStyles.None, CultureInfo.InvariantCulture, out long logon)) return 5;
         var binding = new SessionExplorer.Binding(session, Read("OWNER"), logon);
         var request = new Request(binding, Read("EXE"), Read("ARGS"), Read("DIRECTORY"), HiddenBat: true);
-        if (!MatchesCurrentUser(binding) || !TryPrepare(request, out string exe, out string directory))
-            return 5;
+        if (!MatchesCurrentUser(binding)) return (int)ConsentCheck.UnverifiedSession;
+        if (!TryPrepare(request, out string exe, out string directory)) return 5;
         try
         {
             foreach (string key in new[] { "TARGET", "HELPER", "EXE", "ARGS", "DIRECTORY", "OWNER", "SESSION", "LOGON" })
@@ -200,25 +244,39 @@ internal static partial class SessionProgramLaunch
             var start = new ProcessStartInfo(exe) { WorkingDirectory = directory, Arguments = request.Arguments,
                 UseShellExecute = false, CreateNoWindow = true };
             using var image = File.Open(exe, FileMode.Open, FileAccess.Read, FileShare.Read);
-            if (!MatchesCurrentUser(binding)) return 5;
-            try
+            return InvokeBatProgram(() => MatchesCurrentUser(binding), InspectSameUserConsent, useConsent =>
             {
+                if (useConsent)
+                {
+                    start.UseShellExecute = true;
+                    start.Verb = "runas";
+                }
                 using var process = Process.Start(start);
-                return process == null ? 5 : 0;
-            }
-            catch (Win32Exception ex) when (ex.NativeErrorCode == 740)
-            {
-                // No process was created. Windows, acting for the same logged-on account, may request consent.
-                if (!MatchesCurrentUser(binding) || !CanRequestSameUserConsent()) return 13;
-                start.UseShellExecute = true;
-                start.Verb = "runas";
-                using var process = Process.Start(start);
-                return process == null ? 5 : 0;
-            }
+                return process != null;
+            });
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) { return 12; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or Win32Exception)
         { return 5; }
+    }
+
+    internal static int InvokeBatProgram(Func<bool> sameSession, Func<ConsentCheck> checkConsent, Func<bool, bool> start)
+    {
+        try
+        {
+            if (!sameSession()) return (int)ConsentCheck.UnverifiedSession;
+            try { return start(false) ? 0 : 5; }
+            catch (Win32Exception ex) when (ex.NativeErrorCode == 740)
+            {
+                // The first attempt created no process. Only Windows can obtain consent for the same user.
+                if (!sameSession()) return (int)ConsentCheck.UnverifiedSession;
+                var consent = checkConsent();
+                if (consent != ConsentCheck.Allowed) return (int)consent;
+                if (!sameSession()) return (int)ConsentCheck.UnverifiedSession;
+                return start(true) ? 0 : 5;
+            }
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) { return 12; }
     }
 
     private static bool MatchesCurrentUser(SessionExplorer.Binding binding)
@@ -268,13 +326,58 @@ internal static partial class SessionProgramLaunch
         return policy?.GetValue("EnableLUA") is 0;
     }
 
-    private static bool CanRequestSameUserConsent()
+    private static ConsentCheck InspectSameUserConsent()
     {
-        using var identity = WindowsIdentity.GetCurrent();
-        if (!GetTokenInformation(identity.AccessToken, 18, out int type, sizeof(int), out _) || type != 3) return false;
-        using var policy = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System");
-        return policy?.GetValue("EnableLUA") is 1 && policy.GetValue("ConsentPromptBehaviorAdmin") is 2 or 4 or 5;
+        int type;
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            if (!GetTokenInformation(identity.AccessToken, 18, out type, sizeof(int), out _))
+                return ConsentCheck.UnverifiedToken;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or Win32Exception)
+        {
+            return ConsentCheck.UnverifiedToken;
+        }
+        if (type != 3) return AssessConsent(type, null, null);
+        try
+        {
+            using var policy = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System");
+            return AssessConsent(type, policy?.GetValue("EnableLUA"), policy?.GetValue("ConsentPromptBehaviorAdmin"));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
+        {
+            return ConsentCheck.UnverifiedPolicy;
+        }
     }
+
+    internal static ConsentCheck AssessConsent(int tokenType, object? enableLua, object? adminPrompt) =>
+        tokenType switch
+        {
+            1 => ConsentCheck.NoLinkedAdministrator,
+            3 when enableLua is 0 => ConsentCheck.UacDisabled,
+            3 when enableLua is 1 => adminPrompt switch
+            {
+                2 or 4 or 5 => ConsentCheck.Allowed,
+                1 or 3 => ConsentCheck.CredentialsRequired,
+                0 => ConsentCheck.SilentElevation,
+                _ => ConsentCheck.UnverifiedPolicy,
+            },
+            3 => ConsentCheck.UnverifiedPolicy,
+            _ => ConsentCheck.UnverifiedToken,
+        };
+
+    private static string DescribeConsent(ConsentCheck result) => result switch
+    {
+        ConsentCheck.NoLinkedAdministrator => "当前登录没有可用于同账号授权的管理员令牌。若刚加入 Administrators 组，请完整注销目标 Windows 会话后重新登录。",
+        ConsentCheck.UnverifiedToken => "无法核实目标 Windows 账户的管理员授权令牌。请确认操作的是目标账号及本次登录。",
+        ConsentCheck.CredentialsRequired => "目标 Windows 的 UAC 策略要求输入管理员凭据。请在目标桌面手动启动该程序。",
+        ConsentCheck.SilentElevation => "目标 Windows 的 UAC 策略不会显示管理员确认。请在目标桌面手动启动该程序。",
+        ConsentCheck.UacDisabled => "目标 Windows 未启用管理员批准模式，无法请求同账号确认。",
+        ConsentCheck.UnverifiedPolicy => "无法读取或确认目标 Windows 的 UAC 策略。请在目标桌面核对授权提示。",
+        ConsentCheck.UnverifiedSession => "无法核实目标 Windows 账户与本次登录会话。若已注销或切换账号，请重新连接。",
+        _ => "无法确认目标 Windows 管理员授权。",
+    };
 
     private static long? ReadAuthenticationId(SafeAccessTokenHandle token) =>
         GetTokenStatistics(token, 10, out var stats, Marshal.SizeOf<TokenStatistics>(), out _) && stats.AuthenticationId != 0

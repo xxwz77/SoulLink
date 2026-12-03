@@ -131,7 +131,7 @@ internal static class RdpSessionOperation
         => Commit(expected, authorized, Inspect, WtsSessionQuery.WTSGetActiveConsoleSessionId,
             id => WtsSessionQuery.WTSLogoffSession(IntPtr.Zero, id, wait: false));
 
-    internal static async Task<(bool ok, string reason)> LogoffLocalAsync(Session expected, Func<bool> authorized)
+    internal static async Task<(bool ok, string reason)> LogoffLocalAsync(Session expected, Func<bool> authorized, bool requireCompletion = false)
     {
         var request = RequestLogoff(expected, authorized);
         if (!request.ok) return request;
@@ -143,6 +143,37 @@ internal static class RdpSessionOperation
                 Inspect(expected.Id) is { } current && current.LogonTime != expected.LogonTime)
                 return (true, "会话 " + expected.Id + " 已注销。");
         }
-        return (true, "Windows 已接受注销请求，会话尚未确认退出。");
+        return (!requireCompletion, "Windows 已接受注销请求，会话尚未确认退出。");
+    }
+
+    internal static async Task<(bool ok, string reason)> RestartLocalAsync(Session original, Func<bool> allowed,
+        Func<Task<(bool ok, string reason)>> logoff, Func<bool, (Session? session, string? error)> inspect,
+        Func<Task<(bool ok, string reason)>> connect, string caption, Func<Task>? waitForLogin = null)
+    {
+        const string revocation = "原 RDP 会话已注销，授权或配置已变更，未继续重启。";
+        if (!allowed()) return (false, "会话授权已变更，未执行重启。");
+        var ended = await logoff();
+        if (!ended.ok) return (false, "重启在注销阶段未完成。" + ended.reason);
+        if (!allowed()) return (false, revocation);
+
+        // A login created while Windows was closing the original one does not belong to this restart.
+        var remaining = inspect(true);
+        if (remaining.error != null || remaining.session != null)
+            return (false, "原 RDP 会话已注销，当前 Windows 登录状态已变化，未重新登录。");
+        if (!allowed()) return (false, revocation);
+        var connection = await connect();
+        if (!connection.ok) return (false, "原 RDP 会话已注销，重新登录失败。" + connection.reason);
+
+        for (int attempt = 0; attempt < 12; attempt++)
+        {
+            if (!allowed()) return (false, revocation);
+            var current = inspect(false);
+            if (current.error != null) break;
+            if (current.session is { State: "Active" } login && login.LogonTime != original.LogonTime &&
+                login.OwnerSid == original.OwnerSid && allowed())
+                return (true, "会话「" + caption + "」已重启，RDP 画面已连接。");
+            if (attempt < 11) await (waitForLogin?.Invoke() ?? Task.Delay(200));
+        }
+        return (false, "原 RDP 会话已注销，尚未确认新的 Windows 登录。");
     }
 }

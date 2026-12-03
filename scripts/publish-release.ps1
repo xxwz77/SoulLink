@@ -4,6 +4,7 @@ param(
     [string]$OutputDirectory = (Join-Path $PWD 'artifacts/windows-release'),
     [string]$Tag,
     [string]$WindowsUpdateSourceFile,
+    [string]$ExperimentalQqPackageDirectory,
     [switch]$ValidateNotesOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -124,6 +125,21 @@ try {
     Set-Content -LiteralPath "$core/tools/SoulLink.InstallLayout.version" -Value '1' -Encoding ascii
     Copy-Required 'docs/web-index.html' $core
     if ($sourceFile) { Write-WindowsUpdateSource $sourceFile (Join-Path $core 'windows-update-source.json') }
+    if ($ExperimentalQqPackageDirectory) {
+        if (([version]$version).Build -le 0) { throw '测试模块只能随补丁测试版分发。' }
+        $offerFile = Join-Path $ExperimentalQqPackageDirectory 'offer.json'
+        $moduleFile = Get-Item -LiteralPath (Join-Path $ExperimentalQqPackageDirectory 'package.zip')
+        $offer = Get-Content -LiteralPath $offerFile -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+        if ($offer.id -cne 'qq-bot' -or !$offer.signature -or !$offer.presentationSignature -or
+            [version]$offer.minimumHostVersion -gt [version]$version -or
+            $offer.size -ne $moduleFile.Length -or $offer.sha256 -ine (Get-FileHash -LiteralPath $moduleFile.FullName).Hash) {
+            throw '随包测试模块与发布条目不匹配。'
+        }
+        $moduleFolder = Join-Path $core 'experimental-modules/qq-bot'
+        [void][IO.Directory]::CreateDirectory($moduleFolder)
+        Copy-Required $offerFile $moduleFolder
+        Copy-Required $moduleFile.FullName $moduleFolder
+    }
     Copy-Required "$built/updater/SoulLink.Updater.exe" $core
     Copy-Required "$built/rescue/sl-rescue.exe" "$core/tools"
     Copy-Required "$built/watchdog/sl-watchdog.exe" "$core/tools"

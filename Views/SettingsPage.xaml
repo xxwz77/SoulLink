@@ -334,7 +334,7 @@
 
         <!-- 左：设置 -->
         <Border Grid.Column="0" Style="{StaticResource GlassCardStrong}" Padding="20,18">
-            <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <ScrollViewer x:Name="GeneralSettingsScroll" VerticalScrollBarVisibility="Auto">
                 <StackPanel>
                     <TextBlock Text="设置" Style="{StaticResource Title}" />
                     <TextBlock Text="只需要配置一次；程序会自动记住。"
@@ -344,45 +344,39 @@
                     <TextBlock Text="跨会话投送" Style="{StaticResource Label}" />
                     <Border Style="{StaticResource GlassPanel}" Padding="14,13">
                         <StackPanel>
-                            <StackPanel Orientation="Horizontal">
-                                <!-- ★ 2026-11-24 P0-2：默认值改中性灰（检测中…），
-                                     原绿色 #FF41F0C0 是「未检测先显示就绪」的假绿。 -->
-                                <ctl:GlowDot x:Name="EngineDot" Width="18" Height="18" VerticalAlignment="Center"
-                                             Color="#FF8B9CC8" />
-                                <StackPanel Margin="10,0,0,0">
-                                    <!-- ★ 2026-11-24 P0-2：三方版本行「当前程序 X · 服务 Y · 注入代理 Z」
-                                         数据源 = AgentSync.Inspect / AgentSync.LastVerdict（t1 单一判据），
-                                         由 DetectAsync 的 Broker 分支刷新；未检测前保持占位「—」。 -->
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <ctl:GlowDot x:Name="EngineDot" Width="18" Height="18" VerticalAlignment="Top"
+                                             Color="#FF8B9CC8" Margin="0,2,10,0" />
+                                <StackPanel Grid.Column="1">
                                     <TextBlock x:Name="EngineState" Text="检测中…" FontSize="12.5" FontWeight="SemiBold"
-                                               Foreground="{DynamicResource TextPrimary}" />
-                                    <TextBlock x:Name="EnginePath" Text="—" Style="{StaticResource Mono}"
-                                               TextWrapping="Wrap" MaxWidth="360" Margin="0,3,0,0" />
-                                    <TextBlock x:Name="EngineVer" Text="当前程序 — · 服务 — · 注入代理 —"
+                                               Foreground="{DynamicResource TextPrimary}" TextWrapping="Wrap" />
+                                    <TextBlock x:Name="EnginePath" Style="{StaticResource Mono}"
+                                               TextWrapping="Wrap" Margin="0,3,0,0" />
+                                    <TextBlock x:Name="EngineVer" Visibility="Collapsed"
                                                Style="{StaticResource Mono}" FontSize="10.5" Opacity="0.85"
-                                               TextWrapping="Wrap" MaxWidth="360" Margin="0,4,0,0"
+                                               TextWrapping="Wrap" Margin="0,4,0,0"
                                                ToolTipService.ShowDuration="15000" />
                                 </StackPanel>
-                            </StackPanel>
+                            </Grid>
 
-                            <Button x:Name="BtnRepairAgent" Content="更新引擎组件" Visibility="Collapsed"
-                                    Style="{StaticResource GhostButton}" HorizontalAlignment="Left"
-                                    Margin="0,10,0,0" Click="RepairAgent_Click" />
-                            <Button x:Name="BtnStartBroker" Content="启动服务" Visibility="Collapsed"
-                                    Style="{StaticResource GhostButton}" HorizontalAlignment="Left"
-                                    Margin="0,10,0,0" Click="StartBroker_Click" />
+                            <Button x:Name="EngineAction" Visibility="Collapsed"
+                                    Style="{StaticResource PrimaryButton}" HorizontalAlignment="Left"
+                                    Margin="0,10,0,0" Click="EngineAction_Click" />
+                            <TextBlock x:Name="EngineActionResult" Visibility="Collapsed"
+                                       TextWrapping="Wrap" Margin="0,6,0,0" />
 
                             <Border Style="{StaticResource Divider}" Margin="0,12" />
 
-                            <!-- ★ 投送方式：三选一（用户要求"三种模式互斥，现在能同时勾选多种"）。
-                                 原来 Broker 和手动代理是两个独立 CheckBox，
-                                 可以同时勾上，语义互斥但界面允许 —— 这是设计缺陷。
-                                 改成下拉单选，从结构上杜绝多选。 -->
                             <TextBlock Text="投送方式" FontSize="10.5"
                                        Foreground="{DynamicResource TextMuted}" Margin="0,0,0,4" />
                             <ComboBox x:Name="DeliveryModeCombo" Margin="0,0,0,0"
                                       SelectionChanged="DeliveryMode_Changed">
-                                <ComboBoxItem Content="SYSTEM 计划任务（默认，自动投送）" />
-                                <ComboBoxItem Content="SYSTEM Broker 管理员代理（自动投送）" />
+                                <ComboBoxItem Content="Windows 服务（默认，自动投送）" />
+                                <ComboBoxItem Content="SYSTEM 计划任务（兼容模式）" />
                                 <ComboBoxItem Content="手动代理模式（不自动投送）" />
                             </ComboBox>
 
@@ -392,7 +386,7 @@
 
                             <!-- Broker 专用 -->
                             <StackPanel x:Name="BrokerPanel" Visibility="Collapsed" Margin="0,10,0,0">
-                                <Button Content="安装 / 管理服务" Style="{StaticResource GhostButton}" HorizontalAlignment="Left" Click="BrokerManage_Click" />
+                                <Button Content="服务管理" Style="{StaticResource GhostButton}" HorizontalAlignment="Left" Click="BrokerManage_Click" />
                             </StackPanel>
 
                             <!-- 手动代理专用 -->
@@ -400,14 +394,15 @@
                                 <Button Content="打开手动代理文件夹" Style="{StaticResource GhostButton}" HorizontalAlignment="Left" Click="OpenManualAgentFolder_Click" />
                             </StackPanel>
 
-                            <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
-                                <Button Style="{StaticResource GhostButton}" Padding="14,8" Click="Redetect_Click">
+                            <WrapPanel Margin="0,10,0,0">
+                                <Button x:Name="EngineRedetect" Style="{StaticResource GhostButton}" Padding="14,8" Click="Redetect_Click">
                                     <TextBlock Text="重新检测" FontSize="11.5" />
                                 </Button>
-                                <Button Style="{StaticResource GhostButton}" Padding="14,8" Margin="8,0,0,0" Click="RestartAsAdmin_Click">
+                                <Button x:Name="EngineRestartAsAdmin" Visibility="Collapsed" Style="{StaticResource GhostButton}"
+                                        Padding="14,8" Margin="8,0,0,0" Click="RestartAsAdmin_Click">
                                     <TextBlock Text="以管理员身份重启" FontSize="11.5" />
                                 </Button>
-                            </StackPanel>
+                            </WrapPanel>
                         </StackPanel>
                     </Border>
 

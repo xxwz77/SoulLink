@@ -53,7 +53,16 @@ namespace SoulLink.Views
             {
                 Show("正在检测服务…", "查询测试版服务与本机通道。", "等待响应。", false);
                 var result = await Services.BrokerProtocol.SendAsync(new Services.BrokerProtocol.Request { Command = "health" }, 2500);
-                if (result.Ok) Show("服务已就绪", result.Message, "服务：" + Services.BrokerProtocol.ServiceName, true);
+                var (state, detail) = await Task.Run(() =>
+                {
+                    var detected = Services.AgentSync.Inspect(out var status, out _);
+                    return (detected, status);
+                });
+                if (state is Services.EngineState.ServiceNeedsUpdate or Services.EngineState.ComponentsNeedUpdate)
+                    Show("Windows 服务待更新", detail, "请点击「安装 / 修复服务」或使用设置中的更新入口。", false);
+                else if (result.Ok && Services.BrokerProtocol.DescribeAppVersionMismatch(result) == null
+                    && state is Services.EngineState.Ready or Services.EngineState.ChannelDown or Services.EngineState.AgentNeedsUpdate)
+                    Show("服务已就绪", result.Message, "服务：" + Services.BrokerProtocol.ServiceName, true);
                 else if (result.Code == "NOT_INSTALLED") Show("尚未安装服务", "请点击下方「安装 / 修复服务」。", "当前没有检测到已运行的 Broker。不会自动修改系统。", false);
                 else if (result.Code == "NOT_RUNNING") Show("服务已停止", "Broker 已安装，但当前没有运行。请点击「安装 / 修复服务」重新启动。", "错误代码：NOT_RUNNING", false);
                 else Show("服务不可用", result.Message, "错误代码：" + result.Code, false);
@@ -99,25 +108,44 @@ namespace SoulLink.Views
                         false);
                     return;
                 }
-                Show("正在安装服务", "停止旧服务、更新文件并启动。", "只操作测试版目录，不修改挂机版或 UAC。", false);
+                bool installed = Services.AgentSync.TryGetServiceStatus(out _);
+                var state = await Task.Run(() => Services.AgentSync.Inspect(out _, out _));
+                if (installed && Services.AgentSync.RequiresUpdate(state))
+                {
+                    Show("正在更新引擎组件", "正在验证版本和账号通道。", "更新期间保留已打开的 RDP 会话。", false);
+                    var (ok, message) = await Services.AgentSync.RepairAsync();
+                    if (!ok)
+                    {
+                        Show("引擎更新待完成", message, "可在设置中打开日志文件夹查看安装日志。", false);
+                        return;
+                    }
+                    if (Services.AgentSync.TryGetServiceStatus(out var status)
+                        && status == System.ServiceProcess.ServiceControllerStatus.Running)
+                    {
+                        Show("引擎组件已更新", message, "安装目录：" + Services.BrokerInstall.Root, true);
+                        return;
+                    }
+                }
+                Show("正在安装服务", "检查引擎组件并启动服务。", "等待 Windows 安装工具完成。", false);
                 var process = Process.Start(new ProcessStartInfo(setup, "--install \"" + exe + "\"") { UseShellExecute = true, Verb = "runas" });
                 if (process == null) throw new InvalidOperationException("独立安装器未启动");
                 await process.WaitForExitAsync();
-                if (process.ExitCode != 0) throw new InvalidOperationException("安装器退出码：" + process.ExitCode + "（0x" + unchecked((uint)process.ExitCode).ToString("X8") + "）");
+                if (process.ExitCode == 6) throw new InvalidOperationException("本机仍有代理使用共享服务。等其他宿主释放后重试。");
+                if (process.ExitCode == 8) throw new InvalidOperationException("已注册的服务路径与受管安装目录不符。请在 Windows 服务中核对路径。");
+                if (process.ExitCode != 0) throw new InvalidOperationException("安装器退出码：" + process.ExitCode);
                 var deadline = DateTime.UtcNow.AddSeconds(8);
                 while (DateTime.UtcNow < deadline)
                 {
                     var r = await Services.BrokerProtocol.SendAsync(new Services.BrokerProtocol.Request { Command = "health" }, 1200);
-                    if (r.Ok)
+                    if (r.Ok && Services.BrokerProtocol.DescribeAppVersionMismatch(r) == null
+                        && Services.BrokerProtocol.CheckServiceVersion(Services.BrokerProtocol.ServerExeVersion()).ok)
                     {
-                        // ★ 服务已更新：清掉版本闸门缓存，否则 30 秒内仍按旧版本拒绝投送。
-                        Services.BrokerProtocol.InvalidateServiceVersionCache();
 
                         // ★ 再通知中控台重新投送。
                         //   原来这里只弹个框就返回，中控台完全不知道服务换了 ——
                         //   那些账号仍被记在"已处理"里，于是永远不再重试，
                         //   表现就是「安装服务后没有自动更新并启用投送」（用户实测）。
-                        Services.BrokerProtocol.NotifyServiceUpdated();
+                        if (!installed) Services.BrokerProtocol.NotifyServiceUpdated();
 
                         Show("服务已就绪", r.Message, "安装目录：" + Services.BrokerInstall.Root
                             + "\n\n通道已刷新，正在重新投送各账号。", true);

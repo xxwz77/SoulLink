@@ -729,6 +729,7 @@ namespace SoulLink.Relay
             public string DropEndpoint { get; set; } = "";
             public string DropUserSid { get; set; } = "";
             public int DropSessionId { get; set; }
+            public SessionStillCapture.Request? StillCapture { get; set; }
             public SessionExplorer.LaunchRequest? Explorer { get; set; }
             public BrokerProgramProtocol.Request? Program { get; set; }
             public BgiSessionLaunch.Bootstrap? BgiLaunch { get; set; }
@@ -783,6 +784,9 @@ namespace SoulLink.Relay
             public bool Elevated { get; set; }
             public bool DesktopOk { get; set; }
             public string Nonce { get; set; } = "";
+            [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+            public string? AppVersion { get; set; }
+            public bool StillCapture { get; set; }
             public bool ProgramLaunch { get; set; }
             public bool BgiSessionLaunchSupported { get; set; }
             public bool BgiSessionRunAsAdminSupported { get; set; }
@@ -990,12 +994,14 @@ namespace SoulLink.Relay
                             : line.Contains("\"sessionBgiLaunch\"", StringComparison.Ordinal) ||
                               line.Contains("\"sessionBgiLaunchRunAsV1\"", StringComparison.Ordinal) ? BgiSessionLaunch.Command
                             : line.Contains("\"sessionExplorerPath\"", StringComparison.Ordinal) ? SessionExplorer.Command
+                            : line.Contains("\"" + SessionStillCapture.Command + "\"", StringComparison.Ordinal) ? SessionStillCapture.Command
                             : (line.Length > 120 ? line.Substring(0, 120) : line))
                         + " 握手后=" + _traceRelaySw.ElapsedMilliseconds + "ms");
                 }
 
                 Response resp;
                 bool noReply = false;
+                bool exiting = false;
                 try
                 {
                     var req = JsonSerializer.Deserialize<Request>(line, Json);
@@ -1013,6 +1019,11 @@ namespace SoulLink.Relay
                         resp = new Response { Ok = result.Code == BrokerProgramProtocol.Launched, ProgramResult = result };
                         if (resp.Ok && program.Operation == BrokerProgramProtocol.StartCommand)
                             ObserveProgramWindow(program, result.Pid, submittedAt, relayLifetime.Token);
+                    }
+                    else if (req.Cmd == SessionStillCapture.Command && req.StillCapture is { } capture && !req.NoReply)
+                    {
+                        bool started = SessionStillCapture.TryStart(pipeName, hostPid, capture, relayLifetime.Token);
+                        resp = started ? new Response { Ok = true } : Fail("目标会话无法受理截图，或已有截图正在进行。");
                     }
                     else if (string.Equals(req.Cmd, RdpFileDropProtocol.PreviewCommand, StringComparison.OrdinalIgnoreCase))
                     {
@@ -1043,6 +1054,7 @@ namespace SoulLink.Relay
                     }
                     else resp = Execute(req);
                     noReply = req != null && req.NoReply;
+                    exiting = resp.Ok && req?.Cmd == "exit";
                 }
                 catch (Exception ex)
                 {
@@ -1051,9 +1063,12 @@ namespace SoulLink.Relay
 
                 // ★ NoReply 指令：代理不回写任何字节，宿主也不等。
                 //   若这里照常 WriteLine，宿主读到的行会错位（宿主根本没在等这一行）。
-                if (noReply) continue;
-                try { writer.WriteLine(JsonSerializer.Serialize(resp, Json)); }
-                catch { break; }
+                if (!noReply)
+                {
+                    try { writer.WriteLine(JsonSerializer.Serialize(resp, Json)); }
+                    catch { break; }
+                }
+                if (exiting) break;
             }
 
             relayLifetime.Cancel();
@@ -1096,6 +1111,8 @@ namespace SoulLink.Relay
                         Elevated = Environment.IsPrivilegedProcess,
                         DesktopOk = AgentSecurity.Validate(Process.GetCurrentProcess().SessionId, _deploymentNonce) == null,
                         Nonce = _deploymentNonce ?? "",
+                        AppVersion = typeof(RelayAgent).Assembly.GetName().Version?.ToString(3),
+                        StillCapture = true,
                         ProgramLaunch = Environment.IsPrivilegedProcess && !string.IsNullOrEmpty(_deploymentNonce),
                         BgiSessionLaunchSupported = supportsBgiLaunch,
                         BgiSessionRunAsAdminSupported = supportsBgiLaunch,

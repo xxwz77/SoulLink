@@ -62,9 +62,16 @@ namespace SoulLink.Services
         public string AgentInfo { get; private set; } = "";
         public int AgentPid { get; private set; }
         public bool BrokerBacked { get; private set; }
+        internal Version? RunningAgentVersion { get; private set; }
+        internal bool RetiringForEngineUpdate { get; private set; }
+        internal Func<RelayClient, Task<bool>>? RestoreAfterEngineUpdate { get; set; }
+        private DateTime _agentStartedUtc;
+        private long _agentSessionLogon;
+        internal long AgentSessionLogon => _agentSessionLogon;
         private bool _brokerProgramSupported;
         internal bool BgiSessionLaunchSupported { get; private set; }
         internal bool BgiSessionRunAsAdminSupported { get; private set; }
+        internal bool SupportsStillCapture { get; private set; }
         public string DeploymentNonce { get; private set; } = "";
         public int ScreenWidth { get; private set; }
         public int ScreenHeight { get; private set; }
@@ -244,6 +251,76 @@ namespace SoulLink.Services
             return n;
         }
 
+        internal static List<RelayClient> ManagedRelays(bool brokerBacked)
+        {
+            var result = new List<RelayClient>();
+            foreach (var relay in LiveRegistry.Values)
+                if (relay.BrokerBacked == brokerBacked && relay.RestoreAfterEngineUpdate != null && relay.IsLiveNow()
+                    && App.Config.Accounts.Find(account => account.Id == relay.AccountId) is { } account
+                    && AccountScope.IsAllowed(account, App.Config))
+                    result.Add(relay);
+            return result;
+        }
+
+        internal async Task<bool> RetireForEngineUpdateAsync()
+        {
+            bool StillOwned()
+            {
+                if (_agentStartedUtc == default || _agentSessionLogon == 0 || RestoreAfterEngineUpdate == null
+                    || AccountId is not { Length: > 0 } id || !IsLiveNow()
+                    || ManualAgentMode.Enabled
+                    || App.Config.Settings.UseBrokerChannel != BrokerBacked
+                    || WtsSessionQuery.ReadIdentity(SessionId)?.LogonTime != _agentSessionLogon)
+                    return false;
+                var account = App.Config.Accounts.Find(candidate => candidate.Id == id);
+                if (account == null || !AccountScope.IsAllowed(account, App.Config)
+                    || !ReferenceEquals(FindLiveForAccount(account, SessionId, out _), this))
+                    return false;
+                var (user, domain) = WtsSessionQuery.AccountForSession(SessionId);
+                try
+                {
+                    var sid = (System.Security.Principal.SecurityIdentifier)new System.Security.Principal.NTAccount(domain, user)
+                        .Translate(typeof(System.Security.Principal.SecurityIdentifier));
+                    return MatchesFileDropPeer(sid, out _);
+                }
+                catch { return false; }
+            }
+
+            try
+            {
+                if (!StillOwned()) return false;
+                using var process = Process.GetProcessById(AgentPid);
+                if (process.StartTime.ToUniversalTime() != _agentStartedUtc) return false;
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+                RetiringForEngineUpdate = true;
+                var exit = await SendAsync(new { Cmd = "exit" }, 3000, timeout.Token, StillOwned).ConfigureAwait(false);
+                if (exit?.Ok != true && !process.HasExited) return false;
+                // Older agents acknowledge exit and only leave the loop when this authenticated pipe closes.
+                if (!process.HasExited) _pipe?.Dispose();
+                await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (IsLiveNow()) RetiringForEngineUpdate = false;
+            }
+        }
+
+        internal bool RetiredAgentHasExited()
+        {
+            try
+            {
+                using var process = Process.GetProcessById(AgentPid);
+                return process.HasExited || process.StartTime.ToUniversalTime() != _agentStartedUtc;
+            }
+            catch (ArgumentException) { return true; }
+            catch { return false; }
+        }
+
         /// <summary>
         /// 取进程命令行。用 wmic/powershell 都不稳，这里改用 .NET 自带的方式：
         /// 通过 Process 的 MainModule 只能拿到路径，拿不到参数；
@@ -269,18 +346,21 @@ namespace SoulLink.Services
             // Broker 投送仍由服务解析自己的代理。计划任务投送使用独立代理，
             // 主程序的单文件发布有外置视频依赖，复制主程序无法得到完整代理。
             bool useBroker = App.Config.Settings.UseBrokerChannel;
-            string agent = "";
+            if (useBroker && AgentSync.InstallingComponents)
+                return (false, "引擎组件正在更换，稍后自动重试。");
+            string agent = BrokerInstall.AgentExe;
+            Version? minimum = AgentSync.RequiredAgentVersion;
             if (!useBroker)
             {
-                agent = BrokerInstall.IsFixedTestPath(self)
-                    ? BrokerInstall.AgentFor(self)
-                    : AgentSync.SourceAgent;
-                if (EngineComponentVersions.Read(agent, EngineComponentVersions.AgentFile) is not { } actual ||
-                    Version.TryParse(BrokerInstall.ReadRequiredAgentVersion(self), out var required) && actual < required)
+                agent = AgentSync.ScheduledAgentPath;
+                minimum = AgentSync.ScheduledAgentMinimum;
+                if (!EngineComponentVersions.MeetsMinimum(EngineComponentVersions.Read(agent, EngineComponentVersions.AgentFile), minimum))
                     return (false, "计划任务投送缺少可用的 SoulLink.Agent.exe。请使用完整包修复安装，再重新投送。");
             }
             else
             {
+                if (!AgentSync.IsAgentCurrent)
+                    return (false, "已安装的注入代理低于最低版本或版本校验失败，请在设置中更新引擎组件。");
                 // ★ 诊断：Broker 分支必须留下痕迹，否则失败时完全静默
                 //   （用户实测：日志只有"投送成功"，服务端一条 ensure 都没收到）
                 LogBus.Info("Broker 投送准备", "会话 " + SessionId
@@ -298,6 +378,22 @@ namespace SoulLink.Services
                 LogBus.Warn("目标会话不在线，已跳过投送",
                     "会话 " + SessionId + " · 账号 " + account.UserName + " · " + offline);
                 return (false, offline);
+            }
+            var originalLogin = WtsSessionQuery.ReadIdentity(SessionId)?.LogonTime;
+            System.Security.Principal.SecurityIdentifier? expectedOwner = null;
+            if (!useBroker)
+            {
+                var (user, domain) = WtsSessionQuery.AccountForSession(SessionId);
+                try
+                {
+                    if (user.Length > 0 && domain.Length > 0
+                        && string.Equals(user, SessionService.BareName(account.UserName), StringComparison.OrdinalIgnoreCase))
+                        expectedOwner = (System.Security.Principal.SecurityIdentifier)new System.Security.Principal.NTAccount(domain, user)
+                            .Translate(typeof(System.Security.Principal.SecurityIdentifier));
+                }
+                catch (System.Security.Principal.IdentityNotMappedException) { }
+                if (expectedOwner == null || originalLogin == null)
+                    return (false, "无法核对目标 Windows 账号与本次登录，已暂缓投送。");
             }
 
             _cts = new CancellationTokenSource();
@@ -331,7 +427,7 @@ namespace SoulLink.Services
                 launch = await SystemLauncher.LaunchAsync(
                     SessionId, agent, "--relay " + PipeName,
                     interactive: false, bootstrapExe: self,
-                    env: CaptureEnv(account.Id)).ConfigureAwait(false);
+                    env: CaptureEnv(account.Id), expectedOwnerSid: expectedOwner!.Value).ConfigureAwait(false);
             }
 
             if (!launch.Ok)
@@ -364,19 +460,30 @@ namespace SoulLink.Services
                     return (false, rejected);
                 }
             }
+            else if (!MatchesFileDropPeer(expectedOwner!, out _)
+                || WtsSessionQuery.ReadIdentity(SessionId)?.LogonTime != originalLogin)
+                return (false, "计划任务代理的进程或账号与本次投送不符。");
 
             // 握手：问一下代理的环境
             var pong = await SendAsync(new { Cmd = "ping" }, 5000).ConfigureAwait(false);
             if (pong != null && pong.Ok)
             {
-                if (BrokerBacked && (pong.SessionId != SessionId || !pong.Elevated || !pong.DesktopOk || pong.Nonce != DeploymentNonce))
+                if (pong.SessionId != SessionId
+                    || BrokerBacked && (!pong.Elevated || !pong.DesktopOk || pong.Nonce != DeploymentNonce))
                     return (false, "管理员代理自检或部署认证未通过");
+                using var process = Process.GetProcessById(AgentPid);
+                _agentStartedUtc = process.StartTime.ToUniversalTime();
+                _agentSessionLogon = originalLogin ?? 0;
+                RunningAgentVersion = EngineComponentVersions.ReadAgentInstance(agent, _agentStartedUtc, pong.AppVersion);
+                if (!EngineComponentVersions.MeetsMinimum(RunningAgentVersion, minimum))
+                    return (false, "运行中的注入代理版本无法确认或低于最低要求，请在设置中更新引擎组件。");
                 AgentInfo = pong.Info;
                 ScreenWidth = pong.ScreenWidth;
                 ScreenHeight = pong.ScreenHeight;
                 _brokerProgramSupported = BrokerBacked && brokerProgramRegistered && pong.ProgramLaunch;
                 BgiSessionLaunchSupported = pong.BgiSessionLaunchSupported;
                 BgiSessionRunAsAdminSupported = pong.BgiSessionRunAsAdminSupported;
+                SupportsStillCapture = pong.StillCapture;
                 return (true, "代理就绪 · " + AgentInfo + " · 屏幕 " + ScreenWidth + "x" + ScreenHeight);
             }
             return (false, "代理握手无响应，拒绝标记为就绪");
@@ -620,6 +727,8 @@ namespace SoulLink.Services
             public bool Elevated { get; set; }
             public bool DesktopOk { get; set; }
             public string Nonce { get; set; } = "";
+            public string? AppVersion { get; set; }
+            public bool StillCapture { get; set; }
             public bool ProgramLaunch { get; set; }
             public bool BgiSessionLaunchSupported { get; set; }
             public bool BgiSessionRunAsAdminSupported { get; set; }
@@ -1003,6 +1112,8 @@ namespace SoulLink.Services
                 };
                 env[ApplicationLog.AgentRootEnvironmentVariable] = ApplicationLog.RootDirectory;
                 env[ApplicationLog.AgentHostEnvironmentVariable] = Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if (!string.IsNullOrWhiteSpace(accountId))
+                    env[SessionStillCapture.AccountEnvironment] = accountId;
 
                 // ── 用户级启动项策略（路径A）：代理在目标会话内写自己的 HKCU ──
                 //   开关来自配置 SessionSlimUserPolicyEnabled；1=写禁用，0=删值恢复。
@@ -1038,8 +1149,6 @@ namespace SoulLink.Services
                         env[portKey] = port.ToString();
                         env["SOULLINK_WEB_TOKEN"] = s.WebPassword ?? "";
                         env["SOULLINK_WEB_ALLOW_NO_TOKEN"] = s.WebAllowNoToken ? "1" : "0";
-                        if (!string.IsNullOrWhiteSpace(accountId))
-                            env["SOULLINK_ACCOUNT_ID"] = accountId!;
                     }
                     // ★ 2026-11-23 诊断：确认环境变量真的组进去了（排查「网页没画面」）
                     try
@@ -1105,6 +1214,53 @@ namespace SoulLink.Services
         public Task<RelayResponse?> ScreenshotAsync(string userTag, string trigger, int quality = 75)
             => SendAsync(new { Cmd = "shot", Button = userTag ?? "", Hotkey = trigger ?? "", X = quality }, 15000);
 
+        internal async Task<SessionStillCapture.Frame> CaptureStillAsync(string accountId,
+            System.Security.Principal.SecurityIdentifier owner, long logonTime, Func<bool> authorized, CancellationToken ct)
+        {
+            if (AgentPid <= 0 || AgentSessionLogon <= 0)
+                throw new InvalidOperationException("当前通道没有可核验的会话代理，请让 SoulLink 重新投送。");
+            if (!SupportsStillCapture)
+                throw new InvalidOperationException("会话代理仍是旧版，请在 SoulLink 的投送设置中更新代理。");
+            bool SameRelay() => string.Equals(AccountId, accountId, StringComparison.Ordinal)
+                && AgentSessionLogon == logonTime && IsLiveNow() && ReferenceEquals(FindLiveBySession(SessionId), this)
+                && WtsSessionQuery.ReadIdentity(SessionId)?.LogonTime == logonTime
+                && MatchesFileDropPeer(owner, out uint pid) && pid == AgentPid;
+            bool Allowed() => !ct.IsCancellationRequested && SameRelay() && QuickActionPlan.IsAuthorized(authorized);
+            if (!Allowed()) throw new OperationCanceledException("会话或截图授权已变更。");
+
+            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            var security = new PipeSecurity();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            security.AddAccessRule(new PipeAccessRule(identity.User!, PipeAccessRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+            security.AddAccessRule(new PipeAccessRule(owner, PipeAccessRights.ReadWrite, System.Security.AccessControl.AccessControlType.Allow));
+            security.AddAccessRule(new PipeAccessRule(new System.Security.Principal.SecurityIdentifier(
+                System.Security.Principal.WellKnownSidType.NetworkSid, null), PipeAccessRights.FullControl,
+                System.Security.AccessControl.AccessControlType.Deny));
+            string endpoint = SessionStillCapture.CreateEndpoint(PipeName);
+            using var pipe = NamedPipeServerStreamAcl.Create(endpoint, PipeDirection.InOut, 1,
+                PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, 0, 0, security);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(SessionStillCapture.Limit);
+            var request = new SessionStillCapture.Request(endpoint, accountId, SessionId, owner.Value, logonTime);
+            var started = await SendAsync(new { Cmd = SessionStillCapture.Command, StillCapture = request },
+                2000, deadline.Token, Allowed).ConfigureAwait(false);
+            if (!Allowed() || started?.AuthorizationDenied == true)
+                throw new OperationCanceledException("会话或截图授权已变更。");
+            if (started?.Ok != true) throw new InvalidOperationException("目标代理暂时无法受理截图。");
+            try
+            {
+                await pipe.WaitForConnectionAsync(deadline.Token).ConfigureAwait(false);
+                if (!BgiQueuePipe.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint peer) || peer != AgentPid)
+                    throw new UnauthorizedAccessException("无法核实截图代理。");
+                return await SessionStillCapture.ReadFrameAsync(pipe, Allowed, deadline.Token).ConfigureAwait(false)
+                    ?? throw new InvalidOperationException("目标 Windows 桌面未返回可用截图。请确认会话已解锁。");
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                throw new TimeoutException("等待目标代理截图超时。");
+            }
+        }
+
         /// <summary>取最近一帧并落盘（实时预览用）。Count=-1 表示最新帧。</summary>
         public Task<RelayResponse?> WriteLatestFrameAsync()
             => SendAsync(new { Cmd = "frame", Count = -1 }, 8000);
@@ -1137,10 +1293,8 @@ namespace SoulLink.Services
                 });
             }
             _requests.Writer.TryComplete();
-            if (BrokerBacked && AgentPid > 0)
+            if (BrokerBacked && AgentPid > 0 && !RetiringForEngineUpdate)
             {
-                // ★ SendAsync 内部是同步 Connect/ReadLine，放到后台线程执行：
-                //   直接在调用线程（UI/重建路径）里跑会把界面卡住直到超时。
                 int pid = AgentPid, session = SessionId;
                 _ = System.Threading.Tasks.Task.Run(() =>
                 {

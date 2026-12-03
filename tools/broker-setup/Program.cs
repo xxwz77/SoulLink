@@ -2,12 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
 using System.Reflection;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.ServiceProcess;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using SoulLink.Services;
 
 public static class Program
@@ -22,6 +24,7 @@ public static class Program
     {
         try
         {
+            if (args is ["--install-scheduled-helper"]) return InstallScheduledHelper();
             // 干跑验证模式：只把源目录的旁挂文件同步到目标目录，不动服务/ACL/固定安装目录。
             // 用于在临时目录里验证复制逻辑与幂等性（不触碰生产环境）。
             if (args.Length == 3 && args[0] == "--sync-runtime")
@@ -44,7 +47,7 @@ public static class Program
             if (args[0] == "--update")
             {
                 if (!IsAdministrator()) return 5;
-                int result = UpdateExisting(sourceDir);
+                int result = UpdateExisting(sourceDir, startIfStopped: false);
                 Log("END exit=" + result);
                 return result;
             }
@@ -64,21 +67,27 @@ public static class Program
             if (!baseName.Equals("SoulLink", StringComparison.OrdinalIgnoreCase)
                 && !baseName.Equals("SoulLink-Stable", StringComparison.OrdinalIgnoreCase)) return 3;
             if (!IsAdministrator()) return 5;
+            string service = Path.Combine(InstallRoot, "SoulLink.exe");
+            if (EngineComponentVersions.IsRegisteredBroker(service)) return UpdateExisting(sourceDir, startIfStopped: true);
+            if (ServiceExists()) return 8;
             string standaloneBroker = Path.Combine(sourceDir, "SoulLink.Broker.exe");
             string standaloneAgent = Path.Combine(sourceDir, "SoulLink.Agent.exe");
-            if (EngineComponentVersions.Read(standaloneBroker, EngineComponentVersions.BrokerFile) == null
-                || EngineComponentVersions.Read(standaloneAgent, EngineComponentVersions.AgentFile) == null)
+            var offeredBroker = EngineComponentVersions.Read(standaloneBroker, EngineComponentVersions.BrokerFile);
+            var offeredAgent = EngineComponentVersions.Read(standaloneAgent, EngineComponentVersions.AgentFile);
+            var requiredAgent = EngineComponentVersions.ReadMarker(Path.Combine(sourceDir, EngineComponentVersions.AgentRequiredFile));
+            if (!EngineComponentVersions.MeetsMinimum(offeredBroker, EngineComponentVersions.BrokerMinimum)
+                || requiredAgent == null || !EngineComponentVersions.MeetsMinimum(offeredAgent, requiredAgent)
+                || EngineComponentVersions.ReadMarker(Path.Combine(sourceDir, "SoulLink.Agent.version")) != offeredAgent)
             {
                 Log("COMPONENTS_MISSING_OR_INVALID");
                 return 3;
             }
             Directory.CreateDirectory(InstallRoot);
-            using var updateLock = LockInstallation();
-            StopExisting();
-            // 文件锁由旧服务释放；不在此写死等待。
-            SecureDirectory();
-            string service = Path.Combine(InstallRoot, "SoulLink.exe");
             string agent = Path.Combine(InstallRoot, "SoulLink.Agent.exe");
+            using var updateLock = LockInstallation();
+            if (ServiceExists()) return 8;
+            if (AgentInUse(agent)) return 6;
+            SecureDirectory();
             // Keep the registered path compatible with existing installations.
             CopyFile(standaloneBroker, service); Log("SERVICE_COPIED");
             CopyFile(standaloneAgent, agent);
@@ -90,7 +99,8 @@ public static class Program
             EnsureService(service); Log("SERVICE_CREATED");
             using (var controller = new ServiceController(ServiceName))
             {
-                controller.Start(); controller.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(20));
+                StartAndWait(controller);
+                VerifyBrokerStarted(service, offeredBroker!);
                 Log("SERVICE_RUNNING");
             }
             return 0;
@@ -104,10 +114,30 @@ public static class Program
         return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
     }
 
-    private static FileStream LockInstallation() => new(Path.Combine(InstallRoot, ".component-update.lock"),
-        FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+    private static int InstallScheduledHelper()
+    {
+        if (!IsAdministrator()) return 5;
+        if (Environment.ProcessPath is not { } setupPath) return 2;
+        Version? minimum = null;
+        foreach (var metadata in typeof(Program).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>())
+            if (metadata.Key == "ScheduledHelperAgentVersion" && Version.TryParse(metadata.Value, out var value))
+                minimum = value;
+        if (minimum == null || minimum.Build < 0) return 7;
+        try
+        {
+            return ScheduledHelperInstaller.Install(setupPath, InstallRoot, minimum);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+            System.Security.SecurityException or ArgumentException)
+        {
+            // The source directory can be user-writable. The desktop reports this elevated tool's exit code.
+            return 1;
+        }
+    }
 
-    private static int UpdateExisting(string sourceDirectory)
+    private static FileStream LockInstallation() => EngineComponentVersions.LockComponentUpdate(InstallRoot);
+
+    private static int UpdateExisting(string sourceDirectory, bool startIfStopped)
     {
         string service = Path.Combine(InstallRoot, "SoulLink.exe");
         string agent = Path.Combine(InstallRoot, EngineComponentVersions.AgentFile);
@@ -119,13 +149,21 @@ public static class Program
         string sourceAgent = Path.Combine(sourceDirectory, EngineComponentVersions.AgentFile);
         var brokerVersion = EngineComponentVersions.Read(sourceService, EngineComponentVersions.BrokerFile);
         var agentVersion = EngineComponentVersions.Read(sourceAgent, EngineComponentVersions.AgentFile);
-        bool updateBroker = brokerVersion != null && (EngineComponentVersions.ReadInstalledBroker(service) is not { } installedBroker
-            || installedBroker < brokerVersion);
-        string required = Path.Combine(InstallRoot, "SoulLink.Agent.required.version");
-        var minimum = EngineComponentVersions.ReadMarker(required);
+        var installedBroker = EngineComponentVersions.Read(service, EngineComponentVersions.BrokerFile);
+        string required = Path.Combine(InstallRoot, EngineComponentVersions.AgentRequiredFile);
+        string sourceMinimum = Path.Combine(sourceDirectory, EngineComponentVersions.AgentRequiredFile);
+        var previousMinimum = EngineComponentVersions.ReadMarker(required);
+        var offeredMinimum = EngineComponentVersions.ReadMarker(sourceMinimum);
+        var minimum = EngineComponentVersions.Higher(previousMinimum, offeredMinimum);
         var installedAgent = EngineComponentVersions.Read(agent, EngineComponentVersions.AgentFile);
-        bool updateAgent = agentVersion != null && (minimum == null || agentVersion >= minimum)
-            && (installedAgent == null || installedAgent < agentVersion);
+        if (offeredMinimum == null) return 7;
+        if (!EngineComponentVersions.MeetsMinimum(EngineComponentVersions.Higher(installedAgent, agentVersion), minimum)
+            || !EngineComponentVersions.MeetsMinimum(EngineComponentVersions.Higher(installedBroker, brokerVersion),
+                EngineComponentVersions.BrokerMinimum))
+            return 9;
+        bool updateAgent = agentVersion != null && (installedAgent == null || installedAgent < agentVersion);
+        bool updateBroker = brokerVersion != null && (installedBroker == null || installedBroker < brokerVersion);
+        bool updateMinimum = previousMinimum != minimum;
         string targetMarker = Path.Combine(InstallRoot, "SoulLink.Agent.version");
         string sourceMarker = Path.Combine(sourceDirectory, "SoulLink.Agent.version");
         bool repairMarker = !updateAgent && installedAgent != null
@@ -134,24 +172,41 @@ public static class Program
 
         using var controller = new ServiceController(ServiceName);
         bool waitForBroker = false;
-        bool running = false;
-        if (updateBroker)
+        var status = controller.Status;
+        bool running = status == ServiceControllerStatus.Running;
+        var runtimeBroker = running ? EngineComponentVersions.ReadRunningBroker(service) : null;
+        bool restartBroker = updateBroker || (running && installedBroker != null && runtimeBroker != installedBroker);
+        if (restartBroker)
         {
-            var status = controller.Status;
-            running = status == ServiceControllerStatus.Running;
             waitForBroker = AgentInUse(agent) || (!running && status != ServiceControllerStatus.Stopped);
-            updateBroker = !waitForBroker;
+            restartBroker = !waitForBroker;
+            updateBroker = updateBroker && !waitForBroker;
         }
-        if (!updateBroker && !updateAgent && !repairMarker) return waitForBroker ? 6 : 0;
+        // The original Broker does not participate in the filesystem lock. Reserve its
+        // single command pipe before the last agent check and hold until SCM begins stopping it.
+        bool needsReservation = restartBroker && running
+            && (runtimeBroker == null || runtimeBroker < EngineComponentVersions.BrokerRuntimeReportVersion);
+        using var reservation = needsReservation ? EngineComponentVersions.ReserveLegacyBroker(service) : null;
+        if (needsReservation && (reservation == null || AgentInUse(agent)))
+        {
+            reservation?.Dispose();
+            restartBroker = updateBroker = false;
+            waitForBroker = true;
+        }
+        if (!restartBroker && !updateAgent && !repairMarker && !updateMinimum && !startIfStopped)
+            return waitForBroker ? 6 : 0;
 
         var changed = new List<(string Target, string? Backup)>();
         string nonce = Guid.NewGuid().ToString("N");
         string markerDraft = targetMarker + ".repair-" + nonce;
+        bool stopIssued = false;
+        bool attemptedStart = false;
         try
         {
-            if (updateBroker && running)
+            if (restartBroker && running)
             {
-                controller.Stop();
+                stopIssued = true;
+                RequestServiceStop(controller, reservation);
                 controller.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(15));
             }
             if (updateBroker) Replace(sourceService, service, nonce, changed);
@@ -160,30 +215,43 @@ public static class Program
                 // 运行中的进程保留旧映像，后续投送从原路径启动新版。
                 Replace(sourceAgent, agent, nonce, changed, moveRunningImage: true);
                 Replace(sourceMarker, targetMarker, nonce, changed);
-                string sourceMinimum = Path.Combine(sourceDirectory, "SoulLink.Agent.required.version");
-                if (EngineComponentVersions.ReadMarker(sourceMinimum) is { } requested
-                    && requested <= agentVersion && (minimum == null || requested > minimum))
-                    Replace(sourceMinimum, required, nonce, changed);
             }
             else if (repairMarker && installedAgent != null)
             {
                 File.WriteAllText(markerDraft, installedAgent.ToString(3) + Environment.NewLine);
                 Replace(markerDraft, targetMarker, nonce, changed);
             }
-            if (updateBroker && running) StartAndWait(controller);
+            if (updateMinimum) Replace(sourceMinimum, required, nonce, changed);
+            if ((restartBroker && running) || (startIfStopped && status == ServiceControllerStatus.Stopped && !waitForBroker))
+            {
+                attemptedStart = true;
+                StartAndWait(controller);
+                VerifyBrokerStarted(service, (updateBroker ? brokerVersion : installedBroker)!);
+            }
         }
         catch
         {
-            if (updateBroker && running)
-                try { if (controller.Status != ServiceControllerStatus.Stopped) { controller.Stop(); controller.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(15)); } } catch { }
-            for (int i = changed.Count - 1; i >= 0; i--)
-            {
-                var (target, backup) = changed[i];
-                try { File.Delete(target); if (backup != null) File.Move(backup, target); }
-                catch (Exception ex) { Log("ROLLBACK_FAILED " + ex.Message); }
-            }
-            if (updateBroker && running)
-                try { StartAndWait(controller); } catch (Exception ex) { Log("RESTART_FAILED " + ex.Message); }
+            if (attemptedStart)
+                try
+                {
+                    controller.Refresh();
+                    if (controller.Status != ServiceControllerStatus.Stopped)
+                    {
+                        controller.Stop(stopDependentServices: false);
+                        controller.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(15));
+                    }
+                }
+                catch (Exception ex) { Log("STOP_REPLACEMENT_FAILED " + ex.GetType().Name); }
+            Rollback(changed);
+            if (stopIssued)
+                try
+                {
+                    controller.Refresh();
+                    if (controller.Status == ServiceControllerStatus.StopPending)
+                        controller.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(20));
+                    StartAndWait(controller);
+                }
+                catch (Exception ex) { Log("RESTART_FAILED " + ex.Message); }
             throw;
         }
         finally { try { File.Delete(markerDraft); } catch { } }
@@ -192,26 +260,44 @@ public static class Program
         return waitForBroker ? 6 : 0;
     }
 
-    private static bool AgentInUse(string target)
+    private static bool ServiceExists()
     {
-        bool active = false;
-        foreach (var process in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(target)))
+        using var service = new ServiceController(ServiceName);
+        try { _ = service.Status; return true; }
+        catch (InvalidOperationException ex) when (ex.InnerException is System.ComponentModel.Win32Exception { NativeErrorCode: 1060 })
         {
-            using (process)
-            {
-                try
-                {
-                    if (!process.HasExited && (process.MainModule?.FileName is not { } path
-                        || string.Equals(path, target, StringComparison.OrdinalIgnoreCase))) active = true;
-                }
-                catch (InvalidOperationException) { }
-                catch { active = true; }
-            }
+            return false;
         }
-        return active;
     }
 
-    private static void Replace(string source, string target, string nonce,
+    private static void VerifyBrokerStarted(string service, Version expected)
+    {
+        var deadline = Stopwatch.StartNew();
+        while (deadline.Elapsed < TimeSpan.FromSeconds(10))
+        {
+            if (EngineComponentVersions.ReadRunningBroker(service) == expected) return;
+            Thread.Sleep(200);
+        }
+        throw new InvalidOperationException("无法确认 Broker 已加载版本 " + expected.ToString(3));
+    }
+
+    private static bool AgentInUse(string target) => EngineComponentVersions.RunningInstalledAgents(target).Count > 0;
+
+    internal static void Rollback(List<(string Target, string? Backup)> changes)
+    {
+        for (int index = changes.Count - 1; index >= 0; index--)
+        {
+            var (target, backup) = changes[index];
+            try
+            {
+                if (backup == null) File.Delete(target);
+                else File.Move(backup, target, overwrite: true);
+            }
+            catch (Exception ex) { Log("ROLLBACK_FAILED " + ex.GetType().Name); }
+        }
+    }
+
+    internal static void Replace(string source, string target, string nonce,
         List<(string Target, string? Backup)> changed, bool moveRunningImage = false)
     {
         string staged = target + ".new-" + nonce;
@@ -238,6 +324,42 @@ public static class Program
         service.Refresh();
         if (service.Status == ServiceControllerStatus.Stopped) service.Start();
         service.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(20));
+    }
+
+    private static void RequestServiceStop(ServiceController service, NamedPipeClientStream? reservation)
+    {
+        if (reservation == null)
+        {
+            service.Stop(stopDependentServices: false);
+            return;
+        }
+        var request = Task.Run(() => service.Stop(stopDependentServices: false));
+        try
+        {
+            using var observer = new ServiceController(ServiceName);
+            Stopwatch? accepted = null;
+            while (true)
+            {
+                observer.Refresh();
+                if (observer.Status is ServiceControllerStatus.StopPending or ServiceControllerStatus.Stopped) break;
+                if (request.IsCompleted)
+                {
+                    request.GetAwaiter().GetResult();
+                    accepted ??= Stopwatch.StartNew();
+                    if (accepted.Elapsed > TimeSpan.FromSeconds(5))
+                        throw new InvalidOperationException("Broker 停止请求返回后，SCM 仍未进入停止状态。");
+                }
+                Thread.Sleep(100);
+            }
+        }
+        catch
+        {
+            // If querying SCM fails, keep the legacy pipe occupied until the already-sent control request resolves.
+            if (!request.IsCompleted) request.GetAwaiter().GetResult();
+            throw;
+        }
+        finally { reservation.Dispose(); }
+        request.GetAwaiter().GetResult();
     }
 
     private static void StopExisting()

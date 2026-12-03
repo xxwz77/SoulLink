@@ -162,22 +162,16 @@
 
                         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"
                                     WindowChrome.IsHitTestVisibleInChrome="True">
-                            <Border Padding="11,4" Margin="0,0,5,0" Background="Transparent"
-                                    x:Name="EngineBadge" MouseLeftButtonUp="EngineBadge_Click">
+                            <Button Padding="10,3" Margin="0,0,5,0" Background="Transparent" BorderBrush="Transparent"
+                                    Style="{StaticResource GhostButton}" x:Name="EngineBadge" Click="EngineBadge_Click"
+                                    AutomationProperties.Name="打开跨会话投送设置">
                                 <StackPanel Orientation="Horizontal">
-                                    <!-- ★ 2026-11-24 修「引擎就绪」造假：XAML 默认值改中性态（检测中…+灰点），
-                                         真实状态由 EnsureEngineAsync/OnEngineStatus 渲染——启动间隙不再显示假就绪。
-                                         ★ 2026-11-24 P0-2：Tooltip 统一由 RenderEngine 写三方版本
-                                           「当前程序 X · 服务 Y · 注入代理 Z」（数据源 AgentSync.Inspect，
-                                           不另造口径）；未检测前不显示任何版本，避免默认值骗人。 -->
                                     <ctl:GlowDot Width="9" Height="9" x:Name="EngineDot" VerticalAlignment="Center"
                                                  Color="#FF8B9CC8" />
-                                    <!-- ★ 2026-11-24 P0-2：Tooltip 挂在 Border（EngineBadge）上，
-                                         整个徽章可悬停；TextBlock 自身的 Tooltip 在 RenderEngine 里清空。 -->
                                     <TextBlock x:Name="EngineText" Text="检测中…" Margin="7,0,0,0" FontSize="11.5"
                                                Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" />
                                 </StackPanel>
-                            </Border>
+                            </Button>
                             <Button x:Name="BtnCollapseNav" Style="{StaticResource WindowButton}"
                                     Width="34" Margin="0,0,6,0" Click="BtnToggleNav_Click"
                                     ToolTip="收起 / 展开侧栏 · 右键设置悬停展开">
@@ -309,7 +303,7 @@
                                             <ColumnDefinition Width="46" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="&#xE77B;" FontFamily="Segoe MDL2 Assets" FontSize="19"
+                                        <TextBlock Text="&#xE8A5;" FontFamily="Segoe MDL2 Assets" FontSize="19"
                                                    HorizontalAlignment="Center" VerticalAlignment="Center" />
                                         <TextBlock x:Name="NavTextMiyoushe" Grid.Column="1" Text="米游社"
                                                    VerticalAlignment="Center" FontSize="15" />

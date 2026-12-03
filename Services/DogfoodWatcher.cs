@@ -83,6 +83,7 @@ namespace SoulLink.Services
                 FileSystemEventHandler onWrite = (_, __) => Dirty[acc] = 1;
                 w.Changed += onWrite;
                 w.Created += onWrite;
+                w.Deleted += onWrite;
                 w.Renamed += (_, __) => Dirty[acc] = 1;
                 w.Error += (_, __) =>
                 {

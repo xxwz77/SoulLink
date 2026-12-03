@@ -1711,16 +1711,39 @@ namespace SoulLink.Relay
 
         /// <summary>一次性 JPEG 截图，仅供静态 shot/frame 协议使用；绝不进入实时 Ring。</summary>
         public static byte[]? CaptureJpegOnce(int quality)
-            => CaptureStill(quality, out _, out _);
+            => CaptureStill(quality, CancellationToken.None).Jpeg;
 
-        private static byte[]? CaptureStill(int quality, out int width, out int height)
+        internal static SessionStillCapture.Frame CaptureStillFrame(int quality, CancellationToken ct)
         {
-            using var capture = CreateCapture(out _);
-            int clamped = Math.Clamp(quality, 30, 95);
-            var jpeg = capture.CaptureJpeg(clamped, out width, out height);
-            if (jpeg != null || capture is BitBltCapture) return jpeg;
-            using var fallback = new BitBltCapture();
-            return fallback.CaptureJpeg(clamped, out width, out height);
+            var result = CaptureStill(quality, ct);
+            return result.Jpeg != null ? new(result.Jpeg, result.Width, result.Height)
+                : throw new SessionStillCapture.CaptureException(result.Status);
+        }
+
+        internal static StillCaptureImage.Result CaptureStill(int quality, CancellationToken ct)
+        {
+            using var process = Process.GetCurrentProcess();
+            int session = process.SessionId;
+            bool SameDesktop() => session > 0 && AgentSecurity.InputDesktopReady(session);
+            using var dda = new DxgiDdaCapture(stayOnCurrentDesktop: true);
+            int mode = _captureMode;
+#if WGC
+            using var wgc = new WgcCapture(capturePrimaryDisplay: true);
+            if (mode == 2)
+                return StillCaptureImage.Capture(dda.CaptureStillBgra, () => wgc.CaptureStillBgra(ct),
+                    SameDesktop, quality, ct, preferFallback: true);
+#endif
+            return StillCaptureImage.Capture(dda.CaptureStillBgra, Fallback, SameDesktop, quality, ct, preferFallback: mode is 2 or 3);
+
+            StillCaptureImage.Pixels Fallback()
+            {
+                var frame = dda.CaptureStillGuardedBitBlt(SameDesktop);
+#if WGC
+                if (mode == 0 && frame.Bgra == null && frame.Status == StillCaptureStatus.NoFrame)
+                    return wgc.CaptureStillBgra(ct);
+#endif
+                return frame;
+            }
         }
 
         public static string? SaveRecording(string userTag, string trigger,
@@ -1907,14 +1930,26 @@ namespace SoulLink.Relay
             path = ""; message = "";
             try
             {
-                var jpeg = CaptureStill(quality, out int width, out int height);
-                if (jpeg == null) { message = "抓屏失败"; return false; }
-                string folder = DateTime.Now.ToString("yyyy-MM-dd-HHmmss") + (Sanitize(trigger).Length > 0 ? "-" + Sanitize(trigger) : "");
-                string dir = Path.Combine(CaptureRoot, "录制回放", string.IsNullOrWhiteSpace(userTag) ? "会话" + sessionId : Sanitize(userTag), folder);
+                var frame = CaptureStillFrame(quality, CancellationToken.None);
+                return SaveStillFrame(frame, userTag, trigger, sessionId, out path, out message);
+            }
+            catch (Exception ex) { message = ex.Message; return false; }
+        }
+
+        internal static bool SaveStillFrame(SessionStillCapture.Frame frame, string userTag, string trigger,
+            int sessionId, out string path, out string message)
+        {
+            path = ""; message = "";
+            try
+            {
+                string tag = Sanitize(userTag).TrimEnd('.');
+                string reason = Sanitize(trigger).TrimEnd('.');
+                string folder = DateTime.Now.ToString("yyyy-MM-dd-HHmmss") + (reason.Length > 0 ? "-" + reason : "");
+                string dir = Path.Combine(CaptureRoot, "录制回放", tag.Length == 0 ? "会话" + sessionId : tag, folder);
                 Directory.CreateDirectory(dir);
                 path = Path.Combine(dir, "shot.jpg");
-                File.WriteAllBytes(path, jpeg);
-                File.WriteAllText(Path.Combine(dir, "meta.json"), "{\"sessionId\":" + sessionId + ",\"kind\":\"screenshot\",\"size\":\"" + width + "x" + height + "\"}");
+                File.WriteAllBytes(path, frame.Jpeg);
+                File.WriteAllText(Path.Combine(dir, "meta.json"), "{\"sessionId\":" + sessionId + ",\"kind\":\"screenshot\",\"size\":\"" + frame.Width + "x" + frame.Height + "\"}");
                 return true;
             }
             catch (Exception ex) { message = ex.Message; return false; }

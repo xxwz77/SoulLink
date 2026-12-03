@@ -1,10 +1,12 @@
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Text.Json;
 using System.Threading.Channels;
 using System.Windows;
+using System.Windows.Media;
 using SoulLink.Core;
 using SoulLink.Services;
 
@@ -15,6 +17,8 @@ internal sealed record Notice(string User,string Title,string Body);
 public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationChannel
 {
     private readonly Dictionary<string,BotSession> _bots = new();
+    private readonly HashSet<QqBotView> _activeViews = [];
+    private QqBotView? _retainedView;
     private CancellationTokenSource? _stop;
     private HttpClient? _http;
     private Channel<Notice>? _notices;
@@ -68,7 +72,15 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
         _notices = null;
         var bots = _bots.Values.ToArray();
         _bots.Clear();
-        try { await Task.WhenAll(bots.Select(b => b.StopAsync()).Append(_worker).Append(drained)); }
+        try
+        {
+            if (Application.Current?.Dispatcher is { } dispatcher)
+            {
+                if (dispatcher.CheckAccess()) ReleaseViews();
+                else if (!dispatcher.HasShutdownStarted) await dispatcher.InvokeAsync(ReleaseViews);
+            }
+            await Task.WhenAll(bots.Select(b => b.StopAsync()).Append(_worker).Append(drained));
+        }
         finally
         {
             stop.Dispose();
@@ -111,19 +123,42 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
     {
         lock (_workLock) if (--_work==0) _drained?.TrySetResult();
     }
-    public FrameworkElement CreateLobbyView() => new QqBotView(this);
-    public void SetLobbyViewActive(FrameworkElement view,bool active)
-    { if (view is QqBotView editor) editor.SetActive(active); }
-
-    internal async Task<bool> SyncShortcutMenuAsync(BotConfig expected, CancellationToken request)
+    public FrameworkElement CreateLobbyView()
     {
-        if (!TryEnter(out var moduleToken)) throw new InvalidOperationException("QQ 模块正在停止或更新。");
+        if (_retainedView is not { Parent: null } retained || VisualTreeHelper.GetParent(retained) != null)
+            return new QqBotView(this);
+        _retainedView = null;
+        return retained;
+    }
+
+    public void SetLobbyViewActive(FrameworkElement view,bool active)
+    {
+        if (view is not QqBotView editor) return;
+        editor.SetActive(active);
+        if (active) _activeViews.Add(editor);
+        else if (_activeViews.Remove(editor))
+        {
+            _retainedView?.Release();
+            _retainedView = editor;
+        }
+    }
+
+    private void ReleaseViews()
+    {
+        foreach (var view in _activeViews) view.Release();
+        _activeViews.Clear();
+        _retainedView?.Release();
+        _retainedView = null;
+    }
+
+    internal void RequestShortcutMenuSync(BotConfig expected)
+    {
+        if (!TryEnter()) throw new InvalidOperationException("QQ 模块正在停止或更新。");
         try
         {
             if (!expected.ReceivesCommands || FindExpected(expected.AppId, expected) is not { } bot)
                 throw new InvalidOperationException("请先启用并保存机器人的 QQ 私聊指令。");
-            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(request, moduleToken);
-            return await bot.SyncShortcutMenuAsync(expected, lifetime.Token);
+            bot.RequestShortcutMenuSync();
         }
         finally { Leave(); }
     }
@@ -151,17 +186,27 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
         _bots.Add(config.AppId,bot);
         bot.Start();
     }
-    internal async Task<QqDestination> BindRecipientAsync(string appId,string newSecret,BotConfig? expected,
-        QqDestinationKind kind,Action<string> showCode,CancellationToken request)
+    internal async Task<QqBindingMatch> BindRecipientAsync(string appId,string newSecret,BotConfig? expected,
+        Action<string> showCode,CancellationToken request,int callbackPort = 0)
     {
         if (!TryEnter(out var moduleToken)) throw new InvalidOperationException("QQ 模块正在停止或更新。");
         QqTransport? api = null;
         try
         {
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(request,moduleToken);
-            api = CreateSetupTransport(appId,newSecret,expected);
-            api.Start();
-            return await api.BindAsync(kind,showCode,lifetime.Token);
+            var old = FindExpected(appId,expected);
+            if (old?.BindingTransport is { } activeTransport && activeTransport.MatchesSecret(newSecret))
+                return await activeTransport.BindAsync(showCode, lifetime.Token);
+
+            int port = old == null ? callbackPort : old.Config.UsesWebhook && !old.Started ? old.Config.Port : 0;
+            api = CreateSetupTransport(appId,newSecret,expected,port);
+            try { api.Start(); }
+            catch (HttpListenerException) when (port != 0)
+            {
+                api = CreateSetupTransport(appId,newSecret,expected);
+                api.Start();
+            }
+            return await api.BindAsync(showCode,lifetime.Token);
         }
         finally
         {
@@ -169,6 +214,26 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
             finally { Leave(); }
         }
     }
+
+    internal async Task SendBindingReplyAsync(BotConfig saved, QqBindingMatch match)
+    {
+        if (!TryEnter(out var lifetime)) throw new InvalidOperationException("QQ 模块正在停止或更新。");
+        try
+        {
+            if (FindExpected(saved.AppId, saved) is not { } bot ||
+                !saved.Bindings.Any(binding => binding.Recipient == match.Recipient))
+                throw new InvalidOperationException("已保存的接收方发生变更。");
+            await bot.SendBindingReplyAsync(saved, match, lifetime);
+            LogBus.Info($"{match.Recipient.Label}绑定回复已确认。");
+        }
+        catch (Exception error)
+        {
+            LogBus.Warn($"{match.Recipient.Label}绑定回复未确认。", QqTransport.LookupFailure(error));
+            throw;
+        }
+        finally { Leave(); }
+    }
+
     internal async Task TestNotificationAsync(string appId,string newSecret,BotConfig? expected,
         NotificationBinding binding,CancellationToken request)
     {
@@ -187,12 +252,12 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
             finally { Leave(); }
         }
     }
-    private QqTransport CreateSetupTransport(string appId,string newSecret,BotConfig? expected)
+    private QqTransport CreateSetupTransport(string appId,string newSecret,BotConfig? expected,int port = 0)
     {
         var old = FindExpected(appId,expected);
         var secret = newSecret.Length != 0 ? newSecret : old == null ? "" : SecretBox.Unprotect(old.Config.Secret);
         if (string.IsNullOrWhiteSpace(secret)) throw new ArgumentException("请填写机器人的 AppSecret。");
-        return new(appId,secret,0,(_,_,_,_) => Task.CompletedTask,_ => {},_http!);
+        return new(appId,secret,port,(_,_,_,_) => Task.CompletedTask,_ => {},_http!);
     }
     private BotSession? FindExpected(string appId,BotConfig? expected)
     {
@@ -200,9 +265,9 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
         if (!ReferenceEquals(old?.Config,expected)) throw new InvalidOperationException("配置已变更，请重新选择机器人。");
         return old;
     }
-    internal async Task SaveAsync(string appId,string newSecret,int port,bool webhook,Grant[] grants,
+    internal async Task<BotConfig> SaveAsync(string appId,string newSecret,int port,bool webhook,Grant[] grants,
         NotificationBinding[] bindings,bool groupWebhook,GroupRdpGrant[] groupGrants,BotConfig? expected,
-        string? nickname, BotTargetScope? scope)
+        string? nickname, BotTargetScope? scope, string[]? privateManagers = null, QqGroupSender[]? groupManagers = null)
     {
         if (_stop == null || _stop.IsCancellationRequested) throw new InvalidOperationException("请重新打开模块。");
         if (_editing || _suspended) throw new InvalidOperationException("正在保存或更新模块。");
@@ -217,31 +282,47 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
             if (target == null) throw new ArgumentException("请选择当前可用的 Windows 会话。");
             scope = new(target.Id, target.User);
         }
-        bool usesWebhook = webhook || groupWebhook;
-        if (usesWebhook && port is < 1024 or > 65535) throw new ArgumentException("请填写 1024–65535 范围内的本机端口。");
+        bool receivesMessages = webhook || groupWebhook;
+        bool usesWebhook = receivesMessages && port != 0;
+        if (usesWebhook && port is < 1024 or > 65535)
+            throw new ArgumentException("旧回调监听端口应为 1024–65535，使用 QQ 网关时留空。");
         if (usesWebhook && _bots.Values.Any(b => b.Config.AppId != appId && b.Config.UsesWebhook && b.Config.Port == port))
             throw new ArgumentException("启用 QQ 指令的机器人需要独立的本机端口。");
         var old = FindExpected(appId,expected);
         if (bindings.Any(b => !b.Recipient.IsValid || b.AccountFilter.Length > 128 || b.AccountFilter.Any(char.IsControl)))
             throw new ArgumentException("通知接收方或账号筛选无效。");
-        var groups = bindings.Where(b => b.Recipient.Kind == QqDestinationKind.Group)
-            .Select(b => b.Recipient.OpenId).ToHashSet(StringComparer.Ordinal);
+        var recipients = bindings.Select(binding => binding.Recipient).ToHashSet();
+        var removed = old?.Config.Bindings.Select(binding => binding.Recipient)
+            .Where(recipient => !recipients.Contains(recipient)).ToHashSet() ?? [];
+        if (removed.Count != 0)
+        {
+            grants = grants.Where(grant => !removed.Contains(new(QqDestinationKind.Personal, grant.OpenId))).ToArray();
+            groupGrants = groupGrants.Where(grant => !removed.Contains(new(QqDestinationKind.Group, grant.GroupOpenId))).ToArray();
+        }
+        bool BoundPrivate(string openId) => recipients.Contains(new(QqDestinationKind.Personal, openId));
+        bool BoundGroup(string openId) => recipients.Contains(new(QqDestinationKind.Group, openId));
+        privateManagers ??= (old?.Config.PrivateManagers ?? []).Where(BoundPrivate).ToArray();
+        groupManagers ??= (old?.Config.GroupManagers ?? []).Where(sender => sender != null && BoundGroup(sender.GroupOpenId)).ToArray();
+        if (privateManagers.Any(openId => !QqTransport.ValidOpenId(openId) || !BoundPrivate(openId)) ||
+            groupManagers.Any(sender => sender == null || !sender.IsValid || !BoundGroup(sender.GroupOpenId)))
+            throw new ArgumentException("QQ 管理员须使用有效的 OpenID 并属于已绑定的对应私聊或群聊。");
         var grantKeys = new HashSet<(string Group, string Member, string Target)>();
-        if (groupGrants.Any(grant => !groups.Contains(grant.GroupOpenId) || !QqTransport.ValidOpenId(grant.MemberOpenId) ||
+        if (groupGrants.Any(grant => !BoundGroup(grant.GroupOpenId) || !QqTransport.ValidOpenId(grant.MemberOpenId) ||
             grant.TargetId == QuickActionPlan.PrimaryId || string.IsNullOrWhiteSpace(grant.TargetId) ||
             string.IsNullOrWhiteSpace(grant.TargetUser) || !grantKeys.Add((grant.GroupOpenId, grant.MemberOpenId, grant.TargetId))))
             throw new ArgumentException("群聊授权须指定已绑定群、有效的群内成员 OpenID 和 RDP 会话。");
         var secret = newSecret.Length == 0 ? old?.Config.Secret : SecretBox.Protect(newSecret);
         if (string.IsNullOrWhiteSpace(secret)) throw new ArgumentException("请填写机器人的 AppSecret。");
         var next = new BotConfig(appId,secret,port,grants,webhook,bindings,groupWebhook,groupGrants,
-            string.IsNullOrEmpty(nickname) ? null : nickname, scope);
+            string.IsNullOrEmpty(nickname) ? null : nickname, scope,
+            privateManagers.Distinct(StringComparer.Ordinal).ToArray(), groupManagers.Distinct().ToArray());
         var configs = Bots.Select(b => b.Config).Where(c => c.AppId != appId).Append(next).ToArray();
         _editing=true;
         try
         {
             Persist(configs);
             if (old is { Started:true } && old.Config.Port == port && old.Config.Secret == secret &&
-                old.Config.UsesWebhook == usesWebhook) old.Update(next);
+                old.Config.ReceivesMessages == receivesMessages) old.Update(next);
             else
             {
                 if (old != null) { _bots.Remove(appId); await old.StopAsync(); }
@@ -250,6 +331,7 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
         }
         finally { _editing=false; }
         Changed?.Invoke();
+        return next;
     }
     internal async Task RemoveAsync(string id,BotConfig? expected)
     {

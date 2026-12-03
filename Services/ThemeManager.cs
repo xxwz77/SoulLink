@@ -75,6 +75,9 @@ namespace SoulLink.Services
             resources["Amber"] = IsDark ? Color.FromRgb(255, 196, 107) : Color.FromRgb(156, 93, 0);
             resources["Rose"] = IsDark ? Color.FromRgb(255, 137, 163) : Color.FromRgb(177, 34, 70);
 
+            Color moduleDisable = IsDark ? Color.FromRgb(255, 214, 93) : Color.FromRgb(133, 96, 0);
+            Color moduleDelete = IsDark ? Color.FromRgb(255, 129, 120) : Color.FromRgb(178, 37, 33);
+
             SetBrush(styles, "TextPrimary", palette.Text);
             SetBrush(styles, "TextSecondary", palette.Secondary);
             SetBrush(styles, "TextMuted", palette.Secondary);
@@ -83,6 +86,11 @@ namespace SoulLink.Services
             SetBrush(styles, "CyanBrush", palette.Accent);
             SetBrush(styles, "VioletBrush", palette.Motif);
             SetBrush(styles, "MintBrush", (Color)resources["Mint"]);
+            SetBrush(styles, "ModuleUpdateTint", DesktopPalette.WithAlpha((Color)resources["Mint"], 33));
+            SetBrush(styles, "ModuleDisableBrush", moduleDisable);
+            SetBrush(styles, "ModuleDisableTint", DesktopPalette.WithAlpha(moduleDisable, 33));
+            SetBrush(styles, "ModuleDeleteBrush", moduleDelete);
+            SetBrush(styles, "ModuleDeleteTint", DesktopPalette.WithAlpha(moduleDelete, 33));
             SetBrush(styles, "AmberBrush", (Color)resources["Amber"]);
             SetBrush(styles, "RoseBrush", (Color)resources["Rose"]);
             SetBrush(styles, "MagentaBrush", (Color)resources["Magenta"]);
@@ -94,6 +102,9 @@ namespace SoulLink.Services
             styles["DesktopPopupAnimation"] = AnimationsDisabled ? PopupAnimation.None : PopupAnimation.Fade;
             SetBrush(styles, "PanelBackground", Surface(130));
             SetBrush(styles, "FieldBackground", Surface(195));
+            bool hasCustomArtwork = palette.Id == DesktopCustomArtwork.Id;
+            SetBrush(styles, "ModuleSettingsSurface", hasCustomArtwork ? palette.Surface : Surface(160));
+            SetBrush(styles, "ModuleSettingsHeaderSurface", hasCustomArtwork ? palette.Surface : Colors.Transparent);
             SetBrush(styles, "WindowBackground", palette.Base);
             styles["DialogUnderlay"] = palette.IsPlain ? Ink(palette.Base) : Gradient(new Point(0, 0), new Point(1, 1),
                 (palette.Base, 0), (palette.Tint, .57), (DesktopPalette.Mix(palette.Surface, palette.Motif, .22), 1));

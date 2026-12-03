@@ -27,11 +27,7 @@ internal sealed class ChannelView : ScrollViewer
         HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
         SetResourceReference(FontFamilyProperty, "UiFont");
         SetResourceReference(ForegroundProperty, "TextPrimary");
-        var card = new Border
-        {
-            Child = panel,
-        };
-        card.SetResourceReference(StyleProperty, "DesktopCard");
+        var card = ModuleSettingsColumns.CreateCard(panel);
         Content = new ModuleSettingsColumns(card, ChannelSetupGuide.Create())
         {
             Margin = new Thickness(0, 0, 12, 10),

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Runtime.InteropServices;
 using SharpGen.Runtime;
 using Vortice.Direct3D;
@@ -33,7 +32,7 @@ namespace SoulLink.Relay
     ///   · ★ P0-A(D04)：建立失败指数退避重试（500→1000→2000→5000ms），连续失败计数
     ///     由 SessionRecorder 判死并重新进入降级链（不再每帧重建设备）。
     /// </summary>
-    internal sealed class DxgiDdaCapture : IScreenCapture
+    internal sealed class DxgiDdaCapture(bool stayOnCurrentDesktop = false) : IScreenCapture
     {
         public string Name => UsingBitBltFallback ? "BitBlt" : "DXGI-DDA";
 
@@ -49,6 +48,9 @@ namespace SoulLink.Relay
         const uint MONITOR_DEFAULTTOPRIMARY = 0x00000001;
         const int DXGI_ERROR_WAIT_TIMEOUT = unchecked((int)0x887A0027);
         const int DXGI_ERROR_ACCESS_LOST = unchecked((int)0x887A0026);
+        const int DXGI_ERROR_ACCESS_DENIED = unchecked((int)0x887A002B);
+        const int DXGI_ERROR_SESSION_DISCONNECTED = unchecked((int)0x887A0028);
+        const int E_ACCESSDENIED = unchecked((int)0x80070005);
         /// <summary>
         /// ★ P0-E（2026-11-24）：AcquireNextFrame 阻塞等帧超时（Sunshine display_base.cpp 组首
         ///   200ms 大超时同款语义）。帧一到立即返回（≈0.1ms GPU 拷贝），彻底消除「16ms 短轮询
@@ -216,6 +218,9 @@ namespace SoulLink.Relay
         private byte[]? _lastBgra;
         private int _lastWidth, _lastHeight;
         private bool? _desktopProtection;
+        private bool _desktopAccessDenied;
+        private long _desktopPresentTime;
+        private IntPtr _outputMonitor;
         private const int BlackFrameCheckIntervalMs = 1000;
         private const int BlackFrameRecoveryIntervalMs = 2000;
         private const int RequiredBlackFrameChecks = 2;
@@ -298,7 +303,7 @@ namespace SoulLink.Relay
             if (_active) return;
 
             // 前提1：syncThreadDesktop（Sunshine misc.cpp L247-264）
-            SyncThreadDesktop();
+            if (!stayOnCurrentDesktop) SyncThreadDesktop();
 
             // 主显示器的句柄优先级高于 GPU 厂商。虚拟/RDP 输出句柄无法匹配时按桌面原点识别。
             IntPtr primaryMonitor = MonitorFromPoint(default, MONITOR_DEFAULTTOPRIMARY);
@@ -348,10 +353,12 @@ namespace SoulLink.Relay
                         }
                         catch (SharpGenException ex)
                         {
+                            if (IsDesktopAccessDenied(ex.ResultCode.Code)) _desktopAccessDenied = true;
                             failReason = "DXGI 0x" + ex.ResultCode.Code.ToString("X8");
                         }
                         catch (Exception ex)
                         {
+                            if (IsDesktopAccessDenied(ex.HResult)) _desktopAccessDenied = true;
                             failReason = ex.GetType().Name + "：" + ex.Message;
                         }
                     }
@@ -383,11 +390,13 @@ namespace SoulLink.Relay
                 _height = useModeSize ? (int)mode.Height : bounds.Bottom - bounds.Top;
                 _originX = bounds.Left;
                 _originY = bounds.Top;
+                _outputMonitor = description.Monitor;
                 _captureAdapterVendorId = adapterDescription.VendorId;
                 _captureAdapterName = adapterDescription.Description.Trim();
                 _device = device;
                 _context = context;
                 _duplication = duplication;
+                _desktopAccessDenied = false;
                 LastError = "";
                 _consecutiveFailures = 0;
                 _startBackoffMs = 0;
@@ -438,6 +447,9 @@ namespace SoulLink.Relay
 
         /// <summary>抓一帧原始 BGRA。静止画面（AcquireNextFrame 超时）复用上一帧。</summary>
         public byte[]? CaptureBgra(out int width, out int height)
+            => CaptureBgra(null, out width, out height);
+
+        private byte[]? CaptureBgra(uint? stillTimeoutMs, out int width, out int height)
         {
             width = 0; height = 0;
             if (_disposed) return null;
@@ -457,7 +469,7 @@ namespace SoulLink.Relay
                     // ★ T31：动态超时（跟随帧间隔，urgent 再减半）——见 CurrentAcquireTimeoutMs。
                     //   替代原来的「urgent?15:100」硬编码：那会让静止抓屏阻塞 100ms=6个节拍，
                     //   使 urgent 的最坏等待达到 ~115ms。
-                    uint acquireTimeout = CurrentAcquireTimeoutMs();
+                    uint acquireTimeout = stillTimeoutMs ?? CurrentAcquireTimeoutMs();
                     Result hr = _duplication.AcquireNextFrame(acquireTimeout, out OutduplFrameInfo frameInfo, out IDXGIResource resource);
                     if (hr.Success && resource != null)
                     {
@@ -502,8 +514,10 @@ namespace SoulLink.Relay
                     else if (hr.Code != DXGI_ERROR_WAIT_TIMEOUT)
                     {
                         _desktopProtection = null;
+                        _desktopAccessDenied = IsDesktopAccessDenied(hr.Code);
                         LastError = "AcquireNextFrame 0x" + hr.Code.ToString("X8");
                     }
+                    else if (stillTimeoutMs != null) return ReadLatestBgra(out width, out height);
                 }
                 catch (SharpGenException ex) when (ex.ResultCode.Code == DXGI_ERROR_ACCESS_LOST)
                 {
@@ -514,8 +528,10 @@ namespace SoulLink.Relay
                 catch (Exception ex)
                 {
                     _desktopProtection = null;
+                    _desktopAccessDenied = IsDesktopAccessDenied(ex is SharpGenException error ? error.ResultCode.Code : ex.HResult);
                     LastError = ex.GetType().Name + "：" + ex.Message;
                 }
+                if (stillTimeoutMs != null) return null;
                 return ReadLatestBgra(out width, out height);
             }
         }
@@ -547,6 +563,7 @@ namespace SoulLink.Relay
                     if (!hr.Success || resource == null)
                     {
                         if (hr.Code != DXGI_ERROR_WAIT_TIMEOUT) _desktopProtection = null;
+                        if (IsDesktopAccessDenied(hr.Code)) _desktopAccessDenied = true;
                         return false;
                     }
 
@@ -577,9 +594,11 @@ namespace SoulLink.Relay
                         _duplication.ReleaseFrame();
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
                     _desktopProtection = null;
+                    if (IsDesktopAccessDenied(ex is SharpGenException error ? error.ResultCode.Code : ex.HResult))
+                        _desktopAccessDenied = true;
                     return false;
                 }
             }
@@ -587,10 +606,50 @@ namespace SoulLink.Relay
 
         private void ObserveProtection(OutduplFrameInfo info)
         {
+            _desktopAccessDenied = false;
             // 只更新鼠标的通知不代表桌面内容已经变更，不能清掉之前的保护标记。
             if (info.ProtectedContentMaskedOut || info.LastPresentTime != 0 || info.AccumulatedFrames > 0)
+            {
                 _desktopProtection = info.ProtectedContentMaskedOut;
+                _desktopPresentTime = info.LastPresentTime;
+            }
         }
+
+        private static bool IsDesktopAccessDenied(int code) =>
+            code is E_ACCESSDENIED or DXGI_ERROR_ACCESS_DENIED or DXGI_ERROR_SESSION_DISCONNECTED;
+
+        internal StillCaptureImage.Pixels CaptureStillBgra()
+        {
+            var pixels = CaptureBgra(100, out int width, out int height);
+            if (_desktopProtection == true) return new(null, Status: StillCaptureStatus.Protected);
+            if (_desktopAccessDenied) return new(null, Status: StillCaptureStatus.DesktopUnavailable);
+            if (pixels != null && (_outputMonitor == IntPtr.Zero || _outputMonitor != MonitorFromPoint(default, MONITOR_DEFAULTTOPRIMARY))
+                && !HasMatchingPrimaryMonitor())
+                return default;
+            return new(pixels, width, height, _active ? StillCaptureStatus.NoFrame : StillCaptureStatus.BackendUnavailable);
+        }
+
+        internal StillCaptureImage.Pixels CaptureStillGuardedBitBlt(Func<bool> sameDesktop)
+        {
+            long present = _desktopPresentTime;
+            if (_desktopProtection != false || present == 0 || !HasMatchingPrimaryMonitor() || !sameDesktop())
+                return default;
+
+            _bitBltReference ??= new BitBltCapture();
+            var pixels = _bitBltReference.CaptureBgra(includeCursor: false, out int width, out int height);
+            CaptureDesktopTexture(share: false, out _, out _, out _);
+            if (_desktopProtection == true) return new(null, Status: StillCaptureStatus.Protected);
+            if (!sameDesktop() || _desktopAccessDenied) return new(null, Status: StillCaptureStatus.DesktopUnavailable);
+            // A newer desktop present can hide a protection transition while GDI was reading the display.
+            // Discard that GDI frame and let the caller try an OS-masked capture.
+            return _desktopProtection == false && _desktopPresentTime == present && HasMatchingPrimaryMonitor()
+                && width == _width && height == _height
+                ? new(pixels, width, height) : default;
+        }
+
+        private bool HasMatchingPrimaryMonitor() =>
+            BitBltCapture.TryGetPrimaryMonitorGeometry(out int width, out int height, out int x, out int y)
+            && width == _width && height == _height && x == _originX && y == _originY;
 
         internal bool NeedsCpuVideoFrame(long now) =>
             UsingBitBltFallback || (_desktopProtection != true && now >= _nextBlackFrameCheck);
@@ -837,29 +896,7 @@ namespace SoulLink.Relay
         public byte[]? CaptureJpeg(int quality, out int width, out int height)
         {
             var bgra = CaptureBgra(out width, out height);
-            if (bgra == null) return null;
-            try
-            {
-                using var bmp = new System.Drawing.Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-                var bd = bmp.LockBits(new System.Drawing.Rectangle(0, 0, width, height), System.Drawing.Imaging.ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-                try { Marshal.Copy(bgra, 0, bd.Scan0, bgra.Length); }
-                finally { bmp.UnlockBits(bd); }
-                using var ms = new MemoryStream();
-                using var ep = new System.Drawing.Imaging.EncoderParameters(1);
-                ep.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
-                bmp.Save(ms, JpegCodec(), ep);
-                return ms.ToArray();
-            }
-            catch { return null; }
-        }
-
-        private static System.Drawing.Imaging.ImageCodecInfo? _jpeg;
-        private static System.Drawing.Imaging.ImageCodecInfo JpegCodec()
-        {
-            if (_jpeg != null) return _jpeg;
-            foreach (var c in System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders())
-                if (c.FormatID == System.Drawing.Imaging.ImageFormat.Jpeg.Guid) { _jpeg = c; break; }
-            return _jpeg ?? throw new InvalidOperationException("找不到 JPEG 编码器");
+            return bgra == null ? null : StillCaptureImage.EncodeOpaqueJpeg(bgra, width, height, quality);
         }
 
         public void Dispose()
@@ -879,6 +916,8 @@ namespace SoulLink.Relay
             _lastBgra = null;
             _lastWidth = _lastHeight = _sharedWidth = _sharedHeight = 0;
             _desktopProtection = null;
+            _desktopPresentTime = 0;
+            _outputMonitor = IntPtr.Zero;
             _nextBlackFrameCheck = 0;
             StopBitBltFallback();
             _bitBltReference?.Dispose();

@@ -1,16 +1,18 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
+using System.Diagnostics;
 using System.Linq;
-using System.Net.Http;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Threading;
 using SoulLink.Models;
 using SoulLink.Plugins;
+using SoulLink.Relay;
 
 namespace SoulLink.Services;
 
@@ -25,7 +27,7 @@ public interface ISessionPictureMessenger : ISoulLinkDesktopPlugin
 }
 
 /// <summary>通讯模块仅使用已配置的会话与快捷动作，通过工作台的授权检查。</summary>
-public static class ModuleMessaging
+public static partial class ModuleMessaging
 {
     private static readonly byte[] RdpStampKey = RandomNumberGenerator.GetBytes(32);
     public static CancellationToken AccountLifetime => RemoteLink.DesktopPluginAccountLifetime;
@@ -45,7 +47,8 @@ public static class ModuleMessaging
         foreach (Action<string,string,string> handler in handlers.GetInvocationList())
             try { handler(user,title,body); } catch (Exception ex) { App.AppendErrorLog("ModuleMessaging.Notify", ex); }
     }
-    internal static Func<string,string,bool,Func<bool>,Task<(bool ok,string msg)>>? SessionOperation;
+    internal static Func<string, string, bool, Func<bool>, string?, Task<(bool ok, string msg)>>? SessionOperation;
+    internal static Func<string, string, Func<bool>, string, Task<(bool ok, string msg)>>? SessionRestart;
     internal sealed record RdpTarget(string Id, string User, string Login, string Host, int Port, int SessionId, string? Binding)
     {
         internal static RdpTarget From(Account account) => new(account.Id, account.UserName, account.EffectiveRdpUserName,
@@ -54,11 +57,38 @@ public static class ModuleMessaging
         internal string Stamp() => Convert.ToHexString(HMACSHA256.HashData(RdpStampKey, JsonSerializer.SerializeToUtf8Bytes(this)));
     }
     public static MessagingTarget[] Targets() => Application.Current.Dispatcher.Invoke(WebServer.MessagingTargets);
+    public static MessagingTarget[] ScreenshotTargets() => Application.Current.Dispatcher.Invoke(WebServer.MessagingScreenshotTargets);
     public static MessagingAction[] Actions() => Application.Current.Dispatcher.Invoke(WebServer.MessagingActions);
     public static async Task<string> RunAsync(string id, Func<string,bool> grants, CancellationToken ct)
         => await WebServer.RunMessagingActionAsync(id,grants,ct).ConfigureAwait(false);
 
     public static async Task<string> SetRdpAsync(string id, bool start, Func<bool> grants, CancellationToken ct)
+        => (await SetRdpResultAsync(id, start, grants, ct, start ? null : GetRdpLogoffStamp(id)).ConfigureAwait(false)).Message;
+
+    public static string? GetRdpLogoffStamp(string id)
+        => GetRdpLogoffStamp(id, requireLocalLogin: false);
+
+    public static string? GetRdpRestartStamp(string id)
+        => GetRdpLogoffStamp(id, requireLocalLogin: true);
+
+    private static string? GetRdpLogoffStamp(string id, bool requireLocalLogin)
+    {
+        var target = Application.Current.Dispatcher.Invoke(() => WebServer.MessagingRdpAccount(id) is { } account ? RdpTarget.From(account) : null);
+        if (target == null) return null;
+        if (target.Binding is { Length: 64 }) return requireLocalLogin ? null : RdpLogoffStamp(target, null);
+        if (!RdpSessionOperation.IsLocalHost(target.Host)) return null;
+        var (session, error) = RdpSessionOperation.FindLocal(target.User, target.Login, target.SessionId);
+        return error == null && (!requireLocalLogin || session != null) ? RdpLogoffStamp(target, session) : null;
+    }
+
+    internal static string RdpLogoffStamp(RdpTarget target, RdpSessionOperation.Session? session)
+        => Convert.ToHexString(HMACSHA256.HashData(RdpStampKey, JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            Target = target.Stamp(), SessionId = session?.Id, Owner = session?.OwnerSid, LogonTime = session?.LogonTime
+        })));
+
+    public static async Task<(bool Completed, string Message)> SetRdpResultAsync(string id, bool start, Func<bool> grants,
+        CancellationToken ct, string? expectedLogoffStamp)
     {
         var dispatcher = Application.Current.Dispatcher;
         var operation = SessionOperation;
@@ -68,21 +98,133 @@ public static class ModuleMessaging
             throw new InvalidOperationException("只能对已授权的 RDP 会话执行此操作。");
         bool Allowed() => !ct.IsCancellationRequested && QuickActionPlan.IsAuthorized(grants) && Current() == target;
         if (!Allowed()) throw new InvalidOperationException("会话授权已变更。");
-        var result = await operation(id,target.User,start,Allowed).ConfigureAwait(false);
-        return result.msg;
+        if (!start && string.IsNullOrEmpty(expectedLogoffStamp))
+            return (false, "无法核实要注销的 RDP 会话，请重新发送「注销RDP」。");
+        return await operation(id, target.User, start, Allowed, expectedLogoffStamp).ConfigureAwait(false);
     }
 
-    public static async Task<byte[]> CaptureAsync(string id, Func<bool> grants, CancellationToken ct)
+    public static async Task<(bool Completed, string Message)> RestartRdpResultAsync(string id, Func<bool> grants,
+        CancellationToken ct, string expectedLogoffStamp)
     {
-        bool Allowed() => !ct.IsCancellationRequested && grants() && Application.Current.Dispatcher.Invoke(() =>
-            !LanAgentHost.IsPaired(id) && WebServer.MessagingTargets().Any(t => t.Id == id));
-        if (Application.Current.Dispatcher.Invoke(() => LanAgentHost.IsPaired(id)))
-            throw new InvalidOperationException("目标在另一台电脑，局域网手动代理尚未提供会话截图。");
-        if (!Allowed()) throw new InvalidOperationException("没有该会话的截图权限。");
-        var session = Application.Current.Dispatcher.Invoke(() => id == PrimarySessionRemote.AccountId
-            ? PrimarySessionRemote.GetTarget()?.SessionId : AccountStateCenter.Get(id)?.SessionId);
-        if (session is not > 0) throw new InvalidOperationException("会话未上线。");
-        return await RemoteDeviceTunnel.CaptureMessagingFrameAsync(id,session.Value,Allowed,ct).ConfigureAwait(false);
+        var dispatcher = Application.Current.Dispatcher;
+        var restart = SessionRestart;
+        RdpTarget? Current() => dispatcher.Invoke(() => WebServer.MessagingRdpAccount(id) is { } account ? RdpTarget.From(account) : null);
+        var target = Current();
+        if (target == null || id == PrimarySessionRemote.AccountId || target.Binding is { Length: 64 } ||
+            !RdpSessionOperation.IsLocalHost(target.Host) || restart == null)
+            return (false, "无法核实本机 RDP 会话，未执行重启。");
+        bool Allowed() => !ct.IsCancellationRequested && QuickActionPlan.IsAuthorized(grants) && Current() == target;
+        if (string.IsNullOrWhiteSpace(expectedLogoffStamp) || !Allowed())
+            return (false, "会话或授权已变更，未执行重启。");
+        return await restart(id, target.User, Allowed, expectedLogoffStamp).ConfigureAwait(false);
+    }
+
+    public static Task<byte[]> CaptureAsync(string id, Func<bool> grants, CancellationToken ct)
+        => CaptureMessagingAsync(id, grants, ct, waitForRelay: false);
+
+    public static Task<byte[]> CaptureWhenReadyAsync(string id, Func<bool> grants, CancellationToken ct)
+        => CaptureMessagingAsync(id, grants, ct, waitForRelay: true);
+
+    private static async Task<byte[]> CaptureMessagingAsync(string id, Func<bool> grants, CancellationToken ct, bool waitForRelay)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, AccountLifetime);
+        var frame = await CaptureSessionAsync(id, grants, waitForRelay, expectedSession: null,
+            forAutomation: false, userTag: "", trigger: "", lifetime.Token).ConfigureAwait(false);
+        return frame.Jpeg;
+    }
+
+    internal static async Task SaveAutomationScreenshotAsync(string id, int sessionId, string userTag,
+        string trigger, Func<bool> authorized, CancellationToken ct)
+        => await CaptureSessionAsync(id, authorized, waitForRelay: false, expectedSession: sessionId,
+            forAutomation: true, userTag, trigger, ct).ConfigureAwait(false);
+
+    private sealed record ScreenshotIdentity(RdpTarget Target, int Session, long LogonTime, string OwnerSid);
+
+    private static async Task<SessionStillCapture.Frame> CaptureSessionAsync(string id, Func<bool> grants,
+        bool waitForRelay, int? expectedSession, bool forAutomation, string userTag, string trigger, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(grants);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(waitForRelay ? TimeSpan.FromSeconds(20) : SessionStillCapture.Limit);
+        ct = deadline.Token;
+        var dispatcher = Application.Current.Dispatcher;
+        bool primary = id == PrimarySessionRemote.AccountId;
+        RdpTarget? Configured() => primary
+            ? !AccountScope.OnlyAutomationAccounts(App.Config)
+                ? new(id, SessionService.CurrentUser, "", "", 0, 0, null) : null
+            : WebServer.MessagingScreenshotAccount(id, forAutomation) is { } account
+                ? RdpTarget.From(account) with { SessionId = 0 } : null;
+        var target = await dispatcher.InvokeAsync(() => QuickActionPlan.IsAuthorized(grants) ? Configured() : null,
+            DispatcherPriority.Send, ct).Task.ConfigureAwait(false);
+        if (target == null)
+            throw new InvalidOperationException("没有该本机账号的截图权限。");
+
+        ScreenshotIdentity? TargetSession()
+        {
+            int? session = primary ? PrimarySessionRemote.GetLocalScreenshotSession() : AccountStateCenter.Get(id)?.SessionId;
+            if (session is not > 0 || (expectedSession.HasValue && session != expectedSession)) return null;
+            var sid = RdpSessionOperation.ResolveOwner(target.User);
+            if (sid == null || !QuickActionPlan.MatchesSessionOwner(session.Value, sid)
+                || WtsSessionQuery.ReadIdentity(session.Value) is not { LogonTime: > 0 } identity)
+                return null;
+            return new(target, session.Value, identity.LogonTime, sid);
+        }
+
+        bool ConfiguredAndGranted() => !ct.IsCancellationRequested
+            && dispatcher.Invoke(() => Configured() == target && QuickActionPlan.IsAuthorized(grants),
+                DispatcherPriority.Send, ct);
+
+        var elapsed = Stopwatch.StartNew();
+        ScreenshotIdentity? pinned = null;
+        RelayClient? relay;
+        bool localDesktop = primary;
+        do
+        {
+            if (!ConfiguredAndGranted()) throw new OperationCanceledException("会话或截图授权已变更。");
+            var current = TargetSession();
+            if (pinned != null && current != pinned) throw new OperationCanceledException("目标 Windows 登录已变更。");
+            pinned ??= current;
+            localDesktop = primary || (forAutomation && pinned != null
+                && PrimarySessionRemote.GetLocalScreenshotSession() == pinned.Session
+                && RdpSessionOperation.ResolveOwner(SessionService.CurrentUser) == pinned.OwnerSid);
+            relay = pinned == null || localDesktop ? null : RelayClient.FindLiveBySession(pinned.Session);
+            if (pinned != null && (localDesktop || relay?.AccountId == id)) break;
+            if (!waitForRelay || elapsed.Elapsed >= TimeSpan.FromSeconds(12))
+                throw new InvalidOperationException(pinned == null ? "目标 Windows 会话尚未上线。" : "会话采集代理尚未就绪。");
+            await Task.Delay(150, ct).ConfigureAwait(false);
+        } while (true);
+
+        ScreenshotIdentity session = pinned!;
+        bool Allowed() => ConfiguredAndGranted() && TargetSession() == session;
+        Task<SessionStillCapture.Frame> CaptureFrame() => localDesktop
+            ? Task.Run(() =>
+            {
+                if (!Allowed()) throw new OperationCanceledException("会话或截图授权已变更。");
+                return SessionRecorder.CaptureStillFrame(75, ct);
+            }, ct)
+            : relay!.CaptureStillAsync(id, new SecurityIdentifier(session.OwnerSid), session.LogonTime, Allowed, ct);
+
+        SessionStillCapture.Frame frame;
+        for (int attempt = 1; ; attempt++)
+        {
+            if (!Allowed()) throw new OperationCanceledException("会话或截图授权已变更。");
+            try
+            {
+                frame = await CaptureFrame().ConfigureAwait(false);
+                break;
+            }
+            catch (SessionStillCapture.CaptureException ex) when (waitForRelay && ex.WaitingForPixels
+                && attempt < 6 && elapsed.Elapsed < TimeSpan.FromSeconds(17))
+            {
+                // The command pipe can be ready before Windows paints the first desktop frame.
+                await Task.Delay(TimeSpan.FromMilliseconds(700), ct).ConfigureAwait(false);
+            }
+        }
+        if (!Allowed()) throw new OperationCanceledException("会话或截图授权已变更。");
+        if (!SessionStillCapture.IsJpeg(frame.Jpeg)) throw new InvalidOperationException("目标未返回可用的 JPEG 截图。");
+        if (forAutomation && !SessionRecorder.SaveStillFrame(frame, userTag, trigger, session.Session, out _, out string error))
+            throw new InvalidOperationException("无法保存截图：" + error);
+        return frame;
     }
 }
 
@@ -110,6 +252,24 @@ public static partial class WebServer
             targets.Insert(0,new(main.Id,main.Caption,main.UserName,true));
         return targets.ToArray();
     }
+
+    internal static Account? MessagingScreenshotAccount(string id, bool includeConsoleAccount = false)
+        => WorkbenchAccount(App.Config, id) is { } account
+            && (includeConsoleAccount || !AccountScope.IsPrimaryUser(account)) && !LanAgentHost.IsPaired(id)
+            && RdpSessionOperation.UsesLocalSession(account.RdpHost, AccountScope.IsLanAgentPaired(account)) ? account : null;
+
+    internal static MessagingTarget[] MessagingScreenshotTargets()
+    {
+        var config = App.Config;
+        var targets = AccountScope.Accounts(config).Where(account => MessagingScreenshotAccount(account.Id) != null)
+            .Select(account => new MessagingTarget(account.Id, account.Caption, account.UserName,
+                AccountStateCenter.Get(account.Id)?.HasSession == true)
+                { RdpTargetStamp = ModuleMessaging.RdpTarget.From(account).Stamp() })
+            .ToList();
+        if (!AccountScope.OnlyAutomationAccounts(config) && PrimarySessionRemote.GetLocalScreenshotSession() is not null)
+            targets.Insert(0, new(PrimarySessionRemote.AccountId, "主会话", SessionService.CurrentUser, true));
+        return targets.ToArray();
+    }
     internal static MessagingAction[] MessagingActions() => App.Config.Actions.Where(a =>
         WorkbenchCanAccessAction(App.Config,a,true,write:true)).Select(a =>
         new MessagingAction(a.Id,a.Name,WorkbenchActionTargetIds(a).ToArray())).ToArray();
@@ -130,33 +290,5 @@ public static partial class WebServer
         if (!Authorized()) throw new InvalidOperationException("未获此动作全部目标会话的授权。");
         var result = await ActionService.ExecuteQuickActionAsync(action,cfg,ct,Authorized).ConfigureAwait(false);
         return result.Ok ? "已执行 · " + action.Name : "执行失败 · " + action.Name;
-    }
-}
-
-internal static partial class RemoteDeviceTunnel
-{
-    internal static async Task<byte[]> CaptureMessagingFrameAsync(string id,int session,Func<bool> allowed,CancellationToken ct)
-    {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(8));
-        var agent = WebServer.FindRemoteAgent(session);
-        if (agent is not { } target || target.AccountId != id) throw new InvalidOperationException("会话采集代理未就绪。");
-        var origin = new UriBuilder("http","127.0.0.1",target.Port).Uri;
-        using var proof = AgentRequest(HttpMethod.Get,new Uri(origin,"/api/info"),target.Token,null);
-        using var reply = await LocalAgent.SendAsync(proof,timeout.Token).ConfigureAwait(false);
-        reply.EnsureSuccessStatusCode();
-        var info = JsonSerializer.Deserialize<AgentInfo>(await reply.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false),Json);
-        if (info is not { Ok:true, RemoteControlEnabled:true } || info.Session != session || info.Account != id ||
-            info.Pid != target.Pid || info.Port != target.Port || !allowed() || WebServer.FindRemoteAgent(session) != agent)
-            throw new InvalidOperationException("无法核实当前会话的采集代理。");
-        using var frame = AgentRequest(HttpMethod.Get,new Uri(origin,"/live"),target.Token,null);
-        using var response = await LocalAgent.SendAsync(frame,HttpCompletionOption.ResponseHeadersRead,timeout.Token).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
-        if (response.Content.Headers.ContentType?.MediaType != "image/jpeg") throw new InvalidDataException("没有可用的截图。");
-        await response.Content.LoadIntoBufferAsync(8*1024*1024,timeout.Token).ConfigureAwait(false);
-        var bytes = await response.Content.ReadAsByteArrayAsync(timeout.Token).ConfigureAwait(false);
-        if (bytes.Length < 4 || !allowed() || WebServer.FindRemoteAgent(session) != agent)
-            throw new InvalidOperationException("会话或截图权限已变更。");
-        return bytes;
     }
 }

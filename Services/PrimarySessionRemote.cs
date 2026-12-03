@@ -111,6 +111,13 @@ public static class PrimarySessionRemote
         return lease?.Available() == true ? lease.Source : null;
     }
 
+    internal static int? GetLocalScreenshotSession()
+    {
+        using var process = Process.GetCurrentProcess();
+        int session = process.SessionId;
+        return Environment.UserInteractive && session > 0 && HasNormalInputDesktop(session) ? session : null;
+    }
+
     private static void Revoke()
     {
         AgentWebServer.RevokeLoopbackConnections();

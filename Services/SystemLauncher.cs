@@ -29,7 +29,7 @@ namespace SoulLink.Services
     ///
     /// 引导进程就是 SoulLink.exe 自己（--system-run 模式），不需要额外打包任何东西。
     /// </summary>
-    public static class SystemLauncher
+    public static partial class SystemLauncher
     {
         // ── 公共结果 ─────────────────────────────────────────────────────────
 

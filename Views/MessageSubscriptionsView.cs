@@ -24,8 +24,7 @@ internal sealed class MessageSubscriptionsView : UserControl
         SetResourceReference(ForegroundProperty, "TextPrimary");
         _status.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         System.Windows.Automation.AutomationProperties.SetLiveSetting(_status, System.Windows.Automation.AutomationLiveSetting.Polite);
-        var card = new Border { Child = panel };
-        card.SetResourceReference(StyleProperty, "DesktopCard");
+        var card = ModuleSettingsColumns.CreateCard(panel);
         var guide = ModuleSettingsColumns.CreateGuide("设置指引",
             ("选择事件", "从左侧选择一个通知事件。不同事件的账号、关键词和提醒间隔分别保存。"),
             ("缩小提醒范围", "只关注某个 Windows 账号时填入其用户名。关键词留空时会匹配所有内容。"),

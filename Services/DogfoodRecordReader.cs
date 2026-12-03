@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using SoulLink.Models;
 using System.Text.RegularExpressions;
 
@@ -98,34 +99,132 @@ namespace SoulLink.Services
         /// <summary>从 BetterGI.exe 目录推导 records 文件路径。</summary>
         public static string ResolveRecordPath(string? bgiExePath, string? accountName)
         {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(bgiExePath)) return "";
-                string dir = Path.GetDirectoryName(bgiExePath) ?? "";
-                if (string.IsNullOrWhiteSpace(dir)) return "";
-
-                string name = string.IsNullOrWhiteSpace(accountName) ? "默认账户" : accountName.Trim();
-                return Path.Combine(dir, "User", "JsScript", ScriptFolder, "records", name + ".txt");
-            }
-            catch { return ""; }
+            string dir = InstallDirectory(bgiExePath);
+            return dir.Length == 0 ? "" : RecordPath(dir, ScriptAccountName(accountName));
         }
 
-        /// <summary>从配置组 JSON 读出 accountName（项目里可能是任意名字）。</summary>
-        public static string ResolveAccountName(string? bgiExePath, string? scriptGroupName = "狗粮批发")
+        internal static string InstallDirectory(string? exePath)
         {
+            string directory;
             try
             {
-                if (string.IsNullOrWhiteSpace(bgiExePath)) return "";
-                string dir = Path.GetDirectoryName(bgiExePath) ?? "";
-                string groupFile = Path.Combine(dir, "User", "ScriptGroup",
-                    (string.IsNullOrWhiteSpace(scriptGroupName) ? "狗粮批发" : scriptGroupName) + ".json");
-                if (!File.Exists(groupFile)) return "";
-
-                string text = File.ReadAllText(groupFile);
-                var m = Regex.Match(text, @"""accountName""\s*:\s*""(?<n>[^""]*)""");
-                return m.Success ? m.Groups["n"].Value.Trim() : "";
+                if (string.IsNullOrWhiteSpace(exePath) || string.IsNullOrWhiteSpace(Path.GetDirectoryName(exePath))) return "";
+                directory = Path.GetDirectoryName(Path.GetFullPath(exePath))!;
             }
-            catch { return ""; }
+            catch (ArgumentException) { return ""; }
+            catch (IOException) { return ""; }
+            try { return new DirectoryInfo(directory).ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? directory; }
+            catch (IOException) { return directory; }
+            catch (UnauthorizedAccessException) { return directory; }
+        }
+
+        private static string RecordsDirectory(string directory)
+            => Path.Combine(directory, "User", "JsScript", ScriptFolder, "records");
+
+        private static string RecordPath(string directory, string name)
+            => Path.Combine(RecordsDirectory(directory), name + ".txt");
+
+        private static string ScriptAccountName(string? name)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length > 255
+                || name[0] == ' ' || name[^1] == ' ' || name.EndsWith('.')
+                || name.Any(ch => char.IsControl(ch) || "\\/:*?\"<>|".Contains(ch))) return "默认账户";
+            string device = name.Split('.')[0];
+            if (Regex.IsMatch(device, @"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                return "默认账户";
+            return name;
+        }
+
+        /// <summary>从指定配置组中读取该狗粮脚本自己的 accountName。</summary>
+        public static string ResolveAccountName(string? bgiExePath, string? scriptGroupName = "狗粮批发")
+        {
+            string directory = InstallDirectory(bgiExePath);
+            string group = string.IsNullOrWhiteSpace(scriptGroupName) ? RecordsSourceGroup : scriptGroupName;
+            if (directory.Length == 0 || group != Path.GetFileName(group)) return "";
+            var names = ReadProjectAccounts(Path.Combine(directory, "User", "ScriptGroup", group + ".json"));
+            return names.Count == 1 ? names.First() : "";
+        }
+
+        private static HashSet<string> ReadProjectAccounts(string path)
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (!File.Exists(path)) return names;
+                using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var config = JsonDocument.Parse(file, new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
+                var projects = Property(config.RootElement, "projects");
+                if (projects.ValueKind != JsonValueKind.Array) return names;
+                foreach (var project in projects.EnumerateArray())
+                {
+                    string? folder = TextProperty(project, "folderName");
+                    string? type = TextProperty(project, "type");
+                    if (!string.IsNullOrEmpty(type) && !string.Equals(type, "Javascript", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!string.Equals(string.IsNullOrEmpty(folder) ? TextProperty(project, "name") : folder,
+                        ScriptFolder, StringComparison.OrdinalIgnoreCase)) continue;
+                    var settings = Property(project, "jsScriptSettingsObject");
+                    var name = Property(settings, "accountName");
+                    if (name.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.String)
+                        names.Add(ScriptAccountName(name.ValueKind == JsonValueKind.String ? name.GetString() : null));
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (JsonException) { }
+            return names;
+        }
+
+        private static JsonElement Property(JsonElement element, string key)
+        {
+            if (element.ValueKind == JsonValueKind.Object)
+                foreach (var property in element.EnumerateObject())
+                    if (string.Equals(property.Name, key, StringComparison.OrdinalIgnoreCase))
+                        return property.Value;
+            return default;
+        }
+
+        private static string? TextProperty(JsonElement element, string key)
+            => Property(element, key) is { ValueKind: JsonValueKind.String } property ? property.GetString() : null;
+
+        internal static bool IsUid(string? value)
+            => !string.IsNullOrEmpty(value) && value.All(char.IsAsciiDigit);
+
+        internal sealed record Source(string Path = "", string Reason = "");
+
+        internal static Source ResolveSource(string directory, bool shared, string? role, bool duplicateRole,
+            Func<string, bool>? hasRecord = null)
+        {
+            if (directory.Length == 0) return new(Reason: "未配置 BGI 路径");
+            try
+            {
+                if (IsUid(role) && !duplicateRole)
+                {
+                    string selected = RecordPath(directory, role!);
+                    if (File.Exists(selected)) return new(selected);
+                }
+                if (shared) return new(Reason: "多个账号共用 BGI 目录，无法确认本账号的狗粮记录");
+
+                string recordsDirectory = RecordsDirectory(directory);
+                if (!Directory.Exists(recordsDirectory)) return new(Reason: "未找到狗粮脚本的记录目录");
+                var files = Directory.EnumerateFiles(recordsDirectory, "*.txt").ToArray();
+                if (files.Length == 0) return new(Reason: "未找到本账号的狗粮记录文件");
+                if (files.Length == 1) return new(files[0]);
+                hasRecord ??= file => Parse(file).Any(row => row.BusinessDay != DateTime.MinValue);
+
+                string groups = Path.Combine(directory, "User", "ScriptGroup");
+                if (Directory.Exists(groups))
+                {
+                    var names = Directory.EnumerateFiles(groups, "*.json")
+                        .SelectMany(ReadProjectAccounts).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var configured = files.Where(file => names.Contains(Path.GetFileNameWithoutExtension(file))).ToArray();
+                    if (configured.Length == 1 && hasRecord(configured[0])) return new(configured[0]);
+                }
+                var valid = files.Where(hasRecord).Take(2).ToArray();
+                if (valid.Length == 1) return new(valid[0]);
+                return new(Reason: valid.Length == 0 ? "没有可识别的狗粮记录" : "找到多份候选记录，无法确认本账号的狗粮记录");
+            }
+            catch (IOException) { return new(Reason: "暂时无法读取狗粮记录"); }
+            catch (UnauthorizedAccessException) { return new(Reason: "当前权限无法读取狗粮记录"); }
         }
 
         /// <summary>解析全部原始记录；是否属于“今日”由调用方的日界决定。</summary>
@@ -204,7 +303,8 @@ namespace SoulLink.Services
         public static List<DogfoodRecord> ReadAllForBgi(string? bgiExePath, out string recordFile, string? scriptGroupName = "狗粮批发")
         {
             string account = ResolveAccountName(bgiExePath, scriptGroupName);
-            recordFile = ResolveRecordPath(bgiExePath, account);
+            recordFile = account.Length > 0 ? ResolveRecordPath(bgiExePath, account) : "";
+            if (!File.Exists(recordFile)) recordFile = ResolveSource(InstallDirectory(bgiExePath), false, null, false).Path;
             return Parse(recordFile);
         }
         internal static long FileReadCount;

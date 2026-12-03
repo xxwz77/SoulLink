@@ -203,6 +203,7 @@ namespace SoulLink.Services
         private static readonly Lock _sync = new();
         private static readonly Dictionary<string, AccountState> _states
             = new Dictionary<string, AccountState>(StringComparer.OrdinalIgnoreCase);
+        private static readonly DogfoodAccountData _dogfood = new();
 
         private static System.Threading.Timer? _timer;
         private static AppConfig? _timerConfig;
@@ -256,7 +257,7 @@ namespace SoulLink.Services
                             //   RefreshOnce 里的 ConsumeDirty，否则标记被这里吃掉，
                             //   那一轮刷新就检测不到「文件变了」而跳过重解析。
                             foreach (var kv in _states)
-                                if (kv.Value != null && DogfoodWatcher.PeekDirty(kv.Value.UserName))
+                                if (kv.Value != null && DogfoodWatcher.PeekDirty(kv.Key))
                                 {
                                     RefreshOnce(c);
                                     return;
@@ -419,7 +420,7 @@ namespace SoulLink.Services
                 {
                     if (alive.Contains(id)) continue;
                     // ★ 账号被移除 → 先释放它的狗粮 watcher 句柄，再丢状态（防泄漏）。
-                    try { if (_states.TryGetValue(id, out var dead) && dead != null) DogfoodWatcher.StopFor(dead.UserName); } catch { }
+                    try { DogfoodWatcher.StopFor(id); } catch { }
                     _states.Remove(id);
                 }
             }
@@ -722,6 +723,7 @@ namespace SoulLink.Services
                     catch { }
                 }
 
+                anyChanged |= _dogfood.Refresh(snapshot, userName => MiyousheService.GetDefaultRole(userName), DateTime.Now);
                 _ = RefreshDogfoodTotalsAsync(snapshot);
                 lock (_sync) _lastRefresh = DateTime.Now;
 
@@ -852,65 +854,6 @@ namespace SoulLink.Services
                 && started != DateTime.MinValue && string.Equals(inst.ExePath, st.BgiPath, StringComparison.OrdinalIgnoreCase)
                 ? new BgiRuntimeStatus.Target(inst.Pid, newSid, started.ToUniversalTime().Ticks, inst.ExePath)
                 : null;
-
-            // ── 狗粮当日结论（读 records 文件，很轻量）──
-            //
-            // ★ 日界：狗粮**保持 04:00**（用户确认）。
-            //   它读的是 AAA 脚本写的独立 records 文件，不随 BGI 日志按天滚动，
-            //   所以不能跟着日志改成 00:00，否则 00:00–04:00 这四小时会取不到记录。
-            try
-            {
-                if (string.IsNullOrWhiteSpace(st.BgiPath))
-                {
-                    st.DogfoodRecords = new List<DogfoodRecord>();
-                    st.DogfoodRoute = DogfoodEndingRoute.Unknown;
-                    st.DogfoodValid = false; st.DogfoodReason = lan ? "局域网代理同步 BGI 日志" : "未配置 BGI 路径";
-                    st.DogfoodExp = 0; st.DogfoodMora = 0; st.DogfoodExpReachedLimit = false;
-                }
-                else
-                {
-                    string recordFile = DogfoodRecordReader.ResolveRecordPath(st.BgiPath, DogfoodRecordReader.ResolveAccountName(st.BgiPath));
-
-                    // ★ 2026-11-26：给 records 文件挂 FileSystemWatcher。
-                    //   原来只能靠 30 秒慢档轮询发现变化 → 脚本刚写完要等最多 30 秒。
-                    //   watcher 只置脏标记（零 IO），这里消费标记决定是否重读。
-                    DogfoodWatcher.Ensure(st.UserName, recordFile);
-
-                    var info = new FileInfo(recordFile);
-                    string stamp = info.Exists ? info.Length + ":" + info.LastWriteTimeUtc.Ticks : "missing";
-                    // ★ 记录文件真实写入时刻（数据新鲜度），供界面区分「读取时刻」与「数据时刻」。
-                    st.DogfoodFileWriteAt = info.Exists ? info.LastWriteTime : DateTime.MinValue;
-
-                    // ★ 两条触发重读的条件，任一成立即重新解析：
-                    //   ① 文件戳变了（大小/修改时间）；② watcher 报过变化（防御 stat 精度/缓存）。
-                    bool fileChanged = stamp != st.DogfoodRecordStamp;
-                    bool watched = DogfoodWatcher.ConsumeDirty(st.UserName);
-                    if (fileChanged || watched)
-                    {
-                        st.DogfoodRecords = DogfoodRecordReader.ReadAllForBgi(st.BgiPath, out recordFile);
-                        st.DogfoodRecordStamp = stamp;
-                    }
-                    st.DogfoodRecordPath = recordFile;
-                    // 04:00 业务日取值（与改造前口径一致）。
-                    var rec = DogfoodRecordReader.ForDay(
-                        st.DogfoodRecords.FirstOrDefault(r => DogfoodRecordReader.ForDay(r, DateTime.Now, 4).IsValid)
-                            ?? st.DogfoodRecords.FirstOrDefault() ?? new DogfoodRecord(),
-                        DateTime.Now, 4);
-                    st.DogfoodReadAt = DateTime.Now;
-                    bool changed = st.DogfoodRoute != rec.Route
-                                || st.DogfoodExp != rec.Exp
-                                || st.DogfoodValid != rec.IsValid;
-                    st.DogfoodRoute = rec.Route;
-                    st.DogfoodExp = rec.Exp;
-                    st.DogfoodMora = rec.Mora;
-                    st.DogfoodDate = rec.Date;
-                    st.DogfoodValid = rec.IsValid;
-                    st.DogfoodReason = rec.Reason;
-                    st.DogfoodExpReachedLimit = rec.ExpReachedLimit;
-                    if (changed) anyChanged = true;
-                }
-            }
-            catch { }
 
             // ── 日志内容：**统一从 BgiLogCenter 的不可变快照读** ─────────
             //

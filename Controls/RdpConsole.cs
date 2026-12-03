@@ -1,10 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Forms.Integration;
 using System.Windows.Input;
 using SoulLink.Models;
 using SoulLink.Services;
@@ -34,7 +34,13 @@ namespace SoulLink.Controls
         //   候选表是常量，缓存成静态只读即可（3 个 CLSID 全程不变）。
         private static readonly string[] CandidateClsids = { ClsidV9, ClsidV10, ClsidV11 };
 
-        private readonly WindowsFormsHost _host = new WindowsFormsHost();
+        private readonly RdpViewportHost _host = new();
+
+        internal void UpdateViewportClip(FrameworkElement viewport)
+        {
+            _host.Viewport = viewport;
+            _host.UpdateViewportClip();
+        }
         private RdpAxHost? _ax;
         private dynamic? _ocx;
         private bool _lanConnection;
@@ -873,14 +879,20 @@ namespace SoulLink.Controls
         ///   文案来源：Services/BrokerService.cs Fail(...) 与 Services/BrokerProtocol.cs
         ///   Fail(...) 的 AGENT_INVALID / INSTALL_INVALID / NOT_INSTALLED / SERVICE_OUTDATED。
         /// </summary>
+        private static EngineState InspectDeliveryEngine(out string detail)
+            => App.Config.Settings.UseBrokerChannel ? AgentSync.Inspect(out detail, out _)
+                : SystemLauncher.InspectScheduledDeployment(out detail, out _);
+
         private static (bool unrecoverable, string reason) ClassifyDeployFailure(string message)
         {
             // ① Inspect 5 态（权威）
             try
             {
-                EngineState st = AgentSync.Inspect(out _, out _);
+                EngineState st = InspectDeliveryEngine(out _);
                 if (st == EngineState.NotInstalled) return (true, "Broker 服务未安装");
                 if (st == EngineState.AgentNeedsUpdate) return (true, "注入代理缺失或版本不符");
+                if (st == EngineState.ServiceNeedsUpdate) return (true, "Windows 服务需要更新");
+                if (st == EngineState.ComponentsNeedUpdate) return (true, "Windows 服务与注入代理需要更新");
                 if (st == EngineState.NotRunning) return (true, "Broker 服务已安装但未运行");
                 if (st == EngineState.Error) return (true, "引擎状态异常");
             }
@@ -892,6 +904,8 @@ namespace SoulLink.Controls
                 if (message.Contains("管理员代理缺失或版本不符")) return (true, "注入代理缺失或版本不符（AGENT_INVALID）");
                 if (message.Contains("固定测试版目录")) return (true, "Broker 安装目录无效（INSTALL_INVALID）");
                 if (message.Contains("Broker 服务未安装")) return (true, "Broker 服务未安装（NOT_INSTALLED）");
+                if (message.Contains("注入代理") && message.Contains("低于最低"))
+                    return (true, "注入代理缺失或版本不符");
                 if (message.Contains("版本过低") || message.Contains("最低要求")) return (true, "Broker 服务版本过低（SERVICE_OUTDATED）");
             }
             return (false, "");
@@ -949,8 +963,8 @@ namespace SoulLink.Controls
                     try
                     {
                         if (_disposed || !_deployHalted) return;
-                        EngineState st = AgentSync.Inspect(out string detail, out _);
-                        if (st != EngineState.Ready) return;   // 还没修好，静默跳过（不刷日志）
+                        EngineState st = InspectDeliveryEngine(out string detail);
+                        if (st is not (EngineState.Ready or EngineState.ChannelDown)) return;
                         // 修好了 → 回 UI 线程恢复投送
                         if (Interlocked.CompareExchange(ref _resumeQueued, 1, 0) != 0) return;
                         try
@@ -1007,8 +1021,8 @@ namespace SoulLink.Controls
         {
             try
             {
-                EngineState st = await Task.Run(() => AgentSync.Inspect(out string d, out _)).ConfigureAwait(true);
-                if (st != EngineState.Ready)
+                EngineState st = await Task.Run(() => InspectDeliveryEngine(out _)).ConfigureAwait(true);
+                if (st is not (EngineState.Ready or EngineState.ChannelDown))
                 {
                     // 仍卡在不可恢复状态：只回 UI 提示，不再投送、不再记日志（已记过）。
                     InputActivity?.Invoke(this, "注入仍暂停：" + _haltedReason
@@ -2115,6 +2129,7 @@ namespace SoulLink.Controls
 
             if (visible)
             {
+                _host.UpdateViewportClip();
                 // 移回来之后刷新一次，确保立刻呈现而不是等下一次远端更新。
                 try { RefreshViewport(); } catch { }
             }
@@ -3217,8 +3232,9 @@ namespace SoulLink.Controls
         /// 画面连上后投送注入代理。
         /// 注意：这一步是**可选增强**——失败了画面照样能用（只是不能转视角），不阻塞连接。
         /// </summary>
-        private async void BeginInput(int sessionId, Account account)
+        private async Task BeginInputAsync(int sessionId, Account account)
         {
+            if (AgentSync.InstallingComponents) return;
             if (!UsesLocalSession(account)) return;
             // ★ 不能要求 InputAllowed（前台 + 可见）。
             //   多账号挂机时后台账号的 Console 不在 ViewportHost 里、也不是前台，
@@ -3388,6 +3404,7 @@ namespace SoulLink.Controls
                         return false;
 
                     RelayClient.Register(sessionId, relay);
+                    relay.RestoreAfterEngineUpdate = RestartRetiredAgentAsync;
                     var input = new SessionInput(relay) { Sensitivity = 1.0 };
                     LookSensitivity = App.Config.Settings.LookSensitivity > 0
                         ? App.Config.Settings.LookSensitivity
@@ -3402,7 +3419,7 @@ namespace SoulLink.Controls
                     };
                     relay.StateChanged += (_, connected) =>
                     {
-                        if (connected) return;
+                        if (connected || relay.RetiringForEngineUpdate) return;
                         Dispatcher.BeginInvoke(new Action(() =>
                         {
                             if (!ReferenceEquals(Input, input)) return;
@@ -3452,6 +3469,40 @@ namespace SoulLink.Controls
             }
             catch (Exception ex) { Debug("失效代理连接异常：" + ex.Message); }
         }
+
+        private Task<bool> RestartRetiredAgentAsync(RelayClient retired)
+            => Dispatcher.InvokeAsync(async () =>
+            {
+                var account = Account;
+                int sessionId = CurrentSessionId;
+                bool brokerBacked = retired.BrokerBacked;
+                var minimum = brokerBacked ? AgentSync.RequiredAgentVersion : AgentSync.ScheduledAgentMinimum;
+                if (_disposed || account == null
+                    || account.Id != retired.AccountId || sessionId != retired.SessionId
+                    || !UsesLocalSession(account) || ManualAgentMode.Enabled || !AccountScope.IsAllowed(account, App.Config)
+                    || brokerBacked != App.Config.Settings.UseBrokerChannel
+                    || !retired.RetiredAgentHasExited()
+                    || WtsSessionQuery.ReadIdentity(sessionId)?.LogonTime != retired.AgentSessionLogon
+                    || SystemLauncher.DescribeSessionOnline(sessionId, account.UserName) != null)
+                    return false;
+                if (Input?.Relay is { } existing && !ReferenceEquals(existing, retired))
+                    return existing.IsLiveNow() && existing.BrokerBacked == brokerBacked
+                        && EngineComponentVersions.MeetsMinimum(existing.RunningAgentVersion, minimum);
+                string path = brokerBacked ? BrokerInstall.AgentExe : AgentSync.ScheduledAgentPath;
+                if (EngineComponentVersions.RunningInstalledAgents(path).Values.Any(id => id == sessionId || id == 0))
+                    return false;
+                if (ReferenceEquals(Input?.Relay, retired)) await StopInputAsync();
+                _deployHalted = false;
+                _haltedReason = "";
+                StopAutoResumeWatch();
+                ResetRebuildCounter();
+                await BeginInputAsync(sessionId, account);
+                return Input?.Relay is { } replacement && !ReferenceEquals(replacement, retired)
+                    && replacement.IsLiveNow() && replacement.BrokerBacked == brokerBacked
+                    && EngineComponentVersions.MeetsMinimum(replacement.RunningAgentVersion, minimum);
+            }).Task.Unwrap();
+
+        private void BeginInput(int sessionId, Account account) => _ = BeginInputAsync(sessionId, account);
 
         private async Task StopInputAsync()
         {

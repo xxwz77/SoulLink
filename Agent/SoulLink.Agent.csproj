@@ -27,7 +27,7 @@
          主程序升版不触发 agent 重铺；agent 行为变了才 +1。
          这个版本通过 FileVersion 与同目录 SoulLink.Agent.version 暴露，
          主程序用自己编译进的 <AgentVersion> 与之比对。 -->
-    <Version>1.0.25</Version>
+    <Version>1.0.29</Version>
     <FileVersion>$(Version).0</FileVersion>
     <AssemblyVersion>$(Version).0</AssemblyVersion>
     <AssemblyTitle>SoulLink 注入代理</AssemblyTitle>
@@ -52,6 +52,7 @@
     <!-- Relay 源文件（引用，不复制，避免双份维护） -->
     <Compile Include="../Relay/AgentSecurity.cs" Link="Relay/AgentSecurity.cs" />
     <Compile Include="../Relay/IScreenCapture.cs" Link="Relay/IScreenCapture.cs" />
+    <Compile Include="../Relay/StillCaptureImage.cs" Link="Relay/StillCaptureImage.cs" />
     <Compile Include="../Relay/BitBltCapture.cs" Link="Relay/BitBltCapture.cs" />
     <Compile Include="../Relay/GpuShaderConverter.cs" Link="Relay/GpuShaderConverter.cs" />
     <Compile Include="../Relay/DxgiDdaCapture.cs" Link="Relay/DxgiDdaCapture.cs" />
@@ -69,6 +70,7 @@
     <Compile Include="../Relay/RdpDropDestination.cs" Link="Relay/RdpDropDestination.cs" />
     <Compile Include="../Relay/RdpFileDropReceiver.cs" Link="Relay/RdpFileDropReceiver.cs" />
     <Compile Include="../Services/BgiQueuePipe.cs" Link="Services/BgiQueuePipe.cs" />
+    <Compile Include="../Services/SessionStillCapture.cs" Link="Services/SessionStillCapture.cs" />
     <Compile Include="../Relay/AgentWebServer.cs" Link="Relay/AgentWebServer.cs" />
     <Compile Include="../Relay/CloudSessionVideo.cs" Link="Relay/CloudSessionVideo.cs" />
     <!-- Services 依赖闭包（REFACTOR-20261124-AGENT-BROKER-SPLIT.md §1.2 + Lead 路线 A 抽取后） -->

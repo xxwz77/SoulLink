@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Reflection;
 using System.Diagnostics;
 using System.Text;
 using System.Reflection.PortableExecutable;
@@ -17,7 +18,7 @@ namespace SoulLink.Services
         public static string AgentExe => Path.Combine(Root, "SoulLink.Agent.exe");
         public const string AgentVersionFileName = "SoulLink.Agent.version";
         /// <summary>主程序/服务要求的注入代理最低版本标记（内容 = 版本号单行）。与 agent 自身版本标记是不同文件。</summary>
-        public const string RequiredAgentVersionFileName = "SoulLink.Agent.required.version";
+        public const string RequiredAgentVersionFileName = EngineComponentVersions.AgentRequiredFile;
 
         /// <summary>与 exe 同目录的随包 version 标记文件路径（内容 = 版本号单行）。</summary>
         public static string VersionFileFor(string exePath)
@@ -62,28 +63,11 @@ namespace SoulLink.Services
                 // ★ 路径校验保留：agent 必须落在受 ACL 保护的固定目录（不放开到任意路径）。
                 if (!string.Equals(Path.GetFullPath(agent), AgentExe, StringComparison.OrdinalIgnoreCase)) return false;
 
-                string? required = ReadRequiredAgentVersion(source);
-                string? av = ReadAgentVersion(agent);
-
-                if (string.IsNullOrEmpty(av)) return false;        // agent 无标识 → 需替换
-                if (string.IsNullOrEmpty(required)) return true;   // 调用方无要求 → 不校验（放行）
-
-                // 双方都有：agent 版本不得低于要求（语义版本比较）。
-                if (!TryParseVersion(required, out var rVer) || !TryParseVersion(av, out var aVer)) return false;
-                return aVer >= rVer;
+                return EngineComponentVersions.MeetsMinimum(
+                    EngineComponentVersions.Read(agent, EngineComponentVersions.AgentFile),
+                    Version.TryParse(ReadRequiredAgentVersion(source), out var minimum) ? minimum : null);
             }
             catch { return false; }
-        }
-
-        /// <summary>
-        /// 语义版本比较。先归一化（统一裁成三段，见 NormalizeVersion），解析失败返回 false（保守拒绝，宁可替换）。
-        /// </summary>
-        private static bool TryParseVersion(string? text, out Version ver)
-        {
-            ver = new Version(0, 0, 0, 0);
-            string? normalized = NormalizeVersion(text);
-            if (normalized == null) return false;
-            return Version.TryParse(normalized, out ver!);
         }
 
         /// <summary>
@@ -122,19 +106,14 @@ namespace SoulLink.Services
             {
                 if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
 
-                string marker = RequiredVersionFileFor(path);
-                if (File.Exists(marker))
-                {
-                    try
-                    {
-                        string? v = NormalizeVersion(File.ReadAllText(marker));
-                        if (v != null) return v;
-                    }
-                    catch { }
-                }
-
+                var marker = EngineComponentVersions.ReadMarker(RequiredVersionFileFor(path));
                 string? meta = ReadAssemblyMetadataAgentVersion(path);
-                return NormalizeVersion(meta);
+                if (string.Equals(Path.GetFullPath(path), SystemLauncher.ResolveSelfExe(), StringComparison.OrdinalIgnoreCase))
+                    foreach (var attribute in typeof(BrokerInstall).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>())
+                        if (attribute.Key == "AgentVersion") { meta = attribute.Value; break; }
+                var embedded = Version.TryParse(meta, out var compiled) && compiled.Build >= 0
+                    ? new Version(compiled.Major, compiled.Minor, compiled.Build) : null;
+                return EngineComponentVersions.Higher(marker, embedded)?.ToString(3);
             }
             catch { return null; }
         }
@@ -160,16 +139,10 @@ namespace SoulLink.Services
             {
                 if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
 
-                // ① 随包 version 文件（内容 = 版本号单行）。安装目录里的老 agent 没有它，回退到 ②③。
-                string marker = VersionFileFor(path);
-                if (File.Exists(marker))
+                if (EngineComponentVersions.Read(path, EngineComponentVersions.AgentFile) is { } version)
                 {
-                    try
-                    {
-                        string? v = NormalizeVersion(File.ReadAllText(marker));
-                        if (v != null) { source = "version-file"; return v; }
-                    }
-                    catch { }
+                    source = "fileversion";
+                    return version.ToString(3);
                 }
 
                 // ② 托管元数据 AssemblyMetadata("AgentVersion")。单文件发布下 HasMetadata=False，读不到就回退 ③。

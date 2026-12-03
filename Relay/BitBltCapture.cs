@@ -159,6 +159,9 @@ namespace SoulLink.Relay
         }
 
         public byte[]? CaptureBgra(out int width, out int height)
+            => CaptureBgra(includeCursor: true, out width, out height);
+
+        internal byte[]? CaptureBgra(bool includeCursor, out int width, out int height)
         {
             width = 0; height = 0;
             IntPtr hScreen = IntPtr.Zero, hMem = IntPtr.Zero, hBmp = IntPtr.Zero, old = IntPtr.Zero;
@@ -172,7 +175,7 @@ namespace SoulLink.Relay
                 if (hMem == IntPtr.Zero || hBmp == IntPtr.Zero) return null;
                 old = SelectObject(hMem, hBmp);
                 if (!BitBlt(hMem, 0, 0, w, h, hScreen, 0, 0, SRCCOPY)) return null;
-                try { DrawCursorOn(hMem, w, h); } catch { }
+                if (includeCursor) { try { DrawCursorOn(hMem, w, h); } catch { } }
                 using var bmp = Image.FromHbitmap(hBmp);
                 using var copy = new Bitmap(w, h, PixelFormat.Format32bppArgb);
                 using (var g = Graphics.FromImage(copy)) g.DrawImage(bmp, 0, 0, w, h);

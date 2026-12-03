@@ -46,6 +46,7 @@ public sealed class KeyboardFocusPresentation : DependencyObject
         {
             Window or UserControl or ContextMenu => null,
             ComboBox or MenuItem => SystemParameters.FocusVisualStyleKey,
+            TabItem => "TabKeyboardFocusVisual",
             ScrollViewer or ScrollBar or FlowDocumentScrollViewer or Canvas or CustomArtworkCanvas or GridSplitter or ItemsControl
                 => "CompactKeyboardFocusVisual",
             _ => SystemParameters.FocusVisualStyleKey

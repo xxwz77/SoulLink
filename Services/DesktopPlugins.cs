@@ -30,7 +30,7 @@ internal sealed record DesktopPluginImportResult(DesktopPluginInfo Plugin, strin
 
 internal sealed record DesktopModuleEntrance(string Id, string Name, string Slot, int Order);
 
-internal static class DesktopPlugins
+internal static partial class DesktopPlugins
 {
     internal const string PrimarySessionRemoteId = "primary-session-remote";
     internal const string MojanId = "mojan";
@@ -70,8 +70,11 @@ internal static class DesktopPlugins
         internal bool IsOfficial => !IsCommunity && CommunityModulePackage.IsReservedId(Id);
     }
     private sealed record Catalog(Offer[] Plugins);
-    private sealed record CatalogSnapshot(object Session, IReadOnlyDictionary<string, Offer> Offers, DateTimeOffset CheckedAt,
-        string? Error);
+    private sealed record CatalogSnapshot(object Session, RepositoryOffers Repository, DateTimeOffset CheckedAt,
+        string? Error)
+    {
+        internal IReadOnlyDictionary<string, Offer> Offers => Repository.Visible;
+    }
     private sealed record Settings(Offer? Installed, bool Enabled, Offer? Pending = null, Offer? Previous = null,
         bool AllowsOffline = false, Offer? AuthorAnchor = null);
     private sealed record Bundle(Offer Offer, PluginLoadContext? Context, ISoulLinkDesktopPlugin Instance,
@@ -178,7 +181,10 @@ internal static class DesktopPlugins
                 defaults[typeof(System.Windows.Controls.Label)] = label;
             if (app.TryFindResource("ModuleListBox") is System.Windows.Style list)
                 defaults[typeof(System.Windows.Controls.ListBox)] = list;
-            if (defaults.Count > 0) view.Resources.MergedDictionaries.Insert(0, defaults);
+            if (defaults.Count > 0 && !view.Resources.MergedDictionaries.Any(existing =>
+                existing.Count == defaults.Count && defaults.Keys.Cast<object>()
+                    .All(key => existing.Contains(key) && ReferenceEquals(existing[key], defaults[key]))))
+                view.Resources.MergedDictionaries.Insert(0, defaults);
         }
         return view;
     }
@@ -251,14 +257,54 @@ internal static class DesktopPlugins
         await Changes.WaitAsync(cancellationToken);
         try
         {
-            await RefreshCatalogAsync(session, cancellationToken);
-            if (!IsCurrentSession(session)) return Snapshot();
             foreach (var slot in InstalledModules.Values.Where(slot => slot.WantsRestoration))
                 try { await slot.ReconcileAsync(session); }
                 catch (Exception ex) { slot.ReportFailure(ex); }
+            await RefreshCatalogAsync(session, cancellationToken);
             return Snapshot();
         }
         finally { ReleaseChange(); }
+    }
+
+    internal static async Task<DesktopModuleChangelog?> GetChangelogAsync(string moduleId,
+        CancellationToken cancellationToken, bool repositoryVersion = false)
+    {
+        Offer? offer;
+        CatalogSnapshot? repository;
+        bool isInstalled;
+        await Changes.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var installed = FindSlot(moduleId)?.InstalledOffer;
+            repository = CurrentCatalog;
+            offer = repositoryVersion ? repository?.Offers.GetValueOrDefault(moduleId)
+                : installed ?? repository?.Offers.GetValueOrDefault(moduleId);
+            isInstalled = offer != null && offer == installed;
+        }
+        finally { Changes.Release(); }
+        if (offer == null) return null;
+        var preview = repository?.Repository.Preview;
+
+        var local = await Task.Run(() =>
+        {
+            if (!isInstalled && !File.Exists(BundlePath(offer))) return null;
+            return ReadChangelog(offer, ReadBundle(offer, requireCompatibility: false), isInstalled);
+        }, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (local != null)
+            return isInstalled || repository != null && IsCurrentSession(repository.Session) &&
+                (preview?.Offer != offer || ExperimentalModule.Enabled) ? local : null;
+        if (repository == null || !IsCurrentSession(repository.Session)) return null;
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, RemoteLink.DesktopPluginAccountLifetime);
+        timeout.CancelAfter(TimeSpan.FromSeconds(90));
+        VerifyOffer(offer, requireCompatibility: false);
+        byte[] bytes = await ReadRepositoryPackageAsync(offer, preview, timeout.Token).ConfigureAwait(false);
+        timeout.Token.ThrowIfCancellationRequested();
+        VerifyBundle(offer, bytes);
+        var changelog = ReadChangelog(offer, bytes, isInstalled: false);
+        timeout.Token.ThrowIfCancellationRequested();
+        return IsCurrentSession(repository.Session) && (preview?.Offer != offer || ExperimentalModule.Enabled) ? changelog : null;
     }
 
     private static async Task RefreshCatalogAsync(object session, CancellationToken cancellationToken)
@@ -272,13 +318,14 @@ internal static class DesktopPlugins
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             if (IsCurrentSession(session))
-                catalog = new(session, CurrentCatalog?.Offers ?? new Dictionary<string, Offer>(), DateTimeOffset.UtcNow, UserMessage(ex));
+                catalog = new(session, new(CurrentCatalog?.Repository.Published ?? new Dictionary<string, Offer>()),
+                    DateTimeOffset.UtcNow, UserMessage(ex));
         }
     }
 
-    private static void SetCatalog(object session, IReadOnlyDictionary<string, Offer> offers)
+    private static void SetCatalog(object session, RepositoryOffers offers)
     {
-        catalog = new(session, offers, DateTimeOffset.UtcNow, offers.Count == 0 ? "当前服务器没有提供可用的插件。" : null);
+        catalog = new(session, offers, DateTimeOffset.UtcNow, offers.Published.Count == 0 ? "当前服务器没有提供可用的插件。" : null);
     }
 
     internal static async Task ApplyAsync(string id, DesktopPluginAction action, CancellationToken cancellationToken)
@@ -400,6 +447,7 @@ internal static class DesktopPlugins
         internal string Id => definition.Id;
         internal bool IsGeneric => definition.EntryPoint == null;
         internal bool HasInstalledModule => ReadState().Installed != null;
+        internal Offer? InstalledOffer => ReadState().Installed;
         internal Offer? KnownAuthor => GetKnownAuthor(ReadState());
         internal bool WantsRestoration => ReadState() is { Installed: not null, Enabled: true };
         internal bool Replacing { get; private set; }
@@ -509,7 +557,7 @@ internal static class DesktopPlugins
                     var available = await FetchCatalogAsync(cancellationToken);
                     if (!IsCurrentSession(session)) throw LoginRequired();
                     SetCatalog(session, available);
-                    var offer = available.GetValueOrDefault(Id)
+                    var offer = available.Visible.GetValueOrDefault(Id)
                         ?? throw new InvalidOperationException("当前账号的仓库中没有此插件。");
                     if (!IsCompatible(offer))
                         throw new InvalidOperationException($"此插件需要 SoulLink {offer.MinimumHostVersion} 或更高版本。");
@@ -518,7 +566,7 @@ internal static class DesktopPlugins
                         throw new InvalidDataException("该发布与已安装模块的包格式不同。");
                     if (current != null && Version.Parse(current.Version) >= Version.Parse(offer.Version)) return;
                     ValidateAuthorForInstall(offer, settings);
-                    await DownloadAsync(offer, cancellationToken);
+                    await DownloadAsync(offer, available.Preview, cancellationToken);
                     if (!IsCurrentSession(session)) throw LoginRequired();
                     await InstallAsync(settings, offer, activation ?? session);
                     break;
@@ -992,14 +1040,18 @@ internal static class DesktopPlugins
         }
     }
 
-    private static async Task<IReadOnlyDictionary<string, Offer>> FetchCatalogAsync(CancellationToken cancellationToken)
+    private static async Task<RepositoryOffers> FetchCatalogAsync(CancellationToken cancellationToken)
     {
         if (!IsSignedIn) throw LoginRequired();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, RemoteLink.DesktopPluginAccountLifetime);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
         using var response = await RemoteLink.OpenDesktopPluginAsync(RepositoryPath + "catalog", timeout.Token).ConfigureAwait(false);
         byte[] bytes = await ReadBoundedAsync(response, CatalogLimit, timeout.Token).ConfigureAwait(false);
-        return ParseCatalog(bytes);
+        var published = ParseCatalog(bytes);
+        var preview = await ReadExperimentalOfferAsync(AppIdentity.ExeDir, published,
+            ExperimentalModule.Enabled, Version.Parse(RemoteLink.ClientVersion), timeout.Token).ConfigureAwait(false);
+        timeout.Token.ThrowIfCancellationRequested();
+        return new(published, preview);
     }
 
     private static IReadOnlyDictionary<string, Offer> ParseCatalog(byte[] bytes)
@@ -1038,15 +1090,16 @@ internal static class DesktopPlugins
         return candidates.Length == 1 ? candidates[0] : throw new InvalidDataException("插件包必须提供一个可加载的模块入口。");
     }
 
-    private static async Task DownloadAsync(Offer offer, CancellationToken cancellationToken)
+    private static async Task DownloadAsync(Offer offer, BundledOffer? preview, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, RemoteLink.DesktopPluginAccountLifetime);
         timeout.CancelAfter(TimeSpan.FromSeconds(90));
-        using var response = await RemoteLink.OpenDesktopPluginAsync(offer.DownloadPath, timeout.Token).ConfigureAwait(false);
-        byte[] bytes = await ReadBoundedAsync(response, (int)offer.Size, timeout.Token).ConfigureAwait(false);
+        byte[] bytes = await ReadRepositoryPackageAsync(offer, preview, timeout.Token).ConfigureAwait(false);
         timeout.Token.ThrowIfCancellationRequested();
         VerifyInstallPackage(offer, bytes);
         timeout.Token.ThrowIfCancellationRequested();
+        if (preview?.Offer == offer && !ExperimentalModule.Enabled)
+            throw new InvalidOperationException("请启用 Experimental 后重新检查模块仓库。");
         WriteAtomically(BundlePath(offer), bytes);
     }
 
@@ -1095,6 +1148,17 @@ internal static class DesktopPlugins
             InspectCommunityPackage(offer, bytes);
         else
             using (ExtractPlugin(bytes)) { }
+    }
+
+    private static DesktopModuleChangelog ReadChangelog(Offer offer, byte[] verifiedBundle, bool isInstalled)
+    {
+        if (offer.IsCommunity)
+        {
+            InspectCommunityPackage(offer, verifiedBundle);
+            return new(offer.Version, DesktopModuleChangelogReader.ReadCommunity(verifiedBundle, offer.Version), isInstalled);
+        }
+        using var assembly = ExtractPlugin(verifiedBundle);
+        return new(offer.Version, DesktopModuleChangelogReader.ReadOfficial(assembly, offer.Version), isInstalled);
     }
 
     internal static async Task<byte[]> ReadBoundedAsync(HttpResponseMessage response, int maximum, CancellationToken ct)

@@ -11,6 +11,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Threading;
@@ -241,6 +242,18 @@ namespace SoulLink.Views
             ShowDetails(row);
         }
 
+        private void OpenChangelog_Click(object sender, RoutedEventArgs e)
+        {
+            if (!_active) return;
+            if (ReferenceEquals(sender, WorkspaceChangelog))
+            {
+                if ((_detailsId ?? _moduleId) is { } id)
+                    ModuleChangelogWindow.ShowFor(this, id, ModuleTitle.Text);
+            }
+            else if (sender is Button { DataContext: PluginRow row })
+                ModuleChangelogWindow.ShowFor(this, row.Id, row.Name);
+        }
+
         private void OpenDestination_Click(object sender, RoutedEventArgs e)
         {
             if (!_active || sender is not Button { DataContext: PluginRow row } || TryOpenDestination(row)) return;
@@ -253,6 +266,7 @@ namespace SoulLink.Views
             CloseModule();
             _detailsId = row.Id;
             ModuleTitle.Text = row.Name;
+            AutomationProperties.SetName(WorkspaceChangelog, row.ChangelogActionName);
             RepositoryCards.Visibility = ModuleContent.Visibility = Visibility.Collapsed;
             ModuleDetails.DataContext = row;
             ModuleDetails.Visibility = ModuleWorkspace.Visibility = Visibility.Visible;
@@ -271,10 +285,16 @@ namespace SoulLink.Views
 
         internal bool OpenModule(string id, string name)
         {
-            if (!_active || DesktopPlugins.GetActive(id) == null) return false;
+            if (!_active || DesktopPlugins.GetActive(id) is not { } plugin) return false;
             CloseModule();
             _moduleId = id;
             ModuleTitle.Text = name;
+            AutomationProperties.SetName(WorkspaceChangelog, $"{name}更新日志");
+            if (plugin is IFlowNotificationChannel)
+            {
+                ModuleTitle.SetResourceReference(TextBlock.BackgroundProperty, "ModuleSettingsHeaderSurface");
+                ModuleTitle.HorizontalAlignment = HorizontalAlignment.Left;
+            }
             RepositoryCards.Visibility = Visibility.Collapsed;
             ModuleWorkspace.Visibility = Visibility.Visible;
             SetOperationStatus(null);
@@ -285,11 +305,24 @@ namespace SoulLink.Views
 
         private void Close_Click(object sender, RoutedEventArgs e) => CloseModule(restoreFocus: true);
 
+        internal void ShowModuleCard(string? id)
+        {
+            if (!_active) return;
+            CloseModule();
+            _returnFocus = null;
+            var module = DesktopPlugins.Snapshot().FirstOrDefault(item => item.Id == id);
+            if (module != null) _category = CategoryFor(module);
+            RefreshSnapshot();
+            RestoreListFocus(module == null ? null : (module.Id, "CardOpenButton"));
+        }
+
         private void CloseModule(bool restoreFocus = false)
         {
             var focus = _returnFocus;
             if (focus == null && (_detailsId ?? _moduleId) is { } id) focus = (id, "CardOpenButton");
             _detailsId = null;
+            ModuleTitle.ClearValue(TextBlock.BackgroundProperty);
+            ModuleTitle.ClearValue(HorizontalAlignmentProperty);
             ModuleDetails.DataContext = null;
             ModuleDetails.Visibility = Visibility.Collapsed;
             ModuleContent.Visibility = Visibility.Visible;
@@ -317,7 +350,11 @@ namespace SoulLink.Views
                     var button = container.ContentTemplate?.FindName(key.ButtonName, container) as Button;
                     if (button is not { IsVisible: true, IsEnabled: true })
                         button = container.ContentTemplate?.FindName("CardOpenButton", container) as Button;
-                    if (button?.Focus() == true) return;
+                    if (button?.Focus() == true)
+                    {
+                        button.BringIntoView();
+                        return;
+                    }
                 }
                 _categoryTabs.First(tab => (string)tab.Tag == _category).Focus();
             }, DispatcherPriority.Loaded);
@@ -585,6 +622,7 @@ namespace SoulLink.Views
             public string DestinationText => DesktopModuleEntries.OpensSettingsDirectly(plugin) ? "打开设置" : "前往功能";
             public string AuthorLabel => string.IsNullOrEmpty(plugin.Author) ? "历史版本未提供作者署名" : "作者 · " + plugin.Author;
             public string AuthorActionName => Name + "，" + AuthorLabel + "，查看签名详情";
+            public string ChangelogActionName => Name + "更新日志";
             public string? Fingerprint => plugin.AuthorFingerprint;
             public bool HasFingerprint => !string.IsNullOrEmpty(Fingerprint);
             public string FingerprintLabel => plugin.IsCommunity ? "作者公钥指纹（SHA-256）" : "官方发布公钥指纹（SHA-256）";

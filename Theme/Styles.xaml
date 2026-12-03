@@ -37,6 +37,17 @@
         </Setter>
     </Style>
 
+    <Style x:Key="TabKeyboardFocusVisual" TargetType="Control">
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Control">
+                    <Border Style="{StaticResource KeyboardFocusCue}" Margin="1,1,7,4" CornerRadius="6"
+                            BorderThickness="2" BorderBrush="{DynamicResource DesktopAccent}" />
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <!-- ════════════ 色板 ════════════ -->
     <Color x:Key="Bg0">#FF05060C</Color>
     <Color x:Key="Bg1">#FF0B0F22</Color>
@@ -55,6 +66,11 @@
     <SolidColorBrush x:Key="CyanBrush" Color="#FF4FE3FF" />
     <SolidColorBrush x:Key="VioletBrush" Color="#FF8B6BFF" />
     <SolidColorBrush x:Key="MintBrush" Color="#FF41F0C0" />
+    <SolidColorBrush x:Key="ModuleUpdateTint" Color="#2141F0C0" />
+    <SolidColorBrush x:Key="ModuleDisableBrush" Color="#FFFFD65D" />
+    <SolidColorBrush x:Key="ModuleDisableTint" Color="#21FFD65D" />
+    <SolidColorBrush x:Key="ModuleDeleteBrush" Color="#FFFF8178" />
+    <SolidColorBrush x:Key="ModuleDeleteTint" Color="#21FF8178" />
     <SolidColorBrush x:Key="AmberBrush" Color="#FFFFC46B" />
     <SolidColorBrush x:Key="RoseBrush" Color="#FFFF6B8B" />
     <SolidColorBrush x:Key="MagentaBrush" Color="#FFFF5FD2" />
@@ -192,18 +208,21 @@
         <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="BorderBrush" Value="{DynamicResource StrokeMid}" />
-        <Setter Property="Margin" Value="0,0,6,3" />
+        <Setter Property="FocusVisualStyle" Value="{StaticResource TabKeyboardFocusVisual}" />
         <Setter Property="Padding" Value="12,7" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="TabItem">
-                    <Border x:Name="Plate" CornerRadius="7" BorderThickness="1"
-                            BorderBrush="{TemplateBinding BorderBrush}" Background="{TemplateBinding Background}"
-                            Padding="{TemplateBinding Padding}">
-                        <ContentPresenter ContentSource="Header" RecognizesAccessKey="True"
-                                          HorizontalAlignment="Center" VerticalAlignment="Center" />
-                    </Border>
+                    <!-- TabPanel excludes TabItem margins when it allocates the header's slot. -->
+                    <Grid>
+                        <Border x:Name="Plate" Margin="0,0,6,3" CornerRadius="7" BorderThickness="1"
+                                BorderBrush="{TemplateBinding BorderBrush}" Background="{TemplateBinding Background}"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter ContentSource="Header" RecognizesAccessKey="True"
+                                              HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                    </Grid>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="Plate" Property="Background" Value="{DynamicResource HoverFill}" />
@@ -281,6 +300,8 @@
     <SolidColorBrush x:Key="NavBackground" Color="#F20A1020" />
     <SolidColorBrush x:Key="PanelBackground" Color="#18FFFFFF" />
     <SolidColorBrush x:Key="FieldBackground" Color="#260A1226" />
+    <SolidColorBrush x:Key="ModuleSettingsSurface" Color="#A015292E" />
+    <SolidColorBrush x:Key="ModuleSettingsHeaderSurface" Color="Transparent" />
     <SolidColorBrush x:Key="WindowBackground" Color="#FF090919" />
     <SolidColorBrush x:Key="DialogUnderlay" Color="#FF090919" />
     <!-- 菜单、弹窗、输入区与交互状态都由 ThemeManager 同时切换，避免亮色模式露出深色硬编码。 -->
@@ -1359,20 +1380,23 @@
                                       ContentTemplateSelector="{TemplateBinding HeaderTemplateSelector}"
                                       ContentStringFormat="{TemplateBinding HeaderStringFormat}"
                                       Foreground="{TemplateBinding Foreground}" Padding="{TemplateBinding Padding}" Cursor="Hand"
+                                      Background="{TemplateBinding Background}"
                                       IsChecked="{Binding IsExpanded, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
                             <ToggleButton.Template>
                                 <ControlTemplate TargetType="ToggleButton">
-                                    <Border x:Name="Surface" CornerRadius="6" Padding="{TemplateBinding Padding}"
-                                            Background="{DynamicResource ButtonBackground}" BorderBrush="{DynamicResource ButtonBorder}"
-                                            BorderThickness="1">
-                                        <DockPanel>
-                                            <Path x:Name="Chevron" DockPanel.Dock="Left" Margin="0,0,9,0"
-                                                  Data="M 0,0 L 4,4 L 0,8" Stroke="{DynamicResource DesktopAccent}"
-                                                  StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
-                                                  VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5" />
-                                            <ContentPresenter VerticalAlignment="Center" RecognizesAccessKey="True"
-                                                              TextElement.Foreground="{TemplateBinding Foreground}" />
-                                        </DockPanel>
+                                    <Border Background="{TemplateBinding Background}" CornerRadius="6">
+                                        <Border x:Name="Surface" CornerRadius="6" Padding="{TemplateBinding Padding}"
+                                                Background="{DynamicResource ButtonBackground}" BorderBrush="{DynamicResource ButtonBorder}"
+                                                BorderThickness="1">
+                                            <DockPanel>
+                                                <Path x:Name="Chevron" DockPanel.Dock="Left" Margin="0,0,9,0"
+                                                      Data="M 0,0 L 4,4 L 0,8" Stroke="{DynamicResource DesktopAccent}"
+                                                      StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                                      VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5" />
+                                                <ContentPresenter VerticalAlignment="Center" RecognizesAccessKey="True"
+                                                                  TextElement.Foreground="{TemplateBinding Foreground}" />
+                                            </DockPanel>
+                                        </Border>
                                     </Border>
                                     <ControlTemplate.Triggers>
                                         <Trigger Property="IsChecked" Value="True">

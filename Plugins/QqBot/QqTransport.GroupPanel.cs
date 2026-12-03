@@ -13,22 +13,52 @@ internal sealed partial class QqTransport
     private const int MaxPanelItems = 20;
     private const int MaxPanelPages = 20;
     private const string GroupPanelPrefix = "SoulLink group shortcuts v1:";
+    private static readonly (string Command, string Description) GroupHelpShortcut = ("菜单", "查看群绑定和可用操作");
+    private static readonly (string Command, string Description) GroupIdShortcut = ("我的ID", "查看本人群成员标识");
+    private static readonly (string Command, string Description) GroupScreenshotShortcut = ("截图到本群", "把当前会话画面发到群聊");
+    private static readonly (string Command, string Description) GroupActionsShortcut = ("快捷动作", "查看可以执行的动作");
+    private static readonly (string Command, string Description) GroupRdpShortcut = ("RDP", "展开启动重启和注销");
+    private static readonly (string Command, string Description) GroupScopedStatusShortcut = ("当前会话", "查看会话在线状态");
     private static readonly (string Command, string Description)[] GlobalGroupShortcuts =
+    [
+        GroupHelpShortcut,
+        ("选会话", "查看并选择获准的会话"),
+        ("当前会话", "查看已选会话状态"),
+        GroupScreenshotShortcut,
+        GroupActionsShortcut,
+        GroupRdpShortcut,
+        GroupIdShortcut,
+    ];
+    private static readonly (string Command, string Description)[] SessionGroupShortcuts =
+    [
+        GroupHelpShortcut,
+        GroupScopedStatusShortcut,
+        GroupScreenshotShortcut,
+        GroupActionsShortcut,
+        GroupRdpShortcut,
+        GroupIdShortcut,
+    ];
+    private static readonly (string Command, string Description)[] PrimaryGroupShortcuts =
+        [GroupHelpShortcut, GroupScopedStatusShortcut, GroupScreenshotShortcut, GroupActionsShortcut, GroupIdShortcut];
+    private static readonly (string Command, string Description)[] LegacyGroupShortcuts =
     [
         ("我的ID", "查看机器人用户标识"),
         ("启动RDP", "选择需要启动的会话"),
         ("注销RDP", "选择会话并确认注销"),
-    ];
-    private static readonly (string Command, string Description)[] SessionGroupShortcuts =
-    [
-        GlobalGroupShortcuts[0],
+        ("重启RDP", "选择会话，确认后注销再登录"),
         ("当前会话", "查看本机器人绑定的会话"),
         ("启动本会话", "启动本机器人绑定的会话"),
         ("注销本会话", "确认后注销本机器人绑定的会话"),
+        ("重启本会话", "确认后注销并重新登录本会话"),
+        ("启动RDP", "选会话后启动"),
+        ("重启RDP", "选会话后确认重登"),
+        ("注销RDP", "选会话后确认注销"),
+        ("启动本会话", "连接已指定的会话"),
+        ("重启本会话", "确认后注销并重登"),
+        ("注销本会话", "确认后退出会话"),
     ];
-    private static readonly (string Command, string Description)[] PrimaryGroupShortcuts = [GlobalGroupShortcuts[0]];
     private static readonly (string Command, string Description)[] KnownGroupShortcuts =
-        GlobalGroupShortcuts.Union(SessionGroupShortcuts).ToArray();
+        GlobalGroupShortcuts.Union(SessionGroupShortcuts).Union(LegacyGroupShortcuts).ToArray();
 
     internal async Task<bool> SyncGroupPanelAsync(string groupOpenId, CancellationToken ct, Func<bool>? authorized = null,
         QqShortcutScope scope = QqShortcutScope.Global)
@@ -83,7 +113,13 @@ internal sealed partial class QqTransport
         {
             using var result = await ApiAsync(HttpMethod.Get, path, null, "读取 QQ 群指令面板", ct, authorized).ConfigureAwait(false);
             var response = result.RootElement;
-            if (Member(response, "records") is not { ValueKind: JsonValueKind.Array } records)
+            var records = Member(response, "records");
+            string? next = String(response, "next_cursor");
+            var isEnd = Member(response, "is_end").ValueKind;
+            // QQ omits the records property when the server returns an empty final page.
+            if (records.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null && isEnd == JsonValueKind.True && string.IsNullOrEmpty(next))
+                return found;
+            if (records.ValueKind != JsonValueKind.Array)
                 throw new InvalidDataException("QQ 未返回完整的指令面板列表。");
             foreach (var record in records.EnumerateArray())
             {
@@ -95,8 +131,6 @@ internal sealed partial class QqTransport
                 found = id;
             }
 
-            string? next = String(response, "next_cursor");
-            var isEnd = Member(response, "is_end").ValueKind;
             if (isEnd == JsonValueKind.True && string.IsNullOrEmpty(next)) return found;
             if (isEnd != JsonValueKind.False || next is not { Length: > 0 and <= 512 } || !cursors.Add(next))
                 throw new InvalidDataException("QQ 指令面板分页信息无效，未改动任何面板。");
@@ -126,22 +160,28 @@ internal sealed partial class QqTransport
     {
         var panel = original.DeepClone().AsObject();
         var items = panel["items"]!.AsArray();
-        var missing = new List<(string Command, string Description)>();
+        var managed = new List<JsonNode>();
+        bool IsManaged(JsonNode? node) => node is JsonObject item && Text(item, "type") == "command" &&
+            KnownGroupShortcuts.Any(command => Name(item) == command.Command && Text(item, "desc") == command.Description);
         foreach (var command in shortcuts)
         {
             var found = items.Where(item => Name(item) == command.Command).ToArray();
-            if (found.Length == 0) missing.Add(command);
-            else if (found is not [JsonObject item] || Text(item, "type") != "command")
+            if (found.Length == 0) managed.Add(GroupShortcut(command));
+            else if (found is [JsonObject item] && Text(item, "type") == "command")
+            {
+                var entry = item.DeepClone();
+                if (IsManaged(item)) entry["desc"] = command.Description;
+                managed.Add(entry);
+            }
+            else
                 throw new InvalidOperationException("QQ 群指令面板中已有同名元素，请检查现有配置。");
         }
-        var retired = KnownGroupShortcuts.Except(shortcuts).ToArray();
-        var removed = items.OfType<JsonObject>().Where(item => Text(item, "type") == "command" &&
-            retired.Any(command => Name(item) == command.Command && Text(item, "desc") == command.Description)).ToArray();
-        if (missing.Count == 0 && removed.Length == 0) return null;
-        if (items.Count - removed.Length + missing.Count > MaxPanelItems)
+        var customItems = items.Where(item => !IsManaged(item) && !shortcuts.Any(command => Name(item) == command.Command));
+        var ordered = new JsonArray(managed.Concat(customItems.Select(item => item!.DeepClone())).ToArray());
+        if (ordered.Count > MaxPanelItems)
             throw new InvalidOperationException("QQ 群指令面板最多 20 项，请整理现有面板后重试。");
-        foreach (var item in removed) items.Remove(item);
-        foreach (var command in missing) items.Add(GroupShortcut(command));
+        if (JsonNode.DeepEquals(items, ordered)) return null;
+        panel["items"] = ordered;
         return panel;
     }
 

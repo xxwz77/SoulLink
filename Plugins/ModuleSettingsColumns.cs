@@ -54,6 +54,17 @@ internal sealed class ModuleSettingsColumns : Panel
     private static double GetGuideWidth(double width) =>
         double.IsFinite(width) && width >= SplitWidth ? Math.Min(360, width * 0.36) : 0;
 
+    internal static Border CreateCard(FrameworkElement content)
+    {
+        var card = new Border { Child = content };
+        card.SetResourceReference(FrameworkElement.StyleProperty, "DesktopCard");
+        const string background = "ModuleSettingsSurface";
+        // Older desktop hosts only provide the shared form surface.
+        card.SetResourceReference(Border.BackgroundProperty,
+            Application.Current?.TryFindResource(background) == null ? "FieldBackground" : background);
+        return card;
+    }
+
     internal static Border CreateGuide(string title, params (string Heading, string Body)[] steps)
     {
         var panel = new StackPanel();
@@ -67,9 +78,7 @@ internal sealed class ModuleSettingsColumns : Panel
             panel.Children.Add(label);
             panel.Children.Add(Text(step.Body, "TextSecondary", 13, FontWeights.Normal));
         }
-        var card = new Border { Child = panel };
-        card.SetResourceReference(StyleProperty, "DesktopCard");
-        return card;
+        return CreateCard(panel);
     }
 
     private static TextBlock Text(string text, string foreground, double size, FontWeight weight)

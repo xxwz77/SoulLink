@@ -114,146 +114,117 @@
       </StackPanel>
      </Border>
 
-     <Grid Margin="0,10,0,0">
+     <TextBlock Text="会话代理就绪后，自动化和 QQ 可按需截图，无需勾选屏幕录制或网页远控。"
+                Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="2,2,0,0" />
+
+     <Grid x:Name="VideoSettingsGrid" Margin="0,8,0,0">
+      <Grid.Resources>
+       <Style x:Key="VideoSettingLabel" TargetType="TextBlock" BasedOn="{StaticResource Label}">
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Margin" Value="0,0,8,0" />
+        <Setter Property="TextWrapping" Value="Wrap" />
+       </Style>
+       <Style x:Key="VideoSettingChoice" TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
+        <Setter Property="MinHeight" Value="32" />
+        <Setter Property="Padding" Value="12,6" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+       </Style>
+       <Style x:Key="VideoSettingValue" TargetType="TextBlock" BasedOn="{StaticResource Mono}">
+        <Setter Property="Foreground" Value="{DynamicResource CyanBrush}" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Margin" Value="10,0,0,0" />
+       </Style>
+      </Grid.Resources>
       <Grid.ColumnDefinitions>
        <ColumnDefinition Width="*" />
-       <ColumnDefinition Width="Auto" />
+       <ColumnDefinition Width="2*" MaxWidth="300" />
+       <ColumnDefinition Width="Auto" MinWidth="65" />
       </Grid.ColumnDefinitions>
-      <TextBlock Grid.Column="0" Text="录像帧率（无人观看）" Style="{StaticResource Label}" VerticalAlignment="Center"
-                 ToolTip="越高越流畅、占用越多。挂机看操作 10fps 通常够用。" />
-      <ComboBox Grid.Column="1" x:Name="RecordFpsCombo" Width="140" Height="30"
-                SelectionChanged="RecordFps_Changed">
+      <Grid.RowDefinitions>
+       <RowDefinition Height="Auto" MinHeight="42" />
+       <RowDefinition Height="Auto" MinHeight="42" />
+       <RowDefinition Height="Auto" MinHeight="42" />
+       <RowDefinition Height="Auto" MinHeight="42" />
+       <RowDefinition Height="Auto" MinHeight="42" />
+       <RowDefinition Height="Auto" MinHeight="42" />
+       <RowDefinition Height="Auto" MinHeight="42" />
+       <RowDefinition Height="Auto" MinHeight="42" />
+      </Grid.RowDefinitions>
+
+      <TextBlock x:Name="RecordFpsLabel" Text="录像帧率" Style="{StaticResource VideoSettingLabel}"
+                 ToolTip="无人观看时的录像帧率。越高越流畅、占用越多，挂机时 10 帧/秒通常够用。" />
+      <ComboBox Grid.Column="1" x:Name="RecordFpsCombo" Style="{StaticResource VideoSettingChoice}"
+                AutomationProperties.LabeledBy="{Binding ElementName=RecordFpsLabel}" SelectionChanged="RecordFps_Changed">
        <ComboBoxItem Content="5 帧/秒（省资源）" Tag="5" />
        <ComboBoxItem Content="10 帧/秒" Tag="10" />
        <ComboBoxItem Content="15 帧/秒（推荐）" Tag="15" />
        <ComboBoxItem Content="15 帧/秒" Tag="15" />
       </ComboBox>
-     </Grid>
 
-     <Grid Margin="0,10,0,0">
-      <Grid.ColumnDefinitions>
-       <ColumnDefinition Width="*" />
-       <ColumnDefinition Width="Auto" />
-      </Grid.ColumnDefinitions>
-      <TextBlock Grid.Column="0" Text="直播帧率（有人观看）" Style="{StaticResource Label}" VerticalAlignment="Center"
-                 ToolTip="有人观看时的采集编码频率，与录像帧率独立。" />
-            <StackPanel Grid.Column="1" Orientation="Horizontal">
-       <Slider x:Name="StreamFpsSlider" Style="{StaticResource GlassSlider}"
-               Minimum="15" Maximum="120" TickFrequency="5" SmallChange="5" LargeChange="15"
-               Width="180" VerticalAlignment="Center" IsSnapToTickEnabled="True"
-               ValueChanged="StreamFpsSlider_Changed" />
-       <TextBlock x:Name="StreamFpsText" Text="30 帧/秒" Style="{StaticResource Mono}"
-                  Foreground="{DynamicResource CyanBrush}" VerticalAlignment="Center" Margin="8,0,0,0" Width="70" />
-      </StackPanel>
-     </Grid>
+      <TextBlock Grid.Row="1" x:Name="StreamFpsLabel" Text="直播帧率" Style="{StaticResource VideoSettingLabel}"
+                 ToolTip="有人观看网页远控时的直播帧率，与录像帧率独立。" />
+      <Slider Grid.Row="1" Grid.Column="1" x:Name="StreamFpsSlider" Style="{StaticResource GlassSlider}"
+              AutomationProperties.LabeledBy="{Binding ElementName=StreamFpsLabel}"
+              Minimum="15" Maximum="120" TickFrequency="5" SmallChange="5" LargeChange="15"
+              IsSnapToTickEnabled="True" ValueChanged="StreamFpsSlider_Changed" />
+      <TextBlock Grid.Row="1" Grid.Column="2" x:Name="StreamFpsText" Text="30 帧/秒" Style="{StaticResource VideoSettingValue}" />
 
-     <Grid Margin="0,10,0,0">
-      <Grid.ColumnDefinitions>
-       <ColumnDefinition Width="*" />
-       <ColumnDefinition Width="Auto" />
-      </Grid.ColumnDefinitions>
-      <TextBlock Grid.Column="0" Text="画质" Style="{StaticResource Label}" VerticalAlignment="Center"
+      <TextBlock Grid.Row="2" x:Name="RecordQualityLabel" Text="画质" Style="{StaticResource VideoSettingLabel}"
                  ToolTip="越高越清晰，单帧体积也越大。" />
-      <ComboBox Grid.Column="1" x:Name="RecordQualityCombo" Width="140" Height="30"
-                SelectionChanged="RecordQuality_Changed">
+      <ComboBox Grid.Row="2" Grid.Column="1" x:Name="RecordQualityCombo" Style="{StaticResource VideoSettingChoice}"
+                AutomationProperties.LabeledBy="{Binding ElementName=RecordQualityLabel}" SelectionChanged="RecordQuality_Changed">
        <ComboBoxItem Content="标准（60）" Tag="60" />
        <ComboBoxItem Content="清晰（75）" Tag="75" />
        <ComboBoxItem Content="高清晰（90）" Tag="90" />
       </ComboBox>
-     </Grid>
 
-     <Grid Margin="0,10,0,0">
-      <Grid.ColumnDefinitions>
-       <ColumnDefinition Width="*" />
-       <ColumnDefinition Width="Auto" />
-      </Grid.ColumnDefinitions>
-      <TextBlock Grid.Column="0" Text="保留时长" Style="{StaticResource Label}" VerticalAlignment="Center"
+      <TextBlock Grid.Row="3" x:Name="RecordKeepLabel" Text="保留时长" Style="{StaticResource VideoSettingLabel}"
                  ToolTip="环形缓冲只保留最近这么多秒，更早的帧自动丢弃。保存时才写入磁盘。" />
-      <StackPanel Grid.Column="1" Orientation="Horizontal">
-       <TextBox x:Name="RecordKeepBox" Width="60" Height="30" Style="{StaticResource GlassTextBox}"
-                Padding="8,0,8,0" FontSize="12" VerticalContentAlignment="Center"
-                TextChanged="RecordKeep_Changed" Text="30" />
-       <TextBlock Text="秒" Style="{StaticResource Label}" VerticalAlignment="Center" Margin="6,0,0,0" />
-      </StackPanel>
-     </Grid>
+      <TextBox Grid.Row="3" Grid.Column="1" x:Name="RecordKeepBox" Height="32" Style="{StaticResource GlassTextBox}"
+               AutomationProperties.LabeledBy="{Binding ElementName=RecordKeepLabel}" AutomationProperties.HelpText="单位为秒"
+               Padding="8,0,8,0" FontSize="12" VerticalAlignment="Center" VerticalContentAlignment="Center"
+               TextChanged="RecordKeep_Changed" Text="30" />
+      <TextBlock Grid.Row="3" Grid.Column="2" Text="秒" Style="{StaticResource VideoSettingValue}" />
 
-     <!-- ★ 2026-11-22：抓屏方式（对应 AppSettings.CaptureMode）
-           之前只存在于配置字段、没有界面入口，用户无法切换 WGC。
-           WGC 是 GPU 抓屏（实测 2~8ms），BitLlt 是 GDI（17~34ms），差 4~10 倍。 -->
-     <Grid Margin="0,10,0,0">
-      <Grid.ColumnDefinitions>
-       <ColumnDefinition Width="*" />
-       <ColumnDefinition Width="Auto" />
-      </Grid.ColumnDefinitions>
-      <TextBlock Grid.Column="0" Text="抓屏方式" Style="{StaticResource Label}" VerticalAlignment="Center"
+      <TextBlock Grid.Row="4" x:Name="CaptureModeLabel" Text="抓屏方式" Style="{StaticResource VideoSettingLabel}"
                  ToolTip="自动：按 DXGI-DDA→WGC→BitBlt 顺序实际探测并降级；也可显式指定后端。切换不中断正在观看的直播连接。" />
-      <ComboBox Grid.Column="1" x:Name="CaptureModeCombo" Width="140" Height="30"
-                SelectionChanged="CaptureMode_Changed">
+      <ComboBox Grid.Row="4" Grid.Column="1" x:Name="CaptureModeCombo" Style="{StaticResource VideoSettingChoice}"
+                AutomationProperties.LabeledBy="{Binding ElementName=CaptureModeLabel}" SelectionChanged="CaptureMode_Changed">
        <ComboBoxItem Content="自动（推荐）" Tag="0" />
        <ComboBoxItem Content="DXGI-DDA" Tag="1" />
        <ComboBoxItem Content="WGC" Tag="2" />
        <ComboBoxItem Content="兼容模式（慢）" Tag="3" />
       </ComboBox>
-     </Grid>
 
-     <!-- ★ 2026-11-22：视频码率（对应 AppSettings.VideoBitrateKbps）
-          只在 H.264 直播/录像启用时生效；JPEG 模式忽略此项。 -->
-     <Grid Margin="0,10,0,0">
-      <Grid.ColumnDefinitions>
-       <ColumnDefinition Width="*" />
-       <ColumnDefinition Width="Auto" />
-      </Grid.ColumnDefinitions>
-      <TextBlock Grid.Column="0" Text="视频码率" Style="{StaticResource Label}" VerticalAlignment="Center"
+      <TextBlock Grid.Row="5" x:Name="BitrateLabel" Text="视频码率" Style="{StaticResource VideoSettingLabel}"
                  ToolTip="H.264 直播/录像的码率。8 Mbps 约合每小时 3.6 GB；静态挂机画面 4 Mbps 就够，打斗场景建议 15 Mbps。" />
-            <StackPanel Grid.Column="1" Orientation="Horizontal">
-       <Slider x:Name="BitrateSlider" Style="{StaticResource GlassSlider}"
-               Minimum="1" Maximum="500" TickFrequency="1" SmallChange="1" LargeChange="50"
-               Width="180" VerticalAlignment="Center" IsSnapToTickEnabled="True"
-               ValueChanged="BitrateSlider_Changed" />
-       <TextBlock x:Name="BitrateText" Text="8 Mbps" Style="{StaticResource Mono}"
-                  Foreground="{DynamicResource CyanBrush}" VerticalAlignment="Center" Margin="8,0,0,0" Width="70" />
-      </StackPanel>
+      <Slider Grid.Row="5" Grid.Column="1" x:Name="BitrateSlider" Style="{StaticResource GlassSlider}"
+              AutomationProperties.LabeledBy="{Binding ElementName=BitrateLabel}"
+              Minimum="1" Maximum="500" TickFrequency="1" SmallChange="1" LargeChange="50"
+              IsSnapToTickEnabled="True" ValueChanged="BitrateSlider_Changed" />
+      <TextBlock Grid.Row="5" Grid.Column="2" x:Name="BitrateText" Text="8 Mbps" Style="{StaticResource VideoSettingValue}" />
+
+      <TextBlock Grid.Row="6" x:Name="NvencPresetLabel" Text="NVENC 编码预设" Style="{StaticResource VideoSettingLabel}"
+                 ToolTip="P1 最快画质最低，P7 最慢画质最高。默认 P3 均衡。只对 NVIDIA 显卡硬编生效。" />
+      <ComboBox Grid.Row="6" Grid.Column="1" x:Name="NvencPresetCombo" Style="{StaticResource VideoSettingChoice}"
+                AutomationProperties.LabeledBy="{Binding ElementName=NvencPresetLabel}" SelectionChanged="NvencPreset_Changed">
+       <ComboBoxItem Content="P1（最快）" Tag="1" />
+       <ComboBoxItem Content="P2" Tag="2" />
+       <ComboBoxItem Content="P3（均衡）" Tag="3" />
+       <ComboBoxItem Content="P4" Tag="4" />
+       <ComboBoxItem Content="P5" Tag="5" />
+       <ComboBoxItem Content="P6" Tag="6" />
+       <ComboBoxItem Content="P7（最高画质）" Tag="7" />
+      </ComboBox>
+
+      <TextBlock Grid.Row="7" x:Name="VbvIncreaseLabel" Text="关键帧缓冲上调" Style="{StaticResource VideoSettingLabel}"
+                 ToolTip="关键帧（IDR）比普通帧更大，上调缓冲让关键帧画质更好。0% = 关键帧压缩最强、体积最小；拉高则画质更好但首屏/重同步更慢。" />
+      <Slider Grid.Row="7" Grid.Column="1" x:Name="VbvIncreaseSlider" Style="{StaticResource GlassSlider}"
+              AutomationProperties.LabeledBy="{Binding ElementName=VbvIncreaseLabel}"
+              Minimum="0" Maximum="200" TickFrequency="10" SmallChange="10" LargeChange="50"
+              IsSnapToTickEnabled="True" ValueChanged="VbvIncreaseSlider_Changed" />
+      <TextBlock Grid.Row="7" Grid.Column="2" x:Name="VbvIncreaseText" Text="0%" Style="{StaticResource VideoSettingValue}" />
      </Grid>
-
-     <!-- ★ 说明文字：把选择的实际含义用数字讲清楚（用户诉求：让人好判断） -->
-      <!-- ★ 2026-11-23：NVENC 编码器预设（对应 AppSettings.NvencPreset）
-           只对 NVENC SDK 直通（NvencSdkEncoder）生效；软编/MF 路径忽略。 -->
-      <Grid Margin="0,10,0,0">
-       <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="*" />
-        <ColumnDefinition Width="Auto" />
-       </Grid.ColumnDefinitions>
-       <TextBlock Grid.Column="0" Text="NVENC 编码预设" Style="{StaticResource Label}" VerticalAlignment="Center"
-                  ToolTip="P1 最快画质最低，P7 最慢画质最高。默认 P3 均衡。只对 NVIDIA 显卡硬编生效。" />
-       <ComboBox Grid.Column="1" x:Name="NvencPresetCombo" Width="140" Height="30"
-                 SelectionChanged="NvencPreset_Changed">
-        <ComboBoxItem Content="P1（最快）" Tag="1" />
-        <ComboBoxItem Content="P2" Tag="2" />
-        <ComboBoxItem Content="P3（均衡）" Tag="3" />
-        <ComboBoxItem Content="P4" Tag="4" />
-        <ComboBoxItem Content="P5" Tag="5" />
-        <ComboBoxItem Content="P6" Tag="6" />
-        <ComboBoxItem Content="P7（最慢·最高画质）" Tag="7" />
-       </ComboBox>
-      </Grid>
-
-      <!-- ★ 2026-11-23：关键帧缓冲上调%（对应 AppSettings.VbvBufferIncreasePercent，Sunshine vbv_percentage_increase） -->
-      <Grid Margin="0,10,0,0">
-       <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="*" />
-        <ColumnDefinition Width="Auto" />
-       </Grid.ColumnDefinitions>
-       <TextBlock Grid.Column="0" Text="关键帧缓冲上调" Style="{StaticResource Label}" VerticalAlignment="Center"
-                  ToolTip="关键帧（IDR）比普通帧更大，上调缓冲让关键帧画质更好。0% = 关键帧压缩最强、体积最小；拉高则画质更好但首屏/重同步更慢。" />
-       <StackPanel Grid.Column="1" Orientation="Horizontal">
-        <Slider x:Name="VbvIncreaseSlider" Style="{StaticResource GlassSlider}"
-                Minimum="0" Maximum="200" TickFrequency="10" SmallChange="10" LargeChange="50"
-                Width="180" VerticalAlignment="Center" IsSnapToTickEnabled="True"
-                ValueChanged="VbvIncreaseSlider_Changed" />
-        <TextBlock x:Name="VbvIncreaseText" Text="0%" Style="{StaticResource Mono}"
-                   Foreground="{DynamicResource CyanBrush}" VerticalAlignment="Center" Margin="8,0,0,0" Width="50" />
-       </StackPanel>
-      </Grid>
 
       <TextBlock x:Name="VideoHintText" Style="{StaticResource Caption}"
                 TextWrapping="Wrap" Margin="0,10,0,0"
