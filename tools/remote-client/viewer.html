@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>SoulLink 远程画面</title>
+<style>
+html,body { width:100%;height:100%;margin:0;overflow:hidden;background:#10101a;color:#f4effc;font:15px 'Microsoft YaHei UI',sans-serif }
+main { display:grid;place-items:center;width:100%;height:100% }
+canvas { position:absolute;inset:0;width:100%;height:100%;object-fit:contain;outline:0;touch-action:none }
+#capture-hint { position:absolute;bottom:24px;max-width:calc(100% - 40px);padding:8px 12px;background:#22192dde;border-radius:8px;pointer-events:none }
+#remote-cursor { position:absolute;left:0;top:0;width:13px;height:18px;pointer-events:none;filter:drop-shadow(1px 1px 1px #000); }
+#remote-cursor::before { content:"";display:block;width:100%;height:100%;background:#fff;clip-path:polygon(0 0,100% 67%,52% 68%,69% 94%,50% 100%,33% 73%,0 94%); }
+[hidden] { display:none }
+</style>
+</head>
+<body>
+<main><span id="hint">等待连接</span><canvas id="view" hidden tabindex="0" aria-label="远程画面"></canvas><span id="capture-hint" hidden>点击画面捕获鼠键</span><span id="remote-cursor" hidden></span></main>
+<script>
+"use strict";
+const view = document.getElementById("view");
+const hint = document.getElementById("hint");
+const captureHint = document.getElementById("capture-hint");
+const cursor = document.getElementById("remote-cursor");
+const paint = view.getContext("2d", { alpha:false, desynchronized:true });
+const wire = window.chrome.webview;
+let generation = 0, controls = false, alive = false, shown = false;
+let decoder = null, sps = null, pps = null, timestamp = 0, needKey = true;
+let movementX = 0, movementY = 0, movementFrame = 0, capturePending = false;
+let game = false, desktopFocused = false, pendingPoint = null, pendingPress = null;
+let remoteCursor = null;
+let decoderPreference = "prefer-hardware";
+const buttons = new Set();
+const post = (type, payload) => wire.postMessage({ type, generation, payload });
+const send = (action, fields) => post("input", { action, x:-1, y:-1, ...fields });
+
+function stop() {
+    if (decoder && decoder.state !== "closed") decoder.close();
+    decoder = sps = pps = null;
+    buttons.clear();
+    timestamp = 0;
+    needKey = true;
+    shown = controls = alive = false;
+    decoderPreference = "prefer-hardware";
+    releaseCapture();
+    captureHint.hidden = true;
+    view.width = view.height = 1;
+    view.hidden = true;
+    hint.textContent = "等待连接";
+    hint.hidden = false;
+}
+
+function scan(bytes) {
+    const nals = [];
+    let start = -1, head = -1, zeros = 0;
+    for (let i = 0; i < bytes.length; i++) {
+        const byte = bytes[i];
+        if (byte === 0) { zeros++; continue; }
+        if (byte === 1 && zeros >= 2) {
+            const next = i - Math.min(3, zeros);
+            if (start >= 0 && head < next) nals.push({ start, head, end:next, type:bytes[head] & 31 });
+            start = next;
+            head = i + 1;
+        }
+        zeros = 0;
+    }
+    if (start >= 0 && head < bytes.length) nals.push({ start, head, end:bytes.length, type:bytes[head] & 31 });
+    return nals;
+}
+
+function attachDecoder(codec) {
+    const target = generation;
+    const instance = new VideoDecoder({
+        output(frame) {
+            try {
+                if (!alive || generation !== target || decoder !== instance) return;
+                if (frame.displayWidth !== view.width || frame.displayHeight !== view.height) {
+                    view.width = frame.displayWidth;
+                    view.height = frame.displayHeight;
+                    drawCursor(remoteCursor);
+                }
+                paint.drawImage(frame, 0, 0, view.width, view.height);
+                if (!shown) {
+                    shown = true;
+                    showCaptureHint();
+                    view.hidden = false;
+                    hint.hidden = true;
+                    view.focus();
+                    post("firstFrame");
+                }
+            } finally { frame.close(); }
+        },
+        error() {
+            if (alive && generation === target && decoder === instance) handleDecodeFailure();
+        }
+    });
+    decoder = instance;
+    try {
+        instance.configure({ codec, optimizeForLatency:true, hardwareAcceleration:decoderPreference });
+    } catch (error) {
+        if (!handleDecodeFailure()) return;
+        attachDecoder(codec);
+    }
+}
+
+function handleDecodeFailure() {
+    if (decoder && decoder.state !== "closed") decoder.close();
+    decoder = null;
+    needKey = true;
+    if (decoderPreference !== "prefer-hardware") {
+        post("videoError");
+        return false;
+    }
+    decoderPreference = "prefer-software";
+    return true;
+}
+
+function acceptFrame(encoded) {
+    const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+    const nals = scan(bytes);
+    const key = nals.some(nal => nal.type === 5);
+    const hasPicture = key || nals.some(nal => nal.type >= 1 && nal.type <= 4);
+    const sequence = nals.find(nal => nal.type === 7);
+    const picture = nals.find(nal => nal.type === 8);
+    if (sequence) sps = bytes.slice(sequence.start, sequence.end);
+    if (picture) pps = bytes.slice(picture.start, picture.end);
+    if (!hasPicture || !sps || !pps) return;
+    if (decoder && decoder.decodeQueueSize > 3) {
+        decoder.close();
+        decoder = null;
+        needKey = true;
+    }
+    if (needKey && !key) return;
+    if (!decoder) {
+        const header = scan(sps)[0]?.head;
+        if (header == null || sps.length < header + 4) return;
+        const codec = "avc1." + Array.from(sps.slice(header + 1, header + 4))
+            .map(byte => byte.toString(16).padStart(2, "0")).join("");
+        attachDecoder(codec);
+        if (!decoder) return;
+    }
+    let data = bytes;
+    if (key && (!sequence || !picture)) {
+        data = new Uint8Array(sps.length + pps.length + bytes.length);
+        data.set(sps, 0);
+        data.set(pps, sps.length);
+        data.set(bytes, sps.length + pps.length);
+    }
+    try { decoder.decode(new EncodedVideoChunk({ type:key ? "key" : "delta", timestamp:++timestamp * 16667, data })); }
+    catch { handleDecodeFailure(); return; }
+    needKey = false;
+}
+
+wire.addEventListener("message", ({ data }) => {
+    if (data.type === "start") {
+        stop();
+        generation = data.generation;
+        controls = data.control;
+        game = data.game === true;
+        alive = true;
+        hint.textContent = "等待远程画面…";
+    } else if (data.generation === generation && data.type === "mode") {
+        releaseCapture();
+        game = data.game === true;
+        showCaptureHint();
+    } else if (data.generation === generation && data.type === "cursor") {
+        drawCursor(data.payload);
+    } else if (data.generation === generation && data.type === "releaseCapture") {
+        releaseCapture();
+    } else if (data.generation === generation && data.type === "stop") {
+        stop();
+    } else if (alive && data.generation === generation && data.type === "frame") {
+        try { acceptFrame(data.payload); }
+        catch { post("videoError"); }
+        finally { post("received"); }
+    }
+});
+
+const active = () => alive && shown;
+const captured = () => document.pointerLockElement === view;
+function showCaptureHint() {
+    captureHint.hidden = !game || !active() || !controls || captured();
+}
+function flushMovement() {
+    if (movementFrame) cancelAnimationFrame(movementFrame);
+    movementFrame = 0;
+    const dx = Math.trunc(movementX), dy = Math.trunc(movementY);
+    movementX -= dx;
+    movementY -= dy;
+    if (captured() && active() && (dx || dy)) send("moverel", { dx, dy });
+    if (!game && active() && pendingPoint) send("move", pendingPoint);
+    pendingPoint = null;
+}
+function releaseCapture() {
+    if (movementFrame) cancelAnimationFrame(movementFrame);
+    movementFrame = movementX = movementY = 0;
+    pendingPoint = pendingPress = null;
+    remoteCursor = null;
+    cursor.hidden = true;
+    if (desktopFocused) {
+        desktopFocused = false;
+        post("captureChanged", false);
+    }
+    releaseHeld();
+    if (captured()) document.exitPointerLock();
+}
+function capture(press) {
+    if (captured() || capturePending || !active() || !controls) return;
+    capturePending = true;
+    pendingPress = press;
+    view.focus();
+    try {
+        const request = view.requestPointerLock();
+        if (request) void request.catch(() => {
+            capturePending = false;
+            pendingPress = null;
+            showCaptureHint();
+        });
+    } catch {
+        capturePending = false;
+        pendingPress = null;
+        showCaptureHint();
+    }
+}
+document.addEventListener("pointerlockchange", () => {
+    capturePending = false;
+    if (!captured()) releaseCapture();
+    else if (!game || !active()) releaseCapture();
+    else if (pendingPress) {
+        const { button, released, point } = pendingPress;
+        pendingPress = null;
+        drawCursor({ X:point.x, Y:point.y, Visible:true });
+        send("down", { ...point, button });
+        if (released) send("up", { button });
+        else buttons.add(button);
+    }
+    showCaptureHint();
+    post("captureChanged", captured());
+});
+document.addEventListener("pointerlockerror", () => {
+    capturePending = false;
+    pendingPress = null;
+    showCaptureHint();
+});
+view.addEventListener("blur", () => { if (alive) releaseCapture(); });
+function releaseHeld() {
+    if (buttons.size) send("releaseall");
+    buttons.clear();
+}
+
+function pictureRect() {
+    const box = view.getBoundingClientRect();
+    if (!box.width || !box.height) return null;
+    const scale = Math.min(box.width / view.width, box.height / view.height);
+    const w = view.width * scale, h = view.height * scale;
+    return { left:box.left+(box.width-w)/2, top:box.top+(box.height-h)/2, width:w, height:h };
+}
+function picturePoint(event, clamp = false) {
+    const box = pictureRect();
+    if (!box) return null;
+    const x = (event.clientX - box.left) / box.width, y = (event.clientY - box.top) / box.height;
+    if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) return null;
+    return { x:Math.max(0,Math.min(1,x)), y:Math.max(0,Math.min(1,y)) };
+}
+function drawCursor(value) {
+    remoteCursor = value;
+    const box = game && active() && captured() && value?.Visible ? pictureRect() : null;
+    cursor.hidden = !box;
+    if (box) cursor.style.transform = `translate(${box.left + value.X * box.width}px,${box.top + value.Y * box.height}px)`;
+}
+window.addEventListener("resize", () => drawCursor(remoteCursor));
+const buttonName = index => ["left", "middle", "right", "x1", "x2"][index];
+view.addEventListener("mousemove", event => {
+    if (!active() || !controls || !game || !captured()) return;
+    movementX += event.movementX;
+    movementY += event.movementY;
+    if (!movementFrame) movementFrame = requestAnimationFrame(flushMovement);
+});
+view.addEventListener("pointermove", event => {
+    if (!active() || !controls || game) return;
+    pendingPoint = picturePoint(event, buttons.size > 0);
+    if (!pendingPoint) return;
+    if (!movementFrame) movementFrame = requestAnimationFrame(flushMovement);
+});
+view.addEventListener("pointerdown", event => {
+    if (!active()) return;
+    const button = buttonName(event.button);
+    const point = picturePoint(event);
+    if (!controls || !button || ((!game || !captured()) && !point)) return;
+    event.preventDefault();
+    view.focus();
+    if (game && !captured()) {
+        if (button === "left") capture({ button, pointerId:event.pointerId, released:false, point });
+        post("activity");
+        return;
+    }
+    flushMovement();
+    if (!game && !desktopFocused) {
+        desktopFocused = true;
+        post("captureChanged", true);
+    }
+    if (!game) view.setPointerCapture(event.pointerId);
+    buttons.add(button);
+    send("down", game ? { button } : { ...point, button });
+});
+view.addEventListener("pointerup", event => {
+    const button = buttonName(event.button);
+    if (pendingPress?.pointerId === event.pointerId && pendingPress.button === button) pendingPress.released = true;
+    if (!active() || !buttons.delete(button)) return;
+    flushMovement();
+    send("up", game ? { button } : { ...picturePoint(event, true), button });
+});
+view.addEventListener("pointercancel", releaseCapture);
+view.addEventListener("wheel", event => {
+    if (!active() || (game ? !captured() : !picturePoint(event))) return;
+    event.preventDefault();
+    if (controls && event.deltaY) {
+        flushMovement();
+        send("wheel", { delta:event.deltaY < 0 ? 120 : -120 });
+    }
+    else post("activity");
+}, { passive:false });
+view.addEventListener("contextmenu", event => event.preventDefault());
+stop();
+wire.postMessage({ type:"ready", h264:typeof VideoDecoder === "function" });
+</script>
+</body>
+</html>
