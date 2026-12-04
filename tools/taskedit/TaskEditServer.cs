@@ -291,7 +291,8 @@ namespace SoulLink.TaskEdit
             ctx.Response.StatusCode = 401;
             ctx.Response.ContentType = "text/html; charset=utf-8";
             ctx.Response.Headers["Cache-Control"] = "no-store";
-            string html = Pages.Login(reason ?? "");
+            bool workspace = ctx.Request.Url?.AbsolutePath is "/" or "/index.html";
+            string html = Pages.Login(reason ?? "", workspace);
             byte[] bytes = Encoding.UTF8.GetBytes(html);
             long len = bytes.Length;
             string ae = ctx.Request.Headers["Accept-Encoding"] ?? "";

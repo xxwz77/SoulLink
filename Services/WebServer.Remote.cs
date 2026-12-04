@@ -15,7 +15,7 @@ public static partial class WebServer
 
     private static readonly string[] RemoteRootFields =
     [
-        "ok", "snapshotComplete", "version", "themeDark", "recordFps", "recordQuality", "recordKeepSeconds",
+        "ok", "snapshotComplete", "deviceId", "lanAddress", "version", "themeDark", "recordFps", "recordQuality", "recordKeepSeconds",
         "streamFps", "videoBitrate", "nvencPreset", "vbvBufferIncreasePercent", "captureMode"
     ];
 

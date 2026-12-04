@@ -86,6 +86,11 @@ internal static partial class RemoteLink
 
     internal static event Action? UpdateEndpointChanged;
 
+    internal static string? CurrentBoundDeviceId
+    {
+        get { lock (Sync) return _activeAccount is { } account ? BoundDeviceId(account) : null; }
+    }
+
     internal static Uri? UpdateEndpoint
     {
         get

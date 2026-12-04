@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Channels;
@@ -23,6 +24,7 @@ internal static class WebHost
     private static bool _helperReady;
     private static int _editorPort;
     private static int _internalPort;
+    private static string? _lanAddress;
     private static bool _relayOnly;
     private static int _relayUsers;
     private static int _relayTaskUsers;
@@ -34,6 +36,8 @@ internal static class WebHost
     internal static int BrowserPort => App.Config?.Settings?.IsWebAccessEnabled == true
         ? ServiceRunning ? ExternalPort : InternalPort : 0;
     internal static event Action? StatusChanged;
+    internal static event Action? LanAddressChanged;
+    internal static string? LanAddress => Volatile.Read(ref _lanAddress);
 
     internal static bool ServiceRunning => Volatile.Read(ref _helperReady) && HasHelperProcess;
     internal static bool ServiceStarting => !Volatile.Read(ref _helperReady) && HasHelperProcess;
@@ -243,7 +247,10 @@ internal static class WebHost
     {
         var process = _proc;
         _proc = null;
+        if (_helperReady && !_relayOnly)
+            NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
         _helperReady = false;
+        SetLanAddress(null);
         _helperStarted?.TrySetResult(false);
         _helperStarted = null;
         _authenticationUpdates?.Writer.TryComplete();
@@ -360,8 +367,14 @@ internal static class WebHost
                 lock (State)
                 {
                     if (!ReferenceEquals(_proc, process)) return;
+                    if (_helperReady) continue;
                     _helperReady = true;
                     _helperStarted?.TrySetResult(true);
+                    if (!_relayOnly)
+                    {
+                        NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+                        SetLanAddress(WebServer.PrivateLanAddress(ExternalPort));
+                    }
                     if (_relayOnly) LogBus.Ok("中转任务编辑回环已就绪", "仅本机连接");
                     else LogBus.Ok("网页入口已就绪", "http://" + WebServer.LocalIp() + ":" + ExternalPort + "/");
                     StatusChanged?.Invoke();
@@ -369,6 +382,21 @@ internal static class WebHost
             }
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException) { }
+    }
+
+    private static void OnNetworkAddressChanged(object? sender, EventArgs args)
+    {
+        lock (State)
+        {
+            if (ServiceRunning && !_relayOnly)
+                SetLanAddress(WebServer.PrivateLanAddress(ExternalPort));
+        }
+    }
+
+    private static void SetLanAddress(string? address)
+    {
+        if (string.Equals(Interlocked.Exchange(ref _lanAddress, address), address, StringComparison.Ordinal)) return;
+        LanAddressChanged?.Invoke();
     }
 
     private static async Task MonitorServiceAsync(Process process)

@@ -87,6 +87,7 @@ internal static partial class RemoteDeviceTunnel
         using var cloudStreams = new CloudStreams(rate);
         Task rateUpdates = cloudStreams.ApplyRatesAsync(permissions, linked.Token);
         Task experimentalUpdates = PublishExperimentalStateAsync(control, linked.Token);
+        Task lanUpdates = RemoteLink.PublishLanAddressAsync(endpoint, deviceId, deviceToken, linked.Token);
         var active = new List<(Task Task, bool Stream)>();
         try
         {
@@ -114,8 +115,7 @@ internal static partial class RemoteDeviceTunnel
         {
             linked.Cancel();
             foreach (var job in active) await job.Task.ConfigureAwait(false);
-            await rateUpdates.ConfigureAwait(false);
-            await experimentalUpdates.ConfigureAwait(false);
+            await Task.WhenAll(rateUpdates, experimentalUpdates, lanUpdates).ConfigureAwait(false);
         }
     }
 

@@ -369,9 +369,16 @@ public static partial class WebServer
 		Interlocked.Exchange(ref _indexCache, null)?.Dispose();
 	}
 
-	public static string LocalIp()
+	public static string LocalIp() => SelectLocalIp(privateOnly: false)?.ToString() ?? "127.0.0.1";
+
+	internal static string? PrivateLanAddress(int port) =>
+		port > 0 && SelectLocalIp(privateOnly: true) is { } address
+			? new UriBuilder("http", address.ToString(), port).Uri.GetLeftPart(UriPartial.Authority)
+			: null;
+
+	private static IPAddress? SelectLocalIp(bool privateOnly)
 	{
-		List<(int, string)> list = new List<(int, string)>();
+		List<(int Score, IPAddress Address)> candidates = new();
 		try
 		{
 			NetworkInterface[] allNetworkInterfaces = NetworkInterface.GetAllNetworkInterfaces();
@@ -386,41 +393,41 @@ public static partial class WebServer
 				{
 					continue;
 				}
-				foreach (UnicastIPAddressInformation unicastAddress in networkInterface.GetIPProperties().UnicastAddresses)
+				var properties = networkInterface.GetIPProperties();
+				bool hasGateway = privateOnly && properties.GatewayAddresses.Any(gateway =>
+					!gateway.Address.Equals(IPAddress.Any) && !gateway.Address.Equals(IPAddress.IPv6Any));
+				foreach (UnicastIPAddressInformation unicastAddress in properties.UnicastAddresses)
 				{
-					if (unicastAddress.Address.AddressFamily != AddressFamily.InterNetwork)
-					{
-						continue;
-					}
-					string text2 = unicastAddress.Address.ToString();
-					if (!text2.StartsWith("169.254.") && !text2.StartsWith("127."))
-					{
-						int item = 0;
-						if (text2.StartsWith("192.168."))
-						{
-							item = 3;
-						}
-						else if (text2.StartsWith("10."))
-						{
-							item = 2;
-						}
-						else if (text2.StartsWith("172."))
-						{
-							item = 1;
-						}
-						list.Add((item, text2));
-					}
+					IPAddress address = unicastAddress.Address;
+					int priority = LocalIpPriority(address, privateOnly);
+					if (priority >= 0)
+						candidates.Add((priority + (hasGateway ? 4 : 0), address));
 				}
 			}
 		}
 		catch
 		{
 		}
-		if (list.Count > 0)
+		return candidates.OrderByDescending(candidate => candidate.Score).FirstOrDefault().Address;
+	}
+
+	private static int LocalIpPriority(IPAddress address, bool privateOnly)
+	{
+		if (address.AddressFamily == AddressFamily.InterNetworkV6)
+			return privateOnly && address.IsIPv6UniqueLocal && address.ScopeId == 0 ? 0 : -1;
+		if (address.AddressFamily != AddressFamily.InterNetwork)
+			return -1;
+
+		byte[] bytes = address.GetAddressBytes();
+		return bytes[0] switch
 		{
-			return list.OrderByDescending(((int score, string ip) c) => c.score).First().Item2;
-		}
-		return "127.0.0.1";
+			192 when bytes[1] == 168 => 3,
+			10 => 2,
+			172 when !privateOnly || bytes[1] is >= 16 and <= 31 => 1,
+			127 => -1,
+			169 when bytes[1] == 254 => -1,
+			_ => privateOnly ? -1 : 0
+		};
 	}
 
 	public static string LanUrl(int port)
@@ -2400,6 +2407,8 @@ public static partial class WebServer
 			ok = true,
 			modules = CurrentMobileModules(),
 			snapshotComplete,
+			deviceId = RemoteLink.CurrentBoundDeviceId,
+			lanAddress = WebHost.LanAddress,
 			version = version,
 			themeDark = themeDark,
 			remoteControlEnabled = anyRemoteControlEnabled,
@@ -2710,6 +2719,6 @@ public static partial class WebServer
 
 	private static string LoginHtml()
 	{
-		return "<!DOCTYPE html>\r\n<html lang=\"zh-CN\">\r\n<head>\r\n<meta charset=\"utf-8\">\r\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\r\n<title>SoulLink 登录</title>\r\n" + WebFavicon.Link + "\r\n<style>\r\n  *{box-sizing:border-box}\r\n  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\r\n       background:#080b16;color:#e6ecff;\r\n       font-family:-apple-system,BlinkMacSystemFont,\"Microsoft YaHei\",sans-serif}\r\n  .card{width:300px;padding:26px 22px;background:#111729;border:1px solid #232d4a;\r\n        border-radius:14px}\r\n  h1{font-size:16px;margin:0 0 4px;font-weight:600}\r\n  .sub{color:#6f7fa8;font-size:11.5px;margin-bottom:18px}\r\n  input{width:100%;height:40px;padding:0 12px;border-radius:9px;border:1px solid #232d4a;\r\n        background:#0b0f1e;color:#e6ecff;font-size:13px;outline:none}\r\n  input:focus{border-color:#4fe3ff}\r\n  button{width:100%;height:40px;margin-top:12px;border:none;border-radius:9px;\r\n         background:linear-gradient(135deg,#6c5ce7,#4fe3ff);color:#fff;\r\n         font-size:13px;font-weight:600;cursor:pointer}\r\n  button:disabled{opacity:.6}\r\n  #err{color:#ff8fa3;font-size:11.5px;margin-top:10px;min-height:16px;text-align:center}\r\n</style>\r\n</head>\r\n<body>\r\n<div class=\"card\">\r\n  <h1>SoulLink</h1>\r\n  <div class=\"sub\">请输入访问口令</div>\r\n  <input id=\"pw\" type=\"password\" placeholder=\"口令\" autocomplete=\"current-password\">\r\n  <button id=\"go\">登录</button>\r\n  <div id=\"err\"></div>\r\n</div>\r\n<script>\r\nconst $ = id => document.getElementById(id);\r\nasync function login() {\r\n  const pw = $('pw').value;\r\n  if (!pw) { $('err').textContent = '请输入口令'; return; }\r\n  $('go').disabled = true; $('err').textContent = '';\r\n  try {\r\n    const r = await fetch('/api/login?pw=' + encodeURIComponent(pw));\r\n    const d = await r.json();\r\n    if (d.ok) { location.href = '/'; }\r\n    else { $('err').textContent = d.error || '登录失败'; $('go').disabled = false; }\r\n  } catch (e) { $('err').textContent = '网络错误'; $('go').disabled = false; }\r\n}\r\n$('go').onclick = login;\r\n$('pw').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });\r\n$('pw').focus();\r\n</script>\r\n</body>\r\n</html>";
+		return "<!DOCTYPE html>\r\n<html lang=\"zh-CN\">\r\n<head>\r\n<meta charset=\"utf-8\">\r\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\r\n<title>SoulLink 登录</title>\r\n" + WebFavicon.Link + "\r\n<style>\r\n  *{box-sizing:border-box}\r\n  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\r\n       background:#080b16;color:#e6ecff;\r\n       font-family:-apple-system,BlinkMacSystemFont,\"Microsoft YaHei\",sans-serif}\r\n  .card{width:300px;padding:26px 22px;background:#111729;border:1px solid #232d4a;\r\n        border-radius:14px}\r\n  h1{font-size:16px;margin:0 0 4px;font-weight:600}\r\n  .sub{color:#6f7fa8;font-size:11.5px;margin-bottom:18px}\r\n  input{width:100%;height:40px;padding:0 12px;border-radius:9px;border:1px solid #232d4a;\r\n        background:#0b0f1e;color:#e6ecff;font-size:13px;outline:none}\r\n  input:focus{border-color:#4fe3ff}\r\n  button{width:100%;height:40px;margin-top:12px;border:none;border-radius:9px;\r\n         background:linear-gradient(135deg,#6c5ce7,#4fe3ff);color:#fff;\r\n         font-size:13px;font-weight:600;cursor:pointer}\r\n  button:disabled{opacity:.6}\r\n  #err{color:#ff8fa3;font-size:11.5px;margin-top:10px;min-height:16px;text-align:center}\r\n</style>\r\n</head>\r\n<body>\r\n<div class=\"card\">\r\n  <h1>SoulLink</h1>\r\n  <div class=\"sub\">请输入访问口令</div>\r\n  <input id=\"pw\" type=\"password\" placeholder=\"口令\" autocomplete=\"current-password\">\r\n  <button id=\"go\">登录</button>\r\n  <div id=\"err\"></div>\r\n</div>\r\n<script>\r\nconst $ = id => document.getElementById(id);\r\nasync function login() {\r\n  const pw = $('pw').value;\r\n  if (!pw) { $('err').textContent = '请输入口令'; return; }\r\n  $('go').disabled = true; $('err').textContent = '';\r\n  try {\r\n    const r = await fetch('/api/login?pw=' + encodeURIComponent(pw));\r\n    const d = await r.json();\r\n    if (d.ok) { location.reload(); }\r\n    else { $('err').textContent = d.error || '登录失败'; $('go').disabled = false; }\r\n  } catch (e) { $('err').textContent = '网络错误'; $('go').disabled = false; }\r\n}\r\n$('go').onclick = login;\r\n$('pw').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });\r\n$('pw').focus();\r\n</script>\r\n</body>\r\n</html>";
 	}
 }

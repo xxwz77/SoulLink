@@ -16,7 +16,7 @@ namespace SoulLink.TaskEdit
             "background:#0f1115;color:#e6e8ee;display:flex;min-height:100vh;align-items:center;justify-content:center}";
 
         /// <summary>登录页（<paramref name="error"/> 非空时显示错误提示）。</summary>
-        internal static string Login(string error)
+        internal static string Login(string error, bool workspace = false)
             => "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">" +
                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
                "<title>SoulLink · 访问口令</title>" + Services.WebFavicon.Link + "<style>" + Shell +
@@ -29,11 +29,41 @@ namespace SoulLink.TaskEdit
                ".hint{margin:12px 0 0;color:#7d8798;font-size:12px}" +
                "</style></head><body><form class=\"card\" method=\"POST\" action=\"/taskedit/login\">" +
                "<h1>SoulLink 远程访问</h1>" +
-               (string.IsNullOrEmpty(error) ? "" : "<p class=\"err\">" + WebUtility.HtmlEncode(error) + "</p>") +
+               (workspace || !string.IsNullOrEmpty(error)
+                    ? "<p class=\"err\" role=\"alert\">" + WebUtility.HtmlEncode(error) + "</p>" : "") +
                "<input type=\"password\" name=\"pw\" placeholder=\"请输入访问口令\" autofocus " +
                "autocomplete=\"current-password\"><button type=\"submit\">进入</button>" +
                "<p class=\"hint\">口令即主程序设置里的「网页口令」。本机（127.0.0.1）访问无需口令。</p>" +
-               "</form></body></html>";
+               "</form>" + (workspace ? WorkspaceLoginScript : "") + "</body></html>";
+
+        private const string WorkspaceLoginScript = """
+            <script>
+            const form = document.querySelector('form');
+            const hint = form.querySelector('.err');
+            const button = form.querySelector('button');
+            form.addEventListener('submit', async event => {
+              event.preventDefault();
+              button.disabled = true;
+              try {
+                const response = await fetch(form.action, {
+                  method: 'POST',
+                  body: new URLSearchParams(new FormData(form))
+                });
+                if (response.headers.get('Content-Type')?.includes('application/json') &&
+                    (await response.json()).ok === true) {
+                  location.reload();
+                  return;
+                }
+                const failure = new DOMParser().parseFromString(await response.text(), 'text/html');
+                hint.textContent = failure.querySelector('.err')?.textContent || '登录失败，请重试。';
+              } catch {
+                hint.textContent = '连接失败，请重试。';
+              } finally {
+                button.disabled = false;
+              }
+            });
+            </script>
+            """;
 
         /// <summary>/taskedit/ 占位页（P1 才做真界面）。</summary>
         internal static string Placeholder()
