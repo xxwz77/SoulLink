@@ -44,6 +44,8 @@
                 <Button x:Name="ImportButton" Margin="0,0,8,0" Content="从文件导入"
                         Style="{StaticResource GhostButton}" Click="Import_Click" />
                 <Button x:Name="RefreshButton" Content="刷新" Style="{StaticResource GhostButton}" Click="Refresh_Click" />
+                <Button x:Name="AutoUpdateButton" Margin="8,0,0,0" Style="{StaticResource GhostButton}"
+                        AutomationProperties.Name="模块自动更新" Click="AutoUpdate_Click" />
             </StackPanel>
             <TextBlock Text="模块仓库" FontSize="34" FontWeight="SemiBold" />
         </DockPanel>
@@ -105,6 +107,31 @@
                         </StackPanel>
                     </DockPanel>
                 </Button>
+                <Border x:Name="RemoteClientCard" Style="{StaticResource DesktopCard}" Margin="0,0,0,8"
+                        Padding="18,14" Visibility="Collapsed">
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+                            <Button x:Name="DownloadRemoteClient" Style="{StaticResource PluginAction}" Content="下载 EXE"
+                                    Click="DownloadRemoteClient_Click" AutomationProperties.Name="下载 SoulLink 独立远控客户端 EXE" />
+                            <Button x:Name="OpenRemoteClientFolder" Style="{StaticResource PluginAction}" Content="打开文件夹"
+                                    Click="OpenRemoteClientFolder_Click" AutomationProperties.Name="打开独立远控客户端所在文件夹" />
+                        </StackPanel>
+                        <StackPanel>
+                            <TextBlock Text="SoulLink 独立远控客户端" FontSize="17" FontWeight="SemiBold" />
+                            <TextBlock Text="作者 · SoulLink" Foreground="{DynamicResource TextSecondary}" Margin="0,3,0,0" />
+                            <Button x:Name="RemoteClientDetails" Style="{StaticResource PluginAction}" Margin="0,4,0,0"
+                                    HorizontalAlignment="Left" Click="RemoteClientDetails_Click"
+                                    AutomationProperties.Name="查看独立远控客户端详情与版本说明">
+                                <TextBlock Text="可复制到另一台 Windows 电脑使用 · 点击查看详情" TextWrapping="Wrap" />
+                            </Button>
+                            <TextBlock x:Name="RemoteClientNotes" Margin="0,6,0,0" Visibility="Collapsed"
+                                       Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+                            <TextBlock x:Name="RemoteClientLocation" Margin="0,4,0,0" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+                            <TextBlock x:Name="RemoteClientStatus" Margin="0,4,0,0" Visibility="Collapsed" TextWrapping="Wrap"
+                                       AutomationProperties.LiveSetting="Polite" />
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
                 <Border x:Name="EmptyState" Style="{StaticResource DesktopCard}" Visibility="Collapsed"
                         Padding="18,16">
                     <TextBlock x:Name="EmptyStateText" Foreground="{DynamicResource TextSecondary}" />

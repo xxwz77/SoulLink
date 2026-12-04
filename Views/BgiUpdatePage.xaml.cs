@@ -45,13 +45,12 @@ namespace SoulLink.Views
             public string DisplayLabel => System.IO.Path.GetFileName(Path);
         }
         private bool _running;
+        private bool _experimentalVisible;
         private readonly List<string> _logLines = new List<string>();
 
         public BgiUpdatePage()
         {
             InitializeComponent();
-            TrustEntries.SelectionChanged += (_, _) => RefreshTrustLogActions();
-            TrustReceived.SelectionChanged += (_, _) => RefreshTrustLogActions();
             CoordinatorAddressBox.Text = App.Config.Settings.BgiCoordinatorUrl;
             RefreshSavedManualSource();
             BackupUserCheck.IsChecked = App.Config.Settings.BgiBackupUserBeforeUpdate;
@@ -74,8 +73,8 @@ namespace SoulLink.Views
             };
             Loaded += (_, __) =>
             {
-                DesktopPlugins.Changed += RefreshTrustVisibility;
-                RefreshTrustVisibility();
+                DesktopPlugins.Changed += RefreshExperimentalVisibility;
+                RefreshExperimentalVisibility();
                 BgiDataCenter.AccountDataChanged += OnSharedDataChanged;
                 MobileUpdateService.SettingsSaved += OnMobileUpdateSettingsSaved;
                 RefreshSavedManualSource();
@@ -84,10 +83,22 @@ namespace SoulLink.Views
             };
             Unloaded += (_, __) =>
             {
-                DesktopPlugins.Changed -= RefreshTrustVisibility;
+                DesktopPlugins.Changed -= RefreshExperimentalVisibility;
                 BgiDataCenter.AccountDataChanged -= OnSharedDataChanged;
                 MobileUpdateService.SettingsSaved -= OnMobileUpdateSettingsSaved;
             };
+        }
+
+        internal void SetTrustEntriesActive(bool active) => UpdateTrustEntries.SetActive(active);
+
+        private void RefreshExperimentalVisibility()
+        {
+            if (!Dispatcher.CheckAccess()) { _ = Dispatcher.InvokeAsync(RefreshExperimentalVisibility); return; }
+            var experimental = ExperimentalModule.Enabled;
+            if (_experimentalVisible == experimental) return;
+            _experimentalVisible = experimental;
+            foreach (var row in _rows)
+                if (row.AfterUpdateButton is { } button) ShowAfterUpdateSummary(row, button);
         }
 
         private void OnMobileUpdateSettingsSaved(string kind)

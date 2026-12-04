@@ -477,11 +477,12 @@ body.viewonly #viewerBox{background:transparent;box-shadow:none;border:none}
   #gameStick,#gameButtons button{position:absolute;pointer-events:auto;touch-action:none;user-select:none;
     border:1px solid #a9b4cf;color:#fff;background:#141b32a6;padding:0}
   #gameStick{left:max(16px,6%);bottom:max(18px,8%);width:clamp(78px,20vw,122px);
-    --game-radius:clamp(39px,10vw,61px);aspect-ratio:1;border-radius:50%;display:grid;place-items:center}
+    --game-radius:calc(clamp(39px,10vw,61px)*var(--game-size,1));width:calc(2*var(--game-radius));
+    aspect-ratio:1;border-radius:50%;display:grid;place-items:center}
   #gameThumb{width:38%;aspect-ratio:1;border-radius:50%;background:#d8e5ffc9;pointer-events:none}
   #gameButtons button{right:calc(max(16px,5%) + var(--game-right-offset,0px));
-    bottom:calc(max(18px,8%) + var(--game-bottom-offset,0px));--game-radius:22px;
-    width:44px;height:44px;border-radius:13px;font-size:12px;overflow:hidden;text-overflow:ellipsis;
+    bottom:calc(max(18px,8%) + var(--game-bottom-offset,0px));--game-radius:calc(22px*var(--game-size,1));
+    width:calc(2*var(--game-radius));height:calc(2*var(--game-radius));border-radius:13px;font-size:12px;overflow:hidden;text-overflow:ellipsis;
     white-space:nowrap;padding:0 2px}
   #gameButtons button[data-slot="0"],#gameButtons button[data-slot="2"]{--game-right-offset:51px}
   #gameButtons button[data-slot="0"],#gameButtons button[data-slot="1"]{--game-bottom-offset:51px}
@@ -494,7 +495,10 @@ body.viewonly #viewerBox{background:transparent;box-shadow:none;border:none}
   #gameControls.editing button:active{cursor:grabbing}
   #gameControls.editing button[aria-pressed="true"]{z-index:1;outline:2px solid #8be5ff;
     outline-offset:-2px;background:#134265dc}
-  #gameLayoutEditor[hidden]{display:none}
+  #gameLayoutEditor[hidden],#gameStickKeys[hidden]{display:none}
+  #gameStickKeys{flex:1 1 220px}
+  #gameStickLabel{position:absolute;bottom:16%;max-width:90%;overflow:hidden;
+    text-overflow:ellipsis;white-space:nowrap;pointer-events:none;font-size:11px}
   #gameLayoutEditBtn,.game-layout-actions .hbtn{touch-action:manipulation}
   body.viewonly #viewerBox.editing-game-layout{flex-direction:column}
   body.viewonly #viewerBox.editing-game-layout #scr{flex:1 1 0}
@@ -523,60 +527,131 @@ body.viewonly #viewerBox{background:transparent;box-shadow:none;border:none}
     padding:0 6px;border:1px solid var(--border);border-radius:8px}
   #shortcutEditor .game-layout-fields{margin-top:6px}
   #shortcutStatus{margin:0;color:var(--txt2)}
-  #vmouse{position:absolute;width:160px;height:160px;z-index:3;pointer-events:none;
-    transform:translate(-50%,-50%) scale(var(--vmouse-scale,1))}
+  .vm-definitions{position:absolute;pointer-events:none}
+  #vmouse{position:absolute;inset:auto auto 0 0;width:270px;height:262px;z-index:3;pointer-events:none;
+    transform:scale(var(--vmouse-scale,1));transform-origin:0 0}
   #vmouse[hidden],#vmouse [hidden]{display:none}
-  #vmousePanel{position:absolute;inset:0;pointer-events:none}
-  #vmouse :where(button){position:absolute;display:grid;place-items:center;padding:0;pointer-events:auto;
-    touch-action:none;user-select:none;-webkit-user-select:none;color:#fff6f8;
-    border:1px solid #d8bfc8;background:#352d34d9;font-family:inherit;font-size:11px;font-weight:600}
-  #vmouse button.pressed,#vmouse button:focus-visible{background:#a74060;color:white}
-  #vmouseHandle,#vmouseCenter,#vmouseMiddle,#vmouseClose{border-radius:50%;left:50%;transform:translateX(-50%)}
-  #vmouseHandle{width:42px;height:42px;top:59px}
-  #vmouseCenter{width:68px;height:68px;top:46px;background:#51424cba}
-  #vmouseMiddle,#vmouseClose{width:36px;height:36px}
-  #vmouseMiddle{top:4px}
-  #vmouseClose{bottom:4px;font-size:21px}
-  #vmouseLeft,#vmouseRight{width:46px;height:110px;top:25px;border:0;
-    clip-path:path('M 26 110 A 72 72 0 0 1 26 0 L 45 23 A 42 42 0 0 0 45 87 Z');
-    background:#352d34e6;border-radius:65% 30% 30% 65%}
-  #vmouseLeft{left:8px}
-  #vmouseRight{right:8px;transform:scaleX(-1)}
-  #vmouseRight span{transform:scaleX(-1)}
-  .vmouse-icon{position:relative;display:block;width:12px;height:17px;border:1.5px solid currentColor;border-radius:6px}
-  .vmouse-icon::after{content:'';position:absolute;top:2px;left:50%;width:1.5px;height:5px;
-    border-radius:1px;background:currentColor;transform:translateX(-50%)}
-  #vmouseCenter span{font-size:22px;line-height:1;font-weight:400}
-  #vmousePanel.wheeling button{opacity:0;pointer-events:none}
-  #vmouseWheel{position:absolute;inset:4px;border-radius:50%;border:1px solid #c6aeb7;
-    background:radial-gradient(closest-side,transparent 82%,#3a2c35dd 83%);pointer-events:none}
-  #vmouseWheel::before{content:'';position:absolute;inset:0;border-radius:50%;
-    background:repeating-conic-gradient(#e6d3dc 0deg 2deg,transparent 2deg 15deg);
-    -webkit-mask-image:radial-gradient(closest-side,transparent 87%,#000 88%,#000 93%,transparent 94%);
-    mask-image:radial-gradient(closest-side,transparent 87%,#000 88%,#000 93%,transparent 94%)}
-  #vmouseWheel::after{content:'';position:absolute;top:calc(50% - 6px);left:calc(50% - 4px);width:8px;height:12px;
-    background:#f988a8;border-radius:3px;
-    transform:rotate(var(--vmouse-wheel-angle,-90deg)) translateX(var(--vmouse-wheel-radius,69px))}
-  #vmouseCursor{position:absolute;left:var(--vmouse-cursor-inset);top:var(--vmouse-cursor-inset);z-index:1;
-    width:23px;height:29px;pointer-events:none;transform-origin:0 0;
-    transform:scale(var(--vmouse-arrow-x,1),var(--vmouse-arrow-y,1));filter:drop-shadow(0 1px 2px #000)}
-  #vmouseCursor::before,#vmouseCursor::after{content:'';position:absolute;inset:0}
-  #vmouseCursor::before{background:#17121a;
-    clip-path:polygon(0 0,100% 61%,61% 65%,79% 92%,57% 100%,39% 73%,12% 95%)}
-  #vmouseCursor::after{background:#fff;
-    clip-path:polygon(10% 12%,79% 56%,47% 59%,67% 89%,61% 92%,41% 64%,19% 83%)}
-  #vmouse.edge-layout #vmouseCenter{left:var(--vmouse-drag-x);top:var(--vmouse-drag-y);transform:translate(-50%,-50%)}
-  #vmouse.edge-layout :is(#vmouseLeft,#vmouseRight,#vmouseMiddle,#vmouseClose){
-    width:36px;height:36px;border:1px solid #d8bfc8;border-radius:10px;clip-path:none;
-    bottom:auto;transform:none}
-  #vmouse.edge-layout #vmouseLeft{top:var(--vmouse-dock-y);left:var(--vmouse-dock-x)}
-  #vmouse.edge-layout #vmouseRight{top:var(--vmouse-dock-y);left:calc(var(--vmouse-dock-x) + 40px);right:auto}
-  #vmouse.edge-layout #vmouseRight span{transform:none}
-  #vmouse.edge-layout #vmouseMiddle{left:var(--vmouse-dock-x);top:calc(var(--vmouse-dock-y) + 40px)}
-  #vmouse.edge-layout #vmouseClose{left:calc(var(--vmouse-dock-x) + 40px);top:calc(var(--vmouse-dock-y) + 40px)}
-  #vmouse.edge-layout #vmouseWheel{inset:auto;left:var(--vmouse-wheel-x);top:var(--vmouse-wheel-y);
-    width:120px;height:120px;--vmouse-wheel-radius:53px}
+  #vmousePanel{position:absolute;inset:0;pointer-events:none;
+    transform:translate(var(--vmouse-offset-x,0),var(--vmouse-offset-y,0))}
+  .vm-expanded-art,#vmouseWheel,#vmouseHandle svg{position:absolute;inset:0;width:100%;height:100%;
+    overflow:visible;pointer-events:none}
+  #vmouse button{position:absolute;border:0;background:none;padding:0;touch-action:none;
+    user-select:none;-webkit-user-select:none;color:#f0faff;font:600 13px system-ui;pointer-events:auto}
+  #vmouseHandle{width:56px;height:56px;left:-28px;top:-28px;border-radius:50%}
+  #vmousePanel button{inset:0;clip-path:var(--vm-hit)}
+  .vm-control-label{position:absolute;left:var(--vm-label-x);top:var(--vm-label-y);transform:translate(-50%,-50%);
+    max-width:56px;text-overflow:ellipsis;white-space:nowrap;overflow:hidden;text-shadow:0 1px 4px #0b1423;
+    pointer-events:none}
+  #vmouseClose .vm-control-label{font-size:9px}
+  #vmouse:not(.show-labels) .vm-control-label,#vmouse.show-labels .vm-unlabeled-icon{display:none}
+  #vmousePanel.wheeling :is(button,.vm-expanded-art){opacity:0;pointer-events:none}
+  #vmouseCursor{position:absolute;left:0;top:0;width:13px;height:18px;overflow:visible;pointer-events:none;
+    filter:drop-shadow(0 1px 2px #000)}
+  #vmouse[data-active="handle"] #vmouseHandle,#vmouseHandle:focus-visible{filter:brightness(1.45)}
+  #vmouse[data-active="left"],#vmouse:has(#vmouseLeft:focus-visible){--vm-filter-left:brightness(1.45);--vm-cursor-left:1}
+  #vmouse[data-active="right"],#vmouse:has(#vmouseRight:focus-visible){--vm-filter-right:brightness(1.45);--vm-cursor-right:1}
+  #vmouse[data-active="function-left"],#vmouse:has(#vmouseFunctionLeft:focus-visible){--vm-filter-function-left:brightness(1.45)}
+  #vmouse[data-active="function-right"],#vmouse:has(#vmouseFunctionRight:focus-visible){--vm-filter-function-right:brightness(1.45)}
+  #vmouse[data-active="center"],#vmouse:has(#vmouseCenter:focus-visible){--vm-filter-center:brightness(1.45)}
+  #vmouse[data-active="middle"],#vmouse:has(#vmouseMiddle:focus-visible){--vm-filter-middle:brightness(1.45)}
+  #vmouse[data-active="close"],#vmouse:has(#vmouseClose:focus-visible){--vm-filter-close:brightness(1.45)}
+  .vm-part-left{filter:var(--vm-filter-left,none)} .vm-part-right{filter:var(--vm-filter-right,none)}
+  .vm-part-function-left{filter:var(--vm-filter-function-left,none)} .vm-part-function-right{filter:var(--vm-filter-function-right,none)}
+  .vm-part-center{filter:var(--vm-filter-center,none)} .vm-part-middle{filter:var(--vm-filter-middle,none)}
+  .vm-part-close{filter:var(--vm-filter-close,none)}
+  .vm-cursor-left{opacity:var(--vm-cursor-left,0)} .vm-cursor-right{opacity:var(--vm-cursor-right,0)}
   #scr.vmouse-targeting #rcCursor{visibility:hidden}
+  body.mobile-remote-enabled #scr{background:var(--remote-canvas,#000)}
+  body.mobile-remote-enabled :is(#gameModeBtn,#shortcutDockBtn,#settingsBtn){display:none}
+  #mobileRemoteTools{position:absolute;right:max(6px,env(safe-area-inset-right));top:50%;transform:translateY(-50%);
+    z-index:5;display:grid;grid-template-columns:var(--remote-tool-size,44px);gap:4px;pointer-events:auto}
+  #mobileRemoteTools[hidden],.remote-keyboard-dock[hidden],#vmousePreview[hidden]{display:none}
+  .remote-chip{width:var(--remote-tool-size,44px);height:var(--remote-tool-size,44px);padding:0;
+    display:grid;place-items:center;border-radius:12px;border:1px solid var(--border-hi);
+    background:var(--card2);color:var(--txt2);touch-action:manipulation}
+  .remote-chip svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.7;
+    stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
+  .remote-chip[aria-pressed=true],.remote-switch[aria-checked=true],.remote-key-actions [aria-pressed=true],
+  .remote-keyboard [aria-pressed=true]{
+    color:var(--accent);border-color:var(--accent-border);background:var(--accent-bg);
+    box-shadow:0 0 10px color-mix(in srgb,var(--accent) 25%,transparent)}
+  .remote-switch{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:36px;
+    border:1px solid var(--border);background:var(--card2);color:var(--txt2);box-shadow:none}
+  .remote-switch::after{content:'';width:24px;height:12px;border-radius:7px;background:
+    radial-gradient(circle at 6px 6px,currentColor 4px,transparent 4.5px),var(--border)}
+  .remote-switch[aria-checked=true]::after{background:
+    radial-gradient(circle at 18px 6px,currentColor 4px,transparent 4.5px),var(--accent-border)}
+  .vm-setting-row{display:flex;align-items:center;gap:7px;justify-content:space-between;
+    min-height:36px;color:var(--txt);font-size:12px}
+  .vm-setting-row input[type=range]{flex:1;min-width:20px;max-width:125px;accent-color:var(--accent)}
+  .vm-setting-row input[type=color]{width:44px;min-height:34px;border:0;background:var(--card2)}
+  .vm-binding{display:block;width:100%;margin-top:4px;text-align:left;min-height:34px;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .settingsmenu .mgroup-toggle{display:flex;align-items:center;justify-content:space-between;width:100%;gap:8px;
+    min-height:38px;padding:0 7px;background:var(--card2);color:var(--txt);border:1px solid var(--border);
+    border-radius:9px;font:inherit;text-align:left}
+  .settingsmenu .mgroup-toggle[aria-expanded=true]{background:var(--accent-bg);color:var(--accent);
+    border-color:var(--accent-border)}
+  .settingsmenu .mgroup-toggle::after{content:'▾';color:var(--txt2)}
+  .settingsmenu .mgroup-toggle[aria-expanded=true]::after{transform:rotate(180deg)}
+  .settingsmenu .mgroup-content{padding-top:6px}
+  #vmousePreview{position:absolute;inset:0 auto auto 6px;z-index:6;width:270px;height:262px;
+    transform:scale(var(--vmouse-preview-unit,.8));transform-origin:left top;pointer-events:none}
+  #vmousePreview svg{display:block;width:100%;height:100%;overflow:visible}
+  #vmousePreview:not(.show-labels) .vm-preview-labels{display:none}
+  #vmousePreview:not(.show-labels) .vm-unlabeled-icon{display:revert}
+  #vmousePreview.show-labels .vm-unlabeled-icon{display:none}
+  .remote-dialog{width:min(460px,calc(100vw - 26px));max-height:calc(100dvh - 28px);overflow:auto;
+    padding:14px;background:var(--card);color:var(--txt);border:1px solid var(--border);border-radius:14px}
+  .remote-dialog::backdrop{background:#080a106e}
+  .remote-dialog h3{margin:0 0 12px;font-size:15px}
+  .remote-dialog footer{margin-top:10px;justify-content:flex-end}
+  .remote-keyboard,.remote-key-actions{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+  .remote-keyboard button,.remote-key-actions button{min-height:36px;padding:0 8px}
+  .remote-keyboard{margin-top:6px;max-height:38dvh;overflow:auto}
+  .remote-keyboard button{min-width:36px}
+  .remote-keyboard-dock{display:flex;align-items:center;gap:6px;flex:0 0 auto;width:100%;
+    padding:6px max(8px,env(safe-area-inset-right)) max(6px,env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left));
+    border-top:1px solid var(--border);background:var(--card);color:var(--txt);z-index:7}
+  .remote-keyboard-dock button{min-height:36px;flex:none}
+  .remote-keyboard-dock input{flex:1;min-width:0;min-height:36px;padding:4px 8px;border-radius:8px;
+    border:1px solid var(--border);background:var(--card2);color:var(--txt);font-family:inherit;font-size:16px}
+  body.mobile-remote-enabled.remote-ime-visible{height:var(--remote-visual-height)}
+  body.viewonly #viewerBox.showing-remote-keyboard{flex-direction:column}
+  body.viewonly #viewerBox.showing-remote-keyboard #scr{flex:1 1 0}
+  #mobileComputerKeys{flex:1;margin:0}
+  #mobilePhoneDock{position:relative}
+  #mobilePhoneText{position:absolute;left:4px;top:4px;width:1px;height:1px;min-height:1px;
+    padding:0;border:0;opacity:0;pointer-events:none}
+  #mobilePhoneKeys{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;width:100%;padding:2px}
+  #mobilePhoneKeys button{white-space:nowrap}
+  .remote-status{position:absolute;left:0;right:0;bottom:100%;text-align:center;font-size:12px}
+  .remote-status:empty{display:none}
+  body.mobile-remote-enabled #shortcutDock:not(.editing-shortcuts):not([hidden]){display:flex;gap:6px;align-items:center;
+    padding-block:4px;min-height:44px;overflow:hidden}
+  body.mobile-remote-enabled #shortcutDock:not(.editing-shortcuts) :is(#shortcutChips,.game-layout-footer,.game-layout-actions){
+    flex-wrap:nowrap;white-space:nowrap;gap:4px;min-width:0;margin:0}
+  body.mobile-remote-enabled #shortcutDock:not(.editing-shortcuts) #shortcutChips{flex:1;overflow-x:auto;padding:2px}
+  body.mobile-remote-enabled #shortcutDock:not(.editing-shortcuts) #shortcutChips button{flex:none;max-width:66vw}
+  body.mobile-remote-enabled #shortcutDock:not(.editing-shortcuts) .game-layout-footer{flex:none}
+  body.mobile-remote-enabled #shortcutDock:not(.editing-shortcuts) #shortcutStatus{
+    max-width:10ch;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+  body.mobile-remote-enabled .shortcut-modifiers label{color:var(--txt2);background:var(--card2)}
+  body.mobile-remote-enabled .shortcut-modifiers label:has(input:checked){
+    color:var(--accent);border-color:var(--accent-border);background:var(--accent-bg)}
+  @media(orientation:portrait){
+    #mobileRemoteTools{grid-template-columns:repeat(6,var(--remote-tool-size));
+      top:auto;bottom:max(6px,env(safe-area-inset-bottom));transform:none}
+  }
+  @media(orientation:landscape){
+    #mobileRemoteTools{--remote-tool-size:46px}
+    #mobilePhoneKeys button{width:64px;height:44px;padding:0 3px}
+    body.mobile-remote-enabled.remote-ime-visible #mobileRemoteTools{grid-template-columns:repeat(6,64px);
+      right:max(5px,env(safe-area-inset-right));top:6px;transform:none}
+    body.mobile-remote-enabled.remote-ime-visible #mobileRemoteTools .remote-chip{width:64px;height:44px}
+    body.mobile-remote-enabled .settingsmenu{max-height:var(--settings-space,70dvh)}
+  }
+  @media(max-width:600px){body.mobile-remote-enabled .settingsmenu{width:min(225px,78vw)}}
   /* 占位提示层里的文字不可点（不挡 #scr 的手势），但重连按钮要可点：
      文字层 pointer-events:none，按钮单独恢复 auto。 */
   #ph{position:absolute;inset:0;display:flex;align-items:center;
@@ -738,6 +813,10 @@ body.viewonly.stream-fullscreen.mobile-stream-fullscreen #gameFullscreenBtn::bef
   border:1px solid #ffffff55;background:#151924cc;color:#fff;font-size:18px;line-height:1
 }
 #streamRotateHint{display:none}
+#streamRotateHint.manual-orientation:not([hidden]){display:block;position:absolute;z-index:4;
+  bottom:max(12px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);padding:7px 10px;
+  border:1px solid var(--border);border-radius:8px;color:var(--txt);background:var(--card);
+  font-size:12px;white-space:nowrap;pointer-events:none}
 @media(orientation:portrait){
   body.viewonly.stream-fullscreen #streamRotateHint:not([hidden]){
     display:block;position:absolute;z-index:3;left:50%;transform:translateX(-50%);
@@ -1155,6 +1234,66 @@ body:not(.viewonly) #fpsinfo{display:none !important}
   display:flex;flex-wrap:wrap;padding:6px 10px}#workspaceNav a{min-height:36px;padding:5px 9px}#workspaceNav a:nth-of-type(5){margin-top:0}
   .analysis-columns.has-detail{grid-template-columns:1fr}.run-detail{scroll-margin-top:6px}}
 @media(max-width:400px){#workspaceAccount select{max-width:100px}body:not(.viewonly) #liveCount{display:none}}
+.mobile-nav,.mobile-link-name,.mobile-workbench-title{display:none}
+.mobile-settings:not([hidden]){display:grid;gap:12px;max-width:560px}
+.mobile-settings-card{display:grid;gap:14px;padding:16px;background:var(--card);border:1px solid var(--border);border-radius:16px}
+.mobile-settings-card h2{margin:0;color:var(--txt);font-size:16px}
+.mobile-settings-card label{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.mobile-settings-card select{min-height:44px;padding:0 12px;font:inherit;color:var(--txt);background:var(--card2);border:1px solid var(--border);border-radius:12px}
+#mobileDirectAddress{color:var(--txt3);overflow-wrap:anywhere}
+#mobileSwipeOptions{display:grid;gap:0}
+#mobileSwipeOptions label{min-height:44px;border-top:1px solid var(--border)}
+#mobileSwipeOptions input{width:20px;height:20px;accent-color:var(--accent)}
+#mobileWorkbenchSwitcher{position:fixed;inset:auto 0 calc(70px + env(safe-area-inset-bottom));margin:0 auto;
+  width:min(340px,calc(100% - 28px));max-height:60dvh;padding:13px;background:var(--card);color:var(--txt);
+  border:1px solid var(--border);border-radius:16px;box-shadow:0 10px 28px #0004}
+#mobileWorkbenchSwitcher::backdrop{background:#0006}
+#mobileWorkbenchSwitcher h2{margin:0 0 8px;font-size:16px}
+#mobileWorkbenchChoices{display:grid}
+#mobileWorkbenchChoices a{min-height:44px;display:flex;align-items:center;justify-content:space-between;
+  gap:12px;border-top:1px solid var(--border);color:var(--txt);text-decoration:none}
+#mobileWorkbenchChoices a[aria-current="page"]{color:var(--accent);font-weight:700}
+#mobileWorkbenchChoices a::after{content:'›';color:var(--accent);font-size:19px}
+#mobileConnectionMismatch{margin:16px;padding:14px;border:1px solid var(--border);border-radius:14px;
+  background:var(--card);color:var(--txt);overflow-wrap:anywhere}
+body[data-unconfirmed-device] :is(.workspace,.mobile-nav){display:none!important}
+@media(max-width:740px),(max-width:960px) and (pointer:coarse){
+  :root:not(.viewonly-root){color-scheme:dark;--bg0:#101614;--card:#191f1d;--card2:#212a26;--card-hover:#27372f;
+    --border:#37463e;--border-hi:#52685d;--txt:#eff5f1;--txt2:#dce8e0;--txt3:#a8bdb1;--txt4:var(--txt3);
+    --accent:#a2d4bd;--accent-bg:#294739;--accent-border:#4d7965;--mint:#a2d4bd;--mint-bg:#253e32}
+  :root[data-theme="light"]:not(.viewonly-root){color-scheme:light;--bg0:#e6efec;--card:#f5f8f7;--card2:#edf4f0;--card-hover:#e3eee8;
+    --border:#cedbd5;--border-hi:#a6bdb2;--txt:#182823;--txt2:#283d36;--txt3:#4c645a;--txt4:var(--txt3);
+    --accent:#305c4e;--accent-bg:#dbeae2;--accent-border:#a7c4b7;--mint:#235840;--mint-bg:#d9e8df}
+  :root{scroll-padding-bottom:calc(72px + env(safe-area-inset-bottom))}
+  body:not(.viewonly)>header{gap:8px;padding:calc(9px + env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) 9px max(16px,env(safe-area-inset-left))}
+  body:not(.viewonly)>header>.logo,body:not(.viewonly) :is(#ver,#liveCount,#themeBtn,.settingswrap){display:none!important}
+  body:not(.viewonly) .ttl{font-size:19px;line-height:1.25;color:var(--txt)}
+  body:not(.viewonly) .mobile-link-name{display:block;font-size:12px;color:var(--accent);font-weight:650;overflow-wrap:anywhere}
+  body[data-workspace-page="overview"] #workspaceAccount{display:none}
+  body:not(.viewonly) .workspace{display:block}
+  body:not(.viewonly) main{padding:14px max(15px,env(safe-area-inset-right)) calc(82px + env(safe-area-inset-bottom)) max(15px,env(safe-area-inset-left))}
+  body[data-workspace-page="workbench"] main{min-height:0}
+  #overviewTitle{display:none}
+  body:not(.task-workspace) #workspaceNav{display:none}
+  body[data-workspace-page="workbench"] #workspaceNav{display:grid;grid-template-columns:1fr;gap:0;width:auto;
+    margin:14px max(15px,env(safe-area-inset-right)) 0 max(15px,env(safe-area-inset-left));padding:0 14px;
+    background:var(--card);border:1px solid var(--border);border-radius:16px}
+  body[data-workspace-page="workbench"] #workspaceNav a[data-page="overview"]{display:none!important}
+  .mobile-workbench-title{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0;padding:4px 0;font-size:16px;color:var(--txt)}
+  #mobileWorkbenchMenuButton{min-height:44px;color:var(--accent)}
+  body[data-workspace-page="workbench"] #workspaceNav a{min-height:48px;margin:0;padding:8px 0;border-top:1px solid var(--border);
+    border-radius:0;font-size:14px;white-space:normal}
+  #workspaceNav a::after{content:'›';margin-inline-start:auto;padding-inline-start:10px;color:var(--accent);font-size:20px}
+  body:not(.viewonly):not(.task-workspace) .mobile-nav{position:fixed;z-index:12;inset:auto 0 0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));
+    min-height:61px;padding:3px max(8px,env(safe-area-inset-right)) env(safe-area-inset-bottom) max(8px,env(safe-area-inset-left));
+    background:var(--card);border-top:1px solid var(--border)}
+  .mobile-nav a{display:grid;place-content:center;justify-items:center;gap:2px;min-height:56px;position:relative;color:var(--txt3);text-decoration:none;font-size:12px}
+  .mobile-nav a[data-tab="workbench"]{touch-action:none}
+  .mobile-nav a[aria-current="page"]{font-weight:700;color:var(--accent)}
+  .mobile-nav a[aria-current="page"]::after{content:'';position:absolute;bottom:3px;width:48px;height:3px;border-radius:4px;background:currentColor}
+  .mobile-nav svg{width:24px;height:24px;stroke:currentColor;stroke-width:1.8;fill:none;stroke-linecap:round;stroke-linejoin:round}
+  .overview-grid{gap:12px;grid-template-columns:1fr}
+}
 body.task-workspace{overflow:hidden}
 .task-workspace .workspace{height:calc(100dvh - var(--workspace-header-height));min-height:0;grid-template-rows:minmax(0,1fr)}
 .task-workspace #workspaceNav{min-height:0;height:100%;overflow-y:auto}
@@ -1176,6 +1315,7 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
   <div>
     <div class="ttl">SoulLink</div>
     <div class="ver" id="ver"></div>
+    <div class="mobile-link-name" id="mobileLinkName"></div>
   </div>
   <div id="invHeader" class="inv-head" hidden>
     <div class="inv-heading"><h1>背包管理</h1><div id="invScanMeta" class="inv-meta"></div></div>
@@ -1205,6 +1345,24 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
       <div class="settingswrap">
         <button id="settingsBtn" class="settingsbtn" type="button" aria-controls="settingsMenu" aria-expanded="false">设置</button>
         <div class="settingsmenu" id="settingsMenu" role="region" aria-label="实时画面设置">
+          <div class="mgroup" id="vmouseSettings" hidden>
+            <div class="mtitle">虚拟鼠标设置</div>
+            <button id="vmouseToggle" class="hbtn remote-switch" type="button" role="switch" aria-checked="true">虚拟鼠标</button>
+            <button id="mobileCanvasLock" class="hbtn remote-switch" type="button" role="switch" aria-checked="false">锁定画布手势</button>
+            <button id="vmouseLabels" class="hbtn remote-switch" type="button" role="switch" aria-checked="true">显示按键文字</button>
+            <label class="vm-setting-row"><span>鼠标大小</span>
+              <input id="vmouseSize" type="range" min="0.65" max="1.40" step="0.01" value="1">
+              <output id="vmouseSizeValue" for="vmouseSize">100%</output>
+            </label>
+            <label class="vm-setting-row"><span>画布背景</span><input id="vmouseBackground" type="color" value="#000000"></label>
+            <button id="vmouseBindLeft" class="hbtn vm-binding" type="button"></button>
+            <button id="vmouseBindRight" class="hbtn vm-binding" type="button"></button>
+          </div>
+          <div class="mgroup" id="mobileKeyboardSettings" hidden>
+            <div class="mtitle">键盘与快捷键</div>
+            <button id="mobileOpenComputer" class="hbtn" type="button">电脑键盘</button>
+            <button id="mobileManageShortcuts" class="hbtn" type="button">编辑快捷键</button>
+          </div>
           <div class="mgroup" data-local-only>
             <div class="mtitle">抓屏方式（配置 vs 实际）</div>
             <select id="capMode" class="hfield select-mini">
@@ -1290,9 +1448,11 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
     </button>
   </div>
 </header>
+<p id="mobileConnectionMismatch" role="status" hidden></p>
 
 <div class="workspace">
 <nav id="workspaceNav" aria-label="主导航">
+  <div class="mobile-workbench-title"><h2>SoulLink</h2><button id="mobileWorkbenchMenuButton" class="hbtn" type="button" aria-haspopup="dialog" aria-controls="mobileWorkbenchSwitcher">切换页面</button></div>
   <a href="#/" data-page="overview">总览</a><a data-page="remote">远程</a>
   <a data-page="ledger">运行分析</a><a data-page="earnings">摩拉收益</a>
   <a data-page="miyoushe" hidden>米游社</a><a data-page="inventory">背包管理</a><a data-page="tasks">BGI 任务编辑</a>
@@ -1303,6 +1463,21 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
   <button type="button" id="workspaceNavRetry" hidden>重新加载导航账号</button>
 </nav>
 <main>
+  <section id="mobileSettings" class="mobile-settings" hidden aria-labelledby="mobileSettingsTitle">
+    <h1 class="workspace-title" id="mobileSettingsTitle">设置</h1>
+    <div class="mobile-settings-card">
+      <h2>外观</h2>
+      <label>主题<select id="mobileTheme"><option value="auto">跟随电脑</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
+    </div>
+    <div class="mobile-settings-card">
+      <h2>连接</h2>
+      <span id="mobileDirectAddress" hidden></span>
+    </div>
+    <div class="mobile-settings-card">
+      <h2 id="mobileSwipeTitle">工作台上滑菜单</h2>
+      <div id="mobileSwipeOptions" role="group" aria-labelledby="mobileSwipeTitle"></div>
+    </div>
+  </section>
   <section id="taskEditorPage" aria-labelledby="taskEditorTitle" hidden>
     <h1 id="taskEditorTitle" class="workspace-title">BGI 任务编辑</h1>
   </section>
@@ -1327,6 +1502,26 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
       <canvas id="vframe" class="live-frame"></canvas>
       <video id="liveVideo" class="live-frame" muted playsinline preload="none" disablepictureinpicture disableremoteplayback></video>
       <button id="viewportReset" class="hbtn" type="button" hidden>复位画面</button>
+      <div id="mobileRemoteTools" aria-label="移动远控工具" hidden>
+        <button id="mobileToolGame" type="button" class="remote-chip" aria-label="切换桌面或游戏模式" aria-pressed="false" title="切换桌面或游戏模式">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10a4 4 0 0 1 3.9 3.1l1 4a2.5 2.5 0 0 1-4.2 2.3l-2.7-2.6H9l-2.7 2.6a2.5 2.5 0 0 1-4.2-2.3l1-4A4 4 0 0 1 7 7Zm1 2v4m-2-2h4m5-1h.01M18 12h.01"/></svg>
+        </button>
+        <button id="mobileToolPhone" type="button" class="remote-chip" aria-label="手机输入" aria-pressed="false" title="手机输入">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h10a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm3 14h4m-4-6 2-2 2 2"/></svg>
+        </button>
+        <button id="mobileToolShortcuts" type="button" class="remote-chip" aria-label="快捷键" aria-pressed="false" title="快捷键">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm4 4h8m-8 4h4m2 2 2-2 2 2"/></svg>
+        </button>
+        <button id="mobileToolSession" type="button" class="remote-chip" aria-label="切换会话" title="切换会话">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="12" r="3.2"/><path d="M3 21a6 6 0 0 1 12 0m1-10a3.2 3.2 0 1 0-3.2-3.2M21 17a6 6 0 0 0-5-6"/></svg>
+        </button>
+        <button id="mobileToolRotate" type="button" class="remote-chip" aria-label="切换横竖屏" aria-pressed="false" title="切换横竖屏">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3H6a1 1 0 0 0-1 1v7m10 10h3a1 1 0 0 0 1-1v-7M12 3a8 8 0 0 1 7 7m0-4v4h-4m-3 11a8 8 0 0 1-7-7m0 4v-4h4"/></svg>
+        </button>
+        <button id="mobileToolSettings" type="button" class="remote-chip" aria-label="远控设置" aria-pressed="false" title="远控设置">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16M8 4v4m8 2v4m-6 2v4"/></svg>
+        </button>
+      </div>
       <div id="streamRotateHint" role="status" hidden>请旋转手机横屏观看</div>
       <div id="ph"><span id="phtxt">连接中…</span><button id="reconn" class="hbtn" style="display:none">重新连接</button><button id="liveDiagOpen" type="button" class="hbtn">连接诊断</button></div>
       <dialog id="liveDiag" aria-labelledby="liveDiagTitle">
@@ -1341,27 +1536,151 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
            见 JS 的 updateRemoteCursor；不跟本机鼠标，无任何本地预测）。 -->
       <div id="rcCursor"><div class="rc-dot"><div class="rc-ring"></div></div></div>
       <div id="gameControls" hidden>
-        <button id="gameStick" type="button" tabindex="-1" aria-label="移动摇杆"><span id="gameThumb"></span></button>
+        <button id="gameStick" type="button" tabindex="-1" aria-label="移动摇杆"><span id="gameThumb"></span><span id="gameStickLabel" aria-hidden="true"></span></button>
         <div id="gameButtons"></div>
       </div>
+      <svg class="vm-definitions" aria-hidden="true" width="0" height="0"><defs>
+        <linearGradient id="sl-vm-cyan-glass" gradientUnits="userSpaceOnUse" x1="-120" y1="-96" x2="-34" y2="91"><stop offset="0" stop-color="#254853" stop-opacity="0.8"/><stop offset="0.52" stop-color="#182d3b" stop-opacity="0.74"/><stop offset="1" stop-color="#4595a1" stop-opacity="0.8"/></linearGradient>
+        <linearGradient id="sl-vm-cyan-rim" gradientUnits="userSpaceOnUse" x1="-120" y1="-96" x2="-34" y2="91"><stop offset="0" stop-color="#c2feff" stop-opacity="0.99"/><stop offset="0.52" stop-color="#77f5f1" stop-opacity="0.76"/><stop offset="1" stop-color="#c2feff" stop-opacity="0.95"/></linearGradient>
+        <linearGradient id="sl-vm-cyan-shine" gradientUnits="userSpaceOnUse" x1="-122" y1="-95" x2="-46" y2="-24"><stop offset="0" stop-color="#c2feff" stop-opacity="0.72"/><stop offset="1" stop-color="#c2feff" stop-opacity="0.06"/></linearGradient>
+        <linearGradient id="sl-vm-cyan-center" gradientUnits="userSpaceOnUse" x1="-54" y1="-46" x2="-5" y2="32"><stop offset="0" stop-color="#4595a1" stop-opacity="0.95"/><stop offset="0.55" stop-color="#182d3b" stop-opacity="0.88"/><stop offset="1" stop-color="#77f5f1" stop-opacity="0.63"/></linearGradient>
+        <linearGradient id="sl-vm-rose-glass" gradientUnits="userSpaceOnUse" x1="-120" y1="-96" x2="-34" y2="91"><stop offset="0" stop-color="#563148" stop-opacity="0.8"/><stop offset="0.52" stop-color="#371d38" stop-opacity="0.74"/><stop offset="1" stop-color="#995274" stop-opacity="0.8"/></linearGradient>
+        <linearGradient id="sl-vm-rose-rim" gradientUnits="userSpaceOnUse" x1="-120" y1="-96" x2="-34" y2="91"><stop offset="0" stop-color="#ffd1ea" stop-opacity="0.99"/><stop offset="0.52" stop-color="#ff97d4" stop-opacity="0.76"/><stop offset="1" stop-color="#ffd1ea" stop-opacity="0.95"/></linearGradient>
+        <linearGradient id="sl-vm-rose-shine" gradientUnits="userSpaceOnUse" x1="-122" y1="-95" x2="-46" y2="-24"><stop offset="0" stop-color="#ffd1ea" stop-opacity="0.72"/><stop offset="1" stop-color="#ffd1ea" stop-opacity="0.06"/></linearGradient>
+        <linearGradient id="sl-vm-rose-center" gradientUnits="userSpaceOnUse" x1="-54" y1="-46" x2="-5" y2="32"><stop offset="0" stop-color="#995274" stop-opacity="0.95"/><stop offset="0.55" stop-color="#371d38" stop-opacity="0.88"/><stop offset="1" stop-color="#ff97d4" stop-opacity="0.63"/></linearGradient>
+        <linearGradient id="sl-vm-pad" gradientUnits="userSpaceOnUse" x1="-26" y1="-58" x2="26" y2="49"><stop offset="0" stop-color="#26464d" stop-opacity="0.85"/><stop offset="0.5" stop-color="#141d25" stop-opacity="0.87"/><stop offset="1" stop-color="#32253b" stop-opacity="0.84"/></linearGradient>
+        <linearGradient id="sl-vm-pad-rim" gradientUnits="userSpaceOnUse" x1="-29" y1="0" x2="29" y2="0"><stop offset="0" stop-color="#abfafc" stop-opacity="1"/><stop offset="0.5" stop-color="#d5dbec" stop-opacity="0.72"/><stop offset="1" stop-color="#fabced" stop-opacity="1"/></linearGradient>
+        <linearGradient id="sl-vm-close-rim" gradientUnits="userSpaceOnUse" x1="0" y1="68" x2="0" y2="92"><stop offset="0" stop-color="#e1dde7" stop-opacity="1"/><stop offset="1" stop-color="#fb94b7" stop-opacity="1"/></linearGradient>
+        <linearGradient id="sl-vm-arrow" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="11" y2="18"><stop offset="0" stop-color="#6d8da7" stop-opacity="0.95"/><stop offset="1" stop-color="#24354d" stop-opacity="0.95"/></linearGradient>
+        <linearGradient id="sl-vm-arrow-cyan" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="11" y2="18"><stop offset="0" stop-color="#f6fffd" stop-opacity="1"/><stop offset="1" stop-color="#68ebdd" stop-opacity="1"/></linearGradient>
+        <linearGradient id="sl-vm-arrow-rose" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="11" y2="18"><stop offset="0" stop-color="#fff3fc" stop-opacity="1"/><stop offset="1" stop-color="#ff91c9" stop-opacity="1"/></linearGradient>
+        <linearGradient id="sl-vm-ring" gradientUnits="userSpaceOnUse" x1="-98" y1="0" x2="98" y2="0"><stop offset="0" stop-color="#367080" stop-opacity="0.72"/><stop offset="0.5" stop-color="#202831" stop-opacity="0.71"/><stop offset="1" stop-color="#6c425c" stop-opacity="0.7"/></linearGradient>
+        <linearGradient id="sl-vm-ring-rim" gradientUnits="userSpaceOnUse" x1="-98" y1="0" x2="98" y2="0"><stop offset="0" stop-color="#83fdff" stop-opacity="1"/><stop offset="0.5" stop-color="#e1e5f0" stop-opacity="0.88"/><stop offset="1" stop-color="#ffa8dc" stop-opacity="1"/></linearGradient>
+        <clipPath id="sl-vm-upper-outline"><path d="M -28 -1.7 C -46 -1.7 -67 -1.3 -78 -2.2 C -102 -4.5 -104 -26 -110 -50 C -113 -64 -120 -76 -124 -84 C -130 -99 -115 -99 -102 -95 C -72 -88 -44 -67 -30 -43 C -27 -38 -28 -15 -28 -1.7 Z"/></clipPath>
+        <g id="sl-vm-upper-cyan"><path d="M -28 -1.7 C -46 -1.7 -67 -1.3 -78 -2.2 C -102 -4.5 -104 -26 -110 -50 C -113 -64 -120 -76 -124 -84 C -130 -99 -115 -99 -102 -95 C -72 -88 -44 -67 -30 -43 C -27 -38 -28 -15 -28 -1.7 Z" fill="url(#sl-vm-cyan-glass)" stroke="url(#sl-vm-cyan-rim)" stroke-width="1.5"/><g clip-path="url(#sl-vm-upper-outline)"><path d="M -28 -1.7 C -46 -1.7 -67 -1.3 -78 -2.2 C -102 -4.5 -104 -26 -110 -50 C -113 -64 -120 -76 -124 -84 C -130 -99 -115 -99 -102 -95 C -72 -88 -44 -67 -30 -43 C -27 -38 -28 -15 -28 -1.7 Z" fill="none" stroke="url(#sl-vm-cyan-rim)" stroke-width="5.8" opacity=".35"/><path d="M -121 -89 C -110 -104 -61 -78 -43 -59 C -35 -49 -29 -40 -29 -34 C -42 -48 -55 -58 -71 -62 C -91 -64 -108 -66 -116 -78 C -120 -82 -122 -86 -121 -89 Z" fill="url(#sl-vm-cyan-shine)"/><path d="M -28 -3.5 C -50 -10 -68 -18 -94 -24 C -103 -26 -107 -34 -108 -44 M -29 -9 C -42 -30 -49 -52 -72 -66 C -80 -71 -100 -71 -116 -80 M -43 -36 C -61 -45 -76 -54 -99 -59 C -107 -60 -110 -65 -113 -73 M -55 -12 C -68 -17 -85 -16 -102 -22" fill="none" stroke="#77f5f1" stroke-opacity=".65" stroke-width=".75"/><path d="M -29 -3 C -51 -3 -73 -3 -81 -5 C -92 -8 -98 -13 -102 -21" fill="none" stroke="#77f5f1" stroke-width="4.5" stroke-opacity=".32"/><path d="M -29 -3 C -51 -3 -73 -3 -81 -5 C -92 -8 -98 -13 -102 -21" fill="none" stroke="#e8feff" stroke-width="1.2" stroke-opacity=".70"/><path d="M -123 -88 C -124 -101 -104 -96 -89 -90 C -74 -84 -56 -73 -46 -64" fill="none" stroke="#fff" stroke-width="1.25" stroke-opacity=".59"/><circle cx="-111" cy="-84" r="1.05" fill="#77f5f1" fill-opacity=".83"/><circle cx="-91" cy="-73" r="1.05" fill="#77f5f1" fill-opacity=".83"/><circle cx="-71" cy="-62" r="1.05" fill="#77f5f1" fill-opacity=".83"/><circle cx="-91" cy="-27" r="1.05" fill="#77f5f1" fill-opacity=".83"/><circle cx="-58" cy="-27" r="1.05" fill="#77f5f1" fill-opacity=".83"/><circle cx="-94" cy="-51" r="1.05" fill="#77f5f1" fill-opacity=".83"/><circle cx="-34" cy="-7" r="1.05" fill="#77f5f1" fill-opacity=".83"/></g></g>
+        <g id="sl-vm-upper-rose"><path d="M -28 -1.7 C -46 -1.7 -67 -1.3 -78 -2.2 C -102 -4.5 -104 -26 -110 -50 C -113 -64 -120 -76 -124 -84 C -130 -99 -115 -99 -102 -95 C -72 -88 -44 -67 -30 -43 C -27 -38 -28 -15 -28 -1.7 Z" fill="url(#sl-vm-rose-glass)" stroke="url(#sl-vm-rose-rim)" stroke-width="1.5"/><g clip-path="url(#sl-vm-upper-outline)"><path d="M -28 -1.7 C -46 -1.7 -67 -1.3 -78 -2.2 C -102 -4.5 -104 -26 -110 -50 C -113 -64 -120 -76 -124 -84 C -130 -99 -115 -99 -102 -95 C -72 -88 -44 -67 -30 -43 C -27 -38 -28 -15 -28 -1.7 Z" fill="none" stroke="url(#sl-vm-rose-rim)" stroke-width="5.8" opacity=".35"/><path d="M -121 -89 C -110 -104 -61 -78 -43 -59 C -35 -49 -29 -40 -29 -34 C -42 -48 -55 -58 -71 -62 C -91 -64 -108 -66 -116 -78 C -120 -82 -122 -86 -121 -89 Z" fill="url(#sl-vm-rose-shine)"/><path d="M -28 -3.5 C -50 -10 -68 -18 -94 -24 C -103 -26 -107 -34 -108 -44 M -29 -9 C -42 -30 -49 -52 -72 -66 C -80 -71 -100 -71 -116 -80 M -43 -36 C -61 -45 -76 -54 -99 -59 C -107 -60 -110 -65 -113 -73 M -55 -12 C -68 -17 -85 -16 -102 -22" fill="none" stroke="#ff97d4" stroke-opacity=".65" stroke-width=".75"/><path d="M -29 -3 C -51 -3 -73 -3 -81 -5 C -92 -8 -98 -13 -102 -21" fill="none" stroke="#ff97d4" stroke-width="4.5" stroke-opacity=".32"/><path d="M -29 -3 C -51 -3 -73 -3 -81 -5 C -92 -8 -98 -13 -102 -21" fill="none" stroke="#e8feff" stroke-width="1.2" stroke-opacity=".70"/><path d="M -123 -88 C -124 -101 -104 -96 -89 -90 C -74 -84 -56 -73 -46 -64" fill="none" stroke="#fff" stroke-width="1.25" stroke-opacity=".59"/><circle cx="-111" cy="-84" r="1.05" fill="#ff97d4" fill-opacity=".83"/><circle cx="-91" cy="-73" r="1.05" fill="#ff97d4" fill-opacity=".83"/><circle cx="-71" cy="-62" r="1.05" fill="#ff97d4" fill-opacity=".83"/><circle cx="-91" cy="-27" r="1.05" fill="#ff97d4" fill-opacity=".83"/><circle cx="-58" cy="-27" r="1.05" fill="#ff97d4" fill-opacity=".83"/><circle cx="-94" cy="-51" r="1.05" fill="#ff97d4" fill-opacity=".83"/><circle cx="-34" cy="-7" r="1.05" fill="#ff97d4" fill-opacity=".83"/></g></g>
+        <clipPath id="sl-vm-lower-outline"><path d="M -28 2.3 C -50 2.8 -75 5 -90 19 C -97 25 -100 35 -95 41 C -96 47 -93 54 -87 57 C -86 64 -80 70 -76 71 C -72 79 -57 85 -49 76 C -39 66 -33 48 -28 34 Z"/></clipPath>
+        <g id="sl-vm-lower-cyan"><path d="M -28 2.3 C -50 2.8 -75 5 -90 19 C -97 25 -100 35 -95 41 C -96 47 -93 54 -87 57 C -86 64 -80 70 -76 71 C -72 79 -57 85 -49 76 C -39 66 -33 48 -28 34 Z" fill="url(#sl-vm-cyan-glass)" stroke="url(#sl-vm-cyan-rim)" stroke-width="1.5"/><g clip-path="url(#sl-vm-lower-outline)"><path d="M -28 2.3 C -50 2.8 -75 5 -90 19 C -97 25 -100 35 -95 41 C -96 47 -93 54 -87 57 C -86 64 -80 70 -76 71 C -72 79 -57 85 -49 76 C -39 66 -33 48 -28 34 Z" fill="none" stroke="url(#sl-vm-cyan-rim)" stroke-width="5.8" opacity=".35"/><path d="M -29 4 C -52 4 -86 12 -93 26 C -100 40 -93 33 -88 29 C -76 19 -54 12 -29 8 Z" fill="url(#sl-vm-cyan-shine)"/><path d="M -29.5 5 C -44 13 -75 18 -95 37 M -29.5 10 C -45 25 -68 30 -89 54 M -29.5 16 C -41 35 -69 48 -78 68 M -43 39 C -53 55 -56 68 -58 79" fill="none" stroke="#77f5f1" stroke-opacity=".65" stroke-width=".75"/><path d="M -87 56 C -84 65 -79 69 -75 70 C -64 83 -55 82 -48 74" fill="none" stroke="#77f5f1" stroke-width="4.5" stroke-opacity=".32"/><path d="M -87 56 C -84 65 -79 69 -75 70 C -64 83 -55 82 -48 74" fill="none" stroke="#e8feff" stroke-width="1.2" stroke-opacity=".70"/><path d="M -33 4.2 C -57 6 -83 13 -92 25" fill="none" stroke="#fff" stroke-width="1.25" stroke-opacity=".59"/><circle cx="-82" cy="22" r="1.05" fill="#77f5f1" fill-opacity=".83"/><circle cx="-65" cy="39" r="1.05" fill="#77f5f1" fill-opacity=".83"/><circle cx="-56" cy="56" r="1.05" fill="#77f5f1" fill-opacity=".83"/><circle cx="-49" cy="29" r="1.05" fill="#77f5f1" fill-opacity=".83"/><circle cx="-36" cy="9" r="1.05" fill="#77f5f1" fill-opacity=".83"/></g></g>
+        <g id="sl-vm-lower-rose"><path d="M -28 2.3 C -50 2.8 -75 5 -90 19 C -97 25 -100 35 -95 41 C -96 47 -93 54 -87 57 C -86 64 -80 70 -76 71 C -72 79 -57 85 -49 76 C -39 66 -33 48 -28 34 Z" fill="url(#sl-vm-rose-glass)" stroke="url(#sl-vm-rose-rim)" stroke-width="1.5"/><g clip-path="url(#sl-vm-lower-outline)"><path d="M -28 2.3 C -50 2.8 -75 5 -90 19 C -97 25 -100 35 -95 41 C -96 47 -93 54 -87 57 C -86 64 -80 70 -76 71 C -72 79 -57 85 -49 76 C -39 66 -33 48 -28 34 Z" fill="none" stroke="url(#sl-vm-rose-rim)" stroke-width="5.8" opacity=".35"/><path d="M -29 4 C -52 4 -86 12 -93 26 C -100 40 -93 33 -88 29 C -76 19 -54 12 -29 8 Z" fill="url(#sl-vm-rose-shine)"/><path d="M -29.5 5 C -44 13 -75 18 -95 37 M -29.5 10 C -45 25 -68 30 -89 54 M -29.5 16 C -41 35 -69 48 -78 68 M -43 39 C -53 55 -56 68 -58 79" fill="none" stroke="#ff97d4" stroke-opacity=".65" stroke-width=".75"/><path d="M -87 56 C -84 65 -79 69 -75 70 C -64 83 -55 82 -48 74" fill="none" stroke="#ff97d4" stroke-width="4.5" stroke-opacity=".32"/><path d="M -87 56 C -84 65 -79 69 -75 70 C -64 83 -55 82 -48 74" fill="none" stroke="#e8feff" stroke-width="1.2" stroke-opacity=".70"/><path d="M -33 4.2 C -57 6 -83 13 -92 25" fill="none" stroke="#fff" stroke-width="1.25" stroke-opacity=".59"/><circle cx="-82" cy="22" r="1.05" fill="#ff97d4" fill-opacity=".83"/><circle cx="-65" cy="39" r="1.05" fill="#ff97d4" fill-opacity=".83"/><circle cx="-56" cy="56" r="1.05" fill="#ff97d4" fill-opacity=".83"/><circle cx="-49" cy="29" r="1.05" fill="#ff97d4" fill-opacity=".83"/><circle cx="-36" cy="9" r="1.05" fill="#ff97d4" fill-opacity=".83"/></g></g>
+        <g id="sl-vm-expanded"><use href="#sl-vm-upper-cyan" class="vm-part-left"/><use href="#sl-vm-upper-rose" class="vm-part-right" transform="scale(-1 1)"/><use href="#sl-vm-lower-cyan" class="vm-part-function-left"/><use href="#sl-vm-lower-rose" class="vm-part-function-right" transform="scale(-1 1)"/>
+            <g class="vm-part-center"><rect x="-26" y="-58" width="52" height="107" rx="16" fill="url(#sl-vm-pad)" stroke="url(#sl-vm-pad-rim)" stroke-width="1.4"/></g>
+            <g class="vm-part-middle"><rect x="-27" y="-97" width="54" height="20" rx="10" fill="url(#sl-vm-pad)" stroke="url(#sl-vm-pad-rim)" stroke-width="1.4"/>
+              <rect class="vm-unlabeled-icon" x="-4" y="-93" width="8" height="12" rx="4" fill="none" stroke="#d8e8f3"/><path class="vm-unlabeled-icon" d="M-2 -87h4" stroke="#d8e8f3"/></g>
+            <g class="vm-part-close"><circle cy="80" r="12" fill="url(#sl-vm-pad)" stroke="url(#sl-vm-close-rim)" stroke-width="1.4"/>
+              <path d="M-5 75l10 10m0-10l-10 10" fill="none" stroke="#f6eaf3" stroke-linecap="round" stroke-width="1.5"/></g></g>
+        <g id="sl-vm-collapsed"><g transform="scale(.22 .195) translate(0 12)"><use href="#sl-vm-upper-cyan" class="vm-part-left"/><use href="#sl-vm-upper-rose" class="vm-part-right" transform="scale(-1 1)"/><use href="#sl-vm-lower-cyan" class="vm-part-function-left"/><use href="#sl-vm-lower-rose" class="vm-part-function-right" transform="scale(-1 1)"/></g><path d="M -2 -10 Q -7 -22 -17 -31 M 2 -10 Q 7 -22 17 -31" fill="none" stroke="#daf1f7" stroke-width="1.45"/><ellipse cx="0" cy="1" rx="3.4" ry="14" fill="url(#sl-vm-pad)" stroke="url(#sl-vm-pad-rim)" stroke-width="1.25"/><circle cy="-14" r="3.3" fill="#bedde9"/></g>
+        <g id="sl-vm-wheel-cyan"><path d="M -2.7 -0.8 C -17 0.2 -29 0.8 -38 -0.7 C -52 -2.7 -55 -10.5 -58.2 -21.8 C -59.9 -28.8 -64.8 -35.8 -64.2 -40.5 C -63.5 -46.4 -49.5 -45.2 -36.3 -38.4 C -20.1 -30.2 -7.8 -13.4 -2.7 -0.8 Z M -2.7 1.1 C -12.6 1.1 -28.1 1.6 -38.2 9.1 C -45.1 13.9 -47.3 19.8 -43.1 24.3 C -42.9 29.1 -39.4 32.1 -36.1 33.4 C -33.5 39.1 -25 42.5 -19 38.8 C -10.2 33 -5.8 16.4 -2.7 1.1 Z" fill="url(#sl-vm-cyan-center)" stroke="url(#sl-vm-cyan-rim)" stroke-width=".95"/><path d="M -63 -39.3 C -61.2 -47.8 -36.5 -36.6 -25.5 -26.6 C -20.1 -21.9 -15.1 -17.1 -13.1 -13.7 C -30.6 -26.3 -41.1 -26 -50.5 -28.4 C -56.1 -29.8 -59.9 -34.2 -63 -39.3 Z M -3.6 1.7 C -18.1 1.5 -34.3 3 -41.5 13.9 C -32.2 7.1 -18.7 7.7 -3.6 1.7 Z" fill="url(#sl-vm-cyan-shine)"/><path d="M -54.2 -30.9 C -40.7 -31.3 -33.1 -21.5 -27.8 -15.7 C -31.5 -13.5 -44 -14.7 -50.8 -19.6 C -55.4 -23.5 -58.6 -29.2 -54.2 -30.9 Z M -40.9 15.3 C -30.9 10.3 -18.3 5.1 -8.1 3.2 C -17.2 11.2 -29.2 22.1 -39.8 24.3 C -44.1 24.8 -45.4 18.9 -40.9 15.3 Z" fill="#77f5f1" opacity=".18"/><path d="M -3.1 -1.5 C -17.4 -7.3 -28.1 -17.2 -36.1 -26.2 C -41.1 -31.8 -50.3 -32.4 -57.2 -33.9 M -17.6 -9.2 C -28.7 -12.6 -41.3 -13.6 -50.8 -17.3 C -55.1 -19 -56.4 -24.4 -57.9 -27.6 M -11.9 -5.8 C -20.8 -5.6 -37 -5.6 -46.6 -8.8 M -31.8 -21.6 C -31.8 -29.2 -37 -33 -42.4 -37.6 M -3.5 2.8 C -15.7 5 -28.2 11.4 -42.1 17 M -5.3 5.1 C -14.9 11.7 -25.9 16.7 -40.4 26.8 M -7.1 9.7 C -16 15.9 -26.3 24.8 -34.5 33.7 M -11.1 19 C -19.7 25.7 -21.7 32.3 -25.2 37.8" fill="none" stroke="#77f5f1" opacity=".67" stroke-width=".65"/></g>
+        <g id="sl-vm-wheel-rose"><path d="M -2.7 -0.8 C -17 0.2 -29 0.8 -38 -0.7 C -52 -2.7 -55 -10.5 -58.2 -21.8 C -59.9 -28.8 -64.8 -35.8 -64.2 -40.5 C -63.5 -46.4 -49.5 -45.2 -36.3 -38.4 C -20.1 -30.2 -7.8 -13.4 -2.7 -0.8 Z M -2.7 1.1 C -12.6 1.1 -28.1 1.6 -38.2 9.1 C -45.1 13.9 -47.3 19.8 -43.1 24.3 C -42.9 29.1 -39.4 32.1 -36.1 33.4 C -33.5 39.1 -25 42.5 -19 38.8 C -10.2 33 -5.8 16.4 -2.7 1.1 Z" fill="url(#sl-vm-rose-center)" stroke="url(#sl-vm-rose-rim)" stroke-width=".95"/><path d="M -63 -39.3 C -61.2 -47.8 -36.5 -36.6 -25.5 -26.6 C -20.1 -21.9 -15.1 -17.1 -13.1 -13.7 C -30.6 -26.3 -41.1 -26 -50.5 -28.4 C -56.1 -29.8 -59.9 -34.2 -63 -39.3 Z M -3.6 1.7 C -18.1 1.5 -34.3 3 -41.5 13.9 C -32.2 7.1 -18.7 7.7 -3.6 1.7 Z" fill="url(#sl-vm-rose-shine)"/><path d="M -54.2 -30.9 C -40.7 -31.3 -33.1 -21.5 -27.8 -15.7 C -31.5 -13.5 -44 -14.7 -50.8 -19.6 C -55.4 -23.5 -58.6 -29.2 -54.2 -30.9 Z M -40.9 15.3 C -30.9 10.3 -18.3 5.1 -8.1 3.2 C -17.2 11.2 -29.2 22.1 -39.8 24.3 C -44.1 24.8 -45.4 18.9 -40.9 15.3 Z" fill="#ff97d4" opacity=".18"/><path d="M -3.1 -1.5 C -17.4 -7.3 -28.1 -17.2 -36.1 -26.2 C -41.1 -31.8 -50.3 -32.4 -57.2 -33.9 M -17.6 -9.2 C -28.7 -12.6 -41.3 -13.6 -50.8 -17.3 C -55.1 -19 -56.4 -24.4 -57.9 -27.6 M -11.9 -5.8 C -20.8 -5.6 -37 -5.6 -46.6 -8.8 M -31.8 -21.6 C -31.8 -29.2 -37 -33 -42.4 -37.6 M -3.5 2.8 C -15.7 5 -28.2 11.4 -42.1 17 M -5.3 5.1 C -14.9 11.7 -25.9 16.7 -40.4 26.8 M -7.1 9.7 C -16 15.9 -26.3 24.8 -34.5 33.7 M -11.1 19 C -19.7 25.7 -21.7 32.3 -25.2 37.8" fill="none" stroke="#ff97d4" opacity=".67" stroke-width=".65"/></g>
+        <clipPath id="sl-vm-hit-center"><rect x="118" y="78" width="52" height="107" rx="16"/></clipPath>
+        <clipPath id="sl-vm-hit-middle"><rect x="115" y="32" width="58" height="34" rx="15"/></clipPath>
+        <clipPath id="sl-vm-hit-close"><rect x="126" y="199" width="36" height="42" rx="15"/></clipPath>
+        <clipPath id="sl-vm-hit-left"><path d="M -28 -1.7 C -46 -1.7 -67 -1.3 -78 -2.2 C -102 -4.5 -104 -26 -110 -50 C -113 -64 -120 -76 -124 -84 C -130 -99 -115 -99 -102 -95 C -72 -88 -44 -67 -30 -43 C -27 -38 -28 -15 -28 -1.7 Z" transform="translate(144 136)"/></clipPath>
+        <clipPath id="sl-vm-hit-right"><path d="M -28 -1.7 C -46 -1.7 -67 -1.3 -78 -2.2 C -102 -4.5 -104 -26 -110 -50 C -113 -64 -120 -76 -124 -84 C -130 -99 -115 -99 -102 -95 C -72 -88 -44 -67 -30 -43 C -27 -38 -28 -15 -28 -1.7 Z" transform="translate(144 136) scale(-1 1)"/></clipPath>
+        <clipPath id="sl-vm-hit-function-left"><path d="M -28 2.3 C -50 2.8 -75 5 -90 19 C -97 25 -100 35 -95 41 C -96 47 -93 54 -87 57 C -86 64 -80 70 -76 71 C -72 79 -57 85 -49 76 C -39 66 -33 48 -28 34 Z" transform="translate(144 136)"/></clipPath>
+        <clipPath id="sl-vm-hit-function-right"><path d="M -28 2.3 C -50 2.8 -75 5 -90 19 C -97 25 -100 35 -95 41 C -96 47 -93 54 -87 57 C -86 64 -80 70 -76 71 C -72 79 -57 85 -49 76 C -39 66 -33 48 -28 34 Z" transform="translate(144 136) scale(-1 1)"/></clipPath>
+        <clipPath id="sl-vm-arrow-clip"><path d="M 0 0 L 13 8.5 L 8.5 9.9 L 12 15.2 L 8.7 17.5 L 5.2 12.1 L 2 15.9 Z"/></clipPath>
+        <g id="sl-vm-arrow-body"><path d="M 0 0 L 13 8.5 L 8.5 9.9 L 12 15.2 L 8.7 17.5 L 5.2 12.1 L 2 15.9 Z" fill="url(#sl-vm-arrow)"/><g clip-path="url(#sl-vm-arrow-clip)"><path d="M 0 0 L 10.4 17.6 L -3 20 L -3 -2 Z" class="vm-cursor-left" fill="url(#sl-vm-arrow-cyan)"/><path d="M 0 0 L 10.4 17.6 L 16 18 L 16 -2 Z" class="vm-cursor-right" fill="url(#sl-vm-arrow-rose)"/></g><path d="M 0 0 L 13 8.5 L 8.5 9.9 L 12 15.2 L 8.7 17.5 L 5.2 12.1 L 2 15.9 Z" fill="none" stroke="#e0ecf8" stroke-width=".8"/></g>
+      </defs></svg>
       <div id="vmouse" role="group" aria-label="虚拟鼠标" hidden>
-        <button id="vmouseHandle" type="button" data-vmouse="handle" aria-label="展开虚拟鼠标" aria-expanded="false" aria-controls="vmousePanel"><span class="vmouse-icon" aria-hidden="true"></span></button>
+        <button id="vmouseHandle" type="button" data-vmouse="handle" aria-label="展开虚拟鼠标" aria-expanded="false" aria-controls="vmousePanel">
+          <svg viewBox="-28 -28 56 56" aria-hidden="true"><use href="#sl-vm-collapsed"/></svg>
+        </button>
         <div id="vmousePanel" hidden>
-          <button id="vmouseCenter" type="button" data-vmouse="center" aria-label="拖动鼠标光标"></button>
-          <button id="vmouseLeft" type="button" data-vmouse="left" aria-label="鼠标左键"><span aria-hidden="true">左</span></button>
-          <button id="vmouseRight" type="button" data-vmouse="right" aria-label="鼠标右键"><span aria-hidden="true">右</span></button>
-          <button id="vmouseMiddle" type="button" data-vmouse="middle" aria-label="鼠标中键，长按使用滚轮"><span class="vmouse-icon" aria-hidden="true"></span></button>
-          <button id="vmouseClose" type="button" data-vmouse="close" aria-label="收起虚拟鼠标"><span aria-hidden="true">×</span></button>
-          <div id="vmouseWheel" aria-hidden="true" hidden></div>
-          <span id="vmouseCursor" aria-hidden="true"></span>
+          <svg class="vm-expanded-art" viewBox="0 0 270 262" aria-hidden="true"><use href="#sl-vm-expanded" transform="translate(144 136)"/></svg>
+          <button id="vmouseCenter" type="button" data-vmouse="center" aria-label="拖动鼠标光标" style="--vm-label-x:144px;--vm-label-y:132px;--vm-hit:url(#sl-vm-hit-center)"><span class="vm-control-label" aria-hidden="true">触控区</span></button>
+          <button id="vmouseLeft" type="button" data-vmouse="left" aria-label="鼠标左键" style="--vm-label-x:78px;--vm-label-y:94px;--vm-hit:url(#sl-vm-hit-left)"><span class="vm-control-label" aria-hidden="true">左键</span></button>
+          <button id="vmouseRight" type="button" data-vmouse="right" aria-label="鼠标右键" style="--vm-label-x:210px;--vm-label-y:94px;--vm-hit:url(#sl-vm-hit-right)"><span class="vm-control-label" aria-hidden="true">右键</span></button>
+          <button id="vmouseFunctionLeft" type="button" data-vmouse="function-left" aria-label="左侧自定义功能键" style="--vm-label-x:79px;--vm-label-y:173px;--vm-hit:url(#sl-vm-hit-function-left)"><span class="vm-control-label" aria-hidden="true">未设置</span></button>
+          <button id="vmouseFunctionRight" type="button" data-vmouse="function-right" aria-label="右侧自定义功能键" style="--vm-label-x:209px;--vm-label-y:173px;--vm-hit:url(#sl-vm-hit-function-right)"><span class="vm-control-label" aria-hidden="true">未设置</span></button>
+          <button id="vmouseMiddle" type="button" data-vmouse="middle" aria-label="鼠标中键，长按使用滚轮" style="--vm-label-x:144px;--vm-label-y:49px;--vm-hit:url(#sl-vm-hit-middle)"><span class="vm-control-label" aria-hidden="true">中键</span></button>
+          <button id="vmouseClose" type="button" data-vmouse="close" aria-label="收起虚拟鼠标" style="--vm-label-x:144px;--vm-label-y:238px;--vm-hit:url(#sl-vm-hit-close)"><span class="vm-control-label" aria-hidden="true">关闭</span></button>
+          <svg id="vmouseWheel" viewBox="0 0 270 262" aria-hidden="true" hidden>
+            <g transform="translate(144 136)">
+              <path d="M108 0A108 108 0 1 0 -108 0A108 108 0 1 0 108 0ZM88 0A88 88 0 1 0 -88 0A88 88 0 1 0 88 0Z" fill="url(#sl-vm-ring)" fill-rule="evenodd"/>
+              <circle r="104" fill="none" stroke="url(#sl-vm-ring-rim)" stroke-width="4" opacity=".30"/>
+              <circle r="92" fill="none" stroke="url(#sl-vm-ring-rim)" stroke-width="3" opacity=".24"/>
+              <circle r="108" fill="none" stroke="url(#sl-vm-ring-rim)" stroke-width="1.35"/>
+              <circle r="88" fill="none" stroke="url(#sl-vm-ring-rim)" stroke-width=".85" opacity=".75"/>
+              <g fill="none" stroke="url(#sl-vm-ring-rim)" stroke-width=".72" opacity=".75"><path d="M104 0 Q101 3 89.6 20.7" transform="rotate(16)"/><path d="M104 0 Q101 3 89.6 20.7" transform="rotate(40)"/><path d="M104 0 Q101 3 89.6 20.7" transform="rotate(64)"/><path d="M104 0 Q101 3 89.6 20.7" transform="rotate(106)"/><path d="M104 0 Q101 3 89.6 20.7" transform="rotate(130)"/><path d="M104 0 Q101 3 89.6 20.7" transform="rotate(154)"/><path d="M104 0 Q101 3 89.6 20.7" transform="rotate(196)"/><path d="M104 0 Q101 3 89.6 20.7" transform="rotate(220)"/><path d="M104 0 Q101 3 89.6 20.7" transform="rotate(244)"/><path d="M104 0 Q101 3 89.6 20.7" transform="rotate(286)"/><path d="M104 0 Q101 3 89.6 20.7" transform="rotate(310)"/><path d="M104 0 Q101 3 89.6 20.7" transform="rotate(334)"/></g>
+              <g stroke="#f1fdff" stroke-linecap="round" opacity=".88"><path d="M89.5 0H105.5" transform="rotate(0)" stroke-width="2.3"/><path d="M90 0H96.2" transform="rotate(15)" stroke-width="1.15"/><path d="M90 0H96.2" transform="rotate(30)" stroke-width="1.15"/><path d="M90 0H96.2" transform="rotate(45)" stroke-width="1.15"/><path d="M90 0H96.2" transform="rotate(60)" stroke-width="1.15"/><path d="M90 0H96.2" transform="rotate(75)" stroke-width="1.15"/><path d="M89.5 0H105.5" transform="rotate(90)" stroke-width="2.3"/><path d="M90 0H96.2" transform="rotate(105)" stroke-width="1.15"/><path d="M90 0H96.2" transform="rotate(120)" stroke-width="1.15"/><path d="M90 0H96.2" transform="rotate(135)" stroke-width="1.15"/><path d="M90 0H96.2" transform="rotate(150)" stroke-width="1.15"/><path d="M90 0H96.2" transform="rotate(165)" stroke-width="1.15"/><path d="M89.5 0H105.5" transform="rotate(180)" stroke-width="2.3"/><path d="M90 0H96.2" transform="rotate(195)" stroke-width="1.15"/><path d="M90 0H96.2" transform="rotate(210)" stroke-width="1.15"/><path d="M90 0H96.2" transform="rotate(225)" stroke-width="1.15"/><path d="M90 0H96.2" transform="rotate(240)" stroke-width="1.15"/><path d="M90 0H96.2" transform="rotate(255)" stroke-width="1.15"/><path d="M89.5 0H105.5" transform="rotate(270)" stroke-width="2.3"/><path d="M90 0H96.2" transform="rotate(285)" stroke-width="1.15"/><path d="M90 0H96.2" transform="rotate(300)" stroke-width="1.15"/><path d="M90 0H96.2" transform="rotate(315)" stroke-width="1.15"/><path d="M90 0H96.2" transform="rotate(330)" stroke-width="1.15"/><path d="M90 0H96.2" transform="rotate(345)" stroke-width="1.15"/></g>
+              <g id="vmouseWheelIndicator" transform="rotate(-90)" fill="none" stroke-linecap="round">
+                <path d="M97 -13.5A98 98 0 0 1 97 13.5" stroke="#ff80c9" stroke-width="14" opacity=".30"/>
+                <path d="M103 -14.5A104 104 0 0 1 103 14.5" stroke="#ff91d2" stroke-width="5.5" opacity=".57"/>
+                <path d="M103 -14.5A104 104 0 0 1 103 14.5" stroke="#ffd5f0" stroke-width="1.8"/>
+              </g>
+              <use href="#sl-vm-wheel-cyan"/><use href="#sl-vm-wheel-rose" transform="scale(-1 1)"/>
+              <path d="M -1.8 -9 C -6.2 -18.2 -10.3 -29.7 -18.7 -34.2 M 1.8 -9 C 6.2 -18.2 10.3 -29.7 18.7 -34.2" fill="none" stroke="#d4e9f6" stroke-opacity=".82" stroke-width=".62"/>
+              <ellipse cy="13" rx="2.2" ry="12" fill="url(#sl-vm-pad)" stroke="#aabadd" stroke-width=".66"/>
+              <ellipse cy="1" rx="3.5" ry="8" fill="url(#sl-vm-pad)" stroke="#c2cedb" stroke-width=".62"/>
+              <circle cy="-8.3" r="3.25" fill="url(#sl-vm-pad)" stroke="#c5deea" stroke-width=".65"/>
+            </g>
+          </svg>
         </div>
+        <svg id="vmouseCursor" viewBox="0 0 13 18" aria-hidden="true" hidden><use href="#sl-vm-arrow-body"/></svg>
+      </div>
+      <div id="vmousePreview" aria-label="虚拟鼠标真实大小预览" hidden>
+        <svg viewBox="0 0 270 262" aria-hidden="true">
+          <use href="#sl-vm-expanded" transform="translate(144 136)"/>
+          <g class="vm-preview-labels" text-anchor="middle" dominant-baseline="middle" fill="#f0faff" font-size="13">
+            <text x="78" y="94">左键</text><text x="210" y="94">右键</text>
+            <text id="vmousePreviewLeft" x="79" y="173" font-size="10"></text>
+            <text id="vmousePreviewRight" x="209" y="173" font-size="10"></text>
+            <text x="144" y="49">中键</text><text x="144" y="132">触控区</text>
+            <text x="144" y="237" font-size="9">关闭</text>
+          </g>
+        </svg>
       </div>
     </div>
+    <form id="mobilePhoneDock" aria-label="手机输入" class="remote-keyboard-dock" hidden>
+      <input id="mobilePhoneText" type="text" autocomplete="off" autocapitalize="off" enterkeyhint="enter"
+        aria-label="输入并发送到电脑">
+      <div id="mobilePhoneKeys" class="remote-key-actions" aria-label="输入工具">
+        <button id="mobilePhoneFocus" class="hbtn on" type="button">手机输入</button>
+        <button id="mobilePhoneShortcuts" class="hbtn" type="button">编辑快捷键</button>
+        <button id="mobilePhoneComputer" class="hbtn" type="button">电脑键盘</button>
+        <button id="mobilePhoneFn" class="hbtn" type="button" aria-label="Fn，打开功能键">Fn</button>
+        <button id="mobilePhoneClose" class="hbtn" type="button">收起</button>
+        <button class="hbtn" type="button" data-phone-modifier="Ctrl" aria-pressed="false">Ctrl</button>
+        <button class="hbtn" type="button" data-phone-modifier="Alt" aria-pressed="false">Alt</button>
+        <button class="hbtn" type="button" data-phone-modifier="Shift" aria-pressed="false">Shift</button>
+        <button class="hbtn" type="button" data-phone-modifier="Win" aria-pressed="false">Win</button>
+        <button id="mobilePhoneEscape" class="hbtn" type="button">Esc</button>
+        <button id="mobilePhoneTab" class="hbtn" type="button">Tab</button>
+      </div>
+      <span id="mobilePhoneStatus" class="remote-status" role="status"></span>
+    </form>
+    <section id="mobileComputerDock" aria-label="电脑键盘" class="remote-keyboard-dock" hidden>
+      <div id="mobileComputerKeys" class="remote-keyboard"></div>
+      <button id="mobileComputerClose" class="hbtn" type="button">关闭</button>
+    </section>
+    <dialog id="vmouseBindingDialog" class="remote-dialog" aria-labelledby="vmouseBindingTitle">
+      <h3 id="vmouseBindingTitle">选择自定义功能</h3>
+      <div id="vmouseBindingTypes" class="remote-key-actions"></div>
+      <div id="vmouseBindingContent"></div>
+      <footer class="remote-key-actions">
+        <button id="vmouseBindSave" type="button" class="hbtn on" hidden>保存</button>
+        <button id="vmouseBindCancel" type="button" class="hbtn">取消</button>
+      </footer>
+    </dialog>
+    <dialog id="mobileSessionDialog" class="remote-dialog" aria-labelledby="mobileSessionTitle">
+      <h3 id="mobileSessionTitle">切换会话</h3>
+      <div id="mobileSessionOptions" class="remote-key-actions"></div>
+      <footer><button id="mobileSessionClose" type="button" class="hbtn">取消</button></footer>
+    </dialog>
     <section id="gameLayoutEditor" aria-label="编辑游戏键位" hidden>
       <div class="game-layout-fields">
         <label>控件<select id="gameLayoutControl"></select></label>
         <label>名称<input id="gameLayoutLabel" type="text" maxlength="12" placeholder="跟随按键" autocomplete="off"></label>
-        <label>按键<select id="gameLayoutKey"></select></label>
+        <label id="gameLayoutKeyField">按键<select id="gameLayoutKey"></select></label>
+        <div id="gameStickKeys" class="game-layout-fields" hidden>
+          <label>上<select data-stick-direction="0"></select></label>
+          <label>右<select data-stick-direction="1"></select></label>
+          <label>下<select data-stick-direction="2"></select></label>
+          <label>左<select data-stick-direction="3"></select></label>
+        </div>
+        <label id="gameLayoutSizeField" hidden>大小
+          <input id="gameLayoutSize" type="range" min="0.65" max="1.6" step="0.05" value="1">
+        </label>
       </div>
       <div class="game-layout-footer">
         <p id="gameLayoutHint" role="status">拖动摇杆和按键调整位置</p>
@@ -1382,6 +1701,7 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
           <label>快捷键<select id="shortcutEntry"></select></label>
           <label>名称<input id="shortcutLabel" type="text" maxlength="24" placeholder="跟随组合键" autocomplete="off"></label>
           <label>主键<select id="shortcutMainKey"></select></label>
+          <button id="shortcutCapture" class="hbtn" type="button" aria-pressed="false">录入按键</button>
         </div>
         <div id="shortcutModifiers" class="shortcut-modifiers" role="group" aria-label="修饰键">
           <label><input type="checkbox" value="Ctrl">Ctrl</label>
@@ -1627,14 +1947,51 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
 </main>
 </div>
 
+<nav class="mobile-nav" id="mobileNav" aria-label="手机版主导航">
+  <a href="#/" data-tab="overview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 11 9-8 9 8M5 10v11h5v-6h4v6h5V10"/></svg>首页</a>
+  <a href="#/workbench" data-tab="workbench"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/></svg>工作台</a>
+  <a href="#/settings" data-tab="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 3-.6 2.7-2 .9L5 5.2 3.2 7 4.6 9.4l-.9 2L1 12v2l2.7.6.9 2L3.2 19 5 20.8l2.4-1.4 2 .9.6 2.7h2l.6-2.7 2-.9 2.4 1.4 1.8-1.8-1.4-2.4.9-2L21 14v-2l-2.7-.6-.9-2L18.8 7 17 5.2l-2.4 1.4-2-.9L12 3Z" transform="translate(1 -1)"/><circle cx="12" cy="12" r="3"/></svg>设置</a>
+</nav>
+<dialog id="mobileWorkbenchSwitcher" aria-labelledby="mobileWorkbenchSwitcherTitle">
+  <h2 id="mobileWorkbenchSwitcherTitle">切换工作台页面</h2>
+  <div id="mobileWorkbenchChoices"></div>
+</dialog>
 <script>
 const $ = id => document.getElementById(id);
 const hostedDevice = document.documentElement.dataset.soullinkDevice || '';
 const hostedRoot = '/api/remote/browser/';
 const hostedDeviceRoot = /^[a-f0-9]{32}$/i.test(hostedDevice) ? hostedRoot + 'devices/' + hostedDevice : '';
+const workspaceQuery = new URLSearchParams(location.search);
+const directWorkspacePath = /^\/(?:index\.html|taskedit(?:\/.*)?)?$/i.test(location.pathname);
+const directTarget = directWorkspacePath ? workspaceQuery.get('soullink-device') : null;
+const directRoute = workspaceQuery.get('soullink-route');
+const validDirectTarget = /^[a-f0-9]{32}$/i.test(directTarget || '') && ['lan', 'tunnel'].includes(directRoute);
+const directLinkQuery = validDirectTarget ? new URLSearchParams({'soullink-device':directTarget, 'soullink-route':directRoute}) : null;
+let directTargetVerified = directTarget === null;
+
+function showDirectTargetStatus(message) {
+  $('mobileConnectionMismatch').textContent = message;
+  $('mobileConnectionMismatch').hidden = !message;
+  document.body.toggleAttribute('data-unconfirmed-device', !!message);
+}
 
 async function workspaceFetch(path, options = {}) {
-  if (!hostedDeviceRoot) return fetch(path, options);
+  if (!hostedDeviceRoot) {
+    const sessionList = path.split('?')[0] === '/api/sessions';
+    if (!directTargetVerified && !sessionList) throw new Error('无法确认目标电脑');
+    const response = await fetch(path, options);
+    if (directTarget !== null && sessionList && response.ok && !options.signal?.aborted) {
+      const {deviceId} = await response.clone().json();
+      if (typeof deviceId !== 'string' || deviceId.toLowerCase() !== directTarget.toLowerCase()) {
+        directTargetVerified = false;
+        stopOverviewRefresh();
+        stopLive();
+        showDirectTargetStatus('此网页无法确认是所选电脑。请返回 SoulLink 电脑列表检查连接地址。');
+        throw new Error('所选电脑与当前网页不匹配');
+      }
+    }
+    return response;
+  }
   const headers = new Headers(options.headers);
   if (options.method === 'POST') headers.set('X-SoulLink-Browser', '1');
   const response = await fetch(hostedDeviceRoot + '/proxy' + path,
@@ -1682,6 +2039,7 @@ function applyTheme() {
   document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
   const icon = $('themeIcon');
   if (icon) icon.textContent = dark ? '🌙' : '☀️';
+  $('mobileTheme').value = themeMode;
   try { localStorage.setItem('soullink-theme', themeMode); } catch (e) {}
 }
 
@@ -1898,7 +2256,7 @@ let workspacePage = 'overview';
 let workspaceModules = {};
 const ledgerViews = new Map();
 const taskWorkspace = /^\/taskedit(?:\/|$)/i.test(location.pathname);
-const workspaceHome = taskWorkspace ? '/' : '';
+const workspaceHome = taskWorkspace ? '/' + (directLinkQuery ? '?' + directLinkQuery : '') : '';
 
 function workspaceSessionUsers(data) {
   workspaceModules = data.modules || {};
@@ -1915,8 +2273,11 @@ function workspaceUrl(page, user) {
   if (!user || user.primarySession && page !== 'remote' ||
       page === 'remote' && (!user.online || (hostedDeviceRoot || user.primarySession) && !workspaceCanView(user))) return '';
   if (page === 'miyoushe' && !enabledMiyousheRegions().length) return '';
-  if (page === 'tasks') return (hostedDeviceRoot ? hostedDeviceRoot + '/tasks/' : '/taskedit/') +
-    '?account=' + encodeURIComponent(user.user);
+  if (page === 'tasks') {
+    const query = new URLSearchParams(directLinkQuery || undefined);
+    query.set('account', user.user);
+    return (hostedDeviceRoot ? hostedDeviceRoot + '/tasks/' : '/taskedit/') + '?' + query;
+  }
   const url = '#/' + page + '/' + encodeURIComponent(user.id);
   return workspaceHome + (page === 'ledger' ? ledgerViews.get(user.id)?.hash || url : url);
 }
@@ -1924,6 +2285,13 @@ function workspaceUrl(page, user) {
 function syncWorkspace(page, user, requestedId = '') {
   workspacePage = page;
   workspaceAccountId = user?.id || requestedId;
+  document.body.dataset.workspacePage = page;
+  const tab = ['workbench', 'inventory', 'miyoushe', 'actions', 'updates'].includes(page) || desktopPluginPages.has(page)
+    ? 'workbench' : page === 'settings' ? 'settings' : 'overview';
+  $('mobileNav').querySelectorAll('[data-tab]').forEach(link => {
+    if (link.dataset.tab === tab) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  });
   const picker = $('selectedAccount');
   const accounts = page === 'miyoushe' || page === 'tasks' ? users.filter(account => !account.primarySession) : users;
   const options = accounts.map(u => '<option value="' + esc(u.id) + '">' + esc(u.label || u.user || u.id) + '</option>').join('');
@@ -1944,6 +2312,7 @@ function syncWorkspace(page, user, requestedId = '') {
     link.setAttribute('aria-disabled', String(!url));
     if (key === page) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
   });
+  if (page === 'settings') renderMobileSwipeOptions();
 }
 
 const accountOrderKey = 'soullink.overview.account-order';
@@ -2181,6 +2550,7 @@ let pageInactive = false;     // pagehide 与 pageshow 之间页面可能仍报�
 //   因为 startLive/stopLive 定义在更早位置会引用它；若用后置 let 会落进 TDZ。
 let __fpsPollTimer = null;
 let fpsPollRequest = null;
+let reconnectNotBefore = 0;
 let failStreak = 0;           // 连续连接失败次数（出画面即清零）
 let reconnectTimer = null;    // 自动重连的 setTimeout 句柄
 let captureReconnectTimer = null;
@@ -2241,6 +2611,7 @@ function stopFmp4() {
 function cancelPlaybackRetries() {
   clearTimeout(reconnectTimer);
   reconnectTimer = null;
+  reconnectNotBefore = 0;
   clearTimeout(captureReconnectTimer);
   captureReconnectTimer = null;
 }
@@ -2257,6 +2628,8 @@ function stopLive() {
   liveRunning = false;
   if (mobileOrTablet) {
     closeShortcutDock(true);
+    closeMobileKeyboards();
+    $('mobilePhoneText').value = '';
     $('shortcutDockBtn').hidden = true;
   }
   leaveStreamFullscreen();
@@ -2323,31 +2696,41 @@ function useSameOriginWebStream(session) {
   return !hostedDeviceRoot && (location.protocol === 'https:' || useFmp4Playback(session));
 }
 
-function reconnectDelay() {
-  const firstDelay = mobileOrTablet ? 500 : 1000;
-  return firstDelay * Math.min(Math.pow(2, Math.max(0, failStreak - 1)), 8);
+function reconnectDelay(serviceFailure) {
+  const step = 2 ** Math.min(4, Math.max(0, failStreak - 1));
+  if (!mobileOrTablet) return 1000 * Math.min(step, 8);
+  return Math.min(serviceFailure ? 30000 : 8000, 2000 * step);
 }
 
-function retryLive(gotFrame, message) {
+function mobileRetryAfter(response) {
+  if (!mobileOrTablet) return 0;
+  const header = response.headers.get('Retry-After')?.trim();
+  if (!header) return 0;
+  const deltaSeconds = /^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(header);
+  const millis = deltaSeconds ? Number(header) * 1000 : Date.parse(header) - Date.now();
+  return Number.isNaN(millis) ? 0 : Math.trunc(clampNumber(millis, 0, 2147483647));
+}
+
+function retryLive(gotFrame, message, retryAfter = null) {
   failStreak++;
   const status = message || (gotFrame ? '视频流已断开' : '连接不上视频流（第 ' + failStreak + ' 次）');
-  setPh(status + ' · 正在自动重连（' + reconnectDelay() + ' 毫秒后）', true);
-  scheduleReconnect();
-}
-
-// 断开后自动重连：按失败次数指数退避，正在排队时不重复排
-function scheduleReconnect() {
+  const delay = Math.max(reconnectDelay(retryAfter !== null), retryAfter ?? 0);
+  setPh(status + ' · 正在自动重连（' + delay + ' 毫秒后）', true);
   if (!canPlayLive() || reconnectTimer !== null) return;
+  reconnectNotBefore = retryAfter ? Date.now() + retryAfter : 0;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
+    reconnectNotBefore = 0;
     startPlayback();
-  }, reconnectDelay());
+  }, delay);
 }
 
 window.addEventListener('online', () => {
-  if (!canPlayLive() || h264Active || fmp4Playback || reconnectTimer === null) return;
+  if (!canPlayLive() || h264Active || fmp4Playback || reconnectTimer === null ||
+      Date.now() < reconnectNotBefore) return;
   clearTimeout(reconnectTimer);
   reconnectTimer = null;
+  reconnectNotBefore = 0;
   setPh('网络已恢复 · 正在重连…', false);
   startPlayback();
 });
@@ -2767,7 +3150,7 @@ async function startFmp4() {
   fmp4Playback = playback;
   const isCurrent = () => fmp4Playback === playback && canPlayLive();
 
-  function fail(message, reconnect = false) {
+  function fail(message, reconnect = false, retryAfter = null) {
     if (!isCurrent()) return;
     if (gotFrame && video.readyState >= 2 && video.videoWidth && video.videoHeight) {
       // Keep the last displayed video frame across reconnect while the new MediaSource warms up.
@@ -2785,7 +3168,7 @@ async function startFmp4() {
       } catch {}
     }
     stopFmp4();
-    if (reconnect) retryLive(gotFrame, message);
+    if (reconnect) retryLive(gotFrame, message, retryAfter);
     else setPh(message, true);
   }
 
@@ -2910,8 +3293,9 @@ async function startFmp4() {
       return;
     }
     if (!response.ok) {
-      fail(issue || '视频请求失败（HTTP ' + response.status + '）',
-        response.status === 408 || response.status === 429 || response.status >= 500);
+      const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+      fail(issue || '视频请求失败（HTTP ' + response.status + '）', retryable,
+        retryable ? mobileRetryAfter(response) : null);
       return;
     }
     const codec = response.headers.get('X-SoulLink-Codec') || '';
@@ -4216,7 +4600,8 @@ const vmouseWheel = $('vmouseWheel');
 const vmouseCursor = $('vmouseCursor');
 const viewportReset = $('viewportReset');
 const mobileVideo = $('liveVideo');
-const mobileViewport = { scale: 1, nx: .5, ny: .5 };
+const mobileViewport = { scale: 1, x: 0, y: 0 };
+let mobileCanvasLocked = false;
 const viewportTouches = new Map();
 let viewportDrag = null;
 let viewportPinching = false;
@@ -4226,18 +4611,38 @@ let vmousePanAnimation = null;
 let vmousePanTime = null;
 const VMOUSE_POSITION_KEY = 'sl_vmouse_pos';
 const VMOUSE_TAP_THRESHOLD = 8;
-const VMOUSE_PANEL_SIZE = 160;
-const VMOUSE_CURSOR_INSET = 8;
+const VMOUSE_ART = { offsetX: 144, offsetY: 136, extent: 126, collapsed: 28 };
+const VMOUSE_EDGE_SPEED = .22;
+const VMOUSE_SETTINGS_KEY = 'sl_vmouse_preferences';
+const VMOUSE_MOUSE = new Map([
+  ['left', '左键'], ['middle', '中键'], ['right', '右键'], ['x1', '侧键 1'], ['x2', '侧键 2'],
+]);
+const VMOUSE_ACTION_LABELS = new Map([
+  ...Array.from(VMOUSE_MOUSE, ([button, label]) => ['mouse:' + button, label]),
+  ['mouse:double-left', '左键双击'], ['scroll:up', '向上滚动'], ['scroll:down', '向下滚动'],
+]);
+const vmousePreferences = {
+  desktop: true, game: false, labels: true, size: 1, background: '#000000', functions: ['', ''],
+};
 let vmousePosition = { x: .82, y: .62 };
 let vmousePoint = null;
 let vmouseTip = null;
 let vmouseTarget = null;
-let vmouseDockSide = '';
 let vmouseGesture = null;
 try {
   const saved = JSON.parse(localStorage.getItem(VMOUSE_POSITION_KEY));
   if (Number.isFinite(saved?.x) && Number.isFinite(saved?.y)) vmousePosition = saved;
-} catch (e) {}
+  const prefs = JSON.parse(localStorage.getItem(VMOUSE_SETTINGS_KEY));
+  for (const key of ['desktop', 'game', 'labels']) {
+    if (typeof prefs?.[key] === 'boolean') vmousePreferences[key] = prefs[key];
+  }
+  if (Number.isFinite(prefs?.size)) vmousePreferences.size = Math.max(.65, Math.min(1.4, prefs.size));
+  if (typeof prefs?.background === 'string' && /^#[a-f\d]{6}$/i.test(prefs.background)) {
+    vmousePreferences.background = prefs.background;
+  }
+  if (Array.isArray(prefs?.functions)) vmousePreferences.functions = vmousePreferences.functions.map(
+    (_, index) => typeof prefs.functions[index] === 'string' ? prefs.functions[index] : '');
+} catch {}
 
 const PL_SENS_KEY = 'sl_pl_sens';
 const PL_ESC_KEY = 'sl_pl_escape';
@@ -4303,7 +4708,11 @@ function applyFullscreenUi() {
   button.title = mobile ? '' : '全屏时使用实体 Esc 键';
   document.body.classList.toggle('stream-fullscreen', !!streamFullscreen);
   document.body.classList.toggle('mobile-stream-fullscreen', mobileOrTablet && !!streamFullscreen);
-  $('streamRotateHint').hidden = !streamFullscreen?.showRotateHint || gameLayoutDraft !== null;
+  const hint = $('streamRotateHint');
+  hint.hidden = !streamFullscreen?.showRotateHint || gameLayoutDraft !== null;
+  hint.classList.toggle('manual-orientation', !!streamFullscreen?.manualOrientation);
+  hint.textContent = streamFullscreen?.manualOrientation === 'portrait'
+    ? '请旋转手机切换到竖屏' : '请旋转手机横屏观看';
 }
 
 function applyGameModeUi() {
@@ -4346,7 +4755,10 @@ function setGameMode(enabled) {
   if (enabled && (!liveRunning || paused || !cur?.remoteControlEnabled)) return;
   if (gameModeEnabled === enabled) return;
   gameModeEnabled = enabled;
-  if (enabled) setKbMode(true);
+  if (enabled) {
+    resetMobileViewport();
+    setKbMode(true);
+  }
   else {
     closeGameLayoutEdit(false);
     plLifecycleExit();
@@ -4415,6 +4827,35 @@ async function enterStreamFullscreen() {
     fullscreen.showRotateHint = true;
     applyFullscreenUi();
   }
+}
+
+async function rotateMobileStream() {
+  if (!liveRunning || gameLayoutDraft) return;
+  const target = matchMedia('(orientation: landscape)').matches ? 'portrait' : 'landscape';
+  setSettingsOpen(false);
+  if (!streamFullscreen) {
+    streamFullscreen = { orientation: null, showRotateHint: false };
+    applyFullscreenUi();
+  }
+  const fullscreen = streamFullscreen;
+  const root = document.documentElement;
+  try {
+    if (!document.fullscreenElement && document.fullscreenEnabled && root.requestFullscreen) {
+      await root.requestFullscreen();
+    }
+    if (streamFullscreen !== fullscreen) return;
+    if (typeof screen.orientation?.lock !== 'function') throw new Error('Unsupported orientation lock');
+    await screen.orientation.lock(target);
+    if (streamFullscreen !== fullscreen) { unlockStreamOrientation(screen.orientation); return; }
+    fullscreen.orientation = screen.orientation;
+    fullscreen.showRotateHint = false;
+    fullscreen.manualOrientation = null;
+  } catch {
+    if (streamFullscreen !== fullscreen) return;
+    fullscreen.showRotateHint = true;
+    fullscreen.manualOrientation = target;
+  }
+  applyFullscreenUi();
 }
 
 function clearStreamFullscreen() {
@@ -4490,7 +4931,8 @@ function clearGameInput() {
   for (const button of $('gameButtons').children) button.classList.remove('pressed');
 }
 
-const GAME_DIRECTIONS = [['D'], ['S','D'], ['S'], ['S','A'], ['A'], ['W','A'], ['W'], ['W','D']];
+const GAME_DIRECTIONS = [[1], [2,1], [2], [2,3], [3], [0,3], [0], [0,1]];
+const DEFAULT_STICK_KEYS = ['W','D','S','A'];
 const gameStick = $('gameStick');
 function updateGameStick(e) {
   const rect = gameStick.getBoundingClientRect();
@@ -4501,7 +4943,8 @@ function updateGameStick(e) {
   const scale = distance > radius * .6 ? radius * .6 / distance : 1;
   $('gameThumb').style.transform = 'translate(' + dx * scale + 'px,' + dy * scale + 'px)';
   const sector = (Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) + 8) % 8;
-  setGameKeys('stick', distance > radius * .22 ? GAME_DIRECTIONS[sector] : []);
+  const mapping = gameLayout.stickKeys ?? DEFAULT_STICK_KEYS;
+  setGameKeys('stick', distance > radius * .22 ? GAME_DIRECTIONS[sector].map(index => mapping[index]) : []);
 }
 gameStick.onpointerdown = e => {
   if (gameLayoutDraft) {
@@ -4536,10 +4979,12 @@ const GAME_LAYOUT_DEFAULT = {
 };
 const GAME_LAYOUT_MOUSE = new Map([
   ['MouseLeft', 'left'], ['MouseMiddle', 'middle'], ['MouseRight', 'right'],
+  ...(mobileOrTablet ? [['MouseX1', 'x1'], ['MouseX2', 'x2']] : []),
 ]);
 const GAME_LAYOUT_WHEEL = new Map([['WheelUp', 120], ['WheelDown', -120]]);
 const GAME_LAYOUT_LABELS = new Map([
   ['MouseLeft', '鼠标左键'], ['MouseMiddle', '鼠标中键'], ['MouseRight', '鼠标右键'],
+  ['MouseX1', '侧键 1（后退）'], ['MouseX2', '侧键 2（前进）'],
   ['WheelUp', '滚轮向上'], ['WheelDown', '滚轮向下'], ['Space', 'Space（空格）'],
 ]);
 const GAME_LAYOUT_KEY_GROUPS = [
@@ -4548,9 +4993,9 @@ const GAME_LAYOUT_KEY_GROUPS = [
     'Space', 'Esc', 'Enter', 'Tab', 'Backspace', 'Ctrl', 'Shift', 'Alt', 'Win',
     'Left', 'Up', 'Down', 'Right', 'Insert', 'Delete', 'Home', 'End', 'PageUp', 'PageDown',
     'CapsLock', 'ScrollLock', 'PrintScreen', 'Pause', 'Apps',
-    ...Array.from({ length: 24 }, (_, i) => 'F' + (i + 1)),
     '-', '=', '[', ']', '\\', ';', "'", ',', '.', '/', '`',
   ]],
+  ['Fn', Array.from({ length: 24 }, (_, i) => 'F' + (i + 1))],
   ['数字小键盘', [
     'NumLock', ...Array.from({ length: 10 }, (_, i) => 'Numpad' + i),
     'NumpadAdd', 'NumpadSubtract', 'NumpadMultiply', 'NumpadDivide', 'NumpadDecimal', 'NumpadEnter',
@@ -4562,6 +5007,9 @@ const gameLayoutElements = $('gameButtons').children;
 const gameLayoutControl = $('gameLayoutControl');
 const gameLayoutLabel = $('gameLayoutLabel');
 const gameLayoutKey = $('gameLayoutKey');
+const gameStickFields = Array.from($('gameStickKeys').querySelectorAll('select'));
+const gameSizeField = $('gameLayoutSize');
+const validGameScale = size => size === undefined || (Number.isFinite(size) && size >= .65 && size <= 1.60);
 const MOBILE_LAYOUT_MIGRATED_KEY = 'sl_game_layout_mobile_shared_v1';
 let localGameLayout = readGameLayout();
 let gameLayout = localGameLayout;
@@ -4575,9 +5023,13 @@ function validGameLayout(data) {
   const validAnchor = anchor => Array.isArray(anchor) && anchor.length === 2 &&
     anchor.every(value => Number.isFinite(value) && value >= 0 && value <= 1);
   return !!data && (data.stick === null || validAnchor(data.stick)) &&
+    (data.stickLabel === undefined || (typeof data.stickLabel === 'string' && data.stickLabel.length <= 12)) &&
+    validGameScale(data.stickSize) &&
+    (data.stickKeys === undefined || (Array.isArray(data.stickKeys) && data.stickKeys.length === 4 &&
+      data.stickKeys.every(key => gameLayoutKeys.has(key) && !GAME_LAYOUT_MOUSE.has(key) && !GAME_LAYOUT_WHEEL.has(key)))) &&
     Array.isArray(data.buttons) && data.buttons.length <= GAME_LAYOUT_MAX_BUTTONS &&
     data.buttons.every(button => button && typeof button.label === 'string' &&
-      button.label.length <= gameLayoutLabel.maxLength && gameLayoutKeys.has(button.key) &&
+      button.label.length <= gameLayoutLabel.maxLength && gameLayoutKeys.has(button.key) && validGameScale(button.size) &&
       (validAnchor(button.anchor) || (button.anchor === null &&
         Number.isInteger(button.slot) && button.slot >= 0 && button.slot < 4)));
 }
@@ -4637,7 +5089,8 @@ async function commitWebPlayerControls(kind, validate, edit, value) {
 }
 
 function cloneGameLayout(layout) {
-  return { stick: layout.stick, buttons: layout.buttons.map(control => ({ ...control })) };
+  return { ...layout, ...(layout.stickKeys ? { stickKeys: layout.stickKeys.slice() } : {}),
+    buttons: layout.buttons.map(control => ({ ...control })) };
 }
 
 async function refreshMobileGameLayout(edit = null) {
@@ -4716,6 +5169,7 @@ function createGameLayoutButton(control, index) {
   button.tabIndex = gameLayoutDraft ? 0 : -1;
   if (control.slot !== undefined) button.dataset.slot = control.slot;
   labelGameLayoutButton(button, control);
+  if (control.size !== undefined) button.style.setProperty('--game-size', control.size);
   positionGameLayoutControl(button, control.anchor);
 
   let pointer = null;
@@ -4751,11 +5205,15 @@ function createGameLayoutButton(control, index) {
 function renderGameLayout() {
   const layout = gameLayoutDraft || gameLayout;
   positionGameLayoutControl(gameStick, layout.stick);
+  const stickLabel = layout.stickLabel || '移动摇杆';
+  gameStick.style.setProperty('--game-size', layout.stickSize || 1);
+  gameStick.setAttribute('aria-label', stickLabel);
+  $('gameStickLabel').textContent = layout.stickLabel || '';
   gameStick.tabIndex = gameLayoutDraft ? 0 : -1;
   gameStick.removeAttribute('aria-pressed');
   $('gameButtons').replaceChildren(...layout.buttons.map(createGameLayoutButton));
   if (!gameLayoutDraft) return;
-  gameLayoutControl.replaceChildren(new Option('移动摇杆（WASD）', '-1'),
+  gameLayoutControl.replaceChildren(new Option(layout.stickLabel || '移动摇杆', '-1'),
     ...layout.buttons.map((button, index) => new Option(gameLayoutButtonLabel(button), index)));
   $('gameLayoutAdd').disabled = layout.buttons.length >= GAME_LAYOUT_MAX_BUTTONS;
   selectGameLayoutControl(gameLayoutSelection);
@@ -4765,9 +5223,16 @@ function selectGameLayoutControl(index) {
   gameLayoutSelection = index;
   gameLayoutControl.value = String(index);
   const control = gameLayoutDraft.buttons[index];
-  gameLayoutLabel.disabled = gameLayoutKey.disabled = $('gameLayoutRemove').disabled = !control;
-  gameLayoutLabel.value = control?.label || '';
+  const stick = index === -1 && mobileOrTablet;
+  gameLayoutLabel.disabled = !control && !stick;
+  gameLayoutKey.disabled = $('gameLayoutRemove').disabled = !control;
+  gameLayoutLabel.value = stick ? gameLayoutDraft.stickLabel || '' : control?.label || '';
   gameLayoutKey.value = control?.key || '';
+  $('gameStickKeys').hidden = !stick;
+  $('gameLayoutKeyField').hidden = stick;
+  $('gameLayoutSizeField').hidden = !mobileOrTablet;
+  gameSizeField.value = stick ? gameLayoutDraft.stickSize || 1 : control?.size || 1;
+  if (stick) gameStickFields.forEach((field, i) => { field.value = (gameLayoutDraft.stickKeys ?? DEFAULT_STICK_KEYS)[i]; });
   gameStick.setAttribute('aria-pressed', String(index === -1));
   for (const [i, button] of Array.from(gameLayoutElements).entries()) {
     button.setAttribute('aria-pressed', String(i === index));
@@ -4775,7 +5240,17 @@ function selectGameLayoutControl(index) {
 }
 
 function startGameLayoutDrag(e, index) {
-  if (mobileGameLayoutEdit?.busy || gameLayoutDrag || e.button !== 0) return;
+  if (mobileGameLayoutEdit?.busy || e.button !== 0) return;
+  const drag = gameLayoutDrag;
+  if (drag) {
+    if (!mobileOrTablet || e.pointerType !== 'touch' || !drag.touch || drag.pinch) return;
+    e.preventDefault();
+    const distance = Math.hypot(drag.x - e.clientX, drag.y - e.clientY);
+    if (distance < 8) return;
+    drag.pinch = { id: e.pointerId, x: e.clientX, y: e.clientY, distance, size: gameSizeField.valueAsNumber };
+    drag.element.setPointerCapture(e.pointerId);
+    return;
+  }
   e.preventDefault();
   selectGameLayoutControl(index);
   const element = e.currentTarget;
@@ -4783,6 +5258,7 @@ function startGameLayoutDrag(e, index) {
   const rect = element.getBoundingClientRect();
   gameLayoutDrag = {
     id: e.pointerId, index, element, startX: e.clientX, startY: e.clientY, moved: false,
+    x: e.clientX, y: e.clientY, touch: e.pointerType === 'touch', pinch: null,
     dx: e.clientX - rect.left - rect.width / 2, dy: e.clientY - rect.top - rect.height / 2,
   };
   element.setPointerCapture(e.pointerId);
@@ -4808,11 +5284,13 @@ function finishGameLayoutDrag() {
   const drag = gameLayoutDrag;
   gameLayoutDrag = null;
   if (drag?.element.hasPointerCapture(drag.id)) drag.element.releasePointerCapture(drag.id);
+  if (drag?.pinch && drag.element.hasPointerCapture(drag.pinch.id)) drag.element.releasePointerCapture(drag.pinch.id);
 }
 
 function beginGameLayoutEdit() {
   if (!gameModeEnabled || gameLayoutDraft) return;
   if (mobileOrTablet && !closeShortcutDock()) return;
+  if (mobileOrTablet) closeMobileKeyboards();
   gameLayoutDraft = cloneGameLayout(gameLayout);
   suspendGameInput();
   gameLayoutSelection = -1;
@@ -4856,16 +5334,43 @@ for (const [label, keys] of GAME_LAYOUT_KEY_GROUPS) {
   group.label = label;
   group.append(...keys.map(key => new Option(gameLayoutKeyLabel(key), key)));
   gameLayoutKey.append(group);
+  if (label !== '鼠标') for (const field of gameStickFields) field.append(group.cloneNode(true));
 }
 gameLayoutControl.onchange = () => selectGameLayoutControl(Number(gameLayoutControl.value));
 gameLayoutLabel.oninput = gameLayoutKey.onchange = () => {
   if (mobileGameLayoutEdit?.busy) return;
   const control = gameLayoutDraft.buttons[gameLayoutSelection];
+  if (mobileOrTablet && gameLayoutSelection === -1) {
+    const label = gameLayoutLabel.value.trim();
+    if (label) gameLayoutDraft.stickLabel = label;
+    else delete gameLayoutDraft.stickLabel;
+    gameStick.setAttribute('aria-label', label || '移动摇杆');
+    $('gameStickLabel').textContent = label;
+    gameLayoutControl.selectedOptions[0].text = label || '移动摇杆';
+    return;
+  }
   if (!control) return;
   control.label = gameLayoutLabel.value.trim();
   control.key = gameLayoutKey.value;
   labelGameLayoutButton(gameLayoutElements[gameLayoutSelection], control);
   gameLayoutControl.selectedOptions[0].text = gameLayoutButtonLabel(control);
+};
+for (const field of gameStickFields) {
+  field.onchange = () => {
+    if (!gameLayoutDraft || mobileGameLayoutEdit?.busy) return;
+    gameLayoutDraft.stickKeys = gameStickFields.map(item => item.value);
+  };
+}
+gameSizeField.oninput = () => {
+  if (!gameLayoutDraft || mobileGameLayoutEdit?.busy) return;
+  const index = gameLayoutSelection, size = gameSizeField.valueAsNumber;
+  const element = index === -1 ? gameStick : gameLayoutElements[index];
+  if (!element || !validGameScale(size)) return;
+  if (index === -1) gameLayoutDraft.stickSize = size;
+  else gameLayoutDraft.buttons[index].size = size;
+  const box = element.getBoundingClientRect();
+  element.style.setProperty('--game-size', size);
+  moveGameLayoutControl(element, index, box.left + box.width / 2, box.top + box.height / 2);
 };
 $('gameLayoutEditBtn').onclick = () => gameLayoutDraft ? cancelGameLayoutEdit() : beginGameLayoutEdit();
 $('gameLayoutCancel').onclick = cancelGameLayoutEdit;
@@ -4934,15 +5439,31 @@ $('gameLayoutReset').onclick = () => {
   gameLayoutSelection = -1;
   renderGameLayout();
 };
+$('gameControls').onpointerdown = e => {
+  if (gameLayoutDrag && e.target === e.currentTarget)
+    startGameLayoutDrag(e, gameLayoutDrag.index);
+};
 $('gameControls').onpointermove = e => {
   const drag = gameLayoutDrag;
+  if (drag?.pinch && (e.pointerId === drag.id || e.pointerId === drag.pinch.id)) {
+    const point = e.pointerId === drag.id ? drag : drag.pinch;
+    point.x = e.clientX;
+    point.y = e.clientY;
+    const distance = Math.hypot(drag.x - drag.pinch.x, drag.y - drag.pinch.y);
+    const scale = Math.min(1.60, Math.max(.65, drag.pinch.size * distance / drag.pinch.distance));
+    gameSizeField.valueAsNumber = Math.round(scale * 100) / 100;
+    gameSizeField.oninput();
+    return;
+  }
   if (drag?.id !== e.pointerId) return;
+  drag.x = e.clientX;
+  drag.y = e.clientY;
   if (!drag.moved && Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 3) return;
   drag.moved = true;
   moveGameLayoutControl(drag.element, drag.index, e.clientX - drag.dx, e.clientY - drag.dy);
 };
 function endGameLayoutDrag(e) {
-  if (gameLayoutDrag?.id === e.pointerId) finishGameLayoutDrag();
+  if (gameLayoutDrag?.id === e.pointerId || gameLayoutDrag?.pinch?.id === e.pointerId) finishGameLayoutDrag();
 }
 $('gameControls').onpointerup = $('gameControls').onpointercancel =
   $('gameControls').onlostpointercapture = endGameLayoutDrag;
@@ -4965,7 +5486,7 @@ renderGameLayout();
 // 移动端快捷键使用游戏键位编辑器同一份 PC 按键列表。
 const SHORTCUT_LIMIT = 32;
 const SHORTCUT_MODIFIERS = ['Ctrl', 'Alt', 'Shift', 'Win'];
-const SHORTCUT_KEY_GROUPS = GAME_LAYOUT_KEY_GROUPS.slice(0, 2);
+const SHORTCUT_KEY_GROUPS = GAME_LAYOUT_KEY_GROUPS.filter(([name]) => name !== '鼠标');
 const shortcutKeys = new Set(SHORTCUT_KEY_GROUPS.flatMap(([, keys]) => keys));
 const DEFAULT_SHORTCUTS = ['Esc', 'Ctrl+C', 'Ctrl+V'].map(key => ({ label: '', key }));
 const shortcutDock = $('shortcutDock');
@@ -4973,6 +5494,7 @@ const shortcutEditor = $('shortcutEditor');
 const shortcutEntry = $('shortcutEntry');
 const shortcutLabel = $('shortcutLabel');
 const shortcutMainKey = $('shortcutMainKey');
+const shortcutCapture = $('shortcutCapture');
 const shortcutModifiers = Array.from($('shortcutModifiers').querySelectorAll('input'));
 let shortcutsRecord = null;
 let shortcuts = DEFAULT_SHORTCUTS;
@@ -5007,6 +5529,7 @@ function renderShortcutDock(message) {
   const busy = edit?.busy || shortcutLoading;
   $('shortcutChips').hidden = !!edit;
   shortcutEditor.hidden = !edit;
+  shortcutDock.classList.toggle('editing-shortcuts', !!edit);
   shortcutEditor.inert = !!edit?.busy;
   $('shortcutManage').hidden = !!edit || !shortcuts.length;
   $('shortcutManage').disabled = busy;
@@ -5047,6 +5570,9 @@ function selectShortcut(index) {
   shortcutMainKey.value = keys.pop() || '';
   shortcutLabel.value = entry?.label || '';
   shortcutEntry.disabled = shortcutMainKey.disabled = shortcutLabel.disabled = !entry;
+  shortcutCapture.disabled = !entry;
+  shortcutCapture.setAttribute('aria-pressed', 'false');
+  shortcutEdit.capture = false;
   for (const modifier of shortcutModifiers) {
     modifier.disabled = !entry;
     modifier.checked = keys.includes(modifier.value);
@@ -5063,6 +5589,23 @@ function updateShortcut() {
   };
   edit.entries[edit.selection] = entry;
   shortcutEntry.selectedOptions[0].text = displayShortcut(entry);
+}
+
+function captureShortcutKey(event) {
+  const edit = shortcutEdit;
+  if (!edit?.capture || edit.busy || event.isComposing) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  if (event.repeat) return;
+  const key = gameKeyName(event);
+  const onlyModifier = SHORTCUT_MODIFIERS.includes(key);
+  if (!shortcutKeys.has(key) || onlyModifier !== (event.type === 'keyup')) return;
+  const active = [event.ctrlKey, event.altKey, event.shiftKey, event.metaKey];
+  shortcutModifiers.forEach((modifier, index) => { modifier.checked = !onlyModifier && active[index]; });
+  shortcutMainKey.value = key;
+  updateShortcut();
+  selectShortcut(edit.selection);
+  renderShortcutDock('按键已录入，保存后生效。');
 }
 
 function beginShortcutEdit() {
@@ -5097,8 +5640,10 @@ function closeShortcutDock(force = false) {
   $('shortcutDockBtn').classList.remove('on');
   $('shortcutDockBtn').setAttribute('aria-expanded', 'false');
   $('viewerBox').classList.remove('showing-shortcut-dock');
+  syncMobileRemoteTools();
   if (!force) {
-    $('shortcutDockBtn').focus({ preventScroll: true });
+    const target = $('mobileRemoteTools').hidden ? $('shortcutDockBtn') : $('mobileToolShortcuts');
+    target.focus({ preventScroll: true });
     syncVmouseVisibility();
   }
   return true;
@@ -5144,6 +5689,7 @@ if (mobileOrTablet) {
     if (!liveRunning || paused || !cur?.remoteControlEnabled) return;
     if (!shortcutDock.hidden) { closeShortcutDock(); return; }
     if (gameLayoutDraft && !cancelGameLayoutEdit()) return;
+    closeMobileKeyboards();
     shortcutDock.hidden = false;
     $('shortcutDockBtn').classList.add('on');
     $('shortcutDockBtn').setAttribute('aria-expanded', 'true');
@@ -5207,6 +5753,14 @@ if (mobileOrTablet) {
     }
   };
   shortcutEntry.onchange = () => selectShortcut(shortcutEntry.selectedIndex);
+  shortcutCapture.onclick = () => {
+    if (!shortcutEdit || shortcutEdit.busy) return;
+    shortcutEdit.capture = !shortcutEdit.capture;
+    shortcutCapture.setAttribute('aria-pressed', String(shortcutEdit.capture));
+    renderShortcutDock(shortcutEdit.capture ? '按下要替换的按键或组合键。' : '');
+  };
+  document.addEventListener('keydown', captureShortcutKey, true);
+  document.addEventListener('keyup', captureShortcutKey, true);
   shortcutLabel.oninput = shortcutMainKey.onchange = updateShortcut;
   for (const modifier of shortcutModifiers) modifier.onchange = updateShortcut;
 }
@@ -5371,50 +5925,64 @@ function lookDelta(dx, dy) {
   }
 }
 
-// 手机单指移动画面和双指缩放共用本地画面坐标。
-function mobileViewportBase() {
-  const frame = activeLiveFrame();
-  return containFrame($('scr').getBoundingClientRect(), frame?.videoWidth ?? frame?.width, frame?.videoHeight ?? frame?.height);
+// Windows 画面与虚拟鼠标以同一可平移画布为坐标系，桌面模式不依赖缩放。
+function canPanMobileCanvas(directGesture = false) {
+  return mobileOrTablet && !gameModeEnabled && (!directGesture || !mobileCanvasLocked);
 }
 
-function viewportCenterLimit(viewSize, scaledSize) {
-  return scaledSize > viewSize ? viewSize / (2 * scaledSize) : .5;
+function mobileViewportBase() {
+  const area = $('scr'), frame = activeLiveFrame(), rect = area.getBoundingClientRect();
+  const width = area.clientWidth, height = area.clientHeight;
+  const { dwContent, dhContent } = containFrame({ width, height },
+    frame?.videoWidth ?? frame?.width, frame?.videoHeight ?? frame?.height);
+  return { width, height, dwContent, dhContent, left: rect.left + area.clientLeft, top: rect.top + area.clientTop };
+}
+
+function mobileCanvasFrame(base) {
+  const width = base.dwContent * mobileViewport.scale, height = base.dhContent * mobileViewport.scale;
+  return { x: (base.width - width) / 2 + mobileViewport.x, y: (base.height - height) / 2 + mobileViewport.y,
+    width, height };
 }
 
 function clampNumber(value, min, max) { return Math.max(min, Math.min(max, value)); }
 
+function fitCanvasPan(base, x, y) {
+  const width = base.dwContent * mobileViewport.scale, height = base.dhContent * mobileViewport.scale;
+  const fit = (offset, screen, size) => {
+    if (size <= 0 || screen <= 0) return 0;
+    const overlap = Math.min(1, screen / 2, size / 2);
+    const bound = (screen + size) / 2 - overlap;
+    return clampNumber(offset, -bound, bound);
+  };
+  return { x: fit(x, base.width, width), y: fit(y, base.height, height) };
+}
+
 function viewportAtDefault() {
-  const { scale, nx, ny } = mobileViewport;
-  return scale === 1 && Math.abs(nx - .5) < .0001 && Math.abs(ny - .5) < .0001;
+  const { scale, x, y } = mobileViewport;
+  return scale === 1 && Math.abs(x) < .01 && Math.abs(y) < .01;
 }
 
 function syncViewportReset() {
-  viewportReset.hidden = !mobileOrTablet || !canPlayLive() || !activeLiveFrame() || !!gameLayoutDraft || viewportAtDefault();
+  viewportReset.hidden = !mobileOrTablet || !canPlayLive() || !activeLiveFrame() ||
+    gameModeEnabled || !!gameLayoutDraft || viewportAtDefault();
 }
 
-function renderMobileViewport(base = mobileViewportBase()) {
-  const { rect, dwContent, dhContent } = base;
-  if (!dwContent || !dhContent) return;
-  const { scale } = mobileViewport;
-  const width = dwContent * scale, height = dhContent * scale;
-  const dx = (.5 - mobileViewport.nx) * width, dy = (.5 - mobileViewport.ny) * height;
-  const area = $('scr');
+function renderMobileViewport(base = mobileViewportBase(), updateMouse = true) {
+  if (!base.dwContent || !base.dhContent) return;
+  Object.assign(mobileViewport, fitCanvasPan(base, mobileViewport.x, mobileViewport.y));
+  const { scale, x, y } = mobileViewport, area = $('scr');
   if (viewportAtDefault()) area.style.removeProperty('--viewport-transform');
-  else area.style.setProperty('--viewport-transform', 'translate(' + dx + 'px,' + dy + 'px) scale(' + scale + ')');
-  if (vmouseTarget && vmouseTip) {
-    // 画布在指针下移动时，用箭头尖端重新计算远端落点。
-    vmouseTarget = normalizeFramePoint(rect.left + area.clientLeft + vmouseTip.x,
-      rect.top + area.clientTop + vmouseTip.y, frameRect());
-  }
+  else area.style.setProperty('--viewport-transform', 'translate(' + x + 'px,' + y + 'px) scale(' + scale + ')');
   if (mobileRemoteCursor) updateRemoteCursor(mobileRemoteCursor.nx, mobileRemoteCursor.ny, true);
   syncViewportReset();
-  layoutVmouse();
+  if (updateMouse) layoutVmouse(base);
 }
 
 function resetMobileViewport() {
   if (!mobileOrTablet) return;
   clearViewportTouches();
-  Object.assign(mobileViewport, { scale: 1, nx: .5, ny: .5 });
+  stopVmouseEdgePan();
+  Object.assign(mobileViewport, { scale: 1, x: 0, y: 0 });
   $('scr').style.removeProperty('--viewport-transform');
   renderMobileViewport();
   syncViewportReset();
@@ -5432,24 +6000,24 @@ function updateViewportPinch() {
   viewportAnimation = null;
   const previous = viewportLastTouchPair, next = viewportTouchPair();
   viewportLastTouchPair = next;
-  if (!previous || !next) return;
+  if (!previous || !next || !canPanMobileCanvas(true)) return;
   const base = mobileViewportBase();
-  const { rect, dwContent, dhContent } = base;
-  if (!dwContent || !dhContent) return;
+  if (!base.dwContent || !base.dhContent) return;
   const oldScale = mobileViewport.scale;
   const scale = clampNumber(oldScale * next.span / previous.span, 1, 4);
-  const centerX = rect.left + rect.width / 2, centerY = rect.top + rect.height / 2;
-  mobileViewport.nx += (previous.x - centerX) / (dwContent * oldScale) - (next.x - centerX) / (dwContent * scale);
-  mobileViewport.ny += (previous.y - centerY) / (dhContent * oldScale) - (next.y - centerY) / (dhContent * scale);
+  const centerX = base.left + base.width / 2, centerY = base.top + base.height / 2;
+  const ratio = scale / oldScale;
+  mobileViewport.x = next.x - centerX - (previous.x - centerX - mobileViewport.x) * ratio;
+  mobileViewport.y = next.y - centerY - (previous.y - centerY - mobileViewport.y) * ratio;
   mobileViewport.scale = scale;
   renderMobileViewport(base);
 }
 
 function startViewportTouch(e) {
-  if (!mobileOrTablet || !canPlayLive() || !activeLiveFrame() || e.pointerType !== 'touch') return false;
+  if (!mobileOrTablet || gameModeEnabled || !canPlayLive() || !activeLiveFrame() ||
+      e.pointerType !== 'touch') return false;
   viewportTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (!viewportPinching && viewportTouches.size < 2) {
-    if (gameModeEnabled) return false;
     viewportDrag = { x: e.clientX, y: e.clientY, moved: false };
     stopVmouseEdgePan();
     $('scr').setPointerCapture(e.pointerId);
@@ -5486,9 +6054,12 @@ function trackViewportTouch(e) {
     if (!viewportDrag.moved && Math.hypot(dx, dy) < 8) return true;
     viewportDrag = { x: e.clientX, y: e.clientY, moved: true };
     const base = mobileViewportBase();
-    if (base.dwContent && base.dhContent) {
-      mobileViewport.nx -= dx / (base.dwContent * mobileViewport.scale);
-      mobileViewport.ny -= dy / (base.dhContent * mobileViewport.scale);
+    if (canPanMobileCanvas(true) && base.dwContent && base.dhContent) {
+      const geometry = vmouseGeometry(base);
+      const pan = vmouseTip && !vmousePanel.hidden
+        ? fitVmousePan(vmouseTip, geometry, dx, dy) : { x: dx, y: dy };
+      mobileViewport.x += pan.x;
+      mobileViewport.y += pan.y;
       renderMobileViewport(base);
     }
   }
@@ -5560,8 +6131,10 @@ bindViewportControl(viewportReset, resetMobileViewport);
 
 // 虚拟鼠标跟游戏按钮共用按键状态和输入队列，空隙仍可操作画面。
 function syncVmouseVisibility() {
-  const show = mobileOrTablet && canPlayLive() && (!hostedDeviceRoot || cur?.remoteControlEnabled) &&
-    !$('gameControls').classList.contains('editing');
+  syncMobileRemoteTools();
+  const show = mobileOrTablet && canPlayLive() && !!cur?.remoteControlEnabled &&
+    vmousePreferences[gameModeEnabled ? 'game' : 'desktop'] && !gameLayoutDraft &&
+    !$('settingsMenu').classList.contains('open') && $('mobilePhoneDock').hidden && $('mobileComputerDock').hidden;
   if (!show && !vmouse.hidden) {
     clearVmouseGesture(true);
     setVmouseExpanded(false);
@@ -5570,124 +6143,139 @@ function syncVmouseVisibility() {
   if (show) layoutVmouse();
 }
 
-function setVmouseExpanded(expanded) {
+function setVmouseExpanded(expanded, savePosition = false) {
+  if (!expanded && savePosition && vmouseTip) rememberVmousePosition();
   vmouseHandle.hidden = expanded;
   vmouseHandle.setAttribute('aria-expanded', String(expanded));
   vmousePanel.hidden = !expanded;
   if (!expanded) {
     vmouseTarget = null;
     vmouseTip = null;
-    vmouseDockSide = '';
-    vmouse.classList.remove('edge-layout');
+    vmouseCursor.setAttribute('hidden', '');
     $('scr').classList.remove('vmouse-targeting');
   }
   layoutVmouse();
 }
 
-function layoutVmouse() {
-  if (vmouse.hidden) return;
-  const area = $('scr');
-  const rect = area.getBoundingClientRect();
-  const width = rect.width - (area.offsetWidth - area.clientWidth);
-  const height = rect.height - (area.offsetHeight - area.clientHeight);
-  if (width <= 0 || height <= 0) return;
-  const originX = rect.left + area.clientLeft, originY = rect.top + area.clientTop;
-  const shortSide = Math.min(width, height);
-  const margin = Math.min(4, shortSide / 10);
-  const expanded = !vmousePanel.hidden;
-  const scale = Math.min(1, (shortSide - 2 * margin) / VMOUSE_PANEL_SIZE);
-  const radius = (expanded ? VMOUSE_PANEL_SIZE / 2 : 21) * scale + margin;
-  const fit = (value, limit) => Math.max(radius, Math.min(limit - radius, value));
-  const frame = expanded && activeLiveFrame() ? frameRect() : null;
-  const contentX = frame ? frame.rect.left + frame.ox - originX : 0;
-  const contentY = frame ? frame.rect.top + frame.oy - originY : 0;
-  const minTipX = Math.max(0, contentX), maxTipX = Math.min(width, contentX + (frame?.dwContent ?? 0));
-  const minTipY = Math.max(0, contentY), maxTipY = Math.min(height, contentY + (frame?.dhContent ?? 0));
-  const canTarget = expanded && maxTipX > minTipX && maxTipY > minTipY;
-  const tipOffset = (VMOUSE_PANEL_SIZE / 2 - VMOUSE_CURSOR_INSET) * scale;
-  const desiredX = fit(vmousePosition.x * width, width);
-  const desiredY = fit(vmousePosition.y * height, height);
-  let x = desiredX, y = desiredY;
-  const obstacles = !$('gameControls').hidden && vmouseGesture?.part !== 'handle' && !vmouseGesture?.movingWidget
-    ? [$('gameStick'), ...$('gameButtons').children].map(control => control.getBoundingClientRect())
-      .filter(box => box.width && box.height)
-    : [];
-  const overlaps = (cx, cy) => obstacles.some(box => originX + cx + radius > box.left && originX + cx - radius < box.right
-      && originY + cy + radius > box.top && originY + cy - radius < box.bottom);
-
-  vmouseCursor.hidden = !canTarget;
-  area.classList.toggle('vmouse-targeting', canTarget);
-  if (canTarget) {
-    vmouseTarget ??= normalizeFramePoint(originX + x - tipOffset, originY + y - tipOffset, frame);
-    const tipX = clampNumber(contentX + vmouseTarget.nx * frame.dwContent, minTipX, maxTipX);
-    const tipY = clampNumber(contentY + vmouseTarget.ny * frame.dhContent, minTipY, maxTipY);
-    vmouseTip = { x: tipX, y: tipY };
-    vmouseTarget = normalizeFramePoint(originX + tipX, originY + tipY, frame);
-    x = tipX + tipOffset;
-    y = tipY + tipOffset;
-    vmouse.style.setProperty('--vmouse-cursor-inset', VMOUSE_CURSOR_INSET + 'px');
-    vmouse.style.setProperty('--vmouse-arrow-x', tipX + 23 * scale > width ? '-1' : '1');
-    vmouse.style.setProperty('--vmouse-arrow-y', tipY + 29 * scale > height ? '-1' : '1');
-    // 箭头尖端固定在面板左上角；贴边时只把控件停靠到可操作的位置。
-    const edge = x < radius || x > width - radius || y < radius || y > height - radius || overlaps(x, y);
-    vmouse.classList.toggle('edge-layout', edge);
-    if (edge) layoutVmouseDock(x, y, width, height, scale, margin, originX, originY, obstacles);
-    else vmouseDockSide = '';
-  } else {
-    vmouseTarget = vmouseTip = null;
-    vmouseDockSide = '';
-    vmouse.classList.remove('edge-layout');
-  }
-  if (!canTarget && overlaps(x, y)) {
-    const anchorsX = [x], anchorsY = [y];
-    for (const box of obstacles) {
-      anchorsX.push(fit(box.left - originX - radius, width), fit(box.right - originX + radius, width));
-      anchorsY.push(fit(box.top - originY - radius, height), fit(box.bottom - originY + radius, height));
-    }
-    let best = Infinity;
-    for (const cx of anchorsX) for (const cy of anchorsY) {
-      const distance = Math.hypot(cx - desiredX, cy - desiredY);
-      if (distance >= best || overlaps(cx, cy)) continue;
-      best = distance;
-      x = cx; y = cy;
-    }
-  }
-  vmousePoint = { x, y };
-  vmouse.style.left = x + 'px';
-  vmouse.style.top = y + 'px';
-  vmouse.style.setProperty('--vmouse-scale', String(scale));
+function vmouseGeometry(base) {
+  const tools = $('mobileRemoteTools');
+  const portrait = matchMedia('(orientation: portrait)').matches;
+  const row = portrait || document.body.classList.contains('remote-ime-visible');
+  const active = tools?.hidden === false;
+  const width = Math.max(base.width / 2, base.width - (active && !row ? tools.offsetWidth + 12 : 0));
+  const height = Math.max(base.height / 2, base.height - (active && row ? tools.offsetHeight + 12 : 0));
+  const margin = Math.min(6, width / 8, height / 8);
+  const footprintX = VMOUSE_ART.offsetX + VMOUSE_ART.extent, footprintY = VMOUSE_ART.offsetY + VMOUSE_ART.extent;
+  const fit = canPanMobileCanvas() ? .86 : 1;
+  const unit = Math.min(.8 * vmousePreferences.size,
+    (width - 2 * margin) * fit / footprintX, (height - 2 * margin) * fit / footprintY);
+  return { width, height, margin, unit, footprintX, footprintY };
 }
 
-function layoutVmouseDock(x, y, width, height, scale, margin, originX, originY, obstacles) {
-  const size = 76 * scale, gap = 39 * scale;
-  const dragRadius = 34 * scale + margin;
-  const dragX = clampNumber(x, dragRadius, width - dragRadius);
-  const dragY = clampNumber(y, dragRadius, height - dragRadius);
-  const fitX = value => clampNumber(value, margin, width - margin - size);
-  const fitY = value => clampNumber(value, margin, height - margin - size);
-  const options = [
-    { side: 'left', x: dragX - gap - size, y: fitY(dragY - size / 2) },
-    { side: 'right', x: dragX + gap, y: fitY(dragY - size / 2) },
-    { side: 'top', x: fitX(dragX - size / 2), y: dragY - gap - size },
-    { side: 'bottom', x: fitX(dragX - size / 2), y: dragY + gap },
-  ].filter(option => option.x >= margin && option.x + size <= width - margin
-    && option.y >= margin && option.y + size <= height - margin);
-  const coversControl = option => obstacles.some(box =>
-    originX + option.x + size > box.left && originX + option.x < box.right &&
-    originY + option.y + size > box.top && originY + option.y < box.bottom);
-  const dock = options.find(option => option.side === vmouseDockSide && !coversControl(option))
-    || options.find(option => !coversControl(option)) || options[0]
-    || { side: '', x: fitX(dragX - size / 2), y: fitY(dragY - size / 2) };
-  vmouseDockSide = dock.side;
-  const localX = value => (VMOUSE_PANEL_SIZE / 2 + (value - x) / scale) + 'px';
-  const localY = value => (VMOUSE_PANEL_SIZE / 2 + (value - y) / scale) + 'px';
-  vmouse.style.setProperty('--vmouse-drag-x', localX(dragX));
-  vmouse.style.setProperty('--vmouse-drag-y', localY(dragY));
-  vmouse.style.setProperty('--vmouse-dock-x', localX(dock.x));
-  vmouse.style.setProperty('--vmouse-dock-y', localY(dock.y));
-  const wheelRadius = 60 * scale;
-  vmouse.style.setProperty('--vmouse-wheel-x', localX(clampNumber(dock.x + size / 2 - wheelRadius, margin, width - margin - 2 * wheelRadius)));
-  vmouse.style.setProperty('--vmouse-wheel-y', localY(clampNumber(dock.y + size / 2 - wheelRadius, margin, height - margin - 2 * wheelRadius)));
+function fitVmousePan(point, geometry, dx = 0, dy = 0, overflowX = 0, overflowY = 0) {
+  const { width, height, margin, unit, footprintX, footprintY } = geometry;
+  const fit = (p, free, pan, overflow) => {
+    const min = margin - p, max = Math.max(margin, free - margin) - p;
+    return clampNumber(clampNumber(pan, min, max) - overflow * 1.6, min, max);
+  };
+  return { x: fit(point.x, width - footprintX * unit, dx, overflowX),
+    y: fit(point.y, height - footprintY * unit, dy, overflowY) };
+}
+
+function vmouseCollapsedPoint(geometry) {
+  const { width, height } = geometry;
+  const unit = Math.min(.78 * vmousePreferences.size, width / 56, height / 56);
+  const fit = (position, span) => {
+    const inset = Math.min(VMOUSE_ART.collapsed * unit + 2, span / 2);
+    return clampNumber(position * span, inset, span - inset);
+  };
+  return { x: fit(vmousePosition.x, width), y: fit(vmousePosition.y, height), unit };
+}
+
+function layoutVmouse(base = mobileViewportBase(), dx = 0, dy = 0, trackEdge = false) {
+  if (vmouse.hidden || base.width <= 0 || base.height <= 0) return null;
+  const geometry = vmouseGeometry(base);
+  const { width, height, margin, unit, footprintX, footprintY } = geometry;
+  const docked = vmousePanel.hidden;
+  if (docked) {
+    vmousePoint = vmouseCollapsedPoint(geometry);
+    vmouse.style.setProperty('--vmouse-scale', vmousePoint.unit);
+    vmouse.style.left = vmousePoint.x + 'px';
+    vmouse.style.top = vmousePoint.y + 'px';
+    return null;
+  }
+
+  const frame = mobileCanvasFrame(base);
+  const active = !!activeLiveFrame() && frame.width > 0 && frame.height > 0;
+  const area = $('scr');
+  area.classList.toggle('vmouse-targeting', active);
+  vmouseCursor.toggleAttribute('hidden', !active || vmouseGesture?.wheeling === true);
+  if (!active) return null;
+  const previous = vmouseTarget;
+  const anchor = vmouseCollapsedPoint(geometry);
+  const offsetX = VMOUSE_ART.offsetX * unit, offsetY = VMOUSE_ART.offsetY * unit;
+  const fromX = previous ? frame.x + previous.nx * frame.width : anchor.x - offsetX;
+  const fromY = previous ? frame.y + previous.ny * frame.height : anchor.y - offsetY;
+  const freeX = width - footprintX * unit, freeY = height - footprintY * unit;
+  const lead = (from, delta, free) => {
+    const dragged = from + delta;
+    const overflow = delta > 0 ? clampNumber(dragged - Math.max(margin, free - margin), 0, delta)
+      : clampNumber(dragged - margin, delta, 0);
+    return dragged + overflow * .25;
+  };
+  const canPan = canPanMobileCanvas();
+  const x = canPan && previous && dx ? lead(fromX, dx, freeX) : fromX + dx;
+  const y = canPan && previous && dy ? lead(fromY, dy, freeY) : fromY + dy;
+  const clampAxis = (p, start, size, span) => {
+    const min = canPan ? start : Math.max(0, start);
+    const max = canPan ? start + size : Math.min(span, start + size);
+    return clampNumber(p, min, Math.max(min, max));
+  };
+  const point = { x: clampAxis(x, frame.x, frame.width, base.width),
+    y: clampAxis(y, frame.y, frame.height, base.height) };
+  vmouseTarget = { nx: clampNumber((point.x - frame.x) / frame.width, 0, 1),
+    ny: clampNumber((point.y - frame.y) / frame.height, 0, 1) };
+
+  let panX = 0, panY = 0;
+  if (canPan) {
+    const requested = fitVmousePan(point, geometry, 0, 0, dx ? x - point.x : 0, dy ? y - point.y : 0);
+    const next = fitCanvasPan(base, mobileViewport.x + requested.x, mobileViewport.y + requested.y);
+    panX = next.x - mobileViewport.x;
+    panY = next.y - mobileViewport.y;
+    if (panX || panY) {
+      Object.assign(mobileViewport, next);
+      renderMobileViewport(base, false);
+    }
+  }
+  vmouseTip = { x: point.x + panX, y: point.y + panY };
+  const extent = VMOUSE_ART.extent * unit + margin;
+  vmousePoint = {
+    x: canPan ? vmouseTip.x + offsetX : clampNumber(vmouseTip.x + offsetX, extent, Math.max(extent, width - extent)),
+    y: canPan ? vmouseTip.y + offsetY : clampNumber(vmouseTip.y + offsetY, extent, Math.max(extent, height - extent)),
+  };
+  vmouse.style.left = vmouseTip.x + 'px';
+  vmouse.style.top = vmouseTip.y + 'px';
+  vmouse.style.setProperty('--vmouse-scale', unit);
+  vmouse.style.setProperty('--vmouse-offset-x', (vmousePoint.x - vmouseTip.x - offsetX) / unit + 'px');
+  vmouse.style.setProperty('--vmouse-offset-y', (vmousePoint.y - vmouseTip.y - offsetY) / unit + 'px');
+
+  if (trackEdge && vmouseGesture?.part === 'center') {
+    const edge = (delta, p, free, start, end) => delta > 0
+      ? p >= Math.min(end, Math.max(margin, free - margin))
+      : delta < 0 && p <= Math.max(start, margin);
+    const hold = (direction, delta, atEdge) => !delta ? direction
+      : direction ? (Math.sign(delta) === direction ? direction : 0) : atEdge ? Math.sign(delta) : 0;
+    if (canPan && previous && vmouseGesture.distance >= VMOUSE_TAP_THRESHOLD) {
+      vmouseGesture.edgeX = hold(vmouseGesture.edgeX, dx, edge(dx, x, freeX, frame.x, frame.x + frame.width));
+      vmouseGesture.edgeY = hold(vmouseGesture.edgeY, dy, edge(dy, y, freeY, frame.y, frame.y + frame.height));
+      if (vmouseGesture.edgeX || vmouseGesture.edgeY) {
+        if (vmousePanAnimation === null) vmousePanAnimation = requestAnimationFrame(panViewportAtVmouseEdge);
+      } else stopVmouseEdgePan();
+    }
+  }
+  return { x: !!panX || previous?.nx !== vmouseTarget.nx,
+    y: !!panY || previous?.ny !== vmouseTarget.ny,
+    targetChanged: previous?.nx !== vmouseTarget.nx || previous?.ny !== vmouseTarget.ny };
 }
 
 function clearVmouseGesture(releaseButton) {
@@ -5696,47 +6284,43 @@ function clearVmouseGesture(releaseButton) {
   vmouseGesture = null;
   if (!gesture) return null;
   clearTimeout(gesture.timer);
-  gesture.control.classList.remove('pressed');
+  vmouse.removeAttribute('data-active');
   if (gesture.control.hasPointerCapture(gesture.id)) gesture.control.releasePointerCapture(gesture.id);
   vmousePanel.classList.remove('wheeling');
-  vmouseWheel.hidden = true;
-  vmouseWheel.style.removeProperty('--vmouse-wheel-angle');
-  if (releaseButton && gesture.button) setGameButton('vmouse', gesture.button, false, vmouseTarget);
+  vmouseWheel.setAttribute('hidden', '');
+  vmouseCursor.toggleAttribute('hidden', vmousePanel.hidden || !vmouseTarget);
+  $('vmouseWheelIndicator').setAttribute('transform', 'rotate(-90)');
+  if (releaseButton && gesture.button) {
+    dropPendingMove();
+    setGameButton('vmouse', gesture.button, false, vmouseTarget);
+  }
   return gesture;
 }
 
 function stopVmouseEdgePan() {
-  cancelAnimationFrame(vmousePanAnimation);
+  if (vmousePanAnimation !== null) cancelAnimationFrame(vmousePanAnimation);
   vmousePanAnimation = vmousePanTime = null;
-}
-
-function edgePanVelocity(position, size, center, limit) {
-  const band = Math.min(56, size * .16);
-  if (position < band && center > limit + .0001) return -(1 - position / band) * 480;
-  if (position > size - band && center < 1 - limit - .0001) return (1 - (size - position) / band) * 480;
-  return 0;
+  if (vmouseGesture) vmouseGesture.edgeX = vmouseGesture.edgeY = 0;
 }
 
 function panViewportAtVmouseEdge(time) {
   vmousePanAnimation = null;
-  if (!vmouseGesture?.movingWidget || !vmouseTip || !vmouseTarget || document.hidden || vmouse.hidden || viewportPinching) {
+  const gesture = vmouseGesture;
+  if (gesture?.part !== 'center' || (!gesture.edgeX && !gesture.edgeY) || !vmouseTip ||
+      !vmouseTarget || document.hidden || vmouse.hidden || viewportPinching || !canPanMobileCanvas()) {
     stopVmouseEdgePan();
     return;
   }
-  const base = mobileViewportBase();
-  const width = base.dwContent * mobileViewport.scale, height = base.dhContent * mobileViewport.scale;
-  const dx = edgePanVelocity(vmouseTip.x, base.rect.width, mobileViewport.nx, viewportCenterLimit(base.rect.width, width));
-  const dy = edgePanVelocity(vmouseTip.y, base.rect.height, mobileViewport.ny, viewportCenterLimit(base.rect.height, height));
-  if (!dx && !dy) { stopVmouseEdgePan(); return; }
-  if (vmousePanTime !== null) {
-    const seconds = Math.min(.04, (time - vmousePanTime) / 1000);
-    if (dx) mobileViewport.nx += dx * seconds / width;
-    if (dy) mobileViewport.ny += dy * seconds / height;
-    renderMobileViewport(base);
-    if (vmouseTarget) sendInputNoWait('move', vmouseTarget.nx, vmouseTarget.ny);
-  }
+  const distance = vmousePanTime === null ? 0 : Math.min(34, Math.max(0, time - vmousePanTime)) * VMOUSE_EDGE_SPEED;
   vmousePanTime = time;
-  vmousePanAnimation = requestAnimationFrame(panViewportAtVmouseEdge);
+  if (distance) {
+    const moved = layoutVmouse(mobileViewportBase(), distance * gesture.edgeX, distance * gesture.edgeY);
+    if (!moved?.x) gesture.edgeX = 0;
+    if (!moved?.y) gesture.edgeY = 0;
+    if (moved?.targetChanged) sendMoveThrottled(vmouseTarget.nx, vmouseTarget.ny);
+  }
+  if (gesture.edgeX || gesture.edgeY) vmousePanAnimation = requestAnimationFrame(panViewportAtVmouseEdge);
+  else stopVmouseEdgePan();
 }
 
 function beginVmouseWheel(gesture) {
@@ -5744,7 +6328,8 @@ function beginVmouseWheel(gesture) {
   clearTimeout(gesture.timer);
   gesture.wheeling = true;
   gesture.wheelRemainder = 0;
-  vmouseWheel.hidden = false;
+  vmouseWheel.removeAttribute('hidden');
+  vmouseCursor.setAttribute('hidden', '');
   vmousePanel.classList.add('wheeling');
   sendInputOrdered('move', vmouseTarget.nx, vmouseTarget.ny);
   updateVmouseWheel(gesture);
@@ -5752,17 +6337,16 @@ function beginVmouseWheel(gesture) {
 
 function updateVmouseWheel(gesture) {
   if (!vmouseTarget) return;
-  const rect = vmouseWheel.getBoundingClientRect();
-  const x = gesture.x - rect.left - rect.width / 2;
-  const y = gesture.y - rect.top - rect.height / 2;
-  const deadZone = rect.width * .15;
+  const base = mobileViewportBase();
+  const x = gesture.x - base.left - vmousePoint.x, y = gesture.y - base.top - vmousePoint.y;
+  const deadZone = 98 * vmouseGeometry(base).unit / 3;
   const previous = gesture.wheelOffset;
   if (Math.hypot(x, y) <= deadZone) {
     gesture.wheelOffset = null;
     return;
   }
   const angle = Math.atan2(y, x) * 180 / Math.PI;
-  vmouseWheel.style.setProperty('--vmouse-wheel-angle', angle + 'deg');
+  $('vmouseWheelIndicator').setAttribute('transform', 'rotate(' + angle + ')');
   gesture.wheelOffset = { x, y, angle };
   if (!previous) return;
 
@@ -5785,26 +6369,18 @@ function updateVmouseGesture(e, gesture) {
   gesture.x = e.clientX; gesture.y = e.clientY;
   gesture.distance += Math.hypot(dx, dy);
   if (gesture.part === 'handle') {
-    const area = $('scr');
-    if (area.clientWidth && area.clientHeight) {
-      vmousePosition = { x: (vmousePoint.x + dx) / area.clientWidth, y: (vmousePoint.y + dy) / area.clientHeight };
+    const { width, height } = vmouseGeometry(mobileViewportBase());
+    if (width && height) {
+      vmousePosition = { x: (vmousePoint.x + dx) / width, y: (vmousePoint.y + dy) / height };
       layoutVmouse();
     }
   } else if (gesture.part === 'middle') {
     if (gesture.wheeling) updateVmouseWheel(gesture);
     else if (gesture.distance >= VMOUSE_TAP_THRESHOLD) beginVmouseWheel(gesture);
   } else if (gesture.part === 'center' || (gesture.button && gesture.distance >= VMOUSE_TAP_THRESHOLD)) {
-    const frame = frameRect();
-    if (!vmouseTarget || !frame.dwContent || !frame.dhContent) return;
-    const { rect, ox, oy, dwContent, dhContent } = frame;
-    vmouseTarget = normalizeFramePoint(rect.left + ox + vmouseTarget.nx * dwContent + dx,
-      rect.top + oy + vmouseTarget.ny * dhContent + dy, frame);
+    const moved = layoutVmouse(mobileViewportBase(), dx, dy, gesture.part === 'center');
     gesture.movingWidget = true;
-    layoutVmouse();
-    if (vmouseTarget) sendInputNoWait('move', vmouseTarget.nx, vmouseTarget.ny);
-    if (mobileViewport.scale > 1 && vmousePanAnimation === null) {
-      vmousePanAnimation = requestAnimationFrame(panViewportAtVmouseEdge);
-    }
+    if (moved?.targetChanged) sendMoveThrottled(vmouseTarget.nx, vmouseTarget.ny);
   }
 }
 
@@ -5816,11 +6392,11 @@ vmouse.addEventListener('pointerdown', e => {
   const part = control.dataset.vmouse;
   const button = part === 'left' || part === 'right' ? part : null;
   const gesture = { control, part, button, id: e.pointerId, x: e.clientX, y: e.clientY, distance: 0,
-    movingWidget: false, wheeling: false, wheelOffset: null, timer: null };
+    movingWidget: false, wheeling: false, wheelOffset: null, timer: null, edgeX: 0, edgeY: 0 };
   if (button && !vmouseTarget) return;
   vmouseGesture = gesture;
   control.setPointerCapture(e.pointerId);
-  control.classList.add('pressed');
+  vmouse.dataset.active = part;
   if (button) setGameButton('vmouse', button, true, vmouseTarget);
   if (part === 'middle') gesture.timer = setTimeout(() => beginVmouseWheel(gesture), 300);
 });
@@ -5835,29 +6411,45 @@ function finishVmousePointer(e) {
   if (vmouseGesture?.id !== e.pointerId) return;
   const completed = e.type === 'pointerup';
   if (completed) updateVmouseGesture(e, vmouseGesture);
-  const { part, distance, wheeling, movingWidget } = clearVmouseGesture(true);
-  const tap = completed && distance < VMOUSE_TAP_THRESHOLD && !wheeling;
+  const { control, part, distance, wheeling, movingWidget } = clearVmouseGesture(true);
+  const hit = completed ? document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-vmouse]') : null;
+  const tap = hit === control && distance < VMOUSE_TAP_THRESHOLD && !wheeling;
   if (part === 'handle') {
     setVmouseExpanded(tap);
     if (!tap) rememberVmousePosition();
   } else if (movingWidget) {
-    layoutVmouse();
     rememberVmousePosition();
-  } else if (tap && part === 'close') setVmouseExpanded(false);
+  } else if (tap && part === 'close') setVmouseExpanded(false, true);
   else if (tap && part === 'middle') clickVmouseButton('middle');
+  else if (tap && part.startsWith('function')) runVmouseBinding(part === 'function-left' ? 0 : 1);
 }
 for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) vmouse.addEventListener(event, finishVmousePointer);
 
 function rememberVmousePosition() {
-  const area = $('scr');
-  if (!vmousePoint || !area.clientWidth || !area.clientHeight) return;
-  vmousePosition = { x: clampNumber(vmousePoint.x / area.clientWidth, 0, 1),
-    y: clampNumber(vmousePoint.y / area.clientHeight, 0, 1) };
-  try { localStorage.setItem(VMOUSE_POSITION_KEY, JSON.stringify(vmousePosition)); } catch (error) {}
+  const { width, height } = vmouseGeometry(mobileViewportBase());
+  if (!vmousePoint || !width || !height) return;
+  vmousePosition = { x: clampNumber(vmousePoint.x / width, 0, 1),
+    y: clampNumber(vmousePoint.y / height, 0, 1) };
+  try { localStorage.setItem(VMOUSE_POSITION_KEY, JSON.stringify(vmousePosition)); } catch {}
 }
 
 function clickVmouseButton(button) {
   if (vmouseTarget) sendInputOrdered('click', vmouseTarget.nx, vmouseTarget.ny, { button });
+}
+
+function runVmouseBinding(index) {
+  const binding = vmousePreferences.functions[index];
+  const [kind, value] = binding.split(':', 2);
+  if (kind === 'mouse' && VMOUSE_MOUSE.has(value)) clickVmouseButton(value);
+  else if (binding === 'mouse:double-left') {
+    clickVmouseButton('left');
+    clickVmouseButton('left');
+  } else if (kind === 'scroll' && vmouseTarget && ['up', 'down'].includes(value)) {
+    sendInputOrdered('move', vmouseTarget.nx, vmouseTarget.ny);
+    sendInputOrdered('wheel', -1, -1, { delta: value === 'up' ? 120 : -120 });
+  } else if (kind === 'keyboard' && validVmouseChord(value)) {
+    sendInputOrdered('key', -1, -1, { key: value });
+  }
 }
 
 vmouse.addEventListener('click', e => {
@@ -5865,19 +6457,25 @@ vmouse.addEventListener('click', e => {
   if (!mobileOrTablet || vmouse.hidden || e.detail !== 0 || e.pointerType) return;
   const part = e.target.closest('[data-vmouse]')?.dataset.vmouse;
   if (part === 'handle') { setVmouseExpanded(true); $('vmouseCenter').focus(); }
-  else if (part === 'close') { setVmouseExpanded(false); vmouseHandle.focus(); }
+  else if (part === 'close') { setVmouseExpanded(false, true); vmouseHandle.focus(); }
   else if (part === 'left' || part === 'middle' || part === 'right') clickVmouseButton(part);
+  else if (part === 'function-left' || part === 'function-right') runVmouseBinding(part === 'function-left' ? 0 : 1);
 });
 
 if (mobileOrTablet) {
-  const resizeViewport = () => renderMobileViewport();
+  const resizeViewport = () => {
+    renderMobileViewport();
+    renderVmousePreview();
+  };
   new ResizeObserver(resizeViewport).observe($('scr'));
   mobileVideo.addEventListener('resize', resizeViewport);
   mobileVideo.addEventListener('loadedmetadata', resizeViewport);
 }
 
 $('scr').addEventListener('pointerdown', e => {
-  if (gameLayoutDraft || e.target.closest('#gameControls,button')) return;
+  if (gameLayoutDraft || e.target.closest('#gameControls,button') ||
+      (mobileOrTablet && ($('settingsMenu').classList.contains('open') ||
+        !$('mobilePhoneDock').hidden || !$('mobileComputerDock').hidden))) return;
   if (startViewportTouch(e)) return;
   if (mobileOrTablet && e.pointerType === 'touch' && !gameModeEnabled) return;
   if (gameModeEnabled) {
@@ -6355,6 +6953,10 @@ function applySettings(d) {
   if (typeof d.nvencPreset === 'number' && d.nvencPreset > 0) nvencPreset = d.nvencPreset;
   if (typeof d.vbvBufferIncreasePercent === 'number') vbvBufferIncreasePercent = d.vbvBufferIncreasePercent;
   if (typeof d.captureMode === 'number') captureMode = d.captureMode;
+  if (directWorkspacePath && typeof d.lanAddress === 'string' && d.lanAddress.trim()) {
+    $('mobileDirectAddress').textContent = '内网地址 · ' + d.lanAddress.trim();
+    $('mobileDirectAddress').hidden = false;
+  }
 
   // viewFps 从 localStorage 恢复（2026-11-23 起仅用于鼠标移动节流，
   // 「取图」下拉框已随 JPEG 轮询通路移除）
@@ -6584,23 +7186,469 @@ function setSettingsOpen(open) {
   settingsBtn.classList.toggle('on', open);
   settingsBtn.setAttribute('aria-expanded', String(open));
   if (open) fitSettingsMenu();
+  $('mobileToolSettings').setAttribute('aria-pressed', String(open));
+  syncVmouseVisibility();
 }
 
 if (settingsBtn && settingsMenu) {
   settingsBtn.onclick = () => setSettingsOpen(!settingsMenu.classList.contains('open'));
   document.addEventListener('pointerdown', e => {
-    if (settingsMenu.classList.contains('open') && !settingsMenu.contains(e.target) && !settingsBtn.contains(e.target)) {
+    if (settingsMenu.classList.contains('open') && !settingsMenu.contains(e.target) &&
+        !settingsBtn.contains(e.target) && !$('mobileToolSettings').contains(e.target) &&
+        !$('vmouseBindingDialog').contains(e.target)) {
       setSettingsOpen(false);
     }
   });
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && settingsMenu.classList.contains('open')) {
       setSettingsOpen(false);
-      settingsBtn.focus();
+      const target = $('mobileRemoteTools').hidden ? settingsBtn : $('mobileToolSettings');
+      target.focus();
     }
   });
   window.addEventListener('resize', fitSettingsMenu);
   window.visualViewport?.addEventListener('resize', fitSettingsMenu);
+}
+
+// 移动网页的操作工具和独立设置。
+function syncMobileRemoteTools() {
+  const enabled = mobileOrTablet && canPlayLive() && !!cur?.remoteControlEnabled;
+  const tools = $('mobileRemoteTools');
+  tools.hidden = !enabled;
+  document.body.classList.toggle('mobile-remote-enabled', enabled);
+  $('vmouseSettings').hidden = $('mobileKeyboardSettings').hidden = !enabled;
+  $('vmouseToggle').setAttribute('aria-checked', String(vmousePreferences[gameModeEnabled ? 'game' : 'desktop']));
+  $('mobileCanvasLock').setAttribute('aria-checked', String(mobileCanvasLocked));
+  $('mobileCanvasLock').disabled = gameModeEnabled;
+  $('mobileToolGame').setAttribute('aria-pressed', String(gameModeEnabled));
+  $('mobileToolPhone').setAttribute('aria-pressed', String(!$('mobilePhoneDock').hidden));
+  $('mobileToolShortcuts').setAttribute('aria-pressed', String(!$('shortcutDock').hidden));
+  $('mobileToolRotate').setAttribute('aria-pressed', String(matchMedia('(orientation: landscape)').matches));
+  if (mobileOrTablet) $('gameControls').inert = $('settingsMenu').classList.contains('open') ||
+    !$('mobilePhoneDock').hidden || !$('mobileComputerDock').hidden;
+  renderVmousePreview();
+}
+
+function renderVmousePreview() {
+  const preview = $('vmousePreview'), menu = $('settingsMenu'), group = $('vmouseSettings');
+  const visible = mobileOrTablet && !group.hidden &&
+    menu.classList.contains('open') && group.querySelector('.mgroup-toggle')?.getAttribute('aria-expanded') === 'true';
+  preview.hidden = !visible;
+  if (!visible) return;
+  const base = mobileViewportBase(), { unit } = vmouseGeometry(base);
+  const width = 270 * unit, height = 262 * unit;
+  const bounds = menu.getBoundingClientRect();
+  const left = Math.max(6, Math.min(base.width - width - 6, (bounds.left - base.left - width) / 2));
+  const below = bounds.bottom - base.top + 6;
+  const top = bounds.left - base.left >= width + 12
+    ? (base.height - height) / 2 : Math.min(base.height - height - 6, below);
+  preview.style.left = left + 'px';
+  preview.style.top = Math.max(6, top) + 'px';
+  preview.style.setProperty('--vmouse-preview-unit', unit);
+}
+
+function validVmouseChord(value) {
+  if (typeof value !== 'string' || !value) return false;
+  const keys = value.split('+');
+  return keys.every(key => shortcutKeys.has(key)) && keys.length === new Set(keys).size;
+}
+
+function vmouseBindingLabel(value) {
+  if (value.startsWith('keyboard:') && validVmouseChord(value.slice(9))) return value.slice(9);
+  return VMOUSE_ACTION_LABELS.get(value) || '未设置';
+}
+
+function applyVmousePreferences(save = false) {
+  const prefs = vmousePreferences;
+  $('vmouseToggle').setAttribute('aria-checked', String(prefs[gameModeEnabled ? 'game' : 'desktop']));
+  $('scr').style.setProperty('--remote-canvas', prefs.background);
+  $('vmouseLabels').setAttribute('aria-checked', String(prefs.labels));
+  vmouse.classList.toggle('show-labels', prefs.labels);
+  $('vmousePreview').classList.toggle('show-labels', prefs.labels);
+  $('vmouseSize').value = prefs.size;
+  $('vmouseSizeValue').textContent = Math.round(prefs.size * 100) + '%';
+  $('vmouseBackground').value = prefs.background;
+  for (const [index, side] of ['Left', 'Right'].entries()) {
+    const label = vmouseBindingLabel(prefs.functions[index]);
+    const sideText = index === 0 ? '左侧自定义功能键' : '右侧自定义功能键';
+    const button = $('vmouseFunction' + side);
+    button.querySelector('.vm-control-label').textContent = label;
+    $('vmousePreview' + side).textContent = label.length > 9 ? label.slice(0, 8) + '…' : label;
+    button.setAttribute('aria-label', sideText + '：' + label);
+    $('vmouseBind' + side).textContent = sideText + ' · ' + label;
+  }
+  syncVmouseVisibility();
+  if (save) {
+    try { localStorage.setItem(VMOUSE_SETTINGS_KEY, JSON.stringify(prefs)); } catch {}
+  }
+}
+
+function makeRemoteButton(label, handler, selected = null) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'hbtn';
+  button.textContent = label;
+  if (selected !== null) button.setAttribute('aria-pressed', String(selected));
+  button.onclick = handler;
+  return button;
+}
+
+const mobileKeyboardSections = [
+  ['主键盘', [...'1234567890QWERTYUIOPASDFGHJKLZXCVBNM',
+    '-', '=', '[', ']', '\\', ';', "'", ',', '.', '/', String.fromCharCode(96),
+    'Backspace', 'Enter', 'Space', 'Tab', 'CapsLock']],
+  ['Fn', ['Esc', ...Array.from({ length: 24 }, (_, index) => 'F' + (index + 1)),
+    'Insert', 'Delete', 'Home', 'End', 'PageUp', 'PageDown', 'Left', 'Up', 'Down', 'Right',
+    'PrintScreen', 'ScrollLock', 'Pause', 'Apps']],
+  SHORTCUT_KEY_GROUPS.find(([name]) => name === '数字小键盘'),
+];
+
+function remoteKeyChooser(selected, action, initialSection = 0) {
+  const root = document.createElement('div');
+  const modifiers = document.createElement('div'), tabs = document.createElement('div'), keys = document.createElement('div');
+  modifiers.className = tabs.className = 'remote-key-actions';
+  keys.className = 'remote-keyboard';
+  function buttonFor(key) {
+    return makeRemoteButton(gameLayoutKeyLabel(key), event => {
+      action(key);
+      for (const button of root.querySelectorAll('[data-key]')) {
+        button.setAttribute('aria-pressed', String(selected.has(button.dataset.key)));
+      }
+    }, selected.has(key));
+  }
+  function keyElement(key) {
+    const button = buttonFor(key);
+    button.dataset.key = key;
+    return button;
+  }
+  modifiers.append(...SHORTCUT_MODIFIERS.map(keyElement));
+  mobileKeyboardSections.forEach(([title, values], index) => {
+    tabs.append(makeRemoteButton(title, () => {
+      for (const [i, tab] of Array.from(tabs.children).entries()) tab.setAttribute('aria-pressed', String(i === index));
+      keys.replaceChildren(...values.map(keyElement));
+    }, index === initialSection));
+  });
+  keys.replaceChildren(...mobileKeyboardSections[initialSection][1].map(keyElement));
+  root.append(modifiers, tabs, keys);
+  return root;
+}
+
+function openVmouseBinding(index) {
+  const dialog = $('vmouseBindingDialog'), types = $('vmouseBindingTypes');
+  const content = $('vmouseBindingContent'), save = $('vmouseBindSave');
+  function apply(value) {
+    vmousePreferences.functions[index] = value;
+    applyVmousePreferences(true);
+    dialog.close();
+  }
+  function show(type) {
+    for (const button of types.children) button.setAttribute('aria-pressed', String(button.dataset.type === type));
+    save.hidden = type !== 'keyboard';
+    content.replaceChildren();
+    if (type === 'mouse') {
+      content.className = 'remote-keyboard';
+      for (const [value, label] of VMOUSE_ACTION_LABELS.entries()) {
+        content.append(makeRemoteButton(label, () => apply(value), value === vmousePreferences.functions[index]));
+      }
+      for (const label of ['向左滚动', '向右滚动']) {
+        const unavailable = makeRemoteButton(label, null);
+        unavailable.disabled = true;
+        unavailable.title = '横向滚动需要 Windows 端支持';
+        content.append(unavailable);
+      }
+    } else {
+      content.className = '';
+      const selected = new Set(vmInputSelection());
+      const status = document.createElement('p');
+      status.setAttribute('aria-live', 'polite');
+      const chord = () => [...SHORTCUT_MODIFIERS.filter(key => selected.has(key)),
+        ...[...selected].filter(key => !SHORTCUT_MODIFIERS.includes(key))].join('+');
+      function update() {
+        status.textContent = chord() || '点选一个或多个按键';
+        save.disabled = !validVmouseChord(chord());
+      }
+      content.append(status, remoteKeyChooser(selected, key => {
+        if (!selected.delete(key)) selected.add(key);
+        update();
+      }));
+      save.onclick = () => apply('keyboard:' + chord());
+      update();
+    }
+  }
+  function vmInputSelection() {
+    const value = vmousePreferences.functions[index];
+    return value.startsWith('keyboard:') && validVmouseChord(value.slice(9)) ? value.slice(9).split('+') : [];
+  }
+  types.replaceChildren(...[['mouse', '鼠标按键'], ['keyboard', '键盘按键'], ['none', '清除绑定']].map(([type, label]) => {
+    const button = makeRemoteButton(label, () => type === 'none' ? apply('') : show(type), false);
+    button.dataset.type = type;
+    return button;
+  }));
+  $('vmouseBindingTitle').textContent = index ? '右侧自定义功能键' : '左侧自定义功能键';
+  show(vmInputSelection().length ? 'keyboard' : 'mouse');
+  dialog.showModal();
+}
+
+let mobileKeyboardBaseline = 0;
+let mobileImeWasVisible = false;
+let phoneComposing = false;
+const phoneModifiers = new Set();
+
+function clearPhoneModifiers() {
+  phoneModifiers.clear();
+  for (const key of $('mobilePhoneKeys').querySelectorAll('[data-phone-modifier]')) {
+    key.setAttribute('aria-pressed', 'false');
+  }
+}
+
+function sendPhoneKey(key, shifted = false) {
+  const modifiers = SHORTCUT_MODIFIERS.filter(name => phoneModifiers.has(name) || shifted && name === 'Shift');
+  clearPhoneModifiers();
+  if (canPlayLive() && cur?.remoteControlEnabled) {
+    sendInputOrdered('key', -1, -1, { key: [...modifiers, key].join('+') });
+  }
+}
+
+function commitPhoneText() {
+  const input = $('mobilePhoneText'), value = input.value;
+  if (!$('mobilePhoneDock').hidden && value && canPlayLive() && cur?.remoteControlEnabled) {
+    input.value = '';
+    let text = value;
+    if (phoneModifiers.size) {
+      const first = value[0], shiftedSymbols = '~!@#$%^&*()_+{}|:"<>?';
+      const unshifted = String.fromCharCode(96) + "1234567890-=[]\\;',./";
+      const index = shiftedSymbols.indexOf(first);
+      const key = index >= 0 ? unshifted[index] : first === ' ' ? 'Space'
+        : (first.charCodeAt(0) === 10 || first.charCodeAt(0) === 13) ? 'Enter' : first.toUpperCase();
+      if (shortcutKeys.has(key)) {
+        sendPhoneKey(key, index >= 0);
+        text = value.slice(1);
+      } else clearPhoneModifiers();
+    }
+    if (text) {
+      const session = cur;
+      void sendInputOrdered('text', -1, -1, { text }).then(result => {
+        if (session === cur && !$('mobilePhoneDock').hidden) {
+          $('mobilePhoneStatus').textContent = result?.ok === true ? '' : '文字未能发送，请重试';
+        }
+      });
+    }
+  }
+}
+
+function closeMobileKeyboards() {
+  const phone = $('mobilePhoneDock'), computer = $('mobileComputerDock');
+  if (!phone.hidden) {
+    if (!phoneComposing) commitPhoneText();
+    $('mobilePhoneText').blur();
+  }
+  phone.hidden = computer.hidden = true;
+  $('mobilePhoneText').value = '';
+  $('mobilePhoneStatus').textContent = '';
+  phoneComposing = false;
+  clearPhoneModifiers();
+  document.body.classList.remove('remote-ime-visible');
+  document.body.style.removeProperty('--remote-visual-height');
+  $('viewerBox').classList.remove('showing-remote-keyboard');
+  $('mobileToolPhone').setAttribute('aria-pressed', 'false');
+  mobileImeWasVisible = false;
+  syncVmouseVisibility();
+}
+
+function openMobileKeyboard(kind, initialSection = 0) {
+  if (!canPlayLive() || gameLayoutDraft || !cur?.remoteControlEnabled || !closeShortcutDock()) return;
+  const phone = $('mobilePhoneDock'), computer = $('mobileComputerDock');
+  const wasOpen = kind === 'phone' ? !phone.hidden : !computer.hidden;
+  const carried = kind === 'computer' && !phone.hidden ? [...phoneModifiers] : [];
+  closeMobileKeyboards();
+  setSettingsOpen(false);
+  if (wasOpen) return;
+  if (kind === 'phone') {
+    phone.hidden = false;
+    mobileKeyboardBaseline = window.visualViewport?.height || window.innerHeight;
+    $('mobileToolPhone').setAttribute('aria-pressed', 'true');
+    $('mobilePhoneText').focus({ preventScroll: true });
+  } else {
+    const modifiers = new Set(carried);
+    $('mobileComputerKeys').replaceChildren(remoteKeyChooser(modifiers, key => {
+      if (SHORTCUT_MODIFIERS.includes(key)) {
+        if (modifiers.delete(key)) sendInputOrdered('key', -1, -1, { key });
+        else modifiers.add(key);
+        return;
+      }
+      const chord = [...SHORTCUT_MODIFIERS.filter(name => modifiers.has(name)), key].join('+');
+      modifiers.clear();
+      sendInputOrdered('key', -1, -1, { key: chord });
+    }, initialSection));
+    computer.hidden = false;
+  }
+  $('viewerBox').classList.add('showing-remote-keyboard');
+  syncVmouseVisibility();
+}
+
+function syncMobileIme() {
+  const viewport = window.visualViewport;
+  if (!viewport || $('mobilePhoneDock').hidden) return;
+  const keyboardHeight = mobileKeyboardBaseline - viewport.height;
+  if (keyboardHeight > 64) {
+    mobileImeWasVisible = true;
+    document.body.classList.add('remote-ime-visible');
+    document.body.style.setProperty('--remote-visual-height', viewport.height + 'px');
+    fitSettingsMenu();
+  } else if (mobileImeWasVisible && keyboardHeight < 28) closeMobileKeyboards();
+}
+
+function setMobileSettingsGroup(selected) {
+  for (const group of settingsMenu.querySelectorAll('.mgroup')) {
+    const toggle = group.querySelector('.mgroup-toggle'), content = group.querySelector('.mgroup-content');
+    if (!toggle || !content) continue;
+    const expanded = group === selected;
+    toggle.setAttribute('aria-expanded', String(expanded));
+    content.hidden = !expanded;
+  }
+  if (selected) {
+    const top = selected.getBoundingClientRect().top - settingsMenu.getBoundingClientRect().top;
+    settingsMenu.scrollTop += top - 6;
+  }
+  renderVmousePreview();
+}
+
+function openMobileSessionPicker() {
+  if (gameLayoutDraft && !cancelGameLayoutEdit() || !closeShortcutDock()) return;
+  closeMobileKeyboards();
+  setSettingsOpen(false);
+  const dialog = $('mobileSessionDialog'), options = $('mobileSessionOptions');
+  const sessions = users.filter(session => session.online && workspaceCanView(session));
+  options.replaceChildren(...sessions.map(session => {
+    const button = makeRemoteButton(session.label || session.user || session.id, () => {
+      dialog.close();
+      location.hash = '#/remote/' + encodeURIComponent(session.id);
+    }, session.id === cur?.id);
+    button.disabled = session.id === cur?.id;
+    return button;
+  }));
+  if (!sessions.length) options.textContent = '暂无可连接的其他会话';
+  dialog.showModal();
+}
+
+if (mobileOrTablet) {
+  for (const [index, group] of Array.from(settingsMenu.querySelectorAll('.mgroup')).entries()) {
+    const title = group.querySelector('.mtitle');
+    if (!title) continue;
+    const toggle = makeRemoteButton(title.textContent, () => setMobileSettingsGroup(
+      toggle.getAttribute('aria-expanded') === 'true' ? null : group));
+    toggle.className = 'mgroup-toggle';
+    const content = document.createElement('div');
+    content.className = 'mgroup-content';
+    content.id = 'remoteSettingsGroup' + index;
+    toggle.setAttribute('aria-controls', content.id);
+    toggle.setAttribute('aria-expanded', 'false');
+    title.remove();
+    content.append(...group.childNodes);
+    content.hidden = true;
+    group.append(toggle, content);
+  }
+  $('mobileCanvasLock').onclick = () => {
+    mobileCanvasLocked = !mobileCanvasLocked;
+    clearViewportTouches();
+    syncMobileRemoteTools();
+  };
+  $('vmouseToggle').onclick = () => {
+    const key = gameModeEnabled ? 'game' : 'desktop';
+    vmousePreferences[key] = !vmousePreferences[key];
+    applyVmousePreferences(true);
+  };
+  $('vmouseLabels').onclick = () => {
+    vmousePreferences.labels = !vmousePreferences.labels;
+    applyVmousePreferences(true);
+  };
+  $('vmouseSize').oninput = event => {
+    vmousePreferences.size = event.target.valueAsNumber;
+    applyVmousePreferences(true);
+  };
+  $('vmouseBackground').oninput = event => {
+    vmousePreferences.background = event.target.value;
+    applyVmousePreferences(true);
+  };
+  $('vmouseBindLeft').onclick = () => openVmouseBinding(0);
+  $('vmouseBindRight').onclick = () => openVmouseBinding(1);
+  $('vmouseBindCancel').onclick = () => $('vmouseBindingDialog').close();
+  $('mobileToolGame').onclick = () => {
+    if (!gameLayoutDraft || cancelGameLayoutEdit()) setGameMode(!gameModeEnabled);
+  };
+  $('mobileToolPhone').onclick = () => openMobileKeyboard('phone');
+  $('mobileToolShortcuts').onclick = () => $('shortcutDockBtn').click();
+  $('mobileToolSession').onclick = openMobileSessionPicker;
+  $('mobileSessionClose').onclick = () => $('mobileSessionDialog').close();
+  $('mobileToolRotate').onclick = rotateMobileStream;
+  $('mobileToolSettings').onclick = () => setSettingsOpen(!settingsMenu.classList.contains('open'));
+  $('mobileOpenComputer').onclick = () => openMobileKeyboard('computer');
+  $('mobileManageShortcuts').onclick = () => {
+    setSettingsOpen(false);
+    if ($('shortcutDock').hidden) $('shortcutDockBtn').click();
+    if (!$('shortcutDock').hidden && !shortcutEdit) beginShortcutEdit();
+  };
+  $('mobilePhoneClose').onclick = $('mobileComputerClose').onclick = closeMobileKeyboards;
+  $('mobilePhoneFocus').onclick = () => $('mobilePhoneText').focus({ preventScroll: true });
+  $('mobilePhoneShortcuts').onclick = $('mobileManageShortcuts').onclick;
+  $('mobilePhoneComputer').onclick = () => openMobileKeyboard('computer');
+  $('mobilePhoneFn').onclick = () => openMobileKeyboard('computer', 1);
+  $('mobilePhoneEscape').onclick = () => sendPhoneKey('Esc');
+  $('mobilePhoneTab').onclick = () => sendPhoneKey('Tab');
+  // Leaving the editor focused keeps the software keyboard visible during modifier taps.
+  $('mobilePhoneKeys').addEventListener('mousedown', event => event.preventDefault());
+  for (const button of $('mobilePhoneKeys').querySelectorAll('[data-phone-modifier]')) {
+    button.onclick = () => {
+      const key = button.dataset.phoneModifier;
+      if (phoneModifiers.delete(key)) sendInputOrdered('key', -1, -1, { key });
+      else phoneModifiers.add(key);
+      button.setAttribute('aria-pressed', String(phoneModifiers.has(key)));
+    };
+  }
+  const phoneEditor = $('mobilePhoneText');
+  $('mobilePhoneDock').onsubmit = event => {
+    event.preventDefault();
+    if (phoneComposing) return;
+    if (phoneEditor.value) commitPhoneText();
+    else sendPhoneKey('Enter');
+  };
+  phoneEditor.addEventListener('compositionstart', () => { phoneComposing = true; });
+  phoneEditor.addEventListener('compositionend', () => {
+    phoneComposing = false;
+    setTimeout(() => { if (!phoneComposing && phoneEditor.value) commitPhoneText(); }, 0);
+  });
+  phoneEditor.addEventListener('input', event => {
+    if (!phoneComposing && !event.isComposing) commitPhoneText();
+  });
+  phoneEditor.addEventListener('beforeinput', event => {
+    if (!phoneComposing && !event.isComposing && !phoneEditor.value && event.inputType === 'deleteContentBackward') {
+      if (event.cancelable) event.preventDefault();
+      sendPhoneKey('Backspace');
+    }
+  });
+  phoneEditor.addEventListener('keydown', event => {
+    if (event.key === 'Backspace' && !phoneEditor.value && !phoneComposing && !event.isComposing) {
+      event.preventDefault();
+      sendPhoneKey('Backspace');
+    }
+  });
+  phoneEditor.addEventListener('blur', () => {
+    requestAnimationFrame(() => {
+      if (!$('mobilePhoneDock').contains(document.activeElement) && !mobileImeWasVisible &&
+          !$('mobilePhoneDock').hidden) closeMobileKeyboards();
+    });
+  });
+  window.visualViewport?.addEventListener('resize', syncMobileIme);
+  matchMedia('(orientation: landscape)').addEventListener('change', () => {
+    if (streamFullscreen?.manualOrientation ===
+        (matchMedia('(orientation: landscape)').matches ? 'landscape' : 'portrait')) {
+      streamFullscreen.showRotateHint = false;
+      streamFullscreen.manualOrientation = null;
+      applyFullscreenUi();
+    }
+    syncMobileRemoteTools();
+  });
+  applyVmousePreferences();
 }
 
 // 「本机播放」下拉框已随 JPEG 轮询通路移除（2026-11-23）：
@@ -6832,6 +7880,7 @@ function hideRemoteUi() {
   resetMobileViewport();
 }
 function hideFuncPages() {
+  $('mobileSettings').hidden = true;
   const lp = $('ledgerPage'); if (lp) lp.style.display = 'none';
   const ep = $('earningsPage'); if (ep) ep.style.display = 'none';
   const mp = $('miyoushePage'); if (mp) mp.style.display = 'none';
@@ -6920,9 +7969,9 @@ function buildUserSwitch(containerId, currentId, onPick) {
 async function showRemote(id) {
   const hash = location.hash;
   try { await ensureSessions(); }
-  catch { if (location.hash === hash) showOverview(); return; }
+  catch { if (location.hash === hash && directTargetVerified) showOverview(); return; }
   if (location.hash !== hash) return;
-  const u = users.find(x => x.id === id) || (!hostedDeviceRoot && id !== 'primary-session' ? users[0] : null);
+  const u = users.find(x => x.id === id) || (!hostedDeviceRoot && directTarget === null && id !== 'primary-session' ? users[0] : null);
   if (!u) { showOverview(); return; }
   document.body.classList.add('viewonly');
   document.documentElement.classList.add('viewonly-root');
@@ -6970,7 +8019,7 @@ function stopHostedStatus() {
 }
 
 function scheduleHostedStatus() {
-  if (!hostedDeviceRoot || document.hidden || hostedStatusTimer || hostedStatusRequest ||
+  if (!(hostedDeviceRoot || directLinkQuery && directTargetVerified) || document.hidden || hostedStatusTimer || hostedStatusRequest ||
       !document.body.classList.contains('viewonly')) return;
   hostedStatusTimer = setTimeout(async () => {
     hostedStatusTimer = 0;
@@ -9670,6 +10719,99 @@ $('bgiUpdateCancel').onclick = async () => {
 };
 document.addEventListener('visibilitychange', scheduleBgiUpdateStatus);
 
+async function showMobileSection(page) {
+  hideRemoteUi();
+  hideFuncPages();
+  document.body.classList.add('page-func');
+  syncWorkspace(page, users.find(u => u.id === workspaceAccountId) || users[0]);
+  const settings = page === 'settings';
+  document.title = (settings ? '设置' : '工作台') + ' · SoulLink';
+  $('mobileSettings').hidden = !settings;
+  if (settings) $('workspaceAccount').hidden = true;
+  const hash = location.hash;
+  try {
+    await ensureSessions();
+    if (location.hash === hash) syncWorkspace(page, users.find(u => u.id === workspaceAccountId) || users[0]);
+  } catch {
+    if (location.hash === hash) syncWorkspace(page, null);
+  } finally {
+    if (settings && location.hash === hash) $('workspaceAccount').hidden = true;
+  }
+}
+
+const mobileSwipeKey = 'sl_workbench_swipe_hidden';
+const mobileWorkbenchTab = $('mobileNav').querySelector('[data-tab="workbench"]');
+const mobileWorkbenchSwitcher = $('mobileWorkbenchSwitcher');
+let hiddenSwipePages = new Set();
+try {
+  const saved = JSON.parse(localStorage.getItem(mobileSwipeKey));
+  if (Array.isArray(saved)) hiddenSwipePages = new Set(saved.filter(key => typeof key === 'string'));
+} catch {}
+
+function mobileWorkbenchPages() {
+  return [...$('workspaceNav').querySelectorAll('a[data-page]')].filter(link =>
+    link.dataset.page !== 'overview' && !link.hidden);
+}
+
+function renderMobileSwipeOptions() {
+  $('mobileSwipeOptions').replaceChildren(...mobileWorkbenchPages().map(link => {
+    const label = document.createElement('label');
+    const option = document.createElement('input');
+    const key = link.dataset.page;
+    option.type = 'checkbox';
+    option.checked = !hiddenSwipePages.has(key);
+    option.onchange = () => {
+      if (option.checked) hiddenSwipePages.delete(key);
+      else hiddenSwipePages.add(key);
+      try { localStorage.setItem(mobileSwipeKey, JSON.stringify([...hiddenSwipePages])); } catch {}
+    };
+    label.append(link.textContent.trim(), option);
+    return label;
+  }));
+}
+
+function showMobileWorkbenchSwitcher() {
+  if (!mobileWorkspace.matches || mobileWorkbenchSwitcher.open) return;
+  const pages = mobileWorkbenchPages().filter(link => link.hasAttribute('href') && !hiddenSwipePages.has(link.dataset.page));
+  const choices = [{key:'workbench', label:'工作台首页', href:workspaceHome + '#/workbench'}, ...pages.map(link => ({
+    key:link.dataset.page, label:link.textContent.trim(), href:link.getAttribute('href')
+  }))];
+  $('mobileWorkbenchChoices').replaceChildren(...choices.map(choice => {
+    const link = document.createElement('a');
+    link.href = choice.href;
+    link.textContent = choice.label;
+    if (workspacePage === choice.key) link.setAttribute('aria-current', 'page');
+    link.onclick = () => mobileWorkbenchSwitcher.close();
+    return link;
+  }));
+  mobileWorkbenchSwitcher.showModal();
+}
+
+$('mobileWorkbenchMenuButton').onclick = showMobileWorkbenchSwitcher;
+mobileWorkbenchSwitcher.addEventListener('click', event => {
+  const bounds = mobileWorkbenchSwitcher.getBoundingClientRect();
+  if (event.target === mobileWorkbenchSwitcher && (event.clientX < bounds.left || event.clientX > bounds.right ||
+      event.clientY < bounds.top || event.clientY > bounds.bottom)) mobileWorkbenchSwitcher.close();
+});
+let mobileWorkbenchGesture = null;
+let mobileWorkbenchSwipeAt = -Infinity;
+mobileWorkbenchTab.addEventListener('pointerdown', event => {
+  if (event.pointerType !== 'touch' || !event.isPrimary) return;
+  mobileWorkbenchGesture = {id:event.pointerId, x:event.clientX, y:event.clientY};
+  mobileWorkbenchTab.setPointerCapture(event.pointerId);
+});
+mobileWorkbenchTab.addEventListener('pointercancel', () => { mobileWorkbenchGesture = null; });
+mobileWorkbenchTab.addEventListener('pointerup', event => {
+  const start = mobileWorkbenchGesture;
+  mobileWorkbenchGesture = null;
+  if (start?.id !== event.pointerId || start.y - event.clientY < 42 || Math.abs(event.clientX - start.x) > 32) return;
+  mobileWorkbenchSwipeAt = performance.now();
+  showMobileWorkbenchSwitcher();
+});
+mobileWorkbenchTab.addEventListener('click', event => {
+  if (event.detail && performance.now() - mobileWorkbenchSwipeAt < 400) event.preventDefault();
+});
+
 const inventory = {
   user: null, data: null, rows: [], followed: new Map(), tab: 'all', preferences: null,
   ingredientCounts: new Map(),
@@ -10584,7 +11726,14 @@ new ResizeObserver(drawInventoryHistory).observe($('invChartCanvas'));
 new MutationObserver(drawInventoryHistory).observe(document.documentElement, {attributes:true,attributeFilter:['data-theme']});
 
 // ── 路由分发 ─────────────────────────────────────────────────
+const mobileWorkspace = matchMedia('(max-width:740px), (max-width:960px) and (pointer:coarse)');
+mobileWorkspace.addEventListener('change', () => {
+  if (!mobileWorkspace.matches && mobileWorkbenchSwitcher.open) mobileWorkbenchSwitcher.close();
+});
+
 function route() {
+  if (!directTargetVerified) return;
+  if (mobileWorkbenchSwitcher.open) mobileWorkbenchSwitcher.close();
   $('workspaceNavRetry').hidden = true;
   if (taskWorkspace) { showTaskEditor(); return; }
   stopHostedStatus();
@@ -10625,6 +11774,7 @@ function route() {
   if (page === 'updates') { showBgiUpdates(id); return; }
   if (desktopPluginPages.has(page)) { desktopPluginPages.get(page).show(id); return; }
   if (page === 'inventory') { showInventory(id); return; }
+  if (page === 'workbench' || page === 'settings') { showMobileSection(page); return; }
   showOverview();
 }
 
@@ -10699,8 +11849,36 @@ function startPageVersionWatch() {
 }
 
 $('hostedDeviceSwitch').hidden = !hostedDeviceRoot;
-route();
-if (!hostedDeviceRoot) startPageVersionWatch();
+const mobileLinkType = validDirectTarget ? (directRoute === 'tunnel' ? '穿透连接' : '内网连接') : '当前网页';
+$('mobileLinkName').textContent = mobileLinkType + ' · ' + location.host;
+if (directWorkspacePath) {
+  $('mobileDirectAddress').textContent = '当前地址 · ' + location.host;
+  $('mobileDirectAddress').hidden = false;
+}
+$('mobileTheme').onchange = event => { themeMode = event.target.value; applyTheme(); };
+
+async function startWorkspace() {
+  if (directTarget !== null) {
+    if (!validDirectTarget) {
+      showDirectTargetStatus('连接入口无效。请返回 SoulLink 电脑列表重新选择。');
+      return;
+    }
+    showDirectTargetStatus('正在确认目标电脑…');
+    try {
+      const response = await workspaceFetch('/api/sessions', {cache:'no-store'});
+      if (!response.ok) throw new Error('暂时无法核对目标电脑。请检查此网页的登录状态或重新打开连接。');
+      directTargetVerified = true;
+      showDirectTargetStatus('');
+    } catch (error) {
+      if ($('mobileConnectionMismatch').textContent === '正在确认目标电脑…')
+        showDirectTargetStatus(error.message || '暂时无法核对目标电脑。');
+      return;
+    }
+  }
+  route();
+  if (!hostedDeviceRoot) startPageVersionWatch();
+}
+void startWorkspace();
 </script>
 </body>
 </html>

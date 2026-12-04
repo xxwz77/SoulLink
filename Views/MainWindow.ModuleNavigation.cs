@@ -8,12 +8,15 @@ using System.Windows.Data;
 using System.Windows.Media;
 using SoulLink.Controls;
 using SoulLink.ModuleSdk;
+using SoulLink.Plugins;
 using SoulLink.Services;
 
 namespace SoulLink.Views;
 
 public partial class MainWindow
 {
+    private const string TrustPageKey = "module/" + BgiTrust.ModuleId;
+    private IDesktopSidebarModule? _trustModule;
     private sealed record ModuleButton(DesktopModuleEntrance Entry, Panel Panel, Button Button);
 
     private readonly Dictionary<(string Slot, string Id), ModuleButton> _moduleButtons = new();
@@ -42,6 +45,7 @@ public partial class MainWindow
         RenderModuleRegion(ModuleUiSlots.BgiUpdateActions, UpdateView.ModuleActionPanel, null, placed[ModuleUiSlots.BgiUpdateActions]);
         RenderModuleRegion(ModuleUiSlots.SettingsActions, SettingsView.ModuleActionPanel, null, placed[ModuleUiSlots.SettingsActions]);
         OverviewView.ModuleActionCard.Visibility = OverviewView.ModuleActionPanel.Children.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        RefreshTrustModulePage();
     }
 
     private void RenderModuleRegion(string slot, Panel panel, Button? anchor, IEnumerable<DesktopModuleEntrance> modules)
@@ -189,8 +193,47 @@ public partial class MainWindow
 
     private bool NavigateToTrustSettings()
     {
-        if (!BgiTrust.Enabled || !ShowModulePage("update")) return false;
-        UpdateView.ShowTrustSettings();
-        return BgiTrust.Enabled;
+        return GetTrustModule() != null && ShowModulePage(TrustPageKey) && _trustModule != null;
+    }
+
+    private static IDesktopSidebarModule? GetTrustModule() => DesktopPlugins.GetActive(BgiTrust.ModuleId) as IDesktopSidebarModule;
+
+    private void RefreshTrustModulePage()
+    {
+        if (_activePage != TrustPageKey) return;
+        var plugin = GetTrustModule();
+        if (plugin != null && ReferenceEquals(_trustModule, plugin)) return;
+        DetachTrustModule();
+        if (plugin == null)
+        {
+            if (DesktopPlugins.IsReplacingModule(BgiTrust.ModuleId))
+                PageSessionTrust.Content = new TextBlock { Text = "正在切换会话授信模块…", Margin = new Thickness(16) };
+            else SetActivePage("overview");
+            return;
+        }
+        try
+        {
+            var view = DesktopPlugins.CreateModuleView(plugin);
+            PageSessionTrust.Content = view;
+            _trustModule = plugin;
+            plugin.SetLobbyViewActive(view, true);
+        }
+        catch (Exception ex)
+        {
+            App.AppendErrorLog("BgiTrust.OpenView", ex);
+            DetachTrustModule();
+            PageSessionTrust.Content = new TextBlock { Text = "暂时无法打开会话授信，请检查模块状态。", Margin = new Thickness(16) };
+        }
+    }
+
+    private void DetachTrustModule()
+    {
+        var plugin = _trustModule;
+        var view = PageSessionTrust.Content as FrameworkElement;
+        _trustModule = null;
+        PageSessionTrust.Content = null;
+        if (plugin == null || view == null) return;
+        try { plugin.SetLobbyViewActive(view, false); }
+        catch (Exception ex) { App.AppendErrorLog("BgiTrust.CloseView", ex); }
     }
 }

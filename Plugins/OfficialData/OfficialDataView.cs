@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using SoulLink.Models;
 using SoulLink.Services;
 using SoulLink.Views;
@@ -14,9 +15,9 @@ internal sealed class OfficialDataView : UserControl
 {
     private readonly string _region;
     private readonly CancellationToken _moduleActivity;
-    private readonly ComboBox _accounts = new() { MinWidth = 160, DisplayMemberPath = nameof(Account.Caption) };
-    private readonly ComboBox _roles = new() { MinWidth = 160, DisplayMemberPath = nameof(RoleChoice.Label) };
-    private readonly ComboBox _viewingRoles = new() { MinWidth = 160, DisplayMemberPath = nameof(RoleChoice.Label) };
+    private readonly ComboBox _accounts = CreatePicker(nameof(Account.Caption));
+    private readonly ComboBox _roles = CreatePicker(nameof(RoleChoice.Label));
+    private readonly ComboBox _viewingRoles = CreatePicker(nameof(RoleChoice.Label));
     private readonly ComboBox _interval = new() { MinWidth = 95 };
     private readonly TextBlock _login = Text("");
     private readonly TextBlock _receipt = Text("");
@@ -39,7 +40,9 @@ internal sealed class OfficialDataView : UserControl
     private sealed record RoleChoice(MiyousheRole Role)
     {
         public string Uid => Role.GameUid;
-        public string Label => $"{Role.Nickname} · UID {Role.GameUid}";
+        public string Label => string.IsNullOrWhiteSpace(Role.Nickname)
+            ? $"UID {Uid}"
+            : $"{Role.Nickname.Trim()} · UID {Uid}";
     }
 
     internal OfficialDataView(string region, CancellationToken moduleActivity)
@@ -400,6 +403,20 @@ internal sealed class OfficialDataView : UserControl
         panel.Children.Add(input);
         System.Windows.Automation.AutomationProperties.SetName(input, label);
         fields.Children.Add(panel);
+    }
+
+    private static ComboBox CreatePicker(string textPath)
+    {
+        var caption = new FrameworkElementFactory(typeof(TextBlock));
+        caption.SetBinding(TextBlock.TextProperty, new Binding(textPath));
+        caption.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+        var picker = new ComboBox
+        {
+            MinWidth = 160,
+            ItemTemplate = new DataTemplate { VisualTree = caption }
+        };
+        TextSearch.SetTextPath(picker, textPath);
+        return picker;
     }
 
     private static TextBlock Text(string content)

@@ -707,6 +707,8 @@ namespace SoulLink.Relay
 
         // ── 消息协议 ─────────────────────────────────────────────────────────
 
+        internal sealed record RemoteWebSettings(int Port, string AccountId, string Token, bool AllowNoToken);
+
         internal sealed class Request
         {
             public string Cmd { get; set; } = "";
@@ -720,6 +722,7 @@ namespace SoulLink.Relay
             public string Hotkey { get; set; } = "";
             public bool Trace { get; set; }
             public bool WebInput { get; set; }
+            public RemoteWebSettings? RemoteWeb { get; set; }
             public int VideoBitrateKbps { get; set; }
             public int NvencPreset { get; set; }
             public int VbvBufferIncreasePercent { get; set; }
@@ -779,6 +782,7 @@ namespace SoulLink.Relay
             public int Y { get; set; }
             public int ScreenWidth { get; set; }
             public int ScreenHeight { get; set; }
+            public int WebPort { get; set; }
             public string Info { get; set; } = "";
             public int SessionId { get; set; }
             public bool Elevated { get; set; }
@@ -990,7 +994,8 @@ namespace SoulLink.Relay
                 {
                     if (!traceAlways) _traceCmdCount++;
                     InputTrace.Write("AGENT_RECV_CMD", "收到指令 pid=" + Process.GetCurrentProcess().Id
-                        + " cmd=" + (line.Contains("\"launchProgram\"", StringComparison.Ordinal) ? "launchProgram"
+                        + " cmd=" + (line.Contains("\"remoteControl\"", StringComparison.OrdinalIgnoreCase) ? "remoteControl"
+                            : line.Contains("\"launchProgram\"", StringComparison.Ordinal) ? "launchProgram"
                             : line.Contains("\"sessionBgiLaunch\"", StringComparison.Ordinal) ||
                               line.Contains("\"sessionBgiLaunchRunAsV1\"", StringComparison.Ordinal) ? BgiSessionLaunch.Command
                             : line.Contains("\"sessionExplorerPath\"", StringComparison.Ordinal) ? SessionExplorer.Command
@@ -1409,13 +1414,25 @@ namespace SoulLink.Relay
                     {
                         bool enabled = req.Count == 1;
                         bool wasEnabled = SessionRecorder.RemoteControlEnabled;
+                        if (enabled && req.RemoteWeb is { } web)
+                        {
+                            string accountId = Environment.GetEnvironmentVariable("SOULLINK_ACCOUNT_ID") ?? "";
+                            if (accountId.Length == 0 || !string.Equals(web.AccountId, accountId, StringComparison.Ordinal))
+                                return Fail("远控配置与代理所属账号不一致。");
+                            if (!AgentWebServer.ConfigureDirect(web.Port, web.Token ?? "", accountId, web.AllowNoToken, Log))
+                                return Fail("视频接口无法监听指定端口。");
+                        }
+                        else if (enabled && AgentWebServer.Port == 0)
+                        {
+                            StartWebDirect();
+                        }
                         SessionRecorder.SetRemoteControl(enabled);
                         if (wasEnabled && !enabled)
                         {
                             AgentWebServer.CloseRemoteConnections();
                             ReleaseAllInputs();
                         }
-                        return new Response { Ok = true };
+                        return new Response { Ok = true, WebPort = AgentWebServer.Port };
                     }
 
                 case "videoparams":

@@ -14,10 +14,12 @@
     <Compile Include="DataCenterLoad.cs" />
     <Compile Include="LanAgentRoundTrip.cs" />
     <Compile Include="ModuleLayoutCheck.cs" />
+    <Compile Include="ExperimentalModuleRepositoryCheck.cs" />
     <Compile Include="CommunityDeveloperKitCheck.cs" />
     <Compile Include="FlowNotificationDeliveryCheck.cs" />
     <Compile Include="QqRdpCommandCheck.cs" />
     <Compile Include="WebIndexCacheCheck.cs" />
+    <Compile Include="WorkbenchRelayCheck.cs" />
     <Compile Include="StreamBufferCheck.cs" />
     <Compile Include="../../Plugins/QqBot/QqRdpCommands.cs" />
   </ItemGroup>

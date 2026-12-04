@@ -47,6 +47,8 @@ namespace SoulLink.Relay
         private static HttpListener? _listener;
         private static CancellationTokenSource? _cts;
         private static int _port;
+        private static bool _loopback;
+        private static readonly Lock ListenerGate = new();
         private static readonly ConcurrentDictionary<HttpListenerResponse, byte> ActiveStreams = new();
         private static readonly ConcurrentDictionary<WebSocket, byte> ActiveInputs = new();
         private static readonly Lock LoopbackInputGate = new();
@@ -65,7 +67,10 @@ namespace SoulLink.Relay
         }
 
         /// <summary>正在监听的端口（0 = 未启动）。</summary>
-        internal static int Port => _listener?.IsListening == true ? _port : 0;
+        internal static int Port
+        {
+            get { lock (ListenerGate) return _listener?.IsListening == true ? _port : 0; }
+        }
 
         /// <summary>共享口令。空串 = 不校验（已废弃：CheckToken 改为默认拒绝）。</summary>
         private static string _token = "";
@@ -95,15 +100,32 @@ namespace SoulLink.Relay
         /// 顺延会让网页拿到的映射表与实际不符。占用了就报错，由日志暴露问题。
         /// </summary>
         internal static bool Start(int port, string token, string accountId, Action<string> log)
-            => StartCore(port, token, accountId, log, null);
+            => ConfigureDirect(port, token, accountId,
+                Environment.GetEnvironmentVariable("SOULLINK_WEB_ALLOW_NO_TOKEN") == "1", log);
+
+        internal static bool ConfigureDirect(int port, string token, string accountId, bool allowNoToken, Action<string> log)
+        {
+            if (port is < 0 or > 65535) return false;
+            lock (ListenerGate)
+            {
+                if (_loopback) return false;
+                if (Port > 0 && _port == port && _token == token && _accountId == accountId && _allowNoToken == allowNoToken)
+                    return true;
+                StopCore();
+                return port == 0 || StartCore(port, token, accountId, allowNoToken, log, null);
+            }
+        }
 
         internal static bool StartLoopback(int port, string token, string accountId, Action<string> log, Func<bool> available)
-            => token.Length > 0 && StartCore(port, token, accountId, log, new(token, available));
+        {
+            lock (ListenerGate)
+                return token.Length > 0 && Port == 0 && StartCore(port, token, accountId, false, log, new(token, available));
+        }
 
-        private static bool StartCore(int port, string token, string accountId, Action<string> log, LoopbackAccess? access)
+        private static bool StartCore(int port, string token, string accountId, bool allowNoToken,
+            Action<string> log, LoopbackAccess? access)
         {
             if (port <= 0) return false;
-            if (_listener != null && Port > 0) return access == null && Port == port;
 
             HttpListener? listener = null;
             try
@@ -111,9 +133,7 @@ namespace SoulLink.Relay
                 _token = token ?? "";
                 // ★ 外网安全（2026-11-23）：默认拒绝无口令访问。
                 //   主程序在配置 WebAllowNoToken=true 时经 SOULLINK_WEB_ALLOW_NO_TOKEN=1 下发豁免。
-                _allowNoToken = access == null && string.Equals(
-                    Environment.GetEnvironmentVariable("SOULLINK_WEB_ALLOW_NO_TOKEN") ?? "",
-                    "1", StringComparison.Ordinal);
+                _allowNoToken = access == null && allowNoToken;
                 _accountId = accountId ?? "";
                 _sessionId = System.Diagnostics.Process.GetCurrentProcess().SessionId;
 
@@ -124,10 +144,12 @@ namespace SoulLink.Relay
 
                 _listener = listener;
                 _port = port;
+                _loopback = access != null;
                 var stop = new CancellationTokenSource();
                 _cts = stop;
 
-                _ = Task.Run(() => LoopAsync(listener, access, stop.Token));
+                var cancellation = stop.Token;
+                _ = Task.Run(() => LoopAsync(listener, access, cancellation));
                 log("网页直连已启动 port=" + port + " account=" + _accountId + " session=" + _sessionId);
                 return true;
             }
@@ -137,17 +159,27 @@ namespace SoulLink.Relay
                 try { listener?.Close(); } catch { }
                 _listener = null;
                 _port = 0;
+                _loopback = false;
                 return false;
             }
         }
 
         internal static void Stop()
         {
+            lock (ListenerGate) StopCore();
+        }
+
+        private static void StopCore()
+        {
+            if (_listener != null) CloseRemoteConnections();
             try { _cts?.Cancel(); } catch { }
             try { _listener?.Stop(); } catch { }
             try { _listener?.Close(); } catch { }
+            _cts?.Dispose();
+            _cts = null;
             _listener = null;
             _port = 0;
+            _loopback = false;
         }
 
         private static async Task LoopAsync(HttpListener listener, LoopbackAccess? access, CancellationToken ct)

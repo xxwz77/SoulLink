@@ -3,6 +3,10 @@ using System.Reflection;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
 using SoulLink;
 using SoulLink.Services;
 using SoulLink.Views;
@@ -73,6 +77,20 @@ internal static class ModuleLayoutCheck
                     Source = new Uri("pack://application:,,,/SoulLink;component/Theme/Styles.xaml", UriKind.Absolute)
                 });
                 var view = new PluginRepositoryPage();
+                var autoUpdate = (Button)view.FindName("AutoUpdateButton");
+                Check(autoUpdate.IsTabStop && autoUpdate.Focusable
+                    && AutomationProperties.GetItemStatus(autoUpdate) == "已关闭",
+                    "模块自动更新默认关闭且支持键盘导航");
+                autoUpdate.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                ConfigStore.Flush();
+                Check(ConfigStore.Load().Settings.AutoUpdateDesktopModules
+                    && AutomationProperties.GetItemStatus(autoUpdate) == "已开启",
+                    "模块自动更新开启后同步状态并保存到配置");
+                autoUpdate.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                ConfigStore.Flush();
+                Check(!ConfigStore.Load().Settings.AutoUpdateDesktopModules
+                    && AutomationProperties.GetItemStatus(autoUpdate) == "已关闭",
+                    "模块自动更新可关闭并记住关闭状态");
                 var tabs = (Panel)view.FindName("CategoryTabs");
                 var developerKit = (Button)view.FindName("DeveloperKitCard");
                 var developerKitLocation = (TextBlock)view.FindName("DeveloperKitLocation");
@@ -98,6 +116,8 @@ internal static class ModuleLayoutCheck
                 view.OnPageActivated();
                 Check((string)selection.GetValue(view) == "communications", "离开再进入仓库时选中第一分类");
                 view.OnPageDeactivated();
+                CheckActionColors(view, catalog);
+                CheckMessageCenterTabs();
             }
             catch (Exception ex) { failure = ex; }
             finally { app.Shutdown(); }
@@ -107,6 +127,155 @@ internal static class ModuleLayoutCheck
         ui.Start();
         if (!ui.Join(TimeSpan.FromSeconds(15))) throw new TimeoutException("仓库界面验证超时");
         if (failure != null) throw new InvalidOperationException("仓库界面验证失败", failure);
+    }
+
+    private static void CheckMessageCenterTabs()
+    {
+        var view = new MessageCenterPage { UseLayoutRounding = true };
+        var pageBody = (DockPanel)view.Content;
+        var tabs = pageBody.Children.OfType<TabControl>().Single();
+        var qq = new TabItem { Header = "QQ 机器人" };
+        var subscriptions = new TabItem { Header = "消息订阅" };
+        tabs.Items.Add(qq);
+        var host = new Window { Content = view, Width = 850, Height = 520, Opacity = 0,
+            ShowActivated = false, ShowInTaskbar = false };
+        try
+        {
+            host.Show();
+            tabs.SelectedItem = qq;
+            host.Dispatcher.Invoke(host.UpdateLayout, DispatcherPriority.ContextIdle);
+            CheckTabOutline(qq, view, "单标签 QQ");
+
+            tabs.Items.Insert(0, subscriptions);
+            tabs.SelectedItem = subscriptions;
+            host.Dispatcher.Invoke(host.UpdateLayout, DispatcherPriority.ContextIdle);
+            CheckTabKeyboard(host, tabs, subscriptions, qq);
+            foreach (double width in new[] { 850d, 440d, 225d })
+            {
+                host.Width = width;
+                foreach (TabItem selected in new[] { subscriptions, qq })
+                {
+                    tabs.SelectedItem = selected;
+                    host.Dispatcher.Invoke(host.UpdateLayout, DispatcherPriority.ContextIdle);
+                    foreach (TabItem tab in tabs.Items) CheckTabOutline(tab, view, $"双标签 {tab.Header}，宽度 {width:F0}");
+                }
+            }
+            var heading = ((DockPanel)pageBody.Children[0]).Children.OfType<TextBlock>().Single();
+            Check(AutomationProperties.GetHeadingLevel(heading) == AutomationHeadingLevel.Level1,
+                "消息通知页面标题一级可访问，标签从属于页面标题");
+            Console.WriteLine($"OK 实际 WPF 窗口 {VisualTreeHelper.GetDpi(view).DpiScaleX:P0} 缩放，单、双标签外框及窄窗口不裁切");
+        }
+        finally { host.Close(); }
+
+        foreach (double scale in new[] { 1d, 1.25, 1.5 })
+        {
+            var scaledView = new MessageCenterPage { UseLayoutRounding = true };
+            var scaledTabs = ((DockPanel)scaledView.Content).Children.OfType<TabControl>().Single();
+            scaledTabs.Items.Add(new TabItem { Header = "消息订阅" });
+            scaledTabs.Items.Add(new TabItem { Header = "QQ 机器人" });
+            scaledTabs.SelectedIndex = 1;
+            VisualTreeHelper.SetRootDpi(scaledView, new DpiScale(scale, scale));
+            var size = new Size(440, 480);
+            scaledView.Measure(size);
+            scaledView.Arrange(new Rect(size));
+            Check(scaledTabs.Items.OfType<TabItem>().All(tab => Math.Abs(VisualTreeHelper.GetDpi(tab).DpiScaleX - scale) < 0.001),
+                $"离屏 WPF {scale:P0} 缩放传给两个标签的视觉树");
+            foreach (TabItem tab in scaledTabs.Items)
+                CheckTabOutline(tab, scaledView, $"离屏 WPF {scale:P0} {tab.Header}");
+        }
+    }
+
+    private static void CheckTabKeyboard(Window host, TabControl tabs, TabItem first, TabItem second)
+    {
+        var headers = (TabPanel)tabs.Template.FindName("Headers", tabs);
+        Check(first.Focusable && first.IsTabStop && second.Focusable && second.IsTabStop &&
+            KeyboardNavigation.GetTabNavigation(headers) == KeyboardNavigationMode.Once &&
+            ReferenceEquals(first.PredictFocus(FocusNavigationDirection.Right), second) &&
+            ReferenceEquals(second.PredictFocus(FocusNavigationDirection.Left), first),
+            "键盘可到达标签，并在两个标签间左右导航");
+
+        var focus = new Control { Style = second.FocusVisualStyle };
+        focus.ApplyTemplate();
+        var cue = (Border)VisualTreeHelper.GetChild(focus, 0);
+        var source = PresentationSource.FromVisual(host);
+        InputManager.Current.ProcessInput(new KeyEventArgs(Keyboard.PrimaryDevice, source, Environment.TickCount, Key.Tab)
+            { RoutedEvent = Keyboard.PreviewKeyDownEvent, Source = second });
+        focus.Measure(second.RenderSize);
+        focus.Arrange(new Rect(second.RenderSize));
+        var plate = (Border)second.Template.FindName("Plate", second);
+        Rect focusOutline = cue.TransformToAncestor(focus).TransformBounds(new Rect(cue.RenderSize));
+        Rect tabOutline = plate.TransformToAncestor(second).TransformBounds(new Rect(plate.RenderSize));
+        Check(cue.Visibility == Visibility.Visible && cue.BorderThickness == new Thickness(2),
+            "Tab 输入显示应用统一的实线键盘焦点");
+        Check(tabOutline.Contains(focusOutline), "键盘焦点实线位于标签圆角外框内");
+        InputManager.Current.ProcessInput(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+            { RoutedEvent = Mouse.PreviewMouseDownEvent, Source = second });
+        Check(cue.Visibility == Visibility.Collapsed, "鼠标输入隐藏标签焦点外框");
+    }
+
+    private static void CheckTabOutline(TabItem tab, MessageCenterPage view, string scenario)
+    {
+        var plate = (Border)tab.Template.FindName("Plate", tab);
+        var outline = new Rect(plate.RenderSize);
+        if (outline.Width <= 1 || outline.Height <= 1)
+            throw new InvalidOperationException($"{scenario}没有可绘制的标签外框。");
+        var pageBounds = new Rect(view.RenderSize);
+        if (!pageBounds.Contains(plate.TransformToAncestor(view).TransformBounds(outline)))
+            throw new InvalidOperationException($"{scenario}外框超出页面范围 {pageBounds}。");
+        for (Visual ancestor = plate; ancestor != null; ancestor = VisualTreeHelper.GetParent(ancestor) as Visual)
+        {
+            if (VisualTreeHelper.GetClip(ancestor) is { } clip)
+            {
+                Rect inAncestor = ancestor == plate ? outline : plate.TransformToAncestor(ancestor).TransformBounds(outline);
+                if (!clip.Bounds.Contains(inAncestor))
+                    throw new InvalidOperationException($"{scenario}外框 {inAncestor} 超出 {ancestor.GetType().Name} 裁切范围 {clip.Bounds}。");
+            }
+        }
+    }
+
+    private static void CheckActionColors(PluginRepositoryPage view, ItemsControl catalog)
+    {
+        var plugin = new DesktopPluginInfo("color-fixture", "颜色测试", "1.0.1", "1.0.0", true, true, "1.0.0", false, null);
+        var rowType = typeof(PluginRepositoryPage).GetNestedType("PluginRow", BindingFlags.NonPublic)!;
+        var row = Activator.CreateInstance(rowType, [plugin, true, false]);
+        catalog.ItemsSource = new[] { row };
+        var host = new Window { Content = view, Width = 1100, Height = 720, Opacity = 0,
+            ShowActivated = false, ShowInTaskbar = false };
+        int previousTheme = App.Config.Settings.ThemeMode;
+        try
+        {
+            host.Show();
+            foreach (int mode in new[] { 1, 2, 1 })
+            {
+                App.Config.Settings.ThemeMode = mode;
+                ThemeManager.Apply();
+                host.Dispatcher.Invoke(host.UpdateLayout, DispatcherPriority.ContextIdle);
+                var card = (ContentPresenter)catalog.ItemContainerGenerator.ContainerFromIndex(0);
+                card.ApplyTemplate();
+                CheckAction("CardPackageButton", "MintBrush", "ModuleUpdateTint");
+                CheckAction("CardToggleButton", "ModuleDisableBrush", "ModuleDisableTint");
+                CheckAction("CardDeleteButton", "ModuleDeleteBrush", "ModuleDeleteTint");
+
+                void CheckAction(string name, string ink, string tint)
+                {
+                    var button = (Button)card.ContentTemplate.FindName(name, card);
+                    button.ApplyTemplate();
+                    var rendered = (Border)button.Template.FindName("Bg", button);
+                    var expectedInk = ((SolidColorBrush)button.FindResource(ink)).Color;
+                    var expectedTint = ((SolidColorBrush)button.FindResource(tint)).Color;
+                    Check(((SolidColorBrush)button.Foreground).Color == expectedInk &&
+                        ((SolidColorBrush)rendered.BorderBrush).Color == expectedInk &&
+                        ((SolidColorBrush)rendered.Background).Color == expectedTint,
+                        $"{button.Content}的文字、模板边框和底色随主题切换");
+                }
+            }
+        }
+        finally
+        {
+            host.Close();
+            App.Config.Settings.ThemeMode = previousTheme;
+            ThemeManager.Apply();
+        }
     }
 
     private static void Check(bool value, string message)

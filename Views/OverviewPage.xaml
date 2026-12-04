@@ -147,6 +147,7 @@
                     <WrapPanel x:Name="ModuleActionPanel" />
                 </DockPanel>
             </Border>
+            <views:SessionTrustEntries x:Name="OverviewTrustEntries" Margin="0,0,0,8" />
             <TextBlock x:Name="MoraRefreshStatus" Margin="3,0,3,10" Visibility="Collapsed"
                        Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap"
                        AutomationProperties.LiveSetting="Polite" />

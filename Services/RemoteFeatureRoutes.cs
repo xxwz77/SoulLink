@@ -22,7 +22,8 @@ internal readonly record struct RemoteFeatureRoute(string Path, RemoteFeatureKin
     {
         RemoteFeatureKind.StreamInput => 64 * 1024,
         RemoteFeatureKind.TaskWrite => 512 * 1024,
-        RemoteFeatureKind.MainWrite when Path.StartsWith("/api/workbench/", StringComparison.Ordinal) => 512 * 1024,
+        RemoteFeatureKind.MainWrite when Path.StartsWith("/api/workbench/", StringComparison.Ordinal) ||
+            Path == "/api/session-trust/workbench/save" => 512 * 1024,
         RemoteFeatureKind.MainWrite when Path.StartsWith("/api/bgi/", StringComparison.Ordinal) => 4 * 1024,
         RemoteFeatureKind.MainWrite => 8 * 1024,
         _ => 0
@@ -83,6 +84,9 @@ internal static class RemoteFeatureRoutes
         Read("/api/workbench/item", "kind", "id");
         Read("/api/workbench/copy", "kind", "id");
         Read("/api/workbench/run", "id");
+        Read("/api/session-trust/workbench");
+        Read("/api/session-trust/workbench/item", "kind", "id");
+        Write("/api/session-trust/workbench/save");
         Write("/api/workbench/save");
         Write("/api/workbench/run");
         Write("/api/workbench/delete");

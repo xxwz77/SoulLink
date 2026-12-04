@@ -21,12 +21,14 @@
                                TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" />
                     <Image x:Name="Illustration" Margin="0,16,0,0" MaxHeight="300" Stretch="Uniform"
                            HorizontalAlignment="Center" Visibility="Collapsed" />
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,24,0,0">
+                    <WrapPanel HorizontalAlignment="Right" Margin="0,24,0,0">
                         <Button x:Name="CancelButton" Content="取消" Style="{StaticResource GhostButton}" Padding="22,9"
                                 Click="Cancel_Click" IsCancel="True" />
+                        <Button x:Name="DeleteHistoryButton" Content="删除历史并移除" Style="{StaticResource DangerButton}"
+                                Margin="10,0,0,0" Click="DeleteHistory_Click" Visibility="Collapsed" />
                         <Button x:Name="OkButton" Content="确定" Style="{StaticResource PrimaryButton}" Padding="26,9"
                                 Margin="10,0,0,0" Click="Ok_Click" IsDefault="True" />
-                    </StackPanel>
+                    </WrapPanel>
                 </StackPanel>
             </Grid>
         </Border>

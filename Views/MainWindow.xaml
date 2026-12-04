@@ -231,6 +231,19 @@
                                                    VerticalAlignment="Center" FontSize="15" />
                                     </Grid>
                                 </Button>
+                                <Button x:Name="NavDataCenter" Tag="datacenter" ToolTip="数据中心" Style="{StaticResource DesktopNavButton}"
+                                        Click="RailIcon_Click">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="&#xE1D3;" FontFamily="Segoe MDL2 Assets" FontSize="19"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="NavTextDataCenter" Grid.Column="1" Text="数据中心"
+                                                   VerticalAlignment="Center" FontSize="15" />
+                                    </Grid>
+                                </Button>
                                 <Button x:Name="NavConsole" Tag="console" ToolTip="远程控制" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click">
                                     <Grid>
@@ -303,8 +316,8 @@
                                             <ColumnDefinition Width="46" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="&#xE8A5;" FontFamily="Segoe MDL2 Assets" FontSize="19"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <ctl:MiyousheBrandMark Width="22" Height="22"
+                                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
                                         <TextBlock x:Name="NavTextMiyoushe" Grid.Column="1" Text="米游社"
                                                    VerticalAlignment="Center" FontSize="15" />
                                     </Grid>
@@ -402,6 +415,8 @@
                                 <vm:ConsolePage x:Name="ConsoleView" />
                             </Grid>
                             <Grid x:Name="PageDataCenter" Visibility="Collapsed" />
+                            <ContentControl x:Name="PageSessionTrust" Visibility="Collapsed"
+                                            HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
                             <Grid x:Name="UpdateSection" Visibility="Collapsed">
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto" />

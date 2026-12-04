@@ -10,6 +10,7 @@
   <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="..\..\Services\BrokerProtocol.cs" Link="BrokerProtocol.cs" />
+    <Compile Include="..\..\Services\EngineComponentVersions.cs" Link="EngineComponentVersions.cs" />
     <Compile Include="..\..\Services\AppIdentity.cs" Link="AppIdentity.cs" />
     <Compile Include="BrokerInstallStub.cs" />
   </ItemGroup>

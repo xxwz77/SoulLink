@@ -155,6 +155,12 @@ namespace SoulLink.Views
             BgiLogWatcher.ChannelStateMayHaveChanged += OnChannelStateMayHaveChanged;
         }
 
+        internal void SetTrustEntriesActive(bool active)
+        {
+            QuickActionsTrustEntries.SetActive(active);
+            AutomationTrustEntries.SetActive(active);
+        }
+
         public void Activate(string? actionAccountId = null)
         {
             if (_managedActionAccountId != actionAccountId) RunHint.Visibility = Visibility.Collapsed;

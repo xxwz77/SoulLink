@@ -2,6 +2,7 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:ctl="clr-namespace:SoulLink.Controls"
+             xmlns:views="clr-namespace:SoulLink.Views"
              FontFamily="{StaticResource UiFont}">
 
     <UserControl.Resources>
@@ -44,7 +45,9 @@
                     <RowDefinition Height="Auto" />   <!-- 标题 -->
                     <RowDefinition Height="Auto" />   <!-- 运行状态 -->
                     <RowDefinition Height="Auto" />   <!-- 快捷动作列表 -->
+                    <RowDefinition Height="Auto" />   <!-- 受授信会话（快捷动作） -->
                     <RowDefinition Height="Auto" />   <!-- 自动化流程 -->
+                    <RowDefinition Height="Auto" />   <!-- 受授信会话（自动化） -->
                 </Grid.RowDefinitions>
 
                 <!-- 页面标题：固定为"运行状态"（左栏主题） -->
@@ -306,8 +309,10 @@
                     </Grid>
                 </Border>
 
+                <views:SessionTrustEntries Grid.Row="3" x:Name="QuickActionsTrustEntries" Surface="QuickActions" Margin="0,8,0,0" />
+
                 <!-- 自动化流程：标题在框外（与其他区域标题一致），内容在框内 -->
-                <Grid Grid.Row="3" Margin="0,10,0,0">
+                <Grid Grid.Row="4" Margin="0,10,0,0">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
@@ -347,6 +352,7 @@
                         <StackPanel x:Name="AutomationList" />
                     </Border>
                 </Grid>
+                <views:SessionTrustEntries Grid.Row="5" x:Name="AutomationTrustEntries" Surface="Automation" Margin="0,8,0,0" />
             </Grid>
             </ScrollViewer>
         </Border>

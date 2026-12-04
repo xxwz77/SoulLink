@@ -101,10 +101,12 @@ namespace SoulLink.Views
                 ModuleLayoutSettings.Changed -= RefreshModuleNavigation;
                 if (PageMiyoushe.Children.Count != 0) MiyousheModuleView.OnPageDeactivated();
                 if (PageMessages.Children.Count != 0) MessageCenterView.SetActive(false);
+                DetachTrustModule();
                 foreach (var module in _routeModules) module.Detach();
             };
             RefreshRouteModules();
             _pages["datacenter"] = PageDataCenter;
+            _pages[TrustPageKey] = PageSessionTrust;
             _pages["remote"] = PageRemote;
             _pages["sessions"] = PageSessions;
             _pages["procs"] = PageProcs;
@@ -1273,7 +1275,7 @@ namespace SoulLink.Views
             var vis = _navTextVisible ? Visibility.Visible : Visibility.Collapsed;
             foreach (var label in new[]
             {
-                NavTextOverview, NavTextConsole, NavTextRemote, NavTextMiyoushe, NavTextMessages, NavTextUpdate,
+                NavTextOverview, NavTextDataCenter, NavTextConsole, NavTextRemote, NavTextMiyoushe, NavTextMessages, NavTextUpdate,
                 NavTextProcs, NavTextSessions, NavTextCli, NavTextPluginRepository, NavTextFeedback, NavTextSettings
             })
                 label.Visibility = vis;
@@ -1512,6 +1514,7 @@ namespace SoulLink.Views
             if (tag == "automation") tag = "launch";
             if (tag == "messages" && !MessageCenterPage.Available) return;
             if (tag == "miyoushe" && !MiyousheModules.AnyEnabled) return;
+            if (tag == TrustPageKey && GetTrustModule() == null) return;
             if (Array.Find(_routeModules, module => module.Page == tag) is { } route &&
                 DesktopPlugins.GetActive(route.Id) == null) tag = "update";
             if (!_pages.ContainsKey(tag)) return;
@@ -1519,9 +1522,12 @@ namespace SoulLink.Views
             if (tag != "messages" && _activePage == "messages") MessageCenterView.SetActive(false);
             if (tag != "overview" && _activePage == "overview") OverviewView.OnPageDeactivated();
             if (tag != "miyoushe" && _activePage == "miyoushe") MiyousheModuleView.OnPageDeactivated();
+            if (tag != TrustPageKey && _activePage == TrustPageKey) DetachTrustModule();
             if (tag != "datacenter" && _activePage == "datacenter") DataCenterView.OnPageDeactivated();
             if (tag != "feedback" && _activePage == "feedback") FeedbackView.OnPageDeactivated();
             if (tag != "settings" && _activePage == "settings") SettingsView.OnPageDeactivated();
+            if (tag != "launch" && _activePage == "launch") LaunchView.SetTrustEntriesActive(false);
+            if (tag != "update" && _activePage == "update") UpdateView.SetTrustEntriesActive(false);
 
             // ★ 离开控制台页必须先退全屏：全屏下导航已收纳，但自动化/热键仍可能
             //   触发切页——那样其它页面会在全屏窗口里铺开且没有返回入口。
@@ -1570,10 +1576,17 @@ namespace SoulLink.Views
                     break;
                 case "messages": MessageCenterView.SetActive(true); break;
                 case "miyoushe": MiyousheModuleView.OnPageActivated(); break;
+                case TrustPageKey: RefreshTrustModulePage(); break;
                 case "datacenter": DataCenterView.OnPageActivated(accountId); break;
-                case "launch": LaunchView.Activate(accountId); break;
+                case "launch":
+                    LaunchView.SetTrustEntriesActive(true);
+                    LaunchView.Activate(accountId);
+                    break;
                 case "remote": RemoteView.ReloadAsync(); break;
-                case "update": UpdateView.Reload(); break;
+                case "update":
+                    UpdateView.SetTrustEntriesActive(true);
+                    UpdateView.Reload();
+                    break;
                 case "routeupdate" or "routeupload": break;
                 case "sessions": break;
                 case "procs": ProcsView.Activate(); break;

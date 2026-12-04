@@ -99,6 +99,7 @@ public partial class OverviewPage
     private async void Refresh_Click(object sender, RoutedEventArgs e)
     {
         if (!RefreshButton.IsEnabled) return;
+        OverviewTrustEntries.Refresh();
         RefreshButton.IsEnabled = false;
         if (_moraDetailsRefresh is not { IsCompleted: false }) _moraDetailsStatus = "";
         ShowMoraRefreshStatus("正在刷新会话状态与札记今日获得…");

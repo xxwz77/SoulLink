@@ -9,6 +9,9 @@
   <ItemGroup>
     <Compile Include="QqGroupSessionCheck.cs" />
     <Compile Include="..\..\Plugins\QqBot\BotSession.cs" />
+    <Compile Include="..\..\Plugins\QqBot\BotSession.PrivateChoices.cs" />
+    <Compile Include="..\..\Plugins\QqBot\BotSession.GroupTools.cs" />
+    <Compile Include="..\..\Plugins\QqBot\BotSession.Overview.cs" />
     <Compile Include="..\..\Plugins\QqBot\QqBotConfig.cs" />
     <Compile Include="..\..\Plugins\QqBot\QqGateway.cs" />
     <Compile Include="..\..\Plugins\QqBot\QqRdpCommands.cs" />

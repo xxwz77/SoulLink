@@ -549,6 +549,7 @@ namespace SoulLink.Views
         /// <summary>切到本页：恢复看门狗。</summary>
         public void OnPageActivated()
         {
+            ConsoleTrustEntries.SetActive(true);
             try
             {
                 EnsureShieldWatch();
@@ -565,6 +566,7 @@ namespace SoulLink.Views
         /// <summary>切走本页：暂停看门狗（画面不可见时检查没有意义）。</summary>
         public void OnPageDeactivated()
         {
+            ConsoleTrustEntries.SetActive(false);
             try
             {
                 CancelRdpEscape();

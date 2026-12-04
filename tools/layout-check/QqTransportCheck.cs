@@ -46,7 +46,7 @@ var transport = new QqTransport(appId, exampleSecret, port, async (user, text, i
 {
     groupDelivered.Enqueue((sender, text, id));
     return Task.CompletedTask;
-}, sender => sender.GroupOpenId is ("group-one" or "group-two") && sender.GroupOpenId != Volatile.Read(ref groupBeingRemoved));
+}, (sender, _) => sender.GroupOpenId is ("group-one" or "group-two") && sender.GroupOpenId != Volatile.Read(ref groupBeingRemoved));
 Require(transport.TrySuspendForUpdate(), "Stopping for an update does not require a listening transport.");
 transport.ResumeAfterFailedUpdate();
 transport.Start();
@@ -125,6 +125,38 @@ try
         image.GetProperty("media").GetProperty("file_info").GetString() == "opaque-fixture-info" &&
         image.GetProperty("msg_seq").GetInt32() == 2, "The uploaded file is sent with a separate reply index.");
     await Expect<ArgumentException>(() => transport.SendImageAsync("fixture-user", new byte[QqTransport.MaximumImageBytes + 1], null, ct));
+
+    mock.Receipt = (HttpStatusCode.TooManyRequests, new { code = 12001 });
+    await CheckImageFailure("upload-fixture", "QQ 图片上传", "HTTP 429");
+    mock.Receipt = (HttpStatusCode.OK, new { });
+    await CheckImageFailure("receipt-fixture", "QQ 图片消息发送", "未返回有效回执");
+
+    async Task CheckImageFailure(string recipient, string phase, string detail)
+    {
+        try { await transport.SendImageAsync(recipient, jpeg, "m1", ct, msgSeq: 2); }
+        catch (IOException error)
+        {
+            string reason = QqTransport.ScreenshotFailure(error);
+            Require(reason.Contains(phase) && reason.Contains(detail) && !reason.Contains(recipient),
+                "The image failure identifies the exact stage without exposing a private recipient.");
+            return;
+        }
+        throw new InvalidOperationException("Expected the image stage to fail.");
+    }
+
+    mock.Receipt = (HttpStatusCode.BadRequest, new { code = 11241, err_code = 40011005 });
+    await ExpectSendFailure("HTTP 400 · QQ 错误码 40011005");
+    mock.Receipt = (HttpStatusCode.Accepted, new { id = "not-a-success", code = "0", err_code = "40054005" });
+    await ExpectSendFailure("HTTP 202 · QQ 错误码 40054005");
+    mock.Receipt = (HttpStatusCode.OK, new { op = 12, d = 0 });
+    await Expect<InvalidDataException>(() => transport.SendTextAsync("receipt-fixture", "reply", "m1", ct));
+
+    async Task ExpectSendFailure(string expected)
+    {
+        try { await transport.SendTextAsync("receipt-fixture", "reply", "m1", ct); }
+        catch (HttpRequestException error) when (QqTransport.LookupFailure(error) == expected) { return; }
+        throw new InvalidOperationException("The QQ receipt must expose its official business error code: " + expected);
+    }
 
     var config = new BotConfig(appId, "", port,
         [
@@ -215,6 +247,8 @@ try
     Require(replay.IsSuccessStatusCode && delivered.Count(item => item.Id == "queued") == 1,
         "Rollback accepts a previously rejected retry without repeating a known delivery.");
 
+    await CheckWebhookBindingAsync();
+
     using var slowReply = await Callback(Message("slow", "index", "hold"));
     await slow.Task.WaitAsync(TimeSpan.FromSeconds(3));
     using var queued = await Callback(Message("later", "index", "do not dispatch"));
@@ -228,7 +262,70 @@ try
 finally { await transport.StopAsync(); }
 await QqGatewayFixture.CheckAsync(appId, exampleSecret);
 await QqMenuFixture.CheckAsync(appId, exampleSecret);
+await QqChoiceFixture.CheckAsync(appId, exampleSecret);
 await QqGroupPanelFixture.CheckAsync(appId, exampleSecret);
+
+async Task CheckWebhookBindingAsync()
+{
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    int privateDispatches = delivered.Count;
+    int groupDispatches = groupDelivered.Count;
+    int outbound = mock.Requests.Count;
+    string code = "";
+    var binding = transport.BindAsync(value => code = value, timeout.Token, GatewayUnavailable);
+    Require(code.Length == 35, "A running callback listener can issue a code without a working gateway.");
+    await Expect<InvalidOperationException>(() => transport.BindAsync(_ => { }, timeout.Token, GatewayUnavailable));
+
+    using var wrongCode = await Callback(Message("not-the-binding-id", "pair", "SL-" + new string('0', 32)));
+    using var wrongApp = await Callback(Message("wrong-bot", "pair", code), app: "22222222");
+    using var unsigned = await Callback(Message("unsigned-binding", "pair", code), sign: false);
+    using var noMention = await Callback(GroupMessage("ordinary-binding", "pair", "group-unknown", "new-member", code,
+        type: "GROUP_MESSAGE_CREATE"));
+    using var everyone = await Callback(GroupMessage("everyone", "pair", "group-unknown", "new-member", "<@all> " + code));
+    Require(wrongCode.IsSuccessStatusCode && wrongApp.StatusCode == HttpStatusCode.Unauthorized &&
+        unsigned.StatusCode == HttpStatusCode.Unauthorized && noMention.IsSuccessStatusCode &&
+        everyone.IsSuccessStatusCode && !binding.IsCompleted, "Wrong ID, app, signature and mentions cannot claim binding.");
+
+    var genuineGroup = new
+    {
+        op = 0, t = "GROUP_MESSAGE_CREATE", d = new
+        {
+            id = "first-binding", group_openid = "group-unknown", author = new { member_openid = "new-member" },
+            content = "<qqbot-at-user id=\"fixture-bot\" /> " + code,
+            mentions = new[] { new { id = "fixture-bot", is_you = true, scope = "single" } }
+        }
+    };
+    using var group = await Callback(genuineGroup);
+    Require(group.IsSuccessStatusCode && await binding ==
+        new QqBindingMatch(new QqDestination(QqDestinationKind.Group, "group-unknown"), "first-binding", "new-member"),
+        "A signed genuine @ binds an unknown group and keeps its authenticated member OpenID and original message ID.");
+
+    string nextCode = "";
+    var next = transport.BindAsync(value => nextCode = value, timeout.Token, GatewayUnavailable);
+    using var afterPair = await Callback(Message("cross-target-replay", "pair", code));
+    using var duplicate = await Callback(genuineGroup);
+    Require(afterPair.IsSuccessStatusCode && duplicate.IsSuccessStatusCode && nextCode != code && !next.IsCompleted,
+        "A consumed binding ID cannot claim another destination in a new attempt.");
+    using var privateEvent = await Callback(Message("second-binding", "pair", nextCode));
+    Require(privateEvent.IsSuccessStatusCode && await next ==
+        new QqBindingMatch(new QqDestination(QqDestinationKind.Personal, "fixture-user"), "second-binding"),
+        "The same binding entry discovers a private recipient and reply message ID with a signed QQ callback.");
+
+    string expiredCode = "";
+    var expired = transport.BindAsync(value => expiredCode = value, timeout.Token, GatewayUnavailable, TimeSpan.FromMilliseconds(25));
+    await Expect<TimeoutException>(() => expired);
+    using var late = await Callback(Message("expired-binding", "pair", expiredCode));
+    Require(late.IsSuccessStatusCode && groupDispatches == groupDelivered.Count &&
+        privateDispatches == delivered.Count && outbound == mock.Requests.Count,
+        "Binding IDs, including expired ones and retries, never run commands or send a QQ reply.");
+
+    mock.FailTokenRefresh = false;
+    await QqGatewayFixture.CheckConcurrentCallbackAsync(transport, payload => Callback(payload), timeout.Token);
+    Console.WriteLine("QQ webhook binding passed tests for unbound recipients, unavailable gateway, wrong app, wrong mention, replay, and expiry.");
+
+    static Task<System.Net.WebSockets.WebSocket> GatewayUnavailable(Uri _, CancellationToken __) =>
+        Task.FromException<System.Net.WebSockets.WebSocket>(new System.Net.WebSockets.WebSocketException("Fixture gateway disabled."));
+}
 
 async Task<HttpResponseMessage> Callback(object payload, bool sign = true, string app = appId, string timestamp = now, bool modifyAfterSigning = false)
 {
@@ -285,6 +382,7 @@ sealed class QqApiFixture : HttpMessageHandler
     internal readonly ConcurrentQueue<Call> Requests = new();
     internal int OauthRequests;
     internal bool FailTokenRefresh;
+    internal (HttpStatusCode Status, object Body) Receipt;
     internal string GatewayUri = "wss://api.bot.qq.com/websocket/";
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -313,6 +411,7 @@ sealed class QqApiFixture : HttpMessageHandler
         string? app = request.Headers.GetValues("X-Union-Appid").SingleOrDefault();
         Requests.Enqueue(new(path, app, token, body.RootElement.Clone()));
         if (token == "fixture-token-1") return Reply(new { code = 401 }, HttpStatusCode.Unauthorized);
+        if (path is "/v2/users/receipt-fixture/messages" or "/v2/users/upload-fixture/files") return Reply(Receipt.Body, Receipt.Status);
         return path.EndsWith("/files", StringComparison.Ordinal)
             ? Reply(new { file_info = "opaque-fixture-info" }) : Reply(new { id = "sent-fixture-message" });
     }

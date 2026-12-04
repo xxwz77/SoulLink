@@ -323,25 +323,25 @@ namespace SoulLink
 
             Breadcrumb("single instance acquired");
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            if (_startupRequest == null && Config.PendingAccountHistoryDeletes is { Count: > 0 })
+            {
+                var pending = Config.PendingAccountHistoryDeletes.ToArray();
+                var active = Config.Accounts.Select(account => account.UserName).ToArray();
+                var remaining = await Task.Run(() => AccountHistoryDeletion.Apply(AppIdentity.DataDir, pending, active));
+                Config.PendingAccountHistoryDeletes = remaining;
+                ConfigStore.Save(Config);
+            }
             _ = Task.Run(MaintainLogs);
             _logMaintenance = TickHub.RegisterBackground("ApplicationLog", 30, MaintainLogs);
             CreateTray();
             Breadcrumb("tray created");
             _ = Ipc.ListenAsync(HandleIpcAsync, _cts.Token);
 
-            // 常驻服务：确认投送通道可用（需要管理员权限 + SeDebugPrivilege）
-            _ = Task.Run(() =>
+            if (Config.Settings.DeliveryMode == AgentDeliveryMode.SystemTask)
             {
-                try
-                {
-                    SystemLauncher.EnablePrivileges();
-                    if (SystemLauncher.IsElevated)
-                        LogBus.Info("投送通道就绪", "SYSTEM 计划任务通道 · 管理员权限");
-                    else
-                        LogBus.Warn("缺少管理员权限", "跨会话投送需要「以管理员身份运行」");
-                }
-                catch { }
-            });
+                if (SystemLauncher.IsElevated) SystemLauncher.EnablePrivileges();
+                else LogBus.Warn("SYSTEM 计划任务需要管理员权限", "请从设置页以管理员身份重启 SoulLink。");
+            }
 
             // ★ 启动时检查手动代理模式：开着就直接进入等待，不投送任何代理。
             //   这样用户设一次开关，之后每次启动都保持同样的行为。

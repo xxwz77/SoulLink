@@ -3,10 +3,11 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using SoulLink.Services;
+using SoulLink.Views;
 
 namespace SoulLink.Plugins;
 
-public sealed class TrustedBgiPlugin : ISoulLinkDesktopPlugin
+public sealed class TrustedBgiPlugin : IDesktopSidebarModule
 {
     private readonly object _gate = new();
     private CancellationTokenSource? _lifetime;
@@ -72,6 +73,10 @@ public sealed class TrustedBgiPlugin : ISoulLinkDesktopPlugin
         catch (Exception ex) { App.AppendErrorLog("BgiTrust.Presence", ex); }
     }
 
-    public FrameworkElement CreateLobbyView() => new System.Windows.Controls.TextBlock { Text = "授信用户在 BGI 更新页管理。" };
-    public void SetLobbyViewActive(FrameworkElement view, bool active) { }
+    public FrameworkElement CreateLobbyView() => new BgiTrustPage();
+
+    public void SetLobbyViewActive(FrameworkElement view, bool active)
+    {
+        if (view is BgiTrustPage page) page.SetActive(active);
+    }
 }

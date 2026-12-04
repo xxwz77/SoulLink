@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
@@ -6,6 +9,27 @@ using SoulLink.Plugins.QqBot;
 
 internal static class QqGatewayFixture
 {
+    internal static async Task CheckConcurrentCallbackAsync(QqTransport transport,
+        Func<object, Task<HttpResponseMessage>> callback, CancellationToken ct)
+    {
+        var socket = new FakeSocket();
+        string code = "";
+        var pending = transport.BindAsync(value => code = value, ct, (_, _) => Task.FromResult<WebSocket>(socket));
+        socket.Queue(new { op = 10 });
+        await socket.Outbound.Reader.ReadAsync(ct);
+        socket.Queue(new { op = 0, t = "READY", s = 1 });
+        var duplicate = new
+        {
+            op = 0, t = "GROUP_AT_MESSAGE_CREATE", s = 2,
+            d = new { id = "simultaneous-claim", group_openid = "fixture-race-group", author = new { member_openid = "member" }, content = code }
+        };
+        var webhook = callback(duplicate);
+        socket.Queue(duplicate);
+        using var ack = await webhook.WaitAsync(ct);
+        Require(ack.IsSuccessStatusCode && await pending == new QqBindingMatch(new(QqDestinationKind.Group, "fixture-race-group"), "simultaneous-claim", "member") &&
+            socket.Disposed, "Simultaneous delivery reuses the same binding result and acknowledges the webhook.");
+    }
+
     internal static async Task CheckAsync(string appId, string secret)
     {
         CheckConfiguration();
@@ -35,7 +59,7 @@ internal static class QqGatewayFixture
 
             fixture.GatewayUri = "wss://api.bot.qq.com.foreign.test/websocket/";
             bool unexpectedConnect = false;
-            await ExpectAsync<InvalidDataException>(() => transport.BindAsync(QqDestinationKind.Group, _ => { }, ct, (_, _) =>
+            await ExpectAsync<InvalidOperationException>(() => transport.BindAsync(_ => { }, ct, (_, _) =>
             {
                 unexpectedConnect = true;
                 throw new InvalidOperationException();
@@ -47,14 +71,14 @@ internal static class QqGatewayFixture
             rejected.Queue(new { op = 10 });
             rejected.Queue(new { op = 9 });
             bool prematureChallenge = false;
-            await ExpectAsync<InvalidOperationException>(() => transport.BindAsync(QqDestinationKind.Personal, _ => prematureChallenge = true,
+            await ExpectAsync<InvalidOperationException>(() => transport.BindAsync(_ => prematureChallenge = true,
                 ct, (_, _) => Task.FromResult<WebSocket>(rejected)));
             Require(rejected.Disposed && !prematureChallenge, "Invalid gateway credentials stop the socket, with no challenge.");
 
             var expired = new FakeSocket();
             expired.Queue(new { op = 10 });
             expired.Queue(new { op = 0, t = "READY", s = 1 });
-            await ExpectAsync<TimeoutException>(() => transport.BindAsync(QqDestinationKind.Group, code =>
+            await ExpectAsync<TimeoutException>(() => transport.BindAsync(code =>
             {
                 Thread.Sleep(80);
                 expired.Queue(GroupBindingEvent(code));
@@ -67,7 +91,7 @@ internal static class QqGatewayFixture
             canceled.Queue(new { op = 0, t = "READY", s = 1 });
             using (var request = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                await ExpectAsync<OperationCanceledException>(() => transport.BindAsync(QqDestinationKind.Group, code =>
+                await ExpectAsync<OperationCanceledException>(() => transport.BindAsync(code =>
                 {
                     request.Cancel();
                     canceled.Queue(GroupBindingEvent(code));
@@ -79,7 +103,7 @@ internal static class QqGatewayFixture
             stopped.Queue(new { op = 10 });
             stopped.Queue(new { op = 0, t = "READY", s = 1 });
             var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var pending = transport.BindAsync(QqDestinationKind.Group, _ => waiting.TrySetResult(), ct,
+            var pending = transport.BindAsync(_ => waiting.TrySetResult(), ct,
                 (_, _) => Task.FromResult<WebSocket>(stopped));
             await waiting.Task.WaitAsync(ct);
             await transport.StopAsync();
@@ -88,6 +112,7 @@ internal static class QqGatewayFixture
             await ExpectAsync<InvalidOperationException>(() => transport.SendTextAsync(group, "stopped", null, ct));
         }
         finally { await transport.StopAsync(); }
+        await CheckPersistentAsync(appId, secret);
         Console.WriteLine("QQ gateway passed fixture tests for single-message recipient binding, replay, expiry, cancellation, and shutdown.");
 
         static object GroupBindingEvent(string content) => new
@@ -100,7 +125,7 @@ internal static class QqGatewayFixture
         {
             var socket = new FakeSocket();
             var showCode = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var binding = transport.BindAsync(kind, code => showCode.SetResult(code), ct, (address, _) =>
+            var binding = transport.BindAsync(code => showCode.SetResult(code), ct, (address, _) =>
             {
                 Require(address.AbsoluteUri == fixture.GatewayUri, "Gateway requested over the production QQ HTTPS API.");
                 return Task.FromResult<WebSocket>(socket);
@@ -128,36 +153,165 @@ internal static class QqGatewayFixture
                 d = new { id = "bot-sender", author = new { bot = true }, group_openid = "unexpected", content = code } });
             if (previousChallenge != null) socket.Queue(GroupBindingEvent(previousChallenge));
             previousChallenge = code;
+            socket.Queue(new { op = 0, t = "AT_MESSAGE_CREATE", s = 47,
+                d = new { id = "wrong-scene", author = new { user_openid = "unexpected" }, content = code } });
+            socket.Queue(new { op = 0, t = "GROUP_MESSAGE_CREATE", s = 48, d = new
+            {
+                id = "no-mention", author = new { member_openid = "fixture-sender" }, group_openid = "unexpected",
+                content = code, mentions = Array.Empty<object>()
+            } });
+            socket.Queue(new { op = 0, t = "GROUP_AT_MESSAGE_CREATE", s = 49,
+                d = new { id = "invalid-openid", author = new { member_openid = "fixture-sender" }, group_openid = "../unexpected", content = code } });
+            socket.Queue(new { op = 0, t = "GROUP_MESSAGE_CREATE", s = 50, d = new
+            {
+                id = "wrong-mention", author = new { member_openid = "fixture-sender" }, group_openid = "unexpected",
+                content = "<@another-bot> " + code, mentions = new[] { new { member_openid = "fixture-bot", is_you = true } }
+            } });
             if (kind == QqDestinationKind.Personal)
             {
-                socket.Queue(new { op = 0, t = "GROUP_AT_MESSAGE_CREATE", s = 47,
-                    d = new { id = "wrong-type", author = new { member_openid = "unexpected" }, group_openid = "unexpected", content = code } });
                 socket.Queue(new { op = 0, t = "C2C_MESSAGE_CREATE", s = 48,
                     d = new { id = name + "-event", author = new { user_openid = recipient }, content = " " + code + " " } });
             }
-            else
+            else if (fullGroupEvent)
             {
-                socket.Queue(new { op = 0, t = "C2C_MESSAGE_CREATE", s = 47,
-                    d = new { id = "wrong-type", author = new { user_openid = "unexpected" }, content = code } });
-                socket.Queue(new { op = 0, t = "GROUP_MESSAGE_CREATE", s = 48, d = new
-                {
-                    id = "no-mention", author = new { member_openid = "fixture-sender" }, group_openid = "unexpected",
-                    content = code, mentions = Array.Empty<object>()
-                } });
-                socket.Queue(new { op = 0, t = "GROUP_AT_MESSAGE_CREATE", s = 48,
-                    d = new { id = "invalid-openid", author = new { member_openid = "fixture-sender" }, group_openid = "../unexpected", content = code } });
-                socket.Queue(new { op = 0, t = fullGroupEvent ? "GROUP_MESSAGE_CREATE" : "GROUP_AT_MESSAGE_CREATE", s = 49, d = new
+                socket.Queue(new { op = 0, t = "GROUP_MESSAGE_CREATE", s = 51, d = new
                 {
                     id = name + "-event", author = new { member_openid = "fixture-sender" }, group_openid = recipient,
-                    content = "<@fixture-bot> " + code,
-                    mentions = new[] { new { member_openid = "fixture-bot", is_you = true } }
+                    content = "<qqbot-at-user id=\"fixture-bot\" /> " + code,
+                    mentions = new[] { new { member_openid = "fixture-bot", is_you = true, scope = "single" } }
                 } });
             }
-            var destination = await binding.WaitAsync(ct);
-            Require(socket.Disposed && destination == new QqDestination(kind, recipient) && fixture.Requests.IsEmpty,
-                "The exact current challenge verifies only its selected destination type and closes the socket without a reply.");
-            return destination;
+            else
+            {
+                socket.Queue(new { op = 0, t = "GROUP_AT_MESSAGE_CREATE", s = 51, d = new
+                {
+                    id = name + "-event", author = new { member_openid = "fixture-sender" }, group_openid = recipient,
+                    content = code
+                } });
+            }
+            socket.Queue(GroupBindingEvent(code));
+            var match = await binding.WaitAsync(ct);
+            Require(socket.Disposed && match == new QqBindingMatch(new(kind, recipient), name + "-event",
+                kind == QqDestinationKind.Group ? "fixture-sender" : null) && fixture.Requests.IsEmpty,
+                "The first qualified message binds its own destination type and closes the socket without a reply.");
+            return match.Recipient;
         }
+    }
+
+    private static async Task CheckPersistentAsync(string appId, string secret)
+    {
+        using var fixture = new QqApiFixture { GatewayUri = "wss://sandbox.api.sgroup.qq.com/websocket/" };
+        using var http = new HttpClient(fixture, disposeHandler: false);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = timeout.Token;
+        var first = new FakeSocket();
+        var next = new FakeSocket();
+        var dispatches = Channel.CreateUnbounded<(string User, string Text, string Id)>();
+        var groupDispatches = Channel.CreateUnbounded<(QqGroupSender Sender, string Text, string Id)>();
+        var statusUpdates = Channel.CreateUnbounded<string>();
+        var history = new ConcurrentQueue<string>();
+        int connections = 0;
+        using var reserve = new TcpListener(IPAddress.Loopback, 0);
+        reserve.Start();
+        int port = ((IPEndPoint)reserve.LocalEndpoint).Port;
+        reserve.Stop();
+
+        var transport = new QqTransport(appId, secret, port, (user, text, id, _) =>
+        {
+            dispatches.Writer.TryWrite((user, text, id));
+            return Task.CompletedTask;
+        }, _ => { }, http, onGroupMessage: (sender, text, id, _) =>
+        {
+            groupDispatches.Writer.TryWrite((sender, text, id));
+            return Task.CompletedTask;
+        }, acceptGroupMessage: (_, text) => QqCommandText.IsPublicRequest(text), gatewayStatus: status =>
+        {
+            history.Enqueue(status);
+            statusUpdates.Writer.TryWrite(status);
+        });
+        transport.Start(receiveGateway: true, connectGateway: (address, _) =>
+        {
+            Require(address.IdnHost == "sandbox.api.sgroup.qq.com", "The exact official sandbox gateway is allowed.");
+            return Task.FromResult<WebSocket>(Interlocked.Increment(ref connections) == 1 ? first : next);
+        });
+        try
+        {
+            var shown = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var binding = transport.BindAsync(code => shown.SetResult(code), ct);
+            first.Queue(new { op = 10 });
+            var identify = await first.Outbound.Reader.ReadAsync(ct);
+            Require(identify.GetProperty("op").GetInt32() == 2 && !shown.Task.IsCompleted && connections == 1,
+                "A local listener alone does not show an ID and binding reuses the existing WebSocket.");
+            first.Queue(PrivateMessage(10, "unidentified", "我的ID"));
+            first.Queue(new { op = 0, t = "READY", s = 11, d = new { session_id = "fixture-session" } });
+            string challenge = await shown.Task.WaitAsync(ct);
+            first.Queue(new { op = 0, t = "C2C_MESSAGE_CREATE", id = "envelope-only", s = 12,
+                d = new { author = new { user_openid = "member" }, content = challenge } });
+            first.Queue(PrivateMessage(13, "inbound-binding-message", challenge));
+            first.Queue(PrivateMessage(14, "private-identity", "我的ID"));
+            Require(await binding.WaitAsync(ct) == new QqBindingMatch(new(QqDestinationKind.Personal, "member"), "inbound-binding-message") &&
+                !first.Disposed, "The authenticated event binds C2C with d.id and leaves the ordinary gateway running.");
+            Require(await dispatches.Reader.ReadAsync(ct) == ("member", "我的ID", "private-identity"),
+                "An ordinary C2C command still arrives on the same gateway after binding.");
+
+            first.Queue(new { op = 7 });
+            next.Queue(new { op = 10 });
+            var resume = await next.Outbound.Reader.ReadAsync(ct);
+            Require(resume.GetProperty("op").GetInt32() == 6 &&
+                resume.GetProperty("d").GetProperty("session_id").GetString() == "fixture-session" &&
+                resume.GetProperty("d").GetProperty("seq").GetInt64() == 14 && first.Disposed,
+                "A new WebSocket resumes the last accepted dispatch after a reconnect.");
+            next.Queue(PrivateMessage(14, "private-identity", "我的ID"));
+            next.Queue(PrivateMessage(15, "while-reconnecting", "我的ID"));
+            next.Queue(new { op = 0, t = "RESUMED", s = 16 });
+            Require(await dispatches.Reader.ReadAsync(ct) == ("member", "我的ID", "while-reconnecting"),
+                "Replayed duplicates are suppressed and a missed event before RESUMED is delivered.");
+
+            next.Queue(GroupMessage(17, "group-identity", fullGroup: true, "我的ID"));
+            next.Queue(GroupMessage(18, "group-identity", fullGroup: false, "我的ID"));
+            next.Queue(GroupMessage(19, "next-group-identity", fullGroup: false, "我的ID"));
+            var groupSender = new QqGroupSender("fixture-unbound-group", "fixture-group-member");
+            Require(await groupDispatches.Reader.ReadAsync(ct) == (groupSender, "我的ID", "group-identity") &&
+                await groupDispatches.Reader.ReadAsync(ct) == (groupSender, "我的ID", "next-group-identity"),
+                "Gateway group identity preserves the group and member OpenIDs and the original message ID, with cross-envelope replay suppressed.");
+
+            next.Queue(PrivateMessage(20, "private-menu", "菜单"));
+            next.Queue(GroupMessage(21, "group-menu", fullGroup: true, "／菜单"));
+            next.Queue(GroupMessage(22, "group-menu", fullGroup: false, "／菜单"));
+            next.Queue(GroupMessage(23, "group-help", fullGroup: false, "帮助"));
+            Require(await dispatches.Reader.ReadAsync(ct) == ("member", "菜单", "private-menu") &&
+                await groupDispatches.Reader.ReadAsync(ct) == (groupSender, "／菜单", "group-menu") &&
+                await groupDispatches.Reader.ReadAsync(ct) == (groupSender, "帮助", "group-help"),
+                "Gateway menu requests keep the original d.id, strip bot mentions and ignore dual-delivery duplicates.");
+
+            next.QueueClose(4914);
+            while (!(await statusUpdates.Reader.ReadAsync(ct)).Contains("4914", StringComparison.Ordinal)) { }
+            await transport.StopAsync().WaitAsync(ct);
+            Require(next.Disposed && connections == 2 && history.Any(text => text.Contains("已连接")) &&
+                history.Any(text => text.Contains("离线")) && !history.Any(text => text.Contains(challenge) || text.Contains(secret)),
+                "A fatal close stops retrying and reports safe connection diagnostics.");
+        }
+        finally { await transport.StopAsync(); }
+
+        static object PrivateMessage(long sequence, string id, string content) => new
+        {
+            op = 0, t = "C2C_MESSAGE_CREATE", id = "envelope-" + id, s = sequence,
+            d = new { id, author = new { user_openid = "member" }, content }
+        };
+
+        static object GroupMessage(long sequence, string id, bool fullGroup, string text) => new
+        {
+            op = 0, t = fullGroup ? "GROUP_MESSAGE_CREATE" : "GROUP_AT_MESSAGE_CREATE",
+            id = "envelope-" + sequence, s = sequence,
+            d = new
+            {
+                id, group_openid = "fixture-unbound-group", group_id = "different-group-id",
+                author = new { member_openid = "fixture-group-member", id = "different-author-id" },
+                content = fullGroup ? "<qqbot-at-user id=\"fixture-bot\" /> " + text : "<@fixture-bot> " + text,
+                mentions = new[] { new { member_openid = "fixture-bot", is_you = true, scope = "single" } },
+                message_scene = new { ext = new[] { $"msg_idx={sequence}" } }
+            }
+        };
     }
 
     private static void CheckConfiguration()
@@ -167,6 +321,7 @@ internal static class QqGatewayFixture
              "Grants":[{"OpenId":"legacy-person","TargetId":"fixture-account","TargetUser":"fixture-user","Permissions":31}]}
             """)!;
         Require(legacy.ReceivesCommands && legacy.Port == 18450 && legacy.Bindings.Length == 0 &&
+            legacy.PrivateManagers == null && legacy.GroupManagers == null &&
             legacy.Grants.Single().Permissions.HasFlag(BotPermission.Rdp), "Existing webhook configurations retain their port and grants.");
         var group = new NotificationBinding(new(QqDestinationKind.Group,"group-id"),"");
         var personal = new NotificationBinding(new(QqDestinationKind.Personal,"personal-id"),"fixture-user");
@@ -192,10 +347,11 @@ internal static class QqGatewayFixture
 
     private sealed class FakeSocket : WebSocket
     {
-        private readonly Channel<(byte[] Bytes, bool End)> _inbound = Channel.CreateUnbounded<(byte[], bool)>();
+        private readonly Channel<(byte[] Bytes, bool End, int? CloseCode)> _inbound = Channel.CreateUnbounded<(byte[], bool, int?)>();
         internal readonly Channel<JsonElement> Outbound = Channel.CreateUnbounded<JsonElement>();
         internal bool Disposed;
-        public override WebSocketCloseStatus? CloseStatus => null;
+        private WebSocketCloseStatus? _closeStatus;
+        public override WebSocketCloseStatus? CloseStatus => _closeStatus;
         public override string? CloseStatusDescription => null;
         public override string? SubProtocol => null;
         public override WebSocketState State => Disposed ? WebSocketState.Closed : WebSocketState.Open;
@@ -206,16 +362,22 @@ internal static class QqGatewayFixture
         internal void Queue(object payload, bool fragmented = false)
         {
             byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(payload);
-            if (!fragmented) _inbound.Writer.TryWrite((bytes, true));
+            if (!fragmented) _inbound.Writer.TryWrite((bytes, true, null));
             else
             {
-                _inbound.Writer.TryWrite((bytes[..10], false));
-                _inbound.Writer.TryWrite((bytes[10..], true));
+                _inbound.Writer.TryWrite((bytes[..10], false, null));
+                _inbound.Writer.TryWrite((bytes[10..], true, null));
             }
         }
+        internal void QueueClose(int code) => _inbound.Writer.TryWrite(([], true, code));
         public override async Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken ct)
         {
             var frame = await _inbound.Reader.ReadAsync(ct);
+            if (frame.CloseCode is { } code)
+            {
+                _closeStatus = (WebSocketCloseStatus)code;
+                return new(0, WebSocketMessageType.Close, true, _closeStatus, null);
+            }
             frame.Bytes.CopyTo(buffer.AsSpan());
             return new(frame.Bytes.Length, WebSocketMessageType.Text, frame.End);
         }

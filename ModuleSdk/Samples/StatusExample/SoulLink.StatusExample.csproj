@@ -12,5 +12,6 @@
     <ProjectReference Include="$(ModuleSdkProject)" Condition="'$(ModuleSdkProject)' != ''" />
     <PackageReference Include="SoulLink.ModuleSdk" Version="1.2.0" Condition="'$(ModuleSdkProject)' == ''" />
     <None Update="module.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="CHANGELOG.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

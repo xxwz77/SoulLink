@@ -1,11 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net11.0</TargetFramework>
-    <Nullable>disable</Nullable>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <StartupObject>DogfoodEndToEnd</StartupObject>
   </PropertyGroup>
-  <ItemGroup><Compile Include="DogfoodEndToEnd.cs" /></ItemGroup>
+  <ItemGroup>
+    <Compile Include="DogfoodEndToEnd.cs" />
+    <ProjectReference Include="../../SoulLink.csproj" />
+  </ItemGroup>
 </Project>

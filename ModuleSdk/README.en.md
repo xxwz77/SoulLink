@@ -61,6 +61,8 @@ Describe what people can do with the module in `description` and declare its act
 
 ## Author signing and packaging
 
+Keep a UTF-8 `CHANGELOG.md` of up to 64 KiB in the module project. Start each release with a heading such as `## v1.1.0` and list that module’s changes underneath, newest first. Include the file beside `module.json` at the root of the ZIP before signing. Desktop versions with module history show the selected release and earlier entries on the module’s details page.
+
 After running the example, execute these commands in the module project directory.
 
 ```powershell

@@ -35,6 +35,7 @@ namespace SoulLink.Views
         public PluginRepositoryPage()
         {
             InitializeComponent();
+            RefreshAutoUpdateButton();
             _categoryTabs = [SoulLinkTab, OfficialTab, BgiTab, CommunicationsTab];
             foreach (var tab in _categoryTabs)
             {
@@ -48,7 +49,9 @@ namespace SoulLink.Views
         {
             if (_active) return;
             _active = true;
+            RefreshAutoUpdateButton();
             RefreshDeveloperKit();
+            LoadRemoteClientCard();
             _category = OrderedCategoryIds()[0];
             DesktopPlugins.Changed += RefreshSnapshot;
             RefreshSnapshot();
@@ -62,6 +65,7 @@ namespace SoulLink.Views
             DesktopPlugins.Changed -= RefreshSnapshot;
             _operation?.Cancel();
             _developerKitOperation?.Cancel();
+            _remoteClientOperation?.Cancel();
             CloseModule();
             _returnFocus = null;
         }
@@ -138,6 +142,21 @@ namespace SoulLink.Views
         private static int CategoryOrder(string id) => id == MiyousheModules.DomesticId ? 0 : 1;
 
         private void Refresh_Click(object sender, RoutedEventArgs e) => _ = RunAsync();
+
+        private void AutoUpdate_Click(object sender, RoutedEventArgs e)
+        {
+            App.Config.Settings.AutoUpdateDesktopModules = !App.Config.Settings.AutoUpdateDesktopModules;
+            ConfigStore.Save(App.Config);
+            RefreshAutoUpdateButton();
+            DesktopPlugins.AutoUpdateSettingChanged();
+        }
+
+        private void RefreshAutoUpdateButton()
+        {
+            bool enabled = App.Config.Settings.AutoUpdateDesktopModules;
+            AutoUpdateButton.Content = enabled ? "模块自动更新 · 开" : "模块自动更新 · 关";
+            AutomationProperties.SetItemStatus(AutoUpdateButton, enabled ? "已开启" : "已关闭");
+        }
 
         private void RefreshDeveloperKit()
         {
@@ -582,6 +601,8 @@ namespace SoulLink.Views
             CatalogStatus.Visibility = string.IsNullOrWhiteSpace(catalogError) ? Visibility.Collapsed : Visibility.Visible;
             bool showDeveloperKit = _category == "soullink";
             DeveloperKitCard.Visibility = showDeveloperKit ? Visibility.Visible : Visibility.Collapsed;
+            RemoteClientCard.Visibility = showDeveloperKit && RemoteClientDownloads.FindReleaseNotes() != null
+                ? Visibility.Visible : Visibility.Collapsed;
             EmptyState.Visibility = plugins.Length == 0 && !showDeveloperKit ? Visibility.Visible : Visibility.Collapsed;
             EmptyStateText.Text = signedIn && string.IsNullOrWhiteSpace(catalogError)
                 ? "仓库暂时没有模块。"

@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Net.Http;
+using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -53,6 +55,7 @@ namespace SoulLink.Services
         private CancellationTokenSource? _cts;
         private volatile bool _disposed;
         private readonly SemaphoreSlim _remoteControlUpdate = new(1, 1);
+        private int _remoteControlRevision;
 
         public string PipeName { get; }
         public int SessionId { get; }
@@ -722,6 +725,7 @@ namespace SoulLink.Services
             public int Y { get; set; }
             public int ScreenWidth { get; set; }
             public int ScreenHeight { get; set; }
+            public int? WebPort { get; set; }
             public string Info { get; set; } = "";
             public int SessionId { get; set; }
             public bool Elevated { get; set; }
@@ -749,7 +753,7 @@ namespace SoulLink.Services
         public Task<RelayResponse?> SendAsync(object request, int timeoutMs = 4000)
             => SendAsync(request, timeoutMs, CancellationToken.None);
 
-        private async Task<RelayResponse?> SendAsync(object request, int timeoutMs, CancellationToken ct, Func<bool>? authorize = null)
+        internal async Task<RelayResponse?> SendAsync(object request, int timeoutMs, CancellationToken ct, Func<bool>? authorize = null)
         {
             if (_disposed || !IsConnected || _cts == null) return null;
             var completion = new TaskCompletionSource<RelayResponse?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1011,26 +1015,128 @@ namespace SoulLink.Services
         internal bool IsRemoteControlEnabled
             => App.Config?.Settings?.IsRemoteControlEnabledFor(AccountId) == true;
 
+        private sealed record RemoteWebSettings(int Port, string AccountId, string Token, bool AllowNoToken);
+        private readonly record struct RemoteControlSettings(bool Enabled, RemoteWebSettings? Web);
+        private sealed record RemoteWebIdentity(bool Ok, string? Account, int Session, int Pid, int Port,
+            bool RemoteControlEnabled);
+
+        private static readonly HttpClient RemoteWebProbe = new(new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false, UseProxy = false, UseCookies = false, ConnectTimeout = TimeSpan.FromSeconds(1)
+        })
+        {
+            Timeout = TimeSpan.FromSeconds(1.5),
+            MaxResponseContentBufferSize = 64 * 1024
+        };
+
+        private RemoteControlSettings ReadRemoteControlSettings()
+        {
+            var settings = App.Config?.Settings;
+            if (settings == null || AccountId is not { Length: > 0 } accountId ||
+                !settings.IsRemoteControlEnabledFor(accountId))
+                return new(false, null);
+
+            int port = settings is { WebDirectToAgent: true, IsWebAccessEnabled: true }
+                ? ResolveDirectPort(settings, accountId) : 0;
+            return new(true, new(port, accountId, port > 0 ? settings.WebPassword ?? "" : "",
+                port > 0 && settings.WebAllowNoToken));
+        }
+
+        private bool IsRegisteredRemoteControlTarget(int pid)
+            => !_disposed && IsConnected && AgentPid == pid &&
+                LiveRegistry.TryGetValue(SessionId, out var current) && ReferenceEquals(current, this);
+
         private async Task UpdateRemoteControlAsync()
         {
-            await _remoteControlUpdate.WaitAsync().ConfigureAwait(false);
+            if (_cts is not { } lifetime) return;
+            int revision = Interlocked.Increment(ref _remoteControlRevision);
             try
             {
-                for (int attempt = 0; attempt < 3 && IsConnected; attempt++)
+                var ct = lifetime.Token;
+                await _remoteControlUpdate.WaitAsync(ct).ConfigureAwait(false);
+                try
                 {
-                    var result = await SendAsync(new { Cmd = "remoteControl", Count = IsRemoteControlEnabled ? 1 : 0 }).ConfigureAwait(false);
-                    if (result != null) return;
-                    await Task.Delay(150).ConfigureAwait(false);
+                    int pid = AgentPid;
+                    var settings = ReadRemoteControlSettings();
+                    bool Current() => revision == Volatile.Read(ref _remoteControlRevision) &&
+                        IsRegisteredRemoteControlTarget(pid) && ReadRemoteControlSettings() == settings;
+
+                    object command = settings.Web is { } web
+                        ? new { Cmd = "remoteControl", Count = 1, RemoteWeb = web }
+                        : new { Cmd = "remoteControl", Count = settings.Enabled ? 1 : 0 };
+
+                    string detail = "代理未确认远控设置。";
+                    for (int attempt = 0; attempt < 3 && Current(); attempt++)
+                    {
+                        var result = await SendAsync(command, 4000, ct, Current).ConfigureAwait(false);
+                        if (!Current() || result?.AuthorizationDenied == true) return;
+                        if (result?.Ok == true)
+                        {
+                            if (settings.Web == null) return;
+                            int port = settings.Web.Port;
+                            if (result.WebPort is int acknowledged && acknowledged != port)
+                                detail = "代理报告的直连端口不一致。";
+                            else if (port == 0)
+                                return;
+                            else
+                            {
+                                bool ready = await VerifyRemoteWebAsync(settings.Web, pid, SessionId, ct).ConfigureAwait(false);
+                                if (!Current()) return;
+                                if (ready) return;
+                                detail = "无法确认直连端口的代理身份和远控状态。";
+                            }
+                        }
+                        else
+                        {
+                            detail = "代理未确认远控设置。";
+                        }
+
+                        if (attempt < 2) await Task.Delay(150 << attempt, ct).ConfigureAwait(false);
+                    }
+
+                    if (Current())
+                        LogBus.Warn("网页远控同步失败", $"会话 {SessionId} · {detail}");
                 }
+                finally { _remoteControlUpdate.Release(); }
             }
-            catch { }
-            finally { _remoteControlUpdate.Release(); }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (ObjectDisposedException) when (_disposed) { }
+        }
+
+        private static async Task<bool> VerifyRemoteWebAsync(RemoteWebSettings web, int pid, int session,
+            CancellationToken cancellationToken)
+        {
+            if (pid <= 0) return false;
+            using var request = new HttpRequestMessage(HttpMethod.Get,
+                new UriBuilder("http", "127.0.0.1", web.Port, "/api/info").Uri);
+            if (!string.IsNullOrEmpty(web.Token))
+                request.Headers.TryAddWithoutValidation(WebDirect.TokenHeader, web.Token);
+            try
+            {
+                using var response = await RemoteWebProbe.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode) return false;
+                var identity = await response.Content.ReadFromJsonAsync<RemoteWebIdentity>(Json, cancellationToken)
+                    .ConfigureAwait(false);
+                return identity is { Ok: true, RemoteControlEnabled: true } && identity.Port == web.Port &&
+                    identity.Session == session && identity.Pid == pid &&
+                    string.Equals(identity.Account, web.AccountId, StringComparison.Ordinal);
+            }
+            catch (Exception error) when (error is HttpRequestException or JsonException or OperationCanceledException)
+            {
+                return false;
+            }
         }
 
         public static void PushRemoteControlToConnectedAgents(string accountId)
         {
             foreach (var relay in LiveRegistry.Values)
                 if (relay.IsConnected && relay.AccountId == accountId) _ = relay.UpdateRemoteControlAsync();
+        }
+
+        internal static void PushWebSettingsToConnectedAgents()
+        {
+            foreach (var relay in LiveRegistry.Values)
+                if (relay.IsConnected && relay.IsRemoteControlEnabled) _ = relay.UpdateRemoteControlAsync();
         }
 
         public static int PushCaptureModeToConnectedAgents(int mode)

@@ -10,9 +10,11 @@
     <Compile Include="QqTransportCheck.cs" />
     <Compile Include="QqTransportCheck.Gateway.cs" />
     <Compile Include="QqTransportCheck.Menu.cs" />
+    <Compile Include="QqTransportCheck.Choices.cs" />
     <Compile Include="QqTransportCheck.Panel.cs" />
     <Compile Include="..\..\Plugins\QqBot\QqTransport.cs" />
     <Compile Include="..\..\Plugins\QqBot\QqTransport.Menu.cs" />
+    <Compile Include="..\..\Plugins\QqBot\QqTransport.Choices.cs" />
     <Compile Include="..\..\Plugins\QqBot\QqTransport.GroupPanel.cs" />
     <Compile Include="..\..\Plugins\QqBot\QqGateway.cs" />
     <Compile Include="..\..\Plugins\QqBot\QqBotConfig.cs" />

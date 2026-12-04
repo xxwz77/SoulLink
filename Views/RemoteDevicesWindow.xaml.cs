@@ -17,8 +17,17 @@ public partial class RemoteDevicesWindow : Window
 
     public RemoteDevicesWindow() => InitializeComponent();
 
-    private async void Window_Loaded(object sender, RoutedEventArgs e) => await ReloadAsync();
-    private async void Reload_Click(object sender, RoutedEventArgs e) => await ReloadAsync();
+    private async void Window_Loaded(object sender, RoutedEventArgs e)
+    {
+        RemoteTrustEntries.SetActive(true);
+        await ReloadAsync();
+    }
+
+    private async void Reload_Click(object sender, RoutedEventArgs e)
+    {
+        RemoteTrustEntries.Refresh();
+        await ReloadAsync();
+    }
 
     private async Task ReloadAsync()
     {
@@ -96,5 +105,6 @@ public partial class RemoteDevicesWindow : Window
     {
         _closed = true;
         _request?.Cancel();
+        RemoteTrustEntries.SetActive(false);
     }
 }

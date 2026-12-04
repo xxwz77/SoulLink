@@ -113,10 +113,12 @@ public static class RunDbIntegrationCheck
             if (mode == "log-pagination") return DataCenterLoad.CheckLogPaginationAsync().GetAwaiter().GetResult();
             if (mode == "binding-access") return BindingAccess();
             if (mode == "module-layout") return ModuleLayoutCheck.Run();
+            if (mode == "experimental-module") return ExperimentalModuleRepositoryCheck.Run(args.Skip(1).ToArray());
             if (mode == "community-sdk") return CommunityDeveloperKitCheck.RunAsync().GetAwaiter().GetResult();
             if (mode == "flow-delivery") return FlowNotificationDeliveryCheck.RunAsync().GetAwaiter().GetResult();
             if (mode == "qq-rdp") return QqRdpCommandCheck.RunAsync().GetAwaiter().GetResult();
             if (mode == "web-cache") return WebIndexCacheCheck.Run(args[1]);
+            if (mode == "workbench-relay") return WorkbenchRelayCheck.Run();
             if (mode == "stream-buffer") return StreamBufferCheck.Run();
             if (mode == "tray-restore") return CheckTrayRestore();
             if (mode == "web-access") return WebAccess(args.ElementAtOrDefault(1));

@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <StartupObject>EngineUpgradeCheck</StartupObject>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="EngineUpgradeCheck.cs" />
+    <Compile Include="../../Services/EngineComponentVersions.cs" Link="EngineComponentVersions.cs" />
+    <Compile Include="../../Services/ProtectedScheduledHelpers.cs" Link="ProtectedScheduledHelpers.cs" />
+    <Compile Include="../../Services/ApplicationLog.cs" Link="ApplicationLog.cs" />
+    <Compile Include="../broker-setup/*.cs" />
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="8.0.1" />
+  </ItemGroup>
+</Project>

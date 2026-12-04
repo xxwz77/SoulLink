@@ -347,6 +347,8 @@ namespace SoulLink.Models
 
     public class AppSettings : IJsonOnDeserialized
     {
+        public bool AutoUpdateDesktopModules { get; set; }
+
         public string LanAgentListenAddress { get; set; } = "";
         public int LanAgentPort { get; set; } = 19443;
         public string LanAgentCertificateCipher { get; set; } = "";
@@ -1163,6 +1165,7 @@ namespace SoulLink.Models
         public int Version { get; set; } = 1;
         public AppSettings Settings { get; set; } = new AppSettings();
         public List<Account> Accounts { get; set; } = new List<Account>();
+        public List<string> PendingAccountHistoryDeletes { get; set; } = new();
         public List<ActionItem> Actions { get; set; } = new List<ActionItem>();
         public List<AutomationProfile> AutomationProfiles { get; set; } = new List<AutomationProfile>();
 

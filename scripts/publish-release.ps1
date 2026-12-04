@@ -5,6 +5,7 @@ param(
     [string]$Tag,
     [string]$WindowsUpdateSourceFile,
     [string]$ExperimentalQqPackageDirectory,
+    [string]$RemoteClientReleaseFile,
     [switch]$ValidateNotesOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -124,6 +125,11 @@ try {
     Copy-Required 'scripts/check-runtime.ps1' "$core/tools"
     Set-Content -LiteralPath "$core/tools/SoulLink.InstallLayout.version" -Value '1' -Encoding ascii
     Copy-Required 'docs/web-index.html' $core
+    if ($RemoteClientReleaseFile) {
+        $standaloneRepository = Join-Path $core 'remote-client-repository'
+        [void][IO.Directory]::CreateDirectory($standaloneRepository)
+        Copy-Required ([IO.Path]::GetFullPath($RemoteClientReleaseFile)) (Join-Path $standaloneRepository 'release.json')
+    }
     if ($sourceFile) { Write-WindowsUpdateSource $sourceFile (Join-Path $core 'windows-update-source.json') }
     if ($ExperimentalQqPackageDirectory) {
         if (([version]$version).Build -le 0) { throw '测试模块只能随补丁测试版分发。' }

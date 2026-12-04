@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <SoulLinkHostAssembly Condition="'$(SoulLinkHostAssembly)' == ''">$(MSBuildThisFileDirectory)..\..\bin\$(Configuration)\$(TargetFramework)\SoulLink.dll</SoulLinkHostAssembly>
+    <QqBotModuleAssembly Condition="'$(QqBotModuleAssembly)' == ''">$(MSBuildThisFileDirectory)..\..\Plugins\QqBot\bin\$(Configuration)\$(TargetFramework)\SoulLink.QqBot.Plugin.dll</QqBotModuleAssembly>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="QqBotViewCheck.cs"/>
+    <Reference Include="$(SoulLinkHostAssembly)" />
+    <Reference Include="$(QqBotModuleAssembly)" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+  </ItemGroup>
+  <Target Name="CheckFixtureAssemblies" BeforeTargets="ResolveReferences">
+    <Error Condition="!Exists('$(SoulLinkHostAssembly)')" Text="Build SoulLink or pass -p:SoulLinkHostAssembly=&lt;path to SoulLink.dll&gt;." />
+    <Error Condition="!Exists('$(QqBotModuleAssembly)')" Text="Build QQ Bot or pass -p:QqBotModuleAssembly=&lt;path to SoulLink.QqBot.Plugin.dll&gt;." />
+  </Target>
+</Project>

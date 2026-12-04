@@ -1,0 +1,32 @@
+<UserControl x:Class="SoulLink.Views.SessionTrustEntries"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Visibility="Collapsed" Focusable="False" IsTabStop="False">
+    <Border Style="{StaticResource DesktopCard}" Padding="10,7">
+        <StackPanel>
+            <TextBlock Text="受授信会话" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" />
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" MaxHeight="142"
+                          Focusable="False" IsTabStop="False" Margin="0,4,0,0">
+                <ItemsControl x:Name="GrantEntries">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Button Style="{StaticResource GhostButton}" Click="OpenGrant_Click" IsEnabled="{Binding CanOpen}"
+                                    HorizontalContentAlignment="Left" Margin="0,2,0,2" AutomationProperties.Name="{Binding AccessibleName}">
+                                <StackPanel>
+                                    <WrapPanel Margin="0,0,0,3">
+                                        <Border CornerRadius="4" Padding="5,1" Background="{DynamicResource SelectedFill}" Margin="0,0,6,0">
+                                            <TextBlock Text="授信用户" Foreground="{DynamicResource DesktopAccent}" FontWeight="SemiBold" />
+                                        </Border>
+                                        <TextBlock Text="{Binding Grant.Owner}" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center" />
+                                    </WrapPanel>
+                                    <TextBlock Text="{Binding Caption}" TextWrapping="Wrap" />
+                                    <TextBlock Text="{Binding Detail}" TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" />
+                                </StackPanel>
+                            </Button>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </ScrollViewer>
+        </StackPanel>
+    </Border>
+</UserControl>

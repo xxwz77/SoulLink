@@ -163,6 +163,8 @@ internal sealed partial class TaskEditServer
     {
         if (value.ValueKind != JsonValueKind.Object || !value.TryGetProperty("stick", out var stick) ||
             (stick.ValueKind != JsonValueKind.Null && !IsValidControlAnchor(stick)) ||
+            !IsValidGameControlScale(value, "stickSize") ||
+            !IsValidGameStick(value) ||
             !value.TryGetProperty("buttons", out var buttons) || buttons.ValueKind != JsonValueKind.Array ||
             buttons.GetArrayLength() > 49)
             return false;
@@ -170,7 +172,7 @@ internal sealed partial class TaskEditServer
         foreach (var button in buttons.EnumerateArray())
         {
             if (!TryReadControlLabelAndKey(button, 12, out string key) || !IsValidButtonKey(key) ||
-                !button.TryGetProperty("anchor", out var anchor))
+                !IsValidGameControlScale(button, "size") || !button.TryGetProperty("anchor", out var anchor))
                 return false;
             if (anchor.ValueKind != JsonValueKind.Null)
             {
@@ -180,6 +182,23 @@ internal sealed partial class TaskEditServer
                 !slot.TryGetInt32(out int number) || number is < 0 or > 3)
                 return false;
         }
+        return true;
+    }
+
+    private static bool IsValidGameControlScale(JsonElement value, string property) =>
+        !value.TryGetProperty(property, out var scale) ||
+        (scale.ValueKind == JsonValueKind.Number && scale.TryGetDouble(out double size) && size is >= 0.65 and <= 1.60);
+
+    private static bool IsValidGameStick(JsonElement value)
+    {
+        if (value.TryGetProperty("stickLabel", out var label) &&
+            (label.ValueKind != JsonValueKind.String || label.GetString().Length > 12))
+            return false;
+        if (!value.TryGetProperty("stickKeys", out var keys)) return true;
+        if (keys.ValueKind != JsonValueKind.Array || keys.GetArrayLength() != 4) return false;
+        foreach (var key in keys.EnumerateArray())
+            if (key.ValueKind != JsonValueKind.String || InputKeys.ParseVk(key.GetString()) == 0)
+                return false;
         return true;
     }
 
@@ -216,7 +235,8 @@ internal sealed partial class TaskEditServer
     }
 
     private static bool IsValidButtonKey(string key) =>
-        key is "MouseLeft" or "MouseMiddle" or "MouseRight" or "WheelUp" or "WheelDown" || InputKeys.ParseVk(key) != 0;
+        key is "MouseLeft" or "MouseMiddle" or "MouseRight" or "MouseX1" or "MouseX2" or "WheelUp" or "WheelDown" ||
+        InputKeys.ParseVk(key) != 0;
 
     private static bool IsValidKeyChord(string key)
     {

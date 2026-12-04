@@ -7,6 +7,8 @@ namespace SoulLink.Views
     /// <summary>应用统一的深色玻璃确认/信息框，不再暴露系统 MessageBox。</summary>
     public partial class AppDialog : Window
     {
+        internal bool DeleteHistory { get; private set; }
+
         public AppDialog(string title, string message, bool confirmation = false, bool danger = false,
             ImageSource? illustration = null, bool rounded = false)
         {
@@ -49,5 +51,19 @@ namespace SoulLink.Views
         }
         private void Ok_Click(object sender, RoutedEventArgs e) => DialogResult = true;
         private void Cancel_Click(object sender, RoutedEventArgs e) => DialogResult = false;
+
+        internal void OfferAccountHistoryDeletion()
+        {
+            OkButton.Content = "保留历史并移除";
+            OkButton.IsDefault = false;
+            DeleteHistoryButton.Visibility = Visibility.Visible;
+            Width = 550;
+        }
+
+        private void DeleteHistory_Click(object sender, RoutedEventArgs e)
+        {
+            DeleteHistory = true;
+            DialogResult = true;
+        }
     }
 }

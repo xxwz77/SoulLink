@@ -79,6 +79,7 @@ public partial class OverviewPage : UserControl
 
     internal void OnPageActivated()
     {
+        OverviewTrustEntries.SetActive(true);
         bool activating = _refresh == null;
         if (_refresh == null)
         {
@@ -99,6 +100,7 @@ public partial class OverviewPage : UserControl
 
     internal void OnPageDeactivated()
     {
+        OverviewTrustEntries.SetActive(false);
         _refresh?.Dispose();
         _refresh = null;
         BgiLogCenter.Changed -= OnLogsChanged;

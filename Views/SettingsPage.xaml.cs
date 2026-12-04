@@ -133,6 +133,7 @@ namespace SoulLink.Views
             {
                 ConfigStore.Save(App.Config);
                 WebHost.Apply(App.Config.Settings);
+                RelayClient.PushWebSettingsToConnectedAgents();
                 UpdateWebStatus();
             }
             catch (Exception ex) { App.AppendErrorLog("ApplyWebSettings", ex); }
@@ -976,8 +977,13 @@ namespace SoulLink.Views
                 Dialogs.Info("这个账号还在被快捷动作使用，请先删除或修改那些动作。", "无法移除账号");
                 return;
             }
-            if (!Dialogs.Confirm("确定移除账号 " + vm.UserName + " 吗？", "移除账号", true)) return;
+            var choice = Dialogs.ConfirmAccountRemoval(vm.Model.UserName);
+            if (choice == AccountRemovalChoice.Cancel) return;
             App.Config.Accounts.Remove(vm.Model);
+            var pending = App.Config.PendingAccountHistoryDeletes ??= new();
+            pending.RemoveAll(user => string.Equals(user, vm.Model.UserName, StringComparison.OrdinalIgnoreCase));
+            if (choice == AccountRemovalChoice.DeleteHistory)
+                pending.Add(vm.Model.UserName);
             ConfigStore.Save(App.Config);
             RefreshAccounts();
         }

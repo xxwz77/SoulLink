@@ -88,6 +88,39 @@ Check(!result.ok && applications == 1, "permission is rechecked immediately befo
 result = RdpSessionOperation.Commit(expected, () => true, _ => disconnected, () => consoleId, StubApply);
 Check(result.ok && applications == 2, "a verified off-console logoff calls only the injected test boundary");
 
+var replacement = expected with { Id = 9, LogonTime = expected.LogonTime + 1 };
+var stages = new List<string>();
+Task<(bool ok, string reason)> CompletedLogoff() { stages.Add("logoff complete"); return Task.FromResult((true, "")); }
+Task<(bool ok, string reason)> Connect() { stages.Add("connect"); return Task.FromResult((true, "")); }
+(RdpSessionOperation.Session? session, string? error) Inspect(bool beforeConnect)
+{
+    stages.Add(beforeConnect ? "check remaining login" : "confirm new login");
+    return (beforeConnect ? null : replacement, null);
+}
+var restarted = await RdpSessionOperation.RestartLocalAsync(expected, () => true, CompletedLogoff, Inspect, Connect, "fixture");
+Check(restarted.ok && stages.SequenceEqual(["logoff complete", "check remaining login", "connect", "confirm new login"]),
+    "restart waits for confirmed logoff and a distinct login of the same owner under the original operation");
+stages.Clear();
+restarted = await RdpSessionOperation.RestartLocalAsync(expected, () => true,
+    () => Task.FromResult((false, "Windows 已接受注销请求，会话尚未确认退出。")), Inspect, Connect, "fixture");
+Check(!restarted.ok && restarted.reason.Contains("注销阶段") && stages.Count == 0,
+    "a logoff request is insufficient to start a new login");
+authorized = true;
+restarted = await RdpSessionOperation.RestartLocalAsync(expected, () => authorized, CompletedLogoff,
+    _ => { authorized = false; return (null, null); }, Connect, "fixture");
+Check(!restarted.ok && restarted.reason.Contains("授权") && stages.SequenceEqual(["logoff complete"]),
+    "revocation after logoff and immediately before login prevents a connection");
+stages.Clear();
+restarted = await RdpSessionOperation.RestartLocalAsync(expected, () => true, CompletedLogoff,
+    _ => (replacement, null), Connect, "fixture");
+Check(!restarted.ok && stages.SequenceEqual(["logoff complete"]),
+    "restart never attaches to a replacement login observed before its own connection");
+stages.Clear();
+restarted = await RdpSessionOperation.RestartLocalAsync(expected, () => true, CompletedLogoff,
+    before => before ? (null, null) : (replacement with { OwnerSid = anotherSid }, null), Connect, "fixture", () => Task.CompletedTask);
+Check(!restarted.ok && restarted.reason.Contains("尚未确认") && stages.SequenceEqual(["logoff complete", "connect"]),
+    "an RDP socket connection without a new login of the same Windows owner is not restart success");
+
 static void Check(bool condition, string description)
 {
     if (!condition) throw new InvalidOperationException(description);

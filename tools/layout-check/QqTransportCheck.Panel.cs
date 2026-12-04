@@ -8,7 +8,7 @@ internal sealed class QqGroupPanelFixture(string appId) : HttpMessageHandler
     private const string Group = "fixture-group";
     private const string OwnedPanelId = "p_fixture-owned";
     private const string Cursor = "another/page+==";
-    private static readonly string[] Commands = ["我的ID", "启动RDP", "注销RDP"];
+    private static readonly string[] Commands = ["菜单", "选会话", "当前会话", "截图到本群", "快捷动作", "RDP", "我的ID"];
     private readonly JsonObject _unrelated = new()
     {
         ["remark"] = "other developer",
@@ -41,15 +41,21 @@ internal sealed class QqGroupPanelFixture(string appId) : HttpMessageHandler
                 "Find the owned panel on a later page after an unconfirmed POST and avoid duplicates.");
 
             var items = fixture._owned!["items"]!.AsArray();
-            items.RemoveAt(2);
             var personal = Link("群规");
+            var legacy = items.Single(item => item!["name"]!.GetValue<string>() == "我的ID")!;
+            items.Remove(legacy);
+            legacy["desc"] = "查看机器人用户标识";
+            items.Insert(0, legacy);
+            items.RemoveAt(2);
             items.Add(personal.DeepClone());
             fixture._rejectUpdate = true;
             await Reject<HttpRequestException>(() => transport.SyncGroupPanelAsync(Group, ct));
             fixture._rejectUpdate = false;
             Require(await transport.SyncGroupPanelAsync(Group, ct) && fixture._updated == 2 && fixture._created == 1
-                && JsonNode.DeepEquals(fixture._owned!["items"]!.AsArray()[2], personal),
-                "PUT appends missing commands and preserves existing custom elements after a retry.");
+                && fixture._owned!["items"]!.AsArray().Select(item => item!["name"]!.GetValue<string>()).SequenceEqual([..Commands, "群规"])
+                && fixture._owned!["items"]!.AsArray()[6]!["desc"]!.GetValue<string>() == "查看本人群成员标识"
+                && JsonNode.DeepEquals(fixture._owned!["items"]!.AsArray()[7], personal),
+                "PUT restores the action order, updates recognized old descriptions and preserves custom entries.");
 
             fixture._targets = [Group, "another-group"];
             await Reject<InvalidOperationException>(() => transport.SyncGroupPanelAsync(Group, ct), "关联范围已变更");
@@ -59,22 +65,22 @@ internal sealed class QqGroupPanelFixture(string appId) : HttpMessageHandler
             fixture._badPage = false;
 
             var conflicting = fixture._owned!["items"]!.AsArray();
-            conflicting[2] = Link("注销RDP");
+            conflicting[5] = Link("RDP");
             await Reject<InvalidOperationException>(() => transport.SyncGroupPanelAsync(Group, ct), "同名");
             await Reject<InvalidOperationException>(() => transport.SyncGroupPanelAsync(Group, ct, () => false));
             Require(fixture._created == 1 && fixture._updated == 2 && fixture._unrelated["items"]!.AsArray().Count == 1,
                 "Unknown pagination, conflicts, broader group scope or missing authorization leave remote panels alone.");
 
-            conflicting.RemoveAt(2);
+            conflicting.RemoveAt(5);
             conflicting.Add(personal.DeepClone());
             Task<bool> Sync(QqShortcutScope scope) => transport.SyncGroupPanelAsync(Group, ct, scope: scope);
             JsonArray CurrentItems() => fixture._owned!["items"]!.AsArray();
             string[] CurrentCommands() => CurrentItems().Where(item => item!["type"]!.GetValue<string>() == "command")
                 .Select(item => item!["name"]!.GetValue<string>()).ToArray();
-            Require(await Sync(QqShortcutScope.Session) && CurrentCommands().SequenceEqual(["我的ID", "当前会话", "启动本会话", "注销本会话"]) &&
+            Require(await Sync(QqShortcutScope.Session) && CurrentCommands().SequenceEqual(["菜单", "当前会话", "截图到本群", "快捷动作", "RDP", "我的ID"]) &&
                 CurrentItems().Any(item => JsonNode.DeepEquals(item, personal)) && !await Sync(QqShortcutScope.Session),
                 "The owned group panel migrates from global to scope-local commands and preserves its custom link.");
-            Require(await Sync(QqShortcutScope.PrimarySession) && CurrentCommands().SequenceEqual(["我的ID"]) &&
+            Require(await Sync(QqShortcutScope.PrimarySession) && CurrentCommands().SequenceEqual(["菜单", "当前会话", "截图到本群", "快捷动作", "我的ID"]) &&
                 await Sync(QqShortcutScope.Global) && CurrentCommands().SequenceEqual(Commands) &&
                 CurrentItems().Any(item => JsonNode.DeepEquals(item, personal)) && fixture._created == 1 && fixture._targets.SequenceEqual([Group]),
                 "Primary and global layouts can reuse the specific-group panel without altering its identity, targets, or custom entries.");
@@ -99,8 +105,8 @@ internal sealed class QqGroupPanelFixture(string appId) : HttpMessageHandler
             if (!uri.Query.Contains("&cursor=", StringComparison.Ordinal))
                 return Reply(new { records = new[] { Record("p_unrelated", _unrelated, "all") }, next_cursor = Cursor, is_end = false });
             Require(uri.Query.EndsWith("&cursor=" + Uri.EscapeDataString(Cursor), StringComparison.Ordinal), "Encode opaque pagination cursors.");
-            var records = _owned == null ? Array.Empty<object>() : new[] { Record(OwnedPanelId, _owned, "specific") };
-            return Reply(new { records, next_cursor = "", is_end = true });
+            return _owned == null ? Reply(new { is_end = true }) :
+                Reply(new { records = new[] { Record(OwnedPanelId, _owned, "specific") }, next_cursor = "", is_end = true });
         }
         if (uri.AbsolutePath == "/v2/panels" && request.Method == HttpMethod.Post)
         {

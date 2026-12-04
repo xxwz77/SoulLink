@@ -2,10 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.WebSockets;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Channels;
@@ -18,7 +20,7 @@ namespace SoulLink.Services;
 internal static partial class RemoteDeviceTunnel
 {
     private sealed record Request(string? RequestId, string? Method, string? Path, string? Query, string? Body,
-        int? VideoBitrateKbps);
+        int? VideoBitrateKbps, SessionTrustHost.Scope? SessionTrust);
     private sealed record AgentInfo(bool Ok, string? Account, int Session, int Pid, int Port, bool RemoteControlEnabled,
         bool CloudEncoding);
     private sealed record AgentCursor(double Nx, double Ny, bool Visible);
@@ -88,6 +90,7 @@ internal static partial class RemoteDeviceTunnel
         Task rateUpdates = cloudStreams.ApplyRatesAsync(permissions, linked.Token);
         Task experimentalUpdates = PublishExperimentalStateAsync(control, linked.Token);
         Task lanUpdates = RemoteLink.PublishLanAddressAsync(endpoint, deviceId, deviceToken, linked.Token);
+        Task trustUpdates = RemoteLink.PublishSessionTrustAsync(endpoint, deviceId, deviceToken, linked.Token);
         var active = new List<(Task Task, bool Stream)>();
         try
         {
@@ -115,7 +118,7 @@ internal static partial class RemoteDeviceTunnel
         {
             linked.Cancel();
             foreach (var job in active) await job.Task.ConfigureAwait(false);
-            await Task.WhenAll(rateUpdates, experimentalUpdates, lanUpdates).ConfigureAwait(false);
+            await Task.WhenAll(rateUpdates, experimentalUpdates, lanUpdates, trustUpdates).ConfigureAwait(false);
         }
     }
 
@@ -156,6 +159,24 @@ internal static partial class RemoteDeviceTunnel
             await ErrorAsync(reply, 429, "本机连接繁忙。", ct).ConfigureAwait(false);
             return;
         }
+        SessionTrustHost.Target? trusted = null;
+        if (request.SessionTrust is { } grant)
+        {
+            trusted = SessionTrustHost.Resolve(grant);
+            if (trusted == null)
+            {
+                await ErrorAsync(reply, 403, "授信会话已变更或不可用。", ct).ConfigureAwait(false);
+                return;
+            }
+            if (request.Method == "GET" && request.Path == "/api/session-trust/logs")
+            {
+                if (grant.Access != "full" || !grant.AllowLogs || !permissions().CanControl)
+                    await ErrorAsync(reply, 403, "此会话未授予日志下载权限。", ct).ConfigureAwait(false);
+                else
+                    await SendTrustedLogsAsync(reply, grant, trusted, request.Query, ct).ConfigureAwait(false);
+                return;
+            }
+        }
         if (request.Method == null || request.Path == null ||
             !RemoteFeatureRoutes.TryMatch(request.Method, request.Path, out var route))
         {
@@ -166,6 +187,19 @@ internal static partial class RemoteDeviceTunnel
         {
             await ErrorAsync(reply, 400, "远程功能查询参数无效。", ct).ConfigureAwait(false);
             return;
+        }
+        if (request.SessionTrust is { } scope && trusted != null)
+        {
+            if (!SessionTrustHost.Allows(scope, trusted, route, values))
+            {
+                await ErrorAsync(reply, 403, "授权不包括该会话或操作。", ct).ConfigureAwait(false);
+                return;
+            }
+            if (scope.Access == "view")
+            {
+                var ownerPermissions = permissions;
+                permissions = () => (ownerPermissions().CanLive, false);
+            }
         }
         var (canLive, canControl) = permissions();
         if ((route.RequiresVip && !canLive) || (route.RequiresControl && !canControl))
@@ -181,6 +215,15 @@ internal static partial class RemoteDeviceTunnel
 
         using (json)
         {
+            if (route.Path is "/api/session-trust/workbench" or "/api/session-trust/workbench/item" or "/api/session-trust/workbench/save")
+            {
+                if (request.SessionTrust is not { Access: "full" } workbenchScope || trusted == null || !permissions().CanControl)
+                    await ErrorAsync(reply, 403, "当前会话未授权工作台设置。", ct).ConfigureAwait(false);
+                else
+                    await SendJsonAsync(reply, 200, await WebServer.TrustedWorkbenchAsync(route.Path, values,
+                        json?.RootElement ?? default, workbenchScope, trusted, ct).ConfigureAwait(false), ct).ConfigureAwait(false);
+                return;
+            }
             switch (route.Kind)
             {
                 case RemoteFeatureKind.Status:
@@ -189,10 +232,29 @@ internal static partial class RemoteDeviceTunnel
                 case RemoteFeatureKind.Sessions:
                     var overview = await WebServer.RemoteOverviewAsync(values.ContainsKey("picks"), canLive, canControl)
                         .ConfigureAwait(false);
+                    if (trusted != null)
+                    {
+                        var filtered = new JsonArray();
+                        if (overview["sessions"] is JsonArray all)
+                            foreach (var item in all.OfType<JsonObject>())
+                                if (item["id"]?.GetValue<string>() == trusted.Id &&
+                                    item["sessionId"]?.GetValue<int>() == trusted.SessionId)
+                                    filtered.Add(item.DeepClone());
+                        overview = new JsonObject
+                        {
+                            ["ok"] = true, ["snapshotComplete"] = true, ["sessions"] = filtered,
+                            ["remoteFeatures"] = canControl, ["remoteFeatureWrites"] = canControl
+                        };
+                    }
                     await SendJsonAsync(reply, 200, overview, ct).ConfigureAwait(false);
                     break;
                 case RemoteFeatureKind.StreamDiagnostics:
                     int diagnosticSession = int.Parse(values["sessionId"], CultureInfo.InvariantCulture);
+                    if (trusted != null && WebServer.FindRemoteAgent(diagnosticSession)?.AccountId != trusted.Id)
+                    {
+                        await ErrorAsync(reply, 403, "代理不属于该授信会话。", ct).ConfigureAwait(false);
+                        break;
+                    }
                     var diagnostics = await WebServer.LiveDiagnosticsAsync(diagnosticSession, ct, preferCloud: true).ConfigureAwait(false);
                     if (!permissions().CanLive)
                         await ErrorAsync(reply, 403, "当前账号没有远程直播权限。", ct).ConfigureAwait(false);
@@ -203,7 +265,7 @@ internal static partial class RemoteDeviceTunnel
                 case RemoteFeatureKind.StreamInput:
                 case RemoteFeatureKind.StreamIdr:
                     await ProxyAgentAsync(reply, route.Kind, int.Parse(values["sessionId"], CultureInfo.InvariantCulture),
-                        body, request.VideoBitrateKbps, cloudStreams, permissions, ct)
+                        body, request.VideoBitrateKbps, cloudStreams, permissions, ct, trusted?.Id)
                         .ConfigureAwait(false);
                     break;
                 default:
@@ -212,6 +274,35 @@ internal static partial class RemoteDeviceTunnel
                     break;
             }
         }
+    }
+
+    private static async Task SendTrustedLogsAsync(ClientWebSocket reply, SessionTrustHost.Scope scope,
+        SessionTrustHost.Target target, string? query, CancellationToken ct)
+    {
+        string? selector = query?.TrimStart('?');
+        if (selector is not { Length: 14 } || !selector.StartsWith("day=", StringComparison.Ordinal) ||
+            !DateTime.TryParseExact(selector[4..], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day))
+        {
+            await ErrorAsync(reply, 400, "日志日期无效。", ct).ConfigureAwait(false);
+            return;
+        }
+        FileStream? source;
+        try { source = await SessionTrustHost.CollectLogsAsync(target, day, ct).ConfigureAwait(false); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            source = null;
+        }
+        await using var zip = source;
+        if (zip == null || SessionTrustHost.Resolve(scope) != target)
+        {
+            await ErrorAsync(reply, 404, "该会话没有可验证的当日日志。", ct).ConfigureAwait(false);
+            return;
+        }
+        await SendHeaderAsync(reply, 200, "application/zip", ct).ConfigureAwait(false);
+        var buffer = new byte[64 * 1024];
+        int read;
+        while ((read = await zip.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false)) != 0)
+            await reply.SendAsync(buffer.AsMemory(0, read), WebSocketMessageType.Binary, true, ct).ConfigureAwait(false);
     }
 
     private static bool TryBody(RemoteFeatureRoute route, string? encoded, out byte[]? body, out JsonDocument? json)
@@ -351,13 +442,13 @@ internal static partial class RemoteDeviceTunnel
 
     private static async Task ProxyAgentAsync(ClientWebSocket reply, RemoteFeatureKind kind, int session, byte[]? body,
         int? videoBitrate, CloudStreams cloudStreams, Func<(bool CanLive, bool CanControl)> permissions,
-        CancellationToken ct)
+        CancellationToken ct, string? trustedTarget = null)
     {
         bool stream = kind == RemoteFeatureKind.Stream;
         bool input = kind == RemoteFeatureKind.StreamInput;
 
         var target = WebServer.FindRemoteAgent(session);
-        if (target == null)
+        if (target == null || (trustedTarget != null && target.Value.AccountId != trustedTarget))
         {
             await ErrorAsync(reply, 403, "目标会话离线或未开启远控。", ct).ConfigureAwait(false);
             return;
@@ -578,6 +669,7 @@ internal static partial class RemoteDeviceTunnel
         if (controlChannel)
         {
             socket.Options.SetRequestHeader("X-SoulLink-Cloud-Encoding", "1");
+            socket.Options.SetRequestHeader("X-SoulLink-Session-Trust", "1");
             socket.Options.CollectHttpResponseDetails = true;
         }
         socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
