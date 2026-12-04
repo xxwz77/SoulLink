@@ -106,7 +106,7 @@ namespace SoulLink.Views
             };
             RefreshRouteModules();
             _pages["datacenter"] = PageDataCenter;
-            _pages[TrustPageKey] = PageSessionTrust;
+            _pages[TrustPageKey] = PageSessionTrustRoot;
             _pages["remote"] = PageRemote;
             _pages["sessions"] = PageSessions;
             _pages["procs"] = PageProcs;

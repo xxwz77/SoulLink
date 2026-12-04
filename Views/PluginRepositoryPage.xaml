@@ -50,6 +50,29 @@
             <TextBlock Text="模块仓库" FontSize="34" FontWeight="SemiBold" />
         </DockPanel>
         <StackPanel Grid.Row="1">
+            <Border x:Name="AutoUpdateSettings" Style="{StaticResource DesktopCard}" Visibility="Collapsed"
+                    HorizontalAlignment="Right" Margin="0,0,0,12" Padding="14,10" MinWidth="330">
+                <StackPanel>
+                    <DockPanel Margin="0,0,0,7">
+                        <Button x:Name="SelectAllAutoUpdates" DockPanel.Dock="Right" Content="全选"
+                                Style="{StaticResource GhostButton}" Click="SelectAllAutoUpdates_Click" />
+                        <TextBlock Text="自动更新模块" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    </DockPanel>
+                    <TextBlock x:Name="NoAutoUpdateChoices" Text="安装模块后可在此选择。"
+                               Foreground="{DynamicResource TextSecondary}" Visibility="Collapsed" />
+                    <ScrollViewer MaxHeight="180" Focusable="False" VerticalScrollBarVisibility="Auto">
+                        <StackPanel x:Name="AutoUpdateChoices" />
+                    </ScrollViewer>
+                    <WrapPanel Margin="0,10,0,0" HorizontalAlignment="Right">
+                        <Button x:Name="DisableAutoUpdates" Content="关闭自动更新" Style="{StaticResource GhostButton}"
+                                Margin="0,0,8,0" Click="DisableAutoUpdates_Click" />
+                        <Button Content="取消" Style="{StaticResource GhostButton}" Margin="0,0,8,0"
+                                Click="CancelAutoUpdates_Click" />
+                        <Button x:Name="SaveAutoUpdates" Content="保存" Style="{StaticResource PrimaryButton}"
+                                Click="SaveAutoUpdates_Click" />
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
             <DockPanel Margin="0,0,0,12">
                 <Button x:Name="ResetCategoryOrderButton" DockPanel.Dock="Right" Content="恢复标签顺序"
                         Style="{StaticResource GhostButton}" Margin="8,0,0,4" VerticalAlignment="Top"
@@ -150,9 +173,14 @@
                                               HorizontalContentAlignment="Stretch" Click="ModuleCard_Click"
                                               AutomationProperties.Name="{Binding CardAccessibleName}">
                                        <StackPanel>
-                                        <TextBlock Text="{Binding Name}" FontSize="17" FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource TextPrimary}"
-                                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
+                                        <DockPanel>
+                                            <TextBlock DockPanel.Dock="Right" Text="自动更新" Margin="10,0,0,0"
+                                                       Foreground="{DynamicResource MintBrush}" VerticalAlignment="Center"
+                                                       Visibility="{Binding AutoUpdatesEnabled, Converter={StaticResource ShowWhenTrue}}" />
+                                            <TextBlock Text="{Binding Name}" FontSize="17" FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TextPrimary}"
+                                                       TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
+                                        </DockPanel>
                                         <TextBlock Text="{Binding Description}" Margin="0,4,0,0"
                                                    Visibility="{Binding HasDescription, Converter={StaticResource ShowWhenTrue}}"
                                                    Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />

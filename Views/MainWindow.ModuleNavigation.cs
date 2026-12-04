@@ -193,8 +193,13 @@ public partial class MainWindow
 
     private bool NavigateToTrustSettings()
     {
-        return GetTrustModule() != null && ShowModulePage(TrustPageKey) && _trustModule != null;
+        if (GetTrustModule() == null || !ShowModulePage(TrustPageKey) || _trustModule == null) return false;
+        BackFromSessionTrust.Focus();
+        return true;
     }
+
+    private void BackFromSessionTrust_Click(object sender, RoutedEventArgs e)
+        => ReturnToModuleRepository(BgiTrust.ModuleId);
 
     private static IDesktopSidebarModule? GetTrustModule() => DesktopPlugins.GetActive(BgiTrust.ModuleId) as IDesktopSidebarModule;
 

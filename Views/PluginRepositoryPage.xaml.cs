@@ -62,6 +62,7 @@ namespace SoulLink.Views
         {
             if (!_active) return;
             _active = false;
+            CloseAutoUpdateSettings(restoreFocus: false);
             DesktopPlugins.Changed -= RefreshSnapshot;
             _operation?.Cancel();
             _developerKitOperation?.Cancel();
@@ -145,10 +146,66 @@ namespace SoulLink.Views
 
         private void AutoUpdate_Click(object sender, RoutedEventArgs e)
         {
-            App.Config.Settings.AutoUpdateDesktopModules = !App.Config.Settings.AutoUpdateDesktopModules;
+            if (AutoUpdateSettings.Visibility == Visibility.Visible)
+            {
+                CloseAutoUpdateSettings(restoreFocus: true);
+                return;
+            }
+
+            var saved = App.Config.Settings.AutoUpdateDesktopModuleIds;
+            foreach (var plugin in DesktopPlugins.Snapshot().Where(plugin => plugin.InstalledVersion != null)
+                .OrderBy(plugin => plugin.Name, StringComparer.CurrentCulture))
+            {
+                AutoUpdateChoices.Children.Add(new CheckBox
+                {
+                    Content = plugin.Name,
+                    Tag = plugin.Id,
+                    IsChecked = saved?.Contains(plugin.Id, StringComparer.Ordinal) ?? true,
+                    Margin = new Thickness(0, 3, 0, 3),
+                });
+            }
+            bool hasChoices = AutoUpdateChoices.Children.Count > 0;
+            SelectAllAutoUpdates.IsEnabled = SaveAutoUpdates.IsEnabled = hasChoices;
+            DisableAutoUpdates.Visibility = App.Config.Settings.AutoUpdateDesktopModules
+                ? Visibility.Visible : Visibility.Collapsed;
+            NoAutoUpdateChoices.Visibility = hasChoices ? Visibility.Collapsed : Visibility.Visible;
+            AutoUpdateSettings.Visibility = Visibility.Visible;
+            if (AutoUpdateChoices.Children.OfType<CheckBox>().FirstOrDefault() is { } first) first.Focus();
+        }
+
+        private void SelectAllAutoUpdates_Click(object sender, RoutedEventArgs e)
+        {
+            foreach (var option in AutoUpdateChoices.Children.OfType<CheckBox>())
+                option.IsChecked = true;
+        }
+
+        private void SaveAutoUpdates_Click(object sender, RoutedEventArgs e)
+        {
+            var selected = AutoUpdateChoices.Children.OfType<CheckBox>()
+                .Where(option => option.IsChecked == true).Select(option => (string)option.Tag).ToList();
+            App.Config.Settings.AutoUpdateDesktopModuleIds = selected;
+            SaveAutoUpdateSettings(selected.Count > 0);
+        }
+
+        private void DisableAutoUpdates_Click(object sender, RoutedEventArgs e) => SaveAutoUpdateSettings(enabled: false);
+
+        private void CancelAutoUpdates_Click(object sender, RoutedEventArgs e) => CloseAutoUpdateSettings(restoreFocus: true);
+
+        private void SaveAutoUpdateSettings(bool enabled)
+        {
+            App.Config.Settings.AutoUpdateDesktopModules = enabled;
             ConfigStore.Save(App.Config);
+            CloseAutoUpdateSettings(restoreFocus: true);
             RefreshAutoUpdateButton();
+            RefreshSnapshot();
             DesktopPlugins.AutoUpdateSettingChanged();
+        }
+
+        private void CloseAutoUpdateSettings(bool restoreFocus)
+        {
+            AutoUpdateSettings.Visibility = Visibility.Collapsed;
+            AutoUpdateChoices.Children.Clear();
+            if (restoreFocus) AutoUpdateButton.Focus();
         }
 
         private void RefreshAutoUpdateButton()
@@ -577,6 +634,7 @@ namespace SoulLink.Views
                 if (byId?.GetValueOrDefault(plugin.Id) is { } row && row.Matches(plugin, signedIn))
                 {
                     row.RefreshPinState(pinned);
+                    row.RefreshAutoUpdateState();
                     return row;
                 }
                 return new PluginRow(plugin, signedIn, pinned);
@@ -639,7 +697,7 @@ namespace SoulLink.Views
             public bool CanNavigate { get; } = DesktopModuleEntries.CanNavigate(plugin);
             public bool OpensSettings => DesktopModuleEntries.OpensSettingsDirectly(plugin) && CanNavigate;
             public string CardHint => OpensSettings ? "点击打开设置" : "点击查看详情";
-            public string CardAccessibleName => Name + "，" + CardHint;
+            public string CardAccessibleName => Name + (AutoUpdatesEnabled ? "，自动更新" : "") + "，" + CardHint;
             public string DestinationText => DesktopModuleEntries.OpensSettingsDirectly(plugin) ? "打开设置" : "前往功能";
             public string AuthorLabel => string.IsNullOrEmpty(plugin.Author) ? "历史版本未提供作者署名" : "作者 · " + plugin.Author;
             public string AuthorActionName => Name + "，" + AuthorLabel + "，查看签名详情";
@@ -655,7 +713,7 @@ namespace SoulLink.Views
                 MiyousheModules.DomesticId => "绑定国服角色，设置米游社自动签到，查看签到结果和原神旅行札记的历史摩拉、原石收益。",
                 MiyousheModules.OverseasId => "通过 HoYoLAB 绑定国际服角色，管理签到，查看旅行札记的历史摩拉、原石收益。",
                 DesktopPlugins.PrimarySessionRemoteId => "从手机或网页查看和操作运行 SoulLink 的 Windows 主桌面。停用模块或退出账号即停止主桌面远控。",
-                "bgi-trusted-update" => "在 BGI 更新页授权好友为指定设备或会话更新 BetterGI，也可单独允许好友按日期下载该会话的运行日志。",
+                BgiTrust.ModuleId => "选择自己的会话，为好友授予仅观看或完整访问权限，并管理收到的授信。",
                 "message-subscriptions" => "按账号订阅签到、任务和收益，在 Android 通知栏接收提醒。启用对应联机模块后可订阅发车通知。",
                 ExperimentalModule.Id => "提供 RDP 主会话光标保护和 BGI 更新后恢复原任务等实验选项，开放 SoulLink 补丁测试版更新。",
                 RdpFileDropModule.Id => "将本机文件和文件夹拖入同一台 Windows 上的 RDP 会话。",
@@ -667,6 +725,7 @@ namespace SoulLink.Views
             public bool HasDescription => Description.Length != 0;
             public Visibility FeedbackNoticeVisibility => Id == DesktopPlugins.MojanId ? Visibility.Visible : Visibility.Collapsed;
             public bool Installed => plugin.InstalledVersion != null;
+            public bool AutoUpdatesEnabled => Installed && DesktopPlugins.IsAutoUpdateSelected(Id);
             public bool Running => plugin.Running;
             public bool UpdatePending => plugin.UpdatePending;
             public string? StatusDetail => plugin.StatusDetail;
@@ -687,6 +746,12 @@ namespace SoulLink.Views
 
             public bool Matches(DesktopPluginInfo current, bool currentSignedIn)
                 => plugin == current && signedIn == currentSignedIn && CanNavigate == DesktopModuleEntries.CanNavigate(current);
+
+            public void RefreshAutoUpdateState()
+            {
+                PropertyChanged?.Invoke(this, new(nameof(AutoUpdatesEnabled)));
+                PropertyChanged?.Invoke(this, new(nameof(CardAccessibleName)));
+            }
 
             public void RefreshPinState(bool pinned)
             {

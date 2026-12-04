@@ -33,7 +33,7 @@ internal static class DesktopModuleEntries
             ["左侧栏 → 米游社 → HoYoLAB 国际服（只启用国际服时直接显示）"], OpensSettingsDirectly: true),
         [BgiTrust.ModuleId] = new(DesktopModuleDestination.BetterGiTrust,
             "为指定会话设置查看或操作权限，选择有效期，并管理发出和收到的授信。",
-            ["左侧栏 → 会话授信"], OpensSettingsDirectly: true),
+            [], OpensSettingsDirectly: true),
         [MessageSubscriptions.ModuleId] = new(DesktopModuleDestination.Messages,
             "按会话订阅签到、任务和收益等事件，在 Android 通知栏接收提醒。部分主题随相关模块启用。",
             ["左侧栏 → 消息通知 → 消息订阅"], OpensSettingsDirectly: true),
@@ -61,6 +61,8 @@ internal static class DesktopModuleEntries
     internal static bool OpensSettingsDirectly(DesktopPluginInfo plugin) => !plugin.IsCommunity
         && (Integrated.GetValueOrDefault(plugin.Id)?.OpensSettingsDirectly ?? plugin.Category == "communications");
 
+    internal static bool UsesRepositoryCard(string id) => id is BgiTrust.ModuleId or "rdp-explorer";
+
     internal static bool CanNavigate(DesktopPluginInfo plugin)
         => plugin.Running && (plugin.Id != RdpFileDropModule.Id || RdpFileDropModule.Current.SettingsAvailable);
 
@@ -69,7 +71,8 @@ internal static class DesktopModuleEntries
         var entry = plugin.IsCommunity ? null : Integrated.GetValueOrDefault(plugin.Id);
         string purpose = entry?.Purpose ?? plugin.Description ?? "模块未提供用途说明。";
         string[] routes = entry?.Locations is { Length: > 0 } fixedLocations ? fixedLocations
-            : [PlacementLabel(DesktopPlugins.ConfiguredEntranceSlot(plugin.Id)) ?? RepositoryLocation(plugin)];
+            : [UsesRepositoryCard(plugin.Id) ? RepositoryLocation(plugin)
+                : PlacementLabel(DesktopPlugins.ConfiguredEntranceSlot(plugin.Id)) ?? RepositoryLocation(plugin)];
         if (ModuleLayoutSettings.PinnedIds().Contains(plugin.Id, StringComparer.Ordinal) &&
             !routes.Contains("概览 → 常用模块", StringComparer.Ordinal))
             routes = [.. routes, "概览 → 常用模块（已固定）"];

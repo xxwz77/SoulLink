@@ -78,19 +78,45 @@ internal static class ModuleLayoutCheck
                 });
                 var view = new PluginRepositoryPage();
                 var autoUpdate = (Button)view.FindName("AutoUpdateButton");
+                var autoUpdatePanel = (Border)view.FindName("AutoUpdateSettings");
+                var autoUpdateChoices = (Panel)view.FindName("AutoUpdateChoices");
+                var firstModule = new CheckBox { Tag = "auto-fixture-1", IsChecked = false };
+                var secondModule = new CheckBox { Tag = "auto-fixture-2", IsChecked = false };
                 Check(autoUpdate.IsTabStop && autoUpdate.Focusable
                     && AutomationProperties.GetItemStatus(autoUpdate) == "已关闭",
                     "模块自动更新默认关闭且支持键盘导航");
                 autoUpdate.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Check(autoUpdatePanel.Visibility == Visibility.Visible && !App.Config.Settings.AutoUpdateDesktopModules,
+                    "打开自动更新设置前不会变更已保存的开关");
+                autoUpdateChoices.Children.Add(firstModule);
+                autoUpdateChoices.Children.Add(secondModule);
+                ((Button)view.FindName("SelectAllAutoUpdates")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Check(firstModule.IsChecked == true && secondModule.IsChecked == true, "自动更新支持全选");
+                secondModule.IsChecked = false;
+                ((Button)view.FindName("SaveAutoUpdates")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 ConfigStore.Flush();
                 Check(ConfigStore.Load().Settings.AutoUpdateDesktopModules
+                    && ConfigStore.Load().Settings.AutoUpdateDesktopModuleIds.SequenceEqual(["auto-fixture-1"])
+                    && DesktopPlugins.IsAutoUpdateSelected("auto-fixture-1")
+                    && !DesktopPlugins.IsAutoUpdateSelected("auto-fixture-2")
+                    && autoUpdatePanel.Visibility == Visibility.Collapsed
                     && AutomationProperties.GetItemStatus(autoUpdate) == "已开启",
-                    "模块自动更新开启后同步状态并保存到配置");
+                    "仅选中模块启用自动更新，保存后收起设置");
                 autoUpdate.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                ((Button)view.FindName("DisableAutoUpdates")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 ConfigStore.Flush();
                 Check(!ConfigStore.Load().Settings.AutoUpdateDesktopModules
+                    && ConfigStore.Load().Settings.AutoUpdateDesktopModuleIds.SequenceEqual(["auto-fixture-1"])
+                    && !DesktopPlugins.IsAutoUpdateSelected("auto-fixture-1")
                     && AutomationProperties.GetItemStatus(autoUpdate) == "已关闭",
-                    "模块自动更新可关闭并记住关闭状态");
+                    "关闭模块自动更新后保留选择");
+                var trustEntry = DesktopModuleEntries.Describe(new(BgiTrust.ModuleId, "SoulLink 互联授权",
+                    "1.0.1", "1.0.1", true, true, "1.0.1", false, null, Category: "soullink"));
+                Check(DesktopModuleEntries.UsesRepositoryCard(BgiTrust.ModuleId)
+                    && DesktopModuleEntries.UsesRepositoryCard("rdp-explorer")
+                    && DesktopModuleEntries.Destination(BgiTrust.ModuleId) == DesktopModuleDestination.BetterGiTrust
+                    && trustEntry.Locations[0].StartsWith("模块仓库") && trustEntry.OpensSettingsDirectly,
+                    "互联授权和 RDP 资源管理器从模块卡打开，互联授权保留独立页面");
                 var tabs = (Panel)view.FindName("CategoryTabs");
                 var developerKit = (Button)view.FindName("DeveloperKitCard");
                 var developerKitLocation = (TextBlock)view.FindName("DeveloperKitLocation");

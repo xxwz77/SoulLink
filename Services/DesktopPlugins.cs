@@ -146,7 +146,10 @@ internal static partial class DesktopPlugins
     private static DesktopModuleEntrance Entrance(Bundle bundle)
     {
         var placement = (bundle.Instance as CommunityDesktopModule)?.UiPlacement;
-        return new(bundle.Offer.Id, bundle.Offer.Name, placement?.Slot ?? ModuleUiSlots.SidebarBeforeCommand, placement?.Order ?? 0);
+        var slot = DesktopModuleEntries.UsesRepositoryCard(bundle.Offer.Id)
+            ? ModuleUiSlots.Repository
+            : placement?.Slot ?? ModuleUiSlots.SidebarBeforeCommand;
+        return new(bundle.Offer.Id, bundle.Offer.Name, slot, placement?.Order ?? 0);
     }
 
     internal static void Start()
@@ -222,6 +225,9 @@ internal static partial class DesktopPlugins
         if (App.Config.Settings.AutoUpdateDesktopModules) AccountChanged();
     }
 
+    internal static bool IsAutoUpdateSelected(string id) => App.Config.Settings.AutoUpdateDesktopModules &&
+        (App.Config.Settings.AutoUpdateDesktopModuleIds?.Contains(id, StringComparer.Ordinal) ?? true);
+
     private static async Task ReconcileAccountAsync()
     {
         if (stopping) return;
@@ -254,7 +260,7 @@ internal static partial class DesktopPlugins
             || now < nextAutoUpdateCheck) return false;
 
         nextAutoUpdateCheck = now.AddMinutes(30);
-        var installed = Slots.Where(slot => slot.HasInstalledModule).ToArray();
+        var installed = Slots.Where(slot => slot.HasInstalledModule && IsAutoUpdateSelected(slot.Id)).ToArray();
         if (installed.Length == 0) return false;
 
         await RefreshCatalogAsync(session, CancellationToken.None);
@@ -262,7 +268,8 @@ internal static partial class DesktopPlugins
 
         foreach (var slot in installed)
         {
-            if (!App.Config.Settings.AutoUpdateDesktopModules || !IsCurrentSession(session)) break;
+            if (!IsCurrentSession(session)) break;
+            if (!IsAutoUpdateSelected(slot.Id)) continue;
             if (!current.Repository.Published.TryGetValue(slot.Id, out var offer)) continue;
             try { await slot.AutoUpdateAsync(offer, session); }
             catch (Exception ex) { slot.ReportFailure(ex); }

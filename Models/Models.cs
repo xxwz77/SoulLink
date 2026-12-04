@@ -348,6 +348,7 @@ namespace SoulLink.Models
     public class AppSettings : IJsonOnDeserialized
     {
         public bool AutoUpdateDesktopModules { get; set; }
+        public List<string>? AutoUpdateDesktopModuleIds { get; set; }
 
         public string LanAgentListenAddress { get; set; } = "";
         public int LanAgentPort { get; set; } = 19443;
