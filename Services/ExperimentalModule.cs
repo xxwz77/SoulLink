@@ -19,6 +19,11 @@ internal static class ExperimentalModule
     internal static IExperimentalBgi? Active => DesktopPlugins.GetActive(Id) as IExperimentalBgi;
     internal static bool Enabled => Active != null;
 
+    internal const string FreeRdpId = "freerdp";
+    internal static IExperimentalRdpRender? RenderFeature =>
+        Enabled && DesktopPlugins.GetActive(FreeRdpId) is IExperimentalRdpRender { HasRenderClient: true } render
+            ? render : null;
+
     internal static BgiAfterUpdateAction EffectiveAction(AppSettings settings, string user, string exe)
     {
         var action = settings.GetBgiUpdateAction(user, exe);

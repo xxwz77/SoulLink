@@ -41,6 +41,8 @@ namespace SoulLink.Models
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public ProgramLaunchMode LaunchMode { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool UseDesktopBgiHelper { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public BgiQueueMode BgiQueueMode { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public bool ResumeAfterPreempt { get; set; }
@@ -234,9 +236,20 @@ namespace SoulLink.Models
         }
     }
 
+    public enum RdpClientBackend { Windows = 0, FreeRdp = 1 }
+
+    public enum RdpRenderMode { Normal = 0, Pause = 1, Off = 2, Reduced = 3, Auto = 4 }
+
     /// <summary>账号：user + password + 可选的固定会话 ID</summary>
     public class Account
     {
+        internal const int DefaultRdpReducedFrameRate = 5;
+        internal const int MaximumRdpReducedFrameRate = 60;
+        internal const int DefaultRdpBgiIdleSeconds = 3;
+        internal const int MaximumRdpBgiIdleSeconds = 3600;
+        private int _rdpReducedFrameRate = DefaultRdpReducedFrameRate;
+        private int _rdpBgiIdleSeconds = DefaultRdpBgiIdleSeconds;
+
         // SHA-256 of this account's LAN pairing credential. Only the exported B-side file holds the token.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public string? LanAgentBinding { get; set; }
@@ -264,6 +277,21 @@ namespace SoulLink.Models
         /// </summary>
         public string RdpHost { get; set; } = "";
         public int RdpPort { get; set; } = 3389;
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public RdpClientBackend RdpBackend { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public RdpRenderMode RdpInitialRenderMode { get; set; }
+        public bool RdpH264HardwareDecode { get; set; }
+        public int RdpReducedFrameRate
+        {
+            get => _rdpReducedFrameRate;
+            set => _rdpReducedFrameRate = Math.Clamp(value, 1, MaximumRdpReducedFrameRate);
+        }
+        public int RdpBgiIdleSeconds
+        {
+            get => _rdpBgiIdleSeconds;
+            set => _rdpBgiIdleSeconds = Math.Clamp(value, 0, MaximumRdpBgiIdleSeconds);
+        }
         /// <summary>登录名（RDP 里的大小写常与 Windows 账户不同，比如 A2）</summary>
         public string RdpUserName { get; set; } = "";
         /// <summary>显示名 / 标签页标题</summary>

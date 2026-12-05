@@ -720,8 +720,7 @@ namespace SoulLink.Services
                             return (false, "无法核实本机的目标 Windows 用户和会话。");
                         string exe = BgiExeOf(accountId, cfg);
                         if (!File.Exists(exe)) return (false, "找不到 BetterGI.exe");
-                        var guard = await BgiStartGuard.BeforeStartAsync(sessionId, exe).ConfigureAwait(false);
-                        if (!guard.Ok) return (false, guard.Message);
+                        if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(exe, out _)) return (false, "当前账号绑定的程序不是有效的 BetterGI.exe。");
                         var r = await SystemLauncher.LaunchAsync(sessionId, exe, a.Get("args"),
                             expectedOwnerSid: ownerSid, bringToForeground: bringToForeground,
                             launchMode: launchMode).ConfigureAwait(false);
@@ -759,16 +758,11 @@ namespace SoulLink.Services
                             if (groups.Length == 0) return (false, "没有填配置组名"); // 校验先于停止旧任务
                             args = "--startGroups \"" + groups.Replace("\"", "") + "\"";
                         }
-                        var p = await BgiStartGuard.BeforeStartAsync(sessionId, exe).ConfigureAwait(false);
-                        if (!p.Ok) return (false, "停止旧任务失败：" + p.Message);
+                        if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(exe, out _)) return (false, "当前账号绑定的程序不是有效的 BetterGI.exe。");
                         var r = await SystemLauncher.LaunchAsync(sessionId, exe, args,
                             expectedOwnerSid: ownerSid, bringToForeground: bringToForeground,
                             launchMode: launchMode).ConfigureAwait(false);
-                        // ★ 2026-11-26：成功时也带上清场过程（是否按下「停止当前脚本」快捷键、
-                        //   是否确认停止、是否已关闭 BGI）。原来只在失败时显示，
-                        //   用户在界面上看不到快捷键这一步，误以为没按。
-                        string prep = string.IsNullOrWhiteSpace(p.Message) ? "" : "清场：" + p.Message + "\n";
-                        return (r.Ok, prep + r.Message);
+                        return (r.Ok, r.Message);
                     }
                     case FlowNodeType.ActCloseGenshin:
                     {

@@ -704,7 +704,8 @@ namespace SoulLink.Views
             public string ChangelogActionName => Name + "更新日志";
             public string? Fingerprint => plugin.AuthorFingerprint;
             public bool HasFingerprint => !string.IsNullOrEmpty(Fingerprint);
-            public string FingerprintLabel => plugin.IsCommunity ? "作者公钥指纹（SHA-256）" : "官方发布公钥指纹（SHA-256）";
+            public string FingerprintLabel => !plugin.IsCommunity && Fingerprint == DesktopPlugins.OfficialSigningFingerprint
+                ? "官方发布公钥指纹（SHA-256）" : "作者公钥指纹（SHA-256）";
             public string Description => plugin.Description ?? (Id switch
             {
                 DesktopPlugins.MojanId => "在联机大厅管理多个 Windows 会话，可查看队友、安排发车和挂机占位。",

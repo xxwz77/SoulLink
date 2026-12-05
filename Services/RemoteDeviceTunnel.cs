@@ -489,6 +489,7 @@ internal static partial class RemoteDeviceTunnel
             return;
         }
 
+        using var liveDemand = stream ? RdpLiveDemand.Begin(agent.AccountId, session) : null;
         bool cloud = stream && identity.CloudEncoding && videoBitrate.HasValue && agent.Token.Length > 0;
         string path = stream ? cloud ? $"{BitratePath(WebDirect.CloudVideoPath, videoBitrate!.Value)}&v=2" : "/stream?v=2"
             : input ? "/api/input"

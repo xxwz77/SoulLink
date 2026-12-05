@@ -247,6 +247,7 @@ namespace SoulLink.Controls
 
                 EnableWindow(handle, want);
                 _hostDisabled = !IsWindowEnabled(handle);
+                if (want && !_hostDisabled && IsVisible) _freeRdp?.NotifyViewportShown();
                 Debug("保护层：" + (want ? "恢复" : "禁用") + " RDP 宿主窗口 hwnd=" + handle
                       + " nowEnabled=" + !_hostDisabled);
             }
@@ -358,6 +359,7 @@ namespace SoulLink.Controls
                 try
                 {
                     if (_disposed) return false;
+                    if (UsesFreeRdp) return FreeRdpHasKeyboardFocus();
                     if (_ax == null || !_ax.IsHandleCreated) return false;
                     IntPtr root = _host?.Handle ?? IntPtr.Zero;
                     if (root == IntPtr.Zero) return false;
@@ -426,6 +428,11 @@ namespace SoulLink.Controls
         {
             try
             {
+                if (_freeRdp is { } client)
+                {
+                    if (FreeRdpCanReceiveFocus) client.RequestInputFocus();
+                    return;
+                }
                 if (_disposed || _ax == null || !_ax.IsHandleCreated) return;
                 if (_hostDisabled) return;   // 还锁着就不抢焦点
                 UpdateHotkeyWindows();
@@ -455,24 +462,46 @@ namespace SoulLink.Controls
         {
             get
             {
-                try { return _ax?.IsHandleCreated == true ? _ax.Handle : IntPtr.Zero; }
+                try { return _freeRdpPanel?.IsHandleCreated == true ? _freeRdpPanel.Handle : _ax?.IsHandleCreated == true ? _ax.Handle : IntPtr.Zero; }
                 catch { return IntPtr.Zero; }
             }
         }
 
-        public bool IsConnected => HasNativeConnection && _lanConnection == AccountScope.IsLanAgentPaired(Account)
+        public bool IsConnected => UsesFreeRdp ? FreeRdpEffectiveState > 0
+            : HasNativeConnection && _lanConnection == AccountScope.IsLanAgentPaired(Account)
             && _localSessionConnection == UsesLocalSession(Account);
 
         internal static bool UsesLocalSession(Account? account) => account != null
             && RdpSessionOperation.UsesLocalSession(account.RdpHost, AccountScope.IsLanAgentPaired(account));
 
-        private bool HasNativeConnection
+        private bool HasNativeConnection => ReadNativeConnectionState() == 1;
+        private bool _nativeDisconnectRequested;
+        private TaskCompletionSource? _connectionAttempt;
+        private bool _connectingFreeRdp;
+
+        private int? ReadNativeConnectionState()
         {
-            get
+            try { return _ocx == null ? 0 : (int)_ocx.Connected; }
+            catch { return null; }
+        }
+
+        private async Task<bool> WaitForNativeDisconnectAsync(Func<bool>? authorize)
+        {
+            if (!_nativeDisconnectRequested) return true;
+
+            var elapsed = Stopwatch.StartNew();
+            while (!_disposed && QuickActionPlan.IsAuthorized(authorize))
             {
-                try { return _ocx != null && (int)_ocx.Connected == 1; }
-                catch { return false; }
+                if (ReadNativeConnectionState() == 0)
+                {
+                    _nativeDisconnectRequested = false;
+                    Debug("旧 Windows RDP 控件已确认断开");
+                    return true;
+                }
+                if (elapsed.Elapsed >= TimeSpan.FromSeconds(5)) break;
+                await Task.Delay(50);
             }
+            return false;
         }
 
         internal bool TrySendRemoteEscape()
@@ -1121,7 +1150,8 @@ namespace SoulLink.Controls
             && _ownerWindow is { IsVisible: true } owner && owner.WindowState != WindowState.Minimized;
 
         /// <summary>键盘焦点必须落在前台窗口的这个 ActiveX 画面。</summary>
-        public bool RdpSurfaceHasFocus => IsHotkeySurfaceReady && Volatile.Read(ref _hotkeyWindows)?.HasFocus() == true;
+        public bool RdpSurfaceHasFocus => UsesFreeRdp ? FreeRdpHasKeyboardFocus()
+            : IsHotkeySurfaceReady && Volatile.Read(ref _hotkeyWindows)?.HasFocus() == true;
 
         internal bool RdpSurfaceContainsPoint(int x, int y)
             => IsHotkeySurfaceReady && Volatile.Read(ref _hotkeyWindows)?.HitTest(x, y) == true;
@@ -1154,6 +1184,7 @@ namespace SoulLink.Controls
         /// <summary>把全局 RDP 交互设置立即应用到已打开的画面。</summary>
         public void ApplyGlobalSettings()
         {
+            if (Account != null) _freeRdp?.SetScaleMode(Account.RdpScaleMode);
             LookSensitivity = App.Config.Settings.LookSensitivity > 0
                 ? App.Config.Settings.LookSensitivity : AppSettings.DefaultLookSensitivity;
             ToggleHotkey = App.Config.Settings.LockHotkey;
@@ -1257,7 +1288,13 @@ namespace SoulLink.Controls
                 //   至于"谁是前台"，由 ConsolePage 在页面恢复时显式指定
                 //   （见 ConsolePage.IsVisibleChanged 里的 SetForegroundActive(true)），
                 //   本类不再自己推断，避免两处互相打架。
-                if (IsVisible) { InstallMouseHook(); EnsureToggleHotkey(); PrewarmRelativeInput(); }
+                if (IsVisible)
+                {
+                    _freeRdp?.NotifyViewportShown();
+                    InstallMouseHook();
+                    EnsureToggleHotkey();
+                    PrewarmRelativeInput();
+                }
                 else if (!IsVisible)
                 {
                     // 调整保护层时可短暂隐藏画面。自由视角要保留 Raw Input 和原生鼠标拦截。
@@ -1961,6 +1998,11 @@ namespace SoulLink.Controls
         /// <summary>页面重新显示时调用：重新确认可见性并补装钩子。</summary>
         public void OnShown()
         {
+            if (_freeRdp is { } client)
+            {
+                client.NotifyViewportShown();
+                return;
+            }
             try
             {
                 AttachOwnerWindow();
@@ -1985,6 +2027,11 @@ namespace SoulLink.Controls
         /// </summary>
         public void GiveKeyboardFocus()
         {
+            if (UsesFreeRdp)
+            {
+                if (!CaptureOnClick || _pointerCaptured || _captured) ForceKeyboardFocus();
+                return;
+            }
             try
             {
                 if (CaptureOnClick && !_pointerCaptured && !_captured) return;
@@ -2344,7 +2391,15 @@ namespace SoulLink.Controls
         /// <summary>创建 OCX（幂等）。</summary>
         private void EnsureHost()
         {
-            if (_ax != null) return;
+            if (_ax != null)
+            {
+                if (!ReferenceEquals(_host.Child, _ax))
+                {
+                    MountHostForCreation();
+                    _host.Child = _ax;
+                }
+                return;
+            }
 
             Exception? last = null;
             var failures = new List<string>();
@@ -2418,13 +2473,13 @@ namespace SoulLink.Controls
         /// 创建 OCX 前把宿主挂进视觉树并置为可见 —— 这是 CreateControl() 真正创建
         /// ActiveX 窗口的前提条件（见 EnsureHost 里的实测说明）。
         /// </summary>
-        private void MountHostForCreation()
+        private void MountHostForCreation(bool updateLayout = true)
         {
             try
             {
                 if (!Children.Contains(_host)) Children.Add(_host);
                 if (_host.Visibility != Visibility.Visible) _host.Visibility = Visibility.Visible;
-                _host.UpdateLayout();
+                if (updateLayout) _host.UpdateLayout();
             }
             catch { }
         }
@@ -2461,8 +2516,54 @@ namespace SoulLink.Controls
         internal async Task<(bool ok, string message)> ConnectAsync(Account account, AppSettings settings, int sessionId,
             Func<bool>? authorize, RdpSessionOperation.Session? expectedSession)
         {
-            if (!QuickActionPlan.IsAuthorized(authorize)) return (false, "会话授权已变更。");
+            if (_connectionAttempt != null) return (false, "画面正在连接，请稍候。");
+            var attempt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _connectionAttempt = attempt;
+            _connectingFreeRdp = account.RdpBackend == RdpClientBackend.FreeRdp;
+            try { return await ConnectCoreAsync(account, settings, sessionId, authorize, expectedSession); }
+            finally
+            {
+                _connectingFreeRdp = false;
+                _connectionAttempt = null;
+                attempt.TrySetResult();
+            }
+        }
+
+        internal async Task DisconnectForReconnectAsync()
+        {
+            var pending = _connectingFreeRdp ? _connectionAttempt?.Task : null;
+            Disconnect();
+            if (pending != null) await pending;
+        }
+
+        private async Task<(bool ok, string message)> ConnectCoreAsync(Account account, AppSettings settings, int sessionId,
+            Func<bool>? authorize, RdpSessionOperation.Session? expectedSession)
+        {
+            if (_disposed || !QuickActionPlan.IsAuthorized(authorize)) return (false, "会话授权已变更或画面已关闭。");
             var requestedTarget = ModuleMessaging.RdpTarget.From(account);
+            int generation = ConnectionGeneration;
+            if (UsesFreeRdp)
+                return MatchesConnectedTarget(account) && account.RdpBackend == RdpClientBackend.FreeRdp
+                    ? (true, "FreeRDP 已连接。") : (false, "请先重新连接画面。");
+            await _freeRdpClose;
+            if (!await WaitForNativeDisconnectAsync(authorize))
+                return (false, "旧 Windows RDP 画面尚未断开，请稍后重试。");
+            if (_disposed || !QuickActionPlan.IsAuthorized(authorize) || ModuleMessaging.RdpTarget.From(account) != requestedTarget)
+                return (false, "会话授权或连接配置已变更。");
+
+            int? nativeState = ReadNativeConnectionState();
+            if (account.RdpBackend == RdpClientBackend.FreeRdp)
+            {
+                if (generation != ConnectionGeneration) return (false, "FreeRDP 连接已取消。");
+                if (nativeState != 0)
+                    return (false, "请先重新连接画面以切换到 FreeRDP。");
+                if (!FreeRdpAvailableFor(account))
+                    return (false, "请在模块仓库启用 Experimental 和 FreeRDP，或在用户页选择 Windows RDP。");
+                return await ConnectFreeRdpAsync(account, settings, sessionId, requestedTarget, authorize);
+            }
+            if (nativeState != 0 && nativeState != 1)
+                return (false, "Windows RDP 控件正在切换连接状态，请稍候。");
+
             bool lanAgent = AccountScope.IsLanAgentPaired(account);
             string configuredHost = account.RdpHost?.Trim() ?? "";
             bool localSession = RdpSessionOperation.UsesLocalSession(configuredHost, lanAgent);
@@ -2614,7 +2715,7 @@ namespace SoulLink.Controls
             while (sw.ElapsedMilliseconds < 30000)
             {
                 await Task.Delay(300).ConfigureAwait(true);
-                if (_disposed) return (false, "已取消");
+                if (_disposed || connection != _connectionGeneration) return (false, "已取消");
 
                 // 诊断：把扩展断开原因记下来（0 = 没有错误）
                 try
@@ -3705,6 +3806,7 @@ namespace SoulLink.Controls
         /// <summary>断开画面连接（不注销目标会话）。</summary>
         public void Disconnect()
         {
+            if (DisconnectFreeRdp()) return;
             System.Threading.Interlocked.Increment(ref _connectionGeneration);
             _fileDropSession = null;
             ReleaseCapture("断开画面");
@@ -3712,7 +3814,12 @@ namespace SoulLink.Controls
             _ = StopInputAsync();
             try
             {
-                if (_ocx != null && HasNativeConnection) _ocx.Disconnect();
+                if (_ocx != null && ReadNativeConnectionState() != 0)
+                {
+                    // ActiveX may still report Connected after Disconnect() returns.
+                    _nativeDisconnectRequested = true;
+                    _ocx.Disconnect();
+                }
             }
             catch { }
             ConnectionChanged?.Invoke(this, false);
@@ -3734,6 +3841,7 @@ namespace SoulLink.Controls
         {
             if (_disposed) return;
             _disposed = true;
+            DisconnectFreeRdp();
             DetachExperimentalRdp();
             RdpFileDropPortal.SetRegistered(this, false);
             DetachFileDropEvents();
@@ -3759,7 +3867,8 @@ namespace SoulLink.Controls
                 if (_ax != null) { _host.Child = null; _ax.Dispose(); }
             }
             catch { }
-            try { _host.Dispose(); } catch { }
+            if (_freeRdpClose.IsCompleted) DisposeHost();
+            else _ = DisposeHostAfterFreeRdpAsync();
             var ocx = _ocx;
             _ocx = null;
             if (ocx != null && System.Runtime.InteropServices.Marshal.IsComObject(ocx))
@@ -3767,6 +3876,18 @@ namespace SoulLink.Controls
                 try { System.Runtime.InteropServices.Marshal.FinalReleaseComObject(ocx); } catch { }
             }
             _ax = null;
+        }
+
+        private void DisposeHost()
+        {
+            try { _host.Dispose(); } catch { }
+        }
+
+        private async Task DisposeHostAfterFreeRdpAsync()
+        {
+            try { await _freeRdpClose; }
+            catch (Exception ex) { ApplicationLog.Write("RDP", $"FreeRDP 关闭异常 · {ex.GetType().Name}", Account?.UserName); }
+            finally { DisposeHost(); }
         }
     }
 }

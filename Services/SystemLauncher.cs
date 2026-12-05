@@ -188,6 +188,52 @@ namespace SoulLink.Services
             => LaunchGuardedAsync(sessionId, exePath, arguments, workingDir, true, null, ct, null, ownerSid, primary,
                 authorize, bringToForeground, launchMode);
 
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, SemaphoreSlim> RoleLaunchGates = new();
+
+        internal static Task<Result> LaunchRoleBgiAsync(int sessionId, string ownerSid, string exe, string arguments,
+            string directory, bool closeGame, int waitSeconds, Func<bool> authorized, CancellationToken ct)
+        {
+            var target = SessionProgramDispatch.Prepare(sessionId, ownerSid, exe, arguments, directory,
+                SoulLink.Models.ProgramLaunchMode.Explorer);
+            if (string.IsNullOrEmpty(ownerSid) || target == null || !SoulLink.Relay.BgiSessionLaunch.TryExecutable(target.Exe, out _))
+                return Task.FromResult(Result.Fail("角色会话或 BetterGI 路径无效。"));
+            return RunRoleBgiAsync(target, authorized, ct, closeGame, waitSeconds);
+        }
+
+        private static async Task<Result> RunRoleBgiAsync(SoulLink.Relay.SessionProgramLaunch.Request target,
+            Func<bool> authorized, CancellationToken ct, bool closeGame = false, int waitSeconds = 0)
+        {
+            var binding = target.Session;
+            var gate = RoleLaunchGates.GetOrAdd(binding.SessionId, static _ => new SemaphoreSlim(1, 1));
+            if (!await gate.WaitAsync(0, ct).ConfigureAwait(false)) return Result.Fail("该角色正在启动 BetterGI。");
+            try
+            {
+                var relay = RelayClient.FindLiveBySession(binding.SessionId);
+                if (relay == null) return Result.Fail("角色会话代理未在线。");
+                var sid = new System.Security.Principal.SecurityIdentifier(binding.OwnerSid);
+                bool Current() => authorized() && relay.AgentSessionLogon == binding.LogonTime &&
+                    ReferenceEquals(RelayClient.FindLiveBySession(binding.SessionId), relay) &&
+                    SoulLink.Relay.SessionExplorer.Inspect(binding.SessionId) == binding &&
+                    relay.MatchesFileDropPeer(sid, out uint pid) && pid == relay.AgentPid;
+                if (!Current()) return Result.Fail("角色账号或登录会话已变化。");
+                var request = new SoulLink.Relay.SessionExplorer.BgiRequest(binding, target.Exe, target.Arguments, target.WorkingDirectory, true);
+                const string command = SoulLink.Relay.SessionExplorer.BgiCommand;
+                var ready = await relay.SendAsync(new { Cmd = command, RoleBgi = request }, 5000, ct, Current).ConfigureAwait(false);
+                if (ready is not { Ok: true, Info: command })
+                    return Result.Fail(string.IsNullOrWhiteSpace(ready?.Message) ? "角色代理无法准备 BetterGI，请检查代理版本和投送状态。" : ready.Message);
+                var guard = await BgiTaskPreparer.PrepareAsync(binding.SessionId, target.Exe, true, closeGame, waitSeconds, ct, Current).ConfigureAwait(false);
+                if (!guard.Ok) return Result.Fail(guard.Message);
+                var reply = await relay.SendAsync(new { Cmd = command, RoleBgi = request with { CheckOnly = false } },
+                    10000, ct, Current).ConfigureAwait(false);
+                if (reply is not { Ok: true, Info: command, BgiChildPid: > 0 and <= int.MaxValue })
+                    return Result.Fail(string.IsNullOrWhiteSpace(reply?.Message) ? "未收到角色代理的创建回执，请查看目标会话。" : reply.Message);
+                if (relay.AccountId is { Length: > 0 } accountId) BgiRuntimeStatus.ReportLaunchAccepted(accountId, binding.SessionId);
+                return new Result { Ok = true, Pid = (int)reply.BgiChildPid, DispatchRoute = "角色代理",
+                    Message = $"{guard.Message}；角色代理已创建 BetterGI（PID {reply.BgiChildPid}）。" };
+            }
+            finally { gate.Release(); }
+        }
+
         private static async Task<Result> LaunchGuardedAsync(int sessionId, string exePath, string arguments,
             string workingDir, bool interactive, string? bootstrapExe, CancellationToken ct,
             Dictionary<string, string>? env, string expectedOwnerSid, bool verifyPrimary, Func<bool>? authorize,
@@ -212,6 +258,15 @@ namespace SoulLink.Services
                 return Result.Fail("无法确认目标 Windows 桌面或本机程序路径。");
             if (Path.GetFileName(exePath).Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase))
             {
+                if (!verifyPrimary)
+                {
+                    if (!interactive || env is { Count: > 0 } || bootstrapExe != null)
+                        return Result.Fail("角色 BGI 需要本机交互会话。");
+                    var target = desktopProgram ?? SessionProgramDispatch.Prepare(sessionId, expectedOwnerSid, exePath,
+                        arguments, workingDir, SoulLink.Models.ProgramLaunchMode.Explorer);
+                    if (target == null) return Result.Fail("无法确认角色会话或 BetterGI 路径。");
+                    return await RunRoleBgiAsync(target, () => authorize?.Invoke() != false, ct).ConfigureAwait(false);
+                }
                 var guard = await BgiStartGuard.BeforeStartAsync(sessionId, exePath, ct, authorize: authorize).ConfigureAwait(false);
                 if (!guard.Ok) return Result.Fail(guard.Message);
             }

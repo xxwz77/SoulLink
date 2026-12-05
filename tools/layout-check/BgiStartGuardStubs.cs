@@ -1,5 +1,10 @@
 namespace SoulLink.Services;
 
+internal static class BrokerSecurity
+{
+    internal static (int SessionId, string Sid) InspectProcess(int pid) => throw new NotSupportedException();
+}
+
 internal static class BgiLogWatcher
 {
     internal sealed record LogInstance(string LogFile);

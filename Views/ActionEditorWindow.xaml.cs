@@ -129,6 +129,7 @@ namespace SoulLink.Views
                 ExeBox.Text = values.ExePath;
                 WorkingDirectoryBox.Text = values.WorkingDirectory ?? "";
                 DelayBox.Text = values.DelaySeconds.ToString();
+                DesktopBgiHelperCheck.IsChecked = values.UseDesktopBgiHelper;
                 StopBgiCheck.IsChecked = values.StopBgiFirst;
                 CloseGenshinCheck.IsChecked = values.CloseGenshin;
                 StopWaitBox.Text = values.StopWaitSeconds.ToString();
@@ -174,6 +175,7 @@ namespace SoulLink.Views
                 BgiQueueMode = mode,
                 ResumeAfterPreempt = mode == previous.Values.BgiQueueMode && previous.Values.ResumeAfterPreempt,
                 DelaySeconds = int.TryParse(DelayBox.Text, out int delay) ? Math.Max(0, delay) : 0,
+                UseDesktopBgiHelper = DesktopBgiHelperCheck.IsChecked == true,
                 StopBgiFirst = StopBgiCheck.IsChecked == true,
                 CloseGenshin = CloseGenshinCheck.IsChecked == true,
                 StopWaitSeconds = int.TryParse(StopWaitBox.Text, out int wait) ? Math.Max(0, wait) : 2
@@ -475,8 +477,9 @@ namespace SoulLink.Views
             bool batchFile = IsBatchProgram;
             ProgramLaunchPanel.Visibility = local && CurrentKind != ActionKind.Close && CurrentBgiQueueMode == BgiQueueMode.Off
                 ? Visibility.Visible : Visibility.Collapsed;
-            ProgramLaunchBox.Visibility = batchFile ? Visibility.Collapsed : Visibility.Visible;
-            BatchLaunchModeText.Visibility = batchFile ? Visibility.Visible : Visibility.Collapsed;
+            ProgramLaunchBox.Visibility = batchFile || IsBgiProgram ? Visibility.Collapsed : Visibility.Visible;
+            BatchLaunchModeText.Text = IsBgiProgram ? "角色会话代理" : "隐藏 BAT（当前程序为批处理脚本）";
+            BatchLaunchModeText.Visibility = batchFile || IsBgiProgram ? Visibility.Visible : Visibility.Collapsed;
 
             // ★ 自动命名：名称空着或还是上次自动生成的就跟着刷新，
             //   这样"选一条龙 / 选配置组 / 换动作类型"之后名字都会自动变，
@@ -667,6 +670,10 @@ namespace SoulLink.Views
                 ? "默认直接执行。" + FlowNodeCatalog.BgiQueueHint
                 : "默认直接执行。选择本机 BetterGI.exe 的「一条龙」或「配置组」后可开启。";
             BgiQueueCheck.ToolTip = BgiQueueHint.Text;
+            DesktopBgiHelperCheck.Visibility = CloudUpdater.IsDevelopmentBuild && CurrentKind == ActionKind.Launch &&
+                IsBgiProgram
+                && CurrentBgiQueueMode == BgiQueueMode.Off && CurrentLaunchMode == ProgramLaunchMode.Explorer
+                ? Visibility.Visible : Visibility.Collapsed;
             var mode = CurrentBgiQueueMode;
             LegacyBgiPreparation.Visibility = mode == BgiQueueMode.Off ? Visibility.Visible : Visibility.Collapsed;
             ArgsHint.Text = _presetIndex switch
@@ -1035,7 +1042,7 @@ namespace SoulLink.Views
         private bool IsBgiProgram => string.Equals(Path.GetFileName(ExeBox.Text.Trim().Trim('"')), "BetterGI.exe",
             StringComparison.OrdinalIgnoreCase);
 
-        private ProgramLaunchMode CurrentLaunchMode => CurrentKind != ActionKind.Close &&
+        private ProgramLaunchMode CurrentLaunchMode => !IsBgiProgram && CurrentKind != ActionKind.Close &&
             (IsBatchProgram || ProgramLaunchBox.SelectedValue is ProgramLaunchMode.HiddenBat)
                 ? ProgramLaunchMode.HiddenBat : ProgramLaunchMode.Explorer;
 
@@ -1174,6 +1181,7 @@ namespace SoulLink.Views
                 _result.BgiQueueMode = task.BgiQueueMode;
                 _result.ResumeAfterPreempt = task.ResumeAfterPreempt;
                 _result.DelaySeconds = task.DelaySeconds;
+                _result.UseDesktopBgiHelper = task.UseDesktopBgiHelper;
                 _result.StopBgiFirst = task.StopBgiFirst;
                 _result.CloseGenshin = task.CloseGenshin;
                 _result.StopWaitSeconds = task.StopWaitSeconds;

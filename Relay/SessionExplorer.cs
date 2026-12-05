@@ -16,7 +16,7 @@ using SoulLink.Services;
 
 namespace SoulLink.Relay;
 
-internal static class SessionExplorer
+internal static partial class SessionExplorer
 {
     internal const string Command = "sessionExplorerPath";
     internal const string HelperArgument = "--session-explorer-path";
@@ -79,8 +79,13 @@ internal static class SessionExplorer
         var user = new SecurityIdentifier(session.OwnerSid);
         using var ordinary = RdpFileDropProtocol.OpenDesktopToken(user, current.SessionId, primary: true);
         string args = $"\"{executable}\" {mode} {key} {hostPid}";
+        return CreateDesktopChild(ordinary, executable, args, Path.GetDirectoryName(executable), useDesktopEnvironment);
+    }
+
+    private static uint CreateDesktopChild(SafeAccessTokenHandle ordinary, string executable, string args,
+        string? directory, bool useDesktopEnvironment)
+    {
         var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Desktop = "winsta0\\default" };
-        string? directory = Path.GetDirectoryName(executable);
         IntPtr environment = IntPtr.Zero;
         uint flags = 0;
         if (useDesktopEnvironment)
@@ -96,7 +101,7 @@ internal static class SessionExplorer
                     false, flags, environment, directory, ref startup, out var process) &&
                 !CreateProcessWithTokenW(ordinary, 0, executable, new StringBuilder(args), flags, environment,
                     directory, ref startup, out process))
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "无法启动普通权限的会话助手。");
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "无法在目标会话创建普通权限子进程。");
             CloseHandle(process.Thread);
             CloseHandle(process.Process);
             return process.ProcessId;

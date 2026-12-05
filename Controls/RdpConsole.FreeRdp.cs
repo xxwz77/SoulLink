@@ -1,0 +1,215 @@
+using System;
+using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
+using SoulLink.Core;
+using SoulLink.Models;
+using SoulLink.Services;
+
+namespace SoulLink.Controls;
+
+public sealed partial class RdpConsole
+{
+    private IExperimentalRdpRenderClient? _freeRdp;
+    private System.Windows.Forms.Panel? _freeRdpPanel;
+    private CancellationTokenSource? _freeRdpConnect;
+    private Task _freeRdpClose = Task.CompletedTask;
+    private bool _freeRdpHostFullScreen;
+
+    internal bool UsesFreeRdp => _freeRdp != null;
+    internal bool ClosingFreeRdp => !_freeRdpClose.IsCompleted;
+    internal int FreeRdpEffectiveState => _freeRdp?.EffectiveState ?? 0;
+    internal bool FreeRdpHasPresentedFrame => _freeRdp?.HasPresentedFrame == true;
+    internal bool FreeRdpRequestsHardwareDecode => _freeRdp?.HardwareDecodeRequested == true;
+    internal bool FreeRdpHasHardwareDecode => _freeRdp?.HardwareDecodeConfirmed == true;
+    internal int FreeRdpBgiActivity => _freeRdp?.BgiActivity ?? 0;
+    internal RdpRenderMode FreeRdpCurrentMode => _freeRdp?.CurrentMode ?? RdpRenderMode.Normal;
+    internal bool FreeRdpWaitingToApplyStartupMode => _freeRdp?.WaitingToApplyStartupMode == true;
+    internal bool FreeRdpLiveOverride => _freeRdp?.LiveOverride == true;
+    internal RdpRemoteMaskSession.Status FreeRdpRemoteMaskStatus
+        => _freeRdp?.RemoteMaskStatus ?? RdpRemoteMaskSession.Status.Off;
+    internal event Action<RdpConsole>? FreeRdpStateChanged;
+
+    internal void NotifyFreeRdpViewportClick() => _freeRdp?.NotifyViewportClick();
+    internal bool SetFreeRdpMode(RdpRenderMode mode) => _freeRdp?.SetMode(mode) == true;
+    internal void SetFreeRdpTuning(int reducedFrameRate, int bgiIdleSeconds)
+        => _freeRdp?.SetTuning(reducedFrameRate, bgiIdleSeconds);
+
+    internal void SetFreeRdpHostFullScreen(bool fullScreen)
+    {
+        _freeRdpHostFullScreen = fullScreen;
+        _freeRdp?.SetHostFullScreen(fullScreen);
+    }
+
+    private bool FreeRdpCanReceiveFocus => !_disposed && IsVisible && _host.IsVisible
+        && !_hostDisabled && !ShieldLocked && System.Windows.Window.GetWindow(this)?.IsActive == true;
+
+    private bool FreeRdpHasKeyboardFocus()
+    {
+        if (!FreeRdpCanReceiveFocus || _freeRdp is not { InputWindow: var inputWindow } || inputWindow == 0
+            || System.Windows.Window.GetWindow(this) is not { } window) return false;
+        var owner = new System.Windows.Interop.WindowInteropHelper(window).Handle;
+        return new HotkeyWindows(owner, inputWindow).HasFocus();
+    }
+
+    internal static bool FreeRdpAvailableFor(Account? account)
+        => FreeRdpEligibleFor(account) && ExperimentalModule.RenderFeature != null;
+
+    internal static bool FreeRdpEligibleFor(Account? account)
+    {
+        if (account == null || !UsesLocalSession(account)
+            || AppIdentity.Name.Contains("stable", StringComparison.OrdinalIgnoreCase)
+            || AppIdentity.ExeDir.Contains("stable", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        string name = account.UserName.Trim();
+        return name.Length > 0 && name.Equals(account.EffectiveRdpUserName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task<(bool ok, string message)> ConnectFreeRdpAsync(Account account, AppSettings settings, int sessionId,
+        ModuleMessaging.RdpTarget requestedTarget, Func<bool>? authorize)
+    {
+        if (_disposed) return (false, "画面已关闭。");
+        if (_freeRdpConnect != null) return (false, "FreeRDP 正在连接。");
+        var feature = ExperimentalModule.RenderFeature;
+        if (feature == null) return (false, "请在模块仓库安装并启用 FreeRDP 模块。");
+
+        WorkingSetTrim.DeferFor(TimeSpan.FromSeconds(45));
+        var elapsed = Stopwatch.StartNew();
+        var lifetime = new CancellationTokenSource();
+        _freeRdpConnect = lifetime;
+        IExperimentalRdpRenderClient? client = null;
+        bool keepClient = false;
+        string? passwordCipher = account.PasswordCipher;
+        bool ConfigurationMatches() => !_disposed && account.PasswordCipher == passwordCipher
+            && account.RdpBackend == RdpClientBackend.FreeRdp
+            && ModuleMessaging.RdpTarget.From(account) == requestedTarget
+            && QuickActionPlan.IsAuthorized(authorize) && FreeRdpAvailableFor(account)
+            && ReferenceEquals(feature, ExperimentalModule.RenderFeature);
+        try
+        {
+            lifetime.Token.ThrowIfCancellationRequested();
+            string host = account.ResolveHost(sessionId,
+                string.IsNullOrWhiteSpace(account.RdpHost) ? await RdpHostProbe.ProbeAsync(sessionId, null, lifetime.Token) : null);
+            lifetime.Token.ThrowIfCancellationRequested();
+            if (!RdpSessionOperation.IsLocalHost(host) || !ConfigurationMatches())
+                return (false, "账号或连接配置已变更，请重新连接。");
+
+            var password = await Task.Run(() => SecretBox.Unprotect(passwordCipher), lifetime.Token);
+            lifetime.Token.ThrowIfCancellationRequested();
+            if (!ConfigurationMatches())
+                return (false, "账号或连接配置已变更，请重新连接。");
+            if (string.IsNullOrEmpty(password) || password.Contains('\r') || password.Contains('\n'))
+                return (false, "请在该用户的 RDP 设置中填写可用的登录密码。");
+
+            long preparationMilliseconds = elapsed.ElapsedMilliseconds;
+            client = feature.CreateRenderClient();
+            bool hardwareDecode = account.RdpH264HardwareDecode && feature.HasHardwareDecodeClient;
+            _freeRdp = client;
+            client.SetHostFullScreen(_freeRdpHostFullScreen);
+            client.StateChanged += OnFreeRdpStateChanged;
+            var panel = new System.Windows.Forms.Panel
+            {
+                BackColor = System.Drawing.Color.Black,
+                ImeMode = System.Windows.Forms.ImeMode.Disable,
+                TabStop = false
+            };
+            _freeRdpPanel = panel;
+            MountHostForCreation(updateLayout: false);
+            _host.Child = panel;
+            System.Windows.Input.InputMethod.SetIsInputMethodEnabled(_host, false);
+
+            Account = account;
+            CurrentSessionId = sessionId;
+            System.Threading.Interlocked.Increment(ref _connectionGeneration);
+            SetStatus("正在连接 FreeRDP …");
+            FreeRdpStateChanged?.Invoke(this);
+            await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Loaded);
+            lifetime.Token.ThrowIfCancellationRequested();
+            if (!ConfigurationMatches())
+                return (false, "账号或连接配置已变更，请重新连接。");
+            var connection = new RdpRenderConnection(account, host, account.RdpPort is > 0 and <= 65535 ? account.RdpPort : 3389,
+                account.EffectiveRdpUserName, password,
+                Math.Clamp(account.RdpWidth > 0 ? account.RdpWidth : settings.RdpWidth, 200, 8192),
+                Math.Clamp(account.RdpHeight > 0 ? account.RdpHeight : settings.RdpHeight, 200, 8192),
+                account.RdpColorDepth is 8 or 15 or 16 or 24 or 32 ? account.RdpColorDepth : 32,
+                panel.Handle) { HardwareDecode = hardwareDecode };
+            ApplicationLog.Write("RDP", $"FreeRDP 宿主已准备 · 地址和凭据 {preparationMilliseconds} ms · 初始化视口 {elapsed.ElapsedMilliseconds - preparationMilliseconds} ms", account.UserName);
+            bool connected = await client.ConnectAsync(connection, lifetime.Token);
+            if (!connected || !ReferenceEquals(client, _freeRdp) || !ConfigurationMatches()
+                || (account.RdpH264HardwareDecode && feature.HasHardwareDecodeClient) != hardwareDecode)
+            {
+                bool unconfirmedHardware = !connected && hardwareDecode && !client.HardwareDecodeConfirmed;
+                if (unconfirmedHardware) return (false, "未确认 H.264 硬解。可检查 RDP 日志，或关闭硬解后重新连接。");
+                return (false, "FreeRDP 没有完成连接，请检查账号配置后重连。");
+            }
+
+            var state = AccountStateCenter.Get(account.Id);
+            if (state is { HasSession: true, SessionState: "Active" }) CurrentSessionId = state.SessionId;
+            _connectedTarget = requestedTarget;
+            SetStatus("FreeRDP 已连接");
+            ConnectionChanged?.Invoke(this, true);
+            keepClient = true;
+            return (true, "FreeRDP 已连接。");
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, "FreeRDP 连接已取消。");
+        }
+        catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or
+            System.IO.IOException or System.IO.InvalidDataException or UnauthorizedAccessException
+            or System.ComponentModel.Win32Exception or System.Security.Cryptography.CryptographicException)
+        {
+            ApplicationLog.Write("RDP", $"FreeRDP 实验连接失败 · {ex.GetType().Name}", account.UserName);
+            bool unconfirmedHardware = FreeRdpRequestsHardwareDecode && !FreeRdpHasHardwareDecode;
+            if (unconfirmedHardware) return (false, "未确认 H.264 硬解。可检查 RDP 日志，或关闭硬解后重新连接。");
+            return (false, "FreeRDP 未完成连接，请检查模块和账号配置。");
+        }
+        finally
+        {
+            if (!keepClient && client != null && ReferenceEquals(_freeRdp, client)) DisconnectFreeRdp();
+            if (ReferenceEquals(_freeRdpConnect, lifetime)) _freeRdpConnect = null;
+            lifetime.Dispose();
+        }
+    }
+
+    private void OnFreeRdpStateChanged()
+    {
+        FreeRdpStateChanged?.Invoke(this);
+        if (FreeRdpEffectiveState == 0 && _freeRdpConnect == null)
+        {
+            DisconnectFreeRdp();
+            SetStatus("FreeRDP 已断开");
+        }
+    }
+
+    private bool DisconnectFreeRdp()
+    {
+        _freeRdpConnect?.Cancel();
+        if (_freeRdp is not { } client) return _freeRdpConnect != null;
+
+        _freeRdp = null;
+        _connectedTarget = null;
+        System.Threading.Interlocked.Increment(ref _connectionGeneration);
+        client.StateChanged -= OnFreeRdpStateChanged;
+        _freeRdpClose = CloseFreeRdpAsync(client, _freeRdpPanel);
+        _freeRdpPanel = null;
+        FreeRdpStateChanged?.Invoke(this);
+        ConnectionChanged?.Invoke(this, false);
+        return true;
+    }
+
+    private async Task CloseFreeRdpAsync(IExperimentalRdpRenderClient client, System.Windows.Forms.Panel? panel)
+    {
+        try { await client.CloseAsync(); }
+        finally
+        {
+            if (!_disposed && panel != null && ReferenceEquals(_host.Child, panel))
+            {
+                _host.Child = null;
+                _host.ClearValue(System.Windows.Input.InputMethod.IsInputMethodEnabledProperty);
+            }
+            panel?.Dispose();
+        }
+    }
+}

@@ -1,0 +1,264 @@
+using System;
+using System.Globalization;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using SoulLink.Controls;
+using SoulLink.Models;
+using SoulLink.Services;
+
+namespace SoulLink.Views;
+
+public partial class ConsolePage
+{
+    private void RefreshFreeRdpModuleUi()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            if (!Dispatcher.HasShutdownStarted) _ = Dispatcher.InvokeAsync(RefreshFreeRdpModuleUi);
+            return;
+        }
+
+        LoadFreeRdpSettings(_editing?.Account);
+        RefreshFreeRdpViewOps();
+    }
+
+    private void LoadFreeRdpSettings(Account? account)
+    {
+        var wasLoading = _loadingConfig;
+        _loadingConfig = true;
+        try
+        {
+            bool eligible = RdpConsole.FreeRdpEligibleFor(account);
+            bool available = eligible && ExperimentalModule.RenderFeature != null;
+            RdpClientConfigPanel.Visibility = eligible ? Visibility.Visible : Visibility.Collapsed;
+            FreeRdpBackendOption.IsEnabled = available;
+            FreeRdpModuleHint.Visibility = eligible && !available ? Visibility.Visible : Visibility.Collapsed;
+            if (account == null) return;
+
+            SelectByTag(RdpBackendCombo, ((int)account.RdpBackend).ToString());
+            SelectByTag(FreeRdpRenderModeCombo, ((int)account.RdpInitialRenderMode).ToString());
+            FreeRdpHardwareDecodeCheck.Visibility = ExperimentalModule.RenderFeature?.HasHardwareDecodeClient == true
+                ? Visibility.Visible : Visibility.Collapsed;
+            FreeRdpHardwareDecodeCheck.IsChecked = account.RdpH264HardwareDecode;
+            FreeRdpReducedFpsBox.Text = account.RdpReducedFrameRate.ToString(CultureInfo.InvariantCulture);
+            FreeRdpBgiIdleBox.Text = account.RdpBgiIdleSeconds.ToString(CultureInfo.InvariantCulture);
+            UpdateBackendSettingLabels(account.RdpBackend);
+        }
+        finally { _loadingConfig = wasLoading; }
+    }
+
+    private void UpdateBackendSettingLabels(RdpClientBackend backend)
+    {
+        bool freeRdp = backend == RdpClientBackend.FreeRdp;
+        FreeRdpConfigPanel.Visibility = freeRdp && FreeRdpBackendOption.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+        RdpFitScaleOption.Content = freeRdp ? "等比缩放（固定远端分辨率）" : "跟随窗口（自动调整远端分辨率）";
+    }
+
+    private void RdpBackend_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingConfig || _editing is not { } row || !RdpConsole.FreeRdpEligibleFor(row.Account)) return;
+        var backend = (RdpClientBackend)TagOf(RdpBackendCombo, (int)row.Account.RdpBackend);
+        if (backend == RdpClientBackend.FreeRdp && !FreeRdpBackendOption.IsEnabled) return;
+        UpdateBackendSettingLabels(backend);
+        if (backend == row.Account.RdpBackend) return;
+
+        row.Account.RdpBackend = backend;
+        ConfigStore.Save(App.Config);
+        CfgSub.Text = row.Console?.IsConnected == true ? "已自动保存，重新连接画面后切换客户端" : "已自动保存";
+    }
+
+    private void FreeRdpInitialMode_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingConfig || _editing is not { } row || !RdpConsole.FreeRdpAvailableFor(row.Account)) return;
+        var mode = (RdpRenderMode)TagOf(FreeRdpRenderModeCombo, (int)row.Account.RdpInitialRenderMode);
+        if (row.Account.RdpBackend != RdpClientBackend.FreeRdp || mode == row.Account.RdpInitialRenderMode) return;
+
+        row.Account.RdpInitialRenderMode = mode;
+        ConfigStore.Save(App.Config);
+        bool applied = row.Console is { UsesFreeRdp: true } console && console.SetFreeRdpMode(mode);
+        CfgSub.Text = !applied ? "已自动保存，连接画面后生效"
+            : row.Console!.FreeRdpWaitingToApplyStartupMode ? "已自动保存，启动阶段结束后切换模式"
+            : "已自动保存，已发送画面模式切换";
+    }
+
+    private void FreeRdpHardwareDecode_Click(object sender, RoutedEventArgs e)
+    {
+        if (_loadingConfig || _editing is not { } row || !RdpConsole.FreeRdpAvailableFor(row.Account)
+            || row.Account.RdpBackend != RdpClientBackend.FreeRdp
+            || ExperimentalModule.RenderFeature?.HasHardwareDecodeClient != true) return;
+
+        row.Account.RdpH264HardwareDecode = FreeRdpHardwareDecodeCheck.IsChecked == true;
+        ConfigStore.Save(App.Config);
+        CfgSub.Text = row.Console?.IsConnected == true ? "已自动保存，重新连接画面后切换解码方式" : "已自动保存，连接画面时生效";
+    }
+
+    private void FreeRdpTuning_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_loadingConfig || _editing is not { } row || sender is not TextBox box
+            || row.Account.RdpBackend != RdpClientBackend.FreeRdp || !RdpConsole.FreeRdpAvailableFor(row.Account)) return;
+        bool frameRate = ReferenceEquals(box, FreeRdpReducedFpsBox);
+        int lower = frameRate ? 1 : 0;
+        int upper = frameRate ? Account.MaximumRdpReducedFrameRate : Account.MaximumRdpBgiIdleSeconds;
+        if (!int.TryParse(box.Text, NumberStyles.None, CultureInfo.InvariantCulture, out int value)
+            || value < lower || value > upper)
+        {
+            CfgSub.Text = $"请输入 {lower} 至 {upper} 的整数";
+            return;
+        }
+
+        if (frameRate)
+        {
+            if (row.Account.RdpReducedFrameRate == value) return;
+            row.Account.RdpReducedFrameRate = value;
+        }
+        else
+        {
+            if (row.Account.RdpBgiIdleSeconds == value) return;
+            row.Account.RdpBgiIdleSeconds = value;
+        }
+
+        ConfigStore.Save(App.Config);
+        row.Console?.SetFreeRdpTuning(row.Account.RdpReducedFrameRate, row.Account.RdpBgiIdleSeconds);
+        CfgSub.Text = "已自动保存";
+    }
+
+    private void FreeRdpTuning_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        if (_loadingConfig || _editing?.Account is not { } account || sender is not TextBox box) return;
+        bool frameRate = ReferenceEquals(box, FreeRdpReducedFpsBox);
+        string saved = (frameRate ? account.RdpReducedFrameRate : account.RdpBgiIdleSeconds)
+            .ToString(CultureInfo.InvariantCulture);
+        if (box.Text == saved) return;
+        box.Text = saved;
+        CfgSub.Text = "已显示保存的数值";
+    }
+
+    private void OnFreeRdpStateChanged(RdpConsole console)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            if (!Dispatcher.HasShutdownStarted) _ = Dispatcher.InvokeAsync(() => OnFreeRdpStateChanged(console));
+            return;
+        }
+
+        if (ReferenceEquals(_viewing?.Console, console)) RefreshFreeRdpViewOps();
+    }
+
+    private void RefreshFreeRdpViewOps()
+    {
+        var console = _viewing?.Console;
+        bool show = FreeRdpConnectionStatus.Visibility != Visibility.Visible
+            && console is { UsesFreeRdp: true } && RdpConsole.FreeRdpAvailableFor(_viewing?.Account);
+        FreeRdpViewOps.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (!show || console == null) return;
+
+        int state = console.FreeRdpEffectiveState;
+        var mode = _viewing!.Account.RdpInitialRenderMode;
+        if (mode == RdpRenderMode.Pause) mode = RdpRenderMode.Normal;
+        (string label, string detail) = state switch
+        {
+            1 => ("正常", "保持 RDP 图形传输，本地按正常模式提交画面"),
+            2 => ("RDP 已暂停", "远端 RDP 图形传输已暂停，会话仍连接"),
+            3 => ("前台不渲染", "图形传输继续，本地不刷新 RDP 画面"),
+            4 => ($"已降帧·{_viewing?.Account.RdpReducedFrameRate ?? Account.DefaultRdpReducedFrameRate}帧", "图形传输继续，本地按设置的帧率刷新画面"),
+            6 => ("等待远端遮罩", "正在等待远端桌面显示遮罩"),
+            7 => ("等待画面恢复", "正在等待遮罩撤除后的新画面"),
+            _ => ("连接中", "FreeRDP 正在连接或等待画面状态")
+        };
+        if (state is 1 or 4 && !console.FreeRdpHasPresentedFrame)
+            (label, detail) = ("等首帧", "RDP 会话已连接，正在等待第一帧画面");
+        if (mode == RdpRenderMode.Auto)
+        {
+            string activity = (BgiRuntimeStatus.Activity)console.FreeRdpBgiActivity switch
+            {
+                BgiRuntimeStatus.Activity.Idle => "空闲",
+                BgiRuntimeStatus.Activity.Active => "运行中",
+                BgiRuntimeStatus.Activity.Starting => "启动中",
+                _ => "状态未知"
+            };
+            detail += " · 自动模式 · BGI " + activity;
+        }
+        if (console.FreeRdpWaitingToApplyStartupMode)
+            detail += " · 收到画面 10 秒后应用所选模式";
+        if (console.FreeRdpLiveOverride)
+            detail += " · 直播中 · 保持 RDP 图形传输";
+
+        if (console.FreeRdpRequestsHardwareDecode)
+        {
+            bool confirmed = console.FreeRdpHasHardwareDecode;
+            if (state == 1 && console.FreeRdpHasPresentedFrame)
+                label = confirmed ? "正常 · 硬解" : "正常 · 硬解待确认";
+            detail += confirmed ? " · H.264 D3D11VA 硬解已确认" : " · 解码器尚未报告 D3D11VA 确认";
+        }
+
+        switch (console.FreeRdpRemoteMaskStatus)
+        {
+            case RdpRemoteMaskSession.Status.Visible:
+                if (state == 3) label = "远端遮罩已启用";
+                else if (state == 6) label = "等待遮罩画面到达";
+                detail += " · 远端助手已确认遮罩显示";
+                break;
+            case RdpRemoteMaskSession.Status.Waiting:
+                label = "等待远端遮罩";
+                detail += " · 远端遮罩尚未确认显示";
+                break;
+            case RdpRemoteMaskSession.Status.Removing:
+                label = "正在撤除远端遮罩";
+                detail += " · 等待远端确认遮罩已隐藏";
+                break;
+            case RdpRemoteMaskSession.Status.Unavailable:
+                label = state == 7 ? "撤除遮罩未确认" : "远端遮罩未确认";
+                detail += " · 未收到远端遮罩助手的有效确认";
+                break;
+        }
+
+        if (mode == RdpRenderMode.Auto)
+            label = console.FreeRdpWaitingToApplyStartupMode ? "自动 · 启动中" : "自动 · " + label;
+
+        if (FreeRdpStateText.Text != label)
+        {
+            FreeRdpStateText.Text = label;
+            UIElementAutomationPeer.FromElement(FreeRdpStateText)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+        }
+        FreeRdpModeButton.ToolTip = detail + "。点击切换画面模式。";
+        AutomationProperties.SetName(FreeRdpModeButton, detail + "。切换画面模式");
+
+        FreeRdpModeButton.IsEnabled = state != 0;
+        FreeRdpNormalItem.IsChecked = mode == RdpRenderMode.Normal;
+        FreeRdpReducedItem.IsChecked = mode == RdpRenderMode.Reduced;
+        FreeRdpOffItem.IsChecked = mode == RdpRenderMode.Off;
+        FreeRdpAutoItem.IsChecked = mode == RdpRenderMode.Auto;
+    }
+
+    private void FreeRdpMode_Click(object sender, RoutedEventArgs e)
+    {
+        FreeRdpModeMenu.PlacementTarget = FreeRdpModeButton;
+        FreeRdpModeMenu.Placement = PlacementMode.Bottom;
+        FreeRdpModeMenu.IsOpen = true;
+    }
+
+    private void FreeRdpModeItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuItem { Tag: RdpRenderMode mode }) SetFreeRdpToolbarMode(mode);
+    }
+
+    private void SetFreeRdpToolbarMode(RdpRenderMode mode)
+    {
+        var row = _viewing;
+        if (row?.Console is not { UsesFreeRdp: true } console || !RdpConsole.FreeRdpAvailableFor(row.Account)) return;
+        if (!console.SetFreeRdpMode(mode))
+            LogBus.Warn("画面模式未切换", "FreeRDP 画面尚未就绪");
+        else if (row.Account.RdpInitialRenderMode != mode)
+        {
+            row.Account.RdpInitialRenderMode = mode;
+            ConfigStore.Save(App.Config);
+            if (ReferenceEquals(_editing?.Account, row.Account))
+                LoadFreeRdpSettings(row.Account);
+        }
+        RefreshFreeRdpViewOps();
+    }
+}

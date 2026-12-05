@@ -17,7 +17,7 @@ internal static class CommunityModulePackage
     internal const string MinimumHostVersion = "5.4.12";
     internal const string AuthoredMinimumHostVersion = "5.5.4";
     internal const string AuthorProofEntry = "author-signature.json";
-    private const int AuthorProofLimit = 2048;
+    internal const int AuthorProofLimit = 2048;
     internal const string RepositoryPath = "/api/remote/desktop/plugins/";
     internal const int PackageLimit = 32 * 1024 * 1024;
     internal const int ExpandedLimit = 64 * 1024 * 1024;
@@ -34,8 +34,8 @@ internal static class CommunityModulePackage
         ? AuthoredMinimumHostVersion : manifest.UiPlacement == null ? MinimumHostVersion : ModuleUiPlacement.MinimumHostVersion;
 
     internal static bool IsReservedId(string id) => id is "mojan" or "route-update" or "route-upload"
-        or "primary-session-remote" or "miyoushe" or "hoyolab" or "bgi-trusted-update"
-        or "experimental" or "message-subscriptions" or "qq-bot" or "time-calibration" or "rdp-explorer" or "rdp-file-drop"
+        or "primary-session-remote" or "miyoushe" or "hoyolab" or "bgi-trusted-update" or "bgi-anomaly"
+        or "experimental" or "freerdp" or "message-subscriptions" or "qq-bot" or "time-calibration" or "rdp-explorer" or "rdp-file-drop"
         or "notify-bark" or "notify-dingtalk" or "notify-discord-bot" or "notify-discord-webhook" or "notify-email"
         or "notify-feishu" or "notify-gotify" or "notify-meow" or "notify-onebot" or "notify-serverchan"
         or "notify-telegram" or "notify-webhook" or "notify-websocket" or "notify-wechat-clawbot"
@@ -171,7 +171,7 @@ internal static class CommunityModulePackage
         }
     }
 
-    private static AuthorIdentity VerifyAuthor(ZipArchive archive, ZipArchiveEntry proof, string name)
+    internal static AuthorIdentity VerifyAuthor(ZipArchive archive, ZipArchiveEntry proof, string name)
     {
         try
         {

@@ -733,6 +733,7 @@ namespace SoulLink.Services
             public string Nonce { get; set; } = "";
             public string? AppVersion { get; set; }
             public bool StillCapture { get; set; }
+            public uint BgiChildPid { get; set; }
             public bool ProgramLaunch { get; set; }
             public bool BgiSessionLaunchSupported { get; set; }
             public bool BgiSessionRunAsAdminSupported { get; set; }

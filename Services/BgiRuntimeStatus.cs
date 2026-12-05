@@ -16,6 +16,8 @@ namespace SoulLink.Services;
 
 internal static class BgiRuntimeStatus
 {
+    internal enum Activity { Unknown, Idle, Active, Starting }
+
     private const int RefreshIntervalMs = 3000;
     private const int SnapshotLifetimeMs = 10000;
     private const int MaxResponseBytes = 16 * 1024;
@@ -84,6 +86,9 @@ internal static class BgiRuntimeStatus
 
     private static readonly Lock Sync = new();
     private static readonly Dictionary<int, Entry> Entries = new();
+    private static readonly Dictionary<string, (int SessionId, long Until)> PendingLaunches = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, long> ProcessProbeAfter = new(StringComparer.OrdinalIgnoreCase);
+    private const int LaunchStatusWindowMs = 30000;
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
     private static long _lastPruneAt = Environment.TickCount64;
 
@@ -136,6 +141,69 @@ internal static class BgiRuntimeStatus
         lock (Sync)
             return Entries.TryGetValue(target.SessionId, out var entry) && entry.Target == target
                 && Environment.TickCount64 - entry.UpdatedAt <= SnapshotLifetimeMs ? entry.Value : null;
+    }
+
+    internal static Activity ExecutionActivity(AccountState? state)
+    {
+        if (state is not { HasSession: true, Bound: true }
+            || !string.Equals(state.SessionState, "Active", StringComparison.OrdinalIgnoreCase))
+            return Activity.Unknown;
+
+        var runtime = ForDisplay(state);
+        lock (Sync)
+        {
+            if (PendingLaunches.TryGetValue(state.AccountId, out var request))
+            {
+                if (Environment.TickCount64 >= request.Until)
+                    PendingLaunches.Remove(state.AccountId);
+                else if (request.SessionId == state.SessionId)
+                {
+                    if (runtime?.Running != true) return Activity.Starting;
+                    PendingLaunches.Remove(state.AccountId);
+                }
+            }
+        }
+        if (runtime != null) return runtime.Running ? Activity.Active : Activity.Idle;
+        if (!AccountStateCenter.IsSnapshotCurrent) return Activity.Unknown;
+        if (!state.BgiRunning) return Activity.Idle;
+        return BgiLogCenter.CurrentGroupForDisplay(state) != null ? Activity.Active : Activity.Unknown;
+    }
+
+    internal static void ReportLaunchAccepted(string accountId, int sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(accountId) || sessionId <= 0) return;
+        lock (Sync)
+        {
+            long now = Environment.TickCount64;
+            foreach (string expired in PendingLaunches.Where(pair => pair.Value.Until <= now).Select(pair => pair.Key).ToArray())
+                PendingLaunches.Remove(expired);
+            PendingLaunches[accountId] = (sessionId, now + LaunchStatusWindowMs);
+        }
+        AccountStateCenter.Kick(null, "BetterGI 启动请求已接受");
+    }
+
+    internal static void ObserveExternalStartup(AccountState? state)
+    {
+        if (state is not { Bound: true, HasSession: true, BgiRunning: false, SessionState: "Active" }
+            || string.IsNullOrWhiteSpace(state.BgiPath) || string.IsNullOrWhiteSpace(state.AccountId)) return;
+        string accountId = state.AccountId;
+        string path = state.BgiPath;
+        int sessionId = state.SessionId;
+        lock (Sync)
+        {
+            long now = Environment.TickCount64;
+            if (ProcessProbeAfter.TryGetValue(accountId, out long next) && now < next) return;
+            foreach (string expired in ProcessProbeAfter.Where(pair => pair.Value <= now).Select(pair => pair.Key).ToArray())
+                ProcessProbeAfter.Remove(expired);
+            ProcessProbeAfter[accountId] = now + 3000;
+        }
+        _ = Task.Run(() =>
+        {
+            if (BgiTaskPreparer.HasRunningProcess(sessionId, path)
+                && AccountStateCenter.Get(accountId) is { BgiRunning: false, SessionState: "Active" } current
+                && current.SessionId == sessionId && string.Equals(current.BgiPath, path, StringComparison.OrdinalIgnoreCase))
+                ReportLaunchAccepted(accountId, sessionId);
+        });
     }
 
     private static async Task RefreshAsync(Entry entry)

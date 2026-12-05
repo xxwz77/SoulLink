@@ -36,15 +36,18 @@ namespace SoulLink.Views
 
         private readonly List<UserRow> _rows = new List<UserRow>();
         private readonly HashSet<string> _sessionOperations = new(StringComparer.Ordinal);
+        private readonly HashSet<UserRow> _manualReconnects = new();
         private UserRow? _editing;    // 配置页正在编辑的用户
         private UserRow? _viewing;    // 画面页正在显示的用户
         private bool _initialized;
         private bool _logoffInProgress;
         private bool _busyVisible;
+        private string _busyMessage = "正在连接…";
         private OwnedOverlayWindow? _busyOverlayWindow;
         private Border? _busyOverlayContent;
         private TextBlock? _busyText;
         private Button? _busyReconnectButton;
+        private Window? _rdpStateOwner;
         private bool _shieldPendingAfterBusy;
         private System.Windows.Threading.DispatcherTimer? _shieldWatch;
         private RdpConsole? _shieldWatchedConsole;
@@ -65,6 +68,13 @@ namespace SoulLink.Views
         public ConsolePage()
         {
             InitializeComponent();
+            Loaded += (_, _) =>
+            {
+                DesktopPlugins.Changed -= RefreshFreeRdpModuleUi;
+                DesktopPlugins.Changed += RefreshFreeRdpModuleUi;
+                RefreshFreeRdpModuleUi();
+            };
+            Unloaded += (_, _) => DesktopPlugins.Changed -= RefreshFreeRdpModuleUi;
 
             // 全屏热键（均可在「RDP 通用设置」里改）。
             //
@@ -135,52 +145,12 @@ namespace SoulLink.Views
             {
                 if (ReferenceEquals(change.OriginalSource, ViewportScroll)) SyncRdpViewportClips();
             };
-            Loaded += (_, __) => { EnsureBusyOverlayWindow(); EnsureShieldOverlayWindow(); EnsureShieldWatch(); };
+            Loaded += (_, __) => { EnsureShieldOverlayWindow(); EnsureShieldWatch(); };
 
-            // ★ 主窗口最小化时也要藏原生窗口：
-            //   最小化只改窗口状态，WindowsFormsHost 的独立 HWND 不会跟着消失。
-            Loaded += (_, __) =>
-            {
-                var win = Window.GetWindow(this);
-                if (win == null) return;
-                win.StateChanged += (_, __) =>
-                {
-                    if (_changingFullScreenLayout) return;
-                    try
-                    {
-                        bool minimized = win.WindowState == WindowState.Minimized;
-                        if (minimized)
-                        {
-                            CancelRdpEscape();
-                            // 最小化：把原生窗口移到屏幕外（不 SW_HIDE，否则回来是黑屏）。
-                            Debug("窗口最小化 → 隐藏 RDP 原生窗口");
-                            foreach (var t in _tiles)
-                                t.Console?.SetNativeVisible(false);
-                        }
-                        else
-                        {
-                            // ★ 还原/最大化：必须显式恢复，否则窗口永远停在屏幕外
-                            //   —— 这就是"最小化到任务栏再回来，RDP 窗口消失"的原因。
-                            //   走 SyncNativeVisibility 而不是逐格 SetNativeVisible(true)：
-                            //   它只恢复"当前应该显示"的那些画面，不会把隐藏的格子也翻出来。
-                            Dispatcher.BeginInvoke(new Action(() =>
-                            {
-                                try
-                                {
-                                    SyncNativeVisibility();
-                                    // WPF 布局在还原后可能还没跑完，再补一次。
-                                    Dispatcher.BeginInvoke(new Action(SyncNativeVisibility),
-                                        System.Windows.Threading.DispatcherPriority.Loaded);
-                                }
-                                catch { }
-                            }), System.Windows.Threading.DispatcherPriority.Background);
-                        }
-                    }
-                    catch { }
-                };
-            };
+            Loaded += AttachRdpWindowState;
             Unloaded += (_, __) =>
             {
+                DetachRdpWindowState();
                 EnsureFullScreenMenuWatch(false);
                 CancelRdpEscape();
                 _rdpEscapeHook?.Dispose();
@@ -272,6 +242,55 @@ namespace SoulLink.Views
             }
         }
 
+        private void AttachRdpWindowState(object sender, RoutedEventArgs e)
+        {
+            var owner = Window.GetWindow(this);
+            if (owner == null || ReferenceEquals(owner, _rdpStateOwner)) return;
+            DetachRdpWindowState();
+            _rdpStateOwner = owner;
+            owner.StateChanged += OnRdpWindowStateChanged;
+            Microsoft.Win32.SystemEvents.SessionSwitch += OnRdpSessionSwitch;
+        }
+
+        private void DetachRdpWindowState()
+        {
+            if (_rdpStateOwner is not { } owner) return;
+            _rdpStateOwner = null;
+            owner.StateChanged -= OnRdpWindowStateChanged;
+            Microsoft.Win32.SystemEvents.SessionSwitch -= OnRdpSessionSwitch;
+        }
+
+        private void OnRdpWindowStateChanged(object? sender, EventArgs e)
+        {
+            if (_changingFullScreenLayout || _rdpStateOwner == null) return;
+            if (_rdpStateOwner.WindowState == WindowState.Minimized)
+            {
+                CancelRdpEscape();
+                foreach (var tile in _tiles) tile.Console?.SetNativeVisible(false);
+                return;
+            }
+
+            QueueRdpViewportRestore();
+        }
+
+        private void OnRdpSessionSwitch(object? sender, Microsoft.Win32.SessionSwitchEventArgs e)
+        {
+            if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock) QueueRdpViewportRestore();
+        }
+
+        private void QueueRdpViewportRestore()
+        {
+            if (Dispatcher.HasShutdownStarted) return;
+            _ = Dispatcher.InvokeAsync(() =>
+            {
+                if (_rdpStateOwner is not { IsVisible: true, WindowState: not WindowState.Minimized }
+                    || _pageHidden || !ViewPage.IsVisible) return;
+                SyncNativeVisibility();
+                foreach (var tile in _tiles)
+                    if (tile.Chrome.IsVisible && tile.Console is { UsesFreeRdp: true } console) console.OnShown();
+            }, System.Windows.Threading.DispatcherPriority.Loaded);
+        }
+
         /// <summary>
         /// 让连接遮罩严格铺满画面视口。
         /// Popup 的内容不会自动跟随 PlacementTarget 伸缩，必须手动同步宽高，
@@ -315,13 +334,13 @@ namespace SoulLink.Views
 
         private void SyncBusyOverlaySize()
         {
+            if (UseInlineConnectionStatus || _busyOverlayWindow?.IsRequested != true) return;
             try
             {
                 double w = ViewportHost.ActualWidth;
                 double h = ViewportHost.ActualHeight;
                 if (w <= 0 || h <= 0) return;
 
-                EnsureBusyOverlayWindow();
                 if (_busyOverlayContent != null)
                 {
                     _busyOverlayContent.Width = w;
@@ -1568,6 +1587,7 @@ namespace SoulLink.Views
         private void RenderTabs()
         {
             BtnLogoff.Visibility = RdpConsole.UsesLocalSession(_viewing?.Account) ? Visibility.Visible : Visibility.Collapsed;
+            RefreshFreeRdpViewOps();
 
             // 只为「打开过」的用户显示页签，没打开的不占位。
             // 顺序跟随画面流式布局的顺序，保证"标签顺序 == 双列里的顺序"。
@@ -1582,9 +1602,13 @@ namespace SoulLink.Views
                 return ia.CompareTo(ib);
             });
 
-            _configChip ??= MakeChip("配置", null);
-            var chips = new List<Button>(opened.Count + 1) { _configChip };
-            var selectedChip = _configChip;
+            if (_configChip == null)
+            {
+                _configChip = MakeChip("配置", null);
+                ConfigChipHost.Content = _configChip;
+            }
+            var chips = new List<Button>(opened.Count);
+            Button selectedChip = _configChip;
             foreach (var row in opened)
             {
                 var caption = row.Account.Caption;
@@ -1599,6 +1623,8 @@ namespace SoulLink.Views
                 if (ReferenceEquals(_viewing, row)) selectedChip = chip;
             }
 
+            UpdateChipAppearance(_configChip, ReferenceEquals(_configChip, selectedChip));
+            TabScroll.Visibility = chips.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
             var focusedChip = Keyboard.FocusedElement as Button;
             for (int i = TabBar.Children.Count - 1; i >= 0; i--)
             {
@@ -1618,12 +1644,57 @@ namespace SoulLink.Views
             if (!ReferenceEquals(_selectedChip, selectedChip))
             {
                 _selectedChip = selectedChip;
-                Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    if (ReferenceEquals(_selectedChip, selectedChip) && selectedChip.IsVisible)
-                        selectedChip.BringIntoView();
-                }), System.Windows.Threading.DispatcherPriority.Loaded);
+                if (TabBar.Children.Contains(selectedChip)) QueueTabIntoView(selectedChip);
             }
+        }
+
+        private void QueueTabIntoView(Button chip)
+        {
+            _ = Dispatcher.InvokeAsync(() =>
+            {
+                if (chip.IsVisible && TabBar.Children.Contains(chip) &&
+                    (ReferenceEquals(_selectedChip, chip) || chip.IsKeyboardFocusWithin))
+                    chip.BringIntoView();
+            }, System.Windows.Threading.DispatcherPriority.Loaded);
+        }
+
+        private void TabScroll_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+        {
+            if (e.NewFocus is Button chip && TabBar.Children.Contains(chip)) QueueTabIntoView(chip);
+        }
+
+        private void TabScroll_ScrollChanged(object sender, ScrollChangedEventArgs e)
+        {
+            if (e.ViewportWidthChange == 0) return;
+            var chip = Keyboard.FocusedElement is Button focused && TabBar.Children.Contains(focused) ? focused : _selectedChip;
+            if (chip != null && TabBar.Children.Contains(chip)) QueueTabIntoView(chip);
+        }
+
+        private void TabScroll_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+        {
+            var target = Math.Clamp(TabScroll.HorizontalOffset - e.Delta * 0.4, 0, TabScroll.ScrollableWidth);
+            if (Math.Abs(target - TabScroll.HorizontalOffset) < 0.1) return;
+            TabScroll.ScrollToHorizontalOffset(target);
+            e.Handled = true;
+        }
+
+        private void TabScroll_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (Keyboard.Modifiers != ModifierKeys.None || Keyboard.FocusedElement is not Button chip) return;
+            int index = TabBar.Children.IndexOf(chip);
+            if (index < 0) return;
+            int next = e.Key switch
+            {
+                Key.Left => index - 1,
+                Key.Right => index + 1,
+                Key.Home => 0,
+                Key.End => TabBar.Children.Count - 1,
+                _ => TabBar.Children.Count
+            };
+            if (next >= 0 && next < TabBar.Children.Count)
+                e.Handled = TabBar.Children[next].Focus();
+            else if (e.Key == Key.Left && _configChip != null)
+                e.Handled = _configChip.Focus();
         }
 
         private static void UpdateChipAppearance(Button chip, bool selected)
@@ -1808,14 +1879,20 @@ namespace SoulLink.Views
             RdpSessionOperation.Session? expectedSession = null)
         {
             if (row.Console == null) return (false, "Console 未初始化");
-            SetBusyVisible(true);
-            _busyText!.Text = "正在连接 " + row.Account.Caption + " …";
+            if (ReferenceEquals(row, _viewing)) SetBusyVisible(true, "正在连接 " + row.Account.Caption + " …");
 
             try
             {
                 int sessionId = 0;
                 if (RdpConsole.UsesLocalSession(row.Account))
-                    sessionId = authorize != null ? expectedSession?.Id ?? 0 : await WaitForLocalRdpSessionAsync(row);
+                {
+                    if (authorize != null)
+                        sessionId = expectedSession?.Id ?? 0;
+                    else if (row.Account.RdpBackend == RdpClientBackend.FreeRdp)
+                        sessionId = AccountStateCenter.Get(row.Account.Id)?.SessionId ?? 0;
+                    else
+                        sessionId = await WaitForLocalRdpSessionAsync(row);
+                }
                 var (ok, msg) = await row.Console.ConnectAsync(row.Account, App.Config.Settings, sessionId, authorize, expectedSession);
                 // ★ T12：连接成功后请求一次延迟工作集回收（10s 静置后由 TickHub 执行，
                 //   仅整理本机宿主，重复调用只前移计时）。
@@ -1827,16 +1904,17 @@ namespace SoulLink.Views
                     _shieldPendingAfterBusy = true;
                     SetShieldReleased(false);
                 }
-                SetBusyVisible(!ok);
-                if (!ok) _busyText!.Text = msg;
-                if (ReferenceEquals(row, _viewing)) UpdateShield();
+                if (ReferenceEquals(row, _viewing))
+                {
+                    SetBusyVisible(!ok, msg);
+                    UpdateShield();
+                }
                 RenderTabs();
                 return (ok, string.IsNullOrWhiteSpace(msg) ? (ok ? "画面已连接。" : "连接未建立。") : msg);
             }
             catch (Exception ex)
             {
-                _busyText!.Text = "连接出错：" + ex.Message;
-                ShowBusyError();
+                if (ReferenceEquals(row, _viewing)) ShowBusyError("连接出错：" + ex.Message);
                 App.AppendErrorLog("ConsolePage.Connect", ex);
                 return (false, "异常：" + ex.Message);
             }
@@ -1853,7 +1931,8 @@ namespace SoulLink.Views
             if (session != null) return session.Id;
 
             // 本地登录后会话可能尚未登记。等候一小段时间，再让 RDP 使用保存的凭据登录。
-            _busyText!.Text = "等待用户「" + row.Account.Caption + "」的会话就绪…";
+            if (ReferenceEquals(row, _viewing))
+                SetNativeBusyMessage("等待用户「" + row.Account.Caption + "」的会话就绪…");
             Debug("会话暂未出现，开始轮询等待（最多 15 秒）");
             for (int i = 0; i < 15; i++)
             {
@@ -1870,29 +1949,64 @@ namespace SoulLink.Views
                 }
                 catch { }
             }
-            _busyText!.Text = "用户「" + row.Account.Caption + "」当前未登录，正在尝试用保存的凭据登录…";
+            if (ReferenceEquals(row, _viewing))
+                SetNativeBusyMessage("用户「" + row.Account.Caption + "」当前未登录，正在尝试用保存的凭据登录…");
             Debug("等待 15 秒后仍无会话，走 RDP 自动登录流程");
             return 0;
         }
 
-        private void SetBusyVisible(bool visible)
+        private bool UseInlineConnectionStatus => _viewing is { } row &&
+            (row.Account.RdpBackend == RdpClientBackend.FreeRdp || row.Console is { UsesFreeRdp: true } or { ClosingFreeRdp: true });
+
+        private void SetNativeBusyMessage(string message)
         {
-            if (visible) SyncBusyOverlaySize();   // 显示前再对一次，避免用了旧尺寸
+            _busyMessage = message;
+            if (_busyText != null) _busyText.Text = message;
+        }
+
+        private void SetBusyVisible(bool visible, string? message = null)
+        {
             _busyVisible = visible;
-            var owner = Window.GetWindow(this);
-            EnsureBusyOverlayWindow();
-            bool show = visible && ViewPage.Visibility == Visibility.Visible
-                && owner != null && owner.IsVisible && owner.WindowState != WindowState.Minimized;
-            if (show && _busyOverlayWindow != null)
+            if (!visible) _busyMessage = "正在连接…";
+            else if (message != null) _busyMessage = message;
+            bool inline = UseInlineConnectionStatus;
+            bool showInline = visible && inline;
+            var inlineVisibility = showInline ? Visibility.Visible : Visibility.Collapsed;
+            if (FreeRdpConnectionStatus.Visibility != inlineVisibility)
             {
-                _busyOverlayWindow.ShowOverlay(OverlayAnchorWidth(), OverlayAnchorHeight());
-                // 动画随后显示，必须主动恢复导航的兄弟浮层层级。
+                FreeRdpConnectionStatus.Visibility = inlineVisibility;
+                RefreshFreeRdpViewOps();
+            }
+            if (showInline && FreeRdpConnectionStatus.Text != _busyMessage)
+            {
+                FreeRdpConnectionStatus.Text = _busyMessage;
+                System.Windows.Automation.Peers.UIElementAutomationPeer.FromElement(FreeRdpConnectionStatus)
+                    ?.RaiseAutomationEvent(System.Windows.Automation.Peers.AutomationEvents.LiveRegionChanged);
+            }
+            else if (!showInline)
+            {
+                FreeRdpConnectionStatus.Text = string.Empty;
+            }
+            if (inline)
+            {
+                if (_busyOverlayWindow?.IsRequested == true) _busyOverlayWindow.RequestHideOverlay();
+            }
+            else if (visible && ViewPage.Visibility == Visibility.Visible
+                && Window.GetWindow(this) is { IsVisible: true, WindowState: not WindowState.Minimized })
+            {
+                EnsureBusyOverlayWindow();
+                SetNativeBusyMessage(_busyMessage);
+                SyncBusyOverlaySize();
+                _busyOverlayWindow?.ShowOverlay(OverlayAnchorWidth(), OverlayAnchorHeight());
                 MainWindowRef?.BringNavigationToFront();
             }
-            else _busyOverlayWindow?.HideOverlay();
+            else if (_busyOverlayWindow?.IsRequested == true)
+            {
+                _busyOverlayWindow.HideOverlay();
+            }
             if (!visible)
             {
-                _busyReconnectButton!.Visibility = Visibility.Collapsed;
+                if (_busyReconnectButton != null) _busyReconnectButton.Visibility = Visibility.Collapsed;
                 // 启动动画结束就是保护层接管输入的时刻。先同步请求显示，
                 // 再等 Loaded 布局校准，不能等下一次切页或偶发的生命周期事件。
                 if (_shieldPendingAfterBusy && _viewing != null)
@@ -1942,22 +2056,14 @@ namespace SoulLink.Views
         /// 连接失败时把遮罩变成「错误态」：允许退出、给一个重连按钮。
         /// 否则用户会卡在全黑画面上不知道发生了什么。
         /// </summary>
-        private void ShowBusyError()
+        private void ShowBusyError(string message)
         {
-            SetBusyVisible(true);
-            _busyReconnectButton!.Visibility = Visibility.Visible;
-            SetBusyVisible(true);
+            SetBusyVisible(true, message);
+            if (!UseInlineConnectionStatus && _busyReconnectButton != null)
+                _busyReconnectButton.Visibility = Visibility.Visible;
         }
 
-        private async void BtnBusyReconnect_Click(object sender, RoutedEventArgs e)
-        {
-            _busyReconnectButton!.Visibility = Visibility.Collapsed;
-            _busyText!.Text = "正在重试…";
-            var row = _viewing;
-            if (row == null) return;
-            try { row.Console?.Disconnect(); } catch { }
-            await ConnectAsync(row);
-        }
+        private async void BtnBusyReconnect_Click(object sender, RoutedEventArgs e) => await ReconnectViewedAsync();
 
         // ── 用户列表 ─────────────────────────────────────────────────────────
 
@@ -2331,6 +2437,11 @@ namespace SoulLink.Views
                 Note = src.Note,
                 RdpHost = src.RdpHost,
                 RdpPort = src.RdpPort,
+                RdpBackend = src.RdpBackend,
+                RdpInitialRenderMode = src.RdpInitialRenderMode,
+                RdpH264HardwareDecode = src.RdpH264HardwareDecode,
+                RdpReducedFrameRate = src.RdpReducedFrameRate,
+                RdpBgiIdleSeconds = src.RdpBgiIdleSeconds,
                 RdpUserName = src.RdpUserName,
                 IconBase64 = src.IconBase64,
                 RdpWidth = src.RdpWidth,
@@ -2458,6 +2569,7 @@ namespace SoulLink.Views
             var a = row.Account;
             CfgTitle.Text = a.Caption;
             CfgSub.Text = "用户 " + a.UserName;
+            LoadFreeRdpSettings(a);
 
             // 从通用设置切回用户配置时，恢复所有输入框
             NameBox.IsEnabled = true;
@@ -2631,6 +2743,8 @@ namespace SoulLink.Views
             GlobalSettingsChanged -= OnGlobalSettingsChanged;
             GlobalSettingsChanged += OnGlobalSettingsChanged;
             var c = new RdpConsole();
+            c.SetFreeRdpHostFullScreen(_isFullScreen);
+            c.FreeRdpStateChanged += OnFreeRdpStateChanged;
             c.InputActivity += (_, t) =>
                 Dispatcher.InvokeAsync(() =>
                 {
@@ -2797,8 +2911,8 @@ namespace SoulLink.Views
 
         // ── 画面工具栏 ───────────────────────────────────────────────────────
 
-        // Explicit RDP game-mode control; the per-console hotkey remains an independent escape hatch.
-        private void BtnGameMode_Click(object sender, RoutedEventArgs e)
+        // Full-screen viewers can also switch between pointer mode and free look from their menu.
+        private void BtnFullScreenGameMode_Click(object sender, RoutedEventArgs e)
         {
             var console = _viewing?.Console;
             if (console == null) { LogBus.Warn("自由视角", "先打开一个用户画面"); return; }
@@ -2810,16 +2924,13 @@ namespace SoulLink.Views
         {
             string hk = _viewing?.Console?.ToggleHotkey ?? "Ctrl+Alt+Q";
             string modeText = mode == ConsoleInputMode.FreeLook ? "退出游戏模式" : "游戏模式";
-            if (BtnGameModeLabel != null) BtnGameModeLabel.Text = modeText;
             if (BtnFullScreenGameMode != null) BtnFullScreenGameMode.Content = modeText;
             bool relativeReady = _viewing?.Console?.IsConnected == true && _viewing?.Console?.Input?.Relay.IsConnected == true;
             bool modeEnabled = mode == ConsoleInputMode.FreeLook || relativeReady;
-            if (BtnGameMode != null) BtnGameMode.IsEnabled = modeEnabled;
             if (BtnFullScreenGameMode != null) BtnFullScreenGameMode.IsEnabled = modeEnabled;
             string modeTip = mode == ConsoleInputMode.FreeLook
                 ? "退出自由视角（也可按 " + hk + "）"
                 : relativeReady ? "进入自由视角（" + hk + " 也可切换）" : "相对输入未就绪；等待注入就绪后可进入";
-            if (BtnGameMode != null) BtnGameMode.ToolTip = modeTip;
             if (BtnFullScreenGameMode != null) BtnFullScreenGameMode.ToolTip = modeTip;
             if (mode == ConsoleInputMode.FreeLook)
             {
@@ -2844,8 +2955,6 @@ namespace SoulLink.Views
                 UpdateInputIndicator(false);
             }
         }
-
-        private void BtnSens_Click(object sender, RoutedEventArgs e) => ShowGeneralSettings();
 
         /// <summary>构造/同步期间屏蔽工具栏灵敏度滑块的写回，避免把默认值覆盖掉已保存的设置。</summary>
         private bool _suppressSensSave;
@@ -2896,12 +3005,27 @@ namespace SoulLink.Views
                 ApplyHotkeyToVisualTree(VisualTreeHelper.GetChild(root, i), hotkey);
         }
 
-        private async void BtnReconnect_Click(object sender, RoutedEventArgs e)
+        private async void BtnReconnect_Click(object sender, RoutedEventArgs e) => await ReconnectViewedAsync();
+
+        private async Task ReconnectViewedAsync()
         {
             var row = _viewing;
-            if (row == null) return;
-            try { row.Console?.Disconnect(); } catch { }
-            await ConnectAsync(row);
+            if (row?.Console is not { } console || !_manualReconnects.Add(row)) return;
+            try
+            {
+                SetBusyVisible(true, "正在重连…");
+                if (!UseInlineConnectionStatus && _busyReconnectButton != null)
+                    _busyReconnectButton.Visibility = Visibility.Collapsed;
+                await console.DisconnectForReconnectAsync();
+                if (ReferenceEquals(row, _viewing) && ReferenceEquals(console, row.Console))
+                    await ConnectAsync(row);
+            }
+            catch (Exception ex)
+            {
+                ApplicationLog.Write("RDP", $"画面重连失败 · {ex.GetType().Name}", row.Account.UserName);
+                if (ReferenceEquals(row, _viewing)) ShowBusyError("画面重连失败，请重试。");
+            }
+            finally { _manualReconnects.Remove(row); }
         }
 
         /// <summary>
@@ -3190,7 +3314,7 @@ namespace SoulLink.Views
                 if (kind == FlowRunner.SessionOpKind.Reconnect)
                 {
                     if (!Allowed()) return (false, "会话授权已变更。");
-                    row.Console?.Disconnect();
+                    if (row.Console is { } console) await console.DisconnectForReconnectAsync();
                 }
                 var connected = await ConnectOnUiAsync(row, Allowed, session);
                 if (!connected.ok) return connected;
@@ -3212,6 +3336,7 @@ namespace SoulLink.Views
 
         public void DisposeConsoles()
         {
+            DetachRdpWindowState();
             foreach (var r in _rows) { try { r.Console?.Dispose(); } catch { } }
             _rows.Clear();
             foreach (var t in _tiles.ToList())

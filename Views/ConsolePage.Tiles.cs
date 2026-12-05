@@ -123,6 +123,14 @@ namespace SoulLink.Views
             // ★ 这条路径现在是保护层唯一的解锁入口：
             //   RDP 宿主窗口被 EnableWindow(FALSE) 之后，鼠标消息在系统层面
             //   就不再投递给它，而是落到这层 Border 上。
+            // A locked native host sends its first click to the WPF tile instead of SDL.
+            chrome.PreviewMouseDown += (_, e) =>
+            {
+                if (!console.UsesFreeRdp || !console.IsVisible) return;
+                var point = e.GetPosition(console);
+                if (point.X >= 0 && point.Y >= 0 && point.X < console.ActualWidth && point.Y < console.ActualHeight)
+                    console.NotifyFreeRdpViewportClick();
+            };
             chrome.MouseLeftButtonUp += (_, e) =>
             {
                 // 点击格子 = 一次完成「切焦点 + 解锁」。
@@ -362,6 +370,7 @@ namespace SoulLink.Views
             {
                 _changingFullScreenLayout = false;
                 foreach (var console in consoles) console.EndFullScreenViewportChange();
+                foreach (var row in _rows) row.Console?.SetFreeRdpHostFullScreen(_isFullScreen);
             }
 
             SyncBusyOverlaySize();

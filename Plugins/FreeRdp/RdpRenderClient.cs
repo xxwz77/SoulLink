@@ -1,0 +1,785 @@
+using System;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+using SoulLink.Models;
+using SoulLink.Services;
+
+namespace SoulLink.Plugins.FreeRdp;
+
+internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
+{
+    private const string BundleName = "SoulLink.Experimental.RdpRenderClient.zip";
+    private const string HardwareBundleName = "SoulLink.Experimental.RdpHardwareDecodeClient.zip";
+    private const string HardwareProofEnvironment = "SOULLINK_RDP_D3D11VA_EVENT";
+    internal const long StartupRenderDelayMilliseconds = 10000;
+    private const string StateProperty = "SoulLink.Dev.Rdp.State.v1";
+    private const string ModeProperty = "SoulLink.Dev.Rdp.Mode.v1";
+    private const string ReadyProperty = "SoulLink.Dev.Rdp.Ready.v1";
+    private const string FirstFrameProperty = "SoulLink.Dev.Rdp.FirstFrame.v1";
+    private const string ReceivedFramesProperty = "SoulLink.Dev.Rdp.ReceivedFrames.v1";
+    private const string PresentedFramesProperty = "SoulLink.Dev.Rdp.PresentedFrames.v1";
+    private const string UploadedBytesProperty = "SoulLink.Dev.Rdp.UploadedBytes.v1";
+    private const string ProtocolProperty = "SoulLink.Dev.Rdp.Protocol.v1";
+    private const string RemoteMaskWantedProperty = "SoulLink.Dev.Rdp.RemoteMaskWanted.v1";
+    private const string RemoteMaskProtocolProperty = "SoulLink.Dev.Rdp.RemoteMaskProtocol.v1";
+    private const uint WmClose = 0x0010;
+    private static readonly uint ActivityMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.BgiActivity.v1");
+    private static readonly uint ModeMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.RenderMode.v1");
+    private static readonly uint ScaleMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.ScaleMode.v1");
+    private static readonly uint ViewShownMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.ViewShown.v1");
+    private static readonly uint ReducedFpsMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.ReducedFps.v1");
+    private static readonly uint HostFullScreenMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.HostFullscreen.v1");
+    private static readonly uint ViewportClickMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.ViewportClick.v1");
+    private static readonly uint FocusInputMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.FocusInput.v1");
+    private static readonly uint RemoteMaskGateMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.RemoteMaskGate.v1");
+    private static readonly uint RemoteMaskMarkerMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.RemoteMaskMarker.v1");
+    private static readonly uint RemoteMaskSuppressMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.RemoteMaskSuppress.v1");
+    private readonly int _token = RandomNumberGenerator.GetInt32(1, int.MaxValue);
+    private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private EventWaitHandle? _hardwareProofEvent;
+    private IDisposable? _tick;
+    private Process? _process;
+    private SafeFileHandle? _job;
+    private string? _directory;
+    private CancellationTokenSource? _launchCancellation;
+    private Task<bool>? _launchTask;
+    private Task? _processExit;
+    private Task _directoryCleanup = Task.CompletedTask;
+    private string _accountId = "";
+    private Account? _account;
+    private string _sessionName = "";
+    private nint _parent;
+    private nint _window;
+    private long? _idleSince;
+    private bool _closing;
+    private Task? _closeTask;
+    private RdpRenderMode _mode;
+    private RdpRenderMode? _startupRenderMode;
+    private long? _firstGraphicsAt;
+    private FreeRdpMaskLease? _remoteMask;
+    private MaskGate? _sentMaskGate;
+    private RdpRemoteMaskSession.Marker? _sentMaskMarker;
+    private bool _pendingMaskSuppression;
+    private RelayClient? _liveRelay;
+    private Task<bool?>? _liveProbe;
+    private long _nextLiveProbeAt;
+    private long _liveStatusExpiresAt;
+    private bool _directLive;
+    private bool _pendingMode;
+    private int _scaleMode;
+    private bool _pendingScale;
+    private int _reducedFrameRate;
+    private int _bgiIdleSeconds;
+    private bool _pendingReducedFps;
+    private bool _pendingViewportShown;
+    private bool _hostFullScreen;
+    private bool _pendingHostFullScreen;
+    private long _startupAt;
+    private bool _firstFrameLogged;
+    private bool _rendererLogged;
+    private long? _viewportShownAt;
+    private bool _waitingForFrameLogged;
+    private bool _reconnecting;
+    private long _lastMetricsAt;
+    private RenderMetrics _lastMetrics;
+
+    private readonly record struct RenderMetrics(long ReceivedFrames, long PresentedFrames, long UploadedBytes);
+    private enum MaskGate { Disabled, Waiting, Visible, Gone }
+
+    internal static bool IsPackaged => typeof(RdpRenderClient).Assembly.GetManifestResourceInfo(BundleName) != null;
+    internal static bool IsHardwarePackaged => typeof(RdpRenderClient).Assembly.GetManifestResourceInfo(HardwareBundleName) != null;
+    public event Action? StateChanged;
+    internal event Action? Closed;
+    public int EffectiveState { get; private set; }
+    public bool HasPresentedFrame { get; private set; }
+    public bool HardwareDecodeRequested { get; private set; }
+    public bool HardwareDecodeConfirmed { get; private set; }
+    public int BgiActivity { get; private set; }
+    public RdpRenderMode CurrentMode { get; private set; }
+    public bool WaitingToApplyStartupMode => _startupRenderMode.HasValue;
+    public bool LiveOverride { get; private set; }
+    public RdpRemoteMaskSession.Status RemoteMaskStatus { get; private set; }
+    public nint InputWindow => _window;
+
+    public async Task<bool> ConnectAsync(RdpRenderConnection connection, CancellationToken cancellationToken)
+    {
+        if (_closing) return false;
+        _parent = connection.Parent;
+        _accountId = connection.Account.Id;
+        _account = connection.Account;
+        _sessionName = connection.Account.UserName;
+        HardwareDecodeRequested = connection.HardwareDecode;
+        _startupRenderMode = connection.Account.RdpInitialRenderMode is RdpRenderMode.Pause
+            ? RdpRenderMode.Normal : connection.Account.RdpInitialRenderMode;
+        _mode = RdpRenderMode.Normal;
+        if (FreeRdpMaskLease.IsAvailable && _sessionName.Trim().Equals("A2", StringComparison.OrdinalIgnoreCase))
+            _remoteMask = new FreeRdpMaskLease(_sessionName.Trim());
+        _scaleMode = NormalizeScaleMode(connection.Account.RdpScaleMode);
+        _reducedFrameRate = connection.Account.RdpReducedFrameRate;
+        _bgiIdleSeconds = connection.Account.RdpBgiIdleSeconds;
+        CurrentMode = _mode;
+        _startupAt = Environment.TickCount64;
+        var elapsed = Stopwatch.StartNew();
+        using var launchCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _launchCancellation = launchCancellation;
+        try
+        {
+            _launchTask = LaunchAsync(connection, elapsed, launchCancellation.Token);
+            if (!await _launchTask) return false;
+        }
+        finally
+        {
+            _launchCancellation = null;
+        }
+
+        if (_closing || _process is not { } process) return false;
+        _tick = TickHub.Register("Experimental.RdpRender", 1, Tick);
+        Tick();
+        try
+        {
+            if (!await _ready.Task.WaitAsync(TimeSpan.FromSeconds(25), cancellationToken)) return false;
+        }
+        catch (TimeoutException)
+        {
+            ApplicationLog.Write("RDP", $"FreeRDP 等待连接超时 · 启动共 {elapsed.ElapsedMilliseconds} ms · 已挂载子窗口 {_window != 0}", _sessionName);
+            throw;
+        }
+        ApplicationLog.Write("RDP", $"FreeRDP 会话已连接，启动共 {elapsed.ElapsedMilliseconds} ms", _sessionName);
+        return !_closing && ReferenceEquals(process, _process);
+    }
+
+    private async Task<bool> LaunchAsync(RdpRenderConnection connection, Stopwatch elapsed, CancellationToken cancellationToken)
+    {
+        var certificateSha256 = await Task.Run(LocalRdpCertificate.ReadSha256, cancellationToken);
+        var certificateMilliseconds = elapsed.ElapsedMilliseconds;
+        string bundle = HardwareDecodeRequested ? HardwareBundleName : BundleName;
+        _directory = await Task.Run(() => ExtractClient(bundle, cancellationToken), cancellationToken);
+        var preparationMilliseconds = elapsed.ElapsedMilliseconds;
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_closing || !IsWindow(_parent))
+            return false;
+
+        var start = PrepareStart(connection, out _hardwareProofEvent);
+        bool clipboard = connection.Account.RdpRedirectClipboard;
+        var launched = await Task.Run(() => StartClient(start, connection, certificateSha256, clipboard), cancellationToken);
+
+        _process = launched.Process;
+        _job = launched.Job;
+        _processExit = _process.WaitForExitAsync();
+        _ = ObserveExitAsync(_process, _processExit);
+        ApplicationLog.Write("RDP",
+            $"FreeRDP 已启动 · 核对证书 {certificateMilliseconds} ms · 解包 {preparationMilliseconds - certificateMilliseconds} ms · 进程启动和参数传递 {elapsed.ElapsedMilliseconds - preparationMilliseconds} ms", _sessionName);
+        cancellationToken.ThrowIfCancellationRequested();
+        return !_closing && IsWindow(_parent);
+    }
+
+    public bool SetMode(RdpRenderMode mode)
+    {
+        if (_closing || !Enum.IsDefined(mode) || (mode == RdpRenderMode.Pause && ReadProperty(ProtocolProperty) == 1))
+            return false;
+        if (WaitingToApplyStartupMode)
+        {
+            _startupRenderMode = mode;
+            return true;
+        }
+        if (!LiveOverride && !Post(ModeMessage, (int)mode)) return false;
+        _mode = mode;
+        return true;
+    }
+
+    public void SetTuning(int reducedFrameRate, int bgiIdleSeconds)
+    {
+        _bgiIdleSeconds = bgiIdleSeconds;
+        if (_reducedFrameRate == reducedFrameRate) return;
+        _reducedFrameRate = reducedFrameRate;
+        _pendingReducedFps = !Post(ReducedFpsMessage, _reducedFrameRate);
+        StateChanged?.Invoke();
+    }
+
+    public void SetScaleMode(int mode)
+    {
+        int scale = NormalizeScaleMode(mode);
+        if (_scaleMode == scale) return;
+        _scaleMode = scale;
+        _pendingScale = !Post(ScaleMessage, scale);
+    }
+
+    private static int NormalizeScaleMode(int mode) => mode is 0 or 2 ? mode : 1;
+
+    public void NotifyViewportShown()
+    {
+        if (!_closing)
+        {
+            _viewportShownAt ??= Environment.TickCount64;
+            _pendingViewportShown = !Post(ViewShownMessage, 1);
+        }
+    }
+
+    public void NotifyViewportClick()
+    {
+        if (!_closing) _ = Post(ViewportClickMessage, 1);
+    }
+
+    public void RequestInputFocus()
+    {
+        if (!_closing) _ = Post(FocusInputMessage, 1);
+    }
+
+    public void SetHostFullScreen(bool fullScreen)
+    {
+        if (_closing || _hostFullScreen == fullScreen) return;
+        _hostFullScreen = fullScreen;
+        _pendingHostFullScreen = !Post(HostFullScreenMessage, fullScreen ? 1 : 0);
+    }
+
+    public Task CloseAsync() => _closeTask ??= CloseCoreAsync();
+
+    private async Task CloseCoreAsync()
+    {
+        _closing = true;
+        _launchCancellation?.Cancel();
+        _tick?.Dispose();
+        _tick = null;
+        _ready.TrySetResult(false);
+        await Task.Yield();
+        if (_remoteMask != null && !await _remoteMask.StopAsync())
+            ApplicationLog.Write("RDP", "关闭 FreeRDP 时未能确认远端遮罩已隐藏", _sessionName);
+        if (_launchTask is { } launch)
+        {
+            try { await launch; }
+            catch (Exception) when (launch.IsCanceled || launch.IsFaulted) { }
+        }
+        CloseHardwareProofEvent();
+        if (_process is { } process && _processExit is { } exit)
+        {
+            // The window may not exist while TLS or session negotiation is in progress.
+            nint window = FindWindow(process.Id, _parent);
+            if (window != nint.Zero && PostMessage(window, WmClose, nint.Zero, nint.Zero))
+            {
+                try { await exit.WaitAsync(TimeSpan.FromSeconds(1)); }
+                catch (TimeoutException) { ApplicationLog.Write("RDP", "FreeRDP 未在 1 秒内响应关闭请求，开始回收客户端进程", _sessionName); }
+            }
+
+            CloseJob();
+            try { await exit.WaitAsync(TimeSpan.FromSeconds(2)); }
+            catch (TimeoutException)
+            {
+                ApplicationLog.Write("RDP", "FreeRDP 正在等待客户端进程退出", _sessionName);
+                await exit;
+            }
+            CompleteExit(process);
+        }
+        await CleanupDirectoryAsync();
+        NotifyClosed();
+    }
+
+    private void CloseJob()
+    {
+        _job?.Dispose();
+        _job = null;
+    }
+
+    private void CloseHardwareProofEvent()
+    {
+        _hardwareProofEvent?.Dispose();
+        _hardwareProofEvent = null;
+    }
+
+    private ProcessStartInfo PrepareStart(RdpRenderConnection connection, out EventWaitHandle? proofEvent)
+    {
+        var start = new ProcessStartInfo(Path.Combine(_directory!, "sdl-freerdp.exe"))
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            StandardInputEncoding = new UTF8Encoding(false),
+            WorkingDirectory = _directory!
+        };
+        start.ArgumentList.Add("/args-from:stdin");
+        start.Environment["SOULLINK_RDP_CONTROL_TOKEN"] = _token.ToString(CultureInfo.InvariantCulture);
+        start.Environment["SOULLINK_RDP_PARENT_HWND"] = _parent.ToInt64().ToString(CultureInfo.InvariantCulture);
+        start.Environment["SOULLINK_RDP_KEYBOARD_HOOK_MODE"] = Math.Clamp(connection.Account.RdpKeyboardHookMode, 0, 2).ToString(CultureInfo.InvariantCulture);
+        start.Environment["SOULLINK_RDP_SCALE_MODE"] = _scaleMode.ToString(CultureInfo.InvariantCulture);
+        start.Environment["SOULLINK_RDP_RENDER_MODE"] = ((int)_mode).ToString(CultureInfo.InvariantCulture);
+        start.Environment.Remove("SOULLINK_RDP_BACKGROUND_MASK");
+        start.Environment["SOULLINK_RDP_REMOTE_MASK_GATE"] = _remoteMask != null ? "1" : "0";
+        start.Environment["SOULLINK_RDP_REDUCED_FPS"] = _reducedFrameRate.ToString(CultureInfo.InvariantCulture);
+        // Hardware video decoding and the embedded window renderer use separate devices.
+        start.Environment["SDL_RENDER_DRIVER"] = "opengl,direct3d11";
+        start.Environment.Remove("SOULLINK_RDP_REQUIRE_D3D11VA");
+        start.Environment.Remove(HardwareProofEnvironment);
+        proofEvent = null;
+        if (HardwareDecodeRequested)
+        {
+            string proofName = $@"Local\SoulLink.Dev.Rdp.D3D11VA.{Guid.NewGuid():N}";
+            proofEvent = new EventWaitHandle(false, EventResetMode.ManualReset, proofName);
+            start.Environment[HardwareProofEnvironment] = proofName;
+            start.Environment["SOULLINK_RDP_REQUIRE_D3D11VA"] = "1";
+            start.Environment["FREERDP_HWCTX_TYPE"] = "d3d11va";
+
+        }
+        return start;
+    }
+
+    private static (Process Process, SafeFileHandle Job) StartClient(ProcessStartInfo start, RdpRenderConnection connection,
+        string certificateSha256, bool clipboard)
+    {
+        var job = RdpClientJob.Create();
+        var process = new Process { StartInfo = start };
+        bool started = false;
+        bool assigned = false;
+        try
+        {
+            if (!process.Start()) throw new InvalidOperationException("无法启动 FreeRDP 客户端。");
+            started = true;
+            var host = connection.Host.Contains(':') ? $"[{connection.Host}]" : connection.Host;
+            using var arguments = process.StandardInput;
+            RdpClientJob.Assign(job, process);
+            assigned = true;
+            arguments.WriteLine($"/cert:fingerprint:sha256:{certificateSha256},deny");
+            arguments.WriteLine($"/v:{host}:{connection.Port}");
+            arguments.WriteLine($"/u:{connection.User}");
+            arguments.WriteLine($"/w:{connection.Width}");
+            arguments.WriteLine($"/h:{connection.Height}");
+            arguments.WriteLine($"/bpp:{(connection.HardwareDecode ? 32 : connection.ColorDepth)}");
+            arguments.WriteLine("/t:SoulLink FreeRDP");
+            arguments.WriteLine("/network:lan");
+            arguments.WriteLine("/kbd:unicode:off");
+            if (!clipboard) arguments.WriteLine("-clipboard");
+            arguments.WriteLine("/log-level:ERROR");
+            if (connection.HardwareDecode) arguments.WriteLine("/gfx:AVC420");
+            arguments.WriteLine($"/p:{connection.Password}");
+            return (process, job);
+        }
+        catch
+        {
+            job.Dispose();
+            try
+            {
+                // If assignment failed, only the process just started by this host needs to be stopped.
+                if (started && !assigned && !process.HasExited) process.Kill();
+                if (started) process.WaitForExit();
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                ApplicationLog.Write("RDP", $"FreeRDP 启动失败后的进程回收未完成 · {ex.GetType().Name}", connection.Account.UserName);
+            }
+            finally { process.Dispose(); }
+            throw;
+        }
+    }
+
+    private async Task ObserveExitAsync(Process process, Task exit)
+    {
+        await exit;
+        CompleteExit(process);
+        if (_remoteMask != null && !await _remoteMask.StopAsync())
+            ApplicationLog.Write("RDP", "FreeRDP 进程已退出，远端遮罩未确认隐藏", _sessionName);
+        await CleanupDirectoryAsync();
+        NotifyClosed();
+    }
+
+    private void CompleteExit(Process process)
+    {
+        if (!ReferenceEquals(_process, process)) return;
+        _tick?.Dispose();
+        _tick = null;
+        _process = null;
+        _processExit = null;
+        CloseJob();
+        _window = nint.Zero;
+        ApplicationLog.Write("RDP", $"FreeRDP 客户端已退出 · {process.ExitCode}", _sessionName);
+        process.Dispose();
+        _ready.TrySetResult(false);
+        CloseHardwareProofEvent();
+        EffectiveState = 0;
+        HasPresentedFrame = false;
+        HardwareDecodeConfirmed = false;
+        StateChanged?.Invoke();
+    }
+
+    private void NotifyClosed()
+    {
+        var closed = Closed;
+        Closed = null;
+        closed?.Invoke();
+    }
+
+    private void Tick()
+    {
+        if (_closing || _process is not { } process || process.HasExited) return;
+        nint window = FindWindow(process.Id, _parent);
+        if (window != _window)
+        {
+            _window = window;
+            _pendingMode = true;
+            _pendingMaskSuppression = true;
+            _pendingScale = true;
+            _pendingReducedFps = true;
+            _pendingHostFullScreen = true;
+            _sentMaskGate = null;
+            _sentMaskMarker = null;
+            _lastMetrics = default;
+            _lastMetricsAt = Environment.TickCount64;
+        }
+
+        bool liveChanged = UpdateLiveOverride();
+        var effectiveMode = LiveOverride && !WaitingToApplyStartupMode ? RdpRenderMode.Off : _mode;
+        if (_pendingMaskSuppression && Post(RemoteMaskSuppressMessage, LiveOverride ? 1 : 0))
+            _pendingMaskSuppression = false;
+        if (_pendingMode && Post(ModeMessage, (int)effectiveMode)) _pendingMode = false;
+        if (_pendingScale && Post(ScaleMessage, _scaleMode)) _pendingScale = false;
+        if (_pendingReducedFps && Post(ReducedFpsMessage, _reducedFrameRate)) _pendingReducedFps = false;
+        if (_pendingHostFullScreen && Post(HostFullScreenMessage, _hostFullScreen ? 1 : 0)) _pendingHostFullScreen = false;
+        if (_pendingViewportShown && Post(ViewShownMessage, 1)) _pendingViewportShown = false;
+
+        var (activity, shouldPause) = ReadBgiActivity();
+        var activityForClient = activity switch
+        {
+            BgiRuntimeStatus.Activity.Idle when !shouldPause => BgiRuntimeStatus.Activity.Unknown,
+            BgiRuntimeStatus.Activity.Starting => BgiRuntimeStatus.Activity.Active,
+            _ => activity
+        };
+        _ = Post(ActivityMessage, (int)activityForClient);
+        int state = ReadProperty(ReadyProperty) == 1 ? ReadProperty(StateProperty) : 0;
+        if (EffectiveState > 0 && (state == 0) != _reconnecting)
+        {
+            _reconnecting = state == 0;
+            ApplicationLog.Write("RDP", _reconnecting ? "FreeRDP 客户端仍在运行，等待会话重新就绪"
+                : "FreeRDP 会话重新就绪", _sessionName);
+        }
+        bool firstFrame = state > 0 && ReadProperty(FirstFrameProperty) == 1;
+        bool startupModeApplied = ApplyStartupMode(state, firstFrame);
+        var maskStatus = UpdateRemoteMask(state);
+        bool hardwareConfirmed = HardwareDecodeConfirmed || _hardwareProofEvent?.WaitOne(0) == true;
+        if (hardwareConfirmed && !HardwareDecodeConfirmed)
+        {
+            CloseHardwareProofEvent();
+            ApplicationLog.Write("RDP", "FreeRDP 已确认 H.264 通过 D3D11VA 解码", _sessionName);
+        }
+        if (firstFrame && !_rendererLogged && ReadProperty("SoulLink.Dev.Rdp.Renderer.v1") is > 0 and var renderer)
+        {
+            _rendererLogged = true;
+            string backend = renderer switch { 1 => "Direct3D 11", 2 => "OpenGL", 3 => "Direct3D 12", 4 => "Software", _ => "Other" };
+            ApplicationLog.Write("RDP", $"FreeRDP 窗口呈现使用 {backend}", _sessionName);
+        }
+        if (firstFrame && !_firstFrameLogged)
+        {
+            _firstFrameLogged = true;
+            ApplicationLog.Write("RDP", $"FreeRDP 首帧已呈现，距启动 {Environment.TickCount64 - _startupAt} ms", _sessionName);
+        }
+        if (!firstFrame && !_waitingForFrameLogged && !_firstFrameLogged && state is (1 or 4)
+            && _viewportShownAt is { } shownAt && Environment.TickCount64 - shownAt >= 5000
+            && IsWindowVisible(_parent) && !IsIconic(GetAncestor(_parent, 2)))
+        {
+            _waitingForFrameLogged = true;
+            ApplicationLog.Write("RDP", $"FreeRDP 会话已连接，视口仍在等待首帧 · 已收图形更新 {ReadCounter(ReceivedFramesProperty)} · 本地提交 {ReadCounter(PresentedFramesProperty)}", _sessionName);
+        }
+        int mode = ReadProperty(ModeProperty) - 1;
+        var currentMode = mode is >= 0 and <= 4 ? (RdpRenderMode)mode : _mode;
+        int displayedState = _reconnecting ? EffectiveState : state;
+        bool routeChanged = displayedState != EffectiveState || currentMode != CurrentMode;
+        if (liveChanged || startupModeApplied || routeChanged || firstFrame != HasPresentedFrame || (int)activity != BgiActivity
+            || maskStatus != RemoteMaskStatus
+            || hardwareConfirmed != HardwareDecodeConfirmed)
+        {
+            if (routeChanged)
+            {
+                _lastMetricsAt = Environment.TickCount64;
+                _lastMetrics = ReadRenderMetrics();
+                ApplicationLog.Write("RDP", $"FreeRDP 客户端 · 画面状态 {displayedState} · 模式 {currentMode}", _sessionName);
+            }
+            EffectiveState = displayedState;
+            HasPresentedFrame = firstFrame;
+            HardwareDecodeConfirmed = hardwareConfirmed;
+            BgiActivity = (int)activity;
+            CurrentMode = currentMode;
+            RemoteMaskStatus = maskStatus;
+            StateChanged?.Invoke();
+        }
+        if (state == 0) return;
+        _ready.TrySetResult(true);
+
+        RecordRenderMetrics();
+    }
+
+    private bool UpdateLiveOverride()
+    {
+        int sessionId = AccountStateCenter.Get(_accountId)?.SessionId ?? 0;
+        long now = Environment.TickCount64;
+        var relay = sessionId > 0 && _account is { } account
+            ? RelayClient.FindLiveForAccount(account, sessionId, out _) : null;
+        if (relay?.IsRemoteControlEnabled != true) relay = null;
+        if (!ReferenceEquals(relay, _liveRelay))
+        {
+            _liveRelay = relay;
+            _liveProbe = null;
+            _directLive = false;
+            _nextLiveProbeAt = 0;
+        }
+        if (_liveProbe is { IsCompleted: true } probe)
+        {
+            if (probe.IsCompletedSuccessfully && probe.Result is { } directLive)
+            {
+                _directLive = directLive;
+                _liveStatusExpiresAt = now + 5000;
+            }
+            _liveProbe = null;
+        }
+        if (relay != null && _liveProbe == null && now >= _nextLiveProbeAt)
+        {
+            _nextLiveProbeAt = now + 1000;
+            _liveProbe = Task.Run(() => ReadLiveViewersAsync(relay, sessionId));
+        }
+        bool live = sessionId > 0 && (RdpLiveDemand.HasViewers(_accountId, sessionId)
+            || _directLive && now < _liveStatusExpiresAt);
+        if (live == LiveOverride) return false;
+        LiveOverride = live;
+        _pendingMode = true;
+        _pendingMaskSuppression = true;
+        ApplicationLog.Write("RDP", live ? "直播开始，已申请切换至停止本机渲染"
+            : "直播结束，已申请恢复所选画面模式", _sessionName);
+        return true;
+    }
+
+    private static async Task<bool?> ReadLiveViewersAsync(RelayClient relay, int sessionId)
+    {
+        var reply = await relay.RecordStatusAsync().ConfigureAwait(false);
+        if (reply is not { Ok: true } || reply.SessionId != sessionId) return null;
+        foreach (string field in reply.Message.Split('|'))
+            if (field.StartsWith("viewers=", StringComparison.Ordinal)
+                && int.TryParse(field.AsSpan("viewers=".Length), NumberStyles.None, CultureInfo.InvariantCulture, out int count))
+                return count > 0;
+        return null;
+    }
+
+    private RdpRemoteMaskSession.Status UpdateRemoteMask(int state)
+    {
+        bool maskMode = !LiveOverride && state > 0 && !WaitingToApplyStartupMode
+            && _mode is (RdpRenderMode.Off or RdpRenderMode.Auto);
+        bool wanted = maskMode && ReadProperty(RemoteMaskWantedProperty) == 1;
+        bool supported = _remoteMask != null && ReadProperty(RemoteMaskProtocolProperty) == 2;
+        RdpRemoteMaskSession.Marker? marker = null;
+        var status = _remoteMask?.Update(wanted && supported, AccountStateCenter.Get(_accountId)?.SessionId ?? 0,
+            out marker) ?? RdpRemoteMaskSession.Status.Off;
+        if (status == RdpRemoteMaskSession.Status.Off && maskMode && !supported && (wanted || _mode == RdpRenderMode.Off))
+            status = RdpRemoteMaskSession.Status.Unavailable;
+
+        var gate = !supported ? MaskGate.Disabled : status switch
+        {
+            RdpRemoteMaskSession.Status.Off => MaskGate.Gone,
+            RdpRemoteMaskSession.Status.Unavailable => MaskGate.Disabled,
+            _ => MaskGate.Waiting
+        };
+        if (status == RdpRemoteMaskSession.Status.Visible && supported)
+        {
+            if (marker is not { X: >= 0 and <= ushort.MaxValue, Y: >= 0 and <= ushort.MaxValue })
+            {
+                status = RdpRemoteMaskSession.Status.Unavailable;
+                gate = MaskGate.Disabled;
+            }
+            else
+            {
+                long packed = (ushort)marker.X | ((long)marker.Y << 16) | ((long)marker.Nonce << 32);
+                if (marker == _sentMaskMarker || Post(RemoteMaskMarkerMessage, (nint)packed))
+                {
+                    _sentMaskMarker = marker;
+                    gate = MaskGate.Visible;
+                }
+            }
+        }
+        else
+        {
+            _sentMaskMarker = null;
+        }
+        if ((gate != _sentMaskGate || gate == MaskGate.Visible && state != 3)
+            && Post(RemoteMaskGateMessage, (int)gate))
+            _sentMaskGate = gate;
+        if (status != RemoteMaskStatus)
+            ApplicationLog.Write("RDP", $"远端遮罩状态 {status}", _sessionName);
+        return status;
+    }
+
+    private bool ApplyStartupMode(int state, bool firstFrame)
+    {
+        if (_startupRenderMode is not { } mode || state == 0) return false;
+        long now = Environment.TickCount64;
+        if (_firstGraphicsAt == null)
+        {
+            if (!firstFrame && ReadCounter(ReceivedFramesProperty) == 0) return false;
+            _firstGraphicsAt = now;
+        }
+        if (now - _firstGraphicsAt.Value < StartupRenderDelayMilliseconds
+            || !Post(ModeMessage, (int)(LiveOverride ? RdpRenderMode.Off : mode)))
+            return false;
+        _mode = mode;
+        _startupRenderMode = null;
+        ApplicationLog.Write("RDP", $"FreeRDP 启动期结束，已应用画面模式 {mode}", _sessionName);
+        return true;
+    }
+
+    private (BgiRuntimeStatus.Activity Activity, bool ShouldPause) ReadBgiActivity()
+    {
+        var state = AccountStateCenter.Get(_accountId);
+        BgiRuntimeStatus.RefreshVisible(state);
+        var activity = BgiRuntimeStatus.ExecutionActivity(state);
+        if (_mode == RdpRenderMode.Auto && activity == BgiRuntimeStatus.Activity.Idle)
+            BgiRuntimeStatus.ObserveExternalStartup(state);
+        if (activity != BgiRuntimeStatus.Activity.Idle)
+        {
+            _idleSince = null;
+            return (activity, false);
+        }
+
+        long now = Environment.TickCount64;
+        _idleSince ??= now;
+        return (activity, now - _idleSince >= _bgiIdleSeconds * 1000L);
+    }
+
+    private void RecordRenderMetrics()
+    {
+        long now = Environment.TickCount64;
+        long interval = now - _lastMetricsAt;
+        if (interval < 10000) return;
+
+        var metrics = ReadRenderMetrics();
+        var previous = _lastMetrics;
+        _lastMetricsAt = now;
+        _lastMetrics = metrics;
+        if (metrics == previous || metrics.ReceivedFrames < previous.ReceivedFrames
+            || metrics.PresentedFrames < previous.PresentedFrames || metrics.UploadedBytes < previous.UploadedBytes)
+            return;
+
+        double seconds = interval / 1000.0;
+        ApplicationLog.Write("RDP", FormattableString.Invariant(
+            $"FreeRDP 画面 {CurrentMode} · 图形更新 {(metrics.ReceivedFrames - previous.ReceivedFrames) / seconds:F1}/s · 本地提交 {(metrics.PresentedFrames - previous.PresentedFrames) / seconds:F1}/s · 纹理上传 {(metrics.UploadedBytes - previous.UploadedBytes) / (seconds * 1048576):F2} MiB/s"),
+            _sessionName);
+    }
+
+    private RenderMetrics ReadRenderMetrics() => new(ReadCounter(ReceivedFramesProperty),
+        ReadCounter(PresentedFramesProperty), ReadCounter(UploadedBytesProperty));
+
+    private long ReadCounter(string property)
+        => _window == nint.Zero ? 0 : GetProp(_window, property).ToInt64();
+
+    private int ReadProperty(string property)
+        => _window == nint.Zero ? 0 : (int)GetProp(_window, property);
+
+    private bool Post(uint message, nint value)
+        => message != 0 && _window != nint.Zero && _process is { } process
+           && GetWindowThreadProcessId(_window, out uint pid) != 0 && pid == process.Id
+           && PostMessage(_window, message, value, (nint)_token);
+
+    private static nint FindWindow(int pid, nint parent)
+    {
+        if (!IsWindow(parent)) return nint.Zero;
+        nint result = nint.Zero;
+        EnumChildWindows(parent, (window, _) =>
+        {
+            if (GetWindowThreadProcessId(window, out uint owner) == 0 || owner != pid
+                || GetProp(window, ModeProperty) == nint.Zero)
+                return true;
+            result = window;
+            return false;
+        }, nint.Zero);
+        return result;
+    }
+
+    private static string ExtractClient(string bundle, CancellationToken cancellationToken)
+    {
+        using var archive = typeof(RdpRenderClient).Assembly.GetManifestResourceStream(bundle)
+            ?? throw new InvalidOperationException("当前模块缺少 FreeRDP 客户端。");
+        var directory = Directory.CreateTempSubdirectory("SoulLink-RdpRender-").FullName;
+        try
+        {
+            using var zip = new ZipArchive(archive, ZipArchiveMode.Read);
+            foreach (var file in zip.Entries)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var name = file.Name;
+                if (name.Length == 0 || name != file.FullName || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
+                    || Path.GetExtension(name) is not (".exe" or ".dll" or ".txt"))
+                    throw new InvalidDataException("FreeRDP 客户端包含无效文件。");
+                file.ExtractToFile(Path.Combine(directory, name));
+            }
+            if (!File.Exists(Path.Combine(directory, "sdl-freerdp.exe")))
+                throw new InvalidDataException("FreeRDP 客户端缺少可执行文件。");
+            return directory;
+        }
+        catch
+        {
+            TryDeleteDirectory(directory);
+            throw;
+        }
+    }
+
+    private Task CleanupDirectoryAsync()
+    {
+        if (_directory is not { } directory) return _directoryCleanup;
+        _directory = null;
+        return _directoryCleanup = Task.Run(() =>
+        {
+            if (!TryDeleteDirectory(directory))
+                ApplicationLog.Write("RDP", "FreeRDP 临时目录清理失败", _sessionName);
+        });
+    }
+
+    private static bool TryDeleteDirectory(string directory)
+    {
+        if (Path.GetDirectoryName(directory) != Path.TrimEndingDirectorySeparator(Path.GetTempPath())
+            || !Path.GetFileName(directory).StartsWith("SoulLink-RdpRender-", StringComparison.Ordinal))
+            return false;
+        try
+        {
+            Directory.Delete(directory, recursive: true);
+            return true;
+        }
+        catch (DirectoryNotFoundException) { return true; }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return false;
+    }
+
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private delegate bool EnumWindowsCallback(nint window, nint data);
+
+    [DllImport("user32.dll", EntryPoint = "RegisterWindowMessageW", CharSet = CharSet.Unicode)]
+    private static extern uint RegisterWindowMessage(string name);
+
+    [DllImport("user32.dll", EntryPoint = "GetPropW", CharSet = CharSet.Unicode)]
+    private static extern nint GetProp(nint window, string name);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(nint window, out uint processId);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindow(nint window);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(nint window);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsIconic(nint window);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetAncestor(nint window, uint flags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumChildWindows(nint window, EnumWindowsCallback callback, nint data);
+
+    [DllImport("user32.dll", EntryPoint = "PostMessageW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostMessage(nint window, uint message, nint wParam, nint lParam);
+}

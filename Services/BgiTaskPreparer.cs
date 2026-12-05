@@ -121,12 +121,23 @@ namespace SoulLink.Services
             return list;
         }
 
+        private static void KillOwnedProcess(Process process, int sessionId)
+        {
+            // Hold the process object across the PID-based token lookup.
+            _ = process.SafeHandle;
+            var binding = SoulLink.Relay.SessionExplorer.InspectLoggedOn(sessionId);
+            var identity = BrokerSecurity.InspectProcess(process.Id);
+            if (binding == null || identity.SessionId != sessionId || identity.Sid != binding.OwnerSid)
+                throw new InvalidOperationException("无法核对要关闭的进程与目标登录账号。");
+            process.Kill();
+        }
+
         /// <summary>结束该会话里所有同名进程。</summary>
         private static void KillAllInSession(string name, int sessionId)
         {
             foreach (var p in FindProcessesInSession(name, sessionId))
             {
-                try { p.Kill(); } catch { }
+                try { KillOwnedProcess(p, sessionId); } catch { }
                 finally { try { p.Dispose(); } catch { } }
             }
         }
@@ -512,7 +523,7 @@ namespace SoulLink.Services
                         catch { continue; }
                         if (!actual.Equals(wanted, StringComparison.OrdinalIgnoreCase)) continue;
                     }
-                    try { p.Kill(); } catch { }
+                    try { KillOwnedProcess(p, sessionId); } catch { }
                 }
                 catch { }
                 finally { try { p.Dispose(); } catch { } }

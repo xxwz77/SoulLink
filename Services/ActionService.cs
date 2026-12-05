@@ -431,7 +431,7 @@ namespace SoulLink.Services
             }
 
             DesktopBgiLaunch.Route? desktopBgi = null;
-            if (desktopSavedAction && launchMode == ProgramLaunchMode.Explorer && workingDirectory.Length == 0)
+            if (action.UseDesktopBgiHelper && desktopSavedAction && launchMode == ProgramLaunchMode.Explorer && workingDirectory.Length == 0)
             {
                 var prepared = await DesktopBgiLaunch.PrepareAsync(action, cfg, ct).ConfigureAwait(false);
                 if (prepared.Error != null) return prepared.Error;
@@ -508,6 +508,8 @@ namespace SoulLink.Services
                     var (ok, message) = await BgiQueueDispatcher.SubmitQuickActionAsync(target.Session.Id,
                         target.ExpectedOwnerSid, target.IsPrimaryQuickAction, action.ExePath, oneDragon, groups, ct, target.Authorize)
                         .ConfigureAwait(false);
+                    if (ok && !target.IsPrimaryQuickAction)
+                        BgiRuntimeStatus.ReportLaunchAccepted(target.Account.Id, target.Session.Id);
                     return ok ? ExecResult.Success(message) : ExecResult.Fail(message);
                 }
                 return await SubmitBgiTasksAsync(target.Session.Id, action.ExePath, oneDragon, groups, ct)
@@ -520,7 +522,18 @@ namespace SoulLink.Services
             // ★ 执行前清场：一条龙 / 配置组必须从"BGI 空闲"状态启动，
             //   否则会被"已有任务在跑"挡住。只在**打开**类动作上做，
             //   且只影响目标会话。
-            if (action.Kind == ActionKind.Launch && action.StopBgiFirst)
+            if (!target.IsPrimaryQuickAction && desktopBgi == null
+                && (action.Kind == ActionKind.Restart || action.Kind == ActionKind.Launch && action.StopBgiFirst)
+                && BgiSessionLaunch.TryExecutable(action.ExePath, out var roleExe))
+            {
+                var launched = await SystemLauncher.LaunchRoleBgiAsync(target.Session.Id, target.ExpectedOwnerSid, roleExe,
+                    action.Arguments ?? "", workingDirectory, action.StopBgiFirst && action.CloseGenshin,
+                    action.StopBgiFirst ? action.StopWaitSeconds : 0, () => QuickActionPlan.IsAuthorized(target.Authorize), ct)
+                    .ConfigureAwait(false);
+                return new ExecResult { Ok = launched.Ok, ExitCode = launched.Ok ? 0 : 1, Message = launched.Message,
+                    Command = $"角色代理 → 会话 {target.Session.Id} · BetterGI.exe", AffectedCount = launched.Ok ? 1 : 0 };
+            }
+            if (action.Kind == ActionKind.Launch && (action.StopBgiFirst || desktopBgi != null))
             {
                 try
                 {
@@ -545,23 +558,25 @@ namespace SoulLink.Services
                 {
                     ct.ThrowIfCancellationRequested();
                     LogBus.Error("清场异常：" + ex.Message);
-                    if (verifyTarget) return ExecResult.Fail("清场失败：" + ex.Message);
+                    return ExecResult.Fail("清场失败：" + ex.Message);
                 }
             }
 
             ct.ThrowIfCancellationRequested();
-            if (desktopBgi != null) return await desktopBgi.StartAsync(ct).ConfigureAwait(false);
-            switch (action.Kind)
+            if (action.Kind == ActionKind.Close)
+                return await CloseAsync(target, action.ExePath, ct).ConfigureAwait(false);
+
+            var result = desktopBgi != null ? await desktopBgi.StartAsync(ct).ConfigureAwait(false)
+                : action.Kind == ActionKind.Restart
+                    ? await RestartAsync(target, action.ExePath, action.Arguments, ct, bringToForeground, launchMode,
+                        workingDirectory).ConfigureAwait(false)
+                    : await LaunchAsync(target, action.ExePath, action.Arguments, ct, bringToForeground, launchMode,
+                        workingDirectory).ConfigureAwait(false);
+            if (result.Ok && !target.IsPrimaryQuickAction && BgiSessionLaunch.TryExecutable(action.ExePath, out _))
             {
-                case ActionKind.Close:
-                    return await CloseAsync(target, action.ExePath, ct).ConfigureAwait(false);
-                case ActionKind.Restart:
-                    return await RestartAsync(target, action.ExePath, action.Arguments, ct, bringToForeground, launchMode,
-                        workingDirectory).ConfigureAwait(false);
-                default:
-                    return await LaunchAsync(target, action.ExePath, action.Arguments, ct, bringToForeground, launchMode,
-                        workingDirectory).ConfigureAwait(false);
+                BgiRuntimeStatus.ReportLaunchAccepted(target.Account.Id, target.Session.Id);
             }
+            return result;
         }
 
         private static Func<bool> CreateDispatchAuthorization(Target target, AppConfig cfg, Func<bool>? authorize)

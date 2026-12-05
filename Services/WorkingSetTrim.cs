@@ -67,6 +67,7 @@ namespace SoulLink.Services
 
         /// <summary>上次实际回收时间（防重复回收 + 诊断）。</summary>
         private static long _lastTrimUtcTicks;
+        private static long _deferredUntil;
 
         /// <summary>硬开关：环境变量 SOULLINK_TRIM_DISABLED=1 时全程不动作。</summary>
         private static bool EnvDisabled =>
@@ -96,6 +97,18 @@ namespace SoulLink.Services
             Interlocked.Exchange(ref _lastRequestUtcTicks, DateTime.UtcNow.Ticks);
             if (Interlocked.CompareExchange(ref _pending, 1, 0) == 0)
                 EnsureTickSubscribed();
+        }
+
+        internal static void DeferFor(TimeSpan duration)
+        {
+            long until = Environment.TickCount64 + (long)duration.TotalMilliseconds;
+            long previous = Interlocked.Read(ref _deferredUntil);
+            while (until > previous)
+            {
+                long observed = Interlocked.CompareExchange(ref _deferredUntil, until, previous);
+                if (observed == previous) return;
+                previous = observed;
+            }
         }
 
         /// <summary>自动化任务开始：忙计数 +1，并把静置计时推满（任务中不回收）。</summary>
@@ -141,6 +154,7 @@ namespace SoulLink.Services
             try
             {
                 if (Interlocked.CompareExchange(ref _pending, 0, 0) == 0) return;   // 无请求
+                if (Environment.TickCount64 < Interlocked.Read(ref _deferredUntil)) return;
 
                 long last = Interlocked.Read(ref _lastRequestUtcTicks);
                 DateTime lastAt = new DateTime(last, DateTimeKind.Utc);

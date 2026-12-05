@@ -172,7 +172,7 @@ internal static class DesktopBgiLaunch
                 relay.MatchesFileDropPeer(sid, out _);
         }
         bool Authorized() => !ct.IsCancellationRequested && ReferenceEquals(App.Config, config) &&
-            CloudUpdater.IsDevelopmentBuild && QuickActionPlan.MatchesCurrentPrimarySession(primary.Id, primary.OwnerSid) &&
+            CloudUpdater.IsDevelopmentBuild && action.UseDesktopBgiHelper && QuickActionPlan.MatchesCurrentPrimarySession(primary.Id, primary.OwnerSid) &&
             config.Actions.Contains(action) && action.AccountId == accountId && action.Kind == ActionKind.Launch &&
             action.LaunchMode == ProgramLaunchMode.Explorer &&
             action.BgiQueueMode == BgiQueueMode.Off && action.StopBgiFirst == stopBgi && action.CloseGenshin == closeGame &&

@@ -9,6 +9,7 @@
   <ItemGroup>
     <Compile Include="BgiStartGuardCheck.cs" />
     <Compile Include="BgiStartGuardStubs.cs" />
+    <Compile Include="BgiStartGuardRelayStub.cs" />
     <Compile Include="..\..\Services\BgiStartGuard.cs" />
     <Compile Include="..\..\Services\BgiTaskPreparer.cs" />
   </ItemGroup>

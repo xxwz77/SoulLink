@@ -257,6 +257,8 @@
                         <CheckBox x:Name="BgiQueueCheck" Style="{StaticResource GlassCheckBox}"
                                   Content="使用茶包助手接口" ToolTipService.ShowOnDisabled="True"
                                   Checked="ActionOptions_Changed" Unchecked="ActionOptions_Changed" />
+                        <CheckBox x:Name="DesktopBgiHelperCheck" Style="{StaticResource GlassCheckBox}" Margin="0,6,0,0"
+                                  Content="使用开发版桌面启动助手（本机快捷动作）" />
                         <TextBlock x:Name="BgiQueueHint" Style="{StaticResource Caption}" Margin="2,5,0,0"
                                    Text="默认直接执行。仅支持用本机 BetterGI 打开一条龙或配置组。" TextWrapping="Wrap" />
                     </StackPanel>

@@ -34,10 +34,16 @@ try
     ExpectModes(ProgramLaunchMode.Explorer, ProgramLaunchMode.Explorer);
 
     action.Arguments = "";
+    action.UseDesktopBgiHelper = true;
     Fixture.UseDesktopHelper = true;
     Check((await ActionService.ExecuteQuickActionAsync(action, cfg, bringToForeground: true)).Ok,
         "local saved shortcut may take the target helper route");
-    Expect("helper:42");
+    Expect("prepare:42", "helper:42");
+    Fixture.PreparationFails = true;
+    Check(!(await ActionService.ExecuteQuickActionAsync(action, cfg, bringToForeground: true)).Ok,
+        "a failed cleanup prevents helper dispatch");
+    Expect("prepare:42");
+    Fixture.PreparationFails = false;
     action.LaunchMode = ProgramLaunchMode.HiddenBat;
     Check((await ActionService.ExecuteQuickActionAsync(action, cfg, bringToForeground: true)).Ok,
         "hidden BAT bypasses the Explorer-only target helper");
@@ -191,6 +197,7 @@ namespace SoulLink.Models
         public ActionKind Kind { get; set; }
         public ProgramLaunchMode LaunchMode { get; set; }
         public int DelaySeconds { get; set; }
+        public bool UseDesktopBgiHelper { get; set; }
         public bool StopBgiFirst { get; set; }
         public bool CloseGenshin { get; set; }
         public int StopWaitSeconds { get; set; }
@@ -248,7 +255,7 @@ namespace SoulLink.Services
     {
         internal static readonly List<string> Calls = [];
         internal static readonly List<ProgramLaunchMode?> LaunchModes = [];
-        internal static bool UseDesktopHelper, HelperFails, SubmittedOnly;
+        internal static bool UseDesktopHelper, HelperFails, PreparationFails, SubmittedOnly;
         internal static string LastWorkingDirectory = "";
     }
     internal static class SessionService
@@ -293,6 +300,9 @@ namespace SoulLink.Services
         internal static Task<Result> LaunchQuickActionAsync(int session, string sid, bool primary, string path, string args,
             string dir, CancellationToken ct, Func<bool>? authorize, bool bringToForeground, ProgramLaunchMode? launchMode)
             => Record(session, args, dir, bringToForeground, launchMode);
+        internal static Task<Result> LaunchRoleBgiAsync(int session, string sid, string exe, string args, string directory,
+            bool closeGame, int waitSeconds, Func<bool> authorized, CancellationToken ct) =>
+            Task.FromResult(new Result(authorized(), 123, "role agent", false));
         private static Task<Result> Record(int session, string args, string directory, bool bringToForeground, ProgramLaunchMode? launchMode)
         {
             Fixture.Calls.Add($"{(bringToForeground ? "direct-focus" : "direct")}:{session}:{args}");
@@ -366,8 +376,12 @@ namespace SoulLink.Services
             bool closeGenshin, int extraWaitSeconds, CancellationToken ct, Func<bool>? authorize)
         {
             Fixture.Calls.Add($"prepare:{session}");
-            return Task.FromResult((true, "fake preparation", "fixture"));
+            return Task.FromResult((!Fixture.PreparationFails, "fake preparation", "fixture"));
         }
+    }
+    internal static class BgiRuntimeStatus
+    {
+        internal static void ReportLaunchAccepted(string accountId, int sessionId) { }
     }
     internal static class BgiQueueDispatcher
     {
@@ -395,6 +409,14 @@ namespace SoulLink.Services
 
 namespace SoulLink.Relay
 {
+    internal static class BgiSessionLaunch
+    {
+        internal static bool TryExecutable(string path, out string exe)
+        {
+            exe = path;
+            return string.Equals(Path.GetFileName(path), "BetterGI.exe", StringComparison.OrdinalIgnoreCase);
+        }
+    }
     internal static class RdpFileDropProtocol
     {
         internal static bool IsDrivePath(string path) => path.Length >= 3 && path[1] == ':' && path[2] == '\\';

@@ -365,6 +365,8 @@ namespace SoulLink.Services
 
         /// <summary>上次刷新时间。</summary>
         public static DateTime LastRefresh { get { lock (_sync) return _lastRefresh; } }
+        internal static bool IsSnapshotCurrent =>
+            DateTime.Now - LastRefresh <= TimeSpan.FromMilliseconds(Math.Max(15000L, RefreshMs * 2L));
 
         /// <summary>强制刷新一次（测试或需要立即拿到最新值时用）。</summary>
         public static void RefreshNow(AppConfig cfg) => RefreshOnce(cfg);

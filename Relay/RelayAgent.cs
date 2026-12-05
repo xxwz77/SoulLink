@@ -733,6 +733,7 @@ namespace SoulLink.Relay
             public string DropUserSid { get; set; } = "";
             public int DropSessionId { get; set; }
             public SessionStillCapture.Request? StillCapture { get; set; }
+            public SessionExplorer.BgiRequest? RoleBgi { get; set; }
             public SessionExplorer.LaunchRequest? Explorer { get; set; }
             public BrokerProgramProtocol.Request? Program { get; set; }
             public BgiSessionLaunch.Bootstrap? BgiLaunch { get; set; }
@@ -791,6 +792,7 @@ namespace SoulLink.Relay
             [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
             public string? AppVersion { get; set; }
             public bool StillCapture { get; set; }
+            public uint BgiChildPid { get; set; }
             public bool ProgramLaunch { get; set; }
             public bool BgiSessionLaunchSupported { get; set; }
             public bool BgiSessionRunAsAdminSupported { get; set; }
@@ -995,6 +997,7 @@ namespace SoulLink.Relay
                     if (!traceAlways) _traceCmdCount++;
                     InputTrace.Write("AGENT_RECV_CMD", "收到指令 pid=" + Process.GetCurrentProcess().Id
                         + " cmd=" + (line.Contains("\"remoteControl\"", StringComparison.OrdinalIgnoreCase) ? "remoteControl"
+                            : line.Contains(SessionExplorer.BgiCommand, StringComparison.Ordinal) ? SessionExplorer.BgiCommand
                             : line.Contains("\"launchProgram\"", StringComparison.Ordinal) ? "launchProgram"
                             : line.Contains("\"sessionBgiLaunch\"", StringComparison.Ordinal) ||
                               line.Contains("\"sessionBgiLaunchRunAsV1\"", StringComparison.Ordinal) ? BgiSessionLaunch.Command
@@ -1012,6 +1015,23 @@ namespace SoulLink.Relay
                     var req = JsonSerializer.Deserialize<Request>(line, Json);
                     if (req == null) resp = Fail("空指令");
                     else if (req.WebInput) resp = ExecuteWeb(req);
+                    else if (req.Cmd == SessionExplorer.BgiCommand && req.RoleBgi is { } roleBgi && !req.NoReply)
+                    {
+                        if (hostPid == 0 || string.IsNullOrEmpty(_deploymentNonce)) resp = Fail("角色代理未绑定。");
+                        else
+                        {
+                            try
+                            {
+                                uint pid = SessionExplorer.RunRoleBgi(roleBgi);
+                                resp = new Response { Ok = true, Info = SessionExplorer.BgiCommand, BgiChildPid = pid };
+                            }
+                            catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 740)
+                            { resp = Fail("该 BetterGI 安装要求 Windows 管理员授权（740），角色代理无法以普通桌面权限启动它。"); }
+                            catch (System.ComponentModel.Win32Exception ex) { resp = Fail($"目标会话启动失败（Windows {ex.NativeErrorCode}）。"); }
+                            catch (Exception ex) when (ex is UnauthorizedAccessException or InvalidOperationException or IOException)
+                            { resp = Fail("无法核实目标账号的普通桌面权限或 BetterGI 文件。"); }
+                        }
+                    }
                     else if (req.Cmd == "launchProgram" && req.Program is { } program)
                     {
                         long submittedAt = Stopwatch.GetTimestamp();

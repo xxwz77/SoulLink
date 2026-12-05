@@ -50,7 +50,7 @@ internal static partial class DesktopPlugins
     private const string RepositoryPath = CommunityModulePackage.RepositoryPath;
     private const string SigningKey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2vchljk8KK+HWVDug18m/WK6ZiNDWFjzbNqG7+sAF26FhjfJFK3rFbos54RPffyJp8xO5zUvtrXAFvb0yOgevQ==";
     private const string CommunitySigningKey = SigningKey;
-    private static readonly string OfficialSigningFingerprint =
+    internal static readonly string OfficialSigningFingerprint =
         Convert.ToHexStringLower(SHA256.HashData(Convert.FromBase64String(SigningKey)));
     internal static string CommunityPublicKey => CommunitySigningKey;
     internal static string OfficialPublicKey => SigningKey;
@@ -323,7 +323,7 @@ internal static partial class DesktopPlugins
         }
         finally { Changes.Release(); }
         if (offer == null) return null;
-        var preview = repository?.Repository.Preview;
+        var preview = repository?.Repository.PreviewFor(offer);
 
         var local = await Task.Run(() =>
         {
@@ -333,7 +333,7 @@ internal static partial class DesktopPlugins
         cancellationToken.ThrowIfCancellationRequested();
         if (local != null)
             return isInstalled || repository != null && IsCurrentSession(repository.Session) &&
-                (preview?.Offer != offer || ExperimentalModule.Enabled) ? local : null;
+                CanReadRepositoryOffer(offer, preview) ? local : null;
         if (repository == null || !IsCurrentSession(repository.Session)) return null;
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, RemoteLink.DesktopPluginAccountLifetime);
@@ -344,7 +344,7 @@ internal static partial class DesktopPlugins
         VerifyBundle(offer, bytes);
         var changelog = ReadChangelog(offer, bytes, isInstalled: false);
         timeout.Token.ThrowIfCancellationRequested();
-        return IsCurrentSession(repository.Session) && (preview?.Offer != offer || ExperimentalModule.Enabled) ? changelog : null;
+        return IsCurrentSession(repository.Session) && CanReadRepositoryOffer(offer, preview) ? changelog : null;
     }
 
     private static async Task RefreshCatalogAsync(object session, CancellationToken cancellationToken)
@@ -532,6 +532,8 @@ internal static partial class DesktopPlugins
             string? status = settings.Pending == null ? null : !settings.Enabled ? "新版会在启用时生效。"
                 : settings.Pending.IsCommunity ? "正在验证新版能否启动。"
                 : running is { Suspend: null } ? "新版已下载。停用后重新启用插件即可切换。"
+                : Id == ExperimentalModule.FreeRdpId && running != null
+                    ? "请在「远程控制」逐个点击「断开」，关闭全部 FreeRDP 画面后会自动切换新版。远端 Windows 会话和挂机程序会继续运行。"
                 : "正在等当前任务结束，空闲后会自动切换。";
             if (Id == RouteUploadId && IsSignedIn && available == null && settings.Installed == null && status == null)
                 status = "路线上传需由后台管理员单独授权。";
@@ -557,8 +559,8 @@ internal static partial class DesktopPlugins
                 settings.Pending != null, status, error, available?.MinimumHostVersion, compatible, canEnable,
                 presentation?.Category, presentation?.Description, settings.Previous?.Version, settings.AllowsOffline,
                 (running?.Offer ?? settings.Installed ?? available)?.IsCommunity == true,
-                presentation?.IsOfficial == true ? "SoulLink" : presentation?.Author,
-                presentation?.IsOfficial == true ? OfficialSigningFingerprint : presentation?.AuthorFingerprint);
+                presentation?.Author ?? (presentation?.IsOfficial == true ? "SoulLink" : null),
+                presentation?.AuthorFingerprint ?? (presentation?.IsOfficial == true ? OfficialSigningFingerprint : null));
         }
 
         internal string? ReadInstalledCommunityEntrance()
@@ -600,7 +602,7 @@ internal static partial class DesktopPlugins
                     SetCatalog(session, available);
                     var offer = available.Visible.GetValueOrDefault(Id)
                         ?? throw new InvalidOperationException("当前账号的仓库中没有此插件。");
-                    await DownloadAndInstallAsync(settings, offer, available.Preview, session, cancellationToken);
+                    await DownloadAndInstallAsync(settings, offer, available.PreviewFor(offer), session, cancellationToken);
                     break;
                 case DesktopPluginAction.Enable:
                     if (activation == null || !IsCurrentActivation(activation)) throw LoginRequired();
@@ -634,6 +636,7 @@ internal static partial class DesktopPlugins
                     {
                         var bytes = ReadBundle(previous);
                         if (previous.IsCommunity) InspectCommunityPackage(previous, bytes);
+                        else if (previous.AuthorIdentity != null) using (ExtractPlugin(previous, bytes)) { }
                         WriteState(settings with
                         {
                             Installed = previous, Pending = null, Previous = null,
@@ -938,7 +941,7 @@ internal static partial class DesktopPlugins
                     throw;
                 }
             }
-            using var stream = ExtractPlugin(bytes);
+            using var stream = ExtractPlugin(offer, bytes);
             var context = new PluginLoadContext();
             try
             {
@@ -1022,7 +1025,7 @@ internal static partial class DesktopPlugins
                     if (result.AuthorAnchor is { } anchor)
                     {
                         ValidateStateOffer(anchor);
-                        if (!installed.IsCommunity || !anchor.IsCommunity || anchor.AuthorIdentity == null)
+                        if (installed.IsCommunity != anchor.IsCommunity || anchor.AuthorIdentity == null)
                             throw new InvalidDataException("本地插件设置包含无效的作者登记。");
                     }
                     if (result.AllowsOffline && !installed.IsCommunity)
@@ -1037,7 +1040,7 @@ internal static partial class DesktopPlugins
                     if (result.Previous is { } previous)
                     {
                         ValidateStateOffer(previous);
-                        if (!installed.IsCommunity || !previous.IsCommunity || Version.Parse(previous.Version) >= Version.Parse(installed.Version))
+                        if (installed.IsCommunity != previous.IsCommunity || Version.Parse(previous.Version) >= Version.Parse(installed.Version))
                             throw new InvalidDataException("本地插件设置包含无效的回退版本。");
                     }
                     if (GetKnownAuthor(result)?.AuthorIdentity is { } author)
@@ -1132,8 +1135,9 @@ internal static partial class DesktopPlugins
         var published = ParseCatalog(bytes);
         var preview = await ReadExperimentalOfferAsync(AppIdentity.ExeDir, published,
             ExperimentalModule.Enabled, Version.Parse(RemoteLink.ClientVersion), timeout.Token).ConfigureAwait(false);
+        var freeRdpPreview = await ReadDevFreeRdpOfferAsync(AppIdentity.ExeDir, published, timeout.Token).ConfigureAwait(false);
         timeout.Token.ThrowIfCancellationRequested();
-        return new(published, preview);
+        return new(published, preview) { FreeRdpPreview = freeRdpPreview };
     }
 
     private static IReadOnlyDictionary<string, Offer> ParseCatalog(byte[] bytes)
@@ -1148,6 +1152,10 @@ internal static partial class DesktopPlugins
             if (!offers.TryAdd(offer.Id, offer))
                 throw new InvalidDataException("插件目录包含重复条目。");
         }
+        // Keep the locally signed FreeRDP preview on its own author chain.
+        if (AllowsDevFreeRdpPreview(AppIdentity.ExeDir)
+            && FindSlot(ExperimentalModule.FreeRdpId)?.KnownAuthor is { Author: DevFreeRdpAuthor })
+            offers.Remove(ExperimentalModule.FreeRdpId);
         var authors = offers.Values.Where(item => item.AuthorIdentity != null).ToArray();
         for (int index = 0; index < authors.Length; index++)
         {
@@ -1180,7 +1188,7 @@ internal static partial class DesktopPlugins
         timeout.Token.ThrowIfCancellationRequested();
         VerifyInstallPackage(offer, bytes);
         timeout.Token.ThrowIfCancellationRequested();
-        if (preview?.Offer == offer && !ExperimentalModule.Enabled)
+        if (!CanReadRepositoryOffer(offer, preview))
             throw new InvalidOperationException("请启用 Experimental 后重新检查模块仓库。");
         WriteAtomically(BundlePath(offer), bytes);
     }
@@ -1229,7 +1237,7 @@ internal static partial class DesktopPlugins
         if (offer.IsCommunity)
             InspectCommunityPackage(offer, bytes);
         else
-            using (ExtractPlugin(bytes)) { }
+            using (ExtractPlugin(offer, bytes)) { }
     }
 
     private static DesktopModuleChangelog ReadChangelog(Offer offer, byte[] verifiedBundle, bool isInstalled)
@@ -1239,7 +1247,7 @@ internal static partial class DesktopPlugins
             InspectCommunityPackage(offer, verifiedBundle);
             return new(offer.Version, DesktopModuleChangelogReader.ReadCommunity(verifiedBundle, offer.Version), isInstalled);
         }
-        using var assembly = ExtractPlugin(verifiedBundle);
+        using var assembly = ExtractPlugin(offer, verifiedBundle);
         return new(offer.Version, DesktopModuleChangelogReader.ReadOfficial(assembly, offer.Version), isInstalled);
     }
 
@@ -1311,10 +1319,19 @@ internal static partial class DesktopPlugins
                     signature, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
                 throw new InvalidDataException("模块展示信息或签名无效。");
         }
-        bool requiresAuthor = item.IsCommunity && minimum >= Version.Parse(CommunityModulePackage.AuthoredMinimumHostVersion);
-        if (requiresAuthor || item.Author != null || item.AuthorFingerprint != null || item.AuthorBindingSignature != null)
+        bool declaresAuthor = item.Author != null || item.AuthorFingerprint != null || item.AuthorBindingSignature != null;
+        bool requiresOfficialAuthor = item.IsOfficial && item.Id is ExperimentalModule.FreeRdpId or "bgi-anomaly";
+        bool officialAuthor = item.IsOfficial && (requiresOfficialAuthor || declaresAuthor);
+        bool devFreeRdp = item.Id == ExperimentalModule.FreeRdpId && item.Author == DevFreeRdpAuthor
+            && AllowsDevFreeRdpPreview(AppIdentity.ExeDir);
+        if (officialAuthor && item.Author != "SoulLink" && !devFreeRdp)
+            throw new InvalidDataException("官方模块发布缺少符合当前安装类型的作者身份。");
+        bool requiresAuthor = officialAuthor
+            || item.IsCommunity && minimum >= Version.Parse(CommunityModulePackage.AuthoredMinimumHostVersion);
+        if (requiresAuthor || declaresAuthor)
         {
-            if (!requiresAuthor || !ModulePackageManifest.IsValidAuthor(item.Author) ||
+            if (!requiresAuthor || (!officialAuthor && !ModulePackageManifest.IsValidAuthor(item.Author)) ||
+                (officialAuthor && item.AuthorFingerprint == OfficialSigningFingerprint) ||
                 !CommunityModulePackage.IsFingerprint(item.AuthorFingerprint) || item.AuthorBindingSignature is not { Length: 88 } ||
                 !Convert.TryFromBase64String(item.AuthorBindingSignature, signature, out written) || written != signature.Length ||
                 !key.VerifyData(Encoding.UTF8.GetBytes(CommunityModulePackage.AuthorBindingMessage(message,
@@ -1370,14 +1387,24 @@ internal static partial class DesktopPlugins
         return bytes;
     }
 
-    private static MemoryStream ExtractPlugin(byte[] bytes)
+    private static MemoryStream ExtractPlugin(Offer offer, byte[] bytes)
     {
         using var zip = new ZipArchive(new MemoryStream(bytes), ZipArchiveMode.Read);
-        if (zip.Entries.Count != 1 || zip.Entries[0].FullName != "plugin.dll" ||
-            zip.Entries[0].Length is <= 0 or > PackageLimit)
+        if (zip.GetEntry("plugin.dll") is not { Length: > 0 and <= PackageLimit } plugin)
             throw new InvalidDataException("插件包内容无效。");
-        using var source = zip.Entries[0].Open();
-        var dll = new byte[(int)zip.Entries[0].Length];
+        if (offer.AuthorIdentity is { } author)
+        {
+            if (zip.Entries.Count != 2 || zip.GetEntry(CommunityModulePackage.AuthorProofEntry) is not
+                { Length: > 0 and <= CommunityModulePackage.AuthorProofLimit } proof
+                || CommunityModulePackage.VerifyAuthor(zip, proof, author.Name) != author)
+                throw new InvalidDataException("官方模块的作者签名与仓库登记不一致。");
+        }
+        else if (zip.Entries.Count != 1)
+        {
+            throw new InvalidDataException("插件包内容无效。");
+        }
+        using var source = plugin.Open();
+        var dll = new byte[(int)plugin.Length];
         source.ReadExactly(dll);
         if (source.ReadByte() != -1) throw new InvalidDataException("插件包内容超出声明大小。");
         return new MemoryStream(dll, writable: false);

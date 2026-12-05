@@ -139,6 +139,15 @@ namespace SoulLink.Services
             HideForOwnerState();
         }
 
+        internal void RequestHideOverlay()
+        {
+            _requested = false;
+            var handle = new WindowInteropHelper(this).Handle;
+            if (handle == IntPtr.Zero || !NativeVisible) return;
+            ShowWindowAsync(handle, SwHide);
+            NativeVisible = false;
+        }
+
         public void SyncToAnchor()
         {
             if (_closed || !_requested) return;
@@ -364,6 +373,10 @@ namespace SoulLink.Services
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool ShowWindow(IntPtr hwnd, int command);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ShowWindowAsync(IntPtr hwnd, int command);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
