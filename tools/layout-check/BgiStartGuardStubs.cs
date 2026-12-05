@@ -1,5 +1,10 @@
 namespace SoulLink.Services;
 
+internal static class ApplicationLog
+{
+    internal static void Write(string component, string message, string session) => throw new InvalidOperationException("Isolation fixture must not close a real process.");
+}
+
 internal static class BrokerSecurity
 {
     internal static (int SessionId, string Sid) InspectProcess(int pid) => throw new NotSupportedException();

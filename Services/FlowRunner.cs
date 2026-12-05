@@ -106,6 +106,7 @@ namespace SoulLink.Services
         ///   未注册时（例如纯测试环境）返回「当前环境不支持会话操作」。
         /// </summary>
         public static Func<string, SessionOpKind, int, Task<(bool ok, string msg)>>? SessionOpBridge;
+        internal static Func<string, SessionOpKind, int, Func<bool>, Task<(bool ok, string msg)>>? AuthorizedSessionOpBridge;
 
         public enum SessionOpKind { Login = 0, Logoff = 1, Reconnect = 2 }
 
@@ -251,8 +252,12 @@ namespace SoulLink.Services
                 var r = await PlcScanEngine.ScanWithCausesAsync(flow,
                     n => ReadContactAsync(n, flow, sessionId, cfg, manual, time, mutable: true, previousScheduleScan,
                         retainOriginal: notificationAccounts.Length > 0),
-                    (n, cause) => WriteOutputAsync(n, flow, sessionId, cfg, cause, bringToForeground), notificationAccounts.Length > 0, manual,
-                    now: time, checkpoint: async _ => { if (cfg.Automations.Contains(flow)) await Task.Run(() => ConfigStore.Save(cfg)).ConfigureAwait(false); },
+                    (n, cause) => WriteOutputAsync(n, flow, sessionId, cfg, cause, bringToForeground, manual), notificationAccounts.Length > 0, manual,
+                    now: time, checkpoint: _ =>
+                    {
+                        if (!cfg.Automations.Contains(flow)) throw new InvalidOperationException("流程已删除，不能保存本次执行检查点。");
+                        return ConfigStore.SaveConfirmedAsync(cfg);
+                    },
                     allowDisabledManual: allowDisabledManual,
                     snapshotAtTrigger: notificationAccounts.Length == 0 ? null :
                         at => CaptureNotificationLogs(notificationAccounts, flow.AccountId, sessionId, at), graph: graph).ConfigureAwait(false);
@@ -617,14 +622,31 @@ namespace SoulLink.Services
         }
 
         private static async Task<FlowActionResult> WriteOutputAsync(FlowNode n, AutomationFlow flow, int sid, AppConfig cfg,
-            FlowTriggerCause cause, bool bringToForeground)
+            FlowTriggerCause cause, bool bringToForeground, bool manual)
         {
+            var ct = ScheduleRunnerHost.ShutdownCts.Token;
+            ct.ThrowIfCancellationRequested();
+            bool Allowed() => !ct.IsCancellationRequested && cfg.Automations.Contains(flow) && flow.Nodes.Contains(n)
+                && (manual || flow.Enabled && !flow.Paused);
+            if (!Allowed()) return new FlowActionResult { Ok = false, Message = "流程已停用或更改，动作已取消。" };
             bool runsShortcut = n.Type == FlowNodeType.ActRunAction;
             string account = runsShortcut ? flow.AccountId : TargetAccountId(n, flow.AccountId, cfg);
             int targetSid = runsShortcut ? sid : TargetSessionId(n, flow.AccountId, sid, cfg);
+            Func<bool> authorize = Allowed;
+            if (n.Type is FlowNodeType.ActSessionLogin or FlowNodeType.ActSessionLogoff or FlowNodeType.ActSessionReconnect
+                or FlowNodeType.ActStartBgi or FlowNodeType.ActStopBgi or FlowNodeType.ActStartOneDragon or FlowNodeType.ActStartGroups
+                or FlowNodeType.ActCloseGenshin or FlowNodeType.ActLaunchProcess or FlowNodeType.ActKillProcess)
+            {
+                var target = FlowActionBinding.ResolveTarget(n, flow.AccountId, cfg, out string error);
+                if (target == null) return new FlowActionResult { Ok = false, Message = error };
+                account = target.Id;
+                targetSid = account == flow.AccountId ? sid : AccountStateCenter.Get(account)?.SessionId ?? 0;
+                authorize = () => Allowed() && ReferenceEquals(FlowActionBinding.ResolveTarget(n, flow.AccountId, cfg, out _), target);
+            }
             IReadOnlyList<string>? rawLines = SendsRawLog(n)
                 ? NotificationLogLines(account, targetSid, cause) : null;
-            var (ok, message) = await RunActionAsync(n, account, targetSid, cfg, flow, rawLines, bringToForeground).ConfigureAwait(false);
+            var (ok, message) = await RunActionAsync(n, account, targetSid, cfg, flow, rawLines, bringToForeground, ct, authorize)
+                .ConfigureAwait(false);
             return new FlowActionResult { Ok = ok, Message = message };
         }
 
@@ -672,10 +694,11 @@ namespace SoulLink.Services
         // ── 执行器 ──────────────────────────────────────────────────
 
         private static async Task<(bool ok, string msg)> RunActionAsync(FlowNode a, string accountId, int sessionId, AppConfig cfg,
-            AutomationFlow flow, IReadOnlyList<string>? rawLines, bool bringToForeground)
+            AutomationFlow flow, IReadOnlyList<string>? rawLines, bool bringToForeground, CancellationToken ct, Func<bool> allowed)
         {
             try
             {
+                if (!allowed()) return (false, "流程或目标账号已更改，动作已取消。");
                 if (LanAgentHost.IsPaired(accountId) && a.Type is not (FlowNodeType.ActRunAction or FlowNodeType.ActDelay or FlowNodeType.ActSendThirdPartyNotification))
                     return (false, "该目标位于局域网设备上，请选用已配对账号的快捷动作。");
                 switch (a.Type)
@@ -687,7 +710,7 @@ namespace SoulLink.Services
                     case FlowNodeType.ActSessionReconnect:
                     {
                         // ★ 3.3.49：会话操作。目标账号取「节点 user 优先，否则流程账号」。
-                        var bridge = SessionOpBridge;
+                        var bridge = AuthorizedSessionOpBridge;
                         if (bridge == null) return (false, "会话操作未就绪（控制台未注册）");
                         string user = UserOf(accountId, cfg);
                         var kind = a.Type switch
@@ -697,33 +720,44 @@ namespace SoulLink.Services
                             _ => SessionOpKind.Reconnect,
                         };
                         int wait = a.Type == FlowNodeType.ActSessionLogin ? a.GetInt("waitSeconds", 0) : 0;
-                        var res = await bridge(user, kind, wait).ConfigureAwait(false);
+                        string bareUser = SessionService.BareName(user);
+                        bool SelectedSession() => allowed() && UserOf(accountId, cfg) == user && bareUser.Length > 0 &&
+                            cfg.Accounts.Count(account => account != null && string.Equals(SessionService.BareName(account.UserName),
+                                bareUser, StringComparison.OrdinalIgnoreCase)) == 1;
+                        var res = await bridge(user, kind, wait, SelectedSession)
+                            .ConfigureAwait(false);
                         return (res.ok, res.msg);
                     }
                     case FlowNodeType.ActRunAction:
                     {
                         var act = FlowActionBinding.Resolve(a, accountId, cfg, out _, out string error);
                         if (act == null) return (false, error);
-                        var r = await ActionService.ExecuteAutomationActionAsync(act, cfg,
-                            bringToForeground: bringToForeground).ConfigureAwait(false);
+                        var r = await ActionService.ExecuteAutomationActionAsync(act, cfg, ct,
+                            bringToForeground: bringToForeground, authorize: () => allowed() &&
+                                ReferenceEquals(FlowActionBinding.Resolve(a, flow.AccountId, cfg, out _, out _), act)).ConfigureAwait(false);
                         return (r.Ok, r.Message);
                     }
                     case FlowNodeType.ActStopBgi:
                     {
-                        var p = await BgiStartGuard.BeforeStartAsync(sessionId, BgiExeOf(accountId, cfg)).ConfigureAwait(false);
+                        if (BindLocalSession(accountId, sessionId, cfg, allowed, out _) is not { } ownsSession)
+                            return (false, "无法核实本机的目标 Windows 用户和会话。");
+                        string configuredExe = BgiExeOf(accountId, cfg);
+                        if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(configuredExe, out string exe))
+                            return (false, "停止 BetterGI 需要当前账号已绑定的程序路径。");
+                        var p = await BgiStartGuard.BeforeStartAsync(sessionId, exe, ct, authorize: () => ownsSession() &&
+                            string.Equals(BgiExeOf(accountId, cfg), configuredExe, StringComparison.OrdinalIgnoreCase)).ConfigureAwait(false);
                         return (p.Ok, p.Message);
                     }
                     case FlowNodeType.ActStartBgi:
                     {
                         if (ReadLaunchMode(a) is not { } launchMode) return (false, "程序启动方式无效。");
-                        if (LocalLaunchOwner(accountId, sessionId, cfg) is not { } ownerSid)
+                        if (BindLocalSession(accountId, sessionId, cfg, allowed, out string ownerSid) is not { } ownsSession)
                             return (false, "无法核实本机的目标 Windows 用户和会话。");
                         string exe = BgiExeOf(accountId, cfg);
                         if (!File.Exists(exe)) return (false, "找不到 BetterGI.exe");
                         if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(exe, out _)) return (false, "当前账号绑定的程序不是有效的 BetterGI.exe。");
-                        var r = await SystemLauncher.LaunchAsync(sessionId, exe, a.Get("args"),
-                            expectedOwnerSid: ownerSid, bringToForeground: bringToForeground,
-                            launchMode: launchMode).ConfigureAwait(false);
+                        var r = await SystemLauncher.LaunchQuickActionAsync(sessionId, ownerSid, false, exe, a.Get("args"), "", ct,
+                            ownsSession, bringToForeground, launchMode).ConfigureAwait(false);
                         return (r.Ok, r.Message);
                     }
                     case FlowNodeType.ActStartOneDragon:
@@ -731,6 +765,8 @@ namespace SoulLink.Services
                     {
                         string exe = BgiExeOf(accountId, cfg);
                         if (!File.Exists(exe)) return (false, "找不到 BetterGI.exe");
+                        if (BindLocalSession(accountId, sessionId, cfg, allowed, out string ownerSid) is not { } ownsSession)
+                            return (false, "无法核实本机的目标 Windows 用户和会话。");
                         string mode = a.Get(FlowNodeCatalog.BgiQueueModeKey, FlowNodeCatalog.BgiQueueOff);
                         if (mode != FlowNodeCatalog.BgiQueueOff)
                         {
@@ -739,13 +775,10 @@ namespace SoulLink.Services
                             string taskName = a.Get(oneDragon ? "name" : "groups").Trim().Trim('"');
                             if (string.IsNullOrWhiteSpace(taskName))
                                 return (false, oneDragon ? "启用茶包版队列通道时，请选择具体的一条龙" : "没有填配置组名");
-                            return await BgiQueueDispatcher.SubmitAsync(sessionId, exe,
-                                groupName: oneDragon ? null : taskName, oneDragonName: oneDragon ? taskName : null,
-                                mode: BgiQueueMode.Preempt).ConfigureAwait(false);
+                            return await BgiQueueDispatcher.SubmitQuickActionAsync(sessionId, ownerSid, false, exe,
+                                oneDragon ? taskName : null, oneDragon ? [] : [taskName], ct, ownsSession).ConfigureAwait(false);
                         }
                         if (ReadLaunchMode(a) is not { } launchMode) return (false, "程序启动方式无效。");
-                        if (LocalLaunchOwner(accountId, sessionId, cfg) is not { } ownerSid)
-                            return (false, "无法核实本机的目标 Windows 用户和会话。");
                         string args;
                         if (a.Type == FlowNodeType.ActStartOneDragon)
                         {
@@ -759,14 +792,16 @@ namespace SoulLink.Services
                             args = "--startGroups \"" + groups.Replace("\"", "") + "\"";
                         }
                         if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(exe, out _)) return (false, "当前账号绑定的程序不是有效的 BetterGI.exe。");
-                        var r = await SystemLauncher.LaunchAsync(sessionId, exe, args,
-                            expectedOwnerSid: ownerSid, bringToForeground: bringToForeground,
-                            launchMode: launchMode).ConfigureAwait(false);
+                        var r = await SystemLauncher.LaunchQuickActionAsync(sessionId, ownerSid, false, exe, args, "", ct,
+                            ownsSession, bringToForeground, launchMode).ConfigureAwait(false);
                         return (r.Ok, r.Message);
                     }
                     case FlowNodeType.ActCloseGenshin:
                     {
-                        var p = await BgiTaskPreparer.PrepareAsync(sessionId, "", false, true, 1).ConfigureAwait(false);
+                        if (BindLocalSession(accountId, sessionId, cfg, allowed, out _) is not { } ownsSession)
+                            return (false, "无法核实本机的目标 Windows 用户和会话。");
+                        var p = await BgiTaskPreparer.PrepareAsync(sessionId, "", false, true, 1, ct, ownsSession)
+                            .ConfigureAwait(false);
                         return (p.Ok, p.Message);
                     }
                     case FlowNodeType.ActMouseClick:
@@ -785,7 +820,7 @@ namespace SoulLink.Services
                     case FlowNodeType.ActLaunchProcess:
                     {
                         if (ReadLaunchMode(a) is not { } launchMode) return (false, "程序启动方式无效。");
-                        if (LocalLaunchOwner(accountId, sessionId, cfg) is not { } ownerSid)
+                        if (BindLocalSession(accountId, sessionId, cfg, allowed, out string ownerSid) is not { } ownsSession)
                             return (false, "无法核实本机的目标 Windows 用户和会话。");
                         string path = ActionService.ResolveProgramPath(a.Get("path"));
                         if (SystemLauncher.IsBatchFile(path))
@@ -797,34 +832,41 @@ namespace SoulLink.Services
                         if (!ActionService.TryResolveWorkingDirectory(a.Get(FlowNodeCatalog.WorkingDirectoryKey), out string directory))
                             return (false, ActionService.InvalidWorkingDirectory);
                         if (directory.Length == 0) directory = Path.GetDirectoryName(path) ?? "";
-                        var r = await SystemLauncher.LaunchAsync(sessionId, path, a.Get("args"),
-                            workingDir: directory, expectedOwnerSid: ownerSid, bringToForeground: bringToForeground,
-                            launchMode: launchMode).ConfigureAwait(false);
+                        var r = await SystemLauncher.LaunchQuickActionAsync(sessionId, ownerSid, false, path, a.Get("args"),
+                            directory, ct, ownsSession, bringToForeground, launchMode).ConfigureAwait(false);
                         return (r.Ok, r.Message);
                     }
                     case FlowNodeType.ActKillProcess:
                     {
+                        if (BindLocalSession(accountId, sessionId, cfg, allowed, out string ownerSid) is not { } ownsSession)
+                            return (false, "无法核实本机的目标 Windows 用户和会话。");
                         string name = a.Get("process").Trim();
                         if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name = name[..^4];
                         if (name.Length == 0) return (false, "没有填写进程名");
-                        int killed = 0;
-                        foreach (var p in Process.GetProcessesByName(name))
+                        bool force = a.GetBool("force", true);
+                        int killed = 0, unresolved = 0;
+                        Process[] matches = Process.GetProcessesByName(name);
+                        try
                         {
-                            using (p)
+                            foreach (var p in matches)
                             {
                                 try
                                 {
-                                    bool mine = sessionId > 0 && p.SessionId == sessionId;
-                                    if (!mine && a.Get("user").Length > 0) mine = ProcessOwnerSnapshot.Items.Any(x => x.Pid == p.Id
-                        && string.Equals(SessionService.BareName(x.UserName), SessionService.BareName(a.Get("user")), StringComparison.OrdinalIgnoreCase));
-                                    if (!mine) continue;
-                                    if (a.GetBool("force", true)) { p.Kill(); p.WaitForExit(5000); }
+                                    if (p.SessionId != sessionId || p.Id == Environment.ProcessId) continue;
+                                    _ = p.SafeHandle;
+                                    var owner = BrokerSecurity.InspectProcess(p.Id);
+                                    if (owner.SessionId != sessionId || owner.Sid != ownerSid) continue;
+                                    ct.ThrowIfCancellationRequested();
+                                    if (!ownsSession()) return (false, "目标账号或登录会话已变化，已停止关闭进程。");
+                                    if (force) { p.Kill(entireProcessTree: false); p.WaitForExit(5000); }
                                     else if (!p.CloseMainWindow()) continue;
                                     killed++;
                                 }
-                                catch { }
+                                catch (Exception ex) when (ex is not OperationCanceledException) { unresolved++; }
                             }
                         }
+                        finally { foreach (var p in matches) p.Dispose(); }
+                        if (unresolved > 0) return (false, "有进程无法核实或关闭。已请求关闭 " + killed + " 个。");
                         // 已经是目标状态也算成功；OUT 不应因“没有可关闭进程”永久失败。
                         return (true, killed > 0 ? "已请求结束 " + killed + " 个 " + name + " 进程" : "目标账号下没有 " + name + " 进程");
                     }
@@ -1035,6 +1077,18 @@ namespace SoulLink.Services
                 return null;
             string? ownerSid = RdpSessionOperation.ResolveOwner(account.UserName);
             return ownerSid != null && QuickActionPlan.MatchesSessionOwner(sessionId, ownerSid) ? ownerSid : null;
+        }
+
+        private static Func<bool>? BindLocalSession(string id, int sessionId, AppConfig cfg, Func<bool> allowed, out string ownerSid)
+        {
+            ownerSid = "";
+            if (id.Length == 0 || cfg.Accounts.Count(account => account?.Id == id) != 1 || !allowed() ||
+                LocalLaunchOwner(id, sessionId, cfg) is not { } sid ||
+                WtsSessionQuery.ReadIdentity(sessionId) is not { LogonTime: > 0 } identity)
+                return null;
+            ownerSid = sid;
+            return () => allowed() && cfg.Accounts.Count(account => account?.Id == id) == 1 &&
+                LocalLaunchOwner(id, sessionId, cfg) == sid && WtsSessionQuery.ReadIdentity(sessionId)?.LogonTime == identity.LogonTime;
         }
 
         private static ProgramLaunchMode? ReadLaunchMode(FlowNode node) => node.Get(FlowNodeCatalog.LaunchModeKey).Trim() switch

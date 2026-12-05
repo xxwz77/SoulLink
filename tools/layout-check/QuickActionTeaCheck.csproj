@@ -10,6 +10,8 @@
   <ItemGroup>
     <Compile Include="QuickActionTeaCheck.cs" />
     <Compile Include="..\..\Services\ActionService.cs" />
+    <Compile Include="..\..\Services\AutomationRunner.cs" />
+    <Compile Include="..\..\Services\FlowActionBinding.cs" />
     <Compile Include="..\..\Services\BgiTaskArguments.cs" />
     <Compile Include="..\..\Models\BgiQueueMode.cs" />
   </ItemGroup>

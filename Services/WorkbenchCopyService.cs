@@ -23,11 +23,12 @@ internal static class WorkbenchCopyService
         WorkbenchCopySession[] Sessions, Dictionary<string, ActionItem> LinkedActions, string Revision);
 
     private sealed record ActionSettings(string ExePath, string Arguments, string? WorkingDirectory, ActionKind Kind, int DelaySeconds,
-        bool StopBgiFirst, bool CloseGenshin, int StopWaitSeconds, BgiQueueMode QueueMode, bool Resume, ProgramLaunchMode LaunchMode)
+        bool StopBgiFirst, bool CloseGenshin, int StopWaitSeconds, BgiQueueMode QueueMode, bool Resume,
+        ProgramLaunchMode LaunchMode, bool LaunchModeExplicit, bool UseDesktopBgiHelper)
     {
         internal static ActionSettings Of(ActionItem action) => new(action.ExePath, action.Arguments, action.WorkingDirectory, action.Kind,
             action.DelaySeconds, action.StopBgiFirst, action.CloseGenshin, action.StopWaitSeconds,
-            action.BgiQueueMode, action.ResumeAfterPreempt, action.LaunchMode);
+            action.BgiQueueMode, action.ResumeAfterPreempt, action.LaunchMode, action.LaunchModeExplicit, action.UseDesktopBgiHelper);
     }
 
     internal static WorkbenchCopyPreview Preview(AppConfig config, string kind, string id, Func<Account, bool> canManage,
@@ -211,7 +212,8 @@ internal static class WorkbenchCopyService
             WorkingDirectory = settings.WorkingDirectory,
             Kind = settings.Kind, DelaySeconds = settings.DelaySeconds, StopBgiFirst = settings.StopBgiFirst,
             CloseGenshin = settings.CloseGenshin, StopWaitSeconds = settings.StopWaitSeconds,
-            BgiQueueMode = settings.QueueMode, ResumeAfterPreempt = settings.Resume, LaunchMode = settings.LaunchMode
+            BgiQueueMode = settings.QueueMode, ResumeAfterPreempt = settings.Resume, LaunchMode = settings.LaunchMode,
+            LaunchModeExplicit = settings.LaunchModeExplicit, UseDesktopBgiHelper = settings.UseDesktopBgiHelper
         };
 
     private static string AvailableName(string original, IEnumerable<string> names)

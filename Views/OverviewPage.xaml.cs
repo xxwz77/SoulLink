@@ -20,7 +20,7 @@ public partial class OverviewPage : UserControl
 
     private sealed record AccountSummary(string Caption, string Session, AgentDelivery Delivery, string Bgi, bool BgiRunning, string Group,
         string Ending = "—", string DogfoodExp = "—", string DogfoodMora = "—", string MoraIncome = "—",
-        string Primogems = "—")
+        string Primogems = "—", string Rdp = "未连接")
     {
         public string DeliveryText => Delivery switch
         {
@@ -29,7 +29,8 @@ public partial class OverviewPage : UserControl
             AgentDelivery.NotDelivered => "代理未投送",
             _ => "正在检测代理"
         };
-        public string SessionDescription => $"Windows 会话{Session} · {DeliveryText}";
+        public string SessionDisplay => Session == "已登录" ? Rdp : Session;
+        public string SessionDescription => $"Windows 会话{Session} · {DeliveryText} · RDP {Rdp}";
         public string AccessibleName => $"{Caption}，{SessionDescription}，BetterGI {Bgi}，当前配置组 {Group}，"
             + $"今日 A/B 线 {Ending}，狗粮经验汇总 {DogfoodExp}，狗粮摩拉汇总 {DogfoodMora}，今日原石 {Primogems}，今日摩拉总收益 {MoraIncome}";
         public string DogfoodTotals => DogfoodExp == "—" && DogfoodMora == "—" ? "—" : $"{DogfoodExp} / {DogfoodMora}";
@@ -234,7 +235,7 @@ public partial class OverviewPage : UserControl
             { Running: true } => "执行中",
             _ => running ? "运行中" : state?.HasSession == true ? "未运行" : "—",
         };
-        return new(account.Caption, session, delivery, bgi, running, group);
+        return new(account.Caption, session, delivery, bgi, running, group, Rdp: RdpViewStatus.Get(account.Id).Label);
     }
 
     private void RefreshSelectedData(Account? account)

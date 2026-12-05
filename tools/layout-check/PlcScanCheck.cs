@@ -205,6 +205,18 @@ public static class PlcScanCheck
         }
         catch(IOException){faultThrown=true;}
         Check(faultThrown&&durableAttempts==1&&saveCalls==3&&!checkpointFail.IsDailyComplete&&checkpointFail.DailyLatchKey.Length==0,"结果检查点失败立即中止，不声明 END 完成");
+        var prepareFailure = Graph();
+        var ranAfterPrepare = 0;
+        try
+        {
+            await Scan(prepareFailure, _ => true, _ => ranAfterPrepare++, t, result =>
+                result.Message.StartsWith("准备执行", StringComparison.Ordinal)
+                    ? Task.FromException(new IOException("fixture checkpoint unavailable")) : Task.CompletedTask);
+        }
+        catch (IOException) { }
+        Check(ranAfterPrepare == 0 && !prepareFailure.RunningActions.ContainsKey("a"), "动作前检查点失败不产生外部副作用");
+        await Scan(prepareFailure, _ => true, _ => ranAfterPrepare++, t.AddSeconds(1), _ => Task.CompletedTask);
+        Check(ranAfterPrepare == 1, "持久化恢复后合法触发只执行一次");
         int checkpoints=0;var persisted=Graph(true);
         await Scan(persisted,_=>true,null,t,_=>{checkpoints++;return Task.CompletedTask;});Check(checkpoints>=3,"运行准备、动作结果、完整收尾均持久化");
         Console.WriteLine(fails==0?"ALL PASSED":"FAILURES="+fails);return fails;

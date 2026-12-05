@@ -21,7 +21,7 @@ namespace SoulLink.Models
         Restart = 2
     }
 
-    public enum ProgramLaunchMode { Explorer = 0, HiddenBat = 1 }
+    public enum ProgramLaunchMode { Explorer = 0, HiddenBat = 1, ChildProcess = 2 }
 
     /// <summary>
     /// 一条快捷动作。旧动作直接保存目标与任务，新动作可按顺序保存多个步骤。
@@ -40,6 +40,8 @@ namespace SoulLink.Models
         public ActionKind Kind { get; set; } = ActionKind.Launch;
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public ProgramLaunchMode LaunchMode { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool LaunchModeExplicit { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public bool UseDesktopBgiHelper { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -243,12 +245,15 @@ namespace SoulLink.Models
     /// <summary>账号：user + password + 可选的固定会话 ID</summary>
     public class Account
     {
-        internal const int DefaultRdpReducedFrameRate = 5;
+        internal const int DefaultRdpReducedFrameRate = 1;
         internal const int MaximumRdpReducedFrameRate = 60;
-        internal const int DefaultRdpBgiIdleSeconds = 3;
+        internal const int DefaultRdpBgiIdleSeconds = 60;
         internal const int MaximumRdpBgiIdleSeconds = 3600;
+        internal const int DefaultRdpInputIdleSeconds = 5;
+        internal const int MaximumRdpInputIdleSeconds = 3600;
         private int _rdpReducedFrameRate = DefaultRdpReducedFrameRate;
         private int _rdpBgiIdleSeconds = DefaultRdpBgiIdleSeconds;
+        private int _rdpInputIdleSeconds = DefaultRdpInputIdleSeconds;
 
         // SHA-256 of this account's LAN pairing credential. Only the exported B-side file holds the token.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -292,6 +297,11 @@ namespace SoulLink.Models
             get => _rdpBgiIdleSeconds;
             set => _rdpBgiIdleSeconds = Math.Clamp(value, 0, MaximumRdpBgiIdleSeconds);
         }
+        public int RdpInputIdleSeconds
+        {
+            get => _rdpInputIdleSeconds;
+            set => _rdpInputIdleSeconds = Math.Clamp(value, 1, MaximumRdpInputIdleSeconds);
+        }
         /// <summary>登录名（RDP 里的大小写常与 Windows 账户不同，比如 A2）</summary>
         public string RdpUserName { get; set; } = "";
         /// <summary>显示名 / 标签页标题</summary>
@@ -319,6 +329,13 @@ namespace SoulLink.Models
         public int RdpNetworkConnectionType { get; set; } = 6;
         /// <summary>性能预设：0=自动 1=省带宽 2=均衡 3=高画质</summary>
         public int RdpPerformanceMode { get; set; } = 3;
+        internal int RdpPerformanceFlags => RdpLowBandwidth ? 0x6F : RdpPerformanceMode switch
+        {
+            1 => 0x6F,
+            2 => 0x18F,
+            3 => 0x180,
+            _ => 0
+        };
         /// <summary>组合键：0=本机 1=远端 2=仅全屏时远端</summary>
         public int RdpKeyboardHookMode { get; set; } = 1;
         public bool RdpRedirectPrinters { get; set; } = false;
@@ -1183,6 +1200,8 @@ namespace SoulLink.Models
         public bool Enabled { get; set; }
         public string DailyTime { get; set; } = "08:00";
         public string LastRun { get; set; } = "";
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? LastScheduledOccurrence { get; set; }
         public int RunCount { get; set; }
 
         // 旧配置有最后一次运行时间，但没有此前累计次数。

@@ -740,6 +740,7 @@ namespace SoulLink.Services
             public string? AppVersion { get; set; }
             public bool StillCapture { get; set; }
             public uint BgiChildPid { get; set; }
+            public bool? BgiForegroundConfirmed { get; set; }
             public bool ProgramLaunch { get; set; }
             public bool BgiSessionLaunchSupported { get; set; }
             public bool BgiSessionRunAsAdminSupported { get; set; }
@@ -961,8 +962,8 @@ namespace SoulLink.Services
         public Task<RelayResponse?> ReleaseAllAsync()
             => SendAsync(new { Cmd = "releaseall" }, 250);
 
-        public Task<RelayResponse?> ConfigureHotkeyAsync(string spec, bool trace = false)
-            => SendAsync(new { Cmd = "hotkey", Hotkey = spec ?? "", Trace = trace });
+        public Task<RelayResponse?> ConfigureHotkeyAsync(string spec, string fullScreen, string exitFullScreen)
+            => SendAsync(new { Cmd = "hotkey", Hotkey = spec, FullScreenHotkey = fullScreen, ExitFullScreenHotkey = exitFullScreen });
 
         public Task<RelayResponse?> CursorAsync() => SendAsync(new { Cmd = "cursor" });
         internal Task<RelayResponse?> InputReadyAsync() => SendAsync(new { Cmd = "inputready" }, 700);

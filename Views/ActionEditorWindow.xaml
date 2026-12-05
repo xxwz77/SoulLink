@@ -257,8 +257,6 @@
                         <CheckBox x:Name="BgiQueueCheck" Style="{StaticResource GlassCheckBox}"
                                   Content="使用茶包助手接口" ToolTipService.ShowOnDisabled="True"
                                   Checked="ActionOptions_Changed" Unchecked="ActionOptions_Changed" />
-                        <CheckBox x:Name="DesktopBgiHelperCheck" Style="{StaticResource GlassCheckBox}" Margin="0,6,0,0"
-                                  Content="使用开发版桌面启动助手（本机快捷动作）" />
                         <TextBlock x:Name="BgiQueueHint" Style="{StaticResource Caption}" Margin="2,5,0,0"
                                    Text="默认直接执行。仅支持用本机 BetterGI 打开一条龙或配置组。" TextWrapping="Wrap" />
                     </StackPanel>
@@ -267,11 +265,13 @@
                         <TextBlock Text="程序启动方式" Style="{StaticResource Label}" />
                         <ComboBox x:Name="ProgramLaunchBox" SelectedValuePath="Tag" Margin="0,5,0,0" MinHeight="32"
                                   AutomationProperties.Name="程序启动方式" SelectionChanged="ActionOptions_Changed">
-                            <ComboBoxItem Content="资源管理器" Tag="{x:Static models:ProgramLaunchMode.Explorer}" />
-                            <ComboBoxItem Content="隐藏 BAT" Tag="{x:Static models:ProgramLaunchMode.HiddenBat}" />
+                            <ComboBoxItem Content="子进程" Tag="{x:Static models:ProgramLaunchMode.ChildProcess}"
+                                          ToolTip="本机角色的 BetterGI 由角色代理直接启动并继承其权限。" />
+                            <ComboBoxItem Content="资源管理器" Tag="{x:Static models:ProgramLaunchMode.Explorer}"
+                                          ToolTip="由目标会话的资源管理器打开程序。" />
+                            <ComboBoxItem Content="隐藏 BAT" Tag="{x:Static models:ProgramLaunchMode.HiddenBat}"
+                                          ToolTip="通过隐藏的批处理窗口启动程序。" />
                         </ComboBox>
-                        <TextBlock x:Name="BatchLaunchModeText" Text="隐藏 BAT（当前程序为批处理脚本）"
-                                   Style="{StaticResource Caption}" Margin="2,5,0,0" Visibility="Collapsed" />
                         <TextBlock x:Name="WorkingDirectoryLabel" Text="工作目录（可选）" Style="{StaticResource Label}" Margin="0,10,0,5" />
                         <TextBox x:Name="WorkingDirectoryBox" Style="{StaticResource GlassTextBox}"
                                  AutomationProperties.LabeledBy="{Binding ElementName=WorkingDirectoryLabel}"

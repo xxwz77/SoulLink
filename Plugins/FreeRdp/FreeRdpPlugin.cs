@@ -30,7 +30,8 @@ public sealed class FreeRdpPlugin : ISoulLinkDesktopPlugin, IExperimentalRdpRend
     {
         var text = new System.Windows.Controls.TextBlock
         {
-            Text = "在「远程控制 → 用户配置」选择 FreeRDP，然后在画面顶栏选择输出模式。",
+            Text = "启用 Experimental 后，在「远程控制 → 用户配置」选择 FreeRDP，再从画面顶栏选择输出模式。"
+                + "远端遮罩适用于已授权远控并投送代理的同机 RDP 会话。切换到正常渲染可撤下遮罩。",
             TextWrapping = System.Windows.TextWrapping.Wrap,
             Margin = new System.Windows.Thickness(12)
         };

@@ -7,6 +7,7 @@ const string anotherSid = "S-1-5-21-123-456-789-1002";
 const uint consoleId = 1;
 var expected = new RdpSessionOperation.Session(7, expectedSid, 123456, 2, "rdp-tcp#7", "Active");
 var disconnected = expected with { State = "Disc", Station = "" };
+var detached = disconnected with { Protocol = 0 };
 var physical = expected with { Id = (int)consoleId, Station = "Console", Protocol = 0 };
 var otherUser = expected with { Id = 8, OwnerSid = anotherSid };
 
@@ -51,6 +52,10 @@ foreach (var (host, paired, local) in new (string?, bool, bool)[]
 }
 Check(RdpSessionOperation.Select([disconnected, otherUser], expectedSid, 0, consoleId).session == disconnected,
     "a disconnected RDP session is selected by its exact Windows SID");
+Check(RdpSessionOperation.Select([detached], expectedSid, 7, consoleId, forConnection: true).session == detached
+    && RdpSessionOperation.Select([detached], expectedSid, 7, consoleId).error != null
+    && RdpSessionOperation.Select([detached], expectedSid, 7, 7, forConnection: true).error != null,
+    "an off-console login with a cleared protocol and station is eligible for reconnect only");
 Check(RdpSessionOperation.Select([physical], expectedSid, 0, consoleId).error != null &&
     RdpSessionOperation.Select([expected with { Id = (int)consoleId }], expectedSid, 0, consoleId).error != null &&
     RdpSessionOperation.Select([expected], expectedSid, 0, uint.MaxValue).error != null,
@@ -60,6 +65,30 @@ Check(RdpSessionOperation.Select([expected, expected with { Id = 12 }], expected
     "an ambiguous user must have an exact configured session ID");
 Check(RdpSessionOperation.Select([null], expectedSid, 0, consoleId).error != null,
     "an unverified session cannot be used as a logoff target");
+
+(RdpSessionOperation.Session? session, string? error) FindForConnection(string user, string login, int configuredId)
+{
+    if (user != "fixture" || login != @"FIXTURE\fixture") return (null, "the two Windows principals do not agree");
+    return RdpSessionOperation.Select([expected, expected with { Id = 12 }], expectedSid, configuredId, consoleId);
+}
+Check(RdpSessionOperation.FindConnectionTarget("fixture", @"FIXTURE\fixture", 7, 12, null, FindForConnection).session == expected,
+    "preconnect uses a unique configured session even when the legacy discovery hint points elsewhere");
+Check(RdpSessionOperation.FindConnectionTarget("fixture", @"FIXTURE\fixture", 0, 7, null, FindForConnection).error != null,
+    "preconnect does not use an opportunistic ID to select between two logins of an unpinned account");
+Check(RdpSessionOperation.FindConnectionTarget("fixture", "another-user", 7, 7, null, FindForConnection).error != null,
+    "preconnect requires the configured account and the RDP login to agree");
+Check(RdpSessionOperation.FindConnectionTarget("fixture", "fixture", 0, 7, null,
+        (_, _, _) => (expected with { Id = 12 }, null)).error != null,
+    "preconnect rejects a changed session ID for an unpinned account");
+Check(RdpSessionOperation.FindConnectionTarget("fixture", @"FIXTURE\fixture", 7, 7, expected,
+        (_, _, _) => (disconnected, null)).session == disconnected,
+    "the same authorized login can change from active to disconnected without reauthorizing another login");
+Check(RdpSessionOperation.FindConnectionTarget("fixture", @"FIXTURE\fixture", 7, 7, expected,
+        (_, _, _) => (expected with { LogonTime = expected.LogonTime + 1 }, null)).error != null,
+    "preconnect rejects a new login at the same session ID before preparing the connection");
+Check(RdpSessionOperation.FindConnectionTarget("fixture", @"FIXTURE\fixture", 7, 7, expected,
+        (_, _, _) => RdpSessionOperation.Select([expected with { State = "Unknown" }], expectedSid, 7, consoleId)).error != null,
+    "unknown RDP connection state cannot become the preconnect target");
 
 int applications = 0;
 bool StubApply(int id)
@@ -71,8 +100,16 @@ bool StubApply(int id)
 
 var result = RdpSessionOperation.Commit(expected, () => true, _ => disconnected, () => consoleId, StubApply, disconnect: true);
 Check(result.ok && applications == 0, "startup reuses a disconnected session without requesting a second disconnect");
+result = RdpSessionOperation.Commit(expected, () => true, _ => detached, () => consoleId, StubApply, disconnect: true);
+Check(result.ok && applications == 0, "a disconnected login with cleared RDP metadata makes no call to Windows");
+result = RdpSessionOperation.Commit(expected, () => true, _ => detached with { State = "Active" }, () => consoleId,
+    StubApply, disconnect: true);
+Check(!result.ok && applications == 0, "an active session with cleared RDP metadata is never disconnected");
 result = RdpSessionOperation.Commit(expected, () => true, _ => expected, () => consoleId, StubApply, disconnect: true);
 Check(result.ok && applications == 1, "an active session is disconnected only after verification");
+result = RdpSessionOperation.Commit(expected, () => true, _ => expected with { LogonTime = expected.LogonTime + 1 },
+    () => consoleId, StubApply, disconnect: true);
+Check(!result.ok && applications == 1, "after the host probe, a reused session ID cannot be disconnected");
 
 foreach (var changed in new[] { expected with { OwnerSid = anotherSid }, expected with { LogonTime = 123457 },
     expected with { Protocol = 0 }, expected with { State = "Down" } })

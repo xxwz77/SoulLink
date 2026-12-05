@@ -2270,6 +2270,7 @@ public static partial class WebServer
 						? liveExecution.ExecutionInstanceId : liveExecution.ExecutionRunId;
 					if (!string.IsNullOrWhiteSpace(liveId)) currentRunId = "execution:" + liveId;
 				}
+				var rdp = RdpViewStatus.Get(item.Id);
 				list.Add(new
 				{
 					id = item.Id,
@@ -2279,6 +2280,9 @@ public static partial class WebServer
 					sessionId = num,
 					bound = true,
 					online = flag,
+					rdpState = rdp.State,
+					rdpFps = rdp.Fps,
+					rdpReducedFps = rdp.ReducedFps,
 					bgiRunning = (accountState?.BgiRunning ?? false),
 					bgiPid = (accountState?.BgiPid ?? 0),
 					currentRunId,

@@ -1523,13 +1523,19 @@ namespace SoulLink.Views
                         }
                         catch { }
 
-                        var prep = await BgiStartGuard.BeforeStartAsync(s.Id, exe).ConfigureAwait(true);
-                        if (!prep.Ok) { LogBus.Warn("发车已阻止：" + user, prep.Message); return; }
+                        string? owner = RdpSessionOperation.ResolveOwner(user);
+                        if (owner == null || !BgiTaskArguments.StartsTask(args))
+                        {
+                            LogBus.Warn("发车已阻止：" + user, "无法核实目标用户或任务参数。");
+                            return;
+                        }
 
-                        LogBus.Write(prep.Ok ? LogLevel.Info : LogLevel.Warn,
-                            "发车准备「" + user + "」", prep.Message);
-
-                        var rr = await SystemLauncher.LaunchAsync(s.Id, exe, args);
+                        bool Authorized() => App.Config.Accounts.Any(a =>
+                            string.Equals(a.UserName, user, StringComparison.OrdinalIgnoreCase) &&
+                            AccountScope.IsAllowed(a) && (a.SessionId == 0 || a.SessionId == s.Id) &&
+                            RdpSessionOperation.UsesLocalSession(a.RdpHost, AccountScope.IsLanAgentPaired(a)));
+                        var rr = await SystemLauncher.LaunchRoleBgiAsync(s.Id, owner, exe, args,
+                            System.IO.Path.GetDirectoryName(exe)!, closeGenshin, 0, Authorized, default);
                         LogBus.Write(rr.Ok ? LogLevel.Ok : LogLevel.Error,
                             "发车动作 BGI「" + user + "」" + (rr.Ok ? "已启动" : "启动失败"),
                             args + " · " + rr.Message);

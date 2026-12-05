@@ -48,6 +48,7 @@ public partial class ConsolePage
             FreeRdpHardwareDecodeCheck.IsChecked = account.RdpH264HardwareDecode;
             FreeRdpReducedFpsBox.Text = account.RdpReducedFrameRate.ToString(CultureInfo.InvariantCulture);
             FreeRdpBgiIdleBox.Text = account.RdpBgiIdleSeconds.ToString(CultureInfo.InvariantCulture);
+            FreeRdpInputIdleBox.Text = account.RdpInputIdleSeconds.ToString(CultureInfo.InvariantCulture);
             UpdateBackendSettingLabels(account.RdpBackend);
         }
         finally { _loadingConfig = wasLoading; }
@@ -57,7 +58,7 @@ public partial class ConsolePage
     {
         bool freeRdp = backend == RdpClientBackend.FreeRdp;
         FreeRdpConfigPanel.Visibility = freeRdp && FreeRdpBackendOption.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
-        RdpFitScaleOption.Content = freeRdp ? "等比缩放（固定远端分辨率）" : "跟随窗口（自动调整远端分辨率）";
+        PortsCheck.ToolTip = freeRdp ? "此 FreeRDP Windows 客户端不支持 COM 端口重定向，需使用 Windows RDP。" : null;
     }
 
     private void RdpBackend_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -103,8 +104,10 @@ public partial class ConsolePage
         if (_loadingConfig || _editing is not { } row || sender is not TextBox box
             || row.Account.RdpBackend != RdpClientBackend.FreeRdp || !RdpConsole.FreeRdpAvailableFor(row.Account)) return;
         bool frameRate = ReferenceEquals(box, FreeRdpReducedFpsBox);
-        int lower = frameRate ? 1 : 0;
-        int upper = frameRate ? Account.MaximumRdpReducedFrameRate : Account.MaximumRdpBgiIdleSeconds;
+        bool inputIdle = ReferenceEquals(box, FreeRdpInputIdleBox);
+        int lower = frameRate || inputIdle ? 1 : 0;
+        int upper = inputIdle ? Account.MaximumRdpInputIdleSeconds
+            : frameRate ? Account.MaximumRdpReducedFrameRate : Account.MaximumRdpBgiIdleSeconds;
         if (!int.TryParse(box.Text, NumberStyles.None, CultureInfo.InvariantCulture, out int value)
             || value < lower || value > upper)
         {
@@ -112,7 +115,13 @@ public partial class ConsolePage
             return;
         }
 
-        if (frameRate)
+        if (inputIdle)
+        {
+            if (row.Account.RdpInputIdleSeconds == value) return;
+            row.Account.RdpInputIdleSeconds = value;
+            row.Console?.SetFreeRdpInputIdleSeconds(value);
+        }
+        else if (frameRate)
         {
             if (row.Account.RdpReducedFrameRate == value) return;
             row.Account.RdpReducedFrameRate = value;
@@ -124,7 +133,7 @@ public partial class ConsolePage
         }
 
         ConfigStore.Save(App.Config);
-        row.Console?.SetFreeRdpTuning(row.Account.RdpReducedFrameRate, row.Account.RdpBgiIdleSeconds);
+        if (!inputIdle) row.Console?.SetFreeRdpTuning(row.Account.RdpReducedFrameRate, row.Account.RdpBgiIdleSeconds);
         CfgSub.Text = "已自动保存";
     }
 
@@ -132,23 +141,52 @@ public partial class ConsolePage
     {
         if (_loadingConfig || _editing?.Account is not { } account || sender is not TextBox box) return;
         bool frameRate = ReferenceEquals(box, FreeRdpReducedFpsBox);
-        string saved = (frameRate ? account.RdpReducedFrameRate : account.RdpBgiIdleSeconds)
+        int value = ReferenceEquals(box, FreeRdpInputIdleBox) ? account.RdpInputIdleSeconds
+            : frameRate ? account.RdpReducedFrameRate : account.RdpBgiIdleSeconds;
+        string saved = value
             .ToString(CultureInfo.InvariantCulture);
         if (box.Text == saved) return;
         box.Text = saved;
         CfgSub.Text = "已显示保存的数值";
     }
 
-    private void OnFreeRdpStateChanged(RdpConsole console)
+    private void OnFreeRdpStateChanged(UserRow row, RdpConsole console)
     {
         if (!Dispatcher.CheckAccess())
         {
-            if (!Dispatcher.HasShutdownStarted) _ = Dispatcher.InvokeAsync(() => OnFreeRdpStateChanged(console));
+            if (!Dispatcher.HasShutdownStarted) _ = Dispatcher.InvokeAsync(() => OnFreeRdpStateChanged(row, console));
             return;
         }
 
+        if (!ReferenceEquals(row.Console, console)) return;
+        PublishRdpViewStatus(row);
         if (ReferenceEquals(_viewing?.Console, console)) RefreshFreeRdpViewOps();
     }
+
+    private static void PublishRdpViewStatus(UserRow row)
+    {
+        var console = row.Console;
+        var state = console switch
+        {
+            { IsConnected: true, UsesFreeRdp: true } => FreeRdpViewState(console.FreeRdpEffectiveState),
+            { IsConnected: true } => "normal",
+            { IsRdpConnecting: true } => "connecting",
+            _ => "disconnected"
+        };
+        RdpViewStatus.Set(row.Account.Id, new(state, console?.FreeRdpPresentedFramesPerSecond,
+            state == "reduced" ? row.Account.RdpReducedFrameRate : null));
+    }
+
+    private static string FreeRdpViewState(int state) => state switch
+    {
+        1 => "normal",
+        2 => "paused",
+        3 or 5 => "render-paused",
+        4 => "reduced",
+        6 => "waiting-mask",
+        7 => "restoring",
+        _ => "connecting"
+    };
 
     private void RefreshFreeRdpViewOps()
     {
@@ -161,14 +199,14 @@ public partial class ConsolePage
         int state = console.FreeRdpEffectiveState;
         var mode = _viewing!.Account.RdpInitialRenderMode;
         if (mode == RdpRenderMode.Pause) mode = RdpRenderMode.Normal;
-        (string label, string detail) = state switch
+        (string label, string detail) = FreeRdpViewState(state) switch
         {
-            1 => ("正常", "保持 RDP 图形传输，本地按正常模式提交画面"),
-            2 => ("RDP 已暂停", "远端 RDP 图形传输已暂停，会话仍连接"),
-            3 => ("前台不渲染", "图形传输继续，本地不刷新 RDP 画面"),
-            4 => ($"已降帧·{_viewing?.Account.RdpReducedFrameRate ?? Account.DefaultRdpReducedFrameRate}帧", "图形传输继续，本地按设置的帧率刷新画面"),
-            6 => ("等待远端遮罩", "正在等待远端桌面显示遮罩"),
-            7 => ("等待画面恢复", "正在等待遮罩撤除后的新画面"),
+            "normal" => ("正常", "保持 RDP 图形传输，本地按正常模式提交画面"),
+            "paused" => ("RDP 已暂停", "远端 RDP 图形传输已暂停，会话仍连接"),
+            "render-paused" => ("前端渲染已暂停", "图形传输继续，本地不刷新 RDP 画面"),
+            "reduced" => ($"已降帧·{_viewing?.Account.RdpReducedFrameRate ?? Account.DefaultRdpReducedFrameRate}帧", "图形传输继续，本地按设置的帧率刷新画面"),
+            "waiting-mask" => ("等待远端遮罩", "正在等待远端桌面显示遮罩"),
+            "restoring" => ("等待画面恢复", "正在等待遮罩撤除后的新画面"),
             _ => ("连接中", "FreeRDP 正在连接或等待画面状态")
         };
         if (state is 1 or 4 && !console.FreeRdpHasPresentedFrame)
@@ -200,8 +238,7 @@ public partial class ConsolePage
         switch (console.FreeRdpRemoteMaskStatus)
         {
             case RdpRemoteMaskSession.Status.Visible:
-                if (state == 3) label = "远端遮罩已启用";
-                else if (state == 6) label = "等待遮罩画面到达";
+                if (state == 6) label = "等待遮罩画面到达";
                 detail += " · 远端助手已确认遮罩显示";
                 break;
             case RdpRemoteMaskSession.Status.Waiting:
@@ -213,7 +250,8 @@ public partial class ConsolePage
                 detail += " · 等待远端确认遮罩已隐藏";
                 break;
             case RdpRemoteMaskSession.Status.Unavailable:
-                label = state == 7 ? "撤除遮罩未确认" : "远端遮罩未确认";
+                if (state is not (2 or 3))
+                    label = state == 7 ? "撤除遮罩未确认" : "远端遮罩未确认";
                 detail += " · 未收到远端遮罩助手的有效确认";
                 break;
         }

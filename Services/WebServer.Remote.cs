@@ -21,7 +21,8 @@ public static partial class WebServer
 
     private static readonly string[] RemoteSessionFields =
     [
-        "id", "user", "nick", "label", "sessionId", "bound", "online", "bgiRunning", "currentRunId",
+        "id", "user", "nick", "label", "sessionId", "bound", "online", "rdpState", "rdpFps", "rdpReducedFps",
+        "bgiRunning", "currentRunId",
         "runtimeComplete", "bgiLogIdleMinutes", "today", "recording", "screen", "taskName", "configGroup",
         "taskElapsed", "routeProgress", "round", "role", "eta", "roundRemain", "action", "actionAt", "actionOutcome",
         "activeCharacter", "activeCharacterAt", "recentSkill", "recentSkillOutcome", "recentSkillAt",

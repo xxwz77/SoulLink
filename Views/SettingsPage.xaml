@@ -214,13 +214,59 @@
                                                      AutomationProperties.Name="远程账号密码" />
                                     </StackPanel>
                                 </Grid>
-                                <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                <WrapPanel Margin="0,10,0,0">
                                     <Button x:Name="RemoteLoginButton" Content="登录" Style="{StaticResource PrimaryButton}"
                                             Padding="16,7" Click="RemoteLogin_Click" />
                                     <Button x:Name="RemoteRegisterButton" Content="注册" Style="{StaticResource GhostButton}"
                                             Padding="16,7" Margin="8,0,0,0" Click="RemoteRegister_Click" />
+                                    <Button x:Name="RemoteForgotPasswordButton" Content="忘记密码" Style="{StaticResource GhostButton}"
+                                            Padding="16,7" Margin="8,0,0,0" Click="RemoteForgotPassword_Click" />
                                     <Button x:Name="RemoteReviewButton" Content="刷新审核" Style="{StaticResource GhostButton}"
                                             Padding="16,7" Margin="8,0,0,0" Visibility="Collapsed" Click="RemoteReview_Click" />
+                                </WrapPanel>
+                                <StackPanel x:Name="RemoteRegistrationPanel" Visibility="Collapsed" Margin="0,12,0,0">
+                                    <TextBlock Text="邮箱" Style="{StaticResource Caption}" />
+                                    <TextBox x:Name="RemoteEmailBox" Style="{StaticResource GlassTextBox}"
+                                             Margin="0,5,0,8" MaxLength="254" AutomationProperties.Name="注册邮箱"
+                                             TextChanged="RemoteRegistrationInput_Changed" />
+                                    <TextBlock Text="邮箱验证码" Style="{StaticResource Caption}" />
+                                    <DockPanel Margin="0,5,0,0">
+                                        <Button x:Name="RemoteSendCodeButton" DockPanel.Dock="Right" Content="发送验证码"
+                                                Style="{StaticResource GhostButton}" Margin="8,0,0,0"
+                                                Click="RemoteSendCode_Click" />
+                                        <TextBox x:Name="RemoteCodeBox" MaxLength="6" Style="{StaticResource GlassTextBox}"
+                                                 AutomationProperties.Name="邮箱验证码"
+                                                 TextChanged="RemoteRegistrationInput_Changed" />
+                                    </DockPanel>
+                                    <Button x:Name="RemoteSubmitRegistrationButton" Content="创建账号"
+                                            Style="{StaticResource PrimaryButton}" HorizontalAlignment="Left"
+                                            Margin="0,10,0,0" Padding="16,7" Click="RemoteSubmitRegistration_Click" />
+                                </StackPanel>
+                                <StackPanel x:Name="RemotePasswordResetPanel" Visibility="Collapsed" Margin="0,12,0,0">
+                                    <TextBlock Text="已绑定的邮箱" Style="{StaticResource Caption}" />
+                                    <TextBox x:Name="RemotePasswordResetEmail" Style="{StaticResource GlassTextBox}"
+                                             Margin="0,5,0,8" MaxLength="254" AutomationProperties.Name="已绑定的邮箱"
+                                             TextChanged="RemotePasswordResetInput_Changed" />
+                                    <TextBlock Text="邮箱验证码" Style="{StaticResource Caption}" />
+                                    <DockPanel Margin="0,5,0,8">
+                                        <Button x:Name="RemotePasswordResetSendCode" DockPanel.Dock="Right" Content="发送验证码"
+                                                Style="{StaticResource GhostButton}" Margin="8,0,0,0"
+                                                Click="RemotePasswordResetSendCode_Click" />
+                                        <TextBox x:Name="RemotePasswordResetCode" MaxLength="6" Style="{StaticResource GlassTextBox}"
+                                                 AutomationProperties.Name="重置密码邮箱验证码"
+                                                 TextChanged="RemotePasswordResetInput_Changed" />
+                                    </DockPanel>
+                                    <TextBlock Text="新密码（8–128 个字符）" Style="{StaticResource Caption}" />
+                                    <PasswordBox x:Name="RemotePasswordResetValue" Style="{StaticResource GlassPasswordBox}"
+                                                 Margin="0,5,0,8" MaxLength="128" AutomationProperties.Name="重置密码的新密码"
+                                                 PasswordChanged="RemotePasswordResetInput_Changed" />
+                                    <TextBlock Text="确认新密码" Style="{StaticResource Caption}" />
+                                    <PasswordBox x:Name="RemotePasswordResetConfirm" Style="{StaticResource GlassPasswordBox}"
+                                                 Margin="0,5,0,0" MaxLength="128" AutomationProperties.Name="重置密码的确认密码"
+                                                 PasswordChanged="RemotePasswordResetInput_Changed" />
+                                    <Button x:Name="RemotePasswordResetSubmit" Content="重置密码"
+                                            Style="{StaticResource PrimaryButton}" HorizontalAlignment="Left"
+                                            Margin="0,10,0,0" Padding="16,7" Click="RemotePasswordResetSubmit_Click" />
                                 </StackPanel>
                             </StackPanel>
                             <WrapPanel x:Name="RemoteAccountPanel" Margin="0,10,0,0" VerticalAlignment="Center" Visibility="Collapsed">
@@ -232,9 +278,58 @@
                                 </Border>
                                 <Button x:Name="RemoteDevicesButton" Content="远程设备" Style="{StaticResource PrimaryButton}"
                                         Padding="14,7" Click="RemoteDevices_Click" />
+                                <Button x:Name="RemoteEmailBindingButton" Content="账号安全" Style="{StaticResource GhostButton}"
+                                        Padding="14,7" Margin="8,0,0,0" Click="RemoteEmailBinding_Click" />
                                 <Button x:Name="RemoteLogoutButton" Content="退出登录" Style="{StaticResource GhostButton}"
                                         Padding="14,7" Margin="8,0,0,0" Click="RemoteLogout_Click" />
                             </WrapPanel>
+                            <StackPanel x:Name="RemoteEmailBindingPanel" Visibility="Collapsed" Margin="0,12,0,0">
+                                <StackPanel x:Name="RemoteBindingAddressFields">
+                                    <TextBlock Text="绑定邮箱后可修改用户名和密码。" Style="{StaticResource Caption}" TextWrapping="Wrap" />
+                                    <TextBlock Text="邮箱" Style="{StaticResource Caption}" Margin="0,8,0,0" />
+                                    <TextBox x:Name="RemoteBindingAddress" Style="{StaticResource GlassTextBox}"
+                                             Margin="0,5,0,8" MaxLength="254" AutomationProperties.Name="绑定邮箱"
+                                             TextChanged="RemoteBindingInput_Changed" />
+                                </StackPanel>
+                                <StackPanel x:Name="RemoteCredentialOptions" Visibility="Collapsed">
+                                    <TextBlock x:Name="RemoteCredentialEmail" Style="{StaticResource Caption}" TextWrapping="Wrap" />
+                                    <ComboBox x:Name="RemoteCredentialAction" SelectedIndex="0" Margin="0,5,0,8"
+                                              AutomationProperties.Name="修改用户名或密码"
+                                              SelectionChanged="RemoteCredentialAction_Changed">
+                                        <ComboBoxItem Content="修改用户名" />
+                                        <ComboBoxItem Content="修改密码" />
+                                    </ComboBox>
+                                </StackPanel>
+                                <TextBlock Text="当前密码" Style="{StaticResource Caption}" />
+                                <PasswordBox x:Name="RemoteBindingPassword" Style="{StaticResource GlassPasswordBox}"
+                                             Margin="0,5,0,8" MaxLength="128" AutomationProperties.Name="当前密码"
+                                             PasswordChanged="RemoteBindingInput_Changed" />
+                                <StackPanel x:Name="RemoteCredentialUsernameFields" Visibility="Collapsed">
+                                    <TextBlock Text="新用户名" Style="{StaticResource Caption}" />
+                                    <TextBox x:Name="RemoteCredentialUsername" Style="{StaticResource GlassTextBox}"
+                                             Margin="0,5,0,8" MaxLength="32" AutomationProperties.Name="新用户名"
+                                             TextChanged="RemoteBindingInput_Changed" />
+                                </StackPanel>
+                                <StackPanel x:Name="RemoteCredentialPasswordFields" Visibility="Collapsed">
+                                    <TextBlock Text="新密码（8–128 个字符）" Style="{StaticResource Caption}" />
+                                    <PasswordBox x:Name="RemoteCredentialPassword" Style="{StaticResource GlassPasswordBox}"
+                                                 Margin="0,5,0,8" MaxLength="128" AutomationProperties.Name="修改密码的新密码"
+                                                 PasswordChanged="RemoteBindingInput_Changed" />
+                                    <TextBlock Text="确认新密码" Style="{StaticResource Caption}" />
+                                    <PasswordBox x:Name="RemoteCredentialPasswordConfirm" Style="{StaticResource GlassPasswordBox}"
+                                                 Margin="0,5,0,8" MaxLength="128" AutomationProperties.Name="修改密码的确认密码"
+                                                 PasswordChanged="RemoteBindingInput_Changed" />
+                                </StackPanel>
+                                <TextBlock Text="邮箱验证码" Style="{StaticResource Caption}" />
+                                <DockPanel Margin="0,5,0,0">
+                                    <Button x:Name="RemoteBindingSendCodeButton" DockPanel.Dock="Right" Content="发送验证码"
+                                            Margin="8,0,0,0" Style="{StaticResource GhostButton}" Click="RemoteBindingSendCode_Click" />
+                                    <TextBox x:Name="RemoteBindingCode" MaxLength="6" Style="{StaticResource GlassTextBox}"
+                                             AutomationProperties.Name="账号安全邮箱验证码" TextChanged="RemoteBindingInput_Changed" />
+                                </DockPanel>
+                                <Button x:Name="RemoteBindingSubmitButton" Content="确认绑定" Style="{StaticResource PrimaryButton}"
+                                        Margin="0,10,0,0" HorizontalAlignment="Left" Padding="16,7" Click="RemoteBindingSubmit_Click" />
+                            </StackPanel>
                             <TextBlock x:Name="RemoteDeviceStatus" Style="{StaticResource Caption}" Margin="0,7,0,0"
                                        Visibility="Collapsed" TextWrapping="Wrap" />
                             <TextBlock x:Name="RemoteAccountStatus" Style="{StaticResource Caption}" Margin="0,7,0,0"

@@ -58,7 +58,7 @@ internal static class FreeRdpMaskHelper
     private static void VerifyRoot(string root)
     {
         if (!ProtectedScheduledHelpers.IsProtectedDirectory(root))
-            throw new UnauthorizedAccessException("SoulLink 开发版引擎目录未受保护。");
+            throw new UnauthorizedAccessException("SoulLink 引擎目录未受保护。");
 
         const FileSystemRights replace = FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.Delete
             | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;

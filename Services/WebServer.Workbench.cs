@@ -303,7 +303,9 @@ public static partial class WebServer
             ExePath = input.ExePath?.Trim() ?? "", Arguments = input.Arguments ?? "", Kind = input.Kind,
             DelaySeconds = input.DelaySeconds, StopBgiFirst = input.StopBgiFirst, CloseGenshin = input.CloseGenshin,
             StopWaitSeconds = input.StopWaitSeconds, BgiQueueMode = input.BgiQueueMode, LegacySchedule = old?.LegacySchedule,
-            LaunchMode = old?.LaunchMode ?? ProgramLaunchMode.Explorer
+            LaunchMode = old?.LaunchMode ?? ProgramLaunchMode.Explorer,
+            LaunchModeExplicit = old?.LaunchModeExplicit == true,
+            UseDesktopBgiHelper = old?.UseDesktopBgiHelper == true
         };
         if (old != null && SameWorkbenchProgram(action, old)) action.WorkingDirectory = old.WorkingDirectory;
         if (input.Steps is { } steps)
@@ -332,6 +334,8 @@ public static partial class WebServer
                 {
                     task.Id = previous.Id;
                     task.LaunchMode = previous.LaunchMode;
+                    task.LaunchModeExplicit = previous.LaunchModeExplicit;
+                    task.UseDesktopBgiHelper = previous.UseDesktopBgiHelper;
                     if (SameWorkbenchProgram(task, previous)) task.WorkingDirectory = previous.WorkingDirectory;
                     remaining.Remove(previous);
                 }

@@ -2174,6 +2174,27 @@ function userDailyMetrics(today) {
   ].map(([label, value]) => '<div><dt>' + label + '</dt><dd>' + value + '</dd></div>').join('');
 }
 
+function formatRdpStatus(session) {
+  const states = {
+    disconnected: 'RDP 未连接',
+    connecting: 'RDP 连接中',
+    normal: 'RDP 正常',
+    paused: 'RDP 暂停',
+    'render-paused': '渲染暂停',
+    reduced: '降帧',
+    'waiting-mask': '等待遮罩',
+    restoring: '画面恢复中'
+  };
+  if (!Object.hasOwn(states, session.rdpState)) return '';
+  const state = states[session.rdpState];
+  const fps = Number.isFinite(session.rdpFps) && session.rdpFps >= 0
+    ? overviewNumberFormat.format(Math.round(session.rdpFps * 10) / 10) : '';
+  const cap = session.rdpState === 'reduced' && Number.isInteger(session.rdpReducedFps) && session.rdpReducedFps > 0
+    ? overviewNumberFormat.format(session.rdpReducedFps) : '';
+  if (!fps) return cap ? state + ' · 限 ' + cap + ' FPS' : state;
+  return state + ' · ' + fps + ' FPS' + (cap && cap !== fps ? '（限 ' + cap + '）' : '');
+}
+
 function updateUserCard(card, u) {
   const tags = [];
   if (u.bgiRunning) tags.push('<span class="tag bgi">BGI ' +
@@ -2184,6 +2205,8 @@ function updateUserCard(card, u) {
   let sub = '';
   if (!u.online) sub = '会话未连接';
   else sub = esc(u.screen) + ' · 通道就绪 · ' + (u.bgiRunning ? 'BGI#' + u.bgiPid : 'BGI 未运行');
+  const rdpStatus = formatRdpStatus(u);
+  if (rdpStatus) sub += ' · ' + esc(rdpStatus);
 
   // 运行详情来自该账号的日志解析状态。
   let detail = '';

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
@@ -12,6 +13,43 @@ namespace SoulLink.Services;
 internal static partial class RemoteLink
 {
     private sealed record LanAddressReply(bool Ok);
+    private static readonly HttpClient LanReadClient = new(new HttpClientHandler
+    {
+        UseProxy = false, AllowAutoRedirect = false, UseCookies = false
+    }) { MaxResponseContentBufferSize = 2 * 1024 * 1024 };
+
+    private static async Task<IReadOnlyList<Session>?> TryLanOverviewAsync(Device device, CancellationToken cancellationToken)
+    {
+        if (!Uri.TryCreate(device.LanAddress, UriKind.Absolute, out var origin) ||
+            origin.Scheme is not ("http" or "https") || origin.AbsolutePath != "/" ||
+            origin.Query.Length != 0 || origin.Fragment.Length != 0 || origin.UserInfo.Length != 0 ||
+            !IPAddress.TryParse(origin.IdnHost.Trim('[', ']'), out var ip) || !IsPrivateLanIp(ip))
+            return null;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromMilliseconds(750));
+        try
+        {
+            // Direct access uses the device's existing LAN policy. Cloud credentials stay on the cloud connection.
+            using var response = await LanReadClient.GetAsync(new Uri(origin, "/api/sessions"), timeout.Token)
+                .ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode) return null;
+            var overview = await response.Content.ReadFromJsonAsync<OverviewReply>(Json, timeout.Token).ConfigureAwait(false);
+            return overview is { Ok: true } && string.Equals(overview.DeviceId, device.Id, StringComparison.OrdinalIgnoreCase)
+                ? overview.Sessions ?? [] : null;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { return null; }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or NotSupportedException) { return null; }
+    }
+
+    private static bool IsPrivateLanIp(IPAddress ip)
+    {
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        byte[] address = ip.GetAddressBytes();
+        return address.Length == 4
+            ? address[0] == 10 || address[0] == 192 && address[1] == 168 ||
+              address[0] == 172 && address[1] is >= 16 and <= 31 || address[0] == 169 && address[1] == 254
+            : ip.IsIPv6LinkLocal || (address[0] & 0xfe) == 0xfc;
+    }
 
     internal static async Task PublishLanAddressAsync(Uri endpoint, string deviceId, string deviceToken,
         CancellationToken cancellationToken)

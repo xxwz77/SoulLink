@@ -23,6 +23,7 @@ internal interface IExperimentalRdpRenderClient
     event Action? StateChanged;
     int EffectiveState { get; }
     bool HasPresentedFrame { get; }
+    double? PresentedFramesPerSecond => null;
     bool HardwareDecodeRequested => false;
     bool HardwareDecodeConfirmed => false;
     int BgiActivity { get; }
@@ -34,7 +35,9 @@ internal interface IExperimentalRdpRenderClient
     Task<bool> ConnectAsync(RdpRenderConnection connection, CancellationToken cancellationToken);
     bool SetMode(RdpRenderMode mode);
     void SetTuning(int reducedFrameRate, int bgiIdleSeconds) { }
+    void SetInputIdleSeconds(int seconds) { }
     void SetScaleMode(int mode);
+    bool SetKeyboardHookMode(int mode) => false;
     void NotifyViewportShown();
     void NotifyViewportClick() { }
     void RequestInputFocus() { }

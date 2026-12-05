@@ -749,7 +749,8 @@ namespace SoulLink.Views
         {
             try
             {
-                bool connected = _viewing?.Console?.IsConnected == true;
+                var console = _viewing?.Console;
+                bool connected = console?.IsConnected == true;
                 var win = Window.GetWindow(this);
                 bool pageVisible = win != null && win.IsVisible
                                    && win.WindowState != WindowState.Minimized
@@ -764,7 +765,9 @@ namespace SoulLink.Views
                 bool locked = pageVisible && IsShieldLockedNow();
                 bool armed = locked && !_shieldReleased;
 
-                UpdateInputIndicator(connected && pageVisible && !armed, armed);
+                bool inputFocused = console is not { UsesFreeRdp: true }
+                    || console.IsCurrentHotkeySurface && console.RdpSurfaceHasFocus;
+                UpdateInputIndicator(connected && pageVisible && !armed && inputFocused, armed);
             }
             catch { }
         }
@@ -963,9 +966,7 @@ namespace SoulLink.Views
                 if (hit != null) SetFocusFromShield(hit);
             }
 
-            SetShieldReleased(true);
-            try { _viewing?.Console?.OnShieldReleased(); } catch { }
-            UpdateInputIndicator(true);
+            if (_viewing is { } row) EnterTakeover(row);
             Debug("保护层已解除（完整消费首次 Down/Up 后解锁）");
         }
 
@@ -1751,6 +1752,7 @@ namespace SoulLink.Views
                     ViewOps.Visibility = Visibility.Visible;
                     SetFocus(row, reason: "tab-click");
                     if (returningToView) SyncNativeVisibility();
+                    FocusUnprotectedRdpSelection(row);
                 }
                 else { _showGeneralSettings = false; _ = ShowViewPageAsync(row); }
             };
@@ -1836,6 +1838,7 @@ namespace SoulLink.Views
                 {
                     if (!ReferenceEquals(row, _viewing)) return;
                     ApplyLayout();
+                    FocusUnprotectedRdpSelection(row);
                 }), System.Windows.Threading.DispatcherPriority.Loaded);
             }
 
@@ -1864,10 +1867,23 @@ namespace SoulLink.Views
                     }
                     SetBusyVisible(false);
                     RefreshShieldAfterLayout(row);
+                    FocusUnprotectedRdpSelection(row);
                 }
                 return result;
             }
             return (true, "画面已连接。");
+        }
+
+        private void FocusUnprotectedRdpSelection(UserRow row)
+        {
+            if (App.Config.Settings.RdpCaptureOnClick || row.Console is not { } console) return;
+            _ = Dispatcher.InvokeAsync(() =>
+            {
+                if (!App.Config.Settings.RdpCaptureOnClick && !_busyVisible && !_pageHidden && ViewPage.IsVisible
+                    && ReferenceEquals(row, _viewing) && ReferenceEquals(console, row.Console)
+                    && console.IsConnected && !console.RdpSurfaceHasFocus)
+                    console.ForceKeyboardFocus();
+            }, System.Windows.Threading.DispatcherPriority.Input);
         }
 
         /// <summary>
@@ -1880,6 +1896,7 @@ namespace SoulLink.Views
         {
             if (row.Console == null) return (false, "Console 未初始化");
             if (ReferenceEquals(row, _viewing)) SetBusyVisible(true, "正在连接 " + row.Account.Caption + " …");
+            if (!row.Console.IsConnected) RdpViewStatus.Set(row.Account.Id, new("connecting"));
 
             try
             {
@@ -1918,6 +1935,7 @@ namespace SoulLink.Views
                 App.AppendErrorLog("ConsolePage.Connect", ex);
                 return (false, "异常：" + ex.Message);
             }
+            finally { PublishRdpViewStatus(row); }
         }
 
         private async Task<int> WaitForLocalRdpSessionAsync(UserRow row)
@@ -2442,6 +2460,7 @@ namespace SoulLink.Views
                 RdpH264HardwareDecode = src.RdpH264HardwareDecode,
                 RdpReducedFrameRate = src.RdpReducedFrameRate,
                 RdpBgiIdleSeconds = src.RdpBgiIdleSeconds,
+                RdpInputIdleSeconds = src.RdpInputIdleSeconds,
                 RdpUserName = src.RdpUserName,
                 IconBase64 = src.IconBase64,
                 RdpWidth = src.RdpWidth,
@@ -2505,6 +2524,7 @@ namespace SoulLink.Views
         private bool _autoSaveHooked;
         private bool _suppressAutoSave;
         private bool _loadingConfig;
+        private string? _configScrollAccountId;
 
         /// <summary>
         /// 把当前表单里的"非文本"选项写回账号并保存。
@@ -2522,7 +2542,9 @@ namespace SoulLink.Views
             a.RdpPerformanceMode = TagOf(PerformanceCombo, a.RdpPerformanceMode);
             a.RdpNetworkConnectionType = TagOf(NetworkCombo, a.RdpNetworkConnectionType);
             a.RdpAudioMode = TagOf(AudioCombo, a.RdpAudioMode);
-            a.RdpKeyboardHookMode = TagOf(KeyboardCombo, a.RdpKeyboardHookMode);
+            int keyboardMode = TagOf(KeyboardCombo, a.RdpKeyboardHookMode);
+            bool keyboardChanged = a.RdpKeyboardHookMode != keyboardMode;
+            a.RdpKeyboardHookMode = keyboardMode;
 
             if (AutoDiscCheck.IsEnabled && RdpConsole.UsesLocalSession(a)) a.RdpAutoDisconnect = AutoDiscCheck.IsChecked == true;
             a.RdpAudioCapture = AudioCaptureCheck.IsChecked == true;
@@ -2533,16 +2555,24 @@ namespace SoulLink.Views
             a.RdpRedirectDrives = DrivesCheck.IsChecked == true;
 
             ConfigStore.Save(App.Config);
-            try { ConsoleView_ApplyToOpenConsoles(a); } catch { }
-            CfgSub.Text = "已保存 · " + DateTime.Now.ToString("HH:mm:ss");
+            CfgSub.Text = ApplyToOpenConsoles(row, keyboardChanged)
+                ? "已保存 · " + DateTime.Now.ToString("HH:mm:ss")
+                : "已保存 · Windows 组合键将在重新连接画面后生效";
         }
 
         /// <summary>让已打开的画面立刻用上新参数（只对同一账号生效）。</summary>
-        private void ConsoleView_ApplyToOpenConsoles(SoulLink.Models.Account account)
+        private bool ApplyToOpenConsoles(UserRow row, bool keyboardChanged)
         {
-            foreach (Window window in Application.Current.Windows)
-                foreach (var console in FindConsoles(window))
-                    if (console.Account?.Id == account.Id) console.ApplyGlobalSettings();
+            var account = row.Account;
+            var consoles = Application.Current.Windows.OfType<Window>().SelectMany(FindConsoles)
+                .Append(row.Console).OfType<RdpConsole>().Where(console => console.Account?.Id == account.Id).Distinct();
+            bool applied = true;
+            foreach (var console in consoles)
+            {
+                if (keyboardChanged) applied &= console.ApplyKeyboardHookMode(account.RdpKeyboardHookMode);
+                console.ApplyGlobalSettings();
+            }
+            return applied;
         }
 
         private static System.Collections.Generic.IEnumerable<RdpConsole> FindConsoles(DependencyObject root)
@@ -2567,6 +2597,11 @@ namespace SoulLink.Views
             _loadingConfig = true;
 
             var a = row.Account;
+            if (_configScrollAccountId != a.Id)
+            {
+                _configScrollAccountId = a.Id;
+                ConfigScroll.ScrollToTop();
+            }
             CfgTitle.Text = a.Caption;
             CfgSub.Text = "用户 " + a.UserName;
             LoadFreeRdpSettings(a);
@@ -2654,7 +2689,9 @@ namespace SoulLink.Views
             a.RdpPerformanceMode = TagOf(PerformanceCombo, 3);
             a.RdpNetworkConnectionType = TagOf(NetworkCombo, 6);
             a.RdpAudioMode = TagOf(AudioCombo, 0);
-            a.RdpKeyboardHookMode = TagOf(KeyboardCombo, 1);
+            int keyboardMode = TagOf(KeyboardCombo, 1);
+            bool keyboardChanged = a.RdpKeyboardHookMode != keyboardMode;
+            a.RdpKeyboardHookMode = keyboardMode;
             a.RdpAudioCapture = AudioCaptureCheck.IsChecked == true;
             a.RdpRedirectClipboard = ClipboardCheck.IsChecked == true;
             a.RdpRedirectPrinters = PrintersCheck.IsChecked == true;
@@ -2663,9 +2700,11 @@ namespace SoulLink.Views
             a.RdpRedirectDrives = DrivesCheck.IsChecked == true;
 
             ConfigStore.Save(App.Config);
+            bool keyboardApplied = ApplyToOpenConsoles(row, keyboardChanged);
             RebuildUserList();
             RenderTabs();
-            LogBus.Ok("已保存 " + a.Caption + " 的配置", "画面参数需要重连后生效");
+            LogBus.Ok("已保存 " + a.Caption + " 的配置", keyboardApplied
+                ? "连接参数需要重连后生效" : "连接参数和 Windows 组合键需要重连后生效");
         }
 
         /// <summary>删除一个用户配置（右键菜单与按钮共用）。</summary>
@@ -2744,7 +2783,12 @@ namespace SoulLink.Views
             GlobalSettingsChanged += OnGlobalSettingsChanged;
             var c = new RdpConsole();
             c.SetFreeRdpHostFullScreen(_isFullScreen);
-            c.FreeRdpStateChanged += OnFreeRdpStateChanged;
+            c.RelayFullScreenHotkey += (source, mouse, exitOnly) =>
+            {
+                if (!exitOnly || _isFullScreen)
+                    QueueFullScreenHotkey(source, mouse, exitOnly);
+            };
+            c.FreeRdpStateChanged += console => OnFreeRdpStateChanged(row, console);
             c.InputActivity += (_, t) =>
                 Dispatcher.InvokeAsync(() =>
                 {
@@ -2855,6 +2899,8 @@ namespace SoulLink.Views
                     try
                     {
                         if (!_initialized) return;
+                        if (!ReferenceEquals(row.Console, c)) return;
+                        PublishRdpViewStatus(row);
                         if (ReferenceEquals(row, _viewing))
                         {
                             if (connected) RearmFullScreenHooks();
@@ -2941,7 +2987,8 @@ namespace SoulLink.Views
                     ModeIndicator.Background = UiBrush.Get("DesktopAccent", 0x2E);
                     ModeIndicator.BorderBrush = UiBrush.Get("DesktopAccent", 0x77);
                 }
-                UpdateInputIndicator(true);
+                if (_viewing?.Console is { UsesFreeRdp: true }) RefreshInputIndicator();
+                else UpdateInputIndicator(true);
             }
             else
             {
@@ -3402,10 +3449,15 @@ namespace SoulLink.Views
         /// <summary>设置里改了全屏热键 → 重新装钩子（必须在 UI 线程）。</summary>
         private void OnFullScreenHotkeysChanged()
         {
+            void Update()
+            {
+                InstallFullScreenHooks();
+                foreach (var row in _rows) row.Console?.SyncRelayHotkey("全屏热键更新");
+            }
             try
             {
-                if (Dispatcher.CheckAccess()) InstallFullScreenHooks();
-                else Dispatcher.BeginInvoke(new Action(InstallFullScreenHooks));
+                if (Dispatcher.CheckAccess()) Update();
+                else Dispatcher.BeginInvoke(new Action(Update));
             }
             catch { }
         }

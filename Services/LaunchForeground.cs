@@ -85,6 +85,11 @@ internal static class LaunchForeground
 
     private static Outcome TryActivate(int pid, long creationTime, DesktopSnapshot desktop,
         CancellationToken ct, Func<bool>? authorize)
+        => ActivateWithin(pid, creationTime, desktop, StartupLimit, StartupLimit, ct, authorize);
+
+    internal static Outcome ActivateWithin(int pid, long creationTime, DesktopSnapshot desktop,
+        TimeSpan startupLimit, TimeSpan budget, CancellationToken ct, Func<bool>? authorize,
+        bool useForegroundInputQueue = false)
     {
         try
         {
@@ -92,7 +97,7 @@ internal static class LaunchForeground
             if (pid <= 0 || creationTime < desktop.CapturedAt)
                 return new(false, "进程启动时间或标识不符合本次启动。");
             var age = DateTime.UtcNow - DateTime.FromFileTimeUtc(creationTime);
-            if (age < TimeSpan.Zero || age >= StartupLimit)
+            if (age < TimeSpan.Zero || age >= startupLimit)
                 return new(false, "已错过本次启动的窗口确认时限。");
 
             const uint queryLimitedInformation = 0x1000, synchronize = 0x00100000, waitTimeout = 258;
@@ -103,7 +108,8 @@ internal static class LaunchForeground
                 return new(false, "已创建进程的标识、启动时间、会话或所有者校验未通过。");
 
             var wait = Stopwatch.StartNew();
-            TimeSpan remaining = StartupLimit - age;
+            TimeSpan remaining = startupLimit - age;
+            if (budget < remaining) remaining = budget;
             bool sawWindow = false, sawUsableWindow = false, restoreRequested = false;
             while (wait.Elapsed < remaining)
             {
@@ -123,7 +129,8 @@ internal static class LaunchForeground
                 // NULL can occur mid-transition. Wait for the captured foreground to return
                 // before attempting activation, even if a candidate was found in the same pass.
                 if (window != IntPtr.Zero && state == ForegroundState.Unchanged &&
-                    ClaimWindow(window, pid, desktop, ct, authorize, ref restoreRequested) is { } outcome) return outcome;
+                    ClaimWindow(window, pid, desktop, ct, authorize, useForegroundInputQueue,
+                        ref restoreRequested) is { } outcome) return outcome;
 
                 if (ct.WaitHandle.WaitOne(80)) return new(false, "焦点确认已取消或已到时限。");
             }
@@ -201,6 +208,15 @@ internal static class LaunchForeground
         return pid;
     }
 
+    internal static IntPtr FindResponsiveWindow(int pid)
+    {
+        const uint nullMessage = 0, abortIfHung = 2;
+        IntPtr window = FindWindow(pid, out _);
+        return window != IntPtr.Zero &&
+            SendMessageTimeoutW(window, nullMessage, IntPtr.Zero, IntPtr.Zero, abortIfHung, 80, out _) != IntPtr.Zero &&
+            WindowPid(window) == pid ? window : IntPtr.Zero;
+    }
+
     private static IntPtr FindWindow(int pid, out bool observed)
     {
         const int ownerWindow = 4;
@@ -229,7 +245,7 @@ internal static class LaunchForeground
     }
 
     private static Outcome? ClaimWindow(IntPtr window, int pid, DesktopSnapshot desktop,
-        CancellationToken ct, Func<bool>? authorize, ref bool restoreRequested)
+        CancellationToken ct, Func<bool>? authorize, bool useForegroundInputQueue, ref bool restoreRequested)
     {
         if (CheckDesktop(desktop, ct, authorize) is { } unavailable) return new(false, unavailable);
         if (WindowPid(window) != pid) return new(false, "准备激活时目标窗口已关闭或更换。");
@@ -250,7 +266,13 @@ internal static class LaunchForeground
 
         // SetForegroundWindow has no GetLastError contract. Report its documented BOOL.
         bool accepted = SetForegroundWindow(window);
-        string call = accepted ? "SetForegroundWindow 返回 1" : "SetForegroundWindow 返回 0";
+        string call = accepted ? "SetForegroundWindow 返回 1" : "SetForegroundWindow 返回 0，Windows 未接受激活请求";
+        if (!accepted && useForegroundInputQueue &&
+            TryActivateFromForegroundQueue(window, pid, desktop, ct, authorize, out bool attachedResult))
+        {
+            accepted = attachedResult;
+            call = accepted ? "通过目标桌面的前台输入队列激活" : "通过目标桌面的前台输入队列重试，Windows 未接受激活请求";
+        }
         var wait = Stopwatch.StartNew();
         while (wait.ElapsedMilliseconds < 500)
         {
@@ -262,7 +284,53 @@ internal static class LaunchForeground
                 return new(false, call + "。" + DescribeState(state));
             if (ct.WaitHandle.WaitOne(20)) return new(false, call + "，焦点确认已取消或已到时限。");
         }
-        return new(false, accepted ? call + "，等待实际前台确认超时。" : call + "，Windows 未接受激活请求。");
+        return new(false, accepted ? call + "，等待实际前台确认超时。" : call + "。");
+    }
+
+    private static bool TryActivateFromForegroundQueue(IntPtr window, int pid, DesktopSnapshot desktop,
+        CancellationToken ct, Func<bool>? authorize, out bool accepted)
+    {
+        accepted = false;
+        IntPtr foreground = GetForegroundWindow();
+        if (ReadForegroundState(desktop, foreground) != ForegroundState.Unchanged ||
+            CheckDesktop(desktop, ct, authorize) != null)
+            return false;
+
+        uint foregroundThread = GetWindowThreadProcessId(foreground, out int foregroundPid);
+        uint currentThread = GetCurrentThreadId();
+        if (foregroundThread == 0 || foregroundThread == currentThread || foregroundPid != desktop.ForegroundPid ||
+            !ProcessIdToSessionId((uint)foregroundPid, out uint session) || session != (uint)desktop.Session.SessionId)
+            return false;
+
+        using var foregroundProcess = OpenProcess(0x1000, false, (uint)foregroundPid);
+        if (foregroundProcess.IsInvalid || !HasOwner(foregroundProcess, desktop.Session.OwnerSid)) return false;
+
+        const uint interactiveGuiFlags = 0x001E; // Move/size and the three menu states.
+        var gui = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
+        if (!GetGUIThreadInfo(foregroundThread, ref gui) ||
+            (gui.Flags & interactiveGuiFlags) != 0 || gui.Capture != IntPtr.Zero)
+            return false;
+
+        // The role agent's pipe thread may not have an input queue yet.
+        PeekMessageW(out _, IntPtr.Zero, 0, 0, 0);
+        if (ct.IsCancellationRequested || GetForegroundWindow() != foreground ||
+            ReadForegroundState(desktop, foreground) != ForegroundState.Unchanged ||
+            !AttachThreadInput(currentThread, foregroundThread, true))
+            return false;
+
+        try
+        {
+            // Do not wait or do IPC with the input queues attached.
+            if (ct.IsCancellationRequested || ReadForegroundState(desktop, GetForegroundWindow()) != ForegroundState.Unchanged ||
+                WindowPid(window) != pid || !IsWindowVisible(window) || !IsWindowEnabled(window))
+                return false;
+            accepted = SetForegroundWindow(window);
+            return true;
+        }
+        finally
+        {
+            AttachThreadInput(currentThread, foregroundThread, false);
+        }
     }
 
     private static bool HasNormalInputDesktop(int sessionId)
@@ -277,11 +345,39 @@ internal static class LaunchForeground
     [StructLayout(LayoutKind.Sequential)]
     private struct LastInputInfo { public uint Size, Tick; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThreadInfo
+    {
+        public int Size;
+        public uint Flags;
+        public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        public int CaretLeft, CaretTop, CaretRight, CaretBottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowMessage
+    {
+        public IntPtr Window;
+        public uint Message;
+        public UIntPtr WParam;
+        public IntPtr LParam;
+        public uint Time;
+        public int X, Y;
+        public uint Private;
+    }
+
     private delegate bool WindowCallback(IntPtr window, IntPtr parameter);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam,
+        uint flags, uint timeout, out UIntPtr result);
     [DllImport("user32.dll")] private static extern bool EnumWindows(WindowCallback callback, IntPtr parameter);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
+    [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool PeekMessageW(out WindowMessage message, IntPtr window, uint min, uint max, uint remove);
+    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint thread, uint targetThread, bool attach);
     [DllImport("user32.dll")] private static extern bool GetLastInputInfo(ref LastInputInfo info);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr window);
@@ -297,6 +393,7 @@ internal static class LaunchForeground
     private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32.dll")]
     private static extern bool ProcessIdToSessionId(uint pid, out uint sessionId);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("kernel32.dll")]
     private static extern uint WaitForSingleObject(SafeProcessHandle process, uint milliseconds);
     [DllImport("kernel32.dll")]

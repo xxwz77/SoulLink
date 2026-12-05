@@ -83,10 +83,22 @@ internal static class RdpSessionOperation
     }
 
     internal static bool IsSafeRdp(Session session, uint console)
-        => session.Id > 0 && console != uint.MaxValue && (uint)session.Id != console && session.Protocol == 2 && session.LogonTime > 0 &&
-            !session.Station.StartsWith("console", StringComparison.OrdinalIgnoreCase) && session.State is "Active" or "Disc";
+        => HasNonConsoleLogin(session, console) && session.Protocol == 2 && session.State is "Active" or "Disc";
 
-    internal static (Session? session, string? error) Select(IEnumerable<Session?>? candidates, string ownerSid, int configuredId, uint console)
+    private static bool HasNonConsoleLogin(Session session, uint console)
+        => session.Id > 0 && console != uint.MaxValue && (uint)session.Id != console && session.LogonTime > 0 &&
+            !session.Station.StartsWith("console", StringComparison.OrdinalIgnoreCase);
+
+    // Disconnecting the RDP transport can clear both the station name and the protocol type.
+    // A known off-console login in this state can be reused without a Windows disconnect call.
+    private static bool CanReuseDisconnectedLogin(Session session, uint console)
+        => HasNonConsoleLogin(session, console) && session.Protocol == 0 && session.Station.Length == 0 && session.State == "Disc";
+
+    internal static (Session? session, string? error) Select(IEnumerable<Session?>? candidates, string ownerSid, int configuredId,
+        uint console) => Select(candidates, ownerSid, configuredId, console, forConnection: false);
+
+    internal static (Session? session, string? error) Select(IEnumerable<Session?>? candidates, string ownerSid, int configuredId,
+        uint console, bool forConnection)
     {
         if (candidates == null) return (null, "无法核实本机 Windows 会话。");
         var sessions = candidates.ToArray();
@@ -94,12 +106,17 @@ internal static class RdpSessionOperation
         var matches = sessions.OfType<Session>().Where(session => session.OwnerSid == ownerSid &&
             (configuredId <= 0 || session.Id == configuredId)).ToArray();
         if (matches.Length == 0) return (null, null);
-        if (matches.Length != 1 || !IsSafeRdp(matches[0], console))
+        if (matches.Length != 1 || !(IsSafeRdp(matches[0], console) ||
+            forConnection && CanReuseDisconnectedLogin(matches[0], console)))
             return (null, "无法唯一核实一个非控制台 RDP 会话。");
         return (matches[0], null);
     }
 
+    // Keep the original entry point for independently installed desktop modules.
     internal static (Session? session, string? error) FindLocal(string user, string rdpUser, int configuredId)
+        => FindLocal(user, rdpUser, configuredId, forConnection: false);
+
+    private static (Session? session, string? error) FindLocal(string user, string rdpUser, int configuredId, bool forConnection)
     {
         string? owner = ResolveOwner(user);
         if (owner == null || ResolveOwner(rdpUser) != owner) return (null, "无法核实 RDP 登录名和配置账号属于同一 Windows 用户。");
@@ -109,16 +126,35 @@ internal static class RdpSessionOperation
             !string.Equals(session.UserName, bare, StringComparison.OrdinalIgnoreCase)) == true)
             return (null, "配置会话号已由其他 Windows 用户占用。");
         return Select(roster?.Where(session => string.Equals(session.UserName, bare, StringComparison.OrdinalIgnoreCase))
-            .Select(session => Inspect(session.Id)), owner, configuredId, WtsSessionQuery.WTSGetActiveConsoleSessionId());
+            .Select(session => Inspect(session.Id)), owner, configuredId, WtsSessionQuery.WTSGetActiveConsoleSessionId(), forConnection);
+    }
+
+    internal static (Session? session, string? error) FindConnectionTarget(string user, string rdpUser,
+        int configuredId, int observedId, Session? expected,
+        Func<string, string, int, (Session? session, string? error)>? find = null)
+    {
+        var (current, error) = find == null ? FindLocal(user, rdpUser, configuredId, forConnection: true) : find(user, rdpUser, configuredId);
+        if (error != null) return (null, error);
+        if (current == null) return (null, "无法核实连接前要断开的 Windows 会话。");
+
+        int targetId = configuredId > 0 ? configuredId : observedId;
+        if (current.Id != targetId || expected != null && (current.Id != expected.Id ||
+            current.OwnerSid != expected.OwnerSid || current.LogonTime != expected.LogonTime))
+            return (null, "目标 Windows 登录已变化，请重新连接。");
+        return (current, null);
     }
 
     internal static (bool ok, string reason) Commit(Session expected, Func<bool> authorized,
         Func<int, Session?> inspect, Func<uint> console, Func<int, bool> apply, bool disconnect = false)
     {
         if (!authorized() || inspect(expected.Id) is not { } current || current.Id != expected.Id || current.OwnerSid != expected.OwnerSid ||
-            current.LogonTime != expected.LogonTime || !IsSafeRdp(current, console()) || !authorized())
+            current.LogonTime != expected.LogonTime || !authorized())
             return (false, "会话身份或授权已变更。");
-        if (disconnect && current.State == "Disc") return (true, "会话已断开，直接连接。");
+        uint physicalConsole = console();
+        bool safeRdp = IsSafeRdp(current, physicalConsole);
+        if (disconnect && current.State == "Disc" && (safeRdp || CanReuseDisconnectedLogin(current, physicalConsole)))
+            return (true, "会话已断开，直接连接。");
+        if (!safeRdp || !authorized()) return (false, "会话身份或授权已变更。");
         if (apply(current.Id)) return (true, disconnect ? "已请求断开原 RDP 连接。" : "Windows 已接受注销请求。");
         return (false, (disconnect ? "断开会话失败" : "注销会话失败") + "（Windows 错误 " + Marshal.GetLastWin32Error() + "）。");
     }

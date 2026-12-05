@@ -15,6 +15,7 @@ public partial class SettingsPage
     private bool _remoteSettingsActive;
     private bool _remoteApprovalNotice;
     private RemoteReviewReceipt? _remoteReviewReceipt;
+    private RemoteLink.RegistrationReceipt? _remoteRegistration;
     private IDisposable? _remoteReviewTicker;
     private CancellationTokenSource? _remoteReviewRequest;
 
@@ -36,6 +37,7 @@ public partial class SettingsPage
     {
         if (RemoteLoginButton == null || RemoteRegisterButton == null || RemoteAccountStatus == null) return;
         bool endpointEdited = ReferenceEquals(sender, RemoteEndpointBox);
+        if (ReferenceEquals(sender, RemoteUserBox)) ClearRemoteRegistration();
         if (!endpointEdited || (_remoteReviewReceipt is { } receipt && !IsRemoteEndpoint(receipt.Endpoint)))
         {
             bool hadApprovalNotice = _remoteApprovalNotice;
@@ -45,6 +47,8 @@ public partial class SettingsPage
         if (endpointEdited && _testedRemoteEndpoint != null && !IsRemoteEndpoint(_testedRemoteEndpoint))
         {
             _testedRemoteEndpoint = null;
+            ClearRemoteRegistration();
+            CloseRemotePasswordReset();
             SetRemoteStatus("修改地址后请重新测试连接。");
         }
         else if (endpointEdited && _remoteApprovalNotice && _remoteReviewReceipt == null)
@@ -64,10 +68,22 @@ public partial class SettingsPage
         RemoteEndpointBox.IsReadOnly = _remoteBusy || state.SignedIn;
         RemoteSignInPanel.Visibility = state.SignedIn ? Visibility.Collapsed : Visibility.Visible;
         RemoteAccountPanel.Visibility = state.SignedIn ? Visibility.Visible : Visibility.Collapsed;
+        UpdateRemoteEmailBinding(state.SignedIn);
         bool canSubmit = !_remoteBusy && !state.SignedIn && _testedRemoteEndpoint != null &&
             !string.IsNullOrWhiteSpace(RemoteUserBox.Text) && RemotePasswordBox.Password.Length > 0;
         RemoteLoginButton.IsEnabled = canSubmit;
-        RemoteRegisterButton.IsEnabled = canSubmit;
+        bool canRegister = !_remoteBusy && !state.SignedIn && _testedRemoteEndpoint != null;
+        RemoteRegisterButton.IsEnabled = canRegister;
+        UpdateRemotePasswordReset(canRegister);
+        if (RemoteRegistrationPanel != null)
+        {
+            RemoteEmailBox.IsReadOnly = _remoteBusy;
+            RemoteCodeBox.IsReadOnly = _remoteBusy;
+            RemoteSendCodeButton.IsEnabled = canRegister && !string.IsNullOrWhiteSpace(RemoteUserBox.Text) &&
+                !string.IsNullOrWhiteSpace(RemoteEmailBox.Text);
+            RemoteSubmitRegistrationButton.IsEnabled = canSubmit && _remoteRegistration != null &&
+                RemoteCodeBox.Text.Length == 6;
+        }
         RemoteReviewButton.Visibility = _remoteReviewReceipt != null ? Visibility.Visible : Visibility.Collapsed;
         RemoteReviewButton.IsEnabled = !_remoteBusy && _remoteReviewRequest == null;
         RemoteUserBox.IsReadOnly = _remoteBusy;
@@ -101,41 +117,99 @@ public partial class SettingsPage
         });
     }
 
-    private async void RemoteRegister_Click(object sender, RoutedEventArgs e) => await SubmitRemoteAuthAsync(register: true);
-    private async void RemoteLogin_Click(object sender, RoutedEventArgs e) => await SubmitRemoteAuthAsync(register: false);
+    private void RemoteRegister_Click(object sender, RoutedEventArgs e)
+    {
+        bool open = RemoteRegistrationPanel.Visibility != Visibility.Visible;
+        if (open && RemotePasswordResetPanel.Visibility == Visibility.Visible)
+        {
+            CloseRemotePasswordReset();
+            SetRemoteStatus("");
+        }
+        RemoteRegistrationPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        if (open) RemoteEmailBox.Focus();
+        else ClearRemoteRegistration();
+        UpdateRemoteSettings();
+    }
 
-    private async Task SubmitRemoteAuthAsync(bool register)
+    private void RemoteRegistrationInput_Changed(object sender, RoutedEventArgs e)
+    {
+        if (ReferenceEquals(sender, RemoteEmailBox)) ClearRemoteRegistration();
+        if (RemoteRegistrationPanel != null) UpdateRemoteSettings();
+    }
+
+    private void ClearRemoteRegistration()
+    {
+        _remoteRegistration = null;
+        RemoteCodeBox?.Clear();
+    }
+
+    private async void RemoteSendCode_Click(object sender, RoutedEventArgs e)
+    {
+        if (_remoteBusy || _testedRemoteEndpoint is not { } endpoint) return;
+        await RunRemoteActionAsync("正在验证设备并发送验证码…", async () =>
+        {
+            var receipt = await RemoteLink.SendRegistrationCodeAsync(endpoint, RemoteUserBox.Text.Trim(),
+                RemoteEmailBox.Text.Trim());
+            RemoteCodeBox.Clear();
+            _remoteRegistration = receipt;
+            SetRemoteStatus("验证码已发送，10 分钟内有效。", successful: true);
+        });
+        if (_remoteRegistration != null) RemoteCodeBox.Focus();
+    }
+
+    private async void RemoteSubmitRegistration_Click(object sender, RoutedEventArgs e)
+    {
+        if (_remoteBusy || _testedRemoteEndpoint is not { } endpoint || _remoteRegistration is not { } receipt)
+            return;
+        string user = RemoteUserBox.Text.Trim();
+        string password = RemotePasswordBox.Password;
+        string code = RemoteCodeBox.Text.Trim();
+        await RunRemoteActionAsync("正在注册…", async () =>
+        {
+            var result = await RemoteLink.RegisterAsync(endpoint, user, password, code, receipt);
+            if (!result.Ok)
+            {
+                SetRemoteStatus(result.Error ?? "注册失败。", error: true);
+                return;
+            }
+            ClearRemoteRegistration();
+            RemoteEmailBox.Clear();
+            RemoteRegistrationPanel.Visibility = Visibility.Collapsed;
+            SetRemoteStatus("注册成功，已开通 VIP 和串流远控。现在可以登录。", successful: true);
+        });
+    }
+
+    private async void RemoteLogin_Click(object sender, RoutedEventArgs e)
     {
         if (_remoteBusy || _testedRemoteEndpoint == null) return;
         var endpoint = _testedRemoteEndpoint;
         var user = RemoteUserBox.Text.Trim();
         var password = RemotePasswordBox.Password;
         if (user.Length == 0 || password.Length == 0) return;
-        await RunRemoteActionAsync(register ? "正在提交注册…" : "正在登录…", async () =>
+        await RunRemoteActionAsync("正在登录…", async () =>
         {
-            RemoteLink.AccountReply result = register
-                ? await RemoteLink.RegisterAsync(endpoint, user, password)
-                : await RemoteLink.LoginAsync(endpoint, user, password);
-            if ((register && result.Ok) || string.Equals(result.Status, "pending", StringComparison.OrdinalIgnoreCase))
+            var result = await RemoteLink.LoginAsync(endpoint, user, password);
+            if (string.Equals(result.Status, "pending", StringComparison.OrdinalIgnoreCase))
             {
                 ForgetRemoteReview();
                 if (!string.IsNullOrWhiteSpace(result.ReviewToken))
                     _remoteReviewReceipt = new(endpoint, result.ReviewToken);
-                SetRemoteStatus(register
-                    ? "注册已提交。审核通过后可直接点击登录。"
-                    : "账号正在等待管理员审核。审核通过后可直接重试登录。",
-                    successful: register, approval: true);
+                SetRemoteStatus("账号正在等待管理员审核。审核通过后可直接重试登录。", approval: true);
             }
             else if (result.Ok)
             {
                 ForgetRemoteReview();
+                ClearRemoteRegistration();
+                RemoteEmailBox.Clear();
+                RemoteRegistrationPanel.Visibility = Visibility.Collapsed;
+                CloseRemotePasswordReset();
                 RemotePasswordBox.Clear();
                 SetRemoteStatus("已登录", successful: true);
             }
             else
             {
                 if (result.Status is "rejected" or "disabled") ForgetRemoteReview();
-                SetRemoteStatus(result.Error ?? (register ? "注册失败。" : "登录失败。"), error: true);
+                SetRemoteStatus(result.Error ?? "登录失败。", error: true);
             }
         });
     }

@@ -203,6 +203,8 @@ namespace SoulLink.Views
             // ★ 3.3.49：自动化「会话操作」执行器桥接 —— 由控制台页真正掌握 RDP 控件。
             Services.FlowRunner.SessionOpBridge =
                 (user, kind, wait) => ConsoleView.RunSessionOpAsync(user, kind, wait);
+            Services.FlowRunner.AuthorizedSessionOpBridge =
+                (user, kind, wait, authorize) => ConsoleView.RunSessionOpAsync(user, kind, wait, authorize: authorize);
             ModuleMessaging.SessionOperation = (id, user, start, authorize, logoffStamp) => ConsoleView.RunSessionOpAsync(user,
                 start ? FlowRunner.SessionOpKind.Login : FlowRunner.SessionOpKind.Logoff, 0, id, authorize, logoffStamp);
             ModuleMessaging.SessionRestart = (id, user, authorize, logoffStamp) =>
@@ -788,9 +790,7 @@ namespace SoulLink.Views
             if (!started) return;
 
             // 更新器等待主程序退出后替换文件。
-            _closingToTray = true;
-            try { Close(); } catch { }
-            Application.Current?.Shutdown();
+            if (Application.Current is App app) app.ExitApp();
         }
 
         private static string TrimRevision(string version)

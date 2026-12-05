@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -29,14 +30,19 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
     private const string UploadedBytesProperty = "SoulLink.Dev.Rdp.UploadedBytes.v1";
     private const string ProtocolProperty = "SoulLink.Dev.Rdp.Protocol.v1";
     private const string RemoteMaskWantedProperty = "SoulLink.Dev.Rdp.RemoteMaskWanted.v1";
+    private const string RemoteMaskKindProperty = "SoulLink.Dev.Rdp.RemoteMaskKind.v1";
     private const string RemoteMaskProtocolProperty = "SoulLink.Dev.Rdp.RemoteMaskProtocol.v1";
+    private const string RemoteMaskPresentedProperty = "SoulLink.Dev.Rdp.RemoteMaskPresented.v1";
+    private const string WindowsKeyPolicyProperty = "SoulLink.Dev.Rdp.WindowsKeyPolicy.v1";
     private const uint WmClose = 0x0010;
     private static readonly uint ActivityMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.BgiActivity.v1");
     private static readonly uint ModeMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.RenderMode.v1");
     private static readonly uint ScaleMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.ScaleMode.v1");
     private static readonly uint ViewShownMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.ViewShown.v1");
     private static readonly uint ReducedFpsMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.ReducedFps.v1");
+    private static readonly uint InputIdleMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.InputIdleSeconds.v1");
     private static readonly uint HostFullScreenMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.HostFullscreen.v1");
+    private static readonly uint WindowsKeyPolicyMessage = RegisterWindowMessage(WindowsKeyPolicyProperty);
     private static readonly uint ViewportClickMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.ViewportClick.v1");
     private static readonly uint FocusInputMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.FocusInput.v1");
     private static readonly uint RemoteMaskGateMessage = RegisterWindowMessage("SoulLink.Dev.Rdp.RemoteMaskGate.v1");
@@ -66,6 +72,9 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
     private long? _firstGraphicsAt;
     private FreeRdpMaskLease? _remoteMask;
     private MaskGate? _sentMaskGate;
+    private bool _maskMarkerUnsupported;
+    private bool _maskPresentationTimedOut;
+    private long _maskPresentationDeadline;
     private RdpRemoteMaskSession.Marker? _sentMaskMarker;
     private bool _pendingMaskSuppression;
     private RelayClient? _liveRelay;
@@ -79,9 +88,13 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
     private int _reducedFrameRate;
     private int _bgiIdleSeconds;
     private bool _pendingReducedFps;
+    private int _inputIdleSeconds;
+    private bool _pendingInputIdle;
     private bool _pendingViewportShown;
     private bool _hostFullScreen;
     private bool _pendingHostFullScreen;
+    private int _keyboardHookMode;
+    private int _reportedKeyboardHookMode = -1;
     private long _startupAt;
     private bool _firstFrameLogged;
     private bool _rendererLogged;
@@ -90,6 +103,9 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
     private bool _reconnecting;
     private long _lastMetricsAt;
     private RenderMetrics _lastMetrics;
+    private long _frameRateSampleAt;
+    private long _frameRateSampleCount;
+    private int _frameRateState;
 
     private readonly record struct RenderMetrics(long ReceivedFrames, long PresentedFrames, long UploadedBytes);
     private enum MaskGate { Disabled, Waiting, Visible, Gone }
@@ -100,6 +116,7 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
     internal event Action? Closed;
     public int EffectiveState { get; private set; }
     public bool HasPresentedFrame { get; private set; }
+    public double? PresentedFramesPerSecond { get; private set; }
     public bool HardwareDecodeRequested { get; private set; }
     public bool HardwareDecodeConfirmed { get; private set; }
     public int BgiActivity { get; private set; }
@@ -120,11 +137,12 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
         _startupRenderMode = connection.Account.RdpInitialRenderMode is RdpRenderMode.Pause
             ? RdpRenderMode.Normal : connection.Account.RdpInitialRenderMode;
         _mode = RdpRenderMode.Normal;
-        if (FreeRdpMaskLease.IsAvailable && _sessionName.Trim().Equals("A2", StringComparison.OrdinalIgnoreCase))
-            _remoteMask = new FreeRdpMaskLease(_sessionName.Trim());
+        _remoteMask = FreeRdpMaskLease.Create(connection.Account, connection.Host);
         _scaleMode = NormalizeScaleMode(connection.Account.RdpScaleMode);
+        _keyboardHookMode = Math.Clamp(connection.Account.RdpKeyboardHookMode, 0, 2);
         _reducedFrameRate = connection.Account.RdpReducedFrameRate;
         _bgiIdleSeconds = connection.Account.RdpBgiIdleSeconds;
+        _inputIdleSeconds = connection.Account.RdpInputIdleSeconds;
         CurrentMode = _mode;
         _startupAt = Environment.TickCount64;
         var elapsed = Stopwatch.StartNew();
@@ -168,8 +186,10 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
             return false;
 
         var start = PrepareStart(connection, out _hardwareProofEvent);
-        bool clipboard = connection.Account.RdpRedirectClipboard;
-        var launched = await Task.Run(() => StartClient(start, connection, certificateSha256, clipboard), cancellationToken);
+        string[] preferences = BuildConnectionPreferences(connection.Account);
+        if (connection.Account.RdpRedirectPorts)
+            ApplicationLog.Write("RDP", "FreeRDP Windows 客户端不支持 COM 端口重定向。", _sessionName);
+        var launched = await Task.Run(() => StartClient(start, connection, certificateSha256, preferences), cancellationToken);
 
         _process = launched.Process;
         _job = launched.Job;
@@ -183,7 +203,8 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
 
     public bool SetMode(RdpRenderMode mode)
     {
-        if (_closing || !Enum.IsDefined(mode) || (mode == RdpRenderMode.Pause && ReadProperty(ProtocolProperty) == 1))
+        if (_closing || !Enum.IsDefined(mode) || (mode != RdpRenderMode.Normal && !ExperimentalModule.Enabled)
+            || (mode == RdpRenderMode.Pause && ReadProperty(ProtocolProperty) == 1))
             return false;
         if (WaitingToApplyStartupMode)
         {
@@ -191,7 +212,13 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
             return true;
         }
         if (!LiveOverride && !Post(ModeMessage, (int)mode)) return false;
+        if (_mode != mode)
+        {
+            _maskPresentationTimedOut = false;
+            _maskPresentationDeadline = 0;
+        }
         _mode = mode;
+        if (mode is not (RdpRenderMode.Off or RdpRenderMode.Auto)) _remoteMask?.Stop();
         return true;
     }
 
@@ -212,7 +239,22 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
         _pendingScale = !Post(ScaleMessage, scale);
     }
 
+    public void SetInputIdleSeconds(int seconds)
+    {
+        if (_inputIdleSeconds == seconds) return;
+        _inputIdleSeconds = seconds;
+        _pendingInputIdle = !Post(InputIdleMessage, seconds);
+    }
+
     private static int NormalizeScaleMode(int mode) => mode is 0 or 2 ? mode : 1;
+
+    public bool SetKeyboardHookMode(int mode)
+    {
+        if (_closing) return false;
+        _keyboardHookMode = Math.Clamp(mode, 0, 2);
+        _ = Post(WindowsKeyPolicyMessage, _keyboardHookMode);
+        return true;
+    }
 
     public void NotifyViewportShown()
     {
@@ -306,12 +348,13 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
         start.ArgumentList.Add("/args-from:stdin");
         start.Environment["SOULLINK_RDP_CONTROL_TOKEN"] = _token.ToString(CultureInfo.InvariantCulture);
         start.Environment["SOULLINK_RDP_PARENT_HWND"] = _parent.ToInt64().ToString(CultureInfo.InvariantCulture);
-        start.Environment["SOULLINK_RDP_KEYBOARD_HOOK_MODE"] = Math.Clamp(connection.Account.RdpKeyboardHookMode, 0, 2).ToString(CultureInfo.InvariantCulture);
+        start.Environment["SOULLINK_RDP_KEYBOARD_HOOK_MODE"] = _keyboardHookMode.ToString(CultureInfo.InvariantCulture);
         start.Environment["SOULLINK_RDP_SCALE_MODE"] = _scaleMode.ToString(CultureInfo.InvariantCulture);
         start.Environment["SOULLINK_RDP_RENDER_MODE"] = ((int)_mode).ToString(CultureInfo.InvariantCulture);
         start.Environment.Remove("SOULLINK_RDP_BACKGROUND_MASK");
         start.Environment["SOULLINK_RDP_REMOTE_MASK_GATE"] = _remoteMask != null ? "1" : "0";
         start.Environment["SOULLINK_RDP_REDUCED_FPS"] = _reducedFrameRate.ToString(CultureInfo.InvariantCulture);
+        start.Environment["SOULLINK_RDP_INPUT_IDLE_SECONDS"] = _inputIdleSeconds.ToString(CultureInfo.InvariantCulture);
         // Hardware video decoding and the embedded window renderer use separate devices.
         start.Environment["SDL_RENDER_DRIVER"] = "opengl,direct3d11";
         start.Environment.Remove("SOULLINK_RDP_REQUIRE_D3D11VA");
@@ -329,8 +372,37 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
         return start;
     }
 
+    internal static string[] BuildConnectionPreferences(Account account)
+    {
+        int network = account.RdpNetworkConnectionType;
+        int audio = Math.Clamp(account.RdpAudioMode, 0, 2);
+        int flags = account.RdpPerformanceFlags;
+        var options = new List<string>
+        {
+            network is >= 1 and <= 6 ? $"/network:{network}" : "/network:auto",
+            $"/audio-mode:{audio}",
+            (flags & 0x001) != 0 ? "-wallpaper" : "+wallpaper",
+            (flags & 0x002) != 0 ? "-window-drag" : "+window-drag",
+            (flags & 0x004) != 0 ? "-menu-anims" : "+menu-anims",
+            (flags & 0x008) != 0 ? "-themes" : "+themes",
+            (flags & 0x080) != 0 ? "+fonts" : "-fonts",
+            (flags & 0x100) != 0 ? "+aero" : "-aero",
+            (flags & 0x060) != 0
+                ? "/tune:FreeRDP_DisableCursorShadow:true,FreeRDP_DisableCursorBlinking:true"
+                : "/tune:FreeRDP_DisableCursorShadow:false,FreeRDP_DisableCursorBlinking:false",
+            "/dynamic-resolution",
+            account.RdpRedirectClipboard ? "+clipboard" : "-clipboard",
+            account.RdpRedirectDrives ? "+drives" : "-drives"
+        };
+        if (audio == 0) options.Add("/sound:sys:winmm,quality:dynamic");
+        if (account.RdpAudioCapture) options.Add("/microphone:sys:winmm");
+        if (account.RdpRedirectPrinters) options.Add("/printer");
+        if (account.RdpRedirectSmartCards) options.Add("/smartcard");
+        return options.ToArray();
+    }
+
     private static (Process Process, SafeFileHandle Job) StartClient(ProcessStartInfo start, RdpRenderConnection connection,
-        string certificateSha256, bool clipboard)
+        string certificateSha256, string[] preferences)
     {
         var job = RdpClientJob.Create();
         var process = new Process { StartInfo = start };
@@ -349,11 +421,10 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
             arguments.WriteLine($"/u:{connection.User}");
             arguments.WriteLine($"/w:{connection.Width}");
             arguments.WriteLine($"/h:{connection.Height}");
-            arguments.WriteLine($"/bpp:{(connection.HardwareDecode ? 32 : connection.ColorDepth)}");
+            arguments.WriteLine($"/bpp:{connection.ColorDepth}");
             arguments.WriteLine("/t:SoulLink FreeRDP");
-            arguments.WriteLine("/network:lan");
             arguments.WriteLine("/kbd:unicode:off");
-            if (!clipboard) arguments.WriteLine("-clipboard");
+            foreach (var preference in preferences) arguments.WriteLine(preference);
             arguments.WriteLine("/log-level:ERROR");
             if (connection.HardwareDecode) arguments.WriteLine("/gfx:AVC420");
             arguments.WriteLine($"/p:{connection.Password}");
@@ -402,6 +473,7 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
         CloseHardwareProofEvent();
         EffectiveState = 0;
         HasPresentedFrame = false;
+        PresentedFramesPerSecond = null;
         HardwareDecodeConfirmed = false;
         StateChanged?.Invoke();
     }
@@ -425,12 +497,24 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
             _pendingScale = true;
             _pendingReducedFps = true;
             _pendingHostFullScreen = true;
+            _reportedKeyboardHookMode = -1;
             _sentMaskGate = null;
             _sentMaskMarker = null;
+            _maskPresentationTimedOut = false;
+            _maskPresentationDeadline = 0;
             _lastMetrics = default;
             _lastMetricsAt = Environment.TickCount64;
         }
 
+        if (!ExperimentalModule.Enabled)
+        {
+            if (_startupRenderMode.HasValue) _startupRenderMode = RdpRenderMode.Normal;
+            if (_mode != RdpRenderMode.Normal)
+            {
+                _mode = RdpRenderMode.Normal;
+                _pendingMode = true;
+            }
+        }
         bool liveChanged = UpdateLiveOverride();
         var effectiveMode = LiveOverride && !WaitingToApplyStartupMode ? RdpRenderMode.Off : _mode;
         if (_pendingMaskSuppression && Post(RemoteMaskSuppressMessage, LiveOverride ? 1 : 0))
@@ -438,8 +522,17 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
         if (_pendingMode && Post(ModeMessage, (int)effectiveMode)) _pendingMode = false;
         if (_pendingScale && Post(ScaleMessage, _scaleMode)) _pendingScale = false;
         if (_pendingReducedFps && Post(ReducedFpsMessage, _reducedFrameRate)) _pendingReducedFps = false;
+        if (_pendingInputIdle && Post(InputIdleMessage, _inputIdleSeconds)) _pendingInputIdle = false;
         if (_pendingHostFullScreen && Post(HostFullScreenMessage, _hostFullScreen ? 1 : 0)) _pendingHostFullScreen = false;
         if (_pendingViewportShown && Post(ViewShownMessage, 1)) _pendingViewportShown = false;
+        int actualKeyboardMode = ReadProperty(WindowsKeyPolicyProperty) - 1;
+        if (actualKeyboardMode != _keyboardHookMode)
+            _ = Post(WindowsKeyPolicyMessage, _keyboardHookMode);
+        else if (_reportedKeyboardHookMode != actualKeyboardMode)
+        {
+            _reportedKeyboardHookMode = actualKeyboardMode;
+            ApplicationLog.Write("RDP", $"FreeRDP 已应用 Windows 组合键设置 · 模式 {actualKeyboardMode}", _sessionName);
+        }
 
         var (activity, shouldPause) = ReadBgiActivity();
         var activityForClient = activity switch
@@ -457,8 +550,10 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
                 : "FreeRDP 会话重新就绪", _sessionName);
         }
         bool firstFrame = state > 0 && ReadProperty(FirstFrameProperty) == 1;
+        bool frameRateChanged = UpdateFrameRate(state, firstFrame);
+        if (state > 0) _remoteMask?.ObserveReady(firstFrame);
         bool startupModeApplied = ApplyStartupMode(state, firstFrame);
-        var maskStatus = UpdateRemoteMask(state);
+        var maskStatus = UpdateRemoteMask(state, firstFrame);
         bool hardwareConfirmed = HardwareDecodeConfirmed || _hardwareProofEvent?.WaitOne(0) == true;
         if (hardwareConfirmed && !HardwareDecodeConfirmed)
         {
@@ -487,7 +582,8 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
         var currentMode = mode is >= 0 and <= 4 ? (RdpRenderMode)mode : _mode;
         int displayedState = _reconnecting ? EffectiveState : state;
         bool routeChanged = displayedState != EffectiveState || currentMode != CurrentMode;
-        if (liveChanged || startupModeApplied || routeChanged || firstFrame != HasPresentedFrame || (int)activity != BgiActivity
+        if (liveChanged || startupModeApplied || routeChanged || frameRateChanged
+            || firstFrame != HasPresentedFrame || (int)activity != BgiActivity
             || maskStatus != RemoteMaskStatus
             || hardwareConfirmed != HardwareDecodeConfirmed)
         {
@@ -509,6 +605,28 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
         _ready.TrySetResult(true);
 
         RecordRenderMetrics();
+    }
+
+    private bool UpdateFrameRate(int state, bool firstFrame)
+    {
+        double? previous = PresentedFramesPerSecond;
+        if (state is not (1 or 4) || !firstFrame)
+        {
+            _frameRateSampleAt = 0;
+            PresentedFramesPerSecond = state is 2 or 3 ? 0 : null;
+            return previous != PresentedFramesPerSecond;
+        }
+
+        long now = Environment.TickCount64;
+        long elapsed = now - _frameRateSampleAt;
+        if (_frameRateSampleAt != 0 && _frameRateState == state && elapsed < 1000) return false;
+        long frames = ReadCounter(PresentedFramesProperty);
+        PresentedFramesPerSecond = _frameRateSampleAt == 0 || _frameRateState != state || frames < _frameRateSampleCount
+            ? null : Math.Round((frames - _frameRateSampleCount) * 1000d / elapsed, 1);
+        _frameRateSampleAt = now;
+        _frameRateSampleCount = frames;
+        _frameRateState = state;
+        return previous != PresentedFramesPerSecond;
     }
 
     private bool UpdateLiveOverride()
@@ -561,35 +679,57 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
         return null;
     }
 
-    private RdpRemoteMaskSession.Status UpdateRemoteMask(int state)
+    private RdpRemoteMaskSession.Status UpdateRemoteMask(int state, bool firstFrame)
     {
-        bool maskMode = !LiveOverride && state > 0 && !WaitingToApplyStartupMode
-            && _mode is (RdpRenderMode.Off or RdpRenderMode.Auto);
+        bool maskMode = ExperimentalModule.Enabled && !LiveOverride && firstFrame && !WaitingToApplyStartupMode
+            && _mode is (RdpRenderMode.Pause or RdpRenderMode.Off or RdpRenderMode.Auto);
         bool wanted = maskMode && ReadProperty(RemoteMaskWantedProperty) == 1;
-        bool supported = _remoteMask != null && ReadProperty(RemoteMaskProtocolProperty) == 2;
+        bool hasProtocol = _remoteMask != null && ReadProperty(RemoteMaskProtocolProperty) == 2;
+        bool supported = hasProtocol && !_maskMarkerUnsupported;
         RdpRemoteMaskSession.Marker? marker = null;
-        var status = _remoteMask?.Update(wanted && supported, AccountStateCenter.Get(_accountId)?.SessionId ?? 0,
-            out marker) ?? RdpRemoteMaskSession.Status.Off;
-        if (status == RdpRemoteMaskSession.Status.Off && maskMode && !supported && (wanted || _mode == RdpRenderMode.Off))
-            status = RdpRemoteMaskSession.Status.Unavailable;
+        bool frontendOnly = ReadProperty(RemoteMaskKindProperty) == 2;
+        var status = _remoteMask?.Update(wanted && supported && !_maskPresentationTimedOut,
+            AccountStateCenter.Get(_accountId)?.SessionId ?? 0, frontendOnly, out marker) ?? RdpRemoteMaskSession.Status.Off;
 
-        var gate = !supported ? MaskGate.Disabled : status switch
+        var gate = status switch
         {
-            RdpRemoteMaskSession.Status.Off => MaskGate.Gone,
-            RdpRemoteMaskSession.Status.Unavailable => MaskGate.Disabled,
+            RdpRemoteMaskSession.Status.Removing => MaskGate.Waiting,
+            RdpRemoteMaskSession.Status.Off when hasProtocol && state == 7 => MaskGate.Gone,
+            RdpRemoteMaskSession.Status.Off when maskMode && supported && !_maskPresentationTimedOut => MaskGate.Waiting,
+            RdpRemoteMaskSession.Status.Off or RdpRemoteMaskSession.Status.Unavailable => MaskGate.Disabled,
             _ => MaskGate.Waiting
         };
+        bool markerConfirmed = false;
         if (status == RdpRemoteMaskSession.Status.Visible && supported)
         {
             if (marker is not { X: >= 0 and <= ushort.MaxValue, Y: >= 0 and <= ushort.MaxValue })
             {
-                status = RdpRemoteMaskSession.Status.Unavailable;
-                gate = MaskGate.Disabled;
+                _maskMarkerUnsupported = true;
+                _remoteMask?.Stop();
+                status = RdpRemoteMaskSession.Status.Removing;
+                gate = MaskGate.Waiting;
             }
             else
             {
                 long packed = (ushort)marker.X | ((long)marker.Y << 16) | ((long)marker.Nonce << 32);
-                if (marker == _sentMaskMarker || Post(RemoteMaskMarkerMessage, (nint)packed))
+                bool previouslySent = marker == _sentMaskMarker;
+                markerConfirmed = previouslySent && _sentMaskGate == MaskGate.Visible
+                    && packed != 0 && ReadCounter(RemoteMaskPresentedProperty) == packed;
+                long now = Environment.TickCount64;
+                if (markerConfirmed)
+                    _maskPresentationDeadline = 0;
+                else if (_maskPresentationDeadline == 0)
+                    _maskPresentationDeadline = now + 8000;
+                if (!markerConfirmed && now >= _maskPresentationDeadline)
+                {
+                    _maskPresentationTimedOut = true;
+                    _remoteMask!.Stop();
+                    status = RdpRemoteMaskSession.Status.Removing;
+                    // Tell the viewer to discard the marker and wait for a fresh, unmasked frame.
+                    gate = MaskGate.Disabled;
+                    ApplicationLog.Write("RDP", "未收到遮罩画面确认，正在撤销遮罩", _sessionName);
+                }
+                else if (previouslySent || Post(RemoteMaskMarkerMessage, (nint)packed))
                 {
                     _sentMaskMarker = marker;
                     gate = MaskGate.Visible;
@@ -598,11 +738,24 @@ internal sealed class RdpRenderClient : IExperimentalRdpRenderClient
         }
         else
         {
+            if (status == RdpRemoteMaskSession.Status.Unavailable && _sentMaskMarker != null)
+            {
+                _maskPresentationTimedOut = true;
+                _remoteMask?.Stop();
+                status = RdpRemoteMaskSession.Status.Removing;
+            }
             _sentMaskMarker = null;
+            _maskPresentationDeadline = 0;
         }
-        if ((gate != _sentMaskGate || gate == MaskGate.Visible && state != 3)
+        if ((gate != _sentMaskGate || gate == MaskGate.Visible && state != 3
+            || gate == MaskGate.Gone && state == 7)
             && Post(RemoteMaskGateMessage, (int)gate))
             _sentMaskGate = gate;
+        if (status == RdpRemoteMaskSession.Status.Off && maskMode
+            && (_maskPresentationTimedOut || !supported && (wanted || _mode == RdpRenderMode.Off)))
+            status = RdpRemoteMaskSession.Status.Unavailable;
+        if (status == RdpRemoteMaskSession.Status.Visible && !markerConfirmed)
+            status = RdpRemoteMaskSession.Status.Waiting;
         if (status != RemoteMaskStatus)
             ApplicationLog.Write("RDP", $"远端遮罩状态 {status}", _sessionName);
         return status;

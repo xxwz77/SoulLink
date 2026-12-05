@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using SoulLink.Services;
@@ -17,17 +18,19 @@ namespace SoulLink.Relay
         private readonly Thread _thread;
         private readonly Action<string> _notify;
         private readonly Action<string> _log;
-        private HotkeySpec? _spec;
+        private sealed record Binding(string Action, HotkeySpec Spec)
+        {
+            public bool Down { get; set; }
+        }
+
+        private Binding[] _bindings = [];
         private IntPtr _hook;
-        private IntPtr _modifierHook;
-        private HookProc? _modifierProc;
         private IntPtr _mouseHook;
         private HookProc? _proc;
         private HookProc? _mouseProc;
         private uint _threadId;
         private bool _disposed;
         private bool _trace;
-        private bool _keyDown;
         private bool _ctrl, _alt, _shift, _win;
 
         private delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -70,14 +73,13 @@ namespace SoulLink.Relay
         [DllImport("user32.dll")]
         private static extern int GetMessage(out MSG msg, IntPtr hwnd, uint min, uint max);
         [DllImport("user32.dll")]
+        private static extern bool PeekMessage(out MSG msg, IntPtr hwnd, uint min, uint max, uint remove);
+        [DllImport("user32.dll")]
         private static extern bool TranslateMessage(ref MSG msg);
         [DllImport("user32.dll")]
         private static extern IntPtr DispatchMessage(ref MSG msg);
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool PostThreadMessage(uint thread, uint msg, IntPtr wParam, IntPtr lParam);
-        [DllImport("user32.dll")]
-        private static extern short GetAsyncKeyState(int vKey);
-
         private const int WH_KEYBOARD_LL = 13;
         private const int WH_MOUSE_LL = 14;
         private const uint WM_APP_WORK = 0x8001;
@@ -92,36 +94,33 @@ namespace SoulLink.Relay
             _thread.Start();
         }
 
-        public string Configure(string label, bool trace = false)
+        public string Configure(string label, string fullScreen, string exitFullScreen, bool trace = false)
         {
             Post(() =>
             {
                 _trace = trace;
                 Uninstall();
-                _spec = HotkeySpec.Parse(label);
-                if (_spec == null)
+                _bindings = new[] { ("fullscreen", fullScreen), ("fullscreen-exit", exitFullScreen), ("toggle", label) }
+                    .Select(item => (item.Item1, Spec: HotkeySpec.Parse(item.Item2)))
+                    .Where(item => item.Spec != null)
+                    .Select(item => new Binding(item.Item1, item.Spec!))
+                    .DistinctBy(binding => binding.Spec.ToString(), StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+                if (_bindings.Any(binding => !binding.Spec.IsMouse || binding.Spec.ToModifiers() != 0))
                 {
-                    return;
+                    _proc = Callback;
+                    _hook = SetWindowsHookEx(WH_KEYBOARD_LL, _proc, GetModuleHandle(null), 0);
+                    int error = _hook == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0;
+                    _log("目标会话热键安装=" + (_hook != IntPtr.Zero) + " thread=" + _threadId + " error=" + error);
                 }
-                if (_spec.IsMouse)
+                if (_bindings.Any(binding => binding.Spec.IsMouse))
                 {
-                    if (_spec.ToModifiers() != 0)
-                    {
-                        _modifierProc = Callback;
-                        _modifierHook = SetWindowsHookEx(WH_KEYBOARD_LL, _modifierProc, GetModuleHandle(null), 0);
-                    }
                     _mouseProc = MouseCallback;
                     _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, GetModuleHandle(null), 0);
                     int mouseError = _mouseHook == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0;
                     _log("目标会话鼠标热键安装=" + (_mouseHook != IntPtr.Zero) + " thread=" + _threadId
-                        + " error=" + mouseError + " spec=" + label);
-                    return;
+                        + " error=" + mouseError);
                 }
-                _proc = Callback;
-                _hook = SetWindowsHookEx(WH_KEYBOARD_LL, _proc, GetModuleHandle(null), 0);
-                int error = _hook == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0;
-                _log("目标会话热键安装=" + (_hook != IntPtr.Zero) + " thread=" + _threadId
-                    + " error=" + error + " spec=" + label);
             });
             return "配置已排队";
         }
@@ -135,6 +134,7 @@ namespace SoulLink.Relay
 
         private void Pump()
         {
+            PeekMessage(out _, IntPtr.Zero, 0, 0, 0);
             _threadId = GetCurrentThreadId();
             _log("热键接收线程启动 thread=" + _threadId + " session=" + Process.GetCurrentProcess().SessionId);
             PostThreadMessage(_threadId, WM_APP_WORK, IntPtr.Zero, IntPtr.Zero);
@@ -159,13 +159,10 @@ namespace SoulLink.Relay
             finally { Uninstall(); _work.Dispose(); }
         }
 
-        private static bool Down(uint vk) => (GetAsyncKeyState((int)vk) & 0x8000) != 0;
-
         private IntPtr Callback(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode < 0 || _spec == null)
+            if (nCode < 0)
                 return CallNextHookEx(_hook, nCode, wParam, lParam);
-            var spec = _spec;
             try
             {
                 int msg = wParam.ToInt32();
@@ -185,21 +182,17 @@ namespace SoulLink.Relay
                     case 0x5B: case 0x5C: _win = down; break;
                 }
 
-                if (up && vk == spec.Key) _keyDown = false;
-                if (down && !spec.IsMouse && vk == spec.Key && !_keyDown)
+                foreach (var binding in _bindings)
                 {
-                    _keyDown = true;
-                    bool modifiers = _ctrl == spec.Ctrl && _alt == spec.Alt
-                        && _shift == spec.Shift && _win == spec.Win;
+                    var spec = binding.Spec;
+                    if (spec.IsMouse || vk != spec.Key) continue;
+                    bool firstPress = down && !binding.Down;
+                    binding.Down = down;
+                    if (!firstPress) continue;
                     if (_trace)
                         _log("目标热键候选 vk=" + vk + " ctrl=" + _ctrl + " alt=" + _alt
                             + " shift=" + _shift + " win=" + _win + " flags=0x" + info.flags.ToString("X"));
-                    if (modifiers)
-                    {
-                        _log("目标会话热键命中=" + spec + " flags=0x" + info.flags.ToString("X"));
-                        try { _notify("toggle"); }
-                        catch (Exception ex) { _log("热键通知前台失败=" + ex.Message); }
-                    }
+                    if (ModifiersMatch(spec)) Notify(binding);
                 }
             }
             catch (Exception ex) { _log("热键监听异常，原样放行=" + ex.Message); }
@@ -210,32 +203,25 @@ namespace SoulLink.Relay
 
         private IntPtr MouseCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && _spec?.IsMouse == true)
+            if (nCode >= 0)
             {
                 try
                 {
                     int msg = wParam.ToInt32();
                     var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
-                    bool matched = _spec.MouseButton switch
+                    foreach (var binding in _bindings)
                     {
-                        "Left" => msg == 0x0201,
-                        "Right" => msg == 0x0204,
-                        "Middle" => msg == 0x0207,
-                        "X1" => msg == 0x020B && ((info.mouseData >> 16) & 0xFFFF) == 1,
-                        "X2" => msg == 0x020B && ((info.mouseData >> 16) & 0xFFFF) == 2,
-                        _ => false
-                    };
-                    if (matched)
-                    {
-                        bool modifiers = _ctrl == _spec.Ctrl && _alt == _spec.Alt
-                            && _shift == _spec.Shift && _win == _spec.Win;
-                        if (_trace) _log("目标鼠标热键候选=" + _spec + " modifiers=" + modifiers);
-                        if (modifiers)
+                        var spec = binding.Spec;
+                        bool matched = spec.MouseButton switch
                         {
-                            _log("目标会话鼠标热键命中=" + _spec);
-                            try { _notify("toggle"); }
-                            catch (Exception ex) { _log("鼠标热键通知前台失败=" + ex.Message); }
-                        }
+                            "Left" => msg == 0x0201,
+                            "Right" => msg == 0x0204,
+                            "Middle" => msg == 0x0207,
+                            "X1" => msg == 0x020B && (info.mouseData >> 16) == 1,
+                            "X2" => msg == 0x020B && (info.mouseData >> 16) == 2,
+                            _ => false
+                        };
+                        if (matched && ModifiersMatch(spec)) Notify(binding);
                     }
                 }
                 catch (Exception ex) { _log("鼠标热键监听异常=" + ex.Message); }
@@ -244,25 +230,28 @@ namespace SoulLink.Relay
             return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
         }
 
+        private bool ModifiersMatch(HotkeySpec spec) =>
+            _ctrl == spec.Ctrl && _alt == spec.Alt && _shift == spec.Shift && _win == spec.Win;
+
+        private void Notify(Binding binding)
+        {
+            _log("目标会话热键命中=" + binding.Spec + " action=" + binding.Action);
+            try { _notify(binding.Action); }
+            catch (Exception ex) { _log("热键通知前台失败=" + ex.Message); }
+        }
+
         private void Uninstall()
         {
-            if (_modifierHook != IntPtr.Zero)
-            {
-                try { UnhookWindowsHookEx(_modifierHook); } catch { }
-                _modifierHook = IntPtr.Zero;
-                _modifierProc = null;
-            }
             if (_mouseHook != IntPtr.Zero)
             {
                 try { UnhookWindowsHookEx(_mouseHook); } catch { }
                 _mouseHook = IntPtr.Zero;
                 _mouseProc = null;
             }
-            if (_hook == IntPtr.Zero) return;
-            try { UnhookWindowsHookEx(_hook); } catch { }
+            if (_hook != IntPtr.Zero)
+                try { UnhookWindowsHookEx(_hook); } catch { }
             _hook = IntPtr.Zero;
             _proc = null;
-            _keyDown = false;
             _ctrl = _alt = _shift = _win = false;
         }
 

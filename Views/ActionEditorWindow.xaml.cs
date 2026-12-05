@@ -8,6 +8,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using SoulLink.Models;
 using SoulLink.Services;
+using SoulLink.Relay;
 
 namespace SoulLink.Views
 {
@@ -22,6 +23,7 @@ namespace SoulLink.Views
         private readonly Dictionary<string, string> _pendingBgiPaths = new(StringComparer.OrdinalIgnoreCase);
         private string _targetAccountId = "";
         private string? _localSessionPreset;
+        private ProgramLaunchMode _lastExecutableLaunchMode;
         private TextBlock? _currentTaskSummary;
         private int _taskIndex;
 
@@ -103,7 +105,7 @@ namespace SoulLink.Views
 
         private ActionItem NewTask(string accountId)
         {
-            var task = new ActionItem { AccountId = accountId };
+            var task = new ActionItem { AccountId = accountId, LaunchMode = ProgramLaunchMode.ChildProcess, LaunchModeExplicit = true };
             _newTaskIds.Add(task.Id);
             return task;
         }
@@ -129,13 +131,13 @@ namespace SoulLink.Views
                 ExeBox.Text = values.ExePath;
                 WorkingDirectoryBox.Text = values.WorkingDirectory ?? "";
                 DelayBox.Text = values.DelaySeconds.ToString();
-                DesktopBgiHelperCheck.IsChecked = values.UseDesktopBgiHelper;
                 StopBgiCheck.IsChecked = values.StopBgiFirst;
                 CloseGenshinCheck.IsChecked = values.CloseGenshin;
                 StopWaitBox.Text = values.StopWaitSeconds.ToString();
                 BgiQueueCheck.IsChecked = Enum.IsDefined(values.BgiQueueMode) && values.BgiQueueMode != BgiQueueMode.Off;
-                ProgramLaunchBox.SelectedValue = values.LaunchMode == ProgramLaunchMode.HiddenBat
-                    ? ProgramLaunchMode.HiddenBat : ProgramLaunchMode.Explorer;
+                _lastExecutableLaunchMode = DisplayLaunchMode(values);
+                ProgramLaunchBox.IsEnabled = true;
+                ProgramLaunchBox.SelectedValue = _lastExecutableLaunchMode;
                 KindOpen.IsChecked = values.Kind == ActionKind.Launch;
                 KindClose.IsChecked = values.Kind == ActionKind.Close;
                 KindRestart.IsChecked = values.Kind == ActionKind.Restart;
@@ -148,6 +150,14 @@ namespace SoulLink.Views
 
             ApplyPresetUi();
             RefreshTasks();
+        }
+
+        private ProgramLaunchMode DisplayLaunchMode(ActionItem action)
+        {
+            if (!action.LaunchModeExplicit && BgiSessionLaunch.TryExecutable(action.ExePath, out _) &&
+                action.AccountId != QuickActionPlan.PrimaryId && UserTextFor(action.AccountId) != PrimaryLabel)
+                return action.UseDesktopBgiHelper ? ProgramLaunchMode.Explorer : ProgramLaunchMode.ChildProcess;
+            return Enum.IsDefined(action.LaunchMode) ? action.LaunchMode : ProgramLaunchMode.ChildProcess;
         }
 
         private void CaptureTask()
@@ -172,10 +182,10 @@ namespace SoulLink.Views
                     ? workingDirectory : null,
                 Kind = CurrentKind,
                 LaunchMode = paired ? ProgramLaunchMode.Explorer : CurrentLaunchMode,
+                LaunchModeExplicit = local && CurrentKind != ActionKind.Close,
                 BgiQueueMode = mode,
                 ResumeAfterPreempt = mode == previous.Values.BgiQueueMode && previous.Values.ResumeAfterPreempt,
                 DelaySeconds = int.TryParse(DelayBox.Text, out int delay) ? Math.Max(0, delay) : 0,
-                UseDesktopBgiHelper = DesktopBgiHelperCheck.IsChecked == true,
                 StopBgiFirst = StopBgiCheck.IsChecked == true,
                 CloseGenshin = CloseGenshinCheck.IsChecked == true,
                 StopWaitSeconds = int.TryParse(StopWaitBox.Text, out int wait) ? Math.Max(0, wait) : 2
@@ -477,9 +487,16 @@ namespace SoulLink.Views
             bool batchFile = IsBatchProgram;
             ProgramLaunchPanel.Visibility = local && CurrentKind != ActionKind.Close && CurrentBgiQueueMode == BgiQueueMode.Off
                 ? Visibility.Visible : Visibility.Collapsed;
-            ProgramLaunchBox.Visibility = batchFile || IsBgiProgram ? Visibility.Collapsed : Visibility.Visible;
-            BatchLaunchModeText.Text = IsBgiProgram ? "角色会话代理" : "隐藏 BAT（当前程序为批处理脚本）";
-            BatchLaunchModeText.Visibility = batchFile || IsBgiProgram ? Visibility.Visible : Visibility.Collapsed;
+            if (batchFile == ProgramLaunchBox.IsEnabled)
+            {
+                _loading = true;
+                try
+                {
+                    ProgramLaunchBox.IsEnabled = !batchFile;
+                    ProgramLaunchBox.SelectedValue = batchFile ? ProgramLaunchMode.HiddenBat : _lastExecutableLaunchMode;
+                }
+                finally { _loading = false; }
+            }
 
             // ★ 自动命名：名称空着或还是上次自动生成的就跟着刷新，
             //   这样"选一条龙 / 选配置组 / 换动作类型"之后名字都会自动变，
@@ -509,7 +526,7 @@ namespace SoulLink.Views
             string user = CurrentWindowsUser();
             var mode = CurrentBgiQueueMode;
             bool savedCommand = _tasks.Count > 1 || IsPairedTarget || UserBox.Text.Trim() == PrimaryLabel
-                || (mode == BgiQueueMode.Off && CurrentLaunchMode == ProgramLaunchMode.HiddenBat)
+                || (mode == BgiQueueMode.Off && CurrentKind != ActionKind.Close && CurrentLaunchMode != ProgramLaunchMode.ChildProcess)
                 || (CurrentKind != ActionKind.Close && WorkingDirectoryBox.Text.Trim().Length > 0)
                 || AccountScope.IsPrimaryUser(user, _cfg);
             CopyCmdButton.Visibility = savedCommand || mode == BgiQueueMode.Off ? Visibility.Visible : Visibility.Collapsed;
@@ -667,13 +684,9 @@ namespace SoulLink.Views
             }
             BgiQueueCheck.IsEnabled = eligible;
             BgiQueueHint.Text = eligible
-                ? "默认直接执行。" + FlowNodeCatalog.BgiQueueHint
-                : "默认直接执行。选择本机 BetterGI.exe 的「一条龙」或「配置组」后可开启。";
+                ? "勾选后，任务交给已运行的茶包版 BetterGI。"
+                : "选择本机 BetterGI 的一条龙或配置组后可开启。";
             BgiQueueCheck.ToolTip = BgiQueueHint.Text;
-            DesktopBgiHelperCheck.Visibility = CloudUpdater.IsDevelopmentBuild && CurrentKind == ActionKind.Launch &&
-                IsBgiProgram
-                && CurrentBgiQueueMode == BgiQueueMode.Off && CurrentLaunchMode == ProgramLaunchMode.Explorer
-                ? Visibility.Visible : Visibility.Collapsed;
             var mode = CurrentBgiQueueMode;
             LegacyBgiPreparation.Visibility = mode == BgiQueueMode.Off ? Visibility.Visible : Visibility.Collapsed;
             ArgsHint.Text = _presetIndex switch
@@ -691,6 +704,8 @@ namespace SoulLink.Views
         private void ActionOptions_Changed(object sender, RoutedEventArgs e)
         {
             if (!_ready || _loading || _clearingBgiQueue) return;
+            if (ReferenceEquals(sender, ProgramLaunchBox) && ProgramLaunchBox.SelectedValue is ProgramLaunchMode launchMode)
+                _lastExecutableLaunchMode = launchMode;
             UpdateHints();
         }
 
@@ -1042,9 +1057,8 @@ namespace SoulLink.Views
         private bool IsBgiProgram => string.Equals(Path.GetFileName(ExeBox.Text.Trim().Trim('"')), "BetterGI.exe",
             StringComparison.OrdinalIgnoreCase);
 
-        private ProgramLaunchMode CurrentLaunchMode => !IsBgiProgram && CurrentKind != ActionKind.Close &&
-            (IsBatchProgram || ProgramLaunchBox.SelectedValue is ProgramLaunchMode.HiddenBat)
-                ? ProgramLaunchMode.HiddenBat : ProgramLaunchMode.Explorer;
+        private ProgramLaunchMode CurrentLaunchMode => IsBatchProgram ? ProgramLaunchMode.HiddenBat
+            : ProgramLaunchBox.SelectedValue is ProgramLaunchMode mode ? mode : ProgramLaunchMode.ChildProcess;
 
         private void Kind_Checked(object sender, RoutedEventArgs e)
         {
@@ -1178,6 +1192,7 @@ namespace SoulLink.Views
                 _result.WorkingDirectory = task.WorkingDirectory;
                 _result.Kind = task.Kind;
                 _result.LaunchMode = task.LaunchMode;
+                _result.LaunchModeExplicit = task.LaunchModeExplicit;
                 _result.BgiQueueMode = task.BgiQueueMode;
                 _result.ResumeAfterPreempt = task.ResumeAfterPreempt;
                 _result.DelaySeconds = task.DelaySeconds;

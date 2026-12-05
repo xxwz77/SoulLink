@@ -6,6 +6,10 @@ namespace SoulLink.Services
 {
     internal static class BgiTaskArguments
     {
+        internal static bool StartsTask(string? arguments) =>
+            string.Equals(arguments?.Trim(), "--startOneDragon", StringComparison.OrdinalIgnoreCase) ||
+            TryParseNamedTask(arguments, out _, out _);
+
         internal static bool TryParseNamedTask(string? arguments, out string? oneDragon, out string[] groups)
         {
             oneDragon = null;

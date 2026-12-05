@@ -320,12 +320,12 @@ namespace SoulLink.Controls
 
         private sealed record HotkeyWindows(IntPtr Owner, IntPtr Surface)
         {
-            public bool HasFocus()
+            public bool HasFocus(bool requireKeyboardFocus = false)
             {
                 if (!IsForeground()) return false;
                 var gui = new GUITHREADINFO { cbSize = System.Runtime.InteropServices.Marshal.SizeOf<GUITHREADINFO>() };
-                return GetGUIThreadInfo(0, ref gui)
-                    && Contains(gui.hwndFocus != IntPtr.Zero ? gui.hwndFocus : gui.hwndActive);
+                if (!GetGUIThreadInfo(0, ref gui)) return false;
+                return Contains(requireKeyboardFocus || gui.hwndFocus != IntPtr.Zero ? gui.hwndFocus : gui.hwndActive);
             }
 
             public bool HitTest(int x, int y)
@@ -430,7 +430,7 @@ namespace SoulLink.Controls
             {
                 if (_freeRdp is { } client)
                 {
-                    if (FreeRdpCanReceiveFocus) client.RequestInputFocus();
+                    if (FreeRdpCanReceiveFocus && IsCurrentHotkeySurface) client.RequestInputFocus();
                     return;
                 }
                 if (_disposed || _ax == null || !_ax.IsHandleCreated) return;
@@ -477,6 +477,7 @@ namespace SoulLink.Controls
         private bool HasNativeConnection => ReadNativeConnectionState() == 1;
         private bool _nativeDisconnectRequested;
         private TaskCompletionSource? _connectionAttempt;
+        internal bool IsRdpConnecting => _connectionAttempt != null;
         private bool _connectingFreeRdp;
 
         private int? ReadNativeConnectionState()
@@ -1171,7 +1172,8 @@ namespace SoulLink.Controls
         private void UpdateHotkeyWindows()
         {
             IntPtr owner = _ownerWindow == null ? IntPtr.Zero : new System.Windows.Interop.WindowInteropHelper(_ownerWindow).Handle;
-            IntPtr surface = _ax?.IsHandleCreated == true ? _host.Handle : IntPtr.Zero;
+            IntPtr surface = _freeRdp is { } client ? client.InputWindow
+                : _ax?.IsHandleCreated == true ? _host.Handle : IntPtr.Zero;
             var current = Volatile.Read(ref _hotkeyWindows);
             if (current is not null && current.Owner == owner && current.Surface == surface) return;
             Volatile.Write(ref _hotkeyWindows, new HotkeyWindows(owner, surface));
@@ -1390,6 +1392,8 @@ namespace SoulLink.Controls
                 var w = _ownerWindow ?? Window.GetWindow(this);
                 if (w == null || !w.IsVisible) return null;
                 if (w.WindowState == WindowState.Minimized) return null;
+                if (_freeRdp is { InputWindow: var input } && input != 0)
+                    return FreeRdpViewportScreenRect(input);
 
                 var tl = _host.PointToScreen(new Point(0, 0));
                 var br = _host.PointToScreen(new Point(_host.ActualWidth, _host.ActualHeight));
@@ -1593,7 +1597,7 @@ namespace SoulLink.Controls
 
             var window = _ownerWindow;
             var rect = ViewportScreenRect();
-            if (_disposed || _activeState != 0 || window?.IsActive != true || rect == null)
+            if (_disposed || _activeState != 0 || window?.IsActive != true || rect == null || ShieldLocked)
             {
                 message = "画面不在可用状态，无法进入自由视角";
                 return false;
@@ -1891,6 +1895,19 @@ namespace SoulLink.Controls
                     return false;
                 }
 
+                if (ev.IsInjected)
+                {
+                    // A remote controller's pointer and drag travel together through the RDP client.
+                    // Physical mouse input still uses Raw Input and the relative relay below.
+                    if (!_hostDisabled && _injectedButtons.Count == 0)
+                    {
+                        _movementWithoutRawInputSince = null;
+                        _lastInputAt = DateTime.UtcNow;
+                        return false;
+                    }
+                    return true;
+                }
+
                 if (ev.IsMove)
                 {
                     // WM_INPUT 发送原始位移，拦住旧式移动可防止 RDP 同步绝对光标。
@@ -1906,8 +1923,6 @@ namespace SoulLink.Controls
                 bool down = ev.IsLeftDown || ev.IsRightDown || ev.IsMiddleDown;
                 bool up = ev.IsLeftUp || ev.IsRightUp || ev.IsMiddleUp;
                 if (!(down || up || ev.IsWheel)) return false;
-                if (ev.IsInjected) return RdpSurfaceContainsPoint(ev.X, ev.Y);
-
                 if (up)
                 {
                     string button = ButtonNameOf(ev);
@@ -2000,6 +2015,10 @@ namespace SoulLink.Controls
         {
             if (_freeRdp is { } client)
             {
+                AttachOwnerWindow();
+                UpdateHotkeyWindows();
+                InstallMouseHook();
+                EnsureToggleHotkey();
                 client.NotifyViewportShown();
                 return;
             }
@@ -2267,16 +2286,23 @@ namespace SoulLink.Controls
 
         private int _hotkeyConfigVersion;
 
-        private async void SyncRelayHotkey(string reason)
+        internal event Action<RdpConsole, bool, bool>? RelayFullScreenHotkey;
+
+        internal async void SyncRelayHotkey(string reason)
         {
             var input = Input;
             if (input == null || !input.Relay.IsConnected) return;
             int version = System.Threading.Interlocked.Increment(ref _hotkeyConfigVersion);
             string label = ToggleHotkey;
+            var settings = App.Config.Settings;
+            string fullScreen = HotkeySpec.ParseRdpHotkey(settings.FullScreenHotkey, "F11")?.ToString() ?? "";
+            string exitFullScreen = HotkeySpec.ParseRdpHotkey(settings.ExitFullScreenHotkey)?.ToString() ?? "";
+            if (string.Equals(fullScreen, exitFullScreen, StringComparison.OrdinalIgnoreCase))
+                exitFullScreen = "";
             try
             {
                 // 热键配置不需要 trace；避免每个按键都同步写目标用户日志。
-                var response = await input.Relay.ConfigureHotkeyAsync(label, trace: false);
+                var response = await input.Relay.ConfigureHotkeyAsync(label, fullScreen, exitFullScreen);
                 if (version != _hotkeyConfigVersion || !ReferenceEquals(Input, input)) return;
                 Debug("目标热键配置(" + reason + ")=" + (response?.Message ?? "无响应") + " · " + ToggleHotkey);
                 if (response?.Ok != true)
@@ -2290,8 +2316,15 @@ namespace SoulLink.Controls
 
         private void OnRelayHotkey(SessionInput input, string key)
         {
-            if (key != "toggle" || NativeHotkey.HotkeysSuppressed || !_uiVisibleCache
+            if (NativeHotkey.HotkeysSuppressed || !_uiVisibleCache
                 || !IsCurrentHotkeySurface || _hostDisabled || !ReferenceEquals(Input, input)) return;
+
+            if (key is "fullscreen" or "fullscreen-exit")
+            {
+                QueueRelayFullScreenHotkey(input, key == "fullscreen-exit");
+                return;
+            }
+            if (key != "toggle") return;
 
             // 管道线程只读快照和 Win32 状态。收到通知时，输入必须已经属于这个画面。
             int context = HotkeyContext;
@@ -2304,7 +2337,7 @@ namespace SoulLink.Controls
 
             bool overSurface = spec.IsMouse
                 ? GetCursorPos(out var point) && windows.HitTest(point.X, point.Y)
-                : windows.HasFocus();
+                : windows.HasFocus(requireKeyboardFocus: true);
             if (!overSurface) return;
 
             bool OwnsShortcut()
@@ -2317,6 +2350,24 @@ namespace SoulLink.Controls
 
             Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,
                 new Action(() => OnToggleHotkey(OwnsShortcut)));
+        }
+
+        private void QueueRelayFullScreenHotkey(SessionInput input, bool exitOnly)
+        {
+            var settings = App.Config.Settings;
+            var spec = exitOnly ? HotkeySpec.ParseRdpHotkey(settings.ExitFullScreenHotkey)
+                : HotkeySpec.ParseRdpHotkey(settings.FullScreenHotkey, "F11");
+            if (spec == null) return;
+            int context = HotkeyContext;
+            int generation = ConnectionGeneration;
+            int configVersion = Volatile.Read(ref _hotkeyConfigVersion);
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, new Action(() =>
+            {
+                if (configVersion != _hotkeyConfigVersion || context != HotkeyContext
+                    || generation != ConnectionGeneration || !ReferenceEquals(Input, input)
+                    || !input.Relay.IsConnected) return;
+                RelayFullScreenHotkey?.Invoke(this, spec.IsMouse, exitOnly);
+            }));
         }
 
         private bool IsLocalHotkeyEcho() => Volatile.Read(ref _localHotkeyHandledAt) >= Environment.TickCount64 - 400;
@@ -2561,7 +2612,7 @@ namespace SoulLink.Controls
                     return (false, "FreeRDP 需要同机 Windows 会话，且 RDP 登录用户与所选账号一致。请检查用户配置，或选择 Windows RDP。");
                 if (ExperimentalModule.RenderFeature == null)
                     return (false, ExperimentalModule.FreeRdpUnavailableReason);
-                return await ConnectFreeRdpAsync(account, settings, sessionId, requestedTarget, authorize);
+                return await ConnectFreeRdpAsync(account, settings, sessionId, requestedTarget, authorize, expectedSession);
             }
             if (nativeState != 0 && nativeState != 1)
                 return (false, "Windows RDP 控件正在切换连接状态，请稍候。");
@@ -2613,6 +2664,18 @@ namespace SoulLink.Controls
             if (ConfigureLocalPointerProtection(protectPointer) is { } pointerError)
                 return (false, pointerError);
 
+            RdpSessionOperation.Session? disconnectTarget = null;
+            if (localSession && account.RdpAutoDisconnect && sessionId > 0)
+            {
+                // Keep the verified login across the address probe. A reused session ID is insufficient.
+                var result = RdpSessionOperation.FindConnectionTarget(requestedTarget.User, requestedTarget.Login,
+                    requestedTarget.SessionId, sessionId, expectedSession);
+                if (result.session is not { } verified)
+                    return (false, result.error ?? "无法核实连接前要断开的 Windows 会话。");
+                disconnectTarget = verified;
+                sessionId = verified.Id;
+            }
+
             // ── 0. 地址：**完全按配置**（用户明确要求：填多少就是多少）──
             //
             //   ★★ 2.17.44：撤销 2.17.43 的"按实时会话号纠正地址"★★
@@ -2649,17 +2712,16 @@ namespace SoulLink.Controls
                 localSession ? "会话 " + sessionId + "｜" + hostSource : hostSource);
 
             // ── 1. 会话准备 ──
-            // 只有目标**还连着（Active）**时才需要踢下线，否则 RDP 会新建空会话。
-            // 已经 Disc 的会话绝对不能再 tsdiscon —— 那会把它直接注销掉（HANDOFF 10.7）。
-            if (localSession && account.RdpAutoDisconnect && sessionId > 0)
+            if (disconnectTarget is { } sessionToDisconnect)
             {
-                var (prepOk, prepMsg) = authorize != null && expectedSession != null
-                    ? RdpSessionOperation.Disconnect(expectedSession, authorize)
-                    : await SessionPrepare.DisconnectAsync(sessionId).ConfigureAwait(true);
-                if (!prepOk && authorize != null) return (false, prepMsg);
+                bool CanDisconnect() => !_disposed && connection == ConnectionGeneration
+                    && account.RdpAutoDisconnect && account.RdpBackend == RdpClientBackend.Windows
+                    && ConfigurationMatches() && AccountScope.Accounts().Any(current => ReferenceEquals(current, account))
+                    && QuickActionPlan.IsAuthorized(authorize);
+                var (prepOk, prepMsg) = RdpSessionOperation.Disconnect(sessionToDisconnect, CanDisconnect);
                 Debug("SessionPrepare: " + prepMsg);
                 LogBus.Write(prepOk ? LogLevel.Info : LogLevel.Warn, "会话准备：" + prepMsg);
-                if (!prepOk) SetStatus(prepMsg);
+                if (!prepOk) return (false, prepMsg);
             }
 
             if (!ConfigurationMatches()) return (false, "账号连接配置已变更，请重新连接。");
@@ -2982,13 +3044,7 @@ namespace SoulLink.Controls
                 a9.AuthenticationLevel = 0;    // 证书问题也照连
                 try { a9.EnableAutoReconnect = true; } catch (Exception ex) { Debug("自动重连属性: " + ex.Message); }
                 // 预设只影响 RDP 视觉特效，不覆盖用户已经选定的色深。
-                int flags = account.RdpLowBandwidth ? 0x6F : account.RdpPerformanceMode switch
-                {
-                    1 => 0x6F,       // 壁纸、拖动、动画、主题、光标阴影/闪烁
-                    2 => 0x18F,      // 均衡 + 字体平滑、桌面合成
-                    3 => 0x180,      // 高画质：字体平滑 + 桌面合成
-                    _ => 0           // 自动，交给 RDP 协商
-                };
+                int flags = account.RdpPerformanceFlags;
                 a9.PerformanceFlags = flags;
                 Debug("性能: Network=" + account.RdpNetworkConnectionType + " PerformanceFlags=0x" + flags.ToString("X"));
             }
@@ -3186,7 +3242,7 @@ namespace SoulLink.Controls
         internal void EndFullScreenViewportChange()
         {
             int version = _fullScreenViewportVersion;
-            if (!IsVisible || !_hasConnected)
+            if (!IsVisible || !IsConnected)
             {
                 _fullScreenViewportPending = false;
                 return;
@@ -3198,6 +3254,7 @@ namespace SoulLink.Controls
                 if (_disposed || version != _fullScreenViewportVersion) return;
                 _fullScreenViewportPending = false;
                 QueueCaptureClipRefresh();
+                if (UsesFreeRdp) return;
                 if (ViewportScreenRect() is not { } rect) return;
 
                 Debug("全屏切换视口已稳定 · x=" + rect.left + " y=" + rect.top

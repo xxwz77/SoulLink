@@ -207,8 +207,20 @@ namespace SoulLink.Services
                 // A held contact continues the same round without replaying an executor.
                 if (input && selected && (manual || !flow.ActionResults.ContainsKey(n.Id)))
                 {
+                    flow.RunningActions.TryGetValue(n.Id, out var previousAttempt);
                     flow.RunningActions[n.Id] = new FlowActionResult { Ok=false, At=time, Message="结果待确认" };
-                    if (checkpoint != null) await checkpoint(new FlowActionResult { Ok = true, Message = "准备执行：" + n.Title }).ConfigureAwait(false);
+                    try
+                    {
+                        if (checkpoint != null)
+                            await checkpoint(new FlowActionResult { Ok = true, Message = "准备执行：" + n.Title }).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // The executor has not run. Keep any older unresolved attempt.
+                        if (previousAttempt == null) flow.RunningActions.Remove(n.Id);
+                        else flow.RunningActions[n.Id] = previousAttempt;
+                        throw;
+                    }
                     var cause = trackCauses && onPath
                         ? CollectCauses(flow, graph, n, states, reachable!, choices!, scanEvidence!)
                         : new FlowTriggerCause(false, Array.Empty<LogLatchEvent>(), Array.Empty<FlowTriggerTime>());

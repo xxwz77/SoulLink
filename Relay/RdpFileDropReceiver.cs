@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
@@ -475,7 +476,8 @@ internal static class RdpFileDropProtocol
             if (!MatchesToken(original, expectedUser, sessionId))
                 throw new UnauthorizedAccessException(unavailable);
 
-            if (primary && !IsOrdinaryToken(original))
+            bool ordinaryDesktop = IsOrdinaryToken(original);
+            if (primary && !ordinaryDesktop)
             {
                 const uint launchAccess = 0x008B; // TOKEN_ADJUST_DEFAULT | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY
                 using var current = OpenProcess(QueryProcess, false, (uint)Environment.ProcessId);
@@ -495,7 +497,7 @@ internal static class RdpFileDropProtocol
                 }
             }
 
-            using var restricted = IsOrdinaryToken(original) ? null : CreateOrdinaryToken(original);
+            using var restricted = ordinaryDesktop ? null : CreateOrdinaryToken(original);
             var selected = restricted ?? original;
             if (restricted != null && (!MatchesToken(restricted, expectedUser, sessionId) ||
                 !IsOrdinaryToken(restricted) || !HasOnlyTraversePrivilege(restricted)))
@@ -509,6 +511,25 @@ internal static class RdpFileDropProtocol
             return token;
         }
     }
+
+    internal static long? ReadRoleLogonId(SafeAccessTokenHandle token)
+    {
+        const int tokenStatistics = 10, authenticationIdOffset = 8;
+        long logonId = 0;
+        return WithTokenBuffer(token, tokenStatistics, (buffer, length) =>
+        {
+            if (length < authenticationIdOffset + sizeof(long)) return false;
+            logonId = Marshal.ReadInt64(buffer, authenticationIdOffset);
+            return true;
+        }) ? logonId : null;
+    }
+
+    internal static bool? ReadRoleElevation(SafeAccessTokenHandle token) =>
+        GetTokenInformation(token, TokenElevation, out int elevated, sizeof(int), out _) ? elevated != 0 : null;
+
+    internal static bool MatchesRoleLaunchToken(SafeAccessTokenHandle token, SecurityIdentifier user, int sessionId,
+        long logonId, bool elevated) =>
+        MatchesToken(token, user, sessionId) && ReadRoleLogonId(token) == logonId && ReadRoleElevation(token) == elevated;
 
     private static bool MatchesToken(SafeAccessTokenHandle token, SecurityIdentifier user, int sessionId)
     {

@@ -142,7 +142,6 @@ namespace SoulLink
             {
                 _logMaintenance?.Dispose();
                 try { Services.AccountStateCenter.Stop(); } catch { }
-                try { Services.ScheduleRunnerHost.Shutdown(); } catch { }
                 try { Services.DesktopPlugins.Shutdown(); } catch { }
                 try { Services.RouteUpdateSchedulerHost.Shutdown(); } catch { }
                 // ★ 3.3.45：WebHost.Stop 会一并停掉回环 WebServer 与独立服务子进程，
@@ -677,9 +676,14 @@ namespace SoulLink
 
         public void ExitApp()
         {
+            Services.ScheduleRunnerHost.Shutdown();
             // 显式关闭模式下，先释放全局钩子与注入代理，再结束进程。
             foreach (Window window in Current.Windows)
-                if (window is MainWindow main) main.ForceClose();
+                if (window is MainWindow main)
+                {
+                    try { main.ForceClose(); }
+                    catch (Exception ex) { AppendErrorLog("ExitApp.ForceClose", ex); }
+                }
             try { ConfigStore.Save(Config); } catch { }
             // ★ 排空后台保存队列：保证最后一次保存写盘完成后再结束进程。
             try { ConfigStore.Flush(); } catch { }
@@ -692,6 +696,7 @@ namespace SoulLink
 
         protected override void OnExit(ExitEventArgs e)
         {
+            Services.ScheduleRunnerHost.Shutdown();
             Services.LanAgentHost.Stop();
             CloudUpdater.StopReleaseNotifications();
             Services.RemoteLink.Stop();

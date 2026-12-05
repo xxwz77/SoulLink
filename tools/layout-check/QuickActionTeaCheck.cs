@@ -1,4 +1,5 @@
 using SoulLink.Models;
+using SoulLink.Relay;
 using SoulLink.Services;
 using System.Text.Json;
 
@@ -11,6 +12,7 @@ try
     var cfg = new AppConfig { Accounts = [account] };
     var action = new ActionItem { AccountId = account.Id, ExePath = executable,
         Arguments = "--startOneDragon \"中文 计划\"" };
+    cfg.Actions.Add(action);
 
     cfg.Settings.StandaloneDepart = BgiQueueMode.AfterGroup;
     Check((await ActionService.ExecuteAsync(action, cfg)).Ok, "lobby shortcut with its own default Off");
@@ -23,8 +25,25 @@ try
     Check((await ActionService.ExecuteAsync(legacy, cfg)).Ok, "removed DEV fields return to normal launch");
     Expect("direct:42:--startOneDragon \"中文 计划\"");
     ExpectModes(ProgramLaunchMode.Explorer, ProgramLaunchMode.Explorer);
+    foreach (var selected in new[] { ProgramLaunchMode.Explorer, ProgramLaunchMode.HiddenBat })
+    {
+        var explicitAction = new ActionItem { AccountId = account.Id, ExePath = executable, Arguments = "--startGroups 111",
+            LaunchMode = selected, LaunchModeExplicit = true };
+        Check((await ActionService.ExecuteAsync(explicitAction, cfg)).Ok, "explicit BetterGI mode reaches its desktop dispatcher");
+        Expect("prepare:42", $"selected:{selected}:42:--startGroups 111");
+        ExpectModes();
+    }
     Check((await ActionService.ExecuteAutomationActionAsync(action, cfg)).Ok, "local automation requests focus");
     Expect("direct-focus:42:--startOneDragon \"中文 计划\"");
+    Fixture.BeforeDispatch = () => Fixture.LogonTime++;
+    Check(!(await ActionService.ExecuteAutomationActionAsync(action, cfg)).Ok,
+        "an automation action does not reach a replacement login after authorization");
+    Expect();
+    Fixture.BeforeDispatch = () => action.ExePath = Path.Combine(temporary, "other-installation", "BetterGI.exe");
+    Check(!(await ActionService.ExecuteAutomationActionAsync(action, cfg)).Ok,
+        "editing a shortcut in place cannot send its old request after the edit");
+    action.ExePath = executable;
+    Expect();
     Fixture.SubmittedOnly = true;
     var submission = await ActionService.ExecuteAsync(action, cfg);
     Check(submission.Ok && submission.AffectedCount == 0 && submission.Message == "submitted by Explorer" &&
@@ -162,7 +181,62 @@ try
     Check(!(await ActionService.ExecuteQuickActionAsync(batchScript, cfg, bringToForeground: true)).Ok,
         "local script support does not enter the paired LAN dispatcher");
     Expect();
-    Console.WriteLine("Quick action Tea routing passed with inert files and fake execution boundaries.");
+
+    account.LanAgentBinding = null;
+    action.BgiQueueMode = BgiQueueMode.Off;
+    action.LaunchMode = ProgramLaunchMode.Explorer;
+    action.Arguments = "saved first";
+    var customAccount = new Account { Id = "other", UserName = Environment.UserName, SessionId = 43, SortOrder = 1 };
+    var customAccountAction = new ActionItem { AccountId = customAccount.Id, ExePath = executable, Arguments = "saved other account" };
+    var secondAction = new ActionItem { AccountId = account.Id, ExePath = executable, Arguments = "saved second" };
+    cfg.Accounts.Add(customAccount);
+    cfg.Actions.AddRange([customAccountAction, secondAction]);
+    var oldProfile = new AutomationProfile { AccountIds = [account.Id], Enabled = true, DailyTime = "08:00",
+        ActionIds = [action.Id, customAccountAction.Id, action.Id, secondAction.Id] };
+    cfg.AutomationProfiles.Add(oldProfile);
+    var due = new DateTime(2034, 1, 2, 8, 0, 0);
+    var sampled = due.AddSeconds(20);
+    await AutomationRunner.RunScheduledAsync(cfg, oldProfile, sampled, due.AddSeconds(1), default);
+    Check(oldProfile.LastScheduledOccurrence == null, "startup does not replay an old legacy schedule in the same minute");
+    Expect();
+    Fixture.BeforeDispatch = () => Check(ConfigStore.PersistedOccurrence == "2034-01-02 08:00", "scheduled claim precedes effect");
+    await AutomationRunner.RunScheduledAsync(cfg, oldProfile, sampled, due.AddMinutes(-1), default);
+    Expect("direct:42:saved first", "direct:42:saved second");
+    ExpectModes(ProgramLaunchMode.Explorer, ProgramLaunchMode.Explorer);
+    var reload = JsonSerializer.Deserialize<AppConfig>(JsonSerializer.Serialize(cfg))!;
+    await AutomationRunner.RunScheduledAsync(reload, reload.AutomationProfiles.Single(), sampled, due.AddMinutes(-1), default);
+    Expect();
+    Check(reload.AutomationProfiles.Single().LastScheduledOccurrence == "2034-01-02 08:00", "reloaded attempt is not repeated");
+
+    oldProfile.AccountIds.Add(customAccount.Id);
+    await AutomationRunner.RunAsync(cfg, oldProfile);
+    Expect("direct-focus:42:saved first", "direct-focus:42:saved second", "direct-focus:43:saved other account");
+    ExpectModes(ProgramLaunchMode.Explorer, ProgramLaunchMode.Explorer, ProgramLaunchMode.Explorer);
+
+    ConfigStore.FailNext = true;
+    bool checkpointFailed = false;
+    try { await AutomationRunner.RunScheduledAsync(cfg, oldProfile, sampled.AddDays(1), due, default); }
+    catch (IOException) { checkpointFailed = true; }
+    Check(checkpointFailed && oldProfile.LastScheduledOccurrence == "2034-01-02 08:00", "unrecorded due time cannot dispatch");
+    Expect();
+    using (var stopping = new CancellationTokenSource())
+    {
+        Fixture.BeforeDispatch = stopping.Cancel;
+        bool cancelled = false;
+        try { await AutomationRunner.RunScheduledAsync(cfg, oldProfile, sampled.AddDays(1), due, stopping.Token); }
+        catch (OperationCanceledException) { cancelled = true; }
+        Check(cancelled && oldProfile.LastScheduledOccurrence == "2034-01-03 08:00", "host stop cancels pending actions and keeps the attempt claimed");
+        Expect();
+    }
+
+    var close = new ActionItem { AccountId = account.Id, ExePath = executable, Kind = ActionKind.Close };
+    cfg.Actions.Add(close);
+    Fixture.Processes = [new RemoteProcess { Name = "BetterGI.exe", Pid = int.MaxValue,
+        ExePath = Path.Combine(temporary, "other-installation", "BetterGI.exe") }];
+    var noClose = await ActionService.ExecuteAutomationActionAsync(close, cfg);
+    Check(noClose.Ok && noClose.AffectedCount == 0, "a close action cannot fall back to another BetterGI installation by name");
+    Expect();
+    Console.WriteLine("Quick action routing and automation restart isolation passed with inert files and fake execution boundaries.");
 }
 finally { Directory.Delete(temporary, recursive: true); }
 
@@ -186,9 +260,10 @@ static void ExpectModes(params ProgramLaunchMode?[] modes)
 namespace SoulLink.Models
 {
     public enum ActionKind { Launch, Close, Restart }
-    public enum ProgramLaunchMode { Explorer, HiddenBat }
+    public enum ProgramLaunchMode { Explorer, HiddenBat, ChildProcess }
     public sealed class ActionItem
     {
+        public string Id { get; set; } = Guid.NewGuid().ToString("N");
         public string AccountId { get; set; } = "";
         public string Name { get; set; } = "";
         public string ExePath { get; set; } = "";
@@ -196,6 +271,7 @@ namespace SoulLink.Models
         public string? WorkingDirectory { get; set; }
         public ActionKind Kind { get; set; }
         public ProgramLaunchMode LaunchMode { get; set; }
+        public bool LaunchModeExplicit { get; set; }
         public int DelaySeconds { get; set; }
         public bool UseDesktopBgiHelper { get; set; }
         public bool StopBgiFirst { get; set; }
@@ -207,6 +283,8 @@ namespace SoulLink.Models
     public sealed class AppConfig
     {
         public List<Account> Accounts { get; set; } = [];
+        public List<ActionItem> Actions { get; set; } = [];
+        public List<AutomationProfile> AutomationProfiles { get; set; } = [];
         public AppSettings Settings { get; } = new();
     }
     public sealed class AppSettings
@@ -220,6 +298,7 @@ namespace SoulLink.Models
         public string Id { get; set; } = "";
         public string UserName { get; set; } = "";
         public int SessionId { get; set; }
+        public int SortOrder { get; set; }
         public string RdpHost { get; set; } = "";
         public string? LanAgentBinding { get; set; }
     }
@@ -232,6 +311,7 @@ namespace SoulLink.Models
     }
     public sealed class RemoteProcess
     {
+        public string Name { get; set; } = "";
         public int Pid { get; set; }
         public string ExePath { get; set; } = "";
         public long StartFileTime { get; set; }
@@ -247,6 +327,22 @@ namespace SoulLink.Models
         public static ExecResult Fail(string message) => new() { Message = message };
         public static ExecResult Success(string message) => new() { Ok = true, Message = message };
     }
+    public sealed class AutomationProfile
+    {
+        public string Id { get; set; } = Guid.NewGuid().ToString("N");
+        public List<string> AccountIds { get; set; } = [];
+        public List<string> ActionIds { get; set; } = [];
+        public bool Enabled { get; set; }
+        public string DailyTime { get; set; } = "";
+        public string? LastScheduledOccurrence { get; set; }
+        public string LastRun { get; set; } = "";
+        public int RunCount { get; set; }
+        public int RecordedRunCount => RunCount;
+    }
+    public sealed class FlowNode
+    {
+        public string Get(string key) => "";
+    }
 }
 
 namespace SoulLink.Services
@@ -257,6 +353,37 @@ namespace SoulLink.Services
         internal static readonly List<ProgramLaunchMode?> LaunchModes = [];
         internal static bool UseDesktopHelper, HelperFails, PreparationFails, SubmittedOnly;
         internal static string LastWorkingDirectory = "";
+        internal static long LogonTime = 12345;
+        internal static Action? BeforeDispatch;
+        internal static List<RemoteProcess> Processes = [];
+    }
+    internal static class ConfigStore
+    {
+        internal static bool FailNext;
+        internal static string? PersistedOccurrence;
+        internal static Task SaveConfirmedAsync(AppConfig config)
+        {
+            if (FailNext)
+            {
+                FailNext = false;
+                return Task.FromException(new IOException("fixture checkpoint failure"));
+            }
+            PersistedOccurrence = config.AutomationProfiles.Single().LastScheduledOccurrence;
+            return Task.CompletedTask;
+        }
+        internal static void Save(AppConfig _) { }
+    }
+    internal static class App
+    {
+        internal static AppConfig Config => throw new NotSupportedException();
+    }
+    internal static class ScheduleRunnerHost
+    {
+        internal static readonly CancellationTokenSource ShutdownCts = new();
+    }
+    internal static class TickHub
+    {
+        internal static IDisposable Register(string _, int __, Action ___) => throw new NotSupportedException();
     }
     internal static class SessionService
     {
@@ -267,12 +394,18 @@ namespace SoulLink.Services
             => values.FirstOrDefault(value => value.UserName == user);
         internal static IEnumerable<SessionInfo> FilterUsers(IEnumerable<SessionInfo> sessions) => sessions;
         internal static Task<List<SessionInfo>> QueryAsync()
-            => Task.FromResult(new List<SessionInfo> { new() { Id = 42, UserName = Environment.UserName } });
+            => Task.FromResult(new List<SessionInfo>
+            {
+                new() { Id = 42, UserName = Environment.UserName },
+                new() { Id = 43, UserName = Environment.UserName }
+            });
     }
     internal static class WtsSessionQuery
     {
         internal static (string User, string Domain) AccountForSession(int id)
-            => id == 42 ? (Environment.UserName, Environment.UserDomainName) : ("", "");
+            => id is 42 or 43 ? (Environment.UserName, Environment.UserDomainName) : ("", "");
+        internal static (long LogonTime, short Protocol, string Station, string State)? ReadIdentity(int id)
+            => id is 42 or 43 ? (Fixture.LogonTime, 2, "fixture", "Active") : null;
     }
     internal static class QuickActionPlan
     {
@@ -283,12 +416,12 @@ namespace SoulLink.Services
         internal static bool IsBatch(ActionItem action) => action.Steps.Count > 0;
         internal static bool IsAuthorized(Func<bool>? authorize) => authorize?.Invoke() != false;
         internal static bool MatchesCurrentPrimarySession(int id, string sid) => id == 77 && sid == "fixture-sid";
-        internal static bool MatchesSessionOwner(int _, string __) => false;
+        internal static bool MatchesSessionOwner(int id, string sid) => id is 42 or 43 && sid.Length > 0;
         internal static bool IsPhysicalConsoleSession(int id) => id == 77;
     }
     internal static class SystemLauncher
     {
-        internal record Result(bool Ok, int Pid, string Message, bool ViaBroker, string DispatchRoute = "");
+        internal record Result(bool Ok, int Pid, string Message, bool ViaBroker, string DispatchRoute = "", long ElapsedMs = 0);
         internal static void EnablePrivileges() { }
         internal static bool IsElevated => true;
         internal static bool IsBatchFile(string? path)
@@ -299,8 +432,16 @@ namespace SoulLink.Services
             => Record(session, args, workingDir, bringToForeground, launchMode);
         internal static Task<Result> LaunchQuickActionAsync(int session, string sid, bool primary, string path, string args,
             string dir, CancellationToken ct, Func<bool>? authorize, bool bringToForeground, ProgramLaunchMode? launchMode)
-            => Record(session, args, dir, bringToForeground, launchMode);
-        internal static Task<Result> LaunchRoleBgiAsync(int session, string sid, string exe, string args, string directory,
+        {
+            var beforeDispatch = Fixture.BeforeDispatch;
+            Fixture.BeforeDispatch = null;
+            beforeDispatch?.Invoke();
+            ct.ThrowIfCancellationRequested();
+            return authorize?.Invoke() == false
+                ? Task.FromResult(new Result(false, 0, "dispatch authorization changed", false))
+                : Record(session, args, dir, bringToForeground, launchMode);
+        }
+        internal static Task<Result> RestartRoleBgiAsync(int session, string sid, string exe, string args, string directory,
             bool closeGame, int waitSeconds, Func<bool> authorized, CancellationToken ct) =>
             Task.FromResult(new Result(authorized(), 123, "role agent", false));
         private static Task<Result> Record(int session, string args, string directory, bool bringToForeground, ProgramLaunchMode? launchMode)
@@ -312,9 +453,28 @@ namespace SoulLink.Services
             return Task.FromResult(new Result(true, 123, "fake launch", false));
         }
     }
+    internal static class SessionProgramDispatch
+    {
+        internal sealed record Request(SessionExplorer.Binding Session, string Arguments, ProgramLaunchMode Mode);
+        internal static Version? RequestedMinimum => null;
+        internal static Request? Prepare(int session, string owner, string exe, string arguments, string directory, ProgramLaunchMode mode)
+            => SessionExplorer.InspectLoggedOn(session) is { } binding ? new(binding, arguments, mode) : null;
+        internal static FileStream? OpenHelper(out string path, out string failure, Version? minimum)
+        {
+            path = typeof(SessionProgramDispatch).Assembly.Location;
+            failure = "";
+            return File.OpenRead(path);
+        }
+        internal static Task<SystemLauncher.Result> RunAsync(Request request, Func<bool> authorized, CancellationToken ct)
+        {
+            if (!authorized()) return Task.FromResult(new SystemLauncher.Result(false, 0, "authorization rejected", false));
+            Fixture.Calls.Add($"selected:{request.Mode}:{request.Session.Id}:{request.Arguments}");
+            return Task.FromResult(new SystemLauncher.Result(true, 0, "desktop receipt", false, request.Mode.ToString()));
+        }
+    }
     internal static class ProcessService
     {
-        internal static List<RemoteProcess> List(int _, bool __) => [];
+        internal static List<RemoteProcess> List(int _, bool __) => Fixture.Processes;
         internal static List<RemoteProcess> MatchByExe(IEnumerable<RemoteProcess> values, string _) => values.ToList();
         internal static Task<ExecResult> KillAsync(RemoteProcess _, CancellationToken ct) => throw new NotSupportedException();
         internal static string Normalize(string path) => path;
@@ -398,17 +558,31 @@ namespace SoulLink.Services
             return Task.FromResult((true, "fake Tea receipt"));
         }
     }
-    internal enum LogLevel { Info, Error }
+    internal enum LogLevel { Info, Error, Ok }
     internal static class LogBus
     {
         internal static void Info(string _) { }
         internal static void Error(string _) { }
+        internal static void Error(string _, string __) { }
         internal static void Write(LogLevel _, string __, string ___) { }
+    }
+}
+
+namespace System.Windows.Controls
+{
+    public sealed class TextBlock
+    {
+        public string Text { get; set; } = "";
     }
 }
 
 namespace SoulLink.Relay
 {
+    internal static class SessionExplorer
+    {
+        internal sealed record Binding(int Id, long LogonTime);
+        internal static Binding? InspectLoggedOn(int id) => new(id, Fixture.LogonTime);
+    }
     internal static class BgiSessionLaunch
     {
         internal static bool TryExecutable(string path, out string exe)

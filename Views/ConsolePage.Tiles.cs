@@ -249,7 +249,19 @@ namespace SoulLink.Views
                 //   （用户实测："焦点框回落到 A"）。
                 //   必须在解锁之后显式 SetFocus 到被点的这一格，
                 //   让 A 的残留焦点真正失效。
-                try { row.Console?.ForceKeyboardFocus(); } catch { }
+                if (row.Console is { UsesFreeRdp: true } freeRdp)
+                {
+                    var takeover = _lastTakeoverAt;
+                    // The WPF mouse-up and layout must finish before the cross-process HWND takes focus.
+                    _ = Dispatcher.InvokeAsync(() =>
+                    {
+                        if (_lastTakeoverAt == takeover && _shieldReleased && ReferenceEquals(row, _viewing)
+                            && ReferenceEquals(row.Console, freeRdp) && freeRdp.IsCurrentHotkeySurface
+                            && !freeRdp.RdpSurfaceHasFocus)
+                            freeRdp.ForceKeyboardFocus();
+                    }, System.Windows.Threading.DispatcherPriority.Input);
+                }
+                else row.Console?.ForceKeyboardFocus();
             }
             catch (Exception ex)
             {

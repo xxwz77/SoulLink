@@ -18,7 +18,7 @@ internal static class Program
 {
     internal const int LeaseMilliseconds = 4500;
     private const string PipeV2Prefix = "SoulLink.Rdp.RemoteMask.v2.";
-    private const byte Stop = 0, Renew = 1, Visible = 1, Unavailable = 2, Hidden = 3, Hello = 4;
+    private const byte Stop = 0, Renew = 1, Visible = 1, Unavailable = 2, Hidden = 3, Hello = 4, RenewFrontend = 5;
 
     [STAThread]
     private static int Main(string[] args)
@@ -107,7 +107,7 @@ internal static class Program
                     negotiated = true;
                     continue;
                 }
-                if (buffer[0] != Renew || !negotiated)
+                if (buffer[0] is not (Renew or RenewFrontend) || !negotiated)
                 {
                     ApplicationLog.Write("remote-mask", "收到不支持的遮罩指令，结束");
                     return 2;
@@ -116,7 +116,8 @@ internal static class Program
                 expiresAt = Environment.TickCount64 + LeaseMilliseconds;
                 long lease = expiresAt;
                 using var update = Until(lease, lifetime);
-                var marker = await window.InvokeAsync(() => window.Renew(lease), update.Token).ConfigureAwait(false);
+                bool frontendOnly = buffer[0] == RenewFrontend;
+                var marker = await window.InvokeAsync(() => window.Renew(lease, frontendOnly), update.Token).ConfigureAwait(false);
                 buffer[0] = marker is null ? Unavailable : Visible;
                 int responseSize = 1;
                 if (version2 && marker is { } visible)

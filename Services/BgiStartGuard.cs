@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -85,10 +86,18 @@ namespace SoulLink.Services
         public static async Task<BgiTaskPreparer.Result> BeforeStartAsync(int sessionId, string exePath,
             CancellationToken ct = default, Ports? ports = null, Func<bool>? authorize = null)
         {
-            var p = ports ?? new Ports();
+            var requestedAt = DateTime.UtcNow;
+            var p = ports ?? new Ports
+            {
+                CloseProcesses = (sid, path, token) =>
+                    BgiTaskPreparer.CloseProcessesAsync(sid, path, token, requestedAt, authorize)
+            };
             var result = new BgiTaskPreparer.Result();
             try
             {
+                if (sessionId <= 0 || string.IsNullOrWhiteSpace(exePath) || !Path.IsPathFullyQualified(exePath)
+                    || !string.Equals(Path.GetFileName(exePath), "BetterGI.exe", StringComparison.OrdinalIgnoreCase))
+                    return new BgiTaskPreparer.Result { Ok = false, Message = "无法核实目标会话和 BetterGI 完整路径，已保留现有进程。" };
                 // ① BGI 没在跑：无需清场
                 if (!p.IsRunning(sessionId, exePath))
                 { result.StopMethod = "none"; result.Ok = true; result.Message = "BGI 未运行，无需停止"; return result; }

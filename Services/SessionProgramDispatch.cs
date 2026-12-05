@@ -17,10 +17,14 @@ internal static class SessionProgramDispatch
 {
     private static readonly Version FirstHelper = ProtectedScheduledHelpers.MinimumVersion;
 
+    internal static Version? RequestedMinimum => App.Config.Settings.DeliveryMode == AgentDeliveryMode.SystemTask
+        ? AgentSync.ScheduledAgentMinimum : null;
+
     internal static SessionProgramLaunch.Request? Prepare(int sessionId, string expectedOwnerSid, string exe,
         string arguments, string workingDirectory, ProgramLaunchMode mode)
     {
-        if (!Enum.IsDefined(mode) || SessionExplorer.InspectLoggedOn(sessionId) is not { } session ||
+        if (mode is not (ProgramLaunchMode.Explorer or ProgramLaunchMode.HiddenBat) ||
+            SessionExplorer.InspectLoggedOn(sessionId) is not { } session ||
             !string.IsNullOrEmpty(expectedOwnerSid) && expectedOwnerSid != session.OwnerSid ||
             !SessionExplorer.TryNormalizePath(exe?.Trim().Trim('"'), out var path) ||
             !string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase) ||
@@ -55,10 +59,7 @@ internal static class SessionProgramDispatch
         try
         {
             if (CheckSession() is { } initialRejection) return Result(false, initialRejection);
-            var requestedMinimum = App.Config.Settings.DeliveryMode == AgentDeliveryMode.SystemTask &&
-                Version.TryParse(BrokerInstall.ReadRequiredAgentVersion(AgentSync.SelfExe), out var scheduledMinimum)
-                ? scheduledMinimum : null;
-            using var image = OpenHelper(out string helper, out string failure, requestedMinimum);
+            using var image = OpenHelper(out string helper, out string failure, RequestedMinimum);
             if (image == null) return Result(false, failure);
             using var pipe = SessionExplorer.CreatePipe(SessionProgramLaunch.PipeName(key), binding.OwnerSid);
             string account = new SecurityIdentifier(binding.OwnerSid).Translate(typeof(NTAccount)).Value;

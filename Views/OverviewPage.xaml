@@ -230,7 +230,7 @@
                                                             </Style>
                                                         </Ellipse.Style>
                                                     </Ellipse>
-                                                    <TextBlock DockPanel.Dock="Left" Text="{Binding Summary.Session}" VerticalAlignment="Center" />
+                                                    <TextBlock DockPanel.Dock="Left" Text="{Binding Summary.SessionDisplay}" VerticalAlignment="Center" />
                                                     <TextBlock Text="{Binding Summary.DeliveryText}" Margin="8,0,0,0" FontSize="11"
                                                                VerticalAlignment="Center" TextTrimming="CharacterEllipsis">
                                                         <TextBlock.Style>

@@ -72,7 +72,7 @@ public partial class RemoteDevicesWindow : Window
         DeviceStatus.Text = $"正在读取「{device.Name}」概览…";
         try
         {
-            var sessions = await RemoteLink.OverviewAsync(device.Id, lifetime.Token);
+            var sessions = await RemoteLink.OverviewAsync(device, lifetime.Token);
             if (!Current(lifetime)) return;
             SessionList.ItemsSource = sessions.Select(session => new SessionRow(
                 string.IsNullOrWhiteSpace(session.Label) ? session.User : session.Label,

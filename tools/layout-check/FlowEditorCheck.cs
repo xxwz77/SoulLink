@@ -40,6 +40,9 @@ public static class FlowEditorCheck
  {
      var legacy = System.Text.Json.JsonSerializer.Deserialize<ActionItem>("""{"Name":"Old action"}""")!;
      Check(legacy.LaunchMode == ProgramLaunchMode.Explorer, "未保存启动方式的快捷动作使用资源管理器");
+     var accountDefaults = System.Text.Json.JsonSerializer.Deserialize<Account>("{}")!;
+     Check(accountDefaults.RdpReducedFrameRate == 1 && accountDefaults.RdpBgiIdleSeconds == 60 &&
+         accountDefaults.RdpInputIdleSeconds == 5, "FreeRDP 默认使用 1 FPS、60 秒 BGI 空闲以及 5 秒操作空闲");
      var jsonOptions = new System.Text.Json.JsonSerializerOptions
      {
          Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
@@ -55,7 +58,8 @@ public static class FlowEditorCheck
 
      var action = new ActionItem
      {
-         AccountId = account.Id, ExePath = @"C:\Test\BetterGI.exe", LaunchMode = ProgramLaunchMode.HiddenBat
+         AccountId = account.Id, ExePath = @"C:\Test\BetterGI.exe", LaunchMode = ProgramLaunchMode.HiddenBat,
+         LaunchModeExplicit = true
      };
      var actionEditor = new ActionEditorWindow(action, config);
      try
@@ -64,17 +68,19 @@ public static class FlowEditorCheck
          T ActionField<T>(string name) => (T)typeof(ActionEditorWindow).GetField(name, privateInstance)!.GetValue(actionEditor)!;
          var mode = ActionField<ComboBox>("ProgramLaunchBox");
          var panel = ActionField<StackPanel>("ProgramLaunchPanel");
-         Check(mode.SelectedIndex == 1 && panel.Visibility == Visibility.Visible, "快捷动作回显之前保存的隐藏 BAT");
+         Check(mode.Items.Cast<ComboBoxItem>().Select(option => option.Content).SequenceEqual(new object[] { "子进程", "资源管理器", "隐藏 BAT" })
+             && Equals(mode.SelectedValue, ProgramLaunchMode.HiddenBat) && panel.Visibility == Visibility.Visible,
+             "BetterGI 快捷动作显示三种启动方式并回显之前保存的隐藏 BAT");
          Check(ActionField<TextBlock>("CmdHint").Text.Contains(action.Id, StringComparison.Ordinal),
              "隐藏 BAT 的快捷动作命令按已保存的动作 ID 执行");
          ActionField<System.Windows.Controls.Primitives.ToggleButton>("KindRestart").IsChecked = true;
-         mode.SelectedIndex = 0;
+         mode.SelectedValue = ProgramLaunchMode.Explorer;
          Check(panel.Visibility == Visibility.Visible && Equals(mode.SelectedValue, ProgramLaunchMode.Explorer), "重启支持选择资源管理器");
          ActionField<System.Windows.Controls.Primitives.ToggleButton>("KindOpen").IsChecked = true;
          ActionField<TextBox>("ExeBox").Text = @"C:\Test\test.BAT";
          var arguments = ActionField<TextBox>("ArgsBox");
-         Check(ActionField<TextBlock>("BatchLaunchModeText").Visibility == Visibility.Visible &&
-             mode.Visibility == Visibility.Collapsed && arguments.Visibility == Visibility.Visible, "批处理路径显示隐藏 BAT 和参数输入框");
+         Check(!mode.IsEnabled && Equals(mode.SelectedValue, ProgramLaunchMode.HiddenBat)
+             && arguments.Visibility == Visibility.Visible, "批处理路径固定使用隐藏 BAT，参数输入框仍可用");
          arguments.Text = "\"含空格的参数\"";
          ActionField<TextBox>("WorkingDirectoryBox").Text = directory;
          typeof(ActionEditorWindow).GetMethod("CaptureTask", privateInstance)!.Invoke(actionEditor, null);

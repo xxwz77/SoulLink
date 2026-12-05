@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using SoulLink.Core;
@@ -20,6 +21,7 @@ public sealed partial class RdpConsole
     internal bool ClosingFreeRdp => !_freeRdpClose.IsCompleted;
     internal int FreeRdpEffectiveState => _freeRdp?.EffectiveState ?? 0;
     internal bool FreeRdpHasPresentedFrame => _freeRdp?.HasPresentedFrame == true;
+    internal double? FreeRdpPresentedFramesPerSecond => _freeRdp?.PresentedFramesPerSecond;
     internal bool FreeRdpRequestsHardwareDecode => _freeRdp?.HardwareDecodeRequested == true;
     internal bool FreeRdpHasHardwareDecode => _freeRdp?.HardwareDecodeConfirmed == true;
     internal int FreeRdpBgiActivity => _freeRdp?.BgiActivity ?? 0;
@@ -34,6 +36,10 @@ public sealed partial class RdpConsole
     internal bool SetFreeRdpMode(RdpRenderMode mode) => _freeRdp?.SetMode(mode) == true;
     internal void SetFreeRdpTuning(int reducedFrameRate, int bgiIdleSeconds)
         => _freeRdp?.SetTuning(reducedFrameRate, bgiIdleSeconds);
+    internal void SetFreeRdpInputIdleSeconds(int seconds) => _freeRdp?.SetInputIdleSeconds(seconds);
+
+    internal bool ApplyKeyboardHookMode(int mode)
+        => _freeRdp?.SetKeyboardHookMode(mode) ?? !IsConnected;
 
     internal void SetFreeRdpHostFullScreen(bool fullScreen)
     {
@@ -42,14 +48,36 @@ public sealed partial class RdpConsole
     }
 
     private bool FreeRdpCanReceiveFocus => !_disposed && IsVisible && _host.IsVisible
-        && !_hostDisabled && !ShieldLocked && System.Windows.Window.GetWindow(this)?.IsActive == true;
+        && !_hostDisabled && !ShieldLocked && System.Windows.Window.GetWindow(this) is
+            { IsActive: true, IsVisible: true, WindowState: not System.Windows.WindowState.Minimized };
 
     private bool FreeRdpHasKeyboardFocus()
     {
         if (!FreeRdpCanReceiveFocus || _freeRdp is not { InputWindow: var inputWindow } || inputWindow == 0
             || System.Windows.Window.GetWindow(this) is not { } window) return false;
         var owner = new System.Windows.Interop.WindowInteropHelper(window).Handle;
-        return new HotkeyWindows(owner, inputWindow).HasFocus();
+        return new HotkeyWindows(owner, inputWindow).HasFocus(requireKeyboardFocus: true);
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool GetClientRect(nint window, out FreeRdpClientRect rect);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ClientToScreen(nint window, ref ScreenPoint point);
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct FreeRdpClientRect { public int Left, Top, Right, Bottom; }
+
+    private static (int left, int top, int width, int height)? FreeRdpViewportScreenRect(nint input)
+    {
+        if (!GetClientRect(input, out var client)) return null;
+        var topLeft = new ScreenPoint { X = client.Left, Y = client.Top };
+        var bottomRight = new ScreenPoint { X = client.Right, Y = client.Bottom };
+        if (!ClientToScreen(input, ref topLeft) || !ClientToScreen(input, ref bottomRight)) return null;
+        var viewport = System.Drawing.Rectangle.FromLTRB(topLeft.X, topLeft.Y, bottomRight.X, bottomRight.Y);
+        viewport.Intersect(System.Windows.Forms.SystemInformation.VirtualScreen);
+        return viewport.Width >= 4 && viewport.Height >= 4
+            ? (viewport.Left, viewport.Top, viewport.Width, viewport.Height) : null;
     }
 
     internal static bool FreeRdpAvailableFor(Account? account)
@@ -64,7 +92,7 @@ public sealed partial class RdpConsole
     }
 
     private async Task<(bool ok, string message)> ConnectFreeRdpAsync(Account account, AppSettings settings, int sessionId,
-        ModuleMessaging.RdpTarget requestedTarget, Func<bool>? authorize)
+        ModuleMessaging.RdpTarget requestedTarget, Func<bool>? authorize, RdpSessionOperation.Session? expectedSession)
     {
         if (_disposed) return (false, "画面已关闭。");
         if (_freeRdpConnect != null) return (false, "FreeRDP 正在连接。");
@@ -86,6 +114,16 @@ public sealed partial class RdpConsole
         try
         {
             lifetime.Token.ThrowIfCancellationRequested();
+            RdpSessionOperation.Session? disconnectTarget = null;
+            if (account.RdpAutoDisconnect && sessionId > 0)
+            {
+                var target = RdpSessionOperation.FindConnectionTarget(requestedTarget.User, requestedTarget.Login,
+                    requestedTarget.SessionId, sessionId, expectedSession);
+                if (target.session is not { } verified)
+                    return (false, target.error ?? "无法核实连接前要断开的 Windows 会话。");
+                disconnectTarget = verified;
+                sessionId = verified.Id;
+            }
             string host = account.ResolveHost(sessionId,
                 string.IsNullOrWhiteSpace(account.RdpHost) ? await RdpHostProbe.ProbeAsync(sessionId, null, lifetime.Token) : null);
             lifetime.Token.ThrowIfCancellationRequested();
@@ -125,11 +163,22 @@ public sealed partial class RdpConsole
             lifetime.Token.ThrowIfCancellationRequested();
             if (!ConfigurationMatches())
                 return (false, "账号或连接配置已变更，请重新连接。");
+            if (disconnectTarget is { } sessionToDisconnect)
+            {
+                bool CanDisconnect() => !lifetime.IsCancellationRequested && account.RdpAutoDisconnect
+                    && ConfigurationMatches() && AccountScope.Accounts().Any(current => ReferenceEquals(current, account));
+                var (prepared, message) = RdpSessionOperation.Disconnect(sessionToDisconnect, CanDisconnect);
+                ApplicationLog.Write("RDP", "FreeRDP 会话准备 · " + message, account.UserName);
+                if (!prepared) return (false, message);
+            }
+            int width = account.RdpWidth > 0 ? account.RdpWidth : settings.RdpWidth;
+            int height = account.RdpHeight > 0 ? account.RdpHeight : settings.RdpHeight;
+            int depth = account.RdpColorDepth > 0 ? account.RdpColorDepth : settings.RdpColorDepth;
             var connection = new RdpRenderConnection(account, host, account.RdpPort is > 0 and <= 65535 ? account.RdpPort : 3389,
                 account.EffectiveRdpUserName, password,
-                Math.Clamp(account.RdpWidth > 0 ? account.RdpWidth : settings.RdpWidth, 200, 8192),
-                Math.Clamp(account.RdpHeight > 0 ? account.RdpHeight : settings.RdpHeight, 200, 8192),
-                account.RdpColorDepth is 8 or 15 or 16 or 24 or 32 ? account.RdpColorDepth : 32,
+                Math.Clamp(width > 0 ? width : 1280, 200, 8192),
+                Math.Clamp(height > 0 ? height : 720, 200, 8192),
+                depth is 8 or 15 or 16 or 24 or 32 ? depth : 32,
                 panel.Handle) { HardwareDecode = hardwareDecode };
             ApplicationLog.Write("RDP", $"FreeRDP 宿主已准备 · 地址和凭据 {preparationMilliseconds} ms · 初始化视口 {elapsed.ElapsedMilliseconds - preparationMilliseconds} ms", account.UserName);
             bool connected = await client.ConnectAsync(connection, lifetime.Token);
@@ -144,6 +193,8 @@ public sealed partial class RdpConsole
             var state = AccountStateCenter.Get(account.Id);
             if (state is { HasSession: true, SessionState: "Active" }) CurrentSessionId = state.SessionId;
             _connectedTarget = requestedTarget;
+            AttachOwnerWindow();
+            UpdateHotkeyWindows();
             SetStatus("FreeRDP 已连接");
             ConnectionChanged?.Invoke(this, true);
             keepClient = true;
@@ -186,6 +237,7 @@ public sealed partial class RdpConsole
         if (_freeRdp is not { } client) return _freeRdpConnect != null;
 
         _freeRdp = null;
+        UpdateHotkeyWindows();
         _connectedTarget = null;
         System.Threading.Interlocked.Increment(ref _connectionGeneration);
         client.StateChanged -= OnFreeRdpStateChanged;

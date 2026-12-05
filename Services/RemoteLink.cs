@@ -17,27 +17,30 @@ internal static partial class RemoteLink
 {
     private sealed record Profile(string Endpoint, string DeviceId, string Username, bool Vip, bool CanControl,
         string ProtectedToken, string? Tier = null, bool? CanLive = null, int? MinBitrateKbps = null,
-        int? MaxBitrateKbps = null, int? RelayBitrateKbps = null, string? TierLabel = null);
+        int? MaxBitrateKbps = null, int? RelayBitrateKbps = null, string? TierLabel = null, string? BindingName = null);
     internal sealed record AccountReply(bool Ok, string? Token, string? Username, bool Vip, bool CanControl,
         string? Status, string? Error, string? ReviewToken = null, string? Tier = null, bool? CanLive = null,
-        int? MinBitrateKbps = null, int? MaxBitrateKbps = null, int? RelayBitrateKbps = null, string? TierLabel = null);
+        int? MinBitrateKbps = null, int? MaxBitrateKbps = null, int? RelayBitrateKbps = null, string? TierLabel = null,
+        string? BindingName = null);
     internal enum ReviewStatus { Pending, Approved, Disabled, Rejected, Expired }
-    internal sealed record Device(string Id, string Name, bool Online);
+    internal sealed record Device(string Id, string Name, bool Online, string? LanAddress = null);
     internal sealed record Session(string Label, string User, int SessionId, bool Online, bool BgiRunning,
         string? TaskName, string? ConfigGroup, string? Screen);
     private sealed record PingReply(bool Ok, string? Service);
     private sealed record BindReply(bool Ok, string? DeviceToken, string? Error);
     private sealed record DevicesReply(bool Ok, List<Device>? Devices, string? Error);
-    private sealed record OverviewReply(bool Ok, List<Session>? Sessions, string? Error);
+    private sealed record OverviewReply(bool Ok, List<Session>? Sessions, string? Error, string? DeviceId = null);
     private sealed record ReviewReply(bool Ok, string? Status);
     private sealed record PermissionsReply(bool Ok, bool? Vip, bool? CanControl, string? Error, string? Username,
-        string? Tier, bool? CanLive, int? MinBitrateKbps, int? MaxBitrateKbps, int? RelayBitrateKbps, string? TierLabel = null);
+        string? Tier, bool? CanLive, int? MinBitrateKbps, int? MaxBitrateKbps, int? RelayBitrateKbps, string? TierLabel = null,
+        string? BindingName = null);
 
     private sealed class ActiveAccount(Profile profile, Uri endpoint, string token)
     {
         internal readonly Profile Profile = profile;
         internal readonly Uri Endpoint = endpoint;
         internal readonly string Token = token;
+        internal readonly string BindingName = profile.BindingName ?? profile.Username;
         internal readonly CancellationTokenSource Lifetime = new();
         internal readonly RemoteDeviceTunnel.CloudRelayRate CloudRate = new(profile.RelayBitrateKbps);
         internal Task? PermissionRequest;
@@ -106,7 +109,10 @@ internal static partial class RemoteLink
     internal static Uri ParseEndpoint(string input)
     {
         if (!Uri.TryCreate(input.Trim(), UriKind.Absolute, out var uri) ||
-            uri.Scheme != Uri.UriSchemeHttps || string.IsNullOrWhiteSpace(uri.Host) ||
+            (uri.Scheme != Uri.UriSchemeHttps &&
+             !(uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback &&
+               Environment.GetEnvironmentVariable("SOULLINK_REMOTE_DEV_LOOPBACK") == "1")) ||
+            string.IsNullOrWhiteSpace(uri.Host) ||
             uri.UserInfo.Length > 0 || uri.AbsolutePath != "/" || uri.Query.Length > 0 || uri.Fragment.Length > 0)
             throw new ArgumentException("请输入 HTTPS 地址，可包含端口。", nameof(input));
         return uri;
@@ -132,10 +138,6 @@ internal static partial class RemoteLink
         }
         UpdateEndpointChanged?.Invoke();
     }
-
-    internal static Task<AccountReply> RegisterAsync(Uri endpoint, string username, string password,
-        CancellationToken cancellationToken = default) =>
-        RequestAsync<AccountReply>(endpoint, "register", HttpMethod.Post, null, new { username, password }, cancellationToken);
 
     internal static async Task<ReviewStatus> ReviewAsync(Uri endpoint, string receipt, CancellationToken cancellationToken)
     {
@@ -178,6 +180,7 @@ internal static partial class RemoteLink
                 Endpoint = endpoint.AbsoluteUri,
                 DeviceId = string.IsNullOrWhiteSpace(_profile.DeviceId) ? Guid.NewGuid().ToString("N") : _profile.DeviceId,
                 Username = string.IsNullOrWhiteSpace(reply.Username) ? username : reply.Username,
+                BindingName = string.IsNullOrEmpty(reply.BindingName) ? null : reply.BindingName,
                 ProtectedToken = encrypted,
                 Tier = null,
                 TierLabel = null
@@ -253,14 +256,20 @@ internal static partial class RemoteLink
 
     private static void UpdateMembership(ActiveAccount account, PermissionsReply reply, bool fromEvents = false)
     {
-        if (reply.Vip == null || reply.CanControl == null || (reply.Username is { Length: > 0 } username &&
-            !string.Equals(username, account.Profile.Username, StringComparison.OrdinalIgnoreCase)))
+        if (reply.Vip == null || reply.CanControl == null)
             throw new InvalidOperationException("远程服务返回了无效的账号权限。");
         lock (Sync)
         {
             if (_activeAccount != account || (!fromEvents && account.HasEventSnapshot)) return;
+            bool hasBindingName = reply.BindingName is { Length: > 0 };
+            if (hasBindingName ? !string.Equals(reply.BindingName, account.BindingName, StringComparison.Ordinal)
+                : reply.Username is { Length: > 0 } username &&
+                    !string.Equals(username, _profile.Username, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("远程服务返回了无效的账号权限。");
             if (fromEvents) account.HasEventSnapshot = true;
             var next = WithMembership(_profile, reply);
+            if (hasBindingName && reply.Username is { Length: > 0 } currentName)
+                next = next with { Username = currentName, BindingName = account.BindingName };
             if (next == _profile) return;
             Commit(next);
             account.CloudRate.Set(next.RelayBitrateKbps);
@@ -309,11 +318,20 @@ internal static partial class RemoteLink
         return reply.Devices ?? [];
     }
 
-    internal static async Task<IReadOnlyList<Session>> OverviewAsync(string deviceId, CancellationToken cancellationToken)
+    internal static async Task<IReadOnlyList<Session>> OverviewAsync(Device device, CancellationToken cancellationToken)
     {
-        if (!IsIdentifier(deviceId)) throw new ArgumentException("设备编号无效。", nameof(deviceId));
-        var (_, endpoint, token) = SignedIn();
-        var reply = await RequestAsync<OverviewReply>(endpoint, $"devices/{deviceId}/proxy/api/sessions",
+        if (!IsIdentifier(device.Id)) throw new ArgumentException("设备编号无效。", nameof(device));
+        var (profile, endpoint, token) = SignedIn();
+        if (string.Equals(device.Id, CurrentBoundDeviceId, StringComparison.OrdinalIgnoreCase))
+        {
+            var local = await WebServer.RemoteOverviewAsync(false, profile.CanLive ?? profile.Vip, profile.CanControl)
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return local.Deserialize<OverviewReply>(Json)?.Sessions ?? [];
+        }
+        if (await TryLanOverviewAsync(device, cancellationToken).ConfigureAwait(false) is { } direct)
+            return direct;
+        var reply = await RequestAsync<OverviewReply>(endpoint, $"devices/{device.Id}/proxy/api/sessions",
             HttpMethod.Get, token, null, cancellationToken).ConfigureAwait(false);
         if (!reply.Ok) throw new InvalidOperationException(reply.Error ?? "无法读取设备概览。");
         return reply.Sessions ?? [];
@@ -370,7 +388,7 @@ internal static partial class RemoteLink
     private static string BoundDeviceId(ActiveAccount account)
     {
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(
-            $"{account.Profile.DeviceId}\n{account.Endpoint.AbsoluteUri}\n{account.Profile.Username}"));
+            $"{account.Profile.DeviceId}\n{account.Endpoint.AbsoluteUri}\n{account.BindingName}"));
         return new Guid(hash.AsSpan(0, 16)).ToString("N");
     }
 

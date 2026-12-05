@@ -298,12 +298,15 @@ namespace SoulLink.Services
 
         // Pairing export/revocation must observe durable success before reporting it.
         internal static void SaveConfirmed(AppConfig cfg)
+            => SaveConfirmedAsync(cfg).GetAwaiter().GetResult();
+
+        internal static Task SaveConfirmedAsync(AppConfig cfg)
         {
             var json = Serialize(cfg);
-            if (Volatile.Read(ref _exiting) != 0) { WriteAtomic(json); return; }
+            if (Volatile.Read(ref _exiting) != 0) { WriteAtomic(json); return Task.CompletedTask; }
             var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             SaveQueue.Add(new SaveItem(json, done));
-            done.Task.GetAwaiter().GetResult();
+            return done.Task;
         }
 
         public static void Save(AppConfig cfg)

@@ -82,8 +82,9 @@ internal static partial class SessionExplorer
         return CreateDesktopChild(ordinary, executable, args, Path.GetDirectoryName(executable), useDesktopEnvironment);
     }
 
-    private static uint CreateDesktopChild(SafeAccessTokenHandle ordinary, string executable, string args,
-        string? directory, bool useDesktopEnvironment)
+    private static uint CreateDesktopChild(SafeAccessTokenHandle token, string executable, string args,
+        string? directory, bool useDesktopEnvironment, bool inheritRoleToken = false, bool checkOnly = false,
+        Func<SafeProcessHandle, uint, uint>? confirm = null)
     {
         var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Desktop = "winsta0\\default" };
         IntPtr environment = IntPtr.Zero;
@@ -91,20 +92,31 @@ internal static partial class SessionExplorer
         if (useDesktopEnvironment)
         {
             // Do not inherit the elevated Relay's private deployment settings.
-            if (!CreateEnvironmentBlock(out environment, ordinary, false))
+            if (!CreateEnvironmentBlock(out environment, token, false))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "无法读取目标 Windows 用户的环境。");
             flags = 0x400; // CREATE_UNICODE_ENVIRONMENT
         }
         try
         {
-            if (!CreateProcessAsUserW(ordinary, executable, new StringBuilder(args), IntPtr.Zero, IntPtr.Zero,
-                    false, flags, environment, directory, ref startup, out var process) &&
-                !CreateProcessWithTokenW(ordinary, 0, executable, new StringBuilder(args), flags, environment,
-                    directory, ref startup, out process))
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "无法在目标会话创建普通权限子进程。");
+            if (checkOnly) return 0;
+            var commandLine = new StringBuilder(args);
+            bool started = inheritRoleToken
+                ? CreateProcessW(executable, commandLine, IntPtr.Zero, IntPtr.Zero,
+                    false, flags, environment, directory, ref startup, out var process)
+                : CreateProcessAsUserW(token, executable, commandLine, IntPtr.Zero, IntPtr.Zero,
+                    false, flags, environment, directory, ref startup, out process);
+            if (!started)
+            {
+                int error = Marshal.GetLastWin32Error();
+                // The role launch inherits the agent's primary token and never retries with a different token.
+                if (inheritRoleToken) throw new Win32Exception(error);
+                if (!CreateProcessWithTokenW(token, 0, executable, new StringBuilder(args), flags, environment,
+                        directory, ref startup, out process))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "无法在目标会话创建普通权限子进程。");
+            }
             CloseHandle(process.Thread);
-            CloseHandle(process.Process);
-            return process.ProcessId;
+            using var child = new SafeProcessHandle(process.Process, ownsHandle: true);
+            return confirm?.Invoke(child, process.ProcessId) ?? process.ProcessId;
         }
         finally { if (environment != IntPtr.Zero) DestroyEnvironmentBlock(environment); }
     }
@@ -373,6 +385,10 @@ internal static partial class SessionExplorer
         public IntPtr Icon, Process;
     }
 
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessW(string application, StringBuilder args, IntPtr processAttributes,
+        IntPtr threadAttributes, bool inherit, uint flags, IntPtr environment, string? directory,
+        ref StartupInfo startup, out ProcessInfo process);
     [DllImport("advapi32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool CreateProcessAsUserW(SafeAccessTokenHandle token, string application,
         StringBuilder args, IntPtr processAttributes, IntPtr threadAttributes, bool inherit, uint flags,

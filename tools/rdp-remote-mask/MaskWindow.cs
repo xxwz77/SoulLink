@@ -21,7 +21,6 @@ internal sealed class MaskWindow : Form
     private static readonly Color TitleColor = Color.FromArgb(235, 240, 247);
     private static readonly Color HintColor = Color.FromArgb(176, 189, 207);
     private const string FontFamily = "Microsoft YaHei UI";
-    private const string Title = "画面已暂停";
     private const string Hint = "自动模式下，点击 SoulLink 画面可恢复";
 
     internal readonly record struct Display(Rectangle Bounds, int ScalePercent);
@@ -38,6 +37,7 @@ internal sealed class MaskWindow : Form
     private long _lease;
     private bool _painted;
     private bool _displayed;
+    private bool _frontendOnly;
     internal bool Ready { get; }
 
     internal MaskWindow() : this(GetInputDesktopDisplays) { }
@@ -72,8 +72,10 @@ internal sealed class MaskWindow : Form
         }
     }
 
-    internal Marker? Renew(long expiresAt)
+    internal Marker? Renew(long expiresAt, bool frontendOnly = false)
     {
+        if (_frontendOnly != frontendOnly) _painted = false;
+        _frontendOnly = frontendOnly;
         _lease = expiresAt;
         RefreshMask();
         return _displayed && _bounds is { } virtualScreen && _marker is { } marker
@@ -97,7 +99,7 @@ internal sealed class MaskWindow : Form
         {
             var area = display.Bounds;
             area.Offset(-bounds.X, -bounds.Y);
-            DrawNotice(e.Graphics, area, display.ScalePercent);
+            DrawNotice(e.Graphics, area, display.ScalePercent, _frontendOnly ? "前端渲染已暂停" : "RDP 已暂停");
         }
         if (_marker is { } marker) DrawMarker(e.Graphics, marker.X - bounds.X, marker.Y - bounds.Y);
         _painted = true;
@@ -115,7 +117,7 @@ internal sealed class MaskWindow : Form
         }
     }
 
-    private static void DrawNotice(Graphics graphics, Rectangle area, int scalePercent)
+    private static void DrawNotice(Graphics graphics, Rectangle area, int scalePercent, string caption)
     {
         float scale = Math.Min(scalePercent / 100f, Math.Max(0.5f, (area.Width - 24) / 380f));
         using var titleFont = new Font(FontFamily, 32 * scale, FontStyle.Bold, GraphicsUnit.Pixel);
@@ -129,7 +131,7 @@ internal sealed class MaskWindow : Form
         const TextFormatFlags alignment = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter
             | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis
             | TextFormatFlags.PreserveGraphicsClipping;
-        TextRenderer.DrawText(graphics, Title, titleFont, title, TitleColor, alignment);
+        TextRenderer.DrawText(graphics, caption, titleFont, title, TitleColor, alignment);
         TextRenderer.DrawText(graphics, Hint, hintFont, hint, HintColor, alignment);
     }
 

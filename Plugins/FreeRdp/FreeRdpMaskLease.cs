@@ -15,24 +15,27 @@ using Status = SoulLink.Services.RdpRemoteMaskSession.Status;
 
 namespace SoulLink.Plugins.FreeRdp;
 
-internal sealed class FreeRdpMaskLease(string userName)
+internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
 {
     private const string PipePrefix = "SoulLink.Rdp.RemoteMask.v2.";
-    private const byte StopCommand = 0, Renew = 1, Visible = 1, Unavailable = 2, Hidden = 3, Hello = 4;
+    private const byte StopCommand = 0, Renew = 1, Visible = 1, Unavailable = 2, Hidden = 3, Hello = 4, RenewFrontend = 5;
     // The helper counts 4.5 seconds from receipt. Expire our acknowledgement a little earlier.
     private const int ConfirmedLeaseMilliseconds = 4000;
-    internal static bool IsAvailable => CloudUpdater.IsDevelopmentBuild
-        && File.Exists(Path.Combine(AppIdentity.ExeDir, ".soullink-dev")) && FreeRdpMaskHelper.IsEmbedded;
+    internal static FreeRdpMaskLease? Create(Account account, string host) =>
+        FreeRdpMaskHelper.IsEmbedded && FreeRdpMaskRole.CanUseHost(account, host)
+            ? new(new(account)) : null;
 
-    private sealed class Lease(int sessionId)
+    private sealed class Lease(int sessionId, bool frontendOnly)
     {
         internal readonly int SessionId = sessionId;
+        internal readonly bool FrontendOnly = frontendOnly;
         internal readonly CancellationTokenSource Stop = new();
         internal Task<bool> Work = Task.FromResult(true);
         internal volatile Status State = Status.Waiting;
         internal volatile Marker? Marker;
         internal long VisibleUntil;
         internal SafeProcessHandle? UnconfirmedPeer;
+        private bool _peerExited;
 
         internal bool IsHidden()
         {
@@ -40,39 +43,60 @@ internal sealed class FreeRdpMaskLease(string userName)
             if (Work.Result) return true;
             lock (this)
             {
-                if (UnconfirmedPeer is not { } peer) return true;
+                if (UnconfirmedPeer is not { } peer) return _peerExited;
                 if (WaitForSingleObject(peer, 0) != 0) return false;
                 peer.Dispose();
                 UnconfirmedPeer = null;
-                return true;
+                return _peerExited = true;
+            }
+        }
+
+        internal void ReleasePeer()
+        {
+            lock (this)
+            {
+                UnconfirmedPeer?.Dispose();
+                UnconfirmedPeer = null;
             }
         }
     }
 
     private Lease? _lease;
     private Lease? _retiring;
+    private long? _bindingDeadline;
 
-    internal Status Update(bool requested, int sessionId) => Update(requested, sessionId, out _);
+    internal void ObserveReady(bool presentedFrame) => role.ObserveReady(presentedFrame);
 
     // Marker coordinates are relative to the RDP framebuffer, including on desktops with negative Windows coordinates.
-    internal Status Update(bool requested, int sessionId, out Marker? marker)
+    internal Status Update(bool requested, int sessionId, bool frontendOnly, out Marker? marker)
     {
         marker = null;
-        if (!requested || _lease?.SessionId != sessionId) Stop();
+        if (!requested || _lease is { } existing && (existing.SessionId != sessionId || existing.FrontendOnly != frontendOnly)) Stop();
         if (_retiring is { } retiring)
         {
             if (!retiring.IsHidden())
                 return retiring.Work.IsCompleted ? Status.Unavailable : Status.Removing;
             _retiring = null;
         }
-        if (!requested) return Status.Off;
-        if (sessionId <= 0) return Status.Waiting;
+        if (!requested)
+        {
+            _bindingDeadline = null;
+            return Status.Off;
+        }
+
+        if (sessionId <= 0 || !role.HasBoundLogin)
+        {
+            long now = Environment.TickCount64;
+            _bindingDeadline ??= now + 10000;
+            return now < _bindingDeadline ? Status.Waiting : Status.Unavailable;
+        }
+        _bindingDeadline = null;
 
         if (_lease is null)
         {
-            var lease = new Lease(sessionId);
+            var lease = new Lease(sessionId, frontendOnly);
             _lease = lease;
-            lease.Work = Task.Run(() => RunAsync(lease, userName));
+            lease.Work = Task.Run(() => RunAsync(lease, role));
         }
 
         var state = _lease.State;
@@ -96,7 +120,9 @@ internal sealed class FreeRdpMaskLease(string userName)
         Stop();
         if (_retiring is not { } retiring) return true;
         await retiring.Work.ConfigureAwait(false);
-        return retiring.IsHidden();
+        bool hidden = retiring.IsHidden();
+        retiring.ReleasePeer();
+        return hidden;
     }
 
     private static async Task DisposeCancellationAfterExitAsync(Lease lease)
@@ -105,9 +131,10 @@ internal sealed class FreeRdpMaskLease(string userName)
         finally { lease.Stop.Dispose(); }
     }
 
-    private static async Task<bool> RunAsync(Lease lease, string userName)
+    private static async Task<bool> RunAsync(Lease lease, FreeRdpMaskRole role)
     {
         var token = lease.Stop.Token;
+        string userName = role.User;
         string stage = "核对目标 RDP 会话";
         void ReportFailure(string reason)
         {
@@ -123,18 +150,15 @@ internal sealed class FreeRdpMaskLease(string userName)
 
         try
         {
-            if (!IsAvailable || !string.Equals(userName, "A2", StringComparison.OrdinalIgnoreCase)
-                || RdpSessionOperation.FindLocal(userName, userName, lease.SessionId).session is not { State: "Active" } session)
+            if (role.TryBind(lease.SessionId, token, out string reason) is not { } target)
             {
-                ReportFailure("开发版助手或 A2 活动会话不可用");
+                ReportFailure(reason);
                 return true;
             }
 
+            var session = target.Login;
             var binding = new SessionExplorer.Binding(session.Id, session.OwnerSid, session.LogonTime);
-            bool Authorized() => !token.IsCancellationRequested
-                && RdpSessionOperation.Inspect(session.Id) is { State: "Active" } current
-                && current.OwnerSid == binding.OwnerSid && current.LogonTime == binding.LogonTime
-                && RdpSessionOperation.IsSafeRdp(current, WtsSessionQuery.WTSGetActiveConsoleSessionId());
+            bool Authorized() => role.StillAuthorized(target, token);
 
             token.ThrowIfCancellationRequested();
             stage = "准备模块内置遮罩助手";
@@ -182,15 +206,14 @@ internal sealed class FreeRdpMaskLease(string userName)
             }
 
             stage = "续订遮罩租约";
-            byte[] show = [Renew];
+            byte[] show = [lease.FrontendOnly ? RenewFrontend : Renew];
             byte[] response = new byte[1];
             byte[] payload = new byte[9];
             while (!token.IsCancellationRequested)
             {
-                if (WtsSessionQuery.ReadIdentity(binding.SessionId) is not { State: "Active", Protocol: 2 } identity
-                    || identity.LogonTime != binding.LogonTime)
+                if (!Authorized())
                 {
-                    ReportFailure("目标 RDP 登录会话已变化");
+                    ReportFailure("目标 RDP 登录或角色远控授权已变化");
                     break;
                 }
 
@@ -219,11 +242,7 @@ internal sealed class FreeRdpMaskLease(string userName)
                     break;
                 }
                 replyComplete = true;
-                if (token.IsCancellationRequested) break;
-                if (marker != null)
-                    Volatile.Write(ref lease.VisibleUntil, renewStarted + ConfirmedLeaseMilliseconds);
-                lease.Marker = marker;
-                lease.State = marker != null ? Status.Visible : Status.Unavailable;
+                if (!ApplyRenewal(lease, marker, renewStarted, Authorized)) break;
                 await Task.Delay(TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
             }
         }
@@ -249,6 +268,21 @@ internal sealed class FreeRdpMaskLease(string userName)
             lease.State = token.IsCancellationRequested && hidden ? Status.Off : Status.Unavailable;
         }
         return hidden;
+    }
+
+    private static bool ApplyRenewal(Lease lease, Marker? marker, long renewStarted, Func<bool> authorized)
+    {
+        if (!authorized())
+        {
+            lease.Marker = null;
+            lease.State = Status.Removing;
+            return false;
+        }
+
+        if (marker != null) Volatile.Write(ref lease.VisibleUntil, renewStarted + ConfirmedLeaseMilliseconds);
+        lease.Marker = marker;
+        lease.State = marker != null ? Status.Visible : Status.Unavailable;
+        return true;
     }
 
     private static async Task<bool> ConfirmHiddenAsync(NamedPipeServerStream pipe, SafeProcessHandle peer, bool replyComplete)

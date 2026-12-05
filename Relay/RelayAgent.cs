@@ -720,6 +720,8 @@ namespace SoulLink.Relay
             public string Button { get; set; } = "";
             public int Count { get; set; } = 1;
             public string Hotkey { get; set; } = "";
+            public string FullScreenHotkey { get; set; } = "";
+            public string ExitFullScreenHotkey { get; set; } = "";
             public bool Trace { get; set; }
             public bool WebInput { get; set; }
             public RemoteWebSettings? RemoteWeb { get; set; }
@@ -793,6 +795,7 @@ namespace SoulLink.Relay
             public string? AppVersion { get; set; }
             public bool StillCapture { get; set; }
             public uint BgiChildPid { get; set; }
+            public bool? BgiForegroundConfirmed { get; set; }
             public bool ProgramLaunch { get; set; }
             public bool BgiSessionLaunchSupported { get; set; }
             public bool BgiSessionRunAsAdminSupported { get; set; }
@@ -997,7 +1000,7 @@ namespace SoulLink.Relay
                     if (!traceAlways) _traceCmdCount++;
                     InputTrace.Write("AGENT_RECV_CMD", "收到指令 pid=" + Process.GetCurrentProcess().Id
                         + " cmd=" + (line.Contains("\"remoteControl\"", StringComparison.OrdinalIgnoreCase) ? "remoteControl"
-                            : line.Contains(SessionExplorer.BgiCommand, StringComparison.Ordinal) ? SessionExplorer.BgiCommand
+                            : line.Contains("\"roleBgiStart", StringComparison.Ordinal) ? SessionExplorer.BgiCommand
                             : line.Contains("\"launchProgram\"", StringComparison.Ordinal) ? "launchProgram"
                             : line.Contains("\"sessionBgiLaunch\"", StringComparison.Ordinal) ||
                               line.Contains("\"sessionBgiLaunchRunAsV1\"", StringComparison.Ordinal) ? BgiSessionLaunch.Command
@@ -1017,19 +1020,27 @@ namespace SoulLink.Relay
                     else if (req.WebInput) resp = ExecuteWeb(req);
                     else if (req.Cmd == SessionExplorer.BgiCommand && req.RoleBgi is { } roleBgi && !req.NoReply)
                     {
-                        if (hostPid == 0 || string.IsNullOrEmpty(_deploymentNonce)) resp = Fail("角色代理未绑定。");
+                        // The deployment supplies the desktop PID independently of this named pipe.
+                        if (hostPid == 0 || _deploymentNonce is not { Length: 32 } ||
+                            !uint.TryParse(Environment.GetEnvironmentVariable(ApplicationLog.AgentHostEnvironmentVariable),
+                                out uint deployedHost) || hostPid != deployedHost)
+                            resp = Fail("无法核实角色代理绑定的桌面宿主。");
                         else
                         {
                             try
                             {
-                                uint pid = SessionExplorer.RunRoleBgi(roleBgi);
-                                resp = new Response { Ok = true, Info = SessionExplorer.BgiCommand, BgiChildPid = pid };
+                                var (pid, foreground) = SessionExplorer.RunRoleBgi(roleBgi, relayLifetime.Token);
+                                if (foreground is { } activation)
+                                    ApplicationLog.Write("BGI", $"角色启动 PID {pid} · 前台确认 {activation.Confirmed} · {activation.Diagnostic}");
+                                resp = new Response { Ok = true, Info = SessionExplorer.BgiCommand, BgiChildPid = pid,
+                                    BgiForegroundConfirmed = foreground?.Confirmed };
                             }
+                            catch (SessionExplorer.BgiReadinessException ex) { resp = Fail(ex.Message); }
                             catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 740)
-                            { resp = Fail("该 BetterGI 安装要求 Windows 管理员授权（740），角色代理无法以普通桌面权限启动它。"); }
+                            { resp = Fail("当前角色代理的令牌无法启动要求提权的 BetterGI（Windows 740）。"); }
                             catch (System.ComponentModel.Win32Exception ex) { resp = Fail($"目标会话启动失败（Windows {ex.NativeErrorCode}）。"); }
                             catch (Exception ex) when (ex is UnauthorizedAccessException or InvalidOperationException or IOException)
-                            { resp = Fail("无法核实目标账号的普通桌面权限或 BetterGI 文件。"); }
+                            { resp = Fail("无法核实角色代理的启动权限或 BetterGI 文件。"); }
                         }
                     }
                     else if (req.Cmd == "launchProgram" && req.Program is { } program)
@@ -1116,7 +1127,8 @@ namespace SoulLink.Relay
                 case "hotkey":
                     try
                     {
-                        string message = _hotkeys?.Configure(req.Hotkey, req.Trace) ?? "接收器未启动";
+                        string message = _hotkeys?.Configure(req.Hotkey, req.FullScreenHotkey,
+                            req.ExitFullScreenHotkey, req.Trace) ?? "接收器未启动";
                         return new Response { Ok = message == "已安装" || message.StartsWith("鼠标") || message == "配置已排队", Message = message };
                     }
                     catch (Exception ex) { return Fail("配置热键失败：" + ex.Message); }

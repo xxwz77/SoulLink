@@ -500,34 +500,45 @@ namespace SoulLink.Services
         ///   而用户完全看不出是谁杀的。
         ///   现在统一按 (sessionId, exePath) 精确匹配。
         /// </summary>
-        public static async Task<bool> CloseProcessesAsync(int sessionId, string exePath, CancellationToken ct)
+        public static Task<bool> CloseProcessesAsync(int sessionId, string exePath, CancellationToken ct)
+            => CloseProcessesAsync(sessionId, exePath, ct, DateTime.UtcNow, null);
+
+        internal static async Task<bool> CloseProcessesAsync(int sessionId, string exePath, CancellationToken ct,
+            DateTime requestedAt, Func<bool>? authorize)
         {
-            try { KillBgiInSession(sessionId, exePath); }
+            if (sessionId <= 0 || string.IsNullOrWhiteSpace(exePath) || !Path.IsPathFullyQualified(exePath)
+                || !string.Equals(Path.GetFileName(exePath), "BetterGI.exe", StringComparison.OrdinalIgnoreCase)) return false;
+            try { KillBgiInSession(sessionId, exePath, ct, requestedAt, authorize); }
             catch { return false; }
             return await WaitBgiExitAsync(sessionId, exePath, 15000, ct).ConfigureAwait(false);
         }
 
-        /// <summary>结束该会话中匹配 exePath 的 BetterGI（exePath 为空时退化为整会话同名进程）。</summary>
-        private static void KillBgiInSession(int sessionId, string exePath)
+        /// <summary>只结束该登录会话中映像路径与指定 BetterGI 一致的进程。</summary>
+        private static void KillBgiInSession(int sessionId, string exePath, CancellationToken ct,
+            DateTime requestedAt, Func<bool>? authorize)
         {
             string wanted = BgiPathResolver.Normalize(exePath);
-            foreach (var p in Process.GetProcessesByName("BetterGI"))
+            var candidates = Process.GetProcessesByName("BetterGI");
+            try
             {
-                try
+                foreach (var p in candidates)
                 {
-                    if (p.SessionId != sessionId) continue;
-                    if (wanted.Length > 0)
+                    try
                     {
-                        string actual;
-                        try { actual = BgiPathResolver.Normalize(p.MainModule?.FileName ?? ""); }
-                        catch { continue; }
+                        ct.ThrowIfCancellationRequested();
+                        if (p.SessionId != sessionId) continue;
+                        _ = p.SafeHandle;
+                        string actual = BgiPathResolver.Normalize(p.MainModule?.FileName ?? "");
                         if (!actual.Equals(wanted, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (p.StartTime.ToUniversalTime() > requestedAt || authorize?.Invoke() == false)
+                            throw new InvalidOperationException("准备关闭期间目标实例或授权已变化。");
+                        KillOwnedProcess(p, sessionId);
+                        ApplicationLog.Write("BGI", $"启动清场已结束 PID {p.Id}，路径 {actual}", sessionId.ToString());
                     }
-                    try { KillOwnedProcess(p, sessionId); } catch { }
+                    catch (InvalidOperationException) when (p.HasExited) { }
                 }
-                catch { }
-                finally { try { p.Dispose(); } catch { } }
             }
+            finally { foreach (var p in candidates) p.Dispose(); }
         }
 
         /// <summary>等该会话中匹配 exePath 的 BetterGI 全部消失；超时返回 false。</summary>
