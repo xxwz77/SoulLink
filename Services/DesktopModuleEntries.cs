@@ -50,7 +50,7 @@ internal static class DesktopModuleEntries
                 "左侧栏 → 更新 → BetterGI 更新 → 对应账号的更新后操作 → 恢复原任务（实验性）",
                 "主窗口版本号 → 软件更新"]),
         [ExperimentalModule.FreeRdpId] = new(DesktopModuleDestination.Repository,
-            "按需安装 FreeRDP 标准和硬解客户端。启用 FreeRDP 模块后，可配置远程画面的输出模式。",
+            "按需安装 FreeRDP 标准和硬解客户端。启用 Experimental 和 FreeRDP 后，可选择客户端和画面输出模式。",
             ["左侧栏 → 远程控制 → 用户配置 → RDP 客户端", "远程控制 → 已连接的 FreeRDP 画面 → 输出模式"]),
         [RdpFileDropModule.Id] = new(DesktopModuleDestination.RdpFileDrop,
             "从本机资源管理器拖入文件或文件夹到同机另一 Windows 账号的 RDP 会话。需要启用 Experimental 和独立的 RDP 文件拖放模块，并在通用设置打开拖放。",

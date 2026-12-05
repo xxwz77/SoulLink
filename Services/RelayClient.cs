@@ -399,7 +399,12 @@ namespace SoulLink.Services
                     return (false, "无法核对目标 Windows 账号与本次登录，已暂缓投送。");
             }
 
+            string deploymentNonce = Guid.NewGuid().ToString("N");
+            DeploymentNonce = deploymentNonce;
             _cts = new CancellationTokenSource();
+
+            bool MatchesScheduledPeer() => expectedOwner != null && MatchesFileDropPeer(expectedOwner, out _)
+                && WtsSessionQuery.ReadIdentity(SessionId)?.LogonTime == originalLogin;
 
             // 先把管道建好再投放，避免代理连回来时宿主还没准备好
             var accepted = AcceptAgentAsync(timeoutMs, _cts.Token);
@@ -409,11 +414,10 @@ namespace SoulLink.Services
             bool brokerProgramRegistered = false;
             if (useBroker)
             {
-                DeploymentNonce = Guid.NewGuid().ToString("N");
                 var broker = await BrokerProtocol.SendAsync(new BrokerProtocol.Request
                 {
                     Command = "ensure", SessionId = SessionId, UserName = account.UserName,
-                    PipeName = PipeName, Nonce = DeploymentNonce,
+                    PipeName = PipeName, Nonce = deploymentNonce,
                     Env = CaptureEnv(account.Id)   // ★ 3.2.8 录制目录；3.3.5 网页直连端口/口令
                 }).ConfigureAwait(false);
                 launch = new SystemLauncher.Result
@@ -428,7 +432,7 @@ namespace SoulLink.Services
             else
             {
                 launch = await SystemLauncher.LaunchAsync(
-                    SessionId, agent, "--relay " + PipeName,
+                    SessionId, agent, $"--relay {PipeName} --deploy-nonce {deploymentNonce}",
                     interactive: false, bootstrapExe: self,
                     env: CaptureEnv(account.Id), expectedOwnerSid: expectedOwner!.Value).ConfigureAwait(false);
             }
@@ -463,17 +467,19 @@ namespace SoulLink.Services
                     return (false, rejected);
                 }
             }
-            else if (!MatchesFileDropPeer(expectedOwner!, out _)
-                || WtsSessionQuery.ReadIdentity(SessionId)?.LogonTime != originalLogin)
-                return (false, "计划任务代理的进程或账号与本次投送不符。");
+            else if (!MatchesScheduledPeer())
+                return (false, "计划任务代理的进程、账号或登录实例与本次投送不符。");
 
             // 握手：问一下代理的环境
             var pong = await SendAsync(new { Cmd = "ping" }, 5000).ConfigureAwait(false);
             if (pong != null && pong.Ok)
             {
-                if (pong.SessionId != SessionId
-                    || BrokerBacked && (!pong.Elevated || !pong.DesktopOk || pong.Nonce != DeploymentNonce))
-                    return (false, "管理员代理自检或部署认证未通过");
+                if (pong.SessionId != SessionId || !string.Equals(pong.Nonce, deploymentNonce, StringComparison.Ordinal))
+                    return (false, "会话代理的部署认证未通过。");
+                if (BrokerBacked && (!pong.Elevated || !pong.DesktopOk))
+                    return (false, "管理员代理自检未通过。");
+                if (!BrokerBacked && !MatchesScheduledPeer())
+                    return (false, "计划任务代理的进程、账号或登录实例已变更。");
                 using var process = Process.GetProcessById(AgentPid);
                 _agentStartedUtc = process.StartTime.ToUniversalTime();
                 _agentSessionLogon = originalLogin ?? 0;

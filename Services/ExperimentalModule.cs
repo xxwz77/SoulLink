@@ -20,9 +20,17 @@ internal static class ExperimentalModule
     internal static bool Enabled => Active != null;
 
     internal const string FreeRdpId = "freerdp";
-    internal static IExperimentalRdpRender? RenderFeature =>
-        Enabled && DesktopPlugins.GetActive(FreeRdpId) is IExperimentalRdpRender { HasRenderClient: true } render
-            ? render : null;
+    private static IExperimentalRdpRender? ActiveFreeRdp =>
+        DesktopPlugins.GetActive(FreeRdpId) is IExperimentalRdpRender { HasRenderClient: true } render ? render : null;
+
+    internal static IExperimentalRdpRender? RenderFeature => Enabled ? ActiveFreeRdp : null;
+
+    internal static string FreeRdpUnavailableReason => (Enabled, ActiveFreeRdp != null) switch
+    {
+        (true, _) => "请在「模块仓库」安装并启用 FreeRDP。",
+        (false, true) => "FreeRDP 已启用。请在「模块仓库」启用 Experimental。",
+        _ => "请在「模块仓库」启用 Experimental，并安装和启用 FreeRDP。"
+    };
 
     internal static BgiAfterUpdateAction EffectiveAction(AppSettings settings, string user, string exe)
     {

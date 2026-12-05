@@ -2557,8 +2557,10 @@ namespace SoulLink.Controls
                 if (generation != ConnectionGeneration) return (false, "FreeRDP 连接已取消。");
                 if (nativeState != 0)
                     return (false, "请先重新连接画面以切换到 FreeRDP。");
-                if (!FreeRdpAvailableFor(account))
-                    return (false, "请在模块仓库启用 Experimental 和 FreeRDP，或在用户页选择 Windows RDP。");
+                if (!FreeRdpEligibleFor(account))
+                    return (false, "FreeRDP 需要同机 Windows 会话，且 RDP 登录用户与所选账号一致。请检查用户配置，或选择 Windows RDP。");
+                if (ExperimentalModule.RenderFeature == null)
+                    return (false, ExperimentalModule.FreeRdpUnavailableReason);
                 return await ConnectFreeRdpAsync(account, settings, sessionId, requestedTarget, authorize);
             }
             if (nativeState != 0 && nativeState != 1)

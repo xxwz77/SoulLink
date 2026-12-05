@@ -33,15 +33,17 @@ public partial class ConsolePage
         try
         {
             bool eligible = RdpConsole.FreeRdpEligibleFor(account);
-            bool available = eligible && ExperimentalModule.RenderFeature != null;
+            var renderFeature = eligible ? ExperimentalModule.RenderFeature : null;
+            bool available = renderFeature != null;
             RdpClientConfigPanel.Visibility = eligible ? Visibility.Visible : Visibility.Collapsed;
             FreeRdpBackendOption.IsEnabled = available;
             FreeRdpModuleHint.Visibility = eligible && !available ? Visibility.Visible : Visibility.Collapsed;
+            if (eligible && !available) FreeRdpModuleHint.Text = ExperimentalModule.FreeRdpUnavailableReason;
             if (account == null) return;
 
             SelectByTag(RdpBackendCombo, ((int)account.RdpBackend).ToString());
             SelectByTag(FreeRdpRenderModeCombo, ((int)account.RdpInitialRenderMode).ToString());
-            FreeRdpHardwareDecodeCheck.Visibility = ExperimentalModule.RenderFeature?.HasHardwareDecodeClient == true
+            FreeRdpHardwareDecodeCheck.Visibility = renderFeature?.HasHardwareDecodeClient == true
                 ? Visibility.Visible : Visibility.Collapsed;
             FreeRdpHardwareDecodeCheck.IsChecked = account.RdpH264HardwareDecode;
             FreeRdpReducedFpsBox.Text = account.RdpReducedFrameRate.ToString(CultureInfo.InvariantCulture);

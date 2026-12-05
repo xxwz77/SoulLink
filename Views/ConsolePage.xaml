@@ -264,8 +264,7 @@
                                             <ComboBoxItem x:Name="FreeRdpBackendOption" Content="FreeRDP" Tag="1" />
                                         </ComboBox>
                                         <TextBlock x:Name="FreeRdpModuleHint" Style="{StaticResource Caption}" Margin="0,7,0,0"
-                                                   TextWrapping="Wrap" Visibility="Collapsed"
-                                                   Text="在「模块仓库」启用 Experimental，并安装和启用 FreeRDP 后即可使用。" />
+                                                   TextWrapping="Wrap" Visibility="Collapsed" />
                                         <StackPanel x:Name="FreeRdpConfigPanel" Visibility="Collapsed" Margin="0,10,0,0">
                                             <CheckBox x:Name="FreeRdpHardwareDecodeCheck" Content="H.264 硬件解码（D3D11VA，重连生效）"
                                                       Style="{StaticResource GlassCheckBox}" Margin="0,0,0,8" Click="FreeRdpHardwareDecode_Click" />
@@ -287,9 +286,9 @@
                                                 <ComboBoxItem Content="前台减少渲染" Tag="3" ContentTemplate="{StaticResource FreeRdpModeOption}"
                                                               AutomationProperties.HelpText="持续接收 RDP 画面，按下方设定的帧率在本机刷新。" />
                                                 <ComboBoxItem Content="前台停止渲染" Tag="2" ContentTemplate="{StaticResource FreeRdpModeOption}"
-                                                              AutomationProperties.HelpText="持续接收 RDP 画面。确认远端遮罩画面已到达后，本机停止刷新。" />
+                                                              AutomationProperties.HelpText="持续接收 RDP 画面，本机暂停刷新。" />
                                                 <ComboBoxItem Content="自动模式" Tag="4" ContentTemplate="{StaticResource FreeRdpModeOption}"
-                                                              AutomationProperties.HelpText="点击画面可临时恢复正常输出。最后一次点击 5 秒后，BGI 运行时通过远端遮罩停止本机刷新；BGI 空闲达到设定时间后暂停画面传输。" />
+                                                              AutomationProperties.HelpText="点击画面可临时恢复正常输出。BGI 运行时可暂停本机刷新，空闲达到设定时间后可暂停画面传输。" />
                                             </ComboBox>
                                             <TextBlock Style="{StaticResource Caption}" Margin="2,6,0,0" TextWrapping="Wrap"
                                                        Text="{Binding SelectedItem.(AutomationProperties.HelpText), ElementName=FreeRdpRenderModeCombo, TargetNullValue=''}" />

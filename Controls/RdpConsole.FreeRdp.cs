@@ -57,10 +57,7 @@ public sealed partial class RdpConsole
 
     internal static bool FreeRdpEligibleFor(Account? account)
     {
-        if (account == null || !UsesLocalSession(account)
-            || AppIdentity.Name.Contains("stable", StringComparison.OrdinalIgnoreCase)
-            || AppIdentity.ExeDir.Contains("stable", StringComparison.OrdinalIgnoreCase))
-            return false;
+        if (account == null || !UsesLocalSession(account)) return false;
 
         string name = account.UserName.Trim();
         return name.Length > 0 && name.Equals(account.EffectiveRdpUserName, StringComparison.OrdinalIgnoreCase);
@@ -72,7 +69,7 @@ public sealed partial class RdpConsole
         if (_disposed) return (false, "画面已关闭。");
         if (_freeRdpConnect != null) return (false, "FreeRDP 正在连接。");
         var feature = ExperimentalModule.RenderFeature;
-        if (feature == null) return (false, "请在模块仓库安装并启用 FreeRDP 模块。");
+        if (feature == null) return (false, ExperimentalModule.FreeRdpUnavailableReason);
 
         WorkingSetTrim.DeferFor(TimeSpan.FromSeconds(45));
         var elapsed = Stopwatch.StartNew();
