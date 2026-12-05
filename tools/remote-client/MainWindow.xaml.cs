@@ -199,6 +199,7 @@ public partial class MainWindow : Window
     {
         MenuPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
         MenuToggle.Content = open ? "收起菜单" : "连接菜单";
+        PositionConnectionOverlay();
         StatusBadge.Visibility = open || _playback is not { Displayed: true, Session.CanControl: true }
             ? Visibility.Visible : Visibility.Collapsed;
         if (open && _playback is { } play)
