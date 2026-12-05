@@ -143,6 +143,7 @@ namespace SoulLink
                 _logMaintenance?.Dispose();
                 try { Services.AccountStateCenter.Stop(); } catch { }
                 try { Services.DesktopPlugins.Shutdown(); } catch { }
+                try { Services.RouteRepository.SetEnabled(false); } catch { }
                 try { Services.RouteUpdateSchedulerHost.Shutdown(); } catch { }
                 // ★ 3.3.45：WebHost.Stop 会一并停掉回环 WebServer 与独立服务子进程，
                 //   不留孤儿进程占着对外端口。
@@ -658,6 +659,7 @@ namespace SoulLink
                 });
                 App.Breadcrumb("WebHost.Apply dispatched");
                 Services.LanAgentHost.StartConfigured();
+                Services.RouteRepository.SetEnabled(true);
                 Services.RemoteLink.StartSaved();
                 Services.DesktopPlugins.Start();
                 CloudUpdater.StartReleaseNotifications();

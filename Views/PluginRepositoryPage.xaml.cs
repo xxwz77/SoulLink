@@ -404,6 +404,7 @@ namespace SoulLink.Views
             ModuleContent.Visibility = Visibility.Visible;
             _moduleId = null;
             DetachModuleView();
+            WorkspaceChangelog.Visibility = Visibility.Visible;
             ModuleWorkspace.Visibility = Visibility.Collapsed;
             RepositoryCards.Visibility = Visibility.Visible;
             if (!restoreFocus) return;
@@ -618,7 +619,8 @@ namespace SoulLink.Views
             RefreshCategories();
             var repositoryOrder = DesktopPlugins.ModuleEntrances().Where(entry => entry.Slot == ModuleUiSlots.Repository)
                 .ToDictionary(entry => entry.Id, entry => entry.Order, StringComparer.Ordinal);
-            var plugins = DesktopPlugins.Snapshot().Where(plugin => CategoryFor(plugin) == _category)
+            var plugins = DesktopPlugins.Snapshot()
+                .Where(plugin => plugin.Id != DesktopPlugins.RouteUploadId && CategoryFor(plugin) == _category)
                 .OrderBy(plugin => CategoryOrder(plugin.Id))
                 .ThenBy(plugin => repositoryOrder.GetValueOrDefault(plugin.Id))
                 .ThenBy(plugin => repositoryOrder.ContainsKey(plugin.Id) ? plugin.Id : "", StringComparer.Ordinal)
@@ -661,7 +663,8 @@ namespace SoulLink.Views
             DeveloperKitCard.Visibility = showDeveloperKit ? Visibility.Visible : Visibility.Collapsed;
             RemoteClientCard.Visibility = showDeveloperKit && RemoteClientDownloads.FindReleaseNotes() != null
                 ? Visibility.Visible : Visibility.Collapsed;
-            EmptyState.Visibility = plugins.Length == 0 && !showDeveloperKit ? Visibility.Visible : Visibility.Collapsed;
+            EmptyState.Visibility = plugins.Length == 0 && !showDeveloperKit
+                ? Visibility.Visible : Visibility.Collapsed;
             EmptyStateText.Text = signedIn && string.IsNullOrWhiteSpace(catalogError)
                 ? "仓库暂时没有模块。"
                 : "本机暂无已安装的模块。";
@@ -710,6 +713,7 @@ namespace SoulLink.Views
             {
                 DesktopPlugins.MojanId => "在联机大厅管理多个 Windows 会话，可查看队友、安排发车和挂机占位。",
                 DesktopPlugins.RouteUpdateId => "为所选会话下载已发布的 BGI 路线包，可手动更新或按计划更新。",
+                DesktopPlugins.BgiJsRepositoryId => "订阅、自动更新和回退 BetterGI 脚本。启用后在「更新」中使用。",
                 DesktopPlugins.RouteUploadId => "将本地 ZIP 路线包发布到路线仓库，供其他会话下载更新。发布需要管理员授权。",
                 MiyousheModules.DomesticId => "绑定国服角色，设置米游社自动签到，查看签到结果和原神旅行札记的历史摩拉、原石收益。",
                 MiyousheModules.OverseasId => "通过 HoYoLAB 绑定国际服角色，管理签到，查看旅行札记的历史摩拉、原石收益。",

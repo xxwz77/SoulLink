@@ -13,6 +13,7 @@ using System.Windows.Shell;
 using System.Threading.Tasks;
 using System.Windows.Threading;
 using SoulLink.Models;
+using SoulLink.Plugins;
 using SoulLink.Services;
 using SoulLink.Theme;
 
@@ -51,7 +52,9 @@ namespace SoulLink.Views
             return view;
         }
         private readonly MainPageCards _mainPageCards = new();
-        private readonly RouteModulePage[] _routeModules;
+        private ISoulLinkDesktopPlugin? _localRouteModule;
+        private bool _localRouteActive;
+        private bool _showLocalRoutes = true;
         private bool _closingToTray;
         private bool _initialized;
         private bool _suppressNav;
@@ -85,26 +88,30 @@ namespace SoulLink.Views
             _pages["console"] = PageConsole;
             _pages["update"] = PageUpdate;
             _pages["routeupdate"] = PageRouteUpdate;
-            _pages["routeupload"] = PageRouteUpload;
-            _routeModules =
-            [
-                new(DesktopPlugins.RouteUpdateId, "routeupdate", UpdateRouteTab, RouteUpdateHost),
-                new(DesktopPlugins.RouteUploadId, "routeupload", UploadRouteTab, RouteUploadHost)
-            ];
-            DesktopPlugins.Changed += RefreshRouteModules;
+            _pages[BgiJsPageKey] = BgiJsRepositoryHost;
+            DesktopPlugins.Changed += RefreshRoutePage;
+            RouteRepository.Changed += RefreshRouteUploadEntry;
+            DesktopPlugins.Changed += RefreshBgiJsPage;
             DesktopPlugins.Changed += RefreshMiyousheModules;
             ModuleLayoutSettings.Changed += RefreshModuleNavigation;
             Closed += (_, _) =>
             {
-                DesktopPlugins.Changed -= RefreshRouteModules;
+                DesktopPlugins.Changed -= RefreshRoutePage;
+                RouteRepository.Changed -= RefreshRouteUploadEntry;
+                DesktopPlugins.Changed -= RefreshBgiJsPage;
                 DesktopPlugins.Changed -= RefreshMiyousheModules;
                 ModuleLayoutSettings.Changed -= RefreshModuleNavigation;
                 if (PageMiyoushe.Children.Count != 0) MiyousheModuleView.OnPageDeactivated();
                 if (PageMessages.Children.Count != 0) MessageCenterView.SetActive(false);
                 DetachTrustModule();
-                foreach (var module in _routeModules) module.Detach();
+                if (RouteRepositoryHost.Content is RouteRepositoryPage routePage) routePage.SetActive(false);
+                SetLocalRouteViewActive(false);
+                RouteUpdateHost.Content = null;
+                _localRouteModule = null;
+                DetachBgiJsPage();
             };
-            RefreshRouteModules();
+            RefreshRoutePage();
+            RefreshBgiJsPage();
             _pages["datacenter"] = PageDataCenter;
             _pages[TrustPageKey] = PageSessionTrustRoot;
             _pages["remote"] = PageRemote;
@@ -1433,57 +1440,69 @@ namespace SoulLink.Views
         /// <summary>当前所在页面（用于导航按钮高亮）。</summary>
         private string _activePage = "overview";
 
-        private sealed class RouteModulePage(string id, string page, Button tab, ContentControl host)
+        private void RouteMode_Click(object sender, RoutedEventArgs args)
         {
-            internal string Id { get; } = id;
-            internal string Page { get; } = page;
-            internal Button Tab { get; } = tab;
-            internal ContentControl Host { get; } = host;
-            internal SoulLink.Plugins.ISoulLinkDesktopPlugin? Plugin;
-            internal bool Active;
-
-            internal void Detach()
-            {
-                SetActive(false);
-                Host.Content = null;
-                Plugin = null;
-            }
-
-            internal void SetActive(bool active)
-            {
-                if (Active == active) return;
-                Active = active;
-                if (Host.Content is FrameworkElement view) Plugin?.SetLobbyViewActive(view, active);
-            }
+            _showLocalRoutes = ReferenceEquals(sender, RouteLocalButton);
+            RefreshRoutePage();
         }
 
-        private void RefreshRouteModules()
+        private void RouteUpload_Click(object sender, RoutedEventArgs args)
         {
-            foreach (var module in _routeModules)
+            _showLocalRoutes = false;
+            RefreshRoutePage();
+            if (RouteRepositoryHost.Content is RouteRepositoryPage page) page.FocusUpload();
+        }
+
+        private void RefreshRouteUploadEntry()
+        {
+            if (!Dispatcher.CheckAccess())
             {
-                var plugin = DesktopPlugins.GetActive(module.Id);
-                bool replacing = DesktopPlugins.IsReplacingModule(module.Id) && DesktopPlugins.IsSignedIn;
-                module.Tab.Visibility = plugin != null || replacing ? Visibility.Visible : Visibility.Collapsed;
-                if (!ReferenceEquals(module.Plugin, plugin))
-                {
-                    module.Detach();
-                    module.Plugin = plugin;
-                }
-                bool visible = _activePage == module.Page;
-                if (visible && plugin == null && !replacing)
-                {
-                    SetActivePage("update");
-                    return;
-                }
-                if (visible && replacing && plugin == null)
-                {
-                    module.Host.Content = new TextBlock { Text = "正在切换插件版本…", Margin = new Thickness(16) };
-                    continue;
-                }
-                if (visible && plugin != null && module.Host.Content == null)
-                    module.Host.Content = DesktopPlugins.CreateMojanLobbyView(plugin);
-                module.SetActive(visible && plugin != null);
+                if (!Dispatcher.HasShutdownStarted) _ = Dispatcher.InvokeAsync(RefreshRouteUploadEntry);
+                return;
             }
+            RouteUploadButton.Visibility = _activePage == "routeupdate" && RouteRepository.UploadVisible(RouteRepository.CurrentCatalog())
+                ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void SetLocalRouteViewActive(bool active)
+        {
+            if (_localRouteActive == active) return;
+            _localRouteActive = active;
+            if (RouteUpdateHost.Content is FrameworkElement view) _localRouteModule?.SetLobbyViewActive(view, active);
+        }
+
+        private void RefreshRoutePage()
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                if (!Dispatcher.HasShutdownStarted) _ = Dispatcher.InvokeAsync(RefreshRoutePage);
+                return;
+            }
+            var plugin = DesktopPlugins.GetActive(DesktopPlugins.RouteUpdateId);
+            if (!ReferenceEquals(_localRouteModule, plugin))
+            {
+                SetLocalRouteViewActive(false);
+                RouteUpdateHost.Content = null;
+                _localRouteModule = plugin;
+            }
+            bool replacing = DesktopPlugins.IsReplacingModule(DesktopPlugins.RouteUpdateId) && DesktopPlugins.IsSignedIn;
+            bool localAvailable = plugin != null || replacing;
+            RouteLocalButton.Visibility = localAvailable ? Visibility.Visible : Visibility.Collapsed;
+            bool visible = _activePage == "routeupdate";
+            RefreshRouteUploadEntry();
+            bool showLocal = localAvailable && _showLocalRoutes;
+            bool showRepository = visible && !showLocal;
+            RouteLocalButton.SetResourceReference(Control.ForegroundProperty, showLocal ? "DesktopAccent" : "TextPrimary");
+            RouteSelectableButton.SetResourceReference(Control.ForegroundProperty, showLocal ? "TextPrimary" : "DesktopAccent");
+            RouteRepositoryHost.Visibility = showLocal ? Visibility.Collapsed : Visibility.Visible;
+            RouteUpdateHost.Visibility = showLocal ? Visibility.Visible : Visibility.Collapsed;
+            if (showRepository && RouteRepositoryHost.Content == null) RouteRepositoryHost.Content = new RouteRepositoryPage();
+            if (RouteRepositoryHost.Content is RouteRepositoryPage page) page.SetActive(showRepository);
+            if (visible && showLocal && plugin != null && RouteUpdateHost.Content == null)
+                RouteUpdateHost.Content = DesktopPlugins.CreateModuleView(plugin);
+            if (visible && showLocal && plugin == null && replacing && RouteUpdateHost.Content == null)
+                RouteUpdateHost.Content = new TextBlock { Text = "正在切换插件版本…", Margin = new Thickness(16) };
+            SetLocalRouteViewActive(visible && showLocal && plugin != null);
         }
 
         /// <summary>切页：只改 Visibility + 高亮图标，不重建页面。</summary>
@@ -1515,8 +1534,8 @@ namespace SoulLink.Views
             if (tag == "messages" && !MessageCenterPage.Available) return;
             if (tag == "miyoushe" && !MiyousheModules.AnyEnabled) return;
             if (tag == TrustPageKey && GetTrustModule() == null) return;
-            if (Array.Find(_routeModules, module => module.Page == tag) is { } route &&
-                DesktopPlugins.GetActive(route.Id) == null) tag = "update";
+            if (tag == "routeupload") tag = "routeupdate";
+            if (tag == BgiJsPageKey && !DesktopPlugins.IsModuleRunning(DesktopPlugins.BgiJsRepositoryId)) tag = "update";
             if (!_pages.ContainsKey(tag)) return;
 
             if (tag != "messages" && _activePage == "messages") MessageCenterView.SetActive(false);
@@ -1540,7 +1559,7 @@ namespace SoulLink.Views
                 kv.Value.Visibility = kv.Key == tag ? Visibility.Visible : Visibility.Collapsed;
 
             _activePage = tag;
-            UpdateSection.Visibility = tag is "update" or "routeupdate" or "routeupload" ? Visibility.Visible : Visibility.Collapsed;
+            UpdateSection.Visibility = tag is "update" or "routeupdate" or BgiJsPageKey ? Visibility.Visible : Visibility.Collapsed;
             UpdateRailHighlight();
 
 
@@ -1563,7 +1582,8 @@ namespace SoulLink.Views
 
             SyncLobbyVisibility();
             SyncPluginRepositoryVisibility();
-            RefreshRouteModules();
+            RefreshRoutePage();
+            RefreshBgiJsPage();
 
             switch (tag)
             {
@@ -1587,7 +1607,8 @@ namespace SoulLink.Views
                     UpdateView.SetTrustEntriesActive(true);
                     UpdateView.Reload();
                     break;
-                case "routeupdate" or "routeupload": break;
+                case "routeupdate": break;
+                case BgiJsPageKey: break;
                 case "sessions": break;
                 case "procs": ProcsView.Activate(); break;
                 case "cli": CliView.Activate(); break;
@@ -1607,7 +1628,7 @@ namespace SoulLink.Views
             string section = _activePage switch
             {
                 "launch" => "overview",
-                "routeupdate" or "routeupload" => "update",
+                "routeupdate" or BgiJsPageKey => "update",
                 _ => _activePage
             };
             foreach (var button in RailIcons.Children.OfType<Button>())
@@ -1617,7 +1638,7 @@ namespace SoulLink.Views
             System.Windows.Controls.Primitives.Selector.SetIsSelected(NavSettings, section == "settings");
             UpdateBgiTab.SetResourceReference(Control.ForegroundProperty, _activePage == "update" ? "DesktopAccent" : "TextPrimary");
             UpdateRouteTab.SetResourceReference(Control.ForegroundProperty, _activePage == "routeupdate" ? "DesktopAccent" : "TextPrimary");
-            UploadRouteTab.SetResourceReference(Control.ForegroundProperty, _activePage == "routeupload" ? "DesktopAccent" : "TextPrimary");
+            UpdateBgiJsTab.SetResourceReference(Control.ForegroundProperty, _activePage == BgiJsPageKey ? "DesktopAccent" : "TextPrimary");
         }
 
         internal Task<(bool Ok, string Message)> RunOverviewActionAsync(ActionItem action) => LaunchView.RunOverviewActionAsync(action);

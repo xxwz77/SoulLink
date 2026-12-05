@@ -21,7 +21,7 @@ internal static partial class RemoteLink
     internal sealed record AccountReply(bool Ok, string? Token, string? Username, bool Vip, bool CanControl,
         string? Status, string? Error, string? ReviewToken = null, string? Tier = null, bool? CanLive = null,
         int? MinBitrateKbps = null, int? MaxBitrateKbps = null, int? RelayBitrateKbps = null, string? TierLabel = null,
-        string? BindingName = null);
+        string? BindingName = null, bool? CanUploadRoutes = null);
     internal enum ReviewStatus { Pending, Approved, Disabled, Rejected, Expired }
     internal sealed record Device(string Id, string Name, bool Online, string? LanAddress = null);
     internal sealed record Session(string Label, string User, int SessionId, bool Online, bool BgiRunning,
@@ -33,7 +33,8 @@ internal static partial class RemoteLink
     private sealed record ReviewReply(bool Ok, string? Status);
     private sealed record PermissionsReply(bool Ok, bool? Vip, bool? CanControl, string? Error, string? Username,
         string? Tier, bool? CanLive, int? MinBitrateKbps, int? MaxBitrateKbps, int? RelayBitrateKbps, string? TierLabel = null,
-        string? BindingName = null);
+        string? BindingName = null, bool? CanUploadBgiJs = null, string? BgiJsRevision = null,
+        string? RouteRepositoryRevision = null, bool? CanUploadRoutes = null);
 
     private sealed class ActiveAccount(Profile profile, Uri endpoint, string token)
     {
@@ -46,6 +47,7 @@ internal static partial class RemoteLink
         internal Task? PermissionRequest;
         internal Task? PermissionFeed;
         internal bool HasEventSnapshot;
+        internal bool? CanUploadRoutes;
         internal Task? RelayTask;
         internal Action? AbortControl;
         internal long NextPresenceCheck;
@@ -189,6 +191,7 @@ internal static partial class RemoteLink
                 reply.CanLive, reply.MinBitrateKbps, reply.MaxBitrateKbps, reply.RelayBitrateKbps, reply.TierLabel));
             Commit(profile);
             StartLocked(profile, reply.Token);
+            if (_activeAccount != null) _activeAccount.CanUploadRoutes = reply.CanUploadRoutes;
         }
         if (endpointChanged) UpdateEndpointChanged?.Invoke();
         Changed?.Invoke();
@@ -267,12 +270,17 @@ internal static partial class RemoteLink
                     !string.Equals(username, _profile.Username, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("远程服务返回了无效的账号权限。");
             if (fromEvents) account.HasEventSnapshot = true;
+            bool uploadChanged = account.CanUploadRoutes != reply.CanUploadRoutes && reply.CanUploadRoutes.HasValue;
+            if (uploadChanged) account.CanUploadRoutes = reply.CanUploadRoutes;
             var next = WithMembership(_profile, reply);
             if (hasBindingName && reply.Username is { Length: > 0 } currentName)
                 next = next with { Username = currentName, BindingName = account.BindingName };
-            if (next == _profile) return;
-            Commit(next);
-            account.CloudRate.Set(next.RelayBitrateKbps);
+            if (next != _profile)
+            {
+                Commit(next);
+                account.CloudRate.Set(next.RelayBitrateKbps);
+            }
+            else if (!uploadChanged) return;
         }
         Changed?.Invoke();
     }

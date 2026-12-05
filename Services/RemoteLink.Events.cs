@@ -15,6 +15,8 @@ internal static partial class RemoteLink
     private sealed record AccountEvent(string? Type, PermissionsReply? Account, string? MinVersion);
     private sealed record UpgradeReply(string? MinVersion);
     private static readonly TimeSpan EventIdleTimeout = TimeSpan.FromSeconds(45);
+    internal static event Action<object, string?, bool?>? BgiJsRepositoryChanged;
+    static partial void OnRouteRepositoryEvent(Uri endpoint, string bindingName, string? revision, bool? canUpload);
 
     private static string DisplayTier(Profile profile) => !string.IsNullOrWhiteSpace(profile.TierLabel)
         ? profile.TierLabel : NormalizeTier(profile.Tier, profile.Vip) switch
@@ -112,6 +114,12 @@ internal static partial class RemoteLink
                     {
                         case "account" when update.Account != null:
                             UpdateMembership(account, update.Account, fromEvents: true);
+                            if (ReferenceEquals(DesktopPluginSession, account))
+                            {
+                                BgiJsRepositoryChanged?.Invoke(account, update.Account.BgiJsRevision, update.Account.CanUploadBgiJs);
+                                OnRouteRepositoryEvent(account.Endpoint, account.BindingName, update.Account.RouteRepositoryRevision,
+                                    update.Account.CanUploadRoutes);
+                            }
                             failures = 0;
                             break;
                         case "heartbeat":

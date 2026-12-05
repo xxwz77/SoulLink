@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -13,6 +16,7 @@ namespace SoulLink.Services
 
         private readonly string _scriptDirectory;
         internal string ToolPath { get; }
+        internal sealed record CollectorOption(string Id, string Name);
 
         private CollectCdRouteSync(string scriptDirectory, string toolPath)
         {
@@ -20,9 +24,44 @@ namespace SoulLink.Services
             ToolPath = toolPath;
         }
 
-        internal static CollectCdRouteSync Resolve(string targetRoot, CancellationToken cancellationToken)
+        internal static CollectCdRouteSync Resolve(string targetRoot, CancellationToken cancellationToken, string? selected = null)
         {
+            string scripts = ResolveScriptsDirectory(targetRoot);
+            string legacyScript = Path.Combine(scripts, ScriptName);
+            string legacyTool = Path.Combine(legacyScript, "pathing", ToolName);
             cancellationToken.ThrowIfCancellationRequested();
+            if (selected == null && File.Exists(legacyTool) && HasRouteMappings(legacyScript))
+                return new CollectCdRouteSync(legacyScript, legacyTool);
+
+            var candidates = FindCandidates(scripts, cancellationToken).ToArray();
+            if (selected != null)
+                return candidates.FirstOrDefault(candidate => string.Equals(OptionId(scripts, candidate,
+                    ReadVersion(candidate._scriptDirectory)), selected, StringComparison.OrdinalIgnoreCase))
+                    ?? throw new InvalidOperationException("此会话已选的采集 JS 版本不可用，请重新选择。");
+            if (candidates.Length == 1) return candidates[0];
+            if (candidates.Length > 1)
+                throw new InvalidOperationException("找到多个已有路线映射的采集 CD 管理路线工具，请在路线仓库中选择该会话使用的版本。");
+            throw new FileNotFoundException(@"找不到带有 route-manager\mappings.json 的采集 CD 管理脚本：" + scripts);
+        }
+
+        internal static IReadOnlyList<CollectorOption> ListOptions(string targetRoot, CancellationToken cancellationToken)
+        {
+            string scripts = ResolveScriptsDirectory(targetRoot);
+            if (!Directory.Exists(scripts)) return [];
+            return FindCandidates(scripts, cancellationToken).Select(candidate =>
+            {
+                string name = Path.GetRelativePath(scripts, candidate._scriptDirectory);
+                string? version = ReadVersion(candidate._scriptDirectory);
+                if (!string.IsNullOrEmpty(version)) name += " · " + version;
+                return new CollectorOption(OptionId(scripts, candidate, version), name);
+            }).OrderBy(option => option.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+        }
+
+        private static string OptionId(string scripts, CollectCdRouteSync candidate, string? version)
+            => Path.GetRelativePath(scripts, candidate.ToolPath) + "\n" + (version ?? "");
+
+        private static string ResolveScriptsDirectory(string targetRoot)
+        {
             var folder = new DirectoryInfo(Path.GetFullPath(targetRoot.Trim().Trim('"')));
             DirectoryInfo? user = null;
             for (DirectoryInfo? current = folder; current != null; current = current.Parent)
@@ -39,15 +78,12 @@ namespace SoulLink.Services
             if (user == null)
                 throw new InvalidOperationException(@"无法从路线目标定位 BGI。请选择 BGI 的 User\AutoPathing 或其下的路线目录。");
 
-            string scripts = Path.Combine(user.FullName, "JsScript");
-            if (!Directory.Exists(scripts))
-                throw new DirectoryNotFoundException("找不到此 BetterGI 的 JS 脚本目录：" + scripts);
+            return Path.Combine(user.FullName, "JsScript");
+        }
 
-            string legacyScript = Path.Combine(scripts, ScriptName);
-            string legacyTool = Path.Combine(legacyScript, "pathing", ToolName);
-            if (File.Exists(legacyTool) && HasRouteMappings(legacyScript))
-                return new CollectCdRouteSync(legacyScript, legacyTool);
-
+        private static IEnumerable<CollectCdRouteSync> FindCandidates(string scripts, CancellationToken cancellationToken)
+        {
+            if (!Directory.Exists(scripts)) yield break;
             var options = new EnumerationOptions
             {
                 RecurseSubdirectories = true,
@@ -55,8 +91,6 @@ namespace SoulLink.Services
                 AttributesToSkip = FileAttributes.ReparsePoint,
                 MatchCasing = MatchCasing.CaseInsensitive
             };
-            CollectCdRouteSync? match = null;
-            string? unmappedTool = null;
             foreach (string tool in Directory.EnumerateFiles(scripts, ToolName, options))
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -65,20 +99,28 @@ namespace SoulLink.Services
                     current = current.Parent)
                 {
                     if (!HasRouteMappings(current.FullName)) continue;
-                    if (match != null)
-                        throw new InvalidOperationException("找到多个已有路线映射的采集 CD 管理路线工具，请确认要保留的工具：" +
-                            Environment.NewLine + match.ToolPath + Environment.NewLine + tool);
-                    match = new CollectCdRouteSync(current.FullName, tool);
+                    yield return new CollectCdRouteSync(current.FullName, tool);
                     break;
                 }
-                unmappedTool ??= tool;
             }
             cancellationToken.ThrowIfCancellationRequested();
-            if (match != null) return match;
+        }
 
-            if (unmappedTool != null)
-                throw new FileNotFoundException(@"找到了采集 CD 管理路线工具，但其所属脚本尚未保存 route-manager\mappings.json：" + unmappedTool);
-            throw new FileNotFoundException("在此 BetterGI 的 JS 脚本目录下找不到 " + ToolName + "：" + scripts);
+        private static string? ReadVersion(string script)
+        {
+            var manifest = new FileInfo(Path.Combine(script, "manifest.json"));
+            if (!manifest.Exists || manifest.Length is <= 0 or > 65536 ||
+                (manifest.Attributes & FileAttributes.ReparsePoint) != 0) return null;
+            try
+            {
+                using var json = JsonDocument.Parse(File.ReadAllText(manifest.FullName));
+                return json.RootElement.ValueKind == JsonValueKind.Object && json.RootElement.TryGetProperty("version", out var version)
+                    && version.ValueKind == JsonValueKind.String && version.GetString() is { Length: > 0 and <= 40 } text ? text : null;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+            {
+                return null;
+            }
         }
 
         private static bool HasRouteMappings(string script)

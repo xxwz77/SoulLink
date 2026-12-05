@@ -430,17 +430,29 @@
                                 <StackPanel Orientation="Horizontal" Margin="0,10,0,8">
                                     <Button x:Name="UpdateBgiTab" Content="BetterGI 更新" Tag="update" Style="{StaticResource GhostButton}" Click="UpdateTab_Click" />
                                     <Button x:Name="UpdateRouteTab" Content="路线更新" Tag="routeupdate" Margin="7,0,0,0" Style="{StaticResource GhostButton}" Click="UpdateTab_Click" />
-                                    <Button x:Name="UploadRouteTab" Content="路线上传" Tag="routeupload" Margin="7,0,0,0" Visibility="Collapsed" Style="{StaticResource GhostButton}" Click="UpdateTab_Click" />
+                                    <Button x:Name="UpdateBgiJsTab" Content="BGI JS 仓库" Tag="bgijs" Margin="7,0,0,0"
+                                            Style="{StaticResource GhostButton}" Click="UpdateTab_Click" Visibility="Collapsed" />
                                 </StackPanel>
                                 <Grid x:Name="PageUpdate" Grid.Row="1" Visibility="Collapsed">
                                     <vm:BgiUpdatePage x:Name="UpdateView" />
                                 </Grid>
-                                <Grid x:Name="PageRouteUpdate" Grid.Row="1" Visibility="Collapsed">
-                                    <ContentControl x:Name="RouteUpdateHost" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
-                                </Grid>
-                                <Grid x:Name="PageRouteUpload" Grid.Row="1" Visibility="Collapsed">
-                                    <ContentControl x:Name="RouteUploadHost" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
-                                </Grid>
+                                <DockPanel x:Name="PageRouteUpdate" Grid.Row="1" Visibility="Collapsed">
+                                    <WrapPanel DockPanel.Dock="Top" Margin="18,0,18,8">
+                                        <Button x:Name="RouteLocalButton" Content="路线包更新" Margin="0,0,8,0"
+                                                Visibility="Collapsed" Style="{StaticResource GhostButton}" Click="RouteMode_Click" />
+                                        <Button x:Name="RouteSelectableButton" Content="自由选择路线"
+                                                Style="{StaticResource GhostButton}" Click="RouteMode_Click" />
+                                        <Button x:Name="RouteUploadButton" Content="路线上传"
+                                                Margin="8,0,0,0" Visibility="Collapsed"
+                                                Style="{StaticResource GhostButton}" Click="RouteUpload_Click" />
+                                    </WrapPanel>
+                                    <Grid>
+                                        <ContentControl x:Name="RouteRepositoryHost" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+                                        <ContentControl x:Name="RouteUpdateHost" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" Visibility="Collapsed" />
+                                    </Grid>
+                                </DockPanel>
+                                <ContentControl x:Name="BgiJsRepositoryHost" Grid.Row="1" Visibility="Collapsed"
+                                                HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
                             </Grid>
                             <Grid x:Name="PageRemote" Visibility="Collapsed" />
                             <Grid x:Name="PageSessions" Visibility="Collapsed">

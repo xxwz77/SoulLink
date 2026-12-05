@@ -499,18 +499,25 @@ namespace SoulLink.Services
         ///
         /// ★ 手动「开始更新」和定时触发都走这一个入口，避免两条路径行为不一致。
         /// </summary>
-        public static async Task<BatchResult> RunAsync(
+        public static Task<BatchResult> RunAsync(
             RouteUpdateSettings settings,
             Action<string> log,
             IProgress<Progress>? progress = null,
             CancellationToken ct = default, Action? requireAccess = null, Action? beginCommit = null)
+            => RunCoreAsync(settings, log, progress, ct, requireAccess, beginCommit, scheduled: false);
+
+        internal static Task<BatchResult> RunScheduledAsync(RouteUpdateSettings settings, Action<string> log, CancellationToken ct)
+            => RunCoreAsync(settings, log, null, ct, null, null, scheduled: true);
+
+        private static async Task<BatchResult> RunCoreAsync(RouteUpdateSettings settings, Action<string> log,
+            IProgress<Progress>? progress, CancellationToken ct, Action? requireAccess, Action? beginCommit, bool scheduled)
         {
             // Manual and scheduled updates must not change a route library during a rebuild.
             await DesktopUpdateGate.Instance.WaitAsync(ct).ConfigureAwait(false);
             try
             {
                 requireAccess?.Invoke();
-                return await RunBatchAsync(settings, log, progress, ct, requireAccess, beginCommit).ConfigureAwait(false);
+                return await RunBatchAsync(settings, log, progress, ct, requireAccess, beginCommit, scheduled).ConfigureAwait(false);
             }
             finally
             {
@@ -520,12 +527,23 @@ namespace SoulLink.Services
 
         private static async Task<BatchResult> RunBatchAsync(
             RouteUpdateSettings settings, Action<string> log, IProgress<Progress>? progress, CancellationToken ct,
-            Action? requireAccess, Action? beginCommit)
+            Action? requireAccess, Action? beginCommit, bool scheduled)
         {
             var batch = new BatchResult();
             if (settings == null)
             {
                 batch.Message = "没有更新设置";
+                return batch;
+            }
+
+            var configuredTargets = settings.ActiveTargets();
+            var targets = scheduled ? configuredTargets.Where(path => !RouteRepository.ManagesTarget(path)).ToList() : configuredTargets;
+            if (targets.Count != configuredTargets.Count)
+                log("跳过由路线仓库订阅管理的目标。");
+            if (targets.Count == 0)
+            {
+                batch.Message = configuredTargets.Count == 0 ? "没有勾选任何更新目标" : "所选目标已由路线仓库管理。";
+                log("✕ " + batch.Message);
                 return batch;
             }
 
@@ -591,14 +609,6 @@ namespace SoulLink.Services
             batch.ArchivePath = archive;
 
             // ── ② 逐个目标替换 ──
-            var targets = settings.ActiveTargets();
-            if (targets.Count == 0)
-            {
-                batch.Message = "没有勾选任何更新目标";
-                log("✕ " + batch.Message);
-                return batch;
-            }
-
             int okCount = 0;
             foreach (var target in targets)
             {

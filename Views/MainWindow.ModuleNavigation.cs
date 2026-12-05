@@ -30,10 +30,11 @@ public partial class MainWindow
             return;
         }
 
-        var placed = DesktopPlugins.ModuleEntrances().ToLookup(module => module.Slot, StringComparer.Ordinal);
+        var placed = DesktopPlugins.ModuleEntrances().Where(module => module.Id != DesktopPlugins.RouteUploadId)
+            .ToLookup(module => module.Slot, StringComparer.Ordinal);
         var running = DesktopPlugins.Snapshot().Where(module => module.Running).ToDictionary(module => module.Id, StringComparer.Ordinal);
         var overview = ModuleLayoutSettings.PinnedIds()
-            .Where(running.ContainsKey)
+            .Where(id => id != DesktopPlugins.RouteUploadId && running.ContainsKey(id))
             .Select(id => new DesktopModuleEntrance(id, running[id].Name, ModuleUiSlots.OverviewActions, 0))
             .Concat(placed[ModuleUiSlots.OverviewActions]).DistinctBy(module => module.Id, StringComparer.Ordinal);
 
@@ -159,8 +160,8 @@ public partial class MainWindow
                 DesktopModuleDestination.Miyoushe => ShowModulePage("miyoushe") && MiyousheModuleView.SelectRegion("cn"),
                 DesktopModuleDestination.HoYoLab => ShowModulePage("miyoushe") && MiyousheModuleView.SelectRegion("os"),
                 DesktopModuleDestination.Lobby => ShowModulePage("sessions") && LobbyView.OpenMojanModule(),
-                DesktopModuleDestination.RouteUpdate => ShowModulePage("routeupdate"),
-                DesktopModuleDestination.RouteUpload => ShowModulePage("routeupload"),
+                DesktopModuleDestination.RouteUpdate or DesktopModuleDestination.RouteUpload => ShowModulePage("routeupdate"),
+                DesktopModuleDestination.BgiJsRepository => ShowModulePage(BgiJsPageKey),
                 DesktopModuleDestination.RdpFileDrop => NavigateToRdpFileDropSettings(),
                 _ => ShowModulePage("plugins") && PluginRepositoryView.OpenModule(id, name),
             };

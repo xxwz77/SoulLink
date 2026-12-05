@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using SoulLink.Models;
@@ -124,9 +125,11 @@ public sealed class RouteUpdateScheduler : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             var cfg = App.Config;
             var settings = cfg?.Settings?.RouteUpdate;
-            if (settings?.Schedule is not { Enabled: true, Paused: false } spec ||
-                settings.ActiveTargets().Count == 0)
-                return;
+            if (settings?.Schedule is not { Enabled: true, Paused: false } spec) return;
+            var targets = settings.ActiveTargets();
+            bool runFull = targets.Any(path => !RouteRepository.ManagesTarget(path));
+            bool runSelected = RouteRepository.HasScheduledTargets(targets);
+            if (!runFull && !runSelected) return;
 
             var now = DateTime.Now;
             if (spec.Kind == ScheduleKind.Interval)
@@ -169,12 +172,25 @@ public sealed class RouteUpdateScheduler : IDisposable
 
             try
             {
-                var result = await RouteUpdater.RunAsync(settings, line => LogBus.Info("路线更新", line),
-                    progress: null, cancellationToken).ConfigureAwait(false);
+                var messages = new System.Collections.Generic.List<string>();
+                bool ok = true;
+                if (runFull)
+                {
+                    var full = await RouteUpdater.RunScheduledAsync(settings, line => LogBus.Info("路线更新", line),
+                        cancellationToken).ConfigureAwait(false);
+                    messages.Add(full.Message);
+                    ok = full.Ok;
+                }
+                if (runSelected)
+                {
+                    var selected = await RouteRepository.RunScheduledAsync(targets, cancellationToken).ConfigureAwait(false);
+                    messages.Add($"已更新订阅路线 {selected.Updated} 条，失败 {selected.Failed} 条。");
+                    ok &= selected.Failed == 0;
+                }
                 cancellationToken.ThrowIfCancellationRequested();
-                settings.LastResult = result.Message;
-                LogBus.Write(result.Ok ? LogLevel.Ok : LogLevel.Error,
-                    "定时「路线更新」" + (result.Ok ? "成功" : "失败"), result.Message);
+                settings.LastResult = string.Join(" ", messages);
+                LogBus.Write(ok ? LogLevel.Ok : LogLevel.Error,
+                    "定时「路线更新」" + (ok ? "成功" : "失败"), settings.LastResult);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {

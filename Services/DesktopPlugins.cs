@@ -36,13 +36,15 @@ internal static partial class DesktopPlugins
     internal const string MojanId = "mojan";
     internal const string RouteUpdateId = "route-update";
     internal const string RouteUploadId = "route-upload";
+    internal const string BgiJsRepositoryId = "bgi-js-repository";
 
     private sealed record Definition(string Id, string Name, string? EntryPoint = null);
     private static readonly PluginSlot[] IntegratedSlots =
     [
         new(new(MojanId, "莫酱-联机狗粮", "SoulLink.Plugins.Mojan.MojanPlugin")),
         new(new(RouteUpdateId, "路线更新", "SoulLink.Plugins.RouteUpdate.RouteUpdatePlugin")),
-        new(new(RouteUploadId, "路线上传", "SoulLink.Plugins.RouteUpload.RouteUploadPlugin"))
+        new(new(RouteUploadId, "路线上传", "SoulLink.Plugins.RouteUpload.RouteUploadPlugin")),
+        new(new(BgiJsRepositoryId, "BGI JS 仓库", "SoulLink.Plugins.BgiJsRepository.BgiJsRepositoryPlugin"))
     ];
     private static readonly ConcurrentDictionary<string, PluginSlot> InstalledModules = new(StringComparer.Ordinal);
     private static IEnumerable<PluginSlot> Slots => IntegratedSlots.Concat(InstalledModules.Values);
@@ -726,8 +728,13 @@ internal static partial class DesktopPlugins
             error = null;
             if (settings.Installed == null)
             {
-                try { await EnableAsync(settings with { Installed = offer }, activation); }
-                catch (Exception ex) when (ReadState().Installed == offer) { ReportFailure(ex); }
+                var installed = settings with { Installed = offer };
+                if (Id == BgiJsRepositoryId) WriteState(installed);
+                else
+                {
+                    try { await EnableAsync(installed, activation); }
+                    catch (Exception ex) when (ReadState().Installed == offer) { ReportFailure(ex); }
+                }
             }
             else
             {
@@ -1143,7 +1150,7 @@ internal static partial class DesktopPlugins
     private static IReadOnlyDictionary<string, Offer> ParseCatalog(byte[] bytes)
     {
         var catalog = JsonSerializer.Deserialize<Catalog>(bytes, Json);
-        if (catalog?.Plugins is not { Length: <= 32 }) throw new InvalidDataException("插件目录格式无效。");
+        if (catalog?.Plugins is not { Length: <= 48 }) throw new InvalidDataException("插件目录格式无效。");
         var offers = new Dictionary<string, Offer>(StringComparer.Ordinal);
         foreach (var offer in catalog.Plugins)
         {
@@ -1320,7 +1327,7 @@ internal static partial class DesktopPlugins
                 throw new InvalidDataException("模块展示信息或签名无效。");
         }
         bool declaresAuthor = item.Author != null || item.AuthorFingerprint != null || item.AuthorBindingSignature != null;
-        bool requiresOfficialAuthor = item.IsOfficial && item.Id is ExperimentalModule.FreeRdpId or "bgi-anomaly";
+        bool requiresOfficialAuthor = item.IsOfficial && item.Id is ExperimentalModule.FreeRdpId or "bgi-anomaly" or BgiJsRepositoryId;
         bool officialAuthor = item.IsOfficial && (requiresOfficialAuthor || declaresAuthor);
         bool devFreeRdp = item.Id == ExperimentalModule.FreeRdpId && item.Author == DevFreeRdpAuthor
             && AllowsDevFreeRdpPreview(AppIdentity.ExeDir);

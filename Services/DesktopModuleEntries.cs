@@ -7,7 +7,7 @@ namespace SoulLink.Services;
 
 internal enum DesktopModuleDestination
 {
-    Repository, BetterGiTrust, Messages, Miyoushe, HoYoLab, Lobby, RouteUpdate, RouteUpload, RdpFileDrop,
+    Repository, BetterGiTrust, Messages, Miyoushe, HoYoLab, Lobby, RouteUpdate, RouteUpload, BgiJsRepository, RdpFileDrop,
 }
 
 internal sealed record DesktopModuleEntryInfo(string Purpose, string[] Locations, bool OpensSettingsDirectly, bool CanNavigate);
@@ -22,9 +22,14 @@ internal static class DesktopModuleEntries
         [DesktopPlugins.MojanId] = new(DesktopModuleDestination.Lobby,
             "在联机大厅查看队友、安排发车和挂机占位。", ["左侧栏 → 联机大厅 → 莫酱-联机狗粮"]),
         [DesktopPlugins.RouteUpdateId] = new(DesktopModuleDestination.RouteUpdate,
-            "为所选会话手动或定时下载已发布的 BetterGI 路线包。", ["左侧栏 → 更新 → 路线更新"]),
+            "按会话订阅 BetterGI 路线、查看更新日期和回退版本。获得路线上传权限后可在这里发布。",
+            ["左侧栏 → 更新 → 路线仓库"]),
         [DesktopPlugins.RouteUploadId] = new(DesktopModuleDestination.RouteUpload,
-            "将本地 ZIP 路线包发布到路线仓库。显示和发布需要管理员授予权限。", ["左侧栏 → 更新 → 路线上传"]),
+            "将路线 ZIP 或文件夹发布到路线仓库。显示和发布需要管理员授予权限。",
+            ["左侧栏 → 更新 → 路线仓库"]),
+        [DesktopPlugins.BgiJsRepositoryId] = new(DesktopModuleDestination.BgiJsRepository,
+            "按会话订阅 BetterGI 脚本、自动更新和回退版本。获得上传权限后可发布 ZIP 或文件夹。",
+            ["左侧栏 → 更新 → BGI JS 仓库"]),
         [MiyousheModules.DomesticId] = new(DesktopModuleDestination.Miyoushe,
             "绑定国服角色、管理自动签到和查看旅行札记。也会在概览和数据中心提供对应的摩拉数据。",
             ["左侧栏 → 米游社 → 米游社国服（只启用国服时直接显示）"], OpensSettingsDirectly: true),
