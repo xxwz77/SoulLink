@@ -11,6 +11,10 @@ namespace SoulLink.Controls;
 
 public sealed partial class RdpConsole
 {
+    private const string FreeRdpWakeSequenceProperty = "SoulLink.Dev.Rdp.WakeSequence.v1";
+    private const string FreeRdpWakePhaseProperty = "SoulLink.Dev.Rdp.WakePhase.v1";
+    private const string FreeRdpWakeReceivedProperty = "SoulLink.Dev.Rdp.WakeReceivedMs.v1";
+
     private IExperimentalRdpRenderClient? _freeRdp;
     private System.Windows.Forms.Panel? _freeRdpPanel;
     private CancellationTokenSource? _freeRdpConnect;
@@ -33,6 +37,84 @@ public sealed partial class RdpConsole
     internal event Action<RdpConsole>? FreeRdpStateChanged;
 
     internal void NotifyFreeRdpViewportClick() => _freeRdp?.NotifyViewportClick();
+
+    internal async Task PrepareFreeRdpForBgiAsync(CancellationToken ct)
+    {
+        if (!ExperimentalModule.Enabled || _freeRdp is not { InputWindow: var window } client || window == 0 ||
+            !AutoReady() || Read("SoulLink.Dev.Rdp.State.v1") is not (2 or 3 or 6 or 7)) return;
+
+        ct.ThrowIfCancellationRequested();
+        string? session = Account?.UserName;
+        var elapsed = Stopwatch.StartNew();
+        long baseline = Read(FreeRdpWakeSequenceProperty);
+        bool maskWasVisible = client.RemoteMaskStatus is RdpRemoteMaskSession.Status.Visible or RdpRemoteMaskSession.Status.Removing;
+        long removingSequence = -1;
+        bool recovering = baseline > 0 && Read(FreeRdpWakePhaseProperty) == 1;
+        if (!recovering)
+        {
+            // Existing FreeRDP control message. This only wakes rendering and does not send a click or request focus.
+            client.NotifyViewportClick();
+        }
+        ApplicationLog.Write("RDP", recovering ? "BetterGI 启动前等待正在进行的画面恢复"
+            : "BetterGI 启动前已请求恢复自动暂停画面", session);
+
+        while (ReferenceEquals(client, _freeRdp) && client.InputWindow == window && AutoReady())
+        {
+            ct.ThrowIfCancellationRequested();
+            long sequence = Read(FreeRdpWakeSequenceProperty);
+            long phase = Read(FreeRdpWakePhaseProperty);
+            long received = Read(FreeRdpWakeReceivedProperty);
+            long flags = Read("SoulLink.Dev.Rdp.WakeFlags.v1");
+            long renderState = Read("SoulLink.Dev.Rdp.State.v1");
+            long removal = Read("SoulLink.Dev.Rdp.RemovalDiagnostics.v1");
+            var mask = client.RemoteMaskStatus;
+            if (sequence == Read(FreeRdpWakeSequenceProperty) && (sequence > baseline || recovering && sequence == baseline))
+            {
+                if (mask == RdpRemoteMaskSession.Status.Removing) removingSequence = sequence;
+                // The remote desktop can accept focus as soon as the transport has
+                // resumed and its mask is gone. A static desktop may produce its next
+                // presentable frame only after the application window appears.
+                const long resumeSent = 1, resumeFailed = 2, freshGraphics = 32;
+                bool maskRemoved = mask == RdpRemoteMaskSession.Status.Off && (removingSequence == sequence ||
+                    maskWasVisible && sequence == (recovering ? baseline : baseline + 1));
+                const long observed = 1, confirmed = 2, transportPaused = 4;
+                bool inputReady = renderState == 7 && maskRemoved && received > 0 &&
+                    (removal & (observed | confirmed | transportPaused)) == (observed | confirmed) &&
+                    (flags & (resumeSent | resumeFailed | freshGraphics)) == (resumeSent | freshGraphics);
+                string? outcome = phase switch
+                {
+                    1 when inputReady => "传输已恢复且远端遮罩已撤销，继续确认 BetterGI 焦点",
+                    2 when received > 0 => "新画面已显示",
+                    5 when received > 0 => "后台已缓存新画面",
+                    3 => "画面恢复超时",
+                    4 => "画面恢复已取消",
+                    _ => null
+                };
+                if (outcome != null)
+                {
+                    ApplicationLog.Write("RDP", $"BetterGI 启动前 RDP 唤醒 #{sequence} · {outcome} · {elapsed.ElapsedMilliseconds} ms", session);
+                    return;
+                }
+            }
+            if (!recovering && sequence == baseline && elapsed.ElapsedMilliseconds >= 1250)
+            {
+                ApplicationLog.Write("RDP", "BetterGI 启动前未收到新画面恢复请求回执", session);
+                return;
+            }
+            await Task.Delay(100, ct);
+        }
+
+        ApplicationLog.Write("RDP", "BetterGI 启动前 RDP 画面连接或渲染模式已变更", session);
+
+        bool AutoReady() => Read("SoulLink.Dev.Rdp.Ready.v1") == 1 &&
+            Read("SoulLink.Dev.Rdp.Mode.v1") == (int)RdpRenderMode.Auto + 1;
+
+        long Read(string property) => GetFreeRdpProperty(window, property).ToInt64();
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetPropW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true)]
+    private static extern nint GetFreeRdpProperty(nint window, string property);
+
     internal bool SetFreeRdpMode(RdpRenderMode mode) => _freeRdp?.SetMode(mode) == true;
     internal void SetFreeRdpTuning(int reducedFrameRate, int bgiIdleSeconds)
         => _freeRdp?.SetTuning(reducedFrameRate, bgiIdleSeconds);
@@ -198,6 +280,8 @@ public sealed partial class RdpConsole
             SetStatus("FreeRDP 已连接");
             ConnectionChanged?.Invoke(this, true);
             keepClient = true;
+            _ = DeployInputAfterRdpConnectAsync(account, requestedTarget, disconnectTarget ?? expectedSession,
+                observedSessionId: 0, () => ReferenceEquals(client, _freeRdp) && IsConnected && ConfigurationMatches());
             return (true, "FreeRDP 已连接。");
         }
         catch (OperationCanceledException)

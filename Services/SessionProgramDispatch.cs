@@ -16,15 +16,29 @@ namespace SoulLink.Services;
 internal static class SessionProgramDispatch
 {
     private static readonly Version FirstHelper = ProtectedScheduledHelpers.MinimumVersion;
+    private static readonly Version FirstBgiForegroundHelper = new(1, 0, 40);
 
     internal static Version? RequestedMinimum => App.Config.Settings.DeliveryMode == AgentDeliveryMode.SystemTask
         ? AgentSync.ScheduledAgentMinimum : null;
 
+    internal static Version? MinimumFor(SessionProgramLaunch.Request request) =>
+        string.Equals(Path.GetFileName(request.Exe), "BetterGI.exe", StringComparison.OrdinalIgnoreCase) &&
+        (RequestedMinimum == null || RequestedMinimum < FirstBgiForegroundHelper)
+            ? FirstBgiForegroundHelper : RequestedMinimum;
+
     internal static SessionProgramLaunch.Request? Prepare(int sessionId, string expectedOwnerSid, string exe,
         string arguments, string workingDirectory, ProgramLaunchMode mode)
     {
-        if (mode is not (ProgramLaunchMode.Explorer or ProgramLaunchMode.HiddenBat) ||
-            SessionExplorer.InspectLoggedOn(sessionId) is not { } session ||
+        return mode is (ProgramLaunchMode.Explorer or ProgramLaunchMode.HiddenBat) &&
+            InspectProgram(sessionId, expectedOwnerSid, exe, arguments, workingDirectory) is { } target
+            ? new(target.Session, target.Exe, target.Arguments, target.WorkingDirectory, mode == ProgramLaunchMode.HiddenBat)
+            : null;
+    }
+
+    internal static (SessionExplorer.Binding Session, string Exe, string Arguments, string WorkingDirectory)? InspectProgram(
+        int sessionId, string expectedOwnerSid, string exe, string arguments, string workingDirectory)
+    {
+        if (SessionExplorer.InspectLoggedOn(sessionId) is not { } session ||
             !string.IsNullOrEmpty(expectedOwnerSid) && expectedOwnerSid != session.OwnerSid ||
             !SessionExplorer.TryNormalizePath(exe?.Trim().Trim('"'), out var path) ||
             !string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase) ||
@@ -33,7 +47,7 @@ internal static class SessionProgramDispatch
         if (string.IsNullOrWhiteSpace(workingDirectory)) workingDirectory = Path.GetDirectoryName(path)!;
         if (!SessionExplorer.TryNormalizePath(workingDirectory, out var directory) || !Directory.Exists(directory) ||
             !RdpFileDropProtocol.IsLocalDrive(Path.GetPathRoot(directory)!)) return null;
-        return new(session, path, arguments ?? "", directory, mode == ProgramLaunchMode.HiddenBat);
+        return (session, path, arguments ?? "", directory);
     }
 
     internal static async Task<SystemLauncher.Result> RunAsync(SessionProgramLaunch.Request request,
@@ -41,9 +55,11 @@ internal static class SessionProgramDispatch
     {
         string route = request.HiddenBat ? "隐藏 BAT" : "资源管理器";
         var elapsed = Stopwatch.StartNew();
-        SystemLauncher.Result Result(bool ok, string message) => new()
+        bool isBgi = string.Equals(Path.GetFileName(request.Exe), "BetterGI.exe", StringComparison.OrdinalIgnoreCase);
+        SystemLauncher.Result Result(bool ok, string message, int pid = 0, bool? bgiForeground = null) => new()
         {
-            Ok = ok, Message = message, DispatchRoute = route, ElapsedMs = elapsed.ElapsedMilliseconds
+            Ok = ok, Message = message, DispatchRoute = route, ElapsedMs = elapsed.ElapsedMilliseconds, Pid = pid,
+            BgiForegroundConfirmed = bgiForeground
         };
         var binding = request.Session;
         string? CheckSession()
@@ -59,7 +75,7 @@ internal static class SessionProgramDispatch
         try
         {
             if (CheckSession() is { } initialRejection) return Result(false, initialRejection);
-            using var image = OpenHelper(out string helper, out string failure, RequestedMinimum);
+            using var image = OpenHelper(out string helper, out string failure, MinimumFor(request));
             if (image == null) return Result(false, failure);
             using var pipe = SessionExplorer.CreatePipe(SessionProgramLaunch.PipeName(key), binding.OwnerSid);
             string account = new SecurityIdentifier(binding.OwnerSid).Translate(typeof(NTAccount)).Value;
@@ -78,13 +94,17 @@ internal static class SessionProgramDispatch
             using var peer = BgiSessionHelperBootstrap.OpenPeer(pid, helper, binding, createdAfter, isWorker: false,
                 runAsAdmin: false, out rejection);
             if (peer == null) return Result(false, DescribeRejection(rejection));
+            if (BgiSessionLaunch.TryExecutable(request.Exe, out _))
+                await App.PrepareRdpForBgiAsync(binding, () => CheckSession() == null, ct).ConfigureAwait(false);
             if (CheckSession() is { } dispatchRejection) return Result(false, dispatchRejection);
             using var receipt = CancellationTokenSource.CreateLinkedTokenSource(ct);
             receipt.CancelAfter(TimeSpan.FromSeconds(80));
             sent = true;
             await BgiQueuePipe.WriteAsync(pipe, request, receipt.Token).ConfigureAwait(false);
             var reply = await BgiQueuePipe.ReadAsync<SessionProgramLaunch.Reply>(pipe, receipt.Token).ConfigureAwait(false);
-            return Result(reply.Ok, reply.Message);
+            if (isBgi && reply.Ok && (reply.BgiForegroundConfirmed != true || !request.HiddenBat && reply.Pid <= 0))
+                return Result(false, SessionProgramLaunch.BgiForegroundFailure, reply.Pid);
+            return Result(reply.Ok, reply.Message, reply.Pid, reply.BgiForegroundConfirmed);
         }
         catch (Exception ex) when (ex is IOException or Win32Exception or COMException or UnauthorizedAccessException or
             OperationCanceledException or SecurityException or ArgumentException or InvalidOperationException or

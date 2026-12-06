@@ -119,6 +119,58 @@ public static class ValidatorCheck
             .Nodes.Single(node => node.Type == FlowNodeType.ActSendThirdPartyNotification);
         Check(notificationCopy.Get("channels") == notification.Get("channels") && notificationCopy.GetBool("sendScreenshot", false)
             && notificationCopy.GetBool("sendRawLog", false), "流程草稿保存保留未知渠道及并选内容");
+        CheckScheduleEdit();
         Console.WriteLine(fails==0?"ALL PASSED":"FAILURES="+fails);return fails;
+    }
+
+    private static void CheckScheduleEdit()
+    {
+        var now = new DateTime(2026, 12, 5, 21, 0, 0);
+        var live = new AutomationFlow { EngineVersion = 2, AccountId = "owner", RunCount = 7 };
+        void AddSchedule(string id)
+        {
+            var schedule = new FlowNode { Id = id, Type = FlowNodeType.TrigSchedule, Kind = FlowNodeKind.Condition };
+            schedule.Set("time", "23:42:00");
+            schedule.Set("stepSeconds", "120");
+            var output = A(id + "-action");
+            var end = new FlowNode { Id = id + "-end", Type = FlowNodeType.ActEndFlow, Kind = FlowNodeKind.Terminate };
+            live.Nodes.AddRange([schedule, output, end]);
+            Link(live, schedule, output);
+            Link(live, output, end);
+            live.ScheduleFireCount[id] = 3;
+            live.ScheduleLastTriggeredDay[id] = now.Date;
+            live.ScheduleCycleDay[id] = "2026-12-05";
+            live.SatisfiedContacts.Add(id);
+            PlcLogic.SetEndToday(live, end, now, enabled: false);
+        }
+        AddSchedule("changed");
+        AddSchedule("other");
+        live.ActionResults["changed-action"] = new() { Ok = true };
+        live.RunningActions["changed-action"] = new() { Ok = false, Message = "结果待确认" };
+        var draft = FlowEdits.DraftOf(live);
+        var changed = draft.FindNode("changed")!;
+        changed.Set("time", "23:42");
+        Check(FlowEdits.Commit(draft, live, now, null).ScheduleFireCount[changed.Id] == 3,
+            "等效时刻格式保留定时进度");
+        changed.Set("time", "22:18:30");
+        FlowEdits.ReadRuntime(draft, live, now, null);
+        Check(PlcSchedule.Next(draft, changed, now) is { StepIndex: 0 } preview && preview.At == now.Date.AddHours(22).AddMinutes(18).AddSeconds(30),
+            "定时修改预览按新时间从第一轮计算");
+        var saved = FlowEdits.Commit(draft, live, now, null);
+        Check(!saved.ScheduleFireCount.ContainsKey(changed.Id) && !saved.ScheduleCycleDay.ContainsKey(changed.Id) &&
+            !saved.ScheduleLastTriggeredDay.ContainsKey(changed.Id) && !saved.SatisfiedContacts.Contains(changed.Id) &&
+            !saved.ActionResults.ContainsKey("changed-action") && !PlcLogic.IsEndComplete(saved, saved.FindNode("changed-end")!, now),
+            "定时修改清理旧计数、触发记录、旧动作结果和关联的当天完成状态");
+        Check(saved.ScheduleFireCount["other"] == 3 && PlcLogic.IsEndComplete(saved, saved.FindNode("other-end")!, now) &&
+            saved.RunCount == 7 && saved.RunningActions.ContainsKey("changed-action") && live.ScheduleFireCount[changed.Id] == 3 &&
+            live.ActionResults.ContainsKey("changed-action"), "保留其他路径、历史和未确认动作，并且不修改原保存对象");
+
+        foreach (var (key, value) in new[] { ("stepSeconds", "240"), ("resetAfter", "3"), ("catchUpHours", "2") })
+        {
+            var parameterDraft = FlowEdits.DraftOf(live);
+            parameterDraft.FindNode(changed.Id)!.Set(key, value);
+            Check(!FlowEdits.Commit(parameterDraft, live, now, null).ScheduleFireCount.ContainsKey(changed.Id),
+                $"编辑定时参数 {key} 重置定时进度");
+        }
     }
 }

@@ -536,13 +536,15 @@ internal static partial class MobileUpdateService
                 BeginCommit = () => BeginCommit(job, token),
             };
             var results = await BgiUpdater.UpdateBatchAsync([target], path, request.BackupBgi,
-                _ => { }, ct: token, requireClosedBgi: offer.Source != BgiOnlineSources.Source.Local).ConfigureAwait(false);
+                message => ApplicationLog.Write("BGI", message), requireBetterGiExe: offer.Source != BgiOnlineSources.Source.Local,
+                closeProcesses: true, ct: token).ConfigureAwait(false);
             if (results.Count != 1 || !results[0].Ok)
             {
                 token.ThrowIfCancellationRequested();
                 RequireAccess(request);
-                return (false, target.AfterUpdate.StartsTask ? "BGI 更新失败，请检查电脑端实例和安装包"
-                    : "BGI 更新失败，请确认电脑端目标实例已关闭并检查安装包");
+                return (false, results.Count == 1 && results[0].PreparationFailed
+                    ? "电脑端未能准备目标 BetterGI 实例，请查看电脑端日志"
+                    : "BGI 更新失败，请在电脑端检查安装包和目标实例");
             }
             string message = !target.AfterUpdate.StartsTask ? "该账号的 BGI 更新完成"
                 : results[0].TaskRestartRequested ? "BGI 更新完成，已请求启动任务" : "BGI 更新完成，未能启动任务";

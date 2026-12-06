@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace SoulLink.Services;
 
@@ -29,6 +30,7 @@ internal sealed class BgiDragonContinuation
 
     private readonly byte[] _original;
     private readonly byte[] _marked;
+    private int _launchClaimed;
     internal IReadOnlyList<string> RemainingNames { get; }
 
     private BgiDragonContinuation(byte[] original, byte[] marked, string[] remainingNames)
@@ -113,6 +115,31 @@ internal sealed class BgiDragonContinuation
         if (!ReadConfig(current).AsSpan().SequenceEqual(_original))
             throw new InvalidDataException("一条龙配置在更新期间发生变化，已跳过任务恢复");
         if (!ReferenceEquals(_original, _marked)) Replace(path, _marked);
+    }
+
+    internal async Task<T> LaunchOnceAsync<T>(string path, Func<Task<T>> launch, Func<T, bool> created,
+        Func<bool> stillStopped)
+    {
+        if (Interlocked.Exchange(ref _launchClaimed, 1) != 0)
+            throw new InvalidOperationException("这次更新的一条龙恢复已尝试启动，请查看目标会话。");
+        try { Arm(path); }
+        catch
+        {
+            Volatile.Write(ref _launchClaimed, 0);
+            throw;
+        }
+
+        bool processCreated = false;
+        try
+        {
+            var result = await launch().ConfigureAwait(false);
+            processCreated = created(result);
+            return result;
+        }
+        finally
+        {
+            if (!processCreated && stillStopped()) TryRollback(path);
+        }
     }
 
     internal bool TryRollback(string path)

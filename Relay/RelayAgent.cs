@@ -1024,7 +1024,8 @@ namespace SoulLink.Relay
                     var req = JsonSerializer.Deserialize<Request>(line, Json);
                     if (req == null) resp = Fail("空指令");
                     else if (req.WebInput) resp = ExecuteWeb(req);
-                    else if (req.Cmd == SessionExplorer.BgiCommand && req.RoleBgi is { } roleBgi && !req.NoReply)
+                    else if (req.Cmd is SessionExplorer.BgiCommand or SessionExplorer.PreviousBgiCommand &&
+                        req.RoleBgi is { } roleBgi && !req.NoReply)
                     {
                         // The deployment supplies the desktop PID independently of this named pipe.
                         if (hostPid == 0 || _deploymentNonce is not { Length: 32 } ||
@@ -1038,8 +1039,14 @@ namespace SoulLink.Relay
                                 var (pid, foreground) = SessionExplorer.RunRoleBgi(roleBgi, relayLifetime.Token);
                                 if (foreground is { } activation)
                                     ApplicationLog.Write("BGI", $"角色启动 PID {pid} · 前台确认 {activation.Confirmed} · {activation.Diagnostic}");
-                                resp = new Response { Ok = true, Info = SessionExplorer.BgiCommand, BgiChildPid = pid,
-                                    BgiForegroundConfirmed = foreground?.Confirmed };
+                                resp = new Response
+                                {
+                                    Ok = roleBgi.CheckOnly || foreground is { Confirmed: true },
+                                    Info = req.Cmd, BgiChildPid = pid,
+                                    BgiForegroundConfirmed = foreground?.Confirmed,
+                                    Message = foreground is { Confirmed: false } failed
+                                        ? $"BetterGI 已创建（PID {pid}），未确认窗口取得前台。{failed.Diagnostic}" : ""
+                                };
                             }
                             catch (SessionExplorer.BgiReadinessException ex) { resp = Fail(ex.Message); }
                             catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 740)

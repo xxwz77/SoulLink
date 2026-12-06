@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -25,6 +26,14 @@ public sealed class MessageCenterPage : UserControl
     private ISoulLinkDesktopPlugin? _qq;
     private FrameworkElement? _view;
     internal static bool Available => MessageSubscriptions.Enabled || DesktopPlugins.IsModuleRunning(MessageSubscriptions.QqId);
+
+    internal static IEnumerable<(ISoulLinkDesktopPlugin Plugin, string Label)> ModuleTabs()
+    {
+        if (DesktopPlugins.GetActive(MessageSubscriptions.ModuleId) is { } subscriptions)
+            yield return (subscriptions, "消息订阅");
+        if (DesktopPlugins.GetActive(MessageSubscriptions.QqId) is { } qq)
+            yield return (qq, "QQ 机器人");
+    }
 
     public MessageCenterPage()
     {
@@ -106,23 +115,17 @@ public sealed class MessageCenterPage : UserControl
         {
             _tabs.Items.Clear();
             if (!_active) return;
-            Add(MessageSubscriptions.ModuleId, "消息订阅");
-            Add(MessageSubscriptions.QqId, "QQ 机器人");
+            foreach (var (plugin, label) in ModuleTabs())
+            {
+                var tab = new TabItem { Header = label, Tag = plugin };
+                tab.SetResourceReference(Control.BackgroundProperty, "ModuleSettingsHeaderSurface");
+                _tabs.Items.Add(tab);
+            }
             _tabs.SelectedIndex = 0;
             if (selected != null) Select(selected);
         }
         finally { _refreshing = false; }
         OpenSelection();
-    }
-
-    private void Add(string id, string label)
-    {
-        if (DesktopPlugins.GetActive(id) is { } plugin)
-        {
-            var tab = new TabItem { Header = label, Tag = plugin };
-            tab.SetResourceReference(Control.BackgroundProperty, "ModuleSettingsHeaderSurface");
-            _tabs.Items.Add(tab);
-        }
     }
 
     private void OpenSelection()

@@ -52,6 +52,8 @@ public partial class BgiTrustPage : UserControl
 
     private DesktopSessionTrustGrant? EditedGrant => (Outgoing.SelectedItem as GrantRow)?.Grant;
     private bool HasFullAccess => Choice(AccessChoice) == "full";
+    private string? FriendUsername => Friend.Text.Trim() is { Length: > 0 and <= 32 } name && !name.Any(char.IsControl)
+        ? name : null;
     private static string? Choice(ComboBox source) => (source.SelectedItem as ComboBoxItem)?.Tag as string;
 
     public BgiTrustPage()
@@ -177,7 +179,7 @@ public partial class BgiTrustPage : UserControl
         var grant = EditedGrant;
         AllowLogs.IsEnabled = HasFullAccess;
         if (!HasFullAccess) AllowLogs.IsChecked = false;
-        SaveGrant.IsEnabled = grant != null || (Friend.Text.Trim().Length >= 3 && _targets.Any(target => target.Selected));
+        SaveGrant.IsEnabled = grant != null || (FriendUsername != null && _targets.Any(target => target.Selected));
         PauseGrant.Content = grant?.Paused == true ? "恢复" : "暂停";
         PauseGrant.IsEnabled = grant is { IsExpired: false };
         ChangeDuration.IsEnabled = grant != null && Choice(RevisedDuration) != null;
@@ -252,10 +254,10 @@ public partial class BgiTrustPage : UserControl
             await MutateAsync("permissions/" + grant.Id, new { access, allowLogs }, "授信权限已保存。");
             return;
         }
-        string username = Friend.Text.Trim();
+        string? username = FriendUsername;
         var targets = _targets.Where(row => row.Selected)
             .Select(row => new { device = row.Session.Device, target = row.Session.Target }).ToArray();
-        if (username.Length < 3 || targets.Length == 0 || Choice(NewDuration) is not { } duration) return;
+        if (username == null || targets.Length == 0 || Choice(NewDuration) is not { } duration) return;
         await MutateAsync("grant", new { username, access, allowLogs, duration, targets }, $"已保存 {targets.Length} 项会话授信。");
     }
 

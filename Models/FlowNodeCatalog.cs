@@ -48,6 +48,7 @@ namespace SoulLink.Models
     {
         public const string BgiQueueHint = "茶包版切换任务时保持 BGI 运行。此方式会干扰茶包助手运行。联机前等待时请勿使用。";
         internal const string LaunchModeKey = "launchMode";
+        internal const string LaunchModeChildProcess = "ChildProcess";
         internal const string LaunchModeExplorer = "Explorer";
         internal const string LaunchModeHiddenBat = "HiddenBat";
         internal const string WorkingDirectoryKey = "workingDirectory";
@@ -72,8 +73,19 @@ namespace SoulLink.Models
         internal static bool IsBgiAssistantEnabled(string mode) => mode is BgiQueuePreempt or BgiQueueNormal or BgiQueueAfterGroup;
         private static FlowParamDef BgiQueueOption() => P(BgiQueueModeKey, "茶包助手接口",
             BgiQueueOff, FlowParamKind.BgiQueueMode, BgiQueueHint, false, "打断立即执行|Preempt");
-        private static FlowParamDef LaunchModeOption() => P(LaunchModeKey, "程序启动方式", LaunchModeExplorer,
-            FlowParamKind.Select, required: false, options: ["资源管理器|" + LaunchModeExplorer, "隐藏 BAT|" + LaunchModeHiddenBat]);
+        private static FlowParamDef LaunchModeOption() => P(LaunchModeKey, "程序启动方式", LaunchModeChildProcess,
+            FlowParamKind.Select, required: false,
+            options: ["子进程|" + LaunchModeChildProcess, "资源管理器|" + LaunchModeExplorer, "隐藏 BAT|" + LaunchModeHiddenBat]);
+
+        internal static string ReadLaunchMode(FlowNode node)
+        {
+            string value = node.Get(LaunchModeKey).Trim();
+            if (value.Length == 0 || value.Equals(LaunchModeChildProcess, StringComparison.OrdinalIgnoreCase))
+                return LaunchModeChildProcess;
+            if (value.Equals(LaunchModeExplorer, StringComparison.OrdinalIgnoreCase)) return LaunchModeExplorer;
+            if (value.Equals(LaunchModeHiddenBat, StringComparison.OrdinalIgnoreCase)) return LaunchModeHiddenBat;
+            return value;
+        }
         private static void D(FlowNodeType type,FlowNodeKind kind,string title,string desc,string glyph="\uE8B7",params FlowParamDef[] ps)
         {
             try
@@ -144,7 +156,7 @@ namespace SoulLink.Models
 
             D(FlowNodeType.ActRunAction,FlowNodeKind.Action,"执行快捷动作","执行目标账号下已保存的快捷动作","\uE768",P("actionId","选择动作","",FlowParamKind.ActionPicker));
             D(FlowNodeType.ActStopBgi,FlowNodeKind.Action,"停止 BGI","优先目标账号停止热键；超时可能结束目标 BGI 进程","\uE71A");
-            D(FlowNodeType.ActStartBgi,FlowNodeKind.Action,"启动 BGI","在目标会话启动 BetterGI；成功指启动请求已接受","\uE768",
+            D(FlowNodeType.ActStartBgi,FlowNodeKind.Action,"启动 BGI","在目标会话启动 BetterGI 并确认前台窗口","\uE768",
                 P("args","启动参数","",required:false), LaunchModeOption());
             D(FlowNodeType.ActStartOneDragon,FlowNodeKind.Action,"执行一条龙","按所选通道提交一条龙","\uE8FD",
                 P("name","一条龙名称","",FlowParamKind.OneDragonPicker,"勾选茶包助手接口时请选择具体方案。",false), BgiQueueOption(), LaunchModeOption());

@@ -55,13 +55,19 @@ internal static class BgiEditorRuntime
         var match = bindings.Where(p => Equal(p.Key, user)).ToArray();
         if (match.Length != 1 || !Path.IsPathFullyQualified(match[0].Value)) throw Unknown();
         string exe = Path.GetFullPath(match[0].Value);
-        if (exe.StartsWith(@"\\") || !Equal(Path.GetFileName(exe), "BetterGI.exe") || !File.Exists(exe)) throw Unknown();
         if (bindings.Any(p => !Equal(p.Key, user) && Path.IsPathFullyQualified(p.Value) && Equal(Path.GetFullPath(p.Value), exe))) throw Unknown();
+        return ResolveLocalTarget(accounts[0].UserName, exe);
+    }
+
+    internal static Target ResolveLocalTarget(string user, string exe)
+    {
+        if (!Path.IsPathFullyQualified(exe) || exe.StartsWith(@"\\", StringComparison.Ordinal)
+            || !Equal(Path.GetFileName(exe), "BetterGI.exe") || !File.Exists(exe)) throw Unknown();
         CheckLocalPath(exe);
         var sessions = (WtsSessionQuery.Enumerate(includeDomain: true) ?? throw Unknown()).Where(s => Equal(s.UserName, user)).ToArray();
         if (sessions.Length > 1 || (sessions.Length == 1 && !Equal(sessions[0].Domain, Environment.MachineName))) throw Unknown();
         var sid = (SecurityIdentifier)new NTAccount(Environment.MachineName, user).Translate(typeof(SecurityIdentifier));
-        return new Target(accounts[0].UserName, exe, sessions.Length == 0 ? -1 : sessions[0].Id, sid.Value);
+        return new Target(user, exe, sessions.Length == 0 ? -1 : sessions[0].Id, sid.Value);
     }
 
     internal static void CheckLocalPath(string path)

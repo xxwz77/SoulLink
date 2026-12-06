@@ -14,9 +14,11 @@ namespace SoulLink.Relay;
 
 internal static partial class SessionExplorer
 {
-    internal const string BgiCommand = "roleBgiStartV3";
+    internal const string BgiCommand = "roleBgiStartV4";
+    internal const string PreviousBgiCommand = "roleBgiStartV3";
     private static readonly TimeSpan RoleBgiStartupLimit = TimeSpan.FromSeconds(18);
-    internal sealed record BgiRequest(Binding Session, string Exe, string Arguments, string WorkingDirectory, bool CheckOnly);
+    internal sealed record BgiRequest(Binding Session, string Exe, string Arguments, string WorkingDirectory,
+        bool CheckOnly, int ExistingPid = 0);
 
     internal sealed class BgiReadinessException(string message) : Exception(message);
 
@@ -48,7 +50,13 @@ internal static partial class SessionExplorer
         if (!request.CheckOnly)
         {
             desktop = LaunchForeground.CaptureDesktop(current.SessionId, request.Session.OwnerSid, out string diagnostic);
-            if (desktop == null) foreground = new(false, diagnostic);
+            if (desktop == null) throw new BgiReadinessException(diagnostic);
+            if (request.ExistingPid > 0)
+            {
+                if (!string.IsNullOrWhiteSpace(request.Arguments)) throw new BgiReadinessException("已有 BetterGI 的前台请求不能附带参数。");
+                return ((uint)request.ExistingPid, LaunchForeground.ActivateExistingBgi(request.ExistingPid, exe, desktop, ct,
+                    () => Inspect(current.SessionId) == request.Session));
+            }
         }
         uint pid = CreateDesktopChild(token, exe, $"\"{exe}\" {request.Arguments}", directory,
             useDesktopEnvironment: true, inheritRoleToken: true, checkOnly: request.CheckOnly,
@@ -62,11 +70,43 @@ internal static partial class SessionExplorer
         return (pid, foreground);
     }
 
-    private sealed record RoleProcess(uint Pid, SafeProcessHandle Handle, long Creation);
+    private sealed record RoleProcess(uint Pid, SafeProcessHandle Handle, long Creation, uint Parent = 0);
+
+    internal static (int Pid, LaunchForeground.Outcome Foreground) ConfirmExplorerBgi(
+        uint shellPid, SafeProcessHandle shell, string image, LaunchForeground.DesktopSnapshot desktop,
+        CancellationToken ct, Func<bool> authorize)
+    {
+        bool Matches(SafeProcessHandle process) => MatchesBgiProcess(process, image, token =>
+        {
+            using var owner = new WindowsIdentity(token.DangerousGetHandle());
+            return !owner.IsSystem && owner.User?.Value == desktop.Session.OwnerSid &&
+                ReadBgiTokenSession(token, 12, out int sessionId, sizeof(int), out _) &&
+                sessionId == desktop.Session.SessionId;
+        });
+
+        try
+        {
+            var (pid, foreground) = ConfirmBgiWindow(shell, shellPid, image, desktop.Session, desktop, ct,
+                Matches, authorize, fromExplorer: true);
+            return ((int)pid, foreground ?? new(false, "未收到 BetterGI 的前台确认。"));
+        }
+        catch (BgiReadinessException ex) { return (0, new(false, ex.Message)); }
+    }
+
+    internal static SafeProcessHandle OpenBgiExplorer(uint shellPid) =>
+        OpenRoleProcess(0x1000 | 0x100000, false, shellPid);
 
     private static (uint Pid, LaunchForeground.Outcome? Foreground) ConfirmRoleBgiWindow(SafeProcessHandle rootHandle,
         uint pid, string image, Binding binding, SecurityIdentifier user, long logonId, bool elevated,
         LaunchForeground.DesktopSnapshot? desktop, CancellationToken ct)
+        => ConfirmBgiWindow(rootHandle, pid, image, binding, desktop, ct,
+            process => MatchesBgiProcess(process, image,
+                token => RdpFileDropProtocol.MatchesRoleLaunchToken(token, user, binding.SessionId, logonId, elevated)),
+            () => true, fromExplorer: false);
+
+    private static (uint Pid, LaunchForeground.Outcome? Foreground) ConfirmBgiWindow(SafeProcessHandle rootHandle,
+        uint pid, string image, Binding binding, LaunchForeground.DesktopSnapshot? desktop, CancellationToken ct,
+        Func<SafeProcessHandle, bool> matches, Func<bool> authorize, bool fromExplorer)
     {
         if (!ReadRoleProcessTimes(rootHandle, out long creation, out _, out _, out _))
             throw new BgiReadinessException("BetterGI 进程已创建，无法验证启动实例。");
@@ -81,9 +121,11 @@ internal static partial class SessionExplorer
         {
             while (timer.Elapsed < RoleBgiStartupLimit)
             {
-                if (ct.IsCancellationRequested || Inspect(binding.SessionId) != binding)
+                if (ct.IsCancellationRequested || !authorize() || Inspect(binding.SessionId) != binding)
                     throw new BgiReadinessException("BetterGI 进程已创建，登录会话变化，无法确认就绪。");
-                TrackRoleBgiSuccessors(tracked, image, binding, user, logonId, elevated);
+                TrackBgiSuccessors(tracked, image, matches, fromExplorer ? desktop!.CapturedAt : creation);
+                if (fromExplorer && tracked.Values.Count(candidate => candidate.Parent == pid) > 1)
+                    throw new BgiReadinessException("资源管理器创建了多个 BetterGI 候选进程，无法确认本次启动实例。");
 
                 bool sawLiveProcess = false;
                 uint windowPid = 0;
@@ -91,6 +133,7 @@ internal static partial class SessionExplorer
                 foreach (var candidate in tracked.Values)
                 {
                     if (WaitRoleProcess(candidate.Handle, 0) != waitTimeout) continue;
+                    if (fromExplorer && candidate.Pid == pid) continue;
                     sawLiveProcess = true;
                     window = LaunchForeground.FindResponsiveWindow((int)candidate.Pid);
                     if (window == IntPtr.Zero) continue;
@@ -101,7 +144,7 @@ internal static partial class SessionExplorer
                 long now = timer.ElapsedMilliseconds;
                 if (sawLiveProcess) noLiveProcessSince = -1;
                 else if (noLiveProcessSince < 0) noLiveProcessSince = now;
-                else if (now - noLiveProcessSince >= 1200)
+                else if (!fromExplorer && now - noLiveProcessSince >= 1200)
                     throw new BgiReadinessException("BetterGI 进程已创建，但在窗口就绪前退出。");
 
                 if (windowPid != lastWindowPid || window != lastWindow)
@@ -113,10 +156,10 @@ internal static partial class SessionExplorer
                 if (windowPid != 0 && now - windowSince >= 800)
                 {
                     var ready = tracked[windowPid];
-                    bool StillAuthorized() => !ct.IsCancellationRequested && Inspect(binding.SessionId) == binding
+                    bool StillAuthorized() => !ct.IsCancellationRequested && authorize() && Inspect(binding.SessionId) == binding
                         && AgentSecurity.InputDesktopReady(binding.SessionId)
                         && WaitRoleProcess(ready.Handle, 0) == waitTimeout
-                        && MatchesRoleBgiProcess(ready.Handle, image, user, binding.SessionId, logonId, elevated);
+                        && matches(ready.Handle);
                     if (StillAuthorized())
                     {
                         LaunchForeground.Outcome? foreground = desktop == null ? null :
@@ -140,8 +183,8 @@ internal static partial class SessionExplorer
         }
     }
 
-    private static void TrackRoleBgiSuccessors(Dictionary<uint, RoleProcess> tracked, string image, Binding binding,
-        SecurityIdentifier user, long logonId, bool elevated)
+    private static void TrackBgiSuccessors(Dictionary<uint, RoleProcess> tracked, string image,
+        Func<SafeProcessHandle, bool> matches, long earliestCreation)
     {
         const uint snapshotProcess = 2, queryAndSynchronize = 0x1000 | 0x100000, waitSignaled = 0;
         using var snapshot = CreateRoleProcessSnapshot(snapshotProcess, 0);
@@ -161,23 +204,22 @@ internal static partial class SessionExplorer
             try
             {
                 if (child.IsInvalid || !ReadRoleProcessTimes(child, out long created, out _, out _, out _) ||
-                    created < parent.Creation)
+                    created < Math.Max(parent.Creation, earliestCreation))
                     continue;
                 // A pinned parent is kept for the whole launch. An exited parent's PID
                 // cannot authenticate a process created after the parent's exit time.
                 if (WaitRoleProcess(parent.Handle, 0) == waitSignaled &&
                     (!ReadRoleProcessTimes(parent.Handle, out _, out long exited, out _, out _) || created > exited))
                     continue;
-                if (!MatchesRoleBgiProcess(child, image, user, binding.SessionId, logonId, elevated)) continue;
-                tracked.Add(entry.Id, new(entry.Id, child, created));
+                if (!matches(child)) continue;
+                tracked.Add(entry.Id, new(entry.Id, child, created, entry.Parent));
                 keep = true;
             }
             finally { if (!keep) child.Dispose(); }
         } while (ReadNextRoleProcess(snapshot, ref entry));
     }
 
-    private static bool MatchesRoleBgiProcess(SafeProcessHandle process, string image, SecurityIdentifier user,
-        int sessionId, long logonId, bool elevated)
+    private static bool MatchesBgiProcess(SafeProcessHandle process, string image, Func<SafeAccessTokenHandle, bool> matches)
     {
         var actual = new StringBuilder(image.Length + 16);
         int length = actual.Capacity;
@@ -185,7 +227,7 @@ internal static partial class SessionExplorer
             !actual.ToString().Equals(image, StringComparison.OrdinalIgnoreCase) ||
             !OpenRoleProcessToken(process, 8, out var token))
             return false;
-        using (token) return RdpFileDropProtocol.MatchesRoleLaunchToken(token, user, sessionId, logonId, elevated);
+        using (token) return matches(token);
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -217,5 +259,8 @@ internal static partial class SessionExplorer
     private static extern bool ReadRoleProcessImage(SafeProcessHandle process, int flags, StringBuilder fileName, ref int length);
     [DllImport("advapi32.dll", EntryPoint = "OpenProcessToken")]
     private static extern bool OpenRoleProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
+    [DllImport("advapi32.dll", EntryPoint = "GetTokenInformation")]
+    private static extern bool ReadBgiTokenSession(SafeAccessTokenHandle token, int kind, out int value,
+        int bytes, out int written);
 
 }

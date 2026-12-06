@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -14,6 +15,7 @@ public partial class SettingsPage
     private bool _remoteBusy;
     private bool _remoteSettingsActive;
     private bool _remoteApprovalNotice;
+    private string? _remoteComputerAliasError;
     private RemoteReviewReceipt? _remoteReviewReceipt;
     private RemoteLink.RegistrationReceipt? _remoteRegistration;
     private IDisposable? _remoteReviewTicker;
@@ -24,6 +26,8 @@ public partial class SettingsPage
         string endpoint = RemoteLink.State.Endpoint;
         if (RemoteEndpointBox.Text.Length == 0 && endpoint.Length > 0)
             RemoteEndpointBox.Text = endpoint.TrimEnd('/');
+        RemoteComputerAliasBox.MaxLength = RemoteLink.ComputerAliasMaxLength;
+        RemoteComputerAliasBox.Text = RemoteLink.ComputerAliasSettings.Alias;
         UpdateRemoteSettings();
     }
 
@@ -100,6 +104,44 @@ public partial class SettingsPage
         RemoteDeviceStatus.Text = connectionStatus;
         RemoteDeviceStatus.SetResourceReference(ForegroundProperty, state.UpgradeMessage.Length > 0
             ? "AmberBrush" : state.DeviceOnline ? "MintBrush" : "TextMuted");
+        UpdateRemoteComputerAliasStatus();
+    }
+
+    private void RemoteComputerAliasSave_Click(object sender, RoutedEventArgs e)
+    {
+        _remoteComputerAliasError = null;
+        try
+        {
+            RemoteLink.SaveComputerAlias(RemoteComputerAliasBox.Text);
+            RemoteComputerAliasBox.Text = RemoteLink.ComputerAliasSettings.Alias;
+        }
+        catch (ArgumentException error) { _remoteComputerAliasError = error.Message; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            _remoteComputerAliasError = "无法保存电脑别名。请检查 SoulLink 数据目录的写入权限。";
+        }
+        UpdateRemoteComputerAliasStatus();
+    }
+
+    private void UpdateRemoteComputerAliasStatus()
+    {
+        if (RemoteComputerAliasStatus == null) return;
+        var (_, name, status) = RemoteLink.ComputerAliasSettings;
+        RemoteComputerAliasStatus.Text = _remoteComputerAliasError ?? (status switch
+        {
+            RemoteLink.ComputerAliasStatus.Synced => $"设备列表显示为「{name}」。",
+            RemoteLink.ComputerAliasStatus.Syncing => "已保存，正在同步到设备列表…",
+            RemoteLink.ComputerAliasStatus.Retry => "已保存。远程同步待重试。",
+            RemoteLink.ComputerAliasStatus.Unsupported => "已保存。当前服务暂不支持即时同步，下次绑定时更新。",
+            _ => "连接后同步到设备列表。"
+        });
+        RemoteComputerAliasStatus.SetResourceReference(ForegroundProperty, _remoteComputerAliasError == null ? "TextMuted" : "RoseBrush");
+    }
+
+    private void RemoteComputerAliasChanged()
+    {
+        if (Dispatcher.CheckAccess()) UpdateRemoteComputerAliasStatus();
+        else if (!Dispatcher.HasShutdownStarted) Dispatcher.BeginInvoke(UpdateRemoteComputerAliasStatus);
     }
 
     private async void RemoteTest_Click(object sender, RoutedEventArgs e)
@@ -226,8 +268,16 @@ public partial class SettingsPage
         StopRemoteReviewPolling();
     }
 
-    private void RemoteServerPanel_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e) =>
+    private void RemoteServerPanel_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (RemoteServerPanel.IsVisible)
+        {
+            RemoteLink.ComputerAliasChanged += RemoteComputerAliasChanged;
+            UpdateRemoteComputerAliasStatus();
+        }
+        else RemoteLink.ComputerAliasChanged -= RemoteComputerAliasChanged;
         SyncRemoteReviewPolling(refreshNow: true);
+    }
 
     private void SyncRemoteReviewPolling(bool refreshNow = false)
     {

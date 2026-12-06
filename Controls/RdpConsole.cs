@@ -2918,15 +2918,9 @@ namespace SoulLink.Controls
                 try { Services.AccountStateCenter.Kick(App.Config, "RDP 连接成功 会话" + activeSessionId); } catch { }
                             LogBus.Ok("RDP 已连上 " + account.Caption,
                                 "地址 " + host + " · 耗时 " + sw.ElapsedMilliseconds + " ms");
-                            // ★ 连接成功后**不再直接投送**：投送统一由会话监控负责
-                            //   （它在会话稳定 12 秒后触发），避免与监控重复投送。
-                            //   注意：非自动连接场景（手动打开画面）仍需要通道，
-                            //   所以这里只在没配自动连接时才投送。
-                            bool autoManaged = App.Config.Settings.AutoConnectAccountIds?.Count > 0;
-                            if (!autoManaged && connection == _connectionGeneration)
-                                BeginInput(activeSessionId, account);
-                            else if (autoManaged)
-                                Debug("连接成功；通道交由会话监控统一投送（会话 " + activeSessionId + "）");
+                            _ = DeployInputAfterRdpConnectAsync(account, requestedTarget, disconnectTarget ?? expectedSession,
+                                activeSessionId, () => !_disposed && connection == ConnectionGeneration && HasNativeConnection
+                                    && ConfigurationMatches() && QuickActionPlan.IsAuthorized(authorize));
                             return (true, "已连接（" + sw.ElapsedMilliseconds + " ms）");
                         }
                     }
@@ -2942,6 +2936,47 @@ namespace SoulLink.Controls
                          + "请在账号设置里手动指定 RDP 地址（例如 127.0.0.3），或用 1Remote 里能连的那个地址。");
         }
 
+        private async Task DeployInputAfterRdpConnectAsync(Account account, ModuleMessaging.RdpTarget target,
+            RdpSessionOperation.Session? expected, int observedSessionId, Func<bool> connectionIsCurrent)
+        {
+            try
+            {
+                var (session, error) = await WaitForVerifiedRdpAsync(target, expected, connectionIsCurrent);
+                if (!connectionIsCurrent()) return;
+                if (session == null)
+                {
+                    ReportRdpDeploymentFailure(account, observedSessionId, error ?? "未发现该账号的活动 RDP 会话。");
+                    return;
+                }
+                if (observedSessionId > 0 && session.Id != observedSessionId)
+                {
+                    ReportRdpDeploymentFailure(account, observedSessionId, "连接取得的会话号与 Windows 核实结果不一致。");
+                    return;
+                }
+                bool SessionStillMatches()
+                {
+                    if (!connectionIsCurrent()) return false;
+                    if (RdpSessionOperation.Inspect(session.Id) is { State: "Active" } current
+                        && current.OwnerSid == session.OwnerSid && current.LogonTime == session.LogonTime)
+                        return true;
+                    ReportRdpDeploymentFailure(account, session.Id, "投送前 Windows 的会话或登录身份发生变化。");
+                    return false;
+                }
+
+                await BeginInputAsync(session.Id, account, SessionStillMatches);
+            }
+            catch (Exception ex)
+            {
+                ReportRdpDeploymentFailure(account, observedSessionId, "连接后核实或投送代理发生异常 · " + ex.GetType().Name);
+            }
+        }
+
+        private void ReportRdpDeploymentFailure(Account account, int sessionId, string reason)
+        {
+            ApplicationLog.Write("RDP", "代理投送未完成 · 会话 " + sessionId + " · " + reason, account.UserName);
+            InputActivity?.Invoke(this, "注入不可用：" + reason);
+        }
+
         private static async Task<(RdpSessionOperation.Session? session, string? error)> WaitForVerifiedRdpAsync(
             ModuleMessaging.RdpTarget target, RdpSessionOperation.Session? expected, Func<bool> authorize)
         {
@@ -2950,9 +2985,16 @@ namespace SoulLink.Controls
             {
                 if (!QuickActionPlan.IsAuthorized(authorize)) return (null, "会话授权已变更。");
                 var resolved = RdpSessionOperation.FindLocal(target.User, target.Login, expected?.Id ?? target.SessionId);
-                if (resolved.session is { State: "Active" } current && (expected == null || current.LogonTime == expected.LogonTime))
-                    return (current, null);
-                error = resolved.error;
+                if (resolved.session is { State: "Active" } current)
+                {
+                    if (expected == null || current.OwnerSid == expected.OwnerSid && current.LogonTime == expected.LogonTime)
+                        return (current, null);
+                    error = "Windows 会话的原登录已更换。";
+                }
+                else
+                {
+                    error = resolved.error ?? "账号的 RDP 会话尚未进入活动状态。";
+                }
                 await Task.Delay(500).ConfigureAwait(true);
             }
             return (null, error);
@@ -3392,10 +3434,14 @@ namespace SoulLink.Controls
         /// 画面连上后投送注入代理。
         /// 注意：这一步是**可选增强**——失败了画面照样能用（只是不能转视角），不阻塞连接。
         /// </summary>
-        private async Task BeginInputAsync(int sessionId, Account account)
+        private async Task BeginInputAsync(int sessionId, Account account, Func<bool>? canDeploy = null)
         {
-            if (AgentSync.InstallingComponents) return;
             if (!UsesLocalSession(account)) return;
+            if (AgentSync.InstallingComponents)
+            {
+                ReportRdpDeploymentFailure(account, sessionId, "投送引擎正在更新，请在更新完成后重试。");
+                return;
+            }
             // ★ 不能要求 InputAllowed（前台 + 可见）。
             //   多账号挂机时后台账号的 Console 不在 ViewportHost 里、也不是前台，
             //   InputAllowed 恒为 false，导致通道根本建不起来 → 监控层反复重试
@@ -3408,7 +3454,7 @@ namespace SoulLink.Controls
             //   而我花了很久才定位到是这个静默 return。
             if (!InjectEnabled)
             {
-                Debug("投送跳过：注入被禁用（会话 " + sessionId + "）");
+                ReportRdpDeploymentFailure(account, sessionId, "当前会话已禁用代理投送。");
                 return;
             }
             if (_disposed)
@@ -3461,15 +3507,16 @@ namespace SoulLink.Controls
                 // ★ 硬超时：DeployAsync 内部虽有 20 秒超时，
                 //   但异常路径下可能不返回，导致 _inputStartPending 永久为 1、
                 //   后续所有投送被永久静默挡掉（用户实测过这个症状）。
-                var core = BeginInputCore(sessionId, account);
+                var core = BeginInputCore(sessionId, account, canDeploy);
                 var finished = await Task.WhenAny(core, Task.Delay(45000));
                 if (finished != core)
-                    Debug("投送超时（45 秒未返回）会话 " + sessionId + "，强制释放标志");
+                    ReportRdpDeploymentFailure(account, sessionId, "等待投送结果超过 45 秒。");
                 else
                     await core;   // 传播内部异常
             }
             catch (Exception ex)
             {
+                ReportRdpDeploymentFailure(account, sessionId, "代理投送异常 · " + ex.GetType().Name);
                 Debug("投送异常：" + ex.Message);
             }
             finally
@@ -3486,7 +3533,7 @@ namespace SoulLink.Controls
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, byte>
             DeployingSessions = new System.Collections.Concurrent.ConcurrentDictionary<int, byte>();
 
-        private async Task BeginInputCore(int sessionId, Account account)
+        private async Task BeginInputCore(int sessionId, Account account, Func<bool>? canDeploy)
         {
             _traceSw = System.Diagnostics.Stopwatch.StartNew();
             RefreshUiCache();
@@ -3495,7 +3542,7 @@ namespace SoulLink.Controls
                 + " IsVisible=" + _uiVisibleCache + " IsConnected=" + IsConnected
                 + " 调用方=" + InputTrace.Caller());
             await StopInputAsync().ConfigureAwait(true);
-            if (!UsesLocalSession(account)) return;
+            if (!UsesLocalSession(account) || canDeploy?.Invoke() == false) return;
             int generation = System.Threading.Interlocked.Increment(ref _inputGeneration);
 
             // ★ 投送前清理该会话遗留的孤儿代理进程。
@@ -3527,8 +3574,7 @@ namespace SoulLink.Controls
                 if (!ok)
                 {
                     relay.Dispose();
-                    Debug("注入代理投送失败：" + msg);
-                    InputActivity?.Invoke(this, "注入不可用：" + msg);
+                    ReportRdpDeploymentFailure(account, sessionId, msg);
                     // ★ 2026-11-24 修「投送失败不反馈」：触发顶栏引擎重查（版本不符/服务异常会立刻显示真实态）
                     Services.AgentSync.RequestRecheck("投送失败：" + msg);
 
@@ -3600,7 +3646,7 @@ namespace SoulLink.Controls
             catch (Exception ex)
             {
                 Debug("建立输入通道异常：" + ex.Message);
-                InputActivity?.Invoke(this, "注入异常：" + ex.Message);
+                ReportRdpDeploymentFailure(account, sessionId, "建立代理通道异常 · " + ex.GetType().Name);
                 ScheduleInputRebuild("建立异常");
             }
             finally { System.Threading.Interlocked.Exchange(ref _inputStartPending, 0); }

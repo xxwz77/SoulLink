@@ -1117,6 +1117,12 @@ body:not(.viewonly) main{width:100%;max-width:1420px;min-height:calc(100dvh - va
 .workspace{display:grid;grid-template-columns:184px minmax(0,1fr);align-items:start;min-height:calc(100dvh - var(--workspace-header-height))}
 body.viewonly .workspace{display:flex;flex:1 1 0;flex-direction:column;min-height:0}
 body.viewonly :is(#workspaceNav,#workspaceAccount){display:none !important}
+body.viewonly #workspaceRoleButton{display:none !important}
+#workspaceRolePicker{width:min(560px,calc(100vw - 24px));max-height:min(680px,calc(100vh - 28px));overflow:auto}
+#workspaceRoleGroups section{margin-top:12px}
+#workspaceRoleGroups h3{margin:0 0 6px;color:var(--txt)}
+#workspaceRoleGroups a{display:block;padding:8px 12px;border-radius:7px;color:inherit}
+#workspaceRoleGroups a[aria-current]{background:var(--card)}
 #workspaceNav{position:sticky;top:var(--workspace-header-height);display:grid;align-content:start;gap:4px;
   min-height:calc(100dvh - var(--workspace-header-height));padding:18px 12px;background:var(--card);border-inline-end:1px solid var(--border)}
 #workspaceNav a{min-height:40px;display:flex;align-items:center;padding:7px 12px;border-radius:7px;color:var(--txt2);
@@ -1320,6 +1326,7 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
   <div id="invHeader" class="inv-head" hidden>
     <div class="inv-heading"><h1>背包管理</h1><div id="invScanMeta" class="inv-meta"></div></div>
     <div class="inv-controls">
+      <button id="invScanPicker" type="button" aria-haspopup="dialog" aria-controls="workspaceRolePicker">扫描档案</button>
       <label id="invProfileField" hidden>扫描档案<select id="invProfile"></select></label>
       <label id="invRecordField" hidden>扫描记录<select id="invRecord"></select></label>
       <button id="invRefresh" type="button">刷新</button>
@@ -1327,6 +1334,7 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
   </div>
   <div id="remoteSwitch" class="userswitch" style="display:none" aria-label="切换查看账号"></div>
   <div class="right">
+    <button class="hbtn" id="workspaceRoleButton" type="button" aria-haspopup="dialog" aria-controls="workspaceRolePicker" hidden>切换电脑与会话</button>
     <label id="workspaceAccount" hidden><span id="workspaceAccountLabel">当前账号</span> <select id="selectedAccount"></select></label>
     <!-- ★ 3.3.8：实时画面的操作全部移到顶栏。
          原来它们在画面下方单独占一整行，白吃掉可视高度（用户明确要求）。 -->
@@ -1457,7 +1465,8 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
   <a data-page="ledger">运行分析</a><a data-page="earnings">摩拉收益</a>
   <a data-page="miyoushe" hidden>米游社</a><a data-page="inventory">背包管理</a><a data-page="tasks">BGI 任务编辑</a>
   <a href="#/actions" data-page="actions">快捷动作</a>
-  <a href="#/updates" data-page="updates">BGI 更新</a>
+  <a href="#/automation" data-page="automation">自动化</a>
+  <a href="#/updates" data-page="updates">更新服务</a>
 <!-- DESKTOP_PLUGIN_NAV -->
   <a href="/api/remote/browser/" id="hostedDeviceSwitch" hidden>切换设备</a>
   <button type="button" id="workspaceNavRetry" hidden>重新加载导航账号</button>
@@ -1827,22 +1836,87 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
       </fieldset>
     </template>
   </section>
+  <section id="automationPage" hidden>
+    <div class="bgi-update-head">
+      <h1 class="workspace-title">自动化</h1>
+      <button class="hbtn" id="automationRefresh" type="button">刷新</button>
+      <button class="hbtn on" id="automationNew" type="button" hidden>新建</button>
+    </div>
+    <label class="quick-action-field">会话<select id="automationTarget"></select></label>
+    <p class="quick-action-result" id="automationStatus" role="status"></p>
+    <ul id="automationItems" class="quick-action-list"></ul>
+    <dialog id="automationDialog" class="quick-action-dialog" aria-labelledby="automationEditorTitle">
+      <h2 id="automationEditorTitle">编辑自动化</h2>
+      <form id="automationForm">
+        <label class="quick-action-field">名称<input id="automationName" maxlength="128" required></label>
+        <label class="quick-action-field"><input id="automationEnabled" type="checkbox">启用</label>
+        <label class="quick-action-field"><input id="automationPaused" type="checkbox">暂停</label>
+        <h3>节点</h3><div id="automationNodes"></div>
+        <label class="quick-action-field">节点类型<select id="automationNodeType"></select></label>
+        <button class="hbtn" id="automationAddNode" type="button">添加节点</button>
+        <h3>连线</h3><div id="automationEdges"></div>
+        <button class="hbtn" id="automationAddEdge" type="button">添加连线</button>
+        <div class="quick-action-buttons">
+          <button class="hbtn on" id="automationSave" type="submit">保存</button>
+          <button class="hbtn" id="automationClose" type="button">关闭</button>
+        </div>
+      </form>
+      <p id="automationEditorStatus" role="status"></p>
+    </dialog>
+    <dialog id="automationCopyDialog" class="quick-action-dialog" aria-labelledby="automationCopyTitle">
+      <h2 id="automationCopyTitle">复制自动化</h2>
+      <form id="automationCopyForm">
+        <label class="quick-action-field">目标会话<select id="automationCopyTarget" required></select></label>
+        <label class="quick-action-field" id="automationCopyConfirmField" hidden><input id="automationCopyConfirm" type="checkbox">确认重设多会话绑定</label>
+        <button class="hbtn on" type="submit">复制</button>
+        <button class="hbtn" type="button" id="automationCopyClose">关闭</button>
+      </form>
+      <p id="automationCopyStatus" role="status"></p>
+    </dialog>
+  </section>
   <section id="bgiUpdatesPage" hidden aria-labelledby="bgiUpdatesTitle">
     <div class="bgi-update-head">
-      <h1 class="workspace-title" id="bgiUpdatesTitle">BGI 更新</h1>
+      <h1 class="workspace-title" id="bgiUpdatesTitle">更新服务</h1>
       <button class="hbtn" id="bgiUpdateRefresh" type="button">刷新</button>
+    </div>
+    <div class="quick-action-buttons" role="group" aria-label="更新类型">
+      <button class="hbtn" type="button" id="bgiUpdateKindBgi" aria-pressed="true">BGI 更新</button>
+      <button class="hbtn" type="button" id="bgiUpdateKindRoutes" aria-pressed="false">路线更新</button>
     </div>
     <div class="bgi-update-card">
       <form id="bgiUpdateFields" class="bgi-update-fields" hidden>
         <label class="quick-action-field">目标会话<select id="bgiUpdateTarget" required></select></label>
-        <label class="quick-action-field">下载来源<select id="bgiUpdateSource" required></select></label>
+        <label class="quick-action-field" id="bgiUpdateSourceField">下载来源<select id="bgiUpdateSource" required></select></label>
         <div id="bgiManualEditor" hidden>
           <label class="quick-action-field">手动源地址<input id="bgiManualUrl" type="url" maxlength="2048" autocomplete="off" placeholder="HTTPS 安装包、清单或站点地址"></label>
           <button class="hbtn" id="bgiManualSave" type="button">保存地址</button>
         </div>
-        <label class="quick-action-field">更新包<select id="bgiUpdatePackage" required></select></label>
+        <label class="quick-action-field" id="bgiUpdatePackageField">更新包<select id="bgiUpdatePackage" required></select></label>
         <p class="bgi-update-note" id="bgiUpdateAfter"></p>
         <button class="hbtn on" id="bgiUpdateStart" type="submit">开始更新</button>
+      </form>
+      <form id="bgiUpdateOptions" class="bgi-update-fields" hidden>
+        <fieldset id="bgiUpdateAfterOptions">
+          <legend>更新后操作</legend>
+          <label class="quick-action-field">操作<select id="bgiAfterMode" data-update-setting="afterMode"></select></label>
+          <label class="quick-action-field" id="bgiAfterTaskField" hidden>任务<select id="bgiAfterTask" data-update-setting="taskName"></select></label>
+          <label class="quick-action-field"><input type="checkbox" data-update-setting="backupUser" data-shared>更新前备份 User 目录</label>
+          <label class="quick-action-field"><input type="checkbox" data-update-setting="deleteLocalPackage" data-shared>成功后删除本地安装包</label>
+          <label class="quick-action-field"><input type="checkbox" data-update-setting="deleteDownloadedPackage" data-shared>成功后删除下载包</label>
+        </fieldset>
+        <fieldset id="bgiRouteOptions" hidden>
+          <legend>路线更新设置</legend>
+          <label class="quick-action-field"><input type="checkbox" data-update-setting="routeEnabled">启用此会话的路线目录</label>
+          <label class="quick-action-field">路线包<select id="bgiRoutePackage" data-update-setting="routePackageId" data-shared></select></label>
+          <label class="quick-action-field"><input type="checkbox" data-update-setting="backupBeforeReplace" data-shared>替换前备份</label>
+          <label class="quick-action-field"><input type="checkbox" data-update-setting="rebuildRoutes" data-shared>重建采集路径组</label>
+          <label class="quick-action-field"><input type="checkbox" data-update-setting="scheduleEnabled" data-shared>定时更新</label>
+          <label class="quick-action-field">定时方式<select data-update-setting="scheduleMode" data-shared><option value="daily">每天</option><option value="interval">间隔</option></select></label>
+          <label class="quick-action-field">小时<input type="number" min="0" max="23" data-update-setting="hour" data-shared></label>
+          <label class="quick-action-field">分钟<input type="number" min="0" max="59" data-update-setting="minute" data-shared></label>
+          <label class="quick-action-field">间隔（小时）<input type="number" min="1" max="720" data-update-setting="intervalHours" data-shared></label>
+        </fieldset>
+        <button class="hbtn" id="bgiUpdateOptionsSave" type="submit">保存设置</button>
       </form>
       <p class="bgi-update-note" id="bgiUpdateStatus" role="status"></p>
       <div id="bgiUpdateJob" hidden>
@@ -1955,6 +2029,14 @@ body.task-workspace:not(.viewonly) main{display:flex;flex-direction:column;min-w
 <dialog id="mobileWorkbenchSwitcher" aria-labelledby="mobileWorkbenchSwitcherTitle">
   <h2 id="mobileWorkbenchSwitcherTitle">切换工作台页面</h2>
   <div id="mobileWorkbenchChoices"></div>
+</dialog>
+<dialog id="workspaceRolePicker" class="quick-action-dialog" aria-labelledby="workspaceRolePickerTitle">
+  <div class="quick-action-buttons">
+    <h2 id="workspaceRolePickerTitle">选择电脑和会话</h2>
+    <form method="dialog"><button class="hbtn" type="submit">关闭</button></form>
+  </div>
+  <p id="workspaceRolePickerStatus" role="status"></p>
+  <div id="workspaceRoleGroups"></div>
 </dialog>
 <script>
 const $ = id => document.getElementById(id);
@@ -2287,9 +2369,137 @@ function workspaceSessionUsers(data) {
     (!session.primarySession || workspaceModules.primarySessionRemote === true));
 }
 
+function workspaceDevicePath(device) {
+  return hostedRoot + 'devices/' + device + '/workspace/';
+}
+
+async function workspaceDirectoryJson(path, signal) {
+  const response = await fetch(path, {cache:'no-store', credentials:'same-origin', signal});
+  if (!response.ok) throw new Error('读取电脑列表失败（HTTP ' + response.status + '）');
+  return response.json();
+}
+
+async function workspaceParallel(items, count, run) {
+  const results = [];
+  for (let index = 0; index < items.length; index += count)
+    results.push(...await Promise.all(items.slice(index, index + count).map(run)));
+  return results;
+}
+
+function workspaceSavedAliases(account) {
+  const identity = account?.bindingName || account?.username?.toLowerCase();
+  if (!identity) return {};
+  try {
+    const profile = JSON.parse(localStorage.getItem('soullink-browser-home:v2:' + encodeURIComponent(identity)));
+    return profile?.aliases && typeof profile.aliases === 'object' ? profile.aliases : {};
+  } catch { return {}; }
+}
+
+function workspaceHostName(device, aliases) {
+  const alias = aliases[device.id];
+  if (typeof alias === 'string' && alias.trim()) return alias.trim().slice(0,80);
+  return typeof device.name === 'string' && device.name.trim() ? device.name.trim() : '电脑';
+}
+
+async function workspaceRoleDirectory(page, signal) {
+  let groups = [{device:hostedDevice, name:'当前电脑', roles:users}];
+  if (hostedDeviceRoot) {
+    const [directory, auth] = await Promise.all([
+      workspaceDirectoryJson(hostedRoot + 'devices', signal), workspaceDirectoryJson(hostedRoot + 'me', signal)
+    ]);
+    const aliases = workspaceSavedAliases(auth);
+    const available = (Array.isArray(directory.devices) ? directory.devices : []).filter(device =>
+      /^[a-f0-9]{32}$/i.test(device?.id || '') && device.online === true);
+    groups = (await workspaceParallel(available, 3, async device => {
+      try {
+        const result = await workspaceDirectoryJson(hostedRoot + 'devices/' + device.id + '/proxy/api/sessions',signal);
+        if (page === 'miyoushe' && !(result.modules?.miyoushe || result.modules?.hoyolab)) return null;
+        const roles = (Array.isArray(result.sessions) ? result.sessions : []).filter(role => role?.bound === true);
+        return {device:device.id, name:workspaceHostName(device, aliases), roles};
+      } catch (error) {
+        if (signal.aborted) throw error;
+        return null;
+      }
+    })).filter(Boolean);
+  }
+  for (const group of groups)
+    group.roles = group.roles.filter(role => typeof role.id === 'string' && role.id && (page === 'remote'
+      ? role.online === true && (hostedDeviceRoot ? role.videoEnabled === true : workspaceCanView(role)) : !role.primarySession));
+  return groups.filter(group => group.roles.length);
+}
+
+async function workspaceScanChoices(groups, signal) {
+  const rows = groups.flatMap(group => group.roles.map(role => ({group, role})));
+  const readProfile = async ({group, role}, profile) => {
+    const prefix = hostedDeviceRoot ? hostedRoot + 'devices/' + group.device + '/proxy' : '';
+    const query = new URLSearchParams({user:role.user});
+    if (profile) query.set('profile', profile);
+    try { return await workspaceDirectoryJson(prefix + '/api/bgi/inventory?' + query,signal); }
+    catch (error) { if (signal.aborted) throw error; return null; }
+  };
+  const inventories = await workspaceParallel(rows, 3, async item => ({item, result:await readProfile(item,'')}));
+  const profiles = inventories.flatMap(({item, result}) => (Array.isArray(result?.profiles) ? result.profiles : [])
+    .filter(profile => typeof profile.id === 'string' && profile.id)
+    .map(profile => ({item, profile, known:result.profile === profile.id ? result : null})));
+  return (await workspaceParallel(profiles, 3, async ({item, profile, known}) => {
+    const scoped = known || await readProfile(item, profile.id);
+    return scoped?.profile === profile.id && Array.isArray(scoped.records) && scoped.records.length ? {...item, profile} : null;
+  })).filter(Boolean);
+}
+
+function workspaceRoleUrl(page, group, role, profile) {
+  const query = new URLSearchParams();
+  if (profile) query.set('profile',profile);
+  if (page === 'updates' && bgiUpdates.kind === 'routes') query.set('kind','routes');
+  const hash = '#/' + page + '/' + encodeURIComponent(role.id) + (query.size ? '?' + query : '');
+  return hostedDeviceRoot && group.device !== hostedDevice ? workspaceDevicePath(group.device) + hash : workspaceHome + hash;
+}
+
+let workspaceRoleLoad = null;
+async function openWorkspaceRoles(page = workspacePage) {
+  if (!['remote','ledger','earnings','inventory','updates','actions','automation','miyoushe','mojan'].includes(page)) return;
+  const dialog = $('workspaceRolePicker');
+  workspaceRoleLoad?.abort();
+  const load = workspaceRoleLoad = new AbortController(), signal = load.signal;
+  $('workspaceRoleGroups').replaceChildren();
+  $('workspaceRolePickerTitle').textContent = page === 'inventory' ? '选择有数据的扫描档案' : '选择电脑和会话';
+  $('workspaceRolePickerStatus').textContent = '正在读取…';
+  if (!dialog.open) dialog.showModal();
+  try {
+    const directory = await workspaceRoleDirectory(page,signal);
+    const rows = page === 'inventory' ? await workspaceScanChoices(directory,signal)
+      : directory.flatMap(group => group.roles.map(role => ({group,role,profile:null})));
+    if (workspaceRoleLoad !== load || signal.aborted) return;
+    $('workspaceRolePickerStatus').textContent = rows.length ? '' : '没有可选会话。';
+    const groups = new Map();
+    for (const {group,role,profile} of rows) {
+      if (!groups.has(group.device)) {
+        const section = document.createElement('section');
+        const heading = document.createElement('h3');
+        heading.textContent = group.name;
+        section.append(heading);
+        groups.set(group.device, section);
+      }
+      const link = document.createElement('a');
+      link.href = workspaceRoleUrl(page,group,role,profile?.id);
+      link.textContent = [role.label || role.user, profile?.name].filter(Boolean).join(' · ');
+      if (group.device === hostedDevice && role.id === workspaceAccountId &&
+          (!profile || profile.id === inventory.data?.profile)) link.setAttribute('aria-current','true');
+      link.onclick = () => dialog.close();
+      groups.get(group.device).append(link);
+    }
+    $('workspaceRoleGroups').replaceChildren(...groups.values());
+  } catch (error) {
+    if (!signal.aborted) $('workspaceRolePickerStatus').textContent = error.message;
+  }
+}
+$('workspaceRolePicker').addEventListener('close', () => { workspaceRoleLoad?.abort(); workspaceRoleLoad = null; });
+$('workspaceRoleButton').onclick = () => openWorkspaceRoles();
+$('invScanPicker').onclick = () => openWorkspaceRoles('inventory');
+
 function workspaceUrl(page, user) {
   if (page === 'overview') return workspaceHome + '#/';
-  if (page === 'actions' || page === 'updates') {
+  if (['actions','updates','automation'].includes(page)) {
     const accountId = user?.id || workspaceAccountId;
     return workspaceHome + '#/' + page + (accountId ? '/' + encodeURIComponent(accountId) : '');
   }
@@ -2309,7 +2519,7 @@ function syncWorkspace(page, user, requestedId = '') {
   workspacePage = page;
   workspaceAccountId = user?.id || requestedId;
   document.body.dataset.workspacePage = page;
-  const tab = ['workbench', 'inventory', 'miyoushe', 'actions', 'updates'].includes(page) || desktopPluginPages.has(page)
+  const tab = ['workbench', 'inventory', 'miyoushe', 'actions', 'updates','automation'].includes(page) || desktopPluginPages.has(page)
     ? 'workbench' : page === 'settings' ? 'settings' : 'overview';
   $('mobileNav').querySelectorAll('[data-tab]').forEach(link => {
     if (link.dataset.tab === tab) link.setAttribute('aria-current', 'page');
@@ -2322,7 +2532,8 @@ function syncWorkspace(page, user, requestedId = '') {
     picker.innerHTML = options;
     picker.lastOptions = options;
   }
-  $('workspaceAccount').hidden = !user || page === 'actions' || page === 'updates';
+  $('workspaceAccount').hidden = !user || ['actions','updates','automation'].includes(page);
+  $('workspaceRoleButton').hidden = !hostedDeviceRoot || !['remote','ledger','earnings','updates','actions','automation','miyoushe','mojan'].includes(page);
   $('workspaceAccountLabel').textContent = '当前账号';
   picker.value = workspaceAccountId;
   $('workspaceNav').querySelectorAll('[data-page]').forEach(link => {
@@ -9901,6 +10112,231 @@ function wireMiyoushe(u, view, settings, current, trackSign) {
 const desktopPluginPages = new Map();
 /* DESKTOP_PLUGIN_SCRIPT */
 
+let automationView = null;
+async function automationRequest(path = '', body, signal) {
+  const options = {cache:'no-store',signal};
+  if (body !== undefined) Object.assign(options,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const response = await workspaceFetch('/api/workbench' + path,options);
+  const data = await response.json();
+  if (!response.ok || data?.ok !== true) throw new Error(data?.error || data?.message || '无法读取自动化');
+  return data;
+}
+const flowOption = (label,value) => new Option(label,value);
+function automationOwner(view) {
+  return view.catalog?.accounts.find(account => account.id === $('automationTarget').value);
+}
+function renderAutomationList(view) {
+  const account = automationOwner(view);
+  $('automationItems').replaceChildren(...(view.catalog?.automations || []).filter(item => item.accountId === account?.id).map(item => {
+    const row = document.createElement('li'), title = document.createElement('strong'), detail = document.createElement('p');
+    title.textContent = item.name;
+    detail.textContent = item.summary || '';
+    const edit = quickActionButton(account.canControl ? '编辑' : '查看',() => openAutomationEditor(view,item));
+    row.append(title,detail,edit);
+    if (account.canControl) row.append(
+      quickActionButton('运行',() => startAutomation(view,item)),
+      quickActionButton('复制',() => openAutomationCopy(view,item)));
+    return row;
+  }));
+  $('automationNew').hidden = account?.canControl !== true;
+}
+async function refreshAutomations() {
+  const view = automationView;
+  if (!view) return;
+  try {
+    const catalog = await automationRequest('',undefined,view.controller.signal);
+    if (view !== automationView) return;
+    const target = $('automationTarget'), id = target.value || view.requested;
+    view.catalog = catalog;
+    target.replaceChildren(...catalog.accounts.map(account => flowOption(account.name || account.id, account.id)));
+    if (catalog.accounts.some(account => account.id === id)) target.value = id;
+    renderAutomationList(view);
+  } catch (error) { if (view === automationView) $('automationStatus').textContent = error.message; }
+}
+function showAutomations(id) {
+  hideRemoteUi();
+  hideFuncPages();
+  document.body.classList.add('page-func');
+  document.title = '自动化 · SoulLink';
+  $('automationPage').hidden = false;
+  const controller = new AbortController();
+  automationView = {controller,requested:id,catalog:null,draft:null};
+  $('automationStatus').textContent = '';
+  $('automationTarget').replaceChildren();
+  syncGlobalNavigation('automation',id,controller.signal);
+  void refreshAutomations();
+}
+
+async function openAutomationEditor(view, item) {
+  const owner = automationOwner(view);
+  if (!owner || !item && !owner.canControl) return;
+  try {
+    const data = item ? await automationRequest('/item?' + new URLSearchParams({kind:'automation',id:item.id}),undefined,view.controller.signal)
+      : {item:{name:'',enabled:false,paused:false,nodes:[],edges:[]},revision:''};
+    if (view !== automationView) return;
+    view.draft = {id:item?.id || '', accountId:owner.id, writable:owner.canControl, ...data, flow:data.item};
+    $('automationName').value = data.item.name || '';
+    $('automationEnabled').checked = data.item.enabled === true;
+    $('automationPaused').checked = data.item.paused === true;
+    $('automationEditorStatus').textContent = '';
+    $('automationNodeType').replaceChildren(...view.catalog.nodeTypes.map(node => flowOption(node.name,node.id)));
+    for (const id of ['automationName','automationEnabled','automationPaused','automationNodeType','automationAddNode','automationAddEdge','automationSave'])
+      $(id).disabled = !owner.canControl;
+    renderAutomationDraft(view);
+    $('automationDialog').showModal();
+  } catch (error) { if (view === automationView) $('automationStatus').textContent = error.message; }
+}
+
+function flowField(label, field) {
+  const wrapper = document.createElement('label');
+  wrapper.className = 'quick-action-field';
+  wrapper.append(label,field);
+  return wrapper;
+}
+function renderAutomationDraft(view) {
+  const draft = view.draft, flow = draft.flow, definitions = new Map(view.catalog.nodeTypes.map(node => [node.id,node]));
+  const labelFor = (node,index) => (index + 1) + '. ' + (definitions.get(node.type)?.name || '未知节点');
+  $('automationNodes').replaceChildren(...flow.nodes.map((node,index) => {
+    const row = document.createElement('fieldset'), legend = document.createElement('legend');
+    legend.textContent = labelFor(node,index);
+    row.append(legend);
+    const definition = definitions.get(node.type);
+    for (const parameter of definition?.params || []) {
+      const encoded = node.params?.[parameter.key] ?? parameter.default ?? '';
+      const options = parameter.kind === 7 ? (parameter.options || []).map(value => {
+        const [label,key] = value.split('|'); return [label,key ?? label];
+      }) : parameter.kind === 3 ? view.catalog.actions.map(action => [action.name,action.id])
+        : parameter.kind === 4 ? [['当前会话',''],...view.catalog.accounts.map(account => [account.name,account.user])] : [];
+      const field = document.createElement(options.length ? 'select' : 'input');
+      if (options.length) {
+        if (!options.some(([,value]) => value === encoded)) options.unshift([encoded || '请选择',encoded]);
+        field.replaceChildren(...options.map(([label,value]) => flowOption(label,value)));
+      } else if (parameter.kind === 2) {
+        field.type = 'checkbox';
+        field.checked = encoded === '1' || encoded === 'true';
+      } else if (parameter.kind === 1) {
+        field.type = 'number'; field.step = 'any';
+      }
+      if (field.type !== 'checkbox') field.value = encoded;
+      field.disabled = !draft.writable;
+      field.required = parameter.required === true && field.type !== 'checkbox';
+      field.onchange = () => (node.params ??= {})[parameter.key] = field.type === 'checkbox' ? String(field.checked) : field.value;
+      row.append(flowField(parameter.label,field));
+    }
+    if (draft.writable) row.append(quickActionButton('删除节点',() => {
+      flow.nodes.splice(index,1);
+      flow.edges = flow.edges.filter(edge => edge.from !== node.id && edge.to !== node.id);
+      renderAutomationDraft(view);
+    }));
+    return row;
+  }));
+  $('automationEdges').replaceChildren(...flow.edges.map((edge,index) => {
+    const row = document.createElement('div');
+    for (const [label,key] of [['从','from'],['到','to']]) {
+      const select = document.createElement('select');
+      select.replaceChildren(...flow.nodes.map((node,nodeIndex) => flowOption(labelFor(node,nodeIndex),node.id)));
+      select.value = edge[key];
+      select.disabled = !draft.writable;
+      select.onchange = () => edge[key] = select.value;
+      row.append(flowField(label,select));
+    }
+    if (draft.writable) row.append(quickActionButton('删除连线',() => { flow.edges.splice(index,1); renderAutomationDraft(view); }));
+    return row;
+  }));
+  $('automationAddEdge').disabled = !draft.writable || flow.nodes.length < 2;
+}
+$('automationAddNode').onclick = () => {
+  const view = automationView, draft = view?.draft;
+  if (!draft?.writable) return;
+  const type = view.catalog.nodeTypes.find(node => node.id === Number($('automationNodeType').value));
+  if (!type) return;
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const id = [...bytes].map(value => value.toString(16).padStart(2,'0')).join('');
+  draft.flow.nodes.push({id,type:type.id,kind:type.kind,x:40,y:60 * draft.flow.nodes.length,logic:0,dayBoundaryHour:4,
+    negated:false,branchMode:0,params:Object.fromEntries((type.params || []).map(parameter => [parameter.key,parameter.default || '']))});
+  renderAutomationDraft(view);
+};
+$('automationAddEdge').onclick = () => {
+  const view = automationView, draft = view?.draft;
+  if (!draft?.writable || draft.flow.nodes.length < 2) return;
+  draft.flow.edges.push({from:draft.flow.nodes[0].id,to:draft.flow.nodes[1].id,branch:''});
+  renderAutomationDraft(view);
+};
+$('automationForm').onsubmit = async event => {
+  event.preventDefault();
+  const view = automationView, draft = view?.draft;
+  if (!draft?.writable || $('automationSave').disabled) return;
+  $('automationSave').disabled = true;
+  try {
+    const item = {...draft.flow,name:$('automationName').value.trim(),enabled:$('automationEnabled').checked,paused:$('automationPaused').checked};
+    const result = await automationRequest('/save',{kind:'automation',id:draft.id,accountId:draft.accountId,revision:draft.revision,item},view.controller.signal);
+    if (view !== automationView) return;
+    $('automationDialog').close();
+    $('automationStatus').textContent = result.message || '已保存';
+    void refreshAutomations();
+  } catch (error) { if (view === automationView) $('automationEditorStatus').textContent = error.message; }
+  finally { if (view === automationView) $('automationSave').disabled = false; }
+};
+async function openAutomationCopy(view,item) {
+  try {
+    const result = await automationRequest('/copy?' + new URLSearchParams({kind:'automation',id:item.id}),undefined,view.controller.signal);
+    if (view !== automationView) return;
+    const targets = (result.targets || []).filter(target => target.id !== item.accountId);
+    if (!targets.length) throw new Error('没有可复制到的会话');
+    view.copy = {item,result};
+    $('automationCopyTarget').replaceChildren(...targets.map(target => flowOption(target.name || target.label || target.id,target.id)));
+    $('automationCopyConfirm').checked = false;
+    $('automationCopyConfirmField').hidden = !result.multipleSessions;
+    $('automationCopyStatus').textContent = '';
+    $('automationCopyDialog').showModal();
+  } catch (error) { if (view === automationView) $('automationStatus').textContent = error.message; }
+}
+$('automationCopyForm').onsubmit = async event => {
+  event.preventDefault();
+  const view = automationView, draft = view?.copy;
+  if (!draft || draft.pending || draft.result.multipleSessions && !$('automationCopyConfirm').checked) return;
+  draft.pending = true;
+  try {
+    const reply = await automationRequest('/copy',{kind:'automation',id:draft.item.id,accountId:$('automationCopyTarget').value,
+      revision:draft.result.revision,confirmMultiple:draft.result.multipleSessions === true},view.controller.signal);
+    if (view !== automationView) return;
+    $('automationCopyDialog').close();
+    $('automationStatus').textContent = reply.message || '已复制';
+    void refreshAutomations();
+  } catch (error) { if (view === automationView) $('automationCopyStatus').textContent = error.message; }
+  finally { draft.pending = false; }
+};
+async function startAutomation(view,item) {
+  if (view.running || !window.confirm('运行「' + item.name + '」？')) return;
+  view.running = true;
+  const signal = view.controller.signal;
+  try {
+    let reply = await automationRequest('/run',{kind:'automation',id:item.id,accountId:item.accountId},signal);
+    const job = reply.runId;
+    while (view === automationView && reply.finished !== true && job) {
+      $('automationStatus').textContent = reply.message || '正在运行…';
+      await new Promise(resolve => setTimeout(resolve,1500));
+      if (signal.aborted) return;
+      reply = await automationRequest('/run?' + new URLSearchParams({id:job}),undefined,signal);
+    }
+    if (view === automationView) $('automationStatus').textContent =
+      [reply.message || '运行结束', ...(Array.isArray(reply.steps) ? reply.steps : [])].join(' · ');
+  } catch (error) { if (view === automationView) $('automationStatus').textContent = error.message; }
+  finally { view.running = false; }
+}
+$('automationRefresh').onclick = refreshAutomations;
+$('automationTarget').onchange = () => { if (automationView) renderAutomationList(automationView); };
+$('automationNew').onclick = () => { if (automationView) void openAutomationEditor(automationView,null); };
+$('automationClose').onclick = () => $('automationDialog').close();
+$('automationCopyClose').onclick = () => $('automationCopyDialog').close();
+desktopPluginPages.set('automation',{
+  show:showAutomations,
+  stop:() => { automationView?.controller.abort(); automationView = null;
+    for (const id of ['automationDialog','automationCopyDialog']) if ($(id).open) $(id).close(); },
+  hide:() => { $('automationPage').hidden = true; },
+  visibilityChanged:() => {}
+});
+
 // ── 总览（#/）────────────────────────────────────────────────
 function showOverview() {
   hideRemoteUi();
@@ -10504,27 +10940,90 @@ async function hostedBgiTrustRequest(path, {post, signal} = {}) {
 }
 
 const bgiTrust = createBgiTrustPanel($('bgiTrustPanel'), hostedBgiTrustRequest);
-const bgiUpdates = {scope:null, catalog:null, source:'local', load:0, loading:false, busy:false, job:null, timer:0};
+const bgiUpdates = {scope:null, catalog:null, kind:'bgi', source:'local', settings:null, load:0, loading:false, busy:false, job:null, timer:0};
 let manualSourceSettings = null;
 let manualSourceLoad = 0;
 
 async function loadManualSource() {
-  const serial = ++manualSourceLoad, scope = bgiUpdates.scope, accountId = $('bgiUpdateTarget').value;
+  const serial = ++manualSourceLoad, scope = bgiUpdates.scope, accountId = $('bgiUpdateTarget').value, kind = bgiUpdates.kind;
   manualSourceSettings = null;
+  bgiUpdates.settings = null;
   $('bgiManualEditor').hidden = true;
+  $('bgiUpdateOptions').hidden = true;
   $('bgiManualUrl').value = '';
-  if (!scope || bgiUpdates.source !== 'manual' ||
-      !bgiUpdates.catalog?.targets.some(t => t.accountId === accountId && t.canControl)) return;
+  if (!scope || !bgiUpdates.catalog?.targets.some(t => t.accountId === accountId)) return;
   try {
-    const {settings} = await bgiUpdateRequest('/settings', {query:{kind:'bgi',accountId},signal:scope.signal});
-    if (serial !== manualSourceLoad || scope !== bgiUpdates.scope || settings?.canEditManualSource !== true) return;
-    manualSourceSettings = {accountId, revision:settings.revision};
-    $('bgiManualUrl').value = settings.manualSourceUrl || '';
-    $('bgiManualEditor').hidden = false;
+    const {settings} = await bgiUpdateRequest('/settings', {query:{kind,accountId},signal:scope.signal});
+    if (serial !== manualSourceLoad || scope !== bgiUpdates.scope || !settings?.revision) return;
+    bgiUpdates.settings = {...settings, accountId, kind};
+    populateUpdateSettings();
+    if (kind === 'bgi' && bgiUpdates.source === 'manual' && settings.canEditManualSource === true) {
+      manualSourceSettings = {accountId, revision:settings.revision};
+      $('bgiManualUrl').value = settings.manualSourceUrl || '';
+      $('bgiManualEditor').hidden = false;
+    }
   } catch (error) {
     if (serial === manualSourceLoad && scope === bgiUpdates.scope) bgiUpdateNotice(error.message,true);
+  } finally {
+    if (serial === manualSourceLoad && scope === bgiUpdates.scope) renderBgiUpdateControls();
   }
 }
+
+function populateUpdateSettings() {
+  const settings = bgiUpdates.settings;
+  if (!settings) return;
+  const routes = settings.kind === 'routes';
+  $('bgiUpdateOptions').hidden = false;
+  $('bgiUpdateAfterOptions').hidden = routes;
+  $('bgiRouteOptions').hidden = !routes;
+  $('bgiAfterMode').replaceChildren(new Option('不启动','none'),
+    ...(settings.experimentalEnabled ? [new Option('恢复原任务（实验性）','resume')] : []),
+    new Option('启动一条龙','oneDragon'), new Option('启动配置组','group'));
+  $('bgiRoutePackage').replaceChildren(new Option('云端路线包',''), ...(settings.routePackages || []).map(item => new Option(item.name,item.id)));
+  for (const field of $('bgiUpdateOptions').querySelectorAll('[data-update-setting]')) {
+    const value = settings[field.dataset.updateSetting];
+    if (field.type === 'checkbox') field.checked = value === true;
+    else if (field !== $('bgiAfterTask')) field.value = value ?? '';
+  }
+  populateAfterUpdateTask(settings.taskName);
+}
+
+function populateAfterUpdateTask(selected = '') {
+  const mode = $('bgiAfterMode').value, settings = bgiUpdates.settings, field = $('bgiAfterTask');
+  const choices = mode === 'oneDragon' ? settings?.oneDragons : mode === 'group' ? settings?.groups : null;
+  $('bgiAfterTaskField').hidden = !choices;
+  field.replaceChildren(...(choices || []).map(task => new Option(task,task)));
+  if ((choices || []).includes(selected)) field.value = selected;
+}
+
+function changedUpdateOptions() {
+  const settings = bgiUpdates.settings, next = {};
+  if (!settings?.canEditTarget) return next;
+  for (const field of $('bgiUpdateOptions').querySelectorAll('[data-update-setting]')) {
+    if (field.disabled || field.closest('fieldset[hidden]') || field === $('bgiAfterTask') && $('bgiAfterTaskField').hidden) continue;
+    const key = field.dataset.updateSetting;
+    const value = field.type === 'checkbox' ? field.checked : field.type === 'number' ? field.valueAsNumber : field.value;
+    if (value !== (settings[key] ?? '')) next[key] = value;
+  }
+  return next;
+}
+
+$('bgiAfterMode').onchange = () => { populateAfterUpdateTask(); renderBgiUpdateControls(); };
+$('bgiUpdateOptions').oninput = () => renderBgiUpdateControls();
+$('bgiUpdateOptions').onsubmit = async event => {
+  event.preventDefault();
+  const settings = bgiUpdates.settings, scope = bgiUpdates.scope, changes = changedUpdateOptions();
+  if (!settings || !scope || !$('bgiUpdateOptions').reportValidity() || $('bgiUpdateOptionsSave').disabled || !Object.keys(changes).length) return;
+  bgiUpdates.busy = true;
+  renderBgiUpdateControls();
+  try {
+    await bgiUpdateRequest('/settings',{body:{kind:settings.kind, accountId:settings.accountId, revision:settings.revision, settings:changes},
+      signal:scope.signal});
+    if (scope === bgiUpdates.scope) await loadBgiUpdates();
+  } catch (error) {
+    if (scope === bgiUpdates.scope) bgiUpdateNotice(error.message,true);
+  } finally { bgiUpdates.busy = false; renderBgiUpdateControls(); }
+};
 
 $('bgiManualSave').onclick = async () => {
   const selected = manualSourceSettings, scope = bgiUpdates.scope;
@@ -10567,9 +11066,19 @@ function renderBgiUpdateControls() {
   const catalog = bgiUpdates.catalog;
   const target = catalog?.targets.find(account => account.accountId === $('bgiUpdateTarget').value);
   const disabled = !catalog || bgiUpdates.loading || bgiUpdates.busy || bgiUpdates.job?.running === true;
-  for (const id of ['bgiUpdateTarget', 'bgiUpdateSource', 'bgiUpdatePackage']) $(id).disabled = disabled;
+  const routes = bgiUpdates.kind === 'routes';
+  $('bgiUpdateTarget').disabled = disabled;
+  $('bgiUpdateSourceField').hidden = $('bgiUpdatePackageField').hidden = routes;
+  $('bgiUpdateSource').disabled = $('bgiUpdatePackage').disabled = disabled || routes;
   $('bgiManualSave').disabled = $('bgiManualUrl').disabled = disabled;
-  $('bgiUpdateStart').disabled = disabled || target?.canControl !== true || !$('bgiUpdatePackage').value;
+  for (const field of $('bgiUpdateOptions').querySelectorAll('[data-update-setting]')) {
+    const settings = bgiUpdates.settings;
+    field.disabled = disabled || settings?.canEditTarget !== true || field.hasAttribute('data-shared') && settings.canEditOptions !== true;
+  }
+  const dirty = Object.keys(changedUpdateOptions()).length > 0;
+  const needsTask = !routes && !$('bgiAfterTaskField').hidden && !$('bgiAfterTask').value;
+  $('bgiUpdateOptionsSave').disabled = disabled || !dirty || needsTask;
+  $('bgiUpdateStart').disabled = disabled || target?.canControl !== true || dirty || !routes && !$('bgiUpdatePackage').value;
   $('bgiUpdateAfter').textContent = target?.afterUpdate ? '更新后：' + target.afterUpdate : '';
   if (hostedDeviceRoot) {
     const enabled = catalog?.bgiTrustEnabled === true && catalog.bgiTrustDevice === hostedDevice;
@@ -10603,7 +11112,8 @@ async function loadBgiUpdates() {
   renderBgiUpdateControls();
   bgiUpdateNotice('正在读取电脑端更新设置…');
   try {
-    const catalog = await bgiUpdateRequest('', {query:{kind:'bgi', source:bgiUpdates.source}, signal:scope.signal});
+    const kind = bgiUpdates.kind;
+    const catalog = await bgiUpdateRequest('', {query:{kind, source:bgiUpdates.source}, signal:scope.signal});
     if (scope !== bgiUpdates.scope || load !== bgiUpdates.load) return;
     if (![catalog.targets, catalog.sources, catalog.packages].every(Array.isArray)) throw new Error('电脑端未返回完整更新设置。');
     const target = $('bgiUpdateTarget');
@@ -10667,12 +11177,16 @@ function scheduleBgiUpdateStatus() {
   }, 2000);
 }
 
-function showBgiUpdates(accountId) {
+function showBgiUpdates(accountId, kind = 'bgi') {
   hideRemoteUi();
   hideFuncPages();
   document.body.classList.add('page-func');
-  document.title = 'BGI 更新 · SoulLink';
+  bgiUpdates.kind = kind === 'routes' ? 'routes' : 'bgi';
+  $('bgiUpdateKindBgi').setAttribute('aria-pressed',String(bgiUpdates.kind === 'bgi'));
+  $('bgiUpdateKindRoutes').setAttribute('aria-pressed',String(bgiUpdates.kind === 'routes'));
+  document.title = '更新服务 · SoulLink';
   $('bgiUpdatesPage').hidden = false;
+  $('bgiUpdateTarget').replaceChildren();
   bgiUpdates.scope = new AbortController();
   syncGlobalNavigation('updates', accountId, bgiUpdates.scope.signal);
   if (hostedDeviceRoot) bgiTrust.open();
@@ -10695,6 +11209,8 @@ $('bgiUpdateRefresh').onclick = () => {
   void loadBgiUpdates();
   if (hostedDeviceRoot) void bgiTrust.reload();
 };
+$('bgiUpdateKindBgi').onclick = () => { if (bgiUpdates.kind !== 'bgi') location.hash = '#/updates/' + encodeURIComponent($('bgiUpdateTarget').value); };
+$('bgiUpdateKindRoutes').onclick = () => { if (bgiUpdates.kind !== 'routes') location.hash = '#/updates/' + encodeURIComponent($('bgiUpdateTarget').value) + '?kind=routes'; };
 $('bgiUpdateTarget').onchange = () => { renderBgiUpdateControls(); void loadManualSource(); };
 $('bgiUpdatePackage').onchange = renderBgiUpdateControls;
 $('bgiUpdateSource').onchange = () => {
@@ -10707,15 +11223,15 @@ $('bgiUpdateSource').onchange = () => {
 $('bgiUpdateFields').onsubmit = async event => {
   event.preventDefault();
   if ($('bgiUpdateStart').disabled || !bgiUpdates.scope) return;
-  const accountId = $('bgiUpdateTarget').value, packageId = $('bgiUpdatePackage').value;
+  const kind = bgiUpdates.kind, accountId = $('bgiUpdateTarget').value, packageId = $('bgiUpdatePackage').value;
   const account = $('bgiUpdateTarget').selectedOptions[0]?.textContent;
   const pack = $('bgiUpdatePackage').selectedOptions[0]?.textContent;
-  if (!window.confirm('为「' + account + '」安装「' + pack + '」？')) return;
+  if (!window.confirm(kind === 'routes' ? '更新「' + account + '」的路线？' : '为「' + account + '」安装「' + pack + '」？')) return;
   bgiUpdates.busy = true;
   bgiUpdateNotice('正在提交更新请求…');
   renderBgiUpdateJob();
   try {
-    bgiUpdates.job = {...await bgiUpdateRequest('/run', {body:{kind:'bgi', accountId, packageId}}), accountId};
+    bgiUpdates.job = {...await bgiUpdateRequest('/run', {body:{kind, accountId, ...(kind === 'bgi' ? {packageId} : {})}}), accountId};
     if (bgiUpdates.scope) bgiUpdateNotice();
   } catch (error) {
     if (bgiUpdates.scope) bgiUpdateNotice(error.message, true);
@@ -10727,7 +11243,7 @@ $('bgiUpdateFields').onsubmit = async event => {
 };
 $('bgiUpdateCancel').onclick = async () => {
   const job = bgiUpdates.job;
-  if (!job?.running || job.canCancel === false || bgiUpdates.busy || !window.confirm('取消当前 BGI 更新？')) return;
+  if (!job?.running || job.canCancel === false || bgiUpdates.busy || !window.confirm('取消当前更新？')) return;
   bgiUpdates.busy = true;
   renderBgiUpdateJob();
   try {
@@ -11062,7 +11578,7 @@ const inventoryCardObserver = new IntersectionObserver(entries => {
   fitInventoryNumbers(entering);
 });
 
-async function showInventory(id) {
+async function showInventory(id, requestedProfile = '') {
   const hash = location.hash;
   try { await ensureSessions(); }
   catch { if (location.hash === hash) showOverview(); return; }
@@ -11090,10 +11606,10 @@ async function showInventory(id) {
   $('invFoodKind').value = preferences.foodKind;
   $('invStock').value = preferences.stock;
   $('invSort').value = preferences.sort;
-  await reloadInventory('', '', true);
+  await reloadInventory(requestedProfile, '', true);
 }
 
-function inventoryPreferencesKey(user) { return 'soullink-inventory-preferences:' + user.id; }
+function inventoryPreferencesKey(user) { return 'soullink-inventory-preferences:' + (hostedDevice ? hostedDevice + ':' : '') + user.id; }
 
 function readInventoryPreferences(user) {
   let saved;
@@ -11164,7 +11680,7 @@ async function reloadInventory(profile, record, initial = false) {
       : '';
     invSetOptions('invProfile', (data.profiles || []).map(p => [p.id,p.name]), data.profile);
     invSetOptions('invRecord', (data.records || []).map(r => [r.id, invDate(r.scannedAt || r.modifiedAt)]), data.record?.id);
-    $('invProfileField').hidden = (data.profiles || []).length < 2;
+    $('invProfileField').hidden = true;
     $('invRecordField').hidden = (data.records || []).length < 2;
     $('invRetention').value = data.retention || '1y';
     $('invRetention').disabled = !data.canChangeRetention || !workspaceCanWrite(inventory.user);
@@ -11757,6 +12273,7 @@ mobileWorkspace.addEventListener('change', () => {
 function route() {
   if (!directTargetVerified) return;
   if (mobileWorkbenchSwitcher.open) mobileWorkbenchSwitcher.close();
+  if ($('workspaceRolePicker').open) $('workspaceRolePicker').close();
   $('workspaceNavRetry').hidden = true;
   if (taskWorkspace) { showTaskEditor(); return; }
   stopHostedStatus();
@@ -11786,17 +12303,22 @@ function route() {
   stopLive();                              // 任何路由切换先停流
   document.body.classList.remove('viewonly', 'page-func', 'hosted-view-only');
   document.documentElement.classList.remove('viewonly-root');
-  const parts = (location.hash || '').replace(/^#\/?/, '').split('/').filter(Boolean);
+  const hash = (location.hash || '').replace(/^#\/?/, '');
+  const queryOffset = hash.indexOf('?');
+  const query = new URLSearchParams(queryOffset < 0 ? '' : hash.slice(queryOffset + 1));
+  const parts = (queryOffset < 0 ? hash : hash.slice(0,queryOffset)).split('/').filter(Boolean);
   const page = parts[0] || '';
-  const id = parts.length > 1 ? decodeURIComponent(parts.slice(1).join('/')) : '';
+  let id = '';
+  try { id = parts.length > 1 ? decodeURIComponent(parts.slice(1).join('/')) : ''; }
+  catch { showOverview(); return; }
   if (page === 'remote' && id) { showRemote(id); return; }
-  if (page === 'ledger') { showLedger(decodeURIComponent((parts[1] || '').split('?')[0])); return; }
+  if (page === 'ledger') { showLedger(id); return; }
   if (page === 'earnings') { showEarnings(id); return; }
   if (page === 'miyoushe') { showMiyoushe(id); return; }
   if (page === 'actions') { showQuickActions(id); return; }
-  if (page === 'updates') { showBgiUpdates(id); return; }
+  if (page === 'updates') { showBgiUpdates(id,query.get('kind')); return; }
   if (desktopPluginPages.has(page)) { desktopPluginPages.get(page).show(id); return; }
-  if (page === 'inventory') { showInventory(id); return; }
+  if (page === 'inventory') { showInventory(id,query.get('profile') || ''); return; }
   if (page === 'workbench' || page === 'settings') { showMobileSection(page); return; }
   showOverview();
 }

@@ -27,7 +27,7 @@ internal static class LanAgentHost
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
     private sealed record Command(string Id, string Action, string Exe, string Arguments, string? RdpHost = null,
-        string? WindowsUser = null, string? LaunchMode = null);
+        string? WindowsUser = null, string? LaunchMode = null, bool RequireBgiForeground = false);
     private sealed class Pending(Command command, Func<bool> authorized)
     {
         internal readonly Command Command = command;
@@ -40,6 +40,7 @@ internal static class LanAgentHost
     {
         internal long LastPoll;
         internal long LastSelfLogoffPoll;
+        internal long LastBgiForegroundPoll;
         internal long LastCheckUtcTicks;
         internal Pending? Pending;
         internal TaskCompletionSource Wake = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -220,8 +221,15 @@ internal static class LanAgentHost
         bool launches = action.Kind is ActionKind.Launch or ActionKind.Restart;
         if (launches && action.LaunchMode != ProgramLaunchMode.Explorer)
             return ExecResult.Fail("配对设备目前只支持原有的 EXE 启动方式，隐藏 BAT 仅适用于本机。");
-        var pending = new Pending(new(Guid.NewGuid().ToString("N"), kind, (action.ExePath ?? "").Trim().Trim('"'), action.Arguments ?? "",
-            LaunchMode: launches ? nameof(ProgramLaunchMode.Explorer) : null), Authorized);
+        string executable = (action.ExePath ?? "").Trim().Trim('"');
+        bool foreground = launches && string.Equals(Path.GetFileName(executable), "BetterGI.exe", StringComparison.OrdinalIgnoreCase);
+        if (launches && BgiTaskArguments.HasTaskSwitch(action.Arguments) && (!foreground || !BgiTaskArguments.StartsTask(action.Arguments)))
+            return ExecResult.Fail("BetterGI 任务需要配对设备中的实际 BetterGI.exe 及已授权的一条龙或配置组参数。");
+        long lastBgiPoll = Volatile.Read(ref c.LastBgiForegroundPoll);
+        if (foreground && (lastBgiPoll == 0 || Environment.TickCount64 - lastBgiPoll >= 45_000))
+            return ExecResult.Fail("B 端代理需要更新后才能启动并确认 BetterGI 前台窗口。");
+        var pending = new Pending(new(Guid.NewGuid().ToString("N"), kind, executable, action.Arguments ?? "",
+            LaunchMode: launches ? nameof(ProgramLaunchMode.Explorer) : null, RequireBgiForeground: foreground), Authorized);
         var result = await DispatchAsync(c, pending, ct).ConfigureAwait(false);
         if (launches && result.Ok) result.Message += " 配对设备使用原有的 EXE 启动方式。";
         return result;
@@ -264,12 +272,14 @@ internal static class LanAgentHost
         finally { lock (c) { if (ReferenceEquals(c.Pending, pending)) c.Pending = null; } }
     }
 
-    internal static async Task<object> PollAsync(Account account, string token, CancellationToken ct, bool supportsSelfLogoff = false)
+    internal static async Task<object> PollAsync(Account account, string token, CancellationToken ct,
+        bool supportsSelfLogoff = false, bool supportsBgiForeground = false)
     {
         var c = Channels.GetOrAdd(account.Id, _ => new Channel());
         long now = Environment.TickCount64;
         Volatile.Write(ref c.LastPoll, now);
         if (supportsSelfLogoff) Volatile.Write(ref c.LastSelfLogoffPoll, now);
+        if (supportsBgiForeground) Volatile.Write(ref c.LastBgiForegroundPoll, now);
         Task wake;
         lock (c)
         {
@@ -291,7 +301,8 @@ internal static class LanAgentHost
             }
             return new { command };
         }
-        bool Supports(Pending pending) => pending.Command.Action != RdpSessionOperation.SelfLogoffCapability || supportsSelfLogoff;
+        bool Supports(Pending pending) => (!pending.Command.RequireBgiForeground || supportsBgiForeground) &&
+            (pending.Command.Action != RdpSessionOperation.SelfLogoffCapability || supportsSelfLogoff);
     }
 
     internal static bool AuthorizeSelfLogoff(Account account, string token, string id)

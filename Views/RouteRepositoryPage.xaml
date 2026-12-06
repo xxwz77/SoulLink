@@ -16,20 +16,31 @@
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
-            <DockPanel Margin="0,0,0,9">
-                <WrapPanel DockPanel.Dock="Right">
-                    <Button x:Name="RefreshButton" Content="刷新仓库" Style="{StaticResource GhostButton}"
-                            Margin="0,0,8,0" Click="Refresh_Click" />
-                    <WrapPanel x:Name="UploadActions" Visibility="Collapsed">
-                        <Button x:Name="UploadZipButton" Content="上传 ZIP" Style="{StaticResource GhostButton}" Margin="0,0,8,0" Click="UploadZip_Click" />
-                        <Button Content="上传文件夹" Style="{StaticResource GhostButton}" Click="UploadFolder_Click" />
-                        <Button x:Name="DeleteRoutesButton" Content="删除路线" Style="{StaticResource DangerButton}"
-                                Margin="8,0,0,0" Visibility="Collapsed" Click="DeleteRoutes_Click" />
+            <StackPanel Margin="0,0,0,9">
+                <DockPanel Margin="0,0,0,8">
+                    <WrapPanel DockPanel.Dock="Right">
+                        <Button x:Name="RefreshButton" Content="刷新仓库" Style="{StaticResource GhostButton}"
+                                Margin="0,0,8,0" Click="Refresh_Click" />
+                        <WrapPanel x:Name="UploadActions" Visibility="Collapsed">
+                            <Button x:Name="UploadZipButton" Content="上传 ZIP" Style="{StaticResource GhostButton}" Margin="0,0,8,0" Click="UploadZip_Click" />
+                            <Button Content="上传文件夹" Style="{StaticResource GhostButton}" Click="UploadFolder_Click" />
+                            <Button x:Name="DeleteRoutesButton" Content="删除路线" Style="{StaticResource DangerButton}"
+                                    Margin="8,0,0,0" Visibility="Collapsed" Click="DeleteRoutes_Click" />
+                        </WrapPanel>
                     </WrapPanel>
+                    <TextBlock x:Name="StatusText" Margin="0,0,8,0" Style="{StaticResource Caption}"
+                               VerticalAlignment="Center" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+                </DockPanel>
+                <WrapPanel>
+                    <TextBlock x:Name="TargetLabel" Text="BetterGI 会话" Style="{StaticResource Label}"
+                               VerticalAlignment="Center" Margin="0,0,8,0" />
+                    <ComboBox x:Name="TargetList" MinWidth="180" MaxWidth="420" DisplayMemberPath="Name" SelectedValuePath="Key"
+                              AutomationProperties.LabeledBy="{Binding ElementName=TargetLabel}"
+                              SelectionChanged="TargetList_SelectionChanged" />
                 </WrapPanel>
-                <TextBlock x:Name="StatusText" Margin="0,0,8,0" Style="{StaticResource Caption}"
-                           VerticalAlignment="Center" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
-            </DockPanel>
+                <TextBlock x:Name="NoTargetText" Text="请先为会话配置 BetterGI。" Style="{StaticResource Caption}"
+                           TextWrapping="Wrap" Margin="0,5,0,0" Visibility="Collapsed" />
+            </StackPanel>
 
             <Grid Grid.Row="1">
                 <Grid.ColumnDefinitions>
@@ -47,7 +58,7 @@
                                     <Button x:Name="ClearSelectionButton" Content="清空" Padding="8,4" Style="{StaticResource GhostButton}"
                                             Click="ClearSelection_Click" />
                                 </WrapPanel>
-                                <TextBlock x:Name="TreeLabel" Text="路线" Style="{StaticResource Label}" VerticalAlignment="Center" />
+                                <TextBlock x:Name="TreeLabel" Text="订阅路线文件夹" Style="{StaticResource Label}" VerticalAlignment="Center" />
                             </DockPanel>
                             <TextBlock x:Name="SelectionCount" Style="{StaticResource Caption}" TextWrapping="Wrap" />
                         </StackPanel>
@@ -68,8 +79,8 @@
                                 <HierarchicalDataTemplate ItemsSource="{Binding Children}">
                                     <DockPanel Margin="0,1,3,1">
                                         <CheckBox DockPanel.Dock="Left" IsChecked="{Binding Included, Mode=TwoWay}"
-                                                  IsEnabled="{Binding CanCheck}" Margin="0,0,5,0"
-                                                  AutomationProperties.Name="{Binding Name}" />
+                                                  Visibility="{Binding CheckVisibility}" IsEnabled="{Binding CanCheck}" Margin="0,0,5,0"
+                                                  AutomationProperties.Name="{Binding RelativePath}" />
                                         <TextBlock DockPanel.Dock="Right" Text="{Binding DateLabel}" Style="{StaticResource Caption}"
                                                    Margin="8,0,0,0" VerticalAlignment="Center" />
                                         <TextBlock Text="{Binding Name}" ToolTip="{Binding RelativePath}" VerticalAlignment="Center"
@@ -85,13 +96,7 @@
                     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                                   Focusable="False">
                         <StackPanel Margin="0,0,7,3">
-                            <TextBlock x:Name="TargetLabel" Text="更新目标" Style="{StaticResource Label}" Margin="0,0,0,4" />
-                            <ComboBox x:Name="TargetList" DisplayMemberPath="DisplayName" SelectedValuePath="Key"
-                                      AutomationProperties.LabeledBy="{Binding ElementName=TargetLabel}"
-                                      SelectionChanged="TargetList_SelectionChanged" />
-                            <TextBlock x:Name="NoTargetText" Text="请先为会话配置 BetterGI，或在「路线包更新」中添加目录。" Style="{StaticResource Caption}"
-                                       TextWrapping="Wrap" Margin="0,5,0,0" />
-                            <StackPanel x:Name="TargetFields" Margin="0,12,0,0" Visibility="Collapsed">
+                            <StackPanel x:Name="TargetFields" Visibility="Collapsed">
                                 <TextBlock x:Name="PathLabel" Text="路线保存目录" Style="{StaticResource Label}" Margin="0,0,0,4" />
                                 <DockPanel>
                                     <Button x:Name="BrowsePathButton" DockPanel.Dock="Right" Content="浏览" Padding="8,5"
@@ -99,14 +104,24 @@
                                     <TextBox x:Name="PathBox" Style="{StaticResource GlassTextBox}" Padding="6,4"
                                              AutomationProperties.LabeledBy="{Binding ElementName=PathLabel}" TextChanged="PathBox_TextChanged" />
                                 </DockPanel>
-                                <TextBlock x:Name="CollectorLabel" Text="CD 采集 4.0 及以上：更新后重建路径组"
-                                           Style="{StaticResource Label}" TextWrapping="Wrap" Margin="0,10,0,4" />
-                                <ComboBox x:Name="CollectorList" DisplayMemberPath="Name" SelectedValuePath="Id"
-                                          AutomationProperties.LabeledBy="{Binding ElementName=CollectorLabel}"
-                                          SelectionChanged="CollectorList_SelectionChanged" />
-                                <TextBlock x:Name="CollectorStatus" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,4,0,0" />
-                                <CheckBox x:Name="FollowAllCheck" Content="自动订阅新加入仓库的路线" Margin="0,9,0,0"
-                                          Checked="FollowAll_Changed" Unchecked="FollowAll_Changed" />
+                                <TextBlock x:Name="LegacyNotice" Text="已载入此目录的旧订阅。保存后归到当前会话。"
+                                           Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,4,0,0" Visibility="Collapsed" />
+                                <CheckBox x:Name="RebuildCollectorCheck" Margin="0,10,0,0"
+                                          Checked="RebuildCollector_Changed" Unchecked="RebuildCollector_Changed">
+                                    <TextBlock Text="使用 CD 采集 4.0 或以上版本" TextWrapping="Wrap" />
+                                </CheckBox>
+                                <StackPanel x:Name="CollectorFields" Margin="0,4,0,0" Visibility="Collapsed">
+                                    <TextBlock x:Name="CollectorStatus" Style="{StaticResource Caption}" TextWrapping="Wrap"
+                                               AutomationProperties.LiveSetting="Polite" />
+                                    <StackPanel x:Name="CollectorVersionFields" Margin="0,5,0,0" Visibility="Collapsed">
+                                        <TextBlock x:Name="CollectorLabel" Text="采集 JS 版本" Style="{StaticResource Label}" Margin="0,0,0,4" />
+                                        <ComboBox x:Name="CollectorList" DisplayMemberPath="Name" SelectedValuePath="Id"
+                                                  AutomationProperties.LabeledBy="{Binding ElementName=CollectorLabel}"
+                                                  SelectionChanged="CollectorList_SelectionChanged" />
+                                    </StackPanel>
+                                </StackPanel>
+                                <CheckBox x:Name="AutoUpdateCheck" Content="自动更新已勾选路线" Margin="0,9,0,0"
+                                          Checked="AutoUpdate_Changed" Unchecked="AutoUpdate_Changed" />
                                 <Button x:Name="SaveButton" Content="保存并应用" Style="{StaticResource PrimaryButton}"
                                         Margin="0,9,0,0" HorizontalAlignment="Left" Click="Save_Click" />
 

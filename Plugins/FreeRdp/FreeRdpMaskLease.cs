@@ -67,7 +67,8 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
     private Lease? _retiring;
     private long? _bindingDeadline;
 
-    internal void ObserveReady(bool presentedFrame) => role.ObserveReady(presentedFrame);
+    internal void ObserveReady(bool hasGraphics) => role.ObserveReady(hasGraphics);
+    internal RdpSessionOperation.Session? BoundLogin => role.BoundLogin;
 
     // Marker coordinates are relative to the RDP framebuffer, including on desktops with negative Windows coordinates.
     internal Status Update(bool requested, int sessionId, bool frontendOnly, RdpPauseMaskOptions style, out Marker? marker)

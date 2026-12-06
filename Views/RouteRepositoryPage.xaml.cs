@@ -19,15 +19,38 @@ public partial class RouteRepositoryPage : UserControl
         internal RouteRepositoryTarget Target { get; } = target;
         internal RouteRepositorySelection? Saved { get; set; } = saved;
         internal string Path { get; set; } = saved?.Path ?? target.DefaultPath;
+        private bool? _autoUpdate;
+        internal RouteRepositorySelection? Legacy { get; set; }
+        internal bool RebuildCollector { get; set; } = saved?.Collector != null;
         internal string? Collector { get; set; } = saved?.Collector;
-        internal bool FollowAll { get; set; } = saved?.FollowAll ?? false;
-        internal Dictionary<string, bool> Overrides { get; } = new(StringComparer.OrdinalIgnoreCase);
+        internal RouteRepositorySelection? Subscription => Saved ?? Legacy;
+        internal bool AutoUpdate
+        {
+            get => _autoUpdate ?? Subscription?.AutoUpdate ?? true;
+            set => _autoUpdate = value;
+        }
+        internal Dictionary<string, bool> FileChanges { get; } = new(StringComparer.OrdinalIgnoreCase);
+        internal Dictionary<string, bool> FolderChanges { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-        internal bool Includes(string path) => Overrides.TryGetValue(path, out bool include) ? include
-            : Saved?.Choices.TryGetValue(path, out var choice) == true ? choice.Include : FollowAll;
+        internal bool IncludesFile(string path) => FileChanges.TryGetValue(path, out bool selected)
+            ? selected : Subscription?.Choices.GetValueOrDefault(path)?.Include == true;
+
+        internal bool IncludesFolder(string path) => FolderChanges.TryGetValue(path, out bool selected)
+            ? selected : Subscription?.Folders?.Contains(path) == true;
+
+        internal HashSet<string> SelectedFolders()
+        {
+            var folders = new HashSet<string>(Subscription?.Folders ?? [], StringComparer.OrdinalIgnoreCase);
+            foreach (var (path, selected) in FolderChanges)
+            {
+                if (selected) folders.Add(path);
+                else folders.Remove(path);
+            }
+            return folders;
+        }
+
     }
 
-    private sealed record CollectorChoice(string? Id, string Name);
     private sealed record HistoryChoice(RouteRepositoryVersion Version)
     {
         public string Label => $"第 {Version.Number} 版 · {Version.PublishedAt.LocalDateTime:yyyy-MM-dd}";
@@ -66,8 +89,8 @@ public partial class RouteRepositoryPage : UserControl
         _lifetime = new CancellationTokenSource();
         RouteRepository.Changed += RepositoryChanged;
         ApplySnapshot();
-        if (_draft is { } draft && _collectorLoad == null && CollectorList.ItemsSource == null)
-            _ = LoadCollectorsAsync(draft, _lifetime.Token);
+        if (_draft?.RebuildCollector == true && _collectorLoad == null && CollectorList.ItemsSource == null)
+            RefreshCollectorOptions();
         if (_account != null) _ = RefreshAsync();
     }
 
@@ -113,7 +136,7 @@ public partial class RouteRepositoryPage : UserControl
         DeleteRoutesButton.Visibility = _catalog is { CanUpload: true, SupportsRouteDeletion: true }
             ? Visibility.Visible : Visibility.Collapsed;
 
-        var targets = RouteRepository.Targets();
+        var targets = RouteRepository.SessionTargets();
         if (TargetList.ItemsSource is not IReadOnlyList<RouteRepositoryTarget> previous || !previous.SequenceEqual(targets))
         {
             var selected = (TargetList.SelectedItem as RouteRepositoryTarget)?.Key;
@@ -175,7 +198,6 @@ public partial class RouteRepositoryPage : UserControl
 
     private void SetDraft(RouteRepositoryTarget? target)
     {
-        _collectorLoad?.Cancel();
         if (target == null) _draft = null;
         else if (!_drafts.TryGetValue(target.Key, out _draft) || _draft.Target != target)
             _drafts[target.Key] = _draft = new Draft(target, RouteRepository.Selection(target.Key));
@@ -183,14 +205,36 @@ public partial class RouteRepositoryPage : UserControl
         _rendering = true;
         TargetFields.Visibility = _draft == null ? Visibility.Collapsed : Visibility.Visible;
         PathBox.Text = _draft?.Path ?? "";
-        FollowAllCheck.IsChecked = _draft?.FollowAll == true;
-        CollectorList.ItemsSource = null;
-        CollectorStatus.Text = "";
+        RebuildCollectorCheck.IsChecked = _draft?.RebuildCollector == true;
+        _rendering = false;
+        UpdateLegacySelection(force: true);
+        RefreshCollectorOptions();
+        UpdateRollback();
+    }
+
+    private void UpdateLegacySelection(bool force = false)
+    {
+        var legacy = _draft is { Saved: null } draft ? RouteRepository.LegacySelection(draft.Path) : null;
+        if (!force && ReferenceEquals(_draft?.Legacy, legacy)) return;
+        if (_draft != null) _draft.Legacy = legacy;
+        LegacyNotice.Visibility = legacy != null ? Visibility.Visible : Visibility.Collapsed;
+        _rendering = true;
+        AutoUpdateCheck.IsChecked = _draft?.AutoUpdate == true;
         _rendering = false;
         ApplyDraftToTree();
-        UpdateRollback();
-        UpdateActions();
-        if (_draft is { } draft && _lifetime is { } lifetime) _ = LoadCollectorsAsync(draft, lifetime.Token);
+    }
+
+    private void RefreshCollectorOptions()
+    {
+        _collectorLoad?.Cancel();
+        _collectorLoad = null;
+        CollectorList.ItemsSource = null;
+        CollectorVersionFields.Visibility = Visibility.Collapsed;
+        CollectorFields.Visibility = _draft?.RebuildCollector == true ? Visibility.Visible : Visibility.Collapsed;
+        if (_draft is { RebuildCollector: true } draft && _lifetime is { } lifetime)
+            _ = LoadCollectorsAsync(draft, lifetime.Token);
+        else
+            UpdateActions();
     }
 
     private async Task LoadCollectorsAsync(Draft draft, CancellationToken token)
@@ -199,31 +243,31 @@ public partial class RouteRepositoryPage : UserControl
         _collectorLoad = load;
         CollectorStatus.Text = "正在查找采集 JS…";
         UpdateActions();
-        var choices = new List<CollectorChoice> { new(null, "不重建路径组") };
-        string message = "";
+        IReadOnlyList<CollectCdRouteSync.CollectorOption> choices = [];
+        string message = "路线更新完成后重建路径组。";
         try
         {
-            var options = await Task.Run(() => CollectCdRouteSync.ListOptions(draft.Target.CollectorRoot, load.Token), load.Token);
-            choices.AddRange(options.Select(option => new CollectorChoice(option.Id, option.Name)));
-            if (choices.Count == 1) message = "未找到可重建路径组的采集 JS，仍可更新到所填目录。";
+            choices = await Task.Run(() => CollectCdRouteSync.ListOptions(draft.Target.CollectorRoot, load.Token), load.Token);
+            if (choices.Count == 0) message = "此会话未找到可重建路径组的采集 JS。仅更新路线时请取消勾选。";
         }
-        catch (Exception) when (load.IsCancellationRequested) { }
-        catch (Exception) { message = "无法读取采集 JS。"; }
+        catch (OperationCanceledException) when (load.IsCancellationRequested) { }
+        catch (Exception) { message = "无法读取此会话的采集 JS。"; }
         finally
         {
             if (ReferenceEquals(_collectorLoad, load)) _collectorLoad = null;
         }
         if (load.IsCancellationRequested || !ReferenceEquals(_draft, draft)) return;
-        if (draft.Collector is { Length: > 0 } missing && choices.All(choice => choice.Id != missing))
-        {
-            choices.Add(new(missing, "已绑定的采集器当前不可用"));
-            message = message.Length > 0 ? message : "请选择可用的采集 JS，或选择不重建。";
-        }
+
+        var selected = choices.FirstOrDefault(choice => choice.Id == draft.Collector);
+        if (draft.Collector == null && choices.Count == 1) selected = choices[0];
         _rendering = true;
         CollectorList.ItemsSource = choices;
-        CollectorList.SelectedItem = choices.FirstOrDefault(choice => choice.Id == draft.Collector) ?? choices[0];
-        CollectorStatus.Text = message;
+        CollectorList.SelectedItem = selected;
+        CollectorVersionFields.Visibility = choices.Count > 1 || (choices.Count == 1 && selected == null)
+            ? Visibility.Visible : Visibility.Collapsed;
+        CollectorStatus.Text = choices.Count > 0 && selected == null ? "请选择要重建路径组的采集 JS。" : message;
         _rendering = false;
+        if (selected != null) draft.Collector = selected.Id;
         UpdateActions();
     }
 
@@ -236,20 +280,41 @@ public partial class RouteRepositoryPage : UserControl
     private void NodeChanged(RouteNode selected)
     {
         if (_draft is not { } draft) return;
-        foreach (var node in selected.Descendants().Where(node => node.Item != null))
-            draft.Overrides[node.RelativePath] = node.Included == true;
-        UpdateSelectionCount();
+        bool include = selected.Included;
+        if (selected.Item != null) draft.FileChanges[selected.RelativePath] = include;
+        else
+        {
+            draft.FolderChanges[selected.RelativePath] = include;
+            foreach (var node in selected.Descendants().Skip(1))
+            {
+                if (node.Item != null && draft.IncludesFile(node.RelativePath)) draft.FileChanges[node.RelativePath] = false;
+                if (node.Item == null && draft.IncludesFolder(node.RelativePath)) draft.FolderChanges[node.RelativePath] = false;
+            }
+        }
+        ApplyDraftToTree();
     }
 
-    private void SelectAll_Click(object sender, RoutedEventArgs e) => SetAllRoutes(true);
-    private void ClearSelection_Click(object sender, RoutedEventArgs e) => SetAllRoutes(false);
-
-    private void SetAllRoutes(bool include)
+    private void SelectAll_Click(object sender, RoutedEventArgs e)
     {
         if (_draft is not { } draft) return;
-        foreach (var root in _roots) root.SetBranch(include);
-        foreach (string route in _leaves.Keys) draft.Overrides[route] = include;
-        UpdateSelectionCount();
+        var currentFolders = draft.SelectedFolders();
+        foreach (var folder in _roots.SelectMany(root => root.Descendants()).Where(node => node.IsLeafFolder))
+        {
+            bool covered = false;
+            for (var parent = folder.Parent; parent != null && !covered; parent = parent.Parent)
+                covered = currentFolders.Contains(parent.RelativePath);
+            if (!covered) draft.FolderChanges[folder.RelativePath] = true;
+        }
+        ApplyDraftToTree();
+    }
+
+    private void ClearSelection_Click(object sender, RoutedEventArgs e)
+    {
+        if (_draft is not { } draft) return;
+        foreach (string folder in draft.SelectedFolders()) draft.FolderChanges[folder] = false;
+        foreach (string file in draft.FileChanges.Keys.Concat(draft.Subscription?.Choices.Keys.AsEnumerable() ?? []).Where(draft.IncludesFile).ToArray())
+            draft.FileChanges[file] = false;
+        ApplyDraftToTree();
     }
 
     private void UpdateSelectionCount()
@@ -257,7 +322,7 @@ public partial class RouteRepositoryPage : UserControl
         int count = _roots.Sum(root => root.SelectedCount);
         SelectionCount.Text = _catalog == null ? ""
             : _leaves.Count == 0 ? "仓库暂时没有路线。"
-            : _draft == null ? $"共 {_leaves.Count} 条路线。选择更新目标后可勾选。"
+            : _draft == null ? $"共 {_leaves.Count} 条路线。选择 BetterGI 会话后可勾选。"
             : $"已选 {count} / {_leaves.Count} 条路线";
     }
 
@@ -273,20 +338,30 @@ public partial class RouteRepositoryPage : UserControl
     {
         if (_rendering || _draft == null) return;
         _draft.Path = PathBox.Text;
+        if (_draft.Saved == null) UpdateLegacySelection();
         UpdateRollback();
         UpdateActions();
     }
 
-    private void CollectorList_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (!_rendering && _draft != null && CollectorList.SelectedItem is CollectorChoice choice) _draft.Collector = choice.Id;
-    }
-
-    private void FollowAll_Changed(object sender, RoutedEventArgs e)
+    private void RebuildCollector_Changed(object sender, RoutedEventArgs e)
     {
         if (_rendering || _draft is not { } draft) return;
-        foreach (var leaf in _leaves.Values) draft.Overrides[leaf.RelativePath] = leaf.Included == true;
-        draft.FollowAll = FollowAllCheck.IsChecked == true;
+        draft.RebuildCollector = RebuildCollectorCheck.IsChecked == true;
+        RefreshCollectorOptions();
+    }
+
+    private void CollectorList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_rendering || _draft is not { RebuildCollector: true } draft ||
+            CollectorList.SelectedItem is not CollectCdRouteSync.CollectorOption choice) return;
+        draft.Collector = choice.Id;
+        CollectorStatus.Text = "路线更新完成后重建路径组。";
+        UpdateActions();
+    }
+
+    private void AutoUpdate_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_rendering && _draft is { } draft) draft.AutoUpdate = AutoUpdateCheck.IsChecked == true;
     }
 
     private void RouteTree_SelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
@@ -340,7 +415,8 @@ public partial class RouteRepositoryPage : UserControl
         DeleteRoutesButton.IsEnabled = !_busy && RouteTree.SelectedItem is RouteNode;
         CollectorList.IsEnabled = !_busy && _collectorLoad == null;
         SaveButton.Content = _catalog == null ? "保存会话设置" : "保存并应用";
-        SaveButton.IsEnabled = !_busy && _draft is { Path.Length: > 0 } && _collectorLoad == null;
+        SaveButton.IsEnabled = !_busy && _draft is { Path.Length: > 0 } draft &&
+            (!draft.RebuildCollector || (_collectorLoad == null && CollectorList.SelectedItem != null));
         HistoryList.IsEnabled = !_busy && HistoryList.Items.Count > 0;
         RollbackButton.IsEnabled = !_busy && HistoryList.SelectedItem is HistoryChoice;
     }
@@ -357,14 +433,17 @@ public partial class RouteRepositoryPage : UserControl
     {
         if (_draft is not { } draft) return;
         bool apply = _catalog != null;
-        var selected = _leaves.Values.Where(node => node.Included == true).Select(node => node.RelativePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var displayed = _leaves.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var folders = draft.SelectedFolders();
+        var fileChanges = new Dictionary<string, bool>(draft.FileChanges, StringComparer.OrdinalIgnoreCase);
         await RunAsync(apply ? "正在保存会话订阅并更新路线…" : "正在保存会话设置…", async token =>
         {
-            var result = await RouteRepository.SaveAsync(draft.Target.Key, draft.Path, draft.Collector, draft.FollowAll, selected, displayed, token, apply);
+            string? collector = draft.RebuildCollector ? draft.Collector : null;
+            var result = await RouteRepository.SaveAsync(draft.Target.Key, draft.Path, collector, draft.AutoUpdate, folders, fileChanges, token, apply);
             token.ThrowIfCancellationRequested();
             draft.Saved = RouteRepository.Selection(draft.Target.Key);
-            draft.Overrides.Clear();
+            draft.FileChanges.Clear();
+            draft.FolderChanges.Clear();
+            UpdateLegacySelection(force: true);
             return apply ? ($"已保存订阅。更新 {result.Updated} 条，失败 {result.Failed} 条。", result.Failed > 0)
                 : ("已保存会话设置。", false);
         });
@@ -451,55 +530,62 @@ public partial class RouteRepositoryPage : UserControl
     private sealed class RouteNode(string name, string path, RouteRepositoryItem? item, RouteNode? parent,
         Action<RouteNode> changed) : INotifyPropertyChanged
     {
-        private bool? _included = false;
+        private bool _included;
+        private Visibility _checkVisibility = Visibility.Collapsed;
+        private bool _canCheck;
         public string Name { get; } = name;
         public string RelativePath { get; } = path;
         public string DateLabel => _latest?.LocalDateTime.ToString("yyyy-MM-dd HH:mm") ?? "";
         public List<RouteNode> Children { get; } = [];
         public bool Expanded { get; set; }
-        public bool CanCheck { get; private set; }
-        internal RouteRepositoryItem? Item { get; } = item;
-        internal int SelectedCount { get; private set; }
+        public bool CanCheck => _canCheck;
+        public Visibility CheckVisibility => _checkVisibility;
         internal RouteNode? Parent { get; } = parent;
+        internal RouteRepositoryItem? Item { get; } = item;
+        internal bool IsLeafFolder => Item == null && Children.Count > 0 && Children.All(child => child.Item != null);
+        internal int SelectedCount { get; private set; }
         public event PropertyChangedEventHandler? PropertyChanged;
         private DateTimeOffset? _latest = item?.Versions.FirstOrDefault()?.PublishedAt;
 
-        public bool? Included
+        public bool Included
         {
             get => _included;
             set
             {
                 if (!CanCheck || _included == value) return;
-                bool include = value == true || _included == null;
-                SetBranch(include);
-                for (var folder = Parent; folder != null; folder = folder.Parent) folder.Aggregate();
+                _included = value;
                 changed(this);
             }
         }
 
-        internal void Reset(Draft? draft)
+        internal void Reset(Draft? draft, bool covered = false)
         {
-            bool enabled = draft != null;
-            if (enabled != CanCheck)
+            bool selected = Item == null ? draft?.IncludesFolder(RelativePath) == true
+                : draft?.IncludesFile(RelativePath) == true;
+            bool show = IsLeafFolder || selected;
+            bool canCheck = draft != null && show && !covered;
+            var visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            if (_canCheck != canCheck)
             {
-                CanCheck = enabled;
+                _canCheck = canCheck;
                 PropertyChanged?.Invoke(this, new(nameof(CanCheck)));
             }
-            if (Item != null) SetLeaf(draft?.Includes(RelativePath) == true);
-            else
+            if (_checkVisibility != visibility)
             {
-                foreach (var child in Children) child.Reset(draft);
-                Aggregate();
+                _checkVisibility = visibility;
+                PropertyChanged?.Invoke(this, new(nameof(CheckVisibility)));
             }
-        }
-
-        internal void SetBranch(bool include)
-        {
-            if (Item != null) SetLeaf(include);
+            bool include = selected || covered;
+            if (_included != include)
+            {
+                _included = include;
+                PropertyChanged?.Invoke(this, new(nameof(Included)));
+            }
+            if (Item != null) SelectedCount = include ? 1 : 0;
             else
             {
-                foreach (var child in Children) child.SetBranch(include);
-                Aggregate();
+                foreach (var child in Children) child.Reset(draft, include);
+                SelectedCount = Children.Sum(child => child.SelectedCount);
             }
         }
 
@@ -517,23 +603,5 @@ public partial class RouteRepositoryPage : UserControl
             return _latest;
         }
 
-        private void SetLeaf(bool value)
-        {
-            SelectedCount = value ? 1 : 0;
-            SetIncluded(value);
-        }
-
-        private void Aggregate()
-        {
-            SelectedCount = Children.Sum(child => child.SelectedCount);
-            SetIncluded(SelectedCount == 0 ? false : Children.All(child => child.Included == true) ? true : null);
-        }
-
-        private void SetIncluded(bool? value)
-        {
-            if (_included == value) return;
-            _included = value;
-            PropertyChanged?.Invoke(this, new(nameof(Included)));
-        }
     }
 }

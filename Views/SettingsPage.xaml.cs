@@ -684,7 +684,7 @@ namespace SoulLink.Views
         private void SettingsSection_Click(object sender, RoutedEventArgs e) =>
             ShowSettingsSection((RadioButton)sender);
 
-        private void ShowSettingsSection(RadioButton tab)
+        internal void ShowSettingsSection(RadioButton tab)
         {
             tab.IsChecked = true;
             GeneralPanel.Visibility = ReferenceEquals(tab, GeneralTab) ? Visibility.Visible : Visibility.Collapsed;

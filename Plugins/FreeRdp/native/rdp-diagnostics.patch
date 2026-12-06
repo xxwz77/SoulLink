@@ -1,0 +1,123 @@
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -826,6 +826,19 @@
+ 	SDL_CleanupTLS();
+ }
+ 
++// Keep native error codes before disconnect resets the FreeRDP context.
++static void logSoulLinkExit(rdpContext* context, const char* phase, int exitCode)
++{
++	if (exitCode == sdl::error::SUCCESS)
++		return;
++
++	const auto lastError = freerdp_get_last_error(context);
++	const auto errorInfo = freerdp_error_info(context->instance);
++	fprintf(stderr, "SOULLINK_RDP_EXIT phase=%s exit=%d last=0x%08" PRIX32 " info=0x%08" PRIX32 "\n",
++	        phase, exitCode, lastError, errorInfo);
++	fflush(stderr);
++}
++
+ int SdlContext::sdl_client_thread_connect(std::string& error_msg)
+ {
+ 	auto instance = context()->instance;
+@@ -890,6 +903,7 @@
+ 		getDialog().show(false);
+ 	}
+ 
++	logSoulLinkExit(context(), "connect", exit_code);
+ 	return exit_code;
+ }
+ 
+@@ -1006,6 +1020,7 @@
+ 		free(msg);
+ 	}
+ 
++	logSoulLinkExit(context(), "session", exit_code);
+ 	freerdp_disconnect(instance);
+ 
+ 	return exit_code;
+--- a/client/SDL/SDL3/sdl_soullink_video.cpp
++++ b/client/SDL/SDL3/sdl_soullink_video.cpp
+@@ -80,6 +80,21 @@
+ constexpr wchar_t RemoteMaskKindProperty[] = L"SoulLink.Dev.Rdp.RemoteMaskKind.v1";
+ constexpr wchar_t RemoteMaskPresentedProperty[] = L"SoulLink.Dev.Rdp.RemoteMaskPresented.v1";
+ constexpr wchar_t RemoteMaskProtocolProperty[] = L"SoulLink.Dev.Rdp.RemoteMaskProtocol.v1";
++constexpr wchar_t RemovalDiagnosticsProperty[] = L"SoulLink.Dev.Rdp.RemovalDiagnostics.v1";
++constexpr wchar_t RemovalFrameBaselineProperty[] = L"SoulLink.Dev.Rdp.RemovalFrameBaseline.v1";
++enum RemovalDiagnostic : uintptr_t
++{
++	RemovalObserved = 1,
++	RemovalConfirmed = 2,
++	RemovalTransportPaused = 4,
++	RemovalViewportHidden = 8,
++	RemovalNoDesktop = 16,
++	RemovalMarkerStillPresent = 32,
++	RemovalPresentRetry = 64,
++	RemovalNoNewUpdate = 128,
++	RemovalDrawHeld = 256,
++	RemovalWaitingForCommit = 512
++};
+ constexpr wchar_t RemoteMaskOptionsProperty[] = L"SoulLink.Dev.Rdp.RemoteMaskOptions.v1";
+ constexpr const wchar_t* WakeProperties[] = {
+ 	L"SoulLink.Dev.Rdp.WakePhase.v1", L"SoulLink.Dev.Rdp.WakeTrigger.v1",
+@@ -280,6 +295,8 @@
+ 	uintptr_t lastReceivedFrames = 0;
+ 	uintptr_t lastPresentedFrames = 0;
+ 	uintptr_t lastUploadedBytes = 0;
++	uintptr_t lastRemovalDiagnostics = 0;
++	uintptr_t lastRemovalFrameBaseline = 0;
+ 	Uint64 observedGeneration = 0;
+ 	Uint64 remoteMaskMarker = 0;
+ 	Uint64 uploadedMaskMarker = 0;
+@@ -679,6 +696,8 @@
+ 		RemovePropW(hwnd, StateProperty);
+ 		RemovePropW(hwnd, ReadyProperty);
+ 		RemovePropW(hwnd, FirstFrameProperty);
++		RemovePropW(hwnd, RemovalDiagnosticsProperty);
++		RemovePropW(hwnd, RemovalFrameBaselineProperty);
+ 		RemovePropW(hwnd, ReceivedFramesProperty);
+ 		RemovePropW(hwnd, PresentedFramesProperty);
+ 		RemovePropW(hwnd, UploadedBytesProperty);
+@@ -731,6 +750,7 @@
+ 		control.lastRemoteMaskPresented = 0;
+ 		control.lastViewportState = 0;
+ 		control.lastReceivedFrames = control.lastPresentedFrames = control.lastUploadedBytes = 0;
++		control.lastRemovalDiagnostics = control.lastRemovalFrameBaseline = 0;
+ 		control.dropPaint.store(false);
+ 		control.dirty.store(false);
+ 		control.refreshAllowed.store(false);
+@@ -2214,6 +2234,34 @@
+ 		control.reflow = false;
+ 	}
+ 
++	if (control.parent && control.awaitingMaskRemoval)
++	{
++		const bool removed = control.remoteMaskGate == RemoteMaskGate::Gone;
++		const auto latest = control.receivedFrames.load();
++		const auto baseline = control.receivedAtMaskRemoval;
++		const auto fresh = latest > baseline ? latest - baseline : 0;
++		uintptr_t diagnostics = RemovalObserved;
++		if (removed) diagnostics |= RemovalConfirmed;
++		if (control.pauseProtocol) diagnostics |= RemovalTransportPaused;
++		if (!viewerVisible || mask) diagnostics |= RemovalViewportHidden;
++		if (!window || !hasDesktop) diagnostics |= RemovalNoDesktop;
++		if (control.uploadedMaskMarker && control.uploadedReceived > baseline)
++			diagnostics |= RemovalMarkerStillPresent;
++		if (now < control.retryPresentAt) diagnostics |= RemovalPresentRetry;
++		if (!fresh) diagnostics |= RemovalNoNewUpdate;
++		if (stopped || preparingAway) diagnostics |= RemovalDrawHeld;
++		if (removed && fresh && control.uploadedReceived <= baseline)
++			diagnostics |= RemovalWaitingForCommit;
++		publishProperty(RemovalDiagnosticsProperty, diagnostics, control.lastRemovalDiagnostics);
++		publishProperty(RemovalFrameBaselineProperty, static_cast<uintptr_t>(baseline + 1), control.lastRemovalFrameBaseline);
++	}
++	else if (control.parent && control.lastRemovalDiagnostics)
++	{
++		RemovePropW(control.window, RemovalDiagnosticsProperty);
++		RemovePropW(control.window, RemovalFrameBaselineProperty);
++		control.lastRemovalDiagnostics = control.lastRemovalFrameBaseline = 0;
++	}
++
+ 	const auto status = control.awaitingMaskRemoval ? Display::RemovingMask
+ 	                  : control.pauseProtocol ? Display::ProtocolPaused
+ 	                  : mask ? Display::Masked

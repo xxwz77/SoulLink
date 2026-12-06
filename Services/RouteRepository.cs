@@ -18,16 +18,23 @@ internal sealed record RouteRepositoryItem(string Path, RouteRepositoryVersion[]
 internal sealed record RouteRepositoryCatalog(string Revision, bool CanUpload, RouteRepositoryItem[] Routes,
     bool SupportsMergedUpload = false, bool SupportsPathBundles = false, bool SupportsRouteDeletion = false);
 internal sealed record RouteRepositoryReference(string Path, string Sha256);
-internal sealed record RouteRepositoryTarget(string Key, string Name, string DefaultPath, string CollectorRoot)
-{
-    public string DisplayName => Key.StartsWith("path:", StringComparison.Ordinal) ? $"目录 · {Name}" : Name;
-}
+internal sealed record RouteRepositoryTarget(string Key, string Name, string DefaultPath, string CollectorRoot);
 internal sealed record RouteRepositoryChoice(bool Include, long Installed, long BlockedThrough = 0, long? Requested = null);
-internal sealed record RouteRepositorySelection(string Cloud, string Target, string Path, string? Collector, bool FollowAll,
-    Dictionary<string, RouteRepositoryChoice> Choices, bool CollectorPending = false)
+internal sealed record RouteRepositorySelection(string Cloud, string Target, string Path, string? Collector,
+    Dictionary<string, RouteRepositoryChoice> Choices, bool CollectorPending = false, bool? AutoUpdate = null,
+    HashSet<string>? Folders = null, string? FolderRevision = null)
 {
-    internal bool Includes(string path) => Choices.TryGetValue(path, out var choice) ? choice.Include : FollowAll;
-    internal bool Subscribed => FollowAll || Choices.Values.Any(choice => choice.Include);
+    internal bool Includes(string path)
+    {
+        if (Choices.TryGetValue(path, out var choice) && choice.Include) return true;
+        if (Folders is not { Count: > 0 }) return false;
+        for (int separator = path.LastIndexOf('/'); separator > 0; separator = path.LastIndexOf('/', separator - 1))
+            if (Folders.Contains(path[..separator])) return true;
+        return false;
+    }
+
+    internal bool Subscribed => Folders is { Count: > 0 } || Choices.Values.Any(choice => choice.Include);
+    internal bool UpdatesAutomatically => AutoUpdate != false && Subscribed;
 }
 internal sealed record RouteRepositoryResult(int Updated, int Failed);
 
@@ -160,13 +167,13 @@ internal static partial class RouteRepository
                     if (session == null) continue;
                     bool observePage;
                     lock (Sync) observePage = _pageActive;
-                    if (!observePage && ForCloud(session.Key).All(selection => !selection.Subscribed)) continue;
+                    if (!observePage && ForCloud(session.Key).All(selection => !selection.UpdatesAutomatically)) continue;
                     using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime, session.Lifetime);
                     await Operations.WaitAsync(linked.Token).ConfigureAwait(false);
                     try
                     {
                         var catalog = await LoadCatalogAsync(session, linked.Token).ConfigureAwait(false);
-                        await ApplyAsync(session, catalog, null, linked.Token).ConfigureAwait(false);
+                        await ApplyAsync(session, catalog, null, linked.Token, automatic: true).ConfigureAwait(false);
                     }
                     finally { Operations.Release(); }
                     Changed?.Invoke();
@@ -206,11 +213,10 @@ internal static partial class RouteRepository
         return key == null ? null : ForCloud(key).FirstOrDefault(selection => selection.Target == target);
     }
 
-    internal static IReadOnlyList<RouteRepositoryTarget> Targets()
+    internal static IReadOnlyList<RouteRepositoryTarget> SessionTargets()
     {
         var config = App.Config;
         var targets = new List<RouteRepositoryTarget>();
-        var defaults = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var account in AccountScope.Accounts(config))
         {
             if (AccountScope.IsLanAgentPaired(account)) continue;
@@ -221,9 +227,31 @@ internal static partial class RouteRepository
             if (root == null) continue;
             string path = Path.Combine(root, "User", "AutoPathing");
             targets.Add(new(account.Id, account.Caption, path, path));
-            defaults.Add(path);
         }
-        foreach (var previous in config.Settings.RouteUpdate.Targets ?? [])
+        return targets;
+    }
+
+    private static bool IsLegacyTarget(string key) => key.StartsWith("path:", StringComparison.Ordinal);
+
+    internal static RouteRepositorySelection? LegacySelection(string path)
+    {
+        path = path.Trim().Trim('"');
+        if (!Path.IsPathFullyQualified(path)) return null;
+        string? cloud = RemoteLink.GetRouteCloudSession()?.Key;
+        try
+        {
+            path = Path.GetFullPath(path);
+            return cloud == null ? null : ForCloud(cloud).FirstOrDefault(selection =>
+                IsLegacyTarget(selection.Target) && selection.Subscribed && SameLocation(selection.Path, path));
+        }
+        catch (ArgumentException) { return null; }
+    }
+
+    private static IReadOnlyList<RouteRepositoryTarget> Targets()
+    {
+        var targets = SessionTargets().ToList();
+        var defaults = targets.Select(target => target.DefaultPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var previous in App.Config.Settings.RouteUpdate.Targets ?? [])
         {
             string path = previous.Path.Trim().Trim('"');
             if (!Path.IsPathFullyQualified(path) || !defaults.Add(path)) continue;
@@ -247,7 +275,7 @@ internal static partial class RouteRepository
     private static HashSet<string> ScheduledTargets(RouteCloudSession session, IEnumerable<string> paths)
     {
         var roots = paths.Select(path => path.Trim().Trim('"')).Where(Path.IsPathFullyQualified).Select(Path.GetFullPath).ToArray();
-        return ForCloud(session.Key).Where(selection => selection.Subscribed &&
+        return ForCloud(session.Key).Where(selection => selection.UpdatesAutomatically &&
             roots.Any(root => LocationsOverlap(selection.Path, root))).Select(selection => selection.Target)
             .ToHashSet(StringComparer.Ordinal);
     }
@@ -261,44 +289,49 @@ internal static partial class RouteRepository
             var targets = ScheduledTargets(session, paths);
             if (targets.Count == 0) return new(0, 0);
             var catalog = await LoadCatalogAsync(session, ct).ConfigureAwait(false);
-            return await ApplyAsync(session, catalog, null, ct, scheduledTargets: targets).ConfigureAwait(false);
+            return await ApplyAsync(session, catalog, null, ct, scheduledTargets: targets, automatic: true).ConfigureAwait(false);
         }, cancellationToken);
 
-    internal static Task<RouteRepositoryResult> SaveAsync(string target, string path, string? collector, bool followAll,
-        IReadOnlySet<string> selectedPaths, IReadOnlySet<string> displayedPaths, CancellationToken cancellationToken,
+    internal static Task<RouteRepositoryResult> SaveAsync(string target, string path, string? collector, bool autoUpdate,
+        HashSet<string> folders, IReadOnlyDictionary<string, bool> fileChanges, CancellationToken cancellationToken,
         bool apply = true)
         => RunAsync(async (session, ct) =>
         {
-            var targetModel = Targets().FirstOrDefault(item => item.Key == target)
+            var targetModel = SessionTargets().FirstOrDefault(item => item.Key == target)
                 ?? throw new InvalidOperationException("找不到所选会话。");
             path = NormalizeRoot(path);
+            if (folders.Count > MaxRoutes || folders.Any(folder => string.IsNullOrEmpty(folder) || !SafeRelativePath(folder + "/.json")))
+                throw new InvalidDataException("订阅的文件夹路径无效。");
             if (!string.IsNullOrEmpty(collector))
                 CollectCdRouteSync.Resolve(targetModel.CollectorRoot, ct, collector);
             var settings = ForCloud(session.Key);
+            var legacy = settings.Where(selection => IsLegacyTarget(selection.Target) && SameLocation(selection.Path, path))
+                .Select(selection => selection.Target).ToHashSet(StringComparer.Ordinal);
             var current = settings.FirstOrDefault(selection => selection.Target == target);
-            if ((selectedPaths.Count > 0 || followAll || current?.Subscribed == true) && settings.Any(selection => selection.Target != target &&
-                    selection.Subscribed && LocationsOverlap(selection.Path, path)))
-                throw new InvalidOperationException("此目录已被另一会话订阅，请为会话选择独立的路线目录。");
+            if (current == null || !SameLocation(current.Path, path))
+                current = settings.FirstOrDefault(selection => legacy.Contains(selection.Target)) ?? current;
             bool sameRoot = current != null && SameLocation(current.Path, path);
             var choices = current == null
                 ? new Dictionary<string, RouteRepositoryChoice>(StringComparer.OrdinalIgnoreCase)
                 : new(current.Choices, StringComparer.OrdinalIgnoreCase);
-            foreach (string route in displayedPaths)
-            {
-                bool include = selectedPaths.Contains(route);
-                var old = choices.GetValueOrDefault(route);
-                if (old == null && !include && !followAll) continue;
-                choices[route] = new(include, sameRoot ? old?.Installed ?? 0 : 0,
-                    sameRoot ? old?.BlockedThrough ?? 0 : 0, sameRoot ? old?.Requested : null);
-            }
             if (!sameRoot)
-                foreach (string route in choices.Keys.Except(displayedPaths, StringComparer.OrdinalIgnoreCase).ToArray())
+                foreach (var (route, choice) in choices.ToArray())
                 {
-                    if (!apply) choices[route] = new(choices[route].Include, 0);
+                    if (choice.Include) choices[route] = new(true, 0);
                     else choices.Remove(route);
                 }
-            Store(new(session.Key, target, path, collector, followAll, choices, collector != null && sameRoot &&
-                current?.CollectorPending == true));
+            foreach (var (route, include) in fileChanges)
+            {
+                if (choices.TryGetValue(route, out var old)) choices[route] = old with { Include = include };
+                else if (include) choices[route] = new(true, 0);
+            }
+            var next = new RouteRepositorySelection(session.Key, target, path, collector, choices,
+                collector != null && sameRoot && current?.Target == target && current.Collector == collector && current.CollectorPending,
+                autoUpdate, folders, sameRoot && current?.Folders?.SetEquals(folders) == true ? current.FolderRevision : null);
+            if (next.Subscribed && settings.Any(selection => selection.Target != target && !legacy.Contains(selection.Target) &&
+                    selection.Subscribed && LocationsOverlap(selection.Path, path)))
+                throw new InvalidOperationException("此目录已被另一会话订阅，请为会话选择独立的路线目录。");
+            Store(next, legacy);
             if (!apply) return new(0, 0);
             var catalog = await LoadCatalogAsync(session, ct).ConfigureAwait(false);
             return await ApplyAsync(session, catalog, target, ct).ConfigureAwait(false);
@@ -315,7 +348,7 @@ internal static partial class RouteRepository
             || route.Versions.All(version => version.Number != number))
             throw new InvalidOperationException("请先订阅路线，并选择可用的历史版本。");
         var choices = new Dictionary<string, RouteRepositoryChoice>(selection.Choices, StringComparer.OrdinalIgnoreCase);
-        var previous = choices.GetValueOrDefault(path) ?? new(true, 0);
+        var previous = choices.GetValueOrDefault(path) ?? new(false, 0);
         choices[path] = previous with { Requested = number, BlockedThrough = route.Versions[0].Number };
         Store(selection with { Choices = choices });
         return await ApplyAsync(session, catalog, target, ct, route.Path).ConfigureAwait(false);
@@ -443,17 +476,19 @@ internal static partial class RouteRepository
         var saved = JsonSerializer.Deserialize<RouteRepositorySelection[]>(stream, Json) ?? [];
         return _selections = saved.Select(selection => selection with
         {
-            Choices = new(selection.Choices, StringComparer.OrdinalIgnoreCase)
+            Choices = new(selection.Choices, StringComparer.OrdinalIgnoreCase),
+            Folders = selection.Folders == null ? null : new(selection.Folders, StringComparer.OrdinalIgnoreCase)
         }).ToArray();
     }
 
     private static string SettingsFile => Path.Combine(AppIdentity.DataDir, "route-repository.json");
 
-    private static void Store(RouteRepositorySelection selection)
+    private static void Store(RouteRepositorySelection selection, IReadOnlySet<string>? replaced = null)
     {
         lock (Sync)
         {
-            RouteRepositorySelection[] next = [.. LoadSelections().Where(old => old.Cloud != selection.Cloud || old.Target != selection.Target), selection];
+            RouteRepositorySelection[] next = [.. LoadSelections().Where(old => old.Cloud != selection.Cloud ||
+                (old.Target != selection.Target && replaced?.Contains(old.Target) != true)), selection];
             string path = SettingsFile;
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";

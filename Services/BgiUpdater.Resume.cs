@@ -1,9 +1,11 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using SoulLink.Models;
+using SoulLink.Relay;
 
 namespace SoulLink.Services;
 
@@ -53,9 +55,20 @@ public static partial class BgiUpdater
         CancellationToken ct)
     {
         string prefix = "│ [" + update.UserName + "] ";
-        var target = BgiEditorRuntime.Resolve(update.UserName);
-        if (!BgiEditorRuntime.Equal(target.Exe, Path.GetFullPath(update.BgiExePath)))
-            throw BgiEditorRuntime.Unknown();
+        var target = ResolveUpdateProcessTarget(update);
+        var login = target.SessionId > 0 ? SessionExplorer.InspectLoggedOn(target.SessionId) : null;
+        if (target.SessionId > 0 && login?.OwnerSid != target.OwnerSid) throw BgiEditorRuntime.Unknown();
+        bool resume = update.AfterUpdate.Mode == BgiAfterUpdateMode.ResumeOriginal;
+
+        void RequireTarget()
+        {
+            ct.ThrowIfCancellationRequested();
+            update.RequireAccess?.Invoke();
+            if (ResolveUpdateProcessTarget(update) != target || (login != null &&
+                    SessionExplorer.InspectLoggedOn(target.SessionId) != login)) throw BgiEditorRuntime.Unknown();
+        }
+
+        Process? InspectBgi() => update.AfterUpdate.StartsTask ? target.Inspect() : InspectUpdateBgi(target);
 
         UpdateTask? task = null;
         bool specify = update.AfterUpdate.Mode is BgiAfterUpdateMode.StartOneDragon or BgiAfterUpdateMode.StartGroup;
@@ -78,15 +91,17 @@ public static partial class BgiUpdater
             }
         }
 
-        using var process = target.Inspect();
+        RequireTarget();
+        using var process = InspectBgi();
         if (process == null)
         {
-            if (!specify) log(prefix + "BGI 未运行，更新后无需恢复任务");
+            log(prefix + (resume ? "BGI 未运行，更新后无需恢复任务" : "BGI 未运行，跳过关闭"));
+            await CloseUpdateAssistantAsync(target, RequireTarget, text => log(prefix + text), ct).ConfigureAwait(false);
             return task;
         }
 
         long started = process.StartTime.ToUniversalTime().Ticks;
-        if (!specify)
+        if (resume)
         {
             if (ExperimentalModule.Active is not { } module)
                 throw new InvalidOperationException("Experimental 已停用，请重新确认更新后操作。");
@@ -96,8 +111,8 @@ public static partial class BgiUpdater
         ct.ThrowIfCancellationRequested();
         bool stillOwnsSelectedBgi()
         {
-            target.RequireUnchanged();
-            using var current = target.Inspect();
+            RequireTarget();
+            using var current = InspectBgi();
             if (current == null) return false;
             if (current.Id != process.Id) throw BgiEditorRuntime.Unknown();
             return true;
@@ -135,7 +150,8 @@ public static partial class BgiUpdater
                 token.ThrowIfCancellationRequested();
                 if (!stopSent) await RecheckTaskAsync(token).ConfigureAwait(false);
                 if (!stillOwnsSelectedBgi()) return true;
-                process.Kill();
+                try { process.Kill(); }
+                catch (InvalidOperationException) when (process.HasExited) { return true; }
                 closedByUpdate = true;
                 await process.WaitForExitAsync(token).WaitAsync(TimeSpan.FromSeconds(15), token)
                     .ConfigureAwait(false);
@@ -148,14 +164,34 @@ public static partial class BgiUpdater
         ct.ThrowIfCancellationRequested();
         log(prefix + guard.Message);
         if (!guard.Ok) throw new InvalidOperationException(guard.Message);
-        target.RequireUnchanged();
-        KillInSession(TeaBagProcessName, target.SessionId, text => log(prefix + text), target.OwnerSid);
+        await CloseUpdateAssistantAsync(target, RequireTarget, text => log(prefix + text), ct).ConfigureAwait(false);
         if (task is { Specified: false } && !closedByUpdate)
         {
             log(prefix + "记录的 BGI 在关闭前已退出，更新后跳过任务恢复");
             return null;
         }
         return task;
+    }
+
+    private static BgiEditorRuntime.Target ResolveUpdateProcessTarget(Target update)
+    {
+        string exe = BgiPathResolver.Normalize(update.BgiExePath);
+        if (update.AfterUpdate.StartsTask)
+        {
+            var bound = BgiEditorRuntime.Resolve(update.UserName);
+            if (!BgiEditorRuntime.Equal(bound.Exe, exe)) throw BgiEditorRuntime.Unknown();
+            return bound;
+        }
+
+        string user = SessionService.BareName(update.UserName);
+        if (!AccountScope.Allows(user) || string.IsNullOrWhiteSpace(user) || user.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw BgiEditorRuntime.Unknown();
+        var target = BgiEditorRuntime.ResolveLocalTarget(user, exe);
+        if (RdpSessionOperation.ResolveOwner(update.UserName) != target.OwnerSid ||
+            App.Config.Settings.BgiPaths?.Any(binding => !BgiEditorRuntime.Equal(SessionService.BareName(binding.Key), user) &&
+                BgiEditorRuntime.Equal(Path.GetDirectoryName(BgiPathResolver.Normalize(binding.Value)), Path.GetDirectoryName(exe))) == true)
+            throw BgiEditorRuntime.Unknown();
+        return target;
     }
 
     private static async Task<bool> RestartUpdateTaskAsync(UpdateTask task, Action<string> log,
@@ -183,6 +219,11 @@ public static partial class BgiUpdater
         if (!result.Ok)
         {
             log(prefix + "未能" + action + task.Label + "：" + result.Message);
+            return false;
+        }
+        if (result.BgiForegroundConfirmed != true || result.Pid <= 0)
+        {
+            log(prefix + "未能" + action + task.Label + "：" + SessionProgramLaunch.BgiForegroundFailure);
             return false;
         }
 

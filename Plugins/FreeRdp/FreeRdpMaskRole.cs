@@ -15,6 +15,8 @@ internal sealed class FreeRdpMaskRole(Account account)
     private Task<RdpSessionOperation.Session?>? _boundLogin;
     private long _nextBindAt;
     internal bool HasBoundLogin => _boundLogin is { IsCompletedSuccessfully: true, Result: not null };
+    internal RdpSessionOperation.Session? BoundLogin => _boundLogin is { IsCompletedSuccessfully: true } login
+        ? login.Result : null;
 
     internal string User => _configuredTarget.User;
     internal int SessionId => AccountStateCenter.Get(_configuredTarget.Id)?.SessionId ?? 0;
@@ -36,7 +38,7 @@ internal sealed class FreeRdpMaskRole(Account account)
         && expected.OwnerSid == current.OwnerSid && expected.LogonTime == current.LogonTime
         && RdpSessionOperation.IsSafeRdp(current, console);
 
-    internal void ObserveReady(bool presentedFrame)
+    internal void ObserveReady(bool hasGraphics)
     {
         long now = Environment.TickCount64;
         if (_boundLogin is { IsFaulted: true } failed && now >= _nextBindAt)
@@ -46,12 +48,15 @@ internal sealed class FreeRdpMaskRole(Account account)
             _nextBindAt = now + 5000;
         }
         if (now < _nextBindAt) return;
-        if (_boundLogin is { } previous && (!previous.IsCompleted || HasBoundLogin || !presentedFrame))
+        if (_boundLogin is { } previous && (!previous.IsCompleted || HasBoundLogin || !hasGraphics))
             return;
 
         int sessionId = SessionId;
         if (sessionId > 0 && (_configuredTarget.SessionId == 0 || _configuredTarget.SessionId == sessionId))
+        {
+            _nextBindAt = now + 2000;
             _boundLogin = Task.Run(() => RdpSessionOperation.FindLocal(_configuredTarget.User, _configuredTarget.Login, sessionId).session);
+        }
     }
 
     internal Binding? TryBind(int sessionId, CancellationToken ct, out string error)

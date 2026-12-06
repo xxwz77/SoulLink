@@ -9,6 +9,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
+using SoulLink.Services;
 
 namespace SoulLink.Agent;
 
@@ -50,13 +51,30 @@ internal sealed class LanAgentPrograms(LanAgentConfiguration config)
             if (!AllowsExecutable(path))
                 return Result(false, "局域网代理不执行命令解释器、系统命令工具或 SoulLink 组件。");
 
-            bool close = command.Action != "open";
             bool isBgi = name.Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase);
+            bool namedTask = BgiTaskArguments.StartsTask(arguments);
+            if (command.Action != "close" && BgiTaskArguments.HasTaskSwitch(arguments) && (!isBgi || !namedTask))
+                return Result(false, "请使用白名单中的 BetterGI.exe 和有效的一条龙或配置组参数。");
+            bool close = command.Action != "open" || isBgi && namedTask;
             if (close || isBgi)
             {
                 if (!TryFindProcesses(path, close, processes))
                     return Result(false, "无法核对当前会话中同名进程的程序路径或 Windows 用户。");
-                if (!close && processes.Count > 0) return Result(true, name + " 已在当前会话运行。");
+                if (!close && processes.Count > 0)
+                {
+                    if (arguments.Length > 0)
+                        return Result(false, "BetterGI 已运行。本次打开未应用新参数，请显式重启后应用。");
+                    if (processes.Count != 1) return Result(false, "当前会话存在多个 BetterGI 实例，无法确认目标窗口。");
+                    int pid = GetProcessId(processes[0]);
+                    var existingDesktop = LaunchForeground.CaptureDesktop(config.SessionId, config.Owner.Value, out string diagnostic);
+                    if (existingDesktop == null) return Result(false, diagnostic);
+                    var existingFocus = LaunchForeground.ActivateExistingBgi(pid, path, existingDesktop, ct, () => !ct.IsCancellationRequested);
+                    return existingFocus.Confirmed ? Result(true, "已有 BetterGI 窗口已取得前台，已保留当前任务。")
+                        : Result(false, "未确认已有 BetterGI 窗口取得前台。" + existingFocus.Diagnostic);
+                }
+                if (close && isBgi && command.Action != "close" && processes.Count > 0 &&
+                    LaunchForeground.CaptureDesktop(config.SessionId, config.Owner.Value, out string desktopError) == null)
+                    return Result(false, desktopError);
                 await EndProcessesAsync(processes, ct).ConfigureAwait(false);
             }
 
@@ -64,6 +82,12 @@ internal sealed class LanAgentPrograms(LanAgentConfiguration config)
                 return Result(true, processes.Count == 0 ? name + " 在当前会话未运行。" : "已关闭 " + name + "。");
 
             ct.ThrowIfCancellationRequested();
+            LaunchForeground.DesktopSnapshot? desktop = null;
+            if (isBgi)
+            {
+                desktop = LaunchForeground.CaptureDesktop(config.SessionId, config.Owner.Value, out string diagnostic);
+                if (desktop == null) return Result(false, diagnostic);
+            }
             using var started = Process.Start(new ProcessStartInfo
             {
                 FileName = path,
@@ -71,8 +95,12 @@ internal sealed class LanAgentPrograms(LanAgentConfiguration config)
                 WorkingDirectory = Path.GetDirectoryName(path),
                 UseShellExecute = false
             });
-            return started == null ? Result(false, "启动程序失败。")
-                : Result(true, (command.Action == "restart" ? "已重启 " : "已打开 ") + name + "（PID " + started.Id + "）。");
+            if (started == null) return Result(false, "启动程序失败。");
+            string launched = (command.Action == "restart" ? "已重启 " : "已打开 ") + name + "（PID " + started.Id + "）。";
+            if (desktop == null) return Result(true, launched);
+            var foreground = LaunchForeground.ActivateNewProcess(started, desktop, ct, () => !ct.IsCancellationRequested);
+            return foreground.Confirmed ? Result(true, launched + "已确认窗口在前台。")
+                : Result(false, $"BetterGI 已创建（PID {started.Id}），未确认窗口取得前台。{foreground.Diagnostic}");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or InvalidDataException
             or InvalidOperationException or TimeoutException)
@@ -195,6 +223,8 @@ internal sealed class LanAgentPrograms(LanAgentConfiguration config)
     private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool ProcessIdToSessionId(int processId, out int sessionId);
+    [DllImport("kernel32.dll")]
+    private static extern int GetProcessId(SafeProcessHandle process);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags, StringBuilder path, ref int size);
     [DllImport("kernel32.dll", SetLastError = true)]

@@ -693,11 +693,20 @@ namespace SoulLink.Services
 
         // ── 执行器 ──────────────────────────────────────────────────
 
+        private static ProgramLaunchMode? ReadLaunchMode(FlowNode node) => FlowNodeCatalog.ReadLaunchMode(node) switch
+        {
+            FlowNodeCatalog.LaunchModeChildProcess => ProgramLaunchMode.ChildProcess,
+            FlowNodeCatalog.LaunchModeExplorer => ProgramLaunchMode.Explorer,
+            FlowNodeCatalog.LaunchModeHiddenBat => ProgramLaunchMode.HiddenBat,
+            _ => null
+        };
+
         private static async Task<(bool ok, string msg)> RunActionAsync(FlowNode a, string accountId, int sessionId, AppConfig cfg,
             AutomationFlow flow, IReadOnlyList<string>? rawLines, bool bringToForeground, CancellationToken ct, Func<bool> allowed)
         {
             try
             {
+                bool MayLaunch() => allowed() && AccountScope.Allows(UserOf(accountId, cfg), cfg);
                 if (!allowed()) return (false, "流程或目标账号已更改，动作已取消。");
                 if (LanAgentHost.IsPaired(accountId) && a.Type is not (FlowNodeType.ActRunAction or FlowNodeType.ActDelay or FlowNodeType.ActSendThirdPartyNotification))
                     return (false, "该目标位于局域网设备上，请选用已配对账号的快捷动作。");
@@ -756,8 +765,8 @@ namespace SoulLink.Services
                         string exe = BgiExeOf(accountId, cfg);
                         if (!File.Exists(exe)) return (false, "找不到 BetterGI.exe");
                         if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(exe, out _)) return (false, "当前账号绑定的程序不是有效的 BetterGI.exe。");
-                        var r = await SystemLauncher.LaunchQuickActionAsync(sessionId, ownerSid, false, exe, a.Get("args"), "", ct,
-                            ownsSession, bringToForeground, launchMode).ConfigureAwait(false);
+                        var r = await ActionService.LaunchFlowProgramAsync(accountId, sessionId, ownerSid, exe, a.Get("args"), "", ct,
+                            () => ownsSession() && MayLaunch(), bringToForeground, launchMode).ConfigureAwait(false);
                         return (r.Ok, r.Message);
                     }
                     case FlowNodeType.ActStartOneDragon:
@@ -792,8 +801,8 @@ namespace SoulLink.Services
                             args = "--startGroups \"" + groups.Replace("\"", "") + "\"";
                         }
                         if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(exe, out _)) return (false, "当前账号绑定的程序不是有效的 BetterGI.exe。");
-                        var r = await SystemLauncher.LaunchQuickActionAsync(sessionId, ownerSid, false, exe, args, "", ct,
-                            ownsSession, bringToForeground, launchMode).ConfigureAwait(false);
+                        var r = await ActionService.LaunchFlowProgramAsync(accountId, sessionId, ownerSid, exe, args, "", ct,
+                            () => ownsSession() && MayLaunch(), bringToForeground, launchMode).ConfigureAwait(false);
                         return (r.Ok, r.Message);
                     }
                     case FlowNodeType.ActCloseGenshin:
@@ -832,8 +841,8 @@ namespace SoulLink.Services
                         if (!ActionService.TryResolveWorkingDirectory(a.Get(FlowNodeCatalog.WorkingDirectoryKey), out string directory))
                             return (false, ActionService.InvalidWorkingDirectory);
                         if (directory.Length == 0) directory = Path.GetDirectoryName(path) ?? "";
-                        var r = await SystemLauncher.LaunchQuickActionAsync(sessionId, ownerSid, false, path, a.Get("args"),
-                            directory, ct, ownsSession, bringToForeground, launchMode).ConfigureAwait(false);
+                        var r = await ActionService.LaunchFlowProgramAsync(accountId, sessionId, ownerSid, path, a.Get("args"),
+                            directory, ct, () => ownsSession() && MayLaunch(), bringToForeground, launchMode).ConfigureAwait(false);
                         return (r.Ok, r.Message);
                     }
                     case FlowNodeType.ActKillProcess:
@@ -1090,13 +1099,6 @@ namespace SoulLink.Services
             return () => allowed() && cfg.Accounts.Count(account => account?.Id == id) == 1 &&
                 LocalLaunchOwner(id, sessionId, cfg) == sid && WtsSessionQuery.ReadIdentity(sessionId)?.LogonTime == identity.LogonTime;
         }
-
-        private static ProgramLaunchMode? ReadLaunchMode(FlowNode node) => node.Get(FlowNodeCatalog.LaunchModeKey).Trim() switch
-        {
-            "" or FlowNodeCatalog.LaunchModeExplorer => ProgramLaunchMode.Explorer,
-            FlowNodeCatalog.LaunchModeHiddenBat => ProgramLaunchMode.HiddenBat,
-            _ => null
-        };
 
         /// <summary>录制回放目录用的标签：用户名-昵称。</summary>
         private static string UserTagOf(string id, AppConfig cfg)

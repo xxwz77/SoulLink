@@ -13,6 +13,7 @@
     <Compile Include="..\..\Models\FlowGraphRules.cs" />
     <Compile Include="..\..\Models\FlowEdits.cs" />
     <Compile Include="..\..\Services\FlowValidator.cs" />
+    <Compile Include="..\..\Services\FlowRunLifecycle.cs" />
     <Compile Include="..\..\Services\FlowActionBinding.cs" />
     <Compile Include="..\..\Services\QuickActionPlan.cs" />
     <Compile Include="..\..\Services\WorkbenchMergeService.cs" />

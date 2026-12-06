@@ -14,6 +14,8 @@ internal sealed class ClientSettings
     public string Route { get; set; } = "lan";
     public bool MenuOpen { get; set; } = true;
     public bool GameMode { get; set; }
+    public double? ToolbarRight { get; set; }
+    public double? ToolbarTop { get; set; }
     public Dictionary<string, ConnectionSettings> Connections { get; init; } = new(StringComparer.Ordinal);
 
     internal ConnectionSettings ForRoute(string route)

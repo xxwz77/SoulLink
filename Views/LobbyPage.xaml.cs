@@ -186,8 +186,11 @@ namespace SoulLink.Views
         }
 
         private void LobbySection_Click(object sender, RoutedEventArgs e)
+            => SelectLobbySection((ToggleButton)sender);
+
+        internal void SelectLobbySection(ToggleButton tab)
         {
-            if (!ReferenceEquals(sender, MojanTab))
+            if (!ReferenceEquals(tab, MojanTab))
             {
                 ShowLobby(null);
                 return;

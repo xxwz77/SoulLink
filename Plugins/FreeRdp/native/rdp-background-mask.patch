@@ -1,0 +1,246 @@
+--- a/client/SDL/SDL3/sdl_soullink_video.cpp
++++ b/client/SDL/SDL3/sdl_soullink_video.cpp
+@@ -249,7 +249,6 @@
+ 	bool reducedViewport = false;
+ 	bool backgroundMask = false;
+ 	bool remoteMaskWanted = false;
+-	bool autoPausedWithoutMask = false;
+ 	uintptr_t remoteMaskKind = 0;
+ 	bool remoteMaskSuppressed = false;
+ 	unsigned remoteMaskOptions = AllMaskOptions;
+@@ -284,6 +283,11 @@
+ 	Uint64 remoteMaskMarker = 0;
+ 	Uint64 uploadedMaskMarker = 0;
+ 	Uint64 presentedMaskMarker = 0;
++	Uint64 cachedBackgroundMaskMarker = 0;
++	Uint64 maskCacheReceivedAt = 0;
++	ULONGLONG nextMaskCacheAt = 0;
++	unsigned maskCacheAttempts = 0;
++	unsigned backgroundMaskRefreshes = 0;
+ 	Uint64 receivedAtMaskRemoval = 0;
+ 	Uint64 uploadedReceived = 0;
+ 	ULONGLONG nextMaskRefresh = 0;
+@@ -706,12 +710,11 @@
+ 		control.altDelivered.fill(false);
+ 		control.parentSize = { -1, -1 };
+ 		control.remoteMaskWanted = false;
+-		control.autoPausedWithoutMask = false;
+ 		control.remoteMaskOptions = AllMaskOptions;
+ 		control.remoteMaskKind = 0;
+ 		control.awaitingMaskRemoval = false;
+ 		control.remoteMaskMarker = 0;
+-		control.uploadedMaskMarker = control.presentedMaskMarker = 0;
++		control.uploadedMaskMarker = control.presentedMaskMarker = control.cachedBackgroundMaskMarker = 0;
+ 		control.pauseProtocol = false;
+ 		control.protocolCommand.store(0);
+ 		control.protocolApplied.store(false);
+@@ -861,6 +864,11 @@
+ 		         static_cast<Uint64>(wParam) != control.remoteMaskMarker)
+ 		{
+ 			control.remoteMaskMarker = wParam;
++			control.cachedBackgroundMaskMarker = 0;
++			control.maskCacheReceivedAt = 0;
++			control.nextMaskCacheAt = 0;
++			control.maskCacheAttempts = 0;
++			control.backgroundMaskRefreshes = 0;
+ 			control.nextMaskRefresh = 0;
+ 			wakeVideoPoll();
+ 		}
+@@ -873,8 +881,6 @@
+ 		else if (message == control.remoteMaskOptionsMessage && control.parent && lParam != 0 &&
+ 		         wParam <= AllMaskOptions && control.remoteMaskOptions != wParam)
+ 		{
+-			if ((wParam & RdpMaskOption) && !(control.remoteMaskOptions & RdpMaskOption))
+-				control.autoPausedWithoutMask = false;
+ 			control.remoteMaskOptions = static_cast<unsigned>(wParam);
+ 			wakeVideoPoll();
+ 		}
+@@ -1074,12 +1080,16 @@
+ 		last = value;
+ }
+ 
++bool maskFrameConfirmed()
++{
++	return control.remoteMaskWanted && control.remoteMaskGate == RemoteMaskGate::Visible &&
++	       control.remoteMaskMarker != 0 && (control.presentedMaskMarker == control.remoteMaskMarker ||
++	                                         control.cachedBackgroundMaskMarker == control.remoteMaskMarker);
++}
++
+ void publishRemoteMaskPresented()
+ {
+-	const auto marker = control.remoteMaskWanted && control.remoteMaskGate == RemoteMaskGate::Visible &&
+-	                        control.remoteMaskMarker != 0 && control.presentedMaskMarker == control.remoteMaskMarker
+-	                    ? static_cast<uintptr_t>(control.presentedMaskMarker)
+-	                    : 0;
++	const auto marker = maskFrameConfirmed() ? static_cast<uintptr_t>(control.remoteMaskMarker) : 0;
+ 	if (marker != 0)
+ 		publishProperty(RemoteMaskPresentedProperty, marker, control.lastRemoteMaskPresented);
+ 	else if (control.lastRemoteMaskPresented != 0)
+@@ -1458,7 +1468,11 @@
+ 		return;
+ 	RemovePropW(control.window, FirstFrameProperty);
+ 	control.firstFrame = false;
+-	control.uploadedMaskMarker = control.presentedMaskMarker = 0;
++	control.uploadedMaskMarker = control.presentedMaskMarker = control.cachedBackgroundMaskMarker = 0;
++	control.maskCacheReceivedAt = 0;
++	control.maskCacheAttempts = 0;
++	control.backgroundMaskRefreshes = 0;
++	control.nextMaskCacheAt = 0;
+ 	control.refresh = true;
+ 	control.reflow = true;
+ 	control.drawingWasExpected = false;
+@@ -1561,6 +1575,7 @@
+ 	{
+ 		control.awaitingMaskRemoval = false;
+ 		control.remoteMaskMarker = 0;
++		control.cachedBackgroundMaskMarker = 0;
+ 		control.nextMaskRefresh = 0;
+ 	}
+ 	auto& wake = control.wake;
+@@ -1878,7 +1893,7 @@
+ 		publishRemoteMaskWanted(false);
+ 		control.awaitingMaskRemoval = false;
+ 		control.remoteMaskMarker = 0;
+-		control.uploadedMaskMarker = control.presentedMaskMarker = 0;
++		control.uploadedMaskMarker = control.presentedMaskMarker = control.cachedBackgroundMaskMarker = 0;
+ 		control.refreshAllowed.store(false);
+ 		control.drawingWasExpected = false;
+ 		control.reducedViewport = false;
+@@ -1946,42 +1961,47 @@
+ 	                       (automatic && !inputOverride && !wantsPause) ||
+ 	                       (control.mode == Mode::Pause && !wantsPause);
+ 	const bool wantsAnyPause = wantsPause || wantsStop;
+-	// Background sessions can suspend without presenting a mask. Returning to the viewport
+-	// stages the mask while keeping Auto selected. Activity in this viewport overrides idle.
++	// Auto keeps its state and prepares the remote mask independently of window visibility.
+ 	const bool hasDesktop = control.hasDesktop.load();
+ 	const bool maskEnabled = (control.remoteMaskOptions & (wantsPause ? RdpMaskOption : FrontendMaskOption)) != 0;
+-	if (!automatic || !wantsPause || !hasDesktop ||
+-	    (foreground && maskEnabled && !control.remoteMaskSuppressed))
+-		control.autoPausedWithoutMask = false;
+-	else if (control.parent && !foreground && !control.remoteMaskWanted && !control.remoteMaskMarker &&
+-	         !control.awaitingMaskRemoval)
+-		control.autoPausedWithoutMask = true;
+-	const bool wantsMask = control.parent && wantsAnyPause && maskEnabled && !control.remoteMaskSuppressed &&
+-	                       !control.autoPausedWithoutMask;
+-	const bool keepAutoMask = automatic && control.remoteMaskWanted;
++	const bool wantsMask = control.parent && wantsAnyPause && maskEnabled && !control.remoteMaskSuppressed;
+ 	const uintptr_t maskKind = wantsPause ? 1 : 2;
+ 	const bool sameMask = !control.remoteMaskKind || control.remoteMaskKind == maskKind;
+-	const bool requestMask = wantsMask && sameMask && !control.awaitingMaskRemoval && (foreground || keepAutoMask);
++	const bool requestMask = wantsMask && sameMask && !control.awaitingMaskRemoval && (foreground || automatic);
++	if (automatic && requestMask && !control.remoteMaskWanted)
++		control.remoteMaskGate = RemoteMaskGate::Waiting;
+ 	if (!requestMask && control.remoteMaskWanted &&
+ 	    (control.remoteMaskGate == RemoteMaskGate::Waiting ||
+ 	     control.remoteMaskGate == RemoteMaskGate::Visible || control.remoteMaskMarker))
+ 		beginMaskRemoval();
+ 	publishRemoteMaskWanted(requestMask, maskKind);
++	auto gdi = sdl.context()->gdi;
++	if (!gdi)
++		return;
++	auto window = sdl.getFirstWindow();
++	const bool prepareBackgroundMask = automatic && !foreground && requestMask &&
++	    control.remoteMaskGate == RemoteMaskGate::Visible && control.remoteMaskMarker && !maskFrameConfirmed();
++	const auto maskFrame = control.receivedFrames.load();
++	if (prepareBackgroundMask && window && hasDesktop && !control.pauseProtocol &&
++	    control.maskCacheAttempts < 4 && now >= control.nextMaskCacheAt && maskFrame != control.maskCacheReceivedAt)
++	{
++		control.maskCacheReceivedAt = maskFrame;
++		control.nextMaskCacheAt = now + 500;
++		++control.maskCacheAttempts;
++		if (sdl.cacheHostedDesktop(*window, { { 0, 0, gdi->width, gdi->height } }) &&
++		    control.uploadedMaskMarker == control.remoteMaskMarker)
++			control.cachedBackgroundMaskMarker = control.remoteMaskMarker;
++	}
+ 	publishRemoteMaskPresented();
+-	const bool remoteMaskPresented = requestMask && control.remoteMaskGate == RemoteMaskGate::Visible &&
+-	                                control.remoteMaskMarker != 0 &&
+-	                                control.presentedMaskMarker == control.remoteMaskMarker;
++	const bool remoteMaskPresented = requestMask && maskFrameConfirmed();
+ 	// A failed or unavailable mask leaves the last desktop frame in place. Wait for a clean
+ 	// frame if a mask may actually have been displayed before changing the render state.
+-	const bool pauseWithoutOverlay = control.parent && !maskEnabled && hasDesktop && !control.awaitingMaskRemoval;
++	const bool pauseWithoutOverlay = control.parent && (!maskEnabled || control.remoteMaskSuppressed) &&
++	    hasDesktop && !control.awaitingMaskRemoval;
+ 	const bool useUnmaskedFrame = pauseWithoutOverlay ||
+-	                              (control.firstFrame && !control.awaitingMaskRemoval &&
++	                              (hasDesktop && !control.awaitingMaskRemoval &&
+ 	                               control.remoteMaskGate == RemoteMaskGate::Disabled);
+-	const bool pause = wantsPause &&
+-	                   (!control.parent || remoteMaskPresented || useUnmaskedFrame || control.autoPausedWithoutMask);
+-	auto gdi = sdl.context()->gdi;
+-	if (!gdi)
+-		return;
++	const bool pause = wantsPause && (!control.parent || remoteMaskPresented || useUnmaskedFrame);
+ 	const bool previousPause = control.parent ? control.pauseProtocol : gdi->suppressOutput != FALSE;
+ 	if (control.parent)
+ 		updateHostedProtocol(sdl.context(), pause, now);
+@@ -2006,7 +2026,6 @@
+ 	control.viewerWasVisible = viewerVisible;
+ 	if (becameVisible && !mask)
+ 		control.reflow = true;
+-	auto window = sdl.getFirstWindow();
+ 	// Confirm and cache one clean frame without showing a hidden viewport. Its idle clock
+ 	// can advance independently of the selected tab and of the host's foreground window.
+ 	const bool viewportAway = !viewerVisible || mask;
+@@ -2023,7 +2042,7 @@
+ 	{
+ 		control.awaitingMaskRemoval = false;
+ 		control.remoteMaskMarker = 0;
+-		control.presentedMaskMarker = 0;
++		control.presentedMaskMarker = control.cachedBackgroundMaskMarker = 0;
+ 		control.nextMaskRefresh = 0;
+ 		finishWake(WakePhase::CachedWhileHidden, now);
+ 	}
+@@ -2034,11 +2053,19 @@
+ 	                      !control.parent || (automatic && !foreground && !requestMask));
+ 	const bool reduced = control.mode == Mode::Reduced;
+ 	control.reducedViewport = reduced && viewerVisible && !mask && !control.pauseProtocol;
+-	const bool allowRefresh = control.parent && viewerVisible && !mask && !control.pauseProtocol &&
++	const bool preparingAway = prepareBackgroundMask && !remoteMaskPresented;
++	const bool allowRefresh = control.parent && viewerVisible && !mask && !control.pauseProtocol && !preparingAway &&
+ 	                          (awaitingRemoval ? control.remoteMaskGate == RemoteMaskGate::Gone : !stopped);
+ 	const bool allowHiddenRefresh = canRecoverAway &&
+ 	    (wakeInProgress() || awaitingRemoval);
+-	control.refreshAllowed.store(allowRefresh || allowHiddenRefresh);
++	const bool allowMaskRefresh = preparingAway && !control.pauseProtocol;
++	control.refreshAllowed.store(allowRefresh || allowHiddenRefresh || allowMaskRefresh);
++	if (allowMaskRefresh && control.backgroundMaskRefreshes < 2 && now >= control.nextMaskRefresh)
++	{
++		++control.backgroundMaskRefreshes;
++		control.nextMaskRefresh = now + 500;
++		requestHostedRefresh(sdl, now);
++	}
+ 	if (wakeInProgress() && (allowRefresh || allowHiddenRefresh))
+ 		requestHostedRefresh(sdl, now);
+ 	else if (allowHiddenRefresh && control.hiddenMaskRefreshes < 2 && now >= control.nextMaskRefresh)
+@@ -2054,7 +2081,7 @@
+ 	if (restoreView)
+ 		control.viewShown = false;
+ 	const bool hold = stopped || awaitingRemoval || reduced || mask || control.pauseProtocol ||
+-	                  (control.parent && !viewerVisible);
++	                  (control.parent && (!viewerVisible || (automatic && !foreground && requestMask)));
+ 	if (control.holdPaint && !hold)
+ 		control.refresh = true;
+ 	control.holdPaint = hold;
+@@ -2070,8 +2097,8 @@
+ 	}
+ 
+ 	bool presentedCached = false;
+-	const bool revealPausedFrame = (control.autoPausedWithoutMask && control.pauseProtocol) ||
+-	                               (pauseWithoutOverlay && (control.pauseProtocol || stopped));
++	const bool revealPausedFrame = (remoteMaskPresented || useUnmaskedFrame) &&
++	                               (control.pauseProtocol || stopped);
+ 	if (window && viewerVisible && !mask && revealPausedFrame &&
+ 	    (becameVisible || control.viewShown || control.reflow || !control.firstFrame) && now >= control.retryPresentAt)
+ 	{
+@@ -2128,7 +2155,7 @@
+ 	}
+ 
+ 	const bool canPresentOnReveal = now >= control.retryPresentAt;
+-	if (viewerVisible && !mask && !stopped && !control.pauseProtocol && !presentedCached &&
++	if (viewerVisible && !mask && !stopped && !control.pauseProtocol && !presentedCached && !preparingAway &&
+ 	    (!awaitingRemoval || control.remoteMaskGate == RemoteMaskGate::Gone) &&
+ 	    now >= control.retryPresentAt)
+ 	{

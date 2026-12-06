@@ -39,7 +39,7 @@
                 <TextBlock x:Name="SettingsHeading" Text="常规" FontSize="31" FontWeight="Bold"
                            Foreground="{DynamicResource TextPrimary}" Margin="0,2,0,0" />
             </StackPanel>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+            <StackPanel x:Name="SettingsTabs" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                 <RadioButton x:Name="GeneralTab" Content="常规" GroupName="SettingsSection" IsChecked="True"
                              Style="{StaticResource DesktopChoice}" Click="SettingsSection_Click" />
                 <RadioButton x:Name="AppearanceTab" Content="外观" GroupName="SettingsSection"
@@ -195,6 +195,21 @@
                                 <Button Grid.Column="1" x:Name="RemoteTestButton" Content="测试连接" Style="{StaticResource GhostButton}"
                                         Padding="14,7" Margin="8,0,0,0" Click="RemoteTest_Click" />
                             </Grid>
+                            <TextBlock x:Name="RemoteComputerAliasLabel" Text="本机电脑别名" Style="{StaticResource Caption}" Margin="0,10,0,4" />
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="RemoteComputerAliasBox" Style="{StaticResource GlassTextBox}" Height="36"
+                                         Padding="10,0" VerticalContentAlignment="Center"
+                                         AutomationProperties.LabeledBy="{Binding ElementName=RemoteComputerAliasLabel}" />
+                                <Button Grid.Column="1" Content="保存别名" Style="{StaticResource GhostButton}"
+                                        Padding="14,7" Margin="8,0,0,0" Click="RemoteComputerAliasSave_Click" />
+                            </Grid>
+                            <TextBlock Text="留空使用 Windows 计算机名。" Style="{StaticResource Caption}" Margin="0,4,0,0" />
+                            <TextBlock x:Name="RemoteComputerAliasStatus" Style="{StaticResource Caption}" Margin="0,2,0,0"
+                                       TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
                             <StackPanel x:Name="RemoteSignInPanel" Margin="0,10,0,0">
                                 <Grid>
                                     <Grid.ColumnDefinitions>

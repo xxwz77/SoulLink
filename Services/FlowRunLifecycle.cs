@@ -66,7 +66,7 @@ namespace SoulLink.Services
             return true;
         }
 
-        internal static void ClearPath(AutomationFlow flow, IReadOnlySet<string> path)
+        internal static void ClearPath(AutomationFlow flow, IReadOnlySet<string> path, bool preserveUnconfirmedActions = false)
         {
             foreach (string id in path)
             {
@@ -74,7 +74,8 @@ namespace SoulLink.Services
                 flow.TriggerEvidence.Remove(id);
                 flow.TriggerChoices.Remove(id);
                 flow.WaitingActions.Remove(id);
-                flow.RunningActions.Remove(id);
+                if (!preserveUnconfirmedActions || !flow.RunningActions.TryGetValue(id, out var pending)
+                    || pending.Ok || pending.Message != "结果待确认") flow.RunningActions.Remove(id);
                 flow.PlcPower.Remove(id);
                 flow.ActionResults.Remove(id);
                 flow.DelayUntil.Remove(id);

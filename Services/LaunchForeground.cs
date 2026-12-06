@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using System.Windows.Automation;
 using Microsoft.Win32.SafeHandles;
 using SoulLink.Relay;
 
@@ -70,7 +71,7 @@ internal static class LaunchForeground
             // Read the creation time from the handle returned by the actual launch.
             if (!GetProcessTimes(started.SafeHandle, out long created, out _, out _, out _))
                 return new(false, "无法从已创建进程的句柄确认启动时间。");
-            return TryActivate(started.Id, created, desktop, ct, authorize);
+            return ActivateWithin(started.Id, created, desktop, StartupLimit, StartupLimit, ct, authorize, useForegroundInputQueue: true);
         }
         catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or UnauthorizedAccessException or
             System.Security.SecurityException)
@@ -83,6 +84,11 @@ internal static class LaunchForeground
         CancellationToken ct = default, Func<bool>? authorize = null)
         => TryActivate(pid, creationTime, desktop, ct, authorize).Confirmed;
 
+    internal static bool ActivateBgi(int pid, long creationTime, DesktopSnapshot desktop,
+        CancellationToken ct, Func<bool>? authorize)
+        => ActivateWithin(pid, creationTime, desktop, StartupLimit, StartupLimit, ct, authorize,
+            useForegroundInputQueue: true).Confirmed;
+
     private static Outcome TryActivate(int pid, long creationTime, DesktopSnapshot desktop,
         CancellationToken ct, Func<bool>? authorize)
         => ActivateWithin(pid, creationTime, desktop, StartupLimit, StartupLimit, ct, authorize);
@@ -90,13 +96,29 @@ internal static class LaunchForeground
     internal static Outcome ActivateWithin(int pid, long creationTime, DesktopSnapshot desktop,
         TimeSpan startupLimit, TimeSpan budget, CancellationToken ct, Func<bool>? authorize,
         bool useForegroundInputQueue = false)
+        => ActivateCore(pid, creationTime, desktop, startupLimit, budget, ct, authorize, useForegroundInputQueue, null);
+
+    internal static Outcome ActivateExistingBgi(int pid, string expectedImage, DesktopSnapshot desktop,
+        CancellationToken ct, Func<bool> authorize)
+    {
+        if (pid <= 0 || !BgiSessionLaunch.TryExecutable(expectedImage, out string image))
+            return new(false, "无法确认已有 BetterGI 的程序路径。");
+        using var process = OpenProcess(0x1000, false, (uint)pid);
+        if (process.IsInvalid || !GetProcessTimes(process, out long creation, out _, out _, out _))
+            return new(false, "无法验证已有 BetterGI 的进程实例。");
+        return ActivateCore(pid, creation, desktop, StartupLimit, StartupLimit, ct, authorize, true, image);
+    }
+
+    private static Outcome ActivateCore(int pid, long creationTime, DesktopSnapshot desktop,
+        TimeSpan startupLimit, TimeSpan budget, CancellationToken ct, Func<bool>? authorize,
+        bool useForegroundInputQueue, string? existingBgiImage)
     {
         try
         {
             if (CheckDesktop(desktop, ct, authorize) is { } unavailable) return new(false, unavailable);
-            if (pid <= 0 || creationTime < desktop.CapturedAt)
+            if (pid <= 0 || (existingBgiImage == null && creationTime < desktop.CapturedAt))
                 return new(false, "进程启动时间或标识不符合本次启动。");
-            var age = DateTime.UtcNow - DateTime.FromFileTimeUtc(creationTime);
+            var age = existingBgiImage == null ? DateTime.UtcNow - DateTime.FromFileTimeUtc(creationTime) : TimeSpan.Zero;
             if (age < TimeSpan.Zero || age >= startupLimit)
                 return new(false, "已错过本次启动的窗口确认时限。");
 
@@ -107,19 +129,59 @@ internal static class LaunchForeground
                 targetSession != (uint)desktop.Session.SessionId || !HasOwner(target, desktop.Session.OwnerSid))
                 return new(false, "已创建进程的标识、启动时间、会话或所有者校验未通过。");
 
+            if (existingBgiImage != null)
+            {
+                var path = new StringBuilder(32768);
+                int length = path.Capacity;
+                if (!QueryFullProcessImageNameW(target, 0, path, ref length) ||
+                    !string.Equals(path.ToString(), existingBgiImage, StringComparison.OrdinalIgnoreCase))
+                    return new(false, "已有 BetterGI 的程序路径与请求不一致。");
+            }
+
             var wait = Stopwatch.StartNew();
             TimeSpan remaining = startupLimit - age;
             if (budget < remaining) remaining = budget;
             bool sawWindow = false, sawUsableWindow = false, restoreRequested = false;
+            int attempts = 0;
+            Outcome? lastAttempt = null;
             while (wait.Elapsed < remaining)
             {
                 if (ct.IsCancellationRequested) return new(false, "焦点确认已取消或已到时限。");
                 if (WaitForSingleObject(target, 0) != waitTimeout) return new(false, "目标进程已退出或无法确认仍在运行。");
                 IntPtr foreground = GetForegroundWindow();
-                if (WindowPid(foreground) == pid)
-                    return VerifiedDesktop(desktop, ct, authorize, "目标窗口自行成为前台。");
+                if (HasKeyboardFocus(foreground, pid))
+                    return VerifiedDesktop(desktop, pid, ct, authorize, "目标窗口自行成为前台。");
 
-                ForegroundState state = ReadForegroundState(desktop, foreground);
+                ForegroundState state = WindowPid(foreground) == pid ? ForegroundState.Unchanged : ReadForegroundState(desktop, foreground);
+                // A resumed RDP desktop can deliver mouse activity after the launch was
+                // dispatched. Only settle input on the same shell desktop background.
+                if (useForegroundInputQueue && state == ForegroundState.InputChanged &&
+                    foreground == desktop.ForegroundWindow && foreground != IntPtr.Zero &&
+                    foreground == GetShellWindow() && WindowPid(foreground) == desktop.ForegroundPid &&
+                    ReadLastInput(out uint tick))
+                {
+                    if (unchecked((uint)Environment.TickCount - tick) < 350)
+                    {
+                        ct.WaitHandle.WaitOne(80);
+                        continue;
+                    }
+                    desktop = desktop with { LastInput = tick };
+                    state = ReadForegroundState(desktop, GetForegroundWindow());
+                }
+                // Task startup can change the active window before BGI finishes loading.
+                // Accept that transition only when no new input selected the other window.
+                if (useForegroundInputQueue && state == ForegroundState.Moved)
+                {
+                    int currentPid = WindowPid(foreground);
+                    using var current = OpenProcess(0x1000, false, (uint)currentPid);
+                    if (!current.IsInvalid && HasOwner(current, desktop.Session.OwnerSid) &&
+                        !ct.WaitHandle.WaitOne(120) && GetForegroundWindow() == foreground &&
+                        ReadLastInput(out uint latest) && latest == desktop.LastInput)
+                    {
+                        desktop = desktop with { ForegroundWindow = foreground, ForegroundPid = currentPid };
+                        state = ReadForegroundState(desktop, GetForegroundWindow());
+                    }
+                }
                 if (state is not (ForegroundState.Unchanged or ForegroundState.TemporarilyUnavailable))
                     return new(false, DescribeState(state));
 
@@ -128,13 +190,20 @@ internal static class LaunchForeground
                 sawUsableWindow |= window != IntPtr.Zero;
                 // NULL can occur mid-transition. Wait for the captured foreground to return
                 // before attempting activation, even if a candidate was found in the same pass.
-                if (window != IntPtr.Zero && state == ForegroundState.Unchanged &&
-                    ClaimWindow(window, pid, desktop, ct, authorize, useForegroundInputQueue,
-                        ref restoreRequested) is { } outcome) return outcome;
+                if (window != IntPtr.Zero && state == ForegroundState.Unchanged)
+                {
+                    var outcome = ClaimWindow(window, pid, desktop, ct, authorize, useForegroundInputQueue,
+                        ref restoreRequested, remaining - wait.Elapsed, attempts > 0, out bool retryable);
+                    if (outcome is { } result)
+                    {
+                        if (!retryable || !useForegroundInputQueue || ++attempts >= 3) return result;
+                        lastAttempt = result;
+                    }
+                }
 
                 if (ct.WaitHandle.WaitOne(80)) return new(false, "焦点确认已取消或已到时限。");
             }
-            return new(false, sawUsableWindow ? "已找到目标窗口，但前台窗口在时限内仍不可确认。"
+            return lastAttempt ?? new Outcome(false, sawUsableWindow ? "已找到目标窗口，但前台窗口在时限内仍不可确认。"
                 : sawWindow ? "等待超时：目标进程有窗口，未找到可激活的顶层窗口。"
                 : "等待超时：目标进程未出现顶层窗口。");
         }
@@ -168,8 +237,20 @@ internal static class LaunchForeground
         return authorize?.Invoke() == false ? "焦点请求已取消：目标会话授权未通过。" : null;
     }
 
-    private static Outcome VerifiedDesktop(DesktopSnapshot desktop, CancellationToken ct, Func<bool>? authorize, string evidence)
-        => CheckDesktop(desktop, ct, authorize) is { } unavailable ? new(false, unavailable) : new(true, evidence);
+    private static bool HasKeyboardFocus(IntPtr window, int pid)
+    {
+        if (window == IntPtr.Zero || !IsWindowVisible(window) || !IsWindowEnabled(window) || IsIconic(window)) return false;
+        uint thread = GetWindowThreadProcessId(window, out int owner);
+        var gui = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
+        return thread != 0 && owner == pid && GetGUIThreadInfo(thread, ref gui) &&
+            WindowPid(gui.Focus) == pid && GetForegroundWindow() == window;
+    }
+
+    private static Outcome VerifiedDesktop(DesktopSnapshot desktop, int pid, CancellationToken ct, Func<bool>? authorize, string evidence)
+    {
+        if (CheckDesktop(desktop, ct, authorize) is { } unavailable) return new(false, unavailable);
+        return HasKeyboardFocus(GetForegroundWindow(), pid) ? new(true, evidence) : new(false, "确认时目标窗口已失去键盘焦点。");
+    }
 
     private static ForegroundState ReadForegroundState(DesktopSnapshot desktop, IntPtr foreground)
     {
@@ -180,6 +261,7 @@ internal static class LaunchForeground
     private static ForegroundState ClassifyForeground(DesktopSnapshot desktop, IntPtr foreground, int pid, uint lastInput)
     {
         if (lastInput != desktop.LastInput) return ForegroundState.InputChanged;
+        if (foreground == IntPtr.Zero && desktop.ForegroundWindow == IntPtr.Zero) return ForegroundState.Unchanged;
         if (foreground == IntPtr.Zero || pid <= 0) return ForegroundState.TemporarilyUnavailable;
         return foreground == desktop.ForegroundWindow && pid == desktop.ForegroundPid
             ? ForegroundState.Unchanged : ForegroundState.Moved;
@@ -245,14 +327,16 @@ internal static class LaunchForeground
     }
 
     private static Outcome? ClaimWindow(IntPtr window, int pid, DesktopSnapshot desktop,
-        CancellationToken ct, Func<bool>? authorize, bool useForegroundInputQueue, ref bool restoreRequested)
+        CancellationToken ct, Func<bool>? authorize, bool useForegroundInputQueue, ref bool restoreRequested,
+        TimeSpan remaining, bool previousAttempt, out bool retryable)
     {
+        retryable = false;
         if (CheckDesktop(desktop, ct, authorize) is { } unavailable) return new(false, unavailable);
         if (WindowPid(window) != pid) return new(false, "准备激活时目标窗口已关闭或更换。");
 
         IntPtr foreground = GetForegroundWindow();
-        if (WindowPid(foreground) == pid) return VerifiedDesktop(desktop, ct, authorize, "目标窗口已在前台。");
-        ForegroundState state = ReadForegroundState(desktop, foreground);
+        if (HasKeyboardFocus(foreground, pid)) return VerifiedDesktop(desktop, pid, ct, authorize, "目标窗口已在前台。");
+        ForegroundState state = WindowPid(foreground) == pid ? ForegroundState.Unchanged : ReadForegroundState(desktop, foreground);
         if (state == ForegroundState.TemporarilyUnavailable) return null;
         if (state != ForegroundState.Unchanged) return new(false, DescribeState(state));
         if (IsIconic(window))
@@ -273,17 +357,44 @@ internal static class LaunchForeground
             accepted = attachedResult;
             call = accepted ? "通过目标桌面的前台输入队列激活" : "通过目标桌面的前台输入队列重试，Windows 未接受激活请求";
         }
+        // A background role agent can be denied even on the foreground input queue.
+        // Ask the UI Automation provider for this exact window to focus it. SetFocus
+        // can itself advance the last-input tick; the actual foreground is read first below.
+        foreground = GetForegroundWindow();
+        if ((!accepted || previousAttempt || WindowPid(foreground) == pid && !HasKeyboardFocus(foreground, pid)) &&
+            useForegroundInputQueue && FindResponsiveWindow(pid) == window &&
+            (WindowPid(foreground) == pid || ReadForegroundState(desktop, foreground) == ForegroundState.Unchanged) &&
+            CheckDesktop(desktop, ct, authorize) == null)
+        {
+            try
+            {
+                var element = AutomationElement.FromHandle(window);
+                if (CheckDesktop(desktop, ct, authorize) is { } changed) return new(false, changed);
+                foreground = GetForegroundWindow();
+                state = WindowPid(foreground) == pid ? ForegroundState.Unchanged : ReadForegroundState(desktop, foreground);
+                if (state != ForegroundState.Unchanged || WindowPid(window) != pid)
+                    return new(false, state == ForegroundState.Unchanged ? "准备激活时目标窗口已关闭或更换。" : DescribeState(state));
+                element.SetFocus();
+                call = "已通过 UI Automation 请求目标窗口焦点";
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or COMException or
+                ElementNotAvailableException or ElementNotEnabledException or UnauthorizedAccessException)
+            {
+                call = "目标窗口暂未接受 UI Automation 焦点请求";
+            }
+        }
         var wait = Stopwatch.StartNew();
-        while (wait.ElapsedMilliseconds < 500)
+        while (wait.ElapsedMilliseconds < 500 && wait.Elapsed < remaining)
         {
             foreground = GetForegroundWindow();
-            if (WindowPid(foreground) == pid)
-                return VerifiedDesktop(desktop, ct, authorize, call + "，已确认目标窗口在前台。");
-            state = ReadForegroundState(desktop, foreground);
+            if (HasKeyboardFocus(foreground, pid))
+                return VerifiedDesktop(desktop, pid, ct, authorize, call + "，已确认目标窗口在前台。");
+            state = WindowPid(foreground) == pid ? ForegroundState.Unchanged : ReadForegroundState(desktop, foreground);
             if (state is not (ForegroundState.Unchanged or ForegroundState.TemporarilyUnavailable))
                 return new(false, call + "。" + DescribeState(state));
             if (ct.WaitHandle.WaitOne(20)) return new(false, call + "，焦点确认已取消或已到时限。");
         }
+        retryable = true;
         return new(false, accepted ? call + "，等待实际前台确认超时。" : call + "。");
     }
 
@@ -371,6 +482,7 @@ internal static class LaunchForeground
     private static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam,
         uint flags, uint timeout, out UIntPtr result);
     [DllImport("user32.dll")] private static extern bool EnumWindows(WindowCallback callback, IntPtr parameter);
+    [DllImport("user32.dll")] private static extern IntPtr GetShellWindow();
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
@@ -391,6 +503,8 @@ internal static class LaunchForeground
     private static extern bool GetUserObjectInformationW(IntPtr obj, int index, StringBuilder name, int length, out int needed);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags, StringBuilder path, ref int length);
     [DllImport("kernel32.dll")]
     private static extern bool ProcessIdToSessionId(uint pid, out uint sessionId);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();

@@ -1,5 +1,8 @@
 using System;
 using System.Globalization;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Automation.Peers;
@@ -14,6 +17,17 @@ namespace SoulLink.Views;
 
 public partial class ConsolePage
 {
+    internal Task PrepareRdpForBgiAsync(Relay.SessionExplorer.Binding binding, CancellationToken ct)
+    {
+        var matches = _rows.Where(row => row.Console is { UsesFreeRdp: true, IsConnected: true } console &&
+            console.CurrentSessionId == binding.SessionId && console.MatchesConnectedTarget(row.Account)).Take(2).ToArray();
+        if (matches.Length != 1 || Relay.SessionExplorer.Inspect(binding.SessionId) != binding ||
+            RdpSessionOperation.ResolveOwner(matches[0].Account.EffectiveRdpUserName) != binding.OwnerSid)
+            return Task.CompletedTask;
+
+        return matches[0].Console!.PrepareFreeRdpForBgiAsync(ct);
+    }
+
     private void RefreshFreeRdpModuleUi()
     {
         if (!Dispatcher.CheckAccess())

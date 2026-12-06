@@ -9,6 +9,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using SoulLink.Services;
+using SoulLink.Relay;
 
 namespace SoulLink.Agent;
 
@@ -57,6 +58,7 @@ internal sealed class LanAgentConnection : IDisposable
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, "v1/poll");
         if (supportsSelfLogoff) request.Headers.Add("X-SoulLink-Capabilities", RdpSessionOperation.SelfLogoffCapability);
+        request.Headers.Add(SessionProgramLaunch.BgiForegroundCapabilityHeader, "1");
         using var response = await _client.SendAsync(request, ct).ConfigureAwait(false);
         return (await ReadAsync<PollResponse>(response, ct).ConfigureAwait(false)).Command;
     }

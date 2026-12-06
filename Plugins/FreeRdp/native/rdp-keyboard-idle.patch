@@ -1,0 +1,196 @@
+--- a/client/SDL/SDL3/sdl_soullink_video.cpp
++++ b/client/SDL/SDL3/sdl_soullink_video.cpp
+@@ -111,7 +111,7 @@
+ constexpr unsigned MaximumProtocolResumeAttempts = 4;
+ 
+ enum class WakePhase : uintptr_t { None, Recovering, Presented, TimedOut, Canceled, CachedWhileHidden };
+-enum class WakeTrigger : uintptr_t { None, ViewportClick, Normal, FrontendStop };
++enum class WakeTrigger : uintptr_t { None, ViewportClick, Normal, FrontendStop, Keyboard };
+ enum WakeFlags : uintptr_t
+ {
+ 	WakeResumeSent = 1, WakeResumeFailed = 2, WakeRefreshSent = 4, WakeRefreshFailed = 8,
+@@ -238,13 +238,13 @@
+ 	Activity activity = Activity::Unknown;
+ 	RemoteMaskGate remoteMaskGate = RemoteMaskGate::Disabled;
+ 	ULONGLONG lastHeartbeat = 0;
+-	ULONGLONG lastViewportClick = 0;
++	ULONGLONG lastViewportInput = 0;
+ 	Uint64 nextPresent = 0;
+ 	ULONGLONG retryProtocolAt = 0;
+ 	ULONGLONG retryPresentAt = 0;
+ 	unsigned reducedFps = DefaultReducedFps;
+ 	unsigned inputIdleSeconds = DefaultInputIdleSeconds;
+-	bool viewportClickWake = false;
++	WakeTrigger pendingViewportWake = WakeTrigger::None;
+ 	bool autoProtocolBypass = false;
+ 	bool reducedViewport = false;
+ 	bool backgroundMask = false;
+@@ -376,12 +376,12 @@
+ 		return;
+ 	wake.phase = phase;
+ 	wake.finishedAt = now;
+-	if (wake.trigger != WakeTrigger::ViewportClick)
++	if (wake.trigger != WakeTrigger::ViewportClick && wake.trigger != WakeTrigger::Keyboard)
+ 		return;
+ 	if (phase == WakePhase::Canceled)
+-		control.lastViewportClick = 0;
++		control.lastViewportInput = 0;
+ 	else
+-		control.lastViewportClick = now;
++		control.lastViewportInput = now;
+ 	if (phase == WakePhase::TimedOut && wake.transportWasPaused)
+ 	{
+ 		control.autoProtocolBypass = true;
+@@ -403,8 +403,8 @@
+ 		control.refreshAllowed.store(false);
+ 	control.protocolAccepted = true;
+ 	control.nextPresent = 0;
+-	control.lastViewportClick = 0;
+-	control.viewportClickWake = false;
++	control.lastViewportInput = 0;
++	control.pendingViewportWake = WakeTrigger::None;
+ 	control.protocolResumeFailures = 0;
+ 	control.retryProtocolAt = 0;
+ 	wakeVideoPoll();
+@@ -427,9 +427,9 @@
+ 	std::ignore = SDL_PushEvent(&wake);
+ }
+ 
+-bool hasRecentViewportClick(ULONGLONG now)
+-{
+-	return control.lastViewportClick && now - control.lastViewportClick < control.inputIdleSeconds * 1000ULL;
++bool hasRecentViewportInput(ULONGLONG now)
++{
++	return control.lastViewportInput && now - control.lastViewportInput < control.inputIdleSeconds * 1000ULL;
+ }
+ 
+ bool isForegroundViewer(HWND hwnd)
+@@ -498,15 +498,15 @@
+ 	}
+ }
+ 
+-void noteViewportClick()
++void noteViewportInput(WakeTrigger trigger)
+ {
+ 	const auto now = GetTickCount64();
+-	if (!hasRecentViewportClick(now))
+-	{
+-		control.viewportClickWake = true;
++	if (!hasRecentViewportInput(now))
++	{
++		control.pendingViewportWake = trigger;
+ 		wakeVideoPoll();
+ 	}
+-	control.lastViewportClick = now;
++	control.lastViewportInput = now;
+ }
+ 
+ void beginMaskRemoval()
+@@ -731,8 +731,8 @@
+ 		control.nextViewportReplayAt = 0;
+ 		control.drawingWasExpected = false;
+ 		control.reducedViewport = false;
+-		control.lastReducedFps = control.lastViewportClick = 0;
+-		control.viewportClickWake = false;
++		control.lastReducedFps = control.lastViewportInput = 0;
++		control.pendingViewportWake = WakeTrigger::None;
+ 		control.autoProtocolBypass = false;
+ 		control.wake = {};
+ 		control.lastWakeValues.fill(0);
+@@ -899,7 +899,7 @@
+ 		}
+ 		else if (message == control.viewportClickMessage && wParam == 1 && control.parent &&
+ 		         control.ready && control.mode == Mode::Auto)
+-			noteViewportClick();
++			noteViewportInput(WakeTrigger::ViewportClick);
+ 		return 0;
+ 	}
+ 
+@@ -928,7 +928,7 @@
+ 			const auto result = DefSubclassProc(hwnd, message, wParam, lParam);
+ 			requestViewerFocus(hwnd);
+ 			if (control.mode == Mode::Auto)
+-				noteViewportClick();
++				noteViewportInput(WakeTrigger::ViewportClick);
+ 			return result;
+ 		}
+ 	}
+@@ -1652,6 +1652,12 @@
+ 			if (index == LeftAltShortcut || index == RightAltShortcut)
+ 				control.altDelivered[index] = down;
+ 			translated = shortcutKeyEvent(index, down, event.user.timestamp);
++			if (control.mode == Mode::Auto && (down || canRouteHostedKeyboard()))
++			{
++				noteViewportInput(WakeTrigger::Keyboard);
++				if (control.pendingViewportWake != WakeTrigger::None)
++					sdl_soullink_video_poll(sdl);
++			}
+ 		}
+ 		event = translated;
+ 		return;
+@@ -1701,6 +1707,10 @@
+ 	}
+ 	if (control.mode != Mode::Auto)
+ 		return;
++
++	if (keyEvent && sdl.isConnected() && event.key.windowID == control.sdlWindowId &&
++	    (control.parent ? canRouteHostedKeyboard() : canAcceptFocusedInput(control.window, false)))
++		noteViewportInput(WakeTrigger::Keyboard);
+ 
+ 	// Relative mouse mode can deliver hardware button presses through SDL raw input.
+ 	if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.which &&
+@@ -1712,9 +1722,9 @@
+ 		    SDL_GetWindowID(window->window()) == event.button.windowID &&
+ 		    SDL_GetWindowRelativeMouseMode(window->window()) && GetCursorPos(&point) &&
+ 		    ScreenToClient(control.window, &point) && mouseWithinViewer(control.window, point))
+-			noteViewportClick();
+-	}
+-	if (control.viewportClickWake)
++			noteViewportInput(WakeTrigger::ViewportClick);
++	}
++	if (control.pendingViewportWake != WakeTrigger::None)
+ 		sdl_soullink_video_poll(sdl);
+ }
+ 
+@@ -1864,8 +1874,8 @@
+ 		control.refreshAllowed.store(false);
+ 		control.drawingWasExpected = false;
+ 		control.reducedViewport = false;
+-		control.lastViewportClick = 0;
+-		control.viewportClickWake = false;
++		control.lastViewportInput = 0;
++		control.pendingViewportWake = WakeTrigger::None;
+ 		control.autoProtocolBypass = false;
+ 		control.protocolCommand.store(0);
+ 		control.protocolApplied.store(false);
+@@ -1895,9 +1905,9 @@
+ 		                control.lastViewportState);
+ 	const bool mask = control.backgroundMask && !foreground;
+ 	const bool automatic = control.mode == Mode::Auto;
+-	if (automatic && control.viewportClickWake && !wakeInProgress() && wakeCanStart())
+-		startWake(WakeTrigger::ViewportClick, now);
+-	control.viewportClickWake = false;
++	if (automatic && control.pendingViewportWake != WakeTrigger::None && !wakeInProgress() && wakeCanStart())
++		startWake(control.pendingViewportWake, now);
++	control.pendingViewportWake = WakeTrigger::None;
+ 	auto& wake = control.wake;
+ 	const auto refreshResult = control.refreshWakeResult.exchange(0);
+ 	if (refreshResult && (refreshResult >> 1) == wake.sequence)
+@@ -1917,7 +1927,7 @@
+ 		if (now - wake.started >= WakeTimeout)
+ 			finishWake(WakePhase::TimedOut, now);
+ 	}
+-	const bool inputOverride = automatic && (wakeInProgress() || hasRecentViewportClick(now));
++	const bool inputOverride = automatic && (wakeInProgress() || hasRecentViewportInput(now));
+ 	auto settings = sdl.context()->settings;
+ 	const bool canSuppress = freerdp_settings_get_bool(settings, FreeRDP_SuppressOutput);
+ 	const bool idle = control.activity == Activity::Idle && control.lastHeartbeat &&
+@@ -1929,7 +1939,7 @@
+ 	                       (control.mode == Mode::Pause && !wantsPause);
+ 	const bool wantsAnyPause = wantsPause || wantsStop;
+ 	// Background sessions can suspend without presenting a mask. Returning to the viewport
+-	// stages the mask while keeping Auto selected. Only an explicit click overrides idle.
++	// stages the mask while keeping Auto selected. Activity in this viewport overrides idle.
+ 	const bool hasDesktop = control.hasDesktop.load();
+ 	const bool maskEnabled = (control.remoteMaskOptions & (wantsPause ? RdpMaskOption : FrontendMaskOption)) != 0;
+ 	if (!automatic || !wantsPause || !hasDesktop ||

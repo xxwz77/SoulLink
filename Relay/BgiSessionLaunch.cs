@@ -176,12 +176,12 @@ internal static class BgiSessionLaunch
             await BgiQueuePipe.WriteAsync(pipe, request, deadline.Token).ConfigureAwait(false);
             var reply = await BgiQueuePipe.ReadAsync<Reply>(pipe, deadline.Token).ConfigureAwait(false);
             if (request.UseExplorer)
-                return reply.ExplorerSubmitted == reply.Ok && reply.Pid == 0 && !reply.ForegroundConfirmed.HasValue &&
-                    !reply.ElevatedByConsent && !reply.UsedDesktopAdministrator ? reply : new(false, ExplorerUnknown);
+                return reply.Ok && (!reply.ExplorerSubmitted || reply.Pid <= 0 || reply.ForegroundConfirmed != true)
+                    ? new(false, SessionProgramLaunch.BgiForegroundFailure) : reply;
             if (reply.ExplorerSubmitted) return new(false, Unknown);
             bool wrongMode = request.RunAsAdmin ? !reply.ElevatedByConsent && !reply.UsedDesktopAdministrator
                 : reply.UsedDesktopAdministrator;
-            return reply.Ok && (reply.Pid <= 0 || wrongMode)
+            return reply.Ok && (reply.Pid <= 0 || wrongMode || reply.ForegroundConfirmed != true)
                 ? new(false, Unknown) : reply;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or
@@ -222,26 +222,35 @@ internal static class BgiSessionLaunch
                 SessionExplorer.Inspect(binding.SessionId) == binding && AgentSecurity.InputDesktopReady(binding.SessionId) &&
                 (!desktopAdministrator || MatchesDesktopAdministrator(binding, identity));
             LaunchForeground.Outcome foreground = default;
-            var reply = ExecuteCore(request, Authorized, HasBetterGi, CanRequestConsent,
+            var reply = ExecuteCore(request with { BringToForeground = true }, Authorized, HasBetterGi, CanRequestConsent,
                 (exe, group, consent) => StartProgram(exe, group, consent, binding, desktopAdministrator,
-                    request.BringToForeground, Authorized, deadline.Token, out foreground), desktopAdministrator,
-                (exe, group, consent) => RdpDropDestination.SubmitDesktopBgiLaunch(exe,
-                    group.Length == 0 ? "" : "--startGroups " + BgiTaskArguments.QuoteName(group), consent,
-                    shellPid => Authorized() && (desktopAdministrator || CanRequestConsent()) &&
-                        MatchesExplorerSession(shellPid, binding, identity.AccessToken, desktopAdministrator)));
-            if (request.BringToForeground && reply.Ok && !reply.ExplorerSubmitted)
-            {
-                // Preserve a successful creation even if focus confirmation reached its limit.
-                using var response = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                BgiQueuePipe.WriteAsync(pipe, reply with
+                    true, Authorized, deadline.Token, out foreground), desktopAdministrator,
+                (exe, group, consent) =>
                 {
+                    var explorer = SessionProgramLaunch.StartBgiThroughExplorer(exe,
+                        group.Length == 0 ? "" : "--startGroups " + BgiTaskArguments.QuoteName(group),
+                        Path.GetDirectoryName(exe)!, binding, consent, Authorized,
+                        shellPid => MatchesExplorerSession(shellPid, binding, identity.AccessToken, desktopAdministrator),
+                        () => CanRequestConsent() ? SessionProgramLaunch.ConsentCheck.Allowed : SessionProgramLaunch.ConsentCheck.UnverifiedSession,
+                        deadline.Token);
+                    return new Reply(explorer.Ok, explorer.Message, explorer.Pid, ForegroundConfirmed: explorer.BgiForegroundConfirmed)
+                    {
+                        ExplorerSubmitted = explorer.BgiForegroundConfirmed.HasValue
+                    };
+                });
+            if (!request.UseExplorer && reply.Ok)
+            {
+                reply = reply with
+                {
+                    Ok = foreground.Confirmed,
                     ForegroundConfirmed = foreground.Confirmed,
                     ForegroundDiagnostic = foreground.Diagnostic,
-                    Message = reply.Message + " " + foreground.Diagnostic
-                }, response.Token)
-                    .GetAwaiter().GetResult();
+                    Message = foreground.Confirmed ? SessionProgramLaunch.BgiForegroundSuccess
+                        : SessionProgramLaunch.BgiForegroundFailure + foreground.Diagnostic
+                };
             }
-            else BgiQueuePipe.WriteAsync(pipe, reply, deadline.Token).GetAwaiter().GetResult();
+            using var response = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            BgiQueuePipe.WriteAsync(pipe, reply, response.Token).GetAwaiter().GetResult();
             return reply.Ok ? 0 : 5;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TimeoutException or
@@ -257,7 +266,7 @@ internal static class BgiSessionLaunch
 
     private static Reply ExecuteCore(Request request, Func<bool> authorized, Func<int, bool> alreadyRunning,
         Func<bool> canRequestConsent, Func<string, string, bool, int> start, bool desktopAdministrator,
-        Func<string, string, bool, RdpDropDestination.ExplorerLaunch>? submitExplorer)
+        Func<string, string, bool, Reply>? submitExplorer)
     {
         if (request.Session == null || (desktopAdministrator && !request.RunAsAdmin) || !authorized()) return new(false, Unavailable);
         if (request.UseExplorer && (!request.RunAsAdmin || !request.BringToForeground || submitExplorer == null))
@@ -327,18 +336,7 @@ internal static class BgiSessionLaunch
                     ManifestLevel: manifestLevel);
             if (!authorized()) return new(false, Unavailable);
             if (request.UseExplorer)
-            {
-                return submitExplorer!(exe, request.Group, !desktopAdministrator) switch
-                {
-                    RdpDropDestination.ExplorerLaunch.Submitted => new(true,
-                        "资源管理器已接受 BetterGI 启动请求。请在目标会话确认进程和前台窗口。", ManifestLevel: manifestLevel)
-                        { ExplorerSubmitted = true },
-                    RdpDropDestination.ExplorerLaunch.Cancelled => new(false, "目标会话取消了 Windows 管理员授权。",
-                        ManifestLevel: manifestLevel),
-                    RdpDropDestination.ExplorerLaunch.Unknown => new(false, ExplorerUnknown, ManifestLevel: manifestLevel),
-                    _ => new(false, "无法确认目标会话的资源管理器桌面或登录权限。", ManifestLevel: manifestLevel)
-                };
-            }
+                return submitExplorer!(exe, request.Group, !desktopAdministrator) with { ManifestLevel = manifestLevel };
             return Started(start(exe, request.Group, true), true);
         }
 
@@ -516,7 +514,7 @@ internal static class BgiSessionLaunch
         {
             desktop = LaunchForeground.CaptureDesktop(session.SessionId, session.OwnerSid, out string diagnostic);
             foreground = new(false, diagnostic);
-            if (!authorize()) return PermissionChangedBeforeStart;
+            if (desktop == null || !authorize()) return PermissionChangedBeforeStart;
         }
         using var process = Process.Start(CreateStartInfo(exe, group, consent));
         if (process == null) return 0;

@@ -140,7 +140,8 @@ internal sealed class LanAgentListener : IDisposable
             case ("GET", "/v1/poll"):
                 deadline.CancelAfter(TimeSpan.FromSeconds(20));
                 result = await LanAgentHost.PollAsync(account, token, ct,
-                    headers.GetValueOrDefault("X-SoulLink-Capabilities") == RdpSessionOperation.SelfLogoffCapability).ConfigureAwait(false);
+                    headers.GetValueOrDefault("X-SoulLink-Capabilities") == RdpSessionOperation.SelfLogoffCapability,
+                    headers.GetValueOrDefault(SoulLink.Relay.SessionProgramLaunch.BgiForegroundCapabilityHeader) == "1").ConfigureAwait(false);
                 break;
             case ("POST", "/v1/authorize-logoff"):
                 if (count != 0 || !Guid.TryParseExact(query["id"], "N", out var commandId)) throw new InvalidDataException();

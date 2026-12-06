@@ -108,8 +108,12 @@ public static class FlowEditorCheck
          {
              canvas.Select(node);
              var mode = Descendants(panel).OfType<ComboBox>().Single(box => Equals(box.Tag, "launchMode"));
-             Check(Equals((mode.SelectedItem as ComboBoxItem)?.Tag, "Explorer"), $"{node.Type} 默认使用资源管理器");
+             Check(mode.Items.Cast<ComboBoxItem>().Select(item => item.Tag?.ToString())
+                 .SequenceEqual(["ChildProcess", "Explorer", "HiddenBat"]), $"{node.Type} 提供三种启动方式");
+             Check(Equals((mode.SelectedItem as ComboBoxItem)?.Tag, "ChildProcess"), $"{node.Type} 默认使用子进程");
              mode.SelectedIndex = 1;
+             Check(node.Get("launchMode") == "Explorer", $"{node.Type} 保存资源管理器");
+             mode.SelectedIndex = 2;
              Check(node.Get("launchMode") == "HiddenBat", $"{node.Type} 保存隐藏 BAT");
              if (node.Type is FlowNodeType.ActStartOneDragon or FlowNodeType.ActStartGroups)
              {
@@ -132,6 +136,17 @@ public static class FlowEditorCheck
                  path.Text = @"C:\Test\a.exe";
                  Check(mode.IsEnabled, "改回程序路径后可选择启动方式");
              }
+         }
+         foreach (var (nodeType, savedMode) in new[]
+         {
+             (FlowNodeType.ActStartGroups, "Explorer"), (FlowNodeType.ActStartOneDragon, "HiddenBat")
+         })
+         {
+             var node = draft.Nodes.Single(node => node.Type == nodeType);
+             node.Set("launchMode", savedMode);
+             canvas.Select(node);
+             var mode = Descendants(panel).OfType<ComboBox>().Single(box => Equals(box.Tag, "launchMode"));
+             Check(Equals((mode.SelectedItem as ComboBoxItem)?.Tag, savedMode), $"{nodeType} 保留旧版已选的 {savedMode}");
          }
          return fails;
      }

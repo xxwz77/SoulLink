@@ -13,6 +13,7 @@
     <Compile Include="..\..\Services\AutomationRunner.cs" />
     <Compile Include="..\..\Services\FlowActionBinding.cs" />
     <Compile Include="..\..\Services\BgiTaskArguments.cs" />
+    <Compile Include="..\..\Services\BgiBatchLaunch.cs" />
     <Compile Include="..\..\Models\BgiQueueMode.cs" />
   </ItemGroup>
 </Project>

@@ -75,6 +75,7 @@ namespace SoulLink.Views
         public MainWindow()
         {
             InitializeComponent();
+            InitializeSidebarSubmenus();
             ApplyMainPageCardTheme();
 
             // ── ★ 必须是非分层窗口 ──
@@ -93,6 +94,7 @@ namespace SoulLink.Views
             RouteRepository.Changed += RefreshRouteUploadEntry;
             DesktopPlugins.Changed += RefreshBgiJsPage;
             DesktopPlugins.Changed += RefreshMiyousheModules;
+            DesktopPlugins.Changed += RefreshOpenSidebarSubmenu;
             ModuleLayoutSettings.Changed += RefreshModuleNavigation;
             Closed += (_, _) =>
             {
@@ -100,6 +102,8 @@ namespace SoulLink.Views
                 RouteRepository.Changed -= RefreshRouteUploadEntry;
                 DesktopPlugins.Changed -= RefreshBgiJsPage;
                 DesktopPlugins.Changed -= RefreshMiyousheModules;
+                DesktopPlugins.Changed -= RefreshOpenSidebarSubmenu;
+                CloseSidebarSubmenu();
                 ModuleLayoutSettings.Changed -= RefreshModuleNavigation;
                 if (PageMiyoushe.Children.Count != 0) MiyousheModuleView.OnPageDeactivated();
                 if (PageMessages.Children.Count != 0) MessageCenterView.SetActive(false);
@@ -419,6 +423,7 @@ namespace SoulLink.Views
         protected override void OnDeactivated(EventArgs e)
         {
             base.OnDeactivated(e);
+            CloseSidebarSubmenu();
             InputTrace.Write("MAIN_DEACT", "主窗口失活 IsVisible=" + IsVisible
                 + " state=" + WindowState + " 调用方=" + InputTrace.Caller(3));
             _navOverlayWindow?.HideForOwnerState();
@@ -1015,7 +1020,7 @@ namespace SoulLink.Views
             {
                 CancelHideTimer();
                 if (!_autoHide) return;
-                if (NavRail.IsMouseOver) return;
+                if (NavRail.IsMouseOver || SidebarSubmenuInUse) return;
                 SetNavCollapsed(true, "鼠标离开");
             };
             _hideTimer.Start();
@@ -1196,6 +1201,7 @@ namespace SoulLink.Views
         private void SetNavCollapsed(bool collapsed, string reason, bool animateTransition = true)
         {
             if (_navStartupLayout) return;
+            if (_navCollapsed != collapsed) CloseSidebarSubmenu();
             CancelHideTimer();
             CancelHoverTimer();
 
@@ -1530,6 +1536,7 @@ namespace SoulLink.Views
 
         private void SetActivePage(string tag, string? accountId = null)
         {
+            CloseSidebarSubmenu();
             if (tag == "automation") tag = "launch";
             if (tag == "messages" && !MessageCenterPage.Available) return;
             if (tag == "miyoushe" && !MiyousheModules.AnyEnabled) return;

@@ -89,6 +89,7 @@ internal static class WorkbenchMergeService
     private static void CopyDailyState(AutomationFlow result, List<AutomationFlow> sources)
     {
         var resultNodes = result.Nodes.ToDictionary(node => node.Id, StringComparer.OrdinalIgnoreCase);
+        var changedSchedules = new List<string>();
         foreach (var source in sources)
         {
             foreach (var original in source.Nodes)
@@ -100,7 +101,15 @@ internal static class WorkbenchMergeService
                     string day = PlcLogic.EndLatchDay(source, original);
                     if (day.Length > 0) result.EndLatchDays[id] = day;
                 }
-                if (node.Params.Count != original.Params.Count ||
+                if (node.Type == FlowNodeType.TrigSchedule)
+                {
+                    if (!PlcSchedule.SameTiming(node, original))
+                    {
+                        changedSchedules.Add(id);
+                        continue;
+                    }
+                }
+                else if (node.Params.Count != original.Params.Count ||
                     original.Params.Any(param => node.Params.GetValueOrDefault(param.Key) != param.Value)) continue;
                 if (source.ScheduleFireCount.TryGetValue(original.Id, out var fires)) result.ScheduleFireCount[id] = fires;
                 if (source.ScheduleCycleDay.TryGetValue(original.Id, out var cycle)) result.ScheduleCycleDay[id] = cycle;
@@ -109,7 +118,9 @@ internal static class WorkbenchMergeService
             }
         }
         if (result.EndNode is { } first) result.DailyLatchKey = result.EndLatchDays.GetValueOrDefault(first.Id) ?? "";
-        result.RunComplete = PlcLogic.IsDailyComplete(result, DateTime.Now);
+        var now = DateTime.Now;
+        FlowEdits.ResetEditedSchedules(result, changedSchedules, now, commit: true);
+        result.RunComplete = PlcLogic.IsDailyComplete(result, now);
     }
 
     private static List<AutomationFlow> ResolveSources(AppConfig config, IReadOnlySet<string> ids)

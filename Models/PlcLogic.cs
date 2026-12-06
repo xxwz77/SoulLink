@@ -189,6 +189,9 @@ namespace SoulLink.Models
 
         public static (string Field, string Message)? Validate(FlowNode node) => Read(node, out _);
 
+        internal static bool SameTiming(FlowNode first, FlowNode second)
+            => Read(first, out var left) == null && Read(second, out var right) == null && left == right;
+
         private static (string Field, string Message)? Read(FlowNode node, out Period period)
         {
             period = default;

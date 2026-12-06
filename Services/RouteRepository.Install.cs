@@ -33,9 +33,10 @@ internal static partial class RouteRepository
     }
 
     private static async Task<RouteRepositoryResult> ApplyAsync(RouteCloudSession session, RouteRepositoryCatalog catalog,
-        string? targetKey, CancellationToken ct, string? singleRoute = null, IReadOnlySet<string>? scheduledTargets = null)
+        string? targetKey, CancellationToken ct, string? singleRoute = null, IReadOnlySet<string>? scheduledTargets = null,
+        bool automatic = false)
     {
-        var selections = ForCloud(session.Key).Where(selection => selection.Subscribed &&
+        var selections = ForCloud(session.Key).Where(selection => (automatic ? selection.UpdatesAutomatically : selection.Subscribed) &&
             (targetKey == null || selection.Target == targetKey) &&
             (scheduledTargets == null || scheduledTargets.Contains(selection.Target))).ToArray();
         if (selections.Length == 0) return new(0, 0);
@@ -43,6 +44,8 @@ internal static partial class RouteRepository
         var plans = new List<Work>();
         var collectors = new Dictionary<string, CollectCdRouteSync>(StringComparer.Ordinal);
         Dictionary<string, string> touched = new(StringComparer.Ordinal);
+        var needsFolderSync = new HashSet<string>(StringComparer.Ordinal);
+        var failedTargets = new HashSet<string>(StringComparer.Ordinal);
         int updated = 0;
         int failed = 0;
         string? backup = null;
@@ -50,27 +53,35 @@ internal static partial class RouteRepository
         {
             if (!targets.TryGetValue(selection.Target, out var target)) continue;
             var work = new List<Work>();
+            bool syncFolders = singleRoute == null && selection.Folders is { Count: > 0 } &&
+                (targetKey != null || selection.FolderRevision != catalog.Revision);
             foreach (var route in catalog.Routes)
             {
                 if (!selection.Includes(route.Path) ||
                     (singleRoute != null && !string.Equals(singleRoute, route.Path, StringComparison.OrdinalIgnoreCase)))
                     continue;
                 var choice = selection.Choices.GetValueOrDefault(route.Path) ?? new(true, 0);
-                if (DesiredVersion(choice, route.Versions) is { } version)
+                var version = DesiredVersion(choice, route.Versions);
+                if (version == null && syncFolders && !choice.Requested.HasValue &&
+                    !File.Exists(Path.Combine(selection.Path, route.Path)))
+                    version = route.Versions.FirstOrDefault(candidate => candidate.Number == choice.Installed);
+                if (version != null)
                     work.Add(new(selection, route.Path, version));
                 else if (choice.Requested.HasValue)
                 {
+                    failedTargets.Add(target.Key);
                     failed++;
                     ApplicationLog.Write("route-repository", "所选路线历史版本已不可用。", target.Name);
                 }
             }
-            if (work.Count == 0 && !selection.CollectorPending) continue;
+            if (work.Count == 0 && !selection.CollectorPending && !syncFolders) continue;
             try
             {
                 NormalizeRoot(selection.Path);
                 if (selection.Collector is { Length: > 0 } collector)
                     collectors[target.Key] = CollectCdRouteSync.Resolve(target.CollectorRoot, ct, collector);
                 plans.AddRange(work);
+                if (syncFolders) needsFolderSync.Add(target.Key);
             }
             catch (Exception error) when (IsFileError(error))
             {
@@ -78,7 +89,7 @@ internal static partial class RouteRepository
                 ApplicationLog.Write("route-repository", error.Message, target.Name);
             }
         }
-        if (plans.Count == 0 && collectors.Count == 0) return new(0, failed);
+        if (plans.Count == 0 && collectors.Count == 0 && needsFolderSync.Count == 0) return new(0, failed);
 
         bool preservePaths = catalog.SupportsPathBundles;
         var operations = plans.ToLookup(work => new BundleItem(preservePaths ? work.Path : work.Version.Sha256, work.Version));
@@ -96,6 +107,8 @@ internal static partial class RouteRepository
                 catch (Exception error) when (IsFileError(error) || error is HttpRequestException)
                 {
                     failed += batch.Sum(item => operations[item].Count());
+                    foreach (var item in batch)
+                        foreach (var work in operations[item]) failedTargets.Add(work.Selection.Target);
                     ApplicationLog.Write("route-repository", "下载路线失败：" + error.Message);
                     ResetBatchFiles(folder, batch);
                     continue;
@@ -114,7 +127,7 @@ internal static partial class RouteRepository
                             {
                                 InstallFile(selection, operation.Path, item.Version, Path.Combine(folder, item.StagingName), ref backup);
                                 var state = choices[selection.Target];
-                                var prior = state.GetValueOrDefault(operation.Path) ?? new(true, 0);
+                                var prior = state.GetValueOrDefault(operation.Path) ?? new(false, 0);
                                 state[operation.Path] = prior with
                                 {
                                     Installed = operation.Version.Number,
@@ -128,6 +141,7 @@ internal static partial class RouteRepository
                             catch (Exception error) when (IsFileError(error))
                             {
                                 failed++;
+                                failedTargets.Add(selection.Target);
                                 ApplicationLog.Write("route-repository", $"{operation.Path} 安装失败：{error.Message}", targetName);
                             }
                         }
@@ -140,6 +154,29 @@ internal static partial class RouteRepository
                 }
                 finally { DesktopUpdateGate.Instance.Release(); }
                 ResetBatchFiles(folder, batch);
+            }
+
+            foreach (var selection in ForCloud(session.Key).Where(selection =>
+                         needsFolderSync.Contains(selection.Target) && !failedTargets.Contains(selection.Target)))
+            {
+                await DesktopUpdateGate.Instance.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    int removed = CleanSubscribedFolders(selection, catalog.Routes, ref backup, ct);
+                    Store(selection with
+                    {
+                        FolderRevision = catalog.Revision,
+                        CollectorPending = selection.CollectorPending || (removed > 0 && collectors.ContainsKey(selection.Target))
+                    });
+                    if (removed > 0)
+                        ApplicationLog.Write("route-repository", $"已清理订阅文件夹中 {removed} 个旧文件。", targets[selection.Target].Name);
+                }
+                catch (Exception error) when (IsFileError(error))
+                {
+                    failed++;
+                    ApplicationLog.Write("route-repository", "清理订阅文件夹失败：" + error.Message, targets[selection.Target].Name);
+                }
+                finally { DesktopUpdateGate.Instance.Release(); }
             }
 
             foreach (var (key, collector) in collectors)
@@ -295,6 +332,68 @@ internal static partial class RouteRepository
             File.Move(pending, target, overwrite: true);
         }
         finally { TryDelete(pending); }
+    }
+
+    private static int CleanSubscribedFolders(RouteRepositorySelection selection, RouteRepositoryItem[] routes,
+        ref string? backup, CancellationToken ct)
+    {
+        string root = NormalizeRoot(selection.Path);
+        var expected = selection.Folders!.ToDictionary(folder => folder,
+            _ => new HashSet<string>(StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase);
+        foreach (var route in routes)
+            for (int i = route.Path.LastIndexOf('/'); i > 0; i = route.Path.LastIndexOf('/', i - 1))
+                if (expected.TryGetValue(route.Path[..i], out var folderFiles))
+                    folderFiles.Add(Path.GetFullPath(Path.Combine(root, route.Path)));
+
+        int removed = 0;
+        foreach (var (folder, files) in expected)
+        {
+            // A folder absent from this catalog has no verified replacement.
+            if (files.Count == 0) continue;
+            if (!SafeRelativePath(folder + "/.json")) throw new InvalidDataException("订阅文件夹路径无效。");
+            string destination = NormalizeRoot(Path.Combine(root, folder));
+            foreach (string file in files)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!File.Exists(file)) throw new IOException("订阅文件夹仍有路线未写入，无法清理旧文件。");
+                NormalizeRoot(Path.GetDirectoryName(file)!);
+                RejectLink(file);
+            }
+
+            var pending = new Stack<string>();
+            var obsolete = new List<string>();
+            pending.Push(destination);
+            while (pending.TryPop(out var directory))
+            {
+                ct.ThrowIfCancellationRequested();
+                RejectLink(directory);
+                foreach (var entry in new DirectoryInfo(directory).EnumerateFileSystemInfos())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    RejectLink(entry.FullName);
+                    if (entry is DirectoryInfo child) pending.Push(child.FullName);
+                    else if (!files.Contains(entry.FullName)) obsolete.Add(entry.FullName);
+                }
+            }
+
+            foreach (string file in obsolete)
+            {
+                ct.ThrowIfCancellationRequested();
+                NormalizeRoot(Path.GetDirectoryName(file)!);
+                RejectLink(file);
+                if (App.Config.Settings.RouteUpdate.BackupBeforeReplace)
+                {
+                    backup ??= Path.Combine(RouteUpdater.BackupRoot, $"{DateTime.Now:yyyyMMdd_HHmmss}_repository_{Guid.NewGuid():N}");
+                    string key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(selection.Target)))[..16];
+                    string saved = Path.Combine(backup, key, Path.GetRelativePath(root, file));
+                    Directory.CreateDirectory(Path.GetDirectoryName(saved)!);
+                    if (!File.Exists(saved)) File.Copy(file, saved);
+                }
+                File.Delete(file);
+                removed++;
+            }
+        }
+        return removed;
     }
 
     private static void PackFolder(string path, string zip, CancellationToken ct)

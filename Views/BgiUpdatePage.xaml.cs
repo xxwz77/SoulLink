@@ -809,7 +809,16 @@ namespace SoulLink.Views
             {
                 UserName = t.UserName,
                 BgiExePath = t.BgiPath,
-                AfterUpdate = ExperimentalModule.EffectiveAction(App.Config.Settings, t.UserName, t.BgiPath)
+                AfterUpdate = ExperimentalModule.EffectiveAction(App.Config.Settings, t.UserName, t.BgiPath),
+                RequireAccess = () => Dispatcher.Invoke(() =>
+                {
+                    var paths = App.Config.Settings.BgiPaths?.Where(entry =>
+                        string.Equals(entry.Key, t.UserName, StringComparison.OrdinalIgnoreCase)).ToArray();
+                    if (!AccountScope.Allows(t.UserName) || paths is not [{ Value: var current }] ||
+                        !string.Equals(BgiPathResolver.Normalize(current), BgiPathResolver.Normalize(t.BgiPath),
+                            StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("目标账号或 BGI 路径已变更，请刷新后重试。");
+                })
             }).ToList();
             bool startsTask = list.Any(t => t.AfterUpdate.StartsTask);
 
@@ -831,8 +840,8 @@ namespace SoulLink.Views
                     string accounts = string.Join("、", targets.Select(target => target.UserName));
                     var notices = new List<string>();
                     if (SelectedSource == BgiOnlineSources.Source.Manual) notices.Add("请确认手动更新源由可信发布者提供。");
-                    if (startsTask) notices.Add("安装包验证通过后，会关闭选择自动启动任务的 BGI，并在更新成功后执行其设置。");
-                    if (list.Any(t => !t.AfterUpdate.StartsTask)) notices.Add("选择「不启动」的账号请先退出 BGI。");
+                    notices.Add("安装包验证通过后，会关闭所选账号正在运行的 BetterGI 和茶包助手。");
+                    if (startsTask) notices.Add("更新成功后，会按各账号的更新后操作执行。");
                     string stopNotice = string.Join("\n", notices);
                     if (!ThemedMessage.Confirm(Window.GetWindow(this), "确认应用云端版本",
                             $"下载并应用 {release.Version} 到 {accounts} 的 BetterGI 目录？\n\n{stopNotice}"))
@@ -860,7 +869,7 @@ namespace SoulLink.Views
 
                 IProgress<string> log = new Progress<string>(AppendLog);
                 var results = await BgiUpdater.UpdateBatchAsync(list, zip, backupUser,
-                    log.Report, progress, cancellation.Token, requireClosedBgi: usesOnline);
+                    log.Report, requireBetterGiExe: usesOnline, closeProcesses: true, progress, cancellation.Token);
 
                 int ok = results.Count(r => r.Ok);
                 int fail = results.Count - ok;

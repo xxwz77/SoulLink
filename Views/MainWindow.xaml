@@ -427,7 +427,7 @@
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="*" />
                                 </Grid.RowDefinitions>
-                                <StackPanel Orientation="Horizontal" Margin="0,10,0,8">
+                                <StackPanel x:Name="UpdateTabs" Orientation="Horizontal" Margin="0,10,0,8">
                                     <Button x:Name="UpdateBgiTab" Content="BetterGI 更新" Tag="update" Style="{StaticResource GhostButton}" Click="UpdateTab_Click" />
                                     <Button x:Name="UpdateRouteTab" Content="路线更新" Tag="routeupdate" Margin="7,0,0,0" Style="{StaticResource GhostButton}" Click="UpdateTab_Click" />
                                     <Button x:Name="UpdateBgiJsTab" Content="BGI JS 仓库" Tag="bgijs" Margin="7,0,0,0"

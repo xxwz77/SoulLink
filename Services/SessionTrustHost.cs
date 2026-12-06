@@ -101,7 +101,8 @@ internal static class SessionTrustHost
 
         var agent = WebServer.FindRemoteAgent(target.SessionId);
         DateTimeOffset? started = null;
-        string[] agentLogs = [];
+        uint agentPid = 0;
+        ApplicationLog.AgentLogFile[] agentLogs = [];
         if (agent is { } pinned && pinned.AccountId == target.Id && day >= DateTime.Today.AddDays(-6))
         {
             try
@@ -110,19 +111,16 @@ internal static class SessionTrustHost
                 if (process.SessionId == target.SessionId)
                 {
                     started = process.StartTime;
-                    string suffix = $".session-{target.SessionId}-pid-{pinned.Pid}.log";
-                    string folder = Path.Combine(ApplicationLog.RootDirectory, day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
-                    if (Directory.Exists(folder))
-                        agentLogs = Directory.EnumerateFiles(folder, "SoulLink.*.log*").Where(file =>
-                        {
-                            string leaf = Path.GetFileName(file);
-                            return (leaf.StartsWith("SoulLink.agent-", StringComparison.Ordinal) ||
-                                    leaf.StartsWith("SoulLink.windows-agent-", StringComparison.Ordinal)) &&
-                                (leaf.EndsWith(suffix, StringComparison.Ordinal) || leaf.EndsWith(suffix + ".old", StringComparison.Ordinal));
-                        }).Take(32).ToArray();
+                    agentPid = (uint)pinned.Pid;
+                    agentLogs = ApplicationLog.FindAgentLogs(ApplicationLog.RootDirectory, DateOnly.FromDateTime(day), target.SessionId, agentPid)
+                        .OrderBy(file => file.ArchiveName.EndsWith(".old", StringComparison.Ordinal)
+                            ? file.ArchiveName[..^4] : file.ArchiveName, StringComparer.Ordinal)
+                        .ThenByDescending(file => file.ArchiveName.EndsWith(".old", StringComparison.Ordinal))
+                        .Take(32).ToArray();
                 }
             }
-            catch (Exception error) when (error is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            catch (Exception error) when (error is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception
+                or IOException or UnauthorizedAccessException) { }
         }
         if (bgiFiles.Length == 0 && agentLogs.Length == 0) return null;
 
@@ -148,18 +146,17 @@ internal static class SessionTrustHost
                 if (started is { } processStart)
                     foreach (var file in agentLogs)
                     {
-                        using var input = BgiDataCenter.OpenTrustedLogFile(file, 6 * 1024 * 1024);
+                        ct.ThrowIfCancellationRequested();
+                        using var input = BgiDataCenter.OpenTrustedLogFile(file.Path, 6 * 1024 * 1024);
                         if (input == null) continue;
                         if ((raw += input.Length) > 64 * 1024 * 1024) throw new InvalidDataException();
                         using var reader = new StreamReader(input, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-                        await using var writer = new StreamWriter(archive.CreateEntry("SoulLink/" + Path.GetFileName(file),
+                        await using var writer = new StreamWriter(archive.CreateEntry("SoulLink/" + file.ArchiveName,
                             CompressionLevel.Fastest).Open(), Encoding.UTF8);
                         bool acceptedLine = false;
                         while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
                         {
-                            if (line.Length >= 30 && DateTimeOffset.TryParseExact(line[..30], "yyyy-MM-dd HH:mm:ss.fff zzz",
-                                CultureInfo.InvariantCulture, DateTimeStyles.None, out var at))
-                                acceptedLine = at >= processStart.ToUniversalTime();
+                            acceptedLine = ApplicationLog.AcceptAgentLogLine(line, file.Grouped, agentPid, processStart, acceptedLine);
                             if (acceptedLine) await writer.WriteLineAsync(line.AsMemory(), ct).ConfigureAwait(false);
                         }
                     }

@@ -1303,7 +1303,10 @@ namespace SoulLink.Views
                     };
 
                     bool launchMode = p.Key == FlowNodeCatalog.LaunchModeKey;
-                    string curVal = launchMode && IsBatchProgram(node) ? FlowNodeCatalog.LaunchModeHiddenBat : node.Get(p.Key, p.Default);
+                    string curVal = launchMode
+                        ? IsBatchProgram(node) ? FlowNodeCatalog.LaunchModeHiddenBat
+                            : FlowNodeCatalog.ReadLaunchMode(node)
+                        : node.Get(p.Key, p.Default);
                     var opts = p.Options != null && p.Options.Count > 0
                         ? p.Options : new System.Collections.Generic.List<string>();
 
@@ -1796,6 +1799,11 @@ namespace SoulLink.Views
         private void MarkDirty()
         {
             ClearFieldHighlights();
+            if (Canvas.SelectedNode?.Type == FlowNodeType.TrigSchedule)
+            {
+                SyncDraftRuntime();
+                RefreshDailyState();
+            }
             RefreshValidateHint();
             RefreshScheduleProgress();
         }

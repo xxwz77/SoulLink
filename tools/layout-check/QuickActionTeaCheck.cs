@@ -33,6 +33,66 @@ try
         Expect("prepare:42", $"selected:{selected}:42:--startGroups 111");
         ExpectModes();
     }
+    var existingAction = new ActionItem { AccountId = account.Id, ExePath = executable,
+        LaunchMode = ProgramLaunchMode.Explorer, LaunchModeExplicit = true };
+    Fixture.ExistingBgiPid = 234;
+    Check((await ActionService.ExecuteAsync(existingAction, cfg)).Ok, "explicit open focuses an existing BetterGI instance");
+    Expect("focus-existing:234", "selected:Explorer:42:");
+    Fixture.SubmittedOnly = true;
+    Check(!(await ActionService.ExecuteAsync(existingAction, cfg)).Ok,
+        "unconfirmed focus on an existing instance is reported as a failure without retrying");
+    Expect("focus-existing:234", "selected:Explorer:42:");
+    Fixture.SubmittedOnly = false;
+    Fixture.ExistingBgiPid = 0;
+    string bgiBatchScript = Path.Combine(temporary, "SoulLink-DEV-Hidden-BetterGI.bat");
+    const string transparentBatch = "@echo off\r\ncd /d \"%~dp0\" || exit /b 1\r\nstart \"\" /b \"%~dp0BetterGI.exe\"\r\nexit /b %errorlevel%\r\n";
+    await File.WriteAllTextAsync(bgiBatchScript, transparentBatch);
+    var batchAction = new ActionItem { AccountId = account.Id, ExePath = bgiBatchScript, Arguments = "--startGroups ignored",
+        LaunchMode = ProgramLaunchMode.HiddenBat, LaunchModeExplicit = true, WorkingDirectory = Path.GetTempPath() };
+    Fixture.BoundBgi = executable;
+    Check((await ActionService.ExecuteAsync(batchAction, cfg)).Ok, "the DEV wrapper dispatches the bound BetterGI using hidden BAT");
+    Expect("selected:HiddenBat:42:");
+    Check(Fixture.LastDesktopExe == executable && Fixture.LastWorkingDirectory == temporary,
+        "the wrapper's cd and absence of argument forwarding are preserved");
+    Fixture.SubmittedOnly = true;
+    Check(!(await ActionService.ExecuteAsync(batchAction, cfg)).Ok, "a wrapper launch requires BetterGI foreground confirmation");
+    Expect("selected:HiddenBat:42:");
+    Fixture.SubmittedOnly = false;
+    Fixture.BoundBgi = Path.Combine(temporary, "other-installation", "BetterGI.exe");
+    Check(!(await ActionService.ExecuteAsync(batchAction, cfg)).Ok, "a wrapper may not launch another installation");
+    Expect();
+    Fixture.BoundBgi = executable;
+    await File.WriteAllTextAsync(bgiBatchScript, transparentBatch.Replace("BetterGI.exe\"", "BetterGI.exe\" %*"));
+    batchAction.Arguments = "--startGroups \"中文 计划\"";
+    Check((await ActionService.ExecuteAsync(batchAction, cfg)).Ok, "the optional %* form preserves the exact invocation arguments");
+    Expect("prepare:42", "selected:HiddenBat:42:--startGroups \"中文 计划\"");
+    batchAction.Arguments = "--startGroups 111 & echo extra";
+    Check(!(await ActionService.ExecuteAsync(batchAction, cfg)).Ok, "shell operators in forwarded arguments cannot be reinterpreted");
+    Expect();
+    batchAction.Arguments = "";
+    await File.WriteAllTextAsync(bgiBatchScript, transparentBatch.Replace("BetterGI.exe\"", "BetterGI.exe\" > log.txt"));
+    Check(!(await ActionService.ExecuteAsync(batchAction, cfg)).Ok, "a BGI script with other behavior is not replaced or launched unverified");
+    Expect();
+    await File.WriteAllTextAsync(bgiBatchScript, "@echo off\r\nrem start BetterGI.exe\r\necho BetterGI.exe\r\ntasklist /FI \"IMAGENAME eq BetterGI.exe\"\r\ntaskkill /IM BetterGI.exe\r\n");
+    Check(BgiBatchLaunch.Resolve(bgiBatchScript, "", account.UserName) == (null, null),
+        "comments, echo, process queries and process stops remain ordinary scripts");
+    string wrapperExe = Path.Combine(temporary, "wrapper.exe");
+    await File.WriteAllTextAsync(wrapperExe, "inert test placeholder");
+    batchAction.ExePath = wrapperExe;
+    batchAction.Arguments = "--startGroups example";
+    Check(!(await ActionService.ExecuteAsync(batchAction, cfg)).Ok, "a named BetterGI action cannot report an arbitrary wrapper as success");
+    Expect();
+    Check((await ActionService.LaunchFlowProgramAsync(account.Id, 42, "fixture-sid", executable, "--startGroups 111",
+        temporary, default, () => true, true, ProgramLaunchMode.ChildProcess)).Ok, "typed flow requests role-direct BetterGI launch");
+    Expect("direct-focus:42:--startGroups 111");
+    ExpectModes((ProgramLaunchMode?)null);
+    foreach (var selected in new[] { ProgramLaunchMode.Explorer, ProgramLaunchMode.HiddenBat })
+    {
+        Check((await ActionService.LaunchFlowProgramAsync(account.Id, 42, "fixture-sid", executable, "--startGroups 111",
+            temporary, default, () => true, true, selected)).Ok, "typed flow honors explicitly saved desktop BetterGI modes");
+        Expect("prepare:42", $"selected:{selected}:42:--startGroups 111");
+        ExpectModes();
+    }
     Check((await ActionService.ExecuteAutomationActionAsync(action, cfg)).Ok, "local automation requests focus");
     Expect("direct-focus:42:--startOneDragon \"中文 计划\"");
     Fixture.BeforeDispatch = () => Fixture.LogonTime++;
@@ -46,8 +106,8 @@ try
     Expect();
     Fixture.SubmittedOnly = true;
     var submission = await ActionService.ExecuteAsync(action, cfg);
-    Check(submission.Ok && submission.AffectedCount == 0 && submission.Message == "submitted by Explorer" &&
-        submission.Command.StartsWith("资源管理器 →", StringComparison.Ordinal), "an Explorer receipt without a PID is presented as a submission");
+    Check(!submission.Ok && submission.AffectedCount == 0 && submission.Message.Contains("未确认窗口取得前台"),
+        "a BetterGI PID or submission alone is not reported as a successful launch");
     Fixture.SubmittedOnly = false;
     Expect("direct:42:--startOneDragon \"中文 计划\"");
     ExpectModes(ProgramLaunchMode.Explorer, ProgramLaunchMode.Explorer);
@@ -57,12 +117,14 @@ try
     Fixture.UseDesktopHelper = true;
     Check((await ActionService.ExecuteQuickActionAsync(action, cfg, bringToForeground: true)).Ok,
         "local saved shortcut may take the target helper route");
-    Expect("prepare:42", "helper:42");
+    Expect("helper:42");
+    action.StopBgiFirst = true;
     Fixture.PreparationFails = true;
     Check(!(await ActionService.ExecuteQuickActionAsync(action, cfg, bringToForeground: true)).Ok,
         "a failed cleanup prevents helper dispatch");
     Expect("prepare:42");
     Fixture.PreparationFails = false;
+    action.StopBgiFirst = false;
     action.LaunchMode = ProgramLaunchMode.HiddenBat;
     Check((await ActionService.ExecuteQuickActionAsync(action, cfg, bringToForeground: true)).Ok,
         "hidden BAT bypasses the Explorer-only target helper");
@@ -352,10 +414,17 @@ namespace SoulLink.Services
         internal static readonly List<string> Calls = [];
         internal static readonly List<ProgramLaunchMode?> LaunchModes = [];
         internal static bool UseDesktopHelper, HelperFails, PreparationFails, SubmittedOnly;
+        internal static int ExistingBgiPid;
+        internal static string BoundBgi = "";
+        internal static string LastDesktopExe = "";
         internal static string LastWorkingDirectory = "";
         internal static long LogonTime = 12345;
         internal static Action? BeforeDispatch;
         internal static List<RemoteProcess> Processes = [];
+    }
+    internal static class BgiPathResolver
+    {
+        internal static string GetBoundPath(string user) => Fixture.BoundBgi;
     }
     internal static class ConfigStore
     {
@@ -421,7 +490,8 @@ namespace SoulLink.Services
     }
     internal static class SystemLauncher
     {
-        internal record Result(bool Ok, int Pid, string Message, bool ViaBroker, string DispatchRoute = "", long ElapsedMs = 0);
+        internal record Result(bool Ok, int Pid, string Message, bool ViaBroker, string DispatchRoute = "", long ElapsedMs = 0,
+            bool? BgiForegroundConfirmed = null, bool BgiAlreadyRunning = false);
         internal static void EnablePrivileges() { }
         internal static bool IsElevated => true;
         internal static bool IsBatchFile(string? path)
@@ -449,16 +519,20 @@ namespace SoulLink.Services
             Fixture.Calls.Add($"{(bringToForeground ? "direct-focus" : "direct")}:{session}:{args}");
             Fixture.LaunchModes.Add(launchMode);
             Fixture.LastWorkingDirectory = directory;
-            if (Fixture.SubmittedOnly) return Task.FromResult(new Result(true, 0, "submitted by Explorer", false, "资源管理器"));
-            return Task.FromResult(new Result(true, 123, "fake launch", false));
+            if (Fixture.SubmittedOnly) return Task.FromResult(new Result(true, 123, "created by Explorer", false, "资源管理器"));
+            return Task.FromResult(new Result(true, 123, "fake launch", false, BgiForegroundConfirmed: true));
         }
     }
     internal static class SessionProgramDispatch
     {
-        internal sealed record Request(SessionExplorer.Binding Session, string Arguments, ProgramLaunchMode Mode);
-        internal static Version? RequestedMinimum => null;
+        internal sealed record Request(SessionExplorer.Binding Session, string Arguments, ProgramLaunchMode Mode, int ExistingBgiPid = 0);
+        internal static Version? MinimumFor(Request request) => null;
         internal static Request? Prepare(int session, string owner, string exe, string arguments, string directory, ProgramLaunchMode mode)
-            => SessionExplorer.InspectLoggedOn(session) is { } binding ? new(binding, arguments, mode) : null;
+        {
+            Fixture.LastDesktopExe = exe;
+            Fixture.LastWorkingDirectory = directory;
+            return SessionExplorer.InspectLoggedOn(session) is { } binding ? new(binding, arguments, mode) : null;
+        }
         internal static FileStream? OpenHelper(out string path, out string failure, Version? minimum)
         {
             path = typeof(SessionProgramDispatch).Assembly.Location;
@@ -468,8 +542,10 @@ namespace SoulLink.Services
         internal static Task<SystemLauncher.Result> RunAsync(Request request, Func<bool> authorized, CancellationToken ct)
         {
             if (!authorized()) return Task.FromResult(new SystemLauncher.Result(false, 0, "authorization rejected", false));
+            if (request.ExistingBgiPid > 0) Fixture.Calls.Add($"focus-existing:{request.ExistingBgiPid}");
             Fixture.Calls.Add($"selected:{request.Mode}:{request.Session.Id}:{request.Arguments}");
-            return Task.FromResult(new SystemLauncher.Result(true, 0, "desktop receipt", false, request.Mode.ToString()));
+            return Task.FromResult(new SystemLauncher.Result(true, 123, "desktop receipt", false, request.Mode.ToString(),
+                BgiForegroundConfirmed: Fixture.SubmittedOnly ? null : true));
         }
     }
     internal static class ProcessService
@@ -504,7 +580,12 @@ namespace SoulLink.Services
     }
     internal static class BrokerSecurity
     {
-        internal static (int SessionId, string Sid) InspectProcess(int _) => throw new NotSupportedException();
+        internal static (int SessionId, string Sid) InspectProcess(int process)
+        {
+            if (process != Fixture.ExistingBgiPid) throw new NotSupportedException();
+            using var owner = System.Security.Principal.WindowsIdentity.GetCurrent();
+            return (42, owner.User!.Value);
+        }
     }
     internal static class BrokerProgramProtocol
     {
@@ -532,6 +613,7 @@ namespace SoulLink.Services
     }
     internal static class BgiTaskPreparer
     {
+        internal static int FindBgiPid(int session, string path) => Fixture.ExistingBgiPid;
         internal static Task<(bool Ok, string Message, string StopMethod)> PrepareAsync(int session, string path, bool stopBgi,
             bool closeGenshin, int extraWaitSeconds, CancellationToken ct, Func<bool>? authorize)
         {

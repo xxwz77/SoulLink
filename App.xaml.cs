@@ -52,6 +52,30 @@ namespace SoulLink
         private IDisposable? _logMaintenance;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
 
+        internal static async Task PrepareRdpForBgiAsync(Relay.SessionExplorer.Binding binding, Func<bool>? authorize,
+            CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (Current is not App app || app.Dispatcher.HasShutdownStarted || binding.SessionId == SessionService.CurrentSessionId ||
+                authorize?.Invoke() == false) return;
+
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(9));
+            var token = deadline.Token;
+            Task Prepare() => app._window?.ConsoleView.PrepareRdpForBgiAsync(binding, token) ?? Task.CompletedTask;
+            try
+            {
+                var wake = app.Dispatcher.CheckAccess() ? Prepare()
+                    : app.Dispatcher.InvokeAsync(Prepare, DispatcherPriority.Normal, token).Task.Unwrap();
+                await wake.WaitAsync(token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                if (!app.Dispatcher.HasShutdownStarted)
+                    ApplicationLog.Write("BGI", "启动前未在时限内确认 FreeRDP 画面恢复，继续启动检查", binding.SessionId.ToString());
+            }
+        }
+
         protected override async void OnStartup(StartupEventArgs e)
         {
             Controls.KeyboardFocusPresentation.Install();

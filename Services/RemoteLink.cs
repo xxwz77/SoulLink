@@ -17,7 +17,8 @@ internal static partial class RemoteLink
 {
     private sealed record Profile(string Endpoint, string DeviceId, string Username, bool Vip, bool CanControl,
         string ProtectedToken, string? Tier = null, bool? CanLive = null, int? MinBitrateKbps = null,
-        int? MaxBitrateKbps = null, int? RelayBitrateKbps = null, string? TierLabel = null, string? BindingName = null);
+        int? MaxBitrateKbps = null, int? RelayBitrateKbps = null, string? TierLabel = null, string? BindingName = null,
+        string? ComputerAlias = null);
     internal sealed record AccountReply(bool Ok, string? Token, string? Username, bool Vip, bool CanControl,
         string? Status, string? Error, string? ReviewToken = null, string? Tier = null, bool? CanLive = null,
         int? MinBitrateKbps = null, int? MaxBitrateKbps = null, int? RelayBitrateKbps = null, string? TierLabel = null,
@@ -51,6 +52,10 @@ internal static partial class RemoteLink
         internal Task? RelayTask;
         internal Action? AbortControl;
         internal long NextPresenceCheck;
+        internal DeviceNameBinding? NameBinding;
+        internal Task? NameSync;
+        internal ComputerAliasStatus NameStatus;
+        internal long NextNameRetry;
     }
 
     internal const string PlatformHeader = "X-SoulLink-Platform";
@@ -297,7 +302,7 @@ internal static partial class RemoteLink
 
     private static void ClearAccountLocked()
     {
-        Commit(new Profile(_profile.Endpoint, _profile.DeviceId, "", false, false, ""));
+        Commit(new Profile(_profile.Endpoint, _profile.DeviceId, "", false, false, "", ComputerAlias: _profile.ComputerAlias));
         StopLocked();
         _deviceMessage = "";
         _upgradeMessage = "";
@@ -386,7 +391,7 @@ internal static partial class RemoteLink
         try
         {
             await Task.WhenAll(account.RelayTask ?? Task.CompletedTask, account.PermissionRequest ?? Task.CompletedTask,
-                account.PermissionFeed ?? Task.CompletedTask)
+                account.PermissionFeed ?? Task.CompletedTask, account.NameSync ?? Task.CompletedTask)
                 .ConfigureAwait(false);
         }
         catch (Exception) { }
@@ -415,8 +420,10 @@ internal static partial class RemoteLink
             {
                 if (string.IsNullOrWhiteSpace(deviceToken))
                 {
+                    string name;
+                    lock (Sync) name = EffectiveComputerName(_profile);
                     var (binding, status) = await RequestWithStatusAsync<BindReply>(endpoint, "devices/bind", HttpMethod.Post, account.Token,
-                        new { id = deviceId, name = Environment.MachineName }, ct).ConfigureAwait(false);
+                        new { id = deviceId, name }, ct).ConfigureAwait(false);
                     if (status == HttpStatusCode.Unauthorized)
                     {
                         ExpireAccount(account);
@@ -429,6 +436,7 @@ internal static partial class RemoteLink
                         continue;
                     }
                     deviceToken = binding.DeviceToken;
+                    RecordDeviceNameBinding(account, new(deviceToken, name));
                 }
 
                 await RemoteDeviceTunnel.RunAsync(endpoint, deviceId, deviceToken,
@@ -438,6 +446,7 @@ internal static partial class RemoteLink
                         lock (Sync)
                         {
                             if (_activeAccount != account) return;
+                            QueueComputerNameSyncLocked(account);
                             account.AbortControl = abort;
                             account.NextPresenceCheck = Environment.TickCount64 + PresenceCheckIntervalMs;
                         }
@@ -450,6 +459,7 @@ internal static partial class RemoteLink
             {
                 App.AppendDiagLog("RemoteLink: device authorization rejected; renewing binding.");
                 deviceToken = null;
+                RecordDeviceNameBinding(account, null);
             }
             catch (Exception error)
             {
@@ -471,7 +481,10 @@ internal static partial class RemoteLink
         lock (Sync)
         {
             long now = Environment.TickCount64;
-            if (_activeAccount != account || account.AbortControl is not { } current || now < account.NextPresenceCheck) return;
+            if (_activeAccount != account) return;
+            if (account.NameStatus == ComputerAliasStatus.Retry && now >= account.NextNameRetry)
+                QueueComputerNameSyncLocked(account);
+            if (account.AbortControl is not { } current || now < account.NextPresenceCheck) return;
             account.NextPresenceCheck = now + PresenceCheckIntervalMs;
             abort = current;
         }
@@ -550,15 +563,19 @@ internal static partial class RemoteLink
         {
             if (!File.Exists(ProfilePath)) return;
             var profile = JsonSerializer.Deserialize<Profile>(File.ReadAllText(ProfilePath), Json);
-            if (profile != null && !string.IsNullOrWhiteSpace(profile.Endpoint))
+            if (profile != null)
+            {
+                string endpoint = string.IsNullOrWhiteSpace(profile.Endpoint) ? "" : ParseEndpoint(profile.Endpoint).AbsoluteUri;
                 _profile = profile with
                 {
-                    Endpoint = ParseEndpoint(profile.Endpoint).AbsoluteUri,
+                    Endpoint = endpoint,
                     Username = profile.Username ?? "",
+                    ComputerAlias = NormalizeComputerAlias(profile.ComputerAlias),
                     DeviceId = IsIdentifier(profile.DeviceId) ? profile.DeviceId : "",
-                    ProtectedToken = profile.ProtectedToken?.StartsWith("dpapi:", StringComparison.Ordinal) == true &&
+                    ProtectedToken = endpoint.Length > 0 && profile.ProtectedToken?.StartsWith("dpapi:", StringComparison.Ordinal) == true &&
                         IsIdentifier(profile.DeviceId) ? profile.ProtectedToken : ""
                 };
+            }
         }
         catch (Exception) { }
     }

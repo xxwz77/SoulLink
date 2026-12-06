@@ -1,0 +1,156 @@
+--- a/client/SDL/SDL3/sdl_soullink_video.cpp
++++ b/client/SDL/SDL3/sdl_soullink_video.cpp
+@@ -254,6 +254,8 @@
+ 	bool remoteMaskSuppressed = false;
+ 	unsigned remoteMaskOptions = AllMaskOptions;
+ 	bool awaitingMaskRemoval = false;
++	bool replayingRemovalFrame = false;
++	unsigned hiddenMaskRefreshes = 0;
+ 	bool pauseProtocol = false;
+ 	bool holdPaint = false;
+ 	bool forcePresent = false;
+@@ -514,6 +516,7 @@
+ 	if (control.awaitingMaskRemoval)
+ 		return;
+ 	control.awaitingMaskRemoval = true;
++	control.hiddenMaskRefreshes = 0;
+ 	control.receivedAtMaskRemoval = control.receivedFrames.load();
+ }
+ 
+@@ -1363,7 +1366,7 @@
+ 	return drawn && (!control.parent || control.presentedFrames != previous);
+ }
+ 
+-bool presentCachedDesktop(SdlWindow& window)
++bool presentCachedDesktop(SdlWindow& window, bool replayRemovalFrame = false)
+ {
+ 	if (!window.hasSoulLinkDesktop())
+ 		return false;
+@@ -1379,7 +1382,9 @@
+ 	}
+ 	const auto previous = control.presentedFrames;
+ 	control.forcePresent = true;
++	control.replayingRemovalFrame = replayRemovalFrame;
+ 	window.updateSurface();
++	control.replayingRemovalFrame = false;
+ 	control.forcePresent = false;
+ 	return control.lastVisiblePresentation > previous;
+ }
+@@ -1490,7 +1495,7 @@
+ {
+ 	// Keep the proof in the cached texture, but omit its scanlines from a confirmed mask.
+ 	if (!control.uploadedMaskMarker || control.uploadedMaskMarker != control.remoteMaskMarker ||
+-	    control.remoteMaskGate != RemoteMaskGate::Visible)
++	    (control.remoteMaskGate != RemoteMaskGate::Visible && !control.replayingRemovalFrame))
+ 		return 0;
+ 	const auto region = sdl_soullink_video_mask_region(width, height);
+ 	const int crop = region.y + region.h + 2;
+@@ -1527,7 +1532,7 @@
+ 
+ bool sdl_soullink_video_can_present_cached()
+ {
+-	return !control.awaitingMaskRemoval ||
++	return control.replayingRemovalFrame || !control.awaitingMaskRemoval ||
+ 	       (control.remoteMaskGate == RemoteMaskGate::Gone &&
+ 	        control.uploadedReceived > control.receivedAtMaskRemoval && !control.uploadedMaskMarker);
+ }
+@@ -1547,6 +1552,9 @@
+ 	if (!IsWindowVisible(control.window) || !isHostedViewerVisible())
+ 		return;
+ 	control.lastVisiblePresentation = control.presentedFrames;
++	// A replay covers a newly shown child, but never completes removal or a wake.
++	if (control.replayingRemovalFrame)
++		return;
+ 	control.presentedMaskMarker = control.uploadedMaskMarker;
+ 	publishRemoteMaskPresented();
+ 	if (control.awaitingMaskRemoval && sdl_soullink_video_can_present_cached())
+@@ -2001,12 +2009,16 @@
+ 	auto window = sdl.getFirstWindow();
+ 	// Confirm and cache one clean frame without showing a hidden viewport. Its idle clock
+ 	// can advance independently of the selected tab and of the host's foreground window.
+-	const bool wakeAway = wakeInProgress() && (!viewerVisible || mask);
+-	if (wakeAway && window && !control.pauseProtocol &&
+-	    (!control.awaitingMaskRemoval || control.remoteMaskGate == RemoteMaskGate::Gone) &&
+-	    control.receivedFrames.load() > std::max(wake.receivedAtStart,
+-	        control.awaitingMaskRemoval ? control.receivedAtMaskRemoval : Uint64{0}) &&
+-	    sdl.cacheHostedDesktop(*window, { { 0, 0, gdi->width, gdi->height } }) &&
++	const bool viewportAway = !viewerVisible || mask;
++	const bool removalConfirmed = control.awaitingMaskRemoval && control.remoteMaskGate == RemoteMaskGate::Gone;
++	const bool canRecoverAway = control.parent && viewportAway && !control.pauseProtocol &&
++	    (removalConfirmed || (wakeInProgress() && !control.awaitingMaskRemoval));
++	const auto received = control.receivedFrames.load();
++	const auto recoveryBaseline = std::max(wakeInProgress() ? wake.receivedAtStart : Uint64{0},
++	    removalConfirmed ? control.receivedAtMaskRemoval : Uint64{0});
++	if (canRecoverAway && window && received > recoveryBaseline &&
++	    ((control.uploadedReceived == received && window->hasSoulLinkDesktop()) ||
++	     sdl.cacheHostedDesktop(*window, { { 0, 0, gdi->width, gdi->height } })) &&
+ 	    !control.uploadedMaskMarker && sdl_soullink_video_can_present_cached())
+ 	{
+ 		control.awaitingMaskRemoval = false;
+@@ -2024,14 +2036,21 @@
+ 	control.reducedViewport = reduced && viewerVisible && !mask && !control.pauseProtocol;
+ 	const bool allowRefresh = control.parent && viewerVisible && !mask && !control.pauseProtocol &&
+ 	                          (awaitingRemoval ? control.remoteMaskGate == RemoteMaskGate::Gone : !stopped);
+-	const bool allowHiddenWakeRefresh = wakeAway && wakeInProgress() &&
+-	    !control.pauseProtocol && (!awaitingRemoval || control.remoteMaskGate == RemoteMaskGate::Gone);
+-	control.refreshAllowed.store(allowRefresh || allowHiddenWakeRefresh);
+-	if (wakeInProgress() && (allowRefresh || allowHiddenWakeRefresh))
++	const bool allowHiddenRefresh = canRecoverAway &&
++	    (wakeInProgress() || awaitingRemoval);
++	control.refreshAllowed.store(allowRefresh || allowHiddenRefresh);
++	if (wakeInProgress() && (allowRefresh || allowHiddenRefresh))
+ 		requestHostedRefresh(sdl, now);
++	else if (allowHiddenRefresh && control.hiddenMaskRefreshes < 2 && now >= control.nextMaskRefresh)
++	{
++		++control.hiddenMaskRefreshes;
++		control.nextMaskRefresh = now + 500;
++		requestHostedRefresh(sdl, now);
++	}
+ 	const bool wasDrawing = control.drawingWasExpected;
+ 	control.drawingWasExpected = allowRefresh;
+ 	const bool restoreView = allowRefresh && (becameVisible || !wasDrawing || control.viewShown);
++	const bool repaintOnReveal = becameVisible || control.viewShown || control.reflow;
+ 	if (restoreView)
+ 		control.viewShown = false;
+ 	const bool hold = stopped || awaitingRemoval || reduced || mask || control.pauseProtocol ||
+@@ -2084,7 +2103,7 @@
+ 
+ 	if (control.viewportReplaysRemaining)
+ 	{
+-		if ((!stopped && !control.pauseProtocol) || awaitingRemoval)
++		if (!stopped && !control.pauseProtocol && !awaitingRemoval)
+ 		{
+ 			control.viewportReplaysRemaining = 0;
+ 			control.nextViewportReplayAt = 0;
+@@ -2102,11 +2121,13 @@
+ 				--control.viewportReplaysRemaining;
+ 				control.nextViewportReplayAt = now + NextViewportReplayDelay;
+ 				if (!presentedCached && now >= control.retryPresentAt)
+-					std::ignore = presentCachedDesktop(*window);
++					presentedCached = presentCachedDesktop(*window,
++					    awaitingRemoval && !sdl_soullink_video_can_present_cached());
+ 			}
+ 		}
+ 	}
+ 
++	const bool canPresentOnReveal = now >= control.retryPresentAt;
+ 	if (viewerVisible && !mask && !stopped && !control.pauseProtocol && !presentedCached &&
+ 	    (!awaitingRemoval || control.remoteMaskGate == RemoteMaskGate::Gone) &&
+ 	    now >= control.retryPresentAt)
+@@ -2130,7 +2151,15 @@
+ 		}
+ 	}
+ 
+-	const auto status = awaitingRemoval ? Display::RemovingMask
++	if (window && viewerVisible && !mask && !presentedCached && repaintOnReveal &&
++	    control.awaitingMaskRemoval && !sdl_soullink_video_can_present_cached() &&
++	    canPresentOnReveal && presentCachedDesktop(*window, true))
++	{
++		control.viewShown = false;
++		control.reflow = false;
++	}
++
++	const auto status = control.awaitingMaskRemoval ? Display::RemovingMask
+ 	                  : control.pauseProtocol ? Display::ProtocolPaused
+ 	                  : mask ? Display::Masked
+ 	                  : waitingForRemoteMask ? Display::WaitingForMask

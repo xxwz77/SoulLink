@@ -13,7 +13,7 @@ namespace SoulLink.Services;
 
 internal static class DesktopBgiLaunch
 {
-    private static readonly Version MinimumHelper = new(1, 0, 23);
+    private static readonly Version MinimumHelper = new(1, 0, 40);
     private static readonly object ReceiptGate = new();
     private const int ReceiptLimit = 32 * 1024;
 
@@ -26,6 +26,7 @@ internal static class DesktopBgiLaunch
         internal async Task<ExecResult> StartAsync(CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
+            await App.PrepareRdpForBgiAsync(Request.Session, Authorized, ct).ConfigureAwait(false);
             var elapsed = Stopwatch.StartNew();
             string id = Guid.NewGuid().ToString("N")[..12];
             int session = Request.Session.SessionId;
@@ -49,19 +50,13 @@ internal static class DesktopBgiLaunch
                     BgiSessionLaunch.Unavailable => "helper-unavailable",
                     _ => "launch-rejected"
                 });
-            string outcome = reply.ExplorerSubmitted ? "资源管理器已接收请求，窗口状态待确认" : reply.Ok
-                ? $"PID {reply.Pid} · " + (reply.ForegroundConfirmed switch
-                {
-                    true => "已成为前台窗口",
-                    false => "未验证到前台窗口",
-                    _ => "没有前台验证结果"
-                }) : reply.Message;
+            string outcome = reply.Ok ? $"PID {reply.Pid} · 已成为前台窗口" : reply.Message;
             string command = $"目标会话资源管理器 → 会话 {Request.Session.SessionId} · BetterGI.exe · {outcome}";
             LogBus.Write(reply.Ok ? LogLevel.Ok : LogLevel.Error, "BetterGI 目标会话启动", command);
             return new ExecResult
             {
                 Ok = reply.Ok, ExitCode = reply.Ok ? 0 : 1, AffectedCount = reply.Ok && reply.Pid > 0 ? 1 : 0,
-                Message = reply.Ok && !reply.ExplorerSubmitted ? $"{reply.Message} {outcome}。" : reply.Message,
+                Message = reply.Message,
                 Command = command, ElapsedMs = elapsed.ElapsedMilliseconds
             };
         }
@@ -99,13 +94,16 @@ internal static class DesktopBgiLaunch
     {
         // Persist only known fixed messages. A later or malformed helper reply may contain arbitrary text.
         if (string.IsNullOrEmpty(diagnostic)) return null;
-        const string attempted = "SetForegroundWindow 返回 ";
         string detail = diagnostic;
-        if (diagnostic.StartsWith(attempted + "0", StringComparison.Ordinal) ||
-            diagnostic.StartsWith(attempted + "1", StringComparison.Ordinal))
+        foreach (string prefix in new[] { "SetForegroundWindow 返回 1", "SetForegroundWindow 返回 0，Windows 未接受激活请求",
+            "通过目标桌面的前台输入队列激活", "通过目标桌面的前台输入队列重试，Windows 未接受激活请求",
+            "已通过 UI Automation 请求目标窗口焦点", "目标窗口暂未接受 UI Automation 焦点请求" })
         {
-            detail = diagnostic[(attempted.Length + 1)..];
-            if (detail.Length > 1 && detail[0] is '。' or '，') detail = detail[1..];
+            if (!diagnostic.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            detail = diagnostic[prefix.Length..];
+            if (detail == "。") return diagnostic;
+            if (detail.StartsWith('。') || detail.StartsWith('，')) detail = detail[1..];
+            break;
         }
         return detail switch
         {
@@ -121,7 +119,7 @@ internal static class DesktopBgiLaunch
             "准备激活时暂时无法读取前台窗口。" or "前台已转移到其他窗口，已停止焦点切换。" or
             "目标会话在启动后出现新的输入活动，已停止焦点切换。" or "无法读取目标会话输入状态，已停止焦点切换。" or
             "准备激活时目标窗口已关闭或更换。" or "目标窗口已在前台。" or "Windows 未接受还原目标窗口的请求。" or
-            "准备激活时目标窗口已不可用。" or "已确认目标窗口在前台。" or "等待实际前台确认超时。" or
+            "确认时目标窗口已失去键盘焦点。" or "准备激活时目标窗口已不可用。" or "已确认目标窗口在前台。" or "等待实际前台确认超时。" or
             "Windows 未接受激活请求。" => diagnostic,
             _ => "unrecognized-foreground-diagnostic"
         };
@@ -160,7 +158,7 @@ internal static class DesktopBgiLaunch
 
         string helper = BgiSessionHelperBootstrap.InstalledHelper;
         if (EngineComponentVersions.Read(helper, EngineComponentVersions.AgentFile) is not { } version || version < MinimumHelper)
-            return (null, ExecResult.Fail("本机缺少 1.0.23 或更新版本的开发版 BetterGI 会话助手。"));
+            return (null, ExecResult.Fail($"本机缺少 {MinimumHelper} 或更新版本的开发版 BetterGI 会话助手。"));
 
         var sid = new SecurityIdentifier(owner);
         bool stopBgi = action.StopBgiFirst, closeGame = action.CloseGenshin;

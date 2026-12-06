@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
 using SoulLink.Plugins;
@@ -8,6 +9,15 @@ namespace SoulLink.Views;
 
 public sealed class MiyousheModulePage : UserControl
 {
+    private static readonly (string Region, string Label)[] ModuleTabs =
+        [("cn", "米游社国服"), ("os", "HoYoLAB 国际服")];
+
+    internal static IEnumerable<(string Region, string Label)> AvailableTabs()
+    {
+        foreach (var tab in ModuleTabs)
+            if (MiyousheModules.GetActive(tab.Region) != null) yield return tab;
+    }
+
     private readonly Button _domestic;
     private readonly Button _overseas;
     private readonly ContentControl _host = new();
@@ -31,8 +41,8 @@ public sealed class MiyousheModulePage : UserControl
         };
         DockPanel.SetDock(heading, Dock.Top);
         root.Children.Add(heading);
-        _domestic = AddTab("米游社国服", "cn");
-        _overseas = AddTab("HoYoLAB 国际服", "os");
+        _domestic = AddTab(ModuleTabs[0].Label, ModuleTabs[0].Region);
+        _overseas = AddTab(ModuleTabs[1].Label, ModuleTabs[1].Region);
         DockPanel.SetDock(_tabs, Dock.Top);
         root.Children.Add(_tabs);
         _host.HorizontalContentAlignment = HorizontalAlignment.Stretch;

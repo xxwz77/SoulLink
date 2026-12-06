@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
+using SoulLink.Services;
 
 namespace SoulLink.Models;
 
@@ -55,6 +56,7 @@ internal static class FlowEdits
         draft.ScheduleLastTriggeredDay = sameOwner ? new(live!.ScheduleLastTriggeredDay, StringComparer.OrdinalIgnoreCase) : new(StringComparer.OrdinalIgnoreCase);
         draft.ContactPulseAt = sameOwner ? new(live!.ContactPulseAt, StringComparer.OrdinalIgnoreCase) : new(StringComparer.OrdinalIgnoreCase);
         draft.SatisfiedContacts = sameOwner ? new(live!.SatisfiedContacts, StringComparer.OrdinalIgnoreCase) : new(StringComparer.OrdinalIgnoreCase);
+        if (sameOwner) ResetEditedSchedules(draft, ChangedSchedules(draft, live!), now, commit: false);
         if (today.HasValue) PlcLogic.SetTodayRun(draft, now, today.Value);
         ApplyEndChanges(draft, now, endChanges);
         draft.RunComplete = PlcLogic.IsDailyComplete(draft, now);
@@ -84,8 +86,10 @@ internal static class FlowEdits
                 node.Set(FlowNodeCatalog.BgiQueueModeKey, FlowNodeCatalog.BgiQueuePreempt);
             node.Params.Remove(FlowNodeCatalog.BgiQueueResumeKey);
         }
-        if (sameOwner) KeepCurrentNodes(result, live!, forceCopy: endChanges is { Count: > 0 });
+        var scheduleChanges = sameOwner ? ChangedSchedules(result, live!) : [];
+        if (sameOwner) KeepCurrentNodes(result, live!, forceCopy: scheduleChanges.Count > 0 || endChanges is { Count: > 0 });
         CopyEndLatches(result, sameOwner ? live : null);
+        ResetEditedSchedules(result, scheduleChanges, now, commit: true);
         ApplyEndChanges(result, now, endChanges);
         result.RunComplete = PlcLogic.IsDailyComplete(result, now);
         if (today.HasValue && result.HasEnd)
@@ -95,6 +99,43 @@ internal static class FlowEdits
             PlcLogic.SetTodayRun(result, now, today.Value);
         }
         return result;
+    }
+
+    private static List<string> ChangedSchedules(AutomationFlow target, AutomationFlow source)
+    {
+        var previous = source.Nodes.Where(n => n.Type == FlowNodeType.TrigSchedule)
+            .ToDictionary(n => n.Id, StringComparer.OrdinalIgnoreCase);
+        return target.Nodes.Where(n => n.Type == FlowNodeType.TrigSchedule &&
+                (!previous.TryGetValue(n.Id, out var old) || !PlcSchedule.SameTiming(n, old)))
+            .Select(n => n.Id).ToList();
+    }
+
+    internal static void ResetEditedSchedules(AutomationFlow flow, IReadOnlyCollection<string> changed, DateTime now, bool commit)
+    {
+        if (changed.Count == 0) return;
+        foreach (string id in changed)
+        {
+            flow.ScheduleFireCount.Remove(id);
+            flow.ScheduleCycleDay.Remove(id);
+            flow.ScheduleLastTriggeredDay.Remove(id);
+            flow.ContactPulseAt.Remove(id);
+        }
+
+        var paths = PlcLogic.ConnectedPaths(flow);
+        var affected = changed.Select(id => paths[id]).ToHashSet();
+        foreach (var path in affected)
+        {
+            if (commit) FlowRunLifecycle.ClearPath(flow, path, preserveUnconfirmedActions: true);
+            else flow.SatisfiedContacts.ExceptWith(path);
+        }
+        foreach (var end in flow.Nodes.Where(n => n.Kind == FlowNodeKind.Terminate && affected.Contains(paths[n.Id])))
+            PlcLogic.SetEndToday(flow, end, now, enabled: true);
+        if (commit && flow.EndNode is { } first && affected.Contains(paths[first.Id]))
+        {
+            flow.ToggleTodayRequested = null;
+            flow.RunResetRequested = false;
+        }
+        flow.ResetScheduleScan();
     }
 
     private static void CopyEndLatches(AutomationFlow target, AutomationFlow? source)

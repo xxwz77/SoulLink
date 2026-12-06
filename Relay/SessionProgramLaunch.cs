@@ -25,9 +25,14 @@ internal static partial class SessionProgramLaunch
     private const string NoExplorer = "无法核实资源管理器与目标 Windows 账户属于同一次登录。请在目标会话打开桌面后重试。";
     private const string UserCancelled = "目标会话取消了 Windows 管理员授权。";
     private const string UnknownLaunch = "未确认程序是否已启动。请先查看目标会话中的程序和 Windows 授权提示。";
+    private const int BgiForegroundUnconfirmed = 20;
+    internal const string BgiForegroundCapabilityHeader = "X-SoulLink-Bgi-Foreground";
+    internal const string BgiForegroundFailure = "BetterGI 可能已启动，但未确认窗口取得前台。请查看目标会话。";
+    internal const string BgiForegroundSuccess = "已确认 BetterGI 窗口在前台。";
 
-    internal sealed record Request(SessionExplorer.Binding Session, string Exe, string Arguments, string WorkingDirectory, bool HiddenBat);
-    internal sealed record Reply(bool Ok, string Message);
+    internal sealed record Request(SessionExplorer.Binding Session, string Exe, string Arguments, string WorkingDirectory,
+        bool HiddenBat, int ExistingBgiPid = 0);
+    internal sealed record Reply(bool Ok, string Message, bool? BgiForegroundConfirmed = null, int Pid = 0);
     internal enum ConsentCheck
     {
         Allowed = 0,
@@ -59,7 +64,7 @@ internal static partial class SessionProgramLaunch
             if (!BgiQueuePipe.GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint peer) || peer != host) return 5;
             var request = BgiQueuePipe.ReadAsync<Request>(pipe, deadline.Token).GetAwaiter().GetResult();
             bool Authorized() => !deadline.IsCancellationRequested && request.Session == binding && MatchesCurrentUser(binding);
-            var result = Execute(request, Authorized);
+            var result = Execute(request, Authorized, deadline.Token);
             BgiQueuePipe.WriteAsync(pipe, result, deadline.Token).GetAwaiter().GetResult();
             return result.Ok ? 0 : 5;
         }
@@ -70,7 +75,7 @@ internal static partial class SessionProgramLaunch
         }
     }
 
-    internal static Reply Execute(Request request, Func<bool> authorize)
+    internal static Reply Execute(Request request, Func<bool> authorize, CancellationToken ct = default)
     {
         if (request.Session == null || !authorize()) return new(false, NoDesktop);
         if (!TryPrepare(request, out string exe, out string directory))
@@ -80,15 +85,29 @@ internal static partial class SessionProgramLaunch
             using var image = File.Open(exe, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (!authorize()) return new(false, NoDesktop);
             string manifest = BgiSessionLaunch.ReadManifestLevel(exe);
+            bool isBgi = Path.GetFileName(exe).Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase);
+            if (request.ExistingBgiPid > 0)
+            {
+                if (!isBgi || !string.IsNullOrWhiteSpace(request.Arguments)) return new(false, NoDesktop);
+                var desktop = LaunchForeground.CaptureDesktop(request.Session.SessionId, request.Session.OwnerSid, out string diagnostic);
+                if (desktop == null) return new(false, diagnostic);
+                var focus = LaunchForeground.ActivateExistingBgi(request.ExistingBgiPid, exe, desktop, ct, authorize);
+                return new(focus.Confirmed, focus.Confirmed ? "已有 BetterGI 窗口已取得前台，已保留当前任务。"
+                    : "未确认已有 BetterGI 窗口取得前台。" + focus.Diagnostic, focus.Confirmed, request.ExistingBgiPid);
+            }
             using var identity = WindowsIdentity.GetCurrent();
             bool desktopAdmin = HasExistingAdministratorAuthority(identity);
             if (request.HiddenBat)
             {
-                bool direct = string.IsNullOrWhiteSpace(request.Arguments) && (desktopAdmin || manifest == "asInvoker");
-                return StartThroughBat(request, exe, directory, direct, authorize);
+                bool direct = !isBgi && string.IsNullOrWhiteSpace(request.Arguments) && (desktopAdmin || manifest == "asInvoker");
+                var launched = StartThroughBat(request, exe, directory, direct, authorize);
+                return isBgi && launched.Ok ? launched with { BgiForegroundConfirmed = true, Message = BgiForegroundSuccess } : launched;
             }
 
             bool useConsent = manifest == "requireAdministrator" && !desktopAdmin;
+            if (isBgi)
+                return StartBgiThroughExplorer(exe, request.Arguments, directory, request.Session, useConsent, authorize,
+                    pid => MatchesExplorer(pid, request.Session, desktopAdmin), InspectSameUserConsent, ct);
             return SubmitThroughExplorer(useConsent, authorize, pid => MatchesExplorer(pid, request.Session, desktopAdmin),
                 InspectSameUserConsent, verify => RdpDropDestination.SubmitDesktopProgramLaunch(exe,
                     request.Arguments, directory, useConsent, verify));
@@ -105,6 +124,35 @@ internal static partial class SessionProgramLaunch
         {
             return new(false, "目标 Windows 用户无法读取程序、工作目录或启动脚本。");
         }
+    }
+
+    internal static Reply StartBgiThroughExplorer(string exe, string arguments, string directory,
+        SessionExplorer.Binding binding, bool useConsent, Func<bool> authorize, Func<uint, bool> matchesExplorer,
+        Func<ConsentCheck> checkConsent, CancellationToken ct)
+    {
+        var desktop = LaunchForeground.CaptureDesktop(binding.SessionId, binding.OwnerSid, out string diagnostic);
+        if (desktop == null) return new(false, diagnostic);
+        uint shellPid = 0;
+        SafeProcessHandle? shell = null;
+        try
+        {
+            var submitted = SubmitThroughExplorer(useConsent, authorize, pid =>
+            {
+                if (!matchesExplorer(pid)) return false;
+                if (shell != null) return shellPid == pid && !shell.IsInvalid;
+                shell = SessionExplorer.OpenBgiExplorer(pid);
+                shellPid = pid;
+                return !shell.IsInvalid;
+            }, checkConsent, verify => RdpDropDestination.SubmitDesktopProgramLaunch(exe, arguments, directory, useConsent, verify));
+            if (!submitted.Ok) return submitted;
+            if (shell == null) return new(false, BgiForegroundFailure);
+            var (pid, foreground) = SessionExplorer.ConfirmExplorerBgi(shellPid, shell, exe, desktop, ct, authorize);
+            ApplicationLog.Write("BGI", $"资源管理器启动 PID {pid} · 前台确认 {foreground.Confirmed} · {foreground.Diagnostic}",
+                binding.SessionId.ToString(CultureInfo.InvariantCulture));
+            return new(foreground.Confirmed, foreground.Confirmed ? BgiForegroundSuccess
+                : $"{BgiForegroundFailure}{foreground.Diagnostic}", foreground.Confirmed, pid);
+        }
+        finally { shell?.Dispose(); }
     }
 
     internal static Reply SubmitThroughExplorer(bool useConsent, Func<bool> authorize, Func<uint, bool> matchesExplorer,
@@ -210,6 +258,7 @@ internal static partial class SessionProgramLaunch
         0 when direct => new(true, "已通过隐藏 BAT 提交程序启动请求。"),
         _ when direct => new(false, $"隐藏 BAT 未能提交程序启动请求（退出码 {exitCode}）。"),
         0 => new(true, "已通过隐藏 BAT 启动程序。"),
+        BgiForegroundUnconfirmed => new(false, BgiForegroundFailure, false),
         12 => new(false, UserCancelled),
         >= (int)ConsentCheck.NoLinkedAdministrator and <= (int)ConsentCheck.UnverifiedSession =>
             new(false, DescribeConsent((ConsentCheck)exitCode)),
@@ -244,16 +293,36 @@ internal static partial class SessionProgramLaunch
             var start = new ProcessStartInfo(exe) { WorkingDirectory = directory, Arguments = request.Arguments,
                 UseShellExecute = false, CreateNoWindow = true };
             using var image = File.Open(exe, FileMode.Open, FileAccess.Read, FileShare.Read);
-            return InvokeBatProgram(() => MatchesCurrentUser(binding), InspectSameUserConsent, useConsent =>
+            bool isBgi = Path.GetFileName(exe).Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase);
+            bool focusFailed = false;
+            int code = InvokeBatProgram(() => MatchesCurrentUser(binding), InspectSameUserConsent, useConsent =>
             {
                 if (useConsent)
                 {
                     start.UseShellExecute = true;
                     start.Verb = "runas";
                 }
+                LaunchForeground.DesktopSnapshot? desktop = null;
+                if (isBgi)
+                {
+                    desktop = LaunchForeground.CaptureDesktop(binding.SessionId, binding.OwnerSid, out string diagnostic);
+                    if (desktop == null)
+                    {
+                        ApplicationLog.Write("BGI", diagnostic, binding.SessionId.ToString(CultureInfo.InvariantCulture));
+                        focusFailed = true;
+                        return false;
+                    }
+                }
                 using var process = Process.Start(start);
-                return process != null;
+                if (process == null) return false;
+                if (desktop == null) return true;
+                var foreground = LaunchForeground.ActivateNewProcess(process, desktop, default, () => MatchesCurrentUser(binding));
+                ApplicationLog.Write("BGI", $"隐藏 BAT 启动 PID {process.Id} · 前台确认 {foreground.Confirmed} · {foreground.Diagnostic}",
+                    binding.SessionId.ToString(CultureInfo.InvariantCulture));
+                focusFailed = !foreground.Confirmed;
+                return foreground.Confirmed;
             });
+            return focusFailed ? BgiForegroundUnconfirmed : code;
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) { return 12; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or Win32Exception)

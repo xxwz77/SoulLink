@@ -93,7 +93,11 @@ namespace SoulLink.Views
 
         private void Category_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is not Button { Tag: string category }) return;
+            if (sender is Button { Tag: string category }) SelectCategory(category);
+        }
+
+        internal void SelectCategory(string category)
+        {
             _category = category;
             CloseModule();
             _returnFocus = null;
