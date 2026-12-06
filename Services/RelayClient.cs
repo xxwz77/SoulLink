@@ -74,6 +74,7 @@ namespace SoulLink.Services
         private bool _brokerProgramSupported;
         internal bool BgiSessionLaunchSupported { get; private set; }
         internal bool BgiSessionRunAsAdminSupported { get; private set; }
+        internal bool RemoteMaskSupported { get; private set; }
         internal bool SupportsStillCapture { get; private set; }
         public string DeploymentNonce { get; private set; } = "";
         public int ScreenWidth { get; private set; }
@@ -492,6 +493,7 @@ namespace SoulLink.Services
                 _brokerProgramSupported = BrokerBacked && brokerProgramRegistered && pong.ProgramLaunch;
                 BgiSessionLaunchSupported = pong.BgiSessionLaunchSupported;
                 BgiSessionRunAsAdminSupported = pong.BgiSessionRunAsAdminSupported;
+                RemoteMaskSupported = pong.RemoteMaskSupported && deploymentNonce is { Length: 32 };
                 SupportsStillCapture = pong.StillCapture;
                 return (true, "代理就绪 · " + AgentInfo + " · 屏幕 " + ScreenWidth + "x" + ScreenHeight);
             }
@@ -718,7 +720,7 @@ namespace SoulLink.Services
                 || !entry.Component.StartsWith("agent-", StringComparison.Ordinal) || entry.Component.Length > 70) return;
             if (string.Equals(entry.Root, ApplicationLog.RootDirectory, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(entry.Root, Path.Combine(BrokerInstall.Root, "LOG"), StringComparison.OrdinalIgnoreCase)) return;
-            ApplicationLog.WriteAt(entry.Time, entry.Component, entry.Message, $"session-{SessionId}-pid-{peer}");
+            ApplicationLog.WriteAgentAt(entry.Time, entry.Component, entry.Message, SessionId, peer);
         }
 
         // ── 指令 ─────────────────────────────────────────────────────────────
@@ -742,6 +744,8 @@ namespace SoulLink.Services
             public uint BgiChildPid { get; set; }
             public bool? BgiForegroundConfirmed { get; set; }
             public bool ProgramLaunch { get; set; }
+            public bool RemoteMaskSupported { get; set; }
+            public uint RemoteMaskPid { get; set; }
             public bool BgiSessionLaunchSupported { get; set; }
             public bool BgiSessionRunAsAdminSupported { get; set; }
             public uint BgiHelperPid { get; set; }
@@ -918,6 +922,16 @@ namespace SoulLink.Services
             var reply = await SendAsync(new { Cmd = command, BgiLaunch = request },
                 4000, ct, authorize).ConfigureAwait(false);
             return reply is { Ok: true } && reply.Info == command ? reply.BgiHelperPid : 0;
+        }
+
+        internal async Task<uint> StartRemoteMaskAsync(Relay.SessionExplorer.RemoteMaskRequest request,
+            Func<bool> authorize, CancellationToken ct)
+        {
+            if (!RemoteMaskSupported || request.Session.SessionId != SessionId || request.Account != AccountId ||
+                request.Session.LogonTime != AgentSessionLogon) return 0;
+            var reply = await SendAsync(new { Cmd = Relay.SessionExplorer.RemoteMaskCommand, RemoteMask = request },
+                4000, ct, authorize).ConfigureAwait(false);
+            return reply is { Ok: true, Info: Relay.SessionExplorer.RemoteMaskCommand } ? reply.RemoteMaskPid : 0;
         }
 
         public Task<RelayResponse?> MoveAsync(int x, int y)

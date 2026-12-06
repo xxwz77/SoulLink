@@ -1,0 +1,130 @@
+The base is the SoulLink SDL renderer shipped in FreeRDP module 1.0.14.
+Base sdl_soullink_video.cpp SHA-256 fef764cb20dfb40c76ccaf3c2179f78bbf3ac4354e42fd076477636d268c52cc
+Base sdl-freerdp.exe SHA-256 f7f03b89636a6967e8f3bff6452c387622e5e0e0b688c81dbcf1692df45fbe25
+
+diff --git a/client/SDL/SDL3/sdl_soullink_video.cpp b/client/SDL/SDL3/sdl_soullink_video.cpp
+--- a/client/SDL/SDL3/sdl_soullink_video.cpp
++++ b/client/SDL/SDL3/sdl_soullink_video.cpp
+@@ -79,6 +79,10 @@
+ constexpr wchar_t RemoteMaskKindProperty[] = L"SoulLink.Dev.Rdp.RemoteMaskKind.v1";
+ constexpr wchar_t RemoteMaskPresentedProperty[] = L"SoulLink.Dev.Rdp.RemoteMaskPresented.v1";
+ constexpr wchar_t RemoteMaskProtocolProperty[] = L"SoulLink.Dev.Rdp.RemoteMaskProtocol.v1";
++constexpr wchar_t RemoteMaskOptionsProperty[] = L"SoulLink.Dev.Rdp.RemoteMaskOptions.v1";
++constexpr unsigned RdpMaskOption = 1;
++constexpr unsigned FrontendMaskOption = 2;
++constexpr unsigned AllMaskOptions = RdpMaskOption | FrontendMaskOption;
+ constexpr wchar_t ProtocolProperty[] = L"SoulLink.Dev.Rdp.Protocol.v1";
+ constexpr wchar_t RendererProperty[] = L"SoulLink.Dev.Rdp.Renderer.v1";
+ constexpr wchar_t ReducedFpsProperty[] = L"SoulLink.Dev.Rdp.ReducedFps.v1";
+@@ -169,6 +173,7 @@
+ 	UINT remoteMaskGateMessage = 0;
+ 	UINT remoteMaskMarkerMessage = 0;
+ 	UINT remoteMaskSuppressMessage = 0;
++	UINT remoteMaskOptionsMessage = 0;
+ 	UINT scaleMessage = 0;
+ 	UINT viewShownMessage = 0;
+ 	UINT viewportClickMessage = 0;
+@@ -209,6 +214,7 @@
+ 	bool autoPausedWithoutMask = false;
+ 	uintptr_t remoteMaskKind = 0;
+ 	bool remoteMaskSuppressed = false;
++	unsigned remoteMaskOptions = AllMaskOptions;
+ 	bool awaitingMaskRemoval = false;
+ 	bool pauseProtocol = false;
+ 	bool holdPaint = false;
+@@ -565,6 +571,7 @@
+ 		RemovePropW(hwnd, RemoteMaskKindProperty);
+ 		RemovePropW(hwnd, RemoteMaskPresentedProperty);
+ 		RemovePropW(hwnd, RemoteMaskProtocolProperty);
++		RemovePropW(hwnd, RemoteMaskOptionsProperty);
+ 		RemovePropW(hwnd, ProtocolProperty);
+ 		RemovePropW(hwnd, RendererProperty);
+ 		RemovePropW(hwnd, ReducedFpsProperty);
+@@ -583,6 +590,7 @@
+ 		control.parentSize = { -1, -1 };
+ 		control.remoteMaskWanted = false;
+ 		control.autoPausedWithoutMask = false;
++		control.remoteMaskOptions = AllMaskOptions;
+ 		control.remoteMaskKind = 0;
+ 		control.awaitingMaskRemoval = false;
+ 		control.remoteMaskMarker = 0;
+@@ -658,7 +666,7 @@
+ 	    message == control.viewShownMessage || message == control.reducedFpsMessage || message == control.inputIdleMessage ||
+ 	    message == control.focusMessage || message == control.hostFullscreenMessage ||
+ 	    message == control.windowsKeyPolicyMessage || message == control.viewportClickMessage || message == control.remoteMaskMarkerMessage ||
+-	    message == control.remoteMaskSuppressMessage)
++	    message == control.remoteMaskSuppressMessage || message == control.remoteMaskOptionsMessage)
+ 	{
+ 		if (lParam != token())
+ 			return 0;
+@@ -733,6 +741,14 @@
+ 		         control.remoteMaskSuppressed != (wParam == 1))
+ 		{
+ 			control.remoteMaskSuppressed = wParam == 1;
++			wakeVideoPoll();
++		}
++		else if (message == control.remoteMaskOptionsMessage && control.parent && lParam != 0 &&
++		         wParam <= AllMaskOptions && control.remoteMaskOptions != wParam)
++		{
++			if ((wParam & RdpMaskOption) && !(control.remoteMaskOptions & RdpMaskOption))
++				control.autoPausedWithoutMask = false;
++			control.remoteMaskOptions = static_cast<unsigned>(wParam);
+ 			wakeVideoPoll();
+ 		}
+ 		else if (message == control.scaleMessage && control.parent &&
+@@ -1461,6 +1477,7 @@
+ 	control.remoteMaskGateMessage = RegisterWindowMessageW(L"SoulLink.Dev.Rdp.RemoteMaskGate.v1");
+ 	control.remoteMaskMarkerMessage = RegisterWindowMessageW(L"SoulLink.Dev.Rdp.RemoteMaskMarker.v1");
+ 	control.remoteMaskSuppressMessage = RegisterWindowMessageW(L"SoulLink.Dev.Rdp.RemoteMaskSuppress.v1");
++	control.remoteMaskOptionsMessage = RegisterWindowMessageW(RemoteMaskOptionsProperty);
+ 	control.scaleMessage = RegisterWindowMessageW(L"SoulLink.Dev.Rdp.ScaleMode.v1");
+ 	control.viewShownMessage = RegisterWindowMessageW(L"SoulLink.Dev.Rdp.ViewShown.v1");
+ 	control.viewportClickMessage = RegisterWindowMessageW(L"SoulLink.Dev.Rdp.ViewportClick.v1");
+@@ -1525,6 +1542,8 @@
+ 	{
+ 		publishWindowsKeyPolicy();
+ 		std::ignore = SetPropW(hwnd, RemoteMaskProtocolProperty, reinterpret_cast<HANDLE>(2));
++		if (control.remoteMaskOptionsMessage)
++			std::ignore = SetPropW(hwnd, RemoteMaskOptionsProperty, reinterpret_cast<HANDLE>(1));
+ 		if (const char* renderer = window->rendererName())
+ 		{
+ 			constexpr const char* backends[] = { "direct3d11", "opengl", "direct3d12", "software" };
+@@ -1624,7 +1643,8 @@
+ 	else if (control.parent && !foreground && !control.remoteMaskWanted && !control.remoteMaskMarker &&
+ 	         !control.awaitingMaskRemoval)
+ 		control.autoPausedWithoutMask = true;
+-	const bool wantsMask = control.parent && wantsAnyPause && !control.remoteMaskSuppressed &&
++	const bool maskEnabled = (control.remoteMaskOptions & (wantsPause ? RdpMaskOption : FrontendMaskOption)) != 0;
++	const bool wantsMask = control.parent && wantsAnyPause && maskEnabled && !control.remoteMaskSuppressed &&
+ 	                       !control.autoPausedWithoutMask;
+ 	const bool keepAutoMask = automatic && control.remoteMaskWanted;
+ 	const uintptr_t maskKind = wantsPause ? 1 : 2;
+@@ -1641,8 +1661,10 @@
+ 	                                control.presentedMaskMarker == control.remoteMaskMarker;
+ 	// A failed or unavailable mask leaves the last desktop frame in place. Wait for a clean
+ 	// frame if a mask may actually have been displayed before changing the render state.
+-	const bool useUnmaskedFrame = control.firstFrame && !control.awaitingMaskRemoval &&
+-	                              control.remoteMaskGate == RemoteMaskGate::Disabled;
++	const bool pauseWithoutOverlay = control.parent && !maskEnabled && hasDesktop && !control.awaitingMaskRemoval;
++	const bool useUnmaskedFrame = pauseWithoutOverlay ||
++	                              (control.firstFrame && !control.awaitingMaskRemoval &&
++	                               control.remoteMaskGate == RemoteMaskGate::Disabled);
+ 	const bool pause = wantsPause &&
+ 	                   (!control.parent || remoteMaskPresented || useUnmaskedFrame || control.autoPausedWithoutMask);
+ 	auto gdi = sdl.context()->gdi;
+@@ -1707,11 +1729,12 @@
+ 	}
+ 
+ 	bool presentedCached = false;
+-	if (window && viewerVisible && !mask && control.autoPausedWithoutMask && control.pauseProtocol &&
++	const bool revealPausedFrame = (control.autoPausedWithoutMask && control.pauseProtocol) ||
++	                               (pauseWithoutOverlay && (control.pauseProtocol || stopped));
++	if (window && viewerVisible && !mask && revealPausedFrame &&
+ 	    (becameVisible || control.viewShown || control.reflow || !control.firstFrame) && now >= control.retryPresentAt)
+ 	{
+-		// The first reveal may have no SDL texture yet. The existing GDI framebuffer is
+-		// enough to upload and present once without resuming the paused graphics stream.
++		// Reveal the cached desktop or upload its existing framebuffer once without resuming the pause.
+ 		presentedCached = presentCachedDesktop(*window) || presentDesktop(sdl);
+ 		if (!presentedCached)
+ 			sdl_soullink_video_present_failed();

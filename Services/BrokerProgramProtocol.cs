@@ -15,6 +15,7 @@ namespace SoulLink.Services;
 internal static class BrokerProgramProtocol
 {
     internal const string PipeName = "SoulLink.DevBroker.Program.v1";
+    internal const string EngineDirectoryName = "SoulLinkDev";
     internal const string Launched = "LAUNCHED";
     internal const string Legacy = "LEGACY";
     internal const string Unavailable = "UNAVAILABLE";
@@ -68,8 +69,14 @@ internal static class BrokerProgramProtocol
         if (!QueryFullProcessImageNameW(process, 0, image, ref length)
             || !string.Equals(image.ToString(), expectedPath, StringComparison.OrdinalIgnoreCase)) return false;
 
+        return IsProtectedImage(expectedPath);
+    }
+
+    internal static bool IsProtectedImage(string expectedPath)
+    {
         var file = new FileInfo(expectedPath);
-        if (!file.Exists || file.Directory is not { Exists: true } root || (file.Attributes & FileAttributes.ReparsePoint) != 0)
+        if (!file.Exists || file.Directory is not { Exists: true } root ||
+            (file.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
             return false;
         const AccessControlSections sections = AccessControlSections.Access | AccessControlSections.Owner;
         const FileSystemRights replaceChild = FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions

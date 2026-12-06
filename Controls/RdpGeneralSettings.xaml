@@ -93,6 +93,14 @@
      <TextBlock Text="RDP 全屏或自由视角中，短按 Esc 会发送一次到远端，长按约 0.65 秒会退出当前开启的模式。两种模式同时开启时，一次长按即可一起退出。自定义热键请避开单独的 Esc 和游戏常用键。"
                 Style="{StaticResource Caption}" Margin="2,8,0,0" TextWrapping="Wrap" />
 
+     <StackPanel x:Name="PauseMaskOptions" Visibility="Collapsed" Margin="0,18,0,0">
+      <TextBlock Text="FreeRDP 默认暂停遮罩" Style="{StaticResource Label}" />
+      <TextBlock Text="为单个用户调整时，请打开该用户的 RDP 配置。"
+                 Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,4,0,0" />
+      <ctl:RdpPauseMaskSettings x:Name="RdpTransportPauseMask" />
+      <ctl:RdpPauseMaskSettings x:Name="RdpFrontendPauseMask" FrontendOnly="True" Margin="0,8,0,0" />
+     </StackPanel>
+
      <Border Style="{StaticResource Divider}" Margin="0,18,0,0" />
      <Border Style="{StaticResource GlassPanel}" Padding="12,8" Margin="0,14,0,6">
       <StackPanel Grid.IsSharedSizeScope="True">

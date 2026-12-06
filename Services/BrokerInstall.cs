@@ -12,7 +12,7 @@ namespace SoulLink.Services
     /// <summary>固定测试版目录。Broker 只接受这个受系统 ACL 保护的位置。</summary>
     public static class BrokerInstall
     {
-        public const string DirectoryName = "SoulLinkDev";
+        public const string DirectoryName = BrokerProgramProtocol.EngineDirectoryName;
         public static string Root => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), DirectoryName);
         public static string ServiceExe => Path.Combine(Root, "SoulLink.exe");
         public static string AgentExe => Path.Combine(Root, "SoulLink.Agent.exe");

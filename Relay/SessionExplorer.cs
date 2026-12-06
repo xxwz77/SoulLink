@@ -84,9 +84,10 @@ internal static partial class SessionExplorer
 
     private static uint CreateDesktopChild(SafeAccessTokenHandle token, string executable, string args,
         string? directory, bool useDesktopEnvironment, bool inheritRoleToken = false, bool checkOnly = false,
-        Func<SafeProcessHandle, uint, uint>? confirm = null)
+        Func<SafeProcessHandle, uint, uint>? confirm = null, bool startHidden = false, bool directOnly = false)
     {
         var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Desktop = "winsta0\\default" };
+        if (startHidden) startup.Flags = 0x1; // STARTF_USESHOWWINDOW with SW_HIDE.
         IntPtr environment = IntPtr.Zero;
         uint flags = 0;
         if (useDesktopEnvironment)
@@ -109,7 +110,7 @@ internal static partial class SessionExplorer
             {
                 int error = Marshal.GetLastWin32Error();
                 // The role launch inherits the agent's primary token and never retries with a different token.
-                if (inheritRoleToken) throw new Win32Exception(error);
+                if (inheritRoleToken || directOnly) throw new Win32Exception(error);
                 if (!CreateProcessWithTokenW(token, 0, executable, new StringBuilder(args), flags, environment,
                         directory, ref startup, out process))
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "无法在目标会话创建普通权限子进程。");

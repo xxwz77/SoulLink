@@ -1,0 +1,157 @@
+--- a/client/SDL/SDL3/sdl_soullink_video.cpp
++++ b/client/SDL/SDL3/sdl_soullink_video.cpp
+@@ -110,7 +110,7 @@
+ constexpr ULONGLONG WakeRefreshRetry = 1250;
+ constexpr unsigned MaximumProtocolResumeAttempts = 4;
+ 
+-enum class WakePhase : uintptr_t { None, Recovering, Presented, TimedOut, Canceled };
++enum class WakePhase : uintptr_t { None, Recovering, Presented, TimedOut, Canceled, CachedWhileHidden };
+ enum class WakeTrigger : uintptr_t { None, ViewportClick, Normal, FrontendStop };
+ enum WakeFlags : uintptr_t
+ {
+@@ -847,6 +847,8 @@
+ 				    (control.remoteMaskMarker || control.remoteMaskGate == RemoteMaskGate::Visible))
+ 					beginMaskRemoval();
+ 				control.remoteMaskGate = gate;
++				if (gate == RemoteMaskGate::Gone)
++					control.receivedAtMaskRemoval = control.receivedFrames.load();
+ 				control.nextMaskRefresh = 0;
+ 				wakeVideoPoll();
+ 			}
+@@ -896,7 +898,7 @@
+ 			sdl_soullink_video_view_shown();
+ 		}
+ 		else if (message == control.viewportClickMessage && wParam == 1 && control.parent &&
+-		         control.ready && control.mode == Mode::Auto && isHostedViewerVisible())
++		         control.ready && control.mode == Mode::Auto)
+ 			noteViewportClick();
+ 		return 0;
+ 	}
+@@ -1554,7 +1556,8 @@
+ 		control.nextMaskRefresh = 0;
+ 	}
+ 	auto& wake = control.wake;
+-	if (wakeInProgress() && wake.generation == generation && !control.awaitingMaskRemoval &&
++	if ((wakeInProgress() || wake.phase == WakePhase::CachedWhileHidden) &&
++	    wake.generation == generation && !control.awaitingMaskRemoval &&
+ 	    !control.presentedMaskMarker && control.uploadedReceived > wake.receivedAtStart)
+ 	{
+ 		const auto now = GetTickCount64();
+@@ -1562,7 +1565,10 @@
+ 			wake.receivedAt = now;
+ 		wake.presentedAt = now;
+ 		wake.flags |= WakeNewUpdate | WakeNewPresent;
+-		finishWake(WakePhase::Presented, now);
++		if (wakeInProgress())
++			finishWake(WakePhase::Presented, now);
++		else
++			wake.phase = WakePhase::Presented;
+ 	}
+ 	if (control.observedGeneration != generation)
+ 	{
+@@ -1889,7 +1895,7 @@
+ 		                control.lastViewportState);
+ 	const bool mask = control.backgroundMask && !foreground;
+ 	const bool automatic = control.mode == Mode::Auto;
+-	if (automatic && foreground && control.viewportClickWake && !wakeInProgress() && wakeCanStart())
++	if (automatic && control.viewportClickWake && !wakeInProgress() && wakeCanStart())
+ 		startWake(WakeTrigger::ViewportClick, now);
+ 	control.viewportClickWake = false;
+ 	auto& wake = control.wake;
+@@ -1908,12 +1914,10 @@
+ 			wake.receivedAt = now;
+ 			wake.flags |= WakeNewUpdate;
+ 		}
+-		if (wake.trigger == WakeTrigger::ViewportClick && !foreground)
+-			finishWake(WakePhase::Canceled, now);
+-		else if (now - wake.started >= WakeTimeout)
++		if (now - wake.started >= WakeTimeout)
+ 			finishWake(WakePhase::TimedOut, now);
+ 	}
+-	const bool inputOverride = automatic && foreground && (wakeInProgress() || hasRecentViewportClick(now));
++	const bool inputOverride = automatic && (wakeInProgress() || hasRecentViewportClick(now));
+ 	auto settings = sdl.context()->settings;
+ 	const bool canSuppress = freerdp_settings_get_bool(settings, FreeRDP_SuppressOutput);
+ 	const bool idle = control.activity == Activity::Idle && control.lastHeartbeat &&
+@@ -1985,6 +1989,22 @@
+ 	if (becameVisible && !mask)
+ 		control.reflow = true;
+ 	auto window = sdl.getFirstWindow();
++	// Confirm and cache one clean frame without showing a hidden viewport. Its idle clock
++	// can advance independently of the selected tab and of the host's foreground window.
++	const bool wakeAway = wakeInProgress() && (!viewerVisible || mask);
++	if (wakeAway && window && !control.pauseProtocol &&
++	    (!control.awaitingMaskRemoval || control.remoteMaskGate == RemoteMaskGate::Gone) &&
++	    control.receivedFrames.load() > std::max(wake.receivedAtStart,
++	        control.awaitingMaskRemoval ? control.receivedAtMaskRemoval : Uint64{0}) &&
++	    sdl.cacheHostedDesktop(*window, { { 0, 0, gdi->width, gdi->height } }) &&
++	    !control.uploadedMaskMarker && sdl_soullink_video_can_present_cached())
++	{
++		control.awaitingMaskRemoval = false;
++		control.remoteMaskMarker = 0;
++		control.presentedMaskMarker = 0;
++		control.nextMaskRefresh = 0;
++		finishWake(WakePhase::CachedWhileHidden, now);
++	}
+ 	const bool awaitingRemoval = control.awaitingMaskRemoval;
+ 	const bool waitingForRemoteMask = requestMask && !remoteMaskPresented && !useUnmaskedFrame;
+ 	const bool stopped = wantsStop && !awaitingRemoval &&
+@@ -1994,8 +2014,10 @@
+ 	control.reducedViewport = reduced && viewerVisible && !mask && !control.pauseProtocol;
+ 	const bool allowRefresh = control.parent && viewerVisible && !mask && !control.pauseProtocol &&
+ 	                          (awaitingRemoval ? control.remoteMaskGate == RemoteMaskGate::Gone : !stopped);
+-	control.refreshAllowed.store(allowRefresh);
+-	if (wakeInProgress() && allowRefresh)
++	const bool allowHiddenWakeRefresh = wakeAway && wakeInProgress() &&
++	    !control.pauseProtocol && (!awaitingRemoval || control.remoteMaskGate == RemoteMaskGate::Gone);
++	control.refreshAllowed.store(allowRefresh || allowHiddenWakeRefresh);
++	if (wakeInProgress() && (allowRefresh || allowHiddenWakeRefresh))
+ 		requestHostedRefresh(sdl, now);
+ 	const bool wasDrawing = control.drawingWasExpected;
+ 	control.drawingWasExpected = allowRefresh;
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -1061,6 +1061,13 @@
+ 	}
+ }
+ 
++bool SdlContext::cacheHostedDesktop(SdlWindow& window, const std::vector<SDL_Rect>& rects)
++{
++	std::unique_lock lock(_critical);
++	return isConnected() && sdl_soullink_video_has_desktop() &&
++	       window.cacheSoulLinkDesktop(_primary.get(), rects);
++}
++
+ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects)
+ {
+ 	if (!sdl_soullink_video_present_allowed())
+@@ -1075,15 +1082,11 @@
+ 
+ 	if (sdl_soullink_video_hosted())
+ 	{
+-		{
+-			std::unique_lock lock(_critical);
+-			if (!isConnected() || !sdl_soullink_video_has_desktop())
+-				return true;
+-			if (!window.cacheSoulLinkDesktop(_primary.get(), rects))
+-			{
++		if (!cacheHostedDesktop(window, rects))
++		{
++			if (isConnected() && sdl_soullink_video_has_desktop())
+ 				sdl_soullink_video_present_failed();
+-				return true;
+-			}
++			return true;
+ 		}
+ 
+ 		// The SDL thread owns the window and its textures. Present reads the texture,
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -147,6 +147,7 @@
+ 
+ 	[[nodiscard]] bool drawToWindows(const std::vector<SDL_Rect>& rects = {});
+ 	[[nodiscard]] bool drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects = {});
++	[[nodiscard]] bool cacheHostedDesktop(SdlWindow& window, const std::vector<SDL_Rect>& rects);
+ 	[[nodiscard]] bool minimizeAllWindows();
+ 	[[nodiscard]] int exitCode() const;
+ 	[[nodiscard]] SDL_PixelFormat pixelFormat() const;

@@ -11,6 +11,7 @@ public sealed class FreeRdpPlugin : ISoulLinkDesktopPlugin, IExperimentalRdpRend
 
     bool IExperimentalRdpRender.HasRenderClient => RdpRenderClient.IsPackaged;
     bool IExperimentalRdpRender.HasHardwareDecodeClient => RdpRenderClient.IsHardwarePackaged;
+    bool IExperimentalRdpRender.HasPauseMaskSettings => RdpRenderClient.IsPackaged;
 
     IExperimentalRdpRenderClient IExperimentalRdpRender.CreateRenderClient()
     {

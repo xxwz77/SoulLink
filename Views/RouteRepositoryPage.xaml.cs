@@ -197,18 +197,18 @@ public partial class RouteRepositoryPage : UserControl
     {
         using var load = CancellationTokenSource.CreateLinkedTokenSource(token);
         _collectorLoad = load;
-        CollectorStatus.Text = "正在读取此会话的采集器…";
+        CollectorStatus.Text = "正在查找采集 JS…";
         UpdateActions();
-        var choices = new List<CollectorChoice> { new(null, "不绑定采集器") };
+        var choices = new List<CollectorChoice> { new(null, "不重建路径组") };
         string message = "";
         try
         {
             var options = await Task.Run(() => CollectCdRouteSync.ListOptions(draft.Target.CollectorRoot, load.Token), load.Token);
             choices.AddRange(options.Select(option => new CollectorChoice(option.Id, option.Name)));
-            if (choices.Count == 1) message = "未找到此会话的采集器 JS。";
+            if (choices.Count == 1) message = "未找到可重建路径组的采集 JS，仍可更新到所填目录。";
         }
         catch (Exception) when (load.IsCancellationRequested) { }
-        catch (Exception) { message = "无法读取此会话的采集器 JS。"; }
+        catch (Exception) { message = "无法读取采集 JS。"; }
         finally
         {
             if (ReferenceEquals(_collectorLoad, load)) _collectorLoad = null;
@@ -217,7 +217,7 @@ public partial class RouteRepositoryPage : UserControl
         if (draft.Collector is { Length: > 0 } missing && choices.All(choice => choice.Id != missing))
         {
             choices.Add(new(missing, "已绑定的采集器当前不可用"));
-            message = message.Length > 0 ? message : "请选择可用的采集器或取消绑定。";
+            message = message.Length > 0 ? message : "请选择可用的采集 JS，或选择不重建。";
         }
         _rendering = true;
         CollectorList.ItemsSource = choices;
@@ -257,7 +257,7 @@ public partial class RouteRepositoryPage : UserControl
         int count = _roots.Sum(root => root.SelectedCount);
         SelectionCount.Text = _catalog == null ? ""
             : _leaves.Count == 0 ? "仓库暂时没有路线。"
-            : _draft == null ? $"共 {_leaves.Count} 条路线。选择会话后可勾选。"
+            : _draft == null ? $"共 {_leaves.Count} 条路线。选择更新目标后可勾选。"
             : $"已选 {count} / {_leaves.Count} 条路线";
     }
 

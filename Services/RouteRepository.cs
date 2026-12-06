@@ -18,7 +18,10 @@ internal sealed record RouteRepositoryItem(string Path, RouteRepositoryVersion[]
 internal sealed record RouteRepositoryCatalog(string Revision, bool CanUpload, RouteRepositoryItem[] Routes,
     bool SupportsMergedUpload = false, bool SupportsPathBundles = false, bool SupportsRouteDeletion = false);
 internal sealed record RouteRepositoryReference(string Path, string Sha256);
-internal sealed record RouteRepositoryTarget(string Key, string Name, string DefaultPath, string CollectorRoot);
+internal sealed record RouteRepositoryTarget(string Key, string Name, string DefaultPath, string CollectorRoot)
+{
+    public string DisplayName => Key.StartsWith("path:", StringComparison.Ordinal) ? $"目录 · {Name}" : Name;
+}
 internal sealed record RouteRepositoryChoice(bool Include, long Installed, long BlockedThrough = 0, long? Requested = null);
 internal sealed record RouteRepositorySelection(string Cloud, string Target, string Path, string? Collector, bool FollowAll,
     Dictionary<string, RouteRepositoryChoice> Choices, bool CollectorPending = false)
@@ -224,7 +227,8 @@ internal static partial class RouteRepository
         {
             string path = previous.Path.Trim().Trim('"');
             if (!Path.IsPathFullyQualified(path) || !defaults.Add(path)) continue;
-            targets.Add(new("path:" + Path.GetFullPath(path).ToUpperInvariant(), Path.GetFileName(path), path, path));
+            string name = Path.GetFileName(Path.TrimEndingDirectorySeparator(path));
+            targets.Add(new("path:" + Path.GetFullPath(path).ToUpperInvariant(), name.Length == 0 ? path : name, path, path));
         }
         return targets;
     }

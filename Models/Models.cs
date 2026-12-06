@@ -286,6 +286,10 @@ namespace SoulLink.Models
         public RdpClientBackend RdpBackend { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public RdpRenderMode RdpInitialRenderMode { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public RdpPauseMaskOptions? RdpTransportPauseMask { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public RdpPauseMaskOptions? RdpFrontendPauseMask { get; set; }
         public bool RdpH264HardwareDecode { get; set; }
         public int RdpReducedFrameRate
         {
@@ -942,6 +946,15 @@ namespace SoulLink.Models
         public bool RdpProtectLocalPointer { get; set; }
 
         public bool RdpFileDropEnabled { get; set; }
+
+        public RdpPauseMaskOptions? RdpTransportPauseMask { get; set; }
+        public RdpPauseMaskOptions? RdpFrontendPauseMask { get; set; }
+
+        internal RdpPauseMaskOptions GetRdpPauseMask(bool frontendOnly) => GetRdpPauseMask(frontendOnly, null);
+
+        internal RdpPauseMaskOptions GetRdpPauseMask(bool frontendOnly, Account? account) =>
+            (frontendOnly ? account?.RdpFrontendPauseMask ?? RdpFrontendPauseMask
+                          : account?.RdpTransportPauseMask ?? RdpTransportPauseMask) ?? RdpPauseMaskOptions.Default;
 
         /// <summary>
         /// 界面动效档位（性能 vs 观感）。

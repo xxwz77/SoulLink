@@ -39,6 +39,13 @@ public partial class ConsolePage
             FreeRdpBackendOption.IsEnabled = available;
             FreeRdpModuleHint.Visibility = eligible && !available ? Visibility.Visible : Visibility.Collapsed;
             if (eligible && !available) FreeRdpModuleHint.Text = ExperimentalModule.FreeRdpUnavailableReason;
+            AccountPauseMasks.Visibility = renderFeature?.HasPauseMaskSettings == true
+                ? Visibility.Visible : Visibility.Collapsed;
+            if (account != null && AccountPauseMasks.Visibility == Visibility.Visible)
+            {
+                AccountTransportMask.Load(account);
+                AccountFrontendMask.Load(account);
+            }
             if (account == null) return;
 
             SelectByTag(RdpBackendCombo, ((int)account.RdpBackend).ToString());

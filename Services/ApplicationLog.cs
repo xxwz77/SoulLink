@@ -18,15 +18,29 @@ public static class ApplicationLog
     internal const string AgentRootEnvironmentVariable = "SOULLINK_APP_LOG_DIRECTORY";
     internal const string AgentHostEnvironmentVariable = "SOULLINK_APP_LOG_HOST_PID";
     private const string DayFormat = "yyyy-MM-dd";
+    private const string TimestampFormat = "yyyy-MM-dd HH:mm:ss.fff zzz";
+    private const int TimestampLength = 30;
+    private const string RecordIndent = "    ";
     private const string FilePrefix = "SoulLink.";
     private const string Marker = ".soullink-log-directory";
     private const long MaxBytes = 5L * 1024 * 1024;
     private const int MaxLineLength = 32 * 1024;
+    private static readonly (string English, string Chinese)[] Categories =
+    [
+        ("Application", "主程序"),
+        ("Remote Desktop", "远程桌面"),
+        ("Session Agents", "会话代理"),
+        ("BetterGI and Automation", "BetterGI 与自动化"),
+        ("Network and Streaming", "网络与串流"),
+        ("Multiplayer", "联机"),
+        ("Updates and Tools", "更新与工具"),
+    ];
+    private static readonly bool UseChinese = CultureInfo.InstalledUICulture.TwoLetterISOLanguageName == "zh";
     private static readonly Encoding Utf8 = new UTF8Encoding(false);
     private static readonly object Disk = new();
     private static readonly BlockingCollection<Record> Queue = new(1024);
     private static readonly Lazy<Task> Worker = new(StartWorker);
-    private static readonly Dictionary<string, (long Length, DateTime Modified)> Imported = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, (long Length, DateTime Modified, string Destination)> Imported = new(StringComparer.OrdinalIgnoreCase);
     private static string _programDirectory = Path.GetDirectoryName(Environment.ProcessPath) is { } exeDir
         && !string.Equals(Path.GetFileNameWithoutExtension(Environment.ProcessPath), "dotnet", StringComparison.OrdinalIgnoreCase)
         ? exeDir : AppContext.BaseDirectory;
@@ -37,8 +51,9 @@ public static class ApplicationLog
     private static DateOnly? _prunedOn;
     private static int _flushed;
 
-    private sealed record Record(DateTimeOffset Time, string Component, string Message, string? Session);
+    private sealed record Record(DateTimeOffset Time, string Component, string Message, string? Session, uint ProcessId);
     internal sealed record AgentLine(DateTimeOffset Time, string Component, string Message, string? Session, string Root);
+    internal sealed record AgentLogFile(string Path, string ArchiveName, bool Grouped);
     internal static event Action<AgentLine>? AgentLineWrittenOutsideHost;
 
     public static string RootDirectory
@@ -70,7 +85,7 @@ public static class ApplicationLog
         {
             _processRole = SafeName(role);
             using var process = System.Diagnostics.Process.GetCurrentProcess();
-            _processSession = $"session-{process.SessionId}-pid-{Environment.ProcessId}";
+            _processSession = SessionName(process.SessionId);
             if (!useHostRoot || process.SessionId == 0) return;
             try
             {
@@ -86,17 +101,23 @@ public static class ApplicationLog
         => WriteAt(DateTimeOffset.Now, component, message, session);
 
     internal static void WriteAt(DateTimeOffset time, string component, string message, string? session = null)
+        => Enqueue(CreateRecord(time, component, message, session, (uint)Environment.ProcessId));
+
+    internal static void WriteAgentAt(DateTimeOffset time, string component, string message, int session, uint peerProcessId)
+        => Enqueue(CreateRecord(time, component, message, SessionName(session), peerProcessId));
+
+    private static void Enqueue(Record record)
     {
         try
         {
             _ = Worker.Value;
-            Queue.TryAdd(CreateRecord(time, component, message, session));
+            Queue.TryAdd(record);
         }
         catch (InvalidOperationException) { }
     }
 
     internal static void WriteCritical(string component, string message, string? session = null)
-        => Append(CreateRecord(DateTimeOffset.Now, component, message, session));
+        => Append(CreateRecord(DateTimeOffset.Now, component, message, session, (uint)Environment.ProcessId));
 
     internal static void Maintain(string? engineInstallation = null)
     {
@@ -137,13 +158,33 @@ public static class ApplicationLog
         });
     }
 
-    private static Record CreateRecord(DateTimeOffset time, string component, string message, string? session)
+    private static Record CreateRecord(DateTimeOffset time, string component, string message, string? session, uint processId)
     {
         message ??= "";
         if (message.Length > MaxLineLength) message = message[..MaxLineLength] + " [已截断]";
         var fileComponent = _processRole is { } role ? role + "-" + SafeName(component) : SafeName(component);
-        return new(time.ToLocalTime(), fileComponent, message, session is null ? _processSession : SafeName(session));
+        return new(time.ToLocalTime(), fileComponent, message, session is null ? _processSession : SafeName(session), processId);
     }
+
+    private static string SessionName(int session) => "session-" + session.ToString(CultureInfo.InvariantCulture);
+
+    private static string ProcessHeader(uint pid) => " [PID " + pid.ToString(CultureInfo.InvariantCulture) + "] ";
+
+    private static (string English, string Chinese) CategoryFor(string component) => component switch
+    {
+        "broker-setup" or "updater" or "watchdog" or "taskedit" or "rescue" => Categories[6],
+        "rdp" or "input-trace" or "overlay-window" or "shield-trace" => Categories[1],
+        "bgi" or "run-record-close" => Categories[3],
+        "lan" or "relay" or "web-error" or "h264-encoder" or "mf-encoder" => Categories[4],
+        "mojan" or "mojang" => Categories[5],
+        _ when component.StartsWith("agent-", StringComparison.Ordinal) || component.StartsWith("broker-", StringComparison.Ordinal)
+            || component.StartsWith("system-launcher-", StringComparison.Ordinal) => Categories[2],
+        _ when component.StartsWith("rdp-", StringComparison.Ordinal) => Categories[1],
+        _ when component.StartsWith("bgi-", StringComparison.Ordinal) => Categories[3],
+        _ when component.StartsWith("mojan-", StringComparison.Ordinal) || component.StartsWith("mojang-", StringComparison.Ordinal)
+            => Categories[5],
+        _ => Categories[0],
+    };
 
     private static string SafeName(string? name)
     {
@@ -218,32 +259,30 @@ public static class ApplicationLog
             {
                 PruneOnce(root, today);
                 var directory = PrepareDay(root, day);
-                var path = Path.Combine(directory, FilePrefix + record.Component
-                    + (record.Session is null ? "" : "." + record.Session) + ".log");
-                var entry = Utf8.GetBytes(record.Time.ToString("yyyy-MM-dd HH:mm:ss.fff zzz", CultureInfo.InvariantCulture)
-                    + " " + record.Message + Environment.NewLine);
+                var message = record.Message;
+                if (message.AsSpan().IndexOfAny('\r', '\n') >= 0)
+                    message = message.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", Environment.NewLine + RecordIndent);
+                var entry = Utf8.GetBytes(record.Time.ToString(TimestampFormat, CultureInfo.InvariantCulture)
+                    + ProcessHeader(record.ProcessId) + message + Environment.NewLine);
 
-                for (int attempt = 0; ; attempt++)
+                // The date marker also serializes rotation and append across processes and Windows sessions.
+                using (LockDay(directory))
                 {
-                    try
+                    var category = PrepareCategory(directory, CategoryFor(record.Component));
+                    var path = Path.Combine(category, FilePrefix + record.Component
+                        + (record.Session is null ? "" : "." + record.Session) + ".log");
+                    RejectReparsePoint(path);
+                    if (File.Exists(path) && new FileInfo(path).Length + entry.Length > MaxBytes)
                     {
-                        RejectReparsePoint(path);
-                        if (File.Exists(path) && new FileInfo(path).Length + entry.Length > MaxBytes)
-                        {
-                            RejectReparsePoint(path + ".old");
-                            File.Move(path, path + ".old", overwrite: true);
-                        }
-                        using var file = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
-                        file.Write(entry);
-                        if (_processRole == "agent" && !string.Equals(root, _preferredRoot, StringComparison.OrdinalIgnoreCase))
-                            AgentLineWrittenOutsideHost?.Invoke(new(record.Time, record.Component, record.Message, record.Session, root));
-                        return;
+                        RejectReparsePoint(path + ".old");
+                        File.Move(path, path + ".old", overwrite: true);
                     }
-                    catch (IOException ex) when (attempt < 2 && (ex.HResult & 0xffff) is 32 or 33)
-                    {
-                        Thread.Sleep(10);
-                    }
+                    using var file = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read | FileShare.Delete);
+                    file.Write(entry);
                 }
+
+                if (_processRole == "agent" && !string.Equals(root, _preferredRoot, StringComparison.OrdinalIgnoreCase))
+                    AgentLineWrittenOutsideHost?.Invoke(new(record.Time, record.Component, record.Message, record.Session, root));
             }
         }
     }
@@ -280,7 +319,7 @@ public static class ApplicationLog
     private static string PrepareDay(string root, DateOnly day)
     {
         RejectReparsePoint(root);
-        string directory = Path.Combine(root, day.ToString(DayFormat, CultureInfo.InvariantCulture));
+        string directory = DayDirectory(root, day);
         RejectReparsePoint(directory);
         Directory.CreateDirectory(directory);
         string marker = Path.Combine(directory, Marker);
@@ -291,6 +330,94 @@ public static class ApplicationLog
             catch (IOException) when (File.Exists(marker)) { RejectReparsePoint(marker); }
         }
         return directory;
+    }
+
+    private static string DayDirectory(string root, DateOnly day) =>
+        Path.Combine(root, day.ToString(DayFormat, CultureInfo.InvariantCulture));
+
+    private static FileStream LockDay(string directory)
+    {
+        string marker = Path.Combine(directory, Marker);
+        RejectReparsePoint(marker);
+        for (int attempt = 0; ; attempt++)
+        {
+            try { return new FileStream(marker, FileMode.Open, FileAccess.Read, FileShare.None); }
+            catch (IOException ex) when (attempt < 6 && (ex.HResult & 0xffff) is 32 or 33)
+            {
+                Thread.Sleep(1 << attempt);
+            }
+        }
+    }
+
+    private static string PrepareCategory(string directory, (string English, string Chinese) names)
+    {
+        string path = Path.Combine(directory, UseChinese ? names.Chinese : names.English);
+        RejectReparsePoint(path);
+        if (Directory.Exists(path)) return path;
+
+        // A language change during the day should not split an existing category into two files.
+        string alternate = Path.Combine(directory, UseChinese ? names.English : names.Chinese);
+        if (Directory.Exists(alternate) && !IsReparsePoint(alternate)) return alternate;
+        Directory.CreateDirectory(path);
+        return path;
+    }
+
+    private static IEnumerable<string> CategoryDirectories(string directory)
+    {
+        foreach (var names in Categories)
+        {
+            string english = Path.Combine(directory, names.English);
+            string chinese = Path.Combine(directory, names.Chinese);
+            if (Directory.Exists(english) && !IsReparsePoint(english)) yield return english;
+            if (Directory.Exists(chinese) && !IsReparsePoint(chinese)) yield return chinese;
+        }
+    }
+
+    private static IEnumerable<string> LogFiles(string directory)
+    {
+        foreach (string file in Directory.EnumerateFiles(directory, FilePrefix + "*"))
+            if (IsLogFile(file) && !IsReparsePoint(file)) yield return file;
+    }
+
+    private static IEnumerable<string> DayLogFiles(string directory)
+    {
+        foreach (string file in LogFiles(directory)) yield return file;
+        foreach (string category in CategoryDirectories(directory))
+            foreach (string file in LogFiles(category)) yield return file;
+    }
+
+    internal static IEnumerable<AgentLogFile> FindAgentLogs(string root, DateOnly day, int session, uint pid)
+    {
+        string directory = DayDirectory(root, day);
+        if (!Directory.Exists(directory) || IsReparsePoint(root) || IsReparsePoint(directory)) yield break;
+        string sessionSuffix = "." + SessionName(session);
+        string currentSuffix = sessionSuffix + ".log";
+        string legacySuffix = sessionSuffix + "-pid-" + pid.ToString(CultureInfo.InvariantCulture) + ".log";
+        foreach (string file in DayLogFiles(directory))
+        {
+            string archiveName = Path.GetRelativePath(directory, file).Replace('\\', '/');
+            string leaf = Path.GetFileName(file);
+            if (leaf.EndsWith(".old", StringComparison.Ordinal)) leaf = leaf[..^4];
+            if (!WithoutImportPrefix(leaf.AsSpan(FilePrefix.Length)).StartsWith("agent-", StringComparison.Ordinal)) continue;
+            if (leaf.EndsWith(legacySuffix, StringComparison.Ordinal)) yield return new(file, archiveName, Grouped: false);
+            else if (Path.GetDirectoryName(file) != directory && leaf.EndsWith(currentSuffix, StringComparison.Ordinal))
+                yield return new(file, archiveName, Grouped: true);
+        }
+    }
+
+    internal static bool AcceptAgentLogLine(string line, bool grouped, uint pid, DateTimeOffset processStart, bool previousAccepted)
+    {
+        if (line.Length >= TimestampLength && DateTimeOffset.TryParseExact(line.AsSpan(0, TimestampLength), TimestampFormat,
+            CultureInfo.InvariantCulture, DateTimeStyles.None, out var at))
+            return at >= processStart && (!grouped || line.AsSpan(TimestampLength).StartsWith(ProcessHeader(pid), StringComparison.Ordinal));
+        return previousAccepted && (!grouped || line.StartsWith(RecordIndent, StringComparison.Ordinal));
+    }
+
+    private static ReadOnlySpan<char> WithoutImportPrefix(ReadOnlySpan<char> component)
+    {
+        if (component.StartsWith("windows-", StringComparison.Ordinal)) return component[8..];
+        if (component.StartsWith("installation-", StringComparison.Ordinal)) return component[13..];
+        return component;
     }
 
     private static void PruneOnce(string root, DateOnly today)
@@ -315,9 +442,14 @@ public static class ApplicationLog
                     string marker = Path.Combine(directory, Marker);
                     RejectReparsePoint(marker);
                     if (!File.Exists(marker)) continue;
-                    foreach (string file in Directory.EnumerateFiles(directory, FilePrefix + "*"))
+                    using (LockDay(directory))
                     {
-                        if (IsLogFile(file) && !IsReparsePoint(file)) File.Delete(file);
+                        foreach (string file in DayLogFiles(directory)) File.Delete(file);
+                        foreach (string category in CategoryDirectories(directory))
+                        {
+                            using var categoryEntries = Directory.EnumerateFileSystemEntries(category).GetEnumerator();
+                            if (!categoryEntries.MoveNext()) Directory.Delete(category);
+                        }
                     }
                     using var entries = Directory.EnumerateFileSystemEntries(directory).GetEnumerator();
                     int count = 0;
@@ -340,29 +472,43 @@ public static class ApplicationLog
         {
             if (!TryReadDay(dir, out var day) || day < today.AddDays(-6) || day > today || IsReparsePoint(dir)) continue;
             if (!engineOnly && !File.Exists(Path.Combine(dir, Marker))) continue;
-            foreach (string path in Directory.EnumerateFiles(dir, FilePrefix + "*"))
+            foreach (string path in DayLogFiles(dir))
             {
                 try
                 {
                     string name = Path.GetFileName(path);
-                    if (!IsLogFile(path) || IsReparsePoint(path)) continue;
                     if (engineOnly && !name.StartsWith(FilePrefix + "broker-", StringComparison.OrdinalIgnoreCase)
                         && !name.StartsWith(FilePrefix + "agent-", StringComparison.OrdinalIgnoreCase)
                         && !name.StartsWith(FilePrefix + "system-launcher-", StringComparison.OrdinalIgnoreCase)) continue;
                     var input = new FileInfo(path);
                     var stamp = (input.Length, input.LastWriteTimeUtc);
                     if (stamp.Length > MaxBytes) continue;
-                    string destination = Path.Combine(target, Path.GetFileName(dir), FilePrefix + prefix + name[FilePrefix.Length..]);
-                    if (Imported.TryGetValue(path, out var last) && last == stamp && File.Exists(destination)) continue;
-                    PrepareDay(target, day);
+                    if (Imported.TryGetValue(path, out var last) && (last.Length, last.Modified) == stamp
+                        && File.Exists(last.Destination)) continue;
+                    string targetDay = PrepareDay(target, day);
+                    string destinationName = FilePrefix + prefix + name[FilePrefix.Length..];
+                    string destination = Path.Combine(targetDay, destinationName);
+                    using (LockDay(targetDay))
+                    {
+                        if (!File.Exists(destination))
+                        {
+                            string component = WithoutImportPrefix(name.AsSpan(FilePrefix.Length,
+                                name.IndexOf('.', FilePrefix.Length) - FilePrefix.Length)).ToString();
+                            destination = Path.Combine(PrepareCategory(targetDay, CategoryFor(component)), destinationName);
+                        }
+                    }
                     CopySnapshot(path, destination);
-                    Imported[path] = stamp;
+                    Imported[path] = (stamp.Length, stamp.LastWriteTimeUtc, destination);
                 }
                 catch (Exception ex) when (IsFileError(ex)) { }
             }
         }
         foreach (string prior in new List<string>(Imported.Keys))
-            if (TryReadDay(Path.GetDirectoryName(prior)!, out var day) && day < today.AddDays(-6)) Imported.Remove(prior);
+        {
+            string directory = Path.GetDirectoryName(prior)!;
+            if ((TryReadDay(directory, out var day) || TryReadDay(Path.GetDirectoryName(directory)!, out day))
+                && day < today.AddDays(-6)) Imported.Remove(prior);
+        }
     }
 
     private static void CopySnapshot(string source, string destination)

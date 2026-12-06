@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 using SoulLink.Models;
 using SoulLink.Relay;
+using SoulLink.RdpRemoteMask;
 using SoulLink.Services;
 using Marker = SoulLink.Services.RdpRemoteMaskSession.Marker;
 using Status = SoulLink.Services.RdpRemoteMaskSession.Status;
@@ -17,7 +18,6 @@ namespace SoulLink.Plugins.FreeRdp;
 
 internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
 {
-    private const string PipePrefix = "SoulLink.Rdp.RemoteMask.v2.";
     private const byte StopCommand = 0, Renew = 1, Visible = 1, Unavailable = 2, Hidden = 3, Hello = 4, RenewFrontend = 5;
     // The helper counts 4.5 seconds from receipt. Expire our acknowledgement a little earlier.
     private const int ConfirmedLeaseMilliseconds = 4000;
@@ -25,16 +25,18 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
         FreeRdpMaskHelper.IsEmbedded && FreeRdpMaskRole.CanUseHost(account, host)
             ? new(new(account)) : null;
 
-    private sealed class Lease(int sessionId, bool frontendOnly)
+    private sealed class Lease(int sessionId, bool frontendOnly, RdpPauseMaskOptions style)
     {
         internal readonly int SessionId = sessionId;
         internal readonly bool FrontendOnly = frontendOnly;
+        internal readonly RdpPauseMaskOptions Style = style;
         internal readonly CancellationTokenSource Stop = new();
         internal Task<bool> Work = Task.FromResult(true);
         internal volatile Status State = Status.Waiting;
         internal volatile Marker? Marker;
         internal long VisibleUntil;
         internal SafeProcessHandle? UnconfirmedPeer;
+        internal volatile FreeRdpMaskRole.Binding? RecoverFrom;
         private bool _peerExited;
 
         internal bool IsHidden()
@@ -68,10 +70,12 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
     internal void ObserveReady(bool presentedFrame) => role.ObserveReady(presentedFrame);
 
     // Marker coordinates are relative to the RDP framebuffer, including on desktops with negative Windows coordinates.
-    internal Status Update(bool requested, int sessionId, bool frontendOnly, out Marker? marker)
+    internal Status Update(bool requested, int sessionId, bool frontendOnly, RdpPauseMaskOptions style, out Marker? marker)
     {
         marker = null;
-        if (!requested || _lease is { } existing && (existing.SessionId != sessionId || existing.FrontendOnly != frontendOnly)) Stop();
+        requested &= style.Enabled;
+        if (!requested || _lease is { } existing && (existing.SessionId != sessionId ||
+            existing.FrontendOnly != frontendOnly || existing.Style != style)) Stop();
         if (_retiring is { } retiring)
         {
             if (!retiring.IsHidden())
@@ -92,11 +96,19 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
         }
         _bindingDeadline = null;
 
+        FreeRdpMaskRole.Binding? recoverFrom = null;
+        if (_lease is { Work.IsCompletedSuccessfully: true, RecoverFrom: { } previous } expired)
+        {
+            if (!expired.IsHidden()) return Status.Removing;
+            recoverFrom = previous;
+            Stop();
+            _retiring = null;
+        }
         if (_lease is null)
         {
-            var lease = new Lease(sessionId, frontendOnly);
+            var lease = new Lease(sessionId, frontendOnly, style);
             _lease = lease;
-            lease.Work = Task.Run(() => RunAsync(lease, role));
+            lease.Work = Task.Run(() => RunAsync(lease, role, recoverFrom));
         }
 
         var state = _lease.State;
@@ -131,7 +143,21 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
         finally { lease.Stop.Dispose(); }
     }
 
-    private static async Task<bool> RunAsync(Lease lease, FreeRdpMaskRole role)
+    private static async Task<FreeRdpMaskRole.Binding?> WaitForReplacementAsync(FreeRdpMaskRole role,
+        FreeRdpMaskRole.Binding previous, CancellationToken token)
+    {
+        foreach (int delay in new[] { 2, 4, 8, 16 })
+        {
+            await Task.Delay(TimeSpan.FromSeconds(delay), token).ConfigureAwait(false);
+            if (!role.IsSameAuthorizedLogin(previous, token)) return null;
+            var candidate = role.TryBind(previous.Login.Id, token, out _);
+            if (candidate is { Relay.RemoteMaskSupported: true } && candidate.Login == previous.Login &&
+                candidate.AgentPid != previous.AgentPid && !ReferenceEquals(candidate.Relay, previous.Relay)) return candidate;
+        }
+        return null;
+    }
+
+    private static async Task<bool> RunAsync(Lease lease, FreeRdpMaskRole role, FreeRdpMaskRole.Binding? recoverFrom)
     {
         var token = lease.Stop.Token;
         string userName = role.User;
@@ -147,10 +173,20 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
         bool mayBeVisible = false;
         bool replyComplete = false;
         bool hidden = true;
+        bool wasVisible = false;
 
         try
         {
-            if (role.TryBind(lease.SessionId, token, out string reason) is not { } target)
+            string reason;
+            FreeRdpMaskRole.Binding? target;
+            if (recoverFrom == null) target = role.TryBind(lease.SessionId, token, out reason);
+            else
+            {
+                stage = "等待同一登录的会话代理恢复";
+                reason = "未找到可用的新会话代理，或会话授权已变化。";
+                target = await WaitForReplacementAsync(role, recoverFrom, token).ConfigureAwait(false);
+            }
+            if (target == null)
             {
                 ReportFailure(reason);
                 return true;
@@ -159,10 +195,31 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
             var session = target.Login;
             var binding = new SessionExplorer.Binding(session.Id, session.OwnerSid, session.LogonTime);
             bool Authorized() => role.StillAuthorized(target, token);
+            void ObserveAgentLoss()
+            {
+                if (wasVisible && role.RelayChanged(target) && role.IsSameAuthorizedLogin(target, token))
+                    lease.RecoverFrom = target;
+            }
 
+            if (!target.Relay.RemoteMaskSupported || target.Relay.AccountId is not { Length: > 0 } accountId)
+            {
+                ReportFailure("目标角色代理不支持安全的遮罩直启。");
+                return true;
+            }
+            stage = "准备遮罩外观";
+            var style = lease.Style;
+            int color = ColorText.TryParse(style.Color) is { A: 255 } rgb
+                ? (rgb.R << 16) | (rgb.G << 8) | rgb.B : RdpMaskAppearance.DefaultColor;
+            int textColor = ColorText.TryParse(style.TextColor) is { A: 255 } textRgb
+                ? (textRgb.R << 16) | (textRgb.G << 8) | textRgb.B : RdpMaskAppearance.DefaultColor;
+            byte[]? jpeg = style.UseImage ? RdpPauseMaskArtwork.Read(style.ImageRevision) : null;
+            string maskKind = lease.FrontendOnly ? "前端渲染暂停" : "RDP 暂停";
+            if (style.UseImage && jpeg == null)
+                ApplicationLog.Write("RDP", $"远端遮罩样式 · {maskKind} · 图片不可用，回退纯色", userName);
             token.ThrowIfCancellationRequested();
             stage = "准备模块内置遮罩助手";
-            string pipeName = PipePrefix + Guid.NewGuid().ToString("N");
+            Guid pipeId = Guid.NewGuid();
+            string pipeName = SessionExplorer.RemoteMaskPipe(pipeId);
             using (var image = FreeRdpMaskHelper.Open())
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
@@ -171,14 +228,13 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
                 pipe = SessionExplorer.CreatePipe(pipeName, binding.OwnerSid);
                 deadline.CancelAfter(TimeSpan.FromSeconds(15));
                 long requestedAt = DateTime.UtcNow.ToFileTimeUtc();
-                string args = FormattableString.Invariant($"--pipe {pipeName} --host-pid {Environment.ProcessId}");
-                stage = "启动遮罩助手";
-                var result = await SystemLauncher.LaunchQuickActionAsync(session.Id, binding.OwnerSid, false, path,
-                    args, Path.GetDirectoryName(path)!, deadline.Token, Authorized,
-                    bringToForeground: false, launchMode: ProgramLaunchMode.Explorer).ConfigureAwait(false);
-                if (!result.Ok)
+                string digest = Path.GetFileName(Path.GetDirectoryName(path))!;
+                stage = "通过角色代理直启遮罩助手";
+                uint child = await target.Relay.StartRemoteMaskAsync(new(accountId, binding, pipeId, digest),
+                    Authorized, deadline.Token).ConfigureAwait(false);
+                if (child == 0)
                 {
-                    ReportFailure(result.Message);
+                    ReportFailure("角色代理未确认遮罩助手已启动。");
                     return true;
                 }
 
@@ -188,7 +244,8 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
                 string? rejection = !Authorized() ? "目标登录会话已变化"
                     : !BgiQueuePipe.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint pid)
                         ? $"无法获取管道客户端 PID（Windows 错误 {Marshal.GetLastWin32Error()}）"
-                        : ValidatePeer(pid, binding, path, requestedAt, userName, out peer);
+                        : pid != child ? "管道客户端不是角色代理创建的遮罩助手"
+                            : ValidatePeer(pid, binding, path, requestedAt, userName, out peer);
                 if (rejection != null)
                 {
                     ReportFailure(rejection);
@@ -203,6 +260,19 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
                     ReportFailure("遮罩助手协议不匹配");
                     return true;
                 }
+                stage = "发送遮罩外观";
+                string captionText = style.Text ?? "";
+                await new RdpMaskAppearance(color, style.ShowText ? captionText : " ", jpeg, textColor)
+                    .WriteAsync(pipe, deadline.Token).ConfigureAwait(false);
+                if (await pipe.ReadAsync(hello, deadline.Token).ConfigureAwait(false) != 1 || hello[0] != RdpMaskAppearance.Configure)
+                {
+                    ReportFailure("遮罩助手未确认外观设置");
+                    return true;
+                }
+                string background = jpeg == null ? "纯色" : $"图片 {jpeg.Length} 字节";
+                string caption = !style.ShowText || captionText.Length > 0 && string.IsNullOrWhiteSpace(captionText)
+                    ? "隐藏文字" : textColor == RdpMaskAppearance.DefaultColor ? "默认文字色" : $"文字色 #{textColor:X6}";
+                ApplicationLog.Write("RDP", $"远端遮罩样式已送达 · {maskKind} · {background} · {caption}", userName);
             }
 
             stage = "续订遮罩租约";
@@ -213,6 +283,7 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
             {
                 if (!Authorized())
                 {
+                    ObserveAgentLoss();
                     ReportFailure("目标 RDP 登录或角色远控授权已变化");
                     break;
                 }
@@ -242,7 +313,12 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
                     break;
                 }
                 replyComplete = true;
-                if (!ApplyRenewal(lease, marker, renewStarted, Authorized)) break;
+                if (!ApplyRenewal(lease, marker, renewStarted, Authorized))
+                {
+                    ObserveAgentLoss();
+                    break;
+                }
+                wasVisible |= marker != null;
                 await Task.Delay(TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
             }
         }
@@ -265,7 +341,8 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
             pipe?.Dispose();
             if (hidden) peer?.Dispose();
             else lease.UnconfirmedPeer = peer;
-            lease.State = token.IsCancellationRequested && hidden ? Status.Off : Status.Unavailable;
+            lease.State = token.IsCancellationRequested && hidden ? Status.Off
+                : lease.RecoverFrom != null ? Status.Removing : Status.Unavailable;
         }
         return hidden;
     }
@@ -323,13 +400,11 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
             var owner = BrokerSecurity.InspectProcess((int)pid);
             if (owner.SessionId != binding.SessionId || owner.Sid != binding.OwnerSid || owner.Sid == BrokerSecurity.SystemSid)
                 return "遮罩助手的 Windows 账号或会话不匹配";
-            // Explorer uses the account's existing full token on desktops with UAC disabled.
-            if (owner.Elevated && !BgiSessionLaunch.MatchesFullAdministratorProcess(pid, binding))
-                return "遮罩助手的管理员令牌与目标桌面不匹配";
+            if (owner.Elevated) return "遮罩助手未使用普通权限令牌";
             if (!GetExitCodeProcess(process, out uint exit) || exit != stillActive)
                 return "遮罩助手已退出或无法确认仍在运行";
 
-            ApplicationLog.Write("RDP", owner.Elevated ? "远端遮罩已校验会话及桌面管理员身份" : "远端遮罩已校验会话及进程身份", userName);
+            ApplicationLog.Write("RDP", "远端遮罩已校验会话及角色代理子进程身份", userName);
             verified = process;
             return null;
         }

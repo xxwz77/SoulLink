@@ -3,6 +3,7 @@ using System.IO;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using SoulLink.Relay;
 using SoulLink.Services;
 
 namespace SoulLink.Plugins.FreeRdp;
@@ -10,7 +11,6 @@ namespace SoulLink.Plugins.FreeRdp;
 internal static class FreeRdpMaskHelper
 {
     private const string Resource = "SoulLink.FreeRdp.RemoteMask.exe";
-    private const string FileName = "SoulLink.RdpRemoteMask.exe";
     private const AccessControlSections Sections = AccessControlSections.Owner | AccessControlSections.Access;
     private static readonly SecurityIdentifier Administrators = new(WellKnownSidType.BuiltinAdministratorsSid, null);
     private static readonly SecurityIdentifier SystemUser = new(WellKnownSidType.LocalSystemSid, null);
@@ -25,9 +25,9 @@ internal static class FreeRdpMaskHelper
         byte[] hash = SHA256.HashData(payload);
         string root = BrokerInstall.Root;
         VerifyRoot(root);
-        var area = EnsureProtectedDirectory(Path.Combine(root, "FreeRdp"));
+        var area = EnsureProtectedDirectory(Path.Combine(root, SessionExplorer.RemoteMaskDirectory));
         var version = EnsureProtectedDirectory(Path.Combine(area, Convert.ToHexString(hash)));
-        var path = Path.Combine(version, FileName);
+        var path = Path.Combine(version, SessionExplorer.RemoteMaskImage);
 
         if (!File.Exists(path))
         {

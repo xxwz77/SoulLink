@@ -58,6 +58,8 @@ namespace SoulLink.Controls
    ExperimentalRdpOptions.Visibility = drop.ExperimentalEnabled ? Visibility.Visible : Visibility.Collapsed;
    FileDropOptions.Visibility = drop.SettingsAvailable ? Visibility.Visible : Visibility.Collapsed;
    FileDropMigrationText.Visibility = drop.ShowRetainedPreference ? Visibility.Visible : Visibility.Collapsed;
+   PauseMaskOptions.Visibility = ExperimentalModule.RenderFeature is { HasPauseMaskSettings: true }
+    ? Visibility.Visible : Visibility.Collapsed;
    RefreshFileDropStatus();
   }
 
@@ -202,6 +204,8 @@ namespace SoulLink.Controls
   {
    CaptureClickCheck.IsChecked = App.Config.Settings.RdpCaptureOnClick;
    RefreshExperimentalOptions();
+   RdpTransportPauseMask.Load();
+   RdpFrontendPauseMask.Load();
 
    // 保护层边框：空配置表示"跟主题默认色"，输入框也保持为空，
    // 不要把默认色写成具体值 —— 否则用户切主题后就不跟随了。

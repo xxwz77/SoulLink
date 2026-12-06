@@ -15,6 +15,7 @@ internal interface IExperimentalRdpRender
 {
     bool HasRenderClient { get; }
     bool HasHardwareDecodeClient => false;
+    bool HasPauseMaskSettings => false;
     IExperimentalRdpRenderClient CreateRenderClient();
 }
 

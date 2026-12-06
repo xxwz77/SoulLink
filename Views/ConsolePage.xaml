@@ -340,8 +340,13 @@
                                                              AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpInputIdleLabel}" />
                                                 </StackPanel>
                                             </Grid>
+                                            <StackPanel x:Name="AccountPauseMasks" Visibility="Collapsed" Margin="0,12,0,0">
+                                                <TextBlock Text="当前用户的远端暂停遮罩" Style="{StaticResource Label}" Margin="0,0,0,6" />
+                                                <ctl:RdpPauseMaskSettings x:Name="AccountTransportMask" />
+                                                <ctl:RdpPauseMaskSettings x:Name="AccountFrontendMask" FrontendOnly="True" Margin="0,8,0,0" />
+                                            </StackPanel>
                                         </StackPanel>
-                                        <TextBlock Text="设置自动保存。切换客户端需重新连接画面，无需注销或重启。"
+                                        <TextBlock Text="切换客户端需重新连接画面，无需注销或重启。"
                                                    Style="{StaticResource Caption}" Margin="0,7,0,0" TextWrapping="Wrap" />
                                     </StackPanel>
 

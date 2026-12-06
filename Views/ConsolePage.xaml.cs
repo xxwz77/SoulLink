@@ -2457,6 +2457,8 @@ namespace SoulLink.Views
                 RdpPort = src.RdpPort,
                 RdpBackend = src.RdpBackend,
                 RdpInitialRenderMode = src.RdpInitialRenderMode,
+                RdpTransportPauseMask = src.RdpTransportPauseMask,
+                RdpFrontendPauseMask = src.RdpFrontendPauseMask,
                 RdpH264HardwareDecode = src.RdpH264HardwareDecode,
                 RdpReducedFrameRate = src.RdpReducedFrameRate,
                 RdpBgiIdleSeconds = src.RdpBgiIdleSeconds,

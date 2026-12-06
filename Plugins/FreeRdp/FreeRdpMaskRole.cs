@@ -77,15 +77,20 @@ internal sealed class FreeRdpMaskRole(Account account)
 
     internal bool StillAuthorized(Binding binding, CancellationToken ct)
     {
-        if (ReadAuthorizedAccount(ct) == null) return false;
+        if (!IsSameAuthorizedLogin(binding, ct)) return false;
         int id = binding.Login.Id;
         var relay = binding.Relay;
-        return SameActiveLogin(binding.Login, RdpSessionOperation.Inspect(id), WtsSessionQuery.WTSGetActiveConsoleSessionId(), SessionId)
-            && relay.AccountId == _configuredTarget.Id && relay.AgentSessionLogon == binding.Login.LogonTime
+        return relay.AccountId == _configuredTarget.Id && relay.AgentSessionLogon == binding.Login.LogonTime
             && relay.IsRemoteControlEnabled && ReferenceEquals(relay, RelayClient.FindLiveBySession(id))
             && relay.MatchesFileDropPeer(binding.Owner, out uint pid) && pid == binding.AgentPid && pid == relay.AgentPid
             && !ct.IsCancellationRequested;
     }
+
+    internal bool IsSameAuthorizedLogin(Binding binding, CancellationToken ct) => ReadAuthorizedAccount(ct) != null &&
+        SameActiveLogin(binding.Login, RdpSessionOperation.Inspect(binding.Login.Id), WtsSessionQuery.WTSGetActiveConsoleSessionId(), SessionId);
+
+    internal bool RelayChanged(Binding previous) => !previous.Relay.IsConnected ||
+        !ReferenceEquals(previous.Relay, RelayClient.FindLiveBySession(previous.Login.Id));
 
     private Account? ReadAuthorizedAccount(CancellationToken ct)
     {

@@ -736,6 +736,7 @@ namespace SoulLink.Relay
             public int DropSessionId { get; set; }
             public SessionStillCapture.Request? StillCapture { get; set; }
             public SessionExplorer.BgiRequest? RoleBgi { get; set; }
+            public SessionExplorer.RemoteMaskRequest? RemoteMask { get; set; }
             public SessionExplorer.LaunchRequest? Explorer { get; set; }
             public BrokerProgramProtocol.Request? Program { get; set; }
             public BgiSessionLaunch.Bootstrap? BgiLaunch { get; set; }
@@ -797,6 +798,10 @@ namespace SoulLink.Relay
             public uint BgiChildPid { get; set; }
             public bool? BgiForegroundConfirmed { get; set; }
             public bool ProgramLaunch { get; set; }
+            [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+            public bool RemoteMaskSupported { get; set; }
+            [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+            public uint RemoteMaskPid { get; set; }
             public bool BgiSessionLaunchSupported { get; set; }
             public bool BgiSessionRunAsAdminSupported { get; set; }
             [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
@@ -1001,6 +1006,7 @@ namespace SoulLink.Relay
                     InputTrace.Write("AGENT_RECV_CMD", "收到指令 pid=" + Process.GetCurrentProcess().Id
                         + " cmd=" + (line.Contains("\"remoteControl\"", StringComparison.OrdinalIgnoreCase) ? "remoteControl"
                             : line.Contains("\"roleBgiStart", StringComparison.Ordinal) ? SessionExplorer.BgiCommand
+                            : line.Contains("\"" + SessionExplorer.RemoteMaskCommand + "\"", StringComparison.Ordinal) ? SessionExplorer.RemoteMaskCommand
                             : line.Contains("\"launchProgram\"", StringComparison.Ordinal) ? "launchProgram"
                             : line.Contains("\"sessionBgiLaunch\"", StringComparison.Ordinal) ||
                               line.Contains("\"sessionBgiLaunchRunAsV1\"", StringComparison.Ordinal) ? BgiSessionLaunch.Command
@@ -1042,6 +1048,21 @@ namespace SoulLink.Relay
                             catch (Exception ex) when (ex is UnauthorizedAccessException or InvalidOperationException or IOException)
                             { resp = Fail("无法核实角色代理的启动权限或 BetterGI 文件。"); }
                         }
+                    }
+                    else if (req.Cmd == SessionExplorer.RemoteMaskCommand)
+                    {
+                        uint child = 0;
+                        if (!req.NoReply && req.RemoteMask is { } mask && _deploymentNonce is { Length: 32 })
+                        {
+                            try { child = SessionExplorer.StartRemoteMask(mask, hostPid, relayLifetime.Token); }
+                            catch (System.ComponentModel.Win32Exception ex)
+                            { ApplicationLog.Write("RDP", $"角色代理无法启动遮罩助手（Windows {ex.NativeErrorCode}）"); }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                                InvalidOperationException or System.Security.SecurityException)
+                            { ApplicationLog.Write("RDP", $"角色代理无法核验遮罩助手（{ex.GetType().Name}）"); }
+                        }
+                        resp = child == 0 ? Fail("角色代理未能核验或启动遮罩助手。")
+                            : new Response { Ok = true, Info = SessionExplorer.RemoteMaskCommand, RemoteMaskPid = child };
                     }
                     else if (req.Cmd == "launchProgram" && req.Program is { } program)
                     {
@@ -1151,6 +1172,8 @@ namespace SoulLink.Relay
                         AppVersion = typeof(RelayAgent).Assembly.GetName().Version?.ToString(3),
                         StillCapture = true,
                         ProgramLaunch = Environment.IsPrivilegedProcess && !string.IsNullOrEmpty(_deploymentNonce),
+                        RemoteMaskSupported = _deploymentNonce is { Length: 32 } &&
+                            !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(SessionStillCapture.AccountEnvironment)),
                         BgiSessionLaunchSupported = supportsBgiLaunch,
                         BgiSessionRunAsAdminSupported = supportsBgiLaunch,
                         ScreenWidth = GetSystemMetrics(SM_CXSCREEN),

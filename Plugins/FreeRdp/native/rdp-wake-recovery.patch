@@ -1,0 +1,555 @@
+Apply after remote-mask-options.patch (FreeRDP module 1.0.16).
+Base sdl_soullink_video.cpp SHA-256 a12d75c4cb363451d70db52c4cd4b6cac0732d21527c046e3abb54ba772d68f1
+Base sdl_context.cpp SHA-256 e860d5a4d6809f4f99b9ded512b7fc6950cc62ce510efde5cb7738860dd75cb9
+Base sdl-freerdp.exe SHA-256 6de93173907d2d681ed7f2553b6b014ed80773b761952200f3f0590092002034
+
+diff --git a/client/SDL/SDL3/sdl_soullink_video.cpp b/client/SDL/SDL3/sdl_soullink_video.cpp
+--- a/client/SDL/SDL3/sdl_soullink_video.cpp
++++ b/client/SDL/SDL3/sdl_soullink_video.cpp
+@@ -80,6 +80,13 @@
+ constexpr wchar_t RemoteMaskPresentedProperty[] = L"SoulLink.Dev.Rdp.RemoteMaskPresented.v1";
+ constexpr wchar_t RemoteMaskProtocolProperty[] = L"SoulLink.Dev.Rdp.RemoteMaskProtocol.v1";
+ constexpr wchar_t RemoteMaskOptionsProperty[] = L"SoulLink.Dev.Rdp.RemoteMaskOptions.v1";
++constexpr const wchar_t* WakeProperties[] = {
++	L"SoulLink.Dev.Rdp.WakePhase.v1", L"SoulLink.Dev.Rdp.WakeTrigger.v1",
++	L"SoulLink.Dev.Rdp.WakeFlags.v1", L"SoulLink.Dev.Rdp.WakeElapsedMs.v1",
++	L"SoulLink.Dev.Rdp.WakeReceivedMs.v1", L"SoulLink.Dev.Rdp.WakePresentedMs.v1",
++	L"SoulLink.Dev.Rdp.WakePausedMs.v1",
++	L"SoulLink.Dev.Rdp.WakeSequence.v1"
++};
+ constexpr unsigned RdpMaskOption = 1;
+ constexpr unsigned FrontendMaskOption = 2;
+ constexpr unsigned AllMaskOptions = RdpMaskOption | FrontendMaskOption;
+@@ -98,6 +105,36 @@
+ constexpr int MaskChipCount = 10;
+ constexpr ULONGLONG FirstViewportReplayDelay = 80;
+ constexpr ULONGLONG NextViewportReplayDelay = 120;
++constexpr ULONGLONG WakeTimeout = 8000;
++constexpr ULONGLONG WakeRefreshRetry = 1250;
++constexpr unsigned MaximumProtocolResumeAttempts = 4;
++
++enum class WakePhase : uintptr_t { None, Recovering, Presented, TimedOut, Canceled };
++enum class WakeTrigger : uintptr_t { None, ViewportClick, Normal, FrontendStop };
++enum WakeFlags : uintptr_t
++{
++	WakeResumeSent = 1, WakeResumeFailed = 2, WakeRefreshSent = 4, WakeRefreshFailed = 8,
++	WakeRefreshUnsupported = 16, WakeNewUpdate = 32, WakeNewPresent = 64, WakeRefreshRetried = 128,
++	WakeAutoProtocolBypass = 256
++};
++
++struct WakeRecovery
++{
++	Uint64 sequence = 0;
++	WakePhase phase = WakePhase::None;
++	WakeTrigger trigger = WakeTrigger::None;
++	ULONGLONG started = 0;
++	Uint64 receivedAtStart = 0;
++	Uint64 generation = 0;
++	uintptr_t flags = 0;
++	ULONGLONG receivedAt = 0;
++	ULONGLONG presentedAt = 0;
++	ULONGLONG finishedAt = 0;
++	ULONGLONG pausedMs = 0;
++	ULONGLONG nextRefreshAt = 0;
++	unsigned refreshAttempts = 0;
++	bool transportWasPaused = false;
++};
+ 
+ enum class RemoteMaskGate : WPARAM
+ {
+@@ -207,7 +244,7 @@
+ 	unsigned reducedFps = DefaultReducedFps;
+ 	unsigned inputIdleSeconds = DefaultInputIdleSeconds;
+ 	bool viewportClickWake = false;
+-	bool refreshAfterViewportWake = false;
++	bool autoProtocolBypass = false;
+ 	bool reducedViewport = false;
+ 	bool backgroundMask = false;
+ 	bool remoteMaskWanted = false;
+@@ -249,6 +286,13 @@
+ 	Uint64 presentedFrames = 0;
+ 	Uint64 lastVisiblePresentation = 0;
+ 	Uint64 uploadedBytes = 0;
++	WakeRecovery wake;
++	std::array<uintptr_t, std::size(WakeProperties)> lastWakeValues{};
++	Uint64 nextProtocolTicket = 0;
++	Uint64 activeProtocolCommand = 0;
++	ULONGLONG pausedAt = 0;
++	Uint64 protocolWakeSequence = 0;
++	unsigned protocolResumeFailures = 0;
+ 	SIZE parentSize = { -1, -1 };
+ 
+ 	// endPaint runs on the RDP thread. The menu, HWND and renderer belong to the SDL thread.
+@@ -259,12 +303,19 @@
+ 	std::atomic<Uint64> receivedFrames{ 0 };
+ 	std::atomic<bool> refreshAllowed{ false };
+ 	std::atomic<Uint64> refreshQueuedGeneration{ 0 };
++	std::atomic<Uint64> refreshWakeSequence{ 0 };
++	std::atomic<Uint64> refreshWakeResult{ 0 };
++	std::atomic<Uint64> protocolCommand{ 0 };
++	std::atomic<Uint64> protocolGeneration{ 0 };
++	std::atomic<Uint64> protocolResult{ 0 };
++	std::atomic<bool> protocolApplied{ false };
+ };
+ 
+ Control control;
+ 
+ bool isHostedViewerVisible();
+ bool isViewerForeground();
++void wakeVideoPoll();
+ 
+ INT_PTR token()
+ {
+@@ -285,10 +336,66 @@
+ 	return reinterpret_cast<HWND>(value);
+ }
+ 
++bool wakeInProgress()
++{
++	return control.wake.phase == WakePhase::Recovering;
++}
++
++bool wakeCanStart()
++{
++	return control.parent && control.ready &&
++	       (control.pauseProtocol || (control.activeProtocolCommand & 1) || control.awaitingMaskRemoval ||
++	        control.lastStatus == static_cast<uintptr_t>(Display::Stopped) ||
++	        control.lastStatus == static_cast<uintptr_t>(Display::WaitingForMask));
++}
++
++void startWake(WakeTrigger trigger, ULONGLONG now)
++{
++	const auto sequence = control.wake.sequence + 1;
++	control.wake = {};
++	auto& wake = control.wake;
++	wake.sequence = sequence;
++	wake.phase = WakePhase::Recovering;
++	wake.trigger = trigger;
++	wake.started = now;
++	wake.receivedAtStart = control.receivedFrames.load(std::memory_order_relaxed);
++	wake.generation = control.frameGeneration.load();
++	wake.transportWasPaused = control.pauseProtocol || control.protocolApplied.load();
++	if (wake.transportWasPaused && control.pausedAt)
++		wake.pausedMs = now - control.pausedAt;
++	control.protocolResumeFailures = 0;
++	control.retryProtocolAt = 0;
++}
++
++void finishWake(WakePhase phase, ULONGLONG now)
++{
++	auto& wake = control.wake;
++	if (!wakeInProgress())
++		return;
++	wake.phase = phase;
++	wake.finishedAt = now;
++	if (wake.trigger != WakeTrigger::ViewportClick)
++		return;
++	if (phase == WakePhase::Canceled)
++		control.lastViewportClick = 0;
++	else
++		control.lastViewportClick = now;
++	if (phase == WakePhase::TimedOut && wake.transportWasPaused)
++	{
++		control.autoProtocolBypass = true;
++		wake.flags |= WakeAutoProtocolBypass;
++	}
++}
++
+ void selectMode(Mode mode)
+ {
+ 	if (control.mode == mode)
+ 		return;
++	const bool interruptedWake = wakeInProgress();
++	const auto now = GetTickCount64();
++	finishWake(WakePhase::Canceled, now);
++	if ((mode == Mode::Normal || mode == Mode::Stop) && (interruptedWake || wakeCanStart()))
++		startWake(mode == Mode::Normal ? WakeTrigger::Normal : WakeTrigger::FrontendStop, now);
+ 	control.mode = mode;
+ 	if (mode != Mode::Normal && mode != Mode::Reduced)
+ 		control.refreshAllowed.store(false);
+@@ -296,7 +403,9 @@
+ 	control.nextPresent = 0;
+ 	control.lastViewportClick = 0;
+ 	control.viewportClickWake = false;
+-	control.refreshAfterViewportWake = false;
++	control.protocolResumeFailures = 0;
++	control.retryProtocolAt = 0;
++	wakeVideoPoll();
+ }
+ 
+ bool validReducedFps(uintptr_t fps)
+@@ -572,6 +681,8 @@
+ 		RemovePropW(hwnd, RemoteMaskPresentedProperty);
+ 		RemovePropW(hwnd, RemoteMaskProtocolProperty);
+ 		RemovePropW(hwnd, RemoteMaskOptionsProperty);
++		for (auto property : WakeProperties)
++			RemovePropW(hwnd, property);
+ 		RemovePropW(hwnd, ProtocolProperty);
+ 		RemovePropW(hwnd, RendererProperty);
+ 		RemovePropW(hwnd, ReducedFpsProperty);
+@@ -596,6 +707,11 @@
+ 		control.remoteMaskMarker = 0;
+ 		control.uploadedMaskMarker = control.presentedMaskMarker = 0;
+ 		control.pauseProtocol = false;
++		control.protocolCommand.store(0);
++		control.protocolApplied.store(false);
++		control.activeProtocolCommand = 0;
++		control.pausedAt = 0;
++		control.protocolResumeFailures = 0;
+ 		control.holdPaint = false;
+ 		control.protocolAccepted = true;
+ 		control.refresh = true;
+@@ -613,7 +729,9 @@
+ 		control.reducedViewport = false;
+ 		control.lastReducedFps = control.lastViewportClick = 0;
+ 		control.viewportClickWake = false;
+-		control.refreshAfterViewportWake = false;
++		control.autoProtocolBypass = false;
++		control.wake = {};
++		control.lastWakeValues.fill(0);
+ 		control.hasDesktop.store(false);
+ 		return DefSubclassProc(hwnd, message, wParam, lParam);
+ 	}
+@@ -987,10 +1105,29 @@
+ 	}
+ }
+ 
+-void publish(Display display, bool canSuppress)
++void publishWake(ULONGLONG now)
++{
++	const auto& wake = control.wake;
++	if (!wake.sequence)
++		return;
++	const uintptr_t values[] =
++	{
++		static_cast<uintptr_t>(wake.phase), static_cast<uintptr_t>(wake.trigger), wake.flags,
++		static_cast<uintptr_t>((wake.finishedAt ? wake.finishedAt : now) - wake.started),
++		wake.receivedAt ? static_cast<uintptr_t>(wake.receivedAt - wake.started + 1) : 0,
++		wake.presentedAt ? static_cast<uintptr_t>(wake.presentedAt - wake.started + 1) : 0,
++		static_cast<uintptr_t>(wake.pausedMs),
++		static_cast<uintptr_t>(wake.sequence)
++	};
++	for (size_t index = 0; index < std::size(WakeProperties); ++index)
++		publishProperty(WakeProperties[index], values[index], control.lastWakeValues[index]);
++}
++
++void publish(Display display, bool canSuppress, ULONGLONG now)
+ {
+ 	if (control.parent)
+ 	{
++		publishWake(now);
+ 		publishProperty(ReceivedFramesProperty,
+ 		                static_cast<uintptr_t>(control.receivedFrames.load(std::memory_order_relaxed)),
+ 		                control.lastReceivedFrames);
+@@ -1076,40 +1213,133 @@
+ }
+ 
+ // Run the protocol write on FreeRDP's mainloop, which owns reconnect and transport teardown.
++Uint64 transitionProtocolOnRdpThread(rdpContext* context, void* request, FreeRDP_TimerID, Uint64, Uint64)
++{
++	const auto command = static_cast<Uint64>(reinterpret_cast<uintptr_t>(request));
++	const auto generation = control.protocolGeneration.load();
++	if (control.protocolCommand.load() != command)
++		return 0;
++	bool applied = false;
++	if (generation == control.frameGeneration.load() && freerdp_is_active_state(context) &&
++	    context->gdi && context->update && context->update->SuppressOutput)
++	{
++		const auto previous = context->gdi->suppressOutput;
++		const bool pause = (command & 1) != 0;
++		applied = gdi_send_suppress_output(context->gdi, pause);
++		if (!applied)
++			context->gdi->suppressOutput = previous;
++		control.protocolApplied.store(context->gdi->suppressOutput != FALSE);
++	}
++	control.protocolResult.store((command << 1) | applied);
++	return 0;
++}
++
++void updateHostedProtocol(rdpContext* context, bool pause, ULONGLONG now)
++{
++	auto& wake = control.wake;
++	const auto reply = control.protocolResult.load();
++	bool failed = false;
++	if (control.activeProtocolCommand && (reply >> 1) == control.activeProtocolCommand)
++	{
++		const bool wasPausing = (control.activeProtocolCommand & 1) != 0;
++		failed = !(reply & 1);
++		if (!wasPausing && wakeInProgress() && control.protocolWakeSequence == wake.sequence)
++			wake.flags |= failed ? WakeResumeFailed : WakeResumeSent;
++		if (!wasPausing && failed)
++			++control.protocolResumeFailures;
++		if (wasPausing && failed)
++			control.protocolAccepted = false;
++		if (failed)
++			control.retryProtocolAt = now + 500;
++		control.activeProtocolCommand = 0;
++	}
++
++	const bool previous = control.pauseProtocol;
++	control.pauseProtocol = control.protocolApplied.load();
++	if (control.pauseProtocol && !previous)
++		control.pausedAt = now;
++	if (previous && !control.pauseProtocol)
++	{
++		control.pausedAt = 0;
++		control.refresh = true;
++	}
++	if (failed || pause == control.pauseProtocol || control.activeProtocolCommand ||
++	    now < control.retryProtocolAt || (!pause && control.protocolResumeFailures >= MaximumProtocolResumeAttempts))
++		return;
++
++	const auto command = (++control.nextProtocolTicket << 1) | pause;
++	control.protocolWakeSequence = wakeInProgress() ? wake.sequence : 0;
++	control.activeProtocolCommand = command;
++	control.protocolGeneration.store(control.frameGeneration.load());
++	control.protocolCommand.store(command);
++	if (!freerdp_timer_add(context, 1, transitionProtocolOnRdpThread,
++	                       reinterpret_cast<void*>(static_cast<uintptr_t>(command)), true))
++		control.protocolResult.store(command << 1);
++}
++
++void markRefreshResult(Uint64 sequence, bool sent)
++{
++	if (sequence)
++		control.refreshWakeResult.store((sequence << 1) | sent);
++}
++
+ Uint64 refreshDesktopOnRdpThread(rdpContext* context, void* request, FreeRDP_TimerID, Uint64, Uint64)
+ {
+ 	auto generation = static_cast<Uint64>(reinterpret_cast<uintptr_t>(request));
+-	if (!control.refreshQueuedGeneration.compare_exchange_strong(generation, 0) ||
+-	    generation != sdl_soullink_video_frame_generation() || !control.refreshAllowed.load() ||
++	const auto wake = control.refreshWakeSequence.load();
++	if (!control.refreshQueuedGeneration.compare_exchange_strong(generation, 0))
++		return 0;
++	if (generation != sdl_soullink_video_frame_generation() || !control.refreshAllowed.load() ||
+ 	    !freerdp_is_active_state(context) || !context->gdi || context->gdi->suppressOutput ||
+ 	    !context->update || !context->update->RefreshRect)
++	{
++		markRefreshResult(wake, false);
+ 		return 0;
++	}
+ 
+ 	const auto width = context->gdi->width;
+ 	const auto height = context->gdi->height;
++	bool sent = false;
+ 	if (width > 0 && height > 0 && width - 1 <= UINT16_MAX && height - 1 <= UINT16_MAX)
+ 	{
+ 		const RECTANGLE_16 full = { 0, 0, static_cast<UINT16>(width - 1),
+ 		                            static_cast<UINT16>(height - 1) };
+-		std::ignore = context->update->RefreshRect(context, 1, &full);
+-	}
++		sent = context->update->RefreshRect(context, 1, &full) != FALSE;
++	}
++	markRefreshResult(wake, sent);
+ 	return 0;
+ }
+ 
+-void requestHostedRefresh(SdlContext& sdl)
++void requestHostedRefresh(SdlContext& sdl, ULONGLONG now)
+ {
+ 	auto context = sdl.context();
++	auto& wake = control.wake;
++	const bool recovering = wakeInProgress();
++	if (recovering && (wake.refreshAttempts == 2 || now < wake.nextRefreshAt))
++		return;
+ 	if (!freerdp_settings_get_bool(context->settings, FreeRDP_RefreshRect))
+-		return;
++	{
++		if (recovering)
++			wake.flags |= WakeRefreshUnsupported;
++		return;
++	}
+ 	const auto generation = sdl_soullink_video_frame_generation();
+ 	Uint64 unqueued = 0;
+ 	if (!control.refreshQueuedGeneration.compare_exchange_strong(unqueued, generation))
+ 		return;
++	control.refreshWakeSequence.store(recovering ? wake.sequence : 0);
++	if (recovering)
++	{
++		if (wake.refreshAttempts++)
++			wake.flags |= WakeRefreshRetried;
++		wake.nextRefreshAt = now + WakeRefreshRetry;
++	}
+ 	auto request = reinterpret_cast<void*>(static_cast<uintptr_t>(generation));
+ 	if (freerdp_timer_add(context, 1, refreshDesktopOnRdpThread, request, true) == 0)
+ 	{
+ 		auto pending = generation;
+ 		control.refreshQueuedGeneration.compare_exchange_strong(pending, 0);
++		markRefreshResult(recovering ? wake.sequence : 0, false);
+ 		WLog_Print(sdl.getWLog(), WLOG_WARN, "SoulLink hosted RDP: could not queue viewport refresh");
+ 	}
+ }
+@@ -1307,6 +1537,17 @@
+ 		control.awaitingMaskRemoval = false;
+ 		control.remoteMaskMarker = 0;
+ 		control.nextMaskRefresh = 0;
++	}
++	auto& wake = control.wake;
++	if (wakeInProgress() && wake.generation == generation && !control.awaitingMaskRemoval &&
++	    !control.presentedMaskMarker && control.uploadedReceived > wake.receivedAtStart)
++	{
++		const auto now = GetTickCount64();
++		if (!wake.receivedAt)
++			wake.receivedAt = now;
++		wake.presentedAt = now;
++		wake.flags |= WakeNewUpdate | WakeNewPresent;
++		finishWake(WakePhase::Presented, now);
+ 	}
+ 	if (control.observedGeneration != generation)
+ 	{
+@@ -1562,7 +1803,7 @@
+ 		control.dropPaint.store(control.holdPaint);
+ 	}
+ 	alignParent();
+-	publish(Display::Normal, false);
++	publish(Display::Normal, false, GetTickCount64());
+ }
+ 
+ void sdl_soullink_video_poll(SdlContext& sdl)
+@@ -1604,7 +1845,17 @@
+ 		control.reducedViewport = false;
+ 		control.lastViewportClick = 0;
+ 		control.viewportClickWake = false;
+-		control.refreshAfterViewportWake = false;
++		control.autoProtocolBypass = false;
++		control.protocolCommand.store(0);
++		control.protocolApplied.store(false);
++		control.activeProtocolCommand = 0;
++		control.pausedAt = 0;
++		control.protocolResumeFailures = 0;
++		control.retryProtocolAt = 0;
++		control.pauseProtocol = false;
++		const auto now = GetTickCount64();
++		finishWake(WakePhase::Canceled, now);
++		publishWake(now);
+ 		control.viewportReplaysRemaining = 0;
+ 		control.nextViewportReplayAt = 0;
+ 		if (control.ready)
+@@ -1620,19 +1871,39 @@
+ 	const bool foreground = viewerVisible && isViewerForeground();
+ 	const bool mask = control.backgroundMask && !foreground;
+ 	const bool automatic = control.mode == Mode::Auto;
+-	const bool inputOverride = automatic && foreground && hasRecentViewportClick(now);
+-	if (!foreground || !inputOverride)
+-		control.refreshAfterViewportWake = false;
+-	else if (control.viewportClickWake && control.remoteMaskWanted)
+-		control.refreshAfterViewportWake = true;
++	if (automatic && foreground && control.viewportClickWake && !wakeInProgress() && wakeCanStart())
++		startWake(WakeTrigger::ViewportClick, now);
+ 	control.viewportClickWake = false;
++	auto& wake = control.wake;
++	const auto refreshResult = control.refreshWakeResult.exchange(0);
++	if (refreshResult && (refreshResult >> 1) == wake.sequence)
++		wake.flags |= refreshResult & 1 ? WakeRefreshSent : WakeRefreshFailed;
++	if (wakeInProgress())
++	{
++		if (generation != wake.generation)
++		{
++			wake.generation = generation;
++			wake.receivedAtStart = control.receivedFrames.load(std::memory_order_relaxed);
++		}
++		if (!wake.receivedAt && control.receivedFrames.load(std::memory_order_relaxed) > wake.receivedAtStart)
++		{
++			wake.receivedAt = now;
++			wake.flags |= WakeNewUpdate;
++		}
++		if (wake.trigger == WakeTrigger::ViewportClick && !foreground)
++			finishWake(WakePhase::Canceled, now);
++		else if (now - wake.started >= WakeTimeout)
++			finishWake(WakePhase::TimedOut, now);
++	}
++	const bool inputOverride = automatic && foreground && (wakeInProgress() || hasRecentViewportClick(now));
+ 	auto settings = sdl.context()->settings;
+ 	const bool canSuppress = freerdp_settings_get_bool(settings, FreeRDP_SuppressOutput);
+ 	const bool idle = control.activity == Activity::Idle && control.lastHeartbeat &&
+ 	                  now - control.lastHeartbeat < HeartbeatLifetime;
+ 	const bool wantsPause = canSuppress && control.protocolAccepted &&
+-	                        (control.mode == Mode::Pause || (automatic && idle && !inputOverride));
+-	const bool wantsStop = control.mode == Mode::Stop || (automatic && !inputOverride && !wantsPause) ||
++	                        (control.mode == Mode::Pause || (automatic && idle && !inputOverride && !control.autoProtocolBypass));
++	const bool wantsStop = (control.mode == Mode::Stop && !wakeInProgress()) ||
++	                       (automatic && !inputOverride && !wantsPause) ||
+ 	                       (control.mode == Mode::Pause && !wantsPause);
+ 	const bool wantsAnyPause = wantsPause || wantsStop;
+ 	// A background Auto session can suspend the protocol using its last decoded desktop.
+@@ -1670,9 +1941,10 @@
+ 	auto gdi = sdl.context()->gdi;
+ 	if (!gdi)
+ 		return;
+-	const bool previousPause = gdi->suppressOutput != FALSE;
+-	control.pauseProtocol = previousPause;
+-	if (pause != previousPause && now >= control.retryProtocolAt)
++	const bool previousPause = control.parent ? control.pauseProtocol : gdi->suppressOutput != FALSE;
++	if (control.parent)
++		updateHostedProtocol(sdl.context(), pause, now);
++	else if (pause != previousPause && now >= control.retryProtocolAt)
+ 	{
+ 		control.pauseProtocol = pause;
+ 		if (!sdl.redraw(pause))
+@@ -1686,6 +1958,8 @@
+ 		else if (!pause)
+ 			control.refresh = true;
+ 	}
++	else
++		control.pauseProtocol = previousPause;
+ 
+ 	const bool becameVisible = viewerVisible && !control.viewerWasVisible;
+ 	control.viewerWasVisible = viewerVisible;
+@@ -1702,11 +1976,8 @@
+ 	const bool allowRefresh = control.parent && viewerVisible && !mask && !control.pauseProtocol &&
+ 	                          (awaitingRemoval ? control.remoteMaskGate == RemoteMaskGate::Gone : !stopped);
+ 	control.refreshAllowed.store(allowRefresh);
+-	if (control.refreshAfterViewportWake && allowRefresh && !awaitingRemoval)
+-	{
+-		control.refreshAfterViewportWake = false;
+-		requestHostedRefresh(sdl);
+-	}
++	if (wakeInProgress() && allowRefresh)
++		requestHostedRefresh(sdl, now);
+ 	const bool wasDrawing = control.drawingWasExpected;
+ 	control.drawingWasExpected = allowRefresh;
+ 	const bool restoreView = allowRefresh && (becameVisible || !wasDrawing || control.viewShown);
+@@ -1725,7 +1996,7 @@
+ 	{
+ 		control.nextMaskRefresh = now + 500;
+ 		control.refresh = true;
+-		requestHostedRefresh(sdl);
++		requestHostedRefresh(sdl, now);
+ 	}
+ 
+ 	bool presentedCached = false;
+@@ -1746,7 +2017,7 @@
+ 			presentedCached = presentCachedDesktop(*window);
+ 		control.refresh = !presentedCached || !wasDrawing || becameVisible;
+ 		if ((!cached || !wasDrawing || becameVisible) && (!previousPause || !cached))
+-			requestHostedRefresh(sdl);
++			requestHostedRefresh(sdl, now);
+ 	}
+ 
+ 	if (window && viewerVisible && !mask && !restoreView && !awaitingRemoval && !presentedCached &&
+@@ -1815,7 +2086,7 @@
+ 	                  : stopped ? Display::Stopped
+ 	                  : reduced ? Display::Reduced
+ 	                  : Display::Normal;
+-	publish(status, canSuppress);
++	publish(status, canSuppress, now);
+ 	if (!control.ready)
+ 	{
+ 		control.ready = SetPropW(control.window, ReadyProperty, reinterpret_cast<HANDLE>(1)) != FALSE;
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -2175,6 +2175,10 @@
+ 	if (!_connected)
+ 		return true;
+ 
++	// Hosted window transitions are serialized with transport and refresh on the RDP mainloop.
++	if (sdl_soullink_video_hosted())
++		return true;
++
+ 	/* RemoteApp desktop windows are placeholders, hiding one must not stop server output. */
+ 	if (suppress && freerdp_settings_get_bool(context()->settings, FreeRDP_RemoteApplicationMode))
+ 		return true;

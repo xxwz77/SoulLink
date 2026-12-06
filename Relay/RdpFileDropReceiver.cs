@@ -478,24 +478,7 @@ internal static class RdpFileDropProtocol
 
             bool ordinaryDesktop = IsOrdinaryToken(original);
             if (primary && !ordinaryDesktop)
-            {
-                const uint launchAccess = 0x008B; // TOKEN_ADJUST_DEFAULT | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY
-                using var current = OpenProcess(QueryProcess, false, (uint)Environment.ProcessId);
-                if (current.IsInvalid || !OpenProcessToken(current, launchAccess, out var caller))
-                    throw new UnauthorizedAccessException(unavailable);
-                using (caller)
-                {
-                    if (!MatchesToken(caller, expectedUser, sessionId))
-                        throw new UnauthorizedAccessException(unavailable);
-                    // Creating the restricted token directly from the caller permits
-                    // CreateProcessAsUser without SeAssignPrimaryTokenPrivilege.
-                    var callerRestricted = CreateOrdinaryToken(caller, restrictCallerDirectly: true);
-                    if (IsOrdinaryToken(callerRestricted) && HasOnlyTraversePrivilege(callerRestricted))
-                        return callerRestricted;
-                    callerRestricted.Dispose();
-                    throw new UnauthorizedAccessException(unavailable);
-                }
-            }
+                return OpenCurrentRestrictedToken(expectedUser, sessionId);
 
             using var restricted = ordinaryDesktop ? null : CreateOrdinaryToken(original);
             var selected = restricted ?? original;
@@ -509,6 +492,25 @@ internal static class RdpFileDropProtocol
                 IntPtr.Zero, securityImpersonation, primary ? tokenPrimary : tokenImpersonation, out var token))
                 throw new UnauthorizedAccessException(unavailable);
             return token;
+        }
+    }
+
+    internal static SafeAccessTokenHandle OpenCurrentRestrictedToken(SecurityIdentifier expectedUser, int sessionId)
+    {
+        const string unavailable = "无法取得当前会话账号的普通权限令牌。";
+        const uint launchAccess = 0x008B; // TOKEN_ADJUST_DEFAULT | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY
+        using var current = OpenProcess(QueryProcess, false, (uint)Environment.ProcessId);
+        if (current.IsInvalid || !OpenProcessToken(current, launchAccess, out var caller))
+            throw new UnauthorizedAccessException(unavailable);
+        using (caller)
+        {
+            if (!MatchesToken(caller, expectedUser, sessionId))
+                throw new UnauthorizedAccessException(unavailable);
+            // Restricting the caller's own token permits direct CreateProcessAsUser without SeAssignPrimaryTokenPrivilege.
+            var restricted = CreateOrdinaryToken(caller, restrictCallerDirectly: true);
+            if (IsOrdinaryToken(restricted) && HasOnlyTraversePrivilege(restricted)) return restricted;
+            restricted.Dispose();
+            throw new UnauthorizedAccessException(unavailable);
         }
     }
 

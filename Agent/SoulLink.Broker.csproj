@@ -22,7 +22,7 @@
     <NoWarn>$(NoWarn);CA1416;CS8618;CS1591;CS0649;CS8632</NoWarn>
     <DefineConstants>$(DefineConstants);SOULLINK_BROKER</DefineConstants>
     <!-- Windows Broker 有独立版本，仅在该组件变更时递增。 -->
-    <Version>3.3.43</Version>
+    <Version>3.3.44</Version>
     <FileVersion>$(Version).0</FileVersion>
     <AssemblyVersion>$(Version).0</AssemblyVersion>
     <AssemblyTitle>SoulLink Broker 服务</AssemblyTitle>

@@ -1,0 +1,107 @@
+--- a/client/SDL/SDL3/sdl_soullink_video.cpp
++++ b/client/SDL/SDL3/sdl_soullink_video.cpp
+@@ -75,6 +75,7 @@
+ constexpr wchar_t UploadedBytesProperty[] = L"SoulLink.Dev.Rdp.UploadedBytes.v1";
+ constexpr wchar_t ModeProperty[] = L"SoulLink.Dev.Rdp.Mode.v1";
+ constexpr wchar_t MaskProperty[] = L"SoulLink.Dev.Rdp.Mask.v1";
++constexpr wchar_t ViewportStateProperty[] = L"SoulLink.Dev.Rdp.ViewportState.v1";
+ constexpr wchar_t RemoteMaskWantedProperty[] = L"SoulLink.Dev.Rdp.RemoteMaskWanted.v1";
+ constexpr wchar_t RemoteMaskKindProperty[] = L"SoulLink.Dev.Rdp.RemoteMaskKind.v1";
+ constexpr wchar_t RemoteMaskPresentedProperty[] = L"SoulLink.Dev.Rdp.RemoteMaskPresented.v1";
+@@ -273,6 +274,7 @@
+ 	uintptr_t lastProtocol = 0;
+ 	uintptr_t lastReducedFps = 0;
+ 	uintptr_t lastRemoteMaskPresented = 0;
++	uintptr_t lastViewportState = 0;
+ 	uintptr_t lastReceivedFrames = 0;
+ 	uintptr_t lastPresentedFrames = 0;
+ 	uintptr_t lastUploadedBytes = 0;
+@@ -677,6 +679,7 @@
+ 		RemovePropW(hwnd, ModeProperty);
+ 		RemovePropW(hwnd, MaskProperty);
+ 		RemovePropW(hwnd, RemoteMaskWantedProperty);
++		RemovePropW(hwnd, ViewportStateProperty);
+ 		RemovePropW(hwnd, RemoteMaskKindProperty);
+ 		RemovePropW(hwnd, RemoteMaskPresentedProperty);
+ 		RemovePropW(hwnd, RemoteMaskProtocolProperty);
+@@ -717,6 +720,7 @@
+ 		control.refresh = true;
+ 		control.lastStatus = control.lastMode = control.lastMask = control.lastProtocol = 0;
+ 		control.lastRemoteMaskPresented = 0;
++		control.lastViewportState = 0;
+ 		control.lastReceivedFrames = control.lastPresentedFrames = control.lastUploadedBytes = 0;
+ 		control.dropPaint.store(false);
+ 		control.dirty.store(false);
+@@ -1478,6 +1482,17 @@
+ 	if (!marker || region.x + region.w > width || region.y + region.h > height)
+ 		return {};
+ 	return region;
++}
++
++int sdl_soullink_video_mask_crop_top(int width, int height)
++{
++	// Keep the proof in the cached texture, but omit its scanlines from a confirmed mask.
++	if (!control.uploadedMaskMarker || control.uploadedMaskMarker != control.remoteMaskMarker ||
++	    control.remoteMaskGate != RemoteMaskGate::Visible)
++		return 0;
++	const auto region = sdl_soullink_video_mask_region(width, height);
++	const int crop = region.y + region.h + 2;
++	return region.w && crop < height ? crop : 0;
+ }
+ 
+ void sdl_soullink_video_mask_uploaded(SDL_Surface* surface)
+@@ -1869,6 +1884,9 @@
+ 	const bool childVisible = IsWindowVisible(control.window) && !IsIconic(control.window);
+ 	const bool viewerVisible = control.parent ? isHostedViewerVisible() : childVisible;
+ 	const bool foreground = viewerVisible && isViewerForeground();
++	if (control.parent)
++		publishProperty(ViewportStateProperty, !viewerVisible ? 1 : foreground ? 3 : 2,
++		                control.lastViewportState);
+ 	const bool mask = control.backgroundMask && !foreground;
+ 	const bool automatic = control.mode == Mode::Auto;
+ 	if (automatic && foreground && control.viewportClickWake && !wakeInProgress() && wakeCanStart())
+@@ -1906,15 +1924,16 @@
+ 	                       (automatic && !inputOverride && !wantsPause) ||
+ 	                       (control.mode == Mode::Pause && !wantsPause);
+ 	const bool wantsAnyPause = wantsPause || wantsStop;
+-	// A background Auto session can suspend the protocol using its last decoded desktop.
+-	// It cannot acknowledge a visible mask, and selecting the tab must not wake the protocol.
++	// Background sessions can suspend without presenting a mask. Returning to the viewport
++	// stages the mask while keeping Auto selected. Only an explicit click overrides idle.
+ 	const bool hasDesktop = control.hasDesktop.load();
+-	if (!automatic || !wantsPause || !hasDesktop)
++	const bool maskEnabled = (control.remoteMaskOptions & (wantsPause ? RdpMaskOption : FrontendMaskOption)) != 0;
++	if (!automatic || !wantsPause || !hasDesktop ||
++	    (foreground && maskEnabled && !control.remoteMaskSuppressed))
+ 		control.autoPausedWithoutMask = false;
+ 	else if (control.parent && !foreground && !control.remoteMaskWanted && !control.remoteMaskMarker &&
+ 	         !control.awaitingMaskRemoval)
+ 		control.autoPausedWithoutMask = true;
+-	const bool maskEnabled = (control.remoteMaskOptions & (wantsPause ? RdpMaskOption : FrontendMaskOption)) != 0;
+ 	const bool wantsMask = control.parent && wantsAnyPause && maskEnabled && !control.remoteMaskSuppressed &&
+ 	                       !control.autoPausedWithoutMask;
+ 	const bool keepAutoMask = automatic && control.remoteMaskWanted;
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -758,8 +758,10 @@
+ 				return false;
+ 			const SDL_FRect desktop = { 0.0f, 0.0f, static_cast<float>(_gdiTextureW),
+ 			                            static_cast<float>(_gdiTextureH) };
++			const auto crop = sdl_soullink_video_mask_crop_top(_gdiTextureW, _gdiTextureH);
++			const SDL_FRect visible{ 0.0f, static_cast<float>(crop), desktop.w, desktop.h - crop };
+ 			if (!SDL_SetRenderDrawColor(_renderer, 0, 0, 0, 255) || !SDL_RenderClear(_renderer) ||
+-			    !SDL_RenderTexture(_renderer, _gdiTexture, nullptr, &desktop))
++			    !SDL_RenderTexture(_renderer, _gdiTexture, crop ? &visible : nullptr, &desktop))
+ 				return false;
+ 			drawVideoOverlays();
+ 			if (overlay && overlay->visible())
+--- a/client/SDL/SDL3/sdl_soullink_video.hpp
++++ b/client/SDL/SDL3/sdl_soullink_video.hpp
+@@ -17,6 +17,7 @@
+ Uint64 sdl_soullink_video_frame_generation();
+ bool sdl_soullink_video_has_desktop();
+ SDL_Rect sdl_soullink_video_mask_region(int width, int height);
++int sdl_soullink_video_mask_crop_top(int width, int height);
+ void sdl_soullink_video_mask_uploaded(SDL_Surface* surface);
+ bool sdl_soullink_video_can_present_cached();
+ void sdl_soullink_video_uploaded(Uint64 bytes);

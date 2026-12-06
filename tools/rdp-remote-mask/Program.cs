@@ -80,6 +80,7 @@ internal static class Program
             bool version2 = pipeName.StartsWith(PipeV2Prefix, StringComparison.Ordinal);
             if (version2) UseHostLogDirectory(actualHost);
             bool negotiated = !version2;
+            bool styleAllowed = version2;
             byte[] buffer = new byte[10];
             var command = buffer.AsMemory(0, 1);
             long expiresAt = Environment.TickCount64 + LeaseMilliseconds;
@@ -107,6 +108,16 @@ internal static class Program
                     negotiated = true;
                     continue;
                 }
+                if (buffer[0] is (RdpMaskAppearance.Configure or RdpMaskAppearance.LegacyConfigure) && negotiated && styleAllowed)
+                {
+                    using var styleTimeout = Until(expiresAt, lifetime);
+                    var style = await RdpMaskAppearance.ReadAsync(pipe, styleTimeout.Token,
+                        legacy: buffer[0] == RdpMaskAppearance.LegacyConfigure).ConfigureAwait(false);
+                    await window.InvokeAsync(() => window.ApplyAppearance(style), styleTimeout.Token).ConfigureAwait(false);
+                    await pipe.WriteAsync(command, styleTimeout.Token).ConfigureAwait(false);
+                    styleAllowed = false;
+                    continue;
+                }
                 if (buffer[0] is not (Renew or RenewFrontend) || !negotiated)
                 {
                     ApplicationLog.Write("remote-mask", "收到不支持的遮罩指令，结束");
@@ -114,6 +125,7 @@ internal static class Program
                 }
 
                 expiresAt = Environment.TickCount64 + LeaseMilliseconds;
+                styleAllowed = false;
                 long lease = expiresAt;
                 using var update = Until(lease, lifetime);
                 bool frontendOnly = buffer[0] == RenewFrontend;
