@@ -8,11 +8,15 @@ internal sealed partial class RdpRenderClient
 {
     private const string RemovalDiagnosticsProperty = "SoulLink.Dev.Rdp.RemovalDiagnostics.v1";
     private const string RemovalFrameBaselineProperty = "SoulLink.Dev.Rdp.RemovalFrameBaseline.v1";
+    private const int RemovingMaskState = 7;
+    private const int MaskRecoveryTimedOutState = 9;
     private RdpNativeDiagnostics? _nativeDiagnostics;
+    private string? _notifiedGraphicsCodecs;
     private readonly HashSet<int> _loggedRemovalStages = new();
     private RenderMetrics _maskRemovalBaseline;
     private long _maskRemovalStartedAt;
     private long _nextRemovalReportAt;
+    private bool _maskRecoveryTimeoutLogged;
     private long _lastViewportClickLoggedAt;
     private bool _reportRateAfterClick;
 
@@ -53,10 +57,11 @@ internal sealed partial class RdpRenderClient
 
     private void RecordMaskRemovalDelay(int state, RdpRemoteMaskSession.Status mask)
     {
-        if (state != 7)
+        if (!IsMaskRecoveryState(state))
         {
             if (_maskRemovalStartedAt == 0) return;
             _maskRemovalStartedAt = 0;
+            _maskRecoveryTimeoutLogged = false;
             _loggedRemovalStages.Clear();
             return;
         }
@@ -67,13 +72,14 @@ internal sealed partial class RdpRenderClient
             _maskRemovalStartedAt = now;
             _nextRemovalReportAt = now + 8000;
             _maskRemovalBaseline = ReadRenderMetrics();
-            return;
         }
-        if (now - _maskRemovalStartedAt < 8000) return;
+        bool newlyTimedOut = state == MaskRecoveryTimedOutState && !_maskRecoveryTimeoutLogged;
+        _maskRecoveryTimeoutLogged = state == MaskRecoveryTimedOutState;
+        if (!newlyTimedOut && now - _maskRemovalStartedAt < 8000) return;
 
         var stage = (RemovalStage)ReadProperty(RemovalDiagnosticsProperty);
         // Report each reason once during the wait, plus a snapshot each minute.
-        if (!_loggedRemovalStages.Add((int)stage) && now < _nextRemovalReportAt) return;
+        if (!_loggedRemovalStages.Add((int)stage) && now < _nextRemovalReportAt && !newlyTimedOut) return;
         _nextRemovalReportAt = now + 60000;
         var metrics = ReadRenderMetrics();
         long baseline = ReadCounter(RemovalFrameBaselineProperty);
@@ -82,11 +88,13 @@ internal sealed partial class RdpRenderClient
             : "";
         string reason = DescribeRemovalStage(stage);
         ApplicationLog.Write("RDP",
-            $"FreeRDP 状态 7 · 等待 {now - _maskRemovalStartedAt} ms · 远端遮罩 {mask} · 视口状态 {_lastViewportState} · {reason} · " +
-            $"状态 7 期间新图形 {Math.Max(0, metrics.ReceivedFrames - _maskRemovalBaseline.ReceivedFrames)} · " +
+            $"FreeRDP 状态 {state} · 等待 {now - _maskRemovalStartedAt} ms · 远端遮罩 {mask} · 视口状态 {_lastViewportState} · {reason} · " +
+            $"恢复期间新图形 {Math.Max(0, metrics.ReceivedFrames - _maskRemovalBaseline.ReceivedFrames)} · " +
             $"本地提交 {Math.Max(0, metrics.PresentedFrames - _maskRemovalBaseline.PresentedFrames)}{receivedAfterConfirmation}",
             _sessionName);
     }
+
+    private static bool IsMaskRecoveryState(int state) => state is RemovingMaskState or MaskRecoveryTimedOutState;
 
     private static string DescribeRemovalStage(RemovalStage stage)
     {

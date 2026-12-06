@@ -89,9 +89,10 @@ namespace SoulLink.Services
 
         /// <summary>是否已绑定 BGI 路径。未绑定 = 不读日志、界面显示"未绑定"。</summary>
         public bool Bound;
+        internal bool LocalRuntimeSource = true;
         public bool LanLogSource;
         public bool LanAgentOnline;
-        internal string RunRecordAccount => LanLogSource ? LanAgentLogs.RecordAccount(AccountId) : UserName;
+        internal string RunRecordAccount => LocalRuntimeSource && !LanLogSource ? UserName : LanAgentLogs.RecordAccount(AccountId);
 
         /// <summary>
         /// **当前运行中的配置组名**（粘性快照：出现新的才替换，跨天滚动时继承）。
@@ -411,7 +412,11 @@ namespace SoulLink.Services
                     alive.Add(a.Id);
                     if (!_states.TryGetValue(a.Id, out var st))
                     {
-                        st = new AccountState { AccountId = a.Id };
+                        st = new AccountState
+                        {
+                            AccountId = a.Id,
+                            LocalRuntimeSource = AccountScope.UsesLocalDelivery(a)
+                        };
                         _states[a.Id] = st;
                     }
                     st.UserName = a.UserName ?? "";
@@ -664,7 +669,7 @@ namespace SoulLink.Services
                 {
                     lock (_sync) foreach (var st in _states.Values) { st.BgiPath = ""; st.BgiLogWrite = DateTime.MinValue; }
                     BgiDataCenter.RefreshAll(AccountScope.Accounts(cfg)
-                        .Where(a => !AccountScope.IsLanAgentPaired(a)).Select(a => a.UserName));
+                        .Where(AccountScope.UsesLocalDelivery).Select(a => a.UserName));
                 }
 
                 // ① 一次查询会话（所有账号共用）
@@ -706,7 +711,8 @@ namespace SoulLink.Services
                 var __s4 = __sw.ElapsedMilliseconds;
                 try
                 {
-                    BgiLogCenter.Tick(AccountScope.Accounts(cfg), account =>
+                    BgiLogCenter.Tick(AccountScope.Accounts(cfg).Where(account =>
+                        AccountScope.UsesLocalDelivery(account) || AccountScope.IsLanAgentPaired(account)), account =>
                     {
                         int sessionId = SessionService.Find(sessions, account.UserName)?.Id ?? 0;
                         return bgi.GetValueOrDefault(sessionId);
@@ -762,10 +768,13 @@ namespace SoulLink.Services
             Dictionary<int, BgiLogWatcher.Instance> bgi,
             AppConfig cfg, ref bool anyChanged)
         {
-            bool lan = LanAgentHost.IsPaired(st.AccountId);
+            var account = cfg.Accounts.Find(candidate => candidate?.Id == st.AccountId);
+            bool local = AccountScope.UsesLocalDelivery(account);
+            bool lan = AccountScope.IsLanAgentPaired(account);
             bool agentOnline = lan && LanAgentHost.Online(st.AccountId);
-            if (st.LanLogSource != lan)
+            if (st.LanLogSource != lan || st.LocalRuntimeSource != local)
             {
+                st.LocalRuntimeSource = local;
                 st.LanLogSource = lan;
                 st.BgiPath = "";
                 st.BgiLogFile = "";
@@ -799,7 +808,7 @@ namespace SoulLink.Services
 
             // ── 会话 ──
             Models.SessionInfo? sess = null;
-            if (!lan)
+            if (local)
                 try { sess = SessionService.Find(sessions, st.UserName); } catch { }
             int newSid = sess?.Id ?? 0;
             string newState = sess?.State ?? "";
@@ -840,7 +849,7 @@ namespace SoulLink.Services
             }
 
             // ── BGI 路径（统一解析，供各处取用）──
-            if (!lan)
+            if (local)
                 try
                 {
                     var info = BgiPathResolver.Resolve(st.UserName, sessions, persist: false);
@@ -851,6 +860,12 @@ namespace SoulLink.Services
                     }
                 }
                 catch { }
+            else if (!lan && (!string.IsNullOrEmpty(st.BgiPath) || st.Bound))
+            {
+                st.BgiPath = "";
+                st.Bound = false;
+                anyChanged = true;
+            }
 
             st.RuntimeTarget = inst is { StartTime: var started } && started != DateTime.MaxValue
                 && started != DateTime.MinValue && string.Equals(inst.ExePath, st.BgiPath, StringComparison.OrdinalIgnoreCase)
@@ -867,7 +882,7 @@ namespace SoulLink.Services
             //   实测 A1 满速写日志时：88% 单核、1.1 GB 工作集、每秒 1.1 GB 垃圾。
             //   现在日志只在 BgiLogCenter 里被**单遍流式**消费一次（130ms / 1MB 分配），
             //   这里只是一次无锁的结构拷贝。
-            var snap = BgiLogCenter.Snapshot(st.AccountId);
+            var snap = local || lan ? BgiLogCenter.Snapshot(st.AccountId) : null;
             if (snap != null && snap.LanSource == lan)
             {
                 bool changed = (!lan && (snap.CurrentGroup != st.CurrentGroup || snap.OneDragon != st.OneDragon))

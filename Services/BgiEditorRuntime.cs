@@ -93,14 +93,20 @@ internal static class BgiEditorRuntime
             {
                 foreach (var p in processes)
                 {
-                    _ = p.SafeHandle;
-                    var owner = BrokerSecurity.InspectProcess(p.Id);
-                    var image = p.MainModule?.FileName ?? throw Unknown();
-                    bool pathMatches = Equal(Path.GetFullPath(image), Exe);
-                    if (owner.SessionId != SessionId && owner.Sid != OwnerSid && !pathMatches) continue;
-                    if (owner.SessionId != SessionId || owner.Sid != OwnerSid || !pathMatches || p.HasExited || found != null) throw Unknown();
+                    if (!BgiProcessProbe.TryRead(p, handle =>
+                    {
+                        var owner = BrokerSecurity.InspectProcess(p.Id);
+                        bool pathMatches = Equal(Path.GetFullPath(BgiProcessProbe.ReadImage(handle)), Exe);
+                        bool matches = owner.SessionId == SessionId && owner.Sid == OwnerSid && pathMatches;
+                        if (matches) _ = p.SafeHandle;
+                        return (owner, pathMatches, matches);
+                    }, out var evidence)) continue;
+                    if (evidence.owner.SessionId != SessionId && evidence.owner.Sid != OwnerSid && !evidence.pathMatches) continue;
+                    if (!evidence.matches || found != null && !BgiProcessProbe.HasExited(found)) throw Unknown();
                     found = p;
                 }
+                if (found != null && BgiProcessProbe.HasExited(found))
+                    found = null;
                 return found;
             }
             catch { found = null; throw; }

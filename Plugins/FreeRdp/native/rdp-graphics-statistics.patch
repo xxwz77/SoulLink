@@ -1,0 +1,206 @@
+Reads the counters already provided by FreeRDP #14058 in the Windows runtime.
+
+--- a/channels/rdpgfx/client/rdpgfx_main.c
++++ b/channels/rdpgfx/client/rdpgfx_main.c
+@@ -58,12 +58,124 @@ typedef struct
+ 	uint64_t framesUnacknowledged;
+ } RdpgfxClientContextStats;
+ 
++#if defined(_WIN32)
++typedef struct soul_link_gfx_statistics SoulLinkGfxStatistics;
++#endif
++
+ typedef struct
+ {
+ 	RdpgfxClientContext common;
+ 	RdpgfxClientContextStats stats;
++#if defined(_WIN32)
++	SoulLinkGfxStatistics* soulLinkStats;
++	UINT64 soulLinkObservedCodecs;
++	BOOL soulLinkProgressed;
++	BOOL soulLinkPduArrived;
++#endif
+ } RdpgfxClientContextInt;
+ 
++#if defined(_WIN32)
++/* Shared only with the owning SoulLink process. All fields are aligned 64-bit values.
++ * Keep the layout in sync with RdpGraphicsStatistics.cs. Only the DVC thread writes. */
++struct soul_link_gfx_statistics
++{
++	LONG64 sequence;
++	UINT64 generation;
++	UINT64 lastGraphicsAt;
++	UINT64 framesEnded;
++	UINT64 awaitingAck;
++	UINT64 codecMask;
++	UINT64 closed;
++	UINT64 observedAt;
++	UINT64 processId;
++	UINT64 schema;
++	UINT64 lastPduAt;
++	UINT64 bytes[32];
++};
++
++static void rdpgfx_soullink_stats_open(RdpgfxClientContextInt* context)
++{
++	WINPR_STATIC_ASSERT(sizeof(SoulLinkGfxStatistics) == 344);
++	WINPR_STATIC_ASSERT(RDPGFX_CODECID_MAX <= 32);
++	if (!context->soulLinkStats)
++	{
++		char name[64] = WINPR_C_ARRAY_INIT;
++		const DWORD length = GetEnvironmentVariableA("SOULLINK_RDP_GFX_STATS_MAP", name, sizeof(name));
++		if (length != sizeof("Local\\SoulLink.RdpGfx.") - 1 + 32 ||
++		    strncmp(name, "Local\\SoulLink.RdpGfx.", sizeof("Local\\SoulLink.RdpGfx.") - 1) != 0)
++			return;
++
++		HANDLE mapping = OpenFileMappingA(FILE_MAP_WRITE, FALSE, name);
++		if (!mapping)
++			return;
++
++		context->soulLinkStats =
++		    MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(SoulLinkGfxStatistics));
++		CloseHandle(mapping);
++	}
++
++	SoulLinkGfxStatistics* snapshot = context->soulLinkStats;
++	if (!snapshot)
++		return;
++
++	InterlockedIncrement64(&snapshot->sequence);
++	snapshot->generation++;
++	snapshot->processId = GetCurrentProcessId();
++	snapshot->schema = UINT64_C(0x534C00010158); /* SL, version 1, 344 bytes */
++	snapshot->lastGraphicsAt = 0;
++	snapshot->lastPduAt = 0;
++	snapshot->framesEnded = 0;
++	snapshot->awaitingAck = 0;
++	snapshot->codecMask = 0;
++	snapshot->closed = 0;
++	snapshot->observedAt = 0;
++	memset(snapshot->bytes, 0, sizeof(snapshot->bytes));
++	context->soulLinkObservedCodecs = 0;
++	context->soulLinkProgressed = FALSE;
++	context->soulLinkPduArrived = FALSE;
++	InterlockedIncrement64(&snapshot->sequence);
++}
++
++static void rdpgfx_soullink_stats_tile(RdpgfxClientContextInt* context, UINT32 codec)
++{
++	if (!context->soulLinkStats)
++		return;
++
++	if (codec < ARRAYSIZE(context->soulLinkStats->bytes))
++		context->soulLinkObservedCodecs |= UINT64_C(1) << codec;
++	context->soulLinkProgressed = TRUE;
++}
++
++static void rdpgfx_soullink_stats_publish(RdpgfxClientContext* context, UINT32 awaitingAck,
++                                         BOOL closed)
++{
++	RdpgfxClientContextInt* internal = (RdpgfxClientContextInt*)context;
++	SoulLinkGfxStatistics* snapshot = internal ? internal->soulLinkStats : nullptr;
++	if (!snapshot ||
++	    (!internal->soulLinkProgressed && !internal->soulLinkPduArrived &&
++	     awaitingAck == snapshot->awaitingAck &&
++	     (!closed || !snapshot->observedAt)))
++		return;
++
++	InterlockedIncrement64(&snapshot->sequence);
++	const UINT64 now = GetTickCount64();
++	if (internal->soulLinkProgressed)
++		snapshot->lastGraphicsAt = now;
++	if (internal->soulLinkPduArrived)
++		snapshot->lastPduAt = now;
++	snapshot->framesEnded = internal->stats.framesDecoded;
++	snapshot->awaitingAck = awaitingAck;
++	snapshot->codecMask = internal->soulLinkObservedCodecs;
++	memcpy(snapshot->bytes, internal->stats.bytesGfxCodecID, sizeof(internal->stats.bytesGfxCodecID));
++	snapshot->closed = closed;
++	snapshot->observedAt = now;
++	internal->soulLinkProgressed = FALSE;
++	internal->soulLinkPduArrived = FALSE;
++	InterlockedIncrement64(&snapshot->sequence);
++}
++
++#endif
++
+ /* The name of a byte counter is the name of its codec ID with _BYTES added */
+ static char bytesGfxCodecNames[RDPGFX_CODECID_MAX][64];
+ static INIT_ONCE bytesGfxCodecNamesOnce = INIT_ONCE_STATIC_INIT;
+@@ -149,6 +261,9 @@ static void rdpgfx_codecid_event(RdpgfxClientContext* context, uint32_t index, u
+ 	{
+ 		intCtx->stats.cntGfxCodecID[index]++;
+ 		intCtx->stats.bytesGfxCodecID[index] += length;
++#if defined(_WIN32)
++		rdpgfx_soullink_stats_tile(intCtx, index);
++#endif
+ 	}
+ 	else
+ 	{
+@@ -181,6 +296,10 @@ static void rdpgfx_stats_frame_decoded(RdpgfxClientContext* context)
+ 		return;
+ 	RdpgfxClientContextInt* intCtx = (RdpgfxClientContextInt*)context;
+ 	intCtx->stats.framesDecoded++;
++#if defined(_WIN32)
++	if (intCtx->soulLinkStats)
++		intCtx->soulLinkProgressed = TRUE;
++#endif
+ }
+ 
+ /* A copy: the plugin's own counter is reset before the stats are dumped on close */
+@@ -2645,6 +2764,13 @@ static UINT rdpgfx_recv_pdu(GENERIC_CHANNEL_CALLBACK* callback, wStream* data)
+ 	           header.pduLength);
+ 
+ 	rdpgfx_stats_cmdid_event(gfx->context, header.cmdId);
++#if defined(_WIN32)
++	RdpgfxClientContextInt* internal = (RdpgfxClientContextInt*)gfx->context;
++	if (internal && internal->soulLinkStats &&
++	    (header.cmdId == RDPGFX_CMDID_WIRETOSURFACE_1 ||
++	     header.cmdId == RDPGFX_CMDID_WIRETOSURFACE_2 || header.cmdId == RDPGFX_CMDID_ENDFRAME))
++		internal->soulLinkPduArrived = TRUE;
++#endif
+ 	switch (header.cmdId)
+ 	{
+ 		case RDPGFX_CMDID_WIRETOSURFACE_1:
+@@ -2892,6 +3018,9 @@ static UINT rdpgfx_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
+ 		}
+ 	}
+ 
++#if defined(_WIN32)
++	rdpgfx_soullink_stats_publish(gfx->context, gfx->UnacknowledgedFrames, FALSE);
++#endif
+ 	free(pDstData);
+ 	return error;
+ }
+@@ -2925,6 +3054,9 @@ static UINT rdpgfx_on_open(IWTSVirtualChannelCallback* pChannelCallback)
+ 		RdpgfxClientContextInt* ctx = (RdpgfxClientContextInt*)context;
+ 		const RdpgfxClientContextStats empty = WINPR_C_ARRAY_INIT;
+ 		ctx->stats = empty;
++#if defined(_WIN32)
++		rdpgfx_soullink_stats_open(ctx);
++#endif
+ 	}
+ 
+ 	if (do_caps_advertise)
+@@ -2973,6 +3105,9 @@ static UINT rdpgfx_on_close(IWTSVirtualChannelCallback* pChannelCallback)
+ 
+ 	rdpgfx_reset_codec_diagnostics(gfx);
+ 	WLog_Print(gfx->base.log, WLOG_DEBUG, "OnClose");
++#if defined(_WIN32)
++	rdpgfx_soullink_stats_publish(context, gfx->UnacknowledgedFrames, TRUE);
++#endif
+ 	error = rdpgfx_save_persistent_cache(gfx);
+ 
+ 	if (error)
+@@ -3209,6 +3344,11 @@ void rdpgfx_client_context_free(RdpgfxClientContext* context)
+ 	}
+ 
+ 	HashTable_Free(gfx->SurfaceTable);
++#if defined(_WIN32)
++	RdpgfxClientContextInt* internal = (RdpgfxClientContextInt*)context;
++	if (internal->soulLinkStats)
++		UnmapViewOfFile(internal->soulLinkStats);
++#endif
+ 	free(context);
+ }
+ 

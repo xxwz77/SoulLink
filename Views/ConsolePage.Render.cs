@@ -52,6 +52,7 @@ public partial class ConsolePage
             RdpClientConfigPanel.Visibility = eligible ? Visibility.Visible : Visibility.Collapsed;
             FreeRdpBackendOption.IsEnabled = available;
             FreeRdpModuleHint.Visibility = eligible && !available ? Visibility.Visible : Visibility.Collapsed;
+            FreeRdpCodecOptions.Visibility = renderFeature?.HasCodecPreferences == true ? Visibility.Visible : Visibility.Collapsed;
             if (eligible && !available) FreeRdpModuleHint.Text = ExperimentalModule.FreeRdpUnavailableReason;
             AccountPauseMasks.Visibility = renderFeature?.HasPauseMaskSettings == true
                 ? Visibility.Visible : Visibility.Collapsed;
@@ -64,9 +65,11 @@ public partial class ConsolePage
 
             SelectByTag(RdpBackendCombo, ((int)account.RdpBackend).ToString());
             SelectByTag(FreeRdpRenderModeCombo, ((int)account.RdpInitialRenderMode).ToString());
+            FreeRdpCodecCombo.SelectedValue = account.EffectiveRdpGraphicsCodecMode;
             FreeRdpHardwareDecodeCheck.Visibility = renderFeature?.HasHardwareDecodeClient == true
                 ? Visibility.Visible : Visibility.Collapsed;
             FreeRdpHardwareDecodeCheck.IsChecked = account.RdpH264HardwareDecode;
+            UpdateFreeRdpHardwareDecodeAvailability(account);
             FreeRdpReducedFpsBox.Text = account.RdpReducedFrameRate.ToString(CultureInfo.InvariantCulture);
             FreeRdpBgiIdleBox.Text = account.RdpBgiIdleSeconds.ToString(CultureInfo.InvariantCulture);
             FreeRdpInputIdleBox.Text = account.RdpInputIdleSeconds.ToString(CultureInfo.InvariantCulture);
@@ -113,11 +116,33 @@ public partial class ConsolePage
     {
         if (_loadingConfig || _editing is not { } row || !RdpConsole.FreeRdpAvailableFor(row.Account)
             || row.Account.RdpBackend != RdpClientBackend.FreeRdp
-            || ExperimentalModule.RenderFeature?.HasHardwareDecodeClient != true) return;
+            || !FreeRdpHardwareDecodeCheck.IsEnabled || ExperimentalModule.RenderFeature?.HasHardwareDecodeClient != true) return;
 
         row.Account.RdpH264HardwareDecode = FreeRdpHardwareDecodeCheck.IsChecked == true;
         ConfigStore.Save(App.Config);
         CfgSub.Text = row.Console?.IsConnected == true ? "已自动保存，重新连接画面后切换解码方式" : "已自动保存，连接画面时生效";
+    }
+
+    private void FreeRdpCodec_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingConfig || _editing is not { } row || row.Account.RdpBackend != RdpClientBackend.FreeRdp
+            || !RdpConsole.FreeRdpAvailableFor(row.Account) || ExperimentalModule.RenderFeature?.HasCodecPreferences != true
+            || FreeRdpCodecCombo.SelectedValue is not RdpGraphicsCodecMode mode || row.Account.RdpGraphicsCodecMode == mode)
+            return;
+
+        row.Account.RdpGraphicsCodecMode = mode;
+        UpdateFreeRdpHardwareDecodeAvailability(row.Account);
+        ConfigStore.Save(App.Config);
+        CfgSub.Text = row.Console is { IsConnected: true } or { IsRdpConnecting: true }
+            ? "已自动保存，重连画面后应用编码偏好" : "已自动保存，连接画面时应用编码偏好";
+    }
+
+    private void UpdateFreeRdpHardwareDecodeAvailability(Account account)
+    {
+        bool compatibleOnly = FreeRdpCodecOptions.Visibility == Visibility.Visible &&
+            account.EffectiveRdpGraphicsCodecMode == RdpGraphicsCodecMode.NonAvc;
+        FreeRdpHardwareDecodeCheck.IsEnabled = !compatibleOnly;
+        FreeRdpHardwareDecodeCheck.ToolTip = compatibleOnly ? "所选兼容图形模式不使用 H.264。" : null;
     }
 
     private void FreeRdpTuning_TextChanged(object sender, TextChangedEventArgs e)
@@ -206,6 +231,7 @@ public partial class ConsolePage
         4 => "reduced",
         6 => "waiting-mask",
         7 => "restoring",
+        9 => "restore-timeout",
         _ => "connecting"
     };
 
@@ -215,7 +241,14 @@ public partial class ConsolePage
         bool show = FreeRdpConnectionStatus.Visibility != Visibility.Visible
             && console is { UsesFreeRdp: true } && RdpConsole.FreeRdpAvailableFor(_viewing?.Account);
         FreeRdpViewOps.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        bool showCodec = show && console?.FreeRdpHasCodecPreferences == true;
+        FreeRdpCodecDetails.Visibility = showCodec ? Visibility.Visible : Visibility.Collapsed;
+        ReconnectCaption.Visibility = show && console?.FreeRdpEffectiveState == 9
+            ? Visibility.Visible : Visibility.Collapsed;
         if (!show || console == null) return;
+        if (showCodec)
+            FreeRdpCodecDetails.SetCodecs(console.FreeRdpReceivedGraphicsCodecs,
+                console.FreeRdpHasPresentedFrame ? "图形编码待确认" : "等待图形帧");
 
         int state = console.FreeRdpEffectiveState;
         var mode = _viewing!.Account.RdpInitialRenderMode;
@@ -228,6 +261,7 @@ public partial class ConsolePage
             "reduced" => ($"已降帧·{_viewing?.Account.RdpReducedFrameRate ?? Account.DefaultRdpReducedFrameRate}帧", "图形传输继续，本地按设置的帧率刷新画面"),
             "waiting-mask" => ("等待远端遮罩", "正在等待远端桌面显示遮罩"),
             "restoring" => ("等待画面恢复", "正在等待遮罩撤除后的新画面"),
+            "restore-timeout" => ("画面恢复超时", "尚未确认新画面，可点「重连画面」重新连接当前账号"),
             _ => ("连接中", "FreeRDP 正在连接或等待画面状态")
         };
         if (state is 1 or 4 && !console.FreeRdpHasPresentedFrame)
@@ -251,9 +285,12 @@ public partial class ConsolePage
         if (console.FreeRdpRequestsHardwareDecode)
         {
             bool confirmed = console.FreeRdpHasHardwareDecode;
-            if (state == 1 && console.FreeRdpHasPresentedFrame)
-                label = confirmed ? "正常 · 硬解" : "正常 · 硬解待确认";
-            detail += confirmed ? " · H.264 D3D11VA 硬解已确认" : " · 解码器尚未报告 D3D11VA 确认";
+            if (confirmed && state == 1 && console.FreeRdpHasPresentedFrame)
+                label = "正常 · 硬解";
+            detail += confirmed ? " · 本次连接已确认使用 H.264 D3D11VA 硬解"
+                : " · 已请求 H.264 硬解，当前尚无 D3D11VA 解码回执";
+            if (!confirmed && !string.IsNullOrWhiteSpace(console.FreeRdpReceivedGraphicsCodecs))
+                detail += " · 本次连接已收到 " + console.FreeRdpReceivedGraphicsCodecs;
         }
 
         switch (console.FreeRdpRemoteMaskStatus)

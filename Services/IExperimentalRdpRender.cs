@@ -9,6 +9,7 @@ internal readonly record struct RdpRenderConnection(Account Account, string Host
     string Password, int Width, int Height, int ColorDepth, nint Parent)
 {
     internal bool HardwareDecode { get; init; }
+    internal RdpGraphicsCodecMode GraphicsCodecMode { get; init; }
 }
 
 internal interface IExperimentalRdpRender
@@ -16,6 +17,7 @@ internal interface IExperimentalRdpRender
     bool HasRenderClient { get; }
     bool HasHardwareDecodeClient => false;
     bool HasPauseMaskSettings => false;
+    bool HasCodecPreferences => false;
     IExperimentalRdpRenderClient CreateRenderClient();
 }
 
@@ -24,6 +26,7 @@ internal interface IExperimentalRdpRenderClient
     event Action? StateChanged;
     int EffectiveState { get; }
     bool HasPresentedFrame { get; }
+    string? ReceivedGraphicsCodecs => null;
     double? PresentedFramesPerSecond => null;
     bool HardwareDecodeRequested => false;
     bool HardwareDecodeConfirmed => false;

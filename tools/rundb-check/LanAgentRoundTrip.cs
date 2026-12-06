@@ -160,6 +160,14 @@ internal static class LanAgentRoundTrip
                 var result = await Action(kind, target);
                 Check(result.Ok, kind + " 收到目标进程回执：" + result.Message);
             }
+            foreach (var mode in new[] { AgentDeliveryMode.WindowsService, AgentDeliveryMode.SystemTask })
+            {
+                cfg.Settings.UseBrokerChannel = mode == AgentDeliveryMode.WindowsService;
+                ManualAgentMode.NotifyLocalDeliveryChanged();
+                Check(LanAgentHost.Online(id) && !worker.HasExited, $"{mode} 不重启已认证的局域网代理");
+                Check((await Action(ActionKind.Launch, target)).Ok && (await Action(ActionKind.Close, target)).Ok,
+                    $"{mode} 与真实 TLS 命令及回执共存");
+            }
             Check(!(await Action(ActionKind.Launch, target + ".unknown.exe")).Ok, "B 拒绝未列入允许列表的程序");
             LanAgentHost.Unpair(account);
             Check(LanAgentHost.IsPaired(id) && !(await Action(ActionKind.Launch, target)).Ok, "解除配对后不会回落到 A 的同名会话");

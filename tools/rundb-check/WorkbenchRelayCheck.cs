@@ -190,7 +190,7 @@ internal static class WorkbenchRelayCheck
                 if (command.ValueKind == JsonValueKind.Object)
                 {
                     seen.Enqueue(command.GetProperty("arguments").GetString());
-                    LanAgentHost.ReceiveResult(account.Id, command.GetProperty("id").GetString(), true, FixtureReceipt);
+                    LanAgentHost.ReceiveResult(account, token, command.GetProperty("id").GetString()!, true, FixtureReceipt);
                 }
             }
         }

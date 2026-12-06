@@ -28,20 +28,22 @@ public static partial class BgiUpdater
         {
             foreach (var process in candidates)
             {
-                try
+                if (!BgiProcessProbe.TryRead(process, handle =>
                 {
-                    if (process.SessionId != target.SessionId || process.HasExited) continue;
-                    // Keep the process handle open while verifying the PID's image and owner.
-                    _ = process.SafeHandle;
-                    string image = process.MainModule?.FileName ?? throw BgiEditorRuntime.Unknown();
+                    if (BgiProcessProbe.ReadSessionId(process.Id) != target.SessionId) return (Matches: false, Unknown: false);
+                    string image = BgiProcessProbe.ReadImage(handle);
                     if (!BgiEditorRuntime.Equal(Path.GetFileName(image), name + ".exe") ||
-                        (exactPath != null && !BgiEditorRuntime.Equal(BgiPathResolver.Normalize(image), exactPath))) continue;
+                        (exactPath != null && !BgiEditorRuntime.Equal(BgiPathResolver.Normalize(image), exactPath)))
+                        return (Matches: false, Unknown: false);
                     var identity = BrokerSecurity.InspectProcess(process.Id);
-                    if (identity.SessionId == target.SessionId && identity.Sid == target.OwnerSid) matches.Add(process);
-                    else if (exactPath != null) throw BgiEditorRuntime.Unknown();
-                }
-                catch (Exception ex) when ((ex is InvalidOperationException or Win32Exception) && process.HasExited) { }
+                    bool verified = identity.SessionId == target.SessionId && identity.Sid == target.OwnerSid;
+                    if (verified) _ = process.SafeHandle;
+                    return (Matches: verified, Unknown: !verified && (exactPath != null || string.IsNullOrEmpty(identity.Sid)));
+                }, out var evidence)) continue;
+                if (evidence.Unknown) throw BgiEditorRuntime.Unknown();
+                if (evidence.Matches) matches.Add(process);
             }
+            matches.RemoveAll(BgiProcessProbe.HasExited);
             return matches;
         }
         catch
@@ -77,7 +79,7 @@ public static partial class BgiUpdater
             {
                 requireTarget();
                 ct.ThrowIfCancellationRequested();
-                if (process.HasExited) continue;
+                if (BgiProcessProbe.HasExited(process)) continue;
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 deadline.CancelAfter(TimeSpan.FromSeconds(15));
                 try
@@ -85,13 +87,18 @@ public static partial class BgiUpdater
                     process.Kill();
                     await process.WaitForExitAsync(deadline.Token).ConfigureAwait(false);
                 }
-                catch (InvalidOperationException) when (process.HasExited) { }
+                catch (Exception ex) when (BgiProcessProbe.IsProcessReadError(ex) && BgiProcessProbe.HasExited(process)) { }
                 catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException ||
                     ex is OperationCanceledException && !ct.IsCancellationRequested)
                 {
                     throw new InvalidOperationException("无法关闭目标账号的茶包助手 PID " + process.Id + "。", ex);
                 }
             }
+            requireTarget();
+            var remaining = FindUpdateProcesses(target, TeaBagProcessName, exactPath: null);
+            foreach (var process in remaining) process.Dispose();
+            if (remaining.Count > 0)
+                throw new InvalidOperationException("目标账号的茶包助手已重新启动，请关闭后再更新。");
             log("已确认茶包助手退出（" + assistants.Count + " 个进程）");
         }
         finally

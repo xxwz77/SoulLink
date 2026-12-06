@@ -29,6 +29,21 @@ public static class HotkeyFocusCheck
         var mouse = new MouseHookEvent { Message = 0x020C, IsXButton1 = true };
         Check(HotkeySpec.Parse("X1")!.MatchesMouseRelease(mouse), "X1 抬起与 X1 配对");
         Check(!HotkeySpec.Parse("X2")!.MatchesMouseRelease(mouse), "X1 抬起与 X2 无关");
+        mouse.XButton = 2;
+        Check(HotkeySpec.Parse("X2")!.MatchesMouseRelease(mouse), "X2 抬起与 X2 配对");
+        mouse.XButton = 3;
+        Check(!HotkeySpec.Parse("X1")!.MatchesMouseRelease(mouse) && !HotkeySpec.Parse("X2")!.MatchesMouseRelease(mouse),
+            "不明确的侧键标志不能结束任何单键绑定");
+        mouse.Message = 0x020B;
+        Check(!HotkeySpec.Parse("X2")!.MatchesMouse(mouse), "非 X2 高位字不会被当作 X2 按下");
+        mouse.XButton = 2;
+        Check(HotkeySpec.Parse("X2")!.MatchesMouse(mouse), "标准 X2 按下可触发已录制的侧键");
+        Check(HotkeySpec.Parse("鼠标侧键4") is { MouseButton: "X1" }
+            && HotkeySpec.Parse("鼠标侧键5") is { MouseButton: "X2" },
+            "两个标准侧键都可按原录制格式加载");
+        Check(HotkeySpec.Parse(HotkeySpec.KeyName(0xA6)) is { Key: 0xA6, IsMouse: false }
+            && HotkeySpec.Parse("VK_A7") is { Key: 0xA7, IsMouse: false },
+            "浏览器后退和前进键可保存、重载并识别旧的虚拟键写法");
         mouse.Message = 0x0208;
         Check(HotkeySpec.Parse("MouseMiddle")!.MatchesMouseRelease(mouse), "中键抬起与中键配对");
 

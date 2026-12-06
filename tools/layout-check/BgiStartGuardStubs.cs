@@ -21,6 +21,8 @@ internal sealed record RelayClient(bool IsConnected, bool Ok)
 {
     internal static RelayClient? FindBySession(int sessionId) => null;
     internal Task<RelayClient?> KeyAsync(string hotkey, int count) => Task.FromResult<RelayClient?>(null);
+    internal Task<RelayClient?> SendAsync(object request, int timeoutMs, CancellationToken ct, Func<bool> authorize)
+        => Task.FromResult<RelayClient?>(null);
 }
 
 internal sealed record HotkeySpec(uint Key)

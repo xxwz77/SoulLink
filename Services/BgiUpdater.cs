@@ -297,15 +297,13 @@ namespace SoulLink.Services
             {
                 foreach (var process in processes)
                 {
-                    if (process.HasExited) continue;
                     string? image;
                     try
                     {
-                        image = process.MainModule?.FileName;
+                        if (!BgiProcessProbe.TryRead(process, BgiProcessProbe.ReadImage, out image)) continue;
                     }
-                    catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or NotSupportedException)
+                    catch (Exception ex) when (BgiProcessProbe.IsProcessReadError(ex))
                     {
-                        if (process.HasExited) continue;
                         throw new InvalidOperationException("无法确认一个正在运行的 BGI 使用哪个目录，请关闭该实例后重试。", ex);
                     }
                     if (string.IsNullOrEmpty(image))

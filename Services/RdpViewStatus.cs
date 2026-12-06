@@ -21,6 +21,7 @@ internal static class RdpViewStatus
                     "reduced" => "降帧",
                     "waiting-mask" => "等待遮罩",
                     "restoring" => "画面恢复中",
+                    "restore-timeout" => "画面恢复超时",
                     _ => "未连接"
                 };
                 if (State is ("normal" or "reduced") && Fps is double current)

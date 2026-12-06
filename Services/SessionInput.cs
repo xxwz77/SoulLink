@@ -20,6 +20,7 @@ namespace SoulLink.Services
     {
         public RelayClient Relay { get; }
         public CoordinateMapper Mapper { get; } = new CoordinateMapper();
+        private readonly bool _ownsRelay;
 
         /// <summary>相对位移灵敏度（1.0 = 直接换算）</summary>
         public double Sensitivity { get; set; } = 1.0;
@@ -31,9 +32,10 @@ namespace SoulLink.Services
 
         public event Action<SessionInput, string>? Activity;
 
-        public SessionInput(RelayClient relay)
+        public SessionInput(RelayClient relay, bool ownsRelay = true)
         {
             Relay = relay;
+            _ownsRelay = ownsRelay;
         }
 
         private void Note(string text) => Activity?.Invoke(this, text);
@@ -186,7 +188,8 @@ namespace SoulLink.Services
         public void Dispose()
         {
             // 释放由 RelayClient.Dispose 统一 releaseall，禁止在 UI 上等待按键请求。
-            try { Relay.Dispose(); } catch { }
+            if (_ownsRelay)
+                try { Relay.Dispose(); } catch { }
         }
     }
 }

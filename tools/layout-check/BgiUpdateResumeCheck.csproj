@@ -9,5 +9,6 @@
   <ItemGroup>
     <Compile Include="BgiUpdateResumeCheck.cs" />
     <Compile Include="..\..\Services\BgiDragonContinuation.cs" />
+    <Compile Include="..\..\Services\BgiProcessProbe.cs" />
   </ItemGroup>
 </Project>

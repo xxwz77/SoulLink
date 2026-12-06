@@ -25,7 +25,8 @@
                     <StackPanel x:Name="TabBar" Orientation="Horizontal" />
                 </ScrollViewer>
 
-                <WrapPanel x:Name="ViewOps" HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed">
+                <ctl:ConsoleToolbarActions x:Name="ViewOps" VerticalAlignment="Center" Visibility="Collapsed">
+                    <WrapPanel VerticalAlignment="Center">
                     <!-- 画面排列：点开菜单选择，不再循环切换（循环点击容易点错） -->
                     <Button x:Name="BtnLayout" Style="{StaticResource GhostButton}" Padding="12,5"
                             Click="BtnLayout_Click" Margin="0,2,8,2"
@@ -52,6 +53,13 @@
                         </Button.ContextMenu>
                     </Button>
 
+                    <ToggleButton x:Name="BtnLockViewportAspect" Style="{StaticResource ChipToggle}"
+                                  Padding="8,5" Margin="0,2,6,2" FontSize="11" Content="固定比例"
+                                  Visibility="Collapsed" Checked="BtnLockViewportAspect_Changed"
+                                  Unchecked="BtnLockViewportAspect_Changed"
+                                  AutomationProperties.AutomationId="RdpLockViewportAspect"
+                                  AutomationProperties.Name="固定比例" ToolTipService.ShowOnDisabled="True" />
+
                     <!-- 自由视角状态指示；快捷键仍可随时退出。 -->
                     <Border x:Name="ModeIndicator" Background="{DynamicResource HoverFill}"
                             BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1" CornerRadius="9"
@@ -64,16 +72,6 @@
                                        Foreground="{DynamicResource TextSecondary}" />
                         </StackPanel>
                     </Border>
-                    <!-- P0-C（2026-11-24）：显式「全部重投」。原来用户唯一的自救方式是点单行「打开画面」，
-                         界面没告诉他这能修复。这里给一个明确的全局按钮：清投送记录 + 立刻重扫。 -->
-                    <Button x:Name="BtnRedeployAll" Style="{StaticResource GhostButton}" Padding="8,5"
-                            Margin="0,2,6,2" Click="BtnRedeployAll_Click" ToolTip="清空投送记录并重新投送所有自动连接账号">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="11.5"
-                                       VerticalAlignment="Center" Margin="0,0,5,0" />
-                            <TextBlock Text="全部重投" FontSize="11" VerticalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
                     <!-- 全屏：只显示当前 RDP 画面，鼠标移到屏幕顶部呼出菜单 -->
                     <Button x:Name="BtnFullScreen" Style="{StaticResource GhostButton}" Padding="8,5"
                             Margin="0,2,6,2" Click="BtnFullScreen_Click" AutomationProperties.Name="全屏"
@@ -83,12 +81,12 @@
                     <!-- 键鼠状态：固定指示器（只显示当前状态，不承载一次性消息） -->
                     <Border x:Name="InputIndicator" Background="{DynamicResource HoverFill}"
                             BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1" CornerRadius="9"
-                            Padding="10,5" Margin="0,2,12,2" VerticalAlignment="Center"
+                            Padding="10,5" Margin="0,2,8,2" VerticalAlignment="Center"
                             ToolTip="当前键鼠接管状态">
                         <StackPanel Orientation="Horizontal">
                             <Ellipse x:Name="InputDot" Width="7" Height="7" VerticalAlignment="Center"
                                      Margin="0,0,6,0" Fill="{DynamicResource TextSecondary}" />
-                            <TextBlock x:Name="InputLabel" Text="未接管" FontSize="11"
+                            <TextBlock x:Name="InputLabel" Text="未接管" FontSize="11" Width="68"
                                        VerticalAlignment="Center"
                                        Foreground="{DynamicResource TextSecondary}" />
                         </StackPanel>
@@ -101,13 +99,13 @@
                     <StackPanel x:Name="FreeRdpViewOps" Orientation="Horizontal"
                                 VerticalAlignment="Center" Visibility="Collapsed">
                         <Button x:Name="FreeRdpModeButton" Style="{StaticResource GhostButton}"
-                                Padding="7,5" Margin="0,2,4,2" Click="FreeRdpMode_Click">
-                            <StackPanel Orientation="Horizontal">
+                                Width="125" Padding="7,5" Margin="0,2,1,2" Click="FreeRdpMode_Click">
+                            <DockPanel Width="111">
+                                <TextBlock DockPanel.Dock="Right" Text="&#xE70D;" FontSize="8" FontFamily="Segoe MDL2 Assets"
+                                           Margin="4,0,0,0" VerticalAlignment="Center" />
                                 <TextBlock x:Name="FreeRdpStateText" Text="连接中" FontSize="11" VerticalAlignment="Center"
-                                           AutomationProperties.LiveSetting="Polite" />
-                                <TextBlock Text="&#xE70D;" FontSize="8" FontFamily="Segoe MDL2 Assets" Margin="4,0,0,0"
-                                           VerticalAlignment="Center" />
-                            </StackPanel>
+                                           TextTrimming="CharacterEllipsis" AutomationProperties.LiveSetting="Polite" />
+                            </DockPanel>
                             <Button.ContextMenu>
                                 <ContextMenu x:Name="FreeRdpModeMenu">
                                     <MenuItem x:Name="FreeRdpNormalItem" Header="前台正常渲染" IsCheckable="True"
@@ -123,13 +121,36 @@
                         </Button>
                     </StackPanel>
 
-                    <Border Margin="8,0,0,0" Padding="8,0,0,0"
+                    </WrapPanel>
+                    <ctl:ConsoleToolbarCodecText x:Name="FreeRdpCodecDetails" Margin="3,1,3,1"
+                                                 VerticalAlignment="Center" Visibility="Collapsed">
+                    <TextBlock x:Name="FreeRdpCodecStatus" FontSize="11"
+                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                               Focusable="True" KeyboardNavigation.IsTabStop="True"
+                               ToolTipService.ShowsToolTipOnKeyboardFocus="True"
+                               Foreground="{DynamicResource TextSecondary}" AutomationProperties.LiveSetting="Polite" />
+                    </ctl:ConsoleToolbarCodecText>
+
+                    <Border Margin="3,0,0,0" Padding="4,0,0,0"
                             BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1,0,0,0" VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal">
+                            <Button x:Name="BtnRedeployAll" Style="{StaticResource GhostButton}" Padding="8,5"
+                                    Margin="0,2,6,2" Click="BtnRedeployAll_Click"
+                                    ToolTip="清空投送记录并重新投送所有自动连接账号">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="11.5"
+                                               VerticalAlignment="Center" Margin="0,0,5,0" />
+                                    <TextBlock Text="全部重投" FontSize="11" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
                             <Button x:Name="BtnReconnect" Style="{StaticResource GhostButton}" Padding="8,5"
-                                    Margin="0,2,8,2" Click="BtnReconnect_Click" ToolTip="重新连接"
-                                    AutomationProperties.Name="重新连接">
-                                <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="11.5" />
+                                    Margin="0,2,8,2" Click="BtnReconnect_Click" ToolTip="重新连接当前账号的画面"
+                                    AutomationProperties.Name="重新连接当前账号的画面">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="11.5" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="ReconnectCaption" Text="重连画面" Margin="4,0,0,0" FontSize="11"
+                                               VerticalAlignment="Center" Visibility="Collapsed" />
+                                </StackPanel>
                             </Button>
                             <Button x:Name="BtnDisconnect" Style="{StaticResource GhostButton}" Padding="8,5"
                                     Margin="0,2,8,2" Click="BtnDisconnect_Click" ToolTip="只断开画面，会话继续挂机"
@@ -152,7 +173,29 @@
                             </Button>
                         </StackPanel>
                     </Border>
-                </WrapPanel>
+                    <Button x:Name="BtnMoreViewActions" Style="{StaticResource GhostButton}" Padding="9,5"
+                            Margin="2,2,0,2" VerticalAlignment="Center" Visibility="Hidden"
+                            Click="BtnMoreViewActions_Click" AutomationProperties.Name="更多画面操作"
+                            ToolTip="全部重投、重连、断开和注销">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="更多" FontSize="11" VerticalAlignment="Center" />
+                            <TextBlock Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" FontSize="8"
+                                       Margin="5,0,0,0" VerticalAlignment="Center" />
+                        </StackPanel>
+                        <Button.ContextMenu>
+                            <ContextMenu x:Name="MoreViewActionsMenu">
+                                <MenuItem x:Name="MoreViewRedeploy" Header="全部重投" Click="BtnRedeployAll_Click"
+                                          ToolTip="清空投送记录并重新投送所有自动连接账号" />
+                                <MenuItem x:Name="MoreViewReconnect" Header="重连画面" Click="BtnReconnect_Click"
+                                          ToolTip="重新连接当前账号的画面" />
+                                <MenuItem x:Name="MoreViewDisconnect" Header="断开画面" Click="BtnDisconnect_Click"
+                                          ToolTip="只断开画面，会话继续挂机" />
+                                <MenuItem x:Name="MoreViewLogoff" Header="注销用户" Click="BtnLogoff_Click"
+                                          ToolTip="注销该用户并关闭他的所有程序（不可恢复）" />
+                            </ContextMenu>
+                        </Button.ContextMenu>
+                    </Button>
+                </ctl:ConsoleToolbarActions>
             </ctl:ConsoleToolbarPanel>
         </Border>
 
@@ -276,8 +319,23 @@
                                         <TextBlock x:Name="FreeRdpModuleHint" Style="{StaticResource Caption}" Margin="0,7,0,0"
                                                    TextWrapping="Wrap" Visibility="Collapsed" />
                                         <StackPanel x:Name="FreeRdpConfigPanel" Visibility="Collapsed" Margin="0,10,0,0">
+                                            <StackPanel x:Name="FreeRdpCodecOptions" Visibility="Collapsed" Margin="0,0,0,10">
+                                                <TextBlock x:Name="FreeRdpCodecLabel" Text="图形编码偏好" Style="{StaticResource Label}" />
+                                                <ComboBox x:Name="FreeRdpCodecCombo" Margin="0,6,0,0" SelectedValuePath="Tag"
+                                                          SelectionChanged="FreeRdpCodec_SelectionChanged"
+                                                          AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpCodecLabel}"
+                                                          AutomationProperties.HelpText="重新连接 FreeRDP 画面后生效。">
+                                                    <ComboBoxItem Content="自动协商" Tag="{x:Static models:RdpGraphicsCodecMode.Automatic}" />
+                                                    <ComboBoxItem Content="优先 AVC420" Tag="{x:Static models:RdpGraphicsCodecMode.Avc420}" />
+                                                    <ComboBoxItem Content="优先 AVC444" Tag="{x:Static models:RdpGraphicsCodecMode.Avc444}" />
+                                                    <ComboBoxItem Content="兼容图形（不使用 AVC）" Tag="{x:Static models:RdpGraphicsCodecMode.NonAvc}" />
+                                                </ComboBox>
+                                                <TextBlock Text="重连后生效。优先 AVC420 时可回退到兼容图形。"
+                                                           Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="2,6,0,0" />
+                                            </StackPanel>
                                             <CheckBox x:Name="FreeRdpHardwareDecodeCheck" Content="H.264 硬件解码（D3D11VA，重连生效）"
-                                                      Style="{StaticResource GlassCheckBox}" Margin="0,0,0,8" Click="FreeRdpHardwareDecode_Click" />
+                                                      Style="{StaticResource GlassCheckBox}" Margin="0,0,0,8" Click="FreeRdpHardwareDecode_Click"
+                                                      ToolTipService.ShowOnDisabled="True" />
                                             <TextBlock x:Name="FreeRdpRenderModeLabel" Text="连接后的画面模式" Style="{StaticResource Label}" />
                                             <ComboBox x:Name="FreeRdpRenderModeCombo" Margin="0,6,0,0" SelectionChanged="FreeRdpInitialMode_SelectionChanged"
                                                       AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpRenderModeLabel}">
@@ -361,6 +419,9 @@
                                              FontFamily="{StaticResource MonoFont}" />
                                     <TextBlock Text="留空 = 自动探测。多用户环回一般是 127.0.0.3 这类地址。"
                                                Style="{StaticResource Caption}" Margin="2,5,0,0" />
+                                    <Button x:Name="BtnPairLanAccount" Visibility="Collapsed"
+                                            Style="{StaticResource GhostButton}" HorizontalAlignment="Left" Margin="0,6,0,0"
+                                            Content="配对局域网代理" Click="BtnPairLanAccount_Click" />
 
                                     <Grid Margin="0,10,0,0">
                                         <Grid.ColumnDefinitions>
@@ -568,7 +629,8 @@
 
                 <!-- ★ 不要黑色背景：画布留空的地方应当露出主题动画底图。
                      只有画面格子本身（RDP 内容 / 未连接时的暗色底）是深色。 -->
-                <Border Grid.Row="1" CornerRadius="16" ClipToBounds="True"
+                <ctl:RdpAspectViewport x:Name="ViewportAspect" Grid.Row="1">
+                <Border x:Name="ViewportFrame" CornerRadius="16" ClipToBounds="True"
                         BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1">
                     <Grid>
                         <!-- ★ 这个 Grid 只给保护层 / 连接动画当锚点：
@@ -595,6 +657,7 @@
 
                     </Grid>
                 </Border>
+                </ctl:RdpAspectViewport>
 
                 <!-- 设置浮层 -->
                 <Border x:Name="OptPanel" Visibility="Collapsed" VerticalAlignment="Top" HorizontalAlignment="Right"

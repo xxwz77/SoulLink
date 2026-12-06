@@ -75,10 +75,19 @@ internal static class RdpSessionOperation
     }
 
     internal static Session? Inspect(int id)
+        => Inspect(id, requireActualDisconnectedState: false);
+
+    internal static Session? Inspect(int id, bool requireActualDisconnectedState)
     {
-        if (id <= 0 || WtsSessionQuery.ReadIdentity(id) is not { } info) return null;
+        if (id <= 0 || WtsSessionQuery.ReadIdentity(id, requireActualDisconnectedState) is not { } info) return null;
         var (user, domain) = WtsSessionQuery.AccountForSession(id);
         if (user.Length == 0 || domain.Length == 0 || ResolveOwner(domain + "\\" + user) is not { } sid) return null;
+        if (requireActualDisconnectedState)
+        {
+            var rechecked = WtsSessionQuery.ReadIdentity(id, requireActualDisconnectedState: true);
+            if (rechecked is not { } current || current.LogonTime != info.LogonTime) return null;
+            info = current;
+        }
         return new(id, sid, info.LogonTime, info.Protocol, info.Station, info.State);
     }
 
@@ -91,7 +100,7 @@ internal static class RdpSessionOperation
 
     // Disconnecting the RDP transport can clear both the station name and the protocol type.
     // A known off-console login in this state can be reused without a Windows disconnect call.
-    private static bool CanReuseDisconnectedLogin(Session session, uint console)
+    internal static bool CanReuseDisconnectedLogin(Session session, uint console)
         => HasNonConsoleLogin(session, console) && session.Protocol == 0 && session.Station.Length == 0 && session.State == "Disc";
 
     internal static (Session? session, string? error) Select(IEnumerable<Session?>? candidates, string ownerSid, int configuredId,

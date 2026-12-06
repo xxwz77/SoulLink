@@ -64,6 +64,7 @@ namespace SoulLink.Services
         private const int WTSDomainName = 7;
         private const int WTSConnectState = 8;
         private const int WTSClientName = 10;
+        private const int WTSClientDisplay = 15;
         private const int WTSClientProtocolType = 16;
         private const int WTSSessionInfo = 24;
 
@@ -87,6 +88,10 @@ namespace SoulLink.Services
         internal static extern bool WTSDisconnectSession(IntPtr server, int sessionId, bool wait);
 
         internal static (long LogonTime, short Protocol, string Station, string State)? ReadIdentity(int sessionId)
+            => ReadIdentity(sessionId, requireActualDisconnectedState: false);
+
+        internal static (long LogonTime, short Protocol, string Station, string State)? ReadIdentity(
+            int sessionId, bool requireActualDisconnectedState)
         {
             IntPtr info = IntPtr.Zero, protocol = IntPtr.Zero;
             try
@@ -97,7 +102,8 @@ namespace SoulLink.Services
                     protocol == IntPtr.Zero || bytes < sizeof(short)) return null;
                 var session = Marshal.PtrToStructure<SessionInformation>(info);
                 return session.Id == sessionId && session.LogonTime > 0
-                    ? (session.LogonTime, Marshal.ReadInt16(protocol), session.Station, StateText(session.State)) : null;
+                    ? (session.LogonTime, Marshal.ReadInt16(protocol), session.Station,
+                        requireActualDisconnectedState && session.State == 1 ? "Conn" : StateText(session.State)) : null;
             }
             finally
             {
@@ -108,6 +114,21 @@ namespace SoulLink.Services
 
         internal static (string User, string Domain) AccountForSession(int sessionId)
             => (QueryString(sessionId, WTSUserName), QueryString(sessionId, WTSDomainName));
+
+        internal static (int Width, int Height) ReadClientDisplayPixels(int sessionId)
+        {
+            if (sessionId <= 0) return default;
+            IntPtr data = IntPtr.Zero;
+            try
+            {
+                // WTS_CLIENT_DISPLAY starts with two DWORD pixel dimensions.
+                return WTSQuerySessionInformation(IntPtr.Zero, sessionId, WTSClientDisplay, out data, out int bytes)
+                    && data != IntPtr.Zero && bytes >= 3 * sizeof(int)
+                    ? (Marshal.ReadInt32(data), Marshal.ReadInt32(data, sizeof(int)))
+                    : default;
+            }
+            finally { if (data != IntPtr.Zero) WTSFreeMemory(data); }
+        }
 
         internal static bool IsActive(int sessionId)
         {

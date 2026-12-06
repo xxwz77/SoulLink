@@ -595,7 +595,14 @@ namespace SoulLink.Views
             });
         }
 
-        private void RenderDeliveryStatus(AgentDeliveryMode mode, AgentDeliveryStatus status)
+        internal void ApplyBackgroundDeliveryStatus(AgentDeliveryMode mode, AgentDeliveryStatus status)
+        {
+            if (!IsLoaded || !IsVisible || _deliveryBusy || mode != App.Config.Settings.DeliveryMode) return;
+            ++_deliveryCheck;
+            RenderDeliveryStatus(mode, status, notify: false);
+        }
+
+        private void RenderDeliveryStatus(AgentDeliveryMode mode, AgentDeliveryStatus status, bool notify = true)
         {
             var (color, title) = status.Presentation(mode);
             UiBrush.BindColor(EngineDot, GlowDot.ColorProperty, color);
@@ -625,7 +632,7 @@ namespace SoulLink.Views
             _engineAction = action.Run;
             EngineAction.Content = action.Label;
             EngineAction.Visibility = action.Label == null ? Visibility.Collapsed : Visibility.Visible;
-            DeliveryStatusChanged?.Invoke(mode, status);
+            if (notify) DeliveryStatusChanged?.Invoke(mode, status);
         }
 
         private AgentDeliveryMode ApplyDeliveryModeToUi()
@@ -636,9 +643,9 @@ namespace SoulLink.Views
             ManualPanel.Visibility = mode == AgentDeliveryMode.Manual ? Visibility.Visible : Visibility.Collapsed;
             DeliveryModeHint.Text = mode switch
             {
-                AgentDeliveryMode.WindowsService => "首次使用请点击「安装 Windows 服务」，需要时按 Windows 提示授权。SoulLink 以管理员身份运行时，服务会自动投送代理。",
-                AgentDeliveryMode.Manual => "请在目标 Windows 账户中手动运行 SoulLink.Agent.exe。",
-                _ => "沿用 SYSTEM 计划任务投送。检测会核对当前程序实际使用的启动助手和代理版本。",
+                AgentDeliveryMode.WindowsService => "本机账号通过 Windows 服务投送，需要时按 Windows 提示授权。局域网账号在远端启动已配对的代理。",
+                AgentDeliveryMode.Manual => "请在目标本机 Windows 会话运行 SoulLink.Agent.exe。局域网账号在远端启动已配对的代理。",
+                _ => "SoulLink 以管理员身份运行时，通过 SYSTEM 计划任务投送本机账号。局域网账号在远端启动已配对的代理。",
             };
             return mode;
         }
@@ -658,7 +665,12 @@ namespace SoulLink.Views
                 if (!manual) settings.UseBrokerChannel = wanted == AgentDeliveryMode.WindowsService;
                 if (manual != settings.ManualAgentMode)
                     ShowDeliveryResult(await Services.ManualAgentMode.SetEnabledAsync(manual));
-                else ConfigStore.Save(App.Config);
+                else
+                {
+                    ConfigStore.Save(App.Config);
+                    ManualAgentMode.NotifyLocalDeliveryChanged();
+                    AgentSync.RequestRecheck("投送方式已切换");
+                }
                 LogBus.Info("投送方式已切换", ((ComboBoxItem)combo.SelectedItem).Content.ToString() ?? "");
             }
             catch (Exception error)
@@ -679,6 +691,18 @@ namespace SoulLink.Views
         {
             ShowSettingsSection(GeneralTab);
             if (scrollToDelivery) GeneralSettingsScroll.ScrollToTop();
+        }
+
+        internal void ShowLanPairing(string accountId)
+        {
+            ShowSettingsSection(NetworkTab);
+            LanAccount.SelectedItem = (LanAccount.ItemsSource as Account[])?.FirstOrDefault(account => account.Id == accountId);
+            ShowLanStatus();
+            _ = Dispatcher.InvokeAsync(() =>
+            {
+                LanPairingCard.BringIntoView();
+                LanAccount.Focus();
+            }, System.Windows.Threading.DispatcherPriority.Loaded);
         }
 
         private void SettingsSection_Click(object sender, RoutedEventArgs e) =>
@@ -836,10 +860,10 @@ namespace SoulLink.Views
             if (!string.IsNullOrEmpty(settings.LanAgentListenAddress)) LanAddress.Text = settings.LanAgentListenAddress;
             if (string.IsNullOrEmpty(LanPort.Text)) LanPort.Text = settings.LanAgentPort.ToString();
             var selectedId = (LanAccount.SelectedItem as Account)?.Id;
-            // Pairing is an explicit choice of a B account; its Windows name can also exist on A.
-            if (LanAccount.ItemsSource is not Account[] current || !current.SequenceEqual(App.Config.Accounts))
-                LanAccount.ItemsSource = App.Config.Accounts.ToArray();
-            LanAccount.SelectedItem = App.Config.Accounts.FirstOrDefault(a => a.Id == selectedId) ?? App.Config.Accounts.FirstOrDefault();
+            var eligible = AccountScope.Accounts().Where(account => !AccountScope.UsesLocalDelivery(account)).ToArray();
+            if (LanAccount.ItemsSource is not Account[] current || !current.SequenceEqual(eligible))
+                LanAccount.ItemsSource = eligible;
+            LanAccount.SelectedItem = eligible.FirstOrDefault(a => a.Id == selectedId) ?? eligible.FirstOrDefault();
             ShowLanStatus();
         }
 
@@ -863,7 +887,8 @@ namespace SoulLink.Views
             if (LanStatus == null) return;
             var account = LanAccount.SelectedItem as Account;
             LanUnpair.IsEnabled = account?.LanAgentBinding?.Length == 64;
-            LanStatus.Text = account == null ? "请先在远程控制中添加目标账号。"
+            LanExportPairing.IsEnabled = account != null && !RdpSessionOperation.IsLocalHost(account.RdpHost);
+            LanStatus.Text = account == null ? "请先在中控台添加账号并保存其远端 RDP 地址。"
                 : account.LanAgentBinding == "revoked" ? "配对已解除。重新导出配对文件后可恢复此远端账号。"
                 : !LanUnpair.IsEnabled ? "此账号尚未配对。"
                 : LanAgentHost.ListenFailure.Length > 0 ? "A 的局域网监听失败：" + LanAgentHost.ListenFailure
@@ -881,6 +906,9 @@ namespace SoulLink.Views
             try
             {
                 if (LanAccount.SelectedItem is not Account account) throw new ArgumentException("请选择 B 的目标账号。");
+                if (!App.Config.Accounts.Contains(account) || !AccountScope.IsAllowed(account) ||
+                    RdpSessionOperation.IsLocalHost(account.RdpHost))
+                    throw new ArgumentException("请先在中控台保存此账号的远端 RDP 地址。");
                 if (!int.TryParse(LanPort.Text, out var port)) throw new ArgumentException("请输入有效的监听端口。");
                 if (account.LanAgentBinding?.Length == 64 && !Dialogs.Confirm("重新配对会使这个账号原来的配对文件失效。继续吗？", "重新配对", true)) return;
                 var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "选择已复制的手动代理文件夹，保存此账号的局域网配对文件" };

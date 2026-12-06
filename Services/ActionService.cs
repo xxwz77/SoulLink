@@ -511,7 +511,11 @@ namespace SoulLink.Services
             }
             if (!QuickActionPlan.IsAuthorized(authorize)) return ExecResult.Fail(QuickActionPlan.AuthorizationChangedMessage);
 
-            if (cfg.Accounts.FirstOrDefault(a => a?.Id == action.AccountId) is { LanAgentBinding.Length: > 0 } remote)
+            var targetAccount = primary ? null : cfg.Accounts.FirstOrDefault(a => a?.Id == action.AccountId);
+            if (targetAccount != null && !AccountScope.UsesLocalDelivery(targetAccount) && !AccountScope.IsLanAgentPaired(targetAccount))
+                return ExecResult.Fail("此账号的 RDP 地址在远端。请从中控台账号配置中的「配对局域网代理」完成配对，并在远端启动代理。");
+
+            if (targetAccount is { LanAgentBinding.Length: > 0 } remote)
             {
                 if (!AccountScope.IsAllowed(remote, cfg)) return ExecResult.Fail("目标账号未授权。");
                 if (runBatch || workingDirectory.Length > 0)

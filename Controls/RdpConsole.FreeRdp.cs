@@ -20,11 +20,14 @@ public sealed partial class RdpConsole
     private CancellationTokenSource? _freeRdpConnect;
     private Task _freeRdpClose = Task.CompletedTask;
     private bool _freeRdpHostFullScreen;
+    private bool _freeRdpHasCodecPreferences;
 
     internal bool UsesFreeRdp => _freeRdp != null;
     internal bool ClosingFreeRdp => !_freeRdpClose.IsCompleted;
     internal int FreeRdpEffectiveState => _freeRdp?.EffectiveState ?? 0;
     internal bool FreeRdpHasPresentedFrame => _freeRdp?.HasPresentedFrame == true;
+    internal bool FreeRdpHasCodecPreferences => _freeRdp != null && _freeRdpHasCodecPreferences;
+    internal string? FreeRdpReceivedGraphicsCodecs => _freeRdp?.ReceivedGraphicsCodecs;
     internal double? FreeRdpPresentedFramesPerSecond => _freeRdp?.PresentedFramesPerSecond;
     internal bool FreeRdpRequestsHardwareDecode => _freeRdp?.HardwareDecodeRequested == true;
     internal bool FreeRdpHasHardwareDecode => _freeRdp?.HardwareDecodeConfirmed == true;
@@ -135,8 +138,12 @@ public sealed partial class RdpConsole
 
     private bool FreeRdpHasKeyboardFocus()
     {
-        if (!FreeRdpCanReceiveFocus || _freeRdp is not { InputWindow: var inputWindow } || inputWindow == 0
-            || System.Windows.Window.GetWindow(this) is not { } window) return false;
+        // The embedded SDL window can own native focus even when WPF reports its window as inactive.
+        if (_disposed || !IsVisible || !_host.IsVisible || _hostDisabled || ShieldLocked
+            || _freeRdp is not { InputWindow: var inputWindow } || inputWindow == 0
+            || System.Windows.Window.GetWindow(this) is not
+                { IsVisible: true, WindowState: not System.Windows.WindowState.Minimized } window)
+            return false;
         var owner = new System.Windows.Interop.WindowInteropHelper(window).Handle;
         return new HotkeyWindows(owner, inputWindow).HasFocus(requireKeyboardFocus: true);
     }
@@ -174,18 +181,21 @@ public sealed partial class RdpConsole
     }
 
     private async Task<(bool ok, string message)> ConnectFreeRdpAsync(Account account, AppSettings settings, int sessionId,
-        ModuleMessaging.RdpTarget requestedTarget, Func<bool>? authorize, RdpSessionOperation.Session? expectedSession)
+        ModuleMessaging.RdpTarget requestedTarget, Func<bool>? authorize, RdpSessionOperation.Session? expectedSession,
+        CancellationToken reconnectToken)
     {
         if (_disposed) return (false, "画面已关闭。");
         if (_freeRdpConnect != null) return (false, "FreeRDP 正在连接。");
         var feature = ExperimentalModule.RenderFeature;
         if (feature == null) return (false, ExperimentalModule.FreeRdpUnavailableReason);
+        var graphicsCodecMode = feature.HasCodecPreferences ? account.EffectiveRdpGraphicsCodecMode : RdpGraphicsCodecMode.Automatic;
 
         WorkingSetTrim.DeferFor(TimeSpan.FromSeconds(45));
         var elapsed = Stopwatch.StartNew();
-        var lifetime = new CancellationTokenSource();
+        var lifetime = CancellationTokenSource.CreateLinkedTokenSource(reconnectToken);
         _freeRdpConnect = lifetime;
         IExperimentalRdpRenderClient? client = null;
+        var reconnectLogin = reconnectToken.CanBeCanceled ? expectedSession : null;
         bool keepClient = false;
         string? passwordCipher = account.PasswordCipher;
         bool ConfigurationMatches() => !_disposed && account.PasswordCipher == passwordCipher
@@ -197,7 +207,7 @@ public sealed partial class RdpConsole
         {
             lifetime.Token.ThrowIfCancellationRequested();
             RdpSessionOperation.Session? disconnectTarget = null;
-            if (account.RdpAutoDisconnect && sessionId > 0)
+            if (reconnectLogin == null && account.RdpAutoDisconnect && sessionId > 0)
             {
                 var target = RdpSessionOperation.FindConnectionTarget(requestedTarget.User, requestedTarget.Login,
                     requestedTarget.SessionId, sessionId, expectedSession);
@@ -221,7 +231,10 @@ public sealed partial class RdpConsole
 
             long preparationMilliseconds = elapsed.ElapsedMilliseconds;
             client = feature.CreateRenderClient();
-            bool hardwareDecode = account.RdpH264HardwareDecode && feature.HasHardwareDecodeClient;
+            bool HardwareDecodeSelected() => account.RdpH264HardwareDecode && feature.HasHardwareDecodeClient
+                && graphicsCodecMode != RdpGraphicsCodecMode.NonAvc;
+            bool hardwareDecode = HardwareDecodeSelected();
+            _freeRdpHasCodecPreferences = feature.HasCodecPreferences;
             _freeRdp = client;
             client.SetHostFullScreen(_freeRdpHostFullScreen);
             client.StateChanged += OnFreeRdpStateChanged;
@@ -237,6 +250,7 @@ public sealed partial class RdpConsole
             System.Windows.Input.InputMethod.SetIsInputMethodEnabled(_host, false);
 
             Account = account;
+            _verifiedConnectedLogin = null;
             CurrentSessionId = sessionId;
             System.Threading.Interlocked.Increment(ref _connectionGeneration);
             SetStatus("正在连接 FreeRDP …");
@@ -253,6 +267,12 @@ public sealed partial class RdpConsole
                 ApplicationLog.Write("RDP", "FreeRDP 会话准备 · " + message, account.UserName);
                 if (!prepared) return (false, message);
             }
+            if (reconnectLogin != null)
+            {
+                var ready = await CheckReconnectAsync(requestedTarget, reconnectLogin,
+                    RdpReconnectSession.Stage.Disconnected, ConfigurationMatches, lifetime.Token);
+                if (ready.Session == null) return (false, ready.Refusal ?? RdpReconnectSession.Cancelled);
+            }
             int width = account.RdpWidth > 0 ? account.RdpWidth : settings.RdpWidth;
             int height = account.RdpHeight > 0 ? account.RdpHeight : settings.RdpHeight;
             int depth = account.RdpColorDepth > 0 ? account.RdpColorDepth : settings.RdpColorDepth;
@@ -261,19 +281,32 @@ public sealed partial class RdpConsole
                 Math.Clamp(width > 0 ? width : 1280, 200, 8192),
                 Math.Clamp(height > 0 ? height : 720, 200, 8192),
                 depth is 8 or 15 or 16 or 24 or 32 ? depth : 32,
-                panel.Handle) { HardwareDecode = hardwareDecode };
+                panel.Handle) { HardwareDecode = hardwareDecode, GraphicsCodecMode = graphicsCodecMode };
             ApplicationLog.Write("RDP", $"FreeRDP 宿主已准备 · 地址和凭据 {preparationMilliseconds} ms · 初始化视口 {elapsed.ElapsedMilliseconds - preparationMilliseconds} ms", account.UserName);
             bool connected = await client.ConnectAsync(connection, lifetime.Token);
             if (!connected || !ReferenceEquals(client, _freeRdp) || !ConfigurationMatches()
-                || (account.RdpH264HardwareDecode && feature.HasHardwareDecodeClient) != hardwareDecode)
+                || HardwareDecodeSelected() != hardwareDecode)
             {
                 bool unconfirmedHardware = !connected && hardwareDecode && !client.HardwareDecodeConfirmed;
                 if (unconfirmedHardware) return (false, "未确认 H.264 硬解。可检查 RDP 日志，或关闭硬解后重新连接。");
                 return (false, "FreeRDP 没有完成连接，请检查账号配置后重连。");
             }
 
-            var state = AccountStateCenter.Get(account.Id);
-            if (state is { HasSession: true, SessionState: "Active" }) CurrentSessionId = state.SessionId;
+            if (reconnectLogin != null)
+            {
+                var verified = await CheckReconnectAsync(requestedTarget, reconnectLogin,
+                    RdpReconnectSession.Stage.Active, () => ConfigurationMatches()
+                        && ReferenceEquals(client, _freeRdp) && client.EffectiveState > 0, lifetime.Token);
+                if (verified.Session == null) return (false, verified.Refusal ?? RdpReconnectSession.Cancelled);
+                _verifiedConnectedLogin = verified.Session;
+                CurrentSessionId = verified.Session.Id;
+                LogReconnectSuccess(account, verified.Session);
+            }
+            else
+            {
+                var state = AccountStateCenter.Get(account.Id);
+                if (state is { HasSession: true, SessionState: "Active" }) CurrentSessionId = state.SessionId;
+            }
             _connectedTarget = requestedTarget;
             AttachOwnerWindow();
             UpdateHotkeyWindows();
@@ -307,6 +340,7 @@ public sealed partial class RdpConsole
 
     private void OnFreeRdpStateChanged()
     {
+        UpdateHotkeyWindows();
         FreeRdpStateChanged?.Invoke(this);
         if (FreeRdpEffectiveState == 0 && _freeRdpConnect == null)
         {
@@ -321,6 +355,8 @@ public sealed partial class RdpConsole
         if (_freeRdp is not { } client) return _freeRdpConnect != null;
 
         _freeRdp = null;
+        _freeRdpHasCodecPreferences = false;
+        _verifiedConnectedLogin = null;
         UpdateHotkeyWindows();
         _connectedTarget = null;
         System.Threading.Interlocked.Increment(ref _connectionGeneration);

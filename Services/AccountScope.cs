@@ -19,8 +19,11 @@ namespace SoulLink.Services
 
         internal static bool IsLanAgentPaired(Account? account) => !string.IsNullOrEmpty(account?.LanAgentBinding);
 
+        internal static bool UsesLocalDelivery(Account? account) => account != null
+            && RdpSessionOperation.UsesLocalSession(account.RdpHost, IsLanAgentPaired(account));
+
         public static bool IsPrimaryUser(Account account, AppConfig? cfg = null)
-            => !IsLanAgentPaired(account) && IsPrimaryUser(account.UserName, cfg);
+            => UsesLocalDelivery(account) && IsPrimaryUser(account.UserName, cfg);
 
         public static bool Allows(string userName, AppConfig? cfg = null)
             => !OnlyAutomationAccounts(cfg) || !IsPrimaryUser(userName, cfg);
@@ -35,6 +38,6 @@ namespace SoulLink.Services
             => (sessions ?? Enumerable.Empty<SessionInfo>()).Where(s => s != null && Allows(s.UserName,cfg)).ToList();
 
         public static bool IsAllowed(Account? account, AppConfig? cfg = null)
-            => account != null && (IsLanAgentPaired(account) || Allows(account.UserName, cfg));
+            => account != null && (!OnlyAutomationAccounts(cfg) || !IsPrimaryUser(account, cfg));
     }
 }

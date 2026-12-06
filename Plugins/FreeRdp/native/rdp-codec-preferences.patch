@@ -1,0 +1,415 @@
+--- a/channels/rdpgfx/client/rdpgfx_main.c
++++ b/channels/rdpgfx/client/rdpgfx_main.c
+@@ -22,6 +22,8 @@
+  */
+ 
+ #include <freerdp/config.h>
++
++#include <stdio.h>
+ 
+ #include <winpr/assert.h>
+ #include <winpr/cast.h>
+@@ -47,8 +49,6 @@
+ 
+ #define GFXTAG CHANNELS_TAG("rdpgfx.client")
+ 
+-#define RDPGFX_NUMBER_CAPSETS 0x100
+-
+ typedef struct
+ {
+ 	uint64_t cntGfxCodecID[RDPGFX_CODECID_MAX];
+@@ -288,6 +288,10 @@
+ 	if (!gfx || !gfx->base.listener_callback)
+ 		return ERROR_BAD_ARGUMENTS;
+ 
++	if (pdu->capsSetCount > ARRAYSIZE(gfx->advertisedCaps))
++		return ERROR_INVALID_DATA;
++	gfx->advertisedCapsCount = pdu->capsSetCount;
++	memcpy(gfx->advertisedCaps, pdu->capsSets, pdu->capsSetCount * sizeof(RDPGFX_CAPSET));
+ 	memset(gfx->allowedCodecs, FALSE, sizeof(gfx->allowedCodecs));
+ 
+ 	GENERIC_CHANNEL_CALLBACK* callback = gfx->base.listener_callback->channel_callback;
+@@ -345,6 +349,13 @@
+ static BOOL rdpgfx_is_capability_filtered(RDPGFX_PLUGIN* gfx, UINT32 caps)
+ {
+ 	WINPR_ASSERT(gfx);
++	if (gfx->codecMode == SOULLINK_RDP_CODEC_AVC420 &&
++	    (caps != RDPGFX_CAPVERSION_8) && (caps != RDPGFX_CAPVERSION_81))
++		return TRUE;
++	/* 10.1 has no AVC or cache flags. The explicit preferences use 10.3+ for AVC444v2. */
++	if (gfx->codecMode != SOULLINK_RDP_CODEC_AUTO && caps == RDPGFX_CAPVERSION_101)
++		return TRUE;
++
+ 	const UINT32 filter =
+ 	    freerdp_settings_get_uint32(gfx->rdpcontext->settings, FreeRDP_GfxCapsFilter);
+ 	const UINT32 capList[] = {
+@@ -413,6 +424,20 @@
+ }
+ #endif
+ 
++static SOULLINK_RDP_CODEC_MODE rdpgfx_read_codec_mode(void)
++{
++	const char* mode = getenv("SOULLINK_RDP_CODEC_MODE");
++	if (!mode)
++		return SOULLINK_RDP_CODEC_AUTO;
++	if (strcmp(mode, "avc420") == 0)
++		return SOULLINK_RDP_CODEC_AVC420;
++	if (strcmp(mode, "avc444") == 0)
++		return SOULLINK_RDP_CODEC_AVC444;
++	if (strcmp(mode, "nonavc") == 0)
++		return SOULLINK_RDP_CODEC_NON_AVC;
++	return SOULLINK_RDP_CODEC_AUTO;
++}
++
+ /**
+  * Function description
+  *
+@@ -435,6 +460,7 @@
+ 	if (!context)
+ 		return ERROR_BAD_CONFIGURATION;
+ 
++	gfx->codecMode = rdpgfx_read_codec_mode();
+ 	RDPGFX_CAPS_ADVERTISE_PDU pdu = { .capsSetCount = 0, .capsSets = capsSets };
+ 
+ 	if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_8))
+@@ -472,7 +498,8 @@
+ 		if (freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxSmallCache))
+ 			capsSet->flags |= RDPGFX_CAPS_FLAG_SMALL_CACHE;
+ 
+-		if (freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxH264) &&
++		if ((gfx->codecMode != SOULLINK_RDP_CODEC_NON_AVC) &&
++		    freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxH264) &&
+ 		    freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_AVC420, FALSE))
+ 			capsSet->flags |= RDPGFX_CAPS_FLAG_AVC420_ENABLED;
+ 
+@@ -498,6 +525,9 @@
+ 			caps10Flags |= RDPGFX_CAPS_FLAG_AVC_DISABLED;
+ 	}
+ 
++	if (gfx->codecMode == SOULLINK_RDP_CODEC_NON_AVC)
++		caps10Flags |= RDPGFX_CAPS_FLAG_AVC_DISABLED;
++
+ 	if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_10))
+ 	{
+ 		RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
+@@ -528,11 +558,10 @@
+ 		capsSet->flags = caps10Flags;
+ 	}
+ 
+-	if (freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxThinClient))
+-	{
+-		if ((caps10Flags & RDPGFX_CAPS_FLAG_AVC_DISABLED) == 0)
+-			caps10Flags |= RDPGFX_CAPS_FLAG_AVC_THINCLIENT;
+-	}
++	if (((caps10Flags & RDPGFX_CAPS_FLAG_AVC_DISABLED) == 0) &&
++	    ((gfx->codecMode == SOULLINK_RDP_CODEC_AVC444) ||
++	     freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxThinClient)))
++		caps10Flags |= RDPGFX_CAPS_FLAG_AVC_THINCLIENT;
+ 
+ 	if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_103))
+ 	{
+@@ -719,6 +748,35 @@
+ 	return IFCALLRESULT(ERROR_BAD_CONFIGURATION, context->CapsAdvertise, context, &pdu);
+ }
+ 
++static void rdpgfx_observe_caps(const RDPGFX_CAPSET* caps, BOOL accepted)
++{
++	fprintf(stderr, "SOULLINK_RDP_GFX caps=0x%08" PRIX32 " flags=0x%08" PRIX32
++	                " accepted=%u\n", caps->version, caps->flags, accepted ? 1u : 0u);
++	fflush(stderr);
++}
++
++static BOOL rdpgfx_accept_confirmed_caps(const RDPGFX_PLUGIN* gfx, const RDPGFX_CAPSET* confirmed)
++{
++	if (gfx->codecMode == SOULLINK_RDP_CODEC_AUTO)
++		return TRUE;
++
++	for (UINT16 index = 0; index < gfx->advertisedCapsCount; index++)
++	{
++		const RDPGFX_CAPSET* advertised = &gfx->advertisedCaps[index];
++		if (advertised->version != confirmed->version)
++			continue;
++
++		if (confirmed->version == RDPGFX_CAPVERSION_81)
++			return !(confirmed->flags & RDPGFX_CAPS_FLAG_AVC420_ENABLED) ||
++			       (advertised->flags & RDPGFX_CAPS_FLAG_AVC420_ENABLED);
++		if (confirmed->version >= RDPGFX_CAPVERSION_10)
++			return (confirmed->flags & RDPGFX_CAPS_FLAG_AVC_DISABLED) ||
++			       !(advertised->flags & RDPGFX_CAPS_FLAG_AVC_DISABLED);
++		return TRUE;
++	}
++	return FALSE;
++}
++
+ /**
+  * Function description
+  *
+@@ -741,6 +799,11 @@
+ 	Stream_Read_UINT32(s, capsSet.version); /* version (4 bytes) */
+ 	Stream_Read_UINT32(s, capsSet.length);  /* capsDataLength (4 bytes) */
+ 	Stream_Read_UINT32(s, capsSet.flags);   /* capsData (4 bytes) */
++	if (!rdpgfx_accept_confirmed_caps(gfx, &capsSet))
++	{
++		rdpgfx_observe_caps(&capsSet, FALSE);
++		return ERROR_INVALID_DATA;
++	}
+ 	gfx->TotalDecodedFrames = 0;
+ 	gfx->ConnectionCaps = capsSet;
+ 	if (context)
+@@ -758,7 +821,10 @@
+ 	    freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxSmallCache);
+ 	const BOOL thinclient =
+ 	    freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxThinClient);
+-	if (smallcache || thinclient)
++	/* RDPGFX 10.3 constrains the cache to 16 MB by version alone. */
++	const BOOL mandatorySmallCache = (gfx->codecMode != SOULLINK_RDP_CODEC_AUTO) &&
++	                                 (capsSet.version == RDPGFX_CAPVERSION_103);
++	if ((smallcache || thinclient) && !mandatorySmallCache)
+ 	{
+ 		if ((capsSet.flags & (RDPGFX_CAPS_FLAG_SMALL_CACHE | RDPGFX_CAPS_FLAG_AVC_THINCLIENT)) == 0)
+ 		{
+@@ -768,7 +834,8 @@
+ 			           "got version: %s [0x%08" PRIX32 "] flags: %s. aborting.",
+ 			           smallcache ? "true" : "false", thinclient ? "true" : "false",
+ 			           rdpgfx_caps_version_str(capsSet.version), capsSet.version,
+-			           rdpgfx_caps_flags_str(capsSet.flags, buffer, sizeof(buffer)));
++		           rdpgfx_caps_flags_str(capsSet.flags, buffer, sizeof(buffer)));
++			rdpgfx_observe_caps(&capsSet, FALSE);
+ 			return ERROR_INVALID_DATA;
+ 		}
+ 	}
+@@ -839,9 +906,14 @@
+ #endif
+ 
+ 	if (!context)
++	{
++		rdpgfx_observe_caps(&capsSet, FALSE);
+ 		return ERROR_BAD_CONFIGURATION;
+-
+-	return IFCALLRESULT(CHANNEL_RC_OK, context->CapsConfirm, context, &pdu);
++	}
++
++	const UINT status = IFCALLRESULT(CHANNEL_RC_OK, context->CapsConfirm, context, &pdu);
++	rdpgfx_observe_caps(&capsSet, status == CHANNEL_RC_OK);
++	return status;
+ }
+ 
+ /**
+@@ -1754,6 +1826,37 @@
+ 	}
+ }
+ 
++WINPR_ATTR_NODISCARD
++static BOOL checkSurfaceCommand(const RDPGFX_PLUGIN* gfx, const RDPGFX_SURFACE_COMMAND* cmd);
++
++static void rdpgfx_observe_codec(RDPGFX_PLUGIN* gfx, UINT16 codec, BOOL accepted)
++{
++	if (codec < ARRAYSIZE(gfx->observedCodecs))
++	{
++		const BYTE result = accepted ? 1u : 2u;
++		if (gfx->observedCodecs[codec] & result)
++			return;
++		gfx->observedCodecs[codec] |= result;
++	}
++	else
++	{
++		if (gfx->observedUnknownCodec)
++			return;
++		gfx->observedUnknownCodec = TRUE;
++	}
++	fprintf(stderr, "SOULLINK_RDP_GFX codec=0x%04" PRIX16 " accepted=%u\n",
++	        codec, accepted ? 1u : 0u);
++	fflush(stderr);
++}
++
++static void rdpgfx_reset_codec_diagnostics(RDPGFX_PLUGIN* gfx)
++{
++	memset(gfx->observedCodecs, 0, sizeof(gfx->observedCodecs));
++	gfx->observedUnknownCodec = FALSE;
++	fputs("SOULLINK_RDP_GFX reset\n", stderr);
++	fflush(stderr);
++}
++
+ /**
+  * Function description
+  *
+@@ -1840,6 +1943,11 @@
+ 		           "RecvWireToSurface1Pdu bottom=%" PRIu32 " < top=%" PRIu32, cmd.bottom, cmd.top);
+ 		return ERROR_INVALID_DATA;
+ 	}
++
++	const BOOL accepted = checkSurfaceCommand(gfx, &cmd);
++	rdpgfx_observe_codec(gfx, pdu.codecId, accepted);
++	if (!accepted)
++		return CHANNEL_RC_NULL_DATA;
+ 
+ 	if ((error = rdpgfx_decode(gfx, &cmd)))
+ 		WLog_Print(gfx->base.log, WLOG_ERROR, "rdpgfx_decode failed with error %" PRIu32 "!",
+@@ -1900,9 +2008,6 @@
+ 	if (!context)
+ 		return CHANNEL_RC_OK;
+ 
+-	if (!checkSurfaceCommand(gfx, cmd))
+-		return CHANNEL_RC_NULL_DATA;
+-
+ 	const UINT error = IFCALLRESULT(CHANNEL_RC_OK, context->SurfaceCommand, context, cmd);
+ 
+ 	if (error)
+@@ -1968,8 +2073,13 @@
+ 	cmd.data = pdu.bitmapData;
+ 	cmd.extra = nullptr;
+ 
+-	if (cmd.codecId != RDPGFX_CODECID_CAPROGRESSIVE)
+-		return ERROR_INVALID_DATA;
++	const BOOL progressive = cmd.codecId == RDPGFX_CODECID_CAPROGRESSIVE;
++	const BOOL accepted = progressive && checkSurfaceCommand(gfx, &cmd);
++	rdpgfx_observe_codec(gfx, pdu.codecId, accepted);
++	if (!progressive)
++		return ERROR_INVALID_DATA;
++	if (!accepted)
++		return CHANNEL_RC_NULL_DATA;
+ 
+ 	return logSurfaceCommand(gfx, &cmd);
+ }
+@@ -2799,6 +2909,7 @@
+ 	UINT error = CHANNEL_RC_OK;
+ 	BOOL do_caps_advertise = TRUE;
+ 
++	rdpgfx_reset_codec_diagnostics(gfx);
+ 	gfx->sendFrameAcks = TRUE;
+ 
+ 	if (context)
+@@ -2858,6 +2969,7 @@
+ 
+ 	RdpgfxClientContext* context = gfx->context;
+ 
++	rdpgfx_reset_codec_diagnostics(gfx);
+ 	WLog_Print(gfx->base.log, WLOG_DEBUG, "OnClose");
+ 	error = rdpgfx_save_persistent_cache(gfx);
+ 
+--- a/channels/rdpgfx/client/rdpgfx_main.h
++++ b/channels/rdpgfx/client/rdpgfx_main.h
+@@ -34,6 +34,16 @@
+ #include <freerdp/cache/persistent.h>
+ #include <freerdp/freerdp.h>
+ 
++#define RDPGFX_NUMBER_CAPSETS 0x100
++
++typedef enum
++{
++	SOULLINK_RDP_CODEC_AUTO,
++	SOULLINK_RDP_CODEC_AVC420,
++	SOULLINK_RDP_CODEC_AVC444,
++	SOULLINK_RDP_CODEC_NON_AVC
++} SOULLINK_RDP_CODEC_MODE;
++
+ typedef struct
+ {
+ 	GENERIC_DYNVC_PLUGIN base;
+@@ -56,6 +66,11 @@
+ 	RDPGFX_CAPSET ConnectionCaps;
+ 	RdpgfxClientContext* context;
+ 	BOOL allowedCodecs[RDPGFX_CODECID_MAX + 1];
++	SOULLINK_RDP_CODEC_MODE codecMode;
++	RDPGFX_CAPSET advertisedCaps[RDPGFX_NUMBER_CAPSETS];
++	UINT16 advertisedCapsCount;
++	BYTE observedCodecs[RDPGFX_CODECID_MAX + 1];
++	BOOL observedUnknownCodec;
+ } RDPGFX_PLUGIN;
+ 
+ FREERDP_LOCAL UINT logSurfaceCommand(RDPGFX_PLUGIN* gfx, const RDPGFX_SURFACE_COMMAND* cmd);
+--- a/channels/rdpgfx/client/rdpgfx_codec.c
++++ b/channels/rdpgfx/client/rdpgfx_codec.c
+@@ -21,6 +21,8 @@
+ 
+ #include <freerdp/config.h>
+ 
++#include <stdio.h>
++
+ #include <winpr/crt.h>
+ #include <winpr/stream.h>
+ #include <freerdp/log.h>
+@@ -30,12 +32,20 @@
+ 
+ #include "rdpgfx_codec.h"
+ 
++static void rdpgfx_report_h264_meta_error(const char* reason, UINT32 regions, wStream* s,
++                                         size_t required)
++{
++	fprintf(stderr, "SOULLINK_RDP_GFX_META error=%s regions=%" PRIu32 " remaining=%zu required=%zu\n",
++	        reason, regions, Stream_GetRemainingLength(s), required);
++	fflush(stderr);
++}
++
+ /**
+  * Function description
+  *
+  * @return 0 on success, otherwise a Win32 error code
+  */
+-static UINT rdpgfx_read_h264_metablock(WINPR_ATTR_UNUSED RDPGFX_PLUGIN* gfx, wStream* s,
++static UINT rdpgfx_read_h264_metablock(RDPGFX_PLUGIN* gfx, wStream* s,
+                                        RDPGFX_H264_METABLOCK* meta)
+ {
+ 	RDPGFX_H264_QUANT_QUALITY* quantQualityVal = nullptr;
+@@ -44,7 +54,10 @@
+ 	meta->quantQualityVals = nullptr;
+ 
+ 	if (!Stream_CheckAndLogRequiredLengthWLog(gfx->base.log, s, 4))
+-		goto error_out;
++	{
++		rdpgfx_report_h264_meta_error("header", 0, s, 4);
++		goto error_out;
++	}
+ 
+ 	Stream_Read_UINT32(s, meta->numRegionRects); /* numRegionRects (4 bytes) */
+ 
+@@ -53,15 +66,22 @@
+ 		WLog_Print(gfx->base.log, WLOG_ERROR,
+ 		           "Unusually high number of RDPGFX_H264_METABLOCK::numRegionRects %" PRIu32,
+ 		           meta->numRegionRects);
++		rdpgfx_report_h264_meta_error("count", meta->numRegionRects, s, 0);
+ 		goto error_out;
+ 	}
+ 	if (!Stream_CheckAndLogRequiredLengthOfSizeWLog(gfx->base.log, s, meta->numRegionRects, 8ull))
+-		goto error_out;
++	{
++		rdpgfx_report_h264_meta_error("rectangles", meta->numRegionRects, s,
++		                             (size_t)meta->numRegionRects * 8u);
++		goto error_out;
++	}
+ 
+ 	meta->regionRects = (RECTANGLE_16*)calloc(meta->numRegionRects, sizeof(RECTANGLE_16));
+ 
+ 	if (!meta->regionRects)
+ 	{
++		rdpgfx_report_h264_meta_error("allocate_rectangles", meta->numRegionRects, s,
++		                             (size_t)meta->numRegionRects * sizeof(RECTANGLE_16));
+ 		WLog_Print(gfx->base.log, WLOG_ERROR, "malloc failed!");
+ 		error = CHANNEL_RC_NO_MEMORY;
+ 		goto error_out;
+@@ -72,6 +92,8 @@
+ 
+ 	if (!meta->quantQualityVals)
+ 	{
++		rdpgfx_report_h264_meta_error("allocate_quantizers", meta->numRegionRects, s,
++		                             (size_t)meta->numRegionRects * sizeof(RDPGFX_H264_QUANT_QUALITY));
+ 		WLog_Print(gfx->base.log, WLOG_ERROR, "malloc failed!");
+ 		error = CHANNEL_RC_NO_MEMORY;
+ 		goto error_out;
+@@ -88,6 +110,7 @@
+ 		{
+ 			WLog_Print(gfx->base.log, WLOG_ERROR,
+ 			           "rdpgfx_read_rect16 failed with error %" PRIu32 "!", error);
++			rdpgfx_report_h264_meta_error("rectangle", meta->numRegionRects, s, 8);
+ 			goto error_out;
+ 		}
+ 
+@@ -99,6 +122,8 @@
+ 
+ 	if (!Stream_CheckAndLogRequiredLengthOfSizeWLog(gfx->base.log, s, meta->numRegionRects, 2ull))
+ 	{
++		rdpgfx_report_h264_meta_error("quantizers", meta->numRegionRects, s,
++		                             (size_t)meta->numRegionRects * 2u);
+ 		error = ERROR_INVALID_DATA;
+ 		goto error_out;
+ 	}

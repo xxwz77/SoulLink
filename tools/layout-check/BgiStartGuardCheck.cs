@@ -83,6 +83,10 @@ public static class BgiStartGuardCheck
   }
   var wrongSession = await BgiStartGuard.BeforeStartAsync(-1, exe, default, ports);
   Check(!wrongSession.Ok && steps.Count == 0, "未知会话不能进入清场");
+  var exitedBeforeSend = await BgiTaskPreparer.SendStopHotkeyAsync(2, int.MaxValue, "F12", default, () => false);
+  Check(!exitedBeforeSend.Sent, "发送前进程已退出时不回报已发送停止键");
+  var noWindow = await BgiTaskPreparer.SendStopHotkeyAsync(2, int.MaxValue, "F12", default, () => true);
+  Check(!noWindow.Sent, "没有目标窗口时不回报窗口消息发送成功");
   Console.WriteLine(fails==0?"ALL PASSED":"FAILURES="+fails);return fails;
  }
 }

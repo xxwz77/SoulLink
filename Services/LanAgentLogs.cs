@@ -25,8 +25,8 @@ internal static class LanAgentLogs
 
     internal static string RecordAccount(string accountId) => "lan:" + accountId.ToUpperInvariant();
 
-    internal static string RecordAccountFor(Account account) => AccountScope.IsLanAgentPaired(account)
-        ? RecordAccount(account.Id) : account.UserName;
+    internal static string RecordAccountFor(Account account) => AccountScope.UsesLocalDelivery(account)
+        ? account.UserName : RecordAccount(account.Id);
 
     private sealed class AccountCache(string directory)
     {

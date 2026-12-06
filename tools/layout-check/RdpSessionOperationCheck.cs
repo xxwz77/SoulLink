@@ -158,6 +158,57 @@ restarted = await RdpSessionOperation.RestartLocalAsync(expected, () => true, Co
 Check(!restarted.ok && restarted.reason.Contains("尚未确认") && stages.SequenceEqual(["logoff complete", "connect"]),
     "an RDP socket connection without a new login of the same Windows owner is not restart success");
 
+var capture = RdpReconnectSession.Stage.Capture;
+var waitDisconnect = RdpReconnectSession.Stage.Disconnected;
+var verifyActive = RdpReconnectSession.Stage.Active;
+RdpReconnectSession.Review Reconnect(IEnumerable<RdpSessionOperation.Session?>? candidates,
+    RdpReconnectSession.Stage stage, uint console = consoleId)
+    => RdpReconnectSession.Evaluate(candidates, expectedSid, expected.Id, console, stage,
+        stage == capture ? null : expected);
+
+Check(Reconnect([expected, otherUser], capture).Session == expected,
+    "reconnect captures the unique original SID and session even among other confirmed Windows users");
+Check(Reconnect([detached], waitDisconnect).Session == detached
+    && Reconnect([expected], waitDisconnect) == default
+    && Reconnect([expected with { State = "Conn" }], waitDisconnect) == default,
+    "the original must reach actual WTSDisconnected, allowing cleared RDP metadata but not WTSConnected");
+Check(Reconnect([expected], verifyActive).Session == expected
+    && Reconnect([detached], verifyActive) == default,
+    "only the original active Windows login can confirm successful reconnect");
+Check(Reconnect([expected, expected with { Id = 12 }], capture).Refusal != null
+    && Reconnect([expected, expected with { Id = 12 }], waitDisconnect).Refusal != null,
+    "even a configured session ID cannot choose between several logins of the same SID");
+Check(Reconnect([expected], capture, (uint)expected.Id).Refusal != null
+    && Reconnect([expected with { Station = "Console" }], capture).Refusal != null
+    && Reconnect([expected], capture, uint.MaxValue).Refusal != null,
+    "console by ID, console by station and unknown physical console all fail closed");
+Check(Reconnect([], waitDisconnect).Refusal != null
+    && Reconnect([detached with { LogonTime = detached.LogonTime + 1 }], waitDisconnect).Refusal != null
+    && Reconnect([detached with { Id = 12 }], waitDisconnect).Refusal != null
+    && Reconnect([detached with { OwnerSid = anotherSid }], waitDisconnect).Refusal != null,
+    "a vanished original login, reused ID, switched ID or changed SID prevents opening a replacement");
+Check(Reconnect(null, waitDisconnect) == default && Reconnect([detached, null], waitDisconnect) == default,
+    "missing query data or a temporarily unverified candidate remains pending");
+
+int samples = 0;
+var reviewed = await RdpReconnectSession.WaitAsync(
+    () => Reconnect([Interlocked.Increment(ref samples) == 1 ? expected : detached], waitDisconnect),
+    () => true, "timeout", CancellationToken.None, TimeSpan.FromSeconds(1));
+Check(reviewed.Session == detached && samples == 2, "short recheck tolerates the original transport closing");
+reviewed = await RdpReconnectSession.WaitAsync(() => default, () => true,
+    "fixture timeout", CancellationToken.None, TimeSpan.FromMilliseconds(40));
+Check(reviewed.Refusal == "fixture timeout", "a pending login is refused after the bounded deadline");
+using (var revoked = new CancellationTokenSource())
+{
+    reviewed = await RdpReconnectSession.WaitAsync(() =>
+    {
+        revoked.Cancel();
+        return new(detached);
+    }, () => true, "timeout", revoked.Token);
+    Check(reviewed.Session == null && reviewed.Refusal == RdpReconnectSession.Cancelled,
+        "cancellation racing a successful Windows check wins and prevents a connection");
+}
+
 static void Check(bool condition, string description)
 {
     if (!condition) throw new InvalidOperationException(description);

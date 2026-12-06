@@ -239,6 +239,7 @@ namespace SoulLink.Models
     }
 
     public enum RdpClientBackend { Windows = 0, FreeRdp = 1 }
+    public enum RdpGraphicsCodecMode { Automatic = 0, Avc420 = 1, Avc444 = 2, NonAvc = 3 }
 
     public enum RdpRenderMode { Normal = 0, Pause = 1, Off = 2, Reduced = 3, Auto = 4 }
 
@@ -291,6 +292,9 @@ namespace SoulLink.Models
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public RdpPauseMaskOptions? RdpFrontendPauseMask { get; set; }
         public bool RdpH264HardwareDecode { get; set; }
+        public RdpGraphicsCodecMode RdpGraphicsCodecMode { get; set; }
+        internal RdpGraphicsCodecMode EffectiveRdpGraphicsCodecMode => Enum.IsDefined(RdpGraphicsCodecMode)
+            ? RdpGraphicsCodecMode : default;
         public int RdpReducedFrameRate
         {
             get => _rdpReducedFrameRate;
@@ -1066,6 +1070,7 @@ namespace SoulLink.Models
         /// ★ 只影响"怎么摆"，不影响远端分辨率——缩放模式在连接时就已确定。
         /// </summary>
         public int RdpLayoutMode { get; set; } = 0;
+        public bool RdpLockSingleViewportAspect { get; set; }
 
         /// <summary>
         /// 画面在流式布局里的顺序（账号 Id 列表）。

@@ -3,6 +3,7 @@ using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using SoulLink.Models;
+using SoulLink.Services;
 
 namespace SoulLink.Views
 {
@@ -56,15 +57,22 @@ namespace SoulLink.Views
 
         private void Save_Click(object sender, RoutedEventArgs e)
         {
+            string host = (HostBox.Text ?? "").Trim();
+            string user = (UserBox.Text ?? "").Trim();
+            string login = user.Length == 0 ? _account.UserName : user;
+            if (!LanAgentHost.CanEditPairedEndpoint(_account, host, login))
+            {
+                SubText.Text = "更改远端地址或 Windows 登录名前，请先在网络设置中解除此账号的局域网配对。";
+                return;
+            }
             _account.DisplayName = (NameBox.Text ?? "").Trim();
-            _account.RdpHost = (HostBox.Text ?? "").Trim();
+            _account.RdpHost = host;
 
             if (int.TryParse((PortBox.Text ?? "").Trim(), out int port) && port > 0 && port <= 65535)
                 _account.RdpPort = port;
             else _account.RdpPort = 3389;
 
-            string user = (UserBox.Text ?? "").Trim();
-            _account.RdpUserName = user.Length == 0 ? _account.UserName : user;
+            _account.RdpUserName = login;
 
             if (int.TryParse((WidthBox.Text ?? "").Trim(), out int w) && w >= 200 && w <= 8192)
                 _account.RdpWidth = w;

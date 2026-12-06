@@ -4,7 +4,7 @@ using SoulLink.Controls;
 
 namespace SoulLink.Services
 {
-    /// <summary>当前 RDP 控制台的热键：键盘走本机 Raw Input，鼠标走 WH_MOUSE_LL。</summary>
+    /// <summary>当前 RDP 控制台热键的注册和录制状态。</summary>
     public sealed class NativeHotkey : IDisposable
     {
         private LowLevelMouseHook? _mouseHook;
@@ -63,10 +63,30 @@ namespace SoulLink.Services
             var self = new NativeHotkey(spec.ToString());
             try
             {
-                // 键盘和鼠标热键均由目标会话接收器监听；本机不吞热键。
-
-                // 键盘由目标会话 RelayHotkeyReceiver 接收；本机不安装键盘钩子。
-                // 这里保留一个已注册标记，使生命周期和设置热更新保持统一。
+                // Some KVMs expose the side controls as browser keys. Keep that explicit binding in
+                // the current viewport so an older Relay can still leave navigation keys untouched.
+                if (!spec.IsMouse && spec.Key is HotkeySpec.BrowserBackKey or HotkeySpec.BrowserForwardKey)
+                {
+                    var hook = new LowLevelKeyboardHook
+                    {
+                        Spec = spec.Clone(),
+                        CanTrigger = () => console.CanUseToggleHotkey,
+                        Pressed = () =>
+                        {
+                            int context = console.HotkeyContext;
+                            int connection = console.ConnectionGeneration;
+                            console.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,
+                                new Action(() =>
+                                {
+                                    if (context == console.HotkeyContext && connection == console.ConnectionGeneration
+                                        && console.CanUseToggleHotkey) pressed();
+                                }));
+                        }
+                    };
+                    if (!hook.Install()) { hook.Dispose(); return null; }
+                    self._keyboard = hook;
+                }
+                // 其余绑定沿用目标会话 RelayHotkeyReceiver 和宿主的既有侧键处理。
                 return self;
             }
             catch (Exception ex)

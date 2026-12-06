@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,8 +23,10 @@ namespace SoulLink.Services
     {
         /// <summary>正在等待手动代理的通道（会话号 → 通道）。</summary>
         private static readonly Dictionary<int, RelayClient> Waiting = new Dictionary<int, RelayClient>();
+        private static readonly HashSet<RelayClient> Connected = new();
         private static readonly Lock Gate = new();
-        private static CancellationTokenSource? _cts;
+        private static int _scanning;
+        private static long _localDeliveryRevision;
 
         /// <summary>
         /// 手动代理接入后的事件（会话号, 通道）。
@@ -34,6 +35,13 @@ namespace SoulLink.Services
         /// 否则会表现为"显示接入成功但侧键没反应"。
         /// </summary>
         public static event Action<int, RelayClient>? Attached;
+        internal static event Action? LocalDeliveryChanged;
+        internal static long LocalDeliveryRevision => Volatile.Read(ref _localDeliveryRevision);
+        internal static void NotifyLocalDeliveryChanged()
+        {
+            Interlocked.Increment(ref _localDeliveryRevision);
+            LocalDeliveryChanged?.Invoke();
+        }
 
         public static bool Enabled => App.Config.Settings.ManualAgentMode;
 
@@ -54,22 +62,22 @@ namespace SoulLink.Services
         public static async Task<string> SetEnabledAsync(bool enabled)
         {
             App.Config.Settings.ManualAgentMode = enabled;
+            AgentSync.RequestRecheck("手动代理模式已变更");
             try { ConfigStore.Save(App.Config); } catch { }
 
             if (!enabled)
             {
                 await StopAllAsync().ConfigureAwait(false);
-                return "已关闭手动代理模式，自动投送恢复。";
+                NotifyLocalDeliveryChanged();
+                return "本机账号已恢复自动投送。";
             }
 
-            // 打开：清理自动代理 + 为所有在线账号建立等待
-            int cleaned = CleanAutoAgents();
+            NotifyLocalDeliveryChanged();
             var started = await StartForOnlineAccountsAsync().ConfigureAwait(false);
             string detail = started.Count == 0
                 ? "当前没有在线账号；账号上线后会自动开始等待。"
                 : "已为会话 " + string.Join("、", started) + " 开始等待手动代理。";
-            string clean = cleaned > 0 ? "已清理 " + cleaned + " 个自动代理。" : "";
-            return "已开启手动代理模式。" + clean + detail
+            return "本机账号已切换到手动代理。" + detail
                  + "\n\n现在请在目标账号的桌面里运行 SoulLink.Agent.exe。";
         }
 
@@ -80,75 +88,104 @@ namespace SoulLink.Services
         public static async Task<List<int>> StartForOnlineAccountsAsync()
         {
             var started = new List<int>();
-            if (!Enabled) return started;
-            var localAccounts = AccountScope.Accounts().Where(account => !AccountScope.IsLanAgentPaired(account)).ToList();
-            if (localAccounts.Count == 0) return started;
-
-            List<SessionInfo> sessions;
-            try { sessions = await SessionService.QueryAsync().ConfigureAwait(false); }
-            catch { return started; }
-
-            // ★ 必须走 AccountScope：它负责"仅管理挂机账号"策略（排除主用户）。
-            //   直接遍历 App.Config.Accounts 会给主用户（自己的桌面会话）
-            //   也建一条永远不会有人连接的管道，既浪费又误导排查。
-            foreach (var acc in localAccounts)
+            if (!Enabled || Interlocked.CompareExchange(ref _scanning, 1, 0) != 0) return started;
+            try
             {
-                if (AccountScope.IsLanAgentPaired(acc)) continue;
-                var s = SessionService.Find(sessions, acc.UserName);
-                if (s == null || s.Id <= 0) continue;
-                if (string.Equals(s.State, "Disc", StringComparison.OrdinalIgnoreCase)) continue;
-                if (await StartWaitingAsync(s.Id, acc.UserName, acc.Id).ConfigureAwait(false)) started.Add(s.Id);
+                var localAccounts = AccountScope.Accounts().Where(AccountScope.UsesLocalDelivery).ToArray();
+                if (localAccounts.Length == 0) return started;
+                List<SessionInfo> sessions;
+                try { sessions = await SessionService.QueryAsync().ConfigureAwait(false); }
+                catch { return started; }
+
+                foreach (var acc in localAccounts)
+                {
+                    var s = SessionService.Find(sessions, acc.UserName);
+                    if (s is { Id: > 0, State: "Active" } && await StartWaitingAsync(s.Id, acc.UserName, acc.Id).ConfigureAwait(false))
+                        started.Add(s.Id);
+                }
+                return started;
             }
-            return started;
+            finally { Volatile.Write(ref _scanning, 0); }
         }
 
         /// <summary>为指定会话建立"等待手动代理"，不投送任何进程。</summary>
-        public static async Task<bool> StartWaitingAsync(int sessionId, string userName, string? accountId = null)
+        public static Task<bool> StartWaitingAsync(int sessionId, string userName, string? accountId = null)
+            => Task.FromResult(StartWaiting(sessionId, userName, accountId));
+
+        private static bool StartWaiting(int sessionId, string userName, string? accountId)
         {
             if (!Enabled || sessionId <= 0) return false;
-            if (accountId != null && App.Config.Accounts.Any(account => account.Id == accountId && AccountScope.IsLanAgentPaired(account)))
-                return false;
-
-            // 主用户不在"仅管理挂机账号"允许范围内时，不为其建管道。
-            if (!AccountScope.Allows(userName))
-            {
-                LogBus.Info("手动代理模式：跳过主用户", "会话 " + sessionId + " · " + userName);
-                return false;
-            }
+            var matches = AccountScope.Accounts().Where(account => AccountScope.UsesLocalDelivery(account) &&
+                (accountId == null || account.Id == accountId) &&
+                string.Equals(account.UserName, userName, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+            if (matches.Length != 1) return false;
+            var account = matches[0];
+            if ((account.SessionId > 0 && account.SessionId != sessionId) ||
+                RdpSessionOperation.Inspect(sessionId) is not { State: "Active" } login ||
+                login.OwnerSid != RdpSessionOperation.ResolveOwner(account.UserName)) return false;
+            long revision = LocalDeliveryRevision;
+            bool StillSelected() => revision == LocalDeliveryRevision && Enabled &&
+                App.Config.Accounts.Contains(account) && AccountScope.IsAllowed(account) &&
+                AccountScope.UsesLocalDelivery(account) &&
+                (account.SessionId <= 0 || account.SessionId == sessionId) &&
+                RdpSessionOperation.Inspect(sessionId) == login;
 
             RelayClient relay;
+            RelayClient? stale = null;
             lock (Gate)
             {
-                if (Waiting.ContainsKey(sessionId)) return false;   // 已在等待
-                relay = new RelayClient(userName, sessionId, accountId);
+                if (!Enabled || !AccountScope.UsesLocalDelivery(account)) return false;
+                if (Waiting.TryGetValue(sessionId, out var existing))
+                {
+                    if (!Connected.Contains(existing) || existing.IsDeliveryCommandAvailable()) return false;
+                    Connected.Remove(existing);
+                    stale = existing;
+                }
+                relay = new RelayClient(userName, sessionId, account.Id);
                 Waiting[sessionId] = relay;
-                _cts ??= new CancellationTokenSource();
             }
+            stale?.Dispose();
 
             LogBus.Info("手动代理模式：开始等待", "会话 " + sessionId + " · 管道 " + relay.PipeName
                 + " · 请在目标会话运行 SoulLink.Agent.exe");
 
             // 后台等待，不阻塞调用方
-            var token = _cts!.Token;
             _ = Task.Run(async () =>
             {
+                bool attached = false;
                 try
                 {
+                    if (!StillSelected()) return;
                     var (ok, message) = await relay.ListenAsync(timeoutMs: 600000).ConfigureAwait(false);
-                    if (ok)
-                    {
-                        RelayClient.Register(sessionId, relay);
-                        LogBus.Ok("手动代理已接入", "会话 " + sessionId + " · " + message);
-                        try { Attached?.Invoke(sessionId, relay); }
-                        catch (Exception ex) { LogBus.Warn("挂接手动代理失败", ex.Message); }
-                    }
-                    else
+                    if (!ok)
                     {
                         LogBus.Warn("手动代理等待结束", "会话 " + sessionId + " · " + message);
+                        return;
                     }
+                    if (!StillSelected()) return;
+                    lock (Gate)
+                    {
+                        if (revision != LocalDeliveryRevision || !Enabled || !AccountScope.UsesLocalDelivery(account) ||
+                            !Waiting.TryGetValue(sessionId, out var current) || !ReferenceEquals(current, relay) ||
+                            !RelayClient.TryRegister(sessionId, relay)) return;
+                        Connected.Add(relay);
+                        attached = true;
+                    }
+                    LogBus.Ok("手动代理已接入", "会话 " + sessionId + " · " + message);
+                    Attached?.Invoke(sessionId, relay);
                 }
                 catch (Exception ex) { LogBus.Warn("手动代理等待异常", "会话 " + sessionId + " · " + ex.Message); }
-            }, token);
+                finally
+                {
+                    if (!attached)
+                    {
+                        lock (Gate)
+                            if (Waiting.TryGetValue(sessionId, out var current) && ReferenceEquals(current, relay))
+                                Waiting.Remove(sessionId);
+                        relay.Dispose();
+                    }
+                }
+            });
 
             return true;
         }
@@ -159,84 +196,25 @@ namespace SoulLink.Services
             RelayClient? relay = null;
             lock (Gate)
             {
-                if (Waiting.TryGetValue(sessionId, out relay)) Waiting.Remove(sessionId);
+                if (Waiting.Remove(sessionId, out relay)) Connected.Remove(relay);
             }
             if (relay == null) return;
-            try { RelayClient.Unregister(sessionId); } catch { }
+            try { RelayClient.Unregister(sessionId, relay); } catch { }
             try { relay.Dispose(); } catch { }
             LogBus.Info("手动代理模式：停止等待", "会话 " + sessionId);
         }
 
         public static Task StopAllAsync()
         {
-            // ★ 顺序很重要：**先 Cancel 再 Dispose 通道**。
-            //
-            //   用户实测日志里出现大量
-            //     「手动代理等待异常：The CancellationTokenSource has been disposed」
-            //   原因：旧实现先 StopWaiting（内部 relay.Dispose()），
-            //   而后台 ListenAsync 还在 await 中，两个线程同时碰同一个 CTS。
-            //
-            //   现在的顺序：
-            //     ① 先把 CTS 取消 + 取走置空（让所有等待任务立刻退出）
-            //     ② 再逐个 Dispose 通道
-            //   取消是线程安全的，Dispose 只碰通道不碰 CTS。
-            CancellationTokenSource? cts;
+            RelayClient[] relays;
             lock (Gate)
             {
-                cts = _cts;
-                _cts = null;
+                relays = Waiting.Values.ToArray();
+                Waiting.Clear();
+                Connected.Clear();
             }
-            try { cts?.Cancel(); } catch { }   // 先取消，唤醒所有 await
-
-            List<int> ids;
-            lock (Gate) ids = Waiting.Keys.ToList();
-            foreach (var id in ids) StopWaiting(id);
-
-            // Cancel 之后仍有极短的收尾窗口，Dispose 放到后台做，避免和正在退出的任务抢锁。
-            if (cts != null)
-            {
-                _ = Task.Run(async () =>
-                {
-                    await Task.Delay(300).ConfigureAwait(false);
-                    try { cts.Dispose(); } catch { }
-                });
-            }
-
+            foreach (var relay in relays) relay.Dispose();
             return Task.CompletedTask;
-        }
-
-        /// <summary>
-        /// 清理自动投送创建的代理进程。
-        ///
-        /// 只处理 SoulLink.proxy（计划任务通道的代理副本）：
-        /// 这个文件名只有自动投送会用，绝不会和用户手动启动的副本混淆。
-        ///
-        /// ★ 不按进程名去杀 SoulLink.Agent：那个名字同时被 Broker 自动代理
-        ///   和用户手动副本使用，杀错会把用户刚启动的代理也干掉。
-        ///   Broker 通道的代理由它自己的服务管理，切到手动模式后不再新投即可。
-        /// </summary>
-        public static int CleanAutoAgents()
-        {
-            int killed = 0;
-            string identity = AppIdentity.Name;
-            string proxyName = identity + ".proxy";
-
-            foreach (var proc in Process.GetProcesses())
-            {
-                try
-                {
-                    string name = proc.ProcessName;
-                    bool isProxy = string.Equals(name, proxyName, StringComparison.OrdinalIgnoreCase);
-                    if (!isProxy) continue;
-
-                    proc.Kill();
-                    killed++;
-                    LogBus.Info("手动代理模式：清理自动代理", "PID " + proc.Id + " · " + name);
-                }
-                catch { }
-                finally { proc.Dispose(); }
-            }
-            return killed;
         }
     }
 }

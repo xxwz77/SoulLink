@@ -36,6 +36,10 @@ namespace SoulLink.Views
             public Border Header = null!;
             public TextBlock Title = null!;
             public RdpConsole Console = null!;
+            public RdpAspectViewport AspectViewport = null!;
+            public int DesktopAspectGeneration = -1;
+            public (int Width, int Height) DesktopPixels;
+            public double DesktopAspect => DesktopPixels.Height > 0 ? (double)DesktopPixels.Width / DesktopPixels.Height : 0;
         }
 
         /// <summary>
@@ -110,12 +114,13 @@ namespace SoulLink.Views
             };
 
             var stack = new Grid();
+            var aspectViewport = new RdpAspectViewport { Child = console };
             stack.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             stack.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             Grid.SetRow(header, 0);
-            Grid.SetRow(console, 1);
+            Grid.SetRow(aspectViewport, 1);
             stack.Children.Add(header);
-            stack.Children.Add(console);
+            stack.Children.Add(aspectViewport);
             chrome.Child = stack;
 
             // 点击格子 = 把焦点切到这个画面（不是切标签），并请求接管键鼠。
@@ -181,7 +186,8 @@ namespace SoulLink.Views
                 Chrome = chrome,
                 Header = header,
                 Title = title,
-                Console = console
+                Console = console,
+                AspectViewport = aspectViewport
             };
             _tiles.Add(tile);
             TileHost.Children.Add(chrome);
@@ -401,9 +407,8 @@ namespace SoulLink.Views
 
         private void ApplyLayoutCore()
         {
-
+            RefreshViewportAspect();
             var mode = CurrentLayoutMode;
-            int count = _tiles.Count;
 
             // 单画面：只留焦点格子可见，铺满；但控件仍在树里。
             if (mode == ConsoleLayoutMode.Single)
@@ -422,8 +427,8 @@ namespace SoulLink.Views
                 // 单画面本来就不需要滚动条，先关掉再测，两次测量结果才稳定。
                 ViewportScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
 
-                int vw = (int)Math.Round(ViewportHostWidth());
-                int vh = (int)Math.Round(ViewportHostHeight());
+                double vw = ViewportHostWidth();
+                double vh = ViewportHostHeight();
                 if (vw < 1 || vh < 1) return;
 
                 foreach (var t in _tiles)
@@ -478,7 +483,35 @@ namespace SoulLink.Views
                 return;
             }
 
-            var result = ViewLayout.Compute(w, h, mode, shown.Count);
+            var scroll = ScrollBarVisibility.Disabled;
+            ViewLayoutResult result;
+            if (UseTiledAspect && shown.Any(tile => tile.DesktopAspect > 0))
+            {
+                w = (int)Math.Round(ViewportScroll.ActualWidth);
+                var dpi = VisualTreeHelper.GetDpi(ViewportScroll);
+                var sources = shown.Select(tile =>
+                {
+                    tile.Header.Visibility = Visibility.Visible;
+                    tile.Header.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                    var border = tile.Chrome.BorderThickness;
+                    return new ViewLayout.TileAspect(tile.DesktopAspect * dpi.DpiScaleY / dpi.DpiScaleX,
+                        border.Left + border.Right, border.Top + border.Bottom + tile.Header.DesiredSize.Height);
+                }).ToArray();
+                result = ViewLayout.ComputeAspectLocked(w, h, mode, sources);
+                if (result.NeedsScroll)
+                {
+                    // Reserve the scrollbar from the original viewport once. The narrower
+                    // calculation can cross the height threshold without causing a toggle loop.
+                    scroll = ScrollBarVisibility.Visible;
+                    w = Math.Max(1, w - (int)Math.Ceiling(SystemParameters.VerticalScrollBarWidth));
+                    result = ViewLayout.ComputeAspectLocked(w, h, mode, sources);
+                }
+            }
+            else
+            {
+                result = ViewLayout.Compute(w, h, mode, shown.Count);
+                if (result.NeedsScroll) scroll = ScrollBarVisibility.Auto;
+            }
 
             for (int i = 0; i < shown.Count; i++)
             {
@@ -494,8 +527,7 @@ namespace SoulLink.Views
 
             TileHost.Width = w;
             TileHost.Height = Math.Max(h, result.ContentHeight);
-            ViewportScroll.VerticalScrollBarVisibility =
-                result.NeedsScroll ? ScrollBarVisibility.Auto : ScrollBarVisibility.Disabled;
+            ViewportScroll.VerticalScrollBarVisibility = scroll;
 
             UpdateTileChrome();
             _layoutDirty = false;
@@ -624,6 +656,7 @@ namespace SoulLink.Views
                 }
                 t.Header.Visibility = multi ? Visibility.Visible : Visibility.Collapsed;
             }
+            RefreshViewportAspect();
         }
 
         /// <summary>
@@ -836,6 +869,19 @@ namespace SoulLink.Views
             catch { }
         }
 
+        private void BtnMoreViewActions_Click(object sender, RoutedEventArgs e)
+        {
+            MoreViewActionsMenu.PlacementTarget = BtnMoreViewActions;
+            MoreViewActionsMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+            MoreViewActionsMenu.IsOpen = true;
+            Dispatcher.InvokeAsync(() =>
+            {
+                if (!MoreViewActionsMenu.IsOpen) return;
+                System.Windows.Input.FocusManager.SetFocusedElement(MoreViewActionsMenu, MoreViewRedeploy);
+                MoreViewRedeploy.Focus();
+            }, System.Windows.Threading.DispatcherPriority.Input);
+        }
+
         /// <summary>菜单项点击：直接切到目标模式。</summary>
         private void LayoutMenu_Click(object sender, RoutedEventArgs e)
         {
@@ -867,6 +913,7 @@ namespace SoulLink.Views
         private void UpdateLayoutUi()
         {
             if (LayoutLabel == null) return;
+            RefreshViewportAspect();
             switch (CurrentLayoutMode)
             {
                 case ConsoleLayoutMode.OneColumn:

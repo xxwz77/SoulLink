@@ -130,19 +130,15 @@ namespace SoulLink.Views
             RefreshMiyousheModules();
 
             var state = ConfigStore.LoadState();
-            if (state.Width > 900 && state.Height > 600)
-            {
-                Width = state.Width;
-                Height = state.Height;
-            }
+            RestoreWindowSize(state);
 
             SourceInitialized += (_, __) =>
             {
                 ApplyDwmCorners();
                 HookMaximizeWorkArea();
-                // 客户区与缩放交给 WPF WindowChrome；这里只修正最大化工作区。
             };
 
+            Loaded += (_, __) => FitRestoredWindowToWorkArea();
             Loaded += MainWindow_Loaded;
             ShowVersion();
             RemoteLink.Changed += UpdateRemoteTitleAccount;
@@ -330,6 +326,7 @@ namespace SoulLink.Views
             if (on)
             {
                 if (_chromeFullscreen) return;
+                RememberNormalWindowSize();
                 _chromeFullscreen = true;
 
                 _fsChromeMargin = ChromeGrid.Margin;
@@ -439,6 +436,7 @@ namespace SoulLink.Views
             var source = System.Windows.Interop.HwndSource.FromHwnd(hwnd);
             source?.AddHook(ResizeBorderHook);
             source?.AddHook(MaximizeWorkAreaHook);
+            source?.AddHook(WindowSizingHook);
         }
 
         private const int WM_GETMINMAXINFO = 0x0024;
@@ -817,17 +815,19 @@ namespace SoulLink.Views
         ///   补登记时该方法体只被订阅、定义缺失导致编译失败（CS0103），此处补齐最小实现：
         ///   回到 UI 线程重新 Inspect 并渲染，不阻塞调用方。
         /// </summary>
-        private void OnEngineRecheck(string reason) => _ = RefreshEngineAsync();
+        private void OnEngineRecheck(string reason) => _ = RefreshEngineAsync(invalidate: true);
 
-        private void RenderEngine(AgentDeliveryMode mode, AgentDeliveryStatus status)
+        private void RenderEngine(AgentDeliveryMode mode, AgentDeliveryStatus status, bool settling = false)
         {
-            var (resource, title) = status.Presentation(mode);
+            Volatile.Write(ref _engineDisplayedMode, (int)mode);
+            var (resource, title) = settling ? ("TextMuted", "正在检测投送方式") : status.Presentation(mode);
             UiBrush.BindColor(EngineDot, GlowDot.ColorProperty, resource);
             EngineText.Text = title;
             System.Windows.Automation.AutomationProperties.SetName(EngineBadge, title + "，打开跨会话投送设置");
             string tooltip = string.IsNullOrWhiteSpace(status.Versions)
                 ? status.Detail : status.Versions + "\n" + status.Detail;
             EngineBadge.ToolTip = tooltip;
+            System.Windows.Automation.AutomationProperties.SetHelpText(EngineBadge, tooltip);
         }
 
         private void EngineBadge_Click(object sender, RoutedEventArgs e)
@@ -837,7 +837,10 @@ namespace SoulLink.Views
         }
 
         private IDisposable? _engineRecheckTimer;
+        private AgentDeliveryMode? _engineRecheckMode;
+        private int _engineDisplayedMode = -1;
         private int _engineCheckInProgress;
+        private long _engineCheckRevision;
         private DateTime _engineRetryAfterUtc;
         private string _engineUpdateNote = "";
 
@@ -847,17 +850,16 @@ namespace SoulLink.Views
 
         private void UpdateEngineRecheck(AgentDeliveryMode mode)
         {
-            if (mode == AgentDeliveryMode.WindowsService)
-                _engineRecheckTimer ??= TickHub.RegisterBackground("EnginePeriodicRecheck", 30, () => _ = RefreshEngineAsync());
-            else
-            {
-                _engineRecheckTimer?.Dispose();
-                _engineRecheckTimer = null;
-            }
+            if (_engineRecheckMode == mode && _engineRecheckTimer != null) return;
+            _engineRecheckTimer?.Dispose();
+            _engineRecheckMode = mode;
+            int seconds = mode == AgentDeliveryMode.WindowsService ? 30 : 5;
+            _engineRecheckTimer = TickHub.RegisterBackground("EnginePeriodicRecheck", seconds, () => _ = RefreshEngineAsync());
         }
 
         private void OnDeliveryStatusChanged(AgentDeliveryMode mode, AgentDeliveryStatus status)
         {
+            Interlocked.Increment(ref _engineCheckRevision);
             UpdateEngineRecheck(mode);
             RenderEngine(mode, status);
         }
@@ -868,12 +870,21 @@ namespace SoulLink.Views
             await RefreshEngineAsync().ConfigureAwait(false);
         }
 
-        private async Task RefreshEngineAsync()
+        private async Task RefreshEngineAsync(bool invalidate = false)
         {
+            if (Dispatcher.HasShutdownStarted) return;
+            if (invalidate) Interlocked.Increment(ref _engineCheckRevision);
             if (Interlocked.CompareExchange(ref _engineCheckInProgress, 1, 0) != 0) return;
+            long revision = Volatile.Read(ref _engineCheckRevision);
             var mode = App.Config.Settings.DeliveryMode;
             try
             {
+                if (Volatile.Read(ref _engineDisplayedMode) != (int)mode)
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        if (Volatile.Read(ref _engineDisplayedMode) != (int)mode)
+                            ShowCurrentMode(new(EngineState.Error, "正在检测当前投送方式。", ""), settling: true);
+                    });
                 var status = await Task.Run(() => AgentDeliveryStatus.Inspect(mode)).ConfigureAwait(false);
                 if (mode == AgentDeliveryMode.WindowsService && App.Config.Settings.DeliveryMode == mode)
                 {
@@ -912,11 +923,19 @@ namespace SoulLink.Views
                 if (!Dispatcher.HasShutdownStarted)
                     await Dispatcher.InvokeAsync(() => ShowCurrentMode(new(EngineState.Error, "无法检测跨会话投送。请从设置重新检测。", "")));
             }
-            finally { Interlocked.Exchange(ref _engineCheckInProgress, 0); }
-
-            void ShowCurrentMode(AgentDeliveryStatus result)
+            finally
             {
-                if (App.Config.Settings.DeliveryMode == mode) RenderEngine(mode, result);
+                Interlocked.Exchange(ref _engineCheckInProgress, 0);
+                if (revision != Volatile.Read(ref _engineCheckRevision)) _ = RefreshEngineAsync();
+            }
+
+            void ShowCurrentMode(AgentDeliveryStatus result, bool settling = false)
+            {
+                if (revision != Volatile.Read(ref _engineCheckRevision) || App.Config.Settings.DeliveryMode != mode)
+                    return;
+                UpdateEngineRecheck(mode);
+                RenderEngine(mode, result, settling);
+                if (!settling) SettingsView.ApplyBackgroundDeliveryStatus(mode, result);
             }
         }
 
@@ -1380,16 +1399,8 @@ namespace SoulLink.Views
         {
             _navAnimationSync?.Stop();
             _navOverlayWindow?.HideOverlay();
+            SaveWindowSize();
             if (_closingToTray) return;
-
-            var state = ConfigStore.LoadState();
-            if (WindowState == WindowState.Normal)
-            {
-                state.Width = Width;
-                state.Height = Height;
-            }
-            state.Maximized = WindowState == WindowState.Maximized;
-            ConfigStore.SaveState(state);
 
             // 关闭窗口时一定要放开鼠标、恢复系统设置
             try { SoulLink.Services.PointerAcceleration.ForceRestore(); } catch { }

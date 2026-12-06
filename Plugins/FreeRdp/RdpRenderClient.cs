@@ -150,6 +150,7 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
     public int EffectiveState { get; private set; }
     public bool HasPresentedFrame { get; private set; }
     public double? PresentedFramesPerSecond { get; private set; }
+    public string? ReceivedGraphicsCodecs => Volatile.Read(ref _nativeDiagnostics)?.ReceivedGraphicsCodecs;
     public bool HardwareDecodeRequested { get; private set; }
     public bool HardwareDecodeConfirmed { get; private set; }
     public int BgiActivity { get; private set; }
@@ -164,11 +165,12 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
         if (_closing) return false;
         _parent = connection.Parent;
         _accountId = connection.Account.Id;
+        connection = connection with { GraphicsCodecMode = NormalizeCodecMode(connection.GraphicsCodecMode) };
         _account = connection.Account;
         _sessionName = connection.Account.UserName;
         _recoveryTarget = new(connection with { Password = "" }, ModuleMessaging.RdpTarget.From(connection.Account),
             connection.Account.PasswordCipher);
-        HardwareDecodeRequested = connection.HardwareDecode;
+        HardwareDecodeRequested = connection.HardwareDecode && connection.GraphicsCodecMode != RdpGraphicsCodecMode.NonAvc;
         _startupRenderMode = connection.Account.RdpInitialRenderMode is RdpRenderMode.Pause
             ? RdpRenderMode.Normal : connection.Account.RdpInitialRenderMode;
         _mode = RdpRenderMode.Normal;
@@ -221,19 +223,33 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
     {
         var certificateSha256 = await Task.Run(LocalRdpCertificate.ReadSha256, cancellationToken);
         var certificateMilliseconds = elapsed.ElapsedMilliseconds;
-        string bundle = HardwareDecodeRequested ? HardwareBundleName : BundleName;
+        string bundle = UsesAvcRuntime(connection.GraphicsCodecMode, HardwareDecodeRequested) ? HardwareBundleName : BundleName;
         _directory = await Task.Run(() => ExtractClient(bundle, cancellationToken), cancellationToken);
         var preparationMilliseconds = elapsed.ElapsedMilliseconds;
         cancellationToken.ThrowIfCancellationRequested();
         if (_closing || !IsWindow(_parent) || canStart?.Invoke() == false)
             return false;
 
-        var start = PrepareStart(connection, out _hardwareProofEvent);
+        string? graphicsOption = BuildGraphicsOption(connection.GraphicsCodecMode, HardwareDecodeRequested);
+        var start = PrepareStart(connection.GraphicsCodecMode, out _hardwareProofEvent);
         string[] preferences = BuildConnectionPreferences(connection.Account);
         if (connection.Account.RdpRedirectPorts)
             ApplicationLog.Write("RDP", "FreeRDP Windows 客户端不支持 COM 端口重定向。", _sessionName);
-        var diagnostics = _nativeDiagnostics = new RdpNativeDiagnostics(_sessionName);
-        var launched = await Task.Run(() => StartClient(start, connection, certificateSha256, preferences, diagnostics), cancellationToken);
+        var statistics = RdpGraphicsStatistics.TryCreate(_sessionName);
+        if (statistics != null) start.Environment[RdpGraphicsStatistics.EnvironmentKey] = statistics.Name;
+        var diagnostics = new RdpNativeDiagnostics(_sessionName) { GraphicsStatistics = statistics };
+        Volatile.Write(ref _nativeDiagnostics, diagnostics);
+        (Process Process, SafeFileHandle Job, Task Exit) launched;
+        try
+        {
+            launched = await Task.Run(() => StartClient(start, connection, certificateSha256,
+                preferences, graphicsOption, diagnostics), cancellationToken);
+        }
+        catch
+        {
+            statistics?.Dispose();
+            throw;
+        }
 
         _process = launched.Process;
         _job = launched.Job;
@@ -366,7 +382,8 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
             CompleteExit(process);
         }
         await CleanupDirectoryAsync();
-        if (EffectiveState != 0) PublishDisconnected();
+        Volatile.Write(ref _nativeDiagnostics, null);
+        if (EffectiveState != 0 || _notifiedGraphicsCodecs != null) PublishDisconnected();
         NotifyClosed();
     }
 
@@ -382,7 +399,7 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
         _hardwareProofEvent = null;
     }
 
-    private ProcessStartInfo PrepareStart(RdpRenderConnection connection, out EventWaitHandle? proofEvent)
+    private ProcessStartInfo PrepareStart(RdpGraphicsCodecMode codecMode, out EventWaitHandle? proofEvent)
     {
         var start = new ProcessStartInfo(Path.Combine(_directory!, "sdl-freerdp.exe"))
         {
@@ -409,6 +426,9 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
         // Hardware video decoding and the embedded window renderer use separate devices.
         start.Environment["SDL_RENDER_DRIVER"] = "opengl,direct3d11";
         start.Environment.Remove("SOULLINK_RDP_REQUIRE_D3D11VA");
+        start.Environment["SOULLINK_RDP_CODEC_MODE"] = GetNativeCodecMode(codecMode);
+        if (!HardwareDecodeRequested && UsesAvcRuntime(codecMode, false))
+            start.Environment.Remove("FREERDP_HWCTX_TYPE");
         start.Environment.Remove(HardwareProofEnvironment);
         proofEvent = null;
         if (HardwareDecodeRequested)
@@ -418,7 +438,6 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
             start.Environment[HardwareProofEnvironment] = proofName;
             start.Environment["SOULLINK_RDP_REQUIRE_D3D11VA"] = "1";
             start.Environment["FREERDP_HWCTX_TYPE"] = "d3d11va";
-
         }
         return start;
     }
@@ -453,7 +472,8 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
     }
 
     private static (Process Process, SafeFileHandle Job, Task Exit) StartClient(ProcessStartInfo start,
-        RdpRenderConnection connection, string certificateSha256, string[] preferences, RdpNativeDiagnostics diagnostics)
+        RdpRenderConnection connection, string certificateSha256, string[] preferences, string? graphicsOption,
+        RdpNativeDiagnostics diagnostics)
     {
         var job = RdpClientJob.Create();
         var process = new Process { StartInfo = start };
@@ -464,6 +484,7 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
         {
             if (!process.Start()) throw new InvalidOperationException("无法启动 FreeRDP 客户端。");
             started = true;
+            diagnostics.GraphicsStatistics?.AttachProcess(process.Id);
             process.BeginErrorReadLine();
             var host = connection.Host.Contains(':') ? $"[{connection.Host}]" : connection.Host;
             using var arguments = process.StandardInput;
@@ -479,7 +500,9 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
             arguments.WriteLine("/kbd:unicode:off");
             foreach (var preference in preferences) arguments.WriteLine(preference);
             arguments.WriteLine("/log-level:WARN");
-            if (connection.HardwareDecode) arguments.WriteLine("/gfx:AVC420");
+            if (graphicsOption != null) arguments.WriteLine(graphicsOption);
+            if (!connection.HardwareDecode && UsesAvcRuntime(connection.GraphicsCodecMode, false))
+                arguments.WriteLine("/gdi:sw");
             arguments.WriteLine($"/p:{connection.Password}");
             return (process, job, process.WaitForExitAsync());
         }
@@ -531,7 +554,14 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
         _processExit = null;
         CloseJob();
         _window = nint.Zero;
+        if (_nativeDiagnostics?.GraphicsStatistics is { } graphicsStatistics)
+        {
+            graphicsStatistics.Record(exiting: true);
+            graphicsStatistics.Dispose();
+        }
         RecordClientExit(process.ExitCode);
+        Volatile.Write(ref _nativeDiagnostics, null);
+        _notifiedGraphicsCodecs = null;
         process.Dispose();
         _ready.TrySetResult(false);
         CloseHardwareProofEvent();
@@ -552,6 +582,7 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
         HasPresentedFrame = false;
         PresentedFramesPerSecond = null;
         HardwareDecodeConfirmed = false;
+        _notifiedGraphicsCodecs = null;
         StateChanged?.Invoke();
     }
 
@@ -565,6 +596,7 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
     private void Tick()
     {
         if (_closing || _process is not { } process || process.HasExited) return;
+        _nativeDiagnostics?.GraphicsStatistics?.Record();
         nint window = FindWindow(process.Id, _parent);
         if (window != _window)
         {
@@ -682,10 +714,11 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
         var currentMode = mode is >= 0 and <= 4 ? (RdpRenderMode)mode : _mode;
         int displayedState = _reconnecting ? EffectiveState : state;
         bool routeChanged = displayedState != EffectiveState || currentMode != CurrentMode;
+        string? receivedCodecs = ReceivedGraphicsCodecs;
         if (liveChanged || startupModeApplied || routeChanged || frameRateChanged
             || firstFrame != HasPresentedFrame || (int)activity != BgiActivity
             || maskStatus != RemoteMaskStatus
-            || hardwareConfirmed != HardwareDecodeConfirmed)
+            || hardwareConfirmed != HardwareDecodeConfirmed || receivedCodecs != _notifiedGraphicsCodecs)
         {
             if (routeChanged)
             {
@@ -701,6 +734,7 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
             BgiActivity = (int)activity;
             CurrentMode = currentMode;
             RemoteMaskStatus = maskStatus;
+            _notifiedGraphicsCodecs = receivedCodecs;
             StateChanged?.Invoke();
         }
         RecordMaskRemovalDelay(state, maskStatus);
@@ -827,7 +861,7 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
         var gate = status switch
         {
             RdpRemoteMaskSession.Status.Removing => MaskGate.Waiting,
-            RdpRemoteMaskSession.Status.Off when hasProtocol && state == 7 => MaskGate.Gone,
+            RdpRemoteMaskSession.Status.Off when hasProtocol && IsMaskRecoveryState(state) => MaskGate.Gone,
             RdpRemoteMaskSession.Status.Off when maskMode && style.Enabled && supported && !_maskPresentationTimedOut => MaskGate.Waiting,
             RdpRemoteMaskSession.Status.Off or RdpRemoteMaskSession.Status.Unavailable => MaskGate.Disabled,
             _ => MaskGate.Waiting
@@ -881,7 +915,7 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
             _maskPresentationDeadline = 0;
         }
         if ((maskChanged || gate != _sentMaskGate || gate == MaskGate.Visible && state != 3
-            || gate == MaskGate.Gone && state == 7)
+            || gate == MaskGate.Gone && IsMaskRecoveryState(state))
             && Post(RemoteMaskGateMessage, (int)gate))
             _sentMaskGate = gate;
         if (status == RdpRemoteMaskSession.Status.Off && maskMode && style.Enabled
@@ -990,7 +1024,7 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
         var previous = _lastMetrics;
         _lastMetricsAt = now;
         _lastMetrics = metrics;
-        if (EffectiveState is 2 or 3 or 6 or 7 && now >= _nextPauseSnapshotAt)
+        if ((EffectiveState is 2 or 3 or 6 || IsMaskRecoveryState(EffectiveState)) && now >= _nextPauseSnapshotAt)
         {
             _nextPauseSnapshotAt = now + 60000;
             ApplicationLog.Write("RDP", $"FreeRDP 暂停状态采样 · 状态 {EffectiveState} · 模式 {CurrentMode} · " +

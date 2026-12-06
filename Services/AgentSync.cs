@@ -213,19 +213,7 @@ namespace SoulLink.Services
                 return EngineState.AgentNeedsUpdate;
             }
 
-            // ★ P0-A（2026-11-24）：「引擎就绪」必须同时反映「通道是否真的连着」。
-            //   判据 = 服务 Running + agent 文件存在 + 版本通过（上面已全过）+ **至少一个已投送账号的 relay 通道 IsConnected**。
-            //   · 信号 = RelayClient.GetLiveSessions()：投送成功 Register() 且 IsConnected==true 的会话集合（断开即 Unregister）。
-            //   · 没有配置自动投送账号（AutoConnectAccountIds 为空）→ 无从判断通道，仍按 Ready（纯手动场景不算 ChannelDown）。
-            //   · 配置了自动投送、但连一个活通道都没有 → ChannelDown（引擎在跑，但通道断了/代理死了）。
-            //   纯读取：RelayClient 是进程内静态注册表，O(会话数)、0 子进程、0 命名管道枚举。
-            if (HasConfiguredAutoDeploy() && !HasAnyLiveChannel())
-            {
-                detail = "引擎在跑，但投送通道未建立（代理可能已退出）";
-                return EngineState.ChannelDown;
-            }
-
-            detail = "就绪";
+            detail = "Windows 服务正在运行，代理组件已就绪。";
             return EngineState.Ready;
         }
 
@@ -246,11 +234,6 @@ namespace SoulLink.Services
             {
                 detail = "已有账号的计划任务代理版本过低或等待重新连接。";
                 return EngineState.AgentNeedsUpdate;
-            }
-            if (HasConfiguredAutoDeploy() && !HasAnyLiveChannel())
-            {
-                detail = "计划任务代理可投送，账号通道尚未连接。";
-                return EngineState.ChannelDown;
             }
             detail = "计划任务代理组件已就绪。";
             return EngineState.Ready;
@@ -312,20 +295,6 @@ namespace SoulLink.Services
                     remaining.Add(retired);
             }
             return remaining;
-        }
-
-        /// <summary>是否配置了自动投送账号（AutoConnectAccountIds 非空）。纯读配置。</summary>
-        private static bool HasConfiguredAutoDeploy()
-        {
-            try { return App.Config.Settings.AutoConnectAccountIds?.Count > 0; }
-            catch { return false; }
-        }
-
-        /// <summary>是否至少有一条「真的活着」的 relay 通道（IsConnected + AgentPid 存活）。纯读进程内注册表。</summary>
-        private static bool HasAnyLiveChannel()
-        {
-            try { return RelayClient.CountLiveChannels() > 0; }
-            catch { return false; }
         }
 
         public static Task<(bool ok, string message)> RepairAsync(bool allowElevation = true)

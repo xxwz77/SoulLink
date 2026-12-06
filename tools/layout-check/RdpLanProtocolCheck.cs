@@ -34,7 +34,7 @@ try
     Check(!LanAgentHost.AuthorizeSelfLogoff(other.Account, other.Token, originalCommand), "another paired account cannot confirm the command");
     permission = false;
     Check(!LanAgentHost.AuthorizeSelfLogoff(account.Account, account.Token, originalCommand), "authorization is checked after the agent claims the command");
-    LanAgentHost.ReceiveResult(account.Account.Id, originalCommand, ok: false, "fixture denied");
+    LanAgentHost.ReceiveResult(account.Account, account.Token, originalCommand, ok: false, "fixture denied");
     Check(!(await queued).Ok, "declined confirmation yields a failed result");
 
     permission = true;
@@ -43,19 +43,71 @@ try
     string currentCommand = second.GetProperty("id").GetString()!;
     account.Account.RdpHost = "changed-after-claim.example";
     Check(!LanAgentHost.AuthorizeSelfLogoff(account.Account, account.Token, currentCommand), "changed host cannot be confirmed against an old target snapshot");
-    LanAgentHost.ReceiveResult(account.Account.Id, currentCommand, ok: false, "fixture denied");
+    LanAgentHost.ReceiveResult(account.Account, account.Token, currentCommand, ok: false, "fixture denied");
     Check(!(await queued).Ok, "changed target is not reported as successfully logged off");
 
     account.Account.RdpHost = target.Host;
     queued = LanAgentHost.LogoffRdpAsync(account.Account, target, () => permission);
     var third = await Claim(account);
     string last = third.GetProperty("id").GetString()!;
-    LanAgentHost.ReceiveResult(account.Account.Id, last, ok: true, "unconfirmed");
+    LanAgentHost.ReceiveResult(account.Account, account.Token, last, ok: true, "unconfirmed");
     Check(!queued.IsCompleted, "unconfirmed success cannot finish a pending logout");
     Check(LanAgentHost.AuthorizeSelfLogoff(account.Account, account.Token, last) &&
         !LanAgentHost.AuthorizeSelfLogoff(account.Account, account.Token, last), "confirmation is authenticated and single-use");
-    LanAgentHost.ReceiveResult(account.Account.Id, last, ok: true, "fixture only");
+    LanAgentHost.ReceiveResult(account.Account, account.Token, last, ok: true, "fixture only");
     Check((await queued).Message == "fixture only", "authorized result flows back without touching Windows sessions");
+
+    var local = new Account { UserName = account.Account.UserName, RdpHost = "127.0.0.3" };
+    var unpaired = new Account { UserName = account.Account.UserName, RdpHost = "another-fixture-address.example" };
+    App.Config.Accounts.AddRange([local, unpaired]);
+    Check(AccountScope.UsesLocalDelivery(local) && !AccountScope.UsesLocalDelivery(account.Account) &&
+        !AccountScope.UsesLocalDelivery(unpaired) && local.Id != account.Account.Id,
+        "two machines can have the same Windows name and different account IDs");
+    Check(!LanAgentHost.CanEditPairedEndpoint(account.Account, unpaired.RdpHost, account.Account.EffectiveRdpUserName) &&
+        !LanAgentHost.CanEditPairedEndpoint(account.Account, account.Account.RdpHost, other.Account.EffectiveRdpUserName),
+        "editing a paired host or Windows login requires the pairing workflow");
+
+    await ManualAgentMode.SetEnabledAsync(true);
+    Check(!await ManualAgentMode.StartWaitingAsync(1, account.Account.UserName, account.Account.Id) &&
+        !await ManualAgentMode.StartWaitingAsync(1, unpaired.UserName, unpaired.Id),
+        "paired and unpaired remote accounts cannot create a local manual relay");
+    await ManualAgentMode.SetEnabledAsync(false);
+    Check(!LanAgentHost.Online(unpaired.Id) && LanAgentHost.Online(account.Account.Id),
+        "manual-mode transition leaves the authenticated remote channel alive");
+
+    foreach (var mode in new[] { AgentDeliveryMode.WindowsService, AgentDeliveryMode.SystemTask })
+    {
+        App.Config.Settings.UseBrokerChannel = mode == AgentDeliveryMode.WindowsService;
+        ManualAgentMode.NotifyLocalDeliveryChanged();
+        Check(LanAgentHost.Online(account.Account.Id) && !LanAgentHost.Online(local.Id), $"{mode} coexists with the LAN channel");
+        queued = LanAgentHost.LogoffRdpAsync(account.Account, target, () => true);
+        var command = await Claim(account);
+        string id = command.GetProperty("id").GetString()!;
+        Check(LanAgentHost.AuthorizeSelfLogoff(account.Account, account.Token, id) &&
+            LanAgentHost.ReceiveResult(account.Account, account.Token, id, ok: true, "mixed fixture") &&
+            (await queued).Ok, $"{mode} leaves the qualified LAN command route usable");
+    }
+
+    queued = LanAgentHost.LogoffRdpAsync(account.Account, target, () => true);
+    string expired = (await Claim(account)).GetProperty("id").GetString()!;
+    string replacement = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+    account.Account.LanAgentBinding = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(replacement)));
+    Check(!LanAgentHost.Online(account.Account.Id) &&
+        !LanAgentHost.NoteCheck(account.Account, account.Token) &&
+        !LanAgentHost.ReceiveResult(account.Account, account.Token, expired, ok: true, "stale"),
+        "rotating a binding clears affirmative state and rejects stale check/result events");
+    var stalePoll = await LanAgentHost.PollAsync(account.Account, account.Token, CancellationToken.None, supportsSelfLogoff: true);
+    Check(JsonSerializer.SerializeToElement(stalePoll).GetProperty("command").ValueKind == JsonValueKind.Null &&
+        !LanAgentHost.Online(account.Account.Id), "a stale poll cannot restore online or claim work");
+    Check(LanAgentHost.NoteCheck(account.Account, replacement) && !LanAgentHost.Online(account.Account.Id),
+        "current credentials pass diagnostics without reporting a command connection");
+    Check(!(await queued).Ok, "the old command ends upon replacing the authenticated channel");
+    await PrimePoll((account.Account, replacement), supports: true);
+    Check(LanAgentHost.Online(account.Account.Id) && !LanAgentHost.ReceiveResult(account.Account, account.Token, expired, true, "stale"),
+        "the new poll goes online without accepting the old receipt");
+    LanAgentHost.Unpair(account.Account);
+    Check(!LanAgentHost.Online(account.Account.Id) && LanAgentHost.IsPaired(account.Account.Id) &&
+        !AccountScope.UsesLocalDelivery(account.Account), "unpair disconnects LAN while keeping the remote routing boundary");
 }
 finally
 {

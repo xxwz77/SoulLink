@@ -10,6 +10,7 @@
   <ItemGroup>
     <Compile Include="RdpSessionOperationCheck.cs" />
     <Compile Include="../../Services/RdpSessionOperation.cs" />
+    <Compile Include="../../Services/RdpReconnectSession.cs" />
     <Compile Include="../../Services/WtsSessionQuery.cs" />
   </ItemGroup>
 </Project>

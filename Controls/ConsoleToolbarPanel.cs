@@ -18,12 +18,19 @@ public sealed class ConsoleToolbarPanel : Panel
         var actions = InternalChildren[2];
         var unconstrained = new Size(double.PositiveInfinity, available.Height);
         settings.Measure(unconstrained);
-        actions.Measure(unconstrained);
+        var grouped = actions as ConsoleToolbarActions;
+        if (grouped == null) actions.Measure(unconstrained);
+        double naturalActionWidth = grouped == null ? actions.DesiredSize.Width : 0;
 
-        double minimumTabs = tabs.Visibility == Visibility.Collapsed ? 0 : MinimumTabViewport;
+        // A short set of tabs only needs its actual width. Keep a useful scroll
+        // viewport when there are more tabs than can fit.
+        tabs.Measure(new Size(MinimumTabViewport, available.Height));
+        double minimumTabs = tabs.DesiredSize.Width;
         double availableAfterSettings = Math.Max(0, available.Width - settings.DesiredSize.Width);
+        double actionBudget = Math.Max(0, availableAfterSettings - minimumTabs);
+        actions.Measure(new Size(actionBudget, available.Height));
         _actionsBelowTabs = actions.Visibility != Visibility.Collapsed &&
-            actions.DesiredSize.Width + minimumTabs > availableAfterSettings;
+            (grouped?.RequiresOwnRow ?? naturalActionWidth + minimumTabs > availableAfterSettings);
         if (_actionsBelowTabs) actions.Measure(available);
 
         double actionsBesideTabs = _actionsBelowTabs ? 0 : actions.DesiredSize.Width;
@@ -51,6 +58,62 @@ public sealed class ConsoleToolbarPanel : Panel
         actions.Arrange(_actionsBelowTabs
             ? new Rect(0, firstRowHeight, finalSize.Width, Math.Max(0, finalSize.Height - firstRowHeight))
             : new Rect(finalSize.Width - rightWidth, 0, rightWidth, firstRowHeight));
+        return finalSize;
+    }
+}
+
+public sealed class ConsoleToolbarActions : Panel
+{
+    private bool _showMore;
+
+    internal bool RequiresOwnRow { get; private set; }
+
+    protected override Size MeasureOverride(Size available)
+    {
+        if (InternalChildren.Count != 4) return base.MeasureOverride(available);
+        var frequent = InternalChildren[0];
+        var codec = (ConsoleToolbarCodecText)InternalChildren[1];
+        var inline = InternalChildren[2];
+        var more = InternalChildren[3];
+        var unconstrained = new Size(double.PositiveInfinity, available.Height);
+        frequent.Measure(unconstrained);
+        inline.Measure(unconstrained);
+        more.Measure(unconstrained);
+
+        double inlineCodecWidth = available.Width - frequent.DesiredSize.Width - inline.DesiredSize.Width;
+        codec.Measure(new Size(Math.Max(0, inlineCodecWidth), available.Height));
+        _showMore = inlineCodecWidth < 0 || (codec.Visibility != Visibility.Collapsed && !codec.FitsAvailableWidth);
+        var extra = _showMore ? more : inline;
+        RequiresOwnRow = frequent.DesiredSize.Width + extra.DesiredSize.Width > available.Width;
+        if (RequiresOwnRow)
+            frequent.Measure(new Size(Math.Max(0, available.Width - extra.DesiredSize.Width), available.Height));
+        if (_showMore)
+            codec.Measure(new Size(Math.Max(0, available.Width - frequent.DesiredSize.Width - extra.DesiredSize.Width), available.Height));
+        return new Size(frequent.DesiredSize.Width + codec.DesiredSize.Width + extra.DesiredSize.Width,
+            Math.Max(codec.DesiredSize.Height, Math.Max(frequent.DesiredSize.Height, extra.DesiredSize.Height)));
+    }
+
+    protected override Size ArrangeOverride(Size finalSize)
+    {
+        if (InternalChildren.Count != 4) return base.ArrangeOverride(finalSize);
+        var frequent = InternalChildren[0];
+        var codec = InternalChildren[1];
+        var inline = InternalChildren[2];
+        var more = InternalChildren[3];
+        var shown = _showMore ? more : inline;
+        var hidden = _showMore ? inline : more;
+        // Hidden elements still report their natural size in the next measure.
+        // An inactive group is absent from both keyboard navigation and UI Automation.
+        if (hidden is FrameworkElement { ContextMenu: { IsOpen: true } menu }) menu.IsOpen = false;
+        hidden.Visibility = Visibility.Hidden;
+        shown.Visibility = Visibility.Visible;
+        double extraWidth = Math.Min(shown.DesiredSize.Width, finalSize.Width);
+        double frequentWidth = Math.Min(frequent.DesiredSize.Width, finalSize.Width - extraWidth);
+        double codecWidth = Math.Min(codec.DesiredSize.Width, finalSize.Width - extraWidth - frequentWidth);
+        frequent.Arrange(new Rect(0, 0, frequentWidth, finalSize.Height));
+        codec.Arrange(new Rect(frequentWidth, 0, codecWidth, finalSize.Height));
+        shown.Arrange(new Rect(frequentWidth + codecWidth, 0, extraWidth, finalSize.Height));
+        hidden.Arrange(new Rect(0, 0, 0, 0));
         return finalSize;
     }
 }

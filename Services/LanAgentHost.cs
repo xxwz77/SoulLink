@@ -36,8 +36,10 @@ internal static class LanAgentHost
         internal bool Claimed;
         internal bool Confirmed;
     }
-    private sealed class Channel
+    private sealed class Channel(Account account, string binding)
     {
+        internal readonly Account Account = account;
+        internal readonly string Binding = binding;
         internal long LastPoll;
         internal long LastSelfLogoffPoll;
         internal long LastBgiForegroundPoll;
@@ -50,12 +52,35 @@ internal static class LanAgentHost
         App.Config?.Accounts?.FirstOrDefault(a => a != null && a.Id == id);
 
     internal static bool IsPaired(string accountId) => !string.IsNullOrEmpty(FindAccount(accountId)?.LanAgentBinding);
+
+    internal static bool CanEditPairedEndpoint(Account account, string host, string login)
+        => account.LanAgentBinding is not { Length: 64 } ||
+            (string.Equals(RdpSessionOperation.NormalizeHost(account.RdpHost), RdpSessionOperation.NormalizeHost(host), StringComparison.OrdinalIgnoreCase)
+                && string.Equals(account.EffectiveRdpUserName.Trim(), login.Trim(), StringComparison.OrdinalIgnoreCase));
+
+    internal static void AccountRemoved(Account account)
+    {
+        if (account.LanAgentBinding is not { Length: 64 }) return;
+        lock (ListenerLock)
+        {
+            if (Channels.TryGetValue(account.Id, out var channel) && ReferenceEquals(channel.Account, account))
+                Disconnect(account.Id);
+            if (!App.Config.Accounts.Any(candidate => candidate?.LanAgentBinding?.Length == 64)) Stop();
+        }
+        AgentSync.RequestRecheck("局域网代理账号已移除");
+    }
     internal static bool Online(string accountId)
     {
-        if (!Channels.TryGetValue(accountId, out var c)) return false;
-        long last = Volatile.Read(ref c.LastPoll);
-        return last != 0 && Environment.TickCount64 - last < 45_000;
+        return Channels.TryGetValue(accountId, out var c) && IsCurrent(c) && IsOnline(c);
     }
+
+    private static bool IsOnline(Channel channel)
+        => Volatile.Read(ref channel.LastPoll) is var last && last != 0 && Environment.TickCount64 - last < 45_000;
+
+    private static bool IsCurrent(Channel channel)
+        => ReferenceEquals(FindAccount(channel.Account.Id), channel.Account)
+            && channel.Account.LanAgentBinding == channel.Binding && AccountScope.IsAllowed(channel.Account)
+            && Channels.TryGetValue(channel.Account.Id, out var current) && ReferenceEquals(current, channel);
 
     // A UDP connect chooses the local route without starting RDP or sending application data.
     internal static string SuggestAddress(string? rdpHost)
@@ -74,11 +99,19 @@ internal static class LanAgentHost
         return WebServer.LocalIp();
     }
 
-    internal static void NoteCheck(string id) =>
-        Volatile.Write(ref Channels.GetOrAdd(id, _ => new Channel()).LastCheckUtcTicks, DateTime.UtcNow.Ticks);
+    internal static bool NoteCheck(Account account, string token)
+    {
+        if (AuthenticatedChannel(account, token, create: true) is not { } channel) return false;
+        lock (channel)
+        {
+            if (!IsCurrent(channel)) return false;
+            Volatile.Write(ref channel.LastCheckUtcTicks, DateTime.UtcNow.Ticks);
+            return true;
+        }
+    }
 
     internal static string CheckTime(string id) =>
-        Channels.TryGetValue(id, out var c) && Volatile.Read(ref c.LastCheckUtcTicks) is var ticks && ticks > 0
+        Channels.TryGetValue(id, out var c) && IsCurrent(c) && Volatile.Read(ref c.LastCheckUtcTicks) is var ticks && ticks > 0
             ? " 最近一次配对检测：" + new DateTime(ticks, DateTimeKind.Utc).ToLocalTime().ToString("MM-dd HH:mm:ss") + "。" : "";
 
     internal static void StartConfigured()
@@ -163,6 +196,7 @@ internal static class LanAgentHost
                     throw;
                 }
                 Disconnect(account.Id);
+                AgentSync.RequestRecheck("局域网代理配对已更新");
             }
             finally
             {
@@ -176,19 +210,27 @@ internal static class LanAgentHost
     {
         lock (ListenerLock)
         {
+            if (!ReferenceEquals(FindAccount(account.Id), account) || account.LanAgentBinding is not { Length: 64 })
+                throw new ArgumentException("该账号的配对已变更，请重新打开设置。");
             string? previous = account.LanAgentBinding;
             account.LanAgentBinding = "revoked";
             try { ConfigStore.SaveConfirmed(App.Config); }
             catch { account.LanAgentBinding = previous; throw; }
             Disconnect(account.Id);
             if (!App.Config.Accounts.Any(a => a?.LanAgentBinding?.Length == 64)) Stop();
+            AgentSync.RequestRecheck("局域网代理配对已解除");
         }
     }
 
     internal static void Stop()
     {
-        lock (ListenerLock) { listener?.Dispose(); listener = null; ListenFailure = ""; }
-        foreach (var id in Channels.Keys) Disconnect(id);
+        lock (ListenerLock)
+        {
+            listener?.Dispose();
+            listener = null;
+            ListenFailure = "";
+            foreach (var id in Channels.Keys) Disconnect(id);
+        }
     }
 
     private static void Disconnect(string id)
@@ -210,12 +252,33 @@ internal static class LanAgentHost
         return CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(binding), Encoding.ASCII.GetBytes(hash)) ? account : null;
     }
 
+    private static Channel? AuthenticatedChannel(Account account, string token, bool create)
+    {
+        lock (ListenerLock)
+        {
+            var binding = account.LanAgentBinding;
+            if (binding is not { Length: 64 } || !ReferenceEquals(Authenticate(account.Id, token), account) ||
+                account.LanAgentBinding != binding) return null;
+            if (Channels.TryGetValue(account.Id, out var existing))
+            {
+                if (IsCurrent(existing)) return existing;
+                Disconnect(account.Id);
+            }
+            if (!create) return null;
+            var channel = new Channel(account, binding);
+            Channels[account.Id] = channel;
+            return IsCurrent(channel) ? channel : null;
+        }
+    }
+
     internal static async Task<ExecResult> RunAsync(Account account, ActionItem action, Func<bool>? authorize, CancellationToken ct)
     {
-        if (string.IsNullOrEmpty(account.LanAgentBinding) || !Online(account.Id) || !Channels.TryGetValue(account.Id, out var c))
+        if (account.LanAgentBinding is not { Length: 64 })
+            return ExecResult.Fail("此远端账号需要配对。请从中控台账号配置打开「配对局域网代理」。");
+        if (!Channels.TryGetValue(account.Id, out var c) || !ReferenceEquals(c.Account, account) || !IsCurrent(c) || !IsOnline(c))
             return ExecResult.Fail("B 的手动代理离线，请在目标 Windows 账号中启动代理。");
-        string? binding = account.LanAgentBinding;
-        bool Authorized() => FindAccount(account.Id)?.LanAgentBinding == binding && AccountScope.IsAllowed(account) && QuickActionPlan.IsAuthorized(authorize);
+        var target = ModuleMessaging.RdpTarget.From(account);
+        bool Authorized() => IsCurrent(c) && ModuleMessaging.RdpTarget.From(account) == target && QuickActionPlan.IsAuthorized(authorize);
         string kind = action.Kind switch { ActionKind.Launch => "open", ActionKind.Close => "close", ActionKind.Restart => "restart", _ => "" };
         if (kind.Length == 0) return ExecResult.Fail("该局域网快捷动作类型无效。");
         bool launches = action.Kind is ActionKind.Launch or ActionKind.Restart;
@@ -239,14 +302,14 @@ internal static class LanAgentHost
     {
         if (target.Binding is not { Length: 64 } || RdpSessionOperation.IsLocalHost(target.Host))
             return Task.FromResult(ExecResult.Fail("无法核实目标电脑和配对状态，请先重新配对。"));
-        if (!Online(account.Id) || !Channels.TryGetValue(account.Id, out var channel))
+        if (!Channels.TryGetValue(account.Id, out var channel) || !ReferenceEquals(channel.Account, account) || !IsCurrent(channel) || !IsOnline(channel))
             return Task.FromResult(ExecResult.Fail("B 的手动代理离线，请在目标 RDP 会话内启动代理。"));
         long last = Volatile.Read(ref channel.LastSelfLogoffPoll);
         if (last == 0 || Environment.TickCount64 - last >= 45_000)
             return Task.FromResult(ExecResult.Fail("B 的手动代理尚未确认支持注销。请更新代理、重新导出配对文件，并在目标 RDP 会话中运行代理。"));
 
-        bool Authorized() => ReferenceEquals(FindAccount(account.Id), account) && ModuleMessaging.RdpTarget.From(account) == target &&
-            AccountScope.IsAllowed(account) && QuickActionPlan.IsAuthorized(authorize);
+        bool Authorized() => IsCurrent(channel) && ModuleMessaging.RdpTarget.From(account) == target &&
+            QuickActionPlan.IsAuthorized(authorize);
         var pending = new Pending(new(Guid.NewGuid().ToString("N"), RdpSessionOperation.SelfLogoffCapability, "", "", target.Host, target.Login), Authorized);
         return DispatchAsync(channel, pending, CancellationToken.None);
     }
@@ -256,6 +319,7 @@ internal static class LanAgentHost
         if (!pending.Authorized() || ct.IsCancellationRequested) return ExecResult.Fail("操作已取消或授权已变更。");
         lock (c)
         {
+            if (!IsCurrent(c)) return ExecResult.Fail("局域网配对已变更，请重新连接。");
             if (c.Pending != null) return ExecResult.Fail("该账号已有快捷动作正在执行。");
             c.Pending = pending;
             c.Wake.TrySetResult();
@@ -275,17 +339,22 @@ internal static class LanAgentHost
     internal static async Task<object> PollAsync(Account account, string token, CancellationToken ct,
         bool supportsSelfLogoff = false, bool supportsBgiForeground = false)
     {
-        var c = Channels.GetOrAdd(account.Id, _ => new Channel());
+        ct.ThrowIfCancellationRequested();
+        if (AuthenticatedChannel(account, token, create: true) is not { } c) return new { command = (Command?)null };
         long now = Environment.TickCount64;
-        Volatile.Write(ref c.LastPoll, now);
-        if (supportsSelfLogoff) Volatile.Write(ref c.LastSelfLogoffPoll, now);
-        if (supportsBgiForeground) Volatile.Write(ref c.LastBgiForegroundPoll, now);
+        bool connected;
         Task wake;
         lock (c)
         {
+            if (!IsCurrent(c) || ct.IsCancellationRequested) return new { command = (Command?)null };
+            connected = !IsOnline(c);
+            Volatile.Write(ref c.LastPoll, now);
+            Volatile.Write(ref c.LastSelfLogoffPoll, supportsSelfLogoff ? now : 0);
+            Volatile.Write(ref c.LastBgiForegroundPoll, supportsBgiForeground ? now : 0);
             if (c.Wake.Task.IsCompleted) c.Wake = new(TaskCreationOptions.RunContinuationsAsynchronously);
             wake = c.Pending is { Claimed: false } queued && Supports(queued) ? Task.CompletedTask : c.Wake.Task;
         }
+        if (connected) AgentSync.RequestRecheck("局域网代理命令通道已连接");
         try { await wake.WaitAsync(TimeSpan.FromSeconds(12), ct).ConfigureAwait(false); }
         catch (TimeoutException) { }
         Pending? job;
@@ -294,7 +363,7 @@ internal static class LanAgentHost
         lock (c)
         {
             Command? command = null;
-            if (job is { Claimed: false } && ReferenceEquals(c.Pending, job) && Authenticate(account.Id, token) != null)
+            if (!ct.IsCancellationRequested && IsCurrent(c) && job is { Claimed: false } && ReferenceEquals(c.Pending, job))
             {
                 if (accepted) { job.Claimed = true; command = job.Command; }
                 else job.Result.TrySetResult(ExecResult.Fail(QuickActionPlan.AuthorizationChangedMessage));
@@ -307,24 +376,25 @@ internal static class LanAgentHost
 
     internal static bool AuthorizeSelfLogoff(Account account, string token, string id)
     {
-        if (!Channels.TryGetValue(account.Id, out var c)) return false;
+        if (AuthenticatedChannel(account, token, create: false) is not { } c) return false;
         Pending? job;
         lock (c) job = c.Pending;
         if (job == null || job.Command.Id != id || job.Command.Action != RdpSessionOperation.SelfLogoffCapability || !job.Authorized()) return false;
         lock (c)
         {
-            if (!ReferenceEquals(c.Pending, job) || !job.Claimed || job.Confirmed || Authenticate(account.Id, token) == null) return false;
+            if (!IsCurrent(c) || !ReferenceEquals(c.Pending, job) || !job.Claimed || job.Confirmed) return false;
             job.Confirmed = true;
             return true;
         }
     }
 
-    internal static void ReceiveResult(string accountId, string id, bool ok, string message)
+    internal static bool ReceiveResult(Account account, string token, string id, bool ok, string message)
     {
-        if (!Channels.TryGetValue(accountId, out var c)) return;
+        if (AuthenticatedChannel(account, token, create: false) is not { } c) return false;
         lock (c)
-            if (c.Pending is { Claimed: true } p && p.Command.Id == id &&
+            if (IsCurrent(c) && c.Pending is { Claimed: true } p && p.Command.Id == id &&
                 (!ok || p.Command.Action != RdpSessionOperation.SelfLogoffCapability || p.Confirmed))
-                p.Result.TrySetResult(ok ? ExecResult.Success(message) : ExecResult.Fail(message));
+                return p.Result.TrySetResult(ok ? ExecResult.Success(message) : ExecResult.Fail(message));
+        return false;
     }
 }

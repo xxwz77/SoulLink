@@ -303,7 +303,7 @@ namespace SoulLink.Views
                 var accounts = AccountScope.Accounts(App.Config);
                 var allStates = accounts
                     .Where(a => !string.IsNullOrWhiteSpace(a.UserName))
-                    .GroupBy(a => AccountScope.IsLanAgentPaired(a) ? LanAgentLogs.RecordAccount(a.Id) : a.UserName,
+                    .GroupBy(LanAgentLogs.RecordAccountFor,
                         StringComparer.OrdinalIgnoreCase)
                     .Select(g => g.First())
                     .Select(a => GetDisplayState(a) ?? EmptyState(a))

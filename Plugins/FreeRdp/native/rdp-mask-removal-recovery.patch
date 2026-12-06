@@ -1,0 +1,306 @@
+--- a/client/SDL/SDL3/sdl_soullink_video.cpp
++++ b/client/SDL/SDL3/sdl_soullink_video.cpp
+@@ -53,7 +53,8 @@
+ 	Reduced,
+ 	Masked,
+ 	WaitingForMask,
+-	RemovingMask
++	RemovingMask,
++	MaskRecoveryTimedOut = 9
+ };
+ 
+ enum Menu : UINT
+@@ -123,6 +124,9 @@
+ constexpr ULONGLONG NextViewportReplayDelay = 120;
+ constexpr ULONGLONG WakeTimeout = 8000;
+ constexpr ULONGLONG WakeRefreshRetry = 1250;
++constexpr ULONGLONG MaskRecoveryTimeout = 8000;
++constexpr ULONGLONG MaskRecoveryRefreshInterval = 1500;
++constexpr unsigned MaximumMaskRecoveryRefreshAttempts = 4;
+ constexpr unsigned MaximumProtocolResumeAttempts = 4;
+ 
+ enum class WakePhase : uintptr_t { None, Recovering, Presented, TimedOut, Canceled, CachedWhileHidden };
+@@ -270,7 +274,10 @@
+ 	bool awaitingMaskRemoval = false;
+ 	bool replayingRemovalFrame = false;
+ 	bool replacingMask = false;
+-	unsigned hiddenMaskRefreshes = 0;
++	ULONGLONG maskRemovalStartedAt = 0;
++	ULONGLONG maskRemovalConfirmedAt = 0;
++	ULONGLONG nextMaskRecoveryRefresh = 0;
++	unsigned maskRecoveryRefreshAttempts = 0;
+ 	bool pauseProtocol = false;
+ 	bool holdPaint = false;
+ 	bool forcePresent = false;
+@@ -367,6 +374,22 @@
+ 	return control.wake.phase == WakePhase::Recovering;
+ }
+ 
++bool maskRecoveryTimedOut(ULONGLONG now)
++{
++	if (!control.awaitingMaskRemoval)
++		return false;
++	const auto started = control.remoteMaskGate == RemoteMaskGate::Gone ? control.maskRemovalConfirmedAt
++	                                                                 : control.maskRemovalStartedAt;
++	return started && now - started >= MaskRecoveryTimeout;
++}
++
++void startMaskRecovery(ULONGLONG now)
++{
++	control.maskRemovalConfirmedAt = now;
++	control.nextMaskRecoveryRefresh = now;
++	control.maskRecoveryRefreshAttempts = 0;
++}
++
+ bool wakeCanStart()
+ {
+ 	return control.parent && control.ready &&
+@@ -525,7 +548,16 @@
+ void noteViewportInput(WakeTrigger trigger)
+ {
+ 	const auto now = GetTickCount64();
+-	if (!hasRecentViewportInput(now))
++	if (maskRecoveryTimedOut(now))
++	{
++		if (control.remoteMaskGate == RemoteMaskGate::Gone)
++			startMaskRecovery(now);
++		else
++			control.maskRemovalStartedAt = now;
++		startWake(trigger, now);
++		wakeVideoPoll();
++	}
++	else if (!hasRecentViewportInput(now))
+ 	{
+ 		control.pendingViewportWake = trigger;
+ 		wakeVideoPoll();
+@@ -538,7 +570,8 @@
+ 	if (control.awaitingMaskRemoval)
+ 		return;
+ 	control.awaitingMaskRemoval = true;
+-	control.hiddenMaskRefreshes = 0;
++	control.maskRemovalStartedAt = GetTickCount64();
++	control.maskRemovalConfirmedAt = 0;
+ 	control.receivedAtMaskRemoval = control.receivedFrames.load();
+ }
+ 
+@@ -877,7 +910,10 @@
+ 					beginMaskRemoval();
+ 				control.remoteMaskGate = gate;
+ 				if (gate == RemoteMaskGate::Gone)
++				{
+ 					control.receivedAtMaskRemoval = control.receivedFrames.load();
++					startMaskRecovery(GetTickCount64());
++				}
+ 				control.nextMaskRefresh = 0;
+ 				wakeVideoPoll();
+ 			}
+@@ -930,7 +966,7 @@
+ 			sdl_soullink_video_view_shown();
+ 		}
+ 		else if (message == control.viewportClickMessage && wParam == 1 && control.parent &&
+-		         control.ready && control.mode == Mode::Auto)
++		         control.ready && (control.mode == Mode::Auto || maskRecoveryTimedOut(GetTickCount64())))
+ 			noteViewportInput(WakeTrigger::ViewportClick);
+ 		return 0;
+ 	}
+@@ -1209,6 +1245,7 @@
+ 		case Display::Masked: label = L"Background masked"; break;
+ 		case Display::WaitingForMask: label = L"Waiting for remote mask"; break;
+ 		case Display::RemovingMask: label = L"Waiting for remote mask removal"; break;
++		case Display::MaskRecoveryTimedOut: label = L"No fresh desktop frame - reconnect or retry"; break;
+ 		case Display::Normal:
+ 			if (control.mode == Mode::Pause && (!canSuppress || !control.protocolAccepted))
+ 				label = L"RDP pause unavailable - normal";
+@@ -1319,12 +1356,13 @@
+ 		control.protocolResult.store(command << 1);
+ }
+ 
+-void markRefreshResult(Uint64 sequence, bool sent)
++void markRefreshResult(Uint64 sequence, unsigned result)
+ {
+ 	if (sequence)
+-		control.refreshWakeResult.store((sequence << 1) | sent);
+-}
+-
++		control.refreshWakeResult.store((sequence << 3) | result);
++}
++
++template<bool RenewOutput>
+ Uint64 refreshDesktopOnRdpThread(rdpContext* context, void* request, FreeRDP_TimerID, Uint64, Uint64)
+ {
+ 	auto generation = static_cast<Uint64>(reinterpret_cast<uintptr_t>(request));
+@@ -1333,7 +1371,7 @@
+ 		return 0;
+ 	if (generation != sdl_soullink_video_frame_generation() || !control.refreshAllowed.load() ||
+ 	    !freerdp_is_active_state(context) || !context->gdi || context->gdi->suppressOutput ||
+-	    !context->update || !context->update->RefreshRect)
++	    !context->update)
+ 	{
+ 		markRefreshResult(wake, false);
+ 		return 0;
+@@ -1341,29 +1379,46 @@
+ 
+ 	const auto width = context->gdi->width;
+ 	const auto height = context->gdi->height;
+-	bool sent = false;
+-	if (width > 0 && height > 0 && width - 1 <= UINT16_MAX && height - 1 <= UINT16_MAX)
+-	{
+-		const RECTANGLE_16 full = { 0, 0, static_cast<UINT16>(width - 1),
+-		                            static_cast<UINT16>(height - 1) };
+-		sent = context->update->RefreshRect(context, 1, &full) != FALSE;
+-	}
+-	markRefreshResult(wake, sent);
++	unsigned result = 0;
++	if (width > 0 && height > 0 && width <= UINT16_MAX && height <= UINT16_MAX)
++	{
++		if constexpr (RenewOutput)
++		{
++			// The usual GDI helper skips an unchanged local flag. The peer can still
++			// be stuck suppressing updates, so resend only the allow-output message.
++			if (context->update->SuppressOutput &&
++			    freerdp_settings_get_bool(context->settings, FreeRDP_SuppressOutput))
++			{
++				const RECTANGLE_16 area = { 0, 0, static_cast<UINT16>(width), static_cast<UINT16>(height) };
++				result |= context->update->SuppressOutput(context, TRUE, &area) ? 6 : 2;
++			}
++		}
++		if (context->update->RefreshRect &&
++		    freerdp_settings_get_bool(context->settings, FreeRDP_RefreshRect))
++		{
++			const RECTANGLE_16 full = { 0, 0, static_cast<UINT16>(width - 1),
++			                            static_cast<UINT16>(height - 1) };
++			if (context->update->RefreshRect(context, 1, &full))
++				result |= 1;
++		}
++	}
++	markRefreshResult(wake, result);
+ 	return 0;
+ }
+ 
+-void requestHostedRefresh(SdlContext& sdl, ULONGLONG now)
++void requestHostedRefresh(SdlContext& sdl, ULONGLONG now, bool renewOutput = false)
+ {
+ 	auto context = sdl.context();
+ 	auto& wake = control.wake;
+ 	const bool recovering = wakeInProgress();
+-	if (recovering && (wake.refreshAttempts == 2 || now < wake.nextRefreshAt))
++	if (!renewOutput && recovering && (wake.refreshAttempts >= 2 || now < wake.nextRefreshAt))
+ 		return;
+ 	if (!freerdp_settings_get_bool(context->settings, FreeRDP_RefreshRect))
+ 	{
+ 		if (recovering)
+ 			wake.flags |= WakeRefreshUnsupported;
+-		return;
++		if (!renewOutput || !freerdp_settings_get_bool(context->settings, FreeRDP_SuppressOutput))
++			return;
+ 	}
+ 	const auto generation = sdl_soullink_video_frame_generation();
+ 	Uint64 unqueued = 0;
+@@ -1377,7 +1432,8 @@
+ 		wake.nextRefreshAt = now + WakeRefreshRetry;
+ 	}
+ 	auto request = reinterpret_cast<void*>(static_cast<uintptr_t>(generation));
+-	if (freerdp_timer_add(context, 1, refreshDesktopOnRdpThread, request, true) == 0)
++	const auto refresh = renewOutput ? refreshDesktopOnRdpThread<true> : refreshDesktopOnRdpThread<false>;
++	if (freerdp_timer_add(context, 1, refresh, request, true) == 0)
+ 	{
+ 		auto pending = generation;
+ 		control.refreshQueuedGeneration.compare_exchange_strong(pending, 0);
+@@ -1964,8 +2020,12 @@
+ 	control.pendingViewportWake = WakeTrigger::None;
+ 	auto& wake = control.wake;
+ 	const auto refreshResult = control.refreshWakeResult.exchange(0);
+-	if (refreshResult && (refreshResult >> 1) == wake.sequence)
++	if (refreshResult && (refreshResult >> 3) == wake.sequence)
++	{
+ 		wake.flags |= refreshResult & 1 ? WakeRefreshSent : WakeRefreshFailed;
++		if (refreshResult & 2)
++			wake.flags |= refreshResult & 4 ? WakeResumeSent : WakeResumeFailed;
++	}
+ 	if (wakeInProgress())
+ 	{
+ 		if (generation != wake.generation)
+@@ -2000,7 +2060,7 @@
+ 	if (!automatic || !wantsMask || inputOverride)
+ 		control.replacingMask = false;
+ 	if (automatic && wantsMask && !inputOverride && control.awaitingMaskRemoval &&
+-	    control.remoteMaskGate == RemoteMaskGate::Gone)
++	    control.remoteMaskGate == RemoteMaskGate::Gone && !maskRecoveryTimedOut(now))
+ 	{
+ 		// The old helper is gone. The next mask has its own verified marker, so there
+ 		// is no intermediate desktop to display while both states are paused.
+@@ -2104,8 +2164,7 @@
+ 	const bool preparingAway = (prepareBackgroundMask || control.replacingMask) && !remoteMaskPresented;
+ 	const bool allowRefresh = control.parent && viewerVisible && !mask && !control.pauseProtocol && !preparingAway &&
+ 	                          (awaitingRemoval ? control.remoteMaskGate == RemoteMaskGate::Gone : !stopped);
+-	const bool allowHiddenRefresh = canRecoverAway &&
+-	    (wakeInProgress() || awaitingRemoval);
++	const bool allowHiddenRefresh = canRecoverAway && (wakeInProgress() || awaitingRemoval);
+ 	const bool allowMaskRefresh = prepareBackgroundMask && !remoteMaskPresented && !control.pauseProtocol;
+ 	control.refreshAllowed.store(allowRefresh || allowHiddenRefresh || allowMaskRefresh);
+ 	if (allowMaskRefresh && control.backgroundMaskRefreshes < 2 && now >= control.nextMaskRefresh)
+@@ -2114,14 +2173,17 @@
+ 		control.nextMaskRefresh = now + 500;
+ 		requestHostedRefresh(sdl, now);
+ 	}
+-	if (wakeInProgress() && (allowRefresh || allowHiddenRefresh))
++	if (awaitingRemoval && removalConfirmed && (allowRefresh || allowHiddenRefresh) &&
++	    !maskRecoveryTimedOut(now) && now >= control.nextMaskRecoveryRefresh &&
++	    control.maskRecoveryRefreshAttempts < MaximumMaskRecoveryRefreshAttempts)
++	{
++		++control.maskRecoveryRefreshAttempts;
++		control.nextMaskRecoveryRefresh = now + MaskRecoveryRefreshInterval;
++		control.refresh = true;
++		requestHostedRefresh(sdl, now, true);
++	}
++	else if (!awaitingRemoval && wakeInProgress() && (allowRefresh || allowHiddenRefresh))
+ 		requestHostedRefresh(sdl, now);
+-	else if (allowHiddenRefresh && control.hiddenMaskRefreshes < 2 && now >= control.nextMaskRefresh)
+-	{
+-		++control.hiddenMaskRefreshes;
+-		control.nextMaskRefresh = now + 500;
+-		requestHostedRefresh(sdl, now);
+-	}
+ 	const bool wasDrawing = control.drawingWasExpected;
+ 	control.drawingWasExpected = allowRefresh;
+ 	const bool restoreView = allowRefresh && (becameVisible || !wasDrawing || control.viewShown);
+@@ -2135,9 +2197,8 @@
+ 	control.holdPaint = hold;
+ 	control.dropPaint.store(hold);
+ 
+-	if (allowRefresh && now >= control.nextMaskRefresh &&
+-	    (awaitingRemoval || (requestMask && control.remoteMaskGate == RemoteMaskGate::Visible &&
+-	                         !remoteMaskPresented)))
++	if (allowRefresh && !awaitingRemoval && now >= control.nextMaskRefresh &&
++	    requestMask && control.remoteMaskGate == RemoteMaskGate::Visible && !remoteMaskPresented)
+ 	{
+ 		control.nextMaskRefresh = now + 500;
+ 		control.refresh = true;
+@@ -2161,7 +2222,7 @@
+ 		if (cached && now >= control.retryPresentAt)
+ 			presentedCached = presentCachedDesktop(*window);
+ 		control.refresh = !presentedCached || !wasDrawing || becameVisible;
+-		if ((!cached || !wasDrawing || becameVisible) && (!previousPause || !cached))
++		if (!awaitingRemoval && (!cached || !wasDrawing || becameVisible) && (!previousPause || !cached))
+ 			requestHostedRefresh(sdl, now);
+ 	}
+ 
+@@ -2204,7 +2265,7 @@
+ 
+ 	const bool canPresentOnReveal = now >= control.retryPresentAt;
+ 	if (viewerVisible && !mask && !stopped && !control.pauseProtocol && !presentedCached && !preparingAway &&
+-	    (!awaitingRemoval || control.remoteMaskGate == RemoteMaskGate::Gone) &&
++	    (!awaitingRemoval || (removalConfirmed && received > control.receivedAtMaskRemoval)) &&
+ 	    now >= control.retryPresentAt)
+ 	{
+ 		const auto presentedAt = SDL_GetTicksNS();
+@@ -2262,7 +2323,8 @@
+ 		control.lastRemovalDiagnostics = control.lastRemovalFrameBaseline = 0;
+ 	}
+ 
+-	const auto status = control.awaitingMaskRemoval ? Display::RemovingMask
++	const auto status = maskRecoveryTimedOut(now) ? Display::MaskRecoveryTimedOut
++	                  : control.awaitingMaskRemoval ? Display::RemovingMask
+ 	                  : control.pauseProtocol ? Display::ProtocolPaused
+ 	                  : mask ? Display::Masked
+ 	                  : waitingForRemoteMask ? Display::WaitingForMask

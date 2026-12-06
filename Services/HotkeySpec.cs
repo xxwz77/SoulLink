@@ -24,6 +24,8 @@ namespace SoulLink.Services
 
         public bool IsMouse => !string.IsNullOrEmpty(MouseButton);
         internal bool IsBareEscape => !IsMouse && Key == 0x1B && ToModifiers() == 0;
+        internal const uint BrowserBackKey = 0xA6;
+        internal const uint BrowserForwardKey = 0xA7;
 
         internal static HotkeySpec? ParseRdpHotkey(string? value, string? escapeFallback = null)
         {
@@ -99,7 +101,7 @@ namespace SoulLink.Services
             "Right" => ev.IsRightUp,
             "Middle" => ev.IsMiddleUp,
             "X1" => ev.IsXButtonUp && ev.IsXButton1,
-            "X2" => ev.IsXButtonUp && !ev.IsXButton1,
+            "X2" => ev.IsXButtonUp && ev.IsXButton2,
             _ => false
         };
 
@@ -120,6 +122,7 @@ namespace SoulLink.Services
             d[0x25] = "Left"; d[0x26] = "Up"; d[0x27] = "Right"; d[0x28] = "Down";
             d[0x24] = "Home"; d[0x23] = "End"; d[0x21] = "PageUp"; d[0x22] = "PageDown";
             d[0x2D] = "Insert"; d[0x2E] = "Delete";
+            d[BrowserBackKey] = "BrowserBack"; d[BrowserForwardKey] = "BrowserForward";
             d[0xC0] = "`"; d[0xBD] = "-"; d[0xBB] = "=";
             d[0xDB] = "["; d[0xDD] = "]"; d[0xDC] = "\\";
             d[0xBA] = ";"; d[0xDE] = "'"; d[0xBC] = ","; d[0xBE] = "."; d[0xBF] = "/";
@@ -148,6 +151,8 @@ namespace SoulLink.Services
                     case "mousemiddle": r.MouseButton = "Middle"; continue;
                     case "mouse4": case "x1": r.MouseButton = "X1"; continue;
                     case "mouse5": case "x2": r.MouseButton = "X2"; continue;
+                    case "vk_a6": r.Key = BrowserBackKey; continue;
+                    case "vk_a7": r.Key = BrowserForwardKey; continue;
 
                     // ★ 必须同时认 ToString() 产生的中文名。
                     //   ToString 输出「鼠标侧键4」，而这里原来只认 "mouse4"/"x1"，

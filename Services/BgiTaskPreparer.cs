@@ -395,16 +395,22 @@ namespace SoulLink.Services
         ///
         /// 返回 (是否至少发出一次, 实际用了哪条, 说明)
         /// </summary>
-        public static async Task<(bool Sent, string Via, string Note)> SendStopHotkeyAsync(
-            int sessionId, int pid, string hotkey, CancellationToken ct)
+        public static Task<(bool Sent, string Via, string Note)> SendStopHotkeyAsync(
+            int sessionId, int pid, string hotkey, CancellationToken ct) => SendStopHotkeyAsync(sessionId, pid, hotkey, ct, null);
+
+        internal static async Task<(bool Sent, string Via, string Note)> SendStopHotkeyAsync(
+            int sessionId, int pid, string hotkey, CancellationToken ct, Func<bool>? authorize)
         {
+            bool CanSend() => !ct.IsCancellationRequested && authorize?.Invoke() != false;
+            if (!CanSend()) return (false, "none", "发送前目标 BGI 已退出或会话验证失败");
             // ① 投送通道优先
             try
             {
                 var relay = RelayClient.FindBySession(sessionId);
                 if (relay != null && relay.IsConnected)
                 {
-                    var r = await relay.KeyAsync(hotkey, 1).ConfigureAwait(false);
+                    var r = authorize == null ? await relay.KeyAsync(hotkey, 1).ConfigureAwait(false)
+                        : await relay.SendAsync(new { Cmd = "key", Button = hotkey, Count = 1 }, 4000, ct, CanSend).ConfigureAwait(false);
                     if (r != null && r.Ok)
                         return (true, "relay", "已通过投送通道发送「" + hotkey + "」");
                     // 通道在但这次没被接受，继续走兜底
@@ -413,17 +419,9 @@ namespace SoulLink.Services
             catch { /* 通道异常不中断，走兜底 */ }
 
             // ② 兜底：PostMessage 直投到 BGI 主窗口（要求真实 pid）
-            if (pid > 0)
-            {
-                try
-                {
-                    SendHotkeyToSessionPublic(pid, hotkey);
-                    return (true, "postmessage", "投送通道不可用，已改用窗口消息投递「" + hotkey + "」");
-                }
-                catch (Exception ex) { return (false, "none", "两种方式都没能发送快捷键：" + ex.Message); }
-            }
-
-            return (false, "none", "投送通道不可用且找不到 BGI 进程，无法发送快捷键");
+            if (pid > 0 && CanSend() && TrySendHotkeyToSession(pid, hotkey, CanSend))
+                return (true, "postmessage", "投送通道不可用，已改用窗口消息投递「" + hotkey + "」");
+            return (false, "none", "投送通道不可用，目标 BetterGI 窗口未接收快捷键");
         }
 
         /// <summary>
@@ -706,30 +704,33 @@ namespace SoulLink.Services
         /// 只发到指定进程，不抢焦点、不影响其他用户。
         /// </summary>
         public static void SendHotkeyToSessionPublic(int pid, string keyName)
-            => SendHotkeyToSession(pid, keyName);
+            => TrySendHotkeyToSession(pid, keyName);
 
-        private static void SendHotkeyToSession(int pid, string keyName)
+        private static bool TrySendHotkeyToSession(int pid, string keyName, Func<bool>? authorize = null)
         {
             try
             {
                 var spec = HotkeySpec.Parse(keyName);
-                if (spec == null) return;
+                if (spec == null) return false;
 
                 var target = FindMainWindow(pid);
-                if (target == IntPtr.Zero) return;
+                if (target == IntPtr.Zero || authorize?.Invoke() == false ||
+                    GetWindowThreadProcessId(target, out uint owner) == 0 || owner != (uint)pid) return false;
 
                 uint vk = spec.Key;
-                if (vk == 0) return;
+                if (vk == 0) return false;
 
                 // lParam: 重复次数(1) | 扫描码 | 扩展位
                 IntPtr down = (IntPtr)(1 | (MapScan(vk) << 16));
                 IntPtr up = (IntPtr)(1 | (MapScan(vk) << 16) | (1 << 30) | (unchecked((int)0x80000000)));
 
-                PostMessage(target, WM_KEYDOWN, (IntPtr)vk, down);
+                if (!PostMessage(target, WM_KEYDOWN, (IntPtr)vk, down)) return false;
                 System.Threading.Thread.Sleep(60);
-                PostMessage(target, WM_KEYUP, (IntPtr)vk, up);
+                if (GetWindowThreadProcessId(target, out uint currentOwner) != 0 && currentOwner == (uint)pid)
+                    PostMessage(target, WM_KEYUP, (IntPtr)vk, up);
+                return true;
             }
-            catch { }
+            catch { return false; }
         }
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]

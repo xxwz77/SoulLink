@@ -374,9 +374,7 @@ namespace SoulLink
                 try
                 {
                     if (!ManualAgentMode.Enabled) return;
-                    LogBus.Info("手动代理模式已开启", "不会自动投送；等待用户在目标会话启动代理");
-                    int cleaned = ManualAgentMode.CleanAutoAgents();
-                    if (cleaned > 0) LogBus.Info("已清理自动代理", cleaned + " 个");
+                    LogBus.Info("本机手动代理模式已开启", "等待用户在目标本机会话启动代理");
                     var started = await ManualAgentMode.StartForOnlineAccountsAsync().ConfigureAwait(false);
                     if (started.Count > 0)
                         LogBus.Info("已准备等待管道", "会话 " + string.Join("、", started));
@@ -723,6 +721,7 @@ namespace SoulLink
         protected override void OnExit(ExitEventArgs e)
         {
             Services.ScheduleRunnerHost.Shutdown();
+            _ = ManualAgentMode.StopAllAsync();
             Services.LanAgentHost.Stop();
             CloudUpdater.StopReleaseNotifications();
             Services.RemoteLink.Stop();

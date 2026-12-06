@@ -132,7 +132,7 @@ namespace SoulLink.Services
                 ev.X = info.pt.X;
                 ev.Y = info.pt.Y;
                 ev.WheelDelta = msg == WM_MOUSEWHEEL ? (int)(short)((info.mouseData >> 16) & 0xFFFF) : 0;
-                ev.IsXButton1 = ((info.mouseData >> 16) & 0xFFFF) == 1;
+                ev.XButton = (int)(info.mouseData >> 16);
                 ev.IsInjected = (info.flags & 0x01) != 0;
                 ev.HasRawDelta = false;
                 ev.RawDeltaX = 0;
@@ -189,11 +189,13 @@ namespace SoulLink.Services
         public bool IsMiddleUp => Message == 0x0208;
         public bool IsWheel => Message == 0x020A;
 
-        /// <summary>侧键编号：true = X1（后退），false = X2（前进）</summary>
-        public bool IsXButton1 { get; set; }
+        /// <summary>侧键消息的高位字。1 是 X1，2 是 X2。</summary>
+        public int XButton { get; set; }
+        public bool IsXButton1 { get => XButton == 1; set => XButton = value ? 1 : 2; }
+        public bool IsXButton2 => XButton == 2;
 
         public bool IsXButton1Down => Message == 0x020B && IsXButton1;
-        public bool IsXButton2Down => Message == 0x020B && !IsXButton1;
+        public bool IsXButton2Down => Message == 0x020B && IsXButton2;
 
         /// <summary>侧键抬起（WM_XBUTTONUP = 0x020C）。</summary>
         public bool IsXButtonUp => Message == 0x020C;

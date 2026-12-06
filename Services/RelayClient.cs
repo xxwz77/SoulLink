@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.IO.Pipes;
 using System.Net.Http;
 using System.Net.Http.Json;
@@ -54,6 +55,8 @@ namespace SoulLink.Services
         }
         private CancellationTokenSource? _cts;
         private volatile bool _disposed;
+        private static long _nextRegistrationGeneration;
+        internal long RegistrationGeneration { get; } = Interlocked.Increment(ref _nextRegistrationGeneration);
         private readonly SemaphoreSlim _remoteControlUpdate = new(1, 1);
         private int _remoteControlRevision;
 
@@ -65,6 +68,13 @@ namespace SoulLink.Services
         public string AgentInfo { get; private set; } = "";
         public int AgentPid { get; private set; }
         public bool BrokerBacked { get; private set; }
+        internal AgentDeliveryMode? DeliveryMode { get; private set; }
+        internal string? DeliveryOwnerSid { get; private set; }
+        internal long DeliverySessionLogon => DeliveryMode == AgentDeliveryMode.Manual ? _manualDeliveryLogon : _agentSessionLogon;
+        private int _manualDeliveryPeer;
+        private long _manualDeliveryLogon;
+        private DateTime _manualDeliveryStartedUtc;
+        private volatile bool _commandHandshakeComplete;
         internal Version? RunningAgentVersion { get; private set; }
         internal bool RetiringForEngineUpdate { get; private set; }
         internal Func<RelayClient, Task<bool>>? RestoreAfterEngineUpdate { get; set; }
@@ -118,7 +128,7 @@ namespace SoulLink.Services
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, RelayClient>
             LiveRegistry = new System.Collections.Concurrent.ConcurrentDictionary<int, RelayClient>();
 
-        private readonly record struct DeliveryBinding(int SessionId, string UserName, string? AccountId)
+        private readonly record struct DeliveryBinding(int SessionId, string UserName, string? AccountId, long Generation = 0)
         {
             internal string HistoryKey => AccountId is { Length: > 0 }
                 ? "id:" + AccountId : "user:" + SessionService.BareName(UserName);
@@ -135,19 +145,38 @@ namespace SoulLink.Services
 
         /// <summary>登记一个在线通道（由 RdpConsole 在投送成功后调用）。</summary>
         public static void Register(int sessionId, RelayClient relay)
+            => TryRegister(sessionId, relay);
+
+        internal static bool TryRegister(int sessionId, RelayClient relay)
         {
-            if (sessionId <= 0 || relay == null) return;
-            var binding = new DeliveryBinding(relay.SessionId, relay.UserName, relay.AccountId);
-            LatestDelivery[binding.HistoryKey] = binding;
-            LiveRegistry[sessionId] = relay;
+            if (sessionId <= 0 || relay == null || relay.SessionId != sessionId ||
+                !relay.IsConnected || relay._disposed || !relay._commandHandshakeComplete
+                || relay.DeliveryMode != App.Config.Settings.DeliveryMode) return false;
+            var selected = LiveRegistry.AddOrUpdate(sessionId, relay, (_, existing) =>
+                existing.RegistrationGeneration > relay.RegistrationGeneration && existing.IsConnected && !existing._disposed
+                    ? existing : relay);
+            if (!ReferenceEquals(selected, relay)) return false;
+            var binding = new DeliveryBinding(relay.SessionId, relay.UserName, relay.AccountId, relay.RegistrationGeneration);
+            LatestDelivery.AddOrUpdate(binding.HistoryKey, binding, (_, previous) =>
+                previous.Generation > binding.Generation ? previous : binding);
+            AgentDeliveryChannels.Registered(relay);
+            if (relay._disposed || !relay.IsConnected || relay.DeliveryMode != App.Config.Settings.DeliveryMode)
+            {
+                Unregister(sessionId, relay);
+                return false;
+            }
             _ = relay.UpdateRemoteControlAsync();
+            return true;
         }
 
         /// <summary>注销通道（断开时调用）。</summary>
-        public static void Unregister(int sessionId)
+        public static void Unregister(int sessionId, RelayClient relay)
         {
-            LiveRegistry.TryRemove(sessionId, out _);
+            if (LiveRegistry.TryRemove(new KeyValuePair<int, RelayClient>(sessionId, relay)))
+                AgentSync.RequestRecheck("代理命令通道已断开");
         }
+
+        internal static ICollection<RelayClient> ReadRegistered() => LiveRegistry.Values;
 
         /// <summary>
         /// 当前本进程里**仍然连着**的通道所在会话号。
@@ -208,6 +237,38 @@ namespace SoulLink.Services
                 return !p.HasExited && p.SessionId == SessionId;
             }
             catch { return false; }
+        }
+
+        internal bool IsDeliveryCommandAvailable()
+        {
+            int pid = DeliveryMode == AgentDeliveryMode.Manual ? _manualDeliveryPeer : AgentPid;
+            var started = DeliveryMode == AgentDeliveryMode.Manual ? _manualDeliveryStartedUtc : _agentStartedUtc;
+            if (!_commandHandshakeComplete || _disposed || !IsConnected ||
+                _pipe is not { IsConnected: true } pipe || pid <= 0)
+                return false;
+            try
+            {
+                if (!BgiQueuePipe.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint peer) || peer != pid)
+                    return false;
+                // IsConnected and the cached peer PID can both survive an idle client closing.
+                // Inspect the existing asynchronous handle without reading or sending a command.
+                if (!PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero))
+                    return false;
+                using var process = Process.GetProcessById(pid);
+                return !process.HasExited && process.SessionId == SessionId &&
+                    (started == default || process.StartTime.ToUniversalTime() == started);
+            }
+            catch (System.ComponentModel.Win32Exception error) when (error.NativeErrorCode == 5)
+            {
+                // The verified command pipe and login still identify the peer if this process lacks
+                // permission to read extra process details.
+                return !_disposed && IsConnected && pipe.IsConnected;
+            }
+            catch (Exception error) when (error is ArgumentException or InvalidOperationException
+                or IOException or System.ComponentModel.Win32Exception)
+            {
+                return false;
+            }
         }
 
         /// <summary>按会话取「真的活着」的通道；没有或已死则返回 null。</summary>
@@ -344,12 +405,24 @@ namespace SoulLink.Services
         public async Task<(bool ok, string message)> DeployAsync(Account account, int timeoutMs = 20000)
         {
             AccountId = account.Id;
+            bool useBroker = App.Config.Settings.UseBrokerChannel;
+            var mode = useBroker ? AgentDeliveryMode.WindowsService : AgentDeliveryMode.SystemTask;
+            var target = ModuleMessaging.RdpTarget.From(account);
+            var revision = ManualAgentMode.LocalDeliveryRevision;
+            bool CanDeploy() => ManualAgentMode.LocalDeliveryRevision == revision
+                && App.Config.Settings.DeliveryMode == mode
+                && App.Config.Accounts.Exists(current => ReferenceEquals(current, account))
+                && AccountScope.IsAllowed(account, App.Config)
+                && AccountScope.UsesLocalDelivery(account)
+                && ModuleMessaging.RdpTarget.From(account) == target;
+            if (!CanDeploy()) return (false, "本机自动投送的账号或方式已变更。");
+            DeliveryMode = mode;
+            using var waiting = AgentDeliveryChannels.StartWaiting(this, mode);
             string self = SystemLauncher.ResolveSelfExe();
             if (!File.Exists(self)) return (false, "找不到 SoulLink.exe 本体：" + self);
 
             // Broker 投送仍由服务解析自己的代理。计划任务投送使用独立代理，
             // 主程序的单文件发布有外置视频依赖，复制主程序无法得到完整代理。
-            bool useBroker = App.Config.Settings.UseBrokerChannel;
             if (useBroker && AgentSync.InstallingComponents)
                 return (false, "引擎组件正在更换，稍后自动重试。");
             string agent = BrokerInstall.AgentExe;
@@ -383,7 +456,9 @@ namespace SoulLink.Services
                     "会话 " + SessionId + " · 账号 " + account.UserName + " · " + offline);
                 return (false, offline);
             }
-            var originalLogin = WtsSessionQuery.ReadIdentity(SessionId)?.LogonTime;
+            var originalBrokerLogin = useBroker
+                ? RdpSessionOperation.Inspect(SessionId, requireActualDisconnectedState: true) : null;
+            var originalLogin = originalBrokerLogin?.LogonTime ?? WtsSessionQuery.ReadIdentity(SessionId)?.LogonTime;
             System.Security.Principal.SecurityIdentifier? expectedOwner = null;
             if (!useBroker)
             {
@@ -413,6 +488,11 @@ namespace SoulLink.Services
 
             SystemLauncher.Result launch;
             bool brokerProgramRegistered = false;
+            if (!CanDeploy())
+            {
+                _cts.Cancel();
+                return (false, "本机自动投送的账号或方式已变更。");
+            }
             if (useBroker)
             {
                 var broker = await BrokerProtocol.SendAsync(new BrokerProtocol.Request
@@ -459,9 +539,10 @@ namespace SoulLink.Services
             if (!connected)
                 return (false, "注入代理已启动（PID " + launch.Pid + "）但没有连回宿主管道。"
                     + "可能是目标会话不接受后台进程，或杀软拦截了命名管道。");
+            string? verifiedBrokerPeerSid = null;
             if (BrokerBacked)
             {
-                string? rejected = VerifyAgentPipe(launch.Pid);
+                string? rejected = VerifyAgentPipe(launch.Pid, out verifiedBrokerPeerSid);
                 if (rejected != null)
                 {
                     LogBus.Error("管理员代理校验未通过", rejected);
@@ -475,12 +556,24 @@ namespace SoulLink.Services
             var pong = await SendAsync(new { Cmd = "ping" }, 5000).ConfigureAwait(false);
             if (pong != null && pong.Ok)
             {
+                if (!CanDeploy()) return (false, "本机自动投送的账号或方式已变更。");
                 if (pong.SessionId != SessionId || !string.Equals(pong.Nonce, deploymentNonce, StringComparison.Ordinal))
                     return (false, "会话代理的部署认证未通过。");
                 if (BrokerBacked && (!pong.Elevated || !pong.DesktopOk))
                     return (false, "管理员代理自检未通过。");
-                if (!BrokerBacked && !MatchesScheduledPeer())
+                if (BrokerBacked)
+                {
+                    var current = RdpSessionOperation.Inspect(SessionId, requireActualDisconnectedState: true);
+                    bool? matches = MatchesBrokerDeliveryIdentity(SessionId, originalBrokerLogin, current,
+                        RdpSessionOperation.ResolveOwner(account.UserName), verifiedBrokerPeerSid);
+                    if (matches == false)
+                        return (false, "管理员代理的 Windows 账号、会话或登录身份已变更。");
+                    DeliveryOwnerSid = matches == true ? verifiedBrokerPeerSid : null;
+                }
+                else if (!MatchesScheduledPeer())
                     return (false, "计划任务代理的进程、账号或登录实例已变更。");
+                else
+                    DeliveryOwnerSid = expectedOwner!.Value;
                 using var process = Process.GetProcessById(AgentPid);
                 _agentStartedUtc = process.StartTime.ToUniversalTime();
                 _agentSessionLogon = originalLogin ?? 0;
@@ -495,6 +588,7 @@ namespace SoulLink.Services
                 BgiSessionRunAsAdminSupported = pong.BgiSessionRunAsAdminSupported;
                 RemoteMaskSupported = pong.RemoteMaskSupported && deploymentNonce is { Length: 32 };
                 SupportsStillCapture = pong.StillCapture;
+                _commandHandshakeComplete = true;
                 return (true, "代理就绪 · " + AgentInfo + " · 屏幕 " + ScreenWidth + "x" + ScreenHeight);
             }
             return (false, "代理握手无响应，拒绝标记为就绪");
@@ -508,10 +602,12 @@ namespace SoulLink.Services
         /// </summary>
         public async Task<(bool ok, string message)> ListenAsync(int timeoutMs = 60000)
         {
-            _cts = new CancellationTokenSource();
-
             // 通道已就绪就直接复用，不重建
-            if (IsConnected) return (true, "通道已就绪");
+            if (_commandHandshakeComplete && IsConnected) return (true, "通道已就绪");
+            DeliveryMode = AgentDeliveryMode.Manual;
+            using var waiting = AgentDeliveryChannels.StartWaiting(this, AgentDeliveryMode.Manual);
+            var original = RdpSessionOperation.Inspect(SessionId);
+            _cts = new CancellationTokenSource();
 
             var accepted = AcceptAgentAsync(timeoutMs, _cts.Token);
             var events = AcceptEventsAsync(timeoutMs, _cts.Token);
@@ -532,14 +628,50 @@ namespace SoulLink.Services
             var pong = await SendAsync(new { Cmd = "ping" }, 5000).ConfigureAwait(false);
             if (pong != null && pong.Ok)
             {
+                if (pong.SessionId != SessionId || original == null ||
+                    RdpSessionOperation.Inspect(SessionId) is not { } current ||
+                    original.LogonTime != current.LogonTime || original.OwnerSid != current.OwnerSid ||
+                    !TryRecordManualDelivery(current))
+                    return (false, "手动代理的 Windows 账号、会话或登录身份无法核实。");
                 AgentInfo = pong.Info;
                 ScreenWidth = pong.ScreenWidth;
                 ScreenHeight = pong.ScreenHeight;
                 BgiSessionLaunchSupported = pong.BgiSessionLaunchSupported;
                 BgiSessionRunAsAdminSupported = pong.BgiSessionRunAsAdminSupported;
+                _commandHandshakeComplete = true;
                 return (true, "手动代理就绪 · " + AgentInfo + " · 屏幕 " + ScreenWidth + "x" + ScreenHeight);
             }
             return (false, "手动代理连上了但没有响应握手");
+        }
+
+        private bool TryRecordManualDelivery(RdpSessionOperation.Session login)
+        {
+            try
+            {
+                if (_pipe is not { IsConnected: true } pipe ||
+                    !BgiQueuePipe.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint peer) ||
+                    peer == 0 || peer > int.MaxValue) return false;
+                using var process = Process.GetProcessById((int)peer);
+                if (process.SessionId != SessionId || !ManualPeerOwnsLogin(pipe, (int)peer, login.OwnerSid))
+                    return false;
+                _manualDeliveryPeer = (int)peer;
+                _manualDeliveryLogon = login.LogonTime;
+                DeliveryOwnerSid = login.OwnerSid;
+                try { _manualDeliveryStartedUtc = process.StartTime.ToUniversalTime(); }
+                catch (System.ComponentModel.Win32Exception error) when (error.NativeErrorCode == 5) { }
+                return true;
+            }
+            catch (Exception error) when (error is ArgumentException or InvalidOperationException
+                or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { return false; }
+        }
+
+        private static bool ManualPeerOwnsLogin(NamedPipeServerStream pipe, int pid, string owner)
+        {
+            try { return BrokerSecurity.InspectProcess(pid).Sid == owner; }
+            catch (System.ComponentModel.Win32Exception error) when (error.NativeErrorCode == 5)
+            {
+                return RdpSessionOperation.ResolveOwner(pipe.GetImpersonationUserName()) == owner;
+            }
         }
 
         private async Task<bool> AcceptAgentAsync(int timeoutMs, CancellationToken ct)
@@ -582,18 +714,33 @@ namespace SoulLink.Services
         /// 管理员代理身份校验：连回管道的进程必须就是我们投出去的那个 PID、
         /// 且处于目标会话、令牌已提权且在管理员组。返回 null 表示通过。
         /// </summary>
-        private string? VerifyAgentPipe(int agentPid)
+        internal static bool? MatchesBrokerDeliveryIdentity(int sessionId, RdpSessionOperation.Session? original,
+            RdpSessionOperation.Session? current, string? configuredSid, string? peerSid)
         {
+            if (string.IsNullOrEmpty(peerSid)) return null;
+            if ((configuredSid != null && configuredSid != peerSid) ||
+                (original != null && (original.Id != sessionId || original.OwnerSid != peerSid)) ||
+                (current != null && (current.Id != sessionId || current.OwnerSid != peerSid)) ||
+                (original != null && current != null && original.LogonTime != current.LogonTime))
+                return false;
+            return configuredSid != null && original is { LogonTime: > 0 } && current is { LogonTime: > 0 }
+                ? true : null;
+        }
+
+        private string? VerifyAgentPipe(int agentPid, out string? peerSid)
+        {
+            peerSid = null;
             try
             {
                 if (_pipe == null) return "注入管道尚未建立";
-                if (!GetNamedPipeClientProcessId(_pipe.SafePipeHandle.DangerousGetHandle(), out int pid))
+                if (!BgiQueuePipe.GetNamedPipeClientProcessId(_pipe.SafePipeHandle, out uint pid))
                     return "无法确认连回管道的进程（错误 " + System.Runtime.InteropServices.Marshal.GetLastWin32Error() + "）";
                 if (pid != agentPid) return "连回管道的进程（PID " + pid + "）不是本次投送的代理（PID " + agentPid + "）";
-                var identity = BrokerSecurity.InspectProcess(pid);
+                var identity = BrokerSecurity.InspectProcess(agentPid);
                 if (identity.SessionId != SessionId) return "代理落在会话 " + identity.SessionId + "，不是目标会话 " + SessionId;
                 if (!identity.Elevated) return "代理未获得提权令牌";
                 if (!identity.Administrator) return "代理令牌不在管理员组";
+                peerSid = identity.Sid;
                 return null;
             }
             catch (Exception ex) { return "校验管理员代理失败：" + ex.Message; }
@@ -896,6 +1043,7 @@ namespace SoulLink.Services
         {
             if (!IsConnected) return;
             IsConnected = false;
+            Unregister(SessionId, this);
             StateChanged?.Invoke(this, false);
         }
 
@@ -1394,8 +1542,10 @@ namespace SoulLink.Services
             => SendAsync(new { Cmd = "frame", Count = -1 }, 8000);
         public Task<RelayResponse?> WindowsAsync() => SendAsync(new { Cmd = "windows" });
 
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetNamedPipeClientProcessId(IntPtr pipe, out int pid);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool PeekNamedPipe(Microsoft.Win32.SafeHandles.SafePipeHandle pipe,
+            IntPtr buffer, uint bufferSize, IntPtr bytesRead, IntPtr bytesAvailable, IntPtr bytesRemaining);
 
         public void Dispose()
         {
@@ -1404,6 +1554,7 @@ namespace SoulLink.Services
                 + " BrokerBacked=" + BrokerBacked + " 调用方=" + InputTrace.Caller());
             if (_disposed) return;
             _disposed = true;
+            Unregister(SessionId, this);
             try { _cts?.Cancel(); } catch { }
 
             // ★ 管道写出必须是“尽力而为且不阻塞”：代理已经挂掉时对命名管道
@@ -1411,7 +1562,7 @@ namespace SoulLink.Services
             //   这里把两个收尾指令交给后台线程，Dispose 本身立刻返回。
             var writer = _writer;
             bool connected = IsConnected;
-            if (writer != null && connected)
+            if (writer != null && connected && _commandHandshakeComplete)
             {
                 _ = System.Threading.Tasks.Task.Run(() =>
                 {

@@ -52,6 +52,11 @@ internal sealed class LanAgentListener : IDisposable
             while (!token.IsCancellationRequested)
             {
                 var client = await socket.AcceptTcpClientAsync(token).ConfigureAwait(false);
+                if (client.Client.RemoteEndPoint is not IPEndPoint peer || !IsLanAddress(peer.Address))
+                {
+                    client.Dispose();
+                    continue;
+                }
                 if (!slots.Wait(0)) { client.Dispose(); continue; }
                 _ = ServeAsync(client, token);
             }
@@ -134,7 +139,11 @@ internal sealed class LanAgentListener : IDisposable
         switch (request[0], uri.AbsolutePath)
         {
             case ("GET", "/v1/check"):
-                LanAgentHost.NoteCheck(account.Id);
+                if (!LanAgentHost.NoteCheck(account, token))
+                {
+                    await ReplyAsync(tls, 401, new { error = "配对无效" }, ct).ConfigureAwait(false);
+                    return;
+                }
                 result = new { status = "paired", accountId = account.Id };
                 break;
             case ("GET", "/v1/poll"):
@@ -163,9 +172,8 @@ internal sealed class LanAgentListener : IDisposable
                     if (row.ValueKind != JsonValueKind.Object || !row.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String ||
                         !row.TryGetProperty("ok", out var ok) || ok.ValueKind is not (JsonValueKind.True or JsonValueKind.False) ||
                         !row.TryGetProperty("message", out var msg) || msg.ValueKind != JsonValueKind.String) throw new InvalidDataException();
-                    LanAgentHost.ReceiveResult(account.Id, id.GetString()!, ok.GetBoolean(), msg.GetString()!);
+                    result = new { accepted = LanAgentHost.ReceiveResult(account, token, id.GetString()!, ok.GetBoolean(), msg.GetString()!) };
                 }
-                result = new { accepted = true };
                 break;
             default: await ReplyAsync(tls, 404, new { }, ct); return;
         }

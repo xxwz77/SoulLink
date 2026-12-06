@@ -1,0 +1,56 @@
+Base SDL shared by FreeRDP DEV 1.0.29 through 1.0.34.
+
+--- a/client/SDL/SDL3/sdl_soullink_video.cpp
++++ b/client/SDL/SDL3/sdl_soullink_video.cpp
+@@ -71,6 +71,7 @@ enum Menu : UINT
+ constexpr wchar_t StateProperty[] = L"SoulLink.Dev.Rdp.State.v1";
+ constexpr wchar_t ReadyProperty[] = L"SoulLink.Dev.Rdp.Ready.v1";
+ constexpr wchar_t FirstFrameProperty[] = L"SoulLink.Dev.Rdp.FirstFrame.v1";
++constexpr wchar_t DesktopPixelsProperty[] = L"SoulLink.Dev.Rdp.DesktopPixels.v1";
+ constexpr wchar_t ReceivedFramesProperty[] = L"SoulLink.Dev.Rdp.ReceivedFrames.v1";
+ constexpr wchar_t PresentedFramesProperty[] = L"SoulLink.Dev.Rdp.PresentedFrames.v1";
+ constexpr wchar_t UploadedBytesProperty[] = L"SoulLink.Dev.Rdp.UploadedBytes.v1";
+@@ -302,6 +303,7 @@ struct Control
+ 	uintptr_t lastReceivedFrames = 0;
+ 	uintptr_t lastPresentedFrames = 0;
+ 	uintptr_t lastUploadedBytes = 0;
++	uintptr_t lastDesktopPixels = 0;
+ 	uintptr_t lastRemovalDiagnostics = 0;
+ 	uintptr_t lastRemovalFrameBaseline = 0;
+ 	Uint64 observedGeneration = 0;
+@@ -729,6 +731,8 @@ LRESULT CALLBACK windowProcedure(HWND hwnd, UINT message, WPARAM wParam, LPARAM
+ 		RemovePropW(hwnd, StateProperty);
+ 		RemovePropW(hwnd, ReadyProperty);
+ 		RemovePropW(hwnd, FirstFrameProperty);
++		RemovePropW(hwnd, DesktopPixelsProperty);
++		control.lastDesktopPixels = 0;
+ 		RemovePropW(hwnd, RemovalDiagnosticsProperty);
+ 		RemovePropW(hwnd, RemovalFrameBaselineProperty);
+ 		RemovePropW(hwnd, ReceivedFramesProperty);
+@@ -1545,6 +1549,11 @@ void sdl_soullink_video_renderer_reset()
+ {
+ 	if (!control.parent)
+ 		return;
++	if (control.lastDesktopPixels)
++	{
++		RemovePropW(control.window, DesktopPixelsProperty);
++		control.lastDesktopPixels = 0;
++	}
+ 	RemovePropW(control.window, FirstFrameProperty);
+ 	control.firstFrame = false;
+ 	control.uploadedMaskMarker = control.presentedMaskMarker = control.cachedBackgroundMaskMarker = 0;
+@@ -1628,6 +1637,14 @@ void sdl_soullink_video_mask_uploaded(SDL_Surface* surface)
+ {
+ 	control.uploadedReceived = control.receivedFrames.load(std::memory_order_relaxed);
+ 	control.uploadedMaskMarker = sdl_soullink_video_mask_matches(surface) ? control.remoteMaskMarker : 0;
++	if (!control.parent || !control.window || !surface ||
++	    surface->w <= 0 || surface->w > UINT16_MAX || surface->h <= 0 || surface->h > UINT16_MAX)
++		return;
++
++	// The primary GDI surface supplies the decoded desktop size, independent of viewport scaling.
++	// Publish the pair in a single HWND property so the host cannot see a torn resize.
++	const auto pixels = (static_cast<uintptr_t>(surface->w) << 16) | static_cast<uintptr_t>(surface->h);
++	publishProperty(DesktopPixelsProperty, pixels, control.lastDesktopPixels);
+ }
+ 
+ bool sdl_soullink_video_can_present_cached()

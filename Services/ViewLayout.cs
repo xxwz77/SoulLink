@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Windows;
 
 namespace SoulLink.Services
 {
@@ -69,6 +68,8 @@ namespace SoulLink.Services
     /// </summary>
     public static class ViewLayout
     {
+        internal readonly record struct TileAspect(double Ratio, double InsetWidth, double InsetHeight);
+
         /// <summary>格子之间的间距（物理像素）。</summary>
         public const int Gap = 8;
 
@@ -109,6 +110,48 @@ namespace SoulLink.Services
                 default:
                     return ComputeTwoColumn(viewportWidth, viewportHeight, count);
             }
+        }
+
+        internal static ViewLayoutResult ComputeAspectLocked(int width, int height, ConsoleLayoutMode mode,
+            IReadOnlyList<TileAspect> sources)
+        {
+            width = Math.Max(1, width);
+            height = Math.Max(1, height);
+            if (sources.Count == 1)
+            {
+                // A lone tile can use the entire viewport in every tiled layout.
+                int x = Math.Min(Gap, (width - 1) / 2), y = Math.Min(Gap, (height - 1) / 2);
+                return new ViewLayoutResult([new TileRect(0, x, y, width - 2 * x, height - 2 * y)], height, height);
+            }
+            if (mode is ConsoleLayoutMode.Grid or ConsoleLayoutMode.Single || sources.Count == 0)
+                return Compute(width, height, mode, sources.Count);
+
+            int columns = mode == ConsoleLayoutMode.TwoColumn && width >= 480 ? 2 : 1;
+            int columnWidth = Math.Max(1, (width - Gap * (columns + 1)) / columns);
+            int heightLimit = Math.Max(1, columns == 1 ? (int)(height * 0.92) : height - 2 * Gap);
+            var tiles = new List<TileRect>(sources.Count);
+            int top = Gap;
+            for (int row = 0; row < sources.Count; row += columns)
+            {
+                int rowHeight = 0;
+                for (int column = 0; column < columns && row + column < sources.Count; column++)
+                {
+                    int index = row + column;
+                    var source = sources[index];
+                    double ratio = source.Ratio > 0 ? source.Ratio : Aspect;
+                    int tileHeight = (int)Math.Clamp(
+                        Math.Round(Math.Max(1, columnWidth - source.InsetWidth) / ratio + source.InsetHeight),
+                        1, heightLimit);
+                    int tileWidth = (int)Math.Clamp(
+                        Math.Round(Math.Max(1, tileHeight - source.InsetHeight) * ratio + source.InsetWidth),
+                        1, columnWidth);
+                    int left = Gap + column * (columnWidth + Gap) + (columnWidth - tileWidth) / 2;
+                    tiles.Add(new TileRect(index, left, top, tileWidth, tileHeight));
+                    rowHeight = Math.Max(rowHeight, tileHeight);
+                }
+                top += rowHeight + Gap;
+            }
+            return new ViewLayoutResult(tiles, top, height);
         }
 
         /// <summary>网格：按接近正方形的行列数等分，铺满视口，不滚动。</summary>
