@@ -1,0 +1,272 @@
+--- a/client/SDL/SDL3/sdl_soullink_video.cpp
++++ b/client/SDL/SDL3/sdl_soullink_video.cpp
+@@ -217,6 +217,45 @@
+ 	if (!end || *end || value > UINTPTR_MAX)
+ 		return 0;
+ 	return static_cast<uintptr_t>(value);
++}
++
++constexpr unsigned MaskSamplesAcross = 4;
++constexpr unsigned MaskSamplesDown = 3;
++using MaskSamples = std::array<std::array<Uint8, 3>, MaskSamplesAcross * MaskSamplesDown>;
++
++bool readMaskSamples(SDL_Surface* surface, MaskSamples& colors)
++{
++	if (!surface || surface->w < 2 * MaskSamplesAcross || surface->h < 2 * MaskSamplesDown)
++		return false;
++	for (unsigned y = 0; y < MaskSamplesDown; ++y)
++	{
++		for (unsigned x = 0; x < MaskSamplesAcross; ++x)
++		{
++			auto& pixel = colors[y * MaskSamplesAcross + x];
++			Uint8 alpha{};
++			if (!SDL_ReadSurfacePixel(surface, (2 * x + 1) * surface->w / (2 * MaskSamplesAcross),
++			                          (2 * y + 1) * surface->h / (2 * MaskSamplesDown),
++			                          &pixel[0], &pixel[1], &pixel[2], &alpha))
++				return false;
++		}
++	}
++	return true;
++}
++
++bool maskPixelsChanged(const MaskSamples& mask, const MaskSamples& candidate)
++{
++	unsigned changed = 0;
++	for (size_t i = 0; i < mask.size(); ++i)
++	{
++		const auto& before = mask[i];
++		const auto& after = candidate[i];
++		const auto delta = std::abs(int(before[0]) - int(after[0])) +
++		                   std::abs(int(before[1]) - int(after[1])) +
++		                   std::abs(int(before[2]) - int(after[2]));
++		if (delta >= 54 && ++changed >= 3)
++			return true;
++	}
++	return false;
+ }
+ 
+ struct Control
+@@ -315,8 +354,16 @@
+ 	ULONGLONG nextMaskCacheAt = 0;
+ 	unsigned maskCacheAttempts = 0;
+ 	unsigned backgroundMaskRefreshes = 0;
++	Uint64 maskRemovalGeneration = 0;
+ 	Uint64 receivedAtMaskRemoval = 0;
++	Uint64 receivedAtMaskConfirmation = 0;
++	Uint64 uploadedGeneration = 0;
+ 	Uint64 uploadedReceived = 0;
++	Uint64 uploadedFullDesktopReception = 0;
++	Uint64 sampledMaskGeneration = 0;
++	Uint64 sampledMaskMarker = 0;
++	MaskSamples sampledMaskPixels{};
++	bool uploadShowsDesktopAfterMask = false;
+ 	ULONGLONG nextMaskRefresh = 0;
+ 	Uint64 presentedFrames = 0;
+ 	Uint64 lastVisiblePresentation = 0;
+@@ -336,6 +383,7 @@
+ 	std::atomic<bool> hasDesktop{ false };
+ 	std::atomic<Uint64> frameGeneration{ 1 };
+ 	std::atomic<Uint64> receivedFrames{ 0 };
++	std::atomic<Uint64> fullDesktopReception{ 0 };
+ 	std::atomic<bool> refreshAllowed{ false };
+ 	std::atomic<Uint64> refreshQueuedGeneration{ 0 };
+ 	std::atomic<Uint64> refreshWakeSequence{ 0 };
+@@ -574,7 +622,15 @@
+ 	control.awaitingMaskRemoval = true;
+ 	control.maskRemovalStartedAt = GetTickCount64();
+ 	control.maskRemovalConfirmedAt = 0;
++	control.maskRemovalGeneration = control.frameGeneration.load();
+ 	control.receivedAtMaskRemoval = control.receivedFrames.load();
++	control.receivedAtMaskConfirmation = control.receivedAtMaskRemoval;
++	control.uploadShowsDesktopAfterMask = false;
++	if (wakeInProgress())
++	{
++		control.wake.receivedAt = 0;
++		control.wake.flags &= ~WakeNewUpdate;
++	}
+ }
+ 
+ bool canRouteHostedKeyboard()
+@@ -915,7 +971,9 @@
+ 				control.remoteMaskGate = gate;
+ 				if (gate == RemoteMaskGate::Gone)
+ 				{
+-					control.receivedAtMaskRemoval = control.receivedFrames.load();
++					// The mask can already be absent in a decoded frame before the host's
++					// acknowledgement reaches SDL. Keep the start-of-removal baseline.
++					control.receivedAtMaskConfirmation = control.receivedFrames.load();
+ 					startMaskRecovery(GetTickCount64());
+ 				}
+ 				control.nextMaskRefresh = 0;
+@@ -927,6 +985,7 @@
+ 		         static_cast<Uint64>(wParam) != control.remoteMaskMarker)
+ 		{
+ 			control.remoteMaskMarker = wParam;
++			control.sampledMaskMarker = 0;
+ 			control.cachedBackgroundMaskMarker = 0;
+ 			control.maskCacheReceivedAt = 0;
+ 			control.nextMaskCacheAt = 0;
+@@ -1541,6 +1600,7 @@
+ 	if (!sdl_soullink_video_host_requested())
+ 		return;
+ 	control.hasDesktop.store(false);
++	control.fullDesktopReception.store(0);
+ 	control.frameGeneration.fetch_add(1);
+ 	control.refreshQueuedGeneration.store(0);
+ }
+@@ -1635,8 +1695,27 @@
+ 
+ void sdl_soullink_video_mask_uploaded(SDL_Surface* surface)
+ {
++	control.uploadedGeneration = control.frameGeneration.load();
+ 	control.uploadedReceived = control.receivedFrames.load(std::memory_order_relaxed);
++	control.uploadedFullDesktopReception = control.fullDesktopReception.load();
+ 	control.uploadedMaskMarker = sdl_soullink_video_mask_matches(surface) ? control.remoteMaskMarker : 0;
++	control.uploadShowsDesktopAfterMask = false;
++	const bool sameMask = control.remoteMaskMarker && control.sampledMaskMarker == control.remoteMaskMarker &&
++	                      control.sampledMaskGeneration == control.uploadedGeneration;
++	if (!sameMask && control.uploadedMaskMarker && readMaskSamples(surface, control.sampledMaskPixels))
++	{
++		control.sampledMaskMarker = control.uploadedMaskMarker;
++		control.sampledMaskGeneration = control.uploadedGeneration;
++	}
++	else if (sameMask && !control.uploadedMaskMarker && control.awaitingMaskRemoval &&
++	         control.uploadedGeneration == control.maskRemovalGeneration &&
++	         control.uploadedReceived > control.receivedAtMaskRemoval)
++	{
++		// A cursor update or a change near only the marker must not uncover the old mask.
++		MaskSamples candidate{};
++		control.uploadShowsDesktopAfterMask = readMaskSamples(surface, candidate) &&
++		                                     maskPixelsChanged(control.sampledMaskPixels, candidate);
++	}
+ 	if (!control.parent || !control.window || !surface ||
+ 	    surface->w <= 0 || surface->w > UINT16_MAX || surface->h <= 0 || surface->h > UINT16_MAX)
+ 		return;
+@@ -1649,9 +1728,27 @@
+ 
+ bool sdl_soullink_video_can_present_cached()
+ {
+-	return control.replayingRemovalFrame || !control.awaitingMaskRemoval ||
+-	       (control.remoteMaskGate == RemoteMaskGate::Gone &&
+-	        control.uploadedReceived > control.receivedAtMaskRemoval && !control.uploadedMaskMarker);
++	if (control.replayingRemovalFrame || !control.awaitingMaskRemoval)
++		return true;
++	if (control.remoteMaskGate != RemoteMaskGate::Gone || control.uploadedMaskMarker ||
++	    control.uploadedGeneration != control.maskRemovalGeneration ||
++	    control.uploadedGeneration != control.frameGeneration.load() ||
++	    control.uploadedReceived <= control.receivedAtMaskRemoval)
++		return false;
++
++	const bool sampledCurrentMask = control.remoteMaskMarker &&
++	    control.sampledMaskMarker == control.remoteMaskMarker &&
++	    control.sampledMaskGeneration == control.maskRemovalGeneration;
++	// The peer can send the same wallpaper as the old mask. A full desktop update
++	// received after confirmation is evidence even when the sampled colors match.
++	if (control.uploadedFullDesktopReception > control.receivedAtMaskConfirmation &&
++	    control.uploadedFullDesktopReception <= control.uploadedReceived)
++		return true;
++	if (sampledCurrentMask)
++		return control.uploadShowsDesktopAfterMask;
++	// With no marker to retire, preserve the post-confirmation behavior for cancellations
++	// before a mask was assigned. An assigned but unobserved marker needs a full update.
++	return !control.remoteMaskMarker && control.uploadedReceived > control.receivedAtMaskConfirmation;
+ }
+ 
+ void sdl_soullink_video_uploaded(Uint64 bytes)
+@@ -1707,10 +1804,14 @@
+ 		    SetPropW(control.window, FirstFrameProperty, reinterpret_cast<HANDLE>(1)) != FALSE;
+ }
+ 
+-bool sdl_soullink_video_enqueue_paint()
++bool sdl_soullink_video_enqueue_paint(bool fullDesktop)
+ {
+ 	if (sdl_soullink_video_host_requested())
+-		control.receivedFrames.fetch_add(1, std::memory_order_relaxed);
++	{
++		const auto received = control.receivedFrames.fetch_add(1, std::memory_order_relaxed) + 1;
++		if (fullDesktop)
++			control.fullDesktopReception.store(received);
++	}
+ 	control.hasDesktop.store(true);
+ 	if (!control.dropPaint.load())
+ 		return true;
+@@ -2050,7 +2151,8 @@
+ 			wake.generation = generation;
+ 			wake.receivedAtStart = control.receivedFrames.load(std::memory_order_relaxed);
+ 		}
+-		if (!wake.receivedAt && control.receivedFrames.load(std::memory_order_relaxed) > wake.receivedAtStart)
++		if (!control.awaitingMaskRemoval && !wake.receivedAt &&
++		    control.receivedFrames.load(std::memory_order_relaxed) > wake.receivedAtStart)
+ 		{
+ 			wake.receivedAt = now;
+ 			wake.flags |= WakeNewUpdate;
+@@ -2158,6 +2260,11 @@
+ 	const bool canRecoverAway = control.parent && viewportAway && !control.pauseProtocol &&
+ 	    (removalConfirmed || (wakeInProgress() && !control.awaitingMaskRemoval));
+ 	const auto received = control.receivedFrames.load();
++	if (control.awaitingMaskRemoval && control.maskRemovalGeneration != generation)
++	{
++		control.maskRemovalGeneration = generation;
++		control.receivedAtMaskRemoval = control.receivedAtMaskConfirmation = received;
++	}
+ 	const auto recoveryBaseline = std::max(wakeInProgress() ? wake.receivedAtStart : Uint64{0},
+ 	    removalConfirmed ? control.receivedAtMaskRemoval : Uint64{0});
+ 	if (canRecoverAway && window && received > recoveryBaseline &&
+@@ -2169,6 +2276,11 @@
+ 		control.remoteMaskMarker = 0;
+ 		control.presentedMaskMarker = control.cachedBackgroundMaskMarker = 0;
+ 		control.nextMaskRefresh = 0;
++		if (wakeInProgress() && !wake.receivedAt)
++		{
++			wake.receivedAt = now;
++			wake.flags |= WakeNewUpdate;
++		}
+ 		finishWake(WakePhase::CachedWhileHidden, now);
+ 	}
+ 	const bool awaitingRemoval = control.awaitingMaskRemoval;
+@@ -2331,7 +2443,8 @@
+ 		if (removed && fresh && control.uploadedReceived <= baseline)
+ 			diagnostics |= RemovalWaitingForCommit;
+ 		publishProperty(RemovalDiagnosticsProperty, diagnostics, control.lastRemovalDiagnostics);
+-		publishProperty(RemovalFrameBaselineProperty, static_cast<uintptr_t>(baseline + 1), control.lastRemovalFrameBaseline);
++		publishProperty(RemovalFrameBaselineProperty, static_cast<uintptr_t>(control.receivedAtMaskConfirmation + 1),
++		                control.lastRemovalFrameBaseline);
+ 	}
+ 	else if (control.parent && control.lastRemovalDiagnostics)
+ 	{
+--- a/client/SDL/SDL3/sdl_soullink_video.hpp
++++ b/client/SDL/SDL3/sdl_soullink_video.hpp
+@@ -24,7 +24,7 @@
+ void sdl_soullink_video_uploaded(Uint64 bytes);
+ void sdl_soullink_video_presented(Uint64 generation);
+ bool sdl_soullink_video_protocol_pause(bool automatic);
+-bool sdl_soullink_video_enqueue_paint();
++bool sdl_soullink_video_enqueue_paint(bool fullDesktop);
+ bool sdl_soullink_video_present_allowed();
+ void sdl_soullink_video_handle_input(SdlContext& sdl, SDL_Event& event);
+ void sdl_soullink_video_bind(SdlContext& sdl);
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -773,7 +773,21 @@
+ 	const INT32 ninvalid = hwnd->ninvalid;
+ 	const GDI_RGN* cinvalid = hwnd->cinvalid;
+ 
+-	if (ninvalid < 1 || !sdl_soullink_video_enqueue_paint() || gdi->suppressOutput)
++	if (ninvalid < 1)
++		return TRUE;
++	bool fullDesktop = false;
++	if (sdl_soullink_video_host_requested() && !gdi->suppressOutput)
++	{
++		// A bounding box of separate dirty rectangles is not a full desktop update.
++		for (INT32 i = 0; i < ninvalid && !fullDesktop; ++i)
++		{
++			const auto& rect = cinvalid[i];
++			fullDesktop = rect.x == 0 && rect.y == 0 && rect.w > 0 && rect.h > 0 &&
++			              static_cast<UINT32>(rect.w) == gdi->width &&
++			              static_cast<UINT32>(rect.h) == gdi->height;
++		}
++	}
++	if (!sdl_soullink_video_enqueue_paint(fullDesktop) || gdi->suppressOutput)
+ 		return TRUE;
+ 
+ 	std::vector<SDL_Rect> rects;

@@ -2265,16 +2265,14 @@ function formatRdpStatus(session) {
     'render-paused': '渲染暂停',
     reduced: '降帧',
     'waiting-mask': '等待遮罩',
-    restoring: '画面恢复中'
+    restoring: '画面恢复中',
+    'restore-timeout': '画面恢复超时'
   };
   if (!Object.hasOwn(states, session.rdpState)) return '';
   const state = states[session.rdpState];
-  const fps = Number.isFinite(session.rdpFps) && session.rdpFps >= 0
-    ? overviewNumberFormat.format(Math.round(session.rdpFps * 10) / 10) : '';
   const cap = session.rdpState === 'reduced' && Number.isInteger(session.rdpReducedFps) && session.rdpReducedFps > 0
     ? overviewNumberFormat.format(session.rdpReducedFps) : '';
-  if (!fps) return cap ? state + ' · 限 ' + cap + ' FPS' : state;
-  return state + ' · ' + fps + ' FPS' + (cap && cap !== fps ? '（限 ' + cap + '）' : '');
+  return cap ? state + ' · ' + cap + ' FPS' : state;
 }
 
 function updateUserCard(card, u) {

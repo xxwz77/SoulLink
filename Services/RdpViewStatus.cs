@@ -24,15 +24,8 @@ internal static class RdpViewStatus
                     "restore-timeout" => "画面恢复超时",
                     _ => "未连接"
                 };
-                if (State is ("normal" or "reduced") && Fps is double current)
-                {
-                    label += " · " + current.ToString("0.#", CultureInfo.CurrentCulture);
-                    if (ReducedFps is int limit && current != limit)
-                        label += "/" + limit.ToString(CultureInfo.CurrentCulture);
-                    label += " FPS";
-                }
-                else if (ReducedFps is int cap)
-                    label += " · " + cap.ToString(CultureInfo.CurrentCulture) + " FPS 上限";
+                if (State == "reduced" && ReducedFps is > 0)
+                    label += " · " + ReducedFps.Value.ToString(CultureInfo.CurrentCulture) + " FPS";
                 return label;
             }
         }
