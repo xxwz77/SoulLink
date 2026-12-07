@@ -136,6 +136,10 @@ if exist "!STAGE!\sl-rescue.exe" (
 
 if not exist "dist\tools" mkdir "dist\tools"
 copy /y "!STAGE!\tools\SoulLink.RdpFileDrop.exe" "dist\tools\SoulLink.RdpFileDrop.exe" >nul || goto :fail
+if exist "!STAGE!\tools\SoulLink.SafeShell.exe" (
+    copy /y "!STAGE!\tools\SoulLink.SafeShell.exe" "dist\tools\SoulLink.SafeShell.exe" >nul || goto :fail
+    echo   安全桌面极简壳：dist\tools\SoulLink.SafeShell.exe
+)
 if exist "!STAGE!\SoulLink.Updater.exe" (
     copy /y "!STAGE!\SoulLink.Updater.exe" "dist\SoulLink.Updater.exe" >nul
     echo   更新器：dist\SoulLink.Updater.exe

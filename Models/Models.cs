@@ -346,6 +346,9 @@ namespace SoulLink.Models
         /// <summary>色深：16 位在挂机场景下带宽更省、帧率更稳</summary>
         public int RdpColorDepth { get; set; } = 16;
         public bool RdpAutoDisconnect { get; set; } = true;
+        /// <summary>安全桌面（每子账号无桌面纯黑极简壳，纯 CPU 不调用显卡）</summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool SafeDesktopEnabled { get; set; }
         public bool RdpLowBandwidth { get; set; } = false;
         /// <summary>音频输出：0=本机播放 1=远端播放 2=禁用</summary>
         public int RdpAudioMode { get; set; } = 0;
