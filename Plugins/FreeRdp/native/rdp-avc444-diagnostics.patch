@@ -1,0 +1,318 @@
+--- /dev/null
++++ b/include/freerdp/client/soullink_avc444_diag.h
+@@ -0,0 +1,82 @@
++/*
++ * SoulLink diagnostic fields for the AVC444 channel parser and GDI decoder.
++ * Keep this wire format restricted to fixed identifiers and counters.
++ */
++#pragma once
++
++#include <inttypes.h>
++#include <stdio.h>
++#include <freerdp/channels/rdpgfx.h>
++#include <winpr/interlocked.h>
++#include <winpr/sysinfo.h>
++
++typedef enum
++{
++	SL_AVC444_STREAM_ALLOC,
++	SL_AVC444_HEADER,
++	SL_AVC444_LAYOUT,
++	SL_AVC444_METADATA,
++	SL_AVC444_BOUNDARY,
++	SL_AVC444_LENGTH,
++	SL_AVC444_SURFACE,
++	SL_AVC444_DECODER,
++	SL_AVC444_STAGE_COUNT
++} SlAvc444Stage;
++
++typedef struct
++{
++	const char* detail;
++	UINT32 regions;
++	size_t remaining;
++	size_t required;
++} SlAvc444MetadataFailure;
++
++static void sl_avc444_report(const RDPGFX_SURFACE_COMMAND* command,
++                            const RDPGFX_AVC444_BITMAP_STREAM* streams, BOOL layoutKnown,
++                            SlAvc444Stage stage, unsigned segment, size_t remaining, size_t required,
++                            const SlAvc444MetadataFailure* metadata, UINT error, INT32 decoder)
++{
++	static const char* const names[] = { "stream_alloc", "header", "layout", "metadata",
++	                                     "boundary", "length", "surface", "decoder" };
++	static volatile LONGLONG last[2][SL_AVC444_STAGE_COUNT][3];
++	const unsigned codec = command->codecId == RDPGFX_CODECID_AVC444v2 ? 1 : 0;
++	if (stage >= SL_AVC444_STAGE_COUNT || segment > 2)
++		return;
++	volatile LONGLONG* interval = &last[codec][stage][segment];
++	const LONGLONG tick = (LONGLONG)GetTickCount64() + 1;
++	const LONGLONG previous = InterlockedCompareExchange64(interval, 0, 0);
++	if ((previous && tick - previous < 5000) ||
++	    InterlockedCompareExchange64(interval, tick, previous) != previous)
++		return;
++
++	char lcBuffer[2] = { 0 };
++	const char* lc = "unknown";
++	if (streams && layoutKnown && streams->LC <= 3)
++	{
++		lcBuffer[0] = (char)('0' + streams->LC);
++		lc = lcBuffer;
++	}
++	UINT32 regions1 = streams ? streams->bitstream[0].meta.numRegionRects : 0;
++	UINT32 regions2 = streams ? streams->bitstream[1].meta.numRegionRects : 0;
++	const char* detail = "none";
++	if (metadata && metadata->detail)
++	{
++		detail = metadata->detail;
++		remaining = metadata->remaining;
++		required = metadata->required;
++		if (segment == 1)
++			regions1 = metadata->regions;
++		if (segment == 2)
++			regions2 = metadata->regions;
++	}
++	fprintf(stderr,
++	        "SOULLINK_RDP_AVC444 codec=0x%04" PRIX32 " stage=%s detail=%s segment=%u lc=%s "
++	        "length=%" PRIu32 " first=%" PRIu32 " stream1=%" PRIu32 " stream2=%" PRIu32
++	        " regions1=%" PRIu32 " regions2=%" PRIu32 " remaining=%zu required=%zu code=0x%08" PRIX32
++	        " decoder=%" PRId32 "\n",
++	        command->codecId, names[stage], detail, segment, lc, command->length,
++	        streams ? streams->cbAvc420EncodedBitstream1 : 0,
++	        streams ? streams->bitstream[0].length : 0, streams ? streams->bitstream[1].length : 0,
++	        regions1, regions2, remaining, required, (UINT32)error, decoder);
++	fflush(stderr);
++}
+--- a/channels/rdpgfx/client/rdpgfx_codec.c
++++ b/channels/rdpgfx/client/rdpgfx_codec.c
+@@ -26,6 +26,7 @@
+ #include <winpr/crt.h>
+ #include <winpr/stream.h>
+ #include <freerdp/log.h>
++#include <freerdp/client/soullink_avc444_diag.h>
+ #include <freerdp/utils/profiler.h>
+ 
+ #include "rdpgfx_common.h"
+@@ -33,8 +34,13 @@
+ #include "rdpgfx_codec.h"
+ 
+ static void rdpgfx_report_h264_meta_error(const char* reason, UINT32 regions, wStream* s,
+-                                         size_t required)
+-{
++                                         size_t required, SlAvc444MetadataFailure* report)
++{
++	if (report)
++	{
++		*report = (SlAvc444MetadataFailure){ reason, regions, Stream_GetRemainingLength(s), required };
++		return;
++	}
+ 	fprintf(stderr, "SOULLINK_RDP_GFX_META error=%s regions=%" PRIu32 " remaining=%zu required=%zu\n",
+ 	        reason, regions, Stream_GetRemainingLength(s), required);
+ 	fflush(stderr);
+@@ -46,7 +52,7 @@
+  * @return 0 on success, otherwise a Win32 error code
+  */
+ static UINT rdpgfx_read_h264_metablock(RDPGFX_PLUGIN* gfx, wStream* s,
+-                                       RDPGFX_H264_METABLOCK* meta)
++                                       RDPGFX_H264_METABLOCK* meta, SlAvc444MetadataFailure* report)
+ {
+ 	RDPGFX_H264_QUANT_QUALITY* quantQualityVal = nullptr;
+ 	UINT error = ERROR_INVALID_DATA;
+@@ -55,7 +61,7 @@
+ 
+ 	if (!Stream_CheckAndLogRequiredLengthWLog(gfx->base.log, s, 4))
+ 	{
+-		rdpgfx_report_h264_meta_error("header", 0, s, 4);
++		rdpgfx_report_h264_meta_error("header", 0, s, 4, report);
+ 		goto error_out;
+ 	}
+ 
+@@ -66,13 +72,13 @@
+ 		WLog_Print(gfx->base.log, WLOG_ERROR,
+ 		           "Unusually high number of RDPGFX_H264_METABLOCK::numRegionRects %" PRIu32,
+ 		           meta->numRegionRects);
+-		rdpgfx_report_h264_meta_error("count", meta->numRegionRects, s, 0);
++		rdpgfx_report_h264_meta_error("count", meta->numRegionRects, s, 0, report);
+ 		goto error_out;
+ 	}
+ 	if (!Stream_CheckAndLogRequiredLengthOfSizeWLog(gfx->base.log, s, meta->numRegionRects, 8ull))
+ 	{
+ 		rdpgfx_report_h264_meta_error("rectangles", meta->numRegionRects, s,
+-		                             (size_t)meta->numRegionRects * 8u);
++		                             (size_t)meta->numRegionRects * 8u, report);
+ 		goto error_out;
+ 	}
+ 
+@@ -81,7 +87,7 @@
+ 	if (!meta->regionRects)
+ 	{
+ 		rdpgfx_report_h264_meta_error("allocate_rectangles", meta->numRegionRects, s,
+-		                             (size_t)meta->numRegionRects * sizeof(RECTANGLE_16));
++		                             (size_t)meta->numRegionRects * sizeof(RECTANGLE_16), report);
+ 		WLog_Print(gfx->base.log, WLOG_ERROR, "malloc failed!");
+ 		error = CHANNEL_RC_NO_MEMORY;
+ 		goto error_out;
+@@ -93,7 +99,7 @@
+ 	if (!meta->quantQualityVals)
+ 	{
+ 		rdpgfx_report_h264_meta_error("allocate_quantizers", meta->numRegionRects, s,
+-		                             (size_t)meta->numRegionRects * sizeof(RDPGFX_H264_QUANT_QUALITY));
++		                             (size_t)meta->numRegionRects * sizeof(RDPGFX_H264_QUANT_QUALITY), report);
+ 		WLog_Print(gfx->base.log, WLOG_ERROR, "malloc failed!");
+ 		error = CHANNEL_RC_NO_MEMORY;
+ 		goto error_out;
+@@ -110,7 +116,7 @@
+ 		{
+ 			WLog_Print(gfx->base.log, WLOG_ERROR,
+ 			           "rdpgfx_read_rect16 failed with error %" PRIu32 "!", error);
+-			rdpgfx_report_h264_meta_error("rectangle", meta->numRegionRects, s, 8);
++			rdpgfx_report_h264_meta_error("rectangle", meta->numRegionRects, s, 8, report);
+ 			goto error_out;
+ 		}
+ 
+@@ -123,7 +129,7 @@
+ 	if (!Stream_CheckAndLogRequiredLengthOfSizeWLog(gfx->base.log, s, meta->numRegionRects, 2ull))
+ 	{
+ 		rdpgfx_report_h264_meta_error("quantizers", meta->numRegionRects, s,
+-		                             (size_t)meta->numRegionRects * 2u);
++		                             (size_t)meta->numRegionRects * 2u, report);
+ 		error = ERROR_INVALID_DATA;
+ 		goto error_out;
+ 	}
+@@ -165,7 +171,7 @@
+ 		return CHANNEL_RC_NO_MEMORY;
+ 	}
+ 
+-	UINT error = rdpgfx_read_h264_metablock(gfx, s, &(h264.meta));
++	UINT error = rdpgfx_read_h264_metablock(gfx, s, &(h264.meta), nullptr);
+ 	if (error != CHANNEL_RC_OK)
+ 	{
+ 		Stream_Free(s, FALSE);
+@@ -210,7 +216,7 @@
+ 	wStream sbuffer = WINPR_C_ARRAY_INIT;
+ 	wStream* s = Stream_StaticConstInit(&sbuffer, cmd->data, cmd->length);
+ 
+-	UINT error = rdpgfx_read_h264_metablock(gfx, s, &(hevc.meta));
++	UINT error = rdpgfx_read_h264_metablock(gfx, s, &(hevc.meta), nullptr);
+ 	if (error != CHANNEL_RC_OK)
+ 	{
+ 		WLog_Print(gfx->base.log, WLOG_ERROR,
+@@ -281,6 +287,11 @@
+ 	UINT32 tmp = 0;
+ 	size_t pos1 = 0;
+ 	size_t pos2 = 0;
++	size_t required = 4;
++	unsigned segment = 0;
++	BOOL layoutKnown = FALSE;
++	SlAvc444Stage stage = SL_AVC444_HEADER;
++	SlAvc444MetadataFailure metadata = WINPR_C_ARRAY_INIT;
+ 
+ 	RDPGFX_AVC444_BITMAP_STREAM h264 = WINPR_C_ARRAY_INIT;
+ 	wStream* s = Stream_New(cmd->data, cmd->length);
+@@ -288,6 +299,8 @@
+ 	if (!s)
+ 	{
+ 		WLog_Print(gfx->base.log, WLOG_ERROR, "Stream_New failed!");
++		sl_avc444_report(cmd, nullptr, FALSE, SL_AVC444_STREAM_ALLOC, 0, cmd->length, 0,
++		                  nullptr, CHANNEL_RC_NO_MEMORY, 0);
+ 		return CHANNEL_RC_NO_MEMORY;
+ 	}
+ 
+@@ -300,6 +313,9 @@
+ 	Stream_Read_UINT32(s, tmp);
+ 	h264.cbAvc420EncodedBitstream1 = tmp & 0x3FFFFFFFUL;
+ 	h264.LC = (tmp >> 30UL) & 0x03UL;
++	layoutKnown = TRUE;
++	required = 0;
++	stage = SL_AVC444_LAYOUT;
+ 
+ 	if (h264.LC == 0x03)
+ 	{
+@@ -308,8 +324,10 @@
+ 	}
+ 
+ 	pos1 = Stream_GetPosition(s);
+-
+-	if ((error = rdpgfx_read_h264_metablock(gfx, s, &(h264.bitstream[0].meta))))
++	stage = SL_AVC444_METADATA;
++	segment = 1;
++
++	if ((error = rdpgfx_read_h264_metablock(gfx, s, &(h264.bitstream[0].meta), &metadata)))
+ 	{
+ 		WLog_Print(gfx->base.log, WLOG_ERROR,
+ 		           "rdpgfx_read_h264_metablock failed with error %" PRIu32 "!", error);
+@@ -322,6 +340,8 @@
+ 	if (h264.LC == 0)
+ 	{
+ 		const size_t bitstreamLen = 1ULL * h264.cbAvc420EncodedBitstream1 - pos2 + pos1;
++		stage = SL_AVC444_BOUNDARY;
++		required = h264.cbAvc420EncodedBitstream1 >= pos2 - pos1 ? bitstreamLen : pos2 - pos1;
+ 
+ 		if ((bitstreamLen > UINT32_MAX) || (h264.cbAvc420EncodedBitstream1 < pos2 - pos1) ||
+ 		    !Stream_CheckAndLogRequiredLengthWLog(gfx->base.log, s, bitstreamLen))
+@@ -333,7 +353,10 @@
+ 		h264.bitstream[0].length = (UINT32)bitstreamLen;
+ 		Stream_Seek(s, bitstreamLen);
+ 
+-		if ((error = rdpgfx_read_h264_metablock(gfx, s, &(h264.bitstream[1].meta))))
++		stage = SL_AVC444_METADATA;
++		required = 0;
++		segment = 2;
++		if ((error = rdpgfx_read_h264_metablock(gfx, s, &(h264.bitstream[1].meta), &metadata)))
+ 		{
+ 			WLog_Print(gfx->base.log, WLOG_ERROR,
+ 			           "rdpgfx_read_h264_metablock failed with error %" PRIu32 "!", error);
+@@ -343,6 +366,7 @@
+ 		h264.bitstream[1].data = Stream_Pointer(s);
+ 
+ 		const size_t len = Stream_GetRemainingLength(s);
++		stage = SL_AVC444_LENGTH;
+ 		if (len > UINT32_MAX)
+ 			goto fail;
+ 		h264.bitstream[1].length = (UINT32)len;
+@@ -350,6 +374,7 @@
+ 	else
+ 	{
+ 		const size_t len = Stream_GetRemainingLength(s);
++		stage = SL_AVC444_LENGTH;
+ 		if (len > UINT32_MAX)
+ 			goto fail;
+ 		h264.bitstream[0].length = (UINT32)len;
+@@ -357,9 +382,14 @@
+ 
+ 	cmd->extra = (void*)&h264;
+ 
++	stage = SL_AVC444_SURFACE;
++	segment = 0;
+ 	error = logSurfaceCommand(gfx, cmd);
+ 
+ fail:
++	if (error != CHANNEL_RC_OK || stage != SL_AVC444_SURFACE)
++		sl_avc444_report(cmd, &h264, layoutKnown, stage, segment, Stream_GetRemainingLength(s),
++		                  required, &metadata, error != CHANNEL_RC_OK ? error : ERROR_INVALID_DATA, 0);
+ 	Stream_Free(s, FALSE);
+ 	free_h264_metablock(&h264.bitstream[0].meta);
+ 	free_h264_metablock(&h264.bitstream[1].meta);
+--- a/libfreerdp/gdi/gfx.c
++++ b/libfreerdp/gdi/gfx.c
+@@ -29,6 +29,9 @@
+ #include <freerdp/api.h>
+ #include <freerdp/log.h>
+ #include <freerdp/gdi/gfx.h>
++#if defined(WITH_GFX_H264)
++#include <freerdp/client/soullink_avc444_diag.h>
++#endif
+ #include <freerdp/gdi/region.h>
+ #include <freerdp/utils/gfx.h>
+ #include <math.h>
+@@ -1089,6 +1092,10 @@
+ 
+ 	if (rc < 0)
+ 	{
++		// The decompressor identifies invalid region lists by segment. Other failures in
++		// a two-segment update do not identify one segment, so record both lengths.
++		const unsigned segment = rc == -1014 ? 2 : (rc == -1013 || bs->LC != 0 ? 1 : 0);
++		sl_avc444_report(cmd, bs, TRUE, SL_AVC444_DECODER, segment, 0, 0, nullptr, CHANNEL_RC_OK, rc);
+ 		WLog_WARN(TAG, "avc444_decompress failure: %" PRId32 ", ignoring update.", rc);
+ 		return CHANNEL_RC_OK;
+ 	}

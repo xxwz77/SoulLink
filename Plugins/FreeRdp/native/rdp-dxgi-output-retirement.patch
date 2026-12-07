@@ -1,0 +1,962 @@
+--- a/include/freerdp/gdi/soullink_gpu.h
++++ b/include/freerdp/gdi/soullink_gpu.h
+@@ -14,6 +14,8 @@
+ #ifdef _WIN32
+ /* The caller releases the returned ID3D11Device. */
+ FREERDP_API BOOL freerdp_soullink_gfx_decoder_device(void** output);
++FREERDP_API BOOL freerdp_soullink_gfx_decoder_target(rdpContext* context, UINT64* generation,
++                                                     void** output);
+ FREERDP_API BOOL freerdp_soullink_gfx_bind_device(rdpContext* context, void* rendererDevice);
+ FREERDP_API void freerdp_soullink_gfx_disable(rdpContext* context);
+ FREERDP_API BOOL freerdp_soullink_gfx_cpu_ready(rdpContext* context);
+--- a/libfreerdp/gdi/gfx.c
++++ b/libfreerdp/gdi/gfx.c
+@@ -214,6 +214,10 @@
+ 		}
+ 	}
+ 
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	/* Valid output maps can survive a same-size reset. The old pixel baseline cannot. */
++	sl_reselect_output(context, gdi);
++#endif
+ 	rc = CHANNEL_RC_OK;
+ fail:
+ 	LeaveCriticalSection(&context->mux);
+@@ -316,6 +320,9 @@
+ 		if (!gdi_InvalidateRegion(gdi->primary->hdc, (INT32)nXDst, (INT32)nYDst, (INT32)dwidth,
+ 		                          (INT32)dheight))
+ 			goto clear;
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++		if (!gpuFrame) sl_cpu_painted(gdi, nXDst, nYDst, dwidth, dheight);
++#endif
+ 	}
+ 
+ 	rc = CHANNEL_RC_OK;
+@@ -904,6 +911,9 @@
+ 	if (!bs)
+ 		return ERROR_INTERNAL_ERROR;
+ 
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	(void)sl_mark_output(gdi, surface);
++#endif
+ 	meta = &(bs->meta);
+ 	rc = avc420_decompress(surface->h264, bs->data, bs->length, surface->data, surface->format,
+ 	                       surface->scanline, surface->width, surface->height, meta->regionRects,
+@@ -1726,6 +1736,10 @@
+ 	res = context->SetSurfaceData(context, deleteSurface->surfaceId, nullptr);
+ 	if (res)
+ 		rc = res;
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	sl_mapped[deleteSurface->surfaceId] = FALSE;
++	sl_reselect_output(context, (rdpGdi*)context->custom);
++#endif
+ 
+ 	if (codecs && codecs->progressive)
+ 		progressive_delete_surface_context(codecs->progressive, deleteSurface->surfaceId);
+@@ -2276,6 +2290,10 @@
+ 	surface->outputTargetWidth = surface->mappedWidth;
+ 	surface->outputTargetHeight = surface->mappedHeight;
+ 	region16_clear(&surface->invalidRegion);
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	sl_mapped[surface->surfaceId] = TRUE;
++	sl_reselect_output(context, (rdpGdi*)context->custom);
++#endif
+ 	rc = CHANNEL_RC_OK;
+ fail:
+ 	LeaveCriticalSection(&context->mux);
+@@ -2317,6 +2335,10 @@
+ 	surface->outputTargetWidth = surfaceToOutput->targetWidth;
+ 	surface->outputTargetHeight = surfaceToOutput->targetHeight;
+ 	region16_clear(&surface->invalidRegion);
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	sl_mapped[surface->surfaceId] = TRUE;
++	sl_reselect_output(context, (rdpGdi*)context->custom);
++#endif
+ 	rc = CHANNEL_RC_OK;
+ fail:
+ 	LeaveCriticalSection(&context->mux);
+--- a/libfreerdp/gdi/soullink_avc444_gdi.h
++++ b/libfreerdp/gdi/soullink_avc444_gdi.h
+@@ -25,7 +25,25 @@
+ 		InterlockedExchangePointer((void* volatile*)&sl_stage_slots, compatibleMappingSlots);
+ }
+ static SRWLOCK sl_decoder_lock = SRWLOCK_INIT;
+-static ID3D11Device* sl_actual_device;
++static struct
++{
++	rdpContext* context;
++	gdiGfxSurface* surface;
++	UINT64 mappingEpoch, deviceEpoch;
++	BOOL cpuValid, avcValid;
++	const void* ffmpegDevice;
++	ID3D11Device* device;
++} sl_output;
++/* GDI owns this table on the RDP graphics callback thread. Reset invalidates old maps. */
++static BYTE sl_mapped[UINT16_MAX + 1U];
++static REGION16 sl_baseline_region;
++static BOOL sl_baseline_started;
++typedef struct
++{
++	PTP_WORK work;
++	void* volatile renderer;
++} sl_retire_job;
++static sl_retire_job sl_gpu_retirement[2];
+ static void* volatile sl_stats_context;
+ static void* volatile sl_disable_request;
+ static struct
+@@ -64,50 +82,171 @@
+ 		counts[i] = owns ? InterlockedCompareExchange64(&sl_counters[i], 0, 0) : 0;
+ }
+ 
++static BOOL sl_retire_renderer(ID3D11Device* device, BOOL terminal);
++
+ static void sl_release_disabled_renderer(void)
+ {
+-	if (sl_gfx.disabled && !sl_gfx.canvas && sl_gfx.renderer)
+-	{
+-		ID3D11Device_Release(sl_gfx.renderer);
++	if (sl_gfx.disabled && !sl_gfx.canvas && sl_gfx.renderer && sl_retire_renderer(sl_gfx.renderer, FALSE))
+ 		sl_gfx.renderer = NULL;
+-	}
+-}
+-
+-static void sl_report_decode_device(ID3D11Device* device, BOOL replace)
+-{
+-	if (!device) return;
++}
++
++static void sl_clear_baseline(void)
++{
++	if (sl_baseline_started) region16_clear(&sl_baseline_region);
++	else
++	{
++		region16_init(&sl_baseline_region);
++		sl_baseline_started = TRUE;
++	}
++}
++
++static void sl_set_output(rdpContext* context, gdiGfxSurface* surface, BOOL force)
++{
+ 	ID3D11Device* old = NULL;
+ 	AcquireSRWLockExclusive(&sl_decoder_lock);
+-	if (!sl_actual_device || (replace && !sl_same_device(sl_actual_device, device)))
+-	{
+-		old = sl_actual_device;
+-		sl_actual_device = device;
+-		ID3D11Device_AddRef(device);
++	const BOOL changed = force || sl_output.context != context || sl_output.surface != surface;
++	if (changed)
++	{
++		sl_output.context = context;
++		sl_output.surface = surface;
++		sl_output.mappingEpoch++;
++		sl_output.deviceEpoch++;
++		sl_output.ffmpegDevice = NULL;
++		sl_output.cpuValid = sl_output.avcValid = FALSE;
++		sl_clear_baseline();
++		old = sl_output.device;
++		sl_output.device = NULL;
+ 	}
+ 	ReleaseSRWLockExclusive(&sl_decoder_lock);
+ 	if (old) ID3D11Device_Release(old);
+-}
+-
+-void sl_observe_hw_adapter(void* texture)
++	if (changed)
++	{
++		AcquireSRWLockExclusive(&sl_lock);
++		if (sl_gfx.context == context && !sl_gfx.canvas) sl_gfx.surface = NULL;
++		ReleaseSRWLockExclusive(&sl_lock);
++	}
++}
++
++static void sl_reselect_output(RdpgfxClientContext* gfx, rdpGdi* gdi)
++{
++	if (!gdi) return;
++	UINT16* ids = NULL;
++	UINT16 count = 0;
++	gdiGfxSurface* candidate = NULL;
++	UINT visible = 0;
++	if (gfx->GetSurfaceIds(gfx, &ids, &count) == CHANNEL_RC_OK)
++	{
++		for (UINT i = 0; i < count; i++)
++		{
++			gdiGfxSurface* s = gfx->GetSurfaceData(gfx, ids[i]);
++			if (!s || !s->outputMapped || s->windowMapped || !s->outputTargetWidth || !s->outputTargetHeight ||
++			    s->outputOriginX >= (UINT32)gdi->width || s->outputOriginY >= (UINT32)gdi->height)
++				continue;
++			visible++;
++			if (sl_mapped[s->surfaceId] && !s->outputOriginX && !s->outputOriginY &&
++			    s->mappedWidth == (UINT32)gdi->width && s->mappedHeight == (UINT32)gdi->height &&
++			    s->mappedWidth == s->outputTargetWidth && s->mappedHeight == s->outputTargetHeight)
++				candidate = s;
++		}
++	}
++	free(ids);
++	sl_set_output(gdi->context, visible == 1 ? candidate : NULL, FALSE);
++}
++
++static UINT64 sl_mark_output(rdpGdi* gdi, gdiGfxSurface* surface)
++{
++	AcquireSRWLockShared(&sl_decoder_lock);
++	const UINT64 epoch = sl_output.context == gdi->context && sl_output.surface == surface ? sl_output.mappingEpoch : 0;
++	ReleaseSRWLockShared(&sl_decoder_lock);
++	surface->h264->slOutputEpoch = epoch;
++	surface->h264->slPduPictureBaseline = surface->h264->slDecodedPictures;
++	return epoch;
++}
++
++void sl_observe_hw_adapter(H264_CONTEXT* h264, void* texture, const void* ffmpegDevice)
+ {
+ 	const char* backend = getenv("SOULLINK_RDP_PRESENTER");
+-	if (!texture || !backend || strcmp(backend, "dxgi") != 0) return;
++	if (!texture || !ffmpegDevice || !h264->slOutputEpoch || !backend || strcmp(backend, "dxgi") != 0) return;
+ 	ID3D11Device* device = NULL;
+-	ID3D11Texture2D_GetDevice((ID3D11Texture2D*)texture, &device);
+-	sl_report_decode_device(device, FALSE);
++	ID3D11Device* old = NULL;
++	AcquireSRWLockExclusive(&sl_decoder_lock);
++	if (sl_output.surface && sl_output.surface->h264 == h264 && h264->slOutputEpoch == sl_output.mappingEpoch &&
++	    (!sl_output.device || sl_output.ffmpegDevice != ffmpegDevice))
++	{
++		ID3D11Texture2D_GetDevice((ID3D11Texture2D*)texture, &device);
++		if (device)
++		{
++			if (!sl_same_device(sl_output.device, device))
++			{
++				old = sl_output.device;
++				sl_output.device = device;
++				device = NULL;
++				sl_output.deviceEpoch++;
++			}
++			sl_output.ffmpegDevice = ffmpegDevice;
++		}
++	}
++	ReleaseSRWLockExclusive(&sl_decoder_lock);
+ 	if (device) ID3D11Device_Release(device);
++	if (old) ID3D11Device_Release(old);
++}
++
++BOOL freerdp_soullink_gfx_decoder_target(rdpContext* context, UINT64* generation, void** output)
++{
++	if (output) *output = NULL;
++	if (!generation) return FALSE;
++	*generation = 0;
++	if (!TryAcquireSRWLockShared(&sl_decoder_lock)) return FALSE;
++	ID3D11Device* device = (!context || sl_output.context == context) && sl_output.cpuValid ? sl_output.device : NULL;
++	if (device)
++	{
++		*generation = sl_output.deviceEpoch;
++		if (output)
++		{
++			ID3D11Device_AddRef(device);
++			*output = device;
++		}
++	}
++	ReleaseSRWLockShared(&sl_decoder_lock);
++	return device != NULL;
+ }
+ 
+ BOOL freerdp_soullink_gfx_decoder_device(void** output)
+ {
+-	if (!output) return FALSE;
+-	*output = NULL;
+-	if (!TryAcquireSRWLockShared(&sl_decoder_lock)) return FALSE;
+-	ID3D11Device* device = sl_actual_device;
+-	if (device) ID3D11Device_AddRef(device);
+-	ReleaseSRWLockShared(&sl_decoder_lock);
+-	*output = device;
+-	return device != NULL;
++	UINT64 generation;
++	return output && freerdp_soullink_gfx_decoder_target(NULL, &generation, output);
++}
++
++static VOID CALLBACK sl_retire_renderer_worker(PTP_CALLBACK_INSTANCE instance, PVOID value, PTP_WORK work)
++{
++	WINPR_UNUSED(instance);
++	WINPR_UNUSED(work);
++	sl_retire_job* job = value;
++	ID3D11Device* device = InterlockedCompareExchangePointer(&job->renderer, NULL, NULL);
++	if (device) ID3D11Device_Release(device);
++	InterlockedExchangePointer(&job->renderer, NULL);
++}
++
++/* Prepare before taking ownership so both device replacement and terminal release can queue. */
++static BOOL sl_prepare_retirement(void)
++{
++	for (size_t i = 0; i < ARRAYSIZE(sl_gpu_retirement); i++)
++	{
++		sl_retire_job* job = &sl_gpu_retirement[i];
++		if (!job->work) job->work = CreateThreadpoolWork(sl_retire_renderer_worker, job, NULL);
++		if (!job->work) return FALSE;
++	}
++	return !InterlockedCompareExchangePointer(&sl_gpu_retirement[1].renderer, NULL, NULL);
++}
++
++static BOOL sl_retire_renderer(ID3D11Device* device, BOOL terminal)
++{
++	if (!device) return TRUE;
++	sl_retire_job* job = &sl_gpu_retirement[terminal ? 1 : 0];
++	if (!job->work || InterlockedCompareExchangePointer(&job->renderer, device, NULL) != NULL)
++		return FALSE;
++	SubmitThreadpoolWork(job->work);
++	return TRUE;
+ }
+ 
+ static void sl_apply_disable(rdpContext* context)
+@@ -129,8 +268,17 @@
+ 	ReleaseSRWLockExclusive(&sl_lock);
+ }
+ 
++static BOOL sl_output_ready(rdpContext* context)
++{
++	if (!TryAcquireSRWLockShared(&sl_decoder_lock)) return FALSE;
++	const BOOL ready = !context || context != sl_output.context || sl_output.cpuValid;
++	ReleaseSRWLockShared(&sl_decoder_lock);
++	return ready;
++}
++
+ BOOL freerdp_soullink_gfx_cpu_ready(rdpContext* context)
+ {
++	if (!sl_output_ready(context)) return FALSE;
+ 	if (!TryAcquireSRWLockShared(&sl_lock)) return FALSE;
+ 	const BOOL ready = !context || context != sl_gfx.context || (!sl_gfx.active && !sl_gfx.cpuPending);
+ 	ReleaseSRWLockShared(&sl_lock);
+@@ -151,26 +299,24 @@
+ 	}
+ 	sl_gpu_stage(SL_LANE_PRESENT, SL_STEP_STATE_HELD);
+ 	sl_apply_disable(context);
+-	ID3D11Device* old = NULL;
+-	if (!sl_gfx.context)
++	if (!sl_gfx.context && sl_prepare_retirement())
+ 	{
+ 		sl_gfx.context = context;
+ 		sl_gfx.renderer = device;
+ 		InterlockedExchangePointer(&sl_stats_context, context);
+ 		ID3D11Device_AddRef(sl_gfx.renderer);
+ 	}
+-	else if (sl_gfx.context == context && !sl_gfx.disabled && !sl_same_device(sl_gfx.renderer, device))
+-	{
+-		old = sl_gfx.renderer;
++	else if (sl_gfx.context == context && !sl_gfx.disabled && !sl_same_device(sl_gfx.renderer, device) &&
++	         sl_retire_renderer(sl_gfx.renderer, FALSE))
++	{
+ 		sl_gfx.renderer = device;
+ 		ID3D11Device_AddRef(sl_gfx.renderer);
+ 		sl_gfx.fallbackRequested = sl_gfx.canvas != NULL;
+ 		sl_gfx.copyRejected = FALSE;
+ 		sl_gfx.blocked = sl_gfx.lost;
+ 	}
+-	const BOOL bound = sl_gfx.context == context && !sl_gfx.disabled;
+-	ReleaseSRWLockExclusive(&sl_lock);
+-	if (old) ID3D11Device_Release(old);
++	const BOOL bound = sl_gfx.context == context && !sl_gfx.disabled && sl_same_device(sl_gfx.renderer, device);
++	ReleaseSRWLockExclusive(&sl_lock);
+ 	sl_gpu_stage(SL_LANE_PRESENT, SL_STEP_IDLE);
+ 	return bound;
+ }
+@@ -178,6 +324,61 @@
+ void freerdp_soullink_gfx_enable(rdpContext* context, void* device)
+ {
+ 	(void)freerdp_soullink_gfx_bind_device(context, device);
++}
++
++static BOOL sl_region_covers(const REGION16* accumulated, UINT32 width, UINT32 height)
++{
++	UINT32 count = 0;
++	const RECTANGLE_16* rects = region16_rects(accumulated, &count);
++	UINT64 pixels = 0;
++	for (UINT32 i = 0; i < count; i++)
++		pixels += (UINT64)(rects[i].right - rects[i].left) * (rects[i].bottom - rects[i].top);
++	return pixels == (UINT64)width * height;
++}
++
++static void sl_cpu_painted(rdpGdi* gdi, UINT32 x, UINT32 y, UINT32 w, UINT32 h)
++{
++	if (sl_output.context != gdi->context || sl_output.cpuValid || !w || !h ||
++	    x + w > UINT16_MAX || y + h > UINT16_MAX || gdi->width <= 0 || gdi->height <= 0)
++		return;
++	const RECTANGLE_16 size = { (UINT16)x, (UINT16)y, (UINT16)(x + w), (UINT16)(y + h) };
++	if (!sl_baseline_started) sl_clear_baseline();
++	if (!region16_union_rect(&sl_baseline_region, &sl_baseline_region, &size)) return;
++	if (!sl_region_covers(&sl_baseline_region, (UINT32)gdi->width, (UINT32)gdi->height)) return;
++	AcquireSRWLockExclusive(&sl_decoder_lock);
++	sl_output.cpuValid = TRUE;
++	ReleaseSRWLockExclusive(&sl_decoder_lock);
++	region16_clear(&sl_baseline_region);
++}
++
++static BOOL sl_rects_cover(const RDPGFX_H264_METABLOCK* meta, UINT32 w, UINT32 h)
++{
++	if (!meta->regionRects || !meta->numRegionRects) return FALSE;
++	REGION16 region;
++	region16_init(&region);
++	BOOL valid = TRUE;
++	for (UINT32 i = 0; valid && i < meta->numRegionRects; i++)
++	{
++		const RECTANGLE_16* r = &meta->regionRects[i];
++		valid = r->left < r->right && r->top < r->bottom && r->right <= w && r->bottom <= h &&
++		        region16_union_rect(&region, &region, r);
++	}
++	const BOOL full = valid && sl_region_covers(&region, w, h);
++	region16_uninit(&region);
++	return full;
++}
++
++static void sl_accept_avc_baseline(gdiGfxSurface* surface, const RDPGFX_AVC444_BITMAP_STREAM* stream, INT32 result)
++{
++	H264_CONTEXT* h = surface->h264;
++	if (result < 0 || sl_output.avcValid || sl_output.surface != surface ||
++	    h->slOutputEpoch != sl_output.mappingEpoch || stream->LC != 0 ||
++	    h->slDecodedPictures - h->slPduPictureBaseline < 2)
++		return;
++	const UINT32 w = surface->mappedWidth, height = surface->mappedHeight;
++	if (sl_rects_cover(&stream->bitstream[0].meta, w, height) &&
++	    sl_rects_cover(&stream->bitstream[1].meta, w, height))
++		sl_output.avcValid = TRUE;
+ }
+ 
+ static BOOL sl_full(const RECTANGLE_16* regions, UINT32 count, UINT32 width, UINT32 height)
+@@ -336,7 +537,6 @@
+ 	const BOOL same = sl_same_device(actual, sl_gfx.renderer);
+ 	if (!same)
+ 	{
+-		sl_report_decode_device(actual, TRUE);
+ 		sl_gpu_add_counter(SL_DIFFERENT_DEVICE_REJECTED, 1);
+ 		sl_gate_segment("different_device", surface, raw, width, height, count, auxiliary);
+ 	}
+@@ -465,6 +665,7 @@
+ 	BOOL full = stream->LC == 0 && sl_full(main->regionRects, main->numRegionRects, width, height) &&
+ 	            sl_full(auxiliary->regionRects, auxiliary->numRegionRects, width, height);
+ 	H264_CONTEXT* h = surface->h264;
++	const UINT64 outputEpoch = sl_mark_output(gdi, surface);
+ 
+ 	sl_gpu_stage(SL_LANE_DECODE, SL_STEP_STATE_LOCK);
+ 	AcquireSRWLockExclusive(&sl_lock);
+@@ -481,7 +682,7 @@
+ 	}
+ 	if (sl_gfx.lost && full)
+ 		sl_gfx.lost = FALSE;
+-	const UINT32 incompatible = (codec != RDPGFX_CODECID_AVC444v2 ? SL_G_CODEC : 0) |
++	const UINT32 incompatible = (!outputEpoch ? SL_G_MAP : 0) | (!sl_output.avcValid ? SL_G_SEED : 0) | (codec != RDPGFX_CODECID_AVC444v2 ? SL_G_CODEC : 0) |
+ 	    (stream->LC > 2 ? SL_G_LC : 0) |
+ 	    (!surface->outputMapped || surface->windowMapped ? SL_G_MAP : 0) |
+ 	    (surface->outputOriginX || surface->outputOriginY ? SL_G_ORIGIN : 0) |
+@@ -524,6 +725,7 @@
+ static BOOL sl_finish_avc(gdiGfxSurface* surface, const RDPGFX_AVC444_BITMAP_STREAM* stream, INT32 result)
+ {
+ 	H264_CONTEXT* h = surface->h264;
++	sl_accept_avc_baseline(surface, stream, result);
+ 	h->slGpuDecoder = NULL;
+ 	h->slGpuToCpu = NULL;
+ 	h->slGpuState = NULL;
+@@ -575,13 +777,14 @@
+ static void sl_cpu_output(rdpGdi* gdi)
+ {
+ 	AcquireSRWLockExclusive(&sl_lock);
+-	if (sl_gfx.context == gdi->context && !sl_gfx.active && !sl_gfx.lost)
++	if (sl_gfx.context == gdi->context && !sl_gfx.active && !sl_gfx.lost && sl_output_ready(gdi->context))
+ 		sl_gfx.cpuPending = FALSE;
+ 	ReleaseSRWLockExclusive(&sl_lock);
+ }
+ 
+ static void sl_reset_gfx(rdpContext* context)
+ {
++	sl_set_output(context, NULL, TRUE);
+ 	AcquireSRWLockExclusive(&sl_lock);
+ 	if (sl_gfx.context == context)
+ 	{
+@@ -599,12 +802,13 @@
+ {
+ 	if (!surface)
+ 	{
+-		AcquireSRWLockExclusive(&sl_decoder_lock);
+-		ID3D11Device* old = sl_actual_device;
+-		sl_actual_device = NULL;
+-		ReleaseSRWLockExclusive(&sl_decoder_lock);
+-		if (old) ID3D11Device_Release(old);
+-	}
++		memset(sl_mapped, 0, sizeof(sl_mapped));
++		sl_set_output(NULL, NULL, TRUE);
++		if (sl_baseline_started) region16_uninit(&sl_baseline_region);
++		sl_baseline_started = FALSE;
++	}
++	else if (sl_output.surface == surface)
++		sl_set_output(context, NULL, TRUE);
+ 	AcquireSRWLockExclusive(&sl_lock);
+ 	if (sl_gfx.context == context && (!surface || sl_gfx.surface == surface))
+ 	{
+@@ -619,8 +823,8 @@
+ 		sl_gfx.cpuPending = pending;
+ 		if (!surface)
+ 		{
+-			if (sl_gfx.renderer) ID3D11Device_Release(sl_gfx.renderer);
+-			sl_gfx.renderer = NULL;
++			/* Binding reserves this terminal slot, so the remaining device is released off the UI. */
++			if (sl_retire_renderer(sl_gfx.renderer, TRUE)) sl_gfx.renderer = NULL;
+ 			sl_gfx.context = NULL;
+ 			sl_gfx.disabled = sl_gfx.cpuPending = FALSE;
+ 			InterlockedExchangePointer(&sl_stats_context, NULL);
+@@ -642,8 +846,9 @@
+ 	}
+ 	sl_gpu_stage(SL_LANE_PRESENT, SL_STEP_STATE_HELD);
+ 	sl_apply_disable(context);
+-	int result = 0;
+-	if (context == sl_gfx.context)
++	const BOOL ready = sl_output_ready(context);
++	int result = ready ? 0 : -1;
++	if (ready && context == sl_gfx.context)
+ 	{
+ 		if (sl_gfx.active && sl_gfx.fallbackRequested)
+ 			result = -1;
+--- a/libfreerdp/codec/h264.h
++++ b/libfreerdp/codec/h264.h
+@@ -95,6 +95,7 @@
+ 		BOOL hevc444; /**< the HEVC stream is 4:4:4, needs a subsystem with SupportsHEVC444 */
+ 		BOOL yuv444;  /**< set by the subsystem: pYUVData holds a full resolution 4:4:4 picture
+ 		               *   (Y, Cb, Cr) instead of 4:2:0 */
++		UINT64 slOutputEpoch, slDecodedPictures, slPduPictureBaseline;
+ 		void* slGpuState;
+ 		BOOL (*slGpuDecoder)(void*, void*, UINT32, UINT32, UINT32, const RECTANGLE_16*, UINT32, BOOL);
+ 		BOOL (*slGpuToCpu)(void*, BYTE*[3], const UINT32[3]);
+--- a/libfreerdp/codec/h264_ffmpeg.c
++++ b/libfreerdp/codec/h264_ffmpeg.c
+@@ -50,7 +50,7 @@
+ #include "soullink_d3d11_adapter.h"
+ #include "../gdi/soullink_avc444.h"
+ extern void sl_count_hw_transfer(void);
+-extern void sl_observe_hw_adapter(void* texture);
++extern void sl_observe_hw_adapter(H264_CONTEXT* h264, void* texture, const void* ffmpegDevice);
+ #endif
+ 
+ /* Fallback support for older libavcodec versions */
+@@ -708,9 +708,11 @@
+                                 int width, int height)
+ {
+ #if defined(_WIN32)
++	if (sys->requireD3D11VA) h264->slDecodedPictures++;
++	if (sys->requireD3D11VA && h264->slOutputEpoch && sys->hwVideoFrame && sys->hwctx)
++		sl_observe_hw_adapter(h264, sys->hwVideoFrame->data[0], sys->hwctx->data);
+ 	if (sys->requireD3D11VA && !sys->d3d11AdapterReported)
+ 	{
+-		sl_observe_hw_adapter(sys->hwVideoFrame ? sys->hwVideoFrame->data[0] : NULL);
+ 		sl_report_adapter(SL_ADAPTER_CONFIRMED, &sys->d3d11Adapter);
+ 		sys->d3d11AdapterReported = TRUE;
+ 	}
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -780,7 +780,14 @@
+ 		return fallback();
+ 	}
+ 	bool recreated = false;
+-	const auto result = _nativePresenter->ensureDesktop(surface->w, surface->h, recreated);
++	const auto result = _nativePresenter->ensureDesktop(context, surface->w, surface->h, recreated);
++	if (result == S_FALSE)
++	{
++		_soulLinkFrameGeneration = 0;
++		const int route = fallback();
++		if (route == 0) _nativePresenter->hideObsoleteChild();
++		return route;
++	}
+ 	if (FAILED(result))
+ 	{
+ 		abandonNativeDesktop(result);
+@@ -936,7 +943,7 @@
+ {
+ 	bool hasDesktop = _gdiTexture != nullptr;
+ #ifdef _WIN32
+-	if (_nativePresenter && !_nativePresenter->failed()) hasDesktop = _nativePresenter->hasDesktop();
++	if (nativeCoordinatesActive()) hasDesktop = true;
+ #endif
+ 	return hasDesktop && _soulLinkFrameGeneration != 0 &&
+ 	       _soulLinkFrameGeneration == sdl_soullink_video_frame_generation();
+@@ -992,7 +999,7 @@
+ 		if (!hasSoulLinkDesktop() || !sdl_soullink_video_can_present_cached())
+ 			return;
+ #ifdef _WIN32
+-		if (_nativePresenter && !_nativePresenter->failed())
++		if (nativeCoordinatesActive())
+ 		{
+ 			const auto crop = sdl_soullink_video_mask_crop_top(_gdiTextureW, _gdiTextureH);
+ 			const auto result = _nativePresenter->show(sdl_soullink_video_presentation(), crop, overlay);
+--- a/client/SDL/SDL3/sdl_soullink_dxgi.hpp
++++ b/client/SDL/SDL3/sdl_soullink_dxgi.hpp
+@@ -4,6 +4,7 @@
+ #include <d3d10.h>
+ #include <d3d11.h>
+ #include "sdl_soullink_stage.hpp"
++#include "sdl_soullink_retirement.hpp"
+ #include <d3dcompiler.h>
+ #include <dxgi1_4.h>
+ #include <wrl/client.h>
+@@ -16,7 +17,7 @@
+ class SoulLinkDxgiPresenter
+ {
+   public:
+-	using DecoderDevice = BOOL (*)(void**);
++	using DecoderTarget = BOOL (*)(rdpContext*, UINT64*, void**);
+ 	using Bind = BOOL (*)(rdpContext*, void*);
+ 	using Cache = int (*)(rdpContext*, void*, void*, UINT32, UINT32, UINT32, BOOL);
+ 	using MicrosoftDevice = Microsoft::WRL::ComPtr<ID3D11Device>;
+@@ -24,7 +25,8 @@
+ 	explicit SoulLinkDxgiPresenter(HWND parent) : _parent(parent) {}
+ 	~SoulLinkDxgiPresenter()
+ 	{
+-		release();
++		(void)release(true);
++		SoulLinkDxgiRetirement::relinquish(this);
+ 		RemovePropW(_parent, Property);
+ 		RemovePropW(_parent, ErrorProperty);
+ 		RemovePropW(_parent, DeviceProperty);
+@@ -41,68 +43,83 @@
+ 	static constexpr const wchar_t* DeviceProperty = L"SoulLink.Dev.Rdp.PresenterDevice.v1";
+ 
+ 	bool failed() const { return _failed; }
+-	bool hasDesktop() const { return _desktop != nullptr && !_failed; }
++	bool hasDesktop() const { return _currentTarget && _desktop != nullptr && !_failed; }
++	void hideObsoleteChild() { if (_child) ShowWindowAsync(_child, SW_HIDE); }
+ 
+ 	void resetDesktop()
+ 	{
+-		_desktopRead.Reset();
+-		_desktop.Reset();
+-		_width = _height = 0;
++		_resetPending = true;
++		_currentTarget = false;
+ 	}
+ 
+ 	void fallback(HRESULT result)
+ 	{
+ 		if (_failed) return;
+ 		_failed = true;
+-		release();
++		(void)release(true);
+ 		RemovePropW(_parent, DeviceProperty);
+ 		SetPropW(_parent, ErrorProperty, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(static_cast<UINT32>(result))));
+ 		state(3, result);
+ 	}
+ 
+-	HRESULT ensureDesktop(UINT width, UINT height, bool& changed)
+-	{
+-		Com<ID3D11Device> actual;
+-		const auto module = GetModuleHandleW(L"libfreerdp3.dll");
+-		const auto query = find<DecoderDevice>(module, "freerdp_soullink_gfx_decoder_device");
+-		if (gpuRequested() && query)
+-		{
+-			void* result = nullptr;
+-			if (query(&result)) actual.Attach(static_cast<ID3D11Device*>(result));
+-		}
+-		if (actual && same(actual.Get(), _rejectedDevice.Get())) actual.Reset();
+-		changed = !_desktop || width != _width || height != _height;
+-		if (actual && _device && !same(actual.Get(), _device.Get()))
+-		{
+-			release();
+-			changed = true;
+-		}
+-		if (!_device)
+-		{
+-			state(4, S_OK);
+-			SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::NativeInitialize);
+-			HRESULT result = initialize(actual.Get());
+-			if (FAILED(result) && actual)
+-			{
+-				_rejectedDevice = actual;
+-				release();
+-				result = initialize(nullptr);
+-			}
+-			else if (SUCCEEDED(result) && actual)
+-				_usingDecoder = true;
+-			if (FAILED(result)) return result;
+-			SetPropW(_parent, DeviceProperty, reinterpret_cast<HANDLE>(_usingDecoder ? 2 : 1));
+-		}
++	HRESULT ensureDesktop(rdpContext* context, UINT width, UINT height, bool& changed)
++	{
+ 		if (!width || !height || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+ 		    height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+ 			return E_INVALIDARG;
+-		if (!changed) return S_OK;
+-		resetDesktop();
++		if (!SoulLinkDxgiRetirement::ready()) return E_OUTOFMEMORY;
++		if (!SoulLinkDxgiRetirement::claim(this)) return S_FALSE;
++		UINT64 epoch = 0;
++		const auto module = GetModuleHandleW(L"libfreerdp3.dll");
++		const auto query = find<DecoderTarget>(module, "freerdp_soullink_gfx_decoder_target");
++		const bool hardware = gpuRequested() && query;
++		if (hardware && !query(context, &epoch, nullptr))
++		{
++			_currentTarget = false;
++			state(4, S_OK);
++			return S_FALSE;
++		}
++		if (hardware && epoch == _rejectedGeneration)
++			return E_NOINTERFACE;
++		changed = !_desktop || width != _width || height != _height || _decoderGeneration != epoch || _resetPending;
++		if (!changed)
++		{
++			_currentTarget = true;
++			return S_OK;
++		}
++		_currentTarget = false;
++		if (_device && !release(false)) return S_FALSE;
++		if (!_device)
++		{
++			state(4, S_OK);
++			ID3D11Device* actual = nullptr;
++			if (hardware)
++			{
++				void* result = nullptr;
++				if (!query(context, &epoch, &result)) return S_FALSE;
++				actual = static_cast<ID3D11Device*>(result);
++				// The queried COM reference is consumed by the renderer, even if initialization fails.
++				_device.Attach(actual);
++			}
++			SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::NativeInitialize);
++			const HRESULT result = initialize(actual);
++			if (FAILED(result))
++			{
++				_rejectedGeneration = epoch;
++				return result;
++			}
++			_usingDecoder = actual != nullptr;
++			_decoderGeneration = epoch;
++			++_resourceGeneration;
++			SetPropW(_parent, DeviceProperty, reinterpret_cast<HANDLE>(_usingDecoder ? 2 : 1));
++		}
+ 		const HRESULT result = createTexture(width, height, &_desktop, &_desktopRead);
+ 		if (SUCCEEDED(result))
+ 		{
+ 			_width = width;
+ 			_height = height;
++			_resetPending = false;
++			_currentTarget = true;
+ 		}
+ 		return result;
+ 	}
+@@ -122,19 +139,18 @@
+ 			if (ready && !ready(context)) return -1;
+ 			_boundGpu = false;
+ 			_boundContext = nullptr;
+-			_boundDevice.Reset();
+ 			return 0;
+ 		}
+ 		const auto bind = find<Bind>(module, "freerdp_soullink_gfx_bind_device");
+ 		const auto cache = find<Cache>(module, "freerdp_soullink_gfx_present");
+ 		if (!bind || !cache) return 0;
+ 		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::CoreCache);
+-		if (!_boundGpu || _boundContext != context || !same(_boundDevice.Get(), _device.Get()))
++		if (!_boundGpu || _boundContext != context || _boundGeneration != _resourceGeneration)
+ 		{
+ 			if (!bind(context, _device.Get())) return -1;
+ 			_boundGpu = true;
+ 			_boundContext = context;
+-			_boundDevice = _device;
++			_boundGeneration = _resourceGeneration;
+ 		}
+ 		return cache(context, _desktop.Get(), primary->pixels, primary->pitch, _width, _height, sample);
+ 	}
+@@ -191,7 +207,7 @@
+ 		if (box.right <= 0 || box.bottom <= 0 || !IsWindowVisible(_parent)) return DXGI_STATUS_OCCLUDED;
+ 		const UINT width = static_cast<UINT>(box.right), height = static_cast<UINT>(box.bottom);
+ 		const HRESULT resizing = resize(width, height);
+-		if (FAILED(resizing)) return resizing;
++		if (resizing != S_OK) return resizing;
+ 		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::Draw);
+ 		const float black[] = { 0, 0, 0, 1 };
+ 		_context->ClearRenderTargetView(_renderTarget.Get(), black);
+@@ -245,16 +261,10 @@
+ 		return SDL_GetHintBoolean("SOULLINK_RDP_GPU_AVC444V2", false);
+ 	}
+ 
+-	static bool same(ID3D11Device* a, ID3D11Device* b)
+-	{
+-		if (a == b) return a != nullptr;
+-		Com<IUnknown> first, second;
+-		return a && b && SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&first))) &&
+-		       SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(&second))) && first.Get() == second.Get();
+-	}
+ 
+ 	static LRESULT CALLBACK childWindow(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+ 	{
++		if (SoulLinkDxgiRetirement::completeChild(hwnd, message, wParam)) return 0;
+ 		if (message == WM_NCHITTEST) return HTTRANSPARENT;
+ 		if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+ 		if (message == WM_ERASEBKGND) return 1;
+@@ -287,7 +297,6 @@
+ 			Com<ID3D10Multithread> multithread;
+ 			if (FAILED(hr = decoder->QueryInterface(IID_PPV_ARGS(&multithread)))) return hr;
+ 			multithread->SetMultithreadProtected(TRUE);
+-			_device = decoder;
+ 			_device->GetImmediateContext(&_immediate);
+ 		}
+ 		else
+@@ -310,6 +319,9 @@
+ 		if (FAILED(hr = adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(factory.GetAddressOf()))))
+ 			return hr;
+ 		if (!(_child = createChild(_parent))) return HRESULT_FROM_WIN32(GetLastError());
++		_childCookie = static_cast<WPARAM>(InterlockedIncrement64(&SoulLinkDxgiRetirement::nextCookie));
++		if (!SetPropW(_child, SoulLinkDxgiRetirement::ChildCookie, reinterpret_cast<HANDLE>(_childCookie)))
++			return HRESULT_FROM_WIN32(GetLastError());
+ 		const DXGI_SWAP_CHAIN_DESC1 description{ 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE,
+ 		    { 1, 0 }, DXGI_USAGE_RENDER_TARGET_OUTPUT, 2, DXGI_SCALING_STRETCH,
+ 		    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_ALPHA_MODE_IGNORE, 0 };
+@@ -385,7 +397,14 @@
+ 	HRESULT resize(UINT width, UINT height)
+ 	{
+ 		if (_renderTarget && width == _bufferWidth && height == _bufferHeight) return S_OK;
+-		_renderTarget.Reset();
++		if (_renderTarget)
++		{
++			if (SoulLinkDxgiRetirement::submit(false, nullptr, 0, _renderTarget)) _resizeReleasePending = true;
++			return S_FALSE;
++		}
++		if (_resizeReleasePending && InterlockedCompareExchange(&SoulLinkDxgiRetirement::normal.busy, 0, 0))
++			return S_FALSE;
++		_resizeReleasePending = false;
+ 		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::ResizeBuffers);
+ 		const HRESULT size = _chain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+ 		if (FAILED(size)) return size;
+@@ -438,36 +457,32 @@
+ 
+ 	bool cacheOverlay(const SdlOverlay& overlay, UINT width, UINT height);
+ 
+-	void release()
+-	{
++	bool release(bool terminal)
++	{
++		if (!_device && !_child) return true;
+ 		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::NativeRelease);
+-		resetDesktop();
+-		_overlayRead.Reset();
+-		_overlay.Reset();
+-		_renderTarget.Reset();
+-		_blend.Reset();
+-		_raster.Reset();
+-		_sampler.Reset();
+-		_constants.Reset();
+-		_pixel.Reset();
+-		_vertex.Reset();
+-		_chain.Reset();
+-		_context.Reset();
+-		_immediate.Reset();
+-		_device.Reset();
+-		_usingDecoder = false;
+-		if (_child) DestroyWindow(_child);
++		if (!SoulLinkDxgiRetirement::submit(terminal, _child, _childCookie, _desktopRead, _desktop,
++		                                   _overlayRead, _overlay, _renderTarget, _blend, _raster,
++		                                   _sampler, _constants, _pixel, _vertex, _chain, _context, _immediate,
++		                                   _device))
++			return false;
+ 		_child = nullptr;
++		_childCookie = 0;
++		_width = _height = 0;
++		_usingDecoder = _currentTarget = _resizeReleasePending = false;
++		return true;
+ 	}
+ 
+ 	HWND _parent{};
+ 	HWND _child{};
++	WPARAM _childCookie{};
+ 	unsigned _state{};
+ 	bool _failed{};
+ 	bool _usingDecoder{};
+ 	bool _boundGpu{};
+ 	rdpContext* _boundContext{};
+-	Com<ID3D11Device> _boundDevice, _rejectedDevice;
++	bool _resetPending{}, _currentTarget{}, _resizeReleasePending{};
++	UINT64 _decoderGeneration{}, _resourceGeneration{}, _boundGeneration{}, _rejectedGeneration{};
+ 	UINT _width{}, _height{}, _bufferWidth{}, _bufferHeight{}, _overlayWidth{}, _overlayHeight{};
+ 	UINT _overlayClientWidth{}, _overlayClientHeight{}, _overlayDpi{};
+ 	uint64_t _overlayGeneration = UINT64_MAX;
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_soullink_retirement.hpp
+@@ -0,0 +1,90 @@
++#pragma once
++
++#ifdef _WIN32
++#include <windows.h>
++#include <unknwn.h>
++#include <array>
++
++namespace SoulLinkDxgiRetirement
++{
++	inline constexpr const wchar_t* ChildCookie = L"SoulLink.Dev.Rdp.NativeChildCookie.v1";
++	inline LONG64 nextCookie = 0;
++	inline LONG completed = 0;
++	inline void* volatile owner = nullptr;
++
++	struct Slot
++	{
++		volatile LONG busy{};
++		PTP_WORK work{};
++		std::array<IUnknown*, 24> refs{};
++		HWND child{};
++		WPARAM cookie{};
++	};
++
++	inline Slot normal, closing;
++
++	inline UINT message()
++	{
++		static const UINT id = RegisterWindowMessageW(L"SoulLink.Dev.Rdp.NativeRetired.v1");
++		return id;
++	}
++
++	inline VOID CALLBACK drain(PTP_CALLBACK_INSTANCE, void* opaque, PTP_WORK)
++	{
++		auto& slot = *static_cast<Slot*>(opaque);
++		for (auto*& ref : slot.refs)
++		{
++			if (ref) ref->Release();
++			ref = nullptr;
++		}
++		if (slot.child && message()) PostMessageW(slot.child, message(), slot.cookie, 0);
++		slot.child = nullptr;
++		slot.cookie = 0;
++		InterlockedIncrement(&completed);
++		InterlockedExchange(&slot.busy, 0);
++	}
++
++	inline bool ready()
++	{
++		if (!normal.work) normal.work = CreateThreadpoolWork(drain, &normal, nullptr);
++		if (!closing.work) closing.work = CreateThreadpoolWork(drain, &closing, nullptr);
++		return normal.work && closing.work && message();
++	}
++
++	inline bool claim(void* presenter)
++	{
++		if (InterlockedCompareExchange(&closing.busy, 0, 0)) return false;
++		const auto previous = InterlockedCompareExchangePointer(&owner, presenter, nullptr);
++		return !previous || previous == presenter;
++	}
++
++	inline void relinquish(void* presenter)
++	{
++		InterlockedCompareExchangePointer(&owner, nullptr, presenter);
++	}
++
++	inline bool completeChild(HWND window, UINT msg, WPARAM cookie)
++	{
++		if (msg != message() || !cookie || GetPropW(window, ChildCookie) != reinterpret_cast<HANDLE>(cookie))
++			return false;
++		RemovePropW(window, ChildCookie);
++		DestroyWindow(window);
++		return true;
++	}
++
++	template<typename... References>
++	bool submit(bool terminal, HWND child, WPARAM cookie, References&... refs)
++	{
++		static_assert(sizeof...(refs) <= std::tuple_size_v<decltype(Slot::refs)>);
++		auto& slot = terminal ? closing : normal;
++		if (!slot.work || InterlockedCompareExchange(&slot.busy, 1, 0)) return false;
++		size_t next = 0;
++		((slot.refs[next++] = refs.Detach()), ...);
++		slot.child = child;
++		slot.cookie = cookie;
++		if (child) ShowWindowAsync(child, SW_HIDE);
++		SubmitThreadpoolWork(slot.work);
++		return true;
++	}
++}
++#endif

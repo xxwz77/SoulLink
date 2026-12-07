@@ -205,6 +205,8 @@ namespace SoulLink.Views
             // 联机大厅是独立页面，不再回连会话相关的动作。
             // （原来的在线会话页已被 LobbyPage 取代）
             ConsoleView.MainWindowRef = this;
+            ConsoleView.ViewPage.IsVisibleChanged += (_, e) => Backdrop.SetRemoteViewVisible((bool)e.NewValue);
+            Backdrop.SetRemoteViewVisible(ConsoleView.ViewPage.IsVisible);
             ConsoleView.AddRequested += () => NavigateTo("sessions");
 
             // ★ 3.3.49：自动化「会话操作」执行器桥接 —— 由控制台页真正掌握 RDP 控件。

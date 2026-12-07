@@ -1,0 +1,1429 @@
+--- a/libfreerdp/gdi/gfx.c
++++ b/libfreerdp/gdi/gfx.c
+@@ -112,6 +112,10 @@
+ 	return region16_union_rect(region, region, &extents);
+ }
+ 
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++#include "soullink_avc444_gdi.h"
++#endif
++
+ WINPR_ATTR_NODISCARD
+ static DWORD gfx_align_scanline(DWORD widthInBytes, DWORD alignment)
+ {
+@@ -144,6 +148,9 @@
+ 	rdpGdi* gdi = (rdpGdi*)context->custom;
+ 	WINPR_ASSERT(gdi);
+ 
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	sl_reset_gfx(gdi->context);
++#endif
+ 	rdpUpdate* update = gdi->context->update;
+ 	WINPR_ASSERT(update);
+ 
+@@ -257,6 +264,10 @@
+ 	if (!update_begin_paint(update))
+ 		goto fail;
+ 
++	BOOL gpuFrame = FALSE;
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	gpuFrame = sl_direct_gfx(gdi, surface);
++#endif
+ 	for (UINT32 i = 0; i < nbRects; i++)
+ 	{
+ 		const UINT32 nXSrc = rects[i].left;
+@@ -294,7 +305,7 @@
+ 			sheight = MAX(1, MIN(sheight, (UINT32)(dheight / sy)));
+ 		}
+ 
+-		if (!freerdp_image_scale(gdi->primary_buffer, gdi->dstFormat, gdi->stride, nXDst, nYDst,
++		if (!gpuFrame && !freerdp_image_scale(gdi->primary_buffer, gdi->dstFormat, gdi->stride, nXDst, nYDst,
+ 		                         dwidth, dheight, surface->data, surface->format, surface->scanline,
+ 		                         nXSrc, nYSrc, swidth, sheight))
+ 		{
+@@ -308,6 +319,9 @@
+ 	}
+ 
+ 	rc = CHANNEL_RC_OK;
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	if (!gpuFrame) sl_cpu_output(gdi);
++#endif
+ clear:
+ 
+ 	if (!update_end_paint(update))
+@@ -1085,10 +1099,18 @@
+ 	avc2 = &bs->bitstream[1];
+ 	meta1 = &avc1->meta;
+ 	meta2 = &avc2->meta;
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	if (!sl_prepare_avc(gdi, surface, cmd->codecId, bs))
++		return CHANNEL_RC_OK;
++#endif
+ 	rc = avc444_decompress(surface->h264, bs->LC, meta1->regionRects, meta1->numRegionRects,
+ 	                       avc1->data, avc1->length, meta2->regionRects, meta2->numRegionRects,
+ 	                       avc2->data, avc2->length, surface->data, surface->format,
+ 	                       surface->scanline, surface->width, surface->height, cmd->codecId);
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	if (!sl_finish_avc(surface, bs, rc))
++		return CHANNEL_RC_OK;
++#endif
+ 
+ 	if (rc < 0)
+ 	{
+@@ -1446,6 +1468,13 @@
+ 
+ 	EnterCriticalSection(&context->mux);
+ 	const UINT16 codecId = WINPR_ASSERTING_INT_CAST(UINT16, cmd->codecId);
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	if (codecId != RDPGFX_CODECID_AVC444v2 && !sl_before_cpu(gdi))
++	{
++		LeaveCriticalSection(&context->mux);
++		return CHANNEL_RC_OK;
++	}
++#endif
+ 	WLog_Print(gdi->log, WLOG_TRACE,
+ 	           "surfaceId=%" PRIu32 ", codec=%s [%" PRIu32 "], contextId=%" PRIu32 ", format=%s, "
+ 	           "left=%" PRIu32 ", top=%" PRIu32 ", right=%" PRIu32 ", bottom=%" PRIu32
+@@ -1667,6 +1696,10 @@
+ 
+ 	if (surface)
+ 	{
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++		rdpGdi* gdi = context->custom;
++		sl_close_gfx(gdi->context, surface);
++#endif
+ 		if (surface->windowMapped)
+ 			rc = IFCALLRESULT(CHANNEL_RC_OK, context->UnmapWindowForSurface, context,
+ 			                  surface->windowId);
+@@ -1739,6 +1772,14 @@
+ 	rdpGdi* gdi = (rdpGdi*)context->custom;
+ 
+ 	EnterCriticalSection(&context->mux);
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	if (!sl_before_cpu(gdi))
++	{
++		LeaveCriticalSection(&context->mux);
++		return CHANNEL_RC_OK;
++	}
++#endif
++
+ 
+ 	WINPR_ASSERT(context->GetSurfaceData);
+ 	gdiGfxSurface* surface = (gdiGfxSurface*)context->GetSurfaceData(context, solidFill->surfaceId);
+@@ -1807,6 +1848,14 @@
+ 	gdiGfxSurface* surfaceDst = nullptr;
+ 	rdpGdi* gdi = (rdpGdi*)context->custom;
+ 	EnterCriticalSection(&context->mux);
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	if (!sl_before_cpu(gdi))
++	{
++		LeaveCriticalSection(&context->mux);
++		return CHANNEL_RC_OK;
++	}
++#endif
++
+ 	rectSrc = &(surfaceToSurface->rectSrc);
+ 
+ 	WINPR_ASSERT(context->GetSurfaceData);
+@@ -1915,6 +1964,14 @@
+ 	gdiGfxCacheEntry* cacheEntry = nullptr;
+ 	UINT rc = ERROR_INTERNAL_ERROR;
+ 	EnterCriticalSection(&context->mux);
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	if (!sl_before_cpu((rdpGdi*)context->custom))
++	{
++		LeaveCriticalSection(&context->mux);
++		return CHANNEL_RC_OK;
++	}
++#endif
++
+ 	const RECTANGLE_16* rect = &(surfaceToCache->rectSrc);
+ 
+ 	WINPR_ASSERT(context->GetSurfaceData);
+@@ -1975,6 +2032,14 @@
+ 	rdpGdi* gdi = (rdpGdi*)context->custom;
+ 
+ 	EnterCriticalSection(&context->mux);
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	if (!sl_before_cpu(gdi))
++	{
++		LeaveCriticalSection(&context->mux);
++		return CHANNEL_RC_OK;
++	}
++#endif
++
+ 
+ 	WINPR_ASSERT(context->GetSurfaceData);
+ 	surface = (gdiGfxSurface*)context->GetSurfaceData(context, cacheToSurface->surfaceId);
+@@ -2184,6 +2249,14 @@
+ 	UINT rc = ERROR_INTERNAL_ERROR;
+ 	gdiGfxSurface* surface = nullptr;
+ 	EnterCriticalSection(&context->mux);
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	if (!sl_before_cpu((rdpGdi*)context->custom))
++	{
++		LeaveCriticalSection(&context->mux);
++		return CHANNEL_RC_OK;
++	}
++#endif
++
+ 
+ 	WINPR_ASSERT(context->GetSurfaceData);
+ 	surface = (gdiGfxSurface*)context->GetSurfaceData(context, surfaceToOutput->surfaceId);
+@@ -2217,6 +2290,14 @@
+ 	UINT rc = ERROR_INTERNAL_ERROR;
+ 	gdiGfxSurface* surface = nullptr;
+ 	EnterCriticalSection(&context->mux);
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	if (!sl_before_cpu((rdpGdi*)context->custom))
++	{
++		LeaveCriticalSection(&context->mux);
++		return CHANNEL_RC_OK;
++	}
++#endif
++
+ 
+ 	WINPR_ASSERT(context->GetSurfaceData);
+ 	surface = (gdiGfxSurface*)context->GetSurfaceData(context, surfaceToOutput->surfaceId);
+@@ -2254,6 +2335,14 @@
+ 	UINT rc = ERROR_INTERNAL_ERROR;
+ 	gdiGfxSurface* surface = nullptr;
+ 	EnterCriticalSection(&context->mux);
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	if (!sl_before_cpu((rdpGdi*)context->custom))
++	{
++		LeaveCriticalSection(&context->mux);
++		return CHANNEL_RC_OK;
++	}
++#endif
++
+ 
+ 	WINPR_ASSERT(context->GetSurfaceData);
+ 	surface = (gdiGfxSurface*)context->GetSurfaceData(context, surfaceToWindow->surfaceId);
+@@ -2310,6 +2399,14 @@
+ 	UINT rc = ERROR_INTERNAL_ERROR;
+ 	gdiGfxSurface* surface = nullptr;
+ 	EnterCriticalSection(&context->mux);
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	if (!sl_before_cpu((rdpGdi*)context->custom))
++	{
++		LeaveCriticalSection(&context->mux);
++		return CHANNEL_RC_OK;
++	}
++#endif
++
+ 
+ 	WINPR_ASSERT(context->GetSurfaceData);
+ 	surface = (gdiGfxSurface*)context->GetSurfaceData(context, surfaceToWindow->surfaceId);
+@@ -2438,6 +2535,9 @@
+ 
+ void gdi_graphics_pipeline_uninit(rdpGdi* gdi, RdpgfxClientContext* gfx)
+ {
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	if (gdi) sl_close_gfx(gdi->context, NULL);
++#endif
+ 	if (gdi)
+ 		gdi->gfx = nullptr;
+ 
+--- a/libfreerdp/codec/h264.c
++++ b/libfreerdp/codec/h264.c
+@@ -798,6 +798,12 @@
+ }
+ 
+ WINPR_ATTR_NODISCARD
++BOOL sl_allocate_cpu_yuv(H264_CONTEXT* h264, UINT32 height)
++{
++	return avc444_ensure_buffer(h264, height);
++}
++
++WINPR_ATTR_NODISCARD
+ static BOOL avc444_process_rects(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize,
+                                  BYTE* pDstData, UINT32 DstFormat, UINT32 nDstStep,
+                                  WINPR_ATTR_UNUSED UINT32 nDstWidth, UINT32 nDstHeight,
+@@ -809,16 +815,26 @@
+ 	BYTE** ppYUVDstData = h264->pYUV444Data;
+ 	const UINT32* piStride = h264->iStride;
+ 
++	h264->slGpuUsed = FALSE;
++	h264->slGpuRects = rects;
++	h264->slGpuRectCount = nrRects;
++	h264->slGpuAuxiliary = type == AVC444_CHROMAv2;
+ 	const int status = log_decompress(h264, pSrcData, SrcSize, rects, nrRects);
++	h264->slGpuRects = NULL;
++	h264->slGpuRectCount = 0;
+ 	if (status < 0)
+ 		return FALSE;
+ 	if (status == 0)
++		return TRUE;
++	if (h264->slGpuUsed)
+ 		return TRUE;
+ 
+ 	pYUVData[0] = h264->pYUVData[0];
+ 	pYUVData[1] = h264->pYUVData[1];
+ 	pYUVData[2] = h264->pYUVData[2];
+ 	if (!avc444_ensure_buffer(h264, nDstHeight))
++		return FALSE;
++	if (h264->slGpuToCpu && !h264->slGpuToCpu(h264->slGpuState, ppYUVDstData, piDstStride))
+ 		return FALSE;
+ 
+ 	pYUVDstData[0] = ppYUVDstData[0];
+--- a/libfreerdp/codec/h264_ffmpeg.c
++++ b/libfreerdp/codec/h264_ffmpeg.c
+@@ -48,6 +48,7 @@
+ 
+ #if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
+ #include "soullink_d3d11_adapter.h"
++extern void sl_count_hw_transfer(void);
+ #endif
+ 
+ /* Fallback support for older libavcodec versions */
+@@ -700,6 +701,38 @@
+ }
+ #endif
+ 
++#if defined(WITH_FFMPEG_HWACCEL)
++static void sl_confirm_decoder(H264_CONTEXT* h264, H264_CONTEXT_LIBAVCODEC* sys,
++                                int width, int height)
++{
++#if defined(_WIN32)
++	if (sys->requireD3D11VA && !sys->d3d11AdapterReported)
++	{
++		sl_report_adapter(SL_ADAPTER_CONFIRMED, &sys->d3d11Adapter);
++		sys->d3d11AdapterReported = TRUE;
++	}
++#endif
++	static volatile LONG confirmed = 0;
++	if (sys->requireD3D11VA && InterlockedCompareExchange(&confirmed, 1, 0) == 0)
++	{
++		const char* name = getenv("SOULLINK_RDP_D3D11VA_EVENT");
++		if (name && *name)
++		{
++			HANDLE event = OpenEventA(EVENT_MODIFY_STATE, FALSE, name);
++			if (event)
++			{
++				SetEvent(event);
++				CloseHandle(event);
++			}
++		}
++		WLog_Print(h264->log, WLOG_INFO,
++		           "H.264 pixel_format=d3d11 texture_bind=decoder size=%dx%d SOULLINK_RDP_H264_D3D11VA_CONFIRMED",
++		           width, height);
++		fflush(stdout);
++	}
++}
++#endif
++
+ static int libavcodec_decompress(H264_CONTEXT* WINPR_RESTRICT h264,
+                                  const BYTE* WINPR_RESTRICT pSrcData, UINT32 SrcSize)
+ {
+@@ -807,6 +840,22 @@
+ 		if (!(texture.BindFlags & D3D11_BIND_DECODER))
+ 		{
+ 			WLog_Print(h264->log, WLOG_ERROR, "Strict D3D11VA rejected a texture without decoder binding");
++			goto fail;
++		}
++		if (h264->slGpuDecoder && h264->slGpuRectCount && texture.Format == DXGI_FORMAT_NV12 &&
++		    h264->slGpuDecoder(h264->slGpuState, frame->data[0], (UINT32)(uintptr_t)frame->data[1],
++		                      (UINT32)frame->width, (UINT32)frame->height, h264->slGpuRects,
++		                      h264->slGpuRectCount, h264->slGpuAuxiliary))
++		{
++			h264->slGpuUsed = TRUE;
++			h264->yuv444 = FALSE;
++			h264->YUVWidth = (UINT32)frame->width;
++			h264->YUVHeight = (UINT32)frame->height;
++			/* Bundled libavutil uses a 64-byte video-frame alignment. Match
++			 * the planar output stride before a cold GPU canvas is read back. */
++			h264->iStride[0] = ((UINT32)frame->width + 63U) & ~63U;
++			sl_confirm_decoder(h264, sys, frame->width, frame->height);
++			rc = 1;
+ 			goto fail;
+ 		}
+ 		// A new SPS can replace the decoder's texture array while the RDP surface survives.
+@@ -858,6 +907,9 @@
+ 			{
+ 				target->width = sys->hwVideoFrame->width;
+ 				target->height = sys->hwVideoFrame->height;
++#if defined(_WIN32)
++				if (sys->requireD3D11VA) sl_count_hw_transfer();
++#endif
+ 				status = av_hwframe_transfer_data(target, sys->hwVideoFrame, 0);
+ 			}
+ 			else
+@@ -949,31 +1001,7 @@
+ 		h264->YUVWidth = WINPR_ASSERTING_INT_CAST(UINT32, sys->videoFrame->width);
+ 		h264->YUVHeight = WINPR_ASSERTING_INT_CAST(UINT32, sys->videoFrame->height);
+ #if defined(WITH_FFMPEG_HWACCEL)
+-#if defined(_WIN32)
+-		if (sys->requireD3D11VA && !sys->d3d11AdapterReported)
+-		{
+-			sl_report_adapter(SL_ADAPTER_CONFIRMED, &sys->d3d11Adapter);
+-			sys->d3d11AdapterReported = TRUE;
+-		}
+-#endif
+-		static volatile LONG confirmed = 0;
+-		if (sys->requireD3D11VA && InterlockedCompareExchange(&confirmed, 1, 0) == 0)
+-		{
+-			const char* name = getenv("SOULLINK_RDP_D3D11VA_EVENT");
+-			if (name && *name)
+-			{
+-				HANDLE event = OpenEventA(EVENT_MODIFY_STATE, FALSE, name);
+-				if (event)
+-				{
+-					SetEvent(event);
+-					CloseHandle(event);
+-				}
+-			}
+-			WLog_Print(h264->log, WLOG_INFO,
+-			           "H.264 pixel_format=d3d11 texture_bind=decoder size=%dx%d SOULLINK_RDP_H264_D3D11VA_CONFIRMED",
+-			           sys->videoFrame->width, sys->videoFrame->height);
+-			fflush(stdout);
+-		}
++		sl_confirm_decoder(h264, sys, sys->videoFrame->width, sys->videoFrame->height);
+ #endif
+ 		rc = 1;
+ 	}
+--- a/libfreerdp/codec/h264.h
++++ b/libfreerdp/codec/h264.h
+@@ -95,11 +95,19 @@
+ 		BOOL hevc444; /**< the HEVC stream is 4:4:4, needs a subsystem with SupportsHEVC444 */
+ 		BOOL yuv444;  /**< set by the subsystem: pYUVData holds a full resolution 4:4:4 picture
+ 		               *   (Y, Cb, Cr) instead of 4:2:0 */
++		void* slGpuState;
++		BOOL (*slGpuDecoder)(void*, void*, UINT32, UINT32, UINT32, const RECTANGLE_16*, UINT32, BOOL);
++		BOOL (*slGpuToCpu)(void*, BYTE*[3], const UINT32[3]);
++		BOOL slGpuUsed;
++		BOOL slGpuAuxiliary;
++		const RECTANGLE_16* slGpuRects;
++		UINT32 slGpuRectCount;
+ 	};
+ 
+ 	WINPR_ATTR_NODISCARD
+ 	FREERDP_LOCAL BOOL avc420_ensure_buffer(H264_CONTEXT* h264, UINT32 stride, UINT32 width,
+ 	                                        UINT32 height);
++	FREERDP_LOCAL BOOL sl_allocate_cpu_yuv(H264_CONTEXT* h264, UINT32 height);
+ 
+ #ifdef WITH_MEDIACODEC
+ 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_mediacodec;
+--- /dev/null
++++ b/libfreerdp/gdi/soullink_avc444.c
+@@ -0,0 +1,426 @@
++#define COBJMACROS
++#include <freerdp/config.h>
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++
++#include <freerdp/gdi/gdi.h>
++#include <winpr/wlog.h>
++#include <d3d10.h>
++#include <d3d11_1.h>
++#include <dxgi1_2.h>
++#include <d3dcompiler.h>
++#include "soullink_avc444.h"
++#include "soullink_avc444_shader.h"
++
++#define SL_RELEASE(value) do { if (value) { IUnknown_Release((IUnknown*)(value)); value = NULL; } } while (0)
++
++static const GUID sl_iid_dxgi_device = { 0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };
++static const GUID sl_iid_dxgi_resource1 = { 0x30961379, 0x4609, 0x4a41, { 0x99, 0x8e, 0x54, 0xfe, 0x56, 0x7e, 0xe0, 0xc1 } };
++static const GUID sl_iid_dxgi_mutex = { 0x9d8e1289, 0xd7b3, 0x465f, { 0x81, 0x26, 0x25, 0x0e, 0x34, 0x9a, 0xf8, 0x5d } };
++static const GUID sl_iid_device1 = { 0xa04bfb29, 0x08ef, 0x43d6, { 0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86 } };
++static const GUID sl_iid_texture2d = { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
++static const GUID sl_iid_multithread = { 0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 } };
++
++struct sl_canvas
++{
++	ID3D11Device* decoder;
++	ID3D11Device* renderer;
++	ID3D11DeviceContext* immediate;
++	ID3D11DeviceContext* renderImmediate;
++	ID3D11DeviceContext* commands;
++	ID3D11Texture2D* nv12;
++	ID3D11Texture2D* packed;
++	ID3D11Texture2D* bgra;
++	ID3D11Texture2D* shared;
++	ID3D11Texture2D* cpuBgra;
++	ID3D11Texture2D* cpuPacked;
++	IDXGIKeyedMutex* writeMutex;
++	IDXGIKeyedMutex* readMutex;
++	ID3D11ShaderResourceView* planes[2];
++	ID3D11ShaderResourceView* packedRead;
++	ID3D11UnorderedAccessView* packedWrite;
++	ID3D11RenderTargetView* bgraTarget;
++	ID3D11Buffer* constants;
++	ID3D11ComputeShader* combine;
++	ID3D11VertexShader* triangle;
++	ID3D11PixelShader* convert;
++	ID3D11RasterizerState* scissor;
++	UINT width, height, codedWidth, codedHeight;
++};
++
++typedef struct
++{
++	UINT rect[4];
++	UINT codedWidth, auxiliary, padding[2];
++} sl_operation;
++
++static BOOL sl_adapter_luid(ID3D11Device* device, LUID* luid)
++{
++	IDXGIDevice* dxgi = NULL;
++	IDXGIAdapter* adapter = NULL;
++	DXGI_ADAPTER_DESC desc = { 0 };
++	BOOL ok = SUCCEEDED(ID3D11Device_QueryInterface(device, &sl_iid_dxgi_device, (void**)&dxgi)) &&
++	          SUCCEEDED(IDXGIDevice_GetAdapter(dxgi, &adapter)) &&
++	          SUCCEEDED(IDXGIAdapter_GetDesc(adapter, &desc)) &&
++	          (desc.VendorId != 0x1414);
++	if (ok)
++		*luid = desc.AdapterLuid;
++	SL_RELEASE(adapter);
++	SL_RELEASE(dxgi);
++	return ok;
++}
++
++static BOOL sl_protect(ID3D11Device* device)
++{
++	ID3D10Multithread* multithread = NULL;
++	if (FAILED(ID3D11Device_QueryInterface(device, &sl_iid_multithread, (void**)&multithread)))
++		return FALSE;
++	ID3D10Multithread_SetMultithreadProtected(multithread, TRUE);
++	SL_RELEASE(multithread);
++	return TRUE;
++}
++
++static BOOL sl_shaders(sl_canvas* c)
++{
++	HMODULE library = LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
++	if (!library)
++		return FALSE;
++	__typeof__(&D3DCompile) compile = WINPR_FUNC_PTR_CAST(GetProcAddress(library, "D3DCompile"), __typeof__(&D3DCompile));
++	ID3DBlob* compute = NULL;
++	ID3DBlob* vertex = NULL;
++	ID3DBlob* pixel = NULL;
++	BOOL ok = compile &&
++	          SUCCEEDED(compile(sl_avc444_shader, sizeof(sl_avc444_shader)-1, NULL, NULL, NULL,
++	                            "Combine", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &compute, NULL)) &&
++	          SUCCEEDED(compile(sl_avc444_shader, sizeof(sl_avc444_shader)-1, NULL, NULL, NULL,
++	                            "Quad", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vertex, NULL)) &&
++	          SUCCEEDED(compile(sl_avc444_shader, sizeof(sl_avc444_shader)-1, NULL, NULL, NULL,
++	                            "Convert", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pixel, NULL)) &&
++	          SUCCEEDED(ID3D11Device_CreateComputeShader(c->decoder, ID3D10Blob_GetBufferPointer(compute),
++	                   ID3D10Blob_GetBufferSize(compute), NULL, &c->combine)) &&
++	          SUCCEEDED(ID3D11Device_CreateVertexShader(c->decoder, ID3D10Blob_GetBufferPointer(vertex),
++	                   ID3D10Blob_GetBufferSize(vertex), NULL, &c->triangle)) &&
++	          SUCCEEDED(ID3D11Device_CreatePixelShader(c->decoder, ID3D10Blob_GetBufferPointer(pixel),
++	                   ID3D10Blob_GetBufferSize(pixel), NULL, &c->convert));
++	SL_RELEASE(compute);
++	SL_RELEASE(vertex);
++	SL_RELEASE(pixel);
++	FreeLibrary(library);
++	return ok;
++}
++
++static BOOL sl_texture(ID3D11Device* device, UINT width, UINT height, DXGI_FORMAT format,
++                       UINT bind, UINT misc, BOOL staging, ID3D11Texture2D** output)
++{
++	D3D11_TEXTURE2D_DESC desc = { 0 };
++	desc.Width = width;
++	desc.Height = height;
++	desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
++	desc.Format = format;
++	desc.Usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
++	desc.CPUAccessFlags = staging ? D3D11_CPU_ACCESS_READ : 0;
++	desc.BindFlags = bind;
++	desc.MiscFlags = misc;
++	return SUCCEEDED(ID3D11Device_CreateTexture2D(device, &desc, NULL, output));
++}
++
++static BOOL sl_share(sl_canvas* c)
++{
++	IDXGIResource1* resource = NULL;
++	ID3D11Device1* renderer = NULL;
++	HANDLE handle = NULL;
++	BOOL ok = SUCCEEDED(ID3D11Texture2D_QueryInterface(c->bgra, &sl_iid_dxgi_resource1, (void**)&resource)) &&
++	          SUCCEEDED(IDXGIResource1_CreateSharedHandle(resource, NULL,
++	                    DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &handle)) &&
++	          SUCCEEDED(ID3D11Device_QueryInterface(c->renderer, &sl_iid_device1, (void**)&renderer)) &&
++	          SUCCEEDED(ID3D11Device1_OpenSharedResource1(renderer, handle, &sl_iid_texture2d, (void**)&c->shared)) &&
++	          SUCCEEDED(ID3D11Texture2D_QueryInterface(c->bgra, &sl_iid_dxgi_mutex, (void**)&c->writeMutex)) &&
++	          SUCCEEDED(ID3D11Texture2D_QueryInterface(c->shared, &sl_iid_dxgi_mutex, (void**)&c->readMutex));
++	if (handle)
++		CloseHandle(handle);
++	SL_RELEASE(renderer);
++	SL_RELEASE(resource);
++	return ok;
++}
++
++sl_canvas* sl_canvas_new(ID3D11Texture2D* input, ID3D11Device* renderer, UINT width, UINT height)
++{
++	D3D11_TEXTURE2D_DESC decoded;
++	ID3D11Texture2D_GetDesc(input, &decoded);
++	if (decoded.Format != DXGI_FORMAT_NV12 || decoded.Width != ((width + 31) & ~31U) ||
++	    decoded.Height < height || !width || !height || (width & 3) || (height & 1))
++		return NULL;
++	sl_canvas* c = calloc(1, sizeof(*c));
++	if (!c)
++		return NULL;
++	ID3D11Texture2D_GetDevice(input, &c->decoder);
++	ID3D11Device_AddRef(renderer);
++	c->renderer = renderer;
++	c->width = width;
++	c->height = height;
++	c->codedWidth = decoded.Width;
++	c->codedHeight = decoded.Height;
++	LUID decoderLuid, rendererLuid;
++	if (!sl_adapter_luid(c->decoder, &decoderLuid) || !sl_adapter_luid(renderer, &rendererLuid) ||
++	    decoderLuid.HighPart != rendererLuid.HighPart || decoderLuid.LowPart != rendererLuid.LowPart ||
++	    ID3D11Device_GetFeatureLevel(c->decoder) < D3D_FEATURE_LEVEL_11_0 ||
++	    !sl_protect(c->decoder) || !sl_protect(renderer))
++		goto fail;
++
++	ID3D11Device_GetImmediateContext(c->decoder, &c->immediate);
++	ID3D11Device_GetImmediateContext(renderer, &c->renderImmediate);
++	if (FAILED(ID3D11Device_CreateDeferredContext(c->decoder, 0, &c->commands)) ||
++	    !sl_texture(c->decoder, decoded.Width, decoded.Height, DXGI_FORMAT_NV12,
++	                D3D11_BIND_SHADER_RESOURCE, 0, FALSE, &c->nv12) ||
++	    !sl_texture(c->decoder, width, height, DXGI_FORMAT_R32_UINT,
++	                D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0, FALSE, &c->packed))
++		goto fail;
++
++	const UINT misc = renderer == c->decoder ? 0 :
++	                  D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
++	if (!sl_texture(c->decoder, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET,
++	                misc, FALSE, &c->bgra) || (misc && !sl_share(c)))
++		goto fail;
++
++	D3D11_SHADER_RESOURCE_VIEW_DESC srv = { 0 };
++	srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
++	srv.Texture2D.MipLevels = 1;
++	srv.Format = DXGI_FORMAT_R8_UNORM;
++	if (FAILED(ID3D11Device_CreateShaderResourceView(c->decoder, (ID3D11Resource*)c->nv12, &srv, &c->planes[0])))
++		goto fail;
++	srv.Format = DXGI_FORMAT_R8G8_UNORM;
++	if (FAILED(ID3D11Device_CreateShaderResourceView(c->decoder, (ID3D11Resource*)c->nv12, &srv, &c->planes[1])) ||
++	    FAILED(ID3D11Device_CreateShaderResourceView(c->decoder, (ID3D11Resource*)c->packed, NULL, &c->packedRead)) ||
++	    FAILED(ID3D11Device_CreateUnorderedAccessView(c->decoder, (ID3D11Resource*)c->packed, NULL, &c->packedWrite)) ||
++	    FAILED(ID3D11Device_CreateRenderTargetView(c->decoder, (ID3D11Resource*)c->bgra, NULL, &c->bgraTarget)))
++		goto fail;
++
++	D3D11_RASTERIZER_DESC raster = { 0 };
++	raster.FillMode = D3D11_FILL_SOLID;
++	raster.CullMode = D3D11_CULL_NONE;
++	raster.DepthClipEnable = TRUE;
++	raster.ScissorEnable = TRUE;
++	D3D11_BUFFER_DESC constants = { 0 };
++	constants.ByteWidth = sizeof(sl_operation);
++	constants.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
++	if (FAILED(ID3D11Device_CreateRasterizerState(c->decoder, &raster, &c->scissor)) ||
++	    FAILED(ID3D11Device_CreateBuffer(c->decoder, &constants, NULL, &c->constants)) || !sl_shaders(c))
++		goto fail;
++	return c;
++fail:
++	sl_canvas_free(c);
++	return NULL;
++}
++
++void sl_canvas_free(sl_canvas* c)
++{
++	if (!c)
++		return;
++	SL_RELEASE(c->scissor);
++	SL_RELEASE(c->convert);
++	SL_RELEASE(c->triangle);
++	SL_RELEASE(c->combine);
++	SL_RELEASE(c->constants);
++	SL_RELEASE(c->bgraTarget);
++	SL_RELEASE(c->packedWrite);
++	SL_RELEASE(c->packedRead);
++	SL_RELEASE(c->planes[1]);
++	SL_RELEASE(c->planes[0]);
++	SL_RELEASE(c->readMutex);
++	SL_RELEASE(c->writeMutex);
++	SL_RELEASE(c->cpuPacked);
++	SL_RELEASE(c->cpuBgra);
++	SL_RELEASE(c->shared);
++	SL_RELEASE(c->bgra);
++	SL_RELEASE(c->packed);
++	SL_RELEASE(c->nv12);
++	SL_RELEASE(c->commands);
++	SL_RELEASE(c->renderImmediate);
++	SL_RELEASE(c->immediate);
++	SL_RELEASE(c->renderer);
++	SL_RELEASE(c->decoder);
++	free(c);
++}
++
++static BOOL sl_execute(sl_canvas* c)
++{
++	ID3D11CommandList* list = NULL;
++	if (FAILED(ID3D11DeviceContext_FinishCommandList(c->commands, FALSE, &list)))
++		return FALSE;
++	ID3D11DeviceContext_ExecuteCommandList(c->immediate, list, TRUE);
++	SL_RELEASE(list);
++	return SUCCEEDED(ID3D11Device_GetDeviceRemovedReason(c->decoder));
++}
++
++BOOL sl_canvas_ingest(sl_canvas* c, ID3D11Texture2D* input, UINT slice,
++                      const RECTANGLE_16* rectangles, UINT32 count, BOOL auxiliary)
++{
++	ID3D11Device* owner = NULL;
++	D3D11_TEXTURE2D_DESC desc;
++	ID3D11Texture2D_GetDevice(input, &owner);
++	BOOL same = owner == c->decoder;
++	SL_RELEASE(owner);
++	ID3D11Texture2D_GetDesc(input, &desc);
++	if (!same || slice >= desc.ArraySize || desc.Format != DXGI_FORMAT_NV12 ||
++	    desc.Width != c->codedWidth || desc.Height != c->codedHeight || desc.MipLevels != 1)
++		return FALSE;
++	for (UINT32 i = 0; i < count; i++)
++	{
++		const RECTANGLE_16* r = &rectangles[i];
++		if (((r->left | r->right) & 3) || ((r->top | r->bottom) & 1) ||
++		    r->left >= r->right || r->top >= r->bottom || r->right > c->width || r->bottom > c->height)
++			return FALSE;
++	}
++
++	ID3D11DeviceContext* ctx = c->commands;
++	ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource*)c->nv12, 0, 0, 0, 0,
++	                                         (ID3D11Resource*)input, slice, NULL);
++	ID3D11DeviceContext_CSSetShader(ctx, c->combine, NULL, 0);
++	ID3D11DeviceContext_CSSetShaderResources(ctx, 0, 2, c->planes);
++	ID3D11DeviceContext_CSSetConstantBuffers(ctx, 0, 1, &c->constants);
++	ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &c->packedWrite, NULL);
++	for (UINT32 i = 0; i < count; i++)
++	{
++		const RECTANGLE_16* r = &rectangles[i];
++		const sl_operation parameters = { { r->left, r->top, r->right, r->bottom },
++		                                  c->codedWidth, auxiliary ? 1U : 0U, { 0, 0 } };
++		ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource*)c->constants, 0, NULL, &parameters, 0, 0);
++		ID3D11DeviceContext_Dispatch(ctx, (r->right-r->left+15)/16, (r->bottom-r->top+7)/8, 1);
++	}
++	return sl_execute(c);
++}
++
++BOOL sl_canvas_publish_many(sl_canvas* c, const RECTANGLE_16* first, UINT32 firstCount,
++                           const RECTANGLE_16* second, UINT32 secondCount)
++{
++	if (c->writeMutex && IDXGIKeyedMutex_AcquireSync(c->writeMutex, 0, 30) != S_OK)
++		return FALSE;
++	ID3D11DeviceContext* ctx = c->commands;
++	D3D11_VIEWPORT viewport = { 0, 0, (float)c->width, (float)c->height, 0, 1 };
++	ID3D11DeviceContext_RSSetState(ctx, c->scissor);
++	ID3D11DeviceContext_RSSetViewports(ctx, 1, &viewport);
++	ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++	ID3D11DeviceContext_VSSetShader(ctx, c->triangle, NULL, 0);
++	ID3D11DeviceContext_PSSetShader(ctx, c->convert, NULL, 0);
++	ID3D11DeviceContext_PSSetShaderResources(ctx, 2, 1, &c->packedRead);
++	ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &c->bgraTarget, NULL);
++	const RECTANGLE_16* sets[2] = { first, second };
++	const UINT32 counts[2] = { firstCount, secondCount };
++	for (size_t set = 0; set < 2; set++)
++		for (UINT32 i = 0; i < counts[set]; i++)
++		{
++			const RECTANGLE_16* dirty = &sets[set][i];
++			D3D11_RECT rect = { dirty->left, dirty->top, dirty->right, dirty->bottom };
++			ID3D11DeviceContext_RSSetScissorRects(ctx, 1, &rect);
++			ID3D11DeviceContext_Draw(ctx, 3, 0);
++		}
++	BOOL ok = sl_execute(c);
++	if (c->writeMutex && FAILED(IDXGIKeyedMutex_ReleaseSync(c->writeMutex, 0)))
++		ok = FALSE;
++	return ok;
++}
++
++BOOL sl_canvas_publish(sl_canvas* c, const RECTANGLE_16* dirty)
++{
++	return sl_canvas_publish_many(c, dirty, 1, NULL, 0);
++}
++
++BOOL sl_canvas_copy(sl_canvas* c, ID3D11Texture2D* destination)
++{
++	ID3D11Device* owner = NULL;
++	D3D11_TEXTURE2D_DESC desc;
++	ID3D11Texture2D_GetDevice(destination, &owner);
++	BOOL same = owner == c->renderer;
++	SL_RELEASE(owner);
++	ID3D11Texture2D_GetDesc(destination, &desc);
++	if (!same || desc.Width != c->width || desc.Height != c->height ||
++	    desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.MipLevels != 1 ||
++	    desc.ArraySize != 1 || desc.SampleDesc.Count != 1)
++		return FALSE;
++	if (c->readMutex && IDXGIKeyedMutex_AcquireSync(c->readMutex, 0, 30) != S_OK)
++		return FALSE;
++	ID3D11DeviceContext_CopyResource(c->renderImmediate, (ID3D11Resource*)destination,
++	                                 (ID3D11Resource*)(c->shared ? c->shared : c->bgra));
++	if (c->readMutex && FAILED(IDXGIKeyedMutex_ReleaseSync(c->readMutex, 0)))
++		return FALSE;
++	return SUCCEEDED(ID3D11Device_GetDeviceRemovedReason(c->renderer));
++}
++
++static BOOL sl_map(sl_canvas* c, ID3D11Texture2D* source, ID3D11Texture2D** staging,
++                   DXGI_FORMAT format, D3D11_MAPPED_SUBRESOURCE* mapped)
++{
++	if (!*staging && !sl_texture(c->decoder, c->width, c->height, format, 0, 0, TRUE, staging))
++		return FALSE;
++	ID3D11DeviceContext_CopyResource(c->immediate, (ID3D11Resource*)*staging, (ID3D11Resource*)source);
++	return SUCCEEDED(ID3D11DeviceContext_Map(c->immediate, (ID3D11Resource*)*staging, 0,
++	                                        D3D11_MAP_READ, 0, mapped));
++}
++
++BOOL sl_canvas_read_bgra(sl_canvas* c, BYTE* output, UINT32 step)
++{
++	if (!output || step < c->width * 4 ||
++	    (c->writeMutex && IDXGIKeyedMutex_AcquireSync(c->writeMutex, 0, 30) != S_OK))
++		return FALSE;
++	D3D11_MAPPED_SUBRESOURCE mapped = { 0 };
++	BOOL ok = sl_map(c, c->bgra, &c->cpuBgra, DXGI_FORMAT_B8G8R8A8_UNORM, &mapped);
++	if (ok)
++	{
++		for (UINT y = 0; y < c->height; y++)
++			memcpy(output + (size_t)y * step, (BYTE*)mapped.pData + (size_t)y * mapped.RowPitch,
++			       c->width * 4);
++		ID3D11DeviceContext_Unmap(c->immediate, (ID3D11Resource*)c->cpuBgra, 0);
++	}
++	if (c->writeMutex && FAILED(IDXGIKeyedMutex_ReleaseSync(c->writeMutex, 0)))
++		ok = FALSE;
++	return ok;
++}
++
++BOOL sl_canvas_read_yuv(sl_canvas* c, BYTE* planes[3], const UINT32 steps[3])
++{
++	for (size_t i = 0; i < 3; i++)
++		if (!planes[i] || steps[i] < c->width)
++			return FALSE;
++	D3D11_MAPPED_SUBRESOURCE mapped = { 0 };
++	if (!sl_map(c, c->packed, &c->cpuPacked, DXGI_FORMAT_R32_UINT, &mapped))
++		return FALSE;
++	for (UINT y = 0; y < c->height; y++)
++	{
++		const UINT32* pixels = (const UINT32*)((const BYTE*)mapped.pData + (size_t)y * mapped.RowPitch);
++		for (UINT x = 0; x < c->width; x++)
++			for (size_t i = 0; i < 3; i++)
++				planes[i][(size_t)y * steps[i] + x] = (BYTE)(pixels[x] >> (i*8));
++	}
++	ID3D11DeviceContext_Unmap(c->immediate, (ID3D11Resource*)c->cpuPacked, 0);
++	return TRUE;
++}
++
++BOOL sl_canvas_seed(sl_canvas* c, BYTE* const planes[3], const UINT32 steps[3],
++                   const BYTE* bgra, UINT32 bgraStep)
++{
++	for (size_t i = 0; i < 3; i++)
++		if (!planes[i] || steps[i] < c->width)
++			return FALSE;
++	if (!bgra || bgraStep < c->width * 4)
++		return FALSE;
++	UINT32* packed = malloc((size_t)c->width * c->height * sizeof(*packed));
++	if (!packed)
++		return FALSE;
++	for (UINT y = 0; y < c->height; y++)
++		for (UINT x = 0; x < c->width; x++)
++			packed[(size_t)y * c->width + x] = planes[0][(size_t)y * steps[0] + x] |
++			    ((UINT32)planes[1][(size_t)y * steps[1] + x] << 8) |
++			    ((UINT32)planes[2][(size_t)y * steps[2] + x] << 16);
++	BOOL ok = !c->writeMutex || IDXGIKeyedMutex_AcquireSync(c->writeMutex, 0, 30) == S_OK;
++	if (ok)
++	{
++		ID3D11DeviceContext_UpdateSubresource(c->commands, (ID3D11Resource*)c->packed, 0,
++		                                     NULL, packed, c->width * 4, 0);
++		ID3D11DeviceContext_UpdateSubresource(c->commands, (ID3D11Resource*)c->bgra, 0,
++		                                     NULL, bgra, bgraStep, 0);
++		ok = sl_execute(c);
++		if (c->writeMutex && FAILED(IDXGIKeyedMutex_ReleaseSync(c->writeMutex, 0)))
++			ok = FALSE;
++	}
++	free(packed);
++	return ok;
++}
++#endif
+--- /dev/null
++++ b/libfreerdp/gdi/soullink_avc444.h
+@@ -0,0 +1,18 @@
++#pragma once
++
++#include <d3d11.h>
++
++typedef struct sl_canvas sl_canvas;
++
++sl_canvas* sl_canvas_new(ID3D11Texture2D* input, ID3D11Device* renderer, UINT width, UINT height);
++void sl_canvas_free(sl_canvas* canvas);
++BOOL sl_canvas_ingest(sl_canvas* canvas, ID3D11Texture2D* input, UINT slice,
++                      const RECTANGLE_16* rectangles, UINT32 count, BOOL auxiliary);
++BOOL sl_canvas_publish(sl_canvas* canvas, const RECTANGLE_16* rect);
++BOOL sl_canvas_publish_many(sl_canvas* canvas, const RECTANGLE_16* first, UINT32 firstCount,
++                           const RECTANGLE_16* second, UINT32 secondCount);
++BOOL sl_canvas_copy(sl_canvas* canvas, ID3D11Texture2D* destination);
++BOOL sl_canvas_read_bgra(sl_canvas* canvas, BYTE* output, UINT32 step);
++BOOL sl_canvas_read_yuv(sl_canvas* canvas, BYTE* planes[3], const UINT32 steps[3]);
++BOOL sl_canvas_seed(sl_canvas* canvas, BYTE* const planes[3], const UINT32 steps[3],
++                   const BYTE* bgra, UINT32 bgraStep);
+--- /dev/null
++++ b/libfreerdp/gdi/soullink_avc444_gdi.h
+@@ -0,0 +1,378 @@
++/* Included by gfx.c in the Windows FFmpeg runtime. */
++#define COBJMACROS
++#include "soullink_avc444.h"
++#include "../codec/h264.h"
++#include <freerdp/gdi/soullink_gpu.h>
++
++enum sl_counter
++{
++	SL_DECODER_TRANSFER, SL_MASK_COPY, SL_GPU_PDU, SL_PARTIAL_PDU, SL_DISPLAY_COPY,
++	SL_SEED_UPLOAD, SL_TRANSITION_READ, SL_FALLBACK, SL_COUNTER_COUNT
++};
++
++static SRWLOCK sl_lock = SRWLOCK_INIT;
++static volatile LONG64 sl_counters[SL_COUNTER_COUNT];
++static struct
++{
++	rdpContext* context;
++	ID3D11Device* renderer;
++	gdiGfxSurface* surface;
++	sl_canvas* canvas;
++	BOOL active, blocked, cpuPending, lost, allowSeed, canStart, segment, fallbackRequested, copyRejected;
++	BOOL tryGpu;
++	const RECTANGLE_16* appliedRects;
++	UINT32 appliedCount;
++} sl_gfx;
++
++static void sl_inc(enum sl_counter counter)
++{
++	InterlockedIncrement64(&sl_counters[counter]);
++}
++
++void sl_count_hw_transfer(void)
++{
++	sl_inc(SL_DECODER_TRANSFER);
++}
++
++void freerdp_soullink_gfx_stats(rdpContext* context, UINT64* counts, UINT32 count)
++{
++	if (!counts)
++		return;
++	AcquireSRWLockShared(&sl_lock);
++	BOOL owns = context && context == sl_gfx.context;
++	ReleaseSRWLockShared(&sl_lock);
++	for (UINT32 i = 0; i < count && i < SL_COUNTER_COUNT; i++)
++		counts[i] = owns ? InterlockedCompareExchange64(&sl_counters[i], 0, 0) : 0;
++}
++
++void freerdp_soullink_gfx_enable(rdpContext* context, void* device)
++{
++	if (!context || !device)
++		return;
++	const char* enabled = getenv("SOULLINK_RDP_GPU_AVC444V2");
++	if (!enabled || strcmp(enabled, "1") != 0)
++		return;
++	AcquireSRWLockExclusive(&sl_lock);
++	if (!sl_gfx.context)
++	{
++		sl_gfx.context = context;
++		sl_gfx.renderer = device;
++		ID3D11Device_AddRef(sl_gfx.renderer);
++	}
++	else if (sl_gfx.context == context && sl_gfx.renderer != device)
++	{
++		ID3D11Device_Release(sl_gfx.renderer);
++		sl_gfx.renderer = device;
++		ID3D11Device_AddRef(sl_gfx.renderer);
++		sl_gfx.fallbackRequested = sl_gfx.canvas != NULL;
++		sl_gfx.copyRejected = FALSE;
++		sl_gfx.blocked = sl_gfx.lost;
++	}
++	ReleaseSRWLockExclusive(&sl_lock);
++}
++
++static BOOL sl_full(const RECTANGLE_16* regions, UINT32 count, UINT32 width, UINT32 height)
++{
++	return regions && count == 1 && regions[0].left == 0 && regions[0].top == 0 &&
++	       regions[0].right == width && regions[0].bottom == height;
++}
++
++static BOOL sl_rects(const RECTANGLE_16* regions, UINT32 count, UINT32 width, UINT32 height)
++{
++	if (!regions || !count)
++		return FALSE;
++	for (UINT32 i = 0; i < count; i++)
++	{
++		const RECTANGLE_16* r = &regions[i];
++		if (((r->left|r->right) & 3) || ((r->top|r->bottom) & 1) ||
++		    r->left >= r->right || r->top >= r->bottom || r->right > width || r->bottom > height)
++			return FALSE;
++	}
++	return TRUE;
++}
++
++static void sl_drop_canvas(void)
++{
++	sl_canvas_free(sl_gfx.canvas);
++	sl_gfx.canvas = NULL;
++	sl_gfx.active = FALSE;
++}
++
++static BOOL sl_decode_gpu(void* state, void* raw, UINT32 slice, UINT32 width, UINT32 height,
++                           const RECTANGLE_16* rects, UINT32 count, BOOL auxiliary)
++{
++	gdiGfxSurface* surface = state;
++	AcquireSRWLockExclusive(&sl_lock);
++	if (!sl_gfx.tryGpu || sl_gfx.blocked || sl_gfx.lost || sl_gfx.surface != surface ||
++	    width != surface->mappedWidth || height != surface->mappedHeight)
++		goto fail;
++	if (!sl_gfx.canvas)
++	{
++		if (auxiliary && !sl_gfx.allowSeed)
++			goto fail;
++		sl_gfx.canvas = sl_canvas_new(raw, sl_gfx.renderer, width, height);
++		if (!sl_gfx.canvas)
++		{
++			sl_gfx.blocked = TRUE;
++			sl_inc(SL_FALLBACK);
++			goto fail;
++		}
++		if (sl_gfx.allowSeed)
++		{
++			H264_CONTEXT* h = surface->h264;
++			if (!sl_canvas_seed(sl_gfx.canvas, h->pYUV444Data, h->iYUV444Stride,
++			                    surface->data, surface->scanline))
++			{
++				sl_drop_canvas();
++				sl_gfx.blocked = TRUE;
++				sl_inc(SL_FALLBACK);
++				goto fail;
++			}
++			sl_inc(SL_SEED_UPLOAD);
++		}
++	}
++	if (!sl_canvas_ingest(sl_gfx.canvas, raw, slice, rects, count, auxiliary))
++		goto fail;
++	sl_gfx.segment = TRUE;
++	sl_gfx.appliedRects = rects;
++	sl_gfx.appliedCount = count;
++	ReleaseSRWLockExclusive(&sl_lock);
++	return TRUE;
++fail:
++	ReleaseSRWLockExclusive(&sl_lock);
++	return FALSE;
++}
++
++static BOOL sl_copy_cpu_locked(gdiGfxSurface* surface, BYTE* planes[3], const UINT32 steps[3])
++{
++	if (!sl_gfx.canvas)
++		return !sl_gfx.lost;
++	BOOL ok = (!sl_gfx.appliedCount ||
++	          sl_canvas_publish_many(sl_gfx.canvas, sl_gfx.appliedRects, sl_gfx.appliedCount, NULL, 0)) &&
++	          sl_canvas_read_yuv(sl_gfx.canvas, planes, steps) &&
++	          sl_canvas_read_bgra(sl_gfx.canvas, surface->data, surface->scanline);
++	if (ok)
++		sl_inc(SL_TRANSITION_READ);
++	sl_inc(SL_FALLBACK);
++	sl_drop_canvas();
++	sl_gfx.blocked = !ok || sl_gfx.copyRejected;
++	sl_gfx.cpuPending = TRUE;
++	sl_gfx.lost = !ok;
++	sl_gfx.fallbackRequested = FALSE;
++	sl_gfx.copyRejected = FALSE;
++	sl_gfx.tryGpu = FALSE;
++	return ok;
++}
++
++static BOOL sl_decode_cpu(void* state, BYTE* planes[3], const UINT32 steps[3])
++{
++	gdiGfxSurface* surface = state;
++	AcquireSRWLockExclusive(&sl_lock);
++	sl_gfx.tryGpu = FALSE;
++	BOOL ok = sl_gfx.surface != surface || sl_copy_cpu_locked(surface, planes, steps);
++	ReleaseSRWLockExclusive(&sl_lock);
++	return ok;
++}
++
++static BOOL sl_before_cpu(rdpGdi* gdi)
++{
++	gdiGfxSurface* dirty = NULL;
++	RECTANGLE_16 full = { 0 };
++	AcquireSRWLockExclusive(&sl_lock);
++	BOOL ok = TRUE;
++	if (gdi->context == sl_gfx.context && sl_gfx.canvas)
++	{
++		dirty = sl_gfx.surface;
++		H264_CONTEXT* h = dirty->h264;
++		if (!sl_allocate_cpu_yuv(h, dirty->height))
++		{
++			sl_drop_canvas();
++			sl_gfx.lost = sl_gfx.blocked = sl_gfx.cpuPending = TRUE;
++			sl_inc(SL_FALLBACK);
++			ok = FALSE;
++		}
++		else
++			ok = sl_copy_cpu_locked(dirty, h->pYUV444Data, h->iYUV444Stride);
++		full.right = (UINT16)dirty->mappedWidth;
++		full.bottom = (UINT16)dirty->mappedHeight;
++	}
++	else if (gdi->context == sl_gfx.context && sl_gfx.lost)
++		ok = FALSE;
++	ReleaseSRWLockExclusive(&sl_lock);
++	return ok && (!dirty || gdi_surface_invalidate_rect(dirty, &full));
++}
++
++static BOOL sl_prepare_avc(rdpGdi* gdi, gdiGfxSurface* surface, UINT32 codec,
++                            const RDPGFX_AVC444_BITMAP_STREAM* stream)
++{
++	const UINT32 width = surface->mappedWidth, height = surface->mappedHeight;
++	const RDPGFX_H264_METABLOCK* main = &stream->bitstream[0].meta;
++	const RDPGFX_H264_METABLOCK* auxiliary = &stream->bitstream[1].meta;
++	BOOL full = stream->LC == 0 && sl_full(main->regionRects, main->numRegionRects, width, height) &&
++	            sl_full(auxiliary->regionRects, auxiliary->numRegionRects, width, height);
++	H264_CONTEXT* h = surface->h264;
++
++	AcquireSRWLockExclusive(&sl_lock);
++	if (gdi->context != sl_gfx.context)
++	{
++		ReleaseSRWLockExclusive(&sl_lock);
++		return TRUE;
++	}
++	if (sl_gfx.lost && full)
++		sl_gfx.lost = FALSE;
++	const BOOL compatible = codec == RDPGFX_CODECID_AVC444v2 && stream->LC <= 2 &&
++	                         surface->outputMapped && !surface->windowMapped &&
++	                         !surface->outputOriginX && !surface->outputOriginY &&
++	                         width == (UINT32)gdi->width && height == (UINT32)gdi->height &&
++	                         width == surface->outputTargetWidth && height == surface->outputTargetHeight &&
++	                         width && height && !(width & 3) && !(height & 1) &&
++	                         sl_rects(main->regionRects, main->numRegionRects, width, height) &&
++	                         (stream->LC != 0 || sl_rects(auxiliary->regionRects, auxiliary->numRegionRects, width, height));
++	if (!compatible || sl_gfx.fallbackRequested || (sl_gfx.surface && sl_gfx.surface != surface))
++	{
++		ReleaseSRWLockExclusive(&sl_lock);
++		return sl_before_cpu(gdi);
++	}
++	sl_gfx.segment = FALSE;
++	sl_gfx.tryGpu = FALSE;
++	sl_gfx.appliedCount = 0;
++	sl_gfx.allowSeed = !!h->pYUV444Data[0] && !!h->pYUV444Data[1] && !!h->pYUV444Data[2];
++	sl_gfx.canStart = full || sl_gfx.allowSeed || sl_gfx.canvas;
++	if (!sl_gfx.blocked && !sl_gfx.lost && sl_gfx.canStart)
++	{
++		sl_gfx.surface = surface;
++		sl_gfx.tryGpu = TRUE;
++		h->slGpuState = surface;
++		h->slGpuDecoder = sl_decode_gpu;
++		h->slGpuToCpu = sl_decode_cpu;
++	}
++	BOOL valid = !sl_gfx.lost;
++	ReleaseSRWLockExclusive(&sl_lock);
++	return valid;
++}
++
++static BOOL sl_finish_avc(gdiGfxSurface* surface, const RDPGFX_AVC444_BITMAP_STREAM* stream, INT32 result)
++{
++	H264_CONTEXT* h = surface->h264;
++	h->slGpuDecoder = NULL;
++	h->slGpuToCpu = NULL;
++	h->slGpuState = NULL;
++	AcquireSRWLockExclusive(&sl_lock);
++	BOOL ok = TRUE;
++	if (sl_gfx.surface == surface && sl_gfx.canvas && sl_gfx.segment)
++	{
++		const RDPGFX_H264_METABLOCK* first = &stream->bitstream[0].meta;
++		const RDPGFX_H264_METABLOCK* second = &stream->bitstream[1].meta;
++		const UINT32 auxCount = stream->LC == 0 ? second->numRegionRects : 0;
++		const BOOL partial = !sl_full(first->regionRects, first->numRegionRects,
++		                              surface->mappedWidth, surface->mappedHeight) ||
++		                     (auxCount && !sl_full(second->regionRects, auxCount,
++		                                           surface->mappedWidth, surface->mappedHeight));
++		if (result >= 0)
++			ok = sl_canvas_publish_many(sl_gfx.canvas, first->regionRects, first->numRegionRects,
++			                           second->regionRects, auxCount);
++		if (ok && result >= 0)
++		{
++			sl_gfx.active = TRUE;
++			sl_gfx.cpuPending = FALSE;
++			sl_inc(SL_GPU_PDU);
++			if (partial) sl_inc(SL_PARTIAL_PDU);
++		}
++		else if (!ok)
++		{
++			sl_drop_canvas();
++			sl_gfx.lost = sl_gfx.blocked = sl_gfx.cpuPending = TRUE;
++			sl_inc(SL_FALLBACK);
++		}
++	}
++	sl_gfx.appliedRects = NULL;
++	sl_gfx.appliedCount = 0;
++	ReleaseSRWLockExclusive(&sl_lock);
++	return ok;
++}
++
++static BOOL sl_direct_gfx(rdpGdi* gdi, gdiGfxSurface* surface)
++{
++	AcquireSRWLockShared(&sl_lock);
++	BOOL ok = sl_gfx.context == gdi->context && sl_gfx.surface == surface && sl_gfx.active;
++	ReleaseSRWLockShared(&sl_lock);
++	return ok;
++}
++
++static void sl_cpu_output(rdpGdi* gdi)
++{
++	AcquireSRWLockExclusive(&sl_lock);
++	if (sl_gfx.context == gdi->context && !sl_gfx.active && !sl_gfx.lost)
++		sl_gfx.cpuPending = FALSE;
++	ReleaseSRWLockExclusive(&sl_lock);
++}
++
++static void sl_reset_gfx(rdpContext* context)
++{
++	AcquireSRWLockExclusive(&sl_lock);
++	if (sl_gfx.context == context)
++	{
++		sl_gfx.cpuPending |= sl_gfx.active;
++		sl_drop_canvas();
++		sl_gfx.surface = NULL;
++		sl_gfx.blocked = sl_gfx.lost = sl_gfx.copyRejected = sl_gfx.fallbackRequested = FALSE;
++		sl_gfx.appliedRects = NULL;
++		sl_gfx.appliedCount = 0;
++	}
++	ReleaseSRWLockExclusive(&sl_lock);
++}
++
++static void sl_close_gfx(rdpContext* context, gdiGfxSurface* surface)
++{
++	AcquireSRWLockExclusive(&sl_lock);
++	if (sl_gfx.context == context && (!surface || sl_gfx.surface == surface))
++	{
++		const BOOL pending = sl_gfx.active || sl_gfx.cpuPending;
++		sl_drop_canvas();
++		sl_gfx.surface = NULL;
++		sl_gfx.blocked = sl_gfx.lost = FALSE;
++		sl_gfx.fallbackRequested = FALSE;
++		sl_gfx.copyRejected = FALSE;
++		sl_gfx.appliedRects = NULL;
++		sl_gfx.appliedCount = 0;
++		sl_gfx.cpuPending = pending;
++		if (!surface)
++		{
++			ID3D11Device_Release(sl_gfx.renderer);
++			sl_gfx.renderer = NULL;
++			sl_gfx.context = NULL;
++			sl_gfx.cpuPending = FALSE;
++		}
++	}
++	ReleaseSRWLockExclusive(&sl_lock);
++}
++
++int freerdp_soullink_gfx_present(rdpContext* context, void* destination, void* primary,
++                               UINT32 stride, UINT32 width, UINT32 height, BOOL requireCpu)
++{
++	AcquireSRWLockExclusive(&sl_lock);
++	int result = 0;
++	if (context == sl_gfx.context)
++	{
++		if (sl_gfx.active)
++		{
++			result = -1;
++			if (destination && width == sl_gfx.surface->mappedWidth && height == sl_gfx.surface->mappedHeight &&
++			    (!requireCpu || sl_canvas_read_bgra(sl_gfx.canvas, primary, stride)))
++			{
++				if (requireCpu) sl_inc(SL_MASK_COPY);
++				if (sl_canvas_copy(sl_gfx.canvas, destination))
++				{
++					sl_inc(SL_DISPLAY_COPY);
++					result = 1;
++				}
++			}
++			if (result < 0)
++				sl_gfx.fallbackRequested = sl_gfx.copyRejected = TRUE;
++		}
++		else if (sl_gfx.cpuPending)
++			result = -1;
++	}
++	ReleaseSRWLockExclusive(&sl_lock);
++	return result;
++}
+--- /dev/null
++++ b/libfreerdp/gdi/soullink_avc444.hlsl
+@@ -0,0 +1,82 @@
++cbuffer Operation : register(b0)
++{
++    uint4 Rect;
++    uint CodedWidth;
++    uint Auxiliary;
++    uint2 Padding;
++};
++
++Texture2D<float> Luma : register(t0);
++Texture2D<float2> Chroma : register(t1);
++Texture2D<uint> Packed : register(t2);
++RWTexture2D<uint> WritePacked : register(u0);
++
++uint Byte(float value)
++{
++    return uint(value * 255.0 + 0.5);
++}
++
++[numthreads(16, 8, 1)]
++void Combine(uint3 thread : SV_DispatchThreadID)
++{
++    const uint2 p = thread.xy + Rect.xy;
++    if (p.x >= Rect.z || p.y >= Rect.w)
++        return;
++
++    if (!Auxiliary)
++    {
++        const uint y = Byte(Luma.Load(int3(p, 0)));
++        const float2 uv = Chroma.Load(int3(p / 2, 0));
++        WritePacked[p] = y | (Byte(uv.x) << 8) | (Byte(uv.y) << 16);
++        return;
++    }
++
++    uint u, v;
++    if (p.x & 1)
++    {
++        u = Byte(Luma.Load(int3(p.x / 2, p.y, 0)));
++        v = Byte(Luma.Load(int3(p.x / 2 + CodedWidth / 2, p.y, 0)));
++    }
++    else if (p.y & 1)
++    {
++        const float2 encodedU = Chroma.Load(int3(p.x / 4, p.y / 2, 0));
++        const float2 encodedV = Chroma.Load(int3(p.x / 4 + CodedWidth / 4, p.y / 2, 0));
++        u = Byte((p.x & 2) ? encodedU.y : encodedU.x);
++        v = Byte((p.x & 2) ? encodedV.y : encodedV.x);
++    }
++    else
++        return;
++
++    WritePacked[p] = (WritePacked[p] & 255) | (u << 8) | (v << 16);
++}
++
++float4 Quad(uint vertex : SV_VertexID) : SV_Position
++{
++    return float4(vertex == 2 ? 3 : -1, vertex == 1 ? -3 : 1, 0, 1);
++}
++
++int2 ReadChroma(uint packed)
++{
++    return int2((packed >> 8) & 255, (packed >> 16) & 255);
++}
++
++float4 Convert(float4 screen : SV_Position) : SV_Target
++{
++    const uint2 p = uint2(screen.xy);
++    const uint packed = Packed.Load(int3(p, 0));
++    int2 uv = ReadChroma(packed);
++    if (!(p.x & 1) && !(p.y & 1))
++    {
++        const int2 sum = ReadChroma(Packed.Load(int3(p + uint2(1, 0), 0))) +
++                         ReadChroma(Packed.Load(int3(p + uint2(0, 1), 0))) +
++                         ReadChroma(Packed.Load(int3(p + uint2(1, 1), 0)));
++        const int2 adjusted = clamp(4 * uv - sum, 0, 255);
++        uv.x = abs(adjusted.x - uv.x) < 30 ? uv.x : adjusted.x;
++        uv.y = abs(adjusted.y - uv.y) < 30 ? uv.y : adjusted.y;
++    }
++    uv -= 128;
++    const int y = int(packed & 255) * 256;
++    const int3 rgb = clamp(int3(y + 403 * uv.y, y - 48 * uv.x - 120 * uv.y, y + 475 * uv.x) >> 8,
++                           0, 255);
++    return float4(float3(rgb) / 255.0, 1);
++}
+--- /dev/null
++++ b/libfreerdp/gdi/soullink_avc444_shader.h
+@@ -0,0 +1,83 @@
++static const char sl_avc444_shader[] =
++"cbuffer Operation : register(b0)\n"
++"{\n"
++"    uint4 Rect;\n"
++"    uint CodedWidth;\n"
++"    uint Auxiliary;\n"
++"    uint2 Padding;\n"
++"};\n"
++"\n"
++"Texture2D<float> Luma : register(t0);\n"
++"Texture2D<float2> Chroma : register(t1);\n"
++"Texture2D<uint> Packed : register(t2);\n"
++"RWTexture2D<uint> WritePacked : register(u0);\n"
++"\n"
++"uint Byte(float value)\n"
++"{\n"
++"    return uint(value * 255.0 + 0.5);\n"
++"}\n"
++"\n"
++"[numthreads(16, 8, 1)]\n"
++"void Combine(uint3 thread : SV_DispatchThreadID)\n"
++"{\n"
++"    const uint2 p = thread.xy + Rect.xy;\n"
++"    if (p.x >= Rect.z || p.y >= Rect.w)\n"
++"        return;\n"
++"\n"
++"    if (!Auxiliary)\n"
++"    {\n"
++"        const uint y = Byte(Luma.Load(int3(p, 0)));\n"
++"        const float2 uv = Chroma.Load(int3(p / 2, 0));\n"
++"        WritePacked[p] = y | (Byte(uv.x) << 8) | (Byte(uv.y) << 16);\n"
++"        return;\n"
++"    }\n"
++"\n"
++"    uint u, v;\n"
++"    if (p.x & 1)\n"
++"    {\n"
++"        u = Byte(Luma.Load(int3(p.x / 2, p.y, 0)));\n"
++"        v = Byte(Luma.Load(int3(p.x / 2 + CodedWidth / 2, p.y, 0)));\n"
++"    }\n"
++"    else if (p.y & 1)\n"
++"    {\n"
++"        const float2 encodedU = Chroma.Load(int3(p.x / 4, p.y / 2, 0));\n"
++"        const float2 encodedV = Chroma.Load(int3(p.x / 4 + CodedWidth / 4, p.y / 2, 0));\n"
++"        u = Byte((p.x & 2) ? encodedU.y : encodedU.x);\n"
++"        v = Byte((p.x & 2) ? encodedV.y : encodedV.x);\n"
++"    }\n"
++"    else\n"
++"        return;\n"
++"\n"
++"    WritePacked[p] = (WritePacked[p] & 255) | (u << 8) | (v << 16);\n"
++"}\n"
++"\n"
++"float4 Quad(uint vertex : SV_VertexID) : SV_Position\n"
++"{\n"
++"    return float4(vertex == 2 ? 3 : -1, vertex == 1 ? -3 : 1, 0, 1);\n"
++"}\n"
++"\n"
++"int2 ReadChroma(uint packed)\n"
++"{\n"
++"    return int2((packed >> 8) & 255, (packed >> 16) & 255);\n"
++"}\n"
++"\n"
++"float4 Convert(float4 screen : SV_Position) : SV_Target\n"
++"{\n"
++"    const uint2 p = uint2(screen.xy);\n"
++"    const uint packed = Packed.Load(int3(p, 0));\n"
++"    int2 uv = ReadChroma(packed);\n"
++"    if (!(p.x & 1) && !(p.y & 1))\n"
++"    {\n"
++"        const int2 sum = ReadChroma(Packed.Load(int3(p + uint2(1, 0), 0))) +\n"
++"                         ReadChroma(Packed.Load(int3(p + uint2(0, 1), 0))) +\n"
++"                         ReadChroma(Packed.Load(int3(p + uint2(1, 1), 0)));\n"
++"        const int2 adjusted = clamp(4 * uv - sum, 0, 255);\n"
++"        uv.x = abs(adjusted.x - uv.x) < 30 ? uv.x : adjusted.x;\n"
++"        uv.y = abs(adjusted.y - uv.y) < 30 ? uv.y : adjusted.y;\n"
++"    }\n"
++"    uv -= 128;\n"
++"    const int y = int(packed & 255) * 256;\n"
++"    const int3 rgb = clamp(int3(y + 403 * uv.y, y - 48 * uv.x - 120 * uv.y, y + 475 * uv.x) >> 8,\n"
++"                           0, 255);\n"
++"    return float4(float3(rgb) / 255.0, 1);\n"
++"}\n";
+--- /dev/null
++++ b/include/freerdp/gdi/soullink_gpu.h
+@@ -0,0 +1,18 @@
++#pragma once
++
++#include <freerdp/freerdp.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++FREERDP_API void freerdp_soullink_gfx_enable(rdpContext* context, void* rendererDevice);
++FREERDP_API int freerdp_soullink_gfx_present(rdpContext* context, void* destinationTexture,
++                                          void* cpuPrimary, UINT32 cpuStride, UINT32 width,
++                                          UINT32 height, BOOL requireCpuPixels);
++
++FREERDP_API void freerdp_soullink_gfx_stats(rdpContext* context, UINT64* counts, UINT32 count);
++
++#ifdef __cplusplus
++}
++#endif

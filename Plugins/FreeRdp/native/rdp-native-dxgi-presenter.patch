@@ -1,0 +1,1095 @@
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -32,6 +32,7 @@
+ #ifdef _WIN32
+ #include <windows.h>
+ #include <d3d11.h>
++#include "sdl_soullink_dxgi.hpp"
+ #endif
+ 
+ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect& rect,
+@@ -84,6 +85,9 @@
+     : _window(other._window), _videoOverlays(std::move(other._videoOverlays)),
+       _renderer(other._renderer), _renderTarget(other._renderTarget),
+       _gdiTexture(other._gdiTexture), _overlayPainter(std::move(other._overlayPainter)),
++#ifdef _WIN32
++      _nativePresenter(std::move(other._nativePresenter)), _nativeContext(other._nativeContext),
++#endif
+       _gdiTextureW(other._gdiTextureW), _gdiTextureH(other._gdiTextureH),
+       _soulLinkFrameGeneration(other._soulLinkFrameGeneration),
+       _initialW(other._initialW), _initialH(other._initialH), _displayID(other._displayID),
+@@ -98,6 +102,9 @@
+ 
+ SdlWindow::~SdlWindow()
+ {
++#ifdef _WIN32
++	_nativePresenter.reset();
++#endif
+ 	for (auto& o : _videoOverlays)
+ 		SDL_DestroyTexture(o.second.texture);
+ 	/* its text lives in the renderer */
+@@ -734,9 +741,102 @@
+ 	return true;
+ }
+ 
+-int SdlWindow::cacheGpuDesktop(rdpContext* context, SDL_Surface* primary, bool maskOnly)
+-{
+ #ifdef _WIN32
++void SdlWindow::abandonNativeDesktop(long reason)
++{
++	if (!_nativePresenter || _nativePresenter->failed()) return;
++	using Disable = void (*)(rdpContext*);
++	const auto module = GetModuleHandleW(L"libfreerdp3.dll");
++	const auto disable = reinterpret_cast<Disable>(GetProcAddress(module, "freerdp_soullink_gfx_disable"));
++	if (disable && _nativeContext) disable(_nativeContext);
++	_nativePresenter->fallback(reason);
++	_soulLinkFrameGeneration = 0;
++	if (_gdiTexture)
++	{
++		SDL_DestroyTexture(_gdiTexture);
++		_gdiTexture = nullptr;
++	}
++	sdl_soullink_video_reflow();
++}
++
++int SdlWindow::cacheNativeDesktop(rdpContext* context, SDL_Surface* surface, bool maskOnly,
++                                  const std::vector<SDL_Rect>& rects)
++{
++	_nativeContext = context;
++	using Ready = BOOL (*)(rdpContext*);
++	const auto fallback = [&]() {
++		const auto module = GetModuleHandleW(L"libfreerdp3.dll");
++		const auto ready = reinterpret_cast<Ready>(GetProcAddress(module, "freerdp_soullink_gfx_cpu_ready"));
++		return !ready || ready(context) ? 0 : -1;
++	};
++	if (_nativePresenter->failed()) return fallback();
++	if (!surface || surface->w <= 0 || surface->h <= 0) return -1;
++	if (!_videoOverlays.empty())
++	{
++		abandonNativeDesktop(E_NOTIMPL);
++		return fallback();
++	}
++	bool recreated = false;
++	const auto result = _nativePresenter->ensureDesktop(surface->w, surface->h, recreated);
++	if (FAILED(result))
++	{
++		abandonNativeDesktop(result);
++		return fallback();
++	}
++	_gdiTextureW = surface->w;
++	_gdiTextureH = surface->h;
++	if (recreated) _soulLinkFrameGeneration = 0;
++	const bool sample = maskOnly || sdl_soullink_video_needs_mask_pixels();
++	const int gpu = _nativePresenter->cacheGpu(context, surface, sample);
++	const auto generation = sdl_soullink_video_frame_generation();
++	const bool full = _soulLinkFrameGeneration != generation || rects.empty();
++	_soulLinkFrameGeneration = 0;
++	if (gpu < 0 || (maskOnly && !sdl_soullink_video_mask_matches(surface))) return -1;
++	if (gpu > 0)
++		sdl_soullink_video_gpu_copy(sample);
++	else
++	{
++		const auto upload = [&](const SDL_Rect& rect) {
++			if (!_nativePresenter->cacheCpu(surface, rect)) return false;
++			sdl_soullink_video_uploaded(static_cast<Uint64>(rect.w) * rect.h * 4,
++			                           rect.w == surface->w && rect.h == surface->h);
++			return true;
++		};
++		bool updated = true;
++		if (full)
++			updated = upload({ 0, 0, surface->w, surface->h });
++		else
++		{
++			updated = std::all_of(rects.begin(), rects.end(), upload);
++			const auto marker = sdl_soullink_video_mask_region(surface->w, surface->h);
++			if (updated && marker.w) updated = upload(marker);
++		}
++		if (!updated)
++		{
++			abandonNativeDesktop(E_FAIL);
++			return fallback();
++		}
++	}
++	sdl_soullink_video_mask_uploaded(surface, gpu == 0 || sample);
++	_soulLinkFrameGeneration = generation;
++	return 1;
++}
++#endif
++
++int SdlWindow::cacheGpuDesktop(rdpContext* context, SDL_Surface* primary, bool maskOnly,
++                              [[maybe_unused]] const std::vector<SDL_Rect>& rects)
++{
++#ifdef _WIN32
++	if (sdl_soullink_video_hosted())
++	{
++		const auto hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(_window),
++		                                                          SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
++		if (!_nativePresenter && hwnd && SoulLinkDxgiPresenter::requested())
++			_nativePresenter = std::make_unique<SoulLinkDxgiPresenter>(hwnd);
++		if (_nativePresenter) return cacheNativeDesktop(context, primary, maskOnly, rects);
++		if (hwnd && !GetPropW(hwnd, SoulLinkDxgiPresenter::Property))
++			SetPropW(hwnd, SoulLinkDxgiPresenter::Property, reinterpret_cast<HANDLE>(1));
++	}
+ 	using Enable = void (*)(rdpContext*, void*);
+ 	using Present = int (*)(rdpContext*, void*, void*, UINT32, UINT32, UINT32, BOOL);
+ 	static const auto module = GetModuleHandleW(L"libfreerdp3.dll");
+@@ -819,6 +919,9 @@
+ 
+ void SdlWindow::resetSoulLinkDesktop()
+ {
++#ifdef _WIN32
++	if (_nativePresenter) _nativePresenter->resetDesktop();
++#endif
+ 	if (_gdiTexture)
+ 		SDL_DestroyTexture(_gdiTexture);
+ 	_gdiTexture = nullptr;
+@@ -827,13 +930,17 @@
+ 
+ bool SdlWindow::hasSoulLinkDesktop() const
+ {
+-	return _gdiTexture && _soulLinkFrameGeneration != 0 &&
++	bool hasDesktop = _gdiTexture != nullptr;
++#ifdef _WIN32
++	if (_nativePresenter && !_nativePresenter->failed()) hasDesktop = _nativePresenter->hasDesktop();
++#endif
++	return hasDesktop && _soulLinkFrameGeneration != 0 &&
+ 	       _soulLinkFrameGeneration == sdl_soullink_video_frame_generation();
+ }
+ 
+ bool SdlWindow::soulLinkPoint(float& x, float& y, bool rejectOutside) const
+ {
+-	if (!_gdiTexture || _gdiTextureW <= 0 || _gdiTextureH <= 0)
++	if ((!nativeCoordinatesActive() && !_gdiTexture) || _gdiTextureW <= 0 || _gdiTextureH <= 0)
+ 		return false;
+ 	if (rejectOutside && (x < 0.0f || y < 0.0f ||
+ 	                      x >= static_cast<float>(_gdiTextureW) ||
+@@ -844,16 +951,56 @@
+ 	return true;
+ }
+ 
++bool SdlWindow::nativeCoordinatesActive() const
++{
++#ifdef _WIN32
++	return _nativePresenter && _nativePresenter->hasDesktop();
++#else
++	return false;
++#endif
++}
++
++bool SdlWindow::nativeCoordinates(float& x, float& y, bool toDesktop) const
++{
++#ifdef _WIN32
++	if (_nativePresenter && !_nativePresenter->failed())
++	{
++		const auto mode = sdl_soullink_video_presentation();
++		return toDesktop ? _nativePresenter->windowToDesktop(_window, x, y, mode)
++		                 : _nativePresenter->desktopToWindow(_window, x, y, mode);
++	}
++#else
++	(void)x; (void)y; (void)toDesktop;
++#endif
++	return false;
++}
++
+ void SdlWindow::updateSurface(const SdlOverlay* overlay)
+ {
+-	if (!_renderer || !sdl_soullink_video_present_allowed())
++	if (!sdl_soullink_video_present_allowed())
+ 		return;
+ 
+ 	if (sdl_soullink_video_hosted())
+ 	{
+ 		if (!hasSoulLinkDesktop() || !sdl_soullink_video_can_present_cached())
+ 			return;
+-
++#ifdef _WIN32
++		if (_nativePresenter && !_nativePresenter->failed())
++		{
++			const auto crop = sdl_soullink_video_mask_crop_top(_gdiTextureW, _gdiTextureH);
++			const auto result = _nativePresenter->show(sdl_soullink_video_presentation(), crop, overlay);
++			if (result == S_OK)
++				sdl_soullink_video_presented(_soulLinkFrameGeneration);
++			else if (result != DXGI_STATUS_OCCLUDED)
++			{
++				if (FAILED(result) && result != DXGI_ERROR_WAS_STILL_DRAWING)
++					abandonNativeDesktop(result);
++				sdl_soullink_video_present_failed();
++			}
++			return;
++		}
++#endif
++		if (!_renderer) return;
+ 		const auto present = [&]() {
+ 			const auto mode = sdl_soullink_video_presentation();
+ 			SDL_RendererLogicalPresentation current = SDL_LOGICAL_PRESENTATION_DISABLED;
+@@ -884,6 +1031,7 @@
+ 		return;
+ 	}
+ 
++	if (!_renderer) return;
+ 	ensureRenderTarget();
+ 
+ 	/* Copy accumulated render target to screen and present */
+@@ -932,6 +1080,9 @@
+ {
+ 	if (!_renderer || (w <= 0) || (h <= 0))
+ 		return false;
++#ifdef _WIN32
++	if (visible && _nativePresenter && !_nativePresenter->failed()) abandonNativeDesktop(E_NOTIMPL);
++#endif
+ 	auto& o = _videoOverlays[id];
+ 	if (!o.texture || (o.w != w) || (o.h != h))
+ 	{
+@@ -977,6 +1128,9 @@
+ 
+ const char* SdlWindow::rendererName() const
+ {
++#ifdef _WIN32
++	if (_nativePresenter && !_nativePresenter->failed()) return "Direct3D 11 + DXGI";
++#endif
+ 	return _renderer ? SDL_GetRendererName(_renderer) : nullptr;
+ }
+ 
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -32,6 +32,9 @@
+ 
+ class SdlOverlay;
+ class SdlOverlayPainter;
++#ifdef _WIN32
++class SoulLinkDxgiPresenter;
++#endif
+ 
+ class SdlWindow
+ {
+@@ -103,12 +106,15 @@
+ 	                      bool dashedBorder = true);
+ 	/** Present the picture, with the overlay over it when one is given and shown. */
+ 	void updateSurface(const SdlOverlay* overlay = nullptr);
+-	[[nodiscard]] int cacheGpuDesktop(rdpContext* context, SDL_Surface* primary, bool maskOnly);
++	[[nodiscard]] int cacheGpuDesktop(rdpContext* context, SDL_Surface* primary, bool maskOnly,
++	                                  const std::vector<SDL_Rect>& rects);
+ 	[[nodiscard]] bool cacheSoulLinkDesktop(SDL_Surface* surface, const std::vector<SDL_Rect>& rects);
+ 	void resetSoulLinkDesktop();
+ 	[[nodiscard]] bool hasSoulLinkDesktop() const;
+ 	[[nodiscard]] bool soulLinkPoint(float& x, float& y, bool rejectOutside) const;
+ 	[[nodiscard]] const char* rendererName() const;
++	[[nodiscard]] bool nativeCoordinatesActive() const;
++	[[nodiscard]] bool nativeCoordinates(float& x, float& y, bool toDesktop) const;
+ 
+ 	/** @brief redirected video `id`, drawn over the session at each present at `dst`
+ 	 *  (render coordinates), only in `clip` (render coordinates) when not empty: what the page
+@@ -166,6 +172,13 @@
+ 	SDL_Texture* _renderTarget = nullptr;
+ 	SDL_Texture* _gdiTexture = nullptr;
+ 	std::unique_ptr<SdlOverlayPainter> _overlayPainter;
++#ifdef _WIN32
++	std::unique_ptr<SoulLinkDxgiPresenter> _nativePresenter;
++	rdpContext* _nativeContext = nullptr;
++	int cacheNativeDesktop(rdpContext* context, SDL_Surface* surface, bool maskOnly,
++	                       const std::vector<SDL_Rect>& rects);
++	void abandonNativeDesktop(long reason);
++#endif
+ 	int _gdiTextureW = 0;
+ 	int _gdiTextureH = 0;
+ 	Uint64 _soulLinkFrameGeneration = 0;
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -1106,7 +1106,7 @@
+ 	std::unique_lock lock(_critical);
+ 	if (!isConnected() || !sdl_soullink_video_has_desktop())
+ 		return false;
+-	const int result = window.cacheGpuDesktop(context(), _primary.get(), maskOnly);
++	const int result = window.cacheGpuDesktop(context(), _primary.get(), maskOnly, rects);
+ 	if (result != 0)
+ 		return result > 0;
+ 	return (!maskOnly || sdl_soullink_video_mask_matches(_primary.get())) &&
+@@ -1809,6 +1809,45 @@
+ 	if (!w)
+ 		return false;
+ 
++	if (w->nativeCoordinatesActive())
++	{
++		const auto translate = [&](float& x, float& y, bool rejectOutside) {
++			return w->nativeCoordinates(x, y, true) && w->soulLinkPoint(x, y, rejectOutside);
++		};
++		switch (ev.type)
++		{
++			case SDL_EVENT_MOUSE_MOTION:
++			{
++				// Relative input scales but must not subtract the letterbox offset.
++				float previousX = ev.motion.x - ev.motion.xrel;
++				float previousY = ev.motion.y - ev.motion.yrel;
++				if (!w->nativeCoordinates(previousX, previousY, true) ||
++				    !w->nativeCoordinates(ev.motion.x, ev.motion.y, true)) return false;
++				ev.motion.xrel = ev.motion.x - previousX;
++				ev.motion.yrel = ev.motion.y - previousY;
++				return w->soulLinkPoint(ev.motion.x, ev.motion.y, false);
++			}
++			case SDL_EVENT_MOUSE_BUTTON_DOWN:
++			case SDL_EVENT_MOUSE_BUTTON_UP:
++				return translate(ev.button.x, ev.button.y, ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
++			case SDL_EVENT_MOUSE_WHEEL:
++				return translate(ev.wheel.mouse_x, ev.wheel.mouse_y, true);
++			case SDL_EVENT_FINGER_DOWN:
++			case SDL_EVENT_FINGER_MOTION:
++			case SDL_EVENT_FINGER_UP:
++			case SDL_EVENT_FINGER_CANCELED:
++			{
++				int width{}, height{};
++				if (!SDL_GetWindowSize(w->window(), &width, &height)) return false;
++				ev.tfinger.x *= width;
++				ev.tfinger.y *= height;
++				return translate(ev.tfinger.x, ev.tfinger.y, ev.type == SDL_EVENT_FINGER_DOWN);
++			}
++			default:
++				return true;
++		}
++	}
++
+ 	/* Ignore errors here, sometimes SDL has no renderer */
+ 	auto renderer = w->renderer();
+ 	if (!renderer)
+@@ -1869,6 +1908,13 @@
+ 		return {};
+ 	}
+ 
++	SDL_FPoint native = pos;
++	if (w->nativeCoordinates(native.x, native.y, true))
++	{
++		if (!w->soulLinkPoint(native.x, native.y, false)) return {};
++		removeLocalScaling(native.x, native.y);
++		return native;
++	}
+ 	/* Ignore errors here, sometimes SDL has no renderer */
+ 	auto renderer = w->renderer();
+ 	if (!renderer)
+@@ -1893,6 +1939,8 @@
+ 		return {};
+ 	}
+ 
++	SDL_FPoint native = pos;
++	if (w->nativeCoordinates(native.x, native.y, false)) return applyLocalScaling(native);
+ 	/* Ignore errors here, sometimes SDL has no renderer */
+ 	auto renderer = w->renderer();
+ 	if (!renderer)
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_soullink_dxgi.hpp
+@@ -0,0 +1,523 @@
++#pragma once
++
++#ifdef _WIN32
++#include <d3d11.h>
++#include <d3dcompiler.h>
++#include <dxgi1_4.h>
++#include <wrl/client.h>
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++
++#include "sdl_overlay.hpp"
++
++class SoulLinkDxgiPresenter
++{
++  public:
++	using RendererAdapter = BOOL (*)(LUID*);
++	using Enable = void (*)(rdpContext*, void*);
++	using Cache = int (*)(rdpContext*, void*, void*, UINT32, UINT32, UINT32, BOOL);
++	using MicrosoftDevice = Microsoft::WRL::ComPtr<ID3D11Device>;
++
++	explicit SoulLinkDxgiPresenter(HWND parent) : _parent(parent) {}
++	~SoulLinkDxgiPresenter()
++	{
++		release();
++		RemovePropW(_parent, Property);
++		RemovePropW(_parent, ErrorProperty);
++	}
++
++	static bool requested()
++	{
++		const auto* value = SDL_getenv("SOULLINK_RDP_PRESENTER");
++		return value && SDL_strcmp(value, "dxgi") == 0;
++	}
++
++	static constexpr const wchar_t* Property = L"SoulLink.Dev.Rdp.Presenter.v1";
++	static constexpr const wchar_t* ErrorProperty = L"SoulLink.Dev.Rdp.PresenterError.v1";
++
++	bool failed() const { return _failed; }
++	bool hasDesktop() const { return _desktop != nullptr && !_failed; }
++
++	void resetDesktop()
++	{
++		_desktopRead.Reset();
++		_desktop.Reset();
++		_width = _height = 0;
++	}
++
++	void fallback(HRESULT result)
++	{
++		if (_failed) return;
++		_failed = true;
++		release();
++		SetPropW(_parent, ErrorProperty, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(static_cast<UINT32>(result))));
++		state(3, result);
++	}
++
++	HRESULT ensureDesktop(UINT width, UINT height, bool& changed)
++	{
++		LUID preferred{};
++		const auto module = GetModuleHandleW(L"libfreerdp3.dll");
++		const auto query = find<RendererAdapter>(module, "freerdp_soullink_gfx_adapter");
++		const bool prefer = query && query(&preferred);
++		if (prefer && _device && same(preferred, _luid)) _preferredAttempted = true;
++		changed = !_desktop || width != _width || height != _height;
++		if (prefer && _device && !_preferredAttempted && !same(preferred, _luid))
++		{
++			release();
++			changed = true;
++		}
++		if (!_device)
++		{
++			state(4, S_OK);
++			const HRESULT result = initialize(prefer ? &preferred : nullptr);
++			if (FAILED(result)) return result;
++		}
++		if (!width || !height || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
++		    height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
++			return E_INVALIDARG;
++		if (!changed) return S_OK;
++		resetDesktop();
++		const HRESULT result = createTexture(width, height, &_desktop, &_desktopRead);
++		if (SUCCEEDED(result))
++		{
++			_width = width;
++			_height = height;
++		}
++		return result;
++	}
++
++	int cacheGpu(rdpContext* context, SDL_Surface* primary, bool sample)
++	{
++		const auto module = GetModuleHandleW(L"libfreerdp3.dll");
++		const auto enable = find<Enable>(module, "freerdp_soullink_gfx_enable");
++		const auto cache = find<Cache>(module, "freerdp_soullink_gfx_present");
++		if (!enable || !cache) return 0;
++		enable(context, _device.Get());
++		return cache(context, _desktop.Get(), primary->pixels, primary->pitch, _width, _height, sample);
++	}
++
++	bool cacheCpu(SDL_Surface* surface, const SDL_Rect& rectangle)
++	{
++		const auto* format = SDL_GetPixelFormatDetails(surface->format);
++		if (!format || format->bytes_per_pixel != 4 || format->Rmask != 0x00FF0000 ||
++		    format->Gmask != 0x0000FF00 || format->Bmask != 0x000000FF || !surface->pixels ||
++		    surface->pitch < surface->w * 4 || rectangle.x < 0 || rectangle.y < 0 ||
++		    rectangle.w <= 0 || rectangle.h <= 0 || rectangle.x > surface->w - rectangle.w ||
++		    rectangle.y > surface->h - rectangle.h)
++			return false;
++		const D3D11_BOX box{ static_cast<UINT>(rectangle.x), static_cast<UINT>(rectangle.y), 0,
++		                    static_cast<UINT>(rectangle.x + rectangle.w),
++		                    static_cast<UINT>(rectangle.y + rectangle.h), 1 };
++		const auto* origin = static_cast<const Uint8*>(surface->pixels) +
++		                     static_cast<size_t>(rectangle.y) * surface->pitch + 4 * rectangle.x;
++		_context->UpdateSubresource(_desktop.Get(), 0, &box, origin, surface->pitch, 0);
++		return SUCCEEDED(_device->GetDeviceRemovedReason());
++	}
++
++	bool windowToDesktop(SDL_Window* window, float& x, float& y, SDL_RendererLogicalPresentation mode) const
++	{
++		int width{}, height{};
++		RECT actual{};
++		if (!SDL_GetWindowSize(window, &width, &height) || width <= 0 || height <= 0 ||
++		    !GetClientRect(_parent, &actual) || !actual.right || !actual.bottom || !_width || !_height)
++			return false;
++		const auto rectangle = desktopRect(actual.right, actual.bottom, mode);
++		x = ((x * actual.right / width) - rectangle.TopLeftX) * _width / rectangle.Width;
++		y = ((y * actual.bottom / height) - rectangle.TopLeftY) * _height / rectangle.Height;
++		return true;
++	}
++
++	bool desktopToWindow(SDL_Window* window, float& x, float& y, SDL_RendererLogicalPresentation mode) const
++	{
++		int width{}, height{};
++		RECT actual{};
++		if (!SDL_GetWindowSize(window, &width, &height) || width <= 0 || height <= 0 ||
++		    !GetClientRect(_parent, &actual) || !actual.right || !actual.bottom || !_width || !_height)
++			return false;
++		const auto rectangle = desktopRect(actual.right, actual.bottom, mode);
++		x = (rectangle.TopLeftX + x * rectangle.Width / _width) * width / actual.right;
++		y = (rectangle.TopLeftY + y * rectangle.Height / _height) * height / actual.bottom;
++		return true;
++	}
++
++	HRESULT show(SDL_RendererLogicalPresentation mode, unsigned crop, const SdlOverlay* overlay)
++	{
++		RECT box{};
++		if (!GetClientRect(_parent, &box)) return HRESULT_FROM_WIN32(GetLastError());
++		if (box.right <= 0 || box.bottom <= 0 || !IsWindowVisible(_parent)) return DXGI_STATUS_OCCLUDED;
++		const UINT width = static_cast<UINT>(box.right), height = static_cast<UINT>(box.bottom);
++		const HRESULT resizing = resize(width, height);
++		if (FAILED(resizing)) return resizing;
++		const float black[] = { 0, 0, 0, 1 };
++		_context->ClearRenderTargetView(_renderTarget.Get(), black);
++		ID3D11RenderTargetView* target = _renderTarget.Get();
++		_context->OMSetRenderTargets(1, &target, nullptr);
++		_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++		_context->RSSetState(_raster.Get());
++		_context->VSSetShader(_vertex.Get(), nullptr, 0);
++		_context->PSSetShader(_pixel.Get(), nullptr, 0);
++		ID3D11SamplerState* sampler = _sampler.Get();
++		_context->PSSetSamplers(0, 1, &sampler);
++		const auto rectangle = desktopRect(width, height, mode);
++		const float factor = crop < _height ? static_cast<float>(crop) / _height : 0;
++		draw(_desktopRead.Get(), rectangle, factor, false);
++		if (overlay && overlay->visible() && cacheOverlay(*overlay, width, height))
++		{
++			const D3D11_VIEWPORT overlayRect{ 0, 0, static_cast<float>(_overlayWidth),
++			                                  static_cast<float>(_overlayHeight), 0, 1 };
++			draw(_overlayRead.Get(), overlayRect, 0, true);
++		}
++		ID3D11RenderTargetView* unset = nullptr;
++		_context->OMSetRenderTargets(1, &unset, nullptr);
++		// Start showing the child only after its back buffer has been drawn.
++		if (!IsWindowVisible(_child)) ShowWindow(_child, SW_SHOWNA);
++		const HRESULT presented = _chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
++		if (presented == S_OK) state(2, S_OK);
++		return presented;
++	}
++
++  private:
++	template<typename T> using Com = Microsoft::WRL::ComPtr<T>;
++	template<typename T> static T find(HMODULE source, const char* name)
++	{
++		return reinterpret_cast<T>(source ? GetProcAddress(source, name) : nullptr);
++	}
++
++	static bool same(LUID a, LUID b) { return a.LowPart == b.LowPart && a.HighPart == b.HighPart; }
++
++	static LRESULT CALLBACK childWindow(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
++	{
++		if (message == WM_NCHITTEST) return HTTRANSPARENT;
++		if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
++		if (message == WM_ERASEBKGND) return 1;
++		return DefWindowProcW(hwnd, message, wParam, lParam);
++	}
++
++	static HWND createChild(HWND parent)
++	{
++		static constexpr wchar_t name[] = L"SoulLinkFreeRdpDxgiPresenter";
++		const auto module = GetModuleHandleW(nullptr);
++		const WNDCLASSW window{ 0, childWindow, 0, 0, module, nullptr, nullptr, nullptr, nullptr, name };
++		if (!RegisterClassW(&window) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return nullptr;
++		return CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, name, L"",
++		                       WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 1, 1, parent, nullptr, module, nullptr);
++	}
++
++	void state(unsigned value, HRESULT error)
++	{
++		if (_state == value) return;
++		_state = value;
++		SetPropW(_parent, Property, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(value)));
++		fprintf(stderr, "SOULLINK_RDP_PRESENTER state=%u hr=%08X\n", value, static_cast<unsigned>(error));
++	}
++
++	HRESULT initialize(const LUID* preferred)
++	{
++		static const auto d3d = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++		static const auto dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++		const auto makeDevice = find<decltype(&D3D11CreateDevice)>(d3d, "D3D11CreateDevice");
++		const auto makeFactory = find<decltype(&CreateDXGIFactory1)>(dxgi, "CreateDXGIFactory1");
++		if (!makeDevice || !makeFactory) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
++		Com<IDXGIAdapter> adapter;
++		if (preferred)
++		{
++			_preferredAttempted = true;
++			Com<IDXGIFactory4> factory;
++			if (SUCCEEDED(makeFactory(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(factory.GetAddressOf()))))
++				std::ignore = factory->EnumAdapterByLuid(*preferred, __uuidof(IDXGIAdapter),
++				                                         reinterpret_cast<void**>(adapter.GetAddressOf()));
++		}
++		const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
++		HRESULT hr = makeDevice(adapter.Get(), adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
++		                        nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &_device, nullptr, &_context);
++		if (FAILED(hr) && adapter)
++			hr = makeDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0,
++			                D3D11_SDK_VERSION, &_device, nullptr, &_context);
++		if (FAILED(hr)) return hr;
++		Com<IDXGIDevice1> device;
++		if (FAILED(hr = _device.As(&device))) return hr;
++		std::ignore = device->SetMaximumFrameLatency(1);
++		if (FAILED(hr = device->GetAdapter(&adapter))) return hr;
++		DXGI_ADAPTER_DESC adapterDesc{};
++		if (FAILED(hr = adapter->GetDesc(&adapterDesc))) return hr;
++		_luid = adapterDesc.AdapterLuid;
++		Com<IDXGIFactory2> factory;
++		if (FAILED(hr = adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(factory.GetAddressOf()))))
++			return hr;
++		if (!(_child = createChild(_parent))) return HRESULT_FROM_WIN32(GetLastError());
++		const DXGI_SWAP_CHAIN_DESC1 description{ 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE,
++		    { 1, 0 }, DXGI_USAGE_RENDER_TARGET_OUTPUT, 2, DXGI_SCALING_STRETCH,
++		    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_ALPHA_MODE_IGNORE, 0 };
++		if (FAILED(hr = factory->CreateSwapChainForHwnd(_device.Get(), _child, &description, nullptr, nullptr, &_chain)))
++			return hr;
++		std::ignore = factory->MakeWindowAssociation(_child, DXGI_MWA_NO_ALT_ENTER);
++		return createPipeline();
++	}
++
++	HRESULT createPipeline()
++	{
++		static const auto dll = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++		const auto compile = find<decltype(&D3DCompile)>(dll, "D3DCompile");
++		if (!compile) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
++		static constexpr char shader[] = R"(
++cbuffer Draw : register(b0) { float top; uint blend; float2 padding; };
++Texture2D<float4> image : register(t0);
++SamplerState sampleMode : register(s0);
++struct Vertex { float4 position : SV_Position; float2 uv : TEXCOORD0; };
++Vertex VS(uint id : SV_VertexID)
++{
++    Vertex v;
++    const float2 corner = float2(id == 2 ? 2 : 0, id == 1 ? 2 : 0);
++    v.position = float4(corner.x * 2 - 1, 1 - corner.y * 2, 0, 1);
++    v.uv = float2(corner.x, top + corner.y * (1 - top));
++    return v;
++}
++float4 PS(Vertex v) : SV_Target
++{
++    const float4 pixel = image.Sample(sampleMode, v.uv);
++    return float4(pixel.rgb, blend ? pixel.a : 1);
++})";
++		Com<ID3DBlob> code;
++		HRESULT hr = compile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "VS", "vs_4_0",
++		                     D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, nullptr);
++		if (FAILED(hr)) return hr;
++		if (FAILED(hr = _device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &_vertex)))
++			return hr;
++		code.Reset();
++		hr = compile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "PS", "ps_4_0",
++		             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, nullptr);
++		if (FAILED(hr)) return hr;
++		if (FAILED(hr = _device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &_pixel)))
++			return hr;
++		const D3D11_BUFFER_DESC constants{ 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
++		if (FAILED(hr = _device->CreateBuffer(&constants, nullptr, &_constants))) return hr;
++		D3D11_SAMPLER_DESC sample{};
++		sample.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
++		sample.AddressU = sample.AddressV = sample.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
++		sample.MaxLOD = D3D11_FLOAT32_MAX;
++		if (FAILED(hr = _device->CreateSamplerState(&sample, &_sampler))) return hr;
++		D3D11_RASTERIZER_DESC raster{};
++		raster.FillMode = D3D11_FILL_SOLID;
++		raster.CullMode = D3D11_CULL_NONE;
++		raster.DepthClipEnable = TRUE;
++		if (FAILED(hr = _device->CreateRasterizerState(&raster, &_raster))) return hr;
++		D3D11_BLEND_DESC blend{};
++		blend.RenderTarget[0] = { TRUE, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD,
++		                          D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL };
++		return _device->CreateBlendState(&blend, &_blend);
++	}
++
++	HRESULT createTexture(UINT width, UINT height, ID3D11Texture2D** texture, ID3D11ShaderResourceView** view)
++	{
++		const D3D11_TEXTURE2D_DESC description{ width, height, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, { 1, 0 },
++		                                        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
++		const HRESULT hr = _device->CreateTexture2D(&description, nullptr, texture);
++		return FAILED(hr) ? hr : _device->CreateShaderResourceView(*texture, nullptr, view);
++	}
++
++	HRESULT resize(UINT width, UINT height)
++	{
++		if (_renderTarget && width == _bufferWidth && height == _bufferHeight) return S_OK;
++		_renderTarget.Reset();
++		const HRESULT size = _chain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
++		if (FAILED(size)) return size;
++		Com<ID3D11Texture2D> output;
++		const HRESULT back = _chain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(output.GetAddressOf()));
++		if (FAILED(back)) return back;
++		const HRESULT buffer = _device->CreateRenderTargetView(output.Get(), nullptr, &_renderTarget);
++		if (FAILED(buffer)) return buffer;
++		if (!SetWindowPos(_child, HWND_TOP, 0, 0, static_cast<int>(width), static_cast<int>(height), SWP_NOACTIVATE))
++			return HRESULT_FROM_WIN32(GetLastError());
++		_bufferWidth = width;
++		_bufferHeight = height;
++		return S_OK;
++	}
++
++	D3D11_VIEWPORT desktopRect(int width, int height, SDL_RendererLogicalPresentation mode) const
++	{
++		D3D11_VIEWPORT rect{ 0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1 };
++		if (mode == SDL_LOGICAL_PRESENTATION_DISABLED)
++		{
++			rect.Width = static_cast<float>(_width);
++			rect.Height = static_cast<float>(_height);
++		}
++		else if (mode == SDL_LOGICAL_PRESENTATION_LETTERBOX)
++		{
++			const float scale = std::min(rect.Width / _width, rect.Height / _height);
++			rect.Width = _width * scale;
++			rect.Height = _height * scale;
++			rect.TopLeftX = (width - rect.Width) / 2;
++			rect.TopLeftY = (height - rect.Height) / 2;
++		}
++		return rect;
++	}
++
++	void draw(ID3D11ShaderResourceView* source, const D3D11_VIEWPORT& rectangle, float top, bool blend)
++	{
++		const struct { float top; UINT blend; float unused[2]; } constants{ top, blend ? 1U : 0U, {} };
++		_context->UpdateSubresource(_constants.Get(), 0, nullptr, &constants, 0, 0);
++		ID3D11Buffer* buffer = _constants.Get();
++		_context->VSSetConstantBuffers(0, 1, &buffer);
++		_context->PSSetConstantBuffers(0, 1, &buffer);
++		_context->OMSetBlendState(blend ? _blend.Get() : nullptr, nullptr, 0xFFFFFFFF);
++		_context->RSSetViewports(1, &rectangle);
++		_context->PSSetShaderResources(0, 1, &source);
++		_context->Draw(3, 0);
++		ID3D11ShaderResourceView* unused = nullptr;
++		_context->PSSetShaderResources(0, 1, &unused);
++	}
++
++	bool cacheOverlay(const SdlOverlay& overlay, UINT width, UINT height);
++
++	void release()
++	{
++		resetDesktop();
++		_overlayRead.Reset();
++		_overlay.Reset();
++		_renderTarget.Reset();
++		_blend.Reset();
++		_raster.Reset();
++		_sampler.Reset();
++		_constants.Reset();
++		_pixel.Reset();
++		_vertex.Reset();
++		_chain.Reset();
++		_context.Reset();
++		_device.Reset();
++		if (_child) DestroyWindow(_child);
++		_child = nullptr;
++	}
++
++	HWND _parent{};
++	HWND _child{};
++	unsigned _state{};
++	bool _failed{};
++	bool _preferredAttempted{};
++	LUID _luid{};
++	UINT _width{}, _height{}, _bufferWidth{}, _bufferHeight{}, _overlayWidth{}, _overlayHeight{};
++	UINT _overlayClientWidth{}, _overlayClientHeight{}, _overlayDpi{};
++	uint64_t _overlayGeneration = UINT64_MAX;
++	MicrosoftDevice _device;
++	Com<ID3D11DeviceContext> _context;
++	Com<IDXGISwapChain1> _chain;
++	Com<ID3D11Texture2D> _desktop, _overlay;
++	Com<ID3D11ShaderResourceView> _desktopRead, _overlayRead;
++	Com<ID3D11RenderTargetView> _renderTarget;
++	Com<ID3D11VertexShader> _vertex;
++	Com<ID3D11PixelShader> _pixel;
++	Com<ID3D11Buffer> _constants;
++	Com<ID3D11SamplerState> _sampler;
++	Com<ID3D11BlendState> _blend;
++	Com<ID3D11RasterizerState> _raster;
++};
++#endif
++#ifdef _WIN32
++inline bool SoulLinkDxgiPresenter::cacheOverlay(const SdlOverlay& overlay, UINT width, UINT height)
++{
++	using GetDpi = UINT (WINAPI*)(HWND);
++	static const auto getDpi = find<GetDpi>(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
++	const UINT dpi = getDpi ? std::max(getDpi(_parent), 1U) : 96;
++	if (_overlayRead && _overlayGeneration == overlay.generation() &&
++	    _overlayClientWidth == width && _overlayClientHeight == height && _overlayDpi == dpi)
++		return true;
++	const auto& left = overlay.left();
++	const auto& right = overlay.right();
++	if (left.empty() && right.empty()) return false;
++	const int gutter = std::max(4, MulDiv(8, dpi, 96));
++	const int line = std::max(15, MulDiv(20, dpi, 96));
++	const int column = std::max(180, MulDiv(300, dpi, 96));
++	const bool side = width >= static_cast<UINT>(column * 2 + gutter * 3);
++	const int rows = side ? static_cast<int>(std::max(left.size(), right.size())) :
++	                        static_cast<int>(left.size() + right.size());
++	const auto span = std::min(width, static_cast<UINT>((side ? 2 : 1) * column + gutter * 3));
++	const auto depth = std::min(height, static_cast<UINT>(rows * line + gutter * 4));
++	if (!span || !depth) return false;
++
++	HDC dc = CreateCompatibleDC(nullptr);
++	if (!dc) return false;
++	BITMAPINFO bitmap{};
++	bitmap.bmiHeader.biSize = sizeof(bitmap.bmiHeader);
++	bitmap.bmiHeader.biWidth = static_cast<LONG>(span);
++	bitmap.bmiHeader.biHeight = -static_cast<LONG>(depth);
++	bitmap.bmiHeader.biPlanes = 1;
++	bitmap.bmiHeader.biBitCount = 32;
++	bitmap.bmiHeader.biCompression = BI_RGB;
++	void* bits{};
++	const auto dib = CreateDIBSection(dc, &bitmap, DIB_RGB_COLORS, &bits, nullptr, 0);
++	if (!dib || !bits)
++	{
++		if (dib) DeleteObject(dib);
++		DeleteDC(dc);
++		return false;
++	}
++	memset(bits, 0, static_cast<size_t>(span) * depth * 4);
++	const HGDIOBJ previous = SelectObject(dc, dib);
++	const auto font = CreateFontW(-std::max(10, MulDiv(14, dpi, 96)), 0, 0, 0, FW_NORMAL,
++	                             FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
++	                             CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
++	const HGDIOBJ oldFont = font ? SelectObject(dc, font) : nullptr;
++	const HBRUSH panel = CreateSolidBrush(RGB(16, 22, 34));
++	SetBkMode(dc, TRANSPARENT);
++	SetTextColor(dc, RGB(242, 245, 255));
++	const auto writePanel = [&](const std::vector<sdl::overlay::Row>& list, int x, int y) {
++		if (list.empty()) return;
++		const int rightmost = std::min(static_cast<int>(span), x + column);
++		const int bottom = std::min(static_cast<int>(depth), y + static_cast<int>(list.size()) * line + 2 * gutter);
++		if (rightmost <= x || bottom <= y) return;
++		RECT panelBounds{ x, y, rightmost, bottom };
++		if (panel) FillRect(dc, &panelBounds, panel);
++		int rowY = y + gutter;
++		for (const auto& row : list)
++		{
++			if (rowY >= bottom) break;
++			const auto text = row.label + "  " + row.value;
++			const auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
++			                                        static_cast<int>(text.size()), nullptr, 0);
++			if (length > 0)
++			{
++				std::wstring wide(static_cast<size_t>(length), L'\0');
++				MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
++				                    static_cast<int>(text.size()), wide.data(), length);
++				RECT textBounds{ x + gutter, rowY, rightmost - gutter, std::min(rowY + line, bottom) };
++				DrawTextW(dc, wide.data(), length, &textBounds,
++				          DT_END_ELLIPSIS | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER);
++			}
++			rowY += line;
++		}
++		GdiFlush();
++		auto* pixels = static_cast<UINT32*>(bits);
++		for (int py = y; py < bottom; ++py)
++			for (int px = x; px < rightmost; ++px)
++				pixels[static_cast<size_t>(py) * span + px] |= 0xE8000000U;
++	};
++	writePanel(left, gutter, gutter);
++	writePanel(right, side ? column + gutter * 2 : gutter,
++	           side ? gutter : gutter + static_cast<int>(left.size()) * line + gutter * 2);
++
++	if (!_overlay || _overlayWidth != span || _overlayHeight != depth)
++	{
++		_overlayRead.Reset();
++		_overlay.Reset();
++		std::ignore = createTexture(span, depth, &_overlay, &_overlayRead);
++	}
++	if (_overlayRead)
++	{
++		_context->UpdateSubresource(_overlay.Get(), 0, nullptr, bits, span * 4, 0);
++		_overlayWidth = span;
++		_overlayHeight = depth;
++		_overlayGeneration = overlay.generation();
++		_overlayClientWidth = width;
++		_overlayClientHeight = height;
++		_overlayDpi = dpi;
++	}
++	if (oldFont) SelectObject(dc, oldFont);
++	if (font) DeleteObject(font);
++	if (panel) DeleteObject(panel);
++	SelectObject(dc, previous);
++	DeleteObject(dib);
++	DeleteDC(dc);
++	return _overlayRead != nullptr;
++}
++#endif
+--- a/include/freerdp/gdi/soullink_gpu.h
++++ b/include/freerdp/gdi/soullink_gpu.h
+@@ -11,6 +11,12 @@
+                                           void* cpuPrimary, UINT32 cpuStride, UINT32 width,
+                                           UINT32 height, BOOL requireCpuPixels);
+ 
++#ifdef _WIN32
++FREERDP_API BOOL freerdp_soullink_gfx_adapter(LUID* luid);
++FREERDP_API void freerdp_soullink_gfx_disable(rdpContext* context);
++FREERDP_API BOOL freerdp_soullink_gfx_cpu_ready(rdpContext* context);
++#endif
++
+ FREERDP_API void freerdp_soullink_gfx_stats(rdpContext* context, UINT64* counts, UINT32 count);
+ 
+ #ifdef __cplusplus
+--- a/libfreerdp/gdi/soullink_avc444_gdi.h
++++ b/libfreerdp/gdi/soullink_avc444_gdi.h
+@@ -1,5 +1,6 @@
+ /* Included by gfx.c in the Windows FFmpeg runtime. */
+ #define COBJMACROS
++#include <dxgi.h>
+ #include "soullink_avc444.h"
+ #include "../codec/h264.h"
+ #include <freerdp/gdi/soullink_gpu.h>
+@@ -12,6 +13,8 @@
+ 
+ static SRWLOCK sl_lock = SRWLOCK_INIT;
+ static volatile LONG64 sl_counters[SL_COUNTER_COUNT];
++static LUID sl_actual_adapter;
++static BOOL sl_adapter_valid;
+ static struct
+ {
+ 	rdpContext* context;
+@@ -19,7 +22,7 @@
+ 	gdiGfxSurface* surface;
+ 	sl_canvas* canvas;
+ 	BOOL active, blocked, cpuPending, lost, allowSeed, canStart, segment, fallbackRequested, copyRejected;
+-	BOOL tryGpu;
++	BOOL tryGpu, disabled;
+ 	const RECTANGLE_16* appliedRects;
+ 	UINT32 appliedCount;
+ } sl_gfx;
+@@ -45,6 +48,74 @@
+ 		counts[i] = owns ? InterlockedCompareExchange64(&sl_counters[i], 0, 0) : 0;
+ }
+ 
++static void sl_release_disabled_renderer(void)
++{
++	if (sl_gfx.disabled && !sl_gfx.canvas && sl_gfx.renderer)
++	{
++		ID3D11Device_Release(sl_gfx.renderer);
++		sl_gfx.renderer = NULL;
++	}
++}
++
++static BOOL sl_get_adapter_luid(ID3D11Texture2D* texture, LUID* luid)
++{
++	ID3D11Device* device = NULL;
++	IDXGIDevice* dxgi = NULL;
++	IDXGIAdapter* adapter = NULL;
++	DXGI_ADAPTER_DESC desc = { 0 };
++	const GUID dxgi_device = { 0x54ec77fa, 0x1377, 0x44e6, {0x8c,0x32,0x88,0xfd,0x5f,0x44,0xc8,0x4c} };
++	ID3D11Texture2D_GetDevice(texture, &device);
++	const BOOL success = device && SUCCEEDED(ID3D11Device_QueryInterface(device, &dxgi_device, (void**)&dxgi)) &&
++	                     SUCCEEDED(IDXGIDevice_GetAdapter(dxgi, &adapter)) && SUCCEEDED(IDXGIAdapter_GetDesc(adapter, &desc));
++	if (adapter) IDXGIAdapter_Release(adapter);
++	if (dxgi) IDXGIDevice_Release(dxgi);
++	if (device) ID3D11Device_Release(device);
++	if (success) *luid = desc.AdapterLuid;
++	return success;
++}
++
++void sl_observe_hw_adapter(void* texture)
++{
++	const char* backend = getenv("SOULLINK_RDP_PRESENTER");
++	LUID luid;
++	if (!texture || !backend || strcmp(backend, "dxgi") != 0 || !sl_get_adapter_luid(texture, &luid))
++		return;
++	AcquireSRWLockExclusive(&sl_lock);
++	sl_actual_adapter = luid;
++	sl_adapter_valid = TRUE;
++	ReleaseSRWLockExclusive(&sl_lock);
++}
++
++BOOL freerdp_soullink_gfx_adapter(LUID* luid)
++{
++	if (!luid) return FALSE;
++	AcquireSRWLockShared(&sl_lock);
++	const BOOL result = sl_adapter_valid;
++	if (result) *luid = sl_actual_adapter;
++	ReleaseSRWLockShared(&sl_lock);
++	return result;
++}
++
++void freerdp_soullink_gfx_disable(rdpContext* context)
++{
++	AcquireSRWLockExclusive(&sl_lock);
++	if (context && context == sl_gfx.context)
++	{
++		sl_gfx.disabled = TRUE;
++		sl_gfx.fallbackRequested = sl_gfx.canvas != NULL;
++		sl_release_disabled_renderer();
++	}
++	ReleaseSRWLockExclusive(&sl_lock);
++}
++
++BOOL freerdp_soullink_gfx_cpu_ready(rdpContext* context)
++{
++	AcquireSRWLockShared(&sl_lock);
++	const BOOL ready = !context || context != sl_gfx.context || (!sl_gfx.active && !sl_gfx.cpuPending);
++	ReleaseSRWLockShared(&sl_lock);
++	return ready;
++}
++
+ void freerdp_soullink_gfx_enable(rdpContext* context, void* device)
+ {
+ 	if (!context || !device)
+@@ -59,7 +130,7 @@
+ 		sl_gfx.renderer = device;
+ 		ID3D11Device_AddRef(sl_gfx.renderer);
+ 	}
+-	else if (sl_gfx.context == context && sl_gfx.renderer != device)
++	else if (sl_gfx.context == context && !sl_gfx.disabled && sl_gfx.renderer != device)
+ 	{
+ 		ID3D11Device_Release(sl_gfx.renderer);
+ 		sl_gfx.renderer = device;
+@@ -108,7 +179,7 @@
+ 	SL_G_NO_RENDERER = 1, SL_G_CODEC = 2, SL_G_LC = 4, SL_G_MAP = 8, SL_G_ORIGIN = 16,
+ 	SL_G_GDI_DIM = 32, SL_G_TARGET_DIM = 64, SL_G_DIM = 128, SL_G_MAIN = 256,
+ 	SL_G_AUX = 512, SL_G_COPY = 1024, SL_G_OTHER = 2048, SL_G_BLOCKED = 4096,
+-	SL_G_LOST = 8192, SL_G_SEED = 16384
++	SL_G_LOST = 8192, SL_G_SEED = 16384, SL_G_DISABLED = 32768
+ };
+ 
+ static RECTANGLE_16 sl_gate_rect(const RDPGFX_H264_METABLOCK* meta, UINT32 w, UINT32 h)
+@@ -197,6 +268,7 @@
+ 	sl_canvas_free(sl_gfx.canvas);
+ 	sl_gfx.canvas = NULL;
+ 	sl_gfx.active = FALSE;
++	sl_release_disabled_renderer();
+ }
+ 
+ static BOOL sl_decode_gpu(void* state, void* raw, UINT32 slice, UINT32 width, UINT32 height,
+@@ -358,7 +430,8 @@
+ 	    (sl_gfx.fallbackRequested ? SL_G_COPY : 0) |
+ 	    (sl_gfx.surface && sl_gfx.surface != surface ? SL_G_OTHER : 0);
+ 	const UINT32 reason = incompatible | (sl_gfx.blocked ? SL_G_BLOCKED : 0) |
+-	    (sl_gfx.lost ? SL_G_LOST : 0) | (!canStart ? SL_G_SEED : 0);
++	    (sl_gfx.lost ? SL_G_LOST : 0) | (!canStart ? SL_G_SEED : 0) |
++	    (sl_gfx.disabled ? SL_G_DISABLED : 0);
+ 	sl_gate_prepare(gdi, surface, codec, stream, reason, full, seed, canStart);
+ 	if (incompatible)
+ 	{
+@@ -370,7 +443,7 @@
+ 	sl_gfx.appliedCount = 0;
+ 	sl_gfx.allowSeed = seed;
+ 	sl_gfx.canStart = canStart;
+-	if (!sl_gfx.blocked && !sl_gfx.lost && sl_gfx.canStart)
++	if (!sl_gfx.disabled && !sl_gfx.blocked && !sl_gfx.lost && sl_gfx.canStart)
+ 	{
+ 		sl_gfx.surface = surface;
+ 		sl_gfx.tryGpu = TRUE;
+@@ -470,10 +543,11 @@
+ 		sl_gfx.cpuPending = pending;
+ 		if (!surface)
+ 		{
+-			ID3D11Device_Release(sl_gfx.renderer);
++			if (sl_gfx.renderer) ID3D11Device_Release(sl_gfx.renderer);
+ 			sl_gfx.renderer = NULL;
+ 			sl_gfx.context = NULL;
+-			sl_gfx.cpuPending = FALSE;
++			sl_gfx.disabled = sl_gfx.cpuPending = FALSE;
++			sl_adapter_valid = FALSE;
+ 		}
+ 	}
+ 	ReleaseSRWLockExclusive(&sl_lock);
+--- a/libfreerdp/codec/h264_ffmpeg.c
++++ b/libfreerdp/codec/h264_ffmpeg.c
+@@ -49,6 +49,7 @@
+ #if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
+ #include "soullink_d3d11_adapter.h"
+ extern void sl_count_hw_transfer(void);
++extern void sl_observe_hw_adapter(void* texture);
+ #endif
+ 
+ /* Fallback support for older libavcodec versions */
+@@ -708,6 +709,7 @@
+ #if defined(_WIN32)
+ 	if (sys->requireD3D11VA && !sys->d3d11AdapterReported)
+ 	{
++		sl_observe_hw_adapter(sys->hwVideoFrame ? sys->hwVideoFrame->data[0] : NULL);
+ 		sl_report_adapter(SL_ADAPTER_CONFIRMED, &sys->d3d11Adapter);
+ 		sys->d3d11AdapterReported = TRUE;
+ 	}

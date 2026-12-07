@@ -38,7 +38,16 @@ namespace SoulLink.Views
         private readonly HashSet<string> _sessionOperations = new(StringComparer.Ordinal);
         private readonly HashSet<UserRow> _manualReconnects = new();
         private UserRow? _editing;    // 配置页正在编辑的用户
-        private UserRow? _viewing;    // 画面页正在显示的用户
+        private UserRow? _viewing
+        {
+            get;
+            set
+            {
+                if (ReferenceEquals(field, value)) return;
+                field = value;
+                if (IsLoaded) RefreshRawSideInput();
+            }
+        }
         private bool _initialized;
         private bool _logoffInProgress;
         private bool _busyVisible;
@@ -96,6 +105,8 @@ namespace SoulLink.Views
             //     · ExitFullScreenHotkey（默认留空）——额外退出全屏
             //     · 长按 Esc ——退出全屏和自由视角，短按 Esc 送到远端
             //   本机 LL 钩子在 RDP 子 HWND 持有焦点时仍可处理这些按键。
+            ViewPage.IsVisibleChanged += (_, _) => RefreshRawSideInput();
+            Loaded += (_, _) => RefreshRawSideInput();
             InstallFullScreenHooks();
             FullScreenHotkeysChanged -= OnFullScreenHotkeysChanged;
             FullScreenHotkeysChanged += OnFullScreenHotkeysChanged;
@@ -159,6 +170,7 @@ namespace SoulLink.Views
             Loaded += AttachRdpWindowState;
             Unloaded += (_, __) =>
             {
+                StopRawSideInput();
                 StopViewportAspectWatch();
                 DetachRdpWindowState();
                 EnsureFullScreenMenuWatch(false);
@@ -584,6 +596,7 @@ namespace SoulLink.Views
             {
                 EnsureShieldWatch();
                 if (_shieldWatch != null && !_isFullScreen && IsVisible) _shieldWatch.Start();
+                RefreshFreeRdpAdaptersOnActivation();
 
                 // ★ 切回本页时刷新设置面板：网页端的 /api/settings 会直接改
                 //   App.Config.Settings，而控件不重读就停在旧值（见 Reload 的注释）。
@@ -2520,6 +2533,8 @@ namespace SoulLink.Views
                 RdpTransportPauseMask = src.RdpTransportPauseMask,
                 RdpFrontendPauseMask = src.RdpFrontendPauseMask,
                 RdpH264HardwareDecode = src.RdpH264HardwareDecode,
+                RdpH264DecodePreference = src.RdpH264DecodePreference,
+                RdpUseNativeDxgi = src.RdpUseNativeDxgi,
                 RdpGraphicsCodecMode = src.RdpGraphicsCodecMode,
                 RdpReducedFrameRate = src.RdpReducedFrameRate,
                 RdpBgiIdleSeconds = src.RdpBgiIdleSeconds,
@@ -2887,6 +2902,7 @@ namespace SoulLink.Views
                 Dispatcher.InvokeAsync(() =>
                 {
                     if (!ReferenceEquals(row, _viewing)) return;
+                    RefreshRawSideInput();
                     if (_escapePress is { } pending && pending.Looking != c.IsLooking) CancelRdpEscape();
                     ApplyModeUi(m);
                 });
@@ -3003,6 +3019,7 @@ namespace SoulLink.Views
                 });
 
             row.Console = c;
+            if (ReferenceEquals(_viewing, row)) RefreshRawSideInput();
         }
 
         /// <summary>
@@ -3098,6 +3115,8 @@ namespace SoulLink.Views
         {
             try
             {
+                RefreshRawSideInput();
+                foreach (var row in _rows) row.Console?.RefreshFreeRdpInteractionProtection();
                 HotkeyBtn.SetSpec(HotkeySpec.ParseRdpHotkey(App.Config.Settings.LockHotkey, "Ctrl+Alt+Q"));
                 _suppressSensSave = true;
                 SensSlider.Value = App.Config.Settings.LookSensitivity;
@@ -3583,6 +3602,59 @@ namespace SoulLink.Views
             InstallRdpEscapeHook();
         }
 
+        private RawMouseInput? _rawSideInput;
+        private RdpConsole? _rawSideTarget;
+
+        private void StopRawSideInput()
+        {
+            if (_rawSideTarget != null) _rawSideTarget.RawSideInputAttached = false;
+            _rawSideTarget = null;
+            _rawSideInput?.Dispose();
+            _rawSideInput = null;
+        }
+
+        private void RefreshRawSideInput()
+        {
+            var target = _viewing?.Console;
+            var settings = App.Config.Settings;
+            static bool IsSideBinding(string? value) => HotkeySpec.ParseRdpHotkey(value)?.MouseButton is "X1" or "X2";
+            if (!settings.RdpRawSideButtons || !IsLoaded || !ViewPage.IsVisible || target == null ||
+                !(target.IsLooking || IsSideBinding(settings.LockHotkey) || IsSideBinding(settings.FullScreenHotkey)
+                    || IsSideBinding(settings.ExitFullScreenHotkey)) || Window.GetWindow(this) is not Window owner)
+            {
+                StopRawSideInput();
+                return;
+            }
+            if (_rawSideInput?.IsActive == true && ReferenceEquals(target, _rawSideTarget)) return;
+            StopRawSideInput();
+            var input = RawMouseInput.TryCreate(owner);
+            if (input == null) return;
+            input.SidePressed = button =>
+            {
+                var cursor = System.Windows.Forms.Cursor.Position;
+                if (!ReferenceEquals(target, GetRdpHotkeyTarget((cursor.X, cursor.Y)))) return false;
+                var settings = App.Config.Settings;
+                bool Matches(string? value)
+                {
+                    var spec = HotkeySpec.ParseRdpHotkey(value);
+                    return spec?.MouseButton == button && spec.ModifiersMatch();
+                }
+                bool toggle = Matches(settings.FullScreenHotkey);
+                bool exitOnly = !toggle && _isFullScreen && Matches(settings.ExitFullScreenHotkey);
+                if (toggle || exitOnly)
+                {
+                    if (target.ClaimSidePress(button, true, RawMouseInput.MessageTime))
+                        QueueFullScreenHotkey(target, mouse: true, exitOnly: exitOnly);
+                    return true;
+                }
+                return target.HandleRawLookButton(button);
+            };
+            if (!input.Start()) { input.Dispose(); return; }
+            _rawSideInput = input;
+            _rawSideTarget = target;
+            target.RawSideInputAttached = true;
+        }
+
         /// <summary>
         /// 按当前配置（重新）安装全屏热键。
         ///
@@ -3600,6 +3672,7 @@ namespace SoulLink.Views
         /// </summary>
         private void InstallFullScreenHooks()
         {
+            RefreshRawSideInput();
             _fullScreenHotkeyConfigVersion++;
             try { _fsKeyHook?.Dispose(); _fsKeyHook = null; } catch { }
             try { _fsEscHook?.Dispose(); _fsEscHook = null; } catch { }
@@ -3665,7 +3738,9 @@ namespace SoulLink.Views
                         var target = GetRdpHotkeyTarget((ev.X, ev.Y));
                         if (target == null) return false;
 
-                        QueueFullScreenHotkey(target, mouse: true, exitOnly: exitOnly);
+                        if (!target.RawSideInputAttached || spec.MouseButton is not ("X1" or "X2")
+                            || target.ClaimSidePress(spec.MouseButton, false, ev.Timestamp))
+                            QueueFullScreenHotkey(target, mouse: true, exitOnly: exitOnly);
                         swallowUp = true;
                         return true;
                     }
@@ -3839,7 +3914,7 @@ namespace SoulLink.Views
             catch (Exception ex) { App.AppendErrorLog("EnterFullScreen", ex); }
             finally
             {
-                if (consoles != null) CompleteFullScreenLayoutChange(consoles);
+                if (consoles != null) CompleteFullScreenLayoutChange(consoles, entered);
                 if (!entered && _isFullScreen) ExitFullScreen();
             }
         }
@@ -3884,7 +3959,7 @@ namespace SoulLink.Views
             catch (Exception ex) { App.AppendErrorLog("ExitFullScreen", ex); }
             finally
             {
-                if (consoles != null) CompleteFullScreenLayoutChange(consoles);
+                if (consoles != null) CompleteFullScreenLayoutChange(consoles, fullScreen: false);
             }
         }
 

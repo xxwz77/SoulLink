@@ -17,6 +17,9 @@ namespace SoulLink.Views;
 
 public partial class ConsolePage
 {
+    private IExperimentalRdpRender? _freeRdpAdapterProbeFeature;
+    private Task<RdpHardwareDecodeAdapters?>? _freeRdpAdapterProbe;
+
     internal Task PrepareRdpForBgiAsync(Relay.SessionExplorer.Binding binding, CancellationToken ct)
     {
         var matches = _rows.Where(row => row.Console is { UsesFreeRdp: true, IsConnected: true } console &&
@@ -36,6 +39,7 @@ public partial class ConsolePage
             return;
         }
 
+        if (!ReferenceEquals(_freeRdpAdapterProbeFeature, ExperimentalModule.RenderFeature)) StartFreeRdpAdapterProbe(null);
         LoadFreeRdpSettings(_editing?.Account);
         RefreshFreeRdpViewOps();
     }
@@ -52,6 +56,7 @@ public partial class ConsolePage
             RdpClientConfigPanel.Visibility = eligible ? Visibility.Visible : Visibility.Collapsed;
             FreeRdpBackendOption.IsEnabled = available;
             FreeRdpModuleHint.Visibility = eligible && !available ? Visibility.Visible : Visibility.Collapsed;
+            FreeRdpPresenterOptions.Visibility = renderFeature?.HasNativePresenter == true ? Visibility.Visible : Visibility.Collapsed;
             FreeRdpCodecOptions.Visibility = renderFeature?.HasCodecPreferences == true ? Visibility.Visible : Visibility.Collapsed;
             if (eligible && !available) FreeRdpModuleHint.Text = ExperimentalModule.FreeRdpUnavailableReason;
             AccountPauseMasks.Visibility = renderFeature?.HasPauseMaskSettings == true
@@ -61,15 +66,22 @@ public partial class ConsolePage
                 AccountTransportMask.Load(account);
                 AccountFrontendMask.Load(account);
             }
-            if (account == null) return;
+            if (account == null)
+            {
+                if (ExperimentalModule.RenderFeature == null) StartFreeRdpAdapterProbe(null);
+                return;
+            }
 
             SelectByTag(RdpBackendCombo, ((int)account.RdpBackend).ToString());
             SelectByTag(FreeRdpRenderModeCombo, ((int)account.RdpInitialRenderMode).ToString());
+            FreeRdpPresenterCombo.SelectedIndex = account.RdpUseNativeDxgi ? 1 : 0;
             FreeRdpCodecCombo.SelectedValue = account.EffectiveRdpGraphicsCodecMode;
-            FreeRdpHardwareDecodeCheck.Visibility = renderFeature?.HasHardwareDecodeClient == true
-                ? Visibility.Visible : Visibility.Collapsed;
-            FreeRdpHardwareDecodeCheck.IsChecked = account.RdpH264HardwareDecode;
-            UpdateFreeRdpHardwareDecodeAvailability(account);
+            var decodePreference = account.EffectiveRdpH264DecodePreference;
+            FreeRdpDecodeSoftware.IsChecked = decodePreference == RdpH264DecodePreference.Software;
+            FreeRdpDecodeIntegrated.IsChecked = decodePreference == RdpH264DecodePreference.HardwareIntegrated;
+            FreeRdpDecodeDiscrete.IsChecked = decodePreference == RdpH264DecodePreference.HardwareDiscrete;
+            if (account.RdpBackend == RdpClientBackend.FreeRdp) StartFreeRdpAdapterProbe(renderFeature);
+            UpdateFreeRdpDecodeOptions(account, renderFeature);
             FreeRdpReducedFpsBox.Text = account.RdpReducedFrameRate.ToString(CultureInfo.InvariantCulture);
             FreeRdpBgiIdleBox.Text = account.RdpBgiIdleSeconds.ToString(CultureInfo.InvariantCulture);
             FreeRdpInputIdleBox.Text = account.RdpInputIdleSeconds.ToString(CultureInfo.InvariantCulture);
@@ -94,6 +106,9 @@ public partial class ConsolePage
         if (backend == row.Account.RdpBackend) return;
 
         row.Account.RdpBackend = backend;
+        var renderFeature = ExperimentalModule.RenderFeature;
+        if (backend == RdpClientBackend.FreeRdp) StartFreeRdpAdapterProbe(renderFeature);
+        UpdateFreeRdpDecodeOptions(row.Account, renderFeature);
         ConfigStore.Save(App.Config);
         CfgSub.Text = row.Console?.IsConnected == true ? "已自动保存，重新连接画面后切换客户端" : "已自动保存";
     }
@@ -112,15 +127,31 @@ public partial class ConsolePage
             : "已自动保存，已发送画面模式切换";
     }
 
-    private void FreeRdpHardwareDecode_Click(object sender, RoutedEventArgs e)
+    private void FreeRdpDecodePreference_Changed(object sender, RoutedEventArgs e)
     {
         if (_loadingConfig || _editing is not { } row || !RdpConsole.FreeRdpAvailableFor(row.Account)
             || row.Account.RdpBackend != RdpClientBackend.FreeRdp
-            || !FreeRdpHardwareDecodeCheck.IsEnabled || ExperimentalModule.RenderFeature?.HasHardwareDecodeClient != true) return;
+            || sender is not RadioButton { IsChecked: true, IsEnabled: true, Tag: RdpH264DecodePreference preference }
+            || row.Account.SavedRdpH264DecodePreference == preference) return;
 
-        row.Account.RdpH264HardwareDecode = FreeRdpHardwareDecodeCheck.IsChecked == true;
+        row.Account.SetRdpH264DecodePreference(preference);
         ConfigStore.Save(App.Config);
-        CfgSub.Text = row.Console?.IsConnected == true ? "已自动保存，重新连接画面后切换解码方式" : "已自动保存，连接画面时生效";
+        UpdateFreeRdpDecodeOptions(row.Account, ExperimentalModule.RenderFeature);
+        CfgSub.Text = row.Console is { IsConnected: true } or { IsRdpConnecting: true }
+            ? "已自动保存，重连画面后应用解码方式" : "已自动保存，连接画面时应用解码方式";
+    }
+
+    private void FreeRdpPresenter_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingConfig || _editing is not { } row || row.Account.RdpBackend != RdpClientBackend.FreeRdp
+            || !RdpConsole.FreeRdpAvailableFor(row.Account) || ExperimentalModule.RenderFeature?.HasNativePresenter != true
+            || FreeRdpPresenterCombo.SelectedIndex < 0) return;
+        bool native = FreeRdpPresenterCombo.SelectedIndex == 1;
+        if (row.Account.RdpUseNativeDxgi == native) return;
+        row.Account.RdpUseNativeDxgi = native;
+        ConfigStore.Save(App.Config);
+        CfgSub.Text = row.Console is { IsConnected: true } or { IsRdpConnecting: true }
+            ? "已保存，重连该账号的画面后切换呈现后端" : "已保存，下次连接时生效";
     }
 
     private void FreeRdpCodec_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -131,18 +162,95 @@ public partial class ConsolePage
             return;
 
         row.Account.RdpGraphicsCodecMode = mode;
-        UpdateFreeRdpHardwareDecodeAvailability(row.Account);
+        UpdateFreeRdpDecodeOptions(row.Account, ExperimentalModule.RenderFeature);
         ConfigStore.Save(App.Config);
         CfgSub.Text = row.Console is { IsConnected: true } or { IsRdpConnecting: true }
             ? "已自动保存，重连画面后应用编码偏好" : "已自动保存，连接画面时应用编码偏好";
     }
 
-    private void UpdateFreeRdpHardwareDecodeAvailability(Account account)
+    private void UpdateFreeRdpDecodeOptions(Account account, IExperimentalRdpRender? feature)
     {
-        bool compatibleOnly = FreeRdpCodecOptions.Visibility == Visibility.Visible &&
+        bool compatibleOnly = feature?.HasCodecPreferences == true &&
             account.EffectiveRdpGraphicsCodecMode == RdpGraphicsCodecMode.NonAvc;
-        FreeRdpHardwareDecodeCheck.IsEnabled = !compatibleOnly;
-        FreeRdpHardwareDecodeCheck.ToolTip = compatibleOnly ? "所选兼容图形模式不使用 H.264。" : null;
+        FreeRdpDecodeOptions.Visibility = feature != null ? Visibility.Visible : Visibility.Collapsed;
+        FreeRdpDecodeChoices.IsEnabled = !compatibleOnly;
+        var probe = ReferenceEquals(feature, _freeRdpAdapterProbeFeature) ? _freeRdpAdapterProbe : null;
+        var adapters = probe?.IsCompletedSuccessfully == true ? probe.Result : null;
+        bool hasIntegrated = (adapters.GetValueOrDefault() & RdpHardwareDecodeAdapters.Integrated) != 0;
+        bool hasDiscrete = (adapters.GetValueOrDefault() & RdpHardwareDecodeAdapters.Discrete) != 0;
+        FreeRdpDecodeIntegrated.IsEnabled = hasIntegrated;
+        FreeRdpDecodeDiscrete.IsEnabled = hasDiscrete;
+        string? reason = compatibleOnly ? "所选兼容图形模式不使用 H.264。"
+            : feature?.HasHardwareDecodeClient != true ? "当前 FreeRDP 模块没有硬解运行时。"
+            : !feature.HasHardwareAdapterPreferences ? "当前 FreeRDP 模块不支持选择显卡。"
+            : probe is { IsCompleted: false } ? "正在检测显卡的 H.264 硬解能力。"
+            : adapters == null ? "暂时无法确认显卡的 H.264 硬解能力。" : null;
+        FreeRdpDecodeIntegrated.ToolTip = reason ?? (hasIntegrated ? null : "未检测到支持 H.264 硬解的核显。");
+        FreeRdpDecodeDiscrete.ToolTip = reason ?? (hasDiscrete ? null : "未检测到支持 H.264 硬解的独显。");
+        string? devices = reason ?? ((hasIntegrated, hasDiscrete) switch
+        {
+            (false, false) => "未检测到支持 H.264 硬解的核显或独显。",
+            (false, true) => "未检测到支持 H.264 硬解的核显。",
+            (true, false) => "未检测到支持 H.264 硬解的独显。",
+            _ => null
+        });
+        string timing = compatibleOnly ? "已保留解码偏好。"
+            : account.EffectiveRdpH264DecodePreference == RdpH264DecodePreference.HardwareAutomatic
+                ? "此账号仍沿用原来的自动硬解设置。选定一种方式后，下次连接时生效。"
+                : feature is { HasHardwareDecodeClient: true, HasHardwareAdapterPreferences: true }
+                  && account.SavedRdpH264DecodePreference == null
+                  && account.EffectiveRdpGraphicsCodecMode == RdpGraphicsCodecMode.Automatic
+                    ? "当前沿用默认软解。选择「软解」后重连，自动协商可使用 AVC 软件解码。"
+                : "仅应用到此账号。重连后生效。";
+        FreeRdpDecodeHint.Text = devices == null ? timing : devices + timing;
+    }
+
+    private void RefreshFreeRdpAdaptersOnActivation()
+    {
+        if (_editing?.Account is not { RdpBackend: RdpClientBackend.FreeRdp } account)
+        {
+            StartFreeRdpAdapterProbe(null);
+            return;
+        }
+        var feature = ExperimentalModule.RenderFeature;
+        StartFreeRdpAdapterProbe(feature, refresh: true);
+        UpdateFreeRdpDecodeOptions(account, feature);
+    }
+
+    private void StartFreeRdpAdapterProbe(IExperimentalRdpRender? feature, bool refresh = false)
+    {
+        if (feature is not { HasHardwareDecodeClient: true, HasHardwareAdapterPreferences: true })
+        {
+            _freeRdpAdapterProbeFeature = null;
+            _freeRdpAdapterProbe = null;
+            return;
+        }
+
+        if (ReferenceEquals(feature, _freeRdpAdapterProbeFeature) && _freeRdpAdapterProbe is { } existing
+            && (!refresh || !existing.IsCompleted))
+            return;
+        _freeRdpAdapterProbeFeature = feature;
+        var probe = ReadFreeRdpAdaptersAsync(feature);
+        _freeRdpAdapterProbe = probe;
+        _ = CompleteFreeRdpAdapterProbeAsync(feature, probe);
+    }
+
+    private static async Task<RdpHardwareDecodeAdapters?> ReadFreeRdpAdaptersAsync(IExperimentalRdpRender feature)
+    {
+        try { return await feature.GetHardwareDecodeAdaptersAsync(CancellationToken.None); }
+        catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException
+            or System.IO.IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            return null;
+        }
+    }
+
+    private async Task CompleteFreeRdpAdapterProbeAsync(IExperimentalRdpRender feature, Task<RdpHardwareDecodeAdapters?> probe)
+    {
+        await probe;
+        if (ReferenceEquals(probe, _freeRdpAdapterProbe) && ReferenceEquals(feature, ExperimentalModule.RenderFeature)
+            && _editing?.Account is { RdpBackend: RdpClientBackend.FreeRdp } account)
+            UpdateFreeRdpDecodeOptions(account, feature);
     }
 
     private void FreeRdpTuning_TextChanged(object sender, TextChangedEventArgs e)
@@ -281,7 +389,10 @@ public partial class ConsolePage
             detail += " · 收到画面 10 秒后应用所选模式";
         if (console.FreeRdpLiveOverride)
             detail += " · 直播中 · 保持 RDP 图形传输";
+        if (console.FreeRdpKeepsPicture)
+            detail += " · 交互期间保持画面";
 
+        if (console.FreeRdpPresenterStatus is { } presenter) detail += " · " + presenter;
         if (console.FreeRdpRequestsHardwareDecode)
         {
             bool confirmed = console.FreeRdpHasHardwareDecode;

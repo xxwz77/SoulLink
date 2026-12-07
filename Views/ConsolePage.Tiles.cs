@@ -375,7 +375,7 @@ namespace SoulLink.Views
             return consoles;
         }
 
-        private void CompleteFullScreenLayoutChange(RdpConsole[] consoles)
+        private void CompleteFullScreenLayoutChange(RdpConsole[] consoles, bool fullScreen)
         {
             try
             {
@@ -388,7 +388,7 @@ namespace SoulLink.Views
             {
                 _changingFullScreenLayout = false;
                 foreach (var console in consoles) console.EndFullScreenViewportChange();
-                foreach (var row in _rows) row.Console?.SetFreeRdpHostFullScreen(_isFullScreen);
+                foreach (var row in _rows) row.Console?.SetFreeRdpHostFullScreen(fullScreen);
             }
 
             SyncBusyOverlaySize();

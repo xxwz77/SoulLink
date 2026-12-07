@@ -558,6 +558,7 @@ namespace SoulLink.Controls
         private int _keyboardFocusRetry = 20;
         private RawMouseInput? _rawInput;
         private SessionInput? _captureInput;
+        private int _captureConnectionGeneration;
         private LookInputQueue? _lookQueue;
         private Task? _previousLookCapture;
         private System.Drawing.Rectangle? _captureClip;
@@ -722,6 +723,7 @@ namespace SoulLink.Controls
                 //   真正需要停止的场景（断开、销毁）由 Disconnect/Dispose 负责。
             }
             else PrewarmRelativeInput();
+            RefreshFreeRdpInteractionProtection();
         }
 
         private bool InputAllowed => _activeState == 0 && !_disposed && IsVisible;
@@ -1189,6 +1191,7 @@ namespace SoulLink.Controls
         public void ApplyGlobalSettings()
         {
             if (Account != null) _freeRdp?.SetScaleMode(Account.RdpScaleMode);
+            RefreshFreeRdpInteractionProtection();
             LookSensitivity = App.Config.Settings.LookSensitivity > 0
                 ? App.Config.Settings.LookSensitivity : AppSettings.DefaultLookSensitivity;
             ToggleHotkey = App.Config.Settings.LockHotkey;
@@ -1298,6 +1301,7 @@ namespace SoulLink.Controls
                     InstallMouseHook();
                     EnsureToggleHotkey();
                     PrewarmRelativeInput();
+                    RefreshFreeRdpInteractionProtection();
                 }
                 else if (!IsVisible)
                 {
@@ -1358,6 +1362,7 @@ namespace SoulLink.Controls
                 InstallMouseHook();
                 EnsureToggleHotkey();
                 PrewarmRelativeInput();
+                RefreshFreeRdpInteractionProtection();
             }
         }
         private void OnOwnerDeactivated(object? sender, EventArgs e)
@@ -1367,11 +1372,13 @@ namespace SoulLink.Controls
             try { ShieldRearmRequested?.Invoke(this); } catch { }
             ReleaseCapture("窗口失去焦点");
             UninstallMouseHook();
+            RefreshFreeRdpInteractionProtection();
         }
         private void OnOwnerStateChanged(object? sender, EventArgs e)
         {
             if (_ownerWindow?.WindowState != WindowState.Normal) ReleaseCapture("窗口状态变化");
             else QueueCaptureClipRefresh();
+            RefreshFreeRdpInteractionProtection();
         }
         private void OnOwnerLocationChanged(object? sender, EventArgs e) => QueueCaptureClipRefresh();
         private void OnOwnerDpiChanged(object? sender, DpiChangedEventArgs e) => QueueCaptureClipRefresh();
@@ -1643,8 +1650,10 @@ namespace SoulLink.Controls
             _movementWithoutRawInputSince = null;
             _lastInputAt = DateTime.UtcNow;
             _captureInput = input;
+            _captureConnectionGeneration = ConnectionGeneration;
             _captured = true;
             InputMode = ConsoleInputMode.FreeLook;
+            RefreshFreeRdpInteractionProtection();
             if (!_nativeRelativeMouse) UpdateCaptureClip(rect);
 
             StartLockWatchdog();
@@ -1751,6 +1760,7 @@ namespace SoulLink.Controls
             ReleasePointerCapture();
 
             if (!wasCaptured) return;
+            RefreshFreeRdpInteractionProtection();
             InputModeChanged?.Invoke(this, InputMode);
             if (restoreShield)
             {
@@ -1956,6 +1966,45 @@ namespace SoulLink.Controls
             }
         }
 
+        // Only pair the two reports of a side-button press. Two presses from the same
+        // input source remain independent, including rapid double clicks.
+        private readonly (bool Seen, bool Raw, uint Time)[] _lastSidePress = new (bool, bool, uint)[2];
+        private readonly long[] _sideActionUntil = new long[2];
+        internal volatile bool RawSideInputAttached;
+        private bool IsSidePressEcho(HotkeySpec spec)
+            => RawSideInputAttached && spec.MouseButton is "X1" or "X2"
+               && Volatile.Read(ref _sideActionUntil[spec.MouseButton == "X1" ? 0 : 1]) > Environment.TickCount64;
+        internal bool ClaimSidePress(string button, bool raw, uint time)
+        {
+            int index = button == "X1" ? 0 : 1;
+            Volatile.Write(ref _sideActionUntil[index], Environment.TickCount64 + 400);
+            var prior = _lastSidePress[index];
+            int delta = unchecked((int)(time - prior.Time));
+            if (prior.Seen && prior.Raw != raw && delta is >= -8 and <= 8)
+            {
+                _lastSidePress[index] = default;
+                return false;
+            }
+            _lastSidePress[index] = (true, raw, time);
+            return true;
+        }
+
+        internal bool HandleRawLookButton(string button)
+        {
+            if (!CanUseMouseToggleHotkey()) return false;
+            var spec = HotkeySpec.Parse(ToggleHotkey);
+            if (!(spec?.MouseButton == button && spec.ModifiersMatch()) && !(_captured && button == "X1"))
+                return false;
+            if (!ClaimSidePress(button, true, RawMouseInput.MessageTime)) return true;
+            int context = HotkeyContext, generation = ConnectionGeneration;
+            bool captured = _captured;
+            Volatile.Write(ref _localHotkeyHandledAt, Environment.TickCount64);
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, new Action(() =>
+                OnToggleHotkey(() => RawSideInputAttached && context == HotkeyContext &&
+                    generation == ConnectionGeneration && captured == _captured && CanUseMouseToggleHotkey())));
+            return true;
+        }
+
         private HotkeySpec? _passingMouseHotkey;
 
         // 自由视角钩子先于 RDP 收到鼠标键。放行配对事件，Relay 回传由本机命中时间去重。
@@ -1976,6 +2025,8 @@ namespace SoulLink.Controls
             if (spec == null || !CanUseMouseToggleHotkey(ev.X, ev.Y)) return false;
 
             _passingMouseHotkey = spec;
+            if (RawSideInputAttached && spec.MouseButton is "X1" or "X2"
+                && !ClaimSidePress(spec.MouseButton, false, ev.Timestamp)) return true;
             Volatile.Write(ref _localHotkeyHandledAt, Environment.TickCount64);
             int context = HotkeyContext;
             Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, new Action(() =>
@@ -2164,6 +2215,7 @@ namespace SoulLink.Controls
                 _nativeVisibleState = visible;
                 _nativeVisibilityHandle = IntPtr.Zero;
                 Interlocked.Increment(ref _hotkeyContext);
+                RefreshFreeRdpInteractionProtection();
             }
 
             // ★ 不再用 SW_HIDE 来"藏"RDP 窗口。
@@ -2337,6 +2389,7 @@ namespace SoulLink.Controls
             var spec = HotkeySpec.Parse(ToggleHotkey);
             var windows = Volatile.Read(ref _hotkeyWindows);
             if (spec == null || windows == null) return;
+            if (IsSidePressEcho(spec)) return;
             if (spec.IsMouse && IsLocalHotkeyEcho()) return;
 
             bool overSurface = spec.IsMouse
@@ -2361,7 +2414,7 @@ namespace SoulLink.Controls
             var settings = App.Config.Settings;
             var spec = exitOnly ? HotkeySpec.ParseRdpHotkey(settings.ExitFullScreenHotkey)
                 : HotkeySpec.ParseRdpHotkey(settings.FullScreenHotkey, "F11");
-            if (spec == null) return;
+            if (spec == null || IsSidePressEcho(spec)) return;
             int context = HotkeyContext;
             int generation = ConnectionGeneration;
             int configVersion = Volatile.Read(ref _hotkeyConfigVersion);
@@ -2370,7 +2423,7 @@ namespace SoulLink.Controls
                 if (configVersion != _hotkeyConfigVersion || context != HotkeyContext
                     || generation != ConnectionGeneration || !ReferenceEquals(Input, input)
                     || !input.Relay.IsConnected) return;
-                RelayFullScreenHotkey?.Invoke(this, spec.IsMouse, exitOnly);
+                if (!IsSidePressEcho(spec)) RelayFullScreenHotkey?.Invoke(this, spec.IsMouse, exitOnly);
             }));
         }
 

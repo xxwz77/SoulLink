@@ -1,0 +1,473 @@
+--- a/client/SDL/SDL3/sdl_soullink_video.cpp
++++ b/client/SDL/SDL3/sdl_soullink_video.cpp
+@@ -18,6 +18,7 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <cwchar>
++#include <mutex>
+ #include <tuple>
+ 
+ namespace
+@@ -98,6 +99,15 @@
+ 	RemovalWaitingForCommit = 512
+ };
+ constexpr wchar_t RemoteMaskOptionsProperty[] = L"SoulLink.Dev.Rdp.RemoteMaskOptions.v1";
++constexpr wchar_t MaskRemovalTicketProperty[] = L"SoulLink.Dev.Rdp.MaskRemovalTicket.v1";
++constexpr wchar_t WakeEventProtocolProperty[] = L"SoulLink.Dev.Rdp.WakeEventProtocol.v1";
++constexpr const wchar_t* WakeTraceProperties[] = {
++	L"SoulLink.Dev.Rdp.WakeStartTick.v1", L"SoulLink.Dev.Rdp.WakeRemovalTicket.v1",
++	L"SoulLink.Dev.Rdp.WakeGoneTick.v1", L"SoulLink.Dev.Rdp.WakeResumeTick.v1",
++	L"SoulLink.Dev.Rdp.WakeRefreshTick.v1", L"SoulLink.Dev.Rdp.WakeSurfaceCommandTick.v1",
++	L"SoulLink.Dev.Rdp.WakeSurfaceCommandDoneTick.v1", L"SoulLink.Dev.Rdp.WakeGdiPaintTick.v1",
++	L"SoulLink.Dev.Rdp.WakePresentTick.v1"
++};
+ constexpr const wchar_t* WakeProperties[] = {
+ 	L"SoulLink.Dev.Rdp.WakePhase.v1", L"SoulLink.Dev.Rdp.WakeTrigger.v1",
+ 	L"SoulLink.Dev.Rdp.WakeFlags.v1", L"SoulLink.Dev.Rdp.WakeElapsedMs.v1",
+@@ -152,9 +162,22 @@
+ 	ULONGLONG presentedAt = 0;
+ 	ULONGLONG finishedAt = 0;
+ 	ULONGLONG pausedMs = 0;
++	uintptr_t removalTicket = 0;
++	ULONGLONG goneAt = 0;
+ 	ULONGLONG nextRefreshAt = 0;
+ 	unsigned refreshAttempts = 0;
+ 	bool transportWasPaused = false;
++};
++
++struct WakeTrace
++{
++	std::mutex lock;
++	std::atomic<Uint64> sequence{ 0 };
++	ULONGLONG resume = 0;
++	ULONGLONG refresh = 0;
++	ULONGLONG surface = 0;
++	ULONGLONG surfaceDone = 0;
++	ULONGLONG paint = 0;
+ };
+ 
+ enum class RemoteMaskGate : WPARAM
+@@ -296,6 +319,19 @@
+ 	Mode mode = Mode::Normal;
+ 	Activity activity = Activity::Unknown;
+ 	RemoteMaskGate remoteMaskGate = RemoteMaskGate::Disabled;
++	HANDLE wakeEvent = nullptr;
++	UINT maskGoneMessage = 0;
++	uintptr_t nextRemovalTicket = 0;
++	uintptr_t removalTicket = 0;
++	uintptr_t publishedRemovalTicket = 0;
++	Uint64 removalTicketMarker = 0;
++	Uint64 removalTicketGeneration = 0;
++	Uint64 reportedWakeSequence = 0;
++	WakePhase reportedWakePhase = WakePhase::None;
++	std::array<uintptr_t, std::size(WakeTraceProperties)> lastWakeTrace{};
++	WakeTrace wakeTrace;
++	std::atomic<Uint64> protocolTraceSequence{ 0 };
++	std::atomic<pcRdpgfxSurfaceCommand> gfxSurfaceCommand{ nullptr };
+ 	ULONGLONG lastHeartbeat = 0;
+ 	ULONGLONG lastViewportInput = 0;
+ 	Uint64 nextPresent = 0;
+@@ -424,6 +460,39 @@
+ 	return control.wake.phase == WakePhase::Recovering;
+ }
+ 
++bool traceWakeTime(Uint64 sequence, ULONGLONG WakeTrace::* stage)
++{
++	if (!sequence)
++		return false;
++	auto& trace = control.wakeTrace;
++	const auto now = GetTickCount64();
++	std::lock_guard<std::mutex> guard(trace.lock);
++	if (trace.sequence.load(std::memory_order_acquire) != sequence || trace.*stage)
++		return false;
++	trace.*stage = now;
++	return true;
++}
++
++UINT traceSurfaceCommand(RdpgfxClientContext* gfx, const RDPGFX_SURFACE_COMMAND* command)
++{
++	const auto sequence = control.wakeTrace.sequence.load(std::memory_order_acquire);
++	const auto original = control.gfxSurfaceCommand.load(std::memory_order_acquire);
++	if (!sequence)
++		return original(gfx, command);
++
++	const auto started = GetTickCount64();
++	const auto result = original(gfx, command);
++	const auto completed = GetTickCount64();
++	auto& trace = control.wakeTrace;
++	std::lock_guard<std::mutex> guard(trace.lock);
++	if (trace.sequence.load(std::memory_order_acquire) == sequence && !trace.surface)
++	{
++		trace.surface = started;
++		trace.surfaceDone = completed;
++	}
++	return result;
++}
++
+ bool maskRecoveryTimedOut(ULONGLONG now)
+ {
+ 	if (!control.awaitingMaskRemoval)
+@@ -457,9 +526,18 @@
+ 	wake.phase = WakePhase::Recovering;
+ 	wake.trigger = trigger;
+ 	wake.started = now;
++	if (control.awaitingMaskRemoval)
++		wake.removalTicket = control.removalTicket;
+ 	wake.receivedAtStart = control.receivedFrames.load(std::memory_order_relaxed);
+ 	wake.generation = control.frameGeneration.load();
+ 	wake.transportWasPaused = control.pauseProtocol || control.protocolApplied.load();
++	if (control.wakeEvent)
++	{
++		auto& trace = control.wakeTrace;
++		std::lock_guard<std::mutex> guard(trace.lock);
++		trace.resume = trace.refresh = trace.surface = trace.surfaceDone = trace.paint = 0;
++		trace.sequence.store(sequence, std::memory_order_release);
++	}
+ 	if (wake.transportWasPaused && control.pausedAt)
+ 		wake.pausedMs = now - control.pausedAt;
+ 	control.protocolResumeFailures = 0;
+@@ -473,6 +551,7 @@
+ 		return;
+ 	wake.phase = phase;
+ 	wake.finishedAt = now;
++	control.wakeTrace.sequence.store(0, std::memory_order_release);
+ 	if (wake.trigger != WakeTrigger::ViewportClick && wake.trigger != WakeTrigger::Keyboard)
+ 		return;
+ 	if (phase == WakePhase::Canceled)
+@@ -615,6 +694,15 @@
+ 	control.lastViewportInput = now;
+ }
+ 
++void renewRemovalTicket()
++{
++	control.removalTicket = ++control.nextRemovalTicket;
++	control.removalTicketMarker = control.remoteMaskMarker;
++	control.removalTicketGeneration = control.frameGeneration.load();
++	if (wakeInProgress())
++		control.wake.removalTicket = control.removalTicket;
++}
++
+ void beginMaskRemoval()
+ {
+ 	if (control.awaitingMaskRemoval)
+@@ -623,6 +711,7 @@
+ 	control.maskRemovalStartedAt = GetTickCount64();
+ 	control.maskRemovalConfirmedAt = 0;
+ 	control.maskRemovalGeneration = control.frameGeneration.load();
++	renewRemovalTicket();
+ 	control.receivedAtMaskRemoval = control.receivedFrames.load();
+ 	control.receivedAtMaskConfirmation = control.receivedAtMaskRemoval;
+ 	control.uploadShowsDesktopAfterMask = false;
+@@ -631,6 +720,29 @@
+ 		control.wake.receivedAt = 0;
+ 		control.wake.flags &= ~WakeNewUpdate;
+ 	}
++}
++
++void applyRemoteMaskGate(RemoteMaskGate gate)
++{
++	if ((gate == RemoteMaskGate::Visible && (!control.remoteMaskWanted || !control.remoteMaskMarker)) ||
++	    (gate == RemoteMaskGate::Gone && !control.awaitingMaskRemoval) || gate == control.remoteMaskGate)
++		return;
++	if (gate == RemoteMaskGate::Disabled &&
++	    (control.remoteMaskMarker || control.remoteMaskGate == RemoteMaskGate::Visible))
++		beginMaskRemoval();
++	control.remoteMaskGate = gate;
++	if (gate == RemoteMaskGate::Gone)
++	{
++		// A clean frame may have been decoded before this notification reached SDL.
++		// Preserve the start-of-removal baseline and the existing marker tests.
++		const auto now = GetTickCount64();
++		control.receivedAtMaskConfirmation = control.receivedFrames.load();
++		if (wakeInProgress())
++			control.wake.goneAt = now;
++		startMaskRecovery(now);
++	}
++	control.nextMaskRefresh = 0;
++	wakeVideoPoll();
+ }
+ 
+ bool canRouteHostedKeyboard()
+@@ -804,6 +916,16 @@
+ 		RemovePropW(hwnd, RemoteMaskPresentedProperty);
+ 		RemovePropW(hwnd, RemoteMaskProtocolProperty);
+ 		RemovePropW(hwnd, RemoteMaskOptionsProperty);
++		RemovePropW(hwnd, WakeEventProtocolProperty);
++		RemovePropW(hwnd, MaskRemovalTicketProperty);
++		for (auto property : WakeTraceProperties)
++			RemovePropW(hwnd, property);
++		if (control.wakeEvent)
++			CloseHandle(control.wakeEvent);
++		control.wakeEvent = nullptr;
++		control.publishedRemovalTicket = 0;
++		control.lastWakeTrace.fill(0);
++		control.wakeTrace.sequence.store(0, std::memory_order_release);
+ 		for (auto property : WakeProperties)
+ 			RemovePropW(hwnd, property);
+ 		RemovePropW(hwnd, ProtocolProperty);
+@@ -906,6 +1028,7 @@
+ 
+ 	if (message == control.activityMessage || message == control.modeMessage ||
+ 	    message == control.maskMessage || message == control.remoteMaskGateMessage ||
++	    message == control.maskGoneMessage ||
+ 	    message == control.scaleMessage ||
+ 	    message == control.viewShownMessage || message == control.reducedFpsMessage || message == control.inputIdleMessage ||
+ 	    message == control.focusMessage || message == control.hostFullscreenMessage ||
+@@ -956,29 +1079,20 @@
+ 			if (control.backgroundMask)
+ 				control.refreshAllowed.store(false);
+ 		}
++		else if (message == control.maskGoneMessage && control.wakeEvent)
++		{
++			if (wParam && wParam == control.removalTicket && control.awaitingMaskRemoval &&
++			    !control.remoteMaskWanted && control.publishedRemovalTicket == wParam &&
++			    control.removalTicketGeneration == control.frameGeneration.load() &&
++			    control.removalTicketMarker == control.remoteMaskMarker)
++				applyRemoteMaskGate(RemoteMaskGate::Gone);
++		}
+ 		else if (message == control.remoteMaskGateMessage &&
+ 		         wParam <= static_cast<WPARAM>(RemoteMaskGate::Gone))
+ 		{
+ 			const auto gate = static_cast<RemoteMaskGate>(wParam);
+-			if ((gate == RemoteMaskGate::Visible && (!control.remoteMaskWanted || !control.remoteMaskMarker)) ||
+-			    (gate == RemoteMaskGate::Gone && !control.awaitingMaskRemoval))
+-				return 0;
+-			if (gate != control.remoteMaskGate)
+-			{
+-				if (gate == RemoteMaskGate::Disabled &&
+-				    (control.remoteMaskMarker || control.remoteMaskGate == RemoteMaskGate::Visible))
+-					beginMaskRemoval();
+-				control.remoteMaskGate = gate;
+-				if (gate == RemoteMaskGate::Gone)
+-				{
+-					// The mask can already be absent in a decoded frame before the host's
+-					// acknowledgement reaches SDL. Keep the start-of-removal baseline.
+-					control.receivedAtMaskConfirmation = control.receivedFrames.load();
+-					startMaskRecovery(GetTickCount64());
+-				}
+-				control.nextMaskRefresh = 0;
+-				wakeVideoPoll();
+-			}
++			if (gate != RemoteMaskGate::Gone || !control.wakeEvent)
++				applyRemoteMaskGate(gate);
+ 		}
+ 		else if (message == control.remoteMaskMarkerMessage && control.remoteMaskWanted &&
+ 		         wParam != 0 && (static_cast<Uint64>(wParam) >> 40) == 0 &&
+@@ -1251,6 +1365,23 @@
+ 	const auto& wake = control.wake;
+ 	if (!wake.sequence)
+ 		return;
++	if (control.wakeEvent)
++	{
++		auto& trace = control.wakeTrace;
++		uintptr_t timing[std::size(WakeTraceProperties)] = {
++			wake.started, wake.removalTicket, wake.goneAt, 0, 0, 0, 0, 0, wake.presentedAt
++		};
++		{
++			std::lock_guard<std::mutex> guard(trace.lock);
++			timing[3] = trace.resume;
++			timing[4] = trace.refresh;
++			timing[5] = trace.surface;
++			timing[6] = trace.surfaceDone;
++			timing[7] = trace.paint;
++		}
++		for (size_t index = 0; index < std::size(WakeTraceProperties); ++index)
++			publishProperty(WakeTraceProperties[index], timing[index], control.lastWakeTrace[index]);
++	}
+ 	const uintptr_t values[] =
+ 	{
+ 		static_cast<uintptr_t>(wake.phase), static_cast<uintptr_t>(wake.trigger), wake.flags,
+@@ -1262,6 +1393,37 @@
+ 	};
+ 	for (size_t index = 0; index < std::size(WakeProperties); ++index)
+ 		publishProperty(WakeProperties[index], values[index], control.lastWakeValues[index]);
++}
++
++void notifyHostOfWake()
++{
++	if (!control.wakeEvent)
++		return;
++	const auto ticket = control.awaitingMaskRemoval && !control.remoteMaskWanted ? control.removalTicket : 0;
++	bool signal = false;
++	if (ticket != control.publishedRemovalTicket)
++	{
++		if (ticket)
++		{
++			publishProperty(MaskRemovalTicketProperty, ticket, control.publishedRemovalTicket);
++			signal = control.publishedRemovalTicket == ticket;
++		}
++		else
++		{
++			RemovePropW(control.window, MaskRemovalTicketProperty);
++			control.publishedRemovalTicket = 0;
++		}
++	}
++	const auto& wake = control.wake;
++	if (wake.sequence && wake.phase != WakePhase::Recovering &&
++	    (control.reportedWakeSequence != wake.sequence || control.reportedWakePhase != wake.phase))
++	{
++		control.reportedWakeSequence = wake.sequence;
++		control.reportedWakePhase = wake.phase;
++		signal = true;
++	}
++	if (signal)
++		SetEvent(control.wakeEvent);
+ }
+ 
+ void publish(Display display, bool canSuppress, ULONGLONG now)
+@@ -1289,6 +1451,7 @@
+ 	publishProperty(ProtocolProperty, canSuppress && control.protocolAccepted ? 2 : 1,
+ 	                control.lastProtocol);
+ 	publishProperty(ReducedFpsProperty, control.reducedFps, control.lastReducedFps);
++	notifyHostOfWake();
+ 	if (!control.menu || (oldStatus == control.lastStatus && oldMode == control.lastMode &&
+ 	                      oldMask == control.lastMask && oldProtocol == control.lastProtocol &&
+ 	                      oldReducedFps == control.lastReducedFps))
+@@ -1359,6 +1522,7 @@
+ {
+ 	const auto command = static_cast<Uint64>(reinterpret_cast<uintptr_t>(request));
+ 	const auto generation = control.protocolGeneration.load();
++	const auto sequence = control.protocolTraceSequence.load();
+ 	if (control.protocolCommand.load() != command)
+ 		return 0;
+ 	bool applied = false;
+@@ -1368,11 +1532,15 @@
+ 		const auto previous = context->gdi->suppressOutput;
+ 		const bool pause = (command & 1) != 0;
+ 		applied = gdi_send_suppress_output(context->gdi, pause);
++		if (applied && !pause)
++			traceWakeTime(sequence, &WakeTrace::resume);
+ 		if (!applied)
+ 			context->gdi->suppressOutput = previous;
+ 		control.protocolApplied.store(context->gdi->suppressOutput != FALSE);
+ 	}
+ 	control.protocolResult.store((command << 1) | applied);
++	if (sequence && applied && !(command & 1))
++		wakeVideoPoll();
+ 	return 0;
+ }
+ 
+@@ -1411,6 +1579,7 @@
+ 
+ 	const auto command = (++control.nextProtocolTicket << 1) | pause;
+ 	control.protocolWakeSequence = wakeInProgress() ? wake.sequence : 0;
++	control.protocolTraceSequence.store(control.protocolWakeSequence);
+ 	control.activeProtocolCommand = command;
+ 	control.protocolGeneration.store(control.frameGeneration.load());
+ 	control.protocolCommand.store(command);
+@@ -1465,6 +1634,8 @@
+ 				result |= 1;
+ 		}
+ 	}
++	if (result & 1)
++		traceWakeTime(wake, &WakeTrace::refresh);
+ 	markRefreshResult(wake, result);
+ 	return 0;
+ }
+@@ -1806,17 +1977,31 @@
+ 
+ bool sdl_soullink_video_enqueue_paint(bool fullDesktop)
+ {
++	bool firstWakePaint = false;
+ 	if (sdl_soullink_video_host_requested())
+ 	{
+ 		const auto received = control.receivedFrames.fetch_add(1, std::memory_order_relaxed) + 1;
+ 		if (fullDesktop)
+ 			control.fullDesktopReception.store(received);
++		firstWakePaint = traceWakeTime(control.wakeTrace.sequence.load(std::memory_order_acquire),
++		                              &WakeTrace::paint);
+ 	}
+ 	control.hasDesktop.store(true);
+ 	if (!control.dropPaint.load())
+ 		return true;
+ 	control.dirty.store(true);
++	if (firstWakePaint)
++		wakeVideoPoll();
+ 	return false;
++}
++
++void sdl_soullink_video_trace_gfx(RdpgfxClientContext* gfx)
++{
++	if (gfx->SurfaceCommand && gfx->SurfaceCommand != traceSurfaceCommand)
++	{
++		control.gfxSurfaceCommand.store(gfx->SurfaceCommand, std::memory_order_release);
++		gfx->SurfaceCommand = traceSurfaceCommand;
++	}
+ }
+ 
+ bool sdl_soullink_video_present_allowed()
+@@ -1974,6 +2159,7 @@
+ 	control.modeMessage = RegisterWindowMessageW(L"SoulLink.Dev.Rdp.RenderMode.v1");
+ 	control.maskMessage = RegisterWindowMessageW(L"SoulLink.Dev.Rdp.BackgroundMask.v1");
+ 	control.remoteMaskGateMessage = RegisterWindowMessageW(L"SoulLink.Dev.Rdp.RemoteMaskGate.v1");
++	control.maskGoneMessage = RegisterWindowMessageW(L"SoulLink.Dev.Rdp.MaskGone.v1");
+ 	control.remoteMaskMarkerMessage = RegisterWindowMessageW(L"SoulLink.Dev.Rdp.RemoteMaskMarker.v1");
+ 	control.remoteMaskSuppressMessage = RegisterWindowMessageW(L"SoulLink.Dev.Rdp.RemoteMaskSuppress.v1");
+ 	control.remoteMaskOptionsMessage = RegisterWindowMessageW(RemoteMaskOptionsProperty);
+@@ -2041,6 +2227,20 @@
+ 	{
+ 		publishWindowsKeyPolicy();
+ 		std::ignore = SetPropW(hwnd, RemoteMaskProtocolProperty, reinterpret_cast<HANDLE>(2));
++		constexpr wchar_t prefix[] = L"Local\\SoulLink.Dev.Rdp.Wake.";
++		wchar_t eventName[std::size(prefix) + 32]{};
++		if (control.maskGoneMessage &&
++		    GetEnvironmentVariableW(L"SOULLINK_RDP_WAKE_EVENT", eventName, std::size(eventName)) ==
++		        std::size(eventName) - 1 && std::wcsncmp(eventName, prefix, std::size(prefix) - 1) == 0)
++		{
++			control.wakeEvent = OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName);
++			if (control.wakeEvent &&
++			    !SetPropW(hwnd, WakeEventProtocolProperty, reinterpret_cast<HANDLE>(1)))
++			{
++				CloseHandle(control.wakeEvent);
++				control.wakeEvent = nullptr;
++			}
++		}
+ 		if (control.remoteMaskOptionsMessage)
+ 			std::ignore = SetPropW(hwnd, RemoteMaskOptionsProperty, reinterpret_cast<HANDLE>(1));
+ 		if (const char* renderer = window->rendererName())
+@@ -2264,6 +2464,8 @@
+ 	{
+ 		control.maskRemovalGeneration = generation;
+ 		control.receivedAtMaskRemoval = control.receivedAtMaskConfirmation = received;
++		if (!removalConfirmed)
++			renewRemovalTicket();
+ 	}
+ 	const auto recoveryBaseline = std::max(wakeInProgress() ? wake.receivedAtStart : Uint64{0},
+ 	    removalConfirmed ? control.receivedAtMaskRemoval : Uint64{0});
+--- a/client/SDL/SDL3/sdl_soullink_video.hpp
++++ b/client/SDL/SDL3/sdl_soullink_video.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <SDL3/SDL.h>
++#include <freerdp/client/rdpgfx.h>
+ 
+ class SdlContext;
+ 
+@@ -25,6 +26,7 @@
+ void sdl_soullink_video_presented(Uint64 generation);
+ bool sdl_soullink_video_protocol_pause(bool automatic);
+ bool sdl_soullink_video_enqueue_paint(bool fullDesktop);
++void sdl_soullink_video_trace_gfx(RdpgfxClientContext* gfx);
+ bool sdl_soullink_video_present_allowed();
+ void sdl_soullink_video_handle_input(SdlContext& sdl, SDL_Event& event);
+ void sdl_soullink_video_bind(SdlContext& sdl);
+--- a/client/SDL/SDL3/sdl_channels.cpp
++++ b/client/SDL/SDL3/sdl_channels.cpp
+@@ -31,6 +31,7 @@
+ #include "sdl_channels.hpp"
+ #include "sdl_context.hpp"
+ #include "sdl_disp.hpp"
++#include "sdl_soullink_video.hpp"
+ 
+ void sdl_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEventArgs* e)
+ {
+@@ -73,6 +74,8 @@
+ 		auto ctx = static_cast<rdpContext*>(context);
+ 		if (gfx && freerdp_settings_get_bool(ctx->settings, FreeRDP_RemoteApplicationMode))
+ 			gfx->UpdateWindowFromSurface = SdlRail::UpdateWindowFromSurface;
++		else if (gfx && sdl_soullink_video_host_requested())
++			sdl_soullink_video_trace_gfx(gfx);
+ 	}
+ }
+ 

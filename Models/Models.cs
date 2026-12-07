@@ -240,6 +240,10 @@ namespace SoulLink.Models
 
     public enum RdpClientBackend { Windows = 0, FreeRdp = 1 }
     public enum RdpGraphicsCodecMode { Automatic = 0, Avc420 = 1, Avc444 = 2, NonAvc = 3 }
+    public enum RdpH264DecodePreference { Software = 0, HardwareAutomatic = 1, HardwareIntegrated = 2, HardwareDiscrete = 3 }
+    public enum RdpHardwareAdapterPreference { Automatic = 0, Integrated = 1, Discrete = 2 }
+    [Flags]
+    public enum RdpHardwareDecodeAdapters { None = 0, Integrated = 1, Discrete = 2 }
 
     public enum RdpRenderMode { Normal = 0, Pause = 1, Off = 2, Reduced = 3, Auto = 4 }
 
@@ -292,6 +296,20 @@ namespace SoulLink.Models
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public RdpPauseMaskOptions? RdpFrontendPauseMask { get; set; }
         public bool RdpH264HardwareDecode { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public RdpH264DecodePreference? RdpH264DecodePreference { get; set; }
+        internal RdpH264DecodePreference? SavedRdpH264DecodePreference =>
+            RdpH264DecodePreference is { } preference && Enum.IsDefined(preference) ? preference : null;
+        internal RdpH264DecodePreference EffectiveRdpH264DecodePreference => SavedRdpH264DecodePreference ??
+            (RdpH264HardwareDecode ? Models.RdpH264DecodePreference.HardwareAutomatic : Models.RdpH264DecodePreference.Software);
+
+        internal void SetRdpH264DecodePreference(RdpH264DecodePreference preference)
+        {
+            RdpH264DecodePreference = preference;
+            RdpH264HardwareDecode = preference != Models.RdpH264DecodePreference.Software;
+        }
+
+        public bool RdpUseNativeDxgi { get; set; }
         public RdpGraphicsCodecMode RdpGraphicsCodecMode { get; set; }
         internal RdpGraphicsCodecMode EffectiveRdpGraphicsCodecMode => Enum.IsDefined(RdpGraphicsCodecMode)
             ? RdpGraphicsCodecMode : default;
@@ -762,6 +780,7 @@ namespace SoulLink.Models
         public double LookSensitivity { get; set; } = DefaultLookSensitivity;
         /// <summary>鼠标锁定开关热键，例如 "Ctrl+Alt+Q"</summary>
         public string LockHotkey { get; set; } = "Ctrl+Alt+Q";
+        public bool RdpRawSideButtons { get; set; }
 
         /// <summary>
         /// 进入/退出 RDP 全屏的热键，默认 F11。
@@ -947,6 +966,8 @@ namespace SoulLink.Models
         /// <summary>true=点击 RDP 画面才接收键鼠，移出画面立即释放</summary>
         public bool RdpCaptureOnClick { get; set; } = false;
 
+        public bool RdpKeepPictureInFullScreen { get; set; }
+        public bool RdpKeepPictureInFreeLook { get; set; }
         public bool RdpProtectLocalPointer { get; set; }
 
         public bool RdpFileDropEnabled { get; set; }

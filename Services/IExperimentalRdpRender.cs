@@ -10,14 +10,20 @@ internal readonly record struct RdpRenderConnection(Account Account, string Host
 {
     internal bool HardwareDecode { get; init; }
     internal RdpGraphicsCodecMode GraphicsCodecMode { get; init; }
+    internal RdpHardwareAdapterPreference HardwareAdapterPreference { get; init; }
+    internal bool ForceSoftwareAvcRuntime { get; init; }
 }
 
 internal interface IExperimentalRdpRender
 {
     bool HasRenderClient { get; }
     bool HasHardwareDecodeClient => false;
+    bool HasHardwareAdapterPreferences => false;
+    Task<RdpHardwareDecodeAdapters> GetHardwareDecodeAdaptersAsync(CancellationToken cancellationToken) =>
+        Task.FromResult(RdpHardwareDecodeAdapters.None);
     bool HasPauseMaskSettings => false;
     bool HasCodecPreferences => false;
+    bool HasNativePresenter => false;
     IExperimentalRdpRenderClient CreateRenderClient();
 }
 
@@ -27,6 +33,7 @@ internal interface IExperimentalRdpRenderClient
     int EffectiveState { get; }
     bool HasPresentedFrame { get; }
     string? ReceivedGraphicsCodecs => null;
+    string? PresenterStatus => null;
     double? PresentedFramesPerSecond => null;
     bool HardwareDecodeRequested => false;
     bool HardwareDecodeConfirmed => false;

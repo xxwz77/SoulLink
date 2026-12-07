@@ -129,6 +129,7 @@ namespace SoulLink.Services
 
                 var ev = _reuse;
                 ev.Message = msg;
+                ev.Timestamp = info.time;
                 ev.X = info.pt.X;
                 ev.Y = info.pt.Y;
                 ev.WheelDelta = msg == WM_MOUSEWHEEL ? (int)(short)((info.mouseData >> 16) & 0xFFFF) : 0;
@@ -165,6 +166,7 @@ namespace SoulLink.Services
     /// <summary>一次鼠标事件的坐标与类型（屏幕坐标）。</summary>
     public sealed class MouseHookEvent
     {
+        internal uint Timestamp { get; set; }
         public int Message { get; set; }
         public int X { get; set; }
         public int Y { get; set; }

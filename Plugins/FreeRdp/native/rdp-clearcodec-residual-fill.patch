@@ -1,0 +1,58 @@
+Use FreeRDP's runtime-selected 32-bit fill for long ClearCodec residual runs.
+Keep the encoded pixel byte order, existing bounds and conversion path.
+
+--- a/libfreerdp/codec/clear.c
++++ b/libfreerdp/codec/clear.c
+@@ -29,6 +29,7 @@
+ #include <freerdp/codec/color.h>
+ #include <freerdp/codec/clear.h>
+ #include <freerdp/log.h>
++#include <freerdp/primitives.h>
+ 
+ #define TAG FREERDP_TAG("codec.clear")
+ 
+@@ -399,6 +400,10 @@
+ 		return FALSE;
+ 
+ 	dstBuffer = clear->TempBuffer;
++	const UINT32 bytesPerPixel = FreeRDPGetBytesPerPixel(clear->format);
++	/* The scratch buffer is 32-byte aligned; 32-bit pixels retain that
++	 * buffer's UINT32 alignment after every run. */
++	const primitives_t* prims = bytesPerPixel == 4 ? primitives_get() : nullptr;
+ 
+ 	while (suboffset < residualByteCount)
+ 	{
+@@ -445,16 +450,28 @@
+ 			return FALSE;
+ 		}
+ 
+-		for (UINT32 i = 0; i < runLengthFactor; i++)
+-		{
+-			FreeRDPWriteColor(dstBuffer, clear->format, color);
+-			dstBuffer += FreeRDPGetBytesPerPixel(clear->format);
++		if (prims && runLengthFactor >= 8 && runLengthFactor <= INT32_MAX / sizeof(UINT32))
++		{
++			/* Encode the color in its output byte order before broadcasting. */
++			UINT32 packed = 0;
++			if (!FreeRDPWriteColor((BYTE*)&packed, clear->format, color) ||
++			    prims->set_32u(packed, (UINT32*)dstBuffer, runLengthFactor) != PRIMITIVES_SUCCESS)
++				return FALSE;
++			dstBuffer += (size_t)runLengthFactor * sizeof(UINT32);
++		}
++		else
++		{
++			for (UINT32 i = 0; i < runLengthFactor; i++)
++			{
++				FreeRDPWriteColor(dstBuffer, clear->format, color);
++				dstBuffer += bytesPerPixel;
++			}
+ 		}
+ 
+ 		pixelIndex += runLengthFactor;
+ 	}
+ 
+-	nSrcStep = nWidth * FreeRDPGetBytesPerPixel(clear->format);
++	nSrcStep = nWidth * bytesPerPixel;
+ 
+ 	if (pixelIndex != pixelCount)
+ 	{

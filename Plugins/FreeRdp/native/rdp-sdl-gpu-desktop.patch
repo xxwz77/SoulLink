@@ -1,0 +1,324 @@
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -1104,8 +1104,12 @@
+ bool SdlContext::cacheHostedDesktop(SdlWindow& window, const std::vector<SDL_Rect>& rects, bool maskOnly)
+ {
+ 	std::unique_lock lock(_critical);
+-	return isConnected() && sdl_soullink_video_has_desktop() &&
+-	       (!maskOnly || sdl_soullink_video_mask_matches(_primary.get())) &&
++	if (!isConnected() || !sdl_soullink_video_has_desktop())
++		return false;
++	const int result = window.cacheGpuDesktop(context(), _primary.get(), maskOnly);
++	if (result != 0)
++		return result > 0;
++	return (!maskOnly || sdl_soullink_video_mask_matches(_primary.get())) &&
+ 	       window.cacheSoulLinkDesktop(_primary.get(), rects);
+ }
+ 
+--- a/client/SDL/SDL3/sdl_soullink_video.cpp
++++ b/client/SDL/SDL3/sdl_soullink_video.cpp
+@@ -404,6 +404,14 @@
+ 	Uint64 presentedFrames = 0;
+ 	Uint64 lastVisiblePresentation = 0;
+ 	Uint64 uploadedBytes = 0;
++	Uint64 gpuCopies = 0;
++	Uint64 gpuMaskSamples = 0;
++	Uint64 fullCpuUploads = 0;
++	uintptr_t publishedGpuCopies = 0;
++	uintptr_t publishedGpuMaskSamples = 0;
++	uintptr_t publishedFullCpuUploads = 0;
++	std::array<uintptr_t, 8> lastGpuStats{};
++	ULONGLONG nextGpuStats = 0;
+ 	WakeRecovery wake;
+ 	std::array<uintptr_t, std::size(WakeProperties)> lastWakeValues{};
+ 	Uint64 nextProtocolTicket = 0;
+@@ -1436,6 +1444,9 @@
+ 		                control.lastReceivedFrames);
+ 		publishProperty(PresentedFramesProperty, static_cast<uintptr_t>(control.presentedFrames),
+ 		                control.lastPresentedFrames);
++		publishProperty(L"SoulLink.Dev.Rdp.GpuCopies.v1", control.gpuCopies, control.publishedGpuCopies);
++		publishProperty(L"SoulLink.Dev.Rdp.GpuMaskSamples.v1", control.gpuMaskSamples, control.publishedGpuMaskSamples);
++		publishProperty(L"SoulLink.Dev.Rdp.FullCpuUploads.v1", control.fullCpuUploads, control.publishedFullCpuUploads);
+ 		publishProperty(UploadedBytesProperty, static_cast<uintptr_t>(control.uploadedBytes),
+ 		                control.lastUploadedBytes);
+ 	}
+@@ -1864,12 +1875,12 @@
+ 	return true;
+ }
+ 
+-void sdl_soullink_video_mask_uploaded(SDL_Surface* surface)
++void sdl_soullink_video_mask_uploaded(SDL_Surface* surface, bool pixelsCurrent)
+ {
+ 	control.uploadedGeneration = control.frameGeneration.load();
+ 	control.uploadedReceived = control.receivedFrames.load(std::memory_order_relaxed);
+ 	control.uploadedFullDesktopReception = control.fullDesktopReception.load();
+-	control.uploadedMaskMarker = sdl_soullink_video_mask_matches(surface) ? control.remoteMaskMarker : 0;
++	control.uploadedMaskMarker = pixelsCurrent && sdl_soullink_video_mask_matches(surface) ? control.remoteMaskMarker : 0;
+ 	control.uploadShowsDesktopAfterMask = false;
+ 	const bool sameMask = control.remoteMaskMarker && control.sampledMaskMarker == control.remoteMaskMarker &&
+ 	                      control.sampledMaskGeneration == control.uploadedGeneration;
+@@ -1878,7 +1889,7 @@
+ 		control.sampledMaskMarker = control.uploadedMaskMarker;
+ 		control.sampledMaskGeneration = control.uploadedGeneration;
+ 	}
+-	else if (sameMask && !control.uploadedMaskMarker && control.awaitingMaskRemoval &&
++	else if (pixelsCurrent && sameMask && !control.uploadedMaskMarker && control.awaitingMaskRemoval &&
+ 	         control.uploadedGeneration == control.maskRemovalGeneration &&
+ 	         control.uploadedReceived > control.receivedAtMaskRemoval)
+ 	{
+@@ -1922,8 +1933,22 @@
+ 	return !control.remoteMaskMarker && control.uploadedReceived > control.receivedAtMaskConfirmation;
+ }
+ 
+-void sdl_soullink_video_uploaded(Uint64 bytes)
+-{
++bool sdl_soullink_video_needs_mask_pixels()
++{
++	return control.remoteMaskMarker && (control.remoteMaskWanted || control.awaitingMaskRemoval);
++}
++
++void sdl_soullink_video_gpu_copy(bool sampled)
++{
++	++control.gpuCopies;
++	if (sampled)
++		++control.gpuMaskSamples;
++}
++
++void sdl_soullink_video_uploaded(Uint64 bytes, bool full)
++{
++	if (full)
++		++control.fullCpuUploads;
+ 	if (control.parent)
+ 		control.uploadedBytes += bytes;
+ }
+@@ -2264,6 +2289,31 @@
+ 	publish(Display::Normal, false, GetTickCount64());
+ }
+ 
++static void publishGpuStats(SdlContext& sdl)
++{
++	if (!control.parent || !control.window || !sdl.isConnected())
++		return;
++	using Stats = void (*)(rdpContext*, UINT64*, UINT32);
++	static const auto stats = reinterpret_cast<Stats>(
++	    GetProcAddress(GetModuleHandleW(L"libfreerdp3.dll"), "freerdp_soullink_gfx_stats"));
++	if (!stats)
++		return;
++	const auto now = GetTickCount64();
++	if (now < control.nextGpuStats)
++		return;
++	control.nextGpuStats = now + 250;
++	constexpr const wchar_t* properties[] = {
++		L"SoulLink.Dev.Rdp.GpuDecoderReadbacks.v1", L"SoulLink.Dev.Rdp.GpuMaskReadbacks.v1",
++		L"SoulLink.Dev.Rdp.GpuPdus.v1", L"SoulLink.Dev.Rdp.GpuPartialPdus.v1",
++		L"SoulLink.Dev.Rdp.GpuTexturePresents.v1", L"SoulLink.Dev.Rdp.GpuSeeds.v1",
++		L"SoulLink.Dev.Rdp.GpuTransitionReads.v1", L"SoulLink.Dev.Rdp.GpuFallbacks.v1"
++	};
++	std::array<UINT64, std::size(properties)> counts{};
++	stats(sdl.context(), counts.data(), static_cast<UINT32>(counts.size()));
++	for (size_t i = 0; i < counts.size(); ++i)
++		publishProperty(properties[i], static_cast<uintptr_t>(counts[i]), control.lastGpuStats[i]);
++}
++
+ void sdl_soullink_video_poll(SdlContext& sdl)
+ {
+ 	if (sdl_soullink_video_requested())
+@@ -2282,6 +2332,7 @@
+ 	if (!control.window)
+ 		return;
+ 	alignParent();
++	publishGpuStats(sdl);
+ 	const auto generation = sdl_soullink_video_frame_generation();
+ 	if (control.parent && generation != control.observedGeneration)
+ 	{
+--- a/client/SDL/SDL3/sdl_soullink_video.hpp
++++ b/client/SDL/SDL3/sdl_soullink_video.hpp
+@@ -20,9 +20,11 @@
+ SDL_Rect sdl_soullink_video_mask_region(int width, int height);
+ int sdl_soullink_video_mask_crop_top(int width, int height);
+ bool sdl_soullink_video_mask_matches(SDL_Surface* surface);
+-void sdl_soullink_video_mask_uploaded(SDL_Surface* surface);
++void sdl_soullink_video_mask_uploaded(SDL_Surface* surface, bool pixelsCurrent = true);
+ bool sdl_soullink_video_can_present_cached();
+-void sdl_soullink_video_uploaded(Uint64 bytes);
++bool sdl_soullink_video_needs_mask_pixels();
++void sdl_soullink_video_gpu_copy(bool sampled);
++void sdl_soullink_video_uploaded(Uint64 bytes, bool full);
+ void sdl_soullink_video_presented(Uint64 generation);
+ bool sdl_soullink_video_protocol_pause(bool automatic);
+ bool sdl_soullink_video_enqueue_paint(bool fullDesktop);
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -29,6 +29,10 @@
+ #include "sdl_overlay.hpp"
+ 
+ #include <freerdp/utils/string.h>
++#ifdef _WIN32
++#include <windows.h>
++#include <d3d11.h>
++#endif
+ 
+ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect& rect,
+                      [[maybe_unused]] Uint32 flags)
+@@ -612,7 +616,14 @@
+ 		return true;
+ 	if (_gdiTexture)
+ 		SDL_DestroyTexture(_gdiTexture);
+-	_gdiTexture = SDL_CreateTexture(_renderer, surface->format, SDL_TEXTUREACCESS_STREAMING,
++	_soulLinkFrameGeneration = 0;
++	SDL_TextureAccess access = SDL_TEXTUREACCESS_STREAMING;
++#ifdef _WIN32
++	if (sdl_soullink_video_hosted() && SDL_GetHintBoolean("SOULLINK_RDP_GPU_AVC444V2", false) &&
++	    SDL_GetPointerProperty(SDL_GetRendererProperties(_renderer), SDL_PROP_RENDERER_D3D11_DEVICE_POINTER, nullptr))
++		access = SDL_TEXTUREACCESS_STATIC;
++#endif
++	_gdiTexture = SDL_CreateTexture(_renderer, surface->format, access,
+ 	                                surface->w, surface->h);
+ 	if (!_gdiTexture)
+ 	{
+@@ -628,6 +639,49 @@
+ bool SdlWindow::blit(SDL_Surface* surface, const SDL_Rect& srcRect, SDL_Rect& dstRect)
+ {
+ 	return upload(surface, srcRect) && render(srcRect, dstRect);
++}
++
++// The Intel D3D11 backend can spin in SDL's streaming staging Map on a hosted window.
++static bool uploadHostedD3D11(SDL_Renderer* renderer, SDL_Texture* texture, SDL_Surface* surface,
++                              const SDL_Rect& rect, const void* pixels, bool& handled)
++{
++	handled = false;
++#ifdef _WIN32
++	static const bool enabled = SDL_GetHintBoolean("SOULLINK_RDP_GPU_AVC444V2", false);
++	if (!enabled || !sdl_soullink_video_hosted())
++		return true;
++	auto native = static_cast<ID3D11Texture2D*>(SDL_GetPointerProperty(
++	    SDL_GetTextureProperties(texture), SDL_PROP_TEXTURE_D3D11_TEXTURE_POINTER, nullptr));
++	if (!native)
++		return true;
++	D3D11_TEXTURE2D_DESC desc{};
++	native->GetDesc(&desc);
++	const bool bgra = surface->format == SDL_PIXELFORMAT_BGRA32 || surface->format == SDL_PIXELFORMAT_BGRX32;
++	const bool rgba = surface->format == SDL_PIXELFORMAT_RGBA32 || surface->format == SDL_PIXELFORMAT_RGBX32;
++	if (desc.Usage != D3D11_USAGE_DEFAULT ||
++	    !((bgra && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) ||
++	      (rgba && desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM)))
++		return true;
++	handled = true;
++	if (rect.x < 0 || rect.y < 0 || rect.w <= 0 || rect.h <= 0 ||
++	    rect.w > surface->w || rect.h > surface->h ||
++	    rect.x > surface->w - rect.w || rect.y > surface->h - rect.h ||
++	    !SDL_FlushRenderer(renderer))
++		return false;
++	ID3D11Device* device = nullptr;
++	native->GetDevice(&device);
++	ID3D11DeviceContext* immediate = nullptr;
++	device->GetImmediateContext(&immediate);
++	const D3D11_BOX box{static_cast<UINT>(rect.x), static_cast<UINT>(rect.y), 0,
++	                   static_cast<UINT>(rect.x + rect.w), static_cast<UINT>(rect.y + rect.h), 1};
++	immediate->UpdateSubresource(native, 0, &box, pixels, static_cast<UINT>(surface->pitch), 0);
++	immediate->Release();
++	const bool ok = SUCCEEDED(device->GetDeviceRemovedReason());
++	device->Release();
++	return ok;
++#else
++	return true;
++#endif
+ }
+ 
+ bool SdlWindow::upload(SDL_Surface* surface, const SDL_Rect& srcRect)
+@@ -646,13 +700,16 @@
+ 	const int bpp = details ? details->bytes_per_pixel : 4;
+ 	const auto* pixels = static_cast<const uint8_t*>(surface->pixels) +
+ 	                     (1ll * srcRect.y * surface->pitch) + (1ll * srcRect.x * bpp);
+-	if (!SDL_UpdateTexture(_gdiTexture, &srcRect, pixels, surface->pitch))
++	bool handled = false;
++	if (!uploadHostedD3D11(_renderer, _gdiTexture, surface, srcRect, pixels, handled) ||
++	    (!handled && !SDL_UpdateTexture(_gdiTexture, &srcRect, pixels, surface->pitch)))
+ 	{
+ 		SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_UpdateTexture: %s", SDL_GetError());
+ 		return false;
+ 	}
+ 	if (sdl_soullink_video_hosted())
+-		sdl_soullink_video_uploaded(static_cast<Uint64>(srcRect.w) * srcRect.h * bpp);
++		sdl_soullink_video_uploaded(static_cast<Uint64>(srcRect.w) * srcRect.h * bpp,
++		                           srcRect.w == surface->w && srcRect.h == surface->h);
+ 	return true;
+ }
+ 
+@@ -675,6 +732,58 @@
+ 		return false;
+ 	}
+ 	return true;
++}
++
++int SdlWindow::cacheGpuDesktop(rdpContext* context, SDL_Surface* primary, bool maskOnly)
++{
++#ifdef _WIN32
++	using Enable = void (*)(rdpContext*, void*);
++	using Present = int (*)(rdpContext*, void*, void*, UINT32, UINT32, UINT32, BOOL);
++	static const auto module = GetModuleHandleW(L"libfreerdp3.dll");
++	static const auto enable = reinterpret_cast<Enable>(GetProcAddress(module, "freerdp_soullink_gfx_enable"));
++	static const auto present = reinterpret_cast<Present>(GetProcAddress(module, "freerdp_soullink_gfx_present"));
++	static const bool useGpuDesktop = SDL_GetHintBoolean("SOULLINK_RDP_GPU_AVC444V2", false);
++	if (!useGpuDesktop || !enable || !present || !_renderer || !primary)
++		return 0;
++	auto device = SDL_GetPointerProperty(SDL_GetRendererProperties(_renderer),
++	                                     SDL_PROP_RENDERER_D3D11_DEVICE_POINTER, nullptr);
++	if (!device)
++		return 0;
++	if (!ensureGdiTexture(primary))
++		return -1;
++	auto texture = SDL_GetPointerProperty(SDL_GetTextureProperties(_gdiTexture),
++	                                      SDL_PROP_TEXTURE_D3D11_TEXTURE_POINTER, nullptr);
++	if (!texture || !SDL_FlushRenderer(_renderer))
++		return -1;
++	enable(context, device);
++	const bool sample = maskOnly || sdl_soullink_video_needs_mask_pixels();
++	const int result = present(context, texture, primary->pixels, primary->pitch,
++	                           primary->w, primary->h, sample);
++	const auto properties = SDL_GetTextureProperties(_gdiTexture);
++	constexpr const char* gpuContent = "SoulLink.gpuDesktop";
++	if (result <= 0)
++	{
++		if (SDL_GetBooleanProperty(properties, gpuContent, false))
++		{
++			_soulLinkFrameGeneration = 0;
++			SDL_ClearProperty(properties, gpuContent);
++		}
++		return result;
++	}
++	if (!SDL_GetBooleanProperty(properties, gpuContent, false))
++		SDL_SetBooleanProperty(properties, gpuContent, true);
++	if (maskOnly && !sdl_soullink_video_mask_matches(primary))
++	{
++		_soulLinkFrameGeneration = 0;
++		return -1;
++	}
++	sdl_soullink_video_gpu_copy(sample);
++	sdl_soullink_video_mask_uploaded(primary, sample);
++	_soulLinkFrameGeneration = sdl_soullink_video_frame_generation();
++	return 1;
++#else
++	return 0;
++#endif
+ }
+ 
+ bool SdlWindow::cacheSoulLinkDesktop(SDL_Surface* surface, const std::vector<SDL_Rect>& rects)
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -28,6 +28,7 @@
+ #include <SDL3/SDL.h>
+ 
+ #include <freerdp/settings_types.h>
++#include <freerdp/freerdp.h>
+ 
+ class SdlOverlay;
+ class SdlOverlayPainter;
+@@ -102,6 +103,7 @@
+ 	                      bool dashedBorder = true);
+ 	/** Present the picture, with the overlay over it when one is given and shown. */
+ 	void updateSurface(const SdlOverlay* overlay = nullptr);
++	[[nodiscard]] int cacheGpuDesktop(rdpContext* context, SDL_Surface* primary, bool maskOnly);
+ 	[[nodiscard]] bool cacheSoulLinkDesktop(SDL_Surface* surface, const std::vector<SDL_Rect>& rects);
+ 	void resetSoulLinkDesktop();
+ 	[[nodiscard]] bool hasSoulLinkDesktop() const;

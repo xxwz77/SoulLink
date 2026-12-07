@@ -28,6 +28,7 @@ public sealed class DesktopArtwork : FrameworkElement
     private DesktopPortraitArt? _portraitScene;
     private double _seconds;
     private bool _pageActive = true;
+    private bool _remoteViewVisible;
 
     public DesktopArtwork()
     {
@@ -120,10 +121,18 @@ public sealed class DesktopArtwork : FrameworkElement
         _portraitScene = null;
     }
 
+    internal void SetRemoteViewVisible(bool visible)
+    {
+        if (_remoteViewVisible == visible) return;
+        _remoteViewVisible = visible;
+        SyncAnimation();
+    }
+
     private void SyncAnimation()
     {
         int frames = 0;
-        if (Region == "Base" && PageActive && IsLoaded && IsVisible && !Palette.IsPlain && !_sceneFailed &&
+        if (Region == "Base" && PageActive && !_remoteViewVisible && IsLoaded && IsVisible &&
+            !Palette.IsPlain && Palette.Id != DesktopCustomArtwork.Id && !_sceneFailed &&
             _window?.IsActive == true && _window.WindowState != WindowState.Minimized &&
             !ThemeManager.AnimationsDisabled && SystemParameters.ClientAreaAnimation)
         {

@@ -1,0 +1,1768 @@
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -99,6 +99,9 @@
+ 
+ SdlContext::~SdlContext()
+ {
++#ifdef _WIN32
++	region16_uninit(&_nativeCoverage);
++#endif
+ 	/* the channels, freed after us, may still hold the services */
+ 	if (_context->windowInfoService)
+ 	{
+@@ -185,16 +188,16 @@
+ 
+ bool SdlContext::shallAbort(bool ignoreDialogs)
+ {
++	// This FreeRDP query reads the abort event. Only the disconnected dialog
++	// needs _critical; the SDL event loop never waits on primary work.
++	if (!freerdp_shall_disconnect_context(context()))
++		return false;
++	if (ignoreDialogs)
++		return true;
++	if (_rdpThreadRunning)
++		return false;
+ 	std::unique_lock lock(_critical);
+-	if (freerdp_shall_disconnect_context(context()))
+-	{
+-		if (ignoreDialogs)
+-			return true;
+-		if (_rdpThreadRunning)
+-			return false;
+-		return !getDialog().isRunning();
+-	}
+-	return false;
++	return !getDialog().isRunning();
+ }
+ 
+ /* Called before a connection is established.
+@@ -788,7 +791,11 @@
+ 			              static_cast<UINT32>(rect.h) == gdi->height;
+ 		}
+ 	}
+-	if (!sdl_soullink_video_enqueue_paint(fullDesktop) || gdi->suppressOutput)
++	const bool queuePaint = sdl_soullink_video_enqueue_paint(fullDesktop);
++#ifdef _WIN32
++	if (!gdi->suppressOutput) sdl->publishNativeFrame(context);
++#endif
++	if (!queuePaint || gdi->suppressOutput)
+ 		return TRUE;
+ 
+ 	std::vector<SDL_Rect> rects;
+@@ -1102,14 +1109,105 @@
+ 	}
+ }
+ 
++#ifdef _WIN32
++static bool soulLinkNativePresenterRequested()
++{
++	static const bool requested = []() {
++		const auto value = SDL_getenv("SOULLINK_RDP_PRESENTER");
++		return value && SDL_strcasecmp(value, "dxgi") == 0;
++	}();
++	return requested && sdl_soullink_video_host_requested();
++}
++
++// The standard runtime does not have the hardware core's full-primary barrier.
++bool SdlContext::hasNativeBaseline(const rdpGdi& gdi, Uint64 generation)
++{
++	if (_nativeCoverageGeneration != generation)
++	{
++		_nativeCoverageGeneration = generation;
++		_nativeBaseline = false;
++		region16_clear(&_nativeCoverage);
++	}
++	if (_nativeBaseline) return true;
++	const auto hwnd = gdi.primary->hdc->hwnd;
++	for (int i = 0; i < hwnd->ninvalid; ++i)
++	{
++		const auto& paint = hwnd->cinvalid[i];
++		const int left = std::clamp(paint.x, 0, gdi.width);
++		const int top = std::clamp(paint.y, 0, gdi.height);
++		const auto right = std::clamp<int64_t>(int64_t(paint.x) + paint.w, left, gdi.width);
++		const auto bottom = std::clamp<int64_t>(int64_t(paint.y) + paint.h, top, gdi.height);
++		if (right <= left || bottom <= top) continue;
++		const RECTANGLE_16 rect{ static_cast<UINT16>(left), static_cast<UINT16>(top),
++		                         static_cast<UINT16>(right), static_cast<UINT16>(bottom) };
++		if (!region16_union_rect(&_nativeCoverage, &_nativeCoverage, &rect))
++			return false;
++	}
++	UINT32 count{};
++	const auto covered = region16_rects(&_nativeCoverage, &count);
++	_nativeBaseline = count == 1 && covered->left == 0 && covered->top == 0 &&
++	                  covered->right == gdi.width && covered->bottom == gdi.height;
++	// Bound fragmented initial coverage. An ordinary full refresh can establish the baseline.
++	if (_nativeBaseline || count > 512) region16_clear(&_nativeCoverage);
++	return _nativeBaseline;
++}
++
++// Called at EndPaint on the GDI producer. The same callback that completed the CPU primary
++// copies it before processing another update. Neither SDL nor the display worker reads GDI.
++void SdlContext::publishNativeFrame(rdpContext* context)
++{
++	if (!soulLinkNativePresenterRequested() || _nativeSnapshotDisabled.load(std::memory_order_relaxed))
++		return;
++	const auto gdi = context->gdi;
++	if (!gdi || !gdi->primary_buffer || gdi->width <= 0 || gdi->height <= 0 ||
++	    gdi->width > 16384 || gdi->height > 16384 || gdi->stride < static_cast<UINT32>(gdi->width * 4))
++		return;
++	using Ready = BOOL (*)(rdpContext*);
++	static const auto ready = reinterpret_cast<Ready>(
++	    GetProcAddress(GetModuleHandleW(L"libfreerdp3.dll"), "freerdp_soullink_gfx_cpu_ready"));
++	const auto stamp = sdl_soullink_video_paint_stamp();
++	if (ready ? !ready(context) : !hasNativeBaseline(*gdi, stamp.generation)) return;
++	std::unique_lock lock(_nativeSnapshotLock, std::try_to_lock);
++	if (!lock.owns_lock()) return;
++	const size_t stride = static_cast<size_t>(gdi->width) * 4;
++	const size_t bytes = stride * gdi->height;
++	if (bytes > size_t(7680) * 4320 * 4)
++	{
++		_nativeSnapshot.allocationFailed = true;
++		return;
++	}
++	if (_nativeSnapshot.pixels.size() != bytes)
++	{
++		try { std::vector<Uint8>(bytes).swap(_nativeSnapshot.pixels); }
++		catch (const std::bad_alloc&) { _nativeSnapshot.allocationFailed = true; return; }
++	}
++	for (int y = 0; y < gdi->height; ++y)
++		memcpy(_nativeSnapshot.pixels.data() + y * stride, gdi->primary_buffer + y * gdi->stride, stride);
++	_nativeSnapshot.width = gdi->width;
++	_nativeSnapshot.height = gdi->height;
++	_nativeSnapshot.stamp = stamp;
++}
++#endif
++
+ bool SdlContext::cacheHostedDesktop(SdlWindow& window, const std::vector<SDL_Rect>& rects, bool maskOnly)
+ {
+ #ifdef _WIN32
+ 	const SoulLinkPresenterTrace::Scope trace(SoulLinkPresenterTrace::PrimaryLock);
+ 	std::unique_lock lock(_critical, std::defer_lock);
+-	const auto* requested = SDL_getenv("SOULLINK_RDP_PRESENTER");
+-	if (requested && SDL_strcmp(requested, "dxgi") == 0)
+-	{
++	if (soulLinkNativePresenterRequested())
++	{
++		if (!isConnected() || !sdl_soullink_video_has_desktop())
++			return false;
++		if (!_nativeSnapshotDisabled.load(std::memory_order_relaxed))
++		{
++			if (window.nativePresentationPending()) return false;
++			std::unique_lock snapshot(_nativeSnapshotLock, std::try_to_lock);
++			if (!snapshot.owns_lock()) return false;
++			const int cached = window.cacheNativeFrame(_nativeSnapshot, maskOnly);
++			if (cached != 0) return cached > 0;
++			_nativeSnapshotDisabled.store(true, std::memory_order_relaxed);
++			_nativeSnapshot = {};
++		}
+ 		if (!lock.try_lock())
+ 		{
+ 			sdl_soullink_video_reflow();
+@@ -1146,7 +1244,7 @@
+ 	{
+ 		if (!cacheHostedDesktop(window, rects))
+ 		{
+-			if (isConnected() && sdl_soullink_video_has_desktop())
++			if (isConnected() && sdl_soullink_video_has_desktop() && !window.nativePresentationPending())
+ 				sdl_soullink_video_present_failed();
+ 			return true;
+ 		}
+@@ -2218,10 +2316,19 @@
+ 		return true;
+ 
+ 	std::vector<SDL_Rect> drawRects = rects;
+-	{
+-		std::unique_lock lock(_critical);
+-		if ((drawRects.empty() || firstShow) && _primary)
+-			drawRects = { { 0, 0, _primary->w, _primary->h } };
++	if (drawRects.empty() || firstShow)
++	{
++#ifdef _WIN32
++		// The native backend consumes a full completed frame. Its SDL fallback can
++		// also accept an empty dirty list as a full draw without waiting on _critical.
++		if (soulLinkNativePresenterRequested() && sdl_soullink_video_hosted())
++			drawRects.clear();
++		else
++#endif
++		{
++			std::unique_lock lock(_critical);
++			if (_primary) drawRects = { { 0, 0, _primary->w, _primary->h } };
++		}
+ 	}
+ 
+ 	for (auto& window : _windows)
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -37,6 +37,10 @@
+ #include <sdl_common_utils.hpp>
+ 
+ #include "sdl_window.hpp"
++#include "sdl_soullink_video.hpp"
++#ifdef _WIN32
++#include <freerdp/codec/region.h>
++#endif
+ #include "sdl_disp.hpp"
+ #include "sdl_clip.hpp"
+ #include "sdl_input.hpp"
+@@ -291,6 +295,16 @@
+ 	using SDLSurfacePtr = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
+ 
+ 	SDLSurfacePtr _primary;
++#ifdef _WIN32
++	std::mutex _nativeSnapshotLock;
++	SoulLinkCpuFrame _nativeSnapshot;
++	std::atomic_bool _nativeSnapshotDisabled{ false };
++	void publishNativeFrame(rdpContext* context);
++	REGION16 _nativeCoverage{};
++	Uint64 _nativeCoverageGeneration{};
++	bool _nativeBaseline{};
++	bool hasNativeBaseline(const rdpGdi& gdi, Uint64 generation);
++#endif
+ 	SDL_FPoint _localScale{ 1.0f, 1.0f };
+ 
+ 	sdlDispContext _disp;
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -32,7 +32,7 @@
+ #ifdef _WIN32
+ #include <windows.h>
+ #include <d3d11.h>
+-#include "sdl_soullink_dxgi.hpp"
++#include "sdl_soullink_async_presenter.hpp"
+ #endif
+ 
+ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect& rect,
+@@ -86,7 +86,7 @@
+       _renderer(other._renderer), _renderTarget(other._renderTarget),
+       _gdiTexture(other._gdiTexture), _overlayPainter(std::move(other._overlayPainter)),
+ #ifdef _WIN32
+-      _nativePresenter(std::move(other._nativePresenter)), _nativeContext(other._nativeContext),
++      _nativePresenter(std::move(other._nativePresenter)),
+ #endif
+       _gdiTextureW(other._gdiTextureW), _gdiTextureH(other._gdiTextureH),
+       _soulLinkFrameGeneration(other._soulLinkFrameGeneration),
+@@ -748,10 +748,6 @@
+ void SdlWindow::abandonNativeDesktop(long reason)
+ {
+ 	if (!_nativePresenter || _nativePresenter->failed()) return;
+-	using Disable = void (*)(rdpContext*);
+-	const auto module = GetModuleHandleW(L"libfreerdp3.dll");
+-	const auto disable = reinterpret_cast<Disable>(GetProcAddress(module, "freerdp_soullink_gfx_disable"));
+-	if (disable && _nativeContext) disable(_nativeContext);
+ 	_nativePresenter->fallback(reason);
+ 	_soulLinkFrameGeneration = 0;
+ 	if (_gdiTexture)
+@@ -762,73 +758,47 @@
+ 	sdl_soullink_video_reflow();
+ }
+ 
+-int SdlWindow::cacheNativeDesktop(rdpContext* context, SDL_Surface* surface, bool maskOnly,
+-                                  const std::vector<SDL_Rect>& rects)
+-{
+-	_nativeContext = context;
+-	using Ready = BOOL (*)(rdpContext*);
+-	const auto fallback = [&]() {
+-		const auto module = GetModuleHandleW(L"libfreerdp3.dll");
+-		const auto ready = reinterpret_cast<Ready>(GetProcAddress(module, "freerdp_soullink_gfx_cpu_ready"));
+-		return !ready || ready(context) ? 0 : -1;
+-	};
+-	if (_nativePresenter->failed()) return fallback();
+-	if (!surface || surface->w <= 0 || surface->h <= 0) return -1;
+-	if (!_videoOverlays.empty())
+-	{
+-		abandonNativeDesktop(E_NOTIMPL);
+-		return fallback();
+-	}
+-	bool recreated = false;
+-	const auto result = _nativePresenter->ensureDesktop(context, surface->w, surface->h, recreated);
+-	if (result == S_FALSE)
+-	{
+-		_soulLinkFrameGeneration = 0;
+-		const int route = fallback();
+-		if (route == 0) _nativePresenter->hideObsoleteChild();
+-		return route;
+-	}
++int SdlWindow::cacheNativeFrame(SoulLinkCpuFrame& frame, bool maskOnly)
++{
++	if (!_nativePresenter)
++	{
++		const auto hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(_window),
++		                                                          SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
++		if (!hwnd) return 0;
++		_nativePresenter = std::make_unique<SoulLinkDxgiPresenter>(hwnd);
++	}
++	if (_nativePresenter->failed()) return 0;
++	if (frame.allocationFailed || !_videoOverlays.empty())
++	{
++		abandonNativeDesktop(frame.allocationFailed ? E_OUTOFMEMORY : E_NOTIMPL);
++		return 0;
++	}
++	const auto generation = sdl_soullink_video_frame_generation();
++	if (_soulLinkFrameGeneration && _soulLinkFrameGeneration != generation)
++		_nativePresenter->resetDesktop();
++	if (_nativePresenter->pending() || !frame.stamp.received || frame.stamp.generation != generation)
++		return -1;
++	const std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> surface(
++	    SDL_CreateSurfaceFrom(frame.width, frame.height, SDL_PIXELFORMAT_BGRA32,
++	                          frame.pixels.data(), frame.width * 4), SDL_DestroySurface);
++	if (!surface)
++	{
++		abandonNativeDesktop(E_OUTOFMEMORY);
++		return 0;
++	}
++	if (maskOnly && !sdl_soullink_video_mask_matches(surface.get())) return -1;
++	const auto result = _nativePresenter->capture(frame);
++	if (result == S_FALSE) return -1;
+ 	if (FAILED(result))
+ 	{
+ 		abandonNativeDesktop(result);
+-		return fallback();
++		return 0;
+ 	}
+ 	_gdiTextureW = surface->w;
+ 	_gdiTextureH = surface->h;
+-	if (recreated) _soulLinkFrameGeneration = 0;
+-	const bool sample = maskOnly || sdl_soullink_video_needs_mask_pixels();
+-	const int gpu = _nativePresenter->cacheGpu(context, surface, sample);
+-	const auto generation = sdl_soullink_video_frame_generation();
+-	const bool full = _soulLinkFrameGeneration != generation || rects.empty();
+-	_soulLinkFrameGeneration = 0;
+-	if (gpu < 0 || (maskOnly && !sdl_soullink_video_mask_matches(surface))) return -1;
+-	if (gpu > 0)
+-		sdl_soullink_video_gpu_copy(sample);
+-	else
+-	{
+-		const auto upload = [&](const SDL_Rect& rect) {
+-			if (!_nativePresenter->cacheCpu(surface, rect)) return false;
+-			sdl_soullink_video_uploaded(static_cast<Uint64>(rect.w) * rect.h * 4,
+-			                           rect.w == surface->w && rect.h == surface->h);
+-			return true;
+-		};
+-		bool updated = true;
+-		if (full)
+-			updated = upload({ 0, 0, surface->w, surface->h });
+-		else
+-		{
+-			updated = std::all_of(rects.begin(), rects.end(), upload);
+-			const auto marker = sdl_soullink_video_mask_region(surface->w, surface->h);
+-			if (updated && marker.w) updated = upload(marker);
+-		}
+-		if (!updated)
+-		{
+-			abandonNativeDesktop(E_FAIL);
+-			return fallback();
+-		}
+-	}
+-	sdl_soullink_video_mask_uploaded(surface, gpu == 0 || sample);
+ 	_soulLinkFrameGeneration = generation;
++	sdl_soullink_video_cpu_snapshot(surface.get(), frame.stamp);
++	frame.stamp = {};
+ 	return 1;
+ }
+ #endif
+@@ -836,14 +806,12 @@
+ int SdlWindow::cacheGpuDesktop(rdpContext* context, SDL_Surface* primary, bool maskOnly,
+                               [[maybe_unused]] const std::vector<SDL_Rect>& rects)
+ {
++	(void)maskOnly;
+ #ifdef _WIN32
+ 	if (sdl_soullink_video_hosted())
+ 	{
+ 		const auto hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(_window),
+ 		                                                          SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+-		if (!_nativePresenter && hwnd && SoulLinkDxgiPresenter::requested())
+-			_nativePresenter = std::make_unique<SoulLinkDxgiPresenter>(hwnd);
+-		if (_nativePresenter) return cacheNativeDesktop(context, primary, maskOnly, rects);
+ 		if (hwnd && !GetPropW(hwnd, SoulLinkDxgiPresenter::Property))
+ 			SetPropW(hwnd, SoulLinkDxgiPresenter::Property, reinterpret_cast<HANDLE>(1));
+ 	}
+@@ -939,11 +907,38 @@
+ 	_soulLinkFrameGeneration = 0;
+ }
+ 
++bool SdlWindow::nativePresentationPending() const
++{
++#ifdef _WIN32
++	return _nativePresenter && _nativePresenter->pending();
++#else
++	return false;
++#endif
++}
++
++void SdlWindow::collectNativePresentation()
++{
++#ifdef _WIN32
++	if (!_nativePresenter) return;
++	SoulLinkDxgiPresenter::Result result;
++	if (!_nativePresenter->collect(result)) return;
++	if (result.bytes) sdl_soullink_video_uploaded(result.bytes, true);
++	if (result.status == S_OK)
++		sdl_soullink_video_presenter_complete(result.ticket);
++	else if (result.status != DXGI_STATUS_OCCLUDED && result.status != S_FALSE)
++	{
++		if (FAILED(result.status) && result.status != DXGI_ERROR_WAS_STILL_DRAWING)
++			abandonNativeDesktop(result.status);
++		sdl_soullink_video_present_failed();
++	}
++#endif
++}
++
+ bool SdlWindow::hasSoulLinkDesktop() const
+ {
+ 	bool hasDesktop = _gdiTexture != nullptr;
+ #ifdef _WIN32
+-	if (nativeCoordinatesActive()) hasDesktop = true;
++	if (_nativePresenter && _nativePresenter->hasDesktop()) hasDesktop = true;
+ #endif
+ 	return hasDesktop && _soulLinkFrameGeneration != 0 &&
+ 	       _soulLinkFrameGeneration == sdl_soullink_video_frame_generation();
+@@ -951,21 +946,30 @@
+ 
+ bool SdlWindow::soulLinkPoint(float& x, float& y, bool rejectOutside) const
+ {
+-	if ((!nativeCoordinatesActive() && !_gdiTexture) || _gdiTextureW <= 0 || _gdiTextureH <= 0)
+-		return false;
+-	if (rejectOutside && (x < 0.0f || y < 0.0f ||
+-	                      x >= static_cast<float>(_gdiTextureW) ||
+-	                      y >= static_cast<float>(_gdiTextureH)))
+-		return false;
+-	x = std::clamp(x, 0.0f, static_cast<float>(_gdiTextureW - 1));
+-	y = std::clamp(y, 0.0f, static_cast<float>(_gdiTextureH - 1));
++	int width = _gdiTextureW;
++	int height = _gdiTextureH;
++#ifdef _WIN32
++	if (_nativePresenter && !_nativePresenter->failed())
++	{
++		width = _nativePresenter->displayedWidth();
++		height = _nativePresenter->displayedHeight();
++	}
++	else
++#endif
++	if (!_gdiTexture)
++		return false;
++	if (width <= 0 || height <= 0 || (rejectOutside &&
++	    (x < 0.0f || y < 0.0f || x >= width || y >= height)))
++		return false;
++	x = std::clamp(x, 0.0f, static_cast<float>(width - 1));
++	y = std::clamp(y, 0.0f, static_cast<float>(height - 1));
+ 	return true;
+ }
+ 
+ bool SdlWindow::nativeCoordinatesActive() const
+ {
+ #ifdef _WIN32
+-	return _nativePresenter && _nativePresenter->hasDesktop();
++	return _nativePresenter && (_nativePresenter->hasDesktop() || _nativePresenter->hasDisplayed());
+ #else
+ 	return false;
+ #endif
+@@ -1002,15 +1006,8 @@
+ 		if (nativeCoordinatesActive())
+ 		{
+ 			const auto crop = sdl_soullink_video_mask_crop_top(_gdiTextureW, _gdiTextureH);
+-			const auto result = _nativePresenter->show(sdl_soullink_video_presentation(), crop, overlay);
+-			if (result == S_OK)
+-				sdl_soullink_video_presented(_soulLinkFrameGeneration);
+-			else if (result != DXGI_STATUS_OCCLUDED)
+-			{
+-				if (FAILED(result) && result != DXGI_ERROR_WAS_STILL_DRAWING)
+-					abandonNativeDesktop(result);
+-				sdl_soullink_video_present_failed();
+-			}
++			_nativePresenter->submit(sdl_soullink_video_presentation(), crop, overlay,
++			                         sdl_soullink_video_presenter_ticket(_soulLinkFrameGeneration));
+ 			return;
+ 		}
+ #endif
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -34,6 +34,7 @@
+ class SdlOverlayPainter;
+ #ifdef _WIN32
+ class SoulLinkDxgiPresenter;
++struct SoulLinkCpuFrame;
+ #endif
+ 
+ class SdlWindow
+@@ -110,6 +111,11 @@
+ 	                                  const std::vector<SDL_Rect>& rects);
+ 	[[nodiscard]] bool cacheSoulLinkDesktop(SDL_Surface* surface, const std::vector<SDL_Rect>& rects);
+ 	void resetSoulLinkDesktop();
++	void collectNativePresentation();
++#ifdef _WIN32
++	int cacheNativeFrame(SoulLinkCpuFrame& frame, bool maskOnly);
++#endif
++	bool nativePresentationPending() const;
+ 	[[nodiscard]] bool hasSoulLinkDesktop() const;
+ 	[[nodiscard]] bool soulLinkPoint(float& x, float& y, bool rejectOutside) const;
+ 	[[nodiscard]] const char* rendererName() const;
+@@ -174,9 +180,6 @@
+ 	std::unique_ptr<SdlOverlayPainter> _overlayPainter;
+ #ifdef _WIN32
+ 	std::unique_ptr<SoulLinkDxgiPresenter> _nativePresenter;
+-	rdpContext* _nativeContext = nullptr;
+-	int cacheNativeDesktop(rdpContext* context, SDL_Surface* surface, bool maskOnly,
+-	                       const std::vector<SDL_Rect>& rects);
+ 	void abandonNativeDesktop(long reason);
+ #endif
+ 	int _gdiTextureW = 0;
+--- a/client/SDL/SDL3/sdl_soullink_video.cpp
++++ b/client/SDL/SDL3/sdl_soullink_video.cpp
+@@ -360,6 +360,7 @@
+ 	bool forcePresent = false;
+ 	bool refresh = false;
+ 	bool reflow = false;
++	Uint64 viewRevision = 0;
+ 	bool viewShown = false;
+ 	bool viewerWasVisible = false;
+ 	unsigned viewportReplaysRemaining = 0;
+@@ -443,6 +444,12 @@
+ 
+ bool isHostedViewerVisible();
+ bool isViewerForeground();
++void requestReflow()
++{
++	control.reflow = true;
++	++control.viewRevision;
++}
++
+ void wakeVideoPoll();
+ 
+ INT_PTR token()
+@@ -1015,7 +1022,7 @@
+ 
+ 	if (control.parent && (message == WM_SIZE || message == WM_DPICHANGED ||
+ 	                       message == WM_SHOWWINDOW))
+-		control.reflow = true;
++		requestReflow();
+ 
+ 	if (control.parent)
+ 	{
+@@ -1138,7 +1145,7 @@
+ 				control.scale = scale;
+ 				control.followWindow.store(scale == Scale::FollowWindow);
+ 				control.resizePending = scale == Scale::FollowWindow;
+-				control.reflow = true;
++				requestReflow();
+ 				wakeVideoPoll();
+ 			}
+ 		}
+@@ -1316,7 +1323,7 @@
+ 
+ 	control.parentSize = size;
+ 	control.resizePending = false;
+-	control.reflow = true;
++	requestReflow();
+ }
+ 
+ void publishProperty(const wchar_t* name, uintptr_t value, uintptr_t& last)
+@@ -1760,7 +1767,7 @@
+ void sdl_soullink_video_reflow()
+ {
+ 	if (control.parent)
+-		control.reflow = true;
++		requestReflow();
+ }
+ 
+ void sdl_soullink_video_view_shown()
+@@ -1768,7 +1775,7 @@
+ 	if (control.parent && !control.viewShown)
+ 	{
+ 		control.viewShown = true;
+-		control.reflow = true;
++		requestReflow();
+ 		wakeVideoPoll();
+ 	}
+ }
+@@ -1805,7 +1812,7 @@
+ 	control.backgroundMaskRefreshes = 0;
+ 	control.nextMaskCacheAt = 0;
+ 	control.refresh = true;
+-	control.reflow = true;
++	requestReflow();
+ 	control.drawingWasExpected = false;
+ 	control.retryPresentAt = 0;
+ }
+@@ -1876,11 +1883,17 @@
+ 	return true;
+ }
+ 
+-void sdl_soullink_video_mask_uploaded(SDL_Surface* surface, bool pixelsCurrent)
+-{
+-	control.uploadedGeneration = control.frameGeneration.load();
+-	control.uploadedReceived = control.receivedFrames.load(std::memory_order_relaxed);
+-	control.uploadedFullDesktopReception = control.fullDesktopReception.load();
++SoulLinkPaintStamp sdl_soullink_video_paint_stamp()
++{
++	return { control.frameGeneration.load(), control.receivedFrames.load(std::memory_order_relaxed),
++	         control.fullDesktopReception.load() };
++}
++
++static void trackUpload(SDL_Surface* surface, bool pixelsCurrent, SoulLinkPaintStamp stamp)
++{
++	control.uploadedGeneration = stamp.generation;
++	control.uploadedReceived = stamp.received;
++	control.uploadedFullDesktopReception = stamp.fullDesktopReception;
+ 	control.uploadedMaskMarker = pixelsCurrent && sdl_soullink_video_mask_matches(surface) ? control.remoteMaskMarker : 0;
+ 	control.uploadShowsDesktopAfterMask = false;
+ 	const bool sameMask = control.remoteMaskMarker && control.sampledMaskMarker == control.remoteMaskMarker &&
+@@ -1907,6 +1920,16 @@
+ 	// Publish the pair in a single HWND property so the host cannot see a torn resize.
+ 	const auto pixels = (static_cast<uintptr_t>(surface->w) << 16) | static_cast<uintptr_t>(surface->h);
+ 	publishProperty(DesktopPixelsProperty, pixels, control.lastDesktopPixels);
++}
++
++void sdl_soullink_video_mask_uploaded(SDL_Surface* surface, bool pixelsCurrent)
++{
++	trackUpload(surface, pixelsCurrent, sdl_soullink_video_paint_stamp());
++}
++
++void sdl_soullink_video_cpu_snapshot(SDL_Surface* surface, SoulLinkPaintStamp stamp)
++{
++	trackUpload(surface, true, stamp);
+ }
+ 
+ bool sdl_soullink_video_can_present_cached()
+@@ -1952,6 +1975,41 @@
+ 		++control.fullCpuUploads;
+ 	if (control.parent)
+ 		control.uploadedBytes += bytes;
++}
++
++SoulLinkPresentTicket sdl_soullink_video_presenter_ticket(Uint64 generation)
++{
++	return { generation, control.uploadedReceived, control.remoteMaskMarker,
++	         control.wakeTrace.sequence.load(std::memory_order_acquire), control.viewRevision,
++	         control.awaitingMaskRemoval, control.replayingRemovalFrame };
++}
++
++void sdl_soullink_video_presenter_complete(const SoulLinkPresentTicket& ticket)
++{
++	const auto current = sdl_soullink_video_presenter_ticket(sdl_soullink_video_frame_generation());
++	if (ticket.generation == current.generation && ticket.received == current.received &&
++	    ticket.maskMarker == current.maskMarker && ticket.wakeSequence == current.wakeSequence &&
++	    ticket.awaitingRemoval == current.awaitingRemoval &&
++	    (ticket.replay || sdl_soullink_video_can_present_cached()))
++	{
++		control.replayingRemovalFrame = ticket.replay;
++		sdl_soullink_video_presented(ticket.generation);
++		control.replayingRemovalFrame = false;
++		if (ticket.viewRevision == current.viewRevision)
++		{
++			control.reflow = false;
++			control.viewShown = false;
++		}
++	}
++	else
++		requestReflow();
++	// Fetch the last complete frame if the producer advanced while the worker owned the slot.
++	control.refresh = ticket.received != control.receivedFrames.load(std::memory_order_relaxed) || control.reflow;
++}
++
++void sdl_soullink_video_presenter_wake()
++{
++	wakeVideoPoll();
+ }
+ 
+ void sdl_soullink_video_presented(Uint64 generation)
+@@ -2467,10 +2525,12 @@
+ 	if (!gdi)
+ 		return;
+ 	auto window = sdl.getFirstWindow();
++	if (window) window->collectNativePresentation();
++	const bool renderPending = window && window->nativePresentationPending();
+ 	const bool prepareBackgroundMask = automatic && (!foreground || control.replacingMask) && requestMask &&
+ 	    control.remoteMaskGate == RemoteMaskGate::Visible && control.remoteMaskMarker && !maskFrameConfirmed();
+ 	const auto maskFrame = control.receivedFrames.load();
+-	if (prepareBackgroundMask && window && hasDesktop && !control.pauseProtocol &&
++	if (prepareBackgroundMask && !renderPending && window && hasDesktop && !control.pauseProtocol &&
+ 	    control.maskCacheAttempts < 4 && now >= control.nextMaskCacheAt && maskFrame != control.maskCacheReceivedAt)
+ 	{
+ 		control.maskCacheReceivedAt = maskFrame;
+@@ -2480,7 +2540,7 @@
+ 		    control.uploadedMaskMarker == control.remoteMaskMarker)
+ 		{
+ 			control.cachedBackgroundMaskMarker = control.remoteMaskMarker;
+-			control.reflow = true;
++			requestReflow();
+ 		}
+ 	}
+ 	publishRemoteMaskPresented();
+@@ -2518,7 +2578,7 @@
+ 	const bool becameVisible = viewerVisible && !control.viewerWasVisible;
+ 	control.viewerWasVisible = viewerVisible;
+ 	if (becameVisible && !mask)
+-		control.reflow = true;
++		requestReflow();
+ 	// Confirm and cache one clean frame without showing a hidden viewport. Its idle clock
+ 	// can advance independently of the selected tab and of the host's foreground window.
+ 	const bool viewportAway = !viewerVisible || mask;
+@@ -2610,7 +2670,7 @@
+ 	{
+ 		// Reveal the cached desktop or upload its existing framebuffer once without resuming the pause.
+ 		presentedCached = presentCachedDesktop(*window) || presentDesktop(sdl);
+-		if (!presentedCached)
++		if (!presentedCached && !window->nativePresentationPending())
+ 			sdl_soullink_video_present_failed();
+ 	}
+ 	if (window && restoreView)
+@@ -2662,6 +2722,7 @@
+ 
+ 	const bool canPresentOnReveal = now >= control.retryPresentAt;
+ 	if (viewerVisible && !mask && !stopped && !control.pauseProtocol && !presentedCached && !preparingAway &&
++	    (!window || !window->nativePresentationPending()) &&
+ 	    (!awaitingRemoval || (removalConfirmed && received > control.receivedAtMaskRemoval)) &&
+ 	    now >= control.retryPresentAt)
+ 	{
+@@ -2677,7 +2738,7 @@
+ 				control.nextPresent = presentedAt + reducedPeriod();
+ 			}
+ 			control.refresh = !presentDesktop(sdl);
+-			if (control.refresh && control.parent)
++			if (control.refresh && control.parent && (!window || !window->nativePresentationPending()))
+ 				sdl_soullink_video_present_failed();
+ 			else if (!control.refresh)
+ 				control.reflow = false;
+--- a/client/SDL/SDL3/sdl_soullink_video.hpp
++++ b/client/SDL/SDL3/sdl_soullink_video.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include <SDL3/SDL.h>
+ #include <freerdp/client/rdpgfx.h>
++#include <vector>
+ 
+ class SdlContext;
+ 
+@@ -26,6 +27,30 @@
+ void sdl_soullink_video_gpu_copy(bool sampled);
+ void sdl_soullink_video_uploaded(Uint64 bytes, bool full);
+ void sdl_soullink_video_presented(Uint64 generation);
++
++struct SoulLinkPaintStamp
++{
++	Uint64 generation{}, received{}, fullDesktopReception{};
++};
++
++struct SoulLinkCpuFrame
++{
++	std::vector<Uint8> pixels;
++	SoulLinkPaintStamp stamp;
++	int width{}, height{};
++	bool allocationFailed{};
++};
++SoulLinkPaintStamp sdl_soullink_video_paint_stamp();
++void sdl_soullink_video_cpu_snapshot(SDL_Surface* surface, SoulLinkPaintStamp stamp);
++
++struct SoulLinkPresentTicket
++{
++	Uint64 generation{}, received{}, maskMarker{}, wakeSequence{}, viewRevision{};
++	bool awaitingRemoval{}, replay{};
++};
++SoulLinkPresentTicket sdl_soullink_video_presenter_ticket(Uint64 generation);
++void sdl_soullink_video_presenter_complete(const SoulLinkPresentTicket& ticket);
++void sdl_soullink_video_presenter_wake();
+ bool sdl_soullink_video_protocol_pause(bool automatic);
+ bool sdl_soullink_video_enqueue_paint(bool fullDesktop);
+ void sdl_soullink_video_trace_gfx(RdpgfxClientContext* gfx);
+--- a/client/SDL/SDL3/sdl_soullink_dxgi.hpp
++++ b/client/SDL/SDL3/sdl_soullink_dxgi.hpp
+@@ -4,211 +4,58 @@
+ #include <d3d10.h>
+ #include <d3d11.h>
+ #include "sdl_soullink_stage.hpp"
+-#include "sdl_soullink_retirement.hpp"
+ #include <d3dcompiler.h>
+ #include <dxgi1_4.h>
+ #include <wrl/client.h>
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
++#include <atomic>
+ 
+ #include "sdl_overlay.hpp"
+-
+-class SoulLinkDxgiPresenter
++#include "sdl_soullink_video.hpp"
++
++struct SoulLinkNativeOverlay
++{
++	bool visible = false;
++	uint64_t generation = 0;
++	std::vector<sdl::overlay::Row> left, right;
++};
++
++/* All methods and final COM releases run on the graphics worker. */
++class SoulLinkDxgiDeviceRenderer
+ {
+   public:
+-	using DecoderTarget = BOOL (*)(rdpContext*, UINT64*, void**);
+-	using Bind = BOOL (*)(rdpContext*, void*);
+-	using Cache = int (*)(rdpContext*, void*, void*, UINT32, UINT32, UINT32, BOOL);
+-	using MicrosoftDevice = Microsoft::WRL::ComPtr<ID3D11Device>;
+-
+-	explicit SoulLinkDxgiPresenter(HWND parent) : _parent(parent) {}
+-	~SoulLinkDxgiPresenter()
+-	{
+-		(void)release(true);
+-		SoulLinkDxgiRetirement::relinquish(this);
+-		RemovePropW(_parent, Property);
+-		RemovePropW(_parent, ErrorProperty);
+-		RemovePropW(_parent, DeviceProperty);
+-	}
+-
+-	static bool requested()
+-	{
+-		const auto* value = SDL_getenv("SOULLINK_RDP_PRESENTER");
+-		return value && SDL_strcmp(value, "dxgi") == 0;
+-	}
+-
+-	static constexpr const wchar_t* Property = L"SoulLink.Dev.Rdp.Presenter.v1";
+-	static constexpr const wchar_t* ErrorProperty = L"SoulLink.Dev.Rdp.PresenterError.v1";
+-	static constexpr const wchar_t* DeviceProperty = L"SoulLink.Dev.Rdp.PresenterDevice.v1";
+-
+-	bool failed() const { return _failed; }
+-	bool hasDesktop() const { return _currentTarget && _desktop != nullptr && !_failed; }
+-	void hideObsoleteChild() { if (_child) ShowWindowAsync(_child, SW_HIDE); }
+-
+-	void resetDesktop()
+-	{
+-		_resetPending = true;
+-		_currentTarget = false;
+-	}
+-
+-	void fallback(HRESULT result)
+-	{
+-		if (_failed) return;
+-		_failed = true;
+-		(void)release(true);
+-		RemovePropW(_parent, DeviceProperty);
+-		SetPropW(_parent, ErrorProperty, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(static_cast<UINT32>(result))));
+-		state(3, result);
+-	}
+-
+-	HRESULT ensureDesktop(rdpContext* context, UINT width, UINT height, bool& changed)
+-	{
+-		if (!width || !height || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+-		    height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+-			return E_INVALIDARG;
+-		if (!SoulLinkDxgiRetirement::ready()) return E_OUTOFMEMORY;
+-		if (!SoulLinkDxgiRetirement::claim(this)) return S_FALSE;
+-		UINT64 epoch = 0;
+-		const auto module = GetModuleHandleW(L"libfreerdp3.dll");
+-		const auto query = find<DecoderTarget>(module, "freerdp_soullink_gfx_decoder_target");
+-		const bool hardware = gpuRequested() && query;
+-		if (hardware && !query(context, &epoch, nullptr))
+-		{
+-			_currentTarget = false;
+-			state(4, S_OK);
+-			return S_FALSE;
+-		}
+-		if (hardware && epoch == _rejectedGeneration)
+-			return E_NOINTERFACE;
+-		changed = !_desktop || width != _width || height != _height || _decoderGeneration != epoch || _resetPending;
+-		if (!changed)
+-		{
+-			_currentTarget = true;
+-			return S_OK;
+-		}
+-		_currentTarget = false;
+-		if (_device && !release(false)) return S_FALSE;
++	explicit SoulLinkDxgiDeviceRenderer(HWND child) : _child(child) {}
++
++	HRESULT render(const void* pixels, UINT width, UINT height, UINT viewportW, UINT viewportH,
++	               SDL_RendererLogicalPresentation mode, unsigned crop, const SoulLinkNativeOverlay& overlay,
++	               const std::atomic<uint64_t>& epoch, uint64_t expected, Uint64 generation, Uint64& bytes)
++	{
++		if (!pixels || !width || !height || !viewportW || !viewportH) return E_INVALIDARG;
++		if (epoch.load(std::memory_order_acquire) != expected ||
++		    generation != sdl_soullink_video_frame_generation()) return S_FALSE;
+ 		if (!_device)
+ 		{
+-			state(4, S_OK);
+-			ID3D11Device* actual = nullptr;
+-			if (hardware)
+-			{
+-				void* result = nullptr;
+-				if (!query(context, &epoch, &result)) return S_FALSE;
+-				actual = static_cast<ID3D11Device*>(result);
+-				// The queried COM reference is consumed by the renderer, even if initialization fails.
+-				_device.Attach(actual);
+-			}
+-			SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::NativeInitialize);
+-			const HRESULT result = initialize(actual);
+-			if (FAILED(result))
+-			{
+-				_rejectedGeneration = epoch;
+-				return result;
+-			}
+-			_usingDecoder = actual != nullptr;
+-			_decoderGeneration = epoch;
+-			++_resourceGeneration;
+-			SetPropW(_parent, DeviceProperty, reinterpret_cast<HANDLE>(_usingDecoder ? 2 : 1));
+-		}
+-		const HRESULT result = createTexture(width, height, &_desktop, &_desktopRead);
+-		if (SUCCEEDED(result))
+-		{
++			SoulLinkPresenterTrace::markRender(SoulLinkPresenterTrace::NativeInitialize);
++			const auto result = initialize();
++			if (FAILED(result)) return result;
++		}
++		if (!_desktop || width != _width || height != _height)
++		{
++			_desktopRead.Reset();
++			_desktop.Reset();
++			const auto result = createTexture(width, height, &_desktop, &_desktopRead);
++			if (FAILED(result)) return result;
+ 			_width = width;
+ 			_height = height;
+-			_resetPending = false;
+-			_currentTarget = true;
+-		}
+-		return result;
+-	}
+-
+-	int cacheGpu(rdpContext* context, SDL_Surface* primary, bool sample)
+-	{
+-		if (!gpuRequested()) return 0;
+-		const auto module = GetModuleHandleW(L"libfreerdp3.dll");
+-		if (!_usingDecoder)
+-		{
+-			if (!_boundGpu) return 0;
+-			using Disable = void (*)(rdpContext*);
+-			using Ready = BOOL (*)(rdpContext*);
+-			const auto disable = find<Disable>(module, "freerdp_soullink_gfx_disable");
+-			const auto ready = find<Ready>(module, "freerdp_soullink_gfx_cpu_ready");
+-			if (disable) disable(context);
+-			if (ready && !ready(context)) return -1;
+-			_boundGpu = false;
+-			_boundContext = nullptr;
+-			return 0;
+-		}
+-		const auto bind = find<Bind>(module, "freerdp_soullink_gfx_bind_device");
+-		const auto cache = find<Cache>(module, "freerdp_soullink_gfx_present");
+-		if (!bind || !cache) return 0;
+-		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::CoreCache);
+-		if (!_boundGpu || _boundContext != context || _boundGeneration != _resourceGeneration)
+-		{
+-			if (!bind(context, _device.Get())) return -1;
+-			_boundGpu = true;
+-			_boundContext = context;
+-			_boundGeneration = _resourceGeneration;
+-		}
+-		return cache(context, _desktop.Get(), primary->pixels, primary->pitch, _width, _height, sample);
+-	}
+-
+-	bool cacheCpu(SDL_Surface* surface, const SDL_Rect& rectangle)
+-	{
+-		const auto* format = SDL_GetPixelFormatDetails(surface->format);
+-		if (!format || format->bytes_per_pixel != 4 || format->Rmask != 0x00FF0000 ||
+-		    format->Gmask != 0x0000FF00 || format->Bmask != 0x000000FF || !surface->pixels ||
+-		    surface->pitch < surface->w * 4 || rectangle.x < 0 || rectangle.y < 0 ||
+-		    rectangle.w <= 0 || rectangle.h <= 0 || rectangle.x > surface->w - rectangle.w ||
+-		    rectangle.y > surface->h - rectangle.h)
+-			return false;
+-		const D3D11_BOX box{ static_cast<UINT>(rectangle.x), static_cast<UINT>(rectangle.y), 0,
+-		                    static_cast<UINT>(rectangle.x + rectangle.w),
+-		                    static_cast<UINT>(rectangle.y + rectangle.h), 1 };
+-		const auto* origin = static_cast<const Uint8*>(surface->pixels) +
+-		                     static_cast<size_t>(rectangle.y) * surface->pitch + 4 * rectangle.x;
+-		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::UploadCpu);
+-		_immediate->UpdateSubresource(_desktop.Get(), 0, &box, origin, surface->pitch, 0);
+-		return SUCCEEDED(_device->GetDeviceRemovedReason());
+-	}
+-
+-	bool windowToDesktop(SDL_Window* window, float& x, float& y, SDL_RendererLogicalPresentation mode) const
+-	{
+-		int width{}, height{};
+-		RECT actual{};
+-		if (!SDL_GetWindowSize(window, &width, &height) || width <= 0 || height <= 0 ||
+-		    !GetClientRect(_parent, &actual) || !actual.right || !actual.bottom || !_width || !_height)
+-			return false;
+-		const auto rectangle = desktopRect(actual.right, actual.bottom, mode);
+-		x = ((x * actual.right / width) - rectangle.TopLeftX) * _width / rectangle.Width;
+-		y = ((y * actual.bottom / height) - rectangle.TopLeftY) * _height / rectangle.Height;
+-		return true;
+-	}
+-
+-	bool desktopToWindow(SDL_Window* window, float& x, float& y, SDL_RendererLogicalPresentation mode) const
+-	{
+-		int width{}, height{};
+-		RECT actual{};
+-		if (!SDL_GetWindowSize(window, &width, &height) || width <= 0 || height <= 0 ||
+-		    !GetClientRect(_parent, &actual) || !actual.right || !actual.bottom || !_width || !_height)
+-			return false;
+-		const auto rectangle = desktopRect(actual.right, actual.bottom, mode);
+-		x = (rectangle.TopLeftX + x * rectangle.Width / _width) * width / actual.right;
+-		y = (rectangle.TopLeftY + y * rectangle.Height / _height) * height / actual.bottom;
+-		return true;
+-	}
+-
+-	HRESULT show(SDL_RendererLogicalPresentation mode, unsigned crop, const SdlOverlay* overlay)
+-	{
+-		RECT box{};
+-		if (!GetClientRect(_parent, &box)) return HRESULT_FROM_WIN32(GetLastError());
+-		if (box.right <= 0 || box.bottom <= 0 || !IsWindowVisible(_parent)) return DXGI_STATUS_OCCLUDED;
+-		const UINT width = static_cast<UINT>(box.right), height = static_cast<UINT>(box.bottom);
+-		const HRESULT resizing = resize(width, height);
++		}
++		SoulLinkPresenterTrace::markRender(SoulLinkPresenterTrace::UploadCpu);
++		_immediate->UpdateSubresource(_desktop.Get(), 0, nullptr, pixels, width * 4, 0);
++		bytes = static_cast<Uint64>(width) * height * 4;
++		const HRESULT resizing = resize(viewportW, viewportH);
+ 		if (resizing != S_OK) return resizing;
+-		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::Draw);
++		SoulLinkPresenterTrace::markRender(SoulLinkPresenterTrace::Draw);
+ 		const float black[] = { 0, 0, 0, 1 };
+ 		_context->ClearRenderTargetView(_renderTarget.Get(), black);
+ 		ID3D11RenderTargetView* target = _renderTarget.Get();
+@@ -219,10 +66,10 @@
+ 		_context->PSSetShader(_pixel.Get(), nullptr, 0);
+ 		ID3D11SamplerState* sampler = _sampler.Get();
+ 		_context->PSSetSamplers(0, 1, &sampler);
+-		const auto rectangle = desktopRect(width, height, mode);
++		const auto rectangle = desktopRect(viewportW, viewportH, mode);
+ 		const float factor = crop < _height ? static_cast<float>(crop) / _height : 0;
+ 		draw(_desktopRead.Get(), rectangle, factor, false);
+-		if (overlay && overlay->visible() && cacheOverlay(*overlay, width, height))
++		if (overlay.visible && cacheOverlay(overlay, viewportW, viewportH))
+ 		{
+ 			const D3D11_VIEWPORT overlayRect{ 0, 0, static_cast<float>(_overlayWidth),
+ 			                                  static_cast<float>(_overlayHeight), 0, 1 };
+@@ -230,23 +77,17 @@
+ 		}
+ 		ID3D11RenderTargetView* unset = nullptr;
+ 		_context->OMSetRenderTargets(1, &unset, nullptr);
+-		Com<ID3D11CommandList> drawCommands;
+-		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::FinishDraw);
+-		const HRESULT recorded = _context->FinishCommandList(FALSE, &drawCommands);
++		Com<ID3D11CommandList> commands;
++		SoulLinkPresenterTrace::markRender(SoulLinkPresenterTrace::FinishDraw);
++		const HRESULT recorded = _context->FinishCommandList(FALSE, &commands);
+ 		if (FAILED(recorded)) return recorded;
+-		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::SubmitDraw);
+-		_immediate->ExecuteCommandList(drawCommands.Get(), TRUE);
+-		drawCommands.Reset();
+-		// Start showing the child only after its back buffer has been drawn.
+-		if (!IsWindowVisible(_child))
+-		{
+-			SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::ShowChild);
+-			ShowWindow(_child, SW_SHOWNA);
+-		}
+-		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::Present);
+-		const HRESULT presented = _chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+-		if (presented == S_OK) state(2, S_OK);
+-		return presented;
++		SoulLinkPresenterTrace::markRender(SoulLinkPresenterTrace::SubmitDraw);
++		_immediate->ExecuteCommandList(commands.Get(), TRUE);
++		commands.Reset();
++		if (epoch.load(std::memory_order_acquire) != expected ||
++		    generation != sdl_soullink_video_frame_generation()) return S_FALSE;
++		SoulLinkPresenterTrace::markRender(SoulLinkPresenterTrace::Present);
++		return _chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+ 	}
+ 
+   private:
+@@ -256,76 +97,28 @@
+ 		return reinterpret_cast<T>(source ? GetProcAddress(source, name) : nullptr);
+ 	}
+ 
+-	static bool gpuRequested()
+-	{
+-		return SDL_GetHintBoolean("SOULLINK_RDP_GPU_AVC444V2", false);
+-	}
+-
+-
+-	static LRESULT CALLBACK childWindow(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+-	{
+-		if (SoulLinkDxgiRetirement::completeChild(hwnd, message, wParam)) return 0;
+-		if (message == WM_NCHITTEST) return HTTRANSPARENT;
+-		if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+-		if (message == WM_ERASEBKGND) return 1;
+-		return DefWindowProcW(hwnd, message, wParam, lParam);
+-	}
+-
+-	static HWND createChild(HWND parent)
+-	{
+-		static constexpr wchar_t name[] = L"SoulLinkFreeRdpDxgiPresenter";
+-		const auto module = GetModuleHandleW(nullptr);
+-		const WNDCLASSW window{ 0, childWindow, 0, 0, module, nullptr, nullptr, nullptr, nullptr, name };
+-		if (!RegisterClassW(&window) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return nullptr;
+-		return CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, name, L"",
+-		                       WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 1, 1, parent, nullptr, module, nullptr);
+-	}
+-
+-	void state(unsigned value, HRESULT error)
+-	{
+-		if (_state == value) return;
+-		_state = value;
+-		SetPropW(_parent, Property, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(value)));
+-		fprintf(stderr, "SOULLINK_RDP_PRESENTER state=%u hr=%08X\n", value, static_cast<unsigned>(error));
+-	}
+-
+-	HRESULT initialize(ID3D11Device* decoder)
+-	{
+-		HRESULT hr = S_OK;
+-		if (decoder)
+-		{
+-			Com<ID3D10Multithread> multithread;
+-			if (FAILED(hr = decoder->QueryInterface(IID_PPV_ARGS(&multithread)))) return hr;
+-			multithread->SetMultithreadProtected(TRUE);
+-			_device->GetImmediateContext(&_immediate);
+-		}
+-		else
+-		{
+-			static const auto d3d = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+-			const auto makeDevice = find<decltype(&D3D11CreateDevice)>(d3d, "D3D11CreateDevice");
+-			if (!makeDevice) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+-			SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::CreateDevice);
+-			hr = makeDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+-			                nullptr, 0, D3D11_SDK_VERSION, &_device, nullptr, &_immediate);
+-			if (FAILED(hr)) return hr;
+-		}
++	HRESULT initialize()
++	{
++		static const auto d3d = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++		const auto makeDevice = find<decltype(&D3D11CreateDevice)>(d3d, "D3D11CreateDevice");
++		if (!makeDevice) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
++		SoulLinkPresenterTrace::markRender(SoulLinkPresenterTrace::CreateDevice);
++		HRESULT hr = makeDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
++		                        nullptr, 0, D3D11_SDK_VERSION, &_device, nullptr, &_immediate);
++		if (FAILED(hr)) return hr;
+ 		if (FAILED(hr = _device->CreateDeferredContext(0, &_context))) return hr;
+ 		Com<IDXGIAdapter> adapter;
+ 		Com<IDXGIDevice1> device;
+ 		if (FAILED(hr = _device.As(&device))) return hr;
+-		if (!decoder) std::ignore = device->SetMaximumFrameLatency(1);
++		std::ignore = device->SetMaximumFrameLatency(1);
+ 		if (FAILED(hr = device->GetAdapter(&adapter))) return hr;
+ 		Com<IDXGIFactory2> factory;
+ 		if (FAILED(hr = adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(factory.GetAddressOf()))))
+ 			return hr;
+-		if (!(_child = createChild(_parent))) return HRESULT_FROM_WIN32(GetLastError());
+-		_childCookie = static_cast<WPARAM>(InterlockedIncrement64(&SoulLinkDxgiRetirement::nextCookie));
+-		if (!SetPropW(_child, SoulLinkDxgiRetirement::ChildCookie, reinterpret_cast<HANDLE>(_childCookie)))
+-			return HRESULT_FROM_WIN32(GetLastError());
+ 		const DXGI_SWAP_CHAIN_DESC1 description{ 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE,
+ 		    { 1, 0 }, DXGI_USAGE_RENDER_TARGET_OUTPUT, 2, DXGI_SCALING_STRETCH,
+ 		    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_ALPHA_MODE_IGNORE, 0 };
+-		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::CreateSwapChain);
++		SoulLinkPresenterTrace::markRender(SoulLinkPresenterTrace::CreateSwapChain);
+ 		if (FAILED(hr = factory->CreateSwapChainForHwnd(_device.Get(), _child, &description, nullptr, nullptr, &_chain)))
+ 			return hr;
+ 		std::ignore = factory->MakeWindowAssociation(_child, DXGI_MWA_NO_ALT_ENTER);
+@@ -334,7 +127,7 @@
+ 
+ 	HRESULT createPipeline()
+ 	{
+-		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::CreateShaders);
++		SoulLinkPresenterTrace::markRender(SoulLinkPresenterTrace::CreateShaders);
+ 		static const auto dll = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+ 		const auto compile = find<decltype(&D3DCompile)>(dll, "D3DCompile");
+ 		if (!compile) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+@@ -397,15 +190,8 @@
+ 	HRESULT resize(UINT width, UINT height)
+ 	{
+ 		if (_renderTarget && width == _bufferWidth && height == _bufferHeight) return S_OK;
+-		if (_renderTarget)
+-		{
+-			if (SoulLinkDxgiRetirement::submit(false, nullptr, 0, _renderTarget)) _resizeReleasePending = true;
+-			return S_FALSE;
+-		}
+-		if (_resizeReleasePending && InterlockedCompareExchange(&SoulLinkDxgiRetirement::normal.busy, 0, 0))
+-			return S_FALSE;
+-		_resizeReleasePending = false;
+-		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::ResizeBuffers);
++		_renderTarget.Reset();
++		SoulLinkPresenterTrace::markRender(SoulLinkPresenterTrace::ResizeBuffers);
+ 		const HRESULT size = _chain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+ 		if (FAILED(size)) return size;
+ 		Com<ID3D11Texture2D> output;
+@@ -413,9 +199,6 @@
+ 		if (FAILED(back)) return back;
+ 		const HRESULT buffer = _device->CreateRenderTargetView(output.Get(), nullptr, &_renderTarget);
+ 		if (FAILED(buffer)) return buffer;
+-		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::ResizeChild);
+-		if (!SetWindowPos(_child, HWND_TOP, 0, 0, static_cast<int>(width), static_cast<int>(height), SWP_NOACTIVATE))
+-			return HRESULT_FROM_WIN32(GetLastError());
+ 		_bufferWidth = width;
+ 		_bufferHeight = height;
+ 		return S_OK;
+@@ -455,38 +238,13 @@
+ 		_context->PSSetShaderResources(0, 1, &unused);
+ 	}
+ 
+-	bool cacheOverlay(const SdlOverlay& overlay, UINT width, UINT height);
+-
+-	bool release(bool terminal)
+-	{
+-		if (!_device && !_child) return true;
+-		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::NativeRelease);
+-		if (!SoulLinkDxgiRetirement::submit(terminal, _child, _childCookie, _desktopRead, _desktop,
+-		                                   _overlayRead, _overlay, _renderTarget, _blend, _raster,
+-		                                   _sampler, _constants, _pixel, _vertex, _chain, _context, _immediate,
+-		                                   _device))
+-			return false;
+-		_child = nullptr;
+-		_childCookie = 0;
+-		_width = _height = 0;
+-		_usingDecoder = _currentTarget = _resizeReleasePending = false;
+-		return true;
+-	}
+-
+-	HWND _parent{};
++	bool cacheOverlay(const SoulLinkNativeOverlay& overlay, UINT width, UINT height);
++
+ 	HWND _child{};
+-	WPARAM _childCookie{};
+-	unsigned _state{};
+-	bool _failed{};
+-	bool _usingDecoder{};
+-	bool _boundGpu{};
+-	rdpContext* _boundContext{};
+-	bool _resetPending{}, _currentTarget{}, _resizeReleasePending{};
+-	UINT64 _decoderGeneration{}, _resourceGeneration{}, _boundGeneration{}, _rejectedGeneration{};
+ 	UINT _width{}, _height{}, _bufferWidth{}, _bufferHeight{}, _overlayWidth{}, _overlayHeight{};
+ 	UINT _overlayClientWidth{}, _overlayClientHeight{}, _overlayDpi{};
+ 	uint64_t _overlayGeneration = UINT64_MAX;
+-	MicrosoftDevice _device;
++	Com<ID3D11Device> _device;
+ 	Com<ID3D11DeviceContext> _context, _immediate;
+ 	Com<IDXGISwapChain1> _chain;
+ 	Com<ID3D11Texture2D> _desktop, _overlay;
+@@ -501,16 +259,16 @@
+ };
+ #endif
+ #ifdef _WIN32
+-inline bool SoulLinkDxgiPresenter::cacheOverlay(const SdlOverlay& overlay, UINT width, UINT height)
++inline bool SoulLinkDxgiDeviceRenderer::cacheOverlay(const SoulLinkNativeOverlay& overlay, UINT width, UINT height)
+ {
+ 	using GetDpi = UINT (WINAPI*)(HWND);
+ 	static const auto getDpi = find<GetDpi>(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+-	const UINT dpi = getDpi ? std::max(getDpi(_parent), 1U) : 96;
+-	if (_overlayRead && _overlayGeneration == overlay.generation() &&
++	const UINT dpi = getDpi ? std::max(getDpi(_child), 1U) : 96;
++	if (_overlayRead && _overlayGeneration == overlay.generation &&
+ 	    _overlayClientWidth == width && _overlayClientHeight == height && _overlayDpi == dpi)
+ 		return true;
+-	const auto& left = overlay.left();
+-	const auto& right = overlay.right();
++	const auto& left = overlay.left;
++	const auto& right = overlay.right;
+ 	if (left.empty() && right.empty()) return false;
+ 	const int gutter = std::max(4, MulDiv(8, dpi, 96));
+ 	const int line = std::max(15, MulDiv(20, dpi, 96));
+@@ -594,7 +352,7 @@
+ 		_context->UpdateSubresource(_overlay.Get(), 0, nullptr, bits, span * 4, 0);
+ 		_overlayWidth = span;
+ 		_overlayHeight = depth;
+-		_overlayGeneration = overlay.generation();
++		_overlayGeneration = overlay.generation;
+ 		_overlayClientWidth = width;
+ 		_overlayClientHeight = height;
+ 		_overlayDpi = dpi;
+--- a/client/SDL/SDL3/sdl_soullink_stage.hpp
++++ b/client/SDL/SDL3/sdl_soullink_stage.hpp
+@@ -16,13 +16,18 @@
+ 	};
+ 	alignas(8) inline volatile LONG64 localStamp = 0;
+ 	inline volatile LONG64* stamp = &localStamp;
++	alignas(8) inline volatile LONG64 localRenderStamp = 0;
++	inline volatile LONG64* renderStamp = &localRenderStamp;
+ 	inline HANDLE traceMapping = nullptr;
+ 
+-	inline void mark(Step step)
++	inline void markSlot(volatile LONG64* target, Step step)
+ 	{
+-		const uint64_t previous = static_cast<uint64_t>(InterlockedCompareExchange64(stamp, 0, 0));
+-		InterlockedExchange64(stamp, static_cast<LONG64>(((previous & ~UINT64_C(65535)) + UINT64_C(65536)) | step));
++		const uint64_t previous = static_cast<uint64_t>(InterlockedCompareExchange64(target, 0, 0));
++		InterlockedExchange64(target, static_cast<LONG64>(((previous & ~UINT64_C(65535)) + UINT64_C(65536)) | step));
+ 	}
++
++	inline void mark(Step step) { markSlot(stamp, step); }
++	inline void markRender(Step step) { markSlot(renderStamp, step); }
+ 
+ 	struct Scope
+ 	{
+@@ -39,7 +44,7 @@
+ 		if (swprintf(name, std::size(name), L"Local\\SoulLinkRdpStages-%lu", GetCurrentProcessId()) < 0)
+ 			return;
+ 		const auto mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+-		                                       0, sizeof(LONG64) * 4, name);
++		                                       0, sizeof(LONG64) * 5, name);
+ 		if (!mapping) return;
+ 		if (GetLastError() == ERROR_ALREADY_EXISTS)
+ 		{
+@@ -54,12 +59,13 @@
+ 		}
+ 		traceMapping = mapping;
+ 		stamp = &view[1];
++		renderStamp = &view[4];
+ 		using Bind = void (*)(void*);
+ 		const auto module = GetModuleHandleW(L"libfreerdp3.dll");
+ 		const auto bind = module ? reinterpret_cast<Bind>(
+ 		    GetProcAddress(module, "freerdp_soullink_gfx_stage_bind")) : nullptr;
+ 		if (bind) bind(&view[2]);
+-		InterlockedExchange64(view, 1);
++		InterlockedExchange64(view, 2);
+ 	}
+ }
+ #endif
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_soullink_async_presenter.hpp
+@@ -0,0 +1,362 @@
++
++#pragma once
++
++#ifdef _WIN32
++#include <atomic>
++#include <cstring>
++#include <memory>
++#include <new>
++#include <system_error>
++#include <thread>
++#include "sdl_soullink_dxgi.hpp"
++#include "sdl_soullink_video.hpp"
++
++/* UI-owned child window, one reusable full CPU snapshot, and a worker-owned D3D device.
++ * The only UI-to-worker handoff is release/acquire publication of the single slot.
++ * No D3D object, including the swap chain and its final release, crosses to the UI.
++ */
++class SoulLinkDxgiPresenter
++{
++  public:
++	inline static constexpr wchar_t Property[] = L"SoulLink.Dev.Rdp.Presenter.v1";
++	inline static constexpr wchar_t ErrorProperty[] = L"SoulLink.Dev.Rdp.PresenterError.v1";
++
++	static bool requested()
++	{
++		const auto value = SDL_GetEnvironmentVariable(SDL_GetEnvironment(), "SOULLINK_RDP_PRESENTER");
++		return value && SDL_strcasecmp(value, "dxgi") == 0;
++	}
++
++	explicit SoulLinkDxgiPresenter(HWND parent) : _parent(parent)
++	{
++		publish(Initializing);
++	}
++
++	~SoulLinkDxgiPresenter()
++	{
++		stop();
++		if (IsWindow(_parent))
++		{
++			RemovePropW(_parent, Property);
++			RemovePropW(_parent, ErrorProperty);
++		}
++	}
++
++	struct Result
++	{
++		SoulLinkPresentTicket ticket{};
++		HRESULT status = S_FALSE;
++		Uint64 bytes = 0;
++	};
++
++	bool failed() const { return _failed; }
++	bool hasDesktop() const { return !_failed && _valid; }
++	bool hasDisplayed() const { return !_failed && _displayWidth > 0; }
++	int displayedWidth() const { return _displayWidth ? _displayWidth : _sourceWidth; }
++	int displayedHeight() const { return _displayHeight ? _displayHeight : _sourceHeight; }
++
++	HRESULT capture(SoulLinkCpuFrame& frame)
++	{
++		if (!_worker && !start()) return E_FAIL;
++		if (pending()) return S_FALSE;
++		auto& job = _worker->job;
++		job.pixels.swap(frame.pixels);
++		job.width = _sourceWidth = frame.width;
++		job.height = _sourceHeight = frame.height;
++		_valid = true;
++		return S_OK;
++	}
++	bool pending() const
++	{
++		if (!_worker) return false;
++		const auto step = _worker->phase.load(std::memory_order_acquire);
++		return step == Queued || step == Rendering || step == Done;
++	}
++
++
++	bool submit(SDL_RendererLogicalPresentation mode, unsigned crop, const SdlOverlay* overlay,
++	            SoulLinkPresentTicket ticket)
++	{
++		if (!hasDesktop() || pending() || !IsWindowVisible(_parent)) return false;
++		auto& job = _worker->job;
++		RECT bounds{};
++		if (!GetClientRect(_parent, &bounds) || bounds.right <= 0 || bounds.bottom <= 0) return false;
++		job.viewportW = bounds.right;
++		job.viewportH = bounds.bottom;
++		job.mode = mode;
++		job.crop = crop;
++		job.ticket = ticket;
++		job.expected = _worker->epoch.load(std::memory_order_relaxed);
++		job.overlay.visible = overlay && overlay->visible();
++		if (job.overlay.visible)
++		{
++			job.overlay.generation = overlay->generation();
++			job.overlay.left = overlay->left();
++			job.overlay.right = overlay->right();
++		}
++		_worker->phase.store(Queued, std::memory_order_release);
++		SetEvent(_worker->ready);
++		return true;
++	}
++
++	bool collect(Result& result)
++	{
++		if (!_worker || _worker->phase.load(std::memory_order_acquire) != Done) return false;
++		const auto& job = _worker->job;
++		result = { job.ticket, job.result, job.bytes };
++		if (job.expected != _worker->epoch.load(std::memory_order_relaxed))
++			result.status = S_FALSE;
++		_worker->phase.store(Available, std::memory_order_release);
++		if (result.status == S_OK && IsWindowVisible(_parent))
++		{
++			// The worker has returned from Present and cannot start another job until
++			// this thread publishes one. Keep old resizing/input geometry until then.
++			if (_childWidth != static_cast<int>(job.viewportW) || _childHeight != static_cast<int>(job.viewportH))
++			{
++				if (!SetWindowPos(_child, HWND_TOP, 0, 0, job.viewportW, job.viewportH,
++				                  SWP_NOACTIVATE | SWP_NOOWNERZORDER))
++				{
++					result.status = E_FAIL;
++					return true;
++				}
++				_childWidth = job.viewportW;
++				_childHeight = job.viewportH;
++			}
++			_displayWidth = job.width;
++			_displayHeight = job.height;
++			_displayMode = job.mode;
++			_displayCrop = job.crop;
++			if (!_shown)
++			{
++				ShowWindow(_child, SW_SHOWNOACTIVATE);
++				_shown = true;
++			}
++			publish(Active);
++		}
++		return true;
++	}
++
++	void resetDesktop()
++	{
++		_valid = false;
++		if (_worker) _worker->epoch.fetch_add(1, std::memory_order_release);
++	}
++
++	void fallback(HRESULT reason)
++	{
++		if (_failed) return;
++		_failed = true;
++		stop();
++		SetPropW(_parent, ErrorProperty,
++		         reinterpret_cast<HANDLE>(static_cast<uintptr_t>(static_cast<uint32_t>(reason))));
++		publish(Fallback);
++		std::fprintf(stderr, "SoulLink DXGI independent presenter unavailable: 0x%08lX\n",
++		             static_cast<unsigned long>(reason));
++	}
++
++	bool windowToDesktop(SDL_Window* window, float& x, float& y, SDL_RendererLogicalPresentation mode) const
++	{
++		float sx{}, sy{}, dx{}, dy{};
++		if (!geometry(window, mode, sx, sy, dx, dy)) return false;
++		x = (x - dx) / sx;
++		y = (y - dy) / sy;
++		return true;
++	}
++
++	bool desktopToWindow(SDL_Window* window, float& x, float& y, SDL_RendererLogicalPresentation mode) const
++	{
++		float sx{}, sy{}, dx{}, dy{};
++		if (!geometry(window, mode, sx, sy, dx, dy)) return false;
++		x = x * sx + dx;
++		y = y * sy + dy;
++		return true;
++	}
++
++  private:
++	enum Phase : unsigned { Available, Queued, Rendering, Done };
++	enum Backend : uintptr_t { Initializing = 4, Active = 2, Fallback = 3 };
++	enum : UINT { CompleteMessage = WM_APP + 0x3D0, RetiredMessage };
++	struct Job
++	{
++		std::vector<uint8_t> pixels;
++		UINT width{}, height{}, viewportW{}, viewportH{};
++		SDL_RendererLogicalPresentation mode{};
++		unsigned crop{};
++		uint64_t expected{};
++		SoulLinkNativeOverlay overlay;
++		SoulLinkPresentTicket ticket;
++		HRESULT result = S_FALSE;
++		Uint64 bytes{};
++	};
++	struct Worker
++	{
++		~Worker() { if (ready) CloseHandle(ready); }
++		HWND child{};
++		UINT_PTR cookie{};
++		HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
++		std::atomic<Phase> phase{ Available };
++		std::atomic_bool stopping{ false };
++		std::atomic<uint64_t> epoch{ 1 };
++		Job job;
++	};
++
++	static void work(const std::shared_ptr<Worker>& state)
++	{
++		using ThreadName = HRESULT (WINAPI*)(HANDLE, PCWSTR);
++		const auto describe = reinterpret_cast<ThreadName>(
++		    GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"));
++		if (describe) describe(GetCurrentThread(), L"SoulLink DXGI Present");
++		{
++			SoulLinkDxgiDeviceRenderer renderer(state->child);
++			while (!state->stopping.load(std::memory_order_acquire) &&
++			       WaitForSingleObject(state->ready, INFINITE) == WAIT_OBJECT_0)
++			{
++				if (state->stopping.load(std::memory_order_acquire)) break;
++				Phase expected = Queued;
++				if (!state->phase.compare_exchange_strong(expected, Rendering, std::memory_order_acq_rel))
++					continue;
++				auto& frame = state->job;
++				frame.bytes = 0;
++				try
++				{
++					frame.result = renderer.render(frame.pixels.data(), frame.width, frame.height,
++					    frame.viewportW, frame.viewportH, frame.mode, frame.crop, frame.overlay,
++					    state->epoch, frame.expected, frame.ticket.generation, frame.bytes);
++				}
++				catch (const std::bad_alloc&) { frame.result = E_OUTOFMEMORY; }
++				SoulLinkPresenterTrace::markRender(SoulLinkPresenterTrace::Idle);
++				state->phase.store(Done, std::memory_order_release);
++				PostMessageW(state->child, CompleteMessage, state->cookie, 0);
++			}
++			SoulLinkPresenterTrace::markRender(SoulLinkPresenterTrace::NativeRelease);
++		}
++		SoulLinkPresenterTrace::markRender(SoulLinkPresenterTrace::Idle);
++		PostMessageW(state->child, RetiredMessage, state->cookie, 0);
++	}
++
++	static LRESULT CALLBACK childProcedure(HWND child, UINT message, WPARAM wparam, LPARAM lparam)
++	{
++		switch (message)
++		{
++			case WM_NCCREATE:
++				SetWindowLongPtrW(child, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(
++				    reinterpret_cast<const CREATESTRUCTW*>(lparam)->lpCreateParams));
++				break;
++			case WM_NCHITTEST: return HTTRANSPARENT;
++			case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
++			case WM_ERASEBKGND: return 1;
++			case CompleteMessage:
++				if (wparam == static_cast<WPARAM>(GetWindowLongPtrW(child, GWLP_USERDATA)))
++					sdl_soullink_video_presenter_wake();
++				return 0;
++			case RetiredMessage:
++				if (wparam == static_cast<WPARAM>(GetWindowLongPtrW(child, GWLP_USERDATA)))
++					DestroyWindow(child);
++				return 0;
++		}
++		return DefWindowProcW(child, message, wparam, lparam);
++	}
++
++	bool start()
++	{
++		static constexpr wchar_t ClassName[] = L"SoulLink.Rdp.IndependentPresenter";
++		static const bool registered = []() {
++			WNDCLASSW wnd{};
++			wnd.lpfnWndProc = childProcedure;
++			wnd.hInstance = GetModuleHandleW(nullptr);
++			wnd.lpszClassName = ClassName;
++			return RegisterClassW(&wnd) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
++		}();
++		if (!registered) return false;
++		try { _worker = std::make_shared<Worker>(); }
++		catch (const std::bad_alloc&) { return false; }
++		static std::atomic<UINT_PTR> cookie{ 1 };
++		_worker->cookie = cookie.fetch_add(1, std::memory_order_relaxed);
++		_child = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY,
++		    ClassName, L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 1, 1, _parent, nullptr,
++		    GetModuleHandleW(nullptr), reinterpret_cast<void*>(_worker->cookie));
++		if (!_child || !_worker->ready)
++		{
++			if (_child) DestroyWindow(_child);
++			_child = nullptr;
++			_worker.reset();
++			return false;
++		}
++		_worker->child = _child;
++		try { std::thread(work, _worker).detach(); }
++		catch (const std::system_error&)
++		{
++			DestroyWindow(_child);
++			_child = nullptr;
++			_worker.reset();
++			return false;
++		}
++		return true;
++	}
++
++	void stop()
++	{
++		resetDesktop();
++		if (!_worker) return;
++		// The worker destroys the chain before asking this thread to destroy its HWND.
++		// No shutdown join: the connection can close while a driver call is still pending.
++		_worker->stopping.store(true, std::memory_order_release);
++		SetEvent(_worker->ready);
++		if (_shown && !pending())
++			ShowWindowAsync(_child, SW_HIDE);
++		_worker.reset();
++		_child = nullptr;
++	}
++
++	void publish(Backend state)
++	{
++		SetPropW(_parent, Property, reinterpret_cast<HANDLE>(state));
++	}
++
++	bool geometry(SDL_Window* window, SDL_RendererLogicalPresentation mode,
++	              float& sx, float& sy, float& dx, float& dy) const
++	{
++		if (_sourceWidth <= 0 || _sourceHeight <= 0) return false;
++		RECT bounds{};
++		int logicalW{}, logicalH{};
++		if (!GetClientRect(_parent, &bounds) || !SDL_GetWindowSize(window, &logicalW, &logicalH) ||
++		    bounds.right <= 0 || bounds.bottom <= 0 || logicalW <= 0 || logicalH <= 0)
++			return false;
++		const float unitsX = static_cast<float>(logicalW) / bounds.right;
++		const float unitsY = static_cast<float>(logicalH) / bounds.bottom;
++		const int width = displayedWidth();
++		const int height = displayedHeight();
++		const int viewW = _childWidth ? _childWidth : bounds.right;
++		const int viewH = _childHeight ? _childHeight : bounds.bottom;
++		if (_displayWidth) mode = _displayMode;
++		sx = sy = 1;
++		if (mode == SDL_LOGICAL_PRESENTATION_STRETCH)
++		{
++			sx = static_cast<float>(viewW) / width;
++			sy = static_cast<float>(viewH) / height;
++		}
++		else if (mode == SDL_LOGICAL_PRESENTATION_LETTERBOX)
++		{
++			sx = sy = std::min(static_cast<float>(viewW) / width, static_cast<float>(viewH) / height);
++			dx = (viewW - width * sx) * unitsX / 2;
++			dy = (viewH - height * sy) * unitsY / 2;
++		}
++		sx *= unitsX;
++		sy *= unitsY;
++		if (_displayCrop && _displayCrop < static_cast<unsigned>(height))
++		{
++			sy *= static_cast<float>(height) / (height - _displayCrop);
++			dy -= _displayCrop * sy;
++		}
++		return true;
++	}
++
++	HWND _parent{}, _child{};
++	std::shared_ptr<Worker> _worker;
++	int _sourceWidth{}, _sourceHeight{}, _childWidth{}, _childHeight{};
++	int _displayWidth{}, _displayHeight{};
++	SDL_RendererLogicalPresentation _displayMode{};
++	unsigned _displayCrop{};
++	bool _shown{}, _failed{}, _valid{};
++};
++#endif
+--- a/client/SDL/SDL3/sdl_soullink_retirement.hpp
++++ /dev/null
+@@ -1,90 +0,0 @@
+-#pragma once
+-
+-#ifdef _WIN32
+-#include <windows.h>
+-#include <unknwn.h>
+-#include <array>
+-
+-namespace SoulLinkDxgiRetirement
+-{
+-	inline constexpr const wchar_t* ChildCookie = L"SoulLink.Dev.Rdp.NativeChildCookie.v1";
+-	inline LONG64 nextCookie = 0;
+-	inline LONG completed = 0;
+-	inline void* volatile owner = nullptr;
+-
+-	struct Slot
+-	{
+-		volatile LONG busy{};
+-		PTP_WORK work{};
+-		std::array<IUnknown*, 24> refs{};
+-		HWND child{};
+-		WPARAM cookie{};
+-	};
+-
+-	inline Slot normal, closing;
+-
+-	inline UINT message()
+-	{
+-		static const UINT id = RegisterWindowMessageW(L"SoulLink.Dev.Rdp.NativeRetired.v1");
+-		return id;
+-	}
+-
+-	inline VOID CALLBACK drain(PTP_CALLBACK_INSTANCE, void* opaque, PTP_WORK)
+-	{
+-		auto& slot = *static_cast<Slot*>(opaque);
+-		for (auto*& ref : slot.refs)
+-		{
+-			if (ref) ref->Release();
+-			ref = nullptr;
+-		}
+-		if (slot.child && message()) PostMessageW(slot.child, message(), slot.cookie, 0);
+-		slot.child = nullptr;
+-		slot.cookie = 0;
+-		InterlockedIncrement(&completed);
+-		InterlockedExchange(&slot.busy, 0);
+-	}
+-
+-	inline bool ready()
+-	{
+-		if (!normal.work) normal.work = CreateThreadpoolWork(drain, &normal, nullptr);
+-		if (!closing.work) closing.work = CreateThreadpoolWork(drain, &closing, nullptr);
+-		return normal.work && closing.work && message();
+-	}
+-
+-	inline bool claim(void* presenter)
+-	{
+-		if (InterlockedCompareExchange(&closing.busy, 0, 0)) return false;
+-		const auto previous = InterlockedCompareExchangePointer(&owner, presenter, nullptr);
+-		return !previous || previous == presenter;
+-	}
+-
+-	inline void relinquish(void* presenter)
+-	{
+-		InterlockedCompareExchangePointer(&owner, nullptr, presenter);
+-	}
+-
+-	inline bool completeChild(HWND window, UINT msg, WPARAM cookie)
+-	{
+-		if (msg != message() || !cookie || GetPropW(window, ChildCookie) != reinterpret_cast<HANDLE>(cookie))
+-			return false;
+-		RemovePropW(window, ChildCookie);
+-		DestroyWindow(window);
+-		return true;
+-	}
+-
+-	template<typename... References>
+-	bool submit(bool terminal, HWND child, WPARAM cookie, References&... refs)
+-	{
+-		static_assert(sizeof...(refs) <= std::tuple_size_v<decltype(Slot::refs)>);
+-		auto& slot = terminal ? closing : normal;
+-		if (!slot.work || InterlockedCompareExchange(&slot.busy, 1, 0)) return false;
+-		size_t next = 0;
+-		((slot.refs[next++] = refs.Detach()), ...);
+-		slot.child = child;
+-		slot.cookie = cookie;
+-		if (child) ShowWindowAsync(child, SW_HIDE);
+-		SubmitThreadpoolWork(slot.work);
+-		return true;
+-	}
+-}
+-#endif

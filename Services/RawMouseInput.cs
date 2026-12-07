@@ -1,17 +1,18 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Interop;
 
 namespace SoulLink.Services
 {
     /// <summary>
-    /// 自由视角用的 Raw Input 相对位移采集器（无驱动）。
+    /// 按需共用一个 Raw Input 鼠标注册，采集自由视角相对位移和 KVM 侧键。
     ///
     /// ★ 与上一版事故版本的关键区别（务必保留）：
     ///   1. **只注册，不做任何拦截**：不设置 RIDEV_NOLEGACY，不吞消息，
     ///      因此不会切断旧式鼠标消息，退出链路永远可用。
-    ///   2. **不移动/不隐藏/不裁剪光标**：只读取 lLastX/lLastY。
+    ///   2. **不移动/不隐藏/不裁剪光标**：读取相对位移与侧键标志。
     ///   3. 位移由系统累积，不再依赖光标在屏幕上的绝对坐标，
     ///      所以不会因为光标顶到屏幕边缘而失去位移。
     ///
@@ -20,6 +21,10 @@ namespace SoulLink.Services
     /// </summary>
     public sealed class RawMouseInput : IDisposable
     {
+        [DllImport("user32.dll")]
+        private static extern int GetMessageTime();
+        internal static uint MessageTime => unchecked((uint)GetMessageTime());
+
         private const int WM_INPUT = 0x00FF;
         private const uint RIDEV_REMOVE = 0x00000001;
         private const uint RIDEV_INPUTSINK = 0x00000100;
@@ -27,7 +32,9 @@ namespace SoulLink.Services
         private const int RIM_TYPEMOUSE = 0;
         private const ushort MOUSE_MOVE_ABSOLUTE = 0x0001;
         private static readonly object RegistrationSync = new();
-        private static RawMouseInput? _active;
+        private static RawMouseInput? _movement;
+        private static HwndSource? _receiver;
+        private static readonly List<RawMouseInput> Listeners = new();
 
         [StructLayout(LayoutKind.Sequential)]
         private struct RAWINPUTDEVICE
@@ -74,45 +81,45 @@ namespace SoulLink.Services
 
         private static readonly uint RawInputSize = (uint)Marshal.SizeOf<RAWINPUT>();
         private static readonly uint RawInputHeaderSize = (uint)Marshal.SizeOf<RAWINPUTHEADER>();
-        private readonly HwndSource _source;
-
-        /// <summary>相对位移回调。</summary>
         public Action<int, int>? Moved { get; set; }
         public Action<string>? Diagnostic { get; set; }
-        public bool IsActive => ReferenceEquals(_active, this);
+        internal Func<string, bool>? SidePressed { get; set; }
+        public bool IsActive { get; private set; }
 
-        private RawMouseInput(HwndSource source) => _source = source;
+        private RawMouseInput() { }
 
         public static RawMouseInput? TryCreate(Window window)
-        {
-            if (PresentationSource.FromVisual(window) is not HwndSource source) return null;
-            return new RawMouseInput(source);
-        }
+            => window.Dispatcher.CheckAccess() && PresentationSource.FromVisual(window) is HwndSource
+                ? new RawMouseInput() : null;
 
-        /// <summary>开始接收 Raw Input。失败返回 false。</summary>
         public bool Start()
         {
             lock (RegistrationSync)
             {
                 if (IsActive) return true;
-                // Windows 每个进程的鼠标 Raw Input 只能注册到一个目标窗口。
-                if (_active != null) return false;
-
-                _source.AddHook(WndProc);
-                try
+                if (Moved != null && _movement != null) return false;
+                if (_receiver == null)
                 {
-                    if (!RegisterMouse(RIDEV_INPUTSINK, _source.Handle))
+                    var parameters = new HwndSourceParameters("SoulLink Raw Mouse Input")
                     {
-                        Diagnostic?.Invoke("Raw Input 注册失败 error=" + Marshal.GetLastWin32Error());
+                        ParentWindow = new IntPtr(-3), // HWND_MESSAGE
+                        WindowStyle = 0
+                    };
+                    var source = new HwndSource(parameters);
+                    source.AddHook(WndProc);
+                    if (!RegisterMouse(RIDEV_INPUTSINK, source.Handle))
+                    {
+                        var error = Marshal.GetLastWin32Error();
+                        source.Dispose();
+                        Diagnostic?.Invoke("Raw Input 注册失败 error=" + error);
                         return false;
                     }
-                    _active = this;
-                    return true;
+                    _receiver = source;
                 }
-                finally
-                {
-                    if (!IsActive) _source.RemoveHook(WndProc);
-                }
+                if (Moved != null) _movement = this;
+                Listeners.Add(this);
+                IsActive = true;
+                return true;
             }
         }
 
@@ -121,9 +128,16 @@ namespace SoulLink.Services
             lock (RegistrationSync)
             {
                 if (!IsActive) return;
-                _active = null;
-                try { RegisterMouse(RIDEV_REMOVE, IntPtr.Zero); }
-                finally { _source.RemoveHook(WndProc); }
+                IsActive = false;
+                if (ReferenceEquals(_movement, this)) _movement = null;
+                Listeners.Remove(this);
+                if (Listeners.Count != 0) return;
+                var source = _receiver;
+                _receiver = null;
+                RegisterMouse(RIDEV_REMOVE, IntPtr.Zero);
+                source?.RemoveHook(WndProc);
+                // A recorder may finish inside WM_INPUT. Destroy its message window after dispatch.
+                if (source != null) source.Dispatcher.BeginInvoke(new Action(source.Dispose));
             }
         }
 
@@ -139,22 +153,39 @@ namespace SoulLink.Services
             return RegisterRawInputDevices(devices, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
         }
 
-        private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        private static IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
-            if (msg != WM_INPUT || !IsActive) return IntPtr.Zero;
+            if (msg != WM_INPUT || _receiver?.Handle != hwnd) return IntPtr.Zero;
             try
             {
                 uint size = RawInputSize;
                 uint copied = GetRawInputData(lParam, RID_INPUT, out var input, ref size, RawInputHeaderSize);
-                if (copied != RawInputSize || input.header.dwType != RIM_TYPEMOUSE ||
-                    (input.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0) return IntPtr.Zero;
-                int dx = input.mouse.lLastX;
-                int dy = input.mouse.lLastY;
-                if (dx != 0 || dy != 0) Moved?.Invoke(dx, dy);
+                if (copied != RawInputSize || input.header.dwType != RIM_TYPEMOUSE) return IntPtr.Zero;
+                DispatchMouse(input.header.hDevice, input.mouse.usFlags, input.mouse.ulButtons,
+                    input.mouse.lLastX, input.mouse.lLastY);
             }
-            catch (Exception ex) { Diagnostic?.Invoke("Raw Input 处理异常：" + ex.Message); }
+            catch (Exception ex) { _movement?.Diagnostic?.Invoke("Raw Input 处理异常：" + ex.Message); }
             // 不设置 handled：消息继续按原样流转，绝不干扰系统鼠标。
             return IntPtr.Zero;
+        }
+
+        internal static void DispatchMouse(IntPtr device, ushort motionFlags, uint buttons, int dx, int dy)
+        {
+            if (device != IntPtr.Zero)
+            {
+                if ((buttons & 0x0040) != 0) DispatchSide("X1"); // RI_MOUSE_BUTTON_4_DOWN
+                if ((buttons & 0x0100) != 0) DispatchSide("X2"); // RI_MOUSE_BUTTON_5_DOWN
+            }
+            if ((motionFlags & MOUSE_MOVE_ABSOLUTE) == 0 && (dx != 0 || dy != 0))
+                _movement?.Moved?.Invoke(dx, dy);
+        }
+
+        private static void DispatchSide(string button)
+        {
+            // A listener can finish recording or change modes inside its callback.
+            var snapshot = Listeners.ToArray();
+            for (int i = snapshot.Length - 1; i >= 0; i--)
+                if (snapshot[i].IsActive && snapshot[i].SidePressed?.Invoke(button) == true) return;
         }
 
         public void Dispose() => Stop();

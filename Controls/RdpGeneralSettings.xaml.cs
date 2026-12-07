@@ -58,6 +58,10 @@ namespace SoulLink.Controls
    ExperimentalRdpOptions.Visibility = drop.ExperimentalEnabled ? Visibility.Visible : Visibility.Collapsed;
    FileDropOptions.Visibility = drop.SettingsAvailable ? Visibility.Visible : Visibility.Collapsed;
    FileDropMigrationText.Visibility = drop.ShowRetainedPreference ? Visibility.Visible : Visibility.Collapsed;
+   KeepPictureInFullScreenCheck.IsChecked = App.Config.Settings.RdpKeepPictureInFullScreen;
+   KeepPictureInFreeLookCheck.IsChecked = App.Config.Settings.RdpKeepPictureInFreeLook;
+   KeepPictureOptions.Visibility = ExperimentalModule.RenderFeature != null
+    ? Visibility.Visible : Visibility.Collapsed;
    PauseMaskOptions.Visibility = ExperimentalModule.RenderFeature is { HasPauseMaskSettings: true }
     ? Visibility.Visible : Visibility.Collapsed;
    RefreshFileDropStatus();
@@ -218,6 +222,7 @@ namespace SoulLink.Controls
 
    SensitivitySlider.Value = App.Config.Settings.LookSensitivity;
    SensitivityText.Text = App.Config.Settings.LookSensitivity.ToString("0.0") + "x";
+   RawSideButtonsCheck.IsChecked = App.Config.Settings.RdpRawSideButtons;
    GlobalHotkey.SetSpec(HotkeySpec.ParseRdpHotkey(App.Config.Settings.LockHotkey, "Ctrl+Alt+Q"));
    GlobalHotkey.Recorded -= OnHotkey;
    GlobalHotkey.Recorded += OnHotkey;
@@ -557,6 +562,16 @@ namespace SoulLink.Controls
    App.Config.Settings.RdpCaptureOnClick = CaptureClickCheck.IsChecked == true;
    Save();
   }
+  private void KeepPictureOption_Click(object sender, RoutedEventArgs e)
+  {
+   if (_loading || ExperimentalModule.RenderFeature == null) return;
+   App.Config.Settings.RdpKeepPictureInFullScreen = KeepPictureInFullScreenCheck.IsChecked == true;
+   App.Config.Settings.RdpKeepPictureInFreeLook = KeepPictureInFreeLookCheck.IsChecked == true;
+   ConfigStore.Save(App.Config);
+   SoulLink.Views.ConsolePage.NotifyGlobalSettingsChanged();
+   ShowSaved();
+  }
+
   private void ProtectLocalPointer_Click(object sender, RoutedEventArgs e)
   {
    if (_loading || !ExperimentalModule.Enabled) return;
@@ -644,6 +659,14 @@ namespace SoulLink.Controls
    if (Math.Abs(rounded - App.Config.Settings.ShieldBorderThickness) < 0.001) return;
    App.Config.Settings.ShieldBorderThickness = rounded;
    Save();
+  }
+
+  private void RawSideButtons_Click(object sender, RoutedEventArgs e)
+  {
+   if (_loading) return;
+   App.Config.Settings.RdpRawSideButtons = RawSideButtonsCheck.IsChecked == true;
+   Save();
+   SoulLink.Views.ConsolePage.NotifyFullScreenHotkeysChanged();
   }
 
   private void OnHotkey(HotkeySpec? spec)

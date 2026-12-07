@@ -31,7 +31,8 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
         internal readonly bool FrontendOnly = frontendOnly;
         internal readonly RdpPauseMaskOptions Style = style;
         internal readonly CancellationTokenSource Stop = new();
-        internal Task<bool> Work = Task.FromResult(true);
+        internal readonly Removal Removal = new();
+        internal Task<bool> Work => Removal.Work;
         internal volatile Status State = Status.Waiting;
         internal volatile Marker? Marker;
         internal long VisibleUntil;
@@ -69,11 +70,21 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
 
     internal void ObserveReady(bool hasGraphics) => role.ObserveReady(hasGraphics);
     internal RdpSessionOperation.Session? BoundLogin => role.BoundLogin;
+    internal Removal? PendingRemoval => _retiring?.Removal;
+
+    internal sealed class Removal
+    {
+        internal Task<bool> Work { get; set; } = Task.FromResult(true);
+        internal long StopSentAt { get; set; }
+        internal long HiddenAckAt { get; set; }
+    }
 
     // Marker coordinates are relative to the RDP framebuffer, including on desktops with negative Windows coordinates.
-    internal Status Update(bool requested, int sessionId, bool frontendOnly, RdpPauseMaskOptions style, out Marker? marker)
+    internal Status Update(bool requested, int sessionId, bool frontendOnly, RdpPauseMaskOptions style,
+        out Marker? marker, out Removal? confirmedRemoval)
     {
         marker = null;
+        confirmedRemoval = null;
         requested &= style.Enabled;
         if (!requested || _lease is { } existing && (existing.SessionId != sessionId ||
             existing.FrontendOnly != frontendOnly || existing.Style != style)) Stop();
@@ -81,6 +92,7 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
         {
             if (!retiring.IsHidden())
                 return retiring.Work.IsCompleted ? Status.Unavailable : Status.Removing;
+            confirmedRemoval = retiring.Removal;
             _retiring = null;
         }
         if (!requested)
@@ -109,7 +121,7 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
         {
             var lease = new Lease(sessionId, frontendOnly, style);
             _lease = lease;
-            lease.Work = Task.Run(() => RunAsync(lease, role, recoverFrom));
+            lease.Removal.Work = Task.Run(() => RunAsync(lease, role, recoverFrom));
         }
 
         var state = _lease.State;
@@ -336,7 +348,7 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
             if (mayBeVisible && pipe != null && peer != null)
             {
                 lease.State = Status.Removing;
-                hidden = await ConfirmHiddenAsync(pipe, peer, replyComplete).ConfigureAwait(false);
+                hidden = await ConfirmHiddenAsync(pipe, peer, replyComplete, lease.Removal).ConfigureAwait(false);
                 ApplicationLog.Write("RDP", hidden ? "远端遮罩已确认撤销" : "远端遮罩撤销未确认", userName);
             }
             pipe?.Dispose();
@@ -363,7 +375,8 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
         return true;
     }
 
-    private static async Task<bool> ConfirmHiddenAsync(NamedPipeServerStream pipe, SafeProcessHandle peer, bool replyComplete)
+    private static async Task<bool> ConfirmHiddenAsync(NamedPipeServerStream pipe, SafeProcessHandle peer,
+        bool replyComplete, Removal removal)
     {
         if (replyComplete)
         {
@@ -372,8 +385,12 @@ internal sealed class FreeRdpMaskLease(FreeRdpMaskRole role)
                 using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(1800));
                 byte[] buffer = [StopCommand];
                 await pipe.WriteAsync(buffer, deadline.Token).ConfigureAwait(false);
+                removal.StopSentAt = RdpWakeClock.GetTickCount64();
                 if (await pipe.ReadAsync(buffer, deadline.Token).ConfigureAwait(false) == 1 && buffer[0] == Hidden)
+                {
+                    removal.HiddenAckAt = RdpWakeClock.GetTickCount64();
                     return true;
+                }
             }
             catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException) { }
         }

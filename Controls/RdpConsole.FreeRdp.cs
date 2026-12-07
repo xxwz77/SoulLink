@@ -21,12 +21,14 @@ public sealed partial class RdpConsole
     private Task _freeRdpClose = Task.CompletedTask;
     private bool _freeRdpHostFullScreen;
     private bool _freeRdpHasCodecPreferences;
+    private RdpInteractionRendering? _freeRdpInteraction;
 
     internal bool UsesFreeRdp => _freeRdp != null;
     internal bool ClosingFreeRdp => !_freeRdpClose.IsCompleted;
     internal int FreeRdpEffectiveState => _freeRdp?.EffectiveState ?? 0;
     internal bool FreeRdpHasPresentedFrame => _freeRdp?.HasPresentedFrame == true;
     internal bool FreeRdpHasCodecPreferences => _freeRdp != null && _freeRdpHasCodecPreferences;
+    internal string? FreeRdpPresenterStatus => _freeRdp?.PresenterStatus;
     internal string? FreeRdpReceivedGraphicsCodecs => _freeRdp?.ReceivedGraphicsCodecs;
     internal double? FreeRdpPresentedFramesPerSecond => _freeRdp?.PresentedFramesPerSecond;
     internal bool FreeRdpRequestsHardwareDecode => _freeRdp?.HardwareDecodeRequested == true;
@@ -35,6 +37,7 @@ public sealed partial class RdpConsole
     internal RdpRenderMode FreeRdpCurrentMode => _freeRdp?.CurrentMode ?? RdpRenderMode.Normal;
     internal bool FreeRdpWaitingToApplyStartupMode => _freeRdp?.WaitingToApplyStartupMode == true;
     internal bool FreeRdpLiveOverride => _freeRdp?.LiveOverride == true;
+    internal bool FreeRdpKeepsPicture => _freeRdpInteraction?.KeepsPicture == true && !FreeRdpLiveOverride;
     internal RdpRemoteMaskSession.Status FreeRdpRemoteMaskStatus
         => _freeRdp?.RemoteMaskStatus ?? RdpRemoteMaskSession.Status.Off;
     internal event Action<RdpConsole>? FreeRdpStateChanged;
@@ -43,8 +46,9 @@ public sealed partial class RdpConsole
 
     internal async Task PrepareFreeRdpForBgiAsync(CancellationToken ct)
     {
-        if (!ExperimentalModule.Enabled || _freeRdp is not { InputWindow: var window } client || window == 0 ||
-            !AutoReady() || Read("SoulLink.Dev.Rdp.State.v1") is not (2 or 3 or 6 or 7)) return;
+        if (!ExperimentalModule.Enabled || _freeRdp is not { InputWindow: var window } client || window == 0)
+            return;
+        if (!CanObserveWake() || Read("SoulLink.Dev.Rdp.State.v1") is not (2 or 3 or 6 or 7)) return;
 
         ct.ThrowIfCancellationRequested();
         string? session = Account?.UserName;
@@ -53,17 +57,20 @@ public sealed partial class RdpConsole
         bool maskWasVisible = client.RemoteMaskStatus is RdpRemoteMaskSession.Status.Visible or RdpRemoteMaskSession.Status.Removing;
         long removingSequence = -1;
         bool recovering = baseline > 0 && Read(FreeRdpWakePhaseProperty) == 1;
-        if (!recovering)
+        bool protectedWake = FreeRdpKeepsPicture;
+        bool requestWake = !recovering && !protectedWake;
+        if (requestWake)
         {
             // Existing FreeRDP control message. This only wakes rendering and does not send a click or request focus.
             client.NotifyViewportClick();
         }
-        ApplicationLog.Write("RDP", recovering ? "BetterGI 启动前等待正在进行的画面恢复"
-            : "BetterGI 启动前已请求恢复自动暂停画面", session);
+        ApplicationLog.Write("RDP", requestWake ? "BetterGI 启动前已请求恢复自动暂停画面"
+            : "BetterGI 启动前等待正在进行的画面恢复", session);
 
-        while (ReferenceEquals(client, _freeRdp) && client.InputWindow == window && AutoReady())
+        while (ReferenceEquals(client, _freeRdp) && client.InputWindow == window && CanObserveWake())
         {
             ct.ThrowIfCancellationRequested();
+            protectedWake |= FreeRdpKeepsPicture;
             long sequence = Read(FreeRdpWakeSequenceProperty);
             long phase = Read(FreeRdpWakePhaseProperty);
             long received = Read(FreeRdpWakeReceivedProperty);
@@ -99,9 +106,19 @@ public sealed partial class RdpConsole
                     return;
                 }
             }
-            if (!recovering && sequence == baseline && elapsed.ElapsedMilliseconds >= 1250)
+            if (protectedWake && renderState is 1 or 4 && mask == RdpRemoteMaskSession.Status.Off)
+            {
+                ApplicationLog.Write("RDP", "BetterGI 启动前已确认遮罩撤除，画面回到正常状态", session);
+                return;
+            }
+            if (requestWake && !protectedWake && sequence == baseline && elapsed.ElapsedMilliseconds >= 1250)
             {
                 ApplicationLog.Write("RDP", "BetterGI 启动前未收到新画面恢复请求回执", session);
+                return;
+            }
+            if (protectedWake && elapsed.ElapsedMilliseconds >= 10_000)
+            {
+                ApplicationLog.Write("RDP", "BetterGI 启动前等待画面恢复超时", session);
                 return;
             }
             await Task.Delay(100, ct);
@@ -109,8 +126,9 @@ public sealed partial class RdpConsole
 
         ApplicationLog.Write("RDP", "BetterGI 启动前 RDP 画面连接或渲染模式已变更", session);
 
-        bool AutoReady() => Read("SoulLink.Dev.Rdp.Ready.v1") == 1 &&
-            Read("SoulLink.Dev.Rdp.Mode.v1") == (int)RdpRenderMode.Auto + 1;
+        bool CanObserveWake() => Read("SoulLink.Dev.Rdp.Ready.v1") == 1 &&
+            RdpInteractionRendering.CanObserveAutoWake((RdpRenderMode)(Read("SoulLink.Dev.Rdp.Mode.v1") - 1),
+                FreeRdpKeepsPicture, client.LiveOverride);
 
         long Read(string property) => GetFreeRdpProperty(window, property).ToInt64();
     }
@@ -118,7 +136,30 @@ public sealed partial class RdpConsole
     [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetPropW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true)]
     private static extern nint GetFreeRdpProperty(nint window, string property);
 
-    internal bool SetFreeRdpMode(RdpRenderMode mode) => _freeRdp?.SetMode(mode) == true;
+    internal bool SetFreeRdpMode(RdpRenderMode mode)
+        => _freeRdp is { } client && _freeRdpInteraction is { } selection &&
+           selection.SetMode(mode, WantsFreeRdpInteractionProtection(), client.SetMode);
+
+    internal void RefreshFreeRdpInteractionProtection(bool notify = true)
+    {
+        if (_disposed || _freeRdp is not { EffectiveState: > 0 } client || _freeRdpInteraction is not { } selection)
+            return;
+        if (selection.Refresh(WantsFreeRdpInteractionProtection(), client.SetMode) && notify)
+            FreeRdpStateChanged?.Invoke(this);
+    }
+
+    private bool WantsFreeRdpInteractionProtection()
+    {
+        if (_disposed || _freeRdp is not { InputWindow: not 0 }) return false;
+        var settings = App.Config.Settings;
+        if (!settings.RdpKeepPictureInFullScreen && !settings.RdpKeepPictureInFreeLook) return false;
+        bool fullScreen = _freeRdpHostFullScreen && InputAllowed &&
+            _nativeVisibleState != false && _ownerWindow is { IsVisible: true, WindowState: not System.Windows.WindowState.Minimized } owner &&
+            (owner.IsActive || Volatile.Read(ref _hotkeyWindows)?.IsForeground() == true);
+        bool freeLook = _captured && _captureConnectionGeneration == ConnectionGeneration;
+        return RdpInteractionRendering.WantsProtection(settings.RdpKeepPictureInFullScreen, fullScreen,
+            settings.RdpKeepPictureInFreeLook, freeLook);
+    }
     internal void SetFreeRdpTuning(int reducedFrameRate, int bgiIdleSeconds)
         => _freeRdp?.SetTuning(reducedFrameRate, bgiIdleSeconds);
     internal void SetFreeRdpInputIdleSeconds(int seconds) => _freeRdp?.SetInputIdleSeconds(seconds);
@@ -130,6 +171,7 @@ public sealed partial class RdpConsole
     {
         _freeRdpHostFullScreen = fullScreen;
         _freeRdp?.SetHostFullScreen(fullScreen);
+        RefreshFreeRdpInteractionProtection();
     }
 
     private bool FreeRdpCanReceiveFocus => !_disposed && IsVisible && _host.IsVisible
@@ -189,6 +231,8 @@ public sealed partial class RdpConsole
         var feature = ExperimentalModule.RenderFeature;
         if (feature == null) return (false, ExperimentalModule.FreeRdpUnavailableReason);
         var graphicsCodecMode = feature.HasCodecPreferences ? account.EffectiveRdpGraphicsCodecMode : RdpGraphicsCodecMode.Automatic;
+        var decode = RdpDecodeOptions.Resolve(account, feature.HasHardwareDecodeClient,
+            feature.HasHardwareAdapterPreferences, graphicsCodecMode);
 
         WorkingSetTrim.DeferFor(TimeSpan.FromSeconds(45));
         var elapsed = Stopwatch.StartNew();
@@ -206,6 +250,19 @@ public sealed partial class RdpConsole
         try
         {
             lifetime.Token.ThrowIfCancellationRequested();
+            var requiredAdapter = decode.RequiredAdapter;
+            if (requiredAdapter != RdpHardwareDecodeAdapters.None)
+            {
+                if (!feature.HasHardwareDecodeClient || !feature.HasHardwareAdapterPreferences)
+                    return (false, "当前 FreeRDP 模块无法选择指定显卡。可更新模块，或为此账号选择软解后重连。");
+                var supported = await feature.GetHardwareDecodeAdaptersAsync(lifetime.Token);
+                if ((supported & requiredAdapter) == 0)
+                    return (false, requiredAdapter == RdpHardwareDecodeAdapters.Integrated
+                        ? "未检测到支持 H.264 硬解的核显。请为此账号选择可用的解码方式后重连。"
+                        : "未检测到支持 H.264 硬解的独显。请为此账号选择可用的解码方式后重连。");
+                lifetime.Token.ThrowIfCancellationRequested();
+                if (!ConfigurationMatches()) return (false, "账号或连接配置已变更，请重新连接。");
+            }
             RdpSessionOperation.Session? disconnectTarget = null;
             if (reconnectLogin == null && account.RdpAutoDisconnect && sessionId > 0)
             {
@@ -231,11 +288,9 @@ public sealed partial class RdpConsole
 
             long preparationMilliseconds = elapsed.ElapsedMilliseconds;
             client = feature.CreateRenderClient();
-            bool HardwareDecodeSelected() => account.RdpH264HardwareDecode && feature.HasHardwareDecodeClient
-                && graphicsCodecMode != RdpGraphicsCodecMode.NonAvc;
-            bool hardwareDecode = HardwareDecodeSelected();
             _freeRdpHasCodecPreferences = feature.HasCodecPreferences;
             _freeRdp = client;
+            _freeRdpInteraction = new(account.RdpInitialRenderMode);
             client.SetHostFullScreen(_freeRdpHostFullScreen);
             client.StateChanged += OnFreeRdpStateChanged;
             var panel = new System.Windows.Forms.Panel
@@ -281,14 +336,19 @@ public sealed partial class RdpConsole
                 Math.Clamp(width > 0 ? width : 1280, 200, 8192),
                 Math.Clamp(height > 0 ? height : 720, 200, 8192),
                 depth is 8 or 15 or 16 or 24 or 32 ? depth : 32,
-                panel.Handle) { HardwareDecode = hardwareDecode, GraphicsCodecMode = graphicsCodecMode };
+                panel.Handle)
+            {
+                HardwareDecode = decode.HardwareDecode,
+                GraphicsCodecMode = graphicsCodecMode,
+                HardwareAdapterPreference = decode.HardwareAdapterPreference,
+                ForceSoftwareAvcRuntime = decode.ForceSoftwareAvcRuntime
+            };
             ApplicationLog.Write("RDP", $"FreeRDP 宿主已准备 · 地址和凭据 {preparationMilliseconds} ms · 初始化视口 {elapsed.ElapsedMilliseconds - preparationMilliseconds} ms", account.UserName);
             bool connected = await client.ConnectAsync(connection, lifetime.Token);
-            if (!connected || !ReferenceEquals(client, _freeRdp) || !ConfigurationMatches()
-                || HardwareDecodeSelected() != hardwareDecode)
+            if (!connected || !ReferenceEquals(client, _freeRdp) || !ConfigurationMatches())
             {
-                bool unconfirmedHardware = !connected && hardwareDecode && !client.HardwareDecodeConfirmed;
-                if (unconfirmedHardware) return (false, "未确认 H.264 硬解。可检查 RDP 日志，或关闭硬解后重新连接。");
+                bool unconfirmedHardware = !connected && decode.HardwareDecode && !client.HardwareDecodeConfirmed;
+                if (unconfirmedHardware) return (false, "未确认 H.264 硬解。可检查 RDP 日志，或选择软解后重连。");
                 return (false, "FreeRDP 没有完成连接，请检查账号配置后重连。");
             }
 
@@ -327,7 +387,7 @@ public sealed partial class RdpConsole
         {
             ApplicationLog.Write("RDP", $"FreeRDP 实验连接失败 · {ex.GetType().Name}", account.UserName);
             bool unconfirmedHardware = FreeRdpRequestsHardwareDecode && !FreeRdpHasHardwareDecode;
-            if (unconfirmedHardware) return (false, "未确认 H.264 硬解。可检查 RDP 日志，或关闭硬解后重新连接。");
+            if (unconfirmedHardware) return (false, "未确认 H.264 硬解。可检查 RDP 日志，或选择软解后重连。");
             return (false, "FreeRDP 未完成连接，请检查模块和账号配置。");
         }
         finally
@@ -341,6 +401,7 @@ public sealed partial class RdpConsole
     private void OnFreeRdpStateChanged()
     {
         UpdateHotkeyWindows();
+        RefreshFreeRdpInteractionProtection(notify: false);
         FreeRdpStateChanged?.Invoke(this);
         if (FreeRdpEffectiveState == 0 && _freeRdpConnect == null)
         {
@@ -355,6 +416,7 @@ public sealed partial class RdpConsole
         if (_freeRdp is not { } client) return _freeRdpConnect != null;
 
         _freeRdp = null;
+        _freeRdpInteraction = null;
         _freeRdpHasCodecPreferences = false;
         _verifiedConnectedLogin = null;
         UpdateHotkeyWindows();

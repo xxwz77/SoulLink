@@ -1,0 +1,515 @@
+Select and report SoulLink D3D11VA decode devices by DXGI/DXCore topology.
+Applies to the hardware runtime source after the strict D3D11VA build patch.
+
+--- a/libfreerdp/codec/h264_ffmpeg.c
++++ b/libfreerdp/codec/h264_ffmpeg.c
+@@ -44,6 +44,10 @@
+     but your version of libavutil is too old !Disabling.
+ #undef WITH_FFMPEG_HWACCEL
+ #endif
++#endif
++
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++#include "soullink_d3d11_adapter.h"
+ #endif
+ 
+ /* Fallback support for older libavcodec versions */
+@@ -360,6 +364,10 @@
+ 	char* device;
+ 	BOOL useHwDecoder;
+ 	BOOL useHwEncoder;
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	sl_d3d11_adapter d3d11Adapter;
++	BOOL d3d11AdapterReported;
++#endif
+ 	BOOL requireD3D11VA;
+ 	int downloadWidth;
+ 	int downloadHeight;
+@@ -859,6 +867,13 @@
+ 		h264->YUVWidth = WINPR_ASSERTING_INT_CAST(UINT32, sys->videoFrame->width);
+ 		h264->YUVHeight = WINPR_ASSERTING_INT_CAST(UINT32, sys->videoFrame->height);
+ #if defined(WITH_FFMPEG_HWACCEL)
++#if defined(_WIN32)
++		if (sys->requireD3D11VA && !sys->d3d11AdapterReported)
++		{
++			sl_report_adapter(SL_ADAPTER_CONFIRMED, &sys->d3d11Adapter);
++			sys->d3d11AdapterReported = TRUE;
++		}
++#endif
+ 		static volatile LONG confirmed = 0;
+ 		if (sys->requireD3D11VA && InterlockedCompareExchange(&confirmed, 1, 0) == 0)
+ 		{
+@@ -1467,7 +1482,9 @@
+ 	    (h264->hevc || h264->hevc444) ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
+ 	// The portable launcher scopes this switch to the validation child process.
+ 	const char* requireD3D11VA = getenv("SOULLINK_RDP_REQUIRE_D3D11VA");
+-	if (!h264->Compressor && requireD3D11VA && strcmp(requireD3D11VA, "1") == 0)
++	const char* forceSoftware = getenv("SOULLINK_RDP_FORCE_SOFTWARE");
++	const BOOL softwareOnly = !h264->Compressor && forceSoftware && strcmp(forceSoftware, "1") == 0;
++	if (!h264->Compressor && !softwareOnly && requireD3D11VA && strcmp(requireD3D11VA, "1") == 0)
+ 	{
+ #ifdef WITH_FFMPEG_HWACCEL
+ 		if (codecId != AV_CODEC_ID_H264)
+@@ -1483,7 +1500,7 @@
+ 		goto EXCEPTION;
+ #endif
+ 	}
+-	else if (!load_config(sys, h264->hwAccel > 0, h264->log))
++	else if (!softwareOnly && !load_config(sys, h264->hwAccel > 0, h264->log))
+ 		goto EXCEPTION;
+ #if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(58, 10, 100)
+ 	avcodec_register_all();
+@@ -1545,8 +1562,13 @@
+ 			enum AVHWDeviceType type = sys->type;
+ 			if (!sys->hwctx)
+ 			{
+-				int ret =
+-				    av_hwdevice_ctx_create(&sys->hwctx, type, get_hwctx_device(sys), nullptr, 0);
++				int ret;
++#if defined(_WIN32)
++				if (sys->requireD3D11VA)
++					ret = sl_create_d3d11_decoder(&sys->hwctx, &sys->d3d11Adapter);
++				else
++#endif
++					ret = av_hwdevice_ctx_create(&sys->hwctx, type, get_hwctx_device(sys), nullptr, 0);
+ 
+ 				if (ret < 0)
+ 				{
+--- /dev/null
++++ b/libfreerdp/codec/soullink_d3d11_adapter.h
+@@ -0,0 +1,221 @@
++#pragma once
++
++#include <libavutil/hwcontext_d3d11va.h>
++
++#include "soullink_d3d11_topology.h"
++
++typedef enum
++{
++	SL_ADAPTER_AUTOMATIC,
++	SL_ADAPTER_PREFERRED,
++	SL_ADAPTER_PREFERRED_MISSING,
++	SL_ADAPTER_PREFERRED_UNAVAILABLE,
++	SL_ADAPTER_DEFAULT_FAILED
++} sl_adapter_outcome;
++
++typedef enum
++{
++	SL_ADAPTER_CONFIRMED,
++	SL_ADAPTER_FAILED
++} sl_adapter_status;
++
++typedef struct
++{
++	sl_adapter_kind preference;
++	sl_adapter_kind actual;
++	sl_adapter_outcome outcome;
++	DXGI_ADAPTER_DESC1 description;
++} sl_d3d11_adapter;
++
++static bool sl_describe_d3d11_device(AVBufferRef* ref, DXGI_ADAPTER_DESC1* description)
++{
++	const AVHWDeviceContext* device = (const AVHWDeviceContext*)ref->data;
++	const AVD3D11VADeviceContext* d3d11 = (const AVD3D11VADeviceContext*)device->hwctx;
++	IDXGIDevice* dxgi = nullptr;
++	IDXGIAdapter* adapter = nullptr;
++	IDXGIAdapter1* extended = nullptr;
++	bool described = false;
++	if (d3d11 && d3d11->device &&
++	    SUCCEEDED(ID3D11Device_QueryInterface(d3d11->device, &SL_IID_DXGIDevice, (void**)&dxgi)) &&
++	    SUCCEEDED(IDXGIDevice_GetAdapter(dxgi, &adapter)) &&
++	    SUCCEEDED(IDXGIAdapter_QueryInterface(adapter, &SL_IID_DXGIAdapter1, (void**)&extended)))
++		described = SUCCEEDED(IDXGIAdapter1_GetDesc1(extended, description));
++	if (extended)
++		IDXGIAdapter1_Release(extended);
++	if (adapter)
++		IDXGIAdapter_Release(adapter);
++	if (dxgi)
++		IDXGIDevice_Release(dxgi);
++	return described;
++}
++
++static bool sl_same_luid(LUID left, LUID right)
++{
++	return left.LowPart == right.LowPart && left.HighPart == right.HighPart;
++}
++
++static void sl_report_adapter(sl_adapter_status status, const sl_d3d11_adapter* selection)
++{
++	static const char* const modes[] = { "automatic", "integrated", "discrete", "software" };
++	static const char* const actual[] = { "unknown", "integrated", "discrete", "software" };
++	static const char* const outcomes[] = { "automatic", "preferred", "preferred_missing",
++		                                   "preferred_unavailable", "default_failed" };
++	static const char* const stages[] = { "confirmed", "failed" };
++	static SRWLOCK lock = SRWLOCK_INIT;
++	static struct
++	{
++		sl_adapter_kind preference;
++		sl_adapter_status status;
++		sl_adapter_outcome outcome;
++		LUID luid;
++	} seen[8];
++	static size_t count = 0;
++	const LUID luid = selection->description.AdapterLuid;
++	AcquireSRWLockExclusive(&lock);
++	for (size_t index = 0; index < count; ++index)
++	{
++		if (seen[index].preference == selection->preference && seen[index].status == status &&
++		    seen[index].outcome == selection->outcome && sl_same_luid(seen[index].luid, luid))
++		{
++			ReleaseSRWLockExclusive(&lock);
++			return;
++		}
++	}
++	if (count == ARRAYSIZE(seen))
++	{
++		ReleaseSRWLockExclusive(&lock);
++		return;
++	}
++	seen[count].preference = selection->preference;
++	seen[count].status = status;
++	seen[count].outcome = selection->outcome;
++	seen[count++].luid = luid;
++	ReleaseSRWLockExclusive(&lock);
++
++	/* Hex encodes the known bounded UTF-16 device name as UTF-8 for the stderr
++	 * protocol. No user data, path, or command line is emitted. */
++	char name[384] = { 0 };
++	const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, selection->description.Description,
++	                                     -1, name, sizeof(name), nullptr, nullptr);
++	char hex[sizeof(name) * 2] = "-";
++	static const char digits[] = "0123456789ABCDEF";
++	if (size > 1)
++	{
++		for (int index = 0; index < size - 1; ++index)
++		{
++			unsigned char byte = (unsigned char)name[index];
++			hex[2 * index] = digits[byte >> 4];
++			hex[2 * index + 1] = digits[byte & 0xf];
++		}
++		hex[2 * (size - 1)] = '\0';
++	}
++	fprintf(stderr,
++	        "SOULLINK_RDP_D3D11_ADAPTER status=%s requested=%s outcome=%s actual=%s "
++	        "vendor=%08" PRIX32 " device=%08" PRIX32 " name=%s\n",
++	        stages[status], modes[selection->preference], outcomes[selection->outcome],
++	        actual[selection->actual], (UINT32)selection->description.VendorId,
++	        (UINT32)selection->description.DeviceId, hex);
++	fflush(stderr);
++}
++
++
++typedef struct
++{
++	AVBufferRef** ref;
++	sl_d3d11_adapter* selection;
++} sl_selected_device;
++
++static void sl_release_d3d11_library(AVHWDeviceContext* context)
++{
++	if (context->user_opaque)
++		FreeLibrary((HMODULE)context->user_opaque);
++}
++
++static bool sl_use_preferred_device(ID3D11Device* device, sl_adapter_kind kind,
++                                    const DXGI_ADAPTER_DESC1* description, void* context)
++{
++	sl_selected_device* chosen = context;
++	AVBufferRef* ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
++	if (!ref)
++		return false;
++
++	/* FFmpeg owns its own device reference. The enumerator releases the caller's. */
++	AVHWDeviceContext* hw = (AVHWDeviceContext*)ref->data;
++	hw->user_opaque = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++	hw->free = sl_release_d3d11_library;
++	if (!hw->user_opaque)
++	{
++		av_buffer_unref(&ref);
++		return false;
++	}
++	AVD3D11VADeviceContext* d3d11 = (AVD3D11VADeviceContext*)hw->hwctx;
++	ID3D11Device_AddRef(device);
++	d3d11->device = device;
++
++	static const GUID multithread_id = { 0x9b7e4e00, 0x342c, 0x4106,
++		                                 { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 } };
++	ID3D10Multithread* multithread = nullptr;
++	if (SUCCEEDED(ID3D11Device_QueryInterface(device, &multithread_id, (void**)&multithread)))
++	{
++		ID3D10Multithread_SetMultithreadProtected(multithread, TRUE);
++		ID3D10Multithread_Release(multithread);
++	}
++	DXGI_ADAPTER_DESC1 actual = { 0 };
++	if (av_hwdevice_ctx_init(ref) < 0 || !sl_describe_d3d11_device(ref, &actual) ||
++	    !sl_same_luid(description->AdapterLuid, actual.AdapterLuid) ||
++	    (actual.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
++	{
++		av_buffer_unref(&ref);
++		return false;
++	}
++
++	chosen->selection->actual = kind;
++	chosen->selection->description = actual;
++	chosen->selection->outcome = SL_ADAPTER_PREFERRED;
++	*chosen->ref = ref;
++	return true;
++}
++
++static int sl_create_d3d11_decoder(AVBufferRef** ref, sl_d3d11_adapter* selection)
++{
++	const char* preferred = getenv("SOULLINK_RDP_D3D11_ADAPTER_PREFERENCE");
++	if (preferred && strcmp(preferred, "integrated") == 0)
++		selection->preference = SL_ADAPTER_INTEGRATED;
++	else if (preferred && strcmp(preferred, "discrete") == 0)
++		selection->preference = SL_ADAPTER_DISCRETE;
++
++	sl_adapter_topology_state topology = { 0 };
++	sl_open_adapter_topology(&topology);
++	int result = 0;
++	if (selection->preference == SL_ADAPTER_UNKNOWN)
++	{
++		result = av_hwdevice_ctx_create(ref, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0);
++		if (result >= 0 && sl_describe_d3d11_device(*ref, &selection->description))
++		{
++			selection->actual = sl_adapter_topology(topology.dxcore, &selection->description);
++			if (selection->actual == SL_ADAPTER_SOFTWARE)
++			{
++				av_buffer_unref(ref);
++				result = AVERROR(ENODEV);
++			}
++		}
++		if (result < 0)
++			selection->outcome = SL_ADAPTER_DEFAULT_FAILED;
++	}
++	else
++	{
++		sl_selected_device chosen = { ref, selection };
++		bool matching_adapter_found = false;
++		if (!sl_visit_h264_adapters(&topology, selection->preference, sl_use_preferred_device, &chosen,
++		                           &matching_adapter_found))
++		{
++			selection->outcome = matching_adapter_found ? SL_ADAPTER_PREFERRED_UNAVAILABLE
++			                                           : SL_ADAPTER_PREFERRED_MISSING;
++			result = AVERROR(ENODEV);
++		}
++	}
++	sl_close_adapter_topology(&topology);
++	if (result < 0)
++		sl_report_adapter(SL_ADAPTER_FAILED, selection);
++	return result;
++}
+--- /dev/null
++++ b/libfreerdp/codec/soullink_d3d11_topology.h
+@@ -0,0 +1,211 @@
++#pragma once
++
++#include <d3d11.h>
++#include <d3d10.h>
++#include <dxgi.h>
++
++/* The C toolchain does not ship DXCore's C++ header. These are the initial
++ * IUnknown-derived vtable entries from Microsoft's public DXCore interface.
++ * Load DXCore at runtime so Windows without it can still use its default GPU. */
++typedef struct sl_dxcore_factory sl_dxcore_factory;
++typedef struct sl_dxcore_adapter sl_dxcore_adapter;
++typedef struct
++{
++	HRESULT(STDMETHODCALLTYPE* QueryInterface)(sl_dxcore_factory*, REFIID, void**);
++	ULONG(STDMETHODCALLTYPE* AddRef)(sl_dxcore_factory*);
++	ULONG(STDMETHODCALLTYPE* Release)(sl_dxcore_factory*);
++	HRESULT(STDMETHODCALLTYPE* CreateAdapterList)(sl_dxcore_factory*, UINT32, const GUID*, REFIID, void**);
++	HRESULT(STDMETHODCALLTYPE* GetAdapterByLuid)(sl_dxcore_factory*, const LUID*, REFIID, void**);
++} sl_dxcore_factory_vtable;
++struct sl_dxcore_factory
++{
++	const sl_dxcore_factory_vtable* lpVtbl;
++};
++typedef struct
++{
++	HRESULT(STDMETHODCALLTYPE* QueryInterface)(sl_dxcore_adapter*, REFIID, void**);
++	ULONG(STDMETHODCALLTYPE* AddRef)(sl_dxcore_adapter*);
++	ULONG(STDMETHODCALLTYPE* Release)(sl_dxcore_adapter*);
++	bool(STDMETHODCALLTYPE* IsValid)(sl_dxcore_adapter*);
++	bool(STDMETHODCALLTYPE* IsAttributeSupported)(sl_dxcore_adapter*, REFGUID);
++	bool(STDMETHODCALLTYPE* IsPropertySupported)(sl_dxcore_adapter*, UINT32);
++	HRESULT(STDMETHODCALLTYPE* GetProperty)(sl_dxcore_adapter*, UINT32, size_t, void*);
++} sl_dxcore_adapter_vtable;
++struct sl_dxcore_adapter
++{
++	const sl_dxcore_adapter_vtable* lpVtbl;
++};
++
++static const GUID SL_IID_DXCoreFactory = { 0x78ee5945, 0xc36e, 0x4b13,
++	                                      { 0xa6, 0x69, 0x00, 0x5d, 0xd1, 0x1c, 0x0f, 0x06 } };
++static const GUID SL_IID_DXCoreAdapter = { 0xf0db4c7f, 0xfe5a, 0x42a2,
++	                                      { 0xbd, 0x62, 0xf2, 0xa6, 0xcf, 0x6f, 0xc8, 0x3e } };
++static const GUID SL_IID_DXGIFactory1 = { 0x770aae78, 0xf26f, 0x4dba,
++	                                     { 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 } };
++static const GUID SL_IID_DXGIDevice = { 0x54ec77fa, 0x1377, 0x44e6,
++	                                   { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };
++static const GUID SL_IID_DXGIAdapter1 = { 0x29038f61, 0x3839, 0x4626,
++	                                     { 0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05 } };
++enum { SL_DXCORE_IS_HARDWARE = 11, SL_DXCORE_IS_INTEGRATED = 12 };
++
++typedef enum
++{
++	SL_ADAPTER_UNKNOWN,
++	SL_ADAPTER_INTEGRATED,
++	SL_ADAPTER_DISCRETE,
++	SL_ADAPTER_SOFTWARE
++} sl_adapter_kind;
++
++static HRESULT sl_create_factory(HMODULE library, const char* symbol, REFIID iid, void** result)
++{
++	typedef HRESULT(WINAPI* factory_fn)(REFIID, void**);
++	if (!library)
++		return E_NOINTERFACE;
++	/* The Windows loader uses FARPROC as its generic function-pointer type. */
++	factory_fn create = (factory_fn)(void*)GetProcAddress(library, symbol);
++	return create ? create(iid, result) : E_NOINTERFACE;
++}
++
++static sl_adapter_kind sl_adapter_topology(sl_dxcore_factory* factory, const DXGI_ADAPTER_DESC1* description)
++{
++	if (description->Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
++		return SL_ADAPTER_SOFTWARE;
++	if (!factory)
++		return SL_ADAPTER_UNKNOWN;
++
++	sl_dxcore_adapter* adapter = nullptr;
++	HRESULT result = factory->lpVtbl->GetAdapterByLuid(factory, &description->AdapterLuid,
++	                                                   &SL_IID_DXCoreAdapter, (void**)&adapter);
++	if (FAILED(result) || !adapter)
++		return SL_ADAPTER_UNKNOWN;
++	sl_adapter_kind kind = SL_ADAPTER_UNKNOWN;
++	bool hardware = false;
++	bool integrated = false;
++	if (adapter->lpVtbl->IsValid(adapter) &&
++	    adapter->lpVtbl->IsPropertySupported(adapter, SL_DXCORE_IS_HARDWARE) &&
++	    SUCCEEDED(adapter->lpVtbl->GetProperty(adapter, SL_DXCORE_IS_HARDWARE, sizeof(hardware), &hardware)))
++	{
++		if (!hardware)
++			kind = SL_ADAPTER_SOFTWARE;
++		else if (adapter->lpVtbl->IsPropertySupported(adapter, SL_DXCORE_IS_INTEGRATED) &&
++		         SUCCEEDED(adapter->lpVtbl->GetProperty(adapter, SL_DXCORE_IS_INTEGRATED,
++		                                                sizeof(integrated), &integrated)))
++			kind = integrated ? SL_ADAPTER_INTEGRATED : SL_ADAPTER_DISCRETE;
++	}
++	adapter->lpVtbl->Release(adapter);
++	return kind;
++}
++
++
++typedef struct
++{
++	HMODULE dxcore_library;
++	HMODULE dxgi_library;
++	HMODULE d3d_library;
++	sl_dxcore_factory* dxcore;
++	IDXGIFactory1* dxgi;
++	PFN_D3D11_CREATE_DEVICE create_d3d;
++} sl_adapter_topology_state;
++
++static void sl_open_adapter_topology(sl_adapter_topology_state* state)
++{
++	state->dxcore_library = LoadLibraryExW(L"dxcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++	sl_create_factory(state->dxcore_library, "DXCoreCreateAdapterFactory", &SL_IID_DXCoreFactory,
++	                  (void**)&state->dxcore);
++	state->dxgi_library = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++	sl_create_factory(state->dxgi_library, "CreateDXGIFactory1", &SL_IID_DXGIFactory1, (void**)&state->dxgi);
++	state->d3d_library = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++	if (state->d3d_library)
++		state->create_d3d = (PFN_D3D11_CREATE_DEVICE)(void*)GetProcAddress(state->d3d_library, "D3D11CreateDevice");
++}
++
++static void sl_close_adapter_topology(sl_adapter_topology_state* state)
++{
++	if (state->dxgi)
++		IDXGIFactory1_Release(state->dxgi);
++	if (state->dxcore)
++		state->dxcore->lpVtbl->Release(state->dxcore);
++	if (state->d3d_library)
++		FreeLibrary(state->d3d_library);
++	if (state->dxgi_library)
++		FreeLibrary(state->dxgi_library);
++	if (state->dxcore_library)
++		FreeLibrary(state->dxcore_library);
++}
++
++static bool sl_device_supports_h264(ID3D11Device* device)
++{
++	static const GUID video_device_id = { 0x10ec4d5b, 0x975a, 0x4689,
++		                                  { 0xb9, 0xe4, 0xd0, 0xaa, 0xc3, 0x0f, 0xe3, 0x33 } };
++	/* H.264 profiles accepted by FFmpeg's D3D11VA/DXVA2 decoder. */
++	static const GUID h264_profiles[] = {
++		{ 0x1b81be68, 0xa0c7, 0x11d3, { 0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5 } },
++		{ 0x1b81be69, 0xa0c7, 0x11d3, { 0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5 } }
++	};
++	ID3D11VideoDevice* video = nullptr;
++	if (FAILED(ID3D11Device_QueryInterface(device, &video_device_id, (void**)&video)) || !video)
++		return false;
++	bool supported = false;
++	for (size_t profile = 0; profile < sizeof(h264_profiles) / sizeof(h264_profiles[0]) && !supported; ++profile)
++	{
++		BOOL nv12 = FALSE;
++		if (FAILED(ID3D11VideoDevice_CheckVideoDecoderFormat(video, &h264_profiles[profile], DXGI_FORMAT_NV12, &nv12))
++		    || !nv12)
++			continue;
++		const D3D11_VIDEO_DECODER_DESC description = { h264_profiles[profile], 128, 128, DXGI_FORMAT_NV12 };
++		UINT total = 0;
++		if (FAILED(ID3D11VideoDevice_GetVideoDecoderConfigCount(video, &description, &total)))
++			continue;
++		for (UINT index = 0; index < total && !supported; ++index)
++		{
++			D3D11_VIDEO_DECODER_CONFIG config = { 0 };
++			if (FAILED(ID3D11VideoDevice_GetVideoDecoderConfig(video, &description, index, &config)) ||
++			    (config.ConfigBitstreamRaw != 1 && config.ConfigBitstreamRaw != 2))
++				continue;
++			ID3D11VideoDecoder* decoder = nullptr;
++			supported = SUCCEEDED(ID3D11VideoDevice_CreateVideoDecoder(video, &description, &config, &decoder))
++			            && decoder != nullptr;
++			if (decoder)
++				ID3D11VideoDecoder_Release(decoder);
++		}
++	}
++	ID3D11VideoDevice_Release(video);
++	return supported;
++}
++
++typedef bool (*sl_accept_adapter)(ID3D11Device* device, sl_adapter_kind kind,
++                                 const DXGI_ADAPTER_DESC1* description, void* context);
++
++static bool sl_visit_h264_adapters(const sl_adapter_topology_state* state, sl_adapter_kind preference,
++                                  sl_accept_adapter accept, void* context, bool* matching_adapter_found)
++{
++	if (!state->dxgi || !state->dxcore || !state->create_d3d)
++		return false;
++	for (UINT index = 0; ; ++index)
++	{
++		IDXGIAdapter1* adapter = nullptr;
++		if (FAILED(IDXGIFactory1_EnumAdapters1(state->dxgi, index, &adapter)) || !adapter)
++			break;
++		DXGI_ADAPTER_DESC1 description = { 0 };
++		sl_adapter_kind kind = SL_ADAPTER_UNKNOWN;
++		if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &description)))
++			kind = sl_adapter_topology(state->dxcore, &description);
++		ID3D11Device* device = nullptr;
++		if ((kind == SL_ADAPTER_INTEGRATED || kind == SL_ADAPTER_DISCRETE) &&
++		    (preference == SL_ADAPTER_UNKNOWN || kind == preference))
++		{
++			*matching_adapter_found = true;
++			state->create_d3d((IDXGIAdapter*)adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
++			                  D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
++			                  &device, nullptr, nullptr);
++		}
++		IDXGIAdapter1_Release(adapter);
++		if (!device)
++			continue;
++		bool done = sl_device_supports_h264(device) && accept(device, kind, &description, context);
++		ID3D11Device_Release(device);
++		if (done)
++			return true;
++	}
++	return false;
++}

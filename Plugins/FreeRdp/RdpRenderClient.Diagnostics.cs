@@ -43,7 +43,7 @@ internal sealed partial class RdpRenderClient
         else ApplicationLog.WriteCritical("RDP", message, _sessionName);
     }
 
-    private void RecordViewportClick()
+    private void RecordViewportClick(long forwardedAt)
     {
         long now = Environment.TickCount64;
         if (_lastViewportClickLoggedAt != 0 && now - _lastViewportClickLoggedAt < 5000) return;
@@ -52,7 +52,7 @@ internal sealed partial class RdpRenderClient
         var metrics = ReadRenderMetrics();
         string decode = HardwareDecodeConfirmed ? "D3D11VA 已确认" : HardwareDecodeRequested ? "硬解待确认" : "未启用硬解";
         ApplicationLog.Write("RDP", $"FreeRDP 视口请求接管 · 模式 {CurrentMode} · 状态 {EffectiveState} · 配置降帧 {_reducedFrameRate} fps · " +
-            $"解码 {decode} · 已收 {metrics.ReceivedFrames} · 已提交 {metrics.PresentedFrames}", _sessionName);
+            $"解码 {decode} · 已收 {metrics.ReceivedFrames} · 已提交 {metrics.PresentedFrames} · 视口转发 tick {forwardedAt}", _sessionName);
     }
 
     private void RecordMaskRemovalDelay(int state, RdpRemoteMaskSession.Status mask)

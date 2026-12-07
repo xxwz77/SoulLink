@@ -1,0 +1,972 @@
+--- a/libfreerdp/gdi/soullink_avc444.c
++++ b/libfreerdp/gdi/soullink_avc444.c
+@@ -19,6 +19,8 @@
+ static const GUID sl_iid_device1 = { 0xa04bfb29, 0x08ef, 0x43d6, { 0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86 } };
+ static const GUID sl_iid_texture2d = { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
+ static const GUID sl_iid_multithread = { 0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 } };
++
++enum { SL_MAX_PENDING_RECTS = 24 };
+ 
+ struct sl_canvas
+ {
+@@ -33,6 +35,10 @@
+ 	ID3D11Texture2D* shared;
+ 	ID3D11Texture2D* cpuBgra;
+ 	ID3D11Texture2D* cpuPacked;
++	ID3D11Texture2D* displayedTarget;
++	RECTANGLE_16 pending[SL_MAX_PENDING_RECTS];
++	UINT pendingCount;
++	BOOL pendingFull;
+ 	IDXGIKeyedMutex* writeMutex;
+ 	IDXGIKeyedMutex* readMutex;
+ 	ID3D11ShaderResourceView* planes[2];
+@@ -227,6 +233,7 @@
+ 	SL_RELEASE(c->planes[0]);
+ 	SL_RELEASE(c->readMutex);
+ 	SL_RELEASE(c->writeMutex);
++	SL_RELEASE(c->displayedTarget);
+ 	SL_RELEASE(c->cpuPacked);
+ 	SL_RELEASE(c->cpuBgra);
+ 	SL_RELEASE(c->shared);
+@@ -241,14 +248,125 @@
+ 	free(c);
+ }
+ 
+-static BOOL sl_execute(sl_canvas* c)
+-{
++static UINT64 sl_area(const RECTANGLE_16* rect)
++{
++	return (UINT64)(rect->right - rect->left) * (rect->bottom - rect->top);
++}
++
++static RECTANGLE_16 sl_union(RECTANGLE_16 a, RECTANGLE_16 b)
++{
++	return (RECTANGLE_16){ MIN(a.left, b.left), MIN(a.top, b.top),
++	                      MAX(a.right, b.right), MAX(a.bottom, b.bottom) };
++}
++
++static BOOL sl_overlap(RECTANGLE_16 a, RECTANGLE_16 b)
++{
++	return a.left <= b.right && b.left <= a.right && a.top <= b.bottom && b.top <= a.bottom;
++}
++
++static void sl_pending(sl_canvas* c, RECTANGLE_16 rect)
++{
++	if (!c->displayedTarget || c->pendingFull) return;
++	// A bounding rectangle may include already-correct pixels from the authoritative texture.
++	// Recheck after each merge as the expanded rectangle can touch an earlier entry.
++	for (UINT i = 0; i < c->pendingCount;)
++	{
++		if (!sl_overlap(rect, c->pending[i]))
++		{
++			i++;
++			continue;
++		}
++		rect = sl_union(rect, c->pending[i]);
++		c->pending[i] = c->pending[--c->pendingCount];
++		i = 0;
++	}
++	if (c->pendingCount == SL_MAX_PENDING_RECTS)
++	{
++		c->pendingFull = TRUE;
++		return;
++	}
++	c->pending[c->pendingCount++] = rect;
++}
++
++static BOOL sl_wait(IDXGIKeyedMutex* mutex, BOOL write, enum sl_gpu_lane lane)
++{
++	if (!mutex) return TRUE;
++	LARGE_INTEGER frequency = { 0 };
++	LARGE_INTEGER start = { 0 }, stop = { 0 };
++	const BOOL timed = QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&start);
++	sl_gpu_stage(lane, SL_STEP_KEYED_WAIT);
++	const HRESULT result = IDXGIKeyedMutex_AcquireSync(mutex, 0, 30);
++	const BOOL finished = timed && QueryPerformanceCounter(&stop);
++	sl_gpu_add_counter(write ? SL_MUTEX_WRITE : SL_MUTEX_READ, 1);
++	if (finished && frequency.QuadPart > 0 && stop.QuadPart >= start.QuadPart)
++	{
++		const UINT64 us = (UINT64)(stop.QuadPart - start.QuadPart) * 1000000 / (UINT64)frequency.QuadPart;
++		sl_gpu_add_counter(SL_MUTEX_US, us);
++		sl_gpu_max_counter(SL_MUTEX_MAX_US, us);
++		const enum sl_counter bucket = us < 100 ? SL_MUTEX_LT_100_US : us < 1000 ? SL_MUTEX_LT_1_MS :
++		                               us < 4000 ? SL_MUTEX_LT_4_MS : us < 16000 ? SL_MUTEX_LT_16_MS : SL_MUTEX_GE_16_MS;
++		sl_gpu_add_counter(bucket, 1);
++	}
++	if (result == WAIT_TIMEOUT)
++		sl_gpu_add_counter(SL_MUTEX_TIMEOUT, 1);
++	else if (result != S_OK)
++		sl_gpu_add_counter(SL_MUTEX_ERROR, 1);
++	return result == S_OK;
++}
++
++static BOOL sl_unlock(IDXGIKeyedMutex* mutex, enum sl_gpu_lane lane)
++{
++	if (!mutex) return TRUE;
++	sl_gpu_stage(lane, SL_STEP_KEYED_RELEASE);
++	return SUCCEEDED(IDXGIKeyedMutex_ReleaseSync(mutex, 0));
++}
++
++static BOOL sl_execute(sl_canvas* c, BOOL composing)
++{
++	sl_gpu_stage(SL_LANE_DECODE, composing ? SL_STEP_COMPOSE_COMMAND_LIST : SL_STEP_NV12_COMMAND_LIST);
+ 	ID3D11CommandList* list = NULL;
+ 	if (FAILED(ID3D11DeviceContext_FinishCommandList(c->commands, FALSE, &list)))
+ 		return FALSE;
++	sl_gpu_stage(SL_LANE_DECODE, composing ? SL_STEP_COMPOSE_EXECUTE : SL_STEP_NV12_EXECUTE);
+ 	ID3D11DeviceContext_ExecuteCommandList(c->immediate, list, TRUE);
+ 	SL_RELEASE(list);
+ 	return SUCCEEDED(ID3D11Device_GetDeviceRemovedReason(c->decoder));
++}
++
++static void sl_copy_nv12_box(sl_canvas* c, ID3D11Texture2D* input, UINT slice,
++                              UINT left, UINT top, UINT right, UINT bottom)
++{
++	const D3D11_BOX box = { left, top, 0, right, bottom, 1 };
++	ID3D11DeviceContext_CopySubresourceRegion(c->commands, (ID3D11Resource*)c->nv12,
++	                                         0, left, top, 0, (ID3D11Resource*)input, slice, &box);
++}
++
++static UINT64 sl_copy_nv12(sl_canvas* c, ID3D11Texture2D* input, UINT slice,
++                           RECTANGLE_16 bounds, BOOL auxiliary, BOOL* partial)
++{
++	const UINT64 fullPixels = (UINT64)c->codedWidth * c->codedHeight;
++	const UINT64 pixels = sl_area(&bounds);
++	//	The decoder yields a D3D11_BIND_DECODER array. D3D11 disallows creating SRVs for
++	//	these arrays, so sample the shader-resource texture after copying the actual slice.
++	const UINT half = c->codedWidth / 2;
++	if (!pixels || pixels * 2 >= fullPixels || (auxiliary && (half & 1)))
++	{
++		*partial = FALSE;
++		ID3D11DeviceContext_CopySubresourceRegion(c->commands, (ID3D11Resource*)c->nv12, 0, 0, 0, 0,
++		                                         (ID3D11Resource*)input, slice, NULL);
++		return fullPixels * 3 / 2;
++	}
++	*partial = TRUE;
++	if (!auxiliary)
++		sl_copy_nv12_box(c, input, slice, bounds.left, bounds.top, bounds.right, bounds.bottom);
++	else
++	{
++		// The AVC444v2 auxiliary half-width luma strips contain U and V. Their
++		// corresponding NV12 chroma texels use the same halved x range in luma coordinates.
++		sl_copy_nv12_box(c, input, slice, bounds.left/2, bounds.top, bounds.right/2, bounds.bottom);
++		sl_copy_nv12_box(c, input, slice, bounds.left/2 + half, bounds.top, bounds.right/2 + half, bounds.bottom);
++	}
++	return pixels * 3 / 2;
+ }
+ 
+ BOOL sl_canvas_ingest(sl_canvas* c, ID3D11Texture2D* input, UINT slice,
+@@ -261,19 +379,25 @@
+ 	SL_RELEASE(owner);
+ 	ID3D11Texture2D_GetDesc(input, &desc);
+ 	if (!same || slice >= desc.ArraySize || desc.Format != DXGI_FORMAT_NV12 ||
+-	    desc.Width != c->codedWidth || desc.Height != c->codedHeight || desc.MipLevels != 1)
+-		return FALSE;
++	    desc.Width != c->codedWidth || desc.Height != c->codedHeight || desc.MipLevels != 1 ||
++	    !rectangles || !count)
++		return FALSE;
++	RECTANGLE_16 bounds = rectangles[0];
+ 	for (UINT32 i = 0; i < count; i++)
+ 	{
+ 		const RECTANGLE_16* r = &rectangles[i];
+ 		if (((r->left | r->right) & 3) || ((r->top | r->bottom) & 1) ||
+ 		    r->left >= r->right || r->top >= r->bottom || r->right > c->width || r->bottom > c->height)
+ 			return FALSE;
+-	}
+-
++		bounds = sl_union(bounds, *r);
++	}
++
++	if (desc.ArraySize > 1 && (desc.BindFlags & D3D11_BIND_DECODER))
++		sl_gpu_add_counter(SL_NV12_DECODER_ARRAY, 1);
++	BOOL partial = FALSE;
++	sl_gpu_stage(SL_LANE_DECODE, SL_STEP_NV12_RECORD);
++	const UINT64 bytes = sl_copy_nv12(c, input, slice, bounds, auxiliary, &partial);
+ 	ID3D11DeviceContext* ctx = c->commands;
+-	ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource*)c->nv12, 0, 0, 0, 0,
+-	                                         (ID3D11Resource*)input, slice, NULL);
+ 	ID3D11DeviceContext_CSSetShader(ctx, c->combine, NULL, 0);
+ 	ID3D11DeviceContext_CSSetShaderResources(ctx, 0, 2, c->planes);
+ 	ID3D11DeviceContext_CSSetConstantBuffers(ctx, 0, 1, &c->constants);
+@@ -286,14 +410,21 @@
+ 		ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource*)c->constants, 0, NULL, &parameters, 0, 0);
+ 		ID3D11DeviceContext_Dispatch(ctx, (r->right-r->left+15)/16, (r->bottom-r->top+7)/8, 1);
+ 	}
+-	return sl_execute(c);
++	const BOOL submitted = sl_execute(c, FALSE);
++	if (submitted)
++	{
++		sl_gpu_add_counter(partial ? SL_NV12_PARTIAL : SL_NV12_FULL, 1);
++		sl_gpu_add_counter(SL_NV12_BYTES, bytes);
++	}
++	return submitted;
+ }
+ 
+ BOOL sl_canvas_publish_many(sl_canvas* c, const RECTANGLE_16* first, UINT32 firstCount,
+                            const RECTANGLE_16* second, UINT32 secondCount)
+ {
+-	if (c->writeMutex && IDXGIKeyedMutex_AcquireSync(c->writeMutex, 0, 30) != S_OK)
+-		return FALSE;
++	if (!sl_wait(c->writeMutex, TRUE, SL_LANE_DECODE))
++		return FALSE;
++	sl_gpu_stage(SL_LANE_DECODE, SL_STEP_COMPOSE_RECORD);
+ 	ID3D11DeviceContext* ctx = c->commands;
+ 	D3D11_VIEWPORT viewport = { 0, 0, (float)c->width, (float)c->height, 0, 1 };
+ 	ID3D11DeviceContext_RSSetState(ctx, c->scissor);
+@@ -313,9 +444,12 @@
+ 			ID3D11DeviceContext_RSSetScissorRects(ctx, 1, &rect);
+ 			ID3D11DeviceContext_Draw(ctx, 3, 0);
+ 		}
+-	BOOL ok = sl_execute(c);
+-	if (c->writeMutex && FAILED(IDXGIKeyedMutex_ReleaseSync(c->writeMutex, 0)))
++	BOOL ok = sl_execute(c, TRUE);
++	if (!sl_unlock(c->writeMutex, SL_LANE_DECODE))
+ 		ok = FALSE;
++	if (ok)
++		for (size_t set = 0; set < 2; set++)
++			for (UINT32 i = 0; i < counts[set]; i++) sl_pending(c, sets[set][i]);
+ 	return ok;
+ }
+ 
+@@ -336,18 +470,50 @@
+ 	    desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.MipLevels != 1 ||
+ 	    desc.ArraySize != 1 || desc.SampleDesc.Count != 1)
+ 		return FALSE;
+-	if (c->readMutex && IDXGIKeyedMutex_AcquireSync(c->readMutex, 0, 30) != S_OK)
+-		return FALSE;
+-	ID3D11DeviceContext_CopyResource(c->renderImmediate, (ID3D11Resource*)destination,
+-	                                 (ID3D11Resource*)(c->shared ? c->shared : c->bgra));
+-	if (c->readMutex && FAILED(IDXGIKeyedMutex_ReleaseSync(c->readMutex, 0)))
+-		return FALSE;
+-	return SUCCEEDED(ID3D11Device_GetDeviceRemovedReason(c->renderer));
++	const UINT64 totalPixels = (UINT64)c->width * c->height;
++	UINT64 pendingPixels = 0;
++	for (UINT i = 0; i < c->pendingCount; i++) pendingPixels += sl_area(&c->pending[i]);
++	const BOOL full = c->displayedTarget != destination || c->pendingFull || pendingPixels * 4 >= totalPixels * 3;
++	if (!full && !c->pendingCount)
++	{
++		sl_gpu_add_counter(SL_PRESENT_NOOP, 1);
++		return TRUE;
++	}
++	if (!sl_wait(c->readMutex, FALSE, SL_LANE_PRESENT)) return FALSE;
++	sl_gpu_stage(SL_LANE_PRESENT, SL_STEP_BGRA_COPY);
++	ID3D11Resource* output = (ID3D11Resource*)destination;
++	ID3D11Resource* rgb = (ID3D11Resource*)(c->shared ? c->shared : c->bgra);
++	if (full)
++		ID3D11DeviceContext_CopyResource(c->renderImmediate, output, rgb);
++	else
++		for (UINT i = 0; i < c->pendingCount; i++)
++		{
++			const RECTANGLE_16* r = &c->pending[i];
++			const D3D11_BOX box = { r->left, r->top, 0, r->right, r->bottom, 1 };
++			ID3D11DeviceContext_CopySubresourceRegion(c->renderImmediate, output, 0,
++			                                         r->left, r->top, 0, rgb, 0, &box);
++		}
++	if (!sl_unlock(c->readMutex, SL_LANE_PRESENT) ||
++	    FAILED(ID3D11Device_GetDeviceRemovedReason(c->renderer)))
++		return FALSE;
++	if (c->displayedTarget != destination)
++	{
++		SL_RELEASE(c->displayedTarget);
++		ID3D11Texture2D_AddRef(destination);
++		c->displayedTarget = destination;
++	}
++	c->pendingCount = 0;
++	c->pendingFull = FALSE;
++	sl_gpu_add_counter(SL_DISPLAY_COPY, 1);
++	sl_gpu_add_counter(full ? SL_PRESENT_FULL : SL_PRESENT_PARTIAL, 1);
++	sl_gpu_add_counter(SL_PRESENT_BYTES, (full ? totalPixels : pendingPixels) * 4);
++	return TRUE;
+ }
+ 
+ static BOOL sl_map(sl_canvas* c, ID3D11Texture2D* source, ID3D11Texture2D** staging,
+-                   DXGI_FORMAT format, D3D11_MAPPED_SUBRESOURCE* mapped)
+-{
++                   DXGI_FORMAT format, D3D11_MAPPED_SUBRESOURCE* mapped, enum sl_gpu_lane lane)
++{
++	sl_gpu_stage(lane, SL_STEP_MAP_READ);
+ 	if (!*staging && !sl_texture(c->decoder, c->width, c->height, format, 0, 0, TRUE, staging))
+ 		return FALSE;
+ 	ID3D11DeviceContext_CopyResource(c->immediate, (ID3D11Resource*)*staging, (ID3D11Resource*)source);
+@@ -355,13 +521,12 @@
+ 	                                        D3D11_MAP_READ, 0, mapped));
+ }
+ 
+-BOOL sl_canvas_read_bgra(sl_canvas* c, BYTE* output, UINT32 step)
+-{
+-	if (!output || step < c->width * 4 ||
+-	    (c->writeMutex && IDXGIKeyedMutex_AcquireSync(c->writeMutex, 0, 30) != S_OK))
++BOOL sl_canvas_read_bgra(sl_canvas* c, BYTE* output, UINT32 step, enum sl_gpu_lane lane)
++{
++	if (!output || step < c->width * 4 || !sl_wait(c->writeMutex, TRUE, lane))
+ 		return FALSE;
+ 	D3D11_MAPPED_SUBRESOURCE mapped = { 0 };
+-	BOOL ok = sl_map(c, c->bgra, &c->cpuBgra, DXGI_FORMAT_B8G8R8A8_UNORM, &mapped);
++	BOOL ok = sl_map(c, c->bgra, &c->cpuBgra, DXGI_FORMAT_B8G8R8A8_UNORM, &mapped, lane);
+ 	if (ok)
+ 	{
+ 		for (UINT y = 0; y < c->height; y++)
+@@ -369,7 +534,7 @@
+ 			       c->width * 4);
+ 		ID3D11DeviceContext_Unmap(c->immediate, (ID3D11Resource*)c->cpuBgra, 0);
+ 	}
+-	if (c->writeMutex && FAILED(IDXGIKeyedMutex_ReleaseSync(c->writeMutex, 0)))
++	if (!sl_unlock(c->writeMutex, lane))
+ 		ok = FALSE;
+ 	return ok;
+ }
+@@ -380,7 +545,7 @@
+ 		if (!planes[i] || steps[i] < c->width)
+ 			return FALSE;
+ 	D3D11_MAPPED_SUBRESOURCE mapped = { 0 };
+-	if (!sl_map(c, c->packed, &c->cpuPacked, DXGI_FORMAT_R32_UINT, &mapped))
++	if (!sl_map(c, c->packed, &c->cpuPacked, DXGI_FORMAT_R32_UINT, &mapped, SL_LANE_DECODE))
+ 		return FALSE;
+ 	for (UINT y = 0; y < c->height; y++)
+ 	{
+@@ -409,15 +574,16 @@
+ 			packed[(size_t)y * c->width + x] = planes[0][(size_t)y * steps[0] + x] |
+ 			    ((UINT32)planes[1][(size_t)y * steps[1] + x] << 8) |
+ 			    ((UINT32)planes[2][(size_t)y * steps[2] + x] << 16);
+-	BOOL ok = !c->writeMutex || IDXGIKeyedMutex_AcquireSync(c->writeMutex, 0, 30) == S_OK;
++	BOOL ok = sl_wait(c->writeMutex, TRUE, SL_LANE_DECODE);
+ 	if (ok)
+ 	{
++		sl_gpu_stage(SL_LANE_DECODE, SL_STEP_CPU_UPLOAD);
+ 		ID3D11DeviceContext_UpdateSubresource(c->commands, (ID3D11Resource*)c->packed, 0,
+ 		                                     NULL, packed, c->width * 4, 0);
+ 		ID3D11DeviceContext_UpdateSubresource(c->commands, (ID3D11Resource*)c->bgra, 0,
+ 		                                     NULL, bgra, bgraStep, 0);
+-		ok = sl_execute(c);
+-		if (c->writeMutex && FAILED(IDXGIKeyedMutex_ReleaseSync(c->writeMutex, 0)))
++		ok = sl_execute(c, TRUE);
++		if (!sl_unlock(c->writeMutex, SL_LANE_DECODE))
+ 			ok = FALSE;
+ 	}
+ 	free(packed);
+--- a/libfreerdp/gdi/soullink_avc444.h
++++ b/libfreerdp/gdi/soullink_avc444.h
+@@ -1,6 +1,31 @@
+ #pragma once
+ 
+ #include <d3d11.h>
++
++enum sl_counter
++{
++	SL_DECODER_TRANSFER, SL_MASK_COPY, SL_GPU_PDU, SL_PARTIAL_PDU, SL_DISPLAY_COPY,
++	SL_SEED_UPLOAD, SL_TRANSITION_READ, SL_FALLBACK,
++	SL_NV12_DIRECT, SL_NV12_DECODER_ARRAY, SL_NV12_FULL, SL_NV12_PARTIAL, SL_NV12_BYTES,
++	SL_PRESENT_FULL, SL_PRESENT_PARTIAL, SL_PRESENT_NOOP, SL_PRESENT_BYTES,
++	SL_MUTEX_WRITE, SL_MUTEX_READ, SL_MUTEX_US, SL_MUTEX_MAX_US, SL_MUTEX_TIMEOUT,
++	SL_MUTEX_ERROR, SL_MUTEX_LT_100_US, SL_MUTEX_LT_1_MS, SL_MUTEX_LT_4_MS,
++	SL_MUTEX_LT_16_MS, SL_MUTEX_GE_16_MS, SL_COUNTER_COUNT
++};
++
++enum sl_gpu_lane { SL_LANE_DECODE, SL_LANE_PRESENT, SL_LANE_COUNT };
++enum sl_gpu_step
++{
++	SL_STEP_IDLE, SL_STEP_STATE_LOCK, SL_STEP_FFMPEG_SEND, SL_STEP_FFMPEG_RECEIVE,
++	SL_STEP_FFMPEG_DOWNLOAD, SL_STEP_NEW_CANVAS, SL_STEP_NV12_RECORD, SL_STEP_NV12_COMMAND_LIST,
++	SL_STEP_NV12_EXECUTE, SL_STEP_COMPOSE_RECORD, SL_STEP_COMPOSE_COMMAND_LIST, SL_STEP_COMPOSE_EXECUTE,
++	SL_STEP_KEYED_WAIT, SL_STEP_KEYED_RELEASE, SL_STEP_BGRA_COPY, SL_STEP_MAP_READ,
++	SL_STEP_CPU_UPLOAD, SL_STEP_STATE_HELD
++};
++void sl_gpu_stage(enum sl_gpu_lane lane, enum sl_gpu_step step);
++
++void sl_gpu_add_counter(enum sl_counter counter, UINT64 value);
++void sl_gpu_max_counter(enum sl_counter counter, UINT64 value);
+ 
+ typedef struct sl_canvas sl_canvas;
+ 
+@@ -12,7 +37,7 @@
+ BOOL sl_canvas_publish_many(sl_canvas* canvas, const RECTANGLE_16* first, UINT32 firstCount,
+                            const RECTANGLE_16* second, UINT32 secondCount);
+ BOOL sl_canvas_copy(sl_canvas* canvas, ID3D11Texture2D* destination);
+-BOOL sl_canvas_read_bgra(sl_canvas* canvas, BYTE* output, UINT32 step);
++BOOL sl_canvas_read_bgra(sl_canvas* canvas, BYTE* output, UINT32 step, enum sl_gpu_lane lane);
+ BOOL sl_canvas_read_yuv(sl_canvas* canvas, BYTE* planes[3], const UINT32 steps[3]);
+ BOOL sl_canvas_seed(sl_canvas* canvas, BYTE* const planes[3], const UINT32 steps[3],
+                    const BYTE* bgra, UINT32 bgraStep);
+--- a/libfreerdp/gdi/soullink_avc444_gdi.h
++++ b/libfreerdp/gdi/soullink_avc444_gdi.h
+@@ -5,14 +5,25 @@
+ #include "../codec/h264.h"
+ #include <freerdp/gdi/soullink_gpu.h>
+ 
+-enum sl_counter
+-{
+-	SL_DECODER_TRANSFER, SL_MASK_COPY, SL_GPU_PDU, SL_PARTIAL_PDU, SL_DISPLAY_COPY,
+-	SL_SEED_UPLOAD, SL_TRANSITION_READ, SL_FALLBACK, SL_COUNTER_COUNT
+-};
+-
+ static SRWLOCK sl_lock = SRWLOCK_INIT;
+ static volatile LONG64 sl_counters[SL_COUNTER_COUNT];
++static volatile LONG64 sl_private_stage[SL_LANE_COUNT];
++static volatile LONG64* volatile sl_stage_slots = sl_private_stage;
++
++void sl_gpu_stage(enum sl_gpu_lane lane, enum sl_gpu_step step)
++{
++	// Decode and presenter have separate single-writer lanes. A debugger reads each stamp atomically.
++	volatile LONG64* slots = InterlockedCompareExchangePointer((void* volatile*)&sl_stage_slots, NULL, NULL);
++	volatile LONG64* slot = &slots[lane];
++	const UINT64 previous = (UINT64)InterlockedCompareExchange64(slot, 0, 0);
++	InterlockedExchange64(slot, (LONG64)(((previous & ~UINT64_C(65535)) + UINT64_C(65536)) | (UINT64)step));
++}
++
++void freerdp_soullink_gfx_stage_bind(void* compatibleMappingSlots)
++{
++	if (compatibleMappingSlots)
++		InterlockedExchangePointer((void* volatile*)&sl_stage_slots, compatibleMappingSlots);
++}
+ static LUID sl_actual_adapter;
+ static BOOL sl_adapter_valid;
+ static struct
+@@ -27,9 +38,25 @@
+ 	UINT32 appliedCount;
+ } sl_gfx;
+ 
++void sl_gpu_add_counter(enum sl_counter counter, UINT64 value)
++{
++	InterlockedAdd64(&sl_counters[counter], (LONG64)value);
++}
++
++void sl_gpu_max_counter(enum sl_counter counter, UINT64 value)
++{
++	LONG64 current = InterlockedCompareExchange64(&sl_counters[counter], 0, 0);
++	while ((UINT64)current < value)
++	{
++		const LONG64 prior = InterlockedCompareExchange64(&sl_counters[counter], (LONG64)value, current);
++		if (prior == current) return;
++		current = prior;
++	}
++}
++
+ static void sl_inc(enum sl_counter counter)
+ {
+-	InterlockedIncrement64(&sl_counters[counter]);
++	sl_gpu_add_counter(counter, 1);
+ }
+ 
+ void sl_count_hw_transfer(void)
+@@ -98,7 +125,9 @@
+ 
+ void freerdp_soullink_gfx_disable(rdpContext* context)
+ {
+-	AcquireSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_PRESENT, SL_STEP_STATE_LOCK);
++	AcquireSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_PRESENT, SL_STEP_STATE_HELD);
+ 	if (context && context == sl_gfx.context)
+ 	{
+ 		sl_gfx.disabled = TRUE;
+@@ -106,6 +135,7 @@
+ 		sl_release_disabled_renderer();
+ 	}
+ 	ReleaseSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_PRESENT, SL_STEP_IDLE);
+ }
+ 
+ BOOL freerdp_soullink_gfx_cpu_ready(rdpContext* context)
+@@ -123,7 +153,9 @@
+ 	const char* enabled = getenv("SOULLINK_RDP_GPU_AVC444V2");
+ 	if (!enabled || strcmp(enabled, "1") != 0)
+ 		return;
+-	AcquireSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_PRESENT, SL_STEP_STATE_LOCK);
++	AcquireSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_PRESENT, SL_STEP_STATE_HELD);
+ 	if (!sl_gfx.context)
+ 	{
+ 		sl_gfx.context = context;
+@@ -140,6 +172,7 @@
+ 		sl_gfx.blocked = sl_gfx.lost;
+ 	}
+ 	ReleaseSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_PRESENT, SL_STEP_IDLE);
+ }
+ 
+ static BOOL sl_full(const RECTANGLE_16* regions, UINT32 count, UINT32 width, UINT32 height)
+@@ -275,7 +308,9 @@
+                            const RECTANGLE_16* rects, UINT32 count, BOOL auxiliary)
+ {
+ 	gdiGfxSurface* surface = state;
+-	AcquireSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_DECODE, SL_STEP_STATE_LOCK);
++	AcquireSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_DECODE, SL_STEP_STATE_HELD);
+ 	if (!sl_gfx.tryGpu || sl_gfx.blocked || sl_gfx.lost || sl_gfx.surface != surface)
+ 	{
+ 		sl_gate_segment("inactive", surface, raw, width, height, count, auxiliary);
+@@ -299,6 +334,7 @@
+ 			goto fail;
+ 		}
+ 		sl_gate_segment("canvas_begin", surface, raw, width, height, count, auxiliary);
++		sl_gpu_stage(SL_LANE_DECODE, SL_STEP_NEW_CANVAS);
+ 		sl_gfx.canvas = sl_canvas_new(raw, sl_gfx.renderer, width, visibleHeight);
+ 		if (!sl_gfx.canvas)
+ 		{
+@@ -332,9 +368,11 @@
+ 	sl_gfx.appliedRects = rects;
+ 	sl_gfx.appliedCount = count;
+ 	ReleaseSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_DECODE, SL_STEP_IDLE);
+ 	return TRUE;
+ fail:
+ 	ReleaseSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_DECODE, SL_STEP_IDLE);
+ 	return FALSE;
+ }
+ 
+@@ -345,7 +383,7 @@
+ 	BOOL ok = (!sl_gfx.appliedCount ||
+ 	          sl_canvas_publish_many(sl_gfx.canvas, sl_gfx.appliedRects, sl_gfx.appliedCount, NULL, 0)) &&
+ 	          sl_canvas_read_yuv(sl_gfx.canvas, planes, steps) &&
+-	          sl_canvas_read_bgra(sl_gfx.canvas, surface->data, surface->scanline);
++	          sl_canvas_read_bgra(sl_gfx.canvas, surface->data, surface->scanline, SL_LANE_DECODE);
+ 	if (ok)
+ 		sl_inc(SL_TRANSITION_READ);
+ 	sl_inc(SL_FALLBACK);
+@@ -373,7 +411,9 @@
+ {
+ 	gdiGfxSurface* dirty = NULL;
+ 	RECTANGLE_16 full = { 0 };
+-	AcquireSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_DECODE, SL_STEP_STATE_LOCK);
++	AcquireSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_DECODE, SL_STEP_STATE_HELD);
+ 	BOOL ok = TRUE;
+ 	if (gdi->context == sl_gfx.context && sl_gfx.canvas)
+ 	{
+@@ -394,6 +434,7 @@
+ 	else if (gdi->context == sl_gfx.context && sl_gfx.lost)
+ 		ok = FALSE;
+ 	ReleaseSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_DECODE, SL_STEP_IDLE);
+ 	return ok && (!dirty || gdi_surface_invalidate_rect(dirty, &full));
+ }
+ 
+@@ -407,13 +448,16 @@
+ 	            sl_full(auxiliary->regionRects, auxiliary->numRegionRects, width, height);
+ 	H264_CONTEXT* h = surface->h264;
+ 
+-	AcquireSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_DECODE, SL_STEP_STATE_LOCK);
++	AcquireSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_DECODE, SL_STEP_STATE_HELD);
+ 	const BOOL seed = h->pYUV444Data[0] && h->pYUV444Data[1] && h->pYUV444Data[2];
+ 	const BOOL canStart = full || seed || sl_gfx.canvas;
+ 	if (gdi->context != sl_gfx.context)
+ 	{
+ 		sl_gate_prepare(gdi, surface, codec, stream, SL_G_NO_RENDERER, full, seed, canStart);
+ 		ReleaseSRWLockExclusive(&sl_lock);
++		sl_gpu_stage(SL_LANE_DECODE, SL_STEP_IDLE);
+ 		return TRUE;
+ 	}
+ 	if (sl_gfx.lost && full)
+@@ -436,6 +480,7 @@
+ 	if (incompatible)
+ 	{
+ 		ReleaseSRWLockExclusive(&sl_lock);
++		sl_gpu_stage(SL_LANE_DECODE, SL_STEP_IDLE);
+ 		return sl_before_cpu(gdi);
+ 	}
+ 	sl_gfx.segment = FALSE;
+@@ -453,6 +498,7 @@
+ 	}
+ 	BOOL valid = !sl_gfx.lost;
+ 	ReleaseSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_DECODE, SL_STEP_IDLE);
+ 	return valid;
+ }
+ 
+@@ -462,7 +508,9 @@
+ 	h->slGpuDecoder = NULL;
+ 	h->slGpuToCpu = NULL;
+ 	h->slGpuState = NULL;
+-	AcquireSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_DECODE, SL_STEP_STATE_LOCK);
++	AcquireSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_DECODE, SL_STEP_STATE_HELD);
+ 	BOOL ok = TRUE;
+ 	if (sl_gfx.surface == surface && sl_gfx.canvas && sl_gfx.segment)
+ 	{
+@@ -493,6 +541,7 @@
+ 	sl_gfx.appliedRects = NULL;
+ 	sl_gfx.appliedCount = 0;
+ 	ReleaseSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_DECODE, SL_STEP_IDLE);
+ 	return ok;
+ }
+ 
+@@ -556,7 +605,9 @@
+ int freerdp_soullink_gfx_present(rdpContext* context, void* destination, void* primary,
+                                UINT32 stride, UINT32 width, UINT32 height, BOOL requireCpu)
+ {
+-	AcquireSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_PRESENT, SL_STEP_STATE_LOCK);
++	AcquireSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_PRESENT, SL_STEP_STATE_HELD);
+ 	int result = 0;
+ 	if (context == sl_gfx.context)
+ 	{
+@@ -564,14 +615,11 @@
+ 		{
+ 			result = -1;
+ 			if (destination && width == sl_gfx.surface->mappedWidth && height == sl_gfx.surface->mappedHeight &&
+-			    (!requireCpu || sl_canvas_read_bgra(sl_gfx.canvas, primary, stride)))
++			    (!requireCpu || sl_canvas_read_bgra(sl_gfx.canvas, primary, stride, SL_LANE_PRESENT)))
+ 			{
+ 				if (requireCpu) sl_inc(SL_MASK_COPY);
+ 				if (sl_canvas_copy(sl_gfx.canvas, destination))
+-				{
+-					sl_inc(SL_DISPLAY_COPY);
+ 					result = 1;
+-				}
+ 			}
+ 			if (result < 0)
+ 				sl_gfx.fallbackRequested = sl_gfx.copyRejected = TRUE;
+@@ -580,5 +628,6 @@
+ 			result = -1;
+ 	}
+ 	ReleaseSRWLockExclusive(&sl_lock);
++	sl_gpu_stage(SL_LANE_PRESENT, SL_STEP_IDLE);
+ 	return result;
+ }
+--- a/libfreerdp/codec/h264_ffmpeg.c
++++ b/libfreerdp/codec/h264_ffmpeg.c
+@@ -48,6 +48,7 @@
+ 
+ #if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
+ #include "soullink_d3d11_adapter.h"
++#include "../gdi/soullink_avc444.h"
+ extern void sl_count_hw_transfer(void);
+ extern void sl_observe_hw_adapter(void* texture);
+ #endif
+@@ -780,7 +781,13 @@
+ 	WINPR_ASSERT(sys->codecDecoderContext);
+ 	/* avcodec_decode_video2 is deprecated with libavcodec 57.48.101 */
+ #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(57, 48, 101)
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	if (sys->requireD3D11VA) sl_gpu_stage(SL_LANE_DECODE, SL_STEP_FFMPEG_SEND);
++#endif
+ 	status = avcodec_send_packet(sys->codecDecoderContext, packet);
++#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL)
++	if (sys->requireD3D11VA) sl_gpu_stage(SL_LANE_DECODE, SL_STEP_IDLE);
++#endif
+ 
+ 	if (status < 0)
+ 	{
+@@ -791,9 +798,15 @@
+ 	sys->videoFrame->format = h264->hevc444 ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_YUV420P;
+ 
+ #if defined(WITH_FFMPEG_HWACCEL)
++#ifdef _WIN32
++	if (sys->requireD3D11VA) sl_gpu_stage(SL_LANE_DECODE, SL_STEP_FFMPEG_RECEIVE);
++#endif
+ 	status = avcodec_receive_frame(sys->codecDecoderContext, (sys->useHwDecoder && sys->hwctx)
+ 	                                                             ? sys->hwVideoFrame
+ 	                                                             : sys->videoFrame);
++#ifdef _WIN32
++	if (sys->requireD3D11VA) sl_gpu_stage(SL_LANE_DECODE, SL_STEP_IDLE);
++#endif
+ #else
+ 	status = avcodec_receive_frame(sys->codecDecoderContext, sys->videoFrame);
+ #endif
+@@ -933,7 +946,9 @@
+ #if defined(_WIN32)
+ 				if (sys->requireD3D11VA) sl_count_hw_transfer();
+ #endif
++				if (sys->requireD3D11VA) sl_gpu_stage(SL_LANE_DECODE, SL_STEP_FFMPEG_DOWNLOAD);
+ 				status = av_hwframe_transfer_data(target, sys->hwVideoFrame, 0);
++				if (sys->requireD3D11VA) sl_gpu_stage(SL_LANE_DECODE, SL_STEP_IDLE);
+ 			}
+ 			else
+ 				status = av_frame_copy(target, sys->hwVideoFrame);
+--- a/include/freerdp/gdi/soullink_gpu.h
++++ b/include/freerdp/gdi/soullink_gpu.h
+@@ -15,6 +15,7 @@
+ FREERDP_API BOOL freerdp_soullink_gfx_adapter(LUID* luid);
+ FREERDP_API void freerdp_soullink_gfx_disable(rdpContext* context);
+ FREERDP_API BOOL freerdp_soullink_gfx_cpu_ready(rdpContext* context);
++FREERDP_API void freerdp_soullink_gfx_stage_bind(void* compatibleMappingSlots);
+ #endif
+ 
+ FREERDP_API void freerdp_soullink_gfx_stats(rdpContext* context, UINT64* counts, UINT32 count);
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include "sdl_context.hpp"
+ #include "sdl_soullink_video.hpp"
++#include "sdl_soullink_stage.hpp"
+ #include "sdl_config.hpp"
+ #include "sdl_channels.hpp"
+ #include "sdl_monitor.hpp"
+@@ -1103,6 +1104,9 @@
+ 
+ bool SdlContext::cacheHostedDesktop(SdlWindow& window, const std::vector<SDL_Rect>& rects, bool maskOnly)
+ {
++#ifdef _WIN32
++	const SoulLinkPresenterTrace::Scope trace(SoulLinkPresenterTrace::PrimaryLock);
++#endif
+ 	std::unique_lock lock(_critical);
+ 	if (!isConnected() || !sdl_soullink_video_has_desktop())
+ 		return false;
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -708,6 +708,9 @@
+ 	const auto* pixels = static_cast<const uint8_t*>(surface->pixels) +
+ 	                     (1ll * srcRect.y * surface->pitch) + (1ll * srcRect.x * bpp);
+ 	bool handled = false;
++#ifdef _WIN32
++	SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::SdlTextureUpload);
++#endif
+ 	if (!uploadHostedD3D11(_renderer, _gdiTexture, surface, srcRect, pixels, handled) ||
+ 	    (!handled && !SDL_UpdateTexture(_gdiTexture, &srcRect, pixels, surface->pitch)))
+ 	{
+@@ -853,6 +856,7 @@
+ 		return -1;
+ 	auto texture = SDL_GetPointerProperty(SDL_GetTextureProperties(_gdiTexture),
+ 	                                      SDL_PROP_TEXTURE_D3D11_TEXTURE_POINTER, nullptr);
++	SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::SdlFlush);
+ 	if (!texture || !SDL_FlushRenderer(_renderer))
+ 		return -1;
+ 	enable(context, device);
+@@ -977,6 +981,9 @@
+ 
+ void SdlWindow::updateSurface(const SdlOverlay* overlay)
+ {
++#ifdef _WIN32
++	const SoulLinkPresenterTrace::Scope trace(SoulLinkPresenterTrace::Draw);
++#endif
+ 	if (!sdl_soullink_video_present_allowed())
+ 		return;
+ 
+@@ -1022,6 +1029,9 @@
+ 			drawVideoOverlays();
+ 			if (overlay && overlay->visible())
+ 				drawOverlay(*overlay);
++#ifdef _WIN32
++			SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::SdlPresent);
++#endif
+ 			return SDL_RenderPresent(_renderer);
+ 		};
+ 		if (present())
+--- a/client/SDL/SDL3/sdl_soullink_video.cpp
++++ b/client/SDL/SDL3/sdl_soullink_video.cpp
+@@ -1,4 +1,5 @@
+ #include "sdl_soullink_video.hpp"
++#include "sdl_soullink_stage.hpp"
+ 
+ #include "sdl_context.hpp"
+ #include "sdl_window.hpp"
+@@ -410,7 +411,7 @@
+ 	uintptr_t publishedGpuCopies = 0;
+ 	uintptr_t publishedGpuMaskSamples = 0;
+ 	uintptr_t publishedFullCpuUploads = 0;
+-	std::array<uintptr_t, 8> lastGpuStats{};
++	std::array<uintptr_t, 28> lastGpuStats{};
+ 	ULONGLONG nextGpuStats = 0;
+ 	WakeRecovery wake;
+ 	std::array<uintptr_t, std::size(WakeProperties)> lastWakeValues{};
+@@ -2248,6 +2249,7 @@
+ 	}
+ 
+ 	control.window = hwnd;
++	SoulLinkPresenterTrace::attach();
+ 	if (control.parent)
+ 	{
+ 		publishWindowsKeyPolicy();
+@@ -2306,8 +2308,19 @@
+ 		L"SoulLink.Dev.Rdp.GpuDecoderReadbacks.v1", L"SoulLink.Dev.Rdp.GpuMaskReadbacks.v1",
+ 		L"SoulLink.Dev.Rdp.GpuPdus.v1", L"SoulLink.Dev.Rdp.GpuPartialPdus.v1",
+ 		L"SoulLink.Dev.Rdp.GpuTexturePresents.v1", L"SoulLink.Dev.Rdp.GpuSeeds.v1",
+-		L"SoulLink.Dev.Rdp.GpuTransitionReads.v1", L"SoulLink.Dev.Rdp.GpuFallbacks.v1"
++		L"SoulLink.Dev.Rdp.GpuTransitionReads.v1", L"SoulLink.Dev.Rdp.GpuFallbacks.v1",
++		L"SoulLink.Dev.Rdp.GpuNv12Direct.v1", L"SoulLink.Dev.Rdp.GpuNv12DecoderArray.v1",
++		L"SoulLink.Dev.Rdp.GpuNv12Full.v1", L"SoulLink.Dev.Rdp.GpuNv12Partial.v1",
++		L"SoulLink.Dev.Rdp.GpuNv12Bytes.v1", L"SoulLink.Dev.Rdp.GpuPresentFull.v1",
++		L"SoulLink.Dev.Rdp.GpuPresentPartial.v1", L"SoulLink.Dev.Rdp.GpuPresentReuse.v1",
++		L"SoulLink.Dev.Rdp.GpuPresentBytes.v1", L"SoulLink.Dev.Rdp.GpuMutexWrite.v1",
++		L"SoulLink.Dev.Rdp.GpuMutexRead.v1", L"SoulLink.Dev.Rdp.GpuMutexWaitUs.v1",
++		L"SoulLink.Dev.Rdp.GpuMutexWaitMaxUs.v1", L"SoulLink.Dev.Rdp.GpuMutexTimeouts.v1",
++		L"SoulLink.Dev.Rdp.GpuMutexErrors.v1", L"SoulLink.Dev.Rdp.GpuMutexLt100Us.v1",
++		L"SoulLink.Dev.Rdp.GpuMutexLt1Ms.v1", L"SoulLink.Dev.Rdp.GpuMutexLt4Ms.v1",
++		L"SoulLink.Dev.Rdp.GpuMutexLt16Ms.v1", L"SoulLink.Dev.Rdp.GpuMutexGe16Ms.v1"
+ 	};
++	static_assert(std::size(properties) == std::tuple_size_v<decltype(control.lastGpuStats)>);
+ 	std::array<UINT64, std::size(properties)> counts{};
+ 	stats(sdl.context(), counts.data(), static_cast<UINT32>(counts.size()));
+ 	for (size_t i = 0; i < counts.size(); ++i)
+--- a/client/SDL/SDL3/sdl_soullink_dxgi.hpp
++++ b/client/SDL/SDL3/sdl_soullink_dxgi.hpp
+@@ -2,6 +2,7 @@
+ 
+ #ifdef _WIN32
+ #include <d3d11.h>
++#include "sdl_soullink_stage.hpp"
+ #include <d3dcompiler.h>
+ #include <dxgi1_4.h>
+ #include <wrl/client.h>
+@@ -71,6 +72,7 @@
+ 		if (!_device)
+ 		{
+ 			state(4, S_OK);
++			SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::NativeInitialize);
+ 			const HRESULT result = initialize(prefer ? &preferred : nullptr);
+ 			if (FAILED(result)) return result;
+ 		}
+@@ -94,6 +96,7 @@
+ 		const auto enable = find<Enable>(module, "freerdp_soullink_gfx_enable");
+ 		const auto cache = find<Cache>(module, "freerdp_soullink_gfx_present");
+ 		if (!enable || !cache) return 0;
++		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::CoreCache);
+ 		enable(context, _device.Get());
+ 		return cache(context, _desktop.Get(), primary->pixels, primary->pitch, _width, _height, sample);
+ 	}
+@@ -112,6 +115,7 @@
+ 		                    static_cast<UINT>(rectangle.y + rectangle.h), 1 };
+ 		const auto* origin = static_cast<const Uint8*>(surface->pixels) +
+ 		                     static_cast<size_t>(rectangle.y) * surface->pitch + 4 * rectangle.x;
++		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::UploadCpu);
+ 		_context->UpdateSubresource(_desktop.Get(), 0, &box, origin, surface->pitch, 0);
+ 		return SUCCEEDED(_device->GetDeviceRemovedReason());
+ 	}
+@@ -150,6 +154,7 @@
+ 		const UINT width = static_cast<UINT>(box.right), height = static_cast<UINT>(box.bottom);
+ 		const HRESULT resizing = resize(width, height);
+ 		if (FAILED(resizing)) return resizing;
++		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::Draw);
+ 		const float black[] = { 0, 0, 0, 1 };
+ 		_context->ClearRenderTargetView(_renderTarget.Get(), black);
+ 		ID3D11RenderTargetView* target = _renderTarget.Get();
+@@ -172,7 +177,12 @@
+ 		ID3D11RenderTargetView* unset = nullptr;
+ 		_context->OMSetRenderTargets(1, &unset, nullptr);
+ 		// Start showing the child only after its back buffer has been drawn.
+-		if (!IsWindowVisible(_child)) ShowWindow(_child, SW_SHOWNA);
++		if (!IsWindowVisible(_child))
++		{
++			SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::ShowChild);
++			ShowWindow(_child, SW_SHOWNA);
++		}
++		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::Present);
+ 		const HRESULT presented = _chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+ 		if (presented == S_OK) state(2, S_OK);
+ 		return presented;
+@@ -229,6 +239,7 @@
+ 				std::ignore = factory->EnumAdapterByLuid(*preferred, __uuidof(IDXGIAdapter),
+ 				                                         reinterpret_cast<void**>(adapter.GetAddressOf()));
+ 		}
++		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::CreateDevice);
+ 		const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+ 		HRESULT hr = makeDevice(adapter.Get(), adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+ 		                        nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &_device, nullptr, &_context);
+@@ -250,6 +261,7 @@
+ 		const DXGI_SWAP_CHAIN_DESC1 description{ 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE,
+ 		    { 1, 0 }, DXGI_USAGE_RENDER_TARGET_OUTPUT, 2, DXGI_SCALING_STRETCH,
+ 		    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_ALPHA_MODE_IGNORE, 0 };
++		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::CreateSwapChain);
+ 		if (FAILED(hr = factory->CreateSwapChainForHwnd(_device.Get(), _child, &description, nullptr, nullptr, &_chain)))
+ 			return hr;
+ 		std::ignore = factory->MakeWindowAssociation(_child, DXGI_MWA_NO_ALT_ENTER);
+@@ -258,6 +270,7 @@
+ 
+ 	HRESULT createPipeline()
+ 	{
++		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::CreateShaders);
+ 		static const auto dll = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+ 		const auto compile = find<decltype(&D3DCompile)>(dll, "D3DCompile");
+ 		if (!compile) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+@@ -321,6 +334,7 @@
+ 	{
+ 		if (_renderTarget && width == _bufferWidth && height == _bufferHeight) return S_OK;
+ 		_renderTarget.Reset();
++		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::ResizeBuffers);
+ 		const HRESULT size = _chain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+ 		if (FAILED(size)) return size;
+ 		Com<ID3D11Texture2D> output;
+@@ -328,6 +342,7 @@
+ 		if (FAILED(back)) return back;
+ 		const HRESULT buffer = _device->CreateRenderTargetView(output.Get(), nullptr, &_renderTarget);
+ 		if (FAILED(buffer)) return buffer;
++		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::ResizeChild);
+ 		if (!SetWindowPos(_child, HWND_TOP, 0, 0, static_cast<int>(width), static_cast<int>(height), SWP_NOACTIVATE))
+ 			return HRESULT_FROM_WIN32(GetLastError());
+ 		_bufferWidth = width;
+@@ -373,6 +388,7 @@
+ 
+ 	void release()
+ 	{
++		SoulLinkPresenterTrace::mark(SoulLinkPresenterTrace::NativeRelease);
+ 		resetDesktop();
+ 		_overlayRead.Reset();
+ 		_overlay.Reset();
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_soullink_stage.hpp
+@@ -0,0 +1,65 @@
++#pragma once
++
++#ifdef _WIN32
++#include <windows.h>
++#include <cstdint>
++#include <cwchar>
++#include <iterator>
++
++namespace SoulLinkPresenterTrace
++{
++	enum Step : unsigned
++	{
++		Idle, PrimaryLock, NativeInitialize, CreateDevice, CreateSwapChain, CreateShaders,
++		ResizeBuffers, UploadCpu, CoreCache, Draw, Present, SdlTextureUpload, SdlPresent,
++		NativeRelease, SdlFlush, ShowChild, ResizeChild
++	};
++	alignas(8) inline volatile LONG64 localStamp = 0;
++	inline volatile LONG64* stamp = &localStamp;
++	inline HANDLE traceMapping = nullptr;
++
++	inline void mark(Step step)
++	{
++		const uint64_t previous = static_cast<uint64_t>(InterlockedCompareExchange64(stamp, 0, 0));
++		InterlockedExchange64(stamp, static_cast<LONG64>(((previous & ~UINT64_C(65535)) + UINT64_C(65536)) | step));
++	}
++
++	struct Scope
++	{
++		explicit Scope(Step step) { mark(step); }
++		~Scope() { mark(Idle); }
++	};
++
++	inline void attach()
++	{
++		if (stamp != &localStamp) return;
++		// The default token DACL restricts access to this process's sign-in identities.
++		// Readers open a read-only view. The process keeps the writer view until exit.
++		wchar_t name[64] = {};
++		if (swprintf(name, std::size(name), L"Local\\SoulLinkRdpStages-%lu", GetCurrentProcessId()) < 0)
++			return;
++		const auto mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
++		                                       0, sizeof(LONG64) * 4, name);
++		if (!mapping) return;
++		if (GetLastError() == ERROR_ALREADY_EXISTS)
++		{
++			CloseHandle(mapping);
++			return;
++		}
++		const auto view = static_cast<LONG64*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 0));
++		if (!view)
++		{
++			CloseHandle(mapping);
++			return;
++		}
++		traceMapping = mapping;
++		stamp = &view[1];
++		using Bind = void (*)(void*);
++		const auto module = GetModuleHandleW(L"libfreerdp3.dll");
++		const auto bind = module ? reinterpret_cast<Bind>(
++		    GetProcAddress(module, "freerdp_soullink_gfx_stage_bind")) : nullptr;
++		if (bind) bind(&view[2]);
++		InterlockedExchange64(view, 1);
++	}
++}
++#endif

@@ -93,6 +93,18 @@
      <TextBlock Text="RDP 全屏或自由视角中，短按 Esc 会发送一次到远端，长按约 0.65 秒会退出当前开启的模式。两种模式同时开启时，一次长按即可一起退出。自定义热键请避开单独的 Esc 和游戏常用键。"
                 Style="{StaticResource Caption}" Margin="2,8,0,0" TextWrapping="Wrap" />
 
+     <CheckBox x:Name="RawSideButtonsCheck" Style="{StaticResource GlassCheckBox}" Margin="0,12,0,0"
+               Content="使用 Raw Input 识别 KVM 鼠标侧键" Click="RawSideButtons_Click"
+               ToolTip="适用于全屏和自由视角快捷键。开启后可重新录制鼠标侧键。" />
+     <StackPanel x:Name="KeepPictureOptions" Visibility="Collapsed" Margin="0,14,0,0">
+      <TextBlock Text="FreeRDP 自动画面（全部会话）" Style="{StaticResource Label}" />
+      <CheckBox x:Name="KeepPictureInFullScreenCheck" Style="{StaticResource GlassCheckBox}"
+                Content="全屏时保持画面" Margin="0,6,0,0" Click="KeepPictureOption_Click"
+                ToolTip="自动模式下，当前全屏会话的画面持续刷新。" />
+      <CheckBox x:Name="KeepPictureInFreeLookCheck" Style="{StaticResource GlassCheckBox}"
+                Content="自由视角时保持画面" Margin="0,6,0,0" Click="KeepPictureOption_Click"
+                ToolTip="自动模式下，进入自由视角的会话持续刷新画面。" />
+     </StackPanel>
      <StackPanel x:Name="PauseMaskOptions" Visibility="Collapsed" Margin="0,18,0,0">
       <TextBlock Text="FreeRDP 默认暂停遮罩" Style="{StaticResource Label}" />
       <TextBlock Text="为单个用户调整时，请打开该用户的 RDP 配置。"

@@ -16,6 +16,7 @@ namespace SoulLink.Controls
     public sealed class HotkeyRecorder : Button
     {
         public HotkeySpec? Spec { get; private set; }
+        private RawMouseInput? _sideInput;
         private bool _recording;
         private bool _ignoreInitialLeft;
         private int _ignoreLeftUntil;
@@ -59,6 +60,20 @@ namespace SoulLink.Controls
             Focus();
             Keyboard.Focus(this);
             CaptureMouse();
+            if (App.Config.Settings.RdpRawSideButtons && Window.GetWindow(this) is Window owner)
+            {
+                _sideInput = RawMouseInput.TryCreate(owner);
+                if (_sideInput != null)
+                {
+                    _sideInput.SidePressed = button =>
+                    {
+                        if (!_recording || !IsKeyboardFocusWithin || !owner.IsActive) return false;
+                        FinishMouse(button);
+                        return true;
+                    };
+                    _sideInput.Start();
+                }
+            }
 
             // 记录鼠标键
             MouseDown += OnRecMouseDown;
@@ -71,6 +86,8 @@ namespace SoulLink.Controls
         {
             if (!_recording) return;
             _recording = false;
+            _sideInput?.Dispose();
+            _sideInput = null;
             NativeHotkey.EndRecording();
             MouseDown -= OnRecMouseDown;
             try { ReleaseMouseCapture(); } catch { }
@@ -104,6 +121,11 @@ namespace SoulLink.Controls
                 return;
             }
 
+            FinishMouse(btn);
+        }
+
+        private void FinishMouse(string btn)
+        {
             var spec = new HotkeySpec
             {
                 Ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0,

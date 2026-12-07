@@ -1,0 +1,258 @@
+--- a/libfreerdp/gdi/soullink_avc444_gdi.h
++++ b/libfreerdp/gdi/soullink_avc444_gdi.h
+@@ -91,6 +91,107 @@
+ 	return TRUE;
+ }
+ 
++/* Capture the first occurrence of each outcome or geometry, up to 16 per process. */
++static BOOL sl_gate_trace_on(void)
++{
++	static int enabled = -1;
++	if (enabled < 0)
++	{
++		const char* value = getenv("SOULLINK_RDP_GPU_AVC444V2");
++		enabled = value && strcmp(value, "1") == 0;
++	}
++	return enabled != 0;
++}
++
++enum sl_gate_reason
++{
++	SL_G_NO_RENDERER = 1, SL_G_CODEC = 2, SL_G_LC = 4, SL_G_MAP = 8, SL_G_ORIGIN = 16,
++	SL_G_GDI_DIM = 32, SL_G_TARGET_DIM = 64, SL_G_DIM = 128, SL_G_MAIN = 256,
++	SL_G_AUX = 512, SL_G_COPY = 1024, SL_G_OTHER = 2048, SL_G_BLOCKED = 4096,
++	SL_G_LOST = 8192, SL_G_SEED = 16384
++};
++
++static RECTANGLE_16 sl_gate_rect(const RDPGFX_H264_METABLOCK* meta, UINT32 w, UINT32 h)
++{
++	const RECTANGLE_16 none = { 0 };
++	if (!meta->regionRects || !meta->numRegionRects)
++		return none;
++	for (UINT32 i = 0; i < meta->numRegionRects; i++)
++	{
++		const RECTANGLE_16* rect = &meta->regionRects[i];
++		if (!sl_rects(rect, 1, w, h))
++			return *rect;
++	}
++	return meta->regionRects[0];
++}
++
++static void sl_gate_prepare(rdpGdi* gdi, gdiGfxSurface* surface, UINT32 codec,
++                            const RDPGFX_AVC444_BITMAP_STREAM* stream, UINT32 reason,
++                            BOOL full, BOOL seed, BOOL canStart)
++{
++	if (!sl_gate_trace_on())
++		return;
++	static UINT32 used = 0;
++	static UINT32 seen[16][11];
++	if (used == ARRAYSIZE(seen))
++		return;
++	const UINT32 key[] = { reason, codec, surface->surfaceId, surface->width, surface->height,
++	                      surface->mappedWidth, surface->mappedHeight, surface->outputTargetWidth,
++	                      surface->outputTargetHeight, (UINT32)gdi->width, (UINT32)gdi->height };
++	for (UINT32 i = 0; i < used; i++)
++	{
++		if (memcmp(seen[i], key, sizeof(key)) == 0)
++			return;
++	}
++	memcpy(seen[used++], key, sizeof(key));
++	const RDPGFX_H264_METABLOCK* main = &stream->bitstream[0].meta;
++	const RDPGFX_H264_METABLOCK* aux = &stream->bitstream[1].meta;
++	const RECTANGLE_16 r = sl_gate_rect(main, surface->mappedWidth, surface->mappedHeight);
++	const RECTANGLE_16 s = stream->LC == 0 ? sl_gate_rect(aux, surface->mappedWidth, surface->mappedHeight)
++	                                     : (RECTANGLE_16){ 0 };
++	fprintf(stderr, "SOULLINK_RDP_GPU_GATE prepare reason=%08X codec=%04X surface=%u lc=%u "
++	                "alloc=%ux%u mapped=%ux%u target=%ux%u gdi=%ux%u origin=%u,%u output=%u window=%u "
++	                "main=%u:%u,%u,%u,%u aux=%u:%u,%u,%u,%u full=%u seed=%u canStart=%u\n",
++	        (unsigned)reason, (unsigned)codec, (unsigned)surface->surfaceId, (unsigned)stream->LC,
++	        (unsigned)surface->width, (unsigned)surface->height,
++	        (unsigned)surface->mappedWidth, (unsigned)surface->mappedHeight,
++	        (unsigned)surface->outputTargetWidth, (unsigned)surface->outputTargetHeight,
++	        (unsigned)gdi->width, (unsigned)gdi->height,
++	        (unsigned)surface->outputOriginX, (unsigned)surface->outputOriginY,
++	        (unsigned)!!surface->outputMapped, (unsigned)!!surface->windowMapped,
++	        (unsigned)main->numRegionRects, (unsigned)r.left, (unsigned)r.top,
++	        (unsigned)r.right, (unsigned)r.bottom,
++	        stream->LC == 0 ? (unsigned)aux->numRegionRects : 0U,
++	        (unsigned)s.left, (unsigned)s.top, (unsigned)s.right, (unsigned)s.bottom,
++	        (unsigned)!!full, (unsigned)!!seed, (unsigned)!!canStart);
++}
++
++static void sl_gate_segment(const char* stage, const gdiGfxSurface* surface, void* raw,
++                            UINT32 w, UINT32 h, UINT32 count, BOOL auxiliary)
++{
++	if (!sl_gate_trace_on())
++		return;
++	static UINT32 used = 0;
++	static const char* seen[8];
++	if (used == ARRAYSIZE(seen))
++		return;
++	for (UINT32 i = 0; i < used; i++)
++	{
++		if (strcmp(seen[i], stage) == 0)
++			return;
++	}
++	seen[used++] = stage;
++	D3D11_TEXTURE2D_DESC texture = { 0 };
++	if (raw)
++		ID3D11Texture2D_GetDesc((ID3D11Texture2D*)raw, &texture);
++	fprintf(stderr, "SOULLINK_RDP_GPU_GATE segment stage=%s surface=%u frame=%ux%u texture=%ux%u "
++	                "format=%u mapped=%ux%u rects=%u auxiliary=%u\n",
++	        stage, (unsigned)surface->surfaceId, (unsigned)w, (unsigned)h,
++	        (unsigned)texture.Width, (unsigned)texture.Height, (unsigned)texture.Format,
++	        (unsigned)surface->mappedWidth, (unsigned)surface->mappedHeight,
++	        (unsigned)count, (unsigned)!!auxiliary);
++}
++
+ static void sl_drop_canvas(void)
+ {
+ 	sl_canvas_free(sl_gfx.canvas);
+@@ -103,16 +204,33 @@
+ {
+ 	gdiGfxSurface* surface = state;
+ 	AcquireSRWLockExclusive(&sl_lock);
+-	if (!sl_gfx.tryGpu || sl_gfx.blocked || sl_gfx.lost || sl_gfx.surface != surface ||
+-	    width != surface->mappedWidth || height != surface->mappedHeight)
++	if (!sl_gfx.tryGpu || sl_gfx.blocked || sl_gfx.lost || sl_gfx.surface != surface)
++	{
++		sl_gate_segment("inactive", surface, raw, width, height, count, auxiliary);
+ 		goto fail;
++	}
++	/* The RDP surface may discard a complete decoder padding strip at the
++	 * bottom. Preserve the decoded width for the AVC444v2 chroma split,
++	 * and accept only the exact native surface allocation height. */
++	const UINT32 visibleHeight = surface->mappedHeight;
++	const BOOL bottomPadding = height > visibleHeight && height == surface->height;
++	if (width != surface->mappedWidth || (height != visibleHeight && !bottomPadding))
++	{
++		sl_gate_segment("frame_dimensions", surface, raw, width, height, count, auxiliary);
++		goto fail;
++	}
+ 	if (!sl_gfx.canvas)
+ 	{
+ 		if (auxiliary && !sl_gfx.allowSeed)
++		{
++			sl_gate_segment("aux_without_seed", surface, raw, width, height, count, auxiliary);
+ 			goto fail;
+-		sl_gfx.canvas = sl_canvas_new(raw, sl_gfx.renderer, width, height);
++		}
++		sl_gate_segment("canvas_begin", surface, raw, width, height, count, auxiliary);
++		sl_gfx.canvas = sl_canvas_new(raw, sl_gfx.renderer, width, visibleHeight);
+ 		if (!sl_gfx.canvas)
+ 		{
++			sl_gate_segment("canvas_failed", surface, raw, width, height, count, auxiliary);
+ 			sl_gfx.blocked = TRUE;
+ 			sl_inc(SL_FALLBACK);
+ 			goto fail;
+@@ -123,6 +241,7 @@
+ 			if (!sl_canvas_seed(sl_gfx.canvas, h->pYUV444Data, h->iYUV444Stride,
+ 			                    surface->data, surface->scanline))
+ 			{
++				sl_gate_segment("seed_failed", surface, raw, width, height, count, auxiliary);
+ 				sl_drop_canvas();
+ 				sl_gfx.blocked = TRUE;
+ 				sl_inc(SL_FALLBACK);
+@@ -132,7 +251,11 @@
+ 		}
+ 	}
+ 	if (!sl_canvas_ingest(sl_gfx.canvas, raw, slice, rects, count, auxiliary))
++	{
++		sl_gate_segment("ingest_failed", surface, raw, width, height, count, auxiliary);
+ 		goto fail;
++	}
++	sl_gate_segment("ingest_ok", surface, raw, width, height, count, auxiliary);
+ 	sl_gfx.segment = TRUE;
+ 	sl_gfx.appliedRects = rects;
+ 	sl_gfx.appliedCount = count;
+@@ -213,22 +336,31 @@
+ 	H264_CONTEXT* h = surface->h264;
+ 
+ 	AcquireSRWLockExclusive(&sl_lock);
++	const BOOL seed = h->pYUV444Data[0] && h->pYUV444Data[1] && h->pYUV444Data[2];
++	const BOOL canStart = full || seed || sl_gfx.canvas;
+ 	if (gdi->context != sl_gfx.context)
+ 	{
++		sl_gate_prepare(gdi, surface, codec, stream, SL_G_NO_RENDERER, full, seed, canStart);
+ 		ReleaseSRWLockExclusive(&sl_lock);
+ 		return TRUE;
+ 	}
+ 	if (sl_gfx.lost && full)
+ 		sl_gfx.lost = FALSE;
+-	const BOOL compatible = codec == RDPGFX_CODECID_AVC444v2 && stream->LC <= 2 &&
+-	                         surface->outputMapped && !surface->windowMapped &&
+-	                         !surface->outputOriginX && !surface->outputOriginY &&
+-	                         width == (UINT32)gdi->width && height == (UINT32)gdi->height &&
+-	                         width == surface->outputTargetWidth && height == surface->outputTargetHeight &&
+-	                         width && height && !(width & 3) && !(height & 1) &&
+-	                         sl_rects(main->regionRects, main->numRegionRects, width, height) &&
+-	                         (stream->LC != 0 || sl_rects(auxiliary->regionRects, auxiliary->numRegionRects, width, height));
+-	if (!compatible || sl_gfx.fallbackRequested || (sl_gfx.surface && sl_gfx.surface != surface))
++	const UINT32 incompatible = (codec != RDPGFX_CODECID_AVC444v2 ? SL_G_CODEC : 0) |
++	    (stream->LC > 2 ? SL_G_LC : 0) |
++	    (!surface->outputMapped || surface->windowMapped ? SL_G_MAP : 0) |
++	    (surface->outputOriginX || surface->outputOriginY ? SL_G_ORIGIN : 0) |
++	    (width != (UINT32)gdi->width || height != (UINT32)gdi->height ? SL_G_GDI_DIM : 0) |
++	    (width != surface->outputTargetWidth || height != surface->outputTargetHeight ? SL_G_TARGET_DIM : 0) |
++	    (!width || !height || (width & 3) || (height & 1) ? SL_G_DIM : 0) |
++	    (!sl_rects(main->regionRects, main->numRegionRects, width, height) ? SL_G_MAIN : 0) |
++	    (stream->LC == 0 && !sl_rects(auxiliary->regionRects, auxiliary->numRegionRects, width, height) ? SL_G_AUX : 0) |
++	    (sl_gfx.fallbackRequested ? SL_G_COPY : 0) |
++	    (sl_gfx.surface && sl_gfx.surface != surface ? SL_G_OTHER : 0);
++	const UINT32 reason = incompatible | (sl_gfx.blocked ? SL_G_BLOCKED : 0) |
++	    (sl_gfx.lost ? SL_G_LOST : 0) | (!canStart ? SL_G_SEED : 0);
++	sl_gate_prepare(gdi, surface, codec, stream, reason, full, seed, canStart);
++	if (incompatible)
+ 	{
+ 		ReleaseSRWLockExclusive(&sl_lock);
+ 		return sl_before_cpu(gdi);
+@@ -236,8 +368,8 @@
+ 	sl_gfx.segment = FALSE;
+ 	sl_gfx.tryGpu = FALSE;
+ 	sl_gfx.appliedCount = 0;
+-	sl_gfx.allowSeed = !!h->pYUV444Data[0] && !!h->pYUV444Data[1] && !!h->pYUV444Data[2];
+-	sl_gfx.canStart = full || sl_gfx.allowSeed || sl_gfx.canvas;
++	sl_gfx.allowSeed = seed;
++	sl_gfx.canStart = canStart;
+ 	if (!sl_gfx.blocked && !sl_gfx.lost && sl_gfx.canStart)
+ 	{
+ 		sl_gfx.surface = surface;
+--- a/libfreerdp/codec/h264_ffmpeg.c
++++ b/libfreerdp/codec/h264_ffmpeg.c
+@@ -2,7 +2,7 @@
+  * FreeRDP: A Remote Desktop Protocol Implementation
+  * H.264 Bitmap Compression
+  *
+- * Copyright 2015 Marc-André Moreau <marcandre.moreau@gmail.com>
++ * Copyright 2015 Marc-Andr茅 Moreau <marcandre.moreau@gmail.com>
+  * Copyright 2014 Mike McDonald <Mike.McDonald@software.dell.com>
+  * Copyright 2014 erbth <t.erbesdobler@team103.com>
+  *
+@@ -842,6 +842,27 @@
+ 			WLog_Print(h264->log, WLOG_ERROR, "Strict D3D11VA rejected a texture without decoder binding");
+ 			goto fail;
+ 		}
++		if (h264->slGpuDecoder)
++		{
++			static UINT32 used = 0;
++			static unsigned seen[4][5];
++			const unsigned key[] = { (unsigned)frame->width, (unsigned)frame->height,
++			                         (unsigned)texture.Width, (unsigned)texture.Height, (unsigned)texture.Format };
++			BOOL changed = used < ARRAYSIZE(seen);
++			for (UINT32 i = 0; changed && i < used; i++)
++				changed = memcmp(key, seen[i], sizeof(key)) != 0;
++			if (changed)
++			{
++				memcpy(seen[used++], key, sizeof(key));
++				fprintf(stderr, "SOULLINK_RDP_GPU_GATE decoded frame=%ux%u coded=%ux%u "
++				                "texture=%ux%u format=%u crop=%u,%u,%u,%u rects=%u\n",
++				        key[0], key[1], (unsigned)sys->codecDecoderContext->coded_width,
++				        (unsigned)sys->codecDecoderContext->coded_height, key[2], key[3], key[4],
++				        (unsigned)frame->crop_left, (unsigned)frame->crop_top,
++				        (unsigned)frame->crop_right, (unsigned)frame->crop_bottom,
++				        (unsigned)h264->slGpuRectCount);
++			}
++		}
+ 		if (h264->slGpuDecoder && h264->slGpuRectCount && texture.Format == DXGI_FORMAT_NV12 &&
+ 		    h264->slGpuDecoder(h264->slGpuState, frame->data[0], (UINT32)(uintptr_t)frame->data[1],
+ 		                      (UINT32)frame->width, (UINT32)frame->height, h264->slGpuRects,

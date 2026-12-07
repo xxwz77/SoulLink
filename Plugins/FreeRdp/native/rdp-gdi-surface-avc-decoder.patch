@@ -1,0 +1,14 @@
+--- a/libfreerdp/gdi/gfx.c
++++ b/libfreerdp/gdi/gfx.c
+@@ -2410,7 +2410,10 @@
+ 		gfx->codecs = freerdp_client_codecs_new(flags);
+ 		if (!gfx->codecs)
+ 			return FALSE;
+-		if (!freerdp_client_codecs_prepare(gfx->codecs, FREERDP_CODEC_ALL, w, h))
++		/* AVC420 and AVC444 keep their decoder on each surface. The shared
++		 * GDI codecs never use the corresponding H.264 context. */
++		const UINT32 gfxCodecs = FREERDP_CODEC_ALL & ~(FREERDP_CODEC_AVC420 | FREERDP_CODEC_AVC444);
++		if (!freerdp_client_codecs_prepare(gfx->codecs, gfxCodecs, w, h))
+ 			return FALSE;
+ 	}
+ 	InitializeCriticalSection(&gfx->mux);

@@ -99,9 +99,6 @@ internal sealed partial class RdpRenderClient
         return !_closing && IsWindow(_parent) && current is { RdpBackend: RdpClientBackend.FreeRdp }
             && ReferenceEquals(current, recovery.Connection.Account)
             && current.PasswordCipher == recovery.PasswordCipher
-            && (current.RdpH264HardwareDecode && current.RdpGraphicsCodecMode != RdpGraphicsCodecMode.NonAvc)
-                == recovery.Connection.HardwareDecode
-            && NormalizeCodecMode(current.RdpGraphicsCodecMode) == recovery.Connection.GraphicsCodecMode
             && FreeRdpMaskRole.IsConfigured(recovery.Target, current, AccountScope.IsAllowed(current, config),
                 config.Settings.IsRemoteControlEnabledFor(recovery.Target.Id), ExperimentalModule.Enabled);
     }

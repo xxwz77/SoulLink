@@ -1,0 +1,57 @@
+Allocate AVC444 encoder history and compressed luma only for compressor contexts.
+Applies to FreeRDP 197e97c in both SoulLink native build variants.
+
+--- a/libfreerdp/codec/h264.c
++++ b/libfreerdp/codec/h264.c
+@@ -721,6 +721,7 @@
+ 	UINT32* piDstStride = h264->iYUV444Stride;
+ 	BYTE** ppYUVDstData = h264->pYUV444Data;
+ 	BYTE** ppOldYUVDstData = h264->pOldYUV444Data;
++	const BOOL compressor = h264->Compressor;
+ 
+ 	nDstHeight = MAX(h264->height, nDstHeight);
+ 	const UINT32 pad = nDstHeight % 16;
+@@ -749,12 +750,18 @@
+ 			if (!tmp1)
+ 				return FALSE;
+ 			ppYUVDstData[x] = tmp1;
+-			BYTE* tmp2 = winpr_aligned_recalloc(ppOldYUVDstData[x], size, 1, 16);
+-			if (!tmp2)
+-				return FALSE;
+-			ppOldYUVDstData[x] = tmp2;
+-		}
+-
++			/* Only the encoder compares against the previous YUV frame. */
++			if (compressor)
++			{
++				BYTE* tmp2 = winpr_aligned_recalloc(ppOldYUVDstData[x], size, 1, 16);
++				if (!tmp2)
++					return FALSE;
++				ppOldYUVDstData[x] = tmp2;
++			}
++		}
++
++		/* The encoder keeps the compressed luma payload while encoding chroma. */
++		if (compressor)
+ 		{
+ 			BYTE* tmp = winpr_aligned_recalloc(h264->lumaData, size, 4, 16);
+ 			if (!tmp)
+@@ -773,7 +780,8 @@
+ 
+ 	for (UINT32 x = 0; x < 3; x++)
+ 	{
+-		if (!ppOldYUVDstData[x] || !ppYUVDstData[x] || (piDstSize[x] == 0) || (piDstStride[x] == 0))
++		if (!ppYUVDstData[x] || (compressor && !ppOldYUVDstData[x]) || (piDstSize[x] == 0) ||
++		    (piDstStride[x] == 0))
+ 		{
+ 			WLog_Print(h264->log, WLOG_ERROR,
+ 			           "YUV buffer not initialized! check your decoder settings");
+@@ -781,7 +789,7 @@
+ 		}
+ 	}
+ 
+-	if (!h264->lumaData)
++	if (compressor && !h264->lumaData)
+ 		goto fail;
+ 
+ 	return TRUE;

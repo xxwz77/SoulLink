@@ -1,6 +1,8 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
+using SoulLink.Models;
 using SoulLink.Services;
 
 namespace SoulLink.Plugins.FreeRdp;
@@ -8,11 +10,16 @@ namespace SoulLink.Plugins.FreeRdp;
 public sealed class FreeRdpPlugin : ISoulLinkDesktopPlugin, IExperimentalRdpRender
 {
     private readonly HashSet<RdpRenderClient> _clients = new();
+    private RdpHardwareAdapterProbe? _adapterProbe;
 
     bool IExperimentalRdpRender.HasRenderClient => RdpRenderClient.IsPackaged;
     bool IExperimentalRdpRender.HasHardwareDecodeClient => RdpRenderClient.IsHardwarePackaged;
+    bool IExperimentalRdpRender.HasNativePresenter => RdpRenderClient.IsPackaged;
+    bool IExperimentalRdpRender.HasHardwareAdapterPreferences => RdpRenderClient.IsHardwarePackaged;
     bool IExperimentalRdpRender.HasCodecPreferences => RdpRenderClient.IsPackaged && RdpRenderClient.IsHardwarePackaged;
     bool IExperimentalRdpRender.HasPauseMaskSettings => RdpRenderClient.IsPackaged;
+    Task<RdpHardwareDecodeAdapters> IExperimentalRdpRender.GetHardwareDecodeAdaptersAsync(CancellationToken cancellationToken)
+        => _adapterProbe?.GetAsync(cancellationToken) ?? Task.FromResult(RdpHardwareDecodeAdapters.None);
 
     IExperimentalRdpRenderClient IExperimentalRdpRender.CreateRenderClient()
     {
@@ -25,7 +32,11 @@ public sealed class FreeRdpPlugin : ISoulLinkDesktopPlugin, IExperimentalRdpRend
 
     private bool _suspended;
     public string Id => ExperimentalModule.FreeRdpId;
-    public void Start() => _suspended = false;
+    public void Start()
+    {
+        _suspended = false;
+        _adapterProbe ??= new RdpHardwareAdapterProbe();
+    }
     public bool TrySuspendForUpdate() => _suspended = _clients.Count == 0;
     public void ResumeAfterFailedUpdate() => _suspended = false;
     public System.Windows.FrameworkElement CreateLobbyView()
@@ -41,5 +52,10 @@ public sealed class FreeRdpPlugin : ISoulLinkDesktopPlugin, IExperimentalRdpRend
         return text;
     }
     public void SetLobbyViewActive(System.Windows.FrameworkElement view, bool active) { }
-    public Task StopAsync() => Task.WhenAll(_clients.ToArray().Select(client => client.CloseAsync()));
+    public Task StopAsync()
+    {
+        var probe = Interlocked.Exchange(ref _adapterProbe, null);
+        return Task.WhenAll(_clients.ToArray().Select(client => client.CloseAsync())
+            .Append(probe?.StopAsync() ?? Task.CompletedTask));
+    }
 }

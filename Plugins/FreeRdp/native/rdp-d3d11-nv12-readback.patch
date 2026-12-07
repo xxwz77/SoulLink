@@ -1,0 +1,184 @@
+--- a/libfreerdp/codec/h264_ffmpeg.c
++++ b/libfreerdp/codec/h264_ffmpeg.c
+@@ -372,6 +372,7 @@
+ 	int downloadWidth;
+ 	int downloadHeight;
+ 	enum AVPixelFormat downloadFormat;
++	AVBufferRef* downloadChroma;
+ #endif
+ } H264_CONTEXT_LIBAVCODEC;
+ 
+@@ -634,6 +635,71 @@
+ }
+ #endif
+ 
++#if defined(WITH_FFMPEG_HWACCEL)
++static void split_nv12_row(const BYTE* WINPR_RESTRICT uv, BYTE* WINPR_RESTRICT u,
++                           BYTE* WINPR_RESTRICT v, size_t width)
++{
++	for (size_t x = 0; x < width; x++)
++	{
++		u[x] = uv[2 * x];
++		v[x] = uv[2 * x + 1];
++	}
++}
++
++/* The transfer owns the NV12 luma until the next decode. For a same-size 8-bit
++ * limited-range frame no scaling or color conversion is needed. Only split UV. */
++static BOOL reuse_d3d11_nv12(H264_CONTEXT_LIBAVCODEC* sys, const AVFrame* frame,
++                            BYTE* data[3], UINT32 strides[3])
++{
++	if (frame->format != AV_PIX_FMT_NV12 ||
++	    (frame->color_range != AVCOL_RANGE_UNSPECIFIED && frame->color_range != AVCOL_RANGE_MPEG) ||
++	    frame->width <= 0 || frame->height <= 0 || frame->width > UINT16_MAX ||
++	    frame->height > UINT16_MAX || (frame->width & 1) || (frame->height & 1) ||
++	    !frame->data[0] || !frame->data[1] ||
++	    frame->linesize[0] < frame->width || frame->linesize[1] < frame->width)
++		return FALSE;
++
++	const size_t width = (size_t)frame->width / 2;
++	const size_t rows = (size_t)frame->height / 2;
++	const size_t stride = (width + 31) & ~(size_t)31;
++	const size_t plane = rows * stride + AV_INPUT_BUFFER_PADDING_SIZE;
++	if (!sys->downloadChroma)
++		sys->downloadChroma = av_buffer_allocz(plane * 2);
++	if (!sys->downloadChroma || sys->downloadChroma->size != plane * 2)
++		return FALSE;
++
++	BYTE* u = sys->downloadChroma->data;
++	BYTE* v = u + plane;
++	for (size_t y = 0; y < rows; y++)
++		split_nv12_row(frame->data[1] + y * (size_t)frame->linesize[1], u + y * stride,
++		               v + y * stride, width);
++	data[0] = frame->data[0];
++	data[1] = u;
++	data[2] = v;
++	strides[0] = (UINT32)frame->linesize[0];
++	strides[1] = strides[2] = (UINT32)stride;
++	return TRUE;
++}
++
++static int libavcodec_convert_swscale(H264_CONTEXT_LIBAVCODEC* sys, const AVFrame* source)
++{
++	if (!sys->swsctx)
++	{
++		sys->swsctx = sws_getContext(source->width, source->height, source->format,
++		                             source->width, source->height, sys->videoFrame->format,
++		                             SWS_BILINEAR, nullptr, nullptr, nullptr);
++		if (!sys->swsctx)
++			return AVERROR(ENOMEM);
++	}
++
++#if LIBSWSCALE_VERSION_INT >= AV_VERSION_INT(6, 4, 100)
++	return sws_scale_frame(sys->swsctx, sys->videoFrame, source);
++#else
++#error "Need SWScale >= 6.4.100"
++#endif
++}
++#endif
++
+ static int libavcodec_decompress(H264_CONTEXT* WINPR_RESTRICT h264,
+                                  const BYTE* WINPR_RESTRICT pSrcData, UINT32 SrcSize)
+ {
+@@ -653,6 +719,9 @@
+ 	H264_CONTEXT_LIBAVCODEC* sys = (H264_CONTEXT_LIBAVCODEC*)h264->pSystemData;
+ 	BYTE** pYUVData = h264->pYUVData;
+ 	UINT32* iStride = h264->iStride;
++#if defined(WITH_FFMPEG_HWACCEL)
++	BOOL reusedLuma = FALSE;
++#endif
+ 
+ 	WINPR_ASSERT(sys);
+ 
+@@ -751,6 +820,7 @@
+ 			av_frame_unref(sys->videoFrame);
+ 			sys->videoFrame->format = AV_PIX_FMT_YUV420P;
+ 			av_frame_unref(sys->cpuVideoFrame);
++			av_buffer_unref(&sys->downloadChroma);
+ 			sws_freeContext(sys->swsctx);
+ 			sys->swsctx = nullptr;
+ 			sys->hwFrameSupportsNativeFormat = -1;
+@@ -805,26 +875,33 @@
+ 
+ 		if (gotFrame && (target != sys->videoFrame))
+ 		{
+-			if (!sys->swsctx)
++			reusedLuma = sys->requireD3D11VA && !h264->hevc444 &&
++			             sys->videoFrame->format == AV_PIX_FMT_YUV420P &&
++			             reuse_d3d11_nv12(sys, target, pYUVData, iStride);
++			if (reusedLuma)
+ 			{
+-				sys->swsctx = sws_getContext(target->width, target->height, target->format,
+-				                             target->width, target->height, sys->videoFrame->format,
+-				                             SWS_BILINEAR, nullptr, nullptr, nullptr);
+-				if (!sys->swsctx)
++				// Preserve the visible dimensions used to detect new decoder surfaces.
++				if (sys->videoFrame->buf[0])
++					av_frame_unref(sys->videoFrame);
++				sys->videoFrame->format = AV_PIX_FMT_YUV420P;
++				sys->videoFrame->width = target->width;
++				sys->videoFrame->height = target->height;
++				if (sys->swsctx)
++				{
++					sws_freeContext(sys->swsctx);
++					sys->swsctx = nullptr;
++				}
++			}
++			else
++			{
++				av_buffer_unref(&sys->downloadChroma);
++				status = libavcodec_convert_swscale(sys, target);
++				if (status < 0)
++				{
++					WLog_Print(h264->log, WLOG_ERROR, "Failed to convert video frame (status=%d) (%s)",
++					           status, av_err2str(status));
+ 					goto fail;
+-			}
+-
+-#if LIBSWSCALE_VERSION_INT >= AV_VERSION_INT(6, 4, 100)
+-			status = sws_scale_frame(sys->swsctx, sys->videoFrame, target);
+-#else
+-#error "Need SWScale >= 6.4.100"
+-#endif
+-
+-			if (status < 0)
+-			{
+-				WLog_Print(h264->log, WLOG_ERROR, "Failed to convert video frame (status=%d) (%s)",
+-				           status, av_err2str(status));
+-				goto fail;
++				}
+ 			}
+ 		}
+ 	}
+@@ -857,12 +934,17 @@
+ 				goto fail;
+ 		}
+ 
+-		pYUVData[0] = sys->videoFrame->data[0];
+-		pYUVData[1] = sys->videoFrame->data[1];
+-		pYUVData[2] = sys->videoFrame->data[2];
+-		iStride[0] = (UINT32)MAX(0, sys->videoFrame->linesize[0]);
+-		iStride[1] = (UINT32)MAX(0, sys->videoFrame->linesize[1]);
+-		iStride[2] = (UINT32)MAX(0, sys->videoFrame->linesize[2]);
++#if defined(WITH_FFMPEG_HWACCEL)
++		if (!reusedLuma)
++#endif
++		{
++			pYUVData[0] = sys->videoFrame->data[0];
++			pYUVData[1] = sys->videoFrame->data[1];
++			pYUVData[2] = sys->videoFrame->data[2];
++			iStride[0] = (UINT32)MAX(0, sys->videoFrame->linesize[0]);
++			iStride[1] = (UINT32)MAX(0, sys->videoFrame->linesize[1]);
++			iStride[2] = (UINT32)MAX(0, sys->videoFrame->linesize[2]);
++		}
+ 
+ 		h264->YUVWidth = WINPR_ASSERTING_INT_CAST(UINT32, sys->videoFrame->width);
+ 		h264->YUVHeight = WINPR_ASSERTING_INT_CAST(UINT32, sys->videoFrame->height);
+@@ -1121,6 +1203,7 @@
+ 
+ 	if (sys->hwctx)
+ 		av_buffer_unref(&sys->hwctx);
++	av_buffer_unref(&sys->downloadChroma);
+ 	sws_freeContext(sys->swsctx);
+ 
+ #if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(57, 80, 100)
