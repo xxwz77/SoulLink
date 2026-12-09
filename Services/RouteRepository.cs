@@ -372,8 +372,10 @@ internal static partial class RouteRepository
                 if (!string.Equals(Path.GetExtension(path), ".zip", StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("请选择路线 ZIP 或文件夹。");
                 using var zip = File.OpenRead(path);
-                if (zip.Length is <= 0 or > MaxPackBytes)
-                    throw new InvalidDataException("请选择不超过 512 MiB 的非空 ZIP 文件。");
+                if (zip.Length == 0)
+                    throw new InvalidDataException("所选 ZIP 是空文件，请重新压缩路线。");
+                if (zip.Length > MaxPackBytes)
+                    throw new InvalidDataException("本地路线 ZIP 不能超过 512 MiB。");
                 using var body = new StreamContent(zip);
                 body.Headers.ContentType = new MediaTypeHeaderValue("application/zip");
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);

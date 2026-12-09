@@ -61,6 +61,9 @@ internal static partial class RemoteLink
             if (route.Length == 0 && method == HttpMethod.Get &&
                 response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed)
                 throw new RouteRepositoryUnavailableException();
+            if (method == HttpMethod.Post && route == "/package"
+                && response.StatusCode == HttpStatusCode.RequestEntityTooLarge)
+                throw new IOException(await ReadRouteUploadTooLargeAsync(response, ct).ConfigureAwait(false));
             string message = response.StatusCode switch
             {
                 HttpStatusCode.NotFound => "当前 SoulLink 服务器没有提供路线仓库或此历史版本。",
@@ -78,5 +81,35 @@ internal static partial class RemoteLink
             }
             throw new IOException(message);
         }
+    }
+
+    // Proxies may produce their own 413. Do not mistake it for the archive/merge limit, or retry a POST.
+    private static async Task<string> ReadRouteUploadTooLargeAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        const string unknown = "服务器拒收路线 ZIP（HTTP 413），未返回具体限额。ZIP 在 512 MiB 内仍失败时，请管理员检查路线仓库上传路径的代理设置。";
+        const int maxBytes = 1024;
+        var content = response.Content;
+        if (!string.Equals(content.Headers.ContentType?.MediaType, "text/plain", StringComparison.OrdinalIgnoreCase)
+            || content.Headers.ContentLength is 0 or > maxBytes) return unknown;
+
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(TimeSpan.FromSeconds(3));
+        try
+        {
+            await using var stream = await content.ReadAsStreamAsync(budget.Token).ConfigureAwait(false);
+            byte[] bytes = new byte[maxBytes + 1];
+            int count = await stream.ReadAtLeastAsync(bytes, bytes.Length, throwOnEndOfStream: false,
+                cancellationToken: budget.Token).ConfigureAwait(false);
+            if (count > maxBytes) return unknown;
+            return Encoding.UTF8.GetString(bytes, 0, count).Trim() switch
+            {
+                "ZIP 大小不能超过 512 MiB。" => "服务器校验发现上传的 ZIP 超过 512 MiB。",
+                "合并后的路线包不能超过 512 MiB。" => "上传 ZIP 已到达仓库，但与现有路线合并后超过 512 MiB，未发布。请整理仓库后重试。",
+                _ => unknown
+            };
+        }
+        catch (Exception error) when (error is IOException or HttpRequestException
+            || error is OperationCanceledException && !ct.IsCancellationRequested)
+        { return unknown; }
     }
 }

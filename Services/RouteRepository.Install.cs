@@ -403,7 +403,7 @@ internal static partial class RouteRepository
         string prefix = string.Equals(name, "AutoPathing", StringComparison.OrdinalIgnoreCase) ? "" : name + "/";
         var pending = new Stack<string>();
         pending.Push(root);
-        int entries = 0;
+        int entries = 0, routes = 0;
         long expanded = 0;
         using var file = new FileStream(zip, FileMode.CreateNew);
         using (var archive = new ZipArchive(file, ZipArchiveMode.Create, leaveOpen: true))
@@ -425,6 +425,9 @@ internal static partial class RouteRepository
                     string route = prefix + Path.GetRelativePath(root, child).Replace('\\', '/');
                     if (!SafeRelativePath(route)) throw new InvalidDataException("路线名称无法用于仓库：" + route);
                     using var source = File.OpenRead(child);
+                    if (source.Length is <= 0 or > 16L * 1024 * 1024)
+                        throw new InvalidDataException("单条 JSON 路线须非空且不能超过 16 MiB：" + route);
+                    routes++;
                     expanded += source.Length;
                     if (expanded > MaxExpandedPackBytes) throw new InvalidDataException("路线文件夹不能超过 4 GiB。");
                     using var destination = archive.CreateEntry(route, CompressionLevel.Fastest).Open();
@@ -433,6 +436,7 @@ internal static partial class RouteRepository
                 }
             }
         }
+        if (routes == 0) throw new InvalidDataException("所选文件夹没有可上传的 JSON 路线。");
         if (file.Length > MaxPackBytes) throw new InvalidDataException("压缩后的路线包不能超过 512 MiB。");
     }
 
