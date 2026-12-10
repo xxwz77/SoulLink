@@ -591,6 +591,14 @@
                                     <TextBlock Text="连接行为" Style="{StaticResource Label}" Margin="0,10,0,0" />
                                     <CheckBox x:Name="AutoDiscCheck" Style="{StaticResource GlassCheckBox}" Margin="0,8,0,0"
                                               Content="连接前先把目标会话踢成断开（RDP 才能复用真实桌面）" />
+
+                                    <TextBlock Text="安全桌面（极简外壳）" Style="{StaticResource Label}" Margin="0,12,0,0" />
+                                    <CheckBox x:Name="SafeDesktopCheck" Style="{StaticResource GlassCheckBox}" Margin="0,8,0,0"
+                                              Content="启用安全桌面（跳过 explorer.exe，纯黑极简壳，纯 CPU 不调用显卡）"
+                                              Click="SafeDesktopCheck_Click" />
+                                    <TextBlock x:Name="SafeDesktopHint" Style="{StaticResource Caption}" Margin="2,4,0,0"
+                                               TextWrapping="Wrap"
+                                               Text="仅对当前本机子账号生效，注销并重新登录后切换；不改动主账号与其他用户。会话内可随时按 Ctrl+Shift+Esc 打开任务管理器。" />
                                 </StackPanel>
                             </ScrollViewer>
 

@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>false</UseWPF>
+    <UseWindowsForms>false</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AssemblyName>SoulLink.SafeShell</AssemblyName>
+    <PlatformTarget>x64</PlatformTarget>
+    <RollForward>LatestMajor</RollForward>
+    <PublishSingleFile Condition="'$(RuntimeIdentifier)' != ''">true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract Condition="'$(RuntimeIdentifier)' != ''">true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>false</EnableCompressionInSingleFile>
+    <DebugType>none</DebugType>
+    <Version>1.0.0</Version>
+    <FileVersion>$(Version).0</FileVersion>
+    <AssemblyVersion>$(Version).0</AssemblyVersion>
+    <AssemblyTitle>SoulLink 安全桌面极简壳</AssemblyTitle>
+    <Product>SoulLink</Product>
+    <Description>纯 CPU 无桌面保活外壳，不创建图形表面、不调用显卡</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="NativeMethods.cs" />
+    <Compile Include="TrayHostWindow.cs" />
+    <Compile Include="TrayPopupWindow.cs" />
+    <Compile Include="Program.cs" />
+  </ItemGroup>
+</Project>

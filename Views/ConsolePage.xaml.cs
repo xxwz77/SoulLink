@@ -2546,6 +2546,7 @@ namespace SoulLink.Views
                 RdpScaleMode = src.RdpScaleMode,
                 RdpColorDepth = src.RdpColorDepth,
                 RdpAutoDisconnect = src.RdpAutoDisconnect,
+                SafeDesktopEnabled = src.SafeDesktopEnabled,
                 RdpLowBandwidth = src.RdpLowBandwidth,
                 RdpAudioMode = src.RdpAudioMode,
                 RdpAudioCapture = src.RdpAudioCapture,
@@ -2713,9 +2714,83 @@ namespace SoulLink.Views
 
             AutoDiscCheck.IsEnabled = RdpConsole.UsesLocalSession(a);
             AutoDiscCheck.IsChecked = AutoDiscCheck.IsEnabled && a.RdpAutoDisconnect;
+            RefreshSafeDesktopControl(a);
             PasswordBox.Password = "";
 
             _loadingConfig = false;
+        }
+
+        private void RefreshSafeDesktopControl(Account account)
+        {
+            if (!SafeDesktopService.CanConfigureAccount(account, out string reason))
+            {
+                SafeDesktopCheck.IsEnabled = false;
+                SafeDesktopCheck.IsChecked = false;
+                SafeDesktopHint.Text = reason;
+                return;
+            }
+
+            bool? loadedState = SafeDesktopService.TryQueryLoadedState(account.UserName);
+            bool effective = loadedState ?? account.SafeDesktopEnabled;
+            if (loadedState.HasValue && account.SafeDesktopEnabled != loadedState.Value)
+            {
+                account.SafeDesktopEnabled = loadedState.Value;
+                ConfigStore.Save(App.Config);
+            }
+
+            SafeDesktopCheck.IsEnabled = true;
+            SafeDesktopCheck.IsChecked = effective;
+            SafeDesktopHint.Text = effective
+                ? "当前已为该子账号配置纯黑极简安全桌面（纯 CPU，不调用显卡）。若账号已在线，注销并重新登录后生效；会话内可按 Ctrl+Shift+Esc 打开任务管理器。"
+                : "仅对当前本机子账号生效，跳过 explorer.exe 与桌面壳进程，不改动主账号与其他用户。开启后需注销并重新登录该子账号生效。";
+        }
+
+        private async void SafeDesktopCheck_Click(object sender, RoutedEventArgs e)
+        {
+            if (_loadingConfig) return;
+            var row = _editing;
+            if (row == null) return;
+            var account = row.Account;
+            bool desired = SafeDesktopCheck.IsChecked == true;
+            string targetAccountId = account.Id;
+            string targetUserName = account.UserName;
+
+            SafeDesktopCheck.IsEnabled = false;
+            SafeDesktopHint.Text = desired ? "正在部署纯 CPU 极简壳并写入子账号策略…" : "正在恢复该子账号的标准桌面策略…";
+            CfgSub.Text = SafeDesktopHint.Text;
+
+            var result = await Task.Run(() => SafeDesktopService.ApplyForUser(targetUserName, desired));
+
+            if (result.Ok)
+            {
+                account.SafeDesktopEnabled = result.Enabled;
+                ConfigStore.Save(App.Config);
+                LogBus.Ok((result.Enabled ? "已启用安全桌面：" : "已关闭安全桌面：") + account.Caption, result.Message);
+            }
+            else
+            {
+                LogBus.Warn("安全桌面设置未生效：" + account.Caption, result.Message);
+            }
+
+            if (_editing?.Account.Id != targetAccountId) return;
+
+            _loadingConfig = true;
+            SafeDesktopCheck.IsChecked = result.Ok ? result.Enabled : account.SafeDesktopEnabled;
+            SafeDesktopCheck.IsEnabled = SafeDesktopService.CanConfigureAccount(account, out _);
+            SafeDesktopHint.Text = result.Message;
+            CfgSub.Text = result.Message;
+            _loadingConfig = false;
+        }
+
+        private static void TryRestoreSafeDesktopOnAccountRemoved(Account removed)
+        {
+            if (!removed.SafeDesktopEnabled || string.IsNullOrWhiteSpace(removed.UserName)) return;
+            string bare = SessionService.BareName(removed.UserName);
+            bool stillReferenced = App.Config.Accounts.Any(a =>
+                a.SafeDesktopEnabled &&
+                string.Equals(SessionService.BareName(a.UserName), bare, StringComparison.OrdinalIgnoreCase));
+            if (stillReferenced) return;
+            _ = Task.Run(() => SafeDesktopService.ApplyForUser(removed.UserName, enable: false));
         }
 
         private static void SelectByTag(ComboBox box, string tag)
@@ -2801,6 +2876,9 @@ namespace SoulLink.Views
 
             ConfigStore.Save(App.Config);
             UpdateLanPairingEntry(a);
+            _loadingConfig = true;
+            RefreshSafeDesktopControl(a);
+            _loadingConfig = false;
             bool keyboardApplied = ApplyToOpenConsoles(row, keyboardChanged);
             RebuildUserList();
             RenderTabs();
@@ -2819,6 +2897,7 @@ namespace SoulLink.Views
             App.Config.Accounts.RemoveAll(x => x.Id == row.Account.Id);
             ConfigStore.Save(App.Config);
             LanAgentHost.AccountRemoved(row.Account);
+            TryRestoreSafeDesktopOnAccountRemoved(row.Account);
 
             RemoveTile(row);
             if (ReferenceEquals(_viewing, row))
@@ -2845,6 +2924,7 @@ namespace SoulLink.Views
             App.Config.Accounts.RemoveAll(x => x.Id == row.Account.Id);
             ConfigStore.Save(App.Config);
             LanAgentHost.AccountRemoved(row.Account);
+            TryRestoreSafeDesktopOnAccountRemoved(row.Account);
             _editing = null;
             RemoveTile(row);
             if (ReferenceEquals(_viewing, row)) { _viewing = null; ShowConfigPage(); }
