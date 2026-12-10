@@ -22,6 +22,9 @@
     <Description>纯 CPU 无桌面保活外壳，不创建图形表面、不调用显卡</Description>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="NativeMethods.cs" />
+    <Compile Include="TrayHostWindow.cs" />
+    <Compile Include="TrayPopupWindow.cs" />
     <Compile Include="Program.cs" />
   </ItemGroup>
 </Project>

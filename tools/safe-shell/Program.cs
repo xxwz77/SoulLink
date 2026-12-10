@@ -2,14 +2,15 @@ using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
+using static SoulLink.SafeShell.NativeMethods;
 
 namespace SoulLink.SafeShell;
 
 /// <summary>
 /// 纯 CPU 极简安全桌面外壳：
 /// - 作为子账号的自定义 Winlogon/Policies Shell 常驻，替代 explorer.exe；
-/// - 不使用 WPF / WinForms / D3D / DXGI / Direct2D / WebView2，不创建任何可见窗口或图形表面；
-/// - 仅通过 HWND_MESSAGE 接收会话注销消息（WM_QUERYENDSESSION / WM_ENDSESSION），平时阻塞在 GetMessageW（0% CPU）；
+/// - 实现极简 Shell_TrayWnd 收容全会话托盘图标（平时零绘制、不创建图形表面）；
+/// - 鼠标移入屏幕底边 20 像素时按需呼出极简 GDI 托盘弹窗，点击即唤起目标程序；
 /// - 与 SoulLink.Agent.exe 完全解耦，代理热更新不会触发此进程退出或导致 RDP 会话注销。
 /// </summary>
 internal static class Program
@@ -17,17 +18,15 @@ internal static class Program
     private const string InstanceMutexName = "Local\\SoulLink.SafeShell.Instance";
     private const string RestoreExplorerEventName = "Local\\SoulLink.SafeShell.RestoreExplorer";
     private const string ShutdownEventName = "Local\\SoulLink.SafeShell.Shutdown";
+    private const int EdgeTriggerHeightPx = 20;
 
-    private const uint WM_CLOSE = 0x0010;
-    private const uint WM_DESTROY = 0x0002;
-    private const uint WM_QUERYENDSESSION = 0x0011;
-    private const uint WM_ENDSESSION = 0x0016;
-    private const uint WM_QUIT = 0x0012;
-    private static readonly IntPtr HWND_MESSAGE = new(-3);
-
-    private static WndProcDelegate? _wndProcKeepAlive;
-    private static IntPtr _messageHwnd;
     private static uint _mainThreadId;
+    private static TrayHostWindow? _trayHost;
+    private static TrayPopupWindow? _trayPopup;
+    private static HookProcDelegate? _mouseHookKeepAlive;
+    private static IntPtr _mouseHook;
+    private static bool _wasInBottomEdge;
+    private static POINT _lastTriggerPoint;
 
     [STAThread]
     private static int Main(string[] args)
@@ -61,20 +60,80 @@ internal static class Program
 
         try
         {
-            _messageHwnd = CreateMessageOnlyWindow();
+            _trayPopup = new TrayPopupWindow();
+            _trayHost = new TrayHostWindow(ShowTrayPopup);
+
+            _mouseHookKeepAlive = MouseHookProc;
+            _mouseHook = SetWindowsHookExW(WH_MOUSE_LL, _mouseHookKeepAlive, GetModuleHandleW(null), 0);
+
             RunMessageLoop();
         }
         finally
         {
             try { shutdownEvent.Set(); } catch { }
-            if (_messageHwnd != IntPtr.Zero)
+
+            if (_mouseHook != IntPtr.Zero)
             {
-                DestroyWindow(_messageHwnd);
-                _messageHwnd = IntPtr.Zero;
+                UnhookWindowsHookEx(_mouseHook);
+                _mouseHook = IntPtr.Zero;
             }
+            _trayPopup?.Dispose();
+            _trayPopup = null;
+            _trayHost?.Dispose();
+            _trayHost = null;
         }
 
         return 0;
+    }
+
+    private static void ShowTrayPopup()
+    {
+        if (_trayHost == null || _trayPopup == null || _trayPopup.IsOpen)
+        {
+            return;
+        }
+
+        var items = _trayHost.GetVisibleEntriesSnapshot();
+        _trayPopup.Show(items, _lastTriggerPoint);
+    }
+
+    private static IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0 && (uint)wParam.ToInt64() == WM_MOUSEMOVE && lParam != IntPtr.Zero)
+        {
+            var hookData = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+            POINT pt = hookData.pt;
+
+            int bottom = GetMonitorBottom(pt);
+            bool inBottomEdge = pt.Y >= bottom - EdgeTriggerHeightPx && pt.Y <= bottom;
+
+            if (!inBottomEdge)
+            {
+                _wasInBottomEdge = false;
+            }
+            else if (!_wasInBottomEdge)
+            {
+                _wasInBottomEdge = true;
+                if (_trayHost != null && _trayHost.Handle != IntPtr.Zero && _trayPopup != null && !_trayPopup.IsOpen)
+                {
+                    _lastTriggerPoint = pt;
+                    PostMessageW(_trayHost.Handle, TrayHostWindow.WM_APP_SHOW_POPUP, IntPtr.Zero, IntPtr.Zero);
+                }
+            }
+        }
+
+        return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+    }
+
+    private static int GetMonitorBottom(POINT pt)
+    {
+        var mi = new MONITORINFO { cbSize = (uint)Marshal.SizeOf<MONITORINFO>() };
+        IntPtr monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+        if (monitor != IntPtr.Zero && GetMonitorInfoW(monitor, ref mi))
+        {
+            return mi.rcMonitor.Bottom;
+        }
+        return GetSystemMetrics(SM_CYSCREEN);
     }
 
     private static void WatchControlEvents(EventWaitHandle restoreEvent, EventWaitHandle shutdownEvent)
@@ -130,31 +189,6 @@ internal static class Program
         }
     }
 
-    private static IntPtr CreateMessageOnlyWindow()
-    {
-        const string className = "SoulLink.SafeShell.MessageWindow";
-        _wndProcKeepAlive = WndProc;
-        var wc = new WNDCLASSEXW
-        {
-            cbSize = (uint)Marshal.SizeOf<WNDCLASSEXW>(),
-            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProcKeepAlive),
-            hInstance = GetModuleHandleW(null),
-            lpszClassName = className,
-        };
-        RegisterClassExW(ref wc);
-
-        return CreateWindowExW(
-            0,
-            className,
-            "SoulLink SafeShell",
-            0,
-            0, 0, 0, 0,
-            HWND_MESSAGE,
-            IntPtr.Zero,
-            wc.hInstance,
-            IntPtr.Zero);
-    }
-
     private static void RunMessageLoop()
     {
         while (true)
@@ -165,106 +199,4 @@ internal static class Program
             DispatchMessageW(ref msg);
         }
     }
-
-    private static IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
-    {
-        switch (msg)
-        {
-            case WM_QUERYENDSESSION:
-                return new IntPtr(1);
-            case WM_ENDSESSION:
-                if (wParam != IntPtr.Zero) PostQuitMessage(0);
-                return IntPtr.Zero;
-            case WM_CLOSE:
-                DestroyWindow(hWnd);
-                return IntPtr.Zero;
-            case WM_DESTROY:
-                PostQuitMessage(0);
-                return IntPtr.Zero;
-            default:
-                return DefWindowProcW(hWnd, msg, wParam, lParam);
-        }
-    }
-
-    private delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct WNDCLASSEXW
-    {
-        public uint cbSize;
-        public uint style;
-        public IntPtr lpfnWndProc;
-        public int cbClsExtra;
-        public int cbWndExtra;
-        public IntPtr hInstance;
-        public IntPtr hIcon;
-        public IntPtr hCursor;
-        public IntPtr hbrBackground;
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string? lpszMenuName;
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string lpszClassName;
-        public IntPtr hIconSm;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct POINT
-    {
-        public int X;
-        public int Y;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MSG
-    {
-        public IntPtr hwnd;
-        public uint message;
-        public IntPtr wParam;
-        public IntPtr lParam;
-        public uint time;
-        public POINT pt;
-        public uint lPrivate;
-    }
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr GetModuleHandleW(string? lpModuleName);
-
-    [DllImport("kernel32.dll")]
-    private static extern uint GetCurrentThreadId();
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern ushort RegisterClassExW(ref WNDCLASSEXW lpwcx);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr CreateWindowExW(
-        uint dwExStyle,
-        string lpClassName,
-        string lpWindowName,
-        uint dwStyle,
-        int x, int y, int nWidth, int nHeight,
-        IntPtr hWndParent,
-        IntPtr hMenu,
-        IntPtr hInstance,
-        IntPtr lpParam);
-
-    [DllImport("user32.dll")]
-    private static extern bool DestroyWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern int GetMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
-
-    [DllImport("user32.dll")]
-    private static extern bool TranslateMessage(ref MSG lpMsg);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr DispatchMessageW(ref MSG lpMsg);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr DefWindowProcW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    private static extern void PostQuitMessage(int nExitCode);
-
-    [DllImport("user32.dll")]
-    private static extern bool PostThreadMessageW(uint idThread, uint msg, IntPtr wParam, IntPtr lParam);
 }
