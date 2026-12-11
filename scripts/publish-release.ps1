@@ -52,28 +52,6 @@ function Copy-Required([string]$Source, [string]$Target) {
     Copy-Item -LiteralPath $Source -Destination $Target
 }
 
-function Build-TpmEnrollment([string]$Stage) {
-    $go = if ($env:SOULLINK_GO_EXE) { $env:SOULLINK_GO_EXE } else { (Get-Command go -ErrorAction Stop).Source }
-    $binary = Join-Path $Stage 'tools/SoulLink.TpmEnrollment.exe'
-    $licenses = Join-Path $Stage 'licenses/TPM'
-    New-Item -ItemType Directory $licenses -Force | Out-Null
-    Push-Location (Join-Path $root 'tools/tpm-enrollment')
-    try {
-        & $go build -mod=readonly -trimpath -ldflags '-s -w' -o $binary .
-        if ($LASTEXITCODE -ne 0) { throw '设备注册工具构建失败。' }
-        foreach ($module in 'github.com/google/go-attestation','github.com/google/go-tpm','golang.org/x/sys') {
-            $directory = (& $go list -mod=readonly -m -f '{{.Dir}}' $module | Out-String).Trim()
-            if ($LASTEXITCODE -ne 0 -or !$directory) { throw "无法定位依赖许可证 $module" }
-            $notice = Join-Path $licenses (($module -replace '/', '-') + '.txt')
-            Copy-Required (Join-Path $directory 'LICENSE') $notice
-            (Get-Item -LiteralPath $notice).IsReadOnly = $false
-        }
-        $goRoot = (& $go env GOROOT | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or !$goRoot) { throw '无法定位 Go 许可证。' }
-        Copy-Required (Join-Path $goRoot 'LICENSE') (Join-Path $licenses 'Go.txt')
-    } finally { Pop-Location }
-}
-
 function Compress-ReleaseArchive([string]$Stage, [string]$Destination) {
     $entries = @(Get-ChildItem -LiteralPath $Stage | Where-Object Name -ne 'LOG')
     Compress-Archive -LiteralPath $entries.FullName -DestinationPath $Destination -CompressionLevel Optimal -Force
@@ -138,7 +116,6 @@ try {
         $_.Name -match '^(Vortice\..+|SharpGen\..+|Microsoft\.Windows\.UI\.Xaml|e_sqlite3)\.dll$'
     } | ForEach-Object { Copy-Required $_.FullName $core }
     Copy-Required 'tools/7za/7za.exe' "$core/tools"
-    Build-TpmEnrollment $core
     Copy-Required 'README.md' "$core/docs"
     Copy-Required 'THIRD-PARTY-NOTICES.txt' "$core/docs"
     New-Item -ItemType Directory -Path "$core/licenses/WebView2" -Force | Out-Null

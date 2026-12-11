@@ -188,7 +188,7 @@ public partial class SettingsPage
     private async void RemoteSendCode_Click(object sender, RoutedEventArgs e)
     {
         if (_remoteBusy || _testedRemoteEndpoint is not { } endpoint) return;
-        await RunRemoteActionAsync("正在验证设备并发送验证码…", async () =>
+        await RunRemoteActionAsync("正在发送邮箱验证码…", async () =>
         {
             var receipt = await RemoteLink.SendRegistrationCodeAsync(endpoint, RemoteUserBox.Text.Trim(),
                 RemoteEmailBox.Text.Trim());
