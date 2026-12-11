@@ -59,10 +59,10 @@ internal sealed partial class CoopWaitRoomControl : UserControl
     private readonly Button _edit = new() { Content = "编辑", Padding = new Thickness(9, 3, 9, 3) };
     private readonly Button _cancelEdit = new() { Content = "取消编辑", Visibility = Visibility.Collapsed };
     private readonly Button _generate = new() { Content = "生成配置组", IsEnabled = false };
-    private readonly ListBox _members = new() { Focusable = false };
+    private readonly RoomCardPanel _roomCards = new();
     private readonly TextBlock _membersStatus = Text("", "TextSecondary");
     private readonly TextBlock _status = new() {TextWrapping=TextWrapping.Wrap};
-    private readonly CoopMainOnlineSettingsControl _schedule = new();
+    private readonly SoulLink.Plugins.CoopDogfood.CoopMainOnlineSettingsControl _schedule = new();
     private CancellationTokenSource? _activity;
     private IDisposable? _ticker;
     private Task _pending = Task.CompletedTask;
@@ -706,56 +706,68 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         RenderWorkspace(seat);
     }
 
-    private sealed record RoomRosterHeading(string? Key);
+    private sealed record RoomRoster(string? Key, TextBlock Heading, ListBox Members);
 
     private void RenderMemberList()
     {
         var online = _rosterKnown ? _latest : [];
         var localSeats = _sessionRoles.Select(item => item.Selection.Seat).ToHashSet();
-        var rows = _members.Items.Cast<ListBoxItem>().ToArray();
-        var keyed = rows.Where(row => row.Tag is CoopOnlineMember).ToDictionary(row => ((CoopOnlineMember)row.Tag).Seat);
-        var headers = rows.Where(row => row.Tag is RoomRosterHeading).ToDictionary(row => (RoomRosterHeading)row.Tag);
-        var desired = new List<ListBoxItem>();
-        foreach (var group in online.GroupBy(member => member.RoomId)
+        var groups = online.GroupBy(member => member.RoomId)
             .OrderBy(group => group.Key != null).ThenBy(group => group.First().DisplayRoom, StringComparer.CurrentCulture)
-            .ThenBy(group => group.Key, StringComparer.Ordinal))
+            .ThenBy(group => group.Key, StringComparer.Ordinal).ToArray();
+        var roomKeys = groups.Select(group => group.Key).ToHashSet();
+        var cards = _roomCards.Children.Cast<Border>().ToArray();
+        foreach (var card in cards)
         {
-            var headingKey = new RoomRosterHeading(group.Key);
-            if (!headers.TryGetValue(headingKey, out var heading))
+            var roster = (RoomRoster)card.Tag;
+            if (roomKeys.Contains(roster.Key)) continue;
+            foreach (ListBoxItem row in roster.Members.Items)
+                if (row.ContextMenu is { } menu) menu.IsOpen = false;
+            _roomCards.Children.Remove(card);
+        }
+        for (int index = 0; index < groups.Length; index++)
+        {
+            var group = groups[index];
+            var card = Array.Find(cards, item => ((RoomRoster)item.Tag).Key == group.Key) ?? CreateRoomCard(group.Key);
+            var roster = (RoomRoster)card.Tag;
+            string roomName = group.First().DisplayRoom;
+            string heading = $"{roomName} · {group.Count()} 个在线角色";
+            if (roster.Heading.Text != heading)
             {
-                var label = Text("", "TextPrimary");
-                label.FontWeight = FontWeights.SemiBold;
-                label.Margin = new Thickness(4, 8, 0, 3);
-                AutomationProperties.SetHeadingLevel(label, AutomationHeadingLevel.Level2);
-                heading = new ListBoxItem
-                {
-                    Tag = headingKey, Content = label, Focusable = false, IsTabStop = false,
-                    IsHitTestVisible = false, IsEnabled = false, Padding = new Thickness(0)
-                };
+                roster.Heading.Text = heading;
+                AutomationProperties.SetName(roster.Members, roomName);
             }
-            ((TextBlock)heading.Content).Text = $"{group.First().DisplayRoom} · {group.Count()} 个在线角色";
-            desired.Add(heading);
-            foreach (var member in group.OrderByDescending(member => member.IsMine).ThenBy(member => member.Label))
-                desired.Add(MemberRow(member));
+            UpdateRoomMembers(roster.Members, group, localSeats);
+            if (index < _roomCards.Children.Count && ReferenceEquals(_roomCards.Children[index], card)) continue;
+            _roomCards.Children.Remove(card);
+            _roomCards.Children.Insert(index, card);
         }
-        var required = desired.ToHashSet();
-        foreach (var row in rows.Where(row => !required.Contains(row)))
-        {
-            if (row.ContextMenu is { } menu) menu.IsOpen = false;
-            _members.Items.Remove(row);
-        }
-        var selected = _members.SelectedItem;
-        for (int index = 0; index < desired.Count; index++)
-        {
-            var row = desired[index];
-            if (index < _members.Items.Count && ReferenceEquals(_members.Items[index], row)) continue;
-            _members.Items.Remove(row);
-            _members.Items.Insert(index, row);
-        }
-        if (selected != null && _members.Items.Contains(selected)) _members.SelectedItem = selected;
         _membersStatus.Text = _rosterKnown ? (online.Length == 0 ? "暂无角色在线。" : "")
             : _roomFailure ?? (_roomRefreshing ? "正在加载房间…" : "尚未刷新房间。");
         _membersStatus.Visibility = _membersStatus.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void UpdateRoomMembers(ListBox list, IEnumerable<CoopOnlineMember> members, HashSet<Guid> localSeats)
+    {
+        var rows = list.Items.Cast<ListBoxItem>().ToArray();
+        var keyed = rows.ToDictionary(row => ((CoopOnlineMember)row.Tag).Seat);
+        var desired = members.OrderByDescending(member => member.IsMine).ThenBy(member => member.Label)
+            .Select(MemberRow).ToArray();
+        var required = desired.ToHashSet();
+        var selected = list.SelectedItem;
+        foreach (var row in rows.Where(row => !required.Contains(row)))
+        {
+            if (row.ContextMenu is { } menu) menu.IsOpen = false;
+            list.Items.Remove(row);
+        }
+        for (int index = 0; index < desired.Length; index++)
+        {
+            var row = desired[index];
+            if (index < list.Items.Count && ReferenceEquals(list.Items[index], row)) continue;
+            list.Items.Remove(row);
+            list.Items.Insert(index, row);
+        }
+        if (selected is ListBoxItem selectedRow && required.Contains(selectedRow)) list.SelectedItem = selectedRow;
 
         ListBoxItem MemberRow(CoopOnlineMember member)
         {

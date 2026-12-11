@@ -24,6 +24,10 @@ internal sealed partial class CoopWaitRoomControl
     private sealed record SessionTab(string Label, string AccountId);
     private const int RoomPage = 0, SchedulePage = 1, RidesPage = 2, LogPage = 3, RolesPage = 4, RoomSettingsPage = 5;
     private const string RoomSettingsTitle = "房间管理";
+    private static readonly ControlTemplate RoomMembersTemplate = new(typeof(ListBox))
+    {
+        VisualTree = new FrameworkElementFactory(typeof(ItemsPresenter))
+    };
     private readonly ObservableCollection<string> _sectionItems = ["状态与联机控制", "狗粮排程", "发车记录", "日志", "角色与配置组"];
     private readonly ListBox _sessionTabs = new() { DisplayMemberPath = nameof(SessionTab.Label), IsTabStop = true };
     private readonly ListBox _sections = new() { IsTabStop = true };
@@ -72,15 +76,12 @@ internal sealed partial class CoopWaitRoomControl
         AutomationProperties.SetLiveSetting(_serviceStatus, AutomationLiveSetting.Polite);
         AutomationProperties.SetName(_sessionTabs, "Windows 会话");
         AutomationProperties.SetName(_sections, "联机狗粮功能");
-        AutomationProperties.SetName(_members, "房间在线角色");
         _sections.ItemsSource = _sectionItems;
         _roomSettings.Changed += UpdateRoomSettings;
         _sessionTabs.SetResourceReference(StyleProperty, "GlassListBox");
         _sections.SetResourceReference(StyleProperty, "GlassListBox");
-        _members.SetResourceReference(StyleProperty, "GlassListBox");
         KeyboardNavigation.SetTabNavigation(_sessionTabs, KeyboardNavigationMode.Once);
         KeyboardNavigation.SetTabNavigation(_sections, KeyboardNavigationMode.Once);
-        KeyboardNavigation.SetTabNavigation(_members, KeyboardNavigationMode.Once);
         _sessionTabs.ItemsPanel = new ItemsPanelTemplate(new FrameworkElementFactory(typeof(WrapPanel)));
         _sessionTabs.SelectionChanged += (_, _) => SwitchSession();
 
@@ -224,8 +225,13 @@ internal sealed partial class CoopWaitRoomControl
         var rosterHeader = SectionContent("房间在线角色", _membersStatus);
         DockPanel.SetDock(rosterHeader, Dock.Top);
         roster.Children.Add(rosterHeader);
-        ScrollViewer.SetVerticalScrollBarVisibility(_members, ScrollBarVisibility.Auto);
-        roster.Children.Add(_members);
+        roster.Children.Add(new ScrollViewer
+        {
+            Content = _roomCards,
+            Focusable = false,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        });
         var rosterCard = Card(roster, new Thickness(0, gap, 0, 0));
         var room = new Grid();
         room.RowDefinitions.Add(new() { Height = GridLength.Auto });
@@ -252,6 +258,63 @@ internal sealed partial class CoopWaitRoomControl
             right.Margin = sideBySide ? new Thickness(gap / 2, 0, 0, 0) : new Thickness(0, gap, 0, 0);
         };
         return room;
+    }
+
+    private static Border CreateRoomCard(string? roomKey)
+    {
+        var heading = Text("", "TextPrimary");
+        heading.FontWeight = FontWeights.SemiBold;
+        heading.Margin = new Thickness(4, 0, 4, 6);
+        AutomationProperties.SetHeadingLevel(heading, AutomationHeadingLevel.Level2);
+        var members = new ListBox { Focusable = false, Template = RoomMembersTemplate };
+        members.SetResourceReference(StyleProperty, "GlassListBox");
+        KeyboardNavigation.SetTabNavigation(members, KeyboardNavigationMode.Once);
+        var card = Card(new StackPanel { Children = { heading, members } }, new Thickness());
+        card.CornerRadius = new CornerRadius(12);
+        card.Tag = new RoomRoster(roomKey, heading, members);
+        return card;
+    }
+
+    private sealed class RoomCardPanel : Panel
+    {
+        private const double PreferredCardWidth = 320;
+        private const double Gap = 12;
+
+        protected override Size MeasureOverride(Size availableSize) =>
+            Layout(double.IsPositiveInfinity(availableSize.Width) ? PreferredCardWidth : availableSize.Width, arrange: false);
+
+        protected override Size ArrangeOverride(Size finalSize)
+        {
+            Layout(finalSize.Width, arrange: true);
+            return finalSize;
+        }
+
+        private Size Layout(double width, bool arrange)
+        {
+            int count = InternalChildren.Count;
+            int columns = Math.Min(count, Math.Max(1, (int)((width + Gap) / (PreferredCardWidth + Gap))));
+            if (columns == 0) return new Size(width, 0);
+
+            double cardWidth = (width - Gap * (columns - 1)) / columns;
+            var constraint = new Size(cardWidth, double.PositiveInfinity);
+            double top = 0;
+            for (int start = 0; start < count; start += columns)
+            {
+                int end = Math.Min(start + columns, count);
+                double rowHeight = 0;
+                for (int index = start; index < end; index++)
+                {
+                    var card = InternalChildren[index];
+                    if (!arrange) card.Measure(constraint);
+                    rowHeight = Math.Max(rowHeight, card.DesiredSize.Height);
+                }
+                if (arrange)
+                    for (int index = start; index < end; index++)
+                        InternalChildren[index].Arrange(new Rect((index - start) * (cardWidth + Gap), top, cardWidth, rowHeight));
+                top += rowHeight + Gap;
+            }
+            return new Size(width, top - Gap);
+        }
     }
 
     private static Border Card(FrameworkElement child, Thickness margin)

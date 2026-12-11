@@ -11,9 +11,14 @@ using System.Windows.Controls;
 using SoulLink.Models;
 using SoulLink.Services;
 
+#if COOP_DOGFOOD_MODULE
+using SoulLink.Views;
+namespace SoulLink.Plugins.CoopDogfood;
+#else
 namespace SoulLink.Views;
+#endif
 
-internal sealed class CoopMainOnlineSettingsControl : StackPanel
+internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
 {
     private sealed record Target(CoopMainOnlineKey Key, string AccountId, string UserName, string SoloGroup);
     private sealed record JoinOption(string Label, CoopMainOnlineJoinWhen Value);
@@ -104,7 +109,12 @@ internal sealed class CoopMainOnlineSettingsControl : StackPanel
         _open.Click += (_, _) => OpenFlow();
         _clear.Click += (_, _) => ClearDelay();
         _enabled.Click += (_, _) => ToggleAutomaticRun();
+        InitializeSoloDetection();
     }
+
+    partial void InitializeSoloDetection();
+    partial void ResetSoloDetection();
+    partial void VerifyDetectedSolo(string name, ref bool valid);
 
     private CoopMainOnlineJoinWhen JoinWhen => _join.SelectedValue is CoopMainOnlineJoinWhen value ? value : CoopMainOnlineJoinWhen.Immediate;
 
@@ -130,6 +140,7 @@ internal sealed class CoopMainOnlineSettingsControl : StackPanel
 
     private void LoadSettings(Target target)
     {
+        ResetSoloDetection();
         SetFeedback("");
         _loaded = false;
         try
@@ -232,6 +243,13 @@ internal sealed class CoopMainOnlineSettingsControl : StackPanel
         if (_solo.SelectedItem is not ActionOption { Available: true, Value.Kind: CoopMainOnlineActionKind.Group } solo)
         {
             Invalid(_solo, "请选择当前会话中可用的单机狗粮配置组。");
+            return;
+        }
+        bool soloValid = true;
+        VerifyDetectedSolo(solo.Value.Name, ref soloValid);
+        if (!soloValid)
+        {
+            Invalid(_solo, "一条龙的配置已变更，请重新选择单机狗粮配置组。");
             return;
         }
         var before = ReadAction(_beforeJoin);
@@ -371,8 +389,17 @@ internal sealed class CoopMainOnlineSettingsControl : StackPanel
     private void LoadSoloDragons(ActionOption[] actions, string selected)
     {
         var direct = new ActionOption("直接运行配置组", CoopMainOnlineAction.None, true);
-        LoadActions(_soloDragon, [direct, .. actions.Where(option => option.Value.Kind == CoopMainOnlineActionKind.OneDragon)],
-            selected.Length == 0 ? CoopMainOnlineAction.None : new(CoopMainOnlineActionKind.OneDragon, selected));
+#if COOP_DOGFOOD_MODULE
+        _soloDragon.SelectionChanged -= DetectSoloGroup;
+        try
+        {
+#endif
+            LoadActions(_soloDragon, [direct, .. actions.Where(option => option.Value.Kind == CoopMainOnlineActionKind.OneDragon)],
+                selected.Length == 0 ? CoopMainOnlineAction.None : new(CoopMainOnlineActionKind.OneDragon, selected));
+#if COOP_DOGFOOD_MODULE
+        }
+        finally { _soloDragon.SelectionChanged += DetectSoloGroup; }
+#endif
     }
 
     private static void LoadActions(ComboBox picker, ActionOption[] options, CoopMainOnlineAction selected)
