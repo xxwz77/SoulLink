@@ -643,7 +643,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                 LoadSessions();
                 SelectSession(accountId);
                 LoadMine();
-                _status.Text = changedType ? "角色类型已更新。可以在「狗粮排程」生成新类型的自动化任务。" : "角色设置已保存。";
+                _status.Text = changedType ? "角色类型已更新。请在「狗粮排程」核对新角色的排程设置。" : "角色设置已保存。";
                 CoopModuleActivity.Write(accountId, selection.Seat, "编辑角色", "设置已保存");
             }
             else

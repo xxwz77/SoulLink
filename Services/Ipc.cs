@@ -73,7 +73,9 @@ namespace SoulLink.Services
                     writer.WriteLine(JsonSerializer.Serialize(request, Opt));
                     writer.Flush();
 
-                    string? line = reader.ReadLine();
+                    string? line = App.IsCoopClient
+                        ? reader.ReadLineAsync().WaitAsync(TimeSpan.FromMilliseconds(timeoutMs)).GetAwaiter().GetResult()
+                        : reader.ReadLine();
                     if (line == null)
                     {
                         IpcLog("client: empty response");
@@ -100,7 +102,8 @@ namespace SoulLink.Services
                 try
                 {
                     server = new NamedPipeServerStream(PipeName, PipeDirection.InOut, 4,
-                        PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+                        PipeTransmissionMode.Byte, PipeOptions.Asynchronous |
+                        (App.IsCoopClient ? PipeOptions.CurrentUserOnly : PipeOptions.None));
                     await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
 
                     _ = Task.Run(async () =>

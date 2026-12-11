@@ -91,6 +91,11 @@ namespace SoulLink.Services
             {
                 var flows = cfg.Automations;
                 if (flows == null || flows.Count == 0) return Array.Empty<AutomationFlow>();
+                if (App.IsCoopClient)
+                {
+                    var plans = flows.Where(CoopMainOnlineRuntime.IsGenerated).ToArray();
+                    return plans.SequenceEqual(previous) ? previous : plans;
+                }
                 if (flows.Count != previous.Length) return flows.ToArray();
                 for (int i = 0; i < previous.Length; i++)
                     if (!ReferenceEquals(flows[i], previous[i])) return flows.ToArray();
@@ -1195,7 +1200,8 @@ namespace SoulLink.Services
         internal static Func<bool>? BindLocalSession(string id, int sessionId, AppConfig cfg, Func<bool> allowed, out string ownerSid)
         {
             ownerSid = "";
-            if (id.Length == 0 || cfg.Accounts.Count(account => account?.Id == id) != 1 || !allowed() ||
+            if (App.IsCoopClient && sessionId != SessionService.CurrentSessionId ||
+                id.Length == 0 || cfg.Accounts.Count(account => account?.Id == id) != 1 || !allowed() ||
                 LocalLaunchOwner(id, sessionId, cfg) is not { } sid ||
                 WtsSessionQuery.ReadIdentity(sessionId) is not { LogonTime: > 0 } identity)
                 return null;

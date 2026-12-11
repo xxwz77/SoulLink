@@ -90,7 +90,11 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         {
             ApplicationLog.Write("app", $"feature=coop_presence phase=migrate_role_screenshots error={error.GetType().Name}");
         }
-        if (startHeartbeat) _heartbeat = TickHub.RegisterBackground("CoopPresence.Heartbeat", 15, QueueHeartbeat);
+        if (startHeartbeat)
+        {
+            AccountStateCenter.AccountChanged += OnHostRuntimeChanged;
+            _heartbeat = TickHub.RegisterBackground("CoopPresence.Heartbeat", 15, QueueHeartbeat);
+        }
     }
 
     internal static string Origin => LobbyApi.ConfiguredUrl.TrimEnd('/');
@@ -615,8 +619,12 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         if (action == "online" && RemoteLink.State.SignedIn) _ownerLinked[s.Seat] = r.LeaseId;
         return new(r.Room,r.Seat,r.CommandId,gone?OnlineVerdict.LeaseNoLongerCurrent:OnlineVerdict.LeaseConfirmed,r.LeaseId,r.ExpiresAt,observed,s.RoomCategory,s.TrustedRoomName);
     }
+    internal Task<bool> OfflineFromCommandAsync(CoopSelection selection, Func<bool> permitted, CancellationToken ct) =>
+        OfflineAsync(selection, ct, permitted, alreadyOfflineIsSuccess: true);
+
     internal async Task<bool> OfflineAsync(CoopSelection s, CancellationToken ct, Func<bool>? permitted = null,
-        Guid expectedOnlineCommand = default, Guid offlineCommand = default, bool onlyIdle = false)
+        Guid expectedOnlineCommand = default, Guid offlineCommand = default, bool onlyIdle = false,
+        bool alreadyOfflineIsSuccess = false)
     {
         s = CurrentLeaseRole(s);
         var gate = WriteGate(s);
@@ -624,8 +632,9 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         try
         {
             bool Authorized() => !ct.IsCancellationRequested && IsAuthorized(s) && (permitted?.Invoke() ?? true);
-            if (Find(s) is not { } profile || ReadSlot(s)?.Online is not { } online || !Authorized() ||
-                expectedOnlineCommand != Guid.Empty && online.CommandId != expectedOnlineCommand) return false;
+            if (Find(s) is not { } profile || !Authorized()) return false;
+            if (ReadSlot(s)?.Online is not { } online) return alreadyOfflineIsSuccess;
+            if (expectedOnlineCommand != Guid.Empty && online.CommandId != expectedOnlineCommand) return false;
             if (!(onlyIdle ? Host.CancelIdleOnline(s, expectedOnlineCommand) : Host.CancelRoom(s))) return false;
             if (online.Status == CoopWriteOutcome.Rejected) return true;
 
@@ -742,6 +751,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
             pending = Task.WhenAll(_pushWork.Values.Append(_heartbeatPending).Append(_gainWork).Append(_assignmentStream));
         }
         _heartbeat?.Dispose();
+        AccountStateCenter.AccountChanged -= OnHostRuntimeChanged;
         await _heartbeatLife.CancelAsync().ConfigureAwait(false);
         try { await pending.ConfigureAwait(false); }
         catch (OperationCanceledException) when (_heartbeatLife.IsCancellationRequested) { }
@@ -752,6 +762,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         lock (_gate) _heartbeatStopped = true;
         _heartbeat?.Dispose();
+        AccountStateCenter.AccountChanged -= OnHostRuntimeChanged;
         _heartbeatLife.Cancel();
         _http.Dispose();
         _heartbeatLife.Dispose();

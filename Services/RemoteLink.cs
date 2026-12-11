@@ -405,7 +405,8 @@ internal static partial class RemoteLink
         _deviceMessage = "正在绑定本机…";
         _upgradeMessage = "";
         account.PermissionFeed = Task.Run(() => MaintainAccountEventsAsync(account));
-        account.RelayTask = Task.Run(() => MaintainDeviceAsync(account));
+        if (!App.IsCoopClient)
+            account.RelayTask = Task.Run(() => MaintainDeviceAsync(account));
     }
 
     private static void StopLocked()

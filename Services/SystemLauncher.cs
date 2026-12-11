@@ -207,9 +207,50 @@ namespace SoulLink.Services
             string directory, bool closeGame, int waitSeconds, Func<bool> authorized, CancellationToken ct, bool replaceExisting,
             Func<Func<bool>, bool>? prepareAfterStop = null)
         {
+            if (App.IsCoopClient)
+                return LaunchStandaloneRoleBgiAsync(sessionId, ownerSid, exe, arguments, directory, authorized, ct,
+                    replaceExisting, closeGame && replaceExisting, waitSeconds, prepareAfterStop);
             if (string.IsNullOrEmpty(ownerSid) || PrepareRoleBgi(sessionId, ownerSid, exe, arguments, directory) is not { } request)
                 return Task.FromResult(Result.Fail("角色会话或 BetterGI 路径无效。"));
             return RunRoleBgiAsync(request, authorized, ct, replaceExisting, closeGame && replaceExisting, waitSeconds, prepareAfterStop);
+        }
+
+        private static async Task<Result> LaunchStandaloneRoleBgiAsync(int sessionId, string ownerSid, string exe, string args,
+            string directory, Func<bool> authorized, CancellationToken ct, bool replaceExisting, bool closeGame, int waitSeconds,
+            Func<Func<bool>, bool>? prepareAfterStop)
+        {
+            if (sessionId != SessionService.CurrentSessionId || !authorized() ||
+                !SoulLink.Relay.BgiSessionLaunch.TryExecutable(exe, out _))
+                return Result.Fail("无法核对当前会话的 BetterGI。");
+            var existing = replaceExisting ? null : ExistingBgi(sessionId, ownerSid, exe, args);
+            if (existing != null) return existing;
+            var guard = await BgiTaskPreparer.PrepareAsync(sessionId, exe, replaceExisting, closeGame, waitSeconds, ct, authorized)
+                .ConfigureAwait(false);
+            if (!guard.Ok) return Result.Fail(guard.Message);
+            if (prepareAfterStop != null && (!replaceExisting || !authorized() || !prepareAfterStop(authorized)))
+                return Result.Fail("无法确认写入本次 BetterGI 任务配置，未启动任务。");
+            return await Task.Run(() => LaunchCurrentSessionBgi(sessionId, ownerSid, exe, args, directory, authorized, ct), ct)
+                .ConfigureAwait(false);
+        }
+
+        internal static Result LaunchCurrentSessionBgi(int sessionId, string ownerSid, string exe, string arguments,
+            string directory, Func<bool> authorized, CancellationToken ct)
+        {
+            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            if (sessionId != SessionService.CurrentSessionId || identity.IsSystem || identity.User?.Value != ownerSid ||
+                !authorized() || LaunchForeground.CaptureDesktop(sessionId, ownerSid) is not { } desktop)
+                return Result.Fail("无法核对当前 BetterGI 的 Windows 登录会话。");
+            var info = new ProcessStartInfo(exe, arguments) { WorkingDirectory = directory, UseShellExecute = true };
+            ct.ThrowIfCancellationRequested();
+            if (!authorized()) return Result.Fail("角色账号或登录会话已变化。");
+            using var process = Process.Start(info);
+            if (process == null) return Result.Fail("未启动 BetterGI。");
+            bool foreground = LaunchForeground.ActivateNewProcess(process, desktop, ct, authorized).Confirmed;
+            return new Result
+            {
+                Ok = foreground, Pid = process.Id, BgiForegroundConfirmed = foreground, DispatchRoute = "当前会话",
+                Message = foreground ? "已确认启动 BetterGI。" : "BetterGI 可能已启动，但未确认窗口取得前台。请查看目标会话。"
+            };
         }
 
         private static SoulLink.Relay.SessionExplorer.BgiRequest? PrepareRoleBgi(int sessionId, string ownerSid,

@@ -55,6 +55,8 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
             phase = "session";
             var session = SessionService.Find(await SessionService.QueryAsync(), account.UserName);
             if (session == null) return Fail("未找到目标 Windows 登录会话。");
+            if (App.IsCoopClient && session.Id != SessionService.CurrentSessionId)
+                return Fail("联机狗粮独立客户端只启动当前 Windows 会话的 BetterGI。");
             sessionId = session.Id;
 
             var gate = CoopRideLaunch.InstallationGate(fullExe);
@@ -120,11 +122,23 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
                 phase = "launch_receipt";
                 began = elapsed.ElapsedMilliseconds;
                 onProgress("launch_requested", session.Id);
-                var launched = await ActionService.LaunchFlowProgramAsync(accountId, session.Id, sid, fullExe,
-                    "--startGroups \"" + groupName + "\"", root, ct, owns, false, ProgramLaunchMode.ChildProcess);
+                string arguments = "--startGroups " + BgiTaskArguments.QuoteName(groupName);
+                string? launchError;
+                if (App.IsCoopClient)
+                {
+                    var launched = await Task.Run(() =>
+                        SystemLauncher.LaunchCurrentSessionBgi(session.Id, sid, fullExe, arguments, root, owns, ct), ct);
+                    launchError = launched.Ok ? null : launched.Message;
+                }
+                else
+                {
+                    var launched = await ActionService.LaunchFlowProgramAsync(accountId, session.Id, sid, fullExe,
+                        arguments, root, ct, owns, false, ProgramLaunchMode.ChildProcess);
+                    launchError = launched.Ok ? null : launched.Message;
+                }
                 launchMs = elapsed.ElapsedMilliseconds - began;
-                if (!launched.Ok)
-                    return Fail(launched.Message switch
+                if (launchError != null)
+                    return Fail(launchError switch
                     {
                         "BetterGI 可能已启动，但未确认窗口取得前台。请查看目标会话。" => "BetterGI 可能已启动，但未确认窗口取得前台。",
                         "角色代理无法准备 BetterGI，请检查代理版本和投送状态。" => "角色代理无法准备 BetterGI，请检查代理版本和投送状态。",

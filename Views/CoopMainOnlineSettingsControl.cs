@@ -77,6 +77,7 @@ internal sealed class CoopMainOnlineSettingsControl : StackPanel
         var buttons = new WrapPanel { Margin = new(0, 8, 0, 0) };
         foreach (var button in new[] { _generate, _open, _clear })
         {
+            if (App.IsCoopClient && button == _open) continue;
             button.SetResourceReference(StyleProperty, "GhostButton");
             button.Margin = new(0, 0, 8, 4);
             buttons.Children.Add(button);
@@ -174,7 +175,7 @@ internal sealed class CoopMainOnlineSettingsControl : StackPanel
                 else if (_linkedFlow) _enabled.IsChecked = false;
                 _linkedFlow = hasFlow;
             }
-            _generate.Content = hasFlow ? "更新自动化任务" : "生成自动化任务";
+            _generate.Content = App.IsCoopClient ? "保存大号排程" : hasFlow ? "更新自动化任务" : "生成自动化任务";
             _open.IsEnabled = !_busy && hasFlow;
             _clear.IsEnabled = !_busy && plan?.HasDelay == true;
             var status = plan switch
@@ -183,8 +184,8 @@ internal sealed class CoopMainOnlineSettingsControl : StackPanel
                     $"下次启动单机狗粮 {next:yyyy-MM-dd HH:mm:ss}，累计延后 {delay} 秒。",
                 { Enabled: true } => "当前暂无可安排的下次启动时间。",
                 { Enabled: false } => "狗粮排程已停用。",
-                _ when hasFlow => "自动化任务正在刷新运行状态。",
-                _ => "还没有生成自动化任务。"
+                _ when hasFlow => "狗粮排程正在刷新运行状态。",
+                _ => App.IsCoopClient ? "尚未保存大号排程。" : "还没有生成自动化任务。"
             };
             SetLiveText(_status, status);
         }
@@ -259,7 +260,7 @@ internal sealed class CoopMainOnlineSettingsControl : StackPanel
         Pending = ChangeAsync(target, async () =>
         {
             var flow = await CoopMainOnlineRuntime.GenerateAsync(target.Key, target.AccountId, settings);
-            return $"自动化任务「{flow.DisplayName}」已保存。";
+            return App.IsCoopClient ? "大号排程已保存。" : $"自动化任务「{flow.DisplayName}」已保存。";
         });
     }
 

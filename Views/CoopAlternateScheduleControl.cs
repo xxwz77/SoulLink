@@ -50,7 +50,7 @@ internal sealed class CoopAlternateScheduleControl : StackPanel
         holdingTimeout.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         Children.Add(holdingTimeout);
         Children.Add(_closeGame);
-        Children.Add(_logoff);
+        if (!App.IsCoopClient) Children.Add(_logoff);
         _save.SetResourceReference(StyleProperty, "GhostButton");
         var buttons = new WrapPanel { Margin = new(0, 5, 0, 5) };
         buttons.Children.Add(_save);
@@ -123,7 +123,7 @@ internal sealed class CoopAlternateScheduleControl : StackPanel
         }
 
         var settings = new CoopAlternateScheduleSettings(_enabled.IsChecked == true, start, _requeue.IsChecked == true,
-            cutoff, idle, _closeGame.IsChecked == true, _logoff.IsChecked == true, _closeAdmittedBgi.IsChecked == true);
+            cutoff, idle, _closeGame.IsChecked == true, !App.IsCoopClient && _logoff.IsChecked == true, _closeAdmittedBgi.IsChecked == true);
         Pending = ChangeAsync(seat, async () =>
         {
             await access.SaveAlternateScheduleAsync(seat, settings);

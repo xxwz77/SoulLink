@@ -232,12 +232,14 @@ internal sealed partial class CoopPresenceAccess
                 return;
             }
 
-            if (plan.Schedule == null || Day() is not { } scheduledDay || plan.StartedDay == scheduledDay || !HasUniqueSessionBinding(selection) ||
+            if (App.IsCoopClient && !App.CoopClientAuthorized ||
+                plan.Schedule == null || Day() is not { } scheduledDay || plan.StartedDay == scheduledDay || !HasUniqueSessionBinding(selection) ||
                 slot?.GuestRelease is { Closed: false } || online is { Status: not CoopWriteOutcome.Rejected } ||
                 plan.NextJoinAttemptAt is { } retryAt && retryAt > _clock.GetUtcNow() || !HasRoleImage(selection)) return;
 
             var command = Guid.NewGuid();
-            bool MayJoin() => Current() && Day() == scheduledDay && ReadAlternatePlan(profile).StartedDay != scheduledDay;
+            bool MayJoin() => (!App.IsCoopClient || App.CoopClientAuthorized) &&
+                Current() && Day() == scheduledDay && ReadAlternatePlan(profile).StartedDay != scheduledDay;
             if (!MayJoin() || !ReplaceAlternatePlan(selection, profile, plan, plan with
                 { ScheduleOnlineCommand = command, NextJoinAttemptAt = _clock.GetUtcNow().AddMinutes(1) })) return;
             var outcome = await JoinOnlineAsync(selection, command, MayJoin, ct).ConfigureAwait(false);
@@ -303,7 +305,8 @@ internal sealed partial class CoopPresenceAccess
                 WaitingSince = null
             })) return;
         CoopModuleActivity.Write(profile.LocalAccountId, selection.Seat, "小号下线", "已确认下线");
-        if (!settings.CloseGame && !settings.Logoff) return;
+        bool logoff = !App.IsCoopClient && settings.Logoff;
+        if (!settings.CloseGame && !logoff) return;
 
         var config = App.Config;
         var account = AccountScope.Accounts(config).SingleOrDefault(account => account.Id == profile.LocalAccountId && AccountScope.UsesLocalDelivery(account));
@@ -318,7 +321,7 @@ internal sealed partial class CoopPresenceAccess
             var result = await BgiTaskPreparer.PrepareAsync(session.Id, "", false, true, 1, ct, ownsSession).ConfigureAwait(false);
             CoopModuleActivity.Write(profile.LocalAccountId, selection.Seat, "关闭原神", result.Ok ? "已关闭" : "未确认关闭");
         }
-        if (settings.Logoff && ownsSession() && ModuleMessaging.SessionOperation is { } operate)
+        if (logoff && ownsSession() && ModuleMessaging.SessionOperation is { } operate)
         {
             var target = ModuleMessaging.RdpTarget.From(account);
             var local = RdpSessionOperation.FindLocal(target.User, target.Login, target.SessionId);

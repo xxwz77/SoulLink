@@ -67,6 +67,7 @@ namespace SoulLink.Views
             _operation?.Cancel();
             _developerKitOperation?.Cancel();
             _remoteClientOperation?.Cancel();
+            _coopClientOperation?.Cancel();
             CloseModule();
             _returnFocus = null;
         }
@@ -665,6 +666,7 @@ namespace SoulLink.Views
             CatalogStatus.Visibility = string.IsNullOrWhiteSpace(catalogError) ? Visibility.Collapsed : Visibility.Visible;
             bool showDeveloperKit = _category == "soullink";
             DeveloperKitCard.Visibility = showDeveloperKit ? Visibility.Visible : Visibility.Collapsed;
+            CoopClientCard.Visibility = showDeveloperKit ? Visibility.Visible : Visibility.Collapsed;
             RemoteClientCard.Visibility = showDeveloperKit && RemoteClientDownloads.FindReleaseNotes() != null
                 ? Visibility.Visible : Visibility.Collapsed;
             EmptyState.Visibility = plugins.Length == 0 && !showDeveloperKit

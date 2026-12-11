@@ -64,8 +64,15 @@ internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchS
         {
             if (evidence.HostReturned)
                 await seat.ReportAsync("host-returned", null, ct).ConfigureAwait(false);
+            else if (evidence.GroupEnded || seat.HostRuntimeEnded)
+                await seat.ReportAsync("host-stopped", null, ct).ConfigureAwait(false);
             else if (evidence.HostAllPositioned)
                 await seat.ReportAsync("host-positioned", null, ct).ConfigureAwait(false);
+        }
+        else if (seat.HostInterrupted)
+        {
+            if (await seat.CloseGameAsync(ct).ConfigureAwait(false))
+                await seat.ReportAsync("guest-host-loss", null, ct).ConfigureAwait(false);
         }
         else if (evidence.GuestReturned && evidence.GuestPosition is >= 2 and <= 4)
         {

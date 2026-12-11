@@ -19,6 +19,8 @@ internal interface ICoopRideRules
 internal interface ICoopSeatObservation
 {
     bool IsHost { get; }
+    bool HostInterrupted { get; }
+    bool HostRuntimeEnded { get; }
     bool CloseAfterPositioned { get; }
     Task<BgiCoopSeatEvidence> ReadAsync(CancellationToken ct);
     Task<bool> ReportAsync(string observation, int? position, CancellationToken ct);

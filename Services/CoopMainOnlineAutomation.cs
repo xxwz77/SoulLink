@@ -39,7 +39,8 @@ internal static partial class CoopMainOnlineRuntime
     {
         selection = default!;
         account = default!;
-        if (run?.Access is not CoopPresenceAccess access || !key.IsValid || !CoopRideLaunch.ValidGroupName(soloGroup) ||
+        if (App.IsCoopClient && !App.CoopClientAuthorized ||
+            run?.Access is not CoopPresenceAccess access || !key.IsValid || !CoopRideLaunch.ValidGroupName(soloGroup) ||
             !TryAccount(accountId, out account)) return false;
         var match = access.ConfiguredSeats().Where(seat => CoopMainOnlineKey.TryFrom(seat.Selection, out var id) &&
             id == key && access.IsAuthorized(seat.Selection)).Take(2).ToArray();
@@ -192,7 +193,7 @@ internal static partial class CoopMainOnlineRuntime
                     prepareAfterStop: solo ? current => CoopRideLaunch.TryApplySoloGroup(fullExe, SoloGroup(flow), sessionId, current) : null)
                     .ConfigureAwait(false);
                 if (!launched.Ok)
-                    return new() { Message = launched.Message, OutcomeUnknown = launched.DispatchRoute == "角色代理" };
+                    return new() { Message = launched.Message, OutcomeUnknown = launched.DispatchRoute == "角色代理" || launched.Pid > 0 };
                 if (!needsCompletion) return new() { Ok = true, Message = launched.Message };
                 using var process = Process.GetProcessById(launched.Pid);
                 var identity = BrokerSecurity.InspectProcess(process.Id);

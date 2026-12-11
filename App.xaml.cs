@@ -80,6 +80,14 @@ namespace SoulLink
 
         protected override async void OnStartup(StartupEventArgs e)
         {
+#if COOP_STANDALONE_CLIENT
+            if (IsCoopClient)
+            {
+                base.OnStartup(e);
+                StartCoopClient(e.Args);
+                return;
+            }
+#endif
             if (e.Args is [NativeRdpWorkerSwitch, ..])
             {
                 _nativeRdpStandalonePreview = true;
@@ -778,6 +786,12 @@ namespace SoulLink
 
         protected override void OnExit(ExitEventArgs e)
         {
+            if (IsCoopClient)
+            {
+                StopCoopClient();
+                base.OnExit(e);
+                return;
+            }
             if(IsMainUiQa){ReleaseQaMutex();base.OnExit(e);return;}
             if(_nativeRdpStandalonePreview)
             {

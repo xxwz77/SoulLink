@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 namespace SoulLink.Services;
 
 internal readonly record struct BgiCoopSeatEvidence(int GuestPosition, bool GuestRouteFinished, bool GuestReturned,
-    bool HostAllPositioned, bool HostReturned, long GroupStartedAtMs, bool GuestHolding = false);
+    bool HostAllPositioned, bool HostReturned, long GroupStartedAtMs, bool GuestHolding = false, bool GroupEnded = false);
 
 internal static partial class BgiLogParser
 {
@@ -64,14 +64,15 @@ internal static partial class BgiLogParser
                     continue;
                 }
                 if (source == null) continue;
-                if (source != line.Source || !string.Equals(evt.Name, group, StringComparison.OrdinalIgnoreCase)
-                    || evt.Kind != BgiGroupEventKind.Finish || !done) return default;
-                return new(position, route, position != 0 && home, all, host && full && home, groupStartedAt);
+                if (source != line.Source || !string.Equals(evt.Name, group, StringComparison.OrdinalIgnoreCase)) return default;
+                if (evt.Kind != BgiGroupEventKind.Finish || !done)
+                    return new(0, false, false, false, false, groupStartedAt, GroupEnded: true);
+                return new(position, route, position != 0 && home, all, host && full && home, groupStartedAt, GroupEnded: true);
             }
             if (source == null) continue;
-            if (source != line.Source || IsStopHotkey(text) || TeaBagSuspend.IsMatch(text) ||
-                text.StartsWith("程序版本", StringComparison.Ordinal))
-                return default;
+            if (source != line.Source) return default;
+            if (IsStopHotkey(text) || TeaBagSuspend.IsMatch(text) || text.StartsWith("程序版本", StringComparison.Ordinal))
+                return new(0, false, false, false, false, groupStartedAt, GroupEnded: true);
             if (text.StartsWith(ScriptStart, StringComparison.Ordinal))
             {
                 if (active) return default;
@@ -83,7 +84,8 @@ internal static partial class BgiLogParser
                 continue;
             }
             if (!active) continue;
-            if (text.StartsWith("执行脚本时发生异常", StringComparison.Ordinal)) return default;
+            if (text.StartsWith("执行脚本时发生异常", StringComparison.Ordinal))
+                return new(0, false, false, false, false, groupStartedAt, GroupEnded: true);
             if (text.StartsWith(ScriptEnd, StringComparison.Ordinal) &&
                 text.AsSpan(ScriptEnd.Length).TrimStart().StartsWith(CoopScript + ",", StringComparison.Ordinal))
             {

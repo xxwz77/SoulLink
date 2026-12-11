@@ -26,6 +26,9 @@ internal sealed partial class CoopPresenceAccess
         DateTimeOffset? RequeueAt = null);
     private readonly ConcurrentDictionary<Guid, (Guid Ride, int Position, long Admission)> _boundEntries = new();
 
+    private bool IsHostInterrupted(CoopSelection selection, Guid ride) =>
+        _pushedAssignments.TryGetValue(selection.Seat, out var notice) && notice.RideId == ride && notice.HostInterrupted;
+
     internal bool TrySuspendRideRules()
     {
         lock (_gate)
@@ -123,16 +126,18 @@ internal sealed partial class CoopPresenceAccess
                     if (!Host.GameSeats.MarkPresenceDispatch(selection, reserved, SameLease))
                         throw new InvalidOperationException("无法记录当前配置组的发车时间。");
                 }
-                bool accepted = await rules.LaunchAsync(new(ride.LocalAccountId, ride.GroupName, ride.Ride, selection.Seat,
-                    members, delayMs, MarkDispatched), SameLease, ct).ConfigureAwait(false);
+                bool LaunchAllowed() => SameLease() && !IsHostInterrupted(selection, reserved.Ride);
+                bool accepted = LaunchAllowed() && await rules.LaunchAsync(new(ride.LocalAccountId, ride.GroupName, ride.Ride, selection.Seat,
+                    members, delayMs, MarkDispatched), LaunchAllowed, ct).ConfigureAwait(false);
                 Host.GameSeats.RecordPresenceLaunch(selection, ride, accepted, SameProfile);
                 ride = Host.GameSeats.ReadPresenceRide(selection);
                 ApplicationLog.Write("app", $"feature=coop_presence ride={reserved.Ride:N} launch={(accepted ? "accepted" : "unconfirmed")}");
             }
             if (ride == null || ride.Ride != assignment.RideId || ride.Lease != lease.LeaseId ||
                 ride.LocalAccountId != profile.LocalAccountId || ride.GroupName != LaunchGroup(profile, selection.Role)) return false;
-            if (ride.DispatchedAt.HasValue)
+            if (ride.DispatchedAt.HasValue || IsHostInterrupted(selection, ride.Ride))
             {
+                if (selection.Role == LocalRole.Main) _localHosts[ride.LocalAccountId] = ride;
                 await rules.ObserveSeatAsync(new NativeSeatObservation(this, selection, profile, ride, SameLease), ct)
                     .ConfigureAwait(false);
                 return false;

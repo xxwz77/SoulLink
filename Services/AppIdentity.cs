@@ -107,6 +107,8 @@ namespace SoulLink.Services
             }
             catch { }
 
+            if (App.IsCoopClient)
+                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SoulLink.CoopClient");
             string legacy = LegacyConfigDir;
             // ② 既有配置优先，避免更新后的可写目录遮住原配置。
             try
@@ -157,10 +159,12 @@ namespace SoulLink.Services
         public static string ConfigDir => DataDir;
 
         /// <summary>单实例互斥体名。</summary>
-        public static string MutexName => @"Global" + Name + ".SingleInstance.v1";
+        public static string MutexName => App.IsCoopClient
+            ? @"Local\SoulLink.CoopClient.SingleInstance.v1" : @"Global" + Name + ".SingleInstance.v1";
 
         /// <summary>主 IPC 管道名。</summary>
-        public static string IpcPipeName => Name + ".IPC.v1";
+        public static string IpcPipeName => App.IsCoopClient
+            ? $"{Name}.{SessionService.CurrentSessionId}.IPC.v1" : Name + ".IPC.v1";
 
         /// <summary>relay 管道前缀。</summary>
         public static string RelayPipePrefix => Name + "_Relay_";
@@ -235,6 +239,7 @@ namespace SoulLink.Services
 
         private static string Resolve()
         {
+            if (App.IsCoopClient) return "SoulLink.CoopClient";
             // ① 命令行显式指定优先
             try
             {

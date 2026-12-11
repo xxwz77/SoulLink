@@ -2,6 +2,8 @@ using System;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace SoulLink.Services;
 
@@ -10,6 +12,15 @@ internal static partial class RemoteLink
     internal static object? CoopOwnerSession
     {
         get { lock (Sync) return _activeAccount?.SessionIdentity; }
+    }
+
+    internal static async Task<HttpStatusCode> CheckCoopAccessAsync(Guid room, CancellationToken ct)
+    {
+        var session = CoopOwnerSession ?? throw new InvalidOperationException("请先登录 SoulLink 账号。");
+        using var request = CreateCoopRoomRequest(room, "", HttpMethod.Get, session);
+        using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        if (!ReferenceEquals(session, CoopOwnerSession)) return HttpStatusCode.Unauthorized;
+        return response.StatusCode;
     }
 
     internal static HttpRequestMessage CreateCoopRoomRequest(Guid room, string suffix, HttpMethod method, object session)

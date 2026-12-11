@@ -14,7 +14,7 @@ namespace SoulLink.Views;
 
 internal sealed partial class CoopPresenceAccess
 {
-    private sealed record AssignmentNotice(Guid Seat, Guid LeaseId, Guid RideId);
+    private sealed record AssignmentNotice(Guid Seat, Guid LeaseId, Guid RideId, bool HostInterrupted = false);
     private sealed record AssignmentSnapshot(Guid Room, AssignmentNotice[]? Assignments);
     private sealed record SignedAssignmentSnapshot(byte[]? Body, string? Signature);
     private readonly ConcurrentDictionary<Guid, AssignmentNotice> _pushedAssignments = new();
@@ -100,9 +100,12 @@ internal sealed partial class CoopPresenceAccess
             }
             foreach (var notice in existing.Values)
             {
+                bool interruptionChanged = notice.HostInterrupted &&
+                    (!_pushedAssignments.TryGetValue(notice.Seat, out var previous) || !previous.HostInterrupted ||
+                        previous.RideId != notice.RideId);
                 _pushedAssignments[notice.Seat] = notice;
                 if (_pushWork.TryGetValue(notice.Seat, out var pending) && !pending.IsCompleted ||
-                    _verifiedAssignments.TryGetValue(notice.Seat, out var verified) && verified.RideId == notice.RideId &&
+                    !interruptionChanged && _verifiedAssignments.TryGetValue(notice.Seat, out var verified) && verified.RideId == notice.RideId &&
                     verified.LeaseId == notice.LeaseId) continue;
                 var selection = local[notice.Seat];
                 _pushWork[notice.Seat] = Task.Run(() => MaintainAssignmentAsync(selection, _heartbeatLife.Token, pushed: true));
