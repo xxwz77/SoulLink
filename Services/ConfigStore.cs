@@ -23,14 +23,30 @@ namespace SoulLink.Services
     /// 配置读写。默认放在 %LOCALAPPDATA%\SoulLink\config.json（无需管理员写权限），
     /// 也支持用 SOULLINK_CONFIG 环境变量或 exe 同目录的 config.portable.json 做便携模式。
     /// </summary>
-    public static class ConfigStore
+    public static partial class ConfigStore
     {
+        internal static event Action<AppConfig>? ConfigurationChanged;
+
+        internal static void NotifyConfigurationChanged(AppConfig config)
+        {
+            try { ConfigurationChanged?.Invoke(config); }
+            catch (Exception error) { App.AppendErrorLog("ConfigStore.ConfigurationChanged", error); }
+        }
+
         private static readonly JsonSerializerOptions Opt = new JsonSerializerOptions
         {
             WriteIndented = true,
             Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
             Converters = { new JsonStringEnumConverter() }
         };
+
+        // Linked configuration-only tools omit the native desktop QA component.
+        static partial void ReadQaWriteGuard(ref bool blocked);
+
+        private static bool QaWritesDisabled
+        {
+            get { bool blocked = false; ReadQaWriteGuard(ref blocked); return blocked; }
+        }
 
         public static string ConfigPath
         {
@@ -51,7 +67,7 @@ namespace SoulLink.Services
 
         public static string StatePath => Path.Combine(ConfigDir, "state.json");
 
-        private static readonly Lock ConfigIo = new();
+        private static readonly Lock SnapshotOrder = new();
 
         // ── 后台串行保存队列 ──────────────────────────────────────────
         //
@@ -77,7 +93,7 @@ namespace SoulLink.Services
         private static readonly BlockingCollection<SaveItem> SaveQueue =
             new(new ConcurrentQueue<SaveItem>());
 
-        private static int _exiting;
+        private static bool _exiting;
 
         private static readonly Task Writer = Task.Run(() =>
         {
@@ -105,29 +121,21 @@ namespace SoulLink.Services
         private static string Serialize(AppConfig cfg) => JsonSerializer.Serialize(cfg, Opt);
 
         /// <summary>
-        /// 原子写盘：临时文件 + File.Replace。内部加锁，供队列与同步路径共用。
+        /// 原子写盘：运行期由单一消费者调用；退出后先排空消费者，再按快照顺序写入。
         /// </summary>
         private static void WriteAtomic(string json)
         {
-            lock (ConfigIo)
+            string path = ConfigPath;
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string tmp = path + ".tmp";
+            File.WriteAllText(tmp, json, new UTF8Encoding(false));
+            if (File.Exists(path))
             {
-                string path = ConfigPath;
-                string? dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
-                string tmp = path + ".tmp";
-                File.WriteAllText(tmp, json, new UTF8Encoding(false));
-                try
-                {
-                    if (File.Exists(path)) File.Replace(tmp, path, null);
-                    else File.Move(tmp, path);
-                }
-                catch
-                {
-                    // 落盘失败必须让调用者知道，不能宣称 END 已可靠持久化。
-                    File.Copy(tmp, path, true); File.Delete(tmp);
-                }
+                try { File.Replace(tmp, path, null); }
+                catch (PlatformNotSupportedException) { File.Move(tmp, path, overwrite: true); }
             }
+            else File.Move(tmp, path);
         }
 
         static ConfigStore()
@@ -150,12 +158,16 @@ namespace SoulLink.Services
 
         private static void DrainSynchronously()
         {
-            if (Interlocked.Exchange(ref _exiting, 1) == 1) return;
-            try { SaveQueue.CompleteAdding(); } catch { }
-            // ★ 不自己并发 TryTake：那会和 Writer 从同一个 FIFO 队列抢项，
-            //   两个线程的写盘顺序可能倒置（旧值反而后写）。
-            //   正确做法是让 Writer 独占地把队列按序排空，这里只等它完成。
-            try { Writer.Wait(2000); } catch { }
+            lock (SnapshotOrder)
+            {
+                if (!_exiting)
+                {
+                    _exiting = true;
+                    SaveQueue.CompleteAdding();
+                }
+            }
+            if (!Writer.Wait(2000))
+                App.AppendErrorLog("ConfigStore.Flush", new TimeoutException("配置写入队列仍在排空。"));
         }
 
         public static AppConfig Load()
@@ -240,7 +252,7 @@ namespace SoulLink.Services
                             {
                                 flow.RunDayKey = PlcLogic.DayKey(DateTime.Now, flow.EndBoundaryHour ?? 0);
                                 flow.RunComplete = false; flow.PlcPower.Clear(); flow.ActionResults.Clear();
-                                flow.SatisfiedContacts.Clear(); flow.RunningActions.Clear(); flow.WaitingActions.Clear(); flow.DelayUntil.Clear();
+                                flow.SatisfiedContacts.Clear(); FlowRunLifecycle.ClearConfirmedActions(flow); flow.WaitingActions.Clear(); flow.DelayUntil.Clear();
                                 flow.MigrationNotes.Add("旧运行进度已安全重置；END 的完成日保留，日界默认 00:00，可在编辑器选择 04:00。");
                             }
                             flow.LifecycleVersion = 1; migrated = true;
@@ -301,57 +313,39 @@ namespace SoulLink.Services
             => SaveConfirmedAsync(cfg).GetAwaiter().GetResult();
 
         internal static Task SaveConfirmedAsync(AppConfig cfg)
-        {
-            var json = Serialize(cfg);
-            if (Volatile.Read(ref _exiting) != 0) { WriteAtomic(json); return Task.CompletedTask; }
-            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            SaveQueue.Add(new SaveItem(json, done));
-            return done.Task;
-        }
+            => QaWritesDisabled
+                ? Task.FromException(new InvalidOperationException("DEV 验收模式不保存设置。"))
+                : QueueSnapshot(cfg, confirmed: true);
 
         public static void Save(AppConfig cfg)
         {
-            if (cfg == null) return;
+            if (cfg == null || QaWritesDisabled) return;
+            try { QueueSnapshot(cfg, confirmed: !OnUiThread()).GetAwaiter().GetResult(); }
+            catch (Exception ex) { App.AppendErrorLog("ConfigStore.Save", ex); }
+        }
 
-            // ★ 先序列化（纯内存、调用线程执行）：把「此刻」的配置固化成字符串，
-            //   之后后台线程按入队顺序写盘。既保证 FIFO，也避免后台线程读到
-            //   一个正被 UI 改到一半的活对象。
-            string json;
-            try { json = Serialize(cfg); }
-            catch (Exception ex)
+        private static Task QueueSnapshot(AppConfig cfg, bool confirmed)
+        {
+            Task result;
+            lock (SnapshotOrder)
             {
-                App.AppendErrorLog("ConfigStore.Save(serialize)", ex);
-                return;
+                // Freeze and enqueue together so a slow earlier snapshot cannot overtake a newer one.
+                string json = Serialize(cfg);
+                if (_exiting)
+                {
+                    Writer.GetAwaiter().GetResult();
+                    WriteAtomic(json);
+                    result = Task.CompletedTask;
+                }
+                else
+                {
+                    var done = confirmed ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+                    SaveQueue.Add(new SaveItem(json, done));
+                    result = done?.Task ?? Task.CompletedTask;
+                }
             }
-
-            // 退出阶段：队列已排空，退化为同步写，最后一次保存仍落盘。
-            if (Volatile.Read(ref _exiting) == 1)
-            {
-                try { WriteAtomic(json); } catch (Exception ex) { App.AppendErrorLog("ConfigStore.Save", ex); }
-                return;
-            }
-
-            // ★ 只有 UI 线程才「入队后立刻返回」（这才是 P0 要消除的同步 IO）。
-            //   其它线程（后台调度器 / FlowRunner / 无 WPF 的测试工具）保持同步语义：
-            //   等自己的这一项写完再返回，调用方「写完才读回」的既有行为不变。
-            //   —— 保序由单一 FIFO 队列保证，任何线程类型之间都不会倒置。
-            if (OnUiThread())
-            {
-                try { SaveQueue.Add(new SaveItem(json, null)); }
-                catch { try { WriteAtomic(json); } catch { } }
-                return;
-            }
-
-            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            try
-            {
-                SaveQueue.Add(new SaveItem(json, done));
-                done.Task.GetAwaiter().GetResult();
-            }
-            catch
-            {
-                try { WriteAtomic(json); } catch { }
-            }
+            NotifyConfigurationChanged(cfg);
+            return result;
         }
 
         /// <summary>
@@ -414,6 +408,7 @@ namespace SoulLink.Services
 
         public static void SaveState(UiState s)
         {
+            if (QaWritesDisabled) return;
             try
             {
                 Directory.CreateDirectory(ConfigDir);

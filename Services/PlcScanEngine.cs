@@ -115,7 +115,7 @@ namespace SoulLink.Services
             {
                 if (Blocked(n.Id))
                 {
-                    states[n.Id] = new PlcNodeState();
+                    states[n.Id] = new PlcNodeState { Available = !n.IsGroupStatusContact };
                     continue;
                 }
                 var ancestors = graph.Sources(n.Id);
@@ -127,11 +127,12 @@ namespace SoulLink.Services
                     var signal = signals[n.Id];
                     var state = PlcLogic.Evaluate(n, sources, signal.Value);
                     state.Available = signal.Available;
+                    state.ObservedGroupState = signal.ObservedGroupState;
                     // 灯只看实时值；锁存只影响本轮是否导通。
                     state.Value = liveValues.TryGetValue(n.Id, out bool liveNow) ? liveNow : signal.Value;
                     if (state.Value && state.Output && !pathsWaitingForReset.Contains(paths[n.Id]))
                     {
-                        bool latchable = n.Type != FlowNodeType.TrigManual && n.GetBool("latch", true);
+                        bool latchable = n.LatchesContact;
                         bool newOccurrence = !latchable || flow.SatisfiedContacts.Add(n.Id);
                         LogLatchEvent? match = null;
                         if (newOccurrence && n.Type == FlowNodeType.TrigLogMatch)
@@ -404,13 +405,17 @@ namespace SoulLink.Services
                 bool live = signal.Available && (n.Negated ? !signal.Value : signal.Value);
 
                 var sources = graph.Sources(n.Id).Where(states.ContainsKey).Select(id => states[id]).ToList();
-                bool latchable = n.Type != FlowNodeType.TrigManual && n.GetBool("latch", true);
+                bool latchable = n.LatchesContact && (!n.IsGroupStatusContact || signal.Available);
                 bool effective = live || (latchable && flow.SatisfiedContacts.Contains(n.Id));
                 var state = PlcLogic.Evaluate(n, sources, effective);
-                signal = new PlcSignal(effective, signal.Available) { ScheduleDay = signal.ScheduleDay, TriggerAt = signal.TriggerAt };
+                signal = new PlcSignal(effective, signal.Available)
+                {
+                    ScheduleDay = signal.ScheduleDay, TriggerAt = signal.TriggerAt, ObservedGroupState = signal.ObservedGroupState,
+                };
                 signals[n.Id] = signal;
                 state.Value = live;
                 state.Available = signal.Available;
+                state.ObservedGroupState = signal.ObservedGroupState;
                 states[n.Id] = state;
                 if (liveValues != null) liveValues[n.Id] = live;
                 if (live) r.ContactLit[n.Id] = true;

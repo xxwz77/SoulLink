@@ -1,0 +1,75 @@
+using System;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using SoulLink.Plugins;
+
+namespace SoulLink.Services;
+
+internal static class SoulLinkRdpModule
+{
+    internal const string Id = "soullink-rdp";
+    private const string PayloadDirectory = A3PinnedNativeBundle.DeferredPackageDirectory;
+    private static readonly (string Name, string? Sha256)[] Payload =
+    [
+        ("libc++.dll", A3PinnedNativeBundle.LibCppHash),
+        ("libunwind.dll", A3PinnedNativeBundle.LibUnwindHash),
+        ("soullink_official_login.dll", A3PinnedNativeBundle.DeferredPackageHash),
+        ("soullink_official_login_a3_gpu.dll", A3PinnedNativeBundle.A3GpuHash),
+        ("soullink_official_login_a3_wake.dll", A3PinnedNativeBundle.A3InputWakeHash),
+        ("LICENSE-IronRDP-APACHE", null),
+        ("LICENSE-IronRDP-MIT", null),
+        ("LICENSE-LLVM-MinGW.txt", null)
+    ];
+
+    internal static ISoulLinkRdpModule? Active =>
+        ExperimentalModule.Enabled ? DesktopPlugins.GetActive(Id) as ISoulLinkRdpModule : null;
+
+    internal static bool IsHostImage(string? path) => Path.IsPathFullyQualified(path ?? "") &&
+        string.Equals(Path.GetFileName(path), "SoulLink.exe", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool CanUseHost()
+    {
+        if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess || !Environment.UserInteractive ||
+            !IsHostImage(Environment.ProcessPath) ||
+            !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SOULLINK_CONFIG")) ||
+            !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SOULLINK_DATA_DIR")) ||
+            File.Exists(Path.Combine(AppIdentity.ExeDir, "config.portable.json"))) return false;
+        using var identity = WindowsIdentity.GetCurrent();
+        return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+    }
+
+    internal static bool ValidArchive(ZipArchive archive) =>
+        archive.Entries.Count == Payload.Length + 2 &&
+        Payload.All(file => archive.GetEntry(PayloadDirectory + "/" + file.Name) is { Length: > 0 and <= 32 * 1024 * 1024 });
+
+    internal static void ExtractPayload(ZipArchive archive, string directory)
+    {
+        string payload = Path.Combine(directory, PayloadDirectory);
+        Directory.CreateDirectory(payload);
+        foreach (var (name, hash) in Payload)
+        {
+            var entry = archive.GetEntry(PayloadDirectory + "/" + name)!;
+            string target = Path.Combine(payload, name);
+            entry.ExtractToFile(target);
+            if (hash == null) continue;
+            using var file = File.OpenRead(target);
+            if (!string.Equals(Convert.ToHexString(SHA256.HashData(file)), hash, StringComparison.Ordinal))
+                throw new InvalidDataException("SoulLink RDP 原生组件与本版宿主的审核记录不一致。");
+        }
+    }
+
+    internal static bool IsPackagePath(string? path, string hostDirectory)
+    {
+        if (string.IsNullOrEmpty(path) || !Path.IsPathFullyQualified(path) ||
+            !string.Equals(path, Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(Path.GetFileName(path), PayloadDirectory, StringComparison.Ordinal)) return false;
+        string? parent = Path.GetDirectoryName(path);
+        return string.Equals(parent, hostDirectory, StringComparison.OrdinalIgnoreCase) ||
+            (Path.GetFileName(parent)?.StartsWith("SoulLink-Module-", StringComparison.Ordinal) == true &&
+             string.Equals(Path.GetDirectoryName(parent), Path.TrimEndingDirectorySeparator(Path.GetTempPath()),
+                 StringComparison.OrdinalIgnoreCase));
+    }
+}

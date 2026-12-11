@@ -71,6 +71,8 @@ namespace SoulLink.Services
         /// <summary>鼠标事件回调。返回 true 表示"吞掉"这个事件（不再传给系统）。</summary>
         public Func<MouseHookEvent, bool>? Handler { get; set; }
 
+        internal bool ObserveMovement { get; init; } = true;
+
         /// <summary>是否已挂上</summary>
         public bool IsHooked => _hook != IntPtr.Zero;
 
@@ -112,6 +114,9 @@ namespace SoulLink.Services
             try
             {
                 int msg = wParam.ToInt32();
+                // Button-only shortcuts never consume moves. Skip decoding the native message.
+                if (msg == WM_MOUSEMOVE && !ObserveMovement)
+                    return CallNextHookEx(_hook, nCode, wParam, lParam);
 
                 // ★★ 2026-11-22 性能修复：复用同一个事件对象，不再每次 new。★★
                 //

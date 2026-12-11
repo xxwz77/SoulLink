@@ -55,7 +55,7 @@ namespace SoulLink.Services
             => CountSessions([(sessionId, expectedUser)])[sessionId];
 
         internal static IReadOnlyDictionary<int, SessionStat> CountSessions(
-            IReadOnlyList<(int SessionId, string ExpectedUser)> sessions)
+            IReadOnlyList<(int SessionId, string ExpectedUser)> sessions, bool automatic = false)
         {
             var targets = sessions.ToDictionary(session => session.SessionId, session =>
             {
@@ -63,6 +63,7 @@ namespace SoulLink.Services
                 return (Owner: owner, Stat: new SessionStat { SessionId = session.SessionId, OwnerVerified = owner != null });
             });
             var killNames = EffectiveKillNameSet();
+            if (automatic) killNames.IntersectWith(SafeToKill);
             foreach (var process in Process.GetProcesses())
             {
                 using (process)
@@ -74,13 +75,15 @@ namespace SoulLink.Services
                         var (owner, stat) = target;
                         string name = process.ProcessName;
                         long memory = 0;
-                        try { memory = process.PrivateMemorySize64; } catch { }
+                        if (!automatic)
+                            try { memory = process.PrivateMemorySize64; } catch { }
                         stat.Total++;
                         stat.TotalBytes += memory;
                         if (owner != null && killNames.Contains(name))
                         {
                             using var handle = OpenProcess(ProcessQueryLimitedInformation | ProcessTerminate, false, process.Id);
-                            if (!TryReadIdentity(handle, process.Id, sessionId, owner, name, out long started, out string path))
+                            if (!TryReadIdentity(handle, process.Id, sessionId, owner, name, out long started, out string path) ||
+                                automatic && !IsProtectedOptionalImage(path))
                             {
                                 stat.Unverified++;
                                 continue;
@@ -116,6 +119,73 @@ namespace SoulLink.Services
             };
         }
 
+        internal static Result SlimVerifiedLogin(RdpSessionOperation.Session login, string user, Func<bool> granted)
+        {
+            const string revoked = "账号授权或 Windows 登录已变化，已停止会话瘦身。";
+            bool Authorized() => granted() && IsCurrentSlimLogin(login) && granted();
+            var result = new Result();
+            if (!Authorized() || SessionOwnerSid(login.Id, user) != login.OwnerSid)
+            {
+                result.Message = revoked;
+                return result;
+            }
+
+            var preview = CountSessions([(login.Id, user)], automatic: true)[login.Id];
+            if (!preview.OwnerVerified || !Authorized())
+            {
+                result.Message = revoked;
+                return result;
+            }
+            var errors = new List<string>();
+            foreach (var target in preview.CleanupTargets)
+            {
+                if (!Authorized())
+                {
+                    errors.Add(revoked);
+                    break;
+                }
+                // A process that predates this login cannot be part of its startup payload.
+                if (target.StartFileTime < login.LogonTime || !EffectiveKillNameSet().Contains(Normalize(target.Name)))
+                    continue;
+                if (TryEndProcess(target.Pid, login.Id, login.OwnerSid, target.Name, target.StartFileTime,
+                    target.ExePath, out string error, Authorized))
+                {
+                    result.Killed++;
+                    result.Names.Add($"{target.Name} ({target.Pid})");
+                }
+                else errors.Add($"{target.Name} ({target.Pid})：{error}");
+            }
+            if (preview.Unverified > 0) errors.Add($"跳过 {preview.Unverified} 个无法核验身份或安装位置的候选进程。");
+            result.Message = (result.Killed == 0 ? "未结束外围进程。" : $"已确认结束 {result.Killed} 个外围进程。")
+                + (errors.Count == 0 ? "" : " " + string.Join(" ", errors));
+            return result;
+        }
+
+        internal static bool IsCurrentSlimLogin(RdpSessionOperation.Session login) =>
+            RdpSessionOperation.Inspect(login.Id, requireActualDisconnectedState: true) is { State: "Active" } current &&
+            current.Id == login.Id && current.OwnerSid == login.OwnerSid && current.LogonTime == login.LogonTime &&
+            current.Id != CurrentSessionId && RdpSessionOperation.IsSafeRdp(current, WTSGetActiveConsoleSessionId());
+
+        private static bool IsProtectedOptionalImage(string path)
+        {
+            static bool Below(string path, string root) =>
+                path.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            var programs = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            if (string.IsNullOrEmpty(windows) || string.IsNullOrEmpty(programs)) return false;
+            try
+            {
+                return (Below(path, Path.Combine(programs, "WindowsApps")) ||
+                    Below(path, Path.Combine(windows, "SystemApps")) ||
+                    string.Equals(Path.GetDirectoryName(path), Environment.SystemDirectory, StringComparison.OrdinalIgnoreCase))
+                    && BrokerProgramProtocol.IsProtectedImage(path);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                return false;
+            }
+        }
+
         public static (int ended, List<string> errors) EndSelected(int sessionId, string expectedUser, IEnumerable<RemoteProcess> targets)
         {
             int ended = 0;
@@ -138,16 +208,29 @@ namespace SoulLink.Services
         }
 
         private static bool TryEndProcess(int pid, int sessionId, string owner, string name, long started,
-            string? expectedPath, out string error)
+            string? expectedPath, out string error, Func<bool>? authorizedCommit = null)
         {
             error = "进程身份已变更或无法核对";
             if (pid <= 4 || started <= 0 || IsProtected(name)) return false;
-            using var process = OpenProcess(ProcessQueryLimitedInformation | ProcessTerminate, false, pid);
+            const uint synchronize = 0x00100000;
+            uint access = ProcessQueryLimitedInformation | ProcessTerminate;
+            if (authorizedCommit != null) access |= synchronize;
+            using var process = OpenProcess(access, false, pid);
             if (!TryReadIdentity(process, pid, sessionId, owner, name, out long actualStart, out string path)
                 || actualStart != started
                 || (expectedPath != null && !string.Equals(path, expectedPath, StringComparison.OrdinalIgnoreCase))) return false;
-            if (TerminateProcess(process, 1)) return true;
-            error = new Win32Exception(Marshal.GetLastWin32Error()).Message;
+            if (authorizedCommit?.Invoke() == false)
+            {
+                error = "账号授权或 Windows 登录已变化";
+                return false;
+            }
+            if (!TerminateProcess(process, 1))
+            {
+                error = new Win32Exception(Marshal.GetLastWin32Error()).Message;
+                return false;
+            }
+            if (authorizedCommit == null || WaitForSingleObject(process, 1200) == 0) return true;
+            error = "已请求结束，尚未确认退出";
             return false;
         }
 
@@ -186,6 +269,7 @@ namespace SoulLink.Services
         [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetProcessTimes(SafeProcessHandle process, out long created, out long exited, out long kernel, out long user);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags, StringBuilder path, ref int size);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern bool TerminateProcess(SafeProcessHandle process, uint exitCode);
+        [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(SafeProcessHandle process, uint milliseconds);
         [DllImport("advapi32.dll", SetLastError = true)] private static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
     }
 }

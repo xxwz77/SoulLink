@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+ <PropertyGroup>
+  <TargetFramework>net11.0-windows</TargetFramework><OutputType>Exe</OutputType><UseWPF>true</UseWPF>
+  <Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings>
+ </PropertyGroup>
+ <ItemGroup><ProjectReference Include="../../SoulLink.csproj" /></ItemGroup>
+</Project>

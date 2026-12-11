@@ -17,18 +17,45 @@ internal static class BgiProcessProbe
     {
         value = default;
         // Hold a handle across image, session and owner checks so this PID cannot be recycled mid-probe.
-        using var process = OpenProcess(QueryAndSynchronize, false, candidate.Id);
-        if (process.IsInvalid)
-        {
-            int error = Marshal.GetLastWin32Error();
-            if (error == InvalidProcessId) return false;
-            throw new Win32Exception(error);
-        }
-        if (Exited(process)) return false;
+        using var process = TryOpenLive(candidate.Id);
+        if (process == null) return false;
         try { value = read(process); }
         catch (Exception ex) when (IsProcessReadError(ex) && Exited(process)) { return false; }
         return !Exited(process);
     }
+
+    internal static SafeProcessHandle? TryOpenLive(int processId)
+    {
+        var process = OpenProcess(QueryAndSynchronize, false, processId);
+        if (process.IsInvalid)
+        {
+            int error = Marshal.GetLastWin32Error();
+            process.Dispose();
+            if (error == InvalidProcessId) return null;
+            throw new Win32Exception(error);
+        }
+        try
+        {
+            if (!Exited(process)) return process;
+        }
+        catch
+        {
+            process.Dispose();
+            throw;
+        }
+        process.Dispose();
+        return null;
+    }
+
+    internal static bool IsLiveInSession(int processId, int sessionId, long startedTicksUtc = 0)
+    {
+        using var process = TryOpenLive(processId);
+        return process != null && MatchesLiveSession(process, processId, sessionId, startedTicksUtc);
+    }
+
+    internal static bool MatchesLiveSession(SafeProcessHandle process, int processId, int sessionId, long startedTicksUtc) =>
+        ReadSessionId(processId) == sessionId &&
+        (startedTicksUtc == 0 || ReadStartedTicks(process) == startedTicksUtc) && !Exited(process);
 
     internal static bool HasExited(Process selected) => Exited(selected.SafeHandle);
 

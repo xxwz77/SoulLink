@@ -76,8 +76,41 @@ namespace SoulLink
             }
         }
 
+        private bool _nativeRdpStandalonePreview;
+
         protected override async void OnStartup(StartupEventArgs e)
         {
+            if (e.Args is [NativeRdpWorkerSwitch, ..])
+            {
+                _nativeRdpStandalonePreview = true;
+                await RunNativeRdpWorkerStartupAsync(e.Args);
+                return;
+            }
+            if(TryStartNativeStartupQa(e))return;
+            if(TryStartMainUiQa(e))return;
+            if(e.Args is ["--native-rdp-dev-endurance" or "--native-rdp-dev-endurance-output" or
+                "--native-rdp-dev-endurance-geometry" or "--native-a2-dev-preview" or "--native-a3-dev-preview"])
+            {
+                _nativeRdpStandalonePreview=true;
+                base.OnStartup(e);
+#if NATIVE_RDP_STANDALONE_PREVIEWS
+                ShutdownMode=ShutdownMode.OnLastWindowClose;
+                MainWindow=e.Args[0] switch
+                {
+                    "--native-a2-dev-preview"=>new AppA2NativePreview(new ConfigStore.FirstPartyA2PreviewCredentials(),
+                        new A2ReviewedPreviewModule(()=>A3PinnedNativeBundle.OpenA2(
+                            Path.Combine(AppContext.BaseDirectory,"rdp-native-a2-reviewed")))),
+                    "--native-a3-dev-preview"=>new AppA3NativePreview(new ConfigStore.FirstPartyA3PreviewCredentials(),
+                        Path.Combine(AppContext.BaseDirectory,"rdp-native-a3-reviewed")),
+                    _=>OpenNativeEndurancePreview(e.Args[0])
+                };
+                MainWindow.Show();
+#else
+                Shutdown(2);
+#endif
+                return;
+            }
+
             Controls.KeyboardFocusPresentation.Install();
             if (e.Args is ["--bgi-queue", var queuePipe, var queueParent] && int.TryParse(queueParent, out int parentPid))
             {
@@ -165,6 +198,7 @@ namespace SoulLink
             Exit += (_, __) =>
             {
                 _logMaintenance?.Dispose();
+                Services.AccountSessionSlimming.Stop();
                 try { Services.AccountStateCenter.Stop(); } catch { }
                 try { Services.DesktopPlugins.Shutdown(); } catch { }
                 try { Services.RouteRepository.SetEnabled(false); } catch { }
@@ -289,6 +323,9 @@ namespace SoulLink
                               k.Equals("page", StringComparison.OrdinalIgnoreCase) ||
                               k.Equals("show", StringComparison.OrdinalIgnoreCase) ||
                               k.Equals("quiet", StringComparison.OrdinalIgnoreCase) ||
+#if NATIVE_A3_TAB_GFX_DIAGNOSTIC
+                              k.Equals(A3TabGraphicsDiagnostic.OptionName, StringComparison.Ordinal) ||
+#endif
                               // ★ 纯诊断开关：--verbose-log 只影响日志级别，
                               //   必须仍然启动界面。以前它被当成业务选项，
                               //   进程走命令模式执行完就退出，等于"文档里的开关根本不能用"。
@@ -356,6 +393,9 @@ namespace SoulLink
                 ConfigStore.Save(Config);
             }
             _ = Task.Run(MaintainLogs);
+#if NATIVE_RDP_CONNECTION_WORKER
+            _ = NativeRdpWorkerProcess.ReclaimAbandonedWorkersAsync();
+#endif
             _logMaintenance = TickHub.RegisterBackground("ApplicationLog", 30, MaintainLogs);
             CreateTray();
             Breadcrumb("tray created");
@@ -628,6 +668,7 @@ namespace SoulLink
                 try
                 {
                     AccountStateCenter.Start(Config);
+                    AccountSessionSlimming.Start();
                     BgiDataCenter.StartInventory();
                     Breadcrumb("AccountStateCenter started");
                 }
@@ -652,7 +693,10 @@ namespace SoulLink
                 // 启动进程内自动化流程扫描。
                 try
                 {
-                    ScheduleRunnerHost.StartOnce(() => Config);
+#if NATIVE_A3_TAB_GFX_DIAGNOSTIC
+                    if (!A3TabGraphicsDiagnostic.IsRenderedCpuTest)
+#endif
+                        ScheduleRunnerHost.StartOnce(() => Config);
                 }
                 catch (Exception ex)
                 {
@@ -718,8 +762,29 @@ namespace SoulLink
             Shutdown(0);
         }
 
+#if NATIVE_RDP_STANDALONE_PREVIEWS
+        private static DevRdpEnduranceWindow OpenNativeEndurancePreview(string arg)
+        {
+            bool geometry=arg=="--native-rdp-dev-endurance-geometry";
+            bool output=geometry || arg=="--native-rdp-dev-endurance-output";
+            string component=Path.Combine(AppContext.BaseDirectory,
+                geometry?"rdp-native-geometry-reviewed":output?"rdp-native-output-reviewed":"rdp-native-sustain-reviewed");
+            return new DevRdpEnduranceWindow(
+                AppDevSustainRuntime.ForA2(component,new ConfigStore.FirstPartyA2PreviewCredentials(),output,geometry),
+                AppDevSustainRuntime.ForA3(component,new ConfigStore.FirstPartyA3PreviewCredentials(),output,geometry),
+                coldScope:!output && BoundDevA3.IsInstalledAcceptanceHost?new WindowsDevA3ColdScope():null);
+        }
+#endif
+
         protected override void OnExit(ExitEventArgs e)
         {
+            if(IsMainUiQa){ReleaseQaMutex();base.OnExit(e);return;}
+            if(_nativeRdpStandalonePreview)
+            {
+                base.OnExit(e);
+                return;
+            }
+
             Services.ScheduleRunnerHost.Shutdown();
             _ = ManualAgentMode.StopAllAsync();
             Services.LanAgentHost.Stop();

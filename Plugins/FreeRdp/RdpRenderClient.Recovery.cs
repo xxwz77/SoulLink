@@ -71,7 +71,7 @@ internal sealed partial class RdpRenderClient
             _waitingForFrameLogged = false;
             _reconnecting = false;
             _viewportShownAt = null;
-            _remoteMask = FreeRdpMaskLease.Create(target.Connection.Account, target.Connection.Host);
+            _remoteMask = FreeRdpMaskRole.CreateLease(target.Connection.Account, target.Connection.Host);
             ApplicationLog.Write("RDP", $"已核对 Windows 会话 {login.Id} · 尝试恢复原会话画面", _sessionName);
             if (!await StartRenderClientAsync(target.Connection with { Password = password }, cancellationToken,
                     OriginalLoginIsDisconnected))

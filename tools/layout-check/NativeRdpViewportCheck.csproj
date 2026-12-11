@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DefineConstants>$(DefineConstants);NATIVE_A3_RETAINED_GPU</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="NativeRdpViewportCheck.cs" />
+    <Compile Include="NativeRdpPointerCheck.cs" />
+    <Compile Include="..\..\Services\ViewLayout.cs" />
+    <Compile Include="..\..\Services\NativeRdpDev\NativeRdpPictureGeometry.cs" />
+    <Compile Include="..\..\Services\NativeRdpDev\NativeRdpFrameViewport.cs" />
+    <Compile Include="..\..\Services\NativeRdpDev\NativeGpuTabViewport.cs" />
+    <Compile Include="..\..\Services\NativeRdpDev\NativeGpuPictureHealth.cs" />
+    <Compile Include="..\..\Services\ColorText.cs" />
+    <Compile Include="..\..\Models\RdpPauseMaskOptions.cs" />
+    <Compile Include="..\..\Services\NativeRdpDev\NativeRemoteMaskFrame.cs" />
+    <Compile Include="..\..\Services\NativeRdpDev\NativeTabPresentation.cs" />
+    <Compile Include="..\..\Services\NativeRdpDev\NativeManualPointerGesture.cs" />
+    <Compile Include="..\..\Services\NativeRdpDev\NativeManualInputController.cs" />
+    <Compile Include="..\..\Services\NativeRdpDev\NativeInputPixelMap.cs" />
+  </ItemGroup>
+</Project>

@@ -14,6 +14,25 @@
      <TextBlock Text="切页、失焦、最小化、断开时也会释放；自由视角需手动开启。用于防止意外滑动影响 BGI 地图拖动。"
                 Style="{StaticResource Caption}" Margin="28,8,0,0" TextWrapping="Wrap" />
 
+     <TextBlock Text="远端遮罩" Style="{StaticResource Label}" Margin="0,16,0,4" />
+     <TabControl x:Name="RemoteViewportMaskTabs" Padding="8,0,8,8"
+                 AutomationProperties.AutomationId="RdpRemoteViewportMaskTabs"
+                 AutomationProperties.Name="远端遮罩">
+      <TabItem x:Name="RemoteViewportMaskDefaultTab" Header="默认样式"
+               AutomationProperties.AutomationId="RdpRemoteViewportMaskDefault">
+       <StackPanel Margin="0,8,0,0">
+        <TextBlock Text="保存默认样式会更新使用默认样式的账号。应用到全部账号会覆盖各账号的自定义样式。"
+                   Style="{StaticResource Caption}" TextWrapping="Wrap" />
+        <TextBlock Text="手动遮罩与图形传输暂停" Style="{StaticResource Label}" Margin="0,10,0,0" />
+        <ctl:RdpPauseMaskSettings x:Name="RdpTransportPauseMask" SharedTransportStyle="True" Margin="0,8,0,0" />
+        <StackPanel x:Name="PauseMaskOptions" Visibility="Collapsed">
+         <TextBlock Text="前台停止渲染" Style="{StaticResource Label}" Margin="0,12,0,0" />
+         <ctl:RdpPauseMaskSettings x:Name="RdpFrontendPauseMask" FrontendOnly="True" Margin="0,6,0,0" />
+        </StackPanel>
+       </StackPanel>
+      </TabItem>
+     </TabControl>
+
      <StackPanel x:Name="ExperimentalRdpOptions" Visibility="Collapsed">
       <CheckBox x:Name="ProtectLocalPointerCheck" Style="{StaticResource GlassCheckBox}" Margin="0,14,0,0"
                 Content="保护主会话光标（实验性）" Click="ProtectLocalPointer_Click" />
@@ -104,13 +123,6 @@
       <CheckBox x:Name="KeepPictureInFreeLookCheck" Style="{StaticResource GlassCheckBox}"
                 Content="自由视角时保持画面" Margin="0,6,0,0" Click="KeepPictureOption_Click"
                 ToolTip="自动模式下，进入自由视角的会话持续刷新画面。" />
-     </StackPanel>
-     <StackPanel x:Name="PauseMaskOptions" Visibility="Collapsed" Margin="0,18,0,0">
-      <TextBlock Text="FreeRDP 默认暂停遮罩" Style="{StaticResource Label}" />
-      <TextBlock Text="为单个用户调整时，请打开该用户的 RDP 配置。"
-                 Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,4,0,0" />
-      <ctl:RdpPauseMaskSettings x:Name="RdpTransportPauseMask" />
-      <ctl:RdpPauseMaskSettings x:Name="RdpFrontendPauseMask" FrontendOnly="True" Margin="0,8,0,0" />
      </StackPanel>
 
      <Border Style="{StaticResource Divider}" Margin="0,18,0,0" />

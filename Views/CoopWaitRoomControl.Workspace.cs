@@ -1,0 +1,554 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Input;
+using System.Windows.Threading;
+using SoulLink.CoopDogfood.Native;
+using SoulLink.Models;
+using SoulLink.Services;
+
+namespace SoulLink.Views;
+
+internal sealed partial class CoopWaitRoomControl
+{
+    private sealed record SessionTab(string Label, string AccountId);
+    private const int RoomPage = 0, SchedulePage = 1, RidesPage = 2, LogPage = 3, RolesPage = 4;
+    private readonly ListBox _sessionTabs = new() { DisplayMemberPath = nameof(SessionTab.Label), IsTabStop = true };
+    private readonly ListBox _sections = new() { ItemsSource = new[] { "状态与联机控制", "狗粮排程", "发车记录", "日志", "角色与配置组" }, IsTabStop = true };
+    private readonly ContentControl _workspace = new();
+    private readonly TextBlock _serviceStatus = Text("", "TextSecondary");
+    private readonly TextBlock _roleSummary = Text("", "TextPrimary");
+    private readonly TextBlock _bindingHint = Text("", "TextSecondary");
+    private readonly TextBlock _roleDetails = Text("", "TextPrimary");
+    private readonly ComboBox _bindingChoice = new() { MinWidth = 180, MaxWidth = 260 };
+    private readonly Button _keepBinding = new() { Content = "绑定此角色" };
+    private readonly Button _offlineBindingChoice = new() { Content = "下线所选角色" };
+    private readonly TextBlock _currentRole = Text("", "TextSecondary");
+    private readonly TextBlock _onlineSummary = Text("", "TextSecondary");
+    private readonly TextBlock _stageSummary = Text("", "TextSecondary");
+    private readonly TextBlock _launchSummary = Text("", "TextSecondary");
+    private readonly TextBlock _dogfoodSummary = Text("", "TextSecondary");
+    private readonly TextBlock _bgiSummary = Text("", "TextSecondary");
+    private readonly TextBlock _planHint = Text("", "TextSecondary");
+    private readonly CoopAlternateScheduleControl _alternateSchedule = new();
+    private readonly TextBlock _activityItems = Text("", "TextSecondary");
+    private FrameworkElement[] _workspaces = [];
+    private DateTimeOffset? _lastRoomSuccess;
+    private string? _roomFailure;
+    private bool _roomRefreshing;
+    private bool _changingBinding;
+    private bool _trackingSchedule;
+    private int _scheduleRefreshPosted;
+    private Task _readEvents = Task.CompletedTask;
+    private string? SelectedAccountId => (_sessionTabs.SelectedItem as SessionTab)?.AccountId;
+    private CoopWaitRoomSeat[] _sessionRoles = [];
+    private bool BindingConflict => SelectedAccountId != null && _sessionRoles.Length > 1;
+    private CoopWaitRoomSeat? BoundRole => SelectedAccountId != null && _sessionRoles.Length == 1 ? _sessionRoles[0] : null;
+    private bool CanAddRole => SelectedAccountId != null && _sessionRoles.Length == 0;
+
+    private FrameworkElement BuildWorkspace(WrapPanel actions)
+    {
+        SetResourceReference(ForegroundProperty, "TextPrimary");
+        foreach (var element in new Control[] { _roleEditor, _account, _group, _bindingChoice, _role, _nickname, _uid })
+            element.SetResourceReference(Control.ForegroundProperty, "TextPrimary");
+        _status.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        AutomationProperties.SetLiveSetting(_status, AutomationLiveSetting.Polite);
+        AutomationProperties.SetLiveSetting(_serviceStatus, AutomationLiveSetting.Polite);
+        AutomationProperties.SetName(_sessionTabs, "Windows 会话");
+        AutomationProperties.SetName(_sections, "联机狗粮功能");
+        AutomationProperties.SetName(_members, "房间在线角色");
+        _sessionTabs.SetResourceReference(StyleProperty, "GlassListBox");
+        _sections.SetResourceReference(StyleProperty, "GlassListBox");
+        _members.SetResourceReference(StyleProperty, "GlassListBox");
+        KeyboardNavigation.SetTabNavigation(_sessionTabs, KeyboardNavigationMode.Once);
+        KeyboardNavigation.SetTabNavigation(_sections, KeyboardNavigationMode.Once);
+        KeyboardNavigation.SetTabNavigation(_members, KeyboardNavigationMode.Once);
+        _sessionTabs.ItemsPanel = new ItemsPanelTemplate(new FrameworkElementFactory(typeof(WrapPanel)));
+        _sessionTabs.SelectionChanged += (_, _) => SwitchSession();
+
+        var header = new StackPanel();
+        header.Children.Add(_sessionTabs);
+        header.Children.Add(_serviceStatus);
+        var role = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+        _roleSummary.VerticalAlignment = VerticalAlignment.Center;
+        _roleSummary.Margin = new Thickness(0, 3, 8, 3);
+        _roleSummary.MaxWidth = 245;
+        _roleSummary.TextWrapping = TextWrapping.NoWrap;
+        _roleSummary.TextTrimming = TextTrimming.CharacterEllipsis;
+        role.Children.Add(_roleSummary);
+        role.Children.Add(_edit);
+        _bindingChoice.VerticalAlignment = VerticalAlignment.Center;
+        _bindingChoice.Margin = new Thickness(0, 3, 6, 3);
+        var choiceLabel = new FrameworkElementFactory(typeof(TextBlock));
+        choiceLabel.SetBinding(TextBlock.TextProperty, new Binding(nameof(CoopWaitRoomSeat.Label)));
+        choiceLabel.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
+        choiceLabel.SetValue(FrameworkElement.MaxWidthProperty, 225.0);
+        _bindingChoice.ItemTemplate = new DataTemplate { VisualTree = choiceLabel };
+        role.Children.Add(_bindingChoice);
+        foreach (var button in new[] { _keepBinding, _offlineBindingChoice })
+        {
+            button.SetResourceReference(StyleProperty, "GhostButton");
+            button.Padding = new Thickness(9, 3, 9, 3);
+            button.Margin = new Thickness(0, 3, 6, 3);
+            role.Children.Add(button);
+        }
+        _bindingChoice.SelectionChanged += (_, _) => RenderRoleHeader();
+        _keepBinding.Click += (_, _) => KeepSessionRole();
+        _offlineBindingChoice.Click += (_, _) => OfflineBindingChoice();
+        header.Children.Add(role);
+        header.Children.Add(_bindingHint);
+        header.Children.Add(_status);
+
+        var logRefresh = new Button { Content = "刷新日志", HorizontalAlignment = HorizontalAlignment.Left, Margin = new(0, 0, 0, 8) };
+        logRefresh.SetResourceReference(StyleProperty, "GhostButton");
+        logRefresh.Click += (_, _) => RefreshEvents();
+        _workspaces = [
+            BuildRoomWorkspace(actions),
+            Section("狗粮排程", _planHint, _schedule, _alternateSchedule),
+            BuildRideWorkspace(),
+            Section("联机狗粮日志", logRefresh, _activityItems),
+            Section("角色与 BetterGI 配置", _roleDetails, _roleEditor)
+        ];
+        _sections.SelectionChanged += (_, _) => OpenSection();
+        _sections.SelectedIndex = RoomPage;
+
+        var layout = new Grid { Margin = new(10, 0, 10, 8) };
+        layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
+        layout.ColumnDefinitions.Add(new() { Width = new GridLength(155) });
+        layout.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        var heading = Card(header, new Thickness(0, 0, 0, 8));
+        Grid.SetColumnSpan(heading, 2);
+        layout.Children.Add(heading);
+        var navigation = Card(_sections, new Thickness(0, 0, 8, 0));
+        Grid.SetRow(navigation, 1);
+        layout.Children.Add(navigation);
+        Grid.SetRow(_workspace, 1);
+        Grid.SetColumn(_workspace, 1);
+        _workspace.VerticalContentAlignment = VerticalAlignment.Stretch;
+        _workspace.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        layout.Children.Add(_workspace);
+        return layout;
+    }
+
+    private static FrameworkElement Section(params object[] items) =>
+        Card(new ScrollViewer { Content = SectionContent(items), VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, new Thickness());
+
+    private static StackPanel SectionContent(params object[] items)
+    {
+        var panel = new StackPanel();
+        foreach (var item in items)
+        {
+            if (item is FrameworkElement visual) panel.Children.Add(visual);
+            else if (item is string title)
+            {
+                var heading = Text(title, "TextPrimary");
+                heading.FontWeight = FontWeights.SemiBold;
+                heading.FontSize = 17;
+                heading.Margin = new Thickness(0, panel.Children.Count == 0 ? 0 : 16, 0, 8);
+                panel.Children.Add(heading);
+            }
+        }
+        return panel;
+    }
+
+    private Grid BuildRoomWorkspace(WrapPanel actions)
+    {
+        const double gap = 12;
+        const double minimumTwoColumnWidth = 660;
+        const double rosterHeightReserve = 120;
+        var left = Card(SectionContent("BetterGI 与今日狗粮", _bgiSummary, _dogfoodSummary,
+            "发车与入场", _stageSummary, _launchSummary), new Thickness());
+        var right = Card(SectionContent("房间状态", _currentRole, _onlineSummary, actions), new Thickness(0, gap, 0, 0));
+        var summary = new Grid();
+        var rightColumn = new ColumnDefinition { Width = new GridLength(0) };
+        summary.ColumnDefinitions.Add(new());
+        summary.ColumnDefinitions.Add(rightColumn);
+        summary.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        summary.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        Grid.SetRow(right, 1);
+        summary.Children.Add(left);
+        summary.Children.Add(right);
+
+        var summaryScroll = new ScrollViewer
+        {
+            Content = summary,
+            Focusable = false,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
+        var roster = new DockPanel();
+        var rosterHeader = SectionContent("房间在线角色", _membersStatus);
+        DockPanel.SetDock(rosterHeader, Dock.Top);
+        roster.Children.Add(rosterHeader);
+        ScrollViewer.SetVerticalScrollBarVisibility(_members, ScrollBarVisibility.Auto);
+        roster.Children.Add(_members);
+        var rosterCard = Card(roster, new Thickness(0, gap, 0, 0));
+        var room = new Grid();
+        room.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        room.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
+        room.Children.Add(summaryScroll);
+        Grid.SetRow(rosterCard, 1);
+        room.Children.Add(rosterCard);
+
+        room.SizeChanged += (_, e) =>
+        {
+            // Keep the roster usable at small window heights even when the summaries stack.
+            summaryScroll.MaxHeight = Math.Max(0, e.NewSize.Height - rosterHeightReserve);
+        };
+        summaryScroll.SizeChanged += (_, e) =>
+        {
+            if (!e.WidthChanged) return;
+            bool sideBySide = e.NewSize.Width >= minimumTwoColumnWidth;
+            if (sideBySide == (Grid.GetColumn(right) == 1)) return;
+
+            rightColumn.Width = sideBySide ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+            Grid.SetColumn(right, sideBySide ? 1 : 0);
+            Grid.SetRow(right, sideBySide ? 0 : 1);
+            left.Margin = sideBySide ? new Thickness(0, 0, gap / 2, 0) : new Thickness();
+            right.Margin = sideBySide ? new Thickness(gap / 2, 0, 0, 0) : new Thickness(0, gap, 0, 0);
+        };
+        return room;
+    }
+
+    private static Border Card(FrameworkElement child, Thickness margin)
+    {
+        var card = new Border { Child = child, Margin = margin, Padding = new Thickness(14) };
+        card.SetResourceReference(StyleProperty, "GlassCardStrong");
+        return card;
+    }
+
+    private static TextBlock Text(string value, string brush)
+    {
+        var block = new TextBlock { Text = value, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 3) };
+        block.SetResourceReference(TextBlock.ForegroundProperty, brush);
+        return block;
+    }
+
+    private void LoadSessions()
+    {
+        var previous = _sessionTabs.SelectedItem as SessionTab;
+        var accounts = CoopRideLaunch.LocalAccounts();
+        var tabs = accounts.Select(account => new SessionTab(account.UserName, account.Id)).ToArray();
+        _sessionTabs.ItemsSource = tabs;
+        _sessionTabs.SelectedItem = tabs.FirstOrDefault(tab => tab == previous) ?? tabs.FirstOrDefault();
+    }
+
+    private void SelectSession(string accountId)
+    {
+        if (_sessionTabs.ItemsSource is IEnumerable<SessionTab> tabs && tabs.FirstOrDefault(tab => tab.AccountId == accountId) is { } tab)
+            _sessionTabs.SelectedItem = tab;
+    }
+
+    private void SwitchSession()
+    {
+        if (_editing != null) FinishEdit();
+        _status.Text = "";
+        LoadAccounts(SelectedAccountId);
+        LoadMine(resetRoster: _loadedOrigin != CoopPresenceAccess.Origin);
+        if (_sections.SelectedIndex == LogPage) RefreshEvents();
+    }
+
+    private CoopWaitRoomSeat[] RolesForSession()
+    {
+        if (_sessionTabs.SelectedItem is not SessionTab tab || _getAccess() is not CoopPresenceAccess access) return [];
+        return access.ConfiguredSeats()
+            .Where(seat => access.ReadRoleSettings(seat.Selection)?.LocalAccountId == tab.AccountId).ToArray();
+    }
+
+    private void RenderRoleHeader()
+    {
+        var access = _getAccess() as CoopPresenceAccess;
+        var selected = _bindingChoice.SelectedItem as CoopWaitRoomSeat;
+        bool editingAvailable = !_changingBinding && !_roomRefreshing && _roleEditor.IsEnabled;
+        _bindingChoice.Visibility = BindingConflict ? Visibility.Visible : Visibility.Collapsed;
+        _bindingChoice.IsEnabled = editingAvailable;
+        AutomationProperties.SetName(_bindingChoice, "选择要保留绑定的角色");
+        _bindingHint.Visibility = BindingConflict ? Visibility.Visible : Visibility.Collapsed;
+        _bindingHint.Text = "选择要保留的角色。其他角色将解除与本会话的绑定，原有截图和历史会保留。在线角色需先下线。";
+        _roleSummary.Text = BindingConflict ? "同一会话有多个旧绑定" :
+            BoundRole is { } bound && access?.ReadRoleSettings(bound.Selection) is { } saved
+                ? $"{saved.Name} · {(saved.Main ? "大号" : "小号")}" : "未绑定角色";
+        _roleSummary.ToolTip = BoundRole?.Label;
+        _keepBinding.Visibility = BindingConflict ? Visibility.Visible : Visibility.Collapsed;
+        _keepBinding.IsEnabled = editingAvailable && selected != null;
+        bool canOffline = BindingConflict && selected != null && access?.IsRoleOffline(selected.Selection) == false;
+        _offlineBindingChoice.Visibility = canOffline ? Visibility.Visible : Visibility.Collapsed;
+        _offlineBindingChoice.IsEnabled = editingAvailable && canOffline;
+        _edit.Visibility = CanAddRole || BoundRole != null ? Visibility.Visible : Visibility.Collapsed;
+        _edit.IsEnabled = editingAvailable;
+        _edit.Content = CanAddRole ? "添加" : "编辑";
+        AutomationProperties.SetName(_edit, CanAddRole ? "添加会话角色" : "编辑角色设置");
+        _roleEditor.Visibility = _editing.HasValue || CanAddRole ? Visibility.Visible : Visibility.Collapsed;
+        if (_sections.SelectedIndex == RolesPage)
+            RenderRoleDetails(access, BoundRole ?? (BindingConflict ? selected : null));
+    }
+
+    private void RenderRoleDetails(CoopPresenceAccess? access, CoopWaitRoomSeat? seat)
+    {
+        bool show = !_editing.HasValue && !CanAddRole;
+        _roleDetails.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (!show) return;
+
+        string details;
+        if (seat != null && access?.ReadRoleSettings(seat.Selection) is { } saved)
+        {
+            string session = (_sessionTabs.SelectedItem as SessionTab)?.Label ?? "未选择";
+            details = $"昵称　{saved.Name}\n游戏 UID　{saved.Uid}\n角色类型　{(saved.Main ? "大号" : "小号")}\n" +
+                $"本机会话　{session}\n联机发车配置组　{Group(saved.GroupName)}";
+            if (saved.Main)
+                details += $"\n单人狗粮批发配置组　{Group(saved.SoloGroupName)}\n小号占位配置组　{Group(saved.StandbyGroupName)}";
+        }
+        else
+            details = BindingConflict ? "请在上方选择角色，查看已保存的配置。" :
+                "当前没有可查看的会话角色。";
+
+        if (_roleDetails.Text != details) _roleDetails.Text = details;
+
+        static string Group(string name) => string.IsNullOrWhiteSpace(name) ? "未配置" : name;
+    }
+
+    private void OfflineBindingChoice()
+    {
+        if (!BindingConflict || _bindingChoice.SelectedItem is not CoopWaitRoomSeat seat || !_sessionRoles.Contains(seat)) return;
+        Run(false, target: seat.Selection);
+    }
+
+    private void KeepSessionRole()
+    {
+        if (IsBusy || _activity is not { } activity || _getAccess() is not CoopPresenceAccess access || !BindingConflict ||
+            SelectedAccountId is not { } accountId || _bindingChoice.SelectedItem is not CoopWaitRoomSeat seat || !_sessionRoles.Contains(seat)) return;
+        if (!ThemedMessage.Confirm(Window.GetWindow(this), "确认会话角色", $"保留「{seat.Label}」作为此会话的角色？其他角色将解除与本会话的绑定，截图和历史会保留。") ||
+            IsBusy || _activity != activity || SelectedAccountId != accountId || _getAccess() != access ||
+            !ReferenceEquals(_bindingChoice.SelectedItem, seat)) return;
+        _pending = KeepSessionRoleAsync(access, seat, accountId, activity.Token);
+    }
+
+    private async Task KeepSessionRoleAsync(CoopPresenceAccess access, CoopWaitRoomSeat seat, string accountId, CancellationToken ct)
+    {
+        _changingBinding = true;
+        _sessionTabs.IsEnabled = false;
+        RenderRoleHeader();
+        try
+        {
+            await access.KeepSessionRoleAsync(seat.Selection, accountId, ct);
+            if (ct.IsCancellationRequested) return;
+            LoadSessions();
+            SelectSession(accountId);
+            LoadMine();
+            _status.Text = $"已保留「{seat.Label}」与本会话的绑定。";
+            CoopModuleActivity.Write(accountId, seat.Selection.Seat, "确认角色绑定", "会话角色已保存");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception error) when (error is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            if (!ct.IsCancellationRequested)
+                _status.Text = error is IOException or UnauthorizedAccessException ? "暂时无法保存角色绑定。" : error.Message;
+        }
+        finally
+        {
+            _changingBinding = false;
+            _sessionTabs.IsEnabled = true;
+            if (!ct.IsCancellationRequested)
+            {
+                Render();
+                if (BoundRole != null) _edit.Focus();
+            }
+        }
+    }
+
+    private void OpenSection()
+    {
+        int page = _sections.SelectedIndex;
+        if (page < 0 || page >= _workspaces.Length) return;
+        _workspace.Content = _workspaces[page];
+        UpdateScheduleSubscription();
+        UpdateRideHistorySubscription();
+        if (page == LogPage) RefreshEvents();
+        Render();
+        if (page == SchedulePage) _schedule.RefreshActions();
+    }
+
+    private void UpdateScheduleSubscription()
+    {
+        bool track = _activity != null && _sections.SelectedIndex == SchedulePage;
+        if (track == _trackingSchedule) return;
+        _trackingSchedule = track;
+        if (track) ConfigStore.ConfigurationChanged += ScheduleConfigChanged;
+        else ConfigStore.ConfigurationChanged -= ScheduleConfigChanged;
+    }
+
+    private void ScheduleConfigChanged(AppConfig config)
+    {
+        if (!ReferenceEquals(config, App.Config) || Dispatcher.HasShutdownStarted ||
+            Interlocked.Exchange(ref _scheduleRefreshPosted, 1) != 0) return;
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            Interlocked.Exchange(ref _scheduleRefreshPosted, 0);
+            if (!_trackingSchedule) return;
+            _schedule.RefreshStatus();
+            _alternateSchedule.UpdateButtons();
+        }, DispatcherPriority.DataBind);
+    }
+
+    private void RenderService()
+    {
+        string connection = _loadedOrigin.Length == 0 ? "未配置联机服务器，请到网络设置填写地址。" : _roomFailure is { } failure
+            ? "后端连接异常 · " + failure : _rosterKnown ? "联机后台已连接"
+            : _roomRefreshing ? "正在连接联机后台…" : "联机后台等待刷新";
+        if (_lastRoomSuccess is { } observed) connection += " · 最近成功刷新 " + Local(observed);
+        _serviceStatus.Text = connection;
+        _serviceStatus.SetResourceReference(TextBlock.ForegroundProperty, _roomFailure == null ? "TextSecondary" : "RoseBrush");
+    }
+
+    private void RenderWorkspace(CoopSelection? selected)
+    {
+        RenderService();
+        switch (_sections.SelectedIndex)
+        {
+            case RoomPage:
+                RenderRoomStatus(selected);
+                RenderMemberList();
+                break;
+            case SchedulePage:
+                RenderSchedule(selected);
+                break;
+            case RidesPage:
+                RenderRides();
+                break;
+        }
+    }
+
+    private void RenderRoomStatus(CoopSelection? selected)
+    {
+        var role = BoundRole;
+        var session = _sessionTabs.SelectedItem as SessionTab;
+        var status = selected is { } choice && _getAccess() is CoopPresenceAccess access
+            ? access.ReadRoleStatus(choice) : null;
+        string online = BindingConflict ? "请先确认本会话的角色绑定。" : role == null ? "当前会话未绑定角色。" : !_rosterKnown ? "角色在线状态未知。"
+            : _latest.Any(item => item.Seat == role.Selection.Seat) ? "角色在线。" : "角色离线。";
+        _currentRole.Text = $"当前会话 {session?.Label ?? "未选会话"} · {_roleSummary.Text}";
+        _onlineSummary.Text = status?.Online.FreshUntil is { } until ? online + " 已确认席位有效至 " + Local(until) : online;
+        _stageSummary.Text = StageText(status);
+        _launchSummary.Text = LaunchText(status?.LaunchState);
+        _bgiSummary.Text = BgiText(session?.AccountId);
+        var state = session?.AccountId is { } id ? AccountStateCenter.Get(id) : null;
+        var today = DogfoodRecordReader.CurrentBusinessDay();
+        var route = AccountOverviewData.ReadDogfood(state, today).Route;
+        var totals = state?.BusinessDogfoodByMode;
+        string dayStatus = state == null || !AccountStateCenter.IsSnapshotCurrent ? "等待数据中心" :
+            route is "A" or "B" ? $"今日 {route} 线" :
+            totals?.Day == today && (totals.SoloExp > 0 || totals.SoloMora > 0) ? "今日已跑 · 线路待确认" :
+            "今日还没跑狗粮";
+        _dogfoodSummary.Text = totals?.Day == today
+            ? $"{dayStatus}\n单机收益　狗粮经验 {totals.SoloExp:N0}　摩拉 {totals.SoloMora:N0}\n联机收益　狗粮经验 {totals.CoopExp:N0}　摩拉 {totals.CoopMora:N0}"
+            : $"{dayStatus}\n单机收益　待统计\n联机收益　待统计";
+    }
+
+    private void RenderSchedule(CoopSelection? selection)
+    {
+        CoopMainOnlineKey? key = null;
+        Account? account = null;
+        string? soloGroup = null;
+        CoopPresenceAccess? alternateAccess = null;
+        CoopSelection? alternate = null;
+        if (selection is { } selected && _getAccess() is CoopPresenceAccess access && access.ReadRoleSettings(selected) is { } role &&
+            SelectedAccountId == role.LocalAccountId)
+        {
+            account = CoopRideLaunch.LocalAccounts().SingleOrDefault(candidate => candidate.Id == role.LocalAccountId);
+            if (CoopMainOnlineRuntime.Available && CoopMainOnlineKey.TryFrom(access.ConfiguredRole(selected), out var main))
+            {
+                key = main;
+                soloGroup = role.SoloGroupName;
+            }
+            else if (account != null && !role.Main)
+            {
+                alternateAccess = access;
+                alternate = selected;
+            }
+        }
+
+        _planHint.Text = BindingConflict ? "请先在上方确认本会话的角色绑定。"
+            : account == null ? "请选择已绑定本机会话的角色。可在「角色与配置组」添加或绑定。"
+            : key != null ? "单机组结束后，按数据中心确认的路线 A 或 B 继续。"
+            : alternate is { } small && alternateAccess?.HasRoleImage(small) != true ? "请在「角色与配置组」补传游戏内名片截图后上线。"
+            : alternate != null ? "小号按计划上线等车。停止上线时间限制新的上线和复排。"
+            : "狗粮排程暂不可用。";
+        _schedule.SetSeat(key, account, soloGroup);
+        _alternateSchedule.SetSeat(alternateAccess, alternate);
+    }
+
+    private static string StageText(CoopRoleStatus? status)
+    {
+        if (status?.Ride is not { } ride)
+            return status?.Online.Online == CoopWriteOutcome.Confirmed ? "已确认上线，等待分配车次。" : "尚无已确认的排队或分配。";
+        string admission = status.Entry?.AttemptId == ride.Ride ? $"游戏内已观察到 {status.Entry.Guests.Length} 名小号入场"
+            : status.Release?.AttemptId == ride.Ride ? "已收到本角色入场与释放凭据" : "没有可核验的游戏内入场记录";
+        string release = status.Release?.AttemptId == ride.Ride ? status.Release.Closed ? "释放流程已结束"
+            : $"已确认释放，等待处理（最早 {Local(status.Release.DueAt)}）"
+            : status.Entry is { Unsent.Length: > 0 } entry ? $"{entry.Unsent.Length} 项释放等待后台回执" : "暂无已确认释放";
+        string phase = status.RideIsCurrent ? "已分配车次" : "上一次已记录车次";
+        return $"{phase} {Local(ride.StartedAt)} · {admission} · {release}。";
+    }
+
+    private static string LaunchText(LocalExecutionState? state) => state switch
+    {
+        LocalExecutionState.Pending => "发车已记录，正在等待 BetterGI 启动结果。",
+        LocalExecutionState.Running => "发车时已确认 BetterGI 启动。",
+        LocalExecutionState.Unknown => "未能确认发车后的 BetterGI 启动。",
+        _ => "暂无本模块发起的 BetterGI 启动记录。"
+    };
+
+    private static string BgiText(string? id)
+    {
+        if (id == null) return "未绑定本机 Windows 会话，无法读取 BetterGI 状态。";
+        if (!AccountStateCenter.IsSnapshotCurrent || AccountStateCenter.Get(id) is not { } snapshot)
+            return "会话状态尚未由数据中心核实。";
+        if (!snapshot.HasSession) return "Windows 会话未登录，暂无法运行 BetterGI。";
+        return snapshot.BgiRunning ? "数据中心已确认 BetterGI 正在运行。" : "数据中心当前未发现 BetterGI 进程。";
+    }
+
+    private static string Local(DateTimeOffset at) => at.ToLocalTime().ToString("MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+
+    private void RefreshEvents()
+    {
+        if (_activity is not { } life || !_readEvents.IsCompleted) return;
+        if (SelectedAccountId is not { } account)
+        {
+            _activityItems.Text = "请选择已绑定的本机 Windows 会话。";
+            return;
+        }
+        _activityItems.Text = "正在读取本会话的联机日志…";
+        _readEvents = ShowEventsAsync(account, life.Token);
+    }
+
+    private async Task ShowEventsAsync(string account, CancellationToken ct)
+    {
+        try
+        {
+            var events = await Task.Run(() => CoopModuleActivity.Read(account, ct), ct);
+            if (ct.IsCancellationRequested || SelectedAccountId != account || _sections.SelectedIndex != LogPage) return;
+            _activityItems.Text = events.Length == 0 ? "本会话近七天没有已归档的联机狗粮日志。上线、下线、发车和配置操作会记录在这里。"
+                : string.Join("\n", events.Select(item => $"{Local(item.At)} · {item.Action} · {item.Result}" +
+                    (item.Reason == null ? "" : " · " + item.Reason)));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception error) when (error is System.IO.IOException or UnauthorizedAccessException)
+        {
+            if (!ct.IsCancellationRequested && SelectedAccountId == account) _activityItems.Text = "暂无法读取本会话的联机日志。";
+        }
+        finally
+        {
+            if (!ct.IsCancellationRequested && SelectedAccountId != account && _sections.SelectedIndex == LogPage)
+                _ = Dispatcher.InvokeAsync(RefreshEvents, System.Windows.Threading.DispatcherPriority.Background);
+        }
+    }
+}

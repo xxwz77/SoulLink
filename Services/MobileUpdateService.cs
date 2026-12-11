@@ -536,7 +536,7 @@ internal static partial class MobileUpdateService
                 BeginCommit = () => BeginCommit(job, token),
             };
             var results = await BgiUpdater.UpdateBatchAsync([target], path, request.BackupBgi,
-                message => ApplicationLog.Write("BGI", message), requireBetterGiExe: offer.Source != BgiOnlineSources.Source.Local,
+                _ => { }, requireBetterGiExe: offer.Source != BgiOnlineSources.Source.Local,
                 closeProcesses: true, ct: token).ConfigureAwait(false);
             if (results.Count != 1 || !results[0].Ok)
             {

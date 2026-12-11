@@ -1,6 +1,7 @@
 using System;
 using System.ComponentModel;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
@@ -29,6 +30,7 @@ public sealed class DesktopArtwork : FrameworkElement
     private double _seconds;
     private bool _pageActive = true;
     private bool _remoteViewVisible;
+    private bool _onBatteryOrSaver;
 
     public DesktopArtwork()
     {
@@ -63,6 +65,8 @@ public sealed class DesktopArtwork : FrameworkElement
         {
             ThemeManager.AppearanceChanged += Refresh;
             SystemParameters.StaticPropertyChanged += SystemEffectChanged;
+            Microsoft.Win32.SystemEvents.PowerModeChanged += PowerModeChanged;
+            ReadPowerMode();
             _window = Window.GetWindow(this);
             if (_window != null)
             {
@@ -78,6 +82,7 @@ public sealed class DesktopArtwork : FrameworkElement
     {
         ThemeManager.AppearanceChanged -= Refresh;
         SystemParameters.StaticPropertyChanged -= SystemEffectChanged;
+        Microsoft.Win32.SystemEvents.PowerModeChanged -= PowerModeChanged;
         if (_window != null)
         {
             _window.Activated -= WindowActivityChanged;
@@ -90,6 +95,35 @@ public sealed class DesktopArtwork : FrameworkElement
     }
 
     private void WindowActivityChanged(object? sender, EventArgs args) => SyncAnimation();
+
+    private void PowerModeChanged(object? sender, Microsoft.Win32.PowerModeChangedEventArgs args)
+    {
+        if (args.Mode == Microsoft.Win32.PowerModes.Suspend || Dispatcher.HasShutdownStarted) return;
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            if (!IsLoaded) return;
+            bool previous = _onBatteryOrSaver;
+            ReadPowerMode();
+            if (previous == _onBatteryOrSaver) return;
+            if (_onBatteryOrSaver) _requested = null;
+            SyncAnimation();
+            InvalidateVisual();
+        });
+    }
+
+    private void ReadPowerMode() => _onBatteryOrSaver =
+        GetSystemPowerStatus(out var power) && (power.AcLine == 0 || power.Saver == 1);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PowerStatus
+    {
+        internal byte AcLine, BatteryFlag, BatteryPercent, Saver;
+        internal uint RemainingSeconds, FullSeconds;
+    }
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetSystemPowerStatus(out PowerStatus status);
 
     private void SystemEffectChanged(object? sender, PropertyChangedEventArgs args)
     {
@@ -134,7 +168,7 @@ public sealed class DesktopArtwork : FrameworkElement
         if (Region == "Base" && PageActive && !_remoteViewVisible && IsLoaded && IsVisible &&
             !Palette.IsPlain && Palette.Id != DesktopCustomArtwork.Id && !_sceneFailed &&
             _window?.IsActive == true && _window.WindowState != WindowState.Minimized &&
-            !ThemeManager.AnimationsDisabled && SystemParameters.ClientAreaAnimation)
+            !_onBatteryOrSaver && !ThemeManager.AnimationsDisabled)
         {
             frames = (App.Config?.Settings.EffectTier, Palette.Id) switch
             {
@@ -147,8 +181,9 @@ public sealed class DesktopArtwork : FrameworkElement
         _renderClock?.Dispose();
         _framesPerSecond = frames;
         InvalidateVisual();
-        _renderClock = frames == 0 ? null : TickHub.RegisterRenderFrames(frames, elapsed =>
+        _renderClock = frames == 0 ? null : TickHub.RegisterVisualFrames(frames, elapsed =>
         {
+            if (!NativeRdpWindowVisibility.CanPresent(this)) return;
             _seconds += Math.Clamp(elapsed.TotalSeconds, 0, .19);
             InvalidateVisual();
         });
@@ -200,7 +235,7 @@ public sealed class DesktopArtwork : FrameworkElement
 
     private void DrawClip(DrawingContext drawing, DesktopPalette palette, Rect bounds)
     {
-        if (ThemeManager.AnimationsDisabled || _sceneFailed)
+        if (_onBatteryOrSaver || ThemeManager.AnimationsDisabled || _sceneFailed)
         {
             _clip = null;
             _requested = null;

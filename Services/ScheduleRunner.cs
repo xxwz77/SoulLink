@@ -111,6 +111,14 @@ namespace SoulLink.Services
                         wake |= FlowWake.Logs | FlowWake.Accounts;
                         Earlier(nextSecond);
                         break;
+                    case FlowNodeType.CondBgiTaskCompleted:
+                    case FlowNodeType.CondCoopLogAfterBulk:
+                        if (flow.ActionResults.TryGetValue(node.Get("task"), out var upstream) && upstream.Ok)
+                        {
+                            wake |= FlowWake.Logs | FlowWake.Accounts;
+                            Earlier(nextSecond);
+                        }
+                        break;
                     case var type when IsAccountContact(type):
                         wake |= FlowWake.Accounts;
                         if (accountInputsChanged == null) Earlier(nextSecond);
@@ -132,6 +140,9 @@ namespace SoulLink.Services
             {
                 if (graph.Paths.TryGetValue(node, out var path) && !blocked.Contains(path) && !flow.ActionResults.ContainsKey(node)) Earlier(until);
             }
+            if (flow.RunningActions.Any(item => item.Value.IsUnconfirmed &&
+                    graph.Find(item.Key)?.Type == FlowNodeType.ActCoopWaitRoomJoin))
+                Earlier(now.AddSeconds(15));
             return new(due, calendar, wake, accountInputsChanged, triggered ? nextSecond : null);
 
             void Earlier(DateTime candidate)

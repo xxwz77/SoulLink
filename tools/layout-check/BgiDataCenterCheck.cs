@@ -109,5 +109,30 @@ Check(string.Equals(da.DirectoryOf("User"),Path.Combine(a,"User"),StringComparis
    { Kind: BgiActiveTaskKind.Group, CurrentStep: "下一脚本" } sameGroup && sameGroup.Identity == group?.Identity,
    "同一配置组的脚本切换保持运行身份，更新时只从组开头重新执行");
   Check(Resolve(Start(0) + "尚未写完的新日志") == null, "尾部日志未写完时暂缓识别");
+
+  DateTime? Completed(string logs, BgiActiveTaskKind kind, string name)
+  {
+   var parser = new BgiPublicTaskLog(targetPid, start, DateTime.Now, true, kind, name);
+   var stream = new BgiLogParser.Stream();
+   // Lifecycle headers and their payloads may arrive in different reads.
+   foreach (string line in logs.Split('\n'))
+    parser.Read(new BgiLogBatch(line + "\n", file, stream: stream), file, 0);
+   return parser.CompletedAt;
+  }
+  string groupDone = Line(5, script, "配置组 \"采集\" 执行结束");
+  Check(Completed(Start(0) + Line(4, runner, "→ \"任务结束\"") + groupDone, BgiActiveTaskKind.Group, "采集") == now.AddSeconds(5).AddTicks(-(now.Ticks % TimeSpan.TicksPerMillisecond)),
+   "单人配置组必须由同一次启动且同名的正常结束确认");
+  Check(Completed(groupDone, BgiActiveTaskKind.Group, "采集") == null &&
+   Completed(Start(0, pid: targetPid + 1) + groupDone, BgiActiveTaskKind.Group, "采集") == null,
+   "旧配置组结尾和其它进程的启动都无法释放后续动作");
+  Check(Completed(Start(0) + Line(4, hotkey, "检测到您配置的停止快捷键F12按下，停止当前执行任务") + groupDone,
+   BgiActiveTaskKind.Group, "采集") == null, "停止后出现的清理日志不能作为批发成功");
+  string dragonDone = Line(6, runner, "→ \"一条龙任务结束\"");
+  Check(Completed(active + groupDone + dragonDone, BgiActiveTaskKind.OneDragon, "每日任务") != null,
+   "选中的一条龙实际结束后才能继续");
+  Check(Completed(active + groupDone, BgiActiveTaskKind.OneDragon, "每日任务") == null &&
+   Completed(active + groupDone + Line(5, dragon, "一条龙执行失败") + dragonDone, BgiActiveTaskKind.OneDragon, "每日任务") == null &&
+   Completed(active + groupDone + dragonDone, BgiActiveTaskKind.OneDragon, "其它计划") == null,
+   "子配置组结束、失败和同进程的其它一条龙均不可作完成凭证");
  }
 }

@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
@@ -167,6 +168,75 @@ internal static class BgiRuntimeStatus
         if (!AccountStateCenter.IsSnapshotCurrent) return Activity.Unknown;
         if (!state.BgiRunning) return Activity.Idle;
         return BgiLogCenter.CurrentGroupForDisplay(state) != null ? Activity.Active : Activity.Unknown;
+    }
+
+    // The RDP transport already owns this Windows login. Only the matching local
+    // data-center observation participates in the ordinary view's Auto decision.
+    internal static Activity LocalRdpExecutionActivity(string accountId, string login, int sessionId, long logonFileTime)
+    {
+        var state = AccountStateCenter.Get(accountId);
+        if (!AccountStateCenter.IsSnapshotCurrent || !MatchesLocalRdpState(state, accountId, login, sessionId, logonFileTime))
+            return Activity.Unknown;
+        RefreshVisible(state);
+        var activity = ExecutionActivity(state);
+        if (activity == Activity.Idle) ObserveExternalStartup(state);
+        return activity;
+    }
+
+    internal static bool MatchesLocalRdpState(AccountState? state, string accountId, string login, int sessionId, long logonFileTime) =>
+        sessionId > 0 && logonFileTime > 0 && state is { Bound: true, LocalRuntimeSource: true, LanLogSource: false } &&
+        state.SessionId == sessionId && string.Equals(state.SessionState, "Active", StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(state.AccountId, accountId, StringComparison.Ordinal) &&
+        string.Equals(state.UserName, login, StringComparison.OrdinalIgnoreCase) && state.UpdatedAt >= DateTime.UnixEpoch &&
+        state.UpdatedAt.ToFileTimeUtc() >= logonFileTime;
+
+    // A recent display snapshot, process absence, and a quiet log cannot
+    // grant remote output suppression. Only this direct, exact reply can.
+    internal static Target? RemotePauseTarget(string accountId, string login, int sessionId)
+    {
+        var state = AccountStateCenter.Get(accountId);
+        if (state is not { HasSession: true, Bound: true, SessionState: "Active" }
+            || state.SessionId != sessionId || !string.Equals(state.UserName, login, StringComparison.OrdinalIgnoreCase))
+            return null;
+        lock (Sync)
+        {
+            if (PendingLaunches.TryGetValue(accountId, out var pending) && pending.SessionId == sessionId
+                && Environment.TickCount64 < pending.Until) return null;
+            return FromState(state);
+        }
+    }
+
+    internal static async Task<long?> ReadRemotePauseIdleAsync(string accountId, string login,
+        RdpSessionOperation.Session session, Target exact, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (cancellationToken.IsCancellationRequested ||
+                RemotePauseTarget(accountId, login, session.Id) != exact || !WindowsStillMatches()) return null;
+            using var process = BgiProcessProbe.TryOpenLive(exact.ProcessId);
+            if (process == null || !ProcessStillMatches(process)) return null;
+            var owner = BrokerSecurity.InspectProcess(exact.ProcessId);
+            if (owner.SessionId != session.Id || owner.Sid != session.OwnerSid) return null;
+            // Use the request timestamp as the conservative age of this response.
+            long observed = TimeProvider.System.GetTimestamp();
+            var snapshot = await ReadAsync(exact.ProcessId, exact.SessionId, exact.ProcessStartTicksUtc, cancellationToken)
+                .ConfigureAwait(false);
+            if (snapshot is not { Running: false, TaskPaused: false } || snapshot.ExecutionStopRequested == true
+                || !ProcessStillMatches(process) || RemotePauseTarget(accountId, login, session.Id) != exact
+                || !WindowsStillMatches() || cancellationToken.IsCancellationRequested) return null;
+            return observed;
+
+            bool ProcessStillMatches(SafeProcessHandle handle) => BgiProcessProbe.MatchesLiveSession(handle, exact.ProcessId,
+                session.Id, exact.ProcessStartTicksUtc);
+
+            bool WindowsStillMatches() => WtsSessionQuery.ReadIdentity(session.Id, requireActualDisconnectedState: true)
+                is { State: "Active", Protocol: 2 } current && current.LogonTime == session.LogonTime;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException
+            or System.ComponentModel.Win32Exception or OperationCanceledException)
+        {
+            return null;
+        }
     }
 
     internal static void ReportLaunchAccepted(string accountId, int sessionId)

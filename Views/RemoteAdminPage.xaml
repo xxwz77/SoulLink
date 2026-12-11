@@ -39,24 +39,29 @@
                         <ScrollViewer Grid.Row="3" x:Name="UserScroll" VerticalScrollBarVisibility="Auto"><StackPanel><StackPanel x:Name="UserList" /><TextBlock x:Name="NoUserHint" Text="正在读取用户列表…" Style="{StaticResource Caption}" Margin="8,5" /></StackPanel></ScrollViewer>
                     </Grid>
                 </Border>
-                <Border Grid.Row="1" Style="{StaticResource GlassCard}" Padding="10,7" Margin="0,0,0,5">
-                    <StackPanel>
+                <Border Grid.Row="1" Style="{StaticResource GlassCard}" Padding="8,5" Margin="0,0,6,5">
+                    <Grid>
+                        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                         <Grid>
                             <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                             <TextBlock Text="RDP Wrapper" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimary}" />
-                            <TextBox Grid.Column="1" x:Name="WrapDirBox" Style="{StaticResource GlassTextBox}" Margin="8,0,0,0" Height="26" Padding="8,0,8,0" FontSize="10" FontFamily="{StaticResource MonoFont}" VerticalContentAlignment="Center" />
-                            <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="6,0,0,0">
-                                <Button x:Name="BtnBrowseWrap" Style="{StaticResource GhostButton}" Padding="8,3" Click="BtnBrowseWrap_Click" Content="选择" />
-                                <Button x:Name="BtnRestoreWrap" Style="{StaticResource GhostButton}" Padding="8,3" Margin="4,0,0,0" Click="BtnRestoreWrap_Click" Content="恢复" />
-                                <Button x:Name="BtnInstallWrap" Style="{StaticResource PrimaryButton}" Padding="10,3" Margin="4,0,0,0" Click="BtnInstallWrap_Click" Content="安装并重启服务" />
+                            <TextBox Grid.Column="1" x:Name="WrapDirBox" Style="{StaticResource GlassTextBox}" Margin="6,0,4,0" Height="22" Padding="6,0" FontSize="10" FontFamily="{StaticResource MonoFont}" VerticalContentAlignment="Center" AutomationProperties.Name="RDP Wrapper 安装目录" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                            <Button Grid.Column="2" x:Name="BtnBrowseWrap" Style="{StaticResource GhostButton}" FontSize="10.5" Padding="7,2" Click="BtnBrowseWrap_Click" Content="选择目录" />
+                        </Grid>
+                        <Grid Grid.Row="1" Margin="0,2,0,0">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                            <Grid Margin="0,0,6,0">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" MaxWidth="98" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock x:Name="WrapStatusText" Text="检测中…" FontSize="10" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource TextSecondary}" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                                <TextBlock Grid.Column="1" x:Name="WrapDetail" FontSize="9" Margin="5,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource TextMuted}" FontFamily="{StaticResource MonoFont}" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                            </Grid>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                <Button x:Name="BtnRestoreWrap" Style="{StaticResource GhostButton}" FontSize="10.5" Padding="7,2" Click="BtnRestoreWrap_Click" Content="恢复" />
+                                <Button x:Name="BtnInstallWrap" Style="{StaticResource GhostButton}" FontSize="10.5" Padding="7,2" Margin="4,0,0,0" Click="BtnInstallWrap_Click" Content="安装并重启服务" />
+                                <Button x:Name="BtnApplyRdpPolicy" Style="{StaticResource PrimaryButton}" FontSize="10.5" Padding="7,2" Margin="4,0,0,0" Click="BtnApplyRdpPolicy_Click" Content="一键修改策略组" ToolTip="应用本机远程桌面会话主机的推荐组策略，无需安排重启。" />
                             </StackPanel>
                         </Grid>
-                        <Grid Margin="0,4,0,0">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                            <TextBlock x:Name="WrapStatusText" Text="检测中…" FontSize="10" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}" />
-                            <TextBlock Grid.Column="1" x:Name="WrapDetail" FontSize="9" Margin="8,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource TextMuted}" FontFamily="{StaticResource MonoFont}" />
-                        </Grid>
-                    </StackPanel>
+                    </Grid>
                 </Border>
                 <Border Grid.Row="2" Style="{StaticResource GlassCard}" Padding="10,6">
                     <Grid>

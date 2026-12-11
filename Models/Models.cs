@@ -238,7 +238,7 @@ namespace SoulLink.Models
         }
     }
 
-    public enum RdpClientBackend { Windows = 0, FreeRdp = 1 }
+    public enum RdpClientBackend { Windows = 0, FreeRdp = 1, SoulLink = 2 }
     public enum RdpGraphicsCodecMode { Automatic = 0, Avc420 = 1, Avc444 = 2, NonAvc = 3 }
     public enum RdpH264DecodePreference { Software = 0, HardwareAutomatic = 1, HardwareIntegrated = 2, HardwareDiscrete = 3 }
     public enum RdpHardwareAdapterPreference { Automatic = 0, Integrated = 1, Discrete = 2 }
@@ -289,6 +289,14 @@ namespace SoulLink.Models
         public int RdpPort { get; set; } = 3389;
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public RdpClientBackend RdpBackend { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? RdpNativeGraphicsAdapter { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public RdpGraphicsCodecMode RdpNativeGraphicsCodec { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool RdpHideConnectionInfo { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public bool? RdpAutomaticMaskEnabled { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public RdpRenderMode RdpInitialRenderMode { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -311,7 +319,7 @@ namespace SoulLink.Models
 
         public bool RdpUseNativeDxgi { get; set; }
         public RdpGraphicsCodecMode RdpGraphicsCodecMode { get; set; }
-        internal RdpGraphicsCodecMode EffectiveRdpGraphicsCodecMode => Enum.IsDefined(RdpGraphicsCodecMode)
+        internal RdpGraphicsCodecMode EffectiveRdpGraphicsCodecMode => RdpGraphicsCodecMode != Models.RdpGraphicsCodecMode.Avc420 && Enum.IsDefined(RdpGraphicsCodecMode)
             ? RdpGraphicsCodecMode : default;
         public int RdpReducedFrameRate
         {
@@ -343,9 +351,19 @@ namespace SoulLink.Models
         public int RdpHeight { get; set; } = 1080;
         /// <summary>0=跟随窗口 1=拉伸 2=原大小</summary>
         public int RdpScaleMode { get; set; } = 1;
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public int? RdpNativeScaleMode { get; set; }
         /// <summary>色深：16 位在挂机场景下带宽更省、帧率更稳</summary>
         public int RdpColorDepth { get; set; } = 16;
         public bool RdpAutoDisconnect { get; set; } = true;
+        /// <summary>安全桌面（每子账号无桌面纯黑极简壳，纯 CPU 不调用显卡）</summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool SafeDesktopEnabled { get; set; }
+        /// <summary>授权自动瘦身的 Windows 账号 SID。缺省时关闭。</summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? SessionSlimOwnerSid { get; set; }
+        [JsonIgnore]
+        internal bool SessionSlimEnabled => !string.IsNullOrEmpty(SessionSlimOwnerSid);
         public bool RdpLowBandwidth { get; set; } = false;
         /// <summary>音频输出：0=本机播放 1=远端播放 2=禁用</summary>
         public int RdpAudioMode { get; set; } = 0;
@@ -1400,8 +1418,8 @@ namespace SoulLink.Models
 
     public class ExecResult
     {
-        internal bool OutcomeUnknown { get; init; }
         public bool Ok { get; set; }
+        internal bool OutcomeUnknown { get; init; }
         public string Message { get; set; } = "";
         public int ExitCode { get; set; }
         public string Command { get; set; } = "";

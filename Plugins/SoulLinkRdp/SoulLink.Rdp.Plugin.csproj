@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
+    <Version>1.0.0</Version>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="SoulLink" HintPath="$(SoulLinkHostAssembly)" Private="false" />
+  </ItemGroup>
+  <Target Name="StageSoulLinkRdpModule" AfterTargets="Build" Condition="'$(SoulLinkRdpModuleStage)' != ''">
+    <ItemGroup>
+      <RdpPayload Include="$(SoulLinkRdpPayload)\libc++.dll;$(SoulLinkRdpPayload)\libunwind.dll;$(SoulLinkRdpPayload)\soullink_official_login.dll;$(SoulLinkRdpPayload)\soullink_official_login_a3_gpu.dll;$(SoulLinkRdpPayload)\soullink_official_login_a3_wake.dll;$(SoulLinkRdpPayload)\LICENSE-IronRDP-APACHE;$(SoulLinkRdpPayload)\LICENSE-IronRDP-MIT;$(SoulLinkRdpPayload)\LICENSE-LLVM-MinGW.txt" />
+    </ItemGroup>
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(SoulLinkRdpModuleStage)\plugin.dll" />
+    <Copy SourceFiles="@(RdpPayload)" DestinationFolder="$(SoulLinkRdpModuleStage)\rdp-native-deferred-reviewed" />
+  </Target>
+</Project>

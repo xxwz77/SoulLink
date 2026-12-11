@@ -132,6 +132,28 @@ namespace SoulLink.Services
             }
         }
 
+        internal static Task SetAutomaticRunAsync(AppConfig config, string flowId, string accountId, bool enabled) => Task.Run(() =>
+        {
+            lock (Sync)
+            {
+                if (!ReferenceEquals(config, App.Config)) throw new InvalidOperationException("当前配置已变更，请刷新自动化任务。");
+                var flow = config.Automations.SingleOrDefault(item => item.Id == flowId && item.AccountId == accountId)
+                    ?? throw new InvalidOperationException("对应的自动化任务已删除或改绑。");
+                if ((flow.Enabled && !flow.Paused) == enabled) return;
+                var previous = (flow.Enabled, flow.Paused, flow.PauseReason);
+                flow.ToggleAutomaticRun();
+                if (enabled) flow.PauseReason = "";
+                try { ConfigStore.SaveConfirmed(config); }
+                catch
+                {
+                    (flow.Enabled, flow.Paused, flow.PauseReason) = previous;
+                    flow.ResetScheduleScan();
+                    ConfigStore.NotifyConfigurationChanged(config);
+                    throw;
+                }
+            }
+        });
+
         internal static bool TryEditIdleFlows(IEnumerable<string> ids, Action edit)
         {
             lock (Sync)
@@ -211,6 +233,15 @@ namespace SoulLink.Services
                     LogBus.Warn("自动化「" + flow.DisplayName + "」已升级流程格式", string.Join("\n", flow.MigrationNotes));
                 if (ScheduleRunnerHost.IsShuttingDown) return new RunResult { Message = "应用正在退出，已跳过扫描" };
                 if (clockChanged) flow.ResetScheduleScan();
+                bool coopPlan = CoopMainOnlineRuntime.IsGenerated(flow);
+                if ((coopPlan && !CoopMainOnlineRuntime.FlowAvailable(flow)) ||
+                    (CoopAlternateOnlinePlan.IsGenerated(flow) && !CoopMainOnlineRuntime.AlternateFlowAvailable(flow)))
+                    return new RunResult
+                    {
+                        Message = "联机狗粮模块或自动化角色绑定不可用。",
+                        NextScan = scheduled ? new FlowScanSchedule(DateTime.Now.AddSeconds(15), Wake: FlowWake.Accounts) : null,
+                    };
+
                 PlcExecutionGraph? graph = null;
                 bool usesChannel = false;
                 if (!manual)
@@ -279,6 +310,15 @@ namespace SoulLink.Services
                     previousScheduleScan = scheduleSample;
                 var watchAccounts = scheduled && !usesChannel && graph != null ? WatchAccountInputs(graph, flow, cfg) : null;
                 string stateBefore = System.Text.Json.JsonSerializer.Serialize(flow);
+                if (flow.Enabled && !flow.Paused)
+                {
+                    if (coopPlan) CoopMainOnlineRuntime.StartNextRound(flow, time, previousScheduleScan);
+                    await CoopMainOnlineRuntime.ReconcileJoinsAsync(flow, cfg, n => TargetAccountId(n, flow.AccountId, cfg),
+                        n => cfg.Automations.Contains(flow) && flow.Nodes.Contains(n) && flow.Enabled && !flow.Paused &&
+                            !ScheduleRunnerHost.IsShuttingDown, time).ConfigureAwait(false);
+                    if (CoopAlternateOnlinePlan.IsGenerated(flow))
+                        CoopAlternateOnlinePlan.StartNextRound(flow, time, previousScheduleScan);
+                }
                 var notificationAccounts = flow.Nodes.Where(SendsRawLog)
                     .Select(node => TargetAccountId(node, flow.AccountId, cfg)).Where(id => id.Length > 0)
                     .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -508,14 +548,22 @@ namespace SoulLink.Services
                     return state?.BgiRunning == true && (now - state.BgiLogWrite).TotalSeconds >= n.GetInt("idleSeconds", 300);
                 case FlowNodeType.TrigScriptGroup:
                 case FlowNodeType.CondScriptGroupState:
-                    return GroupMatches(n, state, LiveLog(accountId, user), now);
+                    if (state is not { Bound: true } || !string.Equals(accountId, state.AccountId, StringComparison.OrdinalIgnoreCase) ||
+                        !string.Equals(user, state.UserName, StringComparison.OrdinalIgnoreCase))
+                        return new PlcSignal(false, false);
+                    return await ReadGroupContactAsync(n, state, now).ConfigureAwait(false);
                 case FlowNodeType.TrigDogfoodRoute:
                 case FlowNodeType.CondDogfoodRoute:
                 {
                     // ★ 狗粮保持 04:00 业务日（用户确认），数据直接从 AccountState 取。
-                    var route = state?.DogfoodRoute ?? DogfoodEndingRoute.Unknown;
+                    var route = CoopMainOnlineRuntime.IsGenerated(flow)
+                        ? CoopMainOnlineRuntime.Route(flow, now) : state?.DogfoodRoute ?? DogfoodEndingRoute.Unknown;
                     return route != DogfoodEndingRoute.Unknown && (route == DogfoodEndingRoute.EndingA) == n.GetBool("expectA", false);
                 }
+                case FlowNodeType.CondBgiTaskCompleted:
+                    return CoopMainOnlineRuntime.ReadCompletion(flow, n, BgiExeOf(accountId, cfg), mutable);
+                case FlowNodeType.CondCoopLogAfterBulk:
+                    return CoopMainOnlineRuntime.ReadJoinLog(flow, n, now, mutable);
                 case FlowNodeType.CondBgiRunning: return state != null && (state.BgiRunning == n.GetBool("expect", true));
                 case FlowNodeType.CondBgiActive: return state?.BgiRunning == true && (now - state.BgiLogWrite).TotalSeconds <= n.GetInt("withinSeconds", 120);
                 case FlowNodeType.CondGenshinRunning:
@@ -630,18 +678,22 @@ namespace SoulLink.Services
             catch { return null; }
         }
 
-        private static bool GroupMatches(FlowNode n, AccountState? state, BgiLogSnapshot? live, DateTime now)
+        private static async Task<PlcSignal> ReadGroupContactAsync(FlowNode n, AccountState state, DateTime now)
         {
             string expect = n.Get("expect", "finished");
-            if (state == null || n.Get("group").Length == 0) return false;
-            // ★ 配置组状态优先取数据中心的实时快照（约 1 秒新鲜度），回退到 AccountState 副本。
-            string name = n.Get("group");
-            var groups = (IEnumerable<ScriptGroupRun>?)live?.Groups ?? state.Groups;
-            var hit = groups.FirstOrDefault(g => string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase));
-            var value = hit?.State ?? ScriptGroupState.Never;
-            return expect switch { "never" => value == ScriptGroupState.Never, "running" => value == ScriptGroupState.Running,
-                "finished" or "done" => value == ScriptGroupState.Finished,
-                "failed" => hit?.CountsAsFailure == true, _ => false };
+            string name = n.Get("group").Trim().Trim('"').Trim();
+            if (name.Length == 0 || expect is not ("never" or "running" or "finished" or "done" or "failed"))
+                return new PlcSignal(false, false);
+            var run = await BgiLogCenter.ReadContactGroupAsync(state, name, now).ConfigureAwait(false);
+            if (run == null) return new PlcSignal(false, false);
+            bool matches = expect switch
+            {
+                "never" => run.State == ScriptGroupState.Never,
+                "running" => run.State == ScriptGroupState.Running,
+                "finished" or "done" => run.State == ScriptGroupState.Finished,
+                _ => run.CountsAsFailure,
+            };
+            return new PlcSignal(matches) { ObservedGroupState = run.State.ToString() };
         }
 
         private static FlowActionResult? PreviousAction(AutomationFlow flow, FlowNode contact)
@@ -665,6 +717,19 @@ namespace SoulLink.Services
             bool runsShortcut = n.Type == FlowNodeType.ActRunAction;
             string account = runsShortcut ? flow.AccountId : TargetAccountId(n, flow.AccountId, cfg);
             int targetSid = runsShortcut ? sid : TargetSessionId(n, flow.AccountId, sid, cfg);
+            if (n.Type == FlowNodeType.ActCoopWaitRoomJoin)
+                return await CoopMainOnlineRuntime.JoinAsync(flow, n, account, Allowed, manual: manual).ConfigureAwait(false);
+            if (n.Type == FlowNodeType.ActCoopWaitRoomOffline)
+                return await CoopMainOnlineRuntime.OfflineAlternateAsync(flow, n, account, Allowed).ConfigureAwait(false);
+            if (n.Type == FlowNodeType.ActCoopFinish)
+                return new FlowActionResult
+                {
+                    Ok = CoopMainOnlineRuntime.IsGenerated(flow) &&
+                        CoopMainOnlineRuntime.Route(flow, DateTime.Now) == DogfoodEndingRoute.EndingB,
+                    Message = "B 线本轮处理结束。",
+                };
+            if (CoopMainOnlineRuntime.IsGenerated(flow) && CoopMainOnlinePlan.IsTask(n))
+                return await CoopMainOnlineRuntime.RunTaskAsync(flow, n, sid, cfg, Allowed).ConfigureAwait(false);
             Func<bool> authorize = Allowed;
             if (n.Type is FlowNodeType.ActSessionLogin or FlowNodeType.ActSessionLogoff or FlowNodeType.ActSessionReconnect
                 or FlowNodeType.ActStartBgi or FlowNodeType.ActStopBgi or FlowNodeType.ActStartOneDragon or FlowNodeType.ActStartGroups

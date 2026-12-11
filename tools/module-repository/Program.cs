@@ -21,6 +21,9 @@ internal static partial class Program
                 case ["pack", var directory, var package, var authorKey]:
                     Pack(directory, package, authorKey);
                     break;
+                case ["pack-soullink-rdp", var directory, var package, var authorKey]:
+                    Pack(directory, package, authorKey, officialRdp: true);
+                    break;
                 case ["inspect", var package]:
                     Inspect(package);
                     break;
@@ -28,6 +31,7 @@ internal static partial class Program
                     Console.Error.WriteLine("""
                         author-key <private-key.pem> <public-key.spki-base64>
                         pack <module-output-directory> <package.zip> <author-private-key.pem>
+                        pack-soullink-rdp <module-output-directory> <package.zip> <author-private-key.pem>
                         inspect <package.zip>
                         """);
                     return 2;
@@ -42,7 +46,7 @@ internal static partial class Program
         }
     }
 
-    private static void Pack(string directory, string package, string keyPath)
+    private static void Pack(string directory, string package, string keyPath, bool officialRdp = false)
     {
         string source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
         string output = Path.GetFullPath(package);
@@ -80,6 +84,22 @@ internal static partial class Program
             signatureEntry.Write(proof);
         }
         byte[] bytes = buffer.ToArray();
+        if (officialRdp)
+        {
+            if (bytes.Length > CommunityModulePackage.PackageLimit)
+                throw new InvalidDataException("The SoulLink RDP package exceeds the size limit.");
+            using var module = new ZipArchive(new MemoryStream(bytes), ZipArchiveMode.Read);
+            if (module.GetEntry("plugin.dll") is not { Length: > 0 } ||
+                module.Entries.Any(entry => entry.FullName != "plugin.dll" &&
+                    entry.FullName != CommunityModulePackage.AuthorProofEntry &&
+                    !entry.FullName.StartsWith("rdp-native-deferred-reviewed/", StringComparison.Ordinal)))
+                throw new InvalidDataException("The SoulLink RDP staging directory contains unexpected files.");
+            var proof = module.GetEntry(CommunityModulePackage.AuthorProofEntry)!;
+            var identity = CommunityModulePackage.VerifyAuthor(module, proof, "SoulLink");
+            WriteAtomically(output, bytes, overwrite: false);
+            Console.WriteLine($"soullink-rdp {identity.Fingerprint}\n{output}");
+            return;
+        }
         var manifest = CommunityModulePackage.Inspect(bytes, out var author);
         if (author == null) throw new InvalidDataException("Set author in module.json before packaging a new module.");
         WriteAtomically(output, bytes, overwrite: false);

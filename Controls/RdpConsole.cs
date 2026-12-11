@@ -2644,6 +2644,7 @@ namespace SoulLink.Controls
         internal async Task<(bool ok, string message)> ConnectAsync(Account account, AppSettings settings, int sessionId,
             Func<bool>? authorize, RdpSessionOperation.Session? expectedSession)
         {
+            if(!RdpBackendPolicy.UsesLegacy(account))return (false,RdpBackendPolicy.ManualRequired);
             if (IsRdpConnecting) return (false, "画面正在连接，请稍候。");
             var attempt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             _connectionAttempt = attempt;
@@ -2668,6 +2669,7 @@ namespace SoulLink.Controls
             Func<bool>? authorize, RdpSessionOperation.Session? expectedSession,
             CancellationToken reconnectToken = default)
         {
+            if(!RdpBackendPolicy.UsesLegacy(account))return (false,RdpBackendPolicy.ManualRequired);
             if (_disposed || !QuickActionPlan.IsAuthorized(authorize)) return (false, "会话授权已变更或画面已关闭。");
             var requestedTarget = ModuleMessaging.RdpTarget.From(account);
             var reconnectLogin = reconnectToken.CanBeCanceled ? expectedSession : null;

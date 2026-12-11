@@ -14,8 +14,12 @@
         </Grid.RowDefinitions>
         <Grid>
             <TextBlock Text="远程设备" Style="{StaticResource Label}" FontSize="18" VerticalAlignment="Center" />
-            <Button HorizontalAlignment="Right" Content="刷新" Style="{StaticResource GhostButton}"
+            <StackPanel HorizontalAlignment="Right" Orientation="Horizontal">
+            <Button x:Name="DeleteDeviceButton" Content="删除设备" Visibility="Collapsed" Style="{StaticResource GhostButton}"
+                    Padding="14,7" Margin="0,0,8,0" Click="DeleteDevice_Click" />
+            <Button Content="刷新" Style="{StaticResource GhostButton}"
                     Padding="14,7" Click="Reload_Click" />
+            </StackPanel>
         </Grid>
         <TextBlock Grid.Row="1" x:Name="DeviceStatus" Style="{StaticResource Caption}"
                    Margin="0,9,0,10" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
@@ -32,7 +36,7 @@
                 </Grid.RowDefinitions>
                 <ListBox x:Name="DeviceList" Background="{DynamicResource WindowBackground}"
                          Foreground="{DynamicResource TextPrimary}" BorderBrush="{DynamicResource StrokeMid}"
-                         AutomationProperties.Name="在线远程设备" DisplayMemberPath="Name"
+                         AutomationProperties.Name="远程设备" DisplayMemberPath="ListLabel"
                          SelectionChanged="DeviceSelection_Changed" />
                 <views:SessionTrustEntries x:Name="RemoteTrustEntries" Surface="Remote" Grid.Row="1" Margin="0,8,0,0" />
             </Grid>

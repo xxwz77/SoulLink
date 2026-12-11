@@ -662,6 +662,81 @@ namespace SoulLink.Services
             }, Array.Empty<RawEvent>(), ct);
         }
 
+        internal static Task<bool> HasGuestReadyAsync(string account, Guid ride, string uid, DateTimeOffset since, CancellationToken ct)
+            => Core.Value.EnqueueQuery(db =>
+            {
+                using var command = db.CreateCommand();
+                command.CommandText = "SELECT raw_text FROM raw_event WHERE account=$account AND anchor=$anchor AND ts_ms >= $since AND raw_truncated=0";
+                Add(command, "$account", account);
+                Add(command, "$anchor", BgiLogParser.GuestReadyAnchor);
+                Add(command, "$since", since.ToUnixTimeMilliseconds());
+                using var reader = command.ExecuteReader();
+                while (reader.Read())
+                    if (BgiLogParser.TryGuestReady(reader.GetString(0), out var run, out var guest) && run == ride && guest == uid) return true;
+                return false;
+            }, false, ct);
+
+        internal static Task<BgiCoopOutcomeEvent?> ReadCoopOutcomeAsync(string account, Guid ride, Guid execution,
+            string hostUid, DateTimeOffset from, DateTimeOffset until, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(account) || ride == Guid.Empty || execution == Guid.Empty || from >= until)
+                return Task.FromResult<BgiCoopOutcomeEvent?>(null);
+
+            return Core.Value.EnqueueQuery<BgiCoopOutcomeEvent?>(db =>
+            {
+                using var command = db.CreateCommand();
+                command.CommandText = """
+                    SELECT raw_id, src_file, ts_ms, raw_text FROM raw_event
+                    WHERE account=$account AND anchor=$anchor AND ts_ms BETWEEN $from AND $until AND raw_truncated=0
+                    ORDER BY ts_ms, src_file, chunk_offset, line_offset, raw_id;
+                    """;
+                Add(command, "$account", account);
+                Add(command, "$anchor", BgiLogParser.CoopOutcomeAnchor);
+                Add(command, "$from", from.ToUnixTimeMilliseconds());
+                Add(command, "$until", until.ToUnixTimeMilliseconds());
+                using var reader = command.ExecuteReader();
+                BgiCoopOutcomeEvent? observed = null;
+                while (reader.Read())
+                {
+                    if (!BgiLogParser.TryCoopOutcome(reader.GetString(3), out var result) ||
+                        result.Ride != ride || result.Execution != execution) continue;
+                    if (result.HostUid != hostUid || observed is { } recorded && recorded.Result != result) return null;
+                    observed ??= new(result, DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2)), reader.GetString(1), reader.GetString(0));
+                }
+                return observed;
+            }, null, ct);
+        }
+
+        internal static Task<IReadOnlyList<BgiCoopRosterEvent>> ReadCoopRosterAsync(string account, Guid ride,
+            DateTimeOffset from, DateTimeOffset until, CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(account) || ride == Guid.Empty || from >= until)
+                return Task.FromResult<IReadOnlyList<BgiCoopRosterEvent>>([]);
+
+            return Core.Value.EnqueueQuery(db =>
+            {
+                using var command = db.CreateCommand();
+                command.CommandText = """
+                    SELECT raw_id, src_file, ts_ms, raw_text FROM raw_event
+                    WHERE account=$account AND anchor=$anchor AND ts_ms BETWEEN $from AND $until AND raw_truncated=0
+                    ORDER BY ts_ms, src_file, chunk_offset, line_offset, raw_id;
+                    """;
+                Add(command, "$account", account);
+                Add(command, "$anchor", BgiLogParser.CoopRosterAnchor);
+                Add(command, "$from", from.ToUnixTimeMilliseconds());
+                Add(command, "$until", until.ToUnixTimeMilliseconds());
+                using var reader = command.ExecuteReader();
+                var result = new List<BgiCoopRosterEvent>();
+                while (reader.Read())
+                {
+                    if (!BgiLogParser.TryCoopRoster(reader.GetString(3), out var roster) || roster.Ride != ride) continue;
+                    result.Add(new(roster, DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2)),
+                        reader.GetString(1), reader.GetString(0)));
+                }
+                return (IReadOnlyList<BgiCoopRosterEvent>)result;
+            }, Array.Empty<BgiCoopRosterEvent>(), ct);
+        }
+
         internal sealed record RunLogLine(long tsMs, string srcFile, long lineNo, string text, string status, string detail);
         internal sealed record RunLogCursor(long TimestampMs, long ChunkOffset, long LineOffset, string RawId);
         internal sealed record RunLogPage(IReadOnlyList<RunLogLine> Items, RunLogCursor? Next);
@@ -2000,7 +2075,46 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
                 return arrivals;
             }, null, default);
 
-        internal readonly record struct DogfoodTotals(long CalendarExp, long CalendarMora, long BusinessExp, long BusinessMora);
+        internal readonly record struct DogfoodTotals(long CalendarExp, long CalendarMora, long BusinessExp, long BusinessMora, long SoloExp, long SoloMora, long CoopExp, long CoopMora);
+        internal sealed record CoopDogfoodGain(long CompletedAtMs, string Mode, long Experience, long Mora);
+        private const string DogfoodSolo = """
+            EXISTS(SELECT 1 FROM route WHERE route.run_id=run.run_id AND kind='script'
+                AND name IN ('AAA狗粮批发','AAA-Artifacts-Bulk-Supply'))
+            """;
+        private const string DogfoodCoop = """
+            (round_index>0 OR EXISTS(SELECT 1 FROM route WHERE route.run_id=run.run_id AND kind='script'
+                AND name IN ('AAA狗粮联机团购','ArtifactsGroupPurchasing')))
+            """;
+
+        internal static Task<IReadOnlyList<CoopDogfoodGain>?> ReadCoopDogfoodGainsAsync(string account,
+            long bindingStartMs, long afterMs, string afterMode, long finishedByMs, CancellationToken ct)
+            => Core.Value.EnqueueQuery<IReadOnlyList<CoopDogfoodGain>?>(db =>
+            {
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = $@"WITH tagged AS (
+                        SELECT end_at_ms,dogfood_exp,dogfood_mora,{DogfoodSolo} AS solo,{DogfoodCoop} AS coop
+                        FROM run WHERE account=$account COLLATE NOCASE AND end_at_ms BETWEEN $after AND $until
+                            AND state='Finished' AND start_at_ms>=$bindingStart AND end_at_ms>start_at_ms
+                            AND dogfood_exp BETWEEN 0 AND 1000000000 AND dogfood_mora BETWEEN 0 AND 1000000000
+                            AND (dogfood_exp>0 OR dogfood_mora>0) AND {RecordedRun()}),
+                    qualified AS (
+                        SELECT end_at_ms,dogfood_exp,dogfood_mora,CASE WHEN solo THEN 'solo' ELSE 'coop' END AS mode
+                        FROM tagged WHERE solo<>coop)
+                    SELECT end_at_ms,mode,min(dogfood_exp),min(dogfood_mora) FROM qualified
+                    WHERE (end_at_ms,mode)>($after,$mode)
+                    GROUP BY end_at_ms,mode
+                    HAVING min(dogfood_exp)=max(dogfood_exp) AND min(dogfood_mora)=max(dogfood_mora)
+                    ORDER BY end_at_ms,mode LIMIT 32";
+                Add(cmd, "$account", account);
+                Add(cmd, "$bindingStart", bindingStartMs);
+                Add(cmd, "$after", afterMs);
+                Add(cmd, "$until", finishedByMs);
+                Add(cmd, "$mode", afterMode);
+                var result = new List<CoopDogfoodGain>();
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read()) result.Add(new(reader.GetInt64(0), reader.GetString(1), reader.GetInt64(2), reader.GetInt64(3)));
+                return result;
+            }, null, ct);
 
         internal static Task<Dictionary<string, DogfoodTotals>?> QueryDogfoodTotalsAsync(DateTime calendarDay, DateTime businessStart)
         {
@@ -2010,14 +2124,20 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
             return Core.Value.EnqueueQuery<Dictionary<string, DogfoodTotals>?>(db =>
             {
                 using var cmd = db.CreateCommand();
-                cmd.CommandText = @"WITH dogfood AS (
-                        SELECT account,dogfood_exp,dogfood_mora,COALESCE(end_at_ms,start_at_ms) AS at_ms FROM run
+                cmd.CommandText = $@"WITH dogfood AS (
+                        SELECT account,dogfood_exp,dogfood_mora,COALESCE(end_at_ms,start_at_ms) AS at_ms,
+                               {DogfoodSolo} AS solo,{DogfoodCoop} AS coop
+                        FROM run
                         WHERE (dogfood_exp>0 OR dogfood_mora>0))
                     SELECT account,
                         SUM(CASE WHEN at_ms >= $calendarFrom THEN dogfood_exp ELSE 0 END),
                         SUM(CASE WHEN at_ms >= $calendarFrom THEN dogfood_mora ELSE 0 END),
                         SUM(CASE WHEN at_ms >= $businessFrom AND at_ms < $businessUntil THEN dogfood_exp ELSE 0 END),
-                        SUM(CASE WHEN at_ms >= $businessFrom AND at_ms < $businessUntil THEN dogfood_mora ELSE 0 END)
+                        SUM(CASE WHEN at_ms >= $businessFrom AND at_ms < $businessUntil THEN dogfood_mora ELSE 0 END),
+                        SUM(CASE WHEN at_ms >= $businessFrom AND at_ms < $businessUntil AND solo AND NOT coop THEN dogfood_exp ELSE 0 END),
+                        SUM(CASE WHEN at_ms >= $businessFrom AND at_ms < $businessUntil AND solo AND NOT coop THEN dogfood_mora ELSE 0 END),
+                        SUM(CASE WHEN at_ms >= $businessFrom AND at_ms < $businessUntil AND coop AND NOT solo THEN dogfood_exp ELSE 0 END),
+                        SUM(CASE WHEN at_ms >= $businessFrom AND at_ms < $businessUntil AND coop AND NOT solo THEN dogfood_mora ELSE 0 END)
                     FROM dogfood WHERE at_ms >= $earliest
                     GROUP BY account COLLATE NOCASE";
                 Add(cmd, "$calendarFrom", calendarFrom);
@@ -2026,7 +2146,8 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
                 Add(cmd, "$earliest", Math.Min(calendarFrom, businessFrom));
                 var totals = new Dictionary<string, DogfoodTotals>(StringComparer.OrdinalIgnoreCase);
                 using var reader = cmd.ExecuteReader();
-                while (reader.Read()) totals[reader.GetString(0)] = new(reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3), reader.GetInt64(4));
+                while (reader.Read()) totals[reader.GetString(0)] = new(reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3), reader.GetInt64(4),
+                    reader.GetInt64(5), reader.GetInt64(6), reader.GetInt64(7), reader.GetInt64(8));
                 return totals;
             }, null, default);
         }
@@ -2046,6 +2167,21 @@ SELECT 'state_span', 'span#'||span_id, dur_ms, (end_at_ms - start_at_ms) FROM st
                 cmd.Parameters.AddWithValue("$cutoff", cutoff);
                 return ReadRunList(cmd);
             }, Array.Empty<RunRecord>(), ct);
+        }
+
+        internal static Task<IReadOnlyList<RunRecord>?> QueryCalendarRunsAsync(string account, DateTime day)
+        {
+            long from = new DateTimeOffset(day.Date).ToUnixTimeMilliseconds();
+            long until = new DateTimeOffset(day.Date.AddDays(1)).ToUnixTimeMilliseconds();
+            return Core.Value.EnqueueQuery<IReadOnlyList<RunRecord>?>(db =>
+            {
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = RunItemColumns + $@" WHERE account=$account COLLATE NOCASE AND {RecordedRun()}
+                    AND start_at_ms < $until AND COALESCE(end_at_ms,start_at_ms) >= $from
+                    ORDER BY start_at_ms DESC, end_at_ms DESC, run_id;";
+                Add(cmd, "$account", account); Add(cmd, "$from", from); Add(cmd, "$until", until);
+                return ReadRunList(cmd);
+            }, null, default);
         }
 
         /// <summary>按 run_id 精确取一行（只读查询门面，供 /api/bgi/runs/detail 用）；取不到返回 null。</summary>

@@ -13,6 +13,7 @@
     <Compile Include="SessionExplorerCheck.cs" />
     <Compile Include="..\..\Relay\SessionExplorer.cs" />
     <Compile Include="..\..\Relay\RdpFileDropReceiver.cs" />
+    <Compile Include="..\..\Services\OrdinaryDesktopToken.cs" />
     <Compile Include="..\..\Relay\RdpDropDestination.cs" />
     <Compile Include="..\..\Services\BgiQueuePipe.cs" />
     <Compile Include="..\..\Services\RdpFileDropTransfer.cs" />

@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Services/NaturalAutomationDraft.cs" />
+    <Compile Include="../../Services/NaturalAutomationDraft.Language.cs" />
+    <Compile Include="../../Services/NaturalAutomationDraft.Conditions.cs" />
+    <Compile Include="../../Services/NaturalAutomationDraft.TimeChange.cs" />
+    <Compile Include="../../Services/NaturalAutomationDraft.BusySkip.cs" />
+    <Compile Include="../../Services/FlowActionBinding.cs" />
+    <Compile Include="../../Services/FlowValidator.cs" />
+    <Compile Include="../../Models/FlowModels.cs" />
+    <Compile Include="../../Models/FlowNodeCatalog.cs" />
+    <Compile Include="../../Models/FlowGraphRules.cs" />
+    <Compile Include="../../Models/PlcLogic.cs" />
+    <Compile Include="../../Services/PlcScanEngine.cs" />
+    <Compile Include="../../Services/FlowRunLifecycle.cs" />
+    <Compile Include="../../Services/LogLatch.cs" />
+    <Compile Include="../../Services/PlcLogMatcher.cs" />
+  </ItemGroup>
+</Project>

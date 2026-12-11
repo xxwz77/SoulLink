@@ -950,7 +950,10 @@ namespace SoulLink.Services
                 for (int j = firstEvent; j < events.Count; j++) events[j].TsMs = lineMs;
 
                 // Keep the syntactic anchor even when the state machine rejects its captured values.
-                if (logLine.IsInterruptionSignal) anchor = "run_interrupt_request";
+                if (lineMs > 0 && logLine.CoopRoster.HasValue && (resolved || !stamp.Success)) anchor = BgiLogParser.CoopRosterAnchor;
+                else if (lineMs > 0 && logLine.CoopOutcome.HasValue && (resolved || !stamp.Success)) anchor = BgiLogParser.CoopOutcomeAnchor;
+                else if (lineMs > 0 && logLine.GuestReady && (resolved || !stamp.Success)) anchor = BgiLogParser.GuestReadyAnchor;
+                else if (logLine.IsInterruptionSignal) anchor = "run_interrupt_request";
                 else if (logLine.IsInterruptionCleanup && anchor.Length == 0) anchor = "run_interrupt_cleanup";
                 ArchiveRawLine(user, logLine.Raw, line, lineStart, lineMs, level, srcFile, rawEvents,
                     rawChunkOffset, anchor, stamp, rawFileKey, sourceDay, fileSize, fileWriteTicks,

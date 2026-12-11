@@ -13,6 +13,7 @@ namespace SoulLink.Models
         public bool Output;
         /// <summary>false=数据源未知/错误，不能因 NOT 被视为正常真。</summary>
         public bool Available = true;
+        internal string? ObservedGroupState { get; set; }
     }
 
     /// <summary>

@@ -78,6 +78,7 @@ namespace SoulLink.Views
         //   异步加载、幂等合并（同组名+同时刻去重），UI 线程零 IO。
         private readonly Dictionary<string, IReadOnlyList<SoulLink.Services.RunRecord>> _sqliteTodayRuns
             = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _unavailableTodayRuns = new(StringComparer.OrdinalIgnoreCase);
         private bool _sqliteLoading;
         private int _dataScopeGeneration;
         private int _todayRunsDirty = 1;
@@ -599,6 +600,7 @@ namespace SoulLink.Views
             if (dayChanged)
             {
                 _sqliteTodayRuns.Clear();
+                _unavailableTodayRuns.Clear();
                 _lastSignature = "";
                 _todayRunDay = today;
             }
@@ -607,6 +609,8 @@ namespace SoulLink.Views
             var removed = _sqliteTodayRuns.Keys.Except(scope.Select(account => account.RecordAccount),
                 StringComparer.OrdinalIgnoreCase).ToArray();
             foreach (var user in removed) _sqliteTodayRuns.Remove(user);
+            _unavailableTodayRuns.RemoveWhere(user => !scope.Any(account =>
+                string.Equals(user, account.RecordAccount, StringComparison.OrdinalIgnoreCase)));
             if (removed.Length > 0) _lastSignature = "";
             if (scope.Length > 0) _ = RefreshTodayRunsAsync(scope, _dataScopeGeneration, today);
         }
@@ -616,14 +620,13 @@ namespace SoulLink.Views
             _sqliteLoading = true;
             try
             {
-                long todayStart = new DateTimeOffset(today).ToUnixTimeMilliseconds();
                 bool changed = false;
                 foreach (var (accountId, user, recordAccount) in scope)
                 {
                     if (generation != _dataScopeGeneration || !IsVisible) return;
                     try
                     {
-                        var runQuery = RunRecordStore.QueryRunsAsync(recordAccount, 1);
+                        var runQuery = BgiLogCenter.ReadCalendarRunsAsync(recordAccount, today);
                         var tasksQuery = BgiNativeTasks.QueryDayAsync(recordAccount, today);
                         await Task.WhenAll(runQuery, tasksQuery);
                         if (generation != _dataScopeGeneration || !IsVisible || DateTime.Today != today) return;
@@ -631,8 +634,13 @@ namespace SoulLink.Views
                             && string.Equals(account.UserName, user, StringComparison.OrdinalIgnoreCase)
                             && string.Equals(LanAgentLogs.RecordAccountFor(account), recordAccount, StringComparison.OrdinalIgnoreCase))) continue;
 
-                        var current = (await runQuery).Where(run => run.StartAtMs >= todayStart
-                            || (run.EndAtMs ?? run.StartAtMs) >= todayStart).ToList();
+                        if (await runQuery is not { } groupRuns)
+                        {
+                            changed |= _unavailableTodayRuns.Add(recordAccount);
+                            continue;
+                        }
+                        changed |= _unavailableTodayRuns.Remove(recordAccount);
+                        var current = groupRuns.ToList();
                         current.AddRange((await tasksQuery).Select(task => new SoulLink.Services.RunRecord
                         {
                             RunId = task.Id, Account = user, GroupName = task.Name,
@@ -715,40 +723,58 @@ namespace SoulLink.Views
             //   旧去重键用**精确毫秒**，两者差 1ms 就被判成两次不同运行 → 多出一行。
             //   改为**按秒对齐**（同组 + 同一秒 = 同一次运行）。日志锚点秒级精度已足够，
             //   而同一配置组不可能在同一秒内启动两次。
-            var merged = new List<GroupRunView>();
-            var seen = new HashSet<(string Name, long StartSec)>();
+            var merged = new Dictionary<(string Name, long StartSec), GroupRunView>();
             long SecOf(DateTime dt) => dt == DateTime.MinValue ? 0 : ToMsLocal(dt) / 1000;
+            var currentGroup = BgiLogCenter.CurrentGroupForDisplay(st);
+            bool RunningUnconfirmed(GroupRunView run) => run.State == ScriptGroupState.Running &&
+                (currentGroup is not { } current || current.StartedAt == DateTime.MinValue
+                 || !string.Equals(run.Name, current.Name, StringComparison.OrdinalIgnoreCase)
+                 || SecOf(run.StartedAt) != SecOf(current.StartedAt));
             if (_sqliteTodayRuns.TryGetValue(st.RunRecordAccount, out var sqlRuns) && sqlRuns != null)
             {
                 foreach (var r in sqlRuns)
                 {
                     var v = ToGroupRunView(r);
-                    v.EndUnconfirmed = st.LanLogSource && v.State == ScriptGroupState.Running;
+                    v.EndUnconfirmed = RunningUnconfirmed(v);
                     if (BgiLogCenter.IsBogusGroupName(v.Name)) continue;   // 误识别的英文异常消息不进卡片
-                    if (seen.Add((v.Name, SecOf(v.StartedAt)))) merged.Add(v);
+                    merged.TryAdd((v.Name.ToUpperInvariant(), SecOf(v.StartedAt)), v);
                 }
             }
             foreach (var tr in st.Groups)
             {
                 if (BgiLogCenter.IsBogusGroupName(tr.Name)) continue;
-                if ((!st.LanLogSource || tr.StartedAt.Date == DateTime.Today || tr.EndedAt.Date == DateTime.Today)
-                    && seen.Add((tr.Name, SecOf(tr.StartedAt))))
-                    merged.Add(new GroupRunView
+                if (tr.StartedAt.Date != DateTime.Today && tr.EndedAt.Date != DateTime.Today) continue;
+                var key = (tr.Name.ToUpperInvariant(), SecOf(tr.StartedAt));
+                if (merged.TryGetValue(key, out var previous))
+                {
+                    if (previous.State == ScriptGroupState.Running && tr.State != ScriptGroupState.Running)
+                    {
+                        previous.State = tr.State;
+                        previous.EndedAt = tr.EndedAt;
+                        previous.Detail = tr.Detail ?? "";
+                        previous.EndUnconfirmed = false;
+                    }
+                }
+                else
+                {
+                    var run = new GroupRunView
                     {
                         Name = tr.Name, State = tr.State, StartedAt = tr.StartedAt,
                         EndedAt = tr.EndedAt, ScriptCount = tr.ScriptCount, Detail = tr.Detail ?? "",
-                        EndUnconfirmed = st.LanLogSource && tr.State == ScriptGroupState.Running,
-                    });
+                    };
+                    run.EndUnconfirmed = RunningUnconfirmed(run);
+                    merged.Add(key, run);
+                }
             }
-            var runs = merged.OrderByDescending(x => x.StartedAt).ToList();
+            var runs = merged.Values.OrderByDescending(x => x.StartedAt).ToList();
             var groups = BuildGroupAggregates(runs);
 
-            var currentGroup = BgiLogCenter.CurrentGroupForDisplay(st);
             var runtime = BgiRuntimeStatus.ForDisplay(st);
             // ★ t2：标题按「按组名合并后的卡片数」报，括号里补今日运行总次数，
             //   这样「22 个组 / 79 次运行」一眼可见，不再是 79 张看起来一样的卡片。
             string head = "今日配置组（" + groups.Count + " 个 · " + runs.Count + " 次运行）"
-                + (_sqliteTodayRuns.ContainsKey(st.RunRecordAccount) ? " · SQLite" : "");
+                + (_unavailableTodayRuns.Contains(st.RunRecordAccount) ? " · SQLite 暂不可用"
+                    : _sqliteTodayRuns.ContainsKey(st.RunRecordAccount) ? " · SQLite" : "");
             if (currentGroup is { } group)
                 head += " · 当前：" + group.Name
                      + (group.StartedAt == DateTime.MinValue ? "" : "（" + group.StartedAt.ToString("HH:mm:ss") + "）");
@@ -761,7 +787,12 @@ namespace SoulLink.Views
             panel.Children.Add(new TextBlock { Text=head, FontSize=11, FontWeight=FontWeights.SemiBold, TextWrapping=TextWrapping.Wrap, Foreground=UiBrush.Get("TextPrimary") });
             panel.Children.Add(new TextBlock { Text="今日运行记录 · 含 BetterGI 内置任务" + (st.GroupsSource.Length>0 ? " · 实时增量 " + st.GroupsUpdatedAt.ToString("HH:mm:ss") : ""), FontSize=9.5, TextWrapping=TextWrapping.Wrap, Foreground=UiBrush.Get("TextMuted"), Margin=new Thickness(0,3,0,5) });
             if (groups.Count == 0)
-            { panel.Children.Add(new TextBlock { Text="今日暂无配置组运行记录", FontSize=10.5, Foreground=UiBrush.Get("TextMuted") }); return panel; }
+            {
+                string empty = _sqliteTodayRuns.ContainsKey(st.RunRecordAccount) && !_unavailableTodayRuns.Contains(st.RunRecordAccount)
+                    ? "今日暂无配置组运行记录" : "今日运行记录尚未核实";
+                panel.Children.Add(new TextBlock { Text = empty, FontSize = 10.5, Foreground = UiBrush.Get("TextMuted") });
+                return panel;
+            }
             const int columns = 3;
             var grid = new Grid();
             for (int i=0;i<columns;i++) grid.ColumnDefinitions.Add(new ColumnDefinition { Width=new GridLength(1,GridUnitType.Star) });
@@ -917,17 +948,8 @@ namespace SoulLink.Views
                 };
             }
 
-            if (last.State == ScriptGroupState.Running && !last.EndUnconfirmed && !ThemeManager.AnimationsDisabled)
-            {
-                var outline = new SolidColorBrush();
-                UiBrush.BindColor(outline, SolidColorBrush.ColorProperty, "DesktopAccent");
-                card.BorderBrush = outline;
-                var pulse = new System.Windows.Media.Animation.DoubleAnimation
-                { From=0.82, To=1, Duration=TimeSpan.FromMilliseconds(900), AutoReverse=true, RepeatBehavior=System.Windows.Media.Animation.RepeatBehavior.Forever };
-                card.IsVisibleChanged += (_, _) => outline.BeginAnimation(Brush.OpacityProperty,
-                    card.IsVisible && !ThemeManager.AnimationsDisabled ? pulse : null);
-                if (card.IsVisible) outline.BeginAnimation(Brush.OpacityProperty, pulse);
-            }
+            if (last.State == ScriptGroupState.Running && !last.EndUnconfirmed)
+                card.SetResourceReference(Border.BorderBrushProperty, "DesktopAccent");
             return card;
         }
 

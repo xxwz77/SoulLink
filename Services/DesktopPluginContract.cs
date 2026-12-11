@@ -18,6 +18,13 @@ public interface ISoulLinkDesktopPlugin
 /// <summary>启用时将模块的主视图加入桌面侧栏。</summary>
 public interface IDesktopSidebarModule : ISoulLinkDesktopPlugin { }
 
+public interface ISoulLinkRdpModule : ISoulLinkDesktopPlugin
+{
+    string? PackageDirectory { get; }
+    void BindVerifiedPackage(string directory);
+    IDisposable? RegisterConnection(Func<Task> retire);
+}
+
 public interface IOfficialDataModule : ISoulLinkDesktopPlugin
 {
     CancellationToken ActivityToken { get; }

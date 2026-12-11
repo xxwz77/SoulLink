@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace SoulLink.Services;
 
@@ -17,6 +19,28 @@ internal static class RdpLiveDemand
 
     internal static bool HasViewers(string accountId, int sessionId) =>
         Viewers.TryGetValue((accountId, sessionId), out int count) && count > 0;
+
+    internal static async Task<(bool Watching, bool Recording)?> ReadCaptureAsync(RelayClient relay, int sessionId)
+    {
+        var reply = await relay.RecordStatusAsync().ConfigureAwait(false);
+        if (reply is not { Ok: true } || reply.SessionId != sessionId) return null;
+        return ParseCapture(reply.Message);
+    }
+
+    internal static (bool Watching, bool Recording)? ParseCapture(string status)
+    {
+        bool? watching = null;
+        bool recording = false;
+        foreach (string field in status.Split('|'))
+        {
+            if (field.StartsWith("viewers=", StringComparison.Ordinal) &&
+                int.TryParse(field.AsSpan("viewers=".Length), NumberStyles.None, CultureInfo.InvariantCulture, out int count))
+                watching = count > 0;
+            else if (field == "recording=1")
+                recording = true;
+        }
+        return watching is bool live ? (live, recording) : null;
+    }
 
     private sealed class Lease((string AccountId, int SessionId) key) : IDisposable
     {

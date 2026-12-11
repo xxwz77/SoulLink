@@ -2216,10 +2216,24 @@ namespace SoulLink.Views
                     : "自动运行：开启中。条件满足时自动执行；点击可停止（停止后只能手动运行一次）。",
                 Tag = f
             };
-            btnPause.Click += (_, __) =>
+            btnPause.Click += async (_, __) =>
             {
-                f.ToggleAutomaticRun();
-                ConfigStore.Save(App.Config);
+                if (CoopMainOnlineRuntime.IsGenerated(f) || CoopAlternateOnlinePlan.IsGenerated(f))
+                {
+                    btnPause.IsEnabled = false;
+                    try { await FlowRunner.SetAutomaticRunAsync(App.Config, f.Id, f.AccountId, !(f.Enabled && !f.Paused)); }
+                    catch (Exception error)
+                    {
+                        App.AppendErrorLog("ToggleCoopSchedule", error);
+                        ThemedMessage.Error(Window.GetWindow(this), "自动运行设置未保存", "请刷新任务后重试。");
+                    }
+                    finally { btnPause.IsEnabled = true; }
+                }
+                else
+                {
+                    f.ToggleAutomaticRun();
+                    ConfigStore.Save(App.Config);
+                }
                 RefreshAutomationList();
             };
             btns.Children.Add(btnPause);

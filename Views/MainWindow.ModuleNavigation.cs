@@ -160,6 +160,7 @@ public partial class MainWindow
                 DesktopModuleDestination.Miyoushe => ShowModulePage("miyoushe") && MiyousheModuleView.SelectRegion("cn"),
                 DesktopModuleDestination.HoYoLab => ShowModulePage("miyoushe") && MiyousheModuleView.SelectRegion("os"),
                 DesktopModuleDestination.Lobby => ShowModulePage("sessions") && LobbyView.OpenMojanModule(),
+                DesktopModuleDestination.CoopDogfood => ShowModulePage("sessions") && LobbyView.OpenCoopDogfoodModule(),
                 DesktopModuleDestination.RouteUpdate or DesktopModuleDestination.RouteUpload => ShowModulePage("routeupdate"),
                 DesktopModuleDestination.BgiJsRepository => ShowModulePage(BgiJsPageKey),
                 DesktopModuleDestination.RdpFileDrop => NavigateToRdpFileDropSettings(),

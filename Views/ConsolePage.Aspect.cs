@@ -15,11 +15,19 @@ public partial class ConsolePage
     private bool ShowsRdpViewport => _initialized && !_isFullScreen && ViewPage.Visibility == Visibility.Visible;
     private bool AspectPageVisible => ShowsRdpViewport && IsVisible && !_pageHidden;
     private bool ViewportAspectRequested => App.Config.Settings.RdpLockSingleViewportAspect;
-    private bool UseTiledAspect => AspectPageVisible && ViewportAspectRequested &&
+    private bool UseTiledAspect => AspectPageVisible && ViewportAspectRequested && !HasNativeTab(_viewing) &&
         CurrentLayoutMode != ConsoleLayoutMode.Single;
 
-    internal double LockedViewportRatio => AspectPageVisible && ViewportAspectRequested &&
-        CurrentLayoutMode == ConsoleLayoutMode.Single ? _focusTile?.DesktopAspect ?? 0 : 0;
+    internal double LockedViewportRatio
+    {
+        get
+        {
+            if(!AspectPageVisible || !ViewportAspectRequested)return 0;
+            if(CurrentLayoutMode!=ConsoleLayoutMode.Single)return 0;
+            if(HasNativeTab(_viewing))return 0;
+            return CurrentLayoutMode==ConsoleLayoutMode.Single?_focusTile?.DesktopAspect??0:0;
+        }
+    }
 
     private void StartViewportAspectWatch()
     {
@@ -38,7 +46,16 @@ public partial class ConsolePage
     private void RefreshViewportAspect(bool readSource = false)
     {
         bool active = AspectPageVisible;
-        bool tiled = CurrentLayoutMode != ConsoleLayoutMode.Single;
+        bool native = HasNativeTab(_viewing);
+        bool gpuFitsSurface = false;
+        if (native && _viewing is { } row && _nativeTabs.TryGetValue(row.Account.Id, out var tab) &&
+            tab.Surface.Tag is NativeRdpViewportBinding binding &&
+            tab.Live?.ApplyGpuViewportFit(binding.Preferences()) is { } gpuRaster)
+        {
+            tab.Raster = gpuRaster;
+            gpuFitsSurface = true;
+        }
+        bool tiled = !native && CurrentLayoutMode != ConsoleLayoutMode.Single;
         bool tiledLock = UseTiledAspect;
         bool pixelsChanged = false;
         foreach (var tile in _tiles)
@@ -59,9 +76,12 @@ public partial class ConsolePage
             tile.AspectViewport.SetAspect(tiledLock ? tile.DesktopAspect : 0, default);
         }
 
-        BtnLockViewportAspect.Visibility = ShowsRdpViewport ? Visibility.Visible : Visibility.Collapsed;
+        BtnLockViewportAspect.Visibility = ShowsRdpViewport && !native ? Visibility.Visible : Visibility.Collapsed;
+        RefreshNativeScaleControls(native);
         BtnLockViewportAspect.IsChecked = ViewportAspectRequested;
-        var focusedPixels = _focusTile?.DesktopPixels ?? default;
+        var focusedPixels = native
+            ?ActiveNativeRaster is {} raster ? ((int Width,int Height))(raster.Width,raster.Height):default
+            :_focusTile?.DesktopPixels??default;
         bool hasSize = active && (focusedPixels.Width > 0 ||
             (tiled && _tiles.Any(tile => tile.DesktopAspect > 0 && tile.Console.IsConnected)));
         BtnLockViewportAspect.IsEnabled = ViewportAspectRequested || hasSize;
@@ -75,7 +95,7 @@ public partial class ConsolePage
             BtnLockViewportAspect.ToolTip = help;
             AutomationProperties.SetHelpText(BtnLockViewportAspect, help);
         }
-        ViewportAspect.SetAspect(LockedViewportRatio, ViewportFrameInsets());
+        ViewportAspect.SetAspect(gpuFitsSurface ? 0 : LockedViewportRatio, ViewportFrameInsets());
         if (readSource && pixelsChanged && tiledLock) ApplyLayout();
     }
 

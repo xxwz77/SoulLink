@@ -18,11 +18,13 @@ internal static class Program
 {
     internal const int LeaseMilliseconds = 4500;
     private const string PipeV2Prefix = "SoulLink.Rdp.RemoteMask.v2.";
-    private const byte Stop = 0, Renew = 1, Visible = 1, Unavailable = 2, Hidden = 3, Hello = 4, RenewFrontend = 5;
+    private const byte Stop = 0, Visible = 1, Unavailable = 2, Hidden = 3, Hello = 4;
 
     [STAThread]
     private static int Main(string[] args)
     {
+        bool scheduled = args is ["--scheduled", ..];
+        if (scheduled) args = args[1..];
         if (args is not ["--pipe", var pipeName, "--host-pid", var host] ||
             !ValidPipeName(pipeName) ||
             !uint.TryParse(host, NumberStyles.None, CultureInfo.InvariantCulture, out uint hostPid) ||
@@ -37,6 +39,18 @@ internal static class Program
                  Path.GetFileName(moduleDirectory).Equals("FreeRdp", StringComparison.OrdinalIgnoreCase))
             ApplicationLog.Configure(moduleDirectory);
         ApplicationLog.ConfigureProcess("rdp");
+        if (scheduled)
+        {
+            if (!pipeName.StartsWith(PipeV2Prefix, StringComparison.Ordinal) ||
+                !Guid.TryParseExact(pipeName.AsSpan(PipeV2Prefix.Length), "N", out var lease) || lease == Guid.Empty)
+                return 2;
+            using var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.Query);
+            if (identity.IsSystem || identity.User is not { } user) return 5;
+            // LeastPrivilege can still yield a full token for an interactive
+            // administrator. Only the verified ordinary process may mount a window.
+            if (!OrdinaryDesktopToken.IsOrdinaryToken(identity.AccessToken))
+                return ScheduledMaskBootstrap.StartRestricted(user, pipeName, hostPid);
+        }
         ApplicationConfiguration.Initialize();
         using var lifetime = new CancellationTokenSource();
         using var context = new ApplicationContext();
@@ -81,6 +95,9 @@ internal static class Program
             if (version2) UseHostLogDirectory(actualHost);
             bool negotiated = !version2;
             bool styleAllowed = version2;
+            bool appearanceReady = true;
+            bool requiresCachedImage = false;
+            var deferred = new DeferredMaskRenewal<MaskWindow.Marker>(TimeSpan.FromMilliseconds(70));
             byte[] buffer = new byte[10];
             var command = buffer.AsMemory(0, 1);
             long expiresAt = Environment.TickCount64 + LeaseMilliseconds;
@@ -108,17 +125,41 @@ internal static class Program
                     negotiated = true;
                     continue;
                 }
-                if (buffer[0] is (RdpMaskAppearance.Configure or RdpMaskAppearance.LegacyConfigure) && negotiated && styleAllowed)
+                if (buffer[0] is (RdpMaskAppearance.Configure or RdpMaskAppearance.LegacyConfigure or RdpMaskAppearance.ConfigureCached)
+                    && negotiated && styleAllowed)
                 {
                     using var styleTimeout = Until(expiresAt, lifetime);
-                    var style = await RdpMaskAppearance.ReadAsync(pipe, styleTimeout.Token,
-                        legacy: buffer[0] == RdpMaskAppearance.LegacyConfigure).ConfigureAwait(false);
-                    await window.InvokeAsync(() => window.ApplyAppearance(style), styleTimeout.Token).ConfigureAwait(false);
+                    requiresCachedImage = buffer[0] == RdpMaskAppearance.ConfigureCached;
+                    if (requiresCachedImage)
+                    {
+                        var (style, digest) = await RdpMaskAppearance.ReadCachedAsync(pipe, styleTimeout.Token).ConfigureAwait(false);
+                        var jpeg = RdpMaskArtworkCache.Read(digest);
+                        appearanceReady = jpeg != null && await window.InvokeAsync(
+                            () => window.ApplyAppearance(style with { Jpeg = jpeg }, locallyEncoded: true), styleTimeout.Token).ConfigureAwait(false);
+                        if (!appearanceReady) buffer[0] = RdpMaskAppearance.CachedImageUnavailable;
+                        ApplicationLog.Write("remote-mask", appearanceReady ? "遮罩图片已从本机缓存加载" : "本机遮罩图片缓存未通过核验或解码失败");
+                    }
+                    else
+                    {
+                        var style = await RdpMaskAppearance.ReadAsync(pipe, styleTimeout.Token,
+                            legacy: buffer[0] == RdpMaskAppearance.LegacyConfigure).ConfigureAwait(false);
+                        appearanceReady = await window.InvokeAsync(() => window.ApplyAppearance(style), styleTimeout.Token)
+                            .ConfigureAwait(false);
+                    }
                     await pipe.WriteAsync(command, styleTimeout.Token).ConfigureAwait(false);
                     styleAllowed = false;
                     continue;
                 }
-                if (buffer[0] is not (Renew or RenewFrontend) || !negotiated)
+                var fastRenewal = version2 ? RdpMaskAppearance.ReadFastRenewal(buffer[0]) : null;
+                long repaintId = 0;
+                if (negotiated && fastRenewal != null)
+                {
+                    using var readId = Until(expiresAt, lifetime);
+                    await pipe.ReadExactlyAsync(buffer.AsMemory(1, sizeof(long)), readId.Token).ConfigureAwait(false);
+                    repaintId = BinaryPrimitives.ReadInt64LittleEndian(buffer.AsSpan(1, sizeof(long)));
+                    if (repaintId < 0) return 2;
+                }
+                if (!negotiated || (fastRenewal ?? RdpMaskAppearance.ReadRenewal(buffer[0], version2)) is not { } renewal)
                 {
                     ApplicationLog.Write("remote-mask", "收到不支持的遮罩指令，结束");
                     return 2;
@@ -128,9 +169,23 @@ internal static class Program
                 styleAllowed = false;
                 long lease = expiresAt;
                 using var update = Until(lease, lifetime);
-                bool frontendOnly = buffer[0] == RenewFrontend;
-                var marker = await window.InvokeAsync(() => window.Renew(lease, frontendOnly), update.Token).ConfigureAwait(false);
-                buffer[0] = marker is null ? Unavailable : Visible;
+                MaskWindow.Marker? marker = null;
+                bool painting = false;
+                if (appearanceReady || !renewal.Manual && !requiresCachedImage)
+                {
+                    if (fastRenewal != null)
+                    {
+                        window.ExtendLease(lease);
+                        (painting, marker) = await deferred.ReadAsync(renewal, repaintId,
+                            request => window.InvokeAsync(() => window.ConfirmPresentation(request.FrontendOnly, request.Manual,
+                                request.Repaint), lifetime), update.Token).ConfigureAwait(false);
+                        if (marker is { } drawn && !window.StillPresented(drawn)) marker = null;
+                    }
+                    else
+                        marker = await window.InvokeAsync(() => window.Renew(lease, renewal.FrontendOnly, renewal.Manual, renewal.Repaint),
+                            update.Token).ConfigureAwait(false);
+                }
+                buffer[0] = painting ? RdpMaskAppearance.Painting : marker is null ? Unavailable : Visible;
                 int responseSize = 1;
                 if (version2 && marker is { } visible)
                 {
@@ -156,13 +211,27 @@ internal static class Program
         }
         finally
         {
+            window.ExtendLease(0);
+            var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             try
             {
                 window.BeginInvoke(() =>
                 {
-                    window.Stop();
-                    context.ExitThread();
+                    try { window.Stop(); }
+                    finally
+                    {
+                        context.ExitThread();
+                        closed.TrySetResult();
+                    }
                 });
+                await closed.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // The pipe lease is gone. If the desktop thread cannot remove its
+                // own window, terminate only this helper and let Windows remove it.
+                ApplicationLog.Write("remote-mask", "遮罩助手窗口线程停止响应，进程已退出");
+                Environment.Exit(1);
             }
             catch (InvalidOperationException)
             {

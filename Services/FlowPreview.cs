@@ -39,24 +39,26 @@ namespace SoulLink.Services
                 PlcSignal signal;
                 try { signal = await FlowRunner.ReadPreviewContactAsync(n, flow, sessionId, cfg, time).ConfigureAwait(false); }
                 catch { signal = new PlcSignal(false, false); }
-                values[n.Id] = new PlcSignal(signal.Available && (n.Negated ? !signal.Value : signal.Value), signal.Available);
+                values[n.Id] = new PlcSignal(signal.Available && (n.Negated ? !signal.Value : signal.Value), signal.Available)
+                    { ObservedGroupState = signal.ObservedGroupState };
             }
             var states = new Dictionary<string, PlcNodeState>(StringComparer.OrdinalIgnoreCase);
             foreach(var n in PlcLogic.Topological(flow))
             {
                 if (blocked.Contains(paths[n.Id]))
                 {
-                    states[n.Id] = new PlcNodeState();
+                    states[n.Id] = new PlcNodeState { Available = !n.IsGroupStatusContact };
                     continue;
                 }
                 var sources = flow.SourcesOf(n.Id).Where(states.ContainsKey).Select(id => states[id]).ToList();
                 if (n.IsContact)
                 {
                     var signal = values[n.Id];
-                    bool held = n.Type != FlowNodeType.TrigManual
-                        && n.GetBool("latch", true) && flow.SatisfiedContacts.Contains(n.Id);
+                    bool held = n.LatchesContact && (!n.IsGroupStatusContact || signal.Available)
+                        && flow.SatisfiedContacts.Contains(n.Id);
                     var state = PlcLogic.Evaluate(n, sources, signal.Value || held);
                     state.Available = signal.Available;
+                    state.ObservedGroupState = signal.ObservedGroupState;
                     state.Value = signal.Value;
                     states[n.Id] = state;
                     continue;

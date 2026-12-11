@@ -1,0 +1,35 @@
+<Project>
+  <PropertyGroup>
+    <DefineConstants>$(DefineConstants);NATIVE_RDP_CONNECTION_WORKER;NATIVE_A3_TAB_GFX_DIAGNOSTIC;NATIVE_A3_RETAINED_GPU;NATIVE_A3_INPUT_WAKE_CANDIDATE</DefineConstants>
+  </PropertyGroup>
+  <!-- Candidate special build only. Default and Stable packaging never stage this experiment. -->
+  <PropertyGroup Condition="'$(BuildNativeRdpStandalonePreviews)'==''">
+    <BuildNativeRdpStandalonePreviews>$(BuildNativeDeferredDev)</BuildNativeRdpStandalonePreviews>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(BuildNativeRdpStandalonePreviews)'=='true'">
+    <DefineConstants>$(DefineConstants);NATIVE_RDP_STANDALONE_PREVIEWS</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(BuildNativeDeferredDev)'=='true'">
+    <NativeDeferredPayload Include="$(MSBuildProjectDirectory)\artifacts\rdp-native-deferred-reviewed\soullink_official_login.dll" RequiredHash="397B2FE2B9B0EF6DA9F28B26A48052A917474FB6B1601E127855940A402E4D5B"/>
+    <NativeDeferredPayload Include="$(MSBuildProjectDirectory)\artifacts\rdp-native-deferred-reviewed\libc++.dll" RequiredHash="FA915E3A0506E68FCF5EB138BA2B32AE948A41081E1DEF67E3DD23A07FE8C9C6"/>
+    <NativeDeferredPayload Include="$(MSBuildProjectDirectory)\artifacts\rdp-native-deferred-reviewed\libunwind.dll" RequiredHash="507DBA40B5C12E8D9C0B39B8CE745D53E37FCBDA2D0CC5F5E769105610DA4C12"/>
+    <NativeDeferredPayload Include="$(MSBuildProjectDirectory)\artifacts\rdp-native-deferred-reviewed\soullink_official_login_a3_gfx.dll"
+      RequiredHash="F550416D2C139C00BE92BC0E55ECDFE2D8BE32FDA2D9407BC85B532AA2174FC4" Condition="'$(BuildA3TabGraphicsDiagnostic)'=='true'"/>
+    <NativeDeferredPayload Include="$(MSBuildProjectDirectory)\artifacts\rdp-native-deferred-reviewed\soullink_official_login_a3_wake.dll"
+      RequiredHash="33519A874BD27F156EE739E7E0690E011E5C8D2537FE398C1A5B096B798E927D" Condition="'$(BuildA3InputWakeCandidate)'=='true'"/>
+    <NativeDeferredPayload Include="$(MSBuildProjectDirectory)\artifacts\rdp-native-deferred-reviewed\soullink_official_login_a3_gpu.dll"
+      RequiredHash="AC7C5B814F958F9AB004A5939FA6AAFE1B5F5442817957D6EB90221FD2861C44" Condition="'$(BuildA3TabGraphicsDiagnostic)'=='true' and '$(BuildA3RetainedGpu)'=='true'"/>
+    <Content Include="@(NativeDeferredPayload);$(MSBuildProjectDirectory)\artifacts\rdp-native-deferred-reviewed\LICENSE-*">
+      <Link>rdp-native-deferred-reviewed\%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+    </Content>
+  </ItemGroup>
+  <Target Name="VerifyNativeDeferredDev" BeforeTargets="PrepareForBuild" Condition="'$(BuildNativeDeferredDev)'=='true'">
+    <GetFileHash Files="@(NativeDeferredPayload)" Algorithm="SHA256">
+      <Output TaskParameter="Items" ItemName="CheckedNativeDeferred"/>
+    </GetFileHash>
+    <Error Condition="'%(CheckedNativeDeferred.FileHash)'!='%(CheckedNativeDeferred.RequiredHash)'" Text="Unverified native DEV package: %(CheckedNativeDeferred.Filename)"/>
+  </Target>
+</Project>

@@ -42,6 +42,27 @@ public static class PlcScanCheck
         await Timed(false,false,t.AddHours(4));Check(timedCount==1,"无 END 断开后不重复执行");
         await Timed(true,true,t.AddHours(5));Check(timedCount==2,"无 END 可持续循环触发");
 
+        var groupStatus = C("group", FlowNodeType.CondScriptGroupState);
+        var timeGate = C("time");
+        var groupAction = A("group-action");
+        var groupFlow = new AutomationFlow { Nodes = [groupStatus, timeGate, groupAction] };
+        Link(groupFlow, groupStatus, timeGate);
+        Link(groupFlow, timeGate, groupAction);
+        int groupActions = 0;
+        Task ScanGroup(PlcSignal signal, bool timeReady, DateTime at) => PlcScanEngine.ScanAsync(groupFlow,
+            n => Task.FromResult(n == groupStatus ? signal : new PlcSignal(timeReady)),
+            n => { groupActions++; return Ok(n); }, now: at);
+        await ScanGroup(new PlcSignal(true) { ObservedGroupState = "Finished" }, false, t);
+        await ScanGroup(new PlcSignal(false) { ObservedGroupState = "Running" }, true, t.AddSeconds(1));
+        Check(groupActions == 0 && groupFlow.RuntimeStates["group"].ObservedGroupState == "Running",
+            "配置组重跑后，旧完成不为时段分支导通");
+        groupStatus.Negated = true;
+        groupStatus.Set("latch", "true");
+        groupFlow.SatisfiedContacts.Add(groupStatus.Id);
+        await ScanGroup(new PlcSignal(false, false), true, t.AddSeconds(2));
+        Check(groupActions == 0 && !groupFlow.RuntimeStates["group"].Available,
+            "配置组数据不可用时，取反和已有锁存都不导通");
+
         var process=C("process",FlowNodeType.CondProcessExists);process.Set("expect","存在");var missingAction=A("a");var waitAppear=new AutomationFlow();waitAppear.Nodes.AddRange(new[]{process,missingAction});Link(waitAppear,process,missingAction);waitAppear.EnsurePlcModel();int appeared=0;
         await Scan(waitAppear,_=>false,_=>appeared++,t);await Scan(waitAppear,_=>false,_=>appeared++,t.AddMinutes(10));await Scan(waitAppear,_=>true,_=>appeared++,t.AddMinutes(11));
         Check(appeared==1,"进程不存在时等待出现，方向正确");
@@ -196,7 +217,31 @@ public static class PlcScanCheck
         await PlcScanEngine.ScanAsync(interruptedCopy,_=>Task.FromResult<PlcSignal>(true),n=>{interruptCount++;return Ok(n);},now:t.AddSeconds(1));
         Check(interruptCount==1&&interruptedCopy.RunningActions["a"].Message=="结果待确认","外部结果未知时重启不自动重放动作");
         await PlcScanEngine.ScanAsync(interruptedCopy,_=>Task.FromResult<PlcSignal>(true),n=>{interruptCount++;return Ok(n);},manual:true,now:t.AddSeconds(2));
-        Check(interruptCount==2&&!interruptedCopy.RunningActions.ContainsKey("a")&&!interruptedCopy.IsDailyComplete,"人工核对后可手动重试未知结果");
+        var pendingAttempt = interruptedCopy.RunningActions["a"];
+        Check(interruptCount==1 && pendingAttempt.IsUnconfirmed && !interruptedCopy.IsDailyComplete,
+            "普通手动运行不重放未知回执");
+        Check(FlowRunLifecycle.ResolvePendingAction(interruptedCopy, "a", pendingAttempt, executed:false)
+            && !FlowRunLifecycle.ResolvePendingAction(interruptedCopy, "a", pendingAttempt, executed:false),
+            "人工确认未执行后移除原标记，旧确认不能重复应用");
+        await PlcScanEngine.ScanAsync(interruptedCopy,_=>Task.FromResult<PlcSignal>(true),n=>{interruptCount++;return Ok(n);},manual:true,now:t.AddSeconds(3));
+        Check(interruptCount==2 && !interruptedCopy.RunningActions.ContainsKey("a"), "显式确认未执行后可手动重新运行");
+        var legacyPending = Graph();
+        legacyPending.RunningActions["a"] = JsonSerializer.Deserialize<FlowActionResult>(
+            "{\"Ok\":false,\"Message\":\"\\u7ed3\\u679c\\u5f85\\u786e\\u8ba4\"}")!;
+        var legacyAttempt = legacyPending.RunningActions["a"];
+        legacyPending.RunResetRequested = true;
+        int legacyDispatches = 0;
+        var retained = await PlcScanEngine.ScanAsync(legacyPending, _ => Task.FromResult<PlcSignal>(true),
+            n => { legacyDispatches++; return Ok(n); }, manual:true, now:t);
+        Check(retained.OutcomeUnknown && legacyDispatches==0 && !legacyAttempt.OutcomeUnknown && legacyAttempt.IsUnconfirmed,
+            "旧版字符串标记跨重置阻止原动作重新发送");
+        Check(FlowRunLifecycle.ResolvePendingAction(legacyPending, "a", legacyAttempt, executed:true),
+            "人工可以显式确认设备端已执行");
+        var verifiedReplay = JsonSerializer.Deserialize<AutomationFlow>(JsonSerializer.Serialize(legacyPending))!;
+        await PlcScanEngine.ScanAsync(verifiedReplay, _ => Task.FromResult<PlcSignal>(true),
+            n => { legacyDispatches++; return Ok(n); }, manual:true, now:t.AddSeconds(1));
+        Check(legacyDispatches==0 && verifiedReplay.RunningActions.Count==0 && verifiedReplay.RunCount==1
+            && verifiedReplay.TodayCounts(t) == (0, 0), "已核对执行可推进原流程，不重放动作也不伪造已收回执计数");
         var checkpointFail=Graph(true);int durableAttempts=0;int saveCalls=0;bool faultThrown=false;
         try
         {

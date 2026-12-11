@@ -1,0 +1,326 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
+using SoulLink.Models;
+using SoulLink.CoopDogfood.Native;
+
+namespace SoulLink.Services;
+
+internal sealed record CoopRideMember(Guid Seat, string Uid, string Name, int Position, byte[]? NameImageBase64 = null);
+
+internal static class CoopRideLaunch
+{
+    private static readonly ConcurrentDictionary<string,SemaphoreSlim> Gates = new(StringComparer.OrdinalIgnoreCase);
+    private const string Script = "ArtifactsGroupPurchasing";
+    private const string LegacyRideScript = "SoulLinkCoop_ArtifactsGroupPurchasing_283";
+    private const string PriorRideScript = "SoulLinkCoop_ArtifactsGroupPurchasing_283_RosterPng";
+    private const string GuestReadyRideScript = "SoulLinkCoop_ArtifactsGroupPurchasing_283_GuestReady";
+    private const string RideScript = "SoulLinkCoop_ArtifactsGroupPurchasing_283_Outcomes";
+
+    internal static SemaphoreSlim InstallationGate(string exe) => Gates.GetOrAdd(exe, _ => new(1, 1));
+
+    internal static Account[] LocalAccounts() => AccountScope.Accounts().Where(AccountScope.UsesLocalDelivery).ToArray();
+
+    internal static string[] ConfigGroups(Account account) => BgiDataCenter.ListConfigs(account.UserName, "ScriptGroup")
+        .Where(ValidGroupName).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+
+    internal static async Task<bool> RunAsync(string accountId,string groupName,Guid rideId,Guid executionId,Guid ownSeat,
+        IReadOnlyList<CoopRideMember> members,Func<bool> authorized,CancellationToken ct)
+    {
+        var cfg=App.Config;
+        var account=cfg.Accounts.SingleOrDefault(a=>a.Id==accountId);
+        if (rideId==Guid.Empty || executionId==Guid.Empty || account==null || !authorized() || !ValidGroupName(groupName)) return false;
+        string exe=BgiPathResolver.GetPath(account.UserName);
+        if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(exe,out var fullExe) || !File.Exists(fullExe)) return false;
+        var session=SessionService.Find(await SessionService.QueryAsync(),account.UserName);
+        if (session==null) return false;
+        var gate=InstallationGate(fullExe);
+        await gate.WaitAsync(ct);
+        try
+        {
+            bool Current()=>!ct.IsCancellationRequested && authorized() && cfg==App.Config &&
+                string.Equals(exe,BgiPathResolver.GetPath(account.UserName),StringComparison.OrdinalIgnoreCase);
+            var owns=FlowRunner.BindLocalSession(accountId,session.Id,cfg,Current,out string sid);
+            if (owns==null || !owns()) return false;
+            string root=Path.GetDirectoryName(fullExe)!;
+            string file=Path.Combine(root,"User","ScriptGroup",groupName+".json");
+            if (!File.Exists(file) || !ValidPath(root,file) || cfg.Accounts.Any(other=>other.Id!=accountId &&
+                string.Equals(BgiPathResolver.GetPath(other.UserName),exe,StringComparison.OrdinalIgnoreCase))) return false;
+            // Validate the group and the four members before interrupting the current task.
+            string scripts=Path.Combine(root,"User","JsScript");
+            if (!TryPrepare(File.ReadAllBytes(file),ownSeat,members,out _) || !ValidPath(root,Path.Combine(scripts,Script,"main.js"))) return false;
+            var adapter=MojangRosterAdapter.Build(File.ReadAllBytes(Path.Combine(scripts,Script,"main.js")));
+            if (adapter==null) return false;
+            var stopped=await BgiStartGuard.BeforeStartAsync(session.Id,fullExe,ct,authorize:owns);
+            bool CanWrite()=>owns() && ValidPath(root,file) && !BgiTaskPreparer.HasRunningProcess(session.Id,fullExe);
+            if (!stopped.Ok || !CanWrite()) return false;
+            // BGI can save its settings while exiting. Apply the patch to that final version.
+            byte[] before=File.ReadAllBytes(file);
+            if (!TryPrepare(before,ownSeat,members,out var updated)) return false;
+            if (!StageScript(scripts,adapter,ownSeat,rideId,executionId,members,CanWrite)) return false;
+            if (!TryReplaceGroup(file,before,updated,CanWrite)) return false;
+            var launched=await ActionService.LaunchFlowProgramAsync(accountId,session.Id,sid,fullExe,
+                "--startGroups \""+groupName+"\"",root,ct,owns,false,ProgramLaunchMode.ChildProcess);
+            ApplicationLog.Write("app",$"feature=coop_depart session={session.Id} ride={rideId:N} result={(launched.Ok?"started":"launch_failed")}");
+            return launched.Ok;
+        }
+        finally {gate.Release();}
+    }
+
+    private static bool StageScript(string scripts,byte[] adapter,Guid ownSeat,Guid rideId,Guid executionId,
+        IReadOnlyList<CoopRideMember> members,Func<bool> stopped)
+    {
+        string source=Path.Combine(scripts,Script),dest=Path.Combine(scripts,RideScript);
+        if (!Directory.Exists(dest))
+        {
+            string stage=Path.Combine(scripts,".soullink-"+Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stage);
+            try
+            {
+                foreach(string name in new[]{"manifest.json","settings.json"})
+                {
+                    var path=Path.Combine(source,name);
+                    if (!ValidPath(scripts,path)) return false;
+                    File.Copy(path,Path.Combine(stage,name));
+                }
+                foreach(string name in new[]{"assets"})
+                {
+                    string original=Path.Combine(source,name);
+                    if (!Directory.Exists(original) || !ValidPath(scripts,original)) return false;
+                    string target=Path.Combine(stage,name);
+                    Directory.CreateDirectory(target);
+                    var options=new EnumerationOptions {RecurseSubdirectories=true,AttributesToSkip=FileAttributes.ReparsePoint,IgnoreInaccessible=false};
+                    foreach(string path in Directory.EnumerateFiles(original,"*",options))
+                    {
+                        string copy=Path.Combine(target,Path.GetRelativePath(original,path));
+                        Directory.CreateDirectory(Path.GetDirectoryName(copy)!);
+                        File.Copy(path,copy);
+                    }
+                }
+                Directory.CreateDirectory(Path.Combine(stage,"records"));
+                Directory.CreateDirectory(Path.Combine(stage,"targets"));
+                File.WriteAllBytes(Path.Combine(stage,"main.js"),adapter);
+                if (!stopped()) return false;
+                Directory.Move(stage,dest);
+            }
+            finally { if (Directory.Exists(stage)) Directory.Delete(stage,true); }
+        }
+        string js=Path.Combine(dest,"main.js");
+        if (!ValidPath(scripts,js) || !File.ReadAllBytes(js).AsSpan().SequenceEqual(adapter)) return false;
+        var mine=members.Single(m=>m.Seat==ownSeat);
+        string targets = Path.Combine(dest, "targets");
+        if (mine.Position == 1 && (!ValidPath(scripts, targets) || !StageNameImages(targets, rideId, members, stopped))) return false;
+        var info=new {myPosition=mine.Position.ToString(CultureInfo.InvariantCulture),soulLinkRosterProtocol=1,
+            onlineInfo=new {gameName=mine.Name,uid=mine.Uid,targetRoom="sl-"+rideId.ToString("N"),notHost=mine.Position!=1,
+                rideIdentifier=rideId.ToString("N"),executionIdentifier=executionId.ToString("N")},
+            teamMembers=members.Select(m=>new {position=m.Position.ToString(CultureInfo.InvariantCulture),uid=m.Uid,username=m.Name})};
+        string match=Path.Combine(dest,"匹配信息.json"),temp=match+"."+Guid.NewGuid().ToString("N");
+        try
+        {
+            File.WriteAllBytes(temp,JsonSerializer.SerializeToUtf8Bytes(info));
+            if (!stopped() || (File.Exists(match) && !ValidPath(scripts,match))) return false;
+            File.Move(temp,match,true);
+            if (mine.Position == 1) RemovePriorNameImages(targets, rideId, stopped);
+            return true;
+        }
+        finally { if(File.Exists(temp)) File.Delete(temp); }
+    }
+
+    private static bool StageNameImages(string targets, Guid rideId, IReadOnlyList<CoopRideMember> members, Func<bool> stopped)
+    {
+        var guests = members.Where(member => member.Position != 1).ToArray();
+        if (guests.Any(member => member.NameImageBase64 is not { Length: > 0 and <= CoopRoleImage.MaxPngBytes })) return false;
+
+        string destination = Path.Combine(targets, rideId.ToString("N"));
+        string stage = Path.Combine(targets, ".staging-" + Guid.NewGuid().ToString("N"));
+        if (!stopped()) return false;
+        if (Directory.Exists(destination))
+            return guests.All(member => SameImage(destination, member));
+
+        Directory.CreateDirectory(stage);
+        try
+        {
+            foreach (var member in guests)
+            {
+                if (!stopped() || !ValidPath(targets, stage)) return false;
+                string file = Path.Combine(stage, ImageFileName(member.Position));
+                using var stream = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                stream.Write(member.NameImageBase64!);
+                stream.Flush(flushToDisk: true);
+            }
+            if (!stopped()) return false;
+            Directory.Move(stage, destination);
+            return guests.All(member => SameImage(destination, member));
+        }
+        finally
+        {
+            if (Directory.Exists(stage)) DeleteNameImages(targets, stage);
+        }
+
+        bool SameImage(string folder, CoopRideMember member)
+        {
+            string file = Path.Combine(folder, ImageFileName(member.Position));
+            return File.Exists(file) && ValidPath(targets, file) &&
+                new FileInfo(file).Length == member.NameImageBase64!.Length &&
+                File.ReadAllBytes(file).AsSpan().SequenceEqual(member.NameImageBase64);
+        }
+    }
+
+    private static void RemovePriorNameImages(string targets, Guid currentRide, Func<bool> stopped)
+    {
+        try
+        {
+            foreach (string folder in Directory.EnumerateDirectories(targets))
+            {
+                if (!stopped()) return;
+                string name = Path.GetFileName(folder);
+                if (name.StartsWith(".staging-", StringComparison.Ordinal)) name = name[9..];
+                if (Guid.TryParseExact(name, "N", out var ride) && ride != currentRide)
+                    DeleteNameImages(targets, folder);
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            ApplicationLog.Write("app", $"feature=coop_depart ride={currentRide:N} phase=clear_prior_screenshots error={error.GetType().Name}");
+        }
+    }
+
+    private static void DeleteNameImages(string targets, string folder)
+    {
+        if (!ValidPath(targets, folder)) return;
+        for (int position = 2; position <= 4; position++)
+        {
+            string file = Path.Combine(folder, ImageFileName(position));
+            if (File.Exists(file) && ValidPath(targets, file)) File.Delete(file);
+        }
+        if (!Directory.EnumerateFileSystemEntries(folder).Any()) Directory.Delete(folder);
+    }
+
+    private static string ImageFileName(int position) => position.ToString(CultureInfo.InvariantCulture) + ".png";
+
+    internal static bool TryReadSoloGroup(string exe, string name, out string file, out byte[] before, out byte[] updated)
+    {
+        file = "";
+        before = updated = [];
+        if (!ValidGroupName(name) || Path.GetDirectoryName(exe) is not { } root) return false;
+        file = Path.Combine(root, "User", "ScriptGroup", name + ".json");
+        if (!File.Exists(file) || !ValidPath(root, file)) return false;
+        before = File.ReadAllBytes(file);
+        return TryPrepareSolo(before, out updated);
+    }
+
+    internal static bool TryApplySoloGroup(string exe, string name, int sessionId, Func<bool> current)
+    {
+        if (!current() || !TryReadSoloGroup(exe, name, out var file, out var before, out var updated)) return false;
+        return TryReplaceGroup(file, before, updated, () => current() && ValidPath(Path.GetDirectoryName(exe)!, file) &&
+            !BgiTaskPreparer.HasRunningProcess(sessionId, exe));
+    }
+
+    private static bool TryReplaceGroup(string file, byte[] before, byte[] updated, Func<bool> canWrite)
+    {
+        if (!canWrite()) return false;
+        if (ReferenceEquals(before, updated)) return before.AsSpan().SequenceEqual(File.ReadAllBytes(file));
+        string temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(updated);
+                stream.Flush(flushToDisk: true);
+            }
+            if (!canWrite() || !before.AsSpan().SequenceEqual(File.ReadAllBytes(file))) return false;
+            File.Replace(temp, file, null);
+            return canWrite() && updated.AsSpan().SequenceEqual(File.ReadAllBytes(file));
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+
+    internal static bool TryPrepareSolo(byte[] bytes, out byte[] updated)
+    {
+        updated = bytes;
+        try
+        {
+            var document = ReadGroup(bytes);
+            if (document?["projects"] is not JsonArray projects) return false;
+            var bulk = projects.OfType<JsonObject>().Where(project =>
+                string.Equals((project["folderName"] as JsonValue)?.GetValue<string>(),
+                    DogfoodRecordReader.ScriptFolder, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (bulk.Length == 0) return true; // Existing custom solo groups can use a different script.
+            if (bulk.Length != 1) return false;
+            var settings = bulk[0]["jsScriptSettingsObject"];
+            if (settings is not null and not JsonObject) return false;
+            var fields = settings as JsonObject ?? new JsonObject();
+            if (fields["onlyActivate"] is JsonValue current && current.TryGetValue<bool>(out var enabled) && enabled)
+                return true;
+            fields["onlyActivate"] = true;
+            if (settings == null) bulk[0]["jsScriptSettingsObject"] = fields;
+            updated = SerializeGroup(document);
+            return true;
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException or FormatException or ArgumentException)
+        { return false; }
+    }
+
+    private static JsonNode? ReadGroup(byte[] bytes)
+    {
+        var utf8 = bytes.AsSpan();
+        if (utf8.StartsWith(System.Text.Encoding.UTF8.Preamble)) utf8 = utf8[3..];
+        return JsonNode.Parse(utf8, new JsonNodeOptions { PropertyNameCaseInsensitive = true });
+    }
+
+    private static byte[] SerializeGroup(JsonNode group) =>
+        JsonSerializer.SerializeToUtf8Bytes(group, new JsonSerializerOptions { WriteIndented = true });
+
+    internal static bool ValidGroupName(string value)=> !string.IsNullOrWhiteSpace(value) && value.Length<=100 &&
+        value==value.Trim() && value.IndexOfAny(Path.GetInvalidFileNameChars())<0 && !value.Any(char.IsControl) &&
+        value is not ("." or "..") && !value.EndsWith('.');
+    private static bool ValidPath(string root,string path)
+    {
+        for(string? entry=path; entry!=null; entry=Path.GetDirectoryName(entry))
+        {
+            if ((File.GetAttributes(entry)&FileAttributes.ReparsePoint)!=0) return false;
+            if(string.Equals(entry,root,StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
+    internal static bool TryPrepare(byte[] bytes, Guid ownSeat,IReadOnlyList<CoopRideMember> members,out byte[] updated)
+    {
+        updated=[];
+        if (members.Count!=4 || members.Any(m=>m==null || m.Seat==Guid.Empty || m.Uid.Length is <9 or >10 ||
+            !m.Uid.All(char.IsAsciiDigit) || string.IsNullOrWhiteSpace(m.Name) || m.Name.Length>40 || m.Name.Any(char.IsControl)) ||
+            members.DistinctBy(m=>m.Seat).Count()!=4 || members.DistinctBy(m=>m.Uid).Count()!=4 ||
+            !members.Select(m=>m.Position).Order().SequenceEqual(new[]{1,2,3,4}) ||
+            members.SingleOrDefault(m=>m.Seat==ownSeat) is not {} mine) return false;
+        try
+        {
+            var group=ReadGroup(bytes);
+            if (group?["projects"] is not JsonArray projects) return false;
+            var scripts=projects.OfType<JsonObject>().Where(p=>p["folderName"]?.GetValue<string>() is
+                Script or LegacyRideScript or PriorRideScript or GuestReadyRideScript or RideScript).ToArray();
+            if (scripts.Length!=1 || scripts[0]["jsScriptSettingsObject"] is not JsonObject settings) return false;
+            scripts[0]["folderName"]=RideScript;
+            settings["groupMode"]="使用JSON配置文件";
+            settings["runningOrder"]="1";
+            settings["yourIndex"]=mine.Position.ToString(CultureInfo.InvariantCulture);
+            bool main = mine.Position == 1;
+            settings["disableStrictMode"] = false;
+            settings["runDebug"] = !main;
+            settings["energySavingPlaceholder"] = !main;
+            foreach(var member in members)
+            {
+                settings[$"p{member.Position}UID"]=member.Uid;
+                settings[$"p{member.Position}Name"]=member.Name;
+            }
+            updated=SerializeGroup(group);
+            return true;
+        }
+        catch(Exception e) when(e is JsonException or InvalidOperationException or FormatException or ArgumentException) {return false;}
+    }
+}

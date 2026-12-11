@@ -23,6 +23,47 @@ namespace SoulLink.Controls
   /// </summary>
   private bool _loading = true;
 
+  private readonly Dictionary<Account, (TabItem Tab, RdpSessionMaskSettings Settings)> _remoteMaskTabs = new();
+  internal event Action<Account, bool>? RemoteViewportMaskChanged;
+
+  internal void SetRemoteViewportMaskAccounts(IReadOnlyList<Account> accounts, Account? preferred)
+  {
+   foreach (var obsolete in _remoteMaskTabs.Keys.Where(account => !accounts.Contains(account)).ToArray())
+   {
+    RemoteViewportMaskTabs.Items.Remove(_remoteMaskTabs[obsolete].Tab);
+    _remoteMaskTabs.Remove(obsolete);
+   }
+   foreach (var account in accounts)
+   {
+    if (!_remoteMaskTabs.TryGetValue(account, out var hosted))
+    {
+     var settings = new RdpSessionMaskSettings();
+     var tab = new TabItem { Header = account.Caption, Content = settings };
+     settings.RequestedChanged += requested =>
+     {
+      if (ReferenceEquals(RemoteViewportMaskTabs.SelectedItem, tab))
+       RemoteViewportMaskChanged?.Invoke(account, requested);
+     };
+     AutomationProperties.SetAutomationId(tab, "RdpRemoteViewportMaskAccount-" + account.Id);
+     hosted = (tab, settings);
+     _remoteMaskTabs.Add(account, hosted);
+     RemoteViewportMaskTabs.Items.Add(tab);
+    }
+    if (!Equals(hosted.Tab.Header, account.Caption)) hosted.Tab.Header = account.Caption;
+    hosted.Settings.LoadStyle(account, PauseMaskOptions.Visibility == Visibility.Visible);
+   }
+   if (preferred != null && _remoteMaskTabs.TryGetValue(preferred, out var selection))
+    RemoteViewportMaskTabs.SelectedItem = selection.Tab;
+   else if (RemoteViewportMaskTabs.SelectedItem == null)
+    RemoteViewportMaskTabs.SelectedItem = RemoteViewportMaskDefaultTab;
+  }
+
+  internal void SetRemoteViewportMaskState(Account account, bool automatic, bool requested, bool enabled, string status)
+  {
+   if (_remoteMaskTabs.TryGetValue(account, out var hosted))
+    hosted.Settings.UpdateState(automatic, requested, enabled, status);
+  }
+
   public RdpGeneralSettings()
   {
    InitializeComponent();
@@ -62,8 +103,11 @@ namespace SoulLink.Controls
    KeepPictureInFreeLookCheck.IsChecked = App.Config.Settings.RdpKeepPictureInFreeLook;
    KeepPictureOptions.Visibility = ExperimentalModule.RenderFeature != null
     ? Visibility.Visible : Visibility.Collapsed;
-   PauseMaskOptions.Visibility = ExperimentalModule.RenderFeature is { HasPauseMaskSettings: true }
+   PauseMaskOptions.Visibility = ExperimentalModule.Enabled || ExperimentalModule.RenderFeature is { HasPauseMaskSettings: true }
     ? Visibility.Visible : Visibility.Collapsed;
+   RdpTransportPauseMask.ShowTransportPauseOption(ExperimentalModule.RenderFeature is { HasPauseMaskSettings: true });
+   foreach (var (account, hosted) in _remoteMaskTabs)
+    hosted.Settings.LoadStyle(account, PauseMaskOptions.Visibility == Visibility.Visible);
    RefreshFileDropStatus();
   }
 

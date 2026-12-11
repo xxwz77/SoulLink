@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework Condition="'$(CoopNativeFramework)' == ''">net11.0</TargetFramework>
+    <TargetFramework Condition="'$(CoopNativeFramework)' != ''">$(CoopNativeFramework)</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup><Compile Include="Contracts.cs" /><Compile Include="NativeCoopHost.cs" /><Compile Include="LobbyOnlineBridge.cs" /><Compile Include="LobbyOnlineBridge.Departures.cs" /><Compile Include="SqliteDesktopDepartureWireFence.cs" /><Compile Include="MojangFileBridge.cs" /><Compile Include="SqliteCoopJournal.cs" /><PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" /></ItemGroup>
+  <ItemGroup><Compile Include="CoopGameSeats.cs" /><InternalsVisibleTo Include="SoulLink" /><InternalsVisibleTo Include="SoulLink.CoopDogfood.Plugin" /></ItemGroup>
+  <ItemGroup><Compile Include="MojangRosterAdapter.cs" /><EmbeddedResource Include="MojangCoopRoster.js" /></ItemGroup>
+</Project>

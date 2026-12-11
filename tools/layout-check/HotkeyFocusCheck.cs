@@ -46,9 +46,21 @@ public static class HotkeyFocusCheck
             "浏览器后退和前进键可保存、重载并识别旧的虚拟键写法");
         mouse.Message = 0x0208;
         Check(HotkeySpec.Parse("MouseMiddle")!.MatchesMouseRelease(mouse), "中键抬起与中键配对");
+        mouse.Message = 0x0200;
+        foreach (var button in new[] { "MouseLeft", "MouseRight", "MouseMiddle", "X1", "X2" })
+        {
+            var spec = HotkeySpec.Parse(button);
+            Check(spec is { IsMouse: true } && !spec.MatchesMouse(mouse) && !spec.MatchesMouseRelease(mouse),
+                $"{button} 的按下和抬起均不匹配鼠标移动");
+        }
 
         string console = FindSource("Controls", "RdpConsole.cs");
         string page = FindSource("Views", "ConsolePage.xaml.cs");
+        string mouseHook = FindSource("Services", "LowLevelMouseHook.cs");
+        int skipMovement = mouseHook.IndexOf("if (msg == WM_MOUSEMOVE && !ObserveMovement)", StringComparison.Ordinal);
+        int readMessage = mouseHook.IndexOf("Marshal.PtrToStructure<MSLLHOOKSTRUCT>", StringComparison.Ordinal);
+        Check(page.Contains("new LowLevelMouseHook { ObserveMovement = false }") &&
+              skipMovement >= 0 && readMessage > skipMovement, "全屏快捷键在读取原生坐标前放行鼠标移动");
         Check(console.Contains("GetGUIThreadInfo(0, ref gui)") && console.Contains("GetForegroundWindow()")
               && console.Contains("IsChild(Surface, window)"), "键盘焦点读取前台输入队列和 ActiveX 子窗口");
         Check(console.Contains("WindowFromPoint(new ScreenPoint") && page.Contains("RdpSurfaceContainsPoint(point.X, point.Y)"),

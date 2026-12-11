@@ -1,26 +1,26 @@
 using System;
 using System.IO;
+using System.Reflection;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using SoulLink.Relay;
-using SoulLink.Services;
 
-namespace SoulLink.Plugins.FreeRdp;
+namespace SoulLink.Services;
 
-internal static class FreeRdpMaskHelper
+internal static class RdpRemoteMaskHelper
 {
-    private const string Resource = "SoulLink.FreeRdp.RemoteMask.exe";
+    internal const string Resource = "SoulLink.RdpRemoteMask.exe";
     private const AccessControlSections Sections = AccessControlSections.Owner | AccessControlSections.Access;
     private static readonly SecurityIdentifier Administrators = new(WellKnownSidType.BuiltinAdministratorsSid, null);
     private static readonly SecurityIdentifier SystemUser = new(WellKnownSidType.LocalSystemSid, null);
     private static readonly SecurityIdentifier Users = new(WellKnownSidType.BuiltinUsersSid, null);
 
-    internal static bool IsEmbedded => typeof(FreeRdpMaskHelper).Assembly.GetManifestResourceInfo(Resource) != null;
+    internal static FileStream Open() => Open(typeof(RdpRemoteMaskHelper).Assembly, Resource);
 
-    internal static FileStream Open()
+    internal static FileStream Open(Assembly assembly, string resource)
     {
-        using var payload = typeof(FreeRdpMaskHelper).Assembly.GetManifestResourceStream(Resource)
+        using var payload = assembly.GetManifestResourceStream(resource)
             ?? throw new InvalidOperationException("模块缺少内置遮罩助手。");
         byte[] hash = SHA256.HashData(payload);
         string root = BrokerInstall.Root;

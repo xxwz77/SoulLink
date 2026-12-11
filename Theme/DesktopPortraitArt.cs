@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -22,6 +23,7 @@ internal sealed class DesktopPortraitArt
     private static readonly Geometry Feather = Shape("M -11,10 Q 0,-13 8,-15 Q 17,-5 -8,8Z");
     private static readonly Geometry FeatherRibs = Shape("M -14,13 Q 1,2 9,-14 M -7,7 Q -5,3 -3,-2 M -5,4 Q 0,5 3,1 M -3,2 Q -1,-2 1,-7 M 0,-2 Q 5,-1 7,-5 M 2,-5 Q 4,-8 6,-11");
     private readonly DrawingGroup _picture = new();
+    private readonly Dictionary<Color, RadialGradientBrush> _glowBrushes = new();
     private readonly int _kind;
     private readonly Point _face;
     private readonly Point _light;
@@ -181,9 +183,16 @@ internal sealed class DesktopPortraitArt
     private static void Dot(DrawingContext dc, Color color, Point point, double radius, double opacity) =>
         dc.DrawEllipse(Ink(color, opacity), null, point, radius, radius);
 
-    private static void Glow(DrawingContext dc, Color color, Point point, double x, double y, double opacity)
+    private void Glow(DrawingContext dc, Color color, Point point, double x, double y, double opacity)
     {
-        var brush = new RadialGradientBrush(DesktopPalette.WithAlpha(color, (byte)(255 * Math.Clamp(opacity, 0, 1))), Colors.Transparent);
+        color = DesktopPalette.WithAlpha(color, (byte)(255 * Math.Clamp(opacity, 0, 1)));
+        if (color.A == 0) return;
+        if (!_glowBrushes.TryGetValue(color, out var brush))
+        {
+            brush = new RadialGradientBrush(color, Colors.Transparent);
+            brush.Freeze();
+            _glowBrushes.Add(color, brush);
+        }
         dc.DrawEllipse(brush, null, point, x, y);
     }
 }

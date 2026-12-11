@@ -74,9 +74,22 @@ namespace SoulLink.Views
         public MainWindow? MainWindowRef { get; set; }
         public event Action? AddRequested;
 
-        public ConsolePage()
+        public ConsolePage() : this(null) {}
+
+        internal ConsolePage(IManualDevRdpProvider? provider,bool qa=false,IVerifiedNativeTabPresentation? verifiedNative=null)
         {
             InitializeComponent();
+            WireNativeManualToolbar();
+            WireRemoteViewportMask();
+            _nativeTabProvider=provider;
+            _verifiedNativePresentation = verifiedNative;
+            if (!qa && verifiedNative == null) RefreshSoulLinkRdpModule();
+            _manualDevRdp=new ManualDevRdpPanel(null,target=>
+                (_normalDevRdpEnrollment!=null && ExactNativeTabTarget(target)!=null) || provider?.IsAvailableFor(target)==true);
+            ManualDevRdpMount.Content=_manualDevRdp;
+            if(qa){ConfigureMainQaView();return;}
+            WireAccountSessionSlimControl();
+            // Window/sidebar visibility changes affect only painting, never account-tab ownership.
             Loaded += (_, _) =>
             {
                 DesktopPlugins.Changed -= RefreshFreeRdpModuleUi;
@@ -163,7 +176,9 @@ namespace SoulLink.Views
             };
             ViewportScroll.ScrollChanged += (_, change) =>
             {
-                if (ReferenceEquals(change.OriginalSource, ViewportScroll)) SyncRdpViewportClips();
+                if (change.HorizontalChange != 0 || change.VerticalChange != 0 ||
+                    change.ViewportWidthChange != 0 || change.ViewportHeightChange != 0)
+                    QueueRdpViewportClipSync();
             };
             Loaded += (_, __) => { EnsureShieldOverlayWindow(); EnsureShieldWatch(); };
 
@@ -591,6 +606,7 @@ namespace SoulLink.Views
         public void OnPageActivated()
         {
             ConsoleTrustEntries.SetActive(true);
+            RefreshRemoteViewportMask();
             StartViewportAspectWatch();
             try
             {
@@ -631,6 +647,15 @@ namespace SoulLink.Views
             {
                 try
                 {
+                    // A verified native picture deliberately has no legacy tile.
+                    // Refresh its own indicator before the legacy no-console exit.
+                    if(RefreshNativeManualIndicator())
+                    {
+                        _shieldWatchedConsole=null;
+                        _shieldWatchedGeneration=-1;
+                        _shieldWatchedHandle=IntPtr.Zero;
+                        return;
+                    }
                     var console = _viewing?.Console;
                     if (console == null || !ViewPage.IsVisible || !IsVisible)
                     {
@@ -746,11 +771,14 @@ namespace SoulLink.Views
                 if (InputLabel != null)
                     InputLabel.Text = taken ? "已接管" : (locked ? "点击画面接管" : "未接管");
                 if (InputDot != null)
+                {
+                    InputDot.Visibility = locked && !taken ? Visibility.Collapsed : Visibility.Visible;
                     InputDot.Fill = taken
                         ? UiBrush.Get("MintBrush")   // 亮青 = 已接管
                         : (locked
                             ? UiBrush.Get("AmberBrush") // 琥珀 = 等待点击接管
                             : UiBrush.Get("TextSecondary")); // 灰 = 未接管
+                }
                 if (InputIndicator != null)
                 {
                     InputIndicator.Background = taken
@@ -774,6 +802,7 @@ namespace SoulLink.Views
         {
             try
             {
+                if(RefreshNativeManualIndicator())return;
                 var console = _viewing?.Console;
                 bool connected = console?.IsConnected == true;
                 var win = Window.GetWindow(this);
@@ -1049,7 +1078,11 @@ namespace SoulLink.Views
                 //   原来的 AutoConnectAsync 会和监控同时投送，导致同一会话出现
                 //   多个 --relay 代理（实测会话 4 出现 2~3 个），互相争用输入。
                 //   监控已经覆盖"启动即连接 + 晚登录账号"两种场景，无需旧路径。
-                StartSessionWatch();
+#if NATIVE_A3_TAB_GFX_DIAGNOSTIC
+                if (!A3TabGraphicsDiagnostic.IsRenderedCpuTest)
+#endif
+                    StartSessionWatch();
+
             }
 
             // ★ Broker 服务被安装 / 更新后，立刻重置投送状态并重试。
@@ -1420,6 +1453,9 @@ namespace SoulLink.Views
                                        || string.Equals(s.State, "Disc", StringComparison.OrdinalIgnoreCase);
                     if (needConnect)
                     {
+                        // Agent delivery and native preview have separate clocks.
+                        // A missing agent/session must not report native startup skipped.
+                        if(!RdpBackendPolicy.UsesLegacy(row.Account))continue;
                         if (_sessionSeen.Remove(row.Account.Id))
                             Debug("会话监控：「" + caption + "」会话不可用，计时清零");
 
@@ -1446,7 +1482,8 @@ namespace SoulLink.Views
                                     //   InvokeAsync 立刻返回，ok/msg 还没赋值就打了日志，
                                     //   于是出现 "自动连接失败：A2 → " 后面空着（用户反馈）。
                                     var (ok, msg) = await Dispatcher
-                                        .InvokeAsync(() => ConnectOnUiAsync(row, () => CanAutoDeliver(row)))
+                                        .InvokeAsync(() => ConnectOnUiAsync(row,
+                                            () => CanAutoDeliver(row) && RdpBackendPolicy.UsesLegacy(row.Account)))
                                         .Task.Unwrap();
 
                                     Debug(ok ? ("自动连接成功：" + caption + "（会话 " + sid + "）")
@@ -1581,7 +1618,11 @@ namespace SoulLink.Views
                     foreach (var id in ids)
                         foreach (var r in _rows)
                             if (string.Equals(r.Account.Id, id, StringComparison.Ordinal))
-                            { list.Add((r, r.Account.Caption)); break; }
+                            {
+                                if(RdpBackendPolicy.UsesLegacy(r.Account))list.Add((r,r.Account.Caption));
+                                else _ = OpenNativeTabAsync(r, automatic:true);
+                                break;
+                            }
                     return list;
                 });
 
@@ -1655,8 +1696,9 @@ namespace SoulLink.Views
 
         private void RenderTabs()
         {
-            BtnLogoff.Visibility = MoreViewLogoff.Visibility = RdpConsole.UsesLocalSession(_viewing?.Account)
-                ? Visibility.Visible : Visibility.Collapsed;
+            ShowSelectedNativeViewport();
+            RefreshRemoteViewportMask();
+            RefreshViewLogoffAffordance();
             RefreshFreeRdpViewOps();
 
             // 只为「打开过」的用户显示页签，没打开的不占位。
@@ -1686,9 +1728,10 @@ namespace SoulLink.Views
                 row.ChipText!.Text = caption;
                 chip.ToolTip = caption;
                 AutomationProperties.SetName(chip, caption);
-                row.ChipDot!.Foreground = row.Console?.IsConnected == true
-                    ? UiBrush.Get("MintBrush")
-                    : UiBrush.Get("TextSecondary");
+                if(!RefreshNativePictureHeader(row))
+                    row.ChipDot!.Foreground = row.Console?.IsConnected == true
+                        ? UiBrush.Get("MintBrush")
+                        : UiBrush.Get("TextSecondary");
                 chips.Add(chip);
                 if (ReferenceEquals(_viewing, row)) selectedChip = chip;
             }
@@ -1811,6 +1854,18 @@ namespace SoulLink.Views
             chip.Click += (_, __) =>
             {
                 if (row == null) ShowConfigPage();
+                else if(HasNativeTab(row) || row.Account.RdpBackend==RdpClientBackend.SoulLink &&
+                    row.Console is not {IsConnected:true} and not {IsRdpConnecting:true})
+                    _ = OpenManualViewAsync(row);
+                else if(row.Account.RdpBackend==RdpClientBackend.SoulLink && row.Console?.IsConnected==true)
+                {
+                    // Focusing an existing legacy view is not a new legacy connection.
+                    ConfigPage.Visibility=Visibility.Collapsed;
+                    ViewPage.Visibility=Visibility.Visible;
+                    ViewOps.Visibility=Visibility.Visible;
+                    SetFocus(row,reason:"existing-tab");
+                    RenderTabs();
+                }
                 else if (CurrentLayoutMode != ConsoleLayoutMode.Single && _openedIds.Contains(row.Account.Id))
                 {
                     // 多画面下点标签 = 把焦点移到那一格，布局不变
@@ -1823,7 +1878,7 @@ namespace SoulLink.Views
                     if (returningToView) SyncNativeVisibility();
                     FocusUnprotectedRdpSelection(row);
                 }
-                else { _showGeneralSettings = false; _ = ShowViewPageAsync(row); }
+                else { _showGeneralSettings = false; _ = OpenManualViewAsync(row); }
             };
 
             if (row != null) row.ChipText = label;
@@ -1834,6 +1889,7 @@ namespace SoulLink.Views
 
         private void ShowConfigPage()
         {
+            CaptureRemoteMaskSettingsTarget();
             foreach (var row in _rows)
                 row.Console?.SetForegroundActive(false);
             _viewing = null;
@@ -1863,6 +1919,7 @@ namespace SoulLink.Views
         private async Task<(bool ok, string reason)> ShowViewPageAsync(UserRow row, Func<bool>? authorize = null,
             RdpSessionOperation.Session? expectedSession = null, bool reconnectLocal = false)
         {
+            if(!RdpBackendPolicy.UsesLegacy(row.Account))return (false,RdpBackendPolicy.ManualRequired);
             InputTrace.Write("SHOW_VIEW", "打开画面：" + row.Account.Caption + " 会话=" + row.Console?.CurrentSessionId
                 + " 已有Console=" + (row.Console != null));
             foreach (var item in _rows)
@@ -1964,6 +2021,7 @@ namespace SoulLink.Views
         private async Task<(bool ok, string reason)> ConnectAsync(UserRow row, Func<bool>? authorize = null,
             RdpSessionOperation.Session? expectedSession = null, bool reconnectLocal = false)
         {
+            if(!RdpBackendPolicy.UsesLegacy(row.Account))return (false,RdpBackendPolicy.ManualRequired);
             if (row.Console == null) return (false, "Console 未初始化");
             if (ReferenceEquals(row, _viewing))
                 SetBusyVisible(true, (reconnectLocal ? "正在重连 " : "正在连接 ") + row.Account.Caption + " …");
@@ -2158,13 +2216,14 @@ namespace SoulLink.Views
 
         // ── 用户列表 ─────────────────────────────────────────────────────────
 
-        internal void RebuildUserList()
+        private void RefreshRdpAccountProjection()
         {
             var accounts = AccountScope.Accounts(App.Config).Select((a, index) => new { a, index })
                 .OrderBy(x => x.a.SortOrder <= 0 ? x.index + 1 : x.a.SortOrder).Select(x => x.a).ToList();
 
             // 保留已有 Console，按账号 Id 对齐
-            var old = _rows.ToDictionary(r => r.Account.Id);
+            var old = _rows.GroupBy(r=>r.Account.Id,StringComparer.Ordinal).Where(g=>g.Count()==1)
+                .ToDictionary(g=>g.Key,g=>g.Single(),StringComparer.Ordinal);
             _rows.Clear();
             foreach (var a in accounts)
             {
@@ -2174,7 +2233,12 @@ namespace SoulLink.Views
 
             if (_editing != null && !_rows.Contains(_editing)) _editing = null;
             if (_viewing != null && !_rows.Contains(_viewing)) _viewing = null;
+            CloseInvalidNativeTabs();
+        }
 
+        internal void RebuildUserList()
+        {
+            RefreshRdpAccountProjection();
             var panel = new StackPanel();
 
             // ★ 第一条固定是「通用设置」卡片，样式与用户卡片一致
@@ -2380,7 +2444,7 @@ namespace SoulLink.Views
                 if (ev.ClickCount == 2)
                 {
                     ev.Handled = true;
-                    _ = ShowViewPageAsync(row);
+                    _ = OpenManualViewAsync(row);
                 }
             };
 
@@ -2446,6 +2510,7 @@ namespace SoulLink.Views
         /// </summary>
         public void ShowGeneralSettings()
         {
+            CaptureRemoteMaskSettingsTarget();
             _showGeneralSettings = true;
             _editing = null;
             _viewing = null;
@@ -2464,6 +2529,7 @@ namespace SoulLink.Views
             SyncNativeVisibility();
             RebuildUserList();
             RenderTabs();
+            RefreshRemoteViewportMask();
         }
 
         /// <summary>切换某个用户的勾选状态（只改勾选，不触发打开画面）。</summary>
@@ -2480,7 +2546,7 @@ namespace SoulLink.Views
             var menu = new ContextMenu { Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint };
 
             var miOpen = new MenuItem { Header = "打开画面" };
-            miOpen.Click += (_, __) => _ = ShowViewPageAsync(row);
+            miOpen.Click += (_, __) => _ = OpenManualViewAsync(row);
             menu.Items.Add(miOpen);
 
             var miConfig = new MenuItem { Header = "编辑配置" };
@@ -2530,6 +2596,7 @@ namespace SoulLink.Views
                 RdpPort = src.RdpPort,
                 RdpBackend = src.RdpBackend,
                 RdpInitialRenderMode = src.RdpInitialRenderMode,
+                RdpAutomaticMaskEnabled = src.RdpAutomaticMaskEnabled,
                 RdpTransportPauseMask = src.RdpTransportPauseMask,
                 RdpFrontendPauseMask = src.RdpFrontendPauseMask,
                 RdpH264HardwareDecode = src.RdpH264HardwareDecode,
@@ -2544,8 +2611,10 @@ namespace SoulLink.Views
                 RdpWidth = src.RdpWidth,
                 RdpHeight = src.RdpHeight,
                 RdpScaleMode = src.RdpScaleMode,
+                RdpNativeScaleMode = src.RdpNativeScaleMode,
                 RdpColorDepth = src.RdpColorDepth,
                 RdpAutoDisconnect = src.RdpAutoDisconnect,
+                SafeDesktopEnabled = src.SafeDesktopEnabled,
                 RdpLowBandwidth = src.RdpLowBandwidth,
                 RdpAudioMode = src.RdpAudioMode,
                 RdpAudioCapture = src.RdpAudioCapture,
@@ -2615,8 +2684,9 @@ namespace SoulLink.Views
             if (row == null) return;
 
             var a = row.Account;
-            a.RdpColorDepth = TagOf(DepthCombo, a.RdpColorDepth > 0 ? a.RdpColorDepth : 32);
-            a.RdpScaleMode = TagOf(ScaleCombo, a.RdpScaleMode);
+            if(a.RdpBackend!=RdpClientBackend.SoulLink)
+                a.RdpColorDepth = TagOf(DepthCombo, a.RdpColorDepth > 0 ? a.RdpColorDepth : 32);
+            SaveScaleChoice(a);
             a.RdpPerformanceMode = TagOf(PerformanceCombo, a.RdpPerformanceMode);
             a.RdpNetworkConnectionType = TagOf(NetworkCombo, a.RdpNetworkConnectionType);
             a.RdpAudioMode = TagOf(AudioCombo, a.RdpAudioMode);
@@ -2699,7 +2769,8 @@ namespace SoulLink.Views
             HeightBox.Text = (a.RdpHeight > 0 ? a.RdpHeight : 720).ToString();
 
             SelectByTag(DepthCombo, (a.RdpColorDepth > 0 ? a.RdpColorDepth : 32).ToString());
-            SelectByTag(ScaleCombo, (a.RdpScaleMode >= 0 ? a.RdpScaleMode : 0).ToString());
+            RefreshExistingScaleChoiceFor(a);
+            SelectByTag(ScaleCombo, ReadScaleChoice(a).ToString());
             SelectByTag(PerformanceCombo, a.RdpPerformanceMode.ToString());
             SelectByTag(NetworkCombo, a.RdpNetworkConnectionType.ToString());
             SelectByTag(AudioCombo, a.RdpAudioMode.ToString());
@@ -2713,9 +2784,84 @@ namespace SoulLink.Views
 
             AutoDiscCheck.IsEnabled = RdpConsole.UsesLocalSession(a);
             AutoDiscCheck.IsChecked = AutoDiscCheck.IsEnabled && a.RdpAutoDisconnect;
+            RefreshSafeDesktopControl(a);
             PasswordBox.Password = "";
 
             _loadingConfig = false;
+        }
+
+        private void RefreshSafeDesktopControl(Account account)
+        {
+            RefreshAccountSessionSlimControl(account);
+            if (!SafeDesktopService.CanConfigureAccount(account, out string reason))
+            {
+                SafeDesktopCheck.IsEnabled = false;
+                SafeDesktopCheck.IsChecked = false;
+                SafeDesktopHint.Text = reason;
+                return;
+            }
+
+            bool? loadedState = SafeDesktopService.TryQueryLoadedState(account.UserName);
+            bool effective = loadedState ?? account.SafeDesktopEnabled;
+            if (loadedState.HasValue && account.SafeDesktopEnabled != loadedState.Value)
+            {
+                account.SafeDesktopEnabled = loadedState.Value;
+                ConfigStore.Save(App.Config);
+            }
+
+            SafeDesktopCheck.IsEnabled = true;
+            SafeDesktopCheck.IsChecked = effective;
+            SafeDesktopHint.Text = effective
+                ? "已配置极简桌面。取消勾选即可关闭。开启和关闭均在子账号下次登录时生效；仅断开或重连 RDP 会继续使用当前桌面。"
+                : "已配置为下次登录使用原桌面。勾选可改为极简桌面。注销会关闭该会话中运行的游戏和任务。";
+        }
+
+        private async void SafeDesktopCheck_Click(object sender, RoutedEventArgs e)
+        {
+            if (_loadingConfig) return;
+            var row = _editing;
+            if (row == null) return;
+            var account = row.Account;
+            bool desired = SafeDesktopCheck.IsChecked == true;
+            string targetAccountId = account.Id;
+            string targetUserName = account.UserName;
+
+            SafeDesktopCheck.IsEnabled = false;
+            SafeDesktopHint.Text = desired ? "正在部署纯 CPU 极简壳并写入子账号策略…" : "正在恢复该子账号的标准桌面策略…";
+            CfgSub.Text = SafeDesktopHint.Text;
+
+            var result = await Task.Run(() => SafeDesktopService.ApplyForUser(targetUserName, desired));
+
+            if (result.Ok)
+            {
+                account.SafeDesktopEnabled = result.Enabled;
+                ConfigStore.Save(App.Config);
+                LogBus.Ok((result.Enabled ? "已启用安全桌面：" : "已关闭安全桌面：") + account.Caption, result.Message);
+            }
+            else
+            {
+                LogBus.Warn("安全桌面设置未生效：" + account.Caption, result.Message);
+            }
+
+            if (_editing?.Account.Id != targetAccountId) return;
+
+            _loadingConfig = true;
+            SafeDesktopCheck.IsChecked = result.Ok ? result.Enabled : account.SafeDesktopEnabled;
+            SafeDesktopCheck.IsEnabled = SafeDesktopService.CanConfigureAccount(account, out _);
+            SafeDesktopHint.Text = result.Message;
+            CfgSub.Text = result.Message;
+            _loadingConfig = false;
+        }
+
+        private static void TryRestoreSafeDesktopOnAccountRemoved(Account removed)
+        {
+            if (!removed.SafeDesktopEnabled || string.IsNullOrWhiteSpace(removed.UserName)) return;
+            string bare = SessionService.BareName(removed.UserName);
+            bool stillReferenced = App.Config.Accounts.Any(a =>
+                a.SafeDesktopEnabled &&
+                string.Equals(SessionService.BareName(a.UserName), bare, StringComparison.OrdinalIgnoreCase));
+            if (stillReferenced) return;
+            _ = Task.Run(() => SafeDesktopService.ApplyForUser(removed.UserName, enable: false));
         }
 
         private static void SelectByTag(ComboBox box, string tag)
@@ -2749,8 +2895,11 @@ namespace SoulLink.Views
 
         private void SaveConfig_Click(object sender, RoutedEventArgs e)
         {
-            var row = _editing;
-            if (row == null) return;
+            if (_editing is { } row) SaveEditedRdpAccount(row);
+        }
+
+        private bool SaveEditedRdpAccount(UserRow row, bool openingNative = false)
+        {
             var a = row.Account;
 
             string login = (UserBox.Text ?? "").Trim();
@@ -2758,16 +2907,17 @@ namespace SoulLink.Views
             {
                 CfgSub.Text = "请先填写 Windows / RDP 登录名";
                 UserBox.Focus();
-                return;
+                return false;
             }
             string host = (HostBox.Text ?? "").Trim();
             if (!LanAgentHost.CanEditPairedEndpoint(a, host, login))
             {
                 CfgSub.Text = "更改远端地址或 Windows 登录名前，请先解除此账号的局域网配对。";
                 BtnPairLanAccount.Focus();
-                return;
+                return false;
             }
-            a.UserName = login;
+            if (!openingNative || !string.Equals(login, a.EffectiveRdpUserName, StringComparison.Ordinal))
+                a.UserName = login;
             a.RdpUserName = login;
             if (PasswordBox.Password.Length > 0)
             {
@@ -2783,8 +2933,9 @@ namespace SoulLink.Views
 
             a.RdpWidth = int.TryParse((WidthBox.Text ?? "").Trim(), out int w) && w >= 200 && w <= 8192 ? w : 1280;
             a.RdpHeight = int.TryParse((HeightBox.Text ?? "").Trim(), out int h) && h >= 200 && h <= 8192 ? h : 720;
-            a.RdpColorDepth = TagOf(DepthCombo, 32);
-            a.RdpScaleMode = TagOf(ScaleCombo, 0);
+            if(a.RdpBackend!=RdpClientBackend.SoulLink)
+                a.RdpColorDepth = TagOf(DepthCombo, 32);
+            SaveScaleChoice(a);
             if (AutoDiscCheck.IsEnabled && RdpConsole.UsesLocalSession(a)) a.RdpAutoDisconnect = AutoDiscCheck.IsChecked == true;
             a.RdpPerformanceMode = TagOf(PerformanceCombo, 3);
             a.RdpNetworkConnectionType = TagOf(NetworkCombo, 6);
@@ -2801,11 +2952,15 @@ namespace SoulLink.Views
 
             ConfigStore.Save(App.Config);
             UpdateLanPairingEntry(a);
+            _loadingConfig = true;
+            RefreshSafeDesktopControl(a);
+            _loadingConfig = false;
             bool keyboardApplied = ApplyToOpenConsoles(row, keyboardChanged);
             RebuildUserList();
             RenderTabs();
             LogBus.Ok("已保存 " + a.Caption + " 的配置", keyboardApplied
                 ? "连接参数需要重连后生效" : "连接参数和 Windows 组合键需要重连后生效");
+            return true;
         }
 
         /// <summary>删除一个用户配置（右键菜单与按钮共用）。</summary>
@@ -2819,6 +2974,7 @@ namespace SoulLink.Views
             App.Config.Accounts.RemoveAll(x => x.Id == row.Account.Id);
             ConfigStore.Save(App.Config);
             LanAgentHost.AccountRemoved(row.Account);
+            TryRestoreSafeDesktopOnAccountRemoved(row.Account);
 
             RemoveTile(row);
             if (ReferenceEquals(_viewing, row))
@@ -2845,6 +3001,7 @@ namespace SoulLink.Views
             App.Config.Accounts.RemoveAll(x => x.Id == row.Account.Id);
             ConfigStore.Save(App.Config);
             LanAgentHost.AccountRemoved(row.Account);
+            TryRestoreSafeDesktopOnAccountRemoved(row.Account);
             _editing = null;
             RemoveTile(row);
             if (ReferenceEquals(_viewing, row)) { _viewing = null; ShowConfigPage(); }
@@ -2854,7 +3011,33 @@ namespace SoulLink.Views
 
         private void BtnOpenView_Click(object sender, RoutedEventArgs e)
         {
-            if (_editing != null) _ = ShowViewPageAsync(_editing);
+            if (_editing is not { } row) return;
+            if (row.Account.RdpBackend == RdpClientBackend.SoulLink && !_isMainQaView &&
+                !SaveNativeLoginEditsIfNeeded(row)) return;
+            _ = OpenManualViewAsync(row);
+        }
+
+        private bool SaveNativeLoginEditsIfNeeded(UserRow row)
+        {
+            string host = HostBox.Text.Trim();
+            if (string.IsNullOrEmpty(host) || Uri.CheckHostName(RdpSessionOperation.NormalizeHost(host)) == UriHostNameType.Unknown)
+            {
+                CfgSub.Text = "请填写有效的 RDP 地址。";
+                HostBox.Focus();
+                return false;
+            }
+            if (!int.TryParse(PortBox.Text, out int port) || port is < 1 or > 65535)
+            {
+                CfgSub.Text = "请填写 1 至 65535 的 RDP 端口。";
+                PortBox.Focus();
+                return false;
+            }
+            var account = row.Account;
+            if (host == account.RdpHost && port == account.RdpPort &&
+                UserBox.Text.Trim() == account.EffectiveRdpUserName && PasswordBox.Password.Length == 0 &&
+                WidthBox.Text.Trim() == account.RdpWidth.ToString() && HeightBox.Text.Trim() == account.RdpHeight.ToString())
+                return true;
+            return SaveEditedRdpAccount(row, openingNative: true);
         }
 
         /// <summary>为所有勾选的用户同时打开画面（逐个接入，最后一个留在前台）。</summary>
@@ -2868,11 +3051,18 @@ namespace SoulLink.Views
             // 统一走 ShowViewPageAsync：它负责挂载 RDP，并在布局完成后刷新保护层。
             // 旧路径在后台 ConnectAsync，却不把控件挂到 ViewportHost，第二个及
             // 后续用户的保护层只能等下一次切页才出现。
+            var skippedManual=0;
             foreach (var row in targets)
             {
+                if(!RdpBackendPolicy.UsesLegacy(row.Account))
+                {
+                    ++skippedManual;
+                    continue;
+                }
                 try { await ShowViewPageAsync(row); }
                 catch (Exception ex) { LogBus.Error("接入 " + row.Account.Caption + " 失败", ex.Message); }
             }
+            if(skippedManual!=0)LogBus.Warn("批量打开已跳过 SoulLink RDP 账号。请在对应账号点击「打开画面」。");
             RenderTabs();
         }
 
@@ -2885,6 +3075,7 @@ namespace SoulLink.Views
             GlobalSettingsChanged -= OnGlobalSettingsChanged;
             GlobalSettingsChanged += OnGlobalSettingsChanged;
             var c = new RdpConsole();
+            c.BindAccount(row.Account);
             c.SetFreeRdpHostFullScreen(_isFullScreen);
             c.RelayFullScreenHotkey += (source, mouse, exitOnly) =>
             {
@@ -3013,9 +3204,15 @@ namespace SoulLink.Views
                         Debug("连接状态变化 → 重排：" + ownerRow.Account.Caption
                               + " connected=" + connected);
                         ApplyLayout();
+                        RefreshRemoteViewportMask();
                         if (connected) SyncNativeVisibility();
                     }
                     catch { }
+                });
+            c.RemoteMaskLoginChanged += () =>
+                Dispatcher.InvokeAsync(() =>
+                {
+                    if (ReferenceEquals(row.Console, c)) RefreshRemoteViewportMask();
                 });
 
             row.Console = c;
@@ -3074,7 +3271,7 @@ namespace SoulLink.Views
         private void ApplyModeUi(ConsoleInputMode mode)
         {
             string hk = _viewing?.Console?.ToggleHotkey ?? "Ctrl+Alt+Q";
-            string modeText = mode == ConsoleInputMode.FreeLook ? "退出游戏模式" : "游戏模式";
+            string modeText = mode == ConsoleInputMode.FreeLook ? "切换到桌面模式" : "自由视角";
             if (BtnFullScreenGameMode != null) BtnFullScreenGameMode.Content = modeText;
             bool relativeReady = _viewing?.Console?.IsConnected == true && _viewing?.Console?.Input?.Relay.IsConnected == true;
             bool modeEnabled = mode == ConsoleInputMode.FreeLook || relativeReady;
@@ -3085,26 +3282,29 @@ namespace SoulLink.Views
             if (BtnFullScreenGameMode != null) BtnFullScreenGameMode.ToolTip = modeTip;
             if (mode == ConsoleInputMode.FreeLook)
             {
-                if (ModeLabel != null) ModeLabel.Text = "自由视角中";
+                if (ModeLabel != null) ModeLabel.Text = "自由视角";
                 if (ModeDot != null) ModeDot.Fill = UiBrush.Get("DesktopAccent");
                 if (ModeIndicator != null)
                 {
                     ModeIndicator.Background = UiBrush.Get("DesktopAccent", 0x2E);
                     ModeIndicator.BorderBrush = UiBrush.Get("DesktopAccent", 0x77);
                 }
-                if (_viewing?.Console is { UsesFreeRdp: true }) RefreshInputIndicator();
-                else UpdateInputIndicator(true);
+                if(!RefreshNativeManualIndicator())
+                {
+                    if (_viewing?.Console is { UsesFreeRdp: true }) RefreshInputIndicator();
+                    else UpdateInputIndicator(true);
+                }
             }
             else
             {
-                if (ModeLabel != null) ModeLabel.Text = "指针模式";
+                if (ModeLabel != null) ModeLabel.Text = "桌面模式";
                 if (ModeDot != null) ModeDot.Fill = UiBrush.Get("TextSecondary");
                 if (ModeIndicator != null)
                 {
                     ModeIndicator.Background = UiBrush.Get("TextPrimary", 0x14);
                     ModeIndicator.BorderBrush = UiBrush.Get("TextPrimary", 0x28);
                 }
-                UpdateInputIndicator(false);
+                if(!RefreshNativeManualIndicator())UpdateInputIndicator(false);
             }
         }
 
@@ -3164,6 +3364,16 @@ namespace SoulLink.Views
         private async Task ReconnectViewedAsync()
         {
             var row = _viewing;
+            if(row!=null && !RdpBackendPolicy.UsesLegacy(row.Account))
+            {
+                if(_nativeTabs.TryGetValue(row.Account.Id,out var native) && OwnsNativeTab(native) && native.Live is {} live)
+                {
+                    await live.ReconnectAsync();
+                    return;
+                }
+                LogBus.Warn("未重连现有画面",RdpBackendPolicy.ManualRequired);
+                return;
+            }
             if (row?.Console is not { } console || !_manualReconnects.Add(row)) return;
             try
             {
@@ -3216,7 +3426,11 @@ namespace SoulLink.Views
         private async void BtnLogoff_Click(object sender, RoutedEventArgs e)
         {
             var row = _viewing;
-            if (row == null || _logoffInProgress || !RdpConsole.UsesLocalSession(row.Account)) return;
+            if (row == null || _logoffInProgress) return;
+            // No native tab, including one without exact Windows evidence,
+            // can fall through to the legacy account-name lookup.
+            if(HasNativeTab(row)) { await RequestNativeViewLogoffAsync(row); return; }
+            if (!RdpConsole.UsesLocalSession(row.Account)) return;
             var target = ModuleMessaging.RdpTarget.From(row.Account);
             if (!RdpSessionOperation.IsLocalHost(target.Host) || AccountScope.IsPrimaryUser(row.Account))
             {
@@ -3242,7 +3456,7 @@ namespace SoulLink.Views
                 // 没有可确认的有效会话时，注销按钮只关闭画面，不执行 logoff。
                 CloseViewPage(row);
                 _logoffInProgress = false;
-                BtnLogoff.IsEnabled = MoreViewLogoff.IsEnabled = true;
+                RefreshViewLogoffAffordance();
                 return;
             }
 
@@ -3253,7 +3467,7 @@ namespace SoulLink.Views
             if (confirm.ShowDialog() != true)
             {
                 _logoffInProgress = false;
-                BtnLogoff.IsEnabled = MoreViewLogoff.IsEnabled = true;
+                RefreshViewLogoffAffordance();
                 return;
             }
 
@@ -3298,7 +3512,7 @@ namespace SoulLink.Views
                 if (transition != null) await transition.FadeOutAndCloseAsync();
                 _logoffInProgress = false;
                 ViewOps.IsEnabled = true;
-                BtnLogoff.IsEnabled = MoreViewLogoff.IsEnabled = true;
+                RefreshViewLogoffAffordance();
             }
 
             RebuildUserList();
@@ -3307,6 +3521,12 @@ namespace SoulLink.Views
 
         private void CloseViewPage(UserRow row)
         {
+            if(CloseNativeTab(row))
+            {
+                if(ReferenceEquals(_viewing,row))ShowConfigPage();
+                else RenderTabs();
+                return;
+            }
             try { row.Console?.SetInputMode(ConsoleInputMode.Pointer); } catch { }
             try { row.Console?.Disconnect(); } catch { }
             SetBusyVisible(false);
@@ -3393,9 +3613,13 @@ namespace SoulLink.Views
             if (matchingRows.Count > 1) return (false, "有同名账号，请指定目标账号配置。");
             var row = matchingRows.FirstOrDefault();
             if (row == null) return (false, "找不到账号「" + userName + "」的画面行");
+            if(!RdpBackendPolicy.UsesLegacy(row.Account) && (kind!=FlowRunner.SessionOpKind.Logoff || restart))
+                return (false,RdpBackendPolicy.ManualRequired);
+            var selectedBackend=row.Account.RdpBackend;
             var target = ModuleMessaging.RdpTarget.From(row.Account);
             bool Allowed() => QuickActionPlan.IsAuthorized(authorize) && _rows.Contains(row) &&
                 App.Config.Accounts.Any(account => ReferenceEquals(account, row.Account)) &&
+                row.Account.RdpBackend==selectedBackend &&
                 ModuleMessaging.RdpTarget.From(row.Account) == target && AccountScope.IsAllowed(row.Account);
 
             string configurationKey = "account:" + target.Id;
@@ -3500,6 +3724,7 @@ namespace SoulLink.Views
 
         public void DisposeConsoles()
         {
+            CloseAllNativeTabs();
             DetachRdpWindowState();
             foreach (var r in _rows) { try { r.Console?.Dispose(); } catch { } }
             _rows.Clear();
@@ -3714,7 +3939,7 @@ namespace SoulLink.Views
             string role = exitOnly ? "exit" : "toggle";
             if (spec.IsMouse)
             {
-                var hook = new LowLevelMouseHook();
+                var hook = new LowLevelMouseHook { ObserveMovement = false };
                 bool swallowUp = false;   // 按下被吞过 → 抬起也要吞，避免目标程序收到孤立抬起
                 hook.Handler = ev =>
                 {
@@ -3809,7 +4034,6 @@ namespace SoulLink.Views
         /// <summary>F11 全屏开关。本机 LL 钩子在子 HWND 持有焦点时也能收到键。</summary>
         private void ToggleFullScreen()
         {
-            if (_viewing?.Console == null) return;   // 没有正在查看的画面时不动作
             if (_isFullScreen) ExitFullScreen();
             else EnterFullScreen();
         }
@@ -3856,8 +4080,9 @@ namespace SoulLink.Views
         private void EnterFullScreen()
         {
             var win = Window.GetWindow(this);
-            var console = _viewing?.Console;
-            if (_isFullScreen || _changingFullScreenLayout || win == null || console == null) return;
+            bool nativePicture=CurrentNativePresentationView()?.ReadPictureStatus().Ready==true;
+            var console = nativePicture ? null : _viewing?.Console;
+            if (_isFullScreen || _changingFullScreenLayout || win == null || console == null && !nativePicture) return;
 
             RdpConsole[]? consoles = null;
             bool entered = false;
@@ -3907,7 +4132,7 @@ namespace SoulLink.Views
                 win.Topmost = true;
                 SoulLink.Services.WindowCorners.RemoveRounded(hwnd);
                 EnsureFullScreenMenuWatch(true);
-                if (win.IsActive && !console.RdpSurfaceHasFocus) console.ForceKeyboardFocus();
+                if (win.IsActive && console is {RdpSurfaceHasFocus:false}) console.ForceKeyboardFocus();
                 entered = true;
                 Debug("进入全屏 " + screen.Width + "x" + screen.Height);
             }
@@ -3938,6 +4163,8 @@ namespace SoulLink.Views
                 UpdateShield();
 
                 EnsureFullScreenMenuWatch(false);
+                if(ReferenceEquals(NativeViewModeMenu.PlacementTarget,BtnFullScreenNativeViewMode))NativeViewModeMenu.IsOpen=false;
+                if(_nativeScaleMenu?.PlacementTarget==BtnFullScreenNativeScale)_nativeScaleMenu.IsOpen=false;
                 SetFullScreenMenuVisibleImmediate(false);
 
                 if (_chrome != null) _chrome.ResizeBorderThickness = _preFullScreenResizeBorder;
@@ -4010,7 +4237,7 @@ namespace SoulLink.Views
 
                 // 鼠标在菜单上、正在使用下拉菜单，或用键盘操作时保持显示。
                 if (_fullScreenMenuVisible &&
-                    ((insideWidth && y >= 0 && y <= FullScreenMenuBar.ActualHeight) || FullScreenSwitchMenu.IsOpen ||
+                    ((insideWidth && y >= 0 && y <= FullScreenMenuBar.ActualHeight) || FullScreenSwitchMenu.IsOpen || NativeViewModeMenu.IsOpen || _nativeScaleMenu?.IsOpen==true ||
                      (FullScreenMenuBar.IsKeyboardFocusWithin && KeyboardFocusPresentation.Current.FromKeyboard)))
                 {
                     _fullScreenMenuHideAt = DateTime.UtcNow.AddSeconds(0.3);

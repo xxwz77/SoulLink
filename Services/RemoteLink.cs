@@ -24,7 +24,10 @@ internal static partial class RemoteLink
         int? MinBitrateKbps = null, int? MaxBitrateKbps = null, int? RelayBitrateKbps = null, string? TierLabel = null,
         string? BindingName = null, bool? CanUploadRoutes = null);
     internal enum ReviewStatus { Pending, Approved, Disabled, Rejected, Expired }
-    internal sealed record Device(string Id, string Name, bool Online, string? LanAddress = null);
+    internal sealed record Device(string Id, string Name, bool Online, string? LanAddress = null, bool CanDelete = false)
+    {
+        public string ListLabel => Name + (Online ? "" : " · 离线");
+    }
     internal sealed record Session(string Label, string User, int SessionId, bool Online, bool BgiRunning,
         string? TaskName, string? ConfigGroup, string? Screen);
     private sealed record PingReply(bool Ok, string? Service);
@@ -44,6 +47,7 @@ internal static partial class RemoteLink
         internal readonly string Token = token;
         internal readonly string BindingName = profile.BindingName ?? profile.Username;
         internal readonly CancellationTokenSource Lifetime = new();
+        internal readonly object SessionIdentity = new();
         internal readonly RemoteDeviceTunnel.CloudRelayRate CloudRate = new(profile.RelayBitrateKbps);
         internal Task? PermissionRequest;
         internal Task? PermissionFeed;
@@ -329,6 +333,36 @@ internal static partial class RemoteLink
             .ConfigureAwait(false);
         if (!reply.Ok) throw new InvalidOperationException(reply.Error ?? "无法读取设备列表。");
         return reply.Devices ?? [];
+    }
+
+    private sealed record CoopTicketReply(bool Ok, string? Ticket);
+
+    internal static async Task<string> CoopTicketAsync(string action, Guid seat, Guid commandId,
+        Guid? targetSeat, Guid? targetLease, CancellationToken ct)
+    {
+        var (_, endpoint, token) = SignedIn();
+        var (reply, status) = await RequestWithStatusAsync<CoopTicketReply>(endpoint, "coop/ticket", HttpMethod.Post, token,
+            new { action, seat, commandId, targetSeat, targetLease }, ct).ConfigureAwait(false);
+        if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            throw new HttpRequestException(status == HttpStatusCode.Forbidden
+                ? "当前账号未获联机狗粮授权。" : "请登录 SoulLink 远程账号。", null, status);
+        lock (Sync)
+        {
+            if (status != HttpStatusCode.OK || !reply.Ok || string.IsNullOrEmpty(reply.Ticket) ||
+                _activeAccount?.Token != token) throw new HttpRequestException("无法确认当前 SoulLink 账号。");
+        }
+        return reply.Ticket;
+    }
+
+    internal static async Task DeleteDeviceAsync(Device device, CancellationToken cancellationToken)
+    {
+        if (!IsIdentifier(device.Id) || device.Online || !device.CanDelete)
+            throw new InvalidOperationException("设备当前不可删除。");
+        var (_, endpoint, token) = SignedIn();
+        var (reply, status) = await RequestWithStatusAsync<BindReply>(endpoint, $"devices/{device.Id}",
+            HttpMethod.Delete, token, null, cancellationToken).ConfigureAwait(false);
+        if (status == HttpStatusCode.Conflict) throw new InvalidOperationException("设备状态已改变，请刷新列表。");
+        if (!reply.Ok) throw new InvalidOperationException("删除失败，请刷新后重试。");
     }
 
     internal static async Task<IReadOnlyList<Session>> OverviewAsync(Device device, CancellationToken cancellationToken)

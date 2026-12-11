@@ -1,0 +1,300 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using System.Windows;
+using SoulLink.Models;
+using SoulLink.Services;
+
+namespace SoulLink.Views;
+
+public partial class ConsolePage
+{
+    private sealed record NativeTab(string Key,UserRow Row,Account Account,SoulLinkNativeTarget? Target,ManualDevRdpPanel Surface)
+    {
+        internal NativeTabLiveView? Live {get;set;}
+        internal DevRdpRasterSize? Raster {get;set;}
+        internal Task<NativeAuthorizationResult>? Preparation { get; set; }
+        internal bool ManualPreparing => Preparation is { IsCompleted: false };
+        internal IDisposable? ModuleConnection { get; set; }
+        internal Task? Retirement { get; set; }
+    }
+    private readonly Dictionary<string,NativeTab> _nativeTabs=new(StringComparer.Ordinal);
+    private IManualDevRdpProvider? _nativeTabProvider;
+    private IVerifiedNativeTabPresentation? _verifiedNativePresentation;
+    private static readonly NativeTabFence _verifiedNativeFence=new();
+
+    private DevRdpRasterSize? ConfiguredRaster(Account a)=>DevRdpRasterSize.Explicit(a.RdpWidth,a.RdpHeight);
+    private bool TryReadVerifiedTarget(Account account,SoulLinkNativeTarget? target,bool automatic,
+        out SoulLinkNativeTarget? exact,out DevRdpRasterSize size)
+    {
+        exact=null;size=default;
+        if((!App.IsMainUiQaFixture && _normalDevRdpEnrollment==null && !BoundDevA3.IsInstalledAcceptanceHost) ||
+            _verifiedNativePresentation==null || target==null || ExactNativeTabTarget(target) is not {} allowed ||
+            ConfiguredRaster(account) is not {} configured)return false;
+        try
+        {
+            var approval=automatic && _normalDevRdpEnrollment is {} native?
+                native.ReadStartupApproval(allowed.Target):automatic && App.IsNativeStartupQaFixture
+                ?ReadSavedStartupApproval(allowed.Target):_verifiedNativePresentation.ReadApproval(allowed.Target);
+            if(approval==null || !approval.ValidFor(allowed.Target) || approval.Requested!=configured ||
+                automatic && !approval.PermitUnattended)return false;
+            exact=allowed.Target;size=configured;return true;
+        }
+        catch(Exception){return false;}
+    }
+
+    internal NativeTabStatus? ReadVerifiedNativeTabStatus(string accountId) =>
+        Dispatcher.CheckAccess() && _nativeTabs.TryGetValue(accountId,out var tab) && OwnsNativeTab(tab)
+            ? tab.Live?.ReadStatus() : null;
+
+    private bool HasNativeTab(UserRow? row)=>
+        row!=null && _nativeTabs.TryGetValue(row.Account.Id,out var tab) && ReferenceEquals(tab.Row,row);
+
+    private bool OwnsNativeTab(NativeTab tab)=>
+        !Dispatcher.HasShutdownStarted && _nativeTabs.TryGetValue(tab.Key,out var selected) &&
+        ReferenceEquals(selected,tab) && _rows.Contains(tab.Row) && ReferenceEquals(tab.Row.Account,tab.Account) &&
+        tab.Account.RdpBackend==RdpClientBackend.SoulLink &&
+        tab.Target==ManualDevTarget(tab.Account);
+
+    private bool CloseNativeTab(UserRow row)
+    {
+        var tab=_nativeTabs.Values.FirstOrDefault(t=>ReferenceEquals(t.Row,row));
+        if(tab==null)return false;
+        ReleaseNativeTab(tab);
+        return true;
+    }
+
+    private void ReleaseNativeTab(NativeTab tab) => _ = RetireNativeTabAsync(tab);
+
+    private Task RetireNativeTabAsync(NativeTab tab)
+    {
+        if (!Dispatcher.CheckAccess())
+            return Dispatcher.InvokeAsync(() => RetireNativeTabAsync(tab)).Task.Unwrap();
+        return tab.Retirement ??= DrainNativeTabAsync(tab);
+    }
+
+    private async Task DrainNativeTabAsync(NativeTab tab)
+    {
+        if (tab.Live is {} live)
+        {
+            PublishRdpViewStatus(tab.Row);
+            RdpViewStatus.DetachNative(tab.Key, live.ReadConnectionStatus);
+        }
+        if (ReferenceEquals(_nativeTabs.GetValueOrDefault(tab.Key), tab)) _nativeTabs.Remove(tab.Key);
+        _normalDevRdpEnrollment?.ClearManual(tab.Key);
+        NativeRdpTabHost.Children.Remove(tab.Surface);
+        if(tab.Row.Console is not {IsConnected:true} and not {IsRdpConnecting:true})
+            _openedIds.Remove(tab.Key);
+        try
+        {
+            await tab.Surface.RetireAsync();
+            if (tab.Preparation is { } preparation) await preparation;
+        }
+        finally { tab.ModuleConnection?.Dispose(); }
+    }
+
+    private Task CloseNativeTabsForQaExitAsync() =>
+        Task.WhenAll(_nativeTabs.Values.ToArray().Select(RetireNativeTabAsync));
+
+    private void CloseInvalidNativeTabs()
+    {
+        foreach(var tab in _nativeTabs.Values.ToArray())
+        {
+            if(OwnsNativeTab(tab))continue;
+            ReleaseNativeTab(tab);
+            if(ReferenceEquals(_viewing,tab.Row))
+            {
+                _viewing=null;
+                ViewPage.Visibility=Visibility.Collapsed;
+                ConfigPage.Visibility=Visibility.Visible;
+                ViewOps.Visibility=Visibility.Collapsed;
+            }
+        }
+    }
+
+    internal void OnMainWindowClosed()
+    {
+        CloseRemoteViewportMask();
+        _closedForNativeStartup=true;
+        _nativeStartupWait?.Cancel();
+        CloseAllNativeTabs();
+    }
+
+    private void CloseAllNativeTabs()
+    {
+        foreach(var tab in _nativeTabs.Values.ToArray())ReleaseNativeTab(tab);
+    }
+
+    private bool ShowSelectedNativeViewport()
+    {
+        foreach(var tab in _nativeTabs.Values)
+        {
+            BindNativeViewport(tab);
+
+        }
+        bool native=HasNativeTab(_viewing);
+        NativeRdpTabHost.Visibility=_nativeTabs.Count>0?Visibility.Visible:Visibility.Collapsed;
+        ApplyLayout();
+        BtnFullScreen.IsEnabled=!native || CurrentNativePresentationView()?.ReadPresentation()!=null;
+        RefreshNativePresentationToolbar();
+        BtnReconnect.IsEnabled=!native || _viewing!=null &&
+            _nativeTabs.TryGetValue(_viewing.Account.Id,out var liveTab) && liveTab.Live!=null;
+        RefreshViewportAspect();
+        return native;
+    }
+
+    private void ActivateNativeTab(UserRow row)
+    {
+        foreach(var other in _rows)other.Console?.SetForegroundActive(false);
+        _focusTile=null;
+        _viewing=row;
+        _showGeneralSettings=false;
+        _openedIds.Add(row.Account.Id);
+        SetBusyVisible(false);
+        ConfigPage.Visibility=Visibility.Collapsed;
+        ViewPage.Visibility=Visibility.Visible;
+        ViewOps.Visibility=Visibility.Visible;
+        SetShieldReleased(false);
+        SyncNativeVisibility();
+        RenderTabs();
+    }
+
+    private async Task OpenNativeTabAsync(UserRow row,bool automatic=false,bool startupPrepared=false,bool revealStartup=false)
+    {
+        CloseInvalidNativeTabs();
+        if (!_isMainQaView && !App.IsNativeStartupQaFixture && _normalDevRdpEnrollment == null)
+        {
+            if (automatic) PublishManualRequiredForAuto(row);
+            else _manualDevRdp.ShowUnavailable(NativeRdpUnavailableReason());
+            return;
+        }
+        var module = _nativeRdpModule;
+        var account=row.Account;
+        bool LegacyOccupied()=>row.Console is { IsConnected:true } or { IsRdpConnecting:true };
+        if(LegacyOccupied())
+        {
+            if(automatic){PublishManualRequiredForAuto(row);return;}
+            _manualDevRdp.ShowUnavailable(ManualDevBlockedMessage);
+            LogBus.Warn("未抢占原画面",ManualDevBlockedMessage);
+            return;
+        }
+        if(_nativeTabs.TryGetValue(account.Id,out var opened))
+        {
+            if(NativePictureOpenGuard.Reuse(automatic,
+                _normalDevRdpEnrollment==null || opened.ManualPreparing || opened.Live?.IsOpeningOrConnected==true,
+                ()=>{
+                    ActivateNativeTab(row);
+                    if(_normalDevRdpEnrollment==null)opened.Live?.RequestManualOpen();
+                }))return;
+            ReleaseNativeTab(opened);
+        }
+
+        var target=ManualDevTarget(account);
+        if(automatic && !startupPrepared && _normalDevRdpEnrollment is {} trust && target!=null && ExactNativeTabTarget(target) is {} scope)
+        {
+            await trust.RestoreAsync(scope.Target);
+            if(!_rows.Contains(row) || !ReferenceEquals(row.Account,account) || LegacyOccupied() ||
+                ManualDevTarget(account)!=target)return;
+            if(_nativeTabs.TryGetValue(account.Id,out var raced))
+            {
+                // Manual Open may already own the account while startup awaits the saved record.
+                if(OwnsNativeTab(raced))NativePictureOpenGuard.Reuse(automatic,true,()=>ActivateNativeTab(row));
+                return;
+            }
+        }
+        bool verified=TryReadVerifiedTarget(account,target,automatic,out var managed,out var size);
+        if(automatic && (!verified || !OpensAutomatically(account.Id) || ManualAgentMode.Enabled))
+        {
+            PublishManualRequiredForAuto(row);return;
+        }
+        var surface=new ManualDevRdpPanel(_nativeTabProvider,null,true);
+        surface.Bind(target,true);
+        surface.SelectManual(true);
+        var tab=new NativeTab(account.Id,row,account,target,surface);
+        if (module != null && (!ReferenceEquals(module, SoulLinkRdpModule.Active) ||
+            (tab.ModuleConnection = module.RegisterConnection(() => RetireNativeTabAsync(tab))) == null))
+            return;
+        _nativeTabs.Add(account.Id,tab);
+        NativeRdpTabHost.Children.Add(surface);
+        NativeManualPointerGesture.BindTileSelection(surface,
+            () => CurrentLayoutMode != ConsoleLayoutMode.Single && !ReferenceEquals(_viewing, row) && OwnsNativeTab(tab) &&
+                tab.Live?.IsPointerOverConnectionCommands != true,
+            () => ActivateNativeTab(row));
+        if(!automatic || revealStartup)ActivateNativeTab(row);
+        else _openedIds.Add(account.Id);
+        if(target is not {} exact || !ManualDevRdpPanel.Eligible(exact))
+        {
+            tab.ModuleConnection?.Dispose();
+            surface.ShowUnavailable("当前账号连接设置无效，或不在此客户端支持的本机会话范围内。请检查地址、端口和登录名。");
+            return;
+        }
+
+        bool StillOwns()=>OwnsNativeTab(tab) && !LegacyOccupied();
+        NativeAuthorizationResult reason=NativeAuthorizationResult.Unavailable;
+        if(!automatic && _normalDevRdpEnrollment is {} authority && ExactNativeTabTarget(exact) is {} permitted)
+        {
+            surface.ShowUnavailable("正在核实该账号的本机 Windows RDP 监听器。");
+            tab.Preparation = authority.PrepareManualAsync(permitted.Target, () => Ui(StillOwns));
+            reason = await tab.Preparation;
+            if(!StillOwns())return;
+            verified=reason==NativeAuthorizationResult.Ready && TryReadVerifiedTarget(account,target,false,out managed,out size);
+        }
+        if(verified && managed!=null)
+        {
+            bool RasterCurrent()=>StillOwns() && ConfiguredRaster(account)==size;
+            bool AutoAllowed()=>OpensAutomatically(account.Id) && !ManualAgentMode.Enabled;
+            surface.ShowAcceptance(exact,current=>tab.Live=new NativeTabLiveView(
+                _verifiedNativePresentation!,_verifiedNativeFence,managed,current,
+                ()=>Dispatcher.CheckAccess()?AutoAllowed():Dispatcher.Invoke(AutoAllowed,
+                    System.Windows.Threading.DispatcherPriority.Send,System.Threading.CancellationToken.None,TimeSpan.FromSeconds(2)),
+                automatic?NativeTabIntent.Auto:NativeTabIntent.Manual,
+
+                _normalDevRdpEnrollment is not {} native?null:
+                    ()=>native.PrepareManualAsync(managed,()=>Ui(RasterCurrent)),
+                () =>
+                {
+                    RefreshNativePresentationToolbar();
+                    RefreshNativeScaleControls(HasNativeTab(_viewing));
+                    OnRemoteMaskPresentationChanged(tab.Row);
+                    if (ReferenceEquals(tab.Row, _viewing)) RefreshInputIndicator();
+                },()=>
+                {
+                    OnNativePictureOrLogoffChanged(tab.Row);
+                    RefreshNativeGraphicsCurrent(account);
+                },
+                ()=>_isFullScreen && App.Config.Settings.RdpKeepPictureInFullScreen,
+                ()=>account.RdpInputIdleSeconds,()=>!account.RdpHideConnectionInfo,()=>account.RdpBgiIdleSeconds,
+                frontendOnly=>ReadAutomaticMaskStyle(account,frontendOnly),()=>account.RdpInitialRenderMode,
+                ()=>row.Console?.InputMode==SoulLink.Controls.ConsoleInputMode.FreeLook,
+                sessionId=>RelayClient.FindLiveForAccount(account, sessionId, out _)),RasterCurrent);
+            if (tab.Live is {} live)
+            {
+                RdpViewStatus.AttachNative(tab.Key, live.ReadConnectionStatus);
+                live.TilePresentationModeButton.Tag = tab;
+                live.TilePresentationModeButton.Click += BtnNativeViewMode_Click;
+                BindTileScaleButton(live.TileScaleButton, row);
+                BindRemoteMaskButton(live.TileMaskButton, row);
+                BindConnectionTakeover(tab, live);
+            }
+            if(automatic)RenderTabs();
+            SyncNativeVisibility();
+            return;
+        }
+        if(_normalDevRdpEnrollment!=null && ExactNativeTabTarget(exact)!=null)
+        {
+            string message=reason switch
+            {
+                NativeAuthorizationResult.ListenerUnavailable=>"无法核验本机 Windows RDP 监听器及其证书。请检查 Windows 远程桌面设置。",
+                NativeAuthorizationResult.BindingUnavailable=>"无法读取或保存此账号的本机连接记录。请检查 SoulLink 配置目录。",
+                _=>"无法使用此账号的连接配置。请检查登录名、已保存密码和画面尺寸。"
+            };
+            LogBus.Warn("SoulLink RDP 未连接",message);
+            surface.ShowUnavailable(message);
+            tab.ModuleConnection?.Dispose();
+            return;
+        }
+        await surface.OpenExplicitAsync(exact,StillOwns,LegacyOccupied);
+        if (module != null) tab.ModuleConnection?.Dispose();
+    }
+}

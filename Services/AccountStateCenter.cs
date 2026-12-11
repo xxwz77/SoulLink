@@ -20,6 +20,8 @@ namespace SoulLink.Services
         internal sealed record DogfoodTotal(DateTime Day, long Exp, long Mora);
         internal volatile DogfoodTotal? CollectedDogfood;
         internal volatile DogfoodTotal? CollectedBusinessDogfood;
+        internal sealed record DogfoodModeTotals(DateTime Day, long SoloExp, long SoloMora, long CoopExp, long CoopMora);
+        internal volatile DogfoodModeTotals? BusinessDogfoodByMode;
         /// <summary>Windows 用户名。</summary>
         public string UserName = "";
         /// <summary>显示名（昵称）。</summary>
@@ -641,7 +643,11 @@ namespace SoulLink.Services
                 {
                     totals.TryGetValue(st.RunRecordAccount, out var sum);
                     if (calendarCurrent) st.CollectedDogfood = new AccountState.DogfoodTotal(calendarDay, sum.CalendarExp, sum.CalendarMora);
-                    if (businessCurrent) st.CollectedBusinessDogfood = new AccountState.DogfoodTotal(businessDay, sum.BusinessExp, sum.BusinessMora);
+                    if (businessCurrent)
+                    {
+                        st.CollectedBusinessDogfood = new AccountState.DogfoodTotal(businessDay, sum.BusinessExp, sum.BusinessMora);
+                        st.BusinessDogfoodByMode = new(businessDay, sum.SoloExp, sum.SoloMora, sum.CoopExp, sum.CoopMora);
+                    }
                 }
             }
             catch (Exception ex) { App.AppendErrorLog("DogfoodTotals", ex); }

@@ -233,8 +233,7 @@ namespace SoulLink.Services
             if (pid <= 0) return true;   // 手动代理：无 PID 可查，只信 IsConnected
             try
             {
-                using var p = Process.GetProcessById(pid);
-                return !p.HasExited && p.SessionId == SessionId;
+                return BgiProcessProbe.IsLiveInSession(pid, SessionId);
             }
             catch { return false; }
         }
@@ -254,9 +253,7 @@ namespace SoulLink.Services
                 // Inspect the existing asynchronous handle without reading or sending a command.
                 if (!PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero))
                     return false;
-                using var process = Process.GetProcessById(pid);
-                return !process.HasExited && process.SessionId == SessionId &&
-                    (started == default || process.StartTime.ToUniversalTime() == started);
+                return BgiProcessProbe.IsLiveInSession(pid, SessionId, started.Ticks);
             }
             catch (System.ComponentModel.Win32Exception error) when (error.NativeErrorCode == 5)
             {
@@ -431,8 +428,10 @@ namespace SoulLink.Services
             {
                 agent = AgentSync.ScheduledAgentPath;
                 minimum = AgentSync.ScheduledAgentMinimum;
-                if (!EngineComponentVersions.MeetsMinimum(EngineComponentVersions.Read(agent, EngineComponentVersions.AgentFile), minimum))
-                    return (false, "计划任务投送缺少可用的 SoulLink.Agent.exe。请使用完整包修复安装，再重新投送。");
+                if (EngineComponentVersions.Read(agent, EngineComponentVersions.AgentFile) is not { } installed)
+                    return (false, "计划任务代理 SoulLink.Agent.exe 缺失或文件身份无法校验。请使用完整包修复安装，再重新投送。");
+                if (minimum != null && installed < minimum)
+                    return (false, $"计划任务代理版本 {installed.ToString(3)} 低于最低要求 {minimum.ToString(3)}。请使用完整包更新后重新投送。");
             }
             else
             {

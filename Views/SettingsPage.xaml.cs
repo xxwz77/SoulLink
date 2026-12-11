@@ -1076,31 +1076,8 @@ namespace SoulLink.Views
                                           StringComparison.OrdinalIgnoreCase)) { idx = i; break; }
                 AutoStartUserCombo.SelectedIndex = idx;
 
-                // ② 自动连接的 RDP 用户（多选）
-                AutoConnectList.Children.Clear();
-                var selected = App.Config.Settings.AutoConnectAccountIds ?? new List<string>();
-                if (AccountScope.Accounts(App.Config).Count == 0)
-                {
-                    AutoConnectList.Children.Add(new TextBlock
-                    {
-                        Text = "尚未配置任何 RDP 账号",
-                        Style = (Style)FindResource("Caption")
-                    });
-                }
-                foreach (var a in AccountScope.Accounts(App.Config))
-                {
-                    var cb = new CheckBox
-                    {
-                        Content = a.Caption + "（" + a.UserName + "）",
-                        Tag = a.Id,
-                        Style = (Style)FindResource("GlassCheckBox"),
-                        Margin = new Thickness(0, 2, 0, 2),
-                        IsChecked = selected.Contains(a.Id)
-                    };
-                    cb.Checked += AutoConnectItem_Changed;
-                    cb.Unchecked += AutoConnectItem_Changed;
-                    AutoConnectList.Children.Add(cb);
-                }
+                // ② 逐个显示所选意图与当前能力，勾选不等于能连接。
+                RefreshStartupRdpRows();
 
                 // ③ 状态回显
                 bool on = AutoStart.IsEnabled();
@@ -1113,51 +1090,89 @@ namespace SoulLink.Views
                 }
                 else AutoStartStatus.Text = "计划任务：未开启（登录时不会自动启动）";
 
-                UpdateAutoConnectHint();
                 await Task.CompletedTask;
             }
             catch (Exception ex) { AutoStartStatus.Text = "读取自启状态失败：" + ex.Message; }
         }
 
-        /// <summary>
-        /// 只更新"启动后自动连接"这一块的提示。
-        /// ★ 原来是写进 AutoStartStatus 的，导致"开机自启"状态栏里
-        ///   混着自动连接的信息，用户容易以为按钮也在管自动连接。
-        ///   现在两块彻底独立：
-        ///     · AutoStartStatus  —— 只描述计划任务（开/关、启动账户）
-        ///     · AutoConnectStatus —— 只描述勾选了几个账号
-        /// </summary>
-        private void UpdateAutoConnectHint()
+        private StartupRdpRows? _startupRdpRows;
+        private long _startupRdpRender;
+        private readonly Dictionary<string,NativeAuthorizationResult> _startupNativeFeedback=new(StringComparer.Ordinal);
+        private readonly Dictionary<string,long> _startupNativeEvent=new(StringComparer.Ordinal);
+
+        private async void RefreshStartupRdpRows()
         {
+            long paint=++_startupRdpRender;
             try
             {
-                int n = 0;
-                foreach (var c in AutoConnectList.Children)
-                    if (c is CheckBox cb && cb.IsChecked == true) n++;
-
-                if (AutoConnectStatus == null) return;   // 兼容旧 XAML
-                AutoConnectStatus.Text = n > 0
-                    ? ("已选 " + n + " 个账号：程序启动后会自动连接并投送通道。")
-                    : "未选择账号：程序启动后不会自动连接。";
+                var console=(Application.Current?.MainWindow as MainWindow)?.ConsoleView;
+                var accounts=AccountScope.Accounts(App.Config).ToArray();
+                if(console!=null)
+                    await Task.WhenAll(accounts.Where(a=>a.RdpBackend==RdpClientBackend.SoulLink)
+                        .Select(console.RestoreNativeStartupTrustAsync));
+                if(paint!=_startupRdpRender || Dispatcher.HasShutdownStarted)return;
+                var requested=(App.Config.Settings.AutoConnectAccountIds??new List<string>()).ToHashSet(StringComparer.Ordinal);
+                _startupRdpRows??=new StartupRdpRows(AutoConnectList,AutoConnectStatus,ChangeAutoConnectIntent,
+                    id=>{
+                        if(Application.Current?.MainWindow is not MainWindow window)return;
+                        window.NavigateTo("console");
+                        window.ConsoleView.ShowAccountSettingsForManualRdp(id);
+                    });
+                _startupRdpRows.Bind(AccountScope.Accounts(App.Config).Select(account=>
+                {
+                    bool native=account.RdpBackend==RdpClientBackend.SoulLink;
+                    bool auth=native && console?.HasSavedNativeStartupTrust(account)==true;
+                    bool configured=requested.Contains(account.Id);
+                    var status=StartupRdpStatus.Classify(native,RdpBackendPolicy.UsesLegacy(account),
+                        RdpConsole.UsesLocalSession(account),ManualAgentMode.Enabled,account.RdpBackend==RdpClientBackend.FreeRdp,
+                        RdpConsole.FreeRdpAvailableFor(account),auth);
+                    if(native && configured && !auth && console?.NativeStartupNeedsOptIn(account)==true)
+                        status=StartupRdpAvailability.SoulLinkExplicitOptIn;
+                    else if(native && configured && _startupNativeFeedback.TryGetValue(account.Id,out var outcome) &&
+                        outcome==NativeAuthorizationResult.PeerChanged)status=StartupRdpAvailability.SoulLinkRecheck;
+                    return new StartupRdpItem(account.Id,account.Caption+"（"+account.UserName+"）",status,
+                        StartupRdpStatus.DisplaySelected(configured,native,auth),native && configured && !auth);
+                }).ToArray());
             }
-            catch { }
+            catch(Exception){ } // previewing saved authorization never initiates a connection
         }
 
-        private void AutoConnectItem_Changed(object sender, RoutedEventArgs e)
+        private void ChangeAutoConnectIntent(string id,bool selected)
         {
-            if (_loading) return;
-            try
+            if(!_loading)_=ChangeAutoConnectIntentAsync(id,selected);
+        }
+
+        internal async Task<NativeAuthorizationResult?> ChangeAutoConnectIntentAsync(string id,bool selected)
+        {
+            var matches=AccountScope.Accounts(App.Config).Where(a=>string.Equals(a.Id,id,StringComparison.Ordinal)).Take(2).ToArray();
+            if(matches.Length!=1)return null;
+            var account=matches[0];
+            var console=(Application.Current?.MainWindow as MainWindow)?.ConsoleView;
+            var ids=new List<string>(App.Config.Settings.AutoConnectAccountIds??new List<string>());
+            // Prior raw preference survives import/rebinding and is never proof of native consent.
+            bool present=ids.Contains(id,StringComparer.Ordinal);
+            if(present!=selected)
             {
-                var ids = new List<string>();
-                foreach (var c in AutoConnectList.Children)
-                    if (c is CheckBox cb && cb.IsChecked == true && cb.Tag is string id)
-                        ids.Add(id);
-                App.Config.Settings.AutoConnectAccountIds = ids;
+                if(selected)ids.Add(id);else ids.RemoveAll(value=>string.Equals(value,id,StringComparison.Ordinal));
+                App.Config.Settings.AutoConnectAccountIds=ids;
                 ConfigStore.Save(App.Config);
-                UpdateAutoConnectHint();
             }
-            catch { }
+            if(account.RdpBackend!=RdpClientBackend.SoulLink || console==null)
+            {
+                console?.RefreshAccountAutoConnectCheck();
+                RefreshStartupRdpRows();
+                return null;
+            }
+            long sequence=++_startupRdpRender;
+            _startupNativeEvent[id]=sequence;
+            var result=await console.SetNativeStartupIntentFromUserAsync(account,selected);
+            if(!_startupNativeEvent.TryGetValue(id,out long still) || still!=sequence)return null;
+            _startupNativeFeedback[id]=result;
+            console.RefreshAccountAutoConnectCheck();
+            RefreshStartupRdpRows();
+            return result;
         }
+
 
         private async void AutoStart_Click(object sender, RoutedEventArgs e)
         {

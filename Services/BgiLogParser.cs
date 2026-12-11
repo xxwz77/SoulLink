@@ -39,8 +39,106 @@ namespace SoulLink.Services
     internal readonly record struct BgiCharacterEvent(long TsMs, string SrcFile, BgiCharacterEventKind Kind,
         string Character, string Message);
 
+    internal enum BgiCoopRosterPhase { Observed, KickRequested, KickConfirmed }
+    internal readonly record struct BgiCoopRoster(Guid Ride, long Sequence, BgiCoopRosterPhase Phase,
+        int Target, string Host, string? Player2, string? Player3, string? Player4);
+    internal readonly record struct BgiCoopRosterEvent(BgiCoopRoster Roster, DateTimeOffset ObservedAt, string SourceFile, string RawId);
+    internal readonly record struct BgiCoopOutcome(Guid Ride, Guid Execution, long Sequence, string Outcome, string Reason, string HostUid);
+    internal readonly record struct BgiCoopOutcomeEvent(BgiCoopOutcome Result, DateTimeOffset ObservedAt, string SourceFile, string RawId);
+
     internal static class BgiLogParser
     {
+        internal const string CoopRosterAnchor = "coop_roster_v1";
+        internal const string CoopOutcomeAnchor = "coop_outcome_v1";
+        internal const string GuestReadyAnchor = "coop_guest_ready_v1";
+
+        internal static bool TryCoopOutcome(string line, out BgiCoopOutcome outcome)
+        {
+            outcome = default;
+            const string prefix = "[SoulLink-Coop-Outcome/1] ";
+            if (!line.Contains(prefix, StringComparison.Ordinal)) return false;
+            var body = Body(line).AsSpan();
+            if (body.Length > 160 || !body.StartsWith(prefix, StringComparison.Ordinal)) return false;
+            var payload = body[prefix.Length..];
+            Span<Range> fields = stackalloc Range[7];
+            if (payload.Split(fields, ' ') != 6 ||
+                !Guid.TryParseExact(payload[fields[0]], "N", out var ride) || ride == Guid.Empty ||
+                !Guid.TryParseExact(payload[fields[1]], "N", out var execution) || execution == Guid.Empty ||
+                !long.TryParse(payload[fields[2]], NumberStyles.None, CultureInfo.InvariantCulture, out long sequence) ||
+                sequence is < 1 or > 10000) return false;
+            var state = payload[fields[3]];
+            var reason = payload[fields[4]];
+            if (state switch
+            {
+                "succeeded" => reason is not "group-completed",
+                "failed" => reason is not ("script-failed" or "join-timeout" or "readiness-timeout" or
+                    "roster-unverified" or "release-unverified" or "required-route-missing"),
+                _ => true
+            }) return false;
+
+            var uid = payload[fields[5]];
+            if (uid.Length is < 9 or > 10 || uid[0] == '0' ||
+                !ulong.TryParse(uid, NumberStyles.None, CultureInfo.InvariantCulture, out _)) return false;
+            outcome = new(ride, execution, sequence, state.ToString(), reason.ToString(), uid.ToString());
+            return true;
+        }
+
+        internal static bool TryGuestReady(string line, out Guid ride, out string uid)
+        {
+            ride = default;
+            uid = "";
+            const string prefix = "[SoulLink-Guest/1] ";
+            if (!line.Contains(prefix, StringComparison.Ordinal)) return false;
+            var body = Body(line);
+            if (!body.StartsWith(prefix, StringComparison.Ordinal)) return false;
+            var fields = body[prefix.Length..].Split(' ');
+            if (fields.Length != 3 || fields[2] != "ready" || !Guid.TryParseExact(fields[0], "N", out ride) ||
+                ride == Guid.Empty || fields[1].Length is < 9 or > 10 || fields[1][0] == '0' ||
+                !System.Linq.Enumerable.All(fields[1], char.IsAsciiDigit)) return false;
+            uid = fields[1];
+            return true;
+        }
+        private const string CoopRosterPrefix = "[SoulLink-Coop/1] ";
+
+        internal static bool TryCoopRoster(string line, out BgiCoopRoster roster)
+        {
+            roster = default;
+            if (!line.Contains(CoopRosterPrefix, StringComparison.Ordinal)) return false;
+            var body = Body(line).AsSpan();
+            if (body.Length > 153 || !body.StartsWith(CoopRosterPrefix, StringComparison.Ordinal)) return false;
+            var payload = body[CoopRosterPrefix.Length..];
+            Span<Range> fields = stackalloc Range[9];
+            if (payload.Split(fields, ' ') != 8 ||
+                !Guid.TryParseExact(payload[fields[0]], "N", out var ride) || ride == Guid.Empty ||
+                !long.TryParse(payload[fields[1]], NumberStyles.None, CultureInfo.InvariantCulture, out var sequence) ||
+                sequence is < 1 or > 10000) return false;
+            var phase = payload[fields[2]] switch
+            {
+                "roster" => BgiCoopRosterPhase.Observed,
+                "kick" => BgiCoopRosterPhase.KickRequested,
+                "left" => BgiCoopRosterPhase.KickConfirmed,
+                _ => (BgiCoopRosterPhase)(-1)
+            };
+            if (!Enum.IsDefined(phase) || !int.TryParse(payload[fields[3]], NumberStyles.None,
+                    CultureInfo.InvariantCulture, out var target) ||
+                (phase == BgiCoopRosterPhase.Observed ? target != 0 : target is < 2 or > 4)) return false;
+
+            Span<ulong> identifiers = stackalloc ulong[4];
+            for (int i = 0; i < identifiers.Length; i++)
+            {
+                var field = payload[fields[i + 4]];
+                if (i != 0 && field.SequenceEqual("-")) continue;
+                if (field.Length is < 8 or > 10 || field[0] == '0' ||
+                    !ulong.TryParse(field, NumberStyles.None, CultureInfo.InvariantCulture, out var uid) ||
+                    identifiers[..i].Contains(uid)) return false;
+                identifiers[i] = uid;
+            }
+            roster = new(ride, sequence, phase, target, payload[fields[4]].ToString(),
+                identifiers[1] == 0 ? null : payload[fields[5]].ToString(),
+                identifiers[2] == 0 ? null : payload[fields[6]].ToString(),
+                identifiers[3] == 0 ? null : payload[fields[7]].ToString());
+            return true;
+        }
         internal const string Investigation = "调查";
         internal const string UnconfirmedTeleportRetry = "路线日志未确认传送重试结果";
         internal const string HotkeyInterruption = "停止快捷键中断";
@@ -78,6 +176,7 @@ namespace SoulLink.Services
             private BgiLogIssues _headerIssue;
             private Match _lastTimestamp = Match.Empty;
             private DateTime _interruptedAt;
+            private bool _expectScriptMessage;
 
             internal void Reset()
             {
@@ -85,6 +184,7 @@ namespace SoulLink.Services
                 _headerIssue = BgiLogIssues.None;
                 _lastTimestamp = Match.Empty;
                 _interruptedAt = default;
+                _expectScriptMessage = false;
             }
 
             internal void Observe(ref BgiLogBatchLine line, DateTime now, DateTime? fileDay)
@@ -94,11 +194,17 @@ namespace SoulLink.Services
                 var text = raw.TrimStart();
                 var issues = FindIssues(raw);
                 var timestamp = line.Timestamp;
+                bool scriptBody = !timestamp.Success && _expectScriptMessage && text.TrimEnd().Length != 0;
                 if (timestamp.Success)
                 {
                     _lastTimestamp = timestamp;
                     text = raw[timestamp.Length..].TrimStart();
+                    _expectScriptMessage = text.TrimEnd().EndsWith("BetterGenshinImpact.Core.Script.Dependence.Log", StringComparison.Ordinal);
                 }
+                else if (text.TrimEnd().Length != 0) _expectScriptMessage = false;
+                if ((timestamp.Success || scriptBody) && TryCoopRoster(raw, out var roster)) line.CoopRoster = roster;
+                if ((timestamp.Success || scriptBody) && TryCoopOutcome(raw, out var outcome)) line.CoopOutcome = outcome;
+                if (timestamp.Success || scriptBody) line.GuestReady = TryGuestReady(raw, out _, out _);
 
                 if (_interruption.Length > 0 && _interruptedGroup.Length == 0 && _interruptedAt != default
                     && timestamp.Success && TryWallTime(timestamp, now, fileDay, out var at)
@@ -615,6 +721,9 @@ namespace SoulLink.Services
         internal Match Pick => _pick ??= BgiLogParser.Pick.Match(Text);
         internal BgiLogIssues Issues { get; set; }
         internal BgiGroupEvent? GroupEvent { get; set; }
+        internal BgiCoopRoster? CoopRoster { get; set; }
+        internal BgiCoopOutcome? CoopOutcome { get; set; }
+        internal bool GuestReady { get; set; }
         internal bool IsInterruptionSignal { get; set; }
         internal bool IsInterruptionCleanup { get; set; }
         internal string? InterruptionDetail { get; set; }

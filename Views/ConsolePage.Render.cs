@@ -22,6 +22,15 @@ public partial class ConsolePage
 
     internal Task PrepareRdpForBgiAsync(Relay.SessionExplorer.Binding binding, CancellationToken ct)
     {
+        foreach(var tab in _nativeTabs.Values)
+        {
+            if(!OwnsNativeTab(tab) || tab.Live is not {} live ||
+                live.ReadPresentation() is not {Requested:DevGraphicsMode.RemotePause} ||
+                live.ReadNativeLogoffOwner() is not {} owner || owner.Windows.Id!=binding.SessionId ||
+                owner.Windows.OwnerSid!=binding.OwnerSid || owner.Windows.LogonTime!=binding.LogonTime) continue;
+            // Retain the last local frame, but revoke the wire request before launching BetterGI.
+            live.SetPresentation(DevGraphicsMode.Hidden);
+        }
         var matches = _rows.Where(row => row.Console is { UsesFreeRdp: true, IsConnected: true } console &&
             console.CurrentSessionId == binding.SessionId && console.MatchesConnectedTarget(row.Account)).Take(2).ToArray();
         if (matches.Length != 1 || Relay.SessionExplorer.Inspect(binding.SessionId) != binding ||
@@ -39,6 +48,7 @@ public partial class ConsolePage
             return;
         }
 
+        RefreshSoulLinkRdpModule();
         if (!ReferenceEquals(_freeRdpAdapterProbeFeature, ExperimentalModule.RenderFeature)) StartFreeRdpAdapterProbe(null);
         LoadFreeRdpSettings(_editing?.Account);
         RefreshFreeRdpViewOps();
@@ -50,10 +60,24 @@ public partial class ConsolePage
         _loadingConfig = true;
         try
         {
+            RefreshSoulLinkNativeEntry(account);
+            RefreshAccountAutoConnectCheck();
+            RefreshNativeAccountVideoSettings(account);
+            bool devChoice = ShowManualRdpChoice(account) || account?.RdpBackend==RdpClientBackend.SoulLink;
+            var manualTarget=ManualDevTarget(account);
+            _manualDevRdp?.Bind(manualTarget,devChoice);
+            _manualDevRdp?.SelectManual(account?.RdpBackend==RdpClientBackend.SoulLink);
+            SoulLinkRdpBackendOption.Visibility=devChoice?Visibility.Visible:Visibility.Collapsed;
+            SoulLinkRdpBackendOption.IsEnabled=_isMainQaView || (_normalDevRdpEnrollment != null &&
+                manualTarget != null && ExactNativeTabTarget(manualTarget) != null);
+            SoulLinkRdpBackendOption.ToolTip = SoulLinkRdpBackendOption.IsEnabled ? null :
+                _normalDevRdpEnrollment == null ? NativeRdpUnavailableReason() : "当前模块仅支持核验后的本机 A2、A3 回环配置。";
             bool eligible = RdpConsole.FreeRdpEligibleFor(account);
             var renderFeature = eligible ? ExperimentalModule.RenderFeature : null;
             bool available = renderFeature != null;
-            RdpClientConfigPanel.Visibility = eligible ? Visibility.Visible : Visibility.Collapsed;
+            RdpClientConfigPanel.Visibility = eligible || devChoice ? Visibility.Visible : Visibility.Collapsed;
+            RdpClientDetailsPanel.Visibility = RdpClientConfigPanel.Visibility;
+            RdpAutoModeSettings.Visibility = CanEditRdpAutoMode(account) ? Visibility.Visible : Visibility.Collapsed;
             FreeRdpBackendOption.IsEnabled = available;
             FreeRdpModuleHint.Visibility = eligible && !available ? Visibility.Visible : Visibility.Collapsed;
             FreeRdpPresenterOptions.Visibility = renderFeature?.HasNativePresenter == true ? Visibility.Visible : Visibility.Collapsed;
@@ -72,7 +96,10 @@ public partial class ConsolePage
                 return;
             }
 
-            SelectByTag(RdpBackendCombo, ((int)account.RdpBackend).ToString());
+            bool manualSelected=account.RdpBackend==RdpClientBackend.SoulLink;
+            if(manualSelected)RdpBackendCombo.SelectedItem=SoulLinkRdpBackendOption;
+            else SelectByTag(RdpBackendCombo, ((int)account.RdpBackend).ToString());
+            ShowManualBlockIfNeeded(_editing,manualTarget);
             SelectByTag(FreeRdpRenderModeCombo, ((int)account.RdpInitialRenderMode).ToString());
             FreeRdpPresenterCombo.SelectedIndex = account.RdpUseNativeDxgi ? 1 : 0;
             FreeRdpCodecCombo.SelectedValue = account.EffectiveRdpGraphicsCodecMode;
@@ -85,42 +112,73 @@ public partial class ConsolePage
             FreeRdpReducedFpsBox.Text = account.RdpReducedFrameRate.ToString(CultureInfo.InvariantCulture);
             FreeRdpBgiIdleBox.Text = account.RdpBgiIdleSeconds.ToString(CultureInfo.InvariantCulture);
             FreeRdpInputIdleBox.Text = account.RdpInputIdleSeconds.ToString(CultureInfo.InvariantCulture);
-            UpdateBackendSettingLabels(account.RdpBackend);
+            UpdateBackendSettingLabels(account.RdpBackend,manualSelected);
         }
         finally { _loadingConfig = wasLoading; }
     }
 
-    private void UpdateBackendSettingLabels(RdpClientBackend backend)
+    private void UpdateBackendSettingLabels(RdpClientBackend backend,bool manual=false)
     {
-        bool freeRdp = backend == RdpClientBackend.FreeRdp;
+        bool freeRdp = !manual && backend == RdpClientBackend.FreeRdp;
         FreeRdpConfigPanel.Visibility = freeRdp && FreeRdpBackendOption.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+        RdpAutoModeSettings.Visibility = CanEditRdpAutoMode(_editing?.Account) ? Visibility.Visible : Visibility.Collapsed;
+        bool capturedKeyboard = backend == RdpClientBackend.SoulLink;
+        NativeKeyboardRouting.Visibility = capturedKeyboard ? Visibility.Visible : Visibility.Collapsed;
+        KeyboardCombo.Visibility = capturedKeyboard ? Visibility.Collapsed : Visibility.Visible;
         PortsCheck.ToolTip = freeRdp ? "此 FreeRDP Windows 客户端不支持 COM 端口重定向，需使用 Windows RDP。" : null;
     }
 
     private void RdpBackend_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_loadingConfig || _editing is not { } row || !RdpConsole.FreeRdpEligibleFor(row.Account)) return;
-        var backend = (RdpClientBackend)TagOf(RdpBackendCombo, (int)row.Account.RdpBackend);
-        if (backend == RdpClientBackend.FreeRdp && !FreeRdpBackendOption.IsEnabled) return;
-        UpdateBackendSettingLabels(backend);
-        if (backend == row.Account.RdpBackend) return;
-
-        row.Account.RdpBackend = backend;
-        var renderFeature = ExperimentalModule.RenderFeature;
-        if (backend == RdpClientBackend.FreeRdp) StartFreeRdpAdapterProbe(renderFeature);
-        UpdateFreeRdpDecodeOptions(row.Account, renderFeature);
-        ConfigStore.Save(App.Config);
-        CfgSub.Text = row.Console?.IsConnected == true ? "已自动保存，重新连接画面后切换客户端" : "已自动保存";
+        if(_loadingConfig || _editing is not { } row || RdpBackendCombo.SelectedItem==null)return;
+        var backend=(RdpClientBackend)TagOf(RdpBackendCombo,(int)row.Account.RdpBackend);
+        if(backend==RdpClientBackend.SoulLink && !SoulLinkRdpBackendOption.IsEnabled ||
+           backend==RdpClientBackend.FreeRdp && !FreeRdpBackendOption.IsEnabled)return;
+        if(backend is not (RdpClientBackend.Windows or RdpClientBackend.FreeRdp or RdpClientBackend.SoulLink))return;
+        bool changed=row.Account.RdpBackend!=backend;
+        bool leavingNative=changed && row.Account.RdpBackend==RdpClientBackend.SoulLink;
+        row.Account.RdpBackend=backend;
+        if(leavingNative)_=StopNativeBackgroundAsync(row.Account.Id);
+        RefreshExistingScaleChoiceFor(row.Account);
+        var wasLoadingScale=_loadingConfig;
+        _loadingConfig=true;
+        try{SelectByTag(ScaleCombo,ReadScaleChoice(row.Account).ToString(CultureInfo.InvariantCulture));}
+        finally{_loadingConfig=wasLoadingScale;}
+        if(changed && backend!=RdpClientBackend.SoulLink && CloseNativeTab(row))RenderTabs();
+        _manualDevRdp.Bind(ManualDevTarget(row.Account),ShowManualRdpChoice(row.Account) || backend==RdpClientBackend.SoulLink);
+        _manualDevRdp.SelectManual(backend==RdpClientBackend.SoulLink);
+        ShowManualBlockIfNeeded(row,ManualDevTarget(row.Account));
+        UpdateBackendSettingLabels(backend,backend==RdpClientBackend.SoulLink);
+        RefreshAccountAutoConnectCheck();
+        RefreshNativeAccountVideoSettings(row.Account);
+        if(!changed)return;
+        _nativeAutoNotice.Remove(row.Account.Id);
+        if(backend==RdpClientBackend.FreeRdp && !_isMainQaView)StartFreeRdpAdapterProbe(ExperimentalModule.RenderFeature);
+        if(!_isMainQaView)
+        {
+            UpdateFreeRdpDecodeOptions(row.Account,ExperimentalModule.RenderFeature);
+            ConfigStore.Save(App.Config);
+        }
+        CfgSub.Text=backend==RdpClientBackend.SoulLink
+            ?NativeStartupMessage(row.Account)
+            :leavingNative?"已停止此账号的 SoulLink RDP 后台自动连接。返回 SoulLink RDP 后，请到设置重新勾选。"
+            :row.Console?.IsConnected==true?"下次打开画面使用已选客户端，原连接不变。":"已保存客户端设置";
     }
 
     private void FreeRdpInitialMode_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_loadingConfig || _editing is not { } row || !RdpConsole.FreeRdpAvailableFor(row.Account)) return;
+        if (_loadingConfig || _editing is not { } row || !CanEditRdpAutoMode(row.Account)) return;
         var mode = (RdpRenderMode)TagOf(FreeRdpRenderModeCombo, (int)row.Account.RdpInitialRenderMode);
-        if (row.Account.RdpBackend != RdpClientBackend.FreeRdp || mode == row.Account.RdpInitialRenderMode) return;
+        if (mode is not (RdpRenderMode.Normal or RdpRenderMode.Reduced or RdpRenderMode.Off or RdpRenderMode.Auto) ||
+            mode == row.Account.RdpInitialRenderMode) return;
 
         row.Account.RdpInitialRenderMode = mode;
         ConfigStore.Save(App.Config);
+        if (row.Account.RdpBackend == RdpClientBackend.SoulLink)
+        {
+            CfgSub.Text = "已自动保存，下次连接画面时生效";
+            return;
+        }
         bool applied = row.Console is { UsesFreeRdp: true } console && console.SetFreeRdpMode(mode);
         CfgSub.Text = !applied ? "已自动保存，连接画面后生效"
             : row.Console!.FreeRdpWaitingToApplyStartupMode ? "已自动保存，启动阶段结束后切换模式"
@@ -253,11 +311,16 @@ public partial class ConsolePage
             UpdateFreeRdpDecodeOptions(account, feature);
     }
 
+    private static bool CanEditRdpAutoMode(Account? account) =>
+        account?.RdpBackend == RdpClientBackend.SoulLink ||
+        account?.RdpBackend == RdpClientBackend.FreeRdp && RdpConsole.FreeRdpAvailableFor(account);
+
     private void FreeRdpTuning_TextChanged(object sender, TextChangedEventArgs e)
     {
-        if (_loadingConfig || _editing is not { } row || sender is not TextBox box
-            || row.Account.RdpBackend != RdpClientBackend.FreeRdp || !RdpConsole.FreeRdpAvailableFor(row.Account)) return;
+        if (_loadingConfig || _editing is not { } row || sender is not TextBox box || !CanEditRdpAutoMode(row.Account)) return;
         bool frameRate = ReferenceEquals(box, FreeRdpReducedFpsBox);
+        bool freeRdp = row.Account.RdpBackend == RdpClientBackend.FreeRdp;
+        if (frameRate && !freeRdp) return;
         bool inputIdle = ReferenceEquals(box, FreeRdpInputIdleBox);
         int lower = frameRate || inputIdle ? 1 : 0;
         int upper = inputIdle ? Account.MaximumRdpInputIdleSeconds
@@ -273,7 +336,6 @@ public partial class ConsolePage
         {
             if (row.Account.RdpInputIdleSeconds == value) return;
             row.Account.RdpInputIdleSeconds = value;
-            row.Console?.SetFreeRdpInputIdleSeconds(value);
         }
         else if (frameRate)
         {
@@ -287,7 +349,13 @@ public partial class ConsolePage
         }
 
         ConfigStore.Save(App.Config);
-        if (!inputIdle) row.Console?.SetFreeRdpTuning(row.Account.RdpReducedFrameRate, row.Account.RdpBgiIdleSeconds);
+        if (freeRdp)
+        {
+            if (inputIdle) row.Console?.SetFreeRdpInputIdleSeconds(value);
+            else row.Console?.SetFreeRdpTuning(row.Account.RdpReducedFrameRate, row.Account.RdpBgiIdleSeconds);
+        }
+        else if (_nativeTabs.TryGetValue(row.Account.Id, out var tab) && OwnsNativeTab(tab))
+            tab.Live?.RefreshConnectionInfo();
         CfgSub.Text = "已自动保存";
     }
 
@@ -351,8 +419,7 @@ public partial class ConsolePage
         FreeRdpViewOps.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         bool showCodec = show && console?.FreeRdpHasCodecPreferences == true;
         FreeRdpCodecDetails.Visibility = showCodec ? Visibility.Visible : Visibility.Collapsed;
-        ReconnectCaption.Visibility = show && console?.FreeRdpEffectiveState == 9
-            ? Visibility.Visible : Visibility.Collapsed;
+        ReconnectCaption.Visibility = Visibility.Visible;
         if (!show || console == null) return;
         if (showCodec)
             FreeRdpCodecDetails.SetCodecs(console.FreeRdpReceivedGraphicsCodecs,
@@ -369,7 +436,7 @@ public partial class ConsolePage
             "reduced" => ($"已降帧·{_viewing?.Account.RdpReducedFrameRate ?? Account.DefaultRdpReducedFrameRate}帧", "图形传输继续，本地按设置的帧率刷新画面"),
             "waiting-mask" => ("等待远端遮罩", "正在等待远端桌面显示遮罩"),
             "restoring" => ("等待画面恢复", "正在等待遮罩撤除后的新画面"),
-            "restore-timeout" => ("画面恢复超时", "尚未确认新画面，可点「重连画面」重新连接当前账号"),
+            "restore-timeout" => ("画面恢复超时", "解除暂停后，尚未收到此连接的新画面。"),
             _ => ("连接中", "FreeRDP 正在连接或等待画面状态")
         };
         if (state is 1 or 4 && !console.FreeRdpHasPresentedFrame)

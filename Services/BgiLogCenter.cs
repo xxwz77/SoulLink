@@ -1844,17 +1844,7 @@ namespace SoulLink.Services
                 var latest = today.LastOrDefault(r => string.Equals(Path.GetFileName(r.SrcFileStart),
                     Path.GetFileName(logFile), StringComparison.OrdinalIgnoreCase));
 
-                var runs = today.Select(r => new ScriptGroupRun
-                {
-                    Name = r.GroupName ?? "",
-                    State = ParseRunState(r.State),
-                    StartedAt = r.StartAtMs > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(r.StartAtMs).LocalDateTime : DateTime.MinValue,
-                    EndedAt = r.EndAtMs.HasValue && r.EndAtMs.Value > 0
-                        ? DateTimeOffset.FromUnixTimeMilliseconds(r.EndAtMs.Value).LocalDateTime : DateTime.MinValue,
-                    ScriptCount = r.ScriptCount,
-                    Detail = r.Detail ?? "",
-                    TimeIsExact = true,
-                }).Where(r => r.Name.Length > 0).ToList();
+                var runs = today.Select(ToTrackedGroup).Where(r => r.Name.Length > 0).ToList();
 
                 lock (e.StepGate)
                 lock (Sync)
@@ -1887,6 +1877,17 @@ namespace SoulLink.Services
             }
             catch { }
         }
+
+        private static ScriptGroupRun ToTrackedGroup(RunRecord run) => new()
+        {
+            Name = run.GroupName ?? "",
+            State = ParseRunState(run.State),
+            StartedAt = run.StartAtMs > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(run.StartAtMs).LocalDateTime : DateTime.MinValue,
+            EndedAt = run.EndAtMs is > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(run.EndAtMs.Value).LocalDateTime : DateTime.MinValue,
+            ScriptCount = run.ScriptCount,
+            Detail = run.Detail ?? "",
+            TimeIsExact = true,
+        };
 
         private static ScriptGroupState ParseRunState(string? state) => state switch
         {

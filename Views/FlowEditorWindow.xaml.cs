@@ -46,7 +46,12 @@ namespace SoulLink.Views
             }
             RefreshDailyState();
             NameBox.Text = _flow.Name;
-            EnabledCheck.IsChecked = _flow.Enabled;
+            EnabledCheck.IsChecked = IsCoopSchedule ? flow.Enabled && !flow.Paused : _flow.Enabled;
+            if (IsCoopSchedule)
+            {
+                ConfigStore.ConfigurationChanged += OnCoopScheduleConfigChanged;
+                Closed += (_, _) => ConfigStore.ConfigurationChanged -= OnCoopScheduleConfigChanged;
+            }
             if (_flow.MigrationNotes.Count > 0) OnCanvasNotice(string.Join("；", _flow.MigrationNotes));
 
             BuildLibrary();
@@ -1318,6 +1323,17 @@ namespace SoulLink.Views
                         : node.Get(p.Key, p.Default);
                     var opts = p.Options != null && p.Options.Count > 0
                         ? p.Options : new System.Collections.Generic.List<string>();
+                    bool coopRole = p.Key == "role" && node.Type is FlowNodeType.ActCoopWaitRoomJoin or FlowNodeType.ActCoopWaitRoomOffline;
+                    if (coopRole)
+                    {
+                        string id = FlowActionBinding.ResolveTarget(node, _flow.AccountId, _cfg, out _)?.Id ?? "";
+                        opts = opts.Concat(CoopMainOnlineRuntime.RoleOptions(id, node.Type == FlowNodeType.ActCoopWaitRoomOffline)).ToList();
+                        if (CoopMainOnlineRuntime.IsGenerated(_flow) && node.Id == CoopMainOnlinePlan.Join ||
+                            CoopAlternateOnlinePlan.IsGenerated(_flow) && node.Id == CoopAlternateOnlinePlan.Join)
+                            combo.IsEnabled = false;
+                        AutomationProperties.SetName(combo, p.Label);
+                    }
+
                     bool matched = false;
                     foreach (var raw in opts)
                     {
@@ -1336,7 +1352,8 @@ namespace SoulLink.Views
                     {
                         var extra = new ComboBoxItem
                         {
-                            Content = string.IsNullOrEmpty(curVal) ? "（未选择）" : curVal,
+                            Content = string.IsNullOrEmpty(curVal) ? "（未选择）" : coopRole
+                                ? "原角色绑定不可用，请重新选择" : curVal,
                             Tag = curVal
                         };
                         combo.Items.Add(extra);
@@ -2026,8 +2043,11 @@ namespace SoulLink.Views
 
         private void EnabledCheck_Changed(object sender, RoutedEventArgs e)
         {
-            if (!_ready) return;
-            _flow.Enabled = EnabledCheck.IsChecked == true;
+            if (!_ready || _syncingCoopRun) return;
+            bool enabled = EnabledCheck.IsChecked == true;
+            if (IsCoopSchedule)
+                _coopRunEdit = (CurrentSavedFlow() is { Enabled: true, Paused: false }) == enabled ? null : enabled;
+            else _flow.Enabled = enabled;
             RefreshDailyState();
             RefreshValidateHint();
         }

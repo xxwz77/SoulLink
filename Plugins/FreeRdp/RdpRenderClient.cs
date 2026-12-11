@@ -76,13 +76,13 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
     private string _sessionName = "";
     private nint _parent;
     private nint _window;
-    private long? _idleSince;
+    private readonly RdpAutoBgiIdle _bgiIdle = new();
     private bool _closing;
     private Task? _closeTask;
     private RdpRenderMode _mode;
     private RdpRenderMode? _startupRenderMode;
     private long? _firstGraphicsAt;
-    private FreeRdpMaskLease? _remoteMask;
+    private RdpRemoteMaskLease? _remoteMask;
     private MaskGate? _sentMaskGate;
     private bool _maskMarkerUnsupported;
     private bool _maskPresentationTimedOut;
@@ -178,7 +178,7 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
         _startupRenderMode = connection.Account.RdpInitialRenderMode is RdpRenderMode.Pause
             ? RdpRenderMode.Normal : connection.Account.RdpInitialRenderMode;
         _mode = RdpRenderMode.Normal;
-        _remoteMask = FreeRdpMaskLease.Create(connection.Account, connection.Host);
+        _remoteMask = FreeRdpMaskRole.CreateLease(connection.Account, connection.Host);
         _scaleMode = NormalizeScaleMode(connection.Account.RdpScaleMode);
         _keyboardHookMode = Math.Clamp(connection.Account.RdpKeyboardHookMode, 0, 2);
         _reducedFrameRate = connection.Account.RdpReducedFrameRate;
@@ -857,15 +857,7 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
     }
 
     private static async Task<bool?> ReadLiveViewersAsync(RelayClient relay, int sessionId)
-    {
-        var reply = await relay.RecordStatusAsync().ConfigureAwait(false);
-        if (reply is not { Ok: true } || reply.SessionId != sessionId) return null;
-        foreach (string field in reply.Message.Split('|'))
-            if (field.StartsWith("viewers=", StringComparison.Ordinal)
-                && int.TryParse(field.AsSpan("viewers=".Length), NumberStyles.None, CultureInfo.InvariantCulture, out int count))
-                return count > 0;
-        return null;
-    }
+        => (await RdpLiveDemand.ReadCaptureAsync(relay, sessionId).ConfigureAwait(false))?.Watching;
 
     private RdpRemoteMaskSession.Status UpdateRemoteMask(int state, bool hasGraphics)
     {
@@ -900,7 +892,7 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
             _maskPresentationTimedOut = false;
             _maskPresentationDeadline = 0;
         }
-        FreeRdpMaskLease.Removal? confirmedRemoval = null;
+        RdpRemoteMaskLease.Removal? confirmedRemoval = null;
         var status = _remoteMask?.Update(wanted && supported && !_maskPresentationTimedOut,
             AccountStateCenter.Get(_accountId)?.SessionId ?? 0, frontendOnly, style, out marker, out confirmedRemoval)
             ?? RdpRemoteMaskSession.Status.Off;
@@ -1005,15 +997,8 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
         var activity = BgiRuntimeStatus.ExecutionActivity(state);
         if (_mode == RdpRenderMode.Auto && activity == BgiRuntimeStatus.Activity.Idle)
             BgiRuntimeStatus.ObserveExternalStartup(state);
-        if (activity != BgiRuntimeStatus.Activity.Idle)
-        {
-            _idleSince = null;
-            return (activity, false);
-        }
-
-        long now = Environment.TickCount64;
-        _idleSince ??= now;
-        return (activity, now - _idleSince >= _bgiIdleSeconds * 1000L);
+        var decision = _bgiIdle.Observe(activity, Environment.TickCount64, _bgiIdleSeconds);
+        return (decision.Activity, decision.IdleElapsed);
     }
 
     private void RecordWakeProgress()

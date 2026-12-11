@@ -37,6 +37,30 @@ internal static class MoraRouteIncome
             ArchivedCompletion, InheritedTransfer, Transfer }
         private sealed record Range(RunRecordStore.LedgerWindow Route, long Start, long End, Kind Kind);
         private sealed record Handoff(long Start, long End, Kind Kind);
+        private sealed class HandoffWindowIndex(RunRecordStore.LedgerWindow[] windows)
+        {
+            private readonly long[] _latestEnds = IndexEnds(windows, window => window.End);
+
+            internal bool HasConflict(RunRecordStore.LedgerWindow previous, RunRecordStore.LedgerWindow? next, long end)
+            {
+                for (int i = FirstEndingAfter(_latestEnds, previous.End); i < windows.Length && windows[i].Start < end; i++)
+                {
+                    var window = windows[i];
+                    if (window.End <= previous.End) continue;
+                    if (window.RouteId.Length == 0 && window.RunId != previous.RunId) return true;
+                    if (window.RunId == previous.RunId && window.Kind == previous.Kind &&
+                        window.RouteId != previous.RouteId && window.RouteId != next?.RouteId) return true;
+                }
+                return false;
+            }
+        }
+
+        private readonly record struct HandoffWindows(HandoffWindowIndex Runs, HandoffWindowIndex Siblings)
+        {
+            internal bool IsUnique(RunRecordStore.LedgerWindow previous, RunRecordStore.LedgerWindow? next, long end)
+                => !Runs.HasConflict(previous, next, end) && !Siblings.HasConflict(previous, next, end);
+        }
+
         private readonly Dictionary<string, List<Range>> _ranges = new(StringComparer.Ordinal);
         private readonly Dictionary<string, long[]> _latestEnds = new(StringComparer.Ordinal);
 
@@ -46,10 +70,16 @@ internal static class MoraRouteIncome
             var evidence = routes.Length == 0 ? null
                 : await RunRecordStore.QueryRouteCombatAsync(account, routes).ConfigureAwait(false);
             var matcher = new KillRouteMatcher();
-            var runs = windows.Where(window => window.RouteId.Length == 0).ToDictionary(window => window.RunId);
+            // The store returns start-ordered windows. Keep run windows separate so a long run
+            // cannot keep unrelated, already-closed route windows in each overlap search.
+            var runWindows = windows.Where(window => window.RouteId.Length == 0).ToArray();
+            var runs = runWindows.ToDictionary(window => window.RunId);
+            var runIndex = new HandoffWindowIndex(runWindows);
             foreach (var run in routes.GroupBy(route => route.RunId))
             {
                 var previousByKind = new Dictionary<string, RunRecordStore.LedgerWindow>(StringComparer.Ordinal);
+                var siblingsByKind = run.GroupBy(route => route.Kind)
+                    .ToDictionary(group => group.Key, group => new HandoffWindowIndex(group.ToArray()));
                 foreach (var route in run)
                 {
                     var previous = previousByKind.GetValueOrDefault(route.Kind);
@@ -57,10 +87,11 @@ internal static class MoraRouteIncome
                     matcher.AddRouteRanges(route, combat);
                     if (combat != null)
                     {
+                        var handoffWindows = new HandoffWindows(runIndex, siblingsByKind[route.Kind]);
                         if (combat.FollowingScriptTeleport is { } script && runs.TryGetValue(run.Key, out var scriptRun))
                         {
                             long end = Math.Min(scriptRun.End, Math.Min(script.End, script.ArrivedAt + DailyMoraLedger.KillReceiptTransitionMs));
-                            if (end >= script.ArrivedAt && IsUniqueHandoff(route, null, end, windows))
+                            if (end >= script.ArrivedAt && handoffWindows.IsUnique(route, null, end))
                                 matcher.Add(route, route.End, end, script.HasStart ? Kind.Transfer : Kind.InheritedTransfer);
                         }
                         foreach (var teleport in combat.Teleports)
@@ -77,7 +108,7 @@ internal static class MoraRouteIncome
                         }
                         if (previous != null && evidence != null && runs.TryGetValue(run.Key, out var runWindow) &&
                             GetHandoff(previous, route, runWindow, combat, evidence.GetValueOrDefault(previous.RouteId),
-                                windows) is { } handoff)
+                                handoffWindows) is { } handoff)
                             matcher.Add(previous, handoff.Start, handoff.End, handoff.Kind);
                     }
                     // CD lines and route files can overlap, so each uses its own preceding window.
@@ -90,7 +121,7 @@ internal static class MoraRouteIncome
 
         private static Handoff? GetHandoff(RunRecordStore.LedgerWindow previous,
             RunRecordStore.LedgerWindow next, RunRecordStore.LedgerWindow run, RunRecordStore.RouteCombat nextCombat,
-            RunRecordStore.RouteCombat? previousCombat, List<RunRecordStore.LedgerWindow> windows)
+            RunRecordStore.RouteCombat? previousCombat, HandoffWindows windows)
         {
             if (previous.IsOpen || previousCombat == null ||
                 previousCombat.RoundStartedAtMs != nextCombat.RoundStartedAtMs ||
@@ -113,7 +144,7 @@ internal static class MoraRouteIncome
                     tracking < completionSecondEnd && completionSecondEnd <= run.End &&
                     !HasEarlierRouteActivity(nextCombat, completionSecondEnd - 1) &&
                     nextCombat.Teleports.All(teleport => teleport.StartedAtMs >= completionSecondEnd) &&
-                    IsUniqueHandoff(previous, next, completionSecondEnd, windows)
+                    windows.IsUnique(previous, next, completionSecondEnd)
                     ? new(previous.End, completionSecondEnd, Kind.ArchivedCompletion) : null;
             }
 
@@ -135,21 +166,7 @@ internal static class MoraRouteIncome
             }
 
             long end = Math.Min(run.End, Math.Min(next.End, arrived + DailyMoraLedger.KillReceiptTransitionMs));
-            return end >= arrived && IsUniqueHandoff(previous, next, end, windows) ? new(previous.End, end, kind) : null;
-        }
-
-        private static bool IsUniqueHandoff(RunRecordStore.LedgerWindow previous, RunRecordStore.LedgerWindow? next,
-            long end, List<RunRecordStore.LedgerWindow> windows)
-        {
-            foreach (var window in windows)
-            {
-                if (window.Start >= end || window.End <= previous.End) continue;
-                if (window.RouteId.Length == 0 && window.RunId != previous.RunId) return false;
-                if (window.RunId == previous.RunId && window.Kind == previous.Kind &&
-                    window.RouteId != previous.RouteId && window.RouteId != next?.RouteId)
-                    return false;
-            }
-            return true;
+            return end >= arrived && windows.IsUnique(previous, next, end) ? new(previous.End, end, kind) : null;
         }
 
         private static bool HasEarlierRouteActivity(RunRecordStore.RouteCombat combat, long before)
@@ -208,15 +225,7 @@ internal static class MoraRouteIncome
         {
             if (run == null || !_ranges.TryGetValue(run.RunId, out var ranges)) return KillMatch.None;
             var overlapping = new List<Range>();
-            var latest = _latestEnds[run.RunId];
-            int first = 0, after = latest.Length;
-            while (first < after)
-            {
-                int index = first + (after - first) / 2;
-                if (latest[index] <= start) first = index + 1;
-                else after = index;
-            }
-            for (int i = first; i < ranges.Count && ranges[i].Start < end; i++)
+            for (int i = FirstEndingAfter(_latestEnds[run.RunId], start); i < ranges.Count && ranges[i].Start < end; i++)
             {
                 var range = ranges[i];
                 // The ledger displays whole seconds. Landing at :54.003 uses :57 as the next-route cutoff.
@@ -279,12 +288,29 @@ internal static class MoraRouteIncome
             foreach (var (runId, ranges) in _ranges)
             {
                 ranges.Sort((left, right) => left.Start.CompareTo(right.Start));
-                var latest = new long[ranges.Count];
-                long end = long.MinValue;
-                for (int i = 0; i < ranges.Count; i++)
-                    latest[i] = end = Math.Max(end, ranges[i].End);
-                _latestEnds[runId] = latest;
+                _latestEnds[runId] = IndexEnds(ranges, range => range.End);
             }
+        }
+
+        private static long[] IndexEnds<T>(IReadOnlyList<T> windows, Func<T, long> endAt)
+        {
+            var latest = new long[windows.Count];
+            long end = long.MinValue;
+            for (int i = 0; i < latest.Length; i++)
+                latest[i] = end = Math.Max(end, endAt(windows[i]));
+            return latest;
+        }
+
+        private static int FirstEndingAfter(long[] latest, long start)
+        {
+            int first = 0, after = latest.Length;
+            while (first < after)
+            {
+                int index = first + (after - first) / 2;
+                if (latest[index] <= start) first = index + 1;
+                else after = index;
+            }
+            return first;
         }
 
         private static bool Covers(IEnumerable<Range> ranges, long start, long end)

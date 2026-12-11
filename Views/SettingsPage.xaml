@@ -134,7 +134,7 @@
                     <TextBlock Text="SoulLink互联服务器地址" Style="{StaticResource Label}" Margin="0,0,0,6" />
                     <Border Style="{StaticResource GlassPanel}" Padding="14,12">
                         <StackPanel>
-                            <TextBlock Text="填写联机大厅中「SoulLink互联」使用的地址。保存后立即生效。"
+                            <TextBlock Text="SoulLink互联和联机狗粮共用此地址。保存后立即生效。"
                                        Style="{StaticResource Caption}" TextWrapping="Wrap" LineHeight="18" />
 
                             <Grid Margin="0,10,0,0">
@@ -240,7 +240,7 @@
                                             Padding="16,7" Margin="8,0,0,0" Visibility="Collapsed" Click="RemoteReview_Click" />
                                 </WrapPanel>
                                 <StackPanel x:Name="RemoteRegistrationPanel" Visibility="Collapsed" Margin="0,12,0,0">
-                                    <TextBlock Text="邮箱" Style="{StaticResource Caption}" />
+                                    <TextBlock Text="注册邮箱（每个邮箱一个账号）" Style="{StaticResource Caption}" />
                                     <TextBox x:Name="RemoteEmailBox" Style="{StaticResource GlassTextBox}"
                                              Margin="0,5,0,8" MaxLength="254" AutomationProperties.Name="注册邮箱"
                                              TextChanged="RemoteRegistrationInput_Changed" />
@@ -566,7 +566,7 @@
                     <TextBlock Text="启动后自动连接" Style="{StaticResource Label}" Margin="0,18,0,6" />
                     <Border Style="{StaticResource GlassPanel}" Padding="14,12">
                         <StackPanel>
-                            <TextBlock Text="SoulLink 启动后自动连接这些 RDP 账号，并投送控制通道。勾选即生效，与开机自启无关。"
+                            <TextBlock Text="勾选账号后，SoulLink 启动时会尝试连接该账号。SoulLink RDP 仍会核验远程桌面对端。取消勾选会停止后续自动连接。"
                                        Style="{StaticResource Caption}" TextWrapping="Wrap" LineHeight="18" />
 
                             <Border Style="{StaticResource GlassPanel}" Padding="10,8" Margin="0,10,0,0">

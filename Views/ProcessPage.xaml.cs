@@ -93,6 +93,7 @@ namespace SoulLink.Views
                 {
                     App.Config.Settings.SessionSlimKillEnabled = enable;
                     ConfigStore.Save(App.Config);
+                    AccountSessionSlimming.Refresh();
                 }
                 UpdateCleanupButtons();
                 Services.LogBus.Write(Services.LogLevel.Ok, "会话瘦身总开关",

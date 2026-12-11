@@ -15,12 +15,18 @@ internal static class RdpViewStatus
                 string label = State switch
                 {
                     "connecting" => "连接中",
+                    "native-manual" => "SoulLink RDP 未自动连接",
                     "normal" => "正常",
                     "paused" => "已暂停",
+                    "rdp-frozen" => "RDP 冻结",
+                    "waiting-frame" => "等待首帧",
+                    "pausing" => "正在暂停",
+                    "freezing" => "等待冻结",
                     "render-paused" => "渲染暂停",
                     "reduced" => "降帧",
                     "waiting-mask" => "等待遮罩",
                     "restoring" => "画面恢复中",
+                    "recovering-picture" => "正在自动恢复画面",
                     "restore-timeout" => "画面恢复超时",
                     _ => "未连接"
                 };
@@ -34,7 +40,15 @@ internal static class RdpViewStatus
     private static readonly Snapshot Disconnected = new("disconnected");
     private static readonly ConcurrentDictionary<string, Snapshot> States = new(StringComparer.Ordinal);
 
+    private static readonly ConcurrentDictionary<string, Func<Snapshot>> NativeConnections = new(StringComparer.Ordinal);
+
+    internal static void AttachNative(string accountId, Func<Snapshot> read) => NativeConnections[accountId] = read;
+
+    internal static void DetachNative(string accountId, Func<Snapshot> read) =>
+        NativeConnections.TryRemove(new System.Collections.Generic.KeyValuePair<string, Func<Snapshot>>(accountId, read));
+
     internal static Snapshot Get(string accountId) =>
+        NativeConnections.TryGetValue(accountId, out var read) ? read() :
         States.TryGetValue(accountId, out var value) ? value : Disconnected;
 
     internal static void Set(string accountId, Snapshot snapshot)

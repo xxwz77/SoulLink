@@ -22,6 +22,10 @@ internal sealed class CommunityModuleProcess : IAsyncDisposable
     private readonly object _lifecycle = new();
     private Task? _stop;
     private Task? _cleanup;
+    internal bool IsClosed
+    {
+        get { lock (_lifecycle) return _cleanup != null; }
+    }
 
     private CommunityModuleProcess(AnonymousPipeServerStream input, AnonymousPipeServerStream output,
         AppContainerLauncher launcher, ModulePackageManifest manifest)

@@ -22,6 +22,14 @@ public partial class RdpPauseMaskSettings : UserControl
     private bool _busy;
 
     public bool FrontendOnly { get; set; }
+    public bool SharedTransportStyle { get; set; }
+    public bool AllowApplyAll { get; set; } = true;
+
+    internal void ShowTransportPauseOption(bool available)
+    {
+        if (SharedTransportStyle)
+            ShowMask.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
+    }
 
     public RdpPauseMaskSettings()
     {
@@ -36,7 +44,8 @@ public partial class RdpPauseMaskSettings : UserControl
         _account = account;
         _loaded = options;
         _pendingImage = null;
-        ShowMask.Content = FrontendOnly ? "前端停止渲染时显示远端遮罩" : "RDP 图形传输暂停时显示远端遮罩";
+        ShowMask.Content = FrontendOnly ? "前端停止渲染时显示远端遮罩" :
+            SharedTransportStyle ? "FreeRDP 图形传输暂停时显示远端遮罩" : "RDP 图形传输暂停时显示远端遮罩";
         ShowMask.IsChecked = options.Enabled;
         BackgroundKind.SelectedIndex = options.UseImage ? 1 : 0;
         ColorBox.Text = options.Color ?? "";
@@ -44,11 +53,13 @@ public partial class RdpPauseMaskSettings : UserControl
         ShowCaption.IsChecked = options.ShowText;
         CaptionColorBox.Text = options.TextColor ?? "";
         ResetButton.Visibility = account != null ? Visibility.Visible : Visibility.Collapsed;
-        SaveButton.Content = account != null ? "保存到当前用户" : "保存默认";
-        ApplyAllButton.Content = FrontendOnly ? "停渲染遮罩应用到全部" : "RDP 暂停遮罩应用到全部";
+        SaveButton.Content = account != null ? "保存到当前用户" : SharedTransportStyle ? "保存为默认样式" : "保存默认";
+        ApplyAllButton.Visibility = AllowApplyAll ? Visibility.Visible : Visibility.Collapsed;
+        ApplyAllButton.Content = SharedTransportStyle ? "将此样式应用到全部账号" :
+            FrontendOnly ? "停渲染遮罩应用到全部" : "RDP 暂停遮罩应用到全部";
         ApplyAllButton.ToolTip = FrontendOnly
             ? "仅覆盖全部用户在「前端停止渲染」时的远端遮罩，并设为此模式的默认样式。"
-            : "仅覆盖全部用户在「RDP 图形传输暂停」时的远端遮罩，并设为此模式的默认样式。";
+            : "覆盖所有账号的远端遮罩样式，并设为默认样式。";
         ImageStatus.Text = options.ImageRevision == Guid.Empty ? "未选择图片"
             : RdpPauseMaskArtwork.HasImage(options.ImageRevision) ? "已保存图片" : "已保存的图片不可用，请重新选择";
         Status.Text = "";
@@ -124,9 +135,11 @@ public partial class RdpPauseMaskSettings : UserControl
         if (_busy) return;
         var account = _account;
         var config = App.Config;
-        bool enabled = ShowMask.IsChecked == true;
         bool useImage = BackgroundKind.SelectedIndex == 1;
         var previous = config.Settings.GetRdpPauseMask(FrontendOnly, account);
+        bool enabled = SharedTransportStyle && ShowMask.Visibility != Visibility.Visible ? previous.Enabled :
+            ShowMask.IsChecked == true;
+        bool requireImage = enabled || SharedTransportStyle;
         string colorText = useImage ? previous.Color ?? "" : ColorBox.Text.Trim();
         string textColor = CaptionColorBox.Text.Trim();
         string caption = CaptionBox.Text;
@@ -134,7 +147,7 @@ public partial class RdpPauseMaskSettings : UserControl
         byte[]? pending = _pendingImage;
         if (!reset && !useImage && !ValidateColor(ColorBox, colorText)) return;
         if (!reset && !ValidateColor(CaptionColorBox, textColor)) return;
-        if (!reset && enabled && useImage && pending == null && !RdpPauseMaskArtwork.HasImage(previous.ImageRevision))
+        if (!reset && requireImage && useImage && pending == null && !RdpPauseMaskArtwork.HasImage(previous.ImageRevision))
         {
             Status.Text = "请先选择遮罩图片。";
             ImageButton.Focus();
@@ -151,7 +164,7 @@ public partial class RdpPauseMaskSettings : UserControl
             if (!reset && pending != null) newImage = await Task.Run(() => RdpPauseMaskArtwork.Save(pending));
             if (!ReferenceEquals(config, App.Config) || account != null && !config.Accounts.Contains(account))
                 throw new InvalidOperationException("遮罩设置的用户已变化。");
-            if (!reset && enabled && useImage && newImage == Guid.Empty && !RdpPauseMaskArtwork.HasImage(previous.ImageRevision))
+            if (!reset && requireImage && useImage && newImage == Guid.Empty && !RdpPauseMaskArtwork.HasImage(previous.ImageRevision))
                 throw new InvalidOperationException("遮罩图片已变化。");
             var options = reset ? null : new RdpPauseMaskOptions
             {

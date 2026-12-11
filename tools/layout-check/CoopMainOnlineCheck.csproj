@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="CoopMainOnlineCheck.cs" />
+    <Compile Include="PlcScanStub.cs" />
+    <Compile Include="..\..\Models\FlowModels.cs" />
+    <Compile Include="..\..\Models\FlowNodeCatalog.cs" />
+    <Compile Include="..\..\Models\FlowGraphRules.cs" />
+    <Compile Include="..\..\Models\PlcLogic.cs" />
+    <Compile Include="..\..\Services\CoopMainOnlinePlan.cs" />
+    <Compile Include="CoopMainOnlineStubs.cs" />
+    <Compile Include="..\..\Services\PlcScanEngine.cs" />
+    <Compile Include="..\..\Services\FlowRunLifecycle.cs" />
+    <Compile Include="..\..\Services\LogLatch.cs" />
+    <Compile Include="..\..\Services\PlcLogMatcher.cs" />
+    <Compile Include="..\..\Services\BgiDataCenter.TaskCompletion.cs" />
+    <Compile Include="..\..\Services\BgiDataCenter.ActiveTask.cs" />
+    <Compile Include="..\..\Services\BgiDailyLogProbe.cs" />
+    <Compile Include="..\..\Services\BgiLogParser.cs" />
+    <Compile Include="..\..\Services\BgiLogReadCursor.cs" />
+    <Compile Include="..\..\Services\BgiPublicTaskLog.cs" />
+    <Compile Include="..\coop-dogfood-native\*.cs" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
+  </ItemGroup>
+</Project>

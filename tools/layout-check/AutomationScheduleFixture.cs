@@ -25,6 +25,7 @@ namespace SoulLink.Services
         {
             public bool Triggered;
             public bool Passed;
+            internal bool OutcomeUnknown;
             public string Message = "";
             public List<string> Steps = [];
             public Dictionary<string, bool> ContactLit { get; } = new(StringComparer.OrdinalIgnoreCase);

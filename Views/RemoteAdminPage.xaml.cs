@@ -64,14 +64,17 @@ namespace SoulLink.Views
 
         // ── 日志 ─────────────────────────────────────────────────────────
 
-        private void Log(string msg, bool isError = false)
+        private void Log(string msg, bool isError = false, string? component = null)
         {
             try
             {
                 var line = DateTime.Now.ToString("HH:mm:ss") + "  " + msg;
                 LogText.Text += (LogText.Text.Length == 0 ? "" : Environment.NewLine) + line;
                 LogScroll.ScrollToEnd();
-                if (isError) LogBus.Error("账号与会话", msg);
+                if (component != null)
+                    ApplicationLog.Write(component, msg);
+                else if (isError)
+                    LogBus.Error("账号与会话", msg);
             }
             catch { }
         }
@@ -540,22 +543,34 @@ namespace SoulLink.Views
             await RunWrapOperationAsync("正在安装并重启服务…", () => RdpWrapService.InstallAsync(dir, autoRestart: true));
         }
 
-        private async Task RunWrapOperationAsync(string progress, Func<Task<(bool ok, string message)>> operation)
+        private async void BtnApplyRdpPolicy_Click(object sender, RoutedEventArgs e)
         {
-            BtnInstallWrap.IsEnabled = BtnRestoreWrap.IsEnabled = BtnBrowseWrap.IsEnabled = WrapDirBox.IsEnabled = false;
+            if (!Dialogs.Confirm(
+                "把推荐的远程桌面会话主机设置写入本机计算机组策略，包括最多 10 个连接、画面编码、TCP 传输和音频重定向。刷新适用于整台电脑。\n\n" +
+                "此操作无需安排重启 Windows 或远程桌面服务。图形和设备重定向设置请在新建的远程桌面会话中确认。若 WDDM 驱动策略有差异，将保留当前配置，因为切换驱动需要重启 Windows。",
+                "应用推荐远程桌面组策略"))
+                return;
+
+            await RunWrapOperationAsync("正在应用推荐远程桌面组策略…", RdpGroupPolicy.ApplyRecommendedAsync, "RDP");
+        }
+
+        private async Task RunWrapOperationAsync(string progress, Func<Task<(bool ok, string message)>> operation,
+            string? logComponent = null)
+        {
+            SetWrapControlsEnabled(false);
             Log(progress);
             WrapStatusText.Text = progress;
             string? error = null;
             try
             {
                 var (ok, message) = await operation();
-                Log((ok ? "✔ " : "✘ ") + message, !ok);
+                Log((ok ? "✔ " : "✘ ") + message, !ok, logComponent);
                 if (!ok) error = message;
             }
             catch (Exception ex)
             {
                 error = ex.GetBaseException().Message;
-                Log(error, true);
+                Log(error, true, logComponent);
             }
             finally
             {
@@ -566,9 +581,14 @@ namespace SoulLink.Views
                     WrapStatusText.Foreground = UiBrush.Get("RoseBrush");
                     WrapDetail.Text = error;
                 }
-                WrapDetail.ToolTip = WrapDetail.Text;
-                BtnInstallWrap.IsEnabled = BtnRestoreWrap.IsEnabled = BtnBrowseWrap.IsEnabled = WrapDirBox.IsEnabled = true;
+                SetWrapControlsEnabled(true);
             }
+        }
+
+        private void SetWrapControlsEnabled(bool enabled)
+        {
+            BtnInstallWrap.IsEnabled = BtnRestoreWrap.IsEnabled = BtnBrowseWrap.IsEnabled =
+                BtnApplyRdpPolicy.IsEnabled = WrapDirBox.IsEnabled = enabled;
         }
 
         private async void BtnRestoreWrap_Click(object sender, RoutedEventArgs e)

@@ -27,7 +27,7 @@
          主程序升版不触发 agent 重铺；agent 行为变了才 +1。
          这个版本通过 FileVersion 与同目录 SoulLink.Agent.version 暴露，
          主程序用自己编译进的 <AgentVersion> 与之比对。 -->
-    <Version>1.0.41</Version>
+    <Version>1.0.42</Version>
     <FileVersion>$(Version).0</FileVersion>
     <AssemblyVersion>$(Version).0</AssemblyVersion>
     <AssemblyTitle>SoulLink 注入代理</AssemblyTitle>
@@ -71,6 +71,7 @@
     <Compile Include="../Services/BgiTaskArguments.cs" Link="Services/BgiTaskArguments.cs" />
     <Compile Include="../Relay/RdpDropDestination.cs" Link="Relay/RdpDropDestination.cs" />
     <Compile Include="../Relay/RdpFileDropReceiver.cs" Link="Relay/RdpFileDropReceiver.cs" />
+    <Compile Include="../Services/OrdinaryDesktopToken.cs" Link="Services/OrdinaryDesktopToken.cs" />
     <Compile Include="../Services/BgiQueuePipe.cs" Link="Services/BgiQueuePipe.cs" />
     <Compile Include="../Services/SessionStillCapture.cs" Link="Services/SessionStillCapture.cs" />
     <Compile Include="../Relay/AgentWebServer.cs" Link="Relay/AgentWebServer.cs" />

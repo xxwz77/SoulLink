@@ -105,6 +105,7 @@ public static class RunDbIntegrationCheck
             if (mode == "incremental-commit") return IncrementalCommit();
             if (mode == "archive-routes") return ArchiveRoutes();
             if (mode == "db-lifecycle") return DbLifecycle();
+            if (mode == "coop-gains") return CoopGains();
             if (mode == "data-center-load") return DataCenterLoad.RunAsync(args.Length > 1 ? int.Parse(args[1]) : 960).GetAwaiter().GetResult();
             if (mode == "log-hotspot") return DataCenterLoad.RunLogHotspotAsync(int.Parse(args[1])).GetAwaiter().GetResult();
             if (mode == "mora-hotspot") return DataCenterLoad.RunMoraHotspotAsync(int.Parse(args[1]), false).GetAwaiter().GetResult();
@@ -692,6 +693,60 @@ public static class RunDbIntegrationCheck
             BgiLogCenter.Changed -= ObserveChange;
             BgiLogCenter.StopServiceTick();
             BgiLogCenter.Clear();
+            Directory.Delete(root.FullName, recursive: true);
+        }
+    }
+
+    static int CoopGains()
+    {
+        var root = Directory.CreateTempSubdirectory("SoulLink-CoopGains-");
+        Environment.SetEnvironmentVariable("SOULLINK_DATA_DIR", root.FullName);
+        Environment.SetEnvironmentVariable("SOULLINK_CONFIG", Path.Combine(root.FullName, "config.json"));
+        const string account = "coop-gain-test";
+        const string solo = "AAA-Artifacts-Bulk-Supply";
+        const string coop = "ArtifactsGroupPurchasing";
+        long from = DateTimeOffset.UtcNow.AddHours(-1).ToUnixTimeMilliseconds();
+
+        void Add(string id, long start, long finish, long exp, long mora, string script, string state = "Finished",
+            string user = account)
+        {
+            RunRecordStore.AddRun(new()
+            {
+                RunId = id, Account = user, GroupName = "independent group name", StartAtMs = from + start,
+                EndAtMs = from + finish, State = state, DogfoodExp = exp, DogfoodMora = mora,
+            });
+            RunRecordStore.AddRoute(new() { RouteId = id + "-script", RunId = id, Kind = "script", Name = script });
+        }
+
+        try
+        {
+            Add("solo", 10, 20, 100, 200, solo);
+            Add("solo replay", 10, 20, 100, 200, solo);
+            Add("coop", 20, 30, 300, 400, coop);
+            Add("before role binding", -20, 15, 999, 999, solo);
+            Add("still running", 10, 31, 999, 999, solo, "Running");
+            Add("other account", 10, 32, 999, 999, solo, user: "other-account");
+            Add("unclassified", 10, 35, 999, 999, "any other script");
+            Add("mixed", 20, 36, 999, 999, solo);
+            RunRecordStore.AddRoute(new() { RouteId = "mixed-coop", RunId = "mixed", Kind = "script", Name = coop });
+            Add("conflict one", 30, 40, 100, 100, solo);
+            Add("conflict two", 30, 40, 200, 100, solo);
+            Add("after read window", 40, 60, 999, 999, coop);
+            RunRecordStore.FlushAsync().GetAwaiter().GetResult();
+
+            var rows = RunRecordStore.ReadCoopDogfoodGainsAsync(account, from, from, "", from + 50, default)
+                .GetAwaiter().GetResult();
+            Check(rows is [{ Mode: "solo", Experience: 100, Mora: 200 }, { Mode: "coop", Experience: 300, Mora: 400 }],
+                "Data Center exports only completed, unambiguous, deduplicated rewards inside the known account binding");
+            var next = RunRecordStore.ReadCoopDogfoodGainsAsync(account, from, from + 20, "solo", from + 50, default)
+                .GetAwaiter().GetResult();
+            Check(next is [{ Mode: "coop", CompletedAtMs: var end }] && end == from + 30,
+                "cursor resumes after the last confirmed reward");
+            return fails == 0 ? 0 : 1;
+        }
+        finally
+        {
+            RunRecordStore.ShutdownAsync().GetAwaiter().GetResult();
             Directory.Delete(root.FullName, recursive: true);
         }
     }

@@ -16,10 +16,15 @@
                               Style="{StaticResource ChipToggle}" Click="LobbySection_Click" />
                 <ToggleButton x:Name="MojanTab" Content="莫酱-联机狗粮" Margin="8,0,0,0" Visibility="Collapsed"
                               Style="{StaticResource ChipToggle}" Click="LobbySection_Click" />
+                <ToggleButton x:Name="CoopWaitRoomTab" Content="SoulLink-联机狗粮" Margin="8,0,0,0"
+                              Visibility="Collapsed" Style="{StaticResource ChipToggle}" Click="LobbySection_Click" />
             </StackPanel>
         </StackPanel>
 
         <ContentControl x:Name="MojanHostView" Grid.Row="1" Visibility="Collapsed"
+                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+
+        <ContentControl x:Name="CoopWaitRoomView" Grid.Row="1" Visibility="Collapsed"
                         HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
 
         <Grid x:Name="SoulLinkLobby" Grid.Row="1">

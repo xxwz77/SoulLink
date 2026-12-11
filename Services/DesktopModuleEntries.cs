@@ -7,20 +7,23 @@ namespace SoulLink.Services;
 
 internal enum DesktopModuleDestination
 {
-    Repository, BetterGiTrust, Messages, Miyoushe, HoYoLab, Lobby, RouteUpdate, RouteUpload, BgiJsRepository, RdpFileDrop,
+    Repository, BetterGiTrust, Messages, Miyoushe, HoYoLab, Lobby, CoopDogfood, RouteUpdate, RouteUpload, BgiJsRepository, RdpFileDrop,
 }
 
 internal sealed record DesktopModuleEntryInfo(string Purpose, string[] Locations, bool OpensSettingsDirectly, bool CanNavigate);
 
 internal static class DesktopModuleEntries
 {
-    private sealed record Entry(DesktopModuleDestination Destination, string Purpose, string[] Locations,
+    private sealed record Entry(DesktopModuleDestination Destination, string? Purpose, string[] Locations,
         bool OpensSettingsDirectly = false);
 
     private static readonly IReadOnlyDictionary<string, Entry> Integrated = new Dictionary<string, Entry>(StringComparer.Ordinal)
     {
         [DesktopPlugins.MojanId] = new(DesktopModuleDestination.Lobby,
             "在联机大厅查看队友、安排发车和挂机占位。", ["左侧栏 → 联机大厅 → 莫酱-联机狗粮"]),
+        [DesktopPlugins.CoopDogfoodId] = new(DesktopModuleDestination.CoopDogfood,
+            null,
+            ["左侧栏 → 联机大厅 → SoulLink-联机狗粮", "选择 Windows 会话 → 角色与配置组、联机控制或狗粮排程"]),
         [DesktopPlugins.RouteUpdateId] = new(DesktopModuleDestination.RouteUpdate,
             "按会话订阅 BetterGI 路线、查看更新日期和回退版本。获得路线上传权限后可在这里发布。",
             ["左侧栏 → 更新 → 路线仓库"]),
@@ -57,6 +60,10 @@ internal static class DesktopModuleEntries
         [ExperimentalModule.FreeRdpId] = new(DesktopModuleDestination.Repository,
             "按需安装 FreeRDP 标准和硬解客户端。启用 Experimental 和 FreeRDP 后，可选择客户端和画面输出模式。",
             ["左侧栏 → 远程控制 → 用户配置 → RDP 客户端", "远程控制 → 已连接的 FreeRDP 画面 → 输出模式"]),
+        [SoulLinkRdpModule.Id] = new(DesktopModuleDestination.Repository, null,
+            ["模块仓库 → SoulLink 拓展 → Experimental（先启用）",
+                "左侧栏 → 远程控制 → 用户配置 → RDP 客户端 → SoulLink RDP",
+                "远程控制 → 所选账号 → 打开画面"]),
         [RdpFileDropModule.Id] = new(DesktopModuleDestination.RdpFileDrop,
             "从本机资源管理器拖入文件或文件夹到同机另一 Windows 账号的 RDP 会话。需要启用 Experimental 和独立的 RDP 文件拖放模块，并在通用设置打开拖放。",
             ["左侧栏 → 远程控制 → 通用设置 → 拖入文件到 RDP（实验性）"], OpensSettingsDirectly: true),

@@ -33,12 +33,13 @@ public partial class RemoteDevicesWindow : Window
     {
         string? prior = (DeviceList.SelectedItem as RemoteLink.Device)?.Id;
         var lifetime = BeginRequest();
+        DeleteDeviceButton.Visibility = Visibility.Collapsed;
         DeviceStatus.Text = "正在读取设备…";
         try
         {
             await RemoteLink.RefreshAccountAsync(lifetime.Token);
             var devices = (await RemoteLink.DevicesAsync(lifetime.Token))
-                .Where(device => device.Online).OrderBy(device => device.Name, StringComparer.CurrentCulture).ToArray();
+                .OrderByDescending(device => device.Online).ThenBy(device => device.Name, StringComparer.CurrentCulture).ToArray();
             if (!Current(lifetime)) return;
             var selected = devices.FirstOrDefault(device => device.Id == prior) ?? devices.FirstOrDefault();
             _updatingDevices = true;
@@ -52,7 +53,7 @@ public partial class RemoteDevicesWindow : Window
             else
             {
                 SessionList.ItemsSource = null;
-                DeviceStatus.Text = "当前没有在线设备。";
+                DeviceStatus.Text = "当前账号没有远程设备。";
             }
         }
         catch (OperationCanceledException) when (!Current(lifetime)) { }
@@ -69,6 +70,13 @@ public partial class RemoteDevicesWindow : Window
     {
         var lifetime = BeginRequest();
         SessionList.ItemsSource = null;
+        DeleteDeviceButton.Visibility = !device.Online && device.CanDelete ? Visibility.Visible : Visibility.Collapsed;
+        if (!device.Online)
+        {
+            DeviceStatus.Text = device.Name + " · 离线";
+            EndRequest(lifetime);
+            return;
+        }
         DeviceStatus.Text = $"正在读取「{device.Name}」概览…";
         try
         {
@@ -84,6 +92,23 @@ public partial class RemoteDevicesWindow : Window
         catch (OperationCanceledException) when (!Current(lifetime)) { }
         catch (Exception error) { if (Current(lifetime)) DeviceStatus.Text = error.Message; }
         finally { EndRequest(lifetime); }
+    }
+
+    private async void DeleteDevice_Click(object sender, RoutedEventArgs e)
+    {
+        if (DeviceList.SelectedItem is not RemoteLink.Device { Online: false, CanDelete: true } device ||
+            MessageBox.Show(this, $"从当前账号删除「{device.Name}」？手机端也会移除这台设备。",
+                "删除设备", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
+        var request = BeginRequest();
+        DeleteDeviceButton.Visibility = Visibility.Collapsed;
+        try
+        {
+            await RemoteLink.DeleteDeviceAsync(device, request.Token);
+            if (Current(request)) await ReloadAsync();
+        }
+        catch (OperationCanceledException) when (!Current(request)) { }
+        catch (Exception error) { if (Current(request)) DeviceStatus.Text = error.Message; }
+        finally { EndRequest(request); }
     }
 
     private CancellationTokenSource BeginRequest()

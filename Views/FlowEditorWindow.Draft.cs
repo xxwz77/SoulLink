@@ -20,6 +20,12 @@ public partial class FlowEditorWindow
     private readonly Dictionary<string, (string Owner, bool Before, bool Want)> _todayEdits = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _draftBgiPaths = new(StringComparer.OrdinalIgnoreCase);
     private WorkbenchMergeService.MergeDraft? _mergeDraft;
+    private bool? _coopRunEdit;
+    private bool _syncingCoopRun;
+    private int _coopRunRefreshPosted;
+
+    private bool IsCoopSchedule => CoopMainOnlineRuntime.IsGenerated(_flow) || CoopAlternateOnlinePlan.IsGenerated(_flow);
+
     internal void ReviewMerge(WorkbenchMergeService.MergeDraft merge)
     {
         _mergeDraft = merge;
@@ -48,8 +54,25 @@ public partial class FlowEditorWindow
             && _flow.FindNode(change.Key)?.Kind == FlowNodeKind.Terminate)
         .ToDictionary(change => change.Key, change => change.Value.Want, StringComparer.OrdinalIgnoreCase);
 
-    private bool HasFlowEdits => PendingToday.Count != 0 || _draftBgiPaths.Count != 0
+    private bool HasFlowEdits => _coopRunEdit.HasValue || PendingToday.Count != 0 || _draftBgiPaths.Count != 0
         || FlowEdits.DefinitionOf(_flow) != _savedDefinition;
+
+    private void OnCoopScheduleConfigChanged(AppConfig config)
+    {
+        if (config != _cfg || Dispatcher.HasShutdownStarted || Interlocked.Exchange(ref _coopRunRefreshPosted, 1) != 0) return;
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            Interlocked.Exchange(ref _coopRunRefreshPosted, 0);
+            if (!IsLoaded || _coopRunEdit.HasValue || CurrentSavedFlow() is not { } flow) return;
+            bool enabled = flow.Enabled && !flow.Paused;
+            if (EnabledCheck.IsChecked == enabled) return;
+            _syncingCoopRun = true;
+            try { EnabledCheck.IsChecked = enabled; }
+            finally { _syncingCoopRun = false; }
+            SyncDraftRuntime();
+            RefreshDailyState();
+        });
+    }
 
     private void StageToday(FlowNode end, bool want, DateTime now)
     {
@@ -104,7 +127,11 @@ public partial class FlowEditorWindow
         {
             _flow.Name = _flow.DisplayName.Trim();
             bool emptyAfterTreeDelete = _treeRemoved.Count > 0 && _flow.Nodes.Count == 0 && _flow.Edges.Count == 0;
-            _flow.Enabled = !emptyAfterTreeDelete && !ProtectUnsavedNaturalDraft && EnabledCheck.IsChecked == true;
+            if (IsCoopSchedule)
+            {
+                if (emptyAfterTreeDelete) _coopRunEdit = false;
+            }
+            else _flow.Enabled = !emptyAfterTreeDelete && !ProtectUnsavedNaturalDraft && EnabledCheck.IsChecked == true;
             // Explicitly deleting the last work tree preserves only a disabled empty canvas.
             // No other invalid or incomplete runnable draft may bypass the validator.
             var report = emptyAfterTreeDelete ? new FlowValidator.Report() : ValidateDraft();
@@ -166,6 +193,17 @@ public partial class FlowEditorWindow
         var saved = merge == null
             ? FlowEdits.Commit(_flow, live, now, null, pending)
             : WorkbenchMergeService.Commit(_cfg, _flow, merge);
+        if (IsCoopSchedule && live != null)
+        {
+            saved.Enabled = live.Enabled;
+            if (_coopRunEdit is { } enabled)
+            {
+                saved.Enabled = saved.Nodes.Count > 0;
+                saved.Paused = !enabled;
+                if (enabled) saved.PauseReason = "";
+                saved.ResetScheduleScan();
+            }
+        }
         if (pending.Count > 0)
         {
             var paths = PlcLogic.ConnectedPaths(saved);
@@ -190,6 +228,7 @@ public partial class FlowEditorWindow
             MergeNoticeText.Visibility = Visibility.Collapsed;
         }
         _hasSavedFlow = true;
+        _coopRunEdit = null;
         _savedDefinition = FlowEdits.DefinitionOf(_flow);
         _treeSavedLiveRevision = FlowEdits.DefinitionOf(saved);
         _treeRemoved.Clear();

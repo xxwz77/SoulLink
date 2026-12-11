@@ -8,7 +8,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="SoulLink" HintPath="$(SoulLinkHostAssembly)" Private="false" />
-    <Compile Include="../../tools/rdp-remote-mask/RdpMaskAppearance.cs" Link="RdpMaskAppearance.cs" />
     <EmbeddedResource Include="$(RdpRenderClientBundle)" LogicalName="SoulLink.Experimental.RdpRenderClient.zip" />
     <EmbeddedResource Include="$(RdpHardwareDecodeClientBundle)" LogicalName="SoulLink.Experimental.RdpHardwareDecodeClient.zip" />
     <EmbeddedResource Include="$(RdpRemoteMaskHelper)" LogicalName="SoulLink.FreeRdp.RemoteMask.exe" />

@@ -27,6 +27,7 @@ public sealed partial class RdpConsole
     internal async Task<(bool ok, string message)> ReconnectLocalAsync(Account account, AppSettings settings,
         Func<bool>? authorize)
     {
+        if(!RdpBackendPolicy.UsesLegacy(account))return (false,RdpBackendPolicy.ManualRequired);
         if (_connectionAttempt != null || _localReconnect != null)
             return (false, "画面正在连接，请稍候。");
 

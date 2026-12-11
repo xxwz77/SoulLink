@@ -13,3 +13,9 @@ dotnet $tool author-key $authorKey 'C:\keys\acme.spki'
 dotnet $tool pack '.\bin\Release\net11.0' 'C:\review\acme-task-status-1.0.0.zip' $authorKey
 dotnet $tool inspect 'C:\review\acme-task-status-1.0.0.zip'
 ```
+
+## SoulLink RDP 官方模块
+
+先构建 DEV 6.8.2 或更新的桌面宿主。构建 `Plugins/SoulLinkRdp/SoulLink.Rdp.Plugin.csproj` 时，使用 `SoulLinkHostAssembly` 指定宿主 DLL，使用 `SoulLinkRdpPayload` 指定经过审核的原生组件目录，使用 `SoulLinkRdpModuleStage` 指定空的模块暂存目录。
+
+使用 `pack-soullink-rdp <module-output-directory> <package.zip> <author-private-key.pem>` 创建作者签名包。发布条目使用模块标识 `soullink-rdp`、分类 `soullink` 和独立模块版本，并由仓库签署包散列、最低宿主版本、展示信息及作者绑定。作者私钥和仓库密钥分别管理。

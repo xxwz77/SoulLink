@@ -246,7 +246,8 @@ namespace SoulLink.Controls
             foreach (var kv in states)
             {
                 _liveOverrides[kv.Key] = new PlcNodeState
-                { Value=kv.Value.Value, Input=kv.Value.Input, Output=kv.Value.Output, Available=kv.Value.Available };
+                { Value=kv.Value.Value, Input=kv.Value.Input, Output=kv.Value.Output, Available=kv.Value.Available,
+                  ObservedGroupState=kv.Value.ObservedGroupState };
             }
             if (groupScopes != null)
                 foreach (var scope in groupScopes) _groupScopes[scope.Key] = scope.Value;

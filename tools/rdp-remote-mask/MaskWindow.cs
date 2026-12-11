@@ -5,8 +5,8 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 using SoulLink.Services;
 
@@ -21,7 +21,6 @@ internal sealed class MaskWindow : Form
     private const int DisplayChange = 0x7E, HitTest = 0x84, MouseActivate = 0x21, HitTransparent = -1, DoNotActivate = 3;
     private static readonly nint TopmostWindow = new(-1);
     private static readonly Color MaskBackground = Color.FromArgb(30, 40, 55);
-    private static readonly Color MarkerHighlight = Color.FromArgb(88, 98, 113);
     private static readonly Color TitleColor = Color.FromArgb(235, 240, 247);
     private static readonly Color HintColor = Color.FromArgb(176, 189, 207);
     private const string FontFamily = "Microsoft YaHei UI";
@@ -29,20 +28,23 @@ internal sealed class MaskWindow : Form
 
     internal readonly record struct Display(Rectangle Bounds, int ScalePercent);
     internal readonly record struct Marker(int X, int Y, byte Nonce);
+    private sealed record PresentationReceipt(Rectangle Bounds, Marker Marker);
 
     private readonly Func<Display[]?> _getDisplays;
     private readonly WinEvent _events;
     private readonly nint _foregroundHook;
     private readonly nint _desktopHook;
-    private readonly byte _nonce = (byte)RandomNumberGenerator.GetInt32(256);
+    private readonly nint _windowHandle;
     private Rectangle? _bounds;
     private Marker? _marker;
+    private volatile PresentationReceipt? _presentation;
     private Display[] _displays = [];
     private long _lease;
     private bool _painted;
     private bool _displayed;
     private bool _activationObserved;
     private bool _frontendOnly;
+    private bool _manual;
     private Color _background = MaskBackground;
     private Color _textColor = TitleColor;
     private Color _hintColor = HintColor;
@@ -62,7 +64,7 @@ internal sealed class MaskWindow : Form
         AutoScaleMode = AutoScaleMode.None;
         BackColor = MaskBackground;
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint, true);
-        _ = Handle;
+        _windowHandle = Handle;
 
         _events = OnWindowEvent;
         _foregroundHook = SetWinEventHook(Foreground, Foreground, 0, _events, 0, 0, 0);
@@ -82,25 +84,39 @@ internal sealed class MaskWindow : Form
         }
     }
 
-    internal Marker? Renew(long expiresAt, bool frontendOnly = false)
+    internal Marker? Renew(long expiresAt, bool frontendOnly = false, bool manual = false, bool repaint = false)
     {
-        if (_frontendOnly != frontendOnly) _painted = false;
+        ExtendLease(expiresAt);
+        return ConfirmPresentation(frontendOnly, manual, repaint);
+    }
+
+    internal void ExtendLease(long expiresAt) => Volatile.Write(ref _lease, expiresAt);
+
+    internal bool StillPresented(Marker marker) =>
+        _presentation is { } proof && proof.Marker == marker && Environment.TickCount64 < Volatile.Read(ref _lease) &&
+        IsWindowVisible(_windowHandle) && GetForegroundWindow() != _windowHandle &&
+        (GetWindowLongW(_windowHandle, -20) & (Topmost | NoActivate)) == (Topmost | NoActivate) &&
+        GetWindowRect(_windowHandle, out var actual) &&
+        Rectangle.FromLTRB(actual.Left, actual.Top, actual.Right, actual.Bottom) == proof.Bounds &&
+        ReferenceEquals(_presentation, proof);
+
+    internal Marker? ConfirmPresentation(bool frontendOnly, bool manual, bool repaint)
+    {
+        if (repaint || _frontendOnly != frontendOnly || _manual != manual) _painted = false;
         _frontendOnly = frontendOnly;
-        _lease = expiresAt;
+        _manual = manual;
         RefreshMask();
-        return _displayed && _bounds is { } virtualScreen && _marker is { } marker
-            ? marker with { X = marker.X - virtualScreen.X, Y = marker.Y - virtualScreen.Y }
-            : null;
+        return _displayed ? _marker : null;
     }
 
     internal bool Stop()
     {
-        _lease = 0;
+        ExtendLease(0);
         Withdraw();
         return !IsHandleCreated || !IsWindowVisible(Handle) && DwmFlush() >= 0;
     }
 
-    internal void ApplyAppearance(RdpMaskAppearance style)
+    internal bool ApplyAppearance(RdpMaskAppearance style, bool locallyEncoded = false)
     {
         _background = style.Rgb == RdpMaskAppearance.DefaultColor ? MaskBackground : Color.FromArgb(unchecked((int)0xFF000000) | style.Rgb);
         _text = style.Text;
@@ -112,18 +128,21 @@ internal sealed class MaskWindow : Form
         if (style.Jpeg is { } jpeg)
         {
             long started = Stopwatch.GetTimestamp();
-            _artwork = DecodeArtwork(jpeg);
+            _artwork = DecodeArtwork(jpeg, locallyEncoded ? 1920 : 4096, locallyEncoded ? 1080 : 4096);
             var elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             ApplicationLog.Write("remote-mask", _artwork is { } artwork
                 ? $"遮罩图片已解码 · {artwork.Width}×{artwork.Height} · {elapsed:F1} ms"
                 : $"遮罩图片解码失败，回退纯色 · {elapsed:F1} ms");
         }
         _painted = false;
+        _marker = null;
+        _presentation = null;
+        return style.Jpeg == null || _artwork != null;
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        if (_bounds is not { } bounds || Environment.TickCount64 >= _lease) return;
+        if (_bounds is not { } bounds || Environment.TickCount64 >= Volatile.Read(ref _lease)) return;
 
         e.Graphics.Clear(_background);
         foreach (var display in _displays)
@@ -131,22 +150,25 @@ internal sealed class MaskWindow : Form
             var area = display.Bounds;
             area.Offset(-bounds.X, -bounds.Y);
             if (_artwork is { } image) DrawArtwork(e.Graphics, area, image);
-            if (_text.Length == 0)
+            if (_manual && _text.Length == 0)
+                DrawCustomNotice(e.Graphics, area, display.ScalePercent, "远端画面遮罩已开启");
+            else if (_text.Length == 0)
                 DrawNotice(e.Graphics, area, display.ScalePercent, _frontendOnly ? "前端渲染已暂停" : "RDP 已暂停");
             else if (!string.IsNullOrWhiteSpace(_text))
                 DrawCustomNotice(e.Graphics, area, display.ScalePercent, _text);
         }
-        if (_marker is { } marker) DrawMarker(e.Graphics, marker.X - bounds.X, marker.Y - bounds.Y);
+        _marker ??= SampleAppearance(bounds);
         _painted = true;
     }
 
-    private static Bitmap? DecodeArtwork(byte[] jpeg)
+    private static Bitmap? DecodeArtwork(byte[] jpeg, int maximumWidth, int maximumHeight)
     {
         try
         {
             using var stream = new MemoryStream(jpeg, writable: false);
             using var image = Image.FromStream(stream, useEmbeddedColorManagement: false, validateImageData: true);
-            if (image.RawFormat.Guid != ImageFormat.Jpeg.Guid || image.Width is < 1 or > 4096 || image.Height is < 1 or > 4096)
+            if (image.RawFormat.Guid != ImageFormat.Jpeg.Guid || image.Width < 1 || image.Width > maximumWidth ||
+                image.Height < 1 || image.Height > maximumHeight)
                 return null;
             return new Bitmap(image);
         }
@@ -155,6 +177,11 @@ internal sealed class MaskWindow : Form
 
     private static void DrawArtwork(Graphics graphics, Rectangle area, Bitmap image)
     {
+        if (area.Size == image.Size)
+        {
+            graphics.DrawImageUnscaled(image, area.Location);
+            return;
+        }
         float scale = Math.Max((float)area.Width / image.Width, (float)area.Height / image.Height);
         var source = new RectangleF((image.Width - area.Width / scale) / 2, (image.Height - area.Height / scale) / 2,
             area.Width / scale, area.Height / scale);
@@ -177,16 +204,42 @@ internal sealed class MaskWindow : Form
         TextRenderer.DrawText(graphics, caption, font, textBounds, _textColor, alignment);
     }
 
-    private void DrawMarker(Graphics graphics, int x, int y)
+    // Sample only the configured artwork and fill. The receipt contains no desktop pixels.
+    private Marker SampleAppearance(Rectangle bounds)
     {
-        const int cellSize = 8;
-        using var dark = new SolidBrush(MaskBackground);
-        using var light = new SolidBrush(MarkerHighlight);
-        for (int cell = 0; cell < 10; cell++)
+        Color Sample(int part)
         {
-            bool highlighted = cell == 1 || (cell >= 2 && (_nonce & (1 << (cell - 2))) != 0);
-            graphics.FillRectangle(highlighted ? light : dark, x + cell * cellSize, y, cellSize, cellSize);
+            var x = bounds.Width * part / 6;
+            var y = bounds.Height / 4;
+            using var sample = new Bitmap(5, 5);
+            using (var g = Graphics.FromImage(sample))
+            {
+                g.Clear(_background);
+                if (_artwork is { } image)
+                {
+                    g.TranslateTransform(2 - x, 2 - y);
+                    foreach (var display in _displays)
+                    {
+                        var area = display.Bounds;
+                        area.Offset(-bounds.X, -bounds.Y);
+                        DrawArtwork(g, area, image);
+                    }
+                }
+            }
+            int r=0, green=0, b=0;
+            for (int dy=0;dy<5;dy++)
+                for (int dx=0;dx<5;dx++)
+                {
+                    var c=sample.GetPixel(dx,dy);
+                    r+=c.R; green+=c.G; b+=c.B;
+                }
+            return Color.FromArgb(r/25,green/25,b/25);
         }
+        var left=Sample(1);
+        var middle=Sample(3);
+        var right=Sample(5);
+        return new(~(left.ToArgb() & 0xffffff), middle.ToArgb() & 0xffffff,
+            (byte)((77*right.R+150*right.G+29*right.B)>>8));
     }
 
     private void DrawNotice(Graphics graphics, Rectangle area, int scalePercent, string caption)
@@ -252,7 +305,7 @@ internal sealed class MaskWindow : Form
 
     private void RefreshMask()
     {
-        if (!Ready || _activationObserved || Environment.TickCount64 >= _lease ||
+        if (!Ready || _activationObserved || Environment.TickCount64 >= Volatile.Read(ref _lease) ||
             _getDisplays() is not { Length: > 0 } displays)
         {
             Withdraw();
@@ -260,21 +313,23 @@ internal sealed class MaskWindow : Form
         }
 
         Rectangle bounds = displays[0].Bounds;
-        Rectangle markerDisplay = bounds;
         for (int i = 1; i < displays.Length; i++)
         {
             var display = displays[i].Bounds;
             bounds = Rectangle.Union(bounds, display);
-            if (display.Top < markerDisplay.Top || display.Top == markerDisplay.Top && display.Left < markerDisplay.Left)
-                markerDisplay = display;
         }
 
-        bool needsSize = _bounds != bounds || !IsWindowVisible(Handle);
-        bool needsPaint = needsSize || !_painted || !_displays.AsSpan().SequenceEqual(displays);
+        bool geometryChanged = _bounds != bounds || !_displays.AsSpan().SequenceEqual(displays);
+        bool needsSize = geometryChanged || !IsWindowVisible(Handle);
+        bool needsPaint = needsSize || !_painted;
+        if (geometryChanged)
+        {
+            _marker = null;
+            _presentation = null;
+        }
         nint foregroundBefore = needsPaint ? GetForegroundWindow() : 0;
         _bounds = bounds;
         _displays = displays;
-        _marker = new(markerDisplay.Left + 6, markerDisplay.Top + 6, _nonce);
         uint flags = NoActivatePosition | ShowWindow | (needsSize ? 0 : NoMove | NoSize);
         if (!SetWindowPos(Handle, TopmostWindow, bounds.X, bounds.Y, bounds.Width, bounds.Height, flags))
         {
@@ -305,7 +360,7 @@ internal sealed class MaskWindow : Form
         if (!_painted || !IsWindowVisible(Handle) || (state & (Topmost | NoActivate)) != (Topmost | NoActivate) ||
             !GetWindowRect(Handle, out var actual) ||
             Rectangle.FromLTRB(actual.Left, actual.Top, actual.Right, actual.Bottom) != bounds ||
-            Environment.TickCount64 >= _lease)
+            Environment.TickCount64 >= Volatile.Read(ref _lease))
         {
             Withdraw();
             return;
@@ -319,10 +374,13 @@ internal sealed class MaskWindow : Form
             ApplicationLog.Write("remote-mask", $"远端桌面遮罩已绘制 · {background} · {bounds.Width}×{bounds.Height} · {elapsed:F1} ms · {focus}");
         }
         _displayed = true;
+        if (_marker is { } marker)
+            _presentation = new(bounds, marker);
     }
 
     private void Withdraw()
     {
+        _presentation = null;
         if (IsHandleCreated && IsWindowVisible(Handle))
             _ = SetWindowPos(Handle, 0, 0, 0, 0, 0, NoActivatePosition | HideWindow | NoMove | NoSize | NoZOrder);
         _bounds = null;

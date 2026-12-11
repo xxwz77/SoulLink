@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <Version>1.0.9</Version>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="SoulLink" HintPath="$(SoulLinkHostAssembly)" Private="false" />
+    <Reference Include="SoulLink.CoopDogfood.Native" HintPath="$([System.IO.Path]::GetDirectoryName('$(SoulLinkHostAssembly)'))/SoulLink.CoopDogfood.Native.dll" Private="false" />
+    <Compile Include="../../Views/CoopWaitRoomControl.cs" Link="CoopWaitRoomControl.cs" />
+    <Compile Include="../../Views/CoopWaitRoomControl.Workspace.cs" Link="CoopWaitRoomControl.Workspace.cs" />
+    <Compile Include="../../Views/CoopWaitRoomControl.Leaderboards.cs" Link="CoopWaitRoomControl.Leaderboards.cs" />
+    <Compile Include="../../Views/CoopWaitRoomControl.History.cs" Link="CoopWaitRoomControl.History.cs" />
+  </ItemGroup>
+</Project>

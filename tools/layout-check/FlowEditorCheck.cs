@@ -38,6 +38,7 @@ public static class FlowEditorCheck
 
  private static int CheckLaunchModes(AppConfig config, Account account)
  {
+     CheckActionEditorPreparation(config, account);
      var legacy = System.Text.Json.JsonSerializer.Deserialize<ActionItem>("""{"Name":"Old action"}""")!;
      Check(legacy.LaunchMode == ProgramLaunchMode.Explorer, "未保存启动方式的快捷动作使用资源管理器");
      var accountDefaults = System.Text.Json.JsonSerializer.Deserialize<Account>("{}")!;
@@ -154,6 +155,72 @@ public static class FlowEditorCheck
      {
          typeof(FlowEditorWindow).GetField("_closeWithoutPrompt", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(flowEditor, true);
          flowEditor.Close();
+     }
+ }
+
+ private static void CheckActionEditorPreparation(AppConfig config, Account account)
+ {
+     const BindingFlags privateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+     const string betterGi = @"C:\Test\BetterGI.exe";
+     const string ordinaryExe = @"C:\Test\Other.exe";
+     const string customArgs = "--custom \"keep two words\"";
+
+     static T Field<T>(ActionEditorWindow editor, string name) =>
+         (T)typeof(ActionEditorWindow).GetField(name, privateInstance)!.GetValue(editor)!;
+     static ActionItem Capture(ActionEditorWindow editor)
+     {
+         typeof(ActionEditorWindow).GetMethod("CaptureTask", privateInstance)!.Invoke(editor, null);
+         var task = Field<System.Collections.IList>(editor, "_tasks")[0]!;
+         return (ActionItem)task.GetType().GetProperty("Values")!.GetValue(task)!;
+     }
+
+     var legacy = new ActionItem { AccountId = account.Id, ExePath = ordinaryExe, CloseGenshin = true, Arguments = customArgs };
+     var editor = new ActionEditorWindow(legacy, config);
+     try
+     {
+         Check(legacy.StopBgiFirst && Field<StackPanel>(editor, "LegacyBgiPreparation").Visibility == Visibility.Collapsed &&
+             Field<StackPanel>(editor, "BgiQueuePanel").Visibility == Visibility.Collapsed, "旧普通程序动作隐藏 BGI 选项");
+         var saved = Capture(editor);
+         Check(!saved.StopBgiFirst && !saved.CloseGenshin && saved.Arguments == customArgs,
+             "保存普通程序时清理 BGI 选项并保留自定义参数");
+     }
+     finally { editor.Close(); }
+
+     var parameterCases = new[]
+     {
+         ("start", 1), ("--startOneDragon fixture", 2), ("--startGroups fixture", 3),
+         ("--startOneDragon", 2), ("--startGroupsExtra fixture", 4), ("--startOneDragon first second", 4), (customArgs, 4)
+     };
+     foreach (var (arguments, preset) in parameterCases)
+     {
+         editor = new ActionEditorWindow(new ActionItem { AccountId = account.Id, ExePath = betterGi, Arguments = arguments }, config);
+         try
+         {
+             var presets = Field<ComboBox>(editor, "PresetCombo");
+             var path = Field<TextBox>(editor, "ExeBox");
+             Check(presets.SelectedIndex == preset && Field<StackPanel>(editor, "LegacyBgiPreparation").Visibility == Visibility.Visible,
+                 $"BetterGI 保留原有的预设和清场设置 {preset}");
+             if (preset == 3)
+             {
+                 path.Text = @"C:\Test\BetterGI.cmd";
+                 var batch = Capture(editor);
+                 Check(batch.Arguments == arguments && batch.StopBgiFirst,
+                     "切换到 BetterGI 批处理保留参数和清场设置");
+                 path.Text = betterGi;
+                 presets.SelectedIndex = 3;
+             }
+             path.Text = ordinaryExe;
+             Check(Capture(editor).Arguments == (preset == 4 ? arguments : ""),
+                 $"切到普通程序只移除预设生成的参数 {preset}");
+
+             var input = Field<TextBox>(editor, "ArgsBox");
+             input.Text = "--startGroups typed";
+             path.Text = betterGi;
+             Check(presets.SelectedIndex == 4, "手填参数换成 BetterGI 路径时仍处于自定义模式");
+             path.Text = ordinaryExe;
+             Check(Capture(editor).Arguments == "--startGroups typed", "改变路径不会删除手填的参数");
+         }
+         finally { editor.Close(); }
      }
  }
 

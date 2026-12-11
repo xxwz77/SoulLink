@@ -9,19 +9,26 @@ using SoulLink.Services;
 
 namespace SoulLink.Plugins.FreeRdp;
 
-internal sealed class FreeRdpMaskRole(Account account)
+internal sealed class FreeRdpMaskRole(Account account) : IRdpRemoteMaskRole
 {
     private readonly ModuleMessaging.RdpTarget _configuredTarget = ModuleMessaging.RdpTarget.From(account);
     private Task<RdpSessionOperation.Session?>? _boundLogin;
     private long _nextBindAt;
-    internal bool HasBoundLogin => _boundLogin is { IsCompletedSuccessfully: true, Result: not null };
-    internal RdpSessionOperation.Session? BoundLogin => _boundLogin is { IsCompletedSuccessfully: true } login
+    public bool HasBoundLogin => _boundLogin is { IsCompletedSuccessfully: true, Result: not null };
+    public RdpSessionOperation.Session? BoundLogin => _boundLogin is { IsCompletedSuccessfully: true } login
         ? login.Result : null;
 
-    internal string User => _configuredTarget.User;
+    public string User => _configuredTarget.User;
     internal int SessionId => AccountStateCenter.Get(_configuredTarget.Id)?.SessionId ?? 0;
 
-    internal sealed record Binding(RdpSessionOperation.Session Login, SecurityIdentifier Owner, RelayClient Relay, uint AgentPid);
+    internal static RdpRemoteMaskLease? CreateLease(Account account, string host)
+    {
+        const string resource = "SoulLink.FreeRdp.RemoteMask.exe";
+        var assembly = typeof(FreeRdpMaskRole).Assembly;
+        return assembly.GetManifestResourceInfo(resource) != null && CanUseHost(account, host)
+            ? new(new FreeRdpMaskRole(account), () => RdpRemoteMaskHelper.Open(assembly, resource))
+            : null;
+    }
 
     internal static bool CanUseHost(Account account, string host) =>
         RdpSessionOperation.UsesLocalSession(account.RdpHost, AccountScope.IsLanAgentPaired(account))
@@ -38,7 +45,7 @@ internal sealed class FreeRdpMaskRole(Account account)
         && expected.OwnerSid == current.OwnerSid && expected.LogonTime == current.LogonTime
         && RdpSessionOperation.IsSafeRdp(current, console);
 
-    internal void ObserveReady(bool hasGraphics)
+    public void ObserveReady(bool hasGraphics)
     {
         long now = Environment.TickCount64;
         if (_boundLogin is { IsFaulted: true } failed && now >= _nextBindAt)
@@ -59,7 +66,7 @@ internal sealed class FreeRdpMaskRole(Account account)
         }
     }
 
-    internal Binding? TryBind(int sessionId, CancellationToken ct, out string error)
+    public RdpRemoteMaskBinding? TryBind(int sessionId, CancellationToken ct, out string error)
     {
         error = "目标账号未授权远控、配置已变更，或 Experimental / FreeRDP 未启用。";
         var currentAccount = ReadAuthorizedAccount(ct);
@@ -74,27 +81,27 @@ internal sealed class FreeRdpMaskRole(Account account)
         if (RelayClient.FindLiveForAccount(currentAccount, sessionId, out _) is not { } relay) return null;
         var owner = new SecurityIdentifier(login.OwnerSid);
         if (!relay.MatchesFileDropPeer(owner, out uint agentPid)) return null;
-        var binding = new Binding(login, owner, relay, agentPid);
+        var binding = new RdpRemoteMaskBinding(login, owner, relay, agentPid);
         if (!StillAuthorized(binding, ct)) return null;
         error = "";
         return binding;
     }
 
-    internal bool StillAuthorized(Binding binding, CancellationToken ct)
+    public bool StillAuthorized(RdpRemoteMaskBinding binding, CancellationToken ct)
     {
         if (!IsSameAuthorizedLogin(binding, ct)) return false;
         int id = binding.Login.Id;
-        var relay = binding.Relay;
-        return relay.AccountId == _configuredTarget.Id && relay.AgentSessionLogon == binding.Login.LogonTime
+        return binding.Relay is { } relay &&
+            relay.AccountId == _configuredTarget.Id && relay.AgentSessionLogon == binding.Login.LogonTime
             && relay.IsRemoteControlEnabled && ReferenceEquals(relay, RelayClient.FindLiveBySession(id))
             && relay.MatchesFileDropPeer(binding.Owner, out uint pid) && pid == binding.AgentPid && pid == relay.AgentPid
             && !ct.IsCancellationRequested;
     }
 
-    internal bool IsSameAuthorizedLogin(Binding binding, CancellationToken ct) => ReadAuthorizedAccount(ct) != null &&
+    public bool IsSameAuthorizedLogin(RdpRemoteMaskBinding binding, CancellationToken ct) => ReadAuthorizedAccount(ct) != null &&
         SameActiveLogin(binding.Login, RdpSessionOperation.Inspect(binding.Login.Id), WtsSessionQuery.WTSGetActiveConsoleSessionId(), SessionId);
 
-    internal bool RelayChanged(Binding previous) => !previous.Relay.IsConnected ||
+    public bool RelayChanged(RdpRemoteMaskBinding previous) => previous.Relay?.IsConnected != true ||
         !ReferenceEquals(previous.Relay, RelayClient.FindLiveBySession(previous.Login.Id));
 
     private Account? ReadAuthorizedAccount(CancellationToken ct)

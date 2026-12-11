@@ -1,0 +1,20 @@
+<UserControl x:Class="SoulLink.Controls.RdpSessionMaskSettings"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ xmlns:ctl="clr-namespace:SoulLink.Controls">
+ <StackPanel Margin="0,8,0,0">
+  <CheckBox x:Name="RemoteViewportMaskCheck" Style="{StaticResource GlassCheckBox}"
+            Content="显示此会话的远端遮罩"
+            Checked="RemoteViewportMask_Changed" Unchecked="RemoteViewportMask_Changed"
+            AutomationProperties.AutomationId="RdpRemoteViewportMaskSetting" IsEnabled="False" />
+  <TextBlock x:Name="RemoteViewportMaskStatus" Style="{StaticResource Caption}" Margin="28,6,0,0"
+             AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap" />
+  <TextBlock x:Name="AppearanceHeading" Text="手动遮罩与图形传输暂停" Style="{StaticResource Label}" Margin="0,10,0,0" />
+  <ctl:RdpPauseMaskSettings x:Name="AppearanceEditor" SharedTransportStyle="True"
+                            AllowApplyAll="False" Margin="0,8,0,0" />
+  <StackPanel x:Name="FrontendSection" Visibility="Collapsed">
+   <TextBlock Text="前台停止渲染" Style="{StaticResource Label}" Margin="0,12,0,0" />
+   <ctl:RdpPauseMaskSettings x:Name="FrontendEditor" FrontendOnly="True" AllowApplyAll="False" Margin="0,6,0,0" />
+  </StackPanel>
+ </StackPanel>
+</UserControl>

@@ -34,6 +34,26 @@ namespace SoulLink.Views
         private bool _pageActive;
         private SoulLink.Plugins.ISoulLinkDesktopPlugin? _mojanViewPlugin;
         private bool _mojanViewActive;
+        private SoulLink.Plugins.ISoulLinkDesktopPlugin? _coopViewPlugin;
+        private bool _coopViewActive;
+        internal static volatile ICoopWaitRoomAccess? CoopWaitRoomAccess;
+        private static CoopPresenceAccess? _activeCoopWaitRoomAccess;
+
+        internal static CoopPresenceAccess StartCoopWaitRoomAccess()
+        {
+            var access = new CoopPresenceAccess(AppIdentity.DataDir);
+            Volatile.Write(ref _activeCoopWaitRoomAccess, access);
+            return access;
+        }
+
+        internal static void StopCoopWaitRoomAccess(CoopPresenceAccess access)
+        {
+            Interlocked.CompareExchange(ref _activeCoopWaitRoomAccess, null, access);
+            access.Dispose();
+        }
+
+        internal static ICoopWaitRoomAccess ResolveCoopWaitRoomAccess() => CoopWaitRoomAccess ??
+            Volatile.Read(ref _activeCoopWaitRoomAccess) ?? throw new InvalidOperationException("SoulLink-联机狗粮模块尚未启动。");
         private int _roomLoadsInFlight;
         private int _roomListRequest;
 
@@ -60,16 +80,17 @@ namespace SoulLink.Views
 
             Unloaded += (_, __) =>
             {
-                DesktopPlugins.Changed -= RefreshMojanAvailability;
+                DesktopPlugins.Changed -= RefreshModuleAvailability;
                 LobbyConnection.Instance.StateChanged -= OnConnStateChanged;
                 OnPageDeactivated();
                 DetachMojanLobby();
+                DetachCoopLobby();
                 LobbyConnection.Instance.StopRoomHeartbeat();
             };
             Loaded += (_, __) =>
             {
-                DesktopPlugins.Changed += RefreshMojanAvailability;
-                RefreshMojanAvailability();
+                DesktopPlugins.Changed += RefreshModuleAvailability;
+                RefreshModuleAvailability();
             };
 
             if (_rooms.Count == 0)
@@ -88,7 +109,7 @@ namespace SoulLink.Views
         {
             if (_pageActive) return;
             _pageActive = true;
-            RefreshMojanAvailability();
+            RefreshModuleAvailability();
         }
 
         private void ActivateSoulLinkLobby()
@@ -107,6 +128,7 @@ namespace SoulLink.Views
             _pageActive = false;
             DeactivateSoulLinkLobby();
             DeactivateMojanLobby();
+            DeactivateCoopLobby();
         }
 
         private void DeactivateSoulLinkLobby()
@@ -117,11 +139,11 @@ namespace SoulLink.Views
             _pageActivity = null;
         }
 
-        private void RefreshMojanAvailability()
+        private void RefreshModuleAvailability()
         {
             if (!Dispatcher.CheckAccess())
             {
-                if (!Dispatcher.HasShutdownStarted) _ = Dispatcher.InvokeAsync(RefreshMojanAvailability);
+                if (!Dispatcher.HasShutdownStarted) _ = Dispatcher.InvokeAsync(RefreshModuleAvailability);
                 return;
             }
 
@@ -131,7 +153,14 @@ namespace SoulLink.Views
 
             bool replacing = plugin == null && DesktopPlugins.IsReplacing && DesktopPlugins.IsSignedIn;
             MojanTab.Visibility = plugin != null || replacing ? Visibility.Visible : Visibility.Collapsed;
-            if (MojanTab.IsChecked == true)
+            var coop = DesktopPlugins.GetActive(DesktopPlugins.CoopDogfoodId);
+            if (_coopViewPlugin != null && !ReferenceEquals(_coopViewPlugin, coop))
+                DetachCoopLobby();
+            bool replacingCoop = coop == null && DesktopPlugins.IsReplacingModule(DesktopPlugins.CoopDogfoodId) && DesktopPlugins.IsSignedIn;
+            CoopWaitRoomTab.Visibility = coop != null || replacingCoop ? Visibility.Visible : Visibility.Collapsed;
+            if (CoopWaitRoomTab.IsChecked == true && CoopWaitRoomTab.Visibility == Visibility.Visible)
+                ShowCoopWaitRoom(coop, replacingCoop);
+            else if (MojanTab.IsChecked == true)
                 ShowLobby(plugin, replacing);
             else
                 ShowLobby(null);
@@ -185,11 +214,24 @@ namespace SoulLink.Views
             return _mojanViewActive && ReferenceEquals(_mojanViewPlugin, plugin);
         }
 
+        internal bool OpenCoopDogfoodModule()
+        {
+            if (!_pageActive || DesktopPlugins.GetActive(DesktopPlugins.CoopDogfoodId) is not { } plugin) return false;
+            ShowCoopWaitRoom(plugin);
+            return _coopViewActive && ReferenceEquals(_coopViewPlugin, plugin);
+        }
+
         private void LobbySection_Click(object sender, RoutedEventArgs e)
             => SelectLobbySection((ToggleButton)sender);
 
         internal void SelectLobbySection(ToggleButton tab)
         {
+            if (ReferenceEquals(tab, CoopWaitRoomTab) && CoopWaitRoomTab.Visibility == Visibility.Visible)
+            {
+                var coop = DesktopPlugins.GetActive(DesktopPlugins.CoopDogfoodId);
+                ShowCoopWaitRoom(coop, replacing: coop == null);
+                return;
+            }
             if (!ReferenceEquals(tab, MojanTab))
             {
                 ShowLobby(null);
@@ -202,6 +244,9 @@ namespace SoulLink.Views
 
         private void ShowLobby(SoulLink.Plugins.ISoulLinkDesktopPlugin? plugin, bool replacing = false)
         {
+            CoopWaitRoomTab.IsChecked = false;
+            CoopWaitRoomView.Visibility = Visibility.Collapsed;
+            DeactivateCoopLobby();
             bool showMojan = plugin != null || replacing;
             MojanTab.IsChecked = showMojan;
             SoulLinkTab.IsChecked = !showMojan;
@@ -223,6 +268,61 @@ namespace SoulLink.Views
                 DeactivateMojanLobby();
                 ActivateSoulLinkLobby();
             }
+        }
+
+        private void ShowCoopWaitRoom(SoulLink.Plugins.ISoulLinkDesktopPlugin? plugin, bool replacing = false)
+        {
+            SoulLinkTab.IsChecked = false;
+            MojanTab.IsChecked = false;
+            CoopWaitRoomTab.IsChecked = true;
+            SoulLinkLobby.Visibility = Visibility.Collapsed;
+            MojanHostView.Visibility = Visibility.Collapsed;
+            CoopWaitRoomView.Visibility = Visibility.Visible;
+            if (!_pageActive) return;
+
+            DeactivateSoulLinkLobby();
+            DeactivateMojanLobby();
+            if (replacing)
+            {
+                CoopWaitRoomView.Content ??= CreateMojanStatus("正在切换 SoulLink-联机狗粮模块版本…");
+                return;
+            }
+            if (plugin == null || _coopViewActive) return;
+            try
+            {
+                if (!ReferenceEquals(_coopViewPlugin, plugin))
+                {
+                    CoopWaitRoomView.Content = DesktopPlugins.CreateModuleView(plugin);
+                    _coopViewPlugin = plugin;
+                }
+                _coopViewActive = true;
+                plugin.SetLobbyViewActive((FrameworkElement)CoopWaitRoomView.Content, true);
+            }
+            catch (Exception ex)
+            {
+                DetachCoopLobby();
+                CoopWaitRoomView.Content = CreateMojanStatus("无法打开 SoulLink-联机狗粮模块。");
+                App.AppendErrorLog("LobbyPage.ActivateCoopDogfood", ex);
+            }
+        }
+
+        private void DeactivateCoopLobby()
+        {
+            if (!_coopViewActive) return;
+            _coopViewActive = false;
+            try
+            {
+                if (CoopWaitRoomView.Content is FrameworkElement view)
+                    _coopViewPlugin?.SetLobbyViewActive(view, false);
+            }
+            catch (Exception ex) { App.AppendErrorLog("LobbyPage.DeactivateCoopDogfood", ex); }
+        }
+
+        private void DetachCoopLobby()
+        {
+            DeactivateCoopLobby();
+            CoopWaitRoomView.Content = null;
+            _coopViewPlugin = null;
         }
 
         private static TextBlock CreateMojanStatus(string text) => new()

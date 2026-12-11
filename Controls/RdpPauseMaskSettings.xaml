@@ -48,7 +48,7 @@
      </Grid.ColumnDefinitions>
      <TextBlock x:Name="ImageStatus" Style="{StaticResource Caption}" TextTrimming="CharacterEllipsis"
                 VerticalAlignment="Center" />
-     <Button Grid.Column="1" x:Name="ImageButton" Content="选图片" Click="ChooseImage_Click"
+     <Button Grid.Column="1" x:Name="ImageButton" Content="选图片" ToolTip="原图最大 128 MiB。保存时等比缩小至 1920×1080 以内，并压缩为不超过 2 MiB 的 JPEG。" Click="ChooseImage_Click"
              Style="{StaticResource GhostButton}" Padding="9,4" Margin="6,0,0,0" />
     </Grid>
     <CheckBox Grid.Row="2" x:Name="ShowCaption" Content="显示文字" Style="{StaticResource GlassCheckBox}"

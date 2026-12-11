@@ -205,6 +205,7 @@ namespace SoulLink.Views
             // 联机大厅是独立页面，不再回连会话相关的动作。
             // （原来的在线会话页已被 LobbyPage 取代）
             ConsoleView.MainWindowRef = this;
+            Closed += (_, _) => ConsoleView.OnMainWindowClosed();
             ConsoleView.ViewPage.IsVisibleChanged += (_, e) => Backdrop.SetRemoteViewVisible((bool)e.NewValue);
             Backdrop.SetRemoteViewVisible(ConsoleView.ViewPage.IsVisible);
             ConsoleView.AddRequested += () => NavigateTo("sessions");
@@ -600,6 +601,10 @@ namespace SoulLink.Views
 
         private void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
+            // Native startup belongs to the window, not to whichever page
+            // happens to load, paint or later open the Settings projection.
+            (App.IsNativeStartupQaFixture?_offlineStartupConsole:ConsoleView)?.QueueNativeStartupFromMainWindow();
+            if(App.IsNativeStartupQaFixture)return;
             App.Breadcrumb("MainWindow.Loaded");
             if (!ThemeManager.AnimationsDisabled)
                 TryBeginStoryboard(FindResource("FadeIn") as Storyboard);
@@ -614,6 +619,22 @@ namespace SoulLink.Views
         }
 
         private bool _startupPageApplied;
+
+        internal bool TryShowStartupRdpPage(ConsolePage page)
+        {
+            if (App.IsNativeStartupQaFixture && ReferenceEquals(_offlineStartupConsole, page) &&
+                IsVisible && WindowState != WindowState.Minimized)
+            {
+                page.Visibility = Visibility.Visible;
+                return page.IsVisible;
+            }
+            if (!ReferenceEquals(ConsoleView,page) || !IsVisible || WindowState==WindowState.Minimized)
+                return false;
+            if (_activePage=="console") return true;
+            if (_startupPageApplied || _activePage!="overview") return false;
+            SetActivePage("console");
+            return _activePage=="console";
+        }
 
         /// <summary>标题栏副标题显示版本号（从程序集读取，升版本后自动跟随）。</summary>
         private void ShowVersion()

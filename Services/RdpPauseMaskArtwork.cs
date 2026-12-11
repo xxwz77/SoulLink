@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
+using System.Security.Principal;
 using SoulLink.Models;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -9,7 +11,8 @@ namespace SoulLink.Services;
 
 internal static class RdpPauseMaskArtwork
 {
-    internal const int MaximumBytes = 2 * 1024 * 1024;
+    internal const int MaximumBytes = RdpMaskArtworkCache.MaximumBytes;
+    private static readonly ConcurrentDictionary<Guid, string> SharedRevisions = new();
 
     private static string PathFor(Guid revision) =>
         Path.Combine(ConfigStore.ConfigDir, "rdp-mask-artwork", $"{revision:N}.jpg");
@@ -20,12 +23,16 @@ internal static class RdpPauseMaskArtwork
         double scale = Math.Min(1920d / image.PixelWidth, 1080d / image.PixelHeight);
         if (scale < 1) image = new TransformedBitmap(image, new ScaleTransform(scale, scale));
         var pixels = new FormatConvertedBitmap(image, PixelFormats.Bgr24, null, 0);
-        var encoder = new JpegBitmapEncoder { QualityLevel = 88 };
-        encoder.Frames.Add(BitmapFrame.Create(pixels, null, null, null));
-        using var output = new MemoryStream();
-        encoder.Save(output);
-        if (output.Length > MaximumBytes) throw new InvalidDataException("处理后的图片超过 2 MB。");
-        return output.ToArray();
+        var frame = BitmapFrame.Create(pixels, null, null, null);
+        foreach (int quality in new[] { 88, 80, 70, 60 })
+        {
+            var encoder = new JpegBitmapEncoder { QualityLevel = quality };
+            encoder.Frames.Add(frame);
+            using var output = new MemoryStream();
+            encoder.Save(output);
+            if (output.Length <= MaximumBytes) return output.ToArray();
+        }
+        throw new InvalidDataException("图片压缩后仍超过 2 MiB，请选择较小的图片。");
     }
 
     internal static bool HasImage(Guid revision) => revision != Guid.Empty && File.Exists(PathFor(revision));
@@ -63,9 +70,24 @@ internal static class RdpPauseMaskArtwork
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
     }
 
+    internal static bool TryPublishShared(Guid revision, SecurityIdentifier reader, out string digest)
+    {
+        digest = "";
+        if (revision == Guid.Empty) return false;
+        if (SharedRevisions.TryGetValue(revision, out var known) && RdpMaskArtworkCache.TryReuse(known, reader))
+        {
+            digest = known;
+            return true;
+        }
+        if (Read(revision) is not { } jpeg || !RdpMaskArtworkCache.TryPublish(jpeg, reader, out digest)) return false;
+        SharedRevisions[revision] = digest;
+        return true;
+    }
+
     internal static void Delete(Guid revision)
     {
         if (revision == Guid.Empty) return;
+        SharedRevisions.TryRemove(revision, out _);
         try { File.Delete(PathFor(revision)); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }

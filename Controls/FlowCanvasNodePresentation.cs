@@ -11,8 +11,7 @@ internal static class FlowCanvasNodePresentation
     internal readonly record struct ContactScope(string AccountId, string User, string Group, string Expected, bool Negated);
     internal readonly record struct NodeText(string Title, string Summary, string Detail);
 
-    internal static bool IsGroupCondition(FlowNode node) =>
-        node.Type is FlowNodeType.CondScriptGroupState or FlowNodeType.TrigScriptGroup;
+    internal static bool IsGroupCondition(FlowNode node) => node.IsGroupStatusContact;
 
     internal static ContactScope Scope(FlowNode node, string accountId) =>
         new(accountId, node.Get("user"), node.Get("group"), node.Get("expect", "finished"), node.Negated);
@@ -35,7 +34,7 @@ internal static class FlowCanvasNodePresentation
             {
                 "never" => "从没跑过",
                 "running" => "执行中",
-                "finished" or "done" => "已结束",
+                "finished" or "done" => "已完成",
                 "failed" => "失败或被取消",
                 _ => "选择无效"
             };
@@ -43,7 +42,16 @@ internal static class FlowCanvasNodePresentation
                 : !HasAccount(node, accountId) ? "未选择目标账号"
                 : predicate is not { Available: true } ? "判定数据不可用"
                 : predicate.Value ? "触点满足" : "触点不满足";
-            string actual = ActualGroup(group, node, accountId, observed, now);
+            string actual = predicate?.ObservedGroupState switch
+            {
+                "Finished" => "最近一次已完成",
+                "Failed" => "最近一次失败",
+                "Cancelled" => "最近一次已取消",
+                "Interrupted" => "最近一次已中断",
+                "Running" => "该组当前运行",
+                "Never" => "今日无运行记录",
+                _ => ActualGroup(group, node, accountId, observed, now),
+            };
             return new(title, $"期望：{expect}\n{condition} · {actual}",
                 $"配置组：{OrNotSelected(group)}\n期望状态：{expect}\n条件判定：{condition}{(node.Negated ? "（触点已取反）" : "")}\n账号实况：{actual}");
         }

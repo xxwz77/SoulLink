@@ -168,6 +168,8 @@ namespace SoulLink.Models
         public Dictionary<string, string> ScheduleCycleDay { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         /// <summary>定时触点最后触发的计划基准日。实际时刻可以受递增延时影响。</summary>
         public Dictionary<string, DateTime> ScheduleLastTriggeredDay { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public Guid? CoopOwnedOnlineCommand { get; set; }
         private long _lastScheduleScanTicks;
 
         internal DateTime? RecordScheduleScan(DateTime now)
@@ -403,7 +405,9 @@ namespace SoulLink.Models
         /// <summary>注销目标会话（关闭其中所有程序，不可恢复）。</summary>
         ActSessionLogoff = 48,
         /// <summary>重连目标会话（连接/恢复 RDP 画面）。</summary>
-        ActSessionReconnect = 49, ActSendQqScreenshot = 50, ActSendThirdPartyNotification = 51
+        ActSessionReconnect = 49, ActSendQqScreenshot = 50, ActSendThirdPartyNotification = 51,
+        CondBgiTaskCompleted = 52, CondCoopLogAfterBulk = 53, ActCoopWaitRoomJoin = 54, ActCoopFinish = 55,
+        ActCoopWaitRoomOffline = 56
     }
 
     /// <summary>Editor workflow-tree identity and optional remark; ignored by execution.</summary>
@@ -428,6 +432,8 @@ namespace SoulLink.Models
         [JsonIgnore] public string Title => FlowNodeCatalog.TitleOf(Type);
         [JsonIgnore] public bool IsTrigger => Kind == FlowNodeKind.Trigger;
         [JsonIgnore] public bool IsContact => Kind == FlowNodeKind.Trigger || Kind == FlowNodeKind.Condition;
+        [JsonIgnore] internal bool IsGroupStatusContact => Type is FlowNodeType.CondScriptGroupState or FlowNodeType.TrigScriptGroup;
+        [JsonIgnore] internal bool LatchesContact => Type != FlowNodeType.TrigManual && GetBool("latch", !IsGroupStatusContact);
         public string Get(string key, string fallback = "") => Params != null && Params.TryGetValue(key, out var v) ? v ?? fallback : fallback;
         public int GetInt(string key, int fallback) => int.TryParse(Get(key), out int v) ? v : fallback;
         /// <summary>读小数参数（图片点选存的是归一化比例 0~1）。</summary>
@@ -461,6 +467,7 @@ namespace SoulLink.Models
         public PlcSignal(bool value, bool available = true) { Value = value; Available = available; }
         internal DateTime? ScheduleDay { get; init; }
         internal DateTime? TriggerAt { get; init; }
+        internal string? ObservedGroupState { get; init; }
         public static implicit operator PlcSignal(bool value) => new(value, true);
     }
 
@@ -500,6 +507,19 @@ namespace SoulLink.Models
         public double ElapsedSeconds { get; set; }
         public string Message { get; set; } = "";
         public DateTime At { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public FlowBgiRunReceipt? BgiRun { get; set; }
+    }
+
+    public sealed record FlowBgiRunReceipt(string Exe, string TaskName, bool OneDragon, int Pid,
+        DateTime ProcessStartUtc, DateTime LogDay, long LogOffset, string LogIdentity, string LogFingerprint)
+    {
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public DateTime? CompletedAt { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? CompletionGroup { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool RideObservedWhileWaiting { get; set; }
     }
 
     /// <summary>

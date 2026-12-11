@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Threading;
@@ -10,14 +9,6 @@ using SoulLink.Models;
 using SoulLink.Services;
 
 namespace SoulLink.Plugins.FreeRdp;
-
-internal static class RdpWakeClock
-{
-    // The native SDL viewer uses this exact clock. Environment.TickCount64 can
-    // use a different resolution on current Windows runtimes.
-    [DllImport("kernel32.dll", ExactSpelling = true)]
-    internal static extern long GetTickCount64();
-}
 
 internal sealed partial class RdpRenderClient
 {
@@ -29,7 +20,7 @@ internal sealed partial class RdpRenderClient
     private RemovalWatch? _removalWatch;
 
     private sealed record RemovalWatch(WakeEvent Event, Process Process, nint Window, long Ticket,
-        FreeRdpMaskLease.Removal Removal);
+        RdpRemoteMaskLease.Removal Removal);
 
     private void OpenWakeEvent(ProcessStartInfo start)
     {
@@ -114,7 +105,7 @@ internal sealed partial class RdpRenderClient
         }));
     }
 
-    private bool PostMaskGone(long ticket, FreeRdpMaskLease.Removal? confirmedRemoval)
+    private bool PostMaskGone(long ticket, RdpRemoteMaskLease.Removal? confirmedRemoval)
     {
         if (ReadProperty(WakeEventProtocolProperty) != 1)
             return Post(RemoteMaskGateMessage, (int)MaskGate.Gone);

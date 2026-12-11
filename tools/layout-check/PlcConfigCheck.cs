@@ -9,7 +9,7 @@ public static class PlcConfigCheck
  public static int Main()
  {
   string dir=Path.Combine(Path.GetTempPath(),"SoulLinkPlcConfigCheck-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(dir);
-  string path=Path.Combine(dir,"config.json");Environment.SetEnvironmentVariable("SOULLINK_CONFIG",path);
+  string path=Path.Combine(dir,"config.json");Environment.SetEnvironmentVariable("SOULLINK_CONFIG",path);Environment.SetEnvironmentVariable("SOULLINK_DATA_DIR",dir);
   string json="""{"Accounts":[{"Id":"a1","UserName":"tester"}],"Automations":[{"Id":"flow1","Name":"old","AccountId":"a1","Nodes":[{"Id":"c","Kind":"Condition","Type":"CondTimeRange","Params":{"from":"00:00","to":"23:59"}},{"Id":"a","Kind":"Action","Type":"ActDelay","Params":{"seconds":"0"}}],"Edges":[{"From":"c","To":"a","Branch":""}],"Active":true,"Latched":["c"]}]}""";
   File.WriteAllText(path,json);
   var cfg=ConfigStore.Load();
@@ -19,7 +19,9 @@ public static class PlcConfigCheck
   var jsonOptions=new JsonSerializerOptions{Converters={new System.Text.Json.Serialization.JsonStringEnumConverter()}};
   var saved=JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(path),jsonOptions)!;
   Check(saved.Automations[0].EngineVersion==2&&!saved.Automations[0].Active&&saved.Automations[0].Latched.Count==0,"新格式落盘且清旧锁存");
-  var flow=cfg.Automations[0];flow.Nodes.Add(new FlowNode{Id="end",Kind=FlowNodeKind.Terminate,Type=FlowNodeType.ActEndFlow,DayBoundaryHour=4});flow.DailyLatchKey="2026-11-17";flow.RunDayKey="2026-11-17";flow.RunComplete=true;flow.WaitingActions.Add("a");flow.RunningActions["a"]=new FlowActionResult{Ok=true,Message="done"};ConfigStore.Save(cfg);
+  var flow=cfg.Automations[0];flow.Nodes.Add(new FlowNode{Id="end",Kind=FlowNodeKind.Terminate,Type=FlowNodeType.ActEndFlow,DayBoundaryHour=4});
+  flow.Edges.Add(new FlowEdge { From = "a", To = "end" });
+  flow.DailyLatchKey="2026-11-17";flow.RunDayKey="2026-11-17";flow.RunComplete=true;flow.WaitingActions.Add("a");flow.RunningActions["a"]=new FlowActionResult{Ok=true,Message="done"};ConfigStore.Save(cfg);
   var reboot=ConfigStore.Load();var savedFlow=reboot.Automations[0];var at=new DateTime(2026,11,18,3,59,59);
   Check(savedFlow.DailyLatchKey=="2026-11-17"&&PlcLogic.IsRunComplete(savedFlow,at),"04:00 前 END 重启保留");
   Check(!PlcLogic.IsRunComplete(savedFlow,at.AddSeconds(1))&&PlcLogic.DayKey(at.AddSeconds(1),4)=="2026-11-18","04:00 整跨日释放");

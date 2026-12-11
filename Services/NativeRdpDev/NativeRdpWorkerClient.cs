@@ -1,0 +1,131 @@
+#if NATIVE_RDP_CONNECTION_WORKER
+using System;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace SoulLink.Services;
+
+internal sealed class NativeRdpWorkerClient(NativeRdpWorkerProcess process) : IAsyncDisposable
+{
+    private readonly object _lane=new();
+    private Task? _disposed;
+    internal NativeRdpWorkerProcess Process=>process;
+    internal NativeRdpWorkerChannel Channel=>process.Channel;
+
+    internal T Call<T>(NativeRdpWorkerOperation operation,byte[] request) where T:unmanaged
+    {
+        lock(_lane)
+        {
+            if(_disposed!=null)throw new ObjectDisposedException(nameof(NativeRdpWorkerClient));
+            using var wait=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            Channel.SendAsync((byte)operation,request,wait.Token).AsTask().GetAwaiter().GetResult();
+            var response=NativeRdpWorkerWire.Require(Channel.ReceiveAsync(wait.Token).AsTask().GetAwaiter().GetResult(),
+                NativeRdpWorkerOperation.Result);
+            return NativeRdpWorkerWire.Unpack<T>(response.Payload);
+        }
+    }
+
+    internal SameStreamSessionHint? ReadWindowsSession()
+    {
+        var hint=Call<SameStreamSessionHint>(NativeRdpWorkerOperation.WindowsSession,[]);
+        return hint.Valid?hint:null;
+    }
+
+    internal uint Input(in NativeManualRequest input)=>
+        Call<uint>(NativeRdpWorkerOperation.Input,NativeRdpWorkerWire.Pack(input));
+
+    public ValueTask DisposeAsync()
+    {
+        lock(_lane)return new(_disposed??=StopAsync());
+    }
+
+    private async Task StopAsync()
+    {
+        try
+        {
+            if(process.Exited.IsCompleted)return;
+            using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(1));
+            try
+            {
+                await Channel.SendAsync((byte)NativeRdpWorkerOperation.Stop,ReadOnlyMemory<byte>.Empty,deadline.Token)
+                    .ConfigureAwait(false);
+                await process.Exited.WaitAsync(deadline.Token).ConfigureAwait(false);
+            }
+            catch(Exception error) when(error is IOException or OperationCanceledException or ObjectDisposedException) { }
+        }
+        finally{await process.DisposeAsync().ConfigureAwait(false);}
+    }
+}
+
+internal sealed class NativeRdpWorkerBitmap(NativeRdpWorkerClient client,NativeRdpWorkerRaster raster,
+    NativeRdpWorkerInputWake wake,bool manual,bool wakesOnInput)
+    : IDevSustainOutputNative,IDevSustainManualWriter,IExactWindowsSessionHint,IDevInputWakeHint
+{
+    // DevSustainSession holds its native-operation lock across Poll and ReadWindowsSessionHint.
+    private SameStreamSessionHint? _windowsHint;
+
+    public bool HasManualWriter=>manual;
+    public Action? WakeOnInput=>wakesOnInput?wake.Signal:null;
+    public DevSustainReply Poll(byte[]? output,ulong afterSequence,uint waitMs)=>PollOutput(output,afterSequence,waitMs,0).Sustain;
+    public DevNativeOutputReply PollOutput(byte[]? output,ulong afterSequence,uint waitMs,uint intent)
+    {
+        _windowsHint = null;
+        try
+        {
+            var poll=new NativeRdpBitmapPoll(afterSequence,waitMs,intent,output!=null?1u:0u);
+            var result=client.Call<NativeRdpBitmapPollResult>(NativeRdpWorkerOperation.BitmapPoll,NativeRdpWorkerWire.Pack(poll));
+            var reply=result.Output;
+            if (result.Windows.Valid) _windowsHint = result.Windows;
+            if(reply.Sustain.FrameBytes==raster.Capacity && output!=null)raster.CopyTo(output);
+            return reply;
+        }
+        catch(Exception error) when(error is IOException or OperationCanceledException or ObjectDisposedException)
+        {return new(){Sustain=new(){Stop=6}};}
+    }
+
+    public uint WriteInput(in NativeManualRequest input)=>manual?client.Input(in input):0x400;
+    public SameStreamSessionHint? ReadWindowsSessionHint()=>_windowsHint;
+    public void Dispose()
+    {
+        try{client.DisposeAsync().AsTask().GetAwaiter().GetResult();}
+        finally
+        {
+            wake.Dispose();
+            raster.Dispose();
+        }
+    }
+}
+
+#if NATIVE_A3_RETAINED_GPU
+internal sealed class NativeRdpWorkerGpu(NativeRdpWorkerClient client,NativeRdpWorkerStarted started)
+    : IExactNativeManualInput
+{
+    private A3PinnedNativeBundle.GpuReadout _latest;
+    internal bool SupportsReduced=>started.Reduced;
+    internal bool SupportsRepaint=>started.Repaint;
+    internal bool SupportsOutput=>started.Output;
+    public bool SupportsVerifiedManualInput=>started.Manual;
+    internal A3PinnedNativeBundle.GpuReadout ReadStatus()=>
+        _latest.Abi!=0?_latest:client.Call<A3PinnedNativeBundle.GpuReadout>(NativeRdpWorkerOperation.GpuStatus,[]);
+    internal DevNativeOutputReply Poll(ulong after,uint intent)
+    {
+        var command=new NativeRdpGpuPoll(after,intent);
+        var result=client.Call<NativeRdpGpuPollResult>(NativeRdpWorkerOperation.GpuPoll,NativeRdpWorkerWire.Pack(command));
+        _latest=result.Status;
+        return result.Poll;
+    }
+    internal uint SetReduced(uint value)=>
+        client.Call<uint>(NativeRdpWorkerOperation.GpuReduction,NativeRdpWorkerWire.Pack(value));
+    internal uint Repaint()=>client.Call<uint>(NativeRdpWorkerOperation.GpuRepaint,[]);
+    internal SameStreamSessionHint? ReadWindows()=>client.ReadWindowsSession();
+    public NativeManualScope? ReadManualScope(long presenterEpoch,ulong painted)
+    {
+        var request=new NativeRdpManualProbe(presenterEpoch,painted);
+        var scope=client.Call<NativeManualScope>(NativeRdpWorkerOperation.GpuManualScope,NativeRdpWorkerWire.Pack(request));
+        return scope.Valid && scope.Attempt==client.Process.Attempt?scope:null;
+    }
+    public uint WriteManualInput(in NativeManualRequest input)=>client.Input(in input);
+}
+#endif
+#endif

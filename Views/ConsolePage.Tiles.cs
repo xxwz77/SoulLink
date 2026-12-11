@@ -35,6 +35,8 @@ namespace SoulLink.Views
             public Border Chrome = null!;
             public Border Header = null!;
             public TextBlock Title = null!;
+            public WrapPanel HeaderCommands = null!;
+            public Button ScaleButton = null!;
             public RdpConsole Console = null!;
             public RdpAspectViewport AspectViewport = null!;
             public int DesktopAspectGeneration = -1;
@@ -101,17 +103,30 @@ namespace SoulLink.Views
                 Margin = new Thickness(10, 5, 10, 5),
                 Foreground = UiBrush.Get("TextSecondary"),
                 VerticalAlignment = VerticalAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Left
+                HorizontalAlignment = HorizontalAlignment.Left,
+                TextTrimming=TextTrimming.CharacterEllipsis
             };
+
+            var headerCommands=new WrapPanel {HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Center};
+            var scaleButton=new Button {Padding=new Thickness(7,2,7,2),Margin=new Thickness(2,2,4,2),
+                Visibility=Visibility.Collapsed,ToolTip="保存此账号的 Windows RDP 缩放方式，下次连接时生效"};
+            scaleButton.SetResourceReference(StyleProperty,"GhostButton");
+            headerCommands.Children.Add(scaleButton);
+            headerCommands.MouseRightButtonUp+=(_,e)=>e.Handled=true;
+            var headerLayout=new DockPanel();
+            DockPanel.SetDock(headerCommands,Dock.Right);
+            headerLayout.Children.Add(headerCommands);
+            headerLayout.Children.Add(title);
 
             var header = new Border
             {
                 Background = UiBrush.Get("SubtleSurface"),
                 Cursor = Cursors.Hand,
-                Child = title,
+                Child = headerLayout,
                 Visibility = Visibility.Collapsed,
                 MinHeight = 0
             };
+            header.SizeChanged+=(_,e)=>headerCommands.MaxWidth=Math.Max(0,e.NewSize.Width-32);
 
             var stack = new Grid();
             var aspectViewport = new RdpAspectViewport { Child = console };
@@ -186,10 +201,22 @@ namespace SoulLink.Views
                 Chrome = chrome,
                 Header = header,
                 Title = title,
+                HeaderCommands = headerCommands,
+                ScaleButton = scaleButton,
                 Console = console,
                 AspectViewport = aspectViewport
             };
             _tiles.Add(tile);
+            BindWindowsTileScale(scaleButton,tile);
+            var maskButton = new Button
+            {
+                Padding = new Thickness(7, 2, 7, 2),
+                Margin = new Thickness(2, 2, 4, 2),
+                Visibility = Visibility.Collapsed
+            };
+            maskButton.SetResourceReference(StyleProperty, "GhostButton");
+            tile.HeaderCommands.Children.Add(maskButton);
+            BindRemoteMaskButton(maskButton, row, () => UseWindowsTileConnectionCommands(tile));
             TileHost.Children.Add(chrome);
             RememberTileOrder();
             return tile;
@@ -366,6 +393,7 @@ namespace SoulLink.Views
         /// <summary>按当前模式重排所有格子。只改几何与可见性，不增删控件。</summary>
         private bool _applyingLayout;
         private bool _changingFullScreenLayout;
+        private System.Windows.Threading.DispatcherOperation? _viewportClipSync;
 
         private RdpConsole[] BeginFullScreenLayoutChange()
         {
@@ -403,31 +431,26 @@ namespace SoulLink.Views
             _applyingLayout = true;
             try { ApplyLayoutCore(); }
             finally { _applyingLayout = false; }
+            NotifyNativeStartupViewportChanged();
         }
 
         private void ApplyLayoutCore()
         {
             RefreshViewportAspect();
-            var mode = CurrentLayoutMode;
+            var mode = _isFullScreen ? ConsoleLayoutMode.Single : CurrentLayoutMode;
+            if (_nativeTabs.Count > 0)
+            {
+                ArrangeSessionTiles(mode);
+                return;
+            }
 
             // 单画面：只留焦点格子可见，铺满；但控件仍在树里。
             if (mode == ConsoleLayoutMode.Single)
             {
-                // ★★ 必须先禁用滚动条，再测量宽度。★★
-                //
-                // 这里踩过一个用户可见的严重问题：切标签时画面**左右晃动/像缩放了一下**。
-                //
-                // 原因链：
-                //   ① ViewportHostWidth() = 视口宽 − 滚动条宽（滚动条可见时）；
-                //   ② 单画面分支过去先测量、再设 TileHost 尺寸、**最后**才禁用滚动条；
-                //   ③ 于是这一帧可能带着滚动条测量（宽 A），设完尺寸后滚动条消失，
-                //      下一次 ApplyLayout（ShowViewPageAsync 里会连调两次）测到 A+17；
-                //   ④ 画面宽度在 A 与 A+17 之间跳 → 视觉上就是左右晃一下。
-                //
-                // 单画面本来就不需要滚动条，先关掉再测，两次测量结果才稳定。
-                ViewportScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
+                // 单画面使用完整视口，并归零上一种布局留下的滚动位置。
+                SetViewportScrolling(false);
 
-                double vw = ViewportHostWidth();
+                double vw = ViewportScroll.ActualWidth;
                 double vh = ViewportHostHeight();
                 if (vw < 1 || vh < 1) return;
 
@@ -458,7 +481,7 @@ namespace SoulLink.Views
                 return;
             }
 
-            int w = (int)Math.Round(ViewportHostWidth());
+            int w = (int)Math.Round(ViewportScroll.ActualWidth);
             int h = (int)Math.Round(ViewportHostHeight());
             if (w < 1 || h < 1) return;
 
@@ -476,18 +499,17 @@ namespace SoulLink.Views
             {
                 TileHost.Width = w;
                 TileHost.Height = h;
-                ViewportScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
+                SetViewportScrolling(false);
                 UpdateTileChrome();
                 _layoutDirty = false;
                 SyncNativeVisibility();
                 return;
             }
 
-            var scroll = ScrollBarVisibility.Disabled;
+            bool scroll;
             ViewLayoutResult result;
             if (UseTiledAspect && shown.Any(tile => tile.DesktopAspect > 0))
             {
-                w = (int)Math.Round(ViewportScroll.ActualWidth);
                 var dpi = VisualTreeHelper.GetDpi(ViewportScroll);
                 var sources = shown.Select(tile =>
                 {
@@ -498,19 +520,24 @@ namespace SoulLink.Views
                         border.Left + border.Right, border.Top + border.Bottom + tile.Header.DesiredSize.Height);
                 }).ToArray();
                 result = ViewLayout.ComputeAspectLocked(w, h, mode, sources);
-                if (result.NeedsScroll)
+                scroll = result.NeedsScroll;
+                if (scroll)
                 {
                     // Reserve the scrollbar from the original viewport once. The narrower
                     // calculation can cross the height threshold without causing a toggle loop.
-                    scroll = ScrollBarVisibility.Visible;
-                    w = Math.Max(1, w - (int)Math.Ceiling(SystemParameters.VerticalScrollBarWidth));
+                    w = WidthWithViewportScrollbar(w);
                     result = ViewLayout.ComputeAspectLocked(w, h, mode, sources);
                 }
             }
             else
             {
                 result = ViewLayout.Compute(w, h, mode, shown.Count);
-                if (result.NeedsScroll) scroll = ScrollBarVisibility.Auto;
+                scroll = result.NeedsScroll;
+                if (scroll)
+                {
+                    w = WidthWithViewportScrollbar(w);
+                    result = ViewLayout.Compute(w, h, mode, shown.Count);
+                }
             }
 
             for (int i = 0; i < shown.Count; i++)
@@ -527,7 +554,7 @@ namespace SoulLink.Views
 
             TileHost.Width = w;
             TileHost.Height = Math.Max(h, result.ContentHeight);
-            ViewportScroll.VerticalScrollBarVisibility = scroll;
+            SetViewportScrolling(scroll);
 
             UpdateTileChrome();
             _layoutDirty = false;
@@ -538,6 +565,96 @@ namespace SoulLink.Views
             SyncNativeVisibility();
         }
 
+        private void ArrangeSessionTiles(ConsoleLayoutMode mode)
+        {
+            var visible = new List<(UserRow Row, FrameworkElement Element, double Aspect, double Header)>();
+            bool single = mode == ConsoleLayoutMode.Single;
+            bool Show(UserRow row) => _openedIds.Contains(row.Account.Id) && (!single || ReferenceEquals(row, _viewing));
+            foreach (var tile in _tiles)
+            {
+                bool show = !HasNativeTab(tile.Row) && tile.Console.IsConnected && Show(tile.Row);
+                tile.Chrome.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+                tile.Header.Visibility = !single && show ? Visibility.Visible : Visibility.Collapsed;
+                if (show)
+                {
+                    tile.Header.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                    visible.Add((tile.Row, tile.Chrome, tile.DesktopAspect, tile.Header.DesiredSize.Height));
+                }
+            }
+            foreach (var tab in _nativeTabs.Values)
+            {
+                bool show = OwnsNativeTab(tab) && Show(tab.Row);
+                tab.Surface.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+                if (!show) continue;
+                if (tab.Surface.Tag is NativeRdpViewportBinding binding &&
+                    tab.Live?.ApplyGpuViewportFit(binding.Preferences()) is { } raster) tab.Raster = raster;
+                double ratio = tab.Raster is { } size ? (double)size.Width / size.Height : ViewLayout.Aspect;
+                visible.Add((tab.Row, tab.Surface, ratio, 0));
+            }
+            var order = App.Config.Settings.RdpViewOrder;
+            var sorted = visible.OrderBy(v => order.IndexOf(v.Row.Account.Id) is int n && n >= 0 ? n : int.MaxValue).ToArray();
+            int w = Math.Max(1,(int)Math.Round(ViewportScroll.ActualWidth));
+            int h = Math.Max(1,(int)Math.Round(ViewportHostHeight()));
+            var aspects = sorted.Select(v => new ViewLayout.TileAspect(v.Aspect, 0, v.Header)).ToArray();
+            // For a single row, let each viewport fit its pixels inside the full cell.
+            // Pre-fitting the outer tile subtracts the connection bar from a picture
+            // that was already fitted, shrinking it a second time.
+            ViewLayoutResult Measure(int width) => mode == ConsoleLayoutMode.TwoColumn &&
+                (sorted.Length == 1 || sorted.Length == 2 && width >= 480)
+                ? ViewLayout.Compute(width, h, ConsoleLayoutMode.Grid, sorted.Length)
+                : !single && ViewportAspectRequested && sorted.Length > 0
+                ? ViewLayout.ComputeAspectLocked(width,h,mode,aspects)
+                : ViewLayout.Compute(width,h,mode,sorted.Length);
+            var layout = Measure(w);
+            bool scroll = !single && layout.NeedsScroll;
+            if (scroll)
+            {
+                w = WidthWithViewportScrollbar(w);
+                layout = Measure(w);
+            }
+            SetViewportScrolling(scroll);
+            for (int i=0;i<sorted.Length;i++)
+            {
+                var element=sorted[i].Element;
+                var rect=layout.Tiles[i];
+                Canvas.SetLeft(element,rect.X);
+                Canvas.SetTop(element,rect.Y);
+                element.Width=rect.Width;
+                element.Height=rect.Height;
+            }
+            TileHost.Width=w;
+            TileHost.Height=Math.Max(h,layout.ContentHeight);
+            UpdateTileChrome();
+            _layoutDirty=false;
+            SyncNativeVisibility();
+        }
+
+        private void SetViewportScrolling(bool enabled)
+        {
+            ViewportScroll.VerticalScrollBarVisibility = enabled ? ScrollBarVisibility.Visible : ScrollBarVisibility.Disabled;
+            if (!enabled && ViewportScroll.VerticalOffset != 0) ViewportScroll.ScrollToTop();
+        }
+
+        private int WidthWithViewportScrollbar(int width)
+        {
+            var bar = ViewportScroll.Template?.FindName("PART_VerticalScrollBar", ViewportScroll) as System.Windows.Controls.Primitives.ScrollBar;
+            double scrollbarWidth = bar == null ? SystemParameters.VerticalScrollBarWidth :
+                double.IsFinite(bar.Width) ? bar.Width : Math.Max(bar.ActualWidth, bar.MinWidth);
+            return Math.Max(1, width - (int)Math.Ceiling(scrollbarWidth));
+        }
+
+        private void QueueRdpViewportClipSync()
+        {
+            if (_viewportClipSync != null || _pageHidden || !ViewPage.IsVisible) return;
+            // Width, offsets and HWND positions are committed during layout. Read those
+            // values together after both the tile and its inner scroller have arranged.
+            _viewportClipSync = Dispatcher.InvokeAsync(() =>
+            {
+                _viewportClipSync = null;
+                SyncRdpViewportClips();
+            }, System.Windows.Threading.DispatcherPriority.Loaded);
+        }
+
         private void SyncRdpViewportClips()
         {
             if (_pageHidden || !ViewPage.IsVisible) return;
@@ -545,6 +662,8 @@ namespace SoulLink.Views
                 as ScrollContentPresenter ?? (FrameworkElement)OverlayAnchor;
             foreach (var tile in _tiles)
                 if (tile.Chrome.IsVisible) tile.Console?.UpdateViewportClip(viewport);
+            foreach(var tab in _nativeTabs.Values)
+                if(tab.Surface.IsVisible)tab.Live?.RefreshWindowClip();
         }
 
         /// <summary>按当前可见性显式同步每个画面的原生窗口。</summary>
@@ -562,7 +681,7 @@ namespace SoulLink.Views
 
             // 新显示的格子在移回原位前就必须继承画布的保护状态。
             if (!_isFullScreen && !_changingFullScreenLayout) UpdateShield();
-            SyncRdpViewportClips();
+            QueueRdpViewportClipSync();
 
             bool visibleNow = false;
             foreach (var t in _tiles)
@@ -630,9 +749,7 @@ namespace SoulLink.Views
             // ★ 默认色必须与焦点边框（主题紫 #7C5CFF）明显区分：
             //   两者一样的话，锁定态看起来就像"只是焦点高亮"，
             //   用户会误判成保护层没生效（实测踩过）。
-            var lockColor = Services.ColorText.TryParse(App.Config.Settings.ShieldBorderColor)
-                            ?? Color.FromArgb(0xCC, 0xF0, 0xC0, 0x41);
-            double lockThickness = Math.Max(0, Math.Min(8, App.Config.Settings.ShieldBorderThickness));
+            var (lockColor, lockThickness) = RdpInputProtectionAppearance.Read(App.Config.Settings);
 
             foreach (var t in _tiles)
             {
@@ -656,6 +773,8 @@ namespace SoulLink.Views
                 }
                 t.Header.Visibility = multi ? Visibility.Visible : Visibility.Collapsed;
             }
+            RefreshNativePresentationToolbar();
+            RefreshRemoteMaskToolbar();
             RefreshViewportAspect();
         }
 
@@ -736,17 +855,6 @@ namespace SoulLink.Views
 
         private double OverlayAnchorHeight()
             => Math.Max(1, OverlayAnchor.ActualHeight);
-
-        private double ViewportHostWidth()
-        {
-            // 内容区宽度 = 视口宽 - 当前实际占用的滚动条宽。
-            // ScrollViewer.ComputedVerticalScrollBarVisibility 只有在滚动条真的显示时才为 Visible，
-            // 用它判断可以避免「Disabled 状态也去减一根滚动条」。
-            double w = ViewportScroll.ActualWidth;
-            if (ViewportScroll.ComputedVerticalScrollBarVisibility == Visibility.Visible)
-                w -= SystemParameters.VerticalScrollBarWidth;
-            return Math.Max(1, w);
-        }
 
         private double ViewportHostHeight()
             => Math.Max(1, ViewportScroll.ActualHeight);

@@ -30,7 +30,7 @@ public partial class OverviewPage : UserControl
             _ => "正在检测代理"
         };
         public string SessionDisplay => Session == "已登录" ? Rdp : Session;
-        public string SessionDescription => $"Windows 会话{Session} · {DeliveryText} · RDP {Rdp}";
+        public string SessionDescription => $"Windows 会话{Session} · {DeliveryText} · 画面 {Rdp}";
         public string AccessibleName => $"{Caption}，{SessionDescription}，BetterGI {Bgi}，当前配置组 {Group}，"
             + $"今日 A/B 线 {Ending}，狗粮经验汇总 {DogfoodExp}，狗粮摩拉汇总 {DogfoodMora}，今日原石 {Primogems}，今日摩拉总收益 {MoraIncome}";
         public string DogfoodTotals => DogfoodExp == "—" && DogfoodMora == "—" ? "—" : $"{DogfoodExp} / {DogfoodMora}";
@@ -89,7 +89,11 @@ public partial class OverviewPage : UserControl
             {
                 if (!IsVisible) return;
                 if (refreshAll) RefreshOverview();
-                else RefreshFlows(App.Config);
+                else
+                {
+                    RefreshAccountPictures();
+                    RefreshFlows(App.Config);
+                }
                 refreshAll = !refreshAll;
             });
             BgiLogCenter.Changed += OnLogsChanged;
@@ -109,6 +113,17 @@ public partial class OverviewPage : UserControl
         CloseMoraComposition(restoreFocus: false);
         _logScroll?.Abort();
         _logScroll = null;
+    }
+
+    private void RefreshAccountPictures()
+    {
+        if (AccountsList.ItemsSource is not AccountRow[] rows) return;
+        foreach (var row in rows)
+        {
+            string picture = RdpViewStatus.Get(row.Id).Label;
+            if (row.Summary.Rdp != picture)
+                row.Update(row.Summary with { Rdp = picture });
+        }
     }
 
     private void OnLogsChanged()

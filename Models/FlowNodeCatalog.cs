@@ -129,9 +129,11 @@ namespace SoulLink.Models
             D(FlowNodeType.TrigBgiIdle,FlowNodeKind.Condition,"BGI 空闲","BGI 在运行且日志持续 N 秒未更新","\uE916",P("idleSeconds","空闲秒数","300",FlowParamKind.Number));
             D(FlowNodeType.CondBgiRunning,FlowNodeKind.Condition,"BGI 是否运行","检查目标账号 BGI 进程状态","\uE916",P("expect","期望在运行","true",FlowParamKind.Bool));
             D(FlowNodeType.CondBgiActive,FlowNodeKind.Condition,"BGI 日志活跃","BGI 日志最近 N 秒有更新","\uE916",P("withinSeconds","最近多少秒","120",FlowParamKind.Number));
-            D(FlowNodeType.CondScriptGroupState,FlowNodeKind.Condition,"配置组状态","每轮读取当前状态；没有无效的 edge 参数","\uE8B7",
-                P("group","配置组名","",FlowParamKind.ScriptGroupPicker),P("expect","期望状态","finished",FlowParamKind.Select,"" ,true,"从没跑过|never","执行中|running","已结束|finished","失败或被取消|failed"));
+            D(FlowNodeType.CondScriptGroupState,FlowNodeKind.Condition,"配置组状态","核对目标账号最近一次运行；缺少可确认记录时判定不可用","\uE8B7",
+                P("group","配置组名","",FlowParamKind.ScriptGroupPicker),P("expect","期望状态","finished",FlowParamKind.Select,"" ,true,"今日未运行|never","执行中|running","已完成|finished","失败或被取消|failed"));
             D(FlowNodeType.CondDogfoodRoute,FlowNodeKind.Condition,"狗粮收尾路线","严格按目标账号、本流程所选业务日的记录；未知不等于 B","\uE8B7",P("expectA","期望是 A（走联机）","false",FlowParamKind.Bool,"不勾=期望 B"));
+            D(FlowNodeType.CondBgiTaskCompleted,FlowNodeKind.Condition,"确认本次 BetterGI 任务完成","等待刚启动的配置组或一条龙正常结束","\uE8B7");
+            D(FlowNodeType.CondCoopLogAfterBulk,FlowNodeKind.Condition,"批发完成后的日志","匹配单人狗粮批发确认完成后新出现的日志","\uE8A5",P("pattern","匹配内容"));
             D(FlowNodeType.CondGenshinRunning,FlowNodeKind.Condition,"原神是否运行","按目标账号会话检查 YuanShen.exe","\uE7FC",P("expect","期望在运行","true",FlowParamKind.Bool));
             D(FlowNodeType.CondTimeRange,FlowNodeKind.Condition,"时间段","本地时间在范围内，支持跨零点；端点包含","\uE823",P("from","开始（HH:mm）","00:00"),P("to","结束（HH:mm）","23:59"));
             D(FlowNodeType.CondLogContains,FlowNodeKind.Condition,"日志包含","按每条日志的真实时间戳判断时间窗","\uE8A5",
@@ -195,6 +197,13 @@ namespace SoulLink.Models
                 P(WorkingDirectoryKey,"工作目录（可选）","",hint:"留空时使用程序或脚本所在的文件夹。",required:false), LaunchModeOption());
             D(FlowNodeType.ActKillProcess,FlowNodeKind.Action,"关闭进程","只操作目标账号；不存在目标进程属于幂等成功","\uE711",P("process","进程名","",FlowParamKind.ProcessName),P("force","强制结束","true",FlowParamKind.Bool));
             D(FlowNodeType.ActJoinRoom,FlowNodeKind.Action,"上线房间","调用房间服务；成功以服务端响应为准","\uE8FA",P("code","房间码"));
+            D(FlowNodeType.ActCoopWaitRoomJoin,FlowNodeKind.Action,"上线联机狗粮","让所选角色上线候车，以联机大厅回执为准",
+                "\uE8FA",P("role","候车角色","",FlowParamKind.Select,"按目标 Windows 账号匹配已绑定的候车角色",false,
+                    "自动匹配唯一角色|","大号|main","小号|alternate"));
+            D(FlowNodeType.ActCoopWaitRoomOffline,FlowNodeKind.Action,"下线联机狗粮小号","让所选小号退出候车，已发车的席位继续占位",
+                "\uE711",P("role","候车小号","",FlowParamKind.Select,"按目标 Windows 账号匹配已绑定的小号",false,
+                    "自动匹配唯一小号|"));
+            D(FlowNodeType.ActCoopFinish,FlowNodeKind.Action,"完成本轮","本轮走 B 线且无需启动其它任务","\uE73E");
             D(FlowNodeType.ActDelay,FlowNodeKind.Action,"等待","条件满足后开始等待，到时继续；条件中断则重新计时","\uE916",P("seconds","秒数","10",FlowParamKind.Number));
             // ★★ 3.2.8：录制回放执行器 ★★
             //   用户需求：「在自动化里增加两个执行器，一个是截图（触发即截图），

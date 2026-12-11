@@ -173,6 +173,7 @@ try {
     Copy-Required "$built/rescue/sl-rescue.exe" "$core/tools"
     Copy-Required "$built/watchdog/sl-watchdog.exe" "$core/tools"
     Copy-Required "$client/tools/SoulLink.RdpFileDrop.exe" "$core/tools"
+    Copy-Required "$client/tools/SoulLink.SafeShell.exe" "$core/tools"
     New-Item -ItemType Directory -Path "$core/community-runner" -Force | Out-Null
     foreach ($name in 'SoulLink.CommunityRunner.exe','SoulLink.CommunityRunner.dll','SoulLink.CommunityRunner.deps.json','SoulLink.CommunityRunner.runtimeconfig.json','SoulLink.ModuleSdk.dll') {
         Copy-Required "$client/community-runner/$name" "$core/community-runner"
