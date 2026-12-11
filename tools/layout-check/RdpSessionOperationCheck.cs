@@ -220,6 +220,8 @@ using (var revoked = new CancellationTokenSource())
         "cancellation racing a successful Windows check wins and prevents a connection");
 }
 
+await NativeTabReconnectCheck.RunAsync();
+
 static void Check(bool condition, string description)
 {
     if (!condition) throw new InvalidOperationException(description);

@@ -9,8 +9,8 @@ namespace SoulLink.Services;
 
 internal static class RdpReconnectSession
 {
-    internal enum Stage { Capture, Disconnected, Active }
-    internal readonly record struct Review(Session? Session, string? Refusal = null);
+    internal enum Stage { Capture, Disconnected, Active, Automatic }
+    internal readonly record struct Review(Session? Session, string? Refusal = null, bool NoLogin = false);
 
     private static readonly TimeSpan CheckInterval = TimeSpan.FromMilliseconds(125);
     internal static readonly TimeSpan CheckTimeout = TimeSpan.FromSeconds(3);
@@ -59,16 +59,16 @@ internal static class RdpReconnectSession
                 RdpSessionOperation.CanReuseDisconnectedLogin(login, console);
             return stage switch
             {
-                Stage.Capture when valid || disconnected => new(login),
+                Stage.Capture or Stage.Automatic when valid || disconnected => new(login),
                 Stage.Disconnected when disconnected => new(login),
                 Stage.Active when valid && login.State == "Active" => new(login),
                 _ => default
             };
         }
 
-        return inspected.Any(session => session == null)
-            ? default
-            : new(null, "原 Windows 登录已不存在，已停止重连。");
+        if (inspected.Any(session => session == null)) return default;
+        if (stage == Stage.Automatic && expected == null && pinnedId <= 0) return new(null, NoLogin: true);
+        return new(null, "原 Windows 登录已不存在，已停止重连。");
     }
 
     internal static async Task<Review> WaitAsync(Func<Review> inspect, Func<bool> stillAllowed,
@@ -95,6 +95,6 @@ internal static class RdpReconnectSession
         return new(null, Cancelled);
     }
 
-    private static bool SameLogin(Session actual, Session expected)
+    internal static bool SameLogin(Session actual, Session expected)
         => actual.Id == expected.Id && actual.OwnerSid == expected.OwnerSid && actual.LogonTime == expected.LogonTime;
 }

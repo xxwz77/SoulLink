@@ -141,6 +141,8 @@ internal static class NativeRdpWorkerEndpoint
 #endif
                 var bitmap=bundle.StartApprovedDeferred(target,plan.Requested,request.Evidence,socket,auth,Current,token,false);
                 native=bitmap.Session;
+                ApplicationLog.Write("rdp-native-startup",
+                    $"worker attempt={context.Attempt:N} stage=cpu-activation status=0x{bitmap.Status:X} retained={(native!=0?1:0)}");
                 if(native==0)
                 {
                     result=bitmap.Status==0x30c
@@ -158,12 +160,13 @@ internal static class NativeRdpWorkerEndpoint
                     Manual:writer is {HasManualWriter:true},Output:true,InputWake:wakeListener!=null);
                 started.TrySetResult(result);
                 startPolling.Task.WaitAsync(token).GetAwaiter().GetResult();
-                PumpBitmap(owned,raster,writer,windows,channel,token);
+                PumpBitmap(context.Attempt,owned,raster,writer,windows,channel,token);
             }
             catch(OperationCanceledException) when(token.IsCancellationRequested) { }
             catch(Exception error)
             {
-                ApplicationLog.Write("rdp-native-startup",$"worker attempt={context.Attempt:N} stage=connection-ended error={error.GetType().Name}");
+                ApplicationLog.Write("rdp-native-startup",
+                    $"worker attempt={context.Attempt:N} stage=connection-ended error={error.GetType().Name} hresult=0x{error.HResult:X8}");
             }
             finally
             {
@@ -184,10 +187,11 @@ internal static class NativeRdpWorkerEndpoint
     private static void Reply<T>(NativeRdpWorkerChannel channel,T reply,CancellationToken token) where T:unmanaged=>
         NativeRdpWorkerWire.Send(channel,NativeRdpWorkerOperation.Result,reply,token).AsTask().GetAwaiter().GetResult();
 
-    private static void PumpBitmap(IDevSustainOutputNative owned,NativeRdpWorkerRaster raster,IDevSustainManualWriter? writer,
+    private static void PumpBitmap(Guid attempt,IDevSustainOutputNative owned,NativeRdpWorkerRaster raster,IDevSustainManualWriter? writer,
         IExactWindowsSessionHint? windows,NativeRdpWorkerChannel channel,CancellationToken token)
     {
         var pixels=new byte[raster.Capacity];
+        bool receivedPoll=false,reportedTerminal=false;
         try
         {
             while(Read(channel,token) is {} request)
@@ -199,7 +203,21 @@ internal static class NativeRdpWorkerEndpoint
                         if(poll.Copy>1 || poll.Intent>1 || poll.Wait is 0 or >DevSustainSession.PollWaitMs ||
                             poll.Copy!=0 && poll.Intent!=0)throw new InvalidDataException("Invalid RDP worker poll");
                         var frame=owned.PollOutput(poll.Copy==1?pixels:null,poll.After,poll.Wait,poll.Intent);
-                        if(poll.Copy==1 && frame.Sustain.FrameBytes==pixels.Length)raster.Publish(pixels);
+                        var receipt=frame.Sustain;
+                        bool terminal=receipt.Stop is not (1 or 2 or 3);
+                        if(terminal ? !reportedTerminal : !receivedPoll)
+                        {
+                            string details=$"worker attempt={attempt:N} stage={(terminal?"cpu-native-ended":"cpu-native-first-poll")} " +
+                                $"stop=0x{receipt.Stop:X} notice={receipt.Notice} pdus={receipt.AcceptedPdus} bitmap_updates={frame.BitmapUpdatePdus} " +
+                                $"frame_bytes={receipt.FrameBytes} path={receipt.DiagnosticPath} class={receipt.DiagnosticClass} " +
+                                $"kind=0x{receipt.ProtocolKind:X} flags=0x{receipt.HeaderFlags:X} profile={receipt.ProfileMode} " +
+                                $"bitmap_reason={receipt.BitmapReason} rectangles={receipt.RectangleCount} bpp={receipt.BitmapBpp} bitmap_flags=0x{receipt.BitmapFlags:X}";
+                            if(terminal)ApplicationLog.WriteCritical("rdp-native-startup",details);
+                            else ApplicationLog.Write("rdp-native-startup",details);
+                        }
+                        receivedPoll=true;
+                        reportedTerminal|=terminal;
+                        if(poll.Copy==1 && receipt.Stop==1 && receipt.FrameBytes==pixels.Length)raster.Publish(pixels);
                         SameStreamSessionHint hint = default;
                         if (frame.Sustain.Stop is 1 or 2 or 3 && frame.Sustain.Notice == 1)
                         {

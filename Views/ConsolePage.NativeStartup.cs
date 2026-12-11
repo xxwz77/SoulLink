@@ -227,6 +227,7 @@ public partial class ConsolePage
                 NativeTabState.PeerRejected or NativeTabState.TargetChanged=>"自动连接已停止，未能核实受信对端。",
                 NativeTabState.AuthenticationRejected or NativeTabState.SavedCredentialUnavailable=>"自动连接已停止，保存的凭据未通过或不可用。",
                 NativeTabState.GraphicsCandidateUnavailable=>"自动连接未能使用已选的 GPU。请检查图形设备设置。",
+                _ when state.ReconnectRefusal is { } refusal=>refusal,
                 NativeTabState.PictureRecoveryStopped=>"未能确认新画面，自动恢复已停止。",
                 NativeTabState.SizeMismatch=>"自动连接已停止，画面尺寸与此账号设置不符。",
                 NativeTabState.Cancelled or NativeTabState.Stopped or NativeTabState.Failed=>"本次启动未建立或已结束画面连接。",

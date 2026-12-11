@@ -466,6 +466,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
                 NativeTabState.AuthenticationRejected => "保存凭据未通过，未重复尝试。",
                 NativeTabState.GraphicsDiagnosticComplete => "图形诊断已结束。重新连接可恢复普通画面。",
                 NativeTabState.GraphicsCandidateUnavailable => "GPU 画面无法继续。重新连接可恢复普通画面。",
+                _ when s.ReconnectRefusal is { } refusal => refusal,
                 NativeTabState.PictureRecoveryStopped => "未能确认新画面，自动恢复已停止。可手动重连当前画面。",
                 NativeTabState.SizeMismatch => "未确认远端画面尺寸与账号设置一致，未显示画面。",
                 NativeTabState.AccountBusy => "此账号上一条连接尚未关闭。",

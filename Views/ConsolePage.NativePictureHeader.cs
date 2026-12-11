@@ -19,6 +19,7 @@ public partial class ConsolePage
             NativeTabState.CheckingPeer=>"正在核验画面连接",
             NativeTabState.Authenticating=>"等待已验证的首帧",
             NativeTabState.RetryWaiting=>"画面已断开，等待重连",
+            _ when picture.Status.ReconnectRefusal is { } refusal=>refusal,
             NativeTabState.PictureRecoveryStopped=>"未能确认新画面，自动恢复已停止",
             NativeTabState.Stopped or NativeTabState.Cancelled=>"画面已断开",
             NativeTabState.PeerRejected=>"对端核验失败，画面未连接",

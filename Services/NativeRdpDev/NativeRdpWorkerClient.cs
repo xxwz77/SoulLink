@@ -62,6 +62,7 @@ internal sealed class NativeRdpWorkerBitmap(NativeRdpWorkerClient client,NativeR
     NativeRdpWorkerInputWake wake,bool manual,bool wakesOnInput)
     : IDevSustainOutputNative,IDevSustainManualWriter,IExactWindowsSessionHint,IDevInputWakeHint
 {
+    internal const uint WorkerPollFailed=0x107;
     // DevSustainSession holds its native-operation lock across Poll and ReadWindowsSessionHint.
     private SameStreamSessionHint? _windowsHint;
 
@@ -77,11 +78,15 @@ internal sealed class NativeRdpWorkerBitmap(NativeRdpWorkerClient client,NativeR
             var result=client.Call<NativeRdpBitmapPollResult>(NativeRdpWorkerOperation.BitmapPoll,NativeRdpWorkerWire.Pack(poll));
             var reply=result.Output;
             if (result.Windows.Valid) _windowsHint = result.Windows;
-            if(reply.Sustain.FrameBytes==raster.Capacity && output!=null)raster.CopyTo(output);
+            if(reply.Sustain.Stop==1 && reply.Sustain.FrameBytes==raster.Capacity && output!=null)raster.CopyTo(output);
             return reply;
         }
-        catch(Exception error) when(error is IOException or OperationCanceledException or ObjectDisposedException)
-        {return new(){Sustain=new(){Stop=6}};}
+        catch(Exception error) when(error is IOException or InvalidDataException or OperationCanceledException or ObjectDisposedException)
+        {
+            ApplicationLog.Write("rdp-native-startup",
+                $"worker attempt={client.Process.Attempt:N} stage=parent-cpu-poll error={error.GetType().Name} hresult=0x{error.HResult:X8}");
+            return new(){Sustain=new(){Stop=WorkerPollFailed}};
+        }
     }
 
     public uint WriteInput(in NativeManualRequest input)=>manual?client.Input(in input):0x400;

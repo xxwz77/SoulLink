@@ -184,7 +184,11 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                         using var frame=poll.Frame;
                         if(poll.Attempt!=attempt)return default;
                         if(poll.Kind==EndurancePollKind.Ended)
-                            return new(NativeLoginOutcome.PicturePresentationFailed);
+                        {
+                            ApplicationLog.Write("rdp-native-startup",
+                                $"worker attempt={Attempt:N} stage=parent-cpu-first-frame-ended stop=0x{poll.Stop:X} named={(poll.NamedLogin?1:0)}");
+                            return new(NativeLoginOutcome.CpuPicturePresentationFailed);
+                        }
                         if(poll.Kind!=EndurancePollKind.NewFrame || !poll.NamedLogin || frame is not {IsBounded:true})continue;
                         if(frame.Width!=approval.Requested.Width || frame.Height!=approval.Requested.Height)
                             return new(NativeLoginOutcome.SizeMismatch,Negotiated:DevRdpRasterSize.Observed(frame.Width,frame.Height));
@@ -192,6 +196,7 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                         var connection=await mount.Dispatcher.InvokeAsync(()=>new NativeDeferredFrameConnection(
                             mount,_proof,approval.Requested,native!,frame),DispatcherPriority.Background,
                             frameDeadline.Token).Task.ConfigureAwait(false);
+                        ApplicationLog.Write("rdp-native-startup",$"worker attempt={Attempt:N} stage=parent-cpu-first-frame-ready");
                         native=null;
                         return Wrap(new(NativeLoginOutcome.Authenticated,connection),client);
                     }
@@ -199,7 +204,8 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                 }
                 catch (OperationCanceledException) when (frameDeadline.IsCancellationRequested && Fresh())
                 {
-                    return new(NativeLoginOutcome.FirstPictureTimedOut);
+                    ApplicationLog.Write("rdp-native-startup",$"worker attempt={Attempt:N} stage=parent-cpu-first-frame-timeout");
+                    return new(NativeLoginOutcome.CpuFirstPictureTimedOut);
                 }
                 finally{if(native!=null)await native.DisposeAsync().ConfigureAwait(false);}
             }
@@ -254,6 +260,7 @@ internal sealed class NativeRdpWorkerConnection(INativeRdpConnection connection,
     internal string ImageName {get;}=imageName;
     public NativePeerProof Binding=>connection.Binding;
     public DevRdpRasterSize? NegotiatedSize=>connection.NegotiatedSize;
+    public RdpSessionOperation.Session? WindowsReconnectLogin=>connection.WindowsReconnectLogin;
     public Task<NativeTabDisconnect> Disconnected=>connection.Disconnected;
     public ValueTask DisposeAsync()=>connection.DisposeAsync();
 }

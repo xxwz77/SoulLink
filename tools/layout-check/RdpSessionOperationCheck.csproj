@@ -9,6 +9,11 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="RdpSessionOperationCheck.cs" />
+    <Compile Include="NativeTabReconnectCheck.cs" />
+    <Compile Include="../../Services/ApplicationLog.cs" />
+    <Compile Include="../../Services/SoulLinkRdpNativeRoute.cs" />
+    <Compile Include="../../Services/NativeRdpDev/DevConfiguredGeometry.cs" />
+    <Compile Include="../../Services/NativeRdpDev/NativeTabLifecycle.cs" />
     <Compile Include="../../Services/RdpSessionOperation.cs" />
     <Compile Include="../../Services/RdpReconnectSession.cs" />
     <Compile Include="../../Services/WtsSessionQuery.cs" />

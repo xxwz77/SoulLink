@@ -28,6 +28,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
     private readonly NativeTabConnectTiming? _connectTiming;
     private readonly IExactWindowsSessionHint? _remoteHint;
     private NativeTabLogoffCommand.Owner? _windowsOwner;
+    private RdpSessionOperation.Session? _windowsReconnectLogin;
     private NativeBgiRemoteIdle? _remoteIdle;
     private long _nextWindowsCheck;
     private readonly NativeManualCaptureView? _interaction;
@@ -39,6 +40,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
     public NativePeerProof Binding {get;}
     public DevRdpRasterSize? NegotiatedSize {get;}
     public Task<NativeTabDisconnect> Disconnected=>_running;
+    public RdpSessionOperation.Session? WindowsReconnectLogin=>Volatile.Read(ref _windowsReconnectLogin);
 
     internal NativeDeferredFrameConnection(ContentControl mount,NativePeerProof proof,DevRdpRasterSize raster,
         IDevEnduranceSession native,EnduranceFrame first,NativeTabConnectTiming? connectTiming=null,bool readOnlyGfx=false)
@@ -234,7 +236,11 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
                 {
                     if(_readOnlyGfx)ApplicationLog.Write("rdp-native-startup",
                         $"gfx_retained attempt={_native.Attempt.Id:N} stage=poll-ended native=0x{next.Stop:X}");
-                    return next.Stop==6?NativeTabDisconnect.TransportLost:NativeTabDisconnect.Ended;
+                    return next.Stop is 6
+#if NATIVE_RDP_CONNECTION_WORKER
+                        or NativeRdpWorkerBitmap.WorkerPollFailed
+#endif
+                        ? NativeTabDisconnect.TransportLost : NativeTabDisconnect.Ended;
                 }
                 _presentation.Accept(next,Post);
                 _copySample?.ReportIfDue();
@@ -280,6 +286,8 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
         catch(SystemException){return;}
         if(owner==null)return;
         _remoteIdle=new(owner,_native.Attempt);
+        // Keep the first verified login for comparison after the stream ends.
+        Interlocked.CompareExchange(ref _windowsReconnectLogin,owner.Windows,null);
         Volatile.Write(ref _windowsOwner,owner);
         _presentation.SetVerifiedRemoteOwner(true);
     }
