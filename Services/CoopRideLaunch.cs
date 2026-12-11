@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
@@ -24,6 +25,9 @@ internal static class CoopRideLaunch
     private const string PriorRideScript = "SoulLinkCoop_ArtifactsGroupPurchasing_283_RosterPng";
     private const string GuestReadyRideScript = "SoulLinkCoop_ArtifactsGroupPurchasing_283_GuestReady";
     private const string RideScript = "SoulLinkCoop_ArtifactsGroupPurchasing_283_Outcomes";
+    private const string RideScriptPrefix = "SoulLinkCoop_ArtifactsGroupPurchasing_";
+    private const int RideScriptKeyLength = 24;
+    private sealed record ScriptCopy(string Folder, byte[] Main, byte[] Manifest, byte[] Settings);
 
     internal static SemaphoreSlim InstallationGate(string exe) => Gates.GetOrAdd(exe, _ => new(1, 1));
 
@@ -87,7 +91,7 @@ internal static class CoopRideLaunch
 
                 // Validate the group and the four members before interrupting the current task.
                 phase = "configuration_content";
-                if (!TryPrepare(File.ReadAllBytes(file), ownSeat, members, out _))
+                if (!TryPrepare(File.ReadAllBytes(file), ownSeat, members, RideScript, out _))
                     return Fail("配置组内容或本车名单校验未通过。");
 
                 phase = "script_adapter";
@@ -96,7 +100,9 @@ internal static class CoopRideLaunch
                 if (!File.Exists(scriptPath) || !ValidPath(root, scriptPath))
                     return Fail("BetterGI 未找到可用的联机狗粮脚本 main.js。");
                 var adapter = MojangRosterAdapter.Build(File.ReadAllBytes(scriptPath));
-                if (adapter == null) return Fail("联机狗粮脚本版本或内容与发车适配器不兼容。");
+                if (adapter == null) return Fail("联机狗粮脚本中缺少发车所需的代码位置，或同一位置无法唯一确定。");
+                var script = ReadScriptCopy(root, scripts, adapter);
+                if (script == null) return Fail("联机狗粮脚本缺少可读取的 manifest.json 或 settings.json。");
 
                 phase = "stop_previous";
                 var stopped = await BgiStartGuard.BeforeStartAsync(session.Id, fullExe, ct, authorize: owns);
@@ -106,11 +112,11 @@ internal static class CoopRideLaunch
                 // BGI can save its settings while exiting. Apply the patch to that final version.
                 phase = "configuration_recheck";
                 byte[] before = File.ReadAllBytes(file);
-                if (!TryPrepare(before, ownSeat, members, out var updated))
+                if (!TryPrepare(before, ownSeat, members, script.Folder, out var updated))
                     return Fail("原 BetterGI 退出后，配置组复查未通过。");
 
                 phase = "ride_script";
-                if (!StageScript(scripts, adapter, ownSeat, rideId, executionId, members, CanWrite))
+                if (!StageScript(scripts, script, ownSeat, rideId, executionId, members, CanWrite))
                     return Fail("未能准备发车脚本、昵称截图或本车匹配文件。");
 
                 phase = "configuration_write";
@@ -142,22 +148,34 @@ internal static class CoopRideLaunch
         }
     }
 
-    private static bool StageScript(string scripts,byte[] adapter,Guid ownSeat,Guid rideId,Guid executionId,
+    private static ScriptCopy? ReadScriptCopy(string root, string scripts, byte[] adapter)
+    {
+        string manifestPath = Path.Combine(scripts, Script, "manifest.json");
+        string settingsPath = Path.Combine(scripts, Script, "settings.json");
+        if (!File.Exists(manifestPath) || !File.Exists(settingsPath) ||
+            !ValidPath(root, manifestPath) || !ValidPath(root, settingsPath)) return null;
+        var manifest = File.ReadAllBytes(manifestPath);
+        var settings = File.ReadAllBytes(settingsPath);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(SHA256.HashData(adapter));
+        hash.AppendData(SHA256.HashData(manifest));
+        hash.AppendData(SHA256.HashData(settings));
+        string key = Convert.ToHexStringLower(hash.GetHashAndReset())[..RideScriptKeyLength];
+        return new ScriptCopy(RideScriptPrefix + key, adapter, manifest, settings);
+    }
+
+    private static bool StageScript(string scripts,ScriptCopy script,Guid ownSeat,Guid rideId,Guid executionId,
         IReadOnlyList<CoopRideMember> members,Func<bool> stopped)
     {
-        string source=Path.Combine(scripts,Script),dest=Path.Combine(scripts,RideScript);
+        string source=Path.Combine(scripts,Script),dest=Path.Combine(scripts,script.Folder);
         if (!Directory.Exists(dest))
         {
             string stage=Path.Combine(scripts,".soullink-"+Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(stage);
             try
             {
-                foreach(string name in new[]{"manifest.json","settings.json"})
-                {
-                    var path=Path.Combine(source,name);
-                    if (!ValidPath(scripts,path)) return false;
-                    File.Copy(path,Path.Combine(stage,name));
-                }
+                File.WriteAllBytes(Path.Combine(stage,"manifest.json"),script.Manifest);
+                File.WriteAllBytes(Path.Combine(stage,"settings.json"),script.Settings);
                 foreach(string name in new[]{"assets"})
                 {
                     string original=Path.Combine(source,name);
@@ -174,14 +192,14 @@ internal static class CoopRideLaunch
                 }
                 Directory.CreateDirectory(Path.Combine(stage,"records"));
                 Directory.CreateDirectory(Path.Combine(stage,"targets"));
-                File.WriteAllBytes(Path.Combine(stage,"main.js"),adapter);
+                File.WriteAllBytes(Path.Combine(stage,"main.js"),script.Main);
                 if (!stopped()) return false;
                 Directory.Move(stage,dest);
             }
             finally { if (Directory.Exists(stage)) Directory.Delete(stage,true); }
         }
         string js=Path.Combine(dest,"main.js");
-        if (!ValidPath(scripts,js) || !File.ReadAllBytes(js).AsSpan().SequenceEqual(adapter)) return false;
+        if (!ValidPath(scripts,js) || !File.ReadAllBytes(js).AsSpan().SequenceEqual(script.Main)) return false;
         var mine=members.Single(m=>m.Seat==ownSeat);
         string targets = Path.Combine(dest, "targets");
         if (mine.Position == 1 && (!ValidPath(scripts, targets) || !StageNameImages(targets, rideId, members, stopped))) return false;
@@ -358,7 +376,13 @@ internal static class CoopRideLaunch
         }
         return false;
     }
-    internal static bool TryPrepare(byte[] bytes, Guid ownSeat,IReadOnlyList<CoopRideMember> members,out byte[] updated)
+    private static bool IsRideScript(string? folder) => folder is
+        Script or LegacyRideScript or PriorRideScript or GuestReadyRideScript or RideScript ||
+        folder is not null && folder.Length == RideScriptPrefix.Length + RideScriptKeyLength &&
+        folder.StartsWith(RideScriptPrefix, StringComparison.Ordinal) &&
+        folder.AsSpan(RideScriptPrefix.Length).IndexOfAnyExcept("0123456789abcdef") < 0;
+
+    private static bool TryPrepare(byte[] bytes, Guid ownSeat,IReadOnlyList<CoopRideMember> members,string scriptFolder,out byte[] updated)
     {
         updated=[];
         if (members.Count!=4 || members.Any(m=>m==null || m.Seat==Guid.Empty || m.Uid.Length is <9 or >10 ||
@@ -370,10 +394,9 @@ internal static class CoopRideLaunch
         {
             var group=ReadGroup(bytes);
             if (group?["projects"] is not JsonArray projects) return false;
-            var scripts=projects.OfType<JsonObject>().Where(p=>p["folderName"]?.GetValue<string>() is
-                Script or LegacyRideScript or PriorRideScript or GuestReadyRideScript or RideScript).ToArray();
+            var scripts=projects.OfType<JsonObject>().Where(p=>IsRideScript(p["folderName"]?.GetValue<string>())).ToArray();
             if (scripts.Length!=1 || scripts[0]["jsScriptSettingsObject"] is not JsonObject settings) return false;
-            scripts[0]["folderName"]=RideScript;
+            scripts[0]["folderName"]=scriptFolder;
             settings["groupMode"]="使用JSON配置文件";
             settings["runningOrder"]="1";
             settings["yourIndex"]=mine.Position.ToString(CultureInfo.InvariantCulture);
