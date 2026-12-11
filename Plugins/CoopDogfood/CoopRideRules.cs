@@ -71,9 +71,12 @@ internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchS
         {
             if (evidence.GuestReturned)
                 await seat.ReportAsync("guest-returned", evidence.GuestPosition, ct).ConfigureAwait(false);
-            else if (evidence.GuestRouteFinished && await seat.ReportAsync("guest-positioned",
-                evidence.GuestPosition, ct).ConfigureAwait(false) && seat.CloseAfterPositioned)
-                await seat.CloseBetterGiAsync(evidence.GroupStartedAtMs, ct).ConfigureAwait(false);
+            else if (evidence.GuestRouteFinished)
+            {
+                string stage = evidence.GuestHolding ? "guest-holding" : "guest-positioned";
+                if (await seat.ReportAsync(stage, evidence.GuestPosition, ct).ConfigureAwait(false) && seat.CloseAfterPositioned)
+                    await seat.CloseBetterGiAsync(evidence.GroupStartedAtMs, ct).ConfigureAwait(false);
+            }
         }
     }
 

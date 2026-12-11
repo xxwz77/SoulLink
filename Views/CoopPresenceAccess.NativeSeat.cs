@@ -45,7 +45,7 @@ internal sealed partial class CoopPresenceAccess
                 await reply.Content.ReadFromJsonAsync<NativeSeatReceipt>(ct).ConfigureAwait(false) is not { } receipt ||
                 receipt.RideId != ride.Ride || receipt.Seat != selection.Seat || receipt.Observation != observation)
                 return false;
-            _mayClose = observation == "guest-positioned" && receipt.MayClose;
+            _mayClose = observation is ("guest-holding" or "guest-positioned") && receipt.MayClose;
             return _mayClose;
         }
 

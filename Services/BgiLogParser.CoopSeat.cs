@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 namespace SoulLink.Services;
 
 internal readonly record struct BgiCoopSeatEvidence(int GuestPosition, bool GuestRouteFinished, bool GuestReturned,
-    bool HostAllPositioned, bool HostReturned, long GroupStartedAtMs);
+    bool HostAllPositioned, bool HostReturned, long GroupStartedAtMs, bool GuestHolding = false);
 
 internal static partial class BgiLogParser
 {
@@ -18,11 +18,16 @@ internal static partial class BgiLogParser
     private const string GuestRouteEnd = " 的全部路线已完成";
     private const string Solo = "识别结果为0P";
     private const string ExplicitReturn = "已回到单人世界，结束占位";
+    private const string EnergySavingBook = "已开书，进入节能占位模式";
     private const string AllReady = "所有队友已就绪";
     private static readonly Regex GuestTarget = new(@"^将要进入序号1，uid为(?<uid>[1-9][0-9]{8,9})的世界$", RegexOptions.Compiled);
     private static readonly Regex GuestJoined = new(@"^加入成功，队伍编号\s*(?<pos>[234])$", RegexOptions.Compiled);
     private static readonly Regex ReadyPosition = new(@"^玩家\s*(?<pos>[234])P\s*已就绪$", RegexOptions.Compiled);
     private static readonly Regex OtherPosition = new(@"^(?:识别结果为[1-4]P|当前识别为[1-4]P)$", RegexOptions.Compiled);
+    private static readonly Regex EnergySavingCoop = new(@"^已按\s*F2\s*打开联机界面[，,]\s*进入节能占位模式[。]?$",
+        RegexOptions.Compiled);
+
+    private static bool IsGuestHolding(string text) => text == EnergySavingBook || EnergySavingCoop.IsMatch(text);
 
     internal static bool IsNativeCoopEvent(string line)
     {
@@ -32,7 +37,7 @@ internal static partial class BgiLogParser
                 or ExplicitReturn or AllReady or "当前联机世界玩家总数（含自己）：4"
             || text.StartsWith("程序版本", StringComparison.Ordinal) || IsStopHotkey(text)
             || text.StartsWith("执行脚本时发生异常", StringComparison.Ordinal)
-            || text.EndsWith(GuestRouteEnd, StringComparison.Ordinal)
+            || text.EndsWith(GuestRouteEnd, StringComparison.Ordinal) || IsGuestHolding(text)
             || GuestTarget.IsMatch(text) || GuestJoined.IsMatch(text) || ReadyPosition.IsMatch(text) || OtherPosition.IsMatch(text);
     }
 
@@ -41,7 +46,7 @@ internal static partial class BgiLogParser
     {
         const long dispatchWindowMs = 120_000;
         string? source = null;
-        bool active = false, done = false, target = false, searched = false, route = false, home = false;
+        bool active = false, done = false, target = false, searched = false, route = false, home = false, holding = false;
         bool host = false, full = false, all = false;
         int position = 0, ready = 0;
         long groupStartedAt = 0;
@@ -101,6 +106,7 @@ internal static partial class BgiLogParser
                 position = joined.Groups["pos"].ValueSpan[0] - '0';
             }
             if (position != 0 && text.EndsWith(GuestRouteEnd, StringComparison.Ordinal)) route = true;
+            if (route && position != 0 && !home && IsGuestHolding(text)) holding = true;
             if (text == HostStart)
             {
                 if (target || host) return default;
@@ -111,9 +117,13 @@ internal static partial class BgiLogParser
             if (full && player.Success) ready |= 1 << (player.Groups["pos"].ValueSpan[0] - '0');
             if (full && text == AllReady && ready == 28) all = true;
 
-            if ((route || full) && text is Solo or ExplicitReturn) home = true;
+            if ((route || full) && text is Solo or ExplicitReturn)
+            {
+                home = true;
+                holding = false;
+            }
             else if (OtherPosition.IsMatch(text)) home = false;
         }
-        return active && !home ? new(position, route, false, all, false, groupStartedAt) : default;
+        return active && !home ? new(position, route, false, all, false, groupStartedAt, holding) : default;
     }
 }
