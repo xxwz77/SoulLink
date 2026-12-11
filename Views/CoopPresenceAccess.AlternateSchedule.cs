@@ -28,8 +28,8 @@ internal sealed record CoopAlternateScheduleSettings(bool Enabled, TimeOnly Star
         return time >= Start && (Cutoff == null || Cutoff < Start || time < Cutoff) ? startDay : null;
     }
 
-    internal bool AllowsRequeue(DateTime localNow) => Requeue && (Cutoff == null || (Enabled
-        ? ScheduledDay(localNow).HasValue : TimeOnly.FromDateTime(localNow) < Cutoff));
+    internal bool AllowsRequeue(DateTime localNow) => Requeue &&
+        (!Enabled || Cutoff == null || ScheduledDay(localNow).HasValue);
 }
 
 internal sealed partial class CoopPresenceAccess

@@ -38,7 +38,7 @@ internal sealed class CoopAlternateScheduleControl : StackPanel
         Children.Add(_enabled);
         Children.Add(Field("每日上线时间（时:分:秒）", _start));
         Children.Add(_requeue);
-        Children.Add(Field("停止候车时间（可空）", _cutoff));
+        Children.Add(Field("定时上线的停止候车时间（可空）", _cutoff));
         Children.Add(Field("等车超时分钟数（0 为不限时）", _idle));
         Children.Add(_closeAdmittedBgi);
         Children.Add(_closeGame);
