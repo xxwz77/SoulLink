@@ -97,7 +97,7 @@ internal sealed partial class CoopPresenceAccess
             {
                 _pushedAssignments.TryRemove(seat, out _);
                 _verifiedAssignments.TryRemove(seat, out _);
-                if (local.TryGetValue(seat, out var released) && released.Role == LocalRole.Alternate)
+                if (local.TryGetValue(seat, out var released))
                     _pushWork[seat] = Task.Run(() => MaintainAssignmentAsync(released, _heartbeatLife.Token, pushed: true));
             }
             foreach (var notice in existing.Values)

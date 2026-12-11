@@ -38,6 +38,7 @@ internal sealed class CoopMainOnlineSettingsControl : StackPanel
     };
     private readonly ComboBox _beforeJoin = ActionPicker();
     private readonly ComboBox _whileWaiting = ActionPicker();
+    private readonly ComboBox _afterHostedRide = ActionPicker();
     private readonly ComboBox _onRouteB = ActionPicker();
     private readonly TextBox _logPattern = new() { Width = 280, MaxLength = 256 };
     private readonly FrameworkElement _beforeJoinRow;
@@ -71,6 +72,7 @@ internal sealed class CoopMainOnlineSettingsControl : StackPanel
         _inputs.Children.Add(_beforeJoinRow);
         _inputs.Children.Add(_logRow);
         _inputs.Children.Add(Field("确认上线后等车时运行（可选）", _whileWaiting));
+        _inputs.Children.Add(Field("本车联机完成并下线后运行（可选）", _afterHostedRide));
         _inputs.Children.Add(Heading("单机组跑完后的路线 B（不上线）"));
         _inputs.Children.Add(Field("跑完后运行（可选）", _onRouteB));
 
@@ -96,6 +98,7 @@ internal sealed class CoopMainOnlineSettingsControl : StackPanel
         _solo.SelectionChanged += (_, _) => UpdateGenerateState();
         _solo.DropDownOpened += (_, _) => RefreshActions();
         _soloDragon.DropDownOpened += (_, _) => RefreshActions();
+        _afterHostedRide.DropDownOpened += (_, _) => RefreshActions();
         UpdateJoinFields();
         _generate.Click += (_, _) => Generate();
         _open.Click += (_, _) => OpenFlow();
@@ -143,6 +146,7 @@ internal sealed class CoopMainOnlineSettingsControl : StackPanel
             LoadSoloDragons(actions, settings.SoloDragon);
             LoadActions(_beforeJoin, actions, settings.BeforeJoin);
             LoadActions(_whileWaiting, actions, settings.WhileWaiting);
+            LoadActions(_afterHostedRide, actions, settings.AfterHostedRide);
             LoadActions(_onRouteB, actions, settings.OnRouteB);
             _loaded = true;
         }
@@ -155,7 +159,7 @@ internal sealed class CoopMainOnlineSettingsControl : StackPanel
         var actions = ReadActions(target.UserName);
         LoadSoloGroups(actions, ReadAction(_solo).Name);
         LoadSoloDragons(actions, ReadAction(_soloDragon).Name);
-        foreach (var picker in new[] { _beforeJoin, _whileWaiting, _onRouteB })
+        foreach (var picker in new[] { _beforeJoin, _whileWaiting, _afterHostedRide, _onRouteB })
             LoadActions(picker, actions, ReadAction(picker));
     }
 
@@ -238,7 +242,7 @@ internal sealed class CoopMainOnlineSettingsControl : StackPanel
             return;
         }
 
-        foreach (var picker in new[] { _soloDragon, _beforeJoin, _whileWaiting, _onRouteB })
+        foreach (var picker in new[] { _soloDragon, _beforeJoin, _whileWaiting, _afterHostedRide, _onRouteB })
         {
             if (picker.IsVisible && picker.SelectedItem is ActionOption { Available: false })
             {
@@ -255,6 +259,7 @@ internal sealed class CoopMainOnlineSettingsControl : StackPanel
             BeforeJoin = before,
             JoinLogPattern = keyword,
             WhileWaiting = ReadAction(_whileWaiting),
+            AfterHostedRide = ReadAction(_afterHostedRide),
             OnRouteB = ReadAction(_onRouteB)
         };
         Pending = ChangeAsync(target, async () =>

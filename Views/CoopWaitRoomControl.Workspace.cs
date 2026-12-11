@@ -177,9 +177,9 @@ internal sealed partial class CoopWaitRoomControl
         const double gap = 12;
         const double minimumTwoColumnWidth = 660;
         const double rosterHeightReserve = 120;
-        var left = Card(SectionContent("BetterGI 与今日狗粮", _bgiSummary, _dogfoodSummary,
-            "发车与入场", _stageSummary, _launchSummary), new Thickness());
-        var right = Card(SectionContent("房间状态", _currentRole, _onlineSummary, actions), new Thickness(0, gap, 0, 0));
+        var left = Card(SectionContent("房间状态", _currentRole, _onlineSummary, actions), new Thickness());
+        var right = Card(SectionContent("BetterGI 与今日狗粮", _bgiSummary, _dogfoodSummary,
+            "发车与入场", _stageSummary, _launchSummary), new Thickness(0, gap, 0, 0));
         var summary = new Grid();
         var rightColumn = new ColumnDefinition { Width = new GridLength(0) };
         summary.ColumnDefinitions.Add(new());

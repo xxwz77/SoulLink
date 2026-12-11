@@ -97,14 +97,14 @@ internal static partial class CoopMainOnlineRuntime
         => Task.Run(() =>
         {
             var cfg = App.Config;
-            if (!settings.IsValid) throw new InvalidOperationException("请核对单人批发、A/B 线动作及定时时间。");
+            if (!settings.IsValid) throw new InvalidOperationException("请核对单人批发、排程动作及定时时间。");
             if (!TryTarget(Volatile.Read(ref _current), key, accountId, settings.SoloGroup, out _, out var account))
                 throw new InvalidOperationException("当前大号角色或 Windows 会话已变更。");
             var groups = CoopRideLaunch.ConfigGroups(account);
             var dragons = BgiDataCenter.ListConfigs(account.UserName, "OneDragon");
             if (!groups.Contains(settings.SoloGroup, StringComparer.Ordinal)
                 || (settings.SoloDragon.Length > 0 && !dragons.Contains(settings.SoloDragon, StringComparer.Ordinal))
-                || !Known(settings.WhileWaiting) || !Known(settings.OnRouteB)
+                || !Known(settings.WhileWaiting) || !Known(settings.AfterHostedRide) || !Known(settings.OnRouteB)
                 || (settings.JoinWhen == CoopMainOnlineJoinWhen.AfterTask && !Known(settings.BeforeJoin)))
                 throw new InvalidOperationException("所选配置组或一条龙已变更，请重新选择。");
             var now = DateTime.Now;

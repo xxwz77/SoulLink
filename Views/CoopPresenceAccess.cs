@@ -45,7 +45,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         public Guid ActiveNameImageCommand { get; set; }
     }
     private sealed record Receipt(Guid Room, Guid Seat, Guid CommandId, Guid LeaseId, DateTimeOffset ExpiresAt,
-        long Revision, long? CurrentRevision);
+        long Revision, long? CurrentRevision, Guid? CompletedHostRide = null);
     private sealed record PresenceError(string? Error);
     private readonly HttpClient _http;
     private readonly TimeProvider _clock;
@@ -617,8 +617,18 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
             !gone && (r.ExpiresAt <= _clock.GetUtcNow() || r.ExpiresAt > _clock.GetUtcNow() + MaxLease)) return null;
         long observed = gone ? Math.Max(r.Revision, r.CurrentRevision ?? 0) : r.Revision;
         if (action == "online" && RemoteLink.State.SignedIn) _ownerLinked[s.Seat] = r.LeaseId;
-        return new(r.Room,r.Seat,r.CommandId,gone?OnlineVerdict.LeaseNoLongerCurrent:OnlineVerdict.LeaseConfirmed,r.LeaseId,r.ExpiresAt,observed,s.RoomCategory,s.TrustedRoomName);
+        return new OnlineReceipt(r.Room,r.Seat,r.CommandId,gone?OnlineVerdict.LeaseNoLongerCurrent:OnlineVerdict.LeaseConfirmed,
+            r.LeaseId,r.ExpiresAt,observed,s.RoomCategory,s.TrustedRoomName)
+        { CompletedHostRide = gone ? r.CompletedHostRide : null };
     }
+
+    internal bool HasCompletedHostedRide(CoopSelection selection, Guid onlineCommand) =>
+        onlineCommand != Guid.Empty && selection.Role == LocalRole.Main && ReadSlot(selection) is
+        {
+            Canceled: false,
+            Online: { Status: CoopWriteOutcome.Rejected, RecheckRequired: false, Revision: > 0 } online,
+            PresenceRide: { } ride
+        } && online.CommandId == onlineCommand && ride.CompletedOnlineCommand == onlineCommand;
     internal Task<bool> OfflineFromCommandAsync(CoopSelection selection, Func<bool> permitted, CancellationToken ct) =>
         OfflineAsync(selection, ct, permitted, alreadyOfflineIsSuccess: true);
 

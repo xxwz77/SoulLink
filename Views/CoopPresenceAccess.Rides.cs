@@ -109,7 +109,12 @@ internal sealed partial class CoopPresenceAccess
                 Host.GameSeats.ReadHost(selection) is { } pending && pending.AttemptId == ride.Ride && pending.Unsent.Length > 0)
                 await FlushHostReleasesAsync(selection, profile, ride, pending, SameLease, ct).ConfigureAwait(false);
             if (assignment is not { Members: { } members })
+            {
+                if (selection.Role == LocalRole.Main && ride?.Lease == lease.LeaseId && _assignmentStreamReady &&
+                    !_pushedAssignments.ContainsKey(selection.Seat) && ReadSlot(selection)?.Online is { } previous)
+                    await Host.ReconcileOnlineAsync(selection, previous.CommandId, SameProfile, ct).ConfigureAwait(false);
                 return _assignmentStreamReady && SameLease();
+            }
             if (!SameLease()) return false;
             if (ride?.Ride != assignment.RideId)
             {
@@ -137,6 +142,8 @@ internal sealed partial class CoopPresenceAccess
             }
             if (ride == null || ride.Ride != assignment.RideId || ride.Lease != lease.LeaseId ||
                 ride.LocalAccountId != profile.LocalAccountId || ride.GroupName != LaunchGroup(profile, selection.Role)) return false;
+            if (selection.Role == LocalRole.Main)
+                await MaintainHostReleaseAsync(selection, profile, ride, members, SameLease, ct).ConfigureAwait(false);
             if (ride.DispatchedAt.HasValue || IsHostInterrupted(selection, ride.Ride))
             {
                 if (selection.Role == LocalRole.Main) _localHosts[ride.LocalAccountId] = ride;
@@ -144,9 +151,6 @@ internal sealed partial class CoopPresenceAccess
                     .ConfigureAwait(false);
                 return false;
             }
-            if (selection.Role == LocalRole.Main && ride.Lease == lease.LeaseId &&
-                ride.LocalAccountId == profile.LocalAccountId && ride.GroupName == profile.GroupName)
-                await MaintainHostReleaseAsync(selection, profile, ride, members, SameLease, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or CryptographicException or

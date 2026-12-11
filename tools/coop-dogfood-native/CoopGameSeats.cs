@@ -27,7 +27,11 @@ internal sealed record CoopPresenceRide(Guid Ride, Guid Lease, Guid Execution, D
     string LocalAccountId, string GroupName,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool OutcomeReported = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] DateTimeOffset? DispatchedAt = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] string? HostUid = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] string? HostUid = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public Guid CompletedOnlineCommand { get; init; }
+}
 
 internal sealed class CoopGameSeatLedger(INativeCoopJournal journal, TimeProvider clock)
 {

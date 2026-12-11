@@ -62,8 +62,17 @@ internal sealed partial class CoopPresenceAccess
             if (!IsCurrent() || ride.DispatchedAt is not { } dispatched || ride.HostUid is not { } hostUid ||
                 access._clock.GetUtcNow() - dispatched >= TimeSpan.FromHours(3)) return default;
             var account = AccountScope.Accounts().SingleOrDefault(a => a.Id == ride.LocalAccountId && AccountScope.UsesLocalDelivery(a));
-            return account == null ? default : await RunRecordStore.ReadNativeCoopSeatAsync(LanAgentLogs.RecordAccountFor(account),
+            if (account == null) return default;
+            var evidence = await RunRecordStore.ReadNativeCoopSeatAsync(LanAgentLogs.RecordAccountFor(account),
                 ride.GroupName, hostUid, dispatched, dispatched.AddHours(3), ct).ConfigureAwait(false);
+            if (IsHost && evidence.ConfirmedHostKicks != 0 &&
+                await SendObservationAsync("host-positioned", null, ct).ConfigureAwait(false) != null)
+            {
+                for (int position = 2; position <= 4; position++)
+                    if ((evidence.ConfirmedHostKicks & (1 << position)) != 0)
+                        await SendObservationAsync($"host-kicked-{position}", null, ct).ConfigureAwait(false);
+            }
+            return evidence;
         }
 
         public async Task<bool> ReportAsync(string observation, int? position, CancellationToken ct)

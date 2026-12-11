@@ -407,7 +407,7 @@ namespace SoulLink.Models
         /// <summary>重连目标会话（连接/恢复 RDP 画面）。</summary>
         ActSessionReconnect = 49, ActSendQqScreenshot = 50, ActSendThirdPartyNotification = 51,
         CondBgiTaskCompleted = 52, CondCoopLogAfterBulk = 53, ActCoopWaitRoomJoin = 54, ActCoopFinish = 55,
-        ActCoopWaitRoomOffline = 56
+        ActCoopWaitRoomOffline = 56, CondCoopHostFinished = 57
     }
 
     /// <summary>Editor workflow-tree identity and optional remark; ignored by execution.</summary>

@@ -439,7 +439,13 @@ internal sealed class NativeCoopHost(INativeCoopJournal journal, INativeCoopPort
                 if (ValidName(reply?.VerifiedRoomName)) display = display with { TrustedRoomName = reply!.VerifiedRoomName! };
                 else if (!ValidName(display.TrustedRoomName)) display = selected;
             }
-            if (!SaveRoom(state, slot with { Online = next, Eligibility = keep, Selection = display })) return CoopWriteOutcome.Unknown;
+            var ride = slot.PresenceRide;
+            if (selected.Role == LocalRole.Main && !slot.Canceled && next is { Status: CoopWriteOutcome.Rejected, Revision: > 0 } &&
+                ride is { DispatchedAt: not null } && reply is { CompletedHostRide: { } completed } &&
+                completed == ride.Ride && reply.LeaseId == ride.Lease)
+                ride = ride with { CompletedOnlineCommand = id };
+            if (!SaveRoom(state, slot with { Online = next, Eligibility = keep, Selection = display, PresenceRide = ride }))
+                return CoopWriteOutcome.Unknown;
             return readRefused ? CoopWriteOutcome.Denied : next.Status;
         }
     }

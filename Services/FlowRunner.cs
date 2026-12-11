@@ -569,6 +569,8 @@ namespace SoulLink.Services
                     return CoopMainOnlineRuntime.ReadCompletion(flow, n, BgiExeOf(accountId, cfg), mutable);
                 case FlowNodeType.CondCoopLogAfterBulk:
                     return CoopMainOnlineRuntime.ReadJoinLog(flow, n, now, mutable);
+                case FlowNodeType.CondCoopHostFinished:
+                    return CoopMainOnlineRuntime.ReadHostedRideCompletion(flow);
                 case FlowNodeType.CondBgiRunning: return state != null && (state.BgiRunning == n.GetBool("expect", true));
                 case FlowNodeType.CondBgiActive: return state?.BgiRunning == true && (now - state.BgiLogWrite).TotalSeconds <= n.GetInt("withinSeconds", 120);
                 case FlowNodeType.CondGenshinRunning:

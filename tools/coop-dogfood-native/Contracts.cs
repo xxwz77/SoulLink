@@ -24,7 +24,10 @@ internal readonly record struct CoopSelection(
 
 internal readonly record struct OnlineCommand(Guid Room, Guid CommandId);
 internal sealed record OnlineReceipt(Guid Room, Guid Seat, Guid CommandId, OnlineVerdict Verdict,
-    Guid LeaseId, DateTimeOffset LeaseExpiresAt, long RosterRevision, LobbyRoomCategory RoomCategory, string? VerifiedRoomName = null);
+    Guid LeaseId, DateTimeOffset LeaseExpiresAt, long RosterRevision, LobbyRoomCategory RoomCategory, string? VerifiedRoomName = null)
+{
+    public Guid? CompletedHostRide { get; init; }
+}
 
 // Authority sends an already-selected assignment for an eligible departure,
 // not an invitation for this client to choose among its linked rooms.

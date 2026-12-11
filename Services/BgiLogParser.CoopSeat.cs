@@ -5,7 +5,8 @@ using System.Text.RegularExpressions;
 namespace SoulLink.Services;
 
 internal readonly record struct BgiCoopSeatEvidence(int GuestPosition, bool GuestRouteFinished, bool GuestReturned,
-    bool HostAllPositioned, bool HostReturned, long GroupStartedAtMs, bool GuestHolding = false, bool GroupEnded = false);
+    bool HostAllPositioned, bool HostReturned, long GroupStartedAtMs, bool GuestHolding = false, bool GroupEnded = false,
+    int ConfirmedHostKicks = 0);
 
 internal static partial class BgiLogParser
 {
@@ -23,8 +24,11 @@ internal static partial class BgiLogParser
     private static readonly Regex GuestTarget = new(@"^将要进入序号1，uid为(?<uid>[1-9][0-9]{8,9})的世界$", RegexOptions.Compiled);
     private static readonly Regex GuestJoined = new(@"^加入成功，队伍编号\s*(?<pos>[234])$", RegexOptions.Compiled);
     private static readonly Regex ReadyPosition = new(@"^玩家\s*(?<pos>[234])P\s*已就绪$", RegexOptions.Compiled);
+    private static readonly Regex HostPlayerCount = new(@"^当前联机世界玩家总数（含自己）：(?<count>[1-4])$", RegexOptions.Compiled);
+    private static readonly Regex HostKick = new(@"^执行(?<pos>[234])P路线后，踢出对应占位号$", RegexOptions.Compiled);
     private static readonly Regex OtherPosition = new(@"^(?:识别结果为[1-4]P|当前识别为[1-4]P)$", RegexOptions.Compiled);
-    private static readonly Regex EnergySavingCoop = new(@"^已按\s*F2\s*打开联机界面[，,]\s*进入节能占位模式[。]?$",
+    private static readonly Regex EnergySavingCoop = new(
+        @"^已按\s*(?:F2\s*打开联机界面|[A-Za-z0-9_+-]{1,32}\s+打开静止界面)[，,]\s*进入节能占位模式[。]?$",
         RegexOptions.Compiled);
 
     private static bool IsGuestHolding(string text) => text == EnergySavingBook || EnergySavingCoop.IsMatch(text);
@@ -38,7 +42,8 @@ internal static partial class BgiLogParser
             || text.StartsWith("程序版本", StringComparison.Ordinal) || IsStopHotkey(text)
             || text.StartsWith("执行脚本时发生异常", StringComparison.Ordinal)
             || text.EndsWith(GuestRouteEnd, StringComparison.Ordinal) || IsGuestHolding(text)
-            || GuestTarget.IsMatch(text) || GuestJoined.IsMatch(text) || ReadyPosition.IsMatch(text) || OtherPosition.IsMatch(text);
+            || GuestTarget.IsMatch(text) || GuestJoined.IsMatch(text) || ReadyPosition.IsMatch(text) ||
+               HostPlayerCount.IsMatch(text) || HostKick.IsMatch(text) || OtherPosition.IsMatch(text);
     }
 
     internal static BgiCoopSeatEvidence ReadNativeCoopSeat(
@@ -49,6 +54,7 @@ internal static partial class BgiLogParser
         bool active = false, done = false, target = false, searched = false, route = false, home = false, holding = false;
         bool host = false, full = false, all = false;
         int position = 0, ready = 0;
+        int count = 0, pendingKick = 0, confirmedKicks = 0;
         long groupStartedAt = 0;
         foreach (var line in lines)
         {
@@ -67,7 +73,8 @@ internal static partial class BgiLogParser
                 if (source != line.Source || !string.Equals(evt.Name, group, StringComparison.OrdinalIgnoreCase)) return default;
                 if (evt.Kind != BgiGroupEventKind.Finish || !done)
                     return new(0, false, false, false, false, groupStartedAt, GroupEnded: true);
-                return new(position, route, position != 0 && home, all, host && full && home, groupStartedAt, GroupEnded: true);
+                return new(position, route, position != 0 && home, all, host && full && home, groupStartedAt,
+                    GroupEnded: true, ConfirmedHostKicks: confirmedKicks);
             }
             if (source == null) continue;
             if (source != line.Source) return default;
@@ -89,6 +96,9 @@ internal static partial class BgiLogParser
             if (text.StartsWith(ScriptEnd, StringComparison.Ordinal) &&
                 text.AsSpan(ScriptEnd.Length).TrimStart().StartsWith(CoopScript + ",", StringComparison.Ordinal))
             {
+                if (home && (position != 0 || host && full))
+                    return new(position, route, position != 0, all, host, groupStartedAt,
+                        GroupEnded: true, ConfirmedHostKicks: confirmedKicks);
                 done = true;
                 active = false;
                 continue;
@@ -109,15 +119,30 @@ internal static partial class BgiLogParser
             }
             if (position != 0 && text.EndsWith(GuestRouteEnd, StringComparison.Ordinal)) route = true;
             if (route && position != 0 && !home && IsGuestHolding(text)) holding = true;
+            if (position != 0 && text == ExplicitReturn)
+                return new(position, route, true, false, false, groupStartedAt);
             if (text == HostStart)
             {
                 if (target || host) return default;
                 host = true;
             }
-            if (host && text == "当前联机世界玩家总数（含自己）：4") full = true;
+            if (host && HostPlayerCount.Match(text) is { Success: true } detected)
+            {
+                int current = detected.Groups["count"].ValueSpan[0] - '0';
+                if (pendingKick != 0 && current == count - 1) confirmedKicks |= 1 << pendingKick;
+                pendingKick = 0;
+                count = current;
+                if (count == 4) full = true;
+            }
             var player = ReadyPosition.Match(text);
             if (full && player.Success) ready |= 1 << (player.Groups["pos"].ValueSpan[0] - '0');
             if (full && text == AllReady && ready == 28) all = true;
+            if (all && count is >= 2 and <= 4 && HostKick.Match(text) is { Success: true } kick)
+            {
+                int original = kick.Groups["pos"].ValueSpan[0] - '0';
+                if (count == 6 - original && confirmedKicks == ((1 << original) - 4)) pendingKick = original;
+            }
+            if (host && pendingKick == 4 && count == 2 && text == Solo) confirmedKicks |= 1 << 4;
 
             if ((route || full) && text is Solo or ExplicitReturn)
             {
@@ -126,6 +151,7 @@ internal static partial class BgiLogParser
             }
             else if (OtherPosition.IsMatch(text)) home = false;
         }
-        return active && !home ? new(position, route, false, all, false, groupStartedAt, holding) : default;
+        return active && !home ? new(position, route, false, all, false, groupStartedAt, holding,
+            ConfirmedHostKicks: confirmedKicks) : default;
     }
 }

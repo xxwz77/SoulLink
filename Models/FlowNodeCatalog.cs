@@ -134,6 +134,7 @@ namespace SoulLink.Models
             D(FlowNodeType.CondDogfoodRoute,FlowNodeKind.Condition,"狗粮收尾路线","严格按目标账号、本流程所选业务日的记录；未知不等于 B","\uE8B7",P("expectA","期望是 A（走联机）","false",FlowParamKind.Bool,"不勾=期望 B"));
             D(FlowNodeType.CondBgiTaskCompleted,FlowNodeKind.Condition,"确认本次 BetterGI 任务完成","等待刚启动的配置组或一条龙正常结束","\uE8B7");
             D(FlowNodeType.CondCoopLogAfterBulk,FlowNodeKind.Condition,"批发完成后的日志","匹配单人狗粮批发确认完成后新出现的日志","\uE8A5",P("pattern","匹配内容"));
+            D(FlowNodeType.CondCoopHostFinished,FlowNodeKind.Condition,"确认本车联机完成","等待本轮大号正常跑完联机狗粮并确认下线","\uE8B7");
             D(FlowNodeType.CondGenshinRunning,FlowNodeKind.Condition,"原神是否运行","按目标账号会话检查 YuanShen.exe","\uE7FC",P("expect","期望在运行","true",FlowParamKind.Bool));
             D(FlowNodeType.CondTimeRange,FlowNodeKind.Condition,"时间段","本地时间在范围内，支持跨零点；端点包含","\uE823",P("from","开始（HH:mm）","00:00"),P("to","结束（HH:mm）","23:59"));
             D(FlowNodeType.CondLogContains,FlowNodeKind.Condition,"日志包含","按每条日志的真实时间戳判断时间窗","\uE8A5",

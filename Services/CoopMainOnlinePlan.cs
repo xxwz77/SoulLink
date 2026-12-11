@@ -50,12 +50,13 @@ internal sealed record CoopMainOnlineSettings(bool Enabled, TimeOnly Time, int S
     internal CoopMainOnlineJoinWhen JoinWhen { get; init; }
     internal CoopMainOnlineAction BeforeJoin { get; init; } = CoopMainOnlineAction.None;
     internal CoopMainOnlineAction WhileWaiting { get; init; } = CoopMainOnlineAction.None;
+    internal CoopMainOnlineAction AfterHostedRide { get; init; } = CoopMainOnlineAction.None;
     internal CoopMainOnlineAction OnRouteB { get; init; } = CoopMainOnlineAction.None;
     internal string JoinLogPattern { get; init; } = "";
 
     internal bool IsValid => StepSeconds >= 0 && ResetDays is >= 0 and <= 999 && BgiEditorRuntime.SafeName(SoloGroup)
         && (SoloDragon.Length == 0 || BgiEditorRuntime.SafeName(SoloDragon))
-        && Enum.IsDefined(JoinWhen) && BeforeJoin.IsValid && WhileWaiting.IsValid && OnRouteB.IsValid
+        && Enum.IsDefined(JoinWhen) && BeforeJoin.IsValid && WhileWaiting.IsValid && AfterHostedRide.IsValid && OnRouteB.IsValid
         && (JoinWhen != CoopMainOnlineJoinWhen.AfterLog || PlcLogMatcher.ValidPattern(JoinLogPattern, false));
 }
 
@@ -71,6 +72,8 @@ internal static class CoopMainOnlinePlan
     internal const string JoinLog = "coop-join-log";
     internal const string Join = "coop-join";
     internal const string Waiting = "coop-waiting";
+    internal const string HostedRideDone = "coop-hosted-ride-done";
+    internal const string RunAfterHostedRide = "coop-after-hosted-ride";
     internal const string RunB = "coop-run-b";
 
     internal static AutomationFlow Create(CoopMainOnlineKey key, string accountId, CoopMainOnlineSettings settings, DateTime now)
@@ -112,6 +115,7 @@ internal static class CoopMainOnlinePlan
             before = JoinLog;
         }
         Add(Join, FlowNodeType.ActCoopWaitRoomJoin, 0, row++, before, ("role", CoopMainOnlineKey.RoleReference(key.Seat, key.Binding)));
+        string completionParent = Join;
         if (settings.WhileWaiting.Kind != CoopMainOnlineActionKind.None)
         {
             string waitingParent = Join;
@@ -121,7 +125,14 @@ internal static class CoopMainOnlinePlan
                 Add(waitingParent, FlowNodeType.CondBgiTaskCompleted, 0, row++, Join,
                     ("task", Solo), ("wholeDragon", "true"));
             }
-            AddTask(Waiting, settings.WhileWaiting, 0, row, waitingParent);
+            AddTask(Waiting, settings.WhileWaiting, 0, row++, waitingParent);
+            completionParent = Waiting;
+        }
+        if (settings.AfterHostedRide.Kind != CoopMainOnlineActionKind.None)
+        {
+            Add(HostedRideDone, FlowNodeType.CondCoopHostFinished, 0, row++, completionParent,
+                ("task", Join), ("latch", "false"));
+            AddTask(RunAfterHostedRide, settings.AfterHostedRide, 0, row, HostedRideDone);
         }
         if (settings.OnRouteB.Kind != CoopMainOnlineActionKind.None)
             AddTask(RunB, settings.OnRouteB, 1, 4, RouteB);
@@ -166,6 +177,7 @@ internal static class CoopMainOnlinePlan
             BeforeJoin = before,
             JoinLogPattern = log?.Get("pattern") ?? "",
             WhileWaiting = ReadAction(Waiting),
+            AfterHostedRide = ReadAction(RunAfterHostedRide),
             OnRouteB = ReadAction(RunB),
         };
 

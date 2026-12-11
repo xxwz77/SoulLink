@@ -112,7 +112,8 @@ internal static partial class CoopMainOnlineRuntime
             if (evidence.RideObservedWhileWaiting) return true;
             if (CoopMainOnlineKey.TryFrom(flow, out var key) && Volatile.Read(ref _current) is { } run &&
                 TryTarget(run, key, flow.AccountId, SoloGroup(flow), out var selection, out _) &&
-                run.Access is CoopPresenceAccess access && access.ReadRoleStatus(selection) is { RideIsCurrent: true })
+                run.Access is CoopPresenceAccess access && (access.ReadRoleStatus(selection) is { RideIsCurrent: true } ||
+                    HasCompletedHostedRide(run, flow, selection)))
             {
                 if (mutable) evidence.RideObservedWhileWaiting = true;
                 return true;
@@ -136,6 +137,17 @@ internal static partial class CoopMainOnlineRuntime
         return tail?.Lines.Any(line => line.HasLogTime && line.At > after && line.At <= now &&
             PlcLogMatcher.MatchText(line.Text, pattern, false, "")) == true;
     }
+
+    internal static PlcSignal ReadHostedRideCompletion(AutomationFlow flow)
+    {
+        if (!CoopMainOnlineKey.TryFrom(flow, out var key) || Volatile.Read(ref _current) is not { } run ||
+            !TryTarget(run, key, flow.AccountId, SoloGroup(flow), out var selection, out _)) return new(false, false);
+        return HasCompletedHostedRide(run, flow, selection);
+    }
+
+    private static bool HasCompletedHostedRide(Run run, AutomationFlow flow, CoopSelection selection) =>
+        flow.CoopOwnedOnlineCommand is { } command && flow.ActionResults.TryGetValue(CoopMainOnlinePlan.Join, out var joined) &&
+        joined.Ok && run.Access is CoopPresenceAccess access && access.HasCompletedHostedRide(selection, command);
 
     internal static async Task<FlowActionResult> RunTaskAsync(AutomationFlow flow, FlowNode node, int sessionId,
         AppConfig cfg, Func<bool> allowed)
@@ -181,6 +193,7 @@ internal static partial class CoopMainOnlineRuntime
                 bool MayLaunch() => owns() && PhaseAllowed(run, flow, node, selection);
                 if (node.Id == CoopMainOnlinePlan.Waiting &&
                     ((run.Access is CoopPresenceAccess access && access.ReadRoleStatus(selection) is { RideIsCurrent: true }) ||
+                     HasCompletedHostedRide(run, flow, selection) ||
                      (flow.ActionResults.TryGetValue(CoopMainOnlinePlan.Solo, out var dispatched) &&
                       dispatched.BgiRun?.RideObservedWhileWaiting == true)))
                     return new() { Ok = true, Message = "已发车，跳过等车任务。" };
@@ -194,7 +207,11 @@ internal static partial class CoopMainOnlineRuntime
                     .ConfigureAwait(false);
                 if (!launched.Ok)
                     return new() { Message = launched.Message, OutcomeUnknown = launched.DispatchRoute == "角色代理" || launched.Pid > 0 };
-                if (!needsCompletion) return new() { Ok = true, Message = launched.Message };
+                if (!needsCompletion) return new()
+                {
+                    Ok = true, Message = launched.Message,
+                    ReceiptVerifiedExecuted = node.Id == CoopMainOnlinePlan.RunAfterHostedRide
+                };
                 using var process = Process.GetProcessById(launched.Pid);
                 var identity = BrokerSecurity.InspectProcess(process.Id);
                 if (identity.SessionId != sessionId || identity.Sid != ownerSid ||
@@ -247,6 +264,7 @@ internal static partial class CoopMainOnlineRuntime
             CoopMainOnlinePlan.Solo => status.Online.Online == CoopWriteOutcome.Rejected,
             CoopMainOnlinePlan.BeforeJoin => Route(flow, DateTime.Now) == DogfoodEndingRoute.EndingA,
             CoopMainOnlinePlan.RunB => Route(flow, DateTime.Now) == DogfoodEndingRoute.EndingB,
+            CoopMainOnlinePlan.RunAfterHostedRide => HasCompletedHostedRide(run, flow, selection),
             CoopMainOnlinePlan.Waiting => Route(flow, DateTime.Now) == DogfoodEndingRoute.EndingA &&
                 status.Online.Online == CoopWriteOutcome.Confirmed &&
                 flow.ActionResults.TryGetValue(CoopMainOnlinePlan.Join, out var joined) && joined.Ok,

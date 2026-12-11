@@ -113,6 +113,7 @@ namespace SoulLink.Services
                         break;
                     case FlowNodeType.CondBgiTaskCompleted:
                     case FlowNodeType.CondCoopLogAfterBulk:
+                    case FlowNodeType.CondCoopHostFinished:
                         if (flow.ActionResults.TryGetValue(node.Get("task"), out var upstream) && upstream.Ok)
                         {
                             wake |= FlowWake.Logs | FlowWake.Accounts;
