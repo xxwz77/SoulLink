@@ -47,6 +47,8 @@ SoulLink 用来集中管理多个 Windows 会话和 BetterGI。你可以查看�
 
 在「模块仓库 → SoulLink 拓展」可下载 `SoulLink.CoopClient.exe`。首次打开分别填写网络设置中的联机服务器地址和 SoulLink 中转服务器 HTTPS 地址。登录后，在窗口顶部的「BetterGI 路径」旁点击「选择 BetterGI.exe」，绑定当前 Windows 会话使用的程序。后续启动会恢复加密登录会话并重新校验联机权限。每个挂机会话分别打开独立端，发车、上下线和排程沿用同一个联机狗粮模块。
 
+下载时会把独立客户端使用说明一起保存到同一目录。[独立客户端 README](docs/COOP-CLIENT-README.md)
+
 独立端的「狗粮排程」可直接保存大号、小号排程。保持独立端在当前 Windows 会话中运行并登录，排程由独立端执行。在同一会话可用 `SoulLink.CoopClient.exe --online` 上线或 `SoulLink.CoopClient.exe --offline` 下线。命令以服务器确认结果作为退出码，`0` 表示成功，`1` 表示失败或暂未确认，`2` 表示参数无效。
 
 主程序可在「设置 → 常规 → 行为」开启「启动时最小化到托盘」。独立端的同名开关在登录后的窗口顶部。启用后可以通过托盘图标打开窗口。

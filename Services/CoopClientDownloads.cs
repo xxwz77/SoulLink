@@ -13,10 +13,26 @@ namespace SoulLink.Services;
 internal static class CoopClientDownloads
 {
     internal const string FileName = "SoulLink.CoopClient.exe";
+    internal const string ReadmeName = "SoulLink.CoopClient.README.md";
     private static readonly Uri Repository = new("https://github.com/xxwz77/SoulLink/releases/download/coop-client-v1.0.0/");
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(5) };
 
     private sealed record Release(string Version, long Size, string Sha256, string Signature);
+
+    internal static async Task SaveReadmeAsync(string directory)
+    {
+        using var resource = typeof(CoopClientDownloads).Assembly.GetManifestResourceStream("SoulLink.CoopClient.README.md")
+            ?? throw new InvalidDataException("无法读取独立客户端说明。");
+        string destination = Path.Combine(directory, ReadmeName);
+        string staging = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, true))
+                await resource.CopyToAsync(file).ConfigureAwait(false);
+            File.Move(staging, destination, overwrite: true);
+        }
+        finally { if (File.Exists(staging)) File.Delete(staging); }
+    }
 
     internal static async Task SaveAsync(string destination, CancellationToken ct)
     {

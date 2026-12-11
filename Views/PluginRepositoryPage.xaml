@@ -134,8 +134,8 @@
                         Padding="18,14" Visibility="Collapsed">
                     <DockPanel>
                         <Button x:Name="DownloadCoopClient" DockPanel.Dock="Right" Style="{StaticResource PluginAction}"
-                                Content="下载 EXE" Margin="12,0,0,0" VerticalAlignment="Center"
-                                Click="DownloadCoopClient_Click" AutomationProperties.Name="下载联机狗粮独立客户端 EXE"/>
+                                Content="下载 EXE 和说明" Margin="12,0,0,0" VerticalAlignment="Center"
+                                Click="DownloadCoopClient_Click" AutomationProperties.Name="下载联机狗粮独立客户端 EXE 和说明"/>
                         <StackPanel>
                             <TextBlock Text="SoulLink 联机狗粮独立客户端" FontSize="17" FontWeight="SemiBold"/>
                             <TextBlock Text="作者 · SoulLink" Foreground="{DynamicResource TextSecondary}"/>

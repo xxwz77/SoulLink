@@ -127,6 +127,8 @@
   <Import Project="Build\NativeDeferredDev.targets" />
   <ItemGroup>
     <ProjectReference Include="tools\coop-dogfood-native\SoulLink.CoopDogfood.Native.csproj" />
+    <EmbeddedResource Include="docs\COOP-CLIENT-README.md" LogicalName="SoulLink.CoopClient.README.md"
+                      Condition="'$(CoopClient)' != 'true'" />
   </ItemGroup>
   <PropertyGroup Condition="'$(CoopClient)' == 'true'">
     <DefineConstants>$(DefineConstants);COOP_STANDALONE_CLIENT</DefineConstants>

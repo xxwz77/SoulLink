@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Threading;
 using System.Windows;
 using Microsoft.Win32;
@@ -24,16 +25,19 @@ public partial class PluginRepositoryPage
         DownloadCoopClient.IsEnabled = false;
         CoopClientStatus.Visibility = Visibility.Visible;
         CoopClientStatus.Text = "正在下载并校验 EXE…";
+        bool exeSaved = false;
         try
         {
             await CoopClientDownloads.SaveAsync(dialog.FileName, operation.Token);
-            CoopClientStatus.Text = "已校验并保存 EXE。";
+            exeSaved = true;
+            await CoopClientDownloads.SaveReadmeAsync(Path.GetDirectoryName(dialog.FileName)!);
+            CoopClientStatus.Text = "已校验并保存 EXE，使用说明在同一目录。";
         }
         catch (OperationCanceledException) when (operation.IsCancellationRequested) { }
         catch (Exception error)
         {
             App.AppendErrorLog("CoopClient.Download", error);
-            CoopClientStatus.Text = "未能下载或验证独立客户端。";
+            CoopClientStatus.Text = exeSaved ? "EXE 已保存，使用说明写入失败。" : "未能下载或验证独立客户端。";
         }
         finally
         {
