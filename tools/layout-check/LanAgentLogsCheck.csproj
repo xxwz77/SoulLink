@@ -11,6 +11,7 @@
     <Compile Include="..\..\Services\LanAgentLogs.cs" />
     <Compile Include="..\..\Services\LanBgiLogName.cs" />
     <Compile Include="..\..\Services\BgiLogParser.cs" />
+    <Compile Include="..\..\Services\BgiLogParser.CoopSeat.cs" />
     <Compile Include="..\..\Services\BgiLogReadCursor.cs" />
   </ItemGroup>
 </Project>

@@ -46,7 +46,7 @@ namespace SoulLink.Services
     internal readonly record struct BgiCoopOutcome(Guid Ride, Guid Execution, long Sequence, string Outcome, string Reason, string HostUid);
     internal readonly record struct BgiCoopOutcomeEvent(BgiCoopOutcome Result, DateTimeOffset ObservedAt, string SourceFile, string RawId);
 
-    internal static class BgiLogParser
+    internal static partial class BgiLogParser
     {
         internal const string CoopRosterAnchor = "coop_roster_v1";
         internal const string CoopOutcomeAnchor = "coop_outcome_v1";

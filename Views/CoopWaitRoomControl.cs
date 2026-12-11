@@ -12,6 +12,7 @@ using System.Windows.Controls;
 using Microsoft.Win32;
 using SoulLink.CoopDogfood.Native;
 using SoulLink.Models;
+using SoulLink.Plugins.CoopDogfood;
 using SoulLink.Services;
 
 namespace SoulLink.Views;
@@ -78,9 +79,12 @@ internal sealed partial class CoopWaitRoomControl : UserControl
     private ImportedDraft? _importedDraft;
     private bool IsMainRole => _role.SelectedIndex == 0;
 
-    internal CoopWaitRoomControl(Func<ICoopWaitRoomAccess?> getAccess)
+    private readonly CoopLaunchSettings _launchSettings;
+
+    internal CoopWaitRoomControl(Func<ICoopWaitRoomAccess?> getAccess, CoopLaunchSettings launchSettings)
     {
         _getAccess=getAccess;
+        _launchSettings = launchSettings;
         var editor = new StackPanel();
         WrapPanel FormRow()
         {
@@ -804,7 +808,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                 message = await OfflineOwnedAsync(access, ownedTargets, allOwned, ct);
             }
             if (depart && chosen is { } host)
-                message=await access.DepartAsync(host,ct)?"已取得本车名单。":"未确认发车，请刷新房间状态。";
+                message=await access.ConfirmAssignmentAsync(host,ct)?"已取得本车名单。":"未确认发车，请刷新房间状态。";
             if (online.HasValue && chosen is { } s)
             {
                 if (online.Value)

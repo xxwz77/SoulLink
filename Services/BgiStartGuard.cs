@@ -84,13 +84,14 @@ namespace SoulLink.Services
         internal static void MarkStopBaseline(DateTime value) => BgiTaskPreparer._stopBaselineUtc = value;
 
         public static async Task<BgiTaskPreparer.Result> BeforeStartAsync(int sessionId, string exePath,
-            CancellationToken ct = default, Ports? ports = null, Func<bool>? authorize = null)
+            CancellationToken ct = default, Ports? ports = null, Func<bool>? authorize = null,
+            DateTime? processStartedBeforeUtc = null, int? expectedPid = null)
         {
             var requestedAt = DateTime.UtcNow;
             var p = ports ?? new Ports
             {
                 CloseProcesses = (sid, path, token) =>
-                    BgiTaskPreparer.CloseProcessesAsync(sid, path, token, requestedAt, authorize)
+                    BgiTaskPreparer.CloseProcessesAsync(sid, path, token, processStartedBeforeUtc ?? requestedAt, authorize, expectedPid)
             };
             var result = new BgiTaskPreparer.Result();
             try

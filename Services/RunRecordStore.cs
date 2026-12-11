@@ -662,19 +662,30 @@ namespace SoulLink.Services
             }, Array.Empty<RawEvent>(), ct);
         }
 
-        internal static Task<bool> HasGuestReadyAsync(string account, Guid ride, string uid, DateTimeOffset since, CancellationToken ct)
+        internal static Task<BgiCoopSeatEvidence> ReadNativeCoopSeatAsync(string account, string group, string hostUid,
+            DateTimeOffset dispatchedAt, DateTimeOffset until, CancellationToken ct)
             => Core.Value.EnqueueQuery(db =>
             {
                 using var command = db.CreateCommand();
-                command.CommandText = "SELECT raw_text FROM raw_event WHERE account=$account AND anchor=$anchor AND ts_ms >= $since AND raw_truncated=0";
+                command.CommandText = """
+                    SELECT ts_ms, src_file, raw_text FROM raw_event
+                    WHERE account=$account AND ts_ms BETWEEN $from AND $until AND raw_truncated=0
+                      AND (anchor IN ($anchor,'run_start','run_finish','run_fail','run_cancel','run_interrupt',
+                                      'run_interrupt_request','script_start','script_end')
+                           OR (anchor LIKE 'script_end,%' OR anchor LIKE 'script_start,%'))
+                    ORDER BY ts_ms, src_file, chunk_offset, line_offset, raw_id LIMIT 20001;
+                    """;
                 Add(command, "$account", account);
-                Add(command, "$anchor", BgiLogParser.GuestReadyAnchor);
-                Add(command, "$since", since.ToUnixTimeMilliseconds());
+                Add(command, "$anchor", BgiLogParser.NativeCoopAnchor);
+                Add(command, "$from", dispatchedAt.ToUnixTimeMilliseconds());
+                Add(command, "$until", until.ToUnixTimeMilliseconds());
+                var lines = new List<(long Time, string Source, string Text)>();
                 using var reader = command.ExecuteReader();
                 while (reader.Read())
-                    if (BgiLogParser.TryGuestReady(reader.GetString(0), out var run, out var guest) && run == ride && guest == uid) return true;
-                return false;
-            }, false, ct);
+                    lines.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2)));
+                return lines.Count <= 20000
+                    ? BgiLogParser.ReadNativeCoopSeat(lines, dispatchedAt.ToUnixTimeMilliseconds(), group, hostUid) : default;
+            }, default(BgiCoopSeatEvidence), ct);
 
         internal static Task<BgiCoopOutcomeEvent?> ReadCoopOutcomeAsync(string account, Guid ride, Guid execution,
             string hostUid, DateTimeOffset from, DateTimeOffset until, CancellationToken ct)

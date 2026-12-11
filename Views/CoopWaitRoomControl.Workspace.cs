@@ -13,6 +13,7 @@ using System.Windows.Input;
 using System.Windows.Threading;
 using SoulLink.CoopDogfood.Native;
 using SoulLink.Models;
+using SoulLink.Plugins.CoopDogfood;
 using SoulLink.Services;
 
 namespace SoulLink.Views;
@@ -75,9 +76,9 @@ internal sealed partial class CoopWaitRoomControl
         _sessionTabs.ItemsPanel = new ItemsPanelTemplate(new FrameworkElementFactory(typeof(WrapPanel)));
         _sessionTabs.SelectionChanged += (_, _) => SwitchSession();
 
-        var header = new StackPanel();
-        header.Children.Add(_sessionTabs);
-        header.Children.Add(_serviceStatus);
+        var roleHeader = new StackPanel { MinWidth = 290, Margin = new Thickness(0, 0, 22, 0) };
+        roleHeader.Children.Add(_sessionTabs);
+        roleHeader.Children.Add(_serviceStatus);
         var role = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
         _roleSummary.VerticalAlignment = VerticalAlignment.Center;
         _roleSummary.Margin = new Thickness(0, 3, 8, 3);
@@ -104,9 +105,10 @@ internal sealed partial class CoopWaitRoomControl
         _bindingChoice.SelectionChanged += (_, _) => RenderRoleHeader();
         _keepBinding.Click += (_, _) => KeepSessionRole();
         _offlineBindingChoice.Click += (_, _) => OfflineBindingChoice();
-        header.Children.Add(role);
-        header.Children.Add(_bindingHint);
-        header.Children.Add(_status);
+        roleHeader.Children.Add(role);
+        roleHeader.Children.Add(_bindingHint);
+        roleHeader.Children.Add(_status);
+        var header = new WrapPanel { Children = { roleHeader, BuildLaunchSpacing() } };
 
         var logRefresh = new Button { Content = "刷新日志", HorizontalAlignment = HorizontalAlignment.Left, Margin = new(0, 0, 0, 8) };
         logRefresh.SetResourceReference(StyleProperty, "GhostButton");
@@ -520,6 +522,53 @@ internal sealed partial class CoopWaitRoomControl
             return "会话状态尚未由数据中心核实。";
         if (!snapshot.HasSession) return "Windows 会话未登录，暂无法运行 BetterGI。";
         return snapshot.BgiRunning ? "数据中心已确认 BetterGI 正在运行。" : "数据中心当前未发现 BetterGI 进程。";
+    }
+
+    private StackPanel BuildLaunchSpacing()
+    {
+        var saved = _launchSettings.Current;
+        var enabled = new CheckBox { Content = "本机发车错峰启动", IsChecked = saved.Enabled, Margin = new(0, 0, 0, 4) };
+        var interval = new TextBox
+        {
+            Text = saved.Seconds.ToString(CultureInfo.InvariantCulture),
+            Width = 56, MaxLength = 2, IsEnabled = saved.Enabled
+        };
+        var label = new Label { Content = "启动间隔（秒）", Target = interval, VerticalAlignment = VerticalAlignment.Center };
+        label.SetResourceReference(Control.ForegroundProperty, "TextPrimary");
+        var save = new Button { Content = "保存", Margin = new(8, 0, 0, 0) };
+        save.SetResourceReference(StyleProperty, "GhostButton");
+        var feedback = Text("", "TextSecondary");
+        AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
+        enabled.Checked += (_, _) => interval.IsEnabled = true;
+        enabled.Unchecked += (_, _) => interval.IsEnabled = false;
+        save.Click += (_, _) =>
+        {
+            bool active = enabled.IsChecked == true;
+            int seconds = _launchSettings.Current.Seconds;
+            if (active && (!int.TryParse(interval.Text, NumberStyles.None, CultureInfo.InvariantCulture, out seconds) ||
+                           seconds is < 1 or > 30))
+            {
+                feedback.Text = "请输入 1 到 30 秒。";
+                interval.Focus();
+                return;
+            }
+            try
+            {
+                _launchSettings.Save(new(active, seconds));
+                interval.Text = seconds.ToString(CultureInfo.InvariantCulture);
+                feedback.Text = active ? $"已保存，本机错峰间隔 {seconds} 秒。" : "已保存，本机错峰启动已关闭。";
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                feedback.Text = "暂时无法保存本机启动间隔。";
+            }
+        };
+
+        return new StackPanel
+        {
+            Margin = new(0, 2, 0, 4),
+            Children = { enabled, new WrapPanel { Children = { label, interval, save } }, feedback }
+        };
     }
 
     private static string Local(DateTimeOffset at) => at.ToLocalTime().ToString("MM-dd HH:mm:ss", CultureInfo.InvariantCulture);

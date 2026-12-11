@@ -16,6 +16,7 @@
     <Compile Include="..\..\Services\RunRecordCollector.cs" Link="Services\RunRecordCollector.cs" />
     <Compile Include="..\..\Services\ApplicationLog.cs" Link="Services\ApplicationLog.cs" />
     <Compile Include="..\..\Services\BgiLogParser.cs" Link="Services\BgiLogParser.cs" />
+    <Compile Include="..\..\Services\BgiLogParser.CoopSeat.cs" Link="Services\BgiLogParser.CoopSeat.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="T6Scenarios.cs" />
     <Compile Include="T10Scenarios.cs" />

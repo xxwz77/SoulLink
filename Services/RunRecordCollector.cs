@@ -955,6 +955,8 @@ namespace SoulLink.Services
                 else if (lineMs > 0 && logLine.GuestReady && (resolved || !stamp.Success)) anchor = BgiLogParser.GuestReadyAnchor;
                 else if (logLine.IsInterruptionSignal) anchor = "run_interrupt_request";
                 else if (logLine.IsInterruptionCleanup && anchor.Length == 0) anchor = "run_interrupt_cleanup";
+                else if (lineMs > 0 && anchor.Length == 0 && (resolved || !stamp.Success) &&
+                    BgiLogParser.IsNativeCoopEvent(line)) anchor = BgiLogParser.NativeCoopAnchor;
                 ArchiveRawLine(user, logLine.Raw, line, lineStart, lineMs, level, srcFile, rawEvents,
                     rawChunkOffset, anchor, stamp, rawFileKey, sourceDay, fileSize, fileWriteTicks,
                     source, sourceOffset, sourceLength);

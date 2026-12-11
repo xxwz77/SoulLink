@@ -23,6 +23,7 @@
     <Compile Include="..\..\Services\BgiDataCenter.ActiveTask.cs" />
     <Compile Include="..\..\Services\BgiDailyLogProbe.cs" />
     <Compile Include="..\..\Services\BgiLogParser.cs" />
+    <Compile Include="..\..\Services\BgiLogParser.CoopSeat.cs" />
     <Compile Include="..\..\Services\BgiLogReadCursor.cs" />
     <Compile Include="..\..\Services\BgiPublicTaskLog.cs" />
     <Compile Include="..\coop-dogfood-native\*.cs" />

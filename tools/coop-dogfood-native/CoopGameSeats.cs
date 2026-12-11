@@ -21,7 +21,9 @@ internal sealed record CoopGuestReleaseState(Guid AttemptId, Guid Binding, CoopG
     DateTimeOffset DueAt, bool Closed = false);
 internal sealed record CoopPresenceRide(Guid Ride, Guid Lease, Guid Execution, DateTimeOffset StartedAt,
     string LocalAccountId, string GroupName,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool OutcomeReported = false);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool OutcomeReported = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] DateTimeOffset? DispatchedAt = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] string? HostUid = null);
 
 internal sealed class CoopGameSeatLedger(INativeCoopJournal journal, TimeProvider clock)
 {
@@ -111,11 +113,11 @@ internal sealed class CoopGameSeatLedger(INativeCoopJournal journal, TimeProvide
         });
 
     internal CoopPresenceRide? ReservePresenceRide(CoopSelection selection, Guid ride, Guid lease,
-        string account, string group, Func<bool> isCurrent)
+        string account, string group, Func<bool> isCurrent, string? hostUid = null)
     {
         if (ride == Guid.Empty || lease == Guid.Empty || string.IsNullOrWhiteSpace(account) || string.IsNullOrWhiteSpace(group))
             return null;
-        var reservation = new CoopPresenceRide(ride, lease, Guid.NewGuid(), clock.GetUtcNow(), account, group);
+        var reservation = new CoopPresenceRide(ride, lease, Guid.NewGuid(), clock.GetUtcNow(), account, group, HostUid: hostUid);
         return UpdateAccount(selection, isCurrent, (state, room) =>
         {
             if (room.Canceled || room.Online?.Lease != lease || state.DispatchedAttempts.Count >= 4096 ||
@@ -141,10 +143,15 @@ internal sealed class CoopGameSeatLedger(INativeCoopJournal journal, TimeProvide
     }
 
     internal bool RecordPresenceLaunch(CoopSelection selection, CoopPresenceRide reservation, bool accepted, Func<bool> isCurrent) =>
-        UpdateAccount(selection, isCurrent, (state, room) => room.PresenceRide == reservation &&
+        UpdateAccount(selection, isCurrent, (state, room) => room.PresenceRide?.Execution == reservation.Execution &&
             state.DispatchedAttempts.TryGetValue(reservation.Ride, out var prior) && prior == LocalExecutionState.Pending
             ? state with { DispatchedAttempts = state.DispatchedAttempts.SetItem(reservation.Ride,
                 accepted ? LocalExecutionState.Running : LocalExecutionState.Unknown) } : null);
+
+    internal bool MarkPresenceDispatch(CoopSelection selection, CoopPresenceRide reservation, Func<bool> isCurrent) =>
+        Update(selection, isCurrent, room => room.PresenceRide is { DispatchedAt: null } active &&
+            active.Execution == reservation.Execution
+            ? room with { PresenceRide = active with { DispatchedAt = clock.GetUtcNow() } } : null);
 
     internal bool AcknowledgeHostRelease(CoopSelection selection, Guid attempt, Guid eventId, Func<bool> isCurrent) =>
         Update(selection, isCurrent, room => room.HostSeats is { } state && state.AttemptId == attempt &&

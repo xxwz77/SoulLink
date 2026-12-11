@@ -1,0 +1,119 @@
+using System;
+using System.Collections.Generic;
+using System.Text.RegularExpressions;
+
+namespace SoulLink.Services;
+
+internal readonly record struct BgiCoopSeatEvidence(int GuestPosition, bool GuestRouteFinished, bool GuestReturned,
+    bool HostAllPositioned, bool HostReturned, long GroupStartedAtMs);
+
+internal static partial class BgiLogParser
+{
+    internal const string NativeCoopAnchor = "coop_native_seat_v1";
+    private const string CoopScript = "\"AAA狗粮联机团购\"";
+    private const string ScriptStart = "→ 开始执行JS脚本:";
+    private const string ScriptEnd = "→ 脚本执行结束:";
+    private const string HostStart = "是1p，检测当前总人数";
+    private const string GuestSearch = "不处于多人世界，开始尝试加入";
+    private const string GuestRouteEnd = " 的全部路线已完成";
+    private const string Solo = "识别结果为0P";
+    private const string ExplicitReturn = "已回到单人世界，结束占位";
+    private const string AllReady = "所有队友已就绪";
+    private static readonly Regex GuestTarget = new(@"^将要进入序号1，uid为(?<uid>[1-9][0-9]{8,9})的世界$", RegexOptions.Compiled);
+    private static readonly Regex GuestJoined = new(@"^加入成功，队伍编号\s*(?<pos>[234])$", RegexOptions.Compiled);
+    private static readonly Regex ReadyPosition = new(@"^玩家\s*(?<pos>[234])P\s*已就绪$", RegexOptions.Compiled);
+    private static readonly Regex OtherPosition = new(@"^(?:识别结果为[1-4]P|当前识别为[1-4]P)$", RegexOptions.Compiled);
+
+    internal static bool IsNativeCoopEvent(string line)
+    {
+        string text = Body(line);
+        return TryGroupEvent(text, 0, out _) || text.StartsWith(ScriptStart, StringComparison.Ordinal)
+            || text.StartsWith(ScriptEnd, StringComparison.Ordinal) || text is HostStart or GuestSearch or Solo
+                or ExplicitReturn or AllReady or "当前联机世界玩家总数（含自己）：4"
+            || text.StartsWith("程序版本", StringComparison.Ordinal) || IsStopHotkey(text)
+            || text.StartsWith("执行脚本时发生异常", StringComparison.Ordinal)
+            || text.EndsWith(GuestRouteEnd, StringComparison.Ordinal)
+            || GuestTarget.IsMatch(text) || GuestJoined.IsMatch(text) || ReadyPosition.IsMatch(text) || OtherPosition.IsMatch(text);
+    }
+
+    internal static BgiCoopSeatEvidence ReadNativeCoopSeat(
+        IEnumerable<(long Time, string Source, string Text)> lines, long dispatched, string group, string hostUid)
+    {
+        const long dispatchWindowMs = 120_000;
+        string? source = null;
+        bool active = false, done = false, target = false, searched = false, route = false, home = false;
+        bool host = false, full = false, all = false;
+        int position = 0, ready = 0;
+        long groupStartedAt = 0;
+        foreach (var line in lines)
+        {
+            string text = Body(line.Text);
+            if (TryGroupEvent(text, 0, out var evt))
+            {
+                if (evt.Kind == BgiGroupEventKind.Start)
+                {
+                    if (source != null || line.Time - dispatched > dispatchWindowMs ||
+                        !string.Equals(evt.Name, group, StringComparison.OrdinalIgnoreCase)) return default;
+                    source = line.Source;
+                    groupStartedAt = line.Time;
+                    continue;
+                }
+                if (source == null) continue;
+                if (source != line.Source || !string.Equals(evt.Name, group, StringComparison.OrdinalIgnoreCase)
+                    || evt.Kind != BgiGroupEventKind.Finish || !done) return default;
+                return new(position, route, position != 0 && home, all, host && full && home, groupStartedAt);
+            }
+            if (source == null) continue;
+            if (source != line.Source || IsStopHotkey(text) || TeaBagSuspend.IsMatch(text) ||
+                text.StartsWith("程序版本", StringComparison.Ordinal))
+                return default;
+            if (text.StartsWith(ScriptStart, StringComparison.Ordinal))
+            {
+                if (active) return default;
+                if (text.AsSpan(ScriptStart.Length).Trim().SequenceEqual(CoopScript))
+                {
+                    if (done) return default;
+                    active = true;
+                }
+                continue;
+            }
+            if (!active) continue;
+            if (text.StartsWith("执行脚本时发生异常", StringComparison.Ordinal)) return default;
+            if (text.StartsWith(ScriptEnd, StringComparison.Ordinal) &&
+                text.AsSpan(ScriptEnd.Length).TrimStart().StartsWith(CoopScript + ",", StringComparison.Ordinal))
+            {
+                done = true;
+                active = false;
+                continue;
+            }
+            var entry = GuestTarget.Match(text);
+            if (entry.Success)
+            {
+                if (position != 0 || host || entry.Groups["uid"].Value != hostUid) return default;
+                target = true;
+                searched = false;
+            }
+            if (target && text == GuestSearch) searched = true;
+            var joined = GuestJoined.Match(text);
+            if (target && searched && joined.Success)
+            {
+                if (position != 0) return default;
+                position = joined.Groups["pos"].ValueSpan[0] - '0';
+            }
+            if (position != 0 && text.EndsWith(GuestRouteEnd, StringComparison.Ordinal)) route = true;
+            if (text == HostStart)
+            {
+                if (target || host) return default;
+                host = true;
+            }
+            if (host && text == "当前联机世界玩家总数（含自己）：4") full = true;
+            var player = ReadyPosition.Match(text);
+            if (full && player.Success) ready |= 1 << (player.Groups["pos"].ValueSpan[0] - '0');
+            if (full && text == AllReady && ready == 28) all = true;
+
+            if ((route || full) && text is Solo or ExplicitReturn) home = true;
+            else if (OtherPosition.IsMatch(text)) home = false;
+        }
+        return active && !home ? new(position, route, false, all, false, groupStartedAt) : default;
+    }
+}

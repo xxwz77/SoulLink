@@ -28,8 +28,6 @@ internal sealed record CoopAlternateScheduleSettings(bool Enabled, TimeOnly Star
         return time >= Start && (Cutoff == null || Cutoff < Start || time < Cutoff) ? startDay : null;
     }
 
-    internal bool AllowsRequeue(DateTime localNow) => Requeue &&
-        (!Enabled || Cutoff == null || ScheduledDay(localNow).HasValue);
 }
 
 internal sealed partial class CoopPresenceAccess
@@ -39,28 +37,43 @@ internal sealed partial class CoopPresenceAccess
         Guid LastAdmissionStop = default, Guid RoleGeneration = default, CoopAlternateScheduleSettings? Schedule = null,
         DateOnly? StartedDay = null, Guid ScheduleOnlineCommand = default, DateTimeOffset? NextJoinAttemptAt = null);
 
-    private async Task CloseAdmittedBgiAsync(CoopSelection selection, Profile profile, CoopPresenceRide ride,
-        Func<bool> sameLease, CancellationToken ct)
+    private async Task ClosePositionedBetterGiAsync(CoopSelection selection, Profile profile, CoopPresenceRide ride,
+        DateTimeOffset groupStartedAt, Func<bool> authorized, CancellationToken ct)
     {
-        bool Current() => sameLease() && Host.GameSeats.ReadPresenceRide(selection)?.Ride == ride.Ride &&
+        bool Current() => authorized() && Host.GameSeats.ReadPresenceRide(selection)?.Execution == ride.Execution &&
             Find(selection) == profile && AlternateSettings(selection, profile).CloseBgiOnAdmission;
         var plan = ReadAlternatePlan(profile);
         if (plan.LastAdmissionStop == ride.Ride || !Current()) return;
         var config = App.Config;
         var account = AccountScope.Accounts(config).SingleOrDefault(a => a.Id == ride.LocalAccountId && AccountScope.UsesLocalDelivery(a));
-        if (account == null || !await RunRecordStore.HasGuestReadyAsync(LanAgentLogs.RecordAccountFor(account), ride.Ride,
-            profile.Uid, ride.StartedAt, ct).ConfigureAwait(false) || !Current()) return;
+        if (account == null || ride.DispatchedAt is not { } dispatch || groupStartedAt < dispatch || !Current()) return;
         var session = SessionService.Find(await SessionService.QueryAsync().ConfigureAwait(false), account.UserName);
-        if (session == null || FlowRunner.BindLocalSession(account.Id, session.Id, config, Current, out _) is not { } owns || !owns()) return;
+        if (session == null || FlowRunner.BindLocalSession(account.Id, session.Id, config, Current, out var sid) is not { } owns || !owns()) return;
         string exe = BgiPathResolver.GetPath(account.UserName);
         if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(exe, out var fullExe)) return;
         var gate = CoopRideLaunch.InstallationGate(fullExe);
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (!owns() || !ReplaceAlternatePlan(selection, profile, plan, plan with { LastAdmissionStop = ride.Ride })) return;
-            var result = await BgiTaskPreparer.PrepareAsync(session.Id, fullExe, true, false, 0, ct, owns).ConfigureAwait(false);
-            CoopModuleActivity.Write(account.Id, selection.Seat, "占位后关闭 BetterGI", result.Ok ? "已关闭" : "未确认关闭");
+            if (!owns()) return;
+            int pid = BgiTaskPreparer.FindBgiPid(session.Id, fullExe);
+            if (pid <= 0) return;
+            using var process = BgiProcessProbe.TryOpenLive(pid);
+            if (process == null) return;
+            long started = BgiProcessProbe.ReadStartedTicks(process);
+            if (started < dispatch.UtcTicks || started >= groupStartedAt.UtcTicks) return;
+            bool OwnsProcess() => owns() && BgiTaskPreparer.FindBgiPid(session.Id, fullExe) == pid &&
+                BgiProcessProbe.MatchesLiveSession(process, pid, session.Id, started) &&
+                BrokerSecurity.InspectProcess(pid).Sid == sid;
+            if (!OwnsProcess() || !ReplaceAlternatePlan(selection, profile, plan, plan with { LastAdmissionStop = ride.Ride })) return;
+            var result = await BgiStartGuard.BeforeStartAsync(session.Id, fullExe, ct, authorize: OwnsProcess,
+                processStartedBeforeUtc: groupStartedAt.UtcDateTime, expectedPid: pid).ConfigureAwait(false);
+            CoopModuleActivity.Write(account.Id, selection.Seat, "占位后关闭 BetterGI", result.Ok ? "已关闭" : "未确认关闭",
+                $"车次标识 {ride.Ride:N}", session.Id);
+        }
+        catch (Exception error) when (BgiProcessProbe.IsProcessReadError(error) || error is UnauthorizedAccessException)
+        {
+            ApplicationLog.Write("app", $"feature=coop_presence phase=close_positioned_bgi session={session.Id} ride={ride.Ride:N} error={error.GetType().Name}");
         }
         finally { gate.Release(); }
     }

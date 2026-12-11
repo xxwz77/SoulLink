@@ -502,18 +502,18 @@ namespace SoulLink.Services
             => CloseProcessesAsync(sessionId, exePath, ct, DateTime.UtcNow, null);
 
         internal static async Task<bool> CloseProcessesAsync(int sessionId, string exePath, CancellationToken ct,
-            DateTime requestedAt, Func<bool>? authorize)
+            DateTime requestedAt, Func<bool>? authorize, int? expectedPid = null)
         {
             if (sessionId <= 0 || string.IsNullOrWhiteSpace(exePath) || !Path.IsPathFullyQualified(exePath)
                 || !string.Equals(Path.GetFileName(exePath), "BetterGI.exe", StringComparison.OrdinalIgnoreCase)) return false;
-            try { KillBgiInSession(sessionId, exePath, ct, requestedAt, authorize); }
+            try { KillBgiInSession(sessionId, exePath, ct, requestedAt, authorize, expectedPid); }
             catch { return false; }
             return await WaitBgiExitAsync(sessionId, exePath, 15000, ct).ConfigureAwait(false);
         }
 
         /// <summary>只结束该登录会话中映像路径与指定 BetterGI 一致的进程。</summary>
         private static void KillBgiInSession(int sessionId, string exePath, CancellationToken ct,
-            DateTime requestedAt, Func<bool>? authorize)
+            DateTime requestedAt, Func<bool>? authorize, int? expectedPid)
         {
             string wanted = BgiPathResolver.Normalize(exePath);
             var candidates = Process.GetProcessesByName("BetterGI");
@@ -524,7 +524,7 @@ namespace SoulLink.Services
                     try
                     {
                         ct.ThrowIfCancellationRequested();
-                        if (p.SessionId != sessionId) continue;
+                        if (expectedPid.HasValue && p.Id != expectedPid.Value || p.SessionId != sessionId) continue;
                         _ = p.SafeHandle;
                         string actual = BgiPathResolver.Normalize(p.MainModule?.FileName ?? "");
                         if (!actual.Equals(wanted, StringComparison.OrdinalIgnoreCase)) continue;

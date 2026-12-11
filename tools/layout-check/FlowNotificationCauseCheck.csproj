@@ -15,6 +15,7 @@
     <Compile Include="../../Models/PlcLogic.cs" />
     <Compile Include="../../Services/BgiLogTail.cs" />
     <Compile Include="../../Services/BgiLogParser.cs" />
+    <Compile Include="../../Services/BgiLogParser.CoopSeat.cs" />
     <Compile Include="../../Services/FlowRunLifecycle.cs" />
     <Compile Include="../../Services/LogLatch.cs" />
     <Compile Include="../../Services/PlcLogMatcher.cs" />

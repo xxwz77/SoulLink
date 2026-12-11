@@ -1,0 +1,147 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using SoulLink.Models;
+
+namespace SoulLink.Services;
+
+internal interface IBetterGiGroupLaunchHost
+{
+    Task<BetterGiGroupLaunchResult> LaunchAsync(string accountId, string groupName, string requiredScriptFolder,
+        Func<byte[], byte[]?> updateFields, Func<CancellationToken, Task<IDisposable>> waitForStart,
+        Action<string, int> onProgress, Func<bool> authorized, CancellationToken ct);
+}
+
+internal sealed record BetterGiGroupLaunchResult(bool Started, int? SessionId, string Phase, string? Reason,
+    long TotalMs, long? StopMs, long? WriteMs, long? DispatchWaitMs, long? LaunchMs, string? Error = null, int? HResult = null);
+
+internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
+{
+    internal static IBetterGiGroupLaunchHost Instance { get; } = new BetterGiGroupLaunchHost();
+
+    public async Task<BetterGiGroupLaunchResult> LaunchAsync(string accountId, string groupName, string requiredScriptFolder,
+        Func<byte[], byte[]?> updateFields, Func<CancellationToken, Task<IDisposable>> waitForStart,
+        Action<string, int> onProgress, Func<bool> authorized, CancellationToken ct)
+    {
+        int? sessionId = null;
+        string phase = "binding";
+
+        var elapsed = Stopwatch.StartNew();
+        long? stopMs = null, writeMs = null, dispatchWaitMs = null, launchMs = null;
+        BetterGiGroupLaunchResult Result(bool ok, string? reason = null, Exception? error = null) =>
+            new(ok, sessionId, phase, reason, elapsed.ElapsedMilliseconds, stopMs, writeMs, dispatchWaitMs, launchMs,
+                error?.GetType().Name, error?.HResult);
+        BetterGiGroupLaunchResult Fail(string reason, Exception? error = null) => Result(false, reason, error);
+
+        try
+        {
+            var cfg = App.Config;
+            var account = cfg.Accounts.SingleOrDefault(a => a.Id == accountId);
+            if (account == null || !AccountScope.UsesLocalDelivery(account) || !authorized())
+                return Fail("会话绑定或启动授权已失效。");
+            if (!CoopRideLaunch.ValidGroupName(groupName) || !CoopRideLaunch.ValidGroupName(requiredScriptFolder))
+                return Fail("配置组或脚本目录名无效。");
+
+            phase = "bgi_path";
+            string exe = BgiPathResolver.GetPath(account.UserName);
+            if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(exe, out var fullExe) || !File.Exists(fullExe))
+                return Fail("未找到该会话配置的 BetterGI.exe。");
+
+            phase = "session";
+            var session = SessionService.Find(await SessionService.QueryAsync(), account.UserName);
+            if (session == null) return Fail("未找到目标 Windows 登录会话。");
+            sessionId = session.Id;
+
+            var gate = CoopRideLaunch.InstallationGate(fullExe);
+            await gate.WaitAsync(ct);
+            try
+            {
+                bool Current() => !ct.IsCancellationRequested && authorized() && cfg == App.Config &&
+                    string.Equals(exe, BgiPathResolver.GetPath(account.UserName), StringComparison.OrdinalIgnoreCase);
+                var owns = FlowRunner.BindLocalSession(accountId, session.Id, cfg, Current, out string sid);
+                if (owns == null || !owns()) return Fail("无法核实目标会话的 Windows 用户或当前控制权。");
+
+                phase = "configuration_group";
+                string root = Path.GetDirectoryName(fullExe)!;
+                if (CoopRideLaunch.GroupFile(root, groupName) is not { } file)
+                    return Fail("配置组名称无效。");
+                if (!File.Exists(file)) return Fail("BetterGI 中找不到绑定的配置组。");
+                if (!CoopRideLaunch.ValidPath(root, file)) return Fail("配置组路径无法安全核验。");
+
+                phase = "shared_installation";
+                if (cfg.Accounts.Any(other => other.Id != accountId &&
+                    string.Equals(BgiPathResolver.GetPath(other.UserName), exe, StringComparison.OrdinalIgnoreCase)))
+                    return Fail("多个账号绑定了同一套 BetterGI，无法安全修改配置组。");
+
+                // Validate the configuration before interrupting the current task.
+                phase = "configuration_content";
+                if (updateFields(File.ReadAllBytes(file)) == null) return Fail("配置组字段校验未通过。");
+
+                phase = "script_path";
+                string scriptPath = Path.Combine(root, "User", "JsScript", requiredScriptFolder, "main.js");
+                if (!File.Exists(scriptPath) || !CoopRideLaunch.ValidPath(root, scriptPath))
+                    return Fail("BetterGI 未找到所需脚本的 main.js。");
+
+                phase = "stop_previous";
+                long began = elapsed.ElapsedMilliseconds;
+                var stopped = await BgiStartGuard.BeforeStartAsync(session.Id, fullExe, ct, authorize: owns);
+                stopMs = elapsed.ElapsedMilliseconds - began;
+                bool CanWrite() => owns() && CoopRideLaunch.ValidPath(root, file) && !BgiTaskPreparer.HasRunningProcess(session.Id, fullExe);
+                if (!stopped.Ok || !CanWrite()) return Fail("未确认原 BetterGI 退出，或准备期间的会话授权已变化。");
+
+                // BGI can save its settings while exiting. Apply the patch to that final version.
+                phase = "configuration_recheck";
+                byte[] before = File.ReadAllBytes(file);
+                if (updateFields(before) is not { } updated)
+                    return Fail("原 BetterGI 退出后，配置组复查未通过。");
+
+                phase = "configuration_write";
+                began = elapsed.ElapsedMilliseconds;
+                bool written = CoopRideLaunch.TryReplaceGroup(file, before, updated, CanWrite);
+                writeMs = elapsed.ElapsedMilliseconds - began;
+                if (!written)
+                    return Fail("配置组已变化，或写入后无法核验。");
+                onProgress("configuration_ready", session.Id);
+
+                phase = "dispatch_wait";
+                began = elapsed.ElapsedMilliseconds;
+                onProgress("dispatch_wait", session.Id);
+                using var start = await waitForStart(ct).ConfigureAwait(false);
+                dispatchWaitMs = elapsed.ElapsedMilliseconds - began;
+                if (!CanWrite() || !File.Exists(scriptPath) || !CoopRideLaunch.ValidPath(root, scriptPath) ||
+                    !File.ReadAllBytes(file).AsSpan().SequenceEqual(updated))
+                    return Fail("等待启动期间，配置组、脚本或会话已变化。");
+
+                phase = "launch_receipt";
+                began = elapsed.ElapsedMilliseconds;
+                onProgress("launch_requested", session.Id);
+                var launched = await ActionService.LaunchFlowProgramAsync(accountId, session.Id, sid, fullExe,
+                    "--startGroups \"" + groupName + "\"", root, ct, owns, false, ProgramLaunchMode.ChildProcess);
+                launchMs = elapsed.ElapsedMilliseconds - began;
+                if (!launched.Ok)
+                    return Fail(launched.Message switch
+                    {
+                        "BetterGI 可能已启动，但未确认窗口取得前台。请查看目标会话。" => "BetterGI 可能已启动，但未确认窗口取得前台。",
+                        "角色代理无法准备 BetterGI，请检查代理版本和投送状态。" => "角色代理无法准备 BetterGI，请检查代理版本和投送状态。",
+                        "角色会话代理未在线。" => "角色会话代理未在线。",
+                        "角色账号或登录会话已变化。" => "角色账号或登录会话已变化。",
+                        "未收到角色代理的 BetterGI 前台确认，请查看目标会话。" => "未收到角色代理的 BetterGI 前台确认。",
+                        _ => "启动请求未收到成功回执，请核对该会话同时间段的代理日志。"
+                    });
+                return Result(true);
+            }
+            finally { gate.Release(); }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException
+            or System.ComponentModel.Win32Exception or HttpRequestException || ex is OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            return Fail($"配置组启动在 {phase} 阶段出现 {ex.GetType().Name}（0x{ex.HResult:X8}）。", ex);
+        }
+    }
+
+}

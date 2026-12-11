@@ -39,9 +39,12 @@ namespace SoulLink.Views
         internal static volatile ICoopWaitRoomAccess? CoopWaitRoomAccess;
         private static CoopPresenceAccess? _activeCoopWaitRoomAccess;
 
-        internal static CoopPresenceAccess StartCoopWaitRoomAccess()
+        internal static CoopPresenceAccess StartCoopWaitRoomAccess() =>
+            throw new InvalidOperationException("请在模块仓库更新 SoulLink-联机狗粮，以使用当前主程序的发车接口。");
+
+        internal static CoopPresenceAccess StartCoopWaitRoomAccess(ICoopRideRules rules)
         {
-            var access = new CoopPresenceAccess(AppIdentity.DataDir);
+            var access = new CoopPresenceAccess(AppIdentity.DataDir, rules);
             Volatile.Write(ref _activeCoopWaitRoomAccess, access);
             return access;
         }
