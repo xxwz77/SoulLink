@@ -165,7 +165,6 @@ namespace SoulLink.Controls
 
         /// <summary>原生宿主窗口当前是否被我们禁用。</summary>
         private volatile bool _hostDisabled;
-
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
         private static extern bool EnableWindow(IntPtr hWnd, bool bEnable);
@@ -505,11 +504,27 @@ namespace SoulLink.Controls
             return false;
         }
 
-        internal bool TrySendRemoteEscape()
+        internal async Task<bool> TrySendRemoteEscapeAsync()
         {
-            // Keyboard travels through ActiveX even when the independent relative-mouse relay is unavailable.
-            if (_disposed || ShieldLocked || _hostDisabled || !IsConnected || _ocx is not object ocx) return false;
-            try { return NativeDispatch.TrySendRdpEscape(ocx); }
+            if (!InputAllowed || ShieldLocked || _hostDisabled || !IsConnected) return false;
+            try
+            {
+                if (!UsesFreeRdp)
+                    return _ocx is object ocx && NativeDispatch.TrySendRdpEscape(ocx);
+
+                // FreeRDP has no ActiveX control. Use the already bound local session input.
+                if (!IsRelativeInputReady || Input is not { } input || (_captured && !ReferenceEquals(input, _captureInput)))
+                    return false;
+                int generation = ConnectionGeneration, context = HotkeyContext, capture = FreeLookCaptureId;
+                bool looking = _captured;
+                var reply = await input.Relay.SendAsync(new { Cmd = "key", Button = "Escape" }, 1000,
+                    CancellationToken.None, authorize: () =>
+                        ReferenceEquals(Input, input) && generation == ConnectionGeneration &&
+                        capture == FreeLookCaptureId && IsCurrentHotkeySurface &&
+                        (looking ? Volatile.Read(ref _captured) : context == HotkeyContext) &&
+                        Volatile.Read(ref _hotkeyWindows)?.IsForeground() == true);
+                return reply?.Ok == true;
+            }
             catch (Exception ex)
             {
                 Debug("发送远端 Esc 失败：" + ex.Message);
@@ -565,6 +580,11 @@ namespace SoulLink.Controls
         private bool _captureClipRefreshPending;
         private bool _captureReleasePending;
         private int _captureRequestId;
+        internal int FreeLookCaptureId => Volatile.Read(ref _captureRequestId);
+        private bool HasFreeLookForeground => _ownerWindow?.IsActive == true ||
+            UsesFreeRdp && Volatile.Read(ref _hotkeyWindows)?.IsForeground() == true;
+        internal bool OwnsForegroundFreeLook => _captured && !_disposed && IsVisible &&
+            _captureConnectionGeneration == ConnectionGeneration && HasFreeLookForeground;
         private long? _movementWithoutRawInputSince;
         private long _lastUnmatchedMoveAt;
         private const int RawInputLossTimeoutMs = 1000;
@@ -616,7 +636,7 @@ namespace SoulLink.Controls
         /// <summary>Raw Input 位移回调：只入队，不做 IO。</summary>
         private void OnRawDelta(int dx, int dy)
         {
-            if (!_captured || _captureReleasePending || _ownerWindow?.IsActive != true) return;
+            if (!_captured || _captureReleasePending || !HasFreeLookForeground) return;
             if (!ReferenceEquals(Input, _captureInput) || !IsRelativeInputReady)
             {
                 DeferCaptureRelease("相对输入通道断开");
@@ -756,7 +776,7 @@ namespace SoulLink.Controls
                 // ★ Account 在未连过 RDP 的 Console 上是 null（它只在 ConnectAsync 里赋值）。
                 //   多账号挂机时后台账号可能从未连接，这里从外部绑定的账号兜底。
                 var acc = Account ?? _boundAccount;
-                if (acc == null) { Debug("投送通道：Account 为空（未绑定）"); return false; }
+                if (acc == null) { Debug("投送通道失败：账号未绑定"); return false; }
                 if (!UsesLocalSession(acc) || !QuickActionPlan.IsAuthorized(authorize)) return false;
                 if (Input?.Relay is { IsConnected: true } current && current.DeliveryMode == App.Config.Settings.DeliveryMode)
                 {
@@ -1606,7 +1626,8 @@ namespace SoulLink.Controls
 
             var window = _ownerWindow;
             var rect = ViewportScreenRect();
-            if (_disposed || _activeState != 0 || window?.IsActive != true || rect == null || ShieldLocked)
+            if (_disposed || _activeState != 0 || window == null ||
+                !HasFreeLookForeground || rect == null || ShieldLocked)
             {
                 message = "画面不在可用状态，无法进入自由视角";
                 return false;
@@ -1892,8 +1913,7 @@ namespace SoulLink.Controls
                 if (_disposed || _captureReleasePending) return false;
                 if (ev.IsMove) WatchPointerCaptureEventDriven(ev.X, ev.Y);
 
-                if (_captured && _ownerWindow?.IsActive != true
-                    && (!UsesFreeRdp || Volatile.Read(ref _hotkeyWindows)?.IsForeground() != true))
+                if (_captured && !HasFreeLookForeground)
                 {
                     DeferCaptureRelease("窗口不在前台");
                     return false;
@@ -2680,8 +2700,9 @@ namespace SoulLink.Controls
             bool lanAgent = AccountScope.IsLanAgentPaired(account);
             string configuredHost = account.RdpHost?.Trim() ?? "";
             bool localSession = RdpSessionOperation.UsesLocalSession(configuredHost, lanAgent);
-            bool ConfigurationMatches() => ModuleMessaging.RdpTarget.From(account) == requestedTarget
-                && AccountScope.IsLanAgentPaired(account) == lanAgent;
+            bool ConfigurationMatches() => account.RdpBackend==RdpClientBackend.Windows &&
+                ModuleMessaging.RdpTarget.From(account) == requestedTarget &&
+                AccountScope.IsLanAgentPaired(account) == lanAgent;
             if (lanAgent && RdpSessionOperation.IsLocalHost(configuredHost))
             {
                 const string message = "请填写目标电脑的 RDP 地址。";
@@ -2700,7 +2721,7 @@ namespace SoulLink.Controls
 
             int connection = System.Threading.Interlocked.Increment(ref _connectionGeneration);
             _connectedTarget = null;
-            _verifiedConnectedLogin = null;
+            SetVerifiedConnectedLogin(null);
             _fileDropSession = null;
             _fileDropRemoteSize = default;
             _ = StopInputAsync();
@@ -2897,7 +2918,7 @@ namespace SoulLink.Controls
                                     return (false, verified.Refusal ?? RdpReconnectSession.Cancelled);
                                 }
                                 CurrentSessionId = verified.Session.Id;
-                                _verifiedConnectedLogin = verified.Session;
+                                SetVerifiedConnectedLogin(verified.Session);
                                 LogReconnectSuccess(account, verified.Session);
                             }
                             if (!ConfigurationMatches() || !QuickActionPlan.IsAuthorized(authorize))
@@ -3045,7 +3066,7 @@ namespace SoulLink.Controls
                     ReportRdpDeploymentFailure(account, observedSessionId, "连接取得的会话号与 Windows 核实结果不一致。");
                     return;
                 }
-                _verifiedConnectedLogin = session;
+                SetVerifiedConnectedLogin(session);
                 bool SessionStillMatches()
                 {
                     if (!connectionIsCurrent()) return false;
@@ -3201,6 +3222,7 @@ namespace SoulLink.Controls
             int scaleMode = account.RdpScaleMode > 0 || account.RdpScaleMode == 0
                 ? account.RdpScaleMode
                 : settings.RdpScaleMode;
+            _windowsConnectionScaleMode=scaleMode;
             bool stretch = scaleMode == 1 || scaleMode == 3;
             bool smartOk = false;
             try
@@ -3418,7 +3440,7 @@ namespace SoulLink.Controls
         private void ScheduleViewportResize(int width, int height, int settleMs = ResizeSettleMs)
         {
             if (_disposed || !_hasConnected || _ocx == null || width < 200 || height < 200) return;
-            if ((Account?.RdpScaleMode ?? App.Config.Settings.RdpScaleMode) != 0) return;
+            if (_windowsConnectionScaleMode != 0) return;
             int generation = ConnectionGeneration;
 
             _resizeDebounceCts?.Cancel();
@@ -3444,7 +3466,7 @@ namespace SoulLink.Controls
         {
             if (token.IsCancellationRequested || _disposed || _fullScreenViewportPending || !_hasConnected
                 || _ocx == null || generation != ConnectionGeneration) return;
-            if ((Account?.RdpScaleMode ?? App.Config.Settings.RdpScaleMode) != 0) return;
+            if (_windowsConnectionScaleMode != 0) return;
 
             // 鼠标还按着就先不协商。新的视口或全屏切换会取消此目标。
             for (int i = 0; i < 20 && System.Windows.Input.Mouse.LeftButton
@@ -3456,7 +3478,7 @@ namespace SoulLink.Controls
             {
                 if (token.IsCancellationRequested || _disposed || _fullScreenViewportPending || !_hasConnected
                     || _ocx == null || generation != ConnectionGeneration) return;
-                if ((Account?.RdpScaleMode ?? App.Config.Settings.RdpScaleMode) != 0) return;
+                if (_windowsConnectionScaleMode != 0) return;
                 try
                 {
                     if (Math.Abs((int)_ocx.DesktopWidth - w) <= 1 &&
@@ -3487,7 +3509,7 @@ namespace SoulLink.Controls
             try
             {
                 if (!_hasConnected || _ocx == null) return;
-                if ((Account?.RdpScaleMode ?? App.Config.Settings.RdpScaleMode) != 0) return;
+                if (_windowsConnectionScaleMode != 0) return;
                 // 远端分辨率用物理像素，不能使用 DIP，否则 150% DPI 下会缩小成 2/3。
                 var rect = ViewportScreenRect();
                 if (rect == null) return;
@@ -3928,6 +3950,10 @@ namespace SoulLink.Controls
         // ★ 一次性防抖：用「版本号 + Dispatcher.BeginInvoke」实现，
         //   不再新建 DispatcherTimer（AGENTS.md 性能约束）。
         private long _stretchRefitVersion;
+        // Windows selects SmartSizing before Connect. Keep resize handlers on that
+        // same choice until the saved preference is applied to a new connection.
+        private int _windowsConnectionScaleMode;
+        internal int WindowsConnectionScaleMode=>_windowsConnectionScaleMode;
 
         /// <summary>
         /// 拉伸模式下的重新铺满。
@@ -3956,7 +3982,7 @@ namespace SoulLink.Controls
             {
                 if (_disposed || _fullScreenViewportPending) return;
                 // 只有 拉伸(1) / 原大小(2) 之外不处理；跟随窗口(0) 走分辨率协商。
-                int mode = Account?.RdpScaleMode ?? App.Config.Settings.RdpScaleMode;
+                int mode = _windowsConnectionScaleMode;
                 if (mode != 1 && mode != 3) return;
 
                 long myVersion = System.Threading.Interlocked.Increment(ref _stretchRefitVersion);
@@ -3982,7 +4008,7 @@ namespace SoulLink.Controls
             try
             {
                 if (_disposed || _ocx == null || !_hasConnected) return;
-                int mode = Account?.RdpScaleMode ?? App.Config.Settings.RdpScaleMode;
+                int mode = _windowsConnectionScaleMode;
                 if (mode != 1 && mode != 3) return;
 
                 if (_host == null || _host.ActualWidth < 4 || _host.ActualHeight < 4) return;
@@ -4064,7 +4090,7 @@ namespace SoulLink.Controls
 
         private void DisconnectTransport()
         {
-            _verifiedConnectedLogin = null;
+            SetVerifiedConnectedLogin(null);
             if (DisconnectFreeRdp()) return;
             System.Threading.Interlocked.Increment(ref _connectionGeneration);
             _fileDropSession = null;

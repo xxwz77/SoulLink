@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -19,6 +20,8 @@ internal readonly record struct AutomationStatusPresentation(string Text, string
     {
         bool done = PlcLogic.IsDailyComplete(flow, now);
         bool canClear = CanClear(flow, done);
+        if (HasPendingReceipt(flow))
+            return new("回执待确认 · 核对设备端结果", "AmberBrush", done, canClear);
         if (!string.IsNullOrEmpty(flow.WaitingChannel))
             return new(flow.WaitingChannel, "AmberBrush", done, canClear);
         if (flow.Paused)
@@ -47,6 +50,10 @@ internal readonly record struct AutomationStatusPresentation(string Text, string
             ? "等待：只连了「手动」触点，点「运行一次」才执行"
             : "等待：条件满足时自动执行", "DesktopAccent");
     }
+
+    public static bool HasPendingReceipt(AutomationFlow flow)
+        => flow.Nodes.Any(node => node.Kind == FlowNodeKind.Action &&
+            flow.RunningActions.TryGetValue(node.Id, out var attempt) && attempt.IsUnconfirmed);
 
     public static bool ClearToday(AppConfig config, AutomationFlow flow, DateTime now)
     {

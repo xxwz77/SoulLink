@@ -174,7 +174,7 @@ namespace SoulLink
                 try { Services.WebHost.Stop(); } catch { }
                 // ★ 3.3.41 排空运行记录写队列（有界 2 秒），保证最后一次入队不丢。
                 try { ExceptionFeedback.Stop(); } catch { }
-                try { Services.RunRecordHost.Shutdown(); } catch { }
+                try { Services.RunRecordHost.Shutdown(applicationExit: true); } catch { }
             };
 
             DispatcherUnhandledException += (_, args) =>

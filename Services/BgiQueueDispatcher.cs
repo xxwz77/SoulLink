@@ -26,20 +26,20 @@ internal static class BgiQueueDispatcher
         HotkeyJob? PreviousHotkeyJob = null);
 
     internal sealed record Result(bool Ok, string Message, bool FollowUp = false, bool NeedsStopHotkey = false,
-        HotkeyJob? StartedByHotkey = null);
+        HotkeyJob? StartedByHotkey = null, bool OutcomeUnknown = false);
     private sealed record StopHotkeyResult(bool Sent, string Message);
 
-    internal static Task<(bool Ok, string Message)> SubmitAsync(int sessionId, string exePath,
+    internal static Task<Result> SubmitAsync(int sessionId, string exePath,
         string? groupName, string? oneDragonName, BgiQueueMode mode, CancellationToken ct = default,
         bool resumeAfterPreempt = false)
         => SubmitInternalAsync(sessionId, exePath, groupName == null ? [] : [groupName], oneDragonName, mode, ct, resumeAfterPreempt);
 
-    internal static Task<(bool Ok, string Message)> SubmitGroupsAsync(int sessionId, string exePath,
+    internal static Task<Result> SubmitGroupsAsync(int sessionId, string exePath,
         IReadOnlyList<string> groups, BgiQueueMode mode, CancellationToken ct = default,
         bool resumeAfterPreempt = false)
         => SubmitInternalAsync(sessionId, exePath, groups.ToArray(), null, mode, ct, resumeAfterPreempt);
 
-    internal static Task<(bool Ok, string Message)> SubmitQuickActionAsync(int sessionId, string ownerSid,
+    internal static Task<Result> SubmitQuickActionAsync(int sessionId, string ownerSid,
         bool primary, string exePath, string? oneDragon, string[] groups, CancellationToken ct, Func<bool>? authorize)
         => SubmitInternalAsync(sessionId, exePath, groups, oneDragon, BgiQueueMode.Preempt, ct,
             resumeAfterPreempt: false, expectedOwnerSid: ownerSid, verifyPrimary: primary, authorize: authorize);
@@ -52,36 +52,36 @@ internal static class BgiQueueDispatcher
                 : groups.Length is > 0 and <= 8 && (mode == BgiQueueMode.Queue || groups.Length == 1)
                     && groups.All(ValidName));
 
-    private static async Task<(bool Ok, string Message)> SubmitInternalAsync(int sessionId, string exePath,
+    private static async Task<Result> SubmitInternalAsync(int sessionId, string exePath,
         string[] groups, string? oneDragonName, BgiQueueMode mode, CancellationToken ct, bool resumeAfterPreempt,
         string? expectedOwnerSid = null, bool verifyPrimary = false, Func<bool>? authorize = null)
     {
         if (mode is BgiQueueMode.Preempt or BgiQueueMode.AfterGroup && groups.Length > 1)
-            return (false, "打断或插队时请选择一个配置组或一条龙。多个配置组请选择排队。");
+            return new(false, "打断或插队时请选择一个配置组或一条龙。多个配置组请选择排队。");
         if (!ValidTasks(groups, oneDragonName, mode))
-            return (false, "请选择有效的一条龙或 1 至 8 个配置组");
+            return new(false, "请选择有效的一条龙或 1 至 8 个配置组");
         var gate = SubmissionGates.GetOrAdd(sessionId, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(ct).ConfigureAwait(false);
         bool sent = false;
         NamedPipeServerStream? pipe = null;
         try
         {
-            if (authorize?.Invoke() == false) return (false, QuickActionPlan.AuthorizationChangedMessage);
+            if (authorize?.Invoke() == false) return new(false, QuickActionPlan.AuthorizationChangedMessage);
             var session = WtsSessionQuery.Enumerate(includeDomain: true)?.SingleOrDefault(s => s.Id == sessionId);
             if (session == null || !BgiEditorRuntime.Equal(session.Domain, Environment.MachineName)
                 || (!verifyPrimary && !AccountScope.Allows(session.UserName)))
-                return (false, "无法确认目标 Windows 会话");
+                return new(false, "无法确认目标 Windows 会话");
             string sid = new NTAccount(session.Domain, session.UserName).Translate(typeof(SecurityIdentifier)).Value;
             if ((expectedOwnerSid != null && sid != expectedOwnerSid)
                 || (verifyPrimary && !QuickActionPlan.MatchesCurrentPrimarySession(sessionId, sid)))
-                return (false, "目标 Windows 会话已变化");
+                return new(false, "目标 Windows 会话已变化");
             string exe = Path.GetFullPath(exePath);
             if (!Path.IsPathFullyQualified(exePath) || exe.StartsWith(@"\\", StringComparison.Ordinal)
                 || !BgiEditorRuntime.Equal(Path.GetFileName(exe), "BetterGI.exe"))
-                return (false, "茶包版队列需要有效的本机 BetterGI.exe 路径");
+                return new(false, "茶包版队列需要有效的本机 BetterGI.exe 路径");
 
             using var target = FindTarget(sessionId, exe, sid);
-            if (target == null) return (false, "目标会话中的 BetterGI 未运行或实例不唯一，请先确认 BetterGI 已启动");
+            if (target == null) return new(false, "目标会话中的 BetterGI 未运行或实例不唯一，请先确认 BetterGI 已启动");
             long startTicks = target.StartTime.ToUniversalTime().Ticks;
             HotkeyJob? previousHotkeyJob = null;
             if (mode == BgiQueueMode.Preempt && HotkeyJobs.TryGetValue(sessionId, out var cached))
@@ -98,7 +98,7 @@ internal static class BgiQueueDispatcher
             if (mode == BgiQueueMode.Queue && sameSession)
             {
                 var (result, _) = await BgiQueueControl.SubmitAsync(request, ct).ConfigureAwait(false);
-                return (result.Ok, result.Message);
+                return result;
             }
 
             string endpoint = PipePrefix + Guid.NewGuid().ToString("N");
@@ -112,7 +112,7 @@ internal static class BgiQueueDispatcher
             pipe = NamedPipeServerStreamAcl.Create(endpoint, PipeDirection.InOut, 1,
                 PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, 0, 0, security);
             ct.ThrowIfCancellationRequested();
-            if (authorize?.Invoke() == false) return (false, QuickActionPlan.AuthorizationChangedMessage);
+            if (authorize?.Invoke() == false) return new(false, QuickActionPlan.AuthorizationChangedMessage);
             int childPid;
             if (sameSession)
             {
@@ -127,7 +127,7 @@ internal static class BgiQueueDispatcher
             {
                 string args = $"--bgi-queue {endpoint} {Environment.ProcessId}";
                 var launch = await SystemLauncher.LaunchBgiQueueHelperAsync(sessionId, sid, args, ct).ConfigureAwait(false);
-                if (!launch.Ok) return (false, launch.Message);
+                if (!launch.Ok) return new(false, launch.Message);
                 childPid = launch.Pid;
             }
 
@@ -135,17 +135,17 @@ internal static class BgiQueueDispatcher
             deadline.CancelAfter(TimeSpan.FromSeconds(55));
             await pipe.WaitForConnectionAsync(deadline.Token).ConfigureAwait(false);
             if (!BgiQueuePipe.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint peer) || peer != childPid)
-                return (false, "任务中转进程身份不匹配");
+                return new(false, "任务中转进程身份不匹配");
             var child = BrokerSecurity.InspectProcess(childPid);
             if (child.SessionId != sessionId || child.Sid != sid)
-                return (false, "任务中转进程不在目标账号会话");
-            if (authorize?.Invoke() == false) return (false, QuickActionPlan.AuthorizationChangedMessage);
+                return new(false, "任务中转进程不在目标账号会话");
+            if (authorize?.Invoke() == false) return new(false, QuickActionPlan.AuthorizationChangedMessage);
             sent = true;
             await BgiQueuePipe.WriteAsync(pipe, request, deadline.Token).ConfigureAwait(false);
             var reply = await BgiQueuePipe.ReadAsync<Result>(pipe, deadline.Token).ConfigureAwait(false);
             if (reply.NeedsStopHotkey && mode == BgiQueueMode.Preempt)
             {
-                if (authorize?.Invoke() == false) return (false, QuickActionPlan.AuthorizationChangedMessage);
+                if (authorize?.Invoke() == false) return new(false, QuickActionPlan.AuthorizationChangedMessage);
                 var stop = await SendConfiguredStopAsync(target, request, deadline.Token).ConfigureAwait(false);
                 await BgiQueuePipe.WriteAsync(pipe, stop, deadline.Token).ConfigureAwait(false);
                 reply = await BgiQueuePipe.ReadAsync<Result>(pipe, deadline.Token).ConfigureAwait(false);
@@ -160,12 +160,13 @@ internal static class BgiQueueDispatcher
                 _ = LogFollowUpAsync(pipe, session.UserName, mode);
                 pipe = null;
             }
-            return (reply.Ok, reply.Message);
+            return reply;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested && !sent) { throw; }
         catch (Exception ex)
         {
-            return (false, sent ? "未确认 BetterGI 的接收结果，请先检查任务状态再重试" : "茶包版队列连接失败：" + ex.Message);
+            return new(false, sent ? "未确认 BetterGI 的接收结果，请先检查任务状态再重试" : "茶包版队列连接失败：" + ex.Message,
+                OutcomeUnknown: sent);
         }
         finally
         {

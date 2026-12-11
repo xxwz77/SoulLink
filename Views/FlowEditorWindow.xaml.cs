@@ -55,6 +55,7 @@ namespace SoulLink.Views
             Canvas.NodeSelected += OnNodeSelected;
             Canvas.Changed += () =>
             {
+                RefreshTreeChoices();
                 _previewVersion++;
                 RefreshCondModeRow();
                 RefreshValidateHint();
@@ -83,6 +84,7 @@ namespace SoulLink.Views
             //   由用户在画布上自行添加需要的条件 / 触发器，空画布保持空白。
 
             Canvas.Load(_flow);
+            RefreshTreeChoices();
             UpdateEmptyHint();
 
             // 首次打开时播放引导；用户可勾选“不再弹出”，之后仍可从使用说明重播。
@@ -503,11 +505,14 @@ namespace SoulLink.Views
                     if (!ThemedMessage.Confirm(this, "删除触发器", "确定删除此触发器及其连线吗？")) return;
                 }
 
+                var beforeTrees = FlowTreeEditing.Read(_flow);
                 _flow.Nodes.RemoveAll(n => n.Id == node.Id);
                 _flow.Edges.RemoveAll(e => e.From == node.Id || e.To == node.Id);
+                FlowTreeEditing.AfterSingleNodeRemoved(_flow, beforeTrees, node.Id);
                 _todayEdits.Remove(node.Id);
                 _previewVersion++;
                 Canvas.Load(_flow);
+                RefreshTreeChoices();
                 ShowPropPanel(null);
                 UpdateEmptyHint();
                 RefreshCondModeRow();
@@ -529,7 +534,11 @@ namespace SoulLink.Views
 
         private FlowNode? _propertyNode;
 
-        private void OnNodeSelected(FlowNode? node) => ShowPropPanel(node);
+        private void OnNodeSelected(FlowNode? node)
+        {
+            ShowPropPanel(node);
+            if (node != null) PickWorkTreeFromNode(node);
+        }
 
         private void ShowPropPanel(FlowNode? node)
         {
@@ -1309,7 +1318,6 @@ namespace SoulLink.Views
                         : node.Get(p.Key, p.Default);
                     var opts = p.Options != null && p.Options.Count > 0
                         ? p.Options : new System.Collections.Generic.List<string>();
-
                     bool matched = false;
                     foreach (var raw in opts)
                     {
@@ -1833,6 +1841,7 @@ namespace SoulLink.Views
             if (!_ready || OwnerPicker.SelectedItem is not ComboBoxItem { Tag: Account owner } ||
                 owner.Id == _account.Id) return;
             _account = owner;
+            InvalidateNaturalPreview();
             _flow.AccountId = owner.Id;
             SyncDraftRuntime();
             RefreshDailyState();
@@ -1877,13 +1886,33 @@ namespace SoulLink.Views
         private void OnFlowScanned(AutomationFlow flow)
         {
             if (flow.Id != _flow.Id) return;
+            var groupScopes = FlowCanvasNodePresentation.CaptureScopes(flow);
             Dispatcher.InvokeAsync(() =>
             {
                 SyncDraftRuntime();
                 RefreshDailyState();
                 if (!HasFlowEdits && FlowEdits.SameOwner(_flow, flow) && ReferenceEquals(flow, CurrentSavedFlow()))
-                    Canvas.SetLiveStates(flow.RuntimeStates);
+                {
+                    Canvas.SetGroupEvidence(groupScopes.Count != 0 || flow.Nodes.Any(node => node.Type == FlowNodeType.ActStartGroups)
+                        ? CachedCanvasGroup(flow.AccountId) : null);
+                    Canvas.SetLiveStates(flow.RuntimeStates, groupScopes);
+                }
             });
+        }
+
+        // This reads only a previously validated immutable cache. Never request a new probe
+        // from the editor or attribute a same-named task to this particular action.
+        private static FlowCanvasNodePresentation.GroupEvidence? CachedCanvasGroup(string accountId)
+        {
+            if (!AccountStateCenter.IsSnapshotCurrent ||
+                AccountStateCenter.Get(accountId) is not { Bound: true, HasSession: true } state ||
+                !string.Equals(accountId, state.AccountId, StringComparison.OrdinalIgnoreCase) ||
+                BgiRuntimeStatus.ForDisplay(state) is not { Running: true, ExecutionIdentityAvailable: true } snapshot ||
+                !string.Equals(snapshot.ExecutionKind, "Group", StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(snapshot.ExecutionName)) return null;
+            var phase = snapshot.ExecutionStopRequested == true ? FlowCanvasNodePresentation.GroupPhase.Stopping
+                : snapshot.TaskPaused ? FlowCanvasNodePresentation.GroupPhase.Paused : FlowCanvasNodePresentation.GroupPhase.Running;
+            return new(accountId, state.UserName, snapshot.ExecutionName, phase, Environment.TickCount64);
         }
         private async Task RefreshConditionPreview()
         {
@@ -1898,9 +1927,13 @@ namespace SoulLink.Views
             try
             {
                 int sid = AccountStateCenter.Get(_flow.AccountId)?.SessionId ?? 0;
+                var groupScopes = FlowCanvasNodePresentation.CaptureScopes(_flow);
                 var states = await FlowPreview.EvaluateAsync(_flow, sid, _cfg).ConfigureAwait(false);
                 if (version != _previewVersion) return;
-                await Dispatcher.InvokeAsync(() => Canvas.SetLiveStates(states));
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (version == _previewVersion) Canvas.SetLiveStates(states, groupScopes);
+                });
             }
             catch { /* 状态预览失败不能影响编辑，也不触发任何动作。 */ }
             finally { _previewBusy = false; }
@@ -2263,6 +2296,12 @@ namespace SoulLink.Views
         {
             try
             {
+                if (ProtectUnsavedNaturalDraft) return;
+                if (_treeRemoved.Count > 0 || _treeRemarksChanged)
+                {
+                    ThemedMessage.Info(this, "请先保存", "工作树的更改仍在草稿中。请显式保存或撤销，立即运行不会替你保存。");
+                    return;
+                }
                 // 立即运行与关闭共用同一个保存事务，避免新流程未入库。
                 if (!SaveFlow(showMessage: false)) return;
 

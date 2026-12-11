@@ -155,7 +155,7 @@ namespace SoulLink.Services
         /// <summary>
         /// 退出前排空写队列（有界等待，最多 2 秒）。失败静默 —— 退出路径不允许抛。
         /// </summary>
-        public static void Shutdown()
+        public static void Shutdown(bool applicationExit = false)
         {
             try { _cleanupSub?.Dispose(); } catch { }
             _cleanupSub = null;
@@ -164,19 +164,10 @@ namespace SoulLink.Services
             try { RunRecordCollector.ShutdownSpans(); } catch { }
             try
             {
-                // Queue completion is asynchronous; do not block the UI/shutdown callback thread.
-                _ = FlushOnShutdownAsync();
-            }
-            catch { }
-        }
-
-        private static async Task FlushOnShutdownAsync()
-        {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            try { await RunRecordStore.FlushAsync(timeout.Token).ConfigureAwait(false); }
-            catch (OperationCanceledException) when (timeout.IsCancellationRequested)
-            {
-                WarnOnce("运行记录退出排空超时，已接受的写入可能未完成", new TimeoutException("Flush timed out after 2 seconds"));
+                // Final process exit seals the writer; other host shutdowns keep the store reusable.
+                Task pending = applicationExit ? RunRecordStore.ShutdownAsync() : RunRecordStore.FlushAsync();
+                if (!pending.Wait(TimeSpan.FromSeconds(2)))
+                    App.AppendErrorLog("RunRecordHost.Shutdown", new TimeoutException("运行记录退出排空超过两秒。"));
             }
             catch (Exception ex) { WarnOnce("运行记录退出排空失败", ex); }
         }

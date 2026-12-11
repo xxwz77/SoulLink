@@ -16,7 +16,8 @@ public partial class ConsolePage
     private CancellationTokenSource? _escapeHold;
     private int _escapeContext;
 
-    private sealed record EscapePress(RdpConsole Console, int Generation, int Context, int FocusContext, bool FullScreen, bool Looking);
+    private sealed record EscapePress(RdpConsole Console, int Generation, int Context, int FocusContext,
+        int CaptureId, bool FullScreen, bool Looking);
 
     private void InstallRdpEscapeHook()
     {
@@ -50,7 +51,7 @@ public partial class ConsolePage
             if (started && console != null)
             {
                 var press = new EscapePress(console, console.ConnectionGeneration, _escapeContext, console.HotkeyContext,
-                    _isFullScreen, console.IsLooking);
+                    console.FreeLookCaptureId, _isFullScreen, console.IsLooking);
                 _escapePress = press;
                 _escapeHold = new CancellationTokenSource();
                 _ = FinishEscapeHoldAsync(press, _escapeHold.Token);
@@ -99,24 +100,37 @@ public partial class ConsolePage
 
     private RdpConsole? GetRdpEscapeTarget()
     {
+        // Escape must still release the selected capture during a native child focus transition.
+        if (IsLoaded && IsVisible && ViewPage.IsVisible && !NativeHotkey.HotkeysSuppressed &&
+            _viewing?.Console is { OwnsForegroundFreeLook: true } captured)
+            return captured;
+
         var console = GetRdpHotkeyTarget();
-        return console != null && (_isFullScreen || console.IsLooking) ? console : null;
+        return _isFullScreen ? console : null;
     }
 
     private void ApplyEscapeAction(EscapePress press, RdpEscapeAction action)
     {
-        if (press.Context != _escapeContext || press.FocusContext != press.Console.HotkeyContext ||
+        if (press.Context != _escapeContext ||
             !ReferenceEquals(GetRdpEscapeTarget(), press.Console) ||
             press.Generation != press.Console.ConnectionGeneration ||
-            press.FullScreen != _isFullScreen || press.Looking != press.Console.IsLooking) return;
+            press.FullScreen != _isFullScreen || press.Looking != press.Console.IsLooking ||
+            (press.Looking && press.CaptureId != press.Console.FreeLookCaptureId)) return;
 
         if (action == RdpEscapeAction.SendRemote)
         {
-            if (!press.Console.TrySendRemoteEscape()) RdpConsole.Debug("远端 Esc 未发送：RDP 输入不可用");
+            if (press.Looking || press.FocusContext == press.Console.HotkeyContext)
+                _ = SendRemoteEscapeAsync(press.Console);
             return;
         }
 
         if (press.Looking) press.Console.SetInputMode(ConsoleInputMode.Pointer);
-        if (press.FullScreen) ExitFullScreen("EscapeHold");
+        if (press.FullScreen && (press.Looking || press.FocusContext == press.Console.HotkeyContext))
+            ExitFullScreen("EscapeHold");
+    }
+
+    private static async Task SendRemoteEscapeAsync(RdpConsole console)
+    {
+        if (!await console.TrySendRemoteEscapeAsync()) RdpConsole.Debug("远端 Esc 未发送：RDP 输入不可用");
     }
 }

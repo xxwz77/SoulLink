@@ -15,7 +15,11 @@ namespace SoulLink.Services
         private const int WM_KEYUP = 0x0101;
         private const int WM_SYSKEYDOWN = 0x0104;
         private const int WM_SYSKEYUP = 0x0105;
+        private const uint LLKHF_EXTENDED = 0x01;
+        private const uint LLKHF_LOWER_IL_INJECTED = 0x02;
         private const uint LLKHF_INJECTED = 0x10;
+
+        internal readonly record struct ScanEvent(uint VirtualKey, uint ScanCode, bool Extended, bool Down);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct KBDLLHOOKSTRUCT
@@ -86,6 +90,7 @@ namespace SoulLink.Services
 
         public Action? Pressed { get; set; }
         internal Func<uint, bool, uint, bool>? HandlePhysicalKey { get; set; }
+        internal Func<ScanEvent, bool>? HandleForegroundScanCode { get; set; }
         public bool IsHooked => _hook != IntPtr.Zero;
 
         internal static bool IsPhysicalKeyDown(int key) => (GetAsyncKeyState(key) & 0x8000) != 0;
@@ -161,6 +166,10 @@ namespace SoulLink.Services
                     out bool matched);
                 _modifiers = _matcher.Modifiers;
                 Volatile.Write(ref _sharedModifiers, _modifiers);
+                if ((info.flags & LLKHF_LOWER_IL_INJECTED) == 0 &&
+                    HandleForegroundScanCode?.Invoke(new(info.vkCode, info.scanCode,
+                        (info.flags & LLKHF_EXTENDED) != 0, isDown)) == true)
+                    return (IntPtr)1;
                 if (!injected && HandlePhysicalKey?.Invoke(info.vkCode, isDown, _modifiers) == true)
                     return (IntPtr)1;
                 if (matched)

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Threading.Tasks;
 using SoulLink.Models;
 using System.Threading;
@@ -461,7 +462,7 @@ namespace SoulLink.Services
                     LogBus.Warn("自动化「" + flow.DisplayName + "」结构不完整，已跳过", result.ValidationError!);
                 if (result.Triggered)
                     LogBus.Write(result.Passed ? LogLevel.Ok : LogLevel.Info,
-                        "自动化「" + flow.DisplayName + "」" + (result.Passed ? "已执行" : "条件未通过"),
+                        "自动化「" + flow.DisplayName + "」" + (result.OutcomeUnknown ? "结果待确认" : result.Passed ? "已执行" : "执行未全部成功"),
                         result.Message + "\n" + string.Join("\n", result.Steps));
             }
             catch (Exception ex)

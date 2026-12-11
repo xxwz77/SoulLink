@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
+using System.Threading;
 using System.Windows;
 using SoulLink.Controls;
 using SoulLink.Models;
@@ -19,7 +20,6 @@ public partial class FlowEditorWindow
     private readonly Dictionary<string, (string Owner, bool Before, bool Want)> _todayEdits = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _draftBgiPaths = new(StringComparer.OrdinalIgnoreCase);
     private WorkbenchMergeService.MergeDraft? _mergeDraft;
-
     internal void ReviewMerge(WorkbenchMergeService.MergeDraft merge)
     {
         _mergeDraft = merge;
@@ -35,6 +35,8 @@ public partial class FlowEditorWindow
     {
         _hasSavedFlow = !isNew;
         _showFlowGuide = _initialShowFlowGuide = _cfg.Settings.ShowFlowGuide;
+        _treeSavedLiveRevision = isNew ? null : FlowEdits.DefinitionOf(source);
+        FlowTreeEditing.Stabilize(_flow);
         _savedDefinition = FlowEdits.DefinitionOf(_flow);
         FlowRunner.TryEditIdleFlow(_flow.Id, () => FlowEdits.ReadRuntime(_flow, _hasSavedFlow ? source : null, DateTime.Now, null));
     }
@@ -101,10 +103,14 @@ public partial class FlowEditorWindow
         try
         {
             _flow.Name = _flow.DisplayName.Trim();
-            _flow.Enabled = EnabledCheck.IsChecked == true;
-            var report = ValidateDraft();
+            bool emptyAfterTreeDelete = _treeRemoved.Count > 0 && _flow.Nodes.Count == 0 && _flow.Edges.Count == 0;
+            _flow.Enabled = !emptyAfterTreeDelete && !ProtectUnsavedNaturalDraft && EnabledCheck.IsChecked == true;
+            // Explicitly deleting the last work tree preserves only a disabled empty canvas.
+            // No other invalid or incomplete runnable draft may bypass the validator.
+            var report = emptyAfterTreeDelete ? new FlowValidator.Report() : ValidateDraft();
             if (report.HasError)
             {
+                if (_generatedNaturalDraft) LogNaturalDraftStatus("validation", 0, "save_validation_rejected");
                 ThemedMessage.Info(this, "流程不完整", report.ToText());
                 return false;
             }
@@ -117,6 +123,7 @@ public partial class FlowEditorWindow
                 "保存后，原流程会暂停并保留。确定保存吗？")) return false;
             if (changed && !FlowRunner.TryEditIdleFlow(_flow.Id, CommitFlowDraft))
             {
+                if (_generatedNaturalDraft) LogNaturalDraftStatus("save", 0, "flow_running");
                 ThemedMessage.Info(this, "暂时无法保存", "流程正在执行，完成后可以保存。");
                 return false;
             }
@@ -124,6 +131,8 @@ public partial class FlowEditorWindow
 
             bool guideChanged = ApplyGuidePreference();
             if (changed || guideChanged) ConfigStore.Save(_cfg);
+            if (_generatedNaturalDraft) LogNaturalDraftStatus("save", 1, changed || guideChanged ? "save_requested" : "no_change");
+            UnlockSavedNaturalDraft();
             SyncDraftRuntime();
             RefreshDailyState();
             if (showMessage) ThemedMessage.Info(this, "提示", (merging ? "合并流程已保存，原流程已暂停。" : "流程已保存。")
@@ -132,6 +141,7 @@ public partial class FlowEditorWindow
         }
         catch (Exception ex)
         {
+            if (_generatedNaturalDraft) LogNaturalDraftStatus("save", 0, "failed");
             ThemedMessage.Info(this, "保存失败", ex.Message);
             return false;
         }
@@ -142,6 +152,14 @@ public partial class FlowEditorWindow
         int index = _cfg.Automations.FindIndex(flow => flow.Id == _flow.Id);
         if (index < 0 && _hasSavedFlow) throw new InvalidOperationException("流程已删除。");
         var live = index < 0 ? null : _cfg.Automations[index];
+        if (_treeRemoved.Count > 0 && live != null)
+        {
+            string? blocker = _treeSavedLiveRevision == null ? "原流程状态已变，请重新打开。"
+                : !FlowEdits.SameOwner(_flow, live) ? "不能在同一次保存中改账号归属并删除工作树。"
+                : FlowTreeEditing.ValidateSavedDeletion(live, _treeSavedLiveRevision, _treeRemoved);
+            if (blocker != null) throw new InvalidOperationException(blocker);
+        }
+        FlowTreeEditing.Stabilize(_flow);
         var pending = PendingToday;
         var now = DateTime.Now;
         var merge = _mergeDraft;
@@ -173,6 +191,11 @@ public partial class FlowEditorWindow
         }
         _hasSavedFlow = true;
         _savedDefinition = FlowEdits.DefinitionOf(_flow);
+        _treeSavedLiveRevision = FlowEdits.DefinitionOf(saved);
+        _treeRemoved.Clear();
+        _treeRemarksChanged = false;
+        _treeUndo = null;
+        RefreshTreeChoices();
         _todayEdits.Clear();
         _draftBgiPaths.Clear();
     }

@@ -167,6 +167,7 @@ namespace SoulLink.Views
             var target = MatchAccount(user);
             bool paired = AccountScope.IsLanAgentPaired(target);
             bool local = RdpSessionOperation.UsesLocalSession(target?.RdpHost, paired);
+            bool keepBgiPreparation = !local || SupportsBgiPreparation;
             var mode = CurrentBgiQueueMode;
             string path = ExeBox.Text.Trim().Trim('"');
             string workingDirectory = WorkingDirectoryBox.Text.Trim().Trim('"');
@@ -186,8 +187,8 @@ namespace SoulLink.Views
                 BgiQueueMode = mode,
                 ResumeAfterPreempt = mode == previous.Values.BgiQueueMode && previous.Values.ResumeAfterPreempt,
                 DelaySeconds = int.TryParse(DelayBox.Text, out int delay) ? Math.Max(0, delay) : 0,
-                StopBgiFirst = StopBgiCheck.IsChecked == true,
-                CloseGenshin = CloseGenshinCheck.IsChecked == true,
+                StopBgiFirst = keepBgiPreparation && StopBgiCheck.IsChecked == true,
+                CloseGenshin = keepBgiPreparation && CloseGenshinCheck.IsChecked == true,
                 StopWaitSeconds = int.TryParse(StopWaitBox.Text, out int wait) ? Math.Max(0, wait) : 2
             };
             _tasks[_taskIndex] = new TaskDraft(user, values);
@@ -484,8 +485,11 @@ namespace SoulLink.Views
             CloseGenshinCheck.IsEnabled = !paired || CloseGenshinCheck.IsChecked == true;
             StopWaitBox.IsEnabled = !paired;
             UpdateBgiQueueUi();
+            var queueMode = CurrentBgiQueueMode;
             bool batchFile = IsBatchProgram;
-            ProgramLaunchPanel.Visibility = local && CurrentKind != ActionKind.Close && CurrentBgiQueueMode == BgiQueueMode.Off
+            LegacyBgiPreparation.Visibility = queueMode == BgiQueueMode.Off && (!local || SupportsBgiPreparation)
+                ? Visibility.Visible : Visibility.Collapsed;
+            ProgramLaunchPanel.Visibility = local && CurrentKind != ActionKind.Close && queueMode == BgiQueueMode.Off
                 ? Visibility.Visible : Visibility.Collapsed;
             if (batchFile == ProgramLaunchBox.IsEnabled)
             {
@@ -561,19 +565,26 @@ namespace SoulLink.Views
                 return;
             }
 
-            if (raw.StartsWith("--startGroups", StringComparison.OrdinalIgnoreCase))
+            if (BgiTaskArguments.TryParseNamedTask(raw, out var dragon, out var groups))
+            {
+                _oneDragonName = dragon ?? "";
+                _scriptGroups.Clear();
+                _scriptGroups.AddRange(groups);
+                _presetIndex = dragon == null ? 3 : 2;
+                return;
+            }
+
+            if (string.Equals(raw, "--startGroups", StringComparison.OrdinalIgnoreCase))
             {
                 _scriptGroups.Clear();
-                if (BgiTaskArguments.TryParseGroups(raw["--startGroups".Length..], out var groups))
-                    _scriptGroups.AddRange(groups);
                 _presetIndex = 3;
                 return;
             }
 
-            if (raw.StartsWith("--startOneDragon", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(raw, "--startOneDragon", StringComparison.OrdinalIgnoreCase))
             {
                 _presetIndex = 2;
-                _oneDragonName = raw.Substring("--startOneDragon".Length).Trim().Trim('"');
+                _oneDragonName = "";
                 return;
             }
 
@@ -676,6 +687,7 @@ namespace SoulLink.Views
         {
             if (!_ready) return;
             bool eligible = CanConfigureBgiQueue;
+            BgiQueuePanel.Visibility = IsBgiProgram ? Visibility.Visible : Visibility.Collapsed;
             if (!eligible && BgiQueueCheck.IsChecked == true)
             {
                 _clearingBgiQueue = true;
@@ -688,7 +700,6 @@ namespace SoulLink.Views
                 : "选择本机 BetterGI 的一条龙或配置组后可开启。";
             BgiQueueCheck.ToolTip = BgiQueueHint.Text;
             var mode = CurrentBgiQueueMode;
-            LegacyBgiPreparation.Visibility = mode == BgiQueueMode.Off ? Visibility.Visible : Visibility.Collapsed;
             ArgsHint.Text = _presetIndex switch
             {
                 1 => "传入 start：等同于打开 BGI 后点「启动」按钮。",
@@ -779,7 +790,13 @@ namespace SoulLink.Views
             if (IsBgiProgram != (PresetCombo.Visibility == Visibility.Visible))
             {
                 _buildingArgs = true;
-                try { ApplyExistingArgs(BuildArguments()); }
+                try
+                {
+                    if (IsBgiProgram)
+                        _presetIndex = string.IsNullOrWhiteSpace(ArgsBox.Text) ? 0 : 4;
+                    else if (_presetIndex != 4)
+                        ApplyExistingArgs(IsBatchProgram ? BuildArguments() : null);
+                }
                 finally { _buildingArgs = false; }
                 ApplyPresetUi();
                 return;
@@ -1054,8 +1071,9 @@ namespace SoulLink.Views
 
         private bool IsBatchProgram => SystemLauncher.IsBatchFile(ExeBox.Text.Trim().Trim('"'));
 
-        private bool IsBgiProgram => string.Equals(Path.GetFileName(ExeBox.Text.Trim().Trim('"')), "BetterGI.exe",
-            StringComparison.OrdinalIgnoreCase);
+        private bool IsBgiProgram => ActionService.IsBgiProgram(ExeBox.Text);
+
+        private bool SupportsBgiPreparation => IsBgiProgram || IsBatchProgram;
 
         private ProgramLaunchMode CurrentLaunchMode => IsBatchProgram ? ProgramLaunchMode.HiddenBat
             : ProgramLaunchBox.SelectedValue is ProgramLaunchMode mode ? mode : ProgramLaunchMode.ChildProcess;

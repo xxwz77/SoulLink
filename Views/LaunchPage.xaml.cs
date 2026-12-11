@@ -2238,6 +2238,21 @@ namespace SoulLink.Views
             btnRun.Click += async (_, __) => await RunFlowNowAsync(f);
             btns.Children.Add(btnRun);
 
+            if (AutomationStatusPresentation.HasPendingReceipt(f))
+            {
+                var verify = new Button
+                {
+                    Content = "核对回执",
+                    Height = 26,
+                    Padding = new Thickness(8, 0, 8, 0),
+                    Margin = new Thickness(6, 0, 0, 0),
+                    ToolTip = "在设备端核对结果后标记对应动作"
+                };
+                verify.SetResourceReference(StyleProperty, "PillButton");
+                verify.Click += (_, _) => OpenPendingReceiptMenu(verify, f, account);
+                btns.Children.Add(verify);
+            }
+
             // ★ 编辑按钮（用户反馈：已建立的自动化没有编辑入口）
             var btnEdit = new Button
             {
@@ -2470,6 +2485,57 @@ namespace SoulLink.Views
             }
         }
 
+        private void OpenPendingReceiptMenu(Button button, AutomationFlow flow, Account account)
+        {
+            var menu = new ContextMenu { PlacementTarget = button, Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
+            foreach (var node in flow.Nodes)
+            {
+                if (node.Kind != FlowNodeKind.Action || !flow.RunningActions.TryGetValue(node.Id, out var pending)
+                    || !pending.IsUnconfirmed) continue;
+                var item = new MenuItem { Header = node.Title + " · " + pending.At.ToString("MM-dd HH:mm:ss") };
+                foreach (bool executed in new[] { true, false })
+                {
+                    var confirm = new MenuItem { Header = executed ? "设备端已执行" : "设备端未执行" };
+                    confirm.Click += async (_, _) => await ConfirmPendingReceiptAsync(flow, account, node, pending, executed);
+                    item.Items.Add(confirm);
+                }
+                menu.Items.Add(item);
+            }
+            if (menu.Items.Count == 0) return;
+            button.ContextMenu = menu;
+            menu.IsOpen = true;
+        }
+
+        private async Task ConfirmPendingReceiptAsync(AutomationFlow flow, Account account, FlowNode node,
+            FlowActionResult pending, bool executed)
+        {
+            var window = Window.GetWindow(this);
+            string response = executed ? "已执行" : "未执行";
+            var config = App.Config;
+            if (!ThemedMessage.Confirm(window, "确认设备端结果",
+                $"请先在 {account.UserName} 的设备端核对「{node.Title}」。确认标记为{response}？\n\n保存标记时只更新这条回执记录。"))
+                return;
+            if (!ReferenceEquals(config, App.Config) || !ReferenceEquals(flow.FindNode(node.Id), node)
+                || !config.Accounts.Contains(account) || flow.AccountId != account.Id
+                || !string.Equals(_logSession?.UserName, account.UserName, StringComparison.OrdinalIgnoreCase)) return;
+
+            try
+            {
+                if (!await FlowRunner.ResolvePendingActionAsync(config, flow, node.Id, pending, executed))
+                {
+                    ThemedMessage.Info(window, "回执状态已变化", "请刷新流程，或等当前扫描结束后重新核对。");
+                    return;
+                }
+                LogBus.Info("已人工核对动作回执", $"「{flow.DisplayName}」 · 「{node.Title}」 · 设备端{response}");
+                RefreshAutomationList();
+            }
+            catch (Exception ex)
+            {
+                App.AppendErrorLog("ConfirmPendingFlowReceipt", ex);
+                ThemedMessage.Error(window, "回执标记保存失败", "动作仍待核对，请稍后重试保存。");
+            }
+        }
+
         /// <summary>
         /// 卡片上的 ▶ 按钮：**手动**请求运行一次 → 弹窗显示结果。
         /// ★ 自动触发（调度器）完全不经过这里，那边只写日志、不弹窗。
@@ -2494,7 +2560,7 @@ namespace SoulLink.Views
                 LogBus.Write(result.Passed ? LogLevel.Ok : LogLevel.Info,
                     "手动运行「" + flow.DisplayName + "」", result.Message);
 
-                SetRunHint(result.Message, result.Passed);
+                SetRunHint(result.Message, result.OutcomeUnknown ? null : result.Passed);
                 RefreshAutomationList();
             }
             catch (Exception ex)

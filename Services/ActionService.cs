@@ -137,7 +137,7 @@ namespace SoulLink.Services
                 return ExecResult.Fail(InvalidWorkingDirectory);
             if (workingDir.Length == 0) workingDir = Path.GetDirectoryName(exe) ?? "";
             string ownerSid = t.ExpectedOwnerSid;
-            bool isBgi = string.Equals(Path.GetFileName(exe), "BetterGI.exe", StringComparison.OrdinalIgnoreCase);
+            bool isBgi = IsBgiProgram(exe);
             if (ownerSid.Length == 0 && (isBgi || batch || launchMode != null || BrokerProgramProtocol.IsOrdinaryExecutable(exe)))
                 ownerSid = ReadSessionOwnerSid(t.Session.Id, t.Account.UserName) ?? "";
             if ((isBgi || batch || launchMode != null) && ownerSid.Length == 0)
@@ -179,6 +179,9 @@ namespace SoulLink.Services
                 : "已在 " + t.Account.UserName + " 的会话 " + t.Session.Id + " 启动 " + Path.GetFileName(exe) + " · PID " + launch.Pid;
             return result;
         }
+
+        internal static bool IsBgiProgram(string? path) => string.Equals(Path.GetFileName(path?.Trim().Trim('"')),
+            "BetterGI.exe", StringComparison.OrdinalIgnoreCase);
 
         internal static bool IsLocalBatchPath(string? path)
         {
@@ -317,7 +320,7 @@ namespace SoulLink.Services
             if (string.IsNullOrWhiteSpace(exePath)) return ExecResult.Fail("没有配置要重启的程序路径。");
             if (SystemLauncher.IsBatchFile(exePath)) return ExecResult.Fail("批处理脚本仅支持打开。重启时请选择实际运行的程序。");
             if (launchMode.HasValue) exePath = ResolveProgramPath(exePath);
-            if (Path.GetFileName(exePath.Trim().Trim('"')).Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase))
+            if (IsBgiProgram(exePath))
             {
                 if (!t.IsPrimaryQuickAction && t.Session.Id != SessionService.CurrentSessionId)
                 {
@@ -626,12 +629,12 @@ namespace SoulLink.Services
                 if (verifyTarget || automation)
                 {
                     if (groups.Length > 1) return ExecResult.Fail("茶包助手接口只支持一个配置组，请重新选择。");
-                    var (ok, message) = await BgiQueueDispatcher.SubmitQuickActionAsync(target.Session.Id,
+                    var submission = await BgiQueueDispatcher.SubmitQuickActionAsync(target.Session.Id,
                         target.ExpectedOwnerSid, target.IsPrimaryQuickAction, action.ExePath, oneDragon, groups, ct, target.Authorize)
                         .ConfigureAwait(false);
-                    if (ok && !target.IsPrimaryQuickAction)
+                    if (submission.Ok && !target.IsPrimaryQuickAction)
                         BgiRuntimeStatus.ReportLaunchAccepted(target.Account.Id, target.Session.Id);
-                    return ok ? ExecResult.Success(message) : ExecResult.Fail(message);
+                    return new ExecResult { Ok = submission.Ok, Message = submission.Message, OutcomeUnknown = submission.OutcomeUnknown };
                 }
                 return await SubmitBgiTasksAsync(target.Session.Id, action.ExePath, oneDragon, groups, ct)
                     .ConfigureAwait(false);
@@ -665,7 +668,8 @@ namespace SoulLink.Services
                     action.Arguments, workingDirectory, ProgramLaunchMode.Explorer, false, false, 0,
                     () => QuickActionPlan.IsAuthorized(target.Authorize), ct).ConfigureAwait(false);
 
-            if (action.Kind == ActionKind.Launch && (action.StopBgiFirst || desktopBgi != null && BgiTaskArguments.StartsTask(action.Arguments)))
+            if (action.Kind == ActionKind.Launch && (IsBgiProgram(action.ExePath) && action.StopBgiFirst ||
+                desktopBgi != null && BgiTaskArguments.StartsTask(action.Arguments)))
             {
                 try
                 {
@@ -823,12 +827,12 @@ namespace SoulLink.Services
             string? oneDragon, string[] groups, CancellationToken ct = default)
         {
             if (groups.Length > 1) return ExecResult.Fail("茶包助手接口只支持一个配置组，请重新选择。");
-            var (ok, message) = oneDragon == null
+            var submission = oneDragon == null
                 ? await BgiQueueDispatcher.SubmitGroupsAsync(sessionId, exePath, groups, BgiQueueMode.Preempt, ct)
                     .ConfigureAwait(false)
                 : await BgiQueueDispatcher.SubmitAsync(sessionId, exePath, null, oneDragon, BgiQueueMode.Preempt, ct)
                     .ConfigureAwait(false);
-            return ok ? ExecResult.Success(message) : ExecResult.Fail(message);
+            return new ExecResult { Ok = submission.Ok, Message = submission.Message, OutcomeUnknown = submission.OutcomeUnknown };
         }
 
         // ── 辅助 ──────────────────────────────────────────────────────────────

@@ -1400,6 +1400,7 @@ namespace SoulLink.Models
 
     public class ExecResult
     {
+        internal bool OutcomeUnknown { get; init; }
         public bool Ok { get; set; }
         public string Message { get; set; } = "";
         public int ExitCode { get; set; }

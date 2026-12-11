@@ -8,7 +8,10 @@ namespace SoulLink;
 internal static class InstallLayout
 {
     private const string Marker = "SoulLink.InstallLayout.version";
-    private const string LockName = ".soullink-update.lock";
+    internal const string LockName = ".soullink-update.lock";
+    internal const string TransactionDirectory = ".soullink-update-transaction-v1";
+    internal const string TransactionJournal = "journal.json";
+    internal const string TransactionFinished = "finished";
     private const string Updater = "SoulLink.Updater.exe";
     private const string UpdaterBackupPrefix = Updater + ".old-";
 
@@ -31,7 +34,7 @@ internal static class InstallLayout
             string lockPath = Path.Combine(root, LockName);
             if (File.Exists(Path.Combine(root, ".soullink-dev")) || !IsUnlinkedPath(marker)
                 || !File.Exists(marker) || File.ReadAllText(marker).Trim() != "1"
-                || !IsUnlinkedPath(lockPath)) return;
+                || !IsUnlinkedPath(lockPath) || HasUnfinishedTransaction(root)) return;
 
             using var installLock = new FileStream(lockPath, FileMode.CreateNew, FileAccess.ReadWrite,
                 FileShare.None, 1, FileOptions.DeleteOnClose);
@@ -49,6 +52,14 @@ internal static class InstallLayout
             }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+    }
+
+    private static bool HasUnfinishedTransaction(string root)
+    {
+        string directory = Path.Combine(root, TransactionDirectory);
+        return Directory.Exists(directory) && (!IsUnlinkedPath(directory)
+            || File.Exists(Path.Combine(directory, TransactionJournal))
+                && !File.Exists(Path.Combine(directory, TransactionFinished)));
     }
 
     internal static bool IsUnlinkedPath(string path)

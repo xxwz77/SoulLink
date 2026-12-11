@@ -18,6 +18,8 @@ namespace SoulLink.Models
         public string PauseReason { get; set; } = "";
         public List<FlowNode> Nodes { get; set; } = new();
         public List<FlowEdge> Edges { get; set; } = new();
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<FlowEditorTree>? EditorTrees { get; set; }
         public DateTime? CreatedAt { get; set; }
         public DateTime? LastRunAt { get; set; }
         public int RunCount { get; set; }
@@ -404,6 +406,9 @@ namespace SoulLink.Models
         ActSessionReconnect = 49, ActSendQqScreenshot = 50, ActSendThirdPartyNotification = 51
     }
 
+    /// <summary>Editor workflow-tree identity and optional remark; ignored by execution.</summary>
+    public sealed record FlowEditorTree(string Id, string AnchorNodeId, string? Remark);
+
     public class FlowNode
     {
         public string Id { get; set; } = Guid.NewGuid().ToString("N");
@@ -487,6 +492,11 @@ namespace SoulLink.Models
     public sealed class FlowActionResult
     {
         public bool Ok { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool OutcomeUnknown { get; set; }
+        public bool ReceiptVerifiedExecuted { get; set; }
+        [JsonIgnore]
+        internal bool IsUnconfirmed => !Ok && (OutcomeUnknown || Message == "结果待确认");
         public double ElapsedSeconds { get; set; }
         public string Message { get; set; } = "";
         public DateTime At { get; set; }

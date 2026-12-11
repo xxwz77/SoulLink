@@ -82,7 +82,7 @@
                     <!-- ══════════ 主体：左模块库 | 中画布 | 右属性 ══════════ -->
                     <Grid Grid.Row="1" Margin="24,0,24,0">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="210" />
+                            <ColumnDefinition Width="232" />
                             <ColumnDefinition Width="12" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="12" />
@@ -113,13 +113,44 @@
 
                                 <Border Grid.Row="2" Height="1" Background="{DynamicResource SubtleSurface}" Margin="0,10,0,8" />
 
-                                <!-- 使用说明 -->
-                                <TextBlock Grid.Row="3" Text="使用说明" FontSize="12" FontWeight="SemiBold"
+                                <TextBlock Grid.Row="3" Text="语句生成草稿" FontSize="12" FontWeight="SemiBold"
                                            Foreground="{DynamicResource CyanBrush}" Margin="2,0,0,6" />
 
                                 <ScrollViewer Grid.Row="4" VerticalScrollBarVisibility="Auto"
                                               HorizontalScrollBarVisibility="Disabled">
-                                    <StackPanel x:Name="HelpPanel" />
+                                    <StackPanel>
+                                        <TextBlock x:Name="NaturalDraftSafety" Visibility="Collapsed"
+                                                   FontSize="10" Foreground="{DynamicResource AmberBrush}"
+                                                   TextWrapping="Wrap" Margin="0,0,0,6" />
+                                        <TextBlock Text="像平常说话即可。只在生成预览时本机解析，不执行。" FontSize="10"
+                                                   Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap" />
+                                        <TextBox x:Name="NaturalInput" Style="{StaticResource GlassTextBox}" TextWrapping="Wrap" MinHeight="96" MaxHeight="168"
+                                                 VerticalScrollBarVisibility="Auto" AcceptsReturn="False"
+                                                 MaxLength="420" Margin="0,6,0,4" Padding="6"
+                                                 TextChanged="NaturalInput_Changed"
+                                                 AutomationProperties.Name="中英文自动化草稿语句"
+                                                 ToolTip="每天上午四点跑第一组，五点跑第二组。在生成的草稿中可输入「把五点改到五点半」。" />
+                                        <Button x:Name="NaturalPreviewButton" Style="{StaticResource GhostButton}"
+                                                Content="生成预览" Click="NaturalPreview_Click" Padding="8,5" />
+                                        <TextBlock x:Name="NaturalPreviewText" FontSize="10"
+                                                   Foreground="{DynamicResource TextSecondary}" Margin="0,4"
+                                                   AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap" />
+                                        <ComboBox x:Name="NaturalClarificationBox" Visibility="Collapsed" Margin="0,0,0,6"
+                                                  DisplayMemberPath="Label" SelectionChanged="NaturalClarification_Changed"
+                                                  AutomationProperties.Name="选择本次询问的账号或任务类型" />
+                                        <Button x:Name="NaturalOpenButton" Style="{StaticResource GhostButton}"
+                                                Content="打开未启用草稿" Click="NaturalOpen_Click" IsEnabled="False"
+                                                ToolTip="只在新编辑器内打开，不保存、不执行，也不改当前流程。" Padding="8,5" />
+                                        <Expander x:Name="NaturalHelp" Header="使用说明 / Help" Margin="0,9,0,0">
+                                            <StackPanel>
+                                                <Button Content="收起说明" Style="{StaticResource GhostButton}"
+                                                        Click="NaturalCloseHelp_Click" Padding="6,3" Margin="0,4,0,4" />
+                                                <TextBlock FontSize="10" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap"
+                                                           Text="凌晨4点钟启动 BGI 启动任务，也可写 04:05:06 或 下午4点5分6秒。没写上午或下午时，任务预览默认按 24 小时制，生成后可修改。&#x0a;每天 07:30、19:45 为 A3、A4 执行配置组“日常”&#x0a;Every day at 07:30 for A3 run BetterGI group &quot;Daily&quot;&#x0a;每天为 A3：04:00 执行快捷动作“早间”；05:00 执行快捷动作“第二组”&#x0a;Every day for A3: 04:00 run action &quot;Morning&quot;; 05:00 run action &quot;Switch&quot;&#x0a;指定日期用 yyyy-MM-dd。未写账号时使用顶部所选会话。首次保存仍未启用。" />
+                                                <StackPanel x:Name="HelpPanel" />
+                                            </StackPanel>
+                                        </Expander>
+                                    </StackPanel>
                                 </ScrollViewer>
                             </Grid>
                         </Border>
@@ -190,6 +221,9 @@
                                     <Button Style="{StaticResource GhostButton}" Margin="8,0,0,0" Padding="12,8"
                                             Content="自动排列" ToolTip="按连线从上到下排列节点，独立流程分开摆放"
                                             Click="ArrangeDiagram_Click" />
+                                     <Button Style="{StaticResource GhostButton}" Margin="8,0,0,0" Padding="12,8"
+                                             Content="工作树" ToolTip="选择整棵工作树、填写备注或预览删除"
+                                             Click="ShowTreeTools_Click" />
                                 </StackPanel>
                                 <Button x:Name="CanvasZoomButton" Style="{StaticResource GhostButton}"
                                         HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,12,24,0"
@@ -221,8 +255,32 @@
                                 </Grid.RowDefinitions>
 
                                 <!-- 节点属性标题 -->
-                                <TextBlock Grid.Row="0" Text="节点属性" FontSize="14" FontWeight="SemiBold"
-                                           Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,9" />
+                                 <StackPanel Grid.Row="0">
+                                     <Expander x:Name="TreeTools" Header="工作树" Margin="0,0,0,8">
+                                         <StackPanel Margin="0,5,0,0">
+                                             <ComboBox x:Name="TreePicker" MinHeight="27"
+                                                       AutomationProperties.Name="选择工作树"
+                                                       SelectionChanged="TreePicker_SelectionChanged"/>
+                                             <TextBox x:Name="TreeRemark" MaxLength="64" Margin="0,5,0,0"
+                                                      ToolTip="备注名称可留空，不影响工作树的运行"
+                                                      AutomationProperties.Name="工作树备注名称"
+                                                      Style="{StaticResource GlassTextBox}"/>
+                                             <WrapPanel Margin="0,5,0,0">
+                                                 <Button x:Name="TreeRenameButton" Content="应用备注" Click="TreeRename_Click"
+                                                         Padding="6,4" Style="{StaticResource GhostButton}"/>
+                                                 <Button x:Name="TreeDeleteButton" Content="预览删除" Click="TreeDelete_Click"
+                                                         Padding="6,4" Style="{StaticResource GhostButton}"/>
+                                                 <Button x:Name="TreeUndoButton" Content="撤销上次删树" Click="TreeUndo_Click"
+                                                         Padding="6,4" Style="{StaticResource GhostButton}"/>
+                                             </WrapPanel>
+                                             <TextBlock x:Name="TreeStatus" TextWrapping="Wrap" FontSize="11" Margin="0,5,0,0"
+                                                        AutomationProperties.LiveSetting="Polite"
+                                                        Foreground="{DynamicResource TextSecondary}"/>
+                                         </StackPanel>
+                                     </Expander>
+                                     <TextBlock Text="节点属性" FontSize="14" FontWeight="SemiBold"
+                                                Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,9" />
+                                </StackPanel>
 
                                 <!-- 属性内容：占满剩余高度，可滚动 -->
                                 <ScrollViewer x:Name="PropScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto"
@@ -280,7 +338,7 @@
                         </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal">
                             <Button Style="{StaticResource GhostButton}" Padding="16,9" Click="DeleteFlow_Click"><TextBlock Text="删除流程" FontSize="12" /></Button>
-                            <Button Style="{StaticResource GhostButton}" Padding="16,9" Margin="10,0,0,0" Click="RunNow_Click"><TextBlock Text="立即运行" FontSize="12" /></Button>
+                            <Button x:Name="RunNowButton" Style="{StaticResource GhostButton}" Padding="16,9" Margin="10,0,0,0" Click="RunNow_Click"><TextBlock Text="立即运行" FontSize="12" /></Button>
                             <Button Style="{StaticResource PrimaryButton}" Padding="24,9" Margin="10,0,0,0" Click="Save_Click"><TextBlock Text="保存" FontSize="12.5" FontWeight="SemiBold" /></Button>
                         </StackPanel>
                     </Grid>

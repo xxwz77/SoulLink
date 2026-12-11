@@ -25,7 +25,8 @@ internal static class FlowEdits
             n.Logic, n.Negated, n.BranchMode, n.DayBoundaryHour,
             Params = CompareParams(n)
         }),
-        flow.Edges
+        flow.Edges,
+        EditorTrees = flow.EditorTrees?.OrderBy(tag => tag?.Id, StringComparer.Ordinal)
     });
 
     private static IEnumerable<KeyValuePair<string, string>> CompareParams(FlowNode node)
@@ -117,15 +118,18 @@ internal static class FlowEdits
         {
             flow.ScheduleFireCount.Remove(id);
             flow.ScheduleCycleDay.Remove(id);
-            flow.ScheduleLastTriggeredDay.Remove(id);
-            flow.ContactPulseAt.Remove(id);
+            if (flow.FindNode(id)?.GetBool("singleLocalDay", false) != true)
+            {
+                flow.ScheduleLastTriggeredDay.Remove(id);
+                flow.ContactPulseAt.Remove(id);
+            }
         }
 
         var paths = PlcLogic.ConnectedPaths(flow);
         var affected = changed.Select(id => paths[id]).ToHashSet();
         foreach (var path in affected)
         {
-            if (commit) FlowRunLifecycle.ClearPath(flow, path, preserveUnconfirmedActions: true);
+            if (commit) FlowRunLifecycle.ClearPath(flow, path);
             else flow.SatisfiedContacts.ExceptWith(path);
         }
         foreach (var end in flow.Nodes.Where(n => n.Kind == FlowNodeKind.Terminate && affected.Contains(paths[n.Id])))
@@ -179,6 +183,7 @@ internal static class FlowEdits
             BranchMode = n.BranchMode, DayBoundaryHour = n.DayBoundaryHour, Params = new(n.Params ?? new())
         }).ToList();
         target.Edges = (source.Edges ?? new()).Select(e => new FlowEdge { From = e.From, To = e.To, Branch = e.Branch }).ToList();
+        target.EditorTrees = source.EditorTrees?.ToList();
     }
 
     private static void KeepCurrentNodes(AutomationFlow result, AutomationFlow live, bool forceCopy)

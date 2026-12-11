@@ -5,11 +5,52 @@ using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using SoulLink.Relay;
 
 namespace SoulLink.Services;
 
 public static partial class BgiUpdater
 {
+    private sealed class UpdateInstallation(BgiEditorRuntime.Target target, SessionExplorer.Binding? login, FileStream lease)
+        : IDisposable
+    {
+        internal BgiEditorRuntime.Target Target => target;
+        internal string Directory { get; } = Path.GetDirectoryName(target.Exe)!;
+
+        internal void RequireCurrent(Target update, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            update.RequireAccess?.Invoke();
+            if (ResolveUpdateProcessTarget(update) != target ||
+                (login != null && SessionExplorer.InspectLoggedOn(target.SessionId) != login))
+                throw new InvalidOperationException("更新目标的账号、会话或安装目录已变更，请重新确认后重试。");
+        }
+
+        public void Dispose() => lease.Dispose();
+    }
+
+    private static UpdateInstallation LockUpdateInstallation(Target update, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        update.RequireAccess?.Invoke();
+        var target = ResolveUpdateProcessTarget(update);
+        var login = target.SessionId > 0 ? SessionExplorer.InspectLoggedOn(target.SessionId) : null;
+        if (target.SessionId > 0 && login?.OwnerSid != target.OwnerSid) throw BgiEditorRuntime.Unknown();
+        string lockPath = Path.Combine(Path.GetDirectoryName(target.Exe)!, ".soullink-bgi-update.lock");
+        RequireUnlinkedUpdateEntry(lockPath);
+        FileStream lease;
+        try
+        {
+            lease = new FileStream(lockPath, FileMode.OpenOrCreate,
+                FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new InvalidOperationException("无法锁定该账号的 BetterGI 安装目录，请确认没有其他更新并检查目录权限。", ex);
+        }
+        return new UpdateInstallation(target, login, lease);
+    }
+
     private static Process? InspectUpdateBgi(BgiEditorRuntime.Target target)
     {
         var matches = FindUpdateProcesses(target, BgiProcessName, target.Exe);
@@ -22,7 +63,7 @@ public static partial class BgiUpdater
     private static List<Process> FindUpdateProcesses(BgiEditorRuntime.Target target, string name, string? exactPath)
     {
         var matches = new List<Process>();
-        if (target.SessionId <= 0) return matches;
+        if (target.SessionId <= 0 && exactPath == null) return matches;
         var candidates = Process.GetProcessesByName(name);
         try
         {
@@ -30,7 +71,8 @@ public static partial class BgiUpdater
             {
                 if (!BgiProcessProbe.TryRead(process, handle =>
                 {
-                    if (BgiProcessProbe.ReadSessionId(process.Id) != target.SessionId) return (Matches: false, Unknown: false);
+                    if (exactPath == null && BgiProcessProbe.ReadSessionId(process.Id) != target.SessionId)
+                        return (Matches: false, Unknown: false);
                     string image = BgiProcessProbe.ReadImage(handle);
                     if (!BgiEditorRuntime.Equal(Path.GetFileName(image), name + ".exe") ||
                         (exactPath != null && !BgiEditorRuntime.Equal(BgiPathResolver.Normalize(image), exactPath)))
@@ -95,15 +137,20 @@ public static partial class BgiUpdater
                 }
             }
             requireTarget();
-            var remaining = FindUpdateProcesses(target, TeaBagProcessName, exactPath: null);
-            foreach (var process in remaining) process.Dispose();
-            if (remaining.Count > 0)
-                throw new InvalidOperationException("目标账号的茶包助手已重新启动，请关闭后再更新。");
+            EnsureUpdateAssistantClosed(target);
             log("已确认茶包助手退出（" + assistants.Count + " 个进程）");
         }
         finally
         {
             foreach (var process in assistants) process.Dispose();
         }
+    }
+
+    private static void EnsureUpdateAssistantClosed(BgiEditorRuntime.Target target)
+    {
+        var remaining = FindUpdateProcesses(target, TeaBagProcessName, exactPath: null);
+        foreach (var process in remaining) process.Dispose();
+        if (remaining.Count > 0)
+            throw new InvalidOperationException("目标账号的茶包助手仍在运行，请退出后重新更新。");
     }
 }

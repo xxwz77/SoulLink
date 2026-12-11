@@ -63,7 +63,7 @@ namespace SoulLink.Services
                 graph = new PlcExecutionGraph(flow);
             }
             var paths = graph.Paths;
-            string? reopenedEnd = null;
+            HashSet<string>? reopenedPath = null;
             if (flow.ToggleTodayRequested.HasValue || flow.RunResetRequested)
             {
                 bool wantRun = flow.ToggleTodayRequested ?? true;
@@ -71,7 +71,7 @@ namespace SoulLink.Services
                 {
                     PlcLogic.SetEndToday(flow, end, time, wantRun);
                     FlowRunLifecycle.ClearPath(flow, paths[end.Id]);
-                    if (wantRun) reopenedEnd = end.Id;
+                    if (wantRun) reopenedPath = paths[end.Id];
                 }
                 else if (flow.RunResetRequested) FlowRunLifecycle.StartRun(flow, time);
                 flow.ToggleTodayRequested = null;
@@ -87,7 +87,7 @@ namespace SoulLink.Services
             foreach (var end in graph.Ends)
             {
                 if (PlcLogic.EndLatchDay(flow, end).Length == 0 || PlcLogic.IsEndComplete(flow, end, time)) continue;
-                PlcLogic.SetEndToday(flow, end, time, enabled: true);
+                PlcLogic.ClearEndLatch(flow, end);
                 FlowRunLifecycle.ClearPath(flow, paths[end.Id]);
             }
             var blockedPaths = PlcLogic.BlockedPaths(flow, time, paths);
@@ -108,6 +108,9 @@ namespace SoulLink.Services
                 .Where(kv => !kv.Value.Ok && paths.ContainsKey(kv.Key))
                 .Select(kv => paths[kv.Key]).ToHashSet();
             var failedPaths = new HashSet<HashSet<string>>();
+            string? unconfirmedMessage = null;
+            string? confirmedFailureMessage = null;
+            bool endCompleted = false;
             foreach (var n in graph.Ordered)
             {
                 if (Blocked(n.Id))
@@ -152,7 +155,10 @@ namespace SoulLink.Services
                             else scanEvidence![n.Id] = evidence;
                         }
                         if (newOccurrence && signal.ScheduleDay is { } scheduledDay)
+                        {
                             PlcSchedule.MarkTriggered(flow, n, scheduledDay);
+                            if (n.GetBool("singleLocalDay", false)) flow.ContactPulseAt[n.Id] = time;
+                        }
                     }
                     states[n.Id] = state;
                     if (onPath) reachable!.Add(n.Id);
@@ -168,6 +174,35 @@ namespace SoulLink.Services
                 {
                     flow.PlcPower[n.Id] = input && selected;
                     states[n.Id] = new PlcNodeState { Value = input, Input = input, Output = input && selected };
+                    var endPath = paths[n.Id];
+                    if (input && selected && endPath != reopenedPath && FlowRunLifecycle.EndInputsComplete(flow, n))
+                    {
+                        if (checkpoint != null)
+                            await checkpoint(new FlowActionResult { Ok = true, Message = "准备收尾" }).ConfigureAwait(false);
+                        // All upstream nodes have been visited. Stop new dispatches in only this tree now.
+                        bool hasPending = flow.RunningActions.Any(entry => endPath.Contains(entry.Key) && entry.Value.IsUnconfirmed);
+                        PlcLogic.SetEndToday(flow, n, time, enabled: false);
+                        blockedPaths.Add(endPath);
+                        FlowRunLifecycle.ClearPath(flow, endPath);
+                        flow.RunComplete = PlcLogic.AllPathsBlocked(flow, paths, blockedPaths);
+                        r.Triggered = true;
+                        if (hasPending)
+                        {
+                            const string pausedWithPending = "已到达「当天完成」，本业务日不再投送；仍有动作结果待确认";
+                            unconfirmedMessage ??= "结果待确认：仍有动作需要核对";
+                            r.Steps.Add(pausedWithPending);
+                        }
+                        else
+                        {
+                            flow.LastRunAt = time;
+                            flow.RunCount++;
+                            endCompleted = true;
+                        }
+                        // Record the daily stop (and pending reconciliation, if any) before dispatching another tree.
+                        if (checkpoint != null)
+                            await checkpoint(new FlowActionResult { Ok = !hasPending, OutcomeUnknown = hasPending,
+                                Message = hasPending ? "已暂停至日界，动作结果待确认" : "已到达「当天完成」" }).ConfigureAwait(false);
+                    }
                     continue;
                 }
 
@@ -194,21 +229,22 @@ namespace SoulLink.Services
 
                 if ((!input || !selected) && flow.ActionResults.TryGetValue(n.Id, out var old) && !old.Ok)
                     flow.ActionResults.Remove(n.Id);
-                bool unknownResult = flow.RunningActions.TryGetValue(n.Id, out var pending)
-                    && !pending.Ok && pending.Message == "结果待确认";
-                if (input && selected && unknownResult && !manual)
+                bool unknownResult = flow.RunningActions.TryGetValue(n.Id, out var pending) && pending.IsUnconfirmed;
+                if (input && selected && unknownResult)
                 {
-                    r.Message = "上次「" + n.Title + "」的外部结果未确认，未自动重复；请核对后手动运行";
-                    r.Steps.Add(r.Message);
+                    string message = "「" + n.Title + "」的提交回执待确认。请先在设备端核对，再用「核对回执」标记结果。";
+                    unconfirmedMessage ??= message;
+                    r.Steps.Add(message);
                     flow.PlcPower[n.Id] = input;
                     states[n.Id] = new PlcNodeState { Value = input, Input = input, Output = false };
                     continue;
                 }
                 // A held contact continues the same round without replaying an executor.
-                if (input && selected && (manual || !flow.ActionResults.ContainsKey(n.Id)))
+                if (input && selected && (!flow.ActionResults.TryGetValue(n.Id, out var priorResult)
+                    || (manual && !priorResult.ReceiptVerifiedExecuted)))
                 {
                     flow.RunningActions.TryGetValue(n.Id, out var previousAttempt);
-                    flow.RunningActions[n.Id] = new FlowActionResult { Ok=false, At=time, Message="结果待确认" };
+                    flow.RunningActions[n.Id] = new FlowActionResult { OutcomeUnknown = true, At = time, Message = "结果待确认" };
                     try
                     {
                         if (checkpoint != null)
@@ -225,15 +261,36 @@ namespace SoulLink.Services
                         ? CollectCauses(flow, graph, n, states, reachable!, choices!, scanEvidence!)
                         : new FlowTriggerCause(false, Array.Empty<LogLatchEvent>(), Array.Empty<FlowTriggerTime>());
                     var result = await write(n, cause).ConfigureAwait(false);
-                    flow.RunningActions.Remove(n.Id);
                     result.At = time;
+                    if (result.IsUnconfirmed)
+                    {
+                        // Keep the existing persisted marker readable by older builds.
+                        flow.RunningActions[n.Id] = new FlowActionResult { OutcomeUnknown = true, At = time, Message = "结果待确认" };
+                        flow.ActionResults.Remove(n.Id);
+                        flow.LastRunOk = null;
+                        flow.LastRunError = "";
+                        flow.LastRunAction = n.Title;
+                        flow.LastActionResultAt = time;
+                        r.Triggered = true;
+                        string message = "「" + n.Title + "」的提交回执待确认。请在设备端核对。";
+                        unconfirmedMessage ??= message;
+                        r.Steps.Add(message);
+                        flow.PlcPower[n.Id] = input;
+                        states[n.Id] = new PlcNodeState { Value = input, Input = input, Output = false };
+                        if (checkpoint != null) await checkpoint(result).ConfigureAwait(false);
+                        continue;
+                    }
+                    flow.RunningActions.Remove(n.Id);
                     flow.ActionResults[n.Id] = result;
-
-                    if (!result.Ok) failedPaths.Add(paths[n.Id]);
 
                     r.Triggered = true;
                     r.Steps.Add("执行「" + n.Title + "」：" + result.Message);
                     r.Message = result.Ok ? "已执行：" + n.Title : "执行失败：" + n.Title + " · " + result.Message;
+                    if (!result.Ok)
+                    {
+                        failedPaths.Add(paths[n.Id]);
+                        confirmedFailureMessage ??= r.Message;
+                    }
 
                     // ★ 2.17.23：状态灯要显示"执行成功=绿 / 执行失败=红"，
                     //   所以每次动作执行完就把结果记到流程上（不只等整轮收尾）。
@@ -260,36 +317,46 @@ namespace SoulLink.Services
             }
 
             var selectedNodes = flow.WaitingActions.Select(graph.Find).OfType<FlowNode>().ToList();
-            var reachedEnds = selectedNodes.Where(n => n.Kind == FlowNodeKind.Terminate
+            // A manual reopen keeps the existing one-scan grace period before the same tree can latch again.
+            var reopenedEnds = selectedNodes.Where(n => n.Kind == FlowNodeKind.Terminate && paths[n.Id] == reopenedPath
                 && states.TryGetValue(n.Id, out var state) && state.Output
-                && FlowRunLifecycle.EndInputsComplete(flow, n)).ToList();
+                && FlowRunLifecycle.EndInputsComplete(flow, n));
             var completedPaths = selectedNodes
                 .Where(n => n.Kind == FlowNodeKind.Action && !graph.Targets(n.Id).Any()
                     && states.TryGetValue(n.Id, out var state) && state.Output)
-                .Concat(reachedEnds).Select(n => paths[n.Id]).ToHashSet();
+                .Concat(reopenedEnds).Select(n => paths[n.Id]).ToHashSet();
+
+            // A sibling may complete, but the shared path is not complete while an action is unresolved.
+            foreach (var (id, pending) in flow.RunningActions)
+                if (pending.IsUnconfirmed && paths.TryGetValue(id, out var pendingPath))
+                    completedPaths.Remove(pendingPath);
 
             if (completedPaths.Count > 0)
             {
                 if (checkpoint != null) await checkpoint(new FlowActionResult { Ok = true, Message = "准备收尾" }).ConfigureAwait(false);
-                foreach (var end in reachedEnds)
-                    if (end.Id != reopenedEnd)
-                    {
-                        PlcLogic.SetEndToday(flow, end, time, enabled: false);
-                        blockedPaths.Add(paths[end.Id]);
-                    }
                 foreach (var path in completedPaths) FlowRunLifecycle.ClearPath(flow, path);
                 flow.RunComplete = PlcLogic.AllPathsBlocked(flow, paths, blockedPaths);
                 flow.LastRunAt = time;
                 flow.RunCount += completedPaths.Count;
+            }
+
+            if (endCompleted || completedPaths.Count > 0)
+            {
                 r.Triggered = true;
                 r.Passed = failedPaths.Count == 0;
-                r.Message = reachedEnds.Any(end => end.Id != reopenedEnd)
-                    ? "已到达「当天完成」，对应流程将在日界后再次触发"
-                    : "本轮已完成，等待条件重新满足后再次执行";
+                r.Message = confirmedFailureMessage != null
+                    ? "部分完成：" + (endCompleted ? "有分支已到达「当天完成」，将在日界后再次触发；" : "") + confirmedFailureMessage
+                    : endCompleted ? "已到达「当天完成」，对应流程将在日界后再次触发"
+                        : "本轮已完成，等待条件重新满足后再次执行";
                 r.Steps.Add(r.Message);
-                if (checkpoint != null) await checkpoint(new FlowActionResult { Ok = true, Message = r.Message }).ConfigureAwait(false);
+                if (checkpoint != null && completedPaths.Count > 0)
+                    await checkpoint(new FlowActionResult { Ok = true, Message = r.Message }).ConfigureAwait(false);
             }
-            else if (r.Triggered) r.Passed = failedPaths.Count == 0;
+            else if (r.Triggered)
+            {
+                r.Passed = failedPaths.Count == 0;
+                if (confirmedFailureMessage != null) r.Message = confirmedFailureMessage;
+            }
 
             foreach (var path in failedPaths)
             {
@@ -306,7 +373,16 @@ namespace SoulLink.Services
                     }
                 }
             }
-            if (r.Message.Length == 0) r.Message = flow.RunComplete ? "今日已完成" : "等待本轮条件或动作完成";
+            if (unconfirmedMessage != null)
+            {
+                r.OutcomeUnknown = true;
+                r.Passed = false;
+                r.Message = unconfirmedMessage;
+            }
+            if (r.Message.Length == 0)
+                r.Message = flow.RunComplete ? "今日已完成"
+                    : flow.SatisfiedContacts.Count == 0 && flow.WaitingActions.Count == 0
+                        ? "未触发：本次没有执行动作" : "等待本轮条件或动作完成";
 
             flow.RuntimeStates = states;
             flow.Disarm();

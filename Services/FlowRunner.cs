@@ -114,6 +114,7 @@ namespace SoulLink.Services
         {
             public bool Triggered;
             public bool Passed;
+            internal bool OutcomeUnknown;
             public string Message = "";
             public List<string> Steps = new();
             public Dictionary<string, bool> ContactLit { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -138,6 +139,39 @@ namespace SoulLink.Services
                 if (ids.Any(Running.Contains)) return false;
                 edit();
                 return true;
+            }
+        }
+
+        internal static async Task<bool> ResolvePendingActionAsync(AppConfig cfg, AutomationFlow flow, string nodeId,
+            FlowActionResult pending, bool executed)
+        {
+            FlowActionResult? previous;
+            lock (Sync)
+            {
+                if (!cfg.Automations.Contains(flow) || !Running.Add(flow.Id)) return false;
+                flow.ActionResults.TryGetValue(nodeId, out previous);
+                if (!FlowRunLifecycle.ResolvePendingAction(flow, nodeId, pending, executed))
+                {
+                    Running.Remove(flow.Id);
+                    return false;
+                }
+            }
+
+            try
+            {
+                await ConfigStore.SaveConfirmedAsync(cfg).ConfigureAwait(false);
+                return true;
+            }
+            catch
+            {
+                flow.RunningActions[nodeId] = pending;
+                if (previous == null) flow.ActionResults.Remove(nodeId);
+                else flow.ActionResults[nodeId] = previous;
+                throw;
+            }
+            finally
+            {
+                lock (Sync) Running.Remove(flow.Id);
             }
         }
 
@@ -177,7 +211,6 @@ namespace SoulLink.Services
                     LogBus.Warn("自动化「" + flow.DisplayName + "」已升级流程格式", string.Join("\n", flow.MigrationNotes));
                 if (ScheduleRunnerHost.IsShuttingDown) return new RunResult { Message = "应用正在退出，已跳过扫描" };
                 if (clockChanged) flow.ResetScheduleScan();
-
                 PlcExecutionGraph? graph = null;
                 bool usesChannel = false;
                 if (!manual)
@@ -645,9 +678,9 @@ namespace SoulLink.Services
             }
             IReadOnlyList<string>? rawLines = SendsRawLog(n)
                 ? NotificationLogLines(account, targetSid, cause) : null;
-            var (ok, message) = await RunActionAsync(n, account, targetSid, cfg, flow, rawLines, bringToForeground, ct, authorize)
+            var outcome = await RunActionAsync(n, account, targetSid, cfg, flow, rawLines, bringToForeground, ct, authorize)
                 .ConfigureAwait(false);
-            return new FlowActionResult { Ok = ok, Message = message };
+            return new FlowActionResult { Ok = outcome.Ok, Message = outcome.Message, OutcomeUnknown = outcome.OutcomeUnknown };
         }
 
         private static bool SendsRawLog(FlowNode n) => n.Type == FlowNodeType.ActSendThirdPartyNotification &&
@@ -701,7 +734,12 @@ namespace SoulLink.Services
             _ => null
         };
 
-        private static async Task<(bool ok, string msg)> RunActionAsync(FlowNode a, string accountId, int sessionId, AppConfig cfg,
+        private readonly record struct ActionOutcome(bool Ok, string Message, bool OutcomeUnknown = false)
+        {
+            public static implicit operator ActionOutcome((bool Ok, string Message) result) => new(result.Ok, result.Message);
+        }
+
+        private static async Task<ActionOutcome> RunActionAsync(FlowNode a, string accountId, int sessionId, AppConfig cfg,
             AutomationFlow flow, IReadOnlyList<string>? rawLines, bool bringToForeground, CancellationToken ct, Func<bool> allowed)
         {
             try
@@ -744,7 +782,7 @@ namespace SoulLink.Services
                         var r = await ActionService.ExecuteAutomationActionAsync(act, cfg, ct,
                             bringToForeground: bringToForeground, authorize: () => allowed() &&
                                 ReferenceEquals(FlowActionBinding.Resolve(a, flow.AccountId, cfg, out _, out _), act)).ConfigureAwait(false);
-                        return (r.Ok, r.Message);
+                        return new ActionOutcome(r.Ok, r.Message, r.OutcomeUnknown);
                     }
                     case FlowNodeType.ActStopBgi:
                     {
@@ -784,8 +822,9 @@ namespace SoulLink.Services
                             string taskName = a.Get(oneDragon ? "name" : "groups").Trim().Trim('"');
                             if (string.IsNullOrWhiteSpace(taskName))
                                 return (false, oneDragon ? "启用茶包版队列通道时，请选择具体的一条龙" : "没有填配置组名");
-                            return await BgiQueueDispatcher.SubmitQuickActionAsync(sessionId, ownerSid, false, exe,
+                            var submission = await BgiQueueDispatcher.SubmitQuickActionAsync(sessionId, ownerSid, false, exe,
                                 oneDragon ? taskName : null, oneDragon ? [] : [taskName], ct, ownsSession).ConfigureAwait(false);
+                            return new ActionOutcome(submission.Ok, submission.Message, submission.OutcomeUnknown);
                         }
                         if (ReadLaunchMode(a) is not { } launchMode) return (false, "程序启动方式无效。");
                         string args;
@@ -1088,7 +1127,7 @@ namespace SoulLink.Services
             return ownerSid != null && QuickActionPlan.MatchesSessionOwner(sessionId, ownerSid) ? ownerSid : null;
         }
 
-        private static Func<bool>? BindLocalSession(string id, int sessionId, AppConfig cfg, Func<bool> allowed, out string ownerSid)
+        internal static Func<bool>? BindLocalSession(string id, int sessionId, AppConfig cfg, Func<bool> allowed, out string ownerSid)
         {
             ownerSid = "";
             if (id.Length == 0 || cfg.Accounts.Count(account => account?.Id == id) != 1 || !allowed() ||

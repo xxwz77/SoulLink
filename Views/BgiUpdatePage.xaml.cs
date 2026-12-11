@@ -796,6 +796,10 @@ namespace SoulLink.Views
             _logLines.Clear();
             if (LogText != null) LogText.Text = "";
             SetRunning(true);
+            string attempt = Guid.NewGuid().ToString("N");
+            void RecordAttempt(string message) => ApplicationLog.Write("BGI", $"更新 {attempt} · {message}");
+            RecordAttempt((usesOnline ? BgiOnlineSources.Label(SelectedSource) : Path.GetFileName(zip)) +
+                " · 目标 " + string.Join("、", targets.Select(t => t.UserName)));
             AppendLog("═══ 开始更新 ═══");
             AppendLog(usesOnline ? "更新源：" + BgiOnlineSources.Label(SelectedSource) : "更新包：" + Path.GetFileName(zip));
             AppendLog("目标账号：" + string.Join("、", targets.Select(t => t.UserName)));
@@ -840,13 +844,14 @@ namespace SoulLink.Views
                     string accounts = string.Join("、", targets.Select(target => target.UserName));
                     var notices = new List<string>();
                     if (SelectedSource == BgiOnlineSources.Source.Manual) notices.Add("请确认手动更新源由可信发布者提供。");
-                    notices.Add("安装包验证通过后，会关闭所选账号正在运行的 BetterGI 和茶包助手。");
+                    notices.Add("安装包验证通过后，会先关闭所选账号的茶包助手，再关闭 BetterGI。");
                     if (startsTask) notices.Add("更新成功后，会按各账号的更新后操作执行。");
                     string stopNotice = string.Join("\n", notices);
                     if (!ThemedMessage.Confirm(Window.GetWindow(this), "确认应用云端版本",
                             $"下载并应用 {release.Version} 到 {accounts} 的 BetterGI 目录？\n\n{stopNotice}"))
                     {
                         SetStatus("已取消");
+                        RecordAttempt("已取消");
                         return;
                     }
 
@@ -869,7 +874,7 @@ namespace SoulLink.Views
 
                 IProgress<string> log = new Progress<string>(AppendLog);
                 var results = await BgiUpdater.UpdateBatchAsync(list, zip, backupUser,
-                    log.Report, requireBetterGiExe: usesOnline, closeProcesses: true, progress, cancellation.Token);
+                    log.Report, requireBetterGiExe: usesOnline, closeProcesses: true, progress, cancellation.Token, attempt);
 
                 int ok = results.Count(r => r.Ok);
                 int fail = results.Count - ok;
@@ -878,6 +883,7 @@ namespace SoulLink.Views
                 SetProgress(100, cancellation.IsCancellationRequested ? "已停止" : "完成");
                 SetStatus("成功 " + ok + " 个，失败 " + fail + " 个" + taskSummary);
                 AppendLog("═══ 结束：成功 " + ok + "，失败 " + fail + taskSummary + " ═══");
+                RecordAttempt($"结束 · 成功 {ok}，失败 {fail}{taskSummary}");
 
                 if (packageToDelete != null && ok == list.Count && fail == 0 &&
                     !cancellation.IsCancellationRequested)
@@ -907,12 +913,14 @@ namespace SoulLink.Views
                 SetProgress(0, message);
                 SetStatus(message);
                 AppendLog(message);
+                RecordAttempt(message);
             }
             catch (Exception ex)
             {
                 SetProgress(0, "更新失败");
                 SetStatus("更新失败");
                 AppendLog("✕ 失败：" + ex.Message);
+                RecordAttempt($"失败 · {ex.GetType().Name} · {ex.Message}");
                 ThemedMessage.Error(Window.GetWindow(this), "BGI 更新失败", ex.Message);
             }
             finally

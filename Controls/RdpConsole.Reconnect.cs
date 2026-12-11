@@ -11,6 +11,18 @@ public sealed partial class RdpConsole
 {
     private CancellationTokenSource? _localReconnect;
     private Session? _verifiedConnectedLogin;
+    internal event Action? RemoteMaskLoginChanged;
+
+    private void SetVerifiedConnectedLogin(Session? login)
+    {
+        if (_verifiedConnectedLogin == login) return;
+        _verifiedConnectedLogin = login;
+        RemoteMaskLoginChanged?.Invoke();
+    }
+
+    internal Session? ReadRemoteMaskLogin(Account account) =>
+        account.RdpBackend == RdpClientBackend.Windows && _localSessionConnection && !UsesFreeRdp && MatchesConnectedTarget(account) &&
+        _verifiedConnectedLogin is { State: "Active" } login ? login : null;
 
     internal async Task<(bool ok, string message)> ReconnectLocalAsync(Account account, AppSettings settings,
         Func<bool>? authorize)

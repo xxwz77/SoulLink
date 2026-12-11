@@ -1,0 +1,72 @@
+name: Windows installation package
+
+on:
+  push:
+    branches: [codex/windows-680-public]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 11.0.100
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tools/tpm-enrollment/go.mod
+          cache-dependency-path: tools/tpm-enrollment/go.sum
+      - name: Build and verify installation ZIP
+        id: package
+        shell: pwsh
+        run: |
+          $version = (dotnet msbuild SoulLink.csproj -getProperty:Version -nologo | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') {
+            throw 'Could not determine the Windows version.'
+          }
+          $output = Join-Path $env:RUNNER_TEMP 'windows-package'
+          ./scripts/publish-release.ps1 -Tag "v$version" -OutputDirectory $output
+          $archive = Join-Path $output "SoulLink-$version-win-x64.zip"
+          $full = Join-Path $output 'install-verify'
+          $update = Join-Path $output 'update-verify'
+          Expand-Archive -LiteralPath $archive -DestinationPath $full
+          Expand-Archive -LiteralPath "$output/update-$version.zip" -DestinationPath $update
+          foreach ($component in 'SoulLink', 'SoulLink.Agent', 'SoulLink.Broker') {
+            $file = Get-Item -LiteralPath (Join-Path $full "$component.exe")
+            if ($file.VersionInfo.OriginalFilename -cne "$component.dll") {
+              throw "Unexpected executable identity for $component."
+            }
+          }
+          if ((Get-Item -LiteralPath "$full/SoulLink.exe").VersionInfo.FileVersion -cne "$version.0") {
+            throw 'Unexpected Windows version.'
+          }
+          foreach ($folder in $full, $update) {
+            if ((Get-FileHash -LiteralPath "$folder/docs/README.md").Hash -cne (Get-FileHash -LiteralPath README.md).Hash) {
+              throw 'The packaged README differs from the checked-out README.'
+            }
+            $forbidden = @(Get-ChildItem -LiteralPath $folder -Force -Recurse | Where-Object {
+              $_.Name -match '^(?:data|dist|LOG|.*modules?|.*\.Plugin\.dll|.*\.Plugin\.exe|windows-update-source\.json|release\.json|offer\.json)$'
+            })
+            if ($forbidden.Count) { throw 'The package contains an excluded file or directory.' }
+          }
+          $hash = (Get-FileHash -LiteralPath $archive).Hash
+          "$hash  $([IO.Path]::GetFileName($archive))" | Set-Content -LiteralPath "$archive.sha256" -Encoding ascii
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "archive=$archive" >> $env:GITHUB_OUTPUT
+          "SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload installation ZIP and SHA-256
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SoulLink-${{ steps.package.outputs.version }}-win-x64
+          path: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.archive }}.sha256
+          if-no-files-found: error
+          compression-level: 0

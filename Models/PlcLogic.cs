@@ -129,10 +129,20 @@ namespace SoulLink.Models
         // compatibility mirror while each END stores its own business day.
         internal static void SetEndToday(AutomationFlow flow, FlowNode end, DateTime now, bool enabled)
         {
-            string day = enabled ? "" : DayKey(now, end.DayBoundaryHour);
-            if (enabled) flow.EndLatchDays.Remove(end.Id);
-            else flow.EndLatchDays[end.Id] = day;
+            if (enabled)
+            {
+                ClearEndLatch(flow, end);
+                return;
+            }
+            string day = DayKey(now, end.DayBoundaryHour);
+            flow.EndLatchDays[end.Id] = day;
             if (flow.EndNode?.Id == end.Id) flow.DailyLatchKey = day;
+        }
+
+        internal static void ClearEndLatch(AutomationFlow flow, FlowNode end)
+        {
+            flow.EndLatchDays.Remove(end.Id);
+            if (flow.EndNode?.Id == end.Id) flow.DailyLatchKey = "";
         }
 
         public static void CompleteToday(AutomationFlow flow, DateTime now)
@@ -254,7 +264,7 @@ namespace SoulLink.Models
                 || (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out value) && value >= min && value <= max);
         }
 
-        private static bool TryReadClock(string text, out TimeSpan clock)
+        internal static bool TryReadClock(string text, out TimeSpan clock)
         {
             clock = default;
             var parts = text.Trim().Split(':');
@@ -269,12 +279,18 @@ namespace SoulLink.Models
         internal static PlcSignal Sample(AutomationFlow flow, FlowNode node, DateTime now, DateTime? previousScan = null)
         {
             if (Read(node, out var period) != null) return new(false, false);
+            if (NextSample(flow, node, now) != now) return false;
             var occurrence = Find(flow, node, period, now, includeFuture: false, previousScan);
             return new(occurrence.HasValue) { ScheduleDay = occurrence?.BaseDay, TriggerAt = occurrence?.At };
         }
 
         public static Occurrence? Next(AutomationFlow flow, FlowNode node, DateTime now)
-            => Read(node, out var period) == null ? Find(flow, node, period, now, includeFuture: true) : null;
+            => Read(node, out var period) == null ? Find(flow, node, period, NextSample(flow, node, now), includeFuture: true) : null;
+
+        private static DateTime NextSample(AutomationFlow flow, FlowNode node, DateTime now)
+            => node.GetBool("singleLocalDay", false) && flow.ContactPulseAt.TryGetValue(node.Id, out var last) && last.Date >= now.Date
+                ? last.Date < DateTime.MaxValue.Date ? last.Date.AddDays(1) : DateTime.MaxValue
+                : now;
 
         internal static void MarkTriggered(AutomationFlow flow, FlowNode node, DateTime baseDay)
         {

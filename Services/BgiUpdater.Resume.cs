@@ -51,24 +51,14 @@ public static partial class BgiUpdater
                 log.Identity, FromLog: true), null);
     }
 
-    private static async Task<UpdateTask?> PrepareUpdateTaskAsync(Target update, Action<string> log,
+    private static async Task<UpdateTask?> PrepareUpdateTaskAsync(Target update, UpdateInstallation installation, Action<string> log,
         CancellationToken ct)
     {
         string prefix = "│ [" + update.UserName + "] ";
-        var target = ResolveUpdateProcessTarget(update);
-        var login = target.SessionId > 0 ? SessionExplorer.InspectLoggedOn(target.SessionId) : null;
-        if (target.SessionId > 0 && login?.OwnerSid != target.OwnerSid) throw BgiEditorRuntime.Unknown();
+        var target = installation.Target;
         bool resume = update.AfterUpdate.Mode == BgiAfterUpdateMode.ResumeOriginal;
 
-        void RequireTarget()
-        {
-            ct.ThrowIfCancellationRequested();
-            update.RequireAccess?.Invoke();
-            if (ResolveUpdateProcessTarget(update) != target || (login != null &&
-                    SessionExplorer.InspectLoggedOn(target.SessionId) != login)) throw BgiEditorRuntime.Unknown();
-        }
-
-        Process? InspectBgi() => update.AfterUpdate.StartsTask ? target.Inspect() : InspectUpdateBgi(target);
+        void RequireTarget() => installation.RequireCurrent(update, ct);
 
         UpdateTask? task = null;
         bool specify = update.AfterUpdate.Mode is BgiAfterUpdateMode.StartOneDragon or BgiAfterUpdateMode.StartGroup;
@@ -92,7 +82,7 @@ public static partial class BgiUpdater
         }
 
         RequireTarget();
-        using var process = InspectBgi();
+        using var process = InspectUpdateBgi(target);
         if (process == null || !BgiProcessProbe.TryRead(process, BgiProcessProbe.ReadStartedTicks, out long started))
         {
             log(prefix + (resume ? "BGI 已停止运行，更新后无需恢复原任务" : "BGI 未运行，跳过关闭"));
@@ -112,11 +102,13 @@ public static partial class BgiUpdater
             }
         }
 
-        ct.ThrowIfCancellationRequested();
+        await CloseUpdateAssistantAsync(target, RequireTarget, text => log(prefix + text), ct).ConfigureAwait(false);
+        RequireTarget();
+        EnsureUpdateAssistantClosed(target);
         bool stillOwnsSelectedBgi()
         {
             RequireTarget();
-            using var current = InspectBgi();
+            using var current = InspectUpdateBgi(target);
             if (current == null) return false;
             if (current.Id != process.Id) throw BgiEditorRuntime.Unknown();
             return true;
@@ -150,6 +142,7 @@ public static partial class BgiUpdater
                 await RecheckTaskAsync(token).ConfigureAwait(false);
                 if (!stillOwnsSelectedBgi())
                     return (false, "none", "记录的 BGI 进程已退出");
+                EnsureUpdateAssistantClosed(target);
                 var result = await BgiTaskPreparer.SendStopHotkeyAsync(session, pid, key, token,
                     stillOwnsSelectedBgi).ConfigureAwait(false);
                 stopSent = result.Sent;
@@ -160,11 +153,19 @@ public static partial class BgiUpdater
                 token.ThrowIfCancellationRequested();
                 if (!stopSent) await RecheckTaskAsync(token).ConfigureAwait(false);
                 if (!stillOwnsSelectedBgi()) return true;
+                EnsureUpdateAssistantClosed(target);
                 try { process.Kill(); }
                 catch (Exception ex) when (BgiProcessProbe.IsProcessReadError(ex) && BgiProcessProbe.HasExited(process)) { return true; }
                 closedByUpdate = true;
-                await process.WaitForExitAsync(token).WaitAsync(TimeSpan.FromSeconds(15), token)
-                    .ConfigureAwait(false);
+                try
+                {
+                    await process.WaitForExitAsync(token).WaitAsync(TimeSpan.FromSeconds(15), token)
+                        .ConfigureAwait(false);
+                }
+                catch (TimeoutException ex)
+                {
+                    throw new InvalidOperationException("目标账号的 BetterGI PID " + process.Id + " 未在 15 秒内退出。", ex);
+                }
                 return true;
             },
             ConfirmExited = (_, _, _) => Task.FromResult(!stillOwnsSelectedBgi()),
@@ -174,7 +175,6 @@ public static partial class BgiUpdater
         ct.ThrowIfCancellationRequested();
         log(prefix + (!guard.Ok || closedByUpdate || stopSent ? guard.Message : "BGI 已退出，跳过关闭"));
         if (!guard.Ok) throw new InvalidOperationException(guard.Message);
-        await CloseUpdateAssistantAsync(target, RequireTarget, text => log(prefix + text), ct).ConfigureAwait(false);
         if (task is { Specified: false } && !closedByUpdate && !stopSent)
         {
             log(prefix + "记录的 BGI 在关闭前已退出，更新后跳过任务恢复");

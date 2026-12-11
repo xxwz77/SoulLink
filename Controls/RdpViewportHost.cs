@@ -20,8 +20,11 @@ internal sealed class RdpViewportHost : WindowsFormsHost
     internal void UpdateViewportClip()
     {
         // WPF clips visual content, but the child HWND needs its own visible region.
-        if (Handle == IntPtr.Zero || Viewport is not { IsVisible: true } viewport || !IsVisible ||
-            PresentationSource.FromVisual(viewport) == null || !GetWindowRect(Handle, out var native))
+        IntPtr handle = Handle;
+        if (handle == IntPtr.Zero) return;
+
+        if (Viewport is not { IsVisible: true } viewport || !IsVisible ||
+            PresentationSource.FromVisual(viewport) == null || !GetWindowRect(handle, out var native))
             return;
         var topLeft = viewport.PointToScreen(new Point(0, 0));
         var bottomRight = viewport.PointToScreen(new Point(viewport.ActualWidth, viewport.ActualHeight));
@@ -34,13 +37,18 @@ internal sealed class RdpViewportHost : WindowsFormsHost
             ? new PixelRect(0, 0, 0, 0)
             : new PixelRect(visible.Left - native.Left, visible.Top - native.Top,
                 visible.Right - native.Left, visible.Bottom - native.Top);
-        if (_clippedHandle == Handle && _clip == clip) return;
+        ApplyViewportClip(handle, clip);
+    }
+
+    private void ApplyViewportClip(IntPtr handle, PixelRect? clip)
+    {
+        if (_clippedHandle == handle && _clip == clip) return;
         var region = clip is { } rect ? CreateRectRgn(rect.Left, rect.Top, rect.Right, rect.Bottom) : IntPtr.Zero;
         if (clip.HasValue && region == IntPtr.Zero) return;
         var previous = (_clippedHandle, _clip);
-        _clippedHandle = Handle;
+        _clippedHandle = handle;
         _clip = clip;
-        if (SetWindowRgn(Handle, region, true) == 0)
+        if (SetWindowRgn(handle, region, true) == 0)
         {
             (_clippedHandle, _clip) = previous;
             if (region != IntPtr.Zero) DeleteObject(region);

@@ -305,7 +305,7 @@ public sealed partial class RdpConsole
             System.Windows.Input.InputMethod.SetIsInputMethodEnabled(_host, false);
 
             Account = account;
-            _verifiedConnectedLogin = null;
+            SetVerifiedConnectedLogin(null);
             CurrentSessionId = sessionId;
             System.Threading.Interlocked.Increment(ref _connectionGeneration);
             SetStatus("正在连接 FreeRDP …");
@@ -358,7 +358,7 @@ public sealed partial class RdpConsole
                     RdpReconnectSession.Stage.Active, () => ConfigurationMatches()
                         && ReferenceEquals(client, _freeRdp) && client.EffectiveState > 0, lifetime.Token);
                 if (verified.Session == null) return (false, verified.Refusal ?? RdpReconnectSession.Cancelled);
-                _verifiedConnectedLogin = verified.Session;
+                SetVerifiedConnectedLogin(verified.Session);
                 CurrentSessionId = verified.Session.Id;
                 LogReconnectSuccess(account, verified.Session);
             }
@@ -418,7 +418,7 @@ public sealed partial class RdpConsole
         _freeRdp = null;
         _freeRdpInteraction = null;
         _freeRdpHasCodecPreferences = false;
-        _verifiedConnectedLogin = null;
+        SetVerifiedConnectedLogin(null);
         UpdateHotkeyWindows();
         _connectedTarget = null;
         System.Threading.Interlocked.Increment(ref _connectionGeneration);

@@ -29,6 +29,8 @@ namespace SoulLink.Controls
         private FlowNode? _paintFrom;
         private bool _linkClickStarted;
         private readonly Dictionary<string, PlcNodeState> _liveOverrides = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, FlowCanvasNodePresentation.ContactScope> _groupScopes = new(StringComparer.OrdinalIgnoreCase);
+        private FlowCanvasNodePresentation.GroupEvidence? _groupEvidence;
 
         public static readonly DependencyProperty PaintModeProperty =
             DependencyProperty.Register(nameof(PaintMode), typeof(bool), typeof(FlowCanvas),
@@ -189,19 +191,79 @@ namespace SoulLink.Controls
             Unloaded += (_, __) => _statusTimer?.Stop();
         }
 
+        private readonly HashSet<string> _selectedTreeNodes = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _treeRemarks = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, TextBlock> _treeBadges = new(StringComparer.OrdinalIgnoreCase);
+
+        internal void ShowTreeRemarks(IEnumerable<(string Anchor, string Remark)> remarks)
+        {
+            _treeRemarks.Clear();
+            foreach (var (anchor, remark) in remarks) _treeRemarks.TryAdd(anchor, remark);
+            RefreshTreeBadges();
+        }
+
+        private void RefreshTreeBadges()
+        {
+            foreach (var badge in _treeBadges.Values) Children.Remove(badge);
+            _treeBadges.Clear();
+            if (_flow == null) return;
+            foreach (var (anchor, remark) in _treeRemarks)
+            {
+                if (_flow.FindNode(anchor) is not { } node) continue;
+                var title = new TextBlock
+                {
+                    Text = "◈ " + remark, Width = NodeW, FontSize = 10, TextTrimming = TextTrimming.CharacterEllipsis,
+                    Foreground = UiBrush.Get("TextSecondary"), IsHitTestVisible = false
+                };
+                _treeBadges.Add(anchor, title);
+                Children.Add(title);
+                SetLeft(title, node.X);
+                SetTop(title, Math.Max(0, node.Y - 20));
+            }
+        }
+
+        internal void ShowTreeSelection(IEnumerable<string> ids)
+        {
+            _selectedTreeNodes.Clear();
+            _selectedTreeNodes.UnionWith(ids);
+            ApplySelectionVisual();
+        }
+
         public FlowNode? SelectedNode => _selected;
         /// <summary>界面只读预览状态；不进入流程持久化状态，不触发任何动作。</summary>
-        public void SetLiveStates(IReadOnlyDictionary<string, PlcNodeState> states)
+        public void SetLiveStates(IReadOnlyDictionary<string, PlcNodeState> states) =>
+            SetLiveStates(states, _flow == null ? null : FlowCanvasNodePresentation.CaptureScopes(_flow));
+
+        internal void SetLiveStates(IReadOnlyDictionary<string, PlcNodeState> states,
+            IReadOnlyDictionary<string, FlowCanvasNodePresentation.ContactScope>? groupScopes)
         {
             // 先确保节点视图存在（Redraw 会清空 _statusViews 并重建）
             if (_statusViews.Count == 0 && _flow != null) Redraw();
             // ★ 覆盖值必须在 Redraw 之后再填：Redraw 会重建视图，
             //   先填会被重建过程绕开，表现为灯永远停留在默认颜色。
             _liveOverrides.Clear();
-            foreach (var kv in states) _liveOverrides[kv.Key] = new PlcNodeState
-            { Value=kv.Value.Value, Input=kv.Value.Input, Output=kv.Value.Output, Available=kv.Value.Available };
+            _groupScopes.Clear();
+            foreach (var kv in states)
+            {
+                _liveOverrides[kv.Key] = new PlcNodeState
+                { Value=kv.Value.Value, Input=kv.Value.Input, Output=kv.Value.Output, Available=kv.Value.Available };
+            }
+            if (groupScopes != null)
+                foreach (var scope in groupScopes) _groupScopes[scope.Key] = scope.Value;
             RefreshLive(this, EventArgs.Empty);
         }
+        internal void SetGroupEvidence(FlowCanvasNodePresentation.GroupEvidence? evidence) => _groupEvidence = evidence;
+
+        private bool TryLiveForPresentation(FlowNode node, out PlcNodeState state)
+        {
+            bool present = TryLive(node.Id, out state);
+            return present && (!FlowCanvasNodePresentation.IsGroupCondition(node)
+                || _groupScopes.GetValueOrDefault(node.Id) == FlowCanvasNodePresentation.Scope(node, _flow?.AccountId ?? ""));
+        }
+
+        private FlowCanvasNodePresentation.NodeText? Details(FlowNode node, PlcNodeState? state) =>
+            FlowCanvasNodePresentation.Describe(node, _flow?.AccountId ?? "", state, _groupEvidence, Environment.TickCount64);
+
         private bool TryLive(string id, out PlcNodeState state)
         {
             if (_liveOverrides.TryGetValue(id, out state!)) return true;
@@ -216,9 +278,14 @@ namespace SoulLink.Controls
             {
                 Width = DefaultWidth;
                 Height = DefaultHeight;
+                _treeRemarks.Clear();
+                _selectedTreeNodes.Clear();
             }
             CancelLink();
             _paintFrom = null;
+            _liveOverrides.Clear();
+            _groupScopes.Clear();
+            _groupEvidence = null;
             _flow = flow;
             _selected = null;
             Redraw();
@@ -307,6 +374,7 @@ namespace SoulLink.Controls
             }
             foreach (var e in _flow.Edges) DrawEdge(e);
             foreach (var n in _flow.Nodes) DrawNode(n);
+            RefreshTreeBadges();
             if (_link != null) Children.Add(_link.Preview);
             if (_hintBubble != null && _paintHint.Length > 0) { Children.Add(_hintBubble); }
             ApplySelectionVisual();
@@ -331,7 +399,10 @@ namespace SoulLink.Controls
             string accent = AccentResource(n.Kind);
 
             // 亮 = 本触点当前成立；是否导通还由上方导线单独表达。
-            bool lit = n.IsContact && TryLive(n.Id, out var live) && live.Value;
+            bool known = TryLiveForPresentation(n, out var live);
+            bool groupCondition = FlowCanvasNodePresentation.IsGroupCondition(n);
+            bool lit = n.IsContact && known && live.Value && (!groupCondition || live.Available);
+            var details = Details(n, known ? live : null);
             if (lit) accent = "MintBrush";
 
             var glow = new System.Windows.Media.Effects.DropShadowEffect
@@ -377,13 +448,20 @@ namespace SoulLink.Controls
             { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(9, 0, 10, 0) };
             textStack.Children.Add(new TextBlock
             {
-                Text = n.Title,
+                Text = details?.Title ?? n.Title,
                 FontSize = 12.5, FontWeight = FontWeights.SemiBold,
                 Foreground = UiBrush.Get("TextPrimary"),
                 TextTrimming = TextTrimming.CharacterEllipsis
             });
             string summary = SummaryOf(n);
-            if (n.IsContact) summary = (lit ? "● 满足 · " : "○ 不满足 · ") + summary;
+            if (details is { } nodeDetails)
+            {
+                summary = nodeDetails.Summary;
+                border.ToolTip = new TextBlock { Text = nodeDetails.Detail, TextWrapping = TextWrapping.Wrap, MaxWidth = 400 };
+                System.Windows.Automation.AutomationProperties.SetName(border, nodeDetails.Title);
+                System.Windows.Automation.AutomationProperties.SetHelpText(border, nodeDetails.Detail);
+            }
+            else if (n.IsContact) summary = (lit ? "● 满足 · " : "○ 不满足 · ") + summary;
 
             var statusView = new TextBlock
             {
@@ -489,14 +567,8 @@ namespace SoulLink.Controls
                     return Trunc(n.Get("pattern"), 18);
                 case FlowNodeType.ActRunAction:
                     return "动作：" + Trunc(n.Get("actionId"), 12);
-                case FlowNodeType.ActStartOneDragon:
-                    return n.Get("name").Length > 0 ? n.Get("name") : "页面选定的一条龙";
-                case FlowNodeType.ActStartGroups:
-                    return Trunc(n.Get("groups"), 20);
                 case FlowNodeType.ActDelay:
                     return "等待 " + n.GetInt("seconds", 10) + " 秒";
-                case FlowNodeType.ActStartBgi:
-                    return Trunc(n.Get("args"), 20);
                 case FlowNodeType.CondBgiRunning:
                 case FlowNodeType.CondGenshinRunning:
                     return n.GetBool("expect", true) ? "期望：在运行" : "期望：未运行";
@@ -733,6 +805,11 @@ namespace SoulLink.Controls
                 SetLeft(box, x);
                 SetTop(box, y);
             }
+            if (_treeBadges.TryGetValue(node.Id, out var badge))
+            {
+                SetLeft(badge, x);
+                SetTop(badge, Math.Max(0, y - 20));
+            }
             if (_inputPorts.TryGetValue(node.Id, out var input))
             {
                 SetLeft(input, x + NodeW / 2 - 6);
@@ -931,10 +1008,19 @@ namespace SoulLink.Controls
             foreach (var kv in _statusViews)
             {
                 var node = _flow.FindNode(kv.Key); if (node == null) continue;
-                bool lit = TryLive(node.Id, out var state) && state.Value;
-                bool unknown = node.IsContact && !state.Available;
-                string text = node.IsContact ? (unknown ? "⚠ 数据不可用 · " : lit ? "● 满足 · " : "○ 不满足 · ") + SummaryOf(node) : SummaryOf(node);
-                kv.Value.Status.Text = text;
+                bool present = TryLiveForPresentation(node, out var state);
+                bool groupCondition = FlowCanvasNodePresentation.IsGroupCondition(node);
+                bool lit = present && state.Value && (!groupCondition || state.Available);
+                bool unknown = node.IsContact && (!state.Available || (groupCondition && !present));
+                var details = Details(node, present ? state : null);
+                if (details is { } nodeDetails && kv.Value.Box.ToolTip is TextBlock tip && tip.Text != nodeDetails.Detail)
+                {
+                    tip.Text = nodeDetails.Detail;
+                    System.Windows.Automation.AutomationProperties.SetHelpText(kv.Value.Box, nodeDetails.Detail);
+                }
+                kv.Value.Status.Text = details?.Summary ?? (node.IsContact
+                    ? (unknown ? "⚠ 数据不可用 · " : lit ? "● 满足 · " : "○ 不满足 · ") + SummaryOf(node)
+                    : SummaryOf(node));
                 kv.Value.Status.Foreground = unknown ? UiBrush.Get("AmberBrush") : lit ? UiBrush.Get("MintBrush") : UiBrush.Get("TextSecondary");
                 kv.Value.Box.BorderBrush = UiBrush.Get(unknown ? "AmberBrush" : lit ? "MintBrush" : AccentResource(node.Kind));
                 if (kv.Value.Out != null) kv.Value.Out.Fill = state?.Output == true ? UiBrush.Get("MintBrush") : UiBrush.Get("TextSecondary");
@@ -1056,7 +1142,8 @@ namespace SoulLink.Controls
                 if (node == null) continue;
 
                 string accent = AccentResource(node.Kind);
-                if (_flow != null && node.IsContact && TryLive(node.Id, out var state) && state.Value)
+                if (_flow != null && node.IsContact && TryLiveForPresentation(node, out var state) && state.Value
+                    && (!FlowCanvasNodePresentation.IsGroupCondition(node) || state.Available))
                     accent = "MintBrush";
 
                 kv.Value.BorderBrush = isTarget ? UiBrush.Get("DesktopAccent") : UiBrush.Get(accent, 0xAA);
@@ -1082,8 +1169,9 @@ namespace SoulLink.Controls
             foreach (var kv in _nodeViews)
             {
                 bool sel = _selected != null && kv.Key == _selected.Id;
-                kv.Value.BorderThickness = new Thickness(sel ? 2.5 : 1.5);
-                kv.Value.Opacity = sel ? 1.0 : 0.94;
+                bool tree = _selectedTreeNodes.Contains(kv.Key);
+                kv.Value.BorderThickness = new Thickness(sel ? 3 : tree ? 2.5 : 1.5);
+                kv.Value.Opacity = sel || tree ? 1.0 : 0.94;
             }
             HighlightPaintSource();
         }

@@ -91,6 +91,7 @@ namespace SoulLink.Relay
         private const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
         private const uint MOUSEEVENTF_WHEEL = 0x0800;
         private const uint MOUSEEVENTF_HWHEEL = 0x01000;
+        private const uint MOUSEEVENTF_MOVE_NOCOALESCE = 0x2000;
         private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
         private const uint MOUSEEVENTF_XDOWN = 0x0080;
         private const uint MOUSEEVENTF_XUP = 0x0100;
@@ -173,6 +174,12 @@ namespace SoulLink.Relay
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint SendInput(uint nInputs, KEYINPUT[] pInputs, int cbSize);
 
+        [DllImport("user32.dll", EntryPoint = "SendInput", SetLastError = true)]
+        private static extern uint SendSingleInput(uint nInputs, in KEYINPUT input, int cbSize);
+
+        private static readonly int InputSize = Marshal.SizeOf<KEYINPUT>();
+        private static readonly Response RelativeMoveSent = new() { Ok = true };
+        private const uint INPUT_MOUSE = 0;
         private const uint INPUT_KEYBOARD = 1;
         private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;   // ★ FIX-KEYBOARD-TOGGLE-SYNC：扩展键（E0 前缀）
         private const uint KEYEVENTF_KEYUP = 0x0002;
@@ -1229,6 +1236,19 @@ namespace SoulLink.Relay
                 // 相对位移：转游戏视角（游戏读 Raw Input，只有这个有用）
                 case "moverel":
                     {
+                        // The desktop free-look pipe is one-way. Preserve each injected movement
+                        // notification for clients which consume WM_MOUSEMOVE, and skip cursor readback.
+                        if (req.NoReply && !req.WebInput)
+                        {
+                            var movement = new KEYINPUT
+                            {
+                                type = INPUT_MOUSE,
+                                u = new INPUTUNION { mi = new MOUSEINPUT
+                                    { dx = req.Dx, dy = req.Dy, dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE } }
+                            };
+                            return SendSingleInput(1, in movement, InputSize) == 1
+                                ? RelativeMoveSent : Fail("相对移动未注入");
+                        }
                         // ★ 原注释「大位移一次性给会被系统截断」经查证**不成立**：
                         //   MOUSEINPUT.dx/dy 是 LONG（32 位带符号），微软文档没有
                         //   任何"超过 N 像素被截断"的说明。文档明确的副作用只有

@@ -10,7 +10,8 @@ namespace SoulLink.Services;
 /// Identifies a public BetterGI task from ordered lifecycle events from its official loggers.
 /// Each named child in a one-dragon run requires a one-dragon dispatch followed by its group start.
 /// </summary>
-internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, DateTime now, bool hasBeginning)
+internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, DateTime now, bool hasBeginning,
+    BgiActiveTaskKind? expectedKind = null, string expectedName = "", string? completionGroup = null)
 {
     private const string LegacyDragonLogger = "BetterGenshinImpact.ViewModel.Pages.OneDragonFlowViewModel";
     private const string DragonLogger = "BetterGenshinImpact.GameTask.OneDragon.OneDragonTask";
@@ -33,6 +34,11 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
     private bool _sequenceRunnerObserved, _sequenceHasSeenGroup;
     private DateTime _childDispatchAt;
     private bool _running, _standaloneKnown = hasBeginning;
+    private string _logger = "", _lastFile = "", _startedGroup = "";
+    private bool _current, _groupExecuted, _dragonExecuted, _dragonFailed;
+    private DateTime _at;
+
+    internal DateTime? CompletedAt { get; private set; }
 
     internal BgiActiveTask? ActiveTask
     {
@@ -49,34 +55,37 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
 
     internal void Read(BgiLogBatch batch, string path, long offset)
     {
-        string logger = "";
-        bool current = false;
-        DateTime at = default;
         string file = Path.GetFileName(path);
+        if (file != _lastFile)
+        {
+            _lastFile = file;
+            _logger = "";
+            _current = false;
+        }
         foreach (var line in batch.Lines)
         {
             string text = line.Text;
             string? message = text;
             if (line.Timestamp is { Success: true } stamp)
             {
-                current = batch.TryWallTime(stamp, out at)
-                    && at.ToUniversalTime() >= processStartUtc && at <= now.AddSeconds(2);
+                _current = batch.TryWallTime(stamp, out _at)
+                    && _at.ToUniversalTime() >= processStartUtc && _at <= (expectedKind == null ? now : batch.Now).AddSeconds(2);
                 var header = text.AsSpan(stamp.Length).Trim();
                 if (header.StartsWith("[", StringComparison.Ordinal))
                 {
                     var scope = Scope.Match(header.ToString());
-                    current &= scope.Success && int.TryParse(scope.Groups["pid"].ValueSpan, out int pid) && pid == processId;
+                    _current &= scope.Success && int.TryParse(scope.Groups["pid"].ValueSpan, out int pid) && pid == processId;
                     header = scope.Success ? header[scope.Length..] : ReadOnlySpan<char>.Empty;
                 }
 
                 // BGI files use a logger header followed by a message. Accept inline bodies with the same trusted logger.
                 int separator = header.IndexOfAny(' ', '\t');
-                logger = separator < 0 ? header.ToString() : header[..separator].ToString();
+                _logger = separator < 0 ? header.ToString() : header[..separator].ToString();
                 message = separator < 0 ? null : header[(separator + 1)..].Trim().ToString();
             }
 
-            if (current && !string.IsNullOrWhiteSpace(message))
-                Observe(logger, message.Trim(), line, file, offset, at);
+            if (_current && !string.IsNullOrWhiteSpace(message))
+                Observe(_logger, message.Trim(), line, file, offset, _at);
             offset += Encoding.UTF8.GetByteCount(line.Raw) + 1;
         }
     }
@@ -90,6 +99,8 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
             {
                 ClearGroup();
                 _dragon = message[(DragonConfig.Length + 1)..].Trim().Trim('"');
+                _dragonExecuted = _dragonFailed = false;
+                ClearStartedGroup();
                 _dragonId = MakeId(file, offset);
                 _standaloneKnown = false;
                 ClearSequence();
@@ -97,6 +108,7 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
             else if (message is "一条龙和配置组任务结束" or "一条龙在启动阶段被取消" or "任务被取消，退出执行"
                 or "没有配置,退出执行!" or "没有配置组任务,退出执行!")
             {
+                if (message == "一条龙和配置组任务结束") FinishDragon(at);
                 ClearDragon();
             }
             else if (message.StartsWith("配置组任务执行", StringComparison.Ordinal) && GroupDispatch.IsMatch(message))
@@ -108,10 +120,14 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
             else if (message.StartsWith("一条龙任务执行", StringComparison.Ordinal)
                 || message.StartsWith("执行配置组任务时失败", StringComparison.Ordinal))
             {
+                if (message.StartsWith("执行配置组任务时失败", StringComparison.Ordinal)) _dragonFailed = true;
+                else if (_dragon.Length > 0) _dragonExecuted = true;
                 ClearGroup();
                 if (message.StartsWith("一条龙任务执行", StringComparison.Ordinal) && _dragon.Length == 0)
                     _standaloneKnown = false;
             }
+            else if (message.StartsWith("一条龙执行失败", StringComparison.Ordinal) ||
+                message.StartsWith("一条龙前置动作未成功", StringComparison.Ordinal)) _dragonFailed = true;
             return;
         }
 
@@ -136,13 +152,22 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
             if (runnerMessage == "任务启动！")
             {
                 _running = _group.Length > 0;
+                if (_running) _groupExecuted = true;
                 if (_groupSequence != null && !_sequenceHasSeenGroup) _sequenceRunnerObserved = true;
             }
             else if (runnerMessage == "一条龙任务结束")
+            {
+                FinishDragon(at);
                 ClearDragon();
+            }
             else if (runnerMessage == "任务结束" || message.StartsWith("任务中断", StringComparison.Ordinal)
                 || message.StartsWith("任务启动失败", StringComparison.Ordinal))
             {
+                if (runnerMessage != "任务结束")
+                {
+                    _dragonFailed = true;
+                    ClearStartedGroup();
+                }
                 ClearGroup();
                 if (_sequenceRunnerObserved && _groupSequence?.Contains(',') != true) ClearSequence();
             }
@@ -152,6 +177,8 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
         if (logger != ScriptLogger) return;
         if (message.StartsWith("取消执行配置组", StringComparison.Ordinal))
         {
+            _dragonFailed = true;
+            ClearStartedGroup();
             ClearGroup();
             return;
         }
@@ -159,6 +186,7 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
         {
             if (group.Kind == BgiGroupEventKind.Start && BgiLogParser.ValidGroupName(group.Name))
             {
+                ClearStartedGroup();
                 if (_groupSequence != null) _sequenceHasSeenGroup = true;
                 // This short lived dispatch is consumed by exactly one ScriptService group start.
                 bool valid = _dragon.Length > 0
@@ -170,12 +198,30 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
                 {
                     _group = group.Name;
                     _groupId = MakeId(file, offset);
+                    _startedGroup = group.Name;
                 }
             }
             else if (group.Kind == BgiGroupEventKind.Cancel
                 || (group.Kind != BgiGroupEventKind.Start && group.Name.Equals(_group, StringComparison.Ordinal)))
             {
                 ClearGroup();
+            }
+            if (group.Kind == BgiGroupEventKind.Finish && group.Name == _startedGroup && _groupExecuted)
+            {
+                if (expectedKind == BgiActiveTaskKind.Group && _dragon.Length == 0 && group.Name == expectedName)
+                    CompletedAt ??= at;
+                else if (_dragon.Length != 0)
+                {
+                    _dragonExecuted = true;
+                    if (expectedKind == BgiActiveTaskKind.OneDragon && _dragon == expectedName &&
+                        !_dragonFailed && group.Name == completionGroup) CompletedAt ??= at;
+                }
+                ClearStartedGroup();
+            }
+            else if (group.Kind is BgiGroupEventKind.Fail or BgiGroupEventKind.Cancel or BgiGroupEventKind.Interrupt)
+            {
+                _dragonFailed = true;
+                ClearStartedGroup();
             }
             return;
         }
@@ -184,6 +230,7 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
         if (message.StartsWith("→ 开始执行", StringComparison.Ordinal) && ScriptStart.Match(message) is { Success: true } script)
         {
             _running = true;
+            _groupExecuted = true;
             _script = script.Groups["name"].Value.Trim().Trim('"');
         }
         else if (message.StartsWith("→ 脚本执行结束", StringComparison.Ordinal))
@@ -202,9 +249,22 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
     private void ClearDragon()
     {
         ClearGroup();
+        ClearStartedGroup();
         _dragon = _dragonId = "";
         ClearSequence();
         _standaloneKnown = true;
+    }
+
+    private void ClearStartedGroup()
+    {
+        _startedGroup = "";
+        _groupExecuted = false;
+    }
+
+    private void FinishDragon(DateTime at)
+    {
+        if (completionGroup == null && expectedKind == BgiActiveTaskKind.OneDragon && _dragon == expectedName && _dragonExecuted && !_dragonFailed)
+            CompletedAt ??= at;
     }
 
     private void ClearSequence()

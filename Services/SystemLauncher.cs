@@ -193,9 +193,10 @@ namespace SoulLink.Services
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, SemaphoreSlim> RoleLaunchGates = new();
 
         internal static Task<Result> LaunchRoleBgiAsync(int sessionId, string ownerSid, string exe, string arguments,
-            string directory, bool closeGame, int waitSeconds, Func<bool> authorized, CancellationToken ct)
+            string directory, bool closeGame, int waitSeconds, Func<bool> authorized, CancellationToken ct,
+            Func<Func<bool>, bool>? prepareAfterStop = null)
             => LaunchRoleBgiAsync(sessionId, ownerSid, exe, arguments, directory, closeGame, waitSeconds, authorized, ct,
-                replaceExisting: BgiTaskArguments.StartsTask(arguments));
+                replaceExisting: BgiTaskArguments.StartsTask(arguments), prepareAfterStop);
 
         internal static Task<Result> RestartRoleBgiAsync(int sessionId, string ownerSid, string exe, string arguments,
             string directory, bool closeGame, int waitSeconds, Func<bool> authorized, CancellationToken ct)
@@ -203,11 +204,12 @@ namespace SoulLink.Services
                 replaceExisting: true);
 
         private static Task<Result> LaunchRoleBgiAsync(int sessionId, string ownerSid, string exe, string arguments,
-            string directory, bool closeGame, int waitSeconds, Func<bool> authorized, CancellationToken ct, bool replaceExisting)
+            string directory, bool closeGame, int waitSeconds, Func<bool> authorized, CancellationToken ct, bool replaceExisting,
+            Func<Func<bool>, bool>? prepareAfterStop = null)
         {
             if (string.IsNullOrEmpty(ownerSid) || PrepareRoleBgi(sessionId, ownerSid, exe, arguments, directory) is not { } request)
                 return Task.FromResult(Result.Fail("角色会话或 BetterGI 路径无效。"));
-            return RunRoleBgiAsync(request, authorized, ct, replaceExisting, closeGame && replaceExisting, waitSeconds);
+            return RunRoleBgiAsync(request, authorized, ct, replaceExisting, closeGame && replaceExisting, waitSeconds, prepareAfterStop);
         }
 
         private static SoulLink.Relay.SessionExplorer.BgiRequest? PrepareRoleBgi(int sessionId, string ownerSid,
@@ -218,7 +220,8 @@ namespace SoulLink.Services
                 : null;
 
         private static async Task<Result> RunRoleBgiAsync(SoulLink.Relay.SessionExplorer.BgiRequest request,
-            Func<bool> authorized, CancellationToken ct, bool replaceExisting, bool closeGame = false, int waitSeconds = 0)
+            Func<bool> authorized, CancellationToken ct, bool replaceExisting, bool closeGame = false, int waitSeconds = 0,
+            Func<Func<bool>, bool>? prepareAfterStop = null)
         {
             var binding = request.Session;
             var gate = RoleLaunchGates.GetOrAdd(binding.SessionId, static _ => new SemaphoreSlim(1, 1));
@@ -247,6 +250,8 @@ namespace SoulLink.Services
                 var guard = await BgiTaskPreparer.PrepareAsync(binding.SessionId, request.Exe, replaceExisting, closeGame, waitSeconds, ct, Current).ConfigureAwait(false);
                 if (!guard.Ok) return Result.Fail(guard.Message);
                 await App.PrepareRdpForBgiAsync(binding, Current, ct).ConfigureAwait(false);
+                if (prepareAfterStop != null && (!replaceExisting || !Current() || !prepareAfterStop(Current)))
+                    return Result.Fail("无法确认写入本次 BetterGI 任务配置，未启动任务。");
                 var reply = await relay.SendAsync(new { Cmd = command, RoleBgi = request with
                     { CheckOnly = false, ExistingPid = existing?.Pid ?? 0 } },
                     25000, ct, Current).ConfigureAwait(false);

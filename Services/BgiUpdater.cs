@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -87,7 +88,7 @@ namespace SoulLink.Services
         internal static async Task<List<UpdateResult>> UpdateBatchAsync(
             List<Target> targets, string archivePath, bool backupUser,
             Action<string> log, bool requireBetterGiExe, bool closeProcesses,
-            IProgress<Progress>? progress = null, CancellationToken ct = default)
+            IProgress<Progress>? progress = null, CancellationToken ct = default, string? attempt = null)
         {
             var results = new Dictionary<string, UpdateResult>();
             foreach (var t in targets)
@@ -95,9 +96,14 @@ namespace SoulLink.Services
 
             UpdateResult R(string user) => results[user];
 
-            void Log(string s) => log(s);
+            void Log(string s)
+            {
+                ApplicationLog.Write("BGI", attempt == null ? s : $"更新 {attempt} · {s}");
+                log(s);
+            }
 
             string? tempDir = null;
+            var installations = new ConcurrentDictionary<Target, UpdateInstallation>();
             bool hasAfterUpdateAction = targets.Any(t => t.AfterUpdate.StartsTask);
             var totalSw = Stopwatch.StartNew();
             async Task<string> StagePackageAsync()
@@ -137,12 +143,13 @@ namespace SoulLink.Services
                 {
                     try
                     {
-                        t.RequireAccess?.Invoke();
                         if (duplicatePaths.Contains(UpdateDirectory(t)))
                             throw new InvalidOperationException("多个所选账号使用同一个 BGI 路径");
+                        var installation = await Task.Run(() => LockUpdateInstallation(t, ct), ct).ConfigureAwait(false);
+                        installations[t] = installation;
                         if (closeProcesses || t.AfterUpdate.StartsTask)
-                            return await Task.Run(() => PrepareUpdateTaskAsync(t, Log, ct), ct).ConfigureAwait(false);
-                        await Task.Run(() => EnsureUpdateTargetsClosed([t]), ct).ConfigureAwait(false);
+                            return await Task.Run(() => PrepareUpdateTaskAsync(t, installation, Log, ct), ct).ConfigureAwait(false);
+                        await Task.Run(() => EnsureInstallationClosed(t, installation, Log, ct), ct).ConfigureAwait(false);
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
@@ -167,14 +174,25 @@ namespace SoulLink.Services
 
                     await Task.WhenAll(readyTargets.Select(async t =>
                     {
-                        string bgiDir = Path.GetDirectoryName(t.BgiExePath) ?? "";
-                        string userDir = Path.Combine(bgiDir, "User");
+                        var installation = installations[t];
+                        string userDir = Path.Combine(installation.Directory, "User");
                         if (!Directory.Exists(userDir))
                         {
                             Log("│ [" + t.UserName + "] 没有 User 目录，跳过");
                             return;
                         }
 
+                        try
+                        {
+                            installation.RequireCurrent(t, ct);
+                            BgiEditorRuntime.CheckLocalPath(userDir);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            Fail(R(t.UserName), ex.Message).PreparationFailed = true;
+                            Log("│ [" + t.UserName + "] ✕ " + ex.Message);
+                            return;
+                        }
                         Log("│ [" + t.UserName + "] 备份中…");
                         string bak = await BackupUserDirAsync(t.UserName, userDir, ct)
                                            .ConfigureAwait(false);
@@ -185,6 +203,8 @@ namespace SoulLink.Services
                     })).ConfigureAwait(false);
 
                     Log("│ ② 耗时 " + Sec(sw) + " 秒");
+                    readyTargets.RemoveAll(t => R(t.UserName).PreparationFailed);
+                    if (readyTargets.Count == 0) return results.Values.ToList();
                 }
 
                 ct.ThrowIfCancellationRequested();
@@ -199,15 +219,7 @@ namespace SoulLink.Services
                 await Task.WhenAll(readyTargets.Select(async t =>
                 {
                     var r = R(t.UserName);
-                    string bgiDir = Path.GetDirectoryName(t.BgiExePath) ?? "";
-
-                    if (bgiDir.Length == 0 || !Directory.Exists(bgiDir))
-                    {
-                        r.Ok = false;
-                        r.Message = t.UserName + " BGI 目录不存在";
-                        Log("│ [" + t.UserName + "] ✕ " + r.Message);
-                        return;
-                    }
+                    var installation = installations[t];
 
                     Log("│ [" + t.UserName + "] 复制中…");
 
@@ -216,11 +228,12 @@ namespace SoulLink.Services
                     {
                         n = await Task.Run(() =>
                         {
-                            t.RequireAccess?.Invoke();
+                            EnsureInstallationClosed(t, installation, Log, ct);
                             t.BeginCommit?.Invoke();
-                            EnsureUpdateTargetsClosed([t]);
-                            return CopyDirOverwrite(contentRoot, bgiDir,
-                                t.BeginCommit == null ? ct : CancellationToken.None);
+                            var copyToken = t.BeginCommit == null ? ct : CancellationToken.None;
+                            return CopyDirOverwrite(contentRoot, installation.Directory, copyToken,
+                                () => EnsureInstallationClosed(t, installation, Log, copyToken),
+                                text => Log("│ [" + t.UserName + "] " + text));
                         }, ct).ConfigureAwait(false);
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
@@ -232,7 +245,7 @@ namespace SoulLink.Services
 
                     // 记录版本
                     string ver = "";
-                    try { ver = FileVersion(t.BgiExePath); } catch { }
+                    try { ver = FileVersion(installation.Target.Exe); } catch { }
 
                     r.Ok = true;
                     r.Message = t.UserName + " 更新成功（" + n + " 个文件）"
@@ -252,8 +265,9 @@ namespace SoulLink.Services
                 await Task.WhenAll(readyTargets.Select(async t =>
                 {
                     if (!R(t.UserName).Ok || !captured.TryGetValue(t.UserName, out var task)) return;
-                    try { t.RequireAccess?.Invoke(); }
-                    catch (InvalidOperationException)
+                    try { installations[t].RequireCurrent(t, ct); }
+                    catch (Exception ex) when (ex is InvalidOperationException or EditorFault or IOException
+                        or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
                     {
                         Log("│ [" + t.UserName + "] 更新目标或权限已变更，已跳过启动任务");
                         return;
@@ -278,6 +292,7 @@ namespace SoulLink.Services
             }
             finally
             {
+                foreach (var installation in installations.Values) installation.Dispose();
                 // ── ④ 清理临时目录 ──
                 if (tempDir != null && Directory.Exists(tempDir))
                 {
@@ -290,48 +305,22 @@ namespace SoulLink.Services
             return results.Values.ToList();
         }
 
-        internal static void EnsureUpdateTargetsClosed(List<Target> targets)
+        private static void EnsureInstallationClosed(Target update, UpdateInstallation installation,
+            Action<string> log, CancellationToken ct)
         {
-            var processes = Process.GetProcessesByName(BgiProcessName);
-            try
+            void RequireClosed()
             {
-                foreach (var process in processes)
-                {
-                    string? image;
-                    try
-                    {
-                        if (!BgiProcessProbe.TryRead(process, BgiProcessProbe.ReadImage, out image)) continue;
-                    }
-                    catch (Exception ex) when (BgiProcessProbe.IsProcessReadError(ex))
-                    {
-                        throw new InvalidOperationException("无法确认一个正在运行的 BGI 使用哪个目录，请关闭该实例后重试。", ex);
-                    }
-                    if (string.IsNullOrEmpty(image))
-                        throw new InvalidOperationException("无法确认一个正在运行的 BGI 使用哪个目录，请关闭该实例后重试。");
-                    var target = targets.FirstOrDefault(candidate => string.Equals(
-                        Path.GetFullPath(candidate.BgiExePath), Path.GetFullPath(image), StringComparison.OrdinalIgnoreCase));
-                    if (target != null)
-                        throw new InvalidOperationException(target.UserName + " 对应的 BGI 正在运行，请退出该实例后重试。");
-                }
+                installation.RequireCurrent(update, ct);
+                EnsureUpdateAssistantClosed(installation.Target);
+                using var process = InspectUpdateBgi(installation.Target);
+                if (process != null)
+                    throw new InvalidOperationException("目标 BetterGI 仍在运行，请退出该实例后重试。");
             }
-            finally
+            RequireClosed();
+            RetryUpdateSharing(() =>
             {
-                foreach (var process in processes) process.Dispose();
-            }
-
-            foreach (var target in targets)
-            {
-                try
-                {
-                    // Also check sharing so aliases of the same executable cannot bypass the process check.
-                    BgiEditorRuntime.CheckLocalPath(target.BgiExePath);
-                    using var executable = File.OpenHandle(target.BgiExePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-                }
-                catch (IOException ex)
-                {
-                    throw new InvalidOperationException(target.UserName + " 的 BGI 程序文件正在使用或已不可用。", ex);
-                }
-            }
+                using var executable = File.OpenHandle(installation.Target.Exe, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            }, RequireClosed, text => log("│ [" + update.UserName + "] " + text), "BetterGI.exe", ct);
         }
 
         /// <summary>读 exe 的版本号。</summary>
@@ -519,7 +508,8 @@ namespace SoulLink.Services
         }
 
         /// <summary>把源目录内容覆盖复制到目标目录（保持结构）。返回复制数。</summary>
-        private static int CopyDirOverwrite(string src, string dst, CancellationToken ct)
+        private static int CopyDirOverwrite(string src, string dst, CancellationToken ct,
+            Action recheck, Action<string> log)
         {
             int n = 0;
             var stack = new Stack<(string s, string d)>();
@@ -530,12 +520,39 @@ namespace SoulLink.Services
                 ct.ThrowIfCancellationRequested();
                 var (s, d) = stack.Pop();
 
+                RequireUnlinkedUpdateEntry(s);
+                RequireUnlinkedUpdateEntry(d);
                 Directory.CreateDirectory(d);
+                BgiEditorRuntime.CheckLocalPath(d);
 
                 foreach (var f in Directory.GetFiles(s))
                 {
                     ct.ThrowIfCancellationRequested();
-                    File.Copy(f, Path.Combine(d, Path.GetFileName(f)), overwrite: true);
+                    RequireUnlinkedUpdateEntry(f);
+                    string destination = Path.Combine(d, Path.GetFileName(f));
+                    string relative = Path.GetRelativePath(dst, destination);
+                    string incoming = Path.Combine(d, ".soullink-bgi-" + Guid.NewGuid().ToString("N") + ".tmp");
+                    try
+                    {
+                        File.Copy(f, incoming);
+                        RetryUpdateSharing(() =>
+                        {
+                            RequireUnlinkedUpdateEntry(d);
+                            RequireUnlinkedUpdateEntry(destination);
+                            if (File.Exists(destination)) File.Replace(incoming, destination, null);
+                            else File.Move(incoming, destination);
+                        }, recheck, log, relative, ct);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        throw new IOException("覆盖 " + relative + " 失败：" + ex.Message, ex);
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(incoming)) File.Delete(incoming); }
+                        catch (IOException) { log("无法清理覆盖临时文件：" + relative); }
+                        catch (UnauthorizedAccessException) { log("无法清理覆盖临时文件：" + relative); }
+                    }
                     n++;
                 }
 
@@ -544,6 +561,34 @@ namespace SoulLink.Services
             }
 
             return n;
+        }
+
+        private static void RequireUnlinkedUpdateEntry(string path)
+        {
+            try
+            {
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("更新目录或文件含有重解析点，无法安全覆盖。");
+            }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+        }
+
+        private static void RetryUpdateSharing(Action apply, Action recheck, Action<string> log,
+            string file, CancellationToken ct)
+        {
+            const int retries = 3;
+            for (int attempt = 0; ; attempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+                try { apply(); return; }
+                catch (IOException ex) when (attempt < retries && (ex.HResult & 0xffff) is 32 or 33 or 1224)
+                {
+                    log(file + " 仍被占用，准备重试（" + (attempt + 1) + "/" + retries + "）。");
+                    if (ct.WaitHandle.WaitOne(150 << attempt)) ct.ThrowIfCancellationRequested();
+                    recheck();
+                }
+            }
         }
 
 

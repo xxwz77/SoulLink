@@ -182,7 +182,7 @@ internal static class BgiQueueControl
             string prefix = accepted.Count > 0 ? $"已接收 {accepted.Count} 项。剩余任务：" : "";
             string error = unknown ? "未能确认 BetterGI 是否接收，请先检查任务状态再重试"
                 : ex is OperationCanceledException ? "茶包版队列连接或查询超时" : ex.Message;
-            return (new(false, prefix + error), lease);
+            return (new(false, prefix + error, OutcomeUnknown: unknown), lease);
         }
     }
 
@@ -255,9 +255,9 @@ internal static class BgiQueueControl
                 StartedByHotkey: new(handle, confirmedStopVersion));
         }
         catch (Rejected ex) { return new(false, "旧任务已停止，新任务未启动：" + ex.Message); }
-        catch (Exception ex) when (ex is IOException or OperationCanceledException or JsonException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or OperationCanceledException or JsonException)
         {
-            return new(false, "旧任务已停止，未确认 BetterGI 是否接收新任务，请先查看任务状态");
+            return new(false, "旧任务已停止，未确认 BetterGI 是否接收新任务，请先查看任务状态", OutcomeUnknown: true);
         }
     }
 
@@ -541,7 +541,10 @@ internal static class BgiQueueControl
         var reply = await BgiQueuePipe.ReadAsync<JsonElement>(pipe, deadline.Token).ConfigureAwait(false);
         if (Text(reply, "operation") != "response" || !Guid.TryParse(Text(reply, "requestId"), out Guid received) || received != id)
             throw new InvalidDataException("BetterGI 返回了不匹配的请求回执");
-        if (!True(reply, "success"))
+        var success = Get(reply, "success").ValueKind;
+        if (success is not (JsonValueKind.True or JsonValueKind.False))
+            throw new InvalidDataException("BetterGI 返回了缺少结果标记的请求回执");
+        if (success == JsonValueKind.False)
             throw new Rejected(Text(reply, "errorMessage") ?? Text(reply, "errorCode") ?? "BetterGI 拒绝了请求",
                 Text(reply, "errorCode"));
         return Get(reply, "data");

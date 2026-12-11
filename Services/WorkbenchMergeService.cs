@@ -35,6 +35,13 @@ internal static class WorkbenchMergeService
                 throw new InvalidOperationException($"「{source.DisplayName}」存在重复的模块编号。");
             var mappedIds = source.Nodes.ToDictionary(node => node.Id, node => CombinedId(merged.Id, source.Id, node.Id),
                 StringComparer.OrdinalIgnoreCase);
+            foreach (var tree in source.EditorTrees ?? [])
+            {
+                if (tree == null || !mappedIds.TryGetValue(tree.AnchorNodeId, out var anchor)) continue;
+                // The merged canvas has its own IDs; do not reuse the source's deletion identity.
+                (merged.EditorTrees ??= []).Add(new FlowEditorTree(
+                    CombinedId(merged.Id, source.Id, "tree:" + tree.Id), anchor, tree.Remark));
+            }
             double offsetX = left - source.Nodes.Min(node => node.X);
             double offsetY = 82 - source.Nodes.Min(node => node.Y);
             foreach (var node in source.Nodes)
