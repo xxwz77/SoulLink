@@ -27,8 +27,13 @@ internal static class SoulLinkRdpModule
     internal static ISoulLinkRdpModule? Active =>
         ExperimentalModule.Enabled ? DesktopPlugins.GetActive(Id) as ISoulLinkRdpModule : null;
 
+    internal static bool IsHostIdentity(string? name) =>
+        string.Equals(name, "SoulLink", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(name, "SoulLink-Stable", StringComparison.OrdinalIgnoreCase);
+
     internal static bool IsHostImage(string? path) => Path.IsPathFullyQualified(path ?? "") &&
-        string.Equals(Path.GetFileName(path), "SoulLink.exe", StringComparison.OrdinalIgnoreCase);
+        string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase) &&
+        IsHostIdentity(Path.GetFileNameWithoutExtension(path));
 
     internal static bool CanUseHost()
     {

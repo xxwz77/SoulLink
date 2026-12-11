@@ -16,7 +16,7 @@ public partial class ConsolePage
     private CancellationTokenSource? _soulLinkNativeAttempt;
 
     private static bool ShowManualRdpChoice(Account? account) => account!=null &&
-        (App.IsMainUiQaFixture || string.Equals(AppIdentity.Name,"SoulLink",StringComparison.OrdinalIgnoreCase) ||
+        (App.IsMainUiQaFixture || SoulLinkRdpModule.IsHostIdentity(AppIdentity.Name) ||
          CloudUpdater.IsDevelopmentBuild);
 
     private static SoulLinkNativeTarget? ManualDevTarget(Account? account) =>
