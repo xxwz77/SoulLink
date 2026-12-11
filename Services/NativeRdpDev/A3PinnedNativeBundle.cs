@@ -181,8 +181,10 @@ internal sealed partial class A3PinnedNativeBundle : IDisposable
                 nint lib=0;
                 try
                 {
-                    if(!VerifyFilePath(held,file) ||
-                        Convert.ToHexString(SHA256.HashData(held))!=hash) return Reject();
+                    if(!VerifyFilePath(held,file)) return Reject();
+                    string actualHash=Convert.ToHexString(SHA256.HashData(held));
+                    if(actualHash!=hash &&
+                        !(hash==DeferredPackageHash && actualHash==LegacyDeferredPackageHash)) return Reject();
                     nint already=GetModuleHandleW(name);
                     if(already!=0 && !IsModulePath(already,file)) return Reject();
                     lib=LoadLibraryExW(file,0,LoadDllDirectoryAndSystem32);

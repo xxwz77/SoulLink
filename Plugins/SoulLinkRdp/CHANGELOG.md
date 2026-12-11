@@ -1,3 +1,8 @@
+## v1.0.1
+
+- 支持按配置连接本机、局域网或远程 Windows 账号。远程连接需要指定 RDP 证书 SHA-256 指纹，新接入的账号使用 CPU 位图模式。
+- 需要 SoulLink DEV 6.11.2 或更高且支持该模块的主程序。
+
 ## v1.0.0
 
 - 在「模块仓库 → SoulLink 拓展」安装并启用 SoulLink RDP 和 Experimental。

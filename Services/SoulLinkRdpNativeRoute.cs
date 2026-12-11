@@ -24,6 +24,9 @@ internal enum SoulLinkNativeStage
 internal sealed record SoulLinkNativeTarget(string AccountId, string Profile, string Login, string Host,
     int Port, bool LocalDelivery)
 {
+    public string? Domain { get; init; }
+    public string? CertificateFingerprint { get; init; }
+
     public override string ToString() => nameof(SoulLinkNativeTarget);
 }
 

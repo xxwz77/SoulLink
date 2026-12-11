@@ -16,6 +16,8 @@ dotnet $tool inspect 'C:\review\acme-task-status-1.0.0.zip'
 
 ## SoulLink RDP 官方模块
 
-先构建 DEV 6.8.2 或更新的桌面宿主。构建 `Plugins/SoulLinkRdp/SoulLink.Rdp.Plugin.csproj` 时，使用 `SoulLinkHostAssembly` 指定宿主 DLL，使用 `SoulLinkRdpPayload` 指定经过审核的原生组件目录，使用 `SoulLinkRdpModuleStage` 指定空的模块暂存目录。
+先构建 6.11.2 或更新的桌面宿主。构建 `Plugins/SoulLinkRdp/SoulLink.Rdp.Plugin.csproj` 时，使用 `SoulLinkHostAssembly` 指定宿主 DLL，使用 `SoulLinkRdpPayload` 指定经过审核的原生组件目录，使用 `SoulLinkRdpModuleStage` 指定空的模块暂存目录。
+
+1.0.1 原生修复见 `Plugins/SoulLinkRdp/configured-targets.patch`。将补丁应用于构建出 1.0.0 CPU 位图 DLL 的 Rust 源码（原 DLL SHA-256 为 `397b2fe2b9b0ef6da9f28b26a48052a917474fb6b1601e127855940a402e4d5b`），用锁定依赖构建 `x86_64-pc-windows-gnullvm` 的 Release DLL。将同目录的 GPU、唤醒、运行库和许可证与新 CPU DLL 一起放入原生组件目录。1.0.1 发布条目的最低宿主版本填 `6.11.2`。
 
 使用 `pack-soullink-rdp <module-output-directory> <package.zip> <author-private-key.pem>` 创建作者签名包。发布条目使用模块标识 `soullink-rdp`、分类 `soullink` 和独立模块版本，并由仓库签署包散列、最低宿主版本、展示信息及作者绑定。作者私钥和仓库密钥分别管理。

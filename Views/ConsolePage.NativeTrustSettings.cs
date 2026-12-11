@@ -49,6 +49,7 @@ public partial class ConsolePage
     private void RefreshNativeAccountVideoSettings(Account? account)
     {
         bool native = account?.RdpBackend==RdpClientBackend.SoulLink;
+        NativeRdpFingerprintPanel.Visibility = _supportsConfiguredRdpTargets && native ? Visibility.Visible : Visibility.Collapsed;
         RdpDepthLabel.Text=native?"色彩格式":"色深";
         DepthCombo.Visibility=native?Visibility.Collapsed:Visibility.Visible;
         NativeDepthFormat.Visibility=native?Visibility.Visible:Visibility.Collapsed;

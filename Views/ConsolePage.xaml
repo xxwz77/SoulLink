@@ -351,6 +351,13 @@
                                                           ToolTip="保存到此账号；启动后自动连接在设置中单独勾选" />
                                         </ComboBox>
                                     </StackPanel>
+                                    <StackPanel x:Name="NativeRdpFingerprintPanel" Visibility="Collapsed" Margin="0,10,0,0">
+                                        <TextBlock x:Name="NativeRdpFingerprintLabel" Text="远程 RDP 证书 SHA-256 指纹" Style="{StaticResource Label}" />
+                                        <TextBox x:Name="NativeRdpFingerprintBox" Margin="0,6,0,0" MaxLength="128"
+                                                 AutomationProperties.LabeledBy="{Binding ElementName=NativeRdpFingerprintLabel}" />
+                                        <TextBlock Text="连接其他电脑时，填写从远程电脑管理员处取得的证书指纹。本机连接可留空。"
+                                                   Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,4,0,0" />
+                                    </StackPanel>
                                     <StackPanel x:Name="NativeGraphicsSettings" Visibility="Collapsed" Margin="0,10,0,0">
                                         <TextBlock x:Name="NativeGraphicsDeviceLabel" Text="SoulLink RDP 图形设备" Style="{StaticResource Label}" />
                                         <ComboBox x:Name="NativeGraphicsDeviceCombo" Margin="0,6,0,0" DisplayMemberPath="Label"

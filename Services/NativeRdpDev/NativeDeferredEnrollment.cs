@@ -211,5 +211,6 @@ internal sealed class NativeDeferredEnrollment(string packageRoot,NativeEnrollme
         using var bundle=A3PinnedNativeBundle.OpenDeferred(packageRoot,Slot(exact));
         return bundle?.SnapshotDeferredPeer(exact);
     }
-    internal static EnduranceSlot Slot(SoulLinkNativeTarget exact)=>exact.Profile=="A2"?EnduranceSlot.A2:EnduranceSlot.A3;
+    internal static EnduranceSlot Slot(SoulLinkNativeTarget exact) =>
+        PinnedA3CandidateRuntime.Exact(exact) ? EnduranceSlot.A3 : EnduranceSlot.A2;
 }

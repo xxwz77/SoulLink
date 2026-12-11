@@ -297,7 +297,7 @@ internal sealed partial class NativeRdpWorkerProcess : IAsyncDisposable
     }
 
     private static bool ValidSlot(EnduranceSlot slot) => slot is EnduranceSlot.A2 or EnduranceSlot.A3;
-    private static bool ValidLogin(string? login) => login is { Length: > 0 and <= 64 } &&
+    internal static bool ValidLogin(string? login) => login is { Length: > 0 and <= 64 } &&
         string.Equals(login, SafeNamePart(login, 64), StringComparison.Ordinal);
     private static string PipeName(Guid attempt) => "SoulLink.Dev.RdpWorker." + attempt.ToString("N");
     private static string WorkerRoot

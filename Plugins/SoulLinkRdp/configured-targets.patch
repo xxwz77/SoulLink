@@ -1,0 +1,279 @@
+--- a/src/a2_pin.rs
++++ b/src/a2_pin.rs
+@@ -13,23 +13,38 @@
+ pub(super) struct A2Projection {
+     endpoint:SocketAddrV4,
+     projected_domain:Option<String>,
++    username:String,
++    named_local_user:bool,
+ }
+ impl A2Projection {
+     pub(super) fn parse(endpoint:&str,username:&str,domain:Option<&str>)->Result<Self,LoginStop> {
++        if !username.eq_ignore_ascii_case(A2_USER) {
++            return Err(LoginStop::RuntimeIdentityDoesNotMatchProjection);
++        }
++        Self::parse_local(endpoint,A2_USER,domain,false)
++    }
++
++    #[cfg(windows)]
++    pub(super) fn parse_named_local(endpoint:&str,username:&str,domain:&str)->Result<Self,LoginStop> {
++        Self::parse_local(endpoint,username,Some(domain),true)
++    }
++
++    fn parse_local(endpoint:&str,username:&str,domain:Option<&str>,named_local_user:bool)->Result<Self,LoginStop> {
+         let addr:SocketAddrV4=endpoint.parse().map_err(|_|LoginStop::TargetMismatch)?;
+         if !addr.ip().is_loopback() || addr.port()==0 || addr.to_string()!=endpoint {
+             return Err(LoginStop::TargetMismatch);
+         }
+-        if !username.eq_ignore_ascii_case(A2_USER) || domain.is_some_and(|name| !valid_machine_name(name)) {
++        if !crate::well_formed_identity_label(username) || username.contains(['\\','/','@']) ||
++            domain.is_some_and(|name| !valid_machine_name(name)) {
+             return Err(LoginStop::RuntimeIdentityDoesNotMatchProjection);
+         }
+-        Ok(Self{endpoint:addr,projected_domain:domain.map(str::to_ascii_uppercase)})
++        Ok(Self{endpoint:addr,projected_domain:domain.map(str::to_ascii_uppercase),username:username.to_owned(),named_local_user})
+     }
+     pub(super) fn endpoint(&self)->SocketAddr { self.endpoint.into() }
+-    pub(super) fn username(&self)->&'static str { A2_USER }
++    pub(super) fn username(&self)->&str { &self.username }
+     pub(super) fn domain(&self)->Option<&str> { self.projected_domain.as_deref() }
+     pub(super) fn require_runtime_identity(&self,username:&str,domain:Option<&str>)->Result<(),LoginStop> {
+-        if !username.eq_ignore_ascii_case(A2_USER) || !match (self.domain(),domain) {
++        if !username.eq_ignore_ascii_case(self.username()) || !match (self.domain(),domain) {
+             (None,None)=>true,(Some(a),Some(b))=>a.eq_ignore_ascii_case(b),_=>false,
+         } {return Err(LoginStop::RuntimeIdentityDoesNotMatchProjection);}
+         Ok(())
+@@ -42,7 +57,7 @@
+ }
+ 
+ #[derive(Clone)]
+-pub(super) struct A2BoundPin { endpoint:SocketAddrV4, leaf_sha256:[u8;32], review_proof:[u8;32], machine_domain:String }
++pub(super) struct A2BoundPin { endpoint:SocketAddr, leaf_sha256:[u8;32], review_proof:[u8;32], machine_domain:String }
+ impl A2BoundPin {
+     // Native production caller supplies a workstation-local SID and public
+     // authoritative OS listener binding. Fixture code uses temporary values.
+@@ -68,8 +83,18 @@
+         h.update(machine_domain.as_bytes());
+         h.update([u8::from(projection.domain().is_some()),sid.len() as u8]);
+         h.update(sid);
++        if projection.named_local_user {
++            let username=projection.username();
++            h.update(b"SoulLink:configured-local-user:v1\0");
++            h.update((username.len() as u16).to_be_bytes());
++            h.update(username.as_bytes());
++        }
+         h.update(leaf_sha256);
+-        Ok(Self{endpoint:projection.endpoint,leaf_sha256,review_proof:h.finalize().into(),machine_domain})
++        Ok(Self{endpoint:projection.endpoint.into(),leaf_sha256,review_proof:h.finalize().into(),machine_domain})
++    }
++    #[cfg(windows)]
++    pub(super) fn from_configured_fingerprint(endpoint:SocketAddr,leaf_sha256:[u8;32])->Self {
++        Self{endpoint,leaf_sha256,review_proof:[0;32],machine_domain:String::new()}
+     }
+     pub(super) fn proof(&self)->[u8;32] { self.review_proof }
+     pub(super) fn verified_domain(&self)->&str { &self.machine_domain }
+@@ -78,7 +103,7 @@
+         Ok(())
+     }
+     pub(super) fn assert_target(&self, account:StandaloneAccount,peer:SocketAddr)->Result<(),LoginStop> {
+-        if account!=StandaloneAccount::A2 || peer!=SocketAddr::V4(self.endpoint) {
++        if account!=StandaloneAccount::A2 || peer!=self.endpoint {
+             return Err(LoginStop::TargetMismatch);
+         }
+         Ok(())
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -94,6 +94,17 @@
+         }
+         Ok(Self { account, endpoint, trusted_tls_name:trusted_tls_name.to_owned(),
+             expected_username:expected_username.to_owned(), expected_domain:expected_domain.map(str::to_owned) })
++    }
++
++    #[cfg(windows)]
++    fn from_pinned_remote(endpoint:SocketAddr,username:&str,domain:Option<&str>,tls_name:&str)->Result<Self,LoginStop> {
++        if endpoint.port()==0 || !well_formed_identity_label(username) ||
++            domain.is_some_and(|value| !well_formed_identity_label(value)) ||
++            !(is_dns_name(tls_name) || tls_name.parse::<std::net::IpAddr>().is_ok()) {
++            return Err(LoginStop::ProfileNotAllowed);
++        }
++        Ok(Self{account:StandaloneAccount::A2,endpoint,trusted_tls_name:tls_name.to_owned(),
++            expected_username:username.to_owned(),expected_domain:domain.map(str::to_owned)})
+     }
+ 
+     pub fn account(&self)->StandaloneAccount { self.account }
+--- a/src/windows_a2_identity.rs
++++ b/src/windows_a2_identity.rs
+@@ -1,5 +1,5 @@
+-//! A2/A3-only local metadata query. Never looks up arbitrary users, passwords,
+-//! tokens, remote hosts or device profile files; no Windows writes.
++//! Local SAM metadata lookup for the exact configured Windows username.
++//! Reads account flags and SID only.
+ use std::{ffi::c_void,ptr,slice};
+ use windows_sys::Win32::{
+     NetworkManagement::NetManagement::{
+@@ -30,7 +30,17 @@
+ }
+ 
+ pub(super) fn current_local_authority(approved_role:crate::StandaloneAccount)->Result<(String,Vec<u8>),LoginStop> {
++    match approved_role {
++        crate::StandaloneAccount::A2=>current_named_local_authority("A2"),
++        crate::StandaloneAccount::A3=>current_named_local_authority("A3"),
++    }
++}
++
++pub(super) fn current_named_local_authority(username:&str)->Result<(String,Vec<u8>),LoginStop> {
+     let fail=||LoginStop::RuntimeIdentityDoesNotMatchProjection;
++    if !crate::well_formed_identity_label(username) || username.contains(['\\','/','@']) {
++        return Err(fail());
++    }
+     let mut role=ptr::null_mut();
+     let role_status=unsafe {DsRoleGetPrimaryDomainInformation(ptr::null(),DsRolePrimaryDomainInfoBasic,&mut role)};
+     if role.is_null() {return Err(fail());}
+@@ -47,12 +57,7 @@
+         || used==0 || used>15 {return Err(fail());}
+     let name=String::from_utf16(&machine_name[..used as usize]).map_err(|_|fail())?;
+     let mut account=ptr::null_mut();
+-    // Both inputs are compile-time local-only. No supplied address/name is used
+-    // for a provider lookup and no fields except flags/SID are read.
+-    let local_name=match approved_role {
+-        crate::StandaloneAccount::A2=>[b'A' as u16,b'2' as u16,0],
+-        crate::StandaloneAccount::A3=>[b'A' as u16,b'3' as u16,0],
+-    };
++    let local_name:Vec<u16>=username.encode_utf16().chain([0]).collect();
+     let account_status=unsafe {NetUserGetInfo(ptr::null(),local_name.as_ptr(),23,&mut account)};
+     if account.is_null() {return Err(fail());}
+     let account=NetBuffer(account.cast());
+--- a/src/windows_abi.rs
++++ b/src/windows_abi.rs
+@@ -368,8 +368,12 @@
+     std::mem::size_of::<DeferredCredentialInputV1>() as u32
+ }
+ 
++// Role 4 uses the same pinned bitmap transport with a verified local SAM user.
++#[unsafe(no_mangle)]
++pub extern "system" fn sl_native_configured_local_user_v1()->u32 { 1 }
++
+ struct LocalDeferredProjection {
+-    role:super::StandaloneAccount,
++    role:u32,
+     endpoint:net::SocketAddr,
+     username:String,
+     domain:Option<String>,
+@@ -380,10 +384,11 @@
+         if !missing_bytes(input.certificate_dns_name) ||
+            !missing_bytes(input.prompted_username) || !missing_bytes(input.prompted_domain) ||
+            !missing_bytes(input.prompted_password) {return Err(BAD_ARGUMENT);}
+-        let role=match role {2=>super::StandaloneAccount::A2,3=>super::StandaloneAccount::A3,_=>return Err(BAD_ARGUMENT)};
++        if !matches!(role,2..=4) {return Err(BAD_ARGUMENT);}
+         let raw=unsafe {as_text(input.approved_endpoint,128)}.ok_or(BAD_ARGUMENT)?;
+         let endpoint:net::SocketAddrV4=raw.parse().map_err(|_|BAD_ARGUMENT)?;
+-        if endpoint.to_string()!=raw || !endpoint.ip().is_loopback() || endpoint.port()==0 {
++        if endpoint.to_string()!=raw || !endpoint.ip().is_loopback() ||
++            endpoint.ip().octets()==[127,255,255,255] || endpoint.port()==0 {
+             return Err(BAD_ARGUMENT);
+         }
+         let username=unsafe {as_text(input.projected_username,256)}.ok_or(BAD_ARGUMENT)?;
+@@ -392,11 +397,11 @@
+     }
+ 
+     fn observe(&self)->Result<(Target,TlsPolicy,DeferredScopeV1),u32> {
+-        use super::StandaloneAccount::{A2,A3};
++        use super::StandaloneAccount::A3;
+         use sha2::{Digest,Sha256};
+         let tls=self.endpoint.ip().to_string();
+         match self.role {
+-            A2=>{
++            2=>{
+                 let projection=super::a2_pin::A2Projection::parse(&self.endpoint.to_string(),&self.username,self.domain.as_deref())
+                     .map_err(failure_code)?;
+                 let pin=super::windows_listener_binding::observed_a2_binding(&projection).map_err(failure_code)?;
+@@ -405,7 +410,7 @@
+                 let scope=DeferredScopeV1{os_scope:pin.proof(),peer_leaf:pin.peer_digest()};
+                 Ok((target,TlsPolicy::ExactLocalA2(pin),scope))
+             }
+-            A3=>{
++            3=>{
+                 if self.endpoint!=net::SocketAddr::from(([127,0,0,4],3389)) ||
+                    !self.username.eq_ignore_ascii_case("A3"){return Err(0x302);}
+                 let (machine,sid)=super::windows_a2_identity::current_local_authority(A3).map_err(failure_code)?;
+@@ -424,6 +429,22 @@
+                     .map_err(failure_code)?;
+                 Ok((target,TlsPolicy::ExactLocalA3(pin),DeferredScopeV1{os_scope:h.finalize().into(),peer_leaf:leaf}))
+             }
++            4=>{
++                let domain=self.domain.as_deref().ok_or(BAD_ARGUMENT)?;
++                let projection=super::a2_pin::A2Projection::parse_named_local(
++                    &self.endpoint.to_string(),&self.username,domain).map_err(failure_code)?;
++                let (machine,sid)=super::windows_a2_identity::current_named_local_authority(projection.username())
++                    .map_err(failure_code)?;
++                let (port,der)=super::windows_listener_binding::observed_public_listener_certificate(self.endpoint.port())
++                    .map_err(failure_code)?;
++                let pin=super::a2_pin::A2BoundPin::from_os_authority(&projection,&machine,&sid,port,der.as_deref())
++                    .map_err(failure_code)?;
++                let target=Target::from_approved_projection("A2",self.endpoint,&tls,projection.username(),Some(pin.verified_domain()))
++                    .map_err(failure_code)?;
++                let scope=DeferredScopeV1{os_scope:pin.proof(),peer_leaf:pin.peer_digest()};
++                Ok((target,TlsPolicy::ExactLocalA2(pin),scope))
++            }
++            _=>Err(BAD_ARGUMENT),
+         }
+     }
+ }
+@@ -499,9 +520,26 @@
+     if graphics_probe.is_some() && auth.role!=3{return BAD_ARGUMENT;}
+     let reply=login_reply(catch_unwind(AssertUnwindSafe(|| {
+         let display=InitialDesktop::approved(width,height).ok_or(INVALID_INITIAL_DESKTOP)?;
+-        let projection=unsafe {LocalDeferredProjection::read(input,auth.role)}?;
+-        if socket.peer_addr().ok()!=Some(projection.endpoint){return Err(0x302u32.into());}
+-        let (target,policy,scope)=projection.observe()?;
++        let (target,policy,scope,projection)=if auth.role==5 {
++            if !missing_bytes(input.prompted_username) || !missing_bytes(input.prompted_domain) ||
++               !missing_bytes(input.prompted_password) || !auth.expected.matches(&auth.expected) {
++                return Err(BAD_ARGUMENT.into());
++            }
++            let endpoint:net::SocketAddr=unsafe {as_text(input.approved_endpoint,128)}
++                .ok_or(BAD_ARGUMENT)?.parse().map_err(|_|BAD_ARGUMENT)?;
++            let username=unsafe {as_text(input.projected_username,256)}.ok_or(BAD_ARGUMENT)?;
++            let domain=optional(unsafe {as_text(input.projected_domain,256)}.ok_or(BAD_ARGUMENT)?);
++            let tls_name=unsafe {as_text(input.certificate_dns_name,256)}.ok_or(BAD_ARGUMENT)?;
++            let target=Target::from_pinned_remote(endpoint,username,domain,tls_name).map_err(failure_code)?;
++            let pin=super::a2_pin::A2BoundPin::from_configured_fingerprint(endpoint,auth.expected.peer_leaf);
++            let scope=DeferredScopeV1{os_scope:auth.expected.os_scope,peer_leaf:auth.expected.peer_leaf};
++            (target,TlsPolicy::ExactLocalA2(pin),scope,None)
++        } else {
++            let projection=unsafe {LocalDeferredProjection::read(input,auth.role)}?;
++            let (target,policy,scope)=projection.observe()?;
++            (target,policy,scope,Some(projection))
++        };
++        if socket.peer_addr().ok()!=Some(target.endpoint()){return Err(0x302u32.into());}
+         if !scope.matches(&auth.expected){return Err(0x30au32.into());}
+         let expected_leaf=scope.peer_leaf;
+         let username=target.expected_username.clone();
+@@ -516,10 +554,13 @@
+                 if std::time::Instant::now()>=cutoff {return Err(LoginStop::Deadline);}
+                 // Revalidate local account/listener generation as well as the
+                 // exact TLS peer on the original held socket, after negotiation.
+-                let (_,_,current)=projection.observe().map_err(|_|LoginStop::LocalListenerBindingUnavailable)?;
+-                if !scope.matches(&current) || current.peer_leaf!=actual {
+-                    return Err(LoginStop::LocalListenerPinMismatch);
++                if let Some(projection)=projection {
++                    let (_,_,current)=projection.observe().map_err(|_|LoginStop::LocalListenerBindingUnavailable)?;
++                    if !scope.matches(&current) {
++                        return Err(LoginStop::LocalListenerPinMismatch);
++                    }
+                 }
++                if scope.peer_leaf!=actual {return Err(LoginStop::LocalListenerPinMismatch);}
+                 let mut bytes=VolatileCredentialBuffer([0;MAX_DEFERRED_UTF8]);
+                 let mut used=0usize;
+                 let ok=unsafe {provide(context as *mut c_void,&actual,bytes.0.as_mut_ptr(),bytes.0.len(),&mut used)};
+--- a/src/windows_listener_binding.rs
++++ b/src/windows_listener_binding.rs
+@@ -33,7 +33,7 @@
+     crate::a2_pin::A2BoundPin::from_os_authority(projection,&machine,&sid,port,der.as_deref())
+ }
+ 
+-fn observed_public_listener_certificate(expected_port:u16)->Result<(u16,Option<Vec<u8>>),LoginStop> {
++pub(super) fn observed_public_listener_certificate(expected_port:u16)->Result<(u16,Option<Vec<u8>>),LoginStop> {
+     let fail=LoginStop::LocalListenerBindingUnavailable;
+     let port=windows_registry::LOCAL_MACHINE.open(RDP_TCP).ok().and_then(|k| k.get_u32("PortNumber").ok())
+         .and_then(|n| u16::try_from(n).ok()).filter(|n| *n!=0)

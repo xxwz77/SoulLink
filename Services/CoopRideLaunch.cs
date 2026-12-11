@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
@@ -31,47 +32,114 @@ internal static class CoopRideLaunch
     internal static string[] ConfigGroups(Account account) => BgiDataCenter.ListConfigs(account.UserName, "ScriptGroup")
         .Where(ValidGroupName).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
-    internal static async Task<bool> RunAsync(string accountId,string groupName,Guid rideId,Guid executionId,Guid ownSeat,
-        IReadOnlyList<CoopRideMember> members,Func<bool> authorized,CancellationToken ct)
+    internal static async Task<bool> RunAsync(string accountId, string groupName, Guid rideId, Guid executionId, Guid ownSeat,
+        IReadOnlyList<CoopRideMember> members, Func<bool> authorized, CancellationToken ct)
     {
-        var cfg=App.Config;
-        var account=cfg.Accounts.SingleOrDefault(a=>a.Id==accountId);
-        if (rideId==Guid.Empty || executionId==Guid.Empty || account==null || !authorized() || !ValidGroupName(groupName)) return false;
-        string exe=BgiPathResolver.GetPath(account.UserName);
-        if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(exe,out var fullExe) || !File.Exists(fullExe)) return false;
-        var session=SessionService.Find(await SessionService.QueryAsync(),account.UserName);
-        if (session==null) return false;
-        var gate=InstallationGate(fullExe);
-        await gate.WaitAsync(ct);
+        int? sessionId = null;
+        string phase = "binding";
+
+        bool Fail(string reason, Exception? error = null)
+        {
+            string session = sessionId?.ToString(CultureInfo.InvariantCulture) ?? "unresolved";
+            string exception = error == null ? "" : $" error={error.GetType().Name} hresult=0x{error.HResult:X8}";
+            ApplicationLog.Write("app", $"feature=coop_depart session={session} ride={rideId:N} result=unconfirmed phase={phase}{exception}");
+            CoopModuleActivity.Write(accountId, ownSeat, "发车准备", "失败", $"{reason}（车次标识 {rideId:N}）", sessionId);
+            return false;
+        }
+
         try
         {
-            bool Current()=>!ct.IsCancellationRequested && authorized() && cfg==App.Config &&
-                string.Equals(exe,BgiPathResolver.GetPath(account.UserName),StringComparison.OrdinalIgnoreCase);
-            var owns=FlowRunner.BindLocalSession(accountId,session.Id,cfg,Current,out string sid);
-            if (owns==null || !owns()) return false;
-            string root=Path.GetDirectoryName(fullExe)!;
-            string file=Path.Combine(root,"User","ScriptGroup",groupName+".json");
-            if (!File.Exists(file) || !ValidPath(root,file) || cfg.Accounts.Any(other=>other.Id!=accountId &&
-                string.Equals(BgiPathResolver.GetPath(other.UserName),exe,StringComparison.OrdinalIgnoreCase))) return false;
-            // Validate the group and the four members before interrupting the current task.
-            string scripts=Path.Combine(root,"User","JsScript");
-            if (!TryPrepare(File.ReadAllBytes(file),ownSeat,members,out _) || !ValidPath(root,Path.Combine(scripts,Script,"main.js"))) return false;
-            var adapter=MojangRosterAdapter.Build(File.ReadAllBytes(Path.Combine(scripts,Script,"main.js")));
-            if (adapter==null) return false;
-            var stopped=await BgiStartGuard.BeforeStartAsync(session.Id,fullExe,ct,authorize:owns);
-            bool CanWrite()=>owns() && ValidPath(root,file) && !BgiTaskPreparer.HasRunningProcess(session.Id,fullExe);
-            if (!stopped.Ok || !CanWrite()) return false;
-            // BGI can save its settings while exiting. Apply the patch to that final version.
-            byte[] before=File.ReadAllBytes(file);
-            if (!TryPrepare(before,ownSeat,members,out var updated)) return false;
-            if (!StageScript(scripts,adapter,ownSeat,rideId,executionId,members,CanWrite)) return false;
-            if (!TryReplaceGroup(file,before,updated,CanWrite)) return false;
-            var launched=await ActionService.LaunchFlowProgramAsync(accountId,session.Id,sid,fullExe,
-                "--startGroups \""+groupName+"\"",root,ct,owns,false,ProgramLaunchMode.ChildProcess);
-            ApplicationLog.Write("app",$"feature=coop_depart session={session.Id} ride={rideId:N} result={(launched.Ok?"started":"launch_failed")}");
-            return launched.Ok;
+            var cfg = App.Config;
+            var account = cfg.Accounts.SingleOrDefault(a => a.Id == accountId);
+            if (rideId == Guid.Empty || executionId == Guid.Empty || account == null || !authorized())
+                return Fail("会话绑定或发车授权已失效。");
+            if (!ValidGroupName(groupName)) return Fail("联机配置组名称无效。");
+
+            phase = "bgi_path";
+            string exe = BgiPathResolver.GetPath(account.UserName);
+            if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(exe, out var fullExe) || !File.Exists(fullExe))
+                return Fail("未找到该会话配置的 BetterGI.exe。");
+
+            phase = "session";
+            var session = SessionService.Find(await SessionService.QueryAsync(), account.UserName);
+            if (session == null) return Fail("未找到目标 Windows 登录会话。");
+            sessionId = session.Id;
+
+            var gate = InstallationGate(fullExe);
+            await gate.WaitAsync(ct);
+            try
+            {
+                bool Current() => !ct.IsCancellationRequested && authorized() && cfg == App.Config &&
+                    string.Equals(exe, BgiPathResolver.GetPath(account.UserName), StringComparison.OrdinalIgnoreCase);
+                var owns = FlowRunner.BindLocalSession(accountId, session.Id, cfg, Current, out string sid);
+                if (owns == null || !owns()) return Fail("无法核实目标会话的 Windows 用户或当前控制权。");
+
+                phase = "configuration_group";
+                string root = Path.GetDirectoryName(fullExe)!;
+                string file = Path.Combine(root, "User", "ScriptGroup", groupName + ".json");
+                if (!File.Exists(file)) return Fail("BetterGI 中找不到绑定的联机配置组。");
+                if (!ValidPath(root, file)) return Fail("配置组路径无法安全核验。");
+
+                phase = "shared_installation";
+                if (cfg.Accounts.Any(other => other.Id != accountId &&
+                    string.Equals(BgiPathResolver.GetPath(other.UserName), exe, StringComparison.OrdinalIgnoreCase)))
+                    return Fail("多个账号绑定了同一套 BetterGI，无法安全修改联机配置组。");
+
+                // Validate the group and the four members before interrupting the current task.
+                phase = "configuration_content";
+                if (!TryPrepare(File.ReadAllBytes(file), ownSeat, members, out _))
+                    return Fail("配置组内容或本车名单校验未通过。");
+
+                phase = "script_adapter";
+                string scripts = Path.Combine(root, "User", "JsScript");
+                string scriptPath = Path.Combine(scripts, Script, "main.js");
+                if (!File.Exists(scriptPath) || !ValidPath(root, scriptPath))
+                    return Fail("BetterGI 未找到可用的联机狗粮脚本 main.js。");
+                var adapter = MojangRosterAdapter.Build(File.ReadAllBytes(scriptPath));
+                if (adapter == null) return Fail("联机狗粮脚本版本或内容与发车适配器不兼容。");
+
+                phase = "stop_previous";
+                var stopped = await BgiStartGuard.BeforeStartAsync(session.Id, fullExe, ct, authorize: owns);
+                bool CanWrite() => owns() && ValidPath(root, file) && !BgiTaskPreparer.HasRunningProcess(session.Id, fullExe);
+                if (!stopped.Ok || !CanWrite()) return Fail("未确认原 BetterGI 退出，或准备期间的会话授权已变化。");
+
+                // BGI can save its settings while exiting. Apply the patch to that final version.
+                phase = "configuration_recheck";
+                byte[] before = File.ReadAllBytes(file);
+                if (!TryPrepare(before, ownSeat, members, out var updated))
+                    return Fail("原 BetterGI 退出后，配置组复查未通过。");
+
+                phase = "ride_script";
+                if (!StageScript(scripts, adapter, ownSeat, rideId, executionId, members, CanWrite))
+                    return Fail("未能准备发车脚本、昵称截图或本车匹配文件。");
+
+                phase = "configuration_write";
+                if (!TryReplaceGroup(file, before, updated, CanWrite))
+                    return Fail("配置组已变化，或写入后无法核验。");
+
+                phase = "launch_receipt";
+                var launched = await ActionService.LaunchFlowProgramAsync(accountId, session.Id, sid, fullExe,
+                    "--startGroups \"" + groupName + "\"", root, ct, owns, false, ProgramLaunchMode.ChildProcess);
+                if (!launched.Ok)
+                    return Fail(launched.Message switch
+                    {
+                        "BetterGI 可能已启动，但未确认窗口取得前台。请查看目标会话。" => "BetterGI 可能已启动，但未确认窗口取得前台。",
+                        "角色代理无法准备 BetterGI，请检查代理版本和投送状态。" => "角色代理无法准备 BetterGI，请检查代理版本和投送状态。",
+                        "角色会话代理未在线。" => "角色会话代理未在线。",
+                        "角色账号或登录会话已变化。" => "角色账号或登录会话已变化。",
+                        "未收到角色代理的 BetterGI 前台确认，请查看目标会话。" => "未收到角色代理的 BetterGI 前台确认。",
+                        _ => "启动请求未收到成功回执，请核对该会话同时间段的代理日志。"
+                    });
+                ApplicationLog.Write("app", $"feature=coop_depart session={session.Id} ride={rideId:N} result=started");
+                return true;
+            }
+            finally { gate.Release(); }
         }
-        finally {gate.Release();}
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException
+            or System.ComponentModel.Win32Exception or HttpRequestException || ex is OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            return Fail($"发车在 {phase} 阶段出现 {ex.GetType().Name}（0x{ex.HResult:X8}）。", ex);
+        }
     }
 
     private static bool StageScript(string scripts,byte[] adapter,Guid ownSeat,Guid rideId,Guid executionId,

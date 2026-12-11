@@ -20,11 +20,13 @@ internal readonly record struct DeferredPeerEvidence(string OsSha256, string Pee
 internal sealed partial class A3PinnedNativeBundle
 {
     internal const string DeferredPackageDirectory = "rdp-native-deferred-reviewed";
-    internal const string DeferredPackageHash = "397B2FE2B9B0EF6DA9F28B26A48052A917474FB6B1601E127855940A402E4D5B";
+    internal const string DeferredPackageHash = "AAE85697693046985E2B6E448CB046853F039B205AD7D7F242927690BA5783CE";
+    internal const string LegacyDeferredPackageHash = "397B2FE2B9B0EF6DA9F28B26A48052A917474FB6B1601E127855940A402E4D5B";
     internal const string LibUnwindHash = "507DBA40B5C12E8D9C0B39B8CE745D53E37FCBDA2D0CC5F5E769105610DA4C12";
     internal const string LibCppHash = "FA915E3A0506E68FCF5EB138BA2B32AE948A41081E1DEF67E3DD23A07FE8C9C6";
     private const string DeferredSnapshotExport="sl_native_local_deferred_projection_v1";
     private const string DeferredStartExport="sl_native_login_local_deferred_geometry_v1";
+    private const string ConfiguredLocalUserExport = "sl_native_configured_local_user_v1";
     private const uint DeferredAbi=0x534c0002;
     [StructLayout(LayoutKind.Sequential)]
     private struct DeferredRequest
@@ -49,13 +51,20 @@ internal sealed partial class A3PinnedNativeBundle
         Has("sl_native_local_deferred_abi_v1") && Call("sl_native_local_deferred_abi_v1")==DeferredAbi &&
         Has("sl_native_local_deferred_input_size_v1") && Call("sl_native_local_deferred_input_size_v1")==96;
 
-    private uint ExactRole(SoulLinkNativeTarget exact) =>
-        _a2Only ? BoundDevA2.Exact(exact)?2u:0u : PinnedA3CandidateRuntime.Exact(exact)?3u:0u;
+    private uint ExactRole(SoulLinkNativeTarget exact)
+    {
+        if (!_a2Only) return PinnedA3CandidateRuntime.Exact(exact) ? 3u : 0u;
+        if (BoundDevA2.Exact(exact)) return 2u;
+        if (!NativeRdpTargetConfiguration.IsExact(exact) || !Has(ConfiguredLocalUserExport) ||
+            Call(ConfiguredLocalUserExport) != 1) return 0;
+        return exact.LocalDelivery ? 4u : 5u;
+    }
 
     internal DeferredPeerEvidence? SnapshotDeferredPeer(SoulLinkNativeTarget exact)
     {
         uint role=ExactRole(exact);
         if(role==0 || !VerifyDeferredAbiWithoutSocket())return null;
+        if(role==5) return NativeRdpTargetConfiguration.ConfiguredPeer(exact);
         var pins=new List<GCHandle>();
         try
         {
@@ -80,8 +89,19 @@ internal sealed partial class A3PinnedNativeBundle
             if(role==0 || !requested.EligibleForRequest || !evidence.Valid || !VerifyDeferredAbiWithoutSocket() ||
                 token.IsCancellationRequested || !current()) return default;
             if(retainedGfx && (role!=3 || !Has(retainedExport) || !VerifyOutputAbiWithoutSocket()))return default;
-            if(!IPAddress.TryParse(exact.Host,out var ip) || !new IPEndPoint(ip,exact.Port).Equals(socket.RemoteEndPoint)) return default;
+            if(socket.RemoteEndPoint is not IPEndPoint endpoint || endpoint.Port != exact.Port) return default;
+            if(role==5)
+            {
+                if(NativeRdpTargetConfiguration.ConfiguredPeer(exact)!=evidence) return default;
+            }
+            else if(!IPAddress.TryParse(exact.Host,out var ip) || !endpoint.Address.Equals(ip)) return default;
             var envelope=BuildDeferredEnvelope(exact,pins);
+            if(role==5)
+            {
+                envelope.Endpoint=PinForDeferred(Encoding.ASCII.GetBytes(endpoint.ToString()),pins);
+                envelope.TargetDomain=PinForDeferred(Encoding.UTF8.GetBytes(exact.Domain ?? ""),pins);
+                envelope.CertificateDns=PinForDeferred(Encoding.ASCII.GetBytes(exact.Host),pins);
+            }
             NativeDeferredCredentialGate.SupplyExport callback=gate.Supply;
             var start=Get<StartDeferred>(retainedGfx?retainedExport:DeferredStartExport);
             var bytes=Convert.FromHexString(evidence.OsSha256+evidence.PeerSha256);

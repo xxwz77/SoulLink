@@ -7,7 +7,7 @@ using System.Threading.Tasks;
 
 namespace SoulLink.Services;
 
-internal readonly record struct NativeStartupSlot(string AccountId,bool Native,bool Local,bool Requested,bool Occupied);
+internal readonly record struct NativeStartupSlot(string AccountId,bool Native,bool Eligible,bool Requested,bool Occupied);
 
 internal enum NativeStartupDecision
 {
@@ -86,5 +86,5 @@ internal sealed class NativeStartupOnce
     private static IEnumerable<NativeStartupSlot> Configured(IReadOnlyList<NativeStartupSlot> rows)=>rows
         .GroupBy(row=>row.AccountId,StringComparer.Ordinal)
         .Where(group=>!string.IsNullOrWhiteSpace(group.Key) && group.Count()==1)
-        .Select(group=>group.Single()).Where(row=>row.Native && row.Local && row.Requested);
+        .Select(group=>group.Single()).Where(row=>row.Native && row.Eligible && row.Requested);
 }

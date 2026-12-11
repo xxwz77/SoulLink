@@ -1357,6 +1357,9 @@ internal static partial class DesktopPlugins
         if (item.Id == SoulLinkRdpModule.Id && (!item.IsOfficial || item.Category != "soullink" ||
             minimum < new Version(6, 8, 2)))
             throw new InvalidDataException("SoulLink RDP 模块需要带展示签名的官方发布和 SoulLink 6.8.2 或更新版本。");
+        if (item.Id == SoulLinkRdpModule.Id && Version.Parse(item.Version) >= new Version(1, 0, 1) &&
+            minimum < new Version(6, 11, 2))
+            throw new InvalidDataException("SoulLink RDP 1.0.1 或更新版本需要 SoulLink 6.11.2 或更新版本。");
         bool officialAuthor = item.IsOfficial && (requiresOfficialAuthor || declaresAuthor);
         bool devFreeRdp = item.Id == ExperimentalModule.FreeRdpId && item.Author == DevFreeRdpAuthor
             && AllowsDevFreeRdpPreview(AppIdentity.ExeDir);
@@ -1444,7 +1447,8 @@ internal static partial class DesktopPlugins
         var dll = new byte[(int)plugin.Length];
         source.ReadExactly(dll);
         if (source.ReadByte() != -1) throw new InvalidDataException("插件包内容超出声明大小。");
-        if (packageDirectory != null) SoulLinkRdpModule.ExtractPayload(zip, packageDirectory);
+        if (packageDirectory != null)
+            SoulLinkRdpModule.ExtractPayload(zip, packageDirectory, Version.Parse(offer.Version) < new Version(1, 0, 1));
         return new MemoryStream(dll, writable: false);
     }
 

@@ -287,6 +287,7 @@ namespace SoulLink.Models
         /// </summary>
         public string RdpHost { get; set; } = "";
         public int RdpPort { get; set; } = 3389;
+        public string? RdpCertificateFingerprint { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public RdpClientBackend RdpBackend { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

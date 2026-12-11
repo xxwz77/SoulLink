@@ -76,7 +76,7 @@ public partial class ConsolePage
 
     private static SoulLinkNativeTarget NativeDevTarget(Account account) => new(account.Id, account.UserName,
         account.EffectiveRdpUserName, RdpSessionOperation.NormalizeHost(account.RdpHost), account.RdpPort,
-        AccountScope.UsesLocalDelivery(account));
+        AccountScope.UsesLocalDelivery(account)) { CertificateFingerprint = account.RdpCertificateFingerprint };
 
     private void RefreshSoulLinkNativeEntry(Account? account)
     {

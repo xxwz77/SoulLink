@@ -172,12 +172,11 @@ internal sealed class ReviewedNativeTabProvider(NativeDeferredEnrollment enroll,
                 var target=_plan.Target;
                 var slot=NativeDeferredEnrollment.Slot(target);
                 bundle=A3PinnedNativeBundle.OpenDeferred(_enroll.PackageRoot,slot);
-                // Re-read the independent local scope before dialing. The live TLS proof
-                // must still match exactly before the saved credential becomes available.
-                if(bundle==null || bundle.SnapshotDeferredPeer(target)!=_evidence || !Current() ||
-                    !IPAddress.TryParse(target.Host,out var ip) || ip.AddressFamily!=AddressFamily.InterNetwork || !IPAddress.IsLoopback(ip))
+                // Re-read the configured certificate or independently verified local scope.
+                // The held TLS connection must match before credentials become available.
+                if(bundle==null || bundle.SnapshotDeferredPeer(target)!=_evidence || !Current())
                 {
-                    if(_plan.PermitUnattended)ApplicationLog.Write("rdp-native-startup","pre-dial-local-peer-proof-refused");
+                    if(_plan.PermitUnattended)ApplicationLog.Write("rdp-native-startup","pre-dial-peer-proof-refused");
                     return new(NativePeerOutcome.Rejected,default);
                 }
 #if NATIVE_A3_TAB_GFX_DIAGNOSTIC
@@ -205,14 +204,14 @@ internal sealed class ReviewedNativeTabProvider(NativeDeferredEnrollment enroll,
                 }
 #endif
                 _timing?.Record(NativeTabConnectStage.ListenerReady);
-                using var socket=new Socket(AddressFamily.InterNetwork,SocketType.Stream,ProtocolType.Tcp);
+                Socket transport;
                 using(var dial=CancellationTokenSource.CreateLinkedTokenSource(token))
                 {
                     dial.CancelAfter(TimeSpan.FromSeconds(4));
                     try
                     {
-                        if(_plan.PermitUnattended)ApplicationLog.Write("rdp-native-startup","verified-local-dial-started");
-                        await socket.ConnectAsync(new IPEndPoint(ip,target.Port),dial.Token).ConfigureAwait(false);
+                        if(_plan.PermitUnattended)ApplicationLog.Write("rdp-native-startup","verified-target-dial-started");
+                        transport=await NativeRdpTargetConfiguration.ConnectAsync(target,dial.Token).ConfigureAwait(false);
                         _timing?.Record(NativeTabConnectStage.TcpConnected);
                     }
                     catch(OperationCanceledException) when(!token.IsCancellationRequested && dial.IsCancellationRequested)
@@ -220,6 +219,7 @@ internal sealed class ReviewedNativeTabProvider(NativeDeferredEnrollment enroll,
                     catch(SocketException e) when(e.SocketErrorCode is SocketError.ConnectionRefused or SocketError.TimedOut or SocketError.NetworkDown or SocketError.ConnectionReset)
                     {return new(NativePeerOutcome.TransientBeforeCredential,default);}
                 }
+                using var socket=transport;
                 if(!Current())return new(NativePeerOutcome.Rejected,default);
 #if NATIVE_A3_TAB_GFX_DIAGNOSTIC
                 if(A3TabGraphicsDiagnostic.TryClaimRenderedCpu(_plan))

@@ -18,6 +18,7 @@ public partial class ConsolePage
 
     private ISoulLinkRdpModule? _nativeRdpModule;
     private bool _canUseNativeRdpHost;
+    private bool _supportsConfiguredRdpTargets;
 
     private void RefreshSoulLinkRdpModule()
     {
@@ -42,6 +43,7 @@ public partial class ConsolePage
             RenderTabs();
         }
         _nativeRdpModule = module;
+        _supportsConfiguredRdpTargets = false;
         _normalDevRdpEnrollment = null;
         _verifiedNativePresentation = null;
         _nativeTrustOwner = Guid.Empty;
@@ -54,6 +56,7 @@ public partial class ConsolePage
             Guid owner=NativeEnrollmentStore.OwnerBinding(sid,ConfigStore.ConfigPath);
             _nativeTrustOwner=owner;
             var store=new NativeEnrollmentStore(ConfigStore.ConfigDir);
+            _supportsConfiguredRdpTargets = module != null && SoulLinkRdpModule.SupportsConfiguredTargets(package);
             _normalDevRdpEnrollment=new(package,store,exact=>ReadNativeEnrollmentSelection(exact,owner));
             _verifiedNativePresentation = new ReviewedNativeTabPresentation(_normalDevRdpEnrollment,ReadNativeGraphicsPreference);
             ResumeNativeStartupWithAvailablePresentation();
@@ -87,7 +90,8 @@ public partial class ConsolePage
             // Distinct profile IDs can still refer to the same Windows SAM login.
             // Do not authorize two rows competing for the same native role.
             if(_rows.Where(r=>r.Account.RdpBackend==RdpClientBackend.SoulLink &&
-                    ManualDevTarget(r.Account) is {} entry && ExactNativeTabTarget(entry)?.Target.Profile==exact.Profile)
+                    ManualDevTarget(r.Account) is {} entry && ExactNativeTabTarget(entry) is {} other &&
+                    SameWindowsLogin(other.Target,exact))
                 .Take(2).Count()!=1)return null;
             var row=matches[0];var account=row.Account;
             if(!SameRow() || ConfiguredRaster(account) is not {} requested)return null;
@@ -109,6 +113,13 @@ public partial class ConsolePage
         }
         return Ui(OnUi);
     }
+
+    private static bool SameWindowsLogin(SoulLinkNativeTarget left, SoulLinkNativeTarget right) =>
+        left.LocalDelivery == right.LocalDelivery &&
+        string.Equals(left.Login, right.Login, StringComparison.OrdinalIgnoreCase) &&
+        (left.LocalDelivery || (left.Port == right.Port &&
+            string.Equals(left.Host, right.Host, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(left.Domain, right.Domain, StringComparison.OrdinalIgnoreCase)));
 
     private T Ui<T>(Func<T> check)=>Dispatcher.CheckAccess()?check():
         Dispatcher.Invoke(check,DispatcherPriority.Send,CancellationToken.None,TimeSpan.FromMilliseconds(650));

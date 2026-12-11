@@ -226,7 +226,7 @@ public partial class ConsolePage
         if(target is not {} exact || !ManualDevRdpPanel.Eligible(exact))
         {
             tab.ModuleConnection?.Dispose();
-            surface.ShowUnavailable("当前账号连接设置无效，或不在此客户端支持的本机会话范围内。请检查地址、端口和登录名。");
+            surface.ShowUnavailable("当前账号连接设置无效。请检查地址、端口和 Windows 登录名。");
             return;
         }
 
@@ -285,7 +285,9 @@ public partial class ConsolePage
         {
             string message=reason switch
             {
-                NativeAuthorizationResult.ListenerUnavailable=>"无法核验本机 Windows RDP 监听器及其证书。请检查 Windows 远程桌面设置。",
+                NativeAuthorizationResult.ListenerUnavailable=>exact.LocalDelivery
+                    ? "无法核验本机 Windows RDP 监听器及其证书。请检查 Windows 远程桌面设置。"
+                    : "无法读取远程 RDP 证书指纹。请在用户配置中填写该主机证书的 SHA-256 指纹。",
                 NativeAuthorizationResult.BindingUnavailable=>"无法读取或保存此账号的本机连接记录。请检查 SoulLink 配置目录。",
                 _=>"无法使用此账号的连接配置。请检查登录名、已保存密码和画面尺寸。"
             };

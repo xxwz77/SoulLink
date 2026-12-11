@@ -45,7 +45,13 @@ internal static class SoulLinkRdpModule
         archive.Entries.Count == Payload.Length + 2 &&
         Payload.All(file => archive.GetEntry(PayloadDirectory + "/" + file.Name) is { Length: > 0 and <= 32 * 1024 * 1024 });
 
-    internal static void ExtractPayload(ZipArchive archive, string directory)
+    internal static bool SupportsConfiguredTargets(string package)
+    {
+        using var file=File.OpenRead(Path.Combine(package,"soullink_official_login.dll"));
+        return Convert.ToHexString(SHA256.HashData(file))==A3PinnedNativeBundle.DeferredPackageHash;
+    }
+
+    internal static void ExtractPayload(ZipArchive archive, string directory, bool legacy)
     {
         string payload = Path.Combine(directory, PayloadDirectory);
         Directory.CreateDirectory(payload);
@@ -56,7 +62,9 @@ internal static class SoulLinkRdpModule
             entry.ExtractToFile(target);
             if (hash == null) continue;
             using var file = File.OpenRead(target);
-            if (!string.Equals(Convert.ToHexString(SHA256.HashData(file)), hash, StringComparison.Ordinal))
+            string expected = legacy && hash == A3PinnedNativeBundle.DeferredPackageHash
+                ? A3PinnedNativeBundle.LegacyDeferredPackageHash : hash;
+            if (!string.Equals(Convert.ToHexString(SHA256.HashData(file)), expected, StringComparison.Ordinal))
                 throw new InvalidDataException("SoulLink RDP 原生组件与本版宿主的审核记录不一致。");
         }
     }

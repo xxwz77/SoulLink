@@ -22,15 +22,15 @@ internal static class NativeRdpWorkerEndpoint
         var plan=request.Approval;
         if(plan==null || plan.Target==null || !plan.ValidFor(plan.Target) || !request.Evidence.Valid ||
             plan.PeerSha256!=request.Evidence.PeerSha256 ||
-            !string.Equals(plan.Target.Profile,context.Slot.ToString(),StringComparison.OrdinalIgnoreCase) ||
+            NativeDeferredEnrollment.Slot(plan.Target) != context.Slot ||
+            !NativeRdpTargetConfiguration.IsExact(plan.Target) ||
             !string.Equals(plan.Target.Login,context.Login,StringComparison.OrdinalIgnoreCase) ||
-            !plan.Target.LocalDelivery ||
-            !IPAddress.TryParse(plan.Target.Host,out var address) || address.AddressFamily!=AddressFamily.InterNetwork ||
-            !IPAddress.IsLoopback(address) || plan.Target.Port is <=0 or >65535 ||
             request.Graphics!=(request.RasterSection==0) || request.Graphics!=(request.WakeEvent==0))
             throw new InvalidDataException("Invalid exact RDP worker scope");
 
 #if NATIVE_A3_RETAINED_GPU
+        if(request.Graphics && !A3TabGraphicsDiagnostic.SupportsSavedGpuScope(plan.Target))
+            throw new InvalidDataException("GPU is unavailable for this RDP target");
         using var window=request.Graphics
             ?await Application.Current.Dispatcher.InvokeAsync(()=>new NativeRdpWorkerGpuWindow(request.GpuParent,context.HostPid))
             :null;
@@ -100,17 +100,18 @@ internal static class NativeRdpWorkerEndpoint
                     bundle=gpu;
                 }
 #endif
-                using var socket=new Socket(AddressFamily.InterNetwork,SocketType.Stream,ProtocolType.Tcp);
+                Socket transport;
                 using(var dial=CancellationTokenSource.CreateLinkedTokenSource(token))
                 {
                     dial.CancelAfter(TimeSpan.FromSeconds(4));
-                    try{socket.ConnectAsync(new IPEndPoint(address,target.Port),dial.Token).AsTask().GetAwaiter().GetResult();}
+                    try{transport=NativeRdpTargetConfiguration.ConnectAsync(target,dial.Token).GetAwaiter().GetResult();}
                     catch(OperationCanceledException) when(!token.IsCancellationRequested)
                     {result=new(NativePeerOutcome.TransientBeforeCredential,NativeLoginOutcome.Unknown);return;}
                     catch(SocketException e) when(e.SocketErrorCode is SocketError.ConnectionRefused or SocketError.TimedOut or
                         SocketError.NetworkDown or SocketError.ConnectionReset)
                     {result=new(NativePeerOutcome.TransientBeforeCredential,NativeLoginOutcome.Unknown);return;}
                 }
+                using var socket=transport;
                 if(!Current() || bundle.SnapshotDeferredPeer(target)!=request.Evidence)return;
                 ApplicationLog.Write("rdp-native-startup",$"worker attempt={context.Attempt:N} stage=verified-transport-open rendering={(request.Graphics?"GPU":"CPU")}");
 #if NATIVE_A3_RETAINED_GPU

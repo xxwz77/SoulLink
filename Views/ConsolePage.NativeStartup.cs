@@ -143,9 +143,10 @@ public partial class ConsolePage
         IReadOnlyList<NativeStartupSlot> Read()=>_rows.Select(row=>
         {
             var account=row.Account;
+            var target=ManualDevTarget(account) is {} raw ? ExactNativeTabTarget(raw)?.Target : null;
             return new NativeStartupSlot(account.Id,account.RdpBackend==RdpClientBackend.SoulLink &&
-                ManualDevTarget(account) is {} raw && ExactNativeTabTarget(raw)!=null,
-                AccountScope.UsesLocalDelivery(account),OpensAutomatically(account.Id),
+                target!=null,
+                target is { LocalDelivery:true } or { CertificateFingerprint:not null },OpensAutomatically(account.Id),
                 row.Console is {IsConnected:true} or {IsRdpConnecting:true});
         }).ToArray();
         async Task<NativeStartupDecision> PrepareAndSubmit(string id)

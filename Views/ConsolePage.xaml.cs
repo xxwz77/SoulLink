@@ -2594,6 +2594,7 @@ namespace SoulLink.Views
                 Note = src.Note,
                 RdpHost = src.RdpHost,
                 RdpPort = src.RdpPort,
+                RdpCertificateFingerprint = src.RdpCertificateFingerprint,
                 RdpBackend = src.RdpBackend,
                 RdpInitialRenderMode = src.RdpInitialRenderMode,
                 RdpAutomaticMaskEnabled = src.RdpAutomaticMaskEnabled,
@@ -2764,6 +2765,7 @@ namespace SoulLink.Views
             HostBox.Text = a.RdpHost ?? "";
             UpdateLanPairingEntry(a);
             PortBox.Text = (a.RdpPort > 0 ? a.RdpPort : 3389).ToString();
+            NativeRdpFingerprintBox.Text = a.RdpCertificateFingerprint ?? "";
             UserBox.Text = a.EffectiveRdpUserName;
             WidthBox.Text = (a.RdpWidth > 0 ? a.RdpWidth : 1280).ToString();
             HeightBox.Text = (a.RdpHeight > 0 ? a.RdpHeight : 720).ToString();
@@ -2910,6 +2912,17 @@ namespace SoulLink.Views
                 return false;
             }
             string host = (HostBox.Text ?? "").Trim();
+            string? fingerprint = a.RdpCertificateFingerprint;
+            if (a.RdpBackend == RdpClientBackend.SoulLink && _supportsConfiguredRdpTargets)
+            {
+                fingerprint = NativeRdpTargetConfiguration.NormalizeFingerprint(NativeRdpFingerprintBox.Text);
+                if (fingerprint == null && !string.IsNullOrWhiteSpace(NativeRdpFingerprintBox.Text))
+                {
+                    CfgSub.Text = "请填写远程 RDP 证书的 64 位十六进制 SHA-256 指纹。";
+                    NativeRdpFingerprintBox.Focus();
+                    return false;
+                }
+            }
             if (!LanAgentHost.CanEditPairedEndpoint(a, host, login))
             {
                 CfgSub.Text = "更改远端地址或 Windows 登录名前，请先解除此账号的局域网配对。";
@@ -2927,6 +2940,7 @@ namespace SoulLink.Views
             a.DisplayName = (NameBox.Text ?? "").Trim();
             a.RdpHost = host;
             a.RdpPort = int.TryParse((PortBox.Text ?? "").Trim(), out int p) && p > 0 && p <= 65535 ? p : 3389;
+            a.RdpCertificateFingerprint = fingerprint;
 
             string u = (UserBox.Text ?? "").Trim();
             a.RdpUserName = u.Length == 0 ? a.UserName : u;
@@ -3033,7 +3047,16 @@ namespace SoulLink.Views
                 return false;
             }
             var account = row.Account;
+            var fingerprint = NativeRdpTargetConfiguration.NormalizeFingerprint(NativeRdpFingerprintBox.Text);
+            if (_supportsConfiguredRdpTargets &&
+                !RdpSessionOperation.UsesLocalSession(host, AccountScope.IsLanAgentPaired(account)) && fingerprint == null)
+            {
+                CfgSub.Text = "请填写远程 RDP 证书的 64 位十六进制 SHA-256 指纹。";
+                NativeRdpFingerprintBox.Focus();
+                return false;
+            }
             if (host == account.RdpHost && port == account.RdpPort &&
+                (!_supportsConfiguredRdpTargets || fingerprint == account.RdpCertificateFingerprint) &&
                 UserBox.Text.Trim() == account.EffectiveRdpUserName && PasswordBox.Password.Length == 0 &&
                 WidthBox.Text.Trim() == account.RdpWidth.ToString() && HeightBox.Text.Trim() == account.RdpHeight.ToString())
                 return true;

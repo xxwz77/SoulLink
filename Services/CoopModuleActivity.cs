@@ -16,10 +16,13 @@ internal static class CoopModuleActivity
     private sealed record Entry(string AccountId, Guid? Role, string Action, string Result, string? Reason);
     internal sealed record Item(DateTimeOffset At, string Action, string Result, string? Reason);
 
-    internal static void Write(string? accountId, Guid? role, string action, string result, string? reason = null)
+    internal static void Write(string? accountId, Guid? role, string action, string result, string? reason = null) =>
+        Write(accountId, role, action, result, reason, null);
+
+    internal static void Write(string? accountId, Guid? role, string action, string result, string? reason, int? sessionId)
     {
         if (string.IsNullOrWhiteSpace(accountId)) return;
-        int? id = AccountStateCenter.Get(accountId)?.SessionId;
+        int? id = sessionId ?? AccountStateCenter.Get(accountId)?.SessionId;
         ApplicationLog.Write("app", Marker + JsonSerializer.Serialize(new Entry(accountId, role, action, result, reason)),
             id is > 0 ? "session-" + id.Value.ToString(CultureInfo.InvariantCulture) : null);
     }

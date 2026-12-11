@@ -39,6 +39,7 @@ internal sealed partial class CoopWaitRoomControl
     private readonly TextBlock _bgiSummary = Text("", "TextSecondary");
     private readonly TextBlock _planHint = Text("", "TextSecondary");
     private readonly CoopAlternateScheduleControl _alternateSchedule = new();
+    private readonly CheckBox _departureLogsOnly = new() { Content = "只看发车日志" };
     private readonly TextBlock _activityItems = Text("", "TextSecondary");
     private FrameworkElement[] _workspaces = [];
     private DateTimeOffset? _lastRoomSuccess;
@@ -110,11 +111,16 @@ internal sealed partial class CoopWaitRoomControl
         var logRefresh = new Button { Content = "刷新日志", HorizontalAlignment = HorizontalAlignment.Left, Margin = new(0, 0, 0, 8) };
         logRefresh.SetResourceReference(StyleProperty, "GhostButton");
         logRefresh.Click += (_, _) => RefreshEvents();
+        _departureLogsOnly.VerticalAlignment = VerticalAlignment.Center;
+        _departureLogsOnly.Margin = new Thickness(12, 0, 0, 8);
+        _departureLogsOnly.Checked += (_, _) => RefreshEvents();
+        _departureLogsOnly.Unchecked += (_, _) => RefreshEvents();
+        var logActions = new WrapPanel { Children = { logRefresh, _departureLogsOnly } };
         _workspaces = [
             BuildRoomWorkspace(actions),
             Section("狗粮排程", _planHint, _schedule, _alternateSchedule),
             BuildRideWorkspace(),
-            Section("联机狗粮日志", logRefresh, _activityItems),
+            Section("联机狗粮日志", logActions, _activityItems),
             Section("角色与 BetterGI 配置", _roleDetails, _roleEditor)
         ];
         _sections.SelectionChanged += (_, _) => OpenSection();
@@ -536,7 +542,10 @@ internal sealed partial class CoopWaitRoomControl
         {
             var events = await Task.Run(() => CoopModuleActivity.Read(account, ct), ct);
             if (ct.IsCancellationRequested || SelectedAccountId != account || _sections.SelectedIndex != LogPage) return;
-            _activityItems.Text = events.Length == 0 ? "本会话近七天没有已归档的联机狗粮日志。上线、下线、发车和配置操作会记录在这里。"
+            bool departuresOnly = _departureLogsOnly.IsChecked == true;
+            if (departuresOnly) events = events.Where(item => item.Action.StartsWith("发车", StringComparison.Ordinal)).ToArray();
+            _activityItems.Text = events.Length == 0
+                ? departuresOnly ? "本会话近七天没有已归档的发车日志。" : "本会话近七天没有已归档的联机狗粮日志。"
                 : string.Join("\n", events.Select(item => $"{Local(item.At)} · {item.Action} · {item.Result}" +
                     (item.Reason == null ? "" : " · " + item.Reason)));
         }

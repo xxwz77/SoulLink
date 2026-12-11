@@ -69,9 +69,10 @@ public partial class ConsolePage
             _manualDevRdp?.SelectManual(account?.RdpBackend==RdpClientBackend.SoulLink);
             SoulLinkRdpBackendOption.Visibility=devChoice?Visibility.Visible:Visibility.Collapsed;
             SoulLinkRdpBackendOption.IsEnabled=_isMainQaView || (_normalDevRdpEnrollment != null &&
-                manualTarget != null && ExactNativeTabTarget(manualTarget) != null);
+                (_supportsConfiguredRdpTargets || manualTarget != null && ExactNativeTabTarget(manualTarget) != null));
             SoulLinkRdpBackendOption.ToolTip = SoulLinkRdpBackendOption.IsEnabled ? null :
-                _normalDevRdpEnrollment == null ? NativeRdpUnavailableReason() : "当前模块仅支持核验后的本机 A2、A3 回环配置。";
+                _normalDevRdpEnrollment == null ? NativeRdpUnavailableReason() :
+                "请更新 SoulLink RDP 模块以连接自己的 Windows 账号。";
             bool eligible = RdpConsole.FreeRdpEligibleFor(account);
             var renderFeature = eligible ? ExperimentalModule.RenderFeature : null;
             bool available = renderFeature != null;
