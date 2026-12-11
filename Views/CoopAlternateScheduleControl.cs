@@ -41,6 +41,14 @@ internal sealed class CoopAlternateScheduleControl : StackPanel
         Children.Add(Field("定时上线的停止候车时间（可空）", _cutoff));
         Children.Add(Field("等车超时分钟数（0 为不限时）", _idle));
         Children.Add(_closeAdmittedBgi);
+        var holdingTimeout = new TextBlock
+        {
+            Text = "占位满 50 分钟后关闭原神，确认退出满 5 分钟后释放席位。",
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new(0, 0, 0, 6)
+        };
+        holdingTimeout.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        Children.Add(holdingTimeout);
         Children.Add(_closeGame);
         Children.Add(_logoff);
         _save.SetResourceReference(StyleProperty, "GhostButton");

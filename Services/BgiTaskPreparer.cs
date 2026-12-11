@@ -132,6 +132,34 @@ namespace SoulLink.Services
             process.Kill();
         }
 
+        internal static async Task<bool> CloseSessionGameAsync(int sessionId, Func<bool> authorized, CancellationToken ct)
+        {
+            if (!authorized()) return false;
+            var candidates = Process.GetProcessesByName("YuanShen");
+            try
+            {
+                var target = candidates.Where(process => !process.HasExited && process.SessionId == sessionId).ToArray();
+                if (target.Length == 0) return authorized();
+                if (target.Length != 1 || !authorized()) return false;
+                ct.ThrowIfCancellationRequested();
+                KillOwnedProcess(target[0], sessionId);
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                deadline.CancelAfter(TimeSpan.FromSeconds(15));
+                await target[0].WaitForExitAsync(deadline.Token).ConfigureAwait(false);
+                return authorized() && !HasSessionGameProcess(sessionId);
+            }
+            catch (Exception error) when (BgiProcessProbe.IsProcessReadError(error) || error is OperationCanceledException)
+            { return false; }
+            finally { foreach (var process in candidates) process.Dispose(); }
+        }
+
+        private static bool HasSessionGameProcess(int sessionId)
+        {
+            var candidates = Process.GetProcessesByName("YuanShen");
+            try { return candidates.Any(process => !process.HasExited && process.SessionId == sessionId); }
+            finally { foreach (var process in candidates) process.Dispose(); }
+        }
+
         /// <summary>结束该会话里所有同名进程。</summary>
         private static void KillAllInSession(string name, int sessionId)
         {

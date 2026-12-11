@@ -67,16 +67,20 @@ internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchS
             else if (evidence.HostAllPositioned)
                 await seat.ReportAsync("host-positioned", null, ct).ConfigureAwait(false);
         }
-        else if (evidence.GuestPosition is >= 2 and <= 4)
+        else if (evidence.GuestReturned && evidence.GuestPosition is >= 2 and <= 4)
         {
-            if (evidence.GuestReturned)
-                await seat.ReportAsync("guest-returned", evidence.GuestPosition, ct).ConfigureAwait(false);
-            else if (evidence.GuestRouteFinished)
-            {
-                string stage = evidence.GuestHolding ? "guest-holding" : "guest-positioned";
-                if (await seat.ReportAsync(stage, evidence.GuestPosition, ct).ConfigureAwait(false) && seat.CloseAfterPositioned)
-                    await seat.CloseBetterGiAsync(evidence.GroupStartedAtMs, ct).ConfigureAwait(false);
-            }
+            await seat.ReportAsync("guest-returned", evidence.GuestPosition, ct).ConfigureAwait(false);
+        }
+        else if (await seat.IsHoldingTimeoutDueAsync(TimeSpan.FromMinutes(50), ct).ConfigureAwait(false))
+        {
+            if (await seat.CloseGameAsync(ct).ConfigureAwait(false))
+                await seat.ReportAsync("guest-timeout", null, ct).ConfigureAwait(false);
+        }
+        else if (evidence.GuestRouteFinished && evidence.GuestPosition is >= 2 and <= 4)
+        {
+            string stage = evidence.GuestHolding ? "guest-holding" : "guest-positioned";
+            if (await seat.ReportAsync(stage, evidence.GuestPosition, ct).ConfigureAwait(false) && seat.CloseAfterPositioned)
+                await seat.CloseBetterGiAsync(evidence.GroupStartedAtMs, ct).ConfigureAwait(false);
         }
     }
 

@@ -23,6 +23,8 @@ internal interface ICoopSeatObservation
     Task<BgiCoopSeatEvidence> ReadAsync(CancellationToken ct);
     Task<bool> ReportAsync(string observation, int? position, CancellationToken ct);
     Task CloseBetterGiAsync(long groupStartedAtMs, CancellationToken ct);
+    Task<bool> IsHoldingTimeoutDueAsync(TimeSpan minimumRideAge, CancellationToken ct);
+    Task<bool> CloseGameAsync(CancellationToken ct);
 }
 
 internal enum CoopReleasedSeatState { Waiting, Ready, Joined, JoinRejected, Closed }

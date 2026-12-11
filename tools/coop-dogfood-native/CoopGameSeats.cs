@@ -160,11 +160,14 @@ internal sealed class CoopGameSeatLedger(INativeCoopJournal journal, TimeProvide
 
     // The caller verifies the receipt against the current alternate assignment.
     internal bool ReceiveGuestRelease(CoopSelection selection, Guid currentAttempt, string ownUid,
-        CoopGameRelease receipt, Func<bool> isCurrent)
+        CoopGameRelease receipt, Func<bool> isCurrent, DateTimeOffset? requeueAt = null)
     {
         if (selection.Role != LocalRole.Alternate || receipt.AttemptId != currentAttempt ||
             !ValidRelease(receipt) || receipt.GuestSeat != selection.Seat || receipt.GuestUid != ownUid) return false;
-        var readyAt = clock.GetUtcNow() + ReleaseDelay;
+        var now = clock.GetUtcNow();
+        if (requeueAt > now.AddMinutes(10)) return false;
+        var readyAt = requeueAt.HasValue && requeueAt.Value >= now ? requeueAt.Value
+            : requeueAt.HasValue ? now : now + ReleaseDelay;
         return Update(selection, isCurrent, room => room.Canceled || CurrentRide(room) != currentAttempt ||
             room.GuestRelease?.AttemptId == currentAttempt ? null : room with
             { GuestRelease = new(currentAttempt, selection.BindingGeneration, receipt with { SourceRawId = null, KickObservation = null }, readyAt) });

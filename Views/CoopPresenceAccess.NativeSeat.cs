@@ -12,7 +12,7 @@ namespace SoulLink.Views;
 
 internal sealed partial class CoopPresenceAccess
 {
-    private sealed record NativeSeatReceipt(Guid RideId, Guid Seat, string Observation, bool MayClose);
+    private sealed record NativeSeatReceipt(Guid RideId, Guid Seat, string Observation, bool MayClose, bool TimeoutDue);
 
     private sealed class NativeSeatObservation(CoopPresenceAccess access, CoopSelection selection, Profile profile,
         CoopPresenceRide ride, Func<bool> current) : ICoopSeatObservation
@@ -35,8 +35,18 @@ internal sealed partial class CoopPresenceAccess
 
         public async Task<bool> ReportAsync(string observation, int? position, CancellationToken ct)
         {
-            if (!IsCurrent()) return false;
-            _mayClose = false;
+            var receipt = await SendObservationAsync(observation, position, ct).ConfigureAwait(false);
+            _mayClose = observation is ("guest-holding" or "guest-positioned") && receipt?.MayClose == true;
+            return _mayClose;
+        }
+
+        public async Task<bool> IsHoldingTimeoutDueAsync(TimeSpan minimumRideAge, CancellationToken ct) =>
+            !IsHost && access._clock.GetUtcNow() - ride.StartedAt >= minimumRideAge &&
+            (await SendObservationAsync("guest-timeout-status", null, ct).ConfigureAwait(false))?.TimeoutDue == true;
+
+        private async Task<NativeSeatReceipt?> SendObservationAsync(string observation, int? position, CancellationToken ct)
+        {
+            if (!IsCurrent()) return null;
             string identity = $"native-seat:{ride.Ride:N}:{selection.Seat:N}:{observation}";
             var command = new Guid(SHA256.HashData(Encoding.ASCII.GetBytes(identity)).AsSpan(0, 16));
             using var reply = await access.SendAsync(profile, "observe-seat", command, ride.Lease, ct,
@@ -44,13 +54,31 @@ internal sealed partial class CoopPresenceAccess
             if (!reply.IsSuccessStatusCode || !IsCurrent() ||
                 await reply.Content.ReadFromJsonAsync<NativeSeatReceipt>(ct).ConfigureAwait(false) is not { } receipt ||
                 receipt.RideId != ride.Ride || receipt.Seat != selection.Seat || receipt.Observation != observation)
-                return false;
-            _mayClose = observation is ("guest-holding" or "guest-positioned") && receipt.MayClose;
-            return _mayClose;
+                return null;
+            return receipt;
         }
 
         public Task CloseBetterGiAsync(long groupStartedAtMs, CancellationToken ct) => _mayClose && IsCurrent()
             ? access.ClosePositionedBetterGiAsync(selection, profile, ride,
                 DateTimeOffset.FromUnixTimeMilliseconds(groupStartedAtMs), IsCurrent, ct) : Task.CompletedTask;
+
+        public async Task<bool> CloseGameAsync(CancellationToken ct)
+        {
+            if (IsHost || !IsCurrent()) return false;
+            var config = App.Config;
+            var account = AccountScope.Accounts(config).SingleOrDefault(a => a.Id == ride.LocalAccountId && AccountScope.UsesLocalDelivery(a));
+            if (account == null) return false;
+            bool Authorized() => ReferenceEquals(config, App.Config) && IsCurrent() &&
+                !access.AuthorizedSeats().Any(seat => seat.Selection.Seat != selection.Seat &&
+                    access.Find(seat.Selection)?.LocalAccountId == account.Id &&
+                    access.Host.Read(seat.Selection).Online is CoopWriteOutcome.Confirmed or CoopWriteOutcome.Unknown or CoopWriteOutcome.Pending);
+            var session = SessionService.Find(await SessionService.QueryAsync().ConfigureAwait(false), account.UserName);
+            if (session == null || FlowRunner.BindLocalSession(account.Id, session.Id, config, Authorized, out _) is not { } owns || !owns())
+                return false;
+            bool closed = await BgiTaskPreparer.CloseSessionGameAsync(session.Id, owns, ct).ConfigureAwait(false);
+            CoopModuleActivity.Write(account.Id, selection.Seat, "占位超时", closed ? "已确认原神退出" : "未确认原神退出",
+                $"车次标识 {ride.Ride:N}", session.Id);
+            return closed && owns();
+        }
     }
 }

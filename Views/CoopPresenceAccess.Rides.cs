@@ -22,7 +22,8 @@ internal sealed partial class CoopPresenceAccess
         DateTimeOffset? DepartedAt = null);
     private readonly ICoopRideRules? _rideRules;
     private bool _rideRulesSuspended;
-    private sealed record Release(Guid RideId, Guid EventId, Guid RecipientSeat, string? RecipientUid, int Position, long AdmissionSequence);
+    private sealed record Release(Guid RideId, Guid EventId, Guid RecipientSeat, string? RecipientUid, int Position, long AdmissionSequence,
+        DateTimeOffset? RequeueAt = null);
     private readonly ConcurrentDictionary<Guid, (Guid Ride, int Position, long Admission)> _boundEntries = new();
 
     internal bool TrySuspendRideRules()
@@ -249,7 +250,7 @@ internal sealed partial class CoopPresenceAccess
             if (receipt == null || receipt.RideId != ride.Ride || receipt.RecipientSeat != selection.Seat || receipt.RecipientUid != profile.Uid)
                 return false;
             if (Host.GameSeats.ReceiveGuestRelease(selection, ride.Ride, profile.Uid, new(receipt.RideId, receipt.EventId,
-                receipt.RecipientSeat, receipt.RecipientUid, receipt.Position, receipt.AdmissionSequence), isCurrent))
+                receipt.RecipientSeat, receipt.RecipientUid, receipt.Position, receipt.AdmissionSequence), isCurrent, receipt.RequeueAt))
                 CoopModuleActivity.Write(ride.LocalAccountId, selection.Seat, "释放席位", "已收到服务端确认",
                     $"车次标识 {ride.Ride:N}");
         }
