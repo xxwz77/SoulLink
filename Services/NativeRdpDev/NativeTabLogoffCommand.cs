@@ -32,7 +32,7 @@ internal sealed class NativeTabLogoffCommand
         var target=approval.Target;
         if(exact.TransportId==Guid.Empty || !approval.ValidFor(target) ||
             exact.PeerSha256!=approval.PeerSha256 || !target.LocalDelivery ||
-            target.Profile is not ("A2" or "A3") || !hint.Valid || host<=0 ||
+            string.IsNullOrWhiteSpace(target.Profile) || !hint.Valid || host<=0 ||
             hint.SessionId==host || hint.SessionId==console || !IPAddress.TryParse(target.Host,out var address) ||
             address.AddressFamily!=AddressFamily.InterNetwork || !IPAddress.IsLoopback(address))
             return null;

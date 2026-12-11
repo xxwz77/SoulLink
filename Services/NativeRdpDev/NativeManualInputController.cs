@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 
 namespace SoulLink.Services;
 
-internal enum NativeManualAction : uint { Probe, Unlock, Relock, KeyDown, KeyUp, Move, ButtonDown, ButtonUp, Wheel }
+internal enum NativeManualAction : uint { Probe, Unlock, Relock, KeyDown, KeyUp, Move, ButtonDown, ButtonUp, Wheel, Synchronize }
 internal enum NativeManualCondition { Unavailable, Locked, Unlocking, Taken }
 internal readonly record struct NativeManualEvent(NativeManualAction Action,ushort Code=0,ushort Flags=0,
     ushort X=0,ushort Y=0,short Wheel=0)
@@ -60,15 +60,19 @@ internal interface IExactNativeManualInput
 internal sealed class NativeManualInputController(Guid exactAttempt,TimeProvider? time=null,
     NativeTabInputTiming? timing=null,NativeTabVisualInputTiming? visualTiming=null,Action? wakeReader=null)
 {
-    private const int Capacity=40;
+    private const int Capacity=128;
     private const uint Applied=0, NoChange=1, WriteFailed=0x404, Unsupported=0x400;
+    private const uint BadInput=0x100, RateLimited=0x403;
+    private const ushort RepeatKeyFlag = 4;
     private static readonly TimeSpan FreshAge=TimeSpan.FromMilliseconds(300);
     private readonly TimeProvider _time=time??TimeProvider.System;
     private readonly object _gate=new();
     private readonly List<(NativeManualEvent Event,long At)> _queue=new(Capacity);
     private readonly HashSet<int> _keys=[];
     private readonly HashSet<ushort> _buttons=[];
-    private sealed record Grant(NativeManualScope Scope,ulong Id);
+    private readonly HashSet<int> _sentKeys=[];
+    private readonly HashSet<ushort> _sentButtons=[];
+    private sealed record Grant(NativeManualScope Scope,ulong Id,ushort? ToggleFlags=null);
     private NativeManualScope? _probed,_attemptedProbe;
     private Grant? _requested,_sent;
     private ulong _positive;
@@ -88,13 +92,13 @@ internal sealed class NativeManualInputController(Guid exactAttempt,TimeProvider
         }
     }
 
-    internal bool Unlock(NativeManualScope scope)
+    internal bool Unlock(NativeManualScope scope, ushort? toggleFlags = null)
     {
         lock(_gate)
         {
             if(_fatal || _unsupported || _sent!=null || _requested!=null || !Owned(scope) || !Same(_probed,scope) ||
                 _positive==ulong.MaxValue)return false;
-            _requested=new(scope,++_positive);
+            _requested=new(scope,++_positive,toggleFlags);
             wakeReader?.Invoke();
             return true;
         }
@@ -123,6 +127,7 @@ internal sealed class NativeManualInputController(Guid exactAttempt,TimeProvider
             if(_fatal || _unsupported || _sent is not {} sent || _requested?.Id!=sent.Id)return false;
             if(!Owned(scope) || !Same(sent.Scope,scope)){RevokeLocked();return false;}
             if(!Validate(scope,evt,repeat))return false;
+            if(repeat)evt=evt with {Flags=(ushort)(evt.Flags|RepeatKeyFlag)};
             if(evt.Action==NativeManualAction.Move && _queue.Count>0 && _queue[^1].Event.Action==NativeManualAction.Move)
             { _queue[^1]=(evt,_time.GetTimestamp());return true; }
             if(_queue.Count==Capacity)
@@ -168,12 +173,20 @@ internal sealed class NativeManualInputController(Guid exactAttempt,TimeProvider
                 else if(_unsupported || now is not {} scope || !Owned(scope))return true;
                 else if(_sent is {} active && _requested?.Id==active.Id)
                 {
-                    if(_queue.Count==0)return true;
-                    var head=_queue[0];
-                    if(_time.GetElapsedTime(head.At)>FreshAge)
-                    {RevokeLocked();continue;}
-                    _queue.RemoveAt(0);evt=head.Event;use=scope;id=active.Id;
-                    if(timing!=null || visualTiming!=null)enqueuedAt=head.At;
+                    use=scope;id=active.Id;
+                    if(active.ToggleFlags is ushort toggleFlags)
+                    {
+                        evt=new(NativeManualAction.Synchronize,Flags:toggleFlags);
+                    }
+                    else
+                    {
+                        if(_queue.Count==0)return true;
+                        var head=_queue[0];
+                        if(_time.GetElapsedTime(head.At)>FreshAge)
+                        {RevokeLocked();continue;}
+                        _queue.RemoveAt(0);evt=head.Event;
+                        if(timing!=null || visualTiming!=null)enqueuedAt=head.At;
+                    }
                 }
                 else if(_requested is {} pending)
                 {
@@ -217,15 +230,21 @@ internal sealed class NativeManualInputController(Guid exactAttempt,TimeProvider
                         if(status==Unsupported)_unsupported=true;
                         break;
                     case NativeManualAction.Unlock:
-                        if(status==Applied)_sent=new(use,id); // even after focus changed during write, worker must relock old grant
+                        if(status==Applied)_sent=new(use,id,_requested?.Id==id?_requested.ToggleFlags:null); // cleanup an old grant even if focus changed during write
                         else {RevokeLocked();_probed=null;}
                         break;
                     case NativeManualAction.Relock:
                         _sent=null;
+                        _sentKeys.Clear();
+                        _sentButtons.Clear();
                         if(!written && status!=0x402){_fatal=true;return false;}
                         break;
                     default:
-                        if(written)_sent=new(use,id);
+                        // The writer did not send or transfer ownership on unsupported input
+                        // or a rate-limited event. A failed release goes through native cleanup.
+                        if (status==Applied || (status==NoChange && evt.Action is NativeManualAction.KeyUp or NativeManualAction.ButtonUp))
+                            ObserveSent(evt);
+                        if(written || (status is BadInput or RateLimited) && !OwesRelease(evt))_sent=new(use,id);
                         else {RevokeLocked();_probed=null;}
                         break;
                 }
@@ -242,11 +261,32 @@ internal sealed class NativeManualInputController(Guid exactAttempt,TimeProvider
         return true;
     }
 
+    private bool OwesRelease(NativeManualEvent evt) => evt.Action switch
+    {
+        NativeManualAction.KeyUp => _sentKeys.Contains(KeyIdentity(evt)),
+        NativeManualAction.ButtonUp => _sentButtons.Contains(evt.Code),
+        _ => false
+    };
+
+    private void ObserveSent(NativeManualEvent evt)
+    {
+        switch (evt.Action)
+        {
+            case NativeManualAction.KeyDown when evt.Flags!=2: _sentKeys.Add(KeyIdentity(evt)); break;
+            case NativeManualAction.KeyUp: _sentKeys.Remove(KeyIdentity(evt)); break;
+            case NativeManualAction.ButtonDown: _sentButtons.Add(evt.Code); break;
+            case NativeManualAction.ButtonUp: _sentButtons.Remove(evt.Code); break;
+        }
+    }
+
+    private static int KeyIdentity(NativeManualEvent evt) => evt.Code | ((evt.Flags & ~RepeatKeyFlag) << 8);
+
     private bool Validate(NativeManualScope scope,NativeManualEvent evt,bool repeat)
     {
         if(evt.Action is NativeManualAction.KeyDown or NativeManualAction.KeyUp)
         {
-            if(evt.Code is 0 or >0x7f || evt.Flags>1 || evt.X!=0 || evt.Y!=0 || evt.Wheel!=0)return false;
+            if(evt.Code is 0 or >0x7f || evt.Flags>2 || evt.Flags==2 && evt.Code!=0x45 ||
+                evt.X!=0 || evt.Y!=0 || evt.Wheel!=0)return false;
             int key=evt.Code|(evt.Flags<<8);
             if(evt.Action==NativeManualAction.KeyUp)return !repeat && _keys.Remove(key);
             return repeat?_keys.Contains(key):_keys.Add(key);
@@ -258,8 +298,8 @@ internal sealed class NativeManualInputController(Guid exactAttempt,TimeProvider
         return evt.Action switch
         {
             NativeManualAction.Move=>evt.Code==0,
-            NativeManualAction.ButtonDown=>evt.Code is >=1 and <=3 && _buttons.Add(evt.Code),
-            NativeManualAction.ButtonUp=>evt.Code is >=1 and <=3 && _buttons.Remove(evt.Code),
+            NativeManualAction.ButtonDown=>evt.Code is >=1 and <=5 && _buttons.Add(evt.Code),
+            NativeManualAction.ButtonUp=>evt.Code is >=1 and <=5 && _buttons.Remove(evt.Code),
             _=>false
         };
     }

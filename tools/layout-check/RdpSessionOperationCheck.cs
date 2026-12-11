@@ -124,6 +124,17 @@ result = RdpSessionOperation.Commit(expected, () => authorized, _ => { authorize
 Check(!result.ok && applications == 1, "permission is rechecked immediately before application");
 result = RdpSessionOperation.Commit(expected, () => true, _ => disconnected, () => consoleId, StubApply);
 Check(result.ok && applications == 2, "a verified off-console logoff calls only the injected test boundary");
+result = RdpSessionOperation.Commit(detached, () => true, _ => detached, () => consoleId,
+    StubApply, allowDisconnectedLogin: true);
+Check(result.ok && applications == 3, "an explicit command can log off the same verified WTSDisconnected login after the RDP transport clears");
+foreach (var changed in new[] { detached with { State = "Conn" }, detached with { State = "Active" },
+    detached with { OwnerSid = anotherSid }, detached with { LogonTime = detached.LogonTime + 1 },
+    detached with { Station = "Console" } })
+{
+    result = RdpSessionOperation.Commit(detached, () => true, _ => changed, () => consoleId,
+        StubApply, allowDisconnectedLogin: true);
+    Check(!result.ok && applications == 3, "command logoff rejects a changed or unverified disconnected login: " + changed);
+}
 
 var replacement = expected with { Id = 9, LogonTime = expected.LogonTime + 1 };
 var stages = new List<string>();

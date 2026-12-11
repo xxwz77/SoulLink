@@ -25,12 +25,12 @@ internal readonly record struct NativeTabPresentationStatus(DevGraphicsMode Requ
     internal string OverviewState => (Freeze, Effective) switch
     {
         _ when Restoring => "restoring",
-        _ when Frozen => "rdp-frozen",
+        _ when Effective == DevActualGraphicsMode.RemotePaused => "rdp-frozen",
+        _ when RemoteOutput == DevNativeOutputState.SuppressWritten => "remote-pause-requested",
         (NativeTabFreezeState.AwaitingMaskFrame, _) => "waiting-mask",
         (NativeTabFreezeState.WaitingForFirst, _) => "waiting-frame",
         (NativeTabFreezeState.Settling, _) => "pausing",
-        (NativeTabFreezeState.Retained, _) when WaitingForRemoteFreeze => "freezing",
-        (NativeTabFreezeState.Retained, _) => "render-paused",
+        (NativeTabFreezeState.Retained, _) => "local-frozen",
         (_, DevActualGraphicsMode.Reduced) => "reduced",
         _ => "normal"
     };

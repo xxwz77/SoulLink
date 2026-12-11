@@ -50,6 +50,8 @@ internal static class NativeRdpPointerCheck
                 Require(tile.State == NativeManualCondition.Unlocking, "takeover is pending before reader poll");
                 tile.Poll();
                 Require(tile.State == NativeManualCondition.Taken, "native acknowledgment grants control");
+                tile.ReportLayoutLeaveWithoutMoving();
+                Require(tile.State == NativeManualCondition.Taken, "layout under a stationary cursor preserves keyboard control");
                 int heldPolls = HoldAcrossStatusPoll(tile);
                 Require(heldPolls >= 1 && tile.PressIsHeld, "350ms hold retains the swallowed click across status polling");
                 Require(tile.Release(), "matching release is consumed locally");
@@ -138,7 +140,7 @@ internal static class NativeRdpPointerCheck
                     {
                         ClickEvents++;
                         Require(_gate.Unlock(_scope), "capture requests the selected exact grant");
-                        _gesture.ObservePicture(true);
+                        _gesture.BeginPointerTracking(ScreenPointer(), true);
                     });
                     return;
                 }
@@ -152,7 +154,7 @@ internal static class NativeRdpPointerCheck
             };
             _picture.PreviewMouseMove += (sender, e) =>
             {
-                if (IsSelected() && _gesture.ObservePicture(Map(out _))) Relock();
+                if (IsSelected() && _gesture.ObserveMotion(ScreenPointer(), Map(out _))) Relock();
                 if (_gesture.TakeoverPressHeld) e.Handled = true;
             };
         }
@@ -168,6 +170,14 @@ internal static class NativeRdpPointerCheck
 
         internal bool Press() => RaiseButton(Mouse.PreviewMouseDownEvent);
         internal bool Release() => RaiseButton(Mouse.PreviewMouseUpEvent);
+
+        internal void ReportLayoutLeaveWithoutMoving()
+        {
+            if (_gesture.ObserveMotion(ScreenPointer(), false)) Relock();
+            Poll();
+        }
+
+        private System.Drawing.Point ScreenPointer() => new((int)_pointer.X, (int)_pointer.Y);
 
         internal void Move(Point at)
         {

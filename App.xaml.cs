@@ -96,6 +96,13 @@ namespace SoulLink
             }
             if(TryStartNativeStartupQa(e))return;
             if(TryStartMainUiQa(e))return;
+            var commandArgs = RdpCommand.WithoutIdentity(e.Args);
+            if (commandArgs.Length > 0 && commandArgs[0].Equals(RdpCommand.Verb, StringComparison.OrdinalIgnoreCase))
+            {
+                Shutdown(await RunRdpCommandLineAsync(commandArgs));
+                return;
+            }
+            RdpCommandHost = commandArgs is [RdpCommand.HostSwitch];
             if(e.Args is ["--native-rdp-dev-endurance" or "--native-rdp-dev-endurance-output" or
                 "--native-rdp-dev-endurance-geometry" or "--native-a2-dev-preview" or "--native-a3-dev-preview"])
             {
@@ -275,6 +282,12 @@ namespace SoulLink
             try { Config = ConfigStore.Load(); }
             catch (ConfigReadException ex)
             {
+                if (RdpCommandHost)
+                {
+                    Breadcrumb("RDP 命令宿主无法读取配置");
+                    Shutdown(1);
+                    return;
+                }
                 MessageBox.Show("无法读取原配置，已停止启动以保留文件。\n\n" + ex.ConfigPath,
                     "SoulLink 配置读取失败", MessageBoxButton.OK, MessageBoxImage.Error);
                 Shutdown(1);
@@ -287,7 +300,7 @@ namespace SoulLink
 
             // 清理上次被强杀时遗留的投送任务与临时文件（正常退出会自行删除）。
             // ★ t2 启动优化：SweepTasks 同步跑 schtasks.exe /query，实测约 1.3s，挪后台不挡启动。
-            _ = Task.Run(() => { try { Services.LaunchSweeper.Sweep(); } catch { } });
+            if (!RdpCommandHost) _ = Task.Run(() => { try { Services.LaunchSweeper.Sweep(); } catch { } });
 
             // ★ 2.21.2：启动时按设置清理过期的备份与缓存。
             //   放后台线程：清理 872 MB 级目录可能要几秒，不能挡启动。
@@ -316,7 +329,7 @@ namespace SoulLink
                 catch { }
             });
 
-            var parsed = CommandLine.Parse(StartArgs);
+            var parsed = CommandLine.Parse(RdpCommandHost ? Array.Empty<string>() : StartArgs);
             QuietStart = parsed.WantsQuiet;
 
             if (parsed.WantsHelp)
@@ -368,12 +381,17 @@ namespace SoulLink
             }
             else
             {
-                _instanceMutex = Ipc.TryAcquire() ? Ipc.Owned : null;
+                _instanceMutex = Ipc.TryAcquire(requireMutex: RdpCommandHost) ? Ipc.Owned : null;
             }
 
             // 单实例：没有拿到互斥体说明已经有常驻实例了
             if (_instanceMutex == null)
             {
+                if (RdpCommandHost)
+                {
+                    Shutdown(0);
+                    return;
+                }
                 if (_startupRequest != null)
                 {
                     var resp = await Task.Run(() => Ipc.Send(_startupRequest!, 180000)).ConfigureAwait(true);
@@ -392,7 +410,7 @@ namespace SoulLink
 
             Breadcrumb("single instance acquired");
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
-            if (_startupRequest == null && Config.PendingAccountHistoryDeletes is { Count: > 0 })
+            if (!RdpCommandHost && _startupRequest == null && Config.PendingAccountHistoryDeletes is { Count: > 0 })
             {
                 var pending = Config.PendingAccountHistoryDeletes.ToArray();
                 var active = Config.Accounts.Select(account => account.UserName).ToArray();
@@ -415,20 +433,8 @@ namespace SoulLink
                 else LogBus.Warn("SYSTEM 计划任务需要管理员权限", "请从设置页以管理员身份重启 SoulLink。");
             }
 
-            // ★ 启动时检查手动代理模式：开着就直接进入等待，不投送任何代理。
-            //   这样用户设一次开关，之后每次启动都保持同样的行为。
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    if (!ManualAgentMode.Enabled) return;
-                    LogBus.Info("本机手动代理模式已开启", "等待用户在目标本机会话启动代理");
-                    var started = await ManualAgentMode.StartForOnlineAccountsAsync().ConfigureAwait(false);
-                    if (started.Count > 0)
-                        LogBus.Info("已准备等待管道", "会话 " + string.Join("、", started));
-                }
-                catch (Exception ex) { LogBus.Warn("初始化手动代理模式失败", ex.Message); }
-            });
+            if (RdpCommandHost) return;
+            StartManualAgentListeners();
 
             if (_startupRequest != null)
             {
@@ -461,6 +467,22 @@ namespace SoulLink
         }
 
         internal static void MaintainLogs() => ApplicationLog.Maintain(BrokerInstall.Root);
+
+        private static void StartManualAgentListeners()
+        {
+            if (!ManualAgentMode.Enabled) return;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    LogBus.Info("本机手动代理模式已开启", "等待用户在目标本机会话启动代理");
+                    var started = await ManualAgentMode.StartForOnlineAccountsAsync().ConfigureAwait(false);
+                    if (started.Count > 0)
+                        LogBus.Info("已准备等待管道", "会话 " + string.Join("、", started));
+                }
+                catch (Exception ex) { LogBus.Warn("初始化手动代理模式失败", ex.Message); }
+            });
+        }
 
         private static void WriteCommandLog(InvokeRequest req, IpcResponse resp)
         {
@@ -618,6 +640,9 @@ namespace SoulLink
 
         private async Task<IpcResponse> HandleIpcAsync(InvokeRequest req, bool sameWindowsUser)
         {
+            if (req.RdpOperation != null || req.RdpAccount != null)
+                return await HandleRdpCommandAsync(req, sameWindowsUser).ConfigureAwait(false);
+
             if (req.Show)
             {
                 await Dispatcher.InvokeAsync(() =>
@@ -636,7 +661,18 @@ namespace SoulLink
             return await Task.Run(() => RequestHandler.HandleAsync(req, Config, sameWindowsUser)).ConfigureAwait(false);
         }
 
-        public void ShowMainWindow() => ShowMainWindowCore(false);
+        public void ShowMainWindow()
+        {
+            bool resumeStartup = RdpCommandHost;
+            RdpCommandHost = false;
+            ShowMainWindowCore(false);
+            if (resumeStartup)
+            {
+                StartManualAgentListeners();
+                StartScheduledAutomation();
+                _window?.StartWindowServices();
+            }
+        }
 
         private void ShowMainWindowCore(bool startInTray)
         {
@@ -701,17 +737,7 @@ namespace SoulLink
                 catch (Exception ex) { LogBus.Error("启动运行记录宿主失败：" + ex.Message); }
 
                 // 启动进程内自动化流程扫描。
-                try
-                {
-#if NATIVE_A3_TAB_GFX_DIAGNOSTIC
-                    if (!A3TabGraphicsDiagnostic.IsRenderedCpuTest)
-#endif
-                        ScheduleRunnerHost.StartOnce(() => Config);
-                }
-                catch (Exception ex)
-                {
-                    LogBus.Error("启动定时调度失败：" + ex.Message);
-                }
+                if (!RdpCommandHost) StartScheduledAutomation();
 
                 // ★ 3.3.45 / t24：网页入口改由 WebHost 统一编排。
                 //   · 对外唯一端口 = AppSettings.WebPort（交给独立服务 SoulLink.TaskEdit 独占）；
@@ -770,6 +796,18 @@ namespace SoulLink
             window.WindowState = state;
             window.ShowInTaskbar = taskbar;
             window.ShowActivated = activated;
+        }
+
+        private static void StartScheduledAutomation()
+        {
+            try
+            {
+#if NATIVE_A3_TAB_GFX_DIAGNOSTIC
+                if (!A3TabGraphicsDiagnostic.IsRenderedCpuTest)
+#endif
+                    ScheduleRunnerHost.StartOnce(() => Config);
+            }
+            catch (Exception ex) { LogBus.Error("启动定时调度失败：" + ex.Message); }
         }
 
         public void ExitApp()

@@ -1448,7 +1448,7 @@ internal static partial class DesktopPlugins
         source.ReadExactly(dll);
         if (source.ReadByte() != -1) throw new InvalidDataException("插件包内容超出声明大小。");
         if (packageDirectory != null)
-            SoulLinkRdpModule.ExtractPayload(zip, packageDirectory, Version.Parse(offer.Version) < new Version(1, 0, 1));
+            SoulLinkRdpModule.ExtractPayload(zip, packageDirectory, Version.Parse(offer.Version));
         return new MemoryStream(dll, writable: false);
     }
 

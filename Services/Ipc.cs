@@ -32,7 +32,9 @@ namespace SoulLink.Services
         public static Mutex? Owned { get; private set; }
 
         /// <summary>true = 当前进程是唯一实例</summary>
-        public static bool TryAcquire()
+        public static bool TryAcquire() => TryAcquire(requireMutex: false);
+
+        internal static bool TryAcquire(bool requireMutex)
         {
             if (Owned != null) return true;
             Mutex? m = null;
@@ -47,12 +49,36 @@ namespace SoulLink.Services
             }
             catch
             {
+                if (requireMutex)
+                {
+                    m?.Dispose();
+                    return false;
+                }
                 // 权限异常时按“唯一实例”处理，至少不要挡住用户
                 Owned = m;
                 return true;
             }
             try { m?.Dispose(); } catch { }
             return false;
+        }
+
+        internal static bool InstanceExists()
+        {
+            if (!Mutex.TryOpenExisting(MutexName, out var instance)) return false;
+            instance.Dispose();
+            return true;
+        }
+
+        internal static async Task<IpcResponse?> SendRdpCommandAsync(InvokeRequest request, int connectTimeoutMs, CancellationToken ct)
+        {
+            using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, TokenImpersonationLevel.Identification);
+            await pipe.ConnectAsync(connectTimeoutMs, ct).ConfigureAwait(false);
+            using var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+            using var reader = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
+            await writer.WriteLineAsync(JsonSerializer.Serialize(request, Opt).AsMemory(), ct).ConfigureAwait(false);
+            var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+            return line == null ? null : JsonSerializer.Deserialize<IpcResponse>(line, Opt);
         }
 
         /// <summary>把请求发给已运行的实例。</summary>

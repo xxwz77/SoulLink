@@ -602,21 +602,31 @@ namespace SoulLink.Views
 
         private void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
-            // Native startup belongs to the window, not to whichever page
-            // happens to load, paint or later open the Settings projection.
-            (App.IsNativeStartupQaFixture?_offlineStartupConsole:ConsoleView)?.QueueNativeStartupFromMainWindow();
-            if(App.IsNativeStartupQaFixture)return;
+            if (App.IsNativeStartupQaFixture)
+            {
+                _offlineStartupConsole?.QueueNativeStartupFromMainWindow();
+                return;
+            }
             App.Breadcrumb("MainWindow.Loaded");
             if (!ThemeManager.AnimationsDisabled)
                 TryBeginStoryboard(FindResource("FadeIn") as Storyboard);
 
+            if (Application.Current is not App { RdpCommandHost: true }) StartWindowServices();
+            if (!_startupPageApplied) SetActivePage("overview");
+        }
+
+        private bool _windowServicesStarted;
+
+        internal void StartWindowServices()
+        {
+            if (_windowServicesStarted) return;
+            _windowServicesStarted = true;
+            ConsoleView.QueueNativeStartupFromMainWindow();
             _ = System.Threading.Tasks.Task.Run(async () =>
             {
                 await EnsureEngineAsync().ConfigureAwait(false);
                 await Dispatcher.InvokeAsync(() => LaunchView.RefreshSessions());
             });
-
-            if (!_startupPageApplied) SetActivePage("overview");
         }
 
         private bool _startupPageApplied;

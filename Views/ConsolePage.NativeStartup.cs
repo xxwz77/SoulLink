@@ -155,7 +155,7 @@ public partial class ConsolePage
             if(currentRows.Length!=1)return NativeStartupDecision.ScopeChanged;
             var row=currentRows[0];var account=row.Account;
             if(HasNativeTab(row))return NativeStartupDecision.ExistingPreview;
-            if(!Current() || !OpensAutomatically(id) || ManualDevTarget(account) is not {} target ||
+            if(!Current() || CommandBlocksAutoRdp(id) || !OpensAutomatically(id) || ManualDevTarget(account) is not {} target ||
                 ExactNativeTabTarget(target) is not {} exact)return NativeStartupDecision.ScopeChanged;
             if (!TryReadVerifiedTarget(account,target,true,out _,out _))
             {
@@ -164,7 +164,7 @@ public partial class ConsolePage
                 try{await restore.WaitAsync(TimeSpan.FromSeconds(2),wait.Token);}
                 catch(TimeoutException){return NativeStartupDecision.WaitingForSavedApproval;}
             }
-            if(!Current() || !OpensAutomatically(id) || !_rows.Contains(row) || !ReferenceEquals(row.Account,account) ||
+            if(!Current() || CommandBlocksAutoRdp(id) || !OpensAutomatically(id) || !_rows.Contains(row) || !ReferenceEquals(row.Account,account) ||
                 !App.Config.Accounts.Any(a=>ReferenceEquals(a,account)) ||
                 account.RdpBackend!=RdpClientBackend.SoulLink || ManualDevTarget(account)!=target)
                 return NativeStartupDecision.ScopeChanged;

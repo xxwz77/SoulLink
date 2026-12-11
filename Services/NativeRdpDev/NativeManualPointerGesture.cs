@@ -7,7 +7,8 @@ namespace SoulLink.Services;
 internal struct NativeManualPointerGesture
 {
     internal bool TakeoverPressHeld { get; private set; }
-    internal bool EnteredPicture { get; private set; }
+    private bool _enteredPicture;
+    private System.Drawing.Point? _lastPosition;
 
     internal void BeginTakeover(MouseButtonEventArgs click, Action requestControl)
     {
@@ -24,17 +25,27 @@ internal struct NativeManualPointerGesture
         return true;
     }
 
-    internal bool ObservePicture(bool inside)
+    internal void BeginPointerTracking(System.Drawing.Point position, bool inside)
     {
-        if (!inside) return EnteredPicture;
-        EnteredPicture = true;
+        _lastPosition = position;
+        _enteredPicture = inside;
+    }
+
+    internal bool ObserveMotion(System.Drawing.Point position, bool inside)
+    {
+        // WPF can raise pointer events when layout moves underneath a stationary cursor.
+        if (_lastPosition == position) return false;
+        _lastPosition = position;
+        if (!inside) return _enteredPicture;
+        _enteredPicture = true;
         return false;
     }
 
     internal void Relock()
     {
         TakeoverPressHeld = false;
-        EnteredPicture = false;
+        _enteredPicture = false;
+        _lastPosition = null;
     }
 
     internal static void BindTileSelection(FrameworkElement tile, Func<bool> shouldSelect, Action select)

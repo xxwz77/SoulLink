@@ -49,6 +49,7 @@ public partial class ConsolePage
     private async Task OpenManualViewAsync(UserRow row)
     {
         var account=row.Account;
+        _rdpCommandAutoBlocks.TryRemove(account.Id, out _);
         if(account.RdpBackend!=RdpClientBackend.SoulLink)
         {
             if(_isMainQaView)

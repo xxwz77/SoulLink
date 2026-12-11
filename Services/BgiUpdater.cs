@@ -47,6 +47,7 @@ namespace SoulLink.Services
             public bool TaskRestartRequested;
             public string Message = "";
             public List<string> Steps = new List<string>();
+            internal string UserName { get; init; } = "";
             internal bool PreparationFailed;
         }
 
@@ -92,7 +93,7 @@ namespace SoulLink.Services
         {
             var results = new Dictionary<string, UpdateResult>();
             foreach (var t in targets)
-                results[t.UserName] = new UpdateResult();
+                results[t.UserName] = new UpdateResult { UserName = t.UserName };
 
             UpdateResult R(string user) => results[user];
 
@@ -138,13 +139,13 @@ namespace SoulLink.Services
                 Log("═══ ① 准备各账号的 BGI 更新 ═══");
                 static string UpdateDirectory(Target t) => Path.GetDirectoryName(BgiPathResolver.Normalize(t.BgiExePath)) ?? "";
                 var duplicatePaths = targets.GroupBy(UpdateDirectory, StringComparer.OrdinalIgnoreCase)
-                    .Where(g => g.Skip(1).Any()).Select(g => g.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    .Where(g => g.Key.Length != 0 && g.Skip(1).Any()).Select(g => g.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 var prepared = await Task.WhenAll(targets.Select(async t =>
                 {
                     try
                     {
                         if (duplicatePaths.Contains(UpdateDirectory(t)))
-                            throw new InvalidOperationException("多个所选账号使用同一个 BGI 路径");
+                            throw new InvalidOperationException("多个所选账号使用同一个 BetterGI 安装目录，请为各账号绑定独立目录。");
                         var installation = await Task.Run(() => LockUpdateInstallation(t, ct), ct).ConfigureAwait(false);
                         installations[t] = installation;
                         if (closeProcesses || t.AfterUpdate.StartsTask)

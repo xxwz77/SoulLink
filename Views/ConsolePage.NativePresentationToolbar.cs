@@ -88,7 +88,7 @@ public partial class ConsolePage
         string label=state.Freeze switch
         {
             NativeTabFreezeState.AwaitingMaskFrame=>"正在等待远端遮罩画面",
-            NativeTabFreezeState.Retained=>"画面：暂停 · 连接保持",
+            NativeTabFreezeState.Retained=>"画面：本地已冻结 · 连接保持",
             NativeTabFreezeState.Settling=>"正在暂停 · 连接保持",
             NativeTabFreezeState.WaitingForFirst=>"等待首帧 · 连接保持",
             NativeTabFreezeState.TimedOut=>"暂停未完成 · 连接保持",
@@ -118,18 +118,21 @@ public partial class ConsolePage
         else if(state.Requested==DevGraphicsMode.RemotePause)
         {
             bool sent=state.RemoteOutput==DevNativeOutputState.SuppressWritten;
-            label=sent?"画面：冻结 · 连接保持":"画面：暂停 · 等待远端冻结";
+            label=state.Effective==DevActualGraphicsMode.RemotePaused?"画面：远端已停传":
+                sent?"画面：已发送停传请求":state.Freeze==NativeTabFreezeState.Retained
+                ?"画面：本地已冻结 · 等待停传":label;
             detail=sent?"已向远端发送停传请求，连接保持。":
                 "保留最后一帧。仅在核实此账号会话中的 BetterGI 空闲后才请求远端停传。";
         }
         else if(state.Requested==DevGraphicsMode.Auto)
         {
             bool sent=state.RemoteOutput==DevNativeOutputState.SuppressWritten;
-            label=state.Frozen?"画面：自动 · 冻结":state.Freeze switch
+            label=state.Frozen?(state.Effective==DevActualGraphicsMode.RemotePaused
+                ?"画面：自动 · 远端已停传":"画面：自动 · 已发送停传请求"):state.Freeze switch
             {
                 NativeTabFreezeState.AwaitingMaskFrame=>"画面：自动 · 等待远端遮罩",
-                NativeTabFreezeState.Retained when state.WaitingForRemoteFreeze=>"画面：自动 · 等待冻结",
-                NativeTabFreezeState.Retained=>"画面：自动 · 暂停",
+                NativeTabFreezeState.Retained when state.WaitingForRemoteFreeze=>"画面：自动 · 本地已冻结 · 等待停传",
+                NativeTabFreezeState.Retained=>"画面：自动 · 本地已冻结",
                 NativeTabFreezeState.Settling=>"画面：自动 · 正在暂停",
                 NativeTabFreezeState.WaitingForFirst=>"画面：自动 · 等待唤醒",
                 NativeTabFreezeState.TimedOut=>"画面：自动 · 已恢复刷新",

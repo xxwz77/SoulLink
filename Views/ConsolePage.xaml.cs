@@ -1385,7 +1385,8 @@ namespace SoulLink.Views
                 long deliveryRevision = ManualAgentMode.LocalDeliveryRevision;
                 bool CanAutoDeliver(UserRow row) => deliveryRevision == ManualAgentMode.LocalDeliveryRevision &&
                     !ManualAgentMode.Enabled && AccountScope.IsAllowed(row.Account) && RdpConsole.UsesLocalSession(row.Account) &&
-                    App.Config.Accounts.Contains(row.Account) && App.Config.Settings.AutoConnectAccountIds?.Contains(row.Account.Id) == true;
+                    App.Config.Accounts.Contains(row.Account) && !CommandBlocksAutoRdp(row.Account.Id) &&
+                    App.Config.Settings.AutoConnectAccountIds?.Contains(row.Account.Id) == true;
                 var localRows = ids.Select(id => _rows.Find(row => string.Equals(row.Account.Id, id, StringComparison.Ordinal)
                     && RdpConsole.UsesLocalSession(row.Account))).OfType<UserRow>().ToList();
                 if (localRows.Count == 0) return;
@@ -3552,7 +3553,7 @@ namespace SoulLink.Views
             }
             try { row.Console?.SetInputMode(ConsoleInputMode.Pointer); } catch { }
             try { row.Console?.Disconnect(); } catch { }
-            SetBusyVisible(false);
+            if (ReferenceEquals(_viewing, row)) SetBusyVisible(false);
             _openedIds.Remove(row.Account.Id);
             RemoveTile(row);
             try { row.Console?.Dispose(); } catch { }
@@ -3645,16 +3646,9 @@ namespace SoulLink.Views
                 row.Account.RdpBackend==selectedBackend &&
                 ModuleMessaging.RdpTarget.From(row.Account) == target && AccountScope.IsAllowed(row.Account);
 
-            string configurationKey = "account:" + target.Id;
             bool paired = AccountScope.IsLanAgentPaired(row.Account);
-            string? identityKey = !paired && RdpSessionOperation.IsLocalHost(target.Host) && RdpSessionOperation.ResolveOwner(target.User) is { } sid
-                ? "windows:" + sid : null;
-            if (!_sessionOperations.Add(configurationKey)) return (false, "此 RDP 会话已有操作正在处理。");
-            bool identityAcquired = false;
-            try
+            return await WithSessionOperationAsync(target, paired, async () =>
             {
-                if (identityKey != null && !(identityAcquired = _sessionOperations.Add(identityKey)))
-                    return (false, "该 Windows 账号已有 RDP 操作正在处理。");
                 if (!Allowed()) return (false, "会话授权或目标配置已变更。");
                 if (restart && (paired || targetId == null || kind != FlowRunner.SessionOpKind.Logoff || string.IsNullOrEmpty(expectedLogoffStamp)))
                     return (false, "无法核实本机 RDP 登录，未执行重启。");
@@ -3736,12 +3730,7 @@ namespace SoulLink.Views
                         return (true, "会话「" + userName + "」已上线（会话 " + online.Id + "）。");
                 }
                 return (true, "会话「" + row.Account.Caption + "」的 RDP 画面已连接。");
-            }
-            finally
-            {
-                if (identityAcquired) _sessionOperations.Remove(identityKey!);
-                _sessionOperations.Remove(configurationKey);
-            }
+            });
         }
 
 

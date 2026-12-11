@@ -57,11 +57,11 @@ public partial class MainWindow
         var held=a2stream.HoldNextVisible();
         await held.Started.Task.WaitAsync(ct);
         c.ClickNativeModeForFixture(DevGraphicsMode.Hidden);
-        c.AssertFreezeLabelForFixture(NativeTabFreezeState.Settling,"正在冻结");
+        c.AssertFreezeLabelForFixture(NativeTabFreezeState.Settling,"正在暂停");
         if(a2image.IsHitTestVisible)throw new InvalidOperationException("Freeze boundary left input available.");
         held.Release.TrySetResult();
         await UntilAsync(()=>c.ReadFreezeFixture().Freeze==NativeTabFreezeState.Retained,ct);
-        c.AssertFreezeLabelForFixture(NativeTabFreezeState.Retained,"画面已冻结");
+        c.AssertFreezeLabelForFixture(NativeTabFreezeState.Retained,"本地已冻结");
         long paints=c.ReadFreezeFixture().PaintedFrames;
         int hidden=a2stream.HiddenPolls;
         a2stream.PublishNewSurface(2,12);
@@ -85,7 +85,7 @@ public partial class MainWindow
         await held.Started.Task.WaitAsync(ct);
         a2stream.PublishNewSurface(3,13);
         c.ClickNativeModeForFixture(DevGraphicsMode.Hidden);
-        c.AssertFreezeLabelForFixture(NativeTabFreezeState.Settling,"正在冻结");
+        c.AssertFreezeLabelForFixture(NativeTabFreezeState.Settling,"正在暂停");
         held.Release.TrySetResult();
         await UntilAsync(()=>c.ReadFreezeFixture().Freeze==NativeTabFreezeState.Retained,ct);
         if(Color(a2image)!=13 || c.ReadFreezeFixture().PaintedFrames!=paints+2)
@@ -101,7 +101,7 @@ public partial class MainWindow
         held=a2stream.HoldNextVisible();
         await held.Started.Task.WaitAsync(ct);
         c.ClickNativeModeForFixture(DevGraphicsMode.Hidden);
-        c.AssertFreezeLabelForFixture(NativeTabFreezeState.Settling,"正在冻结");
+        c.AssertFreezeLabelForFixture(NativeTabFreezeState.Settling,"正在暂停");
         var ally=a3image.Source;
         c.FocusQaNativeTabForFixture("A3");
         c.AssertFreezeLabelForFixture(NativeTabFreezeState.None,"正常");
@@ -118,7 +118,7 @@ public partial class MainWindow
         await held.Started.Task.WaitAsync(ct);
         c.ClickNativeModeForFixture(DevGraphicsMode.Hidden);
         await UntilAsync(()=>c.ReadFreezeFixture().Freeze==NativeTabFreezeState.TimedOut,ct);
-        c.AssertFreezeLabelForFixture(NativeTabFreezeState.TimedOut,"冻结未完成");
+        c.AssertFreezeLabelForFixture(NativeTabFreezeState.TimedOut,"暂停未完成");
         held.Release.TrySetResult();
         c.ClickNativeModeForFixture(DevGraphicsMode.Hidden);
         await UntilAsync(()=>c.ReadFreezeFixture().Freeze==NativeTabFreezeState.Retained,ct);

@@ -110,7 +110,8 @@ public static partial class BgiUpdater
             RequireTarget();
             using var current = InspectUpdateBgi(target);
             if (current == null) return false;
-            if (current.Id != process.Id) throw BgiEditorRuntime.Unknown();
+            if (current.Id != process.Id)
+                throw new InvalidOperationException("BetterGI 已被重新启动，无法继续关闭原进程，请重试更新。");
             return true;
         }
 
@@ -189,18 +190,21 @@ public static partial class BgiUpdater
         if (update.AfterUpdate.StartsTask)
         {
             var bound = BgiEditorRuntime.Resolve(update.UserName);
-            if (!BgiEditorRuntime.Equal(bound.Exe, exe)) throw BgiEditorRuntime.Unknown();
+            if (!BgiEditorRuntime.Equal(bound.Exe, exe))
+                throw new InvalidOperationException("待更新的 BetterGI 路径与此账号在数据中心绑定的路径不一致。");
             return bound;
         }
 
         string user = SessionService.BareName(update.UserName);
-        if (!AccountScope.Allows(user) || string.IsNullOrWhiteSpace(user) || user.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-            throw BgiEditorRuntime.Unknown();
+        if (string.IsNullOrWhiteSpace(user) || user.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new InvalidOperationException("更新目标缺少有效的 Windows 用户名。");
+        if (!AccountScope.Allows(user))
+            throw new InvalidOperationException("此 Windows 账号不在当前实例的管理范围内。");
         var target = BgiEditorRuntime.ResolveLocalTarget(user, exe);
-        if (RdpSessionOperation.ResolveOwner(update.UserName) != target.OwnerSid ||
-            App.Config.Settings.BgiPaths?.Any(binding => !BgiEditorRuntime.Equal(SessionService.BareName(binding.Key), user) &&
-                BgiEditorRuntime.Equal(Path.GetDirectoryName(BgiPathResolver.Normalize(binding.Value)), Path.GetDirectoryName(exe))) == true)
-            throw BgiEditorRuntime.Unknown();
+        if (RdpSessionOperation.ResolveOwner(update.UserName) != target.OwnerSid)
+            throw new InvalidOperationException("配置中的 Windows 登录名与目标本机账号身份不一致，请核对登录名。");
+        if (BgiPathResolver.FindConflictingUpdateBinding(user, exe, matchBareAccount: true) is { } conflict)
+            throw new InvalidOperationException(BgiEditorRuntime.SharedDirectoryMessage(conflict));
         return target;
     }
 

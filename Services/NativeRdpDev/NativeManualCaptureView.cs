@@ -28,6 +28,7 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
     private bool _closed;
     private NativeManualPointerGesture _pointerGesture;
     private int _foreground,_hasFocus,_ownerStopped,_remoteMaskBlocking;
+    internal long LastKeyboardInputAt { get; private set; }
 
     internal NativeManualCaptureView(FrameworkElement surface,NativeManualInputController gate,Func<NativeManualScope?> readScope)
     {
@@ -37,10 +38,8 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
         _surface.Unloaded+=Unloaded;
         _surface.IsVisibleChanged+=OnVisualChanged;
         _surface.IsEnabledChanged+=OnVisualChanged;
-        _surface.SizeChanged+=OnSizeChanged;
         _surface.GotKeyboardFocus+=OnFocus;
         _surface.LostKeyboardFocus+=OnLostFocus;
-        _surface.MouseLeave+=OnMouseLeave;
         _surface.PreviewMouseMove+=OnMove;
         _surface.PreviewMouseDown+=OnMouseDown;
         _surface.PreviewMouseUp+=OnMouseUp;
@@ -75,8 +74,12 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
         if(_surface.IsKeyboardFocused && ForegroundScope() is {} focused && focused.SameOwner(scope) &&
             NativeManualKeyboard.Start(this))
         {
-            if(_gate.Unlock(focused)) _pointerGesture.ObservePicture(PointerInside(focused));
-            else Relock();
+            if(!_gate.Unlock(focused, NativeManualKeyboard.ReadToggleFlags()))
+            {
+                Relock();
+                return;
+            }
+            if(GetCursorPos(out var pointer)) _pointerGesture.BeginPointerTracking(pointer,PointerInside(focused));
         }
     }
 
@@ -91,7 +94,6 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
         bool focused=visible && _surface.IsKeyboardFocused;
         Volatile.Write(ref _hasFocus,focused?1:0);
         if(!focused)Relock();
-        else if(_pointerGesture.EnteredPicture && (ForegroundScope() is not {} scope || !PointerInside(scope)))Relock();
     }
 
     internal void StopFromOwner()
@@ -133,7 +135,7 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
             _window.Deactivated+=OnWindowChanged;
             _window.StateChanged+=OnWindowChanged;
             _window.AddHandler(Mouse.PreviewMouseMoveEvent, new MouseEventHandler(OnWindowPointerMove), true);
-            _window.MouseLeave+=OnMouseLeave;
+            _window.MouseLeave+=OnWindowPointerMove;
         }
         Refresh();
     }
@@ -141,10 +143,8 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
     { UnbindWindow();Relock();Refresh(); }
     private void OnVisualChanged(object sender,DependencyPropertyChangedEventArgs e)
     { if(!_surface.IsVisible || !_surface.IsEnabled)Relock();Refresh(); }
-    private void OnSizeChanged(object sender,SizeChangedEventArgs e)=>Relock();
     private void OnFocus(object sender,KeyboardFocusChangedEventArgs e)=>Refresh();
     private void OnLostFocus(object sender,KeyboardFocusChangedEventArgs e){Relock();Refresh();}
-    private void OnMouseLeave(object sender,MouseEventArgs e)=>Relock();
     private bool PointerInside(NativeManualScope scope)
     {
         var point=Mouse.GetPosition(_surface);
@@ -156,7 +156,7 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
     {
         if(!_surface.IsKeyboardFocused || ForegroundScope() is not {} scope)return;
         if(_gate.Inspect(scope) is not (NativeManualCondition.Taken or NativeManualCondition.Unlocking))return;
-        if(_pointerGesture.ObservePicture(PointerInside(scope)))Relock();
+        if(GetCursorPos(out var pointer) && _pointerGesture.ObserveMotion(pointer,PointerInside(scope)))Relock();
     }
     private void OnWindowChanged(object? sender,EventArgs e)
     { if(_window is not {IsActive:true,WindowState:not WindowState.Minimized})Relock();Refresh(); }
@@ -164,8 +164,7 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
     internal NativeManualScope? ReadKeyboardScope()
     {
         if(_windowHandle==0 || GetForegroundWindow()!=_windowHandle || NativeHotkey.HotkeysSuppressed ||
-            !_surface.IsKeyboardFocused || ForegroundScope() is not {} scope ||
-            _pointerGesture.EnteredPicture && !PointerInside(scope))
+            !_surface.IsKeyboardFocused || ForegroundScope() is not {} scope)
         {
             Relock();
             return null;
@@ -173,8 +172,12 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
         return _gate.Inspect(scope)==NativeManualCondition.Taken?scope:null;
     }
 
-    internal bool QueueKeyboard(NativeManualScope scope,NativeManualEvent evt,bool repeat)=>
-        _gate.Enqueue(scope,evt,repeat);
+    internal bool QueueKeyboard(NativeManualScope scope,NativeManualEvent evt,bool repeat)
+    {
+        if(!_gate.Enqueue(scope,evt,repeat)) return false;
+        LastKeyboardInputAt=Environment.TickCount64;
+        return true;
+    }
 
     private void OnMove(object sender,MouseEventArgs e)=>e.Handled|=_pointerGesture.TakeoverPressHeld || Pointer(e,NativeManualAction.Move);
     private void OnMouseDown(object sender,MouseButtonEventArgs e)
@@ -203,7 +206,11 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
     private bool Pointer(MouseEventArgs e,NativeManualAction action,ushort button=0,short wheel=0)
     {
         if(!_surface.IsKeyboardFocused || ForegroundScope() is not {} scope)return false;
-        if(!MapMouse(e,scope,out var pixel)){Relock();return false;}
+        if(!MapMouse(e,scope,out var pixel))
+        {
+            if(action!=NativeManualAction.Move)Relock();
+            return false;
+        }
         return _gate.Enqueue(scope,new(action,button,0,pixel.X,pixel.Y,wheel));
     }
     private bool MapMouse(MouseEventArgs e,NativeManualScope scope,out (ushort X,ushort Y) pixel)
@@ -213,10 +220,19 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
             scope.Width,scope.Height,_surface is not Image image || image.Stretch==Stretch.Fill,out pixel);
     }
     private static ushort Button(MouseButton b)=>b switch
-    {MouseButton.Left=>1,MouseButton.Right=>2,MouseButton.Middle=>3,_=>0};
+    {
+        MouseButton.Left => 1,
+        MouseButton.Right => 2,
+        MouseButton.Middle => 3,
+        MouseButton.XButton1 => 4,
+        MouseButton.XButton2 => 5,
+        _ => 0
+    };
 
     [DllImport("user32.dll",ExactSpelling=true)]
     private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll",ExactSpelling=true)]
+    private static extern bool GetCursorPos(out System.Drawing.Point point);
 
     private void UnbindWindow()
     {
@@ -225,7 +241,7 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
         _window.Deactivated-=OnWindowChanged;
         _window.StateChanged-=OnWindowChanged;
         _window.RemoveHandler(Mouse.PreviewMouseMoveEvent,new MouseEventHandler(OnWindowPointerMove));
-        _window.MouseLeave-=OnMouseLeave;
+        _window.MouseLeave-=OnWindowPointerMove;
         _window=null;
         _windowHandle=0;
     }
@@ -237,9 +253,7 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
         Volatile.Write(ref _foreground,0);Volatile.Write(ref _hasFocus,0);
         _surface.Loaded-=Loaded;_surface.Unloaded-=Unloaded;
         _surface.IsVisibleChanged-=OnVisualChanged;_surface.IsEnabledChanged-=OnVisualChanged;
-        _surface.SizeChanged-=OnSizeChanged;
         _surface.GotKeyboardFocus-=OnFocus;_surface.LostKeyboardFocus-=OnLostFocus;
-        _surface.MouseLeave-=OnMouseLeave;
         _surface.PreviewMouseMove-=OnMove;_surface.PreviewMouseDown-=OnMouseDown;
         _surface.PreviewMouseUp-=OnMouseUp;_surface.PreviewMouseWheel-=OnWheel;
     }

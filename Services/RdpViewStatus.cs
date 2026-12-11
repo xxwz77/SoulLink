@@ -15,10 +15,13 @@ internal static class RdpViewStatus
                 string label = State switch
                 {
                     "connecting" => "连接中",
+                    "connected" => "已连接",
                     "native-manual" => "SoulLink RDP 未自动连接",
                     "normal" => "正常",
                     "paused" => "已暂停",
-                    "rdp-frozen" => "RDP 冻结",
+                    "rdp-frozen" => "RDP 已停传",
+                    "remote-pause-requested" => "已发送停传请求",
+                    "local-frozen" => "本地画面已冻结",
                     "waiting-frame" => "等待首帧",
                     "pausing" => "正在暂停",
                     "freezing" => "等待冻结",

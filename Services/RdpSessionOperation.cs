@@ -125,7 +125,11 @@ internal static class RdpSessionOperation
     internal static (Session? session, string? error) FindLocal(string user, string rdpUser, int configuredId)
         => FindLocal(user, rdpUser, configuredId, forConnection: false);
 
-    private static (Session? session, string? error) FindLocal(string user, string rdpUser, int configuredId, bool forConnection)
+    internal static (Session? session, string? error) FindCommandTarget(string user, string rdpUser, int configuredId)
+        => FindLocal(user, rdpUser, configuredId, forConnection: true, command: true);
+
+    private static (Session? session, string? error) FindLocal(string user, string rdpUser, int configuredId, bool forConnection,
+        bool command = false)
     {
         string? owner = ResolveOwner(user);
         if (owner == null || ResolveOwner(rdpUser) != owner) return (null, "无法核实 RDP 登录名和配置账号属于同一 Windows 用户。");
@@ -134,8 +138,13 @@ internal static class RdpSessionOperation
         if (configuredId > 0 && roster?.Any(session => session.Id == configuredId &&
             !string.Equals(session.UserName, bare, StringComparison.OrdinalIgnoreCase)) == true)
             return (null, "配置会话号已由其他 Windows 用户占用。");
-        return Select(roster?.Where(session => string.Equals(session.UserName, bare, StringComparison.OrdinalIgnoreCase))
-            .Select(session => Inspect(session.Id)), owner, configuredId, WtsSessionQuery.WTSGetActiveConsoleSessionId(), forConnection);
+        var candidates = roster?.Where(session => string.Equals(session.UserName, bare, StringComparison.OrdinalIgnoreCase))
+            .Select(session => Inspect(session.Id, requireActualDisconnectedState: command)).ToArray();
+        var result = Select(candidates, owner, configuredId, WtsSessionQuery.WTSGetActiveConsoleSessionId(), forConnection);
+        if (command && configuredId > 0 && result is (null, null) &&
+            candidates?.Any(session => session?.OwnerSid == owner) == true)
+            return (null, "当前 Windows 会话号与账号配置不一致。");
+        return result;
     }
 
     internal static (Session? session, string? error) FindConnectionTarget(string user, string rdpUser,
@@ -154,7 +163,8 @@ internal static class RdpSessionOperation
     }
 
     internal static (bool ok, string reason) Commit(Session expected, Func<bool> authorized,
-        Func<int, Session?> inspect, Func<uint> console, Func<int, bool> apply, bool disconnect = false)
+        Func<int, Session?> inspect, Func<uint> console, Func<int, bool> apply, bool disconnect = false,
+        bool allowDisconnectedLogin = false)
     {
         if (!authorized() || inspect(expected.Id) is not { } current || current.Id != expected.Id || current.OwnerSid != expected.OwnerSid ||
             current.LogonTime != expected.LogonTime || !authorized())
@@ -163,7 +173,8 @@ internal static class RdpSessionOperation
         bool safeRdp = IsSafeRdp(current, physicalConsole);
         if (disconnect && current.State == "Disc" && (safeRdp || CanReuseDisconnectedLogin(current, physicalConsole)))
             return (true, "会话已断开，直接连接。");
-        if (!safeRdp || !authorized()) return (false, "会话身份或授权已变更。");
+        if (!(safeRdp || allowDisconnectedLogin && CanReuseDisconnectedLogin(current, physicalConsole)) || !authorized())
+            return (false, "会话身份或授权已变更。");
         if (apply(current.Id)) return (true, disconnect ? "已请求断开原 RDP 连接。" : "Windows 已接受注销请求。");
         return (false, (disconnect ? "断开会话失败" : "注销会话失败") + "（Windows 错误 " + Marshal.GetLastWin32Error() + "）。");
     }
@@ -172,14 +183,25 @@ internal static class RdpSessionOperation
         => Commit(expected, authorized, Inspect, WtsSessionQuery.WTSGetActiveConsoleSessionId,
             id => WtsSessionQuery.WTSDisconnectSession(IntPtr.Zero, id, wait: true), disconnect: true);
 
+    internal static (bool ok, string reason) DisconnectCommandTarget(Session expected, Func<bool> authorized)
+        => Commit(expected, authorized, id => Inspect(id, requireActualDisconnectedState: true),
+            WtsSessionQuery.WTSGetActiveConsoleSessionId,
+            id => WtsSessionQuery.WTSDisconnectSession(IntPtr.Zero, id, wait: true), disconnect: true);
+
     internal static (bool ok, string reason) RequestLogoff(Session expected, Func<bool> authorized)
         => Commit(expected, authorized, Inspect, WtsSessionQuery.WTSGetActiveConsoleSessionId,
             id => WtsSessionQuery.WTSLogoffSession(IntPtr.Zero, id, wait: false));
 
-    internal static async Task<(bool ok, string reason)> LogoffLocalAsync(Session expected, Func<bool> authorized, bool requireCompletion = false)
+    internal static async Task<(bool ok, string reason)> LogoffLocalAsync(Session expected, Func<bool> authorized,
+        bool requireCompletion = false, bool command = false, Action? accepted = null)
     {
-        var request = RequestLogoff(expected, authorized);
+        var request = command
+            ? Commit(expected, authorized, id => Inspect(id, requireActualDisconnectedState: true),
+                WtsSessionQuery.WTSGetActiveConsoleSessionId,
+                id => WtsSessionQuery.WTSLogoffSession(IntPtr.Zero, id, wait: false), allowDisconnectedLogin: true)
+            : RequestLogoff(expected, authorized);
         if (!request.ok) return request;
+        accepted?.Invoke();
         for (int attempt = 0; attempt < 20; attempt++)
         {
             await Task.Delay(250).ConfigureAwait(true);

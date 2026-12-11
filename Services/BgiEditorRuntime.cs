@@ -53,27 +53,45 @@ internal static class BgiEditorRuntime
         if (accounts.Length != 1) throw new EditorFault(404, "账号未配置或不在管理范围内");
         var bindings = cfg.Settings.BgiPaths.ToArray();
         var match = bindings.Where(p => Equal(p.Key, user)).ToArray();
-        if (match.Length != 1 || !Path.IsPathFullyQualified(match[0].Value)) throw Unknown();
+        if (match.Length != 1)
+            throw new EditorFault(503, "此账号没有唯一的 BetterGI 路径绑定，请在数据中心确认。");
+        if (!Path.IsPathFullyQualified(match[0].Value))
+            throw new EditorFault(503, "此账号绑定的 BetterGI 路径不是完整的本机路径。");
         string exe = Path.GetFullPath(match[0].Value);
-        if (bindings.Any(p => !Equal(p.Key, user) && Path.IsPathFullyQualified(p.Value) && Equal(Path.GetFullPath(p.Value), exe))) throw Unknown();
+        if (BgiPathResolver.FindConflictingUpdateBinding(user, exe) is { } conflict)
+            throw new EditorFault(409, SharedDirectoryMessage(conflict));
         return ResolveLocalTarget(accounts[0].UserName, exe);
     }
 
+    internal static string SharedDirectoryMessage(string other)
+        => $"账号「{other}」也绑定了此 BetterGI 安装目录。请为所选账号绑定独立目录。若旧绑定已无用，请在可管理「{other}」的实例中打开 BetterGI 更新页，添加该账号并点「改」清空旧路径。";
+
     internal static Target ResolveLocalTarget(string user, string exe)
     {
-        if (!Path.IsPathFullyQualified(exe) || exe.StartsWith(@"\\", StringComparison.Ordinal)
-            || !Equal(Path.GetFileName(exe), "BetterGI.exe") || !File.Exists(exe)) throw Unknown();
+        if (!Path.IsPathFullyQualified(exe) || exe.StartsWith(@"\\", StringComparison.Ordinal))
+            throw new EditorFault(503, "BetterGI 路径必须指向本机磁盘上的完整文件路径。");
+        if (!Equal(Path.GetFileName(exe), "BetterGI.exe"))
+            throw new EditorFault(503, "选择的路径没有指向 BetterGI.exe。");
+        if (!File.Exists(exe))
+            throw new EditorFault(503, "在所选目录找不到 BetterGI.exe，或当前账号无法读取该文件。");
         CheckLocalPath(exe);
-        var sessions = (WtsSessionQuery.Enumerate(includeDomain: true) ?? throw Unknown()).Where(s => Equal(s.UserName, user)).ToArray();
-        if (sessions.Length > 1 || (sessions.Length == 1 && !Equal(sessions[0].Domain, Environment.MachineName))) throw Unknown();
-        var sid = (SecurityIdentifier)new NTAccount(Environment.MachineName, user).Translate(typeof(SecurityIdentifier));
+        var sessions = (WtsSessionQuery.Enumerate(includeDomain: true)
+            ?? throw new EditorFault(503, "Windows 无法读取本机登录会话列表。")).Where(s => Equal(s.UserName, user)).ToArray();
+        if (sessions.Length > 1)
+            throw new EditorFault(409, "此 Windows 用户有多个同名登录会话，无法选定更新目标。");
+        if (sessions.Length == 1 && !Equal(sessions[0].Domain, Environment.MachineName))
+            throw new EditorFault(409, "找到的是其他计算机或域的同名登录，无法核对为本机账号。");
+        SecurityIdentifier sid;
+        try { sid = (SecurityIdentifier)new NTAccount(Environment.MachineName, user).Translate(typeof(SecurityIdentifier)); }
+        catch (IdentityNotMappedException) { throw new EditorFault(503, "Windows 无法解析此本机账号的身份，请核对用户名。"); }
         return new Target(user, exe, sessions.Length == 0 ? -1 : sessions[0].Id, sid.Value);
     }
 
     internal static void CheckLocalPath(string path)
     {
         for (string? item = path; item != null; item = Path.GetDirectoryName(item))
-            if ((File.GetAttributes(item) & FileAttributes.ReparsePoint) != 0) throw Unknown();
+            if ((File.GetAttributes(item) & FileAttributes.ReparsePoint) != 0)
+                throw new EditorFault(503, "BetterGI 路径包含符号链接或目录联接，请使用实际文件路径。");
     }
 
     internal sealed record Target(string User, string Exe, int SessionId, string OwnerSid)

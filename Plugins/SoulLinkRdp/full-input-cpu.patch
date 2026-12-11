@@ -1,0 +1,236 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -259,6 +259,8 @@
+                     let mut output=OutputReader::new(reader,self.result.user_channel_id,
+                         self.result.suppress_output_support,self.result.refresh_rect_support);
+                     output.authorize_deferred_manual_lane(self.deferred_manual_eligible);
++                    output.authorize_extended_mouse(self.result.input_flags.contains(
++                        ironrdp_pdu::rdp::capability_sets::InputFlags::MOUSEX));
+                     SustainedMode::Output(output)
+                 },
+                 Err(stop)=>SustainedMode::Rejected(stop),
+--- a/src/manual_input.rs
++++ b/src/manual_input.rs
+@@ -1,7 +1,7 @@
+ //! Standard manual input for the already-owned exact deferred A2/A3 active share only.
+ //! The trust boundary is the first-party UI, not a raw OS or automation API.
+-use ironrdp_pdu::input::{InputEvent,InputEventPdu,MousePdu,ScanCodePdu,
+-    mouse::PointerFlags,scan_code::KeyboardFlags};
++use ironrdp_pdu::input::{InputEvent,InputEventPdu,MousePdu,MouseXPdu,ScanCodePdu,SyncPdu,
++    mouse::PointerFlags,mouse_x::PointerXFlags,scan_code::KeyboardFlags,sync::SyncToggleFlags};
+ use super::*;
+ 
+ pub(crate) const APPLIED:u32=0;
+@@ -37,6 +37,7 @@
+ #[derive(Clone,Copy,PartialEq,Eq)]
+ enum Act {
+     Probe, Unlock, Lock, Key(u8,bool,bool), Move(u16,u16), Button(u8,u16,u16,bool), Wheel(i16,u16,u16),
++    Synchronize(u16), Pause, RepeatKey(u8,bool), Ignore,
+ }
+ 
+ impl ManualInputRequestV1 {
+@@ -52,22 +53,23 @@
+                     2 if self.unlock_grant>0=>Some(Act::Lock),
+                     _=>None,
+                 },
+-            3|4 if self.flags<=1 && no_coords && self.wheel==0=>{
++            3|4 if self.flags<=5 && self.flags!=3 && no_coords && self.wheel==0=>{
+                 let code=u8::try_from(self.code).ok()?;
+-                let e0=self.flags==1;
+-                // Physical Set 1 keys supported by the focused desktop input lane.
+-                // E1 sequences and dedicated power keys are outside this ABI.
+-                let ordinary=if e0 {matches!(code,
+-                    0x10|0x19|0x1c|0x1d|0x20|0x21|0x22|0x24|0x2e|0x30|0x32|0x35|0x37|0x38|0x46|
+-                    0x47|0x48|0x49|0x4b|0x4d|0x4f|0x50|0x51|0x52|0x53|0x5b|0x5c|0x5d|0x65..=0x6d)}
+-                    else {matches!(code,1..=0x53|0x56..=0x58|0x64..=0x6f|0x70|0x73|0x76|0x79|0x7b|0x7d|0x7e)};
+-                ordinary.then_some(Act::Key(code,e0,self.action==3))
++                if !(1..=0x7f).contains(&code) || self.flags&1!=0 && matches!(code,0x5e|0x5f|0x63) {return None;}
++                let down=self.action==3;
++                match self.flags {
++                    0|1=>Some(Act::Key(code,self.flags==1,down)),
++                    2 if code==0x45=>Some(if down {Act::Pause} else {Act::Ignore}),
++                    4|5 if down=>Some(Act::RepeatKey(code,self.flags==5)),
++                    _=>None,
++                }
+             },
+             5 if self.flags==0 && self.code==0 && self.wheel==0 && in_surface=>Some(Act::Move(self.x,self.y)),
+-            6|7 if self.flags==0 && (1..=3).contains(&self.code) && self.wheel==0 && in_surface=>
++            6|7 if self.flags==0 && (1..=5).contains(&self.code) && self.wheel==0 && in_surface=>
+                 Some(Act::Button(self.code as u8,self.x,self.y,self.action==6)),
+             8 if self.flags==0 && self.code==0 && self.wheel!=0 && (-240..=240).contains(&self.wheel) && in_surface=>
+                 Some(Act::Wheel(self.wheel,self.x,self.y)),
++            9 if self.flags<=0xf && self.code==0 && no_coords && self.wheel==0=>Some(Act::Synchronize(self.flags)),
+             _=>None,
+         }
+     }
+@@ -96,25 +98,24 @@
+ }
+ 
+ pub(super) struct ManualInput {
+-    supported:bool, highwater:u64, grant:Option<Grant>,
++    supported:bool, extended_mouse:bool, highwater:u64, grant:Option<Grant>,
+     keys:[bool;256], buttons:u8, position:Option<(u16,u16)>,
+     motion:Tokens, discrete:Tokens,
+ }
+ 
+ impl ManualInput {
+     pub(super) fn disabled()->Self {
+-        Self{supported:false,highwater:0,grant:None,keys:[false;256],buttons:0,position:None,
++        Self{supported:false,extended_mouse:false,highwater:0,grant:None,keys:[false;256],buttons:0,position:None,
+             motion:Tokens::new(12),discrete:Tokens::new(12)}
+     }
+     fn stateless_event(act:Act)->Option<InputEvent> {
+         match act {
+             Act::Key(code,e0,dn)=>Some(key_event(code,e0,dn)),
+             Act::Move(x,y)=>Some(mouse(PointerFlags::MOVE,x,y,0)),
+-            Act::Button(b,x,y,dn)=>{
+-                let mut flags=button_flag(b);
+-                if dn {flags.insert(PointerFlags::DOWN);}
+-                Some(mouse(flags,x,y,0))
+-            }
++            Act::Button(b,x,y,dn)=>Some(button(b,x,y,dn)),
++            Act::Synchronize(bits)=>Some(InputEvent::Sync(SyncPdu{flags:SyncToggleFlags::from_bits_retain(u32::from(bits))})),
++            Act::RepeatKey(code,e0)=>Some(scan_event(code,if e0 {KeyboardFlags::EXTENDED|KeyboardFlags::DOWN} else {KeyboardFlags::DOWN})),
++            Act::Pause=>Some(scan_event(0x1d,KeyboardFlags::EXTENDED_1)),
+             Act::Wheel(value,x,y)=>Some(mouse(PointerFlags::VERTICAL_WHEEL,x,y,value)),
+             _=>None,
+         }
+@@ -129,17 +130,20 @@
+                 let on=|c,e| self.keys[key_index(c,e)] || (code==c && e0==e && down);
+                 if down && (on(0x1d,false)||on(0x1d,true)) && (on(0x38,false)||on(0x38,true))
+                     && (on(0x53,true)||on(0x4f,true)) {return Err(BAD_INPUT);}
+-                if down && (self.keys.iter().filter(|&&v|v).count()>=MAX_KEYS ||
+-                    !self.discrete.take(now,64,12)) {return Err(LIMIT);}
+-            }
++                if down && self.keys.iter().filter(|&&held|held).count()>=MAX_KEYS {return Err(LIMIT);}
++            }
++            Act::RepeatKey(code,e0)=>if !self.keys[key_index(code,e0)] {return Err(NOOP);},
++            Act::Synchronize(..)=>if self.keys.iter().any(|&held|held) || self.buttons!=0 {return Err(NOOP);},
++            Act::Pause=>(),
++            Act::Ignore=>return Err(NOOP),
+             Act::Move(x,y)=>{
+                 if self.position==Some((x,y)) {return Err(NOOP);}
+                 if !self.motion.take(now,120,12) {return Err(LIMIT);}
+             }
+             Act::Button(b,_,_,down)=>{
++                if b>3 && !self.extended_mouse {return Err(NOOP);}
+                 let mask=1<<(b-1);
+                 if (self.buttons&mask!=0)==down {return Err(NOOP);}
+-                if down && !self.discrete.take(now,64,12) {return Err(LIMIT);}
+             }
+             Act::Wheel(..)=>if !self.discrete.take(now,64,12) {return Err(LIMIT);},
+             _=>return Err(BAD_INPUT),
+@@ -168,7 +172,7 @@
+             if held {events.push(key_event((i&127) as u8,i>=128,false));}
+         }
+         if let Some((x,y))=self.position {
+-            for b in 1..=3 {if self.buttons&(1<<(b-1))!=0 {events.push(mouse(button_flag(b),x,y,0));}}
++            for b in 1..=5 {if self.buttons&(1<<(b-1))!=0 {events.push(button(b,x,y,false));}}
+         }
+         self.forget();
+         events
+@@ -180,7 +184,26 @@
+     let mut flags=KeyboardFlags::empty();
+     if e0 {flags.insert(KeyboardFlags::EXTENDED);}
+     if !down {flags.insert(KeyboardFlags::RELEASE);}
++    scan_event(code, flags)
++}
++fn scan_event(code:u8,flags:KeyboardFlags)->InputEvent {
+     InputEvent::ScanCode(ScanCodePdu{flags,key_code:u16::from(code)})
++}
++fn input_events(act:Act,first:InputEvent)->Vec<InputEvent> {
++    if act!=Act::Pause {return vec![first];}
++    vec![first,scan_event(0x45,KeyboardFlags::empty()),
++        scan_event(0x1d,KeyboardFlags::EXTENDED_1|KeyboardFlags::RELEASE),
++        scan_event(0x45,KeyboardFlags::RELEASE)]
++}
++fn button(b:u8,x:u16,y:u16,down:bool)->InputEvent {
++    if b>3 {
++        let mut flags=if b==4 {PointerXFlags::BUTTON1} else {PointerXFlags::BUTTON2};
++        flags.set(PointerXFlags::DOWN,down);
++        return InputEvent::MouseX(MouseXPdu{flags,x_position:x,y_position:y});
++    }
++    let mut flags=button_flag(b);
++    flags.set(PointerFlags::DOWN,down);
++    mouse(flags,x,y,0)
+ }
+ fn button_flag(b:u8)->PointerFlags {
+     match b {1=>PointerFlags::LEFT_BUTTON,2=>PointerFlags::RIGHT_BUTTON,3=>PointerFlags::MIDDLE_BUTTON_OR_WHEEL,
+@@ -191,7 +214,7 @@
+ }
+ 
+ fn encoded_input(user:u16,key:ActiveIdentity<'_>,events:Vec<InputEvent>)->Option<WriteBuf> {
+-    if user==0 || key.io==0 || key.share==0 || events.is_empty() || events.len()>MAX_KEYS+3 {return None;}
++    if user==0 || key.io==0 || key.share==0 || events.is_empty() || events.len()>MAX_KEYS+5 {return None;}
+     let mut data=WriteBuf::new();
+     encode_share_data(user,key.io,key.share,ShareDataPdu::Input(InputEventPdu(events)),&mut data).ok()?;
+     Some(data)
+@@ -211,6 +234,8 @@
+     /// Commands originate only from the authorized WPF owner's manually
+     /// focused tile. No hardware hooks, credentials, background commands, or
+     /// network dialer. The exact same reader also owns this slow-path write.
++    pub(crate) fn authorize_extended_mouse(&mut self,supported:bool) { self.manual.extended_mouse=supported; }
++
+     pub(crate) async fn apply_manual_input<S:FramedWrite>(&mut self,framed:&mut Framed<S>,key:ActiveIdentity<'_>,
+         req:ManualInputRequestV1)->u32 {
+         let Some(act)=req.validated(key.width,key.height) else {return BAD_INPUT;};
+@@ -240,7 +265,7 @@
+         if grant.id!=req.unlock_grant {return LOCKED;}
+         if req.painted_sequence<grant.painted {return STALE;}
+         let event=match self.manual.plan(act,Instant::now()) {Ok(event)=>event,Err(reason)=>return reason};
+-        let result=self.write_manual(framed,key,vec![event],RELEASE_BUDGET).await;
++        let result=self.write_manual(framed,key,input_events(act,event),RELEASE_BUDGET).await;
+         if result==APPLIED {self.manual.observe_sent(act);
+             if let Some(g)=&mut self.manual.grant {g.painted=req.painted_sequence;}
+         }
+--- a/src/manual_input_fixtures.rs
++++ b/src/manual_input_fixtures.rs
+@@ -268,3 +268,48 @@
+         }
+     }
+ }
++
++#[test]
++fn keypad_toggle_typematic_pause_and_extended_pointer_keep_same_grant() {
++    runtime().block_on(async {
++        let grant=11;
++        let (mut owner,mut our,mut other)=fixture(4096,true);
++        one_frame(&mut owner,&mut our).await;
++        assert_eq!(owner.apply_manual_input(&mut our,KEY,request(1,grant)).await,APPLIED);
++        let side=ManualInputRequestV1{code:4,y:1,..request(6,grant)};
++        assert_eq!(owner.apply_manual_input(&mut our,KEY,side).await,NOOP);
++        owner.authorize_extended_mouse(true);
++        let sync=ManualInputRequestV1{flags:2,..request(9,grant)};
++        assert_eq!(owner.apply_manual_input(&mut our,KEY,sync).await,APPLIED);
++        assert!(matches!(read_input(&other.read_pdu().await.unwrap().1).0.as_slice(),
++            [InputEvent::Sync(sync)] if sync.flags==SyncToggleFlags::NUM_LOCK));
++        for (req,expected) in [
++            (key_request(3,grant,0x47,false),0),
++            (ManualInputRequestV1{flags:4,..key_request(3,grant,0x47,false)},0x4000),
++            (key_request(4,grant,0x47,false),0x8000),
++            (key_request(3,grant,0x47,true),0x0100),
++            (key_request(4,grant,0x47,true),0x8100),
++        ] {
++            assert_eq!(owner.apply_manual_input(&mut our,KEY,req).await,APPLIED);
++            assert!(matches!(read_input(&other.read_pdu().await.unwrap().1).0.as_slice(),
++               [InputEvent::ScanCode(scan)] if scan.key_code==0x47 && scan.flags.bits()==expected));
++        }
++        let pause=ManualInputRequestV1{flags:2,..key_request(3,grant,0x45,false)};
++        assert_eq!(owner.apply_manual_input(&mut our,KEY,pause).await,APPLIED);
++        let pdu=read_input(&other.read_pdu().await.unwrap().1);
++        let events=pdu.0.iter().map(|event|match event {
++            InputEvent::ScanCode(scan)=>(scan.key_code,scan.flags.bits()),
++            _=>panic!("not a scan code"),
++        }).collect::<Vec<_>>();
++        assert_eq!(events,[(0x1d,0x0200),(0x45,0),(0x1d,0x8200),(0x45,0x8000)]);
++        for (request,flags) in [(side,0x8001),(ManualInputRequestV1{code:5,..side},0x8002)] {
++            assert_eq!(owner.apply_manual_input(&mut our,KEY,request).await,APPLIED);
++            assert!(matches!(read_input(&other.read_pdu().await.unwrap().1).0.as_slice(),
++                [InputEvent::MouseX(event)] if event.flags.bits()==flags));
++        }
++        assert_eq!(owner.apply_manual_input(&mut our,KEY,request(2,grant)).await,APPLIED);
++        let pdu=read_input(&other.read_pdu().await.unwrap().1);
++        assert!(matches!(pdu.0.as_slice(),[InputEvent::MouseX(x1), InputEvent::MouseX(x2)]
++            if x1.flags.bits()==1 && x2.flags.bits()==2));
++    });
++}

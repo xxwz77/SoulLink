@@ -29,6 +29,7 @@ namespace SoulLink.Views
         {
             public string UserName = "";
             public string BgiPath = "";
+            public string SuggestedPath = "";
             public CheckBox? Check;
             public TextBlock? PathText;
             public Button? AfterUpdateButton;
@@ -118,7 +119,7 @@ namespace SoulLink.Views
         {
             Dispatcher.InvokeAsync(() =>
             {
-                if (!IsVisible) return;
+                if (!IsVisible || _running) return;
                 var row = _rows.Find(r => string.Equals(r.UserName, userName, StringComparison.OrdinalIgnoreCase));
                 if (row == null)
                 {
@@ -127,9 +128,11 @@ namespace SoulLink.Views
                     return;
                 }
 
-                string path = BgiPathResolver.GetPath(row.UserName);
+                string path = SavedUpdatePath(row.UserName);
                 if (!string.Equals(row.BgiPath, path, StringComparison.OrdinalIgnoreCase)
-                    || (row.Check?.IsEnabled == true) != File.Exists(path))
+                    || (row.Check?.IsEnabled == true) != (AccountScope.Allows(row.UserName) && File.Exists(path))
+                    || (path.Length == 0 && !string.Equals(row.SuggestedPath, BgiPathResolver.GetPath(row.UserName),
+                        StringComparison.OrdinalIgnoreCase)))
                     Reload();
             }, DispatcherPriority.Background);
         }
@@ -163,27 +166,23 @@ namespace SoulLink.Views
                     return;
                 }
 
-                // ★ 统一解析一次：手动指定 > 正在运行 > 记忆。
-                //   原来这里只读配置字典，所以"启动台日志能自动发现 BGI，
-                //   但更新页看不到地址"（用户反馈）。现在两边同源。
-                var resolved = BgiPathResolver.ResolveMany(users);
+                var savedPaths = users.ToDictionary(user => user, SavedUpdatePath, StringComparer.OrdinalIgnoreCase);
+                // Discovery provides a suggestion. Refreshing the page must not restore cleared bindings.
+                var resolved = BgiPathResolver.ResolveMany(users.Where(user => savedPaths[user].Length == 0), persist: false);
 
                 foreach (var u in users.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
                 {
-                    string path = "";
-                    if (resolved.TryGetValue(u, out var info) && info != null)
-                        path = info.Path;
-                    else
+                    var vm = new UserRowVm
                     {
-                        try { map.TryGetValue(u, out path); } catch { }
-                    }
-
-                    var vm = new UserRowVm { UserName = u, BgiPath = path ?? "" };
+                        UserName = u,
+                        BgiPath = savedPaths[u],
+                        SuggestedPath = resolved.GetValueOrDefault(u)?.Path ?? "",
+                    };
                     _rows.Add(vm);
                     UserList.Children.Add(BuildRow(vm));
                 }
 
-                int valid = _rows.Count(r => r.BgiPath.Length > 0 && File.Exists(r.BgiPath));
+                int valid = _rows.Count(r => r.Check?.IsEnabled == true);
                 SubText.Text = "共 " + _rows.Count + " 个账号，其中 " + valid
                              + " 个已配置好路径 · 没路径的填好才能勾选";
             }
@@ -191,6 +190,13 @@ namespace SoulLink.Views
             {
                 SubText.Text = "加载失败：" + ex.Message;
             }
+        }
+
+        private static string SavedUpdatePath(string user)
+        {
+            var paths = App.Config.Settings.BgiPaths?.Where(entry =>
+                string.Equals(entry.Key, user, StringComparison.OrdinalIgnoreCase)).ToArray();
+            return paths is [{ Value: var path }] ? BgiPathResolver.Normalize(path) : "";
         }
 
         /// <summary>构建一行：复选框 + 账号名 + BGI 路径 + 改 / 移除。</summary>
@@ -204,7 +210,8 @@ namespace SoulLink.Views
 
             // 复选框
             // ★ 没有有效 BGI 路径的账号不能勾选（勾了也更新不了）
-            bool hasValidPath = vm.BgiPath.Length > 0 && File.Exists(vm.BgiPath);
+            bool accountAllowed = AccountScope.Allows(vm.UserName);
+            bool hasValidPath = accountAllowed && File.Exists(vm.BgiPath);
 
             var chk = new CheckBox
             {
@@ -213,7 +220,7 @@ namespace SoulLink.Views
                 IsChecked = hasValidPath && App.Config.Settings.BgiUpdateDeselectedUsers
                     ?.Contains(vm.UserName, StringComparer.OrdinalIgnoreCase) != true,
                 IsEnabled = hasValidPath,
-                ToolTip = hasValidPath ? "勾选以更新" : "先设置 BGI 路径才能勾选"
+                ToolTip = hasValidPath ? "勾选以更新" : accountAllowed ? "先设置 BGI 路径才能勾选" : "账号不在当前管理范围内"
             };
             if (!hasValidPath)
                 chk.Opacity = 0.4;
@@ -237,18 +244,19 @@ namespace SoulLink.Views
             grid.Children.Add(name);
 
             // 路径
+            string displayPath = vm.BgiPath.Length == 0 ? vm.SuggestedPath : vm.BgiPath;
             var pathText = new TextBlock
             {
                 Text = vm.BgiPath.Length > 0
                     ? vm.BgiPath
-                    : "未设置路径 · 点右边「改」填一下",
+                    : vm.SuggestedPath.Length > 0 ? "待确认 · " + vm.SuggestedPath : "未设置路径 · 点「改」填写",
                 FontSize = 10.5,
                 FontFamily = new FontFamily("Consolas"),
                 Foreground = (vm.BgiPath.Length > 0 && File.Exists(vm.BgiPath))
                     ? UiBrush.Get("TextMuted")
                     : UiBrush.Get("AmberBrush"),
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                ToolTip = vm.BgiPath.Length > 0 ? vm.BgiPath : null,
+                ToolTip = displayPath.Length > 0 ? displayPath : null,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(10, 0, 10, 0)
             };
@@ -264,6 +272,7 @@ namespace SoulLink.Views
             {
                 Style = (Style)FindResource("GhostButton"),
                 Padding = new Thickness(10, 4, 10, 4),
+                IsEnabled = accountAllowed,
                 Content = new TextBlock { Text = "改", FontSize = 10.5 }
             };
             btnEdit.Click += (_, __) => EditPath(vm);
@@ -298,12 +307,28 @@ namespace SoulLink.Views
         private void EditPath(UserRowVm vm)
         {
             var dlg = new InputDialogWindow("BGI 路径",
-                "填该账号的 BetterGI.exe 完整路径", vm.BgiPath);
+                "填写或确认该账号的 BetterGI.exe 完整路径。清空可解除已保存的绑定。",
+                vm.BgiPath.Length == 0 ? vm.SuggestedPath : vm.BgiPath);
             if (Window.GetWindow(this) is Window owner) dlg.Owner = owner;
             if (dlg.ShowDialog() != true) return;
 
             string p = (dlg.ResultText ?? "").Trim().Trim('"');
-            if (p.Length == 0) return;
+            if (!AccountScope.Allows(vm.UserName)) return;
+            if (p.Length == 0)
+            {
+                if (App.Config.Settings.BgiPaths?.Keys.Any(user => string.Equals(user, vm.UserName,
+                        StringComparison.OrdinalIgnoreCase)) != true) return;
+                if (!ThemedMessage.Confirm(Window.GetWindow(this), "解除 BetterGI 路径绑定",
+                        $"解除「{vm.UserName}」已保存的 BetterGI 路径绑定？此操作会清除该账号的更新后任务设置。"))
+                    return;
+                try
+                {
+                    BgiDataCenter.ClearPath(vm.UserName);
+                    Reload();
+                }
+                catch (Exception ex) { ThemedMessage.Error(Window.GetWindow(this), "解绑失败", ex.Message); }
+                return;
+            }
 
             // 允许填目录，自动补 exe
             if (Directory.Exists(p)) p = Path.Combine(p, "BetterGI.exe");
@@ -317,10 +342,8 @@ namespace SoulLink.Views
 
             try
             {
-                vm.BgiPath = p;
                 // ★ 用户手填 = 明确指定，走 Pin（之后自动探测不再覆盖）
                 BgiDataCenter.SetPath(vm.UserName, p);
-                ConfigStore.Save(App.Config);
 
                 // 路径改了 → 整页重载，让复选框状态跟着更新
                 Reload();
@@ -433,7 +456,7 @@ namespace SoulLink.Views
         private void RemoveUser(UserRowVm vm)
         {
             if (!ThemedMessage.Confirm(Window.GetWindow(this), "移除更新账号",
-                    "将「" + vm.UserName + "」移出 BetterGI 更新列表？可通过「+ 添加」恢复。"))
+                    "将「" + vm.UserName + "」移出 BetterGI 更新列表？可通过「+ 添加」恢复。若还需解绑已保存的目录，可先点「改」清空。"))
                 return;
 
             SetUserVisibility(vm.UserName, false);
@@ -816,12 +839,10 @@ namespace SoulLink.Views
                 AfterUpdate = ExperimentalModule.EffectiveAction(App.Config.Settings, t.UserName, t.BgiPath),
                 RequireAccess = () => Dispatcher.Invoke(() =>
                 {
-                    var paths = App.Config.Settings.BgiPaths?.Where(entry =>
-                        string.Equals(entry.Key, t.UserName, StringComparison.OrdinalIgnoreCase)).ToArray();
-                    if (!AccountScope.Allows(t.UserName) || paths is not [{ Value: var current }] ||
-                        !string.Equals(BgiPathResolver.Normalize(current), BgiPathResolver.Normalize(t.BgiPath),
-                            StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException("目标账号或 BGI 路径已变更，请刷新后重试。");
+                    if (!AccountScope.Allows(t.UserName))
+                        throw new InvalidOperationException("此 Windows 账号不在当前实例的管理范围内。");
+                    if (!string.Equals(SavedUpdatePath(t.UserName), t.BgiPath, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("所选账号的 BetterGI 路径绑定已变更，请刷新后重试。");
                 })
             }).ToList();
             bool startsTask = list.Any(t => t.AfterUpdate.StartsTask);
@@ -904,8 +925,12 @@ namespace SoulLink.Views
                     ThemedMessage.Info(Window.GetWindow(this), "更新完成",
                         ok + " 个账号更新成功" + (startsTask ? taskSummary + "。\n\n详情看右侧日志。" : "。可以重新启动 BGI 了。"));
                 else if (fail > 0)
+                {
+                    string failures = string.Join("\n", results.Where(result => !result.Ok)
+                        .Select(result => $"「{result.UserName}」{result.Message}"));
                     ThemedMessage.Info(Window.GetWindow(this), "更新结束",
-                        "成功 " + ok + " 个，失败 " + fail + " 个" + taskSummary + "。\n\n详情看右侧日志。");
+                        $"成功 {ok} 个，失败 {fail} 个{taskSummary}。\n\n{failures}");
+                }
             }
             catch (OperationCanceledException)
             {

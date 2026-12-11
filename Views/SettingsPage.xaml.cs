@@ -441,9 +441,8 @@ namespace SoulLink.Views
                 string v = (text ?? "").Trim();
                 if (v.Length == 0)
                 {
-                    BgiPathResolver.Unpin(user);
-                    ConfigStore.Save(App.Config);
-                    BgiDataCenter.Invalidate(user);
+                    if (!BgiPathResolver.IsPinned(user)) return;
+                    BgiDataCenter.ClearPath(user);
                     RebuildBgiPathList();
                     if (BgiPathStatus != null) BgiPathStatus.Text = user + "：已解绑（不再读取该账号的日志）";
                     return;
@@ -474,7 +473,7 @@ namespace SoulLink.Views
             try
             {
                 b.IsEnabled = false;
-                var info = await Task.Run(() => BgiPathResolver.Resolve(user));
+                var info = await Task.Run(() => BgiPathResolver.Resolve(user, persist: false));
                 if (!info.Running || !info.HasPath)
                 {
                     if (BgiPathStatus != null)
@@ -500,10 +499,7 @@ namespace SoulLink.Views
             if (sender is not Button b || b.Tag is not string user) return;
             try
             {
-                BgiPathResolver.Unpin(user);
-                try { App.Config.Settings.BgiPaths.Remove(user); } catch { }
-                ConfigStore.Save(App.Config);
-                BgiDataCenter.Invalidate(user);
+                BgiDataCenter.ClearPath(user);
                 RebuildBgiPathList();
                 if (BgiPathStatus != null) BgiPathStatus.Text = user + "：已解绑（不再读取该账号的日志）";
             }

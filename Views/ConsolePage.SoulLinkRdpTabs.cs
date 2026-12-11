@@ -193,10 +193,12 @@ public partial class ConsolePage
         }, System.Windows.Threading.DispatcherPriority.Normal, ct).Task.Unwrap();
 
     private async Task OpenNativeTabAsync(UserRow row,bool automatic=false,bool startupPrepared=false,bool revealStartup=false,
-        Func<bool>? scheduledLogin=null)
+        Func<bool>? scheduledLogin=null, Func<bool>? commandLogin=null)
     {
-        bool AutoAllowed()=>!ManualAgentMode.Enabled && (OpensAutomatically(row.Account.Id) || scheduledLogin?.Invoke()==true);
-        if(scheduledLogin!=null && !AutoAllowed())return;
+        bool CommandAllowed() => commandLogin?.Invoke() != false;
+        bool AutoAllowed()=>!ManualAgentMode.Enabled && (commandLogin != null ? CommandAllowed() :
+            !CommandBlocksAutoRdp(row.Account.Id) && OpensAutomatically(row.Account.Id) || scheduledLogin?.Invoke()==true);
+        if ((scheduledLogin != null || commandLogin != null) && !AutoAllowed()) return;
         CloseInvalidNativeTabs();
         if (!_isMainQaView && !App.IsNativeStartupQaFixture && _normalDevRdpEnrollment == null)
         {
@@ -229,7 +231,7 @@ public partial class ConsolePage
         if(automatic && !startupPrepared && _normalDevRdpEnrollment is {} trust && target!=null && ExactNativeTabTarget(target) is {} scope)
         {
             await trust.RestoreAsync(scope.Target);
-            if((scheduledLogin!=null && !AutoAllowed()) || !_rows.Contains(row) || !ReferenceEquals(row.Account,account) || LegacyOccupied() ||
+            if(((scheduledLogin!=null || commandLogin!=null) && !AutoAllowed()) || !_rows.Contains(row) || !ReferenceEquals(row.Account,account) || LegacyOccupied() ||
                 ManualDevTarget(account)!=target)return;
             if(_nativeTabs.TryGetValue(account.Id,out var raced))
             {
@@ -239,7 +241,7 @@ public partial class ConsolePage
             }
         }
         bool verified=TryReadVerifiedTarget(account,target,automatic,out var managed,out var size);
-        bool scopedLogin=scheduledLogin!=null && !verified && target is { LocalDelivery:true };
+        bool scopedLogin=(scheduledLogin!=null || commandLogin!=null) && !verified && target is { LocalDelivery:true };
         if(automatic && ((!verified && !scopedLogin) || !AutoAllowed()))
         {
             if(scheduledLogin==null)PublishManualRequiredForAuto(row);
@@ -267,12 +269,12 @@ public partial class ConsolePage
             return;
         }
 
-        bool StillOwns()=>OwnsNativeTab(tab) && !LegacyOccupied();
+        bool StillOwns()=>OwnsNativeTab(tab) && !LegacyOccupied() && CommandAllowed();
         NativeAuthorizationResult reason=NativeAuthorizationResult.Unavailable;
         if((!automatic || scopedLogin) && _normalDevRdpEnrollment is {} authority && ExactNativeTabTarget(exact) is {} permitted)
         {
             surface.ShowUnavailable("正在核实该账号的本机 Windows RDP 监听器。");
-            bool Preparing()=>StillOwns() && (!scopedLogin || scheduledLogin?.Invoke()==true);
+            bool Preparing()=>StillOwns() && (!scopedLogin || AutoAllowed());
             tab.Preparation = authority.PrepareManualAsync(permitted.Target, () => Ui(Preparing));
             reason = await tab.Preparation;
             if(!Preparing())return;
@@ -281,12 +283,12 @@ public partial class ConsolePage
         if(verified && managed!=null)
         {
             bool RasterCurrent()=>StillOwns() && ConfiguredRaster(account)==size &&
-                (!scopedLogin || scheduledLogin?.Invoke()==true);
+                (!scopedLogin || AutoAllowed());
             surface.ShowAcceptance(exact,current=>tab.Live=new NativeTabLiveView(
                 _verifiedNativePresentation!,_verifiedNativeFence,managed,current,
                 ()=>Dispatcher.CheckAccess()?AutoAllowed():Dispatcher.Invoke(AutoAllowed,
                     System.Windows.Threading.DispatcherPriority.Send,System.Threading.CancellationToken.None,TimeSpan.FromSeconds(2)),
-                automatic && !scopedLogin?NativeTabIntent.Auto:NativeTabIntent.Manual,
+                automatic && !scopedLogin && commandLogin == null?NativeTabIntent.Auto:NativeTabIntent.Manual,
 
                 _normalDevRdpEnrollment is not {} native?null:
                     ()=>native.PrepareManualAsync(managed,()=>Ui(RasterCurrent)),

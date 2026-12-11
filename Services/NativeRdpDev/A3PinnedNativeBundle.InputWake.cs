@@ -6,7 +6,8 @@ namespace SoulLink.Services;
 internal sealed partial class A3PinnedNativeBundle
 {
     private const string A3InputWakeDll="soullink_official_login_a3_wake.dll";
-    internal const string A3InputWakeHash="33519A874BD27F156EE739E7E0690E011E5C8D2537FE398C1A5B096B798E927D";
+    internal const string A3InputWakeHash="470C32C1E14C941DC4216EF03AD236F6DF87B13F67CC1A7C010DDA554C79E5E3";
+    internal const string A3InputWakeV1Hash="33519A874BD27F156EE739E7E0690E011E5C8D2537FE398C1A5B096B798E927D";
     private const string WakeCreate="sl_native_input_wake_create_v1";
     private const string WakeSignal="sl_native_input_wake_signal_v1";
     private const string WakeRelease="sl_native_input_wake_release_v1";

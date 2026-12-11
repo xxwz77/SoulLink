@@ -181,7 +181,8 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         {
             NativeTabState.Offline or NativeTabState.CheckingPeer or NativeTabState.Authenticating
                 or NativeTabState.RetryWaiting => new("connecting"),
-            NativeTabState.Connected when ready => new("connecting"),
+            // A hidden tab can finish login before WPF loads its presentation controls.
+            NativeTabState.Connected when ready => new("connected"),
             NativeTabState.PictureRecoveryStopped => new("restore-timeout"),
             _ => new("disconnected")
         };
@@ -233,6 +234,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     }
     internal bool ReserveConfirmedLogoff(long generation,int attempt)=>_lifecycle.ReserveConfirmedLogoff(generation,attempt);
     internal bool CanReserveConfirmedLogoff(long generation,int attempt)=>_lifecycle.CanReserveConfirmedLogoff(generation,attempt);
+    internal void ReleaseConfirmedLogoff(long generation, int attempt) => _lifecycle.ReleaseConfirmedLogoff(generation, attempt);
 
     internal INativeSelectedManualView? ManualView =>
         _view.IsVisible && _view.Content is FrameworkElement {Tag:INativeSelectedManualView manual} ? manual : null;
@@ -697,6 +699,9 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     {
         if(!_view.IsEnabled)return;
         long now = Environment.TickCount64;
+        // Captured keystrokes are consumed by the hook before WPF PreviewKeyDown.
+        if (ManualView is NativeManualCaptureView capture)
+            _lastAutoInput = Math.Max(_lastAutoInput, capture.LastKeyboardInputAt);
         if (_autoMaskRemovalNeedsRefresh)
         {
             _lastAutoInput = now;

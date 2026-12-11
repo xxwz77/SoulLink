@@ -144,6 +144,16 @@ internal sealed class NativeTabLifecycle
     internal bool CanReserveConfirmedLogoff(long generation,int attempt)
     { lock(_lock)return CanReserveLocked(generation,attempt); }
 
+    internal void ReleaseConfirmedLogoff(long generation, int attempt)
+    {
+        lock (_lock)
+        {
+            if (_generation == generation && _status.Generation == generation && _status.Attempt == attempt &&
+                _status.State == NativeTabState.Connected && _suppressRetryAtGeneration == generation)
+                _suppressRetryAtGeneration = 0;
+        }
+    }
+
     internal bool RequestWakeRecovery(long generation, int attempt, Func<bool>? stillExpected = null)
     {
         if (!Safe(_allowAuto)) return false;

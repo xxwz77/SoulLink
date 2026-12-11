@@ -21,9 +21,13 @@ public static partial class BgiUpdater
         {
             ct.ThrowIfCancellationRequested();
             update.RequireAccess?.Invoke();
-            if (ResolveUpdateProcessTarget(update) != target ||
-                (login != null && SessionExplorer.InspectLoggedOn(target.SessionId) != login))
-                throw new InvalidOperationException("更新目标的账号、会话或安装目录已变更，请重新确认后重试。");
+            var current = ResolveUpdateProcessTarget(update);
+            if (current.Exe != target.Exe)
+                throw new InvalidOperationException("更新期间 BetterGI 安装目录已变更，请重新确认后重试。");
+            if (current.OwnerSid != target.OwnerSid || current.User != target.User)
+                throw new InvalidOperationException("更新期间 Windows 账号身份已变更，请重新确认后重试。");
+            if (current.SessionId != target.SessionId || (login != null && SessionExplorer.InspectLoggedOn(target.SessionId) != login))
+                throw new InvalidOperationException("更新期间 Windows 登录会话已变更，请重新确认后重试。");
         }
 
         public void Dispose() => lease.Dispose();
@@ -35,7 +39,10 @@ public static partial class BgiUpdater
         update.RequireAccess?.Invoke();
         var target = ResolveUpdateProcessTarget(update);
         var login = target.SessionId > 0 ? SessionExplorer.InspectLoggedOn(target.SessionId) : null;
-        if (target.SessionId > 0 && login?.OwnerSid != target.OwnerSid) throw BgiEditorRuntime.Unknown();
+        if (target.SessionId > 0 && login == null)
+            throw new InvalidOperationException("无法读取目标 Windows 会话的登录身份，登录可能已变化，请刷新后重试。");
+        if (login != null && login.OwnerSid != target.OwnerSid)
+            throw new InvalidOperationException("目标 Windows 会话属于其他账号，请核对账号与会话绑定。");
         string lockPath = Path.Combine(Path.GetDirectoryName(target.Exe)!, ".soullink-bgi-update.lock");
         RequireUnlinkedUpdateEntry(lockPath);
         FileStream lease;
@@ -57,7 +64,7 @@ public static partial class BgiUpdater
         if (matches.Count == 0) return null;
         if (matches.Count == 1) return matches[0];
         foreach (var process in matches) process.Dispose();
-        throw BgiEditorRuntime.Unknown();
+        throw new InvalidOperationException("同一 Windows 会话中有多个 BetterGI 进程使用此安装目录，请退出多余实例后重试。");
     }
 
     private static List<Process> FindUpdateProcesses(BgiEditorRuntime.Target target, string name, string? exactPath)
@@ -65,24 +72,39 @@ public static partial class BgiUpdater
         var matches = new List<Process>();
         if (target.SessionId <= 0 && exactPath == null) return matches;
         var candidates = Process.GetProcessesByName(name);
+        string label = name == BgiProcessName ? "BetterGI" : "茶包助手";
         try
         {
             foreach (var process in candidates)
             {
-                if (!BgiProcessProbe.TryRead(process, handle =>
+                (bool Matches, string? Error) evidence;
+                try
                 {
-                    if (exactPath == null && BgiProcessProbe.ReadSessionId(process.Id) != target.SessionId)
-                        return (Matches: false, Unknown: false);
-                    string image = BgiProcessProbe.ReadImage(handle);
-                    if (!BgiEditorRuntime.Equal(Path.GetFileName(image), name + ".exe") ||
-                        (exactPath != null && !BgiEditorRuntime.Equal(BgiPathResolver.Normalize(image), exactPath)))
-                        return (Matches: false, Unknown: false);
-                    var identity = BrokerSecurity.InspectProcess(process.Id);
-                    bool verified = identity.SessionId == target.SessionId && identity.Sid == target.OwnerSid;
-                    if (verified) _ = process.SafeHandle;
-                    return (Matches: verified, Unknown: !verified && (exactPath != null || string.IsNullOrEmpty(identity.Sid)));
-                }, out var evidence)) continue;
-                if (evidence.Unknown) throw BgiEditorRuntime.Unknown();
+                    if (!BgiProcessProbe.TryRead(process, handle =>
+                    {
+                        if (exactPath == null && BgiProcessProbe.ReadSessionId(process.Id) != target.SessionId)
+                            return (false, null);
+                        string image = BgiProcessProbe.ReadImage(handle);
+                        if (!BgiEditorRuntime.Equal(Path.GetFileName(image), name + ".exe") ||
+                            (exactPath != null && !BgiEditorRuntime.Equal(BgiPathResolver.Normalize(image), exactPath)))
+                            return (false, null);
+                        var identity = BrokerSecurity.InspectProcess(process.Id);
+                        if (identity.SessionId == target.SessionId && identity.Sid == target.OwnerSid)
+                        {
+                            _ = process.SafeHandle;
+                            return (true, null);
+                        }
+                        if (string.IsNullOrEmpty(identity.Sid)) return (false, "无法读取进程所属的 Windows 账号");
+                        if (exactPath == null) return (false, null);
+                        return (false, identity.Sid != target.OwnerSid ? "同一安装目录的进程由其他 Windows 账号运行" : "同一安装目录的进程在其他 Windows 会话运行");
+                    }, out evidence)) continue;
+                }
+                catch (Exception ex) when (BgiProcessProbe.IsProcessReadError(ex))
+                {
+                    throw new InvalidOperationException($"无法读取 {label} 进程（PID {process.Id}）的身份，请检查当前实例的权限。", ex);
+                }
+                if (evidence.Error is { } error)
+                    throw new InvalidOperationException($"{label} PID {process.Id} · {error}。");
                 if (evidence.Matches) matches.Add(process);
             }
             matches.RemoveAll(BgiProcessProbe.HasExited);
@@ -104,12 +126,7 @@ public static partial class BgiUpdater
         Action<string> log, CancellationToken ct)
     {
         requireTarget();
-        List<Process> assistants;
-        try { assistants = FindUpdateProcesses(target, TeaBagProcessName, exactPath: null); }
-        catch (Exception ex) when (ex is EditorFault or InvalidOperationException or Win32Exception or NotSupportedException)
-        {
-            throw new InvalidOperationException("无法确认目标账号茶包助手的进程身份。", ex);
-        }
+        var assistants = FindUpdateProcesses(target, TeaBagProcessName, exactPath: null);
         try
         {
             if (assistants.Count == 0)

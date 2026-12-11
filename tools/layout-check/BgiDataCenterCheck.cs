@@ -32,9 +32,47 @@ Check(string.Equals(da.DirectoryOf("User"),Path.Combine(a,"User"),StringComparis
   var filtered=BgiDataCenter.ReadFiles("A",Path.Combine(a,"BetterGI.exe"));
   Check(filtered.Hotkeys.Count==1&&filtered.Hotkeys.ContainsKey("cancelTaskHotkey"),"快捷键集合不包含监听类型和启用开关");
   Check(filtered.DisplayHotkeys.Count==1&&filtered.DisplayHotkeys[0].Name=="停止当前脚本"&&filtered.DisplayHotkeys[0].Key=="F12","只输出中文功能名和明确按键");
-  try { CheckPublicTask(a); }
+  try
+  {
+   CheckPublicTask(a);
+   CheckUpdateBindings(a, b);
+  }
   finally { Directory.Delete(root, recursive: true); }
   Console.WriteLine(fails==0?"ALL PASSED":"FAILURES="+fails);return fails;
+ }
+
+ static void CheckUpdateBindings(string firstInstall, string secondInstall)
+ {
+  string firstExe = Path.Combine(firstInstall, "BetterGI.exe");
+  string secondExe = Path.Combine(secondInstall, "BetterGI.exe");
+  var config = App.Config;
+  config.Accounts.Add(new("Selected"));
+  config.Accounts.Add(new("Previous"));
+  BgiDataCenter.SetPath("Selected", firstExe);
+  BgiDataCenter.SetPath("Previous", firstExe);
+  config.Settings.SetBgiUpdateAction("Previous", new(true));
+  Check(BgiPathResolver.HasSharedBoundDirectory("Selected", firstExe), "已配置账号的同目录绑定继续受保护");
+
+  config.Accounts.RemoveAll(account => account.UserName == "Previous");
+  Check(!BgiPathResolver.HasSharedBoundDirectory("Selected", firstExe) &&
+   BgiPathResolver.FindConflictingUpdateBinding("Selected", firstExe) == "Previous",
+   "移除 RDP 账号保留目录绑定，仍阻止更新并指出冲突账号");
+  config.Settings.BgiPaths["PREVIOUS"] = firstExe;
+  BgiDataCenter.ClearPath("Previous");
+  Check(!config.Settings.BgiPaths.ContainsKey("Previous") && !config.Settings.BgiPaths.ContainsKey("PREVIOUS") &&
+   !config.Settings.BgiPinnedUsers.Contains("Previous") && !config.Settings.BgiActions.ContainsKey("Previous"),
+   "解绑清除旧路径、大小写重复和更新后任务");
+  var suggestions = BgiPathResolver.ResolveMany(["Previous"], persist: false);
+  Check(suggestions["Previous"].Path == firstExe && BgiPathResolver.FindConflictingUpdateBinding("Selected", firstExe) == null,
+   "刷新可以提示历史路径，不能恢复已解除的目录绑定");
+  Check(config.Settings.BgiPaths["Selected"] == firstExe,
+   "解绑其他账号后保留选中账号的路径");
+  BgiDataCenter.SetPath("Previous", secondExe);
+  Check(BgiPathResolver.FindConflictingUpdateBinding("Selected", firstExe, matchBareAccount: true) == null,
+   "各自绑定独立安装目录可继续通过更新目录验证");
+  config.Settings.BgiPaths[@".\Selected"] = firstExe;
+  Check(BgiPathResolver.FindConflictingUpdateBinding("Selected", firstExe, matchBareAccount: true) == null,
+   "普通更新继续识别同一用户的本机限定账号名");
  }
 
  static void CheckPublicTask(string install)

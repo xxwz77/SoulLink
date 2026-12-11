@@ -192,6 +192,10 @@ namespace SoulLink.Services
   SoulLink.exe restart A2 ""...\BetterGI.exe""                             重启
   SoulLink.exe run --action ""A2 打开 BetterGI""                               执行已保存的快捷动作
   SoulLink.exe open --kind close --user A2 --exe ""...\BetterGI.exe""         临时指定类型
+  SoulLink.exe rdp connect A2                                             连接 RDP
+  SoulLink.exe rdp disconnect A2                                          断开 RDP，保留 Windows 登录
+  SoulLink.exe rdp logoff A2                                              注销 Windows 登录
+  SoulLink.exe rdp restart A2                                             注销后重新连接 RDP
 
 可选参数：
   --user <用户名>        直接用账号名，不必事先在界面里建账号

@@ -351,13 +351,31 @@ namespace SoulLink.Services
 
         internal static bool HasSharedBoundDirectory(string userName, string exe)
         {
-            string? directory = Path.GetDirectoryName(exe);
-            if (string.IsNullOrEmpty(directory)) return false;
             var config = App.Config;
-            return config.Accounts.Any(other => !string.IsNullOrWhiteSpace(other?.UserName) &&
-                !string.Equals(other.UserName, userName, StringComparison.OrdinalIgnoreCase) &&
-                config.Settings.BgiPaths.TryGetValue(other.UserName, out var path) &&
-                string.Equals(Path.GetDirectoryName(Normalize(path)), directory, StringComparison.OrdinalIgnoreCase));
+            var users = config.Accounts.Where(account => !string.IsNullOrWhiteSpace(account?.UserName))
+                .Select(account => account.UserName);
+            return FindDirectoryBinding(userName, exe, config.Settings.BgiPaths, users) != null;
+        }
+
+        internal static string? FindConflictingUpdateBinding(string userName, string exe, bool matchBareAccount = false)
+        {
+            // Hidden update rows and removed RDP accounts can still have saved directory bindings.
+            var bindings = App.Config.Settings.BgiPaths;
+            return bindings == null ? null : FindDirectoryBinding(userName, exe, bindings, bindings.Keys, matchBareAccount);
+        }
+
+        private static string? FindDirectoryBinding(string userName, string exe, Dictionary<string, string> bindings,
+            IEnumerable<string> users, bool matchBareAccount = false)
+        {
+            string? directory = Path.GetDirectoryName(exe);
+            if (string.IsNullOrEmpty(directory)) return null;
+            foreach (string other in users)
+                if (!string.Equals(matchBareAccount ? SessionService.BareName(other) : other, userName,
+                    StringComparison.OrdinalIgnoreCase) &&
+                    bindings.TryGetValue(other, out string? path) &&
+                    string.Equals(Path.GetDirectoryName(Normalize(path)), directory, StringComparison.OrdinalIgnoreCase))
+                    return other;
+            return null;
         }
 
         /// <summary>
@@ -432,15 +450,25 @@ namespace SoulLink.Services
         }
 
         /// <summary>恢复自动模式（后续以探测到的为准）。</summary>
-        public static void Unpin(string userName)
+        public static void Unpin(string userName) => ChangeBinding(userName, clearSavedPath: false);
+
+        internal static void ClearBinding(string userName) => ChangeBinding(userName, clearSavedPath: true);
+
+        private static void ChangeBinding(string userName, bool clearSavedPath)
         {
             if (string.IsNullOrWhiteSpace(userName)) return;
-            try
+            var settings = App.Config.Settings;
+            lock (_sync)
             {
-                App.Config.Settings.BgiPinnedUsers
-                    .RemoveAll(x => string.Equals(x, userName, StringComparison.OrdinalIgnoreCase));
+                settings.BgiPinnedUsers?.RemoveAll(name => string.Equals(name, userName, StringComparison.OrdinalIgnoreCase));
+                if (clearSavedPath)
+                {
+                    if (settings.BgiPaths is { } paths)
+                        foreach (string key in paths.Keys.Where(name => string.Equals(name, userName, StringComparison.OrdinalIgnoreCase)).ToArray())
+                            paths.Remove(key);
+                    settings.SetBgiUpdateAction(userName, new BgiAfterUpdateAction());
+                }
             }
-            catch { }
             InvalidateCache(userName);
         }
 

@@ -1435,6 +1435,8 @@ namespace SoulLink.Models
     /// <summary>命令行 / IPC 传进来的调用参数</summary>
     public class InvokeRequest
     {
+        public string? RdpOperation { get; set; }
+        public string? RdpAccount { get; set; }
         public string? Action { get; set; }
         public string? Account { get; set; }
         public string? User { get; set; }

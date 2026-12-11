@@ -77,9 +77,15 @@ internal sealed class NativeManualKeyboard
 
     internal static bool TryScanCode(LowLevelKeyboardHook.ScanEvent key, out ushort code, out ushort flags)
     {
-        // VK_PACKET is a Unicode injection, while Pause uses an E1 sequence.
+        // VK_PACKET has no physical scan code. Pause uses a separate RDP sequence.
         code = flags = 0;
-        if (key.VirtualKey is 0 or 0xff or 0xe7 or 0x13) return false;
+        if (key.VirtualKey is 0 or 0xff or 0xe7) return false;
+        if (key.VirtualKey == 0x13)
+        {
+            code = 0x45;
+            flags = 2;
+            return true;
+        }
         uint scan = key.ScanCode;
         bool extended = key.Extended;
         if (scan == 0)
@@ -94,16 +100,10 @@ internal sealed class NativeManualKeyboard
             scan &= 0xff;
             extended = true;
         }
-        if (scan is 0 or >0x7f) return false;
+        // Hardware power, sleep and wake stay with Windows rather than the remote session.
+        if (scan is 0 or >0x7f || extended && scan is 0x5e or 0x5f or 0x63) return false;
         // Windows tags Num Lock as an extended message, but its set-1 code has no E0 prefix.
         if (key.VirtualKey == 0x90) extended = false;
-        bool supported = extended
-            ? scan is 0x10 or 0x19 or 0x1c or 0x1d or 0x20 or 0x21 or 0x22 or 0x24 or 0x2e or
-                0x30 or 0x32 or 0x35 or 0x37 or 0x38 or 0x46 or 0x47 or 0x48 or 0x49 or 0x4b or 0x4d or
-                0x4f or 0x50 or 0x51 or 0x52 or 0x53 or 0x5b or 0x5c or 0x5d or (>= 0x65 and <= 0x6d)
-            : scan is >= 1 and <= 0x53 or >= 0x56 and <= 0x58 or >= 0x64 and <= 0x6f or
-                0x70 or 0x73 or 0x76 or 0x79 or 0x7b or 0x7d or 0x7e;
-        if (!supported) return false;
         code = (ushort)scan;
         flags = extended ? (ushort)1 : (ushort)0;
         return true;
@@ -111,6 +111,13 @@ internal sealed class NativeManualKeyboard
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern uint MapVirtualKeyW(uint code, uint mapType);
+
+    internal static ushort ReadToggleFlags() => (ushort)(
+        (GetKeyState(0x91) & 1) | ((GetKeyState(0x90) & 1) << 1) |
+        ((GetKeyState(0x14) & 1) << 2) | ((GetKeyState(0x15) & 1) << 3));
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern short GetKeyState(int virtualKey);
 }
 
 internal sealed class NativeManualKeyOwnership

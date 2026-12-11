@@ -31,6 +31,7 @@ public partial class MainWindow
     internal static async Task VerifyNativeWindowStartupFixtureAsync(App app)
     {
         if(!App.IsNativeStartupQaFixture)throw new InvalidOperationException("Fixture guard");
+        VerifyLocalSessionAndFreezeStatus();
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(35));
         var ct=timeout.Token;
 
@@ -64,6 +65,8 @@ public partial class MainWindow
             if(native.Dials!=1 || native.StartupDials!=1 || native.LastRole!="A2" || native.A3Restores!=0 ||
                 page.NativeStartupForQa("startup-a2")!=NativeStartupDecision.Submitted || page.NativeStartupHasSwitchedPageForQa())
                 throw new InvalidOperationException("Late restored A2 did not open exactly one background tab");
+            if (RdpViewStatus.Get("startup-a2").State is not ("connected" or "normal"))
+                throw new InvalidOperationException("Overview did not show the authenticated background connection before opening RDP.");
             page.QueueNativeStartupFromMainWindow(); // repeated Loaded/activation must not redial
             await Task.Delay(20,ct);
             if(native.Dials!=1)throw new InvalidOperationException("Repeated window hook dialed twice");
@@ -164,6 +167,32 @@ public partial class MainWindow
                 throw new InvalidOperationException("Late GPU provider startup did not reveal and start both tabs.");
             Console.WriteLine("PASS late provider opens the console from the default Overview and submits both GPU startup tabs.");
         });
+    }
+
+    private static void VerifyLocalSessionAndFreezeStatus()
+    {
+        const int sessionId = 44;
+        var login = new SoulLinkNativeTarget("fixture-account", "fixture-local-user", "fixture-local-user", "127.0.0.4", 3389, true);
+        var fingerprint = new string('a', 64);
+        var approval = new NativeTabApproval(login, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), fingerprint, false, new(1920, 1080));
+        var peer = new NativePeerProof(approval, Guid.NewGuid(), fingerprint);
+        var wire = new SameStreamSessionHint(5, 6, 7, sessionId);
+        var rdpSession = new RdpSessionOperation.Session(sessionId, "fixture-owner", 333, 2, "rdp-tcp#fixture", "Active");
+        string ResolveUser(string name) => name == login.Profile ? rdpSession.OwnerSid : "fixture-other-owner";
+        RdpSessionOperation.Session? Inspect(int id) => id == sessionId ? rdpSession : null;
+        if (NativeTabLogoffCommand.Prepare(peer, wire, 1, 1, ResolveUser, Inspect) == null ||
+            NativeTabLogoffCommand.Prepare(peer, wire, 1, sessionId, ResolveUser, Inspect) != null ||
+            NativeTabLogoffCommand.Prepare(peer, wire, 1, 1, ResolveUser, _ => rdpSession with { OwnerSid = "fixture-other-owner" }) != null)
+            throw new InvalidOperationException("Exact local login still depends on a fixture profile name or accepts the wrong owner.");
+
+        var local = new NativeTabPresentationStatus(DevGraphicsMode.Auto, DevActualGraphicsMode.Hidden,
+            true, TimeSpan.Zero, 0, null, 1, NativeTabFreezeState.Retained, AutoRemotePauseRequested: true);
+        var sent = local with { RemoteOutput = DevNativeOutputState.SuppressWritten };
+        if (!local.WaitingForRemoteFreeze || new RdpViewStatus.Snapshot(local.OverviewState).Label != "本地画面已冻结" ||
+            new RdpViewStatus.Snapshot(sent.OverviewState).Label != "已发送停传请求" ||
+            new RdpViewStatus.Snapshot((sent with { Effective = DevActualGraphicsMode.RemotePaused }).OverviewState).Label != "RDP 已停传")
+            throw new InvalidOperationException("Overview confused a frozen local picture with pending or confirmed remote suppression.");
+        Console.WriteLine("PASS local session checks accept an exact non-test account and reject other owners and console sessions; freeze status distinguishes remote suppression.");
     }
 
     private sealed class OfflineStartupProvider : IVerifiedNativeTabPresentation,INativeStartupQaAuthority

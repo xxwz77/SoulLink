@@ -75,6 +75,13 @@ namespace SoulLink.Services
             Invalidate(userName);
         }
 
+        internal static void ClearPath(string userName)
+        {
+            BgiPathResolver.ClearBinding(userName);
+            ConfigStore.Save(App.Config);
+            Invalidate(userName);
+        }
+
         public static void Invalidate(string userName)
         {
             if (string.IsNullOrWhiteSpace(userName)) return;
