@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 using System.Threading;
@@ -9,7 +10,7 @@ namespace SoulLink.Plugins.CoopDogfood;
 
 internal sealed class CoopLaunchSettings
 {
-    internal sealed record Options(bool Enabled, int Seconds)
+    internal sealed record Options(bool Enabled, int Seconds, Dictionary<string, bool>? CloseGameByAccount = null)
     {
         internal bool IsValid => Seconds is >= 1 and <= 30;
     }
@@ -17,6 +18,18 @@ internal sealed class CoopLaunchSettings
     private readonly string _path;
     private Options _current = new(true, 10);
     internal Options Current => Volatile.Read(ref _current);
+    internal bool CloseGameBeforeLaunch(string accountId) => Current.CloseGameByAccount?.GetValueOrDefault(accountId) == true;
+
+    internal void SaveCloseGame(string accountId, bool enabled)
+    {
+        var options = Current;
+        var settings = options.CloseGameByAccount == null
+            ? new Dictionary<string, bool>(StringComparer.Ordinal)
+            : new Dictionary<string, bool>(options.CloseGameByAccount, StringComparer.Ordinal);
+        if (enabled) settings[accountId] = true;
+        else settings.Remove(accountId);
+        Save(options with { CloseGameByAccount = settings });
+    }
 
     internal CoopLaunchSettings(string dataDirectory)
     {

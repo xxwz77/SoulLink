@@ -27,6 +27,8 @@ internal sealed class CoopClientWindow : Window
     private readonly StackPanel _login = new() { MaxWidth = 460, Margin = new(0, 14, 0, 0) };
     private readonly WrapPanel _toolbar = new() { Margin = new(0, 8, 0, 6) };
     private readonly ContentControl _room = new();
+    private readonly TextBox _betterGiPath = new() { IsReadOnly = true, MinWidth = 250, MaxWidth = 600 };
+    private readonly bool _startedInTray;
     private IDisposable? _permissionTick;
     private ISoulLinkDesktopPlugin? _plugin;
     private FrameworkElement? _view;
@@ -34,8 +36,9 @@ internal sealed class CoopClientWindow : Window
     private bool _busy;
     private bool _commandRunning;
 
-    internal CoopClientWindow()
+    internal CoopClientWindow(bool startedInTray)
     {
+        _startedInTray = startedInTray;
         Title = "SoulLink 联机狗粮";
         Width = 1160;
         Height = 800;
@@ -51,9 +54,24 @@ internal sealed class CoopClientWindow : Window
         _layout.Children.Add(header);
         DockPanel.SetDock(_toolbar, Dock.Top);
         _layout.Children.Add(_toolbar);
-        _toolbar.Children.Add(Action("绑定 BetterGI", BindBetterGiAsync));
+        var pathLabel = new Label { Content = "BetterGI 路径", Target = _betterGiPath };
+        _toolbar.Children.Add(pathLabel);
+        _toolbar.Children.Add(_betterGiPath);
+        _toolbar.Children.Add(Action("选择 BetterGI.exe", BindBetterGiAsync));
         _toolbar.Children.Add(Action("更新狗粮模块", UpdateModuleAsync));
         _toolbar.Children.Add(Action("退出登录", LogoutAsync));
+        var startInTray = new CheckBox
+        {
+            Content = "启动时最小化到托盘", IsChecked = App.Config.Settings.StartInTray,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        startInTray.SetResourceReference(StyleProperty, "GlassCheckBox");
+        startInTray.Click += (_, _) =>
+        {
+            App.Config.Settings.StartInTray = startInTray.IsChecked == true;
+            ConfigStore.Save(App.Config);
+        };
+        _toolbar.Children.Add(startInTray);
         DockPanel.SetDock(_status, Dock.Top);
         _status.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         _layout.Children.Add(_status);
@@ -104,7 +122,10 @@ internal sealed class CoopClientWindow : Window
                 await VerifyAccessAsync(ct);
             });
         if (_login.Visibility == Visibility.Visible)
+        {
+            if (_startedInTray) OpenWindow();
             (ServerEndpoints.IsConfigured ? (Control)_username : _lobby).Focus();
+        }
     }
 
     private async Task RunAsync(Func<CancellationToken, Task> operation)
@@ -172,6 +193,8 @@ internal sealed class CoopClientWindow : Window
         _toolbar.Visibility = Visibility.Visible;
         _room.Visibility = Visibility.Visible;
         _status.Text = $"已登录 {RemoteLink.State.Username}";
+        if (App.Config.Accounts.SingleOrDefault() is { } account)
+            _betterGiPath.Text = BgiPathResolver.GetBoundPath(account.UserName);
         if (DesktopPlugins.GetActive(DesktopPlugins.CoopDogfoodId) == null)
             await PrepareModuleAsync(ct, update: false);
         RefreshModuleView();
@@ -204,6 +227,7 @@ internal sealed class CoopClientWindow : Window
         if (!_authorized || App.Config.Accounts.SingleOrDefault() is not { } account)
             throw new InvalidOperationException("无法确认当前 Windows 会话。");
         var dialog = new OpenFileDialog { Title = "选择当前会话的 BetterGI.exe", Filter = "BetterGI|BetterGI.exe" };
+        if (File.Exists(_betterGiPath.Text)) dialog.InitialDirectory = Path.GetDirectoryName(_betterGiPath.Text);
         if (dialog.ShowDialog(this) != true) return Task.CompletedTask;
         ct.ThrowIfCancellationRequested();
         if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(dialog.FileName, out var executable) || !File.Exists(executable) ||
@@ -211,6 +235,7 @@ internal sealed class CoopClientWindow : Window
             throw new InvalidOperationException("请选择该会话独立使用的 BetterGI.exe。");
         BgiPathResolver.Pin(account.UserName, executable);
         ConfigStore.Save(App.Config);
+        _betterGiPath.Text = executable;
         App.NotifySettingsChanged();
         DetachModuleView();
         RefreshModuleView();
@@ -240,8 +265,7 @@ internal sealed class CoopClientWindow : Window
     {
         if (request.Show)
         {
-            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
-            Activate();
+            OpenWindow();
             return new IpcResponse { Ok = true };
         }
 
@@ -290,6 +314,13 @@ internal sealed class CoopClientWindow : Window
         _status.Text = message;
         CoopModuleActivity.Write(account.Id, seat.Seat, operation, message);
         return new IpcResponse { Ok = confirmed, ExitCode = confirmed ? 0 : 1, Message = message };
+    }
+
+    internal void OpenWindow()
+    {
+        if (!IsVisible) Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
     }
 
     private void RefreshModuleView()

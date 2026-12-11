@@ -15,6 +15,7 @@ try {
     $publishArgs = @('-c','Release','-r','win-x64','-f','net11.0-windows10.0.26100.0',
         '--self-contained','true','-p:CoopClient=true','-p:BuildReleaseTools=false','-p:PublishSingleFile=true',
         '-p:IncludeNativeLibrariesForSelfExtract=true','-p:IncludeAllContentForSelfExtract=true',
+        '-p:EnableCompressionInSingleFile=true',
         '-p:DebugType=none','-o',$stage.FullName,'-v:q')
     dotnet publish (Join-Path $project 'SoulLink.csproj') @publishArgs
     if ($LASTEXITCODE -ne 0) { throw '独立客户端构建失败。' }

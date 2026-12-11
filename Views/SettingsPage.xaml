@@ -525,6 +525,9 @@
                         <StackPanel>
                             <CheckBox x:Name="TrayCheck" Content="关闭窗口时最小化到托盘（后台命令继续可用）"
                                       Style="{StaticResource GlassCheckBox}" Checked="Option_Changed" Unchecked="Option_Changed" />
+                            <CheckBox x:Name="StartInTrayCheck" Content="启动时最小化到托盘"
+                                      Style="{StaticResource GlassCheckBox}" Margin="0,10,0,0"
+                                      Checked="Option_Changed" Unchecked="Option_Changed" />
                             <CheckBox x:Name="RemoteCheck" Content="允许命令行 / 其它程序调用执行动作"
                                       Style="{StaticResource GlassCheckBox}" Margin="0,10,0,0"
                                       Checked="Option_Changed" Unchecked="Option_Changed" />

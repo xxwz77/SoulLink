@@ -39,6 +39,8 @@ internal sealed partial class CoopWaitRoomControl
     private readonly TextBlock _dogfoodSummary = Text("", "TextSecondary");
     private readonly TextBlock _bgiSummary = Text("", "TextSecondary");
     private readonly TextBlock _planHint = Text("", "TextSecondary");
+    private readonly CheckBox _closeGameBeforeDeparture = new() { Content = "发车前关闭原神", Margin = new(0, 6, 0, 4) };
+    private readonly TextBlock _closeGameSettingStatus = Text("", "TextSecondary");
     private readonly CoopAlternateScheduleControl _alternateSchedule = new();
     private readonly CheckBox _departureLogsOnly = new() { Content = "只看发车日志" };
     private readonly TextBlock _activityItems = Text("", "TextSecondary");
@@ -118,9 +120,11 @@ internal sealed partial class CoopWaitRoomControl
         _departureLogsOnly.Checked += (_, _) => RefreshEvents();
         _departureLogsOnly.Unchecked += (_, _) => RefreshEvents();
         var logActions = new WrapPanel { Children = { logRefresh, _departureLogsOnly } };
+        _closeGameBeforeDeparture.Click += (_, _) => SaveDepartureGameSetting();
+        AutomationProperties.SetLiveSetting(_closeGameSettingStatus, AutomationLiveSetting.Polite);
         _workspaces = [
             BuildRoomWorkspace(actions),
-            Section("狗粮排程", _planHint, _schedule, _alternateSchedule),
+            Section("狗粮排程", _planHint, _closeGameBeforeDeparture, _closeGameSettingStatus, _schedule, _alternateSchedule),
             BuildRideWorkspace(),
             Section("联机狗粮日志", logActions, _activityItems),
             Section("角色与 BetterGI 配置", _roleDetails, _roleEditor)
@@ -492,6 +496,28 @@ internal sealed partial class CoopWaitRoomControl
             : "狗粮排程暂不可用。";
         _schedule.SetSeat(key, account, soloGroup);
         _alternateSchedule.SetSeat(alternateAccess, alternate);
+        _closeGameBeforeDeparture.IsEnabled = account != null;
+        _closeGameBeforeDeparture.IsChecked = account != null && _launchSettings.CloseGameBeforeLaunch(account.Id);
+        if (!Equals(_closeGameSettingStatus.Tag, account?.Id))
+        {
+            _closeGameSettingStatus.Tag = account?.Id;
+            _closeGameSettingStatus.Text = "";
+        }
+    }
+
+    private void SaveDepartureGameSetting()
+    {
+        if (SelectedAccountId is not { } accountId || !_closeGameBeforeDeparture.IsEnabled) return;
+        try
+        {
+            _launchSettings.SaveCloseGame(accountId, _closeGameBeforeDeparture.IsChecked == true);
+            _closeGameSettingStatus.Text = "已保存当前会话的发车设置。";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            _closeGameBeforeDeparture.IsChecked = _launchSettings.CloseGameBeforeLaunch(accountId);
+            _closeGameSettingStatus.Text = "暂时无法保存发车设置。";
+        }
     }
 
     private static string StageText(CoopRoleStatus? status)
@@ -554,7 +580,7 @@ internal sealed partial class CoopWaitRoomControl
             }
             try
             {
-                _launchSettings.Save(new(active, seconds));
+                _launchSettings.Save(_launchSettings.Current with { Enabled = active, Seconds = seconds });
                 interval.Text = seconds.ToString(CultureInfo.InvariantCulture);
                 feedback.Text = active ? $"已保存，本机错峰间隔 {seconds} 秒。" : "已保存，本机错峰启动已关闭。";
             }

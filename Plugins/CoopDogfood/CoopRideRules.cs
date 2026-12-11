@@ -35,6 +35,8 @@ internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchS
             {
                 case "configuration_ready": Log("已有配置组已就绪", sessionId); break;
                 case "dispatch_wait" when launchSettings.Current.Enabled: Log("等待本机错峰启动", sessionId); break;
+                case "close_game_requested": Log("按当前会话设置关闭原神", sessionId); break;
+                case "close_game_confirmed": Log("已确认原神退出", sessionId); break;
                 case "launch_requested":
                     ride.MarkDispatched();
                     Log("已请求启动 BetterGI", sessionId);
@@ -42,7 +44,8 @@ internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchS
             }
         }
 
-        var result = await groups.LaunchAsync(ride.AccountId, ride.Group, Script, Match, _launchQueue.WaitAsync, Progress, current, ct)
+        var result = await groups.LaunchAsync(ride.AccountId, ride.Group, Script, Match, _launchQueue.WaitAsync, Progress,
+            current, ct, launchSettings.CloseGameBeforeLaunch(ride.AccountId))
             .ConfigureAwait(false);
         string session = result.SessionId?.ToString(CultureInfo.InvariantCulture) ?? "unresolved";
         string received = ride.AssignmentDelayMs?.ToString(CultureInfo.InvariantCulture) ?? "unknown";
@@ -69,19 +72,10 @@ internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchS
             else if (evidence.HostAllPositioned)
                 await seat.ReportAsync("host-positioned", null, ct).ConfigureAwait(false);
         }
-        else if (seat.HostInterrupted)
-        {
-            if (await seat.CloseGameAsync(ct).ConfigureAwait(false))
-                await seat.ReportAsync("guest-host-loss", null, ct).ConfigureAwait(false);
-        }
+        else if (seat.HostInterrupted) return;
         else if (evidence.GuestReturned && evidence.GuestPosition is >= 2 and <= 4)
         {
             await seat.ReportAsync("guest-returned", evidence.GuestPosition, ct).ConfigureAwait(false);
-        }
-        else if (await seat.IsHoldingTimeoutDueAsync(TimeSpan.FromMinutes(50), ct).ConfigureAwait(false))
-        {
-            if (await seat.CloseGameAsync(ct).ConfigureAwait(false))
-                await seat.ReportAsync("guest-timeout", null, ct).ConfigureAwait(false);
         }
         else if (evidence.GuestRouteFinished && evidence.GuestPosition is >= 2 and <= 4)
         {

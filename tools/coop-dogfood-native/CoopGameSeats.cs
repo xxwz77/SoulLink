@@ -14,7 +14,11 @@ internal sealed record CoopGameRosterBinding(Guid AttemptId, Guid RideNonce, Imm
 
 internal sealed record CoopGameAdmission(int Position, string Uid, Guid Seat, long Sequence);
 internal sealed record CoopGameRelease(Guid AttemptId, Guid EventId, Guid GuestSeat, string GuestUid,
-    int Position, long AdmissionSequence, string? SourceRawId = null, long? KickObservation = null);
+    int Position, long AdmissionSequence, string? SourceRawId = null, long? KickObservation = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Forced { get; init; }
+}
 internal sealed record CoopHostSeatState(Guid AttemptId, Guid Ride, Guid Execution, long Sequence,
     ImmutableArray<CoopGameAdmission> Guests, CoopGameAdmission? PendingKick, ImmutableArray<CoopGameRelease> Unsent);
 internal sealed record CoopGuestReleaseState(Guid AttemptId, Guid Binding, CoopGameRelease Release,

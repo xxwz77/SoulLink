@@ -249,6 +249,7 @@ namespace SoulLink.Views
             ShowGeneralSettings();
             _loading = true;
             TrayCheck.IsChecked = App.Config.Settings.MinimizeToTray;
+            StartInTrayCheck.IsChecked = App.Config.Settings.StartInTray;
             RefreshAppearance();
             RemoteCheck.IsChecked = App.Config.Settings.AllowRemoteInvoke;
             FallbackCheck.IsChecked = App.Config.Settings.AllowCurrentSessionFallback;
@@ -1022,6 +1023,7 @@ namespace SoulLink.Views
         {
             if (_loading) return;
             App.Config.Settings.MinimizeToTray = TrayCheck.IsChecked == true;
+            App.Config.Settings.StartInTray = StartInTrayCheck.IsChecked == true;
 
             App.Config.Settings.AllowRemoteInvoke = RemoteCheck.IsChecked == true;
             App.Config.Settings.AllowCurrentSessionFallback = FallbackCheck.IsChecked == true;

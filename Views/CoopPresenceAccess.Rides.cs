@@ -23,7 +23,7 @@ internal sealed partial class CoopPresenceAccess
     private readonly ICoopRideRules? _rideRules;
     private bool _rideRulesSuspended;
     private sealed record Release(Guid RideId, Guid EventId, Guid RecipientSeat, string? RecipientUid, int Position, long AdmissionSequence,
-        DateTimeOffset? RequeueAt = null);
+        DateTimeOffset? RequeueAt = null, bool Forced = false);
     private readonly ConcurrentDictionary<Guid, (Guid Ride, int Position, long Admission)> _boundEntries = new();
 
     private bool IsHostInterrupted(CoopSelection selection, Guid ride) =>
@@ -126,7 +126,9 @@ internal sealed partial class CoopPresenceAccess
                     if (!Host.GameSeats.MarkPresenceDispatch(selection, reserved, SameLease))
                         throw new InvalidOperationException("无法记录当前配置组的发车时间。");
                 }
-                bool LaunchAllowed() => SameLease() && !IsHostInterrupted(selection, reserved.Ride);
+                bool LaunchAllowed() => SameLease() &&
+                    _pushedAssignments.TryGetValue(selection.Seat, out var current) &&
+                    current.RideId == reserved.Ride && current.LeaseId == lease.LeaseId && !current.HostInterrupted;
                 bool accepted = LaunchAllowed() && await rules.LaunchAsync(new(ride.LocalAccountId, ride.GroupName, ride.Ride, selection.Seat,
                     members, delayMs, MarkDispatched), LaunchAllowed, ct).ConfigureAwait(false);
                 Host.GameSeats.RecordPresenceLaunch(selection, ride, accepted, SameProfile);
@@ -254,9 +256,13 @@ internal sealed partial class CoopPresenceAccess
             var receipt = await result.Content.ReadFromJsonAsync<Release>(ct).ConfigureAwait(false);
             if (receipt == null || receipt.RideId != ride.Ride || receipt.RecipientSeat != selection.Seat || receipt.RecipientUid != profile.Uid)
                 return false;
-            if (Host.GameSeats.ReceiveGuestRelease(selection, ride.Ride, profile.Uid, new(receipt.RideId, receipt.EventId,
-                receipt.RecipientSeat, receipt.RecipientUid, receipt.Position, receipt.AdmissionSequence), isCurrent, receipt.RequeueAt))
-                CoopModuleActivity.Write(ride.LocalAccountId, selection.Seat, "释放席位", "已收到服务端确认",
+            bool forced = receipt.Forced || receipt.RequeueAt.HasValue;
+            var release = new CoopGameRelease(receipt.RideId, receipt.EventId,
+                receipt.RecipientSeat, receipt.RecipientUid, receipt.Position, receipt.AdmissionSequence) { Forced = forced };
+            if (Host.GameSeats.ReceiveGuestRelease(selection, ride.Ride, profile.Uid, release, isCurrent,
+                forced ? _clock.GetUtcNow() : null))
+                CoopModuleActivity.Write(ride.LocalAccountId, selection.Seat, "释放席位",
+                    forced ? "服务端已确认异常释放" : "已收到服务端确认",
                     $"车次标识 {ride.Ride:N}");
         }
         if (Host.GameSeats.ReadDueGuestRelease(selection, ride.Ride) is not { } due) return ReadSlot(selection)?.GuestRelease is { Closed: false };
@@ -310,7 +316,7 @@ internal sealed partial class CoopPresenceAccess
 
         public Task FinishOfflineAsync(CancellationToken ct) =>
             access.ReadSlot(selection)?.Online is { Status: CoopWriteOutcome.Rejected } offline
-                ? access.FinishAlternateOfflineAsync(selection, profile, offline.CommandId, release.EventId, ct)
+                ? access.FinishAlternateOfflineAsync(selection, profile, offline.CommandId, release.EventId, ct, !release.Forced)
                 : Task.CompletedTask;
 
         public void RememberRequeue() => access.RememberAlternateRequeue(selection, profile, release.EventId);

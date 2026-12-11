@@ -504,6 +504,7 @@ namespace SoulLink.Models
         /// <summary>服务端发起的动作也执行（CLI / IPC 调用）</summary>
         public bool AllowRemoteInvoke { get; set; } = true;
         public bool MinimizeToTray { get; set; } = true;
+        public bool StartInTray { get; set; }
 
         /// <summary>
         /// BGI 备份每个账号保留几次。

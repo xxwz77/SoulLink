@@ -107,8 +107,9 @@ namespace SoulLink.Services
             }
             catch { }
 
-            if (App.IsCoopClient)
-                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SoulLink.CoopClient");
+#if COOP_STANDALONE_CLIENT
+            return LegacyConfigDir;
+#else
             string legacy = LegacyConfigDir;
             // ② 既有配置优先，避免更新后的可写目录遮住原配置。
             try
@@ -124,6 +125,7 @@ namespace SoulLink.Services
             // ③ 回退 %LOCALAPPDATA%\身份
             try { Directory.CreateDirectory(legacy); } catch { }
             return legacy;
+#endif
         }
 
         internal static bool ShouldKeepLegacyDataDirectory(string exeDirectory, string portable, string legacy)
@@ -159,12 +161,20 @@ namespace SoulLink.Services
         public static string ConfigDir => DataDir;
 
         /// <summary>单实例互斥体名。</summary>
-        public static string MutexName => App.IsCoopClient
-            ? @"Local\SoulLink.CoopClient.SingleInstance.v1" : @"Global" + Name + ".SingleInstance.v1";
+        public static string MutexName =>
+#if COOP_STANDALONE_CLIENT
+            @"Local\SoulLink.CoopClient.SingleInstance.v1";
+#else
+            @"Global" + Name + ".SingleInstance.v1";
+#endif
 
         /// <summary>主 IPC 管道名。</summary>
-        public static string IpcPipeName => App.IsCoopClient
-            ? $"{Name}.{SessionService.CurrentSessionId}.IPC.v1" : Name + ".IPC.v1";
+        public static string IpcPipeName =>
+#if COOP_STANDALONE_CLIENT
+            $"{Name}.{SessionService.CurrentSessionId}.IPC.v1";
+#else
+            Name + ".IPC.v1";
+#endif
 
         /// <summary>relay 管道前缀。</summary>
         public static string RelayPipePrefix => Name + "_Relay_";
@@ -239,7 +249,9 @@ namespace SoulLink.Services
 
         private static string Resolve()
         {
-            if (App.IsCoopClient) return "SoulLink.CoopClient";
+#if COOP_STANDALONE_CLIENT
+            return "SoulLink.CoopClient";
+#else
             // ① 命令行显式指定优先
             try
             {
@@ -282,6 +294,7 @@ namespace SoulLink.Services
             catch { }
 
             return "SoulLink";
+#endif
         }
 
         /// <summary>只保留字母数字、点、横线、下划线，避免路径/管道名非法字符。</summary>

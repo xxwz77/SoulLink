@@ -15,6 +15,9 @@ internal interface IBetterGiGroupLaunchHost
     Task<BetterGiGroupLaunchResult> LaunchAsync(string accountId, string groupName, string requiredScriptFolder,
         Func<byte[], byte[]?> updateFields, Func<CancellationToken, Task<IDisposable>> waitForStart,
         Action<string, int> onProgress, Func<bool> authorized, CancellationToken ct);
+    Task<BetterGiGroupLaunchResult> LaunchAsync(string accountId, string groupName, string requiredScriptFolder,
+        Func<byte[], byte[]?> updateFields, Func<CancellationToken, Task<IDisposable>> waitForStart,
+        Action<string, int> onProgress, Func<bool> authorized, CancellationToken ct, bool closeGameBeforeLaunch);
 }
 
 internal sealed record BetterGiGroupLaunchResult(bool Started, int? SessionId, string Phase, string? Reason,
@@ -24,9 +27,14 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
 {
     internal static IBetterGiGroupLaunchHost Instance { get; } = new BetterGiGroupLaunchHost();
 
+    public Task<BetterGiGroupLaunchResult> LaunchAsync(string accountId, string groupName, string requiredScriptFolder,
+        Func<byte[], byte[]?> updateFields, Func<CancellationToken, Task<IDisposable>> waitForStart,
+        Action<string, int> onProgress, Func<bool> authorized, CancellationToken ct) =>
+        LaunchAsync(accountId, groupName, requiredScriptFolder, updateFields, waitForStart, onProgress, authorized, ct, false);
+
     public async Task<BetterGiGroupLaunchResult> LaunchAsync(string accountId, string groupName, string requiredScriptFolder,
         Func<byte[], byte[]?> updateFields, Func<CancellationToken, Task<IDisposable>> waitForStart,
-        Action<string, int> onProgress, Func<bool> authorized, CancellationToken ct)
+        Action<string, int> onProgress, Func<bool> authorized, CancellationToken ct, bool closeGameBeforeLaunch)
     {
         int? sessionId = null;
         string phase = "binding";
@@ -119,26 +127,31 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
                     !File.ReadAllBytes(file).AsSpan().SequenceEqual(updated))
                     return Fail("等待启动期间，配置组、脚本或会话已变化。");
 
+                if (closeGameBeforeLaunch)
+                {
+                    phase = "close_game";
+                    onProgress("close_game_requested", session.Id);
+                    if (!await BgiTaskPreparer.CloseSessionGameAsync(session.Id, CanWrite, ct).ConfigureAwait(false))
+                        return Fail("未确认当前会话的原神已退出，未启动 BetterGI。");
+                    onProgress("close_game_confirmed", session.Id);
+                    if (!CanWrite() || !File.ReadAllBytes(file).AsSpan().SequenceEqual(updated))
+                        return Fail("关闭原神期间，配置组或会话已变化。");
+                }
+
                 phase = "launch_receipt";
                 began = elapsed.ElapsedMilliseconds;
                 onProgress("launch_requested", session.Id);
                 string arguments = "--startGroups " + BgiTaskArguments.QuoteName(groupName);
-                string? launchError;
-                if (App.IsCoopClient)
-                {
-                    var launched = await Task.Run(() =>
-                        SystemLauncher.LaunchCurrentSessionBgi(session.Id, sid, fullExe, arguments, root, owns, ct), ct);
-                    launchError = launched.Ok ? null : launched.Message;
-                }
-                else
-                {
-                    var launched = await ActionService.LaunchFlowProgramAsync(accountId, session.Id, sid, fullExe,
-                        arguments, root, ct, owns, false, ProgramLaunchMode.ChildProcess);
-                    launchError = launched.Ok ? null : launched.Message;
-                }
+#if COOP_STANDALONE_CLIENT
+                var launched = await Task.Run(() =>
+                    SystemLauncher.LaunchCurrentSessionBgi(session.Id, sid, fullExe, arguments, root, owns, ct), ct);
+#else
+                var launched = await ActionService.LaunchFlowProgramAsync(accountId, session.Id, sid, fullExe,
+                    arguments, root, ct, owns, false, ProgramLaunchMode.ChildProcess);
+#endif
                 launchMs = elapsed.ElapsedMilliseconds - began;
-                if (launchError != null)
-                    return Fail(launchError switch
+                if (!launched.Ok)
+                    return Fail(launched.Message switch
                     {
                         "BetterGI 可能已启动，但未确认窗口取得前台。请查看目标会话。" => "BetterGI 可能已启动，但未确认窗口取得前台。",
                         "角色代理无法准备 BetterGI，请检查代理版本和投送状态。" => "角色代理无法准备 BetterGI，请检查代理版本和投送状态。",

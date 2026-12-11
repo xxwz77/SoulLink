@@ -442,7 +442,7 @@ namespace SoulLink
             Breadcrumb("showing main window");
             try
             {
-                ShowMainWindow();
+                ShowMainWindowCore(Config.Settings.StartInTray && _tray != null && StartupPage.Length == 0);
                 Breadcrumb("main window shown: " + (_window?.IsVisible) + " state=" + (_window?.WindowState));
 
                 // 调试用：--page=xxx 直接跳页
@@ -636,7 +636,9 @@ namespace SoulLink
             return await Task.Run(() => RequestHandler.HandleAsync(req, Config, sameWindowsUser)).ConfigureAwait(false);
         }
 
-        public void ShowMainWindow()
+        public void ShowMainWindow() => ShowMainWindowCore(false);
+
+        private void ShowMainWindowCore(bool startInTray)
         {
             if (_window == null)
             {
@@ -741,6 +743,11 @@ namespace SoulLink
             }
 
             App.Breadcrumb("window.Show begin");
+            if (startInTray)
+            {
+                ShowInTrayAtStartup(_window);
+                return;
+            }
             if (!_window.IsVisible) _window.Show();
             App.Breadcrumb("window.Show done");
             if (_window.WindowState == WindowState.Minimized) _window.WindowState = WindowState.Normal;
@@ -748,6 +755,21 @@ namespace SoulLink
             _window.Topmost = true;
             _window.Topmost = false;
             _window.Focus();
+        }
+
+        private static void ShowInTrayAtStartup(Window window)
+        {
+            var state = window.WindowState;
+            bool activated = window.ShowActivated;
+            bool taskbar = window.ShowInTaskbar;
+            window.ShowActivated = false;
+            window.ShowInTaskbar = false;
+            window.WindowState = WindowState.Minimized;
+            window.Show();
+            window.Hide();
+            window.WindowState = state;
+            window.ShowInTaskbar = taskbar;
+            window.ShowActivated = activated;
         }
 
         public void ExitApp()

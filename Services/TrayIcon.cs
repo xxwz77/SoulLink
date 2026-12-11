@@ -15,7 +15,9 @@ namespace SoulLink.Services
         public event Action? QuickOpenRequested;
         public event Action? ExitRequested;
 
-        public TrayIcon(string tooltip)
+        public TrayIcon(string tooltip) : this(tooltip, "打开 SoulLink", true) { }
+
+        internal TrayIcon(string tooltip, string openLabel, bool includeQuickAction)
         {
             _appIcon = BuildIcon();
             _icon = new NotifyIcon
@@ -23,22 +25,25 @@ namespace SoulLink.Services
                 Icon = _appIcon,
                 Text = Trim(tooltip, 63),
                 Visible = true,
-                ContextMenuStrip = BuildMenu()
+                ContextMenuStrip = BuildMenu(openLabel, includeQuickAction)
             };
             _icon.DoubleClick += (_, __) => ShowRequested?.Invoke();
             _icon.BalloonTipClicked += (_, __) => ShowRequested?.Invoke();
         }
 
-        private ContextMenuStrip BuildMenu()
+        private ContextMenuStrip BuildMenu(string openLabel, bool includeQuickAction)
         {
             var menu = new ContextMenuStrip { ShowImageMargin = false, Font = new Font("Microsoft YaHei UI", 9f) };
             ApplyMenuTheme(menu);
             menu.Opening += (_, _) => ApplyMenuTheme(menu);
-            menu.Items.Add(new ToolStripMenuItem("打开 SoulLink", null, (_, __) => ShowRequested?.Invoke())
+            menu.Items.Add(new ToolStripMenuItem(openLabel, null, (_, __) => ShowRequested?.Invoke())
             { Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold) });
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(new ToolStripMenuItem("执行上次的动作", null, (_, __) => QuickOpenRequested?.Invoke()));
-            menu.Items.Add(new ToolStripSeparator());
+            if (includeQuickAction)
+            {
+                menu.Items.Add(new ToolStripMenuItem("执行上次的动作", null, (_, __) => QuickOpenRequested?.Invoke()));
+                menu.Items.Add(new ToolStripSeparator());
+            }
             menu.Items.Add(new ToolStripMenuItem("退出", null, (_, __) => ExitRequested?.Invoke()));
             return menu;
         }

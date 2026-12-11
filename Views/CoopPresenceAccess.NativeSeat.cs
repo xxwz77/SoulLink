@@ -73,9 +73,8 @@ internal sealed partial class CoopPresenceAccess
             return _mayClose;
         }
 
-        public async Task<bool> IsHoldingTimeoutDueAsync(TimeSpan minimumRideAge, CancellationToken ct) =>
-            !IsHost && access._clock.GetUtcNow() - ride.StartedAt >= minimumRideAge &&
-            (await SendObservationAsync("guest-timeout-status", null, ct).ConfigureAwait(false))?.TimeoutDue == true;
+        // Legacy modules can still load, but the service now settles occupied seats directly.
+        public Task<bool> IsHoldingTimeoutDueAsync(TimeSpan minimumRideAge, CancellationToken ct) => Task.FromResult(false);
 
         private async Task<NativeSeatReceipt?> SendObservationAsync(string observation, int? position, CancellationToken ct)
         {
@@ -97,24 +96,6 @@ internal sealed partial class CoopPresenceAccess
             ? access.ClosePositionedBetterGiAsync(selection, profile, ride,
                 DateTimeOffset.FromUnixTimeMilliseconds(groupStartedAtMs), IsCurrent, ct) : Task.CompletedTask;
 
-        public async Task<bool> CloseGameAsync(CancellationToken ct)
-        {
-            if (IsHost || !IsCurrent()) return false;
-            if (!ride.DispatchedAt.HasValue) return true;
-            var config = App.Config;
-            var account = AccountScope.Accounts(config).SingleOrDefault(a => a.Id == ride.LocalAccountId && AccountScope.UsesLocalDelivery(a));
-            if (account == null) return false;
-            bool Authorized() => ReferenceEquals(config, App.Config) && IsCurrent() &&
-                !access.AuthorizedSeats().Any(seat => seat.Selection.Seat != selection.Seat &&
-                    access.Find(seat.Selection)?.LocalAccountId == account.Id &&
-                    access.Host.Read(seat.Selection).Online is CoopWriteOutcome.Confirmed or CoopWriteOutcome.Unknown or CoopWriteOutcome.Pending);
-            var session = SessionService.Find(await SessionService.QueryAsync().ConfigureAwait(false), account.UserName);
-            if (session == null || FlowRunner.BindLocalSession(account.Id, session.Id, config, Authorized, out _) is not { } owns || !owns())
-                return false;
-            bool closed = await BgiTaskPreparer.CloseSessionGameAsync(session.Id, owns, ct).ConfigureAwait(false);
-            CoopModuleActivity.Write(account.Id, selection.Seat, "占位超时", closed ? "已确认原神退出" : "未确认原神退出",
-                $"车次标识 {ride.Ride:N}", session.Id);
-            return closed && owns();
-        }
+        public Task<bool> CloseGameAsync(CancellationToken ct) => Task.FromResult(false);
     }
 }

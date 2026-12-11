@@ -291,7 +291,8 @@ internal sealed partial class CoopPresenceAccess
         finally { gate.Release(); }
     }
 
-    private async Task FinishAlternateOfflineAsync(CoopSelection selection, Profile profile, Guid onlineCommand, Guid eventId, CancellationToken ct)
+    private async Task FinishAlternateOfflineAsync(CoopSelection selection, Profile profile, Guid onlineCommand, Guid eventId,
+        CancellationToken ct, bool runCleanup = true)
     {
         var plan = ReadAlternatePlan(profile);
         var settings = AlternateSettings(selection, profile);
@@ -305,6 +306,7 @@ internal sealed partial class CoopPresenceAccess
                 WaitingSince = null
             })) return;
         CoopModuleActivity.Write(profile.LocalAccountId, selection.Seat, "小号下线", "已确认下线");
+        if (!runCleanup) return;
         bool logoff = !App.IsCoopClient && settings.Logoff;
         if (!settings.CloseGame && !logoff) return;
 

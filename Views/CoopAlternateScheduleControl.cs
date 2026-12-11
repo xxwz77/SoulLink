@@ -43,7 +43,7 @@ internal sealed class CoopAlternateScheduleControl : StackPanel
         Children.Add(_closeAdmittedBgi);
         var holdingTimeout = new TextBlock
         {
-            Text = "占位满 50 分钟后关闭原神，确认退出满 5 分钟后释放席位。",
+            Text = "占位满 50 分钟后释放席位并记录房主炸车。",
             TextWrapping = TextWrapping.Wrap,
             Margin = new(0, 0, 0, 6)
         };

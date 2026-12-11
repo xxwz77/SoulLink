@@ -207,14 +207,17 @@ namespace SoulLink.Services
             string directory, bool closeGame, int waitSeconds, Func<bool> authorized, CancellationToken ct, bool replaceExisting,
             Func<Func<bool>, bool>? prepareAfterStop = null)
         {
-            if (App.IsCoopClient)
-                return LaunchStandaloneRoleBgiAsync(sessionId, ownerSid, exe, arguments, directory, authorized, ct,
-                    replaceExisting, closeGame && replaceExisting, waitSeconds, prepareAfterStop);
+#if COOP_STANDALONE_CLIENT
+            return LaunchStandaloneRoleBgiAsync(sessionId, ownerSid, exe, arguments, directory, authorized, ct,
+                replaceExisting, closeGame && replaceExisting, waitSeconds, prepareAfterStop);
+#else
             if (string.IsNullOrEmpty(ownerSid) || PrepareRoleBgi(sessionId, ownerSid, exe, arguments, directory) is not { } request)
                 return Task.FromResult(Result.Fail("角色会话或 BetterGI 路径无效。"));
             return RunRoleBgiAsync(request, authorized, ct, replaceExisting, closeGame && replaceExisting, waitSeconds, prepareAfterStop);
+#endif
         }
 
+#if COOP_STANDALONE_CLIENT
         private static async Task<Result> LaunchStandaloneRoleBgiAsync(int sessionId, string ownerSid, string exe, string args,
             string directory, Func<bool> authorized, CancellationToken ct, bool replaceExisting, bool closeGame, int waitSeconds,
             Func<Func<bool>, bool>? prepareAfterStop)
@@ -252,6 +255,7 @@ namespace SoulLink.Services
                 Message = foreground ? "已确认启动 BetterGI。" : "BetterGI 可能已启动，但未确认窗口取得前台。请查看目标会话。"
             };
         }
+#endif
 
         private static SoulLink.Relay.SessionExplorer.BgiRequest? PrepareRoleBgi(int sessionId, string ownerSid,
             string exe, string arguments, string directory) =>

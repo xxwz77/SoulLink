@@ -61,10 +61,15 @@ public partial class App
             AccountStateCenter.Start(Config);
             DesktopPlugins.Start();
             ScheduleRunnerHost.StartOnce(() => Config);
-            var window = new CoopClientWindow();
+            bool startInTray = Config.Settings.StartInTray && RemoteLink.State.SignedIn && ServerEndpoints.IsConfigured;
+            var window = new CoopClientWindow(startInTray);
             MainWindow = window;
             ShutdownMode = ShutdownMode.OnMainWindowClose;
-            window.Show();
+            _tray = new TrayIcon("SoulLink 联机狗粮", "打开联机狗粮", includeQuickAction: false);
+            _tray.ShowRequested += () => Dispatcher.Invoke(window.OpenWindow);
+            _tray.ExitRequested += () => Dispatcher.Invoke(window.Close);
+            if (startInTray) ShowInTrayAtStartup(window);
+            else window.Show();
             _coopClientCommands = new CancellationTokenSource();
             _ = Ipc.ListenAsync((request, sameUser) => sameUser
                 ? Dispatcher.InvokeAsync(() => window.ExecuteCommandAsync(request)).Task.Unwrap()
@@ -83,6 +88,7 @@ public partial class App
     {
         _coopClientCommands?.Cancel();
         _coopClientCommands?.Dispose();
+        _tray?.Dispose();
         if (Ipc.Owned == null) return;
         ScheduleRunnerHost.Shutdown();
         AccountStateCenter.Stop();
