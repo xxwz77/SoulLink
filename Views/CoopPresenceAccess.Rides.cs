@@ -21,6 +21,7 @@ internal sealed partial class CoopPresenceAccess
     private sealed record Assignment(Guid RideId, Guid Seat, Guid LeaseId, DateTimeOffset ExpiresAt, CoopRideMember[]? Members,
         DateTimeOffset? DepartedAt = null);
     private readonly ICoopRideRules? _rideRules;
+    internal ICoopScheduledSessionRules? ScheduledSessionRules => _rideRules as ICoopScheduledSessionRules;
     private bool _rideRulesSuspended;
     private sealed record Release(Guid RideId, Guid EventId, Guid RecipientSeat, string? RecipientUid, int Position, long AdmissionSequence,
         DateTimeOffset? RequeueAt = null, bool Forced = false);
@@ -280,8 +281,10 @@ internal sealed partial class CoopPresenceAccess
     {
         public bool IsCurrent => current() &&
             access.Host.GameSeats.ReadDueGuestRelease(selection, ride.Ride)?.EventId == release.EventId;
-        public bool IsMain => profile.Main;
-        public CoopAlternateScheduleSettings Settings => access.AlternateSettings(selection, profile);
+        private bool WindowAllowsGuestRequeue => access.RoleWindow(profile)?.RoleAt(LocalNow) == LocalRole.Alternate;
+        public bool IsMain => profile.Main && !WindowAllowsGuestRequeue;
+        public CoopAlternateScheduleSettings Settings => WindowAllowsGuestRequeue
+            ? new(false, default, true, null, 0, false, false) : access.AlternateSettings(selection, profile);
         public DateTime LocalNow => access._clock.GetLocalNow().DateTime;
 
         public async Task<CoopReleasedSeatState> ReconcileAsync(CancellationToken ct)

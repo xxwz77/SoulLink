@@ -10,7 +10,11 @@ namespace SoulLink.Plugins.CoopDogfood;
 
 internal sealed class CoopLaunchSettings
 {
-    internal sealed record Options(bool Enabled, int Seconds, Dictionary<string, bool>? CloseGameByAccount = null)
+    internal const int MaxIdleCloseMinutes = 1440;
+
+    internal sealed record Options(bool Enabled, int Seconds, Dictionary<string, bool>? CloseGameByAccount = null,
+        Dictionary<string, int>? IdleCloseMinutesByAccount = null,
+        Dictionary<string, CoopMainRoleWindow>? RoleWindowByBinding = null)
     {
         internal bool IsValid => Seconds is >= 1 and <= 30;
     }
@@ -19,6 +23,45 @@ internal sealed class CoopLaunchSettings
     private Options _current = new(true, 10);
     internal Options Current => Volatile.Read(ref _current);
     internal bool CloseGameBeforeLaunch(string accountId) => Current.CloseGameByAccount?.GetValueOrDefault(accountId) == true;
+    internal int IdleCloseMinutes(string accountId) => Current.IdleCloseMinutesByAccount?.GetValueOrDefault(accountId)
+        is > 0 and <= MaxIdleCloseMinutes and int minutes ? minutes : 0;
+    internal bool HasIdleCloseSettings => Current.IdleCloseMinutesByAccount is { Count: > 0 };
+
+    internal CoopMainRoleWindow? RoleWindow(CoopMainOnlineKey key, string accountId) =>
+        Current.RoleWindowByBinding?.GetValueOrDefault(RoleWindowKey(key, accountId)) is { IsValid: true } window ? window : null;
+
+    internal void SaveRoleWindow(CoopMainOnlineKey key, string accountId, CoopMainRoleWindow? window)
+    {
+        if (window is { IsValid: false }) throw new ArgumentException("两个时间必须不同。", nameof(window));
+        var options = Current;
+        var windows = options.RoleWindowByBinding == null
+            ? new Dictionary<string, CoopMainRoleWindow>(StringComparer.Ordinal)
+            : new Dictionary<string, CoopMainRoleWindow>(options.RoleWindowByBinding, StringComparer.Ordinal);
+        string binding = RoleWindowKey(key, accountId);
+        if (window == null) windows.Remove(binding);
+        else
+        {
+            var prior = windows.GetValueOrDefault(binding);
+            windows[binding] = prior is { Generation: var generation } && generation != Guid.Empty &&
+                prior.Start == window.Start && prior.Switch == window.Switch
+                ? prior : window with { Generation = Guid.NewGuid() };
+        }
+        Save(options with { RoleWindowByBinding = windows });
+    }
+
+    internal static string RoleWindowKey(CoopMainOnlineKey key, string accountId) => key.FlowId + "/" + accountId;
+
+    internal void SaveIdleClose(string accountId, int minutes)
+    {
+        if (minutes is < 0 or > MaxIdleCloseMinutes) throw new ArgumentOutOfRangeException(nameof(minutes));
+        var options = Current;
+        var settings = options.IdleCloseMinutesByAccount == null
+            ? new Dictionary<string, int>(StringComparer.Ordinal)
+            : new Dictionary<string, int>(options.IdleCloseMinutesByAccount, StringComparer.Ordinal);
+        if (minutes > 0) settings[accountId] = minutes;
+        else settings.Remove(accountId);
+        Save(options with { IdleCloseMinutesByAccount = settings });
+    }
 
     internal void SaveCloseGame(string accountId, bool enabled)
     {

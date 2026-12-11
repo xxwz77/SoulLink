@@ -11,9 +11,11 @@ using SoulLink.Views;
 
 namespace SoulLink.Plugins.CoopDogfood;
 
-internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchSettings launchSettings) : ICoopRideRules
+internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchSettings launchSettings) :
+    ICoopRideRules, ICoopScheduledSessionRules, ICoopMainRoleWindowSource
 {
     private readonly CoopLaunchQueue _launchQueue = new(launchSettings);
+    private readonly CoopMainRoleCycleStore _roleCycles = new(AppIdentity.DataDir);
     internal bool IsCoolingDown => _launchQueue.IsCoolingDown;
     private const string Script = "ArtifactsGroupPurchasing";
     private const string LegacyRideScript = "SoulLinkCoop_ArtifactsGroupPurchasing_283";
@@ -21,6 +23,74 @@ internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchS
     private const string GuestReadyRideScript = "SoulLinkCoop_ArtifactsGroupPurchasing_283_GuestReady";
     private const string RideScript = "SoulLinkCoop_ArtifactsGroupPurchasing_283_Outcomes";
     private const string RideScriptPrefix = "SoulLinkCoop_ArtifactsGroupPurchasing_";
+
+    public CoopMainRoleWindow? RoleWindow(CoopMainOnlineKey key, string accountId) => launchSettings.RoleWindow(key, accountId);
+    public bool GuestCycleConfirmed(CoopMainOnlineKey key, string accountId, CoopMainRoleWindow window, DateOnly cycle) =>
+        _roleCycles.Confirmed(CoopLaunchSettings.RoleWindowKey(key, accountId), window, cycle);
+    public void ConfirmGuestCycle(CoopMainOnlineKey key, string accountId, CoopMainRoleWindow window, DateOnly cycle) =>
+        _roleCycles.Record(CoopLaunchSettings.RoleWindowKey(key, accountId), window, cycle);
+
+    public async Task<int?> PrepareScheduledSessionAsync(string accountId, Guid seat, Func<bool> current, CancellationToken ct)
+    {
+        var config = App.Config;
+        var account = CoopRideLaunch.LocalAccounts().SingleOrDefault(candidate => candidate.Id == accountId);
+        if (account == null) return null;
+        bool Allowed() => !ct.IsCancellationRequested && ReferenceEquals(App.Config, config) &&
+            AccountScope.UsesLocalDelivery(account) && current();
+        async Task<int?> ReadLoginAsync()
+        {
+            if (!Allowed()) return null;
+            string user = SessionService.BareName(account.UserName);
+            int expected = App.IsCoopClient || AccountScope.IsPrimaryUser(account, config)
+                ? SessionService.CurrentSessionId : account.SessionId;
+            var matches = (await SessionService.QueryAsync().ConfigureAwait(false)).Where(session =>
+                (session.IsActive || session.IsDisconnected) && (expected <= 0 || session.Id == expected) &&
+                string.Equals(SessionService.BareName(session.UserName), user, StringComparison.OrdinalIgnoreCase) &&
+                FlowRunner.BindLocalSession(accountId, session.Id, config, Allowed, out _) is { } owns && owns())
+                .Take(2).ToArray();
+            return matches.Length == 1 ? matches[0].Id : null;
+        }
+        void Log(string result, string? reason = null, int? sessionId = null) =>
+            CoopModuleActivity.Write(accountId, seat, "狗粮排程会话准备", result, reason, sessionId);
+
+        if (await ReadLoginAsync().ConfigureAwait(false) is { } existing) return existing;
+        if (!Allowed()) return null;
+        if (App.IsCoopClient || ModuleMessaging.ScheduledSessionLogin is not { } request)
+        {
+            Log("等待 Windows 登录", "此运行方式无法请求登录其他 Windows 会话。");
+            return null;
+        }
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(35));
+        bool CanRequest() => !deadline.IsCancellationRequested && Allowed();
+        try
+        {
+            Log("目标会话未登录，正在请求自动登录");
+            var response = await request(accountId, CanRequest, deadline.Token).WaitAsync(deadline.Token).ConfigureAwait(false);
+            if (!response.ok)
+            {
+                Log("未确认登录", response.msg);
+                return null;
+            }
+            while (CanRequest())
+            {
+                if (await ReadLoginAsync().ConfigureAwait(false) is { } confirmed && CanRequest())
+                {
+                    Log("已确认 Windows 登录，继续排程", sessionId: confirmed);
+                    return confirmed;
+                }
+                await Task.Delay(TimeSpan.FromSeconds(1), deadline.Token).ConfigureAwait(false);
+            }
+            return null;
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            if (Allowed()) Log("等待 Windows 登录超时");
+            return null;
+        }
+        finally { deadline.Cancel(); }
+    }
 
     public async Task<bool> LaunchAsync(CoopRideRequest ride, Func<bool> current, CancellationToken ct)
     {

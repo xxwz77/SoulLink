@@ -48,6 +48,7 @@ public static partial class ModuleMessaging
             try { handler(user,title,body); } catch (Exception ex) { App.AppendErrorLog("ModuleMessaging.Notify", ex); }
     }
     internal static Func<string, string, bool, Func<bool>, string?, Task<(bool ok, string msg)>>? SessionOperation;
+    internal static Func<string, Func<bool>, CancellationToken, Task<(bool ok, string msg)>>? ScheduledSessionLogin;
     internal static Func<string, string, Func<bool>, string, Task<(bool ok, string msg)>>? SessionRestart;
     internal sealed record RdpTarget(string Id, string User, string Login, string Host, int Port, int SessionId, string? Binding)
     {

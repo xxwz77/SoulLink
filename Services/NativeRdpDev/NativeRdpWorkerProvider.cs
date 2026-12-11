@@ -189,9 +189,8 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                         if(frame.Width!=approval.Requested.Width || frame.Height!=approval.Requested.Height)
                             return new(NativeLoginOutcome.SizeMismatch,Negotiated:DevRdpRasterSize.Observed(frame.Width,frame.Height));
                         if(!Fresh())return default;
-                        var owner=PrepareRemoteOwner(native);
                         var connection=await mount.Dispatcher.InvokeAsync(()=>new NativeDeferredFrameConnection(
-                            mount,_proof,approval.Requested,native!,frame,owner),DispatcherPriority.Background,
+                            mount,_proof,approval.Requested,native!,frame),DispatcherPriority.Background,
                             frameDeadline.Token).Task.ConfigureAwait(false);
                         native=null;
                         return Wrap(new(NativeLoginOutcome.Authenticated,connection),client);
@@ -212,19 +211,6 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
             }
 
             bool Fresh()=>!ct.IsCancellationRequested && isCurrent() && Current();
-        }
-
-        private NativeTabLogoffCommand.Owner? PrepareRemoteOwner(IDevEnduranceSession native)
-        {
-            if(!BoundDevA3.IsInstalledAcceptanceHost || native is not IExactWindowsSessionHint reader ||
-                reader.ReadWindowsSessionHint() is not {} windows)return null;
-            try
-            {
-                return NativeTabLogoffCommand.Prepare(_proof,windows,SessionService.CurrentSessionId,
-                    WtsSessionQuery.WTSGetActiveConsoleSessionId(),RdpSessionOperation.ResolveOwner,
-                    static id=>RdpSessionOperation.Inspect(id,requireActualDisconnectedState:true));
-            }
-            catch(Exception){return null;}
         }
 
         private static NativeSavedLogin Wrap(NativeSavedLogin login,NativeRdpWorkerClient client)=>

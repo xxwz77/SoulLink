@@ -22,6 +22,10 @@ internal sealed partial class CoopWaitRoomControl
     private sealed record RideOutcomeFilter(string Label, string Value);
 
     private readonly TabControl _rideTabs = new();
+    private readonly ComboBox _rideRange = new()
+    {
+        MinWidth = 130, ItemsSource = new[] { "自己的发车记录", "全部发车记录" }, SelectedIndex = 0
+    };
     private readonly TextBox _rideSearch = new() { Width = 210, MaxLength = CoopPresenceAccess.RideHistorySearchLimit };
     private readonly ComboBox _rideOutcome = new()
     {
@@ -45,15 +49,19 @@ internal sealed partial class CoopWaitRoomControl
 
     private FrameworkElement BuildRideWorkspace()
     {
-        var filters = new WrapPanel { Margin = new(0, 0, 0, 8), VerticalAlignment = VerticalAlignment.Center };
+        var filters = new WrapPanel { Margin = new(0, 0, 0, 8), VerticalAlignment = VerticalAlignment.Top };
         _rideSearch.ToolTip = "输入车号、日期、昵称、UID 或 SoulLink 账号";
         AutomationProperties.SetHelpText(_rideSearch, "输入车号、日期、昵称、UID 或 SoulLink 账号。按 Enter 搜索。");
+        Field(filters, "记录范围", _rideRange);
         Field(filters, "搜索车次", _rideSearch);
         Field(filters, "结果", _rideOutcome);
         foreach (var button in new[] { _searchRides, _refreshRides, _moreRides })
         {
             button.SetResourceReference(StyleProperty, "GhostButton");
-            button.Margin = new(5, 0, 0, 4);
+            button.Padding = new(12, 4, 12, 4);
+            button.MinHeight = 30;
+            button.VerticalAlignment = VerticalAlignment.Bottom;
+            button.Margin = new(5, 0, 0, 6);
         }
         filters.Children.Add(_searchRides);
         filters.Children.Add(_refreshRides);
@@ -67,6 +75,7 @@ internal sealed partial class CoopWaitRoomControl
             SearchRideHistory();
         };
         _rideOutcome.SelectionChanged += (_, _) => RequestRideHistory(append: false);
+        _rideRange.SelectionChanged += (_, _) => RequestRideHistory(append: false);
         _refreshRides.Click += (_, _) => RequestRideHistory(append: false);
         _moreRides.Click += (_, _) => RequestRideHistory(append: true);
 
@@ -102,6 +111,7 @@ internal sealed partial class CoopWaitRoomControl
             _rideSearchTerm = "";
             _rideSearch.Clear();
             _rideOutcome.SelectedIndex = 0;
+            _rideRange.SelectedIndex = 0;
             _rideItems.Children.Clear();
             SetRideStatus("");
         }
@@ -126,8 +136,10 @@ internal sealed partial class CoopWaitRoomControl
             CancelRideHistoryRead();
             if (_rideScope != null)
             {
+                _rideScope = null;
                 _rideSearchTerm = "";
                 _rideSearch.Clear();
+                _rideRange.SelectedIndex = 0;
             }
             _rideScope = scope;
             _rideNextBefore = null;
@@ -186,18 +198,19 @@ internal sealed partial class CoopWaitRoomControl
         _rideRead = request;
         SetRideStatus(append ? "正在加载更早记录…" : "正在读取近七天的发车记录…");
         SetRideQueryControls();
-        var operation = ShowRideHistoryAsync(access, scope, _rideSearchTerm, _rideOutcome.SelectedValue as string ?? "", before, request);
+        var operation = ShowRideHistoryAsync(access, scope, _rideSearchTerm, _rideOutcome.SelectedValue as string ?? "",
+            before, _rideRange.SelectedIndex == 1, request);
         _readRides = _readRides.IsCompleted ? operation : Task.WhenAll(_readRides, operation);
     }
 
     private async Task ShowRideHistoryAsync(CoopPresenceAccess access, CoopOwnerHistoryScope scope, string search, string outcome,
-        string? before, CancellationTokenSource request)
+        string? before, bool allRecords, CancellationTokenSource request)
     {
         bool Current() => !request.IsCancellationRequested && ReferenceEquals(_rideRead, request) && _trackingRideHistory &&
             scope == CoopPresenceAccess.CurrentOwnerHistoryScope();
         try
         {
-            var page = await access.ReadOwnerRideHistoryAsync(scope, search, outcome, before, request.Token);
+            var page = await access.ReadOwnerRideHistoryAsync(scope, search, outcome, before, allRecords, request.Token);
             if (!Current() || page == null) return;
             var owned = page.Rides.SelectMany(ride => ride.Members.Where(member => member.IsMine)).Select(member => member.Seat).ToHashSet();
             var local = new Dictionary<Guid, CoopRoleStatus>();
@@ -237,7 +250,7 @@ internal sealed partial class CoopWaitRoomControl
     private void SetRideQueryControls()
     {
         bool signedIn = _rideScope != null;
-        _rideSearch.IsEnabled = _searchRides.IsEnabled = _rideOutcome.IsEnabled = signedIn;
+        _rideSearch.IsEnabled = _searchRides.IsEnabled = _rideOutcome.IsEnabled = _rideRange.IsEnabled = signedIn;
         _refreshRides.IsEnabled = signedIn && _rideRead == null;
         _moreRides.IsEnabled = _rideRead == null;
         _moreRides.Visibility = signedIn && _rideNextBefore != null ? Visibility.Visible : Visibility.Collapsed;
@@ -263,6 +276,7 @@ internal sealed partial class CoopWaitRoomControl
         string result = ride.Outcome switch { "succeeded" => "成功", "failed" => "炸车", _ => "待核实" };
         string reason = ReasonText(ride.OutcomeReason);
         string outcome = $"{ride.DepartedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)} · {result}";
+        if (ride.RoomName is { } room) outcome += $" · {room}";
         if (reason.Length != 0) outcome += " · " + reason;
         if (ride.Outcome == "failed" && responsible == null) outcome += " · 责任待核实";
         content.Children.Add(Text(outcome, ride.Outcome == "failed" ? "RoseBrush" : "TextSecondary"));

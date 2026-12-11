@@ -45,7 +45,8 @@ internal static partial class CoopMainOnlineRuntime
         var match = access.ConfiguredSeats().Where(seat => CoopMainOnlineKey.TryFrom(seat.Selection, out var id) &&
             id == key && access.IsAuthorized(seat.Selection)).Take(2).ToArray();
         if (match.Length != 1 || access.ReadRoleSettings(match[0].Selection) is not { Main: true } role ||
-            role.LocalAccountId != accountId || !access.HasUniqueSessionBinding(match[0].Selection)) return false;
+            role.LocalAccountId != accountId || !access.HasUniqueSessionBinding(match[0].Selection) ||
+            access.RoleWindow(match[0].Selection) != null) return false;
         selection = match[0].Selection;
         return true;
     }
@@ -168,6 +169,13 @@ internal static partial class CoopMainOnlineRuntime
             bool BindingCurrent() => allowed() && ReferenceEquals(Volatile.Read(ref _current), run) && ReferenceEquals(App.Config, cfg) &&
                 TryTarget(run, key, flow.AccountId, SoloGroup(flow), out var matched, out var target) && matched == selection &&
                 ReferenceEquals(target, account) && string.Equals(BgiPathResolver.GetPath(account.UserName), exe, StringComparison.OrdinalIgnoreCase);
+            if (node.Id == CoopMainOnlinePlan.Solo && run.Access is CoopPresenceAccess presence && presence.ScheduledSessionRules is { } rules)
+            {
+                var confirmed = await rules.PrepareScheduledSessionAsync(account.Id, selection.Seat, BindingCurrent,
+                    run.Lifetime.Token).ConfigureAwait(false);
+                if (confirmed is not { } current) return Fail("未确认目标 Windows 会话已登录，未启动狗粮排程。");
+                sessionId = current;
+            }
             string name = CoopMainOnlinePlan.TaskName(node);
             bool dragon = node.Type == FlowNodeType.ActStartOneDragon;
             if (!BgiEditorRuntime.SafeName(name) || !BgiDataCenter.ListConfigs(account.UserName,

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -21,9 +22,11 @@ namespace SoulLink.Views;
 internal sealed partial class CoopWaitRoomControl
 {
     private sealed record SessionTab(string Label, string AccountId);
-    private const int RoomPage = 0, SchedulePage = 1, RidesPage = 2, LogPage = 3, RolesPage = 4;
+    private const int RoomPage = 0, SchedulePage = 1, RidesPage = 2, LogPage = 3, RolesPage = 4, RoomSettingsPage = 5;
+    private const string RoomSettingsTitle = "房间管理";
+    private readonly ObservableCollection<string> _sectionItems = ["状态与联机控制", "狗粮排程", "发车记录", "日志", "角色与配置组"];
     private readonly ListBox _sessionTabs = new() { DisplayMemberPath = nameof(SessionTab.Label), IsTabStop = true };
-    private readonly ListBox _sections = new() { ItemsSource = new[] { "状态与联机控制", "狗粮排程", "发车记录", "日志", "角色与配置组" }, IsTabStop = true };
+    private readonly ListBox _sections = new() { IsTabStop = true };
     private readonly ContentControl _workspace = new();
     private readonly TextBlock _serviceStatus = Text("", "TextSecondary");
     private readonly TextBlock _roleSummary = Text("", "TextPrimary");
@@ -33,6 +36,7 @@ internal sealed partial class CoopWaitRoomControl
     private readonly Button _keepBinding = new() { Content = "绑定此角色" };
     private readonly Button _offlineBindingChoice = new() { Content = "下线所选角色" };
     private readonly TextBlock _currentRole = Text("", "TextSecondary");
+    private readonly TextBlock _defaultRoom = Text("默认上线房间：公共房间", "TextSecondary");
     private readonly TextBlock _onlineSummary = Text("", "TextSecondary");
     private readonly TextBlock _stageSummary = Text("", "TextSecondary");
     private readonly TextBlock _launchSummary = Text("", "TextSecondary");
@@ -69,6 +73,8 @@ internal sealed partial class CoopWaitRoomControl
         AutomationProperties.SetName(_sessionTabs, "Windows 会话");
         AutomationProperties.SetName(_sections, "联机狗粮功能");
         AutomationProperties.SetName(_members, "房间在线角色");
+        _sections.ItemsSource = _sectionItems;
+        _roomSettings.Changed += UpdateRoomSettings;
         _sessionTabs.SetResourceReference(StyleProperty, "GlassListBox");
         _sections.SetResourceReference(StyleProperty, "GlassListBox");
         _members.SetResourceReference(StyleProperty, "GlassListBox");
@@ -108,6 +114,7 @@ internal sealed partial class CoopWaitRoomControl
         _keepBinding.Click += (_, _) => KeepSessionRole();
         _offlineBindingChoice.Click += (_, _) => OfflineBindingChoice();
         roleHeader.Children.Add(role);
+        roleHeader.Children.Add(_defaultRoom);
         roleHeader.Children.Add(_bindingHint);
         roleHeader.Children.Add(_status);
         var header = new WrapPanel { Children = { roleHeader, BuildLaunchSpacing() } };
@@ -124,10 +131,12 @@ internal sealed partial class CoopWaitRoomControl
         AutomationProperties.SetLiveSetting(_closeGameSettingStatus, AutomationLiveSetting.Polite);
         _workspaces = [
             BuildRoomWorkspace(actions),
-            Section("狗粮排程", _planHint, _closeGameBeforeDeparture, _closeGameSettingStatus, _schedule, _alternateSchedule),
+            Section("狗粮排程", _planHint, _closeGameBeforeDeparture, _closeGameSettingStatus, _mainRoleWindow,
+                _manualHostTask, _schedule, _alternateSchedule, _idleClose),
             BuildRideWorkspace(),
             Section("联机狗粮日志", logActions, _activityItems),
-            Section("角色与 BetterGI 配置", _roleDetails, _roleEditor)
+            Section("角色与 BetterGI 配置", _roleDetails, _roleEditor),
+            Section("私人房间", _roomSettings)
         ];
         _sections.SelectionChanged += (_, _) => OpenSection();
         _sections.SelectedIndex = RoomPage;
@@ -149,6 +158,20 @@ internal sealed partial class CoopWaitRoomControl
         _workspace.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         layout.Children.Add(_workspace);
         return layout;
+    }
+
+    private void UpdateRoomSettings(CoopRoomSettingsApi.Settings? settings)
+    {
+        _defaultRoom.Text = "默认上线房间：" + (settings?.Room?.Name ?? "公共房间");
+        if (settings is { CanManage: true } or { CanManageAll: true })
+        {
+            if (_sectionItems.Count == RoomSettingsPage) _sectionItems.Add(RoomSettingsTitle);
+        }
+        else if (_sectionItems.Count > RoomSettingsPage)
+        {
+            if (_sections.SelectedIndex == RoomSettingsPage) _sections.SelectedIndex = RoomPage;
+            _sectionItems.RemoveAt(RoomSettingsPage);
+        }
     }
 
     private static FrameworkElement Section(params object[] items) =>
@@ -385,6 +408,7 @@ internal sealed partial class CoopWaitRoomControl
         UpdateScheduleSubscription();
         UpdateRideHistorySubscription();
         if (page == LogPage) RefreshEvents();
+        if (page == RoomSettingsPage) _roomSettings.Refresh(force: true);
         Render();
         if (page == SchedulePage) _schedule.RefreshActions();
     }
@@ -445,8 +469,11 @@ internal sealed partial class CoopWaitRoomControl
         var session = _sessionTabs.SelectedItem as SessionTab;
         var status = selected is { } choice && _getAccess() is CoopPresenceAccess access
             ? access.ReadRoleStatus(choice) : null;
+        var member = role == null ? null : _latest.FirstOrDefault(item => item.Seat == role.Selection.Seat);
+        string effectiveRole = member != null && status?.Settings.Main == true
+            ? member.Role == "alternate" ? " · 占位号" : " · 房主" : "";
         string online = BindingConflict ? "请先确认本会话的角色绑定。" : role == null ? "当前会话未绑定角色。" : !_rosterKnown ? "角色在线状态未知。"
-            : _latest.Any(item => item.Seat == role.Selection.Seat) ? "角色在线。" : "角色离线。";
+            : member != null ? $"角色在线{effectiveRole} · {member.DisplayRoom}。" : "角色离线。";
         _currentRole.Text = $"当前会话 {session?.Label ?? "未选会话"} · {_roleSummary.Text}";
         _onlineSummary.Text = status?.Online.FreshUntil is { } until ? online + " 已确认席位有效至 " + Local(until) : online;
         _stageSummary.Text = StageText(status);
@@ -470,6 +497,7 @@ internal sealed partial class CoopWaitRoomControl
         CoopMainOnlineKey? key = null;
         Account? account = null;
         string? soloGroup = null;
+        string? standbyGroup = null;
         CoopPresenceAccess? alternateAccess = null;
         CoopSelection? alternate = null;
         if (selection is { } selected && _getAccess() is CoopPresenceAccess access && access.ReadRoleSettings(selected) is { } role &&
@@ -480,6 +508,7 @@ internal sealed partial class CoopWaitRoomControl
             {
                 key = main;
                 soloGroup = role.SoloGroupName;
+                standbyGroup = role.StandbyGroupName;
             }
             else if (account != null && !role.Main)
             {
@@ -490,12 +519,16 @@ internal sealed partial class CoopWaitRoomControl
 
         _planHint.Text = BindingConflict ? "请先在上方确认本会话的角色绑定。"
             : account == null ? "请选择已绑定本机会话的角色。可在「角色与配置组」添加或绑定。"
-            : key != null ? "单机组结束后，按数据中心确认的路线 A 或 B 继续。"
+            : key != null ? "可分别设置手动上线后的任务和每日排程。"
             : alternate is { } small && alternateAccess?.HasRoleImage(small) != true ? "请在「角色与配置组」补传游戏内名片截图后上线。"
             : alternate != null ? "小号按计划上线等车。停止上线时间限制新的上线和复排。"
             : "狗粮排程暂不可用。";
-        _schedule.SetSeat(key, account, soloGroup);
+        _mainRoleWindow.SetSeat(key, account, standbyGroup);
+        bool usesRoleWindow = key is { } mainKey && account != null && _launchSettings.RoleWindow(mainKey, account.Id) != null;
+        _schedule.SetSeat(usesRoleWindow ? null : key, account, soloGroup);
+        _manualHostTask.SetSeat(key, account);
         _alternateSchedule.SetSeat(alternateAccess, alternate);
+        _idleClose.SetAccount(alternate != null ? account?.Id : null);
         _closeGameBeforeDeparture.IsEnabled = account != null;
         _closeGameBeforeDeparture.IsChecked = account != null && _launchSettings.CloseGameBeforeLaunch(account.Id);
         if (!Equals(_closeGameSettingStatus.Tag, account?.Id))

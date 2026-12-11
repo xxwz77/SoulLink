@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using SoulLink.Models;
@@ -160,8 +161,42 @@ public partial class ConsolePage
         RenderTabs();
     }
 
-    private async Task OpenNativeTabAsync(UserRow row,bool automatic=false,bool startupPrepared=false,bool revealStartup=false)
+    internal Task<(bool ok, string msg)> RequestScheduledSessionLoginAsync(string accountId, Func<bool> authorize, CancellationToken ct) =>
+        Dispatcher.InvokeAsync(async () =>
+        {
+            if (_rows.Count == 0) RebuildUserList();
+            var row = _rows.SingleOrDefault(item => item.Account.Id == accountId);
+            if (row == null || !AccountScope.UsesLocalDelivery(row.Account) || AccountScope.IsPrimaryUser(row.Account))
+                return (false, "找不到可自动登录的本机 Windows 账号。");
+            var account = row.Account;
+            var target = ModuleMessaging.RdpTarget.From(account);
+            var backend = account.RdpBackend;
+            bool Allowed() => !ct.IsCancellationRequested && authorize() && _rows.Contains(row) &&
+                App.Config.Accounts.Contains(account) && account.RdpBackend == backend &&
+                ModuleMessaging.RdpTarget.From(account) == target && AccountScope.IsAllowed(account);
+            if (!Allowed()) return (false, "排程或账号配置已更改。");
+            var local = RdpSessionOperation.FindLocal(target.User, target.Login, target.SessionId);
+            if (local.error != null) return (false, local.error);
+            if (local.session != null) return (true, "Windows 会话已登录。");
+            if (RdpBackendPolicy.UsesLegacy(account))
+                return await RunSessionOpAsync(account.UserName, FlowRunner.SessionOpKind.Login, 0, accountId, Allowed);
+            if (ManualAgentMode.Enabled) return (false, "当前为手动代理模式。");
+            await OpenNativeTabAsync(row, automatic: true, scheduledLogin: Allowed);
+            if (!_nativeTabs.TryGetValue(accountId, out var tab) || !OwnsNativeTab(tab) || tab.Live is not { } view)
+                return (false, "SoulLink RDP 缺少可用于自动登录的已核验连接配置。");
+            while (Allowed() && OwnsNativeTab(tab))
+            {
+                if (view.ReadPictureStatus().Ready) return (true, "SoulLink RDP 已确认登录。");
+                await Task.Delay(TimeSpan.FromMilliseconds(250), ct);
+            }
+            return (false, "排程或目标连接已更改。");
+        }, System.Windows.Threading.DispatcherPriority.Normal, ct).Task.Unwrap();
+
+    private async Task OpenNativeTabAsync(UserRow row,bool automatic=false,bool startupPrepared=false,bool revealStartup=false,
+        Func<bool>? scheduledLogin=null)
     {
+        bool AutoAllowed()=>!ManualAgentMode.Enabled && (OpensAutomatically(row.Account.Id) || scheduledLogin?.Invoke()==true);
+        if(scheduledLogin!=null && !AutoAllowed())return;
         CloseInvalidNativeTabs();
         if (!_isMainQaView && !App.IsNativeStartupQaFixture && _normalDevRdpEnrollment == null)
         {
@@ -194,7 +229,7 @@ public partial class ConsolePage
         if(automatic && !startupPrepared && _normalDevRdpEnrollment is {} trust && target!=null && ExactNativeTabTarget(target) is {} scope)
         {
             await trust.RestoreAsync(scope.Target);
-            if(!_rows.Contains(row) || !ReferenceEquals(row.Account,account) || LegacyOccupied() ||
+            if((scheduledLogin!=null && !AutoAllowed()) || !_rows.Contains(row) || !ReferenceEquals(row.Account,account) || LegacyOccupied() ||
                 ManualDevTarget(account)!=target)return;
             if(_nativeTabs.TryGetValue(account.Id,out var raced))
             {
@@ -204,9 +239,11 @@ public partial class ConsolePage
             }
         }
         bool verified=TryReadVerifiedTarget(account,target,automatic,out var managed,out var size);
-        if(automatic && (!verified || !OpensAutomatically(account.Id) || ManualAgentMode.Enabled))
+        bool scopedLogin=scheduledLogin!=null && !verified && target is { LocalDelivery:true };
+        if(automatic && ((!verified && !scopedLogin) || !AutoAllowed()))
         {
-            PublishManualRequiredForAuto(row);return;
+            if(scheduledLogin==null)PublishManualRequiredForAuto(row);
+            return;
         }
         var surface=new ManualDevRdpPanel(_nativeTabProvider,null,true);
         surface.Bind(target,true);
@@ -232,23 +269,24 @@ public partial class ConsolePage
 
         bool StillOwns()=>OwnsNativeTab(tab) && !LegacyOccupied();
         NativeAuthorizationResult reason=NativeAuthorizationResult.Unavailable;
-        if(!automatic && _normalDevRdpEnrollment is {} authority && ExactNativeTabTarget(exact) is {} permitted)
+        if((!automatic || scopedLogin) && _normalDevRdpEnrollment is {} authority && ExactNativeTabTarget(exact) is {} permitted)
         {
             surface.ShowUnavailable("正在核实该账号的本机 Windows RDP 监听器。");
-            tab.Preparation = authority.PrepareManualAsync(permitted.Target, () => Ui(StillOwns));
+            bool Preparing()=>StillOwns() && (!scopedLogin || scheduledLogin?.Invoke()==true);
+            tab.Preparation = authority.PrepareManualAsync(permitted.Target, () => Ui(Preparing));
             reason = await tab.Preparation;
-            if(!StillOwns())return;
+            if(!Preparing())return;
             verified=reason==NativeAuthorizationResult.Ready && TryReadVerifiedTarget(account,target,false,out managed,out size);
         }
         if(verified && managed!=null)
         {
-            bool RasterCurrent()=>StillOwns() && ConfiguredRaster(account)==size;
-            bool AutoAllowed()=>OpensAutomatically(account.Id) && !ManualAgentMode.Enabled;
+            bool RasterCurrent()=>StillOwns() && ConfiguredRaster(account)==size &&
+                (!scopedLogin || scheduledLogin?.Invoke()==true);
             surface.ShowAcceptance(exact,current=>tab.Live=new NativeTabLiveView(
                 _verifiedNativePresentation!,_verifiedNativeFence,managed,current,
                 ()=>Dispatcher.CheckAccess()?AutoAllowed():Dispatcher.Invoke(AutoAllowed,
                     System.Windows.Threading.DispatcherPriority.Send,System.Threading.CancellationToken.None,TimeSpan.FromSeconds(2)),
-                automatic?NativeTabIntent.Auto:NativeTabIntent.Manual,
+                automatic && !scopedLogin?NativeTabIntent.Auto:NativeTabIntent.Manual,
 
                 _normalDevRdpEnrollment is not {} native?null:
                     ()=>native.PrepareManualAsync(managed,()=>Ui(RasterCurrent)),

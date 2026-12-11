@@ -26,8 +26,10 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
     private readonly NativeTabVisualInputTiming? _visualTiming;
     private readonly Action? _wakeReader;
     private readonly NativeTabConnectTiming? _connectTiming;
-    private readonly NativeBgiRemoteIdle? _remoteIdle;
     private readonly IExactWindowsSessionHint? _remoteHint;
+    private NativeTabLogoffCommand.Owner? _windowsOwner;
+    private NativeBgiRemoteIdle? _remoteIdle;
+    private long _nextWindowsCheck;
     private readonly NativeManualCaptureView? _interaction;
     private readonly CancellationTokenSource _lifetime=new();
     private readonly Task<NativeTabDisconnect> _running;
@@ -39,8 +41,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
     public Task<NativeTabDisconnect> Disconnected=>_running;
 
     internal NativeDeferredFrameConnection(ContentControl mount,NativePeerProof proof,DevRdpRasterSize raster,
-        IDevEnduranceSession native,EnduranceFrame first,NativeTabLogoffCommand.Owner? logoffOwner=null,
-        NativeTabConnectTiming? connectTiming=null,bool readOnlyGfx=false)
+        IDevEnduranceSession native,EnduranceFrame first,NativeTabConnectTiming? connectTiming=null,bool readOnlyGfx=false)
     {
         mount.Dispatcher.VerifyAccess();
         if(!first.IsBounded || first.Width!=raster.Width || first.Height!=raster.Height || first.Attempt!=native.Attempt)
@@ -48,8 +49,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
         (_mount,Binding,NegotiatedSize,_native)=(mount,proof,raster,native);
         _timing=NativeTabInputTiming.Create(proof.TransportId);
         _wakeReader=(native as IDevInputWakeHint)?.WakeOnInput;
-        bool exactA3=logoffOwner is {} visualOwner && visualOwner.Peer==proof &&
-            string.Equals(visualOwner.Peer.Approval.Target.Profile,"A3",StringComparison.OrdinalIgnoreCase);
+        bool exactA3=BoundDevA3.IsInstalledAcceptanceHost && proof.Approval.Target.Profile=="A3";
         if(exactA3)
         {
             _visualTiming=NativeTabVisualInputTiming.Create(proof.TransportId);
@@ -86,11 +86,11 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
             }
             finally { _presentation!.ObserveBlitAttempt(); }
         }
-        if(logoffOwner is {} exactLogoff && exactLogoff.Peer==proof && native is IExactWindowsSessionHint windows)
+        if(native is IExactWindowsSessionHint windows)
         {
-            _viewport.ReadNativeLogoff=()=>windows.ReadWindowsSessionHint()==exactLogoff.Wire?exactLogoff:null;
-            _remoteIdle=new(exactLogoff,native.Attempt);
             _remoteHint=windows;
+            _viewport.ReadNativeLogoff=()=>!_lifetime.IsCancellationRequested &&
+                Volatile.Read(ref _windowsOwner) is {} owner && windows.ReadWindowsSessionHint()==owner.Wire?owner:null;
         }
         _view=_presenter.BindPresentation(this,1);
         if(!readOnlyGfx && native is IExactNativeManualInput {SupportsVerifiedManualInput:true} manual &&
@@ -113,7 +113,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
             image.Visibility=plan.Draw || !plan.ConcealUnconfirmedMask && plan.Freeze && _presenter.VisibleRevision(_view)>0
                 ?Visibility.Visible:Visibility.Hidden;
             image.IsHitTestVisible=plan.Manual && !readOnlyGfx;
-        },()=>_presenter.VisibleRevision(_view)??0,()=>_presenter.NativeCommits,()=>_presenter.HasPendingPaint(_view),remoteOwner:_remoteIdle!=null);
+        },()=>_presenter.VisibleRevision(_view)??0,()=>_presenter.NativeCommits,()=>_presenter.HasPendingPaint(_view));
         _mount.Content=_viewport;
         _owner = Window.GetWindow(_mount);
         if (_owner != null) _owner.StateChanged += OwnerStateChanged;
@@ -180,7 +180,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
     private async Task<NativeTabDisconnect> Pump()
     {
         string? reportedOutput=null;
-        bool sampleOutput=_remoteIdle!=null && InputTrace.Enabled &&
+        bool sampleOutput=_remoteHint!=null && InputTrace.Enabled &&
             Environment.GetEnvironmentVariable("SOULLINK_RDP_OUTPUT_SAMPLE")=="1";
         long lastOutputSample=0;
         long acceptedSamplePdus=0;
@@ -189,6 +189,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
         {
             while(!_lifetime.IsCancellationRequested)
             {
+                RefreshWindowsOwner();
                 if(_manual!=null && _controller!=null && _interaction!=null &&
                     !_controller.Pump(_interaction.WorkerScope,_manual))return NativeTabDisconnect.Ended;
                 var plan=_presentation.PlanPoll();
@@ -246,6 +247,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
         catch(Exception){return NativeTabDisconnect.Unknown;}
         finally
         {
+            Volatile.Write(ref _windowsOwner,null);
             _presentation.Dispose();
             Volatile.Write(ref _manualBlockedForVisual,1);
             _presenter.EndPresentation(_view);
@@ -254,6 +256,32 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
             _timing?.Flush();
             _connectTiming?.Finish();
         }
+    }
+
+    private void RefreshWindowsOwner()
+    {
+        var hint=_remoteHint?.ReadWindowsSessionHint();
+        var owner=Volatile.Read(ref _windowsOwner);
+        if(owner!=null && owner.Wire==hint)return;
+        if(owner!=null)
+        {
+            Volatile.Write(ref _windowsOwner,null);
+            _remoteIdle=null;
+            _presentation.SetVerifiedRemoteOwner(false);
+        }
+        if(hint is not {} exact || Environment.TickCount64<_nextWindowsCheck)return;
+        _nextWindowsCheck=Environment.TickCount64+1000;
+        try
+        {
+            owner=NativeTabLogoffCommand.Prepare(Binding,exact,SessionService.CurrentSessionId,
+                WtsSessionQuery.WTSGetActiveConsoleSessionId(),RdpSessionOperation.ResolveOwner,
+                static id=>RdpSessionOperation.Inspect(id,requireActualDisconnectedState:true));
+        }
+        catch(SystemException){return;}
+        if(owner==null)return;
+        _remoteIdle=new(owner,_native.Attempt);
+        Volatile.Write(ref _windowsOwner,owner);
+        _presentation.SetVerifiedRemoteOwner(true);
     }
 
     public async ValueTask DisposeAsync()

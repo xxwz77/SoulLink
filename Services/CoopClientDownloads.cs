@@ -14,7 +14,7 @@ internal static class CoopClientDownloads
 {
     internal const string FileName = "SoulLink.CoopClient.exe";
     internal const string ReadmeName = "SoulLink.CoopClient.README.md";
-    private static readonly Uri Repository = new("https://github.com/xxwz77/SoulLink/releases/download/coop-client-v1.0.0/");
+    private static readonly Uri Repository = new("https://github.com/xxwz77/SoulLink/releases/download/coop-client-v1.0.1/");
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(5) };
 
     private sealed record Release(string Version, long Size, string Sha256, string Signature);

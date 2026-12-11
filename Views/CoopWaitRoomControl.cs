@@ -80,11 +80,21 @@ internal sealed partial class CoopWaitRoomControl : UserControl
     private bool IsMainRole => _role.SelectedIndex == 0;
 
     private readonly CoopLaunchSettings _launchSettings;
+    private readonly CoopAlternateIdleCloseControl _idleClose;
+    private readonly CoopManualHostTaskControl _manualHostTask;
+    private readonly CoopMainRoleWindowControl _mainRoleWindow;
+    private readonly CoopRoomSettingsControl _roomSettings;
 
-    internal CoopWaitRoomControl(Func<ICoopWaitRoomAccess?> getAccess, CoopLaunchSettings launchSettings)
+    internal CoopWaitRoomControl(Func<ICoopWaitRoomAccess?> getAccess, CoopLaunchSettings launchSettings,
+        CoopManualHostTasks manualHostTasks, CoopRoomSettingsApi roomSettings)
     {
         _getAccess=getAccess;
         _launchSettings = launchSettings;
+        _idleClose = new CoopAlternateIdleCloseControl(launchSettings);
+        _manualHostTask = new CoopManualHostTaskControl(manualHostTasks);
+        _mainRoleWindow = new CoopMainRoleWindowControl(launchSettings);
+        _mainRoleWindow.Saved += Render;
+        _roomSettings = new CoopRoomSettingsControl(roomSettings);
         var editor = new StackPanel();
         WrapPanel FormRow()
         {
@@ -413,8 +423,8 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         }
         RefreshGroups();
     }
-    internal bool IsBusy => !_pending.IsCompleted || !_schedule.Pending.IsCompleted || !_alternateSchedule.Pending.IsCompleted;
-    internal async Task StopAsync() { SetActive(false); await Task.WhenAll([_pending, _readEvents, _readRides, _schedule.Pending, _alternateSchedule.Pending, .. _boardReads]); }
+    internal bool IsBusy => !_pending.IsCompleted || !_schedule.Pending.IsCompleted || !_alternateSchedule.Pending.IsCompleted || _roomSettings.IsSaving;
+    internal async Task StopAsync() { SetActive(false); await Task.WhenAll([_pending, _readEvents, _readRides, _schedule.Pending, _alternateSchedule.Pending, _roomSettings.Pending, .. _boardReads]); }
     internal void SetActive(bool active)
     {
         if (active == (_activity != null)) return;
@@ -422,7 +432,12 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         {
             _activity=new();
             foreach (var refresh in _refreshBoards) refresh();
-            _ticker=TickHub.Register("coop.online.members",5,()=>Run(null));
+            _ticker=TickHub.Register("coop.online.members",5,() =>
+            {
+                _roomSettings.Refresh();
+                Run(null);
+            });
+            _roomSettings.SetActive(_activity.Token);
             LoadSessions();
             LoadMine(resetRoster: _loadedOrigin != CoopPresenceAccess.Origin);
             Run(null);
@@ -432,6 +447,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
             _ticker?.Dispose();
             _ticker=null;
             _activity!.Cancel();
+            _roomSettings.CloseManagedWindow();
             _activity.Dispose();
             _activity=null;
         }
@@ -690,33 +706,72 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         RenderWorkspace(seat);
     }
 
+    private sealed record RoomRosterHeading(string? Key);
+
     private void RenderMemberList()
     {
         var online = _rosterKnown ? _latest : [];
-        var seats = online.Select(member => member.Seat).ToHashSet();
         var localSeats = _sessionRoles.Select(item => item.Selection.Seat).ToHashSet();
         var rows = _members.Items.Cast<ListBoxItem>().ToArray();
-        foreach (var row in rows.Where(row => row.Tag is CoopOnlineMember member && !seats.Contains(member.Seat)))
+        var keyed = rows.Where(row => row.Tag is CoopOnlineMember).ToDictionary(row => ((CoopOnlineMember)row.Tag).Seat);
+        var headers = rows.Where(row => row.Tag is RoomRosterHeading).ToDictionary(row => (RoomRosterHeading)row.Tag);
+        var desired = new List<ListBoxItem>();
+        foreach (var group in online.GroupBy(member => member.RoomId)
+            .OrderBy(group => group.Key != null).ThenBy(group => group.First().DisplayRoom, StringComparer.CurrentCulture)
+            .ThenBy(group => group.Key, StringComparer.Ordinal))
+        {
+            var headingKey = new RoomRosterHeading(group.Key);
+            if (!headers.TryGetValue(headingKey, out var heading))
+            {
+                var label = Text("", "TextPrimary");
+                label.FontWeight = FontWeights.SemiBold;
+                label.Margin = new Thickness(4, 8, 0, 3);
+                AutomationProperties.SetHeadingLevel(label, AutomationHeadingLevel.Level2);
+                heading = new ListBoxItem
+                {
+                    Tag = headingKey, Content = label, Focusable = false, IsTabStop = false,
+                    IsHitTestVisible = false, IsEnabled = false, Padding = new Thickness(0)
+                };
+            }
+            ((TextBlock)heading.Content).Text = $"{group.First().DisplayRoom} · {group.Count()} 个在线角色";
+            desired.Add(heading);
+            foreach (var member in group.OrderByDescending(member => member.IsMine).ThenBy(member => member.Label))
+                desired.Add(MemberRow(member));
+        }
+        var required = desired.ToHashSet();
+        foreach (var row in rows.Where(row => !required.Contains(row)))
         {
             if (row.ContextMenu is { } menu) menu.IsOpen = false;
             _members.Items.Remove(row);
         }
-        var keyed = _members.Items.Cast<ListBoxItem>().ToDictionary(row => ((CoopOnlineMember)row.Tag).Seat);
-        foreach (var member in online.OrderByDescending(member => member.IsMine).ThenBy(member => member.Label))
+        var selected = _members.SelectedItem;
+        for (int index = 0; index < desired.Count; index++)
+        {
+            var row = desired[index];
+            if (index < _members.Items.Count && ReferenceEquals(_members.Items[index], row)) continue;
+            _members.Items.Remove(row);
+            _members.Items.Insert(index, row);
+        }
+        if (selected != null && _members.Items.Contains(selected)) _members.SelectedItem = selected;
+        _membersStatus.Text = _rosterKnown ? (online.Length == 0 ? "暂无角色在线。" : "")
+            : _roomFailure ?? (_roomRefreshing ? "正在加载房间…" : "尚未刷新房间。");
+        _membersStatus.Visibility = _membersStatus.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+
+        ListBoxItem MemberRow(CoopOnlineMember member)
         {
             if (!keyed.TryGetValue(member.Seat, out var row))
             {
                 row = new ListBoxItem { Content = new TextBlock { TextWrapping = TextWrapping.Wrap } };
                 row.SetResourceReference(StyleProperty, "NavItem");
-                _members.Items.Add(row);
             }
+            bool wasMine = row.Tag is CoopOnlineMember { IsMine: true };
             row.Tag = member;
             string account = string.IsNullOrWhiteSpace(member.AccountName) ? "账号未提供" : member.AccountName;
             string role = member.Role == "main" ? "大号" : "小号";
             string ownership = localSeats.Contains(member.Seat) ? " · 本会话" : member.IsMine ? " · 我的角色" : "";
             string title = $"{account} · {member.Label} · {role}{ownership}";
             var label = (TextBlock)row.Content;
-            if (label.Text != title)
+            if (label.Text != title || wasMine != member.IsMine)
             {
                 label.Text = title;
                 label.FontWeight = member.IsMine ? FontWeights.SemiBold : FontWeights.Normal;
@@ -738,10 +793,8 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                 row.ContextMenu = null;
                 AutomationProperties.SetHelpText(row, "");
             }
+            return row;
         }
-        _membersStatus.Text = _rosterKnown ? (online.Length == 0 ? "暂无角色在线。" : "")
-            : _roomFailure ?? (_roomRefreshing ? "正在加载房间…" : "尚未刷新房间。");
-        _membersStatus.Visibility = _membersStatus.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void RunOwnedOffline(CoopOnlineMember? member = null)

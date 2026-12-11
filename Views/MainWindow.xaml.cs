@@ -217,6 +217,7 @@ namespace SoulLink.Views
                 (user, kind, wait, authorize) => ConsoleView.RunSessionOpAsync(user, kind, wait, authorize: authorize);
             ModuleMessaging.SessionOperation = (id, user, start, authorize, logoffStamp) => ConsoleView.RunSessionOpAsync(user,
                 start ? FlowRunner.SessionOpKind.Login : FlowRunner.SessionOpKind.Logoff, 0, id, authorize, logoffStamp);
+            ModuleMessaging.ScheduledSessionLogin = ConsoleView.RequestScheduledSessionLoginAsync;
             ModuleMessaging.SessionRestart = (id, user, authorize, logoffStamp) =>
                 ConsoleView.RestartSessionAsync(user, id, authorize, logoffStamp);
 

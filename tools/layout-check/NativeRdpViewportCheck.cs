@@ -268,9 +268,12 @@ internal static class NativeRdpViewportCheck
         Require(!frames.Presented, "new CPU capture cannot reuse an earlier request's pixels");
 
         var remoteMount = new object();
-        using var paused = new NativeTabPresentation(remoteMount, _ => { }, () => 1, () => 1, () => false, remoteOwner: true);
+        using var paused = new NativeTabPresentation(remoteMount, _ => { }, () => 1, () => 1, () => false);
         paused.Accept(new(null, false, Output: new(DevNativeOutputCapability.Suppress, DevNativeOutputState.SuppressWritten, true, 2)), _ => false);
         NativeTabPresentation.SetViewportVisible(remoteMount, true);
+        Require(NativeTabPresentation.TryRead(remoteMount) is { RemotePauseSupported: false },
+            "first bitmap does not authorize operations on the Windows session");
+        paused.SetVerifiedRemoteOwner(true);
         NativeTabPresentation.TrySet(remoteMount, DevGraphicsMode.RemotePause);
         var manualIntent = paused.PlanPoll().RemoteModeStillCurrent;
         NativeTabPresentation.SetViewportVisible(remoteMount, false);
@@ -293,6 +296,10 @@ internal static class NativeRdpViewportCheck
         NativeTabPresentation.SetCaptureInUse(remoteMount, false);
         Require(paused.PlanPoll() is { Visible: false, RequestsRemotePause: true },
             "ending capture restores the selected automatic remote pause");
+        var verifiedIntent = paused.PlanPoll().RemoteModeStillCurrent;
+        paused.SetVerifiedRemoteOwner(false);
+        Require(verifiedIntent?.Invoke() == false && paused.PlanPoll() is { RequestsRemotePause: false },
+            "losing the connection-bound Windows session revokes the queued remote operation");
 
         var pendingMount = new object();
         NativeTabCanvasPlan pendingCanvas = default;

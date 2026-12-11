@@ -242,7 +242,10 @@ internal sealed partial class CoopPresenceAccess
                 Current() && Day() == scheduledDay && ReadAlternatePlan(profile).StartedDay != scheduledDay;
             if (!MayJoin() || !ReplaceAlternatePlan(selection, profile, plan, plan with
                 { ScheduleOnlineCommand = command, NextJoinAttemptAt = _clock.GetUtcNow().AddMinutes(1) })) return;
-            var outcome = await JoinOnlineAsync(selection, command, MayJoin, ct).ConfigureAwait(false);
+            bool LoginStillExpected() => MayJoin() && ReadAlternatePlan(profile).ScheduleOnlineCommand == command;
+            if (ScheduledSessionRules is { } rules && await rules.PrepareScheduledSessionAsync(
+                profile.LocalAccountId, selection.Seat, LoginStillExpected, ct).ConfigureAwait(false) == null) return;
+            var outcome = await JoinOnlineAsync(selection, command, LoginStillExpected, ct).ConfigureAwait(false);
             if (outcome == CoopWriteOutcome.Confirmed && ReadSlot(selection)?.Online is { } confirmed &&
                 Host.ReadVerifiedOnline(selection, confirmed.CommandId) != null)
             {

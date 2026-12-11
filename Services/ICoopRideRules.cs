@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using SoulLink.CoopDogfood.Native;
 using SoulLink.Views;
 
 namespace SoulLink.Services;
@@ -14,6 +15,39 @@ internal interface ICoopRideRules
     Task<bool> LaunchAsync(CoopRideRequest ride, Func<bool> current, CancellationToken ct);
     Task ObserveSeatAsync(ICoopSeatObservation seat, CancellationToken ct);
     Task CompleteReleasedSeatAsync(ICoopReleasedSeat seat, CancellationToken ct);
+}
+
+internal interface ICoopScheduledSessionRules
+{
+    Task<int?> PrepareScheduledSessionAsync(string accountId, Guid seat, Func<bool> current, CancellationToken ct);
+}
+
+internal sealed record CoopMainRoleWindow(TimeOnly Start, TimeOnly Switch, Guid Generation = default)
+{
+    internal bool IsValid => Start != Switch;
+
+    internal LocalRole RoleAt(DateTime localTime)
+    {
+        var time = TimeOnly.FromDateTime(localTime);
+        bool guest = Start < Switch ? time >= Start && time < Switch : time >= Start || time < Switch;
+        return guest ? LocalRole.Alternate : LocalRole.Main;
+    }
+
+    internal DateTime CurrentHostPhaseStart(DateTime localTime)
+    {
+        var switchToday = localTime.Date.Add(Switch.ToTimeSpan());
+        return switchToday <= localTime ? switchToday : switchToday.AddDays(-1);
+    }
+
+    internal DateOnly Cycle(DateTime localTime) => DateOnly.FromDateTime(
+        TimeOnly.FromDateTime(localTime) >= Start ? localTime : localTime.AddDays(-1));
+}
+
+internal interface ICoopMainRoleWindowSource
+{
+    CoopMainRoleWindow? RoleWindow(CoopMainOnlineKey key, string accountId);
+    bool GuestCycleConfirmed(CoopMainOnlineKey key, string accountId, CoopMainRoleWindow window, DateOnly cycle);
+    void ConfirmGuestCycle(CoopMainOnlineKey key, string accountId, CoopMainRoleWindow window, DateOnly cycle);
 }
 
 internal interface ICoopSeatObservation

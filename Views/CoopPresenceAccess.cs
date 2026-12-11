@@ -20,7 +20,11 @@ using SoulLink.Services;
 namespace SoulLink.Views;
 
 internal sealed record CoopOnlineMember(Guid Seat, string Label, string Role,
-    [property: JsonPropertyName("ownerLabel")] string? AccountName = null, bool IsMine = false, Guid? LeaseId = null);
+    [property: JsonPropertyName("ownerLabel")] string? AccountName = null, bool IsMine = false, Guid? LeaseId = null,
+    string? RoomId = null, string? RoomName = null)
+{
+    internal string DisplayRoom => RoomName ?? (RoomId == null ? "公共房间" : "私人房间");
+}
 internal sealed record CoopPresenceRoster(Guid Room, CoopOnlineMember[] Members);
 internal sealed record CoopRoleSettings(string Name, string Uid, bool Main, string LocalAccountId, string GroupName,
     bool Requeue, TimeOnly? Cutoff, string SoloGroupName = "", string StandbyGroupName = "");
@@ -430,6 +434,8 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         if (origin != Origin || identity != RemoteLink.CoopOwnerSession || result?.Room != RoomId || result.Members == null ||
             result.Members.Any(m => m == null || m.Seat == Guid.Empty || string.IsNullOrWhiteSpace(m.Label) ||
             m.Label.Length > 128 || m.Label.Any(char.IsControl) || m.AccountName?.Any(char.IsControl) == true ||
+                m.RoomId is { } id && (string.IsNullOrWhiteSpace(id) || id.Length > 128 || id.Any(char.IsControl)) ||
+                m.RoomName is { } name && (string.IsNullOrWhiteSpace(name) || name.Length > 120 || name.Any(char.IsControl)) ||
             m.IsMine && (!m.LeaseId.HasValue || m.LeaseId == Guid.Empty) || m.Role is not ("main" or "alternate")) ||
             result.Members.DistinctBy(m => m.Seat).Count() != result.Members.Length) throw new InvalidDataException();
         return result.Members;
@@ -521,7 +527,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
             payload += "\n" + Convert.ToHexStringLower(SHA256.HashData(nameImageBase64));
         if (targetSeat.HasValue && targetLease.HasValue)
             payload += "\n" + targetSeat.Value.ToString("N") + "\n" + targetLease.Value.ToString("N");
-        if (action == "owner-history")
+        if (action is "owner-history" or "owner-history-all")
             payload += "\n" + (before ?? "") + "\n" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(search ?? ""))) +
                 "\n" + (outcomeFilter ?? "");
         if (rideOutcome != null)
@@ -599,7 +605,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
             if (!authorize()) return null;
         }
         using var response=await SendAsync(p,action,cmd.CommandId,null,ct,nameImageBase64:image,
-            effectiveRole:s.Role, standbyConfigured:action == "online" && UsesStandby(p)).ConfigureAwait(false);
+            effectiveRole:s.Role, standbyConfigured:action == "online" && UsesStandby(p) && RoleWindow(p) == null).ConfigureAwait(false);
         if (!authorize() || !IsAuthorized(s)) return null;
         bool gone=action=="status" && response.StatusCode==HttpStatusCode.Gone;
         if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
@@ -692,6 +698,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
             bool waiting = await MaintainAssignmentAsync(seat.Selection, token).ConfigureAwait(false);
             if (seat.Selection.Role == LocalRole.Alternate)
                 await MaintainAlternateScheduleAsync(seat.Selection, waiting, token).ConfigureAwait(false);
+            await MaintainMainRoleWindowAsync(seat.Selection, token).ConfigureAwait(false);
         });
 
     private async Task MaintainSeatAsync(CoopSelection selection, CancellationToken ct)

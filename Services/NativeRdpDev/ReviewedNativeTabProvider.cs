@@ -327,23 +327,11 @@ internal sealed class ReviewedNativeTabProvider(NativeDeferredEnrollment enroll,
                             Negotiated:DevRdpRasterSize.Observed(first.Width,first.Height)));
                     // Captured independently validated named login and complete new pixels.
                     _timing?.Record(NativeTabConnectStage.CompleteBitmap);
-                    NativeTabLogoffCommand.Owner? logoffOwner=null;
-                    if(BoundDevA3.IsInstalledAcceptanceHost && owned is IExactWindowsSessionHint source &&
-                        source.ReadWindowsSessionHint() is {} windows)
-                    {
-                        try
-                        {
-                            using var self=System.Diagnostics.Process.GetCurrentProcess();
-                            logoffOwner=NativeTabLogoffCommand.Prepare(peer.Value,windows,self.SessionId,
-                                WtsSessionQuery.WTSGetActiveConsoleSessionId(),RdpSessionOperation.ResolveOwner,static id=>RdpSessionOperation.Inspect(id,requireActualDisconnectedState:true));
-                        }
-                        catch(Exception){ /* Missing WTS evidence disables only logoff, not the valid picture. */ }
-                    }
                     if(retainedGfx)ApplicationLog.Write("rdp-native-startup",
                         $"gfx_retained attempt={_attempt:N} stage=first-owned-frame revision={first.Revision}");
                     retainedStage="attaching-wpf";
                     var nativeView=await _mount.Dispatcher.InvokeAsync(()=>
-                        new NativeDeferredFrameConnection(_mount,peer.Value,negotiated,owned,first,logoffOwner,_timing,retainedGfx),
+                        new NativeDeferredFrameConnection(_mount,peer.Value,negotiated,owned,first,_timing,retainedGfx),
                         DispatcherPriority.Background,frameDeadline.Token).Task.ConfigureAwait(false);
                     if(retainedGfx)ApplicationLog.Write("rdp-native-startup",$"gfx_retained attempt={_attempt:N} stage=wpf-attached");
                     owned=null;

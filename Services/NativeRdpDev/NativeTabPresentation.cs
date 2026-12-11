@@ -61,7 +61,7 @@ internal sealed class NativeTabPresentation : IDisposable
     private readonly Func<long> _paintedRevision,_paintedFrames;
     private readonly Func<bool> _paintQueued;
     private readonly TimeProvider _time;
-    private readonly bool _remoteOwner;
+    private bool _remoteOwner;
     private bool _visible,_retired,_reducedSubmitted,_copyInFlight,_frozen,_freezeTimedOut,_autoFreezeDeclined,_keepAutoPicture=true;
     private readonly NativeRemoteMaskFrameCadence _remoteMaskCapture = new();
     private bool _concealUnconfirmedMask, _visibilityKnown;
@@ -185,6 +185,16 @@ internal sealed class NativeTabPresentation : IDisposable
 
     private bool RemoteAllowed=>_remoteOwner && ExperimentalModule.Enabled &&
         _remoteOutput is {} output && output.Capabilities.HasFlag(DevNativeOutputCapability.Suppress);
+
+    internal void SetVerifiedRemoteOwner(bool verified)
+    {
+        lock(_gate)
+        {
+            if(_retired || _remoteOwner==verified)return;
+            _remoteOwner=verified;
+            UpdateRemoteIntent();
+        }
+    }
 
     private void UpdateRemoteIntent()
     {

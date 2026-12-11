@@ -2,14 +2,15 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [string]$SigningKeyFile
+    [string]$SigningKeyFile,
+    [string]$ArtifactsDirectory
 )
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 $stage = [IO.Directory]::CreateTempSubdirectory('soullink-coop-client-')
 $exeName = 'SoulLink.CoopClient.exe'
-$version = '1.0.0'
+$version = '1.0.1'
 
 try {
     $publishArgs = @('-c','Release','-r','win-x64','-f','net11.0-windows10.0.26100.0',
@@ -17,11 +18,13 @@ try {
         '-p:IncludeNativeLibrariesForSelfExtract=true','-p:IncludeAllContentForSelfExtract=true',
         '-p:EnableCompressionInSingleFile=true',
         '-p:DebugType=none','-o',$stage.FullName,'-v:q')
+    if ($ArtifactsDirectory) { $publishArgs += @('--artifacts-path', [IO.Path]::GetFullPath($ArtifactsDirectory)) }
     dotnet publish (Join-Path $project 'SoulLink.csproj') @publishArgs
     if ($LASTEXITCODE -ne 0) { throw '独立客户端构建失败。' }
     [void][IO.Directory]::CreateDirectory($output)
     $exe = Join-Path $output $exeName
     Copy-Item -LiteralPath (Join-Path $stage.FullName 'SoulLink.exe') -Destination $exe
+    Copy-Item -LiteralPath (Join-Path $project 'docs/COOP-CLIENT-README.md') -Destination (Join-Path $output 'SoulLink.CoopClient.README.md')
     if (!$SigningKeyFile) { Get-Item -LiteralPath $exe; return }
 
     $size = (Get-Item -LiteralPath $exe).Length
