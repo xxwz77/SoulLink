@@ -15,6 +15,7 @@ internal sealed partial class CoopPresenceAccess
 {
     private sealed record NextRoleReceipt(Guid Room, Guid Seat, string Role);
     private readonly ConcurrentDictionary<Guid, (CoopMainRoleWindow Window, LocalRole Role, DateTimeOffset RetryAt)> _roleWindowRetries = new();
+    private readonly CoopMainRoleManualStops _mainRoleManualStops;
 
     internal CoopSelection ConfiguredRole(CoopSelection selection) => Find(selection) is { } profile ? Seat(profile).Selection : selection;
 
@@ -23,6 +24,10 @@ internal sealed partial class CoopPresenceAccess
 
     internal CoopMainRoleWindow? RoleWindow(CoopSelection selection) =>
         Find(selection) is { } profile ? RoleWindow(profile) : null;
+
+    internal TimeOnly? StoppedUntilNextStart(CoopSelection selection) =>
+        Find(selection) is { } profile && RoleWindow(profile) is { } window &&
+        RoleWindowManuallyStopped(profile, window, _clock.GetLocalNow().DateTime) ? window.Start : null;
 
     private CoopMainRoleWindow? RoleWindow(Profile profile) =>
         UsesStandby(profile) && _rideRules is ICoopMainRoleWindowSource source &&
@@ -39,8 +44,26 @@ internal sealed partial class CoopPresenceAccess
             source.ConfirmGuestCycle(key, profile.LocalAccountId, window, window.Cycle(localTime));
     }
 
+    private string? RoleWindowStopBinding(Profile profile) =>
+        CoopMainOnlineKey.TryFrom(Seat(profile).Selection, out var key) && !string.IsNullOrEmpty(profile.LocalAccountId)
+            ? key.FlowId + "/" + profile.LocalAccountId : null;
+
+    private bool RoleWindowManuallyStopped(Profile profile, CoopMainRoleWindow window, DateTime localTime)
+        => RoleWindowStopBinding(profile) is { } binding && _mainRoleManualStops.Contains(binding, window, localTime);
+
+    // Called with the role gate held, before dropping the lease. Reconnect and lease-specific
+    // cancellation keep their existing behavior and do not record operator intent.
+    private bool RecordMainRoleManualStop(Profile profile)
+    {
+        if (RoleWindow(profile) is not { } window || RoleWindowStopBinding(profile) is not { } binding) return false;
+        _mainRoleManualStops.Record(binding, window, _clock.GetLocalNow().DateTime);
+        return true;
+    }
+
     private LocalRole FrozenLeaseRole(Profile profile) =>
-        ReadSlot(Seat(profile).Selection) is { Online: { Status: CoopWriteOutcome.Confirmed or CoopWriteOutcome.Pending or CoopWriteOutcome.Unknown } } room
+        ReadSlot(Seat(profile).Selection) is { } room &&
+        (room.Online is { Status: CoopWriteOutcome.Confirmed or CoopWriteOutcome.Pending or CoopWriteOutcome.Unknown } ||
+            room.HasPendingPresenceGuestRelease)
             ? room.Selection.Role : profile.Main ? LocalRole.Main : LocalRole.Alternate;
 
     private static bool UsesStandby(Profile profile) => profile.Main && !string.IsNullOrWhiteSpace(profile.StandbyGroupName);
@@ -48,18 +71,31 @@ internal sealed partial class CoopPresenceAccess
     private static string LaunchGroup(Profile profile, LocalRole role) =>
         profile.Main && role == LocalRole.Alternate ? profile.StandbyGroupName : profile.GroupName;
 
-    internal async Task<CoopWriteOutcome> JoinOnlineAsync(CoopSelection requested, Guid command, Func<bool> authorize, CancellationToken ct)
+    internal Task<CoopWriteOutcome> JoinOnlineAsync(CoopSelection requested, Guid command, Func<bool> authorize, CancellationToken ct)
+        => JoinWithRoleGateAsync(requested, command, authorize, ct, manual: true);
+
+    internal Task<CoopWriteOutcome> JoinScheduledOnlineAsync(CoopSelection requested, Guid command, Func<bool> authorize, CancellationToken ct)
+        => JoinWithRoleGateAsync(requested, command, authorize, ct, manual: false);
+
+    private async Task<CoopWriteOutcome> JoinWithRoleGateAsync(CoopSelection requested, Guid command, Func<bool> authorize,
+        CancellationToken ct, bool manual)
     {
         var gate = RoleGate(requested);
         await gate.WaitAsync(ct).ConfigureAwait(false);
-        try { return await JoinWithConfiguredRoleAsync(requested, command, authorize, ct).ConfigureAwait(false); }
+        try { return await JoinWithConfiguredRoleAsync(requested, command, authorize, ct, manual).ConfigureAwait(false); }
         finally { gate.Release(); }
     }
 
-    private async Task<CoopWriteOutcome> JoinWithConfiguredRoleAsync(CoopSelection requested, Guid command, Func<bool> authorize, CancellationToken ct)
+    private async Task<CoopWriteOutcome> JoinWithConfiguredRoleAsync(CoopSelection requested, Guid command, Func<bool> authorize,
+        CancellationToken ct, bool manual = false)
     {
         if (!authorize() || Find(requested) is not { } profile) return CoopWriteOutcome.Rejected;
         var configured = Seat(profile).Selection;
+        var window = RoleWindow(profile);
+        var now = _clock.GetLocalNow().DateTime;
+        if (!manual && (window != null && RoleWindowManuallyStopped(profile, window, now) ||
+            !profile.Main && AlternateScheduleManuallyStopped(configured, profile)))
+            return CoopWriteOutcome.Rejected;
         var current = CurrentLeaseRole(configured);
         var status = Host.Read(current);
         if (status.Online is CoopWriteOutcome.Pending or CoopWriteOutcome.Unknown)
@@ -73,15 +109,17 @@ internal sealed partial class CoopPresenceAccess
             return await Host.SetOnlineAsync(configured, command, authorize, ct).ConfigureAwait(false);
 
         if (!RemoteLink.State.SignedIn) return CoopWriteOutcome.Denied;
-        if (RoleWindow(profile) is { } window)
+        if (window != null)
         {
-            var now = _clock.GetLocalNow().DateTime;
             var scheduledRole = window.RoleAt(now);
-            if (scheduledRole == LocalRole.Main && !RoleWindowGuestConfirmed(profile, window, now))
+            if (!window.AllowsJoin(now, RoleWindowGuestConfirmed(profile, window, now),
+                RoleWindowManuallyStopped(profile, window, now), manual))
                 return CoopWriteOutcome.Rejected;
             var result = await Host.SetOnlineAsync(Seat(profile, scheduledRole).Selection, command,
                 () => authorize() && Find(requested) == profile && RoleWindow(profile) == window &&
-                    window.RoleAt(_clock.GetLocalNow().DateTime) == scheduledRole, ct).ConfigureAwait(false);
+                    _clock.GetLocalNow().DateTime is var currentTime && window.RoleAt(currentTime) == scheduledRole &&
+                    window.Cycle(currentTime) == window.Cycle(now) &&
+                    (manual || !RoleWindowManuallyStopped(profile, window, currentTime)), ct).ConfigureAwait(false);
             if (result == CoopWriteOutcome.Confirmed && scheduledRole == LocalRole.Alternate)
                 RememberRoleWindowGuest(profile, window, now);
             return result;
@@ -130,7 +168,7 @@ internal sealed partial class CoopPresenceAccess
         bool Current() => !ct.IsCancellationRequested && (!App.IsCoopClient || App.CoopClientAuthorized) &&
             Find(configured) == profile && HasUniqueSessionBinding(configured) && RoleWindow(profile) == window &&
             _clock.GetLocalNow().DateTime is var currentTime && window.RoleAt(currentTime) == role &&
-            window.Cycle(currentTime) == window.Cycle(start);
+            window.Cycle(currentTime) == window.Cycle(start) && !RoleWindowManuallyStopped(profile, window, currentTime);
         var roleGate = RoleGate(configured);
         if (!await roleGate.WaitAsync(0, ct).ConfigureAwait(false)) return;
         try
@@ -146,19 +184,20 @@ internal sealed partial class CoopPresenceAccess
                     return;
                 }
                 if (slot.Canceled || online.Status != CoopWriteOutcome.Confirmed ||
-                    slot.GuestRelease is { Closed: false } || slot.PresenceRide?.Lease == online.Lease ||
+                    slot.HasPendingPresenceGuestRelease || slot.PresenceRide?.Lease == online.Lease ||
                     _pushedAssignments.TryGetValue(configured.Seat, out var assigned) && assigned.LeaseId == online.Lease)
                     return;
                 if (!await LeaveIdleForRoleWindowAsync(slot.Selection, profile, online.CommandId, online.Lease, Current, ct)
                     .ConfigureAwait(false)) return;
             }
-            else if (slot?.GuestRelease is { Closed: false }) return;
+            else if (slot?.HasPendingPresenceGuestRelease == true) return;
 
             if (!Current() || !HasRoleImage(configured)) return;
             var now = _clock.GetLocalNow();
             if (role == LocalRole.Main && ReadSlot(configured)?.PresenceRide is { } hosted &&
                 hosted.StartedAt.ToOffset(now.Offset).DateTime >= window.CurrentHostPhaseStart(now.DateTime) &&
-                HasCompletedHostedRide(configured, hosted.CompletedOnlineCommand)) return;
+                (HasCompletedHostedRide(configured, hosted.CompletedOnlineCommand) ||
+                 _rideRules is ICoopMainRoleWindowSource source && source.HoldRoleWindowAfterRide(this, configured, hosted))) return;
 
             if (_roleWindowRetries.TryGetValue(configured.Seat, out var retry) &&
                 retry.Window == window && retry.Role == role && retry.RetryAt > now) return;

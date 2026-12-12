@@ -82,15 +82,15 @@
                     <!-- ══════════ 主体：左模块库 | 中画布 | 右属性 ══════════ -->
                     <Grid Grid.Row="1" Margin="24,0,24,0">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="232" />
-                            <ColumnDefinition Width="12" />
+                            <ColumnDefinition x:Name="LibraryColumn" Width="232" />
+                            <ColumnDefinition x:Name="LibraryGap" Width="12" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="12" />
                             <ColumnDefinition Width="290" />
                         </Grid.ColumnDefinitions>
 
                         <!-- 左：模块库（类别卡片） -->
-                        <Border Grid.Column="0" Style="{StaticResource GlassPanel}" Padding="12,10">
+                        <Border x:Name="LibraryArea" Grid.Column="0" Style="{StaticResource GlassPanel}" Padding="12,10">
                             <Grid>
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto" />
@@ -221,7 +221,7 @@
                                     <Button Style="{StaticResource GhostButton}" Margin="8,0,0,0" Padding="12,8"
                                             Content="自动排列" ToolTip="按连线从上到下排列节点，独立流程分开摆放"
                                             Click="ArrangeDiagram_Click" />
-                                     <Button Style="{StaticResource GhostButton}" Margin="8,0,0,0" Padding="12,8"
+                                     <Button x:Name="WorkTreeButton" Style="{StaticResource GhostButton}" Margin="8,0,0,0" Padding="12,8"
                                              Content="工作树" ToolTip="选择整棵工作树、填写备注或预览删除"
                                              Click="ShowTreeTools_Click" />
                                 </StackPanel>
@@ -337,7 +337,7 @@
                             </Button>
                         </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal">
-                            <Button Style="{StaticResource GhostButton}" Padding="16,9" Click="DeleteFlow_Click"><TextBlock Text="删除流程" FontSize="12" /></Button>
+                            <Button x:Name="DeleteFlowButton" Style="{StaticResource GhostButton}" Padding="16,9" Click="DeleteFlow_Click"><TextBlock Text="删除流程" FontSize="12" /></Button>
                             <Button x:Name="RunNowButton" Style="{StaticResource GhostButton}" Padding="16,9" Margin="10,0,0,0" Click="RunNow_Click"><TextBlock Text="立即运行" FontSize="12" /></Button>
                             <Button Style="{StaticResource PrimaryButton}" Padding="24,9" Margin="10,0,0,0" Click="Save_Click"><TextBlock Text="保存" FontSize="12.5" FontWeight="SemiBold" /></Button>
                         </StackPanel>

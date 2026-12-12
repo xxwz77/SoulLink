@@ -12,7 +12,7 @@ using SoulLink.Services;
 
 namespace SoulLink.MoraVerify;
 
-internal static class MiyousheHttpCheck
+internal static partial class MiyousheHttpCheck
 {
     private const string AccountName = "official-data-fixture";
     private const string FixtureToken = "official-data-web-fixture";
@@ -48,7 +48,8 @@ internal static class MiyousheHttpCheck
                     null, null, null, null, "{}", "ys_ledger/monthInfo", 1));
                 await MiyousheCredentialStore.SaveAsync(AccountName, region, new MiyousheCredential
                 {
-                    AccountId = "fixture-" + region, CookieToken = "offline-fixture",
+                    AccountId = region == "cn" ? FixtureUid : "fixture-os", CookieToken = "offline-fixture",
+                    SToken = region == "cn" ? "v2_offline" : "", Mid = region == "cn" ? "test-mid" : "",
                     DeviceId = Guid.NewGuid().ToString("N")
                 });
             }
@@ -56,6 +57,9 @@ internal static class MiyousheHttpCheck
             await CheckRoutingAsync(http, modules);
             await CheckRegionDataAsync(http);
             await CheckBatchesAsync(http, sign);
+            await CheckConfirmationAsync(http);
+            await CheckCommunityAsync();
+            await CheckCommunityQrAsync();
             CheckCloudRoutes(config);
             Console.WriteLine("PASS: 官方数据实际回环 HTTP、双区服门禁与角色/札记/登录/日历、签到设置、后台批次和转发权限");
             return 0;
@@ -142,7 +146,11 @@ internal static class MiyousheHttpCheck
     private static async Task CheckBatchesAsync(HttpClient http, SignReply sign)
     {
         const string route = "/api/miyoushe/sign/run";
-        var payload = new { account = AccountName, region = "cn", background = true };
+        var settings = await GetAsync(http, "/api/miyoushe/sign/settings?user=" + AccountName + "&region=cn");
+        await PostAsync(http, route, new { account = AccountName, region = "cn", background = true }, 409);
+        var payload = new { account = AccountName, region = "cn", background = true,
+            loginRevision = settings["loginRevision"]!.GetValue<string>(), forumId = settings["forumId"]!.GetValue<string>(),
+            signProjects = new[] { "hkrpg_cn@cn", "share@cn" } };
         var first = await PostAsync(http, route, payload);
         string id = first["batchId"]!.GetValue<string>();
         Require(first["accepted"]!.GetValue<bool>() && Guid.TryParseExact(id, "N", out _), "手动接口立即返回批次");
@@ -164,8 +172,8 @@ internal static class MiyousheHttpCheck
                 if (rows.Count == 0) { await Task.Delay(25); continue; }
                 Require(rows.All(row => row!["BatchId"]!.GetValue<string>() == id) &&
                     rows.Any(row => row!["TaskId"]!.GetValue<string>() == "hkrpg_cn@cn" && row["State"]!.GetValue<string>() == "success") &&
-                    rows.Any(row => row!["TaskId"]!.GetValue<string>() == "share@cn" && row["State"]!.GetValue<string>() == "skipped"),
-                    "终态一次提交，游戏签到和分享结果真实，分享配置没有触发外部请求");
+                    rows.Any(row => row!["TaskId"]!.GetValue<string>() == "share@cn" && row["State"]!.GetValue<string>() == "unverified")
+                    && sign.ShareReads == 1, "终态一次提交，获取分享配置不能判定为已完成分享");
                 return;
             }
             throw new InvalidOperationException("隔离签到批次无终态");
@@ -252,6 +260,7 @@ internal static class MiyousheHttpCheck
         internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int Count;
+        internal int ShareReads;
 
         public async Task<MiyousheTaskExecution> GameAsync(string batch, string account, MiyousheCredential credential,
             MiyousheGameProfile game, string date, CancellationToken ct)
@@ -267,16 +276,21 @@ internal static class MiyousheHttpCheck
             MiyousheCommunityProfile task, IReadOnlyList<string> forums, int maxRetries, int baseBackoff,
             Func<int, Task> delay, CancellationToken ct)
         {
-            using var http = new HttpClient(new NeverRequest());
+            using var http = new HttpClient(new FixtureHandler((request, _) =>
+            {
+                string path = request.RequestUri!.PathAndQuery;
+                if (path == MissionUrl) return Missions(61, 0);
+                if (path.StartsWith(PostUrl, StringComparison.Ordinal)) return Posts();
+                if (path == "/apihub/api/getShareConf?entity_id=11&entity_type=1")
+                {
+                    Interlocked.Increment(ref ShareReads);
+                    return Reply(new { });
+                }
+                throw new InvalidOperationException("非预期酒馆操作");
+            }));
             return await new MiyousheTaskClient(http, task.Region)
                 .CommunityAsync(batch, account, credential, task, forums, maxRetries, baseBackoff, delay, ct);
         }
-    }
-
-    private sealed class NeverRequest : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
-            => throw new InvalidOperationException("未验证的分享配置不能发送请求");
     }
 
     // The fixture exercises the production module lookup without signing in to an online service.
@@ -302,7 +316,7 @@ internal static class MiyousheHttpCheck
             var module = new ActiveModule(region == "cn" ? MiyousheModules.DomesticId : MiyousheModules.OverseasId);
             var definition = NewPluginObject("Definition", module.Id, module.Id, null);
             var slot = NewPluginObject("PluginSlot", definition);
-            var bundle = NewPluginObject("Bundle", null, null, module, null, null);
+            var bundle = NewPluginObject("Bundle", null, null, module, null, null, null);
             var active = NewPluginObject("ActivePlugin", bundle, _session);
             slot.GetType().GetField("active", PrivateInstance)!.SetValue(slot, active);
             _slots.Add(module.Id, slot);

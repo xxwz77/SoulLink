@@ -22,7 +22,7 @@
             <Button x:Name="RefreshButton" DockPanel.Dock="Right" Content="刷新" Style="{StaticResource GhostButton}"
                     VerticalAlignment="Center" Click="Refresh_Click" />
             <StackPanel>
-                <TextBlock Text="会话授信" FontSize="34" FontWeight="SemiBold" />
+                <TextBlock Text="会话授信" FontSize="25" FontWeight="SemiBold" />
                 <TextBlock x:Name="Status" Margin="0,4,0,0" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"
                            Foreground="{DynamicResource TextSecondary}" Visibility="Collapsed" />
             </StackPanel>

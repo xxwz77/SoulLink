@@ -46,6 +46,17 @@ namespace SoulLink.Models
     /// <summary>所有触点与 OUT 的唯一目录。旧 Trig 别名指向同一数据源，不产生重复菜单。</summary>
     public static class FlowNodeCatalog
     {
+        internal const string MainPlanPrefix = "coop-main-online-";
+        internal const string AlternatePlanPrefix = "coop-alt-online-";
+        internal static bool PlanOnly(FlowNodeType type) => type is FlowNodeType.CondBgiTaskCompleted
+            or FlowNodeType.CondCoopLogAfterBulk or FlowNodeType.CondCoopHostFinished or FlowNodeType.CondCoopHostFailed
+            or FlowNodeType.ActCoopFinish;
+
+        internal static bool BoundPlan(AutomationFlow flow) =>
+            flow.Id.StartsWith(MainPlanPrefix, StringComparison.Ordinal) ||
+            flow.Id.StartsWith(AlternatePlanPrefix, StringComparison.Ordinal) ||
+            flow.Nodes.Any(n => PlanOnly(n.Type) || n.Params?.ContainsKey("coopJoinWhen") == true || n.Params?.ContainsKey("coopRequeue") == true);
+
         public const string BgiQueueHint = "茶包版切换任务时保持 BGI 运行。此方式会干扰茶包助手运行。联机前等待时请勿使用。";
         internal const string LaunchModeKey = "launchMode";
         internal const string LaunchModeChildProcess = "ChildProcess";
@@ -135,6 +146,7 @@ namespace SoulLink.Models
             D(FlowNodeType.CondBgiTaskCompleted,FlowNodeKind.Condition,"确认本次 BetterGI 任务完成","等待刚启动的配置组或一条龙正常结束","\uE8B7");
             D(FlowNodeType.CondCoopLogAfterBulk,FlowNodeKind.Condition,"批发完成后的日志","匹配单人狗粮批发确认完成后新出现的日志","\uE8A5",P("pattern","匹配内容"));
             D(FlowNodeType.CondCoopHostFinished,FlowNodeKind.Condition,"确认本车联机完成","等待本轮大号正常跑完联机狗粮并确认下线","\uE8B7");
+            D(FlowNodeType.CondCoopHostFailed,FlowNodeKind.Condition,"确认本车炸车","等待本轮大号车次的炸车结果及下线确认","\uE7BA");
             D(FlowNodeType.CondGenshinRunning,FlowNodeKind.Condition,"原神是否运行","按目标账号会话检查 YuanShen.exe","\uE7FC",P("expect","期望在运行","true",FlowParamKind.Bool));
             D(FlowNodeType.CondTimeRange,FlowNodeKind.Condition,"时间段","本地时间在范围内，支持跨零点；端点包含","\uE823",P("from","开始（HH:mm）","00:00"),P("to","结束（HH:mm）","23:59"));
             D(FlowNodeType.CondLogContains,FlowNodeKind.Condition,"日志包含","按每条日志的真实时间戳判断时间窗","\uE8A5",
@@ -204,7 +216,7 @@ namespace SoulLink.Models
             D(FlowNodeType.ActCoopWaitRoomOffline,FlowNodeKind.Action,"下线联机狗粮小号","让所选小号退出候车，已发车的席位继续占位",
                 "\uE711",P("role","候车小号","",FlowParamKind.Select,"按目标 Windows 账号匹配已绑定的小号",false,
                     "自动匹配唯一小号|"));
-            D(FlowNodeType.ActCoopFinish,FlowNodeKind.Action,"完成本轮","本轮走 B 线且无需启动其它任务","\uE73E");
+            D(FlowNodeType.ActCoopFinish,FlowNodeKind.Action,"完成本轮","结束当前联机安排，无需启动后续任务","\uE73E");
             D(FlowNodeType.ActDelay,FlowNodeKind.Action,"等待","条件满足后开始等待，到时继续；条件中断则重新计时","\uE916",P("seconds","秒数","10",FlowParamKind.Number));
             // ★★ 3.2.8：录制回放执行器 ★★
             //   用户需求：「在自动化里增加两个执行器，一个是截图（触发即截图），

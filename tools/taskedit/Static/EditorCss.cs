@@ -59,20 +59,74 @@ button:focus-visible, summary:focus-visible {
 .icon-btn { font-size: 21px; line-height: 1; }
 #themeBtn { min-width: 32px; min-height: 32px; font-size: 15px; }
 .canvas { width: 100%; }
+html[data-embedded] {
+  --inset: clamp(14px, 3vw, 36px);
+  --surface: linear-gradient(150deg, #ffffff0f, transparent 47%), var(--glass-card, var(--panel));
+  --rim: var(--glass-rim, var(--line));
+}
+html[data-embedded] body { background: transparent; }
+html[data-embedded] :is(.canvas,.dragon-order,.dragon-config,.group-library,.group-inspector,.pick-template-list) {
+  scrollbar-color: var(--line2) transparent;
+  scrollbar-width: thin;
+}
+html[data-embedded][data-motion="off"] *,
+html[data-embedded][data-motion="off"] *::before,
+html[data-embedded][data-motion="off"] *::after { transition: none; animation: none; }
 html[data-embedded] :is(.editor-brand, .editor-overview, #themeBtn, #accountLabel) { display: none; }
 html[data-embedded] .top {
   display: flex;
   flex-wrap: nowrap;
   gap: 8px;
-  min-height: 48px;
-  padding: 0 clamp(14px, 3vw, 36px);
-  background: var(--bg);
+  min-height: 0;
+  margin-inline: var(--inset);
+  padding: 5px 8px;
+  border: 1px solid var(--rim);
+  border-radius: 17px;
+  background: var(--surface);
+  box-shadow: var(--glass-shadow);
 }
 html[data-embedded] .top-tools { margin-inline-start: auto; }
-html[data-embedded] .top .tabs { gap: clamp(4px, 2vw, 15px); padding: 0; border: 0; background: transparent; }
-html[data-embedded] .top .tab { padding: 5px 3px; min-height: 40px; border-radius: 0; border-bottom: 2px solid transparent; }
-html[data-embedded] .top .tab.on { background: transparent; border-bottom-color: var(--acc); }
-html[data-embedded] .canvas { padding-inline: clamp(14px, 3vw, 36px); }
+html[data-embedded] .top .tabs { gap: 4px; padding: 0; border: 0; background: transparent; }
+html[data-embedded] .top .tab { padding-inline: clamp(5px, 1.4vw, 13px); border-radius: 11px; }
+html[data-embedded] .top .tab.on { box-shadow: inset 0 1px 1px #fff4, 0 1px 4px #10172d18; }
+html[data-embedded] .canvas { padding-inline: var(--inset); }
+html[data-embedded] :is(.dragon-toolbar,.dragon-order,.dragon-config,.group-library,.group-inspector,.group-workspace,.pick-layout > .card) {
+  background: var(--surface);
+  border: 1px solid var(--rim);
+  border-radius: 20px;
+  box-shadow: var(--glass-shadow);
+  padding: clamp(10px, 1.2vw, 16px);
+}
+html[data-embedded] .dragon-toolbar { padding-block: 9px; border-radius: 17px; }
+html[data-embedded] :is(.task-row,.group-task,.card) { border-radius: 14px; }
+html[data-embedded] .pick-layout > .card { padding: 0; }
+html[data-embedded] :is(.task-row:not([aria-selected="true"],.marked),.group-task) { background: var(--glass-chrome,var(--panel)); }
+html[data-embedded] :is(.btn,select,input[type=text],input[type=search],input[type=number]) { border-radius: 11px; }
+html[data-embedded] .editor-footer {
+  margin-inline: var(--inset);
+  margin-bottom: max(10px, env(safe-area-inset-bottom));
+  padding: 8px 12px;
+  border: 1px solid var(--rim);
+  border-radius: 17px;
+  box-shadow: var(--glass-shadow);
+  background: var(--glass-chrome,var(--panel));
+}
+html[data-embedded] :is(.menu,.modal) { background: var(--glass-control,var(--panel)); border-color: var(--rim); }
+@media (max-width: 840px) {
+  html[data-embedded] .group-workspace { padding: 8px; }
+}
+@media (max-width: 500px) {
+  html[data-embedded] .dragon-profile h2 { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+  html[data-embedded] .dragon-profile select { flex-basis: 3rem; }
+  html[data-embedded] .dragon-profile .btn { padding-inline: 6px; }
+  html[data-embedded] .dragon-runtime { flex: 1; justify-content: space-between; }
+  html[data-embedded] .group-task-icon { display: none; }
+}
+@media (max-height: 540px) {
+  html[data-embedded] .dragon-editor .dragon-layout { flex: 1 0 170px; }
+  html[data-embedded] .dragon-order, html[data-embedded] .dragon-config { overscroll-behavior: auto; }
+  html[data-embedded] .editor-footer { margin-bottom: 3px; padding-block: 3px; }
+}
 .editor-footer {
   display: flex;
   align-items: center;

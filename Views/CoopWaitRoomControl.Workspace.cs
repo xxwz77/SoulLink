@@ -588,6 +588,18 @@ internal sealed partial class CoopWaitRoomControl
             : "狗粮排程暂不可用。";
         _mainRoleWindow.SetSeat(key, account, standbyGroup);
         bool usesRoleWindow = key is { } mainKey && account != null && _launchSettings.RoleWindow(mainKey, account.Id) != null;
+        if (usesRoleWindow && !BindingConflict && selection is { } current && _getAccess() is CoopPresenceAccess active)
+        {
+            try
+            {
+                if (active.StoppedUntilNextStart(current) is { } start)
+                    _planHint.Text = $"本轮自动上线已暂停。下次 {start:HH:mm:ss} 恢复排程，期间可手动上线。";
+            }
+            catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException or System.Text.Json.JsonException or System.IO.InvalidDataException)
+            {
+                _planHint.Text = "无法读取手动下线记录，已暂停自动上线。请检查数据目录。";
+            }
+        }
         _schedule.SetSeat(usesRoleWindow ? null : key, account, soloGroup);
         _manualHostTask.SetSeat(key, account);
         _alternateSchedule.SetSeat(alternateAccess, alternate);

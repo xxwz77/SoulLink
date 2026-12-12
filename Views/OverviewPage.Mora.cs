@@ -34,10 +34,11 @@ public partial class OverviewPage
 
     private void OnMoraLedgerRefreshed(string account, string role)
     {
-        if (Dispatcher.HasShutdownStarted) return;
+        int generation = _refresh.Generation;
+        if (!_refresh.Focused || Dispatcher.HasShutdownStarted) return;
         Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
         {
-            if (_refresh == null || !IsVisible) return;
+            if (!_refresh.Focused || generation != _refresh.Generation || !IsVisible) return;
             var keys = MoraAccounts(GetOverviewAccounts(App.Config));
             if (keys.Any(key => string.Equals(key.Account, account, StringComparison.OrdinalIgnoreCase) &&
                 (key.Role.Length == 0 || key.Role == role)))
@@ -87,7 +88,7 @@ public partial class OverviewPage
                 {
                     _moraCompositions = compositions;
                     _moraTotalsDay = day;
-                    if (_refresh != null && IsVisible) UpdateAccountRows(accounts, day);
+                    if (_refresh.Visible && IsVisible) UpdateAccountRows(accounts, day);
                 }
                 if (IsMoraCompositionOpen) RenderMoraComposition(readFinished: true);
                 return _moraLastReadSucceeded;
@@ -100,6 +101,7 @@ public partial class OverviewPage
     {
         if (!RefreshButton.IsEnabled) return;
         OverviewTrustEntries.Refresh();
+        RefreshOverviewHistory(GetOverviewAccounts(App.Config), force: true);
         RefreshButton.IsEnabled = false;
         if (_moraDetailsRefresh is not { IsCompleted: false }) _moraDetailsStatus = "";
         ShowMoraRefreshStatus("正在刷新会话状态与札记今日获得…");
@@ -139,7 +141,7 @@ public partial class OverviewPage
             if (detailTargets.Length > 0 && _moraDetailsRefresh is not { IsCompleted: false })
                 _moraDetailsRefresh = SyncMoraDetailsAsync(config, detailTargets);
             if (!await sessionRefresh) ShowMoraRefreshStatus(status + " · 会话状态刷新失败");
-            if (_refresh != null && IsVisible) RefreshOverview();
+            if (_refresh.Visible && IsVisible) RefreshOverview();
         }
         catch (Exception ex)
         {
@@ -239,6 +241,7 @@ public partial class OverviewPage
 
     private void UpdateMoraRefreshStatus()
     {
+        if (!_refresh.Visible) return;
         MoraRefreshStatus.Text = _moraDetailsStatus.Length == 0
             ? _moraSummaryStatus : _moraSummaryStatus + " · " + _moraDetailsStatus;
         MoraRefreshStatus.Visibility = Visibility.Visible;

@@ -10,7 +10,7 @@ namespace SoulLink.Services;
 
 internal static class CoopAlternateOnlinePlan
 {
-    private const string Prefix = "coop-alt-online-";
+    private const string Prefix = FlowNodeCatalog.AlternatePlanPrefix;
     private const string Schedule = "coop-alt-schedule";
     internal const string Join = "coop-alt-join";
 
@@ -20,7 +20,7 @@ internal static class CoopAlternateOnlinePlan
     internal static bool IsGenerated(AutomationFlow flow) => flow.Id.StartsWith(Prefix, StringComparison.Ordinal);
 
     internal static AutomationFlow? Find(CoopSelection selection) =>
-        FlowRunner.SnapshotScheduleFlows(App.Config, []).SingleOrDefault(flow => flow.Id == Id(selection));
+        FlowRunner.FindSavedFlow(App.Config, Id(selection));
 
     internal sealed record LegacySchedule(CoopAlternateScheduleSettings Settings, Guid Command, DateTime? AttemptedAt);
 

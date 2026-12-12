@@ -1,0 +1,264 @@
+using SoulLink.CoopDogfood.Native;
+using SoulLink.Services;
+using SoulLink.Views;
+
+string temporary = Directory.CreateTempSubdirectory("SoulLink-CoopManualStop-").FullName;
+try
+{
+    DateTime day = new(2026, 12, 12);
+    var clock = new TestClock(day.AddHours(5).AddMinutes(20));
+    var seat = new CoopSelection(Guid.NewGuid(), CoopPresenceAccess.RoomId, LocalRole.Main);
+    var rules = new TestRules { Window = new(new(5, 20), new(11, 0), Guid.NewGuid()) };
+    Check(!rules.Window.AllowsJoin(day.AddHours(18), guestConfirmed: false, stopped: true, manual: true),
+        "manual join skips the automatic stop but still requires the configured standby phase");
+    var access = new CoopPresenceAccess(temporary, clock, seat, rules);
+    await access.Scan();
+    Check(access.Writes.SequenceEqual([LocalRole.Alternate]), "05:20 automatically joins as standby");
+    clock.Now = day.AddHours(11);
+    await access.Scan();
+    Check(access.Writes.SequenceEqual([LocalRole.Alternate, LocalRole.Main]), "11:00 automatically switches to host");
+
+    clock.Now = day.AddHours(17);
+    access.DropLease();
+    await access.Scan();
+    Check(access.Writes.Count == 3 && access.Writes[^1] == LocalRole.Main, "an ordinary lease loss still retries");
+    clock.Now = day.AddHours(18).AddMinutes(40);
+    var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var leaving = access.ManualStopBoundaryAsync(entered, finish.Task);
+    await entered.Task;
+    var queued = access.JoinScheduledOnlineAsync(seat, Guid.NewGuid(), () => true, default);
+    Check(!queued.IsCompleted, "an automatic join waits behind the manual stop");
+    await access.Scan();
+    finish.SetResult();
+    await leaving;
+    Check(await queued == CoopWriteOutcome.Rejected && access.Writes.Count == 3,
+        "an already queued automatic join observes the manual stop after releasing the lock");
+    await access.Scan();
+    Check(access.Writes.Count == 3 && access.Preparations == 3, "18:40 offline suppresses local preparation and rejoin");
+
+    access = new CoopPresenceAccess(temporary, clock, seat, rules);
+    clock.Now = day.AddDays(1).AddHours(1);
+    await access.Scan();
+    Check(access.Writes.Count == 0 && access.Preparations == 0, "restart and midnight preserve the same stopped cycle");
+    Check(await access.JoinOnlineAsync(seat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Confirmed &&
+        access.Writes.SequenceEqual([LocalRole.Main]), "user can explicitly rejoin while the cycle is stopped");
+    access.DropLease();
+    await access.Scan();
+    Check(access.Writes.Count == 1, "manual join does not clear the automatic stop");
+
+    clock.Now = day.AddDays(1).AddHours(5).AddMinutes(20);
+    await access.Scan();
+    Check(access.Writes.SequenceEqual([LocalRole.Main, LocalRole.Alternate]), "next cycle automatically joins at 05:20");
+    clock.Now = day.AddDays(1).AddHours(11);
+    await access.Scan();
+    Check(access.Writes[^1] == LocalRole.Main && access.Writes.Count == 3, "next cycle still switches to host");
+
+    rules.HoldAfterRide = true;
+    access.DropLeaseAfterRide(clock.Now);
+    await access.Scan();
+    Check(access.Writes.Count == 3, "an existing post-ride hold remains in force");
+    rules.HoldAfterRide = false;
+
+    var standbySeat = seat with { Seat = Guid.NewGuid() };
+    var restarted = new CoopPresenceAccess(temporary, clock, standbySeat, rules);
+    restarted.RestoreRejectedStandbyWithPendingRelease(canceled: false);
+    Check(restarted.CurrentLeaseRole(standbySeat).Role == LocalRole.Alternate,
+        "restart keeps the prior standby role until its persisted release can be settled");
+    await restarted.Scan();
+    Check(restarted.Writes.Count == 0, "pending release still blocks switching role");
+    restarted.RestoreRejectedStandbyWithPendingRelease(canceled: true);
+    clock.Now = day.AddDays(2).AddHours(5).AddMinutes(20);
+    await restarted.Scan();
+    Check(restarted.Writes.SequenceEqual([LocalRole.Alternate]),
+        "a canceled historical release cannot block the following standby phase");
+
+    var otherSeat = seat with { Seat = Guid.NewGuid() };
+    var other = new CoopPresenceAccess(temporary, clock, otherSeat, new TestRules());
+    Check(await other.JoinScheduledOnlineAsync(otherSeat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Confirmed,
+        "an ordinary scheduled tree without a main role window can still join");
+    var alternateSeat = otherSeat with { Seat = Guid.NewGuid(), Role = LocalRole.Alternate };
+    var alternate = new CoopPresenceAccess(temporary, clock, alternateSeat, new TestRules());
+    alternate.ManuallyStoppedAlternateDay = DateOnly.FromDateTime(clock.Now);
+    Check(await alternate.JoinScheduledOnlineAsync(alternateSeat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Rejected &&
+        await alternate.JoinOnlineAsync(alternateSeat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Confirmed,
+        "a stopped alternate rejects a stale automatic join and keeps explicit manual join");
+    alternate.DropLease();
+    clock.Now = clock.Now.AddDays(1);
+    Check(await alternate.JoinScheduledOnlineAsync(alternateSeat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Confirmed,
+        "the alternate's next schedule can dispatch");
+    Console.WriteLine("PASS: main role manual stop, restart, concurrent join, next cycle, manual join and normal lease retry.");
+}
+finally { Directory.Delete(temporary, recursive: true); }
+
+static void Check(bool condition, string explanation)
+{
+    if (!condition) throw new InvalidOperationException(explanation);
+}
+
+internal sealed class TestClock(DateTime now) : TimeProvider
+{
+    internal DateTime Now = now;
+    public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc;
+    public override DateTimeOffset GetUtcNow() => new(Now, TimeSpan.Zero);
+}
+
+internal sealed class TestRules : ICoopMainRoleWindowSource
+{
+    internal CoopMainRoleWindow? Window { get; init; }
+    internal bool HoldAfterRide;
+    private DateOnly? _confirmed;
+    public CoopMainRoleWindow? RoleWindow(CoopMainOnlineKey key, string accountId) => Window;
+    public bool GuestCycleConfirmed(CoopMainOnlineKey key, string accountId, CoopMainRoleWindow window, DateOnly cycle) => _confirmed == cycle;
+    public void ConfirmGuestCycle(CoopMainOnlineKey key, string accountId, CoopMainRoleWindow window, DateOnly cycle) => _confirmed = cycle;
+    public bool HoldRoleWindowAfterRide(CoopPresenceAccess access, CoopSelection selection, CoopPresenceRide ride) => HoldAfterRide;
+}
+
+namespace SoulLink.CoopDogfood.Native
+{
+    internal enum LocalRole { Main, Alternate }
+    internal enum CoopWriteOutcome { Rejected, Confirmed, Pending, Unknown, Denied, RoleMismatch }
+    internal sealed record CoopSelection(Guid Seat, Guid Room, LocalRole Role);
+}
+
+namespace SoulLink.Services
+{
+    internal sealed record CoopMainOnlineKey(string FlowId)
+    {
+        internal static bool TryFrom(CoopSelection selection, out CoopMainOnlineKey key)
+        {
+            key = new(selection.Seat.ToString("N"));
+            return selection.Role == LocalRole.Main;
+        }
+    }
+    internal sealed record CoopRideMember;
+    internal sealed record BgiCoopSeatEvidence;
+    internal static class App
+    {
+        internal static bool IsCoopClient => false;
+        internal static bool CoopClientAuthorized => false;
+    }
+    internal static class RemoteLink
+    {
+        internal static (bool SignedIn, bool Unused) State => (true, false);
+    }
+    internal static class ApplicationLog
+    {
+        internal static void Write(string category, string message) => throw new InvalidOperationException(message);
+    }
+    internal static class CoopModuleActivity
+    {
+        internal static void Write(string account, Guid seat, string action, string status) { }
+    }
+}
+
+namespace SoulLink.Views
+{
+    internal sealed record CoopAlternateScheduleSettings;
+    internal sealed record CoopPresenceRide(Guid Lease, DateTimeOffset StartedAt, Guid CompletedOnlineCommand);
+
+    internal sealed partial class CoopPresenceAccess : ICoopScheduledSessionRules
+    {
+        private sealed record Profile(Guid Seat, string LocalAccountId, bool Main, string GroupName, string StandbyGroupName);
+        private sealed record Online(CoopWriteOutcome Status, Guid CommandId, Guid Lease);
+        private sealed record Release(bool Closed);
+        private sealed record Slot(CoopSelection Selection, Online Online, bool Canceled = false, Release? GuestRelease = null,
+            CoopPresenceRide? PresenceRide = null)
+        {
+            internal bool HasPendingPresenceGuestRelease => !Canceled && Selection.Role == LocalRole.Alternate &&
+                GuestRelease is { Closed: false } && PresenceRide != null;
+        }
+        private sealed record Assignment(Guid LeaseId);
+        private readonly Dictionary<Guid, Assignment> _pushedAssignments = [];
+        private readonly SemaphoreSlim _roleGate = new(1);
+        private readonly SemaphoreSlim _writeGate = new(1);
+        private readonly TestClock _clock;
+        private readonly TestRules _rideRules;
+        private readonly Profile _profile;
+        private readonly FixtureHost Host;
+        private Slot? _slot;
+
+        internal static readonly Guid RoomId = Guid.NewGuid();
+        internal List<LocalRole> Writes { get; } = [];
+        internal int Preparations { get; private set; }
+        internal DateOnly? ManuallyStoppedAlternateDay { get; set; }
+        private ICoopScheduledSessionRules ScheduledSessionRules => this;
+
+        internal CoopPresenceAccess(string root, TestClock clock, CoopSelection selection, TestRules rules)
+        {
+            _clock = clock;
+            _rideRules = rules;
+            _profile = new(selection.Seat, "synthetic", selection.Role == LocalRole.Main, "host", rules.Window != null ? "guest" : "");
+            _mainRoleManualStops = new(root);
+            Host = new(this);
+        }
+
+        internal Task Scan() => MaintainMainRoleWindowAsync(Seat(_profile).Selection, default);
+        internal void DropLease() => _slot = null;
+        internal void DropLeaseAfterRide(DateTime started) => _slot = new(Seat(_profile).Selection,
+            new(CoopWriteOutcome.Rejected, Guid.NewGuid(), Guid.Empty),
+            PresenceRide: new(Guid.NewGuid(), new DateTimeOffset(started, TimeSpan.Zero), Guid.NewGuid()));
+        internal void RestoreRejectedStandbyWithPendingRelease(bool canceled) => _slot = new(Seat(_profile, LocalRole.Alternate).Selection,
+            new(CoopWriteOutcome.Rejected, Guid.NewGuid(), Guid.Empty), Canceled: canceled, GuestRelease: new(false),
+            PresenceRide: new(Guid.NewGuid(), _clock.GetUtcNow(), Guid.Empty));
+
+        internal async Task ManualStopBoundaryAsync(TaskCompletionSource entered, Task finish)
+        {
+            await _roleGate.WaitAsync();
+            try
+            {
+                if (!RecordMainRoleManualStop(_profile)) throw new InvalidOperationException("Missing role window");
+                entered.SetResult();
+                await finish;
+                DropLease();
+            }
+            finally { _roleGate.Release(); }
+        }
+
+        private Profile? Find(CoopSelection selection) => selection.Seat == _profile.Seat ? _profile : null;
+        private static (CoopSelection Selection, Profile Profile) Seat(Profile profile, LocalRole? role = null)
+            => (new(profile.Seat, RoomId, role ?? (profile.Main ? LocalRole.Main : LocalRole.Alternate)), profile);
+        private bool AlternateScheduleManuallyStopped(CoopSelection selection, Profile profile)
+            => ManuallyStoppedAlternateDay == DateOnly.FromDateTime(_clock.Now);
+        private Slot? ReadSlot(CoopSelection _) => _slot;
+        private Guid? ReadLease(CoopSelection _) => _slot?.Online is { Status: CoopWriteOutcome.Confirmed } online ? online.Lease : null;
+        private SemaphoreSlim RoleGate(CoopSelection _) => _roleGate;
+        private SemaphoreSlim WriteGate(CoopSelection _) => _writeGate;
+        private static bool HasUniqueSessionBinding(CoopSelection _) => true;
+        private static bool HasRoleImage(CoopSelection _) => true;
+        private static bool HasLaunchProfile(Profile _, LocalRole role) => true;
+        private static bool HasCompletedHostedRide(CoopSelection _, Guid command) => false;
+
+        private Task<HttpResponseMessage> SendAsync(Profile profile, string action, Guid command, Guid? lease, CancellationToken ct,
+            LocalRole effectiveRole = LocalRole.Main)
+        {
+            if (action != "idle-offline") throw new InvalidOperationException("Unexpected HTTP request");
+            DropLease();
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK));
+        }
+
+        public Task<int?> PrepareScheduledSessionAsync(string accountId, Guid seat, Func<bool> current, CancellationToken ct)
+        {
+            if (!current()) return Task.FromResult<int?>(null);
+            Preparations++;
+            return Task.FromResult<int?>(1);
+        }
+
+        private sealed class FixtureHost(CoopPresenceAccess access)
+        {
+            internal (CoopWriteOutcome Online, Guid CommandId) Read(CoopSelection _)
+                => (access._slot?.Online.Status ?? CoopWriteOutcome.Rejected, access._slot?.Online.CommandId ?? Guid.Empty);
+            internal Task<CoopWriteOutcome> ReconcileOnlineAsync(CoopSelection selection, Func<bool> authorize, CancellationToken ct)
+                => Task.FromResult(Read(selection).Online);
+            internal Task<CoopWriteOutcome> ReconcileOnlineAsync(CoopSelection selection, Guid command, Func<bool> authorize, CancellationToken ct)
+                => ReconcileOnlineAsync(selection, authorize, ct);
+            internal Task<CoopWriteOutcome> SetOnlineAsync(CoopSelection selection, Guid command, Func<bool> authorize, CancellationToken ct)
+            {
+                if (!authorize()) return Task.FromResult(CoopWriteOutcome.Rejected);
+                access.Writes.Add(selection.Role);
+                access._slot = new(selection, new(CoopWriteOutcome.Confirmed, command, Guid.NewGuid()));
+                return Task.FromResult(CoopWriteOutcome.Confirmed);
+            }
+        }
+    }
+}

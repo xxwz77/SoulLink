@@ -299,6 +299,7 @@ internal sealed partial class CoopWaitRoomControl
     {
         "group-completed" => "配置组已完成",
         "group-failed" => "配置组执行失败",
+        "host-offline" => "房主离线或中断，本车已取消，小号停止申请",
         "placeholder-timeout" => "小号占位超时，记为房主炸车",
         "script-failed" => "脚本执行失败",
         "explicit-player-failure" => "已核实成员导致本车失败",

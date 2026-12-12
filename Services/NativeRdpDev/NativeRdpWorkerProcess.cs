@@ -34,6 +34,7 @@ internal sealed partial class NativeRdpWorkerProcess : IAsyncDisposable
     private readonly object _exitGate = new();
     private Task? _dispose;
     private int _forcedExit;
+    private int _stopRequested;
 
     private sealed record Bootstrap(Guid Attempt, int HostPid, int WorkerPid,
         EnduranceSlot Slot, string Login, string ImageName, string PackageDirectory, byte[] Nonce);
@@ -45,6 +46,7 @@ internal sealed partial class NativeRdpWorkerProcess : IAsyncDisposable
     internal Task<int> Exited { get; }
     internal SafeProcessHandle ChildHandle => _process.SafeHandle;
     internal bool WasForcedToExit => Volatile.Read(ref _forcedExit) != 0;
+    internal void MarkStopRequested() => Volatile.Write(ref _stopRequested, 1);
 
     private NativeRdpWorkerProcess(Guid attempt, string image, Process process,
         NativeRdpWorkerJob job, NativeRdpWorkerChannel channel)
@@ -257,7 +259,11 @@ internal sealed partial class NativeRdpWorkerProcess : IAsyncDisposable
         try
         {
             await _process.WaitForExitAsync().ConfigureAwait(false);
-            return _process.ExitCode;
+            int code = _process.ExitCode;
+            ApplicationLog.Write("rdp-native-startup",
+                $"stage=worker-exit host={Environment.ProcessId} pid={ProcessId} exit=0x{code:X8} stop_requested={Volatile.Read(ref _stopRequested)} stop_timeout={WasForcedToExit}",
+                Attempt.ToString("N"));
+            return code;
         }
         finally
         {

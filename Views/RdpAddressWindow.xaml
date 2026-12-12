@@ -3,17 +3,13 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="用户与 RDP 设置"
         Width="560" Height="640"
-        WindowStyle="None" AllowsTransparency="False" Background="{DynamicResource DialogSurface}"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize" ShowInTaskbar="False"
         FontFamily="{StaticResource UiFont}">
 
-    <WindowChrome.WindowChrome>
-        <WindowChrome CaptionHeight="0" ResizeBorderThickness="0" GlassFrameThickness="0" CornerRadius="0" />
-    </WindowChrome.WindowChrome>
-
     <Grid Margin="18" Effect="{DynamicResource CardShadow}">
 
-        <Border CornerRadius="20" Background="{DynamicResource DialogSurface}" BorderBrush="{DynamicResource StrokeMid}" BorderThickness="1"
+        <Border x:Name="DialogFrame" CornerRadius="20" Background="{DynamicResource DialogSurface}" BorderBrush="{DynamicResource StrokeMid}" BorderThickness="1"
                 ClipToBounds="True" Padding="24,20">
             <Grid>
                 <Grid.RowDefinitions>

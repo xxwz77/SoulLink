@@ -13,11 +13,17 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\..\Services\RunRecordStore.cs" Link="Services\RunRecordStore.cs" />
+    <Compile Include="..\..\Services\RunRecordStore.CoopGuest.cs" Link="Services\RunRecordStore.CoopGuest.cs" />
+    <Compile Include="..\..\Services\CoopModuleActivity.cs" Link="Services\CoopModuleActivity.cs" />
+    <Compile Include="CoopGuestCompletionCheck.cs" />
+    <Compile Include="..\..\Services\BgiRouteArchiveRepair.cs" Link="Services\BgiRouteArchiveRepair.cs" />
+    <Compile Include="..\..\Services\BgiPickArchiveRepair.cs" Link="Services\BgiPickArchiveRepair.cs" />
     <Compile Include="..\..\Services\RunRecordCollector.cs" Link="Services\RunRecordCollector.cs" />
     <Compile Include="..\..\Services\ApplicationLog.cs" Link="Services\ApplicationLog.cs" />
     <Compile Include="..\..\Services\BgiLogParser.cs" Link="Services\BgiLogParser.cs" />
     <Compile Include="..\..\Services\BgiLogParser.CoopSeat.cs" Link="Services\BgiLogParser.CoopSeat.cs" />
     <Compile Include="Program.cs" />
+    <Compile Include="PickInteractionCheck.cs" />
     <Compile Include="T6Scenarios.cs" />
     <Compile Include="T10Scenarios.cs" />
     <Compile Include="T35Scenarios.cs" />

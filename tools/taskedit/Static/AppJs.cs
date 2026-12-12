@@ -45,12 +45,15 @@ namespace SoulLink.TaskEdit
       if (root.hasAttribute('data-embedded')) {
         const shell = parent.document.documentElement;
         const palette = {
-          bg:'bg0', panel:'card', panel2:'card2', hover:'card-hover', line:'border',
+          bg:'bg0', panel:'card', panel2:'card2', hover:'card-hover', line:'border', line2:'border-hi',
           fg:'txt', fg2:'txt2', fg3:'txt3', acc:'accent', acc2:'violet', tag:'accent-bg', tagline:'accent-border',
-          ok:'mint', okbg:'mint-bg', err:'rose', errbg:'rose-bg'
+          ok:'mint', okbg:'mint-bg', err:'rose', errbg:'rose-bg',
+          'glass-card':'glass-card', 'glass-rim':'glass-rim', 'glass-control':'glass-control',
+          'glass-chrome':'glass-chrome', 'glass-shadow':'glass-shadow'
         };
         const sync = () => {
           root.dataset.theme = shell.dataset.theme;
+          root.dataset.motion = shell.dataset.motion;
           const styles = parent.getComputedStyle(shell);
           for (const [editor, workspace] of Object.entries(palette)) {
             root.style.setProperty('--' + editor, styles.getPropertyValue('--' + workspace));
@@ -58,12 +61,13 @@ namespace SoulLink.TaskEdit
         };
         sync();
         const observer = new MutationObserver(sync);
-        observer.observe(shell, {attributes:true, attributeFilter:['data-theme']});
+        const options = {attributes:true, attributeFilter:['data-theme','data-theme-art','data-motion','style']};
+        observer.observe(shell, options);
         window.addEventListener('pagehide', () => observer.disconnect());
         window.addEventListener('pageshow', event => {
           if (event.persisted) {
             sync();
-            observer.observe(shell, {attributes:true, attributeFilter:['data-theme']});
+            observer.observe(shell, options);
           }
         });
         return;
@@ -144,7 +148,9 @@ namespace SoulLink.TaskEdit
 
     accountUrl: function (name) {
       const page = TE.cloudPath ? TE.cloudPath + '/tasks/' : '/taskedit/';
-      return page + '?account=' + encodeURIComponent(name);
+      const standalone = !TE.cloudPath && window === window.top &&
+        new URLSearchParams(location.search).get('frame') === '1';
+      return page + (standalone ? '?frame=1&account=' : '?account=') + encodeURIComponent(name);
     },
 
     openAccounts: async function () {

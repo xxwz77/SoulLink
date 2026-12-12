@@ -32,8 +32,18 @@ public sealed class KeyboardFocusPresentation : DependencyObject
     private void OnInput(object sender, PreProcessInputEventArgs e)
     {
         var inputEvent = e.StagingItem.Input.RoutedEvent;
-        if (inputEvent == Keyboard.PreviewKeyDownEvent)
-            SetValue(FromKeyboardPropertyKey, true);
+        if (inputEvent == Keyboard.PreviewKeyDownEvent && e.StagingItem.Input is KeyEventArgs key)
+        {
+            // An adorner may remain attached after a pointer click on the focused element.
+            // Only navigation should reveal it again, never typing, modifiers or shortcuts.
+            var actual = key.Key == Key.System ? key.SystemKey : key.Key;
+            bool direction = actual is Key.Left or Key.Right or Key.Up or Key.Down
+                or Key.Home or Key.End or Key.PageUp or Key.PageDown;
+            if (actual == Key.Tab ||
+                (direction && Keyboard.FocusedElement is not (TextBoxBase or PasswordBox)) ||
+                (actual == Key.F4 && Keyboard.FocusedElement is ComboBox))
+                SetValue(FromKeyboardPropertyKey, true);
+        }
         else if (inputEvent == Mouse.PreviewMouseDownEvent || inputEvent == Stylus.PreviewStylusDownEvent ||
             inputEvent == UIElement.PreviewTouchDownEvent)
             SetValue(FromKeyboardPropertyKey, false);
@@ -47,7 +57,7 @@ public sealed class KeyboardFocusPresentation : DependencyObject
             Window or UserControl or ContextMenu => null,
             ComboBox or MenuItem => SystemParameters.FocusVisualStyleKey,
             TabItem => "TabKeyboardFocusVisual",
-            ScrollViewer or ScrollBar or FlowDocumentScrollViewer or Canvas or CustomArtworkCanvas or GridSplitter or ItemsControl
+            ScrollViewer or ScrollBar or FlowDocumentScrollViewer or Panel or CustomArtworkCanvas or GridSplitter or ItemsControl
                 => "CompactKeyboardFocusVisual",
             _ => SystemParameters.FocusVisualStyleKey
         };

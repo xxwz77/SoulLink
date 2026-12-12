@@ -165,7 +165,6 @@ public partial class ConsolePage
         UpdateOption(NativeViewModeHidden, DevGraphicsMode.Hidden, "当前画面运行时不支持本地暂停。");
         UpdateOption(NativeViewModeAuto, DevGraphicsMode.Auto, "当前画面运行时不支持自动模式。");
         UpdateOption(NativeViewModeRemotePause, DevGraphicsMode.RemotePause, "当前连接未提供远端停传能力。");
-        NativeViewModeRemotePause.Visibility = ExperimentalModule.Enabled ? Visibility.Visible : Visibility.Collapsed;
 
         void UpdateOption(MenuItem item, DevGraphicsMode mode, string? unavailable = null)
         {

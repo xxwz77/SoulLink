@@ -292,6 +292,7 @@ internal static class CloudSessionVideo
         IFrameH264Encoder? encoder = null;
         byte[]? nv12 = null;
         byte[]? previousBgra = null;
+        bool previousShared = false;
         int captureFailures = 0;
         int encodedWidth = 0, encodedHeight = 0;
         long encodedRevision = -1;
@@ -307,6 +308,7 @@ internal static class CloudSessionVideo
         try
         {
             capture = createCapture();
+            SessionRecorder.CloudReadback.SetEnabled(true);
             Volatile.Write(ref _diagnosticCapture, CaptureLabel(capture));
             var settings = SessionRecorder.CloudEncodingDefaults;
             int fps = Math.Clamp(settings.Fps, 1, 30);
@@ -351,7 +353,18 @@ internal static class CloudSessionVideo
                 }
                 nextFrame = now + Stopwatch.Frequency / fps;
 
-                byte[]? bgra = capture.CaptureBgra(out int width, out int height);
+                SharedVideoFrame.Target target = capture switch
+                {
+                    BitBltCapture => new(SharedVideoFrame.Source.DesktopWithCursor),
+#if WGC
+                    WgcCapture wgc => wgc.ShareTarget,
+#endif
+                    _ => default
+                };
+                byte[]? bgra = SessionRecorder.CloudReadback.Take(target, Stopwatch.GetTimestamp(), Stopwatch.Frequency / Math.Max(fps, 20),
+                    out int width, out int height);
+                bool shared = bgra != null;
+                bgra ??= capture.CaptureBgra(out width, out height);
                 long capturedAt = Stopwatch.GetTimestamp();
                 long captureMs = (long)Stopwatch.GetElapsedTime(now, capturedAt).TotalMilliseconds;
                 if (bgra == null || width < 2 || height < 2)
@@ -365,6 +378,7 @@ internal static class CloudSessionVideo
                         Volatile.Write(ref _diagnosticCapture, CaptureLabel(capture));
                         captureFailures = 0;
                         previousBgra = null;
+                        previousShared = false;
                         if (encoder is MfFrameEncoder { HasPendingOutput: true })
                         {
                             encoder.Dispose();
@@ -388,7 +402,8 @@ internal static class CloudSessionVideo
                     encodedRevision != bitrateRevision || encoder is MfFrameEncoder { KeyFrameRequestExpired: true };
                 if (!rebuild && forceIdr && !waitingForKeyFrame && encoder is MfFrameEncoder mfKeyFrame)
                     rebuild = !mfKeyFrame.TryRequestKeyFrame();
-                bool staticFrame = IsRepeatedFrame(bgra, ref previousBgra, capture as BitBltCapture);
+                bool staticFrame = IsRepeatedFrame(bgra, ref previousBgra, capture as BitBltCapture, previousShared);
+                previousShared = shared;
                 if (staticFrame && !rebuild && !forceIdr && !waitingForKeyFrame && !waitingForEncoderOutput &&
                     !waitingForEncoderInput && now < nextKeepalive && encoder is not MfFrameEncoder { KeyFrameRequestPending: true })
                     continue;
@@ -442,6 +457,7 @@ internal static class CloudSessionVideo
         }
         finally
         {
+            SessionRecorder.CloudReadback.SetEnabled(false);
             try { encoder?.Dispose(); } catch { }
             try { capture?.Dispose(); } catch { }
             lock (Gate)
@@ -505,12 +521,13 @@ internal static class CloudSessionVideo
 
     private static string CaptureLabel(IScreenCapture capture) => capture is BitBltCapture ? "BitBlt" : "WGC";
 
-    internal static bool IsRepeatedFrame(byte[] pixels, ref byte[]? previous, BitBltCapture? gdi)
+    internal static bool IsRepeatedFrame(byte[] pixels, ref byte[]? previous, BitBltCapture? gdi, bool previousShared = false)
     {
         if (ReferenceEquals(previous, pixels)) return true;
         bool equal = previous != null && pixels.AsSpan().SequenceEqual(previous);
         // BitBlt writes its next frame into the old comparison buffer. WGC owns immutable readbacks.
-        gdi?.ReturnPreviousBuffer(previous);
+        // Never offer another consumer's snapshot as writable GDI storage.
+        gdi?.ReturnPreviousBuffer(previousShared ? null : previous);
         previous = pixels;
         return equal;
     }

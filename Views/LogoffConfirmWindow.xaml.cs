@@ -9,6 +9,7 @@ namespace SoulLink.Views
         public LogoffConfirmWindow(string caption, string userName, int sessionId)
         {
             InitializeComponent();
+            SoulLink.Services.Dialogs.ClipRoundedFrame(DialogFrame);
             AccountText.Text = caption + "  ·  " + userName;
             SessionText.Text = "会话 #" + sessionId + " 中的游戏、脚本及其他程序都会退出。";
             Loaded += (_, __) => CancelButton.Focus();

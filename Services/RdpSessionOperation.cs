@@ -14,6 +14,20 @@ namespace SoulLink.Services;
 internal static class RdpSessionOperation
 {
     internal const string SelfLogoffCapability = "own-rdp-logoff-v1";
+    private static readonly CancellationTokenSource DesktopExit = new();
+
+    internal static bool IsDesktopExiting => DesktopExit.IsCancellationRequested;
+    internal static CancellationToken DesktopExitToken => DesktopExit.Token;
+
+    // CancelAsync closes the authorization gate synchronously and runs cancellation callbacks off the UI thread.
+    internal static Task BeginDesktopExit() => DesktopExit.CancelAsync();
+
+    internal static bool IsAuthorized(Func<bool>? authorize)
+    {
+        if (IsDesktopExiting) return false;
+        try { return authorize?.Invoke() != false && !IsDesktopExiting; }
+        catch { return false; }
+    }
 
     internal sealed record Session(int Id, string OwnerSid, long LogonTime, short Protocol, string Station, string State);
 
@@ -166,14 +180,14 @@ internal static class RdpSessionOperation
         Func<int, Session?> inspect, Func<uint> console, Func<int, bool> apply, bool disconnect = false,
         bool allowDisconnectedLogin = false)
     {
-        if (!authorized() || inspect(expected.Id) is not { } current || current.Id != expected.Id || current.OwnerSid != expected.OwnerSid ||
-            current.LogonTime != expected.LogonTime || !authorized())
+        if (!IsAuthorized(authorized) || inspect(expected.Id) is not { } current || current.Id != expected.Id || current.OwnerSid != expected.OwnerSid ||
+            current.LogonTime != expected.LogonTime || !IsAuthorized(authorized))
             return (false, "会话身份或授权已变更。");
         uint physicalConsole = console();
         bool safeRdp = IsSafeRdp(current, physicalConsole);
         if (disconnect && current.State == "Disc" && (safeRdp || CanReuseDisconnectedLogin(current, physicalConsole)))
             return (true, "会话已断开，直接连接。");
-        if (!(safeRdp || allowDisconnectedLogin && CanReuseDisconnectedLogin(current, physicalConsole)) || !authorized())
+        if (!(safeRdp || allowDisconnectedLogin && CanReuseDisconnectedLogin(current, physicalConsole)) || !IsAuthorized(authorized))
             return (false, "会话身份或授权已变更。");
         if (apply(current.Id)) return (true, disconnect ? "已请求断开原 RDP 连接。" : "Windows 已接受注销请求。");
         return (false, (disconnect ? "断开会话失败" : "注销会话失败") + "（Windows 错误 " + Marshal.GetLastWin32Error() + "）。");
@@ -218,26 +232,26 @@ internal static class RdpSessionOperation
         Func<Task<(bool ok, string reason)>> connect, string caption, Func<Task>? waitForLogin = null)
     {
         const string revocation = "原 RDP 会话已注销，授权或配置已变更，未继续重启。";
-        if (!allowed()) return (false, "会话授权已变更，未执行重启。");
+        if (!IsAuthorized(allowed)) return (false, "会话授权已变更，未执行重启。");
         var ended = await logoff();
         if (!ended.ok) return (false, "重启在注销阶段未完成。" + ended.reason);
-        if (!allowed()) return (false, revocation);
+        if (!IsAuthorized(allowed)) return (false, revocation);
 
         // A login created while Windows was closing the original one does not belong to this restart.
         var remaining = inspect(true);
         if (remaining.error != null || remaining.session != null)
             return (false, "原 RDP 会话已注销，当前 Windows 登录状态已变化，未重新登录。");
-        if (!allowed()) return (false, revocation);
+        if (!IsAuthorized(allowed)) return (false, revocation);
         var connection = await connect();
         if (!connection.ok) return (false, "原 RDP 会话已注销，重新登录失败。" + connection.reason);
 
         for (int attempt = 0; attempt < 12; attempt++)
         {
-            if (!allowed()) return (false, revocation);
+            if (!IsAuthorized(allowed)) return (false, revocation);
             var current = inspect(false);
             if (current.error != null) break;
             if (current.session is { State: "Active" } login && login.LogonTime != original.LogonTime &&
-                login.OwnerSid == original.OwnerSid && allowed())
+                login.OwnerSid == original.OwnerSid && IsAuthorized(allowed))
                 return (true, "会话「" + caption + "」已重启，RDP 画面已连接。");
             if (attempt < 11) await (waitForLogin?.Invoke() ?? Task.Delay(200));
         }

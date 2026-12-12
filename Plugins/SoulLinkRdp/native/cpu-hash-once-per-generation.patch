@@ -1,0 +1,119 @@
+diff --git a/src/rendered_gfx_probe.rs b/src/rendered_gfx_probe.rs
+index 6f8d026..c4fc1c8 100644
+--- a/src/rendered_gfx_probe.rs
++++ b/src/rendered_gfx_probe.rs
+@@ -81,6 +81,7 @@ struct FrameEvidence {
+     mf: Arc<Mutex<MfDecodeEvidence>>,
+     output_generation: Arc<AtomicU64>,
+     commits: Option<Arc<Mutex<CommitEvidence>>>,
++    pixels_proven_generation: Option<u64>,
+     mixed_frame: bool,
+     mapped: BTreeMap<u16, (u32, u32)>,
+ }
+@@ -90,6 +91,8 @@ struct CommitEvidence {
+     sequence: u64,
+     generation: u64,
+     avc_generation: Option<u64>,
++    #[cfg(test)]
++    pixel_digests: u64,
+ }
+ 
+ impl GraphicsPipelineHandler for FrameEvidence {
+@@ -161,6 +164,12 @@ impl GraphicsPipelineHandler for FrameEvidence {
+         }
+     }
+ 
++    fn on_close(&mut self) {
++        self.output_generation.fetch_add(1,Release);
++        self.mapped.clear();
++        self.proofs.clear();
++    }
++
+     fn on_solid_fill(&mut self, _: &SolidFillPdu) { self.mixed_frame = true; }
+     fn on_surface_to_surface(&mut self, _: &SurfaceToSurfacePdu) { self.mixed_frame = true; }
+     fn on_cache_to_surface(&mut self, _: &CacheToSurfacePdu) { self.mixed_frame = true; }
+@@ -173,9 +182,18 @@ impl GraphicsPipelineHandler for FrameEvidence {
+             _ => { self.mixed_frame = true; return; }
+         };
+         if !self.ticket.named() || self.proofs.len() >= 8 { return; }
++        // Retained output checks the current generation, single mapped surface and
++        // complete EndFrame for each lease. Repeat pixel digests only until that
++        // generation has its first real AVC commit. Diagnostics still sample each frame.
++        if self.commits.is_some()
++            && self.pixels_proven_generation==Some(self.output_generation.load(Acquire)) { return; }
+         let Some(&(x,y)) = self.mapped.get(&update.surface_id) else { return; };
+         let Some(region) = translated(&update.destination_rectangle,x,y) else { return; };
+         if update.data.is_empty() { return; }
++        #[cfg(test)]
++        if let Some(commits)=&self.commits && let Ok(mut commit)=commits.lock() {
++            commit.pixel_digests+=1;
++        }
+         self.proofs.push(RegionProof { region, codec, digest: Sha256::digest(&update.data).into() });
+     }
+ 
+@@ -195,7 +213,10 @@ impl GraphicsPipelineHandler for FrameEvidence {
+         if !output.is_empty() && let Some(commits) = &self.commits && let Ok(mut commit) = commits.lock() {
+             commit.sequence = commit.sequence.saturating_add(1);
+             commit.generation = generation;
+-            if count != 0 { commit.avc_generation = Some(generation); }
++            if count != 0 {
++                commit.avc_generation = Some(generation);
++                self.pixels_proven_generation = Some(generation);
++            }
+         }
+         if count != 0 && let Ok(mut data) = self.evidence.lock() {
+             data.avc_frames = data.avc_frames.saturating_add(1);
+@@ -424,7 +445,7 @@ fn create_channel(size:(u16,u16),diag:Diag,evidence:SharedEvidence,retain_deskto
+     let commits=retain_desktop.then(|| Arc::new(Mutex::new(CommitEvidence::default())));
+     let handler = FrameEvidence { diag, evidence: evidence.clone(), ticket: ticket.clone(), mf: decoder.decode_evidence(),
+         proofs: Vec::new(), mixed_frame: false, mapped: BTreeMap::new(), output_generation:output_generation.clone(),
+-        commits:commits.clone() };
++        commits:commits.clone(), pixels_proven_generation:None };
+     let decoder = NamedDecoder { decoder, ticket: ticket.clone() };
+     let pipeline = GraphicsPipelineClient::new(Box::new(handler), Some(Box::new(decoder)))
+         .with_verified_graphics_output(RenderedGraphicsCodecs::Avc444AndV2);
+@@ -507,6 +528,7 @@ fn retained_real_mf_frames_keep_the_same_channel_and_borrow_desktop() {
+         include_bytes!("../fixtures/avc444-mf/v1/frame1.rgba").as_slice(),
+         include_bytes!("../fixtures/avc444-mf/v1/frame2.rgba").as_slice(),
+     ];
++    let mut first_digests=0;
+     for (i, (unit, reference)) in files.into_iter().zip(golden).enumerate() {
+         let frame_id=i as u32+2;
+         send(&mut dvc,start(frame_id));
+@@ -530,6 +552,13 @@ fn retained_real_mf_frames_keep_the_same_channel_and_borrow_desktop() {
+         let (revision,rgba)=holder.processor().retained_desktop().expect("real committed AVC surface");
+         assert_eq!(revision,i as u64+1);
+         assert_eq!(rgba,reference);
++        let digests=holder.processor().retained.as_ref().unwrap().commits.lock().unwrap().pixel_digests;
++        if i==0 {
++            assert!(digests>0,"initial AVC output must prove its pixels");
++            first_digests=digests;
++        } else {
++            assert_eq!(digests,first_digests,"unchanged generation must not hash pixels again");
++        }
+         let mut lease=vec![0xa5;48+reference.len()];
+         assert!(crate::retained_gfx::pack_desktop(&mut lease,key,revision,rgba));
+         assert_eq!(&lease[0..4],b"SLF1");
+@@ -628,6 +657,22 @@ fn retained_real_mf_frames_keep_the_same_channel_and_borrow_desktop() {
+         let packet=DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(CHANNEL,rejected_payload)));
+         let dvc=result.static_channels.get_by_channel_id_mut(1005).unwrap()
+             .channel_processor_downcast_mut::<DrdynvcClient>().unwrap();
++        send(dvc,GfxPdu::CreateSurface(CreateSurfacePdu{surface_id:SURFACE,width:W,height:H,pixel_format:PixelFormat::XRgb}));
++        send(dvc,GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu{surface_id:SURFACE,output_origin_x:0,output_origin_y:0}));
++        send(dvc,start(42));
++        send(dvc,GfxPdu::EndFrame(EndFramePdu{frame_id:42})); // Mapping alone does not prove pixels.
++        assert!(dvc.get_dvc::<RenderedProbe>().unwrap().processor().retained_desktop().is_none());
++        send(dvc,start(43));
++        send(dvc,GfxPdu::WireToSurface1(WireToSurface1Pdu{
++            surface_id:SURFACE,codec_id:Codec1Type::Avc444,pixel_format:PixelFormat::XRgb,
++            destination_rectangle:ExclusiveRectangle{left:0,top:0,right:W,bottom:H},bitmap_data:files[0].to_vec(),
++        }));
++        assert!(dvc.get_dvc::<RenderedProbe>().unwrap().processor().retained_desktop().is_none());
++        send(dvc,GfxPdu::EndFrame(EndFramePdu{frame_id:43}));
++        let probe=dvc.get_dvc::<RenderedProbe>().unwrap().processor();
++        assert_eq!(probe.retained_desktop().map(|frame|frame.0),Some(4));
++        assert!(probe.retained.as_ref().unwrap().commits.lock().unwrap().pixel_digests>first_digests,
++            "Reset requires a new complete AVC pixel proof");
+         assert!(dvc.process(&encode_vec(&packet).unwrap()).is_err(),
+             "an EndFrame without the matching StartFrame cannot publish");
+     });

@@ -312,7 +312,7 @@ namespace SoulLink.Services
         {
             get
             {
-                int pid = Process.GetCurrentProcess().Id;
+                int pid = Environment.ProcessId;
                 int sid;
                 return Native.ProcessIdToSessionId(pid, out sid) ? sid : -1;
             }

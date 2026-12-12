@@ -10,7 +10,7 @@ $project = Split-Path -Parent $PSScriptRoot
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 $stage = [IO.Directory]::CreateTempSubdirectory('soullink-coop-client-')
 $exeName = 'SoulLink.CoopClient.exe'
-$version = '1.0.1'
+$version = '1.0.2'
 
 try {
     $publishArgs = @('-c','Release','-r','win-x64','-f','net11.0-windows10.0.26100.0',

@@ -153,61 +153,44 @@ namespace SoulLink.Services
         /// 把已编码 Annex-B H.264 直接封装成 MP4，不解码、不重编码。
         /// 保存时调用本机 ffmpeg 的 -c copy；实时管线不依赖它，也不打包额外工具。
         /// </summary>
-        public static bool TryWriteH264(IReadOnlyList<byte[]> frames, int width, int height, int fps,
-            string outputMp4, out string message, IReadOnlyList<long>? captureTicks = null)
+        internal static bool TryMuxH264(string raw, double fps, string outputMp4, out string message,
+            System.Threading.CancellationToken ct)
         {
-            message = "";
-            if (frames == null || frames.Count == 0 || width <= 0 || height <= 0)
-            { message = "没有可封装的 H.264 帧或尺寸无效"; return false; }
-            System.Diagnostics.Process? process = null;
+            // Read the completed raw file directly. A stalled child cannot block an unbounded stdin write.
+            var psi = new System.Diagnostics.ProcessStartInfo("ffmpeg")
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true
+            };
+            foreach (string arg in new[] { "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "h264",
+                "-framerate", fps.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture),
+                "-i", raw, "-c", "copy", "-n", outputMp4 }) psi.ArgumentList.Add(arg);
             try
             {
-                var psi = new System.Diagnostics.ProcessStartInfo("ffmpeg")
-                {
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardInput = true,
-                    RedirectStandardError = true,
-                    RedirectStandardOutput = false
-                };
-                int actualFps = Math.Max(1, fps);
-                if (captureTicks != null && captureTicks.Count == frames.Count && captureTicks.Count > 1)
-                {
-                    // 真实采集时间差决定时长，避免 5fps 录像按 30fps 快放；不重编码。
-                    double duration = (captureTicks[^1] - captureTicks[0]) / (double)TimeSpan.TicksPerSecond;
-                    if (duration > 0) actualFps = Math.Max(1, (int)Math.Round((frames.Count - 1) / duration));
-                }
-                foreach (string arg in new[] { "-hide_banner", "-loglevel", "error", "-f", "h264",
-                    "-framerate", actualFps.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    "-i", "pipe:0", "-c", "copy", "-y", outputMp4 }) psi.ArgumentList.Add(arg);
-                process = System.Diagnostics.Process.Start(psi) ?? throw new InvalidOperationException("无法启动 ffmpeg（需要系统 PATH 中可用）");
-                System.Threading.Tasks.Task<string> errors = process.StandardError.ReadToEndAsync();
+                ct.ThrowIfCancellationRequested();
+                using var process = System.Diagnostics.Process.Start(psi) ?? throw new InvalidOperationException("无法启动 ffmpeg");
+                using var timeout = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(30));
                 try
                 {
-                    foreach (var frame in frames)
-                    {
-                        if (frame == null || frame.Length == 0) continue;
-                        process.StandardInput.BaseStream.Write(frame, 0, frame.Length);
-                    }
-                    process.StandardInput.Close();
+                    var errors = process.StandardError.ReadToEndAsync(timeout.Token);
+                    process.WaitForExitAsync(timeout.Token).GetAwaiter().GetResult();
+                    string error = errors.WaitAsync(timeout.Token).GetAwaiter().GetResult().Trim();
+                    if (process.ExitCode != 0) { message = error.Length > 512 ? error[..512] : error; return false; }
+                    var file = new FileInfo(outputMp4);
+                    if (!file.Exists || file.Length == 0) { message = "封装后的 MP4 为空"; return false; }
+                    message = "";
+                    return true;
                 }
-                catch (IOException) { /* ffmpeg 已退出，下面读取退出码和错误 */ }
-                if (!process.WaitForExit(30000))
+                catch (OperationCanceledException)
                 {
-                    process.Kill(true);
-                    process.WaitForExit(5000);
+                    try { if (!process.HasExited) process.Kill(entireProcessTree: false); } catch { }
+                    ct.ThrowIfCancellationRequested();
                     message = "ffmpeg 封装超时";
                     return false;
                 }
-                string error = errors.GetAwaiter().GetResult();
-                if (process.ExitCode != 0) { message = "ffmpeg 封装失败：" + error.Trim(); return false; }
-                var file = new FileInfo(outputMp4);
-                if (!file.Exists || file.Length == 0) { message = "封装后的 MP4 为空：" + error.Trim(); return false; }
-                message = "OK " + file.Length / 1024 + " KB";
-                return true;
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex) { message = "H.264 封装异常：" + ex.Message; return false; }
-            finally { try { process?.Dispose(); } catch { } }
         }
 
         // ── 编码核心 ─────────────────────────────────────────────────────

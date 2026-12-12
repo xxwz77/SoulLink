@@ -39,6 +39,7 @@ public static class ApplicationLog
     private static readonly Encoding Utf8 = new UTF8Encoding(false);
     private static readonly object Disk = new();
     private static readonly BlockingCollection<Record> Queue = new(1024);
+    private static long _dropped;
     private static readonly Lazy<Task> Worker = new(StartWorker);
     private static readonly Dictionary<string, (long Length, DateTime Modified, string Destination)> Imported = new(StringComparer.OrdinalIgnoreCase);
     private static string _programDirectory = Path.GetDirectoryName(Environment.ProcessPath) is { } exeDir
@@ -111,7 +112,7 @@ public static class ApplicationLog
         try
         {
             _ = Worker.Value;
-            Queue.TryAdd(record);
+            if (!Queue.TryAdd(record)) Interlocked.Increment(ref _dropped);
         }
         catch (InvalidOperationException) { }
     }
@@ -154,8 +155,82 @@ public static class ApplicationLog
         AppDomain.CurrentDomain.ProcessExit += (_, _) => Flush();
         return Task.Run(() =>
         {
-            foreach (var record in Queue.GetConsumingEnumerable()) Append(record);
+            var writer = new CompactWriter();
+            while (!Queue.IsCompleted)
+            {
+                if (Queue.TryTake(out var record, writer.WaitMilliseconds)) writer.Accept(record);
+                writer.FlushDue(Queue.IsCompleted);
+                long lost = Interlocked.Exchange(ref _dropped, 0);
+                if (lost != 0) Append(CreateRecord(DateTimeOffset.Now, "app",
+                    $"诊断日志写入繁忙，跳过 {lost} 条普通记录。请检查磁盘空间和写入速度。", null, (uint)Environment.ProcessId));
+            }
+            writer.FlushDue(true);
         });
+    }
+
+    // One reader owns these counters. Critical records bypass it and are always written.
+    private sealed class CompactWriter
+    {
+        private sealed class Burst(Record first)
+        {
+            public readonly Record First = first;
+            public readonly long Deadline = Environment.TickCount64 + 30_000;
+            public DateTimeOffset Last = first.Time;
+            public int Repeats;
+        }
+
+        private readonly Dictionary<(string, string?, uint), Burst> _streams = new();
+        private long _next = long.MaxValue;
+        public int WaitMilliseconds => _next == long.MaxValue ? Timeout.Infinite :
+            (int)Math.Clamp(_next - Environment.TickCount64, 0, 30_000);
+
+        public void Accept(Record line)
+        {
+            var key = (line.Component, line.Session, line.ProcessId);
+            bool compact = line.Message.Length <= 4096 && !line.Message.Contains("[coop-dogfood]", StringComparison.Ordinal);
+            if (_streams.TryGetValue(key, out var burst))
+            {
+                if (compact && burst.First.Message == line.Message && burst.First.Time.Date == line.Time.Date &&
+                    line.Time >= burst.Last && line.Time - burst.First.Time < TimeSpan.FromSeconds(30) &&
+                    Environment.TickCount64 < burst.Deadline)
+                {
+                    burst.Last = line.Time;
+                    burst.Repeats++;
+                    return;
+                }
+                Summary(burst);
+                _streams.Remove(key);
+            }
+            Append(line);
+            if (!compact || _streams.Count >= 128) return;
+            var next = new Burst(line);
+            _streams[key] = next;
+            _next = Math.Min(_next, next.Deadline);
+        }
+
+        public void FlushDue(bool all)
+        {
+            long now = Environment.TickCount64;
+            if (!all && now < _next) return;
+            _next = long.MaxValue;
+            foreach (var pair in _streams)
+            {
+                var burst = pair.Value;
+                if (all || now >= burst.Deadline)
+                {
+                    Summary(burst);
+                    _streams.Remove(pair.Key);
+                }
+                else _next = Math.Min(_next, burst.Deadline);
+            }
+        }
+
+        private static void Summary(Burst burst)
+        {
+            if (burst.Repeats == 0) return;
+            Append(burst.First with { Time = burst.Last,
+                Message = $"相同记录共 {burst.Repeats + 1} 次，首次 {burst.First.Time:HH:mm:ss.fff}，最近 {burst.Last:HH:mm:ss.fff}。" });
+        }
     }
 
     private static Record CreateRecord(DateTimeOffset time, string component, string message, string? session, uint processId)

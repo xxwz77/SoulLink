@@ -9,15 +9,20 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="NativeRdpViewportCheck.cs" />
+    <Compile Include="../../Controls/ConsoleToolbarPanel.cs" />
+    <Compile Include="../../Controls/ConsoleToolbarCodecText.cs" />
+    <Compile Include="../../Services/NativeRdpDev/BitmapSweep.cs" />
     <Compile Include="NativeRdpPointerCheck.cs" />
     <Compile Include="..\..\Services\ViewLayout.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeRdpPictureGeometry.cs" />
+    <Compile Include="..\..\Services\NativeRdpDev\NativeLookPointer.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeRdpFrameViewport.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeGpuTabViewport.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeGpuPictureHealth.cs" />
     <Compile Include="..\..\Services\ColorText.cs" />
     <Compile Include="..\..\Models\RdpPauseMaskOptions.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeRemoteMaskFrame.cs" />
+    <Compile Include="..\..\Services\RdpRemoteMaskRetry.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeTabPresentation.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeManualPointerGesture.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeManualInputController.cs" />

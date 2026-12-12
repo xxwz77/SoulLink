@@ -57,9 +57,10 @@ function Compress-ReleaseArchive([string]$Stage, [string]$Destination) {
     Compress-Archive -LiteralPath $entries.FullName -DestinationPath $Destination -CompressionLevel Optimal -Force
 }
 
-function Assert-Version([string]$Path, [string]$Name, [string]$Version) {
+function Assert-Version([string]$Path, [string]$Name, [string]$Version, [string]$FileDescription) {
     $info = (Get-Item -LiteralPath $Path).VersionInfo
-    if ($info.OriginalFilename -cne "$Name.dll" -or $info.FileVersion -cne "$Version.0") {
+    if ($info.OriginalFilename -cne "$Name.dll" -or $info.FileVersion -cne "$Version.0" -or
+        ($FileDescription -and $info.FileDescription -cne $FileDescription)) {
         throw "程序标识或版本错误 $Path"
     }
 }
@@ -97,7 +98,7 @@ try {
     $built = Join-Path $work.FullName 'tools'
     New-Item -Type Directory $core, $agent, $broker, $built, "$core/tools", "$core/docs", $output -Force | Out-Null
 
-    Build-Package SoulLink.csproj $client @('-f', 'net11.0-windows10.0.26100.0', '-p:BuildReleaseTools=false')
+    Build-Package SoulLink.csproj $client @('-f', 'net11.0-windows10.0.26100.0', '-p:BuildReleaseTools=false', '-p:SoulLinkDesktopFlavor=Public')
     Build-Package Agent/SoulLink.Agent.csproj "$built/agent" @('-p:BaseIntermediateOutputPath=obj/agent-release/')
     Build-Package Agent/SoulLink.Broker.csproj "$built/broker" @('-p:BaseIntermediateOutputPath=obj/broker-release/')
     Build-Package tools/updater/SoulLink.Updater.csproj "$built/updater"
@@ -106,7 +107,7 @@ try {
     Build-Package tools/broker-setup/SoulLink.BrokerSetup.csproj "$built/broker-setup"
     Build-Package tools/taskedit/SoulLink.TaskEdit.csproj "$built/taskedit"
 
-    Assert-Version "$client/SoulLink.exe" SoulLink $version
+    Assert-Version "$client/SoulLink.exe" SoulLink $version 'SoulLink 多用户挂机中控台'
     Assert-Version "$built/agent/SoulLink.Agent.exe" SoulLink.Agent $agentVersion
     Assert-Version "$built/broker/SoulLink.Broker.exe" SoulLink.Broker $brokerVersion
     foreach ($name in 'SoulLink.exe','SoulLink.Agent.required.version','Microsoft.Windows.SDK.NET.dll','WinRT.Runtime.dll') {

@@ -18,21 +18,32 @@
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
             <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                <TextBlock Text="数据中心" FontSize="15" FontWeight="Bold"
+                <TextBlock Text="数据中心" FontSize="22" FontWeight="Bold"
                            Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center" />
-                <TextBlock x:Name="SubTitle" Text="" FontSize="10.5" Margin="10,0,0,0"
+                <TextBlock x:Name="SubTitle" Text="" FontSize="12" Margin="10,0,0,0"
                            VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}" />
             </StackPanel>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                <Button x:Name="BtnRefresh" Style="{StaticResource GhostButton}" Padding="10,5"
-                        Click="BtnRefresh_Click" ToolTip="立即刷新一次">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="11"
-                                   VerticalAlignment="Center" Margin="0,0,5,0" />
-                        <TextBlock Text="刷新" FontSize="11" VerticalAlignment="Center" />
-                    </StackPanel>
-                </Button>
-            </StackPanel>
+            <Border Grid.Column="1" CornerRadius="18" Background="{DynamicResource DesktopPanel}"
+                    BorderBrush="{DynamicResource DesktopGlassEdge}" BorderThickness="1" Padding="2">
+                <StackPanel Orientation="Horizontal">
+                    <DatePicker x:Name="AnalysisDay" SelectedDateChanged="AnalysisDay_Changed"
+                        AutomationProperties.Name="运行分析日期">
+                        <DatePicker.Style>
+                            <Style TargetType="DatePicker" BasedOn="{StaticResource GlassDayPicker}">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsSelected, ElementName=AnalysisTab}" Value="False">
+                                        <Setter Property="Visibility" Value="Collapsed" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </DatePicker.Style>
+                    </DatePicker>
+                    <Button x:Name="BtnRefresh" Style="{StaticResource DesktopLink}" Click="BtnRefresh_Click"
+                            ToolTip="刷新" AutomationProperties.Name="刷新数据" Padding="10,6">
+                        <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="14" />
+                    </Button>
+                </StackPanel>
+            </Border>
         </Grid>
 
         <Border x:Name="AccountScopeBar" Grid.Row="1" Visibility="Collapsed" Margin="0,0,0,8"
@@ -48,16 +59,332 @@
             </DockPanel>
         </Border>
 
-        <!-- 账号卡片列表 -->
-        <ScrollViewer x:Name="AccountCardsScroll" Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-            <StackPanel x:Name="CardList" Margin="0,0,4,0" />
-        </ScrollViewer>
+        <TabControl x:Name="DataTabs" Grid.Row="2" Grid.RowSpan="2" Padding="0" Background="Transparent" BorderThickness="0" SelectionChanged="DataTabs_SelectionChanged">
+            <TabItem x:Name="AnalysisTab" Header="运行分析">
+                <TabItem.Resources>
+                    <Style x:Key="AnalysisHeader" TargetType="GridViewColumnHeader">
+                        <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="GridViewColumnHeader">
+                                    <Border Background="{DynamicResource DesktopRow}" Padding="6,7">
+                                        <ContentPresenter RecognizesAccessKey="False" />
+                                    </Border>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
 
-        <!-- 底部说明 -->
-        <Border Grid.Row="3" Margin="0,10,0,0" CornerRadius="10" Background="{DynamicResource DesktopPanel}"
-                BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1" Padding="12,8">
-            <TextBlock x:Name="FootNote" FontSize="10.5" TextWrapping="Wrap" LineHeight="17"
-                       Foreground="{DynamicResource TextSecondary}" />
-        </Border>
+                    <Style x:Key="AnalysisRow" TargetType="ListViewItem">
+                        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+                        <Setter Property="FontSize" Value="13" />
+                        <Setter Property="MinHeight" Value="36" />
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="FocusVisualStyle" Value="{DynamicResource {x:Static SystemParameters.FocusVisualStyleKey}}" />
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ListViewItem">
+                                    <Border x:Name="Row" Background="Transparent" Padding="4,0" CornerRadius="6"
+                                            BorderThickness="0,0,0,1" BorderBrush="{DynamicResource StrokeSoft}">
+                                        <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center" />
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="Row" Property="Background" Value="{DynamicResource DesktopRow}" />
+                                        </Trigger>
+                                        <Trigger Property="IsSelected" Value="True">
+                                            <Setter TargetName="Row" Property="Background" Value="{DynamicResource DesktopSelection}" />
+                                            <Setter TargetName="Row" Property="BorderBrush" Value="{DynamicResource DesktopAccent}" />
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                    <Style x:Key="AnalysisRunRow" TargetType="ListViewItem" BasedOn="{StaticResource AnalysisRow}">
+                        <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}" />
+                    </Style>
+                    <Style x:Key="AnalysisItemRow" TargetType="ListViewItem" BasedOn="{StaticResource AnalysisRow}">
+                        <Setter Property="MinHeight" Value="42" />
+                    </Style>
+
+                    <Style x:Key="AnalysisFilter" TargetType="ToggleButton">
+                        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+                        <Setter Property="FontSize" Value="12" />
+                        <Setter Property="FontWeight" Value="SemiBold" />
+                        <Setter Property="MinHeight" Value="27" />
+                        <Setter Property="Cursor" Value="Hand" />
+                        <Setter Property="FocusVisualStyle" Value="{DynamicResource {x:Static SystemParameters.FocusVisualStyleKey}}" />
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ToggleButton">
+                                    <Border x:Name="Plate" Background="Transparent" CornerRadius="6" Padding="8,3">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource DesktopRow}" />
+                                        </Trigger>
+                                        <Trigger Property="IsChecked" Value="True">
+                                            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource DesktopSelection}" />
+                                            <Setter Property="Foreground" Value="{DynamicResource DesktopAccent}" />
+                                        </Trigger>
+                                        <Trigger Property="IsEnabled" Value="False">
+                                            <Setter TargetName="Plate" Property="Opacity" Value="0.55" />
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+
+                    <Geometry x:Key="AnalysisClock">M8,1 A7,7 0 1 0 8,15 A7,7 0 1 0 8,1 M8,4 L8,8 L11,9.5</Geometry>
+                    <Geometry x:Key="AnalysisCheck">M8,1 A7,7 0 1 0 8,15 A7,7 0 1 0 8,1 M4.8,8 L7.1,10.2 L11.3,5.9</Geometry>
+                    <Geometry x:Key="AnalysisAlert">M8,1 A7,7 0 1 0 8,15 A7,7 0 1 0 8,1 M8,4.6 L8,8.6 M8,11 L8,11.2</Geometry>
+                    <Geometry x:Key="AnalysisPause">M8,1 A7,7 0 1 0 8,15 A7,7 0 1 0 8,1 M6,5.2 L6,10.8 M10,5.2 L10,10.8</Geometry>
+                    <Geometry x:Key="AnalysisStop">M8,1 A7,7 0 1 0 8,15 A7,7 0 1 0 8,1 M5.5,5.5 L10.5,5.5 L10.5,10.5 L5.5,10.5 Z</Geometry>
+
+                    <Style x:Key="AnalysisStatus" TargetType="ContentControl">
+                        <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+                        <Setter Property="Tag" Value="{StaticResource AnalysisClock}" />
+                        <Setter Property="Focusable" Value="False" />
+                        <Setter Property="FontSize" Value="12" />
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ContentControl">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Path Data="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}"
+                                              Stroke="{TemplateBinding Foreground}" StrokeThickness="1.25"
+                                              StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                              Stretch="Uniform" Width="13" Height="13" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                        <ContentPresenter VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding Run.State}" Value="Finished">
+                                <Setter Property="Foreground" Value="{DynamicResource MintBrush}" />
+                                <Setter Property="Tag" Value="{StaticResource AnalysisCheck}" />
+                                <Setter Property="FontWeight" Value="SemiBold" />
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding Run.State}" Value="Failed">
+                                <Setter Property="Foreground" Value="{DynamicResource RoseBrush}" />
+                                <Setter Property="Tag" Value="{StaticResource AnalysisAlert}" />
+                                <Setter Property="FontWeight" Value="SemiBold" />
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding Run.State}" Value="Interrupted">
+                                <Setter Property="Foreground" Value="{DynamicResource AmberBrush}" />
+                                <Setter Property="Tag" Value="{StaticResource AnalysisPause}" />
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding Run.State}" Value="Cancelled">
+                                <Setter Property="Foreground" Value="{DynamicResource AmberBrush}" />
+                                <Setter Property="Tag" Value="{StaticResource AnalysisStop}" />
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding Run.State}" Value="Canceled">
+                                <Setter Property="Foreground" Value="{DynamicResource AmberBrush}" />
+                                <Setter Property="Tag" Value="{StaticResource AnalysisStop}" />
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding Run.State}" Value="Stopped">
+                                <Setter Property="Foreground" Value="{DynamicResource AmberBrush}" />
+                                <Setter Property="Tag" Value="{StaticResource AnalysisStop}" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </TabItem.Resources>
+
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition x:Name="AnalysisDetailsRow" Height="0" />
+                    </Grid.RowDefinitions>
+                    <DockPanel Margin="8,12,8,20">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Bottom">
+                            <Button Content="今天" Style="{StaticResource DesktopLink}" Click="AnalysisToday_Click" />
+                            <Button x:Name="AnalysisOpenBrowser" Content="浏览器打开" Style="{StaticResource DesktopLink}"
+                                    Click="AnalysisOpenBrowser_Click" />
+                        </StackPanel>
+                        <StackPanel>
+                            <TextBlock Text="运行分析" FontSize="22" FontWeight="Bold" Margin="0,0,0,5"
+                                       Foreground="{DynamicResource TextPrimary}" />
+                            <TextBlock x:Name="AnalysisSummary" FontSize="12" TextTrimming="CharacterEllipsis"
+                                       Foreground="{DynamicResource TextSecondary}" AutomationProperties.LiveSetting="Polite" />
+                        </StackPanel>
+                    </DockPanel>
+
+                    <Grid Grid.Row="1" x:Name="AnalysisPanels" SizeChanged="AnalysisPanels_SizeChanged">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition x:Name="AnalysisPanelGapColumn" Width="0" />
+                            <ColumnDefinition x:Name="AnalysisPicksColumn" Width="0" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition x:Name="AnalysisRunsRow" Height="1.35*" MaxHeight="352" />
+                            <RowDefinition x:Name="AnalysisPanelGapRow" Height="12" />
+                            <RowDefinition x:Name="AnalysisPicksRow" Height="*" MaxHeight="352" />
+                        </Grid.RowDefinitions>
+
+                        <Border Style="{StaticResource DesktopCard}" Padding="15,12">
+                            <DockPanel>
+                                <DockPanel DockPanel.Dock="Top" Margin="4,0,0,8">
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                        <ToggleButton x:Name="AnalysisFailedOnly" Content="失败 0" Style="{StaticResource AnalysisFilter}"
+                                                      Checked="AnalysisFilter_Changed" Unchecked="AnalysisFilter_Changed" />
+                                        <ToggleButton x:Name="AnalysisAllRows" Content="全部 0" Style="{StaticResource AnalysisFilter}"
+                                                      Checked="AnalysisFilter_Changed" Unchecked="AnalysisFilter_Changed" />
+                                    </StackPanel>
+                                    <TextBlock Text="运行记录" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"
+                                               Foreground="{DynamicResource TextPrimary}" />
+                                </DockPanel>
+                                <Grid DockPanel.Dock="Top" Margin="4,0,10,3" Height="21"
+                                      TextElement.Foreground="{DynamicResource TextSecondary}" TextElement.FontSize="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="74" />
+                                        <ColumnDefinition Width="54" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="72" />
+                                        <ColumnDefinition Width="52" />
+                                        <ColumnDefinition Width="105" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="开始时间" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="账号" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="2" Text="配置组" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="3" Text="用时" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="4" Text="拾取" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="5" Text="记录状态" VerticalAlignment="Center" />
+                                </Grid>
+                                <Grid>
+                                    <ListView x:Name="AnalysisRuns" ItemContainerStyle="{StaticResource AnalysisRunRow}"
+                                              Background="Transparent" BorderThickness="0" Padding="0"
+                                              AutomationProperties.Name="运行记录" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                              KeyboardNavigation.TabNavigation="Once" SelectionChanged="AnalysisRuns_SelectionChanged">
+                                        <ListView.ItemTemplate>
+                                            <DataTemplate>
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="74" />
+                                                        <ColumnDefinition Width="54" />
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="72" />
+                                                        <ColumnDefinition Width="52" />
+                                                        <ColumnDefinition Width="105" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock Text="{Binding StartTime}" ToolTip="{Binding StartTime}"
+                                                               FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="1" Text="{Binding Caption}" ToolTip="{Binding Caption}"
+                                                               FontWeight="SemiBold" Margin="0,0,6,0" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="2" Text="{Binding Group}" ToolTip="{Binding Group}"
+                                                               FontWeight="SemiBold" Margin="0,0,8,0" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="3" Text="{Binding Duration}" ToolTip="{Binding Duration}"
+                                                               TextTrimming="CharacterEllipsis" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="4" Text="{Binding Picks, StringFormat={}{0:N0}}" ToolTip="{Binding Picks}"
+                                                               FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                    <ContentControl Grid.Column="5" Content="{Binding Status}" ToolTip="{Binding Status}"
+                                                                    Style="{StaticResource AnalysisStatus}" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ListView.ItemTemplate>
+                                    </ListView>
+                                    <TextBlock x:Name="AnalysisEmptyRuns" Grid.ZIndex="1" Visibility="Collapsed" Margin="4,10,4,0"
+                                               FontSize="12" Foreground="{DynamicResource TextSecondary}" IsHitTestVisible="False" />
+                                </Grid>
+                            </DockPanel>
+                        </Border>
+
+                        <Border Grid.Row="2" x:Name="AnalysisPickPanel" Style="{StaticResource DesktopCard}" Padding="14,12">
+                            <DockPanel>
+                                <DockPanel DockPanel.Dock="Top" Margin="2,0,2,8" MinHeight="27">
+                                    <TextBlock x:Name="AnalysisPickKindCount" DockPanel.Dock="Right" Text="—"
+                                               FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"
+                                               Foreground="{DynamicResource TextSecondary}" />
+                                    <TextBlock Text="拾取明细" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"
+                                               Foreground="{DynamicResource TextPrimary}" />
+                                </DockPanel>
+                                <Grid>
+                                    <ListView x:Name="AnalysisPicks" ItemContainerStyle="{StaticResource AnalysisItemRow}"
+                                              Background="Transparent" BorderThickness="0" Padding="0"
+                                              AutomationProperties.Name="拾取明细" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                              MaxHeight="252" VerticalAlignment="Top" KeyboardNavigation.TabNavigation="Once">
+                                        <ListView.ItemTemplate>
+                                            <DataTemplate>
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="26" />
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock Text="{Binding Rank, StringFormat={}{0:00}}" FontSize="12" VerticalAlignment="Center"
+                                                               Foreground="{DynamicResource TextSecondary}" />
+                                                    <TextBlock Grid.Column="1" Text="{Binding Name}" ToolTip="{Binding Name}"
+                                                               TextTrimming="CharacterEllipsis" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="2" Text="{Binding Count, StringFormat={}{0:N0}}" FontWeight="Bold"
+                                                               VerticalAlignment="Center" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ListView.ItemTemplate>
+                                    </ListView>
+                                    <TextBlock x:Name="AnalysisEmptyPicks" Visibility="Collapsed" Grid.ZIndex="1" Margin="2,10,2,0"
+                                               FontSize="12" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" IsHitTestVisible="False" />
+                                </Grid>
+                            </DockPanel>
+                        </Border>
+                    </Grid>
+
+                    <Border Grid.Row="2" x:Name="AnalysisDetailsPanel" Visibility="Collapsed"
+                            Style="{StaticResource DesktopCard}" Padding="15,10" Margin="0,12,0,0">
+                        <DockPanel>
+                            <DockPanel DockPanel.Dock="Top" Margin="4,0,0,6">
+                                <Button DockPanel.Dock="Right" Style="{StaticResource DesktopLink}" Content="收起详情" Click="CloseAnalysisDetails_Click" />
+                                <StackPanel>
+                                    <TextBlock Text="运行详情" FontSize="15" FontWeight="Bold" Foreground="{DynamicResource TextPrimary}" />
+                                    <TextBlock x:Name="AnalysisDetail" TextTrimming="CharacterEllipsis" FontSize="12"
+                                               Foreground="{DynamicResource TextSecondary}" />
+                                </StackPanel>
+                            </DockPanel>
+                            <TabControl Padding="4">
+                                <TabItem Header="路线">
+                                    <ListView Foreground="{DynamicResource TextPrimary}" x:Name="AnalysisRoutes" BorderThickness="0"
+                                              Background="Transparent" AutomationProperties.Name="运行路线">
+                                        <ListView.View>
+                                            <GridView ColumnHeaderContainerStyle="{StaticResource AnalysisHeader}">
+                                                <GridViewColumn Header="时间" DisplayMemberBinding="{Binding Time}" Width="72" />
+                                                <GridViewColumn Header="路线 / 任务" DisplayMemberBinding="{Binding Name}" Width="245" />
+                                                <GridViewColumn Header="状态" DisplayMemberBinding="{Binding Status}" Width="75" />
+                                                <GridViewColumn Header="拾取" DisplayMemberBinding="{Binding Picks}" Width="54" />
+                                            </GridView>
+                                        </ListView.View>
+                                    </ListView>
+                                </TabItem>
+                                <TabItem Header="日志原文">
+                                    <DockPanel>
+                                        <Button DockPanel.Dock="Bottom" x:Name="AnalysisMoreLog" Content="加载更多"
+                                                Visibility="Collapsed" HorizontalAlignment="Right" Style="{StaticResource DesktopLink}"
+                                                Click="AnalysisMoreLog_Click" />
+                                        <TextBox x:Name="AnalysisLog" IsReadOnly="True" TextWrapping="Wrap"
+                                                 FontFamily="Cascadia Mono, Microsoft YaHei UI"
+                                                 VerticalScrollBarVisibility="Auto" AutomationProperties.Name="运行日志原文" />
+                                    </DockPanel>
+                                </TabItem>
+                            </TabControl>
+                        </DockPanel>
+                    </Border>
+                </Grid>
+            </TabItem>
+            <TabItem x:Name="AccountDataTab" Header="账号数据">
+                <DockPanel>
+                    <Border DockPanel.Dock="Bottom" Margin="0,10,0,0" CornerRadius="10"
+                            Background="{DynamicResource DesktopPanel}" BorderBrush="{DynamicResource StrokeSoft}"
+                            BorderThickness="1" Padding="12,8">
+                        <TextBlock x:Name="FootNote" FontSize="10.5" TextWrapping="Wrap" LineHeight="17"
+                                   Foreground="{DynamicResource TextSecondary}" />
+                    </Border>
+                    <ScrollViewer x:Name="AccountCardsScroll" VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel x:Name="CardList" Margin="0,0,4,0" />
+                    </ScrollViewer>
+                </DockPanel>
+            </TabItem>
+        </TabControl>
     </Grid>
 </UserControl>

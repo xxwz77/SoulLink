@@ -31,11 +31,12 @@ public partial class ConsolePage
         if(row==null || !ReferenceEquals(row,_viewing) || !_nativeTabs.TryGetValue(row.Account.Id,out var tab) ||
             !ReferenceEquals(tab.Row,row) || !OwnsNativeTab(tab) || AccountScope.IsPrimaryUser(row.Account) ||
             !AccountScope.IsAllowed(row.Account) || !AccountScope.UsesLocalDelivery(row.Account) ||
-            !App.Config.Accounts.Any(a=>ReferenceEquals(a,row.Account)) || tab.Live is not {} view)
+            !App.Config.Accounts.Any(a=>ReferenceEquals(a,row.Account)) || tab.Live is not {} view ||
+            tab.Target is not { } configured || ExactNativeTabTarget(configured) is not { } verified)
             return null;
         var (state,ready)=view.ReadPictureStatus();
         if(!ready || view.ReadNativeLogoffOwner() is not {} owner ||
-            owner.Peer.Approval.Target!=tab.Target || state.Generation<=0 || state.Attempt<=0 ||
+            owner.Peer.Approval.Target!=verified.Target || state.Generation<=0 || state.Attempt<=0 ||
             (row.Account.SessionId > 0 && row.Account.SessionId != owner.Windows.Id))
             return null;
         return new(tab,view,state.Generation,state.Attempt,owner);

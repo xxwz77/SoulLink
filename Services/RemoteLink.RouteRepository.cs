@@ -66,6 +66,7 @@ internal static partial class RemoteLink
                 HttpStatusCode.NotFound => "当前 SoulLink 服务器没有提供路线仓库或此历史版本。",
                 HttpStatusCode.Forbidden => "此账号没有路线上传权限。",
                 HttpStatusCode.Conflict => "路线仓库正在处理另一份请求，请稍后重试。",
+                HttpStatusCode.RequestEntityTooLarge when route == "/package" => "路线 ZIP 上传不能超过 64 MB。",
                 HttpStatusCode.RequestEntityTooLarge => "压缩包超过服务器允许的大小。",
                 HttpStatusCode.BadRequest => "服务器未能校验路线 ZIP。",
                 _ => $"路线仓库请求失败（HTTP {(int)response.StatusCode}）。"

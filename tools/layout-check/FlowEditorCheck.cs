@@ -17,9 +17,17 @@ public static class FlowEditorCheck
 
    var daily=new AutomationFlow{AccountId="a"};var c2=new FlowNode{Id="c2",Kind=FlowNodeKind.Condition,Type=FlowNodeType.CondTimeRange};var end=new FlowNode{Id="e",Kind=FlowNodeKind.Terminate,Type=FlowNodeType.ActEndFlow,DayBoundaryHour=4};daily.Nodes.AddRange(new[]{c2,end});daily.Edges.Add(new FlowEdge{From="c2",To="e"});
    daily.DailyLatchKey=PlcLogic.DayKey(DateTime.Now,4);daily.RunComplete=true;
+   cfg.Automations.Add(daily);
    var e2=new FlowEditorWindow(daily,account,cfg);
+   var draft=(AutomationFlow)typeof(FlowEditorWindow).GetField("_flow",BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(e2)!;
+   void CommitDraft()
+   {
+       const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+       var saved = typeof(FlowEditorWindow).GetMethod("CommitFlowDraft", flags)!.Invoke(e2, null);
+       typeof(FlowEditorWindow).GetMethod("FinishFlowDraft", flags)!.Invoke(e2, new[] { saved });
+   }
    var canvas=(SoulLink.Controls.FlowCanvas)typeof(FlowEditorWindow).GetField("Canvas",BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(e2)!;
-   canvas.Select(end);
+   canvas.Select(draft.FindNode(end.Id)!);
    var panel=(StackPanel)typeof(FlowEditorWindow).GetField("PropPanel",BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(e2)!;
    var combos=panel.Children.OfType<ComboBox>()
        .Where(b=>b.Items.OfType<ComboBoxItem>().Any(i=>(i.Content as string)?.Contains("04:00")==true)).ToList();
@@ -27,9 +35,13 @@ public static class FlowEditorCheck
    Check(combos.Count>=1&&combos[0].Items.Count==2,"END 节点属性内提供 00:00/04:00 日界");
    Check(checks.Count==1,"END 节点提供今日运行开关");
    checks[0].IsChecked=true;
-   Check(daily.ToggleTodayRequested==true||daily.RunResetRequested,"恢复今日运行动作可持久化");
+   Check(daily.IsDailyComplete && !draft.IsDailyComplete,"恢复今日运行先预览，不影响正在运行的配置");
+   CommitDraft();
+   Check(!cfg.Automations.Single().IsDailyComplete,"保存后恢复今日运行");
    checks[0].IsChecked=false;
-   Check(daily.ToggleTodayRequested==false||daily.IsDailyComplete,"取消勾选即设为今日不运行");
+   Check(!cfg.Automations.Single().IsDailyComplete && draft.IsDailyComplete,"取消勾选仅修改草稿");
+   CommitDraft();
+   Check(cfg.Automations.Single().IsDailyComplete,"保存后设为今日不运行");
    e2.Close();
   }
   catch(Exception ex){Console.WriteLine("FAIL "+ex);fails++;}

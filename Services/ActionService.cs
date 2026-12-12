@@ -380,7 +380,8 @@ namespace SoulLink.Services
                     return await ExecuteBatchAsync(action, cfg, ct, recheck, bringToForeground).ConfigureAwait(false);
                 return await ExecuteSingleAsync(action, cfg,
                     verifyTarget: action.AccountId == QuickActionPlan.PrimaryId || recheck != null,
-                    ct, recheck, bringToForeground, desktopSavedAction: bringToForeground).ConfigureAwait(false);
+                    ct, recheck, bringToForeground, desktopSavedAction: bringToForeground,
+                    localQuickAction: recheck == null).ConfigureAwait(false);
             }
             finally { QuickActionGate.Release(); }
         }
@@ -390,11 +391,16 @@ namespace SoulLink.Services
             => ExecuteBoundActionAsync(action, cfg, ct, bringToForeground: false);
 
         internal static Task<ExecResult> ExecuteAutomationActionAsync(ActionItem action, AppConfig cfg,
-            CancellationToken ct = default, bool bringToForeground = true, Func<bool>? authorize = null)
+            CancellationToken ct = default, bool bringToForeground = true, Func<bool>? authorize = null,
+            bool allowConfiguredPrimary = true)
         {
             string id = action.Id;
             string accountId = action.AccountId;
-            var accounts = cfg.Accounts.Where(account => account?.Id == accountId).Take(2).ToArray();
+            string? boundId = accountId == QuickActionPlan.PrimaryId
+                ? QuickActionPlan.ConfiguredPrimaryAccount(cfg)?.Id : accountId;
+            if (string.IsNullOrWhiteSpace(boundId))
+                return Task.FromResult(ExecResult.Fail("无法唯一核实自动化动作的目标账号。"));
+            var accounts = cfg.Accounts.Where(account => account?.Id == boundId).Take(2).ToArray();
             if (accounts.Length != 1) return Task.FromResult(ExecResult.Fail("无法唯一核实自动化动作的目标账号。"));
             var boundAccount = accounts[0];
             var accountBinding = (boundAccount.UserName, boundAccount.SessionId, boundAccount.RdpHost, boundAccount.LanAgentBinding);
@@ -405,19 +411,21 @@ namespace SoulLink.Services
                     action.LaunchMode, action.LaunchModeExplicit, action.BgiQueueMode, action.StopBgiFirst, action.CloseGenshin, action.StopWaitSeconds)
                 && cfg.Actions.Count(candidate => candidate?.Id == id) == 1 && cfg.Actions.Contains(action)
                 && accountBinding == (boundAccount.UserName, boundAccount.SessionId, boundAccount.RdpHost, boundAccount.LanAgentBinding)
-                && cfg.Accounts.Count(account => account?.Id == accountId) == 1 && cfg.Accounts.Contains(boundAccount)
+                && cfg.Accounts.Count(account => account?.Id == boundId) == 1 && cfg.Accounts.Contains(boundAccount)
+                && (accountId != QuickActionPlan.PrimaryId || ReferenceEquals(QuickActionPlan.ConfiguredPrimaryAccount(cfg), boundAccount))
                 && QuickActionPlan.IsAuthorized(authorize);
-            return ExecuteBoundActionAsync(action, cfg, ct, bringToForeground, StillBound);
+            return ExecuteBoundActionAsync(action, cfg, ct, bringToForeground, StillBound, allowConfiguredPrimary);
         }
 
         private static Task<ExecResult> ExecuteBoundActionAsync(ActionItem action, AppConfig cfg, CancellationToken ct,
-            bool bringToForeground, Func<bool>? automationAuthorization = null)
+            bool bringToForeground, Func<bool>? automationAuthorization = null, bool allowConfiguredPrimary = false)
         {
             ct.ThrowIfCancellationRequested();
-            if (QuickActionPlan.IsBatch(action) || action.AccountId == QuickActionPlan.PrimaryId)
+            if (QuickActionPlan.IsBatch(action) || action.AccountId == QuickActionPlan.PrimaryId && automationAuthorization == null)
                 return Task.FromResult(ExecResult.Fail("请从桌面快捷动作入口执行此动作。"));
             return ExecuteSingleAsync(action, cfg, verifyTarget: false, ct, authorize: automationAuthorization,
-                bringToForeground: bringToForeground, automation: automationAuthorization != null);
+                bringToForeground: bringToForeground, automation: automationAuthorization != null,
+                localQuickAction: allowConfiguredPrimary);
         }
 
         private static async Task<ExecResult> ExecuteBatchAsync(ActionItem action, AppConfig cfg,
@@ -446,6 +454,8 @@ namespace SoulLink.Services
                     lines.Add(label + " · 失败 · 没有指定目标账号。");
                     continue;
                 }
+                if (targetId == QuickActionPlan.PrimaryId && authorize == null)
+                    targetId = QuickActionPlan.ConfiguredPrimaryAccount(cfg)?.Id ?? targetId;
                 if (failedTargets.Contains(targetId))
                 {
                     lines.Add(label + " · 跳过 · 此目标的前一步执行失败。");
@@ -457,7 +467,7 @@ namespace SoulLink.Services
                 {
                     result = QuickActionPlan.IsBatch(step) ? ExecResult.Fail("步骤不能包含其他步骤。")
                         : await ExecuteSingleAsync(step, cfg, verifyTarget: true, ct, authorize,
-                            bringToForeground).ConfigureAwait(false);
+                            bringToForeground, localQuickAction: authorize == null).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
                 {
@@ -485,7 +495,7 @@ namespace SoulLink.Services
         private static async Task<ExecResult> ExecuteSingleAsync(
             ActionItem action, AppConfig cfg, bool verifyTarget, CancellationToken ct,
             Func<bool>? authorize = null, bool bringToForeground = false, bool desktopSavedAction = false,
-            bool automation = false)
+            bool automation = false, bool localQuickAction = false)
         {
             ct.ThrowIfCancellationRequested();
             var queueMode = action.BgiQueueMode;
@@ -514,7 +524,13 @@ namespace SoulLink.Services
             }
             if (!QuickActionPlan.IsAuthorized(authorize)) return ExecResult.Fail(QuickActionPlan.AuthorizationChangedMessage);
 
-            var targetAccount = primary ? null : cfg.Accounts.FirstOrDefault(a => a?.Id == action.AccountId);
+            var targetAccount = primary
+                ? automation ? QuickActionPlan.ConfiguredPrimaryAccount(cfg) : null
+                : cfg.Accounts.FirstOrDefault(a => a?.Id == action.AccountId);
+            bool primaryAccount = targetAccount != null && AccountScope.IsPrimaryUser(targetAccount, cfg);
+            bool configuredPrimary = primaryAccount && !AccountScope.OnlyAutomationAccounts(cfg);
+            if (primaryAccount && !localQuickAction)
+                return ExecResult.Fail("此动作需要从本机桌面或自动化流程控制主会话。");
             if (targetAccount != null && !AccountScope.UsesLocalDelivery(targetAccount) && !AccountScope.IsLanAgentPaired(targetAccount))
                 return ExecResult.Fail("此账号的 RDP 地址在远端。请从中控台账号配置中的「配对局域网代理」完成配对，并在远端启动代理。");
 
@@ -529,7 +545,7 @@ namespace SoulLink.Services
             }
 
             DesktopBgiLaunch.Route? desktopBgi = null;
-            if (!action.LaunchModeExplicit && action.UseDesktopBgiHelper && desktopSavedAction &&
+            if (!configuredPrimary && !action.LaunchModeExplicit && action.UseDesktopBgiHelper && desktopSavedAction &&
                 launchMode == ProgramLaunchMode.Explorer && workingDirectory.Length == 0)
             {
                 var prepared = await DesktopBgiLaunch.PrepareAsync(action, cfg, ct).ConfigureAwait(false);
@@ -543,13 +559,18 @@ namespace SoulLink.Services
                 target = desktopBgi.Target;
                 verifyTarget = true;
             }
-            else if (primary)
+            else if (primary || configuredPrimary)
             {
                 var session = QuickActionPlan.ResolveCurrentPrimarySession();
                 if (session == null) return ExecResult.Fail("无法确认本机主会话。请以主会话的登录用户运行 SoulLink。");
+                if ((configuredPrimary || automation) &&
+                    (targetAccount == null || !ReferenceEquals(targetAccount, QuickActionPlan.ConfiguredPrimaryAccount(cfg))
+                    || !QuickActionPlan.CanUseCurrentPrimarySession(targetAccount, session)))
+                    return ExecResult.Fail("无法唯一核实主会话账号与当前 Windows 用户的绑定。");
+                verifyTarget = true;
                 target = new Target
                 {
-                    Account = new Account { Id = QuickActionPlan.PrimaryId, UserName = session.UserName },
+                    Account = targetAccount ?? new Account { Id = QuickActionPlan.PrimaryId, UserName = session.UserName },
                     Session = new SessionInfo { Id = session.Id, UserName = session.UserName, State = "Active", SessionName = "Console" },
                     ExpectedOwnerSid = session.OwnerSid,
                     IsPrimaryQuickAction = true
@@ -611,7 +632,7 @@ namespace SoulLink.Services
                         action.StopBgiFirst || BgiTaskArguments.StartsTask(redirect.Arguments), action.CloseGenshin,
                         action.StopBgiFirst ? action.StopWaitSeconds : 0,
                         () => QuickActionPlan.IsAuthorized(target.Authorize) && redirect.BindingMatches(), ct).ConfigureAwait(false);
-                    if (launched.Ok && !target.IsPrimaryQuickAction)
+                    if (launched.Ok && target.Account.Id != QuickActionPlan.PrimaryId)
                         BgiRuntimeStatus.ReportLaunchAccepted(target.Account.Id, target.Session.Id);
                     return launched;
                 }
@@ -632,7 +653,7 @@ namespace SoulLink.Services
                     var submission = await BgiQueueDispatcher.SubmitQuickActionAsync(target.Session.Id,
                         target.ExpectedOwnerSid, target.IsPrimaryQuickAction, action.ExePath, oneDragon, groups, ct, target.Authorize)
                         .ConfigureAwait(false);
-                    if (submission.Ok && !target.IsPrimaryQuickAction)
+                    if (submission.Ok && target.Account.Id != QuickActionPlan.PrimaryId)
                         BgiRuntimeStatus.ReportLaunchAccepted(target.Account.Id, target.Session.Id);
                     return new ExecResult { Ok = submission.Ok, Message = submission.Message, OutcomeUnknown = submission.OutcomeUnknown };
                 }
@@ -709,7 +730,7 @@ namespace SoulLink.Services
                         workingDirectory).ConfigureAwait(false)
                     : await LaunchAsync(target, action.ExePath, action.Arguments, ct, bringToForeground, dispatchMode,
                         workingDirectory).ConfigureAwait(false);
-            if (result.Ok && !target.IsPrimaryQuickAction && BgiSessionLaunch.TryExecutable(action.ExePath, out _))
+            if (result.Ok && target.Account.Id != QuickActionPlan.PrimaryId && BgiSessionLaunch.TryExecutable(action.ExePath, out _))
             {
                 BgiRuntimeStatus.ReportLaunchAccepted(target.Account.Id, target.Session.Id);
             }
@@ -725,7 +746,7 @@ namespace SoulLink.Services
                 directory, mode, stop, action.CloseGenshin, action.StopBgiFirst ? action.StopWaitSeconds : 0,
                 () => QuickActionPlan.IsAuthorized(target.Authorize) && action.LaunchModeExplicit && action.LaunchMode == mode,
                 ct).ConfigureAwait(false);
-            if (result.Ok && !target.IsPrimaryQuickAction)
+            if (result.Ok && target.Account.Id != QuickActionPlan.PrimaryId)
                 BgiRuntimeStatus.ReportLaunchAccepted(target.Account.Id, target.Session.Id);
             return result;
         }
@@ -771,7 +792,7 @@ namespace SoulLink.Services
             bool automation)
         {
             int sessionId = target.Session.Id;
-            if (target.IsPrimaryQuickAction)
+            if (target.Account.Id == QuickActionPlan.PrimaryId)
                 return () => QuickActionPlan.IsAuthorized(authorize)
                     && QuickActionPlan.MatchesCurrentPrimarySession(sessionId, target.ExpectedOwnerSid);
 
@@ -780,13 +801,17 @@ namespace SoulLink.Services
             int configuredSession = target.Account.SessionId;
             string? configuredHost = target.Account.RdpHost;
             string? configuredLanBinding = target.Account.LanAgentBinding;
-            long logonTime = automation ? WtsSessionQuery.ReadIdentity(sessionId)?.LogonTime ?? 0 : 0;
+            long logonTime = automation || target.IsPrimaryQuickAction ? WtsSessionQuery.ReadIdentity(sessionId)?.LogonTime ?? 0 : 0;
             return () => QuickActionPlan.IsAuthorized(authorize)
                 && cfg.Accounts.Count(account => account?.Id == accountId) == 1
                 && cfg.Accounts.Any(account => account?.Id == accountId
                     && account.UserName == accountUser && account.SessionId == configuredSession
                     && account.RdpHost == configuredHost && account.LanAgentBinding == configuredLanBinding)
-                && (automation
+                && (target.IsPrimaryQuickAction
+                    ? ReferenceEquals(target.Account, QuickActionPlan.ConfiguredPrimaryAccount(cfg)) &&
+                        QuickActionPlan.MatchesCurrentPrimarySession(sessionId, target.ExpectedOwnerSid) &&
+                        logonTime != 0 && WtsSessionQuery.ReadIdentity(sessionId)?.LogonTime == logonTime
+                    : automation
                     ? logonTime != 0 && WtsSessionQuery.ReadIdentity(sessionId)?.LogonTime == logonTime
                     : AccountScope.Allows(accountUser, cfg) && !QuickActionPlan.IsPhysicalConsoleSession(sessionId))
                 && QuickActionPlan.MatchesSessionOwner(sessionId, target.ExpectedOwnerSid);

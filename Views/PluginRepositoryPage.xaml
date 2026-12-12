@@ -8,6 +8,19 @@
             <Setter Property="Margin" Value="8,0,0,0" />
             <Setter Property="MinWidth" Value="58" />
         </Style>
+        <Style x:Key="ClientCard" TargetType="Border" BasedOn="{StaticResource DesktopCard}">
+            <Setter Property="Margin" Value="0,0,0,8" />
+            <Setter Property="Padding" Value="18,14" />
+        </Style>
+        <Style x:Key="ClientSummary" TargetType="Button" BasedOn="{StaticResource DesktopLink}">
+            <Setter Property="Padding" Value="4,3" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        </Style>
+        <Style x:Key="ClientMetadata" TargetType="TextBlock">
+            <Setter Property="Margin" Value="0,3,0,0" />
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+        </Style>
         <Style x:Key="PluginPackageAction" TargetType="Button" BasedOn="{StaticResource PluginAction}">
             <Setter Property="Foreground" Value="{DynamicResource DesktopAccent}" />
             <Style.Triggers>
@@ -40,45 +53,24 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
         <DockPanel Margin="0,0,0,12">
-            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+            <StackPanel x:Name="ModuleActions" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                 <Button x:Name="ImportButton" Margin="0,0,8,0" Content="从文件导入"
                         Style="{StaticResource GhostButton}" Click="Import_Click" />
                 <Button x:Name="RefreshButton" Content="刷新" Style="{StaticResource GhostButton}" Click="Refresh_Click" />
-                <Button x:Name="AutoUpdateButton" Margin="8,0,0,0" Style="{StaticResource GhostButton}"
-                        AutomationProperties.Name="模块自动更新" Click="AutoUpdate_Click" />
+                <CheckBox x:Name="AutoUpdateButton" Margin="12,0,0,0" Content="自动更新" VerticalAlignment="Center"
+                          AutomationProperties.Name="模块自动更新总开关" Click="AutoUpdate_Click" />
             </StackPanel>
-            <TextBlock Text="模块仓库" FontSize="34" FontWeight="SemiBold" />
+            <TextBlock Text="模块仓库" FontSize="25" FontWeight="SemiBold" />
         </DockPanel>
         <StackPanel Grid.Row="1">
-            <Border x:Name="AutoUpdateSettings" Style="{StaticResource DesktopCard}" Visibility="Collapsed"
-                    HorizontalAlignment="Right" Margin="0,0,0,12" Padding="14,10" MinWidth="330">
-                <StackPanel>
-                    <DockPanel Margin="0,0,0,7">
-                        <Button x:Name="SelectAllAutoUpdates" DockPanel.Dock="Right" Content="全选"
-                                Style="{StaticResource GhostButton}" Click="SelectAllAutoUpdates_Click" />
-                        <TextBlock Text="自动更新模块" FontWeight="SemiBold" VerticalAlignment="Center" />
-                    </DockPanel>
-                    <TextBlock x:Name="NoAutoUpdateChoices" Text="安装模块后可在此选择。"
-                               Foreground="{DynamicResource TextSecondary}" Visibility="Collapsed" />
-                    <ScrollViewer MaxHeight="180" Focusable="False" VerticalScrollBarVisibility="Auto">
-                        <StackPanel x:Name="AutoUpdateChoices" />
-                    </ScrollViewer>
-                    <WrapPanel Margin="0,10,0,0" HorizontalAlignment="Right">
-                        <Button x:Name="DisableAutoUpdates" Content="关闭自动更新" Style="{StaticResource GhostButton}"
-                                Margin="0,0,8,0" Click="DisableAutoUpdates_Click" />
-                        <Button Content="取消" Style="{StaticResource GhostButton}" Margin="0,0,8,0"
-                                Click="CancelAutoUpdates_Click" />
-                        <Button x:Name="SaveAutoUpdates" Content="保存" Style="{StaticResource PrimaryButton}"
-                                Click="SaveAutoUpdates_Click" />
-                    </WrapPanel>
-                </StackPanel>
-            </Border>
             <DockPanel Margin="0,0,0,12">
                 <Button x:Name="ResetCategoryOrderButton" DockPanel.Dock="Right" Content="恢复标签顺序"
                         Style="{StaticResource GhostButton}" Margin="8,0,0,4" VerticalAlignment="Top"
                         IsEnabled="False" Click="ResetCategoryOrder_Click" />
                 <WrapPanel x:Name="CategoryTabs">
                     <Button x:Name="SoulLinkTab" Content="SoulLink拓展" Tag="soullink" Style="{StaticResource GhostButton}"
+                            Margin="0,0,8,4" Click="Category_Click" />
+                    <Button x:Name="ClientTab" Content="SoulLink客户端" Tag="clients" Style="{StaticResource GhostButton}"
                             Margin="0,0,8,4" Click="Category_Click" />
                     <Button x:Name="OfficialTab" Content="官方数据接口" Tag="official-data" Style="{StaticResource GhostButton}"
                             Margin="0,0,8,4" Click="Category_Click" />
@@ -88,19 +80,21 @@
                             Margin="0,0,8,4" Click="Category_Click" />
                 </WrapPanel>
             </DockPanel>
-            <Border x:Name="LoginNotice" Style="{StaticResource DesktopCard}" Margin="0,0,0,12"
-                    Padding="14,10" Visibility="Collapsed">
-                <DockPanel>
-                    <Button DockPanel.Dock="Right" Content="前往设置" Style="{StaticResource GhostButton}"
-                            Margin="12,0,0,0" Click="LoginSettings_Click" />
-                    <TextBlock Text="登录 SoulLink 账号后可从在线仓库下载和更新模块。经审核的社区模块包可以从文件导入并离线使用。"
-                               Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" TextWrapping="Wrap" />
-                </DockPanel>
-            </Border>
-            <TextBlock x:Name="OperationStatus" Margin="0,0,0,10" TextWrapping="Wrap"
-                       Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
-            <TextBlock x:Name="CatalogStatus" Margin="0,0,0,10" TextWrapping="Wrap"
-                       Visibility="Collapsed" Foreground="{DynamicResource AmberBrush}" />
+            <StackPanel x:Name="ModuleNotices">
+                <Border x:Name="LoginNotice" Style="{StaticResource DesktopCard}" Margin="0,0,0,12"
+                        Padding="14,10" Visibility="Collapsed">
+                    <DockPanel>
+                        <Button DockPanel.Dock="Right" Content="前往设置" Style="{StaticResource GhostButton}"
+                                Margin="12,0,0,0" Click="LoginSettings_Click" />
+                        <TextBlock Text="登录 SoulLink 账号后可从在线仓库下载和更新模块。经审核的社区模块包可以从文件导入并离线使用。"
+                                   Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" TextWrapping="Wrap" />
+                    </DockPanel>
+                </Border>
+                <TextBlock x:Name="OperationStatus" Margin="0,0,0,10" TextWrapping="Wrap"
+                           Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
+                <TextBlock x:Name="CatalogStatus" Margin="0,0,0,10" TextWrapping="Wrap"
+                           Visibility="Collapsed" Foreground="{DynamicResource AmberBrush}" />
+            </StackPanel>
         </StackPanel>
         <ScrollViewer x:Name="RepositoryCards" Grid.Row="2" Focusable="False" IsTabStop="False" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <StackPanel Margin="0,0,0,12">
@@ -130,60 +124,138 @@
                         </StackPanel>
                     </DockPanel>
                 </Button>
-                <Border x:Name="CoopClientCard" Style="{StaticResource DesktopCard}" Margin="0,0,0,8"
-                        Padding="18,14" Visibility="Collapsed">
-                    <DockPanel>
-                        <Button x:Name="DownloadCoopClient" DockPanel.Dock="Right" Style="{StaticResource PluginAction}"
-                                Content="下载 EXE 和说明" Margin="12,0,0,0" VerticalAlignment="Center"
-                                Click="DownloadCoopClient_Click" AutomationProperties.Name="下载联机狗粮独立客户端 EXE 和说明"/>
+                <Border x:Name="CoopClientCard" Style="{StaticResource ClientCard}" Visibility="Collapsed">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
                         <StackPanel>
-                            <TextBlock Text="SoulLink 联机狗粮独立客户端" FontSize="17" FontWeight="SemiBold"/>
-                            <TextBlock Text="作者 · SoulLink" Foreground="{DynamicResource TextSecondary}"/>
-                            <Button Style="{StaticResource PluginAction}" Margin="0,4,0,0" HorizontalAlignment="Left"
-                                    Content="点击查看详情" Click="CoopClientDetails_Click"
-                                    AutomationProperties.Name="查看联机狗粮独立客户端详情"/>
+                            <Button x:Name="CoopClientSummary" Style="{StaticResource ClientSummary}"
+                                    AutomationProperties.HelpText="{Binding Text, ElementName=CoopClientVersion}"
+                                    Click="CoopClientDetails_Click" AutomationProperties.Name="查看联机狗粮独立客户端详情">
+                                <StackPanel>
+                                    <TextBlock Text="SoulLink 联机狗粮独立客户端" FontSize="17" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                    <TextBlock Style="{StaticResource ClientMetadata}">
+                                        <Run Text="作者 · SoulLink　"/><Run x:Name="CoopClientVersion"/>
+                                    </TextBlock>
+                                    <TextBlock Text="点击查看详情" Foreground="{DynamicResource DesktopAccent}" Margin="0,4,0,0" />
+                                </StackPanel>
+                            </Button>
                             <TextBlock x:Name="CoopClientDetails" Visibility="Collapsed" TextWrapping="Wrap" Margin="0,6,0,0"
                                        Foreground="{DynamicResource TextSecondary}"
                                        Text="下载后直接运行 EXE。第一次分别填写联机地址和中转服务器地址并登录，以后自动登录。"/>
+                            <ProgressBar x:Name="CoopClientProgress" Visibility="Collapsed" Margin="0,10,12,0" Height="7"
+                                         Minimum="0" Maximum="100" AutomationProperties.Name="联机狗粮独立客户端的下载进度" />
                             <TextBlock x:Name="CoopClientStatus" Visibility="Collapsed" TextWrapping="Wrap" Margin="0,6,0,0"
                                        Foreground="{DynamicResource TextSecondary}" AutomationProperties.LiveSetting="Polite"/>
                         </StackPanel>
-                    </DockPanel>
+                        <Button x:Name="DownloadCoopClient" Grid.Column="1" Style="{StaticResource PluginAction}"
+                                Content="下载 EXE 和说明" VerticalAlignment="Center"
+                                Click="DownloadCoopClient_Click" AutomationProperties.Name="下载联机狗粮独立客户端 EXE 和说明"/>
+                    </Grid>
                 </Border>
-                <Border x:Name="RemoteClientCard" Style="{StaticResource DesktopCard}" Margin="0,0,0,8"
-                        Padding="18,14" Visibility="Collapsed">
-                    <DockPanel>
-                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+                <Border x:Name="RemoteClientCard" Style="{StaticResource ClientCard}" Visibility="Collapsed">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <Button x:Name="RemoteClientDetails" Style="{StaticResource ClientSummary}" Click="RemoteClientDetails_Click"
+                                    AutomationProperties.HelpText="{Binding Text, ElementName=RemoteClientVersion}"
+                                    AutomationProperties.Name="查看独立远控客户端详情与版本说明">
+                                <StackPanel>
+                                    <TextBlock Text="SoulLink 独立远控客户端" FontSize="17" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                    <TextBlock Style="{StaticResource ClientMetadata}">
+                                        <Run Text="作者 · SoulLink　"/><Run x:Name="RemoteClientVersion"/>
+                                    </TextBlock>
+                                    <TextBlock Text="点击查看详情" Foreground="{DynamicResource DesktopAccent}" Margin="0,4,0,0" />
+                                </StackPanel>
+                            </Button>
+                            <TextBlock x:Name="RemoteClientNotes" Margin="0,6,0,0" Visibility="Collapsed"
+                                       Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+                            <TextBlock x:Name="RemoteClientLocation" Margin="0,4,0,0" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+                            <ProgressBar x:Name="RemoteClientProgress" Visibility="Collapsed" Margin="0,10,12,0" Height="7"
+                                         Minimum="0" Maximum="100" AutomationProperties.Name="独立远控客户端的下载进度" />
+                            <TextBlock x:Name="RemoteClientStatus" Margin="0,4,0,0" Visibility="Collapsed" TextWrapping="Wrap"
+                                       AutomationProperties.LiveSetting="Polite" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                             <Button x:Name="DownloadRemoteClient" Style="{StaticResource PluginAction}" Content="下载 EXE"
                                     Click="DownloadRemoteClient_Click" AutomationProperties.Name="下载 SoulLink 独立远控客户端 EXE" />
                             <Button x:Name="OpenRemoteClientFolder" Style="{StaticResource PluginAction}" Content="打开文件夹"
                                     Click="OpenRemoteClientFolder_Click" AutomationProperties.Name="打开独立远控客户端所在文件夹" />
                         </StackPanel>
-                        <StackPanel>
-                            <TextBlock Text="SoulLink 独立远控客户端" FontSize="17" FontWeight="SemiBold" />
-                            <TextBlock Text="作者 · SoulLink" Foreground="{DynamicResource TextSecondary}" Margin="0,3,0,0" />
-                            <Button x:Name="RemoteClientDetails" Style="{StaticResource PluginAction}" Margin="0,4,0,0"
-                                    HorizontalAlignment="Left" Click="RemoteClientDetails_Click"
-                                    AutomationProperties.Name="查看独立远控客户端详情与版本说明">
-                                <TextBlock Text="可复制到另一台 Windows 电脑使用 · 点击查看详情" TextWrapping="Wrap" />
-                            </Button>
-                            <TextBlock x:Name="RemoteClientNotes" Margin="0,6,0,0" Visibility="Collapsed"
-                                       Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
-                            <TextBlock x:Name="RemoteClientLocation" Margin="0,4,0,0" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
-                            <TextBlock x:Name="RemoteClientStatus" Margin="0,4,0,0" Visibility="Collapsed" TextWrapping="Wrap"
-                                       AutomationProperties.LiveSetting="Polite" />
-                        </StackPanel>
-                    </DockPanel>
+                    </Grid>
                 </Border>
+                <ItemsControl x:Name="MobileClientCards" Visibility="Collapsed">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border Style="{StaticResource ClientCard}">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel>
+                                        <Button x:Name="MobileClientSummary" Style="{StaticResource ClientSummary}"
+                                                AutomationProperties.HelpText="{Binding VersionLabel}"
+                                                Click="MobileClientDetails_Click" AutomationProperties.Name="{Binding DetailsLabel}">
+                                            <StackPanel>
+                                                <TextBlock Text="{Binding Name}" FontSize="17" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                                <TextBlock Style="{StaticResource ClientMetadata}">
+                                                    <Run Text="作者 · SoulLink　"/><Run Text="{Binding VersionLabel, Mode=OneWay}"/>
+                                                </TextBlock>
+                                                <TextBlock Text="{Binding Hint}" Foreground="{DynamicResource DesktopAccent}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                        </Button>
+                                        <TextBlock Text="{Binding Details}" Margin="4,6,0,0" Foreground="{DynamicResource TextSecondary}"
+                                                   TextWrapping="Wrap" Visibility="{Binding Expanded, Converter={StaticResource ShowWhenTrue}}" />
+                                        <TextBlock Text="{Binding Location}" Margin="4,4,0,0" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding Status}" Margin="4,4,0,0" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding HasError}" Value="True">
+                                                            <Setter Property="Foreground" Value="{DynamicResource RoseBrush}" />
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding Status}" Value="{x:Null}">
+                                                            <Setter Property="Visibility" Value="Collapsed" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button x:Name="DownloadMobileClient" Style="{StaticResource PluginAction}" Content="{Binding Action}"
+                                                IsEnabled="{Binding CanDownload}" Click="DownloadMobileClient_Click" AutomationProperties.Name="{Binding DownloadLabel}" />
+                                        <Button x:Name="OpenMobileClientFolder" Style="{StaticResource PluginAction}" Content="打开文件夹"
+                                                IsEnabled="{Binding CanOpen}" Click="OpenMobileClientFolder_Click" AutomationProperties.Name="{Binding FolderLabel}" />
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
                 <Border x:Name="EmptyState" Style="{StaticResource DesktopCard}" Visibility="Collapsed"
                         Padding="18,16">
                     <TextBlock x:Name="EmptyStateText" Foreground="{DynamicResource TextSecondary}" />
                 </Border>
+                <CheckBox x:Name="CategoryUpdates" Content="自动更新本分类全部已安装模块" Margin="16,5,0,10"
+                          Click="SelectAllAutoUpdates_Click" />
                 <ItemsControl x:Name="PluginList">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
                             <Border Style="{StaticResource DesktopCard}" Padding="18,14" Margin="0,0,0,8">
-                                <Grid>
+                                <DockPanel>
+                                  <CheckBox DockPanel.Dock="Left" VerticalAlignment="Center" Margin="0,0,14,0"
+                                      AutomationProperties.Name="{Binding AutoUpdateLabel}" ToolTip="{Binding AutoUpdateLabel}"
+                                      IsEnabled="{Binding Installed}" IsChecked="{Binding UpdateSelected, Mode=OneWay}"
+                                      Click="ModuleUpdate_Click" />
+                                  <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
@@ -263,6 +335,7 @@
                                                 Visibility="{Binding Installed, Converter={StaticResource ShowWhenTrue}}" />
                                     </StackPanel>
                                 </Grid>
+                            </DockPanel>
                             </Border>
                         </DataTemplate>
                     </ItemsControl.ItemTemplate>

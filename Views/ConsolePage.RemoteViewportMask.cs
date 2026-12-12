@@ -42,6 +42,7 @@ public partial class ConsolePage
     private readonly Dictionary<UserRow, RemoteMaskOperation> _remoteMasks = new();
     private readonly Dictionary<UserRow, RemoteMaskReceipt> _remoteMaskReceipts = new();
     private readonly Dictionary<Button, (UserRow Row, Func<bool> UsesInfoBar)> _remoteMaskTileButtons = new();
+    private readonly RdpRemoteMaskRetirements _remoteMaskRetirements = new();
     private IDisposable? _remoteMaskTick;
 
     private void WireRemoteViewportMask()
@@ -49,7 +50,7 @@ public partial class ConsolePage
         GeneralSettingsPanel.RemoteViewportMaskChanged += (account, requested) =>
             SetRemoteViewportMask(_rows.Find(row => ReferenceEquals(row.Account, account)), requested);
         Loaded += (_, _) => RefreshRemoteViewportMask();
-        Unloaded += (_, _) => CloseRemoteViewportMask();
+        Unloaded += (_, _) => _ = CloseRemoteViewportMaskAsync();
     }
 
     private void CaptureRemoteMaskSettingsTarget()
@@ -96,7 +97,7 @@ public partial class ConsolePage
 
     private void SetRemoteViewportMask(UserRow? row, bool requested)
     {
-        if (row == null || !RdpRemoteMaskSession.UsesSessionHelper(row.Account.RdpBackend)) return;
+        if (_closedForNativeStartup || row == null || !RdpRemoteMaskSession.UsesSessionHelper(row.Account.RdpBackend)) return;
         _remoteMasks.TryGetValue(row, out var existing);
         if (!RdpRemoteMaskSession.SupportsManualSwitch(row.Account.RdpBackend))
         {
@@ -215,7 +216,7 @@ public partial class ConsolePage
 
     private void RefreshRemoteViewportMask()
     {
-        if (!IsLoaded) return;
+        if (_closedForNativeStartup || !IsLoaded) return;
         foreach (var operation in _remoteMasks.Values.ToArray())
             UpdateRemoteMaskLease(operation);
         bool awaitingLogin = false;
@@ -497,18 +498,27 @@ public partial class ConsolePage
         AutomationProperties.SetHelpText(button, detail);
     }
 
-    private void CloseRemoteViewportMask()
+    private Task CloseRemoteViewportMaskAsync()
     {
         _remoteMaskTick?.Dispose();
         _remoteMaskTick = null;
         var retiring = _remoteMasks.Values.ToArray();
         _remoteMasks.Clear();
         _remoteMaskReceipts.Clear();
-        foreach (var operation in retiring) _ = FinishMaskClosureAsync(operation);
+        return retiring.Length == 0 ? _remoteMaskRetirements.Completion
+            : _remoteMaskRetirements.Track(retiring.Select(FinishMaskClosureAsync));
     }
 
     private static async Task FinishMaskClosureAsync(RemoteMaskOperation operation)
     {
-        if (await operation.Lease.StopAsync()) SetAutoMaskInputGuard(operation, null);
+        try
+        {
+            if (await operation.Lease.StopAsync()) SetAutoMaskInputGuard(operation, null);
+        }
+        catch (Exception ex)
+        {
+            ApplicationLog.Write("RDP", $"远端遮罩撤除失败 · 会话 {operation.Target.Login.Id} · {ex.GetType().Name}",
+                operation.Target.Account.UserName);
+        }
     }
 }

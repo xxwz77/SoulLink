@@ -142,6 +142,7 @@ namespace SoulLink.Services
             public object AutomationSource = new();
             public volatile BgiLogTail PublishedTail = new(Array.Empty<BgiLogLine>(), 0);
             public int TailChars;
+            public string TailDisplayLevel = "";
 
             public void InvalidateAutomationSource()
             {
@@ -1693,26 +1694,20 @@ namespace SoulLink.Services
                 }
 
                 // 拾取行：归到当前配置组。
-                int pi = line.IndexOf("交互或拾取", StringComparison.Ordinal);
-                if (pi >= 0)
+                foreach (var pick in logLine.PickEvents)
                 {
-                    int q1 = line.IndexOf('"', pi);
-                    int q2 = q1 >= 0 ? line.IndexOf('"', q1 + 1) : -1;
-                    if (q1 >= 0 && q2 > q1)
-                    {
-                        string item = line.Substring(q1 + 1, q2 - q1 - 1).Trim();
-                        if (item.Length > 0 && item != "无有效结果")
-                        {
-                            string key = e.CurrentGroup.Length == 0 ? "（未标注配置组）" : e.CurrentGroup;
-                            if (!e.PicksByGroup.TryGetValue(key, out var bag))
-                            { bag = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase); e.PicksByGroup[key] = bag; }
-                            bag.TryGetValue(item, out int c); bag[item] = c + 1;
-                        }
-                    }
+                    if (!pick.IsPicked) continue;
+                    string key = e.CurrentGroup.Length == 0 ? "（未标注配置组）" : e.CurrentGroup;
+                    if (!e.PicksByGroup.TryGetValue(key, out var bag))
+                    { bag = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase); e.PicksByGroup[key] = bag; }
+                    bag.TryGetValue(pick.Item, out int count);
+                    bag[pick.Item] = count + 1;
                 }
 
                 // 尾窗：只保留今天 + 最近一段。
                 if (BgiLogParser.IsTaskDetail(line)) e.LastTaskLine = line.Length > 400 ? line[..400] + "…" : line;
+                // Reset even for a header with no level. An empty tail also marks a source change.
+                if (stamp.Success || e.Tail.Count == 0 || !hasLogTime) e.TailDisplayLevel = level;
                 PushTail(e, at, level, line, logLine.OriginalText, hasLogTime);
             }
 
@@ -1740,7 +1735,8 @@ namespace SoulLink.Services
             // 展示仍使用短行。自动化只使用完整原文，超出尾窗预算的单行不提供原文。
             string preview = text.Length > 400 ? text[..400] + "…" : text;
             string? original = raw.Length <= TailBudgetChars - preview.Length - 32 ? raw : null;
-            var line = new BgiLogLine(at, level, preview, e.NextSeq++, original, hasLogTime);
+            var line = new BgiLogLine(at, level, preview, e.NextSeq++, original, hasLogTime)
+                { DisplayLevel = e.TailDisplayLevel };
             e.Tail.Enqueue(line);
             e.TailChars += line.RetainedChars;
             while (e.Tail.Count > TailMaxLines || e.TailChars > TailBudgetChars)

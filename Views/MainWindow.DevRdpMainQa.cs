@@ -63,11 +63,13 @@ public partial class MainWindow
         if(_qaConsole==null || _qaAccounts?.Items.Count!=2 || _qaFixture==null ||
            !App.IsMainUiQaFixture || !ReferenceEquals(Application.Current.MainWindow,this))
             throw new InvalidOperationException("Not the real main-window QA branch.");
+        await VerifyQaOpenSelectionAsync();
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(12));
         _qaConsole.VerifyNormalQaSelectorForFixture(false);
         _qaConsole.ClickQaOpenForFixture();
         while(_qaFixture.Targets.Count<1)await Task.Delay(10,timeout.Token);
         await _qaConsole.VerifyNativeBackgroundRefusesForFixtureAsync();
+        await Dispatcher.InvokeAsync(UpdateLayout, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
         await VerifyVisibilityOnRealTabAsync(_qaFixture.Connections[0],timeout.Token);
         _qaConsole.ShowQaConfigForFixture();
         _qaConsole.VerifyNormalQaSelectorForFixture(true);
@@ -85,11 +87,12 @@ public partial class MainWindow
         await UntilAsync(()=>portrait.WantsPaint,timeout.Token);
         await portrait.Frame(1);
         await UntilAsync(()=>a3.Card!.ReadOfflineFixture().FramesPainted==1,timeout.Token);
-        _qaConsole.SetNativeViewportForOfflineFixture(0,true);
-        await UntilAsync(()=>Math.Abs(_qaConsole.LockedViewportRatio-(double)portrait.PixelWidth/portrait.PixelHeight)<1e-9,
-            timeout.Token);
+        _qaConsole.SetNativeViewportForOfflineFixture(NativeRdpFit.Complete,true);
+        await UntilAsync(()=>a3.Card!.ViewportForOfflineFixture() is { Stretch: Stretch.Uniform } viewport &&
+            Math.Abs(viewport.RasterAspect-(double)portrait.PixelWidth/portrait.PixelHeight)<1e-9 &&
+            _qaConsole.LockedViewportRatio==0,timeout.Token);
         if(a3.Starts!=1 || a3.Disposals!=0)throw new InvalidOperationException("The other native tab did not use its own portrait raster.");
-        _qaConsole.SetNativeViewportForOfflineFixture(1,false);
+        _qaConsole.SetNativeViewportForOfflineFixture(NativeRdpFit.Stretch,false);
         Console.WriteLine("PASS second native tab uses its own portrait raster instead of another account's ratio");
         _qaConsole.ShowQaConfigForFixture();
         // Reopen A2 while A3 is alive; switching must leave A3's exact handle running.
@@ -110,7 +113,53 @@ public partial class MainWindow
         await VerifyQaRenderOnlyForFixtureAsync();
         await VerifyQaNativeScopedLogoffForFixtureAsync();
         await VerifyFrozenNativeCanvasForFixtureAsync();
-        Console.WriteLine("PASS real App QA startup > normal ConsolePage XAML: single three-way selector, no checkbox, saved-backend JSON roundtrip and legacy defaults, exact mock A2 and A3 through original Open, native auto/login/reconnect safely refused");
+        Console.WriteLine("PASS real App QA startup: three-way selector and saved-backend defaults, exact mock A2 and A3 opens, native auto/login/reconnect safely refused.");
+    }
+
+    private async Task VerifyQaOpenSelectionAsync()
+    {
+        var console = _qaConsole!;
+        var provider = _qaFixture!;
+        var a2 = App.Config.Accounts.Single(account => account.Id == "fixture-a2");
+        var a3 = App.Config.Accounts.Single(account => account.Id == "fixture-a3");
+        var a2Backend = a2.RdpBackend;
+        var a3Backend = a3.RdpBackend;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        await Dispatcher.InvokeAsync(UpdateLayout, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        try
+        {
+            console.VerifyQaOpenSelectionScrollForFixture();
+            a2.RdpBackend = a3.RdpBackend = RdpClientBackend.SoulLink;
+            console.CheckQaOpenFromListForFixture(a2.Id);
+            console.ClickQaOpenSelectedForFixture(1);
+            await UntilAsync(() => provider.Connections.Count == 1, timeout.Token);
+            var first = provider.Connections[0];
+            first.Start();
+            await UntilAsync(() => first.Session != null, timeout.Token);
+            var originalSession = first.Session;
+            if (!console.IsQaNativeTabForFixture("A2"))
+                throw new InvalidOperationException("A single checked SoulLink RDP user did not open its own tab.");
+
+            console.ShowQaConfigForFixture();
+            console.CheckQaOpenFromListForFixture(a3.Id);
+            console.ClickQaOpenSelectedForFixture(2);
+            await UntilAsync(() => provider.Connections.Count == 2, timeout.Token);
+            if (!provider.Targets.SequenceEqual(new[] { "A2", "A3" }) || !console.IsQaNativeTabForFixture("A3") ||
+                first.Starts != 1 || first.Disposals != 0 || !ReferenceEquals(first.Session, originalSession))
+                throw new InvalidOperationException("Opening both checked users opened an extra connection or replaced the existing one.");
+            Console.WriteLine("PASS checked SoulLink RDP opens one and two selected users, preserves an existing connection, and keeps the user list scroll and editor in place.");
+        }
+        finally
+        {
+            console.SetRdpOpenSelected(a2.Id, false);
+            console.SetRdpOpenSelected(a3.Id, false);
+            await console.CloseQaViewAsync();
+            a2.RdpBackend = a2Backend;
+            a3.RdpBackend = a3Backend;
+            provider.Targets.Clear();
+            provider.Connections.Clear();
+            console.SelectQaAccount(a2);
+        }
     }
 
     private async Task VerifyVisibilityOnRealTabAsync(QaFixtureProvider.Connection a2,CancellationToken ct)
@@ -156,18 +205,18 @@ public partial class MainWindow
         var card=a2.Card!;
         var console=_qaConsole!;
         long before=card.ReadOfflineFixture().FramesPainted;
-        console.SetNativeViewportForOfflineFixture(1,false);
+        console.SetNativeViewportForOfflineFixture(NativeRdpFit.Stretch,false);
         await UntilAsync(()=>card.ViewportForOfflineFixture() is
             {Stretch:Stretch.Fill,Scroll:ScrollBarVisibility.Disabled},ct);
 
-        console.SetNativeViewportForOfflineFixture(2,false);
+        console.SetNativeViewportForOfflineFixture(NativeRdpFit.Original,false);
         var dpi=VisualTreeHelper.GetDpi(card);
         var expected=NativeRdpFrameViewport.ExactDevicePixels(same.PixelWidth,same.PixelHeight,dpi);
         await UntilAsync(()=>card.ViewportForOfflineFixture() is {Scroll:ScrollBarVisibility.Auto} p && p.PixelSize==expected,ct);
         var logical=NativeRdpFrameViewport.ExactDevicePixels(1600,900,new DpiScale(1.25,1.5));
         if(logical!=new Size(1280,600))throw new InvalidOperationException("Original scale not converted from physical pixels.");
 
-        console.SetNativeViewportForOfflineFixture(0,false);
+        console.SetNativeViewportForOfflineFixture(NativeRdpFit.Complete,false);
         await UntilAsync(()=>card.ViewportForOfflineFixture() is
             {Stretch:Stretch.Uniform,Scroll:ScrollBarVisibility.Disabled},ct);
         Width=MinWidth;Height=MinHeight; // small real viewport
@@ -175,14 +224,15 @@ public partial class MainWindow
         await Task.Delay(95,ct);
         Width=1260;Height=540; // wide real viewport
         UpdateLayout();
-        console.SetNativeViewportForOfflineFixture(1,true);
-        await UntilAsync(()=>card.ViewportForOfflineFixture() is {Stretch:Stretch.Uniform} &&
-            Math.Abs(console.LockedViewportRatio-(double)same.PixelWidth/same.PixelHeight)<1e-9,ct);
+        console.SetNativeViewportForOfflineFixture(NativeRdpFit.Complete,true);
+        await UntilAsync(()=>card.ViewportForOfflineFixture() is { Stretch: Stretch.Uniform } viewport &&
+            Math.Abs(viewport.RasterAspect-(double)same.PixelWidth/same.PixelHeight)<1e-9 &&
+            console.LockedViewportRatio==0,ct);
         if(a2.Starts!=1 || a2.Disposals!=0 || !ReferenceEquals(a2.Session,same) ||
             card.ReadOfflineFixture().FramesPainted!=before || !card.ShowsSurfaceForOfflineFixture())
             throw new InvalidOperationException("Local scale, aspect lock or window size changed the transport or counted a new frame.");
-        console.SetNativeViewportForOfflineFixture(1,false);
-        Console.WriteLine("PASS local scale (fill/1:1/fit), small and wide normal tab, actual raster aspect lock, physical DPI conversion; no extra paint or reopen");
+        console.SetNativeViewportForOfflineFixture(NativeRdpFit.Stretch,false);
+        Console.WriteLine("PASS local scale (fill/1:1/fit), small and wide normal tab, native raster aspect and physical DPI conversion; no extra paint or reopen");
     }
 
     private static async Task VerifyDisplayModesOnTabAsync(QaFixtureProvider.Connection a2,

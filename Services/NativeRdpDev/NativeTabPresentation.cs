@@ -45,7 +45,7 @@ internal readonly record struct NativeTabPresentationStatus(DevGraphicsMode Requ
         DevGraphicsMode.Auto => SupportsAuto,
         DevGraphicsMode.Reduced => SupportsLocalModes && SupportsReduced,
         DevGraphicsMode.Hidden => SupportsLocalModes,
-        DevGraphicsMode.RemotePause => SupportsLocalModes && RemotePauseSupported && ExperimentalModule.Enabled,
+        DevGraphicsMode.RemotePause => SupportsLocalModes && RemotePauseSupported,
         _ => false
     };
 }
@@ -66,7 +66,7 @@ internal sealed class NativeTabPresentation : IDisposable
     private readonly NativeRemoteMaskFrameCadence _remoteMaskCapture = new();
     private bool _concealUnconfirmedMask, _visibilityKnown;
     private long _maskPollDeadline;
-    private bool _autoRemotePause;
+    private bool _autoRemotePause, _backgroundIdle;
     private DevGraphicsMode _requested,_beforeFreeze;
     private long _freezeStarted;
     private long _acceptedPdus;
@@ -109,6 +109,30 @@ internal sealed class NativeTabPresentation : IDisposable
 
     private bool _captureInUse;
 
+    // A hidden normal/reduced tab has no local freeze to settle. The worker
+    // still needs two fresh, connection-bound idle replies before sending.
+    private bool BackgroundCandidate => _visibilityKnown && !_visible && !_retired &&
+        _requested is DevGraphicsMode.Normal or DevGraphicsMode.Reduced &&
+        !_captureInUse && !MaskCaptureActive && !_concealUnconfirmedMask && RemoteAllowed;
+
+    internal static bool MayPauseBackground(object mount)
+    {
+        if (!Current.TryGetValue(mount, out var owner)) return false;
+        lock (owner._gate) return owner.BackgroundCandidate;
+    }
+
+    internal static void SetBackgroundIdle(object mount, bool idle)
+    {
+        if (!Current.TryGetValue(mount, out var owner)) return;
+        lock (owner._gate)
+        {
+            idle &= owner.BackgroundCandidate;
+            if (owner._backgroundIdle == idle) return;
+            owner._backgroundIdle = idle;
+            owner.UpdateRemoteIntent();
+        }
+    }
+
     internal static void SetCaptureInUse(object mount, bool active)
     {
         if (!Current.TryGetValue(mount, out var owner)) return;
@@ -132,6 +156,11 @@ internal sealed class NativeTabPresentation : IDisposable
             }
             _visibilityKnown=true;
             _visible=visible;
+            if (_backgroundIdle)
+            {
+                _backgroundIdle=false;
+                UpdateRemoteIntent();
+            }
             if (!visible) SettleFreezeLocked();
             Apply();
         }
@@ -183,7 +212,7 @@ internal sealed class NativeTabPresentation : IDisposable
         }
     }
 
-    private bool RemoteAllowed=>_remoteOwner && ExperimentalModule.Enabled &&
+    private bool RemoteAllowed=>_remoteOwner &&
         _remoteOutput is {} output && output.Capabilities.HasFlag(DevNativeOutputCapability.Suppress);
 
     internal void SetVerifiedRemoteOwner(bool verified)
@@ -199,11 +228,12 @@ internal sealed class NativeTabPresentation : IDisposable
     private void UpdateRemoteIntent()
     {
         long epoch=++_remoteEpoch;
-        _remoteCurrent=(_requested==DevGraphicsMode.RemotePause ||
+        _backgroundIdle &= BackgroundCandidate;
+        _remoteCurrent=(_backgroundIdle || _requested==DevGraphicsMode.RemotePause ||
             _requested==DevGraphicsMode.Auto && _autoRemotePause && !_keepAutoPicture) ? Current : null;
         bool Current()
         {
-            lock(_gate)return !_retired && _remoteEpoch==epoch && _frozen &&
+            lock(_gate)return !_retired && _remoteEpoch==epoch && (_backgroundIdle ? BackgroundCandidate : _frozen) &&
                 !_captureInUse && !MaskCaptureActive && RemoteAllowed;
         }
     }
@@ -233,13 +263,12 @@ internal sealed class NativeTabPresentation : IDisposable
                     UpdateRemoteIntent();
                     return Status();
                 }
-                if(IsFreeze(requested))
-                {
-                    _beforeFreeze=_requested;
-                    _freezeStarted=_time.GetTimestamp();
-                }
+                if(IsFreeze(requested)) _beforeFreeze=_requested;
                 _requested=requested;
                 _autoFreezeDeclined=false;
+                // Auto protection can be armed while another mode is selected.
+                // Its first pending copy needs the same full budget as a manual freeze.
+                if(WantsFrozen) _freezeStarted=_time.GetTimestamp();
                 UpdateRemoteIntent();
                 _reducedSubmitted=false;
                 _frozen=false;
@@ -294,8 +323,8 @@ internal sealed class NativeTabPresentation : IDisposable
     // native single-cache has already advanced past.
     private void CancelPending(bool timedOut)
     {
+        if(_requested!=DevGraphicsMode.Auto)_requested=_beforeFreeze;
         if(_requested==DevGraphicsMode.Auto)_autoFreezeDeclined=true;
-        else _requested=_beforeFreeze;
         UpdateRemoteIntent();
         _frozen=false;
         _reducedSubmitted=false;
@@ -338,30 +367,34 @@ internal sealed class NativeTabPresentation : IDisposable
         Interlocked.Increment(ref _blitSerial);
     }
 
-    internal void Accept(EndurancePoll next,Func<EnduranceFrame,bool> stageComplete)
+    // An invisible host has no fit pulse. Request just one UI settle when its
+    // outstanding copy drains, without touching the WPF canvas on the worker.
+    internal bool Accept(EndurancePoll next,Func<EnduranceFrame,bool> stageComplete)
     {
         lock(_gate)
         {
-            if(_retired)return;
+            if(_retired)return false;
             bool wasInFlight=_copyInFlight;
             _copyInFlight=false;
-            if(next.AcceptedPdus>0)
-                _acceptedPdus+=Math.Min(long.MaxValue-_acceptedPdus,next.AcceptedPdus);
+            bool settle=wasInFlight && !_visible && !_frozen && WantsFrozen;
+            // DevSustainSession reports a cumulative count, or zero on idle polls.
+            _acceptedPdus=Math.Max(_acceptedPdus,next.AcceptedPdus);
             if(next.Output is {} output)
             {
                 _bitmapUpdates=output.BitmapUpdates;
                 _remoteOutput=output;
             }
             if(_frozen || WantsFrozen && !wasInFlight || wasInFlight &&
-                (_maskPollDeadline != _remoteMaskCapture.Deadline || _maskPollDeadline != 0 && !MaskCaptureActive)) return;
+                (_maskPollDeadline != _remoteMaskCapture.Deadline || _maskPollDeadline != 0 && !MaskCaptureActive)) return settle;
             long before=Interlocked.Read(ref _blitSerial);
-            if(next.Frame is not {} frame || !next.NamedLogin || !stageComplete(frame))return;
+            if(next.Frame is not {} frame || !next.NamedLogin || !stageComplete(frame))return settle;
             if(_requested==DevGraphicsMode.Reduced && Running)
             {
                 _reducedSubmitted=true;
                 _lastSubmitted=_time.GetTimestamp();
                 _blitsBeforeSubmit=before;
             }
+            return settle;
         }
     }
 

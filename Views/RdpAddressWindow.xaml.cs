@@ -15,6 +15,7 @@ namespace SoulLink.Views
         public RdpAddressWindow(Account account)
         {
             InitializeComponent();
+            SoulLink.Services.Dialogs.ClipRoundedFrame(DialogFrame);
             _account = account;
 
             TitleText.Text = account.Caption;

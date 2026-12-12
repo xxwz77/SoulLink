@@ -1,0 +1,118 @@
+--- a/vendor/ironrdp-egfx-0.5.0/src/decode.rs
++++ b/vendor/ironrdp-egfx-0.5.0/src/decode.rs
+@@ -186,6 +186,27 @@
+         )
+     }
+ 
++    /// Converts one clipped region. Chroma coordinates stay relative to the
++    /// whole picture, even for odd offsets and macroblock-padded strides.
++    pub fn rgba_region(&self, left: u16, top: u16, right: u16, bottom: u16) -> Option<Vec<u8>> {
++        if left >= right || top >= bottom || right > self.width || bottom > self.height {
++            return None;
++        }
++        let pixels = usize::from(right - left).checked_mul(usize::from(bottom - top))?;
++        let mut out = Vec::with_capacity(pixels.checked_mul(4)?);
++        let left = usize::from(left);
++        for row in usize::from(top)..usize::from(bottom) {
++            let y = self.luma_row(row)?;
++            let u = self.u_row(row / 2)?;
++            let v = self.v_row(row / 2)?;
++            for (offset, &luma) in y[left..usize::from(right)].iter().enumerate() {
++                let chroma = (left + offset) / 2;
++                out.extend_from_slice(&crate::avc444::yuv_to_rgba(luma, u[chroma], v[chroma]));
++            }
++        }
++        Some(out)
++    }
++
+     /// Converts the picture to RGBA with the full-range BT.709 transform of MS-RDPEGFX AVC420
+     /// streams ([MS-RDPEGFX] 3.3.8.3.1, "Color Conversion").
+     ///
+--- a/vendor/ironrdp-egfx-0.5.0/src/client.rs
++++ b/vendor/ironrdp-egfx-0.5.0/src/client.rs
+@@ -1315,10 +1315,24 @@
+ 
+         // A decoder returning YUV planes is converted with the transform MS-RDPEGFX
+         // specifies, whatever matrix it would convert with itself.
++        // Keep the entire decoder reference picture, but convert only the
++        // clipped regions actually consumed by the compositor.
++        enum Picture {
++            Yuv(crate::decode::Yuv420Frame),
++            Rgba(crate::decode::DecodedFrame),
++        }
++        impl Picture {
++            fn width(&self) -> u32 {
++                match self { Self::Yuv(p) => u32::from(p.width()), Self::Rgba(p) => p.width() }
++            }
++            fn height(&self) -> u32 {
++                match self { Self::Yuv(p) => u32::from(p.height()), Self::Rgba(p) => p.height() }
++            }
++        }
+         let frame = if decoder.supports_yuv420() {
+-            decoder.decode_yuv420(stream.data).map(|picture| picture.to_rgba())
++            decoder.decode_yuv420(stream.data).map(Picture::Yuv)
+         } else {
+-            decoder.decode(stream.data)
++            decoder.decode(stream.data).map(Picture::Rgba)
+         }
+         .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+ 
+@@ -1384,7 +1398,12 @@
+             // No region metadata: fall back to the single bounding-box update,
+             // copying from the frame origin. This matches the pre-#2042 behavior
+             // for streams that legitimately omit regionRects.
+-            let cropped_data = crop_decoded_frame(frame.data(), frame.width(), frame.height(), dest_width, dest_height);
++            let cropped_data = match &frame {
++                Picture::Yuv(p) if dest_width > 0 && dest_height > 0 => p.rgba_region(0, 0, dest_width, dest_height)
++                    .ok_or_else(|| pdu_other_err!("invalid AVC420 destination"))?,
++                Picture::Yuv(_) => Vec::new(),
++                Picture::Rgba(p) => crop_decoded_frame(p.data(), p.width(), p.height(), dest_width, dest_height),
++            };
+             emit_avc420(dest_rect.clone(), cropped_data);
+             return Ok(());
+         }
+@@ -1428,7 +1447,11 @@
+ 
+             // Copy pixels (x, y) -> (x, y): the source in the decoded frame is the
+             // region's own top-left, not the frame origin.
+-            let data = copy_frame_region(frame.data(), frame.width(), &clipped);
++            let data = match &frame {
++                Picture::Yuv(p) => p.rgba_region(clipped.left, clipped.top, clipped.right, clipped.bottom)
++                    .ok_or_else(|| pdu_other_err!("invalid AVC420 clipped region"))?,
++                Picture::Rgba(p) => copy_frame_region(p.data(), p.width(), &clipped),
++            };
+             emit_avc420(clipped, data);
+         }
+         Ok(())
+--- a/src/rendered_gfx_probe.rs
++++ b/src/rendered_gfx_probe.rs
+@@ -50,6 +50,29 @@
+ }
+ 
+ pub(crate) type SharedEvidence = Arc<Mutex<RenderedEvidence>>;
++
++#[test]
++fn software_regions_match_full_conversion_for_all_odd_offsets_and_padded_strides() {
++    let plane = |n: usize, step: usize| (0..n).map(|i| (step*i) as u8).collect();
++    let picture=Yuv420Frame::new(7,5,plane(40,17),8,plane(15,79),plane(15,53),5).unwrap();
++    let full=picture.to_rgba();
++    for top in 0..5 {
++        for bottom in top+1..=5 {
++            for left in 0..7 {
++                for right in left+1..=7 {
++                    let expected:Vec<_>=(top..bottom).flat_map(|row| {
++                        let start=usize::from(row*7+left)*4;
++                        full.data()[start..start+usize::from(right-left)*4].iter().copied()
++                    }).collect();
++                    assert_eq!(picture.rgba_region(left,top,right,bottom).unwrap(),expected);
++                }
++            }
++        }
++    }
++    assert!(picture.rgba_region(1,0,1,1).is_none());
++    assert!(picture.rgba_region(0,0,8,1).is_none());
++    assert!(picture.rgba_region(0,0,1,6).is_none());
++}
+ 
+ struct NamedDecoder {
+     decoder: WindowsMfH264,

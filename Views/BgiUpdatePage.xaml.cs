@@ -46,7 +46,6 @@ namespace SoulLink.Views
             public string DisplayLabel => System.IO.Path.GetFileName(Path);
         }
         private bool _running;
-        private bool _experimentalVisible;
         private readonly List<string> _logLines = new List<string>();
 
         public BgiUpdatePage()
@@ -74,8 +73,6 @@ namespace SoulLink.Views
             };
             Loaded += (_, __) =>
             {
-                DesktopPlugins.Changed += RefreshExperimentalVisibility;
-                RefreshExperimentalVisibility();
                 BgiDataCenter.AccountDataChanged += OnSharedDataChanged;
                 MobileUpdateService.SettingsSaved += OnMobileUpdateSettingsSaved;
                 RefreshSavedManualSource();
@@ -84,23 +81,12 @@ namespace SoulLink.Views
             };
             Unloaded += (_, __) =>
             {
-                DesktopPlugins.Changed -= RefreshExperimentalVisibility;
                 BgiDataCenter.AccountDataChanged -= OnSharedDataChanged;
                 MobileUpdateService.SettingsSaved -= OnMobileUpdateSettingsSaved;
             };
         }
 
         internal void SetTrustEntriesActive(bool active) => UpdateTrustEntries.SetActive(active);
-
-        private void RefreshExperimentalVisibility()
-        {
-            if (!Dispatcher.CheckAccess()) { _ = Dispatcher.InvokeAsync(RefreshExperimentalVisibility); return; }
-            var experimental = ExperimentalModule.Enabled;
-            if (_experimentalVisible == experimental) return;
-            _experimentalVisible = experimental;
-            foreach (var row in _rows)
-                if (row.AfterUpdateButton is { } button) ShowAfterUpdateSummary(row, button);
-        }
 
         private void OnMobileUpdateSettingsSaved(string kind)
         {
@@ -123,7 +109,7 @@ namespace SoulLink.Views
                 var row = _rows.Find(r => string.Equals(r.UserName, userName, StringComparison.OrdinalIgnoreCase));
                 if (row == null)
                 {
-                    if (App.Config.Settings.BgiPaths?.ContainsKey(userName) == true && !HiddenUsers().Contains(userName))
+                    if (AccountScope.Allows(userName) && App.Config.Settings.BgiPaths?.ContainsKey(userName) == true && !HiddenUsers().Contains(userName))
                         Reload();
                     return;
                 }
@@ -152,13 +138,14 @@ namespace SoulLink.Views
                 // 用户来源：配置里的账号 + BgiPaths 里有的
                 var users = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var a in AccountScope.Accounts(cfg))
-                    if (!string.IsNullOrWhiteSpace(a.UserName)) users.Add(a.UserName.Trim());
+                    if (AccountScope.UsesLocalDelivery(a) && !string.IsNullOrWhiteSpace(a.UserName)) users.Add(a.UserName.Trim());
                 foreach (var k in map.Keys)
                     if (!string.IsNullOrWhiteSpace(k)) users.Add(k.Trim());
                 if (cfg.Settings.BgiUpdateUserVisibility is { } visibility)
                     users.UnionWith(visibility.Where(entry => entry.Value && !string.IsNullOrWhiteSpace(entry.Key))
                         .Select(entry => entry.Key.Trim()));
                 users.ExceptWith(HiddenUsers());
+                users.RemoveWhere(user => !AccountScope.Allows(user, cfg));
 
                 if (users.Count == 0)
                 {
@@ -333,7 +320,9 @@ namespace SoulLink.Views
             // 允许填目录，自动补 exe
             if (Directory.Exists(p)) p = Path.Combine(p, "BetterGI.exe");
 
-            if (!File.Exists(p))
+            var config = App.Config;
+            bool primary = AccountScope.IsPrimaryUser(vm.UserName, config);
+            if (!primary && !File.Exists(p))
             {
                 if (!ThemedMessage.Confirm(Window.GetWindow(this), "路径不存在",
                         "这个路径找不到文件：\n\n" + p + "\n\n仍然保存吗？"))
@@ -342,8 +331,16 @@ namespace SoulLink.Views
 
             try
             {
-                // ★ 用户手填 = 明确指定，走 Pin（之后自动探测不再覆盖）
-                BgiDataCenter.SetPath(vm.UserName, p);
+                if (primary)
+                {
+                    var account = PrimaryBgiBinding.Rows(config).FirstOrDefault(candidate => AccountScope.IsPrimaryUser(candidate, config));
+                    if (account == null) return;
+                    PrimaryBgiBinding.Bind(account, p);
+                }
+                else
+                {
+                    BgiDataCenter.SetPath(vm.UserName, p);
+                }
 
                 // 路径改了 → 整页重载，让复选框状态跟着更新
                 Reload();
@@ -364,7 +361,7 @@ namespace SoulLink.Views
             AddAccountStatus.Text = "正在读取本机账号…";
             AddAccountStatus.Visibility = Visibility.Visible;
             var config = App.Config;
-            AddAccountChoicesFrom(AccountScope.Accounts(config).Select(account => account.UserName)
+            AddAccountChoicesFrom(PrimaryBgiBinding.Rows(config).Where(AccountScope.UsesLocalDelivery).Select(account => account.UserName)
                 .Concat(config.Settings.BgiPaths?.Keys.AsEnumerable() ?? [])
                 .Concat(config.Settings.BgiUpdateUserVisibility?.Keys.AsEnumerable() ?? []));
             AddAccountPopup.IsOpen = true;
@@ -443,7 +440,7 @@ namespace SoulLink.Views
             bool changed = false;
             foreach (var name in names)
             {
-                if (!existing.Add(name)) continue;
+                if (!AccountScope.Allows(name) || !existing.Add(name)) continue;
                 SetUserVisibility(name, true);
                 RememberSelection(name, false);
                 changed = true;
@@ -459,6 +456,7 @@ namespace SoulLink.Views
                     "将「" + vm.UserName + "」移出 BetterGI 更新列表？可通过「+ 添加」恢复。若还需解绑已保存的目录，可先点「改」清空。"))
                 return;
 
+            if (!AccountScope.Allows(vm.UserName)) return;
             SetUserVisibility(vm.UserName, false);
             RememberSelection(vm.UserName, false);
             ConfigStore.Save(App.Config);
@@ -836,7 +834,7 @@ namespace SoulLink.Views
             {
                 UserName = t.UserName,
                 BgiExePath = t.BgiPath,
-                AfterUpdate = ExperimentalModule.EffectiveAction(App.Config.Settings, t.UserName, t.BgiPath),
+                AfterUpdate = App.Config.Settings.GetBgiUpdateAction(t.UserName, t.BgiPath),
                 RequireAccess = () => Dispatcher.Invoke(() =>
                 {
                     if (!AccountScope.Allows(t.UserName))

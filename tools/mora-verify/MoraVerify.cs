@@ -34,6 +34,15 @@ public static class MoraVerify
     public static int Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
+        if (args.Contains("--account-removal"))
+        {
+            AccountConfigurationRemovalCheck.Run();
+            AccountHistoryDeletionCheck.Run();
+            Console.WriteLine("PASS account removal, retained history, database cleanup and retry");
+            return 0;
+        }
+        if (args is ["--bitmap-slot-child"]) return BitmapPresentationCheck.WriteMappedSlots();
+        if (args.Contains("--bitmap-present")) return BitmapPresentationCheck.Run();
         if (args.Contains("--time-calibration"))
             return TimeCalibrationCheck.RunAsync(args.Contains("--query-live-status")).GetAwaiter().GetResult();
         if (args.Contains("--miyoushe-http")) return MiyousheHttpCheck.RunAsync().GetAwaiter().GetResult();

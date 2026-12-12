@@ -24,6 +24,28 @@ namespace SoulLink.Services
         public string DeviceId { get; set; } = "";
         public string Region { get; set; } = "cn";
 
+        // A new authorization invalidates any confirmation still displayed on a different client.
+        public Guid LoginId { get; set; }
+        internal string Revision => LoginId != Guid.Empty ? LoginId.ToString("N")
+            : UpdatedAt.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        internal string GameAccountId => !string.IsNullOrEmpty(AccountId) ? AccountId : !string.IsNullOrEmpty(LtUid) ? LtUid : Aid ?? "";
+        internal string CommunityUid => !string.IsNullOrEmpty(StUid) ? StUid : GameAccountId;
+        internal string CommunityMid => !string.IsNullOrEmpty(Mid) ? Mid : !string.IsNullOrEmpty(AccountMid) ? AccountMid : LtMid ?? "";
+        internal bool HasCommunitySession => Region == "cn" && GameAccountId == CommunityUid &&
+            (string.IsNullOrEmpty(LtUid) || LtUid == CommunityUid) && (string.IsNullOrEmpty(Aid) || Aid == CommunityUid) &&
+            (string.IsNullOrEmpty(AccountMid) || AccountMid == CommunityMid) && (string.IsNullOrEmpty(LtMid) || LtMid == CommunityMid) &&
+            CommunityUid.Length is > 0 and <= 20 && CommunityUid.AsSpan().IndexOfAnyExceptInRange('0', '9') < 0 &&
+            SafeCookieValue(SToken) && (CommunityMid.Length == 0 ? !SToken.StartsWith("v2_", StringComparison.Ordinal)
+                                                                 : SafeCookieValue(CommunityMid));
+
+        private static bool SafeCookieValue(string value)
+        {
+            if (string.IsNullOrEmpty(value) || value.Length > 8192) return false;
+            foreach (char c in value)
+                if (c is < '!' or > '~' or ';' or ',' or '"' or '\\') return false;
+            return true;
+        }
+
         /// <summary>
         /// 导入时的**原始 cookie 原文**（`k=v; k=v`，规范化后）。
         ///
@@ -57,6 +79,7 @@ namespace SoulLink.Services
     internal static class MiyousheCredentialStore
     {
         private static string Root => Path.Combine(AppIdentity.DataDir, "miyoushe");
+        private static readonly object WriteGate = new();
 
         // ── t40：device_id 按账号持久化 ──────────────────────────────
         //
@@ -127,7 +150,11 @@ namespace SoulLink.Services
         internal static Task SaveAsync(string account, MiyousheCredential credential, CancellationToken ct = default)
             => SaveAsync(account,credential.Region, credential,ct);
 
-        internal static async Task SaveAsync(string account, string region, MiyousheCredential credential, CancellationToken ct = default)
+        internal static Task SaveAsync(string account, string region, MiyousheCredential credential, CancellationToken ct = default)
+            => SaveAsync(account, region, credential, ct, null);
+
+        internal static async Task SaveAsync(string account, string region, MiyousheCredential credential,
+            CancellationToken ct, string? expectedRevision)
         {
             string safe = SafeAccount(account);
             if (safe.Length == 0) throw new ArgumentException("账号名无效", nameof(account));
@@ -135,6 +162,7 @@ namespace SoulLink.Services
             {
                 credential.Region=region=="os"?"os":"cn";
                 credential.UpdatedAt = DateTimeOffset.Now;
+                credential.LoginId = Guid.NewGuid();
                 string plain = JsonSerializer.Serialize(credential);
                 string cipher = SecretBox.Protect(plain);
                 if (!cipher.StartsWith("dpapi:", StringComparison.Ordinal))
@@ -144,7 +172,13 @@ namespace SoulLink.Services
                 try
                 {
                     File.WriteAllText(temp, cipher, new UTF8Encoding(false));
-                    File.Move(temp, file, true);
+                    lock (WriteGate)
+                    {
+                        if (expectedRevision != null && LoadCore(safe, region)?.Revision != expectedRevision)
+                            throw new InvalidOperationException("登录状态已变更，请刷新后重新授权");
+                        ct.ThrowIfCancellationRequested();
+                        File.Move(temp, file, true);
+                    }
                 }
                 finally { if (File.Exists(temp)) File.Delete(temp); }
             }, ct).ConfigureAwait(false);
@@ -157,26 +191,37 @@ namespace SoulLink.Services
         {
             string safe = SafeAccount(account);
             if (safe.Length == 0) return null;
-            return await Task.Run(() =>
+            return await Task.Run(() => LoadCore(safe, region), ct).ConfigureAwait(false);
+        }
+
+        private static MiyousheCredential? LoadCore(string safe, string region)
+        {
+            string file = PathFor(safe, region);
+            if (region != "os" && !File.Exists(file)) file = LegacyPathFor(safe);
+            if (!File.Exists(file)) return null;
+            string cipher;
+            try { cipher = File.ReadAllText(file, Encoding.UTF8); }
+            catch (FileNotFoundException) { return null; }
+            // SecretBox 为兼容旧密码会返回明文，米游社凭据不继承这个回退。
+            if (!cipher.StartsWith("dpapi:", StringComparison.Ordinal)) return null;
+            string plain = SecretBox.Unprotect(cipher);
+            if (string.IsNullOrWhiteSpace(plain)) return null;
+            try
             {
-                string file = PathFor(safe,region);
-                if(region!="os" && !File.Exists(file)) file=LegacyPathFor(safe);
-                if (!File.Exists(file)) return null;
-                string cipher = File.ReadAllText(file, Encoding.UTF8);
-                // SecretBox 为兼容旧密码会返回明文，米游社凭据不继承这个回退。
-                if (!cipher.StartsWith("dpapi:", StringComparison.Ordinal)) return null;
-                string plain = SecretBox.Unprotect(cipher);
-                if (string.IsNullOrWhiteSpace(plain)) return null;
-                try { var credential=JsonSerializer.Deserialize<MiyousheCredential>(plain); if(credential!=null)credential.Region=region; return credential; }
-                catch (JsonException) { return null; }
-            }, ct).ConfigureAwait(false);
+                var credential = JsonSerializer.Deserialize<MiyousheCredential>(plain);
+                if (credential != null) credential.Region = region;
+                return credential;
+            }
+            catch (JsonException) { return null; }
         }
 
         internal static async Task<MiyousheLoginStatus> StatusAsync(string account, CancellationToken ct = default, string region = "cn")
+            => Status(account, region, await LoadAsync(account, region, ct).ConfigureAwait(false));
+
+        internal static MiyousheLoginStatus Status(string account, string region, MiyousheCredential? credential)
         {
             string state = "not_logged_in", detail = "请使用米游社 App 扫码并在手机端确认";
             if (region == "os") detail = "请在米游社页面使用 HoYoLAB 官方网页登录";
-            var credential = await LoadAsync(account, region, ct).ConfigureAwait(false);
             if (credential != null)
             {
                 state = string.IsNullOrWhiteSpace(credential.CookieToken) && (region != "os" || string.IsNullOrWhiteSpace(credential.LToken))
@@ -184,7 +229,7 @@ namespace SoulLink.Services
                 detail = state == "stored" ? "凭据已加密保存；状态将在下次请求时校验" : "凭据不完整，请重新扫码";
             }
             return new MiyousheLoginStatus(account, state,
-                credential?.AccountId ?? credential?.LtUid ?? "", Mask(credential?.Aid), detail,
+                credential?.GameAccountId ?? "", Mask(credential?.Aid), detail,
                 credential == null ? 0 : credential.UpdatedAt.ToUnixTimeMilliseconds());
         }
 
@@ -195,13 +240,34 @@ namespace SoulLink.Services
             if (safe.Length == 0) return false;
             try
             {
-                string file = PathFor(safe, region);
-                if (File.Exists(file)) File.Delete(file);
-                string legacy = LegacyPathFor(account);
-                if (region != "os" && File.Exists(legacy)) File.Delete(legacy);
+                lock (WriteGate)
+                {
+                    string file = PathFor(safe, region);
+                    if (File.Exists(file)) File.Delete(file);
+                    string legacy = LegacyPathFor(account);
+                    if (region != "os" && File.Exists(legacy)) File.Delete(legacy);
+                }
                 return true;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+        }
+
+        // 仅在启动清理阶段使用。旧版文件名可能和另一个账号的区域文件重名。
+        internal static void RemoveAccountFiles(string dataDirectory, string account, string[] activeAccounts)
+        {
+            string safe = SafeAccount(account);
+            if (safe.Length == 0) return;
+            string folder = Path.Combine(dataDirectory, "miyoushe");
+            if (!Directory.Exists(folder)) return;
+            static string[] Names(string key) => [key + ".json", key + ".cn.json", key + ".os.json", key + ".device"];
+            var keep = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var active in activeAccounts)
+                keep.UnionWith(Names(SafeAccount(active)));
+            lock (WriteGate)
+            {
+                foreach (var name in Names(safe))
+                    if (!keep.Contains(name)) File.Delete(Path.Combine(folder, name));
+            }
         }
 
         internal static string Mask(string? value)

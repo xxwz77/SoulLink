@@ -20,15 +20,18 @@ internal sealed class ViewScope
     internal long ShareGeneration { get; }
 }
 
+internal delegate void VisualPixelCheck(WriteableBitmap bitmap,ReadOnlySpan<byte> source,int offset,int stride,long revision);
 internal delegate void VisualFrameCommit(long revision,int width,int height,int stride,ReadOnlySpan<byte> pixels);
 
 internal sealed class WpfFramePresenter : IDisposable
 {
     private const int Limit=4096;
     private static readonly long BitmapCommitPeriod = (Stopwatch.Frequency + 59) / 60;
-    private sealed record Frame(ViewScope Scope,long Revision,int Width,int Height,int Stride,byte[] Pixels,
+    private sealed record Frame(ViewScope Scope,long Revision,int Width,int Height,int Stride,byte[]? Pixels,
         int Offset=0,DevSustainFrameBuffers.Lease? Lease=null) : IDisposable
     {
+        internal ReadOnlySpan<byte> Buffer=>Lease is {} lease ? lease.Bytes : Pixels;
+        internal ReadOnlySpan<byte> ImagePixels=>Buffer.Slice(Offset,Stride*Height);
         public void Dispose()=>Lease?.Dispose();
     }
     private readonly object _gate=new();
@@ -40,12 +43,16 @@ internal sealed class WpfFramePresenter : IDisposable
     private readonly Action<WriteableBitmap,Int32Rect,byte[],int,int> _writeLeasedPixels;
     private readonly Action? _leaseFallbackStaged,_queueReplacement;
     private readonly VisualFrameCommit? _visualCommit;
-    private readonly Action<WriteableBitmap,byte[],int,int,long>? _pixelCheck;
+    private readonly VisualPixelCheck? _pixelCheck;
+    internal Action<WriteableBitmap,Int32Rect,nint,int,int> WriteMappedPixels {get;init;} =
+        static (bitmap,rect,pointer,count,stride)=>bitmap.WritePixels(rect,pointer,count,stride,0,0);
     private bool _leasePathFaulted;
     private NativeTabConnectTiming? _connectTiming;
     private ViewScope? _scope;
-    private Frame? _queued;
-    private byte[]? _stage;
+    // Keep the last presentable snapshot even when the next sweep has started.
+    // Together with the native reader these two slots fit in the existing three leases.
+    private Frame? _queued, _assembling;
+    private byte[]? _stage, _spare;
     private WriteableBitmap? _pixels,_alternate;
     private Frame? _failedPaint;
     private bool _retriedFailedPaint,_presentationVisible=true,_pipelineBlocked,_foregroundFrozen;
@@ -54,6 +61,9 @@ internal sealed class WpfFramePresenter : IDisposable
     private bool _posted,_clear,_disposed;
     private bool _coalesceBitmaps,_waitingForRendering,_firstVisiblePaint=true;
     private long _nextBitmapCommit;
+    private readonly BitmapSweep _sweep = new();
+    internal Func<long>? BitmapClock { get; init; }
+    private long BitmapTime => BitmapClock?.Invoke() ?? Environment.TickCount64;
     private long _highestRevision;
     private long? _visibleRevision;
 
@@ -61,7 +71,7 @@ internal sealed class WpfFramePresenter : IDisposable
         NativeTabConnectTiming? connectTiming=null,VisualFrameCommit? visualCommit=null,
         Action<WriteableBitmap,Int32Rect,byte[],int,int>? writeLeasedPixels=null,
         Action? leaseFallbackStaged=null,Action? queueReplacement=null,
-        Action<WriteableBitmap,byte[],int,int,long>? pixelCheck=null)
+        VisualPixelCheck? pixelCheck=null)
     {
         _view=view;
         _leaseFallbackStaged=leaseFallbackStaged;
@@ -94,7 +104,7 @@ internal sealed class WpfFramePresenter : IDisposable
             epoch.Generation=shareGeneration;
             var scope=new ViewScope(upstreamOwner,shareGeneration);
             ReleasePending();
-            _scope=scope; _stage=null; _clear=false; _highestRevision=0;
+            _scope=scope; _stage=_spare=null; _clear=false; _highestRevision=0;
             _leasePathFaulted=false; _retriedFailedPaint=false;
             _presentationVisible=true; _pipelineBlocked=false; _foregroundFrozen=false; _inputSerial++; _requirePaint=0;
             _firstVisiblePaint=true;
@@ -115,6 +125,13 @@ internal sealed class WpfFramePresenter : IDisposable
     }
 
     internal long NativeCommits { get; private set; }
+    private long _heldUpdates, _promotedUpdates, _quietFlushes;
+
+    // Cumulative per-view counters. No pixel contents and no additional timer.
+    internal (long Commits, long Held, long Promoted, long Quiet) ReadPaintCounts()
+    {
+        lock (_gate) return (NativeCommits, _heldUpdates, _promotedUpdates, _quietFlushes);
+    }
 
     // Pair from one lock: the same active/visible painted scope names the serial and exact frame.
     internal (long Serial,long Painted)? ReadManualPresented(ViewScope scope)
@@ -144,7 +161,7 @@ internal sealed class WpfFramePresenter : IDisposable
 
     internal bool HasPendingPaint(ViewScope scope)
     {
-        lock(_gate)return !_disposed && ReferenceEquals(_scope,scope) && _queued!=null;
+        lock(_gate)return !_disposed && ReferenceEquals(_scope,scope) && (_queued!=null || _assembling!=null);
     }
 
     // Preserve only the existing painted front: no pixel copy and no mutation
@@ -160,7 +177,7 @@ internal sealed class WpfFramePresenter : IDisposable
             _firstVisiblePaint=true;
             _inputSerial++;
             ReleasePending();
-            _retriedFailedPaint=false; _stage=null; _alternate=null;
+            _retriedFailedPaint=false; _stage=_spare=null; _alternate=null;
             DrainRenderingWait();
         }
     }
@@ -180,7 +197,7 @@ internal sealed class WpfFramePresenter : IDisposable
                 _nextBitmapCommit=0;
                 DrainRenderingWait();
             }
-            else if (_queued!=null && !_dispatcher.HasShutdownStarted) Wake();
+            else if ((_queued!=null || _assembling!=null) && !_dispatcher.HasShutdownStarted) Wake();
             return true;
         }
     }
@@ -192,8 +209,13 @@ internal sealed class WpfFramePresenter : IDisposable
         {
             if (_disposed || !ReferenceEquals(_scope, scope) || _coalesceBitmaps == enabled) return;
             _coalesceBitmaps = enabled;
+            _sweep.Reset();
             if (!enabled)
             {
+                // A visibility change is not a frame boundary. Preserve the ready
+                // frame or the painted front, never promote an unfinished scan.
+                _assembling?.Dispose();
+                _assembling = null;
                 _nextBitmapCommit = 0;
                 DrainRenderingWait();
             }
@@ -250,8 +272,10 @@ internal sealed class WpfFramePresenter : IDisposable
         if (!ValidLayout(width,height,stride,pixels.Length) || revision<=0) return false;
         lock (_gate)
         {
-            if (!CanQueue(scope,revision) || !Stage(pixels)) return false;
-            Queue(new Frame(scope,revision,width,height,stride,_stage!));
+            if (!CanQueue(scope,revision)) return false;
+            bool building = Prepare(pixels,width,height);
+            if (!Stage(pixels)) return false;
+            Queue(new Frame(scope,revision,width,height,stride,_stage!),building);
             return true;
         }
     }
@@ -267,14 +291,14 @@ internal sealed class WpfFramePresenter : IDisposable
             try
             {
                 queued=new Frame(scope,source.Revision,source.Width,source.Height,source.Width*4,
-                    lease.Data,source.SourceOffset,lease);
+                    lease.Pointer==0?lease.Data:null,source.SourceOffset,lease);
+                Queue(queued,Prepare(queued.ImagePixels,queued.Width,queued.Height));
             }
             catch(Exception)
             {
                 lease.Dispose();
                 throw;
             }
-            Queue(queued);
             return true;
         }
     }
@@ -285,6 +309,9 @@ internal sealed class WpfFramePresenter : IDisposable
 
     private bool Stage(ReadOnlySpan<byte> pixels)
     {
+        // The displayed candidate must stay immutable while staging a newer partial raster.
+        if (_stage != null && (_stage == _queued?.Pixels || _stage == _assembling?.Pixels))
+            (_stage, _spare) = (_spare, _stage);
         if(_stage==null || _stage.Length<pixels.Length)
         {
             try { _stage=new byte[pixels.Length]; }
@@ -296,23 +323,55 @@ internal sealed class WpfFramePresenter : IDisposable
         return true;
     }
 
-    private void Queue(Frame frame)
+    private bool Prepare(ReadOnlySpan<byte> pixels, int width, int height)
     {
-        if(_queued!=null)_queueReplacement?.Invoke();
-        ReleasePending();
+        var boundary = _coalesceBitmaps
+            ? _sweep.Observe(pixels, width, height, BitmapTime)
+            : BitmapBoundary.Complete;
+        bool promote = boundary == BitmapBoundary.PreviousComplete && _assembling != null;
+        if (boundary != BitmapBoundary.Complete) _heldUpdates++;
+        if (promote) _promotedUpdates++;
+        bool discardReady = boundary == BitmapBoundary.Complete || promote || _failedPaint != null;
+        if (discardReady && _queued != null || !promote && _assembling != null)
+            _queueReplacement?.Invoke();
+        if (discardReady)
+        {
+            ReleaseReady();
+            if (promote)
+            {
+                _queued = _assembling;
+                _assembling = null;
+            }
+        }
+        _assembling?.Dispose();
+        _assembling = null;
+        return boundary != BitmapBoundary.Complete;
+    }
+
+    private void Queue(Frame frame, bool building)
+    {
         _highestRevision=frame.Revision;
-        _queued=frame;
+        if (building) _assembling=frame;
+        else _queued=frame;
         _retriedFailedPaint=false;
         if(_presentationVisible)Wake();
     }
 
     // A retry may point to the same failed frame as the pending queue.
-    private void ReleasePending()
+    private void ReleaseReady()
     {
         _queued?.Dispose();
         if(!ReferenceEquals(_queued,_failedPaint))_failedPaint?.Dispose();
         _queued=null;
         _failedPaint=null;
+    }
+
+    private void ReleasePending()
+    {
+        ReleaseReady();
+        _assembling?.Dispose();
+        _assembling=null;
+        _sweep.Reset();
     }
 
     internal bool EndPresentation(ViewScope scope)
@@ -321,7 +380,7 @@ internal sealed class WpfFramePresenter : IDisposable
         {
             if (_disposed || !ReferenceEquals(_scope,scope)) return false;
             ReleasePending();
-            _scope=null; _stage=null; _clear=true;
+            _scope=null; _stage=_spare=null; _clear=true;
             _visibleRevision=null;
             if (!_dispatcher.HasShutdownStarted) _dispatcher.BeginInvoke(Drain, DispatcherPriority.Render);
             return true;
@@ -340,8 +399,8 @@ internal sealed class WpfFramePresenter : IDisposable
         lock (_gate)
         {
             if (_waitingForRendering) return;
-            if (_coalesceBitmaps && !_firstVisiblePaint && !_clear && !_retriedFailedPaint && !_disposed &&
-                _presentationVisible && _queued != null)
+            if (_coalesceBitmaps && (!_firstVisiblePaint || _queued == null) && !_clear && !_retriedFailedPaint && !_disposed &&
+                _presentationVisible && (_queued != null || _assembling != null))
             {
                 // Keep only the latest complete bitmap until WPF is about to compose it.
                 _waitingForRendering = true;
@@ -357,8 +416,9 @@ internal sealed class WpfFramePresenter : IDisposable
         lock (_gate)
         {
             // Keep the latest bitmap through the display interval, even on high-refresh monitors.
-            if (_coalesceBitmaps && _presentationVisible && _queued != null &&
-                Stopwatch.GetTimestamp() < _nextBitmapCommit) return;
+            if (_coalesceBitmaps && _presentationVisible && (_queued != null || _assembling != null) &&
+                (Stopwatch.GetTimestamp() < _nextBitmapCommit ||
+                 _queued == null && _sweep.Waiting(BitmapTime))) return;
         }
         Drain();
     }
@@ -388,6 +448,14 @@ internal sealed class WpfFramePresenter : IDisposable
             if (_disposed) return;
             if (_clear) { _clear=false; ClearImage(); }
             if (!_presentationVisible) return;
+            if (_queued == null && _assembling != null)
+            {
+                if (_sweep.Waiting(BitmapTime)) { Wake(); return; }
+                _queued = _assembling;
+                _assembling = null;
+                _sweep.Finish();
+                _quietFlushes++;
+            }
             var frame=_queued; _queued=null;
             if(frame==null)return;
             if(!ReferenceEquals(_scope,frame.Scope))
@@ -405,8 +473,10 @@ internal sealed class WpfFramePresenter : IDisposable
                 if (bitmap==null || bitmap.PixelWidth!=frame.Width || bitmap.PixelHeight!=frame.Height)
                     bitmap=new WriteableBitmap(frame.Width,frame.Height,96,96,PixelFormats.Bgra32,null);
                 var rectangle=new Int32Rect(0,0,frame.Width,frame.Height);
-                if(frame.Lease==null)_writePixels(bitmap,rectangle,frame.Pixels,frame.Stride);
-                else _writeLeasedPixels(bitmap,rectangle,frame.Pixels,frame.Stride,frame.Offset);
+                if(frame.Lease==null)_writePixels(bitmap,rectangle,frame.Pixels!,frame.Stride);
+                else if(frame.Lease.Pointer!=0)
+                    WriteMappedPixels(bitmap,rectangle,frame.Lease.Pointer+frame.Offset,checked(frame.Stride*frame.Height),frame.Stride);
+                else _writeLeasedPixels(bitmap,rectangle,frame.Pixels!,frame.Stride,frame.Offset);
                 _view.Source=bitmap;
                 _alternate=_pixels;
                 _pixels=bitmap;
@@ -424,13 +494,13 @@ internal sealed class WpfFramePresenter : IDisposable
                 _failedPaint=null;
                 NativeCommits++;
                 _visualCommit?.Invoke(frame.Revision,frame.Width,frame.Height,frame.Stride,
-                    frame.Pixels.AsSpan(frame.Offset,frame.Stride*frame.Height));
-                _pixelCheck?.Invoke(bitmap,frame.Pixels,frame.Offset,frame.Stride,frame.Revision);
+                    frame.ImagePixels);
+                _pixelCheck?.Invoke(bitmap,frame.Buffer,frame.Offset,frame.Stride,frame.Revision);
                 firstCommit=_connectTiming;
                 firstCommit?.Record(NativeTabConnectStage.WpfCommit);
                 _connectTiming=null;
             }
-            catch (Exception error) when (error is ArgumentException or InvalidOperationException or OutOfMemoryException)
+            catch (Exception error) when (error is ArgumentException or InvalidOperationException or OutOfMemoryException or System.Runtime.InteropServices.COMException)
             {
                 _alternate=null; // its contents may be partially blitted
                 _inputSerial++; _requirePaint=frame.Revision;
@@ -443,7 +513,7 @@ internal sealed class WpfFramePresenter : IDisposable
                     _leasePathFaulted=true;
                     // Retry through the established zero-offset staging writer once.
                     // Preserve the old visible bitmap through both failed attempts.
-                    if(Stage(frame.Pixels.AsSpan(frame.Offset)))
+                    if(Stage(frame.ImagePixels))
                     {
                         var fallback=frame with { Pixels=_stage!, Offset=0, Lease=null };
                         _queued=_failedPaint=fallback;
@@ -453,7 +523,11 @@ internal sealed class WpfFramePresenter : IDisposable
                     }
                 }
             }
-            finally { frame.Dispose(); }
+            finally
+            {
+                frame.Dispose();
+                if (_assembling != null && _failedPaint == null && !_dispatcher.HasShutdownStarted) Wake();
+            }
         }
         firstCommit?.Finish();
     }
@@ -467,7 +541,7 @@ internal sealed class WpfFramePresenter : IDisposable
         {
             StopWaitingForRendering();
             ReleasePending();
-            _disposed=true; _scope=null; _stage=null; ClearImage();
+            _disposed=true; _scope=null; _stage=_spare=null; ClearImage();
         }
     }
 }

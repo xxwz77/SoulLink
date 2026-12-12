@@ -55,7 +55,7 @@ namespace SoulLink.Services
 
         private static IReadOnlyDictionary<string,MiyousheCommunityProfile> BuildCommunity()
             => new Dictionary<string,MiyousheCommunityProfile>(StringComparer.OrdinalIgnoreCase) {
-                ["like@cn"]=new("like","cn","/apihub/sapi/upvotePost","POST",5,false),
+                ["like@cn"]=new("like","cn","/post/api/post/upvote","POST",5,false),
                 ["share@cn"]=new("share","cn","/apihub/api/getShareConf","GET",1,false),
                 ["read@cn"]=new("read","cn","/post/api/getPostFull","GET",3,false),
                 ["forum@cn"]=new("forum","cn","/apihub/app/api/signIn","POST",1,false)

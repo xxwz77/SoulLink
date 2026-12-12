@@ -25,19 +25,22 @@ internal static class NativeRdpWorkerEndpoint
             NativeDeferredEnrollment.Slot(plan.Target) != context.Slot ||
             !NativeRdpTargetConfiguration.IsExact(plan.Target) ||
             !string.Equals(plan.Target.Login,context.Login,StringComparison.OrdinalIgnoreCase) ||
+            request.RasterSlots is not (1 or NativeRdpWorkerRaster.BufferedSlots) ||
+            request.Graphics && request.RasterSlots!=1 ||
             request.Graphics!=(request.RasterSection==0) || request.Graphics!=(request.WakeEvent==0))
             throw new InvalidDataException("Invalid exact RDP worker scope");
 
 #if NATIVE_A3_RETAINED_GPU
-        if(request.Graphics && !A3TabGraphicsDiagnostic.SupportsSavedGpuScope(plan.Target))
+        if(request.Graphics && request.CpuGfx || (request.Graphics || request.CpuGfx) &&
+            !A3TabGraphicsDiagnostic.SupportsSavedGpuScope(plan.Target))
             throw new InvalidDataException("GPU is unavailable for this RDP target");
         using var window=request.Graphics
             ?await Application.Current.Dispatcher.InvokeAsync(()=>new NativeRdpWorkerGpuWindow(request.GpuParent,context.HostPid))
             :null;
 #else
-        if(request.Graphics)throw new InvalidDataException("GPU RDP worker was not built");
+        if(request.Graphics || request.CpuGfx)throw new InvalidDataException("Graphics RDP worker was not built");
 #endif
-        using var raster=request.Graphics?null:NativeRdpWorkerRaster.Receive(request.RasterSection,plan.Requested);
+        using var raster=request.Graphics?null:NativeRdpWorkerRaster.Receive(request.RasterSection,plan.Requested,request.RasterSlots);
         using var wake=request.Graphics?null:NativeRdpWorkerInputWake.Receive(request.WakeEvent);
         using var stop=CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         var token=stop.Token;
@@ -84,9 +87,24 @@ internal static class NativeRdpWorkerEndpoint
             {
                 string folder=context.PackageDirectory;
                 var target=plan.Target;
+                bool cpuGfx=false;
                 bundle=A3PinnedNativeBundle.OpenDeferred(folder,context.Slot);
                 if(bundle==null || bundle.SnapshotDeferredPeer(target)!=request.Evidence || !Current())return;
 #if NATIVE_A3_RETAINED_GPU
+                // Choose the module's decoder before opening a socket. Older versions
+                // keep the verified bitmap transport and never attempt a second login.
+                if(request.CpuGfx)
+                {
+                    var candidate=A3PinnedNativeBundle.OpenCpuGfx(folder,context.Slot);
+                    if(candidate!=null && candidate.SnapshotDeferredPeer(target)==request.Evidence)
+                    {
+                        bundle.Dispose();
+                        bundle=candidate;
+                        cpuGfx=true;
+                    }
+                    else candidate?.Dispose();
+                    ApplicationLog.Write("rdp-native-startup",$"worker attempt={context.Attempt:N} stage=cpu-gfx-preflight accepted={cpuGfx}");
+                }
                 if(window!=null)
                 {
                     result=new(NativePeerOutcome.GraphicsUnavailable,NativeLoginOutcome.GraphicsCandidateUnavailable);
@@ -135,11 +153,12 @@ internal static class NativeRdpWorkerEndpoint
                         window.Handle,true,setReduced!=null,repaint!=null,output!=null);
                     started.TrySetResult(result);
                     startPolling.Task.WaitAsync(token).GetAwaiter().GetResult();
-                    PumpGpu(bundle,native,window,manual,setReduced,repaint,output,readWindows,channel,token);
+                    PumpGpu(bundle,native,window,manual,setReduced,repaint,output,readWindows,channel,token,
+                        bundle.BindDisconnect(native,context.Attempt));
                     return;
                 }
 #endif
-                var bitmap=bundle.StartApprovedDeferred(target,plan.Requested,request.Evidence,socket,auth,Current,token,false);
+                var bitmap=bundle.StartApprovedDeferred(target,plan.Requested,request.Evidence,socket,auth,Current,token,cpuGfx);
                 native=bitmap.Session;
                 ApplicationLog.Write("rdp-native-startup",
                     $"worker attempt={context.Attempt:N} stage=cpu-activation status=0x{bitmap.Status:X} retained={(native!=0?1:0)}");
@@ -150,6 +169,8 @@ internal static class NativeRdpWorkerEndpoint
                         :new(NativePeerOutcome.Rejected,NativeLoginOutcome.Unknown);
                     return;
                 }
+                var gfxProof=cpuGfx ? bundle.BindCpuGfxProof(native) : null;
+                var disconnect=bundle.BindDisconnect(native,context.Attempt);
                 using var raw=bundle.HoldSustained(native,false);
                 native=0;bundle=null; // the sustained lease now owns the DLL and transport
                 if(raw is not IDevSustainOutputNative owned || raster==null)return;
@@ -157,10 +178,10 @@ internal static class NativeRdpWorkerEndpoint
                 var windows=owned as IExactWindowsSessionHint;
                 using var wakeListener=wake?.Subscribe((owned as IDevInputWakeHint)?.WakeOnInput);
                 result=new(NativePeerOutcome.Verified,NativeLoginOutcome.Authenticated,bitmap.Negotiated,
-                    Manual:writer is {HasManualWriter:true},Output:true,InputWake:wakeListener!=null);
+                    Manual:writer is {HasManualWriter:true},Output:true,InputWake:wakeListener!=null,CpuGfx:cpuGfx,RasterSlots:raster.Slots);
                 started.TrySetResult(result);
                 startPolling.Task.WaitAsync(token).GetAwaiter().GetResult();
-                PumpBitmap(context.Attempt,owned,raster,writer,windows,channel,token);
+                PumpBitmap(context.Attempt,owned,raster,writer,windows,channel,token,gfxProof,disconnect);
             }
             catch(OperationCanceledException) when(token.IsCancellationRequested) { }
             catch(Exception error)
@@ -188,65 +209,63 @@ internal static class NativeRdpWorkerEndpoint
         NativeRdpWorkerWire.Send(channel,NativeRdpWorkerOperation.Result,reply,token).AsTask().GetAwaiter().GetResult();
 
     private static void PumpBitmap(Guid attempt,IDevSustainOutputNative owned,NativeRdpWorkerRaster raster,IDevSustainManualWriter? writer,
-        IExactWindowsSessionHint? windows,NativeRdpWorkerChannel channel,CancellationToken token)
+        IExactWindowsSessionHint? windows,NativeRdpWorkerChannel channel,CancellationToken token,
+        Func<A3PinnedNativeBundle.GpuManualReadout>? gfxProof,Action disconnect)
     {
-        var pixels=new byte[raster.Capacity];
         bool receivedPoll=false,reportedTerminal=false;
-        try
+        while(Read(channel,token) is {} request)
         {
-            while(Read(channel,token) is {} request)
+            switch((NativeRdpWorkerOperation)request.Kind)
             {
-                switch((NativeRdpWorkerOperation)request.Kind)
-                {
-                    case NativeRdpWorkerOperation.BitmapPoll:
-                        var poll=NativeRdpWorkerWire.Unpack<NativeRdpBitmapPoll>(request.Payload);
-                        if(poll.Copy>1 || poll.Intent>1 || poll.Wait is 0 or >DevSustainSession.PollWaitMs ||
-                            poll.Copy!=0 && poll.Intent!=0)throw new InvalidDataException("Invalid RDP worker poll");
-                        var frame=owned.PollOutput(poll.Copy==1?pixels:null,poll.After,poll.Wait,poll.Intent);
-                        var receipt=frame.Sustain;
-                        bool terminal=receipt.Stop is not (1 or 2 or 3);
-                        if(terminal ? !reportedTerminal : !receivedPoll)
-                        {
-                            string details=$"worker attempt={attempt:N} stage={(terminal?"cpu-native-ended":"cpu-native-first-poll")} " +
-                                $"stop=0x{receipt.Stop:X} notice={receipt.Notice} pdus={receipt.AcceptedPdus} bitmap_updates={frame.BitmapUpdatePdus} " +
-                                $"frame_bytes={receipt.FrameBytes} path={receipt.DiagnosticPath} class={receipt.DiagnosticClass} " +
-                                $"kind=0x{receipt.ProtocolKind:X} flags=0x{receipt.HeaderFlags:X} profile={receipt.ProfileMode} " +
-                                $"bitmap_reason={receipt.BitmapReason} rectangles={receipt.RectangleCount} bpp={receipt.BitmapBpp} bitmap_flags=0x{receipt.BitmapFlags:X}";
-                            if(terminal)ApplicationLog.WriteCritical("rdp-native-startup",details);
-                            else ApplicationLog.Write("rdp-native-startup",details);
-                        }
-                        receivedPoll=true;
-                        reportedTerminal|=terminal;
-                        if(poll.Copy==1 && receipt.Stop==1 && receipt.FrameBytes==pixels.Length)raster.Publish(pixels);
-                        SameStreamSessionHint hint = default;
-                        if (frame.Sustain.Stop is 1 or 2 or 3 && frame.Sustain.Notice == 1)
-                        {
-                            try { hint = windows?.ReadWindowsSessionHint() ?? default; }
-                            catch (Exception) { /* An unavailable proof must not end the bitmap transport. */ }
-                        }
-                        Reply(channel,new NativeRdpBitmapPollResult(frame,hint),token);
-                        break;
-                    case NativeRdpWorkerOperation.Input:
-                        var input=NativeRdpWorkerWire.Unpack<NativeManualRequest>(request.Payload);
-                        Reply(channel,writer?.WriteInput(in input)??0x400u,token);
-                        break;
-                    case NativeRdpWorkerOperation.Stop:
-                        return;
-                    default:
-                        throw new InvalidDataException("Unknown RDP bitmap worker request");
-                }
+                case NativeRdpWorkerOperation.BitmapPoll:
+                    var poll=NativeRdpWorkerWire.Unpack<NativeRdpBitmapPoll>(request.Payload);
+                    if(!poll.ValidFor(raster.Slots))throw new InvalidDataException("Invalid RDP worker poll");
+                    var frame=A3PinnedNativeBundle.PollWorkerOutput(owned,raster,poll);
+                    var receipt=frame.Sustain;
+                    bool terminal=receipt.Stop is not (1 or 2 or 3);
+                    if(terminal ? !reportedTerminal : !receivedPoll)
+                    {
+                        string details=$"worker attempt={attempt:N} stage={(terminal?"cpu-native-ended":"cpu-native-first-poll")} " +
+                            $"stop=0x{receipt.Stop:X} notice={receipt.Notice} pdus={receipt.AcceptedPdus} bitmap_updates={frame.BitmapUpdatePdus} " +
+                            $"frame_bytes={receipt.FrameBytes} raster_slots={raster.Slots} path={receipt.DiagnosticPath} class={receipt.DiagnosticClass} " +
+                            $"kind=0x{receipt.ProtocolKind:X} flags=0x{receipt.HeaderFlags:X} profile={receipt.ProfileMode} " +
+                            $"bitmap_reason={receipt.BitmapReason} rectangles={receipt.RectangleCount} bpp={receipt.BitmapBpp} bitmap_flags=0x{receipt.BitmapFlags:X}";
+                        if(terminal)ApplicationLog.WriteCritical("rdp-native-startup",details);
+                        else ApplicationLog.Write("rdp-native-startup",details);
+                    }
+                    receivedPoll=true;
+                    reportedTerminal|=terminal;
+                    SameStreamSessionHint hint = default;
+                    if (frame.Sustain.Stop is 1 or 2 or 3 && frame.Sustain.Notice == 1)
+                    {
+                        try { hint = windows?.ReadWindowsSessionHint() ?? default; }
+                        catch (Exception) { /* An unavailable proof must not end the bitmap transport. */ }
+                    }
+                    var result=new NativeRdpBitmapPollResult(frame,hint);
+                    if(gfxProof==null)Reply(channel,result,token);
+                    else Reply(channel,new NativeRdpGfxPollResult(result,terminal?default:gfxProof()),token);
+                    break;
+                case NativeRdpWorkerOperation.Input:
+                    var input=NativeRdpWorkerWire.Unpack<NativeManualRequest>(request.Payload);
+                    Reply(channel,writer?.WriteInput(in input)??0x400u,token);
+                    break;
+                case NativeRdpWorkerOperation.Stop:
+                    if(!reportedTerminal)disconnect();
+                    return;
+                default:
+                    throw new InvalidDataException("Unknown RDP bitmap worker request");
             }
         }
-        finally{CryptographicOperations.ZeroMemory(pixels);}
     }
 
 #if NATIVE_A3_RETAINED_GPU
     private static void PumpGpu(A3PinnedNativeBundle bundle,nint native,NativeRdpWorkerGpuWindow window,
         IExactNativeManualInput manual,Func<nint,uint,uint>? setReduced,Func<nint,uint>? repaint,
         Func<nint,ulong,uint,DevNativeOutputReply>? output,Func<SameStreamSessionHint?>? windows,
-        NativeRdpWorkerChannel channel,CancellationToken token)
+        NativeRdpWorkerChannel channel,CancellationToken token,Action disconnect)
     {
         long paint=0;
+        bool terminal=false;
         while(Read(channel,token) is {} request)
         {
             switch((NativeRdpWorkerOperation)request.Kind)
@@ -256,6 +275,7 @@ internal static class NativeRdpWorkerEndpoint
                     if(poll.Intent>2 || !window.Resize())throw new InvalidDataException("Invalid RDP GPU slot");
                     var frame=output?.Invoke(native,poll.After,poll.Intent)??
                         new DevNativeOutputReply{Sustain=bundle.PollGpu(native,poll.After,poll.Intent==0)};
+                    terminal|=frame.Sustain.Stop is not (1 or 2 or 3);
                     var requestedPaint=window.Repaint;
                     if(repaint!=null && requestedPaint!=paint && window.IsShown)
                     {
@@ -286,6 +306,7 @@ internal static class NativeRdpWorkerEndpoint
                     Reply(channel,windows?.Invoke()??default,token);
                     break;
                 case NativeRdpWorkerOperation.Stop:
+                    if(!terminal)disconnect();
                     return;
                 default:
                     throw new InvalidDataException("Unknown RDP GPU worker request");

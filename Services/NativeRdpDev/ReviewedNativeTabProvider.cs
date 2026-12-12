@@ -182,7 +182,7 @@ internal sealed class ReviewedNativeTabProvider(NativeDeferredEnrollment enroll,
 #if NATIVE_A3_TAB_GFX_DIAGNOSTIC
 #if NATIVE_A3_RETAINED_GPU
                 var gpuChoice=A3TabGraphicsDiagnostic.ReadRetainedGpu(_plan,_graphics.Device,_graphics.Codec);
-                bool requireGpu=_plan.PermitUnattended && A3TabGraphicsDiagnostic.HasSavedGpuPreference(target,_graphics.Device);
+                bool requireGpu=_plan.PermitUnattended && A3TabGraphicsDiagnostic.RequiresSavedGpuAtStartup(target,_graphics.Device);
                 if(requireGpu && gpuChoice==null)
                 {
                     ApplicationLog.Write("rdp-native-startup",$"gfx_gpu attempt={_attempt:N} stage=startup-gpu-choice-unavailable");
@@ -258,25 +258,29 @@ internal sealed class ReviewedNativeTabProvider(NativeDeferredEnrollment enroll,
                 if(gpuChoice is {} gpu)
                 {
                     void ReportFault()=>A3TabGraphicsDiagnostic.ReportRetainedGpuFault(_plan.Target.AccountId,gpu);
-                    var physical=NativeGpuAdapter.Resolve(gpu);
-                    A3PinnedNativeBundle? candidate=physical.HasValue?A3PinnedNativeBundle.OpenRetainedGpu(_enroll.PackageRoot,slot):null;
+                    var reservation=NativeGpuAdapter.Reserve(gpu);
+                    A3PinnedNativeBundle? candidate=null;
                     try
                     {
+                        if(reservation!=null)candidate=A3PinnedNativeBundle.OpenRetainedGpu(_enroll.PackageRoot,slot);
                         bool agrees=candidate?.SnapshotDeferredPeer(target)==_evidence;
                         if(!Current())return new(NativePeerOutcome.Rejected,default);
-                        if(!agrees || candidate==null)
+                        if(!agrees || candidate==null || reservation==null)
                         {
-                            ReportFault();
-                            ApplicationLog.Write("rdp-native-startup",$"gfx_gpu attempt={_attempt:N} stage=gpu-preflight-refused adapter_found={(physical.HasValue?1:0)}");
-                            if(requireGpu || gpu.SavedDevice!=A3TabGraphicsDiagnostic.AutomaticDevice)
+                            ApplicationLog.Write("rdp-native-startup",$"gfx_gpu attempt={_attempt:N} stage=gpu-preflight-refused adapter_found={(reservation!=null?1:0)}");
+                            if(gpu.SavedDevice!=A3TabGraphicsDiagnostic.AutomaticDevice)
+                            {
+                                ReportFault();
                                 return new(NativePeerOutcome.GraphicsUnavailable,NativeGpuTabConnection.Fallback);
+                            }
                         }
                         else
                         {
                             var handoff=candidate;
                             candidate=null;
                             var gpuLogin=await NativeGpuTabConnection.OpenAsync(_mount,_attempt,_plan,_evidence,_gate,
-                                handoff,socket,physical!.Value,gpu.Offer,ReportFault,Current,token).ConfigureAwait(false);
+                                handoff,socket,reservation,gpu.Offer,ReportFault,Current,token).ConfigureAwait(false);
+                            reservation=null;
                             transferred=gpuLogin.Session!=null;
                             var gpuOutcome=transferred ? NativePeerOutcome.Verified : gpuLogin.Outcome switch
                             {
@@ -288,7 +292,11 @@ internal sealed class ReviewedNativeTabProvider(NativeDeferredEnrollment enroll,
                             return new(gpuOutcome,gpuLogin);
                         }
                     }
-                    finally {candidate?.Dispose();}
+                    finally
+                    {
+                        reservation?.Dispose();
+                        candidate?.Dispose();
+                    }
                 }
 #endif
 #endif

@@ -3,6 +3,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using static SoulLink.Services.StandaloneDownload;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -19,7 +20,6 @@ internal static class RemoteClientDownloads
     private const long MaxExecutableBytes = 256 * 1024 * 1024;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly SemaphoreSlim DownloadGate = new(1, 1);
-    private static readonly HttpClient PublicDownloads = new() { Timeout = TimeSpan.FromMinutes(5) };
 
     private sealed record Release(string Version, long Size, string Sha256, string Signature, string? ReleaseNotes)
     {
@@ -35,12 +35,12 @@ internal static class RemoteClientDownloads
 
     internal static Downloaded? FindDownloaded() => FindDownloaded(Root, DesktopPlugins.OfficialPublicKey);
 
-    internal static (string Version, string Notes)? FindReleaseNotes()
+    internal static (string Version, string? Notes)? FindRelease()
     {
         try
         {
             var release = ReadRelease(Repository, DesktopPlugins.OfficialPublicKey, out _);
-            return release.ReleaseNotes is { } notes ? (release.Version, notes) : null;
+            return (release.Version, release.ReleaseNotes);
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException)
         {
@@ -48,8 +48,8 @@ internal static class RemoteClientDownloads
         }
     }
 
-    internal static Task<Downloaded> DownloadAsync(CancellationToken ct)
-        => DownloadAsync(Repository, Root, DesktopPlugins.OfficialPublicKey, ct, allowPublicDownload: true);
+    internal static Task<Downloaded> DownloadAsync(CancellationToken ct, IProgress<Transfer>? progress = null)
+        => DownloadAsync(Repository, Root, DesktopPlugins.OfficialPublicKey, ct, allowPublicDownload: true, progress: progress);
 
     internal static Task VerifyDownloadedAsync(Downloaded download, CancellationToken ct) =>
         VerifyDownloadedAsync(download, DesktopPlugins.OfficialPublicKey, ct);
@@ -95,7 +95,7 @@ internal static class RemoteClientDownloads
     }
 
     internal static async Task<Downloaded> DownloadAsync(string repository, string root, string signingKey,
-        CancellationToken ct, bool allowPublicDownload = false)
+        CancellationToken ct, bool allowPublicDownload = false, IProgress<Transfer>? progress = null)
     {
         await DownloadGate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -124,7 +124,7 @@ internal static class RemoteClientDownloads
                     FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.Asynchronous | FileOptions.SequentialScan))
                 {
                     if (allowPublicDownload && Attributes(Path.Combine(repository, FileName)) == null)
-                        await DownloadPublicExecutableAsync(executable, release, ct).ConfigureAwait(false);
+                        await DownloadPublicExecutableAsync(executable, release, ct, progress).ConfigureAwait(false);
                     else
                     {
                         using var source = OpenExecutable(repository, release);
@@ -157,28 +157,21 @@ internal static class RemoteClientDownloads
         finally { DownloadGate.Release(); }
     }
 
-    private static async Task DownloadPublicExecutableAsync(Stream destination, Release release, CancellationToken ct)
+    private static async Task DownloadPublicExecutableAsync(Stream destination, Release release,
+        CancellationToken ct, IProgress<Transfer>? progress)
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromMinutes(5));
-        var token = deadline.Token;
-        var uri = new Uri($"https://github.com/xxwz77/SoulLink/releases/download/remote-client-v{release.Version}/{FileName}");
-        using var response = await PublicDownloads.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+        var uri = new Uri(DirectoryFor("remote", release.Version), FileName);
+        progress?.Report(new(Phase.Connecting, 0, release.Size));
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var timeout = TimeSpan.FromSeconds(45);
+        idle.CancelAfter(timeout);
+        using var response = await Http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, idle.Token).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         if (response.Content.Headers.ContentLength is { } length && length != release.Size)
             throw new InvalidDataException("远控客户端文件大小与签名记录不一致。");
-        using var source = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-        var buffer = new byte[65536];
-        long remaining = release.Size;
-        while (remaining > 0)
-        {
-            int count = (int)Math.Min(remaining, buffer.Length);
-            await source.ReadExactlyAsync(buffer.AsMemory(0, count), token).ConfigureAwait(false);
-            await destination.WriteAsync(buffer.AsMemory(0, count), token).ConfigureAwait(false);
-            remaining -= count;
-        }
-        if (await source.ReadAsync(buffer.AsMemory(0, 1), token).ConfigureAwait(false) != 0)
-            throw new InvalidDataException("远控客户端文件大小与签名记录不一致。");
+        using var source = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
+        await CopyAsync(source, destination, release.Size, idle, timeout, progress).ConfigureAwait(false);
+        progress?.Report(new(Phase.Verifying, release.Size, release.Size));
     }
 
     private static Release ReadRelease(string directory, string signingKey, out byte[] manifest)

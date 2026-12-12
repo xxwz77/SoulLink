@@ -50,18 +50,23 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
         {
             var cfg = App.Config;
             var account = cfg.Accounts.SingleOrDefault(a => a.Id == accountId);
-            if (account == null || !AccountScope.UsesLocalDelivery(account) || !authorized())
+            if (account == null || !AccountScope.UsesLocalDelivery(account) || !AccountScope.IsAllowed(account, cfg) || !authorized())
                 return Fail("会话绑定或启动授权已失效。");
             if (!CoopRideLaunch.ValidGroupName(groupName) || !CoopRideLaunch.ValidGroupName(requiredScriptFolder))
                 return Fail("配置组或脚本目录名无效。");
 
             phase = "bgi_path";
-            string exe = BgiPathResolver.GetPath(account.UserName);
+            var primary = !App.IsCoopClient && AccountScope.IsPrimaryUser(account, cfg)
+                ? QuickActionPlan.ResolveCurrentPrimarySession() : null;
+            string ReadPath() => primary == null ? BgiPathResolver.GetPath(account.UserName) : BgiPathResolver.GetBoundPath(account.UserName);
+            string exe = ReadPath();
             if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(exe, out var fullExe) || !File.Exists(fullExe))
                 return Fail("未找到该会话配置的 BetterGI.exe。");
 
             phase = "session";
-            var session = SessionService.Find(await SessionService.QueryAsync(), account.UserName);
+            var sessions = await SessionService.QueryAsync().ConfigureAwait(false);
+            var session = primary == null ? SessionService.Find(sessions, account.UserName)
+                : sessions.FirstOrDefault(candidate => candidate.Id == primary.Id);
             if (session == null) return Fail("未找到目标 Windows 登录会话。");
             if (App.IsCoopClient && session.Id != SessionService.CurrentSessionId)
                 return Fail("联机狗粮独立客户端只启动当前 Windows 会话的 BetterGI。");
@@ -72,7 +77,8 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
             try
             {
                 bool Current() => !ct.IsCancellationRequested && authorized() && cfg == App.Config &&
-                    string.Equals(exe, BgiPathResolver.GetPath(account.UserName), StringComparison.OrdinalIgnoreCase);
+                    AccountScope.IsAllowed(account, cfg) && string.Equals(exe, ReadPath(), StringComparison.OrdinalIgnoreCase) &&
+                    (primary == null || QuickActionPlan.IsPhysicalConsoleSession(session.Id));
                 var owns = FlowRunner.BindLocalSession(accountId, session.Id, cfg, Current, out string sid);
                 if (owns == null || !owns()) return Fail("无法核实目标会话的 Windows 用户或当前控制权。");
 
@@ -84,7 +90,7 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
                 if (!CoopRideLaunch.ValidPath(root, file)) return Fail("配置组路径无法安全核验。");
 
                 phase = "shared_installation";
-                if (cfg.Accounts.Any(other => other.Id != accountId &&
+                if (cfg.Accounts.Any(other => other.Id != accountId && AccountScope.UsesLocalDelivery(other) &&
                     string.Equals(BgiPathResolver.GetPath(other.UserName), exe, StringComparison.OrdinalIgnoreCase)))
                     return Fail("多个账号绑定了同一套 BetterGI，无法安全修改配置组。");
 

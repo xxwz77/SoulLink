@@ -18,7 +18,7 @@ internal interface INativeSelectedManualView
 
 // This adapter grants input only for this window's focused, visible picture.
 // Its keyboard route uses the same connection gate and sends no local input.
-internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDisposable
+internal sealed partial class NativeManualCaptureView : INativeSelectedManualView,IDisposable
 {
     private readonly FrameworkElement _surface;
     private readonly NativeManualInputController _gate;
@@ -94,6 +94,7 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
         bool focused=visible && _surface.IsKeyboardFocused;
         Volatile.Write(ref _hasFocus,focused?1:0);
         if(!focused)Relock();
+        else if (Looking && (!LookValid() || !RefreshLookPointer())) StopLook();
     }
 
     internal void StopFromOwner()
@@ -119,6 +120,11 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
     }
     internal void Relock()
     {
+        if (Looking || _startingLook) StopLook();
+        ++_escapeSerial;
+        _esc.Cancel();
+        _esc.Up(Environment.TickCount64,out _);
+        _localKeys.Clear();
         _pointerGesture.Relock();
         NativeManualKeyboard.End(this);
         _gate.Relock();
@@ -134,6 +140,7 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
             _window.Activated+=OnWindowChanged;
             _window.Deactivated+=OnWindowChanged;
             _window.StateChanged+=OnWindowChanged;
+            _window.LocationChanged+=OnWindowChanged;
             _window.AddHandler(Mouse.PreviewMouseMoveEvent, new MouseEventHandler(OnWindowPointerMove), true);
             _window.MouseLeave+=OnWindowPointerMove;
         }
@@ -159,7 +166,7 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
         if(GetCursorPos(out var pointer) && _pointerGesture.ObserveMotion(pointer,PointerInside(scope)))Relock();
     }
     private void OnWindowChanged(object? sender,EventArgs e)
-    { if(_window is not {IsActive:true,WindowState:not WindowState.Minimized})Relock();Refresh(); }
+    { Refresh(); }
 
     internal NativeManualScope? ReadKeyboardScope()
     {
@@ -179,9 +186,10 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
         return true;
     }
 
-    private void OnMove(object sender,MouseEventArgs e)=>e.Handled|=_pointerGesture.TakeoverPressHeld || Pointer(e,NativeManualAction.Move);
+    private void OnMove(object sender,MouseEventArgs e)=>e.Handled|=Looking || _pointerGesture.TakeoverPressHeld || Pointer(e,NativeManualAction.Move);
     private void OnMouseDown(object sender,MouseButtonEventArgs e)
     {
+        if (e.Handled || HandleLocalButton(e, true)) return;
         var state=_gate.Inspect(ForegroundScope());
         if(state==NativeManualCondition.Locked && e.ChangedButton==MouseButton.Left &&
             ForegroundScope() is {} scope && MapMouse(e,scope,out _))
@@ -195,11 +203,12 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
     }
     private void OnMouseUp(object sender,MouseButtonEventArgs e)
     {
-        if(_pointerGesture.ConsumeTakeoverRelease(e))return;
+        if(_pointerGesture.ConsumeTakeoverRelease(e) || HandleLocalButton(e, false))return;
         e.Handled|=Pointer(e,NativeManualAction.ButtonUp,Button(e.ChangedButton));
     }
     private void OnWheel(object sender,MouseWheelEventArgs e)
     {
+        if (Looking) { if (LookValid()) _lookQueue?.EnqueueWheel(e.Delta); e.Handled=true; return; }
         if(e.Delta is >=-240 and <=240 && e.Delta!=0)e.Handled|=Pointer(e,NativeManualAction.Wheel,wheel:(short)e.Delta);
     }
 
@@ -240,6 +249,7 @@ internal sealed class NativeManualCaptureView : INativeSelectedManualView,IDispo
         _window.Activated-=OnWindowChanged;
         _window.Deactivated-=OnWindowChanged;
         _window.StateChanged-=OnWindowChanged;
+        _window.LocationChanged-=OnWindowChanged;
         _window.RemoveHandler(Mouse.PreviewMouseMoveEvent,new MouseEventHandler(OnWindowPointerMove));
         _window.MouseLeave-=OnWindowPointerMove;
         _window=null;

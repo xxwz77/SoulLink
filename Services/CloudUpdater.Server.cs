@@ -27,6 +27,7 @@ public static partial class CloudUpdater
     private sealed record LocalUpdateSource(string? Endpoint);
 
     internal static Uri? ConfiguredUpdateEndpoint => RemoteLink.UpdateEndpoint ?? BundledUpdateEndpoint.Value;
+    internal static Uri? OfficialDownloadEndpoint => BundledUpdateEndpoint.Value;
 
     private static HttpClient CreateUpdateServerClient()
     {

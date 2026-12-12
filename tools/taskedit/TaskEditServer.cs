@@ -23,6 +23,7 @@ namespace SoulLink.TaskEdit
     {
         private readonly ServiceConfig _config;
         private readonly bool _relayOnly;
+        private readonly bool _managed;
         private volatile AuthGate _auth;
         private readonly ReverseProxy _proxy;
         /// <summary>与主程序的进程间共享密钥（见 <see cref="ServiceKey"/>）。</summary>
@@ -36,6 +37,7 @@ namespace SoulLink.TaskEdit
             _config = config;
             _auth = auth;
             _relayOnly = relayOnly;
+            _managed = managed;
             _key = managed ? new ServiceKey(null) : ServiceKey.FromEnvironment();
             // ★ 3.3.46（t36）：把主程序的 webAuthToken 交给反代。
             //   反代用它注入 soullink_sid，主程序才会把请求当作「已认证」。
@@ -140,8 +142,21 @@ namespace SoulLink.TaskEdit
                 string path = (ctx.Request.Url?.AbsolutePath ?? "/").Trim();
                 if (_relayOnly)
                 {
-                    await HandleRelayTaskAsync(ctx, path).ConfigureAwait(false);
-                    return;
+                    // The embedded desktop editor has a narrow, authenticated loopback surface.
+                    // Tunnel requests keep the stricter per-account handler below.
+                    bool desktop = ctx.Request.Headers["X-SoulLink-Desktop-Editor"] == "1" &&
+                        _auth.MatchesAnyCookie(ctx) && SoulLink.Services.LocalWebPeer.IsCurrentUser(ctx.Request);
+                    if (!desktop)
+                    {
+                        await HandleRelayTaskAsync(ctx, path, ct).ConfigureAwait(false);
+                        return;
+                    }
+                    if (!(path is "/api/sessions" or "/api/bgi/editor/status" or "/api/bgi/editor/start" or "/api/bgi/editor/stop"
+                        or "/taskedit/" || TaskEditStatic.IsStaticPath(path) || path.StartsWith("/taskedit/api/", StringComparison.Ordinal)))
+                    {
+                        await WriteTextAsync(ctx, 404, "404").ConfigureAwait(false);
+                        return;
+                    }
                 }
 
                 // ── /taskedit/* ：本服务自处理 ──
@@ -189,7 +204,15 @@ namespace SoulLink.TaskEdit
             }
         }
 
-        private async Task HandleRelayTaskAsync(HttpListenerContext ctx, string path)
+        private async Task<bool> AllowEditorAsync(HttpListenerContext ctx, CancellationToken ct)
+        {
+            // Standalone offline editor fixtures have no desktop host.
+            if (!_managed && !_proxy.HasBackend || await _proxy.EditorEnabledAsync(ct).ConfigureAwait(false)) return true;
+            await WriteJsonAsync(ctx, "{\"ok\":false,\"error\":\"BGI 任务编辑模块未启用或主程序不可用\"}", 404).ConfigureAwait(false);
+            return false;
+        }
+
+        private async Task HandleRelayTaskAsync(HttpListenerContext ctx, string path, CancellationToken ct)
         {
             var auth = _auth;
             if (!AuthGate.IsLoopback(ctx) || !auth.MatchesAnyCookie(ctx))
@@ -202,6 +225,7 @@ namespace SoulLink.TaskEdit
                 await WriteJsonAsync(ctx, "{\"ok\":false,\"error\":\"未知的任务编辑路径\"}", 404).ConfigureAwait(false);
                 return;
             }
+            if (!await AllowEditorAsync(ctx, ct).ConfigureAwait(false)) return;
             var query = ctx.Request.QueryString;
             if (query.GetValues("account")?.Length != 1 || string.IsNullOrWhiteSpace(query["account"]) ||
                 query.GetValues("bgi") != null)
@@ -234,6 +258,8 @@ namespace SoulLink.TaskEdit
                 await WriteUnauthorizedAsync(ctx, reason).ConfigureAwait(false);
                 return;
             }
+
+            if (!await AllowEditorAsync(ctx, ct).ConfigureAwait(false)) return;
 
             // ★ 前端静态资源（shell.css / *.js）：文本，走 gzip。
             //   放在页面路由之前，避免被当成分区页处理。

@@ -2,140 +2,108 @@ using System;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-namespace SoulLink.Services
+namespace SoulLink.Services;
+
+public static class PointerAcceleration
 {
-    /// <summary>
-    /// 临时关闭系统「指针加速」（增强指针精确度）。
-    ///
-    /// 为什么需要：不关的话转视角的手感会很飘——
-    /// 实测推 70 像素会被系统按加速度曲线放大成 154，角度就不可控了。
-    ///
-    /// ★ 设计要点：
-    ///   - 用「谁开的谁关」的**代次**机制，而不是简单计数。
-    ///     计数在多实例 / 异常路径下很容易漏减或错配，最后把用户系统设置留在关闭状态。
-    ///   - 每次强制恢复都会递增代次，旧的持有者失效，不会把已恢复的设置又关掉。
-    /// </summary>
-    public static class PointerAcceleration
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseParameters
     {
-        [StructLayout(LayoutKind.Sequential)]
-        private struct MOUSE_PARAMS
+        public int Threshold1, Threshold2, Acceleration;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SystemParametersInfo(int action, int parameter, ref MouseParameters settings, int flags);
+
+    private const int GetMouse = 0x0003;
+    private const int SetMouse = 0x0004;
+    private const int NotifyChange = 0x02;
+    private static MouseParameters _original;
+    private static readonly Ownership Setting = new(Disable, Restore);
+
+    public static bool IsDisabled => Setting.IsDisabled;
+    public static int PushDisabled() => Setting.PushDisabled();
+    public static void PopRestore(int token) => Setting.PopRestore(token);
+    public static void ForceRestore() => Setting.ForceRestore();
+
+    private static bool Disable()
+    {
+        var original = new MouseParameters();
+        var disabled = new MouseParameters();
+        if (!SystemParametersInfo(GetMouse, 0, ref original, 0) ||
+            original is { Acceleration: 0, Threshold1: 0, Threshold2: 0 } ||
+            !SystemParametersInfo(SetMouse, 0, ref disabled, NotifyChange)) return false;
+        _original = original;
+        return true;
+    }
+
+    private static bool Restore()
+    {
+        var current = new MouseParameters();
+        if (!SystemParametersInfo(GetMouse, 0, ref current, 0)) return false;
+        // A later change to the system settings invalidates this instance's snapshot.
+        if (current.Acceleration != 0 || current.Threshold1 != 0 || current.Threshold2 != 0) return true;
+        // The original temporary change never overwrote the saved user preference.
+        return SystemParametersInfo(SetMouse, 0, ref _original, NotifyChange);
+    }
+
+    internal sealed class Ownership(Func<bool> disable, Func<bool> restore)
+    {
+        private readonly Lock _gate = new();
+        private int _ownerCount;
+        private int _generation;
+        private bool _restorePending;
+
+        internal bool IsDisabled
         {
-            public int cbSize;
-            public int MouseSpeed;
-            public int MouseThreshold1;
-            public int MouseThreshold2;
+            get { lock (_gate) return _ownerCount > 0; }
         }
 
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool SystemParametersInfo(int uiAction, int uiParam, ref MOUSE_PARAMS pvParam, int fWinIni);
-
-        private const int SPI_GETMOUSE = 0x0003;
-        private const int SPI_SETMOUSE = 0x0004;
-        private const int SPIF_UPDATEINIFILE = 0x01;
-        private const int SPIF_SENDCHANGE = 0x02;
-
-        // 本机原值兜底（读不到时用）：speed=10 / t1=1 / t2=0
-        private static readonly MOUSE_PARAMS Fallback = new MOUSE_PARAMS
+        internal int PushDisabled()
         {
-            MouseSpeed = 10,
-            MouseThreshold1 = 1,
-            MouseThreshold2 = 0
-        };
-
-        private static readonly Lock Gate = new();
-        private static int _ownerCount;
-        private static int _generation;
-        private static MOUSE_PARAMS _saved;
-        private static bool _savedValid;
-
-        /// <summary>当前是否处于「已关闭加速」状态。</summary>
-        public static bool IsDisabled
-        {
-            get { lock (Gate) return _ownerCount > 0; }
-        }
-
-        /// <summary>
-        /// 申请关闭加速。返回一个**代次令牌**，释放时必须带回来，
-        /// 这样旧持有者不会误关掉别人刚恢复的设置。
-        /// </summary>
-        public static int PushDisabled()
-        {
-            lock (Gate)
+            lock (_gate)
             {
-                try
+                if (_ownerCount == 0)
                 {
-                    if (_ownerCount == 0)
-                    {
-                        var cur = new MOUSE_PARAMS { cbSize = Marshal.SizeOf<MOUSE_PARAMS>() };
-                        if (SystemParametersInfo(SPI_GETMOUSE, 0, ref cur, 0))
-                        {
-                            _saved = cur;
-                            _savedValid = true;
-                        }
-
-                        var off = new MOUSE_PARAMS
-                        {
-                            cbSize = Marshal.SizeOf<MOUSE_PARAMS>(),
-                            MouseSpeed = 0,
-                            MouseThreshold1 = 0,
-                            MouseThreshold2 = 0
-                        };
-                        SystemParametersInfo(SPI_SETMOUSE, 0, ref off, SPIF_SENDCHANGE);
-                    }
-
-                    _ownerCount++;
-                    return _generation;
+                    if (_restorePending && !TryRestore()) return -1;
+                    try { if (!disable()) return -1; }
+                    catch (Exception) { return -1; }
+                    _restorePending = true;
                 }
-                catch { return -1; }
+                _ownerCount++;
+                return _generation;
             }
         }
 
-        /// <summary>释放（仅当代次仍然有效时）。</summary>
-        public static void PopRestore(int token)
+        internal void PopRestore(int token)
         {
-            lock (Gate)
+            lock (_gate)
             {
-                try
+                if (token < 0 || token != _generation || _ownerCount == 0) return;
+                if (--_ownerCount == 0)
                 {
-                    if (token < 0) return;
-                    if (token != _generation) return;   // 已被强制恢复过，忽略
-
-                    if (_ownerCount > 0) _ownerCount--;
-                    if (_ownerCount > 0) return;
-
-                    RestoreLocked();
-                }
-                catch { }
-            }
-        }
-
-        /// <summary>
-        /// 无条件恢复（程序退出 / 异常兜底）。
-        /// 会递增代次，让所有未释放的持有者失效。
-        /// </summary>
-        public static void ForceRestore()
-        {
-            lock (Gate)
-            {
-                try
-                {
-                    _ownerCount = 0;
                     _generation++;
-                    RestoreLocked();
+                    TryRestore();
                 }
-                catch { }
             }
         }
 
-        private static void RestoreLocked()
+        internal void ForceRestore()
         {
-            try
+            lock (_gate)
             {
-                var restore = _savedValid ? _saved : Fallback;
-                restore.cbSize = Marshal.SizeOf<MOUSE_PARAMS>();
-                SystemParametersInfo(SPI_SETMOUSE, 0, ref restore, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+                if (!_restorePending) return;
+                _ownerCount = 0;
+                _generation++;
+                TryRestore();
             }
-            catch { }
+        }
+
+        private bool TryRestore()
+        {
+            try { if (restore()) _restorePending = false; }
+            catch (Exception) { }
+            return !_restorePending;
         }
     }
 }

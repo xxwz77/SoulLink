@@ -112,6 +112,7 @@ public partial class FlowEditorWindow
 
     private void TreeDelete_Click(object sender, RoutedEventArgs e)
     {
+        if (_mergeDraft?.Joint == true) { TreeStatus.Text = "请在单独编辑流程时删除工作树。"; return; }
         if (SelectedWorkTree is not { } row) return;
         FlowTreeEditing.TryReview(_flow, row.Id, out var review, out var error);
         if (review == null) { TreeStatus.Text = error; return; }

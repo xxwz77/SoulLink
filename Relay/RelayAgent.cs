@@ -713,6 +713,8 @@ namespace SoulLink.Relay
         internal sealed class Request
         {
             public string Cmd { get; set; } = "";
+            public Guid RecordingId { get; set; }
+            public bool ExportRecording { get; set; }
             public int X { get; set; }
             public int Y { get; set; }
             public int Dx { get; set; }
@@ -781,6 +783,12 @@ namespace SoulLink.Relay
 
         internal sealed class Response
         {
+            [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+            public bool RecordingJobs { get; set; }
+            [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+            public Guid RecordingId { get; set; }
+            [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+            public bool RecordingPending { get; set; }
             public bool Ok { get; set; }
             public string Message { get; set; } = "";
             public int X { get; set; }
@@ -979,6 +987,7 @@ namespace SoulLink.Relay
             var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, leaveOpen: true);
             var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, leaveOpen: true) { AutoFlush = true };
             using var relayLifetime = new CancellationTokenSource();
+            using var recordings = new RecordingJobs(relayLifetime.Token);
             if (!BgiQueuePipe.GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint hostPid)) hostPid = 0;
 
             while (!stop.IsSet)
@@ -1013,6 +1022,7 @@ namespace SoulLink.Relay
                               line.Contains("\"sessionBgiLaunchRunAsV1\"", StringComparison.Ordinal) ? BgiSessionLaunch.Command
                             : line.Contains("\"sessionExplorerPath\"", StringComparison.Ordinal) ? SessionExplorer.Command
                             : line.Contains("\"" + SessionStillCapture.Command + "\"", StringComparison.Ordinal) ? SessionStillCapture.Command
+                            : line.Contains("\"save", StringComparison.OrdinalIgnoreCase) ? "save"
                             : (line.Length > 120 ? line.Substring(0, 120) : line))
                         + " 握手后=" + _traceRelaySw.ElapsedMilliseconds + "ms");
                 }
@@ -1025,6 +1035,8 @@ namespace SoulLink.Relay
                     var req = JsonSerializer.Deserialize<Request>(line, Json);
                     if (req == null) resp = Fail("空指令");
                     else if (req.WebInput) resp = ExecuteWeb(req);
+                    else if (req.Cmd is "saveStartV1" or "saveStatusV1" or "saveCancelV1")
+                        resp = recordings.Handle(req);
                     else if (req.Cmd is SessionExplorer.BgiCommand or SessionExplorer.PreviousBgiCommand &&
                         req.RoleBgi is { } roleBgi && !req.NoReply)
                     {
@@ -1144,6 +1156,66 @@ namespace SoulLink.Relay
 
         private static Response Fail(string message) => new Response { Ok = false, Message = message };
 
+        private static Response RecordingResponse(SessionRecorder.RecordingResult result, int sid, Guid id = default)
+            => new() { Ok = result.Ok, Message = result.Message, Info = result.Directory,
+                Count = result.Frames, SessionId = sid, RecordingId = id };
+
+        // Only the verified command connection can access its jobs. Never write unsolicited replies
+        // to the line-oriented command stream. The reader remains available for input and pings.
+        private sealed class RecordingJobs(CancellationToken lifetime) : IDisposable
+        {
+            private sealed class Job(CancellationTokenSource deadline)
+            {
+                internal readonly CancellationTokenSource Deadline = deadline;
+                internal readonly TaskCompletionSource Authorize = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                internal Task<SessionRecorder.RecordingResult> Result = null!;
+            }
+            private readonly Dictionary<Guid, Job> _jobs = new();
+
+            internal Response Handle(Request request)
+            {
+                using var process = Process.GetCurrentProcess();
+                int sid = process.SessionId;
+                Guid id = request.RecordingId;
+                if (id == Guid.Empty || request.NoReply) return Fail("录像请求无效");
+                if (request.Cmd == "saveStartV1")
+                {
+                    foreach (var entry in _jobs.Where(x => x.Value.Result.IsCompleted &&
+                        x.Value.Deadline.IsCancellationRequested).ToArray())
+                    {
+                        _jobs.Remove(entry.Key);
+                        entry.Value.Deadline.Dispose();
+                    }
+                    if (_jobs.ContainsKey(id) || _jobs.Count >= 4) return Fail("已有录像任务，请稍后再试");
+                    if (request.X is < 1 or > 600 || request.Delta is < 0 or > 600)
+                        return Fail("录像时长超出范围");
+                    var item = new Job(CancellationTokenSource.CreateLinkedTokenSource(lifetime));
+                    item.Deadline.CancelAfter(TimeSpan.FromSeconds(request.Delta + 60));
+                    item.Result = SessionRecorder.SaveRecordingAsync(request.Button, request.Hotkey,
+                        request.X, request.Delta, sid, item.Authorize.Task, item.Deadline.Token);
+                    _jobs.Add(id, item);
+                }
+                if (!_jobs.TryGetValue(id, out var job)) return Fail("录像任务已过期或不存在");
+                if (request.Cmd == "saveCancelV1") job.Deadline.Cancel();
+                if (request.Cmd == "saveStatusV1" && request.ExportRecording) job.Authorize.TrySetResult();
+                if (!job.Result.IsCompleted)
+                    return new() { Ok = true, SessionId = sid, RecordingId = id, RecordingPending = true };
+                _jobs.Remove(id);
+                job.Deadline.Dispose();
+                return RecordingResponse(job.Result.GetAwaiter().GetResult(), sid, id);
+            }
+
+            public void Dispose()
+            {
+                foreach (var job in _jobs.Values)
+                {
+                    job.Deadline.Cancel();
+                    job.Deadline.Dispose();
+                }
+                _jobs.Clear();
+            }
+        }
+
         // ★ shot 后台执行的串行锁：防止两张截图并发写同一时间戳目录（AUDIT-20261124-17）。
         private static readonly object _shotGate = new();
 
@@ -1179,6 +1251,7 @@ namespace SoulLink.Relay
                         Nonce = _deploymentNonce ?? "",
                         AppVersion = typeof(RelayAgent).Assembly.GetName().Version?.ToString(3),
                         StillCapture = true,
+                        RecordingJobs = true,
                         ProgramLaunch = Environment.IsPrivilegedProcess && !string.IsNullOrEmpty(_deploymentNonce),
                         RemoteMaskSupported = _deploymentNonce is { Length: 32 } &&
                             !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(SessionStillCapture.AccountEnvironment)),
@@ -1560,26 +1633,14 @@ namespace SoulLink.Relay
 
                 case "save":
                     {
-                        // 保存录制。字段复用：
-                        //   Button = 用户名-昵称（目录一级）
-                        //   Hotkey = 触发条件（拼在目录名末尾）
-                        //   X      = 触发前秒数
-                        //   Delta  = 触发后秒数
-                        int sid = Process.GetCurrentProcess().SessionId;
-                        string userTag = req.Button ?? "";
-                        string trigger = req.Hotkey ?? "";
-                        double before = req.X > 0 ? req.X : 30;
-                        double after = req.Delta > 0 ? req.Delta : 0;
-                        string? dir = SessionRecorder.SaveRecording(userTag, trigger, before, after, sid,
-                            out int frames, out string msg);
-                        return new Response
-                        {
-                            Ok = dir != null,
-                            Message = msg,
-                            Info = dir ?? "",
-                            Count = frames,
-                            SessionId = sid
-                        };
+                        // Older hosts expect exactly one final reply and do not understand job receipts.
+                        using var process = Process.GetCurrentProcess();
+                        int sid = process.SessionId;
+                        int after = Math.Max(0, req.Delta);
+                        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(Math.Min(after, 600) + 60));
+                        return RecordingResponse(SessionRecorder.SaveRecordingAsync(req.Button, req.Hotkey,
+                            req.X > 0 ? req.X : 30, after, sid, Task.CompletedTask, deadline.Token)
+                            .GetAwaiter().GetResult(), sid);
                     }
 
                 case "recordstatus":

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefineConstants>$(DefineConstants);NATIVE_RDP_CONNECTION_WORKER;NATIVE_A3_RETAINED_GPU</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Services/NativeRdpDev/NativeRdpWorkerGpuWindow.cs" />
+    <Compile Include="../../Services/NativeRdpDev/NativeRdpWorkerRaster.cs" />
+    <Compile Include="../../Services/NativeRdpDev/DevConfiguredGeometry.cs" />
+    <Compile Include="../../Services/NativeRdpDev/BitmapSweep.cs" />
+  </ItemGroup>
+</Project>

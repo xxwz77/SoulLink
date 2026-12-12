@@ -46,7 +46,7 @@ public sealed partial class RdpConsole
 
     internal async Task PrepareFreeRdpForBgiAsync(CancellationToken ct)
     {
-        if (!ExperimentalModule.Enabled || _freeRdp is not { InputWindow: var window } client || window == 0)
+        if (ExperimentalModule.RenderFeature == null || _freeRdp is not { InputWindow: var window } client || window == 0)
             return;
         if (!CanObserveWake() || Read("SoulLink.Dev.Rdp.State.v1") is not (2 or 3 or 6 or 7)) return;
 
@@ -236,7 +236,7 @@ public sealed partial class RdpConsole
 
         WorkingSetTrim.DeferFor(TimeSpan.FromSeconds(45));
         var elapsed = Stopwatch.StartNew();
-        var lifetime = CancellationTokenSource.CreateLinkedTokenSource(reconnectToken);
+        var lifetime = CancellationTokenSource.CreateLinkedTokenSource(reconnectToken, RdpSessionOperation.DesktopExitToken);
         _freeRdpConnect = lifetime;
         IExperimentalRdpRenderClient? client = null;
         var reconnectLogin = reconnectToken.CanBeCanceled ? expectedSession : null;
@@ -245,7 +245,7 @@ public sealed partial class RdpConsole
         bool ConfigurationMatches() => !_disposed && account.PasswordCipher == passwordCipher
             && account.RdpBackend == RdpClientBackend.FreeRdp
             && ModuleMessaging.RdpTarget.From(account) == requestedTarget
-            && QuickActionPlan.IsAuthorized(authorize) && FreeRdpAvailableFor(account)
+            && RdpSessionOperation.IsAuthorized(authorize) && FreeRdpAvailableFor(account)
             && ReferenceEquals(feature, ExperimentalModule.RenderFeature);
         try
         {
@@ -331,7 +331,10 @@ public sealed partial class RdpConsole
             int width = account.RdpWidth > 0 ? account.RdpWidth : settings.RdpWidth;
             int height = account.RdpHeight > 0 ? account.RdpHeight : settings.RdpHeight;
             int depth = account.RdpColorDepth > 0 ? account.RdpColorDepth : settings.RdpColorDepth;
-            var connection = new RdpRenderConnection(account, host, account.RdpPort is > 0 and <= 65535 ? account.RdpPort : 3389,
+            var renderAccount = account.ForFreeRdpConnection(AvoidDxgi.TryGetValue(account, out _));
+            if (!ReferenceEquals(renderAccount, account))
+                ApplicationLog.Write("RDP", "FreeRDP 上次 DXGI 显示停滞，本次使用 SDL 呈现，保留原解码和账号设置", account.UserName);
+            var connection = new RdpRenderConnection(renderAccount, host, account.RdpPort is > 0 and <= 65535 ? account.RdpPort : 3389,
                 account.EffectiveRdpUserName, password,
                 Math.Clamp(width > 0 ? width : 1280, 200, 8192),
                 Math.Clamp(height > 0 ? height : 720, 200, 8192),
@@ -344,6 +347,7 @@ public sealed partial class RdpConsole
                 ForceSoftwareAvcRuntime = decode.ForceSoftwareAvcRuntime
             };
             ApplicationLog.Write("RDP", $"FreeRDP 宿主已准备 · 地址和凭据 {preparationMilliseconds} ms · 初始化视口 {elapsed.ElapsedMilliseconds - preparationMilliseconds} ms", account.UserName);
+            if (!ConfigurationMatches()) return (false, "账号或连接配置已变更，请重新连接。");
             bool connected = await client.ConnectAsync(connection, lifetime.Token);
             if (!connected || !ReferenceEquals(client, _freeRdp) || !ConfigurationMatches())
             {
@@ -371,6 +375,7 @@ public sealed partial class RdpConsole
             AttachOwnerWindow();
             UpdateHotkeyWindows();
             SetStatus("FreeRDP 已连接");
+            SyncFreeRdpFrameWatch();
             ConnectionChanged?.Invoke(this, true);
             keepClient = true;
             _ = DeployInputAfterRdpConnectAsync(account, requestedTarget, disconnectTarget ?? expectedSession,
@@ -416,6 +421,7 @@ public sealed partial class RdpConsole
         if (_freeRdp is not { } client) return _freeRdpConnect != null;
 
         _freeRdp = null;
+        SyncFreeRdpFrameWatch();
         _freeRdpInteraction = null;
         _freeRdpHasCodecPreferences = false;
         SetVerifiedConnectedLogin(null);

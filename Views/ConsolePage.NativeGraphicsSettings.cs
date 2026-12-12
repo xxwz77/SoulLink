@@ -17,7 +17,7 @@ public partial class ConsolePage
 #if NATIVE_A3_RETAINED_GPU
         return account.RdpBackend==RdpClientBackend.SoulLink && _normalDevRdpEnrollment!=null &&
             ManualDevTarget(account) is {} raw && ExactNativeTabTarget(raw) is {} exact &&
-            A3TabGraphicsDiagnostic.SupportsSavedGpuScope(exact.Target);
+            A3TabGraphicsDiagnostic.SupportsGraphicsDevice(exact.Target, _nativeRdpModule?.SupportsConfiguredLocalGfx == true);
 #else
         return false;
 #endif
@@ -39,7 +39,13 @@ public partial class ConsolePage
         string selection=account.RdpNativeGraphicsAdapter??"";
         bool canUseGpu=HasNativeGpuRuntime(account);
         bool gpuAvailable=false;
+        bool softwareAvailable=false,softwareSelected=false;
 #if NATIVE_A3_RETAINED_GPU
+        softwareSelected=selection==A3TabGraphicsDiagnostic.SoftwareDevice;
+        softwareAvailable=canUseGpu && _nativeRdpModule?.SupportsCpuGfx==true;
+        if(softwareAvailable || softwareSelected)
+            available.Add(new(A3TabGraphicsDiagnostic.SoftwareDevice,
+                softwareAvailable?"CPU · GFX 软件解码（实验性）":"CPU · GFX（需更新 SoulLink RDP）",softwareAvailable));
         if(canUseGpu)
         {
             var adapters=NativeGpuAdapter.Enumerate();
@@ -66,14 +72,19 @@ public partial class ConsolePage
         {
             NativeGraphicsDeviceCombo.ItemsSource=available;
             NativeGraphicsDeviceCombo.SelectedItem=selected;
-            NativeGraphicsDeviceCombo.IsEnabled=IsNativeGpuAccount(account) && (gpuAvailable || selection.Length!=0);
-            NativeGraphicsCodecPanel.Visibility=canUseGpu && selection.Length!=0?Visibility.Visible:Visibility.Collapsed;
+            NativeGraphicsDeviceCombo.IsEnabled=IsNativeGpuAccount(account) && (softwareAvailable || gpuAvailable || selection.Length!=0);
+            NativeGraphicsCodecPanel.Visibility=canUseGpu && selection.Length!=0 && !softwareSelected?Visibility.Visible:Visibility.Collapsed;
         }
         finally{_loadingNativeGraphics=false;}
         RefreshNativeGraphicsCurrent(account);
+        if(softwareSelected)return softwareAvailable
+            ?"重新连接后使用 GFX 完整帧。连接前组件校验失败时使用兼容 CPU 位图。"
+            :"请更新 SoulLink RDP 模块。当前连接将使用兼容 CPU 位图。";
         if(canUseGpu)
             return gpuAvailable?"重新连接此账号后生效。自动选择优先唯一连接显示器的设备，其次选 RTX 或 Intel。启动自动连接将使用此处已保存的 GPU 选择。":
                 "未检测到当前版本支持的 Intel 或 RTX GPU，可使用兼容 CPU。";
+        if (scoped && _nativeRdpModule is { SupportsConfiguredLocalGfx: false })
+            return "请将 SoulLink RDP 更新至 1.0.4 或更高版本，以选择本机账号的图形设备。";
         return scoped?"当前没有可用的 SoulLink GPU 运行时，可使用兼容 CPU 位图。":"当前账号的连接范围不支持 SoulLink GPU。";
     }
 

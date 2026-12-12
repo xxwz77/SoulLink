@@ -2,17 +2,16 @@ using System;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
-using SoulLink.Services;
 
-namespace SoulLink.Plugins.Experimental;
+namespace SoulLink.Services;
 
-public sealed partial class ExperimentalPlugin
+public static partial class BgiUpdater
 {
-    async Task<BgiUpdater.UpdateTask?> IExperimentalBgi.CaptureAsync(BgiEditorRuntime.Target target, int processId,
+    private static async Task<UpdateTask?> CaptureUpdateTaskAsync(BgiEditorRuntime.Target target, int processId,
         long started, Action<string> log, CancellationToken ct)
     {
         string prefix = "│ [" + target.User + "] ";
-        var observed = await BgiUpdater.ReadUpdateExecutionAsync(target, processId, started, ct).ConfigureAwait(false);
+        var observed = await ReadUpdateExecutionAsync(target, processId, started, ct).ConfigureAwait(false);
         if (observed.Task is { } execution)
         {
             string source = execution.FromLog ? "（运行日志）" : "（实时状态）";
@@ -24,7 +23,7 @@ public sealed partial class ExperimentalPlugin
                         throw new InvalidDataException("没有确认正在执行的一条龙项目");
                     using var config = target.OpenDragon(execution.Name);
                     var continuation = BgiDragonContinuation.Capture(config, execution.Name, execution.CurrentStep);
-                    var task = new BgiUpdater.UpdateTask(target, execution, continuation);
+                    var task = new UpdateTask(target, execution, continuation);
                     log(prefix + "已记录" + task.Label + source + "的待执行任务：" + string.Join(" → ", continuation.RemainingNames));
                     return task;
                 }
@@ -36,7 +35,7 @@ public sealed partial class ExperimentalPlugin
             }
             else
             {
-                var task = new BgiUpdater.UpdateTask(target, execution, null);
+                var task = new UpdateTask(target, execution, null);
                 string step = string.IsNullOrWhiteSpace(execution.CurrentStep)
                     ? "" : "，当前项目「" + execution.CurrentStep + "」";
                 log(prefix + "已记录" + task.Label + source + step + "，更新成功后将重新启动");

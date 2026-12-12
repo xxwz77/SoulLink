@@ -70,6 +70,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
     private string _loadedOrigin = "";
     private bool _rosterKnown;
     private CoopSelection? _editing;
+    private (string Name, string Uid)? _editedIdentity;
     private byte[]? _nameImage;
     private bool _nameImageChanged;
     private bool _loadingEditorAccounts;
@@ -200,10 +201,10 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         var access = _editing.HasValue ? _getAccess() as CoopPresenceAccess : null;
         var saved = _editing is { } selection ? access?.ReadRoleSettings(selection) : null;
         bool needsOffline = _editing is { } editing && saved != null && access?.IsRoleOffline(editing) != true;
-        _role.IsEnabled = !_editing.HasValue || saved != null && !needsOffline;
+        _nickname.IsEnabled = _uid.IsEnabled = _role.IsEnabled = !_editing.HasValue || saved != null && !needsOffline;
         _offlineEditedRole.Visibility = needsOffline ? Visibility.Visible : Visibility.Collapsed;
         _offlineEditedRole.IsEnabled = !_roomRefreshing;
-        _roleTypeHint.Text = needsOffline ? "确认下线后可以修改角色类型。"
+        _roleTypeHint.Text = needsOffline ? "确认下线后可以修改昵称、游戏 UID 和角色类型。"
             : _editing.HasValue && saved == null ? "角色绑定已变化，请重新打开编辑。"
             : saved != null && saved.Main != IsMainRole ? "切换类型后，可为该角色重新生成排程。" : "";
         _roleTypeHint.Visibility = _roleTypeHint.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
@@ -581,7 +582,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         if (BoundRole is not CoopWaitRoomSeat seat ||
             access.ReadRoleSettings(seat.Selection) is not { } saved) return;
         OpenRoleEditor(access, seat, saved);
-        _account.Focus();
+        if (!_nickname.Focus()) _account.Focus();
     }
 
     private void OpenRoleEditor(CoopPresenceAccess access, CoopWaitRoomSeat seat, CoopRoleSettings saved)
@@ -589,12 +590,12 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         InvalidateImportChoices();
         _importedDraft = null;
         _editing = seat.Selection;
+        _editedIdentity = (saved.Name, saved.Uid);
         _roleEditor.Header = "编辑角色「" + saved.Name + "」";
         _roleEditor.IsExpanded = true;
         _nickname.Text = saved.Name;
         _uid.Text = saved.Uid;
         _role.SelectedIndex = saved.Main ? 0 : 1;
-        _nickname.IsEnabled = _uid.IsEnabled = false;
         LoadAccounts(saved.LocalAccountId);
         RefreshGroups(saved.GroupName, saved.SoloGroupName, saved.StandbyGroupName);
         var image = access.ReadRoleImage(seat.Selection);
@@ -613,6 +614,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         InvalidateImportChoices();
         _importedDraft = null;
         _editing = null;
+        _editedIdentity = null;
         _roleEditor.Header = "添加我的角色";
         _nickname.IsEnabled = _uid.IsEnabled = _role.IsEnabled = true;
         _nickname.Clear();
@@ -647,19 +649,37 @@ internal sealed partial class CoopWaitRoomControl : UserControl
             if (_editing is { } selection)
             {
                 var saved = access.ReadRoleSettings(selection) ?? throw new InvalidOperationException("当前找不到这个角色。");
+                if (_editedIdentity != (saved.Name, saved.Uid))
+                    throw new InvalidOperationException("角色资料已变化，请重新打开编辑。");
                 bool changedType = saved.Main != IsMainRole;
+                bool main = IsMainRole;
+                var entered = (Name: _nickname.Text.Trim(), Uid: _uid.Text.Trim());
+                (string Name, string Uid)? identity = null;
+                if (entered != (saved.Name, saved.Uid))
+                {
+                    if (!access.IsRoleOffline(selection)) throw new InvalidOperationException("请确认该角色已下线后，再修改昵称或 UID。");
+                    identity = CoopPresenceAccess.NormalizeRoleIdentity(entered.Name, entered.Uid);
+                }
+                bool changedUid = identity is { } newIdentity && newIdentity.Uid != saved.Uid;
                 _roleEditor.IsEnabled = false;
                 _edit.IsEnabled = false;
                 byte[]? replacement = _nameImageChanged && _nameImage is { } image &&
                     !image.AsSpan().SequenceEqual(access.ReadRoleImage(selection)) ? image : null;
+                if (identity is { } confirmed && !ThemedMessage.Confirm(Window.GetWindow(this), "确认修改角色资料",
+                    $"将「{saved.Name} · {saved.Uid}」修改为「{confirmed.Name} · {confirmed.Uid}」。请确认昵称截图仍对应这个游戏角色。" +
+                    (changedUid ? "\n更换 UID 后，请重新配置此角色的狗粮排程。" : ""))) return;
+                if (ct.IsCancellationRequested || _editing != selection || _getAccess() != access) return;
+                if (access.ReadRoleSettings(selection) is not { } current || (current.Name, current.Uid) != (saved.Name, saved.Uid))
+                    throw new InvalidOperationException("角色资料已变化，请重新打开编辑。");
                 await access.UpdateRoleSettingsAsync(selection, accountId, groupName, saved.Requeue, saved.Cutoff,
-                    soloGroupName, ct, nameImage: replacement, standbyGroupName: standbyGroupName, mainRole: IsMainRole);
+                    soloGroupName, ct, nameImage: replacement, standbyGroupName: standbyGroupName, mainRole: main, identity: identity);
                 if (ct.IsCancellationRequested) return;
                 FinishEdit();
                 LoadSessions();
                 SelectSession(accountId);
                 LoadMine();
-                _status.Text = changedType ? "角色类型已更新。请在「狗粮排程」核对新角色的排程设置。" : "角色设置已保存。";
+                _status.Text = changedUid ? "游戏 UID 已更新。请在「狗粮排程」重新配置此角色。"
+                    : changedType ? "角色类型已更新。请在「狗粮排程」核对新角色的排程设置。" : "角色设置已保存。";
                 CoopModuleActivity.Write(accountId, selection.Seat, "编辑角色", "设置已保存");
             }
             else
@@ -884,7 +904,10 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                         : result == CoopWriteOutcome.Denied && !RemoteLink.State.SignedIn ? "请登录远程账号以核对本日发车记录。"
                         : "上线结果待核对。";
                 }
-                else message=await access.OfflineAsync(s,ct)?"已下线。":"下线结果待核对。";
+                else if (!await access.OfflineAsync(s, ct)) message = "下线结果待核对。";
+                else message = access.StoppedUntilNextStart(s) is { } start
+                    ? $"已下线。本轮不再自动上线，下次 {start:HH:mm:ss} 恢复排程。"
+                    : "已下线。";
             }
             if (operation != null && message.Length > 0)
             {

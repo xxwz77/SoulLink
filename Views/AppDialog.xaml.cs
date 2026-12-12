@@ -7,8 +7,6 @@ namespace SoulLink.Views
     /// <summary>应用统一的深色玻璃确认/信息框，不再暴露系统 MessageBox。</summary>
     public partial class AppDialog : Window
     {
-        internal bool DeleteHistory { get; private set; }
-
         public AppDialog(string title, string message, bool confirmation = false, bool danger = false,
             ImageSource? illustration = null, bool rounded = false)
         {
@@ -18,16 +16,10 @@ namespace SoulLink.Views
             MessageText.Text = message;
             if (rounded || illustration != null)
             {
-                AllowsTransparency = true;
-                Background = Brushes.Transparent;
                 DialogSurface.Margin = new Thickness(0);
                 DialogSurface.Effect = null;
-                DialogFrame.SizeChanged += (_, e) =>
-                {
-                    var radius = DialogFrame.CornerRadius.TopLeft;
-                    DialogFrame.Clip = new RectangleGeometry(new Rect(e.NewSize), radius, radius);
-                };
             }
+            SoulLink.Services.Dialogs.ClipRoundedFrame(DialogFrame);
             if (illustration != null)
             {
                 Illustration.Source = illustration;
@@ -52,18 +44,24 @@ namespace SoulLink.Views
         private void Ok_Click(object sender, RoutedEventArgs e) => DialogResult = true;
         private void Cancel_Click(object sender, RoutedEventArgs e) => DialogResult = false;
 
-        internal void OfferAccountHistoryDeletion()
+        internal void OfferCleanup(string action)
         {
-            OkButton.Content = "保留历史并移除";
+            CancelButton.Content = "保留数据";
+            OkButton.Content = action;
             OkButton.IsDefault = false;
-            DeleteHistoryButton.Visibility = Visibility.Visible;
             Width = 550;
         }
 
-        private void DeleteHistory_Click(object sender, RoutedEventArgs e)
+        internal System.Windows.Controls.CheckBox AddCleanupChoice(string label, bool selected)
         {
-            DeleteHistory = true;
-            DialogResult = true;
+            CleanupScroll.Visibility = Visibility.Visible;
+            var check = new System.Windows.Controls.CheckBox
+            {
+                Content = new System.Windows.Controls.TextBlock { Text = label, TextWrapping = TextWrapping.Wrap },
+                IsChecked = selected, Margin = new Thickness(0, 5, 0, 5)
+            };
+            CleanupList.Children.Add(check);
+            return check;
         }
     }
 }

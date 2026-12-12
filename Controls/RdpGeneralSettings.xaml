@@ -1,327 +1,339 @@
 <UserControl x:Class="SoulLink.Controls.RdpGeneralSettings"
  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
- xmlns:ctl="clr-namespace:SoulLink.Controls" FontFamily="{StaticResource UiFont}">
- <ScrollViewer VerticalScrollBarVisibility="Auto">
+ xmlns:ctl="clr-namespace:SoulLink.Controls" FontFamily="{StaticResource UiFont}"
+ SizeChanged="SettingsLayout_SizeChanged">
+ <UserControl.Resources>
+  <Style x:Key="RdpSettingsCard" TargetType="Border" BasedOn="{StaticResource DesktopCard}">
+   <Setter Property="Margin" Value="0,0,0,10" />
+   <Setter Property="Padding" Value="13,11" />
+  </Style>
+  <Style x:Key="RdpFieldLabel" TargetType="TextBlock" BasedOn="{StaticResource Label}">
+   <Setter Property="Margin" Value="0,0,0,5" />
+   <Setter Property="TextWrapping" Value="Wrap" />
+  </Style>
+  <Style x:Key="RdpFormCell" TargetType="StackPanel">
+   <Setter Property="Margin" Value="5,4" />
+  </Style>
+  <Style x:Key="RdpFormSlider" TargetType="Slider" BasedOn="{StaticResource GlassSlider}">
+   <Setter Property="Height" Value="32" />
+   <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+  <Style x:Key="RdpHotkeyField" TargetType="Button" BasedOn="{StaticResource GhostButton}">
+   <Setter Property="Height" Value="32" />
+   <Setter Property="Padding" Value="10,4" />
+   <Setter Property="HorizontalAlignment" Value="Stretch" />
+   <Setter Property="HorizontalContentAlignment" Value="Left" />
+   <Setter Property="ToolTip" Value="支持单键、组合键与鼠标按键。录制期间暂停旧热键，按 Esc 取消。若将鼠标左键设为热键，请用键盘打开画面。" />
+   <Setter Property="AutomationProperties.HelpText" Value="{Binding ToolTip, RelativeSource={RelativeSource Self}}" />
+  </Style>
+  <Style x:Key="RdpSettingsExpander" TargetType="Expander" BasedOn="{StaticResource DesktopExpander}">
+   <Setter Property="Padding" Value="7,5" />
+   <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style x:Key="VideoSettingChoice" TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
+   <Setter Property="MinHeight" Value="32" />
+   <Setter Property="Padding" Value="10,5" />
+  </Style>
+  <Style x:Key="VideoSettingValue" TargetType="TextBlock" BasedOn="{StaticResource Mono}">
+   <Setter Property="Foreground" Value="{DynamicResource CyanBrush}" />
+   <Setter Property="VerticalAlignment" Value="Center" />
+   <Setter Property="Margin" Value="7,0,0,0" />
+  </Style>
+ </UserControl.Resources>
+
+ <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
   <StackPanel>
-   <TextBlock Text="RDP 通用设置" Style="{StaticResource Title}" />
-   <TextBlock Text="交互设置对所有用户生效。屏幕录制和网页远控可按账号设置。"
-              Style="{StaticResource Caption}" Margin="0,5,0,16" TextWrapping="Wrap" />
-   <Border Style="{StaticResource GlassPanel}" Padding="16,14">
+   <Border Style="{StaticResource RdpSettingsCard}">
     <StackPanel>
-     <CheckBox x:Name="CaptureClickCheck" Style="{StaticResource GlassCheckBox}"
-               Content="点击画面才捕获键鼠，移出立即释放" />
-     <TextBlock Text="切页、失焦、最小化、断开时也会释放；自由视角需手动开启。用于防止意外滑动影响 BGI 地图拖动。"
-                Style="{StaticResource Caption}" Margin="28,8,0,0" TextWrapping="Wrap" />
-
-     <TextBlock Text="远端遮罩" Style="{StaticResource Label}" Margin="0,16,0,4" />
-     <TabControl x:Name="RemoteViewportMaskTabs" Padding="8,0,8,8"
-                 AutomationProperties.AutomationId="RdpRemoteViewportMaskTabs"
-                 AutomationProperties.Name="远端遮罩">
-      <TabItem x:Name="RemoteViewportMaskDefaultTab" Header="默认样式"
-               AutomationProperties.AutomationId="RdpRemoteViewportMaskDefault">
-       <StackPanel Margin="0,8,0,0">
-        <TextBlock Text="保存默认样式会更新使用默认样式的账号。应用到全部账号会覆盖各账号的自定义样式。"
-                   Style="{StaticResource Caption}" TextWrapping="Wrap" />
-        <TextBlock Text="手动遮罩与图形传输暂停" Style="{StaticResource Label}" Margin="0,10,0,0" />
-        <ctl:RdpPauseMaskSettings x:Name="RdpTransportPauseMask" SharedTransportStyle="True" Margin="0,8,0,0" />
-        <StackPanel x:Name="PauseMaskOptions" Visibility="Collapsed">
-         <TextBlock Text="前台停止渲染" Style="{StaticResource Label}" Margin="0,12,0,0" />
-         <ctl:RdpPauseMaskSettings x:Name="RdpFrontendPauseMask" FrontendOnly="True" Margin="0,6,0,0" />
-        </StackPanel>
+     <DockPanel Margin="0,0,0,10">
+      <TextBlock DockPanel.Dock="Right" Text="适用于所有用户" Style="{StaticResource Caption}"
+                 VerticalAlignment="Center" />
+      <TextBlock Text="RDP 通用设置" Style="{StaticResource Title}" />
+     </DockPanel>
+     <WrapPanel Margin="0,0,0,6">
+      <CheckBox x:Name="CaptureClickCheck" Content="点击画面才捕获键鼠，移出立即释放"
+                Style="{StaticResource GlassCheckBox}" Margin="0,0,14,5"
+                ToolTip="切页、失焦、最小化或断开时也会释放。自由视角需手动开启，可防止意外滑动影响 BGI 地图拖动。" />
+      <CheckBox x:Name="RawSideButtonsCheck" Content="Raw Input 识别 KVM 鼠标侧键"
+                Style="{StaticResource GlassCheckBox}" Margin="0,0,0,5" Click="RawSideButtons_Click"
+                ToolTip="适用于全屏和自由视角快捷键。开启后可重新录制鼠标侧键。" />
+     </WrapPanel>
+     <UniformGrid x:Name="CommonInputFields" Columns="4" Margin="-5,0">
+      <StackPanel Style="{StaticResource RdpFormCell}">
+       <StackPanel Orientation="Horizontal">
+        <TextBlock x:Name="SensitivityLabel" Text="自由视角灵敏度" Style="{StaticResource RdpFieldLabel}"
+                   ToolTip="1.0x 使用鼠标原始位移，不受显示缩放影响。" />
+        <TextBlock x:Name="SensitivityText" Text="1.0x" Style="{StaticResource Mono}"
+                   Foreground="{DynamicResource CyanBrush}" Margin="8,0,0,5" />
        </StackPanel>
-      </TabItem>
-     </TabControl>
-
-     <StackPanel x:Name="ExperimentalRdpOptions" Visibility="Collapsed">
-      <CheckBox x:Name="ProtectLocalPointerCheck" Style="{StaticResource GlassCheckBox}" Margin="0,14,0,0"
-                Content="保护主会话光标（实验性）" Click="ProtectLocalPointer_Click" />
-      <TextBlock Text="忽略远端程序对本机光标的位置更新。修改此设置或启停实验功能模块后，已连接的 RDP 画面须断开并重新连接。"
-                 Style="{StaticResource Caption}" Margin="28,6,0,0" TextWrapping="Wrap" />
-
-     </StackPanel>
-
-     <StackPanel x:Name="FileDropOptions" Visibility="Collapsed">
-      <CheckBox x:Name="FileDropCheck" Style="{StaticResource GlassCheckBox}" Margin="0,14,0,0"
-                Content="拖入文件到 RDP（实验性）" Click="FileDrop_Click" />
-      <TextBlock Text="解锁同一台 Windows 上另一账号的 RDP 画面并退出键鼠捕获。从资源管理器把文件拖到远程桌面、打开的文件夹或文件夹图标，确认后开始复制。"
-                 Style="{StaticResource Caption}" Margin="28,6,0,0" TextWrapping="Wrap" />
-      <TextBlock x:Name="FileDropStatusText" Style="{StaticResource Caption}" Margin="28,6,0,0" TextWrapping="Wrap" />
-     </StackPanel>
-     <TextBlock x:Name="FileDropMigrationText" Style="{StaticResource Caption}" Margin="0,14,0,0"
-                TextWrapping="Wrap" Visibility="Collapsed"
-                Text="已保留此前开启的文件拖放设置。此功能现在是独立模块。请在「模块仓库 → SoulLink拓展」下载并启用「RDP 文件拖放」，并启用 Experimental。" />
-
-     <!-- 灵敏度：标签左、数值右。
-          ★ 两个 TextBlock 必须显式指定 Grid.Column，否则都落在第 0 列叠在一起（曾经踩过）。 -->
-     <Grid Margin="0,18,0,0">
-      <Grid.ColumnDefinitions>
-       <ColumnDefinition Width="*" />
-       <ColumnDefinition Width="Auto" />
-      </Grid.ColumnDefinitions>
-      <TextBlock Grid.Column="0" Text="自由视角灵敏度" Style="{StaticResource Label}" VerticalAlignment="Center"
-                 ToolTip="1.0x 使用鼠标原始位移，不受显示缩放影响。" />
-      <TextBlock Grid.Column="1" x:Name="SensitivityText" Text="1.0x" Style="{StaticResource Mono}"
-                 Foreground="{DynamicResource CyanBrush}" VerticalAlignment="Center" />
-     </Grid>
-     <Slider x:Name="SensitivitySlider" Style="{StaticResource GlassSlider}"
-             Minimum="1" Maximum="12" TickFrequency="0.1" SmallChange="0.1" LargeChange="0.5"
-             Margin="0,10,0,0" ValueChanged="Sensitivity_Changed" />
-
-     <Grid Margin="0,18,0,0">
-      <Grid.ColumnDefinitions>
-       <ColumnDefinition Width="*" />
-       <ColumnDefinition Width="Auto" />
-      </Grid.ColumnDefinitions>
-      <TextBlock Grid.Column="0" Text="切换自由视角的热键" Style="{StaticResource Label}" VerticalAlignment="Center"
-                 ToolTip="支持单键、修饰键组合、鼠标中键和侧键。单独的 Esc 用于短按送到远端、长按退出。" />
-      <ctl:HotkeyRecorder Grid.Column="1" x:Name="GlobalHotkey" Style="{StaticResource GhostButton}" Width="180" Height="36" />
-     </Grid>
-
-     <!-- ★★ 3.2.4：全屏热键开放配置 ★★
-          原来 F11 写死在代码里，而它**有概率被 RDP 控件抢走**（RDP 自己的键盘处理
-          在某些时刻先于本机 LL 钩子），用户反映"进去了出不来"。
-          现在两个键都可以自己改：
-            · 进/出全屏：默认 F11
-            · 退出全屏备用热键默认留空，长按 Esc 始终可退出全屏和自由视角 -->
-     <Grid Margin="0,14,0,0">
-      <Grid.ColumnDefinitions>
-       <ColumnDefinition Width="*" />
-       <ColumnDefinition Width="Auto" />
-      </Grid.ColumnDefinitions>
-      <TextBlock Grid.Column="0" Text="进入/退出全屏的热键" Style="{StaticResource Label}" VerticalAlignment="Center"
-                 ToolTip="默认 F11。若全屏后按它没反应（被 RDP 或游戏吞掉），换成别的组合键，例如 Ctrl+Alt+F" />
-      <ctl:HotkeyRecorder Grid.Column="1" x:Name="FullScreenHotkeyRecorder" Style="{StaticResource GhostButton}" Width="180" Height="36" />
-     </Grid>
-
-     <Grid Margin="0,10,0,0">
-      <Grid.ColumnDefinitions>
-       <ColumnDefinition Width="*" />
-       <ColumnDefinition Width="Auto" />
-       <ColumnDefinition Width="Auto" />
-      </Grid.ColumnDefinitions>
-      <TextBlock Grid.Column="0" Text="退出全屏的备用热键（可选）" Style="{StaticResource Label}" VerticalAlignment="Center"
-                 ToolTip="可录制额外的退出全屏热键，例如 Ctrl+Shift+Q。请选择不与游戏操作冲突的组合。" />
-      <ctl:HotkeyRecorder Grid.Column="1" x:Name="ExitFullScreenHotkeyRecorder" Style="{StaticResource GhostButton}" Width="150" Height="36" />
-      <Button Grid.Column="2" x:Name="ExitFullScreenHotkeyClear" Content="清除"
-              Style="{StaticResource GhostButton}" Padding="10,6" Margin="6,0,0,0" VerticalAlignment="Center"
-              ToolTip="清除自定义备用热键，仍可长按 Esc 退出。"
-              Click="ExitFullScreenHotkeyClear_Click" />
-     </Grid>
-
-     <TextBlock Text="RDP 全屏或自由视角中，短按 Esc 会发送一次到远端，长按约 0.65 秒会退出当前开启的模式。两种模式同时开启时，一次长按即可一起退出。自定义热键请避开单独的 Esc 和游戏常用键。"
-                Style="{StaticResource Caption}" Margin="2,8,0,0" TextWrapping="Wrap" />
-
-     <CheckBox x:Name="RawSideButtonsCheck" Style="{StaticResource GlassCheckBox}" Margin="0,12,0,0"
-               Content="使用 Raw Input 识别 KVM 鼠标侧键" Click="RawSideButtons_Click"
-               ToolTip="适用于全屏和自由视角快捷键。开启后可重新录制鼠标侧键。" />
-     <StackPanel x:Name="KeepPictureOptions" Visibility="Collapsed" Margin="0,14,0,0">
-      <TextBlock Text="FreeRDP 自动画面（全部会话）" Style="{StaticResource Label}" />
-      <CheckBox x:Name="KeepPictureInFullScreenCheck" Style="{StaticResource GlassCheckBox}"
-                Content="全屏时保持画面" Margin="0,6,0,0" Click="KeepPictureOption_Click"
-                ToolTip="自动模式下，当前全屏会话的画面持续刷新。" />
-      <CheckBox x:Name="KeepPictureInFreeLookCheck" Style="{StaticResource GlassCheckBox}"
-                Content="自由视角时保持画面" Margin="0,6,0,0" Click="KeepPictureOption_Click"
-                ToolTip="自动模式下，进入自由视角的会话持续刷新画面。" />
-     </StackPanel>
-
-     <Border Style="{StaticResource Divider}" Margin="0,18,0,0" />
-     <Border Style="{StaticResource GlassPanel}" Padding="12,8" Margin="0,14,0,6">
-      <StackPanel Grid.IsSharedSizeScope="True">
-       <Grid Margin="0,0,0,4">
+       <Slider x:Name="SensitivitySlider" Style="{StaticResource RdpFormSlider}"
+               AutomationProperties.LabeledBy="{Binding ElementName=SensitivityLabel}"
+               Minimum="1" Maximum="12" TickFrequency="0.1" SmallChange="0.1" LargeChange="0.5"
+               ValueChanged="Sensitivity_Changed" />
+      </StackPanel>
+      <StackPanel Style="{StaticResource RdpFormCell}">
+       <TextBlock x:Name="GlobalHotkeyLabel" Text="自由视角热键" Style="{StaticResource RdpFieldLabel}"
+                  ToolTip="支持单键、组合键、鼠标中键和侧键。短按 Esc 发送到远端，长按约 0.65 秒退出。" />
+       <ctl:HotkeyRecorder x:Name="GlobalHotkey" Style="{StaticResource RdpHotkeyField}"
+                           AutomationProperties.LabeledBy="{Binding ElementName=GlobalHotkeyLabel}" />
+      </StackPanel>
+      <StackPanel Style="{StaticResource RdpFormCell}">
+       <TextBlock x:Name="FullScreenHotkeyLabel" Text="全屏热键" Style="{StaticResource RdpFieldLabel}"
+                  ToolTip="进入或退出全屏。默认 F11，可改用其他组合键。长按 Esc 可同时退出全屏和自由视角。" />
+       <ctl:HotkeyRecorder x:Name="FullScreenHotkeyRecorder" Style="{StaticResource RdpHotkeyField}"
+                           AutomationProperties.LabeledBy="{Binding ElementName=FullScreenHotkeyLabel}" />
+      </StackPanel>
+      <StackPanel Style="{StaticResource RdpFormCell}">
+       <TextBlock x:Name="ExitFullScreenHotkeyLabel" Text="退出全屏备用键" Style="{StaticResource RdpFieldLabel}"
+                  ToolTip="可选。请避开单独的 Esc 和游戏常用键，例如可设为 Ctrl+Shift+Q。" />
+       <Grid>
         <Grid.ColumnDefinitions>
          <ColumnDefinition Width="*" />
-         <ColumnDefinition Width="Auto" SharedSizeGroup="RecordOption" />
-         <ColumnDefinition Width="Auto" SharedSizeGroup="RemoteOption" />
+         <ColumnDefinition Width="Auto" />
         </Grid.ColumnDefinitions>
-        <TextBlock Text="账号" Style="{StaticResource Label}" Margin="0" />
-        <TextBlock Grid.Column="1" Text="屏幕录制" Style="{StaticResource Label}" HorizontalAlignment="Center"
-                   Margin="16,0" ToolTip="在该账号的 RDP 会话内循环录制画面。" />
-        <TextBlock Grid.Column="2" Text="网页远控" Style="{StaticResource Label}" HorizontalAlignment="Center"
-                   Margin="16,0" ToolTip="允许查看和操作该账号的画面。有人观看时才启动直播。" />
+        <ctl:HotkeyRecorder x:Name="ExitFullScreenHotkeyRecorder" Style="{StaticResource RdpHotkeyField}"
+                            AutomationProperties.LabeledBy="{Binding ElementName=ExitFullScreenHotkeyLabel}" />
+        <Button Grid.Column="1" x:Name="ExitFullScreenHotkeyClear" Content="清除"
+                Style="{StaticResource GhostButton}" Height="32" Padding="8,2" Margin="5,0,0,0"
+                ToolTip="清除自定义备用热键，仍可长按 Esc 退出。"
+                Click="ExitFullScreenHotkeyClear_Click" />
        </Grid>
-       <StackPanel x:Name="CaptureAccountPanel" />
-       <TextBlock x:Name="CaptureAccountsEmpty" Text="没有可配置的账号" Style="{StaticResource Caption}"
-                  Margin="0,4,0,0" Visibility="Collapsed" />
       </StackPanel>
-     </Border>
-
-     <TextBlock Text="会话代理就绪后，自动化和 QQ 可按需截图，无需勾选屏幕录制或网页远控。"
-                Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="2,2,0,0" />
-
-     <Grid x:Name="VideoSettingsGrid" Margin="0,8,0,0">
-      <Grid.Resources>
-       <Style x:Key="VideoSettingLabel" TargetType="TextBlock" BasedOn="{StaticResource Label}">
-        <Setter Property="VerticalAlignment" Value="Center" />
-        <Setter Property="Margin" Value="0,0,8,0" />
-        <Setter Property="TextWrapping" Value="Wrap" />
-       </Style>
-       <Style x:Key="VideoSettingChoice" TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
-        <Setter Property="MinHeight" Value="32" />
-        <Setter Property="Padding" Value="12,6" />
-        <Setter Property="VerticalAlignment" Value="Center" />
-       </Style>
-       <Style x:Key="VideoSettingValue" TargetType="TextBlock" BasedOn="{StaticResource Mono}">
-        <Setter Property="Foreground" Value="{DynamicResource CyanBrush}" />
-        <Setter Property="VerticalAlignment" Value="Center" />
-        <Setter Property="Margin" Value="10,0,0,0" />
-       </Style>
-      </Grid.Resources>
-      <Grid.ColumnDefinitions>
-       <ColumnDefinition Width="*" />
-       <ColumnDefinition Width="2*" MaxWidth="300" />
-       <ColumnDefinition Width="Auto" MinWidth="65" />
-      </Grid.ColumnDefinitions>
-      <Grid.RowDefinitions>
-       <RowDefinition Height="Auto" MinHeight="42" />
-       <RowDefinition Height="Auto" MinHeight="42" />
-       <RowDefinition Height="Auto" MinHeight="42" />
-       <RowDefinition Height="Auto" MinHeight="42" />
-       <RowDefinition Height="Auto" MinHeight="42" />
-       <RowDefinition Height="Auto" MinHeight="42" />
-       <RowDefinition Height="Auto" MinHeight="42" />
-       <RowDefinition Height="Auto" MinHeight="42" />
-      </Grid.RowDefinitions>
-
-      <TextBlock x:Name="RecordFpsLabel" Text="录像帧率" Style="{StaticResource VideoSettingLabel}"
-                 ToolTip="无人观看时的录像帧率。越高越流畅、占用越多，挂机时 10 帧/秒通常够用。" />
-      <ComboBox Grid.Column="1" x:Name="RecordFpsCombo" Style="{StaticResource VideoSettingChoice}"
-                AutomationProperties.LabeledBy="{Binding ElementName=RecordFpsLabel}" SelectionChanged="RecordFps_Changed">
-       <ComboBoxItem Content="5 帧/秒（省资源）" Tag="5" />
-       <ComboBoxItem Content="10 帧/秒" Tag="10" />
-       <ComboBoxItem Content="15 帧/秒（推荐）" Tag="15" />
-       <ComboBoxItem Content="15 帧/秒" Tag="15" />
-      </ComboBox>
-
-      <TextBlock Grid.Row="1" x:Name="StreamFpsLabel" Text="直播帧率" Style="{StaticResource VideoSettingLabel}"
-                 ToolTip="有人观看网页远控时的直播帧率，与录像帧率独立。" />
-      <Slider Grid.Row="1" Grid.Column="1" x:Name="StreamFpsSlider" Style="{StaticResource GlassSlider}"
-              AutomationProperties.LabeledBy="{Binding ElementName=StreamFpsLabel}"
-              Minimum="15" Maximum="120" TickFrequency="5" SmallChange="5" LargeChange="15"
-              IsSnapToTickEnabled="True" ValueChanged="StreamFpsSlider_Changed" />
-      <TextBlock Grid.Row="1" Grid.Column="2" x:Name="StreamFpsText" Text="30 帧/秒" Style="{StaticResource VideoSettingValue}" />
-
-      <TextBlock Grid.Row="2" x:Name="RecordQualityLabel" Text="画质" Style="{StaticResource VideoSettingLabel}"
-                 ToolTip="越高越清晰，单帧体积也越大。" />
-      <ComboBox Grid.Row="2" Grid.Column="1" x:Name="RecordQualityCombo" Style="{StaticResource VideoSettingChoice}"
-                AutomationProperties.LabeledBy="{Binding ElementName=RecordQualityLabel}" SelectionChanged="RecordQuality_Changed">
-       <ComboBoxItem Content="标准（60）" Tag="60" />
-       <ComboBoxItem Content="清晰（75）" Tag="75" />
-       <ComboBoxItem Content="高清晰（90）" Tag="90" />
-      </ComboBox>
-
-      <TextBlock Grid.Row="3" x:Name="RecordKeepLabel" Text="保留时长" Style="{StaticResource VideoSettingLabel}"
-                 ToolTip="环形缓冲只保留最近这么多秒，更早的帧自动丢弃。保存时才写入磁盘。" />
-      <TextBox Grid.Row="3" Grid.Column="1" x:Name="RecordKeepBox" Height="32" Style="{StaticResource GlassTextBox}"
-               AutomationProperties.LabeledBy="{Binding ElementName=RecordKeepLabel}" AutomationProperties.HelpText="单位为秒"
-               Padding="8,0,8,0" FontSize="12" VerticalAlignment="Center" VerticalContentAlignment="Center"
-               TextChanged="RecordKeep_Changed" Text="30" />
-      <TextBlock Grid.Row="3" Grid.Column="2" Text="秒" Style="{StaticResource VideoSettingValue}" />
-
-      <TextBlock Grid.Row="4" x:Name="CaptureModeLabel" Text="抓屏方式" Style="{StaticResource VideoSettingLabel}"
-                 ToolTip="自动：按 DXGI-DDA→WGC→BitBlt 顺序实际探测并降级；也可显式指定后端。切换不中断正在观看的直播连接。" />
-      <ComboBox Grid.Row="4" Grid.Column="1" x:Name="CaptureModeCombo" Style="{StaticResource VideoSettingChoice}"
-                AutomationProperties.LabeledBy="{Binding ElementName=CaptureModeLabel}" SelectionChanged="CaptureMode_Changed">
-       <ComboBoxItem Content="自动（推荐）" Tag="0" />
-       <ComboBoxItem Content="DXGI-DDA" Tag="1" />
-       <ComboBoxItem Content="WGC" Tag="2" />
-       <ComboBoxItem Content="兼容模式（慢）" Tag="3" />
-      </ComboBox>
-
-      <TextBlock Grid.Row="5" x:Name="BitrateLabel" Text="视频码率" Style="{StaticResource VideoSettingLabel}"
-                 ToolTip="H.264 直播/录像的码率。8 Mbps 约合每小时 3.6 GB；静态挂机画面 4 Mbps 就够，打斗场景建议 15 Mbps。" />
-      <Slider Grid.Row="5" Grid.Column="1" x:Name="BitrateSlider" Style="{StaticResource GlassSlider}"
-              AutomationProperties.LabeledBy="{Binding ElementName=BitrateLabel}"
-              Minimum="1" Maximum="500" TickFrequency="1" SmallChange="1" LargeChange="50"
-              IsSnapToTickEnabled="True" ValueChanged="BitrateSlider_Changed" />
-      <TextBlock Grid.Row="5" Grid.Column="2" x:Name="BitrateText" Text="8 Mbps" Style="{StaticResource VideoSettingValue}" />
-
-      <TextBlock Grid.Row="6" x:Name="NvencPresetLabel" Text="NVENC 编码预设" Style="{StaticResource VideoSettingLabel}"
-                 ToolTip="P1 最快画质最低，P7 最慢画质最高。默认 P3 均衡。只对 NVIDIA 显卡硬编生效。" />
-      <ComboBox Grid.Row="6" Grid.Column="1" x:Name="NvencPresetCombo" Style="{StaticResource VideoSettingChoice}"
-                AutomationProperties.LabeledBy="{Binding ElementName=NvencPresetLabel}" SelectionChanged="NvencPreset_Changed">
-       <ComboBoxItem Content="P1（最快）" Tag="1" />
-       <ComboBoxItem Content="P2" Tag="2" />
-       <ComboBoxItem Content="P3（均衡）" Tag="3" />
-       <ComboBoxItem Content="P4" Tag="4" />
-       <ComboBoxItem Content="P5" Tag="5" />
-       <ComboBoxItem Content="P6" Tag="6" />
-       <ComboBoxItem Content="P7（最高画质）" Tag="7" />
-      </ComboBox>
-
-      <TextBlock Grid.Row="7" x:Name="VbvIncreaseLabel" Text="关键帧缓冲上调" Style="{StaticResource VideoSettingLabel}"
-                 ToolTip="关键帧（IDR）比普通帧更大，上调缓冲让关键帧画质更好。0% = 关键帧压缩最强、体积最小；拉高则画质更好但首屏/重同步更慢。" />
-      <Slider Grid.Row="7" Grid.Column="1" x:Name="VbvIncreaseSlider" Style="{StaticResource GlassSlider}"
-              AutomationProperties.LabeledBy="{Binding ElementName=VbvIncreaseLabel}"
-              Minimum="0" Maximum="200" TickFrequency="10" SmallChange="10" LargeChange="50"
-              IsSnapToTickEnabled="True" ValueChanged="VbvIncreaseSlider_Changed" />
-      <TextBlock Grid.Row="7" Grid.Column="2" x:Name="VbvIncreaseText" Text="0%" Style="{StaticResource VideoSettingValue}" />
-     </Grid>
-
-      <TextBlock x:Name="VideoHintText" Style="{StaticResource Caption}"
-                TextWrapping="Wrap" Margin="0,10,0,0"
-                Text="抓屏方式与码率会影响画面流畅度和流量。" />
-
-     <!-- ★ 实际后端状态（每 5 秒问一次代理，不是读配置）
-           用户诉求：配置选了 WGC 也可能降级，要能看出真实情况。 -->
-     <Border Margin="0,8,0,0" Padding="10,7" CornerRadius="6"
-             Background="{DynamicResource MintSoftBrush}"
-             BorderBrush="{DynamicResource MintBrush}" BorderThickness="1">
-      <TextBlock x:Name="BackendStatusText" Style="{StaticResource Caption}"
-                 TextWrapping="Wrap" Text="正在查询代理状态…" />
-     </Border>
-
-     <TextBlock x:Name="RecordHintText" Style="{StaticResource Caption}" Margin="2,8,0,0" TextWrapping="Wrap"
-                Text="录制在目标账号的会话内进行。未勾选的账号不录。缓冲区只在内存里，点「保存」才写入磁盘。" />
-
-     <!-- ── 保护层边框 ─────────────────────────────────────────────
-          ★ 锁定态时才出现，框住 RDP 画布。默认色故意与焦点边框区分开，
-            否则用户会误以为"保护层没生效、只是焦点高亮"。
-          ★ 画在主窗口内部的 WPF Border 上，不是独立分层窗口。 -->
-     <Border Style="{StaticResource Divider}" Margin="0,18,0,0" />
-     <TextBlock Text="保护层边框" Style="{StaticResource Label}" Margin="0,14,0,0"
-                ToolTip="锁定态时框住 RDP 画布的边框颜色" />
-
-     <Grid Margin="0,10,0,0">
-      <Grid.ColumnDefinitions>
-       <ColumnDefinition Width="Auto" />
-       <ColumnDefinition Width="*" />
-       <ColumnDefinition Width="Auto" />
-      </Grid.ColumnDefinitions>
-      <!-- 颜色预览块：跟着输入实时变色 -->
-      <Border Grid.Column="0" x:Name="ShieldColorPreview" Width="34" Height="34" CornerRadius="8"
-              VerticalAlignment="Center" BorderThickness="1" BorderBrush="{DynamicResource StrokeMid}"
-              Background="#CCF0C041" />
-      <TextBox Grid.Column="1" x:Name="ShieldColorBox" Style="{StaticResource GlassTextBox}"
-               Margin="10,0,10,0" VerticalAlignment="Center"
-               FontFamily="{StaticResource MonoFont}"
-               ToolTip="支持 #RGB / #RRGGBB / #AARRGGBB（前两位是透明度，FF=不透明）"
-               TextChanged="ShieldColor_TextChanged" />
-      <Button Grid.Column="2" x:Name="ShieldColorReset" Content="恢复默认"
-              Style="{StaticResource GhostButton}" Padding="12,6" VerticalAlignment="Center"
-              Click="ShieldColorReset_Click" />
-     </Grid>
-     <TextBlock Text="格式 #AARRGGBB，前两位是透明度（AA ≈ 67%、FF = 不透明）。留空使用主题默认色。"
-                Style="{StaticResource Caption}" Margin="44,6,0,0" TextWrapping="Wrap" />
-
-     <Grid Margin="0,14,0,0">
-      <Grid.ColumnDefinitions>
-       <ColumnDefinition Width="*" />
-       <ColumnDefinition Width="Auto" />
-      </Grid.ColumnDefinitions>
-      <TextBlock Grid.Column="0" Text="边框粗细" Style="{StaticResource Label}" VerticalAlignment="Center" />
-      <TextBlock Grid.Column="1" x:Name="ShieldThicknessText" Text="2 px" Style="{StaticResource Mono}"
-                 Foreground="{DynamicResource CyanBrush}" VerticalAlignment="Center" />
-     </Grid>
-     <Slider x:Name="ShieldThicknessSlider" Style="{StaticResource GlassSlider}"
-             Minimum="0" Maximum="8" TickFrequency="1" SmallChange="1" LargeChange="1"
-             Margin="0,10,0,0" ValueChanged="ShieldThickness_Changed" />
-     <TextBlock Text="0 = 不显示保护层边框。" Style="{StaticResource Caption}" Margin="2,6,0,0" />
+     </UniformGrid>
     </StackPanel>
    </Border>
-   <TextBlock Text="支持键盘单键/组合键与鼠标中键、侧键（可带 Ctrl/Alt/Shift/Win）。录制完成立即生效；按 Esc 取消。&#x0a;旧热键在录制期间暂停。若设置左键为热键，需另用键盘打开画面，避免无法点击。" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="2,10,0,0" />
+
+   <Border Style="{StaticResource RdpSettingsCard}">
+    <StackPanel>
+     <DockPanel Margin="0,0,0,8">
+      <TextBlock DockPanel.Dock="Right" Text="按账号独立设置" Style="{StaticResource Caption}"
+                 VerticalAlignment="Center" />
+      <TextBlock Text="屏幕录制与网页远控" Style="{StaticResource Title}" />
+     </DockPanel>
+     <UniformGrid x:Name="CaptureAccountPanel" Columns="2" Margin="-4,0" />
+     <TextBlock x:Name="CaptureAccountsEmpty" Text="没有可配置的账号" Style="{StaticResource Caption}"
+                Margin="0,4,0,0" Visibility="Collapsed" />
+
+     <Expander x:Name="VideoSettingsExpander" Header="录制、直播与编码" Margin="0,7,0,0"
+               Style="{StaticResource RdpSettingsExpander}" Expanded="VideoSettingsExpansion_Changed"
+               Collapsed="VideoSettingsExpansion_Changed">
+      <StackPanel Margin="0,5,0,0">
+       <UniformGrid x:Name="VideoSettingsGrid" Columns="4" Margin="-5,0">
+        <StackPanel Style="{StaticResource RdpFormCell}">
+         <TextBlock x:Name="RecordFpsLabel" Text="录像帧率" Style="{StaticResource RdpFieldLabel}"
+                    ToolTip="无人观看时的录像帧率。越高越流畅、占用越多，挂机时 10 帧/秒通常够用。" />
+         <ComboBox x:Name="RecordFpsCombo" Style="{StaticResource VideoSettingChoice}"
+                   AutomationProperties.LabeledBy="{Binding ElementName=RecordFpsLabel}" SelectionChanged="RecordFps_Changed">
+          <ComboBoxItem Content="5 帧/秒（省资源）" Tag="5" />
+          <ComboBoxItem Content="10 帧/秒" Tag="10" />
+          <ComboBoxItem Content="15 帧/秒（推荐）" Tag="15" />
+          <ComboBoxItem Content="15 帧/秒" Tag="15" />
+         </ComboBox>
+        </StackPanel>
+        <StackPanel Style="{StaticResource RdpFormCell}">
+         <TextBlock x:Name="StreamFpsLabel" Text="直播帧率" Style="{StaticResource RdpFieldLabel}"
+                    ToolTip="有人观看网页远控时的直播帧率，与录像帧率独立。" />
+         <DockPanel LastChildFill="True" Height="32">
+          <TextBlock DockPanel.Dock="Right" x:Name="StreamFpsText" Text="30 帧/秒" Style="{StaticResource VideoSettingValue}" />
+          <Slider x:Name="StreamFpsSlider" Style="{StaticResource RdpFormSlider}"
+                  AutomationProperties.LabeledBy="{Binding ElementName=StreamFpsLabel}"
+                  Minimum="15" Maximum="120" TickFrequency="5" SmallChange="5" LargeChange="15"
+                  IsSnapToTickEnabled="True" ValueChanged="StreamFpsSlider_Changed" />
+         </DockPanel>
+        </StackPanel>
+        <StackPanel Style="{StaticResource RdpFormCell}">
+         <TextBlock x:Name="RecordQualityLabel" Text="画质" Style="{StaticResource RdpFieldLabel}"
+                    ToolTip="越高越清晰，单帧体积也越大。" />
+         <ComboBox x:Name="RecordQualityCombo" Style="{StaticResource VideoSettingChoice}"
+                   AutomationProperties.LabeledBy="{Binding ElementName=RecordQualityLabel}" SelectionChanged="RecordQuality_Changed">
+          <ComboBoxItem Content="标准（60）" Tag="60" />
+          <ComboBoxItem Content="清晰（75）" Tag="75" />
+          <ComboBoxItem Content="高清晰（90）" Tag="90" />
+         </ComboBox>
+        </StackPanel>
+        <StackPanel Style="{StaticResource RdpFormCell}">
+         <TextBlock x:Name="RecordKeepLabel" Text="保留时长" Style="{StaticResource RdpFieldLabel}"
+                    ToolTip="环形缓冲只保留最近这么多秒，更早的帧自动丢弃。保存时才写入磁盘。" />
+         <DockPanel LastChildFill="True" Height="32">
+          <TextBlock DockPanel.Dock="Right" Text="秒" Style="{StaticResource VideoSettingValue}" />
+          <TextBox x:Name="RecordKeepBox" Height="32" Style="{StaticResource GlassTextBox}"
+                   AutomationProperties.LabeledBy="{Binding ElementName=RecordKeepLabel}" AutomationProperties.HelpText="单位为秒"
+                   Padding="8,0,8,0" FontSize="12" VerticalAlignment="Center" VerticalContentAlignment="Center"
+                   TextChanged="RecordKeep_Changed" Text="30" />
+         </DockPanel>
+        </StackPanel>
+        <StackPanel Style="{StaticResource RdpFormCell}">
+         <TextBlock x:Name="CaptureModeLabel" Text="抓屏方式" Style="{StaticResource RdpFieldLabel}"
+                    ToolTip="自动：按 DXGI-DDA→WGC→BitBlt 顺序实际探测并降级；也可显式指定后端。切换不中断正在观看的直播连接。" />
+         <ComboBox x:Name="CaptureModeCombo" Style="{StaticResource VideoSettingChoice}"
+                   AutomationProperties.LabeledBy="{Binding ElementName=CaptureModeLabel}" SelectionChanged="CaptureMode_Changed">
+          <ComboBoxItem Content="自动（推荐）" Tag="0" />
+          <ComboBoxItem Content="DXGI-DDA" Tag="1" />
+          <ComboBoxItem Content="WGC" Tag="2" />
+          <ComboBoxItem Content="兼容模式（慢）" Tag="3" />
+         </ComboBox>
+        </StackPanel>
+        <StackPanel Style="{StaticResource RdpFormCell}">
+         <TextBlock x:Name="BitrateLabel" Text="视频码率" Style="{StaticResource RdpFieldLabel}"
+                    ToolTip="H.264 直播/录像的码率。8 Mbps 约合每小时 3.6 GB；静态挂机画面 4 Mbps 就够，打斗场景建议 15 Mbps。" />
+         <DockPanel LastChildFill="True" Height="32">
+          <TextBlock DockPanel.Dock="Right" x:Name="BitrateText" Text="8 Mbps" Style="{StaticResource VideoSettingValue}" />
+          <Slider x:Name="BitrateSlider" Style="{StaticResource RdpFormSlider}"
+                  AutomationProperties.LabeledBy="{Binding ElementName=BitrateLabel}"
+                  Minimum="1" Maximum="500" TickFrequency="1" SmallChange="1" LargeChange="50"
+                  IsSnapToTickEnabled="True" ValueChanged="BitrateSlider_Changed" />
+         </DockPanel>
+        </StackPanel>
+        <StackPanel Style="{StaticResource RdpFormCell}">
+         <TextBlock x:Name="NvencPresetLabel" Text="NVENC 编码预设" Style="{StaticResource RdpFieldLabel}"
+                    ToolTip="P1 最快画质最低，P7 最慢画质最高。默认 P3 均衡。只对 NVIDIA 显卡硬编生效。" />
+         <ComboBox x:Name="NvencPresetCombo" Style="{StaticResource VideoSettingChoice}"
+                   AutomationProperties.LabeledBy="{Binding ElementName=NvencPresetLabel}" SelectionChanged="NvencPreset_Changed">
+          <ComboBoxItem Content="P1（最快）" Tag="1" />
+          <ComboBoxItem Content="P2" Tag="2" />
+          <ComboBoxItem Content="P3（均衡）" Tag="3" />
+          <ComboBoxItem Content="P4" Tag="4" />
+          <ComboBoxItem Content="P5" Tag="5" />
+          <ComboBoxItem Content="P6" Tag="6" />
+          <ComboBoxItem Content="P7（最高画质）" Tag="7" />
+         </ComboBox>
+        </StackPanel>
+        <StackPanel Style="{StaticResource RdpFormCell}">
+         <TextBlock x:Name="VbvIncreaseLabel" Text="关键帧缓冲上调" Style="{StaticResource RdpFieldLabel}"
+                    ToolTip="关键帧（IDR）比普通帧更大，上调缓冲让关键帧画质更好。0% = 关键帧压缩最强、体积最小；拉高则画质更好但首屏/重同步更慢。" />
+         <DockPanel LastChildFill="True" Height="32">
+          <TextBlock DockPanel.Dock="Right" x:Name="VbvIncreaseText" Text="0%" Style="{StaticResource VideoSettingValue}" />
+          <Slider x:Name="VbvIncreaseSlider" Style="{StaticResource RdpFormSlider}"
+                  AutomationProperties.LabeledBy="{Binding ElementName=VbvIncreaseLabel}"
+                  Minimum="0" Maximum="200" TickFrequency="10" SmallChange="10" LargeChange="50"
+                  IsSnapToTickEnabled="True" ValueChanged="VbvIncreaseSlider_Changed" />
+         </DockPanel>
+        </StackPanel>
+       </UniformGrid>
+       <TextBlock Text="会话代理就绪后，自动化和 QQ 可按需截图，无需勾选屏幕录制或网页远控。"
+                  Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,7,0,0" />
+       <TextBlock x:Name="VideoHintText" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,10,0,0"
+                  Text="抓屏方式与码率会影响画面流畅度和流量。" />
+
+       <!-- ★ 实际后端状态（每 5 秒问一次代理，不是读配置）
+             用户诉求：配置选了 WGC 也可能降级，要能看出真实情况。 -->
+       <Border Margin="0,8,0,0" Padding="10,7" CornerRadius="6"
+               Background="{DynamicResource MintSoftBrush}"
+               BorderBrush="{DynamicResource MintBrush}" BorderThickness="1">
+        <TextBlock x:Name="BackendStatusText" Style="{StaticResource Caption}"
+                   TextWrapping="Wrap" Text="正在查询代理状态…" />
+       </Border>
+
+       <TextBlock x:Name="RecordHintText" Style="{StaticResource Caption}" Margin="2,8,0,0" TextWrapping="Wrap"
+                  Text="录制在目标账号的会话内进行。未勾选的账号不录。缓冲区只在内存里，点「保存」才写入磁盘。" />
+      </StackPanel>
+     </Expander>
+    </StackPanel>
+   </Border>
+
+   <Border Style="{StaticResource RdpSettingsCard}">
+    <StackPanel>
+     <Expander x:Name="RemoteViewportMaskExpander" Header="远端遮罩与保护层边框"
+               Style="{StaticResource RdpSettingsExpander}">
+      <StackPanel Margin="0,8,0,5">
+       <UniformGrid x:Name="MaskFields" Columns="2" Margin="-5,0">
+        <StackPanel Style="{StaticResource RdpFormCell}">
+         <TextBlock x:Name="ShieldColorLabel" Text="保护层边框颜色" Style="{StaticResource RdpFieldLabel}"
+                    ToolTip="锁定态时框住 RDP 画布。留空使用主题默认色。" />
+         <Grid Height="32">
+          <Grid.ColumnDefinitions>
+           <ColumnDefinition Width="Auto" />
+           <ColumnDefinition Width="*" />
+           <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+          <!-- 颜色预览块：跟着输入实时变色 -->
+          <Border Grid.Column="0" x:Name="ShieldColorPreview" Width="26" Height="26" CornerRadius="8"
+                  VerticalAlignment="Center" BorderThickness="1" BorderBrush="{DynamicResource StrokeMid}"
+                  Background="#CCF0C041" />
+          <TextBox Grid.Column="1" x:Name="ShieldColorBox" Style="{StaticResource GlassTextBox}"
+                   AutomationProperties.LabeledBy="{Binding ElementName=ShieldColorLabel}"
+                   Margin="6,0" VerticalAlignment="Center"
+                   FontFamily="{StaticResource MonoFont}"
+                   ToolTip="支持 #RGB / #RRGGBB / #AARRGGBB（前两位是透明度，FF=不透明）"
+                   TextChanged="ShieldColor_TextChanged" />
+          <Button Grid.Column="2" x:Name="ShieldColorReset" Content="恢复默认"
+                  Style="{StaticResource GhostButton}" Padding="12,6" VerticalAlignment="Center"
+                  Click="ShieldColorReset_Click" />
+         </Grid>
+         <TextBlock Text="支持 #RGB、#RRGGBB 或 #AARRGGBB。最前两位 AA 表示透明度。"
+                    Style="{StaticResource Caption}" Margin="0,5,0,0" TextWrapping="Wrap" />
+        </StackPanel>
+        <StackPanel Style="{StaticResource RdpFormCell}">
+         <StackPanel Orientation="Horizontal">
+          <TextBlock x:Name="ShieldThicknessLabel" Text="边框粗细" Style="{StaticResource RdpFieldLabel}" />
+          <TextBlock x:Name="ShieldThicknessText" Text="2 px" Style="{StaticResource Mono}"
+                     Foreground="{DynamicResource CyanBrush}" Margin="8,0,0,5" />
+         </StackPanel>
+         <Slider x:Name="ShieldThicknessSlider" Style="{StaticResource RdpFormSlider}"
+                 AutomationProperties.LabeledBy="{Binding ElementName=ShieldThicknessLabel}"
+                 Minimum="0" Maximum="8" TickFrequency="1" SmallChange="1" LargeChange="1"
+                 ValueChanged="ShieldThickness_Changed" />
+         <TextBlock Text="设为 0 时隐藏保护层边框。" Style="{StaticResource Caption}" Margin="0,5,0,0" TextWrapping="Wrap" />
+        </StackPanel>
+       </UniformGrid>
+       <TabControl x:Name="RemoteViewportMaskTabs" Padding="8,0,8,8" Margin="0,8,0,0"
+                   AutomationProperties.AutomationId="RdpRemoteViewportMaskTabs"
+                   AutomationProperties.Name="远端遮罩">
+        <TabItem x:Name="RemoteViewportMaskDefaultTab" Header="默认样式"
+                 AutomationProperties.AutomationId="RdpRemoteViewportMaskDefault">
+         <StackPanel Margin="0,8,0,0">
+          <TextBlock Text="保存默认样式会更新使用默认样式的账号。应用到全部账号会覆盖各账号的自定义样式。"
+                     Style="{StaticResource Caption}" TextWrapping="Wrap" />
+          <TextBlock Text="手动遮罩与图形传输暂停" Style="{StaticResource Label}" Margin="0,10,0,0" />
+          <ctl:RdpPauseMaskSettings x:Name="RdpTransportPauseMask" SharedTransportStyle="True" Margin="0,8,0,0" />
+          <StackPanel x:Name="PauseMaskOptions" Visibility="Collapsed">
+           <TextBlock Text="前台停止渲染" Style="{StaticResource Label}" Margin="0,12,0,0" />
+           <ctl:RdpPauseMaskSettings x:Name="RdpFrontendPauseMask" FrontendOnly="True" Margin="0,6,0,0" />
+          </StackPanel>
+         </StackPanel>
+        </TabItem>
+       </TabControl>
+      </StackPanel>
+     </Expander>
+     <Border Style="{StaticResource Divider}" Margin="0,6" />
+     <Expander x:Name="ExperimentalSettingsExpander" Header="FreeRDP 自动画面与实验选项"
+               Style="{StaticResource RdpSettingsExpander}">
+      <StackPanel Margin="0,8,0,0">
+       <StackPanel x:Name="KeepPictureOptions" Visibility="Collapsed">
+        <TextBlock Text="FreeRDP 自动画面（全部会话）" Style="{StaticResource Label}" />
+        <CheckBox x:Name="KeepPictureInFullScreenCheck" Style="{StaticResource GlassCheckBox}"
+                  Content="全屏时保持画面" Margin="0,6,0,0" Click="KeepPictureOption_Click"
+                  ToolTip="自动模式下，当前全屏会话的画面持续刷新。" />
+        <CheckBox x:Name="KeepPictureInFreeLookCheck" Style="{StaticResource GlassCheckBox}"
+                  Content="自由视角时保持画面" Margin="0,6,0,0" Click="KeepPictureOption_Click"
+                  ToolTip="自动模式下，进入自由视角的会话持续刷新画面。" />
+       </StackPanel>
+       <StackPanel>
+        <CheckBox x:Name="ProtectLocalPointerCheck" Style="{StaticResource GlassCheckBox}" Margin="0,14,0,0"
+                  Content="保护主会话光标（实验性）" Click="ProtectLocalPointer_Click" />
+        <TextBlock Text="忽略远端程序对本机光标的位置更新。修改后，已连接的 Windows RDP 画面须断开并重新连接。"
+                   Style="{StaticResource Caption}" Margin="28,6,0,0" TextWrapping="Wrap" />
+
+       </StackPanel>
+
+       <StackPanel x:Name="FileDropOptions" Visibility="Collapsed">
+        <CheckBox x:Name="FileDropCheck" Style="{StaticResource GlassCheckBox}" Margin="0,14,0,0"
+                  Content="拖入文件到 RDP（实验性）" Click="FileDrop_Click" />
+        <TextBlock Text="解锁同一台 Windows 上另一账号的 RDP 画面并退出键鼠捕获。从资源管理器把文件拖到远程桌面、打开的文件夹或文件夹图标，确认后开始复制。"
+                   Style="{StaticResource Caption}" Margin="28,6,0,0" TextWrapping="Wrap" />
+        <TextBlock x:Name="FileDropStatusText" Style="{StaticResource Caption}" Margin="28,6,0,0" TextWrapping="Wrap" />
+       </StackPanel>
+       <TextBlock x:Name="FileDropMigrationText" Style="{StaticResource Caption}" Margin="0,14,0,0"
+                  TextWrapping="Wrap" Visibility="Collapsed"
+                  Text="已保留此前开启的文件拖放设置。请在「模块仓库 → SoulLink拓展」下载并启用「RDP 文件拖放」。" />
+      </StackPanel>
+     </Expander>
+    </StackPanel>
+   </Border>
+
    <TextBlock x:Name="SavedText" Text="修改会立即保存，并同步到所有已打开的用户画面。"
-              Style="{StaticResource Caption}" Margin="2,12,0,0" />
+              Style="{StaticResource Caption}" Margin="2,0,0,7" TextWrapping="Wrap" />
   </StackPanel>
  </ScrollViewer>
 </UserControl>

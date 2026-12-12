@@ -74,7 +74,7 @@
                                                Foreground="{DynamicResource TextPrimary}" Margin="7,0,0,0" VerticalAlignment="Center" />
                                 </StackPanel>
                                 <TextBlock Style="{StaticResource Caption}" Margin="0,8,0,0" TextWrapping="Wrap" LineHeight="19"
-                                           Text="只影响挂机账号，不影响你自己的主控制台，也不影响你日常使用的其他账号。这些进程结束后不会自动重启，重登才回来。" />
+                                           Text="账号级清理仅针对已核验的 RDP 子会话。要立即精简，请到「RDP 设置」选择用户，点击「一键游戏精简」，查看本次退出和临时回收内存的清单。游戏、BGI、桌面和输入法继续运行。需要下次登录时跳过标准桌面，可另选「极简桌面」。" />
 
                                 <!-- 开关 1：清理外围进程（只读状态） -->
                                 <Grid Margin="0,14,0,0">

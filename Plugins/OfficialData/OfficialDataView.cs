@@ -3,7 +3,9 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using SoulLink.Models;
 using SoulLink.Services;
@@ -11,20 +13,22 @@ using SoulLink.Views;
 
 namespace SoulLink.Plugins.OfficialData;
 
-internal sealed class OfficialDataView : UserControl
+internal sealed partial class OfficialDataView : UserControl
 {
     private readonly string _region;
     private readonly CancellationToken _moduleActivity;
     private readonly ComboBox _accounts = CreatePicker(nameof(Account.Caption));
     private readonly ComboBox _roles = CreatePicker(nameof(RoleChoice.Label));
+    private readonly TextBlock _roleHint = Text("");
     private readonly ComboBox _viewingRoles = CreatePicker(nameof(RoleChoice.Label));
     private readonly ComboBox _interval = new() { MinWidth = 95 };
     private readonly TextBlock _login = Text("");
-    private readonly TextBlock _receipt = Text("");
+    private readonly TextBlock _receipt = Status();
     private readonly OfficialIncomeHistory _history = new();
     private readonly OfficialSignCalendar _calendar = new();
-    private readonly Expander _calendarSection = new() { Header = "签到日历", Margin = new Thickness(0, 12, 0, 4) };
+    private readonly Expander _calendarSection = Section("签到日历");
     private readonly WrapPanel _actions = new();
+    private readonly Button? _communityLogin;
     private readonly Button _delete;
     private readonly Button _sign;
     private readonly Button _pull;
@@ -45,48 +49,96 @@ internal sealed class OfficialDataView : UserControl
             : $"{Role.Nickname.Trim()} · UID {Uid}";
     }
 
-    internal OfficialDataView(string region, CancellationToken moduleActivity)
+    internal OfficialDataView(string region, CancellationToken moduleActivity, Func<AppDialog, bool>? showSignConfirmation = null)
     {
         _region = region;
+        _signHistory = Section(region == "cn" ? "签到与酒馆任务记录" : "签到记录");
         _moduleActivity = moduleActivity;
+        _showSignConfirmation = showSignConfirmation;
         SetResourceReference(ForegroundProperty, "TextPrimary");
         SetResourceReference(FontFamilyProperty, "UiFont");
-        var content = new StackPanel { Margin = new Thickness(0, 0, 4, 16) };
-        var card = new Border { Child = content, Padding = new Thickness(18, 16, 18, 12) };
-        card.SetResourceReference(StyleProperty, "DesktopCard");
-        Content = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = card };
+        var page = new StackPanel();
+        Content = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = page };
+        var accountCard = AddCard(page);
+        var header = new DockPanel();
+        _sign = new Button { Content = "执行签到", Padding = new Thickness(18, 8, 18, 8), VerticalAlignment = VerticalAlignment.Center };
+        _sign.SetResourceReference(StyleProperty, "PrimaryButton");
+        _sign.Click += async (_, _) => await StartManualSignAsync();
+        DockPanel.SetDock(_sign, Dock.Right);
+        header.Children.Add(_sign);
+        var identity = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+        identity.Children.Add(Heading(region == "cn" ? "米游社国服" : "HoYoLAB 国际服", 19));
+        _login.Margin = new Thickness(10, 3, 10, 3);
+        AutomationProperties.SetLiveSetting(_login, AutomationLiveSetting.Polite);
+        var status = new Border
+        {
+            Child = _login, Margin = new Thickness(0, 0, 8, 0), CornerRadius = new CornerRadius(12),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        status.SetResourceReference(Border.BackgroundProperty, "DesktopRow");
+        identity.Children.Add(status);
+        header.Children.Add(identity);
+        accountCard.Children.Add(header);
 
-        var label = Text(region == "cn" ? "米游社国服" : "HoYoLAB 国际服");
-        label.FontSize = 19;
-        label.FontWeight = FontWeights.SemiBold;
-        label.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
-        content.Children.Add(label);
-
-        var fields = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
-        AddField(fields, "账号", _accounts);
-        AddField(fields, "默认原神角色", _roles);
-        AddField(fields, "摩拉自动拉取间隔", _interval);
-        content.Children.Add(fields);
-        content.Children.Add(_login);
-        content.Children.Add(_actions);
-        content.Children.Add(_receipt);
+        var fields = new UniformGrid { Columns = 1, Margin = new Thickness(0, 6, -12, 0) };
+        fields.Children.Add(Field("账号", _accounts));
+        var roleField = Field("默认原神角色", _roles, _roleHint);
+        fields.Children.Add(roleField);
+        fields.Children.Add(Field("摩拉自动拉取间隔", _interval));
+        fields.SizeChanged += (_, e) =>
+        {
+            if (!e.WidthChanged) return;
+            bool inline = e.NewSize.Width < 540;
+            fields.Columns = inline ? 1 : 3;
+            foreach (DockPanel field in fields.Children)
+            {
+                var label = (TextBlock)field.Children[0];
+                DockPanel.SetDock(label, inline ? Dock.Left : Dock.Top);
+                label.Width = inline ? 108 : double.NaN;
+            }
+        };
+        accountCard.Children.Add(fields);
+        _actions.Margin = new Thickness(0, 8, -8, -4);
+        accountCard.Children.Add(_actions);
+        _receipt.Margin = new Thickness(0, 9, 0, 0);
+        var receiptStyle = new Style(typeof(TextBlock));
+        receiptStyle.Triggers.Add(new Trigger
+        {
+            Property = TextBlock.TextProperty, Value = "",
+            Setters = { new Setter(VisibilityProperty, Visibility.Collapsed) }
+        });
+        _receipt.Style = receiptStyle;
+        accountCard.Children.Add(_receipt);
 
         AddButton(region == "cn" ? "扫码登录" : "官方网页登录", ShowLoginAsync);
+        if (region == "cn")
+        {
+            _communityLogin = AddButton("酒馆扫码授权", ShowCommunityLoginAsync);
+            _communityLogin.IsEnabled = false;
+            _communityLogin.ToolTip = "当现有登录缺少酒馆权限时，使用同一米游社账号扫码确认。";
+        }
         AddButton("导入 BetterGI 凭据", ImportAsync);
-        _delete = AddButton("删除登录凭据", DeleteAsync);
         _readRoles = AddButton("更新绑定角色", ReadRolesAsync);
-        _sign = AddButton("执行签到", SignAsync);
         _pull = AddButton("拉取札记", PullAsync);
         AddButton("刷新", (_, _) => Task.CompletedTask);
+        _delete = AddButton("删除登录凭据", DeleteAsync);
+        _delete.SetResourceReference(StyleProperty, "DesktopLink");
+        _delete.SetResourceReference(ForegroundProperty, "RoseBrush");
 
-        var historyControls = new WrapPanel { Margin = new Thickness(0, 14, 0, 0) };
-        AddField(historyControls, "查看原神角色", _viewingRoles);
-        content.Children.Add(historyControls);
-        content.Children.Add(_history);
+        AddSignSettings(AddCard(page));
+
+        var history = AddCard(page);
+        var viewedRole = InlineField("查看原神角色", _viewingRoles);
+        viewedRole.Margin = new Thickness(0, 0, 0, 8);
+        viewedRole.SetBinding(VisibilityProperty, new Binding(nameof(ItemsControl.HasItems))
+        {
+            Source = _viewingRoles, Converter = new BooleanToVisibilityConverter()
+        });
+        history.Children.Add(viewedRole);
+        _history.Margin = new Thickness(0, 0, 0, 8);
+        history.Children.Add(_history);
         _calendarSection.Content = _calendar;
-        _calendarSection.SetResourceReference(StyleProperty, "DesktopExpander");
-        _calendarSection.SetResourceReference(ForegroundProperty, "TextPrimary");
-        content.Children.Add(_calendarSection);
+        history.Children.Add(_calendarSection);
 
         for (int hour = 1; hour <= 6; hour++) _interval.Items.Add(hour + " 小时");
         _interval.SelectedIndex = MiyousheHost.LedgerIntervalHours(App.Config.Settings.MiyousheLedgerIntervalMinutes) - 1;
@@ -100,9 +152,12 @@ internal sealed class OfficialDataView : UserControl
         };
         _accounts.SelectionChanged += async (_, _) =>
         {
-            if (_refreshing || _tabActivity == null) return;
+            if (_refreshing || _busy || _tabActivity is not { IsCancellationRequested: false } tab) return;
+            bool confirmed = ConfirmSignAccountChange();
+            if (!ReferenceEquals(_tabActivity, tab) || tab.IsCancellationRequested) return;
+            if (!confirmed) { RestoreSignAccountSelection(); return; }
             _receipt.Text = "";
-            await RefreshAsync(_tabActivity.Token);
+            await RefreshAsync(tab.Token);
         };
         _roles.SelectionChanged += async (_, _) =>
         {
@@ -129,33 +184,43 @@ internal sealed class OfficialDataView : UserControl
     {
         if (!active)
         {
-            if (_loginWindow is { IsVisible: true }) _loginWindow.Close();
             var activity = _tabActivity;
             _tabActivity = null;
+            activity?.Cancel();
+            if (_loginWindow is { IsVisible: true }) _loginWindow.Close();
             CancelRead(ref _historyActivity);
             CancelRead(ref _calendarActivity);
-            activity?.Cancel();
+            if (_signConfirmation != null) RestoreSignAccountSelection();
+            StopSignReads();
             activity?.Dispose();
             _refreshing = false;
+            UpdateAvailability();
             return;
         }
         if (_tabActivity != null || _moduleActivity.IsCancellationRequested) return;
         _tabActivity = CancellationTokenSource.CreateLinkedTokenSource(_moduleActivity);
         _refreshing = true;
+        var previous = (_accounts.SelectedItem as Account)?.UserName;
         _accounts.ItemsSource = AccountScope.Accounts(App.Config)
             .Where(account => !string.IsNullOrWhiteSpace(account.UserName))
             .DistinctBy(account => account.UserName, StringComparer.OrdinalIgnoreCase).ToArray();
-        _accounts.SelectedIndex = _accounts.Items.Count > 0 ? 0 : -1;
+        _accounts.SelectedItem = _accounts.Items.OfType<Account>().FirstOrDefault(account =>
+            string.Equals(account.UserName, previous, StringComparison.OrdinalIgnoreCase))
+            ?? _accounts.Items.OfType<Account>().FirstOrDefault();
         _refreshing = false;
         _ = RefreshAsync(_tabActivity.Token);
     }
 
     private async Task RefreshAsync(CancellationToken ct)
     {
-        _accounts.IsEnabled = _actions.IsEnabled = _roles.IsEnabled = _viewingRoles.IsEnabled = false;
         _refreshing = true;
         CancelRead(ref _historyActivity);
         CancelRead(ref _calendarActivity);
+        _signStored = false;
+        _login.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        if (_communityLogin != null) _communityLogin.IsEnabled = false;
+        UpdateAvailability();
+        RefreshSignAccount((_accounts.SelectedItem as Account)?.UserName, ct);
         try
         {
             _roles.ItemsSource = null;
@@ -188,8 +253,13 @@ internal sealed class OfficialDataView : UserControl
                 _ => status.Detail
             };
             _login.Text = state + (status.AidMasked.Length == 0 ? "" : " · " + status.AidMasked);
+            _login.SetResourceReference(TextBlock.ForegroundProperty, status.State switch
+            {
+                "stored" => "MintBrush", "needs_login" => "AmberBrush", _ => "TextPrimary"
+            });
             _delete.IsEnabled = status.State != "not_logged_in";
-            _sign.IsEnabled = _readRoles.IsEnabled = status.State == "stored";
+            _signStored = _readRoles.IsEnabled = status.State == "stored";
+            if (_communityLogin != null) _communityLogin.IsEnabled = _signStored;
             _pull.IsEnabled = status.State == "stored" && _roles.SelectedItem != null;
 
             string? previousUid = string.Equals(_viewingAccount, username, StringComparison.OrdinalIgnoreCase)
@@ -216,9 +286,7 @@ internal sealed class OfficialDataView : UserControl
             if (!ct.IsCancellationRequested)
             {
                 _refreshing = false;
-                _accounts.IsEnabled = !_busy;
-                _actions.IsEnabled = _roles.IsEnabled = !_busy && _accounts.SelectedItem is Account;
-                _viewingRoles.IsEnabled = !_busy && _viewingRoles.HasItems;
+                UpdateAvailability();
             }
         }
     }
@@ -295,10 +363,11 @@ internal sealed class OfficialDataView : UserControl
 
     private async Task RunAsync(Func<string, CancellationToken, Task> action)
     {
-        if (_busy || _refreshing || _tabActivity == null || _accounts.SelectedItem is not Account account) return;
-        var ct = _tabActivity.Token;
+        if (_busy || _refreshing || _manualSignWait != null || _tabActivity is not { IsCancellationRequested: false } tab ||
+            _accounts.SelectedItem is not Account account) return;
+        var ct = tab.Token;
         _busy = true;
-        _accounts.IsEnabled = _actions.IsEnabled = _roles.IsEnabled = _viewingRoles.IsEnabled = false;
+        UpdateAvailability();
         _receipt.Text = "";
         try
         {
@@ -306,15 +375,32 @@ internal sealed class OfficialDataView : UserControl
             await action(account.UserName, ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        catch (MiyousheRequestException ex) { _receipt.Text = ex.Message; }
-        catch (Exception) { _receipt.Text = "操作未完成，请刷新后重试。"; }
-        finally { _busy = false; }
+        catch (MiyousheRequestException ex) { if (!ct.IsCancellationRequested) _receipt.Text = ex.Message; }
+        catch (Exception) { if (!ct.IsCancellationRequested) _receipt.Text = "操作未完成，请刷新后重试。"; }
+        finally { _busy = false; UpdateAvailability(); }
         if (!ct.IsCancellationRequested) await RefreshAsync(ct);
     }
 
-    private Task ShowLoginAsync(string account, CancellationToken ct)
+    private void UpdateAvailability()
     {
-        _loginWindow = _region == "cn" ? new MiyousheQrWindow(account) : new HoYoLabLoginWindow(account);
+        bool ready = _tabActivity?.IsCancellationRequested == false && !_busy && !_refreshing;
+        _accounts.IsEnabled = ready;
+        _actions.IsEnabled = _roles.IsEnabled = ready && _manualSignWait == null && _accounts.SelectedItem is Account;
+        _roleHint.Visibility = _roles.SelectedItem == null ? Visibility.Visible : Visibility.Collapsed;
+        _roleHint.Text = _refreshing ? "读取中…" : _roles.HasItems ? "请选择角色" : "暂无角色";
+        _viewingRoles.IsEnabled = ready && _viewingRoles.HasItems;
+        UpdateSignAvailability(ready);
+    }
+
+    private Task ShowLoginAsync(string account, CancellationToken ct) => ShowLoginAsync(account, communityOnly: false);
+
+    private Task ShowCommunityLoginAsync(string account, CancellationToken ct) => ShowLoginAsync(account, communityOnly: true);
+
+    private Task ShowLoginAsync(string account, bool communityOnly)
+    {
+        _loginWindow = _region == "cn"
+            ? new MiyousheQrWindow(account, "cn", communityOnly: communityOnly)
+            : new HoYoLabLoginWindow(account);
         _loginWindow.Owner = Window.GetWindow(this);
         try { _loginWindow.ShowDialog(); }
         finally { _loginWindow = null; }
@@ -334,6 +420,7 @@ internal sealed class OfficialDataView : UserControl
         if (confirmation.ShowDialog() != true) return;
         ct.ThrowIfCancellationRequested();
         var result = await MiyousheImporter.ImportAsync(account, dialog.FolderName, verify: true, ct, _region);
+        ct.ThrowIfCancellationRequested();
         _receipt.Text = result.Detail;
         string? check = result.Items.FirstOrDefault()?.SelfCheck;
         if (!string.IsNullOrEmpty(check)) _receipt.Text += " · " + check;
@@ -357,52 +444,94 @@ internal sealed class OfficialDataView : UserControl
         var credential = await MiyousheCredentialStore.LoadAsync(account, _region, ct);
         if (credential == null) { _receipt.Text = "请先登录。"; return; }
         var roles = await MiyousheService.Client(null, _region).GetRolesAsync(account, credential, ct);
+        ct.ThrowIfCancellationRequested();
         if (roles.Count == 1 && MiyousheService.GetDefaultRole(account, _region).Length == 0)
             MiyousheService.SaveDefaultRole(account, roles[0].GameUid, _region, requireSelectedRegion: false);
         _receipt.Text = $"已读取 {roles.Count} 个原神角色。";
     }
 
-    private async Task SignAsync(string account, CancellationToken ct)
-    {
-        var results = await MiyousheBatchService.RunAsync(account, scheduled: false, ct, _region);
-        _receipt.Text = results.Count == 0 ? "没有可执行的签到项目。" : string.Join(" · ",
-            results.GroupBy(result => result.State).Select(group => $"{SignLabel(group.Key)} {group.Count()} 项"));
-    }
-
-    private static string SignLabel(string state) => state switch
-    {
-        "success" => "成功",
-        "already" => "已签",
-        "skipped" => "跳过",
-        "failed" => "失败",
-        "needs_login" => "需登录",
-        "risk" => "风控",
-        "queued" => "任务繁忙",
-        _ => state
-    };
-
     private async Task PullAsync(string account, CancellationToken ct)
     {
         var result = await MiyousheService.RunForAccountAsync(account, false, true, ct, retryLogin: true, region: _region);
+        ct.ThrowIfCancellationRequested();
         _receipt.Text = result.ok ? $"札记已更新，新增 {result.entries} 条流水。" : result.error ?? "札记暂时无法拉取。";
     }
 
-    private Button AddButton(string text, Func<string, CancellationToken, Task> action)
+    private Button AddButton(string text, Func<string, CancellationToken, Task>? action = null)
     {
-        var button = new Button { Content = text, Margin = new Thickness(0, 6, 8, 6) };
+        var button = new Button { Content = text, Margin = new Thickness(0, 4, 8, 4), MinHeight = 32 };
         button.SetResourceReference(StyleProperty, "GhostButton");
-        button.Click += async (_, _) => await RunAsync(action);
+        if (action != null) button.Click += async (_, _) => await RunAsync(action);
         _actions.Children.Add(button);
         return button;
     }
 
-    private static void AddField(Panel fields, string label, Control input)
+    private static StackPanel AddCard(Panel page)
     {
-        var panel = new StackPanel { Margin = new Thickness(0, 0, 14, 8) };
-        panel.Children.Add(Text(label));
-        panel.Children.Add(input);
-        System.Windows.Automation.AutomationProperties.SetName(input, label);
-        fields.Children.Add(panel);
+        var content = new StackPanel();
+        var card = new Border { Child = content, Padding = new Thickness(18, 15, 18, 15), Margin = new Thickness(0, 0, 0, 12) };
+        card.SetResourceReference(StyleProperty, "DesktopCard");
+        page.Children.Add(card);
+        return content;
+    }
+
+    private static Expander Section(string title)
+    {
+        var section = new Expander { Header = Heading(title), Padding = new Thickness(11, 7, 11, 7) };
+        section.SetResourceReference(StyleProperty, "DesktopExpander");
+        section.SetResourceReference(ForegroundProperty, "TextPrimary");
+        AutomationProperties.SetName(section, title);
+        return section;
+    }
+
+    private static TextBlock Heading(string title, double size = 14)
+    {
+        var heading = Text(title);
+        heading.FontSize = size;
+        heading.FontWeight = FontWeights.SemiBold;
+        heading.Margin = new Thickness(0, 0, 12, 0);
+        heading.VerticalAlignment = VerticalAlignment.Center;
+        heading.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+        return heading;
+    }
+
+    private static TextBlock Status()
+    {
+        var status = Text("");
+        status.Margin = new Thickness(0);
+        status.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+        AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
+        return status;
+    }
+
+    private static DockPanel Field(string label, Control input, TextBlock? hint = null)
+    {
+        var panel = new DockPanel { Margin = new Thickness(0, 6, 12, 0) };
+        var caption = Text(label);
+        caption.VerticalAlignment = VerticalAlignment.Center;
+        caption.Margin = new Thickness(0, 2, 10, 4);
+        panel.Children.Add(caption);
+        if (hint == null) panel.Children.Add(input);
+        else
+        {
+            hint.IsHitTestVisible = false;
+            hint.VerticalAlignment = VerticalAlignment.Center;
+            hint.Margin = new Thickness(12, 0, 34, 0);
+            hint.TextWrapping = TextWrapping.NoWrap;
+            hint.TextTrimming = TextTrimming.CharacterEllipsis;
+            panel.Children.Add(new Grid { Children = { input, hint } });
+        }
+        AutomationProperties.SetName(input, label);
+        return panel;
+    }
+
+    private static DockPanel InlineField(string label, Control input)
+    {
+        var panel = Field(label, input);
+        panel.Margin = new Thickness(0);
+        panel.MaxWidth = 420;
+        panel.HorizontalAlignment = HorizontalAlignment.Left;
+        return panel;
     }
 
     private static ComboBox CreatePicker(string textPath)
@@ -412,7 +541,7 @@ internal sealed class OfficialDataView : UserControl
         caption.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
         var picker = new ComboBox
         {
-            MinWidth = 160,
+            MinWidth = 120,
             ItemTemplate = new DataTemplate { VisualTree = caption }
         };
         TextSearch.SetTextPath(picker, textPath);

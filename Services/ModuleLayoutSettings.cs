@@ -6,6 +6,9 @@ namespace SoulLink.Services;
 
 internal static class ModuleLayoutSettings
 {
+    internal const string RepositoryCategories = "module-repository:categories";
+    internal const string ClientCategory = "clients";
+
     internal static event Action? Changed;
 
     internal static string[] PinnedIds() => DistinctIds(App.Config.Settings.DesktopPinnedModuleIds).ToArray();
@@ -31,7 +34,12 @@ internal static class ModuleLayoutSettings
         var saved = SavedOrder(region);
         if (saved == null) return defaults;
         var visible = defaults.ToHashSet(StringComparer.Ordinal);
-        return DistinctIds(saved.Where(visible.Contains).Concat(defaults)).ToArray();
+        var ordered = DistinctIds(saved.Where(visible.Contains).Concat(defaults)).ToList();
+        // Older layouts have no client tab. Use the same initial position for rendering and the first drag.
+        if (region == RepositoryCategories && visible.Contains("soullink") &&
+            !saved.Contains(ClientCategory) && ordered.Remove(ClientCategory))
+            ordered.Insert(ordered.IndexOf("soullink") + 1, ClientCategory);
+        return ordered.ToArray();
     }
 
     internal static bool Move(string region, string id, string anchor, bool after, IEnumerable<string> defaultIds)

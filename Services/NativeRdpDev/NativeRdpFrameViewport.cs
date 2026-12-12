@@ -5,6 +5,11 @@ using System.Windows.Media;
 
 namespace SoulLink.Services;
 
+internal interface INativeSessionOwnerView
+{
+    NativeTabLogoffCommand.Owner? ReadSessionOwner();
+}
+
 internal readonly record struct NativeRdpFit(int ScaleMode,bool LockAspect)
 {
     internal const int Complete=0,Stretch=1,Original=2,Cover=4;
@@ -42,10 +47,12 @@ internal sealed record NativeRdpViewportBinding(Func<NativeRdpFit> Preferences,A
 
 // Local WPF presentation only. Neither these settings nor resize/DPI ever ask for
 // a new remote resolution, another frame, a new session, or a socket.
-internal sealed class NativeRdpFrameViewport : ScrollViewer
+internal sealed class NativeRdpFrameViewport : ScrollViewer, INativeSessionOwnerView
 {
     internal System.Func<NativeTabLogoffCommand.Owner?>? ReadNativeLogoff {get;set;}
+    NativeTabLogoffCommand.Owner? INativeSessionOwnerView.ReadSessionOwner() => ReadNativeLogoff?.Invoke();
     internal bool IsReadOnlyGfx {get;}
+    internal bool IsCpuGfx {get;init;}
     internal NativeRemoteMaskFrame RemoteMaskFrame { get; } = new();
     private readonly Image _image;
     private readonly NativeRdpAspectFrame _aspectFrame;
@@ -115,8 +122,18 @@ internal sealed class NativeRdpFrameViewport : ScrollViewer
         return true;
     }
 
-    internal (Stretch Stretch,ScrollBarVisibility Scroll,Size PixelSize) Inspect() =>
-        (_image.Stretch,HorizontalScrollBarVisibility,_exact);
+    internal (Stretch Stretch,ScrollBarVisibility Scroll,Size PixelSize,double RasterAspect) Inspect() =>
+        (_image.Stretch,HorizontalScrollBarVisibility,_exact,_aspectFrame.Aspect);
+
+    internal bool IsFullyClipped { get; private set; }
+
+    // Inspect the viewport, never the Image: pausing presentation hides the Image
+    // itself. An unarranged tile must still be allowed to acquire its first frame.
+    internal void RefreshViewportClip()
+    {
+        IsFullyClipped = IsVisible && IsLoaded && IsArrangeValid && ActualWidth > 0 && ActualHeight > 0 &&
+            NativeRdpPictureGeometry.VisibleBounds(this, this, new Rect(RenderSize)).IsEmpty;
+    }
 
     internal Rect VisibleContentBounds(FrameworkElement relativeTo)=>_image.Source==null?Rect.Empty:
         NativeRdpPictureGeometry.VisibleBounds(_image,relativeTo,VisualTreeHelper.GetContentBounds(_image));

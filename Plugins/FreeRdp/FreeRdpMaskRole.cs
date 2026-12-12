@@ -68,7 +68,7 @@ internal sealed class FreeRdpMaskRole(Account account) : IRdpRemoteMaskRole
 
     public RdpRemoteMaskBinding? TryBind(int sessionId, CancellationToken ct, out string error)
     {
-        error = "目标账号未授权远控、配置已变更，或 Experimental / FreeRDP 未启用。";
+        error = "目标账号未授权远控、配置已变更，或 FreeRDP 未启用。";
         var currentAccount = ReadAuthorizedAccount(ct);
         if (currentAccount == null) return null;
 

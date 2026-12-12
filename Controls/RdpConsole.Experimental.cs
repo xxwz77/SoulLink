@@ -6,12 +6,10 @@ namespace SoulLink.Controls;
 
 public sealed partial class RdpConsole
 {
-    private bool _experimentalRdpAvailable;
     private string? _pointerProtectionProperty;
 
     private void AttachExperimentalRdp()
     {
-        _experimentalRdpAvailable = ExperimentalModule.Enabled;
         DesktopPlugins.Changed += OnExperimentalRdpChanged;
         RemoteLink.Changed += OnExperimentalRdpChanged;
         App.SettingsChanged += OnExperimentalRdpChanged;
@@ -37,19 +35,14 @@ public sealed partial class RdpConsole
             // dispatcher callback was reached.
             if (!observedFileDropEnabled) UpdateFileDropRegistration(forceDisabled: true);
             if (FileDropEnabled) UpdateFileDropRegistration();
-            bool available = ExperimentalModule.Enabled;
-            if (_experimentalRdpAvailable == available) return;
-            _experimentalRdpAvailable = available;
-            if (IsConnected && (_pointerProtectionProperty != null) != WantsLocalPointerProtection(App.Config.Settings))
-                LogBus.Info("RDP 光标保护需重连后应用", Account?.Caption ?? "");
         }
     }
 
     private static bool WantsLocalPointerProtection(AppSettings settings)
-        => ExperimentalModule.Enabled && settings.RdpProtectLocalPointer;
+        => settings.RdpProtectLocalPointer;
 
-    // ActiveX accepts these properties only before connecting. The property name
-    // is sufficient to clear the setting after the enabling module unloads.
+    // ActiveX accepts the property only before connecting. Record it immediately
+    // after SetProperty succeeds so it can be cleared even if readback fails.
     private string? ConfigureLocalPointerProtection(bool enabled)
     {
         string? property = _pointerProtectionProperty;
@@ -59,9 +52,17 @@ public sealed partial class RdpConsole
             var control = (IMsRdpExtendedSettings)(object)_ocx!;
             if (enabled)
             {
-                if (DesktopPlugins.GetActive(ExperimentalModule.Id) is not IExperimentalRdpFeatures capability)
-                    throw new InvalidOperationException("实验功能模块未提供 RDP 光标保护。");
-                capability.EnableLocalPointerProtection(control, ref _pointerProtectionProperty);
+                const string name = "IgnoreServerGeneratedMouseMoves";
+                object requested = true;
+                control.SetProperty(name, ref requested);
+                _pointerProtectionProperty = name;
+                if (control.GetProperty(name) is not bool applied)
+                    throw new InvalidOperationException("RDP 控件未返回光标保护状态。");
+                if (!applied)
+                {
+                    _pointerProtectionProperty = null;
+                    throw new InvalidOperationException("RDP 控件读回的设置与请求不一致。");
+                }
             }
             else
             {

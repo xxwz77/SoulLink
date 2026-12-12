@@ -103,7 +103,7 @@ internal sealed partial class A3PinnedNativeBundle
         var pins=new List<GCHandle>();
         try
         {
-            if(role is not (2 or 3) || ExactRole(target)!=role || !requested.EligibleForRequest || !evidence.Valid ||
+            if(role is not (2 or 3 or 4) || ExactRole(target)!=role || !requested.EligibleForRequest || !evidence.Valid ||
                 token.IsCancellationRequested || !current())return null;
             if(!IPAddress.TryParse(target.Host,out var ip) || !IPAddress.IsLoopback(ip) ||
                 !new IPEndPoint(ip,target.Port).Equals(socket.RemoteEndPoint))return null;

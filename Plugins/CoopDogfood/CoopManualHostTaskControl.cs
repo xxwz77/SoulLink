@@ -14,7 +14,8 @@ internal sealed class CoopManualHostTaskControl : StackPanel
 {
     private sealed record Choice(string Label, CoopMainOnlineAction? Action);
     private readonly CoopManualHostTasks _tasks;
-    private readonly ComboBox _choice = new() { DisplayMemberPath = nameof(Choice.Label), MinWidth = 220, MaxWidth = 420 };
+    private readonly ComboBox _choice = ActionPicker();
+    private readonly ComboBox _failure = ActionPicker();
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Margin = new(0, 4, 0, 0) };
     private CoopMainOnlineKey? _key;
     private Account? _account;
@@ -24,21 +25,27 @@ internal sealed class CoopManualHostTaskControl : StackPanel
         _tasks = tasks;
         Visibility = Visibility.Collapsed;
         Margin = new(0, 10, 0, 10);
-        const string caption = "大号手动上线后，本车完成并下线时运行";
-        var label = new TextBlock { Text = caption, Margin = new(0, 0, 0, 4) };
-        AutomationProperties.SetLabeledBy(_choice, label);
-        var save = new Button { Content = "保存手动后续任务", Margin = new(8, 0, 0, 0) };
+        AddField("本车正常完成并下线后运行", _choice);
+        AddField("确认本车炸车并下线后运行", _failure);
+        var save = new Button { Content = "保存联机后续任务", Margin = new(0, 4, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
         save.SetResourceReference(StyleProperty, "GhostButton");
         save.Click += (_, _) => Save();
-        _choice.DropDownOpened += (_, _) =>
-        {
-            if (_account != null) RefreshChoices((_choice.SelectedItem as Choice)?.Action);
-        };
         _status.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         AutomationProperties.SetLiveSetting(_status, AutomationLiveSetting.Polite);
-        Children.Add(label);
-        Children.Add(new WrapPanel { Children = { _choice, save } });
+        AutomationProperties.SetHelpText(_failure, "适用于手动上线或按时转为房主后的车次，默认不执行。");
+        Children.Add(save);
         Children.Add(_status);
+
+        void AddField(string caption, ComboBox picker)
+        {
+            var label = new Label { Content = caption, Target = picker, Padding = new(0, 4, 0, 4) };
+            label.SetResourceReference(Control.ForegroundProperty, "TextPrimary");
+            AutomationProperties.SetLabeledBy(picker, label);
+            picker.DropDownOpened += (_, _) => RefreshChoices((_choice.SelectedItem as Choice)?.Action,
+                (_failure.SelectedItem as Choice)?.Action ?? CoopMainOnlineAction.None);
+            Children.Add(label);
+            Children.Add(picker);
+        }
     }
 
     internal void SetSeat(CoopMainOnlineKey? key, Account? account)
@@ -49,44 +56,54 @@ internal sealed class CoopManualHostTaskControl : StackPanel
         _key = key;
         _account = account;
         _status.Text = "";
-        if (visible) RefreshChoices(_tasks.Override(key!.Value, account!.Id));
+        if (key is { } target && account != null)
+            RefreshChoices(_tasks.Override(target, account.Id), _tasks.FailureAction(target, account.Id));
     }
 
-    private void RefreshChoices(CoopMainOnlineAction? selected)
+    private static ComboBox ActionPicker() => new()
+    {
+        DisplayMemberPath = nameof(Choice.Label), MinWidth = 220, MaxWidth = 420,
+        HorizontalAlignment = HorizontalAlignment.Left,
+    };
+
+    private void RefreshChoices(CoopMainOnlineAction? success, CoopMainOnlineAction failure)
     {
         if (_account == null) return;
-        var choices = new List<Choice>
-        {
-            new("沿用每日排程的联机后续任务", null),
-            new("不执行", CoopMainOnlineAction.None)
-        };
-        choices.AddRange(BgiDataCenter.ListConfigs(_account.UserName, "ScriptGroup")
+        var actions = new List<Choice> { new("不执行", CoopMainOnlineAction.None) };
+        actions.AddRange(BgiDataCenter.ListConfigs(_account.UserName, "ScriptGroup")
             .Where(BgiEditorRuntime.SafeName)
             .Select(name => new Choice($"配置组 · {name}", new(CoopMainOnlineActionKind.Group, name))));
-        choices.AddRange(BgiDataCenter.ListConfigs(_account.UserName, "OneDragon")
+        actions.AddRange(BgiDataCenter.ListConfigs(_account.UserName, "OneDragon")
             .Where(BgiEditorRuntime.SafeName)
             .Select(name => new Choice($"一条龙 · {name}", new(CoopMainOnlineActionKind.OneDragon, name))));
+        Select(_choice, [new("沿用每日排程的联机后续任务", null), .. actions], success);
+        Select(_failure, actions, failure);
+    }
+
+    private static void Select(ComboBox picker, List<Choice> choices, CoopMainOnlineAction? selected)
+    {
         var match = choices.Find(choice => choice.Action == selected);
         if (match == null && selected != null)
         {
             match = new Choice($"已找不到 · {selected.Name}", selected);
             choices.Add(match);
         }
-        _choice.ItemsSource = choices;
-        _choice.SelectedItem = match;
+        picker.ItemsSource = choices;
+        picker.SelectedItem = match;
     }
 
     private void Save()
     {
-        if (_key is not { } key || _account is not { } account || _choice.SelectedItem is not Choice choice) return;
+        if (_key is not { } key || _account is not { } account || _choice.SelectedItem is not Choice choice ||
+            _failure.SelectedItem is not Choice { Action: { } failure }) return;
         try
         {
-            _tasks.Save(key, account.Id, choice.Action);
-            _status.Text = "已保存。手动上线的后续任务无需设置定时上线。";
+            _tasks.Save(key, account.Id, choice.Action, failure);
+            _status.Text = "已保存。适用于手动上线及按时转为房主后的车次。";
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            _status.Text = "暂时无法保存手动后续任务。";
+            _status.Text = "暂时无法保存联机后续任务。";
         }
     }
 }

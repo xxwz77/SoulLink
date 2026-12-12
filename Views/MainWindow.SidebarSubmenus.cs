@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -14,46 +13,36 @@ public partial class MainWindow
 {
     private sealed record SidebarTab(string Label, Action Open);
 
-    private readonly Popup _sidebarSubmenu = new() { Placement = PlacementMode.Right, StaysOpen = true };
+    private readonly Popup _sidebarSubmenu = new()
+    {
+        Placement = PlacementMode.Right, HorizontalOffset = 5, AllowsTransparency = true, StaysOpen = false,
+    };
     private readonly StackPanel _sidebarSubmenuItems = new() { MinWidth = 156 };
     private readonly List<SidebarTab> _sidebarTabs = new();
     private Button? _sidebarSubmenuAnchor;
     private string? _sidebarSuppressedTooltip;
-    private int _sidebarHoverVersion;
-
-    private bool SidebarSubmenuInUse => _sidebarSubmenu.IsOpen &&
-        (_sidebarSubmenuItems.IsMouseOver || _sidebarSubmenuItems.IsKeyboardFocusWithin);
 
     private void InitializeSidebarSubmenus()
     {
         var frame = new Border
         {
-            Padding = new Thickness(4),
+            Padding = new Thickness(5),
+            CornerRadius = new CornerRadius(12),
             BorderThickness = new Thickness(1),
             Child = _sidebarSubmenuItems,
         };
         frame.SetResourceReference(Border.BackgroundProperty, "PopupBackground");
-        frame.SetResourceReference(Border.BorderBrushProperty, "StrokeSoft");
+        frame.SetResourceReference(Border.BorderBrushProperty, "DesktopGlassEdge");
         _sidebarSubmenu.Child = frame;
+        _sidebarSubmenu.Closed += (_, _) => CloseSidebarSubmenu();
         _sidebarSubmenuItems.PreviewKeyDown += SidebarItems_KeyDown;
         KeyboardNavigation.SetTabNavigation(_sidebarSubmenuItems, KeyboardNavigationMode.Cycle);
-        frame.MouseEnter += (_, _) => { ++_sidebarHoverVersion; CancelHideTimer(); };
-        frame.MouseLeave += (_, _) =>
-        {
-            ScheduleSidebarSubmenuClose();
-            if (_autoHide) StartHideTimer();
-        };
-        _sidebarSubmenuItems.IsKeyboardFocusWithinChanged += (_, e) =>
-        {
-            if (e.NewValue is false) ScheduleSidebarSubmenuClose();
-        };
 
-        foreach (var anchor in new[] { NavUpdate, NavSessions, NavMiyoushe, NavMessages, NavSettings, NavPluginRepository })
+        foreach (var anchor in new[] { NavConsole, NavUpdate, NavSessions, NavMiyoushe, NavMessages, NavSettings, NavPluginRepository })
         {
-            anchor.MouseEnter += SidebarAnchor_MouseEnter;
-            anchor.MouseLeave += (_, _) => ScheduleSidebarSubmenuClose();
+            anchor.PreviewMouseRightButtonUp += SidebarAnchor_RightClick;
             anchor.PreviewKeyDown += SidebarAnchor_KeyDown;
-            if (anchor.ToolTip is string label) AutomationProperties.SetName(anchor, label);
+            AutomationProperties.SetHelpText(anchor, "按向右键或右键打开子菜单");
             anchor.IsVisibleChanged += (_, e) =>
             {
                 if (e.NewValue is false && ReferenceEquals(_sidebarSubmenuAnchor, anchor))
@@ -62,36 +51,28 @@ public partial class MainWindow
         }
     }
 
-    private async void SidebarAnchor_MouseEnter(object sender, MouseEventArgs e)
+    private void SidebarAnchor_RightClick(object sender, MouseButtonEventArgs e)
     {
-        var anchor = (Button)sender;
-        if (ReferenceEquals(_sidebarSubmenuAnchor, anchor)) { ++_sidebarHoverVersion; return; }
-        CloseSidebarSubmenu();
-        int version = ++_sidebarHoverVersion;
-        await Task.Delay(180);
-        if (version == _sidebarHoverVersion && anchor.IsMouseOver && anchor.IsVisible)
-            OpenSidebarSubmenu(anchor);
-    }
-
-    private async void ScheduleSidebarSubmenuClose()
-    {
-        if (!_sidebarSubmenu.IsOpen) { ++_sidebarHoverVersion; return; }
-        int version = ++_sidebarHoverVersion;
-        await Task.Delay(200);
-        if (version == _sidebarHoverVersion && _sidebarSubmenuAnchor?.IsMouseOver != true && !SidebarSubmenuInUse)
-            CloseSidebarSubmenu();
+        if (sender is Button anchor && OpenSidebarSubmenu(anchor))
+        {
+            (_sidebarSubmenuItems.Children[0] as Button)?.Focus();
+            e.Handled = true;
+        }
     }
 
     private void SidebarAnchor_KeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Right && OpenSidebarSubmenu((Button)sender))
+        if ((e.Key == Key.Right || e.Key == Key.Apps || e.Key == Key.F10 && Keyboard.Modifiers == ModifierKeys.Shift)
+            && OpenSidebarSubmenu((Button)sender))
         {
             (_sidebarSubmenuItems.Children[0] as Button)?.Focus();
             e.Handled = true;
         }
         else if (e.Key == Key.Escape && _sidebarSubmenu.IsOpen)
         {
+            var anchor = _sidebarSubmenuAnchor;
             CloseSidebarSubmenu();
+            anchor?.Focus();
             e.Handled = true;
         }
     }
@@ -124,8 +105,6 @@ public partial class MainWindow
         if (ReferenceEquals(_sidebarSubmenuAnchor, anchor) && _sidebarSubmenu.IsOpen) return true;
         CloseSidebarSubmenu();
         if (!PopulateSidebarSubmenu(anchor)) return false;
-        CancelHoverTimer();
-        CancelHideTimer();
         _sidebarSubmenuAnchor = anchor;
         _sidebarSuppressedTooltip = anchor.ToolTip as string;
         anchor.ToolTip = null;
@@ -136,7 +115,6 @@ public partial class MainWindow
 
     private void CloseSidebarSubmenu()
     {
-        ++_sidebarHoverVersion;
         if (_sidebarSubmenuAnchor is not { } anchor) return;
         _sidebarSubmenuAnchor = null;
         _sidebarSubmenu.IsOpen = false;
@@ -191,7 +169,7 @@ public partial class MainWindow
                 bool keyboard = SoulLink.Controls.KeyboardFocusPresentation.Current.FromKeyboard;
                 CloseSidebarSubmenu();
                 open();
-                if (_autoHide) SetNavCollapsed(true, "选择二级菜单");
+                CloseRdpNavigation();
                 if (keyboard && anchor.IsVisible) anchor.Focus();
             };
             _sidebarSubmenuItems.Children.Add(item);
@@ -205,6 +183,11 @@ public partial class MainWindow
     {
         return page switch
         {
+            "console" => new[]
+            {
+                new SidebarTab("用户配置", NavigateToRdpUserConfiguration),
+                new SidebarTab("RDP 设置", () => NavigateTo("rdp-settings"))
+            },
             "update" => FromTabStrip<Button>(UpdateTabs, tab => NavigateTo((string)tab.Tag)),
             "sessions" => FromTabStrip<ToggleButton>(LobbyView.LobbyTabs, tab =>
             {

@@ -21,8 +21,10 @@ public static partial class WebServer
     private static readonly object WorkbenchRunGate = new();
     private static readonly ConcurrentDictionary<string, WorkbenchJob> WorkbenchJobs = new(StringComparer.Ordinal);
 
+    // Access under WorkbenchRunGate. Keep aliases for taps coalesced into a running job.
+    private static readonly Dictionary<Guid, (WorkbenchJob Job, string Fingerprint)> WorkbenchReceipts = new();
     private sealed record WorkbenchRequest(string? Kind, string? Id, string? AccountId, string? Revision, JsonElement Item,
-        bool ConfirmMultiple = false, string[]? PlanAccounts = null);
+        bool ConfirmMultiple = false, string[]? PlanAccounts = null, string? OperationId = null);
     private sealed record ActionDefinition(string Name, string ExePath, string Arguments, ActionKind Kind,
         int DelaySeconds, bool StopBgiFirst, bool CloseGenshin, int StopWaitSeconds, BgiQueueMode BgiQueueMode,
         bool ResumeAfterPreempt,
@@ -44,6 +46,8 @@ public static partial class WebServer
         internal readonly string[]? ActionTargetIds = actionTargetIds;
         internal volatile WorkbenchResult? Result;
         internal long FinishedAt;
+        internal bool HasReceipt;
+        internal string Fingerprint = "";
     }
 
     private static async Task HandleWorkbenchAsync(HttpListenerContext ctx, string path, string method)
@@ -118,7 +122,11 @@ public static partial class WebServer
     }
 
     private static bool WorkbenchCanControl(AppConfig config, string? id)
-        => WorkbenchAccount(config, id) != null && config.Settings.IsRemoteControlEnabledFor(id);
+        => WorkbenchAccount(config, id) is { } account && config.Settings.IsRemoteControlEnabledFor(id)
+            && (!AccountScope.IsPrimaryUser(account, config) ||
+                (WorkbenchPrimary(config, true) is { } primary &&
+                 string.Equals(SessionService.BareName(account.UserName), SessionService.BareName(primary.UserName),
+                     StringComparison.OrdinalIgnoreCase)));
 
     private static Account? WorkbenchPrimary(AppConfig config, bool canWrite)
         => canWrite && !AccountScope.OnlyAutomationAccounts(config) && PrimarySessionRemote.GetTarget() is { } primary
@@ -185,7 +193,7 @@ public static partial class WebServer
         var channelOptions = FlowNotificationDispatcher.Channels().Select(channel =>
             channel.Name.Replace('|', '｜') + (channel.SupportsScreenshot ? "" : "（仅支持日志）") + "|" + channel.Id).ToArray();
         var nodeTypes = Enum.GetValues<FlowNodeType>().Select(FlowNodeCatalog.Get).OfType<FlowNodeDef>()
-            .DistinctBy(definition => definition.Type).Select(definition => new
+            .Where(definition => !FlowNodeCatalog.PlanOnly(definition.Type)).DistinctBy(definition => definition.Type).Select(definition => new
             {
                 id = (int)definition.Type,
                 name = definition.Title,
@@ -236,7 +244,7 @@ public static partial class WebServer
     private static string WorkbenchActionRevision(ActionItem action, ActionDefinition definition)
         => QuickActionPlan.IsBatch(action)
             ? WorkbenchRevision(new { action.AccountId, definition, launchSettings = action.Steps.Select(step => new { step.LaunchMode, step.WorkingDirectory }).ToArray() })
-            : WorkbenchRevision(new { definition, action.LaunchMode, action.WorkingDirectory });
+            : WorkbenchRevision(new { action.AccountId, definition, action.LaunchMode, action.WorkingDirectory });
 
     private static FlowDefinition EditableFlow(AutomationFlow flow)
     {
@@ -258,7 +266,10 @@ public static partial class WebServer
         }
         if (kind == "automation" && config.Automations.FirstOrDefault(flow => flow.Id == id) is { } flow &&
             WorkbenchAccount(config, flow.AccountId) != null)
-            return WorkbenchDetail(EditableFlow(flow));
+        {
+            var definition = EditableFlow(flow);
+            return WorkbenchDetail(definition, WorkbenchRevision(new { flow.AccountId, definition }));
+        }
         return WorkbenchError("项目不存在或账号不可用");
     }
 
@@ -428,8 +439,10 @@ public static partial class WebServer
         var old = index < 0 ? null : config.Automations[index];
         if (!string.IsNullOrEmpty(request.Id) && (old == null || !WorkbenchCanControl(config, old.AccountId)))
             return WorkbenchError("流程不存在或账号未开启远控权限");
-        if (old != null && request.Revision != WorkbenchRevision(EditableFlow(old)))
+        if (old != null && request.Revision != WorkbenchRevision(new { old.AccountId, definition = EditableFlow(old) }))
             return WorkbenchError("流程已在电脑端更新，请重新打开");
+        if (old != null && FlowNodeCatalog.BoundPlan(old) && old.AccountId != request.AccountId)
+            return WorkbenchError("联机排程不能更换所属账号，请在目标角色重新生成。");
         var name = input.Name?.Trim();
         if (string.IsNullOrWhiteSpace(name) || name.Length > 128) return WorkbenchError("请输入 1–128 个字符的流程名称");
         if (input.Nodes == null || input.Edges == null || input.Nodes.Count > 500 || input.Edges.Count > 1000 ||
@@ -450,15 +463,31 @@ public static partial class WebServer
         if (!WorkbenchCanControlFlow(config, draft)) return WorkbenchError("流程包含未开启远控权限的目标账号");
         var report = FlowValidator.Validate(draft, config);
         if (report.HasError) return WorkbenchError(report.ToText());
+        bool conflict = false;
+        bool writeFailed = false;
         if (!FlowRunner.TryEditIdleFlow(draft.Id, () =>
         {
+            if (old != null && (config.Automations.ElementAtOrDefault(index) != old ||
+                request.Revision != WorkbenchRevision(new { old.AccountId, definition = EditableFlow(old) })))
+            {
+                conflict = true;
+                return;
+            }
             var saved = FlowEdits.Commit(draft, old, DateTime.Now, null);
             if (saved.Paused != input.Paused) saved.ResetScheduleScan();
             saved.Paused = input.Paused;
             if (!saved.Paused) saved.PauseReason = "";
             if (index < 0) config.Automations.Add(saved); else config.Automations[index] = saved;
+            try { ConfigStore.SaveConfirmed(config); }
+            catch (Exception ex)
+            {
+                if (index < 0) config.Automations.Remove(saved); else config.Automations[index] = old!;
+                App.AppendErrorLog("Workbench.SaveFlow", ex);
+                writeFailed = true;
+            }
         })) return WorkbenchError("流程正在扫描，请稍后保存");
-        ConfigStore.Save(config);
+        if (conflict) return WorkbenchError("流程已在电脑端更新，请重新打开");
+        if (writeFailed) return WorkbenchError("电脑端写入失败，未保存自动化。");
         return new { ok = true, id = draft.Id, message = "自动化已保存" };
     }
 
@@ -486,15 +515,18 @@ public static partial class WebServer
 
     private static bool WorkbenchCanControlFlow(AppConfig config, AutomationFlow flow)
     {
+        if (!WorkbenchCanControl(config, flow.AccountId)) return false;
         foreach (var node in flow.Nodes)
         {
             if (node.Type == FlowNodeType.ActRunAction &&
                 FlowActionBinding.Resolve(node, flow.AccountId, config, out _, out _) is { } action &&
                 !WorkbenchCanAccessAction(config, action, true, write: true)) return false;
             var username = node.Get("user");
-            if (!string.IsNullOrWhiteSpace(username) && !AccountScope.Accounts(config).Any(account =>
+            if (string.IsNullOrWhiteSpace(username)) continue;
+            var targets = AccountScope.Accounts(config).Where(account =>
                 string.Equals(SessionService.BareName(account.UserName), SessionService.BareName(username),
-                    StringComparison.OrdinalIgnoreCase) && config.Settings.IsRemoteControlEnabledFor(account.Id))) return false;
+                    StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+            if (targets.Length != 1 || !WorkbenchCanControl(config, targets[0].Id)) return false;
         }
         return true;
     }
@@ -521,20 +553,53 @@ public static partial class WebServer
         return QueueWorkbenchJob(request, next => RunWorkbenchJobAsync(config, next, null, flow, canWrite));
     }
 
+    private static readonly Dictionary<(string Kind, string Item, string Account), WorkbenchJob> PendingWorkbenchJobs = new();
+    private static long NextWorkbenchCleanup;
+
     private static object QueueWorkbenchJob(WorkbenchRequest request, Func<WorkbenchJob, Task> run, string[]? actionTargetIds = null)
     {
         lock (WorkbenchRunGate)
         {
-            foreach (var (id, job) in WorkbenchJobs)
+            long now = Environment.TickCount64;
+            if (now >= NextWorkbenchCleanup || WorkbenchReceipts.Count >= 4096)
             {
-                if (job.Result != null && Environment.TickCount64 - job.FinishedAt > 600_000)
-                    WorkbenchJobs.TryRemove(id, out _);
+                NextWorkbenchCleanup = now + 60_000;
+                foreach (var (id, job) in WorkbenchJobs)
+                    if (job.Result != null && now - job.FinishedAt > (job.HasReceipt ? 86_400_000 : 600_000))
+                        WorkbenchJobs.TryRemove(id, out _);
+                foreach (var (id, receipt) in WorkbenchReceipts)
+                    if (!WorkbenchJobs.ContainsKey(receipt.Job.Id)) WorkbenchReceipts.Remove(id);
             }
-            var pending = WorkbenchJobs.Values.FirstOrDefault(job =>
-                job.Result == null && job.Kind == request.Kind && job.ItemId == request.Id && job.AccountId == request.AccountId);
-            if (pending != null) return new { ok = true, runId = pending.Id, message = "正在运行" };
 
-            var next = new WorkbenchJob(Guid.NewGuid().ToString("N"), request.Kind!, request.Id!, request.AccountId!, actionTargetIds);
+            Guid operation = default;
+            string fingerprint = WorkbenchRevision(new { request.Kind, request.Id, request.AccountId, request.Revision,
+                request.ConfirmMultiple, request.PlanAccounts,
+                payload = request.Item.ValueKind == JsonValueKind.Undefined ? null : request.Item.GetRawText() });
+            if (request.OperationId != null)
+            {
+                if (!Guid.TryParseExact(request.OperationId, "N", out operation) || operation == Guid.Empty)
+                    return WorkbenchError("操作编号无效，请重新确认。");
+                if (WorkbenchReceipts.TryGetValue(operation, out var prior))
+                {
+                    if (prior.Fingerprint != fingerprint) return WorkbenchError("操作编号已用于不同的任务。");
+                    ApplicationLog.Write("app", "远程运行收到重复请求，已返回原执行记录，未再次启动。");
+                    return new { ok = true, runId = prior.Job.Id, message = "已找到本次执行记录" };
+                }
+                if (WorkbenchReceipts.Count >= 4096) return WorkbenchError("当日操作记录已满，未启动任务。");
+            }
+            var key = (request.Kind!, request.Id!, request.AccountId!);
+            PendingWorkbenchJobs.TryGetValue(key, out var pending);
+            if (pending != null && pending.Fingerprint != fingerprint)
+                return WorkbenchError("同一目标正在执行其他操作，请等它完成后再试。");
+            var next = pending ?? new WorkbenchJob(Guid.NewGuid().ToString("N"), request.Kind!, request.Id!, request.AccountId!, actionTargetIds);
+            if (operation != Guid.Empty)
+            {
+                next.HasReceipt = true;
+                WorkbenchReceipts.Add(operation, (next, fingerprint));
+            }
+            if (pending != null) return new { ok = true, runId = pending.Id, message = "正在运行" };
+            next.Fingerprint = fingerprint;
+            PendingWorkbenchJobs.Add(key, next);
             WorkbenchJobs[next.Id] = next;
             _ = Task.Run(() => run(next));
             return new { ok = true, runId = next.Id, message = "已开始执行" };
@@ -586,8 +651,12 @@ public static partial class WebServer
 
     private static void FinishWorkbenchJob(WorkbenchJob job, WorkbenchResult result)
     {
-        job.FinishedAt = Environment.TickCount64;
-        job.Result = result;
+        lock (WorkbenchRunGate)
+        {
+            job.FinishedAt = Environment.TickCount64;
+            job.Result = result;
+            PendingWorkbenchJobs.Remove((job.Kind, job.ItemId, job.AccountId));
+        }
     }
 
     private static object WorkbenchJobStatus(AppConfig config, string id, bool canWrite)

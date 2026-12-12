@@ -22,12 +22,15 @@ internal sealed class MainPageCards : DependencyObject
             if (Application.Current.TryFindResource(key) is not Brush themeBrush) continue;
             Brush background = themeBrush.CloneCurrentValue();
 
-            // Each theme supplies the RGB and gradient shape. The setting supplies the full alpha.
-            if (background is SolidColorBrush solid)
-                solid.Color = DesktopPalette.WithAlpha(solid.Color, 255);
-            else if (background is GradientBrush gradient)
-                foreach (GradientStop stop in gradient.GradientStops)
-                    stop.Color = DesktopPalette.WithAlpha(stop.Color, 255);
+            var palette = Services.ThemeManager.Palette;
+            if (!palette.IsPlain && palette.Id != DesktopCustomArtwork.Id)
+            {
+                var tint = palette.Dark ? Color.FromRgb(12,15,34) : Colors.White;
+                if (background is SolidColorBrush solid) solid.Color = tint;
+                else if (background is GradientBrush gradient)
+                    foreach (GradientStop stop in gradient.GradientStops)
+                        stop.Color = DesktopPalette.Mix(tint, stop.Color, .12);
+            }
 
             BindingOperations.SetBinding(background, Brush.OpacityProperty, new Binding
             {

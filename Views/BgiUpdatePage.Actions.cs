@@ -34,7 +34,7 @@ public partial class BgiUpdatePage
 
     private static void ShowAfterUpdateSummary(UserRowVm vm, Button button)
     {
-        var setting = ExperimentalModule.EffectiveAction(App.Config.Settings, vm.UserName, vm.BgiPath);
+        var setting = App.Config.Settings.GetBgiUpdateAction(vm.UserName, vm.BgiPath);
         string choice = setting.Mode switch
         {
             BgiAfterUpdateMode.ResumeOriginal => "恢复原任务（实验性）",
@@ -55,12 +55,11 @@ public partial class BgiUpdatePage
     {
         if (_running) return;
         string path = BgiPathResolver.Normalize(vm.BgiPath);
-        var current = ExperimentalModule.EffectiveAction(App.Config.Settings, vm.UserName, path);
-        bool experimental = ExperimentalModule.Enabled;
-        int namedTaskIndex = experimental ? 2 : 1;
+        var current = App.Config.Settings.GetBgiUpdateAction(vm.UserName, path);
+        const int namedTaskIndex = 2;
         var mode = new ComboBox
         {
-            ItemsSource = experimental ? new[] { "不启动", "恢复原任务（实验性）", "启动指定任务" } : new[] { "不启动", "启动指定任务" },
+            ItemsSource = new[] { "不启动", "恢复原任务（实验性）", "启动指定任务" },
             SelectedIndex = current.Mode switch
             {
                 BgiAfterUpdateMode.ResumeOriginal => 1,
@@ -145,7 +144,7 @@ public partial class BgiUpdatePage
         kind.SelectionChanged += (_, _) => LoadNames();
         save.Click += (_, _) =>
         {
-            if (_running || !_rows.Contains(vm)
+            if (_running || !_rows.Contains(vm) || !AccountScope.Allows(vm.UserName)
                 || !string.Equals(path, BgiPathResolver.Normalize(BgiPathResolver.GetPath(vm.UserName)),
                     StringComparison.OrdinalIgnoreCase))
             {
@@ -153,15 +152,9 @@ public partial class BgiUpdatePage
                 status.Visibility = Visibility.Visible;
                 return;
             }
-            if (experimental != ExperimentalModule.Enabled)
-            {
-                popup.IsOpen = false;
-                ShowAfterUpdateSummary(vm, button);
-                return;
-            }
             var action = mode.SelectedIndex switch
             {
-                1 when experimental && ExperimentalModule.Enabled => new BgiAfterUpdateAction(path, BgiAfterUpdateMode.ResumeOriginal),
+                1 => new BgiAfterUpdateAction(path, BgiAfterUpdateMode.ResumeOriginal),
                 int selected when selected == namedTaskIndex && name.SelectedItem is string task => new BgiAfterUpdateAction(path,
                     kind.SelectedIndex == 0 ? BgiAfterUpdateMode.StartOneDragon : BgiAfterUpdateMode.StartGroup, task),
                 _ => new BgiAfterUpdateAction()

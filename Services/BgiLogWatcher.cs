@@ -609,25 +609,18 @@ namespace SoulLink.Services
                     }
 
                     // ② 再看是不是拾取行
-                    int i = line.IndexOf("交互或拾取", StringComparison.Ordinal);
-                    if (i < 0) continue;
-
-                    int q1 = line.IndexOf('"', i);
-                    if (q1 < 0) continue;
-                    int q2 = line.IndexOf('"', q1 + 1);
-                    if (q2 < 0) continue;
-
-                    string item = line.Substring(q1 + 1, q2 - q1 - 1).Trim();
-                    if (item.Length == 0 || item == "无有效结果") continue;
-
-                    string key = string.IsNullOrEmpty(current) ? "（未标注配置组）" : current;
-                    if (!byGroup.TryGetValue(key, out var bag))
+                    foreach (var pick in BgiLogParser.ReadPickEvents(line))
                     {
-                        bag = new System.Collections.Generic.Dictionary<string, int>();
-                        byGroup[key] = bag;
+                        if (!pick.IsPicked) continue;
+                        string key = string.IsNullOrEmpty(current) ? "（未标注配置组）" : current;
+                        if (!byGroup.TryGetValue(key, out var bag))
+                        {
+                            bag = new System.Collections.Generic.Dictionary<string, int>();
+                            byGroup[key] = bag;
+                        }
+                        bag.TryGetValue(pick.Item, out int count);
+                        bag[pick.Item] = count + 1;
                     }
-                    if (bag.TryGetValue(item, out int c)) bag[item] = c + 1;
-                    else bag[item] = 1;
                 }
             }
             catch { }

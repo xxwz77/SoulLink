@@ -208,6 +208,7 @@ public partial class ConsolePage
         bool native = FreeRdpPresenterCombo.SelectedIndex == 1;
         if (row.Account.RdpUseNativeDxgi == native) return;
         row.Account.RdpUseNativeDxgi = native;
+        RdpConsole.ResetFreeRdpPresenter(row.Account);
         ConfigStore.Save(App.Config);
         CfgSub.Text = row.Console is { IsConnected: true } or { IsRdpConnecting: true }
             ? "已保存，重连该账号的画面后切换呈现后端" : "已保存，下次连接时生效";
@@ -391,6 +392,7 @@ public partial class ConsolePage
         var console = row.Console;
         var state = console switch
         {
+            { IsConnected: true, FreeRdpDisplayStalled: true } => "local-frozen",
             { IsConnected: true, UsesFreeRdp: true } => FreeRdpViewState(console.FreeRdpEffectiveState),
             { IsConnected: true } => "normal",
             { IsRdpConnecting: true } => "connecting",
@@ -495,6 +497,9 @@ public partial class ConsolePage
 
         if (mode == RdpRenderMode.Auto)
             label = console.FreeRdpWaitingToApplyStartupMode ? "自动 · 启动中" : "自动 · " + label;
+
+        if (console.FreeRdpDisplayStalled)
+            (label, detail) = ("画面已停滞", "已收到图形更新，本地画面未刷新。恢复显示后将自动撤销本地遮罩。");
 
         if (FreeRdpStateText.Text != label)
         {

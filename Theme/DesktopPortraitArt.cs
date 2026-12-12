@@ -8,15 +8,15 @@ namespace SoulLink.Theme;
 
 internal sealed class DesktopPortraitArt
 {
-    private sealed record Composition(Point Face, Point Light, Point Anchor, double Width, Thickness Fade);
+    private sealed record Composition(Point Face, Point Light, double Width);
 
     private static readonly Composition[] Compositions =
     [
-        new(new(.545,.315), new(.637,.363), new(1057,252), 1080, new(260,105,110,119)),
-        new(new(.531,.505), new(.555,.531), new(660,60), 1070, new(112,95,240,145)),
-        new(new(.443,.319), new(.496,.436), new(681,345), 1480, new(219,104,118,117)),
-        new(new(.642,.410), new(.613,.203), new(585,539), 1300, new(108,133,277,114)),
-        new(new(.353,.335), new(.288,.527), new(132,515), 1085, new(105,101,380,120)),
+        new(new(.545,.315), new(.637,.363), 1230),
+        new(new(.531,.505), new(.555,.531), 1200),
+        new(new(.443,.319), new(.496,.436), 1480),
+        new(new(.642,.410), new(.613,.203), 1230),
+        new(new(.353,.335), new(.288,.527), 1170),
     ];
 
     private static readonly Geometry Petal = Shape("M -7,2 C -5,-4 -1,-6 3,-4.5 C 5,-5 8,-2 8,0.5 C 5,4 0,6 -7,2Z");
@@ -24,6 +24,9 @@ internal sealed class DesktopPortraitArt
     private static readonly Geometry FeatherRibs = Shape("M -14,13 Q 1,2 9,-14 M -7,7 Q -5,3 -3,-2 M -5,4 Q 0,5 3,1 M -3,2 Q -1,-2 1,-7 M 0,-2 Q 5,-1 7,-5 M 2,-5 Q 4,-8 6,-11");
     private readonly DrawingGroup _picture = new();
     private readonly Dictionary<Color, RadialGradientBrush> _glowBrushes = new();
+    // A scene has a fixed set of particle colors and 256 possible alpha values.
+    private readonly Dictionary<Color, SolidColorBrush> _inks = new();
+    private readonly Dictionary<(Color, double), Pen> _outlines = new();
     private readonly int _kind;
     private readonly Point _face;
     private readonly Point _light;
@@ -36,17 +39,26 @@ internal sealed class DesktopPortraitArt
         Size = size;
         _kind = id[1] - '1';
         var composition = Compositions[_kind];
-        _scale = Math.Min(size.Width / 1240, size.Height / 771);
-        _face = new Point(composition.Anchor.X * size.Width / 1240, composition.Anchor.Y * size.Height / 771);
-        double width = composition.Width * _scale;
+        // The preview scales the full portrait to the viewport, centred on both axes.
+        double width = Math.Min(size.Width, size.Height * image.PixelWidth / image.PixelHeight);
         double height = width * image.PixelHeight / image.PixelWidth;
-        var frame = new Rect(_face.X - width * composition.Face.X, _face.Y - height * composition.Face.Y, width, height);
+        _scale = width / composition.Width;
+        var frame = new Rect((size.Width - width) * .5, (size.Height - height) * .5, width, height);
+        _face = new Point(frame.X + width * composition.Face.X, frame.Y + height * composition.Face.Y);
         _light = new Point(frame.X + width * composition.Light.X, frame.Y + height * composition.Light.Y);
 
         using (DrawingContext background = _picture.Open())
         {
-            background.PushOpacityMask(FadeMask(true, composition.Fade.Left * _scale / width, composition.Fade.Right * _scale / width));
-            background.PushOpacityMask(FadeMask(false, composition.Fade.Top * _scale / height, composition.Fade.Bottom * _scale / height));
+            // A tiny colour field extends the actual artwork into the letterbox.
+            // Keep the full-resolution subject centred, with no mirrored or repeated figures.
+            var ambient = new TransformedBitmap(image, new ScaleTransform(14d / image.PixelWidth, 10d / image.PixelHeight));
+            ambient.Freeze();
+            background.PushOpacity(.52);
+            background.DrawImage(ambient, new Rect(size));
+            background.Pop();
+            bool sideGap = frame.X > .5;
+            background.PushOpacityMask(FadeMask(true, sideGap ? .19 : .001, sideGap ? .19 : .001));
+            background.PushOpacityMask(FadeMask(false, .18, .26));
             background.DrawImage(image, frame);
             background.Pop();
             background.Pop();
@@ -54,9 +66,10 @@ internal sealed class DesktopPortraitArt
         _picture.Freeze();
     }
 
-    internal void Draw(DrawingContext drawing, double time)
+    internal void DrawStill(DrawingContext drawing) => drawing.DrawDrawing(_picture);
+
+    internal void DrawMotion(DrawingContext drawing, double time)
     {
-        drawing.DrawDrawing(_picture);
         switch (_kind)
         {
             case 0: DrawBird(drawing, time); break;
@@ -96,10 +109,8 @@ internal sealed class DesktopPortraitArt
             var center = At(_face, side * (105 + i % 5 * 44 - 29 * age) + 31 * Math.Sin(age * 6.4 + i * 2.9),
                 -70 + 273 * age + 16 * Math.Sin(i * 2.9 + age * 3.9));
             PushParticle(dc, center, depth, roll, i * 63 + age * 264);
-            dc.DrawGeometry(Ink(Color.FromRgb(255, i % 3 == 0 ? (byte)167 : (byte)214, 223), opacity),
-                new Pen(Ink(Color.FromRgb(255, 241, 248), opacity * .78), .80), Petal);
-            dc.Pop();
-            dc.Pop();
+            dc.DrawGeometry(ParticleInk(Color.FromRgb(255, i % 3 == 0 ? (byte)167 : (byte)214, 223), opacity),
+                Outline(Color.FromRgb(255, 241, 248), opacity * .78, .80), Petal);
             dc.Pop();
         }
     }
@@ -132,10 +143,8 @@ internal sealed class DesktopPortraitArt
             double opacity = Math.Sin(Math.PI * age) * (.56 + i % 4 * .10);
             double scale = (.63 + i % 5 * .18) * _scale;
             PushParticle(dc, center, scale, .62 + .38 * Math.Pow(Math.Cos(drift * 1.7), 2), -24 + 36 * Math.Sin(drift));
-            dc.DrawGeometry(Ink(silk, opacity * .62), null, Feather);
-            dc.DrawGeometry(null, new Pen(Ink(Colors.White, opacity), .68), FeatherRibs);
-            dc.Pop();
-            dc.Pop();
+            dc.DrawGeometry(ParticleInk(silk, opacity * .62), null, Feather);
+            dc.DrawGeometry(null, Outline(Colors.White, opacity, .68), FeatherRibs);
             dc.Pop();
             if (i % 2 == 0) Glow(dc, silk, center, 13 * _scale, 16 * _scale, opacity * .44);
         }
@@ -146,9 +155,13 @@ internal sealed class DesktopPortraitArt
 
     private static void PushParticle(DrawingContext dc, Point center, double scale, double roll, double angle)
     {
-        dc.PushTransform(new TranslateTransform(center.X, center.Y));
-        dc.PushTransform(new RotateTransform(angle));
-        dc.PushTransform(new ScaleTransform(scale, scale * roll));
+        var matrix = Matrix.Identity;
+        matrix.Scale(scale, scale * roll);
+        matrix.Rotate(angle);
+        matrix.Translate(center.X, center.Y);
+        var transform = new MatrixTransform(matrix);
+        transform.Freeze();
+        dc.PushTransform(transform);
     }
 
     private static Geometry Shape(string markup)
@@ -158,17 +171,22 @@ internal sealed class DesktopPortraitArt
         return geometry;
     }
 
-    private static Brush FadeMask(bool horizontal, double start, double end)
+    internal static Brush FadeMask(bool horizontal, double start, double end)
     {
         var brush = new LinearGradientBrush
         {
             StartPoint = new Point(0, 0),
             EndPoint = horizontal ? new Point(1, 0) : new Point(0, 1)
         };
-        brush.GradientStops.Add(new GradientStop(Colors.Transparent, 0));
-        brush.GradientStops.Add(new GradientStop(Colors.Black, Math.Min(.49, start)));
-        brush.GradientStops.Add(new GradientStop(Colors.Black, 1 - Math.Min(.49, end)));
-        brush.GradientStops.Add(new GradientStop(Colors.Transparent, 1));
+        // Smoothstep on both edges, with zero slope where the image meets the surround.
+        for (int i = 0; i <= 10; ++i)
+        {
+            double u = i / 10d;
+            byte alpha = (byte)Math.Round(255 * u * u * (3 - 2 * u));
+            var ink = Color.FromArgb(alpha, 0, 0, 0);
+            brush.GradientStops.Add(new GradientStop(ink, start * u));
+            brush.GradientStops.Add(new GradientStop(ink, 1 - end * u));
+        }
         brush.Freeze();
         return brush;
     }
@@ -180,8 +198,29 @@ internal sealed class DesktopPortraitArt
         return brush;
     }
 
-    private static void Dot(DrawingContext dc, Color color, Point point, double radius, double opacity) =>
-        dc.DrawEllipse(Ink(color, opacity), null, point, radius, radius);
+    private SolidColorBrush ParticleInk(Color color, double opacity)
+    {
+        var key = DesktopPalette.WithAlpha(color, (byte)Math.Round(Math.Clamp(opacity, 0, 1) * 255));
+        if (!_inks.TryGetValue(key, out var brush))
+            _inks.Add(key, brush = Ink(color, opacity));
+        return brush;
+    }
+
+    private Pen Outline(Color color, double opacity, double width)
+    {
+        var ink = ParticleInk(color, opacity);
+        var key = (ink.Color, width);
+        if (!_outlines.TryGetValue(key, out var pen))
+        {
+            pen = new Pen(ink, width);
+            pen.Freeze();
+            _outlines.Add(key, pen);
+        }
+        return pen;
+    }
+
+    private void Dot(DrawingContext dc, Color color, Point point, double radius, double opacity) =>
+        dc.DrawEllipse(ParticleInk(color, opacity), null, point, radius, radius);
 
     private void Glow(DrawingContext dc, Color color, Point point, double x, double y, double opacity)
     {

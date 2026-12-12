@@ -20,6 +20,7 @@ internal static class NativeRdpWindowVisibility
     internal static bool CanPresent(FrameworkElement mount)
     {
         if (!mount.IsVisible || !mount.IsEnabled ||
+            mount is System.Windows.Controls.ContentControl { Content: NativeRdpFrameViewport { IsFullyClipped: true } } ||
             Window.GetWindow(mount) is not { IsVisible: true, WindowState: not WindowState.Minimized } owner)
             return false;
 

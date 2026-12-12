@@ -1,5 +1,7 @@
 using System;
+using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace SoulLink.Services
 {
@@ -17,43 +19,78 @@ namespace SoulLink.Services
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool ClipCursor(IntPtr rect);
 
-        /// <summary>当前是否处于限制状态（用于幂等与兜底恢复）。</summary>
-        public static bool IsClipped { get; private set; }
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool GetClipCursor(out RECT rect);
+
+        private static readonly Ownership Clip = new(ReadClip, WriteClip);
+
+        /// <summary>本实例是否拥有待解除的光标限制。</summary>
+        public static bool IsClipped => Clip.IsClipped;
 
         /// <summary>
         /// 把光标限制在 (left,top)-(right,bottom) 屏幕矩形内。
         /// right/bottom 是开区间的右下边界，全部使用物理屏幕坐标。
         /// </summary>
-        public static bool Apply(int left, int top, int width, int height)
+        public static bool Apply(int left, int top, int width, int height) =>
+            Clip.Apply(new Rectangle(left, top, width, height));
+
+        private static Rectangle? ReadClip() => GetClipCursor(out var rect)
+            ? Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom) : null;
+
+        private static bool WriteClip(Rectangle? rectangle)
         {
-            try
+            if (rectangle is not { } area) return ClipCursor(IntPtr.Zero);
+            var rect = new RECT
             {
-                if (width <= 0 || height <= 0) return false;
-                var r = new RECT
+                Left = area.Left, Top = area.Top, Right = area.Right, Bottom = area.Bottom
+            };
+            return ClipCursor(ref rect);
+        }
+
+        /// <summary>解除本实例当前的光标限制。</summary>
+        public static void Release() => Clip.Release();
+
+        /// <summary>兜底清理本实例仍持有的限制。</summary>
+        public static void ForceRelease() => Clip.Release();
+
+        internal sealed class Ownership(Func<Rectangle?> read, Func<Rectangle?, bool> write)
+        {
+            private readonly Lock _gate = new();
+            private Rectangle? _owned;
+
+            internal bool IsClipped
+            {
+                get { lock (_gate) return _owned.HasValue; }
+            }
+
+            internal bool Apply(Rectangle area)
+            {
+                if (area.Width <= 0 || area.Height <= 0) return false;
+                lock (_gate)
                 {
-                    Left = left,
-                    Top = top,
-                    Right = left + width,
-                    Bottom = top + height
-                };
-                if (ClipCursor(ref r))
-                {
-                    IsClipped = true;
-                    return true;
+                    try
+                    {
+                        if (!write(area)) return false;
+                        _owned = area;
+                        return true;
+                    }
+                    catch (Exception) { return false; }
                 }
             }
-            catch { }
-            return false;
-        }
 
-        /// <summary>解除限制。任何退出路径都必须调用，否则用户鼠标会被困住。</summary>
-        public static void Release()
-        {
-            try { ClipCursor(IntPtr.Zero); } catch { }
-            IsClipped = false;
+            internal void Release()
+            {
+                lock (_gate)
+                {
+                    if (_owned is not { } owned) return;
+                    try
+                    {
+                        if (read() is not { } current) return;
+                        if (current != owned || write(null)) _owned = null;
+                    }
+                    catch (Exception) { }
+                }
+            }
         }
-
-        /// <summary>兜底：进程退出/异常时强制松开。</summary>
-        public static void ForceRelease() => Release();
     }
 }

@@ -14,7 +14,13 @@ namespace SoulLink.Plugins.CoopDogfood;
 
 internal sealed class CoopManualHostTasks
 {
-    private sealed record SeatPlan(CoopMainOnlineAction? Action, Guid Ride, bool Claimed);
+    private sealed record SeatPlan(CoopMainOnlineAction? Action, Guid Ride, bool Claimed)
+    {
+        public CoopMainOnlineAction? FailureAction { get; init; }
+        public DateTimeOffset? FailureEnabledAt { get; init; }
+        public bool FailureArmed { get; init; }
+        public Guid ClaimedFailedCommand { get; init; }
+    }
     private readonly Lock _gate = new();
     private readonly Dictionary<string, SeatPlan> _plans;
     private readonly string _path;
@@ -40,13 +46,27 @@ internal sealed class CoopManualHostTasks
         lock (_gate) return _plans.GetValueOrDefault(PlanId(key, accountId))?.Action;
     }
 
-    internal void Save(CoopMainOnlineKey key, string accountId, CoopMainOnlineAction? action)
+    internal CoopMainOnlineAction FailureAction(CoopMainOnlineKey key, string accountId)
+    {
+        lock (_gate) return _plans.GetValueOrDefault(PlanId(key, accountId))?.FailureAction ?? CoopMainOnlineAction.None;
+    }
+
+    internal void Save(CoopMainOnlineKey key, string accountId, CoopMainOnlineAction? action, CoopMainOnlineAction failureAction)
     {
         var id = PlanId(key, accountId);
+        if (failureAction.Kind == CoopMainOnlineActionKind.None) failureAction = CoopMainOnlineAction.None;
         lock (_gate)
         {
             var current = _plans.GetValueOrDefault(id) ?? new SeatPlan(null, Guid.Empty, false);
-            if (current.Action != action) Write(id, current with { Action = action });
+            if (current.Action == action && (current.FailureAction ?? CoopMainOnlineAction.None) == failureAction) return;
+            Write(id, current with
+            {
+                Action = action,
+                FailureAction = failureAction,
+                FailureEnabledAt = failureAction.Kind == CoopMainOnlineActionKind.None ? null :
+                    current.FailureEnabledAt ?? DateTimeOffset.UtcNow,
+                FailureArmed = failureAction.Kind != CoopMainOnlineActionKind.None && current.FailureArmed,
+            });
         }
     }
 
@@ -77,12 +97,15 @@ internal sealed class CoopManualHostTasks
     private static bool OwnedByDailyPlan(CoopMainOnlineKey key, string accountId, Guid command) =>
         CoopMainOnlineRuntime.FindFlow(key) is { } flow && flow.AccountId == accountId && flow.CoopOwnedOnlineCommand == command;
 
-    private void Arm(string id, Guid ride)
+    private void Arm(string id, Guid ride, bool failureEnabled)
     {
         lock (_gate)
         {
             var current = _plans.GetValueOrDefault(id) ?? new SeatPlan(null, Guid.Empty, false);
-            if (current.Ride != ride) Write(id, current with { Ride = ride, Claimed = false });
+            if (current.Ride != ride)
+                Write(id, current with { Ride = ride, Claimed = false, ClaimedFailedCommand = Guid.Empty, FailureArmed = failureEnabled });
+            else if (failureEnabled && !current.FailureArmed && !current.Claimed)
+                Write(id, current with { FailureArmed = true });
         }
     }
 
@@ -91,14 +114,37 @@ internal sealed class CoopManualHostTasks
         lock (_gate) return _plans.GetValueOrDefault(id) is { Claimed: false } plan && plan.Ride == ride;
     }
 
-    private bool TryClaim(string id, Guid ride)
+    private bool TryClaim(string id, Guid ride, Guid failedCommand)
     {
         lock (_gate)
         {
             if (_plans.GetValueOrDefault(id) is not { Claimed: false } plan || plan.Ride != ride) return false;
-            Write(id, plan with { Claimed = true });
+            Write(id, plan with { Claimed = true, ClaimedFailedCommand = failedCommand });
             return true;
         }
+    }
+
+    private bool WatchesFailure(string id, CoopPresenceRide ride)
+    {
+        lock (_gate)
+            return _plans.GetValueOrDefault(id) is { FailureAction: { IsValid: true } action } plan &&
+                action.Kind != CoopMainOnlineActionKind.None &&
+                (plan.Ride != ride.Ride || !plan.Claimed) &&
+                (plan.Ride == ride.Ride && plan.FailureArmed || plan.FailureEnabledAt <= ride.StartedAt);
+    }
+
+    internal bool HoldRoleWindowAfterRide(CoopPresenceAccess access, CoopSelection selection, CoopPresenceRide ride)
+    {
+        if (!CoopMainOnlineKey.TryFrom(selection, out var key) || !access.HasUniqueSessionBinding(selection) ||
+            access.ReadRoleSettings(selection)?.LocalAccountId != ride.LocalAccountId ||
+            OwnedByDailyPlan(key, ride.LocalAccountId, ride.OnlineCommand) ||
+            access.Host.GameSeats.ReadSettledHostedRide(selection, ride.OnlineCommand)?.Ride != ride.Ride) return false;
+        string id = PlanId(key, ride.LocalAccountId);
+        lock (_gate)
+            if (_plans.GetValueOrDefault(id) is { Claimed: true } claimed && claimed.Ride == ride.Ride &&
+                claimed.ClaimedFailedCommand == ride.OnlineCommand) return true;
+        return WatchesFailure(id, ride) &&
+            access.ReadHostedRideFailure(selection, ride.LocalAccountId, ride.OnlineCommand, refresh: true) != false;
     }
 
     internal async Task CheckAsync(CoopPresenceAccess access, CancellationToken ct)
@@ -109,30 +155,44 @@ internal sealed class CoopManualHostTasks
             ct.ThrowIfCancellationRequested();
             var selection = seat.Selection;
             if (!CoopMainOnlineKey.TryFrom(selection, out var key) ||
-                access.ReadRoleStatus(selection) is not { Settings.Main: true, Ride: { DispatchedAt: not null } ride } status ||
+                access.ReadRoleStatus(selection) is not { Settings.Main: true, Ride: { } ride } status ||
                 status.Settings.LocalAccountId != ride.LocalAccountId || !access.HasUniqueSessionBinding(selection)) continue;
             string accountId = ride.LocalAccountId;
             string id = PlanId(key, accountId);
             try
             {
                 var action = ActionFor(key, accountId);
-                if (!action.IsValid || action.Kind == CoopMainOnlineActionKind.None) continue;
+                var failure = FailureAction(key, accountId);
+                bool successEnabled = ride.DispatchedAt.HasValue && action.IsValid && action.Kind != CoopMainOnlineActionKind.None;
+                bool failureEnabled = ride.OnlineCommand != Guid.Empty && failure.IsValid && failure.Kind != CoopMainOnlineActionKind.None;
                 if (status.RideIsCurrent)
                 {
-                    var flow = CoopMainOnlineRuntime.FindFlow(key);
-                    if (flow?.AccountId != accountId || flow.CoopOwnedOnlineCommand is not { } owned ||
-                        access.Host.ReadOnline(selection, owned) != CoopWriteOutcome.Confirmed)
-                        Arm(id, ride.Ride);
+                    if ((successEnabled || failureEnabled) && (ride.OnlineCommand != Guid.Empty
+                        ? !OwnedByDailyPlan(key, accountId, ride.OnlineCommand)
+                        : CoopMainOnlineRuntime.FindFlow(key) is not { CoopOwnedOnlineCommand: { } owned } flow ||
+                            flow.AccountId != accountId || access.Host.ReadOnline(selection, owned) != CoopWriteOutcome.Confirmed))
+                        Arm(id, ride.Ride, failureEnabled);
                     continue;
                 }
-                Guid command = ride.CompletedOnlineCommand;
-                bool StillEligible() => !ct.IsCancellationRequested && CoopMainOnlineRuntime.Available &&
+                bool Current() => !ct.IsCancellationRequested && CoopMainOnlineRuntime.Available &&
                     (!App.IsCoopClient || App.CoopClientAuthorized) && access.IsAuthorized(selection) &&
-                    access.HasUniqueSessionBinding(selection) && access.ReadRoleSettings(selection)?.LocalAccountId == accountId &&
-                    access.HasCompletedHostedRide(selection, command) && !OwnedByDailyPlan(key, accountId, command) &&
-                    ActionFor(key, accountId) == action;
-                if (Pending(id, ride.Ride) && StillEligible())
-                    await LaunchAsync(selection, ride, action, () => TryClaim(id, ride.Ride), StillEligible, ct).ConfigureAwait(false);
+                    access.HasUniqueSessionBinding(selection) && access.ReadRoleSettings(selection)?.LocalAccountId == accountId;
+                bool CompletionEligible() => Current() && access.HasCompletedHostedRide(selection, ride.CompletedOnlineCommand) &&
+                    !OwnedByDailyPlan(key, accountId, ride.CompletedOnlineCommand) && ActionFor(key, accountId) == action;
+                if (successEnabled && Pending(id, ride.Ride) && CompletionEligible())
+                {
+                    await LaunchAsync(selection, ride, action, failed: false, () => TryClaim(id, ride.Ride, Guid.Empty),
+                        CompletionEligible, ct).ConfigureAwait(false);
+                    continue;
+                }
+                if (!failureEnabled || !WatchesFailure(id, ride)) continue;
+                bool FailureEligible(bool refresh) => Current() && !OwnedByDailyPlan(key, accountId, ride.OnlineCommand) &&
+                    FailureAction(key, accountId) == failure &&
+                    access.HasFailedHostedRide(selection, accountId, ride.OnlineCommand, refresh);
+                if (!FailureEligible(refresh: true)) continue;
+                Arm(id, ride.Ride, failureEnabled: true);
+                await LaunchAsync(selection, ride, failure, failed: true, () => TryClaim(id, ride.Ride, ride.OnlineCommand),
+                    () => FailureEligible(refresh: false), ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or
                 InvalidOperationException or System.ComponentModel.Win32Exception)
@@ -143,7 +203,7 @@ internal sealed class CoopManualHostTasks
         }
     }
 
-    private static async Task LaunchAsync(CoopSelection selection, CoopPresenceRide ride, CoopMainOnlineAction action,
+    private static async Task LaunchAsync(CoopSelection selection, CoopPresenceRide ride, CoopMainOnlineAction action, bool failed,
         Func<bool> claim, Func<bool> eligible, CancellationToken ct)
     {
         int? sessionId = null;
@@ -189,7 +249,7 @@ internal sealed class CoopManualHostTasks
                 return;
             }
             if (!owns() || !claim()) return;
-            Log("已确认联机完成并下线", $"请求启动「{action.Name}」");
+            Log(failed ? "已确认本车炸车并下线" : "已确认联机完成并下线", $"请求启动「{action.Name}」");
             string args = (dragon ? "--startOneDragon " : "--startGroups ") + BgiTaskArguments.QuoteName(action.Name);
             var launched = await SystemLauncher.LaunchRoleBgiAsync(session.Id, ownerSid, fullExe, args,
                 Path.GetDirectoryName(fullExe)!, closeGame: false, waitSeconds: 0, owns, ct).ConfigureAwait(false);

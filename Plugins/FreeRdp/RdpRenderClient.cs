@@ -274,7 +274,7 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
 
     public bool SetMode(RdpRenderMode mode)
     {
-        if (_closing || !Enum.IsDefined(mode) || (mode != RdpRenderMode.Normal && !ExperimentalModule.Enabled)
+        if (_closing || !Enum.IsDefined(mode)
             || (mode == RdpRenderMode.Pause && ReadProperty(ProtocolProperty) == 1))
             return false;
         if (WaitingToApplyStartupMode)
@@ -652,15 +652,6 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
             _lastWakeProgress = default;
         }
 
-        if (!ExperimentalModule.Enabled)
-        {
-            if (_startupRenderMode.HasValue) _startupRenderMode = RdpRenderMode.Normal;
-            if (_mode != RdpRenderMode.Normal)
-            {
-                _mode = RdpRenderMode.Normal;
-                _pendingMode = true;
-            }
-        }
         bool liveChanged = UpdateLiveOverride();
         var effectiveMode = LiveOverride && !WaitingToApplyStartupMode ? RdpRenderMode.Off : _mode;
         if (_pendingMaskSuppression && Post(RemoteMaskSuppressMessage, LiveOverride ? 1 : 0))
@@ -861,7 +852,7 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
 
     private RdpRemoteMaskSession.Status UpdateRemoteMask(int state, bool hasGraphics)
     {
-        bool maskMode = ExperimentalModule.Enabled && !LiveOverride && hasGraphics && !WaitingToApplyStartupMode
+        bool maskMode = !LiveOverride && hasGraphics && !WaitingToApplyStartupMode
             && _mode is (RdpRenderMode.Pause or RdpRenderMode.Off or RdpRenderMode.Auto);
         bool hasProtocol = _remoteMask != null && ReadProperty(RemoteMaskProtocolProperty) == 2;
         bool supported = hasProtocol && !_maskMarkerUnsupported;

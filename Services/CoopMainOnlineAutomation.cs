@@ -80,17 +80,6 @@ internal static partial class CoopMainOnlineRuntime
         }
     }
 
-    internal static void StartNextRound(AutomationFlow flow, DateTime now, DateTime? previousScan)
-    {
-        if (flow.SatisfiedContacts.Count == 0 && flow.RunningActions.Count == 0 &&
-            flow.WaitingActions.Count == 0 && flow.ActionResults.Count == 0) return;
-        if (!flow.ContactPulseAt.TryGetValue(CoopMainOnlinePlan.Schedule, out var last) ||
-            flow.FindNode(CoopMainOnlinePlan.Schedule) is not { } timer || last.Date >= now.Date ||
-            (now - last < TimeSpan.FromDays(1) && !PlcSchedule.Sample(flow, timer, now, previousScan).Value)) return;
-        foreach (var node in flow.Nodes) flow.RunningActions.Remove(node.Id);
-        FlowRunLifecycle.StartRun(flow, now);
-    }
-
     internal static DogfoodEndingRoute Route(AutomationFlow flow, DateTime now)
     {
         var state = AccountStateCenter.Get(flow.AccountId);
@@ -114,7 +103,7 @@ internal static partial class CoopMainOnlineRuntime
             if (CoopMainOnlineKey.TryFrom(flow, out var key) && Volatile.Read(ref _current) is { } run &&
                 TryTarget(run, key, flow.AccountId, SoloGroup(flow), out var selection, out _) &&
                 run.Access is CoopPresenceAccess access && (access.ReadRoleStatus(selection) is { RideIsCurrent: true } ||
-                    HasCompletedHostedRide(run, flow, selection)))
+                    HasCompletedHostedRide(run, flow, selection) || HasObservedFailureBranchRide(flow, selection, access)))
             {
                 if (mutable) evidence.RideObservedWhileWaiting = true;
                 return true;
@@ -146,6 +135,24 @@ internal static partial class CoopMainOnlineRuntime
         return HasCompletedHostedRide(run, flow, selection);
     }
 
+    internal static PlcSignal ReadHostedRideFailure(AutomationFlow flow, bool refresh)
+    {
+        if (!CoopMainOnlineKey.TryFrom(flow, out var key) || Volatile.Read(ref _current) is not { } run ||
+            !TryTarget(run, key, flow.AccountId, SoloGroup(flow), out var selection, out _) ||
+            run.Access is not CoopPresenceAccess access) return new(false, false);
+        return OwnedJoinCommand(flow) is { } command && access.HasFailedHostedRide(selection, flow.AccountId, command, refresh);
+    }
+
+    private static Guid? OwnedJoinCommand(AutomationFlow flow) =>
+        flow.CoopOwnedOnlineCommand is { } command && flow.FindNode(CoopMainOnlinePlan.Join) is { } join &&
+        flow.ActionResults.TryGetValue(join.Id, out var joined) && joined is { Ok: true, ReceiptVerifiedExecuted: true } &&
+        command == StableCommand(flow, join, joined.At) ? command : null;
+
+    private static bool HasObservedFailureBranchRide(AutomationFlow flow, CoopSelection selection, CoopPresenceAccess access) =>
+        flow.FindNode(CoopMainOnlinePlan.HostedRideFailed) != null && OwnedJoinCommand(flow) is { } command &&
+        access.Host.GameSeats.ReadPresenceRide(selection) is { } ride && ride.OnlineCommand == command &&
+        ride.LocalAccountId == flow.AccountId;
+
     private static bool HasCompletedHostedRide(Run run, AutomationFlow flow, CoopSelection selection) =>
         flow.CoopOwnedOnlineCommand is { } command && flow.ActionResults.TryGetValue(CoopMainOnlinePlan.Join, out var joined) &&
         joined.Ok && run.Access is CoopPresenceAccess access && access.HasCompletedHostedRide(selection, command);
@@ -161,7 +168,7 @@ internal static partial class CoopMainOnlineRuntime
             string exe = BgiPathResolver.GetPath(account.UserName);
             if (!BgiSessionLaunch.TryExecutable(exe, out var fullExe) || !File.Exists(fullExe))
                 return Fail("目标账号找不到 BetterGI.exe。");
-            if (cfg.Accounts.Any(other => other.Id != account.Id && string.Equals(
+            if (cfg.Accounts.Any(other => other.Id != account.Id && AccountScope.UsesLocalDelivery(other) && string.Equals(
                 DogfoodRecordReader.InstallDirectory(BgiPathResolver.GetPath(other.UserName)),
                 DogfoodRecordReader.InstallDirectory(exe), StringComparison.OrdinalIgnoreCase)))
                 return Fail("大号自动化需要与其他账号独立的 BetterGI 日志目录。");
@@ -198,27 +205,25 @@ internal static partial class CoopMainOnlineRuntime
                     if (!await EndPreviousWaitAsync(run, flow, selection, owns).ConfigureAwait(false))
                         return Fail("大号仍在线或有当前联机任务，暂未启动单人批发。");
                 }
-                bool MayLaunch() => owns() && PhaseAllowed(run, flow, node, selection);
-                if (node.Id == CoopMainOnlinePlan.Waiting &&
-                    ((run.Access is CoopPresenceAccess access && access.ReadRoleStatus(selection) is { RideIsCurrent: true }) ||
-                     HasCompletedHostedRide(run, flow, selection) ||
-                     (flow.ActionResults.TryGetValue(CoopMainOnlinePlan.Solo, out var dispatched) &&
-                      dispatched.BgiRun?.RideObservedWhileWaiting == true)))
-                    return new() { Ok = true, Message = "已发车，跳过等车任务。" };
-                if (!MayLaunch()) return Fail("无法确认大号 Windows 会话或当前路线。");
+                var dispatch = new CoopTaskDispatch(() => owns()
+                    ? CheckPhase(run, flow, node, selection) : CoopTaskPermission.Denied);
+                if (!dispatch.MayLaunch()) return dispatch.Refused("无法确认大号 Windows 会话或当前路线。");
                 bool needsCompletion = node.Id is CoopMainOnlinePlan.Solo or CoopMainOnlinePlan.BeforeJoin;
                 var baseline = needsCompletion ? BgiDataCenter.ReadTaskLogBaseline(fullExe, DateTime.Now) : default;
                 string args = (dragon ? "--startOneDragon " : "--startGroups ") + BgiTaskArguments.QuoteName(name);
                 var launched = await SystemLauncher.LaunchRoleBgiAsync(sessionId, ownerSid, fullExe, args,
-                    Path.GetDirectoryName(fullExe)!, closeGame: false, waitSeconds: 0, MayLaunch, ct,
+                    Path.GetDirectoryName(fullExe)!, closeGame: false, waitSeconds: 0, dispatch.MayLaunch, ct,
                     prepareAfterStop: solo ? current => CoopRideLaunch.TryApplySoloGroup(fullExe, SoloGroup(flow), sessionId, current) : null)
                     .ConfigureAwait(false);
                 if (!launched.Ok)
-                    return new() { Message = launched.Message, OutcomeUnknown = launched.DispatchRoute == "角色代理" || launched.Pid > 0 };
+                    return dispatch.Refused(launched.Message, launched.Pid, launched.DispatchRoute == "角色代理",
+                        !ct.IsCancellationRequested && owns());
+                if (node.Id == CoopMainOnlinePlan.RunAfterHostedRideFailure)
+                    CoopModuleActivity.Write(account.Id, selection.Seat, "炸车后启动任务", "已确认启动 BetterGI", null, sessionId);
                 if (!needsCompletion) return new()
                 {
                     Ok = true, Message = launched.Message,
-                    ReceiptVerifiedExecuted = node.Id == CoopMainOnlinePlan.RunAfterHostedRide
+                    ReceiptVerifiedExecuted = node.Id is CoopMainOnlinePlan.RunAfterHostedRide or CoopMainOnlinePlan.RunAfterHostedRideFailure
                 };
                 using var process = Process.GetProcessById(launched.Pid);
                 var identity = BrokerSecurity.InspectProcess(process.Id);
@@ -263,21 +268,31 @@ internal static partial class CoopMainOnlineRuntime
                 offlineCommand: CommandId($"{command:N}/next-batch"), onlyIdle: true).ConfigureAwait(false);
     }
 
-    private static bool PhaseAllowed(Run run, AutomationFlow flow, FlowNode node, CoopSelection selection)
+    private static CoopTaskPermission CheckPhase(Run run, AutomationFlow flow, FlowNode node, CoopSelection selection)
     {
-        if (run.Access is not CoopPresenceAccess access || access.ReadRoleStatus(selection) is not { } status ||
-            status.RideIsCurrent) return false;
-        return node.Id switch
+        if (run.Access is not CoopPresenceAccess access || access.ReadRoleStatus(selection) is not { } status)
+            return CoopTaskPermission.Denied;
+        if (node.Id == CoopMainOnlinePlan.Waiting && (status.RideIsCurrent ||
+            HasCompletedHostedRide(run, flow, selection) ||
+            HasObservedFailureBranchRide(flow, selection, access) ||
+            (flow.ActionResults.TryGetValue(CoopMainOnlinePlan.Solo, out var dispatched) &&
+             dispatched.BgiRun?.RideObservedWhileWaiting == true)))
+            return CoopTaskPermission.RideTakesPriority;
+        if (status.RideIsCurrent) return CoopTaskPermission.Denied;
+        bool allowed = node.Id switch
         {
             CoopMainOnlinePlan.Solo => status.Online.Online == CoopWriteOutcome.Rejected,
             CoopMainOnlinePlan.BeforeJoin => Route(flow, DateTime.Now) == DogfoodEndingRoute.EndingA,
             CoopMainOnlinePlan.RunB => Route(flow, DateTime.Now) == DogfoodEndingRoute.EndingB,
             CoopMainOnlinePlan.RunAfterHostedRide => HasCompletedHostedRide(run, flow, selection),
+            CoopMainOnlinePlan.RunAfterHostedRideFailure => OwnedJoinCommand(flow) is { } command &&
+                access.HasFailedHostedRide(selection, flow.AccountId, command, refresh: false),
             CoopMainOnlinePlan.Waiting => Route(flow, DateTime.Now) == DogfoodEndingRoute.EndingA &&
                 status.Online.Online == CoopWriteOutcome.Confirmed &&
                 flow.ActionResults.TryGetValue(CoopMainOnlinePlan.Join, out var joined) && joined.Ok,
             _ => false,
         };
+        return allowed ? CoopTaskPermission.Allowed : CoopTaskPermission.Denied;
     }
 
     internal static async Task<FlowActionResult> JoinAsync(AutomationFlow flow, FlowNode node, string accountId,
@@ -319,6 +334,9 @@ internal static partial class CoopMainOnlineRuntime
             var host = access.Host;
             var commandId = StableCommand(flow, node, attempted.At);
             var leaseRole = access.CurrentLeaseRole(selection);
+            if (reconcileOnly && generated && flow.CoopOwnedOnlineCommand == commandId &&
+                host.GameSeats.ReadSettledHostedRide(leaseRole, commandId) is { } settled && settled.LocalAccountId == accountId && Current())
+                return ConfirmedOnline();
             var status = host.Read(leaseRole);
             bool DirectScheduleOwnsJoin() => alternatePlan && !manual && access.OwnsAlternateSchedule(selection);
             if (DirectScheduleOwnsJoin())
@@ -349,7 +367,7 @@ internal static partial class CoopMainOnlineRuntime
                         throw;
                     }
                 }
-                result = await access.JoinOnlineAsync(selection, commandId, MaySetOnline, timeout.Token).ConfigureAwait(false);
+                result = await access.JoinScheduledOnlineAsync(selection, commandId, MaySetOnline, timeout.Token).ConfigureAwait(false);
             }
             if (!Current() || timeout.IsCancellationRequested) result = CoopWriteOutcome.Unknown;
             ApplicationLog.Write("app", $"feature=coop_main_online phase=join result={result.ToString().ToLowerInvariant()}");

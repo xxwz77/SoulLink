@@ -21,3 +21,9 @@ dotnet $tool inspect 'C:\review\acme-task-status-1.0.0.zip'
 1.0.1 原生修复见 `Plugins/SoulLinkRdp/configured-targets.patch`。将补丁应用于构建出 1.0.0 CPU 位图 DLL 的 Rust 源码（原 DLL SHA-256 为 `397b2fe2b9b0ef6da9f28b26a48052a917474fb6b1601e127855940a402e4d5b`），用锁定依赖构建 `x86_64-pc-windows-gnullvm` 的 Release DLL。将同目录的 GPU、唤醒、运行库和许可证与新 CPU DLL 一起放入原生组件目录。1.0.1 发布条目的最低宿主版本填 `6.11.2`。
 
 使用 `pack-soullink-rdp <module-output-directory> <package.zip> <author-private-key.pem>` 创建作者签名包。发布条目使用模块标识 `soullink-rdp`、分类 `soullink` 和独立模块版本，并由仓库签署包散列、最低宿主版本、展示信息及作者绑定。作者私钥和仓库密钥分别管理。
+
+## BGI 任务编辑官方模块
+
+构建 `Plugins/BgiTaskEdit/SoulLink.BgiTaskEdit.Plugin.csproj`，用 `SoulLinkHostAssembly` 指向 6.16.20 或更新的桌面宿主 DLL，`BgiTaskEditModuleStage` 指向空暂存目录。暂存目录只应包含 `plugin.dll`。
+
+使用 `pack-bgi-task-edit <module-output-directory> <package.zip> <author-private-key.pem>` 创建作者签名包。命令输出供审核的 JSON，包含版本、最低宿主版本、`bgi` 分类、展示说明和作者公钥指纹。核对指纹和 ZIP 后由仓库独立签署发布条目、展示信息和作者绑定，未签署的 JSON 不能导入或上架。

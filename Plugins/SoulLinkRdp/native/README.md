@@ -1,0 +1,149 @@
+# SoulLink RDP 软件 GFX 原生补丁
+
+## 1.0.7 硬解区域复制和主层转换
+
+在 1.0.6 的 GFX 源码上应用 `gpu-nv12-regions.patch`，沿用 1.0.5 的 GFX 构建参数和位图 DLL。以下脚本从 1.0.5 开始依次应用三个补丁。仅重建 1.0.6 时使用该版本的测试文件和前两个补丁。
+
+按 16 像素向外对齐，覆盖 AVC444 v1 的完整行带。v2 辅助层分别复制编码宽度左右两侧的色度条带。范围达到纹理一半时使用整张复制。主层所有矩形均覆盖完整 2×2 块时，四个采样点共享色度，可以在写历史纹理的同时转换颜色。其余 AVC444 更新保留两阶段重建。离屏测试对比全量复制和两阶段参考路径，覆盖奇数可见尺寸、编码填充、数组切片、多个区域和跳过呈现后的补绘。
+
+## 1.0.6 硬解画面备份与重试
+
+在下文的 1.0.5 GFX 源码上依次应用 `gpu-retained-damage.patch` 和 `gpu-live-retry.patch`，使用独立的输出目录重新构建 GFX。两个位图 DLL 继续使用 1.0.5 的已验证版本。
+
+第一张成功呈现的画面完整复制。之后将所有写入矩形合并为一个外接矩形，计入 AVC444 第二阶段向左上方扩展的像素。只有实时画面成功呈现并备份后才清空变化范围。降帧、后台解码、提交失败和冻结重绘均不能提前清空。着色器仍然处理原有区域，保留同一设备上的独立冻结纹理。
+
+在显卡返回 `DXGI_ERROR_WAS_STILL_DRAWING` 时，已验证的可见完整帧在当前轮询内最多额外重试一次。重试沿用原定的 16 毫秒间隔，等待期间继续接收数据。遮挡、降帧、隐藏和未提交的修改不触发额外重试。
+
+在配置好 LLVM-MinGW 的 PowerShell 终端运行以下离屏验证。测试只创建独立纹理，不连接账号。分别核对 WARP 和本机 D3D11 设备的结果。
+
+```powershell
+$patches = Join-Path $repo 'Plugins/SoulLinkRdp/native'
+$files = 'cpp/avc444_gpu.hpp','cpp/packed_present.hpp','cpp/gpu_tab_session.inc','src/retained_gfx.rs','src/gpu_gfx.rs'
+foreach ($file in $files) {
+    $path = Join-Path "$root/gfx" $file
+    [IO.File]::WriteAllText($path, [IO.File]::ReadAllText($path).Replace("`r`n","`n"))
+}
+foreach ($patch in 'gpu-retained-damage.patch','gpu-live-retry.patch','gpu-nv12-regions.patch') {
+    git -C "$root/gfx" -c core.autocrlf=false apply "$patches/$patch"
+    if ($LASTEXITCODE) { throw $patch }
+}
+& $env:CXX_x86_64_pc_windows_gnullvm -std=c++20 -O2 "-I$root/gfx/cpp" "$patches/retained-check.cpp" -ld3d11 -ld3dcompiler -ldxgi -o "$root/retained-check.exe"
+if ($LASTEXITCODE) { throw 'D3D11 fixture build' }
+& "$root/retained-check.exe"
+if ($LASTEXITCODE) { throw 'WARP' }
+& "$root/retained-check.exe" hardware
+if ($LASTEXITCODE) { throw 'D3D11 hardware' }
+```
+
+## 1.0.5 构建和验收
+
+以 1.0.4 的三份独立原生源码为起点。仅在 GFX 工程应用 `cpu-gfx-remote-output.patch` 和 `avc420-region-conversion.patch`。三个工程的 `src/windows_abi.rs` 各引入一次同目录的 `session_disconnect.rs`。以下脚本在新的构建目录中执行，`$repo` 指向桌面仓库，`$root` 下分别是 `cpu`、`wake`、`gfx` 的源码副本。沿用下文的离线工具链和依赖。
+
+```powershell
+$patches = Join-Path $repo 'Plugins/SoulLinkRdp/native'
+foreach ($patch in 'cpu-gfx-remote-output.patch','avc420-region-conversion.patch') {
+    git -C "$root/gfx" apply "$patches/$patch"
+    if ($LASTEXITCODE) { throw $patch }
+}
+foreach ($mode in 'cpu','wake','gfx') {
+    $source = Join-Path $root $mode
+    Copy-Item -LiteralPath "$patches/session_disconnect.rs" -Destination "$source/src"
+    Add-Content -LiteralPath "$source/src/windows_abi.rs" -Encoding utf8 -Value '
+#[path="session_disconnect.rs"]
+mod session_disconnect;'
+    $env:CARGO_TARGET_DIR = Join-Path $root "build-$mode"
+    $options = @('--manifest-path',"$source/Cargo.toml",'--target','x86_64-pc-windows-gnullvm','--locked','--offline','--release')
+    if ($mode -eq 'gfx') { $options += @('--features','a3-gpu-tab') }
+    cargo build --lib @options
+    if ($LASTEXITCODE) { throw "$mode build" }
+    cargo test --lib --tests @options
+    if ($LASTEXITCODE) { throw "$mode tests" }
+}
+```
+
+位图与输入唤醒工程的 C++ 位图更新函数参数不同。每个工程必须使用独立的 Cargo 输出目录，禁止复用另一工程的静态库。核对三个 DLL 均导出 `sl_native_session_disconnect_v1`，并与对应宿主固定摘要比对。主动 Stop 在原连接线程释放输入、限时写入用户断开通知，随后释放句柄。终端错误和管道断开仅清理资源。日志中 `mcs=sent` 只表示写入成功。
+
+CPU GFX 仅在协商支持停传、核实会话和 BetterGI 空闲、没有画面需求时请求暂停。恢复前丢弃排队的旧画面，取得新提交的完整画面后才允许呈现。AVC420 仍解码完整参考图像，仅对裁剪后的更新区域转换颜色。验收包括奇数坐标、带填充的行跨度、区域越界、暂停恢复、写入超时及两个独立连接的轮换。
+
+## 早期基线
+
+`retained-cpu-gfx-a2-a3.patch` 以 SoulLink RDP 1.0.2 的完整键鼠原生源码为基线。将双列 GPU 重绘归档中的 `gpu-keyboard-native-baseline.zip` 解包到独立目录，进入解出的 `native/`，依次应用同批 `gpu-layout-repaint.patch` 和模块仓库中的 `full-input-gpu.patch`。
+
+| 基线文件 | SHA-256 |
+| --- | --- |
+| `gpu-keyboard-native-baseline.zip` | `A56845BE8BDDA4A46C24C042A19F39F60140F70F622F2024317E88F52CF45483` |
+| `gpu-layout-repaint.patch` | `5F47C4454DF7A34F86F4A8B2775A2DE31978996D2D0772F6D61E5B61AE20E017` |
+| `full-input-gpu.patch` | `5557E52796BD328EE6A6597A52FDA101C4BE0BA74EE68121BA89F06175A087D1` |
+| 1.0.2 发布 GPU DLL | `9912F590DFB5ACF146CF35B528817D9E593FB9210A353E1323BA5C84871C6915` |
+| 合并补丁 | `B7D91842266FA6FA8DE9157E2EE726789962BF8BBDEEE7D89A5FFB84C5914833` |
+| `cpu-hash-once-per-generation.patch` | `9AA252F6CFA53583059D8E100AF480C0831BAF9E3D792EF0B182178410E89781` |
+| `gpu-first-present-retry-and-region-merge.patch` | `7BD0EA8F2BB8E530692343D53D888D04508B23D7E5BB14F364110D23160FEFBC` |
+
+用离线环境重建的未修改 1.0.2 DLL 为 `C2A4B7487142397D80D7842A4B4B2883C3B66638B5584325226C164366B012BE`。合并后的 PE 校验直接与上表中的发布 DLL 比对。
+
+沿用归档里的 Rust 1.94.0、LLVM-MinGW 20261202 UCRT x64、Windows `x86_64-pc-windows-gnullvm` 标准库及离线 Cargo 依赖。`$buildRoot` 指向独立构建目录。将 LLVM-MinGW 的 `bin` 加入 `PATH`，并为目标设置 `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER`、`CC_x86_64_pc_windows_gnullvm`、`CXX_x86_64_pc_windows_gnullvm` 与 `AR_x86_64_pc_windows_gnullvm`。
+
+```powershell
+git apply --ignore-space-change "$repo/Plugins/SoulLinkRdp/full-input-gpu.patch"
+git apply --check "$repo/Plugins/SoulLinkRdp/native/retained-cpu-gfx-a2-a3.patch"
+git apply "$repo/Plugins/SoulLinkRdp/native/retained-cpu-gfx-a2-a3.patch"
+$env:CARGO_TARGET_DIR = Join-Path $buildRoot 'dev-target'
+$env:CARGO_PROFILE_DEV_DEBUG = '0'
+cargo test --lib --locked --offline --target x86_64-pc-windows-gnullvm --features a3-gpu-tab
+cargo build --lib --locked --offline --target x86_64-pc-windows-gnullvm --features a3-gpu-tab
+```
+
+用同一源码构建集成测试和发包使用的优化版。`release` 配置由原生工程的 Cargo 配置提供。
+
+```powershell
+$env:CARGO_TARGET_DIR = Join-Path $buildRoot 'release-target'
+cargo build --release --lib --locked --offline --target x86_64-pc-windows-gnullvm --features a3-gpu-tab
+$env:SOULLINK_LOCAL_MF_ADAPTER = 'cpu'
+cargo test --release --lib --tests --locked --offline --target x86_64-pc-windows-gnullvm --features a3-gpu-tab
+```
+
+将隔离产物 `soullink_official_login.dll` 复制为模块已有的 `soullink_official_login_a3_gpu.dll`。合并 DLL 保留正式版的 43 个导出和 25 个导入库，仅新增 A2 软件 GFX 入口。软件绘制复用同连接的 SLF1/BGRA 租约。输入需要当前图形代次内的已发布序号，由宿主核对实际绘制。原会话号继续使用同连接证明。
+
+- `sl_native_login_local_a2_retained_gfx_v1` 和 `sl_native_login_local_a3_retained_gfx_v1`
+- `sl_native_active_output_poll_v1` 和 `sl_native_login_session_release_v1`
+- `sl_native_retained_gfx_manual_input_policy_v1`、`sl_native_retained_gfx_manual_evidence_size_v1`（56 字节）及 `sl_native_retained_gfx_manual_evidence_v1`
+- `sl_native_local_manual_input_request_size_v1`（64 字节）及 `sl_native_local_manual_input_v1`
+- `sl_native_local_session_evidence_size_v1`（32 字节）及 `sl_native_local_session_evidence_v1`
+
+优化档通过 78 项原生单元测试和 2 项本地集成测试，覆盖 GPU 回归、真实 AVC444 软件帧、后续网络数据已排队时出帧、部分帧、Reset 后旧画面和输入授权失效，以及锁定键、小键盘、长按连发、Pause、鼠标侧键和同连接释放。软件 GFX 使用单个匹配授权尺寸的桌面表面。宿主应使用软件 GFX 的实际远程停传和输入唤醒能力。
+
+CPU 路径使用 SSSE3 直接写入宿主租约，保留不支持该指令集时的标量路径。1920×1080 的离线单项微基准每组 12 次，共 13 组，逐像素结果一致。开发档转换中位耗时从 57.871 ms 降到 22.801 ms，优化档从 2.601 ms 降到 1.623 ms。数据只覆盖颜色通道转换。
+
+| Windows x64 合并候选 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| 合并基线 `release` | 9,040,384 | `034CD57EF69EBDA73DE4FAE33B7922B8942525EA41347538E31ED690E4BCF04C` |
+| 软件哈希优化 `release` | 9,038,336 | `75FB4000BECCBC41960CC7EB83E0B69AAC75D319786EDAA18D32C865305E1557` |
+| GPU 首帧与区域合并 `release` | 9,057,280 | `0F03391776CCD36689F4D0B5AB05C86E852EEDF8FC01D54B280509339D6A183D` |
+| `dev` | 30,395,904 | `092AA9E8EF94ED0D6C1DCA9D01EE794775161C4813EEC77AFDB12957AE6EA99E` |
+
+## 1.0.4 本机账号支持
+
+在 1.0.3 最终候选源码上执行 `git apply --check "$repo/Plugins/SoulLinkRdp/native/configured-local-gfx.patch"` 和 `git apply "$repo/Plugins/SoulLinkRdp/native/configured-local-gfx.patch"`，再按下节的 Cargo 命令构建并运行测试。补丁 SHA-256 为 `1969597A957686D3C2D9324A64A0D17887177FF7ADFC38D666BB3748058B081E`。本机候选 DLL 为 9,055,232 字节，SHA-256 为 `55A957B42AD33A9136B3B0686ADF4EAF39C9A9094B7420D12DF4836F248DB0FA`。
+
+本机已配置用户沿用位图连接的本机身份和监听证书核验，在同一传输上复核授权。CPU 与 GPU 各自增加独立入口。旧版运行库和远程主机连接保留原有适用范围。
+
+## 重建最终候选
+
+应用合并补丁后，在同一 `native/` 源码根应用以下增量，并使用独立的构建目录保留基线产物。
+
+```powershell
+git apply --check "$repo/Plugins/SoulLinkRdp/native/cpu-hash-once-per-generation.patch"
+git apply "$repo/Plugins/SoulLinkRdp/native/cpu-hash-once-per-generation.patch"
+git apply --check "$repo/Plugins/SoulLinkRdp/native/gpu-first-present-retry-and-region-merge.patch"
+git apply "$repo/Plugins/SoulLinkRdp/native/gpu-first-present-retry-and-region-merge.patch"
+$env:CARGO_TARGET_DIR = Join-Path $buildRoot 'release-gpu-merge-target'
+cargo build --release --lib --locked --offline --target x86_64-pc-windows-gnullvm --features a3-gpu-tab
+$env:SOULLINK_LOCAL_MF_ADAPTER = 'cpu'
+cargo test --release --lib --tests --locked --offline --target x86_64-pc-windows-gnullvm --features a3-gpu-tab
+```
+
+最终候选保留 AVC444 协商和逐帧 `EndFrame` 提交检查。常驻软件 GFX 在每个图形代次的首个有效 AVC 提交仍进行源像素与合成像素的 SHA-256 比对，同代后续已提交帧跳过重复哈希。重置、重新映射或通道关闭后重新验收像素。诊断路径保持全量校验。
+
+用优化档对 1920×1080 的完整 RGBA 帧测量一次源像素哈希和一次逐行合成像素哈希，13 组、每组 12 次，中位耗时 9.909 ms。
+
+GPU 候选保持原有呈现模式。只重试已经完整提交的首帧，同一个 AVC 单元内按层合并矩形，不跨帧、不填补间隙。81 项原生单元测试和 2 项本地集成测试通过，包含 384 组随机逐像素对照。相对合并基线保留 44 个导出、25 个导入库和同会话输入 ABI。可用环境变量 `SOULLINK_RDP_OUTPUT_SAMPLE=1` 在可见且持续出帧时每 10 秒记录一次累计计数。

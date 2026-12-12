@@ -198,15 +198,6 @@ namespace SoulLink.Services
         private static readonly Regex RxDogfoodMora = new(
             @"(?:狗粮路线获取摩拉|收益[：:]\s*经验\s*\S+\s*[，,]\s*摩拉)\s*[:：]?\s*(?<v>\d+)", RegexOptions.Compiled);
 
-        // ── t6 硬要求二：三类拾取事件（「没拾到」也必须记录）────────────────
-        //   picked   = 交互或拾取:"物品"
-        //   no_target= 无有效结果，不交互（实测 A1 20261125 无引号格式，2680+ 次）
-        //   skipped  = 识别到"X"，不交互（物品名原话照抄，1698+ 次）
-        private static readonly Regex RxNoTarget = new(
-            @"无有效结果\s*[,，]\s*不交互", RegexOptions.Compiled);
-        private static readonly Regex RxSkipped = new(
-            @"识别到\s*""(?<item>[^""]+)""\s*[,，]\s*不交互", RegexOptions.Compiled);
-
         // 错误头：[HH:mm:ss.fff] [ERR] ... <logger/category>
         private static readonly Regex RxErrHeader = new(
             @"^\[\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?\]\s*\[ERR\]", RegexOptions.Compiled);
@@ -748,7 +739,7 @@ namespace SoulLink.Services
                     return;
                 }
                 // 陈旧 open 兜底：close Interrupted，end = 最近归因时刻
-                CloseRunLocked(run2, "Interrupted", "跨天时间断档，未正常结束",
+                CloseRunLocked(run2, "Interrupted", RunRecordStore.InferredLogGap,
                     run2.LastEventMs, srcFile, backfilled: true);
                 OpenRuns.Remove(userName);
             }
@@ -944,7 +935,7 @@ namespace SoulLink.Services
                 }
 
                 int firstEvent = events.Count;
-                var anchor = ScanAnchors(user, line, logLine.Pick, lineMs, lineStart, srcFile, events,
+                var anchor = ScanAnchors(user, line, logLine.PickEvents, lineMs, lineStart, srcFile, events,
                     source?.PickScope ?? rawChunkOffset, source == null ? lineStart : sourceOffset,
                     errors.InBlock && errors.TeaBagError, logLine.GroupEvent, logLine.InterruptionDetail, logLine.IsInterruptionSignal);
                 for (int j = firstEvent; j < events.Count; j++) events[j].TsMs = lineMs;
@@ -984,7 +975,7 @@ namespace SoulLink.Services
         }
 
         /// <summary>单行锚点匹配（除 ERR 块外全部边界事件）。</summary>
-        private static string ScanAnchors(string user, string line, Match pick, long lineMs, int lineStart,
+        private static string ScanAnchors(string user, string line, IReadOnlyList<BgiPickEvent> picks, long lineMs, int lineStart,
             string srcFile, List<Ev> events, long chunkOffset, long pickLine, bool teaBagError,
             BgiGroupEvent? groupEvent, string? interruptionDetail, bool interruptionSignal)
         {
@@ -1217,36 +1208,13 @@ namespace SoulLink.Services
                 events.Add(new Ev { Pos = lineStart, Apply = () => TouchRun(user, lineMs) });
             }
 
-            // ★ t6 硬要求二：三类拾取事件全投递（picked/no_target/skipped）。
-            //   picked 语义不变（=原 BgiLogParser.Pick）；no_target/skipped 原 100% 丢弃，现在必须记录。
-            for (Match m = Tag(pick, "picked"); m.Success; m = m.NextMatch())
+            foreach (var pick in picks)
             {
-                string item = m.Groups["item"].Value.Trim();
-                if (item.Length == 0) continue;   // 空 capture 无物品字段；原文仍已由 raw_event 保留
-                int matchOffset = m.Index;
+                AddTag(pick.Kind);
                 events.Add(new Ev
                 {
-                    Pos = lineStart + m.Index,
-                    Apply = () => AccumPick(user, item, lineMs, "picked", pickLine, matchOffset, srcFile, chunkOffset),
-                });
-            }
-            for (Match m = Tag(RxNoTarget.Match(line), "no_target"); m.Success; m = m.NextMatch())
-            {
-                int matchOffset = m.Index;
-                events.Add(new Ev
-                {
-                    Pos = lineStart + m.Index,
-                    Apply = () => AccumPick(user, "无有效结果", lineMs, "no_target", pickLine, matchOffset, srcFile, chunkOffset),
-                });
-            }
-            for (Match m = Tag(RxSkipped.Match(line), "skipped"); m.Success; m = m.NextMatch())
-            {
-                string item = m.Groups["item"].Value.Trim();
-                int matchOffset = m.Index;
-                events.Add(new Ev
-                {
-                    Pos = lineStart + m.Index,
-                    Apply = () => AccumPick(user, item, lineMs, "skipped", pickLine, matchOffset, srcFile, chunkOffset),
+                    Pos = lineStart + pick.Position,
+                    Apply = () => AccumPick(user, pick.Item, lineMs, pick.Kind, pickLine, pick.Position, srcFile, chunkOffset),
                 });
             }
             for (Match m = Tag(BgiLogParser.Exp.Match(line), "exp"); m.Success; m = m.NextMatch())
@@ -1713,6 +1681,50 @@ namespace SoulLink.Services
         }
 
         /// <summary>关 run：先 Interrupted 关掉仍开着的路线，再投 CloseRun。</summary>
+        // Called for an exact, verified guest run on the store's writer. Reuse the normal close
+        // path, including its counters. A recovered receipt must not replay live notifications.
+        internal static RunRecordStore.IngestBatch? CaptureGuestCompletion(RunRecord row, long end,
+            string detail, string checkpoint, bool recovered)
+        {
+            lock (StateLock)
+            {
+                LiveState.OpenRuns.TryGetValue(row.Account, out var run);
+                if (run?.RunId != row.RunId)
+                {
+                    if (checkpoint.Length == 0) return null;
+                    try { run = JsonSerializer.Deserialize<DurableIngestState>(checkpoint, IngestJson)?.Run; }
+                    catch (JsonException) { return null; }
+                }
+                if (run == null || run.RunId != row.RunId || run.Account != row.Account ||
+                    run.StartAtMs != row.StartAtMs || run.Group != row.GroupName) return null;
+                using var history = recovered ? EnterBackfillMode() : null;
+                var route = run.Route;
+                try
+                {
+                    return RunRecordStore.CaptureIngest(() =>
+                    {
+                        if (route is { HasFailure: true })
+                        {
+                            CloseRouteLocked(run, route, "Failed", end, 0);
+                            run.Route = null;
+                        }
+                        CloseRunLocked(run, "Finished", detail, end, run.SrcFileStart, recovered);
+                    });
+                }
+                finally { run.Route = route; }
+            }
+        }
+
+        internal static void ForgetGuestCompletion(string account, string runId)
+        {
+            lock (StateLock)
+            {
+                foreach (var state in new[] { LiveState, HistoryState })
+                    if (state.OpenRuns.TryGetValue(account, out var current) && current.RunId == runId)
+                        state.OpenRuns.Remove(account);
+            }
+        }
+
         private static void CloseRunLocked(OpenRun run, string state, string detail, long endMs,
             string srcFile, bool backfilled, bool daySplit = false)
         {

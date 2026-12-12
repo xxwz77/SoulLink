@@ -27,8 +27,10 @@ public static partial class WebServer
             // A target must have one unambiguous account and at most one explicit region.
             int accounts = 0;
             int regions = 0;
+            HashSet<string> fields = new(StringComparer.OrdinalIgnoreCase);
             foreach (var field in body.RootElement.EnumerateObject())
             {
+                if (!fields.Add(field.Name)) return false;
                 if (field.Name.Equals("account", StringComparison.OrdinalIgnoreCase) ||
                     field.Name.Equals("user", StringComparison.OrdinalIgnoreCase))
                 {
@@ -128,10 +130,35 @@ public static partial class WebServer
     }
 
     private static async Task RunMiyousheSignAsync(HttpListenerContext ctx, string account, string region,
-        bool background, CancellationToken moduleActivity)
+        MiyousheApiRequest request, CancellationToken moduleActivity)
     {
-        var batch = MiyousheBatchService.QueueManual(account, region, moduleActivity);
-        if (background)
+        var settings = await MiyousheSignPreferences.AccessAsync(account, region, null, moduleActivity).ConfigureAwait(false);
+        var selected = settings.EnabledIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (request.loginRevision != null && request.loginRevision != settings.LoginRevision)
+        {
+            await WriteJson(ctx, new { ok = false, code = "sign_confirmation_changed", error = "登录账号已变化，请刷新并重新确认" }, 409);
+            return;
+        }
+        if ((request.signProjects != null && !selected.SetEquals(request.signProjects)) ||
+            (request.forumId != null && request.forumId != settings.ForumId))
+        {
+            await WriteJson(ctx, new { ok = false, code = "sign_confirmation_changed", error = "签到项目或讨论区已变更，请刷新并重新确认" }, 409);
+            return;
+        }
+        if (settings.Projects.Any(p => p.Enabled && p.Community) &&
+            (request.signProjects == null || request.forumId == null || string.IsNullOrWhiteSpace(request.loginRevision) ||
+             selected.Contains("like@cn") && request.confirmLike != true))
+        {
+            await WriteJson(ctx, new { ok = false, code = "sign_confirmation_changed", error = "请登录后使用新版客户端确认酒馆项目和讨论区，点赞需单独确认" }, 409);
+            return;
+        }
+        var batch = MiyousheBatchService.QueueManual(account, region, moduleActivity, settings);
+        if (batch == null)
+        {
+            await WriteJson(ctx, new { ok = false, error = "该账号已有其他签到项目正在执行，请等待上一批结束" }, 409);
+            return;
+        }
+        if (request.background == true)
         {
             await WriteJson(ctx, new { ok = true, accepted = true, batchId = batch.Id }).ConfigureAwait(false);
             return;

@@ -61,8 +61,9 @@ namespace SoulLink.Views
 
         internal static bool TargetsOwner(ActionItem action, Account account, AppConfig config)
             => QuickActionPlan.IncludesTarget(action, account.Id) ||
-                account.Id == QuickActionPlan.PrimaryId && QuickActionPlan.Targets(action).Any(id =>
-                    config.Accounts.Any(saved => saved.Id == id && AccountScope.IsPrimaryUser(saved, config)));
+                QuickActionPlan.ConfiguredPrimaryAccount(config) is { } primary &&
+                (account.Id == QuickActionPlan.PrimaryId && QuickActionPlan.IncludesTarget(action, primary.Id) ||
+                 account.Id == primary.Id && QuickActionPlan.IncludesTarget(action, QuickActionPlan.PrimaryId));
 
         public ActionEditorWindow(ActionItem? existing, AppConfig cfg) : this(existing, cfg, null)
         {
@@ -114,7 +115,9 @@ namespace SoulLink.Views
         public void PresetAccount(string userName)
         {
             _localSessionPreset = SessionService.BareName(userName);
-            UserBox.Text = AccountScope.IsPrimaryUser(userName, _cfg) ? PrimaryLabel : userName;
+            bool primary = AccountScope.IsPrimaryUser(userName, _cfg);
+            if (primary) _targetAccountId = QuickActionPlan.ConfiguredPrimaryAccount(_cfg)?.Id ?? QuickActionPlan.PrimaryId;
+            UserBox.Text = primary ? PrimaryLabel : userName;
             NameBox.Focus();
         }
 
@@ -175,8 +178,8 @@ namespace SoulLink.Views
             {
                 Id = previous.Values.Id,
                 Name = BuildAutoName("").Trim(),
-                AccountId = paired ? target!.Id : AccountScope.IsPrimaryUser(user, _cfg) || user == PrimaryLabel
-                    ? QuickActionPlan.PrimaryId : target?.Id ?? "",
+                AccountId = target?.Id ?? (AccountScope.IsPrimaryUser(user, _cfg) || user == PrimaryLabel
+                    ? QuickActionPlan.PrimaryId : ""),
                 ExePath = local ? ActionService.ResolveProgramPath(path) : path,
                 Arguments = BuildArguments(),
                 WorkingDirectory = local && CurrentKind != ActionKind.Close && mode == BgiQueueMode.Off && workingDirectory.Length > 0
@@ -309,15 +312,23 @@ namespace SoulLink.Views
 
         private Account? MatchAccount(string user)
         {
-            if (user.Trim() == PrimaryLabel)
-                return _accounts.FirstOrDefault(account => account.Id == _targetAccountId &&
-                    AccountScope.IsLanAgentPaired(account) && account.UserName == PrimaryLabel);
-            string bare = SessionService.BareName(user.Trim());
+            user = user.Trim();
+            var selected = _accounts.FirstOrDefault(account => account.Id == _targetAccountId);
+            if (user == PrimaryLabel)
+            {
+                if (selected?.UserName == PrimaryLabel || selected != null && AccountScope.IsPrimaryUser(selected, _cfg))
+                    return selected;
+                return _targetAccountId == QuickActionPlan.PrimaryId ? null : QuickActionPlan.ConfiguredPrimaryAccount(_cfg);
+            }
+            string bare = SessionService.BareName(user);
             if (bare.Length == 0) return null;
+            if (selected != null && string.Equals(SessionService.BareName(selected.UserName), bare, StringComparison.OrdinalIgnoreCase))
+                return selected;
+            if (AccountScope.IsPrimaryUser(user, _cfg) && !user.Contains('\\'))
+                return QuickActionPlan.ConfiguredPrimaryAccount(_cfg);
             var accounts = _accounts.Where(account =>
                 string.Equals(SessionService.BareName(account.UserName), bare, StringComparison.OrdinalIgnoreCase)).ToArray();
-            return accounts.FirstOrDefault(account => account.Id == _targetAccountId)
-                ?? accounts.FirstOrDefault(account => !AccountScope.IsLanAgentPaired(account))
+            return accounts.FirstOrDefault(account => !AccountScope.IsLanAgentPaired(account))
                 ?? (accounts.Length == 1 && !AccountScope.IsPrimaryUser(user, _cfg) && !IsLocalSessionPreset(user) ? accounts[0] : null);
         }
 
@@ -348,7 +359,9 @@ namespace SoulLink.Views
         private void UserDrop_Click(object sender, RoutedEventArgs e)
         {
             UserPopupList.Children.Clear();
-            UserPopupList.Children.Add(BuildAccountRow(QuickActionPlan.PrimaryId, PrimaryLabel, PrimaryLabel));
+            var primary = QuickActionPlan.ConfiguredPrimaryAccount(_cfg);
+            UserPopupList.Children.Add(BuildAccountRow(primary?.Id ?? QuickActionPlan.PrimaryId, PrimaryLabel,
+                primary == null ? PrimaryLabel : $"{primary.Caption} · {primary.UserName}"));
             foreach (var account in _accounts.Where(account => !AccountScope.IsPrimaryUser(account, _cfg)))
                 UserPopupList.Children.Add(BuildAccountRow(account.Id, account.UserName,
                     (string.IsNullOrWhiteSpace(account.DisplayName) ? account.UserName : $"{account.DisplayName} · {account.UserName}")

@@ -10,7 +10,12 @@ internal sealed partial class A3PinnedNativeBundle
 {
     private const string A3GpuDll = "soullink_official_login_a3_gpu.dll";
     internal static bool HasStagedGpu(string root)=>System.IO.File.Exists(System.IO.Path.Combine(root,A3GpuDll));
-    internal const string A3GpuHash = "9912F590DFB5ACF146CF35B528817D9E593FB9210A353E1323BA5C84871C6915";
+    internal const string A3GpuHash = "6ECC40112EBBF14A67484A02EE3F03AD98C854A1623CD2D921D153EA7D70E131";
+    internal const string A3GpuV6Hash = "6B7A61E9A1DA515E3ADAC7A320BCE270AB1A52B605E431FF617A62E246ED751D";
+    internal const string A3GpuV5Hash = "02D16A9BDCC402CFA2F8006CA5E58475B77A80C12517F73C3CEA9A7FFEAC003A";
+    internal const string A3GpuV4Hash = "55A957B42AD33A9136B3B0686ADF4EAF39C9A9094B7420D12DF4836F248DB0FA";
+    internal const string A3GpuV3Hash = "0F03391776CCD36689F4D0B5AB05C86E852EEDF8FC01D54B280509339D6A183D";
+    internal const string A3GpuV2Hash = "9912F590DFB5ACF146CF35B528817D9E593FB9210A353E1323BA5C84871C6915";
     internal const string A3GpuV1Hash = "AC7C5B814F958F9AB004A5939FA6AAFE1B5F5442817957D6EB90221FD2861C44";
     private const string A3GpuStart = "sl_native_login_local_a3_gpu_gfx_v1";
     private const string A2GpuStart = "sl_native_login_local_a2_gpu_gfx_v1";
@@ -46,12 +51,31 @@ internal sealed partial class A3PinnedNativeBundle
     private delegate uint ReadGpuManual(nint session, out GpuManualReadout reply);
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct GpuManualReadout
+    internal struct GpuManualReadout
     {
         public uint Size, Status;
         public ulong Transport, ShareEpoch;
         public uint Share, Reserved;
         public ulong Generation, Floor, Published;
+    }
+
+    private bool _integratedGraphics;
+
+    internal static A3PinnedNativeBundle? OpenCpuGfx(string root, EnduranceSlot slot)
+    {
+        var bundle = OpenRetainedGpu(root, slot);
+        if (bundle == null) return null;
+        if (bundle._integratedGraphics && bundle.TryLoadWindowsSessionHint() != null &&
+            bundle.Has(slot==EnduranceSlot.A2 ? "sl_native_login_local_a2_retained_gfx_v1" : "sl_native_login_local_a3_retained_gfx_v1"))
+            return bundle;
+        bundle.Dispose();
+        return null;
+    }
+
+    internal Func<GpuManualReadout> BindCpuGfxProof(nint session)
+    {
+        var read = Get<ReadGpuManual>(GpuManualEvidence);
+        return () => read(session, out var proof) == 0 ? proof : default;
     }
 
     internal static A3PinnedNativeBundle? OpenRetainedGpu(string root,EnduranceSlot slot)
@@ -72,7 +96,9 @@ internal sealed partial class A3PinnedNativeBundle
     {
         uint role = ExactRole(exact);
         if (role == 0 || hwnd == 0 || (adapterLow==0 && adapterHigh==0) || offer is not (1 or 2)) return default;
-        var start = Get<StartGpu>(role == 2 ? A2GpuStart : A3GpuStart);
+        var export = role switch { 2 => A2GpuStart, 3 => A3GpuStart, 4 => "sl_native_login_local_configured_gpu_gfx_v1", _ => "" };
+        if (export.Length == 0 || !Has(export)) return default;
+        var start = Get<StartGpu>(export);
         var result = ProbeExactDeferred<StartReply>(exact, requested, evidence, socket, gate, current, token, role,
             (ref StartRequest input, ref DeferredRequest authorization) =>
             {

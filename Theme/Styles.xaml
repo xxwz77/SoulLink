@@ -74,8 +74,13 @@
     <SolidColorBrush x:Key="AmberBrush" Color="#FFFFC46B" />
     <SolidColorBrush x:Key="RoseBrush" Color="#FFFF6B8B" />
     <SolidColorBrush x:Key="MagentaBrush" Color="#FFFF5FD2" />
+    <SolidColorBrush x:Key="LogDebugBrush" Color="#FFC6B6FF" />
+    <SolidColorBrush x:Key="LogInfoBrush" Color="#FF8BD2FF" />
+    <SolidColorBrush x:Key="LogStartBrush" Color="#FF68E6E4" />
     <SolidColorBrush x:Key="DesktopAccent" Color="#FF72E9CB" />
     <SolidColorBrush x:Key="DesktopChrome" Color="#FF0C1B20" />
+    <SolidColorBrush x:Key="DesktopBackdropWash" Color="Transparent" />
+    <SolidColorBrush x:Key="DesktopGlassEdge" Color="#6FFFFFFF" />
     <SolidColorBrush x:Key="DesktopPanel" Color="#D615292E" />
     <SolidColorBrush x:Key="OverviewAccountsCard" Color="#D615292E" />
     <SolidColorBrush x:Key="OverviewActionsCard" Color="#D615292E" />
@@ -86,18 +91,58 @@
     <SolidColorBrush x:Key="DesktopSelection" Color="#3072E9CB" />
     <PopupAnimation x:Key="DesktopPopupAnimation">Fade</PopupAnimation>
 
+    <Style x:Key="GlassSectionIcon" TargetType="Path">
+        <Setter Property="Data" Value="{DynamicResource ThemeGlyph}" />
+        <Setter Property="Stroke" Value="{DynamicResource DesktopAccent}" />
+        <Setter Property="Width" Value="17" />
+        <Setter Property="Height" Value="17" />
+        <Setter Property="Margin" Value="0,0,8,0" />
+        <Setter Property="Stretch" Value="Uniform" />
+        <Setter Property="StrokeThickness" Value="1.45" />
+        <Setter Property="StrokeLineJoin" Value="Round" />
+        <Setter Property="StrokeStartLineCap" Value="Round" />
+        <Setter Property="StrokeEndLineCap" Value="Round" />
+        <Setter Property="IsHitTestVisible" Value="False" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+
+    <Style TargetType="DatePicker">
+        <Setter Property="Background" Value="{DynamicResource GlassControlFill}" />
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="DatePicker">
+                    <Grid x:Name="PART_Root">
+                        <Border CornerRadius="16" BorderBrush="{DynamicResource DesktopGlassEdge}" BorderThickness="1"
+                                Background="{TemplateBinding Background}" Padding="4,1,8,1">
+                            <DockPanel>
+                                <Button x:Name="PART_Button" Style="{DynamicResource GhostButton}" ToolTip="打开日历"
+                                        Background="Transparent" BorderThickness="0" Padding="6,4" Focusable="False">
+                                    <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE787;" />
+                                </Button>
+                                <DatePickerTextBox x:Name="PART_TextBox" Foreground="{TemplateBinding Foreground}" Background="Transparent"
+                                                   BorderThickness="0" VerticalContentAlignment="Center" Padding="2" />
+                            </DockPanel>
+                        </Border>
+                        <Popup x:Name="PART_Popup" Placement="Bottom" AllowsTransparency="True" StaysOpen="False" />
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <Style x:Key="DesktopCard" TargetType="Border">
         <Setter Property="Background" Value="{DynamicResource DesktopPanel}" />
-        <Setter Property="BorderBrush" Value="{DynamicResource StrokeMid}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource DesktopGlassEdge}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="{DynamicResource DesktopCardRadius}" />
         <Setter Property="Padding" Value="14" />
     </Style>
 
     <Style x:Key="DesktopButton" TargetType="Button">
-        <Setter Property="Foreground" Value="{DynamicResource DesktopAccent}" />
-        <Setter Property="Background" Value="Transparent" />
-        <Setter Property="BorderBrush" Value="{DynamicResource DesktopAccent}" />
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+        <Setter Property="Background" Value="{DynamicResource GlassControlFill}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource DesktopGlassEdge}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="Padding" Value="14,6" />
         <Setter Property="FontSize" Value="13" />
@@ -107,13 +152,16 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="Plate" CornerRadius="5" Background="{TemplateBinding Background}"
+                    <Border x:Name="Plate" CornerRadius="{DynamicResource GlassControlRadius}" Background="{TemplateBinding Background}"
                             BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
                             Padding="{TemplateBinding Padding}">
                         <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                           VerticalAlignment="{TemplateBinding VerticalContentAlignment}" RecognizesAccessKey="True" />
                     </Border>
                     <ControlTemplate.Triggers>
+                        <Trigger Property="Tag" Value="glass-rollup">
+                            <Setter TargetName="Plate" Property="CornerRadius" Value="{DynamicResource DesktopCardRadius}" />
+                        </Trigger>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="Plate" Property="Background" Value="{DynamicResource HoverFill}" />
                         </Trigger>
@@ -132,6 +180,27 @@
     <Style x:Key="DesktopLink" TargetType="Button" BasedOn="{StaticResource DesktopButton}">
         <Setter Property="BorderThickness" Value="0" />
         <Setter Property="Padding" Value="7,5" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Foreground" Value="{DynamicResource DesktopAccent}" />
+    </Style>
+
+    <Style x:Key="GlassDayPicker" TargetType="DatePicker">
+        <Setter Property="Template">
+            <Setter.Value>
+                            <ControlTemplate TargetType="DatePicker">
+                                <Grid x:Name="PART_Root">
+                                    <Button x:Name="PART_Button" Style="{StaticResource DesktopButton}"
+                                            ToolTip="选择日期" Padding="12,5" BorderThickness="1" FontWeight="Normal" FontSize="12.5" MinHeight="32">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE787;" Margin="1,0,8,0" VerticalAlignment="Center" />
+                                            <TextBlock Margin="0,0,2,0" VerticalAlignment="Center" Text="{Binding SelectedDate, RelativeSource={RelativeSource TemplatedParent}, StringFormat={}{0:yyyy 年 M 月 d 日}}" />
+                                        </StackPanel>
+                                    </Button>
+                                    <Popup x:Name="PART_Popup" Placement="Bottom" AllowsTransparency="True" StaysOpen="False" />
+                                </Grid>
+                            </ControlTemplate>
+            </Setter.Value>
+        </Setter>
     </Style>
 
     <Style x:Key="DesktopChoice" TargetType="RadioButton">
@@ -144,7 +213,7 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="RadioButton">
-                    <Border x:Name="Plate" CornerRadius="5" Background="{TemplateBinding Background}"
+                    <Border x:Name="Plate" CornerRadius="{DynamicResource GlassControlRadius}" Background="{TemplateBinding Background}"
                             BorderBrush="{DynamicResource StrokeMid}" BorderThickness="1"
                             Padding="{TemplateBinding Padding}">
                         <ContentPresenter VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
@@ -207,7 +276,7 @@
     <Style TargetType="TabItem">
         <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
         <Setter Property="Background" Value="Transparent" />
-        <Setter Property="BorderBrush" Value="{DynamicResource StrokeMid}" />
+        <Setter Property="BorderBrush" Value="Transparent" />
         <Setter Property="FocusVisualStyle" Value="{StaticResource TabKeyboardFocusVisual}" />
         <Setter Property="Padding" Value="12,7" />
         <Setter Property="Cursor" Value="Hand" />
@@ -216,7 +285,7 @@
                 <ControlTemplate TargetType="TabItem">
                     <!-- TabPanel excludes TabItem margins when it allocates the header's slot. -->
                     <Grid>
-                        <Border x:Name="Plate" Margin="0,0,6,3" CornerRadius="7" BorderThickness="1"
+                        <Border x:Name="Plate" Margin="0,0,6,3" CornerRadius="{DynamicResource GlassControlRadius}" BorderThickness="1"
                                 BorderBrush="{TemplateBinding BorderBrush}" Background="{TemplateBinding Background}"
                                 Padding="{TemplateBinding Padding}">
                             <ContentPresenter ContentSource="Header" RecognizesAccessKey="True"
@@ -230,7 +299,7 @@
                         </Trigger>
                         <Trigger Property="IsSelected" Value="True">
                             <Setter TargetName="Plate" Property="Background" Value="{DynamicResource DesktopSelection}" />
-                            <Setter TargetName="Plate" Property="BorderBrush" Value="{DynamicResource DesktopAccent}" />
+                            <Setter TargetName="Plate" Property="BorderBrush" Value="{DynamicResource DesktopGlassEdge}" />
                             <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
                             <Setter Property="FontWeight" Value="SemiBold" />
                         </Trigger>
@@ -364,9 +433,9 @@
     <!-- ════════════ 玻璃卡片 ════════════ -->
     <Style x:Key="GlassCard" TargetType="Border">
         <Setter Property="Background" Value="{DynamicResource GlassFill}" />
-        <Setter Property="BorderBrush" Value="{DynamicResource GlassStroke}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource DesktopGlassEdge}" />
         <Setter Property="BorderThickness" Value="1" />
-        <Setter Property="CornerRadius" Value="18" />
+        <Setter Property="CornerRadius" Value="{DynamicResource DesktopCardRadius}" />
         <!-- ★ 实验标记：SOULLINK_NO_EFFECT=1 时由 ThemeManager 清空该效果（见 ThemeManager.ApplyExperimentSwitches） -->
         <Setter Property="Effect" Value="{DynamicResource CardShadow}" />
         <Setter Property="SnapsToDevicePixels" Value="True" />
@@ -374,7 +443,7 @@
 
     <Style x:Key="GlassCardStrong" TargetType="Border" BasedOn="{StaticResource GlassCard}">
         <Setter Property="Background" Value="{DynamicResource GlassFillStrong}" />
-        <Setter Property="CornerRadius" Value="20" />
+        <Setter Property="CornerRadius" Value="{DynamicResource DesktopCardRadius}" />
     </Style>
 
     <!-- 侧栏 / 浮层专用：比 GlassCardStrong 更实，避免透出底下画面干扰阅读 -->
@@ -382,7 +451,7 @@
         <Setter Property="Background" Value="{DynamicResource NavBackground}" />
         <Setter Property="BorderBrush" Value="{DynamicResource StrokeMid}" />
         <Setter Property="BorderThickness" Value="1" />
-        <Setter Property="CornerRadius" Value="14" />
+        <Setter Property="CornerRadius" Value="{DynamicResource DesktopCardRadius}" />
         <Setter Property="SnapsToDevicePixels" Value="True" />
     </Style>
 
@@ -390,7 +459,7 @@
         <Setter Property="Background" Value="{DynamicResource PanelBackground}" />
         <Setter Property="BorderBrush" Value="{DynamicResource StrokeSoft}" />
         <Setter Property="BorderThickness" Value="1" />
-        <Setter Property="CornerRadius" Value="14" />
+        <Setter Property="CornerRadius" Value="{DynamicResource DesktopCardRadius}" />
     </Style>
 
     <!-- ════════════ 滚动条 ════════════ -->
@@ -626,8 +695,8 @@
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
         <Setter Property="FontSize" Value="12.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
-        <Setter Property="Background" Value="{DynamicResource ButtonBackground}" />
-        <Setter Property="BorderBrush" Value="{DynamicResource ButtonBorder}" />
+        <Setter Property="Background" Value="{DynamicResource GlassControlFill}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource DesktopGlassEdge}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="Padding" Value="14,8" />
         <Setter Property="Cursor" Value="Hand" />
@@ -636,9 +705,9 @@
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
                     <Grid>
-                        <Border x:Name="Bg" CornerRadius="10" Background="{TemplateBinding Background}"
+                        <Border x:Name="Bg" CornerRadius="{DynamicResource GlassControlRadius}" Background="{TemplateBinding Background}"
                                 BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" />
-                        <Border x:Name="Glow" CornerRadius="10" BorderThickness="1" BorderBrush="{DynamicResource CyanBrush}"
+                        <Border x:Name="Glow" CornerRadius="{DynamicResource GlassControlRadius}" BorderThickness="1" BorderBrush="{DynamicResource CyanBrush}"
                                 Opacity="0" />
                         <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="Center"
                                           VerticalAlignment="Center" RecognizesAccessKey="True" />
@@ -1297,14 +1366,14 @@
     <Style TargetType="ContextMenu">
         <Setter Property="Background" Value="{DynamicResource PopupBackground}" />
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
-        <Setter Property="BorderBrush" Value="{DynamicResource StrokeMid}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource DesktopGlassEdge}" />
         <Setter Property="BorderThickness" Value="1" />
-        <Setter Property="Padding" Value="4" />
+        <Setter Property="Padding" Value="7" />
         <Setter Property="HasDropShadow" Value="False" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ContextMenu">
-                    <Border CornerRadius="10" Background="{TemplateBinding Background}"
+                    <Border CornerRadius="16" Background="{TemplateBinding Background}"
                             BorderBrush="{TemplateBinding BorderBrush}"
                             BorderThickness="{TemplateBinding BorderThickness}"
                             Padding="{TemplateBinding Padding}">

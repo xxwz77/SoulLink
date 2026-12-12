@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using SoulLink.Models;
 
 namespace SoulLink.Services;
 
@@ -14,6 +15,15 @@ public static partial class QuickActionPlan
 
     internal static bool MatchesCurrentPrimarySession(int sessionId, string ownerSid)
         => ResolveCurrentPrimarySession() is { } primary && primary.Id == sessionId && primary.OwnerSid == ownerSid;
+
+    internal static bool CanUseCurrentPrimarySession(Account account, PrimarySession session)
+    {
+        string user = account.UserName.Trim();
+        if (!string.Equals(SessionService.BareName(user), session.UserName, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        return !user.Contains('\\') || RdpSessionOperation.ResolveOwner(user) == session.OwnerSid;
+    }
 
     internal static bool MatchesSessionOwner(int sessionId, string ownerSid)
     {

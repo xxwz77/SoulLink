@@ -14,7 +14,7 @@ internal sealed record BgiJsManifest(string Name, string Version, string Descrip
 
 internal static class BgiJsArchive
 {
-    internal const int MaxArchiveBytes = 32 * 1024 * 1024;
+    internal const int MaxArchiveBytes = 64 * 1024 * 1024;
     private const int MaxExtractedBytes = 128 * 1024 * 1024;
     private const int MaxManifestBytes = 64 * 1024;
     private const int MaxEntries = 4096;
@@ -77,11 +77,11 @@ internal static class BgiJsArchive
                     total += length;
                     using (var destination = archive.CreateEntry(relative, CompressionLevel.Fastest).Open())
                         Copy(source, destination, length, cancellationToken);
-                    if (output.Length > MaxArchiveBytes) throw new InvalidDataException("脚本 ZIP 不能超过 32 MB。");
+                    if (output.Length > MaxArchiveBytes) throw new InvalidDataException("脚本 ZIP 不能超过 64 MB。");
                 }
             }
         }
-        if (output.Length > MaxArchiveBytes) throw new InvalidDataException("脚本 ZIP 不能超过 32 MB。");
+        if (output.Length > MaxArchiveBytes) throw new InvalidDataException("脚本 ZIP 不能超过 64 MB。");
     }
 
     internal static void CheckPath(FileSystemInfo path)
@@ -96,7 +96,7 @@ internal static class BgiJsArchive
     private static BgiJsManifest Read(Stream zip, string? destination, CancellationToken cancellationToken)
     {
         if (!zip.CanSeek || zip.Length is <= 0 or > MaxArchiveBytes)
-            throw new InvalidDataException("脚本必须是 32 MB 以内的 ZIP 文件。");
+            throw new InvalidDataException("脚本必须是 64 MB 以内的 ZIP 文件。");
         zip.Position = 0;
         using var archive = new ZipArchive(zip, ZipArchiveMode.Read, leaveOpen: true);
         if (archive.Entries.Count is <= 0 or > MaxEntries)

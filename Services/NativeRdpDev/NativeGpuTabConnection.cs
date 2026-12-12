@@ -1,128 +1,13 @@
 #if NATIVE_A3_RETAINED_GPU
 using System;
-using System.Collections.Generic;
-using System.Linq;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
-using Vortice.DXGI;
 
 namespace SoulLink.Services;
-
-internal readonly record struct NativeGpuAdapter(string Name,uint Low,int High,string HardwareId,bool Intel,bool HasOutput,
-    bool SinglePciDevice=false)
-{
-    internal string NodeLabel=>$"{unchecked((uint)High):X8}-{Low:X8}";
-    internal string SettingKey=>$"{HardwareId}:{NodeLabel}";
-    internal string PreferenceKey=>SinglePciDevice?HardwareId:SettingKey;
-
-    internal static NativeGpuAdapter? Resolve(A3TabGraphicsDiagnostic.GpuChoice choice)
-        => Resolve(choice,Enumerate());
-
-    internal static NativeGpuAdapter? Resolve(A3TabGraphicsDiagnostic.GpuChoice choice,IReadOnlyList<NativeGpuAdapter> available)
-    {
-        if(choice.SavedDevice==A3TabGraphicsDiagnostic.AutomaticDevice)
-            return FindSingle(available.Where(adapter=>adapter.HasOutput)) ??
-                FindSingle(available.Where(adapter=>!adapter.Intel)) ?? FindSingle(available.Where(adapter=>adapter.Intel));
-        var found=available.Where(adapter=>adapter.Intel==choice.Intel).ToArray();
-        if(choice.Exact is {} exact)
-            return FindSingle(found.Where(adapter=>adapter.Low==exact.Low && adapter.High==exact.High));
-        if(choice.SavedDevice is {} saved)
-        {
-            if(FindSingle(found.Where(adapter=>adapter.SettingKey==saved)) is {} live)return live;
-            int end=saved.IndexOf(':');
-            string hardware=end>=0?saved[..end]:saved;
-            found=found.Where(adapter=>adapter.HardwareId==hardware).ToArray();
-            if(found.Length>1 && found.All(adapter=>adapter.SinglePciDevice))
-                return FindSingle(found.Where(adapter=>adapter.HasOutput)) ??
-                    found.OrderBy(adapter=>adapter.High).ThenBy(adapter=>adapter.Low).First();
-            if(found is [var sameHardware])return sameHardware;
-            return null;
-        }
-        if(found is [var only])return only;
-        if(FindSingle(found.Where(adapter=>adapter.HasOutput)) is {} display)return display;
-        if(found.Length>1)
-            ApplicationLog.Write("rdp-native-startup","gfx_gpu stage=adapter-ambiguous luids="+
-                string.Join(',',found.Select(adapter=>$"{unchecked((uint)adapter.High):X8}-{adapter.Low:X8}")));
-        return null;
-    }
-
-    private static NativeGpuAdapter? FindSingle(IEnumerable<NativeGpuAdapter> adapters)=>
-        adapters.Take(2).ToArray() is [var single]?single:null;
-
-    internal static IReadOnlyList<NativeGpuAdapter> Enumerate()
-    {
-        try{return ReadAdapters();}
-        catch(Exception error)
-        {
-            ApplicationLog.Write("rdp-native-startup",$"gfx_gpu stage=adapters-unavailable error={error.GetType().Name}");
-            return [];
-        }
-    }
-
-    private static IReadOnlyList<NativeGpuAdapter> ReadAdapters()
-    {
-        using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
-        var found = new List<NativeGpuAdapter>();
-        for (uint index = 0; factory.EnumAdapters1(index, out var item).Success && item != null; ++index)
-        {
-            using (item)
-            {
-                var adapter = item.Description1;
-                bool intel=adapter.VendorId==0x8086;
-                bool matches=intel || adapter.VendorId == 0x10DE &&
-                    adapter.Description.Contains("RTX", StringComparison.OrdinalIgnoreCase);
-                if (!matches || adapter.Flags.HasFlag(AdapterFlags.Software)) continue;
-                var luid = adapter.Luid;
-                if(luid.LowPart==0 && luid.HighPart==0)continue;
-                bool hasOutput=false;
-                for(uint outputIndex=0;item.EnumOutputs(outputIndex,out var output).Success && output!=null;outputIndex++)
-                {
-                    using(output)
-                        if(output.Description.AttachedToDesktop)hasOutput=true;
-                    if(hasOutput)break;
-                }
-                string hardware=$"{adapter.VendorId:X4}-{adapter.DeviceId:X8}-{adapter.SubsystemId:X8}-{adapter.Revision:X8}";
-                found.Add(new(adapter.Description.Trim(),unchecked((uint)luid.LowPart),luid.HighPart,hardware,intel,hasOutput));
-            }
-        }
-        var duplicateIntel=found.Where(adapter=>adapter.Intel).GroupBy(adapter=>adapter.HardwareId)
-            .Where(group=>group.Skip(1).Any()).Select(group=>group.Key).ToArray();
-        if(duplicateIntel.Length==0)return found;
-
-        string[] pci=PresentPciDevices();
-        for(int i=0;i<found.Count;i++)
-        {
-            var adapter=found[i];
-            if(!duplicateIntel.Contains(adapter.HardwareId,StringComparer.Ordinal))continue;
-            var fields=adapter.HardwareId.Split('-');
-            string prefix=$"PCI\\VEN_{fields[0]}&DEV_{fields[1][4..]}&SUBSYS_{fields[2]}&REV_{fields[3][6..]}\\";
-            if(pci.Where(id=>id.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)).Take(2).Count()==1)
-                found[i]=adapter with{SinglePciDevice=true};
-        }
-        return found;
-    }
-
-    private static string[] PresentPciDevices()
-    {
-        const uint presentOnEnumerator=0x100 | 0x1;
-        if(CM_Get_Device_ID_List_SizeW(out uint length,"PCI",presentOnEnumerator)!=0 || length is 0 or > 1_048_576)
-            return [];
-        var ids=new char[length];
-        return CM_Get_Device_ID_ListW("PCI",ids,length,presentOnEnumerator)==0
-            ?new string(ids).Split('\0',StringSplitOptions.RemoveEmptyEntries):[];
-    }
-
-    [DllImport("cfgmgr32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
-    private static extern uint CM_Get_Device_ID_List_SizeW(out uint length,string filter,uint flags);
-
-    [DllImport("cfgmgr32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
-    private static extern uint CM_Get_Device_ID_ListW(string filter,[Out] char[] ids,uint length,uint flags);
-}
 
 internal sealed class NativeGpuTabConnection : INativeRdpConnection
 {
@@ -132,6 +17,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
     private readonly CancellationToken _token;
     private readonly ContentControl _mount;
     private readonly Guid _attempt;
+    private readonly NativeGpuAdapter.Reservation _adapterReservation;
     private readonly Action _reportFault;
     private readonly NativeManualInputController _controls;
     private NativeGpuTabViewport? _viewport;
@@ -145,10 +31,12 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
         Func<uint,uint>? SetReduced,Func<uint>? Repaint,Func<ulong,uint,DevNativeOutputReply>? PollOutput,
         Func<SameStreamSessionHint?>? ReadWindows,IExactNativeManualInput? Manual);
 
-    private NativeGpuTabConnection(ContentControl mount, Guid attempt, Action reportFault,CancellationToken token)
+    private NativeGpuTabConnection(ContentControl mount, Guid attempt, NativeGpuAdapter.Reservation reservation,
+        Action reportFault,CancellationToken token)
     {
         _mount = mount;
         _attempt = attempt;
+        _adapterReservation=reservation;
         _reportFault=reportFault;
         _controls = new(attempt);
         _stop = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -164,9 +52,10 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
     // DXGI work are bound to the same physical worker until release and HWND retirement.
     internal static async Task<NativeSavedLogin> OpenAsync(ContentControl mount, Guid attempt, NativeTabApproval plan,
         DeferredPeerEvidence evidence, NativeDeferredCredentialGate gate, A3PinnedNativeBundle bundle, Socket socket,
-        NativeGpuAdapter adapter,uint offer,Action reportFault,Func<bool> current,CancellationToken token)
+        NativeGpuAdapter.Reservation reservation,uint offer,Action reportFault,Func<bool> current,CancellationToken token)
     {
-        var connection = new NativeGpuTabConnection(mount,attempt,reportFault,token);
+        var adapter=reservation.Adapter;
+        var connection = new NativeGpuTabConnection(mount,attempt,reservation,reportFault,token);
         bool workerStarted = false;
         try
         {
@@ -215,9 +104,16 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
         {
             if (!workerStarted)
             {
-                bundle.Dispose();
-                await connection.RetireViewport().ConfigureAwait(false);
-                connection._stop.Dispose();
+                try
+                {
+                    bundle.Dispose();
+                    await connection.RetireViewport().ConfigureAwait(false);
+                }
+                finally
+                {
+                    connection._adapterReservation.Dispose();
+                    connection._stop.Dispose();
+                }
             }
         }
     }
@@ -228,7 +124,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
         {
             var view=new NativeGpuTabViewport(size,adapter,RequestStop,reduced,repaint);
             _viewport=view;
-            view.ReadRemoteMaskOwner=()=>_token.IsCancellationRequested?null:Volatile.Read(ref _windowsOwner);
+            view.ReadVerifiedSessionOwner=()=>_token.IsCancellationRequested?null:Volatile.Read(ref _windowsOwner);
             view.EnableManualInput(_controls,ReadPaintedScope);
             _mount.Content=view;
             _mount.Visibility=Visibility.Visible;
@@ -255,10 +151,10 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
 
 #if NATIVE_RDP_CONNECTION_WORKER
     internal static async Task<(NativeGpuTabConnection Connection,nint Window)> PrepareWorkerAsync(ContentControl mount,
-        Guid attempt,DevRdpRasterSize size,NativeGpuAdapter adapter,Action reportFault,CancellationToken token)
+        Guid attempt,DevRdpRasterSize size,NativeGpuAdapter.Reservation reservation,Action reportFault,CancellationToken token)
     {
-        var connection=new NativeGpuTabConnection(mount,attempt,reportFault,token);
-        try{return (connection,await connection.MountAsync(size,adapter.Name,true,true,token).ConfigureAwait(false));}
+        var connection=new NativeGpuTabConnection(mount,attempt,reservation,reportFault,token);
+        try{return (connection,await connection.MountAsync(size,reservation.Adapter.Name,true,true,token).ConfigureAwait(false));}
         catch
         {
             await connection.CancelWorkerPreparationAsync().ConfigureAwait(false);
@@ -282,7 +178,11 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
     {
         RequestStop();
         try{await RetireViewport().ConfigureAwait(false);}
-        finally{_stop.Dispose();}
+        finally
+        {
+            _adapterReservation.Dispose();
+            _stop.Dispose();
+        }
     }
 #endif
 
@@ -323,7 +223,9 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
             var setReduced = login.SetReduced;
             var repaintRetained = login.Repaint;
             long nextSessionCheck = 0;
-            var outputAttempt = new EnduranceAttempt(plan.Target.Profile == "A2" ? EnduranceSlot.A2 : EnduranceSlot.A3, exact.TransportId);
+            bool sampleOutput = Environment.GetEnvironmentVariable("SOULLINK_RDP_OUTPUT_SAMPLE") == "1";
+            long nextOutputSample = Environment.TickCount64 + 10000;
+            var outputAttempt = new EnduranceAttempt(NativeDeferredEnrollment.Slot(plan.Target), exact.TransportId);
             var outputControl = pollOutput != null ? new DevNativeOutputControl(outputAttempt, TimeProvider.System) : null;
             NativeTabLogoffCommand.Owner? idleOwner = null;
             NativeBgiRemoteIdle? remoteIdle = null;
@@ -358,12 +260,9 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                     _viewport?.ObserveReduced(reduced);
                     RecordStatus(login.ReadStatus(), reduced ? "mode-reduced-applied" : "mode-normal-cadence");
                 }
-                long stamp = _viewport?.PresentationStamp ?? 0;
-                bool visible = stamp > 0 && (visibleStamp == 0 || visibleStamp == stamp);
+                var (stamp, visible, maskDeadline) = _viewport?.ReadPresentationDemand(visibleStamp) ?? default;
                 long now = Environment.TickCount64;
-                long maskDeadline = _viewport?.RemoteMaskCaptureDeadline ?? 0;
-                bool maskSample = maskDeadline > now && (visible || _viewport?.CanSampleRemoteMask(now) == true);
-                bool requestFrame = visible || maskSample;
+                bool maskSample = maskDeadline > now;
                 if (!visible)
                 {
                     PublishManual(null);
@@ -390,7 +289,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                         lastIntent=null;
                         currentIntent=null;
                     }
-                    var intent=!requestFrame && generation!=0 ? viewport.ReadRemotePauseIntent() : null;
+                    var intent=!visible && generation!=0 ? viewport.ReadRemotePauseIntent() : null;
                     if(intent!=lastIntent)
                     {
                         lastIntent=intent;
@@ -398,14 +297,14 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                             viewport.ReadRemotePauseIntent()==intent && ReferenceEquals(owner,Volatile.Read(ref _windowsOwner));
                     }
                     var wire = currentIntent?.Invoke()==true ? readWindows?.Invoke() : null;
-                    var planOutput = new EndurancePresentation(requestFrame,0,RequestsRemotePause:wire!=null,
+                    var planOutput = new EndurancePresentation(visible,0,RequestsRemotePause:wire!=null,
                         RemoteModeStillCurrent:currentIntent);
                     var idle=remoteIdle?.Observe(planOutput,wire,_token);
                     bool suppress=outputControl.ChooseIntent(wire!=null && currentIntent?.Invoke()==true,idle,generation!=0)
                         == DevNativeOutputControl.RequestSuppress;
-                    outputReply=pollOutput(sequence,requestFrame?0u:suppress?2u:1u);
+                    outputReply=pollOutput(sequence,visible?0u:suppress?2u:1u);
                 }
-                var poll = outputReply?.Sustain ?? login.Poll(sequence,requestFrame);
+                var poll = outputReply?.Sustain ?? login.Poll(sequence,visible);
                 if (_token.IsCancellationRequested) return;
                 A3PinnedNativeBundle.GpuReadout? observedStatus = null;
                 A3PinnedNativeBundle.GpuReadout ReadStatus() => observedStatus ??= login.ReadStatus();
@@ -488,7 +387,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                     bool restored = false;
                     if (_viewport is { } shown && shown.PresentationStamp == stamp && shown.RemoteOutput?.MayBeSuppressing != true)
                     {
-                        if (maskSample && newDecodedContent) shown.ObserveRemoteMaskFrame(maskDeadline);
+                        if (maskSample && newDecodedContent) shown.ObserveRemoteMaskFrame(stamp, maskDeadline);
                         if (visible && sequence > afterResume)
                         {
                             restored = shown.ObservePresentedPoll(stamp, sequence, status.Generation);
@@ -513,6 +412,11 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                         RecordStatus(status, "surface-recreated");
                     }
                     generation = status.Generation;
+                    if (sampleOutput && visible && firstPicture && Environment.TickCount64 >= nextOutputSample)
+                    {
+                        nextOutputSample = Environment.TickCount64 + 10000;
+                        RecordStatus(status, "output-sample");
+                    }
                 }
                 if (!firstPicture && firstBudget.Exceeded(Environment.TickCount64,
                     drawablePoll && _viewport?.PresentationStamp == stamp ? stamp : 0, firstScope.HasValue))
@@ -650,6 +554,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
         try { await RetireViewport().ConfigureAwait(false); }
         finally
         {
+            _adapterReservation.Dispose();
             _finished.TrySetResult(end);
             _stop.Dispose();
         }
@@ -691,6 +596,6 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
         Log($"stage={stage} caps=0x{value.CapVersion:X8} flags=0x{value.CapFlags:X} codec_mask=0x{value.CodecMask:X} " +
             $"codec=0x{value.LastWireCodec:X} surface={value.LastSurfaceId} reason={value.Reason} hr=0x{value.Hresult:X8} mf_stage={value.MfStage} " +
             $"generation={value.Generation} seq={value.PresentSequence} frame={value.LastFrameId} presented={value.Presented} " +
-            $"decoded={value.DecodedUnits} dropped={value.Dropped} gpu_copies={value.SameDeviceCopies} dispatches={value.Dispatches} cpu_readbacks={value.CpuReadbacks}");
+            $"decoded={value.DecodedUnits} dropped={value.Dropped} gpu_copies={value.SameDeviceCopies} dispatches={value.Dispatches} mixed={value.MixedRegions} cpu_readbacks={value.CpuReadbacks}");
 }
 #endif

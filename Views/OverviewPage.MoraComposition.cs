@@ -223,7 +223,8 @@ public partial class OverviewPage
 
         bounds = new Rect(anchor.TranslatePoint(new Point(), OverviewRoot), anchor.RenderSize);
         var visibleList = new Rect(AccountsList.TranslatePoint(new Point(), OverviewRoot), AccountsList.RenderSize);
-        return bounds.Width > 0 && bounds.Height > 0 && bounds.IntersectsWith(visibleList);
+        return bounds.Width > 0 && bounds.Height > 0 && bounds.IntersectsWith(visibleList) &&
+            bounds.IntersectsWith(new Rect(OverviewRoot.RenderSize));
     }
 
     private static Label? FindMoraCompositionAnchor(DependencyObject element)

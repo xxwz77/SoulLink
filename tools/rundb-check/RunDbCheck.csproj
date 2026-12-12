@@ -9,9 +9,16 @@
     <NoWarn>$(NoWarn);CS8618;CA1416;WPF0001</NoWarn>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\..\SoulLink.csproj" />
+    <ProjectReference Include="..\..\SoulLink.csproj" Condition="'$(RunDbFixtureHostDirectory)' == ''" />
+    <Reference Include="SoulLink;SoulLink.ModuleSdk;Microsoft.Data.Sqlite;SQLitePCLRaw.core;SQLitePCLRaw.provider.e_sqlite3;SQLitePCLRaw.batteries_v2" Condition="'$(RunDbFixtureHostDirectory)' != ''">
+      <HintPath>$(RunDbFixtureHostDirectory)\%(Identity).dll</HintPath>
+    </Reference>
+    <None Include="$(RunDbFixtureHostDirectory)\*.dll;$(RunDbFixtureHostDirectory)\runtimes\win-x64\native\e_sqlite3.dll"
+          Exclude="$(RunDbFixtureHostDirectory)\SoulLink.dll;$(RunDbFixtureHostDirectory)\SoulLink.ModuleSdk.dll;$(RunDbFixtureHostDirectory)\Microsoft.Data.Sqlite.dll;$(RunDbFixtureHostDirectory)\SQLitePCLRaw.*.dll"
+          Condition="'$(RunDbFixtureHostDirectory)' != ''" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="RunDbIntegrationCheck.cs" />
     <Compile Include="DataCenterLoad.cs" />
+    <Compile Include="PickedItemsBenchmark.cs" />
     <Compile Include="LanAgentRoundTrip.cs" />
     <Compile Include="ModuleLayoutCheck.cs" />
     <Compile Include="ExperimentalModuleRepositoryCheck.cs" />

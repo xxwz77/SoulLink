@@ -19,10 +19,20 @@ internal sealed class NativeRdpWorkerClient(NativeRdpWorkerProcess process) : IA
         {
             if(_disposed!=null)throw new ObjectDisposedException(nameof(NativeRdpWorkerClient));
             using var wait=new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            Channel.SendAsync((byte)operation,request,wait.Token).AsTask().GetAwaiter().GetResult();
-            var response=NativeRdpWorkerWire.Require(Channel.ReceiveAsync(wait.Token).AsTask().GetAwaiter().GetResult(),
-                NativeRdpWorkerOperation.Result);
-            return NativeRdpWorkerWire.Unpack<T>(response.Payload);
+            try
+            {
+                Channel.SendAsync((byte)operation,request,wait.Token).AsTask().GetAwaiter().GetResult();
+                var response=NativeRdpWorkerWire.Require(Channel.ReceiveAsync(wait.Token).AsTask().GetAwaiter().GetResult(),
+                    NativeRdpWorkerOperation.Result);
+                return NativeRdpWorkerWire.Unpack<T>(response.Payload);
+            }
+            catch(OperationCanceledException) when(wait.IsCancellationRequested)
+            {
+                ApplicationLog.Write("rdp-native-startup",
+                    $"stage=worker-ipc-timeout pid={process.ProcessId} operation={operation} timeout_ms=3000",
+                    process.Attempt.ToString("N"));
+                throw;
+            }
         }
     }
 
@@ -45,6 +55,7 @@ internal sealed class NativeRdpWorkerClient(NativeRdpWorkerProcess process) : IA
         try
         {
             if(process.Exited.IsCompleted)return;
+            process.MarkStopRequested();
             using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(1));
             try
             {
@@ -59,23 +70,49 @@ internal sealed class NativeRdpWorkerClient(NativeRdpWorkerProcess process) : IA
 }
 
 internal sealed class NativeRdpWorkerBitmap(NativeRdpWorkerClient client,NativeRdpWorkerRaster raster,
-    NativeRdpWorkerInputWake wake,bool manual,bool wakesOnInput)
-    : IDevSustainOutputNative,IDevSustainManualWriter,IExactWindowsSessionHint,IDevInputWakeHint
+    NativeRdpWorkerInputWake wake,bool manual,bool wakesOnInput,bool cpuGfx=false,bool mapped=false)
+    : IDevSustainOutputNative,IDevSustainManualWriter,IExactWindowsSessionHint,IDevInputWakeHint,ICpuGfxInput
 {
+    internal NativeRdpWorkerRaster? MappedRaster=>mapped?raster:null;
     internal const uint WorkerPollFailed=0x107;
     // DevSustainSession holds its native-operation lock across Poll and ReadWindowsSessionHint.
     private SameStreamSessionHint? _windowsHint;
+    public bool RequiresGfxProof => cpuGfx;
+    public CpuGfxInputProof InputProof { get; private set; }
 
     public bool HasManualWriter=>manual;
     public Action? WakeOnInput=>wakesOnInput?wake.Signal:null;
     public DevSustainReply Poll(byte[]? output,ulong afterSequence,uint waitMs)=>PollOutput(output,afterSequence,waitMs,0).Sustain;
     public DevNativeOutputReply PollOutput(byte[]? output,ulong afterSequence,uint waitMs,uint intent)
     {
+        if(mapped && output!=null)throw new InvalidOperationException("Mapped RDP frame requires a lease");
+        return PollCore(output,output!=null?1u:0u,afterSequence,waitMs,intent);
+    }
+
+    internal DevNativeOutputReply PollMapped(DevSustainFrameBuffers.Lease? lease,ulong afterSequence,uint waitMs,uint intent)
+    {
+        if(!mapped || lease!=null && !lease.BelongsTo(raster))throw new InvalidOperationException("Wrong RDP lease");
+        // Zero continues to poll transport without publishing a frame. Slot IDs are one-based on the wire.
+        return PollCore(null,lease==null?0u:(uint)(lease.Slot+1),afterSequence,waitMs,intent);
+    }
+
+    private DevNativeOutputReply PollCore(byte[]? output,uint destination,ulong afterSequence,uint waitMs,uint intent)
+    {
         _windowsHint = null;
+        InputProof = default;
         try
         {
-            var poll=new NativeRdpBitmapPoll(afterSequence,waitMs,intent,output!=null?1u:0u);
-            var result=client.Call<NativeRdpBitmapPollResult>(NativeRdpWorkerOperation.BitmapPoll,NativeRdpWorkerWire.Pack(poll));
+            var request=NativeRdpWorkerWire.Pack(new NativeRdpBitmapPoll(afterSequence,waitMs,intent,destination));
+            NativeRdpBitmapPollResult result;
+            if(cpuGfx)
+            {
+                var gfx=client.Call<NativeRdpGfxPollResult>(NativeRdpWorkerOperation.BitmapPoll,request);
+                result=gfx.Frame;
+                var p=gfx.Proof;
+                if(p is { Size:56, Status:0, Reserved:0 })
+                    InputProof=new(p.Transport,p.ShareEpoch,p.Share,p.Generation,p.Floor,p.Published);
+            }
+            else result=client.Call<NativeRdpBitmapPollResult>(NativeRdpWorkerOperation.BitmapPoll,request);
             var reply=result.Output;
             if (result.Windows.Valid) _windowsHint = result.Windows;
             if(reply.Sustain.Stop==1 && reply.Sustain.FrameBytes==raster.Capacity && output!=null)raster.CopyTo(output);

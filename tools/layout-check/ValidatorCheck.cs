@@ -73,6 +73,18 @@ public static class ValidatorCheck
         var right = Original("right");
         PlcLogic.CompleteToday(left, DateTime.Now);
         mergeConfig.Automations.AddRange(new[] { left, right });
+        var broken = Original("broken");
+        broken.Nodes[0].Type = FlowNodeType.CondBgiTaskCompleted;
+        broken.Nodes[0].Set("task", "coop-solo");
+        Check(Error(FlowValidator.Validate(broken), "角色绑定"), "普通流程不能使用丢失角色的专用条件");
+        broken.Id = FlowNodeCatalog.MainPlanPrefix + string.Join("-", Enumerable.Range(0, 4).Select(_ => Guid.NewGuid().ToString("N")));
+        Check(Error(FlowValidator.Validate(broken), "上游任务"), "专用流程拒绝悬空任务引用");
+        mergeConfig.Automations.Add(broken);
+        bool blocked = false;
+        try { WorkbenchMergeService.CreateDraft(mergeConfig, new[] { "left", broken.Id }); }
+        catch (InvalidOperationException ex) { blocked = ex.Message.Contains("联机排程"); }
+        Check(blocked && !left.Paused && !broken.Paused, "拒绝角色绑定不完整的联机排程，保留来源状态");
+        mergeConfig.Automations.Remove(broken);
         var merge = WorkbenchMergeService.CreateDraft(mergeConfig, new[] { "left", "right" });
         Check(!left.Paused && !right.Paused && mergeConfig.Automations.Count == 2, "预览合并保留原流程运行状态");
         Check(merge.Flow.Nodes.Select(n => n.Id).Distinct().Count() == 6
@@ -120,7 +132,101 @@ public static class ValidatorCheck
         Check(notificationCopy.Get("channels") == notification.Get("channels") && notificationCopy.GetBool("sendScreenshot", false)
             && notificationCopy.GetBool("sendRawLog", false), "流程草稿保存保留未知渠道及并选内容");
         CheckScheduleEdit();
+        CheckJointMerge();
         Console.WriteLine(fails==0?"ALL PASSED":"FAILURES="+fails);return fails;
+    }
+
+    private static void CheckJointMerge()
+    {
+        var now = DateTime.Now;
+        var key = new CoopMainOnlineKey(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var settings = new CoopMainOnlineSettings(true, new(4, 0), 30, 0)
+        {
+            OnHostedRideFailure = new(CoopMainOnlineActionKind.Group, "炸车后运行"),
+        };
+        var plan = CoopMainOnlinePlan.Create(key, "owner", settings, now);
+        plan.ContactPulseAt[CoopMainOnlinePlan.Schedule] = now;
+        plan.ScheduleFireCount[CoopMainOnlinePlan.Schedule] = 5;
+        plan.CoopOwnedOnlineCommand = Guid.NewGuid();
+        var ordinary = new AutomationFlow
+        {
+            Id = "normal", AccountId = "owner", Name = "自动提醒", Enabled = true, EngineVersion = 2,
+            ArmTimeoutMinutes = 46, PersistLatched = false, ConditionMode = FlowConditionMode.Any, DayBoundaryHour = 4,
+        };
+        var timer = new FlowNode { Id = "reminder-time", Kind = FlowNodeKind.Condition, Type = FlowNodeType.TrigSchedule };
+        timer.Set("time", "05:00");
+        var delay = A("wait");
+        var end = End();
+        ordinary.Nodes.AddRange([timer, delay, end]);
+        Link(ordinary, timer, delay);
+        Link(ordinary, delay, end);
+        ordinary.EditorTrees = [new FlowEditorTree(Guid.NewGuid().ToString("N"), timer.Id, "提醒备注")];
+        ordinary.ScheduleFireCount[timer.Id] = 4;
+        ordinary.Paused = true;
+        PlcLogic.CompleteToday(ordinary, now);
+        var config = new AppConfig { Automations = [plan, ordinary] };
+
+        var joint = WorkbenchMergeService.CreateDraft(config, [plan.Id, ordinary.Id]);
+        Check(joint.Joint && joint.Flow.Id == plan.Id && joint.Flow.FindNode(CoopMainOnlinePlan.HostedRideFailed) != null &&
+            joint.Flow.FindNode(delay.Id) != null && ordinary.EditorPlanId == null && config.Automations.Count == 2,
+            "联机排程和普通树同画布预览保留原流程标识与运行状态");
+        var invalid = FlowEdits.DraftOf(joint.Flow);
+        invalid.Edges.Add(new() { From = CoopMainOnlinePlan.RunAfterHostedRideFailure, To = delay.Id });
+        bool rejected = false;
+        try { WorkbenchMergeService.Commit(config, invalid, joint); }
+        catch (InvalidOperationException error) { rejected = error.Message.Contains("独立运行", StringComparison.Ordinal); }
+        Check(rejected && ReferenceEquals(config.Automations[0], plan) && ReferenceEquals(config.Automations[1], ordinary),
+            "保存时拒绝联机和普通工作树互连且不更改任何来源");
+
+        joint.Flow.FindNode(delay.Id)!.Set("seconds", "12");
+        var saved = WorkbenchMergeService.Commit(config, joint.Flow, joint);
+        var companion = config.Automations.Single(flow => flow.Id == ordinary.Id);
+        Check(config.Automations.Count == 2 && saved.Id == plan.Id && companion.EditorPlanId == saved.Id &&
+            saved.FindNode(delay.Id) == null && companion.FindNode(CoopMainOnlinePlan.Join) == null &&
+            companion.FindNode(delay.Id)?.Get("seconds") == "12" && companion.Paused && saved.Enabled && !saved.Paused &&
+            companion.ScheduleFireCount[timer.Id] == 4 && PlcLogic.IsEndComplete(companion, companion.FindNode(end.Id)!, now) &&
+            saved.ContactPulseAt[CoopMainOnlinePlan.Schedule] == now && saved.CoopOwnedOnlineCommand == plan.CoopOwnedOnlineCommand,
+            "同画布的改动保存到各自流程，保留暂停、候车命令、计数和当天完成状态");
+        Check(companion.ArmTimeoutMinutes == ordinary.ArmTimeoutMinutes && companion.PersistLatched == ordinary.PersistLatched &&
+            companion.ConditionMode == ordinary.ConditionMode && companion.DayBoundaryHour == ordinary.DayBoundaryHour,
+            "单个普通流程保留原有的流程级参数");
+
+        config = System.Text.Json.JsonSerializer.Deserialize<AppConfig>(System.Text.Json.JsonSerializer.Serialize(config))!;
+        companion = config.Automations.Single(flow => flow.Id == ordinary.Id);
+        saved = config.Automations.Single(flow => flow.Id == plan.Id);
+        var reopened = WorkbenchMergeService.Reopen(config, companion);
+        Check(reopened is { Reopening: true, Joint: true } && reopened.Flow.FindNode(delay.Id)?.Get("seconds") == "12" &&
+            reopened.Flow.EditorTrees?.Any(tree => tree.Remark == "提醒备注") == true &&
+            CoopMainOnlinePlan.ReadSettings(reopened.Flow).OnHostedRideFailure == settings.OnHostedRideFailure,
+            "配置往返后重开同画布，保留炸车任务、普通编辑与备注");
+
+        var companionBaseline = System.Text.Json.JsonSerializer.Serialize(companion);
+        var updatedSettings = settings with { OnHostedRideFailure = new(CoopMainOnlineActionKind.OneDragon, "换一条龙") };
+        config.Automations[config.Automations.IndexOf(saved)] = CoopMainOnlinePlan.Update(
+            CoopMainOnlinePlan.Create(key, "owner", updatedSettings, now), saved);
+        reopened = WorkbenchMergeService.Reopen(config, companion);
+        Check(reopened is { Joint: true } && CoopMainOnlinePlan.ReadSettings(reopened.Flow).OnHostedRideFailure == updatedSettings.OnHostedRideFailure &&
+            System.Text.Json.JsonSerializer.Serialize(companion) == companionBaseline,
+            "排程独立更新炸车配置后仍能打开同画布，普通流程配置和状态不被覆盖");
+
+        var first = FlowEdits.DraftOf(ordinary);
+        first.Id = "multiple-first";
+        first.ScheduleFireCount[timer.Id] = 3;
+        PlcLogic.CompleteToday(first, now);
+        var second = FlowEdits.DraftOf(ordinary);
+        second.Id = "multiple-second";
+        second.ScheduleFireCount[timer.Id] = 6;
+        var multiConfig = new AppConfig { Automations = [plan, first, second] };
+        var multi = WorkbenchMergeService.CreateDraft(multiConfig, [plan.Id, first.Id, second.Id]);
+        var multiPlan = WorkbenchMergeService.Commit(multiConfig, multi.Flow, multi);
+        var multiOrdinary = multiConfig.Automations.Single(flow => flow.EditorPlanId == multiPlan.Id);
+        Check(multiConfig.Automations.Count == 4 && first.Paused && second.Paused && multiOrdinary.Enabled && !multiOrdinary.Paused &&
+            multiPlan.Id == plan.Id && multiPlan.Nodes.Count == plan.Nodes.Count &&
+            multiOrdinary.Nodes.Select(node => node.Id).Distinct().Count() == ordinary.Nodes.Count * 2 &&
+            multiOrdinary.ScheduleFireCount.Values.Order().SequenceEqual([3, 6]) && multiOrdinary.EndLatchDays.Count == 1 &&
+            multiOrdinary.EditorTrees?.Select(tree => tree.Id).Distinct().Count() == 2 &&
+            WorkbenchMergeService.Reopen(multiConfig, multiOrdinary)?.Flow.Nodes.Count == plan.Nodes.Count + ordinary.Nodes.Count * 2,
+            "多个普通树合并保留各自编号、当天状态和备注，关联大号排程仍独立运行并可联合重开");
     }
 
     private static void CheckScheduleEdit()

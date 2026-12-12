@@ -5,14 +5,28 @@
              FontFamily="{StaticResource UiFont}">
 
     <UserControl.Resources>
+        <Style x:Key="RemoteFieldFeedback" TargetType="TextBlock" BasedOn="{StaticResource Caption}">
+            <Setter Property="Margin" Value="0,3,0,0" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Setter Property="Visibility" Value="Collapsed" />
+            <Setter Property="AutomationProperties.LiveSetting" Value="Polite" />
+        </Style>
         <Style x:Key="ThemePreviewChoice" TargetType="RadioButton" BasedOn="{StaticResource DesktopChoice}">
             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
             <Setter Property="Padding" Value="4" />
-            <Setter Property="Margin" Value="0,0,8,8" />
+            <Setter Property="Margin" Value="4,0,4,8" />
+            <Setter Property="IsTabStop" Value="True" />
             <Setter Property="FontSize" Value="13" />
         </Style>
         <Style x:Key="ThemePreviewCheck" TargetType="Border">
             <Setter Property="Background" Value="{DynamicResource DesktopAccent}" />
+            <Setter Property="Width" Value="18" />
+            <Setter Property="Height" Value="18" />
+            <Setter Property="CornerRadius" Value="9" />
+            <Setter Property="HorizontalAlignment" Value="Right" />
+            <Setter Property="VerticalAlignment" Value="Top" />
+            <Setter Property="Margin" Value="5" />
+            <Setter Property="IsHitTestVisible" Value="False" />
             <Setter Property="Visibility" Value="Collapsed" />
             <Style.Triggers>
                 <DataTrigger Binding="{Binding IsChecked, RelativeSource={RelativeSource AncestorType=RadioButton}}" Value="True">
@@ -24,7 +38,7 @@
 
     <Grid>
         <Grid.RowDefinitions>
-            <RowDefinition Height="104" />
+            <RowDefinition Height="62" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
@@ -33,96 +47,110 @@
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
-            <ctl:DesktopArtwork Grid.ColumnSpan="2" Region="Header" />
             <StackPanel HorizontalAlignment="Left" VerticalAlignment="Center" Margin="2,0,0,0">
                 <TextBlock Text="设置" FontSize="14" Foreground="{DynamicResource TextSecondary}" />
-                <TextBlock x:Name="SettingsHeading" Text="常规" FontSize="31" FontWeight="Bold"
+                <TextBlock x:Name="SettingsHeading" Text="常规" FontSize="25" FontWeight="Bold"
                            Foreground="{DynamicResource TextPrimary}" Margin="0,2,0,0" />
             </StackPanel>
             <StackPanel x:Name="SettingsTabs" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                 <RadioButton x:Name="GeneralTab" Content="常规" GroupName="SettingsSection" IsChecked="True"
-                             Style="{StaticResource DesktopChoice}" Click="SettingsSection_Click" />
+                             Style="{StaticResource DesktopChoice}" />
                 <RadioButton x:Name="AppearanceTab" Content="外观" GroupName="SettingsSection"
-                             Style="{StaticResource DesktopChoice}" Margin="6,0,0,0" Click="SettingsSection_Click" />
+                             Style="{StaticResource DesktopChoice}" Margin="6,0,0,0" />
                 <RadioButton x:Name="NetworkTab" Content="网络设置" GroupName="SettingsSection"
-                             Style="{StaticResource DesktopChoice}" Margin="6,0,0,0" Click="SettingsSection_Click" />
+                             Style="{StaticResource DesktopChoice}" Margin="6,0,0,0" />
             </StackPanel>
         </Grid>
         <WrapPanel Grid.Row="1" x:Name="ModuleActionPanel" Margin="0,0,0,8" Visibility="Collapsed" />
         <Grid Grid.Row="2" x:Name="AppearancePanel" Visibility="Collapsed" TextElement.Foreground="{DynamicResource TextPrimary}">
-            <ctl:DesktopArtwork Region="Log" Height="90" VerticalAlignment="Bottom" Opacity=".64" />
-            <ScrollViewer VerticalScrollBarVisibility="Auto">
-                <StackPanel>
-                    <Border Style="{StaticResource DesktopCard}" Padding="15">
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <StackPanel VerticalAlignment="Center" Margin="0,0,22,0">
-                                <TextBlock Text="卡片透明度" FontSize="21" FontWeight="SemiBold" />
-                                <TextBlock Text="0% 不透明 · 100% 透明" FontSize="13"
-                                           Foreground="{DynamicResource TextSecondary}" Margin="0,4,0,0" />
-                            </StackPanel>
-                            <Slider x:Name="CardTransparencySlider" Grid.Column="1" VerticalAlignment="Center"
-                                    Minimum="0" Maximum="100" SmallChange="1" LargeChange="10" TickFrequency="1"
-                                    IsSnapToTickEnabled="True" IsMoveToPointEnabled="True" ValueChanged="CardTransparency_Changed"
-                                    AutomationProperties.Name="卡片透明度" AutomationProperties.HelpText="0% 不透明，100% 透明" />
-                            <TextBlock Grid.Column="2" MinWidth="43" TextAlignment="Right" VerticalAlignment="Center"
-                                       Text="{Binding Value, ElementName=CardTransparencySlider, StringFormat={}{0:0}%}"
-                                       Margin="14,0,0,0" />
-                        </Grid>
-                    </Border>
-
-                    <Border Style="{StaticResource DesktopCard}" Padding="15" Margin="0,15,0,0">
-                        <StackPanel>
-                            <DockPanel Margin="0,0,0,13">
-                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                                    <RadioButton x:Name="ThemeFollowSystem" Tag="0" Content="跟随系统" GroupName="DesktopMode"
-                                                 Style="{StaticResource DesktopChoice}" Click="DesktopMode_Click" />
-                                    <RadioButton x:Name="ThemeLightMode" Tag="1" Content="浅色" GroupName="DesktopMode"
-                                                 Style="{StaticResource DesktopChoice}" Click="DesktopMode_Click" Margin="5,0" />
-                                    <RadioButton x:Name="ThemeDarkMode" Tag="2" Content="深色" GroupName="DesktopMode"
-                                                 Style="{StaticResource DesktopChoice}" Click="DesktopMode_Click" />
-                                </StackPanel>
-                                <TextBlock Text="主题" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center" />
-                            </DockPanel>
-                            <Border Background="{DynamicResource StrokeSoft}" Height="1" />
-                            <TextBlock Text="浅色主题" FontSize="15" FontWeight="SemiBold" Margin="0,13,0,7" />
-                            <WrapPanel x:Name="ThemeLightChoices" />
-                            <Border Background="{DynamicResource StrokeSoft}" Height="1" Margin="0,8,0,0" />
-                            <TextBlock Text="深色主题" FontSize="15" FontWeight="SemiBold" Margin="0,13,0,7" />
-                            <WrapPanel x:Name="ThemeDarkChoices" />
-                            <Border Background="{DynamicResource StrokeSoft}" Height="1" Margin="0,8,0,0" />
-                            <TextBlock Text="原图主题" FontSize="15" FontWeight="SemiBold" Margin="0,13,0,7" />
-                            <WrapPanel x:Name="ThemePortraitChoices" />
-                            <WrapPanel Margin="0,8,0,1">
-                                <Button x:Name="CustomArtworkButton" Content="自定义原图…" Click="CustomArtwork_Click"
-                                        Style="{StaticResource DesktopButton}" Padding="12,6" Margin="0,0,10,4" />
-                                <TextBlock x:Name="CustomArtworkHint" VerticalAlignment="Center" Margin="0,0,0,4"
-                                           Foreground="{DynamicResource TextSecondary}" />
-                            </WrapPanel>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <Border Style="{StaticResource DesktopCard}" Padding="15,10" Margin="0,0,0,10">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="24" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <StackPanel>
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="性能档位" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,15,0" />
+                            <RadioButton x:Name="EffectHigh" Tag="0" Content="高" GroupName="DesktopEffects" MinWidth="50"
+                                         Style="{StaticResource DesktopChoice}" Checked="EffectTier_Checked" />
+                            <RadioButton x:Name="EffectMedium" Tag="1" Content="中" GroupName="DesktopEffects" MinWidth="50"
+                                         Style="{StaticResource DesktopChoice}" Checked="EffectTier_Checked" Margin="5,0" />
+                            <RadioButton x:Name="EffectLow" Tag="2" Content="低" GroupName="DesktopEffects" MinWidth="50"
+                                         Style="{StaticResource DesktopChoice}" Checked="EffectTier_Checked" />
                         </StackPanel>
-                    </Border>
-
-                    <Border Style="{StaticResource DesktopCard}" Padding="15" Margin="0,15,0,0">
-                        <DockPanel>
-                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                                <RadioButton x:Name="EffectHigh" Tag="0" Content="高" GroupName="DesktopEffects" MinWidth="60"
-                                             Style="{StaticResource DesktopChoice}" Click="EffectTier_Click" />
-                                <RadioButton x:Name="EffectMedium" Tag="1" Content="中" GroupName="DesktopEffects" MinWidth="60"
-                                             Style="{StaticResource DesktopChoice}" Click="EffectTier_Click" Margin="5,0" />
-                                <RadioButton x:Name="EffectLow" Tag="2" Content="低" GroupName="DesktopEffects" MinWidth="60"
-                                             Style="{StaticResource DesktopChoice}" Click="EffectTier_Click" />
+                        <TextBlock x:Name="EffectTierHint" FontSize="12" TextWrapping="Wrap"
+                                   Foreground="{DynamicResource TextSecondary}" Margin="0,3,0,0" />
+                    </StackPanel>
+                    <WrapPanel Grid.Column="2" VerticalAlignment="Center">
+                        <CheckBox x:Name="DesktopGlassMotion" Content="页面过渡与流动光影" Click="DesktopGlassMotion_Click"
+                                  Style="{StaticResource GlassCheckBox}" Margin="0,0,20,0" />
+                        <CheckBox x:Name="DesktopClickParticles" Content="点击粒子动效" Click="DesktopClickParticles_Click"
+                                  Style="{StaticResource GlassCheckBox}" />
+                    </WrapPanel>
+                    <DockPanel Grid.Row="1" Margin="0,8,0,0" ToolTip="0% 不透明 · 100% 透明">
+                        <TextBlock Text="卡片透明度" FontSize="14" FontWeight="SemiBold" Margin="0,0,12,0" VerticalAlignment="Center" />
+                        <TextBlock DockPanel.Dock="Right" MinWidth="43" TextAlignment="Right" VerticalAlignment="Center"
+                                   Text="{Binding Value, ElementName=CardTransparencySlider, StringFormat={}{0:0}%}" Margin="8,0,0,0" />
+                        <Slider x:Name="CardTransparencySlider" VerticalAlignment="Center"
+                                Minimum="0" Maximum="100" SmallChange="1" LargeChange="10" TickFrequency="1"
+                                IsSnapToTickEnabled="True" IsMoveToPointEnabled="True" ValueChanged="CardTransparency_Changed"
+                                AutomationProperties.Name="卡片透明度" AutomationProperties.HelpText="0% 不透明，100% 透明" />
+                    </DockPanel>
+                    <DockPanel Grid.Row="1" Grid.Column="2" Margin="0,8,0,0">
+                        <TextBlock Text="玻璃磨砂" FontSize="14" FontWeight="SemiBold" Margin="0,0,12,0" VerticalAlignment="Center" />
+                        <TextBlock DockPanel.Dock="Right" MinWidth="47" TextAlignment="Right" VerticalAlignment="Center"
+                                   Text="{Binding Value, ElementName=GlassFrostSlider, StringFormat={}{0:0} px}" Margin="8,0,0,0" />
+                        <Slider x:Name="GlassFrostSlider" VerticalAlignment="Center"
+                                Minimum="0" Maximum="20" SmallChange="1" LargeChange="5" TickFrequency="1"
+                                IsSnapToTickEnabled="True" IsMoveToPointEnabled="True" ValueChanged="GlassFrost_Changed"
+                                AutomationProperties.Name="玻璃磨砂" />
+                    </DockPanel>
+                </Grid>
+            </Border>
+            <ScrollViewer Grid.Row="1" x:Name="ThemeGalleryScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                          AutomationProperties.Name="主题选择">
+                <Border Style="{StaticResource DesktopCard}" Padding="16" Background="{DynamicResource ThemeGalleryFill}">
+                    <StackPanel>
+                        <DockPanel Margin="0,0,0,13">
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                <RadioButton x:Name="ThemeFollowSystem" Tag="0" Content="跟随系统" GroupName="DesktopMode"
+                                             Style="{StaticResource DesktopChoice}" Checked="DesktopMode_Checked" />
+                                <RadioButton x:Name="ThemeLightMode" Tag="1" Content="浅色" GroupName="DesktopMode"
+                                             Style="{StaticResource DesktopChoice}" Checked="DesktopMode_Checked" Margin="5,0" />
+                                <RadioButton x:Name="ThemeDarkMode" Tag="2" Content="深色" GroupName="DesktopMode"
+                                             Style="{StaticResource DesktopChoice}" Checked="DesktopMode_Checked" />
                             </StackPanel>
-                            <StackPanel>
-                                <TextBlock Text="性能档位" FontSize="21" FontWeight="SemiBold" />
-                                <TextBlock x:Name="EffectTierHint" FontSize="13" Foreground="{DynamicResource TextSecondary}" Margin="0,4,0,0" />
-                            </StackPanel>
+                            <TextBlock Text="主题" FontSize="18" FontWeight="SemiBold" VerticalAlignment="Center" />
                         </DockPanel>
-                    </Border>
-                </StackPanel>
+                        <WrapPanel Margin="0,1,0,8">
+                            <TextBlock Text="精选插画" FontSize="15" FontWeight="SemiBold" Margin="0,0,12,0" />
+                            <TextBlock Text="切换浅色和深色时，自动使用同组插画。" FontSize="12"
+                                       VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}" />
+                        </WrapPanel>
+                        <UniformGrid Columns="4" x:Name="ThemeFeaturedHeaders" Margin="-4,0,-4,6" />
+                        <UniformGrid Columns="4" x:Name="ThemeFeaturedChoices" Margin="-4,0,-4,0" />
+                        <TextBlock Text="纯色" FontSize="15" FontWeight="SemiBold" Margin="0,8,0,8" />
+                        <UniformGrid Columns="6" x:Name="ThemePlainChoices" Margin="-4,0,-4,0" />
+                        <TextBlock Text="原图主题" FontSize="15" FontWeight="SemiBold" Margin="0,8,0,8" />
+                        <UniformGrid Columns="4" x:Name="ThemePortraitChoices" Margin="-4,0,-4,0" />
+                        <WrapPanel Margin="0,8,0,1">
+                            <Button x:Name="CustomArtworkButton" Content="自定义原图…" Click="CustomArtwork_Click"
+                                    Style="{StaticResource DesktopButton}" Padding="12,6" Margin="0,0,10,4" />
+                            <TextBlock x:Name="CustomArtworkHint" VerticalAlignment="Center" Margin="0,0,0,4"
+                                       Foreground="{DynamicResource TextSecondary}" />
+                        </WrapPanel>
+                    </StackPanel>
+                </Border>
             </ScrollViewer>
         </Grid>
 
@@ -221,12 +249,14 @@
                                         <TextBox x:Name="RemoteUserBox" Style="{StaticResource GlassTextBox}" Height="36"
                                                  Padding="10,0" VerticalContentAlignment="Center" TextChanged="RemoteAuthInput_Changed"
                                                  AutomationProperties.Name="远程账号用户名" />
+                                        <TextBlock x:Name="RemoteRegistrationUsernameFeedback" Style="{StaticResource RemoteFieldFeedback}" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Margin="5,0,0,0">
                                         <TextBlock Text="密码" Style="{StaticResource Caption}" Margin="0,0,0,4" />
                                         <PasswordBox x:Name="RemotePasswordBox" Style="{StaticResource GlassPasswordBox}" Height="36"
                                                      Padding="10,0" VerticalContentAlignment="Center" PasswordChanged="RemoteAuthInput_Changed"
                                                      AutomationProperties.Name="远程账号密码" />
+                                        <TextBlock x:Name="RemoteRegistrationPasswordFeedback" Style="{StaticResource RemoteFieldFeedback}" />
                                     </StackPanel>
                                 </Grid>
                                 <WrapPanel Margin="0,10,0,0">
@@ -242,17 +272,19 @@
                                 <StackPanel x:Name="RemoteRegistrationPanel" Visibility="Collapsed" Margin="0,12,0,0">
                                     <TextBlock Text="注册邮箱（每个邮箱一个账号）" Style="{StaticResource Caption}" />
                                     <TextBox x:Name="RemoteEmailBox" Style="{StaticResource GlassTextBox}"
-                                             Margin="0,5,0,8" MaxLength="254" AutomationProperties.Name="注册邮箱"
+                                             Margin="0,5,0,0" AutomationProperties.Name="注册邮箱"
                                              TextChanged="RemoteRegistrationInput_Changed" />
-                                    <TextBlock Text="邮箱验证码" Style="{StaticResource Caption}" />
+                                    <TextBlock x:Name="RemoteRegistrationEmailFeedback" Style="{StaticResource RemoteFieldFeedback}" />
+                                    <TextBlock Text="邮箱验证码" Style="{StaticResource Caption}" Margin="0,8,0,0" />
                                     <DockPanel Margin="0,5,0,0">
                                         <Button x:Name="RemoteSendCodeButton" DockPanel.Dock="Right" Content="发送验证码"
                                                 Style="{StaticResource GhostButton}" Margin="8,0,0,0"
                                                 Click="RemoteSendCode_Click" />
-                                        <TextBox x:Name="RemoteCodeBox" MaxLength="6" Style="{StaticResource GlassTextBox}"
+                                        <TextBox x:Name="RemoteCodeBox" Style="{StaticResource GlassTextBox}"
                                                  AutomationProperties.Name="邮箱验证码"
                                                  TextChanged="RemoteRegistrationInput_Changed" />
                                     </DockPanel>
+                                    <TextBlock x:Name="RemoteRegistrationCodeFeedback" Style="{StaticResource RemoteFieldFeedback}" />
                                     <Button x:Name="RemoteSubmitRegistrationButton" Content="创建账号"
                                             Style="{StaticResource PrimaryButton}" HorizontalAlignment="Left"
                                             Margin="0,10,0,0" Padding="16,7" Click="RemoteSubmitRegistration_Click" />
@@ -260,25 +292,29 @@
                                 <StackPanel x:Name="RemotePasswordResetPanel" Visibility="Collapsed" Margin="0,12,0,0">
                                     <TextBlock Text="已绑定的邮箱" Style="{StaticResource Caption}" />
                                     <TextBox x:Name="RemotePasswordResetEmail" Style="{StaticResource GlassTextBox}"
-                                             Margin="0,5,0,8" MaxLength="254" AutomationProperties.Name="已绑定的邮箱"
+                                             Margin="0,5,0,0" AutomationProperties.Name="已绑定的邮箱"
                                              TextChanged="RemotePasswordResetInput_Changed" />
-                                    <TextBlock Text="邮箱验证码" Style="{StaticResource Caption}" />
-                                    <DockPanel Margin="0,5,0,8">
+                                    <TextBlock x:Name="RemotePasswordResetEmailFeedback" Style="{StaticResource RemoteFieldFeedback}" />
+                                    <TextBlock Text="邮箱验证码" Style="{StaticResource Caption}" Margin="0,8,0,0" />
+                                    <DockPanel Margin="0,5,0,0">
                                         <Button x:Name="RemotePasswordResetSendCode" DockPanel.Dock="Right" Content="发送验证码"
                                                 Style="{StaticResource GhostButton}" Margin="8,0,0,0"
                                                 Click="RemotePasswordResetSendCode_Click" />
-                                        <TextBox x:Name="RemotePasswordResetCode" MaxLength="6" Style="{StaticResource GlassTextBox}"
+                                        <TextBox x:Name="RemotePasswordResetCode" Style="{StaticResource GlassTextBox}"
                                                  AutomationProperties.Name="重置密码邮箱验证码"
                                                  TextChanged="RemotePasswordResetInput_Changed" />
                                     </DockPanel>
-                                    <TextBlock Text="新密码（8–128 个字符）" Style="{StaticResource Caption}" />
+                                    <TextBlock x:Name="RemotePasswordResetCodeFeedback" Style="{StaticResource RemoteFieldFeedback}" />
+                                    <TextBlock Text="新密码" Style="{StaticResource Caption}" Margin="0,8,0,0" />
                                     <PasswordBox x:Name="RemotePasswordResetValue" Style="{StaticResource GlassPasswordBox}"
-                                                 Margin="0,5,0,8" MaxLength="128" AutomationProperties.Name="重置密码的新密码"
+                                                 Margin="0,5,0,0" AutomationProperties.Name="重置密码的新密码"
                                                  PasswordChanged="RemotePasswordResetInput_Changed" />
-                                    <TextBlock Text="确认新密码" Style="{StaticResource Caption}" />
+                                    <TextBlock x:Name="RemotePasswordResetValueFeedback" Style="{StaticResource RemoteFieldFeedback}" />
+                                    <TextBlock Text="确认新密码" Style="{StaticResource Caption}" Margin="0,8,0,0" />
                                     <PasswordBox x:Name="RemotePasswordResetConfirm" Style="{StaticResource GlassPasswordBox}"
-                                                 Margin="0,5,0,0" MaxLength="128" AutomationProperties.Name="重置密码的确认密码"
+                                                 Margin="0,5,0,0" AutomationProperties.Name="重置密码的确认密码"
                                                  PasswordChanged="RemotePasswordResetInput_Changed" />
+                                    <TextBlock x:Name="RemotePasswordResetConfirmFeedback" Style="{StaticResource RemoteFieldFeedback}" />
                                     <Button x:Name="RemotePasswordResetSubmit" Content="重置密码"
                                             Style="{StaticResource PrimaryButton}" HorizontalAlignment="Left"
                                             Margin="0,10,0,0" Padding="16,7" Click="RemotePasswordResetSubmit_Click" />
@@ -303,8 +339,9 @@
                                     <TextBlock Text="绑定邮箱后可修改用户名和密码。" Style="{StaticResource Caption}" TextWrapping="Wrap" />
                                     <TextBlock Text="邮箱" Style="{StaticResource Caption}" Margin="0,8,0,0" />
                                     <TextBox x:Name="RemoteBindingAddress" Style="{StaticResource GlassTextBox}"
-                                             Margin="0,5,0,8" MaxLength="254" AutomationProperties.Name="绑定邮箱"
+                                             Margin="0,5,0,0" AutomationProperties.Name="绑定邮箱"
                                              TextChanged="RemoteBindingInput_Changed" />
+                                    <TextBlock x:Name="RemoteBindingAddressFeedback" Style="{StaticResource RemoteFieldFeedback}" />
                                 </StackPanel>
                                 <StackPanel x:Name="RemoteCredentialOptions" Visibility="Collapsed">
                                     <TextBlock x:Name="RemoteCredentialEmail" Style="{StaticResource Caption}" TextWrapping="Wrap" />
@@ -315,33 +352,37 @@
                                         <ComboBoxItem Content="修改密码" />
                                     </ComboBox>
                                 </StackPanel>
-                                <TextBlock Text="当前密码" Style="{StaticResource Caption}" />
+                                <TextBlock Text="当前密码" Style="{StaticResource Caption}" Margin="0,8,0,0" />
                                 <PasswordBox x:Name="RemoteBindingPassword" Style="{StaticResource GlassPasswordBox}"
-                                             Margin="0,5,0,8" MaxLength="128" AutomationProperties.Name="当前密码"
+                                             Margin="0,5,0,8" AutomationProperties.Name="当前密码"
                                              PasswordChanged="RemoteBindingInput_Changed" />
                                 <StackPanel x:Name="RemoteCredentialUsernameFields" Visibility="Collapsed">
                                     <TextBlock Text="新用户名" Style="{StaticResource Caption}" />
                                     <TextBox x:Name="RemoteCredentialUsername" Style="{StaticResource GlassTextBox}"
-                                             Margin="0,5,0,8" MaxLength="32" AutomationProperties.Name="新用户名"
+                                             Margin="0,5,0,0" AutomationProperties.Name="新用户名"
                                              TextChanged="RemoteBindingInput_Changed" />
+                                    <TextBlock x:Name="RemoteCredentialUsernameFeedback" Style="{StaticResource RemoteFieldFeedback}" />
                                 </StackPanel>
                                 <StackPanel x:Name="RemoteCredentialPasswordFields" Visibility="Collapsed">
-                                    <TextBlock Text="新密码（8–128 个字符）" Style="{StaticResource Caption}" />
+                                    <TextBlock Text="新密码" Style="{StaticResource Caption}" />
                                     <PasswordBox x:Name="RemoteCredentialPassword" Style="{StaticResource GlassPasswordBox}"
-                                                 Margin="0,5,0,8" MaxLength="128" AutomationProperties.Name="修改密码的新密码"
+                                                 Margin="0,5,0,0" AutomationProperties.Name="修改密码的新密码"
                                                  PasswordChanged="RemoteBindingInput_Changed" />
-                                    <TextBlock Text="确认新密码" Style="{StaticResource Caption}" />
+                                    <TextBlock x:Name="RemoteCredentialPasswordFeedback" Style="{StaticResource RemoteFieldFeedback}" />
+                                    <TextBlock Text="确认新密码" Style="{StaticResource Caption}" Margin="0,8,0,0" />
                                     <PasswordBox x:Name="RemoteCredentialPasswordConfirm" Style="{StaticResource GlassPasswordBox}"
-                                                 Margin="0,5,0,8" MaxLength="128" AutomationProperties.Name="修改密码的确认密码"
+                                                 Margin="0,5,0,0" AutomationProperties.Name="修改密码的确认密码"
                                                  PasswordChanged="RemoteBindingInput_Changed" />
+                                    <TextBlock x:Name="RemoteCredentialPasswordConfirmFeedback" Style="{StaticResource RemoteFieldFeedback}" />
                                 </StackPanel>
-                                <TextBlock Text="邮箱验证码" Style="{StaticResource Caption}" />
+                                <TextBlock Text="邮箱验证码" Style="{StaticResource Caption}" Margin="0,8,0,0" />
                                 <DockPanel Margin="0,5,0,0">
                                     <Button x:Name="RemoteBindingSendCodeButton" DockPanel.Dock="Right" Content="发送验证码"
                                             Margin="8,0,0,0" Style="{StaticResource GhostButton}" Click="RemoteBindingSendCode_Click" />
-                                    <TextBox x:Name="RemoteBindingCode" MaxLength="6" Style="{StaticResource GlassTextBox}"
+                                    <TextBox x:Name="RemoteBindingCode" Style="{StaticResource GlassTextBox}"
                                              AutomationProperties.Name="账号安全邮箱验证码" TextChanged="RemoteBindingInput_Changed" />
                                 </DockPanel>
+                                <TextBlock x:Name="RemoteBindingCodeFeedback" Style="{StaticResource RemoteFieldFeedback}" />
                                 <Button x:Name="RemoteBindingSubmitButton" Content="确认绑定" Style="{StaticResource PrimaryButton}"
                                         Margin="0,10,0,0" HorizontalAlignment="Left" Padding="16,7" Click="RemoteBindingSubmit_Click" />
                             </StackPanel>
@@ -534,7 +575,9 @@
                             <CheckBox x:Name="OnlyAutomationCheck" Content="仅管理挂机账号（可在概览中管理主账号流程）"
                                       Style="{StaticResource GlassCheckBox}" Margin="0,10,0,0"
                                       Checked="Option_Changed" Unchecked="Option_Changed"
-                                      ToolTip="主账号的远程连接、投送和更新受限。主账号自己的自动化流程可在概览中管理。" />
+                                      ToolTip="勾选后仍可管理主账号流程。取消勾选并在下方绑定 BetterGI，可直接使用本机主会话。" />
+                            <TextBlock Style="{StaticResource Caption}" Margin="24,5,0,0" TextWrapping="Wrap"
+                                       Text="取消勾选后，在下方「BetterGI 路径」绑定主会话，即可使用本机动作、自动化和已启用的模块，无需 RDP。远程查看和操作主桌面需单独启用「主会话远控」。"/>
                             <CheckBox x:Name="FallbackCheck" Content="找不到会话时，允许回退到当前用户会话"
                                       Style="{StaticResource GlassCheckBox}" Margin="0,10,0,0"
                                       Checked="Option_Changed" Unchecked="Option_Changed" />

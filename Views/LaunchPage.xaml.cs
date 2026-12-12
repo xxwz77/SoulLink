@@ -31,15 +31,8 @@ namespace SoulLink.Views
         private bool _compactLayout;
         private ScrollViewer? _sessionScroller;
 
-        /// <summary>
-        /// 在线会话的定时刷新。
-        /// ★ 原来启动台只在 Activate()（切到本页）时刷新一次，
-        ///   停在启动台时账号上下线看不到变化，必须手动点刷新或切页才更新
-        ///   （用户反馈："为什么还要按刷新才能看到变绿灯"）。
-        /// </summary>
-        private IDisposable? _sessionSub;
-        /// <summary>自动化卡片的 1 秒轻量刷新（只为状态灯的颜色交替）。</summary>
-        private IDisposable? _automationSub;
+        private readonly DesktopPageRefresh _display = new("LaunchPage");
+        private int _sessionTicks;
         private bool _refreshingSessions;
 
         private void UpdateResponsiveLayout()
@@ -98,61 +91,55 @@ namespace SoulLink.Views
             ActionList.ItemsSource = _actions;
             SessionList.ItemsSource = _sessions;
 
-            // ★ 改用统一节拍（TickHub）：3 秒一跳。
-            //   原来每个页面各建 DispatcherTimer，各自唤醒 Dispatcher，
-            //   线程池因此长期处于自旋状态（空闲 CPU 偏高的主因之一）。
-            _sessionSub = Services.TickHub.Register("LaunchPage.Session", 3, () =>
+            Unloaded += (_, _) =>
             {
-            // 只在本页可见时刷新，切走就跳过，省开销
+                SetDisplay(DesktopDisplay.Hidden);
+                StopFollower();
+                StopStatusFollower();
+            };
+        }
+
+        internal void SetDisplay(DesktopDisplay display)
+        {
+            bool wasVisible = _display.Visible;
+            bool catchUp = _display.Update(display, RefreshDisplayTick);
+            if (_display.Visible != wasVisible)
+            {
+                if (_display.Visible) BgiLogWatcher.ChannelStateMayHaveChanged += OnChannelStateMayHaveChanged;
+                else
+                {
+                    BgiLogWatcher.ChannelStateMayHaveChanged -= OnChannelStateMayHaveChanged;
+                    UnsubscribeLogCenter();
+                }
+            }
+            if (!catchUp) return;
+            _sessionTicks = 0;
+            RefreshAutomationList();
+            RefreshSessionDisplay();
+            QueueLogSnapshot();
+        }
+
+        private void RefreshDisplayTick()
+        {
             if (!IsVisible) return;
+            RefreshAutomationList();
+            if (_display.Focused && ++_sessionTicks < 3) return;
+            _sessionTicks = 0;
+            RefreshSessionDisplay();
+            if (!_display.Focused) QueueLogSnapshot();
+        }
+
+        private void RefreshSessionDisplay()
+        {
             RefreshSessions();
-            // 自动化卡片由下面的 1 秒节拍和账号选择事件刷新。
-            // 右侧原始日志：跟随点击的会话
-            // ★ 架构修正后没有本地 LogFollower 了，改用"是否订阅数据中心"判断。
-            //   内容更新由 OnLogCenterChanged 推送，这里只负责"换了会话要重新绑"。
             if (!_logCenterSubscribed) RefreshSelectedLog();
-            // 左侧：主会话显示总览，其它账号显示单账号状态
-            if (_logSession != null && _logSession.IsConsoleSession)
+            if (_logSession is { IsConsoleSession: true })
             {
-                // ★ 每轮都调用 RefreshOverview：它内部会比对"当前会话集合"
-                //   与已有卡片，账号增删/会话号变化（注销重登会换号）时自动重建，
-                //   否则出现过一次卡片后就再也不重建，新登录的账号永远不显示。
                 RefreshOverview();
                 if (_overviewRows.Count > 0) UpdateOverviewTexts();
             }
             else if (!_logCenterSubscribed && _logSession != null)
-            {
                 StartStatusFollowFor(_logSession);
-            }
-            });
-            // 业务日和结果灯会随时间变化，即便流程字段没有被写入，也要比较显示状态。
-            _automationSub = Services.TickHub.Register("LaunchPage.Automation", 1, () =>
-            {
-                if (IsVisible) RefreshAutomationList();
-            });
-            Loaded += (_, __) => { };
-            Unloaded += (_, __) => { };
-
-            // ★ 定时器启动不能只靠 Loaded：UserControl 在页面切换时
-            //   会触发 Unloaded 停表，再切回来 Loaded 不一定再触发，
-            //   导致定时器永久停摆（表现：状态/会话列表都不再刷新）。
-            //   改成 Loaded + Activate 双保险，并让 Activate 每次都确保启动。
-            Loaded += (_, __) => { };
-            Unloaded += (_, __) =>
-            {
-                // TickHub 自行管理节拍，这里只处理跟随器
-                // （页面卸载时停止跟随，避免后台一直持有文件句柄）
-                StopFollower();
-                StopStatusFollower();
-            };
-
-            // ★ 投送成功时立刻刷新通道状态，不等 3 秒轮询。
-            //
-            //   实测现象：用户投送后能用自由视角（代理已在跑），
-            //   但主界面仍显示「未投送」，切回主界面才变成「投送成功」。
-            //   原因是投送分两步（先起代理进程、后建 relay 管道），
-            //   而轮询间隔 3 秒，中间那段窗口期界面看到的是旧状态。
-            BgiLogWatcher.ChannelStateMayHaveChanged += OnChannelStateMayHaveChanged;
         }
 
         internal void SetTrustEntriesActive(bool active)
@@ -168,7 +155,7 @@ namespace SoulLink.Views
             _findManagedActionSession = actionAccountId != null && !SelectManagedActionSession();
             if (_findManagedActionSession) SessionList.SelectedItem = null;
             ReloadActions();
-            // TickHub 自行管理节拍，无需手动启停。
+            if (!_display.Visible) return;
             RefreshSessions();
             RefreshAutomationList();
         }
@@ -181,12 +168,13 @@ namespace SoulLink.Views
         {
             try
             {
-                if (Dispatcher.HasShutdownStarted) return;
+                int generation = _display.Generation;
+                if (!_display.Focused || Dispatcher.HasShutdownStarted) return;
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
                     try
                     {
-                        if (!IsLoaded) return;
+                        if (!IsLoaded || !_display.Focused || generation != _display.Generation) return;
                         RefreshSessions();
                     }
                     catch (Exception ex) { App.AppendErrorLog("LaunchPage.OnChannelStateMayHaveChanged", ex); }
@@ -206,7 +194,8 @@ namespace SoulLink.Views
 
             string user = SessionService.BareName(session.Session.UserName);
             if (string.IsNullOrWhiteSpace(user)) return null;
-            if (session.Session.IsConsoleSession && AccountScope.IsPrimaryUser(user)) return ActionEditorWindow.PrimaryAccount;
+            if (session.Session.IsConsoleSession && AccountScope.IsPrimaryUser(user))
+                return QuickActionPlan.ConfiguredPrimaryAccount(App.Config) ?? ActionEditorWindow.PrimaryAccount;
             var matches = accounts.Where(account => !string.IsNullOrWhiteSpace(account.Id) &&
                 string.Equals(SessionService.BareName(account.UserName), user, StringComparison.OrdinalIgnoreCase))
                 .Take(2).ToArray();
@@ -266,7 +255,8 @@ namespace SoulLink.Views
         {
             // ★ 防重入：定时器 3 秒触发一次，而一次查询要 ~30ms；
             //   若上次还没回来就再发，会堆积请求并让列表反复重建（闪烁）。
-            if (_refreshingSessions) return;
+            if (!_display.Visible || _refreshingSessions) return;
+            int generation = _display.Generation;
             _refreshingSessions = true;
 
             var spin = ThemeManager.AnimationsDisabled
@@ -333,10 +323,18 @@ namespace SoulLink.Views
                         }).ToList();
                     }
 
-                    await Dispatcher.InvokeAsync(async () => await ApplySessions(users)).Task.Unwrap();
+                    await Dispatcher.InvokeAsync(() => ApplySessions(users, generation)).Task.Unwrap();
                 }
                 catch { }
-                finally { _refreshingSessions = false; }
+                finally
+                {
+                    if (!Dispatcher.HasShutdownStarted)
+                        _ = Dispatcher.InvokeAsync(() =>
+                        {
+                            _refreshingSessions = false;
+                            if (_display.Visible && generation != _display.Generation) RefreshSessions();
+                        });
+                }
             });
         }
 
@@ -345,8 +343,9 @@ namespace SoulLink.Views
         /// ★ 原来每次 RefreshSessions 都先 _sessions.Clear() 再全量重建，
         ///   定时刷新时会造成明显闪烁，而且选中项会丢失。
         /// </summary>
-        private async Task ApplySessions(List<SessionInfo> users)
+        private async Task ApplySessions(List<SessionInfo> users, int generation)
         {
+            if (generation != _display.Generation || !_display.Visible) return;
             try
             {
                 // ★ 拿到各会话的 BGI 日志最后写入时间，用于"空闲"分级。
@@ -395,6 +394,7 @@ namespace SoulLink.Views
                     channelSessions = new HashSet<int>();
                 }
 
+                if (generation != _display.Generation || !_display.Visible) return;
                 // 移除已消失的会话（按 会话ID + 用户名 判定）
                 for (int i = _sessions.Count - 1; i >= 0; i--)
                 {
@@ -556,7 +556,8 @@ namespace SoulLink.Views
                 // 页面标题固定为"运行状态"（左栏主题），只切换副标题
                 if (isMain)
                 {
-                    PageSubtitle.Text = "所有挂机账号的运行情况";
+                    PageSubtitle.Text = QuickActionPlan.ConfiguredPrimaryAccount(App.Config) == null
+                        ? "所有挂机账号的运行情况" : "已绑定账号的 BGI 运行情况";
 
                     // 总览模式
                     OverviewPanel.Visibility = Visibility.Visible;
@@ -613,6 +614,8 @@ namespace SoulLink.Views
         /// <summary>刷新总览列表（哪些账号在跑 BGI、各自进度）。</summary>
         private void RefreshOverview()
         {
+            int generation = _display.Generation;
+            if (!_display.Visible) return;
             _ = Task.Run(() =>
             {
                 try
@@ -622,7 +625,8 @@ namespace SoulLink.Views
                     {
                         try
                         {
-                            // ★ 只列出**已绑定 BGI 路径**的账号（主会话除外）。
+                            if (generation != _display.Generation || !_display.Visible || _logSession?.IsConsoleSession != true) return;
+                            // ★ 只列出已绑定 BGI 路径且在当前管理范围内的账号。
                             //
                             //   用户要求：未绑定的直接不显示，把空间让出来。
                             //   这跟"今天没跑过"是两回事 —— 未绑定 = 我们根本没有它的
@@ -773,6 +777,8 @@ namespace SoulLink.Views
         /// <summary>更新总览里每个账号的进度文字（**只读 BgiLogCenter 快照**）。</summary>
         private void UpdateOverviewTexts()
         {
+            int generation = _display.Generation;
+            if (!_display.Visible) return;
             _ = Task.Run(() =>
             {
                 try
@@ -846,6 +852,7 @@ namespace SoulLink.Views
 
                     Dispatcher.InvokeAsync(() =>
                     {
+                        if (generation != _display.Generation || !_display.Visible || _logSession?.IsConsoleSession != true) return;
                         foreach (var (row, st, running, ranToday) in results)
                         {
                             try
@@ -1063,7 +1070,9 @@ namespace SoulLink.Views
         private void RefreshSelectedLog(bool force = false)
         {
             var sess = _logSession;
-            if (sess == null) return;
+            if (sess == null || !_display.Visible) return;
+            int generation = _display.Generation;
+            bool Current() => generation == _display.Generation && _display.Visible && ReferenceEquals(sess, _logSession);
 
             _ = Task.Run(() =>
             {
@@ -1074,6 +1083,7 @@ namespace SoulLink.Views
                     {
                         Dispatcher.InvokeAsync(() =>
                         {
+                            if (!Current()) return;
                             StopFollower();
                             LogMeta.Text = sess.UserName + " · 未发现 BetterGI";
                             _logText = "该会话中没有正在运行的 BetterGI 进程。\n\n" +
@@ -1089,19 +1099,21 @@ namespace SoulLink.Views
                     {
                         Dispatcher.InvokeAsync(() =>
                         {
+                            if (!Current()) return;
                             LogMeta.Text = "PID " + inst.Pid + " · 实时跟随中";
                         });
                         return;
                     }
 
                     // 重新建立跟随器（换会话 / 换文件 / 首次）
-                    _logFile = inst.LogFile;
                     int pid = inst.Pid;
                     string user = sess.UserName;
 
                     Dispatcher.InvokeAsync(() =>
                     {
+                        if (!Current()) return;
                         StopFollower();
+                        _logFile = inst.LogFile;
                         LogTitle.Text = "BGI 实时日志 · " + user;
                         LogMeta.Text = "PID " + pid + " · 数据中心";
                         _logText = "";
@@ -1281,7 +1293,9 @@ namespace SoulLink.Views
 
         private void StartStatusFollowFor(SessionInfo sess)
         {
-            if (sess == null) return;
+            if (sess == null || !_display.Visible) return;
+            int generation = _display.Generation;
+            bool Current() => generation == _display.Generation && _display.Visible && ReferenceEquals(sess, _logSession);
 
             // ★ 已经在跟随同一个会话 → 直接返回。
             //   原来每 2 秒定时器都会进来一次，走到"文件没变"分支也会重写 StatusMeta，
@@ -1304,9 +1318,13 @@ namespace SoulLink.Views
                         // 跨天切换：换文件
                         SoulLink.Controls.RdpConsole.Debug(
                             "日志跨天切换：会话 " + sess.Id + " → " + System.IO.Path.GetFileName(cur.LogFile));
-                        _statusFollower?.Dispose();
-                        _statusFollower = null;
-                        _statusSessionId = 0;
+                        _ = Dispatcher.InvokeAsync(() =>
+                        {
+                            if (!Current()) return;
+                            _statusFollower?.Dispose();
+                            _statusFollower = null;
+                            _statusSessionId = 0;
+                        });
                     }
                     catch { }
                 });
@@ -1325,6 +1343,7 @@ namespace SoulLink.Views
                     {
                         Dispatcher.InvokeAsync(() =>
                         {
+                            if (!Current()) return;
                             StopStatusFollower();
                             StatusMeta.Text = user + " · 未运行 BGI";
                             StatusGroup.Text = "—";
@@ -1338,8 +1357,12 @@ namespace SoulLink.Views
                     // 文件没变 + 跟随器活着 → 不重建
                     if (inst.LogFile == _statusFile && _statusFollower != null)
                     {
-                        _currentStatusUser = user;
-                        Dispatcher.InvokeAsync(() => StatusMeta.Text = user + " · 实时跟随中");
+                        Dispatcher.InvokeAsync(() =>
+                        {
+                            if (!Current()) return;
+                            _currentStatusUser = user;
+                            StatusMeta.Text = user + " · 实时跟随中";
+                        });
                         return;
                     }
 
@@ -1349,15 +1372,9 @@ namespace SoulLink.Views
                     string logFile = inst.LogFile;
                     int pid = inst.Pid;
 
-                    // ★ 竞态修复：会话号必须**立刻**记下来。
-                    //   原来只在 Dispatcher.InvokeAsync 内部赋值，而那是异步的；
-                    //   2 秒定时器如果在这之前进来，会看到 _statusSessionId 还是 0，
-                    //   于是又走一遍"发现 BGI → 新建跟随器 → 清空状态"，
-                    //   表现就是状态闪一下就变回横杠、越刷越乱。
-                    _statusSessionId = sid;
-
                     Dispatcher.InvokeAsync(() =>
                     {
+                        if (!Current()) return;
                         StopStatusFollower();             // 内部会把 _statusSessionId/_statusFile 清 0
                         _statusSessionId = sid;           // ★ 清完必须重新写回
                         _currentStatusUser = user;        // ★ 快照抄取用
@@ -1788,6 +1805,13 @@ namespace SoulLink.Views
         /// <summary>数据中心有新数据 → 拉最新快照刷新界面（完全不碰文件）。</summary>
         private void OnLogCenterChanged()
         {
+            if (_display.Focused) QueueLogSnapshot();
+        }
+
+        private void QueueLogSnapshot()
+        {
+            int generation = _display.Generation;
+            if (!_display.Visible) return;
             try
             {
                 var sess = _logSession;
@@ -1814,7 +1838,7 @@ namespace SoulLink.Views
                     {
                         try
                         {
-                            if (_logSession == null) return;
+                            if (!_display.Visible || generation != _display.Generation || _logSession == null) return;
                             string text = TailTextOf(BgiLogCenter.SnapshotByUser(_logSession.UserName));
                             if (text.Length == 0) return;
                             if (text == _logText) return;          // 内容没变：零开销
@@ -1860,7 +1884,11 @@ namespace SoulLink.Views
 
                 // 左侧状态面板也从快照刷新（节流由 ScheduleStatusRebuild 保证）
                 if (_statusSessionId > 0)
-                    Dispatcher.InvokeAsync(() => { try { ApplyCenterSnapshot(); } catch { } });
+                    Dispatcher.InvokeAsync(() =>
+                    {
+                        if (!_display.Visible || generation != _display.Generation) return;
+                        try { ApplyCenterSnapshot(); } catch { }
+                    });
             }
             catch { }
         }
@@ -2291,6 +2319,30 @@ namespace SoulLink.Views
                 OpenFlowEditor(f, acc);
             };
             btns.Children.Add(btnEdit);
+
+            if (!string.IsNullOrWhiteSpace(f.EditorPlanId) && App.Config.Automations.Any(plan =>
+                plan.Id == f.EditorPlanId && FlowEdits.SameOwner(plan, f)))
+            {
+                var joint = new Button
+                {
+                    Style = (Style)FindResource("GhostButton"), Content = "联合编辑",
+                    ToolTip = "和大号排程一起编辑，两边仍分别运行", Margin = new Thickness(4, 0, 0, 0)
+                };
+                joint.Click += (_, _) =>
+                {
+                    try
+                    {
+                        var draft = WorkbenchMergeService.Reopen(App.Config, f)
+                            ?? throw new InvalidOperationException("关联排程已变化，请重新检查排程。");
+                        OpenFlowEditor(draft.Flow, account, isNew: true, merge: draft);
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        ThemedMessage.Info(Window.GetWindow(this), "无法联合编辑", ex.Message);
+                    }
+                };
+                btns.Children.Add(joint);
+            }
 
             var btnDel = new Button
             {
@@ -2854,9 +2906,6 @@ namespace SoulLink.Views
         {
             get
             {
-                // 主会话不参与 BGI 活跃度判断，固定绿色（用户正在操作）
-                if (Session.IsConsoleSession) return 0;
-
                 // ★ 未绑定：不是"异常红"，而是"未知"——用黄色，避免误导成故障。
                 if (!BgiBound) return 1;
 
@@ -2916,15 +2965,12 @@ namespace SoulLink.Views
             }
         }
 
-        /// <summary>
-        /// 主会话不显示 BGI 段。
-        /// ★ 用户要求：「主用户不需要检测 BGI，应该直接未绑定」。
-        ///   再加一条：**不在配置里的账号**也不检测 BGI（它们根本不是挂机账号）。
-        /// </summary>
         public System.Windows.Visibility BgiVisibility
-            => Session.IsConsoleSession || !IsManaged
-                ? System.Windows.Visibility.Collapsed
-                : System.Windows.Visibility.Visible;
+            => (Session.IsConsoleSession
+                ? BgiBound && QuickActionPlan.ConfiguredPrimaryAccount(App.Config) is { } primary &&
+                    string.Equals(SessionService.BareName(primary.UserName), SessionService.BareName(Session.UserName), StringComparison.OrdinalIgnoreCase)
+                : IsManaged)
+                ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
 
         private bool _hasChannel;
         /// <summary>该会话是否已有可用注入通道（由外部按活代理探测结果填充）。</summary>
@@ -2995,13 +3041,11 @@ namespace SoulLink.Views
 
         /// <summary>
         /// **BGI 活跃度**文字（单行显示时用，与连接状态用固定颜色圆点隔开）。
-        /// 主会话不显示（用户在操作，不需要看 BGI）。
         /// </summary>
         public string BgiText
         {
             get
             {
-                if (Session.IsConsoleSession) return "";
                 // ★ 未绑定优先：没绑定就不知道它跑没跑，不能说"未运行"。
                 if (!BgiBound) return "BGI 未绑定";
                 if (BgiLastWrite == null) return "BGI 未运行";

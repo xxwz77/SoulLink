@@ -85,14 +85,14 @@ internal sealed class EnduranceFrame : IDisposable
     }
     internal bool IsBounded => Width is >0 and <=4096 && Height is >0 and <=4096 &&
         (long)Width*Height<=8_388_608 && Revision>0 && SourceOffset is 0 or 48 &&
-        BorrowPixels()?.Length==SourceOffset+(long)Width*Height*4;
+        Packet.Length==SourceOffset+(long)Width*Height*4;
     internal EnduranceFrame(EnduranceAttempt attempt,long revision,int width,int height,DevSustainFrameBuffers.Lease own,
         int offset,DevCopyMode mode,DevCopyAccounting? counters)
     {
         Attempt=attempt;Revision=revision;Width=width;Height=height;_borrowed=own;
         SourceOffset=offset;_copies=counters;_copyMode=mode;
     }
-    internal byte[]? BorrowPixels() => _pixels ?? _borrowed?.Data;
+    internal ReadOnlySpan<byte> Packet=>_borrowed is {} lease ? lease.Bytes : _pixels;
     internal DevSustainFrameBuffers.Lease? TakeLease()=>Interlocked.Exchange(ref _borrowed,null);
     internal void CountDrop()=>_copies?.Drop(_copyMode);
     internal void CountWpfWrite()=>_copies?.WpfWrite(_copyMode,checked(Width*Height*4));

@@ -61,7 +61,8 @@ internal sealed class NativeManualKeyboard
         var view = _owner;
         var scope = view?.ReadKeyboardScope();
         bool suppress = _presses.Handle(code, flags, key.Down, scope.HasValue ? _capture : 0,
-            (evt, repeat) => scope.HasValue && view!.QueueKeyboard(scope.Value, evt, repeat));
+            (evt, repeat) => scope.HasValue && (view!.LocalKey(scope.Value,key,evt,repeat) ||
+                view.QueueKeyboard(scope.Value, evt, repeat)));
         StopIfReleased();
         return suppress;
     }

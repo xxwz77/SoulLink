@@ -20,7 +20,7 @@ public sealed class CoopDogfoodPlugin : ISoulLinkDesktopPlugin
 
     public void Start()
     {
-        _rules ??= new CoopRideRules(BetterGiGroupLaunchHost.Instance, _launchSettings);
+        _rules ??= new CoopRideRules(BetterGiGroupLaunchHost.Instance, _launchSettings, _manualHostTasks);
         _access ??= LobbyPage.StartCoopWaitRoomAccess(_rules);
         CoopMainOnlineRuntime.Start(LobbyPage.ResolveCoopWaitRoomAccess());
         _releaseSchedule ??= new CoopReleaseSchedule(_access, _manualHostTasks, _launchSettings, AppIdentity.DataDir);

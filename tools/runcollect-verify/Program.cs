@@ -14,6 +14,16 @@ internal static class Program
     private static async Task<int> Main()
     {
         Console.OutputEncoding = Encoding.UTF8;
+        if (Environment.GetEnvironmentVariable("RUN_COLLECT_COOP_GUEST_ONLY") == "1")
+        {
+            await CoopGuestCompletionCheck.RunAsync();
+            return 0;
+        }
+        if (Environment.GetEnvironmentVariable("RUN_COLLECT_PICK_INTERACTION_ONLY") == "1")
+        {
+            await PickInteractionCheck.RunAsync();
+            return 0;
+        }
         if (Environment.GetEnvironmentVariable("RUN_COLLECT_INTERRUPTIONS_ONLY") == "1")
         {
             await ScenarioRequestedInterruptions();

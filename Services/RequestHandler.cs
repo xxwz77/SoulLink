@@ -93,10 +93,24 @@ namespace SoulLink.Services
             Account? account = null;
 
             if (!string.IsNullOrWhiteSpace(req.Account))
-                account = cfg.Accounts.FirstOrDefault(a =>
-                    string.Equals(a.Id, req.Account, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(a.UserName, SessionService.BareName(req.Account), StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(a.UserName, req.Account, StringComparison.OrdinalIgnoreCase));
+            {
+                var matches = cfg.Accounts.Where(a => string.Equals(a.Id, req.Account,
+                    StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+                if (matches.Length == 0)
+                {
+                    string bare = SessionService.BareName(req.Account);
+                    var named = cfg.Accounts.Where(a => string.Equals(a.UserName, req.Account, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(a.UserName, bare, StringComparison.OrdinalIgnoreCase)).ToArray();
+                    matches = named.Where(AccountScope.UsesLocalDelivery).Take(2).ToArray();
+                    if (matches.Length == 0 && named.Length > 0)
+                        return new IpcResponse { Ok = false, Message = "该账号未配置本机 Windows 会话。" };
+                }
+                if (matches.Length > 1)
+                    return new IpcResponse { Ok = false, Message = "找到多个同名本机账号，请指定账号 ID。" };
+                account = matches.SingleOrDefault();
+                if (account != null && !AccountScope.UsesLocalDelivery(account))
+                    return new IpcResponse { Ok = false, Message = "该账号未配置本机 Windows 会话。" };
+            }
 
             if (account != null)
             {
@@ -109,8 +123,6 @@ namespace SoulLink.Services
             else if (!string.IsNullOrWhiteSpace(req.Account))
             {
                 userName = req.Account!;
-                account = cfg.Accounts.FirstOrDefault(a =>
-                    string.Equals(a.UserName, SessionService.BareName(userName), StringComparison.OrdinalIgnoreCase));
             }
 
             if (string.IsNullOrWhiteSpace(userName))
@@ -125,7 +137,8 @@ namespace SoulLink.Services
             var targetAccount = account ?? new Account { UserName = userName };
             var sessions = SessionService.FilterUsers(await SessionService.QueryAsync().ConfigureAwait(false));
             SessionInfo? session = sessionOverride.HasValue
-                ? sessions.FirstOrDefault(s => s.Id == sessionOverride.Value)
+                ? sessions.FirstOrDefault(s => s.Id == sessionOverride.Value && string.Equals(
+                    SessionService.BareName(s.UserName), SessionService.BareName(userName), StringComparison.OrdinalIgnoreCase))
                 : SessionService.Find(sessions, userName);
 
             if (session == null)

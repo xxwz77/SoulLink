@@ -139,6 +139,9 @@ internal static class AutomationScheduleCheck
             Console.WriteLine($"quiet flows={count} ticks=180 full-scans fixed/planned={fixedRate.Scans}/{planned.Scans} allocated bytes={fixedRate.Bytes}/{planned.Bytes}");
         }
         CheckNextDueBoundaries();
+        CheckCoopWake();
+        await CheckScheduledReopen();
+        CheckPreciseCatchUp();
         await CheckClockAndResume();
 #if WINDOWS
         await CheckClockNotification();
@@ -203,6 +206,91 @@ internal static class AutomationScheduleCheck
         graph = new PlcExecutionGraph(flow);
         Require(FlowScanSchedule.AfterScan(flow, graph, now, false).At == now.Date.AddHours(4),
             "An independent completed path wakes at its own local business-day boundary.");
+    }
+
+    private static void CheckCoopWake()
+    {
+        var now = new DateTime(2040, 2, 3, 4, 35, 27, 120);
+        foreach (var type in new[] { FlowNodeType.CondBgiTaskCompleted, FlowNodeType.CondCoopLogAfterBulk,
+            FlowNodeType.CondCoopHostFinished, FlowNodeType.CondCoopHostFailed })
+        {
+            var contact = Contact(type);
+            contact.Set("task", "upstream");
+            var flow = BuildFlow(contact);
+            var graph = new PlcExecutionGraph(flow);
+            Require(FlowScanSchedule.AfterScan(flow, graph, now, false).At == DateTime.MaxValue,
+                "A cooperative condition cannot poll before its upstream task.");
+            flow.ActionResults["upstream"] = new() { Ok = true };
+            var next = FlowScanSchedule.AfterScan(flow, graph, now, false);
+            Require(next.At == FlowScanSchedule.NextSecond(now) && next.Wake == (FlowWake.Logs | FlowWake.Accounts),
+                "Verified upstream tasks wake on changes with a next-second fallback.");
+        }
+    }
+
+    private static async Task CheckScheduledReopen()
+    {
+        foreach (var hour in new[] { 0, 4 })
+        {
+            var boundary = new DateTime(2040, 2, 4, hour, 0, 0);
+            using var f = new Harness();
+            var flow = BuildFlow(Calendar(boundary));
+            var end = new FlowNode { Kind = FlowNodeKind.Terminate, Type = FlowNodeType.ActEndFlow, DayBoundaryHour = hour };
+            flow.Edges.Add(new() { From = flow.Nodes[^1].Id, To = end.Id });
+            flow.Nodes.Add(end);
+            f.Prepare(flow);
+            PlcLogic.SetEndToday(flow, end, boundary.AddSeconds(-10), enabled: false);
+            long timestamp = Stopwatch.GetTimestamp();
+            for (int second = -10; second <= 2; second++)
+            {
+                f.Tick(boundary.AddSeconds(second).AddMilliseconds(250), timestamp + Stopwatch.Frequency * second);
+                await f.Drain();
+            }
+            Require(f.Actions == 1 && f.CauseAt == boundary,
+                $"A continuously running strict schedule was lost as its END reopened at {hour}:00.");
+        }
+    }
+
+    private static void CheckPreciseCatchUp()
+    {
+        var at = new DateTime(2040, 2, 3, 23, 59, 55);
+        var node = Calendar(at);
+        node.Set("recurrence", "once");
+        node.Set("startDate", "2040-02-03");
+        node.Set("catchUpSeconds", "86410");
+        var flow = BuildFlow(node);
+        var limit = at.AddSeconds(86410);
+        Require(PlcSchedule.Sample(flow, node, limit).TriggerAt == at && PlcSchedule.Next(flow, node, limit)?.At == at,
+            "A seconds-based catch-up window may span multiple local dates, including its exact deadline.");
+        Require(!PlcSchedule.Sample(flow, node, limit.AddTicks(1)).Value, "An expired occurrence cannot run.");
+        flow.CreatedAt = at.AddTicks(1);
+        Require(!PlcSchedule.Sample(flow, node, limit).Value, "An occurrence before creation cannot run.");
+        flow.CreatedAt = null;
+        node.Set("recurrence", "daily");
+        Require(PlcSchedule.Sample(flow, node, limit).TriggerAt == at.AddDays(1), "Only the latest missed slot should run.");
+        PlcSchedule.MarkTriggered(flow, node, at.AddDays(1));
+        Require(!PlcSchedule.Sample(flow, node, limit).Value, "Restart cannot replay a consumed slot.");
+
+        foreach (var recurrence in new[] { "weekly", "monthly", "yearly", "intervalDays" })
+        {
+            var periodic = Calendar(at);
+            periodic.Set("recurrence", recurrence);
+            periodic.Set("weekDays", ((int)at.DayOfWeek).ToString(CultureInfo.InvariantCulture));
+            periodic.Set("month", "2");
+            periodic.Set("dayOfMonth", "3");
+            periodic.Set("startDate", "2040-01-28");
+            periodic.Set("intervalDays", "3");
+            periodic.Set("catchUpSeconds", "86410");
+            periodic.Set("stepSeconds", "10");
+            var shifted = BuildFlow(periodic);
+            shifted.ScheduleFireCount[periodic.Id] = 1;
+            var signal = PlcSchedule.Sample(shifted, periodic, limit.AddSeconds(10));
+            Require(signal.ScheduleDay == at.Date && signal.TriggerAt == at.AddSeconds(10),
+                $"A {recurrence} task shifted past midnight must consume the original schedule date.");
+        }
+        var hourly = Calendar(at);
+        hourly.Set("catchUpHours", "24");
+        Require(!PlcSchedule.Sample(BuildFlow(hourly), hourly, at.AddSeconds(10)).Value,
+            "Legacy hour-based catch-up must still stop at midnight.");
     }
 
     private static async Task CheckClockAndResume()

@@ -12,6 +12,8 @@ public sealed class SoulLinkRdpPlugin : ISoulLinkRdpModule
     private bool _accepting;
 
     public string Id => "soullink-rdp";
+    public bool SupportsCpuGfx => true;
+    public bool SupportsConfiguredLocalGfx => true;
     public string? PackageDirectory { get; private set; }
 
     public void BindVerifiedPackage(string directory) => PackageDirectory = directory;

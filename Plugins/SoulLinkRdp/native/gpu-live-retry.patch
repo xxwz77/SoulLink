@@ -1,0 +1,108 @@
+--- a/src/gpu_gfx.rs
++++ b/src/gpu_gfx.rs
+@@ -103,6 +103,7 @@
+     reduced: bool,
+     last_attempt: Option<Instant>,
+     retry_at: Option<Instant>,
++    swap_busy: bool,
+ }
+ 
+ impl PresentCadence {
+@@ -326,6 +327,9 @@
+         let handle=self.open_native()?;
+         let mut o=Observation::default();
+         let hr=unsafe{sl_gpu_tab_present(handle,&mut o)};
++        // Stage 48 is DXGI_ERROR_WAS_STILL_DRAWING. Occlusion, resizing and
++        // mode transitions should keep the normal transport wait instead.
++        self.cadence.swap_busy=hr==1 && o.stage==48;
+         self.observe(o);
+         self.observe_present(id,mask,hr,Instant::now())
+     }
+@@ -361,6 +365,12 @@
+             return None;
+         }
+         self.committed
++    }
++
++    fn live_retry_deadline(&self)->Option<Instant> {
++        if !self.cadence.swap_busy || !self.verified || self.cadence.reduced {return None;}
++        self.pending_completed_frame()?;
++        self.cadence.retry_at
+     }
+ 
+     fn first_present_retry_deadline(&self)->Option<Instant> {
+@@ -521,6 +531,10 @@
+     let dvc=result.static_channels.get_by_channel_id_mut(id)?.channel_processor_downcast_mut::<DrdynvcClient>()?;
+     let mut channel=dvc.get_dvc_mut::<GpuProbe>()?;
+     Some(change(channel.processor_mut()))
++}
++
++pub(crate) fn live_retry_deadline(result:&ConnectionResult)->Option<Instant> {
++    probe(result)?.live_retry_deadline()
+ }
+ 
+ pub(crate) fn first_present_retry_deadline(result:&ConnectionResult)->Option<Instant> {
+@@ -706,6 +720,31 @@
+     }
+ 
+     #[test]
++    fn live_retry_only_for_a_visible_intact_pending_frame_under_gpu_backpressure() {
++        let target=Target{hwnd:0,low:0,high:0,offer:1,evidence:Arc::default()};
++        let mut probe=GpuProbe::new(target,Arc::new(Ticket::default()),Arc::default(),(320,192));
++        probe.mapped=Some(1);
++        probe.committed=Some((7,1));
++        probe.verified=true;
++        let now=Instant::now();
++        probe.observe_present(7,1,1,now).unwrap();
++        assert_eq!(probe.live_retry_deadline(),None); // occluded
++        probe.cadence.swap_busy=true;
++        assert_eq!(probe.live_retry_deadline(),Some(now+Duration::from_millis(16)));
++        probe.visible=false;
++        assert_eq!(probe.live_retry_deadline(),None);
++        probe.visible=true;
++        probe.cadence.reduced=true;
++        assert_eq!(probe.live_retry_deadline(),None);
++        probe.cadence.reduced=false;
++        probe.active=Some(Frame{wire:8,changed:true,codec_mask:1});
++        assert_eq!(probe.live_retry_deadline(),None);
++        probe.active=None;
++        probe.observe_present(7,1,0,now).unwrap();
++        assert_eq!(probe.live_retry_deadline(),None);
++    }
++
++    #[test]
+     fn reduced_presentation_is_bounded_and_reveal_or_normal_can_present_immediately() {
+         let start=Instant::now();
+         let ms=Duration::from_millis;
+--- a/src/retained_gfx.rs
++++ b/src/retained_gfx.rs
+@@ -199,6 +199,8 @@
+                 return self.stop(Stop::TransportEnded);
+             }
+         }
++        #[cfg(feature="a3-gpu-tab")]
++        let mut retried=false;
+         for _ in 0..32 {
+             #[allow(unused_mut)]
+             let mut gpu_visible=_gpu_visible;
+@@ -270,10 +272,20 @@
+             }
+             let remaining = deadline.saturating_duration_since(Instant::now());
+             if remaining.is_zero() { return self.report(Stop::Budget, 0); }
++            // Wake once at the DXGI retry deadline rather than waiting up to
++            // a whole transport poll for another packet on a static desktop.
++            #[cfg(feature="a3-gpu-tab")]
++            let retry=if gpu && gpu_visible && !retried && self.remote_output.is_some() {
++                crate::gpu_gfx::live_retry_deadline(result).filter(|at|*at<deadline)
++            }else{None};
++            #[cfg(feature="a3-gpu-tab")]
++            let remaining=retry.map_or(remaining,|at|at.saturating_duration_since(Instant::now()));
+             let (kind, wire) = match tokio::time::timeout(remaining, framed.read_pdu()).await {
+                 Ok(Ok(pdu)) => pdu,
+                 Ok(Err(_)) if framed.peek().is_empty() => return self.stop(Stop::TransportEnded),
+                 Ok(Err(_)) => return self.stop(Stop::FramingFailure),
++                #[cfg(feature="a3-gpu-tab")]
++                Err(_) if retry.is_some() => {retried=true;continue;}
+                 Err(_) => return self.report(Stop::Deadline, 0),
+             };
+             if kind != Action::FastPath {

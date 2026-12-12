@@ -46,7 +46,7 @@ namespace SoulLink.Services
             {
                 var expected = (SecurityIdentifier)new NTAccount(domain, user).Translate(typeof(SecurityIdentifier));
                 using var current = WindowsIdentity.GetCurrent();
-                return expected.Equals(current.User) ? null : expected.Value;
+                return current.User is not { } self || expected.Equals(self) ? null : expected.Value;
             }
             catch { return null; }
         }
@@ -250,6 +250,55 @@ namespace SoulLink.Services
             return string.Equals(Normalize(Path.GetFileName(path)), Normalize(name), StringComparison.OrdinalIgnoreCase);
         }
 
+        private static bool HasGameSlimPrivileges() => Environment.IsPrivilegedProcess;
+
+        private static List<GameProcess> ReadGameProcesses(RdpSessionOperation.Session login,
+            HashSet<string> allowed, out int unreadable)
+        {
+            var targets = new List<GameProcess>();
+            unreadable = 0;
+            if (allowed.Count == 0) return targets;
+            foreach (var process in Process.GetProcesses())
+            {
+                using (process)
+                {
+                    try
+                    {
+                        if (process.SessionId != login.Id || !allowed.Contains(process.ProcessName)) continue;
+                        string name = process.ProcessName;
+                        using var handle = OpenProcess(ProcessQueryLimitedInformation, false, process.Id);
+                        if (TryReadIdentity(handle, process.Id, login.Id, login.OwnerSid, name, out long started, out string path))
+                            targets.Add(new(process.Id, name, path, started));
+                        else unreadable++;
+                    }
+                    catch (Exception error) when (error is Win32Exception or InvalidOperationException)
+                    {
+                        // The process may no longer exist by the time it is examined.
+                    }
+                }
+            }
+            return targets;
+        }
+
+        private static bool TryTrimGameProcess(GameProcess target, RdpSessionOperation.Session login,
+            Func<bool> authorized, out string error)
+        {
+            const uint processSetQuota = 0x0100;
+            error = "进程身份已变更或无法核对";
+            if (target.Pid <= 4 || target.Started < login.LogonTime) return false;
+            using var handle = OpenProcess(ProcessQueryLimitedInformation | processSetQuota, false, target.Pid);
+            if (!TryReadIdentity(handle, target.Pid, login.Id, login.OwnerSid, target.Name, out long started, out string path)
+                || started != target.Started || !string.Equals(path, target.Path, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!authorized())
+            {
+                error = "账号授权、清理设置或 Windows 登录已变化";
+                return false;
+            }
+            if (K32EmptyWorkingSet(handle)) return true;
+            error = new Win32Exception(Marshal.GetLastWin32Error()).Message;
+            return false;
+        }
+
         private static bool OwnsProcess(SafeProcessHandle process, string owner)
         {
             if (!OpenProcessToken(process, 8, out var token)) return false;
@@ -269,6 +318,7 @@ namespace SoulLink.Services
         [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetProcessTimes(SafeProcessHandle process, out long created, out long exited, out long kernel, out long user);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags, StringBuilder path, ref int size);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern bool TerminateProcess(SafeProcessHandle process, uint exitCode);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern bool K32EmptyWorkingSet(SafeProcessHandle process);
         [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(SafeProcessHandle process, uint milliseconds);
         [DllImport("advapi32.dll", SetLastError = true)] private static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
     }

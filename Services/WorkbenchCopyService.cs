@@ -57,7 +57,13 @@ internal static class WorkbenchCopyService
         {
             var copy = CopyAction(config, action, target, pending, reuse: false);
             config.Actions.Add(copy);
-            ConfigStore.Save(config);
+            try { ConfigStore.SaveConfirmed(config); }
+            catch (Exception ex)
+            {
+                config.Actions.Remove(copy);
+                App.AppendErrorLog("Workbench.CopyAction", ex);
+                return Failed("写入配置失败，已撤销本次复制。");
+            }
             return new(true, copy.Id, "快捷动作已复制到「" + target.Caption + "」。");
         }
 
@@ -84,13 +90,21 @@ internal static class WorkbenchCopyService
         }
 
         var copyFlow = FlowEdits.Commit(draft, null, DateTime.Now, null);
+        bool persisted = false;
         if (!FlowRunner.TryEditIdleFlow(copyFlow.Id, () =>
         {
             config.Actions.AddRange(pending);
             config.Automations.Add(copyFlow);
+            try { ConfigStore.SaveConfirmed(config); persisted = true; }
+            catch (Exception ex)
+            {
+                config.Automations.Remove(copyFlow);
+                foreach (var item in pending) config.Actions.Remove(item);
+                App.AppendErrorLog("Workbench.CopyFlow", ex);
+            }
         })) return Failed("无法保存复制流程，请重试。");
 
-        ConfigStore.Save(config);
+        if (!persisted) return Failed("写入配置失败，已撤销本次复制。");
         return new(true, copyFlow.Id, "自动化已复制到「" + target.Caption + "」，请检查后启用。");
     }
 
@@ -111,6 +125,11 @@ internal static class WorkbenchCopyService
         var action = kind == "action" && config.Actions.Where(item => item?.Id == id).Take(2).ToArray() is [var unique]
             ? unique : null;
         var flow = kind == "automation" ? config.Automations.FirstOrDefault(item => item.Id == id) : null;
+        if (flow != null && FlowNodeCatalog.BoundPlan(flow))
+        {
+            error = "联机排程绑定当前角色，请在目标会话的联机狗粮设置中生成独立排程。";
+            return null;
+        }
         var ownerId = action?.AccountId ?? flow?.AccountId;
         if (action != null && string.IsNullOrWhiteSpace(ownerId)) ownerId = QuickActionPlan.Targets(action).FirstOrDefault();
         var owner = accounts.FirstOrDefault(account => account.Id == ownerId);

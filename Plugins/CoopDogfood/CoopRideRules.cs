@@ -6,12 +6,13 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
+using SoulLink.CoopDogfood.Native;
 using SoulLink.Services;
 using SoulLink.Views;
 
 namespace SoulLink.Plugins.CoopDogfood;
 
-internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchSettings launchSettings) :
+internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchSettings launchSettings, CoopManualHostTasks manualHostTasks) :
     ICoopRideRules, ICoopScheduledSessionRules, ICoopMainRoleWindowSource
 {
     private readonly CoopLaunchQueue _launchQueue = new(launchSettings);
@@ -25,6 +26,8 @@ internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchS
     private const string RideScriptPrefix = "SoulLinkCoop_ArtifactsGroupPurchasing_";
 
     public CoopMainRoleWindow? RoleWindow(CoopMainOnlineKey key, string accountId) => launchSettings.RoleWindow(key, accountId);
+    public bool HoldRoleWindowAfterRide(CoopPresenceAccess access, CoopSelection selection, CoopPresenceRide ride) =>
+        manualHostTasks.HoldRoleWindowAfterRide(access, selection, ride);
     public bool GuestCycleConfirmed(CoopMainOnlineKey key, string accountId, CoopMainRoleWindow window, DateOnly cycle) =>
         _roleCycles.Confirmed(CoopLaunchSettings.RoleWindowKey(key, accountId), window, cycle);
     public void ConfirmGuestCycle(CoopMainOnlineKey key, string accountId, CoopMainRoleWindow window, DateOnly cycle) =>

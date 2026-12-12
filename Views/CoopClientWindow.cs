@@ -6,7 +6,9 @@ using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Input;
 using Microsoft.Win32;
 using SoulLink.CoopDogfood.Native;
 using SoulLink.Models;
@@ -22,12 +24,39 @@ internal sealed class CoopClientWindow : Window
     private readonly TextBox _relay = new() { MaxLength = 250 };
     private readonly TextBox _username = new() { MaxLength = 128 };
     private readonly PasswordBox _password = new() { MaxLength = 256 };
-    private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Margin = new(0, 8, 0, 4) };
-    private readonly DockPanel _layout = new() { Margin = new(22) };
-    private readonly StackPanel _login = new() { MaxWidth = 460, Margin = new(0, 14, 0, 0) };
-    private readonly WrapPanel _toolbar = new() { Margin = new(0, 8, 0, 6) };
-    private readonly ContentControl _room = new();
-    private readonly TextBox _betterGiPath = new() { IsReadOnly = true, MinWidth = 250, MaxWidth = 600 };
+    private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Margin = new(0, 5, 0, 8) };
+    private readonly DockPanel _layout = new() { Margin = new(14), UseLayoutRounding = true };
+    private readonly StackPanel _login = new();
+    private readonly StackPanel _toolbar = new();
+    private readonly ScrollViewer _loginScroll = new()
+    {
+        HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+        PanningMode = PanningMode.VerticalOnly,
+        IsTabStop = false
+    };
+    private readonly Grid _workspace = new();
+    private readonly ContentControl _room = new()
+    {
+        HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        VerticalContentAlignment = VerticalAlignment.Stretch
+    };
+    private readonly TextBlock _moduleStatus = new()
+    {
+        Text = "联机狗粮模块尚未就绪。可更新狗粮模块，或导入本地已签名的模块包。",
+        TextWrapping = TextWrapping.Wrap,
+        Margin = new Thickness(12),
+        VerticalAlignment = VerticalAlignment.Top,
+        IsHitTestVisible = false
+    };
+    private readonly TextBox _betterGiPath = new()
+    {
+        IsReadOnly = true,
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+        VerticalContentAlignment = VerticalAlignment.Center
+    };
+    private readonly Button _chooseBetterGi;
     private readonly bool _startedInTray;
     private IDisposable? _permissionTick;
     private ISoulLinkDesktopPlugin? _plugin;
@@ -35,34 +64,87 @@ internal sealed class CoopClientWindow : Window
     private bool _authorized;
     private bool _busy;
     private bool _commandRunning;
+    private bool _sidecarChecked;
 
     internal CoopClientWindow(bool startedInTray)
     {
         _startedInTray = startedInTray;
         Title = "SoulLink 联机狗粮";
-        Width = 1160;
-        Height = 800;
-        MinWidth = 700;
-        MinHeight = 570;
+        var workArea = SystemParameters.WorkArea;
+        Width = Math.Min(1160, Math.Max(1, workArea.Width - 24));
+        Height = Math.Min(800, Math.Max(1, workArea.Height - 36));
+        MinWidth = Math.Min(690, Width);
+        MinHeight = Math.Min(510, Height);
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         SetResourceReference(BackgroundProperty, "WindowBackground");
         SetResourceReference(ForegroundProperty, "TextPrimary");
         Content = _layout;
 
-        var header = new TextBlock { Text = Title, FontSize = 26, FontWeight = FontWeights.SemiBold };
-        DockPanel.SetDock(header, Dock.Top);
-        _layout.Children.Add(header);
+        _chooseBetterGi = Action("选择 BetterGI.exe", BindBetterGiAsync);
+        BuildToolbar();
         DockPanel.SetDock(_toolbar, Dock.Top);
         _layout.Children.Add(_toolbar);
-        var pathLabel = new Label { Content = "BetterGI 路径", Target = _betterGiPath };
-        _toolbar.Children.Add(pathLabel);
-        _toolbar.Children.Add(_betterGiPath);
-        _toolbar.Children.Add(Action("选择 BetterGI.exe", BindBetterGiAsync));
-        _toolbar.Children.Add(Action("更新狗粮模块", UpdateModuleAsync));
-        _toolbar.Children.Add(Action("退出登录", LogoutAsync));
+        DockPanel.SetDock(_status, Dock.Top);
+        _status.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        AutomationProperties.SetLiveSetting(_status, AutomationLiveSetting.Polite);
+        _layout.Children.Add(_status);
+
+        BuildLogin();
+        _workspace.Children.Add(_room);
+        _moduleStatus.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        _workspace.Children.Add(_moduleStatus);
+        var body = new Grid();
+        body.Children.Add(_loginScroll);
+        body.Children.Add(_workspace);
+        _layout.Children.Add(body);
+        ShowLogin();
+        Loaded += OnLoaded;
+        DesktopPlugins.Changed += RefreshModuleView;
+    }
+
+    private void BuildToolbar()
+    {
+        _betterGiPath.SetResourceReference(StyleProperty, "GlassTextBox");
+        var pathLabel = LabelFor("BetterGI 路径", _betterGiPath);
+        var pathHint = new TextBlock
+        {
+            Text = "尚未绑定 BetterGI.exe",
+            Margin = new Thickness(9, 0, 8, 0),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false
+        };
+        pathHint.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        var path = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+        path.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        path.ColumnDefinitions.Add(new ColumnDefinition());
+        path.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        pathLabel.Margin = new Thickness(0, 0, 8, 0);
+        pathLabel.VerticalAlignment = VerticalAlignment.Center;
+        path.Children.Add(pathLabel);
+        Grid.SetColumn(_betterGiPath, 1);
+        path.Children.Add(_betterGiPath);
+        Grid.SetColumn(pathHint, 1);
+        path.Children.Add(pathHint);
+        _chooseBetterGi.Margin = new Thickness(8, 0, 0, 0);
+        Grid.SetColumn(_chooseBetterGi, 2);
+        path.Children.Add(_chooseBetterGi);
+        _toolbar.Children.Add(path);
+        _betterGiPath.ToolTip = pathHint.Text;
+        _betterGiPath.TextChanged += (_, _) =>
+        {
+            bool hasPath = _betterGiPath.Text.Length > 0;
+            pathHint.Visibility = hasPath ? Visibility.Collapsed : Visibility.Visible;
+            _betterGiPath.ToolTip = hasPath ? _betterGiPath.Text : pathHint.Text;
+        };
+
+        var actions = new WrapPanel();
+        actions.Children.Add(Action("更新狗粮模块", UpdateModuleAsync));
+        actions.Children.Add(Action("导入本地狗粮模块", ImportModuleAsync));
         var startInTray = new CheckBox
         {
             Content = "启动时最小化到托盘", IsChecked = App.Config.Settings.StartInTray,
+            Margin = new Thickness(0, 0, 14, 4),
             VerticalAlignment = VerticalAlignment.Center
         };
         startInTray.SetResourceReference(StyleProperty, "GlassCheckBox");
@@ -71,10 +153,20 @@ internal sealed class CoopClientWindow : Window
             App.Config.Settings.StartInTray = startInTray.IsChecked == true;
             ConfigStore.Save(App.Config);
         };
-        _toolbar.Children.Add(startInTray);
-        DockPanel.SetDock(_status, Dock.Top);
-        _status.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
-        _layout.Children.Add(_status);
+        actions.Children.Add(startInTray);
+        actions.Children.Add(Action("退出登录", LogoutAsync));
+        _toolbar.Children.Add(actions);
+    }
+
+    private void BuildLogin()
+    {
+        var heading = new TextBlock { Text = "登录 SoulLink", FontSize = 22, FontWeight = FontWeights.SemiBold, Margin = new(0, 0, 0, 14) };
+        heading.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+        _login.Children.Add(heading);
+        _lobby.SetResourceReference(StyleProperty, "GlassTextBox");
+        _relay.SetResourceReference(StyleProperty, "GlassTextBox");
+        _username.SetResourceReference(StyleProperty, "GlassTextBox");
+        _password.SetResourceReference(StyleProperty, "GlassPasswordBox");
         _login.Children.Add(Field("联机服务器地址", _lobby));
         _login.Children.Add(Field("SoulLink 中转服务器 HTTPS 地址", _relay));
         _login.Children.Add(Field("SoulLink 账号", _username));
@@ -83,19 +175,33 @@ internal sealed class CoopClientWindow : Window
         _lobby.Text = ServerEndpoints.Base;
         _relay.Text = RemoteLink.State.Endpoint;
         _username.Text = RemoteLink.State.Username;
-        var body = new Grid();
-        body.Children.Add(_login);
-        body.Children.Add(_room);
-        _layout.Children.Add(body);
-        ShowLogin();
-        Loaded += OnLoaded;
-        DesktopPlugins.Changed += RefreshModuleView;
+        var card = new Border
+        {
+            Child = _login,
+            MaxWidth = 440,
+            Padding = new Thickness(18),
+            Margin = new Thickness(4, 3, 4, 8),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            VerticalAlignment = VerticalAlignment.Top
+        };
+        card.SetResourceReference(Border.BackgroundProperty, "DialogSurface");
+        card.SetResourceReference(Border.BorderBrushProperty, "StrokeSoft");
+        _loginScroll.Content = card;
+    }
+
+    private static Label LabelFor(string text, Control field)
+    {
+        var label = new Label { Content = text, Target = field, Padding = new Thickness(0, 0, 0, 4) };
+        label.SetResourceReference(ForegroundProperty, "TextPrimary");
+        AutomationProperties.SetLabeledBy(field, label);
+        return label;
     }
 
     private static FrameworkElement Field(string text, Control field)
     {
         var panel = new StackPanel { Margin = new(0, 0, 0, 10) };
-        panel.Children.Add(new Label { Content = text, Target = field, Padding = new(0, 0, 0, 4) });
+        panel.Children.Add(LabelFor(text, field));
         panel.Children.Add(field);
         return panel;
     }
@@ -103,7 +209,7 @@ internal sealed class CoopClientWindow : Window
     private Button Action(string label, Func<CancellationToken, Task> action, bool primary = false)
     {
         var button = new Button { Content = label, IsDefault = primary, Margin = new(0, 0, 8, 4) };
-        button.SetResourceReference(StyleProperty, "GhostButton");
+        button.SetResourceReference(StyleProperty, primary ? "PrimaryButton" : "GhostButton");
         button.Click += async (_, _) => await RunAsync(action);
         return button;
     }
@@ -121,16 +227,26 @@ internal sealed class CoopClientWindow : Window
                 RemoteLink.StartSaved();
                 await VerifyAccessAsync(ct);
             });
-        if (_login.Visibility == Visibility.Visible)
+        if (_loginScroll.Visibility == Visibility.Visible)
         {
             if (_startedInTray) OpenWindow();
-            (ServerEndpoints.IsConfigured ? (Control)_username : _lobby).Focus();
+            PreferredLoginField().Focus();
         }
+    }
+
+    private Control PreferredLoginField()
+    {
+        if (string.IsNullOrWhiteSpace(_lobby.Text)) return _lobby;
+        if (string.IsNullOrWhiteSpace(_relay.Text)) return _relay;
+        if (string.IsNullOrWhiteSpace(_username.Text)) return _username;
+        return _password;
     }
 
     private async Task RunAsync(Func<CancellationToken, Task> operation)
     {
         if (_busy || _lifetime.IsCancellationRequested) return;
+        var focus = _login.IsKeyboardFocusWithin || _toolbar.IsKeyboardFocusWithin
+            ? Keyboard.FocusedElement as UIElement : null;
         _busy = true;
         _login.IsEnabled = _toolbar.IsEnabled = false;
         try { await operation(_lifetime.Token); }
@@ -145,6 +261,9 @@ internal sealed class CoopClientWindow : Window
         {
             _busy = false;
             _login.IsEnabled = _toolbar.IsEnabled = true;
+            if (focus != null && IsActive && !IsKeyboardFocusWithin && !_lifetime.IsCancellationRequested &&
+                !(focus is { IsVisible: true, IsEnabled: true } && focus.Focus()))
+                (_loginScroll.IsVisible ? PreferredLoginField() : _chooseBetterGi).Focus();
         }
     }
 
@@ -169,13 +288,21 @@ internal sealed class CoopClientWindow : Window
 
     private async Task VerifyAccessAsync(CancellationToken ct)
     {
-        if (RemoteLink.CoopOwnerSession == null)
+        if (RemoteLink.CoopOwnerSession is not { } session)
         {
             ShowLogin();
             _status.Text = "请登录 SoulLink 账号。";
             return;
         }
-        var result = await RemoteLink.CheckCoopAccessAsync(CoopPresenceAccess.RoomId, ct);
+        HttpStatusCode result;
+        try { result = await RemoteLink.CheckCoopAccessAsync(CoopPresenceAccess.RoomId, ct); }
+        catch (Exception error) when (!ct.IsCancellationRequested && error is (System.Net.Http.HttpRequestException or OperationCanceledException))
+        {
+            ShowLogin();
+            _status.Text = "暂时无法核验联机权限，客户端会自动重试。";
+            return;
+        }
+        if (!ReferenceEquals(session, RemoteLink.CoopOwnerSession)) result = HttpStatusCode.Unauthorized;
         if (result != HttpStatusCode.OK)
         {
             ShowLogin();
@@ -187,22 +314,55 @@ internal sealed class CoopClientWindow : Window
             };
             return;
         }
+        ct.ThrowIfCancellationRequested();
         _authorized = true;
-        App.CoopClientAuthorized = true;
-        _login.Visibility = Visibility.Collapsed;
+        App.SetCoopClientAuthorizedSession(session);
+        _loginScroll.Visibility = Visibility.Collapsed;
         _toolbar.Visibility = Visibility.Visible;
-        _room.Visibility = Visibility.Visible;
+        _workspace.Visibility = Visibility.Visible;
         _status.Text = $"已登录 {RemoteLink.State.Username}";
         if (App.Config.Accounts.SingleOrDefault() is { } account)
             _betterGiPath.Text = BgiPathResolver.GetBoundPath(account.UserName);
-        if (DesktopPlugins.GetActive(DesktopPlugins.CoopDogfoodId) == null)
-            await PrepareModuleAsync(ct, update: false);
+        string? sidecarError = await TryImportSidecarAsync(ct);
+        try
+        {
+            if (DesktopPlugins.GetActive(DesktopPlugins.CoopDogfoodId) == null)
+                await PrepareModuleAsync(ct, update: false);
+        }
+        catch (Exception error) when (sidecarError != null && !ct.IsCancellationRequested)
+        {
+            AppendError(error);
+        }
         RefreshModuleView();
+        if (sidecarError != null) _status.Text = $"随附联机狗粮模块未能导入。{sidecarError}";
+    }
+
+    private async Task<string?> TryImportSidecarAsync(CancellationToken ct)
+    {
+        if (_sidecarChecked) return null;
+        _sidecarChecked = true;
+        string path = Path.Combine(AppIdentity.ExeDir, DesktopPlugins.CoopClientSidecarName);
+        if (!File.Exists(path)) return null;
+        try
+        {
+            await DesktopPlugins.ImportCoopClientPackageAsync(path, ignoreOlder: true, ct);
+            return null;
+        }
+        catch (InvalidOperationException error) when (!ct.IsCancellationRequested)
+        {
+            _sidecarChecked = App.CoopClientAuthorized;
+            return error.Message;
+        }
     }
 
     private async Task PrepareModuleAsync(CancellationToken ct, bool update)
     {
         var id = DesktopPlugins.CoopDogfoodId;
+        if (!update && DesktopPlugins.HasInstalledCoopClientModule)
+        {
+            await DesktopPlugins.ApplyAsync(id, DesktopPluginAction.Enable, ct);
+            return;
+        }
         var module = (await DesktopPlugins.ListAsync(ct)).Single(row => row.Id == id);
         if (module.InstalledVersion == null || update && module.Version != module.InstalledVersion)
         {
@@ -217,14 +377,34 @@ internal sealed class CoopClientWindow : Window
 
     private async Task UpdateModuleAsync(CancellationToken ct)
     {
-        if (!_authorized) return;
+        if (!_authorized || !App.CoopClientAuthorized) return;
         await PrepareModuleAsync(ct, update: true);
         RefreshModuleView();
     }
 
+    private async Task ImportModuleAsync(CancellationToken ct)
+    {
+        if (!_authorized || !App.CoopClientAuthorized) return;
+        var dialog = new OpenFileDialog
+        {
+            Title = "导入官方签名的联机狗粮模块",
+            Filter = "SoulLink 模块包 (*.soullink-module)|*.soullink-module",
+            CheckFileExists = true,
+            InitialDirectory = AppIdentity.ExeDir,
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        var result = await DesktopPlugins.ImportCoopClientPackageAsync(dialog.FileName, ignoreOlder: false, ct);
+        RefreshModuleView();
+        _status.Text = result.Plugin.UpdatePending
+            ? $"联机狗粮模块 {result.Version} 已通过验证，将在当前任务结束后切换。"
+            : result.Plugin.RunningVersion == result.Version
+                ? $"已启用联机狗粮模块 {result.Version}。"
+                : result.Plugin.Error ?? "模块已导入，请查看当前运行状态。";
+    }
+
     private Task BindBetterGiAsync(CancellationToken ct)
     {
-        if (!_authorized || App.Config.Accounts.SingleOrDefault() is not { } account)
+        if (!_authorized || !App.CoopClientAuthorized || App.Config.Accounts.SingleOrDefault() is not { } account)
             throw new InvalidOperationException("无法确认当前 Windows 会话。");
         var dialog = new OpenFileDialog { Title = "选择当前会话的 BetterGI.exe", Filter = "BetterGI|BetterGI.exe" };
         if (File.Exists(_betterGiPath.Text)) dialog.InitialDirectory = Path.GetDirectoryName(_betterGiPath.Text);
@@ -254,11 +434,11 @@ internal sealed class CoopClientWindow : Window
     private void ShowLogin()
     {
         _authorized = false;
-        App.CoopClientAuthorized = false;
+        App.SetCoopClientAuthorizedSession(null);
         DetachModuleView();
         _toolbar.Visibility = Visibility.Collapsed;
-        _room.Visibility = Visibility.Collapsed;
-        _login.Visibility = Visibility.Visible;
+        _workspace.Visibility = Visibility.Collapsed;
+        _loginScroll.Visibility = Visibility.Visible;
     }
 
     internal async Task<IpcResponse> ExecuteCommandAsync(InvokeRequest request)
@@ -271,7 +451,7 @@ internal sealed class CoopClientWindow : Window
 
         if (request.Action is not ("--online" or "--offline"))
             return new IpcResponse { ExitCode = 2, Message = "只支持 --online 和 --offline。" };
-        if (!_authorized || _plugin == null || RemoteLink.CoopOwnerSession == null)
+        if (!_authorized || !App.CoopClientAuthorized || _plugin == null || RemoteLink.CoopOwnerSession is not { } ownerSession)
             return new IpcResponse { ExitCode = 1, Message = "请先登录并等待联机狗粮模块就绪。" };
         if (_busy || _commandRunning)
             return new IpcResponse { ExitCode = 1, Message = "客户端正在处理操作，请稍后重试。" };
@@ -287,7 +467,9 @@ internal sealed class CoopClientWindow : Window
         var seat = seats[0].Selection;
         bool online = request.Action == "--online";
         string operation = online ? "命令上线" : "命令下线";
-        bool Allowed() => App.CoopClientAuthorized && RemoteLink.CoopOwnerSession != null && access.IsAuthorized(seat);
+        bool Allowed() => ReferenceEquals(ownerSession, RemoteLink.CoopOwnerSession) && App.CoopClientAuthorized &&
+            access.IsAuthorized(seat) && access.HasUniqueSessionBinding(seat) &&
+            access.ReadRoleSettings(seat)?.LocalAccountId == account.Id && App.Config.Accounts.SingleOrDefault()?.Id == account.Id;
         _commandRunning = true;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
@@ -325,7 +507,7 @@ internal sealed class CoopClientWindow : Window
 
     private void RefreshModuleView()
     {
-        if (!_authorized || _lifetime.IsCancellationRequested) return;
+        if (!_authorized || !App.CoopClientAuthorized || _lifetime.IsCancellationRequested) return;
         var module = DesktopPlugins.GetActive(DesktopPlugins.CoopDogfoodId);
         if (ReferenceEquals(_plugin, module)) return;
         DetachModuleView();
@@ -333,6 +515,7 @@ internal sealed class CoopClientWindow : Window
         _view = DesktopPlugins.CreateModuleView(module);
         _plugin = module;
         _room.Content = _view;
+        _moduleStatus.Visibility = Visibility.Collapsed;
         module.SetLobbyViewActive(_view, true);
     }
 
@@ -340,6 +523,7 @@ internal sealed class CoopClientWindow : Window
     {
         if (_view != null) _plugin?.SetLobbyViewActive(_view, false);
         _room.Content = null;
+        _moduleStatus.Visibility = Visibility.Visible;
         _plugin = null;
         _view = null;
     }
@@ -349,6 +533,7 @@ internal sealed class CoopClientWindow : Window
 
     protected override void OnClosing(CancelEventArgs e)
     {
+        App.SetCoopClientAuthorizedSession(null);
         _lifetime.Cancel();
         _permissionTick?.Dispose();
         DesktopPlugins.Changed -= RefreshModuleView;

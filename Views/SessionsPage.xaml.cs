@@ -6,7 +6,6 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
-using System.Windows.Threading;
 using SoulLink.Models;
 using SoulLink.Services;
 
@@ -15,8 +14,11 @@ namespace SoulLink.Views
     public partial class SessionsPage : UserControl
     {
         private readonly ObservableCollection<SessionVm> _items = new ObservableCollection<SessionVm>();
-        private readonly DispatcherTimer _timer;
-        private bool _refreshing;
+        private IDisposable? _refresh;
+        private Window? _host;
+        private ToolTip? _tip;
+        private bool _active;
+        private object? _query;
 
         public event Action<SessionInfo>? OpenProcessesRequested;
         public event Action<SessionInfo>? SaveAsActionRequested;
@@ -27,27 +29,67 @@ namespace SoulLink.Views
             InitializeComponent();
             Grid.ItemsSource = _items;
 
-            // 3 秒：实测每次 query user 约 28ms，3 秒间隔下每天约 2.9 万次进程创建，
-            // 累计 CPU 时间分散在全天，对挂机场景足够且开销可控
-            // （2 秒会把进程创建量推到 4.3 万次，收益不明显）。
-            _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
-            _timer.Tick += (_, __) =>
+            Loaded += (_, _) =>
             {
-                if (AutoRefresh.IsChecked == true && IsVisible && !_refreshing) Refresh();
+                _host = Window.GetWindow(this);
+                if (_host != null) _host.StateChanged += HostStateChanged;
+                UpdateActivity();
             };
-            Loaded += (_, __) => _timer.Start();
-            Unloaded += (_, __) => _timer.Stop();
+            Unloaded += (_, _) =>
+            {
+                if (_host != null) _host.StateChanged -= HostStateChanged;
+                _host = null;
+                OnPageDeactivated();
+            };
+            IsVisibleChanged += (_, _) => UpdateActivity();
+            AutoRefresh.Checked += (_, _) => UpdateActivity();
+            AutoRefresh.Unchecked += (_, _) => UpdateActivity();
         }
 
-        public void Activate()
+        public void Activate() => UpdateActivity();
+        private void HostStateChanged(object? sender, EventArgs e) => UpdateActivity();
+
+        private void UpdateActivity()
         {
-            if (_items.Count == 0) Refresh();
+            if (IsLoaded && IsVisible && _host?.WindowState != WindowState.Minimized) OnPageActivated();
+            else OnPageDeactivated();
+        }
+
+        internal void OnPageActivated()
+        {
+            bool first = !_active;
+            _active = true;
+            if (AutoRefresh.IsChecked == true)
+            {
+                if (_refresh != null) return;
+                _refresh = TickHub.Register("Sessions", 3, () =>
+                {
+                    if (_active && AutoRefresh.IsChecked == true) Refresh();
+                });
+                Refresh();
+            }
+            else
+            {
+                _refresh?.Dispose();
+                _refresh = null;
+                if (first && _items.Count == 0) Refresh();
+            }
+        }
+
+        internal void OnPageDeactivated()
+        {
+            _active = false;
+            _query = null;
+            _refresh?.Dispose();
+            _refresh = null;
+            if (_tip != null) _tip.IsOpen = false;
+            _tip = null;
         }
 
         public async void Refresh()
         {
-            if (_refreshing) return;
-            _refreshing = true;
+            if (!_active || _query != null) return;
+            var query = _query = new object();
             try
             {
                 string? keep = (Grid.SelectedItem as SessionVm)?.Session.UserName;
@@ -60,6 +102,7 @@ namespace SoulLink.Views
                     && (DateTime.Now - AccountStateCenter.LastRefresh).TotalSeconds < 5;
                 if (snapFresh) all = snap;
                 else all = await SessionService.QueryAsync().ConfigureAwait(true);
+                if (_query != query) return;
 
                 var users = AccountScope.Sessions(SessionService.FilterUsers(all));
 
@@ -68,7 +111,7 @@ namespace SoulLink.Views
 
                 CountText.Text = users.Count == 0
                     ? "当前没有用户会话"
-                    : "共 " + users.Count + " 个会话在线 · 每 3 秒自动刷新";
+                    : "共 " + users.Count + " 个会话在线";
 
                 if (keep != null)
                 {
@@ -80,10 +123,12 @@ namespace SoulLink.Views
                     Grid.SelectedItem = _items[0];
                 }
             }
-            finally
+            catch (Exception error)
             {
-                _refreshing = false;
+                if (_query == query) CountText.Text = "读取会话失败，请稍后刷新";
+                LogBus.Error("会话刷新失败：" + error.GetType().Name);
             }
+            finally { if (_query == query) _query = null; }
         }
 
         public SessionInfo? SelectedSession => (Grid.SelectedItem as SessionVm)?.Session;
@@ -166,12 +211,15 @@ namespace SoulLink.Views
             SaveAsActionRequested?.Invoke(s);
         }
 
-        private void Toast(string msg)
+        private async void Toast(string msg)
         {
-            ToolTip tip = new ToolTip { Content = msg, PlacementTarget = this, IsOpen = true };
-            var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
-            t.Tick += (_, __) => { tip.IsOpen = false; t.Stop(); };
-            t.Start();
+            if (!_active) return;
+            if (_tip != null) _tip.IsOpen = false;
+            var tip = _tip = new ToolTip { Content = msg, PlacementTarget = this, IsOpen = true };
+            await Task.Delay(TimeSpan.FromSeconds(3));
+            if (_tip != tip) return;
+            tip.IsOpen = false;
+            _tip = null;
         }
     }
 }

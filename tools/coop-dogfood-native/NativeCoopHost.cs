@@ -97,6 +97,8 @@ internal sealed class NativeCoopHost(INativeCoopJournal journal, INativeCoopPort
             {
                 Online = new(commandId, CoopWriteOutcome.Pending, Guid.Empty, default, 0),
                 Canceled = false, Eligibility = null,
+                GuestRelease = slot is { Canceled: true, GuestRelease: { Closed: false } canceledRelease }
+                    ? canceledRelease with { Closed = true } : slot?.GuestRelease,
             };
             if (!SaveRoom(state, slot)) return CoopWriteOutcome.Rejected; // cannot reserve; no write
         }
@@ -388,7 +390,11 @@ internal sealed class NativeCoopHost(INativeCoopJournal journal, INativeCoopPort
                     State = dep.State is DepartureState.Accepted or DepartureState.AwaitingConfirmation ? DepartureState.Ambiguous : dep.State
                 };
             var next = state with { Rooms = state.Rooms.SetItem(selected.Room, slot with
-                { Online = lost, Canceled = cancel || slot.Canceled, Eligibility = null, Departure = dep }) };
+                {
+                    Online = lost, Canceled = cancel || slot.Canceled, Eligibility = null, Departure = dep,
+                    GuestRelease = cancel && slot.GuestRelease is { Closed: false } release
+                        ? release with { Closed = true } : slot.GuestRelease,
+                }) };
             if (IsActive(next.Native) && Same(next.Native!.Command.Selection, selected))
                 next = next with
                 {
@@ -440,6 +446,12 @@ internal sealed class NativeCoopHost(INativeCoopJournal journal, INativeCoopPort
                 else if (!ValidName(display.TrustedRoomName)) display = selected;
             }
             var ride = slot.PresenceRide;
+            // Fill the command for rides reserved by an older client while a signed status
+            // can still prove the exact lease. An offline receipt without a lease cannot do so.
+            if (!slot.Canceled && ride is { OnlineCommand: var command } && command == Guid.Empty &&
+                reply is not null && reply.LeaseId == ride.Lease && next.Revision > 0 &&
+                next.Status is CoopWriteOutcome.Confirmed or CoopWriteOutcome.Rejected)
+                ride = ride with { OnlineCommand = id };
             if (selected.Role == LocalRole.Main && !slot.Canceled && next is { Status: CoopWriteOutcome.Rejected, Revision: > 0 } &&
                 ride is { DispatchedAt: not null } && reply is { CompletedHostRide: { } completed } &&
                 completed == ride.Ride && reply.LeaseId == ride.Lease)

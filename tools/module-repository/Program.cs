@@ -1,4 +1,6 @@
 using System.IO.Compression;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -22,7 +24,10 @@ internal static partial class Program
                     Pack(directory, package, authorKey);
                     break;
                 case ["pack-soullink-rdp", var directory, var package, var authorKey]:
-                    Pack(directory, package, authorKey, officialRdp: true);
+                    Pack(directory, package, authorKey, officialId: "soullink-rdp");
+                    break;
+                case ["pack-bgi-task-edit", var directory, var package, var authorKey]:
+                    Pack(directory, package, authorKey, officialId: "bgi-task-edit");
                     break;
                 case ["inspect", var package]:
                     Inspect(package);
@@ -32,6 +37,7 @@ internal static partial class Program
                         author-key <private-key.pem> <public-key.spki-base64>
                         pack <module-output-directory> <package.zip> <author-private-key.pem>
                         pack-soullink-rdp <module-output-directory> <package.zip> <author-private-key.pem>
+                        pack-bgi-task-edit <module-output-directory> <package.zip> <author-private-key.pem>
                         inspect <package.zip>
                         """);
                     return 2;
@@ -46,7 +52,7 @@ internal static partial class Program
         }
     }
 
-    private static void Pack(string directory, string package, string keyPath, bool officialRdp = false)
+    private static void Pack(string directory, string package, string keyPath, string? officialId = null)
     {
         string source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
         string output = Path.GetFullPath(package);
@@ -84,20 +90,44 @@ internal static partial class Program
             signatureEntry.Write(proof);
         }
         byte[] bytes = buffer.ToArray();
-        if (officialRdp)
+        if (officialId != null)
         {
             if (bytes.Length > CommunityModulePackage.PackageLimit)
-                throw new InvalidDataException("The SoulLink RDP package exceeds the size limit.");
+                throw new InvalidDataException($"The {officialId} package exceeds the size limit.");
             using var module = new ZipArchive(new MemoryStream(bytes), ZipArchiveMode.Read);
             if (module.GetEntry("plugin.dll") is not { Length: > 0 } ||
                 module.Entries.Any(entry => entry.FullName != "plugin.dll" &&
                     entry.FullName != CommunityModulePackage.AuthorProofEntry &&
-                    !entry.FullName.StartsWith("rdp-native-deferred-reviewed/", StringComparison.Ordinal)))
-                throw new InvalidDataException("The SoulLink RDP staging directory contains unexpected files.");
+                    !(officialId == "soullink-rdp" && entry.FullName.StartsWith("rdp-native-deferred-reviewed/", StringComparison.Ordinal))))
+                throw new InvalidDataException($"The {officialId} staging directory contains unexpected files.");
             var proof = module.GetEntry(CommunityModulePackage.AuthorProofEntry)!;
             var identity = CommunityModulePackage.VerifyAuthor(module, proof, "SoulLink");
+            if (officialId == "bgi-task-edit")
+            {
+                // Emit review input only. Repository signing and author binding are separate from author packaging.
+                using var stream = module.GetEntry("plugin.dll")!.Open();
+                using var dll = new MemoryStream();
+                stream.CopyTo(dll);
+                dll.Position = 0;
+                using var pe = new PEReader(dll);
+                var metadata = pe.GetMetadataReader();
+                var assembly = metadata.GetAssemblyDefinition();
+                if (metadata.GetString(assembly.Name) != "SoulLink.BgiTaskEdit.Plugin")
+                    throw new InvalidDataException("Expected the BGI task editor assembly.");
+                string version = assembly.Version.ToString(3);
+                WriteAtomically(output, bytes, overwrite: false);
+                Console.WriteLine(JsonSerializer.Serialize(new
+                {
+                    id = officialId, name = "BGI 任务编辑", version, minimumHostVersion = "6.16.20",
+                    category = "bgi", description = "按账号编辑 BetterGI 一条龙、配置组和拾取名单。启用后可从左侧栏和网页打开任务编辑器。",
+                    author = identity.Name, authorFingerprint = identity.Fingerprint, size = bytes.Length,
+                    sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes)),
+                    downloadPath = CommunityModulePackage.RepositoryPath + "packages/" + officialId + "/" + version,
+                }, Json));
+                return;
+            }
             WriteAtomically(output, bytes, overwrite: false);
-            Console.WriteLine($"soullink-rdp {identity.Fingerprint}\n{output}");
+            Console.WriteLine($"{officialId} {identity.Fingerprint}\n{output}");
             return;
         }
         var manifest = CommunityModulePackage.Inspect(bytes, out var author);

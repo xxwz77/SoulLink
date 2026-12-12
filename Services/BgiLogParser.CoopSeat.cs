@@ -4,9 +4,15 @@ using System.Text.RegularExpressions;
 
 namespace SoulLink.Services;
 
+internal enum BgiCoopHostFailure { None, Script, Group }
+
 internal readonly record struct BgiCoopSeatEvidence(int GuestPosition, bool GuestRouteFinished, bool GuestReturned,
     bool HostAllPositioned, bool HostReturned, long GroupStartedAtMs, bool GuestHolding = false, bool GroupEnded = false,
-    int ConfirmedHostKicks = 0);
+    int ConfirmedHostKicks = 0, bool GuestApplying = false)
+{
+    internal bool RosterCanceled { get; init; }
+    internal BgiCoopHostFailure HostFailure { get; init; }
+}
 
 internal static partial class BgiLogParser
 {
@@ -33,10 +39,16 @@ internal static partial class BgiLogParser
 
     private static bool IsGuestHolding(string text) => text == EnergySavingBook || EnergySavingCoop.IsMatch(text);
 
+    private static bool StrictCancellation(string text) => text is
+        "强迫症模式已触发，直接执行踢出所有人操作" or
+        "强迫症模式启用中，队友不齐或未及时到位，跳过所有路线直接踢人" or
+        "强迫症模式启用中，队友不齐或未及时到位，跳过所有路线" or
+        "本次运行启用并触发了强迫症模式，且未完成收尾路线需要重新上线";
+
     internal static bool IsNativeCoopEvent(string line)
     {
         string text = Body(line);
-        return TryGroupEvent(text, 0, out _) || text.StartsWith(ScriptStart, StringComparison.Ordinal)
+        return StrictCancellation(text) || TryGroupEvent(text, 0, out _) || text.StartsWith(ScriptStart, StringComparison.Ordinal)
             || text.StartsWith(ScriptEnd, StringComparison.Ordinal) || text is HostStart or GuestSearch or Solo
                 or ExplicitReturn or AllReady or "当前联机世界玩家总数（含自己）：4"
             || text.StartsWith("程序版本", StringComparison.Ordinal) || IsStopHotkey(text)
@@ -46,13 +58,31 @@ internal static partial class BgiLogParser
                HostPlayerCount.IsMatch(text) || HostKick.IsMatch(text) || OtherPosition.IsMatch(text);
     }
 
+    // A historical close receipt does not carry the host UID. Recover it only inside the same
+    // dispatch and replay the native guest state machine up to positioning, before the stop hotkey.
+    internal static bool WasPositionedGuest(List<(long Time, string Source, string Text)> lines,
+        long dispatched, string group, long started)
+    {
+        string? target = null;
+        for (int i = 0; i < lines.Count; i++)
+        {
+            string text = Body(lines[i].Text);
+            if (GuestTarget.Match(text) is { Success: true } match) target = match.Groups["uid"].Value;
+            if (target == null || !text.EndsWith(GuestRouteEnd, StringComparison.Ordinal)) continue;
+            var guest = ReadNativeCoopSeat(lines.GetRange(0, i + 1), dispatched, group, target);
+            return guest.GroupStartedAtMs == started && guest.GuestRouteFinished &&
+                guest.GuestPosition is >= 2 and <= 4 && !guest.GuestReturned && !guest.GroupEnded;
+        }
+        return false;
+    }
+
     internal static BgiCoopSeatEvidence ReadNativeCoopSeat(
         IEnumerable<(long Time, string Source, string Text)> lines, long dispatched, string group, string hostUid)
     {
         const long dispatchWindowMs = 120_000;
         string? source = null;
         bool active = false, done = false, target = false, searched = false, route = false, home = false, holding = false;
-        bool host = false, full = false, all = false;
+        bool canceled = false, host = false, full = false, all = false;
         int position = 0, ready = 0;
         int count = 0, pendingKick = 0, confirmedKicks = 0;
         long groupStartedAt = 0;
@@ -72,7 +102,11 @@ internal static partial class BgiLogParser
                 if (source == null) continue;
                 if (source != line.Source || !string.Equals(evt.Name, group, StringComparison.OrdinalIgnoreCase)) return default;
                 if (evt.Kind != BgiGroupEventKind.Finish || !done)
-                    return new(0, false, false, false, false, groupStartedAt, GroupEnded: true);
+                    return new(0, false, false, false, false, groupStartedAt, GroupEnded: true)
+                    {
+                        HostFailure = host && !canceled && evt.Kind == BgiGroupEventKind.Fail &&
+                            evt.Result.Equals("Failed", StringComparison.OrdinalIgnoreCase) ? BgiCoopHostFailure.Group : BgiCoopHostFailure.None
+                    };
                 return new(position, route, position != 0 && home, all, host && full && home, groupStartedAt,
                     GroupEnded: true, ConfirmedHostKicks: confirmedKicks);
             }
@@ -92,10 +126,13 @@ internal static partial class BgiLogParser
             }
             if (!active) continue;
             if (text.StartsWith("执行脚本时发生异常", StringComparison.Ordinal))
-                return new(0, false, false, false, false, groupStartedAt, GroupEnded: true);
+                return new(0, false, false, false, false, groupStartedAt, GroupEnded: true)
+                { HostFailure = host && !canceled ? BgiCoopHostFailure.Script : BgiCoopHostFailure.None };
             if (text.StartsWith(ScriptEnd, StringComparison.Ordinal) &&
                 text.AsSpan(ScriptEnd.Length).TrimStart().StartsWith(CoopScript + ",", StringComparison.Ordinal))
             {
+                if (canceled && !all && confirmedKicks == 0)
+                    return new(0, false, false, false, false, groupStartedAt, GroupEnded: true) { RosterCanceled = true };
                 if (home && (position != 0 || host && full))
                     return new(position, route, position != 0, all, host, groupStartedAt,
                         GroupEnded: true, ConfirmedHostKicks: confirmedKicks);
@@ -126,6 +163,7 @@ internal static partial class BgiLogParser
                 if (target || host) return default;
                 host = true;
             }
+            if (host && !all && StrictCancellation(text)) canceled = true;
             if (host && HostPlayerCount.Match(text) is { Success: true } detected)
             {
                 int current = detected.Groups["count"].ValueSpan[0] - '0';
@@ -152,6 +190,6 @@ internal static partial class BgiLogParser
             else if (OtherPosition.IsMatch(text)) home = false;
         }
         return active && !home ? new(position, route, false, all, false, groupStartedAt, holding,
-            ConfirmedHostKicks: confirmedKicks) : default;
+            ConfirmedHostKicks: confirmedKicks, GuestApplying: target && !host && position == 0) : default;
     }
 }

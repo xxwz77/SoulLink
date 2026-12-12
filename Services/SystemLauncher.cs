@@ -278,6 +278,11 @@ namespace SoulLink.Services
                     return Result.Fail("角色账号或登录会话已变化。");
                 var existing = replaceExisting ? null : ExistingBgi(binding.SessionId, binding.OwnerSid, request.Exe, request.Arguments);
                 if (existing is { Ok: false }) return existing;
+#if !COOP_STANDALONE_CLIENT
+                if (binding.SessionId == SessionService.CurrentSessionId && QuickActionPlan.IsPhysicalConsoleSession(binding.SessionId))
+                    return await RunPrimaryRoleBgiAsync(request, existing, authorized, ct, replaceExisting, closeGame,
+                        waitSeconds, prepareAfterStop).ConfigureAwait(false);
+#endif
                 var relay = RelayClient.FindLiveBySession(binding.SessionId);
                 if (relay == null) return Result.Fail("角色会话代理未在线。");
                 var sid = new System.Security.Principal.SecurityIdentifier(binding.OwnerSid);
@@ -312,6 +317,65 @@ namespace SoulLink.Services
             }
             finally { gate.Release(); }
         }
+
+#if !COOP_STANDALONE_CLIENT
+        private static async Task<Result> RunPrimaryRoleBgiAsync(SoulLink.Relay.SessionExplorer.BgiRequest request,
+            Result? existing, Func<bool> authorized, CancellationToken ct, bool replaceExisting, bool closeGame,
+            int waitSeconds, Func<Func<bool>, bool>? prepareAfterStop)
+        {
+            var binding = request.Session;
+            var config = App.Config;
+            var primary = QuickActionPlan.ResolveCurrentPrimarySession();
+            if (primary == null || primary.Id != binding.SessionId || primary.OwnerSid != binding.OwnerSid)
+                return Result.Fail("无法核实主会话的 Windows 登录。");
+            var accounts = AccountScope.Accounts(config).Where(account => AccountScope.IsPrimaryUser(account, config)
+                && QuickActionPlan.CanUseCurrentPrimarySession(account, primary)).Take(2).ToArray();
+            if (accounts is not [var account]) return Result.Fail("请先为主会话绑定 BetterGI 路径。");
+
+            bool Current() => !ct.IsCancellationRequested && authorized() && ReferenceEquals(config, App.Config)
+                && config.Accounts.Contains(account) && AccountScope.IsAllowed(account, config)
+                && AccountScope.IsPrimaryUser(account, config) && QuickActionPlan.CanUseCurrentPrimarySession(account, primary)
+                && BgiEditorRuntime.Equal(BgiPathResolver.GetBoundPath(account.UserName), request.Exe)
+                && QuickActionPlan.IsPhysicalConsoleSession(binding.SessionId)
+                && SoulLink.Relay.SessionExplorer.Inspect(binding.SessionId) == binding;
+            if (!Current()) return Result.Fail("主会话、BetterGI 路径绑定或执行权限已变化。");
+            if (!IsElevated) return Result.Fail("需要管理员权限才能启动主会话的 BetterGI。");
+            if (LaunchForeground.CaptureDesktop(binding.SessionId, binding.OwnerSid, out string diagnostic) is not { } desktop)
+                return Result.Fail(diagnostic);
+            if (existing != null)
+            {
+                var foreground = await Task.Run(() => LaunchForeground.ActivateExistingBgi(existing.Pid, request.Exe,
+                    desktop, ct, Current), ct).ConfigureAwait(false);
+                existing.DispatchRoute = "主会话";
+                existing.Ok = foreground.Confirmed;
+                existing.BgiForegroundConfirmed = foreground.Confirmed;
+                existing.Message = foreground.Confirmed ? "已有 BetterGI 窗口已取得前台，已保留当前任务。"
+                    : "未确认已有 BetterGI 窗口取得前台。" + foreground.Diagnostic;
+                return existing;
+            }
+
+            using var image = File.Open(request.Exe, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var guard = await BgiTaskPreparer.PrepareAsync(binding.SessionId, request.Exe, replaceExisting,
+                closeGame, waitSeconds, ct, Current).ConfigureAwait(false);
+            if (!guard.Ok) return Result.Fail(guard.Message);
+            if (prepareAfterStop != null && (!replaceExisting || !Current() || !prepareAfterStop(Current)))
+                return Result.Fail("无法确认写入本次 BetterGI 任务配置，未启动任务。");
+            await LaunchGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (!Current()) return Result.Fail("主会话、BetterGI 路径绑定或执行权限已变化。");
+                if (BgiTaskPreparer.HasRunningProcess(binding.SessionId, request.Exe))
+                    return Result.Fail("目标会话的 BetterGI 已启动，请核对当前任务。");
+                var result = await LaunchCoreAsync(binding.SessionId, request.Exe, request.Arguments,
+                    request.WorkingDirectory, true, null, ct, expectedOwnerSid: binding.OwnerSid, authorize: Current)
+                    .ConfigureAwait(false);
+                result.DispatchRoute = "主会话";
+                if (result.Ok) BgiRuntimeStatus.ReportLaunchAccepted(account.Id, binding.SessionId);
+                return result;
+            }
+            finally { LaunchGate.Release(); }
+        }
+#endif
 
         private static Result? ExistingBgi(int sessionId, string ownerSid, string exePath, string arguments)
         {

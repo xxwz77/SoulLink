@@ -35,7 +35,66 @@ internal sealed partial class CoopPresenceAccess
     private sealed record AlternatePlan(string AccountId,
         Guid WaitingLease = default, DateTimeOffset? WaitingSince = null, Guid IdleOnlineCommand = default, Guid LastCleanup = default,
         Guid LastAdmissionStop = default, Guid RoleGeneration = default, CoopAlternateScheduleSettings? Schedule = null,
-        DateOnly? StartedDay = null, Guid ScheduleOnlineCommand = default, DateTimeOffset? NextJoinAttemptAt = null);
+        DateOnly? StartedDay = null, Guid ScheduleOnlineCommand = default, DateTimeOffset? NextJoinAttemptAt = null,
+        DateOnly? ManuallyStoppedDay = null);
+
+    // Forced release may arrive while the guest is still submitting world requests.
+    // Keep the release open until the matching script is stopped or has moved on.
+    private async Task<bool> StopGuestApplicationAsync(CoopSelection selection, Profile profile, CoopPresenceRide ride,
+        Func<bool> authorized, CancellationToken ct)
+    {
+        if (selection.Role != LocalRole.Alternate || ride.DispatchedAt is not { } dispatch || ride.HostUid is not { } uid)
+            return true;
+        bool Current() => !ct.IsCancellationRequested && authorized() && Find(selection) == profile &&
+            Host.GameSeats.ReadPresenceRide(selection)?.Execution == ride.Execution;
+        if (!Current()) return true;
+        var config = App.Config;
+        var account = AccountScope.Accounts(config).SingleOrDefault(a => a.Id == ride.LocalAccountId && AccountScope.UsesLocalDelivery(a));
+        if (account == null) return false;
+        var session = SessionService.Find(await SessionService.QueryAsync().ConfigureAwait(false), account.UserName);
+        if (session == null || FlowRunner.BindLocalSession(account.Id, session.Id, config, Current, out var sid) is not { } owns ||
+            !SoulLink.Relay.BgiSessionLaunch.TryExecutable(BgiPathResolver.GetPath(account.UserName), out var exe)) return false;
+        var gate = CoopRideLaunch.InstallationGate(exe);
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!owns()) return false;
+            int pid = BgiTaskPreparer.FindBgiPid(session.Id, exe);
+            if (pid <= 0) return _clock.GetUtcNow() - dispatch > TimeSpan.FromSeconds(10);
+            using var process = BgiProcessProbe.TryOpenLive(pid);
+            if (process == null) return false;
+            long started = BgiProcessProbe.ReadStartedTicks(process);
+            if (started < dispatch.UtcTicks || started > dispatch.AddMinutes(2).UtcTicks) return true;
+            var evidence = await RunRecordStore.ReadNativeCoopSeatAsync(LanAgentLogs.RecordAccountFor(account),
+                ride.GroupName, uid, dispatch, dispatch.AddHours(3), ct).ConfigureAwait(false);
+            if (evidence.GroupEnded || evidence.GuestPosition != 0 || evidence.GuestReturned) return true;
+            if (!evidence.GuestApplying) return _clock.GetUtcNow() - dispatch > TimeSpan.FromMinutes(2);
+            var groupStart = DateTimeOffset.FromUnixTimeMilliseconds(evidence.GroupStartedAtMs);
+            if (started >= groupStart.UtcTicks) return true;
+            bool Owned() => owns() && BgiTaskPreparer.FindBgiPid(session.Id, exe) == pid &&
+                BgiProcessProbe.MatchesLiveSession(process, pid, session.Id, started) && BrokerSecurity.InspectProcess(pid).Sid == sid;
+            if (!Owned()) return false;
+            var active = BgiDataCenter.ResolvePublicActiveTask(exe, pid, new DateTime(started, DateTimeKind.Utc));
+            if (active != null && (active.Kind != BgiActiveTaskKind.Group ||
+                !string.Equals(active.Name, ride.GroupName, StringComparison.OrdinalIgnoreCase))) return true;
+            if (!Owned()) return false;
+            string key = BgiTaskPreparer.ReadCancelHotkeyFor(session.Id, exe);
+            bool sent = !string.IsNullOrWhiteSpace(key) &&
+                (await BgiTaskPreparer.SendStopHotkeyAsync(session.Id, pid, key, ct, Owned).ConfigureAwait(false)).Sent;
+            bool closed = !sent && await BgiTaskPreparer.CloseProcessesAsync(session.Id, exe, ct,
+                groupStart.UtcDateTime, Owned, pid).ConfigureAwait(false);
+            CoopModuleActivity.Write(account.Id, selection.Seat, "本车异常释放",
+                sent ? "已发送停止申请指令，等待确认" : closed ? "已关闭本车 BetterGI" : "未确认停止，暂停复排",
+                $"车次 {ride.Ride:N}，本车尚未进入房主世界", session.Id);
+            return closed;
+        }
+        catch (Exception error) when (BgiProcessProbe.IsProcessReadError(error) || error is UnauthorizedAccessException)
+        {
+            ApplicationLog.Write("app", $"小号停止申请失败，稍后重试。车次 {ride.Ride:N}，原因 {error.GetType().Name}", $"session-{session.Id}");
+            return false;
+        }
+        finally { gate.Release(); }
+    }
 
     private async Task ClosePositionedBetterGiAsync(CoopSelection selection, Profile profile, CoopPresenceRide ride,
         DateTimeOffset groupStartedAt, Func<bool> authorized, CancellationToken ct)
@@ -66,10 +125,16 @@ internal sealed partial class CoopPresenceAccess
                 BgiProcessProbe.MatchesLiveSession(process, pid, session.Id, started) &&
                 BrokerSecurity.InspectProcess(pid).Sid == sid;
             if (!OwnsProcess() || !ReplaceAlternatePlan(selection, profile, plan, plan with { LastAdmissionStop = ride.Ride })) return;
+            var requestedAt = _clock.GetUtcNow();
             var result = await BgiStartGuard.BeforeStartAsync(session.Id, fullExe, ct, authorize: OwnsProcess,
                 processStartedBeforeUtc: groupStartedAt.UtcDateTime, expectedPid: pid).ConfigureAwait(false);
-            CoopModuleActivity.Write(account.Id, selection.Seat, "占位后关闭 BetterGI", result.Ok ? "已关闭" : "未确认关闭",
+            bool closed = result.Ok && result.ProcessExited;
+            var closedAt = _clock.GetUtcNow();
+            CoopModuleActivity.Write(account.Id, selection.Seat, "占位后关闭 BetterGI", closed ? "已关闭" : "未确认关闭",
                 $"车次标识 {ride.Ride:N}", session.Id);
+            if (closed)
+                await RunRecordStore.CompletePositionedGuestAsync(account.UserName, ride.GroupName,
+                    groupStartedAt.ToUnixTimeMilliseconds(), requestedAt, closedAt).ConfigureAwait(false);
         }
         catch (Exception error) when (BgiProcessProbe.IsProcessReadError(error) || error is UnauthorizedAccessException)
         {
@@ -106,6 +171,29 @@ internal sealed partial class CoopPresenceAccess
         ReadAlternatePlan(profile).Schedule ?? CoopAlternateOnlinePlan.ReadLegacy(selection, profile.LocalAccountId)?.Settings ??
             new(false, new(4, 0), profile.Requeue, profile.Cutoff, 0, false, false);
 
+    private bool AlternateScheduleManuallyStopped(CoopSelection selection, Profile profile) =>
+        ReadAlternatePlan(profile).ManuallyStoppedDay is { } stoppedDay &&
+        AlternateSettings(selection, profile).ScheduledDay(_clock.GetLocalNow().DateTime) == stoppedDay;
+
+    private bool RecordAlternateManualStop(CoopSelection selection, Profile profile)
+    {
+        var now = _clock.GetLocalNow().DateTime;
+        if (AlternateSettings(selection, profile).ScheduledDay(now) is not { } stoppedDay) return false;
+        lock (_gate)
+        {
+            if (Find(selection) != profile) return false;
+            var plan = ReadAlternatePlan(profile);
+            if (plan.Schedule is { } saved && saved.ScheduledDay(now) != stoppedDay) return false;
+            if (plan.ManuallyStoppedDay != stoppedDay)
+                SaveAlternatePlan(profile.Seat, plan with
+                {
+                    RoleGeneration = RoleGeneration(profile),
+                    ManuallyStoppedDay = stoppedDay,
+                });
+            return true;
+        }
+    }
+
     private AlternatePlan ImportAlternateSchedule(CoopSelection selection, Profile profile)
     {
         var plan = ReadAlternatePlan(profile);
@@ -129,7 +217,7 @@ internal sealed partial class CoopPresenceAccess
         {
             var plans = LoadAlternatePlans();
             return plans.GetValueOrDefault(profile.Seat) is { } saved && saved.AccountId == profile.LocalAccountId &&
-                (saved.RoleGeneration == Guid.Empty || saved.RoleGeneration == RoleGeneration(profile))
+                (saved.RoleGeneration == RoleGeneration(profile) || saved.RoleGeneration == Guid.Empty && profile.RoleGeneration == Guid.Empty)
                 ? saved : new(profile.LocalAccountId);
         }
     }
@@ -225,7 +313,8 @@ internal sealed partial class CoopPresenceAccess
                         AlternateCommand(selection, $"waiting-offline:{online.CommandId:N}"), onlyIdle: true).ConfigureAwait(false))
                 {
                     await FinishAlternateOfflineAsync(selection, profile, online.CommandId,
-                        AlternateCommand(selection, $"idle-cleanup:{online.CommandId:N}"), ct).ConfigureAwait(false);
+                        AlternateCommand(selection, $"idle-cleanup:{online.CommandId:N}"), ct, reason: TimedOut(plan)
+                            ? $"等车超时 {settings.IdleMinutes} 分钟" : $"到达截止时间 {settings.Cutoff:HH:mm}").ConfigureAwait(false);
                     var latest = ReadAlternatePlan(profile);
                     ReplaceAlternatePlan(selection, profile, latest, latest with { IdleOnlineCommand = default });
                 }
@@ -233,19 +322,24 @@ internal sealed partial class CoopPresenceAccess
             }
 
             if (App.IsCoopClient && !App.CoopClientAuthorized ||
-                plan.Schedule == null || Day() is not { } scheduledDay || plan.StartedDay == scheduledDay || !HasUniqueSessionBinding(selection) ||
-                slot?.GuestRelease is { Closed: false } || online is { Status: not CoopWriteOutcome.Rejected } ||
+                plan.Schedule == null || Day() is not { } scheduledDay || plan.StartedDay == scheduledDay ||
+                plan.ManuallyStoppedDay == scheduledDay || !HasUniqueSessionBinding(selection) ||
+                slot?.HasPendingPresenceGuestRelease == true || online is { Status: not CoopWriteOutcome.Rejected } ||
                 plan.NextJoinAttemptAt is { } retryAt && retryAt > _clock.GetUtcNow() || !HasRoleImage(selection)) return;
 
             var command = Guid.NewGuid();
-            bool MayJoin() => (!App.IsCoopClient || App.CoopClientAuthorized) &&
-                Current() && Day() == scheduledDay && ReadAlternatePlan(profile).StartedDay != scheduledDay;
+            bool MayJoin()
+            {
+                if (App.IsCoopClient && !App.CoopClientAuthorized || !Current() || Day() != scheduledDay) return false;
+                var current = ReadAlternatePlan(profile);
+                return current.StartedDay != scheduledDay && current.ManuallyStoppedDay != scheduledDay;
+            }
             if (!MayJoin() || !ReplaceAlternatePlan(selection, profile, plan, plan with
                 { ScheduleOnlineCommand = command, NextJoinAttemptAt = _clock.GetUtcNow().AddMinutes(1) })) return;
             bool LoginStillExpected() => MayJoin() && ReadAlternatePlan(profile).ScheduleOnlineCommand == command;
             if (ScheduledSessionRules is { } rules && await rules.PrepareScheduledSessionAsync(
                 profile.LocalAccountId, selection.Seat, LoginStillExpected, ct).ConfigureAwait(false) == null) return;
-            var outcome = await JoinOnlineAsync(selection, command, LoginStillExpected, ct).ConfigureAwait(false);
+            var outcome = await JoinScheduledOnlineAsync(selection, command, LoginStillExpected, ct).ConfigureAwait(false);
             if (outcome == CoopWriteOutcome.Confirmed && ReadSlot(selection)?.Online is { } confirmed &&
                 Host.ReadVerifiedOnline(selection, confirmed.CommandId) != null)
             {
@@ -295,7 +389,7 @@ internal sealed partial class CoopPresenceAccess
     }
 
     private async Task FinishAlternateOfflineAsync(CoopSelection selection, Profile profile, Guid onlineCommand, Guid eventId,
-        CancellationToken ct, bool runCleanup = true)
+        CancellationToken ct, bool runCleanup = true, string? reason = null)
     {
         var plan = ReadAlternatePlan(profile);
         var settings = AlternateSettings(selection, profile);
@@ -308,7 +402,7 @@ internal sealed partial class CoopPresenceAccess
                 WaitingLease = default,
                 WaitingSince = null
             })) return;
-        CoopModuleActivity.Write(profile.LocalAccountId, selection.Seat, "小号下线", "已确认下线");
+        CoopModuleActivity.Write(profile.LocalAccountId, selection.Seat, "小号下线", "已确认下线", reason);
         if (!runCleanup) return;
         bool logoff = !App.IsCoopClient && settings.Logoff;
         if (!settings.CloseGame && !logoff) return;

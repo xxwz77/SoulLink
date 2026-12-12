@@ -45,7 +45,7 @@ public partial class ConsolePage
         var target = ModuleMessaging.RdpTarget.From(account);
         var backend = account.RdpBackend;
         var credential = account.PasswordCipher;
-        bool Allowed() => Ui(() => !_closedForNativeStartup && authorize() && _rows.Contains(row) &&
+        bool Allowed() => Ui(() => !_closedForNativeStartup && RdpSessionOperation.IsAuthorized(authorize) && _rows.Contains(row) &&
             App.Config.Accounts.Contains(account) && AccountScope.IsAllowed(account) &&
             AccountScope.UsesLocalDelivery(account) && !AccountScope.IsPrimaryUser(account) &&
             target.Id != PrimarySessionRemote.AccountId && account.RdpBackend == backend &&

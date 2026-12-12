@@ -31,7 +31,7 @@ public partial class MainWindow
             var attempt=provider.Attempts[name];
             attempt.Accept(true);
             await UntilAsync(()=>c.ReadVerifiedNativeTabStatus(a.Id)?.State==NativeTabState.Connected &&
-                (attempt.Viewport?.Content as Image)?.Source is BitmapSource,ct);
+                NativeFixtureImage(attempt.Viewport)?.Source is BitmapSource,ct);
             return attempt;
         }
 
@@ -39,8 +39,8 @@ public partial class MainWindow
         var a3view=await Open(a3,"A3");
         var a2stream=a2view.FreezeNative??throw new InvalidOperationException();
         var a3stream=a3view.FreezeNative??throw new InvalidOperationException();
-        var a2image=(Image)a2view.Viewport!.Content;
-        var a3image=(Image)a3view.Viewport!.Content;
+        var a2image=NativeFixtureImage(a2view.Viewport)??throw new InvalidOperationException("Missing A2 image.");
+        var a3image=NativeFixtureImage(a3view.Viewport)??throw new InvalidOperationException("Missing A3 image.");
         static byte Color(Image image)
         {
             var source=(BitmapSource?)image.Source??throw new InvalidOperationException("No displayed bitmap.");
@@ -105,14 +105,27 @@ public partial class MainWindow
         var ally=a3image.Source;
         c.FocusQaNativeTabForFixture("A3");
         c.AssertFreezeLabelForFixture(NativeTabFreezeState.None,"正常");
+        int hiddenAfterSwitch = a2stream.HiddenPolls;
         a2stream.PublishNewSurface(4,14);
         held.Release.TrySetResult();
+        await UntilAsync(() => a2stream.HiddenPolls > hiddenAfterSwitch, ct);
         if(!ReferenceEquals(a3image.Source,ally) || Color(a3image)!=21)
             throw new InvalidOperationException("Switched account inherited another canvas.");
         c.FocusQaNativeTabForFixture("A2");
-        await UntilAsync(()=>c.ReadFreezeFixture().PaintedFrames==paints+3,ct);
+        await UntilAsync(() => c.ReadFreezeFixture().Freeze == NativeTabFreezeState.Retained, ct);
+        c.AssertFreezeLabelForFixture(NativeTabFreezeState.Retained, "本地已冻结");
+        long retainedPaints = c.ReadFreezeFixture().PaintedFrames;
+        byte retainedPixel = Color(a2image);
+        // The last in-flight copy may complete during the visibility transition.
+        if (!((retainedPaints == paints + 2 && retainedPixel == 13) || (retainedPaints == paints + 3 && retainedPixel == 14)))
+            throw new InvalidOperationException($"Tab switch lost the retained surface: paints {retainedPaints}, pixel {retainedPixel}.");
+        c.ClickNativeModeForFixture(DevGraphicsMode.Normal);
+        a2stream.PublishNewSurface(5,15);
+        await UntilAsync(()=>c.ReadFreezeFixture().PaintedFrames==retainedPaints+1,ct);
         c.AssertFreezeLabelForFixture(NativeTabFreezeState.None,"正常");
-        Console.WriteLine("PASS actual toolbar cancels pending freeze on Normal or account switch; queued work cannot paint the other account.");
+        if (Color(a2image) != 15 || provider.BindCount != 2)
+            throw new InvalidOperationException("Returning to Normal did not restore the newest frame of the same connected tab.");
+        Console.WriteLine("PASS Normal cancels pending freeze; switching tabs preserves the exact tab's retained frame without painting the other account.");
 
         held=a2stream.HoldNextVisible();
         await held.Started.Task.WaitAsync(ct);
@@ -216,7 +229,8 @@ public partial class ConsolePage
         var state=CurrentNativePresentationView()?.ReadPresentation();
         if(state==null || state.Value.Freeze!=expected ||
             !NativeViewModeLabel.Text.Contains(caption,StringComparison.Ordinal) || state.Value.RemotePauseSupported)
-            throw new InvalidOperationException("Incorrect source-bound freeze state or misleading toolbar label. Expected "+expected);
+            throw new InvalidOperationException($"Incorrect source-bound freeze state or toolbar label. Expected {expected} / {caption}; " +
+                $"found {state?.Freeze} / {NativeViewModeLabel.Text}, remote pause {state?.RemotePauseSupported}.");
         if(expected is not NativeTabFreezeState.None &&
             !NativeViewModeLabel.Text.Contains("连接保持",StringComparison.Ordinal))
             throw new InvalidOperationException("Freeze label lost the verified connection meaning.");

@@ -12,6 +12,12 @@ namespace SoulLink
 
 namespace SoulLink.Services
 {
+    internal static class AccountStateCenter
+    {
+        internal sealed record State(int SessionId);
+        internal static State? Get(string accountId) => null;
+    }
+
     internal static class BgiNativeTasks
     {
         internal readonly record struct FileRevision(long Length, long CreatedTicks, long WrittenTicks);

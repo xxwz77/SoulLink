@@ -81,7 +81,12 @@ internal sealed record RoomState(CoopSelection Selection, OnlineSlot? Online = n
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoopHostSeatState? HostSeats = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoopGuestReleaseState? GuestRelease = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoopPresenceRide? PresenceRide = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] ImmutableArray<CoopPresenceRide> PendingOutcomeRides = default);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] ImmutableArray<CoopPresenceRide> PendingOutcomeRides = default)
+{
+    internal bool HasPendingPresenceGuestRelease => !Canceled && Selection.Role == LocalRole.Alternate &&
+        GuestRelease is { Closed: false } release && release.Binding == Selection.BindingGeneration &&
+        release.AttemptId == PresenceRide?.Ride;
+}
 internal sealed record NativeReservation(NativeCommand Command, LocalExecutionState State, Guid ExecutionInstance, long EvidenceSequence);
 internal sealed record AccountState(long Revision, ImmutableDictionary<Guid, RoomState> Rooms, NativeReservation? Native,
     ImmutableDictionary<Guid, LocalExecutionState> DispatchedAttempts)

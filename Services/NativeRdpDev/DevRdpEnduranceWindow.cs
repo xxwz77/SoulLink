@@ -2,7 +2,6 @@ using System;
 using System.ComponentModel;
 using System.Threading;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -223,7 +222,7 @@ internal sealed class DevRdpEnduranceWindow : Window
         internal EnduranceSnapshot ReadOfflineFixture()=>_card.ReadProof();
         internal bool HasSurfaceForOfflineFixture()=>_card.HasCompleteSurface;
         internal bool ShowsSurfaceForOfflineFixture()=>_card.ShowsCompleteSurface;
-        internal (Stretch Stretch,ScrollBarVisibility Scroll,Size PixelSize)? ViewportForOfflineFixture()=>_card.InspectNativeViewport();
+        internal (Stretch Stretch,ScrollBarVisibility Scroll,Size PixelSize,double RasterAspect)? ViewportForOfflineFixture()=>_card.InspectNativeViewport();
 
         private void PaintCompleted(object? sender,EventArgs args)
         {
@@ -321,7 +320,7 @@ internal sealed class DevRdpEnduranceWindow : Window
         internal bool HasPendingPaint=>_pendingPaint!=null;
         internal bool HasCompleteSurface=>_bitmap!=null;
         internal bool ShowsCompleteSurface=>_bitmap!=null && ReferenceEquals(_image.Source,_bitmap);
-        internal (Stretch Stretch,ScrollBarVisibility Scroll,Size PixelSize)? InspectNativeViewport()=>_nativeViewport?.Inspect();
+        internal (Stretch Stretch,ScrollBarVisibility Scroll,Size PixelSize,double RasterAspect)? InspectNativeViewport()=>_nativeViewport?.Inspect();
 
         internal void UpdateNativeViewport(NativeRdpViewportBinding display)
         {
@@ -517,7 +516,7 @@ internal sealed class DevRdpEnduranceWindow : Window
             if(frame==null) return;
             using(frame)
             {
-                if(frame.BorrowPixels() is not {} source) return;
+                if(!frame.IsBounded) return;
                 if(_bitmap==null || _bitmap.PixelWidth!=frame.Width || _bitmap.PixelHeight!=frame.Height)
                 {
                     _bitmap=new WriteableBitmap(frame.Width,frame.Height,96,96,PixelFormats.Bgra32,null);
@@ -525,15 +524,14 @@ internal sealed class DevRdpEnduranceWindow : Window
                 }
                 // Complete immutable buffer lease, no ToArray or second managed staging surface.
                 // This synchronous WPF call finishes reading before the lease can be returned.
-                var pin=GCHandle.Alloc(source,GCHandleType.Pinned);
-                try
+                unsafe
                 {
-                    _bitmap.WritePixels(new Int32Rect(0,0,frame.Width,frame.Height),
-                        pin.AddrOfPinnedObject()+frame.SourceOffset,checked(frame.Width*frame.Height*4),
-                        checked(frame.Width*4),0,0);
-                    frame.CountWpfWrite();
+                    fixed(byte* source=frame.Packet)
+                        _bitmap.WritePixels(new Int32Rect(0,0,frame.Width,frame.Height),
+                            (nint)source+frame.SourceOffset,checked(frame.Width*frame.Height*4),
+                            checked(frame.Width*4),0,0);
                 }
-                finally{pin.Free();}
+                frame.CountWpfWrite();
                 _pendingPaint=frame; // identity/revision only after disposal; no extra pixel buffer.
             }
         }

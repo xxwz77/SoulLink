@@ -37,7 +37,7 @@ internal sealed class CoopMainRoleWindowControl : StackPanel
         _clockFields.Children.Add(Field("切换为房主时间", _switch));
         var hint = new TextBlock
         {
-            Text = "使用本机时间。本轮先确认占位号上线，到点后转房主。若还在车上，等释放席位后再切换。错过占位时段则等待下一轮。",
+            Text = "按本机时间先占位，再转房主。在车上时等席位释放后再切换。错过占位时段或手动下线后，等下一轮再自动上线。",
             TextWrapping = TextWrapping.Wrap,
             Margin = new(0, 2, 0, 6)
         };

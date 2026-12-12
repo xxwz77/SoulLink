@@ -184,6 +184,9 @@ internal sealed partial class A3PinnedNativeBundle : IDisposable
                     if(!VerifyFilePath(held,file)) return Reject();
                     string actualHash=Convert.ToHexString(SHA256.HashData(held));
                     if(actualHash!=hash && !SoulLinkRdpModule.IsPreviousPayloadHash(hash,actualHash)) return Reject();
+#if NATIVE_A3_RETAINED_GPU
+                    if(a3Gpu && name==A3GpuDll) bundle._integratedGraphics=actualHash is A3GpuHash or A3GpuV6Hash or A3GpuV5Hash or A3GpuV4Hash or A3GpuV3Hash;
+#endif
                     nint already=GetModuleHandleW(name);
                     if(already!=0 && !IsModulePath(already,file)) return Reject();
                     lib=LoadLibraryExW(file,0,LoadDllDirectoryAndSystem32);
@@ -426,6 +429,29 @@ internal sealed partial class A3PinnedNativeBundle : IDisposable
     internal void ReleaseOwned(nint handle) { if(handle!=0) Get<Release>("sl_native_login_session_release_v1")(handle); }
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate uint DisconnectSession(nint session);
+
+    // Called only on the connection owner's thread, before disposal of the
+    // borrowed session and its pinned library. Older modules have release only.
+    internal Action BindDisconnect(nint session, Guid attempt)
+    {
+        const string export="sl_native_session_disconnect_v1";
+        var disconnect=Has(export)?Get<DisconnectSession>(export):null;
+        return () =>
+        {
+            long start=Environment.TickCount64;
+            var result=disconnect?.Invoke(session) switch
+            {
+                0=>"sent", 1=>"write-failed", 2=>"timeout", null=>"legacy", _=>"invalid"
+            };
+            // The worker exits immediately after this callback. Do not leave the
+            // last status in the asynchronous log queue.
+            ApplicationLog.WriteCritical("rdp-native-startup",
+                $"worker attempt={attempt:N} stage=disconnect reason=client-stop mcs={result} elapsed_ms={Environment.TickCount64-start}");
+        };
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate uint PollSustained(nint session,nint reply,nint frame,nuint bytes,ulong after,uint wait);
 
     // Load-and-call test only; null input has no profile, live socket, or authentication side effects.
@@ -484,6 +510,17 @@ internal sealed partial class A3PinnedNativeBundle : IDisposable
         finally{pin.Free();}
     }
 
+#if NATIVE_RDP_CONNECTION_WORKER
+    // The worker owns the write view until its reply. The host copies to an
+    // independent lease before sending another poll on the same channel.
+    internal static DevNativeOutputReply PollWorkerOutput(IDevSustainOutputNative owned,
+        NativeRdpWorkerRaster raster, NativeRdpBitmapPoll poll) =>
+        owned is OutputOwned session
+            ? session.PollBuffer(poll.Copy != 0 ? raster.WriteSlot(checked((int)poll.Copy-1)) : 0,
+                poll.Copy != 0 ? (nuint)raster.Capacity : 0, poll.After, poll.Wait, poll.Intent)
+            : throw new InvalidOperationException("Missing native output owner");
+#endif
+
     private sealed class OutputOwned(A3PinnedNativeBundle bundle,nint owner,PollNativeOutput native,
         NativeManualWriter? manual,NativeWindowsSessionReader? windows,NativeInputWake? wake)
         : IDevSustainOutputNative,IDevSustainManualWriter,IExactWindowsSessionHint,IDevInputWakeHint
@@ -506,13 +543,19 @@ internal sealed partial class A3PinnedNativeBundle : IDisposable
                 if(output!=null)pin=GCHandle.Alloc(output,GCHandleType.Pinned);
                 nint frame=pin.IsAllocated?pin.AddrOfPinnedObject():0;
                 nuint size=(nuint)(output?.Length??0);
-                DevNativeOutputReply read;
-                uint result=wake==null
-                    ?native(_owner,out read,frame,size,afterSequence,waitMs,intent)
-                    :wake.Poll(_owner,out read,frame,size,afterSequence,waitMs,intent);
-                return read.Sustain.Stop==result?read:new(){Sustain=new(){Stop=0x104}};
+                return PollBuffer(frame,size,afterSequence,waitMs,intent);
             }
             finally{if(pin.IsAllocated)pin.Free();}
+        }
+
+        internal DevNativeOutputReply PollBuffer(nint frame,nuint size,ulong afterSequence,uint waitMs,uint intent)
+        {
+            if(_owner==0)return new(){Sustain=new(){Stop=6}};
+            DevNativeOutputReply read;
+            uint result=wake==null
+                ?native(_owner,out read,frame,size,afterSequence,waitMs,intent)
+                :wake.Poll(_owner,out read,frame,size,afterSequence,waitMs,intent);
+            return read.Sustain.Stop==result?read:new(){Sustain=new(){Stop=0x104}};
         }
 
         public void Dispose()

@@ -6,6 +6,17 @@
              xmlns:views="clr-namespace:SoulLink.Views"
              FontFamily="{StaticResource UiFont}">
 
+    <UserControl.Resources>
+        <Style x:Key="ShellOfflineGlyph" TargetType="Path">
+            <Setter Property="Width" Value="14" />
+            <Setter Property="Height" Value="14" />
+            <Setter Property="Margin" Value="0,0,7,0" />
+            <Setter Property="Stretch" Value="Uniform" />
+            <Setter Property="StrokeThickness" Value="1.25" />
+            <Setter Property="Stroke" Value="{DynamicResource TextPrimary}" />
+            <Setter Property="StrokeLineJoin" Value="Round" />
+        </Style>
+    </UserControl.Resources>
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -14,7 +25,7 @@
 
         <!-- ═══ 顶部标签卡：配置页 + 各用户画面 ═══
              ★ 全屏时整条隐藏（代码里切 Visibility），把空间全部让给画面。 -->
-        <Border x:Name="TopBar" Grid.Row="0" Style="{StaticResource GlassCard}" Padding="8,6" Margin="0,0,0,10">
+        <Border x:Name="TopBar" Grid.Row="0" Background="{DynamicResource DesktopPanel}" BorderBrush="{DynamicResource DesktopGlassEdge}" BorderThickness="0,1,0,1" Padding="9,5" MinHeight="46">
             <ctl:ConsoleToolbarPanel>
                 <ContentControl x:Name="ConfigChipHost" Focusable="False" VerticalAlignment="Center" />
                 <ScrollViewer x:Name="TabScroll" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled"
@@ -49,6 +60,8 @@
                                           Tag="1" Click="LayoutMenu_Click" />
                                 <MenuItem x:Name="MenuLayoutGrid" Header="网格（等分铺满，不滚动）"
                                           Tag="2" Click="LayoutMenu_Click" />
+                                <Separator />
+                                <MenuItem Header="选择会话并批量打开…" Click="ShowConnections_Click" />
                             </ContextMenu>
                         </Button.ContextMenu>
                     </Button>
@@ -80,10 +93,29 @@
                         </StackPanel>
                     </Border>
                     <!-- 全屏：只显示当前 RDP 画面，鼠标移到屏幕顶部呼出菜单 -->
-                    <Button x:Name="BtnFullScreen" Style="{StaticResource GhostButton}" Padding="8,5"
+                            <Button x:Name="BtnDisconnect" Style="{StaticResource DesktopLink}" Padding="8,5" Foreground="{DynamicResource TextPrimary}"
+                                    Margin="0,2,8,2" Click="BtnDisconnect_Click" ToolTip="只断开画面，会话继续挂机"
+                                    AutomationProperties.Name="断开画面">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE711;" FontFamily="Segoe MDL2 Assets" FontSize="11.5"
+                                               VerticalAlignment="Center" Margin="0,0,5,0" />
+                                    <TextBlock Text="断开" FontSize="12" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                    <Button Style="{StaticResource DesktopLink}" Margin="0,2,6,2" Padding="10,5"
+                            Foreground="{DynamicResource TextPrimary}" Click="OpenRdpEditor_Click" AutomationProperties.Name="RDP 设置">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource ShellOfflineGlyph}" Data="M2,6 H6 M12,6 H22 M2,18 H12 M18,18 H22 M6,6 A3,3 0 1 0 12,6 A3,3 0 1 0 6,6 M12,18 A3,3 0 1 0 18,18 A3,3 0 1 0 12,18" />
+                            <TextBlock Text="RDP 设置" />
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="BtnFullScreen" Style="{StaticResource DesktopButton}" Padding="9,5"
                             Margin="0,2,6,2" Click="BtnFullScreen_Click" AutomationProperties.Name="全屏"
-                            ToolTip="全屏（F11 进入 / 退出；鼠标移到屏幕顶部呼出菜单）">
-                        <TextBlock Text="全屏画面" FontSize="11" />
+                            ToolTip="切换全屏，鼠标移到屏幕顶部呼出菜单">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource ShellOfflineGlyph}" Data="M3,9 V3 H9 M15,3 H21 V9 M21,15 V21 H15 M3,15 V21 H9" />
+                            <TextBlock Text="全屏" />
+                        </StackPanel>
                     </Button>
                     <!-- 键鼠状态：固定指示器（只显示当前状态，不承载一次性消息） -->
                     <Border x:Name="InputIndicator" Background="{DynamicResource HoverFill}"
@@ -118,7 +150,7 @@
                                 <MenuItem x:Name="NativeViewModeAuto" Header="自动（无操作时暂停，BGI 空闲后尝试冻结）" IsCheckable="True"
                                           Click="NativeViewModeItem_Click" />
                                 <MenuItem x:Name="NativeViewModeRemotePause" Header="冻结（BGI 空闲时请求远端停传，实验性）" IsCheckable="True"
-                                          Visibility="Collapsed" Click="NativeViewModeItem_Click" />
+                                          Click="NativeViewModeItem_Click" />
                             </ContextMenu>
                         </Button.ContextMenu>
                     </Button>
@@ -182,15 +214,6 @@
                                                VerticalAlignment="Center" Visibility="Collapsed" />
                                 </StackPanel>
                             </Button>
-                            <Button x:Name="BtnDisconnect" Style="{StaticResource GhostButton}" Padding="8,5"
-                                    Margin="0,2,8,2" Click="BtnDisconnect_Click" ToolTip="只断开画面，会话继续挂机"
-                                    AutomationProperties.Name="断开画面">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE711;" FontFamily="Segoe MDL2 Assets" FontSize="11.5"
-                                               VerticalAlignment="Center" Margin="0,0,5,0" />
-                                    <TextBlock Text="断开" FontSize="11" VerticalAlignment="Center" />
-                                </StackPanel>
-                            </Button>
                             <Button x:Name="BtnLogoff" Style="{StaticResource DangerButton}" Padding="10,5"
                                     Margin="4,2,0,2" Click="BtnLogoff_Click"
                                     AutomationProperties.Name="注销用户"
@@ -198,7 +221,7 @@
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Text="&#xE7E8;" FontFamily="Segoe MDL2 Assets" FontSize="11.5"
                                                VerticalAlignment="Center" Margin="0,0,5,0" />
-                                    <TextBlock Text="注销" FontSize="11" VerticalAlignment="Center" />
+                                    <TextBlock Text="注销用户" FontSize="11" VerticalAlignment="Center" />
                                 </StackPanel>
                             </Button>
                         </StackPanel>
@@ -206,11 +229,9 @@
                     <Button x:Name="BtnMoreViewActions" Style="{StaticResource GhostButton}" Padding="9,5"
                             Margin="2,2,0,2" VerticalAlignment="Center" Visibility="Hidden"
                             Click="BtnMoreViewActions_Click" AutomationProperties.Name="更多画面操作"
-                            ToolTip="全部重投、重连、断开和注销">
+                            ToolTip="全部重投、重连和注销">
                         <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="更多" FontSize="11" VerticalAlignment="Center" />
-                            <TextBlock Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" FontSize="8"
-                                       Margin="5,0,0,0" VerticalAlignment="Center" />
+                            <TextBlock Text="&#xE712;" FontFamily="Segoe MDL2 Assets" FontSize="15" VerticalAlignment="Center" />
                         </StackPanel>
                         <Button.ContextMenu>
                             <ContextMenu x:Name="MoreViewActionsMenu">
@@ -218,7 +239,7 @@
                                           ToolTip="清空投送记录并重新投送所有自动连接账号" />
                                 <MenuItem x:Name="MoreViewReconnect" Header="重连画面" Click="BtnReconnect_Click"
                                           ToolTip="重新连接当前账号的画面" />
-                                <MenuItem x:Name="MoreViewDisconnect" Header="断开画面" Click="BtnDisconnect_Click"
+                                <MenuItem x:Name="MoreViewDisconnect" Visibility="Collapsed" Header="断开画面" Click="BtnDisconnect_Click"
                                           ToolTip="只断开画面，会话继续挂机" />
                                 <MenuItem x:Name="MoreViewLogoff" Header="注销用户" Click="BtnLogoff_Click"
                                           ToolTip="注销该用户并关闭他的所有程序（不可恢复）" />
@@ -226,6 +247,43 @@
                         </Button.ContextMenu>
                     </Button>
                 </ctl:ConsoleToolbarActions>
+                <WrapPanel x:Name="IdleTools" Visibility="Collapsed" VerticalAlignment="Center">
+                    <Button Style="{StaticResource DesktopLink}" Foreground="{DynamicResource TextPrimary}"
+                            Padding="10,6" Click="BtnLayout_Click" ToolTip="选择画面排列或批量打开会话">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource ShellOfflineGlyph}" Data="M3,3 H10 V10 H3 Z M14,3 H21 V10 H14 Z M3,14 H10 V21 H3 Z M14,14 H21 V21 H14 Z" />
+                            <TextBlock Text="多画面" />
+                        </StackPanel>
+                    </Button>
+                    <ToggleButton x:Name="IdleAspect" Style="{StaticResource ChipToggle}" Padding="9,6"
+                                  Click="IdleAspect_Click" ToolTip="连接后按远端画面比例缩放">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource ShellOfflineGlyph}" Data="M3,9 V3 H9 M15,3 H21 V9 M21,15 V21 H15 M3,15 V21 H9" />
+                            <TextBlock Text="固定比例" />
+                        </StackPanel>
+                    </ToggleButton>
+                    <Button Style="{StaticResource DesktopLink}" Padding="10,6" Foreground="{DynamicResource TextPrimary}"
+                            Click="IdleDisconnect_Click" x:Name="IdleDisconnect" ToolTip="只断开当前画面">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource ShellOfflineGlyph}" Data="M2,22 L7,17 M5,15 L9,11 13,15 9,19 Z M11,9 L15,5 19,9 15,13 Z M17,7 L22,2" />
+                            <TextBlock Text="断开" />
+                        </StackPanel>
+                    </Button>
+                    <Button Style="{StaticResource DesktopLink}" Padding="10,6" Foreground="{DynamicResource TextPrimary}"
+                            Click="OpenRdpEditor_Click" AutomationProperties.AutomationId="IdleRdpSettings">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource ShellOfflineGlyph}" Data="M2,6 H6 M12,6 H22 M2,18 H12 M18,18 H22 M6,6 A3,3 0 1 0 12,6 A3,3 0 1 0 6,6 M12,18 A3,3 0 1 0 18,18 A3,3 0 1 0 12,18" />
+                            <TextBlock Text="RDP 设置" />
+                        </StackPanel>
+                    </Button>
+                    <Button Style="{StaticResource DesktopButton}" Padding="9,5" Click="BtnFullScreen_Click"
+                            IsEnabled="False" ToolTipService.ShowOnDisabled="True" ToolTip="连接画面后可全屏">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource ShellOfflineGlyph}" Data="M3,9 V3 H9 M15,3 H21 V9 M21,15 V21 H15 M3,15 V21 H9" />
+                            <TextBlock Text="全屏" />
+                        </StackPanel>
+                    </Button>
+                </WrapPanel>
             </ctl:ConsoleToolbarPanel>
         </Border>
 
@@ -240,11 +298,12 @@
                 </Grid.ColumnDefinitions>
 
                 <!-- 用户列表 -->
-                <Border Grid.Column="0" Style="{StaticResource GlassCard}" Margin="0,0,10,0" Padding="10">
+                <Border x:Name="ConnectionList" Grid.Column="0" Style="{StaticResource GlassCard}" Margin="0,0,10,0" Padding="10">
                     <Grid>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="*" />
+                            <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
                         <!-- 标题 + 添加按钮：加用户 = 从在线会话里挑一个已登录的 -->
                         <Grid Grid.Row="0" Margin="2,0,2,8">
@@ -252,8 +311,11 @@
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="用户" Style="{StaticResource Label}" VerticalAlignment="Center" />
-                            <Button Grid.Column="1" x:Name="BtnAddUser" Style="{StaticResource GhostButton}"
+                            <TextBlock Grid.Column="0" Text="可连接会话" Style="{StaticResource Label}" VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button x:Name="BackToCanvas" Style="{StaticResource DesktopLink}" Visibility="Collapsed"
+                                    Content="返回画面" Click="BackToCanvas_Click" />
+                            <Button x:Name="BtnAddUser" Style="{StaticResource GhostButton}"
                                     Padding="8,4" Click="BtnAddUser_Click"
                                     ToolTip="从在线会话里挑一个用户接入（不会新建账号）">
                                 <StackPanel Orientation="Horizontal">
@@ -262,6 +324,7 @@
                                     <TextBlock Text="添加" FontSize="10.5" VerticalAlignment="Center" />
                                 </StackPanel>
                             </Button>
+                            </StackPanel>
                         </Grid>
                         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                             <StackPanel>
@@ -269,26 +332,18 @@
                                 <TextBlock x:Name="NoUserHint" Text="还没有用户。点上方「添加」从在线会话里挑一个，或先让用户登录。"
                                            Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="2,8,2,0" />
 
-                                <!-- 多选批量操作 -->
-                                <Button x:Name="BtnOpenSelected" Style="{StaticResource PrimaryButton}"
-                                        Margin="0,10,0,0" Padding="10,7" Visibility="Collapsed"
-                                        Click="BtnOpenSelected_Click"
-                                        ToolTip="为所有勾选的用户同时打开画面">
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="&#xE7F4;" FontFamily="Segoe MDL2 Assets" FontSize="11"
-                                                   VerticalAlignment="Center" Margin="0,0,6,0" />
-                                        <TextBlock x:Name="OpenSelectedText" Text="打开勾选的画面" FontSize="11"
-                                                   VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </Button>
                                 <views:SessionTrustEntries x:Name="ConsoleTrustEntries" Surface="Console" Margin="0,10,0,0" />
                             </StackPanel>
                         </ScrollViewer>
+                        <Button x:Name="BtnOpenSelected" Grid.Row="2" Style="{StaticResource PrimaryButton}"
+                                Margin="0,10,0,0" Padding="10,7" Visibility="Collapsed" Click="BtnOpenSelected_Click">
+                            <TextBlock x:Name="OpenSelectedText" FontSize="11" VerticalAlignment="Center" />
+                        </Button>
                     </Grid>
                 </Border>
 
                 <!-- 用户配置详情 -->
-                <Border Grid.Column="1" Style="{StaticResource GlassCard}" Padding="18,12">
+                <Border x:Name="EditorPlate" Grid.Column="1" Style="{StaticResource GlassCard}" Padding="18,12">
                     <Grid>
                         <ctl:RdpGeneralSettings x:Name="GeneralSettingsPanel" Visibility="Collapsed" />
 
@@ -306,405 +361,408 @@
                         </Grid>
 
                         <Grid x:Name="ConfigPanel" Visibility="Collapsed">
+                            <Grid.Resources>
+                                <Style x:Key="AccountConfigCard" TargetType="Border" BasedOn="{StaticResource DesktopCard}">
+                                    <Setter Property="Padding" Value="13,11" />
+                                    <Setter Property="Margin" Value="0,0,0,10" />
+                                </Style>
+                                <Style x:Key="AccountConfigField" TargetType="StackPanel">
+                                    <Setter Property="Margin" Value="5,0,5,4" />
+                                    <Setter Property="ClipToBounds" Value="True" />
+                                </Style>
+                            </Grid.Resources>
                             <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto" />
                                 <RowDefinition Height="*" />
                                 <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
 
-                            <Grid Grid.Row="0">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Grid.Column="0" Margin="0,0,10,0">
-                                    <TextBlock x:Name="CfgTitle" Text="用户" FontSize="16" FontWeight="Bold" TextWrapping="Wrap"
-                                               Foreground="{DynamicResource TextPrimary}" />
-                                    <TextBlock x:Name="CfgSub" Text="" FontSize="11" TextWrapping="Wrap"
-                                               Foreground="{DynamicResource TextMuted}" Margin="0,4,0,0" />
-                                </StackPanel>
-                                <Button Grid.Column="1" x:Name="BtnOpenView" Style="{StaticResource PrimaryButton}"
-                                        Padding="16,8" Click="BtnOpenView_Click" VerticalAlignment="Top">
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="&#xE7F4;" FontFamily="Segoe MDL2 Assets" FontSize="11.5"
-                                                   VerticalAlignment="Center" Margin="0,0,6,0" />
-                                        <TextBlock Text="打开画面" FontSize="11.5" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </Button>
-                            </Grid>
-
-                            <ScrollViewer x:Name="ConfigScroll" Grid.Row="1" Margin="0,10,0,0"
-                                          Background="Transparent" Focusable="True" IsTabStop="True"
+                            <ScrollViewer x:Name="ConfigScroll" Grid.Row="0" Background="Transparent" Focusable="True" IsTabStop="True"
                                           FocusVisualStyle="{StaticResource CompactKeyboardFocusVisual}"
                                           VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                                           AutomationProperties.Name="用户配置">
-                                <StackPanel Margin="0,0,8,0">
-                                    <StackPanel x:Name="RdpClientConfigPanel" Visibility="Collapsed">
-                                        <TextBlock x:Name="RdpClientLabel" Text="RDP 客户端" Style="{StaticResource Label}" />
-                                        <ComboBox x:Name="RdpBackendCombo" Margin="0,6,0,0" SelectionChanged="RdpBackend_SelectionChanged"
-                                                  AutomationProperties.LabeledBy="{Binding ElementName=RdpClientLabel}">
-                                            <ComboBoxItem x:Name="WindowsRdpBackendOption" Content="Windows RDP" Tag="0" />
-                                            <ComboBoxItem x:Name="FreeRdpBackendOption" Content="FreeRDP" Tag="1" />
-                                            <ComboBoxItem x:Name="SoulLinkRdpBackendOption" Content="SoulLink RDP" Tag="2"
-                                                          Visibility="Collapsed"
-                                                          ToolTipService.ShowOnDisabled="True"
-                                                          ToolTip="保存到此账号；启动后自动连接在设置中单独勾选" />
-                                        </ComboBox>
-                                    </StackPanel>
-                                    <StackPanel x:Name="NativeRdpFingerprintPanel" Visibility="Collapsed" Margin="0,10,0,0">
-                                        <TextBlock x:Name="NativeRdpFingerprintLabel" Text="远程 RDP 证书 SHA-256 指纹" Style="{StaticResource Label}" />
-                                        <TextBox x:Name="NativeRdpFingerprintBox" Margin="0,6,0,0" MaxLength="128"
-                                                 AutomationProperties.LabeledBy="{Binding ElementName=NativeRdpFingerprintLabel}" />
-                                        <TextBlock Text="连接其他电脑时，填写从远程电脑管理员处取得的证书指纹。本机连接可留空。"
-                                                   Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,4,0,0" />
-                                    </StackPanel>
-                                    <StackPanel x:Name="NativeGraphicsSettings" Visibility="Collapsed" Margin="0,10,0,0">
-                                        <TextBlock x:Name="NativeGraphicsDeviceLabel" Text="SoulLink RDP 图形设备" Style="{StaticResource Label}" />
-                                        <ComboBox x:Name="NativeGraphicsDeviceCombo" Margin="0,6,0,0" DisplayMemberPath="Label"
-                                                  SelectionChanged="NativeGraphicsDevice_SelectionChanged"
-                                                  AutomationProperties.LabeledBy="{Binding ElementName=NativeGraphicsDeviceLabel}">
-                                            <ComboBox.ItemContainerStyle>
-                                                <Style TargetType="ComboBoxItem" BasedOn="{StaticResource {x:Type ComboBoxItem}}">
-                                                    <Setter Property="IsEnabled" Value="{Binding Available}" />
-                                                </Style>
-                                            </ComboBox.ItemContainerStyle>
-                                        </ComboBox>
-                                        <StackPanel x:Name="NativeGraphicsCodecPanel" Visibility="Collapsed" Margin="0,8,0,0">
-                                            <TextBlock Text="图形编码：自动协商" Style="{StaticResource Label}" />
+                                <StackPanel Margin="0,0,4,0">
+                                    <Border Style="{StaticResource AccountConfigCard}">
+                                        <StackPanel>
+                                            <DockPanel Margin="0,0,0,11">
+                                                <TextBlock x:Name="CfgTitle" Text="用户" DockPanel.Dock="Right" Style="{StaticResource Caption}" VerticalAlignment="Center"
+                                                           TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="连接参数" Style="{StaticResource Title}" />
+                                            </DockPanel>
+                                            <UniformGrid Rows="1" Margin="-5,0">
+                                                <StackPanel x:Name="RdpClientConfigPanel" Visibility="Collapsed" Style="{StaticResource AccountConfigField}">
+                                                    <TextBlock x:Name="RdpClientLabel" Text="RDP 客户端" Style="{StaticResource Label}" />
+                                                    <ComboBox x:Name="RdpBackendCombo" SelectionChanged="RdpBackend_SelectionChanged"
+                                                              AutomationProperties.LabeledBy="{Binding ElementName=RdpClientLabel}">
+                                                        <ComboBoxItem x:Name="WindowsRdpBackendOption" Content="Windows RDP" Tag="0" />
+                                                        <ComboBoxItem x:Name="FreeRdpBackendOption" Content="FreeRDP" Tag="1" />
+                                                        <ComboBoxItem x:Name="SoulLinkRdpBackendOption" Content="SoulLink RDP" Tag="2"
+                                                                      Visibility="Collapsed"
+                                                                      ToolTipService.ShowOnDisabled="True"
+                                                                      ToolTip="保存到此账号；启动后自动连接在设置中单独勾选" />
+                                                    </ComboBox>
+                                                </StackPanel>
+                                                <StackPanel Style="{StaticResource AccountConfigField}">
+                                                    <TextBlock Text="显示名称" Style="{StaticResource Label}" />
+                                                    <TextBox x:Name="NameBox" Style="{StaticResource GlassTextBox}" Margin="0" />
+                                                </StackPanel>
+                                                <StackPanel Style="{StaticResource AccountConfigField}">
+                                                    <TextBlock Text="RDP 地址" Style="{StaticResource Label}" />
+                                                    <TextBox x:Name="HostBox" Style="{StaticResource GlassTextBox}" Margin="0"
+                                                             FontFamily="{StaticResource MonoFont}" ToolTip="留空可自动探测。多用户环回地址可填写 127.0.0.3 等。" />
+                                                </StackPanel>
+                                                <StackPanel Style="{StaticResource AccountConfigField}">
+                                                    <TextBlock Text="端口" Style="{StaticResource Label}" />
+                                                    <TextBox x:Name="PortBox" Style="{StaticResource GlassTextBox}" Margin="0"
+                                                             FontFamily="{StaticResource MonoFont}" />
+                                                </StackPanel>
+                                                <StackPanel Style="{StaticResource AccountConfigField}">
+                                                    <TextBlock Text="RDP 登录名" Style="{StaticResource Label}" />
+                                                    <TextBox x:Name="UserBox" Style="{StaticResource GlassTextBox}" Margin="0,6,0,0"
+                                                             FontFamily="{StaticResource MonoFont}" />
+                                                </StackPanel>
+                                            </UniformGrid>
+                                            <Button x:Name="BtnPairLanAccount" Visibility="Collapsed"
+                                                    Style="{StaticResource GhostButton}" HorizontalAlignment="Left" Margin="0,6,0,0"
+                                                    Content="配对局域网代理" Click="BtnPairLanAccount_Click" />
+                                            <UniformGrid Rows="1" Margin="-5,0">
+                                                <StackPanel x:Name="NativeRdpFingerprintPanel" Visibility="Collapsed" Style="{StaticResource AccountConfigField}">
+                                                    <TextBlock x:Name="NativeRdpFingerprintLabel" Text="远程 RDP 证书 SHA-256 指纹" Style="{StaticResource Label}" />
+                                                    <TextBox x:Name="NativeRdpFingerprintBox" Margin="0,6,0,0" MaxLength="128"
+                                                             AutomationProperties.LabeledBy="{Binding ElementName=NativeRdpFingerprintLabel}" />
+                                                    <TextBlock Text="连接其他电脑时，填写从远程电脑管理员处取得的证书指纹。本机连接可留空。"
+                                                               Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,4,0,0" />
+                                                </StackPanel>
+                                                <StackPanel x:Name="NativeGraphicsSettings" Visibility="Collapsed" Style="{StaticResource AccountConfigField}">
+                                                    <TextBlock x:Name="NativeGraphicsDeviceLabel" Text="SoulLink RDP 图形设备" Style="{StaticResource Label}" />
+                                                    <ComboBox x:Name="NativeGraphicsDeviceCombo" Margin="0,6,0,0" DisplayMemberPath="Label"
+                                                              SelectionChanged="NativeGraphicsDevice_SelectionChanged"
+                                                              AutomationProperties.LabeledBy="{Binding ElementName=NativeGraphicsDeviceLabel}">
+                                                        <ComboBox.ItemContainerStyle>
+                                                            <Style TargetType="ComboBoxItem" BasedOn="{StaticResource {x:Type ComboBoxItem}}">
+                                                                <Setter Property="IsEnabled" Value="{Binding Available}" />
+                                                            </Style>
+                                                        </ComboBox.ItemContainerStyle>
+                                                    </ComboBox>
+                                                    <StackPanel x:Name="NativeGraphicsCodecPanel" Visibility="Collapsed" Margin="0,8,0,0">
+                                                        <TextBlock Text="图形编码：自动协商" Style="{StaticResource Label}" />
+                                                    </StackPanel>
+                                                    <TextBlock x:Name="NativeGraphicsCurrent" Style="{StaticResource Caption}"
+                                                               TextWrapping="Wrap" Margin="0,6,0,0" />
+                                                    <TextBlock x:Name="NativeGraphicsHelp" Style="{StaticResource Caption}"
+                                                               TextWrapping="Wrap" Margin="0,6,0,0" />
+                                                </StackPanel>
+                                            </UniformGrid>
                                         </StackPanel>
-                                        <TextBlock x:Name="NativeGraphicsCurrent" Style="{StaticResource Caption}"
-                                                   TextWrapping="Wrap" Margin="0,6,0,0" />
-                                        <CheckBox x:Name="NativeConnectionInfoCheck" Style="{StaticResource GlassCheckBox}"
-                                                  Margin="0,8,0,0" Content="在画面顶部显示连接信息"
-                                                  Click="NativeConnectionInfo_Click" />
-                                        <TextBlock x:Name="NativeGraphicsHelp" Style="{StaticResource Caption}"
-                                                   TextWrapping="Wrap" Margin="0,6,0,0" />
-                                    </StackPanel>
+                                    </Border>
 
-                                    <TextBlock Text="连接行为" Style="{StaticResource Label}" Margin="0,10,0,0" />
-                                    <CheckBox x:Name="AutoDiscCheck" Style="{StaticResource GlassCheckBox}" Margin="0,8,0,0"
-                                              Content="连接前先把目标会话踢成断开（RDP 才能复用真实桌面）" />
-                                    <CheckBox x:Name="AccountAutoConnectCheck" Style="{StaticResource GlassCheckBox}" Margin="0,8,0,0"
-                                              Content="启动后自动连接" Click="AccountAutoConnectCheck_Click" />
+                                    <Border Style="{StaticResource AccountConfigCard}">
+                                        <StackPanel>
+                                            <TextBlock Text="画面与连接行为" Style="{StaticResource Title}" Margin="0,0,0,11" />
+                                            <UniformGrid Columns="4" Margin="-5,0">
+                                                <StackPanel Style="{StaticResource AccountConfigField}">
+                                                    <TextBlock Text="宽度" Style="{StaticResource Label}" />
+                                                    <TextBox x:Name="WidthBox" Style="{StaticResource GlassTextBox}" Margin="0,0,0,0"
+                                                             FontFamily="{StaticResource MonoFont}" />
+                                                </StackPanel>
+                                                <StackPanel Style="{StaticResource AccountConfigField}">
+                                                    <TextBlock Text="高度" Style="{StaticResource Label}" />
+                                                    <TextBox x:Name="HeightBox" Style="{StaticResource GlassTextBox}" Margin="0,0,0,0"
+                                                             FontFamily="{StaticResource MonoFont}" />
+                                                </StackPanel>
+                                                <StackPanel Style="{StaticResource AccountConfigField}">
+                                                    <TextBlock Text="缩放模式" Style="{StaticResource Label}" />
+                                                    <ComboBox x:Name="ScaleCombo" Margin="0,0,0,0">
+                                                        <ComboBoxItem x:Name="RdpFitScaleOption" Content="跟随窗口（自动调整远端分辨率）" Tag="0" />
+                                                        <ComboBoxItem Content="拉伸（固定分辨率，画面撑满）" Tag="1" />
+                                                        <ComboBoxItem x:Name="RdpOriginalScaleOption" Content="原大小（固定分辨率，不缩放）" Tag="2" />
+                                                        <ComboBoxItem x:Name="RdpNativeCoverOption" Content="等比铺满（裁边）" Tag="4" Visibility="Collapsed" />
+                                                    </ComboBox>
+                                                </StackPanel>
+                                                <StackPanel Style="{StaticResource AccountConfigField}">
+                                                    <TextBlock x:Name="RdpDepthLabel" Text="色深" Style="{StaticResource Label}" />
+                                                    <ComboBox x:Name="DepthCombo" Margin="0,0,0,0">
+                                                        <ComboBoxItem Content="32 位" Tag="32" />
+                                                        <ComboBoxItem Content="16 位" Tag="16" />
+                                                        <ComboBoxItem Content="8 位" Tag="8" />
+                                                    </ComboBox>
+                                                    <TextBlock x:Name="NativeDepthFormat" Style="{StaticResource Caption}"
+                                                               Margin="0,4,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
+                                                </StackPanel>
+                                            </UniformGrid>
+                                            <TextBlock x:Name="NativeVideoOptionsHint" Style="{StaticResource Caption}"
+                                                       Margin="0,5,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
+                                            <WrapPanel Margin="0,8,0,0">
+                                                <CheckBox x:Name="AccountAutoConnectCheck" Style="{StaticResource GlassCheckBox}" Margin="0,0,12,6"
+                                                          Content="启动后自动连接" Click="AccountAutoConnectCheck_Click" />
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,6">
+                                                    <TextBlock Text="性能等级" Style="{StaticResource Label}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                                    <ComboBox x:Name="PerformanceCombo" Width="146">
+                                                        <ComboBoxItem Content="自动（由 RDP 决定）" Tag="0" />
+                                                        <ComboBoxItem Content="省带宽（关闭视觉特效）" Tag="1" />
+                                                        <ComboBoxItem Content="均衡（字体平滑 + 桌面合成）" Tag="2" />
+                                                        <ComboBoxItem Content="高画质（挂机游戏推荐）" Tag="3" />
+                                                    </ComboBox>
+                                                </StackPanel>
+                                                <CheckBox x:Name="NativeConnectionInfoCheck" Style="{StaticResource GlassCheckBox}"
+                                                          Margin="0,0,12,6" Content="顶部显示连接信息"
+                                                          Visibility="{Binding Visibility, ElementName=NativeGraphicsSettings}"
+                                                          Click="NativeConnectionInfo_Click" />
+                                                <CheckBox x:Name="AutoDiscCheck" Style="{StaticResource GlassCheckBox}" Margin="0,0,12,6"
+                                                          Content="连接前先断开目标会话" ToolTip="断开后，RDP 可复用目标账号的真实桌面。" />
+                                                <CheckBox x:Name="SafeDesktopCheck" Style="{StaticResource GlassCheckBox}" Margin="0,0,12,6"
+                                                          Content="极简桌面" ToolTip="{Binding Text, ElementName=SafeDesktopHint}"
+                                                          Click="SafeDesktopCheck_Click" />
+                                                <CheckBox x:Name="AccountSessionSlimCheck" Style="{StaticResource GlassCheckBox}"
+                                                          Margin="0,0,0,6" Content="会话瘦身" ToolTip="{Binding Text, ElementName=AccountSessionSlimHint}"
+                                                          Checked="AccountSessionSlim_Changed" Unchecked="AccountSessionSlim_Changed"
+                                                          AutomationProperties.AutomationId="AccountSessionSlimCheck" />
+                                            </WrapPanel>
+                                            <DockPanel Margin="0,4,0,6">
+                                                <Button x:Name="GameSlimButton" Content="一键游戏精简" Style="{StaticResource GhostButton}"
+                                                        Padding="12,6" Margin="0,0,12,0" VerticalAlignment="Center"
+                                                        AutomationProperties.AutomationId="GameSlimButton" ToolTipService.ShowOnDisabled="True"
+                                                        Click="GameSlim_Click" />
+                                                <TextBlock x:Name="GameSlimHint" Style="{StaticResource Caption}" TextWrapping="Wrap"
+                                                           VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
+                                            </DockPanel>
 
-                                    <TextBlock Text="安全桌面（极简外壳）" Style="{StaticResource Label}" Margin="0,12,0,0" />
-                                    <CheckBox x:Name="SafeDesktopCheck" Style="{StaticResource GlassCheckBox}" Margin="0,8,0,0"
-                                              Content="为此子账号启用极简桌面"
-                                              Click="SafeDesktopCheck_Click" />
-                                    <TextBlock x:Name="SafeDesktopHint" Style="{StaticResource Caption}" Margin="2,4,0,0"
-                                               TextWrapping="Wrap"
-                                               Text="勾选启用，取消勾选恢复。该子账号注销并重新登录后切换。" />
-                                    <CheckBox x:Name="AccountSessionSlimCheck" Style="{StaticResource GlassCheckBox}"
-                                              Margin="0,10,0,0" Content="为此账号启用会话瘦身"
-                                              Checked="AccountSessionSlim_Changed" Unchecked="AccountSessionSlim_Changed"
-                                              AutomationProperties.AutomationId="AccountSessionSlimCheck" />
-                                    <TextBlock x:Name="AccountSessionSlimHint" Style="{StaticResource Caption}" Margin="2,4,0,0"
-                                               AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap" />
-                                    <StackPanel x:Name="RdpClientDetailsPanel" Visibility="Collapsed">
-                                        <ContentControl x:Name="ManualDevRdpMount" />
-                                        <TextBlock x:Name="FreeRdpModuleHint" Style="{StaticResource Caption}" Margin="0,7,0,0"
-                                                   TextWrapping="Wrap" Visibility="Collapsed" />
-                                        <StackPanel x:Name="SoulLinkNativePanel" Visibility="Collapsed"
-                                                    IsVisibleChanged="SoulLinkNativePanel_VisibleChanged" Margin="0,8,0,0">
-                                            <Button x:Name="SoulLinkNativeA3Button" Content="SoulLink RDP（A3 测试）"
-                                                    Click="BtnSoulLinkNativeA3_Click" HorizontalAlignment="Left"
-                                                    Style="{StaticResource GhostButton}" />
-                                            <TextBlock x:Name="SoulLinkNativeInfo" Style="{StaticResource Caption}"
-                                                       TextWrapping="Wrap" Margin="0,5,0,0" />
-                                            <ContentControl x:Name="SoulLinkNativePreview" Visibility="Collapsed"
-                                                            MaxHeight="380" Margin="0,5,0,0" />
-                                        </StackPanel>
-                                        <StackPanel x:Name="FreeRdpConfigPanel" Visibility="Collapsed" Margin="0,10,0,0">
-                                            <StackPanel x:Name="FreeRdpPresenterOptions" Visibility="Collapsed" Margin="0,0,0,10">
-                                                <TextBlock x:Name="FreeRdpPresenterLabel" Text="画面呈现后端" Style="{StaticResource Label}" />
-                                                <ComboBox x:Name="FreeRdpPresenterCombo" Margin="0,6,0,0"
-                                                          SelectionChanged="FreeRdpPresenter_SelectionChanged"
-                                                          AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpPresenterLabel}"
-                                                          AutomationProperties.HelpText="重连此账号后生效。">
-                                                    <ComboBoxItem Content="SDL（默认）" />
-                                                    <ComboBoxItem Content="原生 D3D11 + DXGI" />
-                                                </ComboBox>
-                                                <TextBlock Text="重连此账号后生效。原生呈现不可用时自动使用 SDL。"
-                                                           Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="2,6,0,0" />
-                                            </StackPanel>
-                                            <StackPanel x:Name="FreeRdpCodecOptions" Visibility="Collapsed" Margin="0,0,0,10">
-                                                <TextBlock x:Name="FreeRdpCodecLabel" Text="图形编码偏好" Style="{StaticResource Label}" />
-                                                <ComboBox x:Name="FreeRdpCodecCombo" Margin="0,6,0,0" SelectedValuePath="Tag"
-                                                          SelectionChanged="FreeRdpCodec_SelectionChanged"
-                                                          AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpCodecLabel}"
-                                                          AutomationProperties.HelpText="重新连接 FreeRDP 画面后生效。">
-                                                    <ComboBoxItem Content="自动协商" Tag="{x:Static models:RdpGraphicsCodecMode.Automatic}" />
-                                                    <ComboBoxItem Content="优先 AVC444" Tag="{x:Static models:RdpGraphicsCodecMode.Avc444}" />
-                                                    <ComboBoxItem Content="兼容图形（不使用 AVC）" Tag="{x:Static models:RdpGraphicsCodecMode.NonAvc}" />
-                                                </ComboBox>
-                                                <TextBlock Text="重新连接此账号后生效。"
-                                                           Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="2,6,0,0" />
-                                            </StackPanel>
-                                            <StackPanel x:Name="FreeRdpDecodeOptions" Margin="0,0,0,10">
-                                                <TextBlock x:Name="FreeRdpDecodeLabel" Text="H.264 解码方式" Style="{StaticResource Label}" />
-                                                <WrapPanel x:Name="FreeRdpDecodeChoices" Margin="0,6,0,0"
-                                                           AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpDecodeLabel}"
-                                                           KeyboardNavigation.TabNavigation="Once" KeyboardNavigation.DirectionalNavigation="Contained">
-                                                    <WrapPanel.Resources>
-                                                        <Style TargetType="RadioButton" BasedOn="{StaticResource DesktopChoice}">
-                                                            <Style.Triggers>
-                                                                <Trigger Property="IsEnabled" Value="False">
-                                                                    <Setter Property="Opacity" Value="0.5" />
-                                                                </Trigger>
-                                                            </Style.Triggers>
-                                                        </Style>
-                                                    </WrapPanel.Resources>
-                                                    <RadioButton x:Name="FreeRdpDecodeSoftware" Content="软解" Margin="0,0,6,5"
-                                                                 Tag="{x:Static models:RdpH264DecodePreference.Software}"
-                                                                 Checked="FreeRdpDecodePreference_Changed" Click="FreeRdpDecodePreference_Changed" />
-                                                    <RadioButton x:Name="FreeRdpDecodeIntegrated" Content="CPU 硬解（核显）" Margin="0,0,6,5"
-                                                                 Tag="{x:Static models:RdpH264DecodePreference.HardwareIntegrated}"
-                                                                 ToolTipService.ShowOnDisabled="True"
-                                                                 Checked="FreeRdpDecodePreference_Changed" Click="FreeRdpDecodePreference_Changed" />
-                                                    <RadioButton x:Name="FreeRdpDecodeDiscrete" Content="GPU 硬解（独显）" Margin="0,0,6,5"
-                                                                 Tag="{x:Static models:RdpH264DecodePreference.HardwareDiscrete}"
-                                                                 ToolTipService.ShowOnDisabled="True"
-                                                                 Checked="FreeRdpDecodePreference_Changed" Click="FreeRdpDecodePreference_Changed" />
-                                                </WrapPanel>
-                                                <TextBlock x:Name="FreeRdpDecodeHint" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="2,6,0,0" />
-                                            </StackPanel>
-                                            <StackPanel Margin="0,8,0,0">
-                                                <TextBlock x:Name="FreeRdpReducedFpsLabel" Text="降低渲染帧率（FPS）" Style="{StaticResource Label}" />
-                                                <TextBox x:Name="FreeRdpReducedFpsBox" Margin="0,5,0,0" MaxLength="2"
-                                                         Style="{StaticResource GlassTextBox}"
-                                                         TextChanged="FreeRdpTuning_TextChanged" LostKeyboardFocus="FreeRdpTuning_LostKeyboardFocus"
-                                                         ToolTip="输入 1 至 60，设置会自动保存"
-                                                         AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpReducedFpsLabel}" />
-                                            </StackPanel>
-                                            <StackPanel x:Name="AccountPauseMasks" Visibility="Collapsed" Margin="0,12,0,0">
-                                                <TextBlock Text="当前用户的远端暂停遮罩" Style="{StaticResource Label}" Margin="0,0,0,6" />
-                                                <ctl:RdpPauseMaskSettings x:Name="AccountTransportMask" />
-                                                <ctl:RdpPauseMaskSettings x:Name="AccountFrontendMask" FrontendOnly="True" Margin="0,8,0,0" />
-                                            </StackPanel>
-                                        </StackPanel>
-                                        <StackPanel x:Name="RdpAutoModeSettings" Visibility="Collapsed" Margin="0,10,0,0">
-                                            <TextBlock x:Name="FreeRdpRenderModeLabel" Text="连接后的画面模式" Style="{StaticResource Label}" />
-                                            <ComboBox x:Name="FreeRdpRenderModeCombo" Margin="0,6,0,0" SelectionChanged="FreeRdpInitialMode_SelectionChanged"
-                                                      AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpRenderModeLabel}">
-                                                <ComboBox.Resources>
-                                                    <DataTemplate x:Key="FreeRdpModeOption">
-                                                        <StackPanel>
-                                                            <TextBlock Text="{Binding}" />
-                                                            <TextBlock Style="{StaticResource Caption}" Margin="0,3,0,0" TextWrapping="Wrap"
-                                                                       Text="{Binding (AutomationProperties.HelpText), RelativeSource={RelativeSource AncestorType=ComboBoxItem}}"
-                                                                       Visibility="{Binding Visibility, RelativeSource={RelativeSource AncestorType=ComboBoxItem}, FallbackValue=Collapsed}" />
+                                            <Expander Header="更多设置" Style="{StaticResource DesktopExpander}" Margin="0,4,0,0">
+                                                <StackPanel Margin="0,8,0,0">
+                                                    <UniformGrid Columns="4" Margin="-5,0">
+                                                        <StackPanel Style="{StaticResource AccountConfigField}">
+                                                            <TextBlock Text="密码（留空保持不变）" Style="{StaticResource Label}" />
+                                                            <PasswordBox x:Name="PasswordBox" Style="{StaticResource GlassPasswordBox}" Margin="0,6,0,0" />
                                                         </StackPanel>
-                                                    </DataTemplate>
-                                                </ComboBox.Resources>
-                                                <ComboBoxItem Content="前台正常渲染" Tag="0" ContentTemplate="{StaticResource FreeRdpModeOption}"
-                                                              AutomationProperties.HelpText="持续接收并显示 RDP 画面，适合手动操作。" />
-                                                <ComboBoxItem Content="前台减少渲染" Tag="3" ContentTemplate="{StaticResource FreeRdpModeOption}"
-                                                              AutomationProperties.HelpText="持续接收 RDP 画面，按下方设定的帧率在本机刷新。" />
-                                                <ComboBoxItem Content="前台停止渲染" Tag="2" ContentTemplate="{StaticResource FreeRdpModeOption}"
-                                                              AutomationProperties.HelpText="持续接收 RDP 画面，本机暂停刷新。" />
-                                                <ComboBoxItem Content="自动模式" Tag="4" ContentTemplate="{StaticResource FreeRdpModeOption}"
-                                                              AutomationProperties.HelpText="点击画面可临时恢复正常输出。无输入时可暂停本机刷新，BetterGI 空闲后支持的连接可请求停传。" />
-                                            </ComboBox>
-                                            <TextBlock Style="{StaticResource Caption}" Margin="2,6,0,0" TextWrapping="Wrap"
-                                                       Text="{Binding SelectedItem.(AutomationProperties.HelpText), ElementName=FreeRdpRenderModeCombo, TargetNullValue=''}" />
-                                            <TextBlock Style="{StaticResource Caption}" Margin="2,4,0,0" TextWrapping="Wrap"
-                                                       Text="连接先正常渲染，首个有效画面显示 10 秒后应用所选模式。" />
-                                            <TextBlock Text="自动模式阈值" Style="{StaticResource Label}" Margin="0,10,0,0" />
-                                            <Grid Margin="0,5,0,0">
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="*" />
-                                                    <ColumnDefinition Width="12" />
-                                                    <ColumnDefinition Width="*" />
-                                                </Grid.ColumnDefinitions>
-                                                <StackPanel>
-                                                    <TextBlock x:Name="FreeRdpBgiIdleLabel" Text="BetterGI 空闲时间（秒）" Style="{StaticResource Label}" />
-                                                    <TextBox x:Name="FreeRdpBgiIdleBox" Margin="0,5,0,0" MaxLength="4"
-                                                             Style="{StaticResource GlassTextBox}"
-                                                             TextChanged="FreeRdpTuning_TextChanged" LostKeyboardFocus="FreeRdpTuning_LostKeyboardFocus"
-                                                             ToolTip="BetterGI 空闲达到此时间后，可在支持的连接上请求停止远端画面传输。输入 0 至 3600。"
-                                                             AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpBgiIdleLabel}" />
+                                                        <StackPanel Style="{StaticResource AccountConfigField}">
+                                                            <TextBlock Text="网络类型" Style="{StaticResource Label}" />
+                                                            <ComboBox x:Name="NetworkCombo">
+                                                                <ComboBoxItem Content="自动检测" Tag="0" />
+                                                                <ComboBoxItem Content="调制解调器" Tag="1" />
+                                                                <ComboBoxItem Content="低速宽带" Tag="2" />
+                                                                <ComboBoxItem Content="卫星" Tag="3" />
+                                                                <ComboBoxItem Content="高速宽带" Tag="4" />
+                                                                <ComboBoxItem Content="WAN" Tag="5" />
+                                                                <ComboBoxItem Content="LAN（本机多用户推荐）" Tag="6" />
+                                                            </ComboBox>
+                                                        </StackPanel>
+                                                        <StackPanel Style="{StaticResource AccountConfigField}">
+                                                            <TextBlock Text="音频输出" Style="{StaticResource Label}" />
+                                                            <ComboBox x:Name="AudioCombo">
+                                                                <ComboBoxItem Content="在本机播放" Tag="0" />
+                                                                <ComboBoxItem Content="在远端播放" Tag="1" />
+                                                                <ComboBoxItem Content="禁用音频" Tag="2" />
+                                                            </ComboBox>
+                                                        </StackPanel>
+                                                        <StackPanel Style="{StaticResource AccountConfigField}">
+                                                            <TextBlock Text="Windows 组合键" Style="{StaticResource Label}" />
+                                                            <TextBlock x:Name="NativeKeyboardRouting" Visibility="Collapsed"
+                                                                       Style="{StaticResource Caption}" Text="接管时发送到当前远端会话" />
+                                                            <ComboBox x:Name="KeyboardCombo">
+                                                                <ComboBoxItem Content="发送到远端" Tag="1" />
+                                                                <ComboBoxItem Content="仅全屏时发送" Tag="2" />
+                                                                <ComboBoxItem Content="保留在本机" Tag="0" />
+                                                            </ComboBox>
+                                                        </StackPanel>
+                                                    </UniformGrid>
+                                                    <TextBlock x:Name="SafeDesktopHint" Style="{StaticResource Caption}" Margin="2,4,0,0"
+                                                               TextWrapping="Wrap"
+                                                               Text="勾选启用，取消勾选恢复。该子账号注销并重新登录后切换。" />
+                                                    <TextBlock x:Name="AccountSessionSlimHint" Style="{StaticResource Caption}" Margin="2,4,0,0"
+                                                               AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap" />
+                                                    <StackPanel x:Name="RdpClientDetailsPanel" Visibility="Collapsed">
+                                                        <ContentControl x:Name="ManualDevRdpMount" />
+                                                        <TextBlock x:Name="FreeRdpModuleHint" Style="{StaticResource Caption}" Margin="0,7,0,0"
+                                                                   TextWrapping="Wrap" Visibility="Collapsed" />
+                                                        <StackPanel x:Name="SoulLinkNativePanel" Visibility="Collapsed"
+                                                                    IsVisibleChanged="SoulLinkNativePanel_VisibleChanged" Margin="0,8,0,0">
+                                                            <Button x:Name="SoulLinkNativeA3Button" Content="SoulLink RDP（A3 测试）"
+                                                                    Click="BtnSoulLinkNativeA3_Click" HorizontalAlignment="Left"
+                                                                    Style="{StaticResource GhostButton}" />
+                                                            <TextBlock x:Name="SoulLinkNativeInfo" Style="{StaticResource Caption}"
+                                                                       TextWrapping="Wrap" Margin="0,5,0,0" />
+                                                            <ContentControl x:Name="SoulLinkNativePreview" Visibility="Collapsed"
+                                                                            MaxHeight="380" Margin="0,5,0,0" />
+                                                        </StackPanel>
+                                                        <StackPanel x:Name="FreeRdpConfigPanel" Visibility="Collapsed" Margin="0,10,0,0">
+                                                            <StackPanel x:Name="FreeRdpPresenterOptions" Visibility="Collapsed" Margin="0,0,0,10">
+                                                                <TextBlock x:Name="FreeRdpPresenterLabel" Text="画面呈现后端" Style="{StaticResource Label}" />
+                                                                <ComboBox x:Name="FreeRdpPresenterCombo" Margin="0,6,0,0"
+                                                                          SelectionChanged="FreeRdpPresenter_SelectionChanged"
+                                                                          AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpPresenterLabel}"
+                                                                          AutomationProperties.HelpText="重连此账号后生效。">
+                                                                    <ComboBoxItem Content="SDL（默认）" />
+                                                                    <ComboBoxItem Content="原生 D3D11 + DXGI" />
+                                                                </ComboBox>
+                                                                <TextBlock Text="重连此账号后生效。原生呈现不可用时自动使用 SDL。"
+                                                                           Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="2,6,0,0" />
+                                                            </StackPanel>
+                                                            <StackPanel x:Name="FreeRdpCodecOptions" Visibility="Collapsed" Margin="0,0,0,10">
+                                                                <TextBlock x:Name="FreeRdpCodecLabel" Text="图形编码偏好" Style="{StaticResource Label}" />
+                                                                <ComboBox x:Name="FreeRdpCodecCombo" Margin="0,6,0,0" SelectedValuePath="Tag"
+                                                                          SelectionChanged="FreeRdpCodec_SelectionChanged"
+                                                                          AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpCodecLabel}"
+                                                                          AutomationProperties.HelpText="重新连接 FreeRDP 画面后生效。">
+                                                                    <ComboBoxItem Content="自动协商" Tag="{x:Static models:RdpGraphicsCodecMode.Automatic}" />
+                                                                    <ComboBoxItem Content="优先 AVC444" Tag="{x:Static models:RdpGraphicsCodecMode.Avc444}" />
+                                                                    <ComboBoxItem Content="兼容图形（不使用 AVC）" Tag="{x:Static models:RdpGraphicsCodecMode.NonAvc}" />
+                                                                </ComboBox>
+                                                                <TextBlock Text="重新连接此账号后生效。"
+                                                                           Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="2,6,0,0" />
+                                                            </StackPanel>
+                                                            <StackPanel x:Name="FreeRdpDecodeOptions" Margin="0,0,0,10">
+                                                                <TextBlock x:Name="FreeRdpDecodeLabel" Text="H.264 解码方式" Style="{StaticResource Label}" />
+                                                                <WrapPanel x:Name="FreeRdpDecodeChoices" Margin="0,6,0,0"
+                                                                           AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpDecodeLabel}"
+                                                                           KeyboardNavigation.TabNavigation="Once" KeyboardNavigation.DirectionalNavigation="Contained">
+                                                                    <WrapPanel.Resources>
+                                                                        <Style TargetType="RadioButton" BasedOn="{StaticResource DesktopChoice}">
+                                                                            <Style.Triggers>
+                                                                                <Trigger Property="IsEnabled" Value="False">
+                                                                                    <Setter Property="Opacity" Value="0.5" />
+                                                                                </Trigger>
+                                                                            </Style.Triggers>
+                                                                        </Style>
+                                                                    </WrapPanel.Resources>
+                                                                    <RadioButton x:Name="FreeRdpDecodeSoftware" Content="软解" Margin="0,0,6,5"
+                                                                                 Tag="{x:Static models:RdpH264DecodePreference.Software}"
+                                                                                 Checked="FreeRdpDecodePreference_Changed" Click="FreeRdpDecodePreference_Changed" />
+                                                                    <RadioButton x:Name="FreeRdpDecodeIntegrated" Content="CPU 硬解（核显）" Margin="0,0,6,5"
+                                                                                 Tag="{x:Static models:RdpH264DecodePreference.HardwareIntegrated}"
+                                                                                 ToolTipService.ShowOnDisabled="True"
+                                                                                 Checked="FreeRdpDecodePreference_Changed" Click="FreeRdpDecodePreference_Changed" />
+                                                                    <RadioButton x:Name="FreeRdpDecodeDiscrete" Content="GPU 硬解（独显）" Margin="0,0,6,5"
+                                                                                 Tag="{x:Static models:RdpH264DecodePreference.HardwareDiscrete}"
+                                                                                 ToolTipService.ShowOnDisabled="True"
+                                                                                 Checked="FreeRdpDecodePreference_Changed" Click="FreeRdpDecodePreference_Changed" />
+                                                                </WrapPanel>
+                                                                <TextBlock x:Name="FreeRdpDecodeHint" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="2,6,0,0" />
+                                                            </StackPanel>
+                                                            <StackPanel Margin="0,8,0,0">
+                                                                <TextBlock x:Name="FreeRdpReducedFpsLabel" Text="降低渲染帧率（FPS）" Style="{StaticResource Label}" />
+                                                                <TextBox x:Name="FreeRdpReducedFpsBox" Margin="0,5,0,0" MaxLength="2"
+                                                                         Style="{StaticResource GlassTextBox}"
+                                                                         TextChanged="FreeRdpTuning_TextChanged" LostKeyboardFocus="FreeRdpTuning_LostKeyboardFocus"
+                                                                         ToolTip="输入 1 至 60，设置会自动保存"
+                                                                         AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpReducedFpsLabel}" />
+                                                            </StackPanel>
+                                                            <StackPanel x:Name="AccountPauseMasks" Visibility="Collapsed" Margin="0,12,0,0">
+                                                                <TextBlock Text="当前用户的远端暂停遮罩" Style="{StaticResource Label}" Margin="0,0,0,6" />
+                                                                <ctl:RdpPauseMaskSettings x:Name="AccountTransportMask" />
+                                                                <ctl:RdpPauseMaskSettings x:Name="AccountFrontendMask" FrontendOnly="True" Margin="0,8,0,0" />
+                                                            </StackPanel>
+                                                        </StackPanel>
+                                                        <StackPanel x:Name="RdpAutoModeSettings" Visibility="Collapsed" Margin="0,10,0,0">
+                                                            <TextBlock x:Name="FreeRdpRenderModeLabel" Text="连接后的画面模式" Style="{StaticResource Label}" />
+                                                            <ComboBox x:Name="FreeRdpRenderModeCombo" Margin="0,6,0,0" SelectionChanged="FreeRdpInitialMode_SelectionChanged"
+                                                                      AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpRenderModeLabel}">
+                                                                <ComboBox.Resources>
+                                                                    <DataTemplate x:Key="FreeRdpModeOption">
+                                                                        <StackPanel>
+                                                                            <TextBlock Text="{Binding}" />
+                                                                            <TextBlock Style="{StaticResource Caption}" Margin="0,3,0,0" TextWrapping="Wrap"
+                                                                                       Text="{Binding (AutomationProperties.HelpText), RelativeSource={RelativeSource AncestorType=ComboBoxItem}}"
+                                                                                       Visibility="{Binding Visibility, RelativeSource={RelativeSource AncestorType=ComboBoxItem}, FallbackValue=Collapsed}" />
+                                                                        </StackPanel>
+                                                                    </DataTemplate>
+                                                                </ComboBox.Resources>
+                                                                <ComboBoxItem Content="前台正常渲染" Tag="0" ContentTemplate="{StaticResource FreeRdpModeOption}"
+                                                                              AutomationProperties.HelpText="持续接收并显示 RDP 画面，适合手动操作。" />
+                                                                <ComboBoxItem Content="前台减少渲染" Tag="3" ContentTemplate="{StaticResource FreeRdpModeOption}"
+                                                                              AutomationProperties.HelpText="持续接收 RDP 画面，按下方设定的帧率在本机刷新。" />
+                                                                <ComboBoxItem Content="前台停止渲染" Tag="2" ContentTemplate="{StaticResource FreeRdpModeOption}"
+                                                                              AutomationProperties.HelpText="持续接收 RDP 画面，本机暂停刷新。" />
+                                                                <ComboBoxItem Content="自动模式" Tag="4" ContentTemplate="{StaticResource FreeRdpModeOption}"
+                                                                              AutomationProperties.HelpText="点击画面可临时恢复正常输出。无输入时可暂停本机刷新，BetterGI 空闲后支持的连接可请求停传。" />
+                                                            </ComboBox>
+                                                            <TextBlock Style="{StaticResource Caption}" Margin="2,6,0,0" TextWrapping="Wrap"
+                                                                       Text="{Binding SelectedItem.(AutomationProperties.HelpText), ElementName=FreeRdpRenderModeCombo, TargetNullValue=''}" />
+                                                            <TextBlock Style="{StaticResource Caption}" Margin="2,4,0,0" TextWrapping="Wrap"
+                                                                       Text="连接先正常渲染，首个有效画面显示 10 秒后应用所选模式。" />
+                                                            <TextBlock Text="自动模式阈值" Style="{StaticResource Label}" Margin="0,10,0,0" />
+                                                            <Grid Margin="0,5,0,0">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="*" />
+                                                                    <ColumnDefinition Width="12" />
+                                                                    <ColumnDefinition Width="*" />
+                                                                </Grid.ColumnDefinitions>
+                                                                <StackPanel>
+                                                                    <TextBlock x:Name="FreeRdpBgiIdleLabel" Text="BetterGI 空闲时间（秒）" Style="{StaticResource Label}" />
+                                                                    <TextBox x:Name="FreeRdpBgiIdleBox" Margin="0,5,0,0" MaxLength="4"
+                                                                             Style="{StaticResource GlassTextBox}"
+                                                                             TextChanged="FreeRdpTuning_TextChanged" LostKeyboardFocus="FreeRdpTuning_LostKeyboardFocus"
+                                                                             ToolTip="BetterGI 空闲达到此时间后，可在支持的连接上请求停止远端画面传输。输入 0 至 3600。"
+                                                                             AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpBgiIdleLabel}" />
+                                                                </StackPanel>
+                                                                <StackPanel Grid.Column="2">
+                                                                    <TextBlock x:Name="FreeRdpInputIdleLabel" Text="键鼠无输入时间（秒）" Style="{StaticResource Label}" />
+                                                                    <TextBox x:Name="FreeRdpInputIdleBox" Margin="0,5,0,0" MaxLength="4"
+                                                                             Style="{StaticResource GlassTextBox}"
+                                                                             TextChanged="FreeRdpTuning_TextChanged" LostKeyboardFocus="FreeRdpTuning_LostKeyboardFocus"
+                                                                             ToolTip="画面无键鼠操作达到此时间后，允许自动停止刷新。输入 1 至 3600。"
+                                                                             AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpInputIdleLabel}" />
+                                                                </StackPanel>
+                                                            </Grid>
+                                                        </StackPanel>
+                                                        <TextBlock Text="切换客户端需重新连接画面，无需注销或重启。"
+                                                                   Style="{StaticResource Caption}" Margin="0,7,0,0" TextWrapping="Wrap" />
+                                                    </StackPanel>
+                                                    <TextBlock Text="设备与资源重定向" Style="{StaticResource Label}" Margin="0,10,0,0" />
+                                                    <WrapPanel Margin="0,4,0,0">
+                                                        <CheckBox x:Name="AudioCaptureCheck" Style="{StaticResource GlassCheckBox}" Margin="0,0,14,6"
+                                                                  Content="录音重定向（把本机麦克风送到远端）" />
+                                                        <CheckBox x:Name="ClipboardCheck" Style="{StaticResource GlassCheckBox}" Content="剪贴板" Margin="0,0,14,6" />
+                                                        <CheckBox x:Name="PrintersCheck" Style="{StaticResource GlassCheckBox}" Content="打印机" Margin="0,0,14,6" />
+                                                        <CheckBox x:Name="SmartCardsCheck" Style="{StaticResource GlassCheckBox}" Content="智能卡" Margin="0,0,14,6" />
+                                                        <CheckBox x:Name="PortsCheck" Style="{StaticResource GlassCheckBox}" Content="COM 端口" Margin="0,0,14,6" />
+                                                        <CheckBox x:Name="DrivesCheck" Style="{StaticResource GlassCheckBox}" Content="本机驱动器" Margin="0,0,14,6" />
+                                                    </WrapPanel>
+                                                    <TextBlock Text="设备重定向默认关闭。启用后请重新连接画面。"
+                                                               Style="{StaticResource Caption}" Margin="0,3,0,0" TextWrapping="Wrap" />
                                                 </StackPanel>
-                                                <StackPanel Grid.Column="2">
-                                                    <TextBlock x:Name="FreeRdpInputIdleLabel" Text="键鼠无输入时间（秒）" Style="{StaticResource Label}" />
-                                                    <TextBox x:Name="FreeRdpInputIdleBox" Margin="0,5,0,0" MaxLength="4"
-                                                             Style="{StaticResource GlassTextBox}"
-                                                             TextChanged="FreeRdpTuning_TextChanged" LostKeyboardFocus="FreeRdpTuning_LostKeyboardFocus"
-                                                             ToolTip="画面无键鼠操作达到此时间后，允许自动停止刷新。输入 1 至 3600。"
-                                                             AutomationProperties.LabeledBy="{Binding ElementName=FreeRdpInputIdleLabel}" />
-                                                </StackPanel>
-                                            </Grid>
+                                            </Expander>
                                         </StackPanel>
-                                        <TextBlock Text="切换客户端需重新连接画面，无需注销或重启。"
-                                                   Style="{StaticResource Caption}" Margin="0,7,0,0" TextWrapping="Wrap" />
-                                    </StackPanel>
-
-                                    <Border Style="{StaticResource Divider}" Margin="0,12,0,14"
-                                            Visibility="{Binding Visibility, ElementName=RdpClientConfigPanel}" />
-
-                                    <TextBlock Text="显示名称" Style="{StaticResource Label}" />
-                                    <TextBox x:Name="NameBox" Style="{StaticResource GlassTextBox}" Margin="0,6,0,0" />
-
-                                    <TextBlock Text="RDP 地址" Style="{StaticResource Label}" Margin="0,10,0,0" />
-                                    <TextBox x:Name="HostBox" Style="{StaticResource GlassTextBox}" Margin="0,6,0,0"
-                                             FontFamily="{StaticResource MonoFont}" />
-                                    <TextBlock Text="留空 = 自动探测。多用户环回一般是 127.0.0.3 这类地址。"
-                                               Style="{StaticResource Caption}" Margin="2,5,0,0" />
-                                    <Button x:Name="BtnPairLanAccount" Visibility="Collapsed"
-                                            Style="{StaticResource GhostButton}" HorizontalAlignment="Left" Margin="0,6,0,0"
-                                            Content="配对局域网代理" Click="BtnPairLanAccount_Click" />
-
-                                    <Grid Margin="0,10,0,0">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="100" />
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
-                                            <TextBlock Text="端口" Style="{StaticResource Label}" />
-                                            <TextBox x:Name="PortBox" Style="{StaticResource GlassTextBox}" Margin="0,6,0,0"
-                                                     FontFamily="{StaticResource MonoFont}" />
-                                        </StackPanel>
-                                        <StackPanel Grid.Column="1" Margin="0,0,8,0">
-                                            <TextBlock Text="RDP 登录名" Style="{StaticResource Label}" />
-                                            <TextBox x:Name="UserBox" Style="{StaticResource GlassTextBox}" Margin="0,6,0,0"
-                                                     FontFamily="{StaticResource MonoFont}" />
-                                        </StackPanel>
-                                        <StackPanel Grid.Column="2">
-                                            <TextBlock Text="密码（留空保持不变）" Style="{StaticResource Label}" />
-                                            <PasswordBox x:Name="PasswordBox" Style="{StaticResource GlassPasswordBox}" Margin="0,6,0,0" />
-                                        </StackPanel>
-                                    </Grid>
-
-                                    <TextBlock Text="画面" Style="{StaticResource Label}" Margin="0,10,0,0" />
-                                    <Grid Margin="0,6,0,0">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" Margin="0,0,6,0">
-                                            <TextBlock Text="宽" FontSize="10" Foreground="{DynamicResource TextMuted}" />
-                                            <TextBox x:Name="WidthBox" Style="{StaticResource GlassTextBox}" Margin="0,4,0,0"
-                                                     FontFamily="{StaticResource MonoFont}" />
-                                        </StackPanel>
-                                        <StackPanel Grid.Column="1" Margin="6,0,6,0">
-                                            <TextBlock Text="高" FontSize="10" Foreground="{DynamicResource TextMuted}" />
-                                            <TextBox x:Name="HeightBox" Style="{StaticResource GlassTextBox}" Margin="0,4,0,0"
-                                                     FontFamily="{StaticResource MonoFont}" />
-                                        </StackPanel>
-                                        <StackPanel Grid.Column="2">
-                                            <TextBlock x:Name="RdpDepthLabel" Text="色深" FontSize="10" Foreground="{DynamicResource TextMuted}" />
-                                            <ComboBox x:Name="DepthCombo" Margin="0,4,0,0">
-                                                <ComboBoxItem Content="32 位" Tag="32" />
-                                                <ComboBoxItem Content="16 位" Tag="16" />
-                                                <ComboBoxItem Content="8 位" Tag="8" />
-                                            </ComboBox>
-                                            <TextBlock x:Name="NativeDepthFormat" Style="{StaticResource Caption}"
-                                                       Margin="0,4,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
-                                        </StackPanel>
-                                    </Grid>
-
-                                    <TextBlock Text="缩放模式" Style="{StaticResource Label}" Margin="0,10,0,0" />
-                                    <ComboBox x:Name="ScaleCombo" Margin="0,6,0,0">
-                                        <ComboBoxItem x:Name="RdpFitScaleOption" Content="跟随窗口（自动调整远端分辨率）" Tag="0" />
-                                        <ComboBoxItem Content="拉伸（固定分辨率，画面撑满）" Tag="1" />
-                                        <ComboBoxItem x:Name="RdpOriginalScaleOption" Content="原大小（固定分辨率，不缩放）" Tag="2" />
-                                        <ComboBoxItem x:Name="RdpNativeCoverOption" Content="等比铺满（裁边）" Tag="4" Visibility="Collapsed" />
-                                    </ComboBox>
-                                    <TextBlock x:Name="NativeVideoOptionsHint" Style="{StaticResource Caption}"
-                                               Margin="0,5,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
-
-                                    <Grid Margin="0,10,0,0">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" Margin="0,0,6,0">
-                                            <TextBlock Text="性能等级" Style="{StaticResource Label}" />
-                                            <ComboBox x:Name="PerformanceCombo">
-                                                <ComboBoxItem Content="自动（由 RDP 决定）" Tag="0" />
-                                                <ComboBoxItem Content="省带宽（关闭视觉特效）" Tag="1" />
-                                                <ComboBoxItem Content="均衡（字体平滑 + 桌面合成）" Tag="2" />
-                                                <ComboBoxItem Content="高画质（挂机游戏推荐）" Tag="3" />
-                                            </ComboBox>
-                                        </StackPanel>
-                                        <StackPanel Grid.Column="1" Margin="6,0,0,0">
-                                            <TextBlock Text="网络类型" Style="{StaticResource Label}" />
-                                            <ComboBox x:Name="NetworkCombo">
-                                                <ComboBoxItem Content="自动检测" Tag="0" />
-                                                <ComboBoxItem Content="调制解调器" Tag="1" />
-                                                <ComboBoxItem Content="低速宽带" Tag="2" />
-                                                <ComboBoxItem Content="卫星" Tag="3" />
-                                                <ComboBoxItem Content="高速宽带" Tag="4" />
-                                                <ComboBoxItem Content="WAN" Tag="5" />
-                                                <ComboBoxItem Content="LAN（本机多用户推荐）" Tag="6" />
-                                            </ComboBox>
-                                        </StackPanel>
-                                    </Grid>
-
-                                    <Grid Margin="0,10,0,0">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" Margin="0,0,6,0">
-                                            <TextBlock Text="音频输出" Style="{StaticResource Label}" />
-                                            <ComboBox x:Name="AudioCombo">
-                                                <ComboBoxItem Content="在本机播放" Tag="0" />
-                                                <ComboBoxItem Content="在远端播放" Tag="1" />
-                                                <ComboBoxItem Content="禁用音频" Tag="2" />
-                                            </ComboBox>
-                                        </StackPanel>
-                                        <StackPanel Grid.Column="1" Margin="6,0,0,0">
-                                            <TextBlock Text="Windows 组合键" Style="{StaticResource Label}" />
-                                            <TextBlock x:Name="NativeKeyboardRouting" Visibility="Collapsed"
-                                                       Style="{StaticResource Caption}" Text="接管时发送到当前远端会话" />
-                                            <ComboBox x:Name="KeyboardCombo">
-                                                <ComboBoxItem Content="发送到远端" Tag="1" />
-                                                <ComboBoxItem Content="仅全屏时发送" Tag="2" />
-                                                <ComboBoxItem Content="保留在本机" Tag="0" />
-                                            </ComboBox>
-                                        </StackPanel>
-                                    </Grid>
-                                    <CheckBox x:Name="AudioCaptureCheck" Style="{StaticResource GlassCheckBox}" Margin="0,10,0,0"
-                                              Content="录音重定向（把本机麦克风送到远端）" />
-
-                                    <TextBlock Text="设备与资源重定向" Style="{StaticResource Label}" Margin="0,10,0,0" />
-                                    <Grid Margin="0,3,0,0">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <Grid.RowDefinitions>
-                                            <RowDefinition Height="32" />
-                                            <RowDefinition Height="32" />
-                                        </Grid.RowDefinitions>
-                                        <CheckBox x:Name="ClipboardCheck" Style="{StaticResource GlassCheckBox}" Content="剪贴板" Grid.Column="0" Grid.Row="0" />
-                                        <CheckBox x:Name="PrintersCheck" Style="{StaticResource GlassCheckBox}" Content="打印机" Grid.Column="1" Grid.Row="0" />
-                                        <CheckBox x:Name="SmartCardsCheck" Style="{StaticResource GlassCheckBox}" Content="智能卡" Grid.Column="2" Grid.Row="0" />
-                                        <CheckBox x:Name="PortsCheck" Style="{StaticResource GlassCheckBox}" Content="COM 端口" Grid.Column="0" Grid.Row="1" />
-                                        <CheckBox x:Name="DrivesCheck" Style="{StaticResource GlassCheckBox}" Content="本机驱动器" Grid.Column="1" Grid.Row="1" />
-                                    </Grid>
-                                    <TextBlock Text="设备重定向默认关闭；启用后请重新连接画面。" Style="{StaticResource Caption}" Margin="2,3,0,0" />
-
+                                    </Border>
                                 </StackPanel>
                             </ScrollViewer>
-
-                            <StackPanel Grid.Row="2" Margin="0,10,0,0">
-                                <Border Style="{StaticResource Divider}" Margin="0,0,0,10" />
-                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                            <DockPanel Grid.Row="1" Margin="0,4,4,0">
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="10,0,0,0">
+                                    <Button x:Name="BtnOpenView" Style="{StaticResource GhostButton}"
+                                            Padding="16,8" Margin="0,0,8,0" Click="BtnOpenView_Click" VerticalAlignment="Top">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="&#xE7F4;" FontFamily="Segoe MDL2 Assets" FontSize="11.5"
+                                                       VerticalAlignment="Center" Margin="0,0,6,0" />
+                                            <TextBlock Text="打开画面" FontSize="11.5" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Button>
                                     <Button Content="保存配置" Style="{StaticResource PrimaryButton}" Padding="18,8" Click="SaveConfig_Click" />
                                     <Button Content="移除用户" Style="{StaticResource DangerButton}" Padding="18,8" Margin="8,0,0,0" Click="RemoveUser_Click" />
                                 </StackPanel>
-                            </StackPanel>
+                                <TextBlock x:Name="CfgSub" Text="" FontSize="11" TextWrapping="Wrap"
+                                           Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
+                            </DockPanel>
                         </Grid>
                     </Grid>
                 </Border>
+                <Grid x:Name="IdleScreen" Grid.ColumnSpan="2" Background="{DynamicResource WindowBackground}" Visibility="Collapsed">
+                    <TextBlock x:Name="IdleCaption" Foreground="{DynamicResource TextSecondary}" Margin="14,12" FontSize="12" />
+                    <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                        <Path Data="M2,3 H22 V17 H2 Z M12,17 V21 M7,21 H17" Stroke="{DynamicResource TextPrimary}" StrokeThickness="1.5"
+                              StrokeLineJoin="Round" Width="16" Height="15" Stretch="Uniform" Margin="0,0,0,10" />
+                        <TextBlock x:Name="IdleTitle" HorizontalAlignment="Center" FontSize="17" FontWeight="Bold" Foreground="{DynamicResource TextPrimary}" />
+                        <TextBlock x:Name="IdleHint" HorizontalAlignment="Center" Margin="0,6,0,9" FontSize="12" Foreground="{DynamicResource TextSecondary}" />
+                        <Button x:Name="IdleOpen" Style="{StaticResource DesktopButton}"
+                                HorizontalAlignment="Center" Padding="12,7" Click="IdleOpen_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE72C;" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                <TextBlock x:Name="IdleOpenLabel" />
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                </Grid>
             </Grid>
 
             <!-- ② 用户画面页：固定 Tile 容器，标签/双列/网格只改摆放，不加删控件 -->
-            <Grid x:Name="ViewPage" Visibility="Collapsed">
+            <Grid x:Name="ViewPage" Background="{DynamicResource DesktopPanel}" Visibility="Collapsed">
                 <Grid.RowDefinitions>
                     <!-- 全屏菜单：**占真实空间**，不是浮层。
                          ★ 不能用浮层：RDP 是 DirectComposition 表面，
@@ -772,8 +830,7 @@
                     </Grid>
                 </Border>
 
-                <!-- ★ 不要黑色背景：画布留空的地方应当露出主题动画底图。
-                     只有画面格子本身（RDP 内容 / 未连接时的暗色底）是深色。 -->
+                <!-- 画布留白透出主题底图。远端像素和保护层由各画面控件独立绘制。 -->
                 <ctl:RdpAspectViewport x:Name="ViewportAspect" Grid.Row="1">
                 <Border x:Name="ViewportFrame" CornerRadius="16" ClipToBounds="True"
                         BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1">

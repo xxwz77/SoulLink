@@ -39,6 +39,7 @@ static class FlowTreeEditorCheck
             Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
             Environment.SetEnvironmentVariable("SOULLINK_CONFIG", _path);
             _ = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext());
             Application.Current.Resources.MergedDictionaries.Add(new ResourceDictionary
             {
                 Source = new Uri("pack://application:,,,/SoulLink;component/Theme/Styles.xaml", UriKind.Absolute)
@@ -54,6 +55,7 @@ static class FlowTreeEditorCheck
             CombinedComponentAndIdentity();
             ActiveGuardAndLastTree();
             LegacyAndMerge();
+            JointPlanEditor();
             Console.WriteLine($"PASS {_checks}/{_checks} real-WPF control, draft, and isolated save checks; no app startup/session actions");
             return 0;
         }
@@ -179,7 +181,7 @@ static class FlowTreeEditorCheck
         Pick(e, "a-main");
         Check(Complete(e, Review(e), true), "confirmation is independent of duplicate remark; same explicit selection allowed");
         Check(FlowValidator.Validate(draft, _config).HasError == false, "sibling graph still satisfies actual validator");
-        Check((bool)Call(e, "SaveFlow", false)!, "actual WPF SaveFlow commits only after explicit save");
+        Check(SaveDraft(e), "actual WPF SaveFlowAsync commits only after explicit save");
         ConfigStore.Flush();
         var saved = _config.Automations.Single();
         Check(saved.Edges.Count == 2 && saved.EndLatchDays["b-last"] == bDay &&
@@ -238,7 +240,7 @@ static class FlowTreeEditorCheck
         var only = Editor(live); Pick(only, "b-clock");
         Check(Complete(only, Review(only), true) && !Field<AutomationFlow>(only, "_flow").Enabled &&
             live.Enabled, "last tree removal disables only the draft before save");
-        Check((bool)Call(only, "SaveFlow", false)!, "explicit save can keep an empty canvas safely disabled");
+        Check(SaveDraft(only), "explicit save can keep an empty canvas safely disabled");
         ConfigStore.Flush();
         var saved = _config.Automations.Single();
         Check(saved.Nodes.Count == 0 && saved.Edges.Count == 0 && !saved.Enabled,
@@ -270,6 +272,41 @@ static class FlowTreeEditorCheck
             "actual Workbench merge preserves remarks with four new scoped identities and valid remapped anchors");
     }
 
+    private static void JointPlanEditor()
+    {
+        Type Service(string name) => Product.GetType("SoulLink.Services." + name)!;
+        var mergeService = Service("WorkbenchMergeService");
+        var key = Activator.CreateInstance(Service("CoopMainOnlineKey"), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid())!;
+        var settings = Activator.CreateInstance(Service("CoopMainOnlineSettings"), true, new TimeOnly(4, 0), 30, 0)!;
+        var plan = (AutomationFlow)CallStatic(Service("CoopMainOnlinePlan"), "Create", key, _account.Id, settings, Now)!;
+        var ordinary = Sample();
+        // Sample includes an invalid legacy double END to exercise the deletion repair.
+        ordinary.Nodes.RemoveAll(n => n.Id == "a-end2");
+        ordinary.Edges.RemoveAll(e => e.To == "a-end2");
+        _config.Automations.Clear();
+        _config.Automations.AddRange([plan, ordinary]);
+        var merge = CallStatic(mergeService, "CreateDraft", _config, new[] { plan.Id, ordinary.Id })!;
+        var canvas = (AutomationFlow)merge.GetType().GetProperty("Flow")!.GetValue(merge)!;
+        var editor = new FlowEditorWindow(canvas, _account, _config, isNew: true);
+        try
+        {
+            Call(editor, "ReviewMerge", merge);
+            var draft = Field<AutomationFlow>(editor, "_flow");
+            Check(Field<Button>(editor, "RunNowButton").Visibility == Visibility.Collapsed &&
+                Field<Button>(editor, "DeleteFlowButton").Visibility == Visibility.Collapsed &&
+                !Field<ComboBox>(editor, "OwnerPicker").IsEnabled, "joint editor isolates account, run and delete commands");
+            draft.Edges.Add(new FlowEdge { From = "coop-join", To = "b-delay" });
+            Check(((FlowValidator.Report)Call(editor, "ValidateDraft")!).Issues.Any(i => i.IsError && i.Message.Contains("连线")),
+                "joint editor rejects a cross-plan connection");
+            draft.Edges.RemoveAt(draft.Edges.Count - 1);
+            var saved = (AutomationFlow)Call(editor, "CommitFlowDraft")!;
+            var companion = _config.Automations.Single(f => f.Id == ordinary.Id);
+            Check(saved.Id == plan.Id && saved.FindNode("b-delay") == null && companion.FindNode("coop-join") == null &&
+                CallStatic(mergeService, "Reopen", _config, companion) != null, "joint editor saves two separate definitions and can reopen them");
+        }
+        finally { CloseDraft(editor); }
+    }
+
     private static AutomationFlow Sample()
     {
         var flow = new AutomationFlow { AccountId = _account.Id, Name = "隔离合成工作树", AutoName = false,
@@ -292,6 +329,18 @@ static class FlowTreeEditorCheck
         flow.EditorTrees = [new(Guid.NewGuid().ToString("N"), "a-main", "晚间"), new(Guid.NewGuid().ToString("N"), "b-clock", "晚间")];
         flow.EnsurePlcModel();
         return flow;
+    }
+
+    private static bool SaveDraft(FlowEditorWindow editor)
+    {
+        var task = (Task<bool>)Call(editor, "SaveFlowAsync", false)!;
+        if (!task.IsCompleted)
+        {
+            var frame = new System.Windows.Threading.DispatcherFrame();
+            task.GetAwaiter().OnCompleted(() => frame.Continue = false);
+            System.Windows.Threading.Dispatcher.PushFrame(frame);
+        }
+        return task.GetAwaiter().GetResult();
     }
 
     private static FlowEditorWindow Editor(AutomationFlow source)

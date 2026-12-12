@@ -52,6 +52,9 @@ namespace SoulLink.Services
         {
             get
             {
+#if COOP_STANDALONE_CLIENT
+                return Path.Combine(ConfigDir, "config.json");
+#else
                 string? env = Environment.GetEnvironmentVariable("SOULLINK_CONFIG");
                 if (!string.IsNullOrWhiteSpace(env)) return env!;
 
@@ -59,6 +62,7 @@ namespace SoulLink.Services
                 if (File.Exists(portable)) return portable;
 
                 return Path.Combine(ConfigDir, "config.json");
+#endif
             }
         }
 
@@ -88,10 +92,18 @@ namespace SoulLink.Services
         //     · 序列化（纯内存）留在调用线程，真正的磁盘 IO 全在后台线程；
         //     · 退出前 Flush() 排空，ProcessExit 再兜底同步写一遍，保证最后一次保存不丢。
 
-        private sealed record SaveItem(string Json, TaskCompletionSource? Done);
+        private sealed class SaveItem(string json, TaskCompletionSource? done)
+        {
+            private string? _json = json;
+            public TaskCompletionSource? Done { get; } = done;
+            public string Take() => Interlocked.Exchange(ref _json, null)!;
+            public bool ReplacePending(string newer) => Volatile.Read(ref _json) is { } pending &&
+                ReferenceEquals(Interlocked.CompareExchange(ref _json, newer, pending), pending);
+        }
 
-        private static readonly BlockingCollection<SaveItem> SaveQueue =
-            new(new ConcurrentQueue<SaveItem>());
+        // Only the last unclaimed UI snapshot can be replaced. A confirmed checkpoint is a barrier.
+        private static SaveItem? _pendingUi;
+        private static readonly BlockingCollection<SaveItem> SaveQueue = new(64);
 
         private static bool _exiting;
 
@@ -101,7 +113,7 @@ namespace SoulLink.Services
             {
                 foreach (var item in SaveQueue.GetConsumingEnumerable())
                 {
-                    try { WriteAtomic(item.Json); }
+                    try { WriteAtomic(item.Take()); }
                     catch (Exception ex)
                     {
                         item.Done?.TrySetException(ex);
@@ -340,7 +352,12 @@ namespace SoulLink.Services
                 else
                 {
                     var done = confirmed ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
-                    SaveQueue.Add(new SaveItem(json, done));
+                    if (confirmed || _pendingUi?.ReplacePending(json) != true)
+                    {
+                        var item = new SaveItem(json, done);
+                        _pendingUi = confirmed ? null : item;
+                        SaveQueue.Add(item);
+                    }
                     result = done?.Task ?? Task.CompletedTask;
                 }
             }

@@ -20,7 +20,8 @@ internal readonly record struct DeferredPeerEvidence(string OsSha256, string Pee
 internal sealed partial class A3PinnedNativeBundle
 {
     internal const string DeferredPackageDirectory = "rdp-native-deferred-reviewed";
-    internal const string DeferredPackageHash = "7DF0B4C83BFD99D8866161A71CCCEC6279C83A3D184AB300E7C87D6E73BBE0FC";
+    internal const string DeferredPackageHash = "DAAF01D9A6A631A8A240A35CE369B23D07D4B950D1A569D12364F2E1CF474624";
+    internal const string DeferredV4Hash = "7DF0B4C83BFD99D8866161A71CCCEC6279C83A3D184AB300E7C87D6E73BBE0FC";
     internal const string ConfiguredTargetsV1Hash = "AAE85697693046985E2B6E448CB046853F039B205AD7D7F242927690BA5783CE";
     internal const string LegacyDeferredPackageHash = "397B2FE2B9B0EF6DA9F28B26A48052A917474FB6B1601E127855940A402E4D5B";
     internal const string LibUnwindHash = "507DBA40B5C12E8D9C0B39B8CE745D53E37FCBDA2D0CC5F5E769105610DA4C12";
@@ -82,14 +83,20 @@ internal sealed partial class A3PinnedNativeBundle
         DevRdpRasterSize requested,DeferredPeerEvidence evidence,Socket socket,NativeDeferredCredentialGate gate,
         Func<bool> current,CancellationToken token,bool retainedGfx=false)
     {
-        const string retainedExport="sl_native_login_local_a3_retained_gfx_v1";
         uint role=ExactRole(exact);
+        string retainedExport=role switch
+        {
+            2 => "sl_native_login_local_a2_retained_gfx_v1",
+            3 => "sl_native_login_local_a3_retained_gfx_v1",
+            4 => "sl_native_login_local_configured_retained_gfx_v1",
+            _ => ""
+        };
         var pins=new List<GCHandle>();
         try
         {
             if(role==0 || !requested.EligibleForRequest || !evidence.Valid || !VerifyDeferredAbiWithoutSocket() ||
                 token.IsCancellationRequested || !current()) return default;
-            if(retainedGfx && (role!=3 || !Has(retainedExport) || !VerifyOutputAbiWithoutSocket()))return default;
+            if(retainedGfx && (retainedExport.Length==0 || !Has(retainedExport) || !VerifyOutputAbiWithoutSocket()))return default;
             if(socket.RemoteEndPoint is not IPEndPoint endpoint || endpoint.Port != exact.Port) return default;
             if(role==5)
             {

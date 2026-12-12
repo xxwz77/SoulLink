@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using SoulLink.Controls;
 using SoulLink.Models;
@@ -15,6 +16,7 @@ public partial class FlowEditorWindow
     private string _savedDefinition = "";
     private bool _hasSavedFlow;
     private bool _closeWithoutPrompt;
+    private bool _saving;
     private bool _showFlowGuide;
     private bool _initialShowFlowGuide;
     private readonly Dictionary<string, (string Owner, bool Before, bool Want)> _todayEdits = new(StringComparer.OrdinalIgnoreCase);
@@ -35,6 +37,14 @@ public partial class FlowEditorWindow
             ? "保存后原流程会暂停并保留。"
             : "合并流程默认未启用。保存后原流程会暂停并保留。";
         MergeNoticeText.Visibility = Visibility.Visible;
+        if (merge.Joint)
+        {
+            HeaderText.Text = "联合编辑";
+            NameBox.IsReadOnly = true;
+            EnabledCheck.Visibility = DeleteFlowButton.Visibility = RunNowButton.Visibility = Visibility.Collapsed;
+            MergeNoticeText.Text = "大号排程和普通流程分别运行，不能跨两者连线。启停、删除和今日状态请分别编辑。";
+            RefreshValidateHint();
+        }
     }
 
     private void BeginFlowDraft(AutomationFlow source, bool isNew)
@@ -108,6 +118,7 @@ public partial class FlowEditorWindow
     {
         base.OnClosing(e);
         if (e.Cancel || _closeWithoutPrompt) return;
+        if (_saving) { e.Cancel = true; return; }
         if (!HasFlowEdits)
         {
             if (ApplyGuidePreference()) ConfigStore.Save(_cfg);
@@ -115,14 +126,50 @@ public partial class FlowEditorWindow
         }
 
         var choice = ThemedMessage.YesNoCancel(this, "保存", "有未保存的修改，要保存吗？");
-        e.Cancel = choice == MessageBoxResult.Cancel || (choice == MessageBoxResult.Yes && !SaveFlow(showMessage: false));
+        e.Cancel = choice != MessageBoxResult.No;
+        if (choice == MessageBoxResult.Yes) _ = Dispatcher.InvokeAsync(() => Save_Click(this, new RoutedEventArgs()));
     }
 
     private FlowValidator.Report ValidateDraft()
-        => FlowValidator.Validate(_flow, _cfg, user => _draftBgiPaths.GetValueOrDefault(user));
-
-    private bool SaveFlow(bool showMessage = true)
     {
+        FlowValidator.Report Validate(AutomationFlow flow)
+            => FlowValidator.Validate(flow, _cfg, user => _draftBgiPaths.GetValueOrDefault(user));
+        if (StandalonePlanEditor && StandalonePlanEditError(CurrentSavedFlow()) is { } restricted)
+            return new() { Issues = [new() { IsError = true, Message = restricted }] };
+        if (_mergeDraft is not { CompanionId: { } companion } merge) return Validate(_flow);
+        var report = new FlowValidator.Report();
+        try
+        {
+            var plan = CurrentSavedFlow() ?? throw new InvalidOperationException("关联排程已删除，请重新选择。");
+            var others = _cfg.Automations.Where(f => f.Id != plan.Id && merge.Definitions.ContainsKey(f.Id)).ToList();
+            if (others.Count != merge.Definitions.Count - 1) throw new InvalidOperationException("关联流程已变化，请重新选择。");
+            var parts = WorkbenchMergeService.Split(_flow, plan, companion, others);
+            report.Issues.AddRange(Validate(parts.Plan).Issues);
+            report.Issues.AddRange(Validate(parts.Ordinary).Issues);
+            foreach (var issue in report.Issues)
+                if (issue.Node != null) issue.Node = _flow.FindNode(issue.Node.Id);
+        }
+        catch (InvalidOperationException ex)
+        {
+            report.Issues.Add(new FlowValidator.Issue { IsError = true, Message = ex.Message });
+        }
+        return report;
+    }
+
+    private string? StandalonePlanEditError(AutomationFlow? live)
+    {
+        if (!ReferenceEquals(_cfg, App.Config) || !App.CoopClientAuthorized ||
+            _cfg.Accounts is not [var account] || !ReferenceEquals(account, _account) ||
+            live == null || live.AccountId != account.Id || _flow.AccountId != account.Id || !CoopMainOnlineRuntime.FlowAvailable(live))
+            return "联机权限或当前会话绑定已变更，请重新打开大号排程。";
+        if (!CoopMainOnlinePlan.IsStandaloneSupported(_flow)) return CoopMainOnlinePlan.StandaloneUnsupported;
+        return null;
+    }
+
+    private async Task<bool> SaveFlowAsync(bool showMessage = true)
+    {
+        if (_saving) return false;
+        _saving = true;
         try
         {
             _flow.Name = _flow.DisplayName.Trim();
@@ -146,9 +193,33 @@ public partial class FlowEditorWindow
             bool changed = !_hasSavedFlow || HasFlowEdits ||
                 (_flow.AutoName == true && saved?.Name != _flow.Name);
             bool merging = _mergeDraft != null;
-            if (merging && !ThemedMessage.Confirm(this, "保存合并流程",
+            if (_mergeDraft is { Joint: true, Reopening: false } joint)
+            {
+                var detail = joint.Definitions.Count > 2
+                    ? "普通流程将合并，原普通流程会暂停并保留。"
+                    : "两边保留各自的启停状态和运行进度。";
+                if (!ThemedMessage.Confirm(this, "保存联合画布", "大号排程独立运行。" + detail +
+                    "以后可以在普通流程上点击「联合编辑」。确定保存吗？")) return false;
+            }
+            else if (_mergeDraft is { Joint: false } && !ThemedMessage.Confirm(this, "保存合并流程",
                 "保存后，原流程会暂停并保留。确定保存吗？")) return false;
-            if (changed && !FlowRunner.TryEditIdleFlow(_flow.Id, CommitFlowDraft))
+            AutomationFlow? committed = null;
+            var oldPaths = _draftBgiPaths.Keys.ToDictionary(user => user, BgiPathResolver.GetPath);
+            if (changed) IsEnabled = false;
+            bool accepted;
+            try
+            {
+                accepted = !changed || await FlowRunner.SaveEditAsync(_cfg, _flow.Id, _mergeDraft?.ReservedIds ?? [],
+                    () => committed = CommitFlowDraft());
+            }
+            catch
+            {
+                foreach (var path in oldPaths)
+                    if (BgiPathResolver.GetPath(path.Key) == _draftBgiPaths[path.Key])
+                        BgiDataCenter.SetPath(path.Key, path.Value, save: false);
+                throw;
+            }
+            if (!accepted)
             {
                 if (_generatedNaturalDraft) LogNaturalDraftStatus("save", 0, "flow_running");
                 ThemedMessage.Info(this, "暂时无法保存", "流程正在执行，完成后可以保存。");
@@ -157,7 +228,8 @@ public partial class FlowEditorWindow
             if (!changed && CurrentSavedFlow() == null) throw new InvalidOperationException("流程已删除。");
 
             bool guideChanged = ApplyGuidePreference();
-            if (changed || guideChanged) ConfigStore.Save(_cfg);
+            if (committed != null) FinishFlowDraft(committed);
+            if (guideChanged) ConfigStore.Save(_cfg);
             if (_generatedNaturalDraft) LogNaturalDraftStatus("save", 1, changed || guideChanged ? "save_requested" : "no_change");
             UnlockSavedNaturalDraft();
             SyncDraftRuntime();
@@ -172,13 +244,18 @@ public partial class FlowEditorWindow
             ThemedMessage.Info(this, "保存失败", ex.Message);
             return false;
         }
+        finally { _saving = false; IsEnabled = true; }
     }
 
-    private void CommitFlowDraft()
+    private AutomationFlow CommitFlowDraft()
     {
         int index = _cfg.Automations.FindIndex(flow => flow.Id == _flow.Id);
         if (index < 0 && _hasSavedFlow) throw new InvalidOperationException("流程已删除。");
         var live = index < 0 ? null : _cfg.Automations[index];
+        if (StandalonePlanEditor && StandalonePlanEditError(live) is { } restricted)
+            throw new InvalidOperationException(restricted);
+        if (live != null && _treeSavedLiveRevision != null && FlowEdits.DefinitionOf(live) != _treeSavedLiveRevision)
+            throw new InvalidOperationException("流程已在其他窗口或设备上修改，请重新打开后编辑。");
         if (_treeRemoved.Count > 0 && live != null)
         {
             string? blocker = _treeSavedLiveRevision == null ? "原流程状态已变，请重新打开。"
@@ -220,8 +297,14 @@ public partial class FlowEditorWindow
             if (index < 0) _cfg.Automations.Add(saved);
             else _cfg.Automations[index] = saved;
         }
-        else
+        return saved;
+    }
+
+    private void FinishFlowDraft(AutomationFlow saved)
+    {
+        if (_mergeDraft != null)
         {
+            _mergeDraft.Saved = true;
             _mergeDraft = null;
             HeaderText.Text = "自动化流程";
             OwnerPicker.IsEnabled = true;

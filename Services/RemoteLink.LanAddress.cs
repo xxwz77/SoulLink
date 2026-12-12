@@ -18,13 +18,21 @@ internal static partial class RemoteLink
         UseProxy = false, AllowAutoRedirect = false, UseCookies = false
     }) { MaxResponseContentBufferSize = 2 * 1024 * 1024 };
 
+    private static bool TryLanOrigin(Device device, out Uri origin)
+    {
+        origin = null!;
+        if (!Uri.TryCreate(device.LanAddress, UriKind.Absolute, out var candidate) ||
+            candidate.Scheme is not ("http" or "https") || candidate.AbsolutePath != "/" ||
+            candidate.Query.Length != 0 || candidate.Fragment.Length != 0 || candidate.UserInfo.Length != 0 ||
+            !IPAddress.TryParse(candidate.IdnHost.Trim('[', ']'), out var ip) || !IsPrivateLanIp(ip))
+            return false;
+        origin = candidate;
+        return true;
+    }
+
     private static async Task<IReadOnlyList<Session>?> TryLanOverviewAsync(Device device, CancellationToken cancellationToken)
     {
-        if (!Uri.TryCreate(device.LanAddress, UriKind.Absolute, out var origin) ||
-            origin.Scheme is not ("http" or "https") || origin.AbsolutePath != "/" ||
-            origin.Query.Length != 0 || origin.Fragment.Length != 0 || origin.UserInfo.Length != 0 ||
-            !IPAddress.TryParse(origin.IdnHost.Trim('[', ']'), out var ip) || !IsPrivateLanIp(ip))
-            return null;
+        if (!TryLanOrigin(device, out var origin)) return null;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromMilliseconds(750));
         try

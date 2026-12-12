@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="CoopHostFailureRetryCheck.cs" />
+    <Compile Include="../../Services/CoopHostFailureQueue.cs" />
+    <Compile Include="../../Views/CoopPresenceAccess.Outcomes.cs" />
+    <Compile Include="../coop-dogfood-native/Contracts.cs" />
+    <Compile Include="../coop-dogfood-native/CoopGameSeats.cs" />
+    <Compile Include="../coop-dogfood-native/NativeCoopHost.cs" />
+  </ItemGroup>
+</Project>

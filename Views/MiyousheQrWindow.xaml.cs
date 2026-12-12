@@ -18,20 +18,35 @@ namespace SoulLink.Views
         private readonly string _region;
         private readonly CancellationTokenSource _cts = new();
         private string _session = "";
+        private readonly MiyousheClient? _community;
+        private MiyousheClient.CommunityQr? _communityQr;
         private bool _closed;
 
         public MiyousheQrWindow(string account, string region = "cn")
+            : this(account, region, false) { }
+
+        public MiyousheQrWindow(string account, string region, bool communityOnly)
         {
+            if (communityOnly && region != "cn") throw new ArgumentException("仅国服支持酒馆授权");
             InitializeComponent();
             _account = account;
             _region = region == "os" ? "os" : "cn";
             AccountText.Text = account + " · " + (_region == "os" ? "国际服" : "国服");
+            if (communityOnly)
+            {
+                _community = MiyousheService.Client();
+                Title = "米游社酒馆扫码授权";
+                AccountText.Text += " · 请使用当前登录的同一账号";
+            }
             Loaded += async (_, __) => await BeginAsync();
             Closed += (_, _) =>
             {
                 _closed = true;
                 _cts.Cancel();
                 MiyousheService.CancelQr(_session);
+                _communityQr = null;
+                QrImage.Source = null;
+                _cts.Dispose();
             };
         }
 
@@ -40,21 +55,41 @@ namespace SoulLink.Views
             try
             {
                 StatusText.Text = "正在生成二维码…";
-                var qr = await MiyousheService.BeginQrAsync(_account, _region, _cts.Token).ConfigureAwait(true);
-                if (_closed)
+                MiyousheService.CancelQr(_session);
+                QrImage.Source = null;
+                if (_community != null)
                 {
-                    MiyousheService.CancelQr(qr.Session);
-                    return;
+                    var qr = await _community.CreateCommunityQrAsync(_account, _cts.Token);
+                    if (_closed) return;
+                    _communityQr = qr;
+                    ShowQr(qr.Png);
                 }
-                _session = qr.Session;
-                ShowQr(qr.QrPngBase64);
+                else
+                {
+                    var qr = await MiyousheService.BeginQrAsync(_account, _region, _cts.Token);
+                    if (_closed) { MiyousheService.CancelQr(qr.Session); return; }
+                    _session = qr.Session;
+                    ShowQr(qr.QrPngBase64);
+                }
                 StatusText.Text = "请用米游社 App 扫码，并在手机端确认";
-                _ = PollLoopAsync();
+                await PollLoopAsync();
             }
             catch (OperationCanceledException) when (_closed) { }
             catch (Exception ex)
             {
-                StatusText.Text = "二维码生成失败：" + ex.Message;
+                if (_closed) return;
+                _communityQr = null;
+                QrImage.Source = null;
+                StatusText.Text = ex switch
+                {
+                    MiyousheRequestException { Retcode: -3501 } => "二维码已过期，请重新生成",
+                    MiyousheRequestException { Retcode: -3505 } => "扫码已取消",
+                    MiyousheRequestException { IsRisk: true } => "请求受限，请在官方 App 中核对",
+                    MiyousheRequestException request => $"授权未成功（错误码 {request.Retcode}）",
+                    InvalidOperationException or InvalidDataException => ex.Message,
+                    _ => "暂时无法完成扫码，请检查网络后重新生成二维码"
+                };
+                BtnRegen.Visibility = Visibility.Visible;
             }
         }
 
@@ -72,17 +107,18 @@ namespace SoulLink.Views
                 bmp.Freeze();
                 QrImage.Source = bmp;
             }
-            catch { }
+            catch { throw new InvalidDataException("二维码显示失败，请重新生成"); }
         }
 
         private async Task PollLoopAsync()
         {
             while (!_closed && !_cts.IsCancellationRequested)
             {
-                try
-                {
-                    var r = await MiyousheService.PollQrAsync(_session, _cts.Token).ConfigureAwait(true);
-                    switch (r.Status)
+                string status = _community != null
+                    ? await _community.PollCommunityQrAsync(_communityQr!, _cts.Token)
+                    : (await MiyousheService.PollQrAsync(_session, _cts.Token)).Status;
+                if (_closed) return;
+                switch (status)
                     {
                         case "Confirmed":
                             StatusText.Text = "扫码成功，凭据已加密保存";
@@ -95,17 +131,7 @@ namespace SoulLink.Views
                             StatusText.Text = "等待扫码…";
                             break;
                     }
-                }
-                catch (OperationCanceledException) { return; }
-                catch (Exception ex)
-                {
-                    // 过期 / 取消 / 会话不存在 → 显示重新生成按钮
-                    StatusText.Text = ex.Message;
-                    BtnRegen.Visibility = Visibility.Visible;
-                    return;
-                }
-                try { await Task.Delay(TimeSpan.FromSeconds(2), _cts.Token).ConfigureAwait(true); }
-                catch (OperationCanceledException) { return; }
+                await Task.Delay(TimeSpan.FromSeconds(2), _cts.Token);
             }
         }
 

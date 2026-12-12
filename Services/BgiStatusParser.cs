@@ -736,19 +736,13 @@ namespace SoulLink.Services
                     if ((issues & BgiLogIssues.Failure) != 0) FailCount++;
 
                     // ⑥ 拾取物品（累计到本路线）。
-                    var pk = lines[idx].Pick;
                     string item = "";
-                    if (pk.Success)
+                    foreach (var pick in lines[idx].PickEvents)
                     {
-                        item = pk.Groups["item"].Value.Trim();
-                        // 过滤掉明显的无效值
-                        if (item.Length > 0 && item != "无有效结果")
-                        {
-                            if (RoutePicks.TryGetValue(item, out int cnt))
-                                RoutePicks[item] = cnt + 1;
-                            else
-                                RoutePicks[item] = 1;
-                        }
+                        if (!pick.IsPicked) continue;
+                        item = pick.Item;
+                        RoutePicks.TryGetValue(item, out int count);
+                        RoutePicks[item] = count + 1;
                     }
 
                     if (!_activityStopped)
@@ -1380,7 +1374,7 @@ namespace SoulLink.Services
                     return "[" + RouteProgress + "]";
 
                 // 极简计数（只有"当前进度：9个"）
-                if (!string.IsNullOrEmpty(PickCount)) return "已拾取 " + PickCount + " 个";
+                if (!string.IsNullOrEmpty(PickCount)) return "当前进度：" + PickCount + " 个";
                 if (!string.IsNullOrEmpty(TaskName)) return "任务：" + TaskName + "（已结束或无详细进度）";
 
                 if (!string.IsNullOrEmpty(OneDragonConfig)) return "一条龙：" + OneDragonConfig;

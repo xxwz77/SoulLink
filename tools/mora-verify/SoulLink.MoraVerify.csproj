@@ -11,13 +11,17 @@
   <ItemGroup>
     <ProjectReference Include="..\..\SoulLink.csproj" />
     <Compile Include="MoraVerify.cs" />
+    <Compile Include="BitmapPresentationCheck.cs" />
     <Compile Include="TimeCalibrationCheck.cs" />
     <Compile Include="HoYoLabCheck.cs" />
     <Compile Include="MiyousheHttpCheck.cs" />
+    <Compile Include="MiyousheCommunityCheck.cs" />
     <Compile Include="RouteLedgerPipelineCheck.cs" />
     <Compile Include="LegacyRouteHandoffCheck.cs" />
     <Compile Include="MoraDiagnosticCheck.cs" />
     <Compile Include="RouteCombatEvidenceCheck.cs" />
     <Compile Include="LedgerTimeMigrationCheck.cs" />
+    <Compile Include="AccountConfigurationRemovalCheck.cs" />
+    <Compile Include="AccountHistoryDeletionCheck.cs" />
   </ItemGroup>
 </Project>

@@ -28,6 +28,9 @@ public static partial class WebServer
 		public bool? accountSignEnabled { get; set; }
 		public string? signTime { get; set; }
 		public List<string>? signProjects { get; set; }
+		public string? forumId { get; set; }
+		public bool? confirmLike { get; set; }
+		public string? loginRevision { get; set; }
 		public bool? background { get; set; }
 
 		/// <summary>t50：设默认角色时传该账号下某个角色的 GameUid；空串/缺省 = 清除默认。</summary>
@@ -506,9 +509,13 @@ public static partial class WebServer
 				await HandleMobileUpdatesAsync(ctx, text, text2);
 				return;
 			}
-			if (text is "/api/bgi/editor/status" or "/api/bgi/editor/start" or "/api/bgi/editor/stop")
+			if (text is "/api/bgi/editor/enabled" or "/api/bgi/editor/status" or "/api/bgi/editor/start" or "/api/bgi/editor/stop")
 			{
-				if (IsAuthorized(ctx)) await HandleBgiEditor(ctx, text);
+				ctx.Response.Headers["Cache-Control"] = "no-store";
+				if (!BgiTaskEditEnabled) await WriteJson(ctx, new { ok = false, error = "BGI 任务编辑模块未启用" }, 404);
+				else if (text == "/api/bgi/editor/enabled" && text2 == "GET" && IsAuthorized(ctx))
+					await WriteJson(ctx, new { ok = true });
+				else if (text != "/api/bgi/editor/enabled" && IsAuthorized(ctx)) await HandleBgiEditor(ctx, text);
 				else await WriteJson(ctx, new { ok = false, state = "unknown", error = "未登录" }, 401);
 				return;
 			}
@@ -602,6 +609,21 @@ public static partial class WebServer
 				}
 				return;
 			}
+			const string artPrefix = "/theme-art/";
+			if (text2 == "GET" && text.StartsWith(artPrefix, StringComparison.Ordinal))
+			{
+				string name = text[artPrefix.Length..];
+				using var art = name.Length is > 0 and <= 5 && System.Linq.Enumerable.All(name, char.IsAsciiLetterOrDigit)
+					? SoulLink.Theme.DesktopThemeArt.Open(name)
+					: null;
+				if (art == null) { await WriteText(ctx, 404, "主题图片不存在"); return; }
+				ctx.Response.ContentType = name is "P6" or "P7" or "P8" ? "image/png" : "image/jpeg";
+				ctx.Response.Headers["Cache-Control"] = "private, max-age=86400";
+				ctx.Response.ContentLength64 = art.Length;
+				await art.CopyToAsync(ctx.Response.OutputStream);
+				ctx.Response.Close();
+				return;
+			}
 			switch (text)
 			{
 			case "/":
@@ -617,6 +639,16 @@ public static partial class WebServer
 			case "/api/live":
 				await WriteLiveFrame(ctx);
 				return;
+			case "/api/overview/devices":
+				if (text2 != "GET" || !HasAuthCookie(ctx) || !IsLoopbackRequest(ctx) ||
+					ctx.Request.Headers["X-Forwarded-SoulLink-Owner"] != "1")
+				{
+					await WriteJson(ctx, new { ok = false }, 403);
+					return;
+				}
+				ctx.Response.Headers["Cache-Control"] = "no-store";
+				await WriteJson(ctx, await RemoteLink.WebOverviewDevicesAsync(ctx.Request.QueryString["device"]));
+				return;
 			case "/api/sessions":
 				await WriteJson(ctx, await ApiSessionsAsync(ctx.Request.QueryString["picks"] == "1"));
 				return;
@@ -624,7 +656,7 @@ public static partial class WebServer
 				await WriteWebStreamSourceAsync(ctx);
 				return;
 			case "/api/bgi/ledger":
-				await WriteJson(ctx, ApiBgiLedger(ctx));
+				await WriteJson(ctx, await ApiBgiLedgerAsync(ctx).ConfigureAwait(false));
 				return;
 			case "/api/bgi/stats":
 				await WriteJson(ctx, ApiBgiStats(ctx));
@@ -931,12 +963,12 @@ public static partial class WebServer
 		ctx.Response.Close();
 	}
 
-	private static object ApiBgiLedger(HttpListenerContext ctx)
+	private static async Task<object> ApiBgiLedgerAsync(HttpListenerContext ctx)
 	{
 		if (FindBgiDataAccount(ctx) is not { UserName: var text, Id: var accountId })
 			return new { ok = false, error = "请指定有效的本机账号" };
 		int days = (int.TryParse(ctx.Request.QueryString["days"], out var result) ? Math.Clamp(result, 1, 365) : 7);
-		var records = RouteLedger.Query(BgiRecordAccount(text, accountId), days);
+		var records = await RouteLedger.QueryForDisplayAsync(BgiRecordAccount(text, accountId), days).ConfigureAwait(false);
 		if (!IsWebDataAccountCurrent(text, accountId))
 			return new { ok = false, error = "账号已不在当前管理范围内" };
 		return new
@@ -964,16 +996,20 @@ public static partial class WebServer
 
 	private static async Task<object> ApiBgiRunsAsync(HttpListenerContext ctx)
 	{
-		if (FindBgiDataAccount(ctx) is not { UserName: var user, Id: var accountId })
+		if (FindBgiDataAccount(ctx) is not { } account)
 			return new { ok = false, error = "请指定有效的本机账号" };
+		var (user, accountId) = (account.UserName, account.Id);
 		int days = (int.TryParse(ctx.Request.QueryString["days"], out var result) ? Math.Clamp(result, 1, 365) : 7);
 		if (!TryLedgerDate(ctx, out var day)) return new { ok = false, error = "date 须为 yyyy-MM-dd" };
 		IReadOnlyList<RunRecord> readOnlyList;
 		IReadOnlyList<BgiNativeTasks.Run> nativeRuns;
+		BgiRunOverview? overview = null;
 		string recordAccount = BgiRecordAccount(user, accountId);
+		string overviewAccount = LanAgentLogs.RecordAccountFor(account);
 		try
 		{
-			var nativeQuery = ctx.Request.QueryString["native"] == "1"
+			bool native = ctx.Request.QueryString["native"] == "1";
+			var nativeQuery = native
 				? BgiNativeTasks.QueryDaysAsync(recordAccount, day ?? DateTime.Today, day.HasValue ? 1 : Math.Min(days, 30))
 				: Task.FromResult<IReadOnlyList<BgiNativeTasks.Run>>(Array.Empty<BgiNativeTasks.Run>());
 			readOnlyList = day.HasValue ? await RunRecordStore.QueryRunDayAsync(recordAccount, day.Value).ConfigureAwait(false)
@@ -988,37 +1024,17 @@ public static partial class WebServer
 				error = "查询失败：" + ex.Message
 			};
 		}
-		var errorCounts = await RunRecordStore.QueryRunErrorCountsAsync(readOnlyList).ConfigureAwait(false);
-		if (!IsWebDataAccountCurrent(user, accountId))
+		if (ctx.Request.QueryString["native"] != "1" && day is { } selectedDay)
+			overview = await ReadBgiRunOverviewAsync(overviewAccount, user, selectedDay).ConfigureAwait(false);
+		var errorCounts = await RunRecordStore.QueryRunErrorCountsAsync(overview?.Runs is { } overviewRuns
+			? readOnlyList.Concat(overviewRuns).DistinctBy(run => run.RunId).ToArray() : readOnlyList).ConfigureAwait(false);
+		if (FindBgiDataAccount(user, accountId) is not { } current || BgiRecordAccount(user, accountId) != recordAccount ||
+			overview != null && LanAgentLogs.RecordAccountFor(current) != overviewAccount)
 			return new { ok = false, error = "账号已不在当前管理范围内" };
 		List<object> list = new List<object>(readOnlyList.Count + nativeRuns.Count);
+		bool paired = LanAgentHost.IsPaired(accountId);
 		foreach (RunRecord item in readOnlyList)
-		{
-			list.Add(new
-			{
-				runId = item.RunId,
-				account = user,
-				group = item.GroupName,
-				startAt = Iso(item.StartAtMs),
-				startAtMs = item.StartAtMs,
-				endAt = (item.EndAtMs.HasValue ? Iso(item.EndAtMs.Value) : null),
-				endAtMs = item.EndAtMs,
-				durSec = (double)item.DurMs / 1000.0,
-				state = LanAgentHost.IsPaired(accountId) && item.State == "Running" ? "Unknown" : item.State,
-				scriptCount = item.ScriptCount,
-				exp = item.Exp,
-				artifactExp = item.ArtifactExp,
-				mora = item.Mora,
-				picks = item.Picks,
-				errorCount = errorCounts?.GetValueOrDefault(item.RunId),
-				startDay = item.StartDay,
-				endDay = item.EndDay,
-				crossDay = item.IsCrossDay,
-				backfilled = item.IsBackfilled,
-				detail = item.Detail,
-				srcFile = Path.GetFileName(item.SrcFileStart)
-			});
-		}
+			list.Add(WebBgiRunRow(item, user, paired, errorCounts));
 		foreach (var task in nativeRuns)
 		{
 			list.Add(new
@@ -1035,16 +1051,24 @@ public static partial class WebServer
 				})
 			});
 		}
-		return new
+		var response = new Dictionary<string, object?>
 		{
-			ok = true,
-			user = user,
-			days = days,
-			source = "run-db",
-			retentionDays = RunRecordHost.RetentionDays,
-			count = list.Count,
-			items = list
+			["ok"] = true,
+			["user"] = user,
+			["days"] = days,
+			["source"] = "run-db",
+			["retentionDays"] = RunRecordHost.RetentionDays,
+			["count"] = list.Count,
+			["items"] = list,
 		};
+		if (overview != null)
+		{
+			response["overviewItems"] = overview.Runs?.Select(run => WebBgiRunRow(run, user, hidePairedRunning: false, errorCounts)).ToArray();
+			response["pickedNames"] = overview.PickedNames;
+			response["pickedNamesAvailable"] = overview.PicksAvailable;
+			if (overview.SignInText is { } signIn) response["signInText"] = signIn;
+		}
+		return response;
 	}
 
 	private static async Task<object> ApiBgiRunRoutesAsync(HttpListenerContext ctx)
@@ -1143,8 +1167,8 @@ public static partial class WebServer
 				error = "查询失败：" + ex2.Message
 			};
 		}
-		if (!IsWebDataAccountCurrent(selectedUser, selectedAccountId)
-			|| !string.Equals(BgiRecordAccount(selectedUser, selectedAccountId), run.Account, StringComparison.OrdinalIgnoreCase))
+		if (FindBgiDataAccount(selectedUser, selectedAccountId) is not { } current
+			|| !string.Equals(LanAgentLogs.RecordAccountFor(current), run.Account, StringComparison.OrdinalIgnoreCase))
 			return new { ok = true, runId, found = false, error = "没有该运行记录（可能已被留存清理）" };
 		List<object> list = new List<object>(routes.Count);
 		foreach (RouteRecord item in routes)
@@ -1301,6 +1325,20 @@ public static partial class WebServer
 			kind = "";
 		}
 		if (!TryLedgerDate(ctx, out var day)) return new { ok = false, error = "date 须为 yyyy-MM-dd" };
+		if (ctx.Request.QueryString["summary"] == "items")
+		{
+			if (day == null || kind != "picked" || runId != null || routeId != null || offset != 0)
+				return new { ok = false, error = "物品汇总仅支持按账号和指定日期查询实际拾取" };
+			string owner = BgiRecordAccount(user, accountId);
+			var grouped = await RunRecordStore.QueryPickedItemsAsync([owner], day.Value).ConfigureAwait(false);
+			if (!IsWebDataAccountCurrent(user, accountId))
+				return new { ok = false, error = "账号已不在当前管理范围内" };
+			if (grouped == null || !grouped.TryGetValue(owner, out var facts))
+				return new { ok = false, error = "拾取记录暂不可用" };
+			return new { ok = true, user, kind, summary = "items", count = facts.Count,
+				counts = new { picked = facts.Values.Sum() },
+				items = facts.Select(pair => new { item = pair.Key, count = pair.Value }) };
+		}
 		RunRecordStore.PickFactPage? page;
 		try
 		{
@@ -1739,7 +1777,7 @@ public static partial class WebServer
 					await HandleMiyousheSignSettingsAsync(ctx, account, region, miyousheApiRequest, activity).ConfigureAwait(false);
 					return;
 				case "/api/miyoushe/sign/run":
-					await RunMiyousheSignAsync(ctx, account, region, miyousheApiRequest.background == true, activity)
+					await RunMiyousheSignAsync(ctx, account, region, miyousheApiRequest, activity)
 						.ConfigureAwait(false);
 					return;
 				case "/api/miyoushe/run":
@@ -2275,6 +2313,7 @@ public static partial class WebServer
 				{
 					id = item.Id,
 					user = item.UserName,
+					lanPaired = AccountScope.IsLanAgentPaired(item),
 					nick = (item.DisplayName ?? ""),
 					label = (string.IsNullOrWhiteSpace(item.DisplayName) ? item.UserName : (item.UserName + "-" + item.DisplayName)),
 					sessionId = num,

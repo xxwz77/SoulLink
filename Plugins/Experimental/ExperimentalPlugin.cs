@@ -5,7 +5,7 @@ using SoulLink.Services;
 
 namespace SoulLink.Plugins.Experimental;
 
-public sealed partial class ExperimentalPlugin : ISoulLinkDesktopPlugin, IExperimentalBgi
+public sealed class ExperimentalPlugin : ISoulLinkDesktopPlugin
 {
     public string Id => ExperimentalModule.Id;
     public void Start() { }
@@ -14,9 +14,7 @@ public sealed partial class ExperimentalPlugin : ISoulLinkDesktopPlugin, IExperi
     public FrameworkElement CreateLobbyView()
     {
         var panel = new StackPanel { Margin = new Thickness(12) };
-        Add("RDP 通用设置", "可分别启用主会话光标保护和文件拖放。光标保护在重新连接 RDP 后生效。");
-        Add("BGI 更新", "在对应账号的「更新后操作」中选择「恢复原任务」。");
-        Add("SoulLink 更新", "同时接收高于当前版本的补丁测试版和正式版。");
+        Add("测试版更新", "启用后可接收测试版推送并下载测试版。正式版下载和标有「实验性」的功能不受此开关影响。");
         return panel;
 
         void Add(string name, string hint)

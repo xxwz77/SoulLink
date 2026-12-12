@@ -82,9 +82,10 @@ namespace SoulLink.Services
             credential.CookieToken = FirstOf(all, "cookie_token_v2", "cookie_token");
             credential.AccountId = FirstOf(all, "account_id_v2", "account_id", "ltuid_v2", "ltuid");
             credential.LtMid = FirstOf(all, "ltmid_v2", "mid");
-            credential.Mid = FirstOf(all, "mid");
+            credential.AccountMid = FirstOf(all, "account_mid_v2");
+            credential.Mid = FirstOf(all, "mid", "account_mid_v2", "ltmid_v2");
             credential.SToken = FirstOf(all, "stoken_v2", "stoken");
-            credential.StUid = FirstOf(all, "stuid");
+            credential.StUid = FirstOf(all, "stuid", "stuid_v2");
             credential.Aid = FirstOf(all, "aid");
             credential.DeviceId = FirstOf(all, "device_id");
             if (credential.DeviceId.Length == 0) credential.DeviceId = Guid.NewGuid().ToString("D");

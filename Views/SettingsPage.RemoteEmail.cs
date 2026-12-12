@@ -31,13 +31,32 @@ public partial class SettingsPage
         RemoteCredentialUsername.IsReadOnly = _remoteBusy;
         RemoteCredentialPassword.IsEnabled = !_remoteBusy;
         RemoteCredentialPasswordConfirm.IsEnabled = !_remoteBusy;
-        RemoteBindingSendCodeButton.IsEnabled = signedIn && !_remoteBusy && RemoteBindingPassword.Password.Length > 0 &&
-            (_remoteEmailBound || !string.IsNullOrWhiteSpace(RemoteBindingAddress.Text));
-        bool valueEntered = !_remoteEmailBound || (change == RemoteLink.CredentialChange.Username
-            ? !string.IsNullOrWhiteSpace(RemoteCredentialUsername.Text)
-            : RemoteCredentialPassword.Password.Length != 0 && RemoteCredentialPasswordConfirm.Password.Length != 0);
-        RemoteBindingSubmitButton.IsEnabled = signedIn && !_remoteBusy && _remoteEmailBinding != null &&
-            IsEmailVerificationCode(RemoteBindingCode.Text) && valueEntered;
+        bool open = RemoteEmailBindingPanel.Visibility == Visibility.Visible;
+        bool editingUsername = open && _remoteEmailBound && change == RemoteLink.CredentialChange.Username;
+        bool editingPassword = open && _remoteEmailBound && change == RemoteLink.CredentialChange.Password;
+        string email = RemoteBindingAddress.Text;
+        string username = RemoteCredentialUsername.Text;
+        string password = RemoteCredentialPassword.Password;
+        string confirmation = RemoteCredentialPasswordConfirm.Password;
+        string code = RemoteBindingCode.Text;
+        string? emailError = open && !_remoteEmailBound ? RemoteAccountInput.EmailError(email) : null;
+        string? usernameError = editingUsername ? RemoteAccountInput.UsernameError(username) : null;
+        string? passwordError = editingPassword ? RemoteAccountInput.PasswordError(password) : null;
+        string? confirmationError = editingPassword ? RemoteAccountInput.ConfirmPasswordError(password, confirmation) : null;
+        string? codeError = open ? RemoteAccountInput.CodeError(code) : null;
+        SetRemoteFieldFeedback(RemoteBindingAddressFeedback, RemoteBindingAddress, emailError, email.Length > 0);
+        SetRemoteFieldFeedback(RemoteCredentialUsernameFeedback, RemoteCredentialUsername, usernameError,
+            username.Length > 0, editingUsername ? RemoteAccountInput.UsernameHint : null);
+        SetRemoteFieldFeedback(RemoteCredentialPasswordFeedback, RemoteCredentialPassword, passwordError,
+            password.Length > 0, editingPassword ? RemoteAccountInput.PasswordHint : null);
+        SetRemoteFieldFeedback(RemoteCredentialPasswordConfirmFeedback, RemoteCredentialPasswordConfirm, confirmationError,
+            confirmation.Length > 0);
+        SetRemoteFieldFeedback(RemoteBindingCodeFeedback, RemoteBindingCode, codeError, code.Length > 0,
+            open ? (_remoteEmailBinding == null ? "请输入当前密码并发送验证码。" : RemoteAccountInput.CodeHint) : null);
+        bool available = open && signedIn && !_remoteBusy;
+        RemoteBindingSendCodeButton.IsEnabled = available && RemoteBindingPassword.Password.Length > 0 && emailError == null;
+        RemoteBindingSubmitButton.IsEnabled = available && _remoteEmailBinding != null && codeError == null &&
+            emailError == null && usernameError == null && passwordError == null && confirmationError == null;
         RemoteBindingSubmitButton.Content = !_remoteEmailBound ? "确认绑定"
             : change == RemoteLink.CredentialChange.Username ? "保存用户名" : "修改密码";
     }
@@ -105,7 +124,9 @@ public partial class SettingsPage
 
     private void RemoteBindingInput_Changed(object sender, RoutedEventArgs e)
     {
-        if (ReferenceEquals(sender, RemoteBindingAddress))
+        bool emailEdited = ReferenceEquals(sender, RemoteBindingAddress);
+        ClearRemoteFormStatus(RemoteEmailBindingPanel, includeSuccess: emailEdited);
+        if (emailEdited)
         {
             _remoteEmailBinding = null;
             RemoteBindingCode?.Clear();
@@ -115,7 +136,8 @@ public partial class SettingsPage
 
     private async void RemoteBindingSendCode_Click(object sender, RoutedEventArgs e)
     {
-        if (_remoteBusy || !RemoteLink.State.SignedIn) return;
+        if (!RemoteBindingSendCodeButton.IsEnabled) return;
+        bool sent = false;
         await RunRemoteActionAsync("正在验证当前密码并发送验证码…", async () =>
         {
             string password = RemoteBindingPassword.Password;
@@ -126,14 +148,15 @@ public partial class SettingsPage
             if (!RemoteLink.State.SignedIn) return;
             RemoteBindingCode.Clear();
             _remoteEmailBinding = challenge;
-            SetRemoteStatus("验证码已发送，10 分钟内有效。", successful: true);
-        });
-        if (_remoteEmailBinding != null) RemoteBindingCode.Focus();
+            sent = true;
+            SetRemoteStatus("验证码已发送，10 分钟内有效。", successful: true, form: RemoteEmailBindingPanel);
+        }, RemoteEmailBindingPanel);
+        if (sent) RemoteBindingCode.Focus();
     }
 
     private async void RemoteBindingSubmit_Click(object sender, RoutedEventArgs e)
     {
-        if (_remoteBusy || _remoteEmailBinding is not { } challenge || !RemoteLink.State.SignedIn) return;
+        if (!RemoteBindingSubmitButton.IsEnabled || _remoteEmailBinding is not { } challenge) return;
         if (!_remoteEmailBound)
         {
             await RunRemoteActionAsync("正在绑定邮箱…", async () =>
@@ -141,27 +164,25 @@ public partial class SettingsPage
                 var result = await RemoteLink.BindAccountEmailAsync(challenge, RemoteBindingCode.Text.Trim());
                 if (!result.Ok)
                 {
-                    SetRemoteStatus(result.Error ?? "绑定失败。", error: true);
+                    SetRemoteStatus(result.Error ?? "绑定失败。", error: true, form: RemoteEmailBindingPanel);
                     return;
                 }
                 CloseRemoteEmailBinding();
                 SetRemoteStatus("已绑定邮箱 " + result.Email, successful: true);
-            });
+            }, RemoteEmailBindingPanel);
             return;
         }
 
         var change = RemoteCredentialChange;
         bool passwordChange = change == RemoteLink.CredentialChange.Password;
         string value = passwordChange ? RemoteCredentialPassword.Password : RemoteCredentialUsername.Text.Trim();
-        if (passwordChange && !CheckNewPassword(value, RemoteCredentialPasswordConfirm.Password,
-            RemoteCredentialPassword, RemoteCredentialPasswordConfirm)) return;
         string currentName = RemoteLink.State.Username;
         await RunRemoteActionAsync(passwordChange ? "正在修改密码…" : "正在修改用户名…", async () =>
         {
             var result = await RemoteLink.ChangeCredentialAsync(change, challenge, RemoteBindingCode.Text.Trim(), value);
             if (!result.Ok)
             {
-                SetRemoteStatus(result.Error ?? "修改失败。", error: true);
+                SetRemoteStatus(result.Error ?? "修改失败。", error: true, form: RemoteEmailBindingPanel);
                 return;
             }
             CloseRemoteEmailBinding();
@@ -171,7 +192,7 @@ public partial class SettingsPage
                 RemotePasswordBox.Clear();
             }
             SetRemoteStatus(passwordChange ? "密码已修改，请用新密码重新登录。" : "用户名已修改。", successful: true);
-        });
+        }, RemoteEmailBindingPanel);
         if (passwordChange && !RemoteLink.State.SignedIn) RemotePasswordBox.Focus();
     }
 }

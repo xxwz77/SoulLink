@@ -18,7 +18,10 @@ public partial class App
     internal static bool IsCoopClient { get; }
 #endif
     private CancellationTokenSource? _coopClientCommands;
-    internal static volatile bool CoopClientAuthorized;
+    private static object? _coopClientAuthorizedSession;
+    internal static bool CoopClientAuthorized => Volatile.Read(ref _coopClientAuthorizedSession) is { } session &&
+        ReferenceEquals(session, RemoteLink.CoopOwnerSession);
+    internal static void SetCoopClientAuthorizedSession(object? session) => Volatile.Write(ref _coopClientAuthorizedSession, session);
 
     private void StartCoopClient(string[] args)
     {
@@ -40,7 +43,7 @@ public partial class App
             Shutdown(2);
             return;
         }
-        if (!Ipc.TryAcquire())
+        if (!Ipc.TryAcquire(requireMutex: true))
         {
             Ipc.Send(new InvokeRequest { Show = true }, 5000);
             Shutdown();
@@ -86,6 +89,7 @@ public partial class App
 
     private void StopCoopClient()
     {
+        SetCoopClientAuthorizedSession(null);
         _coopClientCommands?.Cancel();
         _coopClientCommands?.Dispose();
         _tray?.Dispose();

@@ -20,13 +20,19 @@ namespace SoulLink.Services
     {
         internal int Retcode { get; }
         internal bool RequiresLogin => IsLoginError(Retcode);
-        internal bool IsRisk => Retcode is 1034 or 10035 or 5003 or 10041;
-        internal static bool IsLoginError(int code) => code is -100 or -10001;
+        internal bool IsRisk => Retcode is 1034 or 10035 or 5003 or 10041 or 429 or 403;
+        internal static bool IsLoginError(int code) => code is -100 or -10001 or 401;
+        internal static string StateFor(Exception error) => error switch
+        {
+            MiyousheRequestException { RequiresLogin: true } => "needs_login",
+            MiyousheRequestException { IsRisk: true } => "risk",
+            _ => "failed"
+        };
         internal MiyousheRequestException(int code, string message) : base(message) { Retcode = code; }
     }
 
     /// <summary>纯 HTTP 扫码与旅行者札记客户端；永不记录请求 Cookie 或响应 Set-Cookie。</summary>
-    internal sealed class MiyousheClient
+    internal sealed partial class MiyousheClient
     {
         internal const string CreateQrUrl = "https://passport-api.miyoushe.com/account/ma-cn-passport/web/createQRLogin";
         internal const string QueryQrUrl = "https://passport-api.miyoushe.com/account/ma-cn-passport/web/queryQRLoginStatus";
@@ -75,6 +81,7 @@ namespace SoulLink.Services
             var reply = await SendAsync(request, ct).ConfigureAwait(false);
             var data = Data(reply); string status = String(data,"status");
             if (!status.Equals("Confirmed",StringComparison.OrdinalIgnoreCase)) return (status,null);
+            status = "Confirmed";
             var cookies = ParseCookies(reply);
             var credential = new MiyousheCredential
             {
@@ -86,6 +93,8 @@ namespace SoulLink.Services
             };
             if (data.TryGetProperty("user_info",out var user))
             { credential.Aid = String(user,"aid"); if (credential.Mid.Length == 0) credential.Mid = String(user,"mid"); }
+            if (credential.SToken.Length == 0) credential.SToken = Get(cookies,"stoken");
+            if (credential.StUid.Length == 0) credential.StUid = Get(cookies,"stuid_v2");
             if (credential.AccountId.Length == 0) credential.AccountId = credential.LtUid;
             if (credential.CookieToken.Length == 0 || credential.AccountId.Length == 0)
                 throw new InvalidDataException("扫码确认响应缺少必要凭据");
@@ -485,7 +494,12 @@ namespace SoulLink.Services
         }
         private async Task<MiyousheReply> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(20));
+            ct = timeout.Token;
             using var response = await _http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,ct).ConfigureAwait(false);
+            if ((int)response.StatusCode is 429 or 403)
+                throw new MiyousheRequestException((int)response.StatusCode,"请求受限，请稍后重试或在官方 App 验证");
             string text;
             try
             {
@@ -493,7 +507,7 @@ namespace SoulLink.Services
                 text = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             }
             catch (HttpRequestException) { throw new IOException("米游社响应不可读或超过大小限制"); }
-            if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+            if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
                 throw new MiyousheRequestException(-10001,"登录已失效，请重新登录");
             if (!response.IsSuccessStatusCode)
                 throw new IOException("米游社接口暂不可用（HTTP "+(int)response.StatusCode+"）");
@@ -504,6 +518,7 @@ namespace SoulLink.Services
                 if (code != 0) throw new MiyousheRequestException(code,SafeServerMessage(String(doc.RootElement,"message"),code));
                 if (!doc.RootElement.TryGetProperty("data",out var data))
                     throw new InvalidDataException("米游社响应缺少 data");
+                CheckVerification(data);
                 var cookies = response.Headers.TryGetValues("Set-Cookie",out var values) ? values.ToArray() : Array.Empty<string>();
                 return new MiyousheReply(code,"",data.Clone(),cookies);
             }
@@ -594,7 +609,7 @@ namespace SoulLink.Services
         ///   再补上结构化字段里独有的项（例如 stoken_v2 / stuid / aid）。
         ///   扫码登录拿到的凭据没有 RawCookie，走原来的结构化拼装。
         /// </summary>
-        private string CookieHeader(MiyousheCredential c)
+        internal string CookieHeader(MiyousheCredential c)
         {
             var list = new List<string>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -673,6 +688,16 @@ namespace SoulLink.Services
         private static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         private static Task DelayBetweenRequestsAsync(CancellationToken ct)
             => Task.Delay(TimeSpan.FromMilliseconds(_pageDelayMs == 2000 ? RandomNumberGenerator.GetInt32(2000,5001) : _pageDelayMs),ct);
+
+        internal static void CheckVerification(JsonElement data)
+        {
+            static bool Flag(JsonElement item, string key) => String(item, key) is "true" or "1";
+            if (data.ValueKind != JsonValueKind.Object) return;
+            if (Flag(data, "is_risk") || Flag(data, "risk") || Flag(data, "gt_result") ||
+                (data.TryGetProperty("gt_result", out var gt) && gt.ValueKind == JsonValueKind.Object &&
+                 (Flag(gt, "is_risk") || Flag(gt, "risk") || String(gt, "challenge").Length != 0)))
+                throw new MiyousheRequestException(1034, "请求需要验证，请在官方 App 核对");
+        }
 
         private static string String(JsonElement element,string name)
         {

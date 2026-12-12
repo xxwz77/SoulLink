@@ -199,6 +199,28 @@ try
     ExpectModes(ProgramLaunchMode.Explorer);
     Fixture.UseDesktopHelper = false;
 
+    var primaryAccount = new Account { Id = "main-record", UserName = SessionService.CurrentUser, SessionId = 43 };
+    cfg.Accounts.Add(primaryAccount);
+    var localShortcut = new ActionItem { AccountId = primaryAccount.Id, ExePath = ordinary, Arguments = "local console",
+        LaunchMode = ProgramLaunchMode.ChildProcess, LaunchModeExplicit = true };
+    cfg.Actions.AddRange([localShortcut, tea]);
+    Check((await ActionService.ExecuteQuickActionAsync(localShortcut, cfg, bringToForeground: true)).Ok,
+        "saved main account uses the verified physical console and ignores its stale session ID");
+    Expect("direct-focus:77:local console");
+    ExpectModes((ProgramLaunchMode?)null);
+    Check(!(await ActionService.ExecuteQuickActionAsync(localShortcut, cfg, authorize: () => true)).Ok &&
+        !(await ActionService.ExecuteAsync(localShortcut, cfg)).Ok,
+        "saved main account does not expand external dispatch permissions");
+    Check(FlowActionBinding.Choices(cfg, primaryAccount).Contains(tea) &&
+        (await ActionService.ExecuteAutomationActionAsync(tea, cfg)).Ok,
+        "existing primary alias remains usable in a flow owned by the uniquely bound main account");
+    Expect("tea:77:tea group");
+    Check(!(await ActionService.ExecuteAutomationActionAsync(tea, cfg, allowConfiguredPrimary: false)).Ok,
+        "a remotely run flow cannot dispatch a main alias through the local automation route");
+    cfg.Accounts.Remove(primaryAccount);
+    cfg.Actions.Remove(localShortcut);
+    cfg.Actions.Remove(tea);
+
     restart.LaunchMode = (ProgramLaunchMode)123;
     Check(!(await ActionService.ExecuteQuickActionAsync(restart, cfg, bringToForeground: true)).Ok,
         "invalid mode is rejected before restart dispatch");
@@ -529,7 +551,7 @@ namespace SoulLink.Services
         internal static (string User, string Domain) AccountForSession(int id)
             => id is 42 or 43 ? (Environment.UserName, Environment.UserDomainName) : ("", "");
         internal static (long LogonTime, short Protocol, string Station, string State)? ReadIdentity(int id)
-            => id is 42 or 43 ? (Fixture.LogonTime, 2, "fixture", "Active") : null;
+            => id is 42 or 43 or 77 ? (Fixture.LogonTime, 2, "fixture", "Active") : null;
     }
     internal static class QuickActionPlan
     {
@@ -537,10 +559,15 @@ namespace SoulLink.Services
         internal const string AuthorizationChangedMessage = "permission changed";
         internal sealed record PrimarySession(int Id, string UserName, string OwnerSid);
         internal static PrimarySession ResolveCurrentPrimarySession() => new(77, "primary-fixture", "fixture-sid");
+        internal static Account? ConfiguredPrimaryAccount(AppConfig config)
+            => config.Accounts.SingleOrDefault(account => AccountScope.IsAllowed(account, config) &&
+                AccountScope.IsPrimaryUser(account, config));
+        internal static bool CanUseCurrentPrimarySession(Account account, PrimarySession session)
+            => account.UserName == session.UserName;
         internal static bool IsBatch(ActionItem action) => action.Steps.Count > 0;
         internal static bool IsAuthorized(Func<bool>? authorize) => authorize?.Invoke() != false;
         internal static bool MatchesCurrentPrimarySession(int id, string sid) => id == 77 && sid == "fixture-sid";
-        internal static bool MatchesSessionOwner(int id, string sid) => id is 42 or 43 && sid.Length > 0;
+        internal static bool MatchesSessionOwner(int id, string sid) => id is 42 or 43 or 77 && sid.Length > 0;
         internal static bool IsPhysicalConsoleSession(int id) => id == 77;
     }
     internal static class SystemLauncher
@@ -655,7 +682,11 @@ namespace SoulLink.Services
     internal static class AccountScope
     {
         internal static bool Allows(string _, AppConfig __) => true;
-        internal static bool IsAllowed(Account _, AppConfig __) => true;
+        internal static bool OnlyAutomationAccounts(AppConfig config) => config.Settings.OnlyAutomationAccounts;
+        internal static bool IsPrimaryUser(Account account, AppConfig _) => UsesLocalDelivery(account) &&
+            account.UserName == SessionService.CurrentUser;
+        internal static bool IsAllowed(Account account, AppConfig config) =>
+            !OnlyAutomationAccounts(config) || !IsPrimaryUser(account, config);
         internal static bool IsLanAgentPaired(Account? account) => !string.IsNullOrEmpty(account?.LanAgentBinding);
         internal static bool UsesLocalDelivery(Account? account) => account != null &&
             RdpSessionOperation.UsesLocalSession(account.RdpHost, IsLanAgentPaired(account));

@@ -1,0 +1,112 @@
+--- a/cpp/avc444_gpu.hpp
++++ b/cpp/avc444_gpu.hpp
+@@ -15,6 +15,16 @@
+     ComPtr<ID3D11UnorderedAccessView> historyView, outputView;
+     ComPtr<ID3D11ShaderResourceView> packed;
+     UINT width=0,height=0;
++    // All writes since the last *successful* live present. One bounding
++    // box bounds command cost even when a frame contains thousands of tiles.
++    RECT damage{};
++    void MarkChanged(RECT rect) noexcept {
++        if(!damage.right){damage=rect;return;}
++        damage.left=(std::min)(damage.left,rect.left);
++        damage.top=(std::min)(damage.top,rect.top);
++        damage.right=(std::max)(damage.right,rect.right);
++        damage.bottom=(std::max)(damage.bottom,rect.bottom);
++    }
+     struct Scratch {
+         ComPtr<ID3D11Texture2D> texture;
+         ComPtr<ID3D11ShaderResourceView> luma, chroma;
+@@ -133,6 +143,11 @@
+ public:
+     UINT sameDeviceCopies=0,dispatches=0;
+     ID3D11ShaderResourceView* Result() const {return packed.Get();}
++    HRESULT RetainPresented(PackedFramePresenter& presenter) noexcept {
++        const HRESULT hr=presenter.RememberPresented(output.Get(),damage);
++        if(hr==S_OK)damage={};
++        return hr;
++    }
+     HRESULT Init(ID3D11Device* owner,UINT visibleWidth,UINT visibleHeight) {
+         if(!owner || device || !visibleWidth || !visibleHeight ||
+            visibleWidth>8192 || visibleHeight>8192)return E_INVALIDARG;
+@@ -168,6 +183,7 @@
+             D3D11_BOX box{UINT(rect.left),UINT(rect.top),0,UINT(rect.right),UINT(rect.bottom),1};
+             ctx->UpdateSubresource(output.Get(),0,&box,bgra,stride,0);
+         }
++        MarkChanged(rect);
+         return device->GetDeviceRemovedReason();
+     }
+ 
+@@ -195,6 +211,9 @@
+             for(auto r:regions) {
+                 // A modified neighbor can change the even/even reconstructed pixel of its 2x2 block.
+                 if(phase){r.left&=~1L; r.top&=~1L;}
++                // Track the final shader footprint, including AVC444's
++                // reconstructed even/even neighbor, not just the wire region.
++                if(phase+1==phases)MarkChanged(r);
+                 Params p{UINT(r.left),UINT(r.top),UINT(r.right-r.left),UINT(r.bottom-r.top),codedW,codedH,width,height,version,UINT(auxiliary),phase,0};
+                 ctx->UpdateSubresource(constants.Get(),0,nullptr,&p,0,0);
+                 ctx->Dispatch((p.w+15)/16,(p.h+7)/8,1);++dispatches;
+--- a/cpp/gpu_tab_session.inc
++++ b/cpp/gpu_tab_session.inc
+@@ -182,7 +182,7 @@
+     if(!o)return E_POINTER;
+     auto* source=tab->surface.Result();
+     hr=gpu_tab_present_surface(tab,source,o);
+-    return hr==S_OK?tab->presenter.RememberPresented(source):hr;
++    return hr==S_OK?tab->surface.RetainPresented(tab->presenter):hr;
+ }
+ 
+ extern "C" HRESULT sl_gpu_tab_repaint_frozen(GpuTabSession* tab) noexcept {
+--- a/cpp/packed_present.hpp
++++ b/cpp/packed_present.hpp
+@@ -125,25 +125,26 @@
+         context->PSSetShaderResources(0,1,&none); context->OMSetRenderTargets(0,nullptr,nullptr);
+         return S_OK;
+     }
+-    HRESULT RememberPresented(ID3D11ShaderResourceView* source) {
+-        // The live atlas may keep changing while display is frozen. Only retain
+-        // the texture from a successful live Present, on this same GPU.
+-        ComPtr<ID3D11Resource> resource;
+-        source->GetResource(resource.GetAddressOf());
++    HRESULT RememberPresented(ID3D11Texture2D* source,const RECT& damage) {
++        // Seed from the whole atlas once. Live and frozen textures remain
++        // independent while the decoder runs behind a paused window.
+         if(!lastPicture){
+-            ComPtr<ID3D11Texture2D> texture;
+-            HRESULT hr=resource.As(&texture);
+-            if(FAILED(hr))return hr;
+             D3D11_TEXTURE2D_DESC desc{};
+-            texture->GetDesc(&desc);
++            source->GetDesc(&desc);
+             desc.Usage=D3D11_USAGE_DEFAULT;
+             desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+             desc.CPUAccessFlags=0;
+             desc.MiscFlags=0;
+-            if(FAILED(hr=device->CreateTexture2D(&desc,nullptr,lastPicture.GetAddressOf())))return hr;
+-            if(FAILED(hr=device->CreateShaderResourceView(lastPicture.Get(),nullptr,lastPictureView.GetAddressOf())))return hr;
++            ComPtr<ID3D11Texture2D> seed;
++            HRESULT hr=device->CreateTexture2D(&desc,nullptr,seed.GetAddressOf());
++            if(FAILED(hr))return hr;
++            if(FAILED(hr=device->CreateShaderResourceView(seed.Get(),nullptr,lastPictureView.GetAddressOf())))return hr;
++            lastPicture=std::move(seed);
++            context->CopyResource(lastPicture.Get(),source);
++        }else if(damage.right>damage.left && damage.bottom>damage.top){
++            D3D11_BOX box{UINT(damage.left),UINT(damage.top),0,UINT(damage.right),UINT(damage.bottom),1};
++            context->CopySubresourceRegion(lastPicture.Get(),0,box.left,box.top,0,source,0,&box);
+         }
+-        context->CopyResource(lastPicture.Get(),resource.Get());
+         return S_OK;
+     }
+     ID3D11ShaderResourceView* LastPresented() const {return lastPictureView.Get();}
+@@ -156,6 +157,10 @@
+         return swap->Present1(0, DXGI_PRESENT_DO_NOT_WAIT, &parameters);
+     }
+ #ifdef SOULLINK_PRESENT_FIXTURE
++    void UseOffscreenDevice(ID3D11Device* owner) {
++        device=owner;
++        device->GetImmediateContext(context.GetAddressOf());
++    }
+     HRESULT GetValidationBuffer(ID3D11Texture2D** value) {return swap->GetBuffer(0,IID_PPV_ARGS(value));}
+ #endif
+ };

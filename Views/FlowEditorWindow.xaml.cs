@@ -26,6 +26,7 @@ namespace SoulLink.Views
         private bool _suppressTodayToggle;
         private (FlowNode Node, CheckBox Toggle, TextBlock Status)? _endTodayControls;
         private int _previewVersion;
+        private static bool StandalonePlanEditor => App.IsCoopClient;
 
         public FlowEditorWindow(AutomationFlow flow, Account account, AppConfig cfg,
                                 bool isNew = false)
@@ -49,13 +50,25 @@ namespace SoulLink.Views
             EnabledCheck.IsChecked = IsCoopSchedule ? flow.Enabled && !flow.Paused : _flow.Enabled;
             if (IsCoopSchedule)
             {
+                OwnerPicker.IsEnabled = false;
                 ConfigStore.ConfigurationChanged += OnCoopScheduleConfigChanged;
                 Closed += (_, _) => ConfigStore.ConfigurationChanged -= OnCoopScheduleConfigChanged;
             }
             if (_flow.MigrationNotes.Count > 0) OnCanvasNotice(string.Join("；", _flow.MigrationNotes));
 
-            BuildLibrary();
-            BuildHelp();
+            if (StandalonePlanEditor)
+            {
+                HeaderText.Text = "大号排程自动化";
+                LibraryArea.Visibility = PaintModeToggle.Visibility = WorkTreeButton.Visibility =
+                    RunNowButton.Visibility = DeleteFlowButton.Visibility = Visibility.Collapsed;
+                LibraryColumn.Width = LibraryGap.Width = new GridLength(0);
+                Canvas.StructureLocked = true;
+            }
+            else
+            {
+                BuildLibrary();
+                BuildHelp();
+            }
 
             Canvas.NodeSelected += OnNodeSelected;
             Canvas.Changed += () =>
@@ -93,7 +106,7 @@ namespace SoulLink.Views
             UpdateEmptyHint();
 
             // 首次打开时播放引导；用户可勾选“不再弹出”，之后仍可从使用说明重播。
-            Loaded += (_, __) => ShowFlowGuide(force: false);
+            if (!StandalonePlanEditor) Loaded += (_, __) => ShowFlowGuide(force: false);
 
         }
 
@@ -503,6 +516,7 @@ namespace SoulLink.Views
 
         private void OnNodeDelete(FlowNode node)
         {
+            if (StandalonePlanEditor) return;
             try
             {
                 if (node.Kind == FlowNodeKind.Trigger)
@@ -583,8 +597,12 @@ namespace SoulLink.Views
             System.Windows.Automation.AutomationProperties.SetName(typeCombo, "节点类型");
 
             // 原触发器和条件已统一成触点，可在同一池里切换数据源。
+            bool changeTaskKind = StandalonePlanEditor && CoopMainOnlinePlan.IsTask(node) && node.Id != CoopMainOnlinePlan.Solo;
+            typeCombo.IsEnabled = !StandalonePlanEditor || changeTaskKind;
             foreach (var cand in FlowNodeCatalog.ByKind(node.IsContact ? FlowNodeKind.Condition : node.Kind))
-                if (cand.Type != FlowNodeType.ActSendQqScreenshot || node.Type == cand.Type || DesktopPlugins.IsModuleRunning("qq-bot"))
+                if (StandalonePlanEditor
+                    ? cand.Type == node.Type || changeTaskKind && cand.Type is FlowNodeType.ActStartGroups or FlowNodeType.ActStartOneDragon
+                    : cand.Type != FlowNodeType.ActSendQqScreenshot || node.Type == cand.Type || DesktopPlugins.IsModuleRunning("qq-bot"))
                     typeCombo.Items.Add(new ComboBoxItem { Content = cand.Title, Tag = cand.Type });
 
             foreach (ComboBoxItem it in typeCombo.Items)
@@ -601,6 +619,16 @@ namespace SoulLink.Views
                 if (typeCombo.SelectedItem is not ComboBoxItem it) return;
                 if (it.Tag is not FlowNodeType newType) return;
                 if (newType == node.Type) return;
+
+                if (StandalonePlanEditor)
+                {
+                    node.Type = newType;
+                    node.Params = new() { [FlowNodeCatalog.LaunchModeKey] = FlowNodeCatalog.LaunchModeChildProcess };
+                    MarkDirty();
+                    Canvas.Redraw();
+                    Dispatcher.InvokeAsync(() => ShowPropPanel(node));
+                    return;
+                }
 
                 // 切换类型：保留位置、连线、以及「目标用户」
                 // ★ 原来直接清空 Params，把 user 也丢了，
@@ -634,13 +662,14 @@ namespace SoulLink.Views
             if (def != null)
             {
                 foreach (var p in def.Params.Where(p => p.Key != FlowNodeCatalog.BgiQueueResumeKey
+                        && (!StandalonePlanEditor || IsStandalonePlanParameter(node, p.Key))
                         && ShouldShowScheduleParameter(node, p.Key))
                     .OrderBy(p => p.Key == "user" ? 0 : p.Kind == FlowParamKind.BgiQueueMode ? 1 : 2))
                     AddParamEditor(node, p);
             }
 
             // ★ BGI 相关节点：显示将使用的 BGI 路径，让用户能确认/修改
-            if (UsesBgi(node.Type))
+            if (!StandalonePlanEditor && UsesBgi(node.Type))
                 AddBgiPathEditor(node);
 
             // ★ 日界只属于 END 节点；无 END 的流程是循环执行。
@@ -649,6 +678,8 @@ namespace SoulLink.Views
 
             if (node.Type == FlowNodeType.TrigSchedule)
                 AddScheduleProgressHint(node);
+
+            if (StandalonePlanEditor) return;
 
             if (node.IsContact)
             {
@@ -689,6 +720,15 @@ namespace SoulLink.Views
             del.Click += (_, __) => OnNodeDelete(node);
             PropPanel.Children.Add(del);
         }
+
+        private static bool IsStandalonePlanParameter(FlowNode node, string key) => node.Type switch
+        {
+            FlowNodeType.TrigSchedule => key is "time" or "stepSeconds" or "resetAfter",
+            FlowNodeType.CondCoopLogAfterBulk => key == "pattern",
+            FlowNodeType.ActStartGroups => key == "groups",
+            FlowNodeType.ActStartOneDragon => key == "name",
+            _ => false,
+        };
 
         private void AddParamEditor(FlowNode node, FlowParamDef p)
         {
@@ -1053,16 +1093,20 @@ namespace SoulLink.Views
                         Foreground = UiBrush.Get("MintBrush")
                     };
 
-                    // 目标分辨率：从当前账号的注入通道拿实际值
+                    // 目标分辨率与实际执行时的坐标换算一致。
                     (int w, int h) TargetResolution()
                     {
                         try
                         {
-                            string user = node.Get("user");
-                            if (user.Length == 0) user = _account?.UserName ?? "";
-                            var acct = _cfg?.Accounts?.FirstOrDefault(x =>
-                                string.Equals(SessionService.BareName(x.UserName), SessionService.BareName(user),
-                                              StringComparison.OrdinalIgnoreCase));
+                            var acct = FlowActionBinding.ResolveTarget(node, _flow.AccountId, _cfg, out _);
+                            if (acct != null && ReferenceEquals(QuickActionPlan.ConfiguredPrimaryAccount(_cfg), acct) &&
+                                QuickActionPlan.ResolveCurrentPrimarySession() is { } primary &&
+                                QuickActionPlan.CanUseCurrentPrimarySession(acct, primary))
+                            {
+                                var local = SoulLink.Relay.RelayAgent.Execute(new SoulLink.Relay.RelayAgent.Request { Cmd = "cursor" });
+                                if (local.ScreenWidth > 0 && local.ScreenHeight > 0)
+                                    return (local.ScreenWidth, local.ScreenHeight);
+                            }
                             var st = acct != null ? AccountStateCenter.Get(acct.Id) : null;
                             var relay = st != null && st.SessionId > 0 ? RelayClient.FindBySession(st.SessionId) : null;
                             if (relay != null && relay.ScreenWidth > 0 && relay.ScreenHeight > 0)
@@ -2014,7 +2058,7 @@ namespace SoulLink.Views
                 IsChecked = todayState.WillRun,
                 Style = (Style)FindResource("GlassCheckBox"),
                 Margin = new Thickness(0, 8, 0, 0), FontSize = 11.5,
-                IsEnabled = _flow.Enabled && !_flow.Paused
+                IsEnabled = _mergeDraft?.Joint != true && _flow.Enabled && !_flow.Paused
             };
             todayToggle.ToolTip = _flow.Enabled && !_flow.Paused
                 ? "取消勾选＝今天不再运行；重新勾选＝恢复今天运行。保存后生效。"
@@ -2289,31 +2333,40 @@ namespace SoulLink.Views
 
         private void Close_Click(object sender, RoutedEventArgs e) => Close();
 
-        private void Save_Click(object? sender, RoutedEventArgs e)
+        private async void Save_Click(object? sender, RoutedEventArgs e)
         {
-            if (!SaveFlow(showMessage: false)) return;
+            if (!await SaveFlowAsync(showMessage: false)) return;
             _closeWithoutPrompt = true;
             Close();
         }
 
 
 
-        private void DeleteFlow_Click(object sender, RoutedEventArgs e)
+        private async void DeleteFlow_Click(object sender, RoutedEventArgs e)
         {
             if (!ThemedMessage.Confirm(this, "确认", "确定删除整个流程「" + _flow.DisplayName + "」？")) return;
 
-            if (!FlowRunner.TryEditIdleFlow(_flow.Id, () => _cfg.Automations.RemoveAll(f => f.Id == _flow.Id)))
+            if (_saving) return;
+            _saving = true;
+            IsEnabled = false;
+            try
             {
-                ThemedMessage.Info(this, "无法删除", "流程正在执行，完成后可以删除。");
-                return;
+                if (_hasSavedFlow && !await FlowRunner.SaveEditAsync(_cfg, _flow.Id, [], () =>
+                {
+                    if (CurrentSavedFlow() is not { } live || FlowEdits.DefinitionOf(live) != _treeSavedLiveRevision)
+                        throw new InvalidOperationException("流程已变化，请重新打开后确认删除。");
+                    _cfg.Automations.Remove(live);
+                })) throw new InvalidOperationException("流程正在执行，完成后可以删除。");
             }
-            if (_hasSavedFlow) ConfigStore.Save(_cfg);
+            catch (Exception ex) { ThemedMessage.Info(this, "无法删除", ex.Message); return; }
+            finally { _saving = false; IsEnabled = true; }
             _closeWithoutPrompt = true;
             Close();
         }
 
         private async void RunNow_Click(object sender, RoutedEventArgs e)
         {
+            if (_mergeDraft?.Joint == true) return;
             try
             {
                 if (ProtectUnsavedNaturalDraft) return;
@@ -2323,7 +2376,7 @@ namespace SoulLink.Views
                     return;
                 }
                 // 立即运行与关闭共用同一个保存事务，避免新流程未入库。
-                if (!SaveFlow(showMessage: false)) return;
+                if (!await SaveFlowAsync(showMessage: false)) return;
 
                 var live = CurrentSavedFlow();
                 if (live == null) return;

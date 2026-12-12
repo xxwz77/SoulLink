@@ -12,7 +12,7 @@ using System.Windows.Media;
 
 namespace SoulLink.Services;
 
-internal sealed class NativeGpuTabViewport : Border
+internal sealed class NativeGpuTabViewport : Border, INativeSessionOwnerView
 {
     private readonly DeviceWindow _deviceWindow;
     private readonly NativeRdpAspectFrame _frame;
@@ -21,16 +21,17 @@ internal sealed class NativeGpuTabViewport : Border
     private readonly Border _input = new() { Background = Brushes.Transparent };
     private NativeManualCaptureView? _interaction;
     private bool _keepAutoPicture=true;
-    private readonly NativeRemoteMaskFrameCadence _remoteMaskCapture = new();
+    private long _remoteMaskCaptureDeadline;
     private bool _automaticRemotePause, _manualPauseMaskReady;
     private long _remotePauseEpoch;
+    private long _backgroundIdleStamp;
     private sealed record OutputSnapshot(DevNativeOutputStatus Status);
     private OutputSnapshot? _output;
     private long _acceptedFrozenStamp;
     private sealed record PictureEvidence(long PolledStamp, long PresentedStamp, ulong PresentedSequence, ulong DecodedEpoch,
         bool NamedLoginObserved, bool Faulted);
     private PictureEvidence _picture = new(0, 0, 0, 0, false, false);
-    private sealed record MaskFrameEvidence(long Deadline, long At);
+    private sealed record MaskFrameEvidence(long Stamp, long Deadline, long At);
     private MaskFrameEvidence? _maskEvidence;
     private volatile DevGraphicsMode _graphicsMode;
     private volatile bool _reducedApplied;
@@ -43,7 +44,7 @@ internal sealed class NativeGpuTabViewport : Border
         Focusable = false;
         Background = Brushes.Transparent;
         ClipToBounds = true;
-        _deviceWindow = new(stop, supportsRepaint) { IsHitTestVisible = false };
+        _deviceWindow = new(stop, supportsRepaint, () => _interaction?.Relock()) { IsHitTestVisible = false };
         var surface = new Grid { Background = Brushes.Black };
         surface.Children.Add(_deviceWindow);
         surface.Children.Add(_input);
@@ -88,7 +89,8 @@ internal sealed class NativeGpuTabViewport : Border
         _scroll.VerticalContentAlignment = original ? VerticalAlignment.Top : VerticalAlignment.Stretch;
         _frame.InvalidateArrange();
     }
-    internal Func<NativeTabLogoffCommand.Owner?>? ReadRemoteMaskOwner { get; set; }
+    internal Func<NativeTabLogoffCommand.Owner?>? ReadVerifiedSessionOwner { get; set; }
+    NativeTabLogoffCommand.Owner? INativeSessionOwnerView.ReadSessionOwner() => ReadVerifiedSessionOwner?.Invoke();
     internal Task<nint> WindowReady => _deviceWindow.Ready;
     // Positive is the current visible interval. Hidden and shown transitions both
     // change the absolute stamp so a rapid mask toggle cannot preserve authorization.
@@ -103,17 +105,25 @@ internal sealed class NativeGpuTabViewport : Border
     internal bool ReducedApplied => _reducedApplied;
     internal DevNativeOutputStatus? RemoteOutput => Volatile.Read(ref _output)?.Status;
     internal bool AutomaticRemotePauseRequested => GraphicsMode == DevGraphicsMode.Auto && Volatile.Read(ref _remotePauseEpoch) > 0;
-    internal long RemoteMaskCaptureDeadline => _remoteMaskCapture.Deadline;
-    internal bool CanSampleRemoteMask(long now) => _remoteMaskCapture.TrySample(now);
+    internal long RemoteMaskCaptureDeadline => Volatile.Read(ref _remoteMaskCaptureDeadline);
+    internal (long Stamp, bool Visible, long MaskDeadline) ReadPresentationDemand(long previousVisibleStamp)
+    {
+        long stamp = PresentationStamp;
+        // A rapid hide/show still needs one poll to retire the previous input scope.
+        bool visible = stamp > 0 && (previousVisibleStamp == 0 || previousVisibleStamp == stamp);
+        // GPU mask evidence requires an actual visible Present. There is no off-screen readback.
+        return (stamp, visible, visible ? RemoteMaskCaptureDeadline : 0);
+    }
     internal long LastRemoteMaskFrameAt(long deadline) =>
-        Volatile.Read(ref _maskEvidence) is { } evidence && evidence.Deadline == deadline ? evidence.At : 0;
+        Volatile.Read(ref _maskEvidence) is { } evidence && evidence.Stamp == PresentationStamp &&
+        evidence.Deadline == deadline ? evidence.At : 0;
     internal NativeGpuPictureHealth ReadPictureHealth()
     {
         var evidence = Volatile.Read(ref _picture);
         return new(PresentationStamp, evidence.PolledStamp, evidence.PresentedStamp, evidence.PresentedSequence, evidence.DecodedEpoch,
             evidence.NamedLoginObserved, evidence.Faulted);
     }
-    private bool WantsFrozen => !_remoteMaskCapture.Active(Environment.TickCount64) &&
+    private bool WantsFrozen => RemoteMaskCaptureDeadline <= Environment.TickCount64 &&
         (GraphicsMode is DevGraphicsMode.Hidden or DevGraphicsMode.RemotePause || GraphicsMode == DevGraphicsMode.Auto && !_keepAutoPicture);
     internal NativeTabFreezeState FreezeState
     {
@@ -129,10 +139,10 @@ internal sealed class NativeGpuTabViewport : Border
     }
     internal void SetGraphicsMode(DevGraphicsMode mode)
     {
+        if (_graphicsMode != mode) SetBackgroundIdle(false);
         _graphicsMode = mode;
         _deviceWindow.SetRenderingFrozen(WantsFrozen);
         PublishRemotePauseIntent();
-        if (WantsFrozen) _interaction?.Relock();
     }
     internal void SetAutoProtection(bool keepPicture, bool requestRemotePause)
     {
@@ -141,13 +151,12 @@ internal sealed class NativeGpuTabViewport : Border
         _automaticRemotePause=requestRemotePause;
         _deviceWindow.SetRenderingFrozen(WantsFrozen);
         PublishRemotePauseIntent();
-        if (WantsFrozen) _interaction?.Relock();
     }
     internal void SetRemoteMaskFrameCapture(long deadline)
     {
-        if (deadline != _remoteMaskCapture.Deadline)
+        if (deadline != RemoteMaskCaptureDeadline)
         {
-            _remoteMaskCapture.Set(deadline);
+            Volatile.Write(ref _remoteMaskCaptureDeadline, deadline);
             Volatile.Write(ref _maskEvidence, null);
         }
         _deviceWindow.SetRenderingFrozen(WantsFrozen);
@@ -162,6 +171,22 @@ internal sealed class NativeGpuTabViewport : Border
 
     private bool _captureInUse;
 
+    internal bool MayPauseBackground => PresentationStamp < 0 &&
+        GraphicsMode is DevGraphicsMode.Normal or DevGraphicsMode.Reduced &&
+        !_captureInUse && RemoteMaskCaptureDeadline <= Environment.TickCount64 &&
+        RemoteOutput is { } output && output.Capabilities.HasFlag(DevNativeOutputCapability.Suppress);
+
+    // Only this hidden interval is eligible. A show/hide cycle must not
+    // reuse an idle sample or the previous interval's display authorization.
+    internal void SetBackgroundIdle(bool idle)
+    {
+        long stamp=PresentationStamp;
+        long next=idle && stamp<0 && MayPauseBackground ? stamp : 0;
+        if (Volatile.Read(ref _backgroundIdleStamp)==next) return;
+        Volatile.Write(ref _backgroundIdleStamp,next);
+        PublishRemotePauseIntent();
+    }
+
     internal void SetCaptureInUse(bool active)
     {
         if (_captureInUse == active) return;
@@ -171,8 +196,11 @@ internal sealed class NativeGpuTabViewport : Border
 
     private void PublishRemotePauseIntent()
     {
-        bool requested=!_captureInUse && WantsFrozen && (GraphicsMode==DevGraphicsMode.RemotePause && _manualPauseMaskReady ||
-            GraphicsMode==DevGraphicsMode.Auto && _automaticRemotePause);
+        if (_captureInUse || RemoteMaskCaptureDeadline > Environment.TickCount64)
+            Volatile.Write(ref _backgroundIdleStamp,0);
+        bool requested=Volatile.Read(ref _backgroundIdleStamp)<0 ||
+            !_captureInUse && WantsFrozen && (GraphicsMode==DevGraphicsMode.RemotePause && _manualPauseMaskReady ||
+                GraphicsMode==DevGraphicsMode.Auto && _automaticRemotePause);
         long previous=Volatile.Read(ref _remotePauseEpoch);
         if ((previous>0)!=requested)
             Volatile.Write(ref _remotePauseEpoch,requested?Math.Abs(previous)+1:-(Math.Abs(previous)+1));
@@ -182,8 +210,10 @@ internal sealed class NativeGpuTabViewport : Border
     {
         long intent=Volatile.Read(ref _remotePauseEpoch), stamp=PresentationStamp;
         // The retained connection's explicit pause outlives local HWND visibility and repaints.
-        return intent>0 && stamp<0 && Volatile.Read(ref _acceptedFrozenStamp)==stamp && ExperimentalModule.Enabled
-            ? (intent,0L) : null;
+        if (intent<=0 || stamp>=0 || Volatile.Read(ref _acceptedFrozenStamp)!=stamp) return null;
+        if (GraphicsMode is DevGraphicsMode.Normal or DevGraphicsMode.Reduced)
+            return Volatile.Read(ref _backgroundIdleStamp)==stamp ? (intent,stamp) : null;
+        return (intent,0L);
     }
 
     internal void ObserveRemoteOutput(DevNativeOutputStatus output)
@@ -220,11 +250,11 @@ internal sealed class NativeGpuTabViewport : Border
         return prior.PresentedStamp != stamp;
     }
 
-    internal void ObserveRemoteMaskFrame(long deadline)
+    internal void ObserveRemoteMaskFrame(long stamp, long deadline)
     {
         long now = Environment.TickCount64;
-        if (deadline > now && _remoteMaskCapture.Deadline == deadline && _deviceWindow.VisibleClipEpoch > 0)
-            Volatile.Write(ref _maskEvidence, new(deadline, now));
+        if (stamp > 0 && PresentationStamp == stamp && deadline > now && RemoteMaskCaptureDeadline == deadline)
+            Volatile.Write(ref _maskEvidence, new(stamp, deadline, now));
     }
     internal void EnableManualInput(NativeManualInputController controller, Func<NativeManualScope?> scope)
     {
@@ -239,6 +269,7 @@ internal sealed class NativeGpuTabViewport : Border
     internal void ReleaseDeviceWindow()
     {
         _interaction?.Dispose();
+        _interaction = null;
         Tag = null;
         _deviceWindow.ReleaseDeviceWindow();
     }
@@ -250,6 +281,7 @@ internal sealed class NativeGpuTabViewport : Border
         private const uint MoveWithoutCopy = 0x0010 | 0x0004 | 0x0100; // No activate, z-order change or copied client pixels.
         private const uint WmPaint = 0x000f, WmEraseBackground = 0x0014;
         private readonly Action _stop;
+        private readonly Action _relock;
         private readonly RenderSubclass? _renderSubclass;
         private readonly TaskCompletionSource<nint> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private nint _frame, _render, _parking, _retiringFrame;
@@ -260,11 +292,11 @@ internal sealed class NativeGpuTabViewport : Border
         private (WindowRect? Host,WindowRect? Render) _clipRegion;
         private long _presentationStamp;
         private long _paintRevision, _retainedRepaintRequest;
-        private long _visibleClipEpoch;
 
-        internal DeviceWindow(Action stop, bool supportsRepaint)
+        internal DeviceWindow(Action stop, bool supportsRepaint, Action relock)
         {
             _stop = stop;
+            _relock = relock;
             if (supportsRepaint) _renderSubclass = RenderPaint;
             Focusable = false;
             KeyboardNavigation.SetIsTabStop(this, false);
@@ -279,7 +311,6 @@ internal sealed class NativeGpuTabViewport : Border
         internal Task<nint> Ready => _ready.Task;
         internal long PresentationStamp => Volatile.Read(ref _presentationStamp);
         internal long RetainedRepaintRequest => Volatile.Read(ref _retainedRepaintRequest);
-        internal long VisibleClipEpoch => Volatile.Read(ref _visibleClipEpoch);
 
         protected override HandleRef BuildWindowCore(HandleRef parent)
         {
@@ -361,7 +392,6 @@ internal sealed class NativeGpuTabViewport : Border
             if (hidden)
             {
                 SetPresentationAllowed(false);
-                SetClipVisible(false);
                 Volatile.Write(ref _retainedRepaintRequest, 0);
                 if (hidden) ShowWindow(_frame, 0);
             }
@@ -380,7 +410,6 @@ internal sealed class NativeGpuTabViewport : Border
             if (!hidden)
             {
                 if (wasHidden) ShowWindow(_frame, 4); // SW_SHOWNOACTIVATE
-                SetClipVisible(true);
                 SetPresentationAllowed(!_frozen);
                 RequestRetainedRepaint();
             }
@@ -410,7 +439,6 @@ internal sealed class NativeGpuTabViewport : Border
         protected override void DestroyWindowCore(HandleRef hwnd)
         {
             SetPresentationAllowed(false);
-            SetClipVisible(false);
             Volatile.Write(ref _retainedRepaintRequest, 0);
             _stop();
             _ready.TrySetCanceled();
@@ -437,7 +465,6 @@ internal sealed class NativeGpuTabViewport : Border
         {
             VerifyAccess();
             SetPresentationAllowed(false);
-            SetClipVisible(false);
             _released = true;
             _ready.TrySetCanceled();
             if (_render != 0 && _renderSubclass != null) RemoveWindowSubclass(_render, _renderSubclass, 1);
@@ -487,13 +514,8 @@ internal sealed class NativeGpuTabViewport : Border
             if ((old > 0) == allowed) return;
             long next = Math.Abs(old) + 1;
             Volatile.Write(ref _presentationStamp, allowed ? next : -next);
-        }
-
-        private void SetClipVisible(bool visible)
-        {
-            long previous=VisibleClipEpoch;
-            if ((previous>0)!=visible)
-                Volatile.Write(ref _visibleClipEpoch,visible?Math.Abs(previous)+1:-(Math.Abs(previous)+1));
+            // Scrolling out or a fully covering window can leave WPF focus unchanged.
+            if (!allowed) _relock();
         }
 
         [StructLayout(LayoutKind.Sequential)]

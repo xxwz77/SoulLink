@@ -19,7 +19,7 @@ internal sealed class NativeRemoteMaskFrameWindow
         State == NativeRemoteMaskFrameState.Waiting && _hasMarker && Deadline > now && previousRepaint < Started;
     internal bool ConfirmsGpuFrame(long now, long repaintAt, long committedAt) =>
         State == NativeRemoteMaskFrameState.Waiting && _hasMarker && Deadline > now &&
-        repaintAt >= Started && now - repaintAt >= 350 && committedAt > repaintAt && committedAt < Deadline;
+        repaintAt >= Started && now - repaintAt >= 350 && committedAt > repaintAt && committedAt <= now;
 
     internal void Begin(long now, bool visible)
     {
@@ -33,6 +33,8 @@ internal sealed class NativeRemoteMaskFrameWindow
 
     internal void ChangeMarker(long now, bool hasMarker)
     {
+        if (!_visible || State == NativeRemoteMaskFrameState.Presented) ConcealUnconfirmed = true;
+        _retriedInForeground = false;
         _hasMarker = hasMarker;
         State = NativeRemoteMaskFrameState.Waiting;
         Started = now;
@@ -45,7 +47,9 @@ internal sealed class NativeRemoteMaskFrameWindow
         _visible = visible;
         if (State is NativeRemoteMaskFrameState.Off or NativeRemoteMaskFrameState.Presented) return false;
         ConcealUnconfirmed = true;
-        if (!visible || !_hasMarker || _retriedInForeground) return false;
+        // Focus churn must not extend an active retry. Once it expires, a later
+        // foreground transition can request a fresh frame for the same helper.
+        if (!visible || !_hasMarker || (_retriedInForeground && Deadline > now)) return false;
         _retriedInForeground = true;
         State = NativeRemoteMaskFrameState.Waiting;
         Started = now;

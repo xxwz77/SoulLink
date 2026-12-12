@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="RdpGlassEfficiencyCheck.cs" />
+    <Compile Include="../../Services/RdpLiveDemand.cs" />
+    <Compile Include="../../Theme/DesktopPalette.cs" />
+    <Compile Include="../../Theme/GlassMaterial.cs" />
+    <Compile Include="../../Theme/GlassReliefCache.cs" />
+  </ItemGroup>
+</Project>

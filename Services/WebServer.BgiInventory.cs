@@ -71,6 +71,14 @@ public static partial class WebServer
                 await WriteJson(ctx, JsonSerializer.SerializeToElement(new { ok = true, points }, InventoryJson));
                 return;
             }
+            if (InventoryQuery(request, "summary", 1) is { } summary)
+            {
+                if (summary != "1" || request.QueryString["profile"] != null || request.QueryString["record"] != null)
+                    throw new InventoryFault(400, "背包档案摘要不能同时指定档案或扫描记录");
+                var profiles = await GetInventoryProfilesAsync(account).ConfigureAwait(false);
+                await WriteJson(ctx, JsonSerializer.SerializeToElement(new { ok = true, user = account, profiles }, InventoryJson));
+                return;
+            }
             var value = await GetInventoryAsync(account, InventoryQuery(request, "profile", 255),
                 InventoryQuery(request, "record", 32)).ConfigureAwait(false);
             await WriteJson(ctx, JsonSerializer.SerializeToElement(value, InventoryJson));

@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <NoWarn>$(NoWarn);CS0436</NoWarn>
+    <SoulLinkBinary Condition="'$(SoulLinkBinary)' == ''">../../bin/Release/net11.0-windows/SoulLink.dll</SoulLinkBinary>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="SoulLink" HintPath="$(SoulLinkBinary)" Aliases="global,DesktopBinary" />
+    <Compile Include="PrimaryBgiBindingCheck.cs" />
+    <Compile Include="../../Services/PrimaryBgiBinding.cs" />
+    <Compile Include="../../Services/AccountScope.cs" />
+  </ItemGroup>
+</Project>

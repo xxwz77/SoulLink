@@ -31,6 +31,8 @@ internal sealed record CoopPresenceRide(Guid Ride, Guid Lease, Guid Execution, D
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public Guid CompletedOnlineCommand { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public Guid OnlineCommand { get; init; }
 }
 
 internal sealed class CoopGameSeatLedger(INativeCoopJournal journal, TimeProvider clock)
@@ -102,6 +104,14 @@ internal sealed class CoopGameSeatLedger(INativeCoopJournal journal, TimeProvide
     internal CoopPresenceRide? ReadPresenceRide(CoopSelection selection) =>
         Find(journal.Read(selection.Account), selection)?.PresenceRide;
 
+    internal CoopPresenceRide? ReadSettledHostedRide(CoopSelection selection, Guid command) =>
+        selection.Role == LocalRole.Main && command != Guid.Empty && Find(journal.Read(selection.Account), selection) is
+        {
+            Canceled: false,
+            Online: { Status: CoopWriteOutcome.Rejected, RecheckRequired: false, Revision: > 0 } online,
+            PresenceRide: { } ride
+        } && online.CommandId == command && ride.OnlineCommand == command ? ride : null;
+
     internal IEnumerable<CoopPresenceRide> ReadPresenceOutcomeRides(CoopSelection selection)
     {
         if (Find(journal.Read(selection.Account), selection) is not { } room) yield break;
@@ -128,9 +138,10 @@ internal sealed class CoopGameSeatLedger(INativeCoopJournal journal, TimeProvide
         var reservation = new CoopPresenceRide(ride, lease, Guid.NewGuid(), clock.GetUtcNow(), account, group, HostUid: hostUid);
         return UpdateAccount(selection, isCurrent, (state, room) =>
         {
-            if (room.Canceled || room.Online?.Lease != lease || state.DispatchedAttempts.Count >= 4096 ||
+            if (room.Canceled || room.Online is not { } online || online.Lease != lease || state.DispatchedAttempts.Count >= 4096 ||
                 state.DispatchedAttempts.ContainsKey(ride) ||
                 room.PresenceRide?.Lease == lease && room.HostSeats is { Unsent.Length: > 0 }) return null;
+            reservation = reservation with { OnlineCommand = online.CommandId };
             return state with
             {
                 Rooms = state.Rooms.SetItem(selection.Room, room with { PresenceRide = reservation, HostSeats = null,
@@ -186,6 +197,15 @@ internal sealed class CoopGameSeatLedger(INativeCoopJournal journal, TimeProvide
         Find(journal.Read(selection.Account), selection) is { Canceled: false, GuestRelease: { Closed: false } state } room &&
         state.AttemptId == currentAttempt && CurrentRide(room) == currentAttempt &&
         state.Binding == selection.BindingGeneration && state.DueAt <= clock.GetUtcNow() ? state.Release : null;
+
+    // Reconciliation clears the lease ID when the server confirms it is gone.
+    // The saved online command still identifies that ride until a new lease starts.
+    internal static bool OwnsReleasedPresenceRide(RoomState? room, CoopPresenceRide ride) =>
+        room is { HasPendingPresenceGuestRelease: true, Online: { } online, PresenceRide: { } current } &&
+        current.Ride == ride.Ride && current.Lease == ride.Lease && current.Execution == ride.Execution &&
+        current.OnlineCommand == ride.OnlineCommand &&
+        (online.Lease == ride.Lease || online.Status == CoopWriteOutcome.Rejected &&
+            ride.OnlineCommand != Guid.Empty && online.CommandId == ride.OnlineCommand);
 
     internal bool CloseGuestRelease(CoopSelection selection, Guid attempt, Guid eventId, Func<bool> isCurrent) =>
         Update(selection, isCurrent, room => room.GuestRelease is { Closed: false } state && state.AttemptId == attempt &&

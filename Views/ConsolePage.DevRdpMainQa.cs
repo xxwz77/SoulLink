@@ -1,6 +1,8 @@
 using System;
 using System.Linq;
 using System.Windows;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
 using System.Windows.Controls;
 using SoulLink.Models;
 
@@ -85,8 +87,12 @@ public partial class ConsolePage
     internal bool IsQaNativeTabForFixture(string profile)
     {
         if(!App.IsMainUiQaFixture)throw new InvalidOperationException();
-        return _viewing?.Account.UserName==profile && ViewPage.IsVisible && NativeRdpTabHost.IsVisible &&
-            !ConfigPage.IsVisible && !ViewportScroll.IsVisible && HasNativeTab(_viewing);
+        bool current = _viewing?.Account.UserName==profile && ViewPage.IsVisible && NativeRdpTabHost.IsVisible &&
+            !ConfigPage.IsVisible && _viewing.Console == null &&
+            _nativeTabs.TryGetValue(_viewing.Account.Id, out var tab) && OwnsNativeTab(tab) && tab.Surface.IsVisible;
+        if (!current)
+            Console.Error.WriteLine($"QA native tab expected={profile} current={_viewing?.Account.UserName} page={ViewPage.Visibility}/{ViewPage.IsVisible} nativeHost={NativeRdpTabHost.Visibility}/{NativeRdpTabHost.IsVisible} config={ConfigPage.IsVisible} nativeCount={_nativeTabs.Count}");
+        return current;
     }
 
     internal void VerifyNormalQaSelectorForFixture(bool afterFirstNative)
@@ -94,7 +100,8 @@ public partial class ConsolePage
         if(!_isMainQaView || !App.IsMainUiQaFixture || _editing==null)throw new InvalidOperationException();
         if(RdpBackendCombo.Items.Count!=3 || !RdpBackendCombo.IsVisible ||
            !ReferenceEquals(SoulLinkRdpBackendOption,RdpBackendCombo.Items[2]) ||
-           !ReferenceEquals(ManualDevRdpMount.Parent,RdpBackendCombo.Parent) ||
+           !ReferenceEquals(ManualDevRdpMount.Parent,RdpClientDetailsPanel) ||
+           !ReferenceEquals(RdpBackendCombo.Parent,RdpClientConfigPanel) ||
            ((Panel)ManualDevRdpMount.Content).Children.OfType<CheckBox>().Any())
             throw new InvalidOperationException("Not the original three-option account dropdown.");
         var target=ManualDevTarget(_editing.Account);
@@ -137,5 +144,56 @@ public partial class ConsolePage
         if(!_isMainQaView || !App.IsMainUiQaFixture)throw new InvalidOperationException();
         RdpBackendCombo.SelectedItem=SoulLinkRdpBackendOption;
         BtnOpenView.RaiseEvent(new RoutedEventArgs(Button.ClickEvent,BtnOpenView));
+    }
+
+    internal void CheckQaOpenFromListForFixture(string accountId)
+    {
+        if (!App.IsMainUiQaFixture) throw new InvalidOperationException();
+        var check = _rows.Single(row => row.Account.Id == accountId).OpenCheckBox!;
+        ((IToggleProvider)new CheckBoxAutomationPeer(check)).Toggle();
+    }
+
+    internal void ClickQaOpenSelectedForFixture(int count)
+    {
+        if (!App.IsMainUiQaFixture || !BtnOpenSelected.IsVisible ||
+            OpenSelectedText.Text != $"打开所选 {count} 个画面")
+            throw new InvalidOperationException("The selected count was not displayed.");
+        BtnOpenSelected.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, BtnOpenSelected));
+    }
+
+    internal void VerifyQaOpenSelectionScrollForFixture()
+    {
+        if (!App.IsMainUiQaFixture) throw new InvalidOperationException();
+        var extra = Enumerable.Range(1, 40).Select(i => new Account
+        {
+            Id = $"bulk-open-fixture-{i}", UserName = $"offline-user-{i}", DisplayName = $"离线连接 {i}"
+        }).ToArray();
+        App.Config.Accounts.AddRange(extra);
+        try
+        {
+            RebuildUserList();
+            UpdateLayout();
+            var scroll = ConnectionList.FindChildren<ScrollViewer>().First();
+            scroll.ScrollToBottom();
+            UpdateLayout();
+            double offset = scroll.VerticalOffset;
+            if (offset <= 0) throw new InvalidOperationException("The account list did not scroll.");
+            NameBox.Text = "尚未保存的显示名称";
+            CheckQaOpenFromListForFixture(extra[^1].Id);
+            UpdateLayout();
+            if (!IsRdpOpenSelected(extra[^1].Id) || NameBox.Text != "尚未保存的显示名称" ||
+                scroll.VerticalOffset <= 0 || !BtnOpenSelected.IsVisible ||
+                BtnOpenSelected.TransformToAncestor(ConnectionList).Transform(default(Point)).Y <
+                scroll.TransformToAncestor(ConnectionList).Transform(new Point(0, scroll.ActualHeight)).Y)
+                throw new InvalidOperationException("Checking a scrolled row reset the list or editor, or hid the batch button.");
+            CheckQaOpenFromListForFixture(extra[^1].Id);
+            if (IsRdpOpenSelected(extra[^1].Id) || BtnOpenSelected.IsVisible)
+                throw new InvalidOperationException("Clearing the only check did not hide the batch button.");
+        }
+        finally
+        {
+            foreach (var account in extra) App.Config.Accounts.Remove(account);
+            RebuildUserList();
+        }
     }
 }

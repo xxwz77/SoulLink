@@ -6,6 +6,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Threading;
 using SoulLink.Models;
 using SoulLink.Services;
 
@@ -53,7 +54,11 @@ namespace SoulLink.Controls
     hosted.Settings.LoadStyle(account, PauseMaskOptions.Visibility == Visibility.Visible);
    }
    if (preferred != null && _remoteMaskTabs.TryGetValue(preferred, out var selection))
+   {
+    RemoteViewportMaskExpander.IsExpanded = true;
     RemoteViewportMaskTabs.SelectedItem = selection.Tab;
+    _ = Dispatcher.InvokeAsync(() => selection.Tab.BringIntoView(), DispatcherPriority.Loaded);
+   }
    else if (RemoteViewportMaskTabs.SelectedItem == null)
     RemoteViewportMaskTabs.SelectedItem = RemoteViewportMaskDefaultTab;
   }
@@ -74,8 +79,9 @@ namespace SoulLink.Controls
     RemoteLink.Changed += RefreshExperimentalOptions;
     RdpFileDropPortal.StatusChanged += RefreshFileDropStatus;
     LoadSettings();
-    StartStatusPolling();
+    UpdateStatusPolling();
    };
+   IsVisibleChanged += (_, __) => UpdateStatusPolling();
    Unloaded += (_, __) =>
    {
     App.SettingsChanged -= OnSettingsChanged;
@@ -96,14 +102,13 @@ namespace SoulLink.Controls
    var drop = RdpFileDropModule.Current;
    ProtectLocalPointerCheck.IsChecked = App.Config.Settings.RdpProtectLocalPointer;
    FileDropCheck.IsChecked = drop.PreferenceEnabled;
-   ExperimentalRdpOptions.Visibility = drop.ExperimentalEnabled ? Visibility.Visible : Visibility.Collapsed;
    FileDropOptions.Visibility = drop.SettingsAvailable ? Visibility.Visible : Visibility.Collapsed;
    FileDropMigrationText.Visibility = drop.ShowRetainedPreference ? Visibility.Visible : Visibility.Collapsed;
    KeepPictureInFullScreenCheck.IsChecked = App.Config.Settings.RdpKeepPictureInFullScreen;
    KeepPictureInFreeLookCheck.IsChecked = App.Config.Settings.RdpKeepPictureInFreeLook;
    KeepPictureOptions.Visibility = ExperimentalModule.RenderFeature != null
     ? Visibility.Visible : Visibility.Collapsed;
-   PauseMaskOptions.Visibility = ExperimentalModule.Enabled || ExperimentalModule.RenderFeature is { HasPauseMaskSettings: true }
+   PauseMaskOptions.Visibility = SoulLinkRdpModule.Active != null || ExperimentalModule.RenderFeature is { HasPauseMaskSettings: true }
     ? Visibility.Visible : Visibility.Collapsed;
    RdpTransportPauseMask.ShowTransportPauseOption(ExperimentalModule.RenderFeature is { HasPauseMaskSettings: true });
    foreach (var (account, hosted) in _remoteMaskTabs)
@@ -115,8 +120,13 @@ namespace SoulLink.Controls
   {
    RefreshExperimentalOptions();
    if (FileDropOptions.Visibility != Visibility.Visible) return false;
-   FileDropCheck.BringIntoView();
-   FileDropCheck.Focus();
+   ExperimentalSettingsExpander.IsExpanded = true;
+   _ = Dispatcher.InvokeAsync(() =>
+   {
+    if (!FileDropCheck.IsVisible) return;
+    FileDropCheck.BringIntoView();
+    FileDropCheck.Focus();
+   }, DispatcherPriority.Loaded);
    return true;
   }
 
@@ -126,11 +136,36 @@ namespace SoulLink.Controls
    FileDropStatusText.Text = RdpFileDropPortal.Status;
   }
 
+  private void SettingsLayout_SizeChanged(object sender, SizeChangedEventArgs e)
+  {
+   if (!e.WidthChanged) return;
+   double width = e.NewSize.Width;
+   int formColumns = width >= 680 ? 4 : width >= 360 ? 2 : 1;
+   CommonInputFields.Columns = formColumns;
+   VideoSettingsGrid.Columns = formColumns;
+   CaptureAccountPanel.Columns = width >= 650 ? 2 : 1;
+   MaskFields.Columns = width >= 540 ? 2 : 1;
+  }
+
   private IDisposable? _statusTick;
+
+  private void VideoSettingsExpansion_Changed(object sender, RoutedEventArgs e)
+  {
+   if (ReferenceEquals(e.OriginalSource, VideoSettingsExpander)) UpdateStatusPolling();
+  }
+
+  private void UpdateStatusPolling()
+  {
+   if (!IsLoaded || !IsVisible || !VideoSettingsExpander.IsExpanded)
+   {
+    StopStatusPolling();
+    return;
+   }
+   if (_statusTick == null) StartStatusPolling();
+  }
 
   private void StartStatusPolling()
   {
-   StopStatusPolling();
    try
    {
     _statusTick = TickHub.Register("RdpGeneralSettings.recordstatus", 5, () => _ = RefreshBackendStatusAsync());
@@ -152,7 +187,7 @@ namespace SoulLink.Controls
   {
    try
    {
-    if (BackendStatusText == null) return;
+    if (!IsVisible || !VideoSettingsExpander.IsExpanded) return;
     var s = App.Config?.Settings;
     if (s == null) return;
 
@@ -191,6 +226,7 @@ namespace SoulLink.Controls
      return;
     }
     var resp = await relay.RecordStatusAsync().ConfigureAwait(true);
+    if (!IsVisible || !VideoSettingsExpander.IsExpanded) return;
     string msg = resp?.Message ?? "";
     if (msg.Length == 0) { BackendStatusText.Text = label + "：代理无响应"; return; }
 
@@ -331,23 +367,34 @@ namespace SoulLink.Controls
     foreach (var acc in accounts)
     {
      var row = new Grid { MinHeight = 26 };
-     row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-     row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto, SharedSizeGroup = "RecordOption" });
-     row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto, SharedSizeGroup = "RemoteOption" });
+     row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto, MaxWidth = 128 });
+     row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+     row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
      string label = string.IsNullOrWhiteSpace(acc.DisplayName) ? acc.UserName : acc.DisplayName + "（" + acc.UserName + "）";
      row.Children.Add(new TextBlock
      {
-      Text = label,
-      Style = (Style)FindResource("Caption"),
+      Text = string.IsNullOrWhiteSpace(acc.DisplayName) ? acc.UserName : acc.DisplayName,
+      Style = (Style)FindResource("BaseText"),
+      FontWeight = FontWeights.SemiBold,
       VerticalAlignment = VerticalAlignment.Center,
       TextTrimming = TextTrimming.CharacterEllipsis,
+      Margin = new Thickness(0, 0, 10, 0),
       ToolTip = label
      });
-     AddAccountOption(row, 1, acc.Id, label + " · 屏幕录制",
+     AddAccountOption(row, 1, acc.Id, label, "屏幕录制", "在此账号的 RDP 会话内循环录制画面。",
         settings.RecordAccountIds.Contains(acc.Id), RecordAccount_Changed);
-     AddAccountOption(row, 2, acc.Id, label + " · 网页远控",
+     AddAccountOption(row, 2, acc.Id, label, "网页远控", "允许查看和操作此账号的画面。有人观看时才启动直播。",
         settings.IsRemoteControlEnabledFor(acc.Id), RemoteControl_Changed);
-     CaptureAccountPanel.Children.Add(row);
+     var tile = new Border
+     {
+      Style = (Style)FindResource("DesktopCard"),
+      Padding = new Thickness(9, 4, 6, 4),
+      Margin = new Thickness(4, 0, 4, 6),
+      BorderThickness = new Thickness(0),
+      Child = row
+     };
+     tile.SetResourceReference(Border.BackgroundProperty, "GlassControlFill");
+     CaptureAccountPanel.Children.Add(tile);
     }
 
     // ★ 顺手清理历史配置里可能残留的主账号勾选（旧版本允许勾选它）
@@ -367,18 +414,21 @@ namespace SoulLink.Controls
    catch (Exception ex) { App.AppendErrorLog("LoadRecordSettings", ex); }
   }
 
-  private void AddAccountOption(Grid row, int column, string id, string name, bool isChecked, RoutedEventHandler changed)
+  private void AddAccountOption(Grid row, int column, string id, string accountName, string label, string help,
+    bool isChecked, RoutedEventHandler changed)
   {
    var option = new CheckBox
    {
     Style = (Style)FindResource("GlassCheckBox"),
+    Content = label,
     IsChecked = isChecked,
     Tag = id,
-    ToolTip = name,
-    HorizontalAlignment = HorizontalAlignment.Center,
+    ToolTip = help,
+    Margin = new Thickness(0, 0, 10, 0),
     VerticalAlignment = VerticalAlignment.Center
    };
-   AutomationProperties.SetName(option, name);
+   AutomationProperties.SetName(option, accountName + " · " + label);
+   AutomationProperties.SetHelpText(option, help);
    option.Checked += changed;
    option.Unchecked += changed;
    Grid.SetColumn(option, column);
@@ -618,7 +668,7 @@ namespace SoulLink.Controls
 
   private void ProtectLocalPointer_Click(object sender, RoutedEventArgs e)
   {
-   if (_loading || !ExperimentalModule.Enabled) return;
+   if (_loading) return;
    App.Config.Settings.RdpProtectLocalPointer = ProtectLocalPointerCheck.IsChecked == true;
    ConfigStore.Save(App.Config);
    ShowSaved();

@@ -46,6 +46,7 @@ namespace SoulLink.Services
     public static class AccountScope
     {
         public static bool Allows(string name,SoulLink.Models.AppConfig cfg)=>true;
+        internal static bool IsPrimaryUser(SoulLink.Models.Account account, SoulLink.Models.AppConfig cfg) => false;
         // 产品实现：Services/AccountScope.cs:23 – 返回参与自动化的账号列表
         public static List<SoulLink.Models.Account> Accounts(SoulLink.Models.AppConfig? cfg = null)
             => (cfg ?? App.Config).Accounts ?? new List<SoulLink.Models.Account>();

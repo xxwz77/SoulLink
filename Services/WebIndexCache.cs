@@ -51,7 +51,10 @@ internal sealed class WebIndexCache(string path, string embedded) : IDisposable
                 try
                 {
                     string candidate = File.ReadAllText(path, Encoding.UTF8);
-                    if (candidate.Length > 100 && candidate.Contains("/* DESKTOP_PLUGIN_SCRIPT */", StringComparison.Ordinal))
+                    // A stale sidecar from an older installation must not mask the current shell.
+                    const string layout = "<meta name=\"soullink-layout\" content=\"glass-4\">";
+                    if (candidate.Length > 100 && candidate.Contains("/* DESKTOP_PLUGIN_SCRIPT */", StringComparison.Ordinal)
+                        && (!embedded.Contains(layout, StringComparison.Ordinal) || candidate.Contains(layout, StringComparison.Ordinal)))
                         shell = candidate;
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { readable = false; }

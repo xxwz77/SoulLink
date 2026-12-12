@@ -43,6 +43,7 @@ internal sealed class RdpRemoteMaskLease(IRdpRemoteMaskRole role, Func<FileStrea
         internal volatile Status State = Status.Waiting;
         internal volatile Marker? Marker;
         internal volatile string? Failure;
+        internal bool Retryable;
         internal long VisibleUntil;
         internal volatile bool PendingPaint;
         internal int RepaintState;
@@ -77,6 +78,7 @@ internal sealed class RdpRemoteMaskLease(IRdpRemoteMaskRole role, Func<FileStrea
 
     private Lease? _lease;
     private Lease? _retiring;
+    private readonly RdpRemoteMaskRetry _retry = new();
     private long? _bindingDeadline;
 
     internal void ObserveReady(bool hasGraphics) => role.ObserveReady(hasGraphics);
@@ -153,6 +155,15 @@ internal sealed class RdpRemoteMaskLease(IRdpRemoteMaskRole role, Func<FileStrea
             Stop();
             _retiring = null;
         }
+        else if (_lease is { ConfirmPresentation: true, Work.IsCompletedSuccessfully: true, Retryable: true } failed &&
+            _retry.TryRestart(Environment.TickCount64, failed.IsHidden()))
+        {
+            // Re-enter the full TryBind/authorization sequence. Never reuse a
+            // stale peer or launch a second helper before the first is gone.
+            confirmedRemoval = failed.Removal;
+            _lease = null;
+            failed.Stop.Dispose();
+        }
         if (_lease is null)
         {
             preparePresentation?.Invoke();
@@ -166,11 +177,13 @@ internal sealed class RdpRemoteMaskLease(IRdpRemoteMaskRole role, Func<FileStrea
         if (Environment.TickCount64 >= Volatile.Read(ref _lease.VisibleUntil))
             return _lease.PendingPaint ? Status.Waiting : Status.Unavailable;
         marker = _lease.Marker;
+        if (marker != null) _retry.ObserveVisible(Environment.TickCount64);
         return marker is null ? Status.Unavailable : Status.Visible;
     }
 
     internal void Stop()
     {
+        _retry.Reset();
         if (_lease is not { } lease) return;
         _lease = null;
         _retiring = lease;
@@ -214,11 +227,12 @@ internal sealed class RdpRemoteMaskLease(IRdpRemoteMaskRole role, Func<FileStrea
         var token = lease.Stop.Token;
         string userName = role.User;
         string stage = "核对目标 RDP 会话";
-        void ReportFailure(string reason)
+        void ReportFailure(string reason, bool retryable = false)
         {
             if (!token.IsCancellationRequested)
             {
                 lease.Failure = reason;
+                lease.Retryable = retryable;
                 ApplicationLog.Write("RDP", $"远端遮罩不可用 · 会话 {lease.SessionId} · {stage} · {reason}", userName);
             }
         }
@@ -310,7 +324,7 @@ internal sealed class RdpRemoteMaskLease(IRdpRemoteMaskRole role, Func<FileStrea
                         Authorized, deadline.Token).ConfigureAwait(false);
                     if (child == 0)
                     {
-                        ReportFailure("角色代理未确认遮罩助手已启动。");
+                        ReportFailure("角色代理未确认遮罩助手已启动。", retryable: true);
                         return true;
                     }
                 }
@@ -411,7 +425,7 @@ internal sealed class RdpRemoteMaskLease(IRdpRemoteMaskRole role, Func<FileStrea
                 await pipe.WriteAsync(show, deadline.Token).ConfigureAwait(false);
                 if (await pipe.ReadAsync(response, deadline.Token).ConfigureAwait(false) != 1)
                 {
-                    ReportFailure("遮罩助手已关闭管道");
+                    ReportFailure("遮罩助手已关闭管道", retryable: true);
                     break;
                 }
 
@@ -422,7 +436,7 @@ internal sealed class RdpRemoteMaskLease(IRdpRemoteMaskRole role, Func<FileStrea
                     if (firstPendingAt == 0) firstPendingAt = renewStarted;
                     if (Environment.TickCount64 - firstPendingAt >= RdpMaskAppearance.PendingPaintLimitMilliseconds)
                     {
-                        ReportFailure("远端助手未能在时限内确认绘制");
+                        ReportFailure("远端助手未能在时限内确认绘制", retryable: true);
                         break;
                     }
                     await Task.Delay(TimeSpan.FromMilliseconds(250), token).ConfigureAwait(false);
@@ -467,7 +481,7 @@ internal sealed class RdpRemoteMaskLease(IRdpRemoteMaskRole role, Func<FileStrea
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (OperationCanceledException) { ReportFailure("等待超时"); }
+        catch (OperationCanceledException) { ReportFailure("等待超时", retryable: true); }
         catch (Win32Exception ex) { ReportFailure($"Windows 错误 {ex.NativeErrorCode}"); }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException
             or System.Security.SecurityException or ArgumentException or COMException or IdentityNotMappedException
@@ -475,7 +489,7 @@ internal sealed class RdpRemoteMaskLease(IRdpRemoteMaskRole role, Func<FileStrea
         {
             ReportFailure(ex is UnauthorizedAccessException && stage == "准备内置遮罩助手"
                 ? "遮罩助手的引擎目录缺失或未通过保护校验，请修复引擎组件。"
-                : stage + "失败（" + ex.GetType().Name + "）。");
+                : stage + "失败（" + ex.GetType().Name + "）。", retryable: ex is IOException && pipe != null);
         }
         finally
         {

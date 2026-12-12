@@ -45,6 +45,9 @@ namespace SoulLink.Services
 
         public static bool Enabled => App.Config.Settings.ManualAgentMode;
 
+        private static bool UsesManualDelivery(Account account)
+            => AccountScope.UsesLocalDelivery(account) && !AccountScope.IsPrimaryUser(account);
+
         /// <summary>当前正在等待手动代理的会话号。</summary>
         public static List<int> WaitingSessions()
         {
@@ -91,7 +94,7 @@ namespace SoulLink.Services
             if (!Enabled || Interlocked.CompareExchange(ref _scanning, 1, 0) != 0) return started;
             try
             {
-                var localAccounts = AccountScope.Accounts().Where(AccountScope.UsesLocalDelivery).ToArray();
+                var localAccounts = AccountScope.Accounts().Where(UsesManualDelivery).ToArray();
                 if (localAccounts.Length == 0) return started;
                 List<SessionInfo> sessions;
                 try { sessions = await SessionService.QueryAsync().ConfigureAwait(false); }
@@ -115,7 +118,7 @@ namespace SoulLink.Services
         private static bool StartWaiting(int sessionId, string userName, string? accountId)
         {
             if (!Enabled || sessionId <= 0) return false;
-            var matches = AccountScope.Accounts().Where(account => AccountScope.UsesLocalDelivery(account) &&
+            var matches = AccountScope.Accounts().Where(account => UsesManualDelivery(account) &&
                 (accountId == null || account.Id == accountId) &&
                 string.Equals(account.UserName, userName, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
             if (matches.Length != 1) return false;
@@ -126,7 +129,7 @@ namespace SoulLink.Services
             long revision = LocalDeliveryRevision;
             bool StillSelected() => revision == LocalDeliveryRevision && Enabled &&
                 App.Config.Accounts.Contains(account) && AccountScope.IsAllowed(account) &&
-                AccountScope.UsesLocalDelivery(account) &&
+                UsesManualDelivery(account) &&
                 (account.SessionId <= 0 || account.SessionId == sessionId) &&
                 RdpSessionOperation.Inspect(sessionId) == login;
 
@@ -134,7 +137,7 @@ namespace SoulLink.Services
             RelayClient? stale = null;
             lock (Gate)
             {
-                if (!Enabled || !AccountScope.UsesLocalDelivery(account)) return false;
+                if (!Enabled || !UsesManualDelivery(account)) return false;
                 if (Waiting.TryGetValue(sessionId, out var existing))
                 {
                     if (!Connected.Contains(existing) || existing.IsDeliveryCommandAvailable()) return false;
@@ -165,7 +168,7 @@ namespace SoulLink.Services
                     if (!StillSelected()) return;
                     lock (Gate)
                     {
-                        if (revision != LocalDeliveryRevision || !Enabled || !AccountScope.UsesLocalDelivery(account) ||
+                        if (revision != LocalDeliveryRevision || !Enabled || !UsesManualDelivery(account) ||
                             !Waiting.TryGetValue(sessionId, out var current) || !ReferenceEquals(current, relay) ||
                             !RelayClient.TryRegister(sessionId, relay)) return;
                         Connected.Add(relay);

@@ -43,7 +43,8 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
     public RdpSessionOperation.Session? WindowsReconnectLogin=>Volatile.Read(ref _windowsReconnectLogin);
 
     internal NativeDeferredFrameConnection(ContentControl mount,NativePeerProof proof,DevRdpRasterSize raster,
-        IDevEnduranceSession native,EnduranceFrame first,NativeTabConnectTiming? connectTiming=null,bool readOnlyGfx=false)
+        IDevEnduranceSession native,EnduranceFrame first,NativeTabConnectTiming? connectTiming=null,bool readOnlyGfx=false,
+        bool cpuGfx=false)
     {
         mount.Dispatcher.VerifyAccess();
         if(!first.IsBounded || first.Width!=raster.Width || first.Height!=raster.Height || first.Attempt!=native.Attempt)
@@ -62,15 +63,17 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
             _copySample?.FirstNativePacket(first.SourceOffset);
         }
         _readOnlyGfx=readOnlyGfx;
-        _leasePresentation=readOnlyGfx || exactA3 && Environment.GetEnvironmentVariable("SOULLINK_RDP_LEASE_PRESENT")=="1";
+        // Reuse the bounded decoder lease for CPU bitmaps. The presenter falls back to
+        // staging on a rejected layout or a failed WPF blit without losing the front image.
+        _leasePresentation=readOnlyGfx || Environment.GetEnvironmentVariable("SOULLINK_RDP_LEASE_PRESENT")!="0";
         _connectTiming=connectTiming;
         var image=new Image();
         int retainedGfxPaints=0;
-        _viewport=new(image,readOnlyGfx);
+        _viewport=new(image,readOnlyGfx){IsCpuGfx=cpuGfx};
         _presenter=new(image,(bitmap,rect,bytes,stride)=>WriteBitmap(bitmap,rect,bytes,stride,0),
             connectTiming,ObserveCommitted,WriteBitmap,
             _copySample==null?null:_copySample.StageFallback,_copySample==null?null:_copySample.QueueReplacement,
-            _copySample==null?null:_copySample.CheckPixels);
+            _copySample==null?null:_copySample.CheckPixels){WriteMappedPixels=WriteMappedBitmap};
         void ObserveCommitted(long revision,int width,int height,int stride,ReadOnlySpan<byte> pixels)
         {
             _visualTiming?.Committed(revision,width,height,stride,pixels);
@@ -81,12 +84,25 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
             try
             {
                 bitmap.WritePixels(rect,bytes,stride,offset);
-                _copySample?.WpfWrite();
-                if(readOnlyGfx && retainedGfxPaints<2)
-                    ApplicationLog.Write("rdp-native-startup",
-                        $"gfx_retained attempt={native.Attempt.Id:N} stage=wpf-painted count={++retainedGfxPaints}");
+                OnWritten();
             }
             finally { _presentation!.ObserveBlitAttempt(); }
+        }
+        void WriteMappedBitmap(System.Windows.Media.Imaging.WriteableBitmap bitmap,Int32Rect rect,nint pixels,int count,int stride)
+        {
+            try
+            {
+                bitmap.WritePixels(rect,pixels,count,stride,0,0);
+                OnWritten();
+            }
+            finally { _presentation!.ObserveBlitAttempt(); }
+        }
+        void OnWritten()
+        {
+            _copySample?.WpfWrite();
+            if((readOnlyGfx || cpuGfx) && retainedGfxPaints<2)
+                ApplicationLog.Write("rdp-native-startup",
+                    $"gfx_retained attempt={native.Attempt.Id:N} stage=wpf-painted count={++retainedGfxPaints}");
         }
         if(native is IExactWindowsSessionHint windows)
         {
@@ -111,7 +127,8 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
             if(!plan.Manual)_interaction?.Relock();
             _presenter.SetForegroundFrozen(_view,plan.Freeze);
             _presenter.SetPresentationVisible(_view,plan.Draw || plan.CaptureMask);
-            _presenter.SetBitmapCoalescing(_view,plan.CoalesceBitmaps && !readOnlyGfx);
+            // GFX buffers already represent completed frames. BitmapSweep only applies to rectangle updates.
+            _presenter.SetBitmapCoalescing(_view,plan.CoalesceBitmaps && !readOnlyGfx && !cpuGfx);
             image.Visibility=plan.Draw || !plan.ConcealUnconfirmedMask && plan.Freeze && _presenter.VisibleRevision(_view)>0
                 ?Visibility.Visible:Visibility.Hidden;
             image.IsHitTestVisible=plan.Manual && !readOnlyGfx;
@@ -166,8 +183,8 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
     {
         if(frame.Attempt!=_native.Attempt || NegotiatedSize is not {} raster ||
             frame.Width!=raster.Width || frame.Height!=raster.Height ||
-            !frame.IsBounded || frame.BorrowPixels() is not {} full)return false;
-        var pixels=full.AsSpan(frame.SourceOffset);
+            !frame.IsBounded)return false;
+        var pixels=frame.Packet[frame.SourceOffset..];
         _visualTiming?.Received(frame.Revision,frame.Width,frame.Height,frame.Width*4,pixels);
         if(_leasePresentation && _presenter.PostLeased(_view,frame))
         {
@@ -228,21 +245,24 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
                     {
                         lastOutputSample=tick;
                         var output=next.Output;
+                        var paint=_presenter.ReadPaintCounts();
                         InputTrace.Write("NATIVE_RDP_OUTPUT_SAMPLE",FormattableString.Invariant(
-                            $"attempt={_native.Attempt.Id:N} tick={tick} tick_hz={TimeProvider.System.TimestampFrequency} visible={plan.Visible} remote={requestedRemotePause} state={output?.State} commands={output?.Commands} bitmap_pdus={output?.BitmapUpdates} accepted_pdus={acceptedSamplePdus} published_frames={publishedSampleFrames}"));
+                            $"attempt={_native.Attempt.Id:N} tick={tick} tick_hz={TimeProvider.System.TimestampFrequency} visible={plan.Visible} remote={requestedRemotePause} state={output?.State} commands={output?.Commands} bitmap_pdus={output?.BitmapUpdates} accepted_pdus={acceptedSamplePdus} published_frames={publishedSampleFrames} wpf_commits={paint.Commits} bitmap_held={paint.Held} prior_promotions={paint.Promoted} quiet_flushes={paint.Quiet}"));
                     }
                 }
                 if(next.Kind==EndurancePollKind.Ended)
                 {
-                    if(_readOnlyGfx)ApplicationLog.Write("rdp-native-startup",
-                        $"gfx_retained attempt={_native.Attempt.Id:N} stage=poll-ended native=0x{next.Stop:X}");
+                    ApplicationLog.Write("rdp-native-startup",
+                        $"画面接收结束 · {(_readOnlyGfx || _viewport.IsCpuGfx ? "CPU GFX" : "CPU 位图")}，{(plan.Visible ? "显示中" : "未渲染")}。"
+                        + $"attempt={_native.Attempt.Id:N} stage=poll-ended native=0x{next.Stop:X} pdus={next.AcceptedPdus}");
                     return next.Stop is 6
 #if NATIVE_RDP_CONNECTION_WORKER
                         or NativeRdpWorkerBitmap.WorkerPollFailed
 #endif
                         ? NativeTabDisconnect.TransportLost : NativeTabDisconnect.Ended;
                 }
-                _presentation.Accept(next,Post);
+                if (_presentation.Accept(next, Post) && !_mount.Dispatcher.HasShutdownStarted)
+                    _ = _mount.Dispatcher.InvokeAsync(_presentation.SettleForegroundFreeze, DispatcherPriority.Background);
                 _copySample?.ReportIfDue();
                 _timing?.FlushIfDue();
                 _visualTiming?.Publish();
@@ -250,7 +270,12 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
             return NativeTabDisconnect.Ended;
         }
         catch(OperationCanceledException){return NativeTabDisconnect.Ended;}
-        catch(Exception){return NativeTabDisconnect.Unknown;}
+        catch(Exception error)
+        {
+            ApplicationLog.Write("rdp-native-startup",
+                $"画面接收发生异常，已停止当前接收任务。attempt={_native.Attempt.Id:N} error={error.GetType().Name} code=0x{error.HResult:X8}");
+            return NativeTabDisconnect.Unknown;
+        }
         finally
         {
             Volatile.Write(ref _windowsOwner,null);
@@ -289,6 +314,8 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
         // Keep the first verified login for comparison after the stream ends.
         Interlocked.CompareExchange(ref _windowsReconnectLogin,owner.Windows,null);
         Volatile.Write(ref _windowsOwner,owner);
+        // RemoteAllowed also checks the connected decoder's negotiated capabilities.
+        // Legacy software GFX reports none and therefore stays local-only.
         _presentation.SetVerifiedRemoteOwner(true);
     }
 

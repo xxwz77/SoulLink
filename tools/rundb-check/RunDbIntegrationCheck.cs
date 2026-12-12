@@ -108,6 +108,7 @@ public static class RunDbIntegrationCheck
             if (mode == "coop-gains") return CoopGains();
             if (mode == "data-center-load") return DataCenterLoad.RunAsync(args.Length > 1 ? int.Parse(args[1]) : 960).GetAwaiter().GetResult();
             if (mode == "log-hotspot") return DataCenterLoad.RunLogHotspotAsync(int.Parse(args[1])).GetAwaiter().GetResult();
+            if (mode == "picked-items") return PickedItemsBenchmark.RunAsync().GetAwaiter().GetResult();
             if (mode == "mora-hotspot") return DataCenterLoad.RunMoraHotspotAsync(int.Parse(args[1]), false).GetAwaiter().GetResult();
             if (mode == "inventory-hotspot") return DataCenterLoad.RunInventoryHotspotAsync().GetAwaiter().GetResult();
             if (mode == "data-revisions") return DataCenterLoad.RunMoraHotspotAsync(4, true).GetAwaiter().GetResult();
@@ -275,6 +276,16 @@ public static class RunDbIntegrationCheck
             File.AppendAllText(original, "行\n");
             Tick();
             Check(TailContains("第二行", last: true), "live append completes the same line");
+
+            File.AppendAllText(original, "[01:01:03.400] [DBG] TaskControl\n");
+            Tick();
+            File.AppendAllText(original, "first body\nsecond body\n[01:01:04] [WARNING] header\nwarn body\n[01:01:05] next\nplain body\n");
+            Tick();
+            var levels = Snapshot().Tail.TakeLast(7).ToArray();
+            Check(levels.Select(line => line.DisplayLevel).SequenceEqual(new[] { "DBG", "DBG", "DBG", "WARNING", "WARNING", "", "" }),
+                "display level follows the header across chunks and resets on an untagged timestamp");
+            Check(levels[1].Level == "" && levels[1].Original == "first body" && levels[4].Level == "",
+                "continuation display does not rewrite trigger level or raw log");
 
             RunRecordStore.FlushAsync().GetAwaiter().GetResult();
             var history = RunRecordStore.QueryRunsAsync(user, 7).GetAwaiter().GetResult();

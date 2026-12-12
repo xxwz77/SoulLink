@@ -4,6 +4,9 @@ using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
+using System.Windows.Controls;
 using SoulLink.Services;
 
 namespace SoulLink.Views;
@@ -15,10 +18,12 @@ public partial class SettingsPage
     private bool _remoteBusy;
     private bool _remoteSettingsActive;
     private bool _remoteApprovalNotice;
+    private FrameworkElement? _remoteStatusForm;
+    private bool _remoteStatusError;
     private string? _remoteComputerAliasError;
     private RemoteReviewReceipt? _remoteReviewReceipt;
     private RemoteLink.RegistrationReceipt? _remoteRegistration;
-    private IDisposable? _remoteReviewTicker;
+    private readonly DesktopPageRefresh _remoteReviewTicker = new("RemoteAccountReview", 5);
     private CancellationTokenSource? _remoteReviewRequest;
 
     private void LoadRemoteSettings()
@@ -41,7 +46,13 @@ public partial class SettingsPage
     {
         if (RemoteLoginButton == null || RemoteRegisterButton == null || RemoteAccountStatus == null) return;
         bool endpointEdited = ReferenceEquals(sender, RemoteEndpointBox);
-        if (ReferenceEquals(sender, RemoteUserBox)) ClearRemoteRegistration();
+        if (ReferenceEquals(sender, RemoteUserBox))
+        {
+            ClearRemoteFormStatus(RemoteRegistrationPanel, includeSuccess: true);
+            ClearRemoteRegistration();
+        }
+        else if (ReferenceEquals(sender, RemotePasswordBox))
+            ClearRemoteFormStatus(RemoteRegistrationPanel);
         if (!endpointEdited || (_remoteReviewReceipt is { } receipt && !IsRemoteEndpoint(receipt.Endpoint)))
         {
             bool hadApprovalNotice = _remoteApprovalNotice;
@@ -79,15 +90,7 @@ public partial class SettingsPage
         bool canRegister = !_remoteBusy && !state.SignedIn && _testedRemoteEndpoint != null;
         RemoteRegisterButton.IsEnabled = canRegister;
         UpdateRemotePasswordReset(canRegister);
-        if (RemoteRegistrationPanel != null)
-        {
-            RemoteEmailBox.IsReadOnly = _remoteBusy;
-            RemoteCodeBox.IsReadOnly = _remoteBusy;
-            RemoteSendCodeButton.IsEnabled = canRegister && !string.IsNullOrWhiteSpace(RemoteUserBox.Text) &&
-                !string.IsNullOrWhiteSpace(RemoteEmailBox.Text);
-            RemoteSubmitRegistrationButton.IsEnabled = canSubmit && _remoteRegistration != null &&
-                RemoteCodeBox.Text.Length == 6;
-        }
+        UpdateRemoteRegistration(canRegister);
         RemoteReviewButton.Visibility = _remoteReviewReceipt != null ? Visibility.Visible : Visibility.Collapsed;
         RemoteReviewButton.IsEnabled = !_remoteBusy && _remoteReviewRequest == null;
         RemoteUserBox.IsReadOnly = _remoteBusy;
@@ -168,15 +171,50 @@ public partial class SettingsPage
             SetRemoteStatus("");
         }
         RemoteRegistrationPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
-        if (open) RemoteEmailBox.Focus();
-        else ClearRemoteRegistration();
+        if (!open)
+        {
+            ClearRemoteFormStatus(RemoteRegistrationPanel, includeSuccess: true);
+            ClearRemoteRegistration();
+        }
         UpdateRemoteSettings();
+        if (!open) return;
+        if (RemoteAccountInput.UsernameError(RemoteUserBox.Text) != null) RemoteUserBox.Focus();
+        else if (RemoteAccountInput.PasswordError(RemotePasswordBox.Password) != null) RemotePasswordBox.Focus();
+        else RemoteEmailBox.Focus();
+    }
+
+    private void UpdateRemoteRegistration(bool available)
+    {
+        if (RemoteSubmitRegistrationButton == null) return;
+        bool open = RemoteRegistrationPanel.Visibility == Visibility.Visible;
+        string username = RemoteUserBox.Text;
+        string password = RemotePasswordBox.Password;
+        string email = RemoteEmailBox.Text;
+        string code = RemoteCodeBox.Text;
+        string? userError = open ? RemoteAccountInput.UsernameError(username) : null;
+        string? passwordError = open ? RemoteAccountInput.PasswordError(password) : null;
+        string? emailError = open ? RemoteAccountInput.EmailError(email) : null;
+        string? codeError = open ? RemoteAccountInput.CodeError(code) : null;
+        SetRemoteFieldFeedback(RemoteRegistrationUsernameFeedback, RemoteUserBox, userError, username.Length > 0,
+            open ? RemoteAccountInput.UsernameHint : null);
+        SetRemoteFieldFeedback(RemoteRegistrationPasswordFeedback, RemotePasswordBox, passwordError, password.Length > 0,
+            open ? RemoteAccountInput.PasswordHint : null);
+        SetRemoteFieldFeedback(RemoteRegistrationEmailFeedback, RemoteEmailBox, emailError, email.Length > 0);
+        SetRemoteFieldFeedback(RemoteRegistrationCodeFeedback, RemoteCodeBox, codeError, code.Length > 0,
+            open ? (_remoteRegistration == null ? RemoteAccountInput.RequestCodeHint : RemoteAccountInput.CodeHint) : null);
+        RemoteEmailBox.IsReadOnly = _remoteBusy;
+        RemoteCodeBox.IsReadOnly = _remoteBusy;
+        RemoteSendCodeButton.IsEnabled = open && available && userError == null && emailError == null;
+        RemoteSubmitRegistrationButton.IsEnabled = RemoteSendCodeButton.IsEnabled &&
+            _remoteRegistration != null && passwordError == null && codeError == null;
     }
 
     private void RemoteRegistrationInput_Changed(object sender, RoutedEventArgs e)
     {
-        if (ReferenceEquals(sender, RemoteEmailBox)) ClearRemoteRegistration();
-        if (RemoteRegistrationPanel != null) UpdateRemoteSettings();
+        bool emailEdited = ReferenceEquals(sender, RemoteEmailBox);
+        ClearRemoteFormStatus(RemoteRegistrationPanel, includeSuccess: emailEdited);
+        if (emailEdited) ClearRemoteRegistration();
+        UpdateRemoteRegistration(!_remoteBusy && _testedRemoteEndpoint != null && !RemoteLink.State.SignedIn);
     }
 
     private void ClearRemoteRegistration()
@@ -187,21 +225,24 @@ public partial class SettingsPage
 
     private async void RemoteSendCode_Click(object sender, RoutedEventArgs e)
     {
-        if (_remoteBusy || _testedRemoteEndpoint is not { } endpoint) return;
+        if (!RemoteSendCodeButton.IsEnabled || _testedRemoteEndpoint is not { } endpoint) return;
+        bool sent = false;
         await RunRemoteActionAsync("正在发送邮箱验证码…", async () =>
         {
             var receipt = await RemoteLink.SendRegistrationCodeAsync(endpoint, RemoteUserBox.Text.Trim(),
                 RemoteEmailBox.Text.Trim());
             RemoteCodeBox.Clear();
             _remoteRegistration = receipt;
-            SetRemoteStatus("验证码已发送，10 分钟内有效。", successful: true);
-        });
-        if (_remoteRegistration != null) RemoteCodeBox.Focus();
+            sent = true;
+            SetRemoteStatus("验证码已发送，10 分钟内有效。", successful: true, form: RemoteRegistrationPanel);
+        }, RemoteRegistrationPanel);
+        if (sent) RemoteCodeBox.Focus();
     }
 
     private async void RemoteSubmitRegistration_Click(object sender, RoutedEventArgs e)
     {
-        if (_remoteBusy || _testedRemoteEndpoint is not { } endpoint || _remoteRegistration is not { } receipt)
+        if (!RemoteSubmitRegistrationButton.IsEnabled || _testedRemoteEndpoint is not { } endpoint ||
+            _remoteRegistration is not { } receipt)
             return;
         string user = RemoteUserBox.Text.Trim();
         string password = RemotePasswordBox.Password;
@@ -211,14 +252,15 @@ public partial class SettingsPage
             var result = await RemoteLink.RegisterAsync(endpoint, user, password, code, receipt);
             if (!result.Ok)
             {
-                SetRemoteStatus(result.Error ?? "注册失败。", error: true);
+                SetRemoteStatus(result.Error ?? "注册失败。", error: true, form: RemoteRegistrationPanel);
                 return;
             }
             ClearRemoteRegistration();
             RemoteEmailBox.Clear();
             RemoteRegistrationPanel.Visibility = Visibility.Collapsed;
             SetRemoteStatus("注册成功，已开通 VIP 和串流远控。现在可以登录。", successful: true);
-        });
+        }, RemoteRegistrationPanel);
+        if (RemoteRegistrationPanel.Visibility != Visibility.Visible) RemoteLoginButton.Focus();
     }
 
     private async void RemoteLogin_Click(object sender, RoutedEventArgs e)
@@ -280,20 +322,24 @@ public partial class SettingsPage
     }
 
     private void SyncRemoteReviewPolling(bool refreshNow = false)
+        => SetReviewDisplay(DesktopPageRefresh.For(Window.GetWindow(this)), refreshNow);
+
+    internal void SetReviewDisplay(DesktopDisplay display, bool refreshNow = false)
     {
-        if (!_remoteSettingsActive || !RemoteServerPanel.IsVisible || _remoteBusy || _remoteReviewReceipt == null)
+        if (display == DesktopDisplay.Hidden || !_remoteSettingsActive || !RemoteServerPanel.IsVisible ||
+            _remoteBusy || _remoteReviewReceipt == null)
         {
             StopRemoteReviewPolling();
             return;
         }
-        _remoteReviewTicker ??= TickHub.Register("RemoteAccountReview", 5, () => _ = RefreshRemoteReviewAsync());
-        if (refreshNow) _ = RefreshRemoteReviewAsync();
+        if (_remoteReviewTicker.Update(display, RefreshReviewDisplay) || refreshNow) RefreshReviewDisplay();
     }
+
+    private void RefreshReviewDisplay() => _ = RefreshRemoteReviewAsync();
 
     private void StopRemoteReviewPolling()
     {
-        _remoteReviewTicker?.Dispose();
-        _remoteReviewTicker = null;
+        _remoteReviewTicker.Update(DesktopDisplay.Hidden, RefreshReviewDisplay);
         var request = _remoteReviewRequest;
         _remoteReviewRequest = null;
         request?.Cancel();
@@ -368,16 +414,16 @@ public partial class SettingsPage
         new RemoteDevicesWindow { Owner = Window.GetWindow(this) }.ShowDialog();
     }
 
-    private async Task RunRemoteActionAsync(string pending, Func<Task> action)
+    private async Task RunRemoteActionAsync(string pending, Func<Task> action, FrameworkElement? form = null)
     {
         _remoteBusy = true;
         StopRemoteReviewPolling();
-        SetRemoteStatus(pending);
+        SetRemoteStatus(pending, form: form);
         UpdateRemoteSettings();
         try { await action(); }
-        catch (OperationCanceledException) { SetRemoteStatus("连接超时，请重试。", error: true); }
-        catch (HttpRequestException) { SetRemoteStatus("无法连接远程服务，请检查地址和网络。", error: true); }
-        catch (Exception error) { SetRemoteStatus(error.Message, error: true); }
+        catch (OperationCanceledException) { SetRemoteStatus("连接超时，请重试。", error: true, form: form); }
+        catch (HttpRequestException) { SetRemoteStatus("无法连接远程服务，请检查地址和网络。", error: true, form: form); }
+        catch (Exception error) { SetRemoteStatus(error.Message, error: true, form: form); }
         finally
         {
             _remoteBusy = false;
@@ -386,10 +432,33 @@ public partial class SettingsPage
         }
     }
 
-    private void SetRemoteStatus(string text, bool successful = false, bool error = false, bool approval = false)
+    private void SetRemoteStatus(string text, bool successful = false, bool error = false, bool approval = false,
+        FrameworkElement? form = null)
     {
         _remoteApprovalNotice = approval;
+        _remoteStatusForm = form;
+        _remoteStatusError = error;
         RemoteAccountStatus.Text = text;
         RemoteAccountStatus.SetResourceReference(ForegroundProperty, successful ? "MintBrush" : error ? "RoseBrush" : "TextMuted");
+    }
+
+    private void ClearRemoteFormStatus(FrameworkElement? form, bool includeSuccess = false)
+    {
+        if (!_remoteBusy && form != null && _remoteStatusForm == form && (includeSuccess || _remoteStatusError))
+            SetRemoteStatus("");
+    }
+
+    private static void SetRemoteFieldFeedback(TextBlock feedback, Control input, string? error, bool entered,
+        string? hint = null)
+    {
+        bool showError = entered && error != null;
+        string text = (showError ? error : hint) ?? "";
+        feedback.SetResourceReference(ForegroundProperty, showError ? "RoseBrush" : "TextMuted");
+        if (feedback.Text == text) return;
+        feedback.Text = text;
+        feedback.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        AutomationProperties.SetHelpText(input, text);
+        if (feedback.IsVisible && AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
+            UIElementAutomationPeer.CreatePeerForElement(feedback)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
     }
 }

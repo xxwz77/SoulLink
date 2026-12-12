@@ -70,6 +70,7 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
         private NativeRdpWorkerRaster? _section;
         private NativeRdpWorkerInputWake? _wake;
         private NativePeerProof _proof;
+        private bool _tryCpuGfx;
         private int _used;
 #if NATIVE_A3_RETAINED_GPU
         private NativeGpuTabConnection? _gpu;
@@ -87,28 +88,42 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
             int adapterHigh=0;
 #if NATIVE_A3_RETAINED_GPU
             var choice=A3TabGraphicsDiagnostic.ReadRetainedGpu(approval,graphics.Device,graphics.Codec);
-            bool requiresGpu=approval.PermitUnattended && A3TabGraphicsDiagnostic.HasSavedGpuPreference(approval.Target,graphics.Device);
+            bool requiresGpu=approval.PermitUnattended && A3TabGraphicsDiagnostic.RequiresSavedGpuAtStartup(approval.Target,graphics.Device);
             if(choice is {} gpu)
             {
-                _adapter=NativeGpuAdapter.Resolve(gpu);
-                if(_adapter is {} adapter)
+                bool automatic=gpu.SavedDevice==A3TabGraphicsDiagnostic.AutomaticDevice;
+                var reservation=!automatic || A3PinnedNativeBundle.HasStagedGpu(packageRoot)?NativeGpuAdapter.Reserve(gpu):null;
+                if(reservation!=null)
                 {
-                    (_gpu,_gpuSlot)=await NativeGpuTabConnection.PrepareWorkerAsync(mount,Attempt,approval.Requested,adapter,
-                        ()=>A3TabGraphicsDiagnostic.ReportRetainedGpuFault(approval.Target.AccountId,gpu),lifetime).ConfigureAwait(false);
+                    var adapter=reservation.Adapter;
+                    _adapter=adapter;
+                    try
+                    {
+                        (_gpu,_gpuSlot)=await NativeGpuTabConnection.PrepareWorkerAsync(mount,Attempt,approval.Requested,reservation,
+                            ()=>A3TabGraphicsDiagnostic.ReportRetainedGpuFault(approval.Target.AccountId,gpu),lifetime).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        reservation.Dispose();
+                        throw;
+                    }
                     graphicsParent=_gpuSlot;
                     (adapterLow,adapterHigh,offer,_offer)=(adapter.Low,adapter.High,gpu.Offer,gpu.Offer);
                 }
-                else if(requiresGpu || gpu.SavedDevice!=A3TabGraphicsDiagnostic.AutomaticDevice)
+                else if(!automatic)
                     return NativePeerOutcome.GraphicsUnavailable;
             }
             else if(requiresGpu)return NativePeerOutcome.GraphicsUnavailable;
+            // The worker rechecks target, file hash, ABI and peer before dialing.
+            _tryCpuGfx=graphicsParent==0 && graphics.Device==A3TabGraphicsDiagnostic.SoftwareDevice &&
+                A3TabGraphicsDiagnostic.SupportsSavedGpuScope(approval.Target);
 #endif
             if(!Current())return NativePeerOutcome.Rejected;
             var process=await NativeRdpWorkerProcess.StartAsync(_slot,approval.Target.Login,display,Attempt,packageRoot,lifetime).ConfigureAwait(false);
             _client=new(process);
             if(graphicsParent==0)
             {
-                _section=NativeRdpWorkerRaster.Create(approval.Requested);
+                _section=NativeRdpWorkerRaster.CreateForSession(approval.Requested);
                 sectionHandle=_section.DuplicateFor(process.ChildHandle);
                 _wake=new NativeRdpWorkerInputWake();
                 wakeHandle=_wake.DuplicateFor(process.ChildHandle);
@@ -116,7 +131,7 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
             var channel=_client.Channel;
             if(!Current())return NativePeerOutcome.Rejected;
             await channel.SendJsonAsync((byte)NativeRdpWorkerOperation.Open,
-                new NativeRdpWorkerOpen(approval,evidence,sectionHandle,wakeHandle,graphicsParent,adapterLow,adapterHigh,offer),
+                new NativeRdpWorkerOpen(approval,evidence,sectionHandle,wakeHandle,graphicsParent,adapterLow,adapterHigh,offer,_tryCpuGfx,_section?.Slots??1),
                 lifetime).ConfigureAwait(false);
             var opening=await channel.ReceiveAsync(lifetime).ConfigureAwait(false);
             if(opening?.Kind==(byte)NativeRdpWorkerOperation.Started)
@@ -154,6 +169,9 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                     NativeRdpWorkerOperation.Started).ReadJson<NativeRdpWorkerStarted>();
                 if(result.Login!=NativeLoginOutcome.Authenticated)return new(result.Login,Negotiated:result.Raster);
                 if(result.Peer!=NativePeerOutcome.Verified || result.Raster!=approval.Requested || !Fresh())return default;
+                if(result.RasterSlots is not (1 or NativeRdpWorkerRaster.BufferedSlots) ||
+                    result.RasterSlots>(_section?.Slots??1))return default;
+                if(result.CpuGfx && (!_tryCpuGfx || !result.Manual))return default;
 #if NATIVE_A3_RETAINED_GPU
                 if(_gpu is {} gpu && _adapter is {} adapter)
                 {
@@ -167,10 +185,12 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
 #endif
                 if(_section is not {} section || _wake is not {} wake || result.GpuWindow!=0 || !result.Output)return default;
                 var attempt=new EnduranceAttempt(_slot,Attempt);
+                string cpuMode=result.CpuGfx?"CPU GFX":"CPU 位图";
                 using var frameDeadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
                 frameDeadline.CancelAfter(TimeSpan.FromSeconds(12));
                 IDevEnduranceSession? native=new DevSustainSession(attempt,
-                    new NativeRdpWorkerBitmap(client,section,wake,result.Manual,result.InputWake),approval.Requested.Width,
+                    new NativeRdpWorkerBitmap(client,section,wake,result.Manual,result.InputWake,result.CpuGfx,
+                        result.RasterSlots==NativeRdpWorkerRaster.BufferedSlots),approval.Requested.Width,
                     approval.Requested.Height);
                 _section=null;
                 _wake=null;
@@ -186,7 +206,7 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                         if(poll.Kind==EndurancePollKind.Ended)
                         {
                             ApplicationLog.Write("rdp-native-startup",
-                                $"worker attempt={Attempt:N} stage=parent-cpu-first-frame-ended stop=0x{poll.Stop:X} named={(poll.NamedLogin?1:0)}");
+                                $"{cpuMode} 首帧前连接已结束，请按连接编号核对原生停止码。worker attempt={Attempt:N} stage=parent-cpu-first-frame-ended stop=0x{poll.Stop:X} named={(poll.NamedLogin?1:0)}");
                             return new(NativeLoginOutcome.CpuPicturePresentationFailed);
                         }
                         if(poll.Kind!=EndurancePollKind.NewFrame || !poll.NamedLogin || frame is not {IsBounded:true})continue;
@@ -194,9 +214,9 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                             return new(NativeLoginOutcome.SizeMismatch,Negotiated:DevRdpRasterSize.Observed(frame.Width,frame.Height));
                         if(!Fresh())return default;
                         var connection=await mount.Dispatcher.InvokeAsync(()=>new NativeDeferredFrameConnection(
-                            mount,_proof,approval.Requested,native!,frame),DispatcherPriority.Background,
+                            mount,_proof,approval.Requested,native!,frame,cpuGfx:result.CpuGfx),DispatcherPriority.Background,
                             frameDeadline.Token).Task.ConfigureAwait(false);
-                        ApplicationLog.Write("rdp-native-startup",$"worker attempt={Attempt:N} stage=parent-cpu-first-frame-ready");
+                        ApplicationLog.Write("rdp-native-startup",$"worker attempt={Attempt:N} stage=parent-cpu-first-frame-ready mode={cpuMode}");
                         native=null;
                         return Wrap(new(NativeLoginOutcome.Authenticated,connection),client);
                     }
@@ -204,7 +224,7 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                 }
                 catch (OperationCanceledException) when (frameDeadline.IsCancellationRequested && Fresh())
                 {
-                    ApplicationLog.Write("rdp-native-startup",$"worker attempt={Attempt:N} stage=parent-cpu-first-frame-timeout");
+                    ApplicationLog.Write("rdp-native-startup",$"{cpuMode} 等待首帧超过 12 秒。worker attempt={Attempt:N} stage=parent-cpu-first-frame-timeout");
                     return new(NativeLoginOutcome.CpuFirstPictureTimedOut);
                 }
                 finally{if(native!=null)await native.DisposeAsync().ConfigureAwait(false);}

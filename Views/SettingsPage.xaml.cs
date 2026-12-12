@@ -3,6 +3,7 @@ using SoulLink.Controls;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -28,10 +29,16 @@ namespace SoulLink.Views
         private bool _loading;
         private bool _draggingCardTransparency;
         private bool _cardTransparencyChanged;
+        private bool _draggingGlassFrost;
+        private bool _glassFrostChanged;
 
         public SettingsPage()
         {
             InitializeComponent();
+            // 等默认选项和三个面板都已创建，再响应鼠标、键盘和辅助功能的选择。
+            GeneralTab.Checked += SettingsSection_Checked;
+            AppearanceTab.Checked += SettingsSection_Checked;
+            NetworkTab.Checked += SettingsSection_Checked;
             CardTransparencySlider.AddHandler(Thumb.DragStartedEvent,
                 new DragStartedEventHandler((_, _) => _draggingCardTransparency = true));
             CardTransparencySlider.AddHandler(Thumb.DragCompletedEvent,
@@ -40,8 +47,24 @@ namespace SoulLink.Views
                     _draggingCardTransparency = false;
                     SaveCardTransparency();
                 }));
-            AddThemeChoices(ThemeLightChoices, DesktopPalette.Light);
-            AddThemeChoices(ThemeDarkChoices, DesktopPalette.DarkThemes);
+            GlassFrostSlider.AddHandler(Thumb.DragStartedEvent,
+                new DragStartedEventHandler((_, _) => _draggingGlassFrost = true));
+            GlassFrostSlider.AddHandler(Thumb.DragCompletedEvent,
+                new DragCompletedEventHandler((_, _) =>
+                {
+                    _draggingGlassFrost = false;
+                    SaveGlassFrost();
+                }));
+            var illustrated = DesktopPalette.Featured;
+            foreach (var palette in illustrated.Where(choice => !choice.Dark))
+                ThemeFeaturedHeaders.Children.Add(new TextBlock
+                {
+                    Text = palette.StyleName, FontSize = 13, FontWeight = FontWeights.SemiBold,
+                    Margin = new Thickness(6, 0, 0, 0)
+                });
+            // 保留同组插画的列顺序，Tab 顺序与画面一致，先浅色行再深色行。
+            AddThemeChoices(ThemeFeaturedChoices, illustrated.OrderBy(choice => choice.Dark));
+            AddThemeChoices(ThemePlainChoices, DesktopPalette.Light.Concat(DesktopPalette.DarkThemes));
             AddThemeChoices(ThemePortraitChoices, DesktopPalette.Portraits);
             LogList.ItemsSource = LogBus.Entries;
             VersionText.Text = "SoulLink v1.0 · " + (Environment.IsPrivilegedProcess ? "管理员权限" : "普通权限");
@@ -64,6 +87,8 @@ namespace SoulLink.Views
                 ThemeManager.AppearanceChanged -= RefreshAppearance;
                 _draggingCardTransparency = false;
                 SaveCardTransparency();
+                _draggingGlassFrost = false;
+                SaveGlassFrost();
             };
         }
 
@@ -290,7 +315,8 @@ namespace SoulLink.Views
             if (BgiPathList == null) return;
             BgiPathList.Children.Clear();
 
-            if (AccountScope.Accounts(App.Config).Count == 0)
+            var accounts = PrimaryBgiBinding.Rows(App.Config);
+            if (accounts.Count == 0)
             {
                 BgiPathList.Children.Add(new TextBlock
                 {
@@ -302,21 +328,22 @@ namespace SoulLink.Views
             }
 
             int unbound = 0, bound = 0;
-            foreach (var a in AccountScope.Accounts(App.Config))
+            foreach (var a in accounts)
             {
-                bool pinned = BgiPathResolver.IsPinned(a.UserName);
+                bool pinned = App.Config.Accounts.Contains(a) && BgiPathResolver.IsPinned(a.UserName);
                 if (pinned) bound++; else unbound++;
                 BgiPathList.Children.Add(BuildBgiRow(a, pinned));
             }
 
             if (BgiPathStatus != null)
-                BgiPathStatus.Text = "共 " + AccountScope.Accounts(App.Config).Count + " 个账号："
+                BgiPathStatus.Text = "共 " + accounts.Count + " 个账号，"
                     + bound + " 个已绑定（会读取日志） · " + unbound + " 个未绑定（不读取任何文件）"
                     + "。未绑定账号在日志类条件里也不会被列出。";
         }
 
         private UIElement BuildBgiRow(Account a, bool pinned)
         {
+            bool primary = AccountScope.IsPrimaryUser(a);
             var grid = new Grid { Margin = new Thickness(0, 3, 0, 3) };
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -326,7 +353,7 @@ namespace SoulLink.Views
             // 用户名 + 昵称
             var name = new TextBlock
             {
-                Text = string.IsNullOrWhiteSpace(a.DisplayName) || a.DisplayName == a.UserName
+                Text = primary ? $"主会话（{a.UserName}）" : string.IsNullOrWhiteSpace(a.DisplayName) || a.DisplayName == a.UserName
                     ? a.UserName
                     : a.DisplayName + "（" + a.UserName + "）",
                 FontSize = 11.5,
@@ -339,7 +366,7 @@ namespace SoulLink.Views
 
             // 路径框
             string saved = "";
-            try { App.Config.Settings.BgiPaths.TryGetValue(a.UserName, out saved); } catch { }
+            if (!primary || pinned) App.Config.Settings.BgiPaths.TryGetValue(a.UserName, out saved);
             // ★ 未绑定但配置里还残留旧路径（2.17.44 的 Resolve 自动写入的）：
             //   显示成灰字提示，不要让它看起来"已经生效"。
             var box = new TextBox
@@ -365,10 +392,14 @@ namespace SoulLink.Views
             box.KeyDown += (_, e2) =>
             {
                 if (e2.Key != Key.Enter) return;
-                CommitBgiPath(a.UserName, box.Text);
+                CommitBgiPath(a, box.Text);
                 e2.Handled = true;
             };
-            box.LostFocus += (_, __) => CommitBgiPath(a.UserName, box.Text);
+            box.LostFocus += (_, __) =>
+            {
+                if (box.IsLoaded && box.Text != (saved ?? "")) CommitBgiPath(a, box.Text);
+            };
+            System.Windows.Automation.AutomationProperties.SetName(box, name.Text + " BetterGI 路径");
 
             Grid.SetColumn(box, 1);
             grid.Children.Add(box);
@@ -391,13 +422,30 @@ namespace SoulLink.Views
 
             // 按钮：从进程取 / 清除
             var ops = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(6, 0, 0, 0) };
+            if (primary)
+            {
+                var browse = new Button
+                {
+                    Content = "选择文件", Style = (Style)FindResource("GhostButton"),
+                    FontSize = 10, Padding = new Thickness(8, 3, 8, 3), Margin = new Thickness(0, 0, 4, 0)
+                };
+                browse.Click += (_, _) =>
+                {
+                    var dialog = new Microsoft.Win32.OpenFileDialog
+                    {
+                        Title = "选择主会话的 BetterGI.exe", Filter = "BetterGI|BetterGI.exe", CheckFileExists = true
+                    };
+                    if (dialog.ShowDialog(Window.GetWindow(this)) == true) CommitBgiPath(a, dialog.FileName);
+                };
+                ops.Children.Add(browse);
+            }
             var btnProbe = new Button
             {
                 Content = "从进程取",
                 FontSize = 10,
                 Padding = new Thickness(8, 3, 8, 3),
                 Style = (Style)FindResource("GhostButton"),
-                Tag = a.UserName,
+                Tag = a,
                 ToolTip = "读取该账号当前正在运行的 BetterGI 路径"
             };
             btnProbe.Click += BgiProbe_Click;
@@ -418,7 +466,7 @@ namespace SoulLink.Views
                     Padding = new Thickness(8, 3, 8, 3),
                     Margin = new Thickness(4, 0, 0, 0),
                     Style = (Style)FindResource("GhostButton"),
-                    Tag = a.UserName,
+                    Tag = (a, a.Id, a.UserName),
                     ToolTip = "解除绑定：不再读取该账号的任何日志"
                 };
                 btnClear.Click += BgiClear_Click;
@@ -434,15 +482,18 @@ namespace SoulLink.Views
         /// <summary>
         /// 提交手动输入的 BGI 路径：空白 = 解绑；有效路径 = 绑定。
         /// </summary>
-        private void CommitBgiPath(string user, string text)
+        private void CommitBgiPath(Account account, string text)
         {
+            string user = account.UserName;
+            bool primary = AccountScope.IsPrimaryUser(account);
             try
             {
-                string v = (text ?? "").Trim();
+                string v = (text ?? "").Trim().Trim('"');
+                PrimaryBgiBinding.ValidateSettingsRow(App.Config, account);
                 if (v.Length == 0)
                 {
                     if (!BgiPathResolver.IsPinned(user)) return;
-                    BgiDataCenter.ClearPath(user);
+                    if (!PrimaryBgiBinding.Clear(account, account.Id, user)) return;
                     RebuildBgiPathList();
                     if (BgiPathStatus != null) BgiPathStatus.Text = user + "：已解绑（不再读取该账号的日志）";
                     return;
@@ -452,11 +503,16 @@ namespace SoulLink.Views
                     if (BgiPathStatus != null) BgiPathStatus.Text = user + "：路径不存在 → " + v;
                     return;
                 }
-                if (BgiPathResolver.IsPinned(user)
+                if (App.Config.Accounts.Contains(account) && BgiPathResolver.IsPinned(user)
                     && string.Equals(BgiPathResolver.GetBoundPath(user), BgiPathResolver.Normalize(v), StringComparison.OrdinalIgnoreCase))
                     return;   // 没变化，避免每次失焦都写盘
 
-                BgiDataCenter.SetPath(user, v);   // 内部会 Pin + 保存 + 失效缓存
+                if (primary)
+                {
+                    PrimaryBgiBinding.Bind(account, v);
+                    RefreshAccounts();
+                }
+                else BgiDataCenter.SetPath(user, v);
                 RebuildBgiPathList();
                 if (BgiPathStatus != null) BgiPathStatus.Text = user + "：已绑定 → " + v;
             }
@@ -469,10 +525,29 @@ namespace SoulLink.Views
         /// <summary>从正在运行的进程读取该账号的 BGI 路径并填入。</summary>
         private async void BgiProbe_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is not Button b || b.Tag is not string user) return;
+            if (sender is not Button b || b.Tag is not Account account) return;
+            string user = account.UserName;
             try
             {
+                PrimaryBgiBinding.ValidateSettingsRow(App.Config, account);
                 b.IsEnabled = false;
+                if (AccountScope.IsPrimaryUser(account))
+                {
+                    var paths = await Task.Run(() =>
+                    {
+                        var session = QuickActionPlan.ResolveCurrentPrimarySession();
+                        if (session == null || !QuickActionPlan.CanUseCurrentPrimarySession(account, session))
+                            throw new InvalidOperationException("无法核实当前主会话。");
+                        return BgiLogWatcher.DiscoverAll().Where(p => p.SessionId == session.Id)
+                            .Select(p => p.ExePath).Where(p => !string.IsNullOrWhiteSpace(p))
+                            .Distinct(StringComparer.OrdinalIgnoreCase).Take(2).ToArray();
+                    });
+                    if (!b.IsLoaded) return;
+                    if (paths.Length == 1) CommitBgiPath(account, paths[0]);
+                    else BgiPathStatus.Text = paths.Length == 0 ? "主会话中没有运行 BetterGI，请选择文件。"
+                        : "主会话运行了多个 BetterGI，请手动选择文件。";
+                    return;
+                }
                 var info = await Task.Run(() => BgiPathResolver.Resolve(user, persist: false));
                 if (!info.Running || !info.HasPath)
                 {
@@ -481,10 +556,7 @@ namespace SoulLink.Views
                     return;
                 }
 
-                BgiDataCenter.SetPath(user, info.Path);
-                RebuildBgiPathList();
-                if (BgiPathStatus != null)
-                    BgiPathStatus.Text = user + "：已设为 " + info.Path;
+                if (b.IsLoaded) CommitBgiPath(account, info.Path);
             }
             catch (Exception ex)
             {
@@ -496,10 +568,10 @@ namespace SoulLink.Views
         /// <summary>解绑：不再读取该账号的任何日志。</summary>
         private void BgiClear_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is not Button b || b.Tag is not string user) return;
+            if (sender is not Button b || b.Tag is not (Account account, string id, string user)) return;
             try
             {
-                BgiDataCenter.ClearPath(user);
+                if (!PrimaryBgiBinding.Clear(account, id, user)) return;
                 RebuildBgiPathList();
                 if (BgiPathStatus != null) BgiPathStatus.Text = user + "：已解绑（不再读取该账号的日志）";
             }
@@ -702,17 +774,27 @@ namespace SoulLink.Views
             }, System.Windows.Threading.DispatcherPriority.Loaded);
         }
 
-        private void SettingsSection_Click(object sender, RoutedEventArgs e) =>
-            ShowSettingsSection((RadioButton)sender);
+        private void SettingsSection_Checked(object sender, RoutedEventArgs e)
+        {
+            var tab = (RadioButton)sender;
+            ApplySettingsSection(tab);
+        }
 
         internal void ShowSettingsSection(RadioButton tab)
         {
-            tab.IsChecked = true;
+            if (tab.IsChecked == true) ApplySettingsSection(tab);
+            else tab.IsChecked = true; // Checked 同步更新页面，避免重复加载。
+        }
+
+        private void ApplySettingsSection(RadioButton tab)
+        {
             GeneralPanel.Visibility = ReferenceEquals(tab, GeneralTab) ? Visibility.Visible : Visibility.Collapsed;
             AppearancePanel.Visibility = ReferenceEquals(tab, AppearanceTab) ? Visibility.Visible : Visibility.Collapsed;
             NetworkPanel.Visibility = ReferenceEquals(tab, NetworkTab) ? Visibility.Visible : Visibility.Collapsed;
             if (ReferenceEquals(tab, NetworkTab)) LoadLanSettings();
             SettingsHeading.Text = (string)tab.Content;
+            if (IsVisible && Window.GetWindow(this) is MainWindow main)
+                main.RevealSection(AppearancePanel.IsVisible ? AppearancePanel : NetworkPanel.IsVisible ? NetworkPanel : GeneralPanel);
         }
 
         private void RefreshAppearance()
@@ -720,6 +802,9 @@ namespace SoulLink.Views
             var settings = App.Config?.Settings;
             if (settings == null) return;
             CardTransparencySlider.Value = settings.CardTransparency;
+            GlassFrostSlider.Value = settings.GlassFrost;
+            DesktopClickParticles.IsChecked = settings.DesktopClickParticles;
+            DesktopGlassMotion.IsChecked = settings.DesktopGlassMotion;
             ThemeFollowSystem.IsChecked = settings.ThemeMode == 0;
             ThemeLightMode.IsChecked = settings.ThemeMode == 1;
             ThemeDarkMode.IsChecked = settings.ThemeMode == 2;
@@ -733,9 +818,9 @@ namespace SoulLink.Views
             EffectLow.IsChecked = tier == 2;
             EffectTierHint.Text = tier switch
             {
-                0 => "播放背景和状态指示动画",
-                2 => "关闭界面动画，保留静态主题背景",
-                _ => "低帧率播放主题动效，保留状态指示动画"
+                0 => "分层动态 · 各层画面独立运动",
+                1 => "轻量动态 · 减少动画和刷新次数",
+                _ => "静态 · 关闭主题动画"
             };
         }
 
@@ -743,48 +828,74 @@ namespace SoulLink.Views
         {
             foreach (DesktopPalette palette in palettes)
             {
-                var artwork = new Controls.DesktopArtwork { ThemeId = palette.Id, Region = "Preview" };
-                var preview = new Border { Height = 55, CornerRadius = new CornerRadius(4), ClipToBounds = true, Child = artwork };
-                preview.SetResourceReference(Border.BorderBrushProperty, "StrokeSoft");
-                preview.BorderThickness = new Thickness(1);
-                var name = new TextBlock { Text = palette.Label, TextAlignment = TextAlignment.Center,
-                    FontSize = 12, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis,
-                    Margin = new Thickness(1, 5, 1, 2) };
+                var artwork = new DesktopArtwork { ThemeId = palette.Id, Region = "Preview" };
+                bool featured = host == ThemeFeaturedChoices;
+                var preview = new Grid { Height = featured ? 90 : palette.IsPlain ? 32 : 68 };
+                preview.Children.Add(artwork);
+                preview.SizeChanged += (_, _) => artwork.Clip = new RectangleGeometry(new Rect(preview.RenderSize), 8, 8);
+                var check = new TextBlock
+                {
+                    Text = "\uE73E", FontFamily = new FontFamily("Segoe MDL2 Assets"), FontSize = 11,
+                    HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+                };
+                check.SetResourceReference(TextBlock.ForegroundProperty, "WindowBackground");
+                preview.Children.Add(new Border { Style = (Style)FindResource("ThemePreviewCheck"), Child = check });
+
+                string tone = palette.Dark ? "深色" : "浅色";
+                var mode = new TextBlock { Text = tone, FontSize = 11, Margin = new Thickness(6, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center };
+                mode.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+                DockPanel.SetDock(mode, Dock.Right);
+                var caption = new DockPanel { Margin = new Thickness(4, 5, 4, 2) };
+                caption.Children.Add(mode);
+                caption.Children.Add(new TextBlock { Text = palette.Name, FontSize = featured ? 14 : 12,
+                    FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
                 var tile = new StackPanel();
                 tile.Children.Add(preview);
-                tile.Children.Add(name);
-                var choice = new RadioButton { Content = tile, Width = 112, Tag = palette.Id,
+                tile.Children.Add(caption);
+
+                string label = featured ? $"{palette.StyleName} · {palette.Name} · {tone}" : $"{palette.Name} · {tone}";
+                var choice = new RadioButton { Content = tile, Tag = palette.Id, ToolTip = label,
                     GroupName = "DesktopPalette", Style = (Style)FindResource("ThemePreviewChoice") };
-                System.Windows.Automation.AutomationProperties.SetName(choice, palette.Label);
-                choice.Click += DesktopTheme_Click;
+                System.Windows.Automation.AutomationProperties.SetAutomationId(choice, "Theme_" + palette.Id);
+                System.Windows.Automation.AutomationProperties.SetName(choice, label);
+                choice.Checked += DesktopTheme_Checked;
                 host.Children.Add(choice);
                 _desktopThemeChoices.Add(choice);
             }
         }
 
-        private void DesktopMode_Click(object sender, RoutedEventArgs e)
+        private void DesktopMode_Checked(object sender, RoutedEventArgs e)
         {
-            if (sender is not RadioButton { Tag: string tag } || !int.TryParse(tag, out int mode)) return;
-            App.Config.Settings.ThemeMode = mode;
+            if (sender is not RadioButton { Tag: string tag } || !int.TryParse(tag, out int mode)
+                || App.Config?.Settings is not { } settings || settings.ThemeMode == mode) return;
+            // 兼容升级前分别保存了两套插画的配置。
+            if (ThemeManager.Palette.Partner is { } partner) SetThemeId(settings, partner);
+            settings.ThemeMode = mode;
             SaveAppearance();
         }
 
-        private void DesktopTheme_Click(object sender, RoutedEventArgs e)
+        private static void SetThemeId(AppSettings settings, DesktopPalette palette)
         {
-            if (sender is not RadioButton { Tag: string id }) return;
-            var palette = DesktopPalette.Find(id);
-            if (palette == null) return;
-            var settings = App.Config.Settings;
             if (palette.Dark) settings.DarkThemeId = palette.Id;
             else settings.LightThemeId = palette.Id;
+        }
+
+        private void DesktopTheme_Checked(object sender, RoutedEventArgs e)
+        {
+            if (sender is not RadioButton { Tag: string id } || id == ThemeManager.Palette.Id
+                || DesktopPalette.Find(id) is not { } palette || App.Config?.Settings is not { } settings) return;
+            SetThemeId(settings, palette);
+            if (palette.Partner is { } partner) SetThemeId(settings, partner);
             if (palette.Dark != ThemeManager.IsDark) settings.ThemeMode = palette.Dark ? 2 : 1;
             SaveAppearance();
         }
 
-        private void EffectTier_Click(object sender, RoutedEventArgs e)
+        private void EffectTier_Checked(object sender, RoutedEventArgs e)
         {
             if (sender is not RadioButton { Tag: string tag } || !int.TryParse(tag, out int tier)) return;
-            App.Config.Settings.EffectTier = tier;
+            if (App.Config?.Settings is not { } settings || settings.EffectTier == tier) return;
+            settings.EffectTier = tier;
             SaveAppearance();
             ThemeManager.RefreshEffects();
         }
@@ -804,6 +915,36 @@ namespace SoulLink.Views
             if (!_cardTransparencyChanged) return;
             _cardTransparencyChanged = false;
             ConfigStore.Save(App.Config);
+        }
+
+        private void GlassFrost_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            int radius = (int)Math.Round(e.NewValue);
+            if (!IsLoaded || App.Config.Settings.GlassFrost == radius) return;
+            App.Config.Settings.GlassFrost = radius;
+            if (Window.GetWindow(this) is MainWindow mainWindow) mainWindow.RefreshGlassAppearance();
+            _glassFrostChanged = true;
+            if (!_draggingGlassFrost) SaveGlassFrost();
+        }
+
+        private void SaveGlassFrost()
+        {
+            if (!_glassFrostChanged) return;
+            _glassFrostChanged = false;
+            ConfigStore.Save(App.Config);
+        }
+
+        private void DesktopGlassMotion_Click(object sender, RoutedEventArgs e)
+        {
+            App.Config.Settings.DesktopGlassMotion = DesktopGlassMotion.IsChecked == true;
+            SaveAppearance();
+        }
+
+        private void DesktopClickParticles_Click(object sender, RoutedEventArgs e)
+        {
+            App.Config.Settings.DesktopClickParticles = DesktopClickParticles.IsChecked == true;
+            ConfigStore.Save(App.Config);
+            if (Window.GetWindow(this) is MainWindow mainWindow) mainWindow.RefreshGlassAppearance();
         }
 
         private static void SaveAppearance()
@@ -939,12 +1080,15 @@ namespace SoulLink.Views
                 string exe = Environment.ProcessPath ?? "";
                 if (string.IsNullOrEmpty(exe)) return;
 
-                var psi = new ProcessStartInfo(exe)
-                {
-                    UseShellExecute = true,
-                    Verb = "runas",
-                    Arguments = "--page settings --show"
-                };
+                using var current = Process.GetCurrentProcess();
+                var psi = new ProcessStartInfo(exe) { UseShellExecute = true, Verb = "runas" };
+                psi.ArgumentList.Add(App.ElevatedRestartWaitSwitch);
+                psi.ArgumentList.Add(current.Id.ToString(CultureInfo.InvariantCulture));
+                psi.ArgumentList.Add(current.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture));
+                psi.ArgumentList.Add("--page");
+                psi.ArgumentList.Add("settings");
+                psi.ArgumentList.Add("--show");
+                psi.ArgumentList.Add("--identity=" + AppIdentity.Name);
                 using var process = Process.Start(psi);
                 if (process == null)
                 {
@@ -953,7 +1097,7 @@ namespace SoulLink.Views
                 }
 
                 // 交给新的管理员实例，本进程退出
-                Application.Current.Shutdown();
+                if (Application.Current is App app) app.ExitApp();
             }
             catch (Exception ex)
             {
@@ -996,21 +1140,11 @@ namespace SoulLink.Views
         private void RemoveAccount_Click(object sender, RoutedEventArgs e)
         {
             if ((sender as Button)?.Tag is not AccountVm vm) return;
-            bool used = App.Config.Actions.Any(a => a.AccountId == vm.Model.Id);
-            if (used)
-            {
-                Dialogs.Info("这个账号还在被快捷动作使用，请先删除或修改那些动作。", "无法移除账号");
-                return;
-            }
-            var choice = Dialogs.ConfirmAccountRemoval(vm.Model.UserName);
-            if (choice == AccountRemovalChoice.Cancel) return;
-            App.Config.Accounts.Remove(vm.Model);
-            var pending = App.Config.PendingAccountHistoryDeletes ??= new();
-            pending.RemoveAll(user => string.Equals(user, vm.Model.UserName, StringComparison.OrdinalIgnoreCase));
-            if (choice == AccountRemovalChoice.DeleteHistory)
-                pending.Add(vm.Model.UserName);
-            ConfigStore.Save(App.Config);
+            if (!Dialogs.RemoveConnection(vm.Model)) return;
             RefreshAccounts();
+            if (Application.Current?.MainWindow is MainWindow main)
+                main.ConsoleView.OnAccountsRemoved(vm.Model);
+            Dialogs.OfferRemovedAccountCleanup(vm.Model.UserName, vm.Model);
         }
 
         // ── 选项 ─────────────────────────────────────────────────────────────
@@ -1104,7 +1238,7 @@ namespace SoulLink.Views
             try
             {
                 var console=(Application.Current?.MainWindow as MainWindow)?.ConsoleView;
-                var accounts=AccountScope.Accounts(App.Config).ToArray();
+                var accounts=AccountScope.Accounts(App.Config).Where(a => !AccountScope.IsPrimaryUser(a)).ToArray();
                 if(console!=null)
                     await Task.WhenAll(accounts.Where(a=>a.RdpBackend==RdpClientBackend.SoulLink)
                         .Select(console.RestoreNativeStartupTrustAsync));
@@ -1113,10 +1247,9 @@ namespace SoulLink.Views
                 _startupRdpRows??=new StartupRdpRows(AutoConnectList,AutoConnectStatus,ChangeAutoConnectIntent,
                     id=>{
                         if(Application.Current?.MainWindow is not MainWindow window)return;
-                        window.NavigateTo("console");
-                        window.ConsoleView.ShowAccountSettingsForManualRdp(id);
+                        window.OpenRdpUserSettings(id);
                     });
-                _startupRdpRows.Bind(AccountScope.Accounts(App.Config).Select(account=>
+                _startupRdpRows.Bind(AccountScope.Accounts(App.Config).Where(a => !AccountScope.IsPrimaryUser(a)).Select(account=>
                 {
                     bool native=account.RdpBackend==RdpClientBackend.SoulLink;
                     bool auth=native && console?.HasSavedNativeStartupTrust(account)==true;
@@ -1143,7 +1276,7 @@ namespace SoulLink.Views
         internal async Task<NativeAuthorizationResult?> ChangeAutoConnectIntentAsync(string id,bool selected)
         {
             var matches=AccountScope.Accounts(App.Config).Where(a=>string.Equals(a.Id,id,StringComparison.Ordinal)).Take(2).ToArray();
-            if(matches.Length!=1)return null;
+            if(matches.Length!=1 || AccountScope.IsPrimaryUser(matches[0]))return null;
             var account=matches[0];
             var console=(Application.Current?.MainWindow as MainWindow)?.ConsoleView;
             var ids=new List<string>(App.Config.Settings.AutoConnectAccountIds??new List<string>());

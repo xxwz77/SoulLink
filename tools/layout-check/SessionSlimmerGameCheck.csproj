@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DefineConstants Condition="'$(CheckNativeSlimmer)' == 'true'">$(DefineConstants);CHECK_NATIVE_SLIMMER</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="SessionSlimmerGameCheck.cs" />
+    <Compile Include="../../Services/SessionSlimmer.Game.cs" />
+    <Compile Include="../../Services/SessionSlimmer.Processes.cs" Condition="'$(CheckNativeSlimmer)' == 'true'" />
+  </ItemGroup>
+</Project>

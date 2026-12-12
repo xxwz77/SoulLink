@@ -3,7 +3,7 @@
     <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
-    <Version>1.0.16</Version>
+    <Version>1.0.19</Version>
     <DefineConstants>$(DefineConstants);COOP_DOGFOOD_MODULE</DefineConstants>
     <DebugType>none</DebugType>
   </PropertyGroup>

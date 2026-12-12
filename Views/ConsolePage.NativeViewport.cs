@@ -223,7 +223,7 @@ public partial class ConsolePage
     {
         if(!App.IsMainUiQaFixture || _viewing==null)throw new InvalidOperationException();
         _initialized=true; // normal production ConsolePage.Activate sets this
-        _viewing.Account.RdpScaleMode=mode;
+        _viewing.Account.RdpNativeScaleMode=mode;
         App.Config.Settings.RdpLockSingleViewportAspect=locked;
         RefreshViewportAspect();
     }

@@ -1,4 +1,5 @@
 using System;
+using static SoulLink.Services.StandaloneDownload;
 using System.Globalization;
 using System.IO;
 using System.Net.Http;
@@ -14,8 +15,8 @@ internal static class CoopClientDownloads
 {
     internal const string FileName = "SoulLink.CoopClient.exe";
     internal const string ReadmeName = "SoulLink.CoopClient.README.md";
-    private static readonly Uri Repository = new("https://github.com/xxwz77/SoulLink/releases/download/coop-client-v1.0.1/");
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(5) };
+    private const string Version = "1.0.2";
+    private static Uri Repository => DirectoryFor("coop", Version);
 
     private sealed record Release(string Version, long Size, string Sha256, string Signature);
 
@@ -34,12 +35,19 @@ internal static class CoopClientDownloads
         finally { if (File.Exists(staging)) File.Delete(staging); }
     }
 
-    internal static async Task SaveAsync(string destination, CancellationToken ct)
+    internal static async Task<string> GetVersionAsync(CancellationToken ct) =>
+        (await ReadReleaseAsync(ct).ConfigureAwait(false)).Version;
+
+    private static async Task<Release> ReadReleaseAsync(CancellationToken ct)
     {
-        var manifest = await Http.GetByteArrayAsync(new Uri(Repository, "release.json"), ct).ConfigureAwait(false);
-        if (manifest.Length > 4096 ||
-            JsonSerializer.Deserialize<Release>(manifest, JsonSerializerOptions.Web) is not { } release ||
-            !CommunityModulePackage.IsReleaseVersion(release.Version, out _) ||
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        using var stream = await Http.GetStreamAsync(new Uri(Repository, "release.json"), timeout.Token).ConfigureAwait(false);
+        byte[] manifest = new byte[4097];
+        int length = await stream.ReadAtLeastAsync(manifest, manifest.Length, false, timeout.Token).ConfigureAwait(false);
+        if (length == manifest.Length ||
+            JsonSerializer.Deserialize<Release>(manifest.AsSpan(0, length), JsonSerializerOptions.Web) is not { } release ||
+            release.Version != Version ||
             release.Size is <= 0 or > 256 * 1024 * 1024 || release.Sha256 is not { Length: 64 } ||
             release.Signature is not { Length: 88 })
             throw new InvalidDataException("独立客户端的发布记录无效。");
@@ -50,27 +58,30 @@ internal static class CoopClientDownloads
         if (!publisher.VerifyData(Encoding.UTF8.GetBytes(expected), Convert.FromBase64String(release.Signature),
             HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
             throw new InvalidDataException("独立客户端的发布签名无效。");
+        return release;
+    }
 
+    internal static async Task SaveAsync(string destination, CancellationToken ct, IProgress<Transfer>? progress = null)
+    {
+        var release = await ReadReleaseAsync(ct).ConfigureAwait(false);
+        progress?.Report(new(Phase.Connecting, 0, release.Size));
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var timeout = TimeSpan.FromSeconds(45);
+        idle.CancelAfter(timeout);
         string staging = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            using var response = await Http.GetAsync(new Uri(Repository, FileName), HttpCompletionOption.ResponseHeadersRead, ct)
+            using var response = await Http.GetAsync(new Uri(Repository, FileName), HttpCompletionOption.ResponseHeadersRead, idle.Token)
                 .ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
+            if (response.Content.Headers.ContentLength is long length && length != release.Size)
+                throw new InvalidDataException("下载大小与签名记录不符。");
             await using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536, true))
-            await using (var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+            await using (var stream = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false))
             {
-                byte[] buffer = new byte[65536];
-                long remaining = release.Size;
-                while (remaining > 0)
-                {
-                    int length = (int)Math.Min(remaining, buffer.Length);
-                    await stream.ReadExactlyAsync(buffer.AsMemory(0, length), ct).ConfigureAwait(false);
-                    await file.WriteAsync(buffer.AsMemory(0, length), ct).ConfigureAwait(false);
-                    remaining -= length;
-                }
-                if (await stream.ReadAsync(buffer.AsMemory(0, 1), ct).ConfigureAwait(false) != 0)
-                    throw new InvalidDataException("下载文件超过签名声明大小。");
+                await CopyAsync(stream, file, release.Size, idle, timeout, progress).ConfigureAwait(false);
+                idle.CancelAfter(Timeout.InfiniteTimeSpan);
+                progress?.Report(new(Phase.Verifying, release.Size, release.Size));
                 file.Position = 0;
                 if (Convert.ToHexStringLower(await SHA256.HashDataAsync(file, ct).ConfigureAwait(false)) != release.Sha256)
                     throw new InvalidDataException("下载文件的 SHA-256 校验失败。");

@@ -720,7 +720,7 @@ namespace SoulLink.Services
                     BgiLogCenter.Tick(AccountScope.Accounts(cfg).Where(account =>
                         AccountScope.UsesLocalDelivery(account) || AccountScope.IsLanAgentPaired(account)), account =>
                     {
-                        int sessionId = SessionService.Find(sessions, account.UserName)?.Id ?? 0;
+                        int sessionId = ResolveLocalSession(sessions, account)?.Id ?? 0;
                         return bgi.GetValueOrDefault(sessionId);
                     });
                 }
@@ -769,6 +769,15 @@ namespace SoulLink.Services
         /// </summary>
         public static string ReadLogFull(string path) => FallbackReadHead(path);
 
+        private static Models.SessionInfo? ResolveLocalSession(List<Models.SessionInfo> sessions, Models.Account account)
+        {
+            if (!AccountScope.UsesLocalDelivery(account)) return null;
+            if (!AccountScope.IsPrimaryUser(account)) return SessionService.Find(sessions, account.UserName);
+            int id = SessionService.CurrentSessionId;
+            return sessions.FirstOrDefault(s => s.Id == id && s.IsActive && AccountScope.IsPrimaryUser(s.UserName)
+                && QuickActionPlan.IsPhysicalConsoleSession(id));
+        }
+
         private static void RefreshAccount(AccountState st,
             List<Models.SessionInfo> sessions,
             Dictionary<int, BgiLogWatcher.Instance> bgi,
@@ -815,7 +824,7 @@ namespace SoulLink.Services
             // ── 会话 ──
             Models.SessionInfo? sess = null;
             if (local)
-                try { sess = SessionService.Find(sessions, st.UserName); } catch { }
+                try { sess = ResolveLocalSession(sessions, account!); } catch { }
             int newSid = sess?.Id ?? 0;
             string newState = sess?.State ?? "";
             if (newSid != st.SessionId || newState != st.SessionState)

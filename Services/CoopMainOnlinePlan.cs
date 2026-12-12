@@ -9,7 +9,7 @@ namespace SoulLink.Services;
 
 internal readonly record struct CoopMainOnlineKey(Guid Account, Guid Binding, Guid Room, Guid Seat)
 {
-    private const string Prefix = "coop-main-online-";
+    private const string Prefix = FlowNodeCatalog.MainPlanPrefix;
     internal string FlowId => $"{Prefix}{Account:N}-{Binding:N}-{Room:N}-{Seat:N}";
     internal static string RoleReference(Guid seat, Guid generation) => generation == seat ? $"{seat:N}" : $"{seat:N}/{generation:N}";
     internal bool IsValid => Account != Guid.Empty && Binding != Guid.Empty && Room != Guid.Empty && Seat != Guid.Empty;
@@ -36,6 +36,28 @@ internal readonly record struct CoopMainOnlineKey(Guid Account, Guid Binding, Gu
 internal enum CoopMainOnlineJoinWhen { Immediate, AfterTask, AfterLog }
 internal enum CoopMainOnlineActionKind { None, OneDragon, Group }
 
+internal enum CoopTaskPermission { Denied, Allowed, RideTakesPriority }
+
+// One attempt spans preflight, cleanup and the agent's last check before sending.
+// A later status read cannot prove that an unacknowledged launch was never sent.
+internal sealed class CoopTaskDispatch(Func<CoopTaskPermission> check)
+{
+    private bool _yielded;
+
+    internal bool MayLaunch()
+    {
+        if (_yielded) return false;
+        var permission = check();
+        _yielded = permission == CoopTaskPermission.RideTakesPriority;
+        return permission == CoopTaskPermission.Allowed;
+    }
+
+    internal FlowActionResult Refused(string message, int pid = 0, bool viaAgent = false, bool stillCurrent = true)
+        => _yielded && stillCurrent && pid <= 0
+            ? new() { Ok = true, Message = "已发车，跳过等车任务。" }
+            : new() { Message = message, OutcomeUnknown = viaAgent || pid > 0 };
+}
+
 internal sealed record CoopMainOnlineAction(CoopMainOnlineActionKind Kind, string Name)
 {
     internal static readonly CoopMainOnlineAction None = new(CoopMainOnlineActionKind.None, "");
@@ -51,12 +73,14 @@ internal sealed record CoopMainOnlineSettings(bool Enabled, TimeOnly Time, int S
     internal CoopMainOnlineAction BeforeJoin { get; init; } = CoopMainOnlineAction.None;
     internal CoopMainOnlineAction WhileWaiting { get; init; } = CoopMainOnlineAction.None;
     internal CoopMainOnlineAction AfterHostedRide { get; init; } = CoopMainOnlineAction.None;
+    internal CoopMainOnlineAction OnHostedRideFailure { get; init; } = CoopMainOnlineAction.None;
     internal CoopMainOnlineAction OnRouteB { get; init; } = CoopMainOnlineAction.None;
     internal string JoinLogPattern { get; init; } = "";
 
     internal bool IsValid => StepSeconds >= 0 && ResetDays is >= 0 and <= 999 && BgiEditorRuntime.SafeName(SoloGroup)
         && (SoloDragon.Length == 0 || BgiEditorRuntime.SafeName(SoloDragon))
-        && Enum.IsDefined(JoinWhen) && BeforeJoin.IsValid && WhileWaiting.IsValid && AfterHostedRide.IsValid && OnRouteB.IsValid
+        && Enum.IsDefined(JoinWhen) && BeforeJoin.IsValid && WhileWaiting.IsValid && AfterHostedRide.IsValid
+        && OnHostedRideFailure.IsValid && OnRouteB.IsValid
         && (JoinWhen != CoopMainOnlineJoinWhen.AfterLog || PlcLogMatcher.ValidPattern(JoinLogPattern, false));
 }
 
@@ -74,7 +98,41 @@ internal static class CoopMainOnlinePlan
     internal const string Waiting = "coop-waiting";
     internal const string HostedRideDone = "coop-hosted-ride-done";
     internal const string RunAfterHostedRide = "coop-after-hosted-ride";
+    internal const string HostedRideFailed = "coop-hosted-ride-failed";
+    internal const string RunAfterHostedRideFailure = "coop-after-hosted-ride-failure";
     internal const string RunB = "coop-run-b";
+
+    internal static bool? HostedRideFailedOutcome(string? outcome, string? reason) => (outcome, reason) switch
+    {
+        ("succeeded", _) or ("failed", "host-offline" or "readiness-timeout") => false,
+        ("failed", "group-failed" or "placeholder-timeout" or "script-failed" or "explicit-player-failure" or
+            "join-timeout" or "roster-unverified" or "release-unverified" or "required-route-missing") => true,
+        _ => null,
+    };
+
+    internal const string StandaloneUnsupported = "独立客户端仅执行当前会话生成的大号排程。请在狗粮排程中核对并重新保存。";
+
+    internal static bool IsStandaloneSupported(AutomationFlow flow)
+    {
+        if (!CoopMainOnlineKey.TryFrom(flow, out var key) || flow.FindNode(Schedule) is not { } timer ||
+            PlcSchedule.Validate(timer) != null || ReadSettings(flow) is not { IsValid: true } settings) return false;
+        var expected = Create(key, flow.AccountId, settings, flow.CreatedAt ?? DateTime.MinValue);
+        if (flow.Nodes.Count != expected.Nodes.Count || flow.Edges.Count != expected.Edges.Count) return false;
+        foreach (var node in expected.Nodes)
+        {
+            if (flow.FindNode(node.Id) is not { } actual || actual.Type != node.Type || actual.Kind != node.Kind ||
+                actual.Logic != node.Logic || actual.Negated || actual.BranchMode != FlowBranchMode.Parallel ||
+                actual.Params.Any(pair => !node.Params.ContainsKey(pair.Key) && !(pair.Key == "user" && string.IsNullOrEmpty(pair.Value))))
+                return false;
+            foreach (var pair in node.Params)
+            {
+                if (node.Id == Schedule && pair.Key is "time" or "stepSeconds" or "resetAfter" ||
+                    node.Id == Solo && node.Type == FlowNodeType.ActStartGroups && pair.Key == "soloGroup") continue;
+                if (actual.Get(pair.Key) != pair.Value) return false;
+            }
+        }
+        return expected.Edges.All(link => flow.Edges.Any(edge => edge.From == link.From && edge.To == link.To && edge.Branch.Length == 0));
+    }
 
     internal static AutomationFlow Create(CoopMainOnlineKey key, string accountId, CoopMainOnlineSettings settings, DateTime now)
     {
@@ -128,11 +186,21 @@ internal static class CoopMainOnlinePlan
             AddTask(Waiting, settings.WhileWaiting, 0, row++, waitingParent);
             completionParent = Waiting;
         }
-        if (settings.AfterHostedRide.Kind != CoopMainOnlineActionKind.None)
+        bool handlesFailure = settings.OnHostedRideFailure.Kind != CoopMainOnlineActionKind.None;
+        if (settings.AfterHostedRide.Kind != CoopMainOnlineActionKind.None || handlesFailure)
         {
             Add(HostedRideDone, FlowNodeType.CondCoopHostFinished, 0, row++, completionParent,
                 ("task", Join), ("latch", "false"));
-            AddTask(RunAfterHostedRide, settings.AfterHostedRide, 0, row, HostedRideDone);
+            if (settings.AfterHostedRide.Kind == CoopMainOnlineActionKind.None)
+                Add(RunAfterHostedRide, FlowNodeType.ActCoopFinish, 0, row, HostedRideDone);
+            else
+                AddTask(RunAfterHostedRide, settings.AfterHostedRide, 0, row, HostedRideDone);
+        }
+        if (handlesFailure)
+        {
+            Add(HostedRideFailed, FlowNodeType.CondCoopHostFailed, 1, row - 1, Join,
+                ("task", Join), ("latch", "false"));
+            AddTask(RunAfterHostedRideFailure, settings.OnHostedRideFailure, 1, row, HostedRideFailed);
         }
         if (settings.OnRouteB.Kind != CoopMainOnlineActionKind.None)
             AddTask(RunB, settings.OnRouteB, 1, 4, RouteB);
@@ -178,6 +246,7 @@ internal static class CoopMainOnlinePlan
             JoinLogPattern = log?.Get("pattern") ?? "",
             WhileWaiting = ReadAction(Waiting),
             AfterHostedRide = ReadAction(RunAfterHostedRide),
+            OnHostedRideFailure = ReadAction(RunAfterHostedRideFailure),
             OnRouteB = ReadAction(RunB),
         };
 
@@ -189,9 +258,27 @@ internal static class CoopMainOnlinePlan
         };
     }
 
+    internal static bool PrepareRound(AutomationFlow flow, DateTime now, DateTime? previousScan)
+    {
+        if (flow.SatisfiedContacts.Count == 0 && flow.RunningActions.Count == 0 &&
+            flow.WaitingActions.Count == 0 && flow.ActionResults.Count == 0) return true;
+        if (!flow.ContactPulseAt.TryGetValue(CoopMainOnlinePlan.Schedule, out var last) ||
+            flow.FindNode(CoopMainOnlinePlan.Schedule) is not { } timer || last.Date >= now.Date ||
+            (now - last < TimeSpan.FromDays(1) && !PlcSchedule.Sample(flow, timer, now, previousScan).Value)) return true;
+        if (flow.RunningActions.Values.Any(result => result.IsUnconfirmed)) return false;
+        FlowRunLifecycle.StartRun(flow, now);
+        return true;
+    }
+
     internal static AutomationFlow Update(AutomationFlow draft, AutomationFlow? previous)
     {
         if (previous == null) return draft;
+        if (previous.Nodes.Any(node => node.Id is not (Schedule or Solo or SoloDone or RouteA or RouteB or
+            BeforeJoin or BeforeJoinDone or JoinLog or Join or Waiting or "coop-wait-parent" or HostedRideDone or
+            RunAfterHostedRide or HostedRideFailed or RunAfterHostedRideFailure or RunB)))
+            throw new InvalidOperationException("原排程中还有自定义模块，已保留原流程。请先将额外的工作树拆出，再更新排程。");
+        if (previous.RunningActions.Values.Any(result => result.IsUnconfirmed))
+            throw new InvalidOperationException("上一轮仍有待确认的动作，请先确认执行结果再更新联机排程。");
         // A regenerated definition starts a fresh round on the next occurrence. Retain the
         // last dispatched day so regeneration cannot submit today's batch twice.
         draft.RunCount = previous.RunCount;

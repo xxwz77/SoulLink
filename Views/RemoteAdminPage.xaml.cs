@@ -1,12 +1,15 @@
 using System;
 using SoulLink.Controls;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Security;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using Microsoft.Win32;
@@ -30,8 +33,12 @@ namespace SoulLink.Views
     /// </summary>
     public partial class RemoteAdminPage : UserControl
     {
+        private sealed record WindowsSessionCard(LocalUserInfo User, Account Account, TextBlock Summary,
+            TextBlock Session, TextBlock Delivery, TextBlock Group, TextBlock Pickups);
+
         private List<LocalUserInfo> _users = new();
         private bool _busy;
+        private int _operationCount;
 
         public RemoteAdminPage()
         {
@@ -70,6 +77,8 @@ namespace SoulLink.Views
             {
                 var line = DateTime.Now.ToString("HH:mm:ss") + "  " + msg;
                 LogText.Text += (LogText.Text.Length == 0 ? "" : Environment.NewLine) + line;
+                OperationsPanel.Header = $"操作日志 · {++_operationCount:N0} 条";
+                if (isError) OperationsPanel.IsExpanded = true;
                 LogScroll.ScrollToEnd();
                 if (component != null)
                     ApplicationLog.Write(component, msg);
@@ -79,7 +88,20 @@ namespace SoulLink.Views
             catch { }
         }
 
-        private void BtnClearLog_Click(object sender, RoutedEventArgs e) => LogText.Text = "";
+        private void BtnClearLog_Click(object sender, RoutedEventArgs e)
+        {
+            LogText.Text = "";
+            _operationCount = 0;
+            OperationsPanel.Header = "操作日志";
+        }
+
+        private void BtnShowNewUser_Click(object sender, RoutedEventArgs e)
+        {
+            bool open = NewUserPanel.Visibility != Visibility.Visible;
+            NewUserPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+            BtnShowNewUser.Content = open ? "收起表单" : "添加用户";
+            if (open) NewNickBox.Focus();
+        }
 
         // ── 加载 ─────────────────────────────────────────────────────────
 
@@ -95,12 +117,13 @@ namespace SoulLink.Views
                     Log("警告：当前不是管理员权限，多数操作会失败", true);
 
                 _users = await LocalUserService.ListAsync();
-                RenderUsers();
+                var cards = RenderUsers();
 
                 WrapDirBox.Text = string.IsNullOrWhiteSpace(WrapDirBox.Text)
                     ? RdpWrapService.ConfiguredWrapDir() ?? RdpWrapService.DefaultWrapDir
                     : WrapDirBox.Text;
                 RefreshWrapStatus();
+                await RefreshSessionDetailsAsync(cards);
             }
             catch (Exception ex)
             {
@@ -152,156 +175,301 @@ namespace SoulLink.Views
 
         // ── 用户列表 ─────────────────────────────────────────────────────
 
-        private void RenderUsers()
+        private WindowsSessionCard[] RenderUsers()
         {
             UserList.Children.Clear();
-            // 内置账户恢复展示，但仅供查看，不提供任何修改操作。
+            OtherUserList.Children.Clear();
+            bool hadOtherUsers = OtherUsersPanel.Visibility == Visibility.Visible;
+            var profiles = AccountScope.Accounts(App.Config).Where(AccountScope.UsesLocalDelivery)
+                .OrderBy(account => account.SortOrder).ToArray();
+            var cards = new List<WindowsSessionCard>();
 
-            if (_users.Count == 0)
+            foreach (var user in _users)
             {
-                NoUserHint.Visibility = Visibility.Visible;
-                NoUserHint.Text = "没有读到本地用户。";
-                UserSummary.Text = "";
-                return;
+                Account[] related = IsReadOnly(user) ? [] : profiles.Where(account => MatchesProfile(account, user)).ToArray();
+                if (related.Length == 0)
+                {
+                    OtherUserList.Children.Add(BuildUserCard(user, related, cards));
+                    continue;
+                }
+                UserList.Children.Add(BuildUserCard(user, related, cards));
             }
 
-            NoUserHint.Visibility = Visibility.Collapsed;
-            int hiddenCount = _users.Count(u => u.Hidden);
-            int remoteCount = _users.Count(u => u.IsRemoteUser);
-            UserSummary.Text = "共 " + _users.Count + " 个账户 · "
-                + remoteCount + " 个可远程登录 · "
-                + hiddenCount + " 个已隐藏";
-
-            foreach (var u in _users) UserList.Children.Add(BuildRow(u));
+            OtherUsersPanel.Visibility = OtherUserList.Children.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+            OtherUsersPanel.Header = $"其他 Windows 账户 · {OtherUserList.Children.Count:N0} 个";
+            if (!hadOtherUsers && OtherUserList.Children.Count > 0)
+                OtherUsersPanel.IsExpanded = cards.Count == 0;
+            NoUserHint.Visibility = _users.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            NoUserHint.Text = "没有读到本地用户。";
+            UserSummary.Text = _users.Count == 0 ? "" : $"共 {_users.Count:N0} 个账户 · {_users.Count(user => user.IsRemoteUser):N0} 个可远程登录 · {_users.Count(user => user.Hidden):N0} 个已隐藏";
+            return cards.ToArray();
         }
 
         private static bool IsKnownBuiltInName(string name)
         {
-            string bare = name.Contains('\\') ? name.Substring(name.LastIndexOf('\\') + 1) : name;
+            string bare = SessionService.BareName(name);
             string[] names = { "Administrator", "Guest", "DefaultAccount", "WDAGUtilityAccount", "defaultuser0", "All Users", "Default" };
-            return names.Any(n => string.Equals(n,bare,StringComparison.OrdinalIgnoreCase));
+            return names.Any(candidate => string.Equals(candidate, bare, StringComparison.OrdinalIgnoreCase));
         }
 
-        private static bool IsReadOnly(LocalUserInfo u) => u.IsBuiltIn || IsKnownBuiltInName(u.Name);
+        private static bool IsReadOnly(LocalUserInfo user) => user.IsBuiltIn || IsKnownBuiltInName(user.Name);
 
-        private UIElement BuildRow(LocalUserInfo u)
+        private static bool IsLocalWindowsName(string name, string user)
         {
-            var grid = new Grid { Height = 30, Background = Brushes.Transparent };
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(130) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(80) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            // 用户名
-            var name = new TextBlock
+            string candidate = name.Trim();
+            int slash = candidate.LastIndexOf('\\');
+            if (slash >= 0)
             {
-                Text = u.Name,
-                FontSize = 11.5,
-                Margin = new Thickness(10, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-                FontFamily = (FontFamily)FindResource("MonoFont"),
-                Foreground = UiBrush.Get("TextPrimary")
-            };
-            Grid.SetColumn(name, 0);
-            grid.Children.Add(name);
-
-            // 远程桌面 勾
-            var rem = MakeMark(u.IsRemoteUser, "可远程登录", "未加入 Remote Desktop Users");
-            Grid.SetColumn(rem, 1);
-            grid.Children.Add(rem);
-
-            // 管理员 勾
-            var adm = MakeMark(u.IsAdmin, "管理员", "普通用户");
-            Grid.SetColumn(adm, 2);
-            grid.Children.Add(adm);
-
-            // 密码永不过期
-            var pwd = new TextBlock
-            {
-                Text = u.PasswordNeverExpires ? "永不过期" : "会过期",
-                FontSize = 10.5,
-                VerticalAlignment = VerticalAlignment.Center,
-                Foreground = UiBrush.Get(u.PasswordNeverExpires ? "TextSecondary" : "TextMuted")
-            };
-            Grid.SetColumn(pwd, 3);
-            grid.Children.Add(pwd);
-
-            // 状态
-            var status = new TextBlock
-            {
-                Text = (u.Enabled ? "启用" : "已禁用") + (u.Hidden ? " · 已隐藏" : "")
-                        + (IsReadOnly(u) ? " · 内置" : ""),
-                FontSize = 10.5,
-                VerticalAlignment = VerticalAlignment.Center,
-                Foreground = UiBrush.Get(u.Hidden || !u.Enabled ? "TextMuted" : "TextSecondary")
-            };
-            Grid.SetColumn(status, 4);
-            grid.Children.Add(status);
-
-            // 操作
-            var ops = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 10, 0)
-            };
-            if (IsReadOnly(u))
-                ops.Children.Add(new TextBlock { Text="仅供查看", FontSize=9.5, Foreground=UiBrush.Get("TextMuted"), VerticalAlignment=VerticalAlignment.Center });
-            else
-            {
-                if (!string.Equals(u.Name,SessionService.CurrentUser,StringComparison.OrdinalIgnoreCase))
-                    ops.Children.Add(MiniButton(u.Hidden ? "显示" : "隐藏",
-                        u.Hidden ? "让该账户重新出现在登录界面" : "从登录界面隐藏该账户",
-                        () => ToggleHiddenAsync(u)));
-                ops.Children.Add(MiniButton("修改密码", "修改 Windows 密码，并同步保存的连接密码", () => ChangePasswordAsync(u)));
-                ops.Children.Add(MiniButton(u.PasswordNeverExpires ? "恢复过期" : "永不过期", "设置密码是否永不过期", () => ToggleExpireAsync(u)));
-                // ★ 文案区分：这里删的是 Windows 账户（不可恢复）。
-        //   「RDP 配置」页的「移除此配置」只删连接配置，两回事。
-        ops.Children.Add(MiniButton("删除账户", "删除该 Windows 账户（不可恢复，同时移除其连接配置）", () => DeleteUserAsync(u), danger: true));
+                string authority = candidate[..slash];
+                if (authority != "." && !string.Equals(authority, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                candidate = candidate[(slash + 1)..];
             }
-            Grid.SetColumn(ops, 5);
-            grid.Children.Add(ops);
-
-            var wrap = new Border { Child = grid, BorderBrush = UiBrush.Get("TextPrimary", 0x10),
-                                    BorderThickness = new Thickness(0, 0, 0, 1) };
-            return wrap;
+            return string.Equals(candidate, user, StringComparison.OrdinalIgnoreCase);
         }
 
-        private UIElement MakeMark(bool on, string yes, string no)
+        private static bool MatchesProfile(Account profile, LocalUserInfo user)
+            => AccountScope.UsesLocalDelivery(profile) && IsLocalWindowsName(
+                string.IsNullOrWhiteSpace(profile.RdpUserName) ? profile.UserName : profile.RdpUserName, user.Name);
+
+        private UIElement BuildUserCard(LocalUserInfo user, Account[] profiles, List<WindowsSessionCard> cards)
         {
-            return new TextBlock
+            var account = profiles.FirstOrDefault();
+            var content = new StackPanel();
+            var heading = new Grid();
+            heading.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            heading.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            heading.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var userName = new StringInfo(user.Name);
+            string initials = userName.LengthInTextElements == 0 ? "—"
+                : userName.SubstringByTextElements(0, Math.Min(2, userName.LengthInTextElements)).ToUpperInvariant();
+            var badgeText = CardText(initials, 12, "DesktopAccent", FontWeights.Bold);
+            badgeText.HorizontalAlignment = HorizontalAlignment.Center;
+            badgeText.VerticalAlignment = VerticalAlignment.Center;
+            var badge = new Border { Child = badgeText, Width = 36, Height = 36, CornerRadius = new CornerRadius(10),
+                Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Top };
+            badge.SetResourceReference(Border.BackgroundProperty, "DesktopSelection");
+            heading.Children.Add(badge);
+
+            var titleGroup = new StackPanel { Margin = new Thickness(0, 0, 10, 0) };
+            string title = account == null || string.IsNullOrWhiteSpace(account.Caption) ? user.Name : account.Caption;
+            var name = CardText(title, 14, "TextPrimary", FontWeights.Bold);
+            name.ToolTip = title;
+            titleGroup.Children.Add(name);
+            string? history = account == null ? null : IsLocalWindowsName(account.UserName, user.Name)
+                ? "正在读取今日运行记录…" : "运行数据未关联";
+            var summary = CardText(AccountSubtitle(user, title, history), 11, "TextSecondary");
+            summary.Margin = new Thickness(0, 3, 0, 0);
+            titleGroup.Children.Add(summary);
+            var policy = CardText(WindowsAccountPolicy(user), 11, "TextSecondary");
+            policy.Margin = new Thickness(0, 3, 0, 0);
+            policy.ToolTip = policy.Text;
+            titleGroup.Children.Add(policy);
+            Grid.SetColumn(titleGroup, 1);
+            heading.Children.Add(titleGroup);
+
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top };
+            if (account != null)
             {
-                Text = on ? "\u2714" : "\u2014",
-                ToolTip = on ? yes : no,
-                FontSize = 12,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Foreground = on ? UiBrush.Get("MintBrush")
-                                : UiBrush.Get("TextMuted")
-            };
+                var settings = CardButton("RDP 设置", "打开该账号的 RDP 设置");
+                if (profiles.Length == 1)
+                    settings.Click += (_, _) => OpenRdpSettings(user, account.Id);
+                else
+                {
+                    var connections = new ContextMenu();
+                    foreach (var profile in profiles)
+                    {
+                        var connection = new MenuItem { Header = $"{profile.Caption} · {profile.RdpHost}" };
+                        connection.Click += (_, _) => OpenRdpSettings(user, profile.Id);
+                        connections.Items.Add(connection);
+                    }
+                    settings.ContextMenu = connections;
+                    settings.Click += (_, _) => OpenCardMenu(settings);
+                }
+                actions.Children.Add(settings);
+            }
+            if (!IsReadOnly(user))
+                actions.Children.Add(BuildUserActions(user));
+            Grid.SetColumn(actions, 2);
+            heading.Children.Add(actions);
+            content.Children.Add(heading);
+
+            if (account != null)
+            {
+                var detail = new Grid();
+                detail.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                detail.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                detail.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                detail.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                var session = AddSessionField(detail, 0, 0, "Windows 会话");
+                var delivery = AddSessionField(detail, 0, 1, "代理投送");
+                var group = AddSessionField(detail, 1, 0, "配置组");
+                var pickups = AddSessionField(detail, 1, 1, "拾取次数");
+                var inner = new Border { Child = detail, CornerRadius = new CornerRadius(13),
+                    Padding = new Thickness(14, 10, 14, 3), Margin = new Thickness(0, 11, 0, 0) };
+                inner.SetResourceReference(Border.BackgroundProperty, "GlassFillStrong");
+                content.Children.Add(inner);
+                cards.Add(new WindowsSessionCard(user, account, summary, session, delivery, group, pickups));
+            }
+
+            var card = new Border { Child = content, Padding = new Thickness(0, 11, 0, 13), BorderThickness = new Thickness(0, 1, 0, 0) };
+            card.SetResourceReference(Border.BorderBrushProperty, "StrokeSoft");
+            return card;
         }
 
-        private Button MiniButton(string text, string tip, Func<Task> onClick, bool danger = false)
+        private static TextBlock CardText(string text, double size, string color, FontWeight? weight = null)
         {
-            var b = new Button
+            var result = new TextBlock { Text = text, FontSize = size, FontWeight = weight ?? FontWeights.Normal,
+                TextTrimming = TextTrimming.CharacterEllipsis };
+            result.SetResourceReference(TextBlock.ForegroundProperty, color);
+            return result;
+        }
+
+        private static TextBlock AddSessionField(Grid grid, int row, int column, string heading)
+        {
+            var field = new StackPanel { Margin = new Thickness(0, 0, column == 0 ? 12 : 0, 9) };
+            field.Children.Add(CardText(heading, 11, "TextSecondary"));
+            var value = CardText("未采集", 12, "TextPrimary", FontWeights.SemiBold);
+            value.Margin = new Thickness(0, 3, 0, 0);
+            field.Children.Add(value);
+            Grid.SetRow(field, row);
+            Grid.SetColumn(field, column);
+            grid.Children.Add(field);
+            return value;
+        }
+
+        private static string WindowsAccountPolicy(LocalUserInfo user)
+            => string.Join(" · ", new[]
             {
-                Content = text,
-                ToolTip = tip,
-                FontSize = 9.5,
-                Padding = new Thickness(6, 1, 6, 1),
-                Margin = new Thickness(4, 0, 0, 0),
-                Cursor = Cursors.Hand,
-                Style = (Style)FindResource(danger ? "DangerButton" : "GhostButton")
-            };
-            b.Click += async (_, __) =>
+                user.IsRemoteUser ? "可远程登录" : "未加入远程桌面用户组",
+                user.IsAdmin ? "管理员" : "普通用户",
+                user.PasswordNeverExpires ? "密码永不过期" : "密码会过期",
+                user.Enabled ? "已启用" : "已禁用",
+                user.Hidden ? "已隐藏" : "登录界面可见",
+                IsReadOnly(user) ? "内置账户，仅供查看" : null
+            }.Where(label => label != null));
+
+        private static string AccountSubtitle(LocalUserInfo user, string title, string? run)
+            => string.Join(" · ", new[] { !string.Equals(user.Name, title, StringComparison.OrdinalIgnoreCase) ? user.Name : null, run }
+                .Where(part => !string.IsNullOrWhiteSpace(part)));
+
+        private Button CardButton(string text, string name)
+        {
+            var button = new Button { Content = text, ToolTip = name, FontSize = 12,
+                Padding = new Thickness(10, 5, 10, 5), Margin = new Thickness(5, 0, 0, 0) };
+            button.SetResourceReference(StyleProperty, "DesktopButton");
+            AutomationProperties.SetName(button, name);
+            return button;
+        }
+
+        private Button BuildUserActions(LocalUserInfo user)
+        {
+            var menu = new ContextMenu();
+            if (!string.Equals(user.Name, SessionService.BareName(SessionService.CurrentUser), StringComparison.OrdinalIgnoreCase))
+                menu.Items.Add(UserAction(user.Hidden ? "显示" : "隐藏", () => ToggleHiddenAsync(user)));
+            menu.Items.Add(UserAction("修改密码", () => ChangePasswordAsync(user)));
+            menu.Items.Add(UserAction(user.PasswordNeverExpires ? "恢复过期" : "永不过期", () => ToggleExpireAsync(user)));
+            menu.Items.Add(new Separator());
+            menu.Items.Add(UserAction("删除账户", () => DeleteUserAsync(user), danger: true));
+
+            var button = CardButton("⋯", $"{user.Name} 的账户操作");
+            button.ContextMenu = menu;
+            button.Click += (_, _) => OpenCardMenu(button);
+            return button;
+        }
+
+        private MenuItem UserAction(string title, Func<Task> action, bool danger = false)
+        {
+            var item = new MenuItem { Header = title };
+            if (danger) item.SetResourceReference(MenuItem.ForegroundProperty, "RoseBrush");
+            item.Click += async (_, _) =>
             {
-                try { b.IsEnabled = false; await onClick(); }
+                try { item.IsEnabled = false; await action(); }
                 catch (Exception ex) { Log("操作失败：" + ex.Message, true); }
-                finally { b.IsEnabled = true; }
+                finally { item.IsEnabled = true; }
             };
-            return b;
+            return item;
+        }
+
+        private static void OpenCardMenu(Button button)
+        {
+            var menu = button.ContextMenu;
+            if (menu == null) return;
+            menu.PlacementTarget = button;
+            menu.Placement = PlacementMode.Bottom;
+            menu.IsOpen = true;
+        }
+
+        private void OpenRdpSettings(LocalUserInfo user, string accountId)
+        {
+            if (IsReadOnly(user) || !AccountScope.Accounts(App.Config).Any(profile =>
+                    profile.Id == accountId && MatchesProfile(profile, user))) return;
+            if (Window.GetWindow(this) is MainWindow window) window.OpenRdpUserSettings(accountId);
+        }
+
+        private async Task RefreshSessionDetailsAsync(WindowsSessionCard[] cards)
+        {
+            var validCards = cards.Where(card => IsLocalWindowsName(card.Account.UserName, card.User.Name)).ToArray();
+            if (validCards.Length == 0) return;
+            try
+            {
+                var day = DateTime.Today;
+                var readings = await Task.Run(() => validCards.Select(card =>
+                {
+                    var state = AccountStateCenter.Get(card.Account.Id);
+                    if (state == null || state.LanLogSource || !state.LocalRuntimeSource ||
+                        !IsLocalWindowsName(state.UserName, card.User.Name))
+                        return (Card: card, Session: "未采集", Delivery: "未采集", Group: "", Pickups: (long?)null);
+
+                    bool disconnected = string.Equals(state.SessionState, "Disc", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(state.SessionState, "Disconnected", StringComparison.OrdinalIgnoreCase);
+                    string session = state.HasSession ? $"会话 {state.SessionId:N0} · {(disconnected ? "已断开" : "已登录")}" : "未登录";
+                    string delivery = !state.HasSession ? "暂无会话"
+                        : RelayClient.FindLiveForAccount(card.Account, state.SessionId, out bool delivered) != null
+                            ? "已连接" : delivered ? "已投送 · 已断开" : "未投送";
+                    var current = BgiLogCenter.CurrentGroupForDisplay(state);
+                    long? pickups = state.Bound && state.Today.Day.Date == day ? state.Today.PickTotal : null;
+                    return (Card: card, Session: session, Delivery: delivery, Group: current?.Name ?? "", Pickups: pickups);
+                }).ToArray());
+
+                foreach (var reading in readings)
+                {
+                    reading.Card.Session.Text = reading.Session;
+                    reading.Card.Delivery.Text = reading.Delivery;
+                    if (reading.Group.Length != 0) reading.Card.Group.Text = reading.Group;
+                    if (reading.Pickups.HasValue) reading.Card.Pickups.Text = reading.Pickups.Value.ToString("N0");
+                }
+
+                var records = await DesktopRunHistory.ReadDayAsync(validCards.Select(card => card.Account).ToArray(), day);
+                if (records == null)
+                {
+                    ShowSessionHistoryUnavailable(validCards);
+                    return;
+                }
+                var byAccount = records.ToLookup(record => record.AccountId, StringComparer.OrdinalIgnoreCase);
+                foreach (var reading in readings)
+                {
+                    var card = reading.Card;
+                    var runs = byAccount[card.Account.Id].ToArray();
+                    var latest = runs.FirstOrDefault();
+                    string title = string.IsNullOrWhiteSpace(card.Account.Caption) ? card.User.Name : card.Account.Caption;
+                    card.Summary.Text = AccountSubtitle(card.User, title, latest == null ? "今日无运行记录" : $"{latest.StartTime} · {runs.Length:N0} 条记录");
+                    if (reading.Group.Length == 0 && latest != null) card.Group.Text = latest.Group;
+                    if (runs.Length != 0) card.Pickups.Text = runs.Sum(run => (long)run.Picks).ToString("N0");
+                }
+            }
+            catch (Exception error)
+            {
+                App.AppendErrorLog("AccountSessionSummary", error);
+                ShowSessionHistoryUnavailable(validCards);
+            }
+        }
+
+        private static void ShowSessionHistoryUnavailable(IEnumerable<WindowsSessionCard> cards)
+        {
+            foreach (var card in cards)
+                card.Summary.Text = AccountSubtitle(card.User, card.Account.Caption, "今日运行记录暂不可用");
         }
 
         // ── 用户操作 ─────────────────────────────────────────────────────
@@ -339,6 +507,7 @@ namespace SoulLink.Views
             if (!Dialogs.Confirm(
                 "确定删除账户「" + u.Name + "」吗？\n\n" +
                 "这会永久删除该用户的配置文件与个人数据，且不可恢复。\n" +
+                "对应的本机 SoulLink 连接也会移除。删除成功后可另选是否清理 SoulLink 关联数据。\n" +
                 "如果该用户正在挂机，请先关闭其会话。",
                 "删除 Windows 账户（危险操作）", true))
                 return;
@@ -360,7 +529,7 @@ namespace SoulLink.Views
                     var states = live.Select(s => s.Badge).Distinct().ToList();
                     if (!Dialogs.Confirm(
                         "该账户当前还有会话处于在线/断开状态（" + string.Join("、", states) + "）。\n\n" +
-                        "删除 Windows 账户后，这些会话将失去账户，中控台里对应的连接配置也会一并移除。\n" +
+                        "删除 Windows 账户后，这些会话将失去账户，对应的本机 SoulLink 连接也会移除。\n" +
                         "确定继续删除吗？",
                         "删除 Windows 账户（仍有活动会话）", true))
                         return;
@@ -373,18 +542,17 @@ namespace SoulLink.Views
 
             if (r.Ok)
             {
-                // ★ 同步清理中控台（RDP 配置页）里的连接配置。
-                //   否则删除 Windows 账户后，中控台列表仍会显示一个指向已删除账户的
-                //   配置条目——这正是「删除用户会自己回来」的根源之一（两处删除不联动）。
-                int removed = App.Config.Accounts.RemoveAll(a =>
-                    string.Equals(a.UserName, u.Name, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(a.RdpUserName, u.Name, StringComparison.OrdinalIgnoreCase));
-                if (removed > 0)
+                var removed = AccountConfigurationRemoval.LocalWindowsAccounts(App.Config, u.Name);
+                foreach (var account in removed)
                 {
-                    ConfigStore.Save(App.Config);
-                    if (Application.Current?.MainWindow is MainWindow main)
-                        main.ConsoleView.RebuildUserList();
+                    if (AccountConfigurationRemoval.Detach(App.Config, account))
+                        LanAgentHost.AccountRemoved(account);
                 }
+                AccountConfigurationRemoval.CancelPending(App.Config, u.Name);
+                ConfigStore.Save(App.Config);
+                if (Application.Current?.MainWindow is MainWindow main)
+                    main.ConsoleView.OnAccountsRemoved(removed);
+                Dialogs.OfferRemovedAccountCleanup(u.Name, removed);
             }
             await ReloadAsync();
         }

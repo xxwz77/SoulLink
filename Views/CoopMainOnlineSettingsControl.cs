@@ -44,6 +44,7 @@ internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
     private readonly ComboBox _beforeJoin = ActionPicker();
     private readonly ComboBox _whileWaiting = ActionPicker();
     private readonly ComboBox _afterHostedRide = ActionPicker();
+    private readonly ComboBox _onHostedRideFailure = ActionPicker();
     private readonly ComboBox _onRouteB = ActionPicker();
     private readonly TextBox _logPattern = new() { Width = 280, MaxLength = 256 };
     private readonly FrameworkElement _beforeJoinRow;
@@ -57,6 +58,7 @@ internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
     private bool _busy;
     private bool _loaded;
     private bool _linkedFlow;
+    private AutomationFlow? _recovery;
     internal Task Pending { get; private set; } = Task.CompletedTask;
 
     internal CoopMainOnlineSettingsControl()
@@ -78,13 +80,13 @@ internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
         _inputs.Children.Add(_logRow);
         _inputs.Children.Add(Field("确认上线后等车时运行（可选）", _whileWaiting));
         _inputs.Children.Add(Field("本车联机完成并下线后运行（可选）", _afterHostedRide));
+        _inputs.Children.Add(Field("确认本车炸车并下线后运行（可选）", _onHostedRideFailure));
         _inputs.Children.Add(Heading("单机组跑完后的路线 B（不上线）"));
         _inputs.Children.Add(Field("跑完后运行（可选）", _onRouteB));
 
         var buttons = new WrapPanel { Margin = new(0, 8, 0, 0) };
         foreach (var button in new[] { _generate, _open, _clear })
         {
-            if (App.IsCoopClient && button == _open) continue;
             button.SetResourceReference(StyleProperty, "GhostButton");
             button.Margin = new(0, 0, 8, 4);
             buttons.Children.Add(button);
@@ -94,6 +96,7 @@ internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
             block.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         AutomationProperties.SetHelpText(_solo, "选择当前 Windows 会话中执行单机狗粮的 BetterGI 配置组。");
         AutomationProperties.SetHelpText(_soloDragon, "启动所选一条龙，并按其中的配置组顺序运行。完成判断以所选单机狗粮配置组为准。");
+        AutomationProperties.SetHelpText(_onHostedRideFailure, "本轮排程发出的车次确认炸车后，在同一个 Windows 会话启动所选任务一次。");
         AutomationProperties.SetLiveSetting(_status, AutomationLiveSetting.Polite);
         AutomationProperties.SetLiveSetting(_feedback, AutomationLiveSetting.Polite);
         Children.Add(_status);
@@ -104,6 +107,7 @@ internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
         _solo.DropDownOpened += (_, _) => RefreshActions();
         _soloDragon.DropDownOpened += (_, _) => RefreshActions();
         _afterHostedRide.DropDownOpened += (_, _) => RefreshActions();
+        _onHostedRideFailure.DropDownOpened += (_, _) => RefreshActions();
         UpdateJoinFields();
         _generate.Click += (_, _) => Generate();
         _open.Click += (_, _) => OpenFlow();
@@ -145,7 +149,11 @@ internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
         _loaded = false;
         try
         {
-            var settings = CoopMainOnlineRuntime.Settings(target.Key, target.AccountId, target.SoloGroup);
+            _recovery = CoopMainOnlineRuntime.FindFlow(target.Key) == null
+                ? CoopMainOnlineRuntime.RecoverySource(target.Key, target.AccountId) : null;
+            var preview = _recovery == null ? null : CoopMainOnlineRuntime.RecoveryPreview(_recovery, target.Key, target.AccountId);
+            var settings = preview ?? CoopMainOnlineRuntime.Settings(target.Key, target.AccountId, target.SoloGroup);
+            _inputs.Visibility = _recovery != null && preview == null ? Visibility.Collapsed : Visibility.Visible;
             _enabled.IsChecked = settings.Enabled;
             _time.Text = settings.Time.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
             _step.Text = settings.StepSeconds.ToString(CultureInfo.InvariantCulture);
@@ -158,6 +166,7 @@ internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
             LoadActions(_beforeJoin, actions, settings.BeforeJoin);
             LoadActions(_whileWaiting, actions, settings.WhileWaiting);
             LoadActions(_afterHostedRide, actions, settings.AfterHostedRide);
+            LoadActions(_onHostedRideFailure, actions, settings.OnHostedRideFailure);
             LoadActions(_onRouteB, actions, settings.OnRouteB);
             _loaded = true;
         }
@@ -170,14 +179,14 @@ internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
         var actions = ReadActions(target.UserName);
         LoadSoloGroups(actions, ReadAction(_solo).Name);
         LoadSoloDragons(actions, ReadAction(_soloDragon).Name);
-        foreach (var picker in new[] { _beforeJoin, _whileWaiting, _afterHostedRide, _onRouteB })
+        foreach (var picker in new[] { _beforeJoin, _whileWaiting, _afterHostedRide, _onHostedRideFailure, _onRouteB })
             LoadActions(picker, actions, ReadAction(picker));
     }
 
     internal void RefreshStatus()
     {
         if (_target is not { } target) return;
-        _inputs.IsEnabled = _loaded && !_busy;
+        _inputs.IsEnabled = _loaded && !_busy && _recovery == null;
         UpdateGenerateState();
         try
         {
@@ -190,7 +199,7 @@ internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
                 else if (_linkedFlow) _enabled.IsChecked = false;
                 _linkedFlow = hasFlow;
             }
-            _generate.Content = App.IsCoopClient ? "保存大号排程" : hasFlow ? "更新自动化任务" : "生成自动化任务";
+            _generate.Content = _recovery != null ? "拆分并修复原排程" : App.IsCoopClient ? "保存大号排程" : hasFlow ? "更新自动化任务" : "生成自动化任务";
             _open.IsEnabled = !_busy && hasFlow;
             _clear.IsEnabled = !_busy && plan?.HasDelay == true;
             var status = plan switch
@@ -199,6 +208,7 @@ internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
                     $"下次启动单机狗粮 {next:yyyy-MM-dd HH:mm:ss}，累计延后 {delay} 秒。",
                 { Enabled: true } => "当前暂无可安排的下次启动时间。",
                 { Enabled: false } => "狗粮排程已停用。",
+                _ when _recovery != null => $"「{_recovery.DisplayName}」包含失效的联机安排。修复会保留原定时、启停状态和其他任务，今天已触发的安排不会重跑。",
                 _ when hasFlow => "狗粮排程正在刷新运行状态。",
                 _ => App.IsCoopClient ? "尚未保存大号排程。" : "还没有生成自动化任务。"
             };
@@ -218,11 +228,21 @@ internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
     }
 
     private void UpdateGenerateState() => _generate.IsEnabled = _loaded && !_busy &&
-        _solo.SelectedItem is ActionOption { Available: true, Value.Kind: CoopMainOnlineActionKind.Group };
+        (_recovery != null || _solo.SelectedItem is ActionOption { Available: true, Value.Kind: CoopMainOnlineActionKind.Group });
 
     private void Generate()
     {
         if (_busy || _target is not { } target) return;
+        if (_recovery is { } source)
+        {
+            Pending = ChangeAsync(target, async () =>
+            {
+                await CoopMainOnlineRuntime.RecoverAsync(target.Key, target.AccountId, source);
+                if (_target == target) LoadSettings(target);
+                return "已恢复独立联机排程，原流程中的其他任务已保留。";
+            });
+            return;
+        }
         if (!PlcSchedule.TryReadClock(_time.Text, out var time))
         {
             Invalid(_time, "时间请填写 HH:mm 或 HH:mm:ss。");
@@ -260,7 +280,7 @@ internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
             return;
         }
 
-        foreach (var picker in new[] { _soloDragon, _beforeJoin, _whileWaiting, _afterHostedRide, _onRouteB })
+        foreach (var picker in new[] { _soloDragon, _beforeJoin, _whileWaiting, _afterHostedRide, _onHostedRideFailure, _onRouteB })
         {
             if (picker.IsVisible && picker.SelectedItem is ActionOption { Available: false })
             {
@@ -278,6 +298,7 @@ internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
             JoinLogPattern = keyword,
             WhileWaiting = ReadAction(_whileWaiting),
             AfterHostedRide = ReadAction(_afterHostedRide),
+            OnHostedRideFailure = ReadAction(_onHostedRideFailure),
             OnRouteB = ReadAction(_onRouteB)
         };
         Pending = ChangeAsync(target, async () =>
@@ -329,15 +350,25 @@ internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
 
     private void OpenFlow()
     {
-        if (_target is not { } target || Window.GetWindow(this) is not MainWindow window) return;
+        if (_target is not { } target || Window.GetWindow(this) is not { } owner) return;
         try
         {
             var account = CoopRideLaunch.LocalAccounts().SingleOrDefault(account => account.Id == target.AccountId);
-            if (account != null && CoopMainOnlineRuntime.FindFlow(target.Key) is { } flow && flow.AccountId == account.Id)
+            if (account == null || CoopMainOnlineRuntime.FindFlow(target.Key) is not { } flow || flow.AccountId != account.Id)
+                SetFeedback("此会话的自动化任务已变化，请重新生成。");
+            else if (owner is MainWindow window)
                 window.EditOverviewFlow(flow, account);
-            else SetFeedback("此会话的自动化任务已变化，请重新生成。");
+            else if (App.IsCoopClient && owner is CoopClientWindow && App.CoopClientAuthorized && CoopMainOnlineRuntime.FlowAvailable(flow))
+            {
+                if (!CoopMainOnlinePlan.IsStandaloneSupported(flow)) SetFeedback(CoopMainOnlinePlan.StandaloneUnsupported);
+                else
+                {
+                    new FlowEditorWindow(flow, account, App.Config) { Owner = owner }.ShowDialog();
+                    if (_target == target) LoadSettings(target);
+                }
+            }
         }
-        catch (Exception ex) when (IsStorageError(ex)) { SetFeedback("狗粮排程暂时无法读取。"); }
+        catch (Exception ex) when (IsStorageError(ex) || ex is InvalidOperationException) { SetFeedback("狗粮排程暂时无法打开。"); }
         RefreshStatus();
     }
 

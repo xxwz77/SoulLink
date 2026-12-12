@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
+    <Version>1.0.0</Version>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="SoulLink" HintPath="$(SoulLinkHostAssembly)" Private="false" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2592.51" PrivateAssets="all" />
+  </ItemGroup>
+  <Target Name="StageBgiTaskEdit" AfterTargets="Build" Condition="'$(BgiTaskEditModuleStage)' != ''">
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(BgiTaskEditModuleStage)/plugin.dll" />
+  </Target>
+</Project>

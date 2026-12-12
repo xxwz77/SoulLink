@@ -1,0 +1,102 @@
+--- a/cpp/avc444_gpu.hpp
++++ b/cpp/avc444_gpu.hpp
+@@ -30,7 +30,7 @@
+         ComPtr<ID3D11ShaderResourceView> luma, chroma;
+         UINT width=0,height=0;
+     } scratch;
+-    struct Params {UINT x,y,w,h,codedWidth,codedHeight,visibleWidth,visibleHeight,version,auxiliary,convert,pad;};
++    struct Params {UINT x,y,w,h,codedWidth,codedHeight,visibleWidth,visibleHeight,version,auxiliary,convert,fused;};
+     static_assert(sizeof(Params)==48);
+ #ifdef SOULLINK_PRESENT_FIXTURE
+     bool failNextScratchAfterLuma=false;
+@@ -64,7 +64,7 @@
+     HRESULT InitResources(ID3D11Device* owner,UINT w,UINT h) {
+         width=w;height=h;device=owner;device->GetImmediateContext(ctx.GetAddressOf());
+         static constexpr char code[]=R"hlsl(
+-cbuffer Op : register(b0) {uint2 origin; uint2 extent; uint2 coded; uint2 visible; uint version; uint aux; uint convert; uint padding;}
++cbuffer Op : register(b0) {uint2 origin; uint2 extent; uint2 coded; uint2 visible; uint version; uint aux; uint convert; uint fused;}
+ Texture2D<float> Y : register(t0); Texture2D<float2> UV : register(t1);
+ RWTexture2D<uint> history:register(u0); RWTexture2D<uint> result:register(u1);
+ int byteof(float v) {return int(v*255.0+0.5);}
+@@ -104,6 +104,9 @@
+             return;
+         }
+         history[p]=0x80000000u|(uint(uv.y)<<16)|(uint(uv.x)<<8)|uint(yy);
++        // Whole 2x2 primary blocks share one UV. The reconstruction
++        // 4*base - (a+b+c) equals base, so no neighbor reads are needed.
++        if(fused)result[p]=packBGRA(yy,uv);
+         return;
+     }
+     uint base=history[p];
+@@ -157,6 +160,8 @@
+         return hr;
+     }
+ #ifdef SOULLINK_PRESENT_FIXTURE
++    bool referencePath=false;
++    UINT64 copiedPixels=0;
+     void FailNextScratchAfterLuma() {failNextScratchAfterLuma=true;}
+ #endif
+ 
+@@ -196,17 +201,49 @@
+         if(owner.Get()!=device.Get() || td.Format!=DXGI_FORMAT_NV12 || td.MipLevels!=1 ||
+            td.SampleDesc.Count!=1 || td.Usage!=D3D11_USAGE_DEFAULT || td.CPUAccessFlags ||
+            slice>=td.ArraySize || td.Width<codedW || td.Height<codedH)return E_INVALIDARG;
+-        for(auto r:regions) if(r.left<0 || r.top<0 || r.right<=r.left || r.bottom<=r.top ||
+-                                UINT(r.right)>width || UINT(r.bottom)>height)return E_INVALIDARG;
+         if(regions.empty())return S_OK;
++        RECT bounds=regions.front();
++        bool fused=version!=0 && !auxiliary;
++        for(auto r:regions){
++            if(r.left<0 || r.top<0 || r.right<=r.left || r.bottom<=r.top ||
++               UINT(r.right)>width || UINT(r.bottom)>height)return E_INVALIDARG;
++            if((r.left|r.top|r.right|r.bottom)&1L)fused=false;
++            bounds.left=(std::min)(bounds.left,r.left);
++            bounds.top=(std::min)(bounds.top,r.top);
++            bounds.right=(std::max)(bounds.right,r.right);
++            bounds.bottom=(std::max)(bounds.bottom,r.bottom);
++        }
+         const HRESULT hr=EnsureScratch(td);
+         if(FAILED(hr))return hr;
+-        ctx->CopySubresourceRegion(scratch.texture.Get(),0,0,0,0,decoded,slice,nullptr);++sameDeviceCopies;
++        // Include both NV12 planes and complete AVC444v1 16-line bands.
++        // Coded dimensions are multiples of 16 and contain the visible area.
++        const UINT left=UINT(bounds.left)&~15u, top=UINT(bounds.top)&~15u;
++        const UINT right=(UINT(bounds.right)+15u)&~15u, bottom=(UINT(bounds.bottom)+15u)&~15u;
++        const UINT64 area=UINT64(right-left)*(bottom-top), full=UINT64(td.Width)*td.Height;
++        bool partial=area*2<full;
++#ifdef SOULLINK_PRESENT_FIXTURE
++        if(referencePath){partial=false;fused=false;}
++        copiedPixels+=partial?area:full;
++#endif
++        auto copyStrip=[&](UINT x0,UINT x1){
++            const D3D11_BOX box{x0,top,0,x1,bottom,1};
++            ctx->CopySubresourceRegion(scratch.texture.Get(),0,x0,top,0,decoded,slice,&box);
++            ++sameDeviceCopies;
++        };
++        if(!partial){
++            ctx->CopySubresourceRegion(scratch.texture.Get(),0,0,0,0,decoded,slice,nullptr);
++            ++sameDeviceCopies;
++        }else if(auxiliary && version==2){
++            // U and V live in separate halves of the *coded* width.
++            // Each strip's halved UV coordinates cover the p.x/4 reads.
++            copyStrip(left/2,right/2);
++            copyStrip((codedW+left)/2,(codedW+right)/2);
++        }else copyStrip(left,right);
+         ID3D11ShaderResourceView* views[]={scratch.luma.Get(),scratch.chroma.Get()};
+         ID3D11UnorderedAccessView* dest[]={historyView.Get(),outputView.Get()};
+         ctx->CSSetShader(cs.Get(),nullptr,0);ctx->CSSetConstantBuffers(0,1,constants.GetAddressOf());
+         ctx->CSSetShaderResources(0,2,views);ctx->CSSetUnorderedAccessViews(0,2,dest,nullptr);
+-        const UINT phases=version==0?1:2;
++        const UINT phases=(version==0 || fused)?1:2;
+         for(UINT phase=0;phase<phases;++phase){
+             for(auto r:regions) {
+                 // A modified neighbor can change the even/even reconstructed pixel of its 2x2 block.
+@@ -214,7 +251,7 @@
+                 // Track the final shader footprint, including AVC444's
+                 // reconstructed even/even neighbor, not just the wire region.
+                 if(phase+1==phases)MarkChanged(r);
+-                Params p{UINT(r.left),UINT(r.top),UINT(r.right-r.left),UINT(r.bottom-r.top),codedW,codedH,width,height,version,UINT(auxiliary),phase,0};
++                Params p{UINT(r.left),UINT(r.top),UINT(r.right-r.left),UINT(r.bottom-r.top),codedW,codedH,width,height,version,UINT(auxiliary),phase,UINT(fused)};
+                 ctx->UpdateSubresource(constants.Get(),0,nullptr,&p,0,0);
+                 ctx->Dispatch((p.w+15)/16,(p.h+7)/8,1);++dispatches;
+             }

@@ -40,7 +40,7 @@ internal sealed class DevSustainSession : IDevEnduranceSession,IExactNativeManua
     private long _wireRevision;
     private bool _terminal,_named;
     private readonly bool _supportsManualInput;
-    private sealed record ManualFacts(NativeFrameRoute Route,ulong Published,ulong SuppressedThrough,ulong HiddenThrough);
+    private sealed record ManualFacts(NativeFrameRoute Route,ulong Published,ulong SuppressedThrough,ulong HiddenThrough,ulong Generation);
     private ManualFacts? _manualFacts;
     private sealed record WindowsFacts(SameStreamSessionHint Scope);
     private WindowsFacts? _windowsFacts;
@@ -53,7 +53,11 @@ internal sealed class DevSustainSession : IDevEnduranceSession,IExactNativeManua
             width is <200 or >4096 || height is <200 or >4096 || (long)width*height>8_388_608)
             throw new ArgumentException("Invalid exact test attempt or surface");
         Attempt=attempt;_owned=owned;_width=width;_height=height;_size=checked(Header+width*height*4);
+#if NATIVE_RDP_CONNECTION_WORKER
+        _buffers=owned is NativeRdpWorkerBitmap {MappedRaster:{} mapping}?new(_size,mapping):new(_size);
+#else
         _buffers=new(_size);
+#endif
         _startupTiming=startupTiming;
         if(owned is IDevSustainOutputNative)_control=new(attempt,clock??TimeProvider.System);
         _supportsManualInput=owned is IDevSustainManualWriter {HasManualWriter:true};
@@ -94,13 +98,25 @@ internal sealed class DevSustainSession : IDevEnduranceSession,IExactNativeManua
         if(facts==null || presenterEpoch<=0 ||
             !NativeManualScope.PaintUsable(painted,facts.Published,facts.SuppressedThrough,facts.HiddenThrough))return null;
         var route=facts.Route;
-        return new(Attempt.Id,route.TransportEpoch,route.ShareGeneration,route.ShareId,_width,_height,presenterEpoch,painted);
+        return new(Attempt.Id,route.TransportEpoch,route.ShareGeneration,route.ShareId,_width,_height,presenterEpoch,painted,facts.Generation);
     }
 
     private void PublishManualFacts()
     {
-        var facts=_supportsManualInput && !_terminal && _named && _route is {} route && _published>_suppressedThrough &&
-            _lastOutput?.MayBeSuppressing!=true ? new ManualFacts(route,_published,_suppressedThrough,_hiddenThrough) : null;
+        ulong floor=_suppressedThrough, generation=0;
+        if (_owned is ICpuGfxInput { RequiresGfxProof:true } gfx)
+        {
+            var proof=gfx.InputProof;
+            if(!proof.Matches(ReadWindowsSessionHint(),_published))
+            {
+                Volatile.Write(ref _manualFacts,null);
+                return;
+            }
+            floor=Math.Max(floor,proof.Floor);
+            generation=proof.Generation;
+        }
+        var facts=_supportsManualInput && !_terminal && _named && _route is {} route && _published>floor &&
+            _lastOutput?.MayBeSuppressing!=true ? new ManualFacts(route,_published,floor,_hiddenThrough,generation) : null;
         Volatile.Write(ref _manualFacts,facts);
     }
 
@@ -112,8 +128,8 @@ internal sealed class DevSustainSession : IDevEnduranceSession,IExactNativeManua
             if(_route is not {} route || route.TransportEpoch!=input.Transport ||
                 route.ShareGeneration!=input.ShareEpoch || route.ShareId!=input.ShareId)return 0x401;
             bool relock=input.Action==(uint)NativeManualAction.Relock;
-            if(!relock && (_terminal || !_named || _lastOutput?.MayBeSuppressing==true ||
-                !NativeManualScope.PaintUsable(input.Painted,_published,_suppressedThrough,_hiddenThrough)))return 0x405;
+            if(!relock && (_manualFacts is not {} facts ||
+                !NativeManualScope.PaintUsable(input.Painted,facts.Published,facts.SuppressedThrough,facts.HiddenThrough)))return 0x405;
             return owned.WriteInput(in input);
         }
     }
@@ -127,8 +143,7 @@ internal sealed class DevSustainSession : IDevEnduranceSession,IExactNativeManua
             DevSustainFrameBuffers.Lease? lease=surface.Visible?_buffers.Rent(surface.Accounting,surface.CopyMode):null;
             try
             {
-                byte[]? packet=lease?.Data;
-                surface.Accounting?.Poll(surface.CopyMode,packet!=null,surface.Visible && lease==null);
+                surface.Accounting?.Poll(surface.CopyMode,lease!=null,surface.Visible && lease==null);
                 // If hidden locally, there may be one newer complete surface in the
                 // bounded native raster even though the desktop now sits still. Allow
                 // exactly the newest observed hidden revision, not an older raster
@@ -140,14 +155,19 @@ internal sealed class DevSustainSession : IDevEnduranceSession,IExactNativeManua
                 DevSustainReply next;
                 if(_control!=null && _owned is IDevSustainOutputNative controlPeer)
                 {
-                    bool requested=surface.RequestsRemotePause && packet==null && surface.RemoteModeStillCurrent?.Invoke()==true;
+                    bool requested=surface.RequestsRemotePause && lease==null && surface.RemoteModeStillCurrent?.Invoke()==true;
                     uint intent=_control.ChooseIntent(requested,surface.IdleProof,_named);
-                    var report=controlPeer.PollOutput(packet,after,PollWaitMs,intent);
+                    var report=
+#if NATIVE_RDP_CONNECTION_WORKER
+                        controlPeer is NativeRdpWorkerBitmap {MappedRaster:not null} worker
+                        ? worker.PollMapped(lease,after,PollWaitMs,intent) :
+#endif
+                        controlPeer.PollOutput(lease?.Data,after,PollWaitMs,intent);
                     next=report.Sustain;
                     if(next.Stop is 1 or 2 or 3 && !_control.Observe(report))return ValueTask.FromResult(End(0x105));
                     if(next.Stop is 1 or 2 or 3)_lastOutput=_control.Read();
                 }
-                else next=_owned.Poll(packet,after,PollWaitMs);
+                else next=_owned.Poll(lease?.Data,after,PollWaitMs);
                 ct.ThrowIfCancellationRequested();
                 if(next.Stop is not (1 or 2 or 3))
                 {
@@ -183,7 +203,7 @@ internal sealed class DevSustainSession : IDevEnduranceSession,IExactNativeManua
                     return ValueTask.FromResult(new EndurancePoll(Attempt,newPdus>0 ? EndurancePollKind.TransportPulse :
                         EndurancePollKind.Waiting,null,_named,newPdus,Output:_lastOutput));
                 }
-                if(packet==null || next.FrameBytes!=_size || !NativeCompleteFrame.TryDecode(packet,out var image))
+                if(lease==null || next.FrameBytes!=_size || !NativeCompleteFrame.TryDecode(lease.Bytes,out var image))
                     return ValueTask.FromResult(End(0x103));
                 if(image.Route.Width!=_width || image.Route.Height!=_height)return ValueTask.FromResult(End(0x106));
                 if(image.Route!=same || image.Revision<=_wireRevision || next.PublishedSequence!=_surface ||
@@ -201,7 +221,7 @@ internal sealed class DevSustainSession : IDevEnduranceSession,IExactNativeManua
                 lease=null; // sole return right is now owned by the latest-frame queue/presenter.
                 return ValueTask.FromResult(new EndurancePoll(Attempt,EndurancePollKind.NewFrame,frame,_named,newPdus,Output:_lastOutput));
             }
-            finally {lease?.Dispose();PublishManualFacts();PublishWindowsFacts();}
+            finally {lease?.Dispose();PublishWindowsFacts();PublishManualFacts();}
         }
     }
 

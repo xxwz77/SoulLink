@@ -405,6 +405,15 @@ internal static class DataCenterLoad
                 });
                 RunRecordStore.AddRawEvents(new[] { Row(user, 5), Row(user, 10), Row(user, 15), Row(user, 20) });
             }
+            string staleRun = accounts[0] + "-older-open-run";
+            DateTime staleDate = date.AddDays(-5);
+            RunRecordStore.AddRun(new()
+            {
+                Account = accounts[0], RunId = staleRun, GroupName = "Older run",
+                StartAtMs = new DateTimeOffset(staleDate.AddHours(1)).ToUnixTimeMilliseconds(),
+                StartDay = staleDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                SrcFileStart = "better-genshin-impact" + staleDate.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".log"
+            });
             await RunRecordStore.FlushAsync();
 
             async Task<RunRecordStore.RunLogPage> Page(string user, RunRecordStore.RunLogCursor after = null, int offset = 0)
@@ -438,6 +447,21 @@ internal static class DataCenterLoad
                 Expect(await Page(accounts[i], next[i].Next), accounts[i], false, 20);
             }
             Console.WriteLine("PASS isolated concurrent account pages, offset compatibility, and continuation across earlier backfill.");
+
+            RunRecordStore.AddRoute(new()
+            {
+                RunId = staleRun, RouteId = staleRun + "-route", Name = "Shared source route", Kind = "script",
+                StartAtMs = start + 10_000, EndAtMs = start + 17_000, SrcFile = file, State = "Finished"
+            });
+            RunRecordStore.AddRun(new()
+            {
+                Account = accounts[0], RunId = accounts[0] + "-same-source-run", GroupName = "Same source run",
+                StartAtMs = start + 20_000, StartDay = day, SrcFileStart = file
+            });
+            await RunRecordStore.FlushAsync();
+            Expect(await Page(accounts[0]), accounts[0], false, 5, 7);
+            Expect(await Page(accounts[1]), accounts[1], true, 5, 7);
+            Console.WriteLine("PASS different source files do not suppress logs; shared file windows stay ambiguous at inclusive boundaries.");
 
             void AddPick(string user, string kind, string item, int second) =>
                 RunRecordStore.AddPickEvent(new()

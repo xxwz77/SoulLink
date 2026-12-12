@@ -82,7 +82,7 @@ internal static partial class MobileUpdateService
             {
                 var binding = ResolveBinding(config, account.Id, kind);
                 var afterUpdate = kind == Bgi && binding != null
-                    ? ActionName(ExperimentalModule.EffectiveAction(config.Settings, binding.User, binding.Exe)) : "";
+                    ? ActionName(config.Settings.GetBgiUpdateAction(binding.User, binding.Exe)) : "";
                 return (Target: new CatalogTarget(account.Id, account.Caption,
                     binding != null && config.Settings.IsRemoteControlEnabledFor(account.Id), afterUpdate), Binding: binding);
             }).DistinctBy(candidate => candidate.Target.accountId).ToArray();
@@ -175,7 +175,7 @@ internal static partial class MobileUpdateService
                 ? settings.BgiDeleteLocalPackageAfterSuccess : settings.BgiDeleteDownloadedPackageAfterSuccess);
             var request = new Request(binding, kind, offer, settings.BgiBackupUserBeforeUpdate,
                 deletePackage, kind == Bgi ? PackageDirectory(settings) : "",
-                kind == Bgi ? ExperimentalModule.EffectiveAction(settings, binding.User, binding.Exe) : new BgiAfterUpdateAction(),
+                kind == Bgi ? settings.GetBgiUpdateAction(binding.User, binding.Exe) : new BgiAfterUpdateAction(),
                 kind == Routes ? RouteSettings(settings.RouteUpdate, binding.Route!) : null,
                 kind == Routes ? settings.RouteUpdate.EffectiveCloudUrl : null);
             if (Jobs.Count >= MaxJobs)
@@ -223,7 +223,9 @@ internal static partial class MobileUpdateService
     private static object Catalog(CatalogTarget[] targets, CatalogSource[] sources, CatalogPackage[] packages, string message)
         => new { ok = true, targets, sources, packages, message,
             bgiTrustEnabled = BgiTrust.Enabled, bgiTrustDevice = BgiTrust.Enabled ? RemoteLink.BgiTrustDevice : "",
-            bgiTrustAccountUrl = BgiTrust.AccountPageUrl(), experimentalEnabled = ExperimentalModule.Enabled };
+            // Older update forms read experimentalEnabled as BGI resume capability.
+            // Android preview downloads require a separate, authenticated grant.
+            bgiTrustAccountUrl = BgiTrust.AccountPageUrl(), resumeSupported = true, experimentalEnabled = true };
 
     private static object Error(string message) => new { ok = false, message, error = message };
 
@@ -386,7 +388,7 @@ internal static partial class MobileUpdateService
                 var settings = config.Settings;
                 bool deleteCurrent = request.Offer?.Source == BgiOnlineSources.Source.Local
                     ? settings.BgiDeleteLocalPackageAfterSuccess : settings.BgiDeleteDownloadedPackageAfterSuccess;
-                if (ExperimentalModule.EffectiveAction(settings, current.User, current.Exe) != request.AfterUpdate
+                if (settings.GetBgiUpdateAction(current.User, current.Exe) != request.AfterUpdate
                     || settings.BgiBackupUserBeforeUpdate != request.BackupBgi || deleteCurrent != request.DeletePackage
                     || PackageDirectory(settings) != request.PackageDirectory) return false;
             }

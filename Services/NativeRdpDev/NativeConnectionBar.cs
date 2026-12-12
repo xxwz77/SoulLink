@@ -50,8 +50,9 @@ internal sealed class NativeConnectionBar : Border
         Padding = new Thickness(5, 2, 1, 2);
         Height = ItemHeight + 6;
         BorderThickness = new Thickness(1);
+        SetResourceReference(BackgroundProperty, "DialogSurface");
         SetResourceReference(BorderBrushProperty, "StrokeSoft");
-        _details.SetResourceReference(StyleProperty, "Caption");
+        _details.SetResourceReference(StyleProperty, "BaseText");
 
         _details.FontSize = LabelSize;
         _details.MaxWidth = 165;
@@ -178,7 +179,7 @@ internal sealed class NativeConnectionBar : Border
         dot.Width = dot.Height = 7;
         dot.Margin = new Thickness(0, 0, 6, 0);
         dot.VerticalAlignment = VerticalAlignment.Center;
-        label.SetResourceReference(StyleProperty, "Caption");
+        label.SetResourceReference(StyleProperty, "BaseText");
         label.FontSize = LabelSize;
         label.VerticalAlignment = VerticalAlignment.Center;
         var panel = new StackPanel

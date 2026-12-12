@@ -429,11 +429,11 @@ internal static partial class RouteRepository
                     if (expanded > MaxExpandedPackBytes) throw new InvalidDataException("路线文件夹不能超过 4 GiB。");
                     using var destination = archive.CreateEntry(route, CompressionLevel.Fastest).Open();
                     CopyBoundedAsync(source, destination, 16L * 1024 * 1024, ct).GetAwaiter().GetResult();
-                    if (file.Length > MaxPackBytes) throw new InvalidDataException("压缩后的路线包不能超过 512 MiB。");
+                    if (file.Length > MaxPackBytes) throw new InvalidDataException("压缩后的路线包不能超过 64 MB。");
                 }
             }
         }
-        if (file.Length > MaxPackBytes) throw new InvalidDataException("压缩后的路线包不能超过 512 MiB。");
+        if (file.Length > MaxPackBytes) throw new InvalidDataException("压缩后的路线包不能超过 64 MB。");
     }
 
     private static string NormalizeRoot(string path)

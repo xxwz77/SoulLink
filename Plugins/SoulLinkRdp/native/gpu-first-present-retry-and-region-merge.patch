@@ -1,0 +1,277 @@
+diff --git a/src/gpu_gfx.rs b/src/gpu_gfx.rs
+index 4da2acf..7d33930 100644
+--- a/src/gpu_gfx.rs
++++ b/src/gpu_gfx.rs
+@@ -41,10 +41,50 @@ pub(crate) struct Target {
+ #[derive(Default)]
+ struct Observation{stage:u32,width:u32,height:u32,slice:u32,copies:u32,dispatches:u32,retries:u32}
+ #[repr(C)]
++#[derive(Clone,Copy)]
+ struct Rect{left:i32,top:i32,right:i32,bottom:i32}
+ impl From<&ExclusiveRectangle> for Rect{
+     fn from(r:&ExclusiveRectangle)->Self{Self{left:r.left.into(),top:r.top.into(),right:r.right.into(),bottom:r.bottom.into()}}
+ }
++// GPU kernels read one decoded unit at a time. Their writes depend on the
++// pixel coordinates, so merging identical bands preserves both phase masks.
++// In the AVC444 conversion phase, expanding odd origins to their 2x2 block
++// also preserves the union: each written pixel expands independently.
++fn merge_adjacent_regions(regions: &mut Vec<Rect>) {
++    if regions.len() < 2 { return; }
++    merge_region_bands(regions, true);
++    let before_vertical = regions.len();
++    merge_region_bands(regions, false);
++    if regions.len() < before_vertical {
++        merge_region_bands(regions, true);
++    }
++}
++
++fn merge_region_bands(regions: &mut Vec<Rect>, horizontal: bool) {
++    let band = |r: &Rect| {
++        if horizontal { (r.top, r.bottom, r.left, r.right) }
++        else { (r.left, r.right, r.top, r.bottom) }
++    };
++    regions.sort_unstable_by_key(band);
++    let mut count = 0;
++    for index in 0..regions.len() {
++        let next = regions[index];
++        if count != 0 {
++            let last = &mut regions[count - 1];
++            let (lo, hi, _, end) = band(last);
++            let (next_lo, next_hi, next_start, next_end) = band(&next);
++            if (lo, hi) == (next_lo, next_hi) && next_start <= end {
++                if horizontal { last.right = end.max(next_end); }
++                else { last.bottom = end.max(next_end); }
++                continue;
++            }
++        }
++        regions[count] = next;
++        count += 1;
++    }
++    regions.truncate(count);
++}
++
+ unsafe extern "C"{
+     fn sl_gpu_tab_open(hwnd:*mut c_void,low:u32,high:i32,w:u32,h:u32,output:*mut usize,o:*mut Observation)->i32;
+     fn sl_gpu_tab_configure(handle:usize,layout:u32,w:u32,h:u32,cropped:u32,o:*mut Observation)->i32;
+@@ -188,7 +228,8 @@ impl GpuProbe {
+             _=>return Err(self.fail(Reason::Capability,0)),
+         };
+         let handle=self.configure(codec,stream.data,layout)?;
+-        let regions:Vec<_>=stream.rectangles.iter().map(Rect::from).collect();
++        let mut regions:Vec<_>=stream.rectangles.iter().map(Rect::from).collect();
++        merge_adjacent_regions(&mut regions);
+         self.update_status(|s|s.decoder_calls=s.decoder_calls.saturating_add(1));
+         let mut o=Observation::default();
+         let hr=unsafe{sl_gpu_tab_decode(handle,stream.data.as_ptr(),stream.data.len() as u32,u32::from(auxiliary),
+@@ -314,13 +355,27 @@ impl GpuProbe {
+         Ok(())
+     }
+ 
+-    fn present_candidate(&mut self,now:Instant,revealed:bool)->Option<(u32,u32)> {
+-        if self.visible && self.present_pending && self.active.as_ref().is_none_or(|frame|!frame.changed) &&
+-            !self.pending_mixed && self.mapped.is_some() && let Some(candidate)=self.committed
+-            && self.cadence.admit(now,revealed) {
+-            return Some(candidate);
++    fn pending_completed_frame(&self)->Option<(u32,u32)> {
++        if self.failed || !self.visible || !self.present_pending || self.pending_mixed ||
++            self.mapped.is_none() || self.active.as_ref().is_some_and(|frame|frame.changed) {
++            return None;
+         }
+-        None
++        self.committed
++    }
++
++    fn first_present_retry_deadline(&self)->Option<Instant> {
++        let (_, mask) = self.pending_completed_frame()?;
++        if self.verified || mask==0 || !self.ticket.named() {return None;}
++        let retry_at = self.cadence.retry_at?;
++        if let Some(last)=self.cadence.last_attempt.filter(|_|self.cadence.reduced) {
++            return Some(retry_at.max(last+PresentCadence::REDUCED_INTERVAL));
++        }
++        Some(retry_at)
++    }
++
++    fn present_candidate(&mut self,now:Instant,revealed:bool)->Option<(u32,u32)> {
++        let candidate = self.pending_completed_frame()?;
++        self.cadence.admit(now,revealed).then_some(candidate)
+     }
+ 
+     fn present_if_ready(&mut self,revealed:bool)->PduResult<()> {
+@@ -468,6 +523,14 @@ fn change_probe<T>(result:&mut ConnectionResult,change:impl FnOnce(&mut GpuProbe
+     Some(change(channel.processor_mut()))
+ }
+ 
++pub(crate) fn first_present_retry_deadline(result:&ConnectionResult)->Option<Instant> {
++    probe(result)?.first_present_retry_deadline()
++}
++
++pub(crate) fn retry_first_present(result:&mut ConnectionResult)->PduResult<()> {
++    change_probe(result,|probe|probe.present_if_ready(false)).unwrap_or(Ok(()))
++}
++
+ pub(crate) fn set_visible(result:&mut ConnectionResult,visible:bool)->PduResult<()> {
+     change_probe(result,|probe|probe.set_visible(visible)).unwrap_or(Ok(()))
+ }
+@@ -505,6 +568,69 @@ pub(crate) fn status(result:&ConnectionResult)->Option<Status>{
+ mod presentation_modes {
+     use super::*;
+ 
++    const GRID_WIDTH: i32 = 39;
++    const GRID_HEIGHT: i32 = 33;
++
++    fn painted_pixels(rectangles: &[Rect], conversion: bool) -> Vec<bool> {
++        let mut pixels = vec![false; (GRID_WIDTH * GRID_HEIGHT) as usize];
++        for r in rectangles {
++            assert!(0 <= r.left && r.left < r.right && r.right <= GRID_WIDTH);
++            assert!(0 <= r.top && r.top < r.bottom && r.bottom <= GRID_HEIGHT);
++            let (left, top) = if conversion { (r.left & !1, r.top & !1) }
++                else { (r.left, r.top) };
++            for y in top..r.bottom {
++                let row = y * GRID_WIDTH;
++                pixels[(row + left) as usize..(row + r.right) as usize].fill(true);
++            }
++        }
++        pixels
++    }
++
++    fn assert_exact_region_merge(mut rectangles: Vec<Rect>) -> usize {
++        let expected = [painted_pixels(&rectangles, false), painted_pixels(&rectangles, true)];
++        let original_len = rectangles.len();
++        merge_adjacent_regions(&mut rectangles);
++        assert!(rectangles.len() <= original_len);
++        assert_eq!(painted_pixels(&rectangles, false), expected[0]);
++        assert_eq!(painted_pixels(&rectangles, true), expected[1]);
++        rectangles.len()
++    }
++
++    #[test]
++    fn adjacent_tiles_merge_and_single_pixel_gaps_remain() {
++        let tiles = (1..25).rev().flat_map(|top| {
++            (1..19).rev().map(move |left| Rect { left, top, right: left+1, bottom: top+1 })
++        }).collect();
++        assert_eq!(assert_exact_region_merge(tiles), 1);
++        assert_eq!(assert_exact_region_merge(vec![
++            Rect { left: 1, top: 1, right: 4, bottom: 4 },
++            Rect { left: 5, top: 1, right: 8, bottom: 4 },
++            Rect { left: 1, top: 5, right: 4, bottom: 8 },
++        ]), 3);
++    }
++
++    #[test]
++    fn randomized_region_merge_preserves_gpu_pixel_coverage_in_both_phases() {
++        let mut seed = 0x59f1_2d8bu32;
++        let mut next = |limit: i32| {
++            seed ^= seed << 13;
++            seed ^= seed >> 17;
++            seed ^= seed << 5;
++            (seed % limit as u32) as i32
++        };
++        for _ in 0..384 {
++            let count = next(160);
++            let rectangles = (0..count).map(|_| {
++                let left = next(GRID_WIDTH);
++                let top = next(GRID_HEIGHT);
++                let right = left + 1 + next((GRID_WIDTH-left).min(7));
++                let bottom = top + 1 + next((GRID_HEIGHT-top).min(7));
++                Rect { left, top, right, bottom }
++            }).collect();
++            assert_exact_region_merge(rectangles);
++        }
++    }
++
+     #[test]
+     fn hidden_and_reduced_frames_ack_and_replace_pending_without_present() {
+         let evidence=Arc::new(Mutex::new(Status::default()));
+@@ -551,6 +677,9 @@ mod presentation_modes {
+         assert_eq!(probe.present_candidate(now,false),Some((17,2)));
+         probe.observe_present(17,2,1,now).unwrap(); // DXGI backpressure
+         assert_eq!(probe.sequence,0);
++        assert_eq!(probe.first_present_retry_deadline(),None); // Login identity is still unconfirmed.
++        probe.ticket.attest_fixture();
++        assert_eq!(probe.first_present_retry_deadline(),Some(now+ms(16)));
+         assert_eq!(probe.present_candidate(now+ms(15),false),None);
+         // A frame that has merely started has not modified the complete desktop.
+         probe.active=Some(Frame{wire:18,changed:false,codec_mask:0});
+@@ -558,10 +687,19 @@ mod presentation_modes {
+         probe.observe_present(17,2,1,now+ms(16)).unwrap();
+         // An auxiliary update also dirties the atlas and cannot be shown before EndFrame.
+         probe.active.as_mut().unwrap().changed=true;
++        assert_eq!(probe.first_present_retry_deadline(),None);
+         assert_eq!(probe.present_candidate(now+ms(32),false),None);
+         probe.active=None;
++        probe.pending_mixed=true;
++        assert_eq!(probe.first_present_retry_deadline(),None);
++        probe.pending_mixed=false;
++        probe.visible=false;
++        assert_eq!(probe.first_present_retry_deadline(),None);
++        probe.visible=true;
++        assert_eq!(probe.first_present_retry_deadline(),Some(now+ms(32)));
+         assert_eq!(probe.present_candidate(now+ms(32),false),Some((17,2)));
+         probe.observe_present(17,2,0,now+ms(32)).unwrap();
++        assert_eq!(probe.first_present_retry_deadline(),None);
+         assert_eq!(probe.present_candidate(now+ms(100),false),None);
+         let status=*evidence.lock().unwrap();
+         assert_eq!((status.last_frame,status.present_sequence,status.presented,status.cpu_readbacks),(17,1,1,0));
+diff --git a/src/avc_wire_probe.rs b/src/avc_wire_probe.rs
+index edaefd7..cbbf2d5 100644
+--- a/src/avc_wire_probe.rs
++++ b/src/avc_wire_probe.rs
+@@ -198,6 +198,16 @@ fn message_channel(user:u16,channel:u16,payload:&[u8])->PduResult<Vec<u8>>{
+     // Other valid message security headers carry no login or graphics evidence.
+     Ok(reply.into_inner())
+ }
++#[cfg(feature="a3-gpu-tab")]
++async fn wire_before_present_retry<T>(
++    read:impl std::future::Future<Output=T>,retry_at:std::time::Instant,
++)->Option<T>{
++    // timeout_at polls the read first. An already-due retry must also run
++    // when the peer continuously supplies PDUs without changing the desktop.
++    if std::time::Instant::now()>=retry_at{return None;}
++    tokio::time::timeout_at(tokio::time::Instant::from_std(retry_at),read).await.ok()
++}
++
+ pub(crate) async fn first_unit<S:ironrdp_tokio::FramedRead+ironrdp_tokio::FramedWrite>(
+     framed:&mut ironrdp_tokio::Framed<S>,result:&mut ConnectionResult,ticket:Arc<Ticket>,expected:(&str,&str),diag:&Diag,
+ )->u32{
+@@ -242,7 +252,19 @@ pub(crate) async fn first_unit<S:ironrdp_tokio::FramedRead+ironrdp_tokio::Framed
+         }
+         if ticket.done.load(Acquire){return Ok(1)}
+         for _ in 0..512{
++            #[cfg(not(feature="a3-gpu-tab"))]
+             let (kind,raw)=framed.read_pdu().await.map_err(|_|2u32)?;
++            #[cfg(feature="a3-gpu-tab")]
++            let (kind,raw)=loop {
++                let Some(retry_at)=crate::gpu_gfx::first_present_retry_deadline(result) else {
++                    break framed.read_pdu().await.map_err(|_|2u32)?;
++                };
++                if let Some(wire)=wire_before_present_retry(framed.read_pdu(),retry_at).await {
++                    break wire.map_err(|_|2u32)?;
++                }
++                crate::gpu_gfx::retry_first_present(result).map_err(map_err)?;
++                if ticket.done.load(Acquire){return Ok(1)}
++            };
+             if kind==Action::FastPath{continue;}
+             mark(15);
+             if let Some(response)=route(result,&raw,diag).map_err(map_err)?{
+@@ -288,6 +310,21 @@ pub(crate) fn activation_diag(err:&ironrdp_connector::ConnectorError)->(u32,u32,
+     };
+     (kind,f,l.line())
+ }
++#[cfg(all(test,feature="a3-gpu-tab"))]
++#[test]
++fn first_present_retry_wakes_on_idle_and_runs_before_more_ready_wire() {
++    use std::{future::{pending,ready},time::{Duration,Instant}};
++    let runtime=tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
++    runtime.block_on(async {
++        let due=Instant::now()+Duration::from_millis(5);
++        assert_eq!(wire_before_present_retry(pending::<u8>(),due).await,None);
++        assert!(Instant::now()>=due);
++        assert_eq!(wire_before_present_retry(ready(7u8),due).await,None);
++        let later=Instant::now()+Duration::from_secs(5);
++        assert_eq!(wire_before_present_retry(ready(7u8),later).await,Some(7));
++    });
++}
++
+ #[cfg(test)]
+ mod replay {
+     use super::*;

@@ -148,7 +148,15 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
             _statusTick ??= TickHub.RegisterVisualFrames(5, _ => TickStatus());
         };
         Unloaded += (_, _) => DetachPresentationWindow();
-        _view.IsVisibleChanged += (_, _) => RefreshLocalPresentation(ReadPictureStatus().Ready);
+        _view.IsVisibleChanged += (_, _) =>
+        {
+            if (_view.Content is NativeRdpFrameViewport cpu) cpu.RefreshViewportClip();
+            RefreshLocalPresentation(ReadPictureStatus().Ready);
+        };
+        _view.SizeChanged += (_, _) =>
+        {
+            if (_view.Content is NativeRdpFrameViewport) RefreshWindowClip();
+        };
         LayoutUpdated += (_, _) =>
         {
             if (!IsVisible) return;
@@ -195,6 +203,17 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     internal bool IsReadOnlyGfx => _view.Content is NativeRdpFrameViewport {IsReadOnlyGfx:true};
     internal bool ShowsConnectionInfo => _connectionBar.IsVisible;
     internal void RefreshConnectionInfo() => UpdateStatus();
+    internal Func<bool>? IsSelectedPicture { get; set; }
+    internal Func<bool>? IsFullScreen { get; set; }
+    internal Action? ToggleScreen { get; set; }
+
+    internal RelayClient? FindLookRelay(NativeManualScope scope)
+    {
+        if (IsSelectedPicture?.Invoke()!=true || IsReadOnlyGfx || ReadRemoteMaskOwner() is not {} owner ||
+            owner.Wire.TransportEpoch!=scope.Transport || owner.Wire.ShareEpoch!=scope.ShareEpoch ||
+            owner.Wire.ShareId!=scope.ShareId || owner.Windows.Id!=owner.Wire.SessionId) return null;
+        return _findCaptureRelay?.Invoke(owner.Windows.Id);
+    }
     internal Button TilePresentationModeButton => _connectionBar.ModeButton;
     internal Button TileScaleButton => _connectionBar.ScaleButton;
     internal Button TileMaskButton => _connectionBar.MaskButton;
@@ -202,16 +221,9 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     internal bool ConnectionTakeoverRequestsRelease => _connectionBar.TakeoverRequestsRelease;
     internal bool IsPointerOverConnectionCommands => _connectionBar.Commands.IsMouseOver || ConnectionTakeoverButton.IsMouseOver;
     internal NativeTabLogoffCommand.Owner? ReadNativeLogoffOwner()=>ReadPictureStatus().Ready?GetLogoffOwner():null;
-    internal NativeTabLogoffCommand.Owner? ReadRemoteMaskOwner()
-    {
-        if (!ReadPictureStatus().Ready) return null;
-#if NATIVE_A3_RETAINED_GPU
-        if (_view.Content is NativeGpuTabViewport gpu) return gpu.ReadRemoteMaskOwner?.Invoke();
-#endif
-        return GetLogoffOwner();
-    }
+    internal NativeTabLogoffCommand.Owner? ReadRemoteMaskOwner()=>ReadNativeLogoffOwner();
     private NativeTabLogoffCommand.Owner? GetLogoffOwner()=>
-        (_view.Content as NativeRdpFrameViewport)?.ReadNativeLogoff?.Invoke();
+        (_view.Content as INativeSessionOwnerView)?.ReadSessionOwner();
     internal DevRdpRasterSize? ApplyGpuViewportFit(NativeRdpFit fit)
     {
 #if NATIVE_A3_RETAINED_GPU
@@ -363,8 +375,8 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         ApplyRemoteMaskInputGuard();
         var (s,ready)=ReadPictureStatus();
         _initialPictureMode.Begin(s.Generation,_initialPictureSetting?.Invoke()??Models.RdpRenderMode.Normal);
-        var reported=(s.State,s.Generation,ready,ready && GetLogoffOwner()!=null,
-            ready ? ReadRemoteMaskOwner()?.Wire : null);
+        var owner = ready ? GetLogoffOwner() : null;
+        var reported=(s.State,s.Generation,ready,owner!=null,owner?.Wire);
         if(_pictureReported!=reported)
         {
             _pictureReported=reported;
@@ -389,6 +401,22 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         RefreshCaptureDemand(ready ? ReadRemoteMaskOwner() : null);
         RefreshRemoteMaskFrameCapture(ready);
         if(ready && _presentationReported?.Requested==DevGraphicsMode.Auto)RefreshAutoProtection();
+        else
+        {
+            bool background=ready &&
+#if NATIVE_A3_RETAINED_GPU
+                (gpu?.MayPauseBackground ?? NativeTabPresentation.MayPauseBackground(_view));
+#else
+                NativeTabPresentation.MayPauseBackground(_view);
+#endif
+            if (!background) _autoBgiIdle.Reset();
+            bool idle=background && ObserveBgiIdle(Environment.TickCount64).IdleElapsed;
+#if NATIVE_A3_RETAINED_GPU
+            if (gpu!=null) gpu.SetBackgroundIdle(idle);
+            else
+#endif
+                NativeTabPresentation.SetBackgroundIdle(_view,idle);
+        }
 #if NATIVE_A3_RETAINED_GPU
         gpu?.SetManualPauseMaskReady(ready && _remoteMaskInputOwner==null);
 #endif
@@ -413,9 +441,10 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         if (LocalPresentationAvailable())
         {
             var manual = ready ? ManualView : null;
+            if (manual is NativeManualCaptureView active) active.Picture = this;
             var input = manual?.InspectManualInput() ?? NativeManualCondition.Unavailable;
             SetInputProtectionBorder(manual != null && !IsReadOnlyGfx && input != NativeManualCondition.Taken);
-            if (showDetails) _connectionBar.Update(ConnectedGraphicsDescription(), IsReadOnlyGfx, input, NeedsAutoWake(presentation), _freeLook?.Invoke()==true);
+            if (showDetails) _connectionBar.Update(ConnectedGraphicsDescription(), IsReadOnlyGfx, input, NeedsAutoWake(presentation), manual is NativeManualCaptureView { Looking:true } || _freeLook?.Invoke()==true);
         }
         (DevGraphicsMode,DevActualGraphicsMode,NativeTabFreezeState,bool,DevNativeOutputState?,bool,bool,
             RdpAutoBgiStatus,bool,bool)? signature=presentation is {} state
@@ -507,6 +536,12 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
 
     internal void RefreshWindowClip()
     {
+        if (_view.Content is NativeRdpFrameViewport cpu)
+        {
+            bool wasClipped = cpu.IsFullyClipped;
+            cpu.RefreshViewportClip();
+            if (wasClipped != cpu.IsFullyClipped) RefreshLocalPresentation(ReadPictureStatus().Ready);
+        }
 #if NATIVE_A3_RETAINED_GPU
         if(_view.Content is NativeGpuTabViewport gpu)gpu.RefreshWindowClip();
 #endif
@@ -522,6 +557,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
 #if NATIVE_A3_RETAINED_GPU
         if(_view.Content is NativeGpuTabViewport gpu)return $"GPU 画面 · {gpu.AdapterName} · {gpu.ActiveCodecs}";
 #endif
+        if(_view.Content is NativeRdpFrameViewport { IsCpuGfx:true })return "CPU · GFX 软件解码";
         return IsReadOnlyGfx?"CPU · GFX 软件解码（诊断）":"CPU · 兼容位图";
     }
 
@@ -547,7 +583,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
             var effective=output?.State==DevNativeOutputState.ResumeWritten ? DevActualGraphicsMode.AwaitingRemoteResume :
                 gpu.PresentationStamp<=0 ? DevActualGraphicsMode.Hidden :
                 gpu.ReducedApplied ? DevActualGraphicsMode.Reduced : DevActualGraphicsMode.Normal;
-            bool supportsRemote=ExperimentalModule.Enabled && output is { } evidence &&
+            bool supportsRemote=output is { } evidence &&
                 evidence.Capabilities.HasFlag(DevNativeOutputCapability.Suppress);
             return new(gpu.GraphicsMode,effective,supportsRemote,gpu.SupportsReduced?DevGraphicsModePolicy.ReducedInterval:TimeSpan.Zero,
                 0,null,0,gpu.FreezeState,output?.State,SupportsReduced:gpu.SupportsReduced,
@@ -696,18 +732,8 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
             _lastAutoInput=Environment.TickCount64;
     }
 
-    private void RefreshAutoProtection()
+    private RdpAutoBgiStatus ObserveBgiIdle(long now)
     {
-        if(!_view.IsEnabled)return;
-        long now = Environment.TickCount64;
-        // Captured keystrokes are consumed by the hook before WPF PreviewKeyDown.
-        if (ManualView is NativeManualCaptureView capture)
-            _lastAutoInput = Math.Max(_lastAutoInput, capture.LastKeyboardInputAt);
-        if (_autoMaskRemovalNeedsRefresh)
-        {
-            _lastAutoInput = now;
-            _autoMaskRemovalNeedsRefresh = _autoMaskRemovalOwner != null;
-        }
         var login=ReadRemoteMaskOwner();
         if (_autoBgiOwner != login)
         {
@@ -724,6 +750,22 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
             ApplicationLog.Write("RDP", $"SoulLink RDP 自动判定 · BetterGI {bgi.Activity} · " +
                 $"空闲阈值 {bgiIdleSeconds} 秒 · {(bgi.IdleElapsed ? "已达到" : "未达到")}", observed.Peer.Approval.Target.Profile);
         _autoBgi=bgi;
+        return bgi;
+    }
+
+    private void RefreshAutoProtection()
+    {
+        if(!_view.IsEnabled)return;
+        long now = Environment.TickCount64;
+        // Captured keystrokes are consumed by the hook before WPF PreviewKeyDown.
+        if (ManualView is NativeManualCaptureView capture)
+            _lastAutoInput = Math.Max(_lastAutoInput, capture.LastKeyboardInputAt);
+        if (_autoMaskRemovalNeedsRefresh)
+        {
+            _lastAutoInput = now;
+            _autoMaskRemovalNeedsRefresh = _autoMaskRemovalOwner != null;
+        }
+        var bgi=ObserveBgiIdle(now);
         bool keep=RdpAutoBgiIdle.KeepPicture(_keepFullScreenPicture?.Invoke()==true,now,_lastAutoInput,
             _inputIdleSeconds?.Invoke()??Models.Account.DefaultRdpInputIdleSeconds);
 #if NATIVE_A3_RETAINED_GPU
@@ -939,12 +981,15 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     {
         if (_closed) return;
         _closed = true;
-        CancelWakeTakeover();
-        ClearRemoteMaskFrame();
-        DetachPresentationWindow();
+        try
+        {
+            CancelWakeTakeover();
+            ClearRemoteMaskFrame();
+            DetachPresentationWindow();
 #if NATIVE_A3_RETAINED_GPU
-        (_view.Content as NativeGpuTabViewport)?.HideForDrain();
+            (_view.Content as NativeGpuTabViewport)?.HideForDrain();
 #endif
-        await _lifecycle.StopAsync(TimeSpan.FromSeconds(3));
+        }
+        finally { await _lifecycle.RetireAsync(); }
     }
 }

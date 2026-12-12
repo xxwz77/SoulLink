@@ -51,13 +51,13 @@ internal static class RemoteFeatureRoutes
         Post("/stream/idr", RemoteFeatureKind.StreamIdr, "sessionId");
         Get("/api/live/diagnostics", RemoteFeatureKind.StreamDiagnostics, "sessionId");
 
-        Read("/api/bgi/runs", "user", "days", "date", "native");
-        Read("/api/bgi/runs/routes", "user", "days", "date");
-        Read("/api/bgi/runs/detail", "id");
-        Read("/api/bgi/runs/log", "user", "runId", "day", "routeId", "offset", "limit", "after");
-        Read("/api/bgi/picks", "user", "days", "date", "kind", "offset", "limit");
+        Read("/api/bgi/runs", "user", "profile", "days", "date", "native");
+        Read("/api/bgi/runs/routes", "user", "profile", "days", "date");
+        Read("/api/bgi/runs/detail", "id", "user", "profile", "days", "latest");
+        Read("/api/bgi/runs/log", "user", "profile", "runId", "day", "srcFile", "routeId", "offset", "limit", "after");
+        Read("/api/bgi/picks", "user", "days", "date", "kind", "offset", "limit", "summary");
         Read("/api/bgi/stats", "user");
-        Read("/api/bgi/inventory", "user", "profile", "record");
+        Read("/api/bgi/inventory", "user", "profile", "record", "summary");
         Read("/api/bgi/inventory/catalog");
         Read("/api/bgi/inventory/history", "user", "profile", "category", "name");
         Write("/api/bgi/inventory/follow");

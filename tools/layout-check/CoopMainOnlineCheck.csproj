@@ -8,6 +8,11 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="CoopMainOnlineCheck.cs" />
+    <Compile Include="CoopManualHostTasksStubs.cs" />
+    <Compile Include="../../Plugins/CoopDogfood/CoopManualHostTasks.cs" />
+    <Compile Include="../../Services/BgiTaskArguments.cs" />
+    <Compile Include="../../Models/FlowEdits.cs" />
+    <Compile Include="../../Services/CoopPlanRecovery.cs" />
     <Compile Include="PlcScanStub.cs" />
     <Compile Include="..\..\Models\FlowModels.cs" />
     <Compile Include="..\..\Models\FlowNodeCatalog.cs" />

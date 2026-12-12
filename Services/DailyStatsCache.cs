@@ -160,12 +160,11 @@ namespace SoulLink.Services
             }
 
             if (!countPicks) return;
-            foreach (Match m in batch.PickMatches)
+            foreach (var pick in batch.PickEvents)
             {
-                string item = m.Groups["item"].Value.Trim();
-                if (item.Length == 0 || item == BgiLogParser.Investigation) continue;
-                st.Picks.TryGetValue(item, out int old);
-                st.Picks[item] = old + 1;
+                if (!pick.IsPicked || pick.Item == BgiLogParser.Investigation) continue;
+                st.Picks.TryGetValue(pick.Item, out int old);
+                st.Picks[pick.Item] = old + 1;
             }
         }
 

@@ -65,8 +65,18 @@ namespace SoulLink.Services
             var blocked = PlcLogic.BlockedPaths(flow, now, graph.Paths);
             foreach (var end in graph.Ends)
             {
-                if (blocked.Contains(graph.Paths[end.Id]))
-                    Earlier(PlcLogic.BusinessDay(now, end.DayBoundaryHour).AddDays(1).AddHours(end.DayBoundaryHour));
+                if (!PlcLogic.IsEndComplete(flow, end, now)) continue;
+                var reopen = PlcLogic.BusinessDay(now, end.DayBoundaryHour).AddDays(1).AddHours(end.DayBoundaryHour);
+                Earlier(reopen);
+                // A strict timer can coincide with END reopening. Retain the continuous tick
+                // sample even when this branch was asleep for the entire business day.
+                foreach (var node in graph.Contacts)
+                {
+                    if (node.Type != FlowNodeType.TrigSchedule || !graph.Paths[end.Id].Contains(node.Id)) continue;
+                    if (PlcSchedule.Next(flow, node, reopen) is { } next && next.At >= reopen &&
+                        (calendar == null || next.At < calendar))
+                        calendar = next.At;
+                }
             }
             foreach (var node in graph.Contacts)
             {
@@ -114,6 +124,7 @@ namespace SoulLink.Services
                     case FlowNodeType.CondBgiTaskCompleted:
                     case FlowNodeType.CondCoopLogAfterBulk:
                     case FlowNodeType.CondCoopHostFinished:
+                    case FlowNodeType.CondCoopHostFailed:
                         if (flow.ActionResults.TryGetValue(node.Get("task"), out var upstream) && upstream.Ok)
                         {
                             wake |= FlowWake.Logs | FlowWake.Accounts;

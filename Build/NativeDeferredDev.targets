@@ -1,5 +1,7 @@
 <Project>
   <PropertyGroup>
+    <!-- Read-only span over a bounded worker frame while its mapped view is leased. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <DefineConstants>$(DefineConstants);NATIVE_RDP_CONNECTION_WORKER;NATIVE_A3_TAB_GFX_DIAGNOSTIC;NATIVE_A3_RETAINED_GPU;NATIVE_A3_INPUT_WAKE_CANDIDATE</DefineConstants>
   </PropertyGroup>
   <!-- Candidate special build only. Default and Stable packaging never stage this experiment. -->

@@ -100,6 +100,6 @@ internal sealed partial class RdpRenderClient
             && ReferenceEquals(current, recovery.Connection.Account)
             && current.PasswordCipher == recovery.PasswordCipher
             && FreeRdpMaskRole.IsConfigured(recovery.Target, current, AccountScope.IsAllowed(current, config),
-                config.Settings.IsRemoteControlEnabledFor(recovery.Target.Id), ExperimentalModule.Enabled);
+                config.Settings.IsRemoteControlEnabledFor(recovery.Target.Id), ExperimentalModule.RenderFeature != null);
     }
 }

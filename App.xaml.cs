@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -48,6 +50,7 @@ namespace SoulLink
         private TrayIcon? _tray;
         private Mutex? _instanceMutex;
         private MainWindow? _window;
+        private bool _exitRequested;
         private InvokeRequest? _startupRequest;
         private IDisposable? _logMaintenance;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
@@ -77,9 +80,19 @@ namespace SoulLink
         }
 
         private bool _nativeRdpStandalonePreview;
+        internal const string ElevatedRestartWaitSwitch = "--wait-for-elevated-restart";
+
+        // External WPF test hosts construct App for its resources. Pumping the dispatcher
+        // also raises Startup, but must never launch a second desktop or run migrations.
+        private static bool IsResourceHost => System.Reflection.Assembly.GetEntryAssembly() != typeof(App).Assembly;
 
         protected override async void OnStartup(StartupEventArgs e)
         {
+            if (IsResourceHost)
+            {
+                base.OnStartup(e);
+                return;
+            }
 #if COOP_STANDALONE_CLIENT
             if (IsCoopClient)
             {
@@ -96,7 +109,20 @@ namespace SoulLink
             }
             if(TryStartNativeStartupQa(e))return;
             if(TryStartMainUiQa(e))return;
-            var commandArgs = RdpCommand.WithoutIdentity(e.Args);
+            string[] startupArgs = e.Args;
+            if (startupArgs is [ElevatedRestartWaitSwitch, var oldPid, var oldStart, .. var launchArgs])
+            {
+                if (!int.TryParse(oldPid, out int pid) || pid <= 0 ||
+                    !long.TryParse(oldStart, out long start) || start <= 0 ||
+                    !await WaitForElevatedRestartAsync(pid, start))
+                {
+                    ApplicationLog.WriteCritical("rdp-native-startup", "stage=elevated-restart result=predecessor-wait-failed");
+                    Shutdown(1);
+                    return;
+                }
+                startupArgs = launchArgs;
+            }
+            var commandArgs = RdpCommand.WithoutIdentity(startupArgs);
             if (commandArgs.Length > 0 && commandArgs[0].Equals(RdpCommand.Verb, StringComparison.OrdinalIgnoreCase))
             {
                 Shutdown(await RunRdpCommandLineAsync(commandArgs));
@@ -278,7 +304,7 @@ namespace SoulLink
             {
                 Breadcrumb("catalog self-check FAILED: " + ex.GetType().Name + " " + ex.Message);
             }
-            StartArgs = e.Args ?? Array.Empty<string>();
+            StartArgs = startupArgs;
             try { Config = ConfigStore.Load(); }
             catch (ConfigReadException ex)
             {
@@ -413,9 +439,11 @@ namespace SoulLink
             if (!RdpCommandHost && _startupRequest == null && Config.PendingAccountHistoryDeletes is { Count: > 0 })
             {
                 var pending = Config.PendingAccountHistoryDeletes.ToArray();
-                var active = Config.Accounts.Select(account => account.UserName).ToArray();
-                var remaining = await Task.Run(() => AccountHistoryDeletion.Apply(AppIdentity.DataDir, pending, active));
+                var active = AccountConfigurationRemoval.ActiveHistoryKeys(Config).ToArray();
+                var credentials = Config.PendingAccountCredentialDeletes?.ToArray() ?? [];
+                var remaining = await Task.Run(() => AccountHistoryDeletion.Apply(AppIdentity.DataDir, pending, active, credentials));
                 Config.PendingAccountHistoryDeletes = remaining;
+                Config.PendingAccountCredentialDeletes = credentials.Intersect(remaining, StringComparer.OrdinalIgnoreCase).ToList();
                 ConfigStore.Save(Config);
             }
             _ = Task.Run(MaintainLogs);
@@ -631,6 +659,7 @@ namespace SoulLink
 
         private async Task RunLastActionAsync()
         {
+            if (_exitRequested) return;
             var action = Config.Actions.FirstOrDefault();
             if (action == null) { ShowMainWindow(); return; }
             var r = await ActionService.ExecuteQuickActionAsync(action, Config, bringToForeground: true);
@@ -663,6 +692,7 @@ namespace SoulLink
 
         public void ShowMainWindow()
         {
+            if (_exitRequested) return;
             bool resumeStartup = RdpCommandHost;
             RdpCommandHost = false;
             ShowMainWindowCore(false);
@@ -676,6 +706,7 @@ namespace SoulLink
 
         private void ShowMainWindowCore(bool startInTray)
         {
+            if (_exitRequested) return;
             if (_window == null)
             {
                 _window = new MainWindow();
@@ -781,6 +812,7 @@ namespace SoulLink
             _window.Topmost = true;
             _window.Topmost = false;
             _window.Focus();
+            _ = RemovedAccountUpgrade.ReviewAsync(_window, Config);
         }
 
         private static void ShowInTrayAtStartup(Window window)
@@ -812,22 +844,72 @@ namespace SoulLink
 
         public void ExitApp()
         {
+            Dispatcher.VerifyAccess();
+            if (_exitRequested) return;
+            _exitRequested = true;
+            var cancelRdp = RdpSessionOperation.BeginDesktopExit();
+            ApplicationLog.Write("rdp-native-startup", "stage=desktop-exit result=started");
             Services.ScheduleRunnerHost.Shutdown();
-            // 显式关闭模式下，先释放全局钩子与注入代理，再结束进程。
-            foreach (Window window in Current.Windows)
-                if (window is MainWindow main)
+
+            // 窗口的 Closing 回调先返回，清理期间保持 Dispatcher 可用。
+            _ = Dispatcher.InvokeAsync(() => ExitAppAsync(cancelRdp)).Task.Unwrap();
+        }
+
+        private static async Task<bool> WaitForElevatedRestartAsync(int pid, long start)
+        {
+            if (pid == Environment.ProcessId) return false;
+            try
+            {
+                using var predecessor = Process.GetProcessById(pid);
+                _ = predecessor.SafeHandle;
+                if (predecessor.HasExited || predecessor.StartTime.ToUniversalTime().Ticks != start ||
+                    predecessor.SessionId != SessionService.CurrentSessionId ||
+                    !string.Equals(predecessor.MainModule?.FileName, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase))
+                    return true;
+
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                await predecessor.WaitForExitAsync(timeout.Token);
+                return true;
+            }
+            catch (OperationCanceledException) { return false; }
+            // The predecessor might finish during the identity checks. Normal startup still enforces the instance mutex.
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception) { return true; }
+        }
+
+        private async Task ExitAppAsync(Task cancelRdp)
+        {
+            var windows = Windows.OfType<MainWindow>().ToArray();
+            try
+            {
+                try { _cts.Cancel(); }
+                catch (Exception ex) { AppendErrorLog("ExitApp.Cancel", ex); }
+                var retirement = Task.WhenAll(windows.Select(window => window.PrepareForExitAsync()).Append(cancelRdp));
+                // 独立更新器最多等待主进程 30 秒。专属 Worker Job 在宿主退出时回收剩余子进程。
+                try { await retirement.WaitAsync(TimeSpan.FromSeconds(12)); }
+                catch (TimeoutException) when (!retirement.IsCompleted)
                 {
-                    try { main.ForceClose(); }
+                    ApplicationLog.WriteCritical("rdp-native-startup", "stage=desktop-exit result=retirement-timeout timeout_ms=12000");
+                }
+            }
+            catch (Exception ex)
+            {
+                ApplicationLog.WriteCritical("rdp-native-startup", $"stage=desktop-exit result=retirement-failed error={ex.GetType().Name}");
+            }
+            finally
+            {
+                foreach (var window in windows)
+                {
+                    try { window.ForceClose(); }
                     catch (Exception ex) { AppendErrorLog("ExitApp.ForceClose", ex); }
                 }
-            try { ConfigStore.Save(Config); } catch { }
-            // ★ 排空后台保存队列：保证最后一次保存写盘完成后再结束进程。
-            try { ConfigStore.Flush(); } catch { }
-            _cts.Cancel();
-            _tray?.Dispose();
-            try { _instanceMutex?.ReleaseMutex(); } catch { }
-            try { _instanceMutex?.Dispose(); } catch { }
-            Shutdown(0);
+                try { ConfigStore.Save(Config); } catch { }
+                // 排空后台保存队列，保证最后一次保存完成后再退出。
+                try { ConfigStore.Flush(); } catch { }
+                try { _tray?.Dispose(); } catch { }
+                try { _instanceMutex?.ReleaseMutex(); } catch { }
+                try { _instanceMutex?.Dispose(); } catch { }
+                Shutdown(0);
+            }
         }
 
 #if NATIVE_RDP_STANDALONE_PREVIEWS
@@ -846,6 +928,11 @@ namespace SoulLink
 
         protected override void OnExit(ExitEventArgs e)
         {
+            if (IsResourceHost)
+            {
+                base.OnExit(e);
+                return;
+            }
             if (IsCoopClient)
             {
                 StopCoopClient();
@@ -868,7 +955,6 @@ namespace SoulLink
             // ★ 兜底：任何路径退出都要把用户的系统设置还原，
             //   绝不能把「指针加速」留在关闭状态（这是污染系统设置）。
             try { Services.PointerAcceleration.ForceRestore(); } catch { }
-            try { System.Windows.Forms.Cursor.Show(); } catch { }
             // ★ 关键：绝不能把光标约束留在系统里（否则用户鼠标被困在旧矩形内）。
             try { Services.CursorClip.ForceRelease(); } catch { }
 

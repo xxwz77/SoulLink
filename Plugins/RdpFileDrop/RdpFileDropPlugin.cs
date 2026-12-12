@@ -16,7 +16,7 @@ public sealed class RdpFileDropPlugin : ISoulLinkDesktopPlugin
     {
         var details = new TextBlock
         {
-            Text = "启用 Experimental 和此模块后，打开「远程控制 → 通用设置」，勾选「拖入文件到 RDP（实验性）」。",
+            Text = "启用此模块后，打开「远程控制 → 通用设置」，勾选「拖入文件到 RDP（实验性）」。",
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(12),
         };

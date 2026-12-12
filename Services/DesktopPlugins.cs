@@ -35,9 +35,11 @@ internal static partial class DesktopPlugins
     internal const string PrimarySessionRemoteId = "primary-session-remote";
     internal const string MojanId = "mojan";
     internal const string CoopDogfoodId = "coop-dogfood";
+    internal const string CoopClientSidecarName = CoopDogfoodId + CommunityModulePackage.OfflineExtension;
     internal const string RouteUpdateId = "route-update";
     internal const string RouteUploadId = "route-upload";
     internal const string BgiJsRepositoryId = "bgi-js-repository";
+    internal const string BgiTaskEditId = "bgi-task-edit";
 
     private sealed record Definition(string Id, string Name, string? EntryPoint = null);
     private static readonly PluginSlot[] IntegratedSlots =
@@ -124,6 +126,7 @@ internal static partial class DesktopPlugins
     internal static ISoulLinkDesktopPlugin? Mojan => GetActive(MojanId);
     internal static object? Activation => FindSlot(MojanId)!.CurrentPlugin;
     internal static ISoulLinkDesktopPlugin? GetActive(string id) => FindSlot(id)?.CurrentPlugin?.Bundle.Instance;
+    internal static bool HasInstalledCoopClientModule => App.IsCoopClient && FindIntegratedSlot(CoopDogfoodId)!.HasInstalledModule;
 
     internal static DesktopModuleEntrance[] ModuleEntrances() => OrderedInstalledModules
         .Select(slot => slot.CurrentPlugin?.Bundle)
@@ -435,6 +438,44 @@ internal static partial class DesktopPlugins
         }
     }
 
+    internal static async Task<DesktopPluginImportResult> ImportCoopClientPackageAsync(string path, bool ignoreOlder,
+        CancellationToken ct)
+    {
+        if (!App.IsCoopClient || !App.CoopClientAuthorized || RemoteLink.DesktopPluginSession is not { } session)
+            throw LoginRequired();
+        if (!string.Equals(Path.GetExtension(path), CommunityModulePackage.OfflineExtension, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("请选择 .soullink-module 文件。");
+        (Offer Offer, byte[] Bytes) package;
+        try
+        {
+            package = await Task.Run(() => ReadOfflinePackageAsync(path, ct, officialCoop: true), ct);
+        }
+        catch (InvalidDataException error)
+        {
+            throw new InvalidOperationException(error.Message, error);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            throw new InvalidOperationException("无法读取联机狗粮模块包，请检查文件是否完整、可读。", error);
+        }
+
+        await Changes.WaitAsync(ct);
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!App.CoopClientAuthorized || !IsCurrentSession(session)) throw LoginRequired();
+            var slot = FindIntegratedSlot(CoopDogfoodId)!;
+            await slot.ImportOfficialCoopAsync(package.Offer, package.Bytes, session, ignoreOlder);
+            return new(slot.Snapshot(available: null), package.Offer.Version);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            App.AppendErrorLog("DesktopPlugins.ImportCoopClient", error);
+            throw new InvalidOperationException(UserMessage(error), error);
+        }
+        finally { ReleaseChange(); }
+    }
+
     private static void ReleaseChange(bool notify = true)
     {
         try
@@ -734,6 +775,37 @@ internal static partial class DesktopPlugins
             {
                 if (ReadState().AllowsOffline && active is { } running && !ReferenceEquals(running.Session, OfflineActivation))
                     active = running with { Session = OfflineActivation };
+            }
+        }
+
+        internal async Task ImportOfficialCoopAsync(Offer offer, byte[] bytes, object session, bool ignoreOlder)
+        {
+            var settings = ReadState();
+            var current = settings.Pending ?? settings.Installed;
+            if (settings.Installed is { } existing && current != null && Version.Parse(existing.Version) > Version.Parse(current.Version))
+                current = existing;
+            int comparison = current == null ? 1 : Version.Parse(offer.Version).CompareTo(Version.Parse(current.Version));
+            if (comparison < 0)
+            {
+                if (ignoreOlder) return;
+                throw new InvalidOperationException($"已安装或暂存版本为 {current!.Version}，请导入相同或更高版本。");
+            }
+            if (comparison == 0 && current!.Sha256 != offer.Sha256)
+                throw new InvalidDataException("该版本与本机已有的模块包不同，请使用更高版本的发布包。");
+            ValidateAuthorForInstall(offer, settings);
+            if (!App.CoopClientAuthorized || !IsCurrentSession(session)) throw LoginRequired();
+            WriteAtomically(BundlePath(offer), bytes);
+            try
+            {
+                if (comparison > 0) await InstallAsync(settings, offer, session);
+                var installed = ReadState();
+                if (!installed.Enabled) await EnableAsync(installed, session);
+                else if (active == null) await EnsureEnabledAsync(installed, session);
+            }
+            catch
+            {
+                RemoveUnusedBundles();
+                throw;
             }
         }
 
@@ -1226,7 +1298,8 @@ internal static partial class DesktopPlugins
         WriteAtomically(BundlePath(offer), bytes);
     }
 
-    private static async Task<(Offer Offer, byte[] Bytes)> ReadOfflinePackageAsync(string path, CancellationToken ct)
+    private static async Task<(Offer Offer, byte[] Bytes)> ReadOfflinePackageAsync(string path, CancellationToken ct,
+        bool officialCoop = false)
     {
         await using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
             bufferSize: 16 * 1024, useAsync: true);
@@ -1241,8 +1314,8 @@ internal static partial class DesktopPlugins
         byte[] releaseBytes = await ReadOfflineEntryAsync(release, CommunityModulePackage.OfflineReleaseLimit, ct)
             .ConfigureAwait(false);
         var offer = JsonSerializer.Deserialize<Offer>(releaseBytes, Json);
-        if (offer?.IsCommunity != true)
-            throw new InvalidDataException("离线导入仅支持经审核的社区模块。");
+        if (offer == null || (officialCoop ? offer is not { Id: CoopDogfoodId, IsOfficial: true } : !offer.IsCommunity))
+            throw new InvalidDataException(officialCoop ? "独立客户端只支持导入官方签名的联机狗粮模块。" : "离线导入仅支持经审核的社区模块。");
         VerifyOffer(offer);
         if (module.Length != offer.Size) throw new InvalidDataException("插件包校验失败。");
         byte[] bytes = await ReadOfflineEntryAsync(module, PackageLimit, ct).ConfigureAwait(false);
@@ -1353,13 +1426,30 @@ internal static partial class DesktopPlugins
                 throw new InvalidDataException("模块展示信息或签名无效。");
         }
         bool declaresAuthor = item.Author != null || item.AuthorFingerprint != null || item.AuthorBindingSignature != null;
-        bool requiresOfficialAuthor = item.IsOfficial && item.Id is ExperimentalModule.FreeRdpId or SoulLinkRdpModule.Id or "bgi-anomaly" or BgiJsRepositoryId or CoopDogfoodId;
+        bool requiresOfficialAuthor = item.IsOfficial && item.Id is ExperimentalModule.FreeRdpId or SoulLinkRdpModule.Id or "bgi-anomaly" or BgiJsRepositoryId or BgiTaskEditId or CoopDogfoodId;
+        if (item.Id == BgiTaskEditId && (!item.IsOfficial || item.Category != "bgi" || minimum < new Version(6, 16, 20)))
+            throw new InvalidDataException("BGI 任务编辑需要带展示签名的 BGI 功能拓展和 SoulLink 6.16.20 或更新版本。");
         if (item.Id == SoulLinkRdpModule.Id && (!item.IsOfficial || item.Category != "soullink" ||
             minimum < new Version(6, 8, 2)))
             throw new InvalidDataException("SoulLink RDP 模块需要带展示签名的官方发布和 SoulLink 6.8.2 或更新版本。");
         if (item.Id == SoulLinkRdpModule.Id && Version.Parse(item.Version) >= new Version(1, 0, 1) &&
             minimum < new Version(6, 11, 2))
             throw new InvalidDataException("SoulLink RDP 1.0.1 或更新版本需要 SoulLink 6.11.2 或更新版本。");
+        if (item.Id == SoulLinkRdpModule.Id && Version.Parse(item.Version) >= new Version(1, 0, 3) &&
+            minimum < new Version(6, 16, 15))
+            throw new InvalidDataException("SoulLink RDP 1.0.3 的集成图形运行时需要 SoulLink 6.16.15 或更新版本。");
+        if (item.Id == SoulLinkRdpModule.Id && Version.Parse(item.Version) >= new Version(1, 0, 4) &&
+            minimum < new Version(6, 16, 16))
+            throw new InvalidDataException("SoulLink RDP 1.0.4 的本机图形设备选择需要 SoulLink 6.16.16 或更新版本。");
+        if (item.Id == SoulLinkRdpModule.Id && Version.Parse(item.Version) >= new Version(1, 0, 5) &&
+            minimum < new Version(6, 16, 17))
+            throw new InvalidDataException("SoulLink RDP 1.0.5 的主动断开和软件停传需要 SoulLink 6.16.17 或更新版本。");
+        if (item.Id == SoulLinkRdpModule.Id && Version.Parse(item.Version) >= new Version(1, 0, 6) &&
+            minimum < new Version(6, 16, 18))
+            throw new InvalidDataException("SoulLink RDP 1.0.6 的图形运行时需要 SoulLink 6.16.18 或更新版本。");
+        if (item.Id == SoulLinkRdpModule.Id && Version.Parse(item.Version) >= new Version(1, 0, 7) &&
+            minimum < new Version(6, 16, 19))
+            throw new InvalidDataException("SoulLink RDP 1.0.7 的图形运行时需要 SoulLink 6.16.19 或更新版本。");
         bool officialAuthor = item.IsOfficial && (requiresOfficialAuthor || declaresAuthor);
         bool devFreeRdp = item.Id == ExperimentalModule.FreeRdpId && item.Author == DevFreeRdpAuthor
             && AllowsDevFreeRdpPreview(AppIdentity.ExeDir);

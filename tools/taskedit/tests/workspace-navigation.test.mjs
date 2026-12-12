@@ -18,7 +18,7 @@ function pageFunction(name) {
 function workspace() {
   const nodes = new Map();
   const element = id => {
-    if (!nodes.has(id)) nodes.set(id, {});
+    if (!nodes.has(id)) nodes.set(id, {querySelectorAll:() => [], replaceChildren() {}, setAttribute() {}});
     return nodes.get(id);
   };
   const links = [...html.matchAll(/<a [^>]*data-page="([^"]+)"/g)].map(([,page]) => ({
@@ -29,10 +29,12 @@ function workspace() {
   element('workspaceNav').querySelectorAll = () => links;
   let request;
   const runtime = createContext({
-    $:element, AbortController, URLSearchParams, workspacePage:'', workspaceAccountId:'',
-    workspaceHome:'/', hostedDeviceRoot:'', users:[], ledgerViews:new Map(), document:{body:{classList:{add() {}}}},
+    $:element, AbortController, URLSearchParams, workspacePage:'', workspaceAccountId:'', workspaceModules:{bgiTaskEdit:true},
+    workspaceHome:'/', hostedDeviceRoot:'', directLinkQuery:'', users:[], ledgerViews:new Map(), desktopPluginPages:new Map(),
+    workspaceSessionIssue:'', workspaceSessionExpired:() => false,
+    document:{body:{dataset:{}, classList:{add() {}}}, documentElement:{dataset:{}}},
     esc:String, enabledMiyousheRegions:() => ['cn'], miyoushePageTitle:() => '米游社',
-    workspaceCanView:user => user.online, hideRemoteUi() {}, hideFuncPages() {},
+    workspaceCanView:user => user.online, hideRemoteUi() {}, hideFuncPages() {}, taskWorkspace:false,
     quickActions:{}, bgiUpdates:{}, renderQuickActions() {}, refreshQuickActions() {},
     renderBgiUpdateJob() {}, loadBgiUpdates() {}, scheduleBgiUpdateStatus() {},
     ensureSessions:signal => new Promise((resolve, reject) => {
@@ -47,6 +49,19 @@ function workspace() {
     fail:async () => { request.fail(new Error('offline')); await new Promise(setImmediate); }};
 }
 
+test('task links require the running module and disappear when disabled', () => {
+  const site = workspace();
+  site.runtime.users = accounts;
+  for (const enabled of [undefined, false, true, false]) {
+    site.runtime.workspaceModules = {bgiTaskEdit:enabled};
+    site.runtime.syncWorkspace('inventory', accounts[0]);
+    const link = site.element('workspaceNav').querySelectorAll().find(a => a.dataset.page === 'tasks');
+    assert.equal(link.hidden, enabled !== true);
+    assert.equal(!!site.href('tasks'), enabled === true);
+    assert.equal(!!site.runtime.workspaceUrl('tasks', accounts[0]), enabled === true);
+  }
+});
+
 test('editing a second account keeps its navigation through quick actions, updates and a full reload', async () => {
   const editor = workspace();
   editor.runtime.users = accounts;
@@ -60,7 +75,9 @@ test('editing a second account keeps its navigation through quick actions, updat
   next.runtime.showBgiUpdates('second');
   await next.finish();
   assert.equal(next.href('ledger'), '/#/ledger/second');
-  assert.equal(next.href('tasks'), '/taskedit/?account=Second%20User');
+  const tasks = new URL(next.href('tasks'), 'https://fixture.invalid');
+  assert.equal(tasks.pathname, '/taskedit/');
+  assert.deepEqual([...tasks.searchParams], [['account', 'Second User']]);
 });
 
 test('opening an old global bookmark loads account navigation and failed requests can be retried', async () => {
@@ -93,4 +110,39 @@ test('legacy BGI directories match an unambiguous ordinary account without chang
   assert.equal(taskEditorAccount(legacy, roster), accounts[1]);
   assert.equal(taskEditorAccount(legacy, [...roster, {...accounts[1],id:'other'}]), null);
   assert.equal(taskEditorAccount(new URLSearchParams(), roster), null);
+});
+
+test('task editor keeps the selected account, BGI count and mobile workbench selection', async () => {
+  const {runtime, element} = workspace();
+  const workbench = {dataset:{tab:'workbench'}, setAttribute(name, value) { this[name] = value; }};
+  element('mobileNav').querySelectorAll = () => [workbench];
+  runtime.location = {search:'?account=Second+User'};
+  runtime.ensureSessions = async () => { runtime.users = [{...accounts[0], bgiRunning:true}, accounts[1]]; };
+  runInContext(pageFunction('refreshTaskNavigation'), runtime);
+  await runtime.refreshTaskNavigation();
+  assert.equal(element('selectedAccount').value, 'second');
+  assert.equal(element('liveCount').textContent, '1 BGI');
+  assert.equal(workbench['aria-current'], 'page');
+});
+
+test('desktop and mobile links share the task draft guard and preserve the device route', () => {
+  const {runtime, element} = workspace();
+  runtime.workspaceHome = '/?soullink-device=fixture&soullink-route=lan';
+  const mobileLink = {hash:'#/settings', dataset:{tab:'settings'}};
+  element('mobileNav').querySelectorAll = () => [mobileLink];
+  const menus = ['workspaceNav','mobileNav','mobileWorkbenchChoices'].map(element);
+  for (const menu of menus) menu.addEventListener = (event, handler) => { menu[event] = handler; };
+  const protectedLinks = [];
+  runtime.leaveTaskEditor = href => protectedLinks.push(href);
+  runInContext(pageFunction('bindTaskNavigation'), runtime);
+  runtime.bindTaskNavigation();
+  assert.equal(mobileLink.href, runtime.workspaceHome + '#/settings');
+  for (const menu of menus) {
+    const click = {target:{closest:() => mobileLink}, button:0, preventDefault() { this.defaultPrevented = true; }};
+    menu.click({...click, ctrlKey:true});
+    menu.click({...click, defaultPrevented:true});
+    menu.click(click);
+    assert.equal(click.defaultPrevented, true);
+  }
+  assert.deepEqual(protectedLinks, menus.map(() => mobileLink.href));
 });

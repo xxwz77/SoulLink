@@ -1,6 +1,8 @@
 using System;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Threading;
 
 namespace SoulLink.Controls;
 
@@ -10,12 +12,16 @@ public sealed class ConsoleToolbarPanel : Panel
     private const double MinimumTabViewport = 100;
     private bool _actionsBelowTabs;
 
+    // The compact disconnected toolbar and live actions occupy the same slot.
+    private UIElement CurrentActions => InternalChildren.Count == 4 && InternalChildren[3].Visibility == Visibility.Visible
+        ? InternalChildren[3] : InternalChildren[2];
+
     protected override Size MeasureOverride(Size available)
     {
-        if (InternalChildren.Count != 3) return base.MeasureOverride(available);
+        if (InternalChildren.Count is not (3 or 4)) return base.MeasureOverride(available);
         var settings = InternalChildren[0];
         var tabs = InternalChildren[1];
-        var actions = InternalChildren[2];
+        var actions = CurrentActions;
         var unconstrained = new Size(double.PositiveInfinity, available.Height);
         settings.Measure(unconstrained);
         var grouped = actions as ConsoleToolbarActions;
@@ -44,10 +50,10 @@ public sealed class ConsoleToolbarPanel : Panel
 
     protected override Size ArrangeOverride(Size finalSize)
     {
-        if (InternalChildren.Count != 3) return base.ArrangeOverride(finalSize);
+        if (InternalChildren.Count is not (3 or 4)) return base.ArrangeOverride(finalSize);
         var settings = InternalChildren[0];
         var tabs = InternalChildren[1];
-        var actions = InternalChildren[2];
+        var actions = CurrentActions;
         double settingsWidth = Math.Min(settings.DesiredSize.Width, finalSize.Width);
         double rightWidth = _actionsBelowTabs ? 0 : Math.Min(actions.DesiredSize.Width, finalSize.Width - settingsWidth);
         double firstRowHeight = _actionsBelowTabs
@@ -104,7 +110,10 @@ public sealed class ConsoleToolbarActions : Panel
         var hidden = _showMore ? inline : more;
         // Hidden elements still report their natural size in the next measure.
         // An inactive group is absent from both keyboard navigation and UI Automation.
-        if (hidden is FrameworkElement { ContextMenu: { IsOpen: true } menu }) menu.IsOpen = false;
+        var openMenu = (hidden as FrameworkElement)?.ContextMenu;
+        var focused = hidden.IsKeyboardFocusWithin || openMenu?.IsKeyboardFocusWithin == true
+            ? Keyboard.FocusedElement : null;
+        if (openMenu?.IsOpen == true) openMenu.IsOpen = false;
         hidden.Visibility = Visibility.Hidden;
         shown.Visibility = Visibility.Visible;
         double extraWidth = Math.Min(shown.DesiredSize.Width, finalSize.Width);
@@ -114,6 +123,13 @@ public sealed class ConsoleToolbarActions : Panel
         codec.Arrange(new Rect(frequentWidth, 0, codecWidth, finalSize.Height));
         shown.Arrange(new Rect(frequentWidth + codecWidth, 0, extraWidth, finalSize.Height));
         hidden.Arrange(new Rect(0, 0, 0, 0));
+        if (focused != null)
+            _ = Dispatcher.InvokeAsync(() =>
+            {
+                if (!shown.IsVisible || Keyboard.FocusedElement is UIElement { IsVisible: true } active &&
+                    !ReferenceEquals(focused, active)) return;
+                if (!shown.Focus()) shown.MoveFocus(new TraversalRequest(FocusNavigationDirection.First));
+            }, DispatcherPriority.Input);
         return finalSize;
     }
 }

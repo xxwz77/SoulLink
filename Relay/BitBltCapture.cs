@@ -20,6 +20,7 @@ namespace SoulLink.Relay
         private byte[]? _bgraBuffer;
 
         internal BitBltCapture(bool reuseBgraBuffer = false) => _reuseBgraBuffer = reuseBgraBuffer;
+        internal bool PublishesImmutablePixels => !_reuseBgraBuffer;
 
         // The encoder retains the latest pixels; the next capture may overwrite the older buffer.
         internal void ReturnPreviousBuffer(byte[]? previous) => _bgraBuffer = previous;

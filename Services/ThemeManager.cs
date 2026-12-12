@@ -94,18 +94,48 @@ namespace SoulLink.Services
             SetBrush(styles, "AmberBrush", (Color)resources["Amber"]);
             SetBrush(styles, "RoseBrush", (Color)resources["Rose"]);
             SetBrush(styles, "MagentaBrush", (Color)resources["Magenta"]);
+            SetBrush(styles, "LogDebugBrush", IsDark ? Color.FromRgb(198, 182, 255) : Color.FromRgb(99, 67, 161));
+            SetBrush(styles, "LogInfoBrush", IsDark ? Color.FromRgb(139, 210, 255) : Color.FromRgb(0, 88, 149));
+            SetBrush(styles, "LogStartBrush", IsDark ? Color.FromRgb(104, 230, 228) : Color.FromRgb(0, 103, 104));
             SetBrush(styles, "DesktopAccent", palette.Accent);
-            SetBrush(styles, "DesktopChrome", palette.Tint);
+            styles["DesktopChrome"] = palette.IsPlain ? Ink(palette.Tint) :
+                Gradient(new Point(0, 0), new Point(1, 1), (Surface(IsDark ? (byte)214 : (byte)222), 0),
+                    (DesktopPalette.WithAlpha(palette.Tint, IsDark ? (byte)170 : (byte)151), 1));
+            styles["DesktopBackdropWash"] = palette.IsPlain ? Ink(Colors.Transparent) :
+                Gradient(new Point(0, .15), new Point(1, .87),
+                    (DesktopPalette.WithAlpha(palette.Base, IsDark ? (byte)116 : (byte)147), 0),
+                    (DesktopPalette.WithAlpha(palette.Base, IsDark ? (byte)28 : (byte)36), .62),
+                    (DesktopPalette.WithAlpha(palette.Base, 0), 1));
+            styles["DesktopGlassEdge"] = palette.IsPlain ? Ink(Accent(76)) :
+                Gradient(new Point(0, 0), new Point(1, 1),
+                    (DesktopPalette.WithAlpha(Colors.White, IsDark ? (byte)99 : (byte)209), 0),
+                    (DesktopPalette.WithAlpha(Colors.White, IsDark ? (byte)58 : (byte)131), .48),
+                    (DesktopPalette.WithAlpha(Colors.White, IsDark ? (byte)36 : (byte)102), .83), (Accent(52), 1));
+            var motif = Geometry.Parse(palette.Id switch
+            {
+                "P1" or "D3" or "L4" => "M2,22 L15,9 M5,19 L5,11 L13,3 A6,6 0 0 1 21,11 L17,15 L12,15 M16,16 L13,19 Z",
+                "sea" or "P3" or "D4" or "L5" => "M1,7 Q4,3 8,7 T16,7 Q20,3 23,7 M1,13 Q4,9 8,13 T16,13 Q20,9 23,13 M1,19 Q4,15 8,19 T16,19 Q20,15 23,19",
+                "berry" or "P2" or "L1" or "P5" => "M12,21 L3,12 C-3,4 6,-1 12,6 C18,-1 27,4 21,12 Z",
+                "P4" or "L2" or "L6" or "D7" => "M12,12 C-1,8 7,-3 12,7 C17,-3 25,8 12,12 C25,16 17,27 12,17 C7,27 -1,16 12,12 Z",
+                _ => "M10,2 Q11,12 20,13 Q11,14 10,23 Q9,14 1,13 Q9,12 10,2 Z M19,1 L19,7 M16,4 L22,4"
+            });
+            motif.Freeze();
+            styles["ThemeGlyph"] = motif;
+            styles["GlassControlRadius"] = new CornerRadius(palette.IsPlain ? 7 : Math.Clamp(palette.Radius * .68, 10, 18));
+            styles["GlassControlFill"] = Gradient(new Point(.1,0),new Point(.85,1),
+                (DesktopPalette.WithAlpha(palette.Highlight, IsDark ? (byte)39 : (byte)122), 0),
+                (Surface(IsDark ? (byte)100 : (byte)140),.36), (Accent(21),1));
             ApplyDesktopSurfaces(styles, palette);
             SetBrush(styles, "DesktopRow", Accent(IsDark ? (byte)29 : (byte)18));
             SetBrush(styles, "DesktopSelection", Accent(IsDark ? (byte)48 : (byte)34));
             styles["DesktopPopupAnimation"] = AnimationsDisabled ? PopupAnimation.None : PopupAnimation.Fade;
             SetBrush(styles, "PanelBackground", Surface(130));
-            SetBrush(styles, "FieldBackground", Surface(195));
+            SetBrush(styles, "FieldBackground", Surface(palette.IsPlain ? (byte)225 : (byte)112));
             bool hasCustomArtwork = palette.Id == DesktopCustomArtwork.Id;
             SetBrush(styles, "ModuleSettingsSurface", hasCustomArtwork ? palette.Surface : Surface(160));
             SetBrush(styles, "ModuleSettingsHeaderSurface", hasCustomArtwork ? palette.Surface : Colors.Transparent);
             SetBrush(styles, "WindowBackground", palette.Base);
+            SetBrush(styles, "ThemeGalleryFill", Surface(221));
             styles["DialogUnderlay"] = palette.IsPlain ? Ink(palette.Base) : Gradient(new Point(0, 0), new Point(1, 1),
                 (palette.Base, 0), (palette.Tint, .57), (DesktopPalette.Mix(palette.Surface, palette.Motif, .22), 1));
             SetBrush(styles, "DialogSurface", palette.Surface);
@@ -113,8 +143,8 @@ namespace SoulLink.Services
             SetBrush(styles, "HoverFill", Accent(29));
             SetBrush(styles, "PressedFill", Accent(51));
             SetBrush(styles, "SelectedFill", Accent(48));
-            SetBrush(styles, "ButtonBackground", Surface(170));
-            SetBrush(styles, "ButtonBorder", Accent(64));
+            SetBrush(styles, "ButtonBackground", Surface(104));
+            SetBrush(styles, "ButtonBorder", Accent(43));
             SetBrush(styles, "DisabledFill", DesktopPalette.WithAlpha(palette.Secondary, 55));
             SetBrush(styles, "DisabledStroke", DesktopPalette.WithAlpha(palette.Secondary, 85));
             SetBrush(styles, "ControlAccentText", palette.Id == DesktopCustomArtwork.Id
@@ -170,6 +200,7 @@ namespace SoulLink.Services
             if (Application.Current.MainWindow is SoulLink.Views.MainWindow mainWindow)
             {
                 mainWindow.ApplyMainPageCardTheme();
+                mainWindow.RefreshGlassAppearance();
                 mainWindow.NavRail.SetResourceReference(System.Windows.Controls.Border.BackgroundProperty, "NavBackground");
                 mainWindow.NavRail.SetResourceReference(Border.BorderBrushProperty, "StrokeMid");
                 mainWindow.UpdateNavSurfaceShape(mainWindow.IsNavCollapsedForTheme);
@@ -195,7 +226,7 @@ namespace SoulLink.Services
 
         private static void ApplyDesktopSurfaces(ResourceDictionary styles, DesktopPalette palette)
         {
-            styles["DesktopCardRadius"] = new CornerRadius(palette.Radius);
+            styles["DesktopCardRadius"] = new CornerRadius(palette.IsPlain ? palette.Radius : Math.Clamp(palette.Radius, 13, 25));
             if (palette.IsPlain)
             {
                 SetBrush(styles, "DesktopPanel", palette.Surface);
@@ -239,10 +270,9 @@ namespace SoulLink.Services
                 ? Radial(new Point(.33, .51), .70, 1.18, (Top(13), 0), (Top(78), .58), (End(216), 1))
                 : Gradient(new Point(0, .25), new Point(1, .61), (Top(243), 0),
                     (Surface(palette.Id is "P1" or "P3" ? (byte)145 : (byte)212), .43), (End(43), .84), (End(22), 1));
-            styles["NavBackground"] = palette.Id == "P5"
-                ? Gradient(new Point(0, 0), new Point(0, 1), (Nav(249), 0), (Nav(224), .46), (Nav(70), .58),
-                    (Nav(18), .69), (Nav(57), .89), (Nav(125), 1))
-                : Gradient(new Point(0, .15), new Point(1, 1), (Nav(249), 0), (Nav(224), .64), (Nav(177), 1));
+            styles["NavBackground"] = Gradient(new Point(0,0), new Point(1,1),
+                (DesktopPalette.WithAlpha(Colors.White, palette.Dark ? (byte)18 : (byte)142),0),
+                (Nav(palette.Dark ? (byte)94 : (byte)65),.53), (Nav(92),1));
         }
 
         private static RadialGradientBrush Radial(Point center, double radiusX, double radiusY, params (Color Color, double Offset)[] stops)

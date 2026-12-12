@@ -44,6 +44,7 @@ namespace SoulLink.Services
     internal static class QuickActionPlan
     {
         internal const string PrimaryId = "unused";
+        internal static Account? ConfiguredPrimaryAccount(AppConfig config) => null;
         internal static bool IsBatch(ActionItem action) => action.Steps.Count != 0;
     }
     public static class FlowRunner

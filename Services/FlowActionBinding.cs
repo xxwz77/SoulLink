@@ -35,11 +35,13 @@ internal static class FlowActionBinding
     internal static IEnumerable<ActionItem> Choices(AppConfig config, Account target)
         => config.Actions.Where(action => action != null && !string.IsNullOrWhiteSpace(action.Id))
             .GroupBy(action => action.Id, StringComparer.Ordinal)
-            .Where(group => group.Count() == 1 && IsBoundTo(group.First(), target.Id))
+            .Where(group => group.Count() == 1 && IsBoundTo(group.First(), target, config))
             .Select(group => group.First());
 
-    private static bool IsBoundTo(ActionItem action, string targetId)
-        => !QuickActionPlan.IsBatch(action) && action.AccountId != QuickActionPlan.PrimaryId && action.AccountId == targetId;
+    private static bool IsBoundTo(ActionItem action, Account target, AppConfig config)
+        => !QuickActionPlan.IsBatch(action) && (action.AccountId == QuickActionPlan.PrimaryId
+            ? ReferenceEquals(target, QuickActionPlan.ConfiguredPrimaryAccount(config))
+            : action.AccountId == target.Id);
 
     internal static ActionItem? Resolve(FlowNode node, string flowAccountId, AppConfig config, out string field, out string error)
     {
@@ -60,7 +62,7 @@ internal static class FlowActionBinding
         }
 
         var matches = config.Actions.Where(action => action?.Id == actionId).Take(2).ToArray();
-        if (matches.Length == 1 && IsBoundTo(matches[0], target.Id))
+        if (matches.Length == 1 && IsBoundTo(matches[0], target, config))
         {
             error = "";
             return matches[0];

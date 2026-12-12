@@ -20,6 +20,9 @@ namespace SoulLink.Models
         public List<FlowEdge> Edges { get; set; } = new();
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public List<FlowEditorTree>? EditorTrees { get; set; }
+        // Editor-only association. Each flow keeps its own identity, scheduling and receipts.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? EditorPlanId { get; set; }
         public DateTime? CreatedAt { get; set; }
         public DateTime? LastRunAt { get; set; }
         public int RunCount { get; set; }
@@ -407,7 +410,7 @@ namespace SoulLink.Models
         /// <summary>重连目标会话（连接/恢复 RDP 画面）。</summary>
         ActSessionReconnect = 49, ActSendQqScreenshot = 50, ActSendThirdPartyNotification = 51,
         CondBgiTaskCompleted = 52, CondCoopLogAfterBulk = 53, ActCoopWaitRoomJoin = 54, ActCoopFinish = 55,
-        ActCoopWaitRoomOffline = 56, CondCoopHostFinished = 57
+        ActCoopWaitRoomOffline = 56, CondCoopHostFinished = 57, CondCoopHostFailed = 58
     }
 
     /// <summary>Editor workflow-tree identity and optional remark; ignored by execution.</summary>

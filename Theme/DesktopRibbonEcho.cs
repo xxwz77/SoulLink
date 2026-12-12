@@ -49,8 +49,10 @@ internal static class DesktopRibbonEcho
             double length = scale * particle.Size * (.88 + .12 * Math.Sin(twist));
             double width = length * (.46 + .54 * face);
             drawing.PushOpacity(opacity * (.78 + .22 * face));
-            drawing.PushTransform(new MatrixTransform(new Matrix(tangent.X * length, tangent.Y * length,
-                normal.X * width, normal.Y * width, light.X + center.X, light.Y + center.Y)));
+            var transform = new MatrixTransform(tangent.X * length, tangent.Y * length,
+                normal.X * width, normal.Y * width, light.X + center.X, light.Y + center.Y);
+            transform.Freeze();
+            drawing.PushTransform(transform);
             drawing.DrawDrawing(particle.Sprite);
             drawing.Pop();
             drawing.Pop();

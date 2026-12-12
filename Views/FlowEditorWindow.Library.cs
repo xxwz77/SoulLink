@@ -76,8 +76,7 @@ public partial class FlowEditorWindow
         var definitions = FlowNodeCatalog.ByKind(kind);
         if (!SoulLink.Services.DesktopPlugins.IsModuleRunning("qq-bot"))
             definitions.RemoveAll(d => d.Type == FlowNodeType.ActSendQqScreenshot);
-        definitions.RemoveAll(d => d.Type is FlowNodeType.CondBgiTaskCompleted or FlowNodeType.CondCoopLogAfterBulk or FlowNodeType.CondCoopHostFinished
-            or FlowNodeType.ActCoopFinish);
+        definitions.RemoveAll(d => FlowNodeCatalog.PlanOnly(d.Type));
         if (definitions.Count == 0) return;
         string accent = FlowCanvas.AccentResource(kind);
         var card = LibraryButton(title, description, accent, isCategory: true);

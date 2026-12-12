@@ -104,7 +104,8 @@ public partial class MainWindow
     {
         var button = new Button { Tag = "module/" + module.Id, ToolTip = module.Name };
         AutomationProperties.SetName(button, module.Name);
-        button.SetResourceReference(StyleProperty, sidebar ? "DesktopNavButton" : "GhostButton");
+        if (sidebar) button.Style = (Style)FindResource("DesktopNavButton");
+        else button.SetResourceReference(StyleProperty, "GhostButton");
         button.Content = sidebar ? SidebarModuleContent(module.Name) : new TextBlock
         {
             Text = module.Name, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 240,
@@ -113,7 +114,7 @@ public partial class MainWindow
         button.Click += (_, _) =>
         {
             NavigateToModule(module.Id, module.Name);
-            if (sidebar && _autoHide) SetNavCollapsed(true, "模块入口");
+            if (sidebar) CloseRdpNavigation();
         };
         return button;
     }
@@ -121,16 +122,16 @@ public partial class MainWindow
     private Grid SidebarModuleContent(string name)
     {
         var content = new Grid();
-        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
         content.ColumnDefinitions.Add(new ColumnDefinition());
-        content.Children.Add(new TextBlock
+        content.Children.Add(new System.Windows.Shapes.Path
         {
-            Text = "\uE74C", FontFamily = new FontFamily("Segoe MDL2 Assets"), FontSize = 19,
-            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+            Style = (Style)FindResource("ShellNavIcon"),
+            Data = (Geometry)FindResource("ShellModuleIcon"),
         });
         var label = new TextBlock
         {
-            Text = name, FontSize = 15, VerticalAlignment = VerticalAlignment.Center,
+            Text = name, FontSize = 14, VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
         label.SetBinding(VisibilityProperty, new Binding(nameof(Visibility)) { Source = NavTextCli });
@@ -188,8 +189,7 @@ public partial class MainWindow
 
     private bool NavigateToRdpFileDropSettings()
     {
-        if (!RdpFileDropModule.Current.SettingsAvailable || !ShowModulePage("console")) return false;
-        ConsoleView.ShowGeneralSettings();
+        if (!RdpFileDropModule.Current.SettingsAvailable || !ShowModulePage("rdp-settings")) return false;
         return ConsoleView.GeneralSettingsPanel.ShowFileDropOption();
     }
 

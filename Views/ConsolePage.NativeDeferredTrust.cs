@@ -26,7 +26,7 @@ public partial class ConsolePage
         _canUseNativeRdpHost = SoulLinkRdpModule.CanUseHost();
         var module = _canUseNativeRdpHost ? SoulLinkRdpModule.Active : null;
         string? package = module?.PackageDirectory;
-        if (package == null && _canUseNativeRdpHost && ExperimentalModule.Enabled && BoundDevA3.IsInstalledAcceptanceHost)
+        if (package == null && _canUseNativeRdpHost && BoundDevA3.IsInstalledAcceptanceHost)
         {
             string legacy = Path.Combine(AppIdentity.ExeDir, A3PinnedNativeBundle.DeferredPackageDirectory);
             if (Directory.Exists(legacy)) package = legacy;
@@ -69,7 +69,7 @@ public partial class ConsolePage
 
     private string NativeRdpUnavailableReason() => !_canUseNativeRdpHost
         ? "请在本机以管理员身份运行标准 64 位 SoulLink 桌面程序。"
-        : "请在「模块仓库 → SoulLink 拓展」安装并启用 SoulLink RDP 与 Experimental。";
+        : "请在「模块仓库 → SoulLink 拓展」安装并启用 SoulLink RDP。";
 
     private (string? Device,RdpGraphicsCodecMode Codec) ReadNativeGraphicsPreference(SoulLinkNativeTarget target)=>Ui(()=>
     {
@@ -83,7 +83,7 @@ public partial class ConsolePage
     {
         NativeEnrollmentSelection? OnUi()
         {
-            if(Dispatcher.HasShutdownStarted || !ExperimentalModule.Enabled || ManualAgentMode.Enabled || ExactNativeTabTarget(exact) is not {} selection ||
+            if(Dispatcher.HasShutdownStarted || !ModuleCurrent() || ManualAgentMode.Enabled || ExactNativeTabTarget(exact) is not {} selection ||
                 selection.Target!=exact)return null;
             var matches=_rows.Where(r=>r.Account.Id==exact.AccountId).Take(2).ToArray();
             if(matches.Length!=1)return null;
@@ -107,7 +107,10 @@ public partial class ConsolePage
                 AccountScope.Accounts().Any(a=>ReferenceEquals(a,account)) &&
                 account.RdpBackend==RdpClientBackend.SoulLink && row.Console is not ({IsConnected:true} or {IsRdpConnecting:true}) &&
                 ManualDevTarget(account) is {} saved && ExactNativeTabTarget(saved)?.Target==exact;
-            bool CurrentMarker()=>!ManualAgentMode.Enabled && SameRow() && account.PasswordCipher==protectedMarker &&
+            bool ModuleCurrent()=>_nativeRdpModule != null
+                ? ReferenceEquals(_nativeRdpModule, SoulLinkRdpModule.Active)
+                : BoundDevA3.IsInstalledAcceptanceHost;
+            bool CurrentMarker()=>ModuleCurrent() && !ManualAgentMode.Enabled && SameRow() && account.PasswordCipher==protectedMarker &&
                 ConfiguredRaster(account)==requested;
             string OwnedCredential()=>Ui(CurrentMarker)?ConfigStore.GetPassword(account):"";
         }

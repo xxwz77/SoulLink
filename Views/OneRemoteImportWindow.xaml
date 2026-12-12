@@ -1,0 +1,39 @@
+<Window x:Class="SoulLink.Views.OneRemoteImportWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:ClassModifier="internal" Title="从 1Remote 导入用户" Width="590" Height="555"
+        WindowStartupLocation="CenterOwner" WindowStyle="None" AllowsTransparency="True"
+        Background="Transparent" ResizeMode="NoResize" ShowInTaskbar="False"
+        FontFamily="{StaticResource UiFont}">
+    <Border x:Name="Frame" Background="{DynamicResource DialogSurface}"
+            BorderBrush="{DynamicResource StrokeMid}" BorderThickness="1" CornerRadius="20" Padding="22,20">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <StackPanel MouseLeftButtonDown="DragHeader">
+                <TextBlock Text="从 1Remote 导入用户" FontSize="18" FontWeight="SemiBold"
+                           Foreground="{DynamicResource TextPrimary}" />
+                <TextBlock Margin="0,7,0,14" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap"
+                           Text="仅新增勾选的 RDP 连接。密码加密保存在本机，不覆盖现有用户，不执行脚本或自动连接。" />
+            </StackPanel>
+            <DockPanel Grid.Row="1" Margin="0,0,0,8">
+                <Button x:Name="SelectAll" DockPanel.Dock="Right" Style="{StaticResource DesktopLink}"
+                        Click="ToggleAll" Content="全选" />
+                <TextBlock x:Name="Summary" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}" />
+            </DockPanel>
+            <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                          Focusable="False" CanContentScroll="False">
+                <StackPanel x:Name="Choices" />
+            </ScrollViewer>
+            <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+                <Button x:Name="Cancel" IsCancel="True" Style="{StaticResource GhostButton}" Content="取消" Padding="22,9" />
+                <Button x:Name="Import" Style="{StaticResource PrimaryButton}" Margin="10,0,0,0"
+                        Click="Confirm" Content="导入所选" Padding="22,9" />
+            </StackPanel>
+        </Grid>
+    </Border>
+</Window>

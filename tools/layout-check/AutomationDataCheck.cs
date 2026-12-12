@@ -44,6 +44,17 @@ public static class AutomationDataCheck
   Check(interrupted.Get("CD采集-额外狗粮")!.State==ScriptGroupState.Running,"只有最新启动的配置组显示执行中");
   Check(!ScriptGroupTracker.ValidGroupName("The operation was canceled."),"异常对象名不被当成配置组");
   var live=new BgiStatus();
+  var pickupStatus = new BgiStatus();
+  pickupStatus.Update(new BgiLogBatch("""
+      配置组 "拾取测试" 加载完成，共1个脚本，开始执行
+      交互或拾取："不交互"
+      交互或拾取："薄荷"，不交互
+      识别到"白萝卜"，不交互
+      无有效结果，不交互
+      交互或拾取："薄荷"
+      """ + "\n", secondFile));
+  Check(pickupStatus.PickTotal == 1 && pickupStatus.RoutePicks.GetValueOrDefault("薄荷") == 1,
+      "实时概览只计实际拾取，保留与跳过项目同名的有效拾取");
   DateTime eventTime=new(2026,11,26,12,0,0);
   live.Update(new BgiLogBatch("[12:00:00.000] [INF] [Test]\r\n成功切换角色:\"菲林斯\"\r\n",secondFile));
   live.Update(new BgiLogBatch("[12:00:01.000] [INF] [Test]\r\n\"菲林斯\" 点按元素战技，cd:3.7 秒\r\n",secondFile));

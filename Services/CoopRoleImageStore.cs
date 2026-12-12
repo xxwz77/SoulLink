@@ -129,6 +129,20 @@ internal sealed class CoopRoleImageStore(string directory)
         }
     }
 
+    internal void DeleteIfUnchanged(string? path, byte[]? expectedImage)
+    {
+        if (path == null || expectedImage == null) return;
+        try
+        {
+            using var input = OpenPlain(path);
+            if (input.Length is < 33 or > CoopRoleImage.MaxPngBytes) return;
+            var bytes = new byte[(int)input.Length];
+            input.ReadExactly(bytes);
+            if (expectedImage.AsSpan().SequenceEqual(CoopRoleImage.NormalizePng(bytes))) File.Delete(path);
+        }
+        catch (Exception error) when (IsFileError(error) || error is ArgumentException) { }
+    }
+
     private FileStream OpenPlain(string path)
     {
         VerifyDirectoryPath();

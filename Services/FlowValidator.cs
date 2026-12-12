@@ -29,10 +29,12 @@ namespace SoulLink.Services
             if (!migrated) flow.EnsurePlcModel();
             void Error(FlowNode? n,string m) => r.Issues.Add(new Issue { Node=n,IsError=true,Message=m });
             void Field(FlowNode n,string key,string m) => r.Issues.Add(new Issue { Node=n,IsError=true,Message=m,ParamKey=key,Target="field" });
-            var ids = flow.Nodes.Select(n=>n.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var ids = flow.Nodes.Select(n=>n.Id).ToHashSet(StringComparer.Ordinal);
+            if (flow.Nodes.Any(n => string.IsNullOrWhiteSpace(n.Id))) { Error(null, "节点编号不能为空"); return r; }
+            if (FlowNodeCatalog.BoundPlan(flow)) ValidatePlan(flow, Error);
             if (flow.Edges.GroupBy(e => e.From + "|" + e.To, StringComparer.OrdinalIgnoreCase).Any(g => g.Count() > 1))
                 Error(null,"存在重复连线，请删除多余连线");
-            if (ids.Count != flow.Nodes.Count) Error(null,"节点 Id 重复");
+            if (flow.Nodes.DistinctBy(n => n.Id, StringComparer.OrdinalIgnoreCase).Count() != flow.Nodes.Count) { Error(null,"节点 Id 重复"); return r; }
             if (flow.Nodes.Count == 0) Error(null,"没有条件：请先添加一个判断模块");
             foreach (var e in flow.Edges)
             {
@@ -98,6 +100,90 @@ namespace SoulLink.Services
             }
             return r;
         }
+        private static void ValidatePlan(AutomationFlow flow, Action<FlowNode?, string> error)
+        {
+            bool main = flow.Id.StartsWith(FlowNodeCatalog.MainPlanPrefix, StringComparison.Ordinal);
+            string prefix = main ? FlowNodeCatalog.MainPlanPrefix : FlowNodeCatalog.AlternatePlanPrefix;
+            if (!flow.Id.StartsWith(prefix, StringComparison.Ordinal) ||
+                flow.Id[prefix.Length..].Split('-') is not { Length: 4 } parts ||
+                parts.Any(part => !Guid.TryParseExact(part, "N", out var id) || id == Guid.Empty))
+            {
+                error(null, "联机排程已丢失角色绑定。请在联机狗粮中打开对应角色的每日安排，核对后重新保存。");
+                return;
+            }
+
+            bool Upstream(string source, string target)
+            {
+                var visited = new HashSet<string> { source };
+                var queue = new Queue<string>();
+                queue.Enqueue(source);
+                while (queue.TryDequeue(out var id))
+                    foreach (var next in flow.TargetsOf(id))
+                    {
+                        if (next == target) return true;
+                        if (visited.Add(next)) queue.Enqueue(next);
+                    }
+                return false;
+            }
+
+            string schedule = main ? "coop-schedule" : "coop-alt-schedule";
+            string join = main ? "coop-join" : "coop-alt-join";
+            if (flow.FindNode(schedule)?.Type != FlowNodeType.TrigSchedule ||
+                flow.FindNode(join)?.Type != FlowNodeType.ActCoopWaitRoomJoin || !Upstream(schedule, join))
+                error(null, "联机排程缺少定时到候车的有效路径，请重新生成。");
+            if (!main)
+            {
+                if (flow.Nodes.Any(n => FlowNodeCatalog.PlanOnly(n.Type))) error(null, "替补排程不能使用大号专用条件。");
+                return;
+            }
+            string role = parts[1] == parts[3] ? parts[3] : parts[3] + "/" + parts[1];
+            if (!string.Equals(flow.FindNode(join)?.Get("role"), role, StringComparison.OrdinalIgnoreCase))
+                error(flow.FindNode(join), "候车角色与排程绑定不一致，请重新生成。");
+            if (flow.FindNode("coop-route-b") is not { Type: FlowNodeType.CondDogfoodRoute } other ||
+                other.GetBool("expectA", true) || !Upstream("coop-solo-done", other.Id) || !Upstream(other.Id, "coop-run-b"))
+                error(null, "联机排程缺少 B 线判断或收尾动作，请重新生成。");
+            if (flow.FindNode("coop-solo-done") is not { Type: FlowNodeType.CondBgiTaskCompleted } done ||
+                done.Get("task") != "coop-solo" || !Upstream(schedule, "coop-solo") ||
+                !Upstream(done.Id, "coop-route-a") || !Upstream("coop-route-a", join) ||
+                flow.FindNode("coop-route-a") is not { Type: FlowNodeType.CondDogfoodRoute } route || !route.GetBool("expectA", false))
+                error(null, "联机排程缺少单人任务完成确认或 A 线判断，请重新生成。");
+            foreach (var node in flow.Nodes)
+            {
+                if ((FlowNodeCatalog.PlanOnly(node.Type) || node.Id is "coop-route-a" or "coop-route-b" or "coop-join") &&
+                    (node.Negated || flow.SourcesOf(node.Id).Count != 1 || node.Logic != FlowLogicOp.AND))
+                    error(node, "联机检查必须按顺序执行，不能反转条件或加入其他入口。");
+                if (node.Type is FlowNodeType.ActStartGroups or FlowNodeType.ActStartOneDragon &&
+                    node.Id is not ("coop-solo" or "coop-before-join" or "coop-waiting" or "coop-after-hosted-ride" or
+                        "coop-after-hosted-ride-failure" or "coop-run-b"))
+                    error(node, "联机排程中的额外 BGI 任务请在每日安排中配置。");
+                if (node.Type == FlowNodeType.ActCoopWaitRoomJoin && node.Id != join)
+                    error(node, "联机排程只能使用绑定角色的候车动作。");
+                if (!FlowNodeCatalog.PlanOnly(node.Type) || node.Type == FlowNodeType.ActCoopFinish) continue;
+                string expected = node.Type is FlowNodeType.CondCoopHostFinished or FlowNodeType.CondCoopHostFailed ? join :
+                    node.Id == "coop-before-join-done" ? "coop-before-join" : "coop-solo";
+                var task = flow.FindNode(node.Get("task"));
+                if (task == null || task.Id != expected || !Upstream(expected, node.Id) ||
+                    (expected != join && task.Type is not (FlowNodeType.ActStartGroups or FlowNodeType.ActStartOneDragon)))
+                    error(node, "「" + node.Title + "」引用的上游任务已失效，请在联机狗粮中重新生成排程。");
+            }
+            var failedRide = flow.FindNode("coop-hosted-ride-failed");
+            var failureTask = flow.FindNode("coop-after-hosted-ride-failure");
+            if (failedRide != null || failureTask != null || flow.Nodes.Any(n => n.Type == FlowNodeType.CondCoopHostFailed))
+            {
+                if (failedRide is not { Type: FlowNodeType.CondCoopHostFailed } || failedRide.LatchesContact ||
+                    flow.SourcesOf(failedRide.Id) is not ["coop-join"] ||
+                    flow.Nodes.Count(n => n.Type == FlowNodeType.CondCoopHostFailed) != 1 ||
+                    failureTask is not { Type: FlowNodeType.ActStartGroups or FlowNodeType.ActStartOneDragon } ||
+                    flow.SourcesOf(failureTask.Id) is not ["coop-hosted-ride-failed"] ||
+                    flow.FindNode(join)?.BranchMode != FlowBranchMode.Parallel ||
+                    flow.FindNode("coop-hosted-ride-done")?.Type != FlowNodeType.CondCoopHostFinished ||
+                    flow.FindNode("coop-after-hosted-ride") is not
+                        { Type: FlowNodeType.ActStartGroups or FlowNodeType.ActStartOneDragon or FlowNodeType.ActCoopFinish } completion ||
+                    flow.SourcesOf(completion.Id) is not ["coop-hosted-ride-done"])
+                    error(failedRide ?? failureTask, "炸车任务和正常完成任务必须保留各自的车次确认，请在联机狗粮中核对排程。");
+            }
+        }
+
         internal static bool HasEnvironmentRules(FlowNode node)
             => node.Get("user").Length > 0 || UsesBgi(node.Type) || BgiDataDependency.NeedsBoundBgi(node.Type)
                 || node.Type == FlowNodeType.ActRunAction;

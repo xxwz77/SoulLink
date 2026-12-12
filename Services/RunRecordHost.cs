@@ -86,6 +86,18 @@ namespace SoulLink.Services
             // ① 启动重建 + 首次清理：全放后台线程，绝不挡启动（DB 首次建库可能要几十 ms）。
             _ = Task.Run(async () =>
             {
+                try
+                {
+                    var users = AccountScope.Accounts().Where(a => AccountScope.UsesLocalDelivery(a) &&
+                            !string.IsNullOrWhiteSpace(a.UserName) && !string.IsNullOrWhiteSpace(a.Id))
+                        .GroupBy(a => a.UserName, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() == 1)
+                        .ToDictionary(g => g.Single().Id, g => g.Key, StringComparer.Ordinal);
+                    int repaired = await RunRecordStore.RecoverPositionedGuestsAsync(users, ApplicationLog.RootDirectory)
+                        .ConfigureAwait(false);
+                    if (repaired > 0) ApplicationLog.Write("run-record-close", $"已按占位关停回执补全 {repaired} 条运行记录");
+                }
+                catch (Exception ex) { WarnOnce("恢复占位后正常结束的运行记录失败", ex); }
+
                 try { await RunRecordCollector.EnsureBootedAsync().ConfigureAwait(false); }
                 catch (Exception ex) { WarnOnce("启动重建 open 运行窗口失败", ex); }
 

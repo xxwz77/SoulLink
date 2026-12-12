@@ -21,6 +21,8 @@ public interface IDesktopSidebarModule : ISoulLinkDesktopPlugin { }
 public interface ISoulLinkRdpModule : ISoulLinkDesktopPlugin
 {
     string? PackageDirectory { get; }
+    bool SupportsCpuGfx => false;
+    bool SupportsConfiguredLocalGfx => false;
     void BindVerifiedPackage(string directory);
     IDisposable? RegisterConnection(Func<Task> retire);
 }

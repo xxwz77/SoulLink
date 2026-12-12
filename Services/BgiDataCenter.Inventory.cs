@@ -19,6 +19,7 @@ public static partial class BgiDataCenter
     internal sealed record InventoryItem(string Name, long? Count, long? Change = null);
     internal sealed record InventoryCategory(string Name, int Found, int Total, List<InventoryItem> Items);
     internal sealed record InventoryProfile(string Id, string Name);
+    internal sealed record InventoryProfileSummary(string Id, string Name, bool HasRecords);
     internal sealed record InventoryRecord(string Id, string Name, DateTime ScannedAt, DateTime ModifiedAt);
     internal sealed record InventoryScan(string Id, string Name, DateTime ScannedAt, double DurationSeconds,
         IReadOnlyList<InventoryCategory> Categories);
@@ -58,6 +59,15 @@ public static partial class BgiDataCenter
     private static readonly Regex InventoryArchiveSeparator = new(
         @"^=====\s*第\s*\d+\s*次\s*·\s*\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s*·\s*耗时\s*\d+(?:\.\d+)?\s*s\s*=====$",
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
+    internal static async Task<InventoryProfileSummary[]> GetInventoryProfilesAsync(string user)
+    {
+        var (account, root) = FindInventoryRoot(user);
+        var folders = await ReadInventorySnapshotAsync(account, root).ConfigureAwait(false);
+        RequireCurrentInventoryRoot(account, root);
+        // 使用同一份已发布的索引。最新一条始终可见，无需读取物品详情或生成清理令牌。
+        return folders.Select(f => new InventoryProfileSummary(f.Profile.Id, f.Profile.Name, f.Records.Length > 0)).ToArray();
+    }
 
     internal static async Task<InventoryResult> GetInventoryAsync(string user, string? profile, string? record)
     {

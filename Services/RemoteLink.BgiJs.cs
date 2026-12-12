@@ -42,6 +42,7 @@ internal static partial class RemoteLink
             account = active;
         }
         using var request = CreateCloudRequest(account.Endpoint, "bgi-js/" + route, method, account.Token);
+        request.Headers.Add("X-SoulLink-BgiJs-64MB", "1");
         if (archive != null)
         {
             request.Content = new StreamContent(archive);
@@ -57,6 +58,8 @@ internal static partial class RemoteLink
                 ExpireAccount(account);
                 throw new InvalidOperationException("SoulLink 登录已失效，请重新登录。");
             }
+            if (response.StatusCode == HttpStatusCode.RequestEntityTooLarge)
+                throw new InvalidOperationException("脚本 ZIP 上传不能超过 64 MB。");
             string? message = await ReadBgiJsErrorAsync(response.Content, cancellationToken).ConfigureAwait(false);
             throw new InvalidOperationException(message ?? (response.StatusCode == HttpStatusCode.NotFound
                 ? "当前 SoulLink 服务器没有提供 BGI JS 仓库或该版本。"

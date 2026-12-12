@@ -27,7 +27,7 @@ public static partial class WebServer
         "taskElapsed", "routeProgress", "round", "role", "eta", "roundRemain", "action", "actionAt", "actionOutcome",
         "activeCharacter", "activeCharacterAt", "recentSkill", "recentSkillOutcome", "recentSkillAt",
         "recentAttack", "recentAttackAt", "recentFood", "recentFoodOutcome", "recentFoodAt", "errorCount",
-        "pickTotal", "currentPicks", "primarySession"
+        "pickTotal", "currentPicks", "primarySession", "lanPaired"
     ];
 
     internal static async Task<JsonObject> RemoteOverviewAsync(bool includePicks, bool canLive, bool canControl)
@@ -69,8 +69,11 @@ public static partial class WebServer
 
     internal static object RemoteStatus() => new { ok = true, modules = CurrentMobileModules() };
 
+    internal static bool BgiTaskEditEnabled => DesktopPlugins.IsModuleRunning(DesktopPlugins.BgiTaskEditId);
+
     private static object CurrentMobileModules() => new
     {
+        bgiTaskEdit = BgiTaskEditEnabled,
         miyoushe = MiyousheModules.IsEnabled("cn"),
         hoyolab = MiyousheModules.IsEnabled("os"),
         primarySessionRemote = DesktopPlugins.IsModuleRunning(DesktopPlugins.PrimarySessionRemoteId)
@@ -82,6 +85,7 @@ public static partial class WebServer
             value.TryGetValue<bool>(out bool enabled) && enabled;
         return new JsonObject
         {
+            ["bgiTaskEdit"] = Enabled("bgiTaskEdit"),
             ["miyoushe"] = Enabled("miyoushe"),
             ["hoyolab"] = Enabled("hoyolab"),
             ["primarySessionRemote"] = Enabled("primarySessionRemote")
@@ -112,6 +116,15 @@ public static partial class WebServer
             }
         }
         error = "请求没有指定有效的本机账号。";
+        if (route.Path is "/api/bgi/runs" or "/api/bgi/runs/routes" or "/api/bgi/runs/detail" or "/api/bgi/runs/log")
+        {
+            query.TryGetValue("profile", out string? profile);
+            if (!query.TryGetValue("user", out string? runUser))
+                return route.Path == "/api/bgi/runs/detail" && profile == null &&
+                    query.TryGetValue("id", out string? runId) && !string.IsNullOrWhiteSpace(runId);
+            return !string.IsNullOrWhiteSpace(runUser) && runUser == runUser.Trim() &&
+                FindBgiDataAccount(runUser, profile) != null;
+        }
         List<Account> accounts = AccountScope.Accounts(App.Config);
         bool byId = false;
         string? identity;
@@ -164,14 +177,14 @@ public static partial class WebServer
             byId ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
         if (matches.Length != 1) return false;
         error = "该账号未开启远控权限。";
-        if (route.RequiresControl && !App.Config.Settings.IsRemoteControlEnabledFor(matches[0].Id)) return false;
+        if (route.RequiresControl && !WorkbenchCanControl(App.Config, matches[0].Id)) return false;
         if (route.Path != "/api/workbench/save") return true;
         var batch = body.EnumerateObject().Where(field => field.Name.Equals("planAccounts", StringComparison.OrdinalIgnoreCase))
             .Take(2).ToArray();
         if (batch.Length == 0) return true;
         return batch.Length == 1 && batch[0].Value.ValueKind == JsonValueKind.Array
             && batch[0].Value.EnumerateArray().All(item => item.ValueKind == JsonValueKind.String
-                && accounts.Any(account => account.Id == item.GetString() && App.Config.Settings.IsRemoteControlEnabledFor(account.Id)));
+                && WorkbenchCanControl(App.Config, item.GetString()));
     }
 
     private static string? ReadRemoteMiyousheTarget(JsonElement body)
@@ -234,7 +247,7 @@ public static partial class WebServer
         var config = App.Config;
         var account = AccountScope.Accounts(config).FirstOrDefault(item =>
             string.Equals(item.Id, relay.AccountId, StringComparison.OrdinalIgnoreCase));
-        if (account == null || string.IsNullOrWhiteSpace(account.UserName) || !BgiPathResolver.IsPinned(account.UserName) ||
+        if (account == null || AccountScope.IsPrimaryUser(account) || string.IsNullOrWhiteSpace(account.UserName) || !BgiPathResolver.IsPinned(account.UserName) ||
             AccountStateCenter.Get(account.Id)?.SessionId != sessionId)
             return null;
 

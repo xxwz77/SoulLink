@@ -26,7 +26,7 @@ internal static class FlowEdits
             Params = CompareParams(n)
         }),
         flow.Edges,
-        EditorTrees = flow.EditorTrees?.OrderBy(tag => tag?.Id, StringComparer.Ordinal)
+        flow.EditorPlanId, EditorTrees = flow.EditorTrees?.OrderBy(tag => tag?.Id, StringComparer.Ordinal)
     });
 
     private static IEnumerable<KeyValuePair<string, string>> CompareParams(FlowNode node)
@@ -184,6 +184,7 @@ internal static class FlowEdits
         }).ToList();
         target.Edges = (source.Edges ?? new()).Select(e => new FlowEdge { From = e.From, To = e.To, Branch = e.Branch }).ToList();
         target.EditorTrees = source.EditorTrees?.ToList();
+        target.EditorPlanId = source.EditorPlanId;
     }
 
     private static void KeepCurrentNodes(AutomationFlow result, AutomationFlow live, bool forceCopy)

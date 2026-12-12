@@ -43,6 +43,8 @@ public partial class MainWindow
         await UntilAsync(() => console.ReadVerifiedNativeTabStatus(a2.Id)?.State == NativeTabState.Connected &&
             first.Viewport?.IsVisible == true,ct);
         console.VerifyRenderOnlyChromeForFixture(true);
+        console.SetRenderOnlyConnectionInfoForFixture(show: false);
+        console.VerifyRenderOnlyChromeForFixture(true, showConnectionInfo: false);
         var firstSurface = first.Viewport;
         console.AssertExistingManualIndicatorForFixture(NativeManualCondition.Locked);
         console.ClickExistingManualIndicatorForFixture();
@@ -61,7 +63,7 @@ public partial class MainWindow
         console.ClickNativeModeForFixture(DevGraphicsMode.Hidden);
         console.VerifyNativeModeToolbarForFixture(DevGraphicsMode.Hidden);
         if(firstSurface?.Opacity!=1 ||
-            (firstSurface.Content as Image)?.Source is not BitmapSource)
+            NativeFixtureImage(firstSurface)?.Source is not BitmapSource)
             throw new InvalidOperationException("Frozen mode no longer shows its last successful local output.");
         console.AssertExistingManualIndicatorForFixture(NativeManualCondition.Unavailable);
         console.ClickExistingManualIndicatorForFixture();
@@ -72,6 +74,7 @@ public partial class MainWindow
         if(firstSurface?.Opacity!=1 || provider.BindCount!=1)
             throw new InvalidOperationException("Restore did not reuse the same verified view.");
         console.AssertExistingManualIndicatorForFixture(NativeManualCondition.Locked);
+        console.SetRenderOnlyConnectionInfoForFixture(show: true);
         Console.WriteLine("render-only: first ready fills view confirmed; exact toolbar activation and Hidden relock verified");
 
         // Actual hide/show keeps the one existing view; no diagnostics row comes back.
@@ -148,6 +151,8 @@ public partial class MainWindow
         root.Children.Remove(_qaConsole);root.Children.Add(c);_qaConsole=c;
         var a2=App.Config.Accounts.Single(a=>a.Id=="fixture-a2");
         var a3=App.Config.Accounts.Single(a=>a.Id=="fixture-a3");
+        string originalLogin = a3.RdpUserName;
+        a3.RdpUserName = @".\A3";
         c.SelectQaAccount(a2);c.ClickQaOpenForFixture();
         await UntilAsync(()=>port.Attempts.ContainsKey("A2"),ct);
         var keep=port.Attempts["A2"];keep.Accept(true);
@@ -161,7 +166,11 @@ public partial class MainWindow
         var a3Session=new RdpSessionOperation.Session(44,"fixture-owner-a3",333,2,"rdp-tcp#fixture","Active");
         var proof=NativeTabLogoffCommand.Prepare(selected.FixturePeer!.Value,new(5,6,7,44),1,1,
             s=>s=="A3"?a3Session.OwnerSid:null,id=>id==44?a3Session:null)??throw new InvalidOperationException("Unable to form synthetic exact proof");
-        selected.Viewport!.ReadNativeLogoff=()=>proof;
+        bool verifiedWire = false;
+        selected.Viewport!.ReadNativeLogoff = () => verifiedWire ? proof : null;
+        c.ClickNativeModeForFixture(DevGraphicsMode.Hidden);
+        c.AssertUnavailableNativeLogoffForFixture();
+        verifiedWire = true;
         bool ownsWindows=true,consent=false,changeTab=false,staleAfterConsent=false;
         int confirmations=0,applied=0;string? target=null;
         c.InstallScopedNativeLogoffForFixture(
@@ -195,8 +204,12 @@ public partial class MainWindow
         c.FocusQaNativeTabForFixture("A2");c.CloseQaNativeTabForFixture();
         await UntilAsync(()=>keep.Disposals==1,ct);
         if(applied!=1 || confirmations!=4)throw new InvalidOperationException("Disconnect was treated as logoff.");
-        Console.WriteLine("PASS real ConsolePage original exact native Logoff: cancel, switch, recycled session, deliberate fixture A3 only; Disconnect not Logoff.");
+        a3.RdpUserName = originalLogin;
+        Console.WriteLine("PASS real ConsolePage exact native Logoff with a normalized login and frozen viewport: unverified, cancel, switch, recycled session and scoped confirmation.");
     }
+
+    private static Image? NativeFixtureImage(NativeRdpFrameViewport? viewport) =>
+        viewport?.Content is NativeRdpAspectFrame { Child: Image image } ? image : null;
 
     private sealed class RenderOnlyFixtureProvider : IVerifiedNativeTabPresentation
     {
@@ -287,9 +300,10 @@ public partial class MainWindow
                         return actual;
                     },System.Windows.Threading.DispatcherPriority.Normal,ct).Task;
                 await mount.Dispatcher.InvokeAsync(() => {
-                    var bitmap = owner.MockPainted?new WriteableBitmap(1920,1080,96,96,PixelFormats.Bgra32,null):null;
+                    var bitmap = owner.MockPainted ? BitmapSource.Create(16, 9, 96, 96, PixelFormats.Bgr24, null,
+                        Enumerable.Repeat((byte)160, 16 * 9 * 3).ToArray(), 16 * 3) : null;
                     var viewport = new NativeRdpFrameViewport(new Image{Source=bitmap});
-                    viewport.Apply(new NativeRdpFit(0,false),1920,1080);
+                    viewport.Apply(new NativeRdpFit(NativeRdpFit.Stretch,false),1920,1080);
                     Viewport=viewport;
                     FixturePeer=proof;
                     viewport.Tag=Manual;
@@ -392,6 +406,7 @@ public partial class ConsolePage
     internal void ClickExistingManualIndicatorForFixture()
     {
         if(!App.IsMainUiQaFixture)throw new InvalidOperationException();
+        if (!InputIndicator.IsVisible) throw new InvalidOperationException("The top input indicator cannot be used while hidden.");
         InputIndicator.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,0,MouseButton.Left)
         {RoutedEvent=UIElement.MouseLeftButtonUpEvent});
     }
@@ -402,9 +417,16 @@ public partial class ConsolePage
         RefreshInputIndicator();
         var (native,manual)=SelectedNativeManualView();
         var actual=manual?.InspectManualInput()??NativeManualCondition.Unavailable;
-        if(!native || actual!=expected ||
-            (InputLabel.Text=="\u5df2\u63a5\u7ba1")!=(expected==NativeManualCondition.Taken))
-            throw new InvalidOperationException("Unexpected original top-indicator routing/label.");
+        string label = expected switch
+        {
+            NativeManualCondition.Taken => "键鼠已接管",
+            NativeManualCondition.Locked => "键鼠未接管",
+            NativeManualCondition.Unlocking => "正在接管",
+            _ => "键鼠未就绪"
+        };
+        if(!native || !InputIndicator.IsVisible || actual!=expected || InputLabel.Text!=label)
+            throw new InvalidOperationException($"Unexpected top input indicator. Expected {expected} / {label}; " +
+                $"found {actual} / {InputLabel.Text}, native {native}, visible {InputIndicator.IsVisible}.");
     }
 
     internal bool NativeModeToolbarVisibleForFixture()=>App.IsMainUiQaFixture && BtnNativeViewMode.IsVisible;
@@ -412,8 +434,8 @@ public partial class ConsolePage
     internal void VerifyNativeVideoSettingsForFixture()
     {
         if(!App.IsMainUiQaFixture || DepthCombo.IsVisible || !NativeDepthFormat.IsVisible ||
-            !NativeDepthFormat.Text.Contains("24 位",StringComparison.Ordinal) ||
-            !NativeVideoOptionsHint.Text.Contains("CPU",StringComparison.Ordinal) ||
+            !NativeDepthFormat.Text.Contains("CPU：远端 24 位 · 本地 32 位 BGRA",StringComparison.Ordinal) ||
+            !NativeVideoOptionsHint.Text.Contains("按屏幕像素 1:1 查看",StringComparison.Ordinal) ||
             !Equals(RdpOriginalScaleOption.Content,"原大小（远程像素与屏幕像素 1:1）"))
             throw new InvalidOperationException("Native settings show old or unverified color/scaling capabilities.");
     }
@@ -421,11 +443,22 @@ public partial class ConsolePage
     internal void VerifyNativeModeToolbarForFixture(DevGraphicsMode expected)
     {
         UpdateLayout();
-        var state=CurrentNativePresentationView()?.ReadPresentation();
-        if(!App.IsMainUiQaFixture || !BtnNativeViewMode.IsVisible || !BtnDisconnect.IsVisible ||
-            state==null || state.Value.Requested!=expected || state.Value.RemotePauseSupported ||
-            NativeViewModeMenu.Items.Count!=3)
-            throw new InvalidOperationException("Real native toolbar did not reflect the mounted mode capability.");
+        if (!App.IsMainUiQaFixture || !BtnNativeViewMode.IsVisible || !BtnDisconnect.IsVisible ||
+            CurrentNativePresentationView()?.ReadPresentation() is not { } state || state.Requested != expected ||
+            state.RemotePauseSupported || !PrepareNativePresentationMenu(BtnNativeViewMode))
+            throw new InvalidOperationException($"Real native toolbar did not expose the mounted {expected} mode.");
+
+        (MenuItem Item, DevGraphicsMode Mode, bool Enabled)[] options =
+        [
+            (NativeViewModeNormal, DevGraphicsMode.Normal, true),
+            (NativeViewModeReduced, DevGraphicsMode.Reduced, true),
+            (NativeViewModeHidden, DevGraphicsMode.Hidden, true),
+            (NativeViewModeAuto, DevGraphicsMode.Auto, true),
+            (NativeViewModeRemotePause, DevGraphicsMode.RemotePause, false)
+        ];
+        if (!NativeViewModeMenu.Items.OfType<MenuItem>().SequenceEqual(options.Select(option => option.Item)) ||
+            options.Any(option => option.Item.IsEnabled != option.Enabled || option.Item.IsChecked != (option.Mode == expected)))
+            throw new InvalidOperationException("The native menu did not expose its local modes and disable unsupported remote freeze.");
     }
 
     internal void ClickNativeModeForFixture(DevGraphicsMode mode)
@@ -449,19 +482,27 @@ public partial class ConsolePage
             throw new InvalidOperationException("Native account settings did not expose the normal connection options.");
     }
 
-    private (ManualDevRdpPanel Outer, NativeTabLiveView Live, ContentControl Mount) RenderOnlyPartsForFixture()
+    private (ManualDevRdpPanel Outer, NativeTabLiveView Live, Grid Frame, ContentControl Mount) RenderOnlyPartsForFixture()
     {
         if(!App.IsMainUiQaFixture || _viewing==null || !_nativeTabs.TryGetValue(_viewing.Account.Id,out var tab) ||
             tab.Live==null)throw new InvalidOperationException("Verified tab was not reached through original Open.");
-        return (tab.Surface,tab.Live,tab.Live.Children.OfType<ContentControl>().Single());
+        var frame = tab.Live.Children.OfType<Grid>().Single();
+        return (tab.Surface,tab.Live,frame,frame.Children.OfType<ContentControl>().Single());
     }
 
     internal string RenderOnlyStatusForFixture() =>
         RenderOnlyPartsForFixture().Live.Children.OfType<TextBlock>().Single().Text;
 
-    internal void VerifyRenderOnlyChromeForFixture(bool ready,string? transient=null)
+    internal void SetRenderOnlyConnectionInfoForFixture(bool show)
     {
-        var (outer,live,mount)=RenderOnlyPartsForFixture();
+        var (_, live, _, _) = RenderOnlyPartsForFixture();
+        _viewing!.Account.RdpHideConnectionInfo = !show;
+        live.RefreshConnectionInfo();
+    }
+
+    internal void VerifyRenderOnlyChromeForFixture(bool ready, string? transient = null, bool showConnectionInfo = true)
+    {
+        var (outer,live,frame,mount)=RenderOnlyPartsForFixture();
         UpdateLayout();
         if(!BtnDisconnect.IsVisible ||
             outer.Margin!=new Thickness(0) || !outer.IsVisible ||
@@ -470,16 +511,33 @@ public partial class ConsolePage
             live.Children.OfType<Button>().Any())
             throw new InvalidOperationException("A native view still occupies space with duplicate chrome.");
         var status=live.Children.OfType<TextBlock>().Single();
+        var connectionBar = live.Children.OfType<NativeConnectionBar>().Single();
         if(ready)
         {
-            if(status.IsVisible || status.ActualHeight>0 || !mount.IsVisible || mount.Content is not NativeRdpFrameViewport v ||
-                !v.IsVisible || v.ActualHeight<=0 ||
-                Math.Abs(v.ActualHeight-outer.ActualHeight)>1 ||
-                Math.Abs(v.ActualWidth-outer.ActualWidth)>1 ||
-                v.TranslatePoint(new Point(0,0),outer) != new Point(0,0))
-                throw new InvalidOperationException("The ready picture did not fill its entire viewport with zero header.");
+            if (status.IsVisible || status.ActualHeight > 0 || connectionBar.IsVisible != showConnectionInfo ||
+                !mount.IsVisible || mount.Content is not NativeRdpFrameViewport { IsVisible: true } viewport)
+                throw new InvalidOperationException("The ready native tab did not show the configured chrome and viewport.");
+
+            var dpi = VisualTreeHelper.GetDpi(outer);
+            double tolerance = 1 / Math.Min(dpi.DpiScaleX, dpi.DpiScaleY) + 1e-6;
+            double header = showConnectionInfo ? connectionBar.ActualHeight : 0;
+            double inset = RdpInputProtectionAppearance.Read(App.Config.Settings).Thickness;
+            var frameBounds = frame.TransformToVisual(outer).TransformBounds(new Rect(frame.RenderSize));
+            var viewportBounds = viewport.TransformToVisual(outer).TransformBounds(new Rect(viewport.RenderSize));
+            var pixels = viewport.VisibleContentBounds(outer);
+            bool Matches(Rect actual, double left, double top, double right, double bottom) =>
+                !actual.IsEmpty && actual.Width > 0 && actual.Height > 0 &&
+                Math.Abs(actual.Left - left) <= tolerance && Math.Abs(actual.Top - top) <= tolerance &&
+                Math.Abs(actual.Right - right) <= tolerance && Math.Abs(actual.Bottom - bottom) <= tolerance;
+
+            if (showConnectionInfo && header <= 0 ||
+                !Matches(frameBounds, 0, header, outer.ActualWidth, outer.ActualHeight) ||
+                !Matches(viewportBounds, inset, header + inset, outer.ActualWidth - inset, outer.ActualHeight - inset) ||
+                !Matches(pixels, viewportBounds.Left, viewportBounds.Top, viewportBounds.Right, viewportBounds.Bottom))
+                throw new InvalidOperationException($"The ready picture left unused space. Host {outer.RenderSize}; " +
+                    $"header {header}; inset {inset}; frame {frameBounds}; viewport {viewportBounds}; visible picture {pixels}.");
         }
-        else if(mount.IsVisible || !status.IsVisible || transient==null ||
+        else if(mount.IsVisible || connectionBar.IsVisible || !status.IsVisible || transient==null ||
             !status.Text.Contains(transient,StringComparison.Ordinal) ||
             !ReferenceEquals(status.Style,TryFindResource("Caption")))
             throw new InvalidOperationException("No compact native pending/failure feedback.");

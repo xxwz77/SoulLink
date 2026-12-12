@@ -16,6 +16,7 @@ namespace SoulLink.Controls
     {
         private AutomationFlow? _flow;
         private FlowNode? _selected;
+        internal bool StructureLocked { get; set; }
 
         public event Action<FlowNode?>? NodeSelected;
         public event Action? Changed;
@@ -418,7 +419,7 @@ namespace SoulLink.Controls
                 Background = UiBrush.Get("DialogSurface", 0xF2),
                 Cursor = PaintMode ? Cursors.Cross : Cursors.Hand,
                 Tag = n,
-                ContextMenu = _nodeMenu,
+                ContextMenu = StructureLocked ? null : _nodeMenu,
                 Effect = glow
             };
 
@@ -492,7 +493,7 @@ namespace SoulLink.Controls
             {
                 var outPort = BuildPort(accent);
                 outPort.Tag = n;
-                outPort.ContextMenu = _nodeMenu;
+                if (!StructureLocked) outPort.ContextMenu = _nodeMenu;
                 SetLeft(outPort, n.X + NodeW / 2 - 12);
                 SetTop(outPort, n.Y + NodeH - 12);
                 Children.Add(outPort);
@@ -510,7 +511,7 @@ namespace SoulLink.Controls
             //   输入若还在左边会和输出挤在一起，分不清哪条是进哪条是出。
             var inPort = BuildPort(accent, false);
             inPort.Tag = n;
-            inPort.ContextMenu = _nodeMenu;
+            if (!StructureLocked) inPort.ContextMenu = _nodeMenu;
             SetLeft(inPort, n.X + NodeW / 2 - 6);
             SetTop(inPort, n.Y - 6);
             Children.Add(inPort);
@@ -952,6 +953,7 @@ namespace SoulLink.Controls
 
         private void BeginLink(FlowNode from, string branch, Point? pointer = null)
         {
+            if (StructureLocked) return;
             // 画笔只能从下方出口开始，不能通过节点本体绕过终止节点检查。
             if (_mode != CanvasMode.Idle || _flow == null) return;
             if (PaintMode && from.Kind == FlowNodeKind.Terminate)
@@ -1077,7 +1079,7 @@ namespace SoulLink.Controls
         /// <summary>删除一条连线。</summary>
         private void RemoveEdge(FlowEdge e)
         {
-            if (_flow == null) return;
+            if (StructureLocked || _flow == null) return;
             if (!_flow.Edges.Remove(e)) return;
             Redraw();
             Changed?.Invoke();
@@ -1097,6 +1099,7 @@ namespace SoulLink.Controls
         /// </summary>
         private bool ConnectEdge(FlowNode from, FlowNode to, string branch)
         {
+            if (StructureLocked) return false;
             if (to.Kind == FlowNodeKind.Terminate && _flow != null && _flow.TargetsOf(to.Id).Count > 0)
             { Notice?.Invoke("「当天完成」是最后一步，不能连接后续模块"); return false; }
             var r = FlowGraphRules.Connect(_flow, from, to, "", out var replaced);

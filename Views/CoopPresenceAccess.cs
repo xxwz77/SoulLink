@@ -81,6 +81,8 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
     {
         _journal = CoopRoomJournal.OpenJournal(root);
         _file = Path.Combine(root, "coop-wait-room", "presence-profiles.json");
+        _mainRoleManualStops = new(root);
+        _hostFailureQueue = new(root, clock);
         _roleImages = new(Path.Combine(root, "coop-wait-room", "role-images"));
         _profiles = File.Exists(_file) ? JsonSerializer.Deserialize<Profile[]>(File.ReadAllBytes(_file))
             ?? throw new InvalidDataException("角色资料无效") : [];
@@ -102,6 +104,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
     }
 
     internal static string Origin => LobbyApi.ConfiguredUrl.TrimEnd('/');
+    private static bool ClientAccessAllowed => !App.IsCoopClient || App.CoopClientAuthorized;
     internal CoopWaitRoomSeat AddProfile(string name, string uid, bool main, string localAccountId = "",
         string groupName = "", bool requeue = false, TimeOnly? cutoff = null) =>
         AddProfile(name, uid, main, localAccountId, groupName, requeue, cutoff, soloGroupName: null);
@@ -114,11 +117,8 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         bool requeue, TimeOnly? cutoff, string? soloGroupName, byte[]? nameImage, string? standbyGroupName)
     {
         string origin = Origin;
-        name = name.Trim();
-        uid = uid.Trim();
         if (origin.Length == 0) throw new InvalidOperationException("请先保存互联服务器地址。");
-        if (name.Length is 0 or > 40 || name.Any(char.IsControl) || uid.Length is < 9 or > 10 || !uid.All(char.IsAsciiDigit))
-            throw new ArgumentException("请填写角色昵称和 9 至 10 位游戏 UID。");
+        (name, uid) = NormalizeRoleIdentity(name, uid);
         var image = RequireRoleImage(nameImage);
         if (localAccountId.Length != 0 || groupName.Length != 0 || soloGroupName != null)
             ValidateRoleMapping(localAccountId, groupName, main ? soloGroupName : null, main ? standbyGroupName : null);
@@ -140,6 +140,15 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
             _roleImages.Save(RequireImagePath(profile), image, overwrite: false, () => SaveProfiles([.. _profiles, profile]));
             return Seat(profile);
         }
+    }
+
+    internal static (string Name, string Uid) NormalizeRoleIdentity(string name, string uid)
+    {
+        name = name.Trim();
+        uid = uid.Trim();
+        if (name.Length is 0 or > 40 || name.Any(char.IsControl) || uid.Length is < 9 or > 10 || !uid.All(char.IsAsciiDigit))
+            throw new ArgumentException("请填写角色昵称和 9 至 10 位游戏 UID。");
+        return (name, uid);
     }
 
     internal CoopRoleSettings? ReadRoleSettings(CoopSelection selection) => Find(selection) is { } profile
@@ -189,17 +198,23 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         bool requeue, TimeOnly? cutoff, string? soloGroupName, CancellationToken ct, byte[]? nameImage = null)
         => UpdateRoleSettingsAsync(selection, accountId, groupName, requeue, cutoff, soloGroupName, ct, nameImage, null);
 
+    internal Task UpdateRoleSettingsAsync(CoopSelection selection, string accountId, string groupName,
+        bool requeue, TimeOnly? cutoff, string? soloGroupName, CancellationToken ct, byte[]? nameImage, string? standbyGroupName,
+        bool? mainRole = null) => UpdateRoleSettingsAsync(selection, accountId, groupName, requeue, cutoff, soloGroupName,
+            ct, nameImage, standbyGroupName, mainRole, identity: null);
+
     internal async Task UpdateRoleSettingsAsync(CoopSelection selection, string accountId, string groupName,
         bool requeue, TimeOnly? cutoff, string? soloGroupName, CancellationToken ct, byte[]? nameImage, string? standbyGroupName,
-        bool? mainRole = null)
+        bool? mainRole, (string Name, string Uid)? identity)
     {
         var original = Find(selection) ?? throw new InvalidOperationException("当前房间中找不到这个角色。");
         bool main = mainRole ?? original.Main;
+        if (identity is { } requested) identity = NormalizeRoleIdentity(requested.Name, requested.Uid);
         ValidateRoleMapping(accountId, groupName, main ? soloGroupName : null, main ? standbyGroupName : null);
         byte[]? image = nameImage == null ? null : RequireRoleImage(nameImage);
         var roleGate = RoleGate(selection);
         await roleGate.WaitAsync(ct).ConfigureAwait(false);
-        bool converted = false;
+        bool retireSchedule = false;
         try
         {
             var gate = WriteGate(selection);
@@ -211,39 +226,70 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
                 {
                     ct.ThrowIfCancellationRequested();
                     var profile = Find(selection) ?? throw new InvalidOperationException("当前房间中找不到这个角色。");
+                    if (identity != null && (profile.Name != original.Name || profile.Uid != original.Uid))
+                        throw new InvalidOperationException("角色资料已变化，请重新打开编辑。");
                     EnsureSessionAvailable(profile.Origin, accountId, profile.Seat);
+                    string name = identity?.Name ?? profile.Name;
+                    string uid = identity?.Uid ?? profile.Uid;
+                    bool changeUid = profile.Uid != uid;
+                    if (changeUid && _profiles.Any(other => other.Origin == profile.Origin && other.Seat != profile.Seat && other.Uid == uid))
+                        throw new InvalidOperationException("这个 UID 已添加。");
+                    bool changeIdentity = changeUid || profile.Name != name;
                     bool changeType = profile.Main != main;
+                    bool changeBinding = changeType || changeUid;
                     // Older module builds omit the solo group. Preserve it only within its original account.
                     string existingSolo = profile.LocalAccountId == accountId &&
                         !string.Equals(profile.SoloGroupName, groupName, StringComparison.OrdinalIgnoreCase)
                         ? profile.SoloGroupName ?? "" : "";
                     var updated = profile with
                     {
-                        Main = main, LocalAccountId = accountId, GroupName = groupName,
-                        RoleGeneration = changeType ? Guid.NewGuid() : profile.RoleGeneration,
-                        Requeue = !main && !changeType && requeue, Cutoff = main || changeType ? null : cutoff,
+                        Name = name, Uid = uid, Main = main, LocalAccountId = accountId, GroupName = groupName,
+                        RoleGeneration = changeBinding ? Guid.NewGuid() : profile.RoleGeneration,
+                        Requeue = !main && !changeBinding && requeue, Cutoff = main || changeBinding ? null : cutoff,
                         SoloGroupName = main ? soloGroupName ?? existingSolo : "",
                         StandbyGroupName = main ? standbyGroupName ?? (profile.LocalAccountId == accountId ? profile.StandbyGroupName : "") : "",
-                        NameImage = image == null ? profile.NameImage : null,
+                        NameImage = image == null && !changeIdentity ? profile.NameImage : null,
                     };
                     if (image == null && updated == profile) return;
-                    if (!offline) throw new InvalidOperationException(changeType ? "请确认该角色已下线后，再修改角色类型。"
+                    if (!offline) throw new InvalidOperationException(changeIdentity ? "请确认该角色已下线后，再修改昵称或 UID。"
+                        : changeType ? "请确认该角色已下线后，再修改角色类型。"
                         : "请确认角色已下线后，再修改会话、配置组或昵称截图。");
-                    if (changeType)
+                    if (changeBinding)
                     {
                         updated.ActiveNameImage = null;
                         updated.ActiveNameImageCommand = Guid.Empty;
                     }
                     void Commit() => ReplaceProfile(profile, updated);
-                    if (image == null) Commit();
+                    if (changeIdentity)
+                        SaveRoleIdentityImage(profile, updated, image, Commit);
+                    else if (image == null) Commit();
                     else _roleImages.Save(RequireImagePath(profile), image, overwrite: true, updated == profile ? null : Commit);
-                    converted = changeType;
+                    retireSchedule = changeBinding;
                 }
             }
             finally { gate.Release(); }
         }
         finally { roleGate.Release(); }
-        if (converted) await CoopMainOnlineRuntime.RetireRoleScheduleAsync(Seat(original).Selection, original.LocalAccountId).ConfigureAwait(false);
+        if (retireSchedule) await CoopMainOnlineRuntime.RetireRoleScheduleAsync(Seat(original).Selection, original.LocalAccountId).ConfigureAwait(false);
+    }
+
+    private void SaveRoleIdentityImage(Profile prior, Profile updated, byte[]? replacement, Action commit)
+    {
+        string? previousPath = ImagePath(prior);
+        string nextPath = RequireImagePath(updated);
+        var previous = _roleImages.Read(previousPath);
+        byte[] image = replacement ?? previous ?? RequireRoleImage(prior.NameImage);
+        if (string.Equals(previousPath, nextPath, StringComparison.OrdinalIgnoreCase))
+        {
+            if (replacement == null && previous != null) commit();
+            else _roleImages.Save(nextPath, image, overwrite: true, commit);
+            return;
+        }
+
+        // Keep the old image until the new profile has been committed. An interrupted save may already have written the same image.
+        if (image.AsSpan().SequenceEqual(_roleImages.Read(nextPath))) commit();
+        else _roleImages.Save(nextPath, image, overwrite: false, commit);
+        _roleImages.DeleteIfUnchanged(previousPath, previous);
     }
 
     internal bool IsRoleOffline(CoopSelection selection) => Find(selection) != null &&
@@ -406,6 +452,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
 
     public IReadOnlyList<CoopWaitRoomSeat> AuthorizedSeats()
     {
+        if (!ClientAccessAllowed) return [];
         Profile[] profiles;
         lock (_gate) profiles = _profiles.Where(profile => profile.Origin == Origin).ToArray();
         return profiles.Select(profile => UsesStandby(profile) ? Seat(profile, FrozenLeaseRole(profile)) : Seat(profile)).ToArray();
@@ -415,15 +462,16 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         lock (_gate) return _profiles.FirstOrDefault(p => p.Origin == Origin && p.Seat == s.Seat &&
             (Seat(p).Selection == s || UsesStandby(p) && Seat(p, LocalRole.Alternate).Selection == s));
     }
-    public bool IsAuthorized(CoopSelection s) => Find(s) != null;
+    public bool IsAuthorized(CoopSelection s) => ClientAccessAllowed && Find(s) != null;
     public ModuleEntitlement Read(Guid account)
     {
+        if (!ClientAccessAllowed) return default;
         lock (_gate) return _profiles.FirstOrDefault(profile => profile.Origin == Origin && profile.Seat == account) is { } profile
             ? new(EntitlementStatus.Granted, RoleGeneration(profile), DateTimeOffset.MaxValue) : default;
     }
 
-    private static object RequireCoopSession() => RemoteLink.CoopOwnerSession ??
-        throw new HttpRequestException("请登录 SoulLink 远程账号。", null, HttpStatusCode.Unauthorized);
+    private static object RequireCoopSession() => ClientAccessAllowed && RemoteLink.CoopOwnerSession is { } session ? session :
+        throw new HttpRequestException("请登录 SoulLink 远程账号并核验联机权限。", null, HttpStatusCode.Unauthorized);
     internal async Task<CoopOnlineMember[]> MembersAsync(CancellationToken ct)
     {
         string origin = Origin;
@@ -447,17 +495,34 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
     {
         if (!member.IsMine || member.LeaseId is not { } lease || lease == Guid.Empty) return false;
         string origin = Origin;
-        using var reply = await SendOwnerAsync(origin, "owner-offline", member, ct).ConfigureAwait(false);
-        if (!reply.IsSuccessStatusCode) return false;
-        var receipt = await reply.Content.ReadFromJsonAsync<OwnerOfflineReply>(ct).ConfigureAwait(false);
-        if (receipt != new OwnerOfflineReply(true, RoomId, member.Seat, lease) || Origin != origin) return false;
-        var local = AuthorizedSeats().FirstOrDefault(item => item.Selection.Seat == member.Seat);
-        if (local?.Selection is { } selection && ReadSlot(selection)?.Online is { } online && online.Lease == lease)
+        var owner = RequireCoopSession();
+        var local = AuthorizedSeats().FirstOrDefault(item => item.Selection.Seat == member.Seat)?.Selection;
+        if (local is not { } selection) return await LeaveAsync().ConfigureAwait(false);
+        var gate = RoleGate(selection);
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            bool StillCurrent() => Origin == origin && ReadSlot(selection)?.Online?.Lease == lease;
-            await Host.ReconcileOnlineAsync(selection, online.CommandId, StillCurrent, ct).ConfigureAwait(false);
+            if (Origin != origin || RemoteLink.CoopOwnerSession != owner) return false;
+            if (Find(selection) is { } profile && IsAuthorized(selection) && ReadSlot(selection)?.Online?.Lease == lease)
+                RecordManualScheduleStop(selection, profile);
+            return await LeaveAsync().ConfigureAwait(false);
         }
-        return true;
+        finally { gate.Release(); }
+
+        async Task<bool> LeaveAsync()
+        {
+            using var reply = await SendOwnerAsync(origin, "owner-offline", member, ct).ConfigureAwait(false);
+            if (!reply.IsSuccessStatusCode) return false;
+            var receipt = await reply.Content.ReadFromJsonAsync<OwnerOfflineReply>(ct).ConfigureAwait(false);
+            if (receipt != new OwnerOfflineReply(true, RoomId, member.Seat, lease) ||
+                Origin != origin || RemoteLink.CoopOwnerSession != owner) return false;
+            if (local is { } target && ReadSlot(target)?.Online is { } online && online.Lease == lease)
+            {
+                bool StillCurrent() => Origin == origin && RemoteLink.CoopOwnerSession == owner && ReadSlot(target)?.Online?.Lease == lease;
+                await Host.ReconcileOnlineAsync(target, online.CommandId, StillCurrent, ct).ConfigureAwait(false);
+            }
+            return true;
+        }
     }
 
     private async Task<HttpResponseMessage> SendOwnerAsync(string origin, string action, CoopOnlineMember? target, CancellationToken ct,
@@ -642,36 +707,54 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         Guid expectedOnlineCommand = default, Guid offlineCommand = default, bool onlyIdle = false,
         bool alreadyOfflineIsSuccess = false)
     {
-        s = CurrentLeaseRole(s);
-        var gate = WriteGate(s);
-        await gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        // Manual offline must win even if requested in the gap between release and rejoin.
+        // Scheduled/lease-specific callers already carry a compare-and-set command.
+        if (expectedOnlineCommand == Guid.Empty)
         {
-            bool Authorized() => !ct.IsCancellationRequested && IsAuthorized(s) && (permitted?.Invoke() ?? true);
-            if (Find(s) is not { } profile || !Authorized()) return false;
-            if (ReadSlot(s)?.Online is not { } online) return alreadyOfflineIsSuccess;
-            if (expectedOnlineCommand != Guid.Empty && online.CommandId != expectedOnlineCommand) return false;
-            if (!(onlyIdle ? Host.CancelIdleOnline(s, expectedOnlineCommand) : Host.CancelRoom(s))) return false;
-            if (online.Status == CoopWriteOutcome.Rejected) return true;
-
-            if (online.Lease == Guid.Empty)
-            {
-                if (await Host.ReconcileOnlineAsync(s, online.CommandId, Authorized, ct).ConfigureAwait(false) == CoopWriteOutcome.Rejected)
-                    return true;
-                online = ReadSlot(s)?.Online ?? online;
-            }
-            if (online.Lease == Guid.Empty || !Authorized()) return false;
-            using var reply = await SendAsync(profile, "offline", offlineCommand == Guid.Empty ? Guid.NewGuid() : offlineCommand,
-                online.Lease, ct, effectiveRole: s.Role).ConfigureAwait(false);
-            if (!reply.IsSuccessStatusCode && reply.StatusCode is not (HttpStatusCode.Conflict or HttpStatusCode.Gone)) return false;
-            return await Host.ReconcileOnlineAsync(s, online.CommandId, Authorized, ct).ConfigureAwait(false) == CoopWriteOutcome.Rejected;
+            var roleGate = RoleGate(s);
+            await roleGate.WaitAsync(ct).ConfigureAwait(false);
+            try { return await LeaveAsync().ConfigureAwait(false); }
+            finally { roleGate.Release(); }
         }
-        finally { gate.Release(); }
+        return await LeaveAsync().ConfigureAwait(false);
+
+        async Task<bool> LeaveAsync()
+        {
+            s = CurrentLeaseRole(s);
+            var gate = WriteGate(s);
+            await gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                bool Authorized() => !ct.IsCancellationRequested && IsAuthorized(s) && (permitted?.Invoke() ?? true);
+                if (Find(s) is not { } profile || !Authorized()) return false;
+                bool stopped = expectedOnlineCommand == Guid.Empty && RecordManualScheduleStop(s, profile);
+                if (ReadSlot(s)?.Online is not { } online) return alreadyOfflineIsSuccess || stopped;
+                if (expectedOnlineCommand != Guid.Empty && online.CommandId != expectedOnlineCommand) return false;
+                if (!(onlyIdle ? Host.CancelIdleOnline(s, expectedOnlineCommand) : Host.CancelRoom(s))) return false;
+                if (online.Status == CoopWriteOutcome.Rejected) return true;
+
+                if (online.Lease == Guid.Empty)
+                {
+                    if (await Host.ReconcileOnlineAsync(s, online.CommandId, Authorized, ct).ConfigureAwait(false) == CoopWriteOutcome.Rejected)
+                        return true;
+                    online = ReadSlot(s)?.Online ?? online;
+                }
+                if (online.Lease == Guid.Empty || !Authorized()) return false;
+                using var reply = await SendAsync(profile, "offline", offlineCommand == Guid.Empty ? Guid.NewGuid() : offlineCommand,
+                    online.Lease, ct, effectiveRole: s.Role).ConfigureAwait(false);
+                if (!reply.IsSuccessStatusCode && reply.StatusCode is not (HttpStatusCode.Conflict or HttpStatusCode.Gone)) return false;
+                return await Host.ReconcileOnlineAsync(s, online.CommandId, Authorized, ct).ConfigureAwait(false) == CoopWriteOutcome.Rejected;
+            }
+            finally { gate.Release(); }
+        }
     }
 
     private SemaphoreSlim WriteGate(CoopSelection selection) => _presenceWrites.GetOrAdd(selection.Seat, _ => new(1, 1));
 
     private SemaphoreSlim RoleGate(CoopSelection selection) => _roleChanges.GetOrAdd(selection.Seat, _ => new(1, 1));
+
+    private bool RecordManualScheduleStop(CoopSelection selection, Profile profile) => profile.Main
+        ? RecordMainRoleManualStop(profile) : RecordAlternateManualStop(selection, profile);
 
     private RoomState? ReadSlot(CoopSelection selection) =>
         _journal.Read(selection.Account).Rooms.TryGetValue(RoomId, out var slot) &&
@@ -681,7 +764,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
     {
         lock (_gate)
         {
-            if (_heartbeatStopped || _rideRulesSuspended) return;
+            if (_heartbeatStopped || _rideRulesSuspended || !ClientAccessAllowed) return;
             if (_heartbeatPending.IsCompleted)
                 _heartbeatPending = MaintainPresenceAsync(_heartbeatLife.Token);
             if (_rideRules != null && _assignmentStream.IsCompleted && RemoteLink.CoopOwnerSession != null)
@@ -765,7 +848,8 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         lock (_gate)
         {
             _heartbeatStopped = true;
-            pending = Task.WhenAll(_pushWork.Values.Append(_heartbeatPending).Append(_gainWork).Append(_assignmentStream));
+            pending = Task.WhenAll(_pushWork.Values.Concat(_hostedRideChecks.Values.Select(check => (Task)check.Result))
+                .Append(_heartbeatPending).Append(_gainWork).Append(_assignmentStream));
         }
         _heartbeat?.Dispose();
         AccountStateCenter.AccountChanged -= OnHostRuntimeChanged;

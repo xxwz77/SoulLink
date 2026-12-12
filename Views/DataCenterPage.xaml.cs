@@ -23,7 +23,7 @@ namespace SoulLink.Views
     /// </summary>
     public partial class DataCenterPage : UserControl
     {
-        private IDisposable? _refreshTick;
+        private readonly DesktopPageRefresh _refreshTick = new("DataCenter");
         private string? _focusedAccountId;
         private string? _shownFocusUser;
         private readonly Dictionary<string, BgiAccountData> _bgiSnapshots = new(StringComparer.OrdinalIgnoreCase);
@@ -193,12 +193,21 @@ namespace SoulLink.Views
         public DataCenterPage()
         {
             InitializeComponent();
+            InitializeAnalysis();
             Unloaded += (_, _) => OnPageDeactivated();
         }
 
-        private void RefreshVisibleData()
+        private void RefreshVisibleData() => RefreshVisibleData(catchUp: false);
+
+        private void RefreshVisibleData(bool catchUp)
         {
-            if (!IsVisible) return;
+            if (!_refreshTick.Visible || !IsVisible) return;
+            if (AnalysisTab.IsSelected)
+            {
+                UpdateAccountScopeSummary();
+                RefreshAnalysis(force: catchUp);
+                return;
+            }
             _ = RefreshBgiSnapshotsAsync();
 
             var accounts = AccountScope.Accounts(App.Config);
@@ -218,7 +227,7 @@ namespace SoulLink.Views
             string signature = BuildSignature(displayAccounts);
             if (signature == _lastSignature) return;
             var now = DateTime.UtcNow;
-            if ((now - _lastRebuildAt).TotalMilliseconds < RebuildMinIntervalMs) return;
+            if (!catchUp && (now - _lastRebuildAt).TotalMilliseconds < RebuildMinIntervalMs) return;
             _lastSignature = signature;
             _lastRebuildAt = now;
             Rebuild();
@@ -249,31 +258,47 @@ namespace SoulLink.Views
                 _dataScopeGeneration++;
             }
             _focusedAccountId = accountId;
-            if (_refreshTick == null)
+            SetDisplay(DesktopPageRefresh.For(Window.GetWindow(this)), entered: true);
+        }
+
+        internal void SetDisplay(DesktopDisplay display, bool entered = false)
+        {
+            bool wasVisible = _refreshTick.Visible;
+            bool catchUp = _refreshTick.Update(display, RefreshVisibleData);
+            if (!_refreshTick.Visible)
             {
-                BgiLogCenter.Changed += MarkTodayRunsDirty;
-                _refreshTick = TickHub.Register("DataCenter", 1, RefreshVisibleData);
+                if (wasVisible)
+                {
+                    _dataScopeGeneration++;
+                    CancelAnalysis();
+                    BgiLogCenter.Changed -= MarkTodayRunsDirty;
+                }
+                return;
             }
-            Activate();
+            if (!wasVisible) BgiLogCenter.Changed += MarkTodayRunsDirty;
+            if (!catchUp && !entered) return;
+            _lastBgiSnapshotAt = _lastSqliteQuery = DateTime.MinValue;
+            MarkTodayRunsDirty();
+            if (entered) Activate();
+            else RefreshVisibleData(catchUp: true);
         }
 
         public void Activate()
         {
-            if (!IsVisible) return;
+            if (!_refreshTick.Visible || !IsVisible) return;
+            if (AnalysisTab.IsSelected)
+            {
+                UpdateAccountScopeSummary();
+                RefreshAnalysis(force: true);
+                return;
+            }
             _ = RefreshBgiSnapshotsAsync();
             ScheduleTodayRunsRefresh(AccountScope.Accounts(App.Config));
             _lastSignature = "";
             Rebuild();
         }
 
-        internal void OnPageDeactivated()
-        {
-            _dataScopeGeneration++;
-            _lastSqliteQuery = DateTime.MinValue;
-            BgiLogCenter.Changed -= MarkTodayRunsDirty;
-            _refreshTick?.Dispose();
-            _refreshTick = null;
-        }
+        internal void OnPageDeactivated() => SetDisplay(DesktopDisplay.Hidden);
 
         private void ReturnToOverview_Click(object sender, RoutedEventArgs e)
             => (Window.GetWindow(this) as MainWindow)?.NavigateTo("overview");
@@ -286,12 +311,32 @@ namespace SoulLink.Views
             BtnRefresh.IsEnabled = false;
             try
             {
+                if (AnalysisTab.IsSelected)
+                {
+                    RefreshAnalysis(force: true);
+                    return;
+                }
+                int generation = _dataScopeGeneration;
                 await RefreshBgiSnapshotsAsync(force: true);
+                if (generation != _dataScopeGeneration || !_refreshTick.Visible || AnalysisTab.IsSelected) return;
                 _lastSqliteQuery = DateTime.MinValue;
                 ScheduleTodayRunsRefresh(AccountScope.Accounts(App.Config));
                 _lastSignature = "";
             }
             finally { BtnRefresh.IsEnabled = true; }
+        }
+
+        private void UpdateAccountScopeSummary()
+        {
+            var accounts = AccountScope.Accounts(App.Config);
+            var focused = FindFocusedAccount(accounts);
+            AccountScopeBar.Visibility = _focusedAccountId == null ? Visibility.Collapsed : Visibility.Visible;
+            AccountScopeText.Text = _focusedAccountId == null ? "" : focused == null ? "当前账号不可查看"
+                : $"当前账号：{focused.Caption}";
+            AccountScopeText.ToolTip = focused?.UserName;
+            SubTitle.Text = _focusedAccountId == null
+                ? accounts.Count(account => !string.IsNullOrWhiteSpace(account.UserName)) + " 个账号"
+                : focused?.Caption ?? "";
         }
 
         // ── 渲染 ─────────────────────────────────────────────────────
@@ -375,14 +420,15 @@ namespace SoulLink.Views
 
         private async Task RefreshBgiSnapshotsAsync(bool force = false)
         {
+            int generation = _dataScopeGeneration;
             if (force)
                 await _bgiSnapshotGate.WaitAsync();
             else if ((DateTime.UtcNow - _lastBgiSnapshotAt).TotalSeconds < 5 || !_bgiSnapshotGate.Wait(0))
                 return;
-            _lastBgiSnapshotAt = DateTime.UtcNow;
             try
             {
-                int generation = _dataScopeGeneration;
+                if (generation != _dataScopeGeneration || !_refreshTick.Visible || AnalysisTab.IsSelected) return;
+                _lastBgiSnapshotAt = DateTime.UtcNow;
                 var config = App.Config;
                 string[] users = AccountScope.Accounts(config).Where(a => !AccountScope.IsLanAgentPaired(a)).Select(a => a.UserName)
                     .Where(user => !string.IsNullOrWhiteSpace(user)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -391,7 +437,7 @@ namespace SoulLink.Views
                     if (force) AccountStateCenter.RefreshNow(config);
                     return users.Select(user => force ? BgiDataCenter.Refresh(user) : BgiDataCenter.Get(user)).ToArray();
                 });
-                if (generation != _dataScopeGeneration || !IsVisible) return;
+                if (generation != _dataScopeGeneration || !_refreshTick.Visible || !IsVisible || AnalysisTab.IsSelected) return;
                 var allowed = AccountScope.Accounts(App.Config).Select(account => account.UserName)
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
                 snapshots = snapshots.Where(snapshot => allowed.Contains(snapshot.UserName)).ToArray();
@@ -408,7 +454,12 @@ namespace SoulLink.Views
                 if (changed) _lastSignature = "";
             }
             catch (Exception ex) { App.AppendErrorLog("DataCenter.BgiSnapshots", ex); }
-            finally { _bgiSnapshotGate.Release(); }
+            finally
+            {
+                _bgiSnapshotGate.Release();
+                if (generation != _dataScopeGeneration && _refreshTick.Visible && IsVisible && !AnalysisTab.IsSelected)
+                    _ = RefreshBgiSnapshotsAsync();
+            }
         }
 
         private static string SnapshotSignature(BgiAccountData data)
@@ -482,12 +533,9 @@ namespace SoulLink.Views
                 });
             }
             var header = new DockPanel();
-            if (WebHost.BrowserPort > 0)
-            {
-                var analysis = BuildRunAnalysisButton(st.AccountId, "运行分析");
-                DockPanel.SetDock(analysis, Dock.Right);
-                header.Children.Add(analysis);
-            }
+            var analysis = BuildRunAnalysisButton(st.AccountId, "运行分析");
+            DockPanel.SetDock(analysis, Dock.Right);
+            header.Children.Add(analysis);
             header.Children.Add(head);
             root.Children.Add(header);
 
@@ -586,7 +634,7 @@ namespace SoulLink.Views
 
         private void ScheduleTodayRunsRefresh(IEnumerable<Account> accounts)
         {
-            if (!IsVisible || _sqliteLoading) return;
+            if (!_refreshTick.Visible || !IsVisible || AnalysisTab.IsSelected || _sqliteLoading) return;
             DateTime now = DateTime.UtcNow;
             TimeSpan sinceLast = now - _lastSqliteQuery;
             if (sinceLast.TotalMilliseconds < SqliteQueryMinIntervalMs) return;
@@ -654,7 +702,12 @@ namespace SoulLink.Views
                 }
                 if (changed) _lastSignature = "";
             }
-            finally { _sqliteLoading = false; }
+            finally
+            {
+                _sqliteLoading = false;
+                if (generation != _dataScopeGeneration && _refreshTick.Visible && IsVisible && !AnalysisTab.IsSelected)
+                    ScheduleTodayRunsRefresh(AccountScope.Accounts(App.Config));
+            }
         }
 
         /// <summary>t52：本地 DateTime → epoch ms（幂等合并去重用）。</summary>
@@ -895,7 +948,7 @@ namespace SoulLink.Views
             });
             if (expanded)
                 list.Add(BuildGroupHistory(agg, accountId));
-            else if (agg.Runs.Count == 1 && last.RunId.Length > 0 && WebHost.BrowserPort > 0)
+            else if (agg.Runs.Count == 1 && last.RunId.Length > 0)
                 list.Add(BuildRunAnalysisButton(accountId, "查看路线与日志", last));
             return list;
         }
@@ -953,26 +1006,14 @@ namespace SoulLink.Views
             return card;
         }
 
-        private static Button BuildRunAnalysisButton(string accountId, string label, GroupRunView? run = null)
+        private Button BuildRunAnalysisButton(string accountId, string label, GroupRunView? run = null)
         {
             var button = new Button { Content = label, HorizontalAlignment = HorizontalAlignment.Left };
             button.SetResourceReference(FrameworkElement.StyleProperty, "DesktopLink");
             button.Click += (_, e) =>
             {
                 e.Handled = true;
-                int port = WebHost.BrowserPort;
-                if (port <= 0 || accountId.Length == 0) return;
-                string address = $"http://127.0.0.1:{port}/#/ledger/{Uri.EscapeDataString(accountId)}";
-                if (run != null)
-                {
-                    string day = run.StartedAt.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
-                    address += "?date=" + day + "&group=" + Uri.EscapeDataString(run.Name) + "&run=" + Uri.EscapeDataString(run.RunId);
-                }
-                try
-                {
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(address) { UseShellExecute = true });
-                }
-                catch (Exception ex) { App.AppendErrorLog("OpenRunAnalysis", ex); }
+                ShowRunAnalysis(accountId, run);
             };
             return button;
         }
@@ -1003,7 +1044,7 @@ namespace SoulLink.Views
                     + (r.Duration.HasValue ? " · " + FmtDur(r.Duration.Value) : "")
                     + (r.Picks > 0 ? " · 拾取 " + r.Picks : "");
                 var row = new DockPanel { Margin = new Thickness(0, 0, 0, 3) };
-                if (r.RunId.Length > 0 && WebHost.BrowserPort > 0)
+                if (r.RunId.Length > 0)
                 {
                     var details = BuildRunAnalysisButton(accountId, "明细", r);
                     DockPanel.SetDock(details, Dock.Right);

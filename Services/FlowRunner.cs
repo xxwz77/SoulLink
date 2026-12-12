@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using SoulLink.Models;
+using SoulLink.Relay;
 using System.Threading;
 using System.Runtime.CompilerServices;
 
@@ -65,6 +66,8 @@ namespace SoulLink.Services
             {
                 var report = FlowValidator.ValidateStructure(flow, migrated: true);
                 if (report.HasError) ValidationError = report.ToText();
+                else if (App.IsCoopClient && !CoopMainOnlinePlan.IsStandaloneSupported(flow))
+                    ValidationError = CoopMainOnlinePlan.StandaloneUnsupported;
                 else Graph = new PlcExecutionGraph(flow);
                 HasEnvironmentRules = flow.Nodes.Any(FlowValidator.HasEnvironmentRules);
                 UsesChannel = UsesInjection(flow);
@@ -101,6 +104,11 @@ namespace SoulLink.Services
                     if (!ReferenceEquals(flows[i], previous[i])) return flows.ToArray();
                 return previous;
             }
+        }
+
+        internal static AutomationFlow? FindSavedFlow(AppConfig cfg, string id)
+        {
+            lock (Sync) return cfg.Automations.SingleOrDefault(flow => flow.Id == id);
         }
 
         /// <summary>
@@ -158,6 +166,41 @@ namespace SoulLink.Services
                 }
             }
         });
+
+        // Reserve only edited flows while the writer flushes. Other schedules keep running.
+        internal static async Task<bool> SaveEditAsync(AppConfig cfg, string id, IEnumerable<string> sources, Action edit)
+        {
+            var ids = sources.Append(id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            Action rollback;
+            lock (Sync)
+            {
+                if (ids.Any(Running.Contains)) return false;
+                var before = cfg.Automations.Select((flow, index) => (flow, index, flow.Paused, flow.PauseReason))
+                    .Where(row => ids.Contains(row.flow.Id)).ToArray();
+                rollback = () =>
+                {
+                    cfg.Automations.RemoveAll(flow => ids.Contains(flow.Id));
+                    foreach (var row in before)
+                    {
+                        row.flow.Paused = row.Paused;
+                        row.flow.PauseReason = row.PauseReason;
+                        cfg.Automations.Insert(Math.Min(row.index, cfg.Automations.Count), row.flow);
+                    }
+                };
+                try { edit(); }
+                catch { rollback(); throw; }
+                Running.UnionWith(ids);
+            }
+            try { await ConfigStore.SaveConfirmedAsync(cfg); }
+            catch
+            {
+                lock (Sync) rollback();
+                ConfigStore.NotifyConfigurationChanged(cfg);
+                throw;
+            }
+            finally { lock (Sync) Running.ExceptWith(ids); }
+            return true;
+        }
 
         internal static bool TryEditIdleFlows(IEnumerable<string> ids, Action edit)
         {
@@ -222,6 +265,10 @@ namespace SoulLink.Services
             }
             try
             {
+                if (bringToForeground && sessionId != SessionService.CurrentSessionId &&
+                    IsConfiguredPrimaryTarget(flow.AccountId, cfg))
+                    sessionId = PrimaryTargetSessionId(flow.AccountId, cfg);
+
                 // ★★ 这里**不**按 AccountScope 拦截。★★
                 //
                 //   「仅管理挂机账号」的语义是「界面只显示挂机账号、不把主用户当投送目标」，
@@ -238,6 +285,13 @@ namespace SoulLink.Services
                     LogBus.Warn("自动化「" + flow.DisplayName + "」已升级流程格式", string.Join("\n", flow.MigrationNotes));
                 if (ScheduleRunnerHost.IsShuttingDown) return new RunResult { Message = "应用正在退出，已跳过扫描" };
                 if (clockChanged) flow.ResetScheduleScan();
+                if (manual)
+                {
+                    var validation = FlowValidator.ValidateStructure(flow, migrated: true);
+                    if (validation.HasError) return Invalid(validation.ToText(), TimeSpan.Zero);
+                    if (App.IsCoopClient && !CoopMainOnlinePlan.IsStandaloneSupported(flow))
+                        return Invalid(CoopMainOnlinePlan.StandaloneUnsupported, TimeSpan.Zero);
+                }
                 bool coopPlan = CoopMainOnlineRuntime.IsGenerated(flow);
                 if ((coopPlan && !CoopMainOnlineRuntime.FlowAvailable(flow)) ||
                     (CoopAlternateOnlinePlan.IsGenerated(flow) && !CoopMainOnlineRuntime.AlternateFlowAvailable(flow)))
@@ -292,7 +346,7 @@ namespace SoulLink.Services
                 {
                     // Channel gating uses actual scans only; a virtual sample cannot replay an old input.
                     scheduleSample = null;
-                    var gate = await EnsureChannelBeforeScanAsync(flow, sessionId, cfg).ConfigureAwait(false);
+                    var gate = await EnsureChannelBeforeScanAsync(flow, sessionId, cfg, bringToForeground).ConfigureAwait(false);
                     if (!gate.Ready)
                     {
                         // 通道还没好：**本轮不判定条件、不执行动作**，
@@ -317,10 +371,15 @@ namespace SoulLink.Services
                 string stateBefore = System.Text.Json.JsonSerializer.Serialize(flow);
                 if (flow.Enabled && !flow.Paused)
                 {
-                    if (coopPlan) CoopMainOnlineRuntime.StartNextRound(flow, time, previousScheduleScan);
                     await CoopMainOnlineRuntime.ReconcileJoinsAsync(flow, cfg, n => TargetAccountId(n, flow.AccountId, cfg),
                         n => cfg.Automations.Contains(flow) && flow.Nodes.Contains(n) && flow.Enabled && !flow.Paused &&
                             !ScheduleRunnerHost.IsShuttingDown, time).ConfigureAwait(false);
+                    if (coopPlan && !CoopMainOnlinePlan.PrepareRound(flow, time, previousScheduleScan))
+                        return new RunResult
+                        {
+                            Message = "上一轮联机动作结果待确认，已保留执行记录，暂不重复启动。",
+                            NextScan = scheduled ? new FlowScanSchedule(time.AddSeconds(15), Wake: FlowWake.Accounts) : null
+                        };
                     if (CoopAlternateOnlinePlan.IsGenerated(flow))
                         CoopAlternateOnlinePlan.StartNextRound(flow, time, previousScheduleScan);
                 }
@@ -426,7 +485,7 @@ namespace SoulLink.Services
         /// 只把等待态挂到流程上（界面黄灯 + 提示）。
         /// </summary>
         private static async Task<(bool Ready, string Message)> EnsureChannelBeforeScanAsync(
-            AutomationFlow flow, int flowSessionId, AppConfig cfg)
+            AutomationFlow flow, int flowSessionId, AppConfig cfg, bool allowLocalInput)
         {
             // 找本流程里第一个注入类动作，取它的真实目标会话号（可能指定了别的账号）。
             FlowNode? target = null;
@@ -440,6 +499,15 @@ namespace SoulLink.Services
             if (target == null) return (true, "");
 
             string accountId = TargetAccountId(target, flow.AccountId, cfg);
+            if (IsConfiguredPrimaryTarget(accountId, cfg))
+            {
+                int primarySid = allowLocalInput ? PrimaryTargetSessionId(accountId, cfg) : 0;
+                var selected = FlowActionBinding.ResolveTarget(target, flow.AccountId, cfg, out _);
+                bool ready = primarySid > 0 && selected?.Id == accountId && AgentSecurity.InputDesktopReady(primarySid);
+                flow.WaitingChannel = ready ? "" : "等待已解锁的本机主会话输入桌面…";
+                if (!ready) flow.ResetScheduleScan();
+                return (ready, flow.WaitingChannel);
+            }
             var state = AccountStateCenter.Get(accountId) ?? AccountStateCenter.GetByUser(
                 cfg.Accounts.FirstOrDefault(a => a.Id == accountId)?.UserName ?? "");
             int sid = TargetSessionId(target, flow.AccountId, flowSessionId, cfg);
@@ -571,6 +639,8 @@ namespace SoulLink.Services
                     return CoopMainOnlineRuntime.ReadJoinLog(flow, n, now, mutable);
                 case FlowNodeType.CondCoopHostFinished:
                     return CoopMainOnlineRuntime.ReadHostedRideCompletion(flow);
+                case FlowNodeType.CondCoopHostFailed:
+                    return CoopMainOnlineRuntime.ReadHostedRideFailure(flow, mutable);
                 case FlowNodeType.CondBgiRunning: return state != null && (state.BgiRunning == n.GetBool("expect", true));
                 case FlowNodeType.CondBgiActive: return state?.BgiRunning == true && (now - state.BgiLogWrite).TotalSeconds <= n.GetInt("withinSeconds", 120);
                 case FlowNodeType.CondGenshinRunning:
@@ -731,9 +801,9 @@ namespace SoulLink.Services
             if (n.Type == FlowNodeType.ActCoopFinish)
                 return new FlowActionResult
                 {
-                    Ok = CoopMainOnlineRuntime.IsGenerated(flow) &&
-                        CoopMainOnlineRuntime.Route(flow, DateTime.Now) == DogfoodEndingRoute.EndingB,
-                    Message = "B 线本轮处理结束。",
+                    Ok = n.Id == CoopMainOnlinePlan.RunAfterHostedRide ? CoopMainOnlineRuntime.ReadHostedRideCompletion(flow).Value :
+                        CoopMainOnlineRuntime.IsGenerated(flow) && CoopMainOnlineRuntime.Route(flow, DateTime.Now) == DogfoodEndingRoute.EndingB,
+                    Message = n.Id == CoopMainOnlinePlan.RunAfterHostedRide ? "本车正常结束。" : "B 线本轮处理结束。",
                 };
             if (CoopMainOnlineRuntime.IsGenerated(flow) && CoopMainOnlinePlan.IsTask(n))
                 return await CoopMainOnlineRuntime.RunTaskAsync(flow, n, sid, cfg, Allowed).ConfigureAwait(false);
@@ -745,9 +815,13 @@ namespace SoulLink.Services
                 var target = FlowActionBinding.ResolveTarget(n, flow.AccountId, cfg, out string error);
                 if (target == null) return new FlowActionResult { Ok = false, Message = error };
                 account = target.Id;
-                targetSid = account == flow.AccountId ? sid : AccountStateCenter.Get(account)?.SessionId ?? 0;
+                targetSid = bringToForeground && IsConfiguredPrimaryTarget(account, cfg)
+                    ? PrimaryTargetSessionId(account, cfg)
+                    : account == flow.AccountId ? sid : AccountStateCenter.Get(account)?.SessionId ?? 0;
                 authorize = () => Allowed() && ReferenceEquals(FlowActionBinding.ResolveTarget(n, flow.AccountId, cfg, out _), target);
             }
+            if (!bringToForeground && IsConfiguredPrimaryTarget(account, cfg))
+                return new FlowActionResult { Ok = false, Message = "主会话的动作需要从本机桌面或自动化调度执行。" };
             IReadOnlyList<string>? rawLines = SendsRawLog(n)
                 ? NotificationLogLines(account, targetSid, cause) : null;
             var outcome = await RunActionAsync(n, account, targetSid, cfg, flow, rawLines, bringToForeground, ct, authorize)
@@ -853,7 +927,8 @@ namespace SoulLink.Services
                         if (act == null) return (false, error);
                         var r = await ActionService.ExecuteAutomationActionAsync(act, cfg, ct,
                             bringToForeground: bringToForeground, authorize: () => allowed() &&
-                                ReferenceEquals(FlowActionBinding.Resolve(a, flow.AccountId, cfg, out _, out _), act)).ConfigureAwait(false);
+                                ReferenceEquals(FlowActionBinding.Resolve(a, flow.AccountId, cfg, out _, out _), act),
+                            allowConfiguredPrimary: bringToForeground).ConfigureAwait(false);
                         return new ActionOutcome(r.Ok, r.Message, r.OutcomeUnknown);
                     }
                     case FlowNodeType.ActStopBgi:
@@ -927,7 +1002,21 @@ namespace SoulLink.Services
                     case FlowNodeType.ActMouseClick:
                     case FlowNodeType.ActMouseMove:
                     case FlowNodeType.ActMouseWheel:
-                    case FlowNodeType.ActKeyPress: return await RunInputAsync(a, sessionId, flow).ConfigureAwait(false);
+                    case FlowNodeType.ActKeyPress:
+                    {
+                        if (!IsConfiguredPrimaryTarget(accountId, cfg))
+                            return await RunInputAsync(a, sessionId, flow).ConfigureAwait(false);
+                        if (!bringToForeground)
+                            return (false, "主会话的键鼠动作需要从本机桌面或自动化调度执行。");
+                        var target = FlowActionBinding.ResolveTarget(a, flow.AccountId, cfg, out string error);
+                        if (target?.Id != accountId) return (false, error);
+                        int primarySid = PrimaryTargetSessionId(accountId, cfg);
+                        bool StillSelected() => allowed() && ReferenceEquals(QuickActionPlan.ConfiguredPrimaryAccount(cfg), target) &&
+                            ReferenceEquals(FlowActionBinding.ResolveTarget(a, flow.AccountId, cfg, out _), target);
+                        if (BindLocalSession(accountId, primarySid, cfg, StillSelected, out _) is not { } ownsSession)
+                            return (false, "无法核实当前主会话的 Windows 用户。");
+                        return await RunLocalInputAsync(a, primarySid, ownsSession, ct).ConfigureAwait(false);
+                    }
                     case FlowNodeType.ActJoinRoom:
                     {
                         string code = a.Get("code").Trim(), userName = UserOf(accountId, cfg);
@@ -1025,7 +1114,10 @@ namespace SoulLink.Services
                         if (relay1 == null || !relay1.IsConnected)
                             return (false, "注入通道未就绪，无法保存录像");
 
-                        var r1 = await relay1.SaveRecordingAsync(tag, trig, n, n).ConfigureAwait(false);
+                        if (BindLocalSession(accountId, sessionId, cfg, allowed, out _) is not { } ownsSession ||
+                            (relay1.AccountId is { Length: > 0 } bound && bound != accountId))
+                            return (false, "无法核实录像对应的账号或登录会话。");
+                        var r1 = await relay1.SaveRecordingAsync(tag, trig, n, n, ct, ownsSession).ConfigureAwait(false);
                         return (r1?.Ok == true,
                             (r1?.Ok == true ? (r1.Message ?? "已保存录像") : (r1?.Message ?? "保存失败")) + clamped);
                     }
@@ -1135,6 +1227,52 @@ namespace SoulLink.Services
             catch (Exception ex) { return (false, ex.Message); }
         }
 
+        private static async Task<(bool ok, string msg)> RunLocalInputAsync(FlowNode node, int sessionId,
+            Func<bool> ownsSession, CancellationToken ct)
+        {
+            const string unavailable = "主会话已切换、锁定或暂时无法接收键鼠输入。";
+            bool CanSend() => !ct.IsCancellationRequested && ownsSession() && AgentSecurity.InputDesktopReady(sessionId);
+            if (!CanSend()) return (false, unavailable);
+
+            var request = new RelayAgent.Request();
+            int repetitions = 1, interval = 0;
+            if (node.Type is FlowNodeType.ActMouseMove or FlowNodeType.ActMouseClick)
+            {
+                var cursor = RelayAgent.Execute(new RelayAgent.Request { Cmd = "cursor" });
+                var (x, y) = ResolvePoint(node, cursor.ScreenWidth, cursor.ScreenHeight);
+                if (!CanSend()) return (false, unavailable);
+                var move = RelayAgent.Execute(new RelayAgent.Request { Cmd = "move", X = x, Y = y });
+                if (!move.Ok || node.Type == FlowNodeType.ActMouseMove) return (move.Ok, move.Message);
+                await Task.Delay(60, ct).ConfigureAwait(false);
+                request.Cmd = "click";
+                request.Button = node.Get("button", "left");
+                repetitions = Math.Clamp(node.GetInt("count", 1), 1, 5);
+                interval = 90;
+            }
+            else if (node.Type == FlowNodeType.ActMouseWheel)
+            {
+                request.Cmd = "wheel";
+                request.Delta = node.GetInt("delta", 120);
+            }
+            else
+            {
+                request.Cmd = "key";
+                request.Button = node.Get("keys");
+                repetitions = Math.Clamp(node.GetInt("times", 1), 1, 10);
+                interval = 80;
+            }
+
+            RelayAgent.Response? result = null;
+            for (int index = 0; index < repetitions; index++)
+            {
+                if (!CanSend()) return (false, unavailable);
+                result = RelayAgent.Execute(request);
+                if (!result.Ok) return (false, result.Message);
+                if (index + 1 < repetitions) await Task.Delay(interval, ct).ConfigureAwait(false);
+            }
+            return (true, result?.Message ?? "键鼠动作已完成。");
+        }
+
         /// <summary>
         /// 解析动作的目标像素坐标。
         ///
@@ -1147,11 +1285,13 @@ namespace SoulLink.Services
         ///   没配截图时退回旧的手填 x/y，保持兼容。
         /// </summary>
         private static (int x, int y) ResolvePoint(FlowNode a, RelayClient? relay)
+            => ResolvePoint(a, relay?.ScreenWidth ?? 0, relay?.ScreenHeight ?? 0);
+
+        private static (int x, int y) ResolvePoint(FlowNode a, int rw, int rh)
         {
             double nx = a.GetDouble("pickX", -1), ny = a.GetDouble("pickY", -1);
             if (nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1)
             {
-                int rw = relay?.ScreenWidth ?? 0, rh = relay?.ScreenHeight ?? 0;
                 if (rw <= 0 || rh <= 0) { rw = 1920; rh = 1080; }   // 拿不到分辨率时的兜底
                 int px = (int)Math.Round(nx * rw);
                 int py = (int)Math.Round(ny * rh);
@@ -1190,11 +1330,24 @@ namespace SoulLink.Services
 
         private static string UserOf(string id, AppConfig cfg) => cfg.Accounts.FirstOrDefault(a => a.Id == id)?.UserName ?? "";
 
+        private static bool IsConfiguredPrimaryTarget(string id, AppConfig cfg)
+            => !AccountScope.OnlyAutomationAccounts(cfg) &&
+                cfg.Accounts.Any(account => account?.Id == id && AccountScope.IsPrimaryUser(account, cfg));
+
+        private static int PrimaryTargetSessionId(string id, AppConfig cfg)
+            => QuickActionPlan.ConfiguredPrimaryAccount(cfg) is { } account && account.Id == id &&
+                QuickActionPlan.ResolveCurrentPrimarySession() is { } primary &&
+                QuickActionPlan.CanUseCurrentPrimarySession(account, primary) ? primary.Id : 0;
+
         private static string? LocalLaunchOwner(string id, int sessionId, AppConfig cfg)
         {
             var account = cfg.Accounts.FirstOrDefault(account => account?.Id == id);
             if (account == null || !RdpSessionOperation.UsesLocalSession(account.RdpHost, AccountScope.IsLanAgentPaired(account)))
                 return null;
+            if (!AccountScope.OnlyAutomationAccounts(cfg) && AccountScope.IsPrimaryUser(account, cfg))
+                return ReferenceEquals(account, QuickActionPlan.ConfiguredPrimaryAccount(cfg)) &&
+                    QuickActionPlan.ResolveCurrentPrimarySession() is { } primary && primary.Id == sessionId &&
+                    QuickActionPlan.CanUseCurrentPrimarySession(account, primary) ? primary.OwnerSid : null;
             string? ownerSid = RdpSessionOperation.ResolveOwner(account.UserName);
             return ownerSid != null && QuickActionPlan.MatchesSessionOwner(sessionId, ownerSid) ? ownerSid : null;
         }
@@ -1202,6 +1355,7 @@ namespace SoulLink.Services
         internal static Func<bool>? BindLocalSession(string id, int sessionId, AppConfig cfg, Func<bool> allowed, out string ownerSid)
         {
             ownerSid = "";
+            bool requirePrimary = IsConfiguredPrimaryTarget(id, cfg);
             if (App.IsCoopClient && sessionId != SessionService.CurrentSessionId ||
                 id.Length == 0 || cfg.Accounts.Count(account => account?.Id == id) != 1 || !allowed() ||
                 LocalLaunchOwner(id, sessionId, cfg) is not { } sid ||
@@ -1209,6 +1363,7 @@ namespace SoulLink.Services
                 return null;
             ownerSid = sid;
             return () => allowed() && cfg.Accounts.Count(account => account?.Id == id) == 1 &&
+                (!requirePrimary || IsConfiguredPrimaryTarget(id, cfg)) &&
                 LocalLaunchOwner(id, sessionId, cfg) == sid && WtsSessionQuery.ReadIdentity(sessionId)?.LogonTime == identity.LogonTime;
         }
 

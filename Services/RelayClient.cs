@@ -86,6 +86,7 @@ namespace SoulLink.Services
         internal bool BgiSessionRunAsAdminSupported { get; private set; }
         internal bool RemoteMaskSupported { get; private set; }
         internal bool SupportsStillCapture { get; private set; }
+        private bool _supportsRecordingJobs;
         public string DeploymentNonce { get; private set; } = "";
         public int ScreenWidth { get; private set; }
         public int ScreenHeight { get; private set; }
@@ -406,11 +407,12 @@ namespace SoulLink.Services
             var mode = useBroker ? AgentDeliveryMode.WindowsService : AgentDeliveryMode.SystemTask;
             var target = ModuleMessaging.RdpTarget.From(account);
             var revision = ManualAgentMode.LocalDeliveryRevision;
-            bool CanDeploy() => ManualAgentMode.LocalDeliveryRevision == revision
+            bool CanDeploy() => !RdpSessionOperation.IsDesktopExiting && ManualAgentMode.LocalDeliveryRevision == revision
                 && App.Config.Settings.DeliveryMode == mode
                 && App.Config.Accounts.Exists(current => ReferenceEquals(current, account))
                 && AccountScope.IsAllowed(account, App.Config)
                 && AccountScope.UsesLocalDelivery(account)
+                && !AccountScope.IsPrimaryUser(account, App.Config)
                 && ModuleMessaging.RdpTarget.From(account) == target;
             if (!CanDeploy()) return (false, "本机自动投送的账号或方式已变更。");
             DeliveryMode = mode;
@@ -587,6 +589,7 @@ namespace SoulLink.Services
                 BgiSessionRunAsAdminSupported = pong.BgiSessionRunAsAdminSupported;
                 RemoteMaskSupported = pong.RemoteMaskSupported && deploymentNonce is { Length: 32 };
                 SupportsStillCapture = pong.StillCapture;
+                _supportsRecordingJobs = pong.RecordingJobs;
                 _commandHandshakeComplete = true;
                 return (true, "代理就绪 · " + AgentInfo + " · 屏幕 " + ScreenWidth + "x" + ScreenHeight);
             }
@@ -637,6 +640,7 @@ namespace SoulLink.Services
                 ScreenHeight = pong.ScreenHeight;
                 BgiSessionLaunchSupported = pong.BgiSessionLaunchSupported;
                 BgiSessionRunAsAdminSupported = pong.BgiSessionRunAsAdminSupported;
+                _supportsRecordingJobs = pong.RecordingJobs;
                 _commandHandshakeComplete = true;
                 return (true, "手动代理就绪 · " + AgentInfo + " · 屏幕 " + ScreenWidth + "x" + ScreenHeight);
             }
@@ -873,6 +877,10 @@ namespace SoulLink.Services
 
         public sealed class RelayResponse
         {
+            public int Count { get; set; }
+            public bool RecordingJobs { get; set; }
+            public Guid RecordingId { get; set; }
+            public bool RecordingPending { get; set; }
             public bool Ok { get; set; }
             public string Message { get; set; } = "";
             public int X { get; set; }
@@ -1476,14 +1484,91 @@ namespace SoulLink.Services
         /// <param name="afterSeconds">触发后追加秒数（0 = 只存前段）</param>
         public Task<RelayResponse?> SaveRecordingAsync(string userTag, string trigger,
             int beforeSeconds, int afterSeconds)
-            => SendAsync(new
+            => SaveRecordingAsync(userTag, trigger, beforeSeconds, afterSeconds, CancellationToken.None);
+
+        internal async Task<RelayResponse?> SaveRecordingAsync(string userTag, string trigger,
+            int beforeSeconds, int afterSeconds, CancellationToken ct, Func<bool>? authorized = null)
+        {
+            var lifetime = _cts;
+            if (_disposed || !IsConnected || lifetime == null) return null;
+            var account = AccountId;
+            long logon = DeliverySessionLogon;
+            bool SameConnection() => !_disposed && IsConnected && !RetiringForEngineUpdate &&
+                ReferenceEquals(_cts, lifetime) && ReferenceEquals(FindBySession(SessionId), this) && AccountId == account;
+            bool Allowed() => SameConnection() && IsDeliveryCommandAvailable() && logon > 0 &&
+                WtsSessionQuery.ReadIdentity(SessionId)?.LogonTime == logon && QuickActionPlan.IsAuthorized(authorized);
+            try
             {
-                Cmd = "save",
-                Button = userTag ?? "",
-                Hotkey = trigger ?? "",
-                X = Math.Max(1, beforeSeconds),
-                Delta = Math.Max(0, afterSeconds)
-            }, 60000);   // 后 N 秒要等，超时给足
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.Token);
+                int before = Math.Clamp(beforeSeconds, 1, 600), after = Math.Clamp(afterSeconds, 0, 600);
+                deadline.CancelAfter(TimeSpan.FromSeconds(after + 70));
+                return await RequestRecordingAsync(userTag ?? "", trigger ?? "", before, after, SessionId,
+                    _supportsRecordingJobs, SendAsync, SameConnection, Allowed, deadline.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException or ChannelClosedException or OperationCanceledException)
+            {
+                return new() { Message = ct.IsCancellationRequested ? "保存录像已取消" : "录像通道已关闭或等待回执超时" };
+            }
+        }
+
+        internal static async Task<RelayResponse?> RequestRecordingAsync(string tag, string trigger, int before, int after,
+            int sid, bool jobs, Func<object, int, CancellationToken, Func<bool>?, Task<RelayResponse?>> send,
+            Func<bool> sameConnection, Func<bool> allowed, CancellationToken ct)
+        {
+            var id = Guid.NewGuid();
+            var changed = new RelayResponse { Message = "录像目标或登录会话已变更，已取消" };
+            if (!allowed()) return changed;
+            if (!jobs)
+            {
+                // A legacy agent computes its cutoff at the end of the wait. Wait on the host
+                // so its command channel stays free and ask for the entire elapsed interval.
+                if (after > 0) await Task.Delay(TimeSpan.FromSeconds(after), ct).ConfigureAwait(false);
+                var legacy = await send(new { Cmd = "save", Button = tag, Hotkey = trigger,
+                    X = before + after, Delta = 0 }, 60000, ct, allowed).ConfigureAwait(false);
+                return legacy?.AuthorizationDenied == true || !allowed() ? changed : legacy;
+            }
+            bool pending = true;
+            try
+            {
+                var reply = await send(new { Cmd = "saveStartV1", Button = tag, Hotkey = trigger,
+                    X = before, Delta = after, RecordingId = id }, 4000, ct, allowed).ConfigureAwait(false);
+                long started = Environment.TickCount64;
+                bool exporting = false;
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (!sameConnection() || reply?.AuthorizationDenied == true) return changed;
+                    if (reply == null) return new() { Message = "未收到录像任务回执" };
+                    if (!reply.Ok) { pending = false; return reply; }
+                    if (reply.RecordingId != id || reply.SessionId != sid)
+                        return new() { Message = "录像任务回执与请求不符" };
+                    if (!reply.RecordingPending)
+                    {
+                        pending = false;
+                        return allowed() ? reply : changed;
+                    }
+                    // Only this bounded request waits. A short status query detects interruption
+                    // during a long post-roll without holding the serialized sender open.
+                    int remaining = (int)Math.Max(0, after * 1000L - (Environment.TickCount64 - started));
+                    int delay = exporting ? 250 : Math.Min(remaining, 3000);
+                    if (delay > 0) await Task.Delay(delay, ct).ConfigureAwait(false);
+                    bool commit = !exporting && Environment.TickCount64 - started >= after * 1000L;
+                    reply = await send(new { Cmd = "saveStatusV1", RecordingId = id, ExportRecording = commit },
+                        4000, ct, commit ? allowed : sameConnection).ConfigureAwait(false);
+                    exporting |= commit;
+                }
+            }
+            finally
+            {
+                if (pending && sameConnection())
+                {
+                    using var cancel = new CancellationTokenSource(1500);
+                    try { await send(new { Cmd = "saveCancelV1", RecordingId = id }, 4000, cancel.Token, sameConnection)
+                        .ConfigureAwait(false); }
+                    catch (Exception ex) when (ex is ObjectDisposedException or ChannelClosedException or OperationCanceledException) { }
+                }
+            }
+        }
 
         /// <summary>单张截图（直接落盘，目录规范同录像）。</summary>
         public Task<RelayResponse?> ScreenshotAsync(string userTag, string trigger, int quality = 75)

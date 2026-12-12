@@ -1,0 +1,108 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -253,7 +253,8 @@
+         };
+         #[cfg(feature="avc444-mf")]
+         if let SustainedMode::Rendered(owner)=&mut self.sustain {
+-            return owner.poll(&mut self.framed,&mut self.result,key,limit,after,destination,!verified_idle_intent,None).await;
++            return owner.poll(&mut self.framed,&mut self.result,key,limit,after,destination,!verified_idle_intent,
++                Some(verified_idle_intent && self.deferred_manual_eligible)).await;
+         }
+         if let Err(stop)=self.first_frame_profile {return OutputReadout::empty(stop);}
+         if matches!(self.sustain,SustainedMode::Fresh) {
+--- a/src/retained_gfx.rs
++++ b/src/retained_gfx.rs
+@@ -78,6 +78,15 @@
+         frames>self.proof.resume_after_bitmap_pdus
+     }
+ 
++    // Software GFX has no swap chain. A newly committed, complete desktop
++    // is the evidence of resumed output, even if local painting is still off.
++    fn accept_cpu_commit(&mut self,sequence:u64,elapsed:u64,wire_empty:bool)->bool {
++        self.record(sequence,elapsed);
++        if !self.may_present(sequence,true,wire_empty) {return false;}
++        self.observe_present(sequence);
++        true
++    }
++
+     fn observe_present(&mut self,presented:u64) {
+         if self.proof.state==OutputState::ResumeWriteCompleteAwaitingNew as u32 &&
+             !self.drain_before_resume && presented>self.proof.resume_after_bitmap_pdus {
+@@ -184,8 +193,9 @@
+         if gpu && _gpu_idle.is_none() && crate::gpu_gfx::set_visible(result,_gpu_visible).is_err() {return self.stop(Stop::GpuFallback);}
+         if gpu && out.is_some(){return self.stop(Stop::SurfaceDimensionsRejected);}
+         #[cfg(feature="a3-gpu-tab")]
+-        if gpu && let Some(idle)=_gpu_idle {
+-            if !self.drive_gpu_output(framed,result,key,deadline,idle&&!_gpu_visible).await {
++        if let Some(idle)=_gpu_idle {
++            let wants=idle && !_gpu_visible && out.is_none();
++            if !self.drive_output(framed,result,key,deadline,wants,gpu).await {
+                 return self.stop(Stop::TransportEnded);
+             }
+         }
+@@ -240,7 +250,15 @@
+                 if self.complete_ms == 0 { self.complete_ms = self.elapsed(); }
+                 // The channel exposes only the completed frame of its current generation.
+                 // More TCP bytes may already be queued for the next frame.
+-                if sequence > self.published.max(after)
++                #[cfg(feature="a3-gpu-tab")]
++                let publish={
++                    let now=self.elapsed();
++                    self.remote_output.as_mut().is_none_or(|output|
++                        output.accept_cpu_commit(sequence,now,framed.peek().is_empty()))
++                };
++                #[cfg(not(feature="a3-gpu-tab"))]
++                let publish=true;
++                if publish && sequence > self.published.max(after)
+                     && let Some(destination) = out.as_deref_mut() {
+                     if !pack_desktop(destination, key, sequence, pixels) {
+                         return self.stop(Stop::SurfaceAllocationRejected);
+@@ -316,11 +334,18 @@
+     }
+ 
+     #[cfg(feature="a3-gpu-tab")]
+-    async fn drive_gpu_output<S:FramedRead+FramedWrite>(&mut self,framed:&mut Framed<S>,result:&ConnectionResult,
+-        key:ActiveIdentity<'_>,deadline:Instant,wants:bool)->bool {
++    async fn drive_output<S:FramedRead+FramedWrite>(&mut self,framed:&mut Framed<S>,result:&ConnectionResult,
++        key:ActiveIdentity<'_>,deadline:Instant,wants:bool,gpu:bool)->bool {
+         let eligible=self.named_id!=0&&self.manual.enabled();
+         let output=self.remote_output.get_or_insert_with(||GpuOutput::new(result,eligible));
+-        let (frames,_,ready,between)=crate::gpu_gfx::output_progress(result);
++        let (frames,_,ready,between)=if gpu {
++            crate::gpu_gfx::output_progress(result)
++        } else {
++            // A committed desktop excludes a partial frame or pending compositor changes.
++            let complete=crate::rendered_gfx_probe::desktop(result);
++            let sequence=complete.map_or(self.surface_sequence,|(seq,_)|seq);
++            (sequence,0,complete.is_some() && self.published!=0,complete.is_some())
++        };
+         let ready_to_pause=ready&&framed.peek().is_empty();
+         let Some(allow)=output.next_toggle(wants,ready_to_pause) else{return true;};
+         let remaining=deadline.saturating_duration_since(Instant::now());
+@@ -447,6 +472,26 @@
+             let ShareDataPdu::SuppressOutput(SuppressOutputPdu{desktop_rect})=data.share_data_pdu else{panic!("wrong PDU");};
+             assert_eq!(desktop_rect,allow.then_some(InclusiveRectangle{left:0,top:0,right:319,bottom:191}));
+         }
++    }
++
++    #[test]
++    fn cpu_suspend_does_not_publish_queued_or_pre_resume_desktops() {
++        let mut output=gpu(3);
++        assert!(output.accept_cpu_commit(8,1,true));
++        assert_eq!(output.next_toggle(true,true),Some(false));
++        output.after_write(false,8,false);
++        assert!(!output.accept_cpu_commit(9,2,false));
++        assert_eq!(output.next_toggle(true,true),None);
++        assert_eq!(output.next_toggle(false,false),Some(true));
++        output.after_write(true,9,true);
++        assert!(!output.accept_cpu_commit(10,3,false));
++        assert!(!output.accept_cpu_commit(11,4,true));
++        assert!(!output.accept_cpu_commit(11,5,true));
++        assert!(output.accept_cpu_commit(12,6,true));
++        assert_eq!(output.proof.resume_after_bitmap_pdus,11);
++        assert_eq!(output.proof.resume_observed_bitmap_pdus,12);
++        assert_eq!(output.proof.command_sequence,2);
++        assert_eq!(output.proof.state,OutputState::NewCompleteChangedBitmapAfterResume as u32);
+     }
+ 
+     #[test]

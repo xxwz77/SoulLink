@@ -49,7 +49,7 @@ internal static class BgiEditorRuntime
         if (string.IsNullOrWhiteSpace(user) || user != user.Trim() || user.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
             throw new EditorFault(400, "须提供有效账号");
         var cfg = App.Config;
-        var accounts = AccountScope.Accounts(cfg).Where(a => Equal(a.UserName, user)).ToArray();
+        var accounts = AccountScope.Accounts(cfg).Where(a => AccountScope.UsesLocalDelivery(a) && Equal(a.UserName, user)).ToArray();
         if (accounts.Length != 1) throw new EditorFault(404, "账号未配置或不在管理范围内");
         var bindings = cfg.Settings.BgiPaths.ToArray();
         var match = bindings.Where(p => Equal(p.Key, user)).ToArray();

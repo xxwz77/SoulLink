@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace SoulLink.Services
 {
@@ -187,11 +188,10 @@ namespace SoulLink.Services
                 if (v <= 0) continue;
                 events.Add((m.Index, () => Accumulate(userName, addMora: v)));
             }
-            foreach (Match m in batch.PickMatches)
+            foreach (var pick in batch.PickEvents)
             {
-                string item = m.Groups["item"].Value.Trim();
-                if (item.Length == 0 || item is "无有效结果" or BgiLogParser.Investigation) continue;
-                events.Add((m.Index, () => Accumulate(userName, addPicks: 1)));
+                if (!pick.IsPicked || pick.Item == BgiLogParser.Investigation) continue;
+                events.Add((pick.Position, () => Accumulate(userName, addPicks: 1)));
             }
 
             if (events.Count == 0) return;
@@ -390,6 +390,28 @@ namespace SoulLink.Services
 
             result.Sort((a, b) => string.CompareOrdinal(b.Day + " " + b.End, a.Day + " " + a.End));
             return result;
+        }
+
+        internal static async Task<List<RouteLedgerRecord>> QueryForDisplayAsync(string account, int days)
+        {
+            var records = Query(account, days);
+            if (!records.Any(record => record.Picks > 0)) return records;
+            var runs = await RunRecordStore.QueryRunsAsync(account, days).ConfigureAwait(false);
+            var exact = runs.Where(run => run.EndAtMs.HasValue)
+                .GroupBy(run => Identity(run.GroupName, run.State, LocalTime(run.StartAtMs), LocalTime(run.EndAtMs!.Value)))
+                .Where(group => group.Count() == 1).ToDictionary(group => group.Key, group => group.Single().Picks);
+            foreach (var record in records)
+            {
+                string key = Key(record.Group, record.State, record.Day, record.Start, record.End);
+                if (exact.TryGetValue(key, out int picks)) record.Picks = picks;
+            }
+            return records;
+
+            static DateTime LocalTime(long ms) => DateTimeOffset.FromUnixTimeMilliseconds(ms).LocalDateTime;
+            static string Identity(string group, string state, DateTime start, DateTime end)
+                => Key(group, state, DayKey(end), start.ToString("HH:mm:ss.fff"), end.ToString("HH:mm:ss.fff"));
+            static string Key(string group, string state, string day, string start, string end)
+                => string.Join('\u0001', group, state, day, start, end);
         }
 
         /// <summary>今日全部记录。</summary>

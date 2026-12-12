@@ -12,16 +12,19 @@ public static partial class WebServer
     private static async Task<object> ApiBgiRunLogAsync(HttpListenerContext ctx)
     {
         var q = ctx.Request.QueryString;
-        string? runId = q["runId"], routeId = q["routeId"], day = q["day"];
+        string? runId = q["runId"], routeId = q["routeId"], day = q["day"], profile = q["profile"];
         if (ctx.Request.HttpMethod != "GET" || q.GetValues("user") is not [var requestedUser] ||
-            FindBgiDataAccount(requestedUser, q["profile"]) is not { UserName: var user, Id: var accountId } ||
+            FindBgiDataAccount(requestedUser, profile) is not { } account ||
             string.IsNullOrWhiteSpace(runId) || runId.Length > 4096 || routeId is { Length: 0 or > 8192 } ||
             !DateTime.TryParseExact(day, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date) ||
             date.Year is < 2000 or > 2999)
             return new { ok = false, error = "请指定账号、运行 ID 和有效日志日期" };
 
-        bool lan = LanAgentHost.IsPaired(accountId);
-        string recordAccount = BgiRecordAccount(user, accountId);
+        var (user, accountId) = (account.UserName, account.Id);
+        string LogAccount(SoulLink.Models.Account target) => profile == null
+            ? BgiRecordAccount(target.UserName, target.Id) : LanAgentLogs.RecordAccountFor(target);
+        string recordAccount = LogAccount(account);
+        bool lan = recordAccount.StartsWith("lan:", StringComparison.OrdinalIgnoreCase);
         string file = "better-genshin-impact" + date.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".log";
         var sourceDay = date;
         if (q["srcFile"] is string requested)
@@ -48,7 +51,7 @@ public static partial class WebServer
             new DateTimeOffset(lan ? sourceDay.AddDays(-1) : date).ToUnixTimeMilliseconds(),
             new DateTimeOffset(lan ? sourceDay.AddDays(2) : date.AddDays(1)).ToUnixTimeMilliseconds(),
             offset, limit, after).ConfigureAwait(false);
-        if (!IsWebDataAccountCurrent(user, accountId) || BgiRecordAccount(user, accountId) != recordAccount)
+        if (FindBgiDataAccount(user, accountId) is not { } current || LogAccount(current) != recordAccount)
             return new { ok = false, error = "账号已不在当前管理范围内" };
         if (page == null) return new { ok = false, error = "日志索引暂不可用" };
         string? nextCursor = page.Next == null ? null : Convert.ToBase64String(

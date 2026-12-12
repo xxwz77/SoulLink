@@ -101,8 +101,15 @@ namespace SoulLink.Services
                 if (!string.IsNullOrWhiteSpace(env))
                 {
                     string full = Path.GetFullPath(env!.Trim());
+#if COOP_STANDALONE_CLIENT
+                    string root = Path.TrimEndingDirectorySeparator(full);
+                    full = string.Equals(Path.GetFileName(root), Name, StringComparison.OrdinalIgnoreCase)
+                        ? root : Path.Combine(root, Name);
+                    if (TryCreateWritable(full)) return full;
+#else
                     TryCreateWritable(full);
                     return full;
+#endif
                 }
             }
             catch { }

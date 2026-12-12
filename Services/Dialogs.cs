@@ -1,26 +1,46 @@
 using System.Linq;
 using System.Windows;
+using SoulLink.Models;
 using SoulLink.Views;
 
 namespace SoulLink.Services
 {
-    internal enum AccountRemovalChoice { Cancel, KeepHistory, DeleteHistory }
-
     public static class Dialogs
     {
-        internal static AccountRemovalChoice ConfirmAccountRemoval(string user)
+        // A rounded Border paints rounded corners but does not clip the themed backdrop.
+        internal static void ClipRoundedFrame(System.Windows.Controls.Border frame)
         {
-            var dialog = new AppDialog("移除账号",
-                $"移除 {user} 时，是否一并删除本机数据库中的运行记录、背包历史和米游社历史？\n\n"
-                + "选择删除后，SoulLink 下次启动时清理该账号的数据库记录。原始日志和备份文件会保留。",
+            frame.SizeChanged += (_, e) =>
+            {
+                var radius = frame.CornerRadius.TopLeft;
+                frame.Clip = new System.Windows.Media.RectangleGeometry(new Rect(e.NewSize), radius, radius);
+            };
+        }
+
+        internal static bool RemoveConnection(Account account)
+        {
+            if (!Confirm($"确定移除「{account.Caption}」的 RDP 连接？Windows 用户会保留。移除后可选择是否清理关联数据。",
+                "移除连接", true) || !AccountConfigurationRemoval.Detach(App.Config, account)) return false;
+            ConfigStore.Save(App.Config);
+            LanAgentHost.AccountRemoved(account);
+            return true;
+        }
+
+        internal static void OfferRemovedAccountCleanup(string user, params Account[] removed)
+        {
+            var dialog = new AppDialog("是否删除全部关联数据？",
+                $"已移除「{user}」。删除全部数据会清理专属快捷动作、一条龙、自动化及账号设置。"
+                + "下次正常启动时清理本机运行记录、背包历史、米游社历史及登录凭据。\n\n"
+                + "其他连接仍在使用的数据、原始日志、备份及 BetterGI 的源文件会保留。此操作无法撤销。",
                 confirmation: true, danger: true)
             {
                 Owner = Application.Current?.Windows.OfType<Window>().FirstOrDefault(w => w.IsActive)
                     ?? Application.Current?.MainWindow
             };
-            dialog.OfferAccountHistoryDeletion();
-            if (dialog.ShowDialog() != true) return AccountRemovalChoice.Cancel;
-            return dialog.DeleteHistory ? AccountRemovalChoice.DeleteHistory : AccountRemovalChoice.KeepHistory;
+            dialog.OfferCleanup("删除全部关联数据");
+            if (dialog.ShowDialog() != true) return;
+            AccountConfigurationRemoval.Purge(App.Config, removed.Select(a => a.Id), removed.Select(a => a.UserName).Append(user));
+            ConfigStore.Save(App.Config);
         }
 
         public static bool Confirm(string message, string title = "SoulLink", bool danger = false)

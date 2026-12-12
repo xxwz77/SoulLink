@@ -319,17 +319,27 @@ namespace SoulLink.Models
             // 连续扫描跨过时刻时仍算准时。首轮扫描或长时间中断后只走已设置的补跑窗口。
             DateTime? onTimeSince = period.CatchUpSeconds == 0 && previousScan is { } previousTime
                 && previousTime < now && now - previousTime <= OnTimeScanGap ? previousTime : null;
-            bool checkPreviousDay = (period.PreciseCatchUp && now.TimeOfDay.TotalSeconds < period.CatchUpSeconds)
-                || onTimeSince?.Date < now.Date;
-            if (checkPreviousDay && first > DateTime.MinValue)
+            // 秒级补跑可以跨多个午夜。只补最近一个到期时刻，避免重启后连续追跑多天。
+            if ((period.PreciseCatchUp && period.CatchUpSeconds > 0 || onTimeSince?.Date < now.Date)
+                && now.Ticks >= offset)
             {
-                var previous = first.AddDays(-1);
-                if ((lastTriggered == null || previous > lastTriggered.Value) && previous.Ticks <= DateTime.MaxValue.Ticks - offset
-                    && Matches(period, previous))
+                var latest = new DateTime(now.Ticks - offset, now.Kind).Date;
+                var lower = Math.Max(0, now.Ticks - offset - period.CatchUpSeconds * TimeSpan.TicksPerSecond);
+                if (onTimeSince.HasValue) lower = Math.Max(0, onTimeSince.Value.Ticks - offset + 1);
+                if (lastTriggered.HasValue) lower = Math.Max(lower, lastTriggered.Value.Ticks + TimeSpan.TicksPerDay);
+                if (flow.CreatedAt is { } createdAt) lower = Math.Max(lower, createdAt.Ticks - offset);
+                if (period.Kind == "once" && latest > period.StartDate) latest = period.StartDate;
+                if (period.Kind == "intervalDays")
                 {
-                    var target = previous.AddTicks(offset);
-                    if (IsDue(target, Math.Min(period.CatchUpSeconds, 86_400))
-                        && (flow.CreatedAt is not { } registered || target >= registered)) return new(previous, target, stepIndex);
+                    lower = Math.Max(lower, period.StartDate.Ticks);
+                    if (latest >= period.StartDate)
+                        latest = latest.AddDays(-((latest - period.StartDate).Days % period.IntervalDays));
+                }
+                while (latest.Ticks >= lower)
+                {
+                    if (Matches(period, latest)) return new(latest, latest.AddTicks(offset), stepIndex);
+                    if (latest == DateTime.MinValue || period.Kind == "once") break;
+                    latest = latest.AddDays(-1);
                 }
             }
             if (lastTriggered is { } last && first <= last)

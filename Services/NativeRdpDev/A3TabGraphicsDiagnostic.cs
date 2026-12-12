@@ -1,5 +1,7 @@
 #if NATIVE_A3_TAB_GFX_DIAGNOSTIC
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Threading;
@@ -14,6 +16,7 @@ internal static class A3TabGraphicsDiagnostic
     internal readonly record struct Adapter(uint Low,int High);
 #if NATIVE_A3_RETAINED_GPU
     internal const string AutomaticDevice="auto";
+    internal const string SoftwareDevice="cpu-gfx";
     internal readonly record struct GpuChoice(bool Intel,uint Offer,Adapter? Exact=null,string? SavedDevice=null);
     private static readonly GpuChoice? RetainedGpu=ReadGpuChoice(Environment.GetCommandLineArgs());
     private static readonly bool ExplicitGraphicsOption=Environment.GetCommandLineArgs().Any(arg=>
@@ -36,13 +39,13 @@ internal static class A3TabGraphicsDiagnostic
         return new(intel,offer,new(low,unchecked((int)high)));
     }
 
-    private sealed record GpuFailure(string AccountId,GpuChoice Choice);
-    private static GpuFailure? _gpuFailure;
+    private static readonly ConcurrentDictionary<string,GpuChoice> GpuFailures=new(StringComparer.Ordinal);
     internal static GpuChoice? ReadRetainedGpu(NativeTabApproval approval,string? device,Models.RdpGraphicsCodecMode codec)
     {
         if(!SupportsSavedGpuScope(approval.Target))return null;
         var gpu=ExplicitGraphicsOption && CanStartManual(approval)?RetainedGpu:SavedGraphics(device,codec);
-        return gpu is {} choice && Volatile.Read(ref _gpuFailure)!=new GpuFailure(approval.Target.AccountId,choice)?choice:null;
+        return gpu is {} choice &&
+            (!GpuFailures.TryGetValue(approval.Target.AccountId,out var failed) || failed!=choice)?choice:null;
     }
 
     internal static GpuChoice? SavedGraphics(string? device,Models.RdpGraphicsCodecMode? codec)
@@ -54,12 +57,12 @@ internal static class A3TabGraphicsDiagnostic
     }
 
     internal static void ReportRetainedGpuFault(string accountId,GpuChoice choice) =>
-        Volatile.Write(ref _gpuFailure,new(accountId,choice));
+        GpuFailures[accountId]=choice;
 
     internal static void ResetSavedGpuFault(string accountId)
     {
-        if(Volatile.Read(ref _gpuFailure) is {Choice.SavedDevice:not null} failed && failed.AccountId==accountId)
-            Interlocked.CompareExchange(ref _gpuFailure,null,failed);
+        if(GpuFailures.TryGetValue(accountId,out var failed) && failed.SavedDevice!=null)
+            GpuFailures.TryRemove(new KeyValuePair<string,GpuChoice>(accountId,failed));
     }
 #endif
     private static readonly Adapter? Requested=ReadAdapter(Environment.GetCommandLineArgs());
@@ -76,10 +79,17 @@ internal static class A3TabGraphicsDiagnostic
     internal static bool IsRenderedCpuTest => (RenderedCpu || RetainedCpu) && BoundDevA3.IsInstalledAcceptanceHost;
 #if NATIVE_A3_RETAINED_GPU
     internal static bool HasSavedGpuPreference(SoulLinkNativeTarget target,string? device) =>
-        SupportsSavedGpuScope(target) && !string.IsNullOrEmpty(device);
+        SupportsSavedGpuScope(target) && !string.IsNullOrEmpty(device) && device!=SoftwareDevice;
+
+    internal static bool RequiresSavedGpuAtStartup(SoulLinkNativeTarget target,string? device) =>
+        device!=AutomaticDevice && HasSavedGpuPreference(target,device);
 
     internal static bool SupportsSavedGpuScope(SoulLinkNativeTarget target)=>
-        BoundDevA2.Exact(target) || PinnedA3CandidateRuntime.Exact(target);
+        target.LocalDelivery && NativeRdpTargetConfiguration.IsExact(target);
+
+    internal static bool SupportsGraphicsDevice(SoulLinkNativeTarget target, bool configuredLocalGfx) =>
+        SupportsSavedGpuScope(target) &&
+        (configuredLocalGfx || BoundDevA2.Exact(target) || PinnedA3CandidateRuntime.Exact(target));
 #endif
 
     internal static Adapter? ReadAdapter(string[] args)

@@ -29,7 +29,7 @@ namespace SoulLink.Views
         private readonly LobbyAccount _me;
         private readonly List<LobbyRoom> _rooms = new();
         private LobbyRoom? _selected;
-        private IDisposable? _autoSub;
+        private readonly DesktopPageRefresh _roomList = new("LobbyPage", 5);
         private CancellationTokenSource? _pageActivity;
         private bool _pageActive;
         private SoulLink.Plugins.ISoulLinkDesktopPlugin? _mojanViewPlugin;
@@ -336,23 +336,26 @@ namespace SoulLink.Views
             VerticalAlignment = VerticalAlignment.Center,
         };
 
-        /// <summary>启动房间列表轮询（每 5 秒，走 TickHub）。</summary>
+        // Room-list display only. Seat heartbeat and the module lifecycle are independent.
         private void StartPolling()
         {
-            if (_autoSub != null || !LobbyApi.HasServer) return;
-            _autoSub = TickHub.Register("LobbyPage", 5, async () =>
-            {
-                if (_pageActivity == null || _roomLoadsInFlight != 0) return;
-                try { await ReloadAsync(_pageActivity.Token).ConfigureAwait(true); }
-                catch (Exception ex) { App.AppendErrorLog("LobbyPage.Refresh", ex); }
-            });
+            if (LobbyApi.HasServer) _roomList.Update(DesktopPageRefresh.For(Window.GetWindow(this)), RefreshRoomList);
         }
 
-        private void StopPolling()
+        internal void SetListDisplay(DesktopDisplay display)
         {
-            _autoSub?.Dispose();
-            _autoSub = null;
+            if (_pageActivity == null || !LobbyApi.HasServer) return;
+            if (_roomList.Update(display, RefreshRoomList)) RefreshRoomList();
         }
+
+        private async void RefreshRoomList()
+        {
+            if (_pageActivity == null || _roomLoadsInFlight != 0) return;
+            try { await ReloadAsync(_pageActivity.Token).ConfigureAwait(true); }
+            catch (Exception ex) { App.AppendErrorLog("LobbyPage.Refresh", ex); }
+        }
+
+        private void StopPolling() => _roomList.Update(DesktopDisplay.Hidden, RefreshRoomList);
 
         private static bool IsLocalAdmin(string user)
         {

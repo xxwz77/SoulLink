@@ -79,6 +79,8 @@ internal static class NativeRdpTargetConfiguration
             var socket = new Socket(endpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
             try
             {
+                // Do not hold small GFX frame acknowledgements or input behind a previous send.
+                socket.NoDelay = true;
                 await socket.ConnectAsync(new IPEndPoint(endpoint, target.Port), token).ConfigureAwait(false);
                 return socket;
             }

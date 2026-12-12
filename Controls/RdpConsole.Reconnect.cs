@@ -34,12 +34,12 @@ public sealed partial class RdpConsole
         var target = ModuleMessaging.RdpTarget.From(account);
         var backend = account.RdpBackend;
         string? passwordCipher = account.PasswordCipher;
-        using var cancellation = new CancellationTokenSource();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(RdpSessionOperation.DesktopExitToken);
         CancellationToken token = cancellation.Token;
         bool Allowed() => !_disposed && !token.IsCancellationRequested && UsesLocalSession(account)
             && !AccountScope.IsPrimaryUser(account) && AccountScope.IsAllowed(account)
             && account.RdpBackend == backend && account.PasswordCipher == passwordCipher
-            && ModuleMessaging.RdpTarget.From(account) == target && QuickActionPlan.IsAuthorized(authorize);
+            && ModuleMessaging.RdpTarget.From(account) == target && RdpSessionOperation.IsAuthorized(authorize);
 
         (bool ok, string message) Refuse(string reason)
         {

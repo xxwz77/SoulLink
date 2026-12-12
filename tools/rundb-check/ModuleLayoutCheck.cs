@@ -42,6 +42,12 @@ internal static class ModuleLayoutCheck
             Check(ModuleLayoutSettings.Order(repository, categories).SequenceEqual(["communications", "soullink", "official-data", "bgi"])
                 && ModuleLayoutSettings.PinnedIds().SequenceEqual(["alpha", "beta"]), "标签顺序和固定 ID 通过配置读写保留");
             CheckRepositoryView();
+            string[] upgraded = ["soullink", "clients", "official-data", "bgi", "communications"];
+            Check(ModuleLayoutSettings.Move(repository, "clients", "official-data", after: true, upgraded),
+                "旧布局首次移动客户端标签以显示位置为准");
+            Reload();
+            Check(ModuleLayoutSettings.Order(repository, upgraded).SequenceEqual(["communications", "soullink", "official-data", "clients", "bgi"]),
+                "客户端标签移动后保留自定义位置");
             Check(ModuleLayoutSettings.Order(overview, entries).SequenceEqual(["beta", "middle", "alpha"])
                 && ModuleLayoutSettings.Order(updates, entries).SequenceEqual(entries), "不同区域的覆盖顺序各自独立");
             Check(ModuleLayoutSettings.Order(overview, ["alpha", "beta"]).SequenceEqual(["beta", "alpha"])
@@ -54,7 +60,7 @@ internal static class ModuleLayoutCheck
             ModuleLayoutSettings.Reset(overview);
             ModuleLayoutSettings.SetPinned("alpha", pinned: false);
             Reload();
-            Check(ModuleLayoutSettings.Order(repository, categories).SequenceEqual(categories)
+            Check(ModuleLayoutSettings.Order(repository, upgraded).SequenceEqual(upgraded)
                 && ModuleLayoutSettings.Order(overview, ["beta", "middle", "alpha"]).SequenceEqual(["beta", "middle", "alpha"])
                 && ModuleLayoutSettings.PinnedIds().SequenceEqual(["beta"]), "分别恢复默认顺序并取消单个固定项");
             return 0;
@@ -77,39 +83,38 @@ internal static class ModuleLayoutCheck
                     Source = new Uri("pack://application:,,,/SoulLink;component/Theme/Styles.xaml", UriKind.Absolute)
                 });
                 var view = new PluginRepositoryPage();
-                var autoUpdate = (Button)view.FindName("AutoUpdateButton");
-                var autoUpdatePanel = (Border)view.FindName("AutoUpdateSettings");
-                var autoUpdateChoices = (Panel)view.FindName("AutoUpdateChoices");
-                var firstModule = new CheckBox { Tag = "auto-fixture-1", IsChecked = false };
-                var secondModule = new CheckBox { Tag = "auto-fixture-2", IsChecked = false };
-                Check(autoUpdate.IsTabStop && autoUpdate.Focusable
-                    && AutomationProperties.GetItemStatus(autoUpdate) == "已关闭",
-                    "模块自动更新默认关闭且支持键盘导航");
-                autoUpdate.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                Check(autoUpdatePanel.Visibility == Visibility.Visible && !App.Config.Settings.AutoUpdateDesktopModules,
-                    "打开自动更新设置前不会变更已保存的开关");
-                autoUpdateChoices.Children.Add(firstModule);
-                autoUpdateChoices.Children.Add(secondModule);
-                ((Button)view.FindName("SelectAllAutoUpdates")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                Check(firstModule.IsChecked == true && secondModule.IsChecked == true, "自动更新支持全选");
-                secondModule.IsChecked = false;
-                ((Button)view.FindName("SaveAutoUpdates")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                var autoUpdate = (CheckBox)view.FindName("AutoUpdateButton");
+                var categoryUpdates = (CheckBox)view.FindName("CategoryUpdates");
+                var catalog = (ItemsControl)view.FindName("PluginList");
+                Check(autoUpdate.IsTabStop && autoUpdate.Focusable && autoUpdate.IsChecked == false
+                    && categoryUpdates.IsTabStop && !categoryUpdates.IsEnabled, "自动更新默认关闭，分类无已安装模块时不可全选");
+                var rowType = typeof(PluginRepositoryPage).GetNestedType("PluginRow", BindingFlags.NonPublic)!;
+                var fixtures = Array.CreateInstance(rowType, 2);
+                for (int i = 0; i < fixtures.Length; i++)
+                {
+                    var plugin = new DesktopPluginInfo($"auto-fixture-{i}", "测试", "1.0.1", "1.0.0", true, true, "1.0.0", false, null);
+                    fixtures.SetValue(Activator.CreateInstance(rowType, [plugin, true, false]), i);
+                }
+                catalog.ItemsSource = fixtures;
+                categoryUpdates.IsChecked = true;
+                categoryUpdates.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Check(DesktopPlugins.IsAutoUpdateSelected("auto-fixture-0")
+                    && DesktopPlugins.IsAutoUpdateSelected("auto-fixture-1"), "自动更新支持本分类全选");
+                var option = new CheckBox { DataContext = fixtures.GetValue(1), IsChecked = false };
+                typeof(PluginRepositoryPage).GetMethod("ModuleUpdate_Click", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(view, [option, new RoutedEventArgs(Button.ClickEvent)]);
                 ConfigStore.Flush();
                 Check(ConfigStore.Load().Settings.AutoUpdateDesktopModules
-                    && ConfigStore.Load().Settings.AutoUpdateDesktopModuleIds.SequenceEqual(["auto-fixture-1"])
-                    && DesktopPlugins.IsAutoUpdateSelected("auto-fixture-1")
-                    && !DesktopPlugins.IsAutoUpdateSelected("auto-fixture-2")
-                    && autoUpdatePanel.Visibility == Visibility.Collapsed
-                    && AutomationProperties.GetItemStatus(autoUpdate) == "已开启",
-                    "仅选中模块启用自动更新，保存后收起设置");
+                    && ConfigStore.Load().Settings.AutoUpdateDesktopModuleIds.SequenceEqual(["auto-fixture-0"])
+                    && DesktopPlugins.IsAutoUpdateSelected("auto-fixture-0")
+                    && !DesktopPlugins.IsAutoUpdateSelected("auto-fixture-1")
+                    && autoUpdate.IsChecked == true && categoryUpdates.IsChecked == null, "仅选中模块启用自动更新");
+                autoUpdate.IsChecked = false;
                 autoUpdate.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                ((Button)view.FindName("DisableAutoUpdates")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 ConfigStore.Flush();
                 Check(!ConfigStore.Load().Settings.AutoUpdateDesktopModules
-                    && ConfigStore.Load().Settings.AutoUpdateDesktopModuleIds.SequenceEqual(["auto-fixture-1"])
-                    && !DesktopPlugins.IsAutoUpdateSelected("auto-fixture-1")
-                    && AutomationProperties.GetItemStatus(autoUpdate) == "已关闭",
-                    "关闭模块自动更新后保留选择");
+                    && ConfigStore.Load().Settings.AutoUpdateDesktopModuleIds.SequenceEqual(["auto-fixture-0"])
+                    && !DesktopPlugins.IsAutoUpdateSelected("auto-fixture-0"), "关闭模块自动更新后保留选择");
                 var trustEntry = DesktopModuleEntries.Describe(new(BgiTrust.ModuleId, "SoulLink 互联授权",
                     "1.0.1", "1.0.1", true, true, "1.0.1", false, null, Category: "soullink"));
                 Check(DesktopModuleEntries.UsesRepositoryCard(BgiTrust.ModuleId)
@@ -120,11 +125,10 @@ internal static class ModuleLayoutCheck
                 var tabs = (Panel)view.FindName("CategoryTabs");
                 var developerKit = (Button)view.FindName("DeveloperKitCard");
                 var developerKitLocation = (TextBlock)view.FindName("DeveloperKitLocation");
-                var catalog = (ItemsControl)view.FindName("PluginList");
                 var selection = typeof(PluginRepositoryPage).GetField("_category", BindingFlags.Instance | BindingFlags.NonPublic)!;
                 view.OnPageActivated();
                 var buttons = tabs.Children.OfType<Button>().ToArray();
-                Check(buttons.Select(button => (string)button.Tag).SequenceEqual(["communications", "soullink", "official-data", "bgi"])
+                Check(buttons.Select(button => (string)button.Tag).SequenceEqual(["communications", "soullink", "clients", "official-data", "bgi"])
                     && (string)selection.GetValue(view) == "communications", "仓库激活时显示并选中用户移到最前的分类");
                 Check(buttons.All(button => button.IsTabStop && button.AllowDrop && AutomationProperties.GetHelpText(button).Contains("Ctrl")),
                     "所有分类标签可用 Tab 到达、接受拖放并提供键盘排序提示");
@@ -134,10 +138,23 @@ internal static class ModuleLayoutCheck
                 Check(developerKit.Visibility == Visibility.Collapsed, "其他分类隐藏第三方模块开发卡片");
                 buttons.Single(button => (string)button.Tag == "soullink").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 var catalogContent = (Panel)developerKit.Parent;
+                var clients = new FrameworkElement[] { (Border)view.FindName("CoopClientCard"),
+                    (Border)view.FindName("RemoteClientCard"), (ItemsControl)view.FindName("MobileClientCards") };
                 Check(developerKit.Visibility == Visibility.Visible && catalogContent.Children.Contains(catalog)
                     && catalogContent.Children.IndexOf(developerKit) < catalogContent.Children.IndexOf(catalog)
+                    && clients.All(c => c.Visibility == Visibility.Collapsed)
                     && !string.IsNullOrWhiteSpace(developerKitLocation.Text),
                     "离线时第三方模块开发优先显示在 SoulLink 分类并提示资料位置");
+                buttons.Single(button => (string)button.Tag == "clients").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Check(clients.All(c => c.Visibility == Visibility.Visible) && ((ItemsControl)clients[2]).Items.Count == 2
+                    && developerKit.Visibility == Visibility.Collapsed && categoryUpdates.Visibility == Visibility.Collapsed
+                    && ((Panel)view.FindName("ModuleActions")).Visibility == Visibility.Collapsed
+                    && ((Panel)view.FindName("ModuleNotices")).Visibility == Visibility.Collapsed
+                    && catalog.Visibility == Visibility.Collapsed && catalog.Items.Count == 0,
+                    "客户端分类离线显示两张独立客户端和两张移动端卡片，隐藏模块及自动更新操作");
+                bgi.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Check(clients.All(c => c.Visibility == Visibility.Collapsed) && catalog.Visibility == Visibility.Visible
+                    && categoryUpdates.Visibility == Visibility.Visible, "离开客户端分类恢复模块管理");
                 view.OnPageDeactivated();
                 view.OnPageActivated();
                 Check((string)selection.GetValue(view) == "communications", "离开再进入仓库时选中第一分类");

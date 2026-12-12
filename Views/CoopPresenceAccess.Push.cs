@@ -27,7 +27,7 @@ internal sealed partial class CoopPresenceAccess
     private async Task WatchAssignmentsAsync(CancellationToken ct)
     {
         bool errorReported = false;
-        while (!ct.IsCancellationRequested && RemoteLink.CoopOwnerSession != null)
+        while (ClientAccessAllowed && !ct.IsCancellationRequested && RemoteLink.CoopOwnerSession != null)
         {
             try
             {
@@ -58,12 +58,12 @@ internal sealed partial class CoopPresenceAccess
         object session, CancellationToken ct)
     {
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false));
-        while (!ct.IsCancellationRequested && origin == Origin && session == RemoteLink.CoopOwnerSession)
+        while (ClientAccessAllowed && !ct.IsCancellationRequested && origin == Origin && session == RemoteLink.CoopOwnerSession)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
             deadline.CancelAfter(TimeSpan.FromSeconds(24));
             string? line = await reader.ReadLineAsync(deadline.Token).ConfigureAwait(false);
-            if (line is null || origin != Origin || session != RemoteLink.CoopOwnerSession) break;
+            if (line is null || !ClientAccessAllowed || origin != Origin || session != RemoteLink.CoopOwnerSession) break;
             if (!line.StartsWith("data: ", StringComparison.Ordinal)) continue;
             if (line.Length > 32000) throw new InvalidDataException("The co-op assignment snapshot is too large.");
             var envelope = JsonSerializer.Deserialize<SignedAssignmentSnapshot>(line.AsSpan(6), JsonSerializerOptions.Web);
@@ -78,7 +78,7 @@ internal sealed partial class CoopPresenceAccess
 
             ApplyAssignmentSnapshot(notices);
         }
-        if (origin != Origin || session != RemoteLink.CoopOwnerSession)
+        if (!ClientAccessAllowed || origin != Origin || session != RemoteLink.CoopOwnerSession)
         {
             _pushedAssignments.Clear();
             _verifiedAssignments.Clear();
@@ -92,7 +92,7 @@ internal sealed partial class CoopPresenceAccess
         var existing = notices.Where(notice => local.ContainsKey(notice.Seat)).ToDictionary(notice => notice.Seat);
         lock (_gate)
         {
-            if (_heartbeatStopped || _rideRulesSuspended) return;
+            if (_heartbeatStopped || _rideRulesSuspended || !ClientAccessAllowed) return;
             foreach (var seat in _pushedAssignments.Keys.Where(seat => !existing.ContainsKey(seat)))
             {
                 _pushedAssignments.TryRemove(seat, out _);
@@ -106,9 +106,9 @@ internal sealed partial class CoopPresenceAccess
                     (!_pushedAssignments.TryGetValue(notice.Seat, out var previous) || !previous.HostInterrupted ||
                         previous.RideId != notice.RideId);
                 _pushedAssignments[notice.Seat] = notice;
-                if (_pushWork.TryGetValue(notice.Seat, out var pending) && !pending.IsCompleted ||
-                    !interruptionChanged && _verifiedAssignments.TryGetValue(notice.Seat, out var verified) && verified.RideId == notice.RideId &&
-                    verified.LeaseId == notice.LeaseId) continue;
+                if (!interruptionChanged && (_pushWork.TryGetValue(notice.Seat, out var pending) && !pending.IsCompleted ||
+                    _verifiedAssignments.TryGetValue(notice.Seat, out var verified) && verified.RideId == notice.RideId &&
+                    verified.LeaseId == notice.LeaseId)) continue;
                 var selection = local[notice.Seat];
                 _pushWork[notice.Seat] = Task.Run(() => MaintainAssignmentAsync(selection, _heartbeatLife.Token, pushed: true));
             }

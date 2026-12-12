@@ -67,7 +67,7 @@ internal static class AgentDeliveryChannels
         var channels = new List<DeliveryChannelState>();
         foreach (var account in AccountScope.Accounts(config))
         {
-            if (!AccountScope.UsesLocalDelivery(account))
+            if (!AccountScope.UsesLocalDelivery(account) || AccountScope.IsPrimaryUser(account, config))
                 continue;
             var assigned = live.Where(relay => relay.AccountId == account.Id).ToArray();
             var starting = waiting.Where(relay => relay.AccountId == account.Id).ToArray();

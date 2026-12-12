@@ -20,7 +20,8 @@ public partial class ConsolePage
          CloudUpdater.IsDevelopmentBuild);
 
     private static SoulLinkNativeTarget? ManualDevTarget(Account? account) =>
-        ShowManualRdpChoice(account) && account != null && !string.IsNullOrWhiteSpace(account.RdpHost) && AccountScope.IsAllowed(account)
+        ShowManualRdpChoice(account) && account != null && !string.IsNullOrWhiteSpace(account.RdpHost) &&
+        AccountScope.IsAllowed(account) && !AccountScope.IsPrimaryUser(account)
             ? NativeDevTarget(account)
             : null;
 
@@ -48,16 +49,46 @@ public partial class ConsolePage
 
     private async Task OpenManualViewAsync(UserRow row)
     {
-        var account=row.Account;
+        string? failure = await TryOpenManualViewAsync(row, row.Account);
+        if (failure != null && !RdpSessionOperation.IsDesktopExiting &&
+            (row.Account.RdpBackend == RdpClientBackend.SoulLink
+                ? !HasNativeTab(row) && !(_manualDevRdp.IsVisible && ReferenceEquals(_editing, row))
+                : !_isMainQaView && !ReferenceEquals(_viewing, row)))
+            Dialogs.Info(failure, "无法打开「" + row.Account.Caption + "」的画面");
+    }
+
+    private async Task<string?> TryOpenManualViewAsync(UserRow row, Account account)
+    {
+        if (RdpSessionOperation.IsDesktopExiting) return "应用正在退出。";
+        if (AccountScope.IsPrimaryUser(account)) return "主会话无需连接 RDP。";
+        if (!_rows.Contains(row) || !ReferenceEquals(row.Account, account) ||
+            !App.Config.Accounts.Contains(account) || !AccountScope.IsAllowed(account))
+            return "此用户的连接配置已移除或已不可用。";
+
         _rdpCommandAutoBlocks.TryRemove(account.Id, out _);
-        if(account.RdpBackend!=RdpClientBackend.SoulLink)
+        try
         {
-            if(_isMainQaView)
-                _manualDevRdp.ShowUnavailable("此窗口不启动其他客户端。请先选择 SoulLink RDP 手动验收。");
-            else await ShowViewPageAsync(row);
-            return;
+            if (account.RdpBackend == RdpClientBackend.SoulLink) return await OpenNativeTabAsync(row);
+            if (!_isMainQaView)
+            {
+                var result = await ShowViewPageAsync(row);
+                return result.ok ? null : result.reason;
+            }
+            const string qaMessage = "此窗口不启动其他客户端。请先选择 SoulLink RDP 手动验收。";
+            _manualDevRdp.ShowUnavailable(qaMessage);
+            return qaMessage;
         }
-        await OpenNativeTabAsync(row);
+        catch (Exception ex)
+        {
+            const string message = "画面打开失败，请重试或查看应用日志。";
+            ApplicationLog.Write("rdp-debug", $"[Console] stage=manual-open result=failed error={ex.GetType().Name}", account.UserName);
+            if (ReferenceEquals(_viewing, row))
+            {
+                if (HasNativeTab(row)) _nativeTabs[account.Id].Surface.ShowUnavailable(message);
+                else ShowBusyError(message);
+            }
+            return message;
+        }
     }
 
     private ITrustedSoulLinkNativeSession? _soulLinkNativeSession;

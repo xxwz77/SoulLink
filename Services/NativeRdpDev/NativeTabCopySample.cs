@@ -38,7 +38,7 @@ internal sealed class NativeTabCopySample(Guid attempt, int width, int height, T
         StageWrite();
     }
 
-    internal void CheckPixels(WriteableBitmap bitmap,byte[] source,int offset,int stride,long revision)
+    internal void CheckPixels(WriteableBitmap bitmap,ReadOnlySpan<byte> source,int offset,int stride,long revision)
     {
         // One fixture read after startup. Never dump pixels or pixel hashes.
         if(!_checkPixels || _wpfWrites!=8)return;
@@ -47,7 +47,7 @@ internal sealed class NativeTabCopySample(Guid attempt, int width, int height, T
         {
             byte[] received=new byte[_pixels];
             bitmap.CopyPixels(received,stride,0);
-            equal=received.AsSpan().SequenceEqual(source.AsSpan(offset,_pixels));
+            equal=received.AsSpan().SequenceEqual(source.Slice(offset,_pixels));
         }
         catch(Exception e) when(e is ArgumentException or InvalidOperationException or OutOfMemoryException) {}
         InputTrace.Write("NATIVE_RDP_COPY_PIXELS",

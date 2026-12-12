@@ -87,7 +87,7 @@ public partial class LaunchPage
             if (account == null) throw new InvalidOperationException("流程所属会话已移除。");
 
             OpenFlowEditor(merge.Flow, account, isNew: true, merge: merge);
-            if (config.Automations.Any(flow => flow.Id == merge.Flow.Id)) EndAutomationSelection();
+            if (merge.Saved) EndAutomationSelection();
             RefreshAutomationList();
         }
         catch (InvalidOperationException ex)

@@ -2,6 +2,61 @@ using System;
 
 namespace SoulLink.Relay
 {
+    // One-way handoff of a completed CPU readback. The local recorder and LAN viewers
+    // already share their encoder. Cloud keeps its own rate control and never waits for
+    // their capture worker or borrows a texture that the driver may overwrite.
+    internal sealed class SharedVideoFrame
+    {
+        internal enum Source { None, DesktopWithCursor, WgcWindow, WgcMonitor }
+        internal readonly record struct Target(Source Kind, IntPtr Handle = default);
+        private readonly object _gate = new();
+        private volatile bool _enabled;
+        private byte[]? _pixels;
+        private Target _target;
+        private int _width, _height;
+        private long _at;
+        internal bool Enabled => _enabled;
+
+        internal void SetEnabled(bool enabled)
+        {
+            lock (_gate)
+            {
+                _enabled = enabled;
+                _pixels = null;
+            }
+        }
+
+        internal void Clear()
+        {
+            lock (_gate) _pixels = null;
+        }
+
+        internal void Publish(Target target, byte[] pixels, int width, int height, long at)
+        {
+            lock (_gate)
+            {
+                if (!_enabled) return;
+                _pixels = target.Kind != Source.None && width > 0 && height > 0 && pixels.LongLength == 4L * width * height
+                    ? pixels : null;
+                _target = target;
+                _width = width; _height = height; _at = at;
+            }
+        }
+
+        internal byte[]? Take(Target target, long now, long maxAge, out int width, out int height)
+        {
+            lock (_gate)
+            {
+                var pixels = _pixels;
+                _pixels = null;
+                width = height = 0;
+                if (pixels == null || _target != target || now < _at || now - _at > maxAge) return null;
+                width = _width; height = _height;
+                return pixels;
+            }
+        }
+    }
+
     /// <summary>
     /// 抓屏后端抽象。
     ///

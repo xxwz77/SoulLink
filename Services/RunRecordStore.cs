@@ -248,7 +248,7 @@ namespace SoulLink.Services
     /// 数据库位于 AppIdentity.DataDir/run-db/run.db，更新包不包含该目录。
     /// 集成（Feed、TickHub 和留存设置）由后续任务负责。
     /// </summary>
-    public static class RunRecordStore
+    public static partial class RunRecordStore
     {
         internal sealed record MoraRevision(long Connection, long Revision);
 
@@ -360,6 +360,11 @@ namespace SoulLink.Services
             }.ToString());
             db.Open();
             using var cmd = db.CreateCommand();
+            cmd.CommandText = "PRAGMA user_version;";
+            // File ingestion runs in the background. Let the writer repair an old checkpoint
+            // before restoring its snapshot, or the next write could reintroduce old pickup totals.
+            if (Convert.ToInt32(cmd.ExecuteScalar()) < BgiPickArchiveRepair.SchemaVersion)
+                Core.Value.FlushAsync(default).GetAwaiter().GetResult();
             cmd.CommandText = "SELECT COUNT(*) FROM pragma_table_info('bgi_ingest_progress');";
             if (Convert.ToInt64(cmd.ExecuteScalar()) == 0) return null;
             cmd.CommandText = "SELECT COUNT(*) FROM pragma_table_info('bgi_ingest_progress') WHERE name IN ('open_run_id','open_state');";
@@ -664,28 +669,32 @@ namespace SoulLink.Services
 
         internal static Task<BgiCoopSeatEvidence> ReadNativeCoopSeatAsync(string account, string group, string hostUid,
             DateTimeOffset dispatchedAt, DateTimeOffset until, CancellationToken ct)
-            => Core.Value.EnqueueQuery(db =>
-            {
-                using var command = db.CreateCommand();
-                command.CommandText = """
-                    SELECT ts_ms, src_file, raw_text FROM raw_event
-                    WHERE account=$account AND ts_ms BETWEEN $from AND $until AND raw_truncated=0
-                      AND (anchor IN ($anchor,'run_start','run_finish','run_fail','run_cancel','run_interrupt',
-                                      'run_interrupt_request','script_start','script_end')
-                           OR (anchor LIKE 'script_end,%' OR anchor LIKE 'script_start,%'))
-                    ORDER BY ts_ms, src_file, chunk_offset, line_offset, raw_id LIMIT 20001;
-                    """;
-                Add(command, "$account", account);
-                Add(command, "$anchor", BgiLogParser.NativeCoopAnchor);
-                Add(command, "$from", dispatchedAt.ToUnixTimeMilliseconds());
-                Add(command, "$until", until.ToUnixTimeMilliseconds());
-                var lines = new List<(long Time, string Source, string Text)>();
-                using var reader = command.ExecuteReader();
-                while (reader.Read())
-                    lines.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2)));
-                return lines.Count <= 20000
-                    ? BgiLogParser.ReadNativeCoopSeat(lines, dispatchedAt.ToUnixTimeMilliseconds(), group, hostUid) : default;
-            }, default(BgiCoopSeatEvidence), ct);
+            => Core.Value.EnqueueQuery(db => BgiLogParser.ReadNativeCoopSeat(
+                ReadSeatEvents(db, account, dispatchedAt, until), dispatchedAt.ToUnixTimeMilliseconds(), group, hostUid),
+                default(BgiCoopSeatEvidence), ct);
+
+        private static List<(long Time, string Source, string Text)> ReadSeatEvents(SqliteConnection db,
+            string account, DateTimeOffset dispatchedAt, DateTimeOffset until)
+        {
+            using var command = db.CreateCommand();
+            command.CommandText = """
+                SELECT ts_ms, src_file, raw_text FROM raw_event
+                WHERE account=$account AND ts_ms BETWEEN $from AND $until AND raw_truncated=0
+                  AND (anchor IN ($anchor,'run_start','run_finish','run_fail','run_cancel','run_interrupt',
+                                  'run_interrupt_request','script_start','script_end')
+                       OR (anchor LIKE 'script_end,%' OR anchor LIKE 'script_start,%'))
+                ORDER BY ts_ms, src_file, chunk_offset, line_offset, raw_id LIMIT 20001;
+                """;
+            Add(command, "$account", account);
+            Add(command, "$anchor", BgiLogParser.NativeCoopAnchor);
+            Add(command, "$from", dispatchedAt.ToUnixTimeMilliseconds());
+            Add(command, "$until", until.ToUnixTimeMilliseconds());
+            var lines = new List<(long Time, string Source, string Text)>();
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+                lines.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2)));
+            return lines.Count <= 20000 ? lines : [];
+        }
 
         internal static Task<BgiCoopOutcomeEvent?> ReadCoopOutcomeAsync(string account, Guid ride, Guid execution,
             string hostUid, DateTimeOffset from, DateTimeOffset until, CancellationToken ct)
@@ -899,7 +908,7 @@ WHERE e.account=$account AND e.src_file=$file AND e.source_day=$day AND e.ts_ms 
             {
                 using var cmd = db.CreateCommand();
                 // Determine the inspection window and its possible overlaps once per page.
-                // The raw_event range seek then only visits lines inside that window.
+                // A competing run must share the file directly or through an overlapping route.
                 cmd.CommandText = $"""
                     WITH target AS MATERIALIZED (
                         SELECT r.run_id,r.account,r.src_file_start,r.src_file_end,x.kind AS route_kind,
@@ -909,11 +918,19 @@ WHERE e.account=$account AND e.src_file=$file AND e.source_day=$day AND e.ts_ms 
                         FROM run r LEFT JOIN route x ON $route<>'' AND x.run_id=r.run_id AND x.route_id=$route
                         WHERE r.run_id=$run AND r.account=$user AND {RecordedRun("r")}
                           AND ($route='' OR x.src_file=$file)
-                    ), other_runs AS MATERIALIZED (
-                        SELECT other.start_at_ms,COALESCE(other.end_at_ms,$now) AS end_at_ms
+                    ), overlapping_runs AS MATERIALIZED (
+                        SELECT other.run_id,($file IS other.src_file_start OR $file IS other.src_file_end) AS has_source,
+                            MAX(other.start_at_ms,t.lo) AS lo,MIN(COALESCE(other.end_at_ms,$now),t.hi) AS hi
                         FROM target t CROSS JOIN run other
                         WHERE other.account=t.account AND other.run_id<>t.run_id AND {RecordedRun("other")}
                           AND other.start_at_ms<=t.hi AND COALESCE(other.end_at_ms,$now)>=t.lo
+                    ), other_source_windows AS MATERIALIZED (
+                        SELECT o.lo,o.hi FROM overlapping_runs o WHERE o.has_source
+                        UNION ALL
+                        SELECT MAX(o.lo,s.start_at_ms),MIN(o.hi,COALESCE(s.end_at_ms,$now))
+                        FROM overlapping_runs o CROSS JOIN route s
+                        WHERE s.run_id=o.run_id AND s.src_file=$file AND NOT o.has_source
+                          AND s.start_at_ms<=o.hi AND COALESCE(s.end_at_ms,$now)>=o.lo
                     ), source_routes AS MATERIALIZED (
                         SELECT s.kind,s.route_id,s.start_at_ms,COALESCE(s.end_at_ms,$now) AS end_at_ms
                         FROM target t CROSS JOIN route s
@@ -927,7 +944,7 @@ WHERE e.account=$account AND e.src_file=$file AND e.source_day=$day AND e.ts_ms 
                       AND (e.ts_ms,e.chunk_offset,e.line_offset,e.raw_id) > ($afterTime,$afterChunk,$afterLine,$afterId)
                       AND ($file IN (t.src_file_start,t.src_file_end) OR EXISTS (SELECT 1 FROM source_routes s
                           WHERE e.ts_ms BETWEEN s.start_at_ms AND s.end_at_ms))
-                      AND NOT EXISTS (SELECT 1 FROM other_runs other WHERE e.ts_ms BETWEEN other.start_at_ms AND other.end_at_ms)
+                      AND NOT EXISTS (SELECT 1 FROM other_source_windows other WHERE e.ts_ms BETWEEN other.lo AND other.hi)
                       AND ($route='' OR NOT EXISTS (SELECT 1 FROM source_routes s WHERE s.kind=t.route_kind AND s.route_id<>$route
                           AND e.ts_ms BETWEEN s.start_at_ms AND s.end_at_ms))
                     ORDER BY e.ts_ms,e.chunk_offset,e.line_offset,e.raw_id LIMIT $take OFFSET $skip;
@@ -1094,6 +1111,34 @@ ORDER BY p.run_id,quantity DESC,p.item;";
             while (reader.Read()) rows.Add(new(reader.GetString(0), reader.GetString(1), reader.GetInt64(2)));
             return (IReadOnlyList<CurrentRunPick>)rows;
         }, Array.Empty<CurrentRunPick>(), default);
+    }
+
+    /// <summary>一次读取所选账号当日各物品的次数，按拾取发生日及所属运行的有效时段统计。</summary>
+    internal static Task<Dictionary<string, Dictionary<string, long>>?> QueryPickedItemsAsync(
+        IReadOnlyCollection<string> accounts, DateTime day, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var users = accounts.Where(a => !string.IsNullOrWhiteSpace(a)).Distinct(StringComparer.Ordinal).ToArray();
+        var result = users.ToDictionary(a => a, _ => new Dictionary<string, long>(StringComparer.Ordinal), StringComparer.Ordinal);
+        if (users.Length == 0) return Task.FromResult<Dictionary<string, Dictionary<string, long>>?>(result);
+        var window = PickFactWindow(1, day);
+        return Core.Value.EnqueueQuery<Dictionary<string, Dictionary<string, long>>?>(db =>
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = $@"SELECT r.account,p.item,COUNT(*)
+FROM pick_event p CROSS JOIN run r ON r.run_id=p.run_id
+WHERE p.kind='picked' AND p.ts_ms>=$cutoff AND p.ts_ms<$until
+AND p.item NOT IN ('','{BgiLogParser.Investigation}') AND {WithinRun("r", "p.ts_ms")}
+AND r.account IN (SELECT value FROM json_each($users))
+GROUP BY r.account,p.item;";
+            Add(cmd, "$users", System.Text.Json.JsonSerializer.Serialize(users));
+            Add(cmd, "$cutoff", window.Start);
+            Add(cmd, "$until", window.End);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+                result[reader.GetString(0)][reader.GetString(1)] = reader.GetInt64(2);
+            return result;
+        }, null, ct);
     }
 
     /// <summary>分页拾取明细，调查交互可通过原始事件查询读取。</summary>
@@ -3187,6 +3232,7 @@ CREATE INDEX IF NOT EXISTS ix_raw_ts ON raw_event(ts_ms);
 CREATE INDEX IF NOT EXISTS ix_raw_source_day ON raw_event(source_day);";
             index.ExecuteNonQuery();
             BgiRouteArchiveRepair.Upgrade(db);
+            BgiPickArchiveRepair.Upgrade(db);
             EnsureMoraRevisions(db);
         }
 

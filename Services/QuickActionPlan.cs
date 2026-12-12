@@ -21,6 +21,12 @@ public static partial class QuickActionPlan
     public static bool IncludesTarget(ActionItem action, string targetId)
         => Targets(action).Contains(targetId, StringComparer.Ordinal);
 
+    internal static Account? ConfiguredPrimaryAccount(AppConfig config)
+        => AccountScope.Accounts(config).Where(account => account.Id != PrimaryId &&
+                !string.IsNullOrWhiteSpace(account.Id) && AccountScope.IsPrimaryUser(account, config))
+            .Take(2).ToArray() is [var primary] &&
+            config.Accounts.Count(account => account?.Id == primary.Id) == 1 ? primary : null;
+
     public static IEnumerable<string> Targets(ActionItem action)
     {
         IEnumerable<ActionItem> steps = IsBatch(action) ? action.Steps : [action];

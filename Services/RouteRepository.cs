@@ -41,7 +41,7 @@ internal sealed record RouteRepositoryResult(int Updated, int Failed);
 internal static partial class RouteRepository
 {
     private const long MaxBundleBytes = 128L * 1024 * 1024;
-    private const long MaxPackBytes = 512L * 1024 * 1024;
+    private const long MaxPackBytes = 64L * 1024 * 1024;
     private const int MaxRoutes = 100_000;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly SemaphoreSlim Operations = new(1, 1);
@@ -373,7 +373,7 @@ internal static partial class RouteRepository
                     throw new InvalidDataException("请选择路线 ZIP 或文件夹。");
                 using var zip = File.OpenRead(path);
                 if (zip.Length is <= 0 or > MaxPackBytes)
-                    throw new InvalidDataException("请选择不超过 512 MiB 的非空 ZIP 文件。");
+                    throw new InvalidDataException("请选择不超过 64 MB 的非空 ZIP 文件。");
                 using var body = new StreamContent(zip);
                 body.Headers.ContentType = new MediaTypeHeaderValue("application/zip");
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);

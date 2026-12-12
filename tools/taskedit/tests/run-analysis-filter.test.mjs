@@ -16,6 +16,7 @@ function fixture(fetch) {
   const workspaceMain = {addEventListener: () => {}};
   const context = createContext({
     fetch, workspaceFetch: fetch, location, AbortController, URLSearchParams,
+    selectedMiyousheRegion: () => 'cn',
     history: {replaceState: (_, _title, url) => { location.hash = url; }},
     document: {
       activeElement: null,
@@ -25,7 +26,7 @@ function fixture(fetch) {
     $: id => ({ledgerBody, raRouteSelect: picker, raRouteSummary: summary, raLogDialog: dialogs, raErrorDialog: dialogs})[id] || null,
   });
   const run = script => runInContext(script, context);
-  run(`${escapeHtml}\n${analysis}\nconst renderAnalysis = raRender; raRender = () => {}; RA.user = {user:'old-account'};`);
+  run(`${escapeHtml}\n${analysis}\nconst renderAnalysis = raRender; raRender = () => {}; RA.user = {id:'old-profile', user:'old-account'};`);
   return {context, run, picker, summary, ledgerBody, location};
 }
 
@@ -80,7 +81,7 @@ test('opens lazily, reuses the index and renders backend labels in their matchin
   picker.ontoggle();
   picker.open = true;
   picker.ontoggle();
-  assert.deepEqual(requests, ['/api/bgi/runs/routes?user=old-account&days=14']);
+  assert.deepEqual(requests, ['/api/bgi/runs/routes?user=old-account&profile=old-profile&days=14']);
   const html = run(`raRouteToolbarHtml()`);
   assert.match(html, /aria-label="报错类型".*全部报错路线.*路径异常/);
   assert.match(html, /aria-label="执行状态".*服务端新增跳过状态/);
@@ -132,7 +133,7 @@ test('shows each saved execution on the requested run without opening route card
     return jsonResponse({ok:true,items:[]});
   });
   location.hash += '?date=2026-11-28&run=target';
-  await run(`raLoadFilterFromHash(); raLoad({user:'sample'});`);
+  await run(`raLoadFilterFromHash(); raLoad({id:'sample-profile',user:'sample'});`);
   await run(`raFetchDetail('target')`);
   const html = run(`raRunsSectionHtml()`);
   assert.match(html, /data-select-run="target"[^>]*aria-pressed="true"/);
@@ -168,7 +169,7 @@ test('ignores an old account index that finishes after switching periods and acc
     return Promise.resolve(jsonResponse({ok:true, items:[]}));
   });
   const old = run(`RA.date = '2026-11-28'; raLoadRouteIndex()`);
-  await run(`RA.days = 3; RA.date = ''; raLoad({user:'new-account'});`);
+  await run(`RA.days = 3; RA.date = ''; raLoad({id:'new-profile',user:'new-account'});`);
   assert.equal(oldSignal.aborted, true);
   completeOldRequest(jsonResponse(index));
   await old;

@@ -79,10 +79,16 @@ namespace SoulLink.Services
             { QrSessions.TryRemove(id,out _); throw new InvalidOperationException(ex.Retcode == -3501 ? "二维码已过期，请重新生成" : "用户已取消扫码"); }
         }
 
-        internal static async Task<MiyousheLoginStatus> LoginStatusAsync(string account, CancellationToken ct, string? region = null)
+        // Keep the original method signatures used by already-installed desktop modules.
+        internal static Task<MiyousheLoginStatus> LoginStatusAsync(string account, CancellationToken ct, string? region = null)
+            => LoginStatusAsync(account, ct, region, null);
+
+        internal static async Task<MiyousheLoginStatus> LoginStatusAsync(string account, CancellationToken ct,
+            string? region, MiyousheCredential? known)
         {
             region ??= RegionFor(account);
-            var status = await MiyousheCredentialStore.StatusAsync(account,ct,region).ConfigureAwait(false);
+            var status = known == null ? await MiyousheCredentialStore.StatusAsync(account,ct,region).ConfigureAwait(false)
+                : MiyousheCredentialStore.Status(account, region, known);
             if (status.State != "stored") return status;
             var lastCheck = await MiyousheStore.Shared.GetCredentialStateAsync(account,ct,region).ConfigureAwait(false);
             return lastCheck is { State: "needs_login" } && lastCheck.UpdatedAtMs >= status.UpdatedAtMs
@@ -238,6 +244,10 @@ namespace SoulLink.Services
             bool retryLogin = false, string? expectedLedgerUid = null, string? region = null)
             => RunForAccountCoreAsync(account, sign, ledger, ct, retryLogin, expectedLedgerUid, LedgerWork.Full, targetRegion: region);
 
+        internal static Task<WorkResult> SignForLoginAsync(string account, string region, string expectedLogin, CancellationToken ct)
+            => RunForAccountCoreAsync(account, true, false, ct, false, null, LedgerWork.Full,
+                targetRegion: region, expectedLogin: expectedLogin);
+
         internal static Task<WorkResult> RefreshDailyMoraAsync(string account, string expectedLedgerUid, CancellationToken ct)
             => RunForAccountCoreAsync(account, false, true, ct, false, expectedLedgerUid, LedgerWork.Summary);
 
@@ -246,12 +256,15 @@ namespace SoulLink.Services
             => RunForAccountCoreAsync(account, false, true, ct, false, expectedLedgerUid, LedgerWork.Details, summaryAt);
 
         private static async Task<WorkResult> RunForAccountCoreAsync(string account, bool sign, bool ledger,
-            CancellationToken ct, bool retryLogin, string? expectedLedgerUid, LedgerWork work, DateTime? priorSummaryAt = null, string? targetRegion = null)
+            CancellationToken ct, bool retryLogin, string? expectedLedgerUid, LedgerWork work, DateTime? priorSummaryAt = null,
+            string? targetRegion = null, string? expectedLogin = null)
         {
             bool dailySummaryOnly = work == LedgerWork.Summary;
             RequireAccount(account);
             string region = targetRegion ?? RegionFor(account);
             var credential = await MiyousheCredentialStore.LoadAsync(account,region,ct).ConfigureAwait(false);
+            if (expectedLogin != null && credential?.Revision != expectedLogin)
+                return new WorkResult(false, "登录已变化，请刷新后重新确认", "cancelled");
             if (credential == null || (ledger && string.IsNullOrWhiteSpace(credential.CookieToken) &&
                 string.IsNullOrWhiteSpace(credential.RawCookie)))
                 return new WorkResult(false, region == "os" ? "请先在米游社页面登录 HoYoLAB" : "未登录，请先扫码", "needs_login");
@@ -317,6 +330,9 @@ namespace SoulLink.Services
                                 await HandleFailureAsync(account,region,ex,ct).ConfigureAwait(false);
                             }
                             await MiyousheStore.Shared.SaveSignAsync(result,ct).ConfigureAwait(false);
+                            if (result.State is "needs_login" or "risk")
+                                return new WorkResult(false, result.State == "risk" ? "请在官方 App 中完成验证" : "登录凭据已失效，请重新登录",
+                                    result.State, account, roles.Count, signed, entries);
                             if (result.State is "success" or "already") signed++;
                             else signError ??= result.State;
                         }
@@ -378,7 +394,7 @@ namespace SoulLink.Services
                 var latest = await MiyousheCredentialStore.LoadAsync(account,region,ct).ConfigureAwait(false);
                 if ((targetRegion != null || RegionFor(account) == region) && latest?.UpdatedAt == credential.UpdatedAt)
                     await HandleFailureAsync(account,region,ex,ct).ConfigureAwait(false);
-                string state = ex is MiyousheRequestException request && request.RequiresLogin ? "needs_login" : "failed";
+                string state = MiyousheRequestException.StateFor(ex);
                 return new WorkResult(false, SafeError(ex), state);
             }
             finally { Interlocked.Exchange(ref _running,0); NetworkGate.Release(); }
@@ -490,7 +506,7 @@ namespace SoulLink.Services
         private static MiyousheSignResult SignFailure(string account,string uid,string day,Exception ex)
         {
             int code=ex is MiyousheRequestException request?request.Retcode:-1;
-            string state=code == -10001?"needs_login":code is 1034 or 10035 or 5003 or 10041?"risk":"failed";
+            string state=MiyousheRequestException.StateFor(ex);
             return new(account,uid,day,state,code,"签到失败；详见账号状态（不记录凭据或请求内容）","",0,NowMs());
         }
 

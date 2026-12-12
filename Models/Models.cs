@@ -319,6 +319,15 @@ namespace SoulLink.Models
         }
 
         public bool RdpUseNativeDxgi { get; set; }
+        // Connection-local compatibility override. Keep the saved presenter
+        // preference intact, including while the plugin is starting asynchronously.
+        internal Account ForFreeRdpConnection(bool useSdl)
+        {
+            if (!useSdl || !RdpUseNativeDxgi) return this;
+            var copy = (Account)MemberwiseClone();
+            copy.RdpUseNativeDxgi = false;
+            return copy;
+        }
         public RdpGraphicsCodecMode RdpGraphicsCodecMode { get; set; }
         internal RdpGraphicsCodecMode EffectiveRdpGraphicsCodecMode => RdpGraphicsCodecMode != Models.RdpGraphicsCodecMode.Avc420 && Enum.IsDefined(RdpGraphicsCodecMode)
             ? RdpGraphicsCodecMode : default;
@@ -580,8 +589,9 @@ namespace SoulLink.Models
         public Dictionary<string,bool> MiyousheTaskEnabled { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         /// <summary>不参与列表，键为 account|task@region；命中记 skipped 而非 failed。</summary>
         public HashSet<string> MiyousheExcludedTasks { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-        /// <summary>讨论区 ID 列表；至少选一个才能执行 forum 子任务。</summary>
+        /// <summary>旧版全局讨论区偏好，未指定账号偏好时沿用首个有效值。</summary>
         public List<string> MiyousheForumIds { get; set; } = new();
+        public Dictionary<string, string> MiyousheAccountForums { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         /// <summary>社区请求间隔，来源为参考项目 3-8s 经验的保守下限，可配置为 8-120s。</summary>
         public int MiyousheCommunityDelaySeconds { get; set; } = 12;
         /// <summary>社区失败重试上限（不含首次），默认 2；指数退避 30/60/120... 秒，最大 1800s。</summary>
@@ -967,14 +977,14 @@ namespace SoulLink.Models
         /// <summary>0=跟随系统 1=浅色 2=深色</summary>
         public int ThemeMode { get; set; } = 0;
 
-        public string LightThemeId { get; set; } = "L7";
-        public string DarkThemeId { get; set; } = "D3";
+        public string LightThemeId { get; set; } = "sea";
+        public string DarkThemeId { get; set; } = "D8";
         public CustomDesktopArtwork? LightCustomArtwork { get; set; }
         public CustomDesktopArtwork? DarkCustomArtwork { get; set; }
         public List<string> DesktopPinnedModuleIds { get; set; } = [];
         public Dictionary<string, List<string>> DesktopModuleOrder { get; set; } = new(StringComparer.Ordinal);
 
-        private int _cardTransparency = 40;
+        private int _cardTransparency = 68;
 
         /// <summary>主窗口内容卡片背景的透明百分比。</summary>
         public int CardTransparency
@@ -982,6 +992,18 @@ namespace SoulLink.Models
             get => _cardTransparency;
             set => _cardTransparency = Math.Clamp(value, 0, 100);
         }
+
+        private int _glassFrost = 2;
+
+        /// <summary>主窗口背景磨砂半径。</summary>
+        public int GlassFrost
+        {
+            get => _glassFrost;
+            set => _glassFrost = Math.Clamp(value, 0, 20);
+        }
+
+        public bool DesktopClickParticles { get; set; } = true;
+        public bool DesktopGlassMotion { get; set; } = true;
 
         /// <summary>true=点击 RDP 画面才接收键鼠，移出画面立即释放</summary>
         public bool RdpCaptureOnClick { get; set; } = false;
@@ -1273,6 +1295,9 @@ namespace SoulLink.Models
         public AppSettings Settings { get; set; } = new AppSettings();
         public List<Account> Accounts { get; set; } = new List<Account>();
         public List<string> PendingAccountHistoryDeletes { get; set; } = new();
+        // 旧版本只征得了清理数据库的同意。
+        public List<string> PendingAccountCredentialDeletes { get; set; } = new();
+        public bool RemovedAccountCleanupReviewed { get; set; }
         public List<ActionItem> Actions { get; set; } = new List<ActionItem>();
         public List<AutomationProfile> AutomationProfiles { get; set; } = new List<AutomationProfile>();
 

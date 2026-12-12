@@ -1,0 +1,557 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index c6af832..e1cd2c9 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -432,6 +432,26 @@ enum GraphicsProbeMode {
+     #[cfg(feature="a3-gpu-tab")]
+     RetainedGpu(gpu_gfx::Target),
+ }
++
++#[cfg(all(windows,feature="avc-wire-probe"))]
++impl GraphicsProbeMode {
++    fn supports_exact_a2(&self)->bool {
++        match self {
++            #[cfg(feature="avc444-mf")]
++            Self::RetainedCpu(_)=>true,
++            #[cfg(feature="a3-gpu-tab")]
++            Self::RetainedGpu(_)=>true,
++            _=>false,
++        }
++    }
++}
++
++#[cfg(all(windows,feature="avc444-mf",test))]
++#[test]
++fn exact_a2_admits_retained_cpu_but_not_graphics_diagnostics() {
++    assert!(GraphicsProbeMode::RetainedCpu(Default::default()).supports_exact_a2());
++    assert!(!GraphicsProbeMode::RenderedCpu(Default::default()).supports_exact_a2());
++}
+ #[cfg(not(all(windows,feature="avc-wire-probe")))]
+ type GraphicsProbe=Option<()>;
+ async fn connect_once<N:NetworkClient>(
+@@ -451,11 +471,8 @@ async fn connect_once<N:NetworkClient>(
+     let (mut connector, probe)=if let Some((mode,diag))=graphics_probe {
+         let InitialDesktop::Exact(size)=display else{return Err(LoginStop::ProfileNotAllowed)};
+         let a3=matches!((target.account,&policy),(StandaloneAccount::A3,TlsPolicy::ExactLocalA3(_)));
+-        #[cfg(feature="a3-gpu-tab")]
+-        let a2=matches!((target.account,&policy,&mode),
+-            (StandaloneAccount::A2,TlsPolicy::ExactLocalA2(_),GraphicsProbeMode::RetainedGpu(_)));
+-        #[cfg(not(feature="a3-gpu-tab"))]
+-        let a2=false;
++        let a2=matches!((target.account,&policy),(StandaloneAccount::A2,TlsPolicy::ExactLocalA2(_)))
++            && mode.supports_exact_a2();
+         if deferred.is_none() || !(a3 || a2) {
+             return Err(LoginStop::ProfileNotAllowed);
+         }
+diff --git a/src/rendered_gfx_probe.rs b/src/rendered_gfx_probe.rs
+index 9a281ef..6f8d026 100644
+--- a/src/rendered_gfx_probe.rs
++++ b/src/rendered_gfx_probe.rs
+@@ -6,7 +6,7 @@ use ironrdp_core::impl_as_any;
+ use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor, encode_dvc_messages};
+ use ironrdp_egfx::{
+     CHANNEL_NAME,
+-    client::{BitmapUpdate, DecodeDrop, DecodePhase, GraphicsPipelineClient, GraphicsPipelineHandler, RenderedGraphicsCodecs},
++    client::{BitmapUpdate, DecodeDrop, DecodePhase, GraphicsPipelineClient, GraphicsPipelineHandler, RenderedGraphicsCodecs, Surface},
+     decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame},
+     compositor::OutputUpdate,
+     pdu::{CacheToSurfacePdu, CapabilitySet, Codec1Type, RawCapabilitySet, SolidFillPdu, SurfaceToSurfacePdu},
+@@ -80,10 +80,18 @@ struct FrameEvidence {
+     proofs: Vec<RegionProof>,
+     mf: Arc<Mutex<MfDecodeEvidence>>,
+     output_generation: Arc<AtomicU64>,
++    commits: Option<Arc<Mutex<CommitEvidence>>>,
+     mixed_frame: bool,
+     mapped: BTreeMap<u16, (u32, u32)>,
+ }
+ 
++#[derive(Default)]
++struct CommitEvidence {
++    sequence: u64,
++    generation: u64,
++    avc_generation: Option<u64>,
++}
++
+ impl GraphicsPipelineHandler for FrameEvidence {
+     fn on_raw_capabilities_confirm(&mut self, caps: &RawCapabilitySet) {
+         let flags = caps.data.get(..4).and_then(|data| data.try_into().ok())
+@@ -146,6 +154,13 @@ impl GraphicsPipelineHandler for FrameEvidence {
+         self.mixed_frame = true;
+     }
+ 
++    fn on_surface_created(&mut self, surface: &Surface) {
++        if self.mapped.remove(&surface.id).is_some() {
++            self.output_generation.fetch_add(1,Release);
++            self.mixed_frame = true;
++        }
++    }
++
+     fn on_solid_fill(&mut self, _: &SolidFillPdu) { self.mixed_frame = true; }
+     fn on_surface_to_surface(&mut self, _: &SurfaceToSurfacePdu) { self.mixed_frame = true; }
+     fn on_cache_to_surface(&mut self, _: &CacheToSurfacePdu) { self.mixed_frame = true; }
+@@ -165,6 +180,7 @@ impl GraphicsPipelineHandler for FrameEvidence {
+     }
+ 
+     fn on_committed_output(&mut self, frame_id: u32, output: &[OutputUpdate]) {
++        let generation = self.output_generation.load(Acquire);
+         let mut count = 0u32;
+         let mut codecs = 0;
+         if !std::mem::take(&mut self.mixed_frame) && self.ticket.named() {
+@@ -176,8 +192,12 @@ impl GraphicsPipelineHandler for FrameEvidence {
+             }
+         }
+         self.proofs.clear();
+-        if count == 0 { return; }
+-        if let Ok(mut data) = self.evidence.lock() {
++        if !output.is_empty() && let Some(commits) = &self.commits && let Ok(mut commit) = commits.lock() {
++            commit.sequence = commit.sequence.saturating_add(1);
++            commit.generation = generation;
++            if count != 0 { commit.avc_generation = Some(generation); }
++        }
++        if count != 0 && let Ok(mut data) = self.evidence.lock() {
+             data.avc_frames = data.avc_frames.saturating_add(1);
+             data.rendered_regions = data.rendered_regions.saturating_add(count);
+             data.codec_mask |= codecs;
+@@ -258,7 +278,8 @@ struct RetainedFrame {
+     size: (u16, u16),
+     sequence: u64,
+     generation: Arc<AtomicU64>,
+-    verified_generation: Option<u64>,
++    commits: Arc<Mutex<CommitEvidence>>,
++    sequence_generation: Option<u64>,
+ }
+ 
+ impl_as_any!(RenderedProbe);
+@@ -268,7 +289,7 @@ impl DvcProcessor for RenderedProbe {
+     fn start(&mut self, id: u32) -> PduResult<Vec<DvcMessage>> { self.pipeline.start(id) }
+     fn close(&mut self, id: u32) {
+         self.pending = PendingGraphics::default();
+-        if let Some(frame)=&mut self.retained {frame.verified_generation=None;}
++        if let Some(frame)=&mut self.retained {frame.sequence_generation=None;}
+         self.pipeline.close(id);
+     }
+ 
+@@ -287,10 +308,11 @@ impl DvcProcessor for RenderedProbe {
+ 
+ impl RenderedProbe {
+     fn process_named(&mut self,id:u32,payload:&[u8])->PduResult<Vec<DvcMessage>> {
+-        let previous_avc = self.evidence.lock().map_or(0, |value| value.avc_frames);
++        let previous_commit = self.retained.as_ref().and_then(|frame| frame.commits.lock().ok())
++            .map_or(0, |commit| commit.sequence);
+         let replies = self.pipeline.process(id, payload)?;
+         let reset = self.pipeline.take_output_reset();
+-        let committed = !self.pipeline.drain_output().is_empty();
++        drop(self.pipeline.drain_output());
+         if self.ticket.named()
+             && let Ok(data) = self.evidence.lock() {
+             if data.decode_drops > 0 {
+@@ -301,17 +323,17 @@ impl RenderedProbe {
+                     if size != frame.size {
+                         return Err(ironrdp_pdu::pdu_other_err!("retained graphics size changed"));
+                     }
+-                    frame.verified_generation = None;
++                    frame.sequence_generation = None;
+                 }
+                 let generation=frame.generation.load(Acquire);
+-                if committed && data.avc_frames > previous_avc {
+-                    frame.verified_generation = Some(generation);
+-                }
+-                if committed && frame.verified_generation==Some(generation)
++                let committed = frame.commits.lock().is_ok_and(|commit| commit.sequence > previous_commit
++                    && commit.generation == generation && commit.avc_generation == Some(generation));
++                if committed
+                     && self.pipeline.committed_desktop_rgba(frame.size).is_some()
+                 {
+                     frame.sequence = frame.sequence.checked_add(1)
+                         .ok_or_else(|| ironrdp_pdu::pdu_other_err!("retained graphics sequence exhausted"))?;
++                    frame.sequence_generation = Some(generation);
+                     self.ticket.finish();
+                 }
+             } else if data.avc_frames >= SAMPLE_FRAMES && data.rendered_regions > 0 && data.decode_drops == 0 {
+@@ -334,19 +356,22 @@ fn retained_channel(result: &ConnectionResult)->Option<&RenderedProbe> {
+ 
+ /// A native frame proven for the current channel generation, independent of WPF paint.
+ pub(crate) fn presentation(result:&ConnectionResult)->Option<(u64,u64)> {
+-    let channel=retained_channel(result)?;
+-    let state=channel.retained.as_ref()?;
+-    let (sequence,_)=channel.retained_desktop()?;
+-    Some((state.generation.load(Acquire),sequence))
++    retained_channel(result)?.retained_presentation()
+ }
+ 
+ impl RenderedProbe {
+-    fn retained_desktop(&self)->Option<(u64,&[u8])> {
++    fn retained_presentation(&self)->Option<(u64,u64)> {
+         let state=self.retained.as_ref()?;
+-        if !self.ticket.named() || state.verified_generation!=Some(state.generation.load(Acquire)) || state.sequence==0 {
++        let generation=state.generation.load(Acquire);
++        if !self.ticket.named() || state.sequence_generation!=Some(generation) || state.sequence==0 {
+             return None;
+         }
+-        Some((state.sequence,self.pipeline.committed_desktop_rgba(state.size)?))
++        Some((generation,state.sequence))
++    }
++
++    fn retained_desktop(&self)->Option<(u64,&[u8])> {
++        let (_,sequence)=self.retained_presentation()?;
++        Some((sequence,self.pipeline.committed_desktop_rgba(self.retained.as_ref()?.size)?))
+     }
+ }
+ 
+@@ -396,13 +421,15 @@ fn create_channel(size:(u16,u16),diag:Diag,evidence:SharedEvidence,retain_deskto
+     ticket.retained = retain_desktop;
+     let ticket = Arc::new(ticket);
+     let output_generation=Arc::new(AtomicU64::new(0));
++    let commits=retain_desktop.then(|| Arc::new(Mutex::new(CommitEvidence::default())));
+     let handler = FrameEvidence { diag, evidence: evidence.clone(), ticket: ticket.clone(), mf: decoder.decode_evidence(),
+-        proofs: Vec::new(), mixed_frame: false, mapped: BTreeMap::new(), output_generation:output_generation.clone() };
++        proofs: Vec::new(), mixed_frame: false, mapped: BTreeMap::new(), output_generation:output_generation.clone(),
++        commits:commits.clone() };
+     let decoder = NamedDecoder { decoder, ticket: ticket.clone() };
+     let pipeline = GraphicsPipelineClient::new(Box::new(handler), Some(Box::new(decoder)))
+         .with_verified_graphics_output(RenderedGraphicsCodecs::Avc444AndV2);
+-    let retained=retain_desktop.then_some(RetainedFrame {
+-        size,sequence:0,generation:output_generation,verified_generation:None,
++    let retained=commits.map(|commits| RetainedFrame {
++        size,sequence:0,generation:output_generation,sequence_generation:None,commits,
+     });
+     Ok((RenderedProbe { pipeline, retained, pending: PendingGraphics::default(), evidence, ticket:ticket.clone() },ticket))
+ }
+@@ -428,16 +455,22 @@ fn deferred_graphics_queue_preserves_wire_order_and_limits() {
+ #[cfg(test)]
+ #[test]
+ fn retained_real_mf_frames_keep_the_same_channel_and_borrow_desktop() {
+-    use crate::active_first_frame::ActiveIdentity;
++    use crate::active_first_frame::{ActiveIdentity,ManualInputRequestV1,Stop};
++    use ironrdp_connector::{Credentials,DesktopSize,connection_activation::ConnectionActivationFactory};
+     use ironrdp_core::{decode,encode_vec};
++    use ironrdp_pdu::{input::{InputEvent,InputEventPdu},mcs::SendDataRequest,
++        rdp::headers::{ShareControlHeader,ShareControlPdu,ShareDataPdu},x224::X224};
+     use ironrdp_dvc::pdu::{CreateRequestPdu,DataPdu,DrdynvcClientPdu,DrdynvcDataPdu,DrdynvcServerPdu};
+     use ironrdp_egfx::pdu::{CapabilitiesConfirmPdu,CapabilitiesV10Flags,CreateSurfacePdu,EndFramePdu,
+         GfxPdu,MapSurfaceToOutputPdu,PixelFormat,ResetGraphicsPdu,StartFramePdu,Timestamp,WireToSurface1Pdu};
+-    use ironrdp_svc::{SvcProcessor,SvcMessage};
++    use ironrdp_svc::{StaticChannelSet,SvcProcessor,SvcMessage};
++    use ironrdp_tokio::TokioFramed;
++    use std::{any::TypeId,time::Duration};
+     const CHANNEL:u32=42;
+     const SURFACE:u16=7;
+     const W:u16=320;
+     const H:u16=192;
++    let key=ActiveIdentity{io:11,share:0x1234,transport:52,width:W,height:H,user:"fixture",domain:Some("fixture")};
+     let (probe,ticket)=create_channel((W,H),Arc::default(),Arc::default(),true).unwrap();
+     let mut dvc=DrdynvcClient::new().with_dynamic_channel(probe);
+     assert_eq!(dvc.process(&[0x50,0,2,0,0,0,0,0,0,0,0,0]).unwrap().len(),1);
+@@ -483,6 +516,9 @@ fn retained_real_mf_frames_keep_the_same_channel_and_borrow_desktop() {
+         }));
+         assert!(dvc.get_dvc::<RenderedProbe>().unwrap().processor().retained_desktop().is_none(),
+             "a not-yet-committed surface must not be borrowed");
++        let current=dvc.get_dvc::<RenderedProbe>().unwrap().processor().retained_presentation();
++        assert_eq!(current.map(|(_,sequence)|sequence),(i!=0).then_some(i as u64),
++            "the next frame being decoded must not revoke the previous complete picture's same-generation proof");
+         let replies=send(&mut dvc,GfxPdu::EndFrame(EndFramePdu{frame_id}));
+         let wire=replies[0].encode_unframed_pdu().unwrap();
+         let DrdynvcClientPdu::Data(DrdynvcDataPdu::Data(data))=decode::<DrdynvcClientPdu>(&wire).unwrap()
+@@ -494,7 +530,6 @@ fn retained_real_mf_frames_keep_the_same_channel_and_borrow_desktop() {
+         let (revision,rgba)=holder.processor().retained_desktop().expect("real committed AVC surface");
+         assert_eq!(revision,i as u64+1);
+         assert_eq!(rgba,reference);
+-        let key=ActiveIdentity{io:11,share:0x1234,transport:52,width:W,height:H,user:"fixture",domain:Some("fixture")};
+         let mut lease=vec![0xa5;48+reference.len()];
+         assert!(crate::retained_gfx::pack_desktop(&mut lease,key,revision,rgba));
+         assert_eq!(&lease[0..4],b"SLF1");
+@@ -504,6 +539,96 @@ fn retained_real_mf_frames_keep_the_same_channel_and_borrow_desktop() {
+             assert_eq!(dst,[src[2],src[1],src[0],src[3]]);
+         }
+     }
+-    send(&mut dvc,reset()); // same surface id after reset cannot reuse the old picture
+-    assert!(dvc.get_dvc::<RenderedProbe>().unwrap().processor().retained_desktop().is_none());
++    let mut channels=StaticChannelSet::new();
++    channels.insert(dvc);
++    channels.attach_channel_id(TypeId::of::<DrdynvcClient>(),1005);
++    let config=crate::standalone_config(Credentials::UsernamePassword{
++        username:"fixture".into(),password:"fixture".into(),
++    },Some("fixture".into()));
++    let mut result=ConnectionResult {
++        early_active:Vec::new(),io_channel_id:key.io,user_channel_id:1001,message_channel_id:None,
++        share_id:key.share,static_channels:channels,desktop_size:DesktopSize{width:W,height:H},
++        input_flags:ironrdp_pdu::rdp::capability_sets::InputFlags::SCANCODES,enable_server_pointer:false,
++        pointer_software_rendering:false,refresh_rect_support:false,suppress_output_support:false,
++        window_support_level:None,monitor_layout:None,compression_type:None,
++        activation_factory:ConnectionActivationFactory::new(config,key.io,1001),
++    };
++    let rt=tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
++    rt.block_on(async {
++        let (local,peer)=tokio::io::duplex(8192);
++        let mut peer=TokioFramed::new(peer);
++        // The next incomplete TPKT is already buffered. Waiting for an empty
++        // transport would time out instead of publishing the committed picture.
++        let queued=[3,0,0];
++        let mut framed=TokioFramed::new_with_leftover(local,queued.as_slice().into());
++        let mut owner=crate::retained_gfx::RetainedGfx::new(Arc::default(),42);
++        owner.authorize_manual(1001,false);
++        owner.authorize_extended_mouse(true);
++        assert!(owner.named_session_id().is_err() && owner.manual_evidence().is_err());
++        let mut lease=vec![0;48+usize::from(W)*usize::from(H)*4];
++        let output=owner.poll(&mut framed,&mut result,key,Duration::from_millis(50),2,Some(&mut lease),true,None).await;
++        assert_eq!(output.graphics.stop,Stop::Ready);
++        assert_eq!(output.graphics.published_sequence,3);
++        assert_eq!(framed.peek(),queued.as_slice());
++        assert_eq!(u64::from_le_bytes(lease[40..48].try_into().unwrap()),3);
++        assert_eq!(owner.named_session_id(),Ok(42));
++        assert!(matches!(owner.manual_evidence(),Ok((generation,0,3)) if generation>0));
++
++        let request=|action| ManualInputRequestV1 {
++            size:64,action,transport_epoch:key.transport,share_epoch:1,share_id:key.share,
++            painted_sequence:3,unlock_grant:7,..Default::default()
++        };
++        let input=|wire:&[u8]| -> InputEventPdu {
++            let X224(mcs)=decode::<X224<SendDataRequest<'_>>>(wire).unwrap();
++            assert_eq!((mcs.initiator_id,mcs.channel_id),(1001,key.io));
++            let pdu=decode::<ShareControlHeader>(&mcs.user_data).unwrap();
++            assert_eq!(pdu.share_id,key.share);
++            let ShareControlPdu::Data(data)=pdu.share_control_pdu else {panic!("expected Share Data");};
++            let ShareDataPdu::Input(input)=data.share_data_pdu else {panic!("expected input");};
++            input
++        };
++        assert_eq!(owner.apply_manual_input(&mut framed,key,request(1)).await,0);
++        for operation in [
++            ManualInputRequestV1{flags:2,..request(9)}, // Num Lock synchronization
++            ManualInputRequestV1{code:0x47,..request(3)}, // Numeric keypad
++            ManualInputRequestV1{code:0x47,flags:4,..request(3)}, // Held scan-code repeat
++            ManualInputRequestV1{code:0x45,flags:2,..request(3)}, // Pause
++            ManualInputRequestV1{code:4,y:1,..request(6)}, // Mouse X1
++            ManualInputRequestV1{code:5,y:1,..request(6)}, // Mouse X2
++        ] {
++            assert_eq!(owner.apply_manual_input(&mut framed,key,operation).await,0);
++            let wire=peer.read_pdu().await.unwrap().1;
++            let events=input(&wire).0;
++            assert!(match operation.action {
++                9 => matches!(events.as_slice(),[InputEvent::Sync(sync)] if sync.flags.bits()==2),
++                3 if operation.flags==2 => events.len()==4 && events.iter().all(|event| matches!(event,InputEvent::ScanCode(_))),
++                3 => matches!(events.as_slice(),[InputEvent::ScanCode(scan)]
++                    if scan.key_code==0x47 && scan.flags.bits()==if operation.flags==4 {0x4000}else{0}),
++                6 => matches!(events.as_slice(),[InputEvent::MouseX(mouse)] if mouse.flags.bits()==(0x8000|u16::from(operation.code-3))),
++                _ => false,
++            });
++        }
++
++        {
++            let dvc=result.static_channels.get_by_channel_id_mut(1005).unwrap()
++                .channel_processor_downcast_mut::<DrdynvcClient>().unwrap();
++            send(dvc,reset());
++            let probe=dvc.get_dvc::<RenderedProbe>().unwrap().processor();
++            assert!(probe.retained_desktop().is_none() && probe.retained_presentation().is_none());
++        }
++        let output=owner.poll(&mut framed,&mut result,key,Duration::from_millis(10),3,Some(&mut lease),true,None).await;
++        assert_eq!((output.graphics.stop,output.graphics.published_sequence),(Stop::Deadline,0));
++        assert!(owner.manual_evidence().is_err(),"the old generation cannot keep the input grant");
++        let releases=input(&peer.read_pdu().await.unwrap().1).0;
++        assert!(matches!(releases.as_slice(),[InputEvent::ScanCode(scan),InputEvent::MouseX(x1),InputEvent::MouseX(x2)]
++            if scan.key_code==0x47 && scan.flags.bits()==0x8000 && x1.flags.bits()==1 && x2.flags.bits()==2),
++            "Reset releases the held keypad key and both side buttons on the same share");
++        let rejected_payload=ironrdp_graphics::zgfx::wrap_uncompressed(
++            &encode_vec(&GfxPdu::EndFrame(EndFramePdu{frame_id:44})).unwrap());
++        let packet=DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(CHANNEL,rejected_payload)));
++        let dvc=result.static_channels.get_by_channel_id_mut(1005).unwrap()
++            .channel_processor_downcast_mut::<DrdynvcClient>().unwrap();
++        assert!(dvc.process(&encode_vec(&packet).unwrap()).is_err(),
++            "an EndFrame without the matching StartFrame cannot publish");
++    });
+ }
+diff --git a/src/retained_gfx.rs b/src/retained_gfx.rs
+index 3c32511..c67b7d1 100644
+--- a/src/retained_gfx.rs
++++ b/src/retained_gfx.rs
+@@ -238,7 +238,9 @@ impl RetainedGfx {
+             if let Some((sequence, pixels)) = crate::rendered_gfx_probe::desktop(result) {
+                 self.surface_sequence = self.surface_sequence.max(sequence);
+                 if self.complete_ms == 0 { self.complete_ms = self.elapsed(); }
+-                if framed.peek().is_empty() && sequence > self.published.max(after)
++                // The channel exposes only the completed frame of its current generation.
++                // More TCP bytes may already be queued for the next frame.
++                if sequence > self.published.max(after)
+                     && let Some(destination) = out.as_deref_mut() {
+                     if !pack_desktop(destination, key, sequence, pixels) {
+                         return self.stop(Stop::SurfaceAllocationRejected);
+@@ -361,12 +363,58 @@ pub(crate) fn pack_desktop(out:&mut [u8],key:ActiveIdentity<'_>,sequence:u64,rgb
+     out[24..32].copy_from_slice(&key.transport.to_le_bytes());
+     out[32..40].copy_from_slice(&1u64.to_le_bytes());
+     out[40..48].copy_from_slice(&sequence.to_le_bytes());
+-    for (pixel, output) in rgba.chunks_exact(4).zip(out[OUTPUT_HEADER..].chunks_exact_mut(4)) {
+-        output.copy_from_slice(&[pixel[2],pixel[1],pixel[0],pixel[3]]);
+-    }
++    copy_rgba_as_bgra(&mut out[OUTPUT_HEADER..],rgba);
+     true
+ }
+ 
++fn copy_rgba_as_bgra(output:&mut [u8],rgba:&[u8]) {
++    assert_eq!(output.len(),rgba.len());
++    #[cfg(target_arch="x86_64")]
++    let converted = if rgba.len() >= 64 && std::arch::is_x86_feature_detected!("ssse3") {
++        // The destination length is equal to the source and the vector loop
++        // reads and writes only full chunks; these leases need no alignment.
++        unsafe { shuffle_rgba_chunks(output,rgba) }
++    } else { 0 };
++    #[cfg(not(target_arch="x86_64"))]
++    let converted=0;
++    for (pixel,destination) in rgba[converted..].chunks_exact(4).zip(output[converted..].chunks_exact_mut(4)) {
++        destination.copy_from_slice(&[pixel[2],pixel[1],pixel[0],pixel[3]]);
++    }
++}
++
++#[cfg(target_arch="x86_64")]
++#[target_feature(enable="ssse3")]
++unsafe fn shuffle_rgba_chunks(output:&mut [u8],rgba:&[u8])->usize {
++    use std::arch::x86_64::{_mm_loadu_si128,_mm_setr_epi8,_mm_shuffle_epi8,_mm_storeu_si128};
++    let end=rgba.len() & !15;
++    let mask=_mm_setr_epi8(2,1,0,3,6,5,4,7,10,9,8,11,14,13,12,15);
++    let mut offset=0;
++    while offset<end {
++        unsafe {
++            let pixels=_mm_loadu_si128(rgba.as_ptr().add(offset).cast());
++            _mm_storeu_si128(output.as_mut_ptr().add(offset).cast(),_mm_shuffle_epi8(pixels,mask));
++        }
++        offset+=16;
++    }
++    end
++}
++
++#[cfg(test)]
++#[test]
++fn cpu_swizzle_keeps_alpha_and_tail_pixels_with_unaligned_leases() {
++    for pixel_count in [1,3,4,5,15,16,17,31,32,35] {
++        let rgba:Vec<_>=(0..pixel_count*4+3).map(|value| (value*37+19) as u8).collect();
++        let rgba=&rgba[3..];
++        let mut lease=vec![0x5a;rgba.len()+4];
++        copy_rgba_as_bgra(&mut lease[1..1+rgba.len()],rgba);
++        for (pixel,bgra) in rgba.chunks_exact(4).zip(lease[1..1+rgba.len()].chunks_exact(4)) {
++            assert_eq!(bgra,[pixel[2],pixel[1],pixel[0],pixel[3]]);
++        }
++        assert_eq!(lease[0],0x5a);
++        assert_eq!(&lease[1+rgba.len()..],&[0x5a;3]);
++    }
++}
++
+ 
+ #[cfg(all(test,feature="a3-gpu-tab"))]
+ mod gpu_output_checks {
+diff --git a/src/windows_avc_abi.rs b/src/windows_avc_abi.rs
+index a0f658d..e525dd9 100644
+--- a/src/windows_avc_abi.rs
++++ b/src/windows_avc_abi.rs
+@@ -5,13 +5,63 @@ use super::*;
+ pub unsafe extern "system" fn sl_native_login_local_a3_retained_gfx_v1(
+     input:*const A3LoginInputV1,auth:*const DeferredCredentialInputV1,width:u16,height:u16,
+     output:*mut A3LoginReplyV1,
++)->u32 {
++    unsafe {local_retained_cpu(input,auth,width,height,output,3)}
++}
++
++#[cfg(feature="avc444-mf")]
++#[unsafe(no_mangle)]
++pub unsafe extern "system" fn sl_native_login_local_a2_retained_gfx_v1(
++    input:*const A3LoginInputV1,auth:*const DeferredCredentialInputV1,width:u16,height:u16,
++    output:*mut A3LoginReplyV1,
++)->u32 {
++    unsafe {local_retained_cpu(input,auth,width,height,output,2)}
++}
++
++#[cfg(feature="avc444-mf")]
++unsafe fn local_retained_cpu(
++    input:*const A3LoginInputV1,auth:*const DeferredCredentialInputV1,width:u16,height:u16,
++    output:*mut A3LoginReplyV1,role:u32,
+ )->u32 {
+     let diag:Diag=Arc::default();
+     let evidence=Arc::default();
+-    // The existing deferred entry still performs the exact A3 role, OS listener,
++    // The existing deferred entry still performs the exact role, OS listener,
+     // TLS certificate and one-use credential checks before it hands the stream over.
+-    unsafe {local_deferred_geometry(input,auth,width,height,output,
+-        Some((GraphicsProbeMode::RetainedCpu(evidence),diag)))}
++    unsafe {local_deferred_geometry_for_graphics_role(input,auth,width,height,output,
++        Some((GraphicsProbeMode::RetainedCpu(evidence),diag)),role)}
++}
++
++#[cfg(all(test,feature="avc444-mf"))]
++#[test]
++fn retained_cpu_exports_reject_wrong_role_before_requesting_credentials() {
++    use std::{net::TcpListener,os::windows::io::IntoRawSocket,sync::atomic::{AtomicBool,Ordering}};
++    static REQUESTED:AtomicBool=AtomicBool::new(false);
++    unsafe extern "system" fn unexpected(_: *mut c_void,_: *const [u8;32],_: *mut u8,_:usize,_: *mut usize)->u32 {
++        REQUESTED.store(true,Ordering::Relaxed);
++        BAD_ARGUMENT
++    }
++    let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
++    type Open = unsafe extern "system" fn(*const A3LoginInputV1,*const DeferredCredentialInputV1,u16,u16,*mut A3LoginReplyV1)->u32;
++    let entries:[(Open,u32);2]=[
++        (sl_native_login_local_a2_retained_gfx_v1,3),
++        (sl_native_login_local_a3_retained_gfx_v1,2),
++    ];
++    let empty=BytesV1{data:ptr::null(),len:0};
++    for (open,wrong_role) in entries {
++        let socket=net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
++        let (_peer,_)=listener.accept().unwrap();
++        let request=A3LoginInputV1{size:sl_native_login_input_size_v1(),abi:ABI,socket:socket.into_raw_socket(),
++            approved_endpoint:empty,certificate_dns_name:empty,projected_username:empty,projected_domain:empty,
++            prompted_username:empty,prompted_domain:empty,prompted_password:empty};
++        let auth=DeferredCredentialInputV1{size:sl_native_local_deferred_input_size_v1(),abi:DEFERRED_ABI,
++            role:wrong_role,reserved:0,expected:DeferredScopeV1{os_scope:[0;32],peer_leaf:[0;32]},
++            context:ptr::null_mut(),provide:Some(unexpected)};
++        let mut reply=A3LoginReplyV1{status:0,width:1,height:1,session:ptr::null_mut()};
++        assert_eq!(unsafe{open(&request,&auth,320,192,&mut reply)},BAD_ARGUMENT);
++        assert_eq!((reply.status,reply.width,reply.height),(BAD_ARGUMENT,0,0));
++        assert!(reply.session.is_null());
++    }
++    assert!(!REQUESTED.load(Ordering::Relaxed));
+ }
+ 
+ use crate::GraphicsProbeMode;
+diff --git a/vendor/ironrdp-egfx-0.5.0/src/client.rs b/vendor/ironrdp-egfx-0.5.0/src/client.rs
+index 34ef50b..a7b6923 100644
+--- a/vendor/ironrdp-egfx-0.5.0/src/client.rs
++++ b/vendor/ironrdp-egfx-0.5.0/src/client.rs
+@@ -691,7 +691,7 @@ impl GraphicsPipelineClient {
+     #[must_use]
+     /// Borrow the committed unscaled desktop. A partially received frame is never published.
+     pub fn committed_desktop_rgba(&self, size: (u16, u16)) -> Option<&[u8]> {
+-        if !self.is_active() || self.current_frame_id.is_some() {
++        if !self.is_active() || self.current_frame_id.is_some() || self.compositor.has_uncommitted_output() {
+             return None;
+         }
+         self.compositor.desktop_rgba(size)
+@@ -761,6 +761,9 @@ impl GraphicsPipelineClient {
+                 Ok(vec![])
+             }
+             GfxPdu::StartFrame(start) => {
++                if self.rendered_codecs.is_some() && self.current_frame_id.is_some() {
++                    return Err(pdu_other_err!("graphics frame already started"));
++                }
+                 self.current_frame_id = Some(start.frame_id);
+                 self.progressive_decoder.begin_frame();
+                 trace!(frame_id = start.frame_id, "StartFrame");
+@@ -2015,6 +2018,9 @@ impl GraphicsPipelineClient {
+ 
+     #[expect(clippy::as_conversions, reason = "Box<GfxPdu> to Box<dyn DvcEncode> coercion")]
+     fn handle_end_frame(&mut self, frame_id: u32) -> PduResult<Vec<DvcMessage>> {
++        if self.rendered_codecs.is_some() && self.current_frame_id != Some(frame_id) {
++            return Err(pdu_other_err!("graphics EndFrame does not match StartFrame"));
++        }
+         self.total_frames_decoded = self.total_frames_decoded.wrapping_add(1);
+         self.current_frame_id = None;
+ 
+diff --git a/vendor/ironrdp-egfx-0.5.0/src/compositor.rs b/vendor/ironrdp-egfx-0.5.0/src/compositor.rs
+index c2e3905..3f92f44 100644
+--- a/vendor/ironrdp-egfx-0.5.0/src/compositor.rs
++++ b/vendor/ironrdp-egfx-0.5.0/src/compositor.rs
+@@ -781,6 +781,10 @@ impl Compositor {
+         &self.ready
+     }
+ 
++    pub(crate) fn has_uncommitted_output(&self) -> bool {
++        !self.frame.is_empty()
++    }
++
+     /// Take all committed output updates, leaving the pending set empty.
+     pub(crate) fn drain_output(&mut self) -> Vec<OutputUpdate> {
+         let drained = core::mem::take(&mut self.ready);

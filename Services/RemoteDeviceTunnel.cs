@@ -352,6 +352,11 @@ internal static partial class RemoteDeviceTunnel
         }
 
         bool taskEdit = route.Kind is RemoteFeatureKind.TaskRead or RemoteFeatureKind.TaskWrite;
+        if (taskEdit && !WebServer.BgiTaskEditEnabled)
+        {
+            await ErrorAsync(reply, 404, "BGI 任务编辑模块未启用。", ct).ConfigureAwait(false);
+            return;
+        }
         int port = localFeatures.GetBackendPort(taskEdit, ct);
         if (port == 0)
         {

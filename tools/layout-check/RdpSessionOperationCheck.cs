@@ -222,6 +222,31 @@ using (var revoked = new CancellationTokenSource())
 
 await NativeTabReconnectCheck.RunAsync();
 
+Check(RdpSessionOperation.IsAuthorized(null) && RdpSessionOperation.IsAuthorized(() => true),
+    "manual and explicitly authorized connections can proceed before desktop exit");
+using var connecting = CancellationTokenSource.CreateLinkedTokenSource(RdpSessionOperation.DesktopExitToken);
+var logoffPending = new TaskCompletionSource<(bool ok, string reason)>(TaskCreationOptions.RunContinuationsAsynchronously);
+stages.Clear();
+var restartPending = RdpSessionOperation.RestartLocalAsync(expected, () => true, () => logoffPending.Task,
+    Inspect, Connect, "fixture");
+Task? exit = null;
+result = RdpSessionOperation.Commit(expected, () => true, _ => expected, () =>
+{
+    exit = RdpSessionOperation.BeginDesktopExit();
+    return consoleId;
+}, StubApply, disconnect: true);
+Check(!result.ok && applications == 3, "desktop exit during the last session identity check prevents the Windows disconnect");
+Check(!RdpSessionOperation.IsAuthorized(null) && !RdpSessionOperation.IsAuthorized(() => true),
+    "manual and explicitly authorized connections are refused as soon as desktop exit begins");
+logoffPending.SetResult((true, ""));
+restarted = await restartPending;
+Check(!restarted.ok && stages.Count == 0, "a logoff completion during desktop exit cannot start a new login");
+await exit!;
+Check(connecting.IsCancellationRequested, "desktop exit cancels a transport attempt already in progress");
+result = RdpSessionOperation.Commit(expected, () => true,
+    _ => throw new InvalidOperationException("unexpected session query"), () => consoleId, StubApply);
+Check(!result.ok && applications == 3, "a queued Windows operation is refused before inspecting the session after exit begins");
+
 static void Check(bool condition, string description)
 {
     if (!condition) throw new InvalidOperationException(description);

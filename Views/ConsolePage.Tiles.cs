@@ -970,7 +970,7 @@ namespace SoulLink.Views
             try
             {
                 if (BtnLayout.ContextMenu == null) return;
-                BtnLayout.ContextMenu.PlacementTarget = BtnLayout;
+                BtnLayout.ContextMenu.PlacementTarget = sender as System.Windows.UIElement ?? BtnLayout;
                 BtnLayout.ContextMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
                 BtnLayout.ContextMenu.IsOpen = true;
             }

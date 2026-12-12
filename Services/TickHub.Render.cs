@@ -19,7 +19,7 @@ public static partial class TickHub
     {
         var dispatcher = System.Windows.Application.Current.Dispatcher;
         dispatcher.VerifyAccess();
-        var subscription = new VisualFrameSubscription(dispatcher, Math.Clamp(framesPerSecond, 1, 30), callback);
+        var subscription = new VisualFrameSubscription(dispatcher, Math.Clamp(framesPerSecond, 1, 60), callback);
         _visualFrames = [.. _visualFrames, subscription];
         ScheduleVisualPump(dispatcher);
         return subscription;
@@ -46,15 +46,25 @@ public static partial class TickHub
     {
         try
         {
+            // Schedule against an absolute deadline. Waiting a full interval
+            // after dispatch adds UI work and timer rounding to every frame.
+            long next = Stopwatch.GetTimestamp();
+            long period = (long)Math.Round(Stopwatch.Frequency * interval.TotalSeconds);
+            var priority = interval <= TimeSpan.FromSeconds(1d / 30)
+                ? DispatcherPriority.Render : DispatcherPriority.Background;
             while (!dispatcher.HasShutdownStarted)
             {
-                await Task.Delay(interval, token).ConfigureAwait(false);
+                long now = Stopwatch.GetTimestamp();
+                next += period;
+                if (next <= now) next = now + period;
+                int wait = Math.Max(1, (int)Stopwatch.GetElapsedTime(now, next).TotalMilliseconds);
+                await Task.Delay(wait, token).ConfigureAwait(false);
                 await dispatcher.InvokeAsync(() =>
                 {
                     if (token.IsCancellationRequested) return;
-                    long now = Stopwatch.GetTimestamp();
-                    foreach (var subscription in _visualFrames) subscription.Tick(now);
-                }, DispatcherPriority.Background, token).Task.ConfigureAwait(false);
+                    long timestamp = Stopwatch.GetTimestamp();
+                    foreach (var subscription in _visualFrames) subscription.Tick(timestamp);
+                }, priority, token).Task.ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested || dispatcher.HasShutdownStarted) { }
@@ -65,13 +75,18 @@ public static partial class TickHub
     {
         internal TimeSpan Interval { get; } = TimeSpan.FromSeconds(1.0 / framesPerSecond);
         private long _previous = Stopwatch.GetTimestamp();
+        private TimeSpan _remainder;
         private bool _disposed;
 
         internal void Tick(long now)
         {
             if (_disposed) return;
             var elapsed = Stopwatch.GetElapsedTime(_previous, now);
-            if (elapsed < Interval - TimeSpan.FromMilliseconds(2)) return;
+            var due = elapsed + _remainder;
+            if (due < Interval - TimeSpan.FromMilliseconds(2)) return;
+            // Preserve fractional progress at mixed rates. Never replay
+            // missed frames or emit a burst after a blocked UI thread.
+            _remainder = due >= Interval * 2 ? TimeSpan.Zero : due - Interval;
             _previous = now;
             try { callback(elapsed); }
             catch (Exception error) { App.AppendErrorLog("TickHub.VisualFrames", error); }

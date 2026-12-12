@@ -1,8 +1,6 @@
 using System;
 using System.ComponentModel;
-using System.IO;
 using System.Runtime.InteropServices;
-using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -14,17 +12,29 @@ namespace SoulLink.Controls;
 
 public sealed class DesktopArtwork : FrameworkElement
 {
+    private DesktopMotionLayer? _motion;
+    private long _lastInput;
+    private bool _paused;
     private Window? _window;
+
+    internal void AttachMotion(DesktopMotionLayer layer)
+    {
+        _motion = layer;
+        layer.Source = this;
+    }
+
+    internal void WakeMotion()
+    {
+        _lastInput = Environment.TickCount64;
+        if (_paused) SyncAnimation();
+    }
+
     private IDisposable? _renderClock;
     private int _framesPerSecond;
+    private const int FullMotionFps = 60, LightMotionFps = 30;
     private DesktopPalette? _palette;
-    private DesktopThemeArt.Clip? _clip;
     private BitmapSource? _sceneStill;
     private int _stillWidth;
-    private SceneFrameKey? _requested;
-    private SceneFrame? _presented;
-    private bool _decoding;
-    private bool _sceneFailed;
     private BitmapSource? _portrait;
     private DesktopPortraitArt? _portraitScene;
     private double _seconds;
@@ -105,7 +115,6 @@ public sealed class DesktopArtwork : FrameworkElement
             bool previous = _onBatteryOrSaver;
             ReadPowerMode();
             if (previous == _onBatteryOrSaver) return;
-            if (_onBatteryOrSaver) _requested = null;
             SyncAnimation();
             InvalidateVisual();
         });
@@ -140,15 +149,12 @@ public sealed class DesktopArtwork : FrameworkElement
             _seconds = 0;
         }
         InvalidateVisual();
+        _motion?.InvalidateVisual();
         SyncAnimation();
     }
 
     private void DropArtwork()
     {
-        _clip = null;
-        _requested = null;
-        _presented = null;
-        _sceneFailed = false;
         _sceneStill = null;
         _stillWidth = 0;
         _portrait = null;
@@ -164,28 +170,34 @@ public sealed class DesktopArtwork : FrameworkElement
 
     private void SyncAnimation()
     {
+        _paused = false;
+        _lastInput = Environment.TickCount64;
         int frames = 0;
         if (Region == "Base" && PageActive && !_remoteViewVisible && IsLoaded && IsVisible &&
-            !Palette.IsPlain && Palette.Id != DesktopCustomArtwork.Id && !_sceneFailed &&
-            _window?.IsActive == true && _window.WindowState != WindowState.Minimized &&
+            (Palette.IsPortrait || Palette.IsFeatured) && !Palette.IsPoster &&
+            App.Config?.Settings.DesktopGlassMotion != false &&
+            DesktopPageRefresh.For(_window) == DesktopDisplay.Focused &&
             !_onBatteryOrSaver && !ThemeManager.AnimationsDisabled)
         {
-            frames = (App.Config?.Settings.EffectTier, Palette.Id) switch
-            {
-                (AppSettings.EffectTierLevel.High, _) => 20,
-                (_, "P3") => 15,
-                _ => 8,
-            };
+            frames = App.Config?.Settings.EffectTier == AppSettings.EffectTierLevel.High ? FullMotionFps : LightMotionFps;
         }
-        if (frames == _framesPerSecond) return;
+        if (frames == _framesPerSecond && (frames == 0 || _renderClock != null)) return;
         _renderClock?.Dispose();
         _framesPerSecond = frames;
-        InvalidateVisual();
+        _motion?.InvalidateVisual();
         _renderClock = frames == 0 ? null : TickHub.RegisterVisualFrames(frames, elapsed =>
         {
+            // Keep the last composition while idle. No polling is needed to resume.
+            if (Environment.TickCount64 - _lastInput > (frames == FullMotionFps ? 4200 : 2300))
+            {
+                _renderClock?.Dispose();
+                _renderClock = null;
+                _paused = true;
+                return;
+            }
             if (!NativeRdpWindowVisibility.CanPresent(this)) return;
             _seconds += Math.Clamp(elapsed.TotalSeconds, 0, .19);
-            InvalidateVisual();
+            _motion?.DrawFrame();
         });
     }
 
@@ -206,14 +218,21 @@ public sealed class DesktopArtwork : FrameworkElement
         if (Region == "Preview")
         {
             BitmapSource? preview = DesktopThemeArt.Preview(palette);
-            if (preview != null)
+            if (preview != null && palette.IsPoster)
+                DrawPoster(drawing, bounds, preview, palette.Id);
+            else if (preview != null)
                 drawing.DrawImage(preview, Cover(bounds, (double)preview.PixelWidth / preview.PixelHeight,
-                    palette.IsPortrait ? .5 : .64));
+                    palette.IsPortrait ? .5 : .66));
         }
         else if (PageActive && !palette.IsPlain)
         {
-            if (palette.IsPortrait) DrawPortrait(drawing, palette, bounds);
-            else DrawClip(drawing, palette, bounds);
+            if (palette.IsPoster)
+            {
+                _portrait ??= DesktopThemeArt.Portrait(palette.Id);
+                if (_portrait != null) DrawPoster(drawing, bounds, _portrait, palette.Id);
+            }
+            else if (palette.IsPortrait) DrawPortrait(drawing, palette, bounds);
+            else DrawStill(drawing, palette, bounds);
         }
         drawing.Pop();
     }
@@ -224,115 +243,61 @@ public sealed class DesktopArtwork : FrameworkElement
         InvalidateVisual();
     }
 
+    private static void DrawPoster(DrawingContext dc, Rect bounds, BitmapSource image, string id)
+    {
+        // A little of the plain red margin can be moved out of frame, never the lettering.
+        bool photo = id == "P7";
+        double fit = Math.Min(bounds.Width / image.PixelWidth, bounds.Height / image.PixelHeight);
+        double scale = photo ? fit : Math.Min(fit * 1.18,
+            Math.Min(bounds.Width * 1.28 / image.PixelWidth, bounds.Height * 1.09 / image.PixelHeight));
+        double w = image.PixelWidth * scale, h = image.PixelHeight * scale;
+        var frame = new Rect((bounds.Width-w)/2, (bounds.Height-h)/2, w, h);
+        bool gapX = frame.Left > .5, gapY = frame.Top > .5;
+        if (gapX || gapY)
+        {
+            var ambient = new TransformedBitmap(image, new ScaleTransform(18d / image.PixelWidth, 12d / image.PixelHeight));
+            ambient.Freeze();
+            dc.DrawImage(ambient, bounds);
+            dc.PushOpacityMask(DesktopPortraitArt.FadeMask(gapX, photo ? .095 : .14, photo ? .058 : .14));
+        }
+        dc.DrawImage(image, frame);
+        if (gapX || gapY) dc.Pop();
+    }
+
     private void DrawPortrait(DrawingContext drawing, DesktopPalette palette, Rect bounds)
     {
         _portrait ??= DesktopThemeArt.Portrait(palette.Id);
         if (_portrait == null) return;
         if (_portraitScene == null || _portraitScene.Size != bounds.Size)
             _portraitScene = new DesktopPortraitArt(palette.Id, _portrait, bounds.Size);
-        _portraitScene.Draw(drawing, _seconds + 2.65);
-    }
-
-    private void DrawClip(DrawingContext drawing, DesktopPalette palette, Rect bounds)
-    {
-        if (_onBatteryOrSaver || ThemeManager.AnimationsDisabled || _sceneFailed)
-        {
-            _clip = null;
-            _requested = null;
-            _presented = null;
-            DrawStill(drawing, palette, bounds);
-            return;
-        }
-
-        var clip = _clip ??= DesktopThemeArt.Open(palette.Id);
-        if (clip == null)
-        {
-            _sceneFailed = true;
-            SyncAnimation();
-            DrawStill(drawing, palette, bounds);
-            return;
-        }
-        Rect artwork = Cover(bounds, clip.Aspect, .64);
-        int pixels = DecodeWidth(artwork.Width, clip.Width);
-
-        // Use real frames during playback. A short dissolve is confined to the loop seam.
-        int overlap = Math.Min(4, clip.FrameCount / 2);
-        int blendStart = clip.FrameCount - overlap;
-        double frame = _seconds * clip.FrameRate;
-        if (frame >= clip.FrameCount) frame = overlap + (frame - overlap) % blendStart;
-        int incoming = frame > blendStart ? (int)(frame - blendStart) : -1;
-        _requested = new SceneFrameKey(clip, pixels, (int)frame, incoming);
-        if (!_decoding && _presented?.Key != _requested)
-            _ = DecodeSceneAsync();
-        if (_presented is not SceneFrame presented || presented.Key.Clip != clip)
-        {
-            DrawStill(drawing, palette, bounds);
-            return;
-        }
-        _sceneStill = null;
-        _stillWidth = 0;
-        drawing.DrawImage(presented.Primary, artwork);
-        if (incoming >= 0 && presented.Incoming != null)
-        {
-            double ratio = (frame - blendStart) / overlap;
-            double opacity = ratio * ratio * (3 - 2 * ratio);
-            drawing.PushOpacity(opacity);
-            drawing.DrawImage(presented.Incoming, artwork);
-            drawing.Pop();
-        }
-    }
-
-    private async Task DecodeSceneAsync()
-    {
-        _decoding = true;
-        try
-        {
-            while (_requested is SceneFrameKey key && _presented?.Key != key)
-            {
-                SceneFrame loaded;
-                try
-                {
-                    loaded = await Task.Run(() => new SceneFrame(key, key.Clip.Frame(key.Primary, key.Width),
-                        key.Incoming < 0 ? null : key.Clip.Frame(key.Incoming, key.Width)));
-                }
-                catch (Exception error) when (error is IOException or FileFormatException or NotSupportedException)
-                {
-                    if (_requested?.Clip != key.Clip) continue;
-                    _sceneFailed = true;
-                    _requested = null;
-                    SyncAnimation();
-                    InvalidateVisual();
-                    return;
-                }
-                if (_clip != key.Clip || _requested?.Width != key.Width) continue;
-                _presented = loaded;
-                InvalidateVisual();
-            }
-        }
-        finally
-        {
-            _decoding = false;
-        }
+        _portraitScene.DrawStill(drawing);
     }
 
     private void DrawStill(DrawingContext drawing, DesktopPalette palette, Rect bounds)
     {
-        const int stillSourceWidth = 2880;
-        var artwork = Cover(bounds, 1240d / 771, .64);
-        int pixels = DecodeWidth(artwork.Width, stillSourceWidth);
-        if (_sceneStill == null || _stillWidth != pixels)
+        int targetWidth = Math.Max(320, (int)Math.Ceiling(bounds.Width * VisualTreeHelper.GetDpi(this).DpiScaleX / 320) * 320);
+        int decodeWidth = Math.Min(1672, targetWidth);
+        if (_sceneStill == null || _stillWidth != decodeWidth)
         {
-            _sceneStill = DesktopThemeArt.Still(palette.Id, pixels < stillSourceWidth ? pixels : 0);
-            _stillWidth = pixels;
+            _sceneStill = DesktopThemeArt.Still(palette.Id, decodeWidth);
+            _stillWidth = decodeWidth;
         }
-        if (_sceneStill != null) drawing.DrawImage(_sceneStill, artwork);
+        if (_sceneStill == null) return;
+        double aspect = (double)_sceneStill.PixelWidth / _sceneStill.PixelHeight;
+        var mural = Cover(bounds, aspect, .66);
+        drawing.DrawImage(_sceneStill, mural);
     }
 
-    private int DecodeWidth(double logicalWidth, int sourceWidth)
+    internal void DrawMotion(DrawingContext drawing)
     {
-        // Snap the decode request up to a bucket so resizing does not rebuild the cache at every pixel.
-        double physicalWidth = logicalWidth * VisualTreeHelper.GetDpi(this).DpiScaleX;
-        return Math.Min(sourceWidth, Math.Max(320, (int)Math.Ceiling(physicalWidth / 320) * 320));
+        if (_framesPerSecond == 0 || !PageActive || _remoteViewVisible || _palette == null) return;
+        if (_portraitScene != null)
+            _portraitScene.DrawMotion(drawing, _seconds + 2.65);
+        else if (_sceneStill != null && _palette.IsFeatured)
+        {
+            double aspect = (double)_sceneStill.PixelWidth / _sceneStill.PixelHeight;
+            IllustrationMotion.Draw(drawing, _palette.Id, Cover(new Rect(RenderSize), aspect, .66), _seconds, _framesPerSecond == FullMotionFps);
+        }
     }
 
     private static Rect Cover(Rect bounds, double aspect, double anchorX)
@@ -343,7 +308,24 @@ public sealed class DesktopArtwork : FrameworkElement
             bounds.Y + (bounds.Height - height) * .5, width, height);
     }
 
-    private readonly record struct SceneFrameKey(DesktopThemeArt.Clip Clip, int Width, int Primary, int Incoming);
+}
 
-    private sealed record SceneFrame(SceneFrameKey Key, BitmapSource Primary, BitmapSource? Incoming);
+// Intentionally a sibling of the source used by the frost VisualBrush.
+public sealed class DesktopMotionLayer : FrameworkElement
+{
+    private readonly DrawingVisual _frame = new();
+
+    public DesktopMotionLayer() => AddVisualChild(_frame);
+    protected override int VisualChildrenCount => 1;
+    protected override Visual GetVisualChild(int index) => index == 0 ? _frame : throw new ArgumentOutOfRangeException(nameof(index));
+    internal DesktopArtwork? Source { get; set; }
+
+    // Update the overlay without invalidating arrange on every animation tick.
+    internal void DrawFrame()
+    {
+        using var dc = _frame.RenderOpen();
+        Source?.DrawMotion(dc);
+    }
+
+    protected override void OnRender(DrawingContext drawing) => DrawFrame();
 }

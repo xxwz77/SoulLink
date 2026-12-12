@@ -160,17 +160,14 @@ internal sealed class ManualDevRdpPanel : DockPanel
     }
 
     // The caller only reaches this method from an explicit account Connect action.
-    internal async Task OpenExplicitAsync(SoulLinkNativeTarget target,Func<bool> stillSelected,Func<bool> legacyOccupied)
+    internal async Task<string?> OpenExplicitAsync(SoulLinkNativeTarget target,Func<bool> stillSelected,Func<bool> legacyOccupied)
     {
-        if(_target!=target || !OwnsExplicitOpen(target) || _attempt!=null || _opened!=null)return;
-        if(legacyOccupied()){
-            _status.Text="此账号的原画面正在使用。不会关闭或替换现有连接。";
-            return;
-        }
-        if(!Available(target)){
-            _status.Text="此账号尚无经验证的 SoulLink RDP 后端。未连接，也不会回退到其他客户端。";
-            return;
-        }
+        string Fail(string message) { ShowUnavailable(message); return message; }
+        const string changed = "此账号的连接配置或授权已更改。";
+        if(_target!=target || !OwnsExplicitOpen(target))return Fail(changed);
+        if(_attempt!=null || _opened!=null)return null;
+        if(legacyOccupied())return Fail("此账号的原画面正在使用。");
+        if(!Available(target))return Fail("此账号尚无经验证的 SoulLink RDP 后端。");
         var owned=new CancellationTokenSource(TimeSpan.FromSeconds(45));
         var token=owned.Token;
         _attempt=owned;
@@ -190,14 +187,15 @@ internal sealed class ManualDevRdpPanel : DockPanel
         IAsyncDisposable? session=null;
         try
         {
-            if(!Current())return;
+            if(!Current())return ReferenceEquals(_attempt,owned) ? Fail(changed) : changed;
             session=await _provider!.OpenVerifiedAsync(target,host,Current,token);
-            if(!Current())return;
-            if(session==null || host.Content==null)
+            if(!Current())
             {
-                _status.Text="SoulLink RDP 未返回经验证的画面。未切换其他客户端。";
-                return;
+                string message = token.IsCancellationRequested ? "SoulLink RDP 已取消或超时。" : changed;
+                return ReferenceEquals(_attempt,owned) ? Fail(message) : message;
             }
+            if(session==null || host.Content==null)
+                return Fail("SoulLink RDP 未返回经验证的画面。");
             _opened=session;session=null;
             owned.CancelAfter(Timeout.InfiniteTimeSpan);
             if(_tabPresentation)
@@ -206,11 +204,13 @@ internal sealed class ManualDevRdpPanel : DockPanel
                 _status.Visibility=Visibility.Collapsed;
             }
             else _status.Text="SoulLink RDP 预览已打开。";
+            return null;
         }
         catch(Exception)
         {
-            if(ReferenceEquals(_attempt,owned))
-                _status.Text=token.IsCancellationRequested?"SoulLink RDP 已取消或超时。":"SoulLink RDP 连接未完成。未切换其他客户端。";
+            return ReferenceEquals(_attempt,owned)
+                ? Fail(token.IsCancellationRequested?"SoulLink RDP 已取消或超时。":"SoulLink RDP 连接未完成。")
+                : changed;
         }
         finally
         {

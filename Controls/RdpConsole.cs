@@ -236,7 +236,7 @@ namespace SoulLink.Controls
                 }
 
                 // 已经是目标状态就别重复调：每调一次都会发一条 WM_ENABLE。
-                bool want = enabled;
+                bool want = enabled && !FreeRdpDisplayStalled;
                 bool now = IsWindowEnabled(handle);
                 if (now == want)
                 {
@@ -472,6 +472,9 @@ namespace SoulLink.Controls
 
         internal static bool UsesLocalSession(Account? account) => AccountScope.UsesLocalDelivery(account);
 
+        internal static bool CanDeliverLocalAgent(Account? account) => account != null &&
+            UsesLocalSession(account) && !AccountScope.IsPrimaryUser(account);
+
         private bool HasNativeConnection => ReadNativeConnectionState() == 1;
         private bool _nativeDisconnectRequested;
         private TaskCompletionSource? _connectionAttempt;
@@ -490,7 +493,7 @@ namespace SoulLink.Controls
             if (!_nativeDisconnectRequested) return true;
 
             var elapsed = Stopwatch.StartNew();
-            while (!_disposed && !cancellationToken.IsCancellationRequested && QuickActionPlan.IsAuthorized(authorize))
+            while (!_disposed && !cancellationToken.IsCancellationRequested && RdpSessionOperation.IsAuthorized(authorize))
             {
                 if (ReadNativeConnectionState() == 0)
                 {
@@ -746,7 +749,7 @@ namespace SoulLink.Controls
             RefreshFreeRdpInteractionProtection();
         }
 
-        private bool InputAllowed => _activeState == 0 && !_disposed && IsVisible;
+        private bool InputAllowed => _activeState == 0 && !_disposed && IsVisible && !FreeRdpDisplayStalled;
 
         /// <summary>
         /// 按「用户名 → 会话号」投送注入通道，**不需要先连 RDP**。
@@ -777,7 +780,7 @@ namespace SoulLink.Controls
                 //   多账号挂机时后台账号可能从未连接，这里从外部绑定的账号兜底。
                 var acc = Account ?? _boundAccount;
                 if (acc == null) { Debug("投送通道失败：账号未绑定"); return false; }
-                if (!UsesLocalSession(acc) || !QuickActionPlan.IsAuthorized(authorize)) return false;
+                if (!CanDeliverLocalAgent(acc) || !RdpSessionOperation.IsAuthorized(authorize)) return false;
                 if (Input?.Relay is { IsConnected: true } current && current.DeliveryMode == App.Config.Settings.DeliveryMode)
                 {
                     Debug("投送通道：已有连接，直接复用");
@@ -789,7 +792,7 @@ namespace SoulLink.Controls
                 //   "在线满 12 秒"由会话监控层统一计时（见 ConsolePage.ScanAndDeployAsync），
                 //   否则两处各自计时会互相打架、重复等待。
                 var sessions = await SessionService.QueryAsync().ConfigureAwait(true);
-                if (!UsesLocalSession(acc) || !QuickActionPlan.IsAuthorized(authorize)) return false;
+                if (!CanDeliverLocalAgent(acc) || !RdpSessionOperation.IsAuthorized(authorize)) return false;
                 var s = SessionService.Find(sessions, acc.UserName);
                 if (s == null || s.Id <= 0)
                 {
@@ -820,7 +823,7 @@ namespace SoulLink.Controls
                 _ = BeginInputAsync(s.Id, acc, authorize);
 
                 bool started = await WaitForRelayConnectedAsync(timeoutMs: 8000, authorize).ConfigureAwait(false);
-                if (!QuickActionPlan.IsAuthorized(authorize) || !UsesLocalSession(acc)) return false;
+                if (!RdpSessionOperation.IsAuthorized(authorize) || !CanDeliverLocalAgent(acc)) return false;
                 if (started)
                 {
                     Debug("投送通道：「" + acc.UserName + "」已确认连接（会话 " + s.Id + "）");
@@ -846,7 +849,7 @@ namespace SoulLink.Controls
             var sw = System.Diagnostics.Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < timeoutMs)
             {
-                if (_disposed || !QuickActionPlan.IsAuthorized(authorize)) return false;
+                if (_disposed || !RdpSessionOperation.IsAuthorized(authorize)) return false;
                 if (Input?.Relay is { IsConnected: true } current && current.DeliveryMode == App.Config.Settings.DeliveryMode)
                     return true;
 
@@ -870,7 +873,7 @@ namespace SoulLink.Controls
                 if (Input?.Relay.IsConnected == true) return;
                 if (CurrentSessionId <= 0) return;
                 var acc = Account;
-                if (acc == null || !UsesLocalSession(acc)) return;
+                if (acc == null || !CanDeliverLocalAgent(acc)) return;
                 InputTrace.Write("ENSURE_RESTORE", "切回画面触发重建 会话=" + CurrentSessionId
                     + " 旧Input=" + TraceId(Input) + " IsConnected=" + IsConnected
                     + " 调用方=" + InputTrace.Caller(3));
@@ -1299,6 +1302,7 @@ namespace SoulLink.Controls
 
             IsVisibleChanged += (_, __) =>
             {
+                SyncFreeRdpFrameWatch();
                 QueueCaptureClipRefresh();
                 Interlocked.Increment(ref _hotkeyContext);
                 RefreshUiCache();
@@ -1627,7 +1631,7 @@ namespace SoulLink.Controls
             var window = _ownerWindow;
             var rect = ViewportScreenRect();
             if (_disposed || _activeState != 0 || window == null ||
-                !HasFreeLookForeground || rect == null || ShieldLocked)
+                !HasFreeLookForeground || rect == null || ShieldLocked || FreeRdpDisplayStalled)
             {
                 message = "画面不在可用状态，无法进入自由视角";
                 return false;
@@ -2233,6 +2237,7 @@ namespace SoulLink.Controls
             if (_nativeVisibleState != visible)
             {
                 _nativeVisibleState = visible;
+                SyncFreeRdpFrameWatch();
                 _nativeVisibilityHandle = IntPtr.Zero;
                 Interlocked.Increment(ref _hotkeyContext);
                 RefreshFreeRdpInteractionProtection();
@@ -2669,8 +2674,9 @@ namespace SoulLink.Controls
             Func<bool>? authorize, RdpSessionOperation.Session? expectedSession,
             CancellationToken reconnectToken = default)
         {
+            if (AccountScope.IsPrimaryUser(account)) return (false, "主会话无需连接 RDP。");
             if(!RdpBackendPolicy.UsesLegacy(account))return (false,RdpBackendPolicy.ManualRequired);
-            if (_disposed || !QuickActionPlan.IsAuthorized(authorize)) return (false, "会话授权已变更或画面已关闭。");
+            if (_disposed || !RdpSessionOperation.IsAuthorized(authorize)) return (false, "会话授权已变更或画面已关闭。");
             var requestedTarget = ModuleMessaging.RdpTarget.From(account);
             var reconnectLogin = reconnectToken.CanBeCanceled ? expectedSession : null;
             int generation = ConnectionGeneration;
@@ -2680,7 +2686,7 @@ namespace SoulLink.Controls
             await _freeRdpClose;
             if (!await WaitForNativeDisconnectAsync(authorize))
                 return (false, "旧 Windows RDP 画面尚未断开，请稍后重试。");
-            if (_disposed || !QuickActionPlan.IsAuthorized(authorize) || ModuleMessaging.RdpTarget.From(account) != requestedTarget)
+            if (_disposed || !RdpSessionOperation.IsAuthorized(authorize) || ModuleMessaging.RdpTarget.From(account) != requestedTarget)
                 return (false, "会话授权或连接配置已变更。");
 
             int? nativeState = ReadNativeConnectionState();
@@ -2722,6 +2728,8 @@ namespace SoulLink.Controls
             }
 
             int connection = System.Threading.Interlocked.Increment(ref _connectionGeneration);
+            bool CanConnect() => !_disposed && connection == ConnectionGeneration && ConfigurationMatches()
+                && RdpSessionOperation.IsAuthorized(authorize);
             _connectedTarget = null;
             SetVerifiedConnectedLogin(null);
             _fileDropSession = null;
@@ -2782,7 +2790,7 @@ namespace SoulLink.Controls
                 probed = await RdpHostProbe.ProbeAsync(sessionId, null, reconnectToken).ConfigureAwait(true);
             }
 
-            if (!ConfigurationMatches()) return (false, "账号连接配置已变更，请重新连接。");
+            if (!CanConnect()) return (false, "会话授权或连接配置已变更。");
             string host = localSession ? account.ResolveHost(sessionId, probed) : configuredHost;
             string hostSource = autoHost
                 ? (probed == null ? "自动探测（没找到）" : "自动探测")
@@ -2798,17 +2806,15 @@ namespace SoulLink.Controls
             // ── 1. 会话准备 ──
             if (disconnectTarget is { } sessionToDisconnect)
             {
-                bool CanDisconnect() => !_disposed && connection == ConnectionGeneration
-                    && account.RdpAutoDisconnect && account.RdpBackend == RdpClientBackend.Windows
-                    && ConfigurationMatches() && AccountScope.Accounts().Any(current => ReferenceEquals(current, account))
-                    && QuickActionPlan.IsAuthorized(authorize);
+                bool CanDisconnect() => account.RdpAutoDisconnect && CanConnect()
+                    && AccountScope.Accounts().Any(current => ReferenceEquals(current, account));
                 var (prepOk, prepMsg) = RdpSessionOperation.Disconnect(sessionToDisconnect, CanDisconnect);
                 Debug("SessionPrepare: " + prepMsg);
                 LogBus.Write(prepOk ? LogLevel.Info : LogLevel.Warn, "会话准备：" + prepMsg);
                 if (!prepOk) return (false, prepMsg);
             }
 
-            if (!ConfigurationMatches()) return (false, "账号连接配置已变更，请重新连接。");
+            if (!CanConnect()) return (false, "会话授权或连接配置已变更。");
             // ── 2. 配置控件（顺序很重要）──
             try
             {
@@ -2842,17 +2848,15 @@ namespace SoulLink.Controls
                 if (protectPointer != currentProtection
                     && ConfigureLocalPointerProtection(currentProtection) is { } changedPointerError)
                     return (false, changedPointerError);
-                if (!ConfigurationMatches() || !QuickActionPlan.IsAuthorized(authorize))
-                    return (false, "会话授权或连接配置已变更。");
                 if (reconnectLogin != null)
                 {
                     var ready = await CheckReconnectAsync(requestedTarget, reconnectLogin,
                         RdpReconnectSession.Stage.Disconnected,
-                        () => !_disposed && ConnectionGeneration == connection && ConfigurationMatches()
-                            && QuickActionPlan.IsAuthorized(authorize), reconnectToken);
+                        CanConnect, reconnectToken);
                     if (ready.Session == null)
                         return (false, ready.Refusal ?? RdpReconnectSession.Cancelled);
                 }
+                if (!CanConnect()) return (false, "会话授权或连接配置已变更。");
                 _lanConnection = lanAgent;
                 _localSessionConnection = localSession;
                 _ocx!.Connect();
@@ -2872,9 +2876,10 @@ namespace SoulLink.Controls
             while (sw.ElapsedMilliseconds < 30000)
             {
                 await Task.Delay(300).ConfigureAwait(true);
-                if (_disposed || connection != _connectionGeneration) return (false, "已取消");
+                if (_disposed || connection != _connectionGeneration || RdpSessionOperation.IsDesktopExiting)
+                    return (false, "已取消");
                 if (reconnectLogin != null && (reconnectToken.IsCancellationRequested
-                    || !ConfigurationMatches() || !QuickActionPlan.IsAuthorized(authorize)))
+                    || !CanConnect()))
                 {
                     DisconnectTransport();
                     return (false, RdpReconnectSession.Cancelled);
@@ -2911,8 +2916,7 @@ namespace SoulLink.Controls
                             {
                                 var verified = await CheckReconnectAsync(requestedTarget, reconnectLogin,
                                     RdpReconnectSession.Stage.Active,
-                                    () => !_disposed && connection == ConnectionGeneration && HasNativeConnection
-                                        && ConfigurationMatches() && QuickActionPlan.IsAuthorized(authorize),
+                                    () => HasNativeConnection && CanConnect(),
                                     reconnectToken);
                                 if (verified.Session == null)
                                 {
@@ -2923,9 +2927,9 @@ namespace SoulLink.Controls
                                 SetVerifiedConnectedLogin(verified.Session);
                                 LogReconnectSuccess(account, verified.Session);
                             }
-                            if (!ConfigurationMatches() || !QuickActionPlan.IsAuthorized(authorize))
+                            if (!CanConnect())
                             {
-                                Disconnect();
+                                if (connection == ConnectionGeneration) Disconnect();
                                 return (false, "会话授权或连接配置已变更。");
                             }
                             _connectedTarget = requestedTarget;
@@ -3034,8 +3038,7 @@ namespace SoulLink.Controls
                             LogBus.Ok("RDP 已连上 " + account.Caption,
                                 "地址 " + host + " · 耗时 " + sw.ElapsedMilliseconds + " ms");
                             _ = DeployInputAfterRdpConnectAsync(account, requestedTarget, disconnectTarget ?? expectedSession,
-                                activeSessionId, () => !_disposed && connection == ConnectionGeneration && HasNativeConnection
-                                    && ConfigurationMatches() && QuickActionPlan.IsAuthorized(authorize));
+                                activeSessionId, () => HasNativeConnection && CanConnect());
                             return (true, "已连接（" + sw.ElapsedMilliseconds + " ms）");
                         }
                     }
@@ -3099,7 +3102,7 @@ namespace SoulLink.Controls
             string? error = null;
             for (int attempt = 0; attempt < 20; attempt++)
             {
-                if (!QuickActionPlan.IsAuthorized(authorize)) return (null, "会话授权已变更。");
+                if (!RdpSessionOperation.IsAuthorized(authorize)) return (null, "会话授权已变更。");
                 var resolved = RdpSessionOperation.FindLocal(target.User, target.Login, expected?.Id ?? target.SessionId);
                 if (resolved.session is { State: "Active" } current)
                 {
@@ -3553,7 +3556,7 @@ namespace SoulLink.Controls
         /// </summary>
         private async Task BeginInputAsync(int sessionId, Account account, Func<bool>? canDeploy = null)
         {
-            if (!UsesLocalSession(account) || !QuickActionPlan.IsAuthorized(canDeploy)) return;
+            if (!CanDeliverLocalAgent(account) || !RdpSessionOperation.IsAuthorized(canDeploy)) return;
             if (ManualAgentMode.Enabled)
             {
                 if (!InjectEnabled || _disposed) return;
@@ -3664,7 +3667,7 @@ namespace SoulLink.Controls
         {
             long deliveryRevision = ManualAgentMode.LocalDeliveryRevision;
             bool Authorized() => deliveryRevision == ManualAgentMode.LocalDeliveryRevision && !ManualAgentMode.Enabled
-                && UsesLocalSession(account) && QuickActionPlan.IsAuthorized(canDeploy);
+                && CanDeliverLocalAgent(account) && RdpSessionOperation.IsAuthorized(canDeploy);
             if (!Authorized()) return;
             _traceSw = System.Diagnostics.Stopwatch.StartNew();
             RefreshUiCache();
@@ -3763,7 +3766,7 @@ namespace SoulLink.Controls
                 await Dispatcher.InvokeAsync(() => AttachManualRelayAsync(account, relay)).Task.Unwrap().ConfigureAwait(false);
                 return;
             }
-            bool Authorized() => !_disposed && InjectEnabled && ManualAgentMode.Enabled && UsesLocalSession(account) &&
+            bool Authorized() => !_disposed && InjectEnabled && ManualAgentMode.Enabled && CanDeliverLocalAgent(account) &&
                 ReferenceEquals(Account ?? _boundAccount, account) && relay.DeliveryMode == AgentDeliveryMode.Manual &&
                 ReferenceEquals(RelayClient.FindLiveForAccount(account, relay.SessionId, out _), relay);
             if (!Authorized() || ReferenceEquals(Input?.Relay, relay)) return;
@@ -3848,7 +3851,7 @@ namespace SoulLink.Controls
                 var minimum = brokerBacked ? AgentSync.RequiredAgentVersion : AgentSync.ScheduledAgentMinimum;
                 if (_disposed || account == null
                     || account.Id != retired.AccountId || sessionId != retired.SessionId
-                    || !UsesLocalSession(account) || ManualAgentMode.Enabled || !AccountScope.IsAllowed(account, App.Config)
+                    || !CanDeliverLocalAgent(account) || ManualAgentMode.Enabled || !AccountScope.IsAllowed(account, App.Config)
                     || brokerBacked != App.Config.Settings.UseBrokerChannel
                     || !retired.RetiredAgentHasExited()
                     || WtsSessionQuery.ReadIdentity(sessionId)?.LogonTime != retired.AgentSessionLogon

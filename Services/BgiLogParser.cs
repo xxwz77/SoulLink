@@ -27,6 +27,11 @@ namespace SoulLink.Services
     internal readonly record struct BgiGroupEvent(int Position, BgiGroupEventKind Kind,
         string Name, int ScriptCount, string Result);
 
+    internal readonly record struct BgiPickEvent(int Position, string Kind, string Item)
+    {
+        internal bool IsPicked => Kind == "picked";
+    }
+
     internal enum BgiCharacterEventKind { Death, Revival }
 
     internal enum BgiRouteEvidenceKind
@@ -140,6 +145,8 @@ namespace SoulLink.Services
             return true;
         }
         internal const string Investigation = "调查";
+        internal const string NoInteraction = "不交互";
+        internal const string NoPickTarget = "无有效结果";
         internal const string UnconfirmedTeleportRetry = "路线日志未确认传送重试结果";
         internal const string HotkeyInterruption = "停止快捷键中断";
         internal const string TeaBagInterruption = "茶包助手中断";
@@ -323,8 +330,30 @@ namespace SoulLink.Services
             return true;
         }
 
-        internal static readonly Regex Pick = new(
-            @"交互或拾取\s*[:：]\s*""(?<item>[^""]+)""", RegexOptions.Compiled);
+        private static readonly Regex PickEvent = new(
+            """
+            交互或拾取\s*[:：]\s*(?:["“](?<item>[^"”]+)["”]|(?<item>不交互|无有效结果))(?<skip>\s*[,，;；:：。]?\s*不交互(?=$|[\s,，。;；!！]))?|识别到\s*["“](?<recognized>[^"”]+)["”]\s*[,，;；。]\s*不交互|(?<missing>无有效结果)\s*[,，;；。]\s*不交互
+            """, RegexOptions.Compiled);
+
+        internal static IReadOnlyList<BgiPickEvent> ReadPickEvents(string line)
+        {
+            var match = PickEvent.Match(line);
+            if (!match.Success) return Array.Empty<BgiPickEvent>();
+            var events = new List<BgiPickEvent>(1);
+            for (; match.Success; match = match.NextMatch())
+            {
+                string item = match.Groups["item"].Value.Trim();
+                if (item == NoPickTarget || match.Groups["missing"].Success)
+                    events.Add(new(match.Index, "no_target", NoPickTarget));
+                else if (match.Groups["recognized"].Success)
+                    events.Add(new(match.Index, "skipped", match.Groups["recognized"].Value.Trim()));
+                else if (item == NoInteraction || match.Groups["skip"].Success)
+                    events.Add(new(match.Index, "skipped", item));
+                else if (item.Length > 0)
+                    events.Add(new(match.Index, "picked", item));
+            }
+            return events;
+        }
         internal static readonly Regex Exp = new(
             @"(?<!JS 通知关闭，消息被拦截:\s*)(?:狗粮路线获取狗粮经验\s*[:：]\s*(?<v1>\d+)|[\u4e00-\u9fa5]{1,6}可获得(?<v2>\d+)经验)",
             RegexOptions.Compiled);
@@ -375,7 +404,7 @@ namespace SoulLink.Services
         internal const string CatMentionFeedbackKind = "cat_mention";
         internal const string CatMentionText = "喵";
         internal const string SkipInteractionFeedbackKind = "skip_interaction";
-        internal const string SkipInteractionText = "无有效结果";
+        internal const string SkipInteractionText = NoPickTarget;
         internal const string TeaBagErrorFeedbackKind = "teabag_error";
         internal const string TeaBagVersionMarker = "lcb";
 
@@ -556,7 +585,7 @@ namespace SoulLink.Services
 
         private const string Timestamp = @"\[(?<date>\d{4}-\d{2}-\d{2}[ T])?(?<time>\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?)\]";
         internal static readonly Regex LineTimestamp = new(
-            "^" + Timestamp + @"\s*(?:\[(?<level>[A-Za-z]{3,5})\])?", RegexOptions.Compiled);
+            "^" + Timestamp + @"\s*(?:\[(?<level>[A-Za-z]{3,5}|(?i:warning|verbose|critical|information))\])?", RegexOptions.Compiled);
 
         private static readonly string[] TaskDetailAnchors =
         ["开始执行地图追踪任务", "选用配队", "开始执行JS脚本", "锄地一条龙任务启动", "配对界面切换角色任务启动",
@@ -631,7 +660,8 @@ namespace SoulLink.Services
     {
         private BgiLogBatchLine[]? _lines;
         private List<BgiGroupEvent>? _groupEvents;
-        private MatchCollection? _pickMatches, _expMatches, _moraMatches;
+        private MatchCollection? _expMatches, _moraMatches;
+        private IReadOnlyList<BgiPickEvent>? _pickEvents;
         private readonly DateTime _previousTimestamp;
         private readonly BgiLogParser.Stream _stream;
 
@@ -653,7 +683,7 @@ namespace SoulLink.Services
         internal bool? TeaBagVersion { get; }
         internal TimeSpan? SourceUtcOffset { get; }
         internal BgiLogBatchLine[] Lines => _lines ??= SplitLines();
-        internal MatchCollection PickMatches => _pickMatches ??= BgiLogParser.Pick.Matches(Text);
+        internal IReadOnlyList<BgiPickEvent> PickEvents => _pickEvents ??= ReadPickEvents();
         internal MatchCollection ExpMatches => _expMatches ??= BgiLogParser.Exp.Matches(Text);
         internal MatchCollection MoraMatches => _moraMatches ??= BgiLogParser.Mora.Matches(Text);
         internal IReadOnlyList<BgiGroupEvent> GroupEvents => _groupEvents ??= ReadGroupEvents();
@@ -706,19 +736,29 @@ namespace SoulLink.Services
                 if (line.GroupEvent is BgiGroupEvent groupEvent) events.Add(groupEvent);
             return events;
         }
+
+        private List<BgiPickEvent> ReadPickEvents()
+        {
+            var events = new List<BgiPickEvent>();
+            foreach (ref var line in Lines.AsSpan())
+                foreach (var pick in line.PickEvents)
+                    events.Add(pick with { Position = line.Start + pick.Position });
+            return events;
+        }
     }
 
     internal struct BgiLogBatchLine(int start, string raw)
     {
         private string? _text;
-        private Match? _timestamp, _pick;
+        private Match? _timestamp;
+        private IReadOnlyList<BgiPickEvent>? _pickEvents;
 
         internal int Start { get; } = start;
         internal string Raw { get; } = raw;
         internal string Text => _text ??= Raw.TrimEnd('\r');
         internal string OriginalText => Raw.Length - Text.Length <= 1 ? Text : Raw[..^1];
         internal Match Timestamp => _timestamp ??= Raw.StartsWith('[') ? BgiLogParser.LineTimestamp.Match(Text) : Match.Empty;
-        internal Match Pick => _pick ??= BgiLogParser.Pick.Match(Text);
+        internal IReadOnlyList<BgiPickEvent> PickEvents => _pickEvents ??= BgiLogParser.ReadPickEvents(Text);
         internal BgiLogIssues Issues { get; set; }
         internal BgiGroupEvent? GroupEvent { get; set; }
         internal BgiCoopRoster? CoopRoster { get; set; }

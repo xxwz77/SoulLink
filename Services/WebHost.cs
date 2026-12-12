@@ -15,8 +15,8 @@ namespace SoulLink.Services;
 internal static class WebHost
 {
     private static readonly object State = new();
-    private static readonly Version ManagedHelperVersion = new(1, 0, 17);
-    private static readonly Version RelayOnlyHelperVersion = new(1, 0, 18);
+    // Older helpers can serve task files without asking the host whether the module is active.
+    private static readonly Version ManagedHelperVersion = new(1, 0, 21);
     private static Process? _proc;
     private static Channel<ManagedWebAuthentication>? _authenticationUpdates;
     private static ManagedWebAuthentication? _authentication;
@@ -299,7 +299,7 @@ internal static class WebHost
         if (!File.Exists(exe)) throw new FileNotFoundException("网页服务程序缺失，请使用完整安装包");
         var info = FileVersionInfo.GetVersionInfo(exe);
         if (new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart) <
-            (relayOnly ? RelayOnlyHelperVersion : ManagedHelperVersion))
+            ManagedHelperVersion)
             throw new InvalidOperationException("网页服务程序版本过低，请使用完整安装包更新");
         var start = new ProcessStartInfo(exe)
         {

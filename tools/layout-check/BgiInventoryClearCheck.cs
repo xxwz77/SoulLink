@@ -66,6 +66,10 @@ try
     File.WriteAllText(Path.Combine(ProfileFolder(reboundRoot, profile), sourceName), Scan(today.AddDays(-1), 900));
 
     var initial = await BgiDataCenter.GetInventoryAsync(account, profile, null);
+    var profiles = await BgiDataCenter.GetInventoryProfilesAsync(account);
+    Check(profiles.Select(p => p.Id).SequenceEqual(initial.Profiles.Select(p => p.Id)) &&
+          profiles.Single(p => p.Id == profile).HasRecords && profiles.Single(p => p.Id == otherProfile).HasRecords,
+          "档案摘要应复用当前记录索引及显示顺序");
     Check(initial.Records.Count == 2 && initial.ClearToken is { Length: 64 }, "历史源未导入");
     await BgiDataCenter.SetInventoryRetentionAsync(account, profile, "7d", confirmed: true);
     await BgiDataCenter.SetInventoryFollowAsync(account, category, item, followed: true);
@@ -89,6 +93,9 @@ try
     BgiPathResolver.Bind(account, originalRoot);
 
     await BgiDataCenter.ClearInventoryScansAsync(request.User, request.Profile, request.Token, request.Confirmed);
+    var clearedProfiles = await BgiDataCenter.GetInventoryProfilesAsync(account);
+    Check(!clearedProfiles.Any(p => p.Id == profile && p.HasRecords) &&
+          clearedProfiles.Single(p => p.Id == otherProfile).HasRecords, "清理后的档案摘要不可跨角色、不可显示历史数据");
     await CheckCleared();
     Check(File.ReadAllText(source) == oldScan && File.ReadAllText(archive) == originalArchive, "原始扫描或备份被改动");
     Check(await ReadCount(account, otherProfile) == 700 && await ReadCount(otherAccount, profile) == 800,

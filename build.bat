@@ -18,7 +18,7 @@ if errorlevel 1 (
 )
 
 echo [1/2] 编译 Release 版本...
-dotnet build -c Release --nologo
+dotnet build -c Release -p:SoulLinkDesktopFlavor=Dev --nologo
 if errorlevel 1 goto :fail
 
 echo.
@@ -63,7 +63,7 @@ if exist "!STAGE!" rmdir /s /q "!STAGE!"
 
 rem ★ 注意：框架依赖发布不能同时开压缩（会报 NETSDK1176），所以没有 EnableCompressionInSingleFile。
 rem ★ 多目标 TFM 后必须显式 -f 指定要发布的框架（WGC 需要版本化 TFM 的 WinRT 投影）。
-dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -f net11.0-windows10.0.26100.0 -o "!STAGE!" --nologo
+dotnet publish -c Release -r win-x64 --self-contained false -p:SoulLinkDesktopFlavor=Dev -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -f net11.0-windows10.0.26100.0 -o "!STAGE!" --nologo
 if errorlevel 1 goto :fail
 
 rem 运行时检测脚本随包发出，用户双击 exe 前先跑它

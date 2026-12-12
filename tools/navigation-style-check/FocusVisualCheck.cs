@@ -55,12 +55,12 @@ internal static class FocusVisualCheck
 
     private static void VerifyRepo(Window window, PluginRepositoryPage repository)
     {
-        var refresh = Find<Button>(repository, "RefreshButton");
+        var autoUpdate = Find<CheckBox>(repository, "AutoUpdateButton");
         var firstTab = Find<Button>(repository, "SoulLinkTab");
-        var secondTab = Find<Button>(repository, "OfficialTab");
+        var secondTab = Find<Button>(repository, "ClientTab");
         var cards = Find<ScrollViewer>(repository, "RepositoryCards");
         Require(!cards.Focusable && !cards.IsTabStop, "Module cards cannot take focus away from their buttons.");
-        Require(refresh.Focus(), "The module repository takes keyboard focus.");
+        Require(autoUpdate.Focus(), "The module repository takes keyboard focus.");
         SendKey(window, 0x09);
         Require(firstTab.IsKeyboardFocused, "Tab reaches the first module category.");
         var ring = RequireCue(firstTab);
@@ -75,8 +75,45 @@ internal static class FocusVisualCheck
         Click(secondTab);
         Require(secondTab.IsKeyboardFocused, "Click retains the category's keyboard focus for subsequent navigation.");
         Require(VisibleCue(secondTab) == null, "Click hides the cue even when the same button keeps focus.");
+        SendKey(window, 0x11); // Ctrl alone must not revive a mouse-hidden adorner.
+        Require(!KeyboardFocusPresentation.Current.FromKeyboard && VisibleCue(secondTab) == null,
+            "Modifier keys cannot bring back a dismissed focus border.");
+        VerifyClientCards(window, repository, secondTab, cards);
         Click(cards);
         Require(VisibleCue(cards) == null && !cards.IsKeyboardFocused, "Clicking empty repository space never outlines the scroller.");
+    }
+
+    private static void VerifyClientCards(Window window, PluginRepositoryPage repository, Button tab, ScrollViewer cards)
+    {
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        typeof(PluginRepositoryPage).GetMethod("OnPageActivated", flags)!.Invoke(repository, null);
+        try
+        {
+            tab.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Pump();
+            var clientButtons = Visuals(cards).OfType<Button>().Where(b => b.IsVisible && b.IsEnabled && b.IsTabStop).ToArray();
+            var summaries = clientButtons.Where(b => b.Name is "CoopClientSummary" or "RemoteClientDetails" or "MobileClientSummary").ToArray();
+            Require(summaries.Length == 4, "Client cards expose four accessible summaries.");
+            foreach (var summary in summaries)
+            {
+                Require(summary.Focus(), "Client details can receive keyboard focus.");
+                SendKey(window, 0x0d);
+                var details = (TextBlock)((Panel)summary.Parent).Children[1];
+                Require(details.IsVisible, "Enter opens the client details.");
+                SendKey(window, 0x09);
+                var download = clientButtons[Array.IndexOf(clientButtons, summary) + 1];
+                Require(download.IsKeyboardFocused && download.Name.StartsWith("Download"), "Tab leads from details to download.");
+                RequireCue(download);
+                SendShiftTab(window);
+                Require(summary.IsKeyboardFocused, "Shift+Tab returns to the client summary.");
+                RequireCue(summary);
+                Click(summary);
+                summary.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Pump();
+                Require(!details.IsVisible && VisibleCue(summary) == null, "A mouse click hides the cue and closes the client details.");
+            }
+        }
+        finally { typeof(PluginRepositoryPage).GetMethod("OnPageDeactivated", flags)!.Invoke(repository, null); }
     }
 
     private static void VerifyControls(Application app, Window window)
@@ -114,6 +151,10 @@ internal static class FocusVisualCheck
         Require(Equals(RequireCue(text).BorderBrush, Brushes.Navy), "The cue tracks the actual theme brush.");
         Click(text);
         Require(text.IsKeyboardFocused && VisibleCue(text) == null, "A mouse-focused field retains the caret without an extra border.");
+        SendKey(window, 0x41);
+        SendKey(window, 0x25); // Left within text moves the caret, not keyboard focus.
+        Require(!KeyboardFocusPresentation.Current.FromKeyboard && VisibleCue(text) == null,
+            "Typing into a clicked field leaves its focus border hidden.");
 
         SendKey(window, 0x09);
         Require(password.IsKeyboardFocused, "Tab reaches the password field.");
@@ -167,7 +208,15 @@ internal static class FocusVisualCheck
 
     private static void VerifyDialog(Window owner)
     {
-        var dialog = new AppDialog("Focus test", "Keyboard verification", confirmation: true) { Owner = owner, ShowInTaskbar = false };
+        VerifyDialogFrame(owner, new AppDialog("Focus test", "Keyboard verification", confirmation: true));
+        VerifyDialogFrame(owner, new LogoffConfirmWindow("Test", "example", 1));
+        VerifyDialogFrame(owner, new RdpAddressWindow(new SoulLink.Models.Account { UserName = "example" }));
+    }
+
+    private static void VerifyDialogFrame(Window owner, Window dialog)
+    {
+        dialog.Owner = owner;
+        dialog.ShowInTaskbar = false;
         dialog.WindowStartupLocation = WindowStartupLocation.Manual;
         dialog.Left = -10000;
         dialog.Top = -10000;
@@ -175,6 +224,10 @@ internal static class FocusVisualCheck
         {
             dialog.Show();
             Pump();
+            Require(dialog.AllowsTransparency && dialog.Background is SolidColorBrush { Color.A: 0 }
+                && ((Border)dialog.FindName("DialogFrame")).Clip is RectangleGeometry { RadiusX: > 0 },
+                "The rounded dialog must not expose an opaque rectangular window behind its frame.");
+            if (dialog is not AppDialog) return;
             var cancel = (Button)dialog.FindName("CancelButton");
             var ok = (Button)dialog.FindName("OkButton");
             Require(cancel.IsKeyboardFocused, "The confirmation dialog initially focuses Cancel.");

@@ -15,20 +15,16 @@
         <Style x:Key="DesktopNavButton" TargetType="Button">
             <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
             <Setter Property="Background" Value="Transparent" />
-            <Setter Property="Height" Value="43" />
-            <Setter Property="Margin" Value="0,0,5,4" />
+            <Setter Property="Height" Value="37" />
+            <Setter Property="Margin" Value="3,0,3,2" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="Plate" CornerRadius="0,7,7,0" Background="{TemplateBinding Background}">
-                            <Grid>
-                                <Border x:Name="Marker" Width="5" Visibility="Collapsed" HorizontalAlignment="Left"
-                                        CornerRadius="0,3,3,0" Background="{DynamicResource DesktopAccent}" />
-                                <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                                  VerticalAlignment="Center" />
-                            </Grid>
+                        <Border x:Name="Plate" CornerRadius="11" Background="{TemplateBinding Background}">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="Center" />
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
@@ -36,13 +32,44 @@
                             </Trigger>
                             <Trigger Property="Selector.IsSelected" Value="True">
                                 <Setter TargetName="Plate" Property="Background" Value="{DynamicResource DesktopSelection}" />
-                                <Setter TargetName="Marker" Property="Visibility" Value="Visible" />
+                                <Setter Property="Foreground" Value="{DynamicResource DesktopAccent}" />
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
         </Style>
+
+        <Style x:Key="ShellNavIcon" TargetType="Path">
+            <Setter Property="Width" Value="17" />
+            <Setter Property="Height" Value="17" />
+            <Setter Property="Stretch" Value="Uniform" />
+            <Setter Property="Stroke" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+            <Setter Property="StrokeThickness" Value="1.5" />
+            <Setter Property="StrokeLineJoin" Value="Round" />
+            <Setter Property="StrokeStartLineCap" Value="Round" />
+            <Setter Property="StrokeEndLineCap" Value="Round" />
+            <Setter Property="HorizontalAlignment" Value="Center" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="IsHitTestVisible" Value="False" />
+        </Style>
+
+        <Style x:Key="ShellTitleIcon" TargetType="Path" BasedOn="{StaticResource ShellNavIcon}">
+            <Setter Property="Width" Value="13" />
+            <Setter Property="Height" Value="13" />
+            <Setter Property="StrokeThickness" Value="1.15" />
+        </Style>
+
+        <Style x:Key="ShellWindowButton" TargetType="Button" BasedOn="{StaticResource WindowButton}">
+            <Setter Property="Width" Value="32" />
+            <Setter Property="Height" Value="29" />
+        </Style>
+
+        <Geometry x:Key="ShellModuleIcon">M 3,3 H 10 V 10 H 3 Z M 3,14 H 10 V 21 H 3 Z M 14,14 H 21 V 21 H 14 Z M 17.5,2 L 22,6.5 17.5,11 13,6.5 Z</Geometry>
+        <Geometry x:Key="ShellMenuIcon">M 3,6 H 17 M 3,11 H 17 M 3,16 H 17</Geometry>
+        <Geometry x:Key="ShellMenuCollapseIcon">M 4,4 H 17 V 18 H 4 Z M 8,4 V 18 M 13,8 L 10.5,11 13,14</Geometry>
+        <Geometry x:Key="ShellMaximizeIcon">M 4,4 H 16 V 16 H 4 Z</Geometry>
+        <Geometry x:Key="ShellRestoreIcon">M 7,4 H 17 V 14 M 3,8 H 13 V 18 H 3 Z</Geometry>
 
         <Storyboard x:Key="FadeIn">
             <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.45">
@@ -58,96 +85,52 @@
     </WindowChrome.WindowChrome>
 
     <!-- 外层容器。圆角由 DWM 负责，这里只铺底色，不再画边框（避免和内部玻璃层叠出两道框） -->
-    <Grid x:Name="RootLayer" Margin="0">
+    <Grid x:Name="RootLayer" Margin="0" PreviewMouseLeftButtonDown="RootLayer_PreviewMouseLeftButtonDown">
         <Border x:Name="Shell" CornerRadius="0" Background="{DynamicResource WindowBackground}" BorderThickness="0">
             <Grid>
+                <Grid ClipToBounds="True" IsHitTestVisible="False">
+                    <ctl:DesktopArtwork x:Name="Backdrop" Region="Base" />
+                    <!-- Cache just the blurred still. Neither the page mask nor the moving highlights
+                         belong in the cache, so navigation does not re-blur a full window. -->
+                    <Grid x:Name="FrostedArtwork" Visibility="Collapsed" IsHitTestVisible="False">
+                        <Grid>
+                            <Grid.CacheMode><BitmapCache RenderAtScale="0.75" /></Grid.CacheMode>
+                            <Rectangle x:Name="FrostSource">
+                                <Rectangle.Fill>
+                                    <VisualBrush Visual="{Binding ElementName=Backdrop}" Stretch="Fill" AutoLayoutContent="False" />
+                                </Rectangle.Fill>
+                            </Rectangle>
+                        </Grid>
+                    </Grid>
+                    <ctl:DesktopMotionLayer x:Name="BackdropMotion" IsHitTestVisible="False" />
+                    <Border Background="{DynamicResource DesktopBackdropWash}" />
+                    <Rectangle x:Name="GlassRelief" IsHitTestVisible="False" />
+                    <ctl:GlassResponse x:Name="GlassResponseLayer" IsHitTestVisible="False" />
+                </Grid>
                 <!-- ★ 不再画内层边框：它的 Margin 会形成一圈矩形，和 DWM 的弧形边不一致，
                      看起来就是「圆角窗口里套了个方框」。圆角完全交给 DWM。 -->
 
                 <!-- ★ 顶部留 10px：DWM 圆角半径约 8px，内容顶到边缘会把角盖成方形 -->
                 <!-- ChromeGrid / TitleRow：RDP 全屏时由 SetChromeFullscreen 收纳为零 -->
                 <Grid x:Name="ChromeGrid">
-                    <Grid.RowDefinitions>
-                        <RowDefinition x:Name="TitleRow" Height="49" />
-                        <RowDefinition Height="*" />
-                    </Grid.RowDefinitions>
-
-                    <!-- ═══ 标题栏 ═══ -->
-                    <Grid Grid.Row="0" Background="{DynamicResource DesktopChrome}" MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
+                    <Grid x:Name="SideNavHost">
+                        <Grid.RowDefinitions>
+                            <RowDefinition x:Name="TitleRow" Height="38" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition x:Name="NavColumn" Width="166" />
                             <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
 
-                        <Border Grid.ColumnSpan="3" Height="1" VerticalAlignment="Bottom" Background="{DynamicResource StrokeSoft}" />
-                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="19,0,0,0"
-                                    WindowChrome.IsHitTestVisibleInChrome="True">
-                            <Grid Width="28" Height="26">
-                                <Ellipse Width="16" Height="16" Stroke="{DynamicResource DesktopAccent}" StrokeThickness="2.2"
-                                         HorizontalAlignment="Left" />
-                                <Ellipse Width="16" Height="16" Stroke="{DynamicResource DesktopAccent}" StrokeThickness="2.2"
-                                         HorizontalAlignment="Right" />
-                            </Grid>
-                            <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="SoulLink" FontSize="19" FontWeight="Bold" Foreground="{DynamicResource TextPrimary}" />
-                                    <!-- ★ 挂机验证版标识：只有非默认身份才显示。
-                                         没有它时两个窗口标题都是 SoulLink，分不清哪个在挂机
-                                         （实测用户会点到错误的窗口操作）。 -->
-                                    <Border x:Name="IdentityBadge" Visibility="Collapsed"
-                                            CornerRadius="5" Padding="6,1" Margin="7,0,0,0"
-                                            VerticalAlignment="Center"
-                                            Background="Transparent" BorderBrush="{DynamicResource DesktopAccent}" BorderThickness="1">
-                                        <TextBlock x:Name="IdentityBadgeText" Text="挂机版" FontSize="9.5"
-                                                   Foreground="{DynamicResource DesktopAccent}" />
-                                    </Border>
-                                    <Border x:Name="ExperimentalBadge" Visibility="Collapsed" CornerRadius="5" Padding="6,1"
-                                            VerticalAlignment="Center" Margin="7,0,0,0"
-                                            BorderBrush="{DynamicResource DesktopAccent}" BorderThickness="1">
-                                        <TextBlock Text="Experimental" FontSize="10" Foreground="{DynamicResource DesktopAccent}" />
-                                    </Border>
-                                </StackPanel>
-                                <!-- 版本号：点击检查更新；有新版时变琥珀色并显示红点 -->
-                                <!-- ★ 用 Button 而不是 StackPanel+MouseLeftButtonUp：
-                                     本窗口是自定义标题栏（WindowChrome），标题栏区域默认
-                                     只用于拖动窗口，鼠标事件到不了普通 WPF 元素 ——
-                                     即使加 WindowChrome.IsHitTestVisibleInChrome 也不可靠
-                                     （它不向下传递给嵌套的子元素，实测点击仍无反应）。
-                                     Button 自带命中测试并会阻止拖动，最稳。 -->
-                                <StackPanel Orientation="Horizontal">
-                                    <Button x:Name="VersionButton" Click="VersionText_Click"
-                                            Cursor="Hand" ToolTip="点击检查更新"
-                                            WindowChrome.IsHitTestVisibleInChrome="True"
-                                            Background="Transparent" BorderThickness="0" Padding="0"
-                                            HorizontalAlignment="Left" VerticalAlignment="Center"
-                                            HorizontalContentAlignment="Left">
-                                        <Button.Template>
-                                            <ControlTemplate TargetType="Button">
-                                                <ContentPresenter />
-                                            </ControlTemplate>
-                                        </Button.Template>
-                                        <StackPanel Orientation="Horizontal">
-                                            <Ellipse x:Name="UpdateDot" Width="6" Height="6" Margin="0,0,4,0"
-                                                     VerticalAlignment="Center" Visibility="Collapsed"
-                                                     Fill="{DynamicResource AmberBrush}" />
-                                            <TextBlock x:Name="VersionText" FontSize="10.5"
-                                                       Foreground="{DynamicResource TextMuted}" />
-                                            <!-- ★ 3.2.3：光靠版本号变琥珀色 + 一个小圆点，用户看不出是什么意思
-                                                 （实测反馈："有更新的时候应该是有文字告诉别人有新版本"）。
-                                                 这里直接写出文字，并显示目标版本号。 -->
-                                            <TextBlock x:Name="UpdateHintText" Margin="6,0,0,0" FontSize="10"
-                                                       VerticalAlignment="Center" Visibility="Collapsed"
-                                                       Foreground="{DynamicResource AmberBrush}"
-                                                       Text="有新版本" />
-                                        </StackPanel>
-                                    </Button>
-                                </StackPanel>
-                            </StackPanel>
+                        <Grid Grid.Column="1" Background="Transparent" ClipToBounds="True"
+                              MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
+                            <Grid HorizontalAlignment="Right" Margin="0,3,11,1"
+                                  WindowChrome.IsHitTestVisibleInChrome="True">
+                                <Border x:Name="ShellTitleWash" CornerRadius="13" IsHitTestVisible="False" />
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="4,0,2,0">
                             <StackPanel x:Name="RemoteTitleAccount" Orientation="Horizontal" Visibility="Collapsed"
-                                        VerticalAlignment="Center" Margin="16,0,0,0">
-                                <Border Width="1" Height="19" Background="{DynamicResource StrokeSoft}"
-                                        VerticalAlignment="Center" Margin="0,0,11,0" />
+                                        VerticalAlignment="Center" Margin="4,0,7,0">
                                 <TextBlock x:Name="RemoteTitleUsername" MaxWidth="132" TextTrimming="CharacterEllipsis"
                                            Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"
                                            FontSize="12" FontWeight="SemiBold" />
@@ -158,10 +141,6 @@
                                                Foreground="{DynamicResource TextMuted}" />
                                 </Border>
                             </StackPanel>
-                        </StackPanel>
-
-                        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"
-                                    WindowChrome.IsHitTestVisibleInChrome="True">
                             <Button Padding="10,3" Margin="0,0,5,0" Background="Transparent" BorderBrush="Transparent"
                                     Style="{StaticResource GhostButton}" x:Name="EngineBadge" Click="EngineBadge_Click"
                                     AutomationProperties.Name="打开跨会话投送设置">
@@ -172,239 +151,274 @@
                                                Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" />
                                 </StackPanel>
                             </Button>
-                            <Button x:Name="BtnCollapseNav" Style="{StaticResource WindowButton}"
-                                    Width="34" Margin="0,0,6,0" Click="BtnToggleNav_Click"
-                                    ToolTip="收起 / 展开侧栏 · 右键设置悬停展开">
+                            <Button x:Name="BtnCollapseNav" Style="{StaticResource ShellWindowButton}"
+                                    Margin="0,0,5,0" Click="BtnToggleNav_Click" AutomationProperties.Name="收起或展开侧栏"
+                                    ToolTip="切换侧栏宽度 · 右键恢复自动">
                                 <Button.ContextMenu>
                                     <ContextMenu>
-                                        <MenuItem x:Name="AutoHideNavCheck" Header="鼠标悬停展开" IsCheckable="True"
-                                                  Checked="AutoHideNav_Changed" Unchecked="AutoHideNav_Changed" />
+                                        <MenuItem Header="跟随窗口宽度" Click="ResetSidebarLayout_Click" />
                                     </ContextMenu>
                                 </Button.ContextMenu>
-                                <TextBlock x:Name="HamburgerGlyph" Text="&#xE700;" FontFamily="Segoe MDL2 Assets" FontSize="11" />
+                                <Path x:Name="HamburgerGlyph" Style="{StaticResource ShellTitleIcon}" Data="{StaticResource ShellMenuIcon}" />
                             </Button>
-                            <Button x:Name="BtnMin" Style="{StaticResource WindowButton}" Click="BtnMin_Click" ToolTip="最小化">
-                                <TextBlock Text="&#xE921;" FontFamily="Segoe MDL2 Assets" FontSize="11" />
+                            <Button x:Name="BtnMin" Style="{StaticResource ShellWindowButton}" Click="BtnMin_Click" ToolTip="最小化" AutomationProperties.Name="最小化">
+                                <Path Style="{StaticResource ShellTitleIcon}" Data="M 4,10 H 16" Width="12" Height="1.5" />
                             </Button>
-                            <Button x:Name="BtnMax" Style="{StaticResource WindowButton}" Click="BtnMax_Click" ToolTip="最大化">
-                                <TextBlock Text="&#xE922;" FontFamily="Segoe MDL2 Assets" FontSize="11" />
+                            <Button x:Name="BtnMax" Style="{StaticResource ShellWindowButton}" Click="BtnMax_Click" ToolTip="最大化">
+                                <Path x:Name="WindowMaxGlyph" Style="{StaticResource ShellTitleIcon}" Data="{StaticResource ShellMaximizeIcon}" />
                             </Button>
-                            <Button x:Name="BtnClose" Style="{StaticResource WindowButton}" Click="BtnClose_Click" ToolTip="关闭">
-                                <TextBlock Text="&#xE8BB;" FontFamily="Segoe MDL2 Assets" FontSize="11" />
+                            <Button x:Name="BtnClose" Style="{StaticResource ShellWindowButton}" Click="BtnClose_Click" ToolTip="关闭" AutomationProperties.Name="关闭">
+                                <Path Style="{StaticResource ShellTitleIcon}" Data="M 4,4 L 16,16 M 16,4 L 4,16" />
                             </Button>
-                        </StackPanel>
-                    </Grid>
+                                </StackPanel>
+                            </Grid>
+                        </Grid>
 
-                    <!-- ═══ 主体 ═══ -->
-                    <ctl:DesktopArtwork Grid.Row="1" x:Name="Backdrop" Region="Base" />
-                    <Grid Grid.Row="1" x:Name="SideNavHost">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition x:Name="NavColumn" Width="210" />
-                            <ColumnDefinition Width="*" />
-                        </Grid.ColumnDefinitions>
-
-                        <Border Grid.Column="0" Grid.ColumnSpan="2" x:Name="NavRail" Panel.ZIndex="99"
-                                HorizontalAlignment="Left" Width="210" Background="{DynamicResource NavBackground}"
-                                BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="0,0,1,0"
-                                ClipToBounds="True" MouseEnter="NavRail_MouseEnter" MouseLeave="NavRail_MouseLeave">
+                        <Border Grid.Column="0" Grid.ColumnSpan="2" Grid.RowSpan="2" x:Name="NavRail" Panel.ZIndex="99"
+                                HorizontalAlignment="Left" Width="166" Background="Transparent"
+                                ClipToBounds="True">
+                            <Border x:Name="NavRailSurface" Margin="8,8,3,8" Padding="0,6,0,4"
+                                    CornerRadius="17" BorderThickness="1"
+                                    Background="{DynamicResource NavBackground}"
+                                    BorderBrush="{DynamicResource DesktopGlassEdge}">
                             <Grid>
                                 <Grid.RowDefinitions>
+                                    <RowDefinition Height="47" />
                                     <RowDefinition Height="*" />
-                                    <RowDefinition Height="48" />
-                                    <RowDefinition Height="48" />
-                                    <RowDefinition Height="54" />
+                                    <RowDefinition Height="Auto" />
                                 </Grid.RowDefinitions>
-                                <ctl:DesktopArtwork Region="Sidebar" Height="300" VerticalAlignment="Bottom" />
-                                <ScrollViewer Focusable="False" IsTabStop="False" VerticalScrollBarVisibility="Auto"
+                                <Grid Margin="4,1,4,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="35" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Image Source="/Assets/soullink.ico" Width="28" Height="28" HorizontalAlignment="Center"
+                                           VerticalAlignment="Center" RenderOptions.BitmapScalingMode="HighQuality" />
+                                    <TextBlock x:Name="NavBrandName" Grid.Column="1" Text="SoulLink" FontSize="18" FontWeight="SemiBold"
+                                               Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center" Margin="4,0,0,0" />
+                                </Grid>
+                                <ScrollViewer Grid.Row="1" Focusable="False" IsTabStop="False" VerticalScrollBarVisibility="Auto"
                                               HorizontalScrollBarVisibility="Disabled">
-                                <StackPanel x:Name="RailIcons" VerticalAlignment="Top" Margin="0,15,0,0">
-                                <Button x:Name="NavOverview" Tag="overview" ToolTip="概览" Style="{StaticResource DesktopNavButton}"
+                                <StackPanel x:Name="RailIcons" VerticalAlignment="Top" Margin="0,2,0,0">
+                                <Button x:Name="NavOverview" Tag="overview" ToolTip="概览" AutomationProperties.Name="概览" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="36" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="&#xE80F;" FontFamily="Segoe MDL2 Assets" FontSize="19"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <Path Style="{StaticResource ShellNavIcon}" Data="M 3,3 H 10 V 12 H 3 Z M 14,3 H 21 V 8 H 14 Z M 14,12 H 21 V 21 H 14 Z M 3,16 H 10 V 21 H 3 Z" />
                                         <TextBlock x:Name="NavTextOverview" Grid.Column="1" Text="概览"
-                                                   VerticalAlignment="Center" FontSize="15" />
+                                                   VerticalAlignment="Center" FontSize="14" />
                                     </Grid>
                                 </Button>
-                                <Button x:Name="NavDataCenter" Tag="datacenter" ToolTip="数据中心" Style="{StaticResource DesktopNavButton}"
+                                <Button x:Name="NavDataCenter" Tag="datacenter" ToolTip="数据中心" AutomationProperties.Name="数据中心" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="36" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="&#xE1D3;" FontFamily="Segoe MDL2 Assets" FontSize="19"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <Path Style="{StaticResource ShellNavIcon}" Data="M 4,6 C 4,1 20,1 20,6 C 20,11 4,11 4,6 Z M 4,6 V 18 C 4,23 20,23 20,18 V 6 M 4,12 C 4,17 20,17 20,12" />
                                         <TextBlock x:Name="NavTextDataCenter" Grid.Column="1" Text="数据中心"
-                                                   VerticalAlignment="Center" FontSize="15" />
+                                                   VerticalAlignment="Center" FontSize="14" />
                                     </Grid>
                                 </Button>
-                                <Button x:Name="NavConsole" Tag="console" ToolTip="远程控制" Style="{StaticResource DesktopNavButton}"
+                                <Button x:Name="NavConsole" Tag="console" ToolTip="远程控制" AutomationProperties.Name="远程控制" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="36" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="&#xE7F4;" FontFamily="Segoe MDL2 Assets" FontSize="19"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <Path Style="{StaticResource ShellNavIcon}" Data="M 3,4 H 21 V 16 H 3 Z M 8,20 H 16 M 12,16 V 20 M 10,7 L 15,10 10,13 Z" />
                                         <TextBlock x:Name="NavTextConsole" Grid.Column="1" Text="远程控制"
-                                                   VerticalAlignment="Center" FontSize="15" />
+                                                   VerticalAlignment="Center" FontSize="14" />
                                     </Grid>
                                 </Button>
-                                <Button x:Name="NavRemote" Tag="remote" ToolTip="账号与会话" Style="{StaticResource DesktopNavButton}"
+                                <Button x:Name="NavRdpSettings" Tag="rdp-settings" ToolTip="RDP 设置"
+                                        AutomationProperties.Name="RDP 设置" Style="{StaticResource DesktopNavButton}" Click="RailIcon_Click">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="36" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Path Style="{StaticResource ShellNavIcon}" Data="M 3,6 H 21 M 3,12 H 21 M 3,18 H 21 M 8,4 V 8 M 16,10 V 14 M 10,16 V 20" />
+                                        <TextBlock x:Name="NavTextRdpSettings" Grid.Column="1" Text="RDP 设置"
+                                                   VerticalAlignment="Center" FontSize="14" />
+                                    </Grid>
+                                </Button>
+
+                                <Button x:Name="NavRemote" Tag="remote" ToolTip="账号与会话" AutomationProperties.Name="账号与会话" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="36" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="&#xE77B;" FontFamily="Segoe MDL2 Assets" FontSize="19"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <Path Style="{StaticResource ShellNavIcon}" Data="M 9,11 A 4,4 0 1 0 9,3 A 4,4 0 1 0 9,11 Z M 2,21 V 18 A 4,4 0 0 1 6,14 H 12 A 4,4 0 0 1 16,18 V 21 M 17,3.5 C 22,4 22,10 17,11 M 19,14 C 22,14.6 23,16.6 23,18 V 21" />
                                         <TextBlock x:Name="NavTextRemote" Grid.Column="1" Text="账号与会话"
-                                                   VerticalAlignment="Center" FontSize="15" />
+                                                   VerticalAlignment="Center" FontSize="14" />
                                     </Grid>
                                 </Button>
-                                <Button x:Name="NavUpdate" Tag="update" ToolTip="更新" Style="{StaticResource DesktopNavButton}"
+                                <Border Height="1" Margin="12,7,12,7" Background="{DynamicResource StrokeSoft}" />
+                                <Button x:Name="NavUpdate" Tag="update" ToolTip="更新" AutomationProperties.Name="更新" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="36" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="19"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <Path Style="{StaticResource ShellNavIcon}" Data="M 12,3 V 15 M 7,10 L 12,15 17,10 M 3,15 V 20 A 1,1 0 0 0 4,21 H 20 A 1,1 0 0 0 21,20 V 15" />
                                         <TextBlock x:Name="NavTextUpdate" Grid.Column="1" Text="更新"
-                                                   VerticalAlignment="Center" FontSize="15" />
+                                                   VerticalAlignment="Center" FontSize="14" />
                                     </Grid>
                                 </Button>
-                                <Button x:Name="NavProcs" Tag="procs" ToolTip="会话瘦身" Style="{StaticResource DesktopNavButton}"
+                                <Button x:Name="NavProcs" Tag="procs" ToolTip="会话瘦身" AutomationProperties.Name="会话瘦身" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="36" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="&#xEA99;" FontFamily="Segoe MDL2 Assets" FontSize="19"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <Path Style="{StaticResource ShellNavIcon}" Data="M 20.2,3.8 A 5.8,5.8 0 0 0 12,3.8 L 4,11.8 V 20 H 12.2 L 20.2,12 A 5.8,5.8 0 0 0 20.2,3.8 Z M 17,7 L 2,22 M 8,16 H 16" />
                                         <TextBlock x:Name="NavTextProcs" Grid.Column="1" Text="会话瘦身"
-                                                   VerticalAlignment="Center" FontSize="15" />
+                                                   VerticalAlignment="Center" FontSize="14" />
                                     </Grid>
                                 </Button>
-                                <Button x:Name="NavSessions" Tag="sessions" ToolTip="联机大厅" Style="{StaticResource DesktopNavButton}"
+                                <Button x:Name="NavSessions" Tag="sessions" ToolTip="联机大厅" AutomationProperties.Name="联机大厅" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="36" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="&#xE716;" FontFamily="Segoe MDL2 Assets" FontSize="19"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <Path Style="{StaticResource ShellNavIcon}" Data="M 21,10 A 9,9 0 0 0 9,3.4 M 3,12 A 9,9 0 0 0 15,20.6 M 14,12 A 2,2 0 1 0 10,12 A 2,2 0 1 0 14,12 Z M 6,6 A 2,2 0 1 0 2,6 A 2,2 0 1 0 6,6 Z M 22,18 A 2,2 0 1 0 18,18 A 2,2 0 1 0 22,18 Z" />
                                         <TextBlock x:Name="NavTextSessions" Grid.Column="1" Text="联机大厅"
-                                                   VerticalAlignment="Center" FontSize="15" />
+                                                   VerticalAlignment="Center" FontSize="14" />
                                     </Grid>
                                 </Button>
-                                <Button x:Name="NavMiyoushe" Tag="miyoushe" ToolTip="米游社" Visibility="Collapsed" Style="{StaticResource DesktopNavButton}"
+                                <Button x:Name="NavMiyoushe" Tag="miyoushe" ToolTip="米游社" AutomationProperties.Name="米游社" Visibility="Collapsed" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="36" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <ctl:MiyousheBrandMark Width="22" Height="22"
-                                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <Path Style="{StaticResource ShellNavIcon}"
+                                              Data="M 7,7 H 17 C 20,7 21,10 22,14 L 23,18 C 23.5,20 21,21 19.5,19.5 L 16,16 H 8 L 4.5,19.5 C 3,21 .5,20 1,18 L 2,14 C 3,10 4,7 7,7 Z M 8,9 V 15 M 5,12 H 11 M 15,12 H 15.2 M 19,11 H 19.2" />
                                         <TextBlock x:Name="NavTextMiyoushe" Grid.Column="1" Text="米游社"
-                                                   VerticalAlignment="Center" FontSize="15" />
+                                                   VerticalAlignment="Center" FontSize="14" />
                                     </Grid>
                                 </Button>
-                                <Button x:Name="NavMessages" Tag="messages" ToolTip="消息通知" Visibility="Collapsed" Style="{StaticResource DesktopNavButton}"
+                                <Button x:Name="NavMessages" Tag="messages" ToolTip="消息通知" AutomationProperties.Name="消息通知" Visibility="Collapsed" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="36" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="&#xE715;" FontFamily="Segoe MDL2 Assets" FontSize="19"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <Path Style="{StaticResource ShellNavIcon}" Data="M 18,8 A 6,6 0 0 0 6,8 C 6,15 3,15 3,17 H 21 C 21,15 18,15 18,8 Z M 10,21 A 2.4,2.4 0 0 0 14,21" />
                                         <TextBlock x:Name="NavTextMessages" Grid.Column="1" Text="消息通知"
-                                                   VerticalAlignment="Center" FontSize="15" />
+                                                   VerticalAlignment="Center" FontSize="14" />
                                     </Grid>
                                 </Button>
-                                <Button x:Name="NavCli" Tag="cli" ToolTip="命令行" Style="{StaticResource DesktopNavButton}"
+                                <Button x:Name="NavCli" Tag="cli" ToolTip="命令行" AutomationProperties.Name="命令行" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="36" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="&#xE756;" FontFamily="Segoe MDL2 Assets" FontSize="19"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <Path Style="{StaticResource ShellNavIcon}" Data="M 4,5 L 10,11 4,17 M 12,18 H 20" />
                                         <TextBlock x:Name="NavTextCli" Grid.Column="1" Text="命令行"
-                                                   VerticalAlignment="Center" FontSize="15" />
+                                                   VerticalAlignment="Center" FontSize="14" />
                                     </Grid>
                                 </Button>
                                 </StackPanel>
                                 </ScrollViewer>
-                                <Button x:Name="NavPluginRepository" Grid.Row="1" Tag="plugins" ToolTip="模块仓库"
+                                <StackPanel Grid.Row="2">
+                                <StackPanel x:Name="RailFooter">
+                                <Border Height="1" Margin="12,7,12,7" Background="{DynamicResource StrokeSoft}" />
+                                <Button x:Name="NavPluginRepository" Tag="plugins" ToolTip="模块仓库"
                                         AutomationProperties.Name="模块仓库" Style="{StaticResource DesktopNavButton}"
-                                        Click="RailIcon_Click" Margin="0">
+                                        Click="RailIcon_Click">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="36" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="&#xE74C;" FontFamily="Segoe MDL2 Assets" FontSize="19"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <Path Style="{StaticResource ShellNavIcon}" Data="{StaticResource ShellModuleIcon}" />
                                         <TextBlock x:Name="NavTextPluginRepository" Grid.Column="1" Text="模块仓库"
-                                                   VerticalAlignment="Center" FontSize="15" />
+                                                   VerticalAlignment="Center" FontSize="14" />
                                     </Grid>
                                 </Button>
-                                <Button x:Name="NavFeedback" Grid.Row="2" Tag="feedback" ToolTip="异常反馈"
+                                <Button x:Name="NavFeedback" Tag="feedback" ToolTip="异常反馈"
                                         AutomationProperties.Name="异常反馈" Style="{StaticResource DesktopNavButton}"
-                                        Click="RailIcon_Click" Margin="0">
+                                        Click="RailIcon_Click">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="36" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="&#xE939;" FontFamily="Segoe MDL2 Assets" FontSize="19"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <Path Style="{StaticResource ShellNavIcon}" Data="M 21,11.5 A 9,9 0 0 1 7.3,19.2 L 3,21 4.4,16.8 A 9,9 0 1 1 21,11.5 Z M 12,7.5 V 12 M 12,15 L 12,15.2" />
                                         <TextBlock x:Name="NavTextFeedback" Grid.Column="1" Text="异常反馈"
-                                                   VerticalAlignment="Center" FontSize="15" />
+                                                   VerticalAlignment="Center" FontSize="14" />
                                     </Grid>
                                 </Button>
-                                <Border Grid.Row="3" BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="0,1,0,0" />
-                                <Button x:Name="NavSettings" Tag="settings" ToolTip="设置" Style="{StaticResource DesktopNavButton}"
-                                        Click="RailIcon_Click" Grid.Row="3" Margin="0">
+                                <Button x:Name="NavSettings" Tag="settings" ToolTip="设置" AutomationProperties.Name="设置" Style="{StaticResource DesktopNavButton}"
+                                        Click="RailIcon_Click">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="36" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="&#xE713;" FontFamily="Segoe MDL2 Assets" FontSize="19"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <Path Style="{StaticResource ShellNavIcon}" Data="M 9,3 H 15 L 15.7,6 18.4,7.6 21,6.8 23,10.4 21,12.4 21,15.5 23,17.5 21,21 18.4,20.1 15.7,21.7 15,24 H 9 L 8.3,21.7 5.6,20.1 3,21 1,17.5 3,15.5 3,12.4 1,10.4 3,6.8 5.6,7.6 8.3,6 Z M 12,17.5 A 3.5,3.5 0 1 0 12,10.5 A 3.5,3.5 0 1 0 12,17.5 Z" />
                                         <TextBlock x:Name="NavTextSettings" Grid.Column="1" Text="设置"
-                                                   VerticalAlignment="Center" FontSize="15" />
+                                                   VerticalAlignment="Center" FontSize="14" />
                                     </Grid>
                                 </Button>
+                                </StackPanel>
+                                <StackPanel Margin="3,5,3,2">
+                                    <Border Height="1" Margin="9,0,9,4" Background="{DynamicResource StrokeSoft}" />
+                                    <Button x:Name="VersionButton" Style="{StaticResource DesktopLink}" Click="VersionText_Click"
+                                            ToolTip="点击检查更新" AutomationProperties.Name="版本和更新"
+                                            HorizontalContentAlignment="Center" Padding="2,4" MinHeight="27">
+                                        <DockPanel>
+                                            <Ellipse x:Name="UpdateDot" Width="5" Height="5" Margin="0,0,4,0"
+                                                     VerticalAlignment="Center" Visibility="Collapsed" Fill="{DynamicResource AmberBrush}" />
+                                            <Path x:Name="NavCompactVersionIcon" Style="{StaticResource ShellNavIcon}"
+                                                  Width="13" Height="13" Data="M 3,11 A 8.5,8.5 0 1 1 5.5,18 M 3,5 V 11 H 9"
+                                                  Visibility="Collapsed" />
+                                            <StackPanel x:Name="NavVersionDetails">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <Border x:Name="IdentityBadge" Visibility="Collapsed" Margin="0,0,6,0">
+                                                        <TextBlock x:Name="IdentityBadgeText" Text="挂机版" FontSize="10.5"
+                                                                   Foreground="{DynamicResource TextSecondary}" />
+                                                    </Border>
+                                                    <TextBlock x:Name="VersionText" FontSize="10.5" Foreground="{DynamicResource TextMuted}" />
+                                                    <TextBlock x:Name="UpdateHintText" Margin="5,0,0,0" FontSize="9.5" Visibility="Collapsed"
+                                                               Foreground="{DynamicResource AmberBrush}" Text="有新版本" />
+                                                </StackPanel>
+                                                <Border x:Name="ExperimentalBadge" Visibility="Collapsed" Margin="0,3,0,0">
+                                                    <TextBlock Text="Experimental" FontSize="9" Foreground="{DynamicResource DesktopAccent}" />
+                                                </Border>
+                                            </StackPanel>
+                                        </DockPanel>
+                                    </Button>
+                                </StackPanel>
+                                </StackPanel>
                                 <TextBlock x:Name="SelfSessionText" Visibility="Collapsed" />
                                 <TextBlock x:Name="SelfUserText" Visibility="Collapsed" />
                             </Grid>
+                            </Border>
                         </Border>
 
-                        <!-- 展开时 NavRail 会移入 OwnedOverlayWindow（见 MainWindow.xaml.cs）。
-                             它属于主窗口、非 Topmost、不抢焦点，可覆盖 RDP 的 HWND 空域；
-                             收起时 NavRail 放回 NavHomeHost，页面宽度始终不变。 -->
-                        <Grid x:Name="NavHomeHost" Grid.Column="0" HorizontalAlignment="Left"
+                        <Grid x:Name="NavHomeHost" Grid.Column="0" Grid.RowSpan="2" HorizontalAlignment="Left"
                               Width="56" Height="0" IsHitTestVisible="False" />
 
                         <!-- 右侧页面容器 -->
-                        <Grid Grid.Column="1" x:Name="PageHost" Margin="20,0,20,15">
+                        <Grid Grid.Column="1" Grid.Row="1" x:Name="PageHost" Margin="15,0,15,15">
                             <Grid x:Name="PageOverview">
                                 <vm:OverviewPage x:Name="OverviewView" />
                             </Grid>
@@ -414,6 +428,76 @@
                             <Grid x:Name="PageConsole" Visibility="Collapsed">
                                 <vm:ConsolePage x:Name="ConsoleView" />
                             </Grid>
+                            <DockPanel x:Name="PageRdpSettings" Visibility="Collapsed">
+                                <DockPanel DockPanel.Dock="Top" Height="48">
+                                    <Button DockPanel.Dock="Right" Content="返回远程控制" Style="{StaticResource DesktopLink}"
+                                            VerticalAlignment="Center" Click="ReturnToConsole_Click" />
+                                    <TextBlock Text="RDP 设置" Foreground="{DynamicResource TextPrimary}" FontSize="22" FontWeight="Bold" VerticalAlignment="Center" />
+                                </DockPanel>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="188" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid Margin="0,0,12,0">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="*" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+                                        <UniformGrid Columns="2" Margin="0,0,0,8">
+                                            <Button Content="新增用户" Style="{StaticResource PrimaryButton}" Padding="7,8"
+                                                    Margin="0,0,3,0" Click="AddRdpUser_Click" />
+                                            <Button Content="导入用户" Style="{StaticResource GhostButton}" Padding="7,8"
+                                                    Margin="3,0,0,0" Click="ImportRdpUsers_Click" />
+                                        </UniformGrid>
+                                        <ListBox x:Name="RdpSettingsUsers" Grid.Row="1" Style="{StaticResource ModuleListBox}"
+                                                 KeyboardNavigation.TabNavigation="Continue"
+                                                 AutomationProperties.Name="RDP 用户列表"
+                                                 SelectionChanged="RdpSettingsUsers_SelectionChanged">
+                                            <ListBox.ItemContainerStyle>
+                                                <Style TargetType="ListBoxItem" BasedOn="{StaticResource NavItem}">
+                                                    <Setter Property="AutomationProperties.Name" Value="{Binding Name}" />
+                                                    <Setter Property="ToolTip" Value="{Binding Name}" />
+                                                </Style>
+                                            </ListBox.ItemContainerStyle>
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="29" />
+                                                            <ColumnDefinition Width="*" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <CheckBox Width="24" Height="24" HorizontalAlignment="Left"
+                                                                  IsChecked="{Binding IsChecked, Mode=OneWay}"
+                                                                  AutomationProperties.Name="{Binding SelectionName}" ToolTip="{Binding SelectionName}"
+                                                                  Checked="RdpSettingsUserCheck_Changed" Unchecked="RdpSettingsUserCheck_Changed">
+                                                            <CheckBox.Style>
+                                                                <Style TargetType="CheckBox" BasedOn="{StaticResource GlassCheckBox}">
+                                                                    <Style.Triggers>
+                                                                        <DataTrigger Binding="{Binding AccountId}" Value="{x:Null}">
+                                                                            <Setter Property="Visibility" Value="Collapsed" />
+                                                                        </DataTrigger>
+                                                                    </Style.Triggers>
+                                                                </Style>
+                                                            </CheckBox.Style>
+                                                        </CheckBox>
+                                                        <TextBlock Grid.Column="1" Text="{Binding Name}" TextTrimming="CharacterEllipsis"
+                                                                   VerticalAlignment="Center" />
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+                                        <Button x:Name="BtnOpenRdpSettingsSelected" Grid.Row="2" Style="{StaticResource PrimaryButton}"
+                                                Margin="0,8,0,0" Padding="7,8" Visibility="Collapsed"
+                                                Click="OpenRdpSettingsSelected_Click" />
+                                    </Grid>
+                                    <Grid Grid.Column="1">
+                                        <ContentControl x:Name="RdpSettingsHost" Focusable="False" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+                                        <ContentControl x:Name="RdpAccountHost" Focusable="False" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" Visibility="Collapsed" />
+                                    </Grid>
+                                </Grid>
+                            </DockPanel>
                             <Grid x:Name="PageDataCenter" Visibility="Collapsed" />
                             <DockPanel x:Name="PageSessionTrustRoot" Visibility="Collapsed">
                                 <Button x:Name="BackFromSessionTrust" DockPanel.Dock="Top" HorizontalAlignment="Right"
@@ -477,6 +561,7 @@
                 <Grid Margin="8" Background="Transparent" IsHitTestVisible="False" />
             </Grid>
         </Border>
+        <ctl:DesktopClickEffects x:Name="ClickEffects" Panel.ZIndex="110" />
     </Grid>
 </Window>
 

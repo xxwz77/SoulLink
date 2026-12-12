@@ -92,9 +92,7 @@ public static partial class BgiUpdater
 
         if (resume)
         {
-            if (ExperimentalModule.Active is not { } module)
-                throw new InvalidOperationException("Experimental 已停用，请重新确认更新后操作。");
-            try { task = await module.CaptureAsync(target, process.Id, started, log, ct).ConfigureAwait(false); }
+            try { task = await CaptureUpdateTaskAsync(target, process.Id, started, log, ct).ConfigureAwait(false); }
             catch (Exception ex) when (BgiProcessProbe.IsProcessReadError(ex) && BgiProcessProbe.HasExited(process))
             {
                 RequireTarget();
@@ -212,11 +210,6 @@ public static partial class BgiUpdater
         CancellationToken ct)
     {
         string prefix = "│ [" + task.Target.User + "] ";
-        if (!task.Specified && !ExperimentalModule.Enabled)
-        {
-            log(prefix + "Experimental 已停用，跳过恢复原任务。");
-            return false;
-        }
         string action = task.Specified ? "启动指定的" : "恢复";
         SystemLauncher.Result result;
         try

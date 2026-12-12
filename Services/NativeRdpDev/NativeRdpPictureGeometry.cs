@@ -41,10 +41,12 @@ internal static class NativeRdpPictureGeometry
         return outline;
     }
 
-    internal static Int32Rect VisibleScreenPixels(FrameworkElement picture)
+    internal static Int32Rect VisibleScreenPixels(FrameworkElement picture) =>
+        ScreenPixels(picture, VisibleBounds(picture, picture, new Rect(picture.RenderSize)));
+
+    internal static Int32Rect ScreenPixels(FrameworkElement picture, Rect visible)
     {
-        var visible = VisibleBounds(picture, picture, new Rect(picture.RenderSize));
-        if (visible.IsEmpty) return Int32Rect.Empty;
+        if (visible.IsEmpty || visible.Width <= 0 || visible.Height <= 0) return Int32Rect.Empty;
         try
         {
             var topLeft = picture.PointToScreen(visible.TopLeft);

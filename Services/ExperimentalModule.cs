@@ -3,10 +3,10 @@ using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using SoulLink.Models;
 
 namespace SoulLink.Services;
 
+// Retained for loading previously signed Experimental modules.
 internal interface IExperimentalBgi
 {
     Task<BgiUpdater.UpdateTask?> CaptureAsync(BgiEditorRuntime.Target target, int processId, long started,
@@ -16,27 +16,13 @@ internal interface IExperimentalBgi
 internal static class ExperimentalModule
 {
     internal const string Id = "experimental";
-    internal static IExperimentalBgi? Active => DesktopPlugins.GetActive(Id) as IExperimentalBgi;
-    internal static bool Enabled => Active != null;
+    internal static bool Enabled => DesktopPlugins.GetActive(Id) is not (null or CommunityDesktopModule);
 
     internal const string FreeRdpId = "freerdp";
-    private static IExperimentalRdpRender? ActiveFreeRdp =>
+    internal static IExperimentalRdpRender? RenderFeature =>
         DesktopPlugins.GetActive(FreeRdpId) is IExperimentalRdpRender { HasRenderClient: true } render ? render : null;
 
-    internal static IExperimentalRdpRender? RenderFeature => Enabled ? ActiveFreeRdp : null;
-
-    internal static string FreeRdpUnavailableReason => (Enabled, ActiveFreeRdp != null) switch
-    {
-        (true, _) => "请在「模块仓库」安装并启用 FreeRDP。",
-        (false, true) => "FreeRDP 已启用。请在「模块仓库」启用 Experimental。",
-        _ => "请在「模块仓库」启用 Experimental，并安装和启用 FreeRDP。"
-    };
-
-    internal static BgiAfterUpdateAction EffectiveAction(AppSettings settings, string user, string exe)
-    {
-        var action = settings.GetBgiUpdateAction(user, exe);
-        return action.Mode == BgiAfterUpdateMode.ResumeOriginal && !Enabled ? new() : action;
-    }
+    internal static string FreeRdpUnavailableReason => "请在「模块仓库」安装并启用 FreeRDP。";
 }
 
 internal static partial class RemoteLink

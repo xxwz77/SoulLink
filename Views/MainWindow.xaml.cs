@@ -55,28 +55,49 @@ namespace SoulLink.Views
         private ISoulLinkDesktopPlugin? _localRouteModule;
         private bool _localRouteActive;
         private bool _showLocalRoutes = true;
-        private bool _closingToTray;
+        private bool _allowCloseForExit;
         private bool _initialized;
         private bool _suppressNav;
         private AutomationScheduler? _automationScheduler;
         private LegacyAutomationProfileWindow? _legacyProfileEditor;
         private SoulLink.Services.OwnedOverlayWindow? _navOverlayWindow;
         private bool _navDockedInOverlay;
-        private DispatcherTimer? _navAnimationSync;
-
-        /// <summary>浮层上一次同步过的尺寸。用于判定"动画已停"，停掉 16ms 定时器。</summary>
-        private double _navLastSyncedWidth = -1;
-        private double _navLastSyncedHeight = -1;
-        private DateTime _navRailExpandStartedAt;
-        private bool _navOverlayHidePending;
-        private int _navTransitionVersion;
         private bool _navStartupLayout = true;
+        private bool _navCollapsed;
+        private bool? _manualNavCollapsed;
+        private bool _rdpNavigationOpen;
+        private bool _refreshingRdpSettingsUsers;
+        private const double NavCompactWidth = 56;
+        private const double NavExpandedWidth = 166;
+        private const double NavCompactBreakpoint = 1120;
 
         public MainWindow()
         {
             InitializeComponent();
+            Backdrop.AttachMotion(BackdropMotion);
+            PageHost.SizeChanged += (_, _) => QueueGlassClip();
+            PageHost.AddHandler(Expander.ExpandedEvent, new RoutedEventHandler((_, _) => QueueGlassClip()), true);
+            PageHost.AddHandler(Expander.CollapsedEvent, new RoutedEventHandler((_, _) => QueueGlassClip()), true);
+            PageHost.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(OnGlassScrollChanged), true);
+            PageHost.AddHandler(System.Windows.Controls.Primitives.Selector.SelectionChangedEvent, new SelectionChangedEventHandler((_, e) =>
+            {
+                if (e.OriginalSource is TabControl { IsVisible: true, SelectedContent: UIElement content })
+                    RevealSection(content);
+            }), true);
+            Loaded += (_, _) => RefreshGlassAppearance();
+            PreviewMouseMove += (_, e) =>
+            {
+                if (AllowGlassMotion && IsActive)
+                {
+                    Backdrop.WakeMotion();
+                    GlassResponseLayer.Follow(e.GetPosition(GlassResponseLayer));
+                }
+            };
+            PreviewMouseLeftButtonUp += (_, _) => GlassResponseLayer.Release();
+            Deactivated += (_, _) => GlassResponseLayer.Clear();
             InitializeSidebarSubmenus();
             ApplyMainPageCardTheme();
+            UpdateNavSurfaceShape(collapsed: false);
 
             // ── ★ 必须是非分层窗口 ──
             // 实测：AllowsTransparency=True 的分层窗口里，RDP ActiveX 控件能连上、
@@ -87,6 +108,9 @@ namespace SoulLink.Views
             _pages["overview"] = PageOverview;
             _pages["launch"] = PageLaunch;
             _pages["console"] = PageConsole;
+            _pages["rdp-settings"] = PageRdpSettings;
+            RdpSettingsHost.Content = ConsoleView.DetachGeneralSettingsForSidebar();
+            RdpAccountHost.Content = ConsoleView.DetachAccountEditor();
             _pages["update"] = PageUpdate;
             _pages["routeupdate"] = PageRouteUpdate;
             _pages[BgiJsPageKey] = BgiJsRepositoryHost;
@@ -105,6 +129,7 @@ namespace SoulLink.Views
                 DesktopPlugins.Changed -= RefreshOpenSidebarSubmenu;
                 CloseSidebarSubmenu();
                 ModuleLayoutSettings.Changed -= RefreshModuleNavigation;
+                ConfigStore.ConfigurationChanged -= OnRdpSettingsConfigurationChanged;
                 if (PageMiyoushe.Children.Count != 0) MiyousheModuleView.OnPageDeactivated();
                 if (PageMessages.Children.Count != 0) MessageCenterView.SetActive(false);
                 DetachTrustModule();
@@ -187,6 +212,14 @@ namespace SoulLink.Views
             // ★ 最小化到托盘走的是 Hide()，它**不触发 StateChanged**，
             //   必须单独监听 IsVisibleChanged，否则"隐藏后还在重绘"的 bug 又回来了。
             IsVisibleChanged += (_, __) => SyncUiVisible();
+            Activated += (_, _) => SyncSelectedDisplay();
+            Deactivated += (_, _) => SyncSelectedDisplay();
+            Closed += (_, _) =>
+            {
+                _displaySync?.Abort();
+                SetSelectedDisplay(DesktopDisplay.Hidden);
+                _displayReady = false;
+            };
 
             SelfSessionText.Text = "Session " + SessionService.CurrentSessionId;
             SelfUserText.Text = SessionService.CurrentUser;
@@ -206,7 +239,12 @@ namespace SoulLink.Views
             // （原来的在线会话页已被 LobbyPage 取代）
             ConsoleView.MainWindowRef = this;
             Closed += (_, _) => ConsoleView.OnMainWindowClosed();
-            ConsoleView.ViewPage.IsVisibleChanged += (_, e) => Backdrop.SetRemoteViewVisible((bool)e.NewValue);
+            ConsoleView.ViewPage.IsVisibleChanged += (_, e) =>
+            {
+                Backdrop.SetRemoteViewVisible((bool)e.NewValue);
+                Dispatcher.InvokeAsync(RefreshResponsiveNavigation, DispatcherPriority.Loaded);
+            };
+            SideNavHost.SizeChanged += (_, _) => RefreshResponsiveNavigation();
             Backdrop.SetRemoteViewVisible(ConsoleView.ViewPage.IsVisible);
             ConsoleView.AddRequested += () => NavigateTo("sessions");
 
@@ -231,21 +269,9 @@ namespace SoulLink.Views
                 try { Dispatcher.BeginInvoke(new Action(UpdateBorderColor)); } catch { }
             };
 
-            // 恢复上次的侧栏偏好
-            try
-            {
-                _autoHide = state.NavAutoHide;
-                AutoHideNavCheck.IsChecked = _autoHide;
-                _navCollapsed = _autoHide || state.NavCollapsed;
-                _navTextVisible = !_navCollapsed;
-                NavRail.Width = _navCollapsed ? 56 : 210;
-                NavColumn.Width = new GridLength(NavRail.Width);
-                ApplyNavTextVisibility();
-                UpdateRailHighlight();
-            }
-            catch { }
-
             _navStartupLayout = false;
+            RefreshResponsiveNavigation();
+            UpdateRailHighlight();
             _automationScheduler = new AutomationScheduler();
             _initialized = true;
 
@@ -312,19 +338,12 @@ namespace SoulLink.Views
         private GridLength _fsNavWidth;
         private Thickness _fsPageMargin;
         private Visibility _fsNavRailVisibility;
-        private bool _fsNavWasCollapsed;
         private bool _chromeFullscreen;
 
         /// <summary>是否处于全屏 chrome 收纳状态。</summary>
         public bool IsChromeFullscreen => _chromeFullscreen;
 
-        /// <summary>
-        /// 收纳 / 还原主窗口 chrome，让中控台画面铺满整个窗口。
-        ///
-        /// ★ 侧栏若正展开在浮层里，先按「收起」处理：全屏下没有任何入口能再
-        ///   展开它，而挂在浮层里的 NavRail 是独立 HWND，不受 WPF Visibility
-        ///   管，会一直浮在画面上方。退出全屏后侧栏保持收起态（用户重新展开即可）。
-        /// </summary>
+        /// <summary>全屏时收纳窗口标题和侧栏，退出时恢复响应式布局。</summary>
         public void SetChromeFullscreen(bool on)
         {
             if (on)
@@ -338,10 +357,9 @@ namespace SoulLink.Views
                 _fsNavWidth = NavColumn.Width;
                 _fsPageMargin = PageHost.Margin;
                 _fsNavRailVisibility = NavRail.Visibility;
-                _fsNavWasCollapsed = _navCollapsed;
-
-                if (!_navCollapsed || _navDockedInOverlay)
-                    SetNavCollapsed(true, "进入全屏", animateTransition: false);
+                _rdpNavigationOpen = false;
+                CloseSidebarSubmenu();
+                RestoreNavRail();
 
                 ChromeGrid.Margin = new Thickness(0);
                 TitleRow.Height = new GridLength(0);
@@ -360,7 +378,7 @@ namespace SoulLink.Views
                 NavColumn.Width = _fsNavWidth;
                 NavRail.Visibility = _fsNavRailVisibility;
 
-                if (!_fsNavWasCollapsed) SetNavCollapsed(false, "退出全屏", animateTransition: false);
+                RefreshResponsiveNavigation();
             }
         }
 
@@ -427,8 +445,8 @@ namespace SoulLink.Views
             CloseSidebarSubmenu();
             InputTrace.Write("MAIN_DEACT", "主窗口失活 IsVisible=" + IsVisible
                 + " state=" + WindowState + " 调用方=" + InputTrace.Caller(3));
+            CloseRdpNavigation();
             _navOverlayWindow?.HideForOwnerState();
-            if (_autoHide) SetNavCollapsed(true, "主窗口失活");
             // 不再随焦点切换修改 DWM 边框属性。
         }
 
@@ -978,41 +996,27 @@ namespace SoulLink.Views
             try { sb?.Begin(this); } catch { }
         }
 
-        // ── 侧栏折叠 ─────────────────────────────────────────────────────────
-
-        /// <summary>侧栏是否启用「鼠标悬停展开」。</summary>
-        private bool _autoHide = true;
-
-        /// <summary>侧栏浮层当前是否展开。</summary>
-        private bool _navCollapsed = true;
-
-        /// <summary>悬停 2 秒后才展开的定时器。</summary>
-        private System.Windows.Threading.DispatcherTimer? _hoverTimer;
-
-        /// <summary>离开后延迟收起的定时器。</summary>
-        private System.Windows.Threading.DispatcherTimer? _hideTimer;
-
-        // ── 侧栏 ─────────────────────────────────────────────────────────────
-
-        private void AutoHideNav_Changed(object sender, RoutedEventArgs e)
-        {
-            if (!_initialized) return;
-            _autoHide = AutoHideNavCheck.IsChecked;
-            SetNavCollapsed(_autoHide, "切换悬停展开");
-            SaveNavPref();
-        }
+        private bool IsRdpViewportVisible => _activePage == "console";
 
         private void BtnToggleNav_Click(object sender, RoutedEventArgs e)
         {
-            SetNavCollapsed(!_navCollapsed, "手动切换");
-            SaveNavPref();
+            if (IsRdpViewportVisible) _rdpNavigationOpen = !_rdpNavigationOpen;
+            else _manualNavCollapsed = !_navCollapsed;
+            RefreshResponsiveNavigation();
+        }
+
+        private void ResetSidebarLayout_Click(object sender, RoutedEventArgs e)
+        {
+            _manualNavCollapsed = null;
+            _rdpNavigationOpen = false;
+            RefreshResponsiveNavigation();
         }
 
         private void RailIcon_Click(object sender, RoutedEventArgs e)
         {
             if (sender is not Button { Tag: string tag }) return;
             NavigateTo(tag);
-            if (_autoHide) SetNavCollapsed(true, "点图标切页");
+            CloseRdpNavigation();
         }
 
         private void UpdateTab_Click(object sender, RoutedEventArgs e)
@@ -1020,124 +1024,53 @@ namespace SoulLink.Views
             if (sender is Button { Tag: string tag }) NavigateTo(tag);
         }
 
-        /// <summary>
-        /// 鼠标进入图标栏：**悬停 2 秒才展开**，避免鼠标划过就弹出来。
-        /// 图标本身可以直接点击，不需要等。
-        /// </summary>
-        private void NavRail_MouseEnter(object sender, MouseEventArgs e)
+        private void RefreshResponsiveNavigation()
         {
-            if (!_autoHide || !_navCollapsed) return;
-            CancelHideTimer();
-            CancelHoverTimer();
+            if (_navStartupLayout || _chromeFullscreen) return;
+            bool rdp = IsRdpViewportVisible;
+            if (!rdp) _rdpNavigationOpen = false;
+            bool useOverlay = rdp && _rdpNavigationOpen;
+            double width = SideNavHost.ActualWidth > 0 ? SideNavHost.ActualWidth : Width;
+            bool compact = rdp ? !useOverlay : (_manualNavCollapsed ?? width < NavCompactBreakpoint);
+            double railWidth = compact ? NavCompactWidth : NavExpandedWidth;
+            double columnWidth = rdp ? 0 : railWidth;
+            NavRail.Visibility = !rdp || useOverlay ? Visibility.Visible : Visibility.Collapsed;
+            PageHost.Margin = rdp ? new Thickness(0) : new Thickness(15,0,15,15);
 
-            _hoverTimer = new System.Windows.Threading.DispatcherTimer
+            if (_navCollapsed != compact || _navDockedInOverlay != useOverlay)
             {
-                Interval = TimeSpan.FromMilliseconds(1200)
-            };
-            _hoverTimer.Tick += (_, __) =>
+                CloseSidebarSubmenu();
+                if (useOverlay) EnsureNavOverlayWindow();
+                else RestoreNavRail();
+                _navCollapsed = compact;
+                ApplyNavTextVisibility(compact);
+                UpdateNavSurfaceShape(compact);
+            }
+
+            if (NavRail.Width != railWidth) NavRail.Width = railWidth;
+            if (NavColumn.Width.Value != columnWidth) NavColumn.Width = new GridLength(columnWidth);
+            if (useOverlay)
             {
-                CancelHoverTimer();
-                if (!_autoHide) return;
-                if (!NavRail.IsMouseOver) return;
-                SetNavCollapsed(false, "悬停 2 秒");
-            };
-            _hoverTimer.Start();
+                NavHomeHost.Height = SideNavHost.ActualHeight;
+                _navOverlayWindow?.ShowOverlay(railWidth, SideNavHost.ActualHeight);
+            }
         }
 
-        private void NavRail_MouseLeave(object sender, MouseEventArgs e)
+        private void CloseRdpNavigation()
         {
-            CancelHoverTimer();
-            if (!_autoHide) return;
-            StartHideTimer();
-        }
-
-        private void NavPanel_MouseEnter(object sender, MouseEventArgs e)
-        {
-            CancelHideTimer();
-        }
-
-        private void NavPanel_MouseLeave(object sender, MouseEventArgs e)
-        {
-            if (!_autoHide) return;
-            StartHideTimer();
-        }
-
-        private void StartHideTimer()
-        {
-            CancelHideTimer();
-            _hideTimer = new System.Windows.Threading.DispatcherTimer
-            {
-                Interval = TimeSpan.FromMilliseconds(320)
-            };
-            _hideTimer.Tick += (_, __) =>
-            {
-                CancelHideTimer();
-                if (!_autoHide) return;
-                if (NavRail.IsMouseOver || SidebarSubmenuInUse) return;
-                SetNavCollapsed(true, "鼠标离开");
-            };
-            _hideTimer.Start();
-        }
-
-        private void CancelHideTimer()
-        {
-            var t = _hideTimer; _hideTimer = null;
-            if (t != null) { try { t.Stop(); } catch { } }
-        }
-
-        private void CancelHoverTimer()
-        {
-            var t = _hoverTimer; _hoverTimer = null;
-            if (t != null) { try { t.Stop(); } catch { } }
-        }
-
-        /// <summary>
-        /// 展开 / 收起侧栏。展开时使用归主窗口所有的独立 HWND 浮层，
-        /// 收起时把同一个 NavRail 放回主窗口，不复制导航按钮或业务逻辑。
-        /// </summary>
-        /// <summary>
-        /// 当前页面是否含 HWND 空域（RDP 的 WindowsFormsHost）。
-        ///
-        /// ★ 只有中控台页才有。其余页面是纯 WPF，NavRail 留在主窗口里就能正常盖住内容，
-        ///   根本不需要独立 HWND 浮层。
-        ///
-        /// ★ 为什么必须区分：用户实测「从别的菜单页切过来也会晃动，以左上角为原点缩放了一下」。
-        ///   根因就是无论在哪一页，点导航都会触发侧栏悬停展开，
-        ///   而展开会把 NavRail 从主窗口摘下、塞进一个 owned 独立 HWND
-        ///   （OwnedOverlayWindow，见其注释：WPF ZIndex 盖不住 HWND 子窗口）。
-        ///   主窗口本身是 AllowsTransparency=True 的分层窗口，
-        ///   再挂一个带 alpha 的 owned 窗口会让 DWM 重算整块重定向表面，
-        ///   右侧内容就整体跳一下 —— 看起来就是「按左上角缩了一下」。
-        ///
-        ///   2.11.0 没有这套浮层侧栏，所以没有这个现象。
-        /// </summary>
-        private bool PageNeedsOverlayNav()
-        {
-            return _autoHide && string.Equals(_activePage, "console", StringComparison.OrdinalIgnoreCase);
+            if (!_rdpNavigationOpen) return;
+            _rdpNavigationOpen = false;
+            RefreshResponsiveNavigation();
         }
 
         private void EnsureNavOverlayWindow()
         {
-            if (NavHomeHost == null) return;
-            if (_navOverlayWindow == null)
-            {
-                // 此时 NavRail 仍在主窗口，用隐藏的原位 Grid 保存物理定位锚点。
-                SideNavHost.Children.Remove(NavRail);
-                NavRail.VerticalAlignment = VerticalAlignment.Stretch;
-                NavHomeHost.Height = SideNavHost.ActualHeight;
-                _navOverlayWindow = new SoulLink.Services.OwnedOverlayWindow(
-                    this, NavHomeHost, NavRail, "展开导航浮层");
-                _navDockedInOverlay = true;
-                return;
-            }
             if (_navDockedInOverlay) return;
-
-            // 快速收展可能让一次 Hide() 的排队在再次展开后才完成。
-            // 原生浮层存活期间只隐藏内容；重新显示前必须显式重新挂载 NavRail。
-            if (SideNavHost.Children.Contains(NavRail)) SideNavHost.Children.Remove(NavRail);
-            NavRail.VerticalAlignment = VerticalAlignment.Stretch;
+            SideNavHost.Children.Remove(NavRail);
             NavHomeHost.Height = SideNavHost.ActualHeight;
-            _navOverlayWindow.Content = NavRail;
+            if (_navOverlayWindow == null)
+                _navOverlayWindow = new OwnedOverlayWindow(this, NavHomeHost, NavRail, "展开导航浮层");
+            else _navOverlayWindow.Content = NavRail;
             _navDockedInOverlay = true;
         }
 
@@ -1146,222 +1079,29 @@ namespace SoulLink.Views
             if (!_navDockedInOverlay) return;
             _navOverlayWindow?.HideOverlay();
             if (_navOverlayWindow != null) _navOverlayWindow.Content = null;
-            NavRail.ClearValue(FrameworkElement.WidthProperty);
-            NavRail.Width = _navCollapsed ? 56 : 210;
-            Grid.SetColumn(NavRail, 0);
-            Grid.SetColumnSpan(NavRail, 2);
             SideNavHost.Children.Add(NavRail);
             _navDockedInOverlay = false;
         }
 
-        private void BeginNavOverlaySync(bool expanding)
-        {
-            _navTransitionVersion++;
-            if (_navAnimationSync == null)
-            {
-                _navAnimationSync = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
-                _navAnimationSync.Tick += (_, __) =>
-                {
-                    if (_navCollapsed)
-                    {
-                        if (_navOverlayWindow?.IsVisible == true)
-                        {
-                            if (_navOverlayHidePending) return;
-                            _navOverlayHidePending = true;
-                            int transition = _navTransitionVersion;
-                            Dispatcher.BeginInvoke(new Action(() =>
-                            {
-                                if (transition != _navTransitionVersion || !_navCollapsed) return;
-                                RestoreNavRail();
-                            }), System.Windows.Threading.DispatcherPriority.Render);
-                        }
-                        else if (_navDockedInOverlay) RestoreNavRail();
-                        if (!_navDockedInOverlay)
-                        {
-                            _navAnimationSync?.Stop();
-                            _navOverlayHidePending = false;
-                        }
-                        return;
-                    }
-                    EnsureNavOverlayWindow();
-                    NavHomeHost.Height = SideNavHost.ActualHeight;
-                    _navOverlayWindow?.UpdateOverlaySize(NavRail.ActualWidth, SideNavHost.ActualHeight);
-                    _navOverlayWindow?.BringToFront();
-                    if (_navRailExpandStartedAt == DateTime.MinValue) _navRailExpandStartedAt = DateTime.UtcNow;
-
-                    // ★ 稳定即停表：动画跑完、浮层尺寸不再变化之后继续按 16ms 唤醒
-                    //   只是在空转（每帧 EnsureNavOverlayWindow + BringToFront），
-                    //   而这个 UI 线程同时还要喂 RDP 控制台的焦点/热键路径。
-                    //   停表后只要尺寸真变了，SizeChanged / 失活 / 重排会重新起来。
-                    double w = NavRail.ActualWidth;
-                    double h = SideNavHost.ActualHeight;
-                    bool sized = Math.Abs(w - _navLastSyncedWidth) < 0.5 && Math.Abs(h - _navLastSyncedHeight) < 0.5;
-                    bool animationSettled = (DateTime.UtcNow - _navRailExpandStartedAt).TotalMilliseconds > 450;
-                    if (animationSettled && sized)
-                    {
-                        _navAnimationSync?.Stop();
-                        _navRailExpandStartedAt = DateTime.MinValue;
-                        // 清除动画的 hold 值，避免下一轮展开继承上一次中间帧宽度。
-                        NavRail.BeginAnimation(FrameworkElement.WidthProperty, null);
-                        NavRail.Width = w;
-                        _navOverlayWindow?.UpdateOverlaySize(w, h);
-                        _navLastSyncedWidth = w;
-                        _navLastSyncedHeight = h;
-                        return;
-                    }
-                    _navLastSyncedWidth = w;
-                    _navLastSyncedHeight = h;
-                };
-            }
-            _navOverlayHidePending = false;
-            _navRailExpandStartedAt = expanding ? DateTime.UtcNow : DateTime.MinValue;
-            if (expanding)
-            {
-                EnsureNavOverlayWindow();
-                NavHomeHost.Height = SideNavHost.ActualHeight;
-                // Show the 56px rail immediately, before the first animation frame.
-                // Waiting for ActualWidth > 56 leaves the requested overlay hidden
-                // indefinitely because its content is not in the main visual tree yet.
-                double initialWidth = NavRail.ActualWidth > 0 ? NavRail.ActualWidth : 56;
-                _navOverlayWindow?.ShowOverlay(initialWidth, SideNavHost.ActualHeight);
-                _navOverlayWindow?.BringToFront();
-            }
-            _navAnimationSync.Start();
-        }
-
-        /// <summary>连接/注销动画显示或重排时调用，保持展开导航位于最上层。</summary>
         internal void BringNavigationToFront()
         {
-            if (!_navCollapsed && _navDockedInOverlay)
-            {
-                _navOverlayWindow?.BringToFront();
-                // ★ 定时器现在会在稳定后自停，重排时必须显式再拉起来，
-                //   否则浮层尺寸会停在旧值上（视觉上是"侧栏压住内容"）。
-                RestartNavOverlaySync();
-            }
+            if (_navDockedInOverlay) _navOverlayWindow?.BringToFront();
         }
 
-        /// <summary>按需重新启动浮层同步（已停才启动；正在跑就让它自己跑完）。</summary>
-        private void RestartNavOverlaySync()
-        {
-            if (_navAnimationSync == null) return;
-            if (_navCollapsed) return;
-            if (_navAnimationSync.IsEnabled) return;
-            _navRailExpandStartedAt = DateTime.MinValue;
-            _navAnimationSync.Start();
-        }
-
-        private void SetNavCollapsed(bool collapsed, string reason, bool animateTransition = true)
-        {
-            if (_navStartupLayout) return;
-            if (_navCollapsed != collapsed) CloseSidebarSubmenu();
-            CancelHideTimer();
-            CancelHoverTimer();
-
-            bool changed = _navCollapsed != collapsed;
-            _navCollapsed = collapsed;
-
-            try
-            {
-                // ★ 只有含 RDP 空域的页面才用独立 HWND 浮层。
-                //   其它页面在主窗口内直接改宽度，完全不碰窗口合成表面 ——
-                //   这样切页/悬停都不会再出现"整体按左上角缩放一下"。
-                bool useOverlay = PageNeedsOverlayNav();
-                if (!collapsed && useOverlay) EnsureNavOverlayWindow();
-                if (collapsed && !useOverlay) RestoreNavRail();
-
-                const double collapsedWidth = 56;
-                const double expandedWidth = 210;
-                double target = collapsed ? collapsedWidth : expandedWidth;
-                if (!_chromeFullscreen)
-                    NavColumn.Width = new GridLength(_autoHide ? collapsedWidth : target);
-
-                double currentWidth = NavRail.ActualWidth > 0 ? NavRail.ActualWidth : target;
-                NavRail.BeginAnimation(FrameworkElement.WidthProperty, null);
-                NavRail.Width = target;
-                if (!animateTransition)
-                {
-                    _navTransitionVersion++;
-                    _navAnimationSync?.Stop();
-                    _navOverlayHidePending = false;
-                }
-                bool animate = animateTransition && _autoHide && !ThemeManager.AnimationsDisabled;
-                if (animate && Math.Abs(currentWidth - target) > .5)
-                {
-                    var animation = new DoubleAnimation(currentWidth, target, TimeSpan.FromMilliseconds(160))
-                    {
-                        FillBehavior = FillBehavior.Stop,
-                        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-                    };
-                    NavRail.BeginAnimation(FrameworkElement.WidthProperty, animation);
-                }
-
-                if (useOverlay)
-                {
-                    if (animate) BeginNavOverlaySync(!collapsed);
-                    else if (collapsed) RestoreNavRail();
-                    else
-                    {
-                        _navOverlayWindow?.ShowOverlay(target, SideNavHost.ActualHeight);
-                        _navOverlayWindow?.BringToFront();
-                        if (!animateTransition)
-                            Dispatcher.InvokeAsync(() =>
-                            {
-                                if (_chromeFullscreen || _navCollapsed || !_navDockedInOverlay) return;
-                                NavHomeHost.Height = SideNavHost.ActualHeight;
-                                _navOverlayWindow?.UpdateOverlaySize(target, SideNavHost.ActualHeight);
-                            }, DispatcherPriority.Loaded);
-                    }
-                }
-
-                _navTextVisible = !collapsed;
-                ApplyNavTextVisibility();
-            }
-            catch (Exception ex)
-            {
-                App.AppendErrorLog("MainWindow.SetNavCollapsed", ex);
-            }
-
-            UpdateNavSurfaceShape(collapsed);
-
-            if (HamburgerGlyph != null)
-                HamburgerGlyph.Text = collapsed ? "\uE700" : "\uE76B";
-
-            if (changed) App.Breadcrumb("侧栏 " + (collapsed ? "收起" : "展开") + " · " + reason);
-        }
-
-        /// <summary>供 ThemeManager 读取当前侧栏状态（主题刷新时要用）。</summary>
         internal bool IsNavCollapsedForTheme => _navCollapsed;
 
-        /// <summary>侧栏文字是否应显示（与栏宽同步）。</summary>
-        private bool _navTextVisible;
-        /// <summary>按当前状态刷新侧栏文字显隐。</summary>
-        private void ApplyNavTextVisibility()
+        private void ApplyNavTextVisibility(bool compact)
         {
-            var vis = _navTextVisible ? Visibility.Visible : Visibility.Collapsed;
+            var visibility = compact ? Visibility.Collapsed : Visibility.Visible;
             foreach (var label in new[]
             {
-                NavTextOverview, NavTextDataCenter, NavTextConsole, NavTextRemote, NavTextMiyoushe, NavTextMessages, NavTextUpdate,
-                NavTextProcs, NavTextSessions, NavTextCli, NavTextPluginRepository, NavTextFeedback, NavTextSettings
+                NavBrandName, NavTextOverview, NavTextDataCenter, NavTextConsole, NavTextRdpSettings, NavTextRemote,
+                NavTextUpdate, NavTextProcs, NavTextSessions, NavTextMiyoushe, NavTextMessages, NavTextCli,
+                NavTextPluginRepository, NavTextFeedback, NavTextSettings
             })
-                label.Visibility = vis;
-        }
-
-        internal void UpdateNavSurfaceShape(bool collapsed)
-        {
-            NavRail.CornerRadius = new CornerRadius(0);
-        }
-
-        private void SaveNavPref()
-        {
-            try
-            {
-                var st = ConfigStore.LoadState();
-                st.NavCollapsed = _navCollapsed;
-                st.NavAutoHide = _autoHide;
-                ConfigStore.SaveState(st);
-            }
-            catch { }
+                label.Visibility = visibility;
+            NavVersionDetails.Visibility = visibility;
+            NavCompactVersionIcon.Visibility = compact ? Visibility.Visible : Visibility.Collapsed;
         }
 
         // ── 窗口按钮 ──────────────────────────────────────────────────────────
@@ -1383,14 +1123,51 @@ namespace SoulLink.Views
         /// </summary>
         private void SyncUiVisible()
         {
+            SyncSelectedDisplay();
             try
             {
-                bool visible = IsVisible && WindowState != WindowState.Minimized;
+                bool visible = DesktopPageRefresh.For(this) != DesktopDisplay.Hidden;
                 Services.AccountStateCenter.SetUiVisible(visible);
                 SyncLobbyVisibility();
                 SyncPluginRepositoryVisibility();
             }
             catch { }
+        }
+
+        private bool _displayReady;
+        private DispatcherOperation? _displaySync;
+
+        private void SyncSelectedDisplay()
+        {
+            if (!_displayReady || Dispatcher.HasShutdownStarted) return;
+            var display = DesktopPageRefresh.For(this);
+            if (display == DesktopDisplay.Hidden)
+            {
+                _displaySync?.Abort();
+                _displaySync = null;
+                SetSelectedDisplay(display);
+                return;
+            }
+            // Restore, Show and Activated often arrive together. Wait until the
+            // child IsVisible values have propagated and read the current tab.
+            _displaySync ??= Dispatcher.InvokeAsync(() =>
+            {
+                _displaySync = null;
+                SetSelectedDisplay(DesktopPageRefresh.For(this));
+            }, DispatcherPriority.Loaded);
+        }
+
+        private void SetSelectedDisplay(DesktopDisplay display)
+        {
+            if (!_displayReady) return;
+            switch (_activePage)
+            {
+                case "overview": OverviewView.SetDisplay(display); break;
+                case "datacenter": DataCenterView.SetDisplay(display); break;
+                case "launch": LaunchView.SetDisplay(display); break;
+                case "sessions": LobbyView.SetListDisplay(display); break;
+                case "settings": SettingsView.SetReviewDisplay(display); break;
+            }
         }
 
         private void SyncLobbyVisibility()
@@ -1421,38 +1198,50 @@ namespace SoulLink.Views
             RootLayer.Margin = new Thickness(0);
         }
 
-        private void UpdateMaxGlyph()
-        {
-            if (BtnMax?.Content is TextBlock tb)
-                tb.Text = WindowState == WindowState.Maximized ? "\uE923" : "\uE922";
-        }
-
         private void BtnClose_Click(object sender, RoutedEventArgs e) => Close();
 
         private void MainWindow_Closing(object? sender, CancelEventArgs e)
         {
-            _navAnimationSync?.Stop();
+            if (!_allowCloseForExit && !App.Config.Settings.MinimizeToTray && Application.Current is App app)
+            {
+                e.Cancel = true;
+                app.ExitApp();
+                return;
+            }
+
+            CloseSidebarSubmenu();
+            CloseRdpNavigation();
             _navOverlayWindow?.HideOverlay();
             SaveWindowSize();
-            if (_closingToTray) return;
+            if (_allowCloseForExit) return;
 
             // 关闭窗口时一定要放开鼠标、恢复系统设置
             try { SoulLink.Services.PointerAcceleration.ForceRestore(); } catch { }
-            try { System.Windows.Forms.Cursor.Show(); } catch { }
 
             if (App.Config.Settings.MinimizeToTray && Application.Current != null)
             {
                 // 关闭 = 收进托盘常驻，后台命令依然可执行
                 e.Cancel = true;
-                _closingToTray = false;
                 Hide();
                 LogBus.Info("已最小化到托盘，后台命令仍然可用。");
             }
         }
 
+        internal async Task PrepareForExitAsync()
+        {
+            var retirement = ConsoleView.CloseNativeTabsForExitAsync();
+            try
+            {
+                IsEnabled = false;
+                try { PointerAcceleration.ForceRestore(); } catch { }
+                _updateWindow?.Close();
+            }
+            finally { await retirement; }
+        }
+
         public void ForceClose()
         {
-            _closingToTray = true;
+            _allowCloseForExit = true;
             _automationScheduler?.Dispose();
             try { ConsoleView.DisposeConsoles(); } catch { }
             Close();
@@ -1597,7 +1386,11 @@ namespace SoulLink.Views
             if (tag != "datacenter" && _activePage == "datacenter") DataCenterView.OnPageDeactivated();
             if (tag != "feedback" && _activePage == "feedback") FeedbackView.OnPageDeactivated();
             if (tag != "settings" && _activePage == "settings") SettingsView.OnPageDeactivated();
-            if (tag != "launch" && _activePage == "launch") LaunchView.SetTrustEntriesActive(false);
+            if (tag != "launch" && _activePage == "launch")
+            {
+                LaunchView.SetDisplay(DesktopDisplay.Hidden);
+                LaunchView.SetTrustEntriesActive(false);
+            }
             if (tag != "update" && _activePage == "update") UpdateView.SetTrustEntriesActive(false);
 
             // ★ 离开控制台页必须先退全屏：全屏下导航已收纳，但自动化/热键仍可能
@@ -1607,22 +1400,26 @@ namespace SoulLink.Views
                 try { ConsoleView.ExitFullScreenIfActive(); } catch { }
             }
 
+            if (tag == "console") GlassResponseLayer.Clear();
             foreach (var kv in _pages)
                 kv.Value.Visibility = kv.Key == tag ? Visibility.Visible : Visibility.Collapsed;
 
+            bool changedPage = _activePage != tag;
+            if (changedPage)
+            {
+                if (_activePage == "rdp-settings") ConfigStore.ConfigurationChanged -= OnRdpSettingsConfigurationChanged;
+                if (tag == "rdp-settings") ConfigStore.ConfigurationChanged += OnRdpSettingsConfigurationChanged;
+            }
             _activePage = tag;
+            _displayReady = true;
+            if (changedPage && tag != "console" && tag != "rdp-settings") RevealSection(_pages[tag]);
+            else QueueGlassClip();
             UpdateSection.Visibility = tag is "update" or "routeupdate" or BgiJsPageKey ? Visibility.Visible : Visibility.Collapsed;
             UpdateRailHighlight();
 
 
 
-            // ★ 离开含 RDP 空域的页面时，把导航从独立 HWND 浮层收回主窗口。
-            //   否则中控台把 NavRail 挂在浮层里，切到别的页后它会继续浮在最上面，
-            //   而且那条 16ms 的 BringToFront 同步也会一直跑。
-            if (!PageNeedsOverlayNav() && _navDockedInOverlay)
-            {
-                try { RestoreNavRail(); } catch (Exception ex) { App.AppendErrorLog("RestoreNavRail on switch", ex); }
-            }
+            RefreshResponsiveNavigation();
 
             // ★ 控制台页切走时暂停它的 150ms 保护层看门狗：
             //   本页只切 Visibility，不会触发 Unloaded，看门狗会一直空转
@@ -1646,6 +1443,7 @@ namespace SoulLink.Views
                     ConsoleView.Activate();
                     ConsoleView.OnPageActivated();
                     break;
+                case "rdp-settings": SelectRdpSettingsUser(accountId); break;
                 case "messages": MessageCenterView.SetActive(true); break;
                 case "miyoushe": MiyousheModuleView.OnPageActivated(); break;
                 case TrustPageKey: RefreshTrustModulePage(); break;
@@ -1653,6 +1451,7 @@ namespace SoulLink.Views
                 case "launch":
                     LaunchView.SetTrustEntriesActive(true);
                     LaunchView.Activate(accountId);
+                    LaunchView.SetDisplay(DesktopPageRefresh.For(this));
                     break;
                 case "remote": RemoteView.ReloadAsync(); break;
                 case "update":
@@ -1683,14 +1482,112 @@ namespace SoulLink.Views
                 "routeupdate" or BgiJsPageKey => "update",
                 _ => _activePage
             };
-            foreach (var button in RailIcons.Children.OfType<Button>())
+            foreach (var button in RailIcons.Children.OfType<Button>().Concat(RailFooter.Children.OfType<Button>()))
                 System.Windows.Controls.Primitives.Selector.SetIsSelected(button, (string)button.Tag == section);
-            System.Windows.Controls.Primitives.Selector.SetIsSelected(NavPluginRepository, section == "plugins");
-            System.Windows.Controls.Primitives.Selector.SetIsSelected(NavFeedback, section == "feedback");
-            System.Windows.Controls.Primitives.Selector.SetIsSelected(NavSettings, section == "settings");
             UpdateBgiTab.SetResourceReference(Control.ForegroundProperty, _activePage == "update" ? "DesktopAccent" : "TextPrimary");
             UpdateRouteTab.SetResourceReference(Control.ForegroundProperty, _activePage == "routeupdate" ? "DesktopAccent" : "TextPrimary");
             UpdateBgiJsTab.SetResourceReference(Control.ForegroundProperty, _activePage == BgiJsPageKey ? "DesktopAccent" : "TextPrimary");
+        }
+
+        private void ReturnToConsole_Click(object sender, RoutedEventArgs e) => NavigateTo("console");
+
+        internal void OpenRdpUserSettings(string accountId) => SetActivePage("rdp-settings", accountId);
+
+        private void NavigateToRdpUserConfiguration() => SetActivePage("rdp-settings", ConsoleView.CurrentRdpAccountId);
+
+        private sealed record RdpSettingsUser(string? AccountId, string Name)
+        {
+            public bool IsChecked { get; set; }
+            public string SelectionName => "选择 " + Name;
+        }
+
+        private void AddRdpUser_Click(object sender, RoutedEventArgs e) =>
+            ConsoleView.BtnAddUser.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+        private void SelectRdpSettingsUser(string? accountId)
+        {
+            var user = RefreshRdpSettingsUsers(accountId, scrollToSelection: true);
+            ShowRdpSettingsUser(user.AccountId);
+        }
+
+        private RdpSettingsUser RefreshRdpSettingsUsers(string? accountId, bool scrollToSelection = false)
+        {
+            var users = ConsoleView.SettingsAccounts()
+                .Select(account => new RdpSettingsUser(account.Id, account.Name)
+                    { IsChecked = ConsoleView.IsRdpOpenSelected(account.Id) })
+                .Prepend(new RdpSettingsUser(null, "通用设置")).ToArray();
+            var previous = RdpSettingsUsers.ItemsSource as RdpSettingsUser[];
+            bool usersChanged = previous == null || !previous.SequenceEqual(users);
+            if (!usersChanged) users = previous!;
+            var selection = users.FirstOrDefault(user => user.AccountId == accountId) ?? users[0];
+
+            _refreshingRdpSettingsUsers = true;
+            try
+            {
+                if (usersChanged) RdpSettingsUsers.ItemsSource = users;
+                RdpSettingsUsers.SelectedItem = selection;
+            }
+            finally { _refreshingRdpSettingsUsers = false; }
+            if (usersChanged || scrollToSelection) RdpSettingsUsers.ScrollIntoView(selection);
+            UpdateRdpSettingsOpenSelectedButton();
+            return selection;
+        }
+
+        private void OnRdpSettingsConfigurationChanged(AppConfig _)
+        {
+            // Let the operation that saved the configuration finish updating the console rows.
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (_activePage != "rdp-settings" || !PageRdpSettings.IsVisible) return;
+                string? accountId = (RdpSettingsUsers.SelectedItem as RdpSettingsUser)?.AccountId;
+                var selection = RefreshRdpSettingsUsers(accountId);
+                if (selection.AccountId != accountId) ShowRdpSettingsUser(selection.AccountId);
+            }));
+        }
+
+        private void RdpSettingsUsers_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (!_refreshingRdpSettingsUsers && RdpSettingsUsers.SelectedItem is RdpSettingsUser user)
+                ShowRdpSettingsUser(user.AccountId);
+        }
+
+        private void RdpSettingsUserCheck_Changed(object sender, RoutedEventArgs e)
+        {
+            if (_refreshingRdpSettingsUsers || sender is not CheckBox check ||
+                check.DataContext is not RdpSettingsUser { AccountId: { } id } user || user.IsChecked == (check.IsChecked == true))
+                return;
+            user.IsChecked = ConsoleView.SetRdpOpenSelected(id, check.IsChecked == true);
+            check.SetCurrentValue(CheckBox.IsCheckedProperty, user.IsChecked);
+            UpdateRdpSettingsOpenSelectedButton();
+        }
+
+        private void UpdateRdpSettingsOpenSelectedButton()
+        {
+            int count = RdpSettingsUsers.Items.OfType<RdpSettingsUser>().Count(user => user.IsChecked);
+            BtnOpenRdpSettingsSelected.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            BtnOpenRdpSettingsSelected.Content = $"打开所选 {count} 个画面";
+        }
+
+        private async void OpenRdpSettingsSelected_Click(object sender, RoutedEventArgs e)
+        {
+            BtnOpenRdpSettingsSelected.IsEnabled = false;
+            try { await ConsoleView.OpenSelectedRdpViewsAsync(); }
+            finally
+            {
+                BtnOpenRdpSettingsSelected.IsEnabled = true;
+                if (_activePage == "rdp-settings")
+                    RefreshRdpSettingsUsers((RdpSettingsUsers.SelectedItem as RdpSettingsUser)?.AccountId);
+            }
+        }
+
+        private void ShowRdpSettingsUser(string? accountId)
+        {
+            bool general = accountId == null;
+            RdpSettingsHost.Visibility = general ? Visibility.Visible : Visibility.Collapsed;
+            RdpAccountHost.Visibility = general ? Visibility.Collapsed : Visibility.Visible;
+            if (general) ConsoleView.RefreshStandaloneGeneralSettings();
+            else ConsoleView.ShowAccountSettingsForManualRdp(accountId!);
+            RevealSection(general ? RdpSettingsHost : RdpAccountHost);
         }
 
         internal Task<(bool Ok, string Message)> RunOverviewActionAsync(ActionItem action) => LaunchView.RunOverviewActionAsync(action);

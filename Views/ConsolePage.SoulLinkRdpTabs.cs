@@ -16,11 +16,13 @@ public partial class ConsolePage
         internal NativeTabLiveView? Live {get;set;}
         internal DevRdpRasterSize? Raster {get;set;}
         internal Task<NativeAuthorizationResult>? Preparation { get; set; }
+        internal Task? ExplicitOpen { get; set; }
         internal bool ManualPreparing => Preparation is { IsCompleted: false };
         internal IDisposable? ModuleConnection { get; set; }
         internal Task? Retirement { get; set; }
     }
     private readonly Dictionary<string,NativeTab> _nativeTabs=new(StringComparer.Ordinal);
+    private readonly HashSet<Task> _retiringNativeTabs = new();
     private IManualDevRdpProvider? _nativeTabProvider;
     private IVerifiedNativeTabPresentation? _verifiedNativePresentation;
     private static readonly NativeTabFence _verifiedNativeFence=new();
@@ -53,7 +55,8 @@ public partial class ConsolePage
         row!=null && _nativeTabs.TryGetValue(row.Account.Id,out var tab) && ReferenceEquals(tab.Row,row);
 
     private bool OwnsNativeTab(NativeTab tab)=>
-        !Dispatcher.HasShutdownStarted && _nativeTabs.TryGetValue(tab.Key,out var selected) &&
+        !RdpSessionOperation.IsDesktopExiting && !_closedForNativeStartup && tab.Retirement == null && !Dispatcher.HasShutdownStarted &&
+        _nativeTabs.TryGetValue(tab.Key,out var selected) &&
         ReferenceEquals(selected,tab) && _rows.Contains(tab.Row) && ReferenceEquals(tab.Row.Account,tab.Account) &&
         tab.Account.RdpBackend==RdpClientBackend.SoulLink &&
         tab.Target==ManualDevTarget(tab.Account);
@@ -72,31 +75,59 @@ public partial class ConsolePage
     {
         if (!Dispatcher.CheckAccess())
             return Dispatcher.InvokeAsync(() => RetireNativeTabAsync(tab)).Task.Unwrap();
-        return tab.Retirement ??= DrainNativeTabAsync(tab);
+        if (tab.Retirement is { } retirement) return retirement;
+
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        tab.Retirement = completion.Task;
+        // 已从界面移除的标签仍属于本页，直到工作进程及打开操作回收完毕。
+        _retiringNativeTabs.Add(completion.Task);
+        _ = CompleteNativeTabRetirementAsync(tab, completion);
+        return completion.Task;
+    }
+
+    private async Task CompleteNativeTabRetirementAsync(NativeTab tab, TaskCompletionSource completion)
+    {
+        try
+        {
+            await DrainNativeTabAsync(tab);
+            completion.SetResult();
+        }
+        catch (Exception ex)
+        {
+            ApplicationLog.Write("rdp-native-startup", $"stage=tab-retirement result=failed error={ex.GetType().Name}", tab.Account.UserName);
+            completion.SetException(ex);
+            _ = completion.Task.Exception;
+        }
+        finally { _retiringNativeTabs.Remove(completion.Task); }
     }
 
     private async Task DrainNativeTabAsync(NativeTab tab)
     {
-        if (tab.Live is {} live)
-        {
-            PublishRdpViewStatus(tab.Row);
-            RdpViewStatus.DetachNative(tab.Key, live.ReadConnectionStatus);
-        }
         if (ReferenceEquals(_nativeTabs.GetValueOrDefault(tab.Key), tab)) _nativeTabs.Remove(tab.Key);
-        _normalDevRdpEnrollment?.ClearManual(tab.Key);
-        NativeRdpTabHost.Children.Remove(tab.Surface);
-        if(tab.Row.Console is not {IsConnected:true} and not {IsRdpConnecting:true})
-            _openedIds.Remove(tab.Key);
         try
         {
-            await tab.Surface.RetireAsync();
-            if (tab.Preparation is { } preparation) await preparation;
+            if (tab.Live is { } live)
+            {
+                PublishRdpViewStatus(tab.Row);
+                RdpViewStatus.DetachNative(tab.Key, live.ReadConnectionStatus);
+            }
+            _normalDevRdpEnrollment?.ClearManual(tab.Key);
+            NativeRdpTabHost.Children.Remove(tab.Surface);
+            if (tab.Row.Console is not { IsConnected: true } and not { IsRdpConnecting: true })
+                _openedIds.Remove(tab.Key);
         }
-        finally { tab.ModuleConnection?.Dispose(); }
+        finally
+        {
+            try
+            {
+                await Task.WhenAll(tab.Surface.RetireAsync(), tab.Preparation ?? Task.CompletedTask,
+                    tab.ExplicitOpen ?? Task.CompletedTask);
+            }
+            finally { tab.ModuleConnection?.Dispose(); }
+        }
     }
 
-    private Task CloseNativeTabsForQaExitAsync() =>
-        Task.WhenAll(_nativeTabs.Values.ToArray().Select(RetireNativeTabAsync));
+    private Task CloseNativeTabsForQaExitAsync() => DrainAllNativeTabsAsync();
 
     private void CloseInvalidNativeTabs()
     {
@@ -116,10 +147,31 @@ public partial class ConsolePage
 
     internal void OnMainWindowClosed()
     {
-        CloseRemoteViewportMask();
-        _closedForNativeStartup=true;
-        _nativeStartupWait?.Cancel();
+        BeginNativeTabShutdown();
+        _ = CloseRemoteViewportMaskAsync();
         CloseAllNativeTabs();
+    }
+
+    internal Task CloseNativeTabsForExitAsync()
+    {
+        BeginNativeTabShutdown();
+        return Task.WhenAll(CloseRemoteViewportMaskAsync(), DrainAllNativeTabsAsync());
+    }
+
+    private void BeginNativeTabShutdown()
+    {
+        if (!_closedForNativeStartup)
+        {
+            _closedForNativeStartup = true;
+            _nativeStartupWait?.Cancel();
+        }
+    }
+
+    private Task DrainAllNativeTabsAsync()
+    {
+        Task[] retiring = _retiringNativeTabs.ToArray();
+        // Capture pending tasks first, including any tab detached by a prior manual close.
+        return Task.WhenAll(retiring.Concat(_nativeTabs.Values.ToArray().Select(RetireNativeTabAsync)));
     }
 
     private void CloseAllNativeTabs()
@@ -192,29 +244,32 @@ public partial class ConsolePage
             return (false, "排程或目标连接已更改。");
         }, System.Windows.Threading.DispatcherPriority.Normal, ct).Task.Unwrap();
 
-    private async Task OpenNativeTabAsync(UserRow row,bool automatic=false,bool startupPrepared=false,bool revealStartup=false,
+    private async Task<string?> OpenNativeTabAsync(UserRow row,bool automatic=false,bool startupPrepared=false,bool revealStartup=false,
         Func<bool>? scheduledLogin=null, Func<bool>? commandLogin=null)
     {
+        if (RdpSessionOperation.IsDesktopExiting || _closedForNativeStartup || Dispatcher.HasShutdownStarted)
+            return "应用正在退出。";
+        if (AccountScope.IsPrimaryUser(row.Account)) return "主会话无需连接 RDP。";
         bool CommandAllowed() => commandLogin?.Invoke() != false;
         bool AutoAllowed()=>!ManualAgentMode.Enabled && (commandLogin != null ? CommandAllowed() :
             !CommandBlocksAutoRdp(row.Account.Id) && OpensAutomatically(row.Account.Id) || scheduledLogin?.Invoke()==true);
-        if ((scheduledLogin != null || commandLogin != null) && !AutoAllowed()) return;
+        if ((scheduledLogin != null || commandLogin != null) && !AutoAllowed()) return null;
         CloseInvalidNativeTabs();
         if (!_isMainQaView && !App.IsNativeStartupQaFixture && _normalDevRdpEnrollment == null)
         {
             if (automatic) PublishManualRequiredForAuto(row);
             else _manualDevRdp.ShowUnavailable(NativeRdpUnavailableReason());
-            return;
+            return NativeRdpUnavailableReason();
         }
         var module = _nativeRdpModule;
         var account=row.Account;
         bool LegacyOccupied()=>row.Console is { IsConnected:true } or { IsRdpConnecting:true };
         if(LegacyOccupied())
         {
-            if(automatic){PublishManualRequiredForAuto(row);return;}
+            if(automatic){PublishManualRequiredForAuto(row);return null;}
             _manualDevRdp.ShowUnavailable(ManualDevBlockedMessage);
             LogBus.Warn("未抢占原画面",ManualDevBlockedMessage);
-            return;
+            return ManualDevBlockedMessage;
         }
         if(_nativeTabs.TryGetValue(account.Id,out var opened))
         {
@@ -223,7 +278,7 @@ public partial class ConsolePage
                 ()=>{
                     ActivateNativeTab(row);
                     if(_normalDevRdpEnrollment==null)opened.Live?.RequestManualOpen();
-                }))return;
+                }))return null;
             ReleaseNativeTab(opened);
         }
 
@@ -231,13 +286,14 @@ public partial class ConsolePage
         if(automatic && !startupPrepared && _normalDevRdpEnrollment is {} trust && target!=null && ExactNativeTabTarget(target) is {} scope)
         {
             await trust.RestoreAsync(scope.Target);
-            if(((scheduledLogin!=null || commandLogin!=null) && !AutoAllowed()) || !_rows.Contains(row) || !ReferenceEquals(row.Account,account) || LegacyOccupied() ||
-                ManualDevTarget(account)!=target)return;
+            if(RdpSessionOperation.IsDesktopExiting || _closedForNativeStartup || Dispatcher.HasShutdownStarted ||
+                ((scheduledLogin!=null || commandLogin!=null) && !AutoAllowed()) || !_rows.Contains(row) || !ReferenceEquals(row.Account,account) || LegacyOccupied() ||
+                ManualDevTarget(account)!=target)return null;
             if(_nativeTabs.TryGetValue(account.Id,out var raced))
             {
                 // Manual Open may already own the account while startup awaits the saved record.
                 if(OwnsNativeTab(raced))NativePictureOpenGuard.Reuse(automatic,true,()=>ActivateNativeTab(row));
-                return;
+                return null;
             }
         }
         bool verified=TryReadVerifiedTarget(account,target,automatic,out var managed,out var size);
@@ -245,7 +301,7 @@ public partial class ConsolePage
         if(automatic && ((!verified && !scopedLogin) || !AutoAllowed()))
         {
             if(scheduledLogin==null)PublishManualRequiredForAuto(row);
-            return;
+            return null;
         }
         var surface=new ManualDevRdpPanel(_nativeTabProvider,null,true);
         surface.Bind(target,true);
@@ -253,7 +309,7 @@ public partial class ConsolePage
         var tab=new NativeTab(account.Id,row,account,target,surface);
         if (module != null && (!ReferenceEquals(module, SoulLinkRdpModule.Active) ||
             (tab.ModuleConnection = module.RegisterConnection(() => RetireNativeTabAsync(tab))) == null))
-            return;
+            return "SoulLink RDP 模块已停用或正在更新，请稍后重试。";
         _nativeTabs.Add(account.Id,tab);
         NativeRdpTabHost.Children.Add(surface);
         NativeManualPointerGesture.BindTileSelection(surface,
@@ -264,9 +320,10 @@ public partial class ConsolePage
         else _openedIds.Add(account.Id);
         if(target is not {} exact || !ManualDevRdpPanel.Eligible(exact))
         {
+            const string message = "当前账号连接设置无效。请检查地址、端口和 Windows 登录名。";
             tab.ModuleConnection?.Dispose();
-            surface.ShowUnavailable("当前账号连接设置无效。请检查地址、端口和 Windows 登录名。");
-            return;
+            surface.ShowUnavailable(message);
+            return message;
         }
 
         bool StillOwns()=>OwnsNativeTab(tab) && !LegacyOccupied() && CommandAllowed();
@@ -277,7 +334,7 @@ public partial class ConsolePage
             bool Preparing()=>StillOwns() && (!scopedLogin || AutoAllowed());
             tab.Preparation = authority.PrepareManualAsync(permitted.Target, () => Ui(Preparing));
             reason = await tab.Preparation;
-            if(!Preparing())return;
+            if(!Preparing())return "此用户的连接配置或授权已更改。";
             verified=reason==NativeAuthorizationResult.Ready && TryReadVerifiedTarget(account,target,false,out managed,out size);
         }
         if(verified && managed!=null)
@@ -310,6 +367,10 @@ public partial class ConsolePage
                 sessionId=>RelayClient.FindLiveForAccount(account, sessionId, out _)),RasterCurrent);
             if (tab.Live is {} live)
             {
+                live.IsSelectedPicture = () => IsVisible && ViewPage.IsVisible && !_changingFullScreenLayout &&
+                    ReferenceEquals(CurrentNativePresentationView(),live);
+                live.IsFullScreen = () => _isFullScreen;
+                live.ToggleScreen = ToggleFullScreen;
                 RdpViewStatus.AttachNative(tab.Key, live.ReadConnectionStatus);
                 live.TilePresentationModeButton.Tag = tab;
                 live.TilePresentationModeButton.Click += BtnNativeViewMode_Click;
@@ -319,7 +380,7 @@ public partial class ConsolePage
             }
             if(automatic)RenderTabs();
             SyncNativeVisibility();
-            return;
+            return tab.Live == null ? "未能打开此账号的 SoulLink RDP 验证。" : null;
         }
         if(_normalDevRdpEnrollment!=null && ExactNativeTabTarget(exact)!=null)
         {
@@ -334,9 +395,11 @@ public partial class ConsolePage
             LogBus.Warn("SoulLink RDP 未连接",message);
             surface.ShowUnavailable(message);
             tab.ModuleConnection?.Dispose();
-            return;
+            return message;
         }
-        await surface.OpenExplicitAsync(exact,StillOwns,LegacyOccupied);
-        if (module != null) tab.ModuleConnection?.Dispose();
+        var explicitOpen = surface.OpenExplicitAsync(exact,StillOwns,LegacyOccupied);
+        tab.ExplicitOpen = explicitOpen;
+        try { return await explicitOpen; }
+        finally { tab.ModuleConnection?.Dispose(); }
     }
 }

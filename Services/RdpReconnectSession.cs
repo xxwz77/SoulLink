@@ -10,7 +10,13 @@ namespace SoulLink.Services;
 internal static class RdpReconnectSession
 {
     internal enum Stage { Capture, Disconnected, Active, Automatic }
-    internal readonly record struct Review(Session? Session, string? Refusal = null, bool NoLogin = false);
+    internal readonly record struct Review(Session? Session, string? Refusal = null, bool NoLogin = false)
+    {
+        // The identity is known but Windows is still changing its station / transport.
+        // Pin it during the wait, never treat this as permission to connect.
+        internal Session? PendingLogin { get; init; }
+        internal bool UnverifiedCandidate { get; init; }
+    }
 
     private static readonly TimeSpan CheckInterval = TimeSpan.FromMilliseconds(125);
     internal static readonly TimeSpan CheckTimeout = TimeSpan.FromSeconds(3);
@@ -51,8 +57,9 @@ internal static class RdpReconnectSession
                 return new(null, "原 Windows 登录身份已变化，已停止重连。");
             if ((uint)login.Id == console || login.Station.StartsWith("console", StringComparison.OrdinalIgnoreCase))
                 return new(null, "目标是物理控制台会话，已停止重连。");
+            var pending = stage == Stage.Automatic ? new Review { PendingLogin = login } : default;
             if (inspected.Any(session => session == null))
-                return default;
+                return pending;
 
             bool valid = RdpSessionOperation.IsSafeRdp(login, console);
             bool disconnected = (valid && login.State == "Disc") ||
@@ -62,11 +69,12 @@ internal static class RdpReconnectSession
                 Stage.Capture or Stage.Automatic when valid || disconnected => new(login),
                 Stage.Disconnected when disconnected => new(login),
                 Stage.Active when valid && login.State == "Active" => new(login),
-                _ => default
+                _ => pending
             };
         }
 
-        if (inspected.Any(session => session == null)) return default;
+        if (inspected.Any(session => session == null))
+            return stage == Stage.Automatic ? new Review { UnverifiedCandidate = true } : default;
         if (stage == Stage.Automatic && expected == null && pinnedId <= 0) return new(null, NoLogin: true);
         return new(null, "原 Windows 登录已不存在，已停止重连。");
     }
@@ -83,7 +91,7 @@ internal static class RdpReconnectSession
                 var result = await Task.Run(inspect, deadline.Token).WaitAsync(deadline.Token);
                 deadline.Token.ThrowIfCancellationRequested();
                 if (!stillAllowed() || cancellationToken.IsCancellationRequested) break;
-                if (result.Session != null || result.Refusal != null) return result;
+                if (result.Session != null || result.Refusal != null || result.NoLogin) return result;
                 await Task.Delay(CheckInterval, deadline.Token);
             }
         }

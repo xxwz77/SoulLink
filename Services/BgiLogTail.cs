@@ -9,6 +9,8 @@ public readonly struct BgiLogLine
 {
     public readonly DateTime At;
     public readonly string Level;
+    // Automation uses Level verbatim. Display-only continuation lines inherit their header.
+    internal string DisplayLevel { get; init; }
     public readonly string Text;
     /// <summary>同一账号日志流中单调递增的行序号。</summary>
     public readonly long Seq;
@@ -20,7 +22,7 @@ public readonly struct BgiLogLine
         : this(at, level, text, seq, text, hasLogTime: true) { }
 
     internal BgiLogLine(DateTime at, string level, string text, long seq, string? original, bool hasLogTime)
-    { At = at; Level = level ?? ""; Text = text ?? ""; Seq = seq; Original = original; HasLogTime = hasLogTime; }
+    { At = at; Level = level ?? ""; DisplayLevel = Level; Text = text ?? ""; Seq = seq; Original = original; HasLogTime = hasLogTime; }
 }
 
 internal sealed record BgiLogTail(IReadOnlyList<BgiLogLine> Lines, long LastSeq, string AccountId = "", object? Source = null)

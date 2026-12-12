@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -38,8 +37,21 @@ namespace SoulLink.Relay
         private CancellationTokenSource? _graceCts;
         private volatile bool _running;
         public bool IsActive => _running;
-        private long _frameSeq;
-        public long FrameSequence { get { lock (_stashLock) return _frameSeq; } }
+        internal SharedVideoFrame.Target ShareTarget
+        {
+            get
+            {
+                if (capturePrimaryDisplay)
+                {
+                    var monitor = MonitorFromPoint(default, MONITOR_DEFAULTTOPRIMARY);
+                    return monitor != IntPtr.Zero && (!_running || _monitor == monitor)
+                        ? new(SharedVideoFrame.Source.WgcMonitor, monitor) : default;
+                }
+                return _running && _hWnd != IntPtr.Zero ? new(SharedVideoFrame.Source.WgcWindow, _hWnd) : default;
+            }
+        }
+        private volatile bool _disposed;
+        public long FrameSequence => _frames.Sequence;
         private long _lastBlackFrameLog;
 
         /// <summary>
@@ -85,10 +97,8 @@ namespace SoulLink.Relay
 
         // ★ A：stash 帧对象（而非纹理裸指针）——WGC 帧池 buffer 的检出语义挂在帧对象上，
         //   帧对象存活期内 buffer 不被 DWM 复写。stash 帧对象 = 持有检出期。
-        private Windows.Graphics.Capture.Direct3D11CaptureFrame? _stashedFrame;
-        private long _stashedGeneration;   // stash 帧所属帧池代数（与 _stashedFrame 成对读写）
-        private long _poolGeneration;       // 帧池代数：每次 Recreate 自增
-        private readonly object _stashLock = new();
+        private readonly WgcFrameSlot<Windows.Graphics.Capture.Direct3D11CaptureFrame> _frames = new();
+        private Windows.Foundation.TypedEventHandler<Windows.Graphics.Capture.Direct3D11CaptureFramePool, object>? _frameHandler;
 
         // ★ A：私有 GPU 纹理（尺寸=池尺寸）。消费侧检出期内 CopyResource 写入，读回只面向它。
         private ID3D11Texture2D? _gpuTexture;
@@ -97,6 +107,7 @@ namespace SoulLink.Relay
         private long _textureRevision;
         private long _readbackRevision;
         private byte[]? _readbackPixels;
+        private readonly Readback _readback = new();
 
         // ★ B：帧池真实尺寸（item.Size，非 ContentSize）
         private Windows.Graphics.SizeInt32 _poolSize;
@@ -107,9 +118,8 @@ namespace SoulLink.Relay
         private readonly object _captureGate = new();
 
         // ★ B：WGC 泵线程（WinRT 对象线程亲和：Win10 上跨线程 Recreate 抛 RPC_E_WRONG_THREAD）
-        private Thread? _wgcPumpThread;
-        private BlockingCollection<Action> _wgcActions = new();
-        private const int WgcDispatchTimeoutSeconds = 2;
+        private WgcPump? _pump;
+        private static readonly TimeSpan DispatchTimeout = TimeSpan.FromSeconds(2);
 
         // ★ E：warmup 门诊断计数
         private long _droppedBlackFrames;
@@ -119,59 +129,60 @@ namespace SoulLink.Relay
         {
             lock (_lifeGate)
             {
+                if (_disposed) return;
                 _refCount++;
                 _graceCts?.Cancel();
                 _graceCts = null;
+                Start();
             }
-            EnsureRunning();
         }
 
-        /// <summary>引用计数 -1；归零后 30 秒宽限再停。</summary>
         public void Release()
         {
-            CancellationTokenSource? cts = null;
             lock (_lifeGate)
             {
-                if (_refCount > 0) _refCount--;
-                if (_refCount == 0)
-                {
-                    _graceCts = new CancellationTokenSource();
-                    cts = _graceCts;
-                }
-            }
-            if (cts != null)
-            {
-                _ = Task.Run(async () =>
-                {
-                    try { await Task.Delay(TimeSpan.FromSeconds(30), cts.Token).ConfigureAwait(false); }
-                    catch (TaskCanceledException) { return; }
-                    Stop();
-                });
+                if (_disposed || _refCount == 0 || --_refCount != 0) return;
+                _graceCts = new CancellationTokenSource();
+                _ = StopAfterGraceAsync(_graceCts);
             }
         }
 
-        private void EnsureRunning()
+        private async Task StopAfterGraceAsync(CancellationTokenSource grace)
         {
-            if (_running) return;
-            try { Start(); } catch { }
-        }
-
-        /// <summary>启动常驻 capture session（WinRT 对象全部路由泵线程）。</summary>
-        private void Start()
-        {
-            if (_running) return;
             try
             {
-                RunOnWgcThread(StartOnPumpThread);
+                await Task.Delay(TimeSpan.FromSeconds(30), grace.Token).ConfigureAwait(false);
+                lock (_lifeGate)
+                {
+                    if (_refCount != 0 || _graceCts != grace) return;
+                    _graceCts = null;
+                    Stop();
+                }
+            }
+            catch (OperationCanceledException) { }
+            finally { grace.Dispose(); }
+        }
+
+        // Called under _lifeGate. A timed out native call may still own this instance.
+        private void Start()
+        {
+            if (_disposed || _running || _pump is { Finished: false }) return;
+            var pump = new WgcPump(StopOnPumpThread);
+            _pump = pump;
+            try
+            {
+                pump.Start();
+                pump.Invoke(() => StartOnPumpThread(pump), DispatchTimeout);
                 _running = true;
             }
-            catch
+            catch (Exception error)
             {
-                Stop();
+                pump.Close(TimeSpan.Zero);
+                RelayAgent.LogQuiet("[capture] WGC 启动失败：" + error.GetType().Name);
             }
         }
 
-        private void StartOnPumpThread()
+        private void StartOnPumpThread(WgcPump pump)
         {
             if (!CreateDevice())
                 throw new InvalidOperationException("D3D11 设备失败");
@@ -179,7 +190,9 @@ namespace SoulLink.Relay
             // ★ P0-H：记录 WGC 设备所在 GPU（供编码器路由与零拷贝门控）
             try
             {
-                using var a1 = _device!.QueryInterface<IDXGIDevice>().GetAdapter().QueryInterface<IDXGIAdapter1>();
+                using var dxgi = _device!.QueryInterface<IDXGIDevice>();
+                using var adapter = dxgi.GetAdapter();
+                using var a1 = adapter.QueryInterface<IDXGIAdapter1>();
                 var d1 = a1.Description1;
                 _captureAdapterVendorId = d1.VendorId;
                 _captureAdapterName = d1.Description.Trim();
@@ -190,8 +203,8 @@ namespace SoulLink.Relay
             using var dxgiDevice = _device!.QueryInterface<IDXGIDevice>();
             int hr = CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice.NativePointer, out IntPtr winrtPtr);
             if (hr < 0) throw new InvalidOperationException("CreateDirect3D11DeviceFromDXGIDevice 失败 0x" + hr.ToString("X8"));
-            _winrtDevice = WinRT.ComWrappersSupport.CreateRcwForComObject<Windows.Graphics.DirectX.Direct3D11.IDirect3DDevice>(winrtPtr);
-            Marshal.Release(winrtPtr); // CreateRcwForComObject 已取得自己的引用
+            try { _winrtDevice = WinRT.ComWrappersSupport.CreateRcwForComObject<Windows.Graphics.DirectX.Direct3D11.IDirect3DDevice>(winrtPtr); }
+            finally { Marshal.Release(winrtPtr); }
 
             var item = CreateCaptureItem(out var window, out var monitor)
                 ?? throw new InvalidOperationException("无捕获目标");
@@ -221,7 +234,10 @@ namespace SoulLink.Relay
                 RelayAgent.LogQuiet("[capture] WGC 光标合成（IsCursorCaptureEnabled=true）已生效");
             TrySetMinUpdateInterval(_session, TimeSpan.Zero);
 
-            _pool.FrameArrived += OnFrameArrived;
+            if (pump.Closing) return;
+            _frames.Reset(pump);
+            _frameHandler = (sender, _) => OnFrameArrived(pump, sender);
+            _pool.FrameArrived += _frameHandler;
 
             _session.StartCapture();
             RelayAgent.LogQuiet("[capture] WGC 建立成功：" + w + "x" + h);
@@ -231,68 +247,49 @@ namespace SoulLink.Relay
         /// ★ A：FrameArrived 回调（帧池内部工作线程）——只做帧对象检出/检入（WinRT 轻量操作），
         /// 不触碰 D3D11 设备上下文。stash 帧对象（非纹理裸指针），被替换的旧帧立即 Dispose 检入。
         /// </summary>
-        private void OnFrameArrived(Windows.Graphics.Capture.Direct3D11CaptureFramePool sender, object args)
+        private void OnFrameArrived(WgcPump pump, Windows.Graphics.Capture.Direct3D11CaptureFramePool sender)
         {
             try
             {
-                Windows.Graphics.Capture.Direct3D11CaptureFrame? frame;
-                while ((frame = sender.TryGetNextFrame()) != null)
+                while (!pump.Closing && _frames.TryBegin(pump, out var epoch))
                 {
-                    // 代数必须在取帧后、入 stash 前读：Recreate 与本回调并发时，
-                    // 横跨 Recreate 的旧尺寸帧会盖上旧代数而被消费侧丢弃。
-                    var generation = Interlocked.Read(ref _poolGeneration);
-                    Windows.Graphics.Capture.Direct3D11CaptureFrame? replaced;
-                    lock (_stashLock)
-                    {
-                        replaced = _stashedFrame;
-                        _stashedFrame = frame;
-                        _stashedGeneration = generation;
-                        _frameSeq++;
-                    }
-                    replaced?.Dispose();   // 被替换的旧帧检入归还池（buffer 交还 DWM）
+                    var frame = sender.TryGetNextFrame();
+                    if (frame == null || !_frames.Publish(epoch, frame)) return;
                 }
             }
             catch { }
         }
 
-        /// <summary>停止并释放帧池/会话/私有纹理（WinRT 销毁路由泵线程）。</summary>
         private void Stop()
         {
             _running = false;
-            try { RunOnWgcThread(StopOnPumpThread); } catch { }
-            try { _wgcActions.CompleteAdding(); } catch { }
-
-            // 清空 stash（池已销毁，帧对象只剩 COM 释放）
-            lock (_stashLock)
-            {
-                _stashedFrame?.Dispose();
-                _stashedFrame = null;
-            }
-
-            // 销毁私有纹理（与消费侧读回互斥）
-            lock (_captureGate)
-            {
-                _gpuTexture?.Dispose();
-                _gpuTexture = null;
-                _gpuWidth = _gpuHeight = 0;
-                _gpuFrameTs = 0;
-                _readbackPixels = null;
-            }
-
-            try { _winrtDevice?.Dispose(); } catch { }
-            _winrtDevice = null;
-            try { _context?.Dispose(); } catch { }
-            try { _device?.Dispose(); } catch { }
-            _context = null; _device = null;
-            _captureItem = null;
-            _monitor = IntPtr.Zero;
+            if (_pump?.Close(DispatchTimeout) == false)
+                RelayAgent.LogQuiet("[capture] WGC 停止超时，泵线程返回后将继续释放资源");
         }
 
         private void StopOnPumpThread()
         {
-            try { if (_session != null) { try { _session.Dispose(); } catch { } _session = null; } } catch { }
-            try { if (_pool != null) { try { _pool.FrameArrived -= OnFrameArrived; } catch { } try { _pool.Dispose(); } catch { } _pool = null; } } catch { }
-            _captureItem = null;
+            lock (_captureGate)
+            {
+                try { _frames.Reset(null); } catch { }
+                try { if (_pool != null && _frameHandler != null) _pool.FrameArrived -= _frameHandler; } catch { }
+                _frameHandler = null;
+                try { _session?.Dispose(); } catch { }
+                _session = null;
+                try { _pool?.Dispose(); } catch { }
+                _pool = null;
+                ResetTextures();
+                try { _winrtDevice?.Dispose(); } catch { }
+                _winrtDevice = null;
+                try { _context?.Dispose(); } catch { }
+                try { _device?.Dispose(); } catch { }
+                _context = null;
+                _device = null;
+                _captureItem = null;
+                _monitor = _hWnd = IntPtr.Zero;
+                _captureAdapterVendorId = 0;
+                _captureAdapterName = "";
+            }
         }
 
         private static Windows.Graphics.Capture.GraphicsCaptureItem? TryCreateFromWindowId(IntPtr hwnd)
@@ -349,52 +346,17 @@ namespace SoulLink.Relay
             {
                 var levels = new[] { FeatureLevel.Level_11_1, FeatureLevel.Level_11_0, FeatureLevel.Level_10_1, FeatureLevel.Level_10_0 };
                 var hr = Vortice.Direct3D11.D3D11.D3D11CreateDevice(IntPtr.Zero, DriverType.Hardware, DeviceCreationFlags.BgraSupport, levels, out var device, out _, out var context);
-                if (!hr.Success || device == null)
+                if (!hr.Success || device == null || context == null)
+                {
+                    context?.Dispose();
+                    device?.Dispose();
                     hr = Vortice.Direct3D11.D3D11.D3D11CreateDevice(IntPtr.Zero, DriverType.Warp, DeviceCreationFlags.BgraSupport, levels, out device, out _, out context);
-                if (!hr.Success || device == null) return false;
+                }
                 _device = device;
                 _context = context;
-                return true;
+                return hr.Success && device != null && context != null;
             }
             catch { return false; }
-        }
-
-        // ── 泵线程 ─────────────────────────────────────────────────────────
-        private void EnsureWgcPumpThread()
-        {
-            if (_wgcPumpThread != null && _wgcPumpThread.IsAlive && !_wgcActions.IsAddingCompleted) return;
-            // 旧集合不 Dispose：旧泵线程可能仍在排干最后的动作，Dispose 会让枚举抛异常击穿泵循环。
-            _wgcActions = new BlockingCollection<Action>();
-            _wgcPumpThread = new Thread(WgcPumpLoop) { IsBackground = true, Name = "SoulLinkWgcCapture" };
-            _wgcPumpThread.Start();
-        }
-
-        private void WgcPumpLoop()
-        {
-            foreach (var action in _wgcActions.GetConsumingEnumerable()) action();
-        }
-
-        /// <summary>在 WGC 专属泵线程上同步执行（FFmpeg run_on_wgc_thread 同款），
-        /// 绝不退化为调用线程内联（跨线程抛 RPC_E_WRONG_THREAD）。</summary>
-        private void RunOnWgcThread(Action action)
-        {
-            if (Thread.CurrentThread == _wgcPumpThread) { action(); return; }
-            EnsureWgcPumpThread();
-            var done = new ManualResetEventSlim(false);
-            var cancelled = false;
-            Exception? error = null;
-            _wgcActions.Add(() =>
-            {
-                try { if (!cancelled) action(); }
-                catch (Exception e) { error = e; }
-                finally { done.Set(); }
-            });
-            if (!done.Wait(TimeSpan.FromSeconds(WgcDispatchTimeoutSeconds)))
-            {
-                cancelled = true;
-                throw new TimeoutException("WGC 泵线程执行超时（" + WgcDispatchTimeoutSeconds + "s）");
-            }
-            if (error != null) throw error;
         }
 
         // ── 消费侧 ─────────────────────────────────────────────────────────
@@ -416,6 +378,7 @@ namespace SoulLink.Relay
             if (!_running) return false;
             lock (_captureGate)
             {
+                if (!_running) return false;
                 // ★ P0-F(D03)：先消费 stash（CopyResource 到私有纹理），零拷贝拿到的才是新帧
                 ConsumeStash();
                 var gpuTex = _gpuTexture;
@@ -460,11 +423,20 @@ namespace SoulLink.Relay
         {
             width = 0; height = 0;
             ReopenChangedPrimaryMonitor();
-            if (ensureRunning && !_running) AddRef();
+            if (ensureRunning && !_running)
+            {
+                lock (_lifeGate)
+                {
+                    if (_disposed) return null;
+                    if (_refCount == 0) AddRef();
+                    else Start();
+                }
+            }
             if (!_running) return null;
 
             lock (_captureGate)
             {
+                if (!_running) return null;
                 // 阶段0：取走 stash 帧（到达线程写的最新帧），检出期内拷贝到私有纹理后检入
                 ConsumeStash();
 
@@ -477,8 +449,13 @@ namespace SoulLink.Relay
                 width = _gpuWidth; height = _gpuHeight;
                 if (reuseUnchangedBgra && _readbackPixels != null && _readbackRevision == _textureRevision)
                     return _readbackPixels;
-                var bgra = ReadBackTexture(device, context, gpuTex, width, height);
-                if (bgra == null) return null;
+                var bgra = _readback.Read(device, context, gpuTex, width, height);
+                if (bgra == null)
+                {
+                    _readbackPixels = null;
+                    width = height = 0;
+                    return null;
+                }
 
                 // ★ E：warmup 门——仅会话首 30 帧丢弃全黑过渡帧（DWM 起始黑过渡）；
                 //   稳态放行真实暗内容（不误杀加载/暗场），只计数 + 节流日志。
@@ -506,8 +483,12 @@ namespace SoulLink.Relay
         private void ReopenChangedPrimaryMonitor()
         {
             if (!capturePrimaryDisplay || !_running || _monitor == MonitorFromPoint(default, MONITOR_DEFAULTTOPRIMARY)) return;
-            Stop();
-            Start();
+            lock (_lifeGate)
+            {
+                if (!_running || _monitor == MonitorFromPoint(default, MONITOR_DEFAULTTOPRIMARY)) return;
+                Stop();
+                Start();
+            }
         }
 
         /// <summary>
@@ -517,29 +498,16 @@ namespace SoulLink.Relay
         /// </summary>
         private void ConsumeStash()
         {
-            Windows.Graphics.Capture.Direct3D11CaptureFrame? frame;
-            long generation;
-            lock (_stashLock)
-            {
-                frame = _stashedFrame;
-                _stashedFrame = null;
-                generation = _stashedGeneration;
-            }
+            var frame = _frames.Take();
             if (frame == null) return;
-            try { ProcessStashedFrame(frame, generation); }
-            catch { }
-            finally { frame.Dispose(); }   // 检入归还池（渲染已完成，buffer 交还 DWM）
+            try { ProcessStashedFrame(ref frame); }
+            catch { ResetTextures(); }
+            finally { frame?.Dispose(); }
         }
 
-        /// <summary>
-        /// 消费侧处理 stash 帧：代数守卫 → ContentSize 变化检测/Recreate → 检出期内拷贝到私有纹理。
-        /// 必须在帧对象 Dispose（检入）前调用；调用方保证帧在检出期内。
-        /// </summary>
-        private void ProcessStashedFrame(Windows.Graphics.Capture.Direct3D11CaptureFrame frame, long generation)
+        private void ProcessStashedFrame(ref Windows.Graphics.Capture.Direct3D11CaptureFrame? frame)
         {
-            // Recreate 竞态守卫：旧帧池（Recreate 前）的遗留帧直接丢弃，避免旧尺寸帧反向 Recreate
-            if (generation != Interlocked.Read(ref _poolGeneration)) return;
-
+            if (frame == null) return;
             var contentSize = frame.ContentSize;
 
             // ★ B：ContentSize 变化 → Recreate + 帧池代数自增（FFmpeg gfxcapture 同款）
@@ -551,24 +519,27 @@ namespace SoulLink.Relay
 
                 var pool = _pool;
                 var winrtDevice = _winrtDevice;
-                if (pool == null || winrtDevice == null) return;
+                var pump = _pump;
+                if (pool == null || winrtDevice == null || pump == null) return;
 
                 try
                 {
-                    // Recreate 必须在帧池创建线程（泵线程）执行；失败异常兜底记录并跳过本帧
-                    RunOnWgcThread(() =>
-                    {
-                        pool.Recreate(winrtDevice, Windows.Graphics.DirectX.DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, contentSize);
-                        Interlocked.Increment(ref _poolGeneration);   // 此后到达的帧属新池
-                    });
+                    // Return all checked-out buffers before Recreate. Frame callbacks that
+                    // started before this reset can no longer publish into the new pool.
+                    _frames.Reset(null);
+                    var old = frame;
+                    frame = null;
+                    old.Dispose();
+                    pump.Invoke(() => pool.Recreate(winrtDevice,
+                        Windows.Graphics.DirectX.DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, contentSize), DispatchTimeout);
+                    _frames.Reset(pump);
                 }
                 catch (Exception e)
                 {
+                    _running = false;
+                    pump.Close(TimeSpan.Zero);
                     // Recreate 失败必须响亮：作废私有纹理与时间戳，让上层感知（返回空），下帧重试
-                    _gpuTexture?.Dispose();
-                    _gpuTexture = null;
-                    _gpuWidth = _gpuHeight = 0;
-                    _gpuFrameTs = 0;
+                    ResetTextures();
                     RelayAgent.LogQuiet("[capture] WGC Recreate 失败：" + e.GetType().Name + "：" + e.Message);
                     return;
                 }
@@ -576,10 +547,7 @@ namespace SoulLink.Relay
                 RelayAgent.LogQuiet("[capture] WGC Recreate：" + _poolSize.Width + "x" + _poolSize.Height
                     + " -> " + contentSize.Width + "x" + contentSize.Height);
                 _poolSize = contentSize;
-                _gpuTexture?.Dispose();
-                _gpuTexture = null;
-                _gpuWidth = _gpuHeight = 0;
-                _gpuFrameTs = 0;
+                ResetTextures();
                 // 本帧 surface 仍是 Recreate 前旧尺寸，跳过，待新尺寸帧到达再渲染
                 return;
             }
@@ -596,12 +564,22 @@ namespace SoulLink.Relay
             _gpuFrameTs = frame.SystemRelativeTime.Ticks;
         }
 
+        // Called under _captureGate. A resize or device restart retires both sides of the copy.
+        private void ResetTextures()
+        {
+            _readback.Dispose();
+            _readbackPixels = null;
+            _gpuFrameTs = 0;
+            _gpuWidth = _gpuHeight = 0;
+            try { _gpuTexture?.Dispose(); } catch { }
+            _gpuTexture = null;
+        }
+
         /// <summary>私有 GPU 纹理（DEFAULT usage，尺寸=池尺寸），尺寸变化时惰性重建。</summary>
         private void EnsureGpuTexture(int width, int height)
         {
             if (_gpuTexture != null && _gpuWidth == width && _gpuHeight == height) return;
-            _gpuTexture?.Dispose();
-            _gpuTexture = null;
+            ResetTextures();
             var device = _device;
             if (device == null || width <= 0 || height <= 0) return;
             _gpuTexture = device.CreateTexture2D(new Texture2DDescription
@@ -630,7 +608,7 @@ namespace SoulLink.Relay
                 var surface = frame.Surface;
                 IntPtr surfNative = ((WinRT.IWinRTObject)surface).NativeObject.ThisPtr;
                 Guid iidAccess = new Guid("a9b3d012-3df2-4ee3-b8d1-8695f457d3c1");
-                if (Marshal.QueryInterface(surfNative, ref iidAccess, out IntPtr pAccess) < 0 || pAccess == IntPtr.Zero) return null;
+                if (Marshal.QueryInterface(surfNative, in iidAccess, out IntPtr pAccess) < 0 || pAccess == IntPtr.Zero) return null;
                 try
                 {
                     var access = (IDirect3DDxgiInterfaceAccess)Marshal.GetObjectForIUnknown(pAccess);
@@ -665,6 +643,7 @@ namespace SoulLink.Relay
 
         internal StillCaptureImage.Pixels CaptureStillBgra(CancellationToken ct)
         {
+            if (_disposed) return default;
             ID3D11Device? device = null;
             ID3D11DeviceContext? context = null;
             IntPtr winrtPtr = IntPtr.Zero;
@@ -679,7 +658,7 @@ namespace SoulLink.Relay
                 using var dxgiDevice = device.QueryInterface<IDXGIDevice>();
                 int ch = CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice.NativePointer, out winrtPtr);
                 if (ch < 0) return new(null, Status: StillCaptureStatus.BackendUnavailable);
-                var winrtDev = WinRT.ComWrappersSupport.CreateRcwForComObject<Windows.Graphics.DirectX.Direct3D11.IDirect3DDevice>(winrtPtr);
+                using var winrtDev = WinRT.ComWrappersSupport.CreateRcwForComObject<Windows.Graphics.DirectX.Direct3D11.IDirect3DDevice>(winrtPtr);
 
                 var item = CreateCaptureItem(out _, out IntPtr monitor);
                 if (item == null) return new(null, Status: StillCaptureStatus.BackendUnavailable);
@@ -697,6 +676,7 @@ namespace SoulLink.Relay
                 TrySetCursorCaptureEnabled(sess, false);
                 sess.StartCapture();
 
+                using var readback = new Readback();
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 StillCaptureImage.Pixels result = default;
                 while (sw.ElapsedMilliseconds < 750)
@@ -707,7 +687,7 @@ namespace SoulLink.Relay
                     if (frame.ContentSize.Width != w || frame.ContentSize.Height != h) return default;
                     using var srcTex = GetSurfaceTexture(frame);
                     if (srcTex == null) continue;
-                    var bgra = ReadBackTexture(device, context, srcTex, w, h);
+                    var bgra = readback.Read(device, context, srcTex, w, h);
                     if (bgra == null) continue;
                     if (capturePrimaryDisplay && monitor != MonitorFromPoint(default, MONITOR_DEFAULTTOPRIMARY)) return default;
                     if (StillCaptureImage.HasColor(bgra)) return new(bgra, w, h);
@@ -725,49 +705,64 @@ namespace SoulLink.Relay
             }
         }
 
-        /// <summary>GPU 纹理 → CPU BGRA（staging + CopyResource + Map）。</summary>
-        private static byte[]? ReadBackTexture(ID3D11Device device, ID3D11DeviceContext context, ID3D11Texture2D srcTex, int width, int height)
+        // The staging surface belongs to the capture instance, never to an encoder. Only
+        // tight, immutable snapshots may outlive Unmap or cross a consumer boundary.
+        internal sealed class Readback : IDisposable
         {
-            try
+            private ID3D11Device? _device;
+            private int _width, _height;
+            internal ID3D11Texture2D? Staging { get; private set; }
+
+            public void Dispose()
             {
-                var desc = new Texture2DDescription
-                {
-                    Width = (uint)width,
-                    Height = (uint)height,
-                    MipLevels = 1,
-                    ArraySize = 1,
-                    Format = Format.B8G8R8A8_UNorm,
-                    SampleDescription = new SampleDescription(1, 0),
-                    Usage = ResourceUsage.Staging,
-                    BindFlags = BindFlags.None,
-                    CPUAccessFlags = CpuAccessFlags.Read,
-                    MiscFlags = ResourceOptionFlags.None
-                };
-                var staging = device.CreateTexture2D(desc);
+                var old = Staging;
+                Staging = null;
+                _device = null;
+                try { old?.Dispose(); } catch { }
+            }
+
+            internal byte[]? Read(ID3D11Device device, ID3D11DeviceContext context, ID3D11Texture2D srcTex,
+                int width, int height)
+            {
                 try
                 {
+                    if (width <= 0 || height <= 0) { Dispose(); return null; }
+                    if (Staging == null || !ReferenceEquals(device, _device) || width != _width || height != _height)
+                    {
+                        Dispose();
+                        Staging = device.CreateTexture2D(new Texture2DDescription
+                        {
+                            Width = (uint)width, Height = (uint)height, MipLevels = 1, ArraySize = 1,
+                            Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
+                            Usage = ResourceUsage.Staging, CPUAccessFlags = CpuAccessFlags.Read
+                        });
+                        _device = device;
+                        _width = width; _height = height;
+                    }
+                    var staging = Staging;
                     context.CopyResource(staging, srcTex);
                     var mapped = context.Map(staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
                     try
                     {
-                        int rowPitch = (int)mapped.RowPitch;
-                        var tight = new byte[width * 4 * height];
-                        if (rowPitch == width * 4)
+                        int rowPitch = checked((int)mapped.RowPitch);
+                        int stride = checked(width * 4);
+                        if (rowPitch < stride || mapped.DataPointer == IntPtr.Zero) throw new InvalidOperationException();
+                        var tight = GC.AllocateUninitializedArray<byte>(checked(stride * height));
+                        if (rowPitch == stride)
                         {
                             Marshal.Copy(mapped.DataPointer, tight, 0, tight.Length);
                         }
                         else
                         {
                             for (int y = 0; y < height; y++)
-                                Marshal.Copy(IntPtr.Add(mapped.DataPointer, y * rowPitch), tight, y * width * 4, width * 4);
+                                Marshal.Copy(IntPtr.Add(mapped.DataPointer, checked(y * rowPitch)), tight, y * stride, stride);
                         }
                         return tight;
                     }
                     finally { context.Unmap(staging, 0); }
                 }
-                finally { staging.Dispose(); }
+                catch { Dispose(); return null; }
             }
-            catch { return null; }
         }
 
         // ── 版本检测后的属性设置 ───────────────────────────────────────────
@@ -811,7 +806,18 @@ namespace SoulLink.Relay
         [ComImport, Guid("a9b3d012-3df2-4ee3-b8d1-8695f457d3c1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface IDirect3DDxgiInterfaceAccess { [PreserveSig] int GetInterface([In] ref Guid iid, [Out] out IntPtr pObject); }
 
-        public void Dispose() => Stop();
+        public void Dispose()
+        {
+            lock (_lifeGate)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _refCount = 0;
+                _graceCts?.Cancel();
+                _graceCts = null;
+                Stop();
+            }
+        }
     }
 #else
     // 无版本 TFM：不引用 WinRT/Vortice。文件为空（类型在版本化 TFM 才有）。

@@ -93,6 +93,48 @@ internal static partial class CoopMainOnlineRuntime
         return result;
     }
 
+    internal static AutomationFlow? RecoverySource(CoopMainOnlineKey key, string accountId) =>
+        FlowRunner.SnapshotScheduleFlows(App.Config, []).Where(f => CoopPlanRecovery.Candidate(f, key, accountId))
+            .Take(2).ToArray() is [var source] ? source : null;
+
+    internal static CoopMainOnlineSettings? RecoveryPreview(AutomationFlow source, CoopMainOnlineKey key, string accountId)
+    {
+        CoopMainOnlineSettings? preview = null;
+        FlowRunner.TryEditIdleFlow(source.Id, () =>
+        {
+            if (CoopPlanRecovery.Split(source, key, accountId, DateTime.Now) is { } split)
+                preview = CoopMainOnlinePlan.ReadSettings(split.Plan) with { Enabled = source.Enabled && !source.Paused };
+        });
+        return preview;
+    }
+
+    internal static Task RecoverAsync(CoopMainOnlineKey key, string accountId, AutomationFlow source) => Task.Run(() =>
+    {
+        var cfg = App.Config;
+        if (!FlowRunner.TryEditIdleFlows([source.Id, key.FlowId], () =>
+        {
+            if (!ReferenceEquals(cfg, App.Config) || !ReferenceEquals(source, RecoverySource(key, accountId)) ||
+                FindFlow(key) != null || CoopPlanRecovery.Split(source, key, accountId, DateTime.Now) is not { } split)
+                throw new InvalidOperationException("旧流程已变化、存在待确认动作或分支无法独立拆分，请先检查原流程。");
+            if (!TryTarget(Volatile.Read(ref _current), key, accountId, SoloGroup(split.Plan), out _, out _))
+                throw new InvalidOperationException("当前角色或会话绑定不可用，请重新检查。");
+            var report = FlowValidator.Validate(split.Plan, cfg);
+            if (report.HasError) throw new InvalidOperationException(report.ToText());
+            if (split.Remainder is { } rest && FlowValidator.ValidateStructure(rest) is { HasError: true } invalid)
+                throw new InvalidOperationException(invalid.ToText());
+            int index = cfg.Automations.IndexOf(source);
+            cfg.Automations[index] = split.Remainder ?? split.Plan;
+            if (split.Remainder != null) cfg.Automations.Add(split.Plan);
+            try { ConfigStore.SaveConfirmed(cfg); }
+            catch
+            {
+                if (split.Remainder != null) cfg.Automations.Remove(split.Plan);
+                cfg.Automations[index] = source;
+                throw;
+            }
+        })) throw new InvalidOperationException("流程正在执行，请稍后再修复。");
+    });
+
     internal static Task<AutomationFlow> GenerateAsync(CoopMainOnlineKey key, string accountId, CoopMainOnlineSettings settings)
         => Task.Run(() =>
         {
@@ -104,7 +146,8 @@ internal static partial class CoopMainOnlineRuntime
             var dragons = BgiDataCenter.ListConfigs(account.UserName, "OneDragon");
             if (!groups.Contains(settings.SoloGroup, StringComparer.Ordinal)
                 || (settings.SoloDragon.Length > 0 && !dragons.Contains(settings.SoloDragon, StringComparer.Ordinal))
-                || !Known(settings.WhileWaiting) || !Known(settings.AfterHostedRide) || !Known(settings.OnRouteB)
+                || !Known(settings.WhileWaiting) || !Known(settings.AfterHostedRide) ||
+                   !Known(settings.OnHostedRideFailure) || !Known(settings.OnRouteB)
                 || (settings.JoinWhen == CoopMainOnlineJoinWhen.AfterTask && !Known(settings.BeforeJoin)))
                 throw new InvalidOperationException("所选配置组或一条龙已变更，请重新选择。");
             var now = DateTime.Now;

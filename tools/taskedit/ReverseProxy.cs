@@ -138,6 +138,27 @@ namespace SoulLink.TaskEdit
             };
         }
 
+        internal async Task<bool> EditorEnabledAsync(CancellationToken ct)
+        {
+            string url = _baseUrl, token = UpstreamToken;
+            if (url.Length == 0 || token.Length == 0) return false;
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, url + "/api/bgi/editor/enabled");
+                req.Headers.Add("Cookie", UpstreamCookieName + "=" + token);
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(3));
+                using var response = await Http.SendAsync(req, timeout.Token).ConfigureAwait(false);
+                if (response.StatusCode != HttpStatusCode.OK) return false;
+                using var doc = System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(timeout.Token).ConfigureAwait(false));
+                return doc.RootElement.TryGetProperty("ok", out var ok) && ok.ValueKind == System.Text.Json.JsonValueKind.True;
+            }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or InvalidOperationException)
+            {
+                return false;
+            }
+        }
+
         internal string EditorState(string account, string root)
         {
             string url = _baseUrl, token = UpstreamToken;
@@ -266,6 +287,11 @@ namespace SoulLink.TaskEdit
                     request.Headers.TryAddWithoutValidation("Cookie", UpstreamCookieName + "=" + token);
             }
             catch { }
+
+            // Never trust this marker from the network. X-Forwarded-* was stripped above.
+            if (ctx.Request.Url?.AbsolutePath == "/api/overview/devices" &&
+                SoulLink.Services.LocalWebPeer.IsCurrentUser(ctx.Request))
+                request.Headers.TryAddWithoutValidation("X-Forwarded-SoulLink-Owner", "1");
 
             // 让主程序知道真实来源（诊断用；不参与鉴权）
             try

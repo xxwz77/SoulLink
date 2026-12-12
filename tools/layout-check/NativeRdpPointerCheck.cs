@@ -45,6 +45,7 @@ internal static class NativeRdpPointerCheck
 
             foreach (var tile in new[] { cpu, gpu })
             {
+                CheckFreeLookPointer((FrameworkElement)tile.Host.Child);
                 Require(tile.Press() && tile.ClickEvents == 1 && ReferenceEquals(tile, selected),
                     "tile selection tunnels to exact picture and begins takeover");
                 Require(tile.State == NativeManualCondition.Unlocking, "takeover is pending before reader poll");
@@ -73,6 +74,44 @@ internal static class NativeRdpPointerCheck
             Console.WriteLine("PASS: WPF CPU/GPU capture routing, 350ms hold across status polling, local release, pointer-leave relock, and tile switching");
         }
         finally { window.Close(); }
+    }
+
+    private static void CheckFreeLookPointer(FrameworkElement surface)
+    {
+        // 只替换屏幕裁剪调用，不接管测试机鼠标。WPF 的布局、DPI 和光标查询走实际事件。
+        var content = surface is Image image ? VisualTreeHelper.GetContentBounds(image) : new Rect(surface.RenderSize);
+        var visible = NativeRdpPictureGeometry.VisibleBounds(surface, surface, content);
+        var expected = NativeRdpPictureGeometry.ScreenPixels(surface, visible);
+        int calls = 0, releases = 0;
+        Int32Rect last = default;
+        Cursor Query()
+        {
+            var query = new QueryCursorEventArgs(Mouse.PrimaryDevice, Environment.TickCount)
+                { RoutedEvent = Mouse.QueryCursorEvent, Cursor = Cursors.None };
+            surface.RaiseEvent(query);
+            return query.Cursor;
+        }
+        surface.Cursor = Cursors.Cross;
+        using var pointer = new NativeLookPointer(surface, (x,y,w,h) =>
+        {
+            calls++;
+            last = new(x,y,w,h);
+            return true;
+        }, () => releases++);
+        Require(pointer.Update(visible) && Query() == Cursors.Arrow, "free-look local pointer is visible");
+        Require(last == expected && last.Width > 100 && last.Height > 100, "clip follows visible picture instead of 3x3");
+        Require(pointer.Update(visible) && calls == 1, "unchanged viewport does not reapply clip");
+        visible.Width /= 2;
+        Require(pointer.Update(visible) && calls == 2 && last.Width < expected.Width, "resize refreshes bounds");
+        Require(!pointer.Update(Rect.Empty), "no capture on hidden picture");
+        pointer.Dispose();
+        pointer.Dispose();
+        Require(releases == 1 && Query() == Cursors.Cross, "exit restores prior cursor exactly once");
+        using (var rejected = new NativeLookPointer(surface, (_,_,_,_) => false, () => releases++))
+            Require(!rejected.Update(visible), "failed capture is not active");
+        Require(releases == 1 && Query() == Cursors.Cross, "failed start does not release another clip");
+        surface.ClearValue(FrameworkElement.CursorProperty);
+        Console.WriteLine("PASS: SoulLink RDP free-look visible cursor, picture bounds, resize, failed start and exit");
     }
 
     private static int HoldAcrossStatusPoll(Tile tile)

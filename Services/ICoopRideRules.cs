@@ -41,10 +41,14 @@ internal sealed record CoopMainRoleWindow(TimeOnly Start, TimeOnly Switch, Guid 
 
     internal DateOnly Cycle(DateTime localTime) => DateOnly.FromDateTime(
         TimeOnly.FromDateTime(localTime) >= Start ? localTime : localTime.AddDays(-1));
+
+    internal bool AllowsJoin(DateTime localTime, bool guestConfirmed, bool stopped, bool manual)
+        => (!stopped || manual) && (RoleAt(localTime) == LocalRole.Alternate || guestConfirmed);
 }
 
 internal interface ICoopMainRoleWindowSource
 {
+    bool HoldRoleWindowAfterRide(CoopPresenceAccess access, CoopSelection selection, CoopPresenceRide ride) => false;
     CoopMainRoleWindow? RoleWindow(CoopMainOnlineKey key, string accountId);
     bool GuestCycleConfirmed(CoopMainOnlineKey key, string accountId, CoopMainRoleWindow window, DateOnly cycle);
     void ConfirmGuestCycle(CoopMainOnlineKey key, string accountId, CoopMainRoleWindow window, DateOnly cycle);

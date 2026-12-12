@@ -38,7 +38,12 @@ namespace SoulLink.Relay
         private static IScreenCapture? _capture;
         private static IScreenCapture Capture => _capture!;
         private static readonly object Gate = new();
-        private static readonly List<VideoFrame> Ring = new();
+        internal static readonly SharedVideoFrame CloudReadback = new();
+        private static readonly Queue<VideoFrame> Ring = new();
+        private static VideoFrame? _latest;
+        private static long _historyBytes;
+        private static DateTime _nextRecordingIdr;
+        private static readonly List<RecordingWindow> PendingRecordings = new();
         private static int _publishedParameterVersion = -1;
         private static long _publishedCaptureGeneration = -1;
 
@@ -219,6 +224,8 @@ namespace SoulLink.Relay
                 int old = _captureMode;
                 _capturePrimaryDisplay = capturePrimaryDisplay;
                 _captureMode = mode; _captureModeVersion++; _captureSwitchRequested = true;
+                CloudReadback.Clear();
+                ResetHistory("采集模式已切换");
                 ResetViewerBacklogs();
                 RelayAgent.LogQuiet("[capture] 请求热切后端 mode=" + old + " → " + mode + "；等待视频线程切换");
                 RecomputeLifecycle();
@@ -226,7 +233,7 @@ namespace SoulLink.Relay
         }
 
 #if WGC
-        internal static WgcCapture CreateWgcCapture(bool reuseUnchangedBgra = false)
+        internal static WgcCapture CreateWgcCapture(bool reuseUnchangedBgra = true)
             => new(reuseUnchangedBgra, capturePrimaryDisplay: _capturePrimaryDisplay);
 #endif
 
@@ -240,6 +247,7 @@ namespace SoulLink.Relay
                 if (_videoParameters == value) return;
                 _videoParameters = value;
                 _videoParameterVersion++;
+                ResetHistory("视频参数已切换");
                 ResetViewerBacklogs();
                 // 空闲时只保存参数；下次有观众/录像才用新值创建编码器。
                 RecomputeLifecycle();
@@ -704,7 +712,7 @@ namespace SoulLink.Relay
             try
             {
                 Directory.CreateDirectory(dir);
-                string probe = Path.Combine(dir, ".write-probe");
+                string probe = Path.Combine(dir, ".write-probe-" + Guid.NewGuid().ToString("N"));
                 File.WriteAllText(probe, "ok");
                 File.Delete(probe);
                 return true;
@@ -761,7 +769,7 @@ namespace SoulLink.Relay
                 lock (Gate)
                 {
                     if (Ring.Count < 2) return 0;
-                    double sec = (Ring[^1].At - Ring[0].At).TotalSeconds;
+                    double sec = (_latest!.At - Ring.Peek().At).TotalSeconds;
                     return sec > 0.001 ? (Ring.Count - 1) / sec : 0;
                 }
             }
@@ -771,11 +779,9 @@ namespace SoulLink.Relay
         {
             lock (Gate)
             {
-                long bytes = 0;
-                foreach (var f in Ring) bytes += f.Nal.Length;
-                double actualFps = Ring.Count >= 2 ? (Ring.Count - 1) / Math.Max(0.001, (Ring[^1].At - Ring[0].At).TotalSeconds) : 0;
+                double actualFps = MeasuredFps;
                 return (_worker?.IsAlive == true ? "running" : "stopped") + "|fps=" + _fps + "|quality=" + _quality
-                    + "|frames=" + Ring.Count + "|bytes=" + bytes + "|total=" + _totalFrames
+                    + "|frames=" + Ring.Count + "|bytes=" + _historyBytes + "|total=" + _totalFrames
                     + "|size=" + _width + "x" + _height + "|session=" + _sessionId
                     + "|capture=" + CaptureBackendName + "|codec=H264|viewers=" + Viewers.Count
                     + "|pipelineRunning=" + (_worker?.IsAlive == true ? 1 : 0)
@@ -803,6 +809,11 @@ namespace SoulLink.Relay
             lock (Gate)
             {
                 if (!StartCore(fps, quality, keepSeconds, sessionId, out message)) return false;
+                if (!_recordRequested)
+                {
+                    ResetHistory("录像重新开始");
+                    _forceKeyFrame = true;
+                }
                 _recordRequested = true;
                 RecomputeLifecycle();
                 return true;
@@ -845,21 +856,53 @@ namespace SoulLink.Relay
             lock (Gate)
             {
                 _recordRequested = false;
-                TrimFrames(DateTime.Now, _fps, _keepSeconds);
-                if (Ring.Capacity > 300) Ring.TrimExcess();
+                ResetHistory("录像已停止");
+                Ring.TrimExcess();
                 RecomputeLifecycle();
             }
         }
 
         // Stream viewers have their own bounded queues. Only recording needs a clip-length history.
-        private static void TrimFrames(DateTime now, int fps, int keepSeconds)
+        private static void ResetHistory(string reason)
         {
+            Ring.Clear();
+            _historyBytes = 0;
+            _latest = null;
+            _nextRecordingIdr = default;
+            foreach (var window in PendingRecordings)
+                window.Interrupted.TrySetResult(reason);
+            PendingRecordings.Clear();
+        }
+
+        // Called under Gate by both encoders. Queued NAL arrays are immutable and shared by reference.
+        private static void PublishHistory(VideoFrame frame, int fps, int keepSeconds, int parameterVersion, long captureGeneration)
+        {
+            if (_latest != null && (_publishedParameterVersion != parameterVersion ||
+                _publishedCaptureGeneration != captureGeneration))
+                ResetHistory("采集后端已切换");
+            _publishedParameterVersion = parameterVersion;
+            _publishedCaptureGeneration = captureGeneration;
+            Ring.Enqueue(frame);
+            _latest = frame;
+            _historyBytes += frame.Nal.Length;
+            foreach (var window in PendingRecordings)
+                if (frame.At <= window.End) window.Frames.Add(frame);
+
+            // NVENC uses an infinite GOP. Without recording-only IDR requests the sole keyframe
+            // ages out even though the history is full. Drive requests from published frames.
+            if (_recordRequested && (frame.KeyFrame || frame.At >= _nextRecordingIdr))
+            {
+                if (!frame.KeyFrame) _forceKeyFrame = true;
+                _nextRecordingIdr = frame.At.AddSeconds(Math.Clamp(keepSeconds / 4, 1, 5));
+            }
             int seconds = _recordRequested ? keepSeconds : 1;
-            int limit = _recordRequested ? Math.Max(300, fps * seconds * 2) : fps + 1;
-            var cutoff = now.AddSeconds(-seconds);
-            int remove = Math.Max(0, Ring.Count - limit);
-            while (remove < Ring.Count && Ring[remove].At < cutoff) remove++;
-            if (remove > 0) Ring.RemoveRange(0, remove);
+            // A viewer leaving lowers fps. Keep the frames already produced at the higher rate.
+            int limit = _recordRequested
+                ? Math.Max(300, Math.Max(_videoParameters.Stream, _videoParameters.Record) * seconds * 2)
+                : fps + 1;
+            var cutoff = frame.At.AddSeconds(-seconds);
+            while (Ring.Count > limit || Ring.Peek().At < cutoff)
+                _historyBytes -= Ring.Dequeue().Nal.Length;
         }
 
         private static void RecomputeLifecycle()
@@ -876,6 +919,7 @@ namespace SoulLink.Relay
                 _remoteControlEnabled = enabled;
                 if (!enabled)
                 {
+                    CloudReadback.Clear();
                     foreach (var viewer in Viewers.Values) CloseViewer(viewer);
                     Viewers.Clear();
                 }
@@ -890,7 +934,7 @@ namespace SoulLink.Relay
 
         public static void Shutdown(int waitMs = 1500)
         {
-            lock (Gate) { _recordRequested = false; SetRemoteControl(false); }
+            lock (Gate) { _recordRequested = false; ResetHistory("代理正在退出"); SetRemoteControl(false); }
             try { var t = _worker; if (t != null && t.IsAlive) t.Join(waitMs); } catch { }
         }
 
@@ -1080,15 +1124,13 @@ namespace SoulLink.Relay
                                             nv12Buffer = null;
                                             zeroCopyFailStreak = 0;   // ★ P0-E：成功清零连续失败计数
                                             frameIndex++; _noNalFrames = 0; _lastNalAt = DateTime.UtcNow;
-                                            var zFrame = new VideoFrame { Nal = zNal, At = DateTime.Now, KeyFrame = IsKeyFrame(zNal) };
+                                            var zFrame = new VideoFrame { Nal = zNal, At = DateTime.UtcNow, KeyFrame = IsKeyFrame(zNal) };
                                             lock (Gate)
                                             {
                                                 if (_stopRequested || parameterVersion != _videoParameterVersion || _captureSwitchRequested)
                                                     continue;
                                                 Interlocked.Exchange(ref _healthCaptureAt, Environment.TickCount64);
-                                                Ring.Add(zFrame);
-                                                _publishedParameterVersion = parameterVersion;
-                                                _publishedCaptureGeneration = captureGeneration;
+                                                PublishHistory(zFrame, fps, keepSec, parameterVersion, captureGeneration);
                                                 _totalFrames++;
                                                 _captureMs = textureCaptureMs;
                                                 _convertMs = _zeroConvertMs;
@@ -1100,7 +1142,6 @@ namespace SoulLink.Relay
                                                     RelayAgent.LogQuiet("[video] 零拷贝管线 total=" + _totalFrames + " zeroMs=" + _zeroMs
                                                         + " convMs=" + _zeroConvertMs + " viewers=" + Viewers.Count + " loop=" + _loopSequence
                                                         + " queueDrops=" + _viewerQueueDrops + " queueDepthMax=" + _viewerQueueDepthMax);
-                                                TrimFrames(zFrame.At, fps, keepSec);
                                                 PublishToViewers(zFrame);
                                             }
                                             // ★ 零拷贝首帧 PSNR 诊断（只跑一次）：GPU NV12 vs CPU 路径 NV12 同帧对比
@@ -1197,6 +1238,19 @@ namespace SoulLink.Relay
                         continue;
                     }
                     Interlocked.Exchange(ref _healthCaptureAt, Environment.TickCount64);
+                    if (CloudReadback.Enabled && !_captureSwitchRequested && !_stopRequested)
+                    {
+                        SharedVideoFrame.Target target = Capture switch
+                        {
+                            BitBltCapture { PublishesImmutablePixels: true } or DxgiDdaCapture { UsingBitBltFallback: true }
+                                => new(SharedVideoFrame.Source.DesktopWithCursor),
+#if WGC
+                            WgcCapture wgc when _captureMode != 0 || _captureProbeComplete => wgc.ShareTarget,
+#endif
+                            _ => default
+                        };
+                        CloudReadback.Publish(target, bgra, width, height, capturedAtTicks);
+                    }
                     bool captureChanged = captureGeneration != _captureSwapGeneration;
                     captureGeneration = _captureSwapGeneration;
                     if (captureChanged)
@@ -1236,7 +1290,8 @@ namespace SoulLink.Relay
                     else
                     {
                         // 其它后端（BitBlt / WGC）无 DDA 的 FRAME_INFO，沿用全帧字节比较。
-                        desktopChanged = captureChanged || previousBgra == null || !previousBgra.AsSpan().SequenceEqual(bgra);
+                        desktopChanged = captureChanged || previousBgra == null ||
+                            (!ReferenceEquals(previousBgra, bgra) && !previousBgra.AsSpan().SequenceEqual(bgra));
                     }
                     int ew = width & ~1, eh = height & ~1;
                     // ★ P0-D（2026-11-24）帧 pacing 与保活策略：
@@ -1265,7 +1320,7 @@ namespace SoulLink.Relay
                     if (Capture is DxgiDdaCapture) previousFrameSeq = currentFrameSeq;
                     previousBgra = bgra;
                     if (forceKeyFrame)
-                        RelayAgent.LogQuiet("[video] 新观众按需 IDR：即使画面静止也强制编码，不再被去重跳过");
+                        RelayAgent.LogQuiet("[video] 按需 IDR：即使画面静止也强制编码，不再被去重跳过");
 
                     if (encoder == null || encodedWidth != ew || encodedHeight != eh)
                     {
@@ -1310,7 +1365,13 @@ namespace SoulLink.Relay
                             + "(" + GpuAdapter.VendorHex(captureVendor) + "); 编码器=" + encoder.Name
                             + "; 同GPU=" + (captureVendor == GpuAdapter.NvidiaVendorId && encoder is NvencSdkEncoder ? "true" : "false")
                             + "; 零拷贝=" + (gpuConverter != null ? "可用" : "禁用"));
-                        lock (Gate) { _healthEncoder = encoder.Name; _width = ew; _height = eh; _configuredBitrate = encoder.ConfiguredBitrateKbps; _negotiatedBitrate = encoder.NegotiatedBitrateKbps; }
+                        lock (Gate)
+                        {
+                            if (_width != ew || _height != eh) ResetHistory("录像尺寸已变化");
+                            _healthEncoder = encoder.Name; _width = ew; _height = eh;
+                            _configuredBitrate = encoder.ConfiguredBitrateKbps;
+                            _negotiatedBitrate = encoder.NegotiatedBitrateKbps;
+                        }
                     }
 
                     var convertStart = Stopwatch.StartNew();
@@ -1323,7 +1384,7 @@ namespace SoulLink.Relay
                         long captureTimestamp = (long)Stopwatch.GetElapsedTime(workerStarted, capturedAtTicks).TotalMicroseconds;
                         long timestampUs = lastMfTimestampUs = Math.Max(lastMfTimestampUs + 1, captureTimestamp);
                         if (submittedMfFrames.Count == 8) submittedMfFrames.Dequeue();
-                        submittedMfFrames.Enqueue((timestampUs, _lastCaptureAt.ToLocalTime(), keepaliveFrame));
+                        submittedMfFrames.Enqueue((timestampUs, _lastCaptureAt, keepaliveFrame));
                         nal = mf.EncodeNv12(nv12Buffer, timestampUs, LifecycleChanged);
                         if (!mf.LastInputWasAccepted)
                         {
@@ -1392,7 +1453,8 @@ namespace SoulLink.Relay
                     _probeClock = null;
                     _captureProbeComplete = false;
                     _width = _height = 0;
-                    Ring.Clear(); Ring.TrimExcess();
+                    CloudReadback.Clear();
+                    ResetHistory("录像管线已结束"); Ring.TrimExcess();
                     if (_status != "error") _status = "idle";
                     _worker = null;
                     // A subscriber can arrive after the old worker observes the stop flag.
@@ -1413,7 +1475,7 @@ namespace SoulLink.Relay
             void PublishCpuPacket(byte[] nal, int fps, int keepSec, int parameterVersion, long captureGeneration,
                 bool keepalive = false)
             {
-                DateTime capturedAt = DateTime.Now;
+                DateTime capturedAt = _lastCaptureAt;
                 if (encoder is MfFrameEncoder mf)
                 {
                     long timestampUs = mf.LastOutputTimestampUs;
@@ -1435,9 +1497,7 @@ namespace SoulLink.Relay
                     if (keyFrame) waitingForMfKeyFrame = false;
                     frameIndex++; _noNalFrames = 0; _lastNalAt = DateTime.UtcNow;
                     var frame = new VideoFrame { Nal = nal, At = capturedAt, KeyFrame = keyFrame };
-                    Ring.Add(frame);
-                    _publishedParameterVersion = parameterVersion;
-                    _publishedCaptureGeneration = captureGeneration;
+                    PublishHistory(frame, fps, keepSec, parameterVersion, captureGeneration);
                     _totalFrames++;
                     if (keepalive) _keepaliveFrames++;
                     _status = "recording"; _lastError = "";
@@ -1450,7 +1510,6 @@ namespace SoulLink.Relay
                             + " staticSkipped=" + _skippedStaticFrames + " keepalive=" + _keepaliveFrames
                             + " queueDrops=" + _viewerQueueDrops + " queueDepthMax=" + _viewerQueueDepthMax
                             + " queueAge=" + _queueAgeMs + " queueAgeMax=" + _queueAgeMaxMs);
-                    TrimFrames(DateTime.Now, fps, keepSec);
                     PublishToViewers(frame);
                 }
             }
@@ -1501,7 +1560,7 @@ namespace SoulLink.Relay
                 viewerId = ++_nextViewerId;
                 // An older cached IDR cannot be followed by a live P-frame: the intervening references are missing.
                 if (_publishedParameterVersion == _videoParameterVersion && _publishedCaptureGeneration == _captureSwapGeneration &&
-                    !_captureSwitchRequested && Ring.Count > 0 && Ring[^1].KeyFrame) initial = Ring[^1].Nal;
+                    !_captureSwitchRequested && _latest is { KeyFrame: true }) initial = _latest.Nal;
                 Viewers[viewerId] = new Viewer(initial != null);
                 _forceKeyFrame = true;
                 RecomputeLifecycle();
@@ -1746,55 +1805,138 @@ namespace SoulLink.Relay
             }
         }
 
-        public static string? SaveRecording(string userTag, string trigger,
-            double beforeSeconds, double afterSeconds, int sessionId,
-            out int frames, out string message)
+        private sealed class RecordingWindow(DateTime end, Queue<VideoFrame> history)
         {
-            frames = 0; message = "";
+            internal readonly DateTime End = end;
+            internal readonly List<VideoFrame> Frames = new(history);
+            internal readonly TaskCompletionSource<string> Interrupted =
+                new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        internal readonly record struct RecordingResult(bool Ok, string Message, string Directory = "", int Frames = 0);
+
+        // Pin the pre-roll when the command is accepted. Later frames are appended under Gate until
+        // the original deadline, independent of ring eviction, export scheduling and viewer changes.
+        internal static async Task<RecordingResult> SaveRecordingAsync(string userTag, string trigger,
+            int beforeSeconds, int afterSeconds, int sessionId, Task exportAuthorized, CancellationToken ct)
+        {
+            if (beforeSeconds is < 1 or > 600 || afterSeconds is < 0 or > 600)
+                return new(false, "录像时长超出范围");
+            DateTime anchor = DateTime.UtcNow;
+            DateTime start = anchor.AddSeconds(-beforeSeconds);
+            DateTime end = anchor.AddSeconds(afterSeconds);
+            RecordingWindow window;
+            int width, height, fps;
+            lock (Gate)
+            {
+                if (!_recordRequested || sessionId != _sessionId) return new(false, "当前会话未开启录像");
+                if (_latest == null || _publishedCaptureGeneration != _captureSwapGeneration || _captureSwitchRequested)
+                    return new(false, "正在等待录像首帧，请稍后再试");
+                window = new(end, Ring);
+                width = _width; height = _height; fps = _fps;
+                PendingRecordings.Add(window);
+                if (afterSeconds > 0)
+                {
+                    // Recording-only mode suppresses unchanged frames. Capture the post-trigger
+                    // desktop even if no viewer is requesting an IDR and the image stays still.
+                    _forceKeyFrame = true;
+                    LifecycleChanged.Set();
+                }
+            }
             try
             {
-                lock (Gate)
+                try
                 {
-                    if (!_recordRequested)
+                    // The host revalidates the target account and login before permitting disk I/O.
+                    await Task.WhenAny(window.Interrupted.Task, exportAuthorized).WaitAsync(ct).ConfigureAwait(false);
+                    var remaining = end - DateTime.UtcNow;
+                    if (remaining > TimeSpan.Zero && !window.Interrupted.Task.IsCompleted)
                     {
-                        message = "录像开关已关闭；直播仍可继续，本次不写入 MP4";
-                        return null;
+                        // Legacy hosts authorize immediately. Release the wait as soon as recording stops.
+                        using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        await Task.WhenAny(window.Interrupted.Task, Task.Delay(remaining, wait.Token)).ConfigureAwait(false);
+                        wait.Cancel();
                     }
+                    ct.ThrowIfCancellationRequested();
                 }
-                if (afterSeconds > 0.5) Thread.Sleep(TimeSpan.FromSeconds(Math.Min(afterSeconds, 60)));
-                List<VideoFrame> copy;
-                int width, height, fps;
-                lock (Gate) { copy = new List<VideoFrame>(Ring); width = _width; height = _height; fps = _fps; }
-                DateTime cutoff = DateTime.Now.AddSeconds(-Math.Max(0, beforeSeconds));
-                int first = 0;
-                for (int i = 0; i < copy.Count; i++) if (copy[i].At >= cutoff) { first = i; break; }
-                for (int i = first; i >= 0; i--) if (copy[i].KeyFrame) { first = i; break; }
-                var selected = copy.GetRange(first, copy.Count - first);
-                if (selected.Count == 0 || !selected[0].KeyFrame) { message = "缓冲中没有可封装的关键帧"; return null; }
-
-                string folder = DateTime.Now.ToString("yyyy-MM-dd-HHmmss") + (Sanitize(trigger).Length > 0 ? "-" + Sanitize(trigger) : "");
-                string dir = Path.Combine(CaptureRoot, "录制回放", string.IsNullOrWhiteSpace(userTag) ? "会话" + sessionId : Sanitize(userTag), folder);
-                Directory.CreateDirectory(dir);
-                string rawPath = Path.Combine(dir, "replay.h264");
-                using (var output = File.Create(rawPath)) foreach (var frame in selected) output.Write(frame.Nal);
-                frames = selected.Count;
-                string mp4 = Path.Combine(dir, "replay.mp4");
-                var times = selected.ConvertAll(f => f.At.Ticks);
-                if (Mp4Writer.TryWriteH264(selected.ConvertAll(f => f.Nal), width, height, fps, mp4, out string encodeMessage, times))
+                finally
                 {
-                    File.Delete(rawPath);
-                    message = "已保存 " + frames + " 帧 → replay.mp4（" + new FileInfo(mp4).Length / 1024 + " KB，无 JPEG 重编码）";
+                    lock (Gate) PendingRecordings.Remove(window);
+                }
+                if (window.Interrupted.Task.IsCompleted) return new(false, window.Interrupted.Task.Result + "，录像已取消");
+                await exportAuthorized.ConfigureAwait(false);
+                return await Task.Run(() => ExportRecording(window.Frames, userTag, trigger, sessionId, width,
+                    height, fps, anchor, start, end, ct), ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { return new(false, "保存录像已取消或超时"); }
+            catch (Exception ex) { return new(false, "保存录像失败：" + ex.Message); }
+        }
+
+        private static RecordingResult ExportRecording(List<VideoFrame> frames, string userTag, string trigger,
+            int sessionId, int width, int height, int fps, DateTime anchor, DateTime start, DateTime end, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            int last = frames.FindLastIndex(f => f.At <= end);
+            if (last < 0 || frames[last].At < start) return new(false, "指定时段内没有录像帧");
+            int first = frames.FindLastIndex(last, f => f.KeyFrame && f.At <= start);
+            if (first < 0) first = frames.FindIndex(0, last + 1, f => f.KeyFrame);
+            if (first < 0 || frames[first].At > anchor) return new(false, "触发前的缓冲中没有可封装的关键帧");
+            if (end > anchor && frames[last].At <= anchor) return new(false, "触发后没有收到录像帧");
+            int count = last - first + 1;
+            string reason = Sanitize(trigger);
+            string tag = Sanitize(userTag).TrimEnd('.', ' ');
+            string folder = anchor.ToLocalTime().ToString("yyyy-MM-dd-HHmmss-fff")
+                + "-" + Guid.NewGuid().ToString("N")[..12] + (reason.Length > 0 ? "-" + reason : "");
+            string root = CaptureRoot;
+            string dir = Path.Combine(root, "录制回放", tag.Length == 0 ? "会话" + sessionId : tag, folder);
+            string work = Path.Combine(root, ".replay-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(work);
+            string raw = Path.Combine(work, "replay.h264");
+            string mp4 = Path.Combine(work, "replay.mp4");
+            try
+            {
+                using (var output = new FileStream(raw, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    for (int i = first; i <= last; i++)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        output.Write(frames[i].Nal);
+                    }
+                double duration = (frames[last].At - frames[first].At).TotalSeconds;
+                double rate = duration > 0 ? (count - 1) / duration : fps;
+                bool ok = Mp4Writer.TryMuxH264(raw, rate, mp4, out string error, ct);
+                ct.ThrowIfCancellationRequested();
+                string message;
+                if (ok)
+                {
+                    File.Delete(raw);
+                    message = $"已保存 {count} 帧 → replay.mp4（{new FileInfo(mp4).Length / 1024} KB）";
                 }
                 else
                 {
-                    try { if (File.Exists(mp4)) File.Delete(mp4); } catch { }
-                    File.WriteAllText(Path.Combine(dir, "encode-error.txt"), "MP4 封装失败，已保留 H.264 原始流。\n" + encodeMessage);
-                    message = "已保留 " + frames + " 帧 H.264；MP4 封装失败：" + encodeMessage;
+                    File.Delete(mp4);
+                    File.WriteAllText(Path.Combine(work, "encode-error.txt"), error);
+                    message = $"MP4 封装失败，已保留 {count} 帧 H.264 原始流：" + error;
                 }
-                WriteMeta(dir, sessionId, frames, trigger, beforeSeconds, afterSeconds);
-                return dir;
+                File.WriteAllText(Path.Combine(work, "meta.json"), System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    sessionId, frames = count, fps, size = $"{width}x{height}", codec = "H264", trigger,
+                    beforeSeconds = (anchor - start).TotalSeconds, afterSeconds = (end - anchor).TotalSeconds,
+                    triggeredAt = anchor, firstFrameAt = frames[first].At, lastFrameAt = frames[last].At, savedAt = DateTime.Now
+                }));
+                ct.ThrowIfCancellationRequested();
+                Directory.CreateDirectory(Path.GetDirectoryName(dir)!);
+                Directory.Move(work, dir);
+                return new(ok, message, dir, count);
             }
-            catch (Exception ex) { message = "保存失败：" + ex.Message; return null; }
+            finally
+            {
+                if (Directory.Exists(work))
+                {
+                    foreach (string file in new[] { raw, mp4, Path.Combine(work, "encode-error.txt"), Path.Combine(work, "meta.json") })
+                        try { File.Delete(file); } catch { }
+                    try { Directory.Delete(work); } catch { }
+                }
+            }
         }
 
         internal static bool IsKeyFrame(byte[] data)
@@ -1901,19 +2043,6 @@ namespace SoulLink.Relay
             }
         }
 
-        private static void WriteMeta(string dir, int sessionId, int frames, string trigger, double before, double after)
-        {
-            try
-            {
-                File.WriteAllText(Path.Combine(dir, "meta.json"), "{\"sessionId\":" + sessionId + ",\"frames\":" + frames
-                    + ",\"fps\":" + _fps + ",\"size\":\"" + _width + "x" + _height + "\",\"codec\":\"H264\""
-                    + ",\"trigger\":\"" + JsonEscape(trigger) + "\",\"beforeSeconds\":" + before.ToString("0.#")
-                    + ",\"afterSeconds\":" + after.ToString("0.#") + ",\"savedAt\":\"" + DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss") + "\"}");
-            }
-            catch { }
-        }
-
-        private static string JsonEscape(string s) => (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"");
         private static string SanitizePipe(string s) => (s ?? "").Replace('|', '/').Replace('\r', ' ').Replace('\n', ' ');
         private static string Sanitize(string s)
         {

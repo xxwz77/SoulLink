@@ -67,7 +67,7 @@ public partial class App
             if(IsMainUiQaFixture)
             {
                 window.Loaded+=async (_,_)=>{int code=0;try{await window.VerifyQaEntryForFixtureAsync();}catch(Exception ex)
-                    {Console.Error.WriteLine(ex.Message);code=68;}finally{Shutdown(code);}};
+                    {Console.Error.WriteLine(ex);code=68;}finally{Shutdown(code);}};
                 window.Show(); // test fixture positions off-screen and never creates a real provider
             }
             else

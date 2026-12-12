@@ -58,6 +58,23 @@ internal static class App
         var resumedTick = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var resumed = TickHub.RegisterVisualFrames(20, _ => resumedTick.TrySetResult());
         await resumedTick.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        int activeFrames = 0, normalFrames = 0;
+        using var normal = TickHub.RegisterVisualFrames(30, _ => normalFrames++);
+        var animated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var active = TickHub.RegisterVisualFrames(60, delta =>
+        {
+            if (delta > TimeSpan.Zero && ++activeFrames >= 120) animated.TrySetResult();
+        });
+        await animated.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (normalFrames == 0) throw new InvalidOperationException("Mixed cadence starved the artwork.");
+        Console.WriteLine($"Motion callbacks: {activeFrames}, artwork: {normalFrames} in {elapsed.ElapsedMilliseconds}ms");
+        active.Dispose();
+        int frozen = activeFrames;
+        normal.Dispose();
+        resumedTick = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await resumedTick.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (activeFrames != frozen) throw new InvalidOperationException("The animation subscription survived disposal.");
         if (fastFrames != stoppedFast || slowFrames != stoppedSlow)
             throw new InvalidOperationException("A new registration revived a disposed visual subscriber.");
     }

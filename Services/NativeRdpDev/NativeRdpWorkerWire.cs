@@ -15,19 +15,30 @@ internal enum NativeRdpWorkerOperation : byte
 }
 
 internal sealed record NativeRdpWorkerOpen(NativeTabApproval Approval,DeferredPeerEvidence Evidence,
-    long RasterSection,long WakeEvent,long GpuParent,uint AdapterLow,int AdapterHigh,uint Offer)
+    long RasterSection,long WakeEvent,long GpuParent,uint AdapterLow,int AdapterHigh,uint Offer,bool CpuGfx=false,int RasterSlots=1)
 {
     internal bool Graphics => GpuParent!=0;
 }
 
+// Use the positional constructor so a legacy reply missing RasterSlots means one slot.
+[method: System.Text.Json.Serialization.JsonConstructor]
 internal readonly record struct NativeRdpWorkerStarted(NativePeerOutcome Peer,NativeLoginOutcome Login,
     DevRdpRasterSize? Raster=null,long GpuWindow=0,bool Manual=false,bool Reduced=false,bool Repaint=false,bool Output=false,
-    bool InputWake=false);
+    bool InputWake=false,bool CpuGfx=false,int RasterSlots=1);
 
+// Copy=0 pumps without a raster. Otherwise it selects a negotiated slot (1..RasterSlots).
 [StructLayout(LayoutKind.Sequential)]
-internal readonly record struct NativeRdpBitmapPoll(ulong After,uint Wait,uint Intent,uint Copy);
+internal readonly record struct NativeRdpBitmapPoll(ulong After,uint Wait,uint Intent,uint Copy)
+{
+    internal bool ValidFor(int slots)=>Copy<=slots && Intent<=1 && Wait is >0 and <=DevSustainSession.PollWaitMs &&
+        (Copy==0 || Intent==0);
+}
 [StructLayout(LayoutKind.Sequential)]
 internal readonly record struct NativeRdpBitmapPollResult(DevNativeOutputReply Output, SameStreamSessionHint Windows);
+#if NATIVE_A3_RETAINED_GPU
+[StructLayout(LayoutKind.Sequential)]
+internal readonly record struct NativeRdpGfxPollResult(NativeRdpBitmapPollResult Frame,A3PinnedNativeBundle.GpuManualReadout Proof);
+#endif
 [StructLayout(LayoutKind.Sequential)]
 internal readonly record struct NativeRdpGpuPoll(ulong After,uint Intent);
 #if NATIVE_A3_RETAINED_GPU
