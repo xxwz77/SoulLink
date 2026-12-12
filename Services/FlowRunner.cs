@@ -62,22 +62,34 @@ namespace SoulLink.Services
             public bool HasEnvironmentRules { get; }
             public bool UsesChannel { get; }
 
+            public AutomationFlow Components { get; }
+            private readonly string _id, _account;
+
             public PreparedFlow(AutomationFlow flow)
             {
-                var report = FlowValidator.ValidateStructure(flow, migrated: true);
+                _id = flow.Id;
+                _account = flow.AccountId;
+                Components = App.IsCoopClient ? flow : FlowValidator.ScheduledComponents(flow);
+                var report = FlowValidator.ValidateStructure(Components, migrated: true);
                 if (report.HasError) ValidationError = report.ToText();
                 else if (App.IsCoopClient && !CoopMainOnlinePlan.IsStandaloneSupported(flow))
                     ValidationError = CoopMainOnlinePlan.StandaloneUnsupported;
-                else Graph = new PlcExecutionGraph(flow);
-                HasEnvironmentRules = flow.Nodes.Any(FlowValidator.HasEnvironmentRules);
-                UsesChannel = UsesInjection(flow);
+                else
+                {
+                    Graph = new PlcExecutionGraph(Components, flow);
+                    if (Components != flow)
+                        LogBus.Warn("自动化「" + flow.DisplayName + "」仅暂停失去角色绑定的联机分支",
+                            "其余独立分支按原账号运行。请在联机狗粮中核对并恢复每日安排。");
+                }
+                HasEnvironmentRules = Components.Nodes.Any(FlowValidator.HasEnvironmentRules);
+                UsesChannel = UsesInjection(Components);
                 _nodes = flow.Nodes.Select(node => new NodeDefinition(node)).ToArray();
                 _edges = flow.Edges.Select(edge => (edge.From, edge.To, edge.Branch)).ToArray();
             }
 
             public bool Matches(AutomationFlow flow)
             {
-                if (flow.Nodes.Count != _nodes.Length || flow.Edges.Count != _edges.Length) return false;
+                if (_id != flow.Id || _account != flow.AccountId || flow.Nodes.Count != _nodes.Length || flow.Edges.Count != _edges.Length) return false;
                 for (int i = 0; i < _nodes.Length; i++) if (!_nodes[i].Matches(flow.Nodes[i])) return false;
                 for (int i = 0; i < _edges.Length; i++)
                 {
@@ -315,7 +327,7 @@ namespace SoulLink.Services
                         return Invalid(structureError, retry: TimeSpan.FromSeconds(5));
                     if (prepared.HasEnvironmentRules)
                     {
-                        var environment = FlowValidator.ValidateEnvironment(flow, cfg);
+                        var environment = FlowValidator.ValidateEnvironment(prepared.Components, cfg);
                         if (environment.HasError) return Invalid(environment.ToText(), retry: TimeSpan.FromSeconds(1));
                     }
                     graph = prepared.Graph;
@@ -346,7 +358,7 @@ namespace SoulLink.Services
                 {
                     // Channel gating uses actual scans only; a virtual sample cannot replay an old input.
                     scheduleSample = null;
-                    var gate = await EnsureChannelBeforeScanAsync(flow, sessionId, cfg, bringToForeground).ConfigureAwait(false);
+                    var gate = await EnsureChannelBeforeScanAsync(flow, graph!.Ordered, sessionId, cfg, bringToForeground).ConfigureAwait(false);
                     if (!gate.Ready)
                     {
                         // 通道还没好：**本轮不判定条件、不执行动作**，
@@ -372,7 +384,7 @@ namespace SoulLink.Services
                 if (flow.Enabled && !flow.Paused)
                 {
                     await CoopMainOnlineRuntime.ReconcileJoinsAsync(flow, cfg, n => TargetAccountId(n, flow.AccountId, cfg),
-                        n => cfg.Automations.Contains(flow) && flow.Nodes.Contains(n) && flow.Enabled && !flow.Paused &&
+                        n => (graph == null || graph.Find(n.Id) == n) && cfg.Automations.Contains(flow) && flow.Nodes.Contains(n) && flow.Enabled && !flow.Paused &&
                             !ScheduleRunnerHost.IsShuttingDown, time).ConfigureAwait(false);
                     if (coopPlan && !CoopMainOnlinePlan.PrepareRound(flow, time, previousScheduleScan))
                         return new RunResult
@@ -383,7 +395,7 @@ namespace SoulLink.Services
                     if (CoopAlternateOnlinePlan.IsGenerated(flow))
                         CoopAlternateOnlinePlan.StartNextRound(flow, time, previousScheduleScan);
                 }
-                var notificationAccounts = flow.Nodes.Where(SendsRawLog)
+                var notificationAccounts = (graph?.Ordered ?? flow.Nodes).Where(SendsRawLog)
                     .Select(node => TargetAccountId(node, flow.AccountId, cfg)).Where(id => id.Length > 0)
                     .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
                 var r = await PlcScanEngine.ScanWithCausesAsync(flow,
@@ -485,11 +497,11 @@ namespace SoulLink.Services
         /// 只把等待态挂到流程上（界面黄灯 + 提示）。
         /// </summary>
         private static async Task<(bool Ready, string Message)> EnsureChannelBeforeScanAsync(
-            AutomationFlow flow, int flowSessionId, AppConfig cfg, bool allowLocalInput)
+            AutomationFlow flow, IReadOnlyList<FlowNode> nodes, int flowSessionId, AppConfig cfg, bool allowLocalInput)
         {
             // 找本流程里第一个注入类动作，取它的真实目标会话号（可能指定了别的账号）。
             FlowNode? target = null;
-            foreach (var n in flow.Nodes)
+            foreach (var n in nodes)
             {
                 if (n.Kind != FlowNodeKind.Action) continue;
                 if (n.Type == FlowNodeType.ActKeyPress || n.Type == FlowNodeType.ActMouseMove

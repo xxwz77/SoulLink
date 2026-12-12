@@ -1,0 +1,130 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -8,2 +8,3 @@
+-
++
++mod nla_negotiation;
+ mod active_first_frame;
+@@ -41,2 +42,4 @@
+     InitialProtocolNegotiation,
++    ServerRejectedProtocolNegotiation,
++    NlaProtocolRequired,
+     UnexpectedDataBeforeTls,
+@@ -413,3 +416,4 @@
+     let mut raw=TokioFramed::new(socket);
+-    let upgrading=connect_begin(&mut raw,&mut connector).await.map_err(|_|LoginStop::InitialProtocolNegotiation)?;
++    let upgrading=connect_begin(&mut raw,&mut connector).await.map_err(nla_negotiation::map_connector_error)?;
++    nla_negotiation::require_nla(&connector.state)?;
+     let (socket,leftover)=raw.into_inner();
+@@ -550,3 +554,5 @@
+         device_scale_factor:None, monitor_extended_layout:None, relative_mouse_input:false,
+-        enable_tls:false, enable_credssp:true, enable_standard_rdp_security:false,
++        // Include the SSL compatibility bit in RDP_NEG_REQ per MS-RDPBCGR 2.2.1.1.1.
++        // The connection procedure requires an exact NLA selection before upgrading to TLS.
++        enable_tls:true, enable_credssp:true, enable_standard_rdp_security:false,
+         credentials:identity, domain, client_build:0, client_name:"SoulLinkNative".into(),
+@@ -633,3 +639,3 @@
+     #[test]
+-    fn official_connector_config_has_nla_and_no_lower_security_fallback() {
++    fn official_connector_config_advertises_the_nla_compatibility_bits() {
+         // Empty constructs are type fixtures. They are never used to connect.
+@@ -639,3 +645,3 @@
+         assert!(config.enable_credssp);
+-        assert!(!config.enable_standard_rdp_security && !config.enable_tls);
++        assert!(!config.enable_standard_rdp_security && config.enable_tls);
+         assert!(config.multitransport_flags.is_none() && config.compression_type.is_none());
+--- a/src/windows_abi.rs
++++ b/src/windows_abi.rs
+@@ -71,3 +71,6 @@
+         LoginStop::Deadline=>0x304,
+-        LoginStop::InitialProtocolNegotiation|LoginStop::UnexpectedDataBeforeTls=>0x305,
++        LoginStop::InitialProtocolNegotiation=>0x305,
++        LoginStop::ServerRejectedProtocolNegotiation=>0x30e,
++        LoginStop::UnexpectedDataBeforeTls=>0x30f,
++        LoginStop::NlaProtocolRequired=>0x310,
+         LoginStop::ServerCertificateOrTlsRejected|LoginStop::MissingVerifiedPeerKey=>0x306,
+--- /dev/null
++++ b/src/nla_negotiation.rs
+@@ -0,0 +1,82 @@
++use ironrdp_connector::{ClientConnectorState, ConnectorError, ConnectorErrorKind};
++use ironrdp_pdu::nego::SecurityProtocol;
++
++use crate::LoginStop;
++
++pub(crate) fn map_connector_error(error: ConnectorError) -> LoginStop {
++    match error.kind() {
++        ConnectorErrorKind::Negotiation(_) => LoginStop::ServerRejectedProtocolNegotiation,
++        _ => LoginStop::InitialProtocolNegotiation,
++    }
++}
++
++// IronRDP accepts any intersection with the advertised flags. The X.224
++// confirmation selects exactly one protocol. Require NLA before starting TLS.
++pub(crate) fn require_nla(state: &ClientConnectorState) -> Result<(), LoginStop> {
++    match state {
++        ClientConnectorState::EnhancedSecurityUpgrade { selected_protocol }
++            if *selected_protocol == SecurityProtocol::HYBRID
++                || *selected_protocol == SecurityProtocol::HYBRID_EX => Ok(()),
++        _ => Err(LoginStop::NlaProtocolRequired),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use ironrdp_connector::{ClientConnector, Credentials, Sequence};
++    use ironrdp_core::{WriteBuf, decode, encode_vec};
++    use ironrdp_pdu::{
++        nego::{ConnectionConfirm, ConnectionRequest, FailureCode, ResponseFlags},
++        x224::X224,
++    };
++
++    fn offer() -> ClientConnector {
++        let config = crate::standalone_config(
++            Credentials::UsernamePassword { username: String::new(), password: String::new() },
++            None,
++        );
++        let mut connector = ClientConnector::new(config, "127.0.0.1:1".parse().unwrap());
++        let mut output = WriteBuf::new();
++        connector.step(&[], None, &mut output).unwrap();
++        let request = decode::<X224<ConnectionRequest>>(output.filled()).unwrap().0;
++        assert_eq!(request.protocol.bits(), 0x0b);
++        connector
++    }
++
++    fn confirm(response: ConnectionConfirm) -> Result<(), LoginStop> {
++        let mut connector = offer();
++        let mut output = WriteBuf::new();
++        let wire = encode_vec(&X224(response)).unwrap();
++        connector.step(&wire, None, &mut output).map_err(map_connector_error)?;
++        assert!(output.filled().is_empty());
++        require_nla(&connector.state)
++    }
++
++    fn choose(protocol: u32) -> Result<(), LoginStop> {
++        confirm(ConnectionConfirm::Response {
++            flags: ResponseFlags::empty(),
++            protocol: SecurityProtocol::from_bits_retain(protocol),
++        })
++    }
++
++    #[test]
++    fn requires_an_exact_nla_selection_before_tls() {
++        assert_eq!(choose(0x02), Ok(()));
++        assert_eq!(choose(0x08), Ok(()));
++        for rejected in [0x01, 0x03, 0x09, 0x0a, 0x0b, 0x8000_0002] {
++            assert_eq!(choose(rejected), Err(LoginStop::NlaProtocolRequired));
++        }
++        for unoffered in [0x00, 0x04, 0x10, 0x8000_0000] {
++            assert_eq!(choose(unoffered), Err(LoginStop::InitialProtocolNegotiation));
++        }
++    }
++
++    #[test]
++    fn preserves_explicit_server_negotiation_failure() {
++        assert_eq!(
++            confirm(ConnectionConfirm::Failure { code: FailureCode::SSL_REQUIRED_BY_SERVER }),
++            Err(LoginStop::ServerRejectedProtocolNegotiation),
++        );
++    }
++}

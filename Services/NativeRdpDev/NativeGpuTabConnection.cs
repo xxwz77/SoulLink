@@ -209,6 +209,9 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                 RecordStatus(status, $"login-refused native=0x{login.Status:X}");
                 if (login.Status == 0x30c)
                     failure = new(NativeLoginOutcome.SizeMismatch, Negotiated: login.Size);
+                else if (NativeRdpInitialNegotiation.ReadLoginOutcome(login.Status) is var negotiation &&
+                    negotiation != NativeLoginOutcome.Unknown)
+                    failure = new(negotiation);
                 else if (NativeGpuPicturePolicy.ReadFailure(status.Abi, status.Offer, offer, status.Reason, status.Hresult) ==
                     NativeGpuFailureEvidence.CapabilityRejected) Unsupported();
                 else ObserveConfirmedFault(status);

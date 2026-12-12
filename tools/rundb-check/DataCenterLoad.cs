@@ -389,11 +389,11 @@ internal static class DataCenterLoad
             long midnight = new DateTimeOffset(date).ToUnixTimeMilliseconds();
             long start = midnight + 3_600_000;
             string[] accounts = ["log-page-one", "log-page-two"];
-            RawEvent Row(string user, int second) => new()
+            RawEvent Row(string user, int second, string level = "INF") => new()
             {
                 Account = user, RawId = $"{user}-{second}", SourceDay = day, SrcFile = file,
                 TsMs = start + second * 1000L, ChunkOffset = second, LineNo = second,
-                RawText = $"{user} line {second}"
+                RawText = $"{user} line {second}", Level = level
             };
             foreach (string user in accounts)
             {
@@ -403,7 +403,8 @@ internal static class DataCenterLoad
                     StartAtMs = start, EndAtMs = start + 30_000, StartDay = day, EndDay = day,
                     SrcFileStart = file, SrcFileEnd = file, State = "Finished"
                 });
-                RunRecordStore.AddRawEvents(new[] { Row(user, 5), Row(user, 10), Row(user, 15), Row(user, 20) });
+                RunRecordStore.AddRawEvents(new[] { Row(user, 5), Row(user, 10, "WRN"), Row(user, 15, "DBG"),
+                    Row(user, 20, "error") });
             }
             string staleRun = accounts[0] + "-older-open-run";
             DateTime staleDate = date.AddDays(-5);
@@ -416,9 +417,10 @@ internal static class DataCenterLoad
             });
             await RunRecordStore.FlushAsync();
 
-            async Task<RunRecordStore.RunLogPage> Page(string user, RunRecordStore.RunLogCursor after = null, int offset = 0)
+            async Task<RunRecordStore.RunLogPage> Page(string user, RunRecordStore.RunLogCursor after = null, int offset = 0,
+                BgiLogLevel levels = BgiLogLevel.All)
                 => await RunRecordStore.ReadRunLogAsync(user, user + "-run", null, day, file,
-                    midnight, midnight + 86_400_000, offset, 2, after)
+                    midnight, midnight + 86_400_000, offset, 2, after, levels)
                     ?? throw new InvalidDataException("Log page unavailable.");
             void Expect(RunRecordStore.RunLogPage page, string user, bool hasMore, params int[] positions)
             {
@@ -438,7 +440,7 @@ internal static class DataCenterLoad
 
             // Simulate older lines discovered by incremental collection while both pages are open.
             foreach (string user in accounts)
-                RunRecordStore.AddRawEvents(new[] { Row(user, 7), Row(user, 17) });
+                RunRecordStore.AddRawEvents(new[] { Row(user, 7), Row(user, 17, "FATAL") });
             await RunRecordStore.FlushAsync();
             var next = await Task.WhenAll(accounts.Select((user, index) => Page(user, first[index].Next)));
             for (int i = 0; i < accounts.Length; i++)
@@ -447,6 +449,12 @@ internal static class DataCenterLoad
                 Expect(await Page(accounts[i], next[i].Next), accounts[i], false, 20);
             }
             Console.WriteLine("PASS isolated concurrent account pages, offset compatibility, and continuation across earlier backfill.");
+            const BgiLogLevel important = BgiLogLevel.Warning | BgiLogLevel.Error | BgiLogLevel.Critical;
+            var filtered = await Page(accounts[1], levels: important);
+            Expect(filtered, accounts[1], true, 10, 17);
+            Expect(await Page(accounts[1], filtered.Next, levels: important), accounts[1], false, 20);
+            Expect(await Page(accounts[1], levels: BgiLogLevel.None), accounts[1], false);
+            Console.WriteLine("PASS archived log level aliases, filtering before pagination, and an empty selection.");
 
             RunRecordStore.AddRoute(new()
             {

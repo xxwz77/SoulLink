@@ -11,8 +11,7 @@ public partial class ConsolePage
         var account=_showGeneralSettings?null:_editing?.Account;
         bool native=account?.RdpBackend==RdpClientBackend.SoulLink;
         AccountAutoConnectCheck.IsEnabled=account!=null;
-        AccountAutoConnectCheck.IsChecked=account!=null && StartupRdpStatus.DisplaySelected(
-            OpensAutomatically(account.Id),native,native && HasSavedNativeStartupTrust(account));
+        AccountAutoConnectCheck.IsChecked=account!=null && OpensAutomatically(account.Id);
         AccountAutoConnectCheck.ToolTip=native?NativeStartupMessage(account!):null;
     }
 
@@ -43,7 +42,7 @@ public partial class ConsolePage
         bool saved=HasSavedNativeStartupTrust(account);
         return ExplainNativeStartupDecision(account,saved) ?? (saved
             ? "本账号已启用启动后自动连接。"
-            : "本账号未启用后台自动连接。可勾选「启动后自动连接」。");
+            : "已保留启动勾选，尚未取得授权。到「设置 → 启动后自动连接」核验并启用。");
     }
 
     private void RefreshNativeAccountVideoSettings(Account? account)

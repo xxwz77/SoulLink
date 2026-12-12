@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
@@ -20,6 +21,7 @@ namespace SoulLink.Views;
 internal sealed partial class CoopWaitRoomControl
 {
     private sealed record RideOutcomeFilter(string Label, string Value);
+    private sealed record ReportTarget(Guid Seat, string Label);
 
     private readonly TabControl _rideTabs = new();
     private readonly ComboBox _rideRange = new()
@@ -42,6 +44,7 @@ internal sealed partial class CoopWaitRoomControl
     private CoopOwnerHistoryScope? _rideScope;
     private CancellationTokenSource? _rideRead;
     private Task _readRides = Task.CompletedTask;
+    private Task _rideReportPending = Task.CompletedTask;
     private bool _trackingRideHistory;
     private int _rideOwnerRefreshPosted;
     private string _rideSearchTerm = "";
@@ -264,7 +267,7 @@ internal sealed partial class CoopWaitRoomControl
         UIElementAutomationPeer.FromElement(_rideStatus)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
     }
 
-    private static FrameworkElement RideCard(CoopRideHistoryItem ride, IReadOnlyDictionary<Guid, CoopRoleStatus> local)
+    private FrameworkElement RideCard(CoopRideHistoryItem ride, IReadOnlyDictionary<Guid, CoopRoleStatus> local)
     {
         var content = new StackPanel();
         var title = Text(ride.RideNumber, "TextPrimary");
@@ -292,14 +295,85 @@ internal sealed partial class CoopWaitRoomControl
             if (member.IsMine && local.TryGetValue(member.Seat, out var status) && status.Ride is { } ownRide && ownRide.Ride == ride.RideId)
                 content.Children.Add(Text($"配置组 {ownRide.GroupName} · {LaunchText(status.LaunchState)}\n{StageText(status)}", "TextSecondary"));
         }
+        AddReportControls(content, ride);
         return Card(content, new(0, 0, 0, 8));
+    }
+
+    private static bool CanReport(CoopRideHistoryItem ride) =>
+        ride.Outcome != "succeeded" && ride.Members.Any(member => member.IsMine) &&
+        ride.DepartedAt > DateTimeOffset.UtcNow.AddHours(-24);
+
+    private void AddReportControls(StackPanel card, CoopRideHistoryItem ride)
+    {
+        if (!CanReport(ride) || _rideScope is not { } scope) return;
+        var candidates = ride.Members.Where(member => !member.IsMine).OrderBy(member => member.Position)
+            .Select(member => new ReportTarget(member.Seat, $"{member.Name} · {member.Uid}")).ToArray();
+        if (candidates.Length == 0) return;
+        var targets = new ComboBox
+        {
+            MinWidth = 160, ItemsSource = candidates, DisplayMemberPath = nameof(ReportTarget.Label),
+            Margin = new Thickness(0, 0, 6, 5)
+        };
+        AutomationProperties.SetName(targets, "选择本车被举报成员");
+        var submit = new Button { Content = "提交举报", IsEnabled = false, Margin = new Thickness(0, 0, 0, 5) };
+        submit.SetResourceReference(StyleProperty, "GhostButton");
+        targets.SelectionChanged += (_, _) => submit.IsEnabled = targets.SelectedItem is ReportTarget && _rideReportPending.IsCompleted;
+        var feedback = Text("", "TextSecondary");
+        AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
+        var form = new StackPanel
+        {
+            Children = { new WrapPanel { Children = { targets, submit } }, feedback }
+        };
+        var report = new Expander
+        {
+            Header = "举报本车炸车", Content = form, Margin = new Thickness(0, 6, 0, 0)
+        };
+        card.Children.Add(report);
+        submit.Click += (_, _) =>
+        {
+            if (_activity is not { } activity || targets.SelectedItem is not ReportTarget target ||
+                !_rideReportPending.IsCompleted || !ReportScopeCurrent(scope) || !CanReport(ride)) return;
+            if (!ThemedMessage.Confirm(Window.GetWindow(this), "确认举报本车炸车",
+                $"确认「{target.Label}」导致 {ride.RideNumber} 炸车？请核对车次和成员。") ||
+                !ReportScopeCurrent(scope) || !CanReport(ride)) return;
+            _rideReportPending = ReportRideAsync(scope, ride, target, targets, submit, feedback, activity.Token);
+        };
+    }
+
+    private bool ReportScopeCurrent(CoopOwnerHistoryScope scope) =>
+        _trackingRideHistory && _rideScope == scope && CoopPresenceAccess.CurrentOwnerHistoryScope() == scope;
+
+    private async Task ReportRideAsync(CoopOwnerHistoryScope scope, CoopRideHistoryItem ride, ReportTarget target,
+        ComboBox targets, Button submit, TextBlock feedback, CancellationToken ct)
+    {
+        targets.IsEnabled = submit.IsEnabled = false;
+        feedback.Text = "正在提交同车举报…";
+        try
+        {
+            await _roomSettingsApi.ReportRideAsync(scope.SessionIdentity, ride.RideId, target.Seat, ct);
+            if (ReportScopeCurrent(scope)) feedback.Text = "举报已受理，同一车的多份举报只计一次。";
+            CoopModuleActivity.Write(SelectedAccountId, null, "同车举报", "已受理");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception e) when (e is HttpRequestException or IOException or JsonException or OperationCanceledException)
+        {
+            if (!ReportScopeCurrent(scope)) return;
+            feedback.Text = e switch
+            {
+                HttpRequestException { StatusCode: HttpStatusCode.Conflict } => "车次状态已变化，请刷新发车记录。",
+                HttpRequestException { StatusCode: HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized } => "无法确认当前账号有本车举报资格。",
+                HttpRequestException { StatusCode: HttpStatusCode.NotFound } => "联机后台尚未提供举报功能，或车次已过期。",
+                _ => "暂未核对举报是否受理，可以重试。"
+            };
+            targets.IsEnabled = submit.IsEnabled = true;
+        }
     }
 
     private static string ReasonText(string? reason) => reason switch
     {
         "group-completed" => "配置组已完成",
         "group-failed" => "配置组执行失败",
-        "host-offline" => "房主离线或中断，本车已取消，小号停止申请",
+        "host-offline" => "房主离线或中断，本车已取消，小号席位已释放",
         "placeholder-timeout" => "小号占位超时，记为房主炸车",
         "script-failed" => "脚本执行失败",
         "explicit-player-failure" => "已核实成员导致本车失败",

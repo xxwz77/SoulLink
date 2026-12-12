@@ -456,7 +456,24 @@ internal sealed class NativeCoopHost(INativeCoopJournal journal, INativeCoopPort
                 ride is { DispatchedAt: not null } && reply is { CompletedHostRide: { } completed } &&
                 completed == ride.Ride && reply.LeaseId == ride.Lease)
                 ride = ride with { CompletedOnlineCommand = id };
-            if (!SaveRoom(state, slot with { Online = next, Eligibility = keep, Selection = display, PresenceRide = ride }))
+            bool moderated = false;
+            if (next.Status == CoopWriteOutcome.Rejected &&
+                reply?.TerminalReason is "admin-offline" or "frozen" or "host-interrupted")
+            {
+                next = next with
+                {
+                    TerminalReason = reply.TerminalReason,
+                    TerminalAt = pending.TerminalReason == reply.TerminalReason ? pending.TerminalAt ?? Now : Now,
+                };
+                moderated = reply.TerminalReason is "admin-offline" or "frozen";
+            }
+            if (!SaveRoom(state, slot with
+                {
+                    Online = next, Eligibility = keep, Selection = display, PresenceRide = ride,
+                    Canceled = slot.Canceled || moderated,
+                    GuestRelease = moderated && slot.GuestRelease is { Closed: false } release
+                        ? release with { Closed = true } : slot.GuestRelease,
+                }))
                 return CoopWriteOutcome.Unknown;
             return readRefused ? CoopWriteOutcome.Denied : next.Status;
         }

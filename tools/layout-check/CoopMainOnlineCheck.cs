@@ -93,6 +93,28 @@ Require(BgiLogParser.ReadNativeCoopSeat(groupFailure, 1000, "入场", "123456789
 groupFailure[4] = (1005, "test", "配置组 \"入场\" 未成功完成，结果: Cancelled");
 Require(BgiLogParser.ReadNativeCoopSeat(groupFailure, 1000, "入场", "123456789").HostFailure == BgiCoopHostFailure.None,
     "a cancelled group is not a host failure");
+var hostStop = strict.Take(4).ToList();
+hostStop.Add((1005, "test", "已停止运行。"));
+Require(BgiLogParser.IsNativeCoopEvent(hostStop[^1].Text) &&
+    BgiLogParser.ReadNativeCoopSeat(hostStop, 1000, "入场", "123456789") is
+        { GroupEnded: true, HostReturned: false, HostFailure: BgiCoopHostFailure.None },
+    "explicit host stop releases the ride without recording a script failure");
+Require(!BgiLogParser.ReadNativeCoopSeat(hostStop, 1000, "其他组", "123456789").GroupEnded,
+    "a stop from a different group is ignored");
+hostStop[^1] = (1005, "test", "执行脚本时发生异常：Error: The operation was canceled.");
+Require(BgiLogParser.ReadNativeCoopSeat(hostStop, 1000, "入场", "123456789") is
+    { GroupEnded: true, HostReturned: false, HostFailure: BgiCoopHostFailure.None },
+    "cancellation error does not count as a script failure");
+var idleClock = new GuestClock(DateTimeOffset.UtcNow);
+var idle = new CoopHostIdleWindow();
+for (int seconds = 0; seconds <= 300; seconds += 15)
+{
+    idleClock.Timestamp = seconds * TimeSpan.TicksPerSecond;
+    Require(idle.Observe(idleClock, true) == (seconds == 300), "continuous idle expires after exactly five minutes");
+}
+Require(!idle.Observe(idleClock, false) && !idle.Observe(idleClock, true), "activity or missing status clears idle");
+idleClock.Timestamp += TimeSpan.FromMinutes(5).Ticks;
+Require(!idle.Observe(idleClock, true), "a gap in observations cannot count toward idle");
 var immediate = Make(CoopMainOnlineJoinWhen.Immediate);
 await immediate.Scan(day.AddHours(4).AddSeconds(-1));
 Require(immediate.Writes.Count == 0, "no execution before daily time");
@@ -486,7 +508,7 @@ try
     var guestRide = guestHost.GameSeats.ReservePresenceRide(guestProfile, Guid.NewGuid(), guestLease.LeaseId,
         "local", "占位", () => true, "123456789")!;
     var guestRelease = new CoopGameRelease(guestRide.Ride, Guid.NewGuid(), guestProfile.Seat,
-        "123456780", 2, 1) { Forced = true };
+        "123456780", 2, 1) { Forced = true, HostInterrupted = true };
     var requeueAt = guestClock.UtcNow.AddSeconds(25);
     Require(guestHost.GameSeats.ReceiveGuestRelease(guestProfile, guestRide.Ride, guestRelease.GuestUid, guestRelease,
         () => true, requeueAt) && guestHost.GameSeats.ReadDueGuestRelease(guestProfile, guestRide.Ride) == null,
@@ -504,13 +526,32 @@ try
             Online = waitingRelease.Online! with { CommandId = Guid.NewGuid() }
         }, guestRide), "settled lease can still authorize cleanup of only its exact persisted application");
     guestClock.UtcNow = requeueAt;
-    Require(guestHost.GameSeats.ReadDueGuestRelease(guestProfile, guestRide.Ride)?.EventId == guestRelease.EventId,
+    Require(guestHost.GameSeats.ReadDueGuestRelease(guestProfile, guestRide.Ride) is { HostInterrupted: true } due &&
+        due.EventId == guestRelease.EventId,
         "the same forced release becomes due after restart");
     Require(guestHost.CancelRoom(guestProfile) &&
         guestJournal.Read(guestProfile.Account).Rooms[guestProfile.Room] is
             { HasPendingPresenceGuestRelease: false, GuestRelease.Closed: true } &&
         guestHost.GameSeats.ReadDueGuestRelease(guestProfile, guestRide.Ride) == null,
         "explicit cancellation closes a pending guest release without repeating it");
+
+    var nextGuestCommand = Guid.NewGuid();
+    Require(await guestHost.SetOnlineAsync(guestProfile, nextGuestCommand, () => true) == CoopWriteOutcome.Confirmed,
+        "manual join acquires a fresh lease");
+    var nextGuestLease = guestHost.ReadVerifiedOnline(guestProfile, nextGuestCommand)!;
+    var nextGuestRide = guestHost.GameSeats.ReservePresenceRide(guestProfile, Guid.NewGuid(), nextGuestLease.LeaseId,
+        "local", "占位", () => true, "123456789")!;
+    var pendingRelease = guestRelease with { AttemptId = nextGuestRide.Ride, EventId = Guid.NewGuid() };
+    Require(guestHost.GameSeats.ReceiveGuestRelease(guestProfile, nextGuestRide.Ride, pendingRelease.GuestUid, pendingRelease,
+        () => true, guestClock.UtcNow), "seed requeue waiting to run");
+    guestPorts.TerminalReason = "admin-offline";
+    Require(await guestHost.ReconcileOnlineAsync(guestProfile, guestCommand, () => true) == CoopWriteOutcome.Unknown &&
+        guestHost.ReadVerifiedOnline(guestProfile, nextGuestCommand) != null, "delayed old-lease moderation cannot affect a fresh lease");
+    guestPorts.ExpiredLease = nextGuestLease.LeaseId;
+    Require(await guestHost.ReconcileOnlineAsync(guestProfile, nextGuestCommand, () => true) == CoopWriteOutcome.Rejected &&
+        guestJournal.Read(guestProfile.Account).Rooms[guestProfile.Room] is
+            { Canceled: true, GuestRelease.Closed: true, Online.TerminalReason: "admin-offline", Online.TerminalAt: not null },
+        "exact administrator terminal receipt closes a pending requeue and remembers the stop");
 
     string manualSettingsPath = Path.Combine(data.FullName, "coop-wait-room", "manual-host-tasks.json");
     Directory.CreateDirectory(Path.GetDirectoryName(manualSettingsPath)!);
@@ -665,6 +706,7 @@ file sealed class TestPresence(CoopSelection role) : INativeCoopPorts, IModuleEn
 {
     internal Guid ExpiredLease;
     internal Guid? CompletedHostRide;
+    internal string? TerminalReason;
     public ModuleEntitlement Read(Guid account) => account == role.Account
         ? new(EntitlementStatus.Granted, role.EntitlementGeneration, DateTimeOffset.UtcNow.AddMinutes(1)) : default;
 
@@ -674,7 +716,8 @@ file sealed class TestPresence(CoopSelection role) : INativeCoopPorts, IModuleEn
 
     public Task<OnlineReceipt?> ReadOnlineAsync(CoopSelection target, OnlineCommand command, Func<bool> authorize, CancellationToken ct) =>
         Task.FromResult<OnlineReceipt?>(authorize() && ExpiredLease != Guid.Empty ? new(target.Room, target.Seat, command.CommandId,
-            OnlineVerdict.LeaseNoLongerCurrent, ExpiredLease, default, 2, target.RoomCategory) { CompletedHostRide = CompletedHostRide } : null);
+            OnlineVerdict.LeaseNoLongerCurrent, ExpiredLease, default, 2, target.RoomCategory)
+            { CompletedHostRide = CompletedHostRide, TerminalReason = TerminalReason } : null);
     public Task<DepartureReceipt?> RequestDepartureAsync(CoopSelection target, DepartureCommand command, Func<bool> authorize, CancellationToken ct)
         => throw new NotSupportedException();
     public Task<DepartureReceipt?> ReadDepartureAsync(CoopSelection target, DepartureCommand command, CancellationToken ct)
@@ -688,5 +731,8 @@ file sealed class TestPresence(CoopSelection role) : INativeCoopPorts, IModuleEn
 file sealed class GuestClock(DateTimeOffset initial) : TimeProvider
 {
     internal DateTimeOffset UtcNow = initial;
+    internal long Timestamp;
     public override DateTimeOffset GetUtcNow() => UtcNow;
+    public override long GetTimestamp() => Timestamp;
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
 }

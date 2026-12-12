@@ -495,7 +495,7 @@ namespace SoulLink.Views
             {
                 int hit = (int)lParam & 0xFFFF;
                 int cursor = hit is 10 or 11 ? 32644 : hit is 12 or 15 ? 32645
-                    : hit is 13 or 17 ? 32643 : hit is 14 or 16 ? 32642 : 0;
+                    : hit is 13 or 17 ? 32642 : hit is 14 or 16 ? 32643 : 0;
                 if (cursor != 0)
                 {
                     SetCursor(LoadCursor(IntPtr.Zero, new IntPtr(cursor)));
@@ -1035,6 +1035,7 @@ namespace SoulLink.Views
             double railWidth = compact ? NavCompactWidth : NavExpandedWidth;
             double columnWidth = rdp ? 0 : railWidth;
             NavRail.Visibility = !rdp || useOverlay ? Visibility.Visible : Visibility.Collapsed;
+            RdpTitleBrand.Visibility = rdp && !useOverlay ? Visibility.Visible : Visibility.Collapsed;
             PageHost.Margin = rdp ? new Thickness(0) : new Thickness(15,0,15,15);
 
             if (_navCollapsed != compact || _navDockedInOverlay != useOverlay)

@@ -27,6 +27,7 @@ internal sealed record OnlineReceipt(Guid Room, Guid Seat, Guid CommandId, Onlin
     Guid LeaseId, DateTimeOffset LeaseExpiresAt, long RosterRevision, LobbyRoomCategory RoomCategory, string? VerifiedRoomName = null)
 {
     public Guid? CompletedHostRide { get; init; }
+    public string? TerminalReason { get; init; }
 }
 
 // Authority sends an already-selected assignment for an eligible departure,
@@ -71,7 +72,13 @@ internal interface INativeCoopPorts
 }
 
 internal sealed record OnlineSlot(Guid CommandId, CoopWriteOutcome Status, Guid Lease, DateTimeOffset Until, long Revision,
-    bool RecheckRequired = false, long ObservationEpoch = 0);
+    bool RecheckRequired = false, long ObservationEpoch = 0)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TerminalReason { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? TerminalAt { get; init; }
+}
 internal sealed record EligibilityState(RoomMode Mode, long Revision, long AuthoritySequence, DateTimeOffset ExpiresAt, Guid Lease, int? Missing,
     int? MissingAlternates, CohortPhase Cohort, string? AuthorizedContextRoomName, bool OwnEligible, Guid AssignmentScope, AssociationPolicy Association);
 internal sealed record DepartureSlot(DepartureCommand Command, DepartureState State, bool Acknowledged = false, long ObservationEpoch = 0, CoopWriteOutcome? Refusal = null);

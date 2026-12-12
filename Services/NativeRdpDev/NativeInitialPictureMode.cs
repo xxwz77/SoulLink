@@ -5,15 +5,17 @@ namespace SoulLink.Services;
 internal sealed class NativeInitialPictureMode
 {
     private const long DelayMilliseconds = 10000;
-    private long _generation = -1;
+    private (long Generation, int Attempt)? _connection;
     private long? _paintedAt;
     private DevGraphicsMode _mode;
     private bool _consumed;
 
-    internal void Begin(long generation, RdpRenderMode configured)
+    internal bool PendingAuto => !_consumed && _mode == DevGraphicsMode.Auto;
+
+    internal void Begin(long generation, int attempt, RdpRenderMode configured)
     {
-        if (_generation == generation) return;
-        _generation = generation;
+        if (_connection == (generation, attempt)) return;
+        _connection = (generation, attempt);
         _paintedAt = null;
         _consumed = false;
         _mode = configured switch

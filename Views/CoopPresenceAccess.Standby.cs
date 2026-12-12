@@ -93,7 +93,7 @@ internal sealed partial class CoopPresenceAccess
         var configured = Seat(profile).Selection;
         var window = RoleWindow(profile);
         var now = _clock.GetLocalNow().DateTime;
-        if (!manual && (window != null && RoleWindowManuallyStopped(profile, window, now) ||
+        if (!manual && (AutomaticOnlineStopped(configured, profile) || window != null && RoleWindowManuallyStopped(profile, window, now) ||
             !profile.Main && AlternateScheduleManuallyStopped(configured, profile)))
             return CoopWriteOutcome.Rejected;
         var current = CurrentLeaseRole(configured);
@@ -103,6 +103,7 @@ internal sealed partial class CoopPresenceAccess
             var reconciled = await Host.ReconcileOnlineAsync(current, authorize, ct).ConfigureAwait(false);
             if (reconciled != CoopWriteOutcome.Rejected) return reconciled;
         }
+        if (!manual && AutomaticOnlineStopped(configured, profile)) return CoopWriteOutcome.Rejected;
         if (ReadLease(current) is not null) return CoopWriteOutcome.Confirmed;
         if (!HasUniqueSessionBinding(configured)) return CoopWriteOutcome.Rejected;
         if (!UsesStandby(profile))
@@ -168,7 +169,8 @@ internal sealed partial class CoopPresenceAccess
         bool Current() => !ct.IsCancellationRequested && (!App.IsCoopClient || App.CoopClientAuthorized) &&
             Find(configured) == profile && HasUniqueSessionBinding(configured) && RoleWindow(profile) == window &&
             _clock.GetLocalNow().DateTime is var currentTime && window.RoleAt(currentTime) == role &&
-            window.Cycle(currentTime) == window.Cycle(start) && !RoleWindowManuallyStopped(profile, window, currentTime);
+            window.Cycle(currentTime) == window.Cycle(start) && !RoleWindowManuallyStopped(profile, window, currentTime) &&
+            !AutomaticOnlineStopped(configured, profile);
         var roleGate = RoleGate(configured);
         if (!await roleGate.WaitAsync(0, ct).ConfigureAwait(false)) return;
         try

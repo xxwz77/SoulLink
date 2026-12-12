@@ -55,7 +55,10 @@ namespace SoulLink.Models
         internal static bool BoundPlan(AutomationFlow flow) =>
             flow.Id.StartsWith(MainPlanPrefix, StringComparison.Ordinal) ||
             flow.Id.StartsWith(AlternatePlanPrefix, StringComparison.Ordinal) ||
-            flow.Nodes.Any(n => PlanOnly(n.Type) || n.Params?.ContainsKey("coopJoinWhen") == true || n.Params?.ContainsKey("coopRequeue") == true);
+            flow.Nodes.Any(PlanMarker);
+
+        internal static bool PlanMarker(FlowNode n) => PlanOnly(n.Type) ||
+            n.Params?.ContainsKey("coopJoinWhen") == true || n.Params?.ContainsKey("coopRequeue") == true;
 
         public const string BgiQueueHint = "茶包版切换任务时保持 BGI 运行。此方式会干扰茶包助手运行。联机前等待时请勿使用。";
         internal const string LaunchModeKey = "launchMode";

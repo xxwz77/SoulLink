@@ -39,6 +39,9 @@ internal static partial class BgiLogParser
 
     private static bool IsGuestHolding(string text) => text == EnergySavingBook || EnergySavingCoop.IsMatch(text);
 
+    private static bool IsCoopStop(string text) => IsStopHotkey(text) || TeaBagSuspend.IsMatch(text) ||
+        text.TrimEnd('。', '.') is "已停止运行" or "已结束运行" or "任务已停止" or "已停止当前任务";
+
     private static bool StrictCancellation(string text) => text is
         "强迫症模式已触发，直接执行踢出所有人操作" or
         "强迫症模式启用中，队友不齐或未及时到位，跳过所有路线直接踢人" or
@@ -51,7 +54,7 @@ internal static partial class BgiLogParser
         return StrictCancellation(text) || TryGroupEvent(text, 0, out _) || text.StartsWith(ScriptStart, StringComparison.Ordinal)
             || text.StartsWith(ScriptEnd, StringComparison.Ordinal) || text is HostStart or GuestSearch or Solo
                 or ExplicitReturn or AllReady or "当前联机世界玩家总数（含自己）：4"
-            || text.StartsWith("程序版本", StringComparison.Ordinal) || IsStopHotkey(text)
+            || text.StartsWith("程序版本", StringComparison.Ordinal) || IsCoopStop(text)
             || text.StartsWith("执行脚本时发生异常", StringComparison.Ordinal)
             || text.EndsWith(GuestRouteEnd, StringComparison.Ordinal) || IsGuestHolding(text)
             || GuestTarget.IsMatch(text) || GuestJoined.IsMatch(text) || ReadyPosition.IsMatch(text) ||
@@ -112,7 +115,7 @@ internal static partial class BgiLogParser
             }
             if (source == null) continue;
             if (source != line.Source) return default;
-            if (IsStopHotkey(text) || TeaBagSuspend.IsMatch(text) || text.StartsWith("程序版本", StringComparison.Ordinal))
+            if (IsCoopStop(text) || text.StartsWith("程序版本", StringComparison.Ordinal))
                 return new(0, false, false, false, false, groupStartedAt, GroupEnded: true);
             if (text.StartsWith(ScriptStart, StringComparison.Ordinal))
             {
@@ -127,7 +130,8 @@ internal static partial class BgiLogParser
             if (!active) continue;
             if (text.StartsWith("执行脚本时发生异常", StringComparison.Ordinal))
                 return new(0, false, false, false, false, groupStartedAt, GroupEnded: true)
-                { HostFailure = host && !canceled ? BgiCoopHostFailure.Script : BgiCoopHostFailure.None };
+                { HostFailure = host && !canceled && !CancellationException.IsMatch(text)
+                    ? BgiCoopHostFailure.Script : BgiCoopHostFailure.None };
             if (text.StartsWith(ScriptEnd, StringComparison.Ordinal) &&
                 text.AsSpan(ScriptEnd.Length).TrimStart().StartsWith(CoopScript + ",", StringComparison.Ordinal))
             {

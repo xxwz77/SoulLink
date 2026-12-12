@@ -903,9 +903,14 @@ WHERE e.account=$account AND e.src_file=$file AND e.source_day=$day AND e.ts_ms 
         // account agree with exactly one run. Adjacent same-timestamp boundaries are ambiguous.
         internal static Task<RunLogPage?> ReadRunLogAsync(string account, string runId,
             string? routeId, string day, string file, long fromMs, long untilMs, int offset, int limit,
-            RunLogCursor? after = null)
+            RunLogCursor? after = null, BgiLogLevel levels = BgiLogLevel.All)
             => Core.Value.EnqueueQuery<RunLogPage?>(db =>
             {
+                if (levels == BgiLogLevel.None) return new RunLogPage([], null);
+                bool filterLevel = levels != BgiLogLevel.All;
+                if (filterLevel)
+                    db.CreateFunction<string?, long>("sl_bgi_log_level",
+                        static level => (long)BgiLogParser.ClassifyLevel(level), isDeterministic: true);
                 using var cmd = db.CreateCommand();
                 // Determine the inspection window and its possible overlaps once per page.
                 // A competing run must share the file directly or through an overlapping route.
@@ -947,6 +952,7 @@ WHERE e.account=$account AND e.src_file=$file AND e.source_day=$day AND e.ts_ms 
                       AND NOT EXISTS (SELECT 1 FROM other_source_windows other WHERE e.ts_ms BETWEEN other.lo AND other.hi)
                       AND ($route='' OR NOT EXISTS (SELECT 1 FROM source_routes s WHERE s.kind=t.route_kind AND s.route_id<>$route
                           AND e.ts_ms BETWEEN s.start_at_ms AND s.end_at_ms))
+                      {(filterLevel ? "AND (sl_bgi_log_level(e.level) & $levels) <> 0" : "")}
                     ORDER BY e.ts_ms,e.chunk_offset,e.line_offset,e.raw_id LIMIT $take OFFSET $skip;
                     """;
                 Add(cmd, "$user", account); Add(cmd, "$run", runId); Add(cmd, "$route", routeId ?? "");
@@ -956,6 +962,7 @@ WHERE e.account=$account AND e.src_file=$file AND e.source_day=$day AND e.ts_ms 
                 Add(cmd, "$afterChunk", after?.ChunkOffset ?? 0);
                 Add(cmd, "$afterLine", after?.LineOffset ?? 0);
                 Add(cmd, "$afterId", after?.RawId ?? "");
+                if (filterLevel) Add(cmd, "$levels", (long)levels);
                 using var reader = cmd.ExecuteReader();
                 var rows = new List<RunLogLine>();
                 RunLogCursor? last = null;

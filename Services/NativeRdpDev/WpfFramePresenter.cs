@@ -437,17 +437,25 @@ internal sealed class WpfFramePresenter : IDisposable
         if (!_dispatcher.HasShutdownStarted) _dispatcher.BeginInvoke(Drain, DispatcherPriority.Render);
     }
 
-    private void Drain()
+    // Only the already validated initial bitmap can be committed offscreen.
+    // Do not enable ongoing painting or grant manual input to a hidden tab.
+    internal void CommitHiddenFirstFrame(ViewScope scope) => DrainCore(scope);
+
+    private void Drain() => DrainCore(null);
+
+    private void DrainCore(ViewScope? hiddenFirst)
     {
         _dispatcher.VerifyAccess();
         NativeTabConnectTiming? firstCommit=null;
         lock (_gate)
         {
+            if (hiddenFirst != null && (!ReferenceEquals(_scope,hiddenFirst) || _presentationVisible ||
+                _foregroundFrozen || _pipelineBlocked || _visibleRevision != null || _queued == null || _clear)) return;
             StopWaitingForRendering();
             _posted=false;
             if (_disposed) return;
             if (_clear) { _clear=false; ClearImage(); }
-            if (!_presentationVisible) return;
+            if (!_presentationVisible && hiddenFirst == null) return;
             if (_queued == null && _assembling != null)
             {
                 if (_sweep.Waiting(BitmapTime)) { Wake(); return; }

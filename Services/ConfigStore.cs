@@ -410,6 +410,8 @@ namespace SoulLink.Services
             /// <summary>左侧导航是否启用「自动收起」（鼠标悬停展开）</summary>
             public bool NavAutoHide { get; set; }
             public double? OverviewLogHeightFraction { get; set; }
+            public double[]? OverviewAccountColumnWeights { get; set; }
+            public int? OverviewLogLevels { get; set; }
             public double? OverviewActionsHeightFraction { get; set; }
         }
 

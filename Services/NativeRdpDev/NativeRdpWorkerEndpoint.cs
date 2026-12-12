@@ -140,7 +140,13 @@ internal static class NativeRdpWorkerEndpoint
                     native=login.Session;
                     if(native==0)
                     {
-                        if(login.Status==0x30c)result=new(NativePeerOutcome.Unknown,NativeLoginOutcome.SizeMismatch,login.Negotiated);
+                        var negotiation = NativeRdpInitialNegotiation.ReadLoginOutcome(login.Status);
+                        result = login.Status switch
+                        {
+                            _ when negotiation != NativeLoginOutcome.Unknown => new(NativeRdpInitialNegotiation.ReadPeerOutcome(negotiation), negotiation),
+                            0x30c => new(NativePeerOutcome.Unknown, NativeLoginOutcome.SizeMismatch, login.Negotiated),
+                            _ => result
+                        };
                         return;
                     }
                     var manual=bundle.BindGpuManual(native,context.Attempt,plan.Requested);
@@ -164,9 +170,13 @@ internal static class NativeRdpWorkerEndpoint
                     $"worker attempt={context.Attempt:N} stage=cpu-activation status=0x{bitmap.Status:X} retained={(native!=0?1:0)}");
                 if(native==0)
                 {
-                    result=bitmap.Status==0x30c
-                        ?new(NativePeerOutcome.Unknown,NativeLoginOutcome.SizeMismatch,bitmap.Negotiated)
-                        :new(NativePeerOutcome.Rejected,NativeLoginOutcome.Unknown);
+                    var negotiation = NativeRdpInitialNegotiation.ReadLoginOutcome(bitmap.Status);
+                    result = bitmap.Status switch
+                    {
+                        _ when negotiation != NativeLoginOutcome.Unknown => new(NativeRdpInitialNegotiation.ReadPeerOutcome(negotiation), negotiation),
+                        0x30c => new(NativePeerOutcome.Unknown, NativeLoginOutcome.SizeMismatch, bitmap.Negotiated),
+                        _ => new(NativePeerOutcome.Rejected, NativeLoginOutcome.Unknown)
+                    };
                     return;
                 }
                 var gfxProof=cpuGfx ? bundle.BindCpuGfxProof(native) : null;

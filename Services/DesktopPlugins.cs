@@ -126,6 +126,7 @@ internal static partial class DesktopPlugins
     internal static ISoulLinkDesktopPlugin? Mojan => GetActive(MojanId);
     internal static object? Activation => FindSlot(MojanId)!.CurrentPlugin;
     internal static ISoulLinkDesktopPlugin? GetActive(string id) => FindSlot(id)?.CurrentPlugin?.Bundle.Instance;
+    internal static DesktopPluginInfo? GetModuleInfo(string id) => FindSlot(id)?.Snapshot(CurrentCatalog?.Offers.GetValueOrDefault(id));
     internal static bool HasInstalledCoopClientModule => App.IsCoopClient && FindIntegratedSlot(CoopDogfoodId)!.HasInstalledModule;
 
     internal static DesktopModuleEntrance[] ModuleEntrances() => OrderedInstalledModules
@@ -887,6 +888,7 @@ internal static partial class DesktopPlugins
 
             Bundle? candidate = null;
             bool leavingOld = false;
+            string phase = "读取新版模块包";
             try
             {
                 candidate = GetBundle(offer);
@@ -894,11 +896,15 @@ internal static partial class DesktopPlugins
                 Replacing = previous != null;
                 if (previous != null)
                 {
+                    phase = "停止旧版模块";
                     leavingOld = true;
                     await StopPluginAsync();
                 }
-                var replacement = await StartPluginAsync(candidate, session, checkView: true);
+                phase = "启动新版模块";
+                var replacement = await StartPluginAsync(candidate, session, checkView: true,
+                    beforePreview: () => phase = "创建新版模块界面");
                 if (replacement == null) return;
+                phase = "保存模块版本";
                 try
                 {
                     WriteState(settings with
@@ -922,7 +928,8 @@ internal static partial class DesktopPlugins
             }
             catch (Exception failure)
             {
-                var reason = "新版插件无法启用，已保留原版本。";
+                var reason = phase + "失败，已保留原版本。";
+                ApplicationLog.Write("app", $"[DesktopPlugins.HotUpdate] id={Id} version={offer.Version} phase={phase} error={failure.GetType().Name}");
                 if (leavingOld && previous != null && IsCurrentSession(session))
                 {
                     try
@@ -1070,7 +1077,7 @@ internal static partial class DesktopPlugins
             }
         }
 
-        private async Task<ActivePlugin?> StartPluginAsync(Bundle bundle, object session, bool checkView = false)
+        private async Task<ActivePlugin?> StartPluginAsync(Bundle bundle, object session, bool checkView = false, Action? beforePreview = null)
         {
             if (!IsCurrentActivation(session)) return null;
             try
@@ -1082,6 +1089,7 @@ internal static partial class DesktopPlugins
                     bundle.Instance.Start();
                 if (checkView)
                 {
+                    beforePreview?.Invoke();
                     var preview = bundle.Instance.CreateLobbyView();
                     bundle.Instance.SetLobbyViewActive(preview, false);
                 }
@@ -1450,6 +1458,9 @@ internal static partial class DesktopPlugins
         if (item.Id == SoulLinkRdpModule.Id && Version.Parse(item.Version) >= new Version(1, 0, 7) &&
             minimum < new Version(6, 16, 19))
             throw new InvalidDataException("SoulLink RDP 1.0.7 的图形运行时需要 SoulLink 6.16.19 或更新版本。");
+        if (item.Id == SoulLinkRdpModule.Id && Version.Parse(item.Version) >= new Version(1, 0, 8) &&
+            minimum < new Version(7, 0, 3))
+            throw new InvalidDataException("SoulLink RDP 1.0.8 的协商组件需要 SoulLink 7.0.3 或更新版本。");
         bool officialAuthor = item.IsOfficial && (requiresOfficialAuthor || declaresAuthor);
         bool devFreeRdp = item.Id == ExperimentalModule.FreeRdpId && item.Author == DevFreeRdpAuthor
             && AllowsDevFreeRdpPreview(AppIdentity.ExeDir);

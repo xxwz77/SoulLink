@@ -1152,7 +1152,6 @@ namespace SoulLink.Views
         }
 
         private bool _autoConnectTried;
-        private bool _autoConnectRunning;
 
         // ── 会话监控：配置里的账号一出现就投送通道 ──────────────────────────
 
@@ -1492,8 +1491,12 @@ namespace SoulLink.Views
                                     //   InvokeAsync 立刻返回，ok/msg 还没赋值就打了日志，
                                     //   于是出现 "自动连接失败：A2 → " 后面空着（用户反馈）。
                                     var (ok, msg) = await Dispatcher
-                                        .InvokeAsync(() => ConnectOnUiAsync(row,
-                                            () => CanAutoDeliver(row) && RdpBackendPolicy.UsesLegacy(row.Account)))
+                                        .InvokeAsync(() =>
+                                        {
+                                            bool Allowed() => CanAutoDeliver(row) && RdpBackendPolicy.UsesLegacy(row.Account);
+                                            if (Allowed()) LogRdpIntent(row.Account, "session-monitor", "submitted");
+                                            return ConnectOnUiAsync(row, Allowed);
+                                        })
                                         .Task.Unwrap();
 
                                     Debug(ok ? ("自动连接成功：" + caption + "（会话 " + sid + "）")
@@ -1504,9 +1507,6 @@ namespace SoulLink.Views
                                         _openedIds.Add(row.Account.Id);
                                         _deployHandled.Remove(row.Account.Id);
 
-                                        // ★★ 3.2.8：这是**真正的自动连接路径**（会话监控拉起）。
-                                        //   另一套 AutoConnectAsync（约 1350 行）是旧实现，
-                                        //   实际不会走到 —— 之前把录制触发加在那里，所以一直没生效。
                                         //   通道建好后按设置决定是否开始录制。
                                         await TryStartRecordingAsync(row.Account).ConfigureAwait(false);
                                     }
@@ -1600,97 +1600,6 @@ namespace SoulLink.Views
                 return await ShowViewPageAsync(row, authorize, expectedSession);
             }
             catch (Exception ex) { return (false, "异常：" + ex.Message); }
-        }
-
-        /// <summary>
-        /// 启动后自动连接配置的 RDP 用户（可多个）。
-        ///
-        /// 设计要点：
-        ///   · 通道投送只依赖会话号，不需要先连 RDP（用户思路）；
-        ///   · 全部在后台线程跑，UI 不参与任何等待；
-        ///   · 只把第一个账号打开画面，其余留在标签卡，切页即可看到。
-        /// </summary>
-        private async Task AutoConnectAsync()
-        {
-            if (_autoConnectRunning) return;
-            _autoConnectRunning = true;
-            try
-            {
-                var ids = App.Config.Settings.AutoConnectAccountIds;
-                if (ids == null || ids.Count == 0) { Debug("自动连接：未配置账号，跳过"); return; }
-
-                await Task.Delay(1200).ConfigureAwait(false);
-
-                // 收集目标（读 App.Config 和 _rows 需回 UI 线程，用 Dispatcher 取快照）
-                var snapshot = await Dispatcher.InvokeAsync(() =>
-                {
-                    var list = new List<(UserRow row, string caption)>();
-                    foreach (var id in ids)
-                        foreach (var r in _rows)
-                            if (string.Equals(r.Account.Id, id, StringComparison.Ordinal) && !AccountScope.IsPrimaryUser(r.Account))
-                            {
-                                if(RdpBackendPolicy.UsesLegacy(r.Account))list.Add((r,r.Account.Caption));
-                                else _ = OpenNativeTabAsync(r, automatic:true);
-                                break;
-                            }
-                    return list;
-                });
-
-                if (snapshot.Count == 0) { Debug("自动连接：配置的账号都不存在"); return; }
-                Debug("自动连接：共 " + snapshot.Count + " 个账号");
-
-                // ① 第一个：打开画面（走完整连接流程，本身是 async，不阻塞）
-                await Dispatcher.InvokeAsync(() => _ = ShowViewPageAsync(snapshot[0].row));
-
-                // ★ 3.2.8：第一个账号走的是"打开画面"路径，不经过下面的投送循环，
-                //   所以录制要在这里单独触发一次，否则勾选第一个账号永远不录。
-                _ = Task.Run(async () =>
-                {
-                    await Task.Delay(4000).ConfigureAwait(false);   // 等通道建好
-                    await TryStartRecordingAsync(snapshot[0].row.Account).ConfigureAwait(false);
-                });
-
-                // ② 其余：只投送通道，不开画面
-                for (int i = 1; i < snapshot.Count; i++)
-                {
-                    try
-                    {
-                        var (row, caption) = snapshot[i];
-                        Debug("自动连接（投送通道）：" + caption);
-
-                        await Dispatcher.InvokeAsync(() =>
-                        {
-                            _openedIds.Add(row.Account.Id);
-                            if (row.Console == null) InitializeConsole(row);
-                            InputTrace.Write("BG_DEPLOY_SETACTIVE", "后台投送前置为后台：" + caption
-                                + " 会话=" + row.Console?.CurrentSessionId
-                                + " 当前_viewing=" + (_viewing?.Account.Caption ?? "null")
-                                + " 是否同一行=" + ReferenceEquals(row, _viewing));
-                            // ★ 只给"不是当前画面"的那个降级。
-                            //   原来是无条件 false —— 万一这里遍历到的正是 _viewing，
-                            //   就会把用户正在看的画面降成后台，热键随即失效
-                            //   （与 OnBrokerServiceUpdated 同一个坑）。
-                            if (!ReferenceEquals(row, _viewing))
-                                row.Console?.SetForegroundActive(false);
-                        });
-
-                        var console = await Dispatcher.InvokeAsync(() => row.Console);
-                        if (console != null)
-                        {
-                            bool ok = await console.StartInputBySessionAsync().ConfigureAwait(false);
-                            Debug(ok ? "通道投送成功：" + caption
-                                     : "通道投送跳过：" + caption + "（无会话）");
-                            // ★ 3.2.8：投送成功且该账号在设置里勾了「录制」→ 下发录制
-                            if (ok) await TryStartRecordingAsync(row.Account).ConfigureAwait(false);
-                        }
-                    }
-                    catch (Exception ex) { Debug("投送通道失败：" + ex.Message); }
-                }
-
-                await Dispatcher.InvokeAsync(RenderTabs);
-            }
-            catch (Exception ex) { Debug("自动连接失败：" + ex.Message); }
-            finally { _autoConnectRunning = false; }
         }
 
         // ── 标签卡 ───────────────────────────────────────────────────────────

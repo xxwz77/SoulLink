@@ -111,6 +111,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
                 Volatile.Read(ref _windowsOwner) is {} owner && windows.ReadWindowsSessionHint()==owner.Wire?owner:null;
         }
         _view=_presenter.BindPresentation(this,1);
+        _viewport.CommitInitialFrame=()=>_presenter.CommitHiddenFirstFrame(_view);
         if(!readOnlyGfx && native is IExactNativeManualInput {SupportsVerifiedManualInput:true} manual &&
             first.Attempt.Id==proof.TransportId)
         {

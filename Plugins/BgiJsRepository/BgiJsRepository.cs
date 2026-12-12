@@ -153,34 +153,13 @@ internal static class BgiJsRepository
             throw new InvalidOperationException("当前账号没有 BGI JS 上传权限。");
         string route = "upload";
         if (scriptId != null) route += "?scriptId=" + EncodeId(scriptId);
-        using Stream archive = await Task.Run(() => OpenUpload(path, lifetime.Token), lifetime.Token).ConfigureAwait(false);
+        using Stream archive = await Task.Run(() => BgiJsUpload.Open(path, lifetime.Token), lifetime.Token).ConfigureAwait(false);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         deadline.CancelAfter(TimeSpan.FromMinutes(3));
         using var response = await RemoteLink.OpenBgiJsAsync(account, HttpMethod.Post, route, archive, deadline.Token)
             .ConfigureAwait(false);
         Changed?.Invoke();
         ScheduleSync();
-    }
-
-    private static Stream OpenUpload(string path, CancellationToken token)
-    {
-        bool packFolder = Directory.Exists(path);
-        Stream archive = packFolder
-            ? new FileStream(Path.Combine(Path.GetTempPath(), $"SoulLink-bgi-js-{Guid.NewGuid():N}.zip"),
-                FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 64 * 1024, FileOptions.DeleteOnClose)
-            : File.OpenRead(path);
-        try
-        {
-            if (packFolder) BgiJsArchive.PackDirectory(path, archive, token);
-            BgiJsArchive.Inspect(archive, token);
-            archive.Position = 0;
-            return archive;
-        }
-        catch
-        {
-            archive.Dispose();
-            throw;
-        }
     }
 
     private static async Task<IReadOnlyList<BgiJsInstallResult>> ChangeInstallationAsync(string scriptId,

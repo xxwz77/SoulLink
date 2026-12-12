@@ -23,6 +23,7 @@ public partial class ConsolePage
             NativeTabState.PictureRecoveryStopped=>"未能确认新画面，自动恢复已停止",
             NativeTabState.Stopped or NativeTabState.Cancelled=>"画面已断开",
             NativeTabState.PeerRejected=>"对端核验失败，画面未连接",
+            _ when NativeRdpInitialNegotiation.ReadMessage(picture.Status.State) is { } negotiation => negotiation,
             NativeTabState.Connected=>"画面正在断开或不再属于当前会话",
             _=>tab.ManualPreparing?"正在核验画面连接":"画面未连接"
         };

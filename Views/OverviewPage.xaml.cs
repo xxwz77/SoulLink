@@ -62,7 +62,8 @@ public partial class OverviewPage : UserControl
 
     private sealed record QuickActionGroup(string Owner, string OwnerCaption, QuickAction[] Actions);
 
-    private readonly record struct LogTailKey(string? AccountId, string? File, long Seq, int LineCount, bool? Bound, string? Error);
+    private readonly record struct LogTailKey(string? AccountId, string? File, long Seq, int LineCount, bool? Bound, string? Error,
+        BgiLogLevel Levels);
 
     private readonly DesktopPageRefresh _refresh = new("Overview");
     private bool _refreshAll, _resumeLogRead;
@@ -79,7 +80,9 @@ public partial class OverviewPage : UserControl
     {
         InitializeComponent();
         var state = ConfigStore.LoadState();
+        RestoreLogLevels(state);
         RestoreSplitterPosition(LogRow, AccountsRow, state.OverviewLogHeightFraction);
+        InitializeAccountColumns(state.OverviewAccountColumnWeights);
         _ready = true;
         Unloaded += (_, _) => OnPageDeactivated();
     }
@@ -101,7 +104,6 @@ public partial class OverviewPage : UserControl
         if (!wasVisible)
         {
             OverviewTrustEntries.SetActive(true);
-            if (_moraSummaryStatus.Length > 0) UpdateMoraRefreshStatus();
             BgiLogCenter.Changed += OnLogsChanged;
             MiyousheService.LedgerRefreshed += OnMoraLedgerRefreshed;
         }
@@ -135,6 +137,7 @@ public partial class OverviewPage : UserControl
 
     private void SuspendDisplay()
     {
+        ClearRefreshNotice();
         OverviewTrustEntries.SetActive(false);
         BgiLogCenter.Changed -= OnLogsChanged;
         MiyousheService.LedgerRefreshed -= OnMoraLedgerRefreshed;
@@ -337,7 +340,7 @@ public partial class OverviewPage : UserControl
     {
         var log = tail?.Snapshot;
         var key = new LogTailKey(account.Id, log?.LogFile, log?.LastSeq ?? 0, log?.Tail.Count ?? 0,
-            log?.Bound ?? state?.Bound, log?.Error);
+            log?.Bound ?? state?.Bound, log?.Error, _logLevels);
         var previous = _renderedLog;
         if (previous == key) return;
         _renderedLog = key;
@@ -348,20 +351,23 @@ public partial class OverviewPage : UserControl
         string message = !string.IsNullOrWhiteSpace(log?.Error) ? "读取 BetterGI 日志失败：" + log.Error
             : key.Bound == false ? "尚未绑定 BetterGI 路径。可在设置中绑定后查看日志。"
             : key.Bound == true ? "等待 BetterGI 写入运行日志。" : "正在检查 BetterGI 日志。";
-        var entries = tail?.Lines.Select(line => FromLogLevel(line.At, line.DisplayLevel, line.Text)).ToArray() ?? [];
+        var visible = tail?.Lines.Select(line => (Line: line, Level: BgiLogParser.ClassifyLevel(line.DisplayLevel)))
+            .Where(item => (_logLevels & item.Level) != 0).ToArray() ?? [];
+        var entries = visible.Select(item => FromLogLevel(new DateTimeOffset(item.Line.At).ToUnixTimeMilliseconds(),
+            item.Level, item.Line.Text)).ToArray();
+        if (tail?.Lines.Count > 0 && visible.Length == 0) message = NoMatchingLogLevels;
+        var selected = StructuredLogList.SelectedItem as OverviewLogEvent;
         SetStructuredLog(entries, entries.Length == 0 ? message : "");
+        if (selected != null) StructuredLogList.SelectedItem = entries.FirstOrDefault(item => item == selected);
         var raw = new System.Text.StringBuilder();
         _liveRawRanges = new (int, int)[entries.Length];
-        if (tail != null)
+        int index = 0;
+        foreach (var (line, _) in visible)
         {
-            int index = 0;
-            foreach (var line in tail.Lines)
-            {
-                if (index != 0) raw.AppendLine();
-                var original = line.Original ?? $"{line.At:HH:mm:ss}    {line.Text}";
-                _liveRawRanges[index++] = (raw.Length, original.Length);
-                raw.Append(original);
-            }
+            if (index != 0) raw.AppendLine();
+            var original = line.Original ?? $"{line.At:HH:mm:ss}    {line.Text}";
+            _liveRawRanges[index++] = (raw.Length, original.Length);
+            raw.Append(original);
         }
         LogText.Text = entries.Length == 0 ? message : raw.ToString();
         QueueLogPosition(rawOffset, eventOffset);
@@ -462,6 +468,14 @@ public partial class OverviewPage : UserControl
         {
             var result = await host.RunOverviewActionAsync(action);
             if (!result.Ok) ThemedMessage.Info(host, "执行失败", result.Message);
+            else if (_refresh.Visible && IsVisible)
+            {
+                if (FollowLog.IsChecked == true && _historyDay == DateTime.Today)
+                    _manualHistorySelection = false;
+                _nextHistoryRead = 0;
+                if (_historyRead != null) _historyChangedDuringRead = true;
+                ShowRefreshNotice($"已下发 · {action.Name}");
+            }
             if (IsVisible) RefreshOverview();
         }
         finally

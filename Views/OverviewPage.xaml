@@ -76,6 +76,21 @@
                 </Setter.Value>
             </Setter>
         </Style>
+        <Style x:Key="AccountColumnGrip" TargetType="GridSplitter">
+            <Setter Property="Width" Value="9" />
+            <Setter Property="HorizontalAlignment" Value="Right" />
+            <Setter Property="VerticalAlignment" Value="Stretch" />
+            <Setter Property="ResizeDirection" Value="Columns" />
+            <Setter Property="ResizeBehavior" Value="CurrentAndNext" />
+            <Setter Property="Cursor" Value="SizeWE" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="GridSplitter">
+                        <Border Background="Transparent" />
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
         <Style x:Key="TableCell" TargetType="TextBlock">
             <Setter Property="FontSize" Value="12" />
             <Setter Property="VerticalAlignment" Value="Center" />
@@ -201,10 +216,17 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
         <Grid>
-            <StackPanel VerticalAlignment="Center" Margin="5,0,0,0" HorizontalAlignment="Left">
-                <TextBlock Text="概览" FontSize="22" FontWeight="Bold" />
-            </StackPanel>
-            <Border HorizontalAlignment="Right" VerticalAlignment="Center" CornerRadius="18" Padding="2"
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="概览" FontSize="22" FontWeight="Bold" VerticalAlignment="Center" Margin="5,0,0,0" />
+            <TextBlock x:Name="MoraRefreshStatus" Grid.Column="1" Margin="16,0" Visibility="Collapsed"
+                       VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}"
+                       TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
+                       AutomationProperties.LiveSetting="Polite" />
+            <Border Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" CornerRadius="18" Padding="2"
                     Background="{DynamicResource DesktopPanel}" BorderThickness="1" BorderBrush="{DynamicResource DesktopGlassEdge}">
                 <StackPanel Orientation="Horizontal">
                     <DatePicker x:Name="OverviewDay" Style="{StaticResource GlassDayPicker}"
@@ -262,9 +284,6 @@
                 </DockPanel>
             </Border>
             <views:SessionTrustEntries x:Name="OverviewTrustEntries" Margin="0,0,0,8" />
-            <TextBlock x:Name="MoraRefreshStatus" Margin="3,0,3,10" Visibility="Collapsed"
-                       Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap"
-                       AutomationProperties.LiveSetting="Polite" />
         </StackPanel>
 
         <Grid Grid.Row="2">
@@ -288,7 +307,7 @@
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
                     <Border Grid.Row="1" Padding="6,0" Height="30">
-                        <Grid>
+                        <Grid x:Name="AccountColumns" ClipToBounds="True">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width=".93*" />
                                 <ColumnDefinition Width="1.32*" />
@@ -312,7 +331,7 @@
                         </Grid>
                     </Border>
                     <Grid Grid.Row="2" MinHeight="36">
-                        <ListBox x:Name="AccountsList" MaxHeight="152" BorderThickness="0" Padding="0" Background="Transparent"
+                        <ListBox x:Name="AccountsList" ScrollViewer.ScrollChanged="AccountViewportChanged" MaxHeight="152" BorderThickness="0" Padding="0" Background="Transparent"
                                  Foreground="{DynamicResource TextPrimary}"
                                  ItemContainerStyle="{StaticResource OverviewAccountRow}" SelectionMode="Single"
                                  ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
@@ -323,7 +342,7 @@
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
                                         <Border Padding="6,0">
-                                            <Grid>
+                                            <Grid Loaded="BindAccountColumns" ClipToBounds="True">
                                                 <Grid.RowDefinitions>
                                                     <RowDefinition MinHeight="36" />
                                                 </Grid.RowDefinitions>
@@ -640,6 +659,9 @@
                                             Style="{StaticResource DesktopLink}" Click="LoadMoreHistory_Click" />
                                     <Button x:Name="ToggleLogRawButton" Content="原文" DockPanel.Dock="Right" Visibility="Collapsed"
                                             Style="{StaticResource DesktopLink}" FontSize="12" Click="ToggleLogRaw_Click" />
+                                    <Button x:Name="LogLevelFilterButton" Content="日志等级" DockPanel.Dock="Right"
+                                            Style="{StaticResource DesktopLink}" FontSize="12" Click="LogLevelFilter_Click"
+                                            AutomationProperties.Name="筛选日志等级" ToolTip="勾选要显示的日志等级" />
                                     <Button x:Name="ShowRunRawButton" Content="全部原文" DockPanel.Dock="Right" Visibility="Collapsed"
                                             Style="{StaticResource DesktopLink}" FontSize="12" Click="ShowRunRaw_Click" />
                                     <TextBlock x:Name="LogAccount" Text="运行日志" VerticalAlignment="Center" FontSize="12" FontWeight="SemiBold"

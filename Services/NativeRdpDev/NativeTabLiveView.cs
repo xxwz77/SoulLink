@@ -37,7 +37,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     private readonly Canvas _inputProtectionLayer=new(){IsHitTestVisible=false};
     private Rect _inputProtectionBounds=Rect.Empty;
     private readonly NativeTabLifecycle _lifecycle;
-    private IDisposable? _statusTick;
+    private readonly IDisposable _statusTick;
     private Window? _presentationWindow;
     private bool? _presentingLocally;
     private long _nextHiddenStatus;
@@ -53,7 +53,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     private (NativeTabState State,long Gen,bool Ready,bool Logoff,SameStreamSessionHint? Mask)? _pictureReported;
     private (DevGraphicsMode Requested,DevActualGraphicsMode Effective,NativeTabFreezeState Freeze,bool RemoteSupported,
         DevNativeOutputState? RemoteOutput,bool SupportsLocalModes,bool ShowDetails,RdpAutoBgiStatus AutoBgi,
-        bool AutoRemotePauseRequested,bool AutoTransportMaskPreferred)? _presentationReported;
+        bool AutoRemotePauseRequested,bool AutoTransportMaskPreferred,bool AutoPauseTargetUnavailable)? _presentationReported;
     private readonly Func<bool>? _keepFullScreenPicture;
     private readonly Func<int>? _inputIdleSeconds;
     private readonly Func<int>? _bgiIdleSeconds;
@@ -65,6 +65,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     private NativeTabLogoffCommand.Owner? _autoBgiOwner;
     private RdpAutoBgiStatus _autoBgi;
     private bool _autoTransportMaskPreferred;
+    private bool _autoPauseTargetUnavailable;
     private long _lastAutoInput;
     private sealed record WakeTakeover(INativeSelectedManualView View, long Generation, int Attempt,
         Window Window, long Started, bool FromPicture);
@@ -90,7 +91,8 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         Func<bool>? keepFullScreenPicture=null,Func<int>? inputIdleSeconds=null,Func<bool>? showConnectionInfo=null,
         Func<int>? bgiIdleSeconds=null,Func<bool,Models.RdpPauseMaskOptions?>? autoMaskStyle=null,
         Func<Models.RdpRenderMode>? initialPictureSetting=null, Func<bool>? freeLook=null,
-        Func<int, RelayClient?>? findCaptureRelay=null)
+        Func<int, RelayClient?>? findCaptureRelay=null,
+        Func<SoulLinkNativeTarget, RdpSessionOperation.Session?, RdpReconnectSession.Stage, RdpReconnectSession.Review>? inspectWindowsReconnect=null)
     {
         _current = current;
         _prepareManual = prepareManual;
@@ -104,7 +106,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         _bgiIdleSeconds=bgiIdleSeconds;
         _autoMaskStyle=autoMaskStyle;
         _initialPictureSetting=initialPictureSetting;
-        _lifecycle = new(provider.Bind(exact, _view), fence, exact, current, automatic);
+        _lifecycle = new(provider.Bind(exact, _view), fence, exact, current, automatic, inspectWindowsReconnect: inspectWindowsReconnect);
         _status.SetResourceReference(StyleProperty, "Caption");
         System.Windows.Automation.AutomationProperties.SetLiveSetting(_status,System.Windows.Automation.AutomationLiveSetting.Polite);
         SetDock(_status, Dock.Top);
@@ -145,7 +147,6 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
                 _presentationWindow.StateChanged += OnPresentationWindowChanged;
             }
             UpdateStatus();
-            _statusTick ??= TickHub.RegisterVisualFrames(5, _ => TickStatus());
         };
         Unloaded += (_, _) => DetachPresentationWindow();
         _view.IsVisibleChanged += (_, _) =>
@@ -168,6 +169,9 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         };
         _lifecycle.TryStart(intent);
         UpdateStatus();
+        // A collapsed ContentControl can stay unmounted for the entire connection.
+        // The session owns idle checks and capture leases, not the visual tree.
+        _statusTick = TickHub.RegisterVisualFrames(5, _ => TickStatus());
     }
 
     internal NativeTabStatus ReadStatus() => _lifecycle.ReadStatus();
@@ -374,7 +378,8 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     {
         ApplyRemoteMaskInputGuard();
         var (s,ready)=ReadPictureStatus();
-        _initialPictureMode.Begin(s.Generation,_initialPictureSetting?.Invoke()??Models.RdpRenderMode.Normal);
+        if (ready)
+            _initialPictureMode.Begin(s.Generation,s.Attempt,_initialPictureSetting?.Invoke()??Models.RdpRenderMode.Normal);
         var owner = ready ? GetLogoffOwner() : null;
         var reported=(s.State,s.Generation,ready,owner!=null,owner?.Wire);
         if(_pictureReported!=reported)
@@ -430,7 +435,13 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
             _overviewPicture = null;
         else if (_overviewPicture is not { } picture || picture.Generation != s.Generation ||
             picture.Attempt != s.Attempt || picture.Snapshot.State != overviewState)
+        {
             _overviewPicture = new(s.Generation, s.Attempt, new(overviewState));
+            if (owner is { } exactOwner && presentation is { } graphics)
+                ApplicationLog.Write("RDP",
+                    $"画面状态 · {overviewState} · 模式 {graphics.Requested} · 传输 {graphics.RemoteOutput?.ToString() ?? "未提供"}",
+                    exactOwner.Peer.Approval.Target.Profile);
+        }
         bool waitingForFirst= presentation?.Freeze==NativeTabFreezeState.WaitingForFirst;
         bool wakeTimedOut = ready && overviewState == "restore-timeout";
         bool wakeRecovering = ready && overviewState == "recovering-picture";
@@ -447,11 +458,17 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
             if (showDetails) _connectionBar.Update(ConnectedGraphicsDescription(), IsReadOnlyGfx, input, NeedsAutoWake(presentation), manual is NativeManualCaptureView { Looking:true } || _freeLook?.Invoke()==true);
         }
         (DevGraphicsMode,DevActualGraphicsMode,NativeTabFreezeState,bool,DevNativeOutputState?,bool,bool,
-            RdpAutoBgiStatus,bool,bool)? signature=presentation is {} state
+            RdpAutoBgiStatus,bool,bool,bool)? signature=presentation is {} state
             ?(state.Requested,state.Effective,state.Freeze,state.RemotePauseSupported,state.RemoteOutput,state.SupportsLocalModes,
-                showDetails,state.AutoBgi,state.AutoRemotePauseRequested,state.AutoTransportMaskPreferred):null;
+                showDetails,state.AutoBgi,state.AutoRemotePauseRequested,state.AutoTransportMaskPreferred,
+                state.AutoPauseTargetUnavailable):null;
         if(_presentationReported!=signature)
         {
+            if (presentation is { AutoPauseTargetUnavailable: true } &&
+                _presentationReported is not { AutoPauseTargetUnavailable: true } &&
+                owner is { } login)
+                ApplicationLog.Write("RDP", "未取得可核验的 BetterGI 实例，保持本地停绘，未请求远端停传。",
+                    login.Peer.Approval.Target.Profile);
             _presentationReported=signature;
             _presentationChanged?.Invoke();
         }
@@ -491,6 +508,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
                 NativeTabState.TargetChanged => "账号或连接设置已变化，已断开。",
                 NativeTabState.NeedsTargetApproval => "无法核验当前 RDP 连接配置。请检查账号设置。",
                 NativeTabState.PeerRejected => "RDP 对端核验失败，未连接。",
+                _ when NativeRdpInitialNegotiation.ReadMessage(s.State) is { } negotiation => negotiation,
                 NativeTabState.SavedCredentialUnavailable => "未找到此账号的保存凭据。",
                 NativeTabState.AuthenticationRejected => "保存凭据未通过，未重复尝试。",
                 NativeTabState.GraphicsDiagnosticComplete => "图形诊断已结束。重新连接可恢复普通画面。",
@@ -566,7 +584,8 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         if(!ReadPictureStatus().Ready)return null;
         var state = ReadRendererPresentation();
         if (state is { Requested: DevGraphicsMode.Auto } automatic)
-            state = automatic with { AutoBgi = _autoBgi, AutoTransportMaskPreferred = _autoTransportMaskPreferred };
+            state = automatic with { AutoBgi = _autoBgi, AutoTransportMaskPreferred = _autoTransportMaskPreferred,
+                AutoPauseTargetUnavailable = _autoPauseTargetUnavailable };
         if (state is { Requested: DevGraphicsMode.Auto or DevGraphicsMode.Hidden } paused &&
             _remoteMaskFrameOwner != null && (_remoteMaskFrames.State == NativeRemoteMaskFrameState.Waiting ||
                 paused.Freeze == NativeTabFreezeState.Settling))
@@ -598,6 +617,9 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
 #if NATIVE_A3_RETAINED_GPU
         if (_view.Content is NativeGpuTabViewport) return true; // The retained GPU provider publishes Connected only after Present.
 #endif
+        if (_initialPictureMode.PendingAuto && _view.Content is NativeRdpFrameViewport cpu &&
+            NativeTabPresentation.TryRead(_view) is { PaintedFrames: 0 } && !LocalPresentationAvailable())
+            cpu.CommitInitialFrame?.Invoke();
         return NativeTabPresentation.TryRead(_view) is { PaintedFrames: > 0 };
     }
 
@@ -772,8 +794,14 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         if (_view.IsVisible && _view.Content is NativeGpuTabViewport recovering)
             keep |= _pictureRecovery.IsWaiting(_lifecycle.ReadStatus(), recovering.PresentationStamp);
 #endif
-        _autoTransportMaskPreferred=ReadRendererPresentation()?.RemotePauseSupported==true &&
-            RdpAutoBgiIdle.MayRequestRemotePause(keep,bgi,maskSettled:true);
+        bool eligibleForTransportMask = ReadRendererPresentation()?.RemotePauseSupported == true &&
+            RdpAutoBgiIdle.MayRequestRemotePause(keep, bgi, maskSettled: true);
+        // An absent BetterGI process may be idle for local display purposes. Remote
+        // suppression still needs fresh replies from an exact running instance.
+        _autoPauseTargetUnavailable = eligibleForTransportMask && (_autoBgiOwner is not { } exact ||
+            BgiRuntimeStatus.RemotePauseTarget(exact.Peer.Approval.Target.AccountId,
+                exact.Peer.Approval.Target.Profile, exact.Windows.Id) == null);
+        _autoTransportMaskPreferred = eligibleForTransportMask && !_autoPauseTargetUnavailable;
         var transportStyle=_autoTransportMaskPreferred ? _autoMaskStyle?.Invoke(false) : null;
         bool maskSettled=transportStyle is {} desired
             ? (_remoteMaskFrames.State == NativeRemoteMaskFrameState.Presented ||
@@ -859,8 +887,6 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
 
     private void DetachPresentationWindow()
     {
-        _statusTick?.Dispose();
-        _statusTick = null;
         if (_presentationWindow is not { } owner) return;
         owner.Activated -= OnPresentationWindowChanged;
         owner.StateChanged -= OnPresentationWindowChanged;
@@ -981,6 +1007,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     {
         if (_closed) return;
         _closed = true;
+        _statusTick.Dispose();
         try
         {
             CancelWakeTakeover();

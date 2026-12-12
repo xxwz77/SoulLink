@@ -71,6 +71,7 @@ public partial class ConsolePage
             if (account.RdpBackend == RdpClientBackend.SoulLink) return await OpenNativeTabAsync(row);
             if (!_isMainQaView)
             {
+                LogRdpIntent(account, "manual", "submitted");
                 var result = await ShowViewPageAsync(row);
                 return result.ok ? null : result.reason;
             }

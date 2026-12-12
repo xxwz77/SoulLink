@@ -11,7 +11,7 @@ internal enum NativeTabState
     Offline, ProviderUnavailable, NeedsTargetApproval, AccountBusy, CheckingPeer, Authenticating,
     Connected, RetryWaiting, Cancelled, TargetChanged, PeerRejected, SavedCredentialUnavailable, AuthenticationRejected,
     Stopped, SizeMismatch, Failed, GraphicsDiagnosticComplete, GraphicsCandidateUnavailable, PictureRecoveryStopped,
-    ReconnectBlocked
+    ReconnectBlocked, InitialNegotiationFailed, NegotiationRejectedByServer, UnexpectedDataBeforeTls, NlaProtocolRequired
 }
 internal enum NativePictureRecoveryReason { None, FirstFrameTimeout, WakeFrameTimeout, PresentationFailed }
 internal readonly record struct NativeTabStatus(long Generation, NativeTabState State, int Attempt = 0, TimeSpan Delay = default,
@@ -34,9 +34,55 @@ internal sealed record NativeTabApproval(SoulLinkNativeTarget Target, Guid Enrol
     }
     public override string ToString() => nameof(NativeTabApproval);
 }
-internal enum NativePeerOutcome { Unknown, Verified, TransientBeforeCredential, Rejected, GraphicsUnavailable, FirstPictureTimedOut, PicturePresentationFailed }
+internal enum NativePeerOutcome { Unknown, Verified, TransientBeforeCredential, Rejected, GraphicsUnavailable, FirstPictureTimedOut,
+    PicturePresentationFailed, InitialNegotiationFailed, NegotiationRejectedByServer, UnexpectedDataBeforeTls, NlaProtocolRequired }
 internal enum NativeLoginOutcome { Unknown, Authenticated, SavedCredentialRejected, SizeMismatch, GraphicsDiagnosticComplete, GraphicsCandidateUnavailable,
-    FirstPictureTimedOut, PicturePresentationFailed, CpuFirstPictureTimedOut, CpuPicturePresentationFailed }
+    FirstPictureTimedOut, PicturePresentationFailed, CpuFirstPictureTimedOut, CpuPicturePresentationFailed, InitialNegotiationFailed,
+    NegotiationRejectedByServer, UnexpectedDataBeforeTls, NlaProtocolRequired }
+
+internal static class NativeRdpInitialNegotiation
+{
+    // Payloads through 1.0.7 also reported unexpected pre-TLS data as 0x305.
+    internal static NativeLoginOutcome ReadLoginOutcome(uint status) => status switch
+    {
+        0x305 => NativeLoginOutcome.InitialNegotiationFailed,
+        0x30e => NativeLoginOutcome.NegotiationRejectedByServer,
+        0x30f => NativeLoginOutcome.UnexpectedDataBeforeTls,
+        0x310 => NativeLoginOutcome.NlaProtocolRequired,
+        _ => NativeLoginOutcome.Unknown
+    };
+
+    internal static NativePeerOutcome ReadPeerOutcome(NativeLoginOutcome outcome) => outcome switch
+    {
+        NativeLoginOutcome.InitialNegotiationFailed => NativePeerOutcome.InitialNegotiationFailed,
+        NativeLoginOutcome.NegotiationRejectedByServer => NativePeerOutcome.NegotiationRejectedByServer,
+        NativeLoginOutcome.UnexpectedDataBeforeTls => NativePeerOutcome.UnexpectedDataBeforeTls,
+        NativeLoginOutcome.NlaProtocolRequired => NativePeerOutcome.NlaProtocolRequired,
+        _ => NativePeerOutcome.Unknown
+    };
+
+    internal static NativeTabState? ReadState(NativePeerOutcome outcome) => outcome switch
+    {
+        NativePeerOutcome.InitialNegotiationFailed => NativeTabState.InitialNegotiationFailed,
+        NativePeerOutcome.NegotiationRejectedByServer => NativeTabState.NegotiationRejectedByServer,
+        NativePeerOutcome.UnexpectedDataBeforeTls => NativeTabState.UnexpectedDataBeforeTls,
+        NativePeerOutcome.NlaProtocolRequired => NativeTabState.NlaProtocolRequired,
+        _ => null
+    };
+
+    internal static string? ReadMessage(NativeTabState state) => state switch
+    {
+        NativeTabState.InitialNegotiationFailed =>
+            "RDP 初始协商失败。请核对连接地址和端口是否指向目标 Windows 远程桌面，并检查网络级别身份验证（NLA）。",
+        NativeTabState.NegotiationRejectedByServer =>
+            "目标 Windows 远程桌面拒绝了 RDP 协议协商。请检查远程桌面的网络级别身份验证（NLA）和安全策略。",
+        NativeTabState.UnexpectedDataBeforeTls =>
+            "RDP 在建立 TLS 前收到多余数据。请核对连接地址、端口和中间转发配置。",
+        NativeTabState.NlaProtocolRequired =>
+            "目标远程桌面未选择有效的网络级别身份验证（NLA）协议。请检查目标 Windows 的远程桌面设置。",
+        _ => null
+    };
+}
 internal enum NativeTabDisconnect { Unknown, TransportLost, Ended, GraphicsUnavailable, PicturePresentationFailed }
 internal readonly record struct NativePeerProof(NativeTabApproval Approval, Guid TransportId, string PeerSha256)
 {
@@ -397,6 +443,8 @@ internal sealed class NativeTabLifecycle
             return FirstPictureIssue(approval.Target, NativePictureRecoveryReason.PresentationFailed);
         if (opened.Outcome == NativePeerOutcome.GraphicsUnavailable)
             return new(NativeTabState.GraphicsCandidateUnavailable, false);
+        if (NativeRdpInitialNegotiation.ReadState(opened.Outcome) is { } negotiationState)
+            return new(negotiationState, false);
         if (opened.Outcome != NativePeerOutcome.Verified || peer == null)
             return new(opened.Outcome == NativePeerOutcome.Rejected ? NativeTabState.PeerRejected : NativeTabState.Failed, false);
         var proof = peer.Proof;
@@ -526,6 +574,8 @@ internal sealed class NativeTabLifecycle
             var state=result.Outcome switch
             {
                 NativeLoginOutcome.SavedCredentialRejected => NativeTabState.AuthenticationRejected,
+                _ when NativeRdpInitialNegotiation.ReadState(NativeRdpInitialNegotiation.ReadPeerOutcome(result.Outcome))
+                    is { } negotiationState => negotiationState,
                 NativeLoginOutcome.GraphicsDiagnosticComplete => NativeTabState.GraphicsDiagnosticComplete,
                 NativeLoginOutcome.GraphicsCandidateUnavailable => NativeTabState.GraphicsCandidateUnavailable,
                 _ => NativeTabState.Failed

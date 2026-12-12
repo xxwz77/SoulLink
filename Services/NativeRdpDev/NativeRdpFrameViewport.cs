@@ -53,6 +53,7 @@ internal sealed class NativeRdpFrameViewport : ScrollViewer, INativeSessionOwner
     NativeTabLogoffCommand.Owner? INativeSessionOwnerView.ReadSessionOwner() => ReadNativeLogoff?.Invoke();
     internal bool IsReadOnlyGfx {get;}
     internal bool IsCpuGfx {get;init;}
+    internal System.Action? CommitInitialFrame {get;set;}
     internal NativeRemoteMaskFrame RemoteMaskFrame { get; } = new();
     private readonly Image _image;
     private readonly NativeRdpAspectFrame _aspectFrame;

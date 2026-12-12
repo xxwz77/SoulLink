@@ -153,7 +153,7 @@ internal sealed class MaskWindow : Form
             if (_manual && _text.Length == 0)
                 DrawCustomNotice(e.Graphics, area, display.ScalePercent, "远端画面遮罩已开启");
             else if (_text.Length == 0)
-                DrawNotice(e.Graphics, area, display.ScalePercent, _frontendOnly ? "前端渲染已暂停" : "RDP 已暂停");
+                DrawNotice(e.Graphics, area, display.ScalePercent, _frontendOnly ? "前端渲染已暂停" : "远端画面遮罩已开启");
             else if (!string.IsNullOrWhiteSpace(_text))
                 DrawCustomNotice(e.Graphics, area, display.ScalePercent, _text);
         }

@@ -65,6 +65,8 @@ internal sealed class CoopClientWindow : Window
     private bool _busy;
     private bool _commandRunning;
     private bool _sidecarChecked;
+    private bool _closingForExit;
+    private bool _exitReady;
 
     internal CoopClientWindow(bool startedInTray)
     {
@@ -251,11 +253,12 @@ internal sealed class CoopClientWindow : Window
         _login.IsEnabled = _toolbar.IsEnabled = false;
         try { await operation(_lifetime.Token); }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
-        catch (Exception error) when (!_lifetime.IsCancellationRequested)
+        catch (Exception error)
         {
             AppendError(error);
-            _status.Text = error is ArgumentException or InvalidOperationException
-                ? error.Message : "操作未完成，请检查网络连接或本机配置。";
+            if (!_lifetime.IsCancellationRequested)
+                _status.Text = error is ArgumentException or InvalidOperationException
+                    ? error.Message : "操作未完成，请检查网络连接或本机配置。";
         }
         finally
         {
@@ -443,6 +446,7 @@ internal sealed class CoopClientWindow : Window
 
     internal async Task<IpcResponse> ExecuteCommandAsync(InvokeRequest request)
     {
+        if (_closingForExit) return new IpcResponse { ExitCode = 1, Message = "客户端正在退出。" };
         if (request.Show)
         {
             OpenWindow();
@@ -500,6 +504,7 @@ internal sealed class CoopClientWindow : Window
 
     internal void OpenWindow()
     {
+        if (_closingForExit) return;
         if (!IsVisible) Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
@@ -533,11 +538,51 @@ internal sealed class CoopClientWindow : Window
 
     protected override void OnClosing(CancelEventArgs e)
     {
-        App.SetCoopClientAuthorizedSession(null);
-        _lifetime.Cancel();
-        _permissionTick?.Dispose();
-        DesktopPlugins.Changed -= RefreshModuleView;
-        DetachModuleView();
         base.OnClosing(e);
+        if (e.Cancel || _exitReady) return;
+
+        // X and the tray's Exit action are real exits. Hiding or minimizing the
+        // window at startup does not call Close and leaves the client working.
+        e.Cancel = true;
+        if (_closingForExit) return;
+        _closingForExit = true;
+        CoopPresenceAccess.BeginStandaloneExit();
+        _ = Dispatcher.InvokeAsync(CompleteExit);
+    }
+
+    private async void CompleteExit()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(7));
+        try
+        {
+            _layout.IsEnabled = false;
+            _status.Text = "正在下线本客户端的联机角色并退出…";
+            _permissionTick?.Dispose();
+            DesktopPlugins.Changed -= RefreshModuleView;
+            // Stop scheduling and stop accepting UI/IPC actions. Keep the relay
+            // account and its authorization until the signed offline requests finish.
+            var cancelUi = _lifetime.CancelAsync();
+            ScheduleRunnerHost.Shutdown();
+            try { DetachModuleView(); }
+            catch (Exception error) { AppendError(error); }
+            var result = await CoopPresenceAccess.ReleaseStandaloneSeatsAsync(deadline.Token).WaitAsync(deadline.Token);
+            await cancelUi.WaitAsync(deadline.Token);
+            ApplicationLog.Write("app",
+                $"feature=coop_client phase=exit_offline settled={result.Settled} unconfirmed={result.Unconfirmed}");
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            ApplicationLog.Write("app", "feature=coop_client phase=exit_offline result=timed_out");
+        }
+        catch (Exception error)
+        {
+            ApplicationLog.Write("app", $"feature=coop_client phase=exit_offline error={error.GetType().Name}");
+        }
+        finally
+        {
+            App.SetCoopClientAuthorizedSession(null);
+            _exitReady = true;
+            Close();
+        }
     }
 }

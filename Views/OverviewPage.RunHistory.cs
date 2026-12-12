@@ -44,9 +44,13 @@ public partial class OverviewPage
     private RouteRecord? _rawRoute;
     private string _historyTitle = "";
     private bool _syncingHistory;
+    private bool _manualHistorySelection;
+    private (string Id, BgiLogCenter.CurrentGroupLog? Group)[] _observedGroups = [];
+    private bool _historyChangedDuringRead;
     private bool _showRawLog;
     private bool _structuredLogHasMore;
     private bool _rawLogHasMore;
+    private BgiLogLevel _historyRenderedLevels = BgiLogLevel.All;
 
     private sealed record OverviewHistoryRow(DesktopRunHistory.Entry Entry, string Owner)
     {
@@ -59,7 +63,7 @@ public partial class OverviewPage
     }
 
     private sealed record OverviewLogEvent(long Timestamp, string Kind, string Message, string Tone, string Detail = "",
-        RouteRecord? Route = null)
+        RouteRecord? Route = null, BgiLogLevel Level = BgiLogLevel.Information)
     {
         public string Time => DesktopRunHistory.At(Timestamp).ToString("HH:mm:ss");
         public string Tooltip => Detail.Length == 0 || Detail == Message ? Message : Message + Environment.NewLine + Detail;
@@ -112,6 +116,16 @@ public partial class OverviewPage
                 _historySelection is { } historical && accounts.All(account => account.Id != historical.AccountId))
                 ClearLogSelection();
         }
+        if (day == today)
+        {
+            var groups = accounts.Select(a => (a.Id, BgiLogCenter.OverviewGroupLog(AccountStateCenter.Get(a.Id)))).ToArray();
+            if (!_observedGroups.SequenceEqual(groups))
+            {
+                _observedGroups = groups;
+                _nextHistoryRead = _nextRollupRead = 0;
+                _historyChangedDuringRead = _historyRead != null;
+            }
+        }
         RenderOverviewHistory(accounts);
         RefreshSignIn(accounts, today, force);
         if (_historyRead != null || !(changed || force || now >= _nextHistoryRead)) return;
@@ -149,7 +163,8 @@ public partial class OverviewPage
             if (_historyRead == request)
             {
                 _historyRead = null;
-                _nextHistoryRead = Environment.TickCount64 + 12_000;
+                _nextHistoryRead = _historyChangedDuringRead ? 0 : Environment.TickCount64 + 12_000;
+                _historyChangedDuringRead = false;
             }
             request.Dispose();
         }
@@ -176,6 +191,19 @@ public partial class OverviewPage
         var owners = accounts.DistinctBy(account => account.Id)
             .ToDictionary(account => account.Id, AccountShortName, StringComparer.Ordinal);
         var displayRows = rows.Select(row => new OverviewHistoryRow(row, owners.GetValueOrDefault(row.AccountId) ?? row.Caption)).ToArray();
+        // Only follow a current run identified by the data center. A manual selection stays pinned.
+        if (!_logHidden && !_manualHistorySelection && _historyDay == DateTime.Today && FollowLog.IsChecked == true)
+        {
+            foreach (var row in rows)
+            {
+                if (row.Run.State != "Running" ||
+                    BgiLogCenter.OverviewGroupLog(AccountStateCenter.Get(row.AccountId)) is not { } active ||
+                    !active.IsRecord(row.Run)) continue;
+                if (_liveLogAccountId != row.AccountId || _liveGroup?.IsRecord(row.Run) != true)
+                    SetLiveSelection(row.AccountId, active);
+                break;
+            }
+        }
         _syncingHistory = true;
         try
         {
@@ -226,13 +254,19 @@ public partial class OverviewPage
 
     private void SelectLiveLog(string accountId, BgiLogCenter.CurrentGroupLog group)
     {
+        SetLiveSelection(accountId, group);
+        _manualHistorySelection = true;
+        if (_logHidden) HideLog_Click(this, new RoutedEventArgs());
+        RenderOverviewHistory(GetOverviewAccounts(App.Config));
+    }
+
+    private void SetLiveSelection(string accountId, BgiLogCenter.CurrentGroupLog group)
+    {
         ClearLogSelection();
         _liveLogAccountId = accountId;
         _liveGroup = group;
         FollowLog.IsEnabled = true;
         ToggleLogRawButton.Visibility = Visibility.Visible;
-        if (_logHidden) HideLog_Click(this, new RoutedEventArgs());
-        RenderOverviewHistory(GetOverviewAccounts(App.Config));
     }
 
     private void RefreshLiveLog()
@@ -278,6 +312,7 @@ public partial class OverviewPage
     {
         if (_syncingHistory || e.Source != HistoryList || HistoryList.SelectedItem is not OverviewHistoryRow row) return;
         SelectRunLog(row.Entry);
+        _manualHistorySelection = true;
     }
 
     private void SelectRunLog(DesktopRunHistory.Entry row)
@@ -308,7 +343,8 @@ public partial class OverviewPage
                 _rawRoute = null;
                 LogAccount.Text = _historyTitle;
                 UpdateLogMode();
-                if (StructuredLogList.SelectedItem is { } selected) StructuredLogList.ScrollIntoView(selected);
+                if (_historyRenderedLevels != _logLevels) StartHistoryLogRead(history, retainOffset: true);
+                else if (StructuredLogList.SelectedItem is { } selected) StructuredLogList.ScrollIntoView(selected);
                 else if (StructuredLogList.Items.Count == 0) StartHistoryLogRead(history);
             }
             return;
@@ -368,19 +404,16 @@ public partial class OverviewPage
         LogDetailMessage.Visibility = !_showRawLog && message.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private static OverviewLogEvent FromLogLevel(DateTime at, string level, string message)
-        => FromLogLevel(new DateTimeOffset(at).ToUnixTimeMilliseconds(), level, message);
-
-    private static OverviewLogEvent FromLogLevel(long timestamp, string level, string message, string detail = "")
-        => level.ToUpperInvariant() switch
+    private static OverviewLogEvent FromLogLevel(long timestamp, BgiLogLevel level, string message, string detail = "")
+        => level switch
         {
-            "FTL" or "FATAL" or "CRT" or "CRIT" or "CRITICAL" => new(timestamp, "致命", message, "Critical", detail),
-            "ERR" or "ERROR" => new(timestamp, "异常", message, "Failed", detail),
-            "WARN" or "WARNING" or "WRN" => new(timestamp, "警告", message, "Warning", detail),
-            "INF" or "INFO" or "INFORMATION" => new(timestamp, "信息", message, "Info", detail),
-            "DBG" or "DEBUG" => new(timestamp, "调试", message, "Debug", detail),
-            "TRC" or "TRACE" or "VRB" or "VERBOSE" => new(timestamp, "跟踪", message, "Trace", detail),
-            _ => new(timestamp, "日志", message, "Normal", detail),
+            BgiLogLevel.Critical => new(timestamp, "致命", message, "Critical", detail, Level: level),
+            BgiLogLevel.Error => new(timestamp, "异常", message, "Failed", detail, Level: level),
+            BgiLogLevel.Warning => new(timestamp, "警告", message, "Warning", detail, Level: level),
+            BgiLogLevel.Information => new(timestamp, "信息", message, "Info", detail, Level: level),
+            BgiLogLevel.Debug => new(timestamp, "调试", message, "Debug", detail, Level: level),
+            BgiLogLevel.Trace => new(timestamp, "跟踪", message, "Trace", detail, Level: level),
+            _ => new(timestamp, "日志", message, "Normal", detail, Level: BgiLogLevel.Unclassified),
         };
 
     private void LoadMoreHistory_Click(object sender, RoutedEventArgs e)
@@ -417,6 +450,7 @@ public partial class OverviewPage
 
     private async Task ReadHistoryLogAsync(DesktopRunHistory.Entry row, CancellationTokenSource request, int limit, bool retainOffset)
     {
+        var levels = _logLevels;
         double rawOffset = retainOffset ? LogText.VerticalOffset : 0;
         double eventOffset = retainOffset ? StructuredLogScroll()?.VerticalOffset ?? 0 : 0;
         try
@@ -425,24 +459,45 @@ public partial class OverviewPage
             {
                 var events = await ReadHistoryEventsAsync(row, request.Token);
                 if (request.IsCancellationRequested || !_refresh.Visible) return;
-                _structuredLogHasMore = events.Length > limit;
+                var visible = events.Where(item => (levels & item.Level) != 0).Take(limit + 1).ToArray();
+                _structuredLogHasMore = visible.Length > limit;
                 var selected = (StructuredLogList.SelectedItem as OverviewLogEvent)?.Route?.RouteId;
-                SetStructuredLog(events.Take(limit).ToArray(), events.Length == 0 ? "暂无结构化运行事件。" : "");
-                if (selected != null) StructuredLogList.SelectedItem = events.FirstOrDefault(item => item.Route?.RouteId == selected);
+                var displayed = visible.Take(limit).ToArray();
+                SetStructuredLog(displayed, events.Length == 0 ? "暂无结构化运行事件。" :
+                    displayed.Length == 0 ? NoMatchingLogLevels : "");
+                _historyRenderedLevels = levels;
+                if (selected != null) StructuredLogList.SelectedItem = displayed.FirstOrDefault(item => item.Route?.RouteId == selected);
                 StructuredLogScroll()?.ScrollToVerticalOffset(eventOffset);
                 UpdateLogMode();
                 return;
             }
             var route = _rawRoute;
-            var entries = await DesktopRunHistory.ReadLogAsync(row, limit + 1, request.Token, route);
+            var entries = await DesktopRunHistory.ReadLogAsync(row, limit + 1, request.Token, route, levels);
+            string? emptyMessage = null;
+            bool keptRouteAnchor = false;
+            if (entries is { Length: 0 } && levels != BgiLogLevel.All && !request.IsCancellationRequested)
+            {
+                var any = await DesktopRunHistory.ReadLogAsync(row, 1, request.Token, route);
+                if (any is { Length: > 0 })
+                {
+                    if (route != null)
+                    {
+                        entries = any;
+                        keptRouteAnchor = true;
+                    }
+                    else emptyMessage = NoMatchingLogLevels;
+                }
+            }
             if (request.IsCancellationRequested || !_refresh.Visible) return;
+            if (keptRouteAnchor) LogAccount.Text += " · 定位行";
             LogText.Text = entries == null ? "暂时无法读取日志索引。"
+                : emptyMessage != null ? emptyMessage
                 : entries.Length == 0 && route != null ? "没有可确认属于这条路线的原文，可查看「全部原文」。"
                 : entries.Length == 0 ? "这条运行记录暂无已归属的日志原文。"
                 : DesktopRunHistory.FormatLog(entries.Take(limit));
             if (!retainOffset && route != null && entries is { Length: > 0 })
                 HighlightLogLine(0, DesktopRunHistory.FormatLog(entries.Take(1)).Length);
-            LogText.ScrollToVerticalOffset(rawOffset);
+            else LogText.ScrollToVerticalOffset(rawOffset);
             _rawLogHasMore = entries?.Length > limit;
             UpdateLogMode();
         }
@@ -474,7 +529,8 @@ public partial class OverviewPage
         var events = new List<OverviewLogEvent>(routes.Count + errors.Count + 2);
         if (run.StartAtMs > 0) events.Add(new(run.StartAtMs, "开始", run.GroupName, "Event"));
         events.AddRange(errors.Where(error => error.TsMs > 0).Select(error =>
-            FromLogLevel(error.TsMs, error.Level, error.Message.Length == 0 ? error.ExceptionType : error.Message, error.Detail)));
+            FromLogLevel(error.TsMs, BgiLogParser.ClassifyLevel(error.Level),
+                error.Message.Length == 0 ? error.ExceptionType : error.Message, error.Detail)));
         foreach (var route in routes)
         {
             long at = route.EndAtMs ?? route.StartAtMs;
@@ -489,8 +545,9 @@ public partial class OverviewPage
     private static OverviewLogEvent HistoryOutcome(long time, string state, string name, string detail) => state switch
     {
         "Finished" => new(time, "完成", name, "Completed", detail),
-        "Failed" => new(time, "失败", name, "Failed", detail),
-        "Interrupted" or "Stopped" or "Cancelled" or "Canceled" => new(time, "中断", name, "Warning", detail),
+        "Failed" => new(time, "失败", name, "Failed", detail, Level: BgiLogLevel.Error),
+        "Interrupted" or "Stopped" or "Cancelled" or "Canceled" =>
+            new(time, "中断", name, "Warning", detail, Level: BgiLogLevel.Warning),
         "Skipped" => new(time, "跳过", name, "Normal", detail),
         "Running" => new(time, "开始", name, "Event", detail),
         _ => new(time, DesktopRunHistory.StatusText(state), name, "Normal", detail),
@@ -501,6 +558,7 @@ public partial class OverviewPage
         _logRead?.Cancel();
         _logRead = null;
         _historySelection = null;
+        _manualHistorySelection = false;
         _rawRoute = null;
         _rawLogLimit = 0;
         _liveRawRanges = [];
@@ -518,6 +576,7 @@ public partial class OverviewPage
 
     private void StopRunHistory()
     {
+        if (LogLevelFilterButton.ContextMenu is { } logMenu) logMenu.IsOpen = false;
         _logRead?.Cancel();
         _logRead = null;
         _historyRead?.Cancel();

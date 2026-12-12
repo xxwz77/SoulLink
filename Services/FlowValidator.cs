@@ -23,6 +23,29 @@ namespace SoulLink.Services
             return report;
         }
 
+        // Old workbench merges lost the plan ID. Quarantine whole connected components,
+        // never individual conditions. Keep the original node references for checkpoints.
+        internal static AutomationFlow ScheduledComponents(AutomationFlow flow)
+        {
+            if (string.IsNullOrWhiteSpace(flow.AccountId) ||
+                flow.Id.StartsWith(FlowNodeCatalog.MainPlanPrefix, StringComparison.Ordinal) ||
+                flow.Id.StartsWith(FlowNodeCatalog.AlternatePlanPrefix, StringComparison.Ordinal) ||
+                !flow.Nodes.Any(FlowNodeCatalog.PlanMarker)) return flow;
+            var ids = flow.Nodes.Select(n => n.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (ids.Count != flow.Nodes.Count || ids.Any(string.IsNullOrWhiteSpace) ||
+                flow.Edges.Any(e => !ids.Contains(e.From) || !ids.Contains(e.To) || e.Branch.Length > 0)) return flow;
+            var paths = PlcLogic.ConnectedPaths(flow);
+            var held = flow.Nodes.Where(FlowNodeCatalog.PlanMarker).Select(n => paths[n.Id]).ToHashSet();
+            bool Included(string id) => !held.Contains(paths[id]);
+            var nodes = flow.Nodes.Where(n => Included(n.Id)).ToList();
+            if (nodes.Count == 0) return flow;
+            return new AutomationFlow
+            {
+                Id = flow.Id, AccountId = flow.AccountId, Nodes = nodes,
+                Edges = flow.Edges.Where(e => Included(e.From)).ToList()
+            };
+        }
+
         internal static Report ValidateStructure(AutomationFlow flow, bool migrated = false)
         {
             var r = new Report(); if (flow == null) { r.Issues.Add(new Issue { IsError=true, Message="流程为空" }); return r; }

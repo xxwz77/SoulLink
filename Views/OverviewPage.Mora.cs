@@ -100,19 +100,32 @@ public partial class OverviewPage
     private async void Refresh_Click(object sender, RoutedEventArgs e)
     {
         if (!RefreshButton.IsEnabled) return;
+        ClearRefreshNotice();
         OverviewTrustEntries.Refresh();
         RefreshOverviewHistory(GetOverviewAccounts(App.Config), force: true);
         RefreshButton.IsEnabled = false;
         if (_moraDetailsRefresh is not { IsCompleted: false }) _moraDetailsStatus = "";
-        ShowMoraRefreshStatus("正在刷新会话状态与札记今日获得…");
         var config = App.Config;
-        var targets = GetOverviewAccounts(config)
-            .Where(account => !string.IsNullOrWhiteSpace(account.UserName))
-            .DistinctBy(account => account.UserName, StringComparer.OrdinalIgnoreCase)
-            .Select(account => GetMoraTarget(config, account)).ToArray();
         Task<bool> sessionRefresh = RefreshSessionStatesAsync(config);
         try
         {
+            var eligible = new List<MoraTarget>();
+            foreach (var account in GetOverviewAccounts(config)
+                .Where(account => !string.IsNullOrWhiteSpace(account.UserName))
+                .DistinctBy(account => account.UserName, StringComparer.OrdinalIgnoreCase))
+            {
+                var target = GetMoraTarget(config, account);
+                if (target.Role.Length == 0 || !MiyousheModules.IsEnabled(target.Region)) continue;
+                var login = await MiyousheService.LoginStatusAsync(target.Name, default, target.Region);
+                if (login.State == "stored" && MoraTargetIsCurrent(config, target)) eligible.Add(target);
+            }
+            var targets = eligible.ToArray();
+            if (targets.Length == 0)
+            {
+                if (!await sessionRefresh) ShowMoraRefreshStatus("会话状态刷新失败");
+                if (_refresh.Visible && IsVisible) RefreshOverview();
+                return;
+            }
             bool baselineRead = await RefreshMoraTotalsAsync(force: true);
             var before = _moraCompositions;
             var beforeDay = _moraTotalsDay;
@@ -241,9 +254,29 @@ public partial class OverviewPage
 
     private void UpdateMoraRefreshStatus()
     {
-        if (!_refresh.Visible) return;
-        MoraRefreshStatus.Text = _moraDetailsStatus.Length == 0
-            ? _moraSummaryStatus : _moraSummaryStatus + " · " + _moraDetailsStatus;
+        if (!_refresh.Visible || !IsVisible) return;
+        string message = string.Join(" · ", new[] { _moraSummaryStatus, _moraDetailsStatus }
+            .Where(value => !string.IsNullOrWhiteSpace(value)));
+        ShowRefreshNotice(message);
+    }
+
+    private int _noticeRevision;
+
+    private void ClearRefreshNotice()
+    {
+        ++_noticeRevision;
+        MoraRefreshStatus.Visibility = Visibility.Collapsed;
+        MoraRefreshStatus.Text = "";
+        _moraSummaryStatus = _moraDetailsStatus = "";
+    }
+
+    private async void ShowRefreshNotice(string message)
+    {
+        if (message.Length == 0 || !IsVisible) return;
+        int revision = ++_noticeRevision;
+        MoraRefreshStatus.Text = message;
         MoraRefreshStatus.Visibility = Visibility.Visible;
+        await Task.Delay(TimeSpan.FromSeconds(4));
+        if (revision == _noticeRevision) ClearRefreshNotice();
     }
 }

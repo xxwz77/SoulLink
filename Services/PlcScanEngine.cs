@@ -16,10 +16,11 @@ namespace SoulLink.Services
         private readonly Dictionary<string, IReadOnlyList<string>> _sources = new(StringComparer.Ordinal);
         private readonly Dictionary<string, IReadOnlyList<string>> _targets = new(StringComparer.Ordinal);
 
-        public PlcExecutionGraph(AutomationFlow flow)
+        public PlcExecutionGraph(AutomationFlow flow, AutomationFlow? fullFlow = null)
         {
             Ordered = PlcLogic.Topological(flow);
-            Paths = PlcLogic.ConnectedPaths(flow);
+            // Daily END latches belong to the complete saved flow, including isolated plans.
+            Paths = PlcLogic.ConnectedPaths(fullFlow ?? flow);
             Contacts = Ordered.Where(node => node.IsContact).ToArray();
             Ends = flow.Nodes.Where(node => node.Kind == FlowNodeKind.Terminate).ToArray();
             foreach (var node in flow.Nodes)

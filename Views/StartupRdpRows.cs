@@ -13,29 +13,27 @@ internal enum StartupRdpAvailability
     SoulLinkExplicitOptIn
 }
 
-internal sealed record StartupRdpItem(string Id,string Caption,StartupRdpAvailability Availability,bool Selected,bool SavedNativeIntent=false);
+internal sealed record StartupRdpItem(string Id,string Caption,StartupRdpAvailability Availability,bool Selected,bool Native);
 
 internal static class StartupRdpStatus
 {
     internal static StartupRdpAvailability Classify(bool soulLink,bool supportedLegacy,bool local,
         bool manualAgent,bool freeRdp,bool freeRdpAvailable,bool nativeAuthorized=false) =>
-        soulLink ? nativeAuthorized && local && !manualAgent ? StartupRdpAvailability.SoulLinkAuthorized : StartupRdpAvailability.SoulLinkPending
+        soulLink ? manualAgent ? StartupRdpAvailability.ManualDelivery
+            : nativeAuthorized ? StartupRdpAvailability.SoulLinkAuthorized : StartupRdpAvailability.SoulLinkPending
         : !supportedLegacy ? StartupRdpAvailability.UnknownBackend
         : !local ? StartupRdpAvailability.NotLocal
         : manualAgent ? StartupRdpAvailability.ManualDelivery
         : freeRdp && !freeRdpAvailable ? StartupRdpAvailability.FreeRdpUnavailable
         : StartupRdpAvailability.Ready;
 
-    internal static bool DisplaySelected(bool savedPreference,bool native,bool checkedAuthorization)=>
-        savedPreference && (!native || checkedAuthorization);
-
     internal static string Explain(StartupRdpAvailability value)=>value switch
     {
         StartupRdpAvailability.SoulLinkAuthorized=>"启动时会使用 SoulLink RDP 连接该账号，并核验对端。",
         StartupRdpAvailability.Ready=>"符合启动时自动连接条件。投送通道仍需会话连接成功。",
-        StartupRdpAvailability.SoulLinkPending=>"尚未启用此账号的自动连接。请检查账号设置后勾选。",
-        StartupRdpAvailability.SoulLinkExplicitOptIn=>"此账号的启动后自动连接已停止。重新勾选即可核验并启用。",
-        StartupRdpAvailability.SoulLinkRecheck=>"RDP 连接信息已变化。请先打开画面核验，再勾选启动后自动连接。",
+        StartupRdpAvailability.SoulLinkPending=>"尚未核验此账号的启动授权。",
+        StartupRdpAvailability.SoulLinkExplicitOptIn=>"此账号仍需要你核验并启用启动授权。",
+        StartupRdpAvailability.SoulLinkRecheck=>"RDP 连接信息已变化。请打开画面核验，再返回这里启用启动授权。",
         StartupRdpAvailability.NotLocal=>"此账号不是本机自动连接账户；启动时跳过。",
         StartupRdpAvailability.ManualDelivery=>"当前启用了手动代理模式；启动时不自动连接此账号。",
         StartupRdpAvailability.FreeRdpUnavailable=>"当前 FreeRDP 后端不可用；启动时不能自动连接此账号。",
@@ -81,12 +79,21 @@ internal sealed class StartupRdpRows
             var action=new Button{Content="前往此账号",HorizontalAlignment=HorizontalAlignment.Left,Margin=new Thickness(24,4,0,0)};
             action.SetResourceReference(FrameworkElement.StyleProperty,"GhostButton");
             AutomationProperties.SetName(action,item.Caption+"，前往账号页");
-            action.Click+=(_,_)=>_onNavigate(item.Id);
+            action.Click+=(_,_) =>
+            {
+                if (item.Availability is StartupRdpAvailability.SoulLinkPending or StartupRdpAvailability.SoulLinkExplicitOptIn)
+                {
+                    if (box.IsChecked == true)
+                    {
+                        detail.Text = "正在核验此账号的连接设置。";
+                        _onSelection(item.Id, true);
+                    }
+                }
+                else _onNavigate(item.Id);
+            };
             var binding=new Row(item,box,detail,action);
             // Programmatic bind/Saved preference cannot create native authority.
-            if(item.Availability is StartupRdpAvailability.SoulLinkPending or
-                StartupRdpAvailability.SoulLinkAuthorized or StartupRdpAvailability.SoulLinkRecheck or
-                StartupRdpAvailability.SoulLinkExplicitOptIn)
+            if (item.Native)
                 box.Click+=(_,_)=>Changed(binding,box.IsChecked==true);
             else
             {
@@ -110,13 +117,14 @@ internal sealed class StartupRdpRows
     private static void RefreshRow(Row row)
     {
         bool selected=row.Box.IsChecked==true;
-        row.Detail.Text=selected && row.Item.Availability==StartupRdpAvailability.SoulLinkExplicitOptIn
-            ?"正在核验此账号的连接设置。"
-            :(selected?"已勾选。":"未勾选。")+StartupRdpStatus.Explain(row.Item.Availability);
+        row.Detail.Text=(selected?"已勾选。":"未勾选。")+StartupRdpStatus.Explain(row.Item.Availability);
         row.Box.ToolTip=row.Detail.Text;
-        row.Action.Visibility=(selected || row.Item.SavedNativeIntent) &&
-            row.Item.Availability is (StartupRdpAvailability.SoulLinkPending or StartupRdpAvailability.SoulLinkRecheck)
-            ?Visibility.Visible:Visibility.Collapsed;
+        bool canAuthorize = row.Item.Availability is StartupRdpAvailability.SoulLinkPending or StartupRdpAvailability.SoulLinkExplicitOptIn;
+        string action = canAuthorize ? "核验并启用" : "前往此账号";
+        row.Action.Content = action;
+        AutomationProperties.SetName(row.Action, row.Item.Caption + "，" + action);
+        row.Action.Visibility = selected && (canAuthorize || row.Item.Availability == StartupRdpAvailability.SoulLinkRecheck)
+            ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void RefreshSummary()

@@ -24,7 +24,7 @@ internal sealed partial class CoopPresenceAccess
     internal ICoopScheduledSessionRules? ScheduledSessionRules => _rideRules as ICoopScheduledSessionRules;
     private bool _rideRulesSuspended;
     private sealed record Release(Guid RideId, Guid EventId, Guid RecipientSeat, string? RecipientUid, int Position, long AdmissionSequence,
-        DateTimeOffset? RequeueAt = null, bool Forced = false);
+        DateTimeOffset? RequeueAt = null, bool Forced = false, bool HostInterrupted = false);
     private readonly ConcurrentDictionary<Guid, (Guid Ride, int Position, long Admission)> _boundEntries = new();
 
     private bool IsHostInterrupted(CoopSelection selection, Guid ride) =>
@@ -75,7 +75,8 @@ internal sealed partial class CoopPresenceAccess
 
     private async Task<bool> MaintainVerifiedAssignmentAsync(CoopSelection selection, CancellationToken ct)
     {
-        if (!ClientAccessAllowed || _rideRules is not { } rules || Find(selection) is not { } profile ||
+        if (!ClientAccessAllowed || await ReconcilePushedTerminationAsync(selection, ct).ConfigureAwait(false) ||
+            _rideRules is not { } rules || Find(selection) is not { } profile ||
             !HasLaunchProfile(profile, selection.Role) || ReadSlot(selection) is not { Canceled: false }) return false;
         var clientSession = App.IsCoopClient ? RemoteLink.CoopOwnerSession : null;
         bool SameProfile() => ClientAccessAllowed && (!App.IsCoopClient || ReferenceEquals(clientSession, RemoteLink.CoopOwnerSession)) &&
@@ -99,7 +100,12 @@ internal sealed partial class CoopPresenceAccess
             if (selection.Role == LocalRole.Alternate && ride is not null && await MaintainGuestReleaseAsync(
                     selection, profile, ride, rules, SameProfile, ct).ConfigureAwait(false)) return false;
 
-            if (ReadLease(selection) is not { } lease || !SameProfile()) return false;
+            if (ReadLease(selection) is not { } lease || !SameProfile())
+            {
+                if (selection.Role == LocalRole.Main && ride != null && ReadSlot(selection)?.Online?.Lease != ride.Lease)
+                    ForgetHostRuntime(selection, ride);
+                return false;
+            }
             if (_pushedAssignments.TryGetValue(selection.Seat, out var stopped) &&
                 stopped.LeaseId == lease.LeaseId && stopped.HostInterrupted) return false;
             bool SameLease() => SameProfile() && ReadLease(selection)?.LeaseId == lease.LeaseId;
@@ -159,13 +165,17 @@ internal sealed partial class CoopPresenceAccess
             }
             if (ride == null || ride.Ride != assignment.RideId || ride.Lease != lease.LeaseId ||
                 ride.LocalAccountId != profile.LocalAccountId || ride.GroupName != LaunchGroup(profile, selection.Role)) return false;
-            if (selection.Role == LocalRole.Main)
-                await MaintainHostReleaseAsync(selection, profile, ride, members, SameLease, ct).ConfigureAwait(false);
             if (ride.DispatchedAt.HasValue || IsHostInterrupted(selection, ride.Ride))
             {
-                if (selection.Role == LocalRole.Main) _localHosts[ride.LocalAccountId] = ride;
-                await rules.ObserveSeatAsync(new NativeSeatObservation(this, selection, profile, ride, SameLease), ct)
-                    .ConfigureAwait(false);
+                var observation = new NativeSeatObservation(this, selection, profile, ride, SameLease);
+                if (selection.Role == LocalRole.Main)
+                {
+                    _localHosts[ride.LocalAccountId] = ride;
+                    var evidence = await observation.ReadAsync(ct).ConfigureAwait(false);
+                    if (evidence.HostReturned || !evidence.GroupEnded && !observation.HostRuntimeEnded)
+                        await MaintainHostReleaseAsync(selection, profile, ride, members, SameLease, ct).ConfigureAwait(false);
+                }
+                await rules.ObserveSeatAsync(observation, ct).ConfigureAwait(false);
                 return false;
             }
         }
@@ -283,9 +293,11 @@ internal sealed partial class CoopPresenceAccess
             var receipt = await result.Content.ReadFromJsonAsync<Release>(ct).ConfigureAwait(false);
             if (receipt == null || receipt.RideId != ride.Ride || receipt.RecipientSeat != selection.Seat || receipt.RecipientUid != profile.Uid)
                 return false;
+            bool hostInterrupted = receipt.HostInterrupted || IsHostInterrupted(selection, ride.Ride);
             bool forced = receipt.Forced || receipt.RequeueAt.HasValue;
             var release = new CoopGameRelease(receipt.RideId, receipt.EventId,
-                receipt.RecipientSeat, receipt.RecipientUid, receipt.Position, receipt.AdmissionSequence) { Forced = forced };
+                receipt.RecipientSeat, receipt.RecipientUid, receipt.Position, receipt.AdmissionSequence)
+                { Forced = forced, HostInterrupted = forced && hostInterrupted };
             DateTimeOffset? requeueAt = receipt.RequeueAt ?? (forced ? _clock.GetUtcNow() : null);
             if (Host.GameSeats.ReceiveGuestRelease(selection, ride.Ride, profile.Uid, release, isCurrent, requeueAt))
                 CoopModuleActivity.Write(ride.LocalAccountId, selection.Seat, "释放席位",
@@ -294,7 +306,18 @@ internal sealed partial class CoopPresenceAccess
         }
         if (Host.GameSeats.ReadDueGuestRelease(selection, ride.Ride) is not { } due)
             return ReadSlot(selection)?.HasPendingPresenceGuestRelease == true;
-        if (due.Forced && ride.DispatchedAt.HasValue &&
+        bool OwnsRelease()
+        {
+            var slot = ReadSlot(selection);
+            return CoopGameSeatLedger.OwnsReleasedPresenceRide(slot, ride) ||
+                slot?.Online?.CommandId == due.EventId;
+        }
+        if (!OwnsRelease())
+        {
+            Host.GameSeats.CloseGuestRelease(selection, ride.Ride, due.EventId, () => isCurrent() && !OwnsRelease());
+            return false;
+        }
+        if (due.Forced && ride.DispatchedAt.HasValue && ReadSlot(selection)?.Online?.CommandId != due.EventId &&
             !await StopGuestApplicationAsync(selection, profile, ride, () => isCurrent() &&
                 Host.GameSeats.ReadDueGuestRelease(selection, ride.Ride)?.EventId == due.EventId &&
                 CoopGameSeatLedger.OwnsReleasedPresenceRide(ReadSlot(selection), ride), ct).ConfigureAwait(false)) return true;
@@ -307,13 +330,22 @@ internal sealed partial class CoopPresenceAccess
         CoopPresenceRide ride, CoopGameRelease release, Func<bool> current) : ICoopReleasedSeat
     {
         public bool IsCurrent => current() &&
-            access.Host.GameSeats.ReadDueGuestRelease(selection, ride.Ride)?.EventId == release.EventId;
+            access.Host.GameSeats.ReadDueGuestRelease(selection, ride.Ride)?.EventId == release.EventId &&
+            (CoopGameSeatLedger.OwnsReleasedPresenceRide(access.ReadSlot(selection), ride) ||
+             access.ReadSlot(selection)?.Online?.CommandId == release.EventId);
         private bool WindowAllowsGuestRequeue => access.RoleWindow(profile) is { } window &&
             LocalNow is var now && window.RoleAt(now) == LocalRole.Alternate &&
             !access.RoleWindowManuallyStopped(profile, window, now);
         public bool IsMain => profile.Main && !WindowAllowsGuestRequeue;
-        public CoopAlternateScheduleSettings Settings => WindowAllowsGuestRequeue
-            ? new(false, default, true, null, 0, false, false) : access.AlternateSettings(selection, profile);
+        public CoopAlternateScheduleSettings Settings
+        {
+            get
+            {
+                if (WindowAllowsGuestRequeue) return new(false, default, true, null, 0, false, false);
+                var settings = access.AlternateSettings(selection, profile);
+                return release.HostInterrupted ? settings with { Requeue = true } : settings;
+            }
+        }
         public DateTime LocalNow => access._clock.GetLocalNow().DateTime;
 
         public async Task<CoopReleasedSeatState> ReconcileAsync(CancellationToken ct)

@@ -17,13 +17,18 @@ public partial class ConsolePage
     private Guid _nativeTrustOwner;
 
     private ISoulLinkRdpModule? _nativeRdpModule;
-    private bool _canUseNativeRdpHost;
+    private SoulLinkRdpModule.HostBlock _nativeRdpHostBlock;
+    private bool _canUseNativeRdpHost => _nativeRdpHostBlock == SoulLinkRdpModule.HostBlock.None;
+    private bool _nativeRdpPreparationFailed;
     private bool _supportsConfiguredRdpTargets;
 
     private void RefreshSoulLinkRdpModule()
     {
         if (App.IsMainUiQaFixture || App.IsNativeStartupQaFixture || _closedForNativeStartup) return;
-        _canUseNativeRdpHost = SoulLinkRdpModule.CanUseHost();
+        var previousBlock = _nativeRdpHostBlock;
+        _nativeRdpHostBlock = SoulLinkRdpModule.ReadHostBlock();
+        if (_nativeRdpHostBlock != previousBlock)
+            ApplicationLog.Write("rdp-native-startup", $"stage=host-availability reason={_nativeRdpHostBlock}");
         var module = _canUseNativeRdpHost ? SoulLinkRdpModule.Active : null;
         string? package = module?.PackageDirectory;
         if (package == null && _canUseNativeRdpHost && BoundDevA3.IsInstalledAcceptanceHost)
@@ -47,12 +52,17 @@ public partial class ConsolePage
         _normalDevRdpEnrollment = null;
         _verifiedNativePresentation = null;
         _nativeTrustOwner = Guid.Empty;
+        _nativeRdpPreparationFailed = false;
         NotifyNativeStartupViewportChanged();
         if (package == null) return;
         try
         {
             using var user=WindowsIdentity.GetCurrent();
-            if(user.User?.Value is not {} sid)return;
+            if(user.User?.Value is not {} sid)
+            {
+                _nativeRdpPreparationFailed = true;
+                return;
+            }
             Guid owner=NativeEnrollmentStore.OwnerBinding(sid,ConfigStore.ConfigPath);
             _nativeTrustOwner=owner;
             var store=new NativeEnrollmentStore(ConfigStore.ConfigDir);
@@ -63,13 +73,24 @@ public partial class ConsolePage
         }
         catch(Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
         {
+            _nativeRdpPreparationFailed = true;
             ApplicationLog.Write("rdp-native-startup", $"stage=module-enrollment error={error.GetType().Name}");
         }
     }
 
-    private string NativeRdpUnavailableReason() => !_canUseNativeRdpHost
-        ? "请在本机以管理员身份运行标准 64 位 SoulLink 桌面程序。"
-        : "请在「模块仓库 → SoulLink 拓展」安装并启用 SoulLink RDP。";
+    private string NativeRdpUnavailableReason()
+    {
+        if (SoulLinkRdpModule.DescribeHostBlock(_nativeRdpHostBlock) is { } blocked) return blocked;
+        if (_nativeRdpPreparationFailed) return "SoulLink RDP 初始化失败。请查看应用日志，核对模块和配置目录权限。";
+
+        var module = DesktopPlugins.GetModuleInfo(SoulLinkRdpModule.Id);
+        if (module?.InstalledVersion == null) return "请在「模块仓库 → SoulLink 拓展」安装并启用 SoulLink RDP。";
+        if (!module.CanEnable) return "已安装的 SoulLink RDP 模块与当前桌面程序版本不兼容，请检查更新。";
+        if (!module.Enabled) return "SoulLink RDP 模块已安装，请在「模块仓库 → SoulLink 拓展」启用。";
+        if (!string.IsNullOrWhiteSpace(module.Error)) return "SoulLink RDP 模块启动失败，请在模块仓库查看模块状态。";
+        if (!module.AllowsOffline && !DesktopPlugins.IsSignedIn) return "请先登录 SoulLink，等待已启用的 RDP 模块载入。";
+        return "SoulLink RDP 模块正在载入，加载完成后即可选择。";
+    }
 
     private (string? Device,RdpGraphicsCodecMode Codec) ReadNativeGraphicsPreference(SoulLinkNativeTarget target)=>Ui(()=>
     {

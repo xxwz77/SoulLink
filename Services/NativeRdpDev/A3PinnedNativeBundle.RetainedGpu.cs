@@ -10,7 +10,8 @@ internal sealed partial class A3PinnedNativeBundle
 {
     private const string A3GpuDll = "soullink_official_login_a3_gpu.dll";
     internal static bool HasStagedGpu(string root)=>System.IO.File.Exists(System.IO.Path.Combine(root,A3GpuDll));
-    internal const string A3GpuHash = "6ECC40112EBBF14A67484A02EE3F03AD98C854A1623CD2D921D153EA7D70E131";
+    internal const string A3GpuHash = "3A6B68EB914E4D372A0E4F7BDCAECD166CBC9B54AC452579CF88BDD4CA81AB58";
+    internal const string A3GpuV7Hash = "6ECC40112EBBF14A67484A02EE3F03AD98C854A1623CD2D921D153EA7D70E131";
     internal const string A3GpuV6Hash = "6B7A61E9A1DA515E3ADAC7A320BCE270AB1A52B605E431FF617A62E246ED751D";
     internal const string A3GpuV5Hash = "02D16A9BDCC402CFA2F8006CA5E58475B77A80C12517F73C3CEA9A7FFEAC003A";
     internal const string A3GpuV4Hash = "55A957B42AD33A9136B3B0686ADF4EAF39C9A9094B7420D12DF4836F248DB0FA";

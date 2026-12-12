@@ -20,7 +20,8 @@ internal readonly record struct DeferredPeerEvidence(string OsSha256, string Pee
 internal sealed partial class A3PinnedNativeBundle
 {
     internal const string DeferredPackageDirectory = "rdp-native-deferred-reviewed";
-    internal const string DeferredPackageHash = "DAAF01D9A6A631A8A240A35CE369B23D07D4B950D1A569D12364F2E1CF474624";
+    internal const string DeferredPackageHash = "6E709B889CB7CBB36160851E18EEF609DF115A566730F3671024BA88477C4F8D";
+    internal const string DeferredV7Hash = "DAAF01D9A6A631A8A240A35CE369B23D07D4B950D1A569D12364F2E1CF474624";
     internal const string DeferredV4Hash = "7DF0B4C83BFD99D8866161A71CCCEC6279C83A3D184AB300E7C87D6E73BBE0FC";
     internal const string ConfiguredTargetsV1Hash = "AAE85697693046985E2B6E448CB046853F039B205AD7D7F242927690BA5783CE";
     internal const string LegacyDeferredPackageHash = "397B2FE2B9B0EF6DA9F28B26A48052A917474FB6B1601E127855940A402E4D5B";

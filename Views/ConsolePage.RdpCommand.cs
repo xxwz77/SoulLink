@@ -160,6 +160,7 @@ public partial class ConsolePage
         if (await CheckCommandBackendAsync(row, allowed) is { } problem) return (false, problem);
         if (RdpBackendPolicy.UsesLegacy(row.Account))
         {
+            if (allowed()) LogRdpIntent(row.Account, "command", "submitted");
             var connected = await ConnectOnUiAsync(row, allowed, session);
             if (!connected.ok) return connected;
             return ConfirmConnectedLogin() ? connected : (false, "已打开 RDP 画面，尚未确认目标 Windows 会话。");
@@ -187,9 +188,11 @@ public partial class ConsolePage
             if (!view.IsOpeningOrConnected) break;
             await Task.Delay(150);
         }
-        string message = view.ReadStatus().State switch
+        var status = view.ReadStatus();
+        string message = status.State switch
         {
             NativeTabState.PeerRejected => "无法核验 RDP 对端。",
+            _ when NativeRdpInitialNegotiation.ReadMessage(status.State) is { } negotiation => negotiation,
             NativeTabState.AuthenticationRejected => "保存的凭据未通过。",
             NativeTabState.SavedCredentialUnavailable => "找不到保存的凭据。",
             NativeTabState.GraphicsCandidateUnavailable => "当前图形模式不可用。",
@@ -220,6 +223,7 @@ public partial class ConsolePage
         }
 
         if (ManualAgentMode.Enabled) return "手动代理模式下无法通过命令连接 SoulLink RDP。";
+        if (_normalDevRdpEnrollment == null) RefreshSoulLinkRdpModule();
         while (_normalDevRdpEnrollment == null && _canUseNativeRdpHost && allowed() && Environment.TickCount64 < deadline)
         {
             await Task.Delay(150);

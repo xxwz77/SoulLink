@@ -49,7 +49,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         public Guid ActiveNameImageCommand { get; set; }
     }
     private sealed record Receipt(Guid Room, Guid Seat, Guid CommandId, Guid LeaseId, DateTimeOffset ExpiresAt,
-        long Revision, long? CurrentRevision, Guid? CompletedHostRide = null);
+        long Revision, long? CurrentRevision, Guid? CompletedHostRide = null, string? TerminalReason = null);
     private sealed record PresenceError(string? Error);
     private readonly HttpClient _http;
     private readonly TimeProvider _clock;
@@ -58,7 +58,8 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
     private readonly CoopRoleImageStore _roleImages;
     private readonly Lock _gate = new();
     private readonly INativeCoopJournal _journal;
-    private static readonly TimeSpan RenewBefore = TimeSpan.FromMinutes(5);
+    // A two-minute lease renews after about 30 seconds (two background ticks).
+    private static readonly TimeSpan RenewBefore = TimeSpan.FromSeconds(90);
     private static readonly TimeSpan MaxLease = TimeSpan.FromMinutes(31);
     private readonly CancellationTokenSource _heartbeatLife = new();
     private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _presenceWrites = new();
@@ -104,7 +105,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
     }
 
     internal static string Origin => LobbyApi.ConfiguredUrl.TrimEnd('/');
-    private static bool ClientAccessAllowed => !App.IsCoopClient || App.CoopClientAuthorized;
+    private static bool ClientAccessAllowed => !App.IsCoopClient || App.CoopClientAuthorized && !StandaloneExiting;
     internal CoopWaitRoomSeat AddProfile(string name, string uid, bool main, string localAccountId = "",
         string groupName = "", bool requeue = false, TimeOnly? cutoff = null) =>
         AddProfile(name, uid, main, localAccountId, groupName, requeue, cutoff, soloGroupName: null);
@@ -527,33 +528,36 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
 
     private async Task<HttpResponseMessage> SendOwnerAsync(string origin, string action, CoopOnlineMember? target, CancellationToken ct,
         string? before = null, string? search = null, string? outcomeFilter = null, Guid? commandId = null,
-        Func<HttpResponseMessage, byte[], object, CancellationToken, Task>? readStream = null)
+        Func<HttpResponseMessage, byte[], object, CancellationToken, Task>? readStream = null,
+        object? accountSession = null, HttpClient? transport = null)
     {
-        var session = RequireCoopSession();
+        var session = accountSession ?? RequireCoopSession();
+        if (!ReferenceEquals(session, RemoteLink.CoopOwnerSession) || origin != Origin) throw new OperationCanceledException(ct);
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         Guid seat = new(SHA256.HashData(key.ExportSubjectPublicKeyInfo()).AsSpan(0, 16));
         Guid command = commandId ?? Guid.NewGuid();
         var ticket = await RemoteLink.CoopTicketAsync(action, seat, command, target?.Seat, target?.LeaseId, ct).ConfigureAwait(false);
         return await SendSignedAsync(origin, seat, "alternate", "SoulLink", key, action, command, null, ct,
             ownerTicket: ticket, targetSeat: target?.Seat, targetLease: target?.LeaseId, before: before, search: search,
-            outcomeFilter: outcomeFilter, accountSession: session, readStream: readStream).ConfigureAwait(false);
+            outcomeFilter: outcomeFilter, accountSession: session, readStream: readStream, transport: transport).ConfigureAwait(false);
     }
 
     private async Task<HttpResponseMessage> SendAsync(Profile p, string action, Guid command, Guid? lease, CancellationToken ct,
         Guid? ride = null, Guid? recipientSeat = null, string? recipientUid = null, int? position = null,
         long? admissionSequence = null, long? observationSequence = null, byte[]? nameImageBase64 = null,
         RideOutcomeReport? rideOutcome = null, LocalRole? effectiveRole = null, bool standbyConfigured = false,
-        RunRecordStore.CoopDogfoodGain[]? gains = null, Func<bool>? gainCurrent = null, string? seatObservation = null)
+        RunRecordStore.CoopDogfoodGain[]? gains = null, Func<bool>? gainCurrent = null, string? seatObservation = null,
+        object? accountSession = null, HttpClient? transport = null, StandaloneJoin? standaloneJoin = null)
     {
         if (gainCurrent?.Invoke() == false) throw new OperationCanceledException(ct);
-        var session = RequireCoopSession();
+        var session = accountSession ?? RequireCoopSession();
         if (action == "offline")
         {
             if (lease is not { } targetLease || targetLease == Guid.Empty)
                 throw new InvalidOperationException("缺少要下线的联机席位。");
             return await SendOwnerAsync(p.Origin, "owner-offline",
                 new(p.Seat, p.Name, p.Main ? "main" : "alternate", IsMine: true, LeaseId: targetLease),
-                ct, commandId: command).ConfigureAwait(false);
+                ct, commandId: command, accountSession: session, transport: transport).ConfigureAwait(false);
         }
         string? ticket = action is ("online" or "next-role" or "report-gains")
             ? await RemoteLink.CoopTicketAsync(action, p.Seat, command, null, null, ct).ConfigureAwait(false) : null;
@@ -566,7 +570,8 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         return await SendSignedAsync(p.Origin, p.Seat, role == LocalRole.Main ? "main" : "alternate", p.Name + " · " + p.Uid,
             key, action, command, lease, ct, ride, recipientSeat, recipientUid, position, admissionSequence,
             observationSequence, nameImageBase64, ticket, rideOutcome: rideOutcome, standbyConfigured: standbyConfigured, accountSession: session,
-            gains: gains, gainCurrent: gainCurrent, seatObservation: seatObservation).ConfigureAwait(false);
+            gains: gains, gainCurrent: gainCurrent, seatObservation: seatObservation, transport: transport,
+            standaloneJoin: standaloneJoin).ConfigureAwait(false);
     }
 
     private async Task<HttpResponseMessage> SendSignedAsync(string origin, Guid seat, string role, string label,
@@ -577,7 +582,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         RideOutcomeReport? rideOutcome = null, bool standbyConfigured = false, RunRecordStore.CoopDogfoodGain[]? gains = null,
         Func<bool>? gainCurrent = null, object? accountSession = null,
         Func<HttpResponseMessage, byte[], object, CancellationToken, Task>? readStream = null,
-        string? seatObservation = null)
+        string? seatObservation = null, HttpClient? transport = null, StandaloneJoin? standaloneJoin = null)
     {
         long issued = _clock.GetUtcNow().ToUnixTimeSeconds();
         string payload = string.Join("\n", action,RoomId.ToString("N"),seat.ToString("N"),command.ToString("N"),
@@ -617,7 +622,10 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         using var message = RemoteLink.CreateCoopRoomRequest(RoomId, "/" + action, HttpMethod.Post, session);
         message.Content = content;
         if (readStream != null) message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
-        var response = await _http.SendAsync(message, readStream == null ? HttpCompletionOption.ResponseContentRead
+        if (App.IsCoopClient && (action is "online" or "next-role") &&
+            (StandaloneExiting || standaloneJoin != null && !AdmitStandaloneJoin(standaloneJoin, session)))
+            throw new OperationCanceledException(ct);
+        var response = await (transport ?? _http).SendAsync(message, readStream == null ? HttpCompletionOption.ResponseContentRead
             : HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         try
         {
@@ -669,15 +677,41 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
             SaveActiveImage(s, cmd.CommandId, image);
             if (!authorize()) return null;
         }
-        using var response=await SendAsync(p,action,cmd.CommandId,null,ct,nameImageBase64:image,
-            effectiveRole:s.Role, standbyConfigured:action == "online" && UsesStandby(p) && RoleWindow(p) == null).ConfigureAwait(false);
+        var join = App.IsCoopClient && action == "online"
+            ? new StandaloneJoin(this, p, s, cmd.CommandId, RequireCoopSession()) : null;
+        OnlineReceipt? receipt = null;
+        try
+        {
+            using var response = await SendAsync(p, action, cmd.CommandId, null, ct, nameImageBase64: image,
+                effectiveRole: s.Role, standbyConfigured: action == "online" && UsesStandby(p) && RoleWindow(p) == null,
+                accountSession: join?.Session, standaloneJoin: join).ConfigureAwait(false);
+            return receipt = await ReadOnlineReceiptAsync(s, cmd, authorize, action, p, response, ct).ConfigureAwait(false);
+        }
+        finally { join?.Receipt.TrySetResult(receipt); }
+    }
+
+    private async Task<OnlineReceipt?> ReadOnlineReceiptAsync(CoopSelection s, OnlineCommand cmd, Func<bool> authorize,
+        string action, Profile p, HttpResponseMessage response, CancellationToken ct)
+    {
         if (!authorize() || !IsAuthorized(s)) return null;
         bool gone=action=="status" && response.StatusCode==HttpStatusCode.Gone;
+        if (action == "online" && response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Conflict)
+        {
+            string? code = (await response.Content.ReadFromJsonAsync<PresenceError>(ct).ConfigureAwait(false))?.Error;
+            string? terminal = code switch
+            {
+                "account_frozen" when response.StatusCode == HttpStatusCode.Forbidden => "frozen",
+                "admin_offline" when response.StatusCode == HttpStatusCode.Conflict => "admin-offline",
+                _ => null,
+            };
+            if (terminal != null)
+                return new(RoomId,s.Seat,cmd.CommandId,OnlineVerdict.Rejected,Guid.Empty,default,0,s.RoomCategory)
+                { TerminalReason = terminal };
+            if (response.StatusCode == HttpStatusCode.Conflict && code == "effective_role_mismatch")
+                return new(RoomId,s.Seat,cmd.CommandId,OnlineVerdict.RoleMismatch,Guid.Empty,default,0,s.RoomCategory);
+        }
         if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             return new(RoomId,s.Seat,cmd.CommandId,OnlineVerdict.Denied,Guid.Empty,default,0,s.RoomCategory);
-        if (action == "online" && response.StatusCode == HttpStatusCode.Conflict &&
-            (await response.Content.ReadFromJsonAsync<PresenceError>(ct).ConfigureAwait(false))?.Error == "effective_role_mismatch")
-            return new(RoomId,s.Seat,cmd.CommandId,OnlineVerdict.RoleMismatch,Guid.Empty,default,0,s.RoomCategory);
         if (action == "status" && response.StatusCode == HttpStatusCode.NotFound &&
             (await response.Content.ReadFromJsonAsync<PresenceError>(ct).ConfigureAwait(false))?.Error == "receipt_not_found")
             return new(RoomId,s.Seat,cmd.CommandId,OnlineVerdict.Rejected,Guid.Empty,default,0,s.RoomCategory);
@@ -690,7 +724,10 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         if (action == "online" && RemoteLink.State.SignedIn) _ownerLinked[s.Seat] = r.LeaseId;
         return new OnlineReceipt(r.Room,r.Seat,r.CommandId,gone?OnlineVerdict.LeaseNoLongerCurrent:OnlineVerdict.LeaseConfirmed,
             r.LeaseId,r.ExpiresAt,observed,s.RoomCategory,s.TrustedRoomName)
-        { CompletedHostRide = gone ? r.CompletedHostRide : null };
+        {
+            CompletedHostRide = gone ? r.CompletedHostRide : null,
+            TerminalReason = gone ? r.TerminalReason : null,
+        };
     }
 
     internal bool HasCompletedHostedRide(CoopSelection selection, Guid onlineCommand) =>
@@ -777,8 +814,8 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         async (seat, token) =>
         {
             await MaintainSeatAsync(seat.Selection, token).ConfigureAwait(false);
-            await MaintainRideOutcomesAsync(seat.Selection, token).ConfigureAwait(false);
             bool waiting = await MaintainAssignmentAsync(seat.Selection, token).ConfigureAwait(false);
+            await MaintainRideOutcomesAsync(seat.Selection, token).ConfigureAwait(false);
             if (seat.Selection.Role == LocalRole.Alternate)
                 await MaintainAlternateScheduleAsync(seat.Selection, waiting, token).ConfigureAwait(false);
             await MaintainMainRoleWindowAsync(seat.Selection, token).ConfigureAwait(false);
@@ -787,6 +824,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
     private async Task MaintainSeatAsync(CoopSelection selection, CancellationToken ct)
     {
         if (ReadSlot(selection)?.Online == null) return;
+        if (await ReconcilePushedTerminationAsync(selection, ct).ConfigureAwait(false)) return;
         var gate = WriteGate(selection);
         if (!await gate.WaitAsync(0, ct).ConfigureAwait(false)) return;
         try

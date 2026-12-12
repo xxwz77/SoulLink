@@ -16,6 +16,7 @@ namespace SoulLink.Plugins.CoopDogfood;
 internal sealed partial class CoopRoomSettingsApi : IDisposable
 {
     private const string RoomPath = "/api/coop/v1/room-settings";
+    private sealed record ManagementReply(bool Ok);
     private readonly HttpClient _http = new(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false })
     {
         MaxResponseContentBufferSize = 16 * 1024,
@@ -74,6 +75,19 @@ internal sealed partial class CoopRoomSettingsApi : IDisposable
         using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
         RequireCurrentSession(session);
         response.EnsureSuccessStatusCode();
+    }
+
+    private async Task SendForOkAsync(object session, string path, object content, CancellationToken ct)
+    {
+        RequireCurrentSession(session);
+        using var request = Request(session, path, HttpMethod.Post);
+        request.Content = JsonContent.Create(content);
+        using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+        RequireCurrentSession(session);
+        response.EnsureSuccessStatusCode();
+        if (await response.Content.ReadFromJsonAsync<ManagementReply>(ct).ConfigureAwait(false) is not { Ok: true })
+            throw new InvalidDataException("未收到联机操作回执。");
+        RequireCurrentSession(session);
     }
 
     private static HttpRequestMessage Request(object session, string path, HttpMethod method)

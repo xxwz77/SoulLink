@@ -18,7 +18,6 @@ namespace SoulLink.Views
         private bool _busy;
         private bool? _manualUsedToday;
         private (Guid EventId, string[] Developers)? _manualAttempt;
-        private long _lastDeveloperBurst;
         private IDisposable? _refreshSubscription;
 
         public ExceptionFeedbackPage()
@@ -45,61 +44,36 @@ namespace SoulLink.Views
         {
             _refreshSubscription?.Dispose();
             _refreshSubscription = null;
-            DeveloperEffects.Children.Clear();
+            DeveloperBadge.Visibility = Visibility.Hidden;
         }
 
-        private void DeveloperLeaderboard_MouseEnter(object sender, MouseEventArgs e)
+        private void MoveDeveloperBadge(object sender, MouseEventArgs e)
         {
-            DeveloperEffects.Children.Clear();
-            double width = DeveloperEffects.ActualWidth;
-            double height = DeveloperEffects.ActualHeight;
-            long now = Environment.TickCount64;
-            if (!SystemParameters.ClientAreaAnimation || width <= 80 || height <= 60
-                || now - _lastDeveloperBurst < 350) return;
-            _lastDeveloperBurst = now;
-
-            const int count = 18;
-            var origin = e.GetPosition(DeveloperEffects);
-            double originX = Math.Clamp(origin.X, width * 0.25, width * 0.75);
-            double originY = Math.Clamp(origin.Y, 36, height * 0.66);
-            for (int index = 0; index < count; index++)
+            if (!SystemParameters.ClientAreaAnimation || _refreshSubscription == null) return;
+            var cursor = e.GetPosition(DeveloperEffects);
+            double w = DeveloperEffects.ActualWidth, h = DeveloperEffects.ActualHeight;
+            double bw = DeveloperBadge.ActualWidth, bh = DeveloperBadge.ActualHeight;
+            if (w < bw + 8 || h < bh + 12) return;
+            // Keep the badge clear of the pointer. Move only the existing visual, never reflow the list.
+            double x = cursor.X + 14 + bw + 4 <= w ? cursor.X + 14 : cursor.X - 12 - bw;
+            double y = cursor.Y >= bh + 14 ? cursor.Y - bh - 8 : cursor.Y + 16;
+            BadgePosition.X = Math.Round(Math.Clamp(x, 4, w - bw - 4));
+            BadgePosition.Y = Math.Round(Math.Clamp(y, 6, h - bh - 6));
+            if (DeveloperBadge.Visibility == Visibility.Visible) return;
+            DeveloperBadge.Visibility = Visibility.Visible;
+            var pop = new DoubleAnimation(.82, 1, TimeSpan.FromMilliseconds(190))
             {
-                double spread = (index / (count - 1d) * 2 - 1) * Math.Min(220, width * 0.48);
-                double lift = Math.Min(originY + 10, 48 + (index % 6) * 13);
-                double seconds = 1.12 + (index % 5) * 0.12;
-                var delay = TimeSpan.FromMilliseconds(index % 6 * 54);
-                var duration = TimeSpan.FromSeconds(seconds);
-                var motion = new TranslateTransform();
-                var text = new TextBlock
-                {
-                    Text = "杂鱼💖~",
-                    FontSize = 16 + (index % 3) * 3,
-                    FontWeight = FontWeights.SemiBold,
-                    Opacity = 0,
-                    RenderTransform = motion,
-                };
-                text.SetResourceReference(TextBlock.ForegroundProperty, "DesktopAccent");
-                Canvas.SetLeft(text, originX - 16);
-                Canvas.SetTop(text, originY);
-                DeveloperEffects.Children.Add(text);
-
-                var fall = new DoubleAnimationUsingKeyFrames { BeginTime = delay, Duration = new Duration(duration) };
-                fall.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromPercent(0)));
-                fall.KeyFrames.Add(new SplineDoubleKeyFrame(-lift, KeyTime.FromPercent(0.33), new KeySpline(0.1, 0.45, 0.36, 1)));
-                fall.KeyFrames.Add(new SplineDoubleKeyFrame(height - originY + 18, KeyTime.FromPercent(1), new KeySpline(0.55, 0, 0.85, 0.45)));
-                fall.Completed += (_, _) => DeveloperEffects.Children.Remove(text);
-                motion.BeginAnimation(TranslateTransform.YProperty, fall);
-                motion.BeginAnimation(TranslateTransform.XProperty,
-                    new DoubleAnimation(0, spread, new Duration(duration)) { BeginTime = delay });
-                var fade = new DoubleAnimationUsingKeyFrames { BeginTime = delay, Duration = new Duration(duration) };
-                fade.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromPercent(0)));
-                fade.KeyFrames.Add(new LinearDoubleKeyFrame(0.7, KeyTime.FromPercent(0.2)));
-                fade.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromPercent(1)));
-                text.BeginAnimation(OpacityProperty, fade);
-            }
+                EasingFunction = new BackEase { Amplitude = .55, EasingMode = EasingMode.EaseOut },
+                FillBehavior = FillBehavior.Stop
+            };
+            BadgeScale.BeginAnimation(ScaleTransform.ScaleXProperty, pop);
+            BadgeScale.BeginAnimation(ScaleTransform.ScaleYProperty, pop);
+            DeveloperBadge.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1,
+                TimeSpan.FromMilliseconds(120)) { FillBehavior = FillBehavior.Stop });
         }
 
-        private void DeveloperLeaderboard_MouseLeave(object sender, MouseEventArgs e) => DeveloperEffects.Children.Clear();
+        private void DeveloperLeaderboard_MouseLeave(object sender, MouseEventArgs e) =>
+            DeveloperBadge.Visibility = Visibility.Hidden;
 
         private void SelectAll_Click(object sender, RoutedEventArgs e)
         {

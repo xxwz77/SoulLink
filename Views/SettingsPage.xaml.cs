@@ -1231,6 +1231,8 @@ namespace SoulLink.Views
         private long _startupRdpRender;
         private readonly Dictionary<string,NativeAuthorizationResult> _startupNativeFeedback=new(StringComparer.Ordinal);
         private readonly Dictionary<string,long> _startupNativeEvent=new(StringComparer.Ordinal);
+        private readonly System.Threading.SemaphoreSlim _startupPreferenceSave = new(1);
+        private string? _startupPreferenceError;
 
         private async void RefreshStartupRdpRows()
         {
@@ -1239,31 +1241,40 @@ namespace SoulLink.Views
             {
                 var console=(Application.Current?.MainWindow as MainWindow)?.ConsoleView;
                 var accounts=AccountScope.Accounts(App.Config).Where(a => !AccountScope.IsPrimaryUser(a)).ToArray();
-                if(console!=null)
-                    await Task.WhenAll(accounts.Where(a=>a.RdpBackend==RdpClientBackend.SoulLink)
-                        .Select(console.RestoreNativeStartupTrustAsync));
-                if(paint!=_startupRdpRender || Dispatcher.HasShutdownStarted)return;
                 var requested=(App.Config.Settings.AutoConnectAccountIds??new List<string>()).ToHashSet(StringComparer.Ordinal);
-                _startupRdpRows??=new StartupRdpRows(AutoConnectList,AutoConnectStatus,ChangeAutoConnectIntent,
-                    id=>{
-                        if(Application.Current?.MainWindow is not MainWindow window)return;
-                        window.OpenRdpUserSettings(id);
-                    });
-                _startupRdpRows.Bind(AccountScope.Accounts(App.Config).Where(a => !AccountScope.IsPrimaryUser(a)).Select(account=>
+                Bind();
+                if (console == null) return;
+                await Task.WhenAll(accounts.Where(a => a.RdpBackend == RdpClientBackend.SoulLink && requested.Contains(a.Id))
+                    .Select(console.RestoreNativeStartupTrustAsync));
+                if (paint != _startupRdpRender || Dispatcher.HasShutdownStarted) return;
+                Bind();
+
+                void Bind()
                 {
-                    bool native=account.RdpBackend==RdpClientBackend.SoulLink;
-                    bool auth=native && console?.HasSavedNativeStartupTrust(account)==true;
-                    bool configured=requested.Contains(account.Id);
-                    var status=StartupRdpStatus.Classify(native,RdpBackendPolicy.UsesLegacy(account),
-                        RdpConsole.UsesLocalSession(account),ManualAgentMode.Enabled,account.RdpBackend==RdpClientBackend.FreeRdp,
-                        RdpConsole.FreeRdpAvailableFor(account),auth);
-                    if(native && configured && !auth && console?.NativeStartupNeedsOptIn(account)==true)
-                        status=StartupRdpAvailability.SoulLinkExplicitOptIn;
-                    else if(native && configured && _startupNativeFeedback.TryGetValue(account.Id,out var outcome) &&
-                        outcome==NativeAuthorizationResult.PeerChanged)status=StartupRdpAvailability.SoulLinkRecheck;
-                    return new StartupRdpItem(account.Id,account.Caption+"（"+account.UserName+"）",status,
-                        StartupRdpStatus.DisplaySelected(configured,native,auth),native && configured && !auth);
-                }).ToArray());
+                    _startupRdpRows ??= new StartupRdpRows(AutoConnectList, AutoConnectStatus, ChangeAutoConnectIntent,
+                        id => {
+                            if (Application.Current?.MainWindow is MainWindow window) window.OpenRdpUserSettings(id);
+                        });
+                    _startupRdpRows.Bind(accounts.Select(account =>
+                    {
+                        bool native = account.RdpBackend == RdpClientBackend.SoulLink;
+                        bool configured = requested.Contains(account.Id);
+                        bool authorized = native && configured && console?.HasSavedNativeStartupTrust(account) == true;
+                        var status = StartupRdpStatus.Classify(native, RdpBackendPolicy.UsesLegacy(account),
+                            RdpConsole.UsesLocalSession(account), ManualAgentMode.Enabled, account.RdpBackend == RdpClientBackend.FreeRdp,
+                            RdpConsole.FreeRdpAvailableFor(account), authorized);
+                        if (status == StartupRdpAvailability.SoulLinkPending && configured)
+                        {
+                            if (_startupNativeFeedback.TryGetValue(account.Id, out var outcome) &&
+                                outcome == NativeAuthorizationResult.PeerChanged)
+                                status = StartupRdpAvailability.SoulLinkRecheck;
+                            else if (console?.NativeStartupNeedsOptIn(account) == true)
+                                status = StartupRdpAvailability.SoulLinkExplicitOptIn;
+                        }
+                        return new StartupRdpItem(account.Id, account.Caption + "（" + account.UserName + "）", status, configured, native);
+                    }).ToArray());
+                    if (_startupPreferenceError is { } error) AutoConnectStatus.Text = error;
+                }
             }
             catch(Exception){ } // previewing saved authorization never initiates a connection
         }
@@ -1275,29 +1286,53 @@ namespace SoulLink.Views
 
         internal async Task<NativeAuthorizationResult?> ChangeAutoConnectIntentAsync(string id,bool selected)
         {
-            var matches=AccountScope.Accounts(App.Config).Where(a=>string.Equals(a.Id,id,StringComparison.Ordinal)).Take(2).ToArray();
+            var config = App.Config;
+            var matches=AccountScope.Accounts(config).Where(a=>string.Equals(a.Id,id,StringComparison.Ordinal)).Take(2).ToArray();
             if(matches.Length!=1 || AccountScope.IsPrimaryUser(matches[0]))return null;
             var account=matches[0];
             var console=(Application.Current?.MainWindow as MainWindow)?.ConsoleView;
-            var ids=new List<string>(App.Config.Settings.AutoConnectAccountIds??new List<string>());
-            // Prior raw preference survives import/rebinding and is never proof of native consent.
-            bool present=ids.Contains(id,StringComparer.Ordinal);
-            if(present!=selected)
+            long sequence=++_startupRdpRender;
+            _startupNativeEvent[id]=sequence;
+            bool Current() => ReferenceEquals(config, App.Config) &&
+                _startupNativeEvent.TryGetValue(id, out long still) && still == sequence &&
+                AccountScope.Accounts(config).Contains(account) && !AccountScope.IsPrimaryUser(account);
+            await _startupPreferenceSave.WaitAsync();
+            try
             {
-                if(selected)ids.Add(id);else ids.RemoveAll(value=>string.Equals(value,id,StringComparison.Ordinal));
-                App.Config.Settings.AutoConnectAccountIds=ids;
-                ConfigStore.Save(App.Config);
+                if (!Current()) return null;
+                _startupPreferenceError = null;
+                var previous = config.Settings.AutoConnectAccountIds;
+                var ids = new List<string>(previous ?? []);
+                // A durable preference never grants native permission on its own.
+                if (ids.Contains(id, StringComparer.Ordinal) != selected)
+                {
+                    if (selected) ids.Add(id);
+                    else ids.RemoveAll(value => string.Equals(value, id, StringComparison.Ordinal));
+                    config.Settings.AutoConnectAccountIds = ids;
+                    try { await ConfigStore.SaveConfirmedAsync(config); }
+                    catch (Exception error)
+                    {
+                        if (ReferenceEquals(config.Settings.AutoConnectAccountIds, ids))
+                            config.Settings.AutoConnectAccountIds = previous;
+                        App.AppendErrorLog("StartupRdpPreference", error);
+                        _startupPreferenceError = "未能保存启动勾选，已恢复上次设置。请检查配置目录权限。";
+                        console?.RefreshAccountAutoConnectCheck();
+                        RefreshStartupRdpRows();
+                        return NativeAuthorizationResult.Unavailable;
+                    }
+                    if (ReferenceEquals(config, App.Config)) ConsolePage.LogRdpIntent(account, "startup-settings", "saved");
+                }
             }
+            finally { _startupPreferenceSave.Release(); }
+            if (!Current()) return null;
             if(account.RdpBackend!=RdpClientBackend.SoulLink || console==null)
             {
                 console?.RefreshAccountAutoConnectCheck();
                 RefreshStartupRdpRows();
                 return null;
             }
-            long sequence=++_startupRdpRender;
-            _startupNativeEvent[id]=sequence;
             var result=await console.SetNativeStartupIntentFromUserAsync(account,selected);
-            if(!_startupNativeEvent.TryGetValue(id,out long still) || still!=sequence)return null;
+            if (!Current()) return null;
             _startupNativeFeedback[id]=result;
             console.RefreshAccountAutoConnectCheck();
             RefreshStartupRdpRows();

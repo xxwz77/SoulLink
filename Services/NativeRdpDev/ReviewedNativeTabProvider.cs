@@ -287,7 +287,7 @@ internal sealed class ReviewedNativeTabProvider(NativeDeferredEnrollment enroll,
                                 NativeLoginOutcome.GraphicsCandidateUnavailable => NativePeerOutcome.GraphicsUnavailable,
                                 NativeLoginOutcome.FirstPictureTimedOut => NativePeerOutcome.FirstPictureTimedOut,
                                 NativeLoginOutcome.PicturePresentationFailed => NativePeerOutcome.PicturePresentationFailed,
-                                _ => NativePeerOutcome.Unknown,
+                                _ => NativeRdpInitialNegotiation.ReadPeerOutcome(gpuLogin.Outcome),
                             };
                             return new(gpuOutcome,gpuLogin);
                         }
@@ -309,7 +309,11 @@ internal sealed class ReviewedNativeTabProvider(NativeDeferredEnrollment enroll,
                 {
                     if(native.Status==0x30c)return new(NativePeerOutcome.Unknown,
                         new(NativeLoginOutcome.SizeMismatch,Negotiated:native.Negotiated));
-                    return new(native.Status is 0x306 or 0x309 or 0x30a?NativePeerOutcome.Rejected:NativePeerOutcome.Unknown,default);
+                    return new(native.Status switch
+                    {
+                        0x306 or 0x309 or 0x30a => NativePeerOutcome.Rejected,
+                        _ => NativeRdpInitialNegotiation.ReadPeerOutcome(NativeRdpInitialNegotiation.ReadLoginOutcome(native.Status))
+                    }, default);
                 }
                 _timing?.Record(NativeTabConnectStage.NativeActivated);
                 var negotiated=_plan.Requested;

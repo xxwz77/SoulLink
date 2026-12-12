@@ -35,7 +35,7 @@ internal sealed class NativeStartupOnce
         delay??=static time=>Task.Delay(time);
         // Snapshot only existing explicit opt-ins; UI navigation may populate
         // account rows, but cannot enroll extra targets into this boot pass.
-        var owners=Configured(read()).Take(2).Select(slot=>slot.AccountId).ToArray();
+        var owners=Configured(read()).Select(slot=>slot.AccountId).ToArray();
         var pending=owners.ToHashSet(StringComparer.Ordinal);
         var waitingForViewport = new HashSet<string>(StringComparer.Ordinal);
         for(int round=0;round<PreflightWaits.Length && pending.Count!=0;round++)

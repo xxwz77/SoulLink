@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -24,6 +26,7 @@ public partial class ConsolePage
     private readonly Dictionary<string,NativeStartupDecision> _nativeStartupDecisions=new(StringComparer.Ordinal);
     private readonly Dictionary<string,Task> _runningStartupRestore=new(StringComparer.Ordinal);
     private bool _nativeStartupQueued;
+    private bool _startupIntentLogged;
     private CancellationTokenSource? _nativeStartupWait;
 
     private void NotifyNativeStartupViewportChanged()
@@ -140,15 +143,20 @@ public partial class ConsolePage
 
         bool Current()=>(_normalDevRdpEnrollment!=null || FixtureStartupAuthority!=null) &&
             !_closedForNativeStartup && !Dispatcher.HasShutdownStarted && !ManualAgentMode.Enabled;
-        IReadOnlyList<NativeStartupSlot> Read()=>_rows.Select(row=>
+        IReadOnlyList<NativeStartupSlot> Read()
         {
-            var account=row.Account;
-            var target=ManualDevTarget(account) is {} raw ? ExactNativeTabTarget(raw)?.Target : null;
-            return new NativeStartupSlot(account.Id,account.RdpBackend==RdpClientBackend.SoulLink &&
-                target!=null,
-                target is { LocalDelivery:true } or { CertificateFingerprint:not null },OpensAutomatically(account.Id),
-                row.Console is {IsConnected:true} or {IsRdpConnecting:true});
-        }).ToArray();
+            bool recordIntent = !_startupIntentLogged;
+            _startupIntentLogged = true;
+            return _rows.Select(row =>
+            {
+                var account = row.Account;
+                var target = ManualDevTarget(account) is { } raw ? ExactNativeTabTarget(raw)?.Target : null;
+                if (recordIntent) LogRdpIntent(account, "startup", "configured");
+                return new NativeStartupSlot(account.Id, account.RdpBackend == RdpClientBackend.SoulLink && target != null,
+                    target is { LocalDelivery: true } or { CertificateFingerprint: not null }, OpensAutomatically(account.Id),
+                    row.Console is { IsConnected: true } or { IsRdpConnecting: true });
+            }).ToArray();
+        }
         async Task<NativeStartupDecision> PrepareAndSubmit(string id)
         {
             var currentRows=_rows.Where(r=>string.Equals(r.Account.Id,id,StringComparison.Ordinal)).Take(2).ToArray();
@@ -205,9 +213,8 @@ public partial class ConsolePage
             _nativeStartupDecisions[id]=decision;
             RefreshAccountAutoConnectCheck();
             var row=_rows.FirstOrDefault(row=>row.Account.Id==id);
-            if(row!=null && ManualDevTarget(row.Account) is {} raw && ExactNativeTabTarget(raw) is {} scope)
-                LogNativeStartup($"scope={scope.Slot} state={decision}");
-            else LogNativeStartup(decision.ToString());
+            if (row != null) LogRdpIntent(row.Account, "startup", decision.ToString());
+            else LogNativeStartup($"source=startup account={RdpAccountTag(id)} state={decision}");
         }
     }
 
@@ -225,6 +232,7 @@ public partial class ConsolePage
                 NativeTabState.NeedsTargetApproval or NativeTabState.ProviderUnavailable=>"自动连接已停止，启动授权或原生后端无法核实。",
                 NativeTabState.AccountBusy=>"已有此账号的连接仍在关闭，未另开连接。",
                 NativeTabState.PeerRejected or NativeTabState.TargetChanged=>"自动连接已停止，未能核实受信对端。",
+                _ when NativeRdpInitialNegotiation.ReadMessage(state.State) is { } negotiation => negotiation,
                 NativeTabState.AuthenticationRejected or NativeTabState.SavedCredentialUnavailable=>"自动连接已停止，保存的凭据未通过或不可用。",
                 NativeTabState.GraphicsCandidateUnavailable=>"自动连接未能使用已选的 GPU。请检查图形设备设置。",
                 _ when state.ReconnectRefusal is { } refusal=>refusal,
@@ -255,5 +263,16 @@ public partial class ConsolePage
     private static void LogNativeStartup(string phase)
     {
         if(!App.IsNativeStartupQaFixture)ApplicationLog.Write("rdp-native-startup",phase);
+    }
+
+    private static readonly byte[] RdpLogKey = RandomNumberGenerator.GetBytes(32);
+    private static string RdpAccountTag(string id) =>
+        Convert.ToHexStringLower(HMACSHA256.HashData(RdpLogKey, Encoding.UTF8.GetBytes(id)))[..12];
+
+    internal static void LogRdpIntent(Account account, string source, string state)
+    {
+        if (App.IsNativeStartupQaFixture || App.IsMainUiQaFixture || string.IsNullOrWhiteSpace(account.Id)) return;
+        LogNativeStartup($"source={source} account={RdpAccountTag(account.Id)} backend={account.RdpBackend} " +
+            $"startup_selected={OpensAutomatically(account.Id)} state={state}");
     }
 }

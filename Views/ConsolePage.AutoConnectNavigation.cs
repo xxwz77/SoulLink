@@ -31,6 +31,7 @@ public partial class ConsolePage
         var row=_rows.FirstOrDefault(r=>string.Equals(r.Account.Id,accountId,StringComparison.Ordinal) &&
             AccountScope.IsAllowed(r.Account));
         if(row==null)return;
+        if (_normalDevRdpEnrollment == null) RefreshSoulLinkRdpModule();
         _editing=row;
         if (_viewing == null) _idleTarget=row;
         _showGeneralSettings=false;

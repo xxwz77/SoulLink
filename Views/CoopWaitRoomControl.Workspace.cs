@@ -164,6 +164,7 @@ internal sealed partial class CoopWaitRoomControl
     private void UpdateRoomSettings(CoopRoomSettingsApi.Settings? settings)
     {
         _defaultRoom.Text = "默认上线房间：" + (settings?.Room?.Name ?? "公共房间");
+        RenderMemberList();
         if (settings is { CanManage: true } or { CanManageAll: true })
         {
             if (_sectionItems.Count == RoomSettingsPage) _sectionItems.Add(RoomSettingsTitle);
@@ -532,11 +533,18 @@ internal sealed partial class CoopWaitRoomControl
         var session = _sessionTabs.SelectedItem as SessionTab;
         var status = selected is { } choice && _getAccess() is CoopPresenceAccess access
             ? access.ReadRoleStatus(choice) : null;
+        var moderation = selected is { } moderated && _getAccess() is CoopPresenceAccess currentAccess
+            ? ReadHostModerationReason?.Invoke(currentAccess, moderated) : null;
         var member = role == null ? null : _latest.FirstOrDefault(item => item.Seat == role.Selection.Seat);
         string effectiveRole = member != null && status?.Settings.Main == true
             ? member.Role == "alternate" ? " · 占位号" : " · 房主" : "";
         string online = BindingConflict ? "请先确认本会话的角色绑定。" : role == null ? "当前会话未绑定角色。" : !_rosterKnown ? "角色在线状态未知。"
-            : member != null ? $"角色在线{effectiveRole} · {member.DisplayRoom}。" : "角色离线。";
+            : member != null ? $"角色在线{effectiveRole} · {member.DisplayRoom}。" : moderation switch
+            {
+                "frozen" => "最近一次联机因账号冻结而中断或被拒。解冻后可重新上线。",
+                "admin-offline" => "管理员已让该角色下线。可手动重新上线。",
+                _ => "角色离线。"
+            };
         _currentRole.Text = $"当前会话 {session?.Label ?? "未选会话"} · {_roleSummary.Text}";
         _onlineSummary.Text = status?.Online.FreshUntil is { } until ? online + " 已确认席位有效至 " + Local(until) : online;
         _stageSummary.Text = StageText(status);

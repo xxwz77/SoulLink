@@ -67,12 +67,7 @@ public partial class ConsolePage
             var manualTarget=ManualDevTarget(account);
             _manualDevRdp?.Bind(manualTarget,devChoice);
             _manualDevRdp?.SelectManual(account?.RdpBackend==RdpClientBackend.SoulLink);
-            SoulLinkRdpBackendOption.Visibility=devChoice?Visibility.Visible:Visibility.Collapsed;
-            SoulLinkRdpBackendOption.IsEnabled=_isMainQaView || (_normalDevRdpEnrollment != null &&
-                (_supportsConfiguredRdpTargets || manualTarget != null && ExactNativeTabTarget(manualTarget) != null));
-            SoulLinkRdpBackendOption.ToolTip = SoulLinkRdpBackendOption.IsEnabled ? null :
-                _normalDevRdpEnrollment == null ? NativeRdpUnavailableReason() :
-                "请更新 SoulLink RDP 模块以连接自己的 Windows 账号。";
+            RefreshNativeRdpBackendOption(devChoice, manualTarget);
             bool eligible = RdpConsole.FreeRdpEligibleFor(account);
             var renderFeature = eligible ? ExperimentalModule.RenderFeature : null;
             bool available = renderFeature != null;
@@ -127,6 +122,31 @@ public partial class ConsolePage
         NativeKeyboardRouting.Visibility = capturedKeyboard ? Visibility.Visible : Visibility.Collapsed;
         KeyboardCombo.Visibility = capturedKeyboard ? Visibility.Collapsed : Visibility.Visible;
         PortsCheck.ToolTip = freeRdp ? "此 FreeRDP Windows 客户端不支持 COM 端口重定向，需使用 Windows RDP。" : null;
+    }
+
+    private void RefreshNativeRdpBackendOption(bool show, SoulLinkNativeTarget? target)
+    {
+        SoulLinkRdpBackendOption.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        SoulLinkRdpBackendOption.IsEnabled = _isMainQaView || (_normalDevRdpEnrollment != null &&
+            (_supportsConfiguredRdpTargets || target != null && ExactNativeTabTarget(target) != null));
+        SoulLinkRdpBackendOption.ToolTip = !show || SoulLinkRdpBackendOption.IsEnabled ? null :
+            _normalDevRdpEnrollment == null ? NativeRdpUnavailableReason() :
+            "请更新 SoulLink RDP 模块以连接自己的 Windows 账号。";
+    }
+
+    private void RdpBackend_DropDownOpened(object? sender, EventArgs e)
+    {
+        var account = _editing?.Account;
+        var target = ManualDevTarget(account);
+        bool show = ShowManualRdpChoice(account) || account?.RdpBackend == RdpClientBackend.SoulLink;
+        bool refreshPanel = _normalDevRdpEnrollment == null && account?.RdpBackend == RdpClientBackend.SoulLink;
+        if (_normalDevRdpEnrollment == null) RefreshSoulLinkRdpModule();
+        RefreshNativeRdpBackendOption(show, target);
+        if (refreshPanel)
+        {
+            _manualDevRdp.Bind(target, show);
+            ShowManualBlockIfNeeded(_editing, target);
+        }
     }
 
     private void RdpBackend_SelectionChanged(object sender, SelectionChangedEventArgs e)

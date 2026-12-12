@@ -75,6 +75,27 @@ internal static class NativeTabReconnectCheck
         await WaitFor(changedTab, NativeTabState.ReconnectBlocked);
         Check(changed.Dials == 1 && changed.Credentials == 0, "new login during first peer check prevents a second login");
 
+        foreach (var intent in new[] { NativeTabIntent.Manual, NativeTabIntent.Auto })
+        {
+            foreach (var (status, expectedState) in new (uint, NativeTabState)[]
+            {
+                (0x305, NativeTabState.InitialNegotiationFailed),
+                (0x30e, NativeTabState.NegotiationRejectedByServer),
+                (0x30f, NativeTabState.UnexpectedDataBeforeTls),
+                (0x310, NativeTabState.NlaProtocolRequired)
+            })
+            {
+                var loginOutcome = NativeRdpInitialNegotiation.ReadLoginOutcome(status);
+                var openingFailure = NativeRdpInitialNegotiation.ReadPeerOutcome(loginOutcome);
+                var preTls = new Provider(Local, openingFailure: openingFailure);
+                var failed = Start(preTls, (_, expected, stage) => Evaluate([], expected, stage), intent);
+                await WaitFor(failed, expectedState);
+                Check(preTls.Dials == 1 && preTls.Credentials == 0 &&
+                    NativeRdpInitialNegotiation.ReadMessage(expectedState) is not null,
+                    $"{intent} reports 0x{status:X} without a credential or retry");
+            }
+        }
+
         foreach (var (outcome, reason) in new[]
         {
             (NativeLoginOutcome.PicturePresentationFailed, NativePictureRecoveryReason.PresentationFailed),
@@ -211,7 +232,7 @@ internal static class NativeTabReconnectCheck
 
     private sealed class Provider(SoulLinkNativeTarget target, NativeLoginOutcome first = NativeLoginOutcome.Authenticated,
         Session? original = null, Session? reconnected = null, bool transientFirst = false, bool waitForDrop = false,
-        Task? finishDisposal = null)
+        Task? finishDisposal = null, NativePeerOutcome? openingFailure = null)
         : IVerifiedNativeTabProvider
     {
         private readonly NativeTabApproval _approval = new(target, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
@@ -230,6 +251,7 @@ internal static class NativeTabReconnectCheck
         public Task<NativePeerOpen> VerifyPeerAsync(NativeTabApproval exact, CancellationToken ct)
         {
             int number = Interlocked.Increment(ref _dials);
+            if (openingFailure is { } failure) return Task.FromResult(new NativePeerOpen(failure));
             return Task.FromResult(transientFirst && number == 1 ? new NativePeerOpen(NativePeerOutcome.TransientBeforeCredential) :
                 new NativePeerOpen(NativePeerOutcome.Verified, new Stream(this, new(exact, Guid.NewGuid(), exact.PeerSha256), number)));
         }

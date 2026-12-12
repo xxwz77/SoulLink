@@ -220,6 +220,7 @@ namespace SoulLink.Views
             => (new(profile.Seat, RoomId, role ?? (profile.Main ? LocalRole.Main : LocalRole.Alternate)), profile);
         private bool AlternateScheduleManuallyStopped(CoopSelection selection, Profile profile)
             => ManuallyStoppedAlternateDay == DateOnly.FromDateTime(_clock.Now);
+        private static bool AutomaticOnlineStopped(CoopSelection _, Profile __) => false;
         private Slot? ReadSlot(CoopSelection _) => _slot;
         private Guid? ReadLease(CoopSelection _) => _slot?.Online is { Status: CoopWriteOutcome.Confirmed } online ? online.Lease : null;
         private SemaphoreSlim RoleGate(CoopSelection _) => _roleGate;

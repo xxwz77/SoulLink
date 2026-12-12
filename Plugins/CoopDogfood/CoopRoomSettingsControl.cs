@@ -24,6 +24,10 @@ internal sealed class CoopRoomSettingsControl : StackPanel
     private readonly Button _save = new() { Content = "保存私人房间", HorizontalAlignment = HorizontalAlignment.Left };
     private readonly Button _delete = new() { Content = "删除私人房间", Margin = new(8, 0, 0, 0) };
     private readonly Button _manageAll = new() { Content = "管理所有私人房间", HorizontalAlignment = HorizontalAlignment.Left,
+        Margin = new(0, 8, 8, 0), Visibility = Visibility.Collapsed };
+    private readonly Button _manageFreezes = new() { Content = "联机冻结管理", HorizontalAlignment = HorizontalAlignment.Left,
+        Margin = new(0, 8, 8, 0), Visibility = Visibility.Collapsed };
+    private readonly Button _managePermissions = new() { Content = "联机权限管理", HorizontalAlignment = HorizontalAlignment.Left,
         Margin = new(0, 8, 0, 0), Visibility = Visibility.Collapsed };
     private readonly TextBlock _modeHelp = new() { TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 0, 10) };
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Margin = new(0, 6, 0, 0) };
@@ -37,10 +41,12 @@ internal sealed class CoopRoomSettingsControl : StackPanel
     private int _timeZoneOffset = BeijingOffset;
     private Task _read = Task.CompletedTask;
     private Task _write = Task.CompletedTask;
-    private CoopSuperRoomSettingsWindow? _managedWindow;
+    private CoopAdminWindow? _managedWindow;
     private Task _closedRoomWork = Task.CompletedTask;
     internal bool IsSaving => !_write.IsCompleted || _managedWindow?.IsWriting == true;
     internal Task Pending => Task.WhenAll(_read, _write, _closedRoomWork, _managedWindow?.Pending ?? Task.CompletedTask);
+    internal object? AdminSession => _session is { } session && _settings?.CanManageAll == true && Current(session, _viewToken)
+        ? session : null;
     internal event Action<CoopRoomSettingsApi.Settings?>? Changed;
 
     internal CoopRoomSettingsControl(CoopRoomSettingsApi api)
@@ -61,8 +67,10 @@ internal sealed class CoopRoomSettingsControl : StackPanel
         _save.SetResourceReference(StyleProperty, "GhostButton");
         _delete.SetResourceReference(StyleProperty, "GhostButton");
         _manageAll.SetResourceReference(StyleProperty, "GhostButton");
+        _manageFreezes.SetResourceReference(StyleProperty, "GhostButton");
+        _managePermissions.SetResourceReference(StyleProperty, "GhostButton");
         Children.Add(new WrapPanel { Children = { _save, _delete } });
-        Children.Add(_manageAll);
+        Children.Add(new WrapPanel { Children = { _manageAll, _manageFreezes, _managePermissions } });
         Children.Add(_status);
         _name.TextChanged += (_, _) => Edited();
         _assistAfter.TextChanged += (_, _) => Edited();
@@ -77,7 +85,12 @@ internal sealed class CoopRoomSettingsControl : StackPanel
         };
         _save.Click += (_, _) => Save();
         _delete.Click += (_, _) => Delete();
-        _manageAll.Click += (_, _) => OpenManagedWindow();
+        _manageAll.Click += (_, _) => OpenManagedWindow<CoopSuperRoomSettingsWindow>(
+            (session, authorized) => new(_api, session, authorized, _viewToken));
+        _manageFreezes.Click += (_, _) => OpenManagedWindow<CoopFreezeManagementWindow>(
+            (session, authorized) => new(_api, session, authorized, _viewToken));
+        _managePermissions.Click += (_, _) => OpenManagedWindow<CoopPermissionManagementWindow>(
+            (session, authorized) => new(_api, session, authorized, _viewToken));
         Fill(null);
     }
 
@@ -185,14 +198,13 @@ internal sealed class CoopRoomSettingsControl : StackPanel
     private bool Current(object session, CancellationToken ct) => !ct.IsCancellationRequested &&
         ReferenceEquals(_session, session) && ReferenceEquals(RemoteLink.CoopOwnerSession, session);
 
-    private void OpenManagedWindow()
+    private void OpenManagedWindow<T>(Func<object, Func<bool>, T> create) where T : CoopAdminWindow
     {
-        if (_session is not { } session || _settings?.CanManageAll != true || !Current(session, _viewToken) ||
-            Window.GetWindow(this) is not { } owner)
-            return;
-        if (_managedWindow != null) { _managedWindow.Activate(); return; }
-        var window = new CoopSuperRoomSettingsWindow(_api, session, () => _settings?.CanManageAll == true, _viewToken)
-        { Owner = owner };
+        if (AdminSession is not { } session || Window.GetWindow(this) is not { } owner) return;
+        if (_managedWindow is T or { IsWriting: true }) { _managedWindow.Activate(); return; }
+        CloseManagedWindow();
+        var window = create(session, () => ReferenceEquals(AdminSession, session));
+        window.Owner = owner;
         _managedWindow = window;
         window.Closed += (_, _) =>
         {
@@ -210,7 +222,8 @@ internal sealed class CoopRoomSettingsControl : StackPanel
         var old = _settings;
         _settings = settings;
         bool manageAll = settings?.CanManageAll == true;
-        _manageAll.Visibility = manageAll ? Visibility.Visible : Visibility.Collapsed;
+        _manageAll.Visibility = _manageFreezes.Visibility = _managePermissions.Visibility =
+            manageAll ? Visibility.Visible : Visibility.Collapsed;
         if (!manageAll) CloseManagedWindow();
         if (reset || settings?.CanManage != true || !_dirty && old != settings) Fill(settings?.Room);
         SetFormEnabled(settings?.CanManage == true);

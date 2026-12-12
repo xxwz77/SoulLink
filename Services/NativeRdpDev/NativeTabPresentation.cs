@@ -12,7 +12,7 @@ internal readonly record struct NativeTabPresentationStatus(DevGraphicsMode Requ
     bool RemotePauseSupported, TimeSpan ReducedInterval, long AcceptedPdus, ulong? BitmapUpdates, long PaintedFrames,
     NativeTabFreezeState Freeze, DevNativeOutputState? RemoteOutput=null, bool SupportsLocalModes=true,bool SupportsAuto=true,
     bool SupportsReduced=true,RdpAutoBgiStatus AutoBgi=default,bool AutoRemotePauseRequested=false,
-    bool AutoTransportMaskPreferred=false)
+    bool AutoTransportMaskPreferred=false,bool AutoPauseTargetUnavailable=false)
 {
     private bool Restoring => Freeze == NativeTabFreezeState.Resuming ||
         Effective == DevActualGraphicsMode.AwaitingRemoteResume || RemoteOutput == DevNativeOutputState.ResumeWritten;
@@ -30,13 +30,18 @@ internal readonly record struct NativeTabPresentationStatus(DevGraphicsMode Requ
         (NativeTabFreezeState.AwaitingMaskFrame, _) => "waiting-mask",
         (NativeTabFreezeState.WaitingForFirst, _) => "waiting-frame",
         (NativeTabFreezeState.Settling, _) => "pausing",
+        _ when RemotePauseFailed => "remote-pause-failed",
+        _ when WaitingForRemoteFreeze => "remote-pause-verifying",
         (NativeTabFreezeState.Retained, _) => "local-frozen",
         (_, DevActualGraphicsMode.Reduced) => "reduced",
         _ => "normal"
     };
 
-    internal bool WaitingForRemoteFreeze => RemotePauseSupported && !Frozen && !Restoring &&
-        (Requested == DevGraphicsMode.RemotePause || AutoRemotePauseRequested) &&
+    private bool RemoteFreezeRequested => Requested == DevGraphicsMode.RemotePause || AutoRemotePauseRequested;
+
+    internal bool RemotePauseFailed => RemoteFreezeRequested && RemoteOutput == DevNativeOutputState.WriteFailed;
+
+    internal bool WaitingForRemoteFreeze => RemotePauseSupported && !Frozen && !Restoring && RemoteFreezeRequested &&
         RemoteOutput != DevNativeOutputState.WriteFailed;
 
     internal bool SupportsMode(DevGraphicsMode mode) => mode switch
@@ -279,15 +284,19 @@ internal sealed class NativeTabPresentation : IDisposable
             return Status();
         }
     }
-    private NativeTabPresentationStatus Status()=>new(_requested,
-        !_visible || WantsFrozen?DevActualGraphicsMode.Hidden:
-            _remoteOutput?.MayBeSuppressing==true?DevActualGraphicsMode.AwaitingRemoteResume:
-            _requested==DevGraphicsMode.Reduced?DevActualGraphicsMode.Reduced:DevActualGraphicsMode.Normal,
-        RemoteAllowed,ReducedInterval,_acceptedPdus,_bitmapUpdates,_paintedFrames(),
-        WantsFrozen ? !_frozen?NativeTabFreezeState.Settling:
-            _paintedRevision()>0?NativeTabFreezeState.Retained:NativeTabFreezeState.WaitingForFirst :
-            _freezeTimedOut?NativeTabFreezeState.TimedOut:NativeTabFreezeState.None,_remoteOutput?.State,
-        AutoRemotePauseRequested:_requested==DevGraphicsMode.Auto && _remoteCurrent?.Invoke()==true);
+    private NativeTabPresentationStatus Status()
+    {
+        bool remoteRequested = _remoteCurrent?.Invoke() == true;
+        var effective = !remoteRequested && _remoteOutput?.MayBeSuppressing == true
+            ? DevActualGraphicsMode.AwaitingRemoteResume
+            : !_visible || WantsFrozen ? DevActualGraphicsMode.Hidden
+            : _requested == DevGraphicsMode.Reduced ? DevActualGraphicsMode.Reduced : DevActualGraphicsMode.Normal;
+        return new(_requested,effective,RemoteAllowed,ReducedInterval,_acceptedPdus,_bitmapUpdates,_paintedFrames(),
+            WantsFrozen ? !_frozen?NativeTabFreezeState.Settling:
+                _paintedRevision()>0?NativeTabFreezeState.Retained:NativeTabFreezeState.WaitingForFirst :
+                _freezeTimedOut?NativeTabFreezeState.TimedOut:NativeTabFreezeState.None,_remoteOutput?.State,
+            AutoRemotePauseRequested:_requested==DevGraphicsMode.Auto && remoteRequested);
+    }
 
     // Called by the existing UI fit pulse, not the transport/codecs. No
     // extra timer, network message or wait for a fresh remote frame.

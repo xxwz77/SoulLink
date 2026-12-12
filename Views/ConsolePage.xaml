@@ -392,6 +392,7 @@
                                                 <StackPanel x:Name="RdpClientConfigPanel" Visibility="Collapsed" Style="{StaticResource AccountConfigField}">
                                                     <TextBlock x:Name="RdpClientLabel" Text="RDP 客户端" Style="{StaticResource Label}" />
                                                     <ComboBox x:Name="RdpBackendCombo" SelectionChanged="RdpBackend_SelectionChanged"
+                                                              DropDownOpened="RdpBackend_DropDownOpened"
                                                               AutomationProperties.LabeledBy="{Binding ElementName=RdpClientLabel}">
                                                         <ComboBoxItem x:Name="WindowsRdpBackendOption" Content="Windows RDP" Tag="0" />
                                                         <ComboBoxItem x:Name="FreeRdpBackendOption" Content="FreeRDP" Tag="1" />

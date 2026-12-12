@@ -97,7 +97,7 @@
                     <TextBlock x:Name="UploadDestinationLabel" Text="上传到" VerticalAlignment="Center" Margin="0,0,8,4" />
                     <ComboBox x:Name="UploadDestinationList" Width="176" Margin="0,0,8,4" DisplayMemberPath="Name"
                               AutomationProperties.LabeledBy="{Binding ElementName=UploadDestinationLabel}" />
-                    <Button Content="上传 ZIP" Style="{StaticResource GhostButton}" Margin="0,0,8,4" Click="UploadZip_Click" />
+                    <Button Content="上传 ZIP / 7z" ToolTip="支持未加密的单个 ZIP 或 7z，最大 64 MB。7z 将在本机转换成 ZIP。" Style="{StaticResource GhostButton}" Margin="0,0,8,4" Click="UploadArchive_Click" />
                     <Button Content="上传文件夹" Style="{StaticResource GhostButton}" Margin="0,0,0,4" Click="UploadFolder_Click" />
                 </WrapPanel>
             </Border>

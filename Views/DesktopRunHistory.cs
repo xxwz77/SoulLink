@@ -62,8 +62,9 @@ internal static class DesktopRunHistory
     }
 
     internal static async Task<RunRecordStore.RunLogLine[]?> ReadLogAsync(Entry entry, int limit = 200,
-        CancellationToken cancellationToken = default, RouteRecord? route = null)
+        CancellationToken cancellationToken = default, RouteRecord? route = null, BgiLogLevel levels = BgiLogLevel.All)
     {
+        if (levels == BgiLogLevel.None) return [];
         var run = entry.Run;
         string[] sources;
         if (route != null)
@@ -86,7 +87,7 @@ internal static class DesktopRunHistory
             var page = await RunRecordStore.ReadRunLogAsync(run.Account, run.RunId, route?.RouteId,
                 sourceDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), file,
                 new DateTimeOffset(sourceDay.AddDays(-1)).ToUnixTimeMilliseconds(),
-                new DateTimeOffset(sourceDay.AddDays(2)).ToUnixTimeMilliseconds(), 0, limit).ConfigureAwait(false);
+                new DateTimeOffset(sourceDay.AddDays(2)).ToUnixTimeMilliseconds(), 0, limit, levels: levels).ConfigureAwait(false);
             if (page == null) return null;
             if (route != null) return page.Items.ToArray();
             lines.AddRange(page.Items);

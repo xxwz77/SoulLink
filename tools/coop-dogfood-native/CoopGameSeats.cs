@@ -18,6 +18,8 @@ internal sealed record CoopGameRelease(Guid AttemptId, Guid EventId, Guid GuestS
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Forced { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool HostInterrupted { get; init; }
 }
 internal sealed record CoopHostSeatState(Guid AttemptId, Guid Ride, Guid Execution, long Sequence,
     ImmutableArray<CoopGameAdmission> Guests, CoopGameAdmission? PendingKick, ImmutableArray<CoopGameRelease> Unsent);

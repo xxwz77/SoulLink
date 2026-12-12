@@ -15,10 +15,12 @@ namespace SoulLink.Views;
 internal sealed partial class CoopPresenceAccess
 {
     private sealed record AssignmentNotice(Guid Seat, Guid LeaseId, Guid RideId, bool HostInterrupted = false);
-    private sealed record AssignmentSnapshot(Guid Room, AssignmentNotice[]? Assignments);
+    private sealed record TerminationNotice(Guid Seat, Guid LeaseId, string TerminalReason);
+    private sealed record AssignmentSnapshot(Guid Room, AssignmentNotice[]? Assignments, TerminationNotice[]? Terminations = null);
     private sealed record SignedAssignmentSnapshot(byte[]? Body, string? Signature);
     private readonly ConcurrentDictionary<Guid, AssignmentNotice> _pushedAssignments = new();
     private readonly ConcurrentDictionary<Guid, Assignment> _verifiedAssignments = new();
+    private readonly ConcurrentDictionary<Guid, TerminationNotice> _pushedTerminations = new();
     private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _assignmentGates = new();
     private readonly Dictionary<Guid, Task> _pushWork = new();
     private Task _assignmentStream = Task.CompletedTask;
@@ -65,7 +67,7 @@ internal sealed partial class CoopPresenceAccess
             string? line = await reader.ReadLineAsync(deadline.Token).ConfigureAwait(false);
             if (line is null || !ClientAccessAllowed || origin != Origin || session != RemoteLink.CoopOwnerSession) break;
             if (!line.StartsWith("data: ", StringComparison.Ordinal)) continue;
-            if (line.Length > 32000) throw new InvalidDataException("The co-op assignment snapshot is too large.");
+            if (line.Length > 68000) throw new InvalidDataException("The co-op assignment snapshot is too large.");
             var envelope = JsonSerializer.Deserialize<SignedAssignmentSnapshot>(line.AsSpan(6), JsonSerializerOptions.Web);
             if (envelope is not { Body: { } body, Signature: { } signature } ||
                 !CoopPresenceResponse.Verify(_responseKey, RoomId, "owner-seats", 200, challenge, body, signature))
@@ -76,16 +78,24 @@ internal sealed partial class CoopPresenceAccess
                 notices.DistinctBy(item => item.Seat).Count() != notices.Length)
                 throw new InvalidDataException("The co-op assignment snapshot is invalid.");
 
-            ApplyAssignmentSnapshot(notices);
+            var terminations = snapshot.Terminations ?? [];
+            if (terminations.Length > 128 || terminations.Any(item => item == null ||
+                item.Seat == Guid.Empty || item.LeaseId == Guid.Empty ||
+                item.TerminalReason is not ("admin-offline" or "frozen" or "host-interrupted")) ||
+                terminations.DistinctBy(item => item.Seat).Count() != terminations.Length)
+                throw new InvalidDataException("The co-op termination snapshot is invalid.");
+
+            ApplyAssignmentSnapshot(notices, terminations);
         }
         if (!ClientAccessAllowed || origin != Origin || session != RemoteLink.CoopOwnerSession)
         {
             _pushedAssignments.Clear();
             _verifiedAssignments.Clear();
+            _pushedTerminations.Clear();
         }
     }
 
-    private void ApplyAssignmentSnapshot(AssignmentNotice[] notices)
+    private void ApplyAssignmentSnapshot(AssignmentNotice[] notices, TerminationNotice[] terminations)
     {
         var local = AuthorizedSeats().Select(item => item.Selection)
             .ToDictionary(selection => selection.Seat);
@@ -93,6 +103,16 @@ internal sealed partial class CoopPresenceAccess
         lock (_gate)
         {
             if (_heartbeatStopped || _rideRulesSuspended || !ClientAccessAllowed) return;
+            var localTerminations = terminations.Where(notice => local.ContainsKey(notice.Seat)).ToDictionary(notice => notice.Seat);
+            foreach (var seat in _pushedTerminations.Keys.Where(seat => !localTerminations.ContainsKey(seat)))
+                _pushedTerminations.TryRemove(seat, out _);
+            foreach (var notice in localTerminations.Values)
+            {
+                bool changed = !_pushedTerminations.TryGetValue(notice.Seat, out var previous) || notice != previous;
+                _pushedTerminations[notice.Seat] = notice;
+                if (changed && ReadSlot(local[notice.Seat])?.Online?.Lease == notice.LeaseId)
+                    _pushWork[notice.Seat] = Task.Run(() => MaintainAssignmentAsync(local[notice.Seat], _heartbeatLife.Token, pushed: true));
+            }
             foreach (var seat in _pushedAssignments.Keys.Where(seat => !existing.ContainsKey(seat)))
             {
                 _pushedAssignments.TryRemove(seat, out _);

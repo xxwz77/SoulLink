@@ -110,7 +110,7 @@ public partial class ConsolePage
         bool requestsRemote=state.Requested==DevGraphicsMode.RemotePause || state.AutoRemotePauseRequested;
         bool resuming=state.RemoteOutput==DevNativeOutputState.ResumeWritten ||
             state.RemoteOutput==DevNativeOutputState.SuppressWritten && !requestsRemote;
-        if(resuming && state.Requested!=DevGraphicsMode.Auto)
+        if(resuming)
         {
             label="正在恢复远端输出 · 连接保持";
             detail="等待同一连接的新画面。";
@@ -118,20 +118,23 @@ public partial class ConsolePage
         else if(state.Requested==DevGraphicsMode.RemotePause)
         {
             bool sent=state.RemoteOutput==DevNativeOutputState.SuppressWritten;
-            label=state.Effective==DevActualGraphicsMode.RemotePaused?"画面：远端已停传":
-                sent?"画面：已发送停传请求":state.Freeze==NativeTabFreezeState.Retained
-                ?"画面：本地已冻结 · 等待停传":label;
+            label=state.Effective==DevActualGraphicsMode.RemotePaused?"画面：RDP 已暂停":
+                sent?"画面：已发送停传请求":
+                state.RemotePauseFailed?"画面：本地已冻结 · 停传请求失败":
+                state.Freeze==NativeTabFreezeState.Retained?"画面：本地已冻结 · 等待停传核验":label;
             detail=sent?"已向远端发送停传请求，连接保持。":
+                state.RemotePauseFailed?"停传请求未能写出，继续本地停绘。":
                 "保留最后一帧。仅在核实此账号会话中的 BetterGI 空闲后才请求远端停传。";
         }
         else if(state.Requested==DevGraphicsMode.Auto)
         {
             bool sent=state.RemoteOutput==DevNativeOutputState.SuppressWritten;
             label=state.Frozen?(state.Effective==DevActualGraphicsMode.RemotePaused
-                ?"画面：自动 · 远端已停传":"画面：自动 · 已发送停传请求"):state.Freeze switch
+                ?"画面：自动 · RDP 已暂停":"画面：自动 · 已发送停传请求"):state.Freeze switch
             {
                 NativeTabFreezeState.AwaitingMaskFrame=>"画面：自动 · 等待远端遮罩",
-                NativeTabFreezeState.Retained when state.WaitingForRemoteFreeze=>"画面：自动 · 本地已冻结 · 等待停传",
+                NativeTabFreezeState.Retained when state.RemotePauseFailed=>"画面：自动 · 本地已冻结 · 停传请求失败",
+                NativeTabFreezeState.Retained when state.WaitingForRemoteFreeze=>"画面：自动 · 本地已冻结 · 等待停传核验",
                 NativeTabFreezeState.Retained=>"画面：自动 · 本地已冻结",
                 NativeTabFreezeState.Settling=>"画面：自动 · 正在暂停",
                 NativeTabFreezeState.WaitingForFirst=>"画面：自动 · 等待唤醒",
@@ -147,9 +150,10 @@ public partial class ConsolePage
                 _=>"状态未知"
             };
             string transport=sent?"已向远端发送停传请求。":state.RemoteOutput==DevNativeOutputState.ResumeWritten
-                ?"已请求恢复远端传输，等待新画面。":state.RemoteOutput==DevNativeOutputState.WriteFailed
+                ?"已请求恢复远端传输，等待新画面。":state.RemotePauseFailed
                 ?"停传请求未能写出，继续本地停绘。":state.AutoRemotePauseRequested
-                    ?"正在核验同一会话的 BetterGI 空闲状态。":!state.RemotePauseSupported
+                    ?"正在核验同一会话的 BetterGI 空闲状态。":state.AutoPauseTargetUnavailable
+                        ?"未取得可核验的 BetterGI 实例，当前继续接收远端画面。":!state.RemotePauseSupported
                         ?"当前连接只支持本地停绘。":"远端继续传输。";
             detail=$"BetterGI {activity}。无操作时保留最后一帧，点击画面或使用键盘可恢复刷新。{transport}";
         }

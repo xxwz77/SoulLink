@@ -231,7 +231,10 @@ public partial class ConsolePage
             if (local.error != null) return (false, local.error);
             if (local.session != null) return (true, "Windows 会话已登录。");
             if (RdpBackendPolicy.UsesLegacy(account))
+            {
+                if (Allowed()) LogRdpIntent(account, "schedule", "submitted");
                 return await RunSessionOpAsync(account.UserName, FlowRunner.SessionOpKind.Login, 0, accountId, Allowed);
+            }
             if (ManualAgentMode.Enabled) return (false, "当前为手动代理模式。");
             await OpenNativeTabAsync(row, automatic: true, scheduledLogin: Allowed);
             if (!_nativeTabs.TryGetValue(accountId, out var tab) || !OwnsNativeTab(tab) || tab.Live is not { } view)
@@ -252,9 +255,11 @@ public partial class ConsolePage
         if (AccountScope.IsPrimaryUser(row.Account)) return "主会话无需连接 RDP。";
         bool CommandAllowed() => commandLogin?.Invoke() != false;
         bool AutoAllowed()=>!ManualAgentMode.Enabled && (commandLogin != null ? CommandAllowed() :
-            !CommandBlocksAutoRdp(row.Account.Id) && OpensAutomatically(row.Account.Id) || scheduledLogin?.Invoke()==true);
-        if ((scheduledLogin != null || commandLogin != null) && !AutoAllowed()) return null;
+            scheduledLogin != null ? scheduledLogin() :
+            !CommandBlocksAutoRdp(row.Account.Id) && OpensAutomatically(row.Account.Id));
+        if (automatic && !AutoAllowed()) return null;
         CloseInvalidNativeTabs();
+        if (!automatic && _normalDevRdpEnrollment == null) RefreshSoulLinkRdpModule();
         if (!_isMainQaView && !App.IsNativeStartupQaFixture && _normalDevRdpEnrollment == null)
         {
             if (automatic) PublishManualRequiredForAuto(row);
@@ -287,7 +292,7 @@ public partial class ConsolePage
         {
             await trust.RestoreAsync(scope.Target);
             if(RdpSessionOperation.IsDesktopExiting || _closedForNativeStartup || Dispatcher.HasShutdownStarted ||
-                ((scheduledLogin!=null || commandLogin!=null) && !AutoAllowed()) || !_rows.Contains(row) || !ReferenceEquals(row.Account,account) || LegacyOccupied() ||
+                !AutoAllowed() || !_rows.Contains(row) || !ReferenceEquals(row.Account,account) || LegacyOccupied() ||
                 ManualDevTarget(account)!=target)return null;
             if(_nativeTabs.TryGetValue(account.Id,out var raced))
             {
@@ -339,6 +344,9 @@ public partial class ConsolePage
         }
         if(verified && managed!=null)
         {
+            if (!startupPrepared && (!automatic || AutoAllowed()))
+                LogRdpIntent(account, commandLogin != null ? "command" : scheduledLogin != null ? "schedule" :
+                    automatic ? "startup" : "manual", "submitted");
             bool RasterCurrent()=>StillOwns() && ConfiguredRaster(account)==size &&
                 (!scopedLogin || AutoAllowed());
             surface.ShowAcceptance(exact,current=>tab.Live=new NativeTabLiveView(
@@ -364,7 +372,8 @@ public partial class ConsolePage
                 ()=>account.RdpInputIdleSeconds,()=>!account.RdpHideConnectionInfo,()=>account.RdpBgiIdleSeconds,
                 frontendOnly=>ReadAutomaticMaskStyle(account,frontendOnly),()=>account.RdpInitialRenderMode,
                 ()=>row.Console?.InputMode==SoulLink.Controls.ConsoleInputMode.FreeLook,
-                sessionId=>RelayClient.FindLiveForAccount(account, sessionId, out _)),RasterCurrent);
+                sessionId=>RelayClient.FindLiveForAccount(account, sessionId, out _),
+                FixtureStartupAuthority == null ? null : static (_, _, _) => new(null, NoLogin: true)),RasterCurrent);
             if (tab.Live is {} live)
             {
                 live.IsSelectedPicture = () => IsVisible && ViewPage.IsVisible && !_changingFullScreenLayout &&

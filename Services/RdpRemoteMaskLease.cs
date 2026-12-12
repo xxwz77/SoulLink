@@ -283,7 +283,7 @@ internal sealed class RdpRemoteMaskLease(IRdpRemoteMaskRole role, Func<FileStrea
                 ? (rgb.R << 16) | (rgb.G << 8) | rgb.B : RdpMaskAppearance.DefaultColor;
             int textColor = ColorText.TryParse(style.TextColor) is { A: 255 } textRgb
                 ? (textRgb.R << 16) | (textRgb.G << 8) | textRgb.B : RdpMaskAppearance.DefaultColor;
-            string maskKind = lease.FrontendOnly ? "前端渲染暂停" : manual && !lease.ConfirmPresentation ? "手动" : "RDP 暂停";
+            string maskKind = lease.FrontendOnly ? "前端渲染暂停" : manual && !lease.ConfirmPresentation ? "手动" : "远端画面";
             token.ThrowIfCancellationRequested();
             stage = "准备内置遮罩助手";
             Guid pipeId = Guid.NewGuid();

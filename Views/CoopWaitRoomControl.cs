@@ -85,6 +85,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
     private readonly CoopManualHostTaskControl _manualHostTask;
     private readonly CoopMainRoleWindowControl _mainRoleWindow;
     private readonly CoopRoomSettingsControl _roomSettings;
+    private readonly CoopRoomSettingsApi _roomSettingsApi;
 
     internal CoopWaitRoomControl(Func<ICoopWaitRoomAccess?> getAccess, CoopLaunchSettings launchSettings,
         CoopManualHostTasks manualHostTasks, CoopRoomSettingsApi roomSettings)
@@ -95,6 +96,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         _manualHostTask = new CoopManualHostTaskControl(manualHostTasks);
         _mainRoleWindow = new CoopMainRoleWindowControl(launchSettings);
         _mainRoleWindow.Saved += Render;
+        _roomSettingsApi = roomSettings;
         _roomSettings = new CoopRoomSettingsControl(roomSettings);
         var editor = new StackPanel();
         WrapPanel FormRow()
@@ -424,8 +426,23 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         }
         RefreshGroups();
     }
-    internal bool IsBusy => !_pending.IsCompleted || !_schedule.Pending.IsCompleted || !_alternateSchedule.Pending.IsCompleted || _roomSettings.IsSaving;
-    internal async Task StopAsync() { SetActive(false); await Task.WhenAll([_pending, _readEvents, _readRides, _schedule.Pending, _alternateSchedule.Pending, _roomSettings.Pending, .. _boardReads]); }
+    internal bool IsBusy => !_pending.IsCompleted || !_schedule.Pending.IsCompleted || !_alternateSchedule.Pending.IsCompleted ||
+        !_rideReportPending.IsCompleted || _roomSettings.IsSaving;
+    internal async Task StopAsync()
+    {
+        SetActive(false);
+        // Drain all readers. A completed history query cannot own a seat or a schedule.
+        var reads = Task.WhenAll([_readEvents, _readRides, .. _boardReads]);
+        var work = Task.WhenAll(_pending, _rideReportPending, _adminMenuWork, _schedule.Pending,
+            _alternateSchedule.Pending, _roomSettings.Pending);
+        try { await reads; }
+        catch (OperationCanceledException) when (reads.IsCanceled) { }
+        catch (Exception ex)
+        {
+            ApplicationLog.Write("app", $"feature=coop_presence phase=stop_reads error={ex.GetType().Name}");
+        }
+        await work;
+    }
     internal void SetActive(bool active)
     {
         if (active == (_activity != null)) return;
@@ -449,6 +466,9 @@ internal sealed partial class CoopWaitRoomControl : UserControl
             _ticker=null;
             _activity!.Cancel();
             _roomSettings.CloseManagedWindow();
+            foreach (Border card in _roomCards.Children)
+                foreach (ListBoxItem row in ((RoomRoster)card.Tag).Members.Items)
+                    if (row.ContextMenu is { } menu) menu.IsOpen = false;
             _activity.Dispose();
             _activity=null;
         }
@@ -810,21 +830,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                 label.SetResourceReference(ForegroundProperty, member.IsMine ? "DesktopAccent" : "TextPrimary");
                 AutomationProperties.SetName(row, title);
             }
-            if (member.IsMine && row.ContextMenu == null)
-            {
-                var offline = new MenuItem { Header = "下线" };
-                offline.Click += (_, _) => { if (row.Tag is CoopOnlineMember target) RunOwnedOffline(target); };
-                var contextMenu = new ContextMenu { Items = { offline } };
-                contextMenu.Opened += (_, _) => offline.IsEnabled = !IsBusy && _rosterKnown && row.Tag is CoopOnlineMember { IsMine: true };
-                row.ContextMenu = contextMenu;
-                AutomationProperties.SetHelpText(row, "按 Shift+F10 打开菜单，可下线该角色。");
-            }
-            else if (!member.IsMine && row.ContextMenu is { } menu)
-            {
-                menu.IsOpen = false;
-                row.ContextMenu = null;
-                AutomationProperties.SetHelpText(row, "");
-            }
+            UpdateMemberMenu(row, member);
             return row;
         }
     }
@@ -901,6 +907,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                     var result = await access.JoinOnlineAsync(s, Guid.NewGuid(), () => access.IsAuthorized(s), ct);
                     bool standby = access.ReadRoleSettings(s)?.Main == true && access.CurrentLeaseRole(s).Role == LocalRole.Alternate;
                     message = result == CoopWriteOutcome.Confirmed ? standby ? "已上线，本次为占位角色。" : "已上线。"
+                        : ReadHostModerationReason?.Invoke(access, s) == "frozen" ? "当前账号的联机资格已冻结，解冻后可重新上线。"
                         : result == CoopWriteOutcome.Denied && !RemoteLink.State.SignedIn ? "请登录远程账号以核对本日发车记录。"
                         : "上线结果待核对。";
                 }

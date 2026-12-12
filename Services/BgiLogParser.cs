@@ -15,6 +15,20 @@ namespace SoulLink.Services
         Failure = 4
     }
 
+    [Flags]
+    internal enum BgiLogLevel
+    {
+        None = 0,
+        Critical = 1,
+        Error = 2,
+        Warning = 4,
+        Information = 8,
+        Debug = 16,
+        Trace = 32,
+        Unclassified = 64,
+        All = Critical | Error | Warning | Information | Debug | Trace | Unclassified,
+    }
+
     internal enum BgiGroupEventKind
     {
         Start,
@@ -53,6 +67,17 @@ namespace SoulLink.Services
 
     internal static partial class BgiLogParser
     {
+        internal static BgiLogLevel ClassifyLevel(string? level) => level?.Trim().ToUpperInvariant() switch
+        {
+            "FTL" or "FATAL" or "CRT" or "CRIT" or "CRITICAL" => BgiLogLevel.Critical,
+            "ERR" or "ERROR" => BgiLogLevel.Error,
+            "WARN" or "WARNING" or "WRN" => BgiLogLevel.Warning,
+            "INF" or "INFO" or "INFORMATION" => BgiLogLevel.Information,
+            "DBG" or "DEBUG" => BgiLogLevel.Debug,
+            "TRC" or "TRACE" or "VRB" or "VERBOSE" => BgiLogLevel.Trace,
+            _ => BgiLogLevel.Unclassified,
+        };
+
         internal const string CoopRosterAnchor = "coop_roster_v1";
         internal const string CoopOutcomeAnchor = "coop_outcome_v1";
         internal const string GuestReadyAnchor = "coop_guest_ready_v1";

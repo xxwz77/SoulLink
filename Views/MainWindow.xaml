@@ -40,6 +40,39 @@
             </Setter>
         </Style>
 
+        <Style x:Key="SidebarScrollViewer" TargetType="ScrollViewer">
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="IsTabStop" Value="False" />
+            <Setter Property="HorizontalScrollBarVisibility" Value="Disabled" />
+            <Setter Property="VerticalScrollBarVisibility" Value="Auto" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ScrollViewer">
+                        <Grid Background="{TemplateBinding Background}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <ScrollContentPresenter x:Name="PART_ScrollContentPresenter"
+                                                    CanContentScroll="{TemplateBinding CanContentScroll}"
+                                                    Content="{TemplateBinding Content}"
+                                                    ContentTemplate="{TemplateBinding ContentTemplate}"
+                                                    ContentTemplateSelector="{TemplateBinding ContentTemplateSelector}"
+                                                    ContentStringFormat="{TemplateBinding ContentStringFormat}" />
+                            <!-- The system scrollbar's minimum width clips the fixed icon column in compact mode. -->
+                            <ScrollBar x:Name="PART_VerticalScrollBar" Grid.Column="1"
+                                       Style="{StaticResource SlimScrollBar}" Width="8" MinWidth="0"
+                                       Focusable="False" IsTabStop="False" Orientation="Vertical"
+                                       Maximum="{TemplateBinding ScrollableHeight}"
+                                       ViewportSize="{TemplateBinding ViewportHeight}"
+                                       Value="{TemplateBinding VerticalOffset}"
+                                       Visibility="{TemplateBinding ComputedVerticalScrollBarVisibility}" />
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <Style x:Key="ShellNavIcon" TargetType="Path">
             <Setter Property="Width" Value="17" />
             <Setter Property="Height" Value="17" />
@@ -125,6 +158,14 @@
 
                         <Grid Grid.Column="1" Background="Transparent" ClipToBounds="True"
                               MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
+                            <StackPanel x:Name="RdpTitleBrand" Orientation="Horizontal" Margin="14,0,0,0"
+                                        Visibility="Collapsed" VerticalAlignment="Center" IsHitTestVisible="False">
+                                <Image Width="21" Height="21" Source="/Assets/soullink.ico" RenderOptions.BitmapScalingMode="HighQuality" />
+                                <TextBlock Text="SoulLink" FontSize="15" FontWeight="SemiBold" Margin="6,0,0,0"
+                                           VerticalAlignment="Center" Foreground="{DynamicResource TextPrimary}" />
+                                <TextBlock Text="{Binding Text, ElementName=VersionText}" Margin="7,2,0,0"
+                                           VerticalAlignment="Center" FontSize="11" Foreground="{DynamicResource TextMuted}" />
+                            </StackPanel>
                             <Grid HorizontalAlignment="Right" Margin="0,3,11,1"
                                   WindowChrome.IsHitTestVisibleInChrome="True">
                                 <Border x:Name="ShellTitleWash" CornerRadius="13" IsHitTestVisible="False" />
@@ -197,8 +238,7 @@
                                     <TextBlock x:Name="NavBrandName" Grid.Column="1" Text="SoulLink" FontSize="18" FontWeight="SemiBold"
                                                Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center" Margin="4,0,0,0" />
                                 </Grid>
-                                <ScrollViewer Grid.Row="1" Focusable="False" IsTabStop="False" VerticalScrollBarVisibility="Auto"
-                                              HorizontalScrollBarVisibility="Disabled">
+                                <ScrollViewer Grid.Row="1" Style="{StaticResource SidebarScrollViewer}">
                                 <StackPanel x:Name="RailIcons" VerticalAlignment="Top" Margin="0,2,0,0">
                                 <Button x:Name="NavOverview" Tag="overview" ToolTip="概览" AutomationProperties.Name="概览" Style="{StaticResource DesktopNavButton}"
                                         Click="RailIcon_Click">

@@ -77,14 +77,34 @@
                     <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
                 <Border Style="{StaticResource GlassCardStrong}" Padding="20,16"
-                        MouseEnter="DeveloperLeaderboard_MouseEnter" MouseLeave="DeveloperLeaderboard_MouseLeave">
+                        MouseEnter="MoveDeveloperBadge" MouseMove="MoveDeveloperBadge" MouseLeave="DeveloperLeaderboard_MouseLeave">
                     <Grid>
                         <StackPanel>
                             <TextBlock Text="柔弱可怜的开发者" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,12" />
                             <ItemsControl x:Name="DeveloperLeaders" ItemTemplate="{StaticResource LeaderRow}" />
                             <TextBlock x:Name="DeveloperEmpty" Text="暂无数据" Foreground="{DynamicResource TextSecondary}" />
                         </StackPanel>
-                        <Canvas x:Name="DeveloperEffects" IsHitTestVisible="False" ClipToBounds="True" />
+                        <Canvas x:Name="DeveloperEffects" IsHitTestVisible="False" ClipToBounds="True">
+                            <Border x:Name="DeveloperBadge" Background="{DynamicResource DesktopPanel}"
+                                    BorderBrush="{DynamicResource DesktopGlassEdge}" BorderThickness="1"
+                                    CornerRadius="14" Padding="9,4" Visibility="Hidden" RenderTransformOrigin=".5,.6">
+                                <Border.RenderTransform>
+                                    <TransformGroup>
+                                        <ScaleTransform x:Name="BadgeScale" />
+                                        <RotateTransform Angle="-5" />
+                                        <TranslateTransform x:Name="BadgePosition" />
+                                    </TransformGroup>
+                                </Border.RenderTransform>
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Path Width="13" Height="12" Stretch="Fill" Fill="{DynamicResource DesktopAccent}"
+                                          Data="M8 14 C7 13 0 9 0 4.5 C0 0 5 -1 8 3 C11 -1 16 0 16 4.5 C16 9 9 13 8 14Z" />
+                                    <TextBlock Margin="5,0,2,0" Text="杂鱼～" FontWeight="SemiBold"
+                                               Foreground="{DynamicResource TextPrimary}" FontSize="13" />
+                                    <Path Width="9" Height="11" Stretch="Fill" Fill="{DynamicResource DesktopAccent}"
+                                          Data="M5 0 Q5 5 10 6 Q5 7 5 12 Q5 7 0 6 Q5 5 5 0Z" />
+                                </StackPanel>
+                            </Border>
+                        </Canvas>
                     </Grid>
                 </Border>
                 <Border Grid.Column="2" Style="{StaticResource GlassCardStrong}" Padding="20,16">

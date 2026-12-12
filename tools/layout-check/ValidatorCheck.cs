@@ -21,6 +21,27 @@ public static class ValidatorCheck
         var e1=new AutomationFlow();var ec=C("c");var end=End();e1.Nodes.AddRange(new[]{ec,end});Link(e1,ec,end);Check(!FlowValidator.Validate(e1).HasError,"单 END 合法");
         e1.Nodes.Add(new FlowNode{Id="end2",Kind=FlowNodeKind.Terminate,Type=FlowNodeType.ActEndFlow});e1.Edges.Add(new FlowEdge{From="c",To="end2"});Check(Error(FlowValidator.Validate(e1),"最多一个"),"多 END 拒绝");
         var old=new AutomationFlow{EngineVersion=1};old.Active=true;old.Latched.Add("c");var oc=C("c");var oa=A("a");var no=A("no");old.Nodes.AddRange(new[]{oc,oa,no});old.Edges.Add(new FlowEdge{From="c",To="a",Branch="true"});old.Edges.Add(new FlowEdge{From="c",To="no",Branch="false"});old.EnsurePlcModel();Check(old.MigrationNotes.Any(x=>x.Contains("反向分支"))&&old.MigrationNotes.Any(x=>x.Contains("锁存")),"旧复杂图明确生成迁移提示");
+        var merged = new AutomationFlow { AccountId = "bound" };
+        var log = new FlowNode { Id="log", Type=FlowNodeType.TrigLogMatch, Kind=FlowNodeKind.Condition };
+        log.Set("pattern", "启动灭绝提瓦特");
+        var dragon = new FlowNode { Id="dragon", Type=FlowNodeType.ActStartOneDragon, Kind=FlowNodeKind.Action };
+        dragon.Set("name", "灭绝提瓦特");
+        var timer = C("old-timer");
+        timer.Set("coopJoinWhen", "Immediate");
+        var join = A("old-action");
+        merged.Nodes.AddRange([log, dragon, timer, join]);
+        Link(merged, log, dragon); Link(merged, timer, join);
+        Check(Error(FlowValidator.Validate(merged),"丢失角色绑定"), "旧合并排程仍需核对角色");
+        var safe = FlowValidator.ScheduledComponents(merged);
+        var accounts = new AppConfig { Accounts = [new() { Id="other", UserName="other" }, new() { Id="bound", UserName="test-user" }] };
+        Check(!FlowValidator.ValidateStructure(safe,true).HasError && safe.Nodes.SequenceEqual([log,dragon]) &&
+            FlowActionBinding.ResolveTarget(dragon,safe.AccountId,accounts,out _)?.UserName=="test-user" &&
+            merged.Nodes.Count==4, "独立日志分支继承流程账号，不运行失效排程或修改原图");
+        merged.Edges.Add(new(){ From=timer.Id, To=dragon.Id });
+        Check(FlowValidator.ScheduledComponents(merged)==merged, "相连的旧排程不能绕过角色核验");
+        merged.Edges.RemoveAt(merged.Edges.Count-1);
+        merged.Id = FlowNodeCatalog.MainPlanPrefix+"broken";
+        Check(FlowValidator.ScheduledComponents(merged)==merged, "保留生成排程的完整校验");
         var cfg=new AppConfig();cfg.Actions.Add(new ActionItem{Id="action-1"});
         var edit=new AutomationFlow();var editCondition=C("edit-condition");var action=new FlowNode{Id="a",Kind=FlowNodeKind.Action,Type=FlowNodeType.ActRunAction,Params=new(){{"actionId",""}}};edit.Nodes.AddRange(new[]{editCondition,action});Link(edit,editCondition,action);
         Check(Error(FlowValidator.Validate(edit,cfg),"选择动作"),"未选动作时明确提示");
@@ -90,8 +111,8 @@ public static class ValidatorCheck
         Check(merge.Flow.Nodes.Select(n => n.Id).Distinct().Count() == 6
             && merge.Flow.Edges.Count == 4 && !FlowValidator.Validate(merge.Flow).HasError,
             "合并去除编号冲突，保留各自连线和 END");
-        var merged = WorkbenchMergeService.Commit(mergeConfig, merge.Flow, merge);
-        Check(left.Paused && right.Paused && mergeConfig.Automations.Count == 3 && merged.EndLatchDays.Count == 1,
+        var committedMerge = WorkbenchMergeService.Commit(mergeConfig, merge.Flow, merge);
+        Check(left.Paused && right.Paused && mergeConfig.Automations.Count == 3 && committedMerge.EndLatchDays.Count == 1,
             "保存合并后暂停并保留原流程，沿用来源 END 的今天状态");
 
         var queueField = FlowNodeCatalog.Get(FlowNodeType.ActStartGroups)!.Params.Single(p => p.Key == "bgiQueueMode");

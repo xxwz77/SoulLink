@@ -299,10 +299,10 @@ public partial class BgiJsRepositoryPage : UserControl
         return $"{successful} 个账号成功，{results.Count - successful} 个失败。";
     }
 
-    private async void UploadZip_Click(object sender, RoutedEventArgs e)
+    private async void UploadArchive_Click(object sender, RoutedEventArgs e)
     {
         if (!BgiJsRepository.UploadVisible(_catalog) || _busy) return;
-        var dialog = new OpenFileDialog { Title = "选择 BGI JS 脚本 ZIP", Filter = "ZIP 压缩包 (*.zip)|*.zip", CheckFileExists = true };
+        var dialog = new OpenFileDialog { Title = "选择 BGI JS 脚本压缩包", Filter = "脚本压缩包 (*.zip, *.7z)|*.zip;*.7z|ZIP 压缩包 (*.zip)|*.zip|7z 压缩包 (*.7z)|*.7z", CheckFileExists = true };
         if (dialog.ShowDialog(Window.GetWindow(this)) == true) await UploadAsync(dialog.FileName);
     }
 
@@ -317,7 +317,7 @@ public partial class BgiJsRepositoryPage : UserControl
     {
         if (!BgiJsRepository.UploadVisible(_catalog) || UploadDestinationList.SelectedItem is not UploadDestination destination)
             return Task.CompletedTask;
-        return RunAsync("正在上传脚本…", async token =>
+        return RunAsync("正在校验并上传脚本…", async token =>
         {
             await BgiJsRepository.UploadAsync(path, destination.ScriptId, token);
             token.ThrowIfCancellationRequested();

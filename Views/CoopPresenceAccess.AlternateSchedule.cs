@@ -273,7 +273,9 @@ internal sealed partial class CoopPresenceAccess
         {
             var plan = ImportAlternateSchedule(selection, profile);
             var settings = AlternateSettings(selection, profile);
-            bool Current() => !ct.IsCancellationRequested && Find(selection) == profile && AlternateSettings(selection, profile) == settings;
+            bool Current() => !ct.IsCancellationRequested && Find(selection) == profile && AlternateSettings(selection, profile) == settings &&
+                !AutomaticOnlineStopped(selection, profile);
+            if (!Current()) return;
             DateOnly? Day() => settings.ScheduledDay(_clock.GetLocalNow().DateTime);
             bool TimedOut(AlternatePlan candidate) => settings.IdleMinutes > 0 && candidate.WaitingSince is { } since &&
                 _clock.GetUtcNow() - since >= TimeSpan.FromMinutes(settings.IdleMinutes);
