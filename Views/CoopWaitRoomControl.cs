@@ -341,30 +341,27 @@ internal sealed partial class CoopWaitRoomControl : UserControl
 
     private Control? ApplyMojanRole(CoopPresenceAccess access, ImportContext source, CoopMojanRoleCandidate candidate)
     {
-        if (_editing == null)
+        var existing = _editing == null ? CoopRoleBinding.Find(access, candidate.Uid) : null;
+        if (existing != null && !existing.CanRecover)
         {
-            var existing = access.AuthorizedSeats().FirstOrDefault(seat => access.ReadRoleSettings(seat.Selection)?.Uid == candidate.Uid);
-            if (existing != null && access.ReadRoleSettings(existing.Selection) is { } saved)
+            if (existing.Settings.LocalAccountId != source.AccountId)
             {
-                if (saved.LocalAccountId != source.AccountId)
-                {
-                    _status.Text = "该 UID 已存在。请在原角色所在的会话中编辑并核对绑定。";
-                    return _importMojan;
-                }
-                SelectSession(source.AccountId);
-                if (BoundRole?.Selection.Seat != existing.Selection.Seat)
-                {
-                    _status.Text = "请先确认该会话的角色绑定，再导入资料。";
-                    return _importMojan;
-                }
-                OpenRoleEditor(access, existing, saved);
+                _status.Text = "该 UID 已存在。请在原角色所在的会话中编辑并核对绑定。";
+                return _importMojan;
             }
+            SelectSession(source.AccountId);
+            if (BoundRole?.Selection.Seat != existing.Seat.Selection.Seat)
+            {
+                _status.Text = "请先确认该会话的角色绑定，再导入资料。";
+                return _importMojan;
+            }
+            OpenRoleEditor(access, existing.Seat, existing.Settings);
         }
 
         bool newRole = _editing == null;
         int previousRole = _importedDraft is { NewRole: true } previous && previous.ImportedRoleIndex == _role.SelectedIndex
             ? previous.PreviousRoleIndex : _role.SelectedIndex;
-        int? importedRole = newRole && candidate.Main is { } main ? main ? 0 : 1 : null;
+        int? importedRole = newRole && (candidate.Main ?? existing?.Settings.Main) is { } main ? main ? 0 : 1 : null;
         if (newRole)
         {
             _nickname.Text = candidate.Name;
@@ -382,7 +379,8 @@ internal sealed partial class CoopWaitRoomControl : UserControl
             !importedImage.AsSpan().SequenceEqual(access.ReadRoleImage(selected)));
         if (importedImage != null || newRole) SetRoleImage(importedImage, changed: replacesImage);
         _importedDraft = new(source.AccountId, candidate.Name, candidate.Uid, importedImage, newRole, previousRole, importedRole);
-        _status.Text = importedImage == null ? (newRole ? "已填入莫酱昵称和 UID，请核对后添加昵称截图。"
+        _status.Text = newRole && existing != null ? "已找到原角色。请核对会话和配置组，点击「添加角色」确认重新绑定。"
+            : importedImage == null ? (newRole ? "已填入莫酱昵称和 UID，请核对后添加昵称截图。"
                 : "莫酱角色未提供可用截图。请核对 UID 和当前预览。")
             : !newRole && _nickname.Text != candidate.Name
                 ? $"已载入同一 UID 的截图。莫酱昵称为「{candidate.Name}」，请核对预览后保存。"
@@ -659,8 +657,9 @@ internal sealed partial class CoopWaitRoomControl : UserControl
     {
         try
         {
-            if (_account.SelectedValue is not string accountId || _group.SelectedItem is not string groupName)
+            if (_account.SelectedItem is not Account account || _group.SelectedItem is not string groupName)
                 throw new ArgumentException("请选择本机会话和联机发车配置组。");
+            string accountId = account.Id;
             if (_importedDraft is { Image: { } importedImage } draft && ReferenceEquals(importedImage, _nameImage) &&
                 (draft.AccountId != accountId || draft.Uid != _uid.Text.Trim()))
                 throw new ArgumentException("会话或 UID 已变更，请重新选择该角色的截图。");
@@ -701,6 +700,38 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                 _status.Text = changedUid ? "游戏 UID 已更新。请在「狗粮排程」重新配置此角色。"
                     : changedType ? "角色类型已更新。请在「狗粮排程」核对新角色的排程设置。" : "角色设置已保存。";
                 CoopModuleActivity.Write(accountId, selection.Seat, "编辑角色", "设置已保存");
+            }
+            else if (CoopRoleBinding.Find(access, _uid.Text.Trim()) is { } existing)
+            {
+                if (!existing.CanRecover)
+                    throw new InvalidOperationException("该 UID 已绑定现有会话，请在原会话中编辑角色。");
+                if (!access.IsRoleOffline(existing.Seat.Selection))
+                    throw new InvalidOperationException("请在「状态与联机控制」的在线名单中右键下线该角色，确认下线后再重新绑定。");
+
+                var saved = existing.Settings;
+                string name = string.IsNullOrWhiteSpace(_nickname.Text) ? saved.Name : _nickname.Text.Trim();
+                var target = new CoopRoleSettings(name, saved.Uid, IsMainRole, accountId, groupName,
+                    false, null, soloGroupName, standbyGroupName);
+                var image = _nameImage;
+                if (image == null && !access.HasRoleImage(existing.Seat.Selection))
+                    throw new ArgumentException("原昵称截图缺失，请添加自己的游戏昵称截图。");
+                _roleEditor.IsEnabled = false;
+                _edit.IsEnabled = false;
+                if (!ThemedMessage.Confirm(Window.GetWindow(this), "重新绑定联机角色",
+                    $"「{existing.Seat.Label}」的原会话已移除或解绑。要绑定到「{account.UserName}」吗？\n" +
+                    $"昵称「{target.Name}」 · {(target.Main ? "大号" : "小号")} · 配置组「{groupName}」\n" +
+                    (image == null ? "沿用原昵称截图。" : "使用本次选择的昵称截图。") +
+                    (saved.Main == target.Main ? "绑定后请核对狗粮排程。" : "角色类型将改变，需要重新配置狗粮排程。"))) return;
+                if (ct.IsCancellationRequested || _getAccess() != access || _editing != null || !CanAddRole ||
+                    !ReferenceEquals(_account.SelectedItem, account)) return;
+                await existing.RebindAsync(access, target, image, ct);
+                if (ct.IsCancellationRequested) return;
+                FinishEdit();
+                LoadSessions();
+                SelectSession(accountId);
+                LoadMine();
+                _status.Text = $"已将「{target.Name}」重新绑定到「{account.UserName}」。请在「狗粮排程」核对设置。";
+                CoopModuleActivity.Write(accountId, existing.Seat.Selection.Seat, "重新绑定角色", "角色已保存");
             }
             else
             {
