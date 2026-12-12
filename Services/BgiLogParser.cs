@@ -237,6 +237,8 @@ namespace SoulLink.Services
                 if ((timestamp.Success || scriptBody) && TryCoopRoster(raw, out var roster)) line.CoopRoster = roster;
                 if ((timestamp.Success || scriptBody) && TryCoopOutcome(raw, out var outcome)) line.CoopOutcome = outcome;
                 if (timestamp.Success || scriptBody) line.GuestReady = TryGuestReady(raw, out _, out _);
+                line.CoopProhibited = (timestamp.Success || scriptBody) &&
+                    _lastTimestamp.Groups["level"].ValueSpan.SequenceEqual("ERR") && IsCoopProhibition(text);
 
                 if (_interruption.Length > 0 && _interruptedGroup.Length == 0 && _interruptedAt != default
                     && timestamp.Success && TryWallTime(timestamp, now, fileDay, out var at)
@@ -501,7 +503,8 @@ namespace SoulLink.Services
         ];
 
         internal static string ErrorKind(string message, string detail = "") =>
-            CombatStrategyCause(message, detail, out _) != null ? CombatStrategyErrorKind
+            IsCoopProhibition(message) ? CoopProhibitionErrorKind
+            : CombatStrategyCause(message, detail, out _) != null ? CombatStrategyErrorKind
             : IsMissingRequiredRole(message) ? "missing_required_role"
             : IsTeleportRetry(message) ? "teleport_retry" : NavigationErrorKind(message);
 
@@ -789,6 +792,7 @@ namespace SoulLink.Services
         internal BgiCoopRoster? CoopRoster { get; set; }
         internal BgiCoopOutcome? CoopOutcome { get; set; }
         internal bool GuestReady { get; set; }
+        internal bool CoopProhibited { get; set; }
         internal bool IsInterruptionSignal { get; set; }
         internal bool IsInterruptionCleanup { get; set; }
         internal string? InterruptionDetail { get; set; }

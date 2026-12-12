@@ -22,11 +22,14 @@ internal sealed class NativeDeferredEnrollment(string packageRoot,NativeEnrollme
     {
         private readonly long _issued=TimeProvider.System.GetTimestamp();
         private int _started;
+        private int _rendererChanges;
         internal NativeTabApproval Plan {get;}=plan;
         internal DeferredPeerEvidence Peer {get;}=peer;
         internal bool Valid=>Volatile.Read(ref _started)==1 || Fresh();
         private bool Fresh()=>TimeProvider.System.GetElapsedTime(_issued)<TimeSpan.FromSeconds(30);
         internal bool TryConsume()=>Fresh() && Interlocked.CompareExchange(ref _started,1,0)==0;
+        internal bool ContinueGraphics()=>Fresh() && Volatile.Read(ref _started)==1 &&
+            Interlocked.Increment(ref _rendererChanges)<=2;
     }
 
     internal NativeEnrollmentSelection? Current(SoulLinkNativeTarget exact)
@@ -91,13 +94,13 @@ internal sealed class NativeDeferredEnrollment(string packageRoot,NativeEnrollme
         expected=permit.Peer;return expected.Valid;
     }
 
-    internal bool TryBeginDial(NativeTabApproval exact,out DeferredPeerEvidence expected)
+    internal bool TryBeginDial(NativeTabApproval exact,out DeferredPeerEvidence expected, bool graphicsContinuation=false)
     {
         expected=default;
         if(!TryPeer(exact,out var observed))return false;
         if(!exact.PermitUnattended &&
             (!_manual.TryGetValue(exact.Target.AccountId,out var permit) || permit.Plan!=exact ||
-                permit.Peer!=observed || !permit.TryConsume()))return false;
+                permit.Peer!=observed || !(graphicsContinuation ? permit.ContinueGraphics() : permit.TryConsume())))return false;
         expected=observed;
         return true;
     }

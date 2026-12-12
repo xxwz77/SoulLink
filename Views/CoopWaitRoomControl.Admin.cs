@@ -90,11 +90,12 @@ internal sealed partial class CoopWaitRoomControl
                 status.Header = "该角色的在线席位已变化，请刷新";
                 return;
             }
-            bool isFrozen = (await frozen).Any(item => StringComparer.OrdinalIgnoreCase.Equals(item.OwnerId, target.OwnerId));
+            bool isFrozen = (await frozen).Any(item => item is { Reason: "manual", Uid: null } &&
+                StringComparer.OrdinalIgnoreCase.Equals(item.OwnerId, target.OwnerId));
             menu.Items.Remove(status);
             if (!selected.IsMine) AddAction(MemberAdminAction.Offline, "管理员下线");
             AddAction(isFrozen ? MemberAdminAction.Unfreeze : MemberAdminAction.Freeze,
-                isFrozen ? "解除联机冻结" : "冻结联机资格");
+                isFrozen ? "解除账号手动冻结" : "手动冻结整个账号");
 
             void AddAction(MemberAdminAction action, string name)
             {
@@ -116,8 +117,8 @@ internal sealed partial class CoopWaitRoomControl
         if (_activity is not { } activity || !Current()) return;
         string name = action switch
         {
-            MemberAdminAction.Freeze => "冻结联机资格",
-            MemberAdminAction.Unfreeze => "解除联机冻结",
+            MemberAdminAction.Freeze => "手动冻结整个账号",
+            MemberAdminAction.Unfreeze => "解除账号手动冻结",
             _ => "管理员下线"
         };
         string label = action == MemberAdminAction.Offline || string.IsNullOrWhiteSpace(member.AccountName)
@@ -125,7 +126,7 @@ internal sealed partial class CoopWaitRoomControl
         string details = action switch
         {
             MemberAdminAction.Freeze => $"冻结「{label}」的联机资格？该账号的在线角色会下线，由管理员解冻后才能重新上线。",
-            MemberAdminAction.Unfreeze => $"允许「{label}」重新上线联机？",
+            MemberAdminAction.Unfreeze => $"解除「{label}」的账号手动冻结？各角色的炸车冻结不变。",
             _ => $"让「{label}」的当前在线席位下线？"
         };
         if (!ThemedMessage.Confirm(Window.GetWindow(this), name, details, danger: action != MemberAdminAction.Unfreeze) ||

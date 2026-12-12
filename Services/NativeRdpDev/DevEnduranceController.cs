@@ -9,7 +9,7 @@ internal enum EndurancePhase { Idle, Starting, Running, Stopping, Stopped, Fault
 internal enum EndurancePollKind { NewFrame, TransportPulse, Ended, Waiting }
 internal readonly record struct EndurancePresentation(bool Visible,long LastPainted,bool Coalescing=false,
     bool RequestsRemotePause=false,DevFreshBgiIdle? IdleProof=null,DevCopyMode CopyMode=DevCopyMode.Normal,
-    DevCopyAccounting? Accounting=null,Func<bool>? RemoteModeStillCurrent=null);
+    DevCopyAccounting? Accounting=null,Func<bool>? RemoteModeStillCurrent=null,bool AllowsAbsentBgi=false);
 
 // Optional exact trusted app authority. The currently installed first-party test process
 // DOES NOT implement it; missing evidence or any exception may not authorize suppression.
@@ -63,6 +63,7 @@ internal interface IDevEnduranceSession : IAsyncDisposable
 internal sealed record EndurancePoll(EnduranceAttempt Attempt,EndurancePollKind Kind,EnduranceFrame? Frame=null,
     bool NamedLogin=false,long AcceptedPdus=0,uint Stop=0,DevNativeOutputStatus? Output=null)
 {
+    internal bool GraphicsFailure { get; init; }
     public override string ToString()=>nameof(EndurancePoll);
 }
 

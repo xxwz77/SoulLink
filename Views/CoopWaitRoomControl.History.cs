@@ -274,7 +274,7 @@ internal sealed partial class CoopWaitRoomControl
         title.FontWeight = FontWeights.SemiBold;
         title.FontSize = 15;
         content.Children.Add(title);
-        Guid? responsible = ride is { Outcome: "failed", OutcomeReason: "explicit-player-failure" } &&
+        Guid? responsible = ride is { Outcome: "failed", OutcomeReason: "explicit-player-failure" or "coop-prohibited" } &&
             ride.Members.Any(member => member.Seat == ride.ResponsibleSeat) ? ride.ResponsibleSeat : null;
         string result = ride.Outcome switch { "succeeded" => "成功", "failed" => "炸车", _ => "待核实" };
         string reason = ReasonText(ride.OutcomeReason);
@@ -300,7 +300,7 @@ internal sealed partial class CoopWaitRoomControl
     }
 
     private static bool CanReport(CoopRideHistoryItem ride) =>
-        ride.Outcome != "succeeded" && ride.Members.Any(member => member.IsMine) &&
+        ride.Outcome != "succeeded" && ride.OutcomeReason != "coop-prohibited" && ride.Members.Any(member => member.IsMine) &&
         ride.DepartedAt > DateTimeOffset.UtcNow.AddHours(-24);
 
     private void AddReportControls(StackPanel card, CoopRideHistoryItem ride)
@@ -373,6 +373,7 @@ internal sealed partial class CoopWaitRoomControl
     {
         "group-completed" => "配置组已完成",
         "group-failed" => "配置组执行失败",
+        "coop-prohibited" => "检测到角色禁止联机，本车已结束，报错角色已冻结",
         "host-offline" => "房主离线或中断，本车已取消，小号席位已释放",
         "placeholder-timeout" => "小号占位超时，记为房主炸车",
         "script-failed" => "脚本执行失败",

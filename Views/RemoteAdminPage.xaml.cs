@@ -711,52 +711,50 @@ namespace SoulLink.Views
             await RunWrapOperationAsync("正在安装并重启服务…", () => RdpWrapService.InstallAsync(dir, autoRestart: true));
         }
 
-        private async void BtnApplyRdpPolicy_Click(object sender, RoutedEventArgs e)
-        {
-            if (!Dialogs.Confirm(
-                "把推荐的远程桌面会话主机设置写入本机计算机组策略，包括最多 10 个连接、画面编码、TCP 传输和音频重定向。刷新适用于整台电脑。\n\n" +
-                "此操作无需安排重启 Windows 或远程桌面服务。图形和设备重定向设置请在新建的远程桌面会话中确认。若 WDDM 驱动策略有差异，将保留当前配置，因为切换驱动需要重启 Windows。",
-                "应用推荐远程桌面组策略"))
-                return;
-
-            await RunWrapOperationAsync("正在应用推荐远程桌面组策略…", RdpGroupPolicy.ApplyRecommendedAsync, "RDP");
-        }
-
-        private async Task RunWrapOperationAsync(string progress, Func<Task<(bool ok, string message)>> operation,
-            string? logComponent = null)
-        {
-            SetWrapControlsEnabled(false);
-            Log(progress);
-            WrapStatusText.Text = progress;
-            string? error = null;
-            try
-            {
-                var (ok, message) = await operation();
-                Log((ok ? "✔ " : "✘ ") + message, !ok, logComponent);
-                if (!ok) error = message;
-            }
-            catch (Exception ex)
-            {
-                error = ex.GetBaseException().Message;
-                Log(error, true, logComponent);
-            }
-            finally
+        private Task RunWrapOperationAsync(string progress, Func<Task<(bool ok, string message)>> operation) =>
+            RunRemoteDesktopOperationAsync(progress, operation, message => WrapStatusText.Text = message, (ok, message) =>
             {
                 RefreshWrapStatus();
-                if (error != null)
+                if (!ok)
                 {
                     WrapStatusText.Text = "操作失败";
                     WrapStatusText.Foreground = UiBrush.Get("RoseBrush");
-                    WrapDetail.Text = error;
+                    WrapDetail.Text = message;
                 }
-                SetWrapControlsEnabled(true);
+            });
+
+        private async Task RunRemoteDesktopOperationAsync(string progress, Func<Task<(bool ok, string message)>> operation,
+            Action<string> showProgress, Action<bool, string> showResult, string? logComponent = null)
+        {
+            SetRemoteDesktopOperationControlsEnabled(false);
+            try
+            {
+                Log(progress);
+                showProgress(progress);
+                (bool ok, string message) result;
+                try
+                {
+                    result = await operation();
+                    Log((result.ok ? "✔ " : "✘ ") + result.message, !result.ok, logComponent);
+                }
+                catch (Exception ex)
+                {
+                    result = (false, ex.GetBaseException().Message);
+                    Log(result.message, true, logComponent);
+                }
+                showResult(result.ok, result.message);
+            }
+            finally
+            {
+                SetRemoteDesktopOperationControlsEnabled(true);
             }
         }
 
-        private void SetWrapControlsEnabled(bool enabled)
+        private void SetRemoteDesktopOperationControlsEnabled(bool enabled)
         {
-            BtnInstallWrap.IsEnabled = BtnRestoreWrap.IsEnabled = BtnBrowseWrap.IsEnabled =
-                BtnApplyRdpPolicy.IsEnabled = WrapDirBox.IsEnabled = enabled;
+            _rdpOperationRunning = !enabled;
+            BtnInstallWrap.IsEnabled = BtnRestoreWrap.IsEnabled = BtnBrowseWrap.IsEnabled = WrapDirBox.IsEnabled = enabled;
+            UpdateRdpPolicyEditor();
         }
 
         private async void BtnRestoreWrap_Click(object sender, RoutedEventArgs e)

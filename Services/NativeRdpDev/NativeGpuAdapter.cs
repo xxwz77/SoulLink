@@ -61,13 +61,14 @@ internal readonly record struct NativeGpuAdapter(string Name,uint Low,int High,s
             return FindSingle(found.Where(adapter=>adapter.Low==exact.Low && adapter.High==exact.High));
         if(choice.SavedDevice is {} saved)
         {
-            if(FindSingle(found.Where(adapter=>adapter.SettingKey==saved)) is {} live)return live;
             int end=saved.IndexOf(':');
             string hardware=end>=0?saved[..end]:saved;
             found=found.Where(adapter=>adapter.HardwareId==hardware).ToArray();
+            // A saved logical node may still exist on a headless session.
+            // Prefer the desktop node of the same proven physical adapter.
             if(found.Length>1 && found.All(adapter=>adapter.SinglePciDevice))
-                return FindSingle(found.Where(adapter=>adapter.HasOutput)) ??
-                    found.OrderBy(adapter=>adapter.High).ThenBy(adapter=>adapter.Low).First();
+                return PreferredNode(found);
+            if(FindSingle(found.Where(adapter=>adapter.SettingKey==saved)) is {} live)return live;
             if(found is [var sameHardware])return sameHardware;
             return null;
         }
@@ -81,7 +82,8 @@ internal readonly record struct NativeGpuAdapter(string Name,uint Low,int High,s
 
     private static NativeGpuAdapter? ResolveAutomatic(IReadOnlyList<NativeGpuAdapter> available)
     {
-        var attached=available.Where(adapter=>adapter.HasOutput).DistinctBy(adapter=>adapter.PhysicalKey).ToArray();
+        available=PhysicalDevices(available);
+        var attached=available.Where(adapter=>adapter.HasOutput).ToArray();
         if(attached is [var display])return display;
         if(attached.Length==0)
             return FindSingle(available.Where(adapter=>!adapter.Intel)) ?? FindSingle(available.Where(adapter=>adapter.Intel));
@@ -132,22 +134,33 @@ internal readonly record struct NativeGpuAdapter(string Name,uint Low,int High,s
                 found.Add(new(adapter.Description.Trim(),unchecked((uint)luid.LowPart),luid.HighPart,hardware,intel,hasOutput));
             }
         }
-        var duplicateIntel=found.Where(adapter=>adapter.Intel).GroupBy(adapter=>adapter.HardwareId)
-            .Where(group=>group.Skip(1).Any()).Select(group=>group.Key).ToArray();
-        if(duplicateIntel.Length==0)return found;
-
-        string[] pci=PresentPciDevices();
-        for(int i=0;i<found.Count;i++)
-        {
-            var adapter=found[i];
-            if(!duplicateIntel.Contains(adapter.HardwareId,StringComparer.Ordinal))continue;
-            var fields=adapter.HardwareId.Split('-');
-            string prefix=$"PCI\\VEN_{fields[0]}&DEV_{fields[1][4..]}&SUBSYS_{fields[2]}&REV_{fields[3][6..]}\\";
-            if(pci.Where(id=>id.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)).Take(2).Count()==1)
-                found[i]=adapter with{SinglePciDevice=true};
-        }
-        return found;
+        if(found.Select(adapter=>adapter.HardwareId).Distinct().Count()==found.Count)return found;
+        return IdentifyAliases(found,PresentPciDevices());
     }
+
+    // DXGI can return several session LUIDs for one PCI display adapter.
+    // Neither a matching model name nor a matching hardware ID proves ownership.
+    internal static NativeGpuAdapter[] IdentifyAliases(IReadOnlyList<NativeGpuAdapter> nodes,string[] present)
+    {
+        var aliases=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach(var group in nodes.GroupBy(node=>node.HardwareId).Where(group=>group.Skip(1).Any()))
+        {
+            var fields=group.Key.Split('-');
+            if(fields.Length!=4 || fields[0].Length!=4 || fields[1].Length!=8 ||
+                fields[2].Length!=8 || fields[3].Length!=8)continue;
+            string prefix=$"PCI\\VEN_{fields[0]}&DEV_{fields[1][4..]}&SUBSYS_{fields[2]}&REV_{fields[3][6..]}\\";
+            if(present.Where(id=>id.StartsWith(prefix,StringComparison.OrdinalIgnoreCase))
+                .Distinct(StringComparer.OrdinalIgnoreCase).Take(2).Count()==1)
+                aliases.Add(group.Key);
+        }
+        return nodes.Select(node=>node with {SinglePciDevice=aliases.Contains(node.HardwareId)}).ToArray();
+    }
+
+    private static NativeGpuAdapter PreferredNode(IEnumerable<NativeGpuAdapter> nodes) =>
+        nodes.OrderByDescending(node=>node.HasOutput).ThenBy(node=>node.High).ThenBy(node=>node.Low).First();
+
+    internal static NativeGpuAdapter[] PhysicalDevices(IReadOnlyList<NativeGpuAdapter> nodes) =>
+        nodes.GroupBy(node=>node.PhysicalKey).Select(group=>PreferredNode(group)).ToArray();
 
     private static string[] PresentPciDevices()
     {

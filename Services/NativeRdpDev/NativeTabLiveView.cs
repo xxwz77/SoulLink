@@ -50,7 +50,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     private readonly Func<Task<NativeAuthorizationResult>>? _prepareManual;
     private readonly Action? _presentationChanged;
     private readonly Action? _pictureChanged;
-    private (NativeTabState State,long Gen,bool Ready,bool Logoff,SameStreamSessionHint? Mask)? _pictureReported;
+    private (NativeTabState State,long Gen,bool Ready,bool Logoff,SameStreamSessionHint? Mask,uint Codecs)? _pictureReported;
     private (DevGraphicsMode Requested,DevActualGraphicsMode Effective,NativeTabFreezeState Freeze,bool RemoteSupported,
         DevNativeOutputState? RemoteOutput,bool SupportsLocalModes,bool ShowDetails,RdpAutoBgiStatus AutoBgi,
         bool AutoRemotePauseRequested,bool AutoTransportMaskPreferred,bool AutoPauseTargetUnavailable)? _presentationReported;
@@ -381,7 +381,16 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         if (ready)
             _initialPictureMode.Begin(s.Generation,s.Attempt,_initialPictureSetting?.Invoke()??Models.RdpRenderMode.Normal);
         var owner = ready ? GetLogoffOwner() : null;
-        var reported=(s.State,s.Generation,ready,owner!=null,owner?.Wire);
+        uint codecs=0;
+#if NATIVE_A3_RETAINED_GPU
+        if(ready)codecs=_view.Content switch
+        {
+            NativeGpuTabViewport hardware=>hardware.CodecMask,
+            NativeRdpFrameViewport software=>software.CodecMask,
+            _=>0u
+        };
+#endif
+        var reported=(s.State,s.Generation,ready,owner!=null,owner?.Wire,codecs);
         if(_pictureReported!=reported)
         {
             _pictureReported=reported;
@@ -431,12 +440,14 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         if (ready && gpu != null)
             overviewState = ObserveGpuPictureRecovery(s, gpu) ?? overviewState;
 #endif
+        string? label = presentation is { } shown && shown.OverviewState == overviewState ? shown.DisplayLabel : null;
         if (!ready)
             _overviewPicture = null;
         else if (_overviewPicture is not { } picture || picture.Generation != s.Generation ||
-            picture.Attempt != s.Attempt || picture.Snapshot.State != overviewState)
+            picture.Attempt != s.Attempt || picture.Snapshot.State != overviewState ||
+            picture.Snapshot.PresentationLabel != label)
         {
-            _overviewPicture = new(s.Generation, s.Attempt, new(overviewState));
+            _overviewPicture = new(s.Generation, s.Attempt, new(overviewState) { PresentationLabel = label });
             if (owner is { } exactOwner && presentation is { } graphics)
                 ApplicationLog.Write("RDP",
                     $"画面状态 · {overviewState} · 模式 {graphics.Requested} · 传输 {graphics.RemoteOutput?.ToString() ?? "未提供"}",
@@ -467,7 +478,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
             if (presentation is { AutoPauseTargetUnavailable: true } &&
                 _presentationReported is not { AutoPauseTargetUnavailable: true } &&
                 owner is { } login)
-                ApplicationLog.Write("RDP", "未取得可核验的 BetterGI 实例，保持本地停绘，未请求远端停传。",
+                ApplicationLog.Write("RDP", "无法确认 BetterGI 空闲或已退出，保持本地停绘，未请求远端停传。",
                     login.Peer.Approval.Target.Profile);
             _presentationReported=signature;
             _presentationChanged?.Invoke();
@@ -512,8 +523,8 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
                 NativeTabState.SavedCredentialUnavailable => "未找到此账号的保存凭据。",
                 NativeTabState.AuthenticationRejected => "保存凭据未通过，未重复尝试。",
                 NativeTabState.GraphicsDiagnosticComplete => "图形诊断已结束。重新连接可恢复普通画面。",
-                NativeTabState.GraphicsCandidateUnavailable => "GPU 画面无法继续。重新连接可恢复普通画面。",
                 _ when s.ReconnectRefusal is { } refusal => refusal,
+                NativeTabState.GraphicsCandidateUnavailable => "当前连接没有可用的图形模式。",
                 NativeTabState.PictureRecoveryStopped => "未能确认新画面，自动恢复已停止。可手动重连当前画面。",
                 NativeTabState.SizeMismatch => "未确认远端画面尺寸与账号设置一致，未显示画面。",
                 NativeTabState.AccountBusy => "此账号上一条连接尚未关闭。",
@@ -573,7 +584,11 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     private string ConnectedGraphicsDescription()
     {
 #if NATIVE_A3_RETAINED_GPU
-        if(_view.Content is NativeGpuTabViewport gpu)return $"GPU 画面 · {gpu.AdapterName} · {gpu.ActiveCodecs}";
+        var policy=SoulLinkRdpModule.Active as Plugins.ISoulLinkRdpDevicePolicy;
+        if(_view.Content is NativeGpuTabViewport gpu)
+            return policy?.DescribeGraphics(gpu.AdapterName,gpu.CodecMask) ?? $"GPU 画面 · {gpu.AdapterName} · {gpu.ActiveCodecs}";
+        if(_view.Content is NativeRdpFrameViewport { IsCpuGfx:true } cpu && policy!=null && cpu.CodecMask!=0)
+            return policy.DescribeGraphics(null,cpu.CodecMask);
 #endif
         if(_view.Content is NativeRdpFrameViewport { IsCpuGfx:true })return "CPU · GFX 软件解码";
         return IsReadOnlyGfx?"CPU · GFX 软件解码（诊断）":"CPU · 兼容位图";
@@ -796,11 +811,10 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
 #endif
         bool eligibleForTransportMask = ReadRendererPresentation()?.RemotePauseSupported == true &&
             RdpAutoBgiIdle.MayRequestRemotePause(keep, bgi, maskSettled: true);
-        // An absent BetterGI process may be idle for local display purposes. Remote
-        // suppression still needs fresh replies from an exact running instance.
+        // The transport checks fresh, same-login process absence or an exact idle reply.
         _autoPauseTargetUnavailable = eligibleForTransportMask && (_autoBgiOwner is not { } exact ||
-            BgiRuntimeStatus.RemotePauseTarget(exact.Peer.Approval.Target.AccountId,
-                exact.Peer.Approval.Target.Profile, exact.Windows.Id) == null);
+            BgiRuntimeStatus.ReadRemotePauseCandidate(exact.Peer.Approval.Target.AccountId,
+                exact.Peer.Approval.Target.Profile, exact.Windows, allowAbsent:true) == null);
         _autoTransportMaskPreferred = eligibleForTransportMask && !_autoPauseTargetUnavailable;
         var transportStyle=_autoTransportMaskPreferred ? _autoMaskStyle?.Invoke(false) : null;
         bool maskSettled=transportStyle is {} desired

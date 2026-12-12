@@ -20,6 +20,7 @@ internal sealed partial class CoopPresenceAccess
 {
     private readonly ConcurrentDictionary<string, CoopPresenceRide> _localHosts = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Guid, HostRuntimeObservation> _hostRuntime = new();
+    private readonly Dictionary<Guid, Task> _prohibitionWork = [];
 
     private sealed class HostRuntimeObservation(Guid execution)
     {
@@ -27,6 +28,52 @@ internal sealed partial class CoopPresenceAccess
         internal bool Started;
         internal BgiRuntimeStatus.Target? Target;
         internal CoopHostIdleWindow Idle { get; } = new();
+    }
+
+    private void OnLiveCoopProhibitionRecorded(string recordAccount)
+    {
+        var local = AccountScope.Accounts().Where(account => AccountScope.UsesLocalDelivery(account) &&
+            string.Equals(LanAgentLogs.RecordAccountFor(account), recordAccount, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        if (local.Length != 1) return;
+        foreach (var seat in AuthorizedSeats())
+        {
+            var selection = seat.Selection;
+            if (ReadSlot(selection) is not { Canceled: false, PresenceRide: { DispatchedAt: not null } ride } ||
+                ride.LocalAccountId != local[0].Id) continue;
+            lock (_gate)
+            {
+                if (_heartbeatStopped || _rideRulesSuspended || !ClientAccessAllowed ||
+                    _prohibitionWork.TryGetValue(selection.Seat, out var pending) && !pending.IsCompleted) continue;
+                _prohibitionWork[selection.Seat] = Task.Run(() => ReportLiveRoleProhibitionAsync(selection, ride, _heartbeatLife.Token));
+            }
+        }
+    }
+
+    private async Task ReportLiveRoleProhibitionAsync(CoopSelection selection, CoopPresenceRide ride, CancellationToken ct)
+    {
+        try
+        {
+            if (Find(selection) is not { } profile || CurrentOwnerHistoryScope() is not { } scope) return;
+            bool Current() => !ct.IsCancellationRequested && IsAuthorized(selection) && Find(selection) == profile &&
+                ReadLease(selection)?.LeaseId == ride.Lease && CurrentOwnerHistoryScope() == scope;
+            var observation = new NativeSeatObservation(this, selection, profile, ride, Current);
+            if ((await observation.ReadEvidenceAsync(ct).ConfigureAwait(false)).Prohibition is { } prohibition)
+                await observation.ReportProhibitionAsync(prohibition.Sequence, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception error) when (error is HttpRequestException or IOException or JsonException or CryptographicException or
+            InvalidOperationException or UnauthorizedAccessException or OperationCanceledException)
+        {
+            ApplicationLog.Write("app", $"feature=coop_presence ride={ride.Ride:N} phase=role_prohibition_report error={error.GetType().Name}");
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _prohibitionWork.Remove(selection.Seat);
+                QueueAssignmentWork(selection);
+            }
+        }
     }
 
     private void OnHostRuntimeChanged(LocalAccountState state)
@@ -130,16 +177,31 @@ internal sealed partial class CoopPresenceAccess
         private bool IsCurrent() => current() && access.Host.GameSeats.ReadPresenceRide(selection)?.Execution == ride.Execution &&
             access.ReadSlot(selection)?.GuestRelease?.AttemptId != ride.Ride;
 
+        internal async Task<BgiCoopSeatEvidence> ReadEvidenceAsync(CancellationToken ct)
+        {
+            if (!IsCurrent() || ride.DispatchedAt is not { } dispatched || ride.HostUid is not { } hostUid ||
+                access._clock.GetUtcNow() - dispatched >= TimeSpan.FromHours(3)) return default;
+            var accounts = AccountScope.Accounts().Where(AccountScope.UsesLocalDelivery).ToArray();
+            var account = accounts.SingleOrDefault(a => a.Id == ride.LocalAccountId);
+            if (account == null) return default;
+            string recordAccount = LanAgentLogs.RecordAccountFor(account);
+            var until = access._clock.GetUtcNow().AddSeconds(2);
+            if (until > dispatched.AddHours(3)) until = dispatched.AddHours(3);
+            return await RunRecordStore.ReadNativeCoopSeatAsync(recordAccount,
+                ride.GroupName, hostUid, dispatched, until, ct).ConfigureAwait(false);
+        }
+
         public async Task<BgiCoopSeatEvidence> ReadAsync(CancellationToken ct)
         {
             if (!IsCurrent() || ride.DispatchedAt is not { } dispatched || ride.HostUid is not { } hostUid ||
                 access._clock.GetUtcNow() - dispatched >= TimeSpan.FromHours(3)) return default;
             if (_evidence is { } cached) return cached;
-            var account = AccountScope.Accounts().SingleOrDefault(a => a.Id == ride.LocalAccountId && AccountScope.UsesLocalDelivery(a));
-            if (account == null) return default;
-            string recordAccount = LanAgentLogs.RecordAccountFor(account);
-            var evidence = await RunRecordStore.ReadNativeCoopSeatAsync(recordAccount,
-                ride.GroupName, hostUid, dispatched, dispatched.AddHours(3), ct).ConfigureAwait(false);
+            var evidence = await ReadEvidenceAsync(ct).ConfigureAwait(false);
+            if (evidence.Prohibition != null)
+            {
+                _evidence = evidence;
+                return evidence;
+            }
             _rosterCanceled = IsHost && evidence.RosterCanceled;
             _hostFailure = IsHost ? evidence.HostFailure : BgiCoopHostFailure.None;
             if (IsHost && !evidence.HostReturned)
@@ -149,6 +211,9 @@ internal sealed partial class CoopPresenceAccess
                         .ConfigureAwait(false);
                 if (!evidence.RosterCanceled && (evidence.GroupEnded || _runtimeEnded != null))
                 {
+                    var account = AccountScope.Accounts().SingleOrDefault(a => a.Id == ride.LocalAccountId && AccountScope.UsesLocalDelivery(a));
+                    if (account == null) return default;
+                    string recordAccount = LanAgentLogs.RecordAccountFor(account);
                     var outcome = await RunRecordStore.ReadCoopOutcomeAsync(recordAccount, ride.Ride, ride.Execution, hostUid,
                         dispatched, dispatched.AddHours(3), ct).ConfigureAwait(false);
                     if (outcome?.Result.Outcome == "succeeded")
@@ -166,8 +231,32 @@ internal sealed partial class CoopPresenceAccess
             return evidence;
         }
 
+        internal async Task ReportProhibitionAsync(long sequence, CancellationToken ct)
+        {
+            bool Current() => !ct.IsCancellationRequested && IsCurrent() &&
+                access.ReadVerifiedRideFailure(selection, ride) == null;
+            if (!Current() || !access.ReadRideMembers(selection, ride).Any(member => member.Seat == selection.Seat &&
+                member.Uid == profile.Uid && member.Host == IsHost)) return;
+            var accounts = AccountScope.Accounts().Where(AccountScope.UsesLocalDelivery).ToArray();
+            if (accounts.SingleOrDefault(account => account.Id == ride.LocalAccountId) is not { } account) return;
+            string recordAccount = LanAgentLogs.RecordAccountFor(account);
+            if (accounts.Count(candidate => string.Equals(LanAgentLogs.RecordAccountFor(candidate), recordAccount,
+                StringComparison.OrdinalIgnoreCase)) != 1 || !access.QueueRoleProhibition(selection, profile, ride, sequence, Current)) return;
+            await access.ReportPendingRideOutcomeAsync(selection, profile, ride.Ride, ride.Execution, ride.Lease,
+                structuredOutcome: null, ct).ConfigureAwait(false);
+        }
+
         public async Task<bool> ReportAsync(string observation, int? position, CancellationToken ct)
         {
+            if (access.ReadVerifiedRideFailure(selection, ride) != null) return false;
+            var roleFailure = _evidence?.Prohibition;
+            if (roleFailure == null && observation == "host-stopped")
+                roleFailure = (await ReadEvidenceAsync(ct).ConfigureAwait(false)).Prohibition;
+            if (roleFailure is { } prohibition)
+            {
+                await ReportProhibitionAsync(prohibition.Sequence, ct).ConfigureAwait(false);
+                return false;
+            }
             if (_rosterCanceled && observation == "host-stopped")
             {
                 await CancelRosterAsync(ct).ConfigureAwait(false);
@@ -192,7 +281,7 @@ internal sealed partial class CoopPresenceAccess
             }
             var receipt = await SendObservationAsync(observation, position, ct).ConfigureAwait(false);
             if (receipt != null && stopped)
-                await FinishHostInterruptionAsync(ct).ConfigureAwait(false);
+                await FinishHostInterruptionAsync(explicitFailure, ct).ConfigureAwait(false);
             if (receipt != null && queuedFailure)
             {
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -213,7 +302,7 @@ internal sealed partial class CoopPresenceAccess
             return _mayClose;
         }
 
-        private async Task FinishHostInterruptionAsync(CancellationToken ct)
+        private async Task FinishHostInterruptionAsync(bool queuedFailure, CancellationToken ct)
         {
             var gate = access.RoleGate(selection);
             await gate.WaitAsync(ct).ConfigureAwait(false);
@@ -226,7 +315,7 @@ internal sealed partial class CoopPresenceAccess
                     access.ReadSlot(selection) is { Canceled: false, Online: { } latest, PresenceRide: { } currentRide } &&
                     currentRide.Execution == ride.Execution && latest.CommandId == online.CommandId && latest.Lease == ride.Lease;
                 if (!SameCommand()) return;
-                access.RecordMainRoleManualStop(profile);
+                if (!queuedFailure) access.RecordMainRoleManualStop(profile);
                 var reconciled = await access.Host.ReconcileOnlineAsync(selection, online.CommandId, SameCommand, ct)
                     .ConfigureAwait(false);
                 CoopModuleActivity.Write(ride.LocalAccountId, selection.Seat, "房主中断，已释放小号",

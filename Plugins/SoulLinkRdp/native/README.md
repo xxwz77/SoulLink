@@ -1,5 +1,11 @@
 # SoulLink RDP 软件 GFX 原生补丁
 
+## 1.0.10 图形协商与兼容解码
+
+在 1.0.8 GFX 源码副本应用 `cpu-auto-graphics.patch`（含 GPU、CPU、图形依赖及回归测试）。应用前将补丁涉及的已有源文件统一为 LF。使用 `git -c core.autocrlf=false apply --check` 核验后应用，沿用下文的工具链和隔离输出目录。执行 `cargo build --lib --locked --offline --release --target x86_64-pc-windows-gnullvm --features a3-gpu-tab` 和 `cargo test --lib --tests --locked --offline --release --target x86_64-pc-windows-gnullvm --features a3-gpu-tab -- --test-threads=1`。只替换模块包内的 `soullink_official_login_a3_gpu.dll`，保留 1.0.8 位图及输入唤醒组件。
+
+GFX 首帧需要同一连接上的登录身份和该代次有效画面。GPU 编码掩码低三位仍代表 AVC，另用 `0x08`、`0x10`、`0x20` 表示 Progressive、ClearCodec 和未压缩图块。GPU 路径中，CPU 解码的图块只上传到当前 D3D 设备。可选导出 `sl_native_retained_gfx_codecs_v1` 在 CPU GFX 的有效画面上读取当前代次已提交的编码，位定义沿用 GPU 并增加 `0x40`（Planar）。旧组件缺少该导出时保留通用的 CPU GFX 标签。切换图形模式需要原连接完全释放，并再次核验同一 Windows 登录、对端及授权。原生码 `0x311` 表示缺少图形通道，`0x312` 表示已确认登录但首帧预算耗尽，`0x314` 表示登录确认后的图形处理失败。`0x313` 和 `0x315` 不触发图形重试。
+
 ## 1.0.8 NLA 初始协商兼容
 
 在 1.0.7 的 CPU、输入唤醒与 GFX 原生源码上各应用一次 `nla-compatibility.patch`。先将 `src/lib.rs` 与 `src/windows_abi.rs` 的换行统一为 LF，使用 `git apply --check` 检查补丁，再按下文的独立输出目录与参数重建三个 DLL。GFX 继续使用 `a3-gpu-tab`。

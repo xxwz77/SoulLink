@@ -6,17 +6,24 @@ namespace SoulLink.Services;
 
 internal enum BgiCoopHostFailure { None, Script, Group }
 
+internal readonly record struct BgiCoopProhibition(long Sequence, string RawText);
+internal readonly record struct BgiCoopSeatLogLine(long Time, string Source, string Text, long ProhibitionSequence = 0);
+
 internal readonly record struct BgiCoopSeatEvidence(int GuestPosition, bool GuestRouteFinished, bool GuestReturned,
     bool HostAllPositioned, bool HostReturned, long GroupStartedAtMs, bool GuestHolding = false, bool GroupEnded = false,
     int ConfirmedHostKicks = 0, bool GuestApplying = false)
 {
     internal bool RosterCanceled { get; init; }
     internal BgiCoopHostFailure HostFailure { get; init; }
+    internal BgiCoopProhibition? Prohibition { get; init; }
 }
 
 internal static partial class BgiLogParser
 {
     internal const string NativeCoopAnchor = "coop_native_seat_v1";
+    internal const string CoopProhibitionAnchor = "coop_prohibition_v1";
+    internal const string CoopProhibitionErrorKind = "coop_prohibited";
+    private const string CoopProhibitionMessage = "角色当前处于禁止联机状态，禁止上线";
     private const string CoopScript = "\"AAA狗粮联机团购\"";
     private const string ScriptStart = "→ 开始执行JS脚本:";
     private const string ScriptEnd = "→ 脚本执行结束:";
@@ -39,6 +46,18 @@ internal static partial class BgiLogParser
 
     private static bool IsGuestHolding(string text) => text == EnergySavingBook || EnergySavingCoop.IsMatch(text);
 
+    internal static bool IsCoopProhibition(string message) => message.AsSpan().Trim().SequenceEqual(CoopProhibitionMessage);
+
+    internal static bool IsCoopProhibitionException(string message)
+    {
+        const string prefix = "执行脚本时发生异常";
+        ReadOnlySpan<char> body = message.AsSpan().Trim();
+        if (!body.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        body = body[prefix.Length..].Trim(" :：\"“”");
+        if (body.StartsWith("Error:", StringComparison.Ordinal)) body = body["Error:".Length..].Trim();
+        return body.SequenceEqual(CoopProhibitionMessage);
+    }
+
     private static bool IsCoopStop(string text) => IsStopHotkey(text) || TeaBagSuspend.IsMatch(text) ||
         text.TrimEnd('。', '.') is "已停止运行" or "已结束运行" or "任务已停止" or "已停止当前任务";
 
@@ -52,7 +71,7 @@ internal static partial class BgiLogParser
     {
         string text = Body(line);
         return StrictCancellation(text) || TryGroupEvent(text, 0, out _) || text.StartsWith(ScriptStart, StringComparison.Ordinal)
-            || text.StartsWith(ScriptEnd, StringComparison.Ordinal) || text is HostStart or GuestSearch or Solo
+            || text.StartsWith(ScriptEnd, StringComparison.Ordinal) || text is CoopProhibitionMessage or HostStart or GuestSearch or Solo
                 or ExplicitReturn or AllReady or "当前联机世界玩家总数（含自己）：4"
             || text.StartsWith("程序版本", StringComparison.Ordinal) || IsCoopStop(text)
             || text.StartsWith("执行脚本时发生异常", StringComparison.Ordinal)
@@ -63,7 +82,7 @@ internal static partial class BgiLogParser
 
     // A historical close receipt does not carry the host UID. Recover it only inside the same
     // dispatch and replay the native guest state machine up to positioning, before the stop hotkey.
-    internal static bool WasPositionedGuest(List<(long Time, string Source, string Text)> lines,
+    internal static bool WasPositionedGuest(List<BgiCoopSeatLogLine> lines,
         long dispatched, string group, long started)
     {
         string? target = null;
@@ -81,6 +100,11 @@ internal static partial class BgiLogParser
 
     internal static BgiCoopSeatEvidence ReadNativeCoopSeat(
         IEnumerable<(long Time, string Source, string Text)> lines, long dispatched, string group, string hostUid)
+        => ReadNativeCoopSeat(System.Linq.Enumerable.Select(lines, line => new BgiCoopSeatLogLine(line.Time, line.Source, line.Text)),
+            dispatched, group, hostUid);
+
+    internal static BgiCoopSeatEvidence ReadNativeCoopSeat(
+        IEnumerable<BgiCoopSeatLogLine> lines, long dispatched, string group, string hostUid)
     {
         const long dispatchWindowMs = 120_000;
         string? source = null;
@@ -91,6 +115,7 @@ internal static partial class BgiLogParser
         long groupStartedAt = 0;
         foreach (var line in lines)
         {
+            if (line.Time < dispatched) continue;
             string text = Body(line.Text);
             if (TryGroupEvent(text, 0, out var evt))
             {
@@ -128,6 +153,9 @@ internal static partial class BgiLogParser
                 continue;
             }
             if (!active) continue;
+            if (line.ProhibitionSequence > 0 && IsCoopProhibition(text))
+                return new(0, false, false, false, false, groupStartedAt, GroupEnded: true)
+                { Prohibition = new(line.ProhibitionSequence, line.Text) };
             if (text.StartsWith("执行脚本时发生异常", StringComparison.Ordinal))
                 return new(0, false, false, false, false, groupStartedAt, GroupEnded: true)
                 { HostFailure = host && !canceled && !CancellationException.IsMatch(text)

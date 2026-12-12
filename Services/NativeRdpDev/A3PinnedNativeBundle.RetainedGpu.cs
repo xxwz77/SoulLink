@@ -11,13 +11,6 @@ internal sealed partial class A3PinnedNativeBundle
     private const string A3GpuDll = "soullink_official_login_a3_gpu.dll";
     internal static bool HasStagedGpu(string root)=>System.IO.File.Exists(System.IO.Path.Combine(root,A3GpuDll));
     internal const string A3GpuHash = "3A6B68EB914E4D372A0E4F7BDCAECD166CBC9B54AC452579CF88BDD4CA81AB58";
-    internal const string A3GpuV7Hash = "6ECC40112EBBF14A67484A02EE3F03AD98C854A1623CD2D921D153EA7D70E131";
-    internal const string A3GpuV6Hash = "6B7A61E9A1DA515E3ADAC7A320BCE270AB1A52B605E431FF617A62E246ED751D";
-    internal const string A3GpuV5Hash = "02D16A9BDCC402CFA2F8006CA5E58475B77A80C12517F73C3CEA9A7FFEAC003A";
-    internal const string A3GpuV4Hash = "55A957B42AD33A9136B3B0686ADF4EAF39C9A9094B7420D12DF4836F248DB0FA";
-    internal const string A3GpuV3Hash = "0F03391776CCD36689F4D0B5AB05C86E852EEDF8FC01D54B280509339D6A183D";
-    internal const string A3GpuV2Hash = "9912F590DFB5ACF146CF35B528817D9E593FB9210A353E1323BA5C84871C6915";
-    internal const string A3GpuV1Hash = "AC7C5B814F958F9AB004A5939FA6AAFE1B5F5442817957D6EB90221FD2861C44";
     private const string A3GpuStart = "sl_native_login_local_a3_gpu_gfx_v1";
     private const string A2GpuStart = "sl_native_login_local_a2_gpu_gfx_v1";
     private const string A3GpuStatus = "sl_native_a3_gpu_gfx_status_v1";
@@ -60,17 +53,26 @@ internal sealed partial class A3PinnedNativeBundle
         public ulong Generation, Floor, Published;
     }
 
-    private bool _integratedGraphics;
-
     internal static A3PinnedNativeBundle? OpenCpuGfx(string root, EnduranceSlot slot)
     {
         var bundle = OpenRetainedGpu(root, slot);
         if (bundle == null) return null;
-        if (bundle._integratedGraphics && bundle.TryLoadWindowsSessionHint() != null &&
+        if (bundle.TryLoadWindowsSessionHint() != null &&
             bundle.Has(slot==EnduranceSlot.A2 ? "sl_native_login_local_a2_retained_gfx_v1" : "sl_native_login_local_a3_retained_gfx_v1"))
             return bundle;
         bundle.Dispose();
         return null;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate uint ReadCpuCodecs(nint session);
+
+    internal Func<uint>? BindCpuCodecs(nint session)
+    {
+        const string export = "sl_native_retained_gfx_codecs_v1";
+        if (!Has(export)) return null;
+        var read = Get<ReadCpuCodecs>(export);
+        return () => read(session);
     }
 
     internal Func<GpuManualReadout> BindCpuGfxProof(nint session)

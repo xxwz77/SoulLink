@@ -8,6 +8,9 @@ internal static class RdpViewStatus
 {
     internal sealed record Snapshot(string State, double? Fps = null, int? ReducedFps = null)
     {
+        internal string? PresentationLabel { get; init; }
+        internal string DesktopLabel => PresentationLabel ?? Label;
+
         internal string Label
         {
             get

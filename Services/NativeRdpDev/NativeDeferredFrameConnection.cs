@@ -76,6 +76,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
             _copySample==null?null:_copySample.CheckPixels){WriteMappedPixels=WriteMappedBitmap};
         void ObserveCommitted(long revision,int width,int height,int stride,ReadOnlySpan<byte> pixels)
         {
+            if(cpuGfx && native is DevSustainSession session)_viewport.CodecMask=session.CodecMask;
             _visualTiming?.Committed(revision,width,height,stride,pixels);
             _viewport.RemoteMaskFrame.ObserveCommitted(width,height,stride,pixels);
         }
@@ -256,6 +257,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
                     ApplicationLog.Write("rdp-native-startup",
                         $"画面接收结束 · {(_readOnlyGfx || _viewport.IsCpuGfx ? "CPU GFX" : "CPU 位图")}，{(plan.Visible ? "显示中" : "未渲染")}。"
                         + $"attempt={_native.Attempt.Id:N} stage=poll-ended native=0x{next.Stop:X} pdus={next.AcceptedPdus}");
+                    if (next.GraphicsFailure) return NativeTabDisconnect.GraphicsUnavailable;
                     return next.Stop is 6
 #if NATIVE_RDP_CONNECTION_WORKER
                         or NativeRdpWorkerBitmap.WorkerPollFailed

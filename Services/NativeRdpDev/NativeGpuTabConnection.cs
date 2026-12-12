@@ -232,7 +232,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
             var outputControl = pollOutput != null ? new DevNativeOutputControl(outputAttempt, TimeProvider.System) : null;
             NativeTabLogoffCommand.Owner? idleOwner = null;
             NativeBgiRemoteIdle? remoteIdle = null;
-            (long Intent,long Clip)? lastIntent = null;
+            (long Intent,long Clip,bool AllowsAbsentBgi)? lastIntent = null;
             Func<bool>? currentIntent = null;
             DevNativeOutputState? reportedOutput = null;
             manual = login.Manual;
@@ -244,7 +244,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
             }
             stage = "first-poll";
             bool reduced = false;
-            uint decodedUnits = 0;
+                uint decodedUnits = 0, frameId = 0;
             long nextMaskFrameSample = 0, nextHealthSample = 0;
             long completedRepaint = 0, nextRepaint = 0;
             while (!_token.IsCancellationRequested)
@@ -301,7 +301,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                     }
                     var wire = currentIntent?.Invoke()==true ? readWindows?.Invoke() : null;
                     var planOutput = new EndurancePresentation(visible,0,RequestsRemotePause:wire!=null,
-                        RemoteModeStillCurrent:currentIntent);
+                        RemoteModeStillCurrent:currentIntent,AllowsAbsentBgi:intent?.AllowsAbsentBgi==true);
                     var idle=remoteIdle?.Observe(planOutput,wire,_token);
                     bool suppress=outputControl.ChooseIntent(wire!=null && currentIntent?.Invoke()==true,idle,generation!=0)
                         == DevNativeOutputControl.RequestSuppress;
@@ -355,7 +355,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                     if (reportedOutput!=output.State)
                     {
                         reportedOutput=output.State;
-                        Log($"stage=remote-output state={output.State} capability={output.Capabilities} commands={output.Commands} avc_frames={output.BitmapUpdates}");
+                        Log($"stage=remote-output state={output.State} capability={output.Capabilities} commands={output.Commands} picture_frames={output.BitmapUpdates}");
                     }
                 }
                 if (!_token.IsCancellationRequested && repaintRetained != null && _viewport is { } repaintView &&
@@ -385,8 +385,10 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                     }
                     sequence = poll.PublishedSequence;
                     _viewport?.ObserveCodecs(status.CodecMask);
-                    bool newDecodedContent = status.Generation != generation || status.DecodedUnits > decodedUnits;
+                    bool newDecodedContent = status.Generation != generation || status.DecodedUnits > decodedUnits ||
+                        (status.CodecMask & 0x38) != 0 && frameId != status.LastFrameId;
                     decodedUnits = status.DecodedUnits;
+                    frameId = status.LastFrameId;
                     bool restored = false;
                     if (_viewport is { } shown && shown.PresentationStamp == stamp && shown.RemoteOutput?.MayBeSuppressing != true)
                     {
@@ -543,7 +545,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
         ValidNamedScope(poll) &&
         status.Abi == 1 && status.Offer == offer && status.Reason == 0 && unchecked((int)status.Hresult) >= 0 && status.Presented != 0 &&
         status.PresentSequence == poll.PublishedSequence && status.PresentSequence != 0 &&
-        status.Generation != 0 && status.CpuReadbacks == 0 && status.CodecMask != 0 &&
+        status.Generation != 0 && status.CpuReadbacks == 0 && status.CodecMask != 0 && (status.CodecMask & ~0x3fu) == 0 &&
         (generation == 0 || status.Generation >= generation && SameScope(previous, poll));
 
     private static bool ValidNamedScope(DevSustainReply poll) =>

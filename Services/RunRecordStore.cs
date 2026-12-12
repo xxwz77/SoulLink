@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Data;
@@ -498,6 +499,8 @@ namespace SoulLink.Services
 
         internal static event Action<ErrorRecord>? LiveErrorRecorded;
         internal static event Action<RunClose>? LiveRunClosed;
+        // Wakes readers after persistence. Match the candidate to a current dispatch before acting on it.
+        internal static event Action<string>? LiveCoopProhibitionRecorded;
         internal sealed record FeedbackLogMatch(string Account, string File, long TsMs, string Message, string Kind);
         internal static event Action<FeedbackLogMatch>? LiveFeedbackLogMatched;
 
@@ -627,13 +630,15 @@ namespace SoulLink.Services
         }
 
         /// <summary>原始行入队。只追加/幂等，不做“有效性”筛选；IO 仅后台线程执行。</summary>
-        public static void AddRawEvents(IReadOnlyList<RawEvent> rows)
+        public static void AddRawEvents(IReadOnlyList<RawEvent> rows) => AddCollectedRawEvents(rows, false);
+
+        internal static void AddCollectedRawEvents(IReadOnlyList<RawEvent> rows, bool notifyCoopProhibition)
         {
             if (rows == null || rows.Count == 0) return;
             var copy = rows.Where(r => r != null && !string.IsNullOrWhiteSpace(r.RawId)
                 && !string.IsNullOrWhiteSpace(r.Account)).Select(r => r with { }).ToArray();
             if (copy.Length == 0) return;
-            Core.Value.EnqueueWrite(db => WriteRawEvents(db, copy));
+            Core.Value.EnqueueWrite(db => WriteRawEvents(db, copy, notifyCoopProhibition));
         }
 
         /// <summary>事实查询：按账号、文件、时间范围取原始行；不做业务筛选。</summary>
@@ -673,27 +678,52 @@ namespace SoulLink.Services
                 ReadSeatEvents(db, account, dispatchedAt, until), dispatchedAt.ToUnixTimeMilliseconds(), group, hostUid),
                 default(BgiCoopSeatEvidence), ct);
 
-        private static List<(long Time, string Source, string Text)> ReadSeatEvents(SqliteConnection db,
+        private static List<BgiCoopSeatLogLine> ReadSeatEvents(SqliteConnection db,
             string account, DateTimeOffset dispatchedAt, DateTimeOffset until)
         {
             using var command = db.CreateCommand();
             command.CommandText = """
-                SELECT ts_ms, src_file, raw_text FROM raw_event
+                SELECT ts_ms, src_file, raw_text, raw_id, anchor FROM raw_event
                 WHERE account=$account AND ts_ms BETWEEN $from AND $until AND raw_truncated=0
-                  AND (anchor IN ($anchor,'run_start','run_finish','run_fail','run_cancel','run_interrupt',
+                  AND (anchor IN ($anchor,$prohibition,'run_start','run_finish','run_fail','run_cancel','run_interrupt',
                                   'run_interrupt_request','script_start','script_end')
                        OR (anchor LIKE 'script_end,%' OR anchor LIKE 'script_start,%'))
                 ORDER BY ts_ms, src_file, chunk_offset, line_offset, raw_id LIMIT 20001;
                 """;
             Add(command, "$account", account);
             Add(command, "$anchor", BgiLogParser.NativeCoopAnchor);
+            Add(command, "$prohibition", BgiLogParser.CoopProhibitionAnchor);
             Add(command, "$from", dispatchedAt.ToUnixTimeMilliseconds());
             Add(command, "$until", until.ToUnixTimeMilliseconds());
-            var lines = new List<(long Time, string Source, string Text)>();
+            var lines = new List<BgiCoopSeatLogLine>();
             using var reader = command.ExecuteReader();
             while (reader.Read())
-                lines.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2)));
+            {
+                string file = reader.GetString(1);
+                string rawId = reader.GetString(3);
+                string? physicalSource = ReadPhysicalLogSource(account, file, rawId);
+                long sequence = physicalSource != null && reader.GetString(4) == BgiLogParser.CoopProhibitionAnchor
+                    ? CoopProhibitionSequence(rawId) : 0;
+                lines.Add(new(reader.GetInt64(0), physicalSource ?? file, reader.GetString(2), sequence));
+            }
             return lines.Count <= 20000 ? lines : [];
+        }
+
+        private static string? ReadPhysicalLogSource(string account, string file, string rawId)
+        {
+            // The collector stores its path and file identity hash after the account and basename.
+            // Old text-only archives carry "chunk" instead and can still satisfy legacy seat observations.
+            int start = account.Length + file.Length + 2;
+            const int keyLength = 32;
+            if (start + keyLength >= rawId.Length || rawId[start + keyLength] != KeySeparator) return null;
+            return rawId.Substring(start, keyLength);
+        }
+
+        private static long CoopProhibitionSequence(string rawId)
+        {
+            byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(rawId));
+            // Keep the stable evidence identifier positive and exactly representable in JSON number readers.
+            return Math.Max(1, BinaryPrimitives.ReadInt64LittleEndian(digest) & ((1L << 53) - 1));
         }
 
         internal static Task<BgiCoopOutcomeEvent?> ReadCoopOutcomeAsync(string account, Guid ride, Guid execution,
@@ -980,7 +1010,7 @@ WHERE e.account=$account AND e.src_file=$file AND e.source_day=$day AND e.ts_ms 
                 return new RunLogPage(rows, null);
             }, null, default);
 
-        private static void WriteRawEvents(SqliteConnection db, IReadOnlyList<RawEvent> rows)
+        private static void WriteRawEvents(SqliteConnection db, IReadOnlyList<RawEvent> rows, bool notifyCoopProhibition)
         {
             using var cmd = db.CreateCommand();
             using var tx = cmd.Transaction == null ? db.BeginTransaction() : null;
@@ -992,18 +1022,26 @@ WHERE e.account=$account AND e.src_file=$file AND e.source_day=$day AND e.ts_ms 
                 "$ts","$level","$logger","$raw","$chars","$truncated","$anchor","$collected","$hash","$occurrence","$sourceDay","$byteOffset","$byteLength","$fileSize","$fileWrite" };
             foreach (string name in names) cmd.Parameters.Add(name, SqliteType.Text);
             HashSet<string>? changed = null;
+            HashSet<string>? prohibitions = null;
             foreach (var row in rows)
             {
                 object?[] values = { row.RawId,row.Account,row.SrcFile,row.ChunkOffset,row.LineOffset,row.LineNo,
                     row.TsMs,row.Level,row.Logger,row.RawText,row.RawChars,row.RawTruncated?1:0,
                     row.Anchor,row.CollectedAtMs,row.ContentHash,row.Occurrence,row.SourceDay,row.ByteOffset,row.ByteLength,row.FileSizeAtCollection,row.FileWriteAtCollectionTicks };
                 for (int i = 0; i < names.Length; i++) cmd.Parameters[names[i]].Value = values[i] ?? DBNull.Value;
-                if (cmd.ExecuteNonQuery() != 0 && row.TsMs.HasValue &&
-                    !string.Equals(row.Account, _moraIngestAccount, StringComparison.Ordinal))
+                if (cmd.ExecuteNonQuery() == 0 || !row.TsMs.HasValue) continue;
+                if (!string.Equals(row.Account, _moraIngestAccount, StringComparison.Ordinal))
                     (changed ??= new(StringComparer.Ordinal)).Add(row.Account);
+                if (notifyCoopProhibition && row.Anchor == BgiLogParser.CoopProhibitionAnchor)
+                    (prohibitions ??= new(StringComparer.Ordinal)).Add(row.Account);
             }
             if (changed != null) ReviseMoraAccounts(db, cmd.Transaction, changed);
             tx?.Commit();
+            if (prohibitions != null)
+                AfterIngestCommit(() =>
+                {
+                    foreach (string account in prohibitions) LiveCoopProhibitionRecorded?.Invoke(account);
+                });
         }
 
         private static long CountChangedRows(SqliteConnection db)

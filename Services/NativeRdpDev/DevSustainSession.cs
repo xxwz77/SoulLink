@@ -26,6 +26,7 @@ internal interface IDevInputWakeHint
 internal sealed class DevSustainSession : IDevEnduranceSession,IExactNativeManualInput,IExactWindowsSessionHint,IDevInputWakeHint
 {
     public Action? WakeOnInput=>(_owned as IDevInputWakeHint)?.WakeOnInput;
+    internal uint CodecMask=>(_owned as ICpuGfxInput)?.CodecMask??0;
     internal const uint PollWaitMs=100;
     private const int Header=48;
     private readonly object _exclusive=new();
@@ -174,10 +175,17 @@ internal sealed class DevSustainSession : IDevEnduranceSession,IExactNativeManua
                     NativeFrameRoute scope=new(next.Transport,next.ShareEpoch,next.Share,_width,_height);
                     // A real terminal can follow an authoritative named notice before a
                     // complete image. Do not erase that independent fact or infer a paint.
-                    if(next.Stop is >=4 and <=19 && next.Notice==1 && scope.ShareId!=0 &&
+                    bool namedEnd = next.Stop is >=4 and <=20 && next.Notice==1 && next.Reserved==0 && scope.ShareId!=0 &&
                         scope.TransportEpoch!=0 && scope.ShareGeneration is >0 and <=long.MaxValue &&
-                        (_route is null || _route==scope))_named=true;
-                    return ValueTask.FromResult(End(next.Stop==0?0x104:next.Stop));
+                        (_route is null || _route==scope);
+                    _named |= namedEnd;
+                    bool rejectedBitmap = next.Stop==5 && next.ProtocolKind==1 && next.BitmapReason!=0 &&
+                        (next.DiagnosticClass==6 && next.DiagnosticPath is 1 or 2 ||
+                         next.DiagnosticClass==12 && next.DiagnosticPath is 3 or 4);
+                    return ValueTask.FromResult(End(next.Stop==0?0x104:next.Stop) with
+                    {
+                        GraphicsFailure = namedEnd && (rejectedBitmap || next.Stop is 17 or 18 or 20)
+                    });
                 }
                 if(next.Notice is not (0 or 1 or 2 or 5) || (_named && next.Notice!=1) || next.Reserved!=0 ||
                     next.SurfaceSequence<_surface || next.SurfaceSequence>long.MaxValue ||

@@ -37,7 +37,7 @@ internal sealed partial class NativeRdpWorkerProcess : IAsyncDisposable
     private int _stopRequested;
 
     private sealed record Bootstrap(Guid Attempt, int HostPid, int WorkerPid,
-        EnduranceSlot Slot, string Login, string ImageName, string PackageDirectory, byte[] Nonce);
+        EnduranceSlot Slot, string Login, string ImageName, string PackageDirectory, byte[] Nonce, string[]? PayloadHashes);
 
     internal Guid Attempt { get; }
     internal int ProcessId { get; }
@@ -67,6 +67,9 @@ internal sealed partial class NativeRdpWorkerProcess : IAsyncDisposable
             !SoulLinkRdpModule.IsPackagePath(packageDirectory, AppIdentity.ExeDir) ||
             attempt == Guid.Empty || !ValidSlot(slot) || !ValidLogin(login))
             throw new InvalidOperationException("RDP worker is unavailable for this installation or connection.");
+        var payload = SoulLinkRdpModule.ReadVerifiedPayload(packageDirectory);
+        if (SoulLinkRdpModule.IsExtractedPackage(packageDirectory) && payload == null)
+            throw new InvalidOperationException("RDP worker has no verified module payload.");
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(StartupTimeout);
@@ -141,7 +144,7 @@ internal sealed partial class NativeRdpWorkerProcess : IAsyncDisposable
                 throw new IOException("RDP worker process identity did not match.");
 
             var hello = JsonSerializer.SerializeToUtf8Bytes(new Bootstrap(attempt, Environment.ProcessId,
-                process.Id, slot, login, imageName, packageDirectory, RandomNumberGenerator.GetBytes(NonceLength)));
+                process.Id, slot, login, imageName, packageDirectory, RandomNumberGenerator.GetBytes(NonceLength), payload?.ForWorker()));
             await channel.SendAsync(Challenge, hello, bootstrapToken).ConfigureAwait(false);
             var reply = await channel.ReceiveAsync(bootstrapToken).ConfigureAwait(false);
             if (reply is not { Kind: Acknowledgement } ||
@@ -213,6 +216,9 @@ internal sealed partial class NativeRdpWorkerProcess : IAsyncDisposable
             !hello.ImageName.StartsWith($"SoulLinkRDP·{hello.Login}·", StringComparison.Ordinal) ||
             !hello.ImageName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
             return 2;
+        var payload = SoulLinkRdpModule.VerifiedPayload.FromWorker(hello.PayloadHashes);
+        if (SoulLinkRdpModule.IsExtractedPackage(hello.PackageDirectory) ? payload == null : hello.PayloadHashes != null)
+            return 2;
 
         byte[] childHash;
         using (var source = OpenImage(hostImage))
@@ -225,6 +231,7 @@ internal sealed partial class NativeRdpWorkerProcess : IAsyncDisposable
             if (!CryptographicOperations.FixedTimeEquals(expectedHash, childHash))
                 return 2;
         }
+        using var packageProof = payload == null ? null : SoulLinkRdpModule.RegisterVerifiedPayload(hello.PackageDirectory, payload);
         byte[] acknowledgement = new byte[request.Value.Payload.Length + childHash.Length];
         request.Value.Payload.CopyTo(acknowledgement, 0);
         childHash.CopyTo(acknowledgement, request.Value.Payload.Length);

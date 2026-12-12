@@ -20,6 +20,7 @@ internal static class RunRouteFilters
         ("missing_required_role", "角色缺失", "error"),
         ("combat_strategy", "战斗策略报错", "error"),
         ("teleport_retry", "传送重试", "error"),
+        (BgiLogParser.CoopProhibitionErrorKind, "禁止联机", "error"),
         ("other_error", "未分类报错", "error"),
         ("revival", "角色复苏", "character"),
         ("death", "角色死亡", "character"),

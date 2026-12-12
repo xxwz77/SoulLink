@@ -381,26 +381,28 @@
                                                             </Style>
                                                         </Ellipse.Style>
                                                     </Ellipse>
-                                                    <TextBlock DockPanel.Dock="Left" Text="{Binding Summary.SessionDisplay}" FontSize="12" VerticalAlignment="Center" />
-                                                    <TextBlock Text="{Binding Summary.DeliveryText}" Margin="6,0,0,0" FontSize="12"
-                                                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis">
-                                                        <TextBlock.Style>
-                                                            <Style TargetType="TextBlock">
-                                                                <Setter Property="Foreground" Value="{DynamicResource TextMuted}" />
-                                                                <Style.Triggers>
-                                                                    <DataTrigger Binding="{Binding Summary.Delivery}" Value="Connected">
-                                                                        <Setter Property="Foreground" Value="{DynamicResource MintBrush}" />
-                                                                    </DataTrigger>
-                                                                    <DataTrigger Binding="{Binding Summary.Delivery}" Value="Local">
-                                                                        <Setter Property="Foreground" Value="{DynamicResource MintBrush}" />
-                                                                    </DataTrigger>
-                                                                    <DataTrigger Binding="{Binding Summary.Delivery}" Value="Disconnected">
-                                                                        <Setter Property="Foreground" Value="{DynamicResource AmberBrush}" />
-                                                                    </DataTrigger>
-                                                                </Style.Triggers>
-                                                            </Style>
-                                                        </TextBlock.Style>
-                                                    </TextBlock>
+                                                    <StackPanel VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding Summary.SessionDisplay}" TextTrimming="CharacterEllipsis" FontSize="12" VerticalAlignment="Center" />
+                                                        <TextBlock Text="{Binding Summary.DeliveryText}" FontSize="11"
+                                                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis">
+                                                            <TextBlock.Style>
+                                                                <Style TargetType="TextBlock">
+                                                                    <Setter Property="Foreground" Value="{DynamicResource TextMuted}" />
+                                                                    <Style.Triggers>
+                                                                        <DataTrigger Binding="{Binding Summary.Delivery}" Value="Connected">
+                                                                            <Setter Property="Foreground" Value="{DynamicResource MintBrush}" />
+                                                                        </DataTrigger>
+                                                                        <DataTrigger Binding="{Binding Summary.Delivery}" Value="Local">
+                                                                            <Setter Property="Foreground" Value="{DynamicResource MintBrush}" />
+                                                                        </DataTrigger>
+                                                                        <DataTrigger Binding="{Binding Summary.Delivery}" Value="Disconnected">
+                                                                            <Setter Property="Foreground" Value="{DynamicResource AmberBrush}" />
+                                                                        </DataTrigger>
+                                                                    </Style.Triggers>
+                                                                </Style>
+                                                            </TextBlock.Style>
+                                                        </TextBlock>
+                                                    </StackPanel>
                                                 </DockPanel>
                                                 <DockPanel Grid.Column="2" Margin="4,0">
                                                     <Ellipse Width="7" Height="7" Margin="0,0,5,0" VerticalAlignment="Center">
@@ -525,7 +527,7 @@
                 </Border>
                 <Border Grid.Column="2" Style="{StaticResource DesktopCard}" Background="{DynamicResource OverviewAutomationCard}" Padding="13,10">
                     <DockPanel>
-                        <DockPanel DockPanel.Dock="Top" Margin="1,2,0,8">
+                        <DockPanel DockPanel.Dock="Top" Margin="1,2,0,5">
                             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                                     <Button x:Name="NewFlowButton" Content="＋  新建" Style="{StaticResource OverviewHeaderLink}" Click="NewFlow_Click" />
                                     <Button Content="管理" Style="{StaticResource OverviewHeaderLink}" Click="ManageFlows_Click" />
@@ -533,23 +535,27 @@
                             <Path DockPanel.Dock="Left" Style="{StaticResource GlassSectionIcon}" Width="14" Height="14" />
                             <TextBlock Text="自动化" Style="{StaticResource SectionTitle}" />
                         </DockPanel>
-                        <TextBlock x:Name="NoFlows" DockPanel.Dock="Top" Text="暂无自动化流程" Foreground="{DynamicResource TextSecondary}" Margin="2,9,0,0" />
+                        <TextBlock x:Name="NoFlows" DockPanel.Dock="Top" Text="暂无自动化流程" Foreground="{DynamicResource TextSecondary}" Margin="2,6,0,0" />
                         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                        <ItemsControl x:Name="FlowsList" Grid.IsSharedSizeScope="True">
+                        <ItemsControl x:Name="FlowsList" Grid.IsSharedSizeScope="True" SizeChanged="FlowsList_SizeChanged">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
-                                    <Grid MinHeight="28" Margin="1,0" Background="Transparent" Tag="{Binding}">
+                                    <Grid MinHeight="27" Margin="1,0" Background="Transparent" Tag="{Binding}">
                                         <Grid.ContextMenu>
                                             <ContextMenu Opened="WorkbenchCopyMenu_Opened" />
                                         </Grid.ContextMenu>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="Auto" SharedSizeGroup="FlowOwner" />
                                             <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" SharedSizeGroup="FlowToday" />
+                                            <ColumnDefinition Width="75" />
+                                            <ColumnDefinition Width="Auto" SharedSizeGroup="FlowExecutions" />
+                                            <ColumnDefinition Width="Auto" SharedSizeGroup="FlowRunOnce" />
+                                            <ColumnDefinition Width="Auto" SharedSizeGroup="FlowAutomaticRun" />
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Text="{Binding OwnerTag}" ToolTip="{Binding Owner}" FontSize="12"
-                                                   Style="{StaticResource TableCell}" MinWidth="20" MaxWidth="55" Margin="0,0,6,0" />
+                                                   Style="{StaticResource TableCell}" Foreground="{DynamicResource DesktopAccent}"
+                                                   MinWidth="20" MaxWidth="52" Margin="0,0,6,0" />
                                         <Button Grid.Column="1" Style="{StaticResource DesktopLink}" Foreground="{DynamicResource TextPrimary}"
                                                 HorizontalContentAlignment="Stretch" Tag="{Binding}" Click="Flow_Click" Padding="1,4"
                                                 IsEnabled="{Binding CanEdit}" AutomationProperties.Name="{Binding AccessibleName}"
@@ -557,8 +563,11 @@
                                                 ToolTipService.ShowOnDisabled="True">
                                             <TextBlock Text="{Binding Name}" FontSize="12" TextTrimming="CharacterEllipsis" />
                                         </Button>
-                                        <TextBlock Grid.Column="2" Text="{Binding ShortStatus}" HorizontalAlignment="Right"
-                                                   FontSize="12" VerticalAlignment="Center" Margin="6,0,0,0" MaxWidth="117"
+                                        <TextBlock Grid.Column="2" Text="{Binding TodayText}" Style="{StaticResource TableCell}"
+                                                   Visibility="{DynamicResource FlowTodayVisibility}" MaxWidth="132"
+                                                   FontSize="11" Foreground="{DynamicResource TextSecondary}" ToolTip="{Binding Executions}" />
+                                        <TextBlock Grid.Column="3" Text="{Binding ShortStatus}"
+                                                   FontSize="12" VerticalAlignment="Center" Margin="5,0,2,0"
                                                    TextTrimming="CharacterEllipsis" ToolTip="{Binding StatusDetails}">
                                             <TextBlock.Style>
                                                 <Style TargetType="TextBlock">
@@ -570,32 +579,35 @@
                                                         <DataTrigger Binding="{Binding Status.BrushKey}" Value="MintBrush">
                                                             <Setter Property="Foreground" Value="{DynamicResource MintBrush}" />
                                                         </DataTrigger>
-                                                        <DataTrigger Binding="{Binding ShortStatus}" Value="今日已完成">
+                                                        <DataTrigger Binding="{Binding Status.BrushKey}" Value="AmberBrush">
+                                                            <Setter Property="Foreground" Value="{DynamicResource AmberBrush}" />
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding ShowClearToday}" Value="True">
                                                             <Setter Property="Visibility" Value="Collapsed" />
                                                         </DataTrigger>
                                                     </Style.Triggers>
                                                 </Style>
                                             </TextBlock.Style>
                                         </TextBlock>
-                                        <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
-                                            <views:AutomationTodayButton Tag="{Binding}" Click="ClearFlowToday_Click"
-                                                    Visibility="{Binding Status.DoneToday, Converter={StaticResource OverviewBooleanVisibility}}"
-                                                    IsEnabled="{Binding CanClearToday}" Margin="1,0,3,0" />
-                                            <Button Content="{Binding ToggleText}" Tag="{Binding}" Click="ToggleFlow_Click" Margin="2,0,0,0"
-                                                    Padding="7,2" FontSize="12" MinWidth="37" AutomationProperties.Name="{Binding ToggleName}"
-                                                    ToolTip="{Binding ToggleName}">
-                                                <Button.Style>
-                                                    <Style TargetType="Button" BasedOn="{StaticResource DesktopLink}">
-                                                        <Setter Property="Visibility" Value="Collapsed" />
-                                                        <Style.Triggers>
-                                                            <DataTrigger Binding="{Binding CanToggle}" Value="True">
-                                                                <Setter Property="Visibility" Value="Visible" />
-                                                            </DataTrigger>
-                                                        </Style.Triggers>
-                                                    </Style>
-                                                </Button.Style>
-                                            </Button>
-                                        </StackPanel>
+                                        <views:AutomationTodayButton Grid.Column="3" Tag="{Binding}" Click="ClearFlowToday_Click"
+                                                Visibility="{Binding ShowClearToday, Converter={StaticResource OverviewBooleanVisibility}}"
+                                                IsEnabled="{Binding CanChangeAutomaticRun}" HorizontalAlignment="Left"
+                                                MinWidth="0" Width="70" Height="23" Padding="4,0" Margin="3,0,2,0" />
+                                        <TextBlock Grid.Column="4" Text="{Binding CountText}" Style="{StaticResource TableCell}"
+                                                   MinWidth="36" MaxWidth="65" TextAlignment="Right" Margin="2,0,6,0"
+                                                   Foreground="{DynamicResource TextSecondary}" ToolTip="{Binding Executions}" />
+                                        <Button Grid.Column="5" Tag="{Binding}" Click="RunFlowOnce_Click" Content="运行一次"
+                                                Style="{StaticResource PillButton}" FontSize="11" MinWidth="59" Height="23"
+                                                Background="{DynamicResource HoverFill}" BorderBrush="{DynamicResource StrokeMid}"
+                                                Padding="5,0" Margin="3,0,2,0"
+                                                Visibility="{Binding ShowRunOnce, Converter={StaticResource OverviewBooleanVisibility}}"
+                                                IsEnabled="{Binding CanRunOnce}" AutomationProperties.Name="{Binding RunOnceName}"
+                                                ToolTip="{Binding RunOnceTooltip}" ToolTipService.ShowOnDisabled="True" />
+                                        <Button Grid.Column="6" Content="{Binding ToggleText}" Tag="{Binding}" Click="ToggleFlow_Click"
+                                                Style="{StaticResource DesktopLink}" Padding="5,2" FontSize="12" MinWidth="37" Margin="3,0,0,0"
+                                                Visibility="{Binding CanToggle, Converter={StaticResource OverviewBooleanVisibility}}"
+                                                IsEnabled="{Binding CanChangeAutomaticRun}" AutomationProperties.Name="{Binding ToggleName}"
+                                                ToolTip="{Binding ToggleName}" />
                                     </Grid>
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>

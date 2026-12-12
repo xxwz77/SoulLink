@@ -63,12 +63,21 @@ internal sealed class NativeGpuTabViewport : Border, INativeSessionOwnerView
     }
 
     internal string AdapterName { get; }
-    internal string ActiveCodecs=>Volatile.Read(ref _codecMask) switch
+    internal uint CodecMask => (uint)Volatile.Read(ref _codecMask);
+    internal string ActiveCodecs => DescribeCodecs((int)CodecMask);
+    internal static string DescribeCodecs(int mask)
+    {
+        string hardware = AvcName(mask & 7);
+        if ((mask & 56) == 0) return hardware;
+        string software = (mask & 8) != 0 ? "Progressive 软解" : (mask & 16) != 0 ? "ClearCodec 软解" : "未压缩";
+        return (mask & 7) == 0 ? software : $"{hardware} + {software}";
+    }
+    private static string AvcName(int mask) => mask switch
     {
         1=>"AVC420",2=>"AVC444",3=>"AVC420、AVC444",4=>"AVC444v2",5=>"AVC420、AVC444v2",
         6=>"AVC444、AVC444v2",7=>"AVC420、AVC444、AVC444v2",_=>"等待编码确认"
     };
-    internal void ObserveCodecs(uint mask)=>Volatile.Write(ref _codecMask,(int)(mask&7));
+    internal void ObserveCodecs(uint mask)=>Volatile.Write(ref _codecMask,(int)(mask&63));
     private (NativeRdpFit Fit, DpiScale Dpi)? _appliedFit;
     internal void ApplyFit(NativeRdpFit fit)
     {
@@ -206,14 +215,15 @@ internal sealed class NativeGpuTabViewport : Border, INativeSessionOwnerView
             Volatile.Write(ref _remotePauseEpoch,requested?Math.Abs(previous)+1:-(Math.Abs(previous)+1));
     }
 
-    internal (long Intent,long Clip)? ReadRemotePauseIntent()
+    internal (long Intent,long Clip,bool AllowsAbsentBgi)? ReadRemotePauseIntent()
     {
         long intent=Volatile.Read(ref _remotePauseEpoch), stamp=PresentationStamp;
         // The retained connection's explicit pause outlives local HWND visibility and repaints.
         if (intent<=0 || stamp>=0 || Volatile.Read(ref _acceptedFrozenStamp)!=stamp) return null;
-        if (GraphicsMode is DevGraphicsMode.Normal or DevGraphicsMode.Reduced)
-            return Volatile.Read(ref _backgroundIdleStamp)==stamp ? (intent,stamp) : null;
-        return (intent,0L);
+        var mode=GraphicsMode;
+        if (mode is DevGraphicsMode.Normal or DevGraphicsMode.Reduced)
+            return Volatile.Read(ref _backgroundIdleStamp)==stamp ? (intent,stamp,false) : null;
+        return (intent,0L,mode==DevGraphicsMode.Auto);
     }
 
     internal void ObserveRemoteOutput(DevNativeOutputStatus output)

@@ -78,6 +78,8 @@ internal sealed class NativeRdpWorkerBitmap(NativeRdpWorkerClient client,NativeR
     // DevSustainSession holds its native-operation lock across Poll and ReadWindowsSessionHint.
     private SameStreamSessionHint? _windowsHint;
     public bool RequiresGfxProof => cpuGfx;
+    private uint _codecMask;
+    public uint CodecMask => Volatile.Read(ref _codecMask);
     public CpuGfxInputProof InputProof { get; private set; }
 
     public bool HasManualWriter=>manual;
@@ -108,6 +110,7 @@ internal sealed class NativeRdpWorkerBitmap(NativeRdpWorkerClient client,NativeR
             {
                 var gfx=client.Call<NativeRdpGfxPollResult>(NativeRdpWorkerOperation.BitmapPoll,request);
                 result=gfx.Frame;
+                Volatile.Write(ref _codecMask,gfx.CodecMask);
                 var p=gfx.Proof;
                 if(p is { Size:56, Status:0, Reserved:0 })
                     InputProof=new(p.Transport,p.ShareEpoch,p.Share,p.Generation,p.Floor,p.Published);

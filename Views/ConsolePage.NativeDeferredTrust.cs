@@ -97,7 +97,10 @@ public partial class ConsolePage
         var matches=_rows.Where(row=>row.Account.Id==target.AccountId &&
             ManualDevTarget(row.Account) is {} raw && ExactNativeTabTarget(raw)?.Target==target).Take(2).ToArray();
         if(matches is not [var row])return default;
-        return (row.Account.RdpNativeGraphicsAdapter,row.Account.RdpNativeGraphicsCodec);
+        var saved=row.Account.RdpNativeGraphicsAdapter;
+        if (_nativeRdpModule is ISoulLinkRdpDevicePolicy policy && IsNativeGpuAccount(row.Account))
+            saved=policy.ResolveDevice(saved);
+        return (saved,row.Account.RdpNativeGraphicsCodec);
     });
 
     private NativeEnrollmentSelection? ReadNativeEnrollmentSelection(SoulLinkNativeTarget exact,Guid owner)

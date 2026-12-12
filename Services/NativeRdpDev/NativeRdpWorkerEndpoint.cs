@@ -64,6 +64,8 @@ internal static class NativeRdpWorkerEndpoint
             }
             var result=await started.Task.WaitAsync(token);
             if(credential!=null)CryptographicOperations.ZeroMemory(credential);
+            if(result.Login!=NativeLoginOutcome.Authenticated)
+                ApplicationLog.Write("rdp-native-startup",$"worker attempt={context.Attempt:N} stage=activation-ended peer_verified={proof!=null} login={result.Login} status=0x{result.ModuleStatus:X}");
             await channel.SendJsonAsync((byte)NativeRdpWorkerOperation.Started,result,token);
             startPolling.TrySetResult();
             await ended.Task;
@@ -103,7 +105,12 @@ internal static class NativeRdpWorkerEndpoint
                         cpuGfx=true;
                     }
                     else candidate?.Dispose();
-                    ApplicationLog.Write("rdp-native-startup",$"worker attempt={context.Attempt:N} stage=cpu-gfx-preflight accepted={cpuGfx}");
+                    ApplicationLog.Write("rdp-native-startup",$"worker attempt={context.Attempt:N} stage=cpu-gfx-preflight accepted={cpuGfx} bitmap_tried={request.BitmapAlreadyTried}");
+                    if (!cpuGfx && request.BitmapAlreadyTried)
+                    {
+                        result = new(NativePeerOutcome.GraphicsUnavailable, NativeLoginOutcome.GraphicsCandidateUnavailable);
+                        return;
+                    }
                 }
                 if(window!=null)
                 {
@@ -138,6 +145,13 @@ internal static class NativeRdpWorkerEndpoint
                     var login=bundle.StartApprovedGpu(target,plan.Requested,request.Evidence,socket,auth,
                         request.AdapterLow,request.AdapterHigh,window.Handle,request.Offer,Current,token);
                     native=login.Session;
+                    // The failed-attempt status is thread-local. Read it before leaving the owner.
+                    var status=bundle.ReadGpuStatus(native);
+                    ApplicationLog.Write("rdp-native-startup",
+                        $"worker attempt={context.Attempt:N} stage=gpu-activation status=0x{login.Status:X} retained={(native!=0?1:0)} " +
+                        $"offer={request.Offer} caps=0x{status.CapVersion:X} flags=0x{status.CapFlags:X} codec=0x{status.LastWireCodec:X} " +
+                        $"mask=0x{status.CodecMask:X} reason={status.Reason} hr=0x{status.Hresult:X8} mf_stage={status.MfStage} " +
+                        $"decoded={status.DecodedUnits} present={status.PresentSequence} cancelled={token.IsCancellationRequested}");
                     if(native==0)
                     {
                         var negotiation = NativeRdpInitialNegotiation.ReadLoginOutcome(login.Status);
@@ -145,7 +159,7 @@ internal static class NativeRdpWorkerEndpoint
                         {
                             _ when negotiation != NativeLoginOutcome.Unknown => new(NativeRdpInitialNegotiation.ReadPeerOutcome(negotiation), negotiation),
                             0x30c => new(NativePeerOutcome.Unknown, NativeLoginOutcome.SizeMismatch, login.Negotiated),
-                            _ => result
+                            _ => result with { ModuleStatus=login.Status }
                         };
                         return;
                     }
@@ -154,7 +168,11 @@ internal static class NativeRdpWorkerEndpoint
                     var repaint=bundle.BindGpuFrozenRepaint();
                     var output=bundle.BindGpuOutput();
                     var readWindows=bundle.BindGpuWindowsSession(native);
-                    if(manual==null)return;
+                    if(manual==null)
+                    {
+                        ApplicationLog.Write("rdp-native-startup",$"worker attempt={context.Attempt:N} stage=gpu-bind manual=unavailable");
+                        return;
+                    }
                     result=new(NativePeerOutcome.Verified,NativeLoginOutcome.Authenticated,login.Negotiated,
                         window.Handle,true,setReduced!=null,repaint!=null,output!=null);
                     started.TrySetResult(result);
@@ -175,11 +193,12 @@ internal static class NativeRdpWorkerEndpoint
                     {
                         _ when negotiation != NativeLoginOutcome.Unknown => new(NativeRdpInitialNegotiation.ReadPeerOutcome(negotiation), negotiation),
                         0x30c => new(NativePeerOutcome.Unknown, NativeLoginOutcome.SizeMismatch, bitmap.Negotiated),
-                        _ => new(NativePeerOutcome.Rejected, NativeLoginOutcome.Unknown)
+                        _ => new(NativePeerOutcome.Rejected, NativeLoginOutcome.Unknown, ModuleStatus:bitmap.Status)
                     };
                     return;
                 }
                 var gfxProof=cpuGfx ? bundle.BindCpuGfxProof(native) : null;
+                var readCodecs=cpuGfx ? bundle.BindCpuCodecs(native) : null;
                 var disconnect=bundle.BindDisconnect(native,context.Attempt);
                 using var raw=bundle.HoldSustained(native,false);
                 native=0;bundle=null; // the sustained lease now owns the DLL and transport
@@ -191,7 +210,7 @@ internal static class NativeRdpWorkerEndpoint
                     Manual:writer is {HasManualWriter:true},Output:true,InputWake:wakeListener!=null,CpuGfx:cpuGfx,RasterSlots:raster.Slots);
                 started.TrySetResult(result);
                 startPolling.Task.WaitAsync(token).GetAwaiter().GetResult();
-                PumpBitmap(context.Attempt,owned,raster,writer,windows,channel,token,gfxProof,disconnect);
+                PumpBitmap(context.Attempt,owned,raster,writer,windows,channel,token,gfxProof,readCodecs,disconnect);
             }
             catch(OperationCanceledException) when(token.IsCancellationRequested) { }
             catch(Exception error)
@@ -220,8 +239,9 @@ internal static class NativeRdpWorkerEndpoint
 
     private static void PumpBitmap(Guid attempt,IDevSustainOutputNative owned,NativeRdpWorkerRaster raster,IDevSustainManualWriter? writer,
         IExactWindowsSessionHint? windows,NativeRdpWorkerChannel channel,CancellationToken token,
-        Func<A3PinnedNativeBundle.GpuManualReadout>? gfxProof,Action disconnect)
+        Func<A3PinnedNativeBundle.GpuManualReadout>? gfxProof,Func<uint>? readCodecs,Action disconnect)
     {
+        uint codecs=0;
         bool receivedPoll=false,reportedTerminal=false;
         while(Read(channel,token) is {} request)
         {
@@ -253,7 +273,19 @@ internal static class NativeRdpWorkerEndpoint
                     }
                     var result=new NativeRdpBitmapPollResult(frame,hint);
                     if(gfxProof==null)Reply(channel,result,token);
-                    else Reply(channel,new NativeRdpGfxPollResult(result,terminal?default:gfxProof()),token);
+                    else
+                    {
+                        if(receipt.Stop==1 && readCodecs!=null)
+                        {
+                            uint current=readCodecs();
+                            if(current!=codecs)
+                            {
+                                codecs=current;
+                                ApplicationLog.Write("rdp-native-startup",$"worker attempt={attempt:N} stage=cpu-gfx-codecs mask=0x{codecs:X}");
+                            }
+                        }
+                        Reply(channel,new NativeRdpGfxPollResult(result,terminal?default:gfxProof(),codecs),token);
+                    }
                     break;
                 case NativeRdpWorkerOperation.Input:
                     var input=NativeRdpWorkerWire.Unpack<NativeManualRequest>(request.Payload);

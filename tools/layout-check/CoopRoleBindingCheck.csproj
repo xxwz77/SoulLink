@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- Exercise the same internal desktop and native APIs as the module. -->
+    <AssemblyName>SoulLink.CoopDogfood.Plugin</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../SoulLink.csproj" />
+    <Compile Include="../../Plugins/CoopDogfood/CoopRoleBinding.cs" />
+    <Compile Include="CoopRoleBindingCheck.cs" />
+  </ItemGroup>
+</Project>

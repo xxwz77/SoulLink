@@ -938,7 +938,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                     var result = await access.JoinOnlineAsync(s, Guid.NewGuid(), () => access.IsAuthorized(s), ct);
                     bool standby = access.ReadRoleSettings(s)?.Main == true && access.CurrentLeaseRole(s).Role == LocalRole.Alternate;
                     message = result == CoopWriteOutcome.Confirmed ? standby ? "已上线，本次为占位角色。" : "已上线。"
-                        : ReadHostModerationReason?.Invoke(access, s) == "frozen" ? "当前账号的联机资格已冻结，解冻后可重新上线。"
+                        : ReadHostModerationReason?.Invoke(access, s) == "frozen" ? "当前角色或账号的联机资格已冻结，解冻后可重新上线。"
                         : result == CoopWriteOutcome.Denied && !RemoteLink.State.SignedIn ? "请登录远程账号以核对本日发车记录。"
                         : "上线结果待核对。";
                 }

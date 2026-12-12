@@ -1,5 +1,10 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http.Json;
+using Microsoft.Win32.SafeHandles;
 using SoulLink.CoopDogfood.Native;
 using SoulLink.Models;
+using SoulLink.Services;
 
 internal static class App
 {
@@ -27,6 +32,13 @@ namespace SoulLink.Services
         internal static AutomationFlow? Flow;
         internal static bool Available => true;
         internal static AutomationFlow? FindFlow(CoopMainOnlineKey key) => Flow?.Id == key.FlowId ? Flow : null;
+        internal static bool IsCurrentDailyHostedRun(AutomationFlow flow) => flow.Enabled && !flow.Paused;
+    }
+
+    internal sealed record CoopMainRoleWindow(LocalRole Role)
+    {
+        internal LocalRole RoleAt(DateTime localTime) => Role;
+        internal DateOnly Cycle(DateTime localTime) => DateOnly.FromDateTime(localTime);
     }
 
     internal static class CoopRideLaunch
@@ -68,15 +80,36 @@ namespace SoulLink.Services
 
     internal static class SystemLauncher
     {
-        internal sealed record Result(bool Ok, string Message);
+        internal sealed record Result(bool Ok, string Message, int Pid = 0);
         internal static readonly List<string> Launches = [];
+        internal static Action? BeforeDispatch;
         internal static Task<Result> LaunchRoleBgiAsync(int sessionId, string ownerSid, string exe, string arguments,
-            string path, bool closeGame, int waitSeconds, Func<bool> allowed, CancellationToken ct)
+            string path, bool closeGame, int waitSeconds, Func<bool> allowed, CancellationToken ct,
+            Func<Func<bool>, bool>? prepareAfterStop = null)
         {
-            if (!allowed()) return Task.FromResult(new Result(false, "Fixture rejected"));
+            BeforeDispatch?.Invoke();
+            if (!allowed() || prepareAfterStop?.Invoke(allowed) == false) return Task.FromResult(new Result(false, "Fixture rejected"));
             Launches.Add(arguments);
-            return Task.FromResult(new Result(true, "Fixture started"));
+            return Task.FromResult(new Result(true, "Fixture started", 1234));
         }
+    }
+
+    internal static class BgiTaskPreparer
+    {
+        internal static int FindBgiPid(int sessionId, string exe) => 0;
+        internal static bool HasRunningProcess(int sessionId, string exe) => false;
+    }
+
+    internal static class BgiProcessProbe
+    {
+        internal static SafeProcessHandle TryOpenLive(int pid) => new(new IntPtr(pid), ownsHandle: false);
+        internal static string ReadImage(SafeProcessHandle process) => BgiPathResolver.Executable;
+        internal static bool MatchesLiveSession(SafeProcessHandle process, int pid, int session, long startedTicksUtc) => true;
+    }
+
+    internal static class BrokerSecurity
+    {
+        internal static (string Sid, int SessionId) InspectProcess(int pid) => ("S-1-5-21-Fixture", SessionService.CurrentSessionId);
     }
 
     internal static class ApplicationLog
@@ -92,15 +125,52 @@ namespace SoulLink.Services
 
 namespace SoulLink.Views
 {
-    internal sealed class CoopPresenceAccess(NativeCoopHost host, CoopSelection configured)
+    internal sealed partial class CoopPresenceAccess(NativeCoopHost host, CoopSelection configured, INativeCoopJournal journal,
+        INativeCoopPorts ports)
     {
         internal sealed record LocalRoleSettings(bool Main, string LocalAccountId);
         internal sealed record RoleStatus(LocalRoleSettings Settings, CoopPresenceRide? Ride, bool RideIsCurrent);
         internal sealed record Seat(CoopSelection Selection);
+        private sealed record Profile(bool Main, string LocalAccountId, string Uid);
+        private sealed record Notice(Guid LeaseId);
+        private sealed record PresenceError(string? Error);
+        private readonly Profile _profile = new(true, "local", "123456789");
+        private readonly TimeProvider _clock = TimeProvider.System;
+        private readonly SemaphoreSlim _role = new(1, 1);
+        private readonly ConcurrentDictionary<Guid, Notice> _pushedAssignments = new();
+        private readonly ConcurrentDictionary<Guid, Notice> _pushedTerminations = new();
+        private readonly bool _assignmentStreamReady = true;
         internal NativeCoopHost Host { get; } = host;
         internal bool RideIsCurrent;
-        internal bool? VerifiedFailure;
+        internal CoopHostedRideFailure? VerifiedFailure;
+        internal CoopMainRoleWindow? Window { get; set; }
+        internal bool StoppedWindow { get; set; }
         internal bool Eligible = true;
+        internal bool AssignOnWaitingRead { get; set; }
+        internal bool SignaledToAwait { get; private set; }
+
+        internal void PushAssignment(Guid lease) => _pushedAssignments[configured.Seat] = new(lease);
+        private RoomState? ReadSlot(CoopSelection selection) => journal.Read(selection.Account).Rooms.GetValueOrDefault(selection.Room);
+        private OnlineReceipt? ReadLease(CoopSelection selection) => ReadSlot(selection)?.Online is { } online
+            ? Host.ReadVerifiedOnline(selection, online.CommandId) : null;
+        private Profile? Find(CoopSelection selection) => IsAuthorized(selection) ? _profile : null;
+        private CoopMainRoleWindow? RoleWindow(Profile profile) => Window;
+        private bool RoleWindowManuallyStopped(Profile profile, CoopMainRoleWindow window, DateTime now) => StoppedWindow;
+        private SemaphoreSlim RoleGate(CoopSelection selection) => _role;
+        private Task<OnlineReceipt?> ReadOnlineAsync(CoopSelection selection, OnlineCommand command, Func<bool> current, CancellationToken ct) =>
+            ports.ReadOnlineAsync(selection, command, current, ct);
+        private Task<HttpResponseMessage> SendAsync(Profile profile, string action, Guid command, Guid? lease,
+            CancellationToken ct, LocalRole effectiveRole)
+        {
+            if (AssignOnWaitingRead && lease.HasValue)
+            {
+                PushAssignment(lease.Value);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            }
+            SignaledToAwait = true;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound)
+                { Content = JsonContent.Create(new PresenceError("assignment_not_found")) });
+        }
 
         internal Seat[] AuthorizedSeats() => [new(configured)];
         internal bool IsAuthorized(CoopSelection selection) => Eligible && selection == configured;
@@ -110,10 +180,8 @@ namespace SoulLink.Views
             ? new(settings, Host.GameSeats.ReadPresenceRide(selection), RideIsCurrent) : null;
         internal bool HasCompletedHostedRide(CoopSelection selection, Guid command) => command != Guid.Empty &&
             Host.GameSeats.ReadSettledHostedRide(selection, command)?.CompletedOnlineCommand == command;
-        internal bool? ReadHostedRideFailure(CoopSelection selection, string account, Guid command, bool refresh) =>
+        internal CoopHostedRideFailure? ReadHostedRideSettlement(CoopSelection selection, string account, Guid command, bool refresh) =>
             Host.GameSeats.ReadSettledHostedRide(selection, command) is { } ride && ride.LocalAccountId == account &&
-                ride.CompletedOnlineCommand != command ? VerifiedFailure : false;
-        internal bool HasFailedHostedRide(CoopSelection selection, string account, Guid command, bool refresh) =>
-            ReadHostedRideFailure(selection, account, command, refresh) == true;
+                ride.CompletedOnlineCommand != command ? VerifiedFailure : CoopHostedRideFailure.None;
     }
 }

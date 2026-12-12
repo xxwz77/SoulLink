@@ -7,6 +7,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
 using System.Text;
@@ -85,15 +86,64 @@ internal static partial class DesktopPlugins
     private sealed record Settings(Offer? Installed, bool Enabled, Offer? Pending = null, Offer? Previous = null,
         bool AllowsOffline = false, Offer? AuthorAnchor = null, string? SkippedAutoVersion = null);
     private sealed record Bundle(Offer Offer, PluginLoadContext? Context, ISoulLinkDesktopPlugin Instance,
-        Func<bool>? Suspend, Action? Resume, string? PackageDirectory = null)
+        Func<bool>? Suspend, Action? Resume, string? PackageDirectory = null, IDisposable? PackageProof = null)
     {
         internal void Unload()
         {
             Context?.Unload();
+            PackageProof?.Dispose();
             if (PackageDirectory != null) RemoveCommunityDirectory(PackageDirectory);
         }
     }
     private sealed record ActivePlugin(Bundle Bundle, object Session);
+
+    private enum AutoUpdateSource { Poll, RepositoryEvent }
+
+    private sealed class AutoUpdateSchedule
+    {
+        private const long PollIntervalMs = 30 * 60 * 1_000;
+        private const long MinimumCheckIntervalMs = 10 * 1_000;
+        private readonly object gate = new();
+        private string? latestRevision;
+        private string? checkedRevision;
+        private long nextPoll;
+        private long nextEventCheck;
+
+        internal bool ReceiveRevision(string? revision)
+        {
+            if (revision is not { Length: 64 } || revision.Any(c => c is not (>= '0' and <= '9' or >= 'a' and <= 'f')))
+                return false;
+            lock (gate)
+            {
+                bool wasPending = latestRevision != checkedRevision;
+                latestRevision = revision;
+                return !wasPending && latestRevision != checkedRevision;
+            }
+        }
+
+        internal bool HasPendingNotice(long? now)
+        {
+            lock (gate) return latestRevision != checkedRevision && (!now.HasValue || now.Value >= nextEventCheck);
+        }
+
+        internal void ResetPoll()
+        {
+            lock (gate) nextPoll = 0;
+        }
+
+        internal AutoUpdateSource? BeginCheck(long now)
+        {
+            lock (gate)
+            {
+                bool notified = latestRevision != checkedRevision && now >= nextEventCheck;
+                if (!notified && now < nextPoll) return null;
+                checkedRevision = latestRevision;
+                nextPoll = now + PollIntervalMs;
+                nextEventCheck = now + MinimumCheckIntervalMs;
+                return notified ? AutoUpdateSource.RepositoryEvent : AutoUpdateSource.Poll;
+            }
+        }
+    }
 
     private sealed class PluginLoadContext() : AssemblyLoadContext(isCollectible: true)
     {
@@ -107,7 +157,8 @@ internal static partial class DesktopPlugins
     private static IDisposable? updateRetry;
     private static volatile CatalogSnapshot? catalog;
     private static object? lastReconciledSession;
-    private static DateTimeOffset nextAutoUpdateCheck;
+    private static readonly ConditionalWeakTable<object, AutoUpdateSchedule> autoUpdateSchedules = new();
+    private static int reconcileQueued;
     private static bool started;
     private static bool stopping;
     internal static bool IsReplacing => FindSlot(MojanId)!.Replacing;
@@ -166,6 +217,7 @@ internal static partial class DesktopPlugins
         started = true;
         RestoreModuleSlots();
         RemoteLink.Changed += AccountChanged;
+        RemoteLink.DesktopPluginRepositoryChanged += OnRepositoryChanged;
         retry = TickHub.Register("桌面插件账号校验", 60, AccountChanged);
         AccountChanged();
     }
@@ -174,6 +226,7 @@ internal static partial class DesktopPlugins
     {
         stopping = true;
         RemoteLink.Changed -= AccountChanged;
+        RemoteLink.DesktopPluginRepositoryChanged -= OnRepositoryChanged;
         retry?.Dispose();
         updateRetry?.Dispose();
         foreach (var slot in Slots) slot.Shutdown();
@@ -224,12 +277,25 @@ internal static partial class DesktopPlugins
     private static void AccountChanged()
     {
         if (stopping || System.Windows.Application.Current?.Dispatcher is not { HasShutdownStarted: false } dispatcher) return;
+        if (Interlocked.CompareExchange(ref reconcileQueued, 1, 0) != 0) return;
         _ = dispatcher.InvokeAsync(() => _ = ReconcileAccountAsync());
     }
 
+    private static void OnRepositoryChanged(object session, string? revision)
+    {
+        if (IsCurrentSession(session) && autoUpdateSchedules.GetValue(session, static _ => new()).ReceiveRevision(revision) &&
+            App.Config.Settings.AutoUpdateDesktopModules)
+            AccountChanged();
+    }
+
+    private static bool HasPendingAutoUpdateNotice(long? now = null)
+        => App.Config.Settings.AutoUpdateDesktopModules && RemoteLink.DesktopPluginSession is { } session &&
+            autoUpdateSchedules.TryGetValue(session, out var schedule) && schedule.HasPendingNotice(now);
+
     internal static void AutoUpdateSettingChanged()
     {
-        nextAutoUpdateCheck = default;
+        if (RemoteLink.DesktopPluginSession is { } session && autoUpdateSchedules.TryGetValue(session, out var schedule))
+            schedule.ResetPoll();
         if (App.Config.Settings.AutoUpdateDesktopModules) AccountChanged();
     }
 
@@ -240,13 +306,13 @@ internal static partial class DesktopPlugins
     {
         if (stopping) return;
         await Changes.WaitAsync();
+        Interlocked.Exchange(ref reconcileQueued, 0);
         bool notify = false;
         try
         {
             if (stopping) return;
             var session = RemoteLink.DesktopPluginSession;
             notify = !ReferenceEquals(lastReconciledSession, session);
-            if (notify) nextAutoUpdateCheck = default;
             lastReconciledSession = session;
             if (session == null) catalog = null;
             foreach (var slot in Slots)
@@ -263,25 +329,32 @@ internal static partial class DesktopPlugins
 
     private static async Task<bool> CheckForAutoUpdatesAsync(object session)
     {
-        var now = DateTimeOffset.UtcNow;
         if (!App.Config.Settings.AutoUpdateDesktopModules || !IsCurrentSession(session)
-            || now < nextAutoUpdateCheck) return false;
+            || autoUpdateSchedules.GetValue(session, static _ => new()).BeginCheck(Environment.TickCount64) is not { } source)
+            return false;
 
-        nextAutoUpdateCheck = now.AddMinutes(30);
         var installed = Slots.Where(slot => slot.HasInstalledModule && IsAutoUpdateSelected(slot.Id)).ToArray();
         if (installed.Length == 0) return false;
 
         await RefreshCatalogAsync(session, CancellationToken.None);
-        if (CurrentCatalog is not { Error: null } current) return true;
+        if (!IsCurrentSession(session)) return false;
+        if (CurrentCatalog is not { Error: null } current)
+        {
+            ApplicationLog.Write("app", $"[DesktopPlugins.AutoUpdate] source={source} catalog=unavailable selected={installed.Length}");
+            return true;
+        }
 
+        int failures = 0;
         foreach (var slot in installed)
         {
             if (!IsCurrentSession(session)) break;
             if (!IsAutoUpdateSelected(slot.Id)) continue;
             if (!current.Repository.Published.TryGetValue(slot.Id, out var offer)) continue;
             try { await slot.AutoUpdateAsync(offer, session); }
-            catch (Exception ex) { slot.ReportFailure(ex); }
+            catch (Exception ex) { failures++; slot.ReportFailure(ex); }
         }
+        if (IsCurrentSession(session))
+            ApplicationLog.Write("app", $"[DesktopPlugins.AutoUpdate] source={source} catalog=checked selected={installed.Length} errors={failures}");
         return true;
     }
 
@@ -481,7 +554,7 @@ internal static partial class DesktopPlugins
     {
         try
         {
-            if (!stopping && Slots.Any(slot => slot.HasPendingHotUpdate))
+            if (!stopping && (Slots.Any(slot => slot.HasPendingHotUpdate) || HasPendingAutoUpdateNotice()))
                 updateRetry ??= TickHub.Register("桌面插件热更新", 3, () => _ = RetryUpdateAsync());
             else
             {
@@ -514,16 +587,21 @@ internal static partial class DesktopPlugins
 
     private static async Task RetryUpdateAsync()
     {
-        if (stopping || !await Changes.WaitAsync(0)) return;
+        if (stopping) return;
+        if (HasPendingAutoUpdateNotice(Environment.TickCount64)) AccountChanged();
+        if (!await Changes.WaitAsync(0)) return;
+        bool notify = false;
         try
         {
             foreach (var slot in Slots.Where(slot => slot.HasPendingHotUpdate))
             {
+                var before = slot.ObservedState;
                 try { await slot.RetryAsync(); }
                 catch (Exception ex) { slot.ReportFailure(ex); }
+                notify |= before != slot.ObservedState;
             }
         }
-        finally { ReleaseChange(); }
+        finally { ReleaseChange(notify); }
     }
 
     private static bool IsCurrentSession(object session)
@@ -552,7 +630,7 @@ internal static partial class DesktopPlugins
             plugin.Bundle.Instance is not CommunityDesktopModule { IsRunning: false } ? plugin : null;
         internal bool OwnsActivation(CommunityDesktopModule module) => active is { } plugin &&
             ReferenceEquals(plugin.Bundle.Instance, module) && IsCurrentActivation(plugin.Session);
-        internal bool HasPendingHotUpdate => state is { Enabled: true, Pending: not null } && CurrentPlugin?.Bundle.Suspend != null;
+        internal bool HasPendingHotUpdate => state is { Enabled: true, Pending: not null } && CurrentPlugin != null;
 
         internal void Shutdown()
         {
@@ -591,10 +669,8 @@ internal static partial class DesktopPlugins
                 IsCurrentActivation(plugin.Session) ? community.RuntimeFailure : null;
             string? status = settings.Pending == null ? null : !settings.Enabled ? "新版会在启用时生效。"
                 : settings.Pending.IsCommunity ? "正在验证新版能否启动。"
-                : running is { Suspend: null } ? "新版已下载。停用后重新启用插件即可切换。"
-                : Id == ExperimentalModule.FreeRdpId && running != null
-                    ? "请在「远程控制」逐个点击「断开」，关闭全部 FreeRDP 画面后会自动切换新版。远端 Windows 会话和挂机程序会继续运行。"
-                : "正在等当前任务结束，空闲后会自动切换。";
+                : running?.Suspend == null ? "新版已下载，正在切换。"
+                : "当前连接或任务结束后将自动切换新版。";
             if (Id == RouteUploadId && IsSignedIn && available == null && settings.Installed == null && status == null)
                 status = "路线上传需由后台管理员单独授权。";
             if (IsGeneric && IsSignedIn && available == null && settings.Installed == null && status == null)
@@ -880,7 +956,9 @@ internal static partial class DesktopPlugins
                 return;
             }
             var previous = active;
-            if (previous != null && previous.Bundle.Suspend?.Invoke() != true)
+            // StopAsync is the normal hand-off. Only modules that own ongoing
+            // work need to defer it until their update guard reports idle.
+            if (previous?.Bundle.Suspend is { } suspend && !suspend())
             {
                 if (rollbackOffer != null) throw new InvalidOperationException("当前模块暂不能安全切换，请空闲后重试。");
                 return;
@@ -892,7 +970,7 @@ internal static partial class DesktopPlugins
             try
             {
                 candidate = GetBundle(offer);
-                if (!IsCurrentSession(session)) return;
+                if (!IsCurrentActivation(session)) return;
                 Replacing = previous != null;
                 if (previous != null)
                 {
@@ -930,7 +1008,7 @@ internal static partial class DesktopPlugins
             {
                 var reason = phase + "失败，已保留原版本。";
                 ApplicationLog.Write("app", $"[DesktopPlugins.HotUpdate] id={Id} version={offer.Version} phase={phase} error={failure.GetType().Name}");
-                if (leavingOld && previous != null && IsCurrentSession(session))
+                if (leavingOld && previous != null && IsCurrentActivation(session))
                 {
                     try
                     {
@@ -1045,11 +1123,12 @@ internal static partial class DesktopPlugins
             }
             var context = new PluginLoadContext();
             string? packageDirectory = null;
+            IDisposable? packageProof = null;
             try
             {
                 if (offer.Id == SoulLinkRdpModule.Id)
                     packageDirectory = Directory.CreateTempSubdirectory("SoulLink-Module-").FullName;
-                using var stream = ExtractPlugin(offer, bytes, packageDirectory);
+                using var stream = ExtractPlugin(offer, bytes, packageDirectory, out packageProof);
                 var assembly = context.LoadFromStream(stream);
                 using var scope = context.EnterContextualReflection();
                 var type = definition.EntryPoint is { } entry
@@ -1063,15 +1142,19 @@ internal static partial class DesktopPlugins
                         throw new InvalidDataException("SoulLink RDP 模块接口不兼容。");
                     rdp.BindVerifiedPackage(Path.Combine(packageDirectory, A3PinnedNativeBundle.DeferredPackageDirectory));
                 }
+                if (plugin is IDesktopModuleUpdateGuard guard)
+                    return new(offer, context, plugin, guard.TrySuspendForUpdate, guard.ResumeAfterFailedUpdate, packageDirectory, packageProof);
+                // Older published modules expose the same pair without an interface.
                 var suspend = type.GetMethod("TrySuspendForUpdate", Type.EmptyTypes);
                 var resume = type.GetMethod("ResumeAfterFailedUpdate", Type.EmptyTypes);
                 if (suspend?.ReturnType == typeof(bool) && resume?.ReturnType == typeof(void))
-                    return new(offer, context, plugin, suspend.CreateDelegate<Func<bool>>(plugin), resume.CreateDelegate<Action>(plugin), packageDirectory);
-                return new(offer, context, plugin, null, null, packageDirectory);
+                    return new(offer, context, plugin, suspend.CreateDelegate<Func<bool>>(plugin), resume.CreateDelegate<Action>(plugin), packageDirectory, packageProof);
+                return new(offer, context, plugin, null, null, packageDirectory, packageProof);
             }
             catch
             {
                 context.Unload();
+                packageProof?.Dispose();
                 if (packageDirectory != null) RemoveCommunityDirectory(packageDirectory);
                 throw;
             }
@@ -1435,32 +1518,10 @@ internal static partial class DesktopPlugins
         }
         bool declaresAuthor = item.Author != null || item.AuthorFingerprint != null || item.AuthorBindingSignature != null;
         bool requiresOfficialAuthor = item.IsOfficial && item.Id is ExperimentalModule.FreeRdpId or SoulLinkRdpModule.Id or "bgi-anomaly" or BgiJsRepositoryId or BgiTaskEditId or CoopDogfoodId;
-        if (item.Id == BgiTaskEditId && (!item.IsOfficial || item.Category != "bgi" || minimum < new Version(6, 16, 20)))
-            throw new InvalidDataException("BGI 任务编辑需要带展示签名的 BGI 功能拓展和 SoulLink 6.16.20 或更新版本。");
-        if (item.Id == SoulLinkRdpModule.Id && (!item.IsOfficial || item.Category != "soullink" ||
-            minimum < new Version(6, 8, 2)))
-            throw new InvalidDataException("SoulLink RDP 模块需要带展示签名的官方发布和 SoulLink 6.8.2 或更新版本。");
-        if (item.Id == SoulLinkRdpModule.Id && Version.Parse(item.Version) >= new Version(1, 0, 1) &&
-            minimum < new Version(6, 11, 2))
-            throw new InvalidDataException("SoulLink RDP 1.0.1 或更新版本需要 SoulLink 6.11.2 或更新版本。");
-        if (item.Id == SoulLinkRdpModule.Id && Version.Parse(item.Version) >= new Version(1, 0, 3) &&
-            minimum < new Version(6, 16, 15))
-            throw new InvalidDataException("SoulLink RDP 1.0.3 的集成图形运行时需要 SoulLink 6.16.15 或更新版本。");
-        if (item.Id == SoulLinkRdpModule.Id && Version.Parse(item.Version) >= new Version(1, 0, 4) &&
-            minimum < new Version(6, 16, 16))
-            throw new InvalidDataException("SoulLink RDP 1.0.4 的本机图形设备选择需要 SoulLink 6.16.16 或更新版本。");
-        if (item.Id == SoulLinkRdpModule.Id && Version.Parse(item.Version) >= new Version(1, 0, 5) &&
-            minimum < new Version(6, 16, 17))
-            throw new InvalidDataException("SoulLink RDP 1.0.5 的主动断开和软件停传需要 SoulLink 6.16.17 或更新版本。");
-        if (item.Id == SoulLinkRdpModule.Id && Version.Parse(item.Version) >= new Version(1, 0, 6) &&
-            minimum < new Version(6, 16, 18))
-            throw new InvalidDataException("SoulLink RDP 1.0.6 的图形运行时需要 SoulLink 6.16.18 或更新版本。");
-        if (item.Id == SoulLinkRdpModule.Id && Version.Parse(item.Version) >= new Version(1, 0, 7) &&
-            minimum < new Version(6, 16, 19))
-            throw new InvalidDataException("SoulLink RDP 1.0.7 的图形运行时需要 SoulLink 6.16.19 或更新版本。");
-        if (item.Id == SoulLinkRdpModule.Id && Version.Parse(item.Version) >= new Version(1, 0, 8) &&
-            minimum < new Version(7, 0, 3))
-            throw new InvalidDataException("SoulLink RDP 1.0.8 的协商组件需要 SoulLink 7.0.3 或更新版本。");
+        if (item.Id == BgiTaskEditId && (!item.IsOfficial || item.Category != "bgi"))
+            throw new InvalidDataException("BGI 任务编辑需要带展示签名的官方 BGI 功能拓展。");
+        if (item.Id == SoulLinkRdpModule.Id && (!item.IsOfficial || item.Category != "soullink"))
+            throw new InvalidDataException("SoulLink RDP 模块需要带展示签名的官方发布。");
         bool officialAuthor = item.IsOfficial && (requiresOfficialAuthor || declaresAuthor);
         bool devFreeRdp = item.Id == ExperimentalModule.FreeRdpId && item.Author == DevFreeRdpAuthor
             && AllowsDevFreeRdpPreview(AppIdentity.ExeDir);
@@ -1527,8 +1588,11 @@ internal static partial class DesktopPlugins
         return bytes;
     }
 
-    private static MemoryStream ExtractPlugin(Offer offer, byte[] bytes, string? packageDirectory = null)
+    private static MemoryStream ExtractPlugin(Offer offer, byte[] bytes) => ExtractPlugin(offer, bytes, null, out _);
+
+    private static MemoryStream ExtractPlugin(Offer offer, byte[] bytes, string? packageDirectory, out IDisposable? packageProof)
     {
+        packageProof = null;
         using var zip = new ZipArchive(new MemoryStream(bytes), ZipArchiveMode.Read);
         if (zip.GetEntry("plugin.dll") is not { Length: > 0 and <= PackageLimit } plugin)
             throw new InvalidDataException("插件包内容无效。");
@@ -1549,7 +1613,12 @@ internal static partial class DesktopPlugins
         source.ReadExactly(dll);
         if (source.ReadByte() != -1) throw new InvalidDataException("插件包内容超出声明大小。");
         if (packageDirectory != null)
-            SoulLinkRdpModule.ExtractPayload(zip, packageDirectory, Version.Parse(offer.Version));
+        {
+            var payload = SoulLinkRdpModule.VerifiedPayload.Read(zip);
+            SoulLinkRdpModule.ExtractPayload(zip, packageDirectory, payload);
+            packageProof = SoulLinkRdpModule.RegisterVerifiedPayload(
+                Path.Combine(packageDirectory, A3PinnedNativeBundle.DeferredPackageDirectory), payload);
+        }
         return new MemoryStream(dll, writable: false);
     }
 

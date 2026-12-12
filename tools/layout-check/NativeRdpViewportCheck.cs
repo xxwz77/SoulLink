@@ -170,13 +170,18 @@ internal static class NativeRdpViewportCheck
             outer.Visibility = Visibility.Collapsed;
             outer.Visibility = Visibility.Visible;
             Render();
-            Require(intent.HasValue && first.ReadRemotePauseIntent() == intent &&
+            Require(intent is { AllowsAbsentBgi: false } && first.ReadRemotePauseIntent() == intent &&
                 first.FreezeState == NativeTabFreezeState.Retained && !first.ReadPresentationDemand(0).Visible,
                 "page return preserves the established GPU pause");
             first.SetCaptureInUse(true);
             Require(first.ReadRemotePauseIntent() == null && !first.ReadPresentationDemand(0).Visible,
                 "recording revokes GPU remote suppression independently of the local pause");
             first.SetCaptureInUse(false);
+            first.SetGraphicsMode(DevGraphicsMode.Auto);
+            first.SetAutoProtection(false, true);
+            first.ObserveFrozenPoll(first.PresentationStamp);
+            Require(first.ReadRemotePauseIntent() is { AllowsAbsentBgi: true },
+                "only GPU automatic pause admits a proven process absence");
             first.SetGraphicsMode(DevGraphicsMode.Normal);
             Layout(ConsoleLayoutMode.Single, second);
 
@@ -305,6 +310,10 @@ internal static class NativeRdpViewportCheck
         Require(!budget.Exceeded(50000, 3, namedLogin: true) && !budget.Exceeded(61999, 3, namedLogin: true) &&
             budget.Exceeded(62000, 3, namedLogin: true), "new drawable target earns its own exact 12-second first-frame budget");
 
+        Require(NativeGpuTabViewport.DescribeCodecs(8) == "Progressive 软解" &&
+            NativeGpuTabViewport.DescribeCodecs(9) == "AVC420 + Progressive 软解" &&
+            NativeGpuTabViewport.DescribeCodecs(16) == "ClearCodec 软解" &&
+            NativeGpuTabViewport.DescribeCodecs(32) == "未压缩", "GPU composition distinguishes software tiles from hardware decode");
         Require(NativeGpuPicturePolicy.ReadFailure(1, 2, 2, 5, 0) == NativeGpuFailureEvidence.CodecParameters &&
             NativeGpuPicturePolicy.ReadFailure(1, 2, 2, 7, 0) == NativeGpuFailureEvidence.DecodeOrCompose &&
             NativeGpuPicturePolicy.ReadFailure(1, 2, 2, 9, 0x887A0005) == NativeGpuFailureEvidence.DeviceRemoved,
@@ -450,7 +459,8 @@ internal static class NativeRdpViewportCheck
         paused.SetViewportVisible(false);
         NativeTabPresentation.SetBackgroundIdle(remoteMount,true);
         var background=paused.PlanPoll().RemoteModeStillCurrent;
-        Require(background?.Invoke()==true,"verified hidden idle software view requests suppression");
+        Require(background?.Invoke()==true && !paused.PlanPoll().AllowsAbsentBgi,
+            "verified hidden idle software view requires a running BetterGI idle reply");
         NativeTabPresentation.SetCaptureInUse(remoteMount,true);
         Require(background?.Invoke()==false && !paused.PlanPoll().RequestsRemotePause,"capture revokes background suppression");
         NativeTabPresentation.SetCaptureInUse(remoteMount,false);
@@ -463,7 +473,7 @@ internal static class NativeRdpViewportCheck
         NativeTabPresentation.TrySet(remoteMount, DevGraphicsMode.RemotePause);
         var manualIntent = paused.PlanPoll().RemoteModeStillCurrent;
         NativeTabPresentation.SetViewportVisible(remoteMount, false);
-        Require(manualIntent?.Invoke() == true && paused.PlanPoll() is { Visible: false, RequestsRemotePause: true },
+        Require(manualIntent?.Invoke() == true && paused.PlanPoll() is { Visible: false, RequestsRemotePause: true, AllowsAbsentBgi: false },
             "page exit or minimize does not cancel an established manual pause or request a copy");
         NativeTabPresentation.SetViewportVisible(remoteMount, true);
         Require(manualIntent?.Invoke() == true && paused.PlanPoll() is { Visible: false, RequestsRemotePause: true },
@@ -473,7 +483,7 @@ internal static class NativeRdpViewportCheck
         var autoIntent = paused.PlanPoll().RemoteModeStillCurrent;
         NativeTabPresentation.SetViewportVisible(remoteMount, false);
         NativeTabPresentation.SetViewportVisible(remoteMount, true);
-        Require(autoIntent?.Invoke() == true && paused.PlanPoll() is { Visible: false, RequestsRemotePause: true },
+        Require(autoIntent?.Invoke() == true && paused.PlanPoll() is { Visible: false, RequestsRemotePause: true, AllowsAbsentBgi: true },
             "confirmed automatic CPU pause stays on the same remote intent across local visibility switches");
         NativeTabPresentation.SetCaptureInUse(remoteMount, true);
         NativeTabPresentation.SetViewportVisible(remoteMount, false);
@@ -699,7 +709,7 @@ namespace SoulLink.Services
     internal readonly record struct RdpAutoBgiStatus;
     internal static class DevGraphicsModePolicy { internal static TimeSpan ReducedInterval => TimeSpan.FromMilliseconds(250); }
     internal readonly record struct EndurancePresentation(bool Visible, long LastPainted, bool Coalescing, bool RequestsRemotePause,
-        Func<bool>? RemoteModeStillCurrent);
+        Func<bool>? RemoteModeStillCurrent, bool AllowsAbsentBgi = false);
     internal sealed class EnduranceFrame;
     internal sealed record EndurancePoll(EnduranceFrame? Frame, bool NamedLogin, long AcceptedPdus = 0, DevNativeOutputStatus? Output = null);
     internal static class RdpRemoteMaskSession { internal sealed record Marker(int X, int Y, byte Nonce); }

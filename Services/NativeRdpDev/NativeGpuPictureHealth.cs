@@ -15,7 +15,7 @@ internal static class NativeGpuPicturePolicy
         {
             1 => NativeGpuFailureEvidence.CapabilityRejected,
             5 => NativeGpuFailureEvidence.CodecParameters,
-            7 => NativeGpuFailureEvidence.DecodeOrCompose,
+            3 or 6 or 7 or 8 => NativeGpuFailureEvidence.DecodeOrCompose,
             9 => NativeGpuFailureEvidence.DeviceRemoved,
             _ => unchecked((int)hresult) < 0 ? NativeGpuFailureEvidence.FailedHresult : NativeGpuFailureEvidence.None,
         };
@@ -23,6 +23,8 @@ internal static class NativeGpuPicturePolicy
 
     internal static string Codec(uint wire) => wire switch
     {
+        0x08 => "clearcodec",
+        0x09 => "progressive",
         0x0B => "avc420",
         0x0E => "avc444",
         0x0F => "avc444v2",

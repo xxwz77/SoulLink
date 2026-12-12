@@ -147,9 +147,9 @@
                                           Click="NativeViewModeItem_Click" />
                                 <MenuItem x:Name="NativeViewModeHidden" Header="暂停（停止本地刷新，远端继续传输）" IsCheckable="True"
                                           Click="NativeViewModeItem_Click" />
-                                <MenuItem x:Name="NativeViewModeAuto" Header="自动（无操作时暂停，BGI 空闲后尝试冻结）" IsCheckable="True"
+                                <MenuItem x:Name="NativeViewModeAuto" Header="自动（无操作时本地冻结，确认 BGI 空闲或未运行后请求停传）" IsCheckable="True"
                                           Click="NativeViewModeItem_Click" />
-                                <MenuItem x:Name="NativeViewModeRemotePause" Header="冻结（BGI 空闲时请求远端停传，实验性）" IsCheckable="True"
+                                <MenuItem x:Name="NativeViewModeRemotePause" Header="冻结（需运行中的 BGI 确认空闲，实验性）" IsCheckable="True"
                                           Click="NativeViewModeItem_Click" />
                             </ContextMenu>
                         </Button.ContextMenu>
@@ -434,19 +434,17 @@
                                                                Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,4,0,0" />
                                                 </StackPanel>
                                                 <StackPanel x:Name="NativeGraphicsSettings" Visibility="Collapsed" Style="{StaticResource AccountConfigField}">
-                                                    <TextBlock x:Name="NativeGraphicsDeviceLabel" Text="SoulLink RDP 图形设备" Style="{StaticResource Label}" />
+                                                    <TextBlock x:Name="NativeGraphicsDeviceLabel" Text="图形解码设备" Style="{StaticResource Label}" />
                                                     <ComboBox x:Name="NativeGraphicsDeviceCombo" Margin="0,6,0,0" DisplayMemberPath="Label"
                                                               SelectionChanged="NativeGraphicsDevice_SelectionChanged"
                                                               AutomationProperties.LabeledBy="{Binding ElementName=NativeGraphicsDeviceLabel}">
                                                         <ComboBox.ItemContainerStyle>
                                                             <Style TargetType="ComboBoxItem" BasedOn="{StaticResource {x:Type ComboBoxItem}}">
                                                                 <Setter Property="IsEnabled" Value="{Binding Available}" />
+                                                                <Setter Property="ToolTip" Value="{Binding Description}" />
                                                             </Style>
                                                         </ComboBox.ItemContainerStyle>
                                                     </ComboBox>
-                                                    <StackPanel x:Name="NativeGraphicsCodecPanel" Visibility="Collapsed" Margin="0,8,0,0">
-                                                        <TextBlock Text="图形编码：自动协商" Style="{StaticResource Label}" />
-                                                    </StackPanel>
                                                     <TextBlock x:Name="NativeGraphicsCurrent" Style="{StaticResource Caption}"
                                                                TextWrapping="Wrap" Margin="0,6,0,0" />
                                                     <TextBlock x:Name="NativeGraphicsHelp" Style="{StaticResource Caption}"

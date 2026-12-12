@@ -159,6 +159,9 @@ public partial class ConsolePage
         bool changed=row.Account.RdpBackend!=backend;
         bool leavingNative=changed && row.Account.RdpBackend==RdpClientBackend.SoulLink;
         row.Account.RdpBackend=backend;
+        if(changed && backend==RdpClientBackend.SoulLink && row.Account.RdpNativeGraphicsAdapter==null &&
+            _nativeRdpModule is Plugins.ISoulLinkRdpDevicePolicy policy && IsNativeGpuAccount(row.Account))
+            row.Account.RdpNativeGraphicsAdapter=policy.DefaultDevice;
         if(leavingNative)_=StopNativeBackgroundAsync(row.Account.Id);
         RefreshExistingScaleChoiceFor(row.Account);
         var wasLoadingScale=_loadingConfig;

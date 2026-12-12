@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -14,17 +16,66 @@ internal static class SoulLinkRdpModule
 
     internal const string Id = "soullink-rdp";
     private const string PayloadDirectory = A3PinnedNativeBundle.DeferredPackageDirectory;
-    private static readonly (string Name, string? Sha256)[] Payload =
+    private static readonly string[] NativeFiles =
     [
-        ("libc++.dll", A3PinnedNativeBundle.LibCppHash),
-        ("libunwind.dll", A3PinnedNativeBundle.LibUnwindHash),
-        ("soullink_official_login.dll", A3PinnedNativeBundle.DeferredPackageHash),
-        ("soullink_official_login_a3_gpu.dll", A3PinnedNativeBundle.A3GpuHash),
-        ("soullink_official_login_a3_wake.dll", A3PinnedNativeBundle.A3InputWakeHash),
-        ("LICENSE-IronRDP-APACHE", null),
-        ("LICENSE-IronRDP-MIT", null),
-        ("LICENSE-LLVM-MinGW.txt", null)
+        "libc++.dll", "libunwind.dll", "soullink_official_login.dll",
+        "soullink_official_login_a3_gpu.dll", "soullink_official_login_a3_wake.dll"
     ];
+    private static readonly string[] LicenseFiles =
+        ["LICENSE-IronRDP-APACHE", "LICENSE-IronRDP-MIT", "LICENSE-LLVM-MinGW.txt"];
+    private static readonly ConcurrentDictionary<string, VerifiedPayload> VerifiedPackages =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal sealed class VerifiedPayload
+    {
+        private readonly string[] _hashes;
+
+        private VerifiedPayload(string[] hashes) => _hashes = hashes;
+
+        // The input archive has already passed the signed release, ZIP digest and author checks.
+        internal static VerifiedPayload Read(ZipArchive archive) => new(NativeFiles.Select(name =>
+        {
+            using var source = archive.GetEntry(PayloadDirectory + "/" + name)!.Open();
+            return Convert.ToHexString(SHA256.HashData(source));
+        }).ToArray());
+
+        internal string[] ForWorker() => (string[])_hashes.Clone();
+
+        // Only called after the worker has authenticated the parent and its bootstrap.
+        internal static VerifiedPayload? FromWorker(string[]? hashes) =>
+            hashes != null && hashes.Length == NativeFiles.Length &&
+            hashes.All(hash => hash is { Length: 64 } && hash.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F'))
+                ? new((string[])hashes.Clone()) : null;
+
+        internal string? HashOf(string name)
+        {
+            int index = Array.IndexOf(NativeFiles, name);
+            return index < 0 ? null : _hashes[index];
+        }
+
+        internal IEnumerable<(string Name, string Hash)> Files =>
+            NativeFiles.Zip(_hashes);
+    }
+
+    internal static bool IsExtractedPackage(string path) =>
+        string.Equals(Path.GetFileName(path), PayloadDirectory, StringComparison.OrdinalIgnoreCase) &&
+        Path.GetFileName(Path.GetDirectoryName(path))?.StartsWith("SoulLink-Module-", StringComparison.OrdinalIgnoreCase) == true;
+
+    internal static VerifiedPayload? ReadVerifiedPayload(string path) =>
+        VerifiedPackages.TryGetValue(path, out var payload) ? payload : null;
+
+    internal static IDisposable RegisterVerifiedPayload(string path, VerifiedPayload payload)
+    {
+        if (!IsExtractedPackage(path) || !VerifiedPackages.TryAdd(path, payload))
+            throw new InvalidDataException("SoulLink RDP 原生组件的审核记录与安装目录不匹配。");
+        return new PackageRegistration(path, payload);
+    }
+
+    private sealed class PackageRegistration(string path, VerifiedPayload payload) : IDisposable
+    {
+        public void Dispose() =>
+            VerifiedPackages.TryRemove(new KeyValuePair<string, VerifiedPayload>(path, payload));
+    }
 
     internal static ISoulLinkRdpModule? Active =>
         DesktopPlugins.GetActive(Id) as ISoulLinkRdpModule;
@@ -77,61 +128,29 @@ internal static class SoulLinkRdpModule
     };
 
     internal static bool ValidArchive(ZipArchive archive) =>
-        archive.Entries.Count == Payload.Length + 2 &&
-        Payload.All(file => archive.GetEntry(PayloadDirectory + "/" + file.Name) is { Length: > 0 and <= 32 * 1024 * 1024 });
+        archive.Entries.Count == NativeFiles.Length + LicenseFiles.Length + 2 &&
+        NativeFiles.Concat(LicenseFiles).All(name =>
+            archive.GetEntry(PayloadDirectory + "/" + name) is { Length: > 0 and <= 32 * 1024 * 1024 });
 
     internal static bool SupportsConfiguredTargets(string package)
     {
-        using var file=File.OpenRead(Path.Combine(package,"soullink_official_login.dll"));
-        return Convert.ToHexString(SHA256.HashData(file)) is
-            A3PinnedNativeBundle.DeferredPackageHash or A3PinnedNativeBundle.DeferredV7Hash or
-            A3PinnedNativeBundle.DeferredV4Hash or A3PinnedNativeBundle.ConfiguredTargetsV1Hash;
+        using var baseline = A3PinnedNativeBundle.OpenDeferred(package, EnduranceSlot.A2);
+        return baseline?.VerifyDeferredAbiWithoutSocket() == true && baseline.SupportsConfiguredTargets();
     }
 
-    internal static bool IsPreviousPayloadHash(string expected, string observed) => expected switch
-    {
-        A3PinnedNativeBundle.DeferredPackageHash => observed is
-            A3PinnedNativeBundle.LegacyDeferredPackageHash or A3PinnedNativeBundle.ConfiguredTargetsV1Hash or
-            A3PinnedNativeBundle.DeferredV4Hash or A3PinnedNativeBundle.DeferredV7Hash,
-        A3PinnedNativeBundle.A3GpuHash => observed is A3PinnedNativeBundle.A3GpuV1Hash or A3PinnedNativeBundle.A3GpuV2Hash or
-            A3PinnedNativeBundle.A3GpuV3Hash or A3PinnedNativeBundle.A3GpuV4Hash or A3PinnedNativeBundle.A3GpuV5Hash or
-            A3PinnedNativeBundle.A3GpuV6Hash or A3PinnedNativeBundle.A3GpuV7Hash,
-        A3PinnedNativeBundle.A3InputWakeHash => observed is A3PinnedNativeBundle.A3InputWakeV1Hash or
-            A3PinnedNativeBundle.A3InputWakeV4Hash or A3PinnedNativeBundle.A3InputWakeV7Hash,
-        _ => false
-    };
-
-    internal static void ExtractPayload(ZipArchive archive, string directory, Version version)
+    internal static void ExtractPayload(ZipArchive archive, string directory, VerifiedPayload verified)
     {
         string payload = Path.Combine(directory, PayloadDirectory);
         Directory.CreateDirectory(payload);
-        foreach (var (name, hash) in Payload)
+        foreach (string name in NativeFiles.Concat(LicenseFiles))
         {
             var entry = archive.GetEntry(PayloadDirectory + "/" + name)!;
             string target = Path.Combine(payload, name);
             entry.ExtractToFile(target);
-            if (hash == null) continue;
+            if (verified.HashOf(name) is not { } expected) continue;
             using var file = File.OpenRead(target);
-            string expected = hash switch
-            {
-                A3PinnedNativeBundle.DeferredPackageHash when version < new Version(1, 0, 2) => version < new Version(1, 0, 1)
-                    ? A3PinnedNativeBundle.LegacyDeferredPackageHash : A3PinnedNativeBundle.ConfiguredTargetsV1Hash,
-                A3PinnedNativeBundle.A3GpuHash when version < new Version(1, 0, 2) => A3PinnedNativeBundle.A3GpuV1Hash,
-                A3PinnedNativeBundle.A3GpuHash when version < new Version(1, 0, 3) => A3PinnedNativeBundle.A3GpuV2Hash,
-                A3PinnedNativeBundle.A3GpuHash when version < new Version(1, 0, 4) => A3PinnedNativeBundle.A3GpuV3Hash,
-                A3PinnedNativeBundle.A3InputWakeHash when version < new Version(1, 0, 2) => A3PinnedNativeBundle.A3InputWakeV1Hash,
-                A3PinnedNativeBundle.DeferredPackageHash when version < new Version(1, 0, 5) => A3PinnedNativeBundle.DeferredV4Hash,
-                A3PinnedNativeBundle.A3GpuHash when version < new Version(1, 0, 5) => A3PinnedNativeBundle.A3GpuV4Hash,
-                A3PinnedNativeBundle.A3GpuHash when version < new Version(1, 0, 6) => A3PinnedNativeBundle.A3GpuV5Hash,
-                A3PinnedNativeBundle.A3GpuHash when version < new Version(1, 0, 7) => A3PinnedNativeBundle.A3GpuV6Hash,
-                A3PinnedNativeBundle.A3InputWakeHash when version < new Version(1, 0, 5) => A3PinnedNativeBundle.A3InputWakeV4Hash,
-                A3PinnedNativeBundle.DeferredPackageHash when version < new Version(1, 0, 8) => A3PinnedNativeBundle.DeferredV7Hash,
-                A3PinnedNativeBundle.A3GpuHash when version < new Version(1, 0, 8) => A3PinnedNativeBundle.A3GpuV7Hash,
-                A3PinnedNativeBundle.A3InputWakeHash when version < new Version(1, 0, 8) => A3PinnedNativeBundle.A3InputWakeV7Hash,
-                _ => hash
-            };
             if (!string.Equals(Convert.ToHexString(SHA256.HashData(file)), expected, StringComparison.Ordinal))
-                throw new InvalidDataException("SoulLink RDP 原生组件与本版宿主的审核记录不一致。");
+                throw new InvalidDataException("SoulLink RDP 原生组件与已验证模块包不一致。");
         }
     }
 

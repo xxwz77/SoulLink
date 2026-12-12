@@ -9,7 +9,7 @@ namespace SoulLink.Views;
 
 public partial class ConsolePage
 {
-    private sealed record NativeDeviceOption(string Key,string Label,bool Available=true);
+    private sealed record NativeDeviceOption(string Key,string Label,bool Available=true,string? Description=null);
     private bool _loadingNativeGraphics;
 
     private bool IsNativeGpuAccount(Account account)
@@ -35,57 +35,65 @@ public partial class ConsolePage
 
     private string RefreshNativeGraphicsChoices(Account account,bool scoped)
     {
-        var available=new List<NativeDeviceOption> {new("","兼容 CPU 位图")};
+        var available=new List<NativeDeviceOption>();
         string selection=account.RdpNativeGraphicsAdapter??"";
         bool canUseGpu=HasNativeGpuRuntime(account);
-        bool gpuAvailable=false;
-        bool softwareAvailable=false,softwareSelected=false;
+        var policy=_nativeRdpModule as Plugins.ISoulLinkRdpDevicePolicy;
 #if NATIVE_A3_RETAINED_GPU
-        softwareSelected=selection==A3TabGraphicsDiagnostic.SoftwareDevice;
-        softwareAvailable=canUseGpu && _nativeRdpModule?.SupportsCpuGfx==true;
-        if(softwareAvailable || softwareSelected)
-            available.Add(new(A3TabGraphicsDiagnostic.SoftwareDevice,
-                softwareAvailable?"CPU · GFX 软件解码（实验性）":"CPU · GFX（需更新 SoulLink RDP）",softwareAvailable));
-        if(canUseGpu)
+        var adapters=canUseGpu?NativeGpuAdapter.Enumerate():[];
+        var devices=NativeGpuAdapter.PhysicalDevices(adapters);
+        if(A3TabGraphicsDiagnostic.SavedGraphics(selection,account.RdpNativeGraphicsCodec) is { } saved &&
+            saved.SavedDevice!=A3TabGraphicsDiagnostic.AutomaticDevice &&
+            NativeGpuAdapter.Resolve(saved,adapters) is { } current)
+            selection=current.PreferenceKey;
+        if(policy!=null && canUseGpu)
         {
-            var adapters=NativeGpuAdapter.Enumerate();
-            gpuAvailable=adapters.Count>0;
-            available.Add(new(A3TabGraphicsDiagnostic.AutomaticDevice,"自动选择 GPU",gpuAvailable));
-            var devices=adapters.GroupBy(adapter=>adapter.PreferenceKey).Select(group=>group.First()).ToArray();
-            foreach(var adapter in devices)
-            {
-                string label=adapter.Name;
-                if(devices.Count(item=>item.Name==adapter.Name)>1)
-                    label+=$"（{(adapter.SinglePciDevice?adapter.HardwareId:adapter.NodeLabel)}）";
-                available.Add(new(adapter.PreferenceKey,label));
-            }
-            if(!available.Any(item=>item.Key==selection) &&
-                A3TabGraphicsDiagnostic.SavedGraphics(selection,account.RdpNativeGraphicsCodec) is {} saved &&
-                NativeGpuAdapter.Resolve(saved,adapters) is {} current)
-                selection=current.PreferenceKey;
+            selection=policy.ResolveDevice(selection);
+            var models=devices.Select(d=>new Plugins.RdpGraphicsDevice(d.PreferenceKey,d.Name)).ToArray();
+            foreach(var item in policy.DeviceOptions(models))
+                available.Add(new(item.Key,item.Label,Description:item.Description));
         }
+        else
+        {
+            // Keep both CPU paths selectable when a legacy module exposes them separately.
+            var previous=_nativeRdpModule as Plugins.ISoulLinkRdpGraphicsPolicy;
+            available.Add(new("","CPU（兼容位图）"));
+            bool software=canUseGpu && _nativeRdpModule?.SupportsCpuGfx==true;
+            if(software || selection==A3TabGraphicsDiagnostic.SoftwareDevice)
+                available.Add(new(A3TabGraphicsDiagnostic.SoftwareDevice,previous?.CpuOptionName??"CPU（GFX 软件解码）",
+                    software,previous?.CpuOptionDescription));
+            if(canUseGpu)
+            {
+                available.Add(new(A3TabGraphicsDiagnostic.AutomaticDevice,"自动选择 GPU",devices.Length>0));
+                foreach(var group in devices.GroupBy(device=>device.Name))
+                {
+                    int index=0;
+                    foreach(var device in group.OrderBy(d=>d.PreferenceKey))
+                        available.Add(new(device.PreferenceKey,group.Count()>1?$"{device.Name} #{++index}":device.Name));
+                }
+            }
+        }
+#else
+        available.Add(new("","CPU"));
 #endif
-        if(!available.Any(item=>item.Key==selection))available.Add(new(selection,"已保存的 GPU 当前不可用",false));
+        if(!available.Any(item=>item.Key==selection))
+            available.Add(new(selection,"已保存的设备当前不可用",false,
+                policy==null?null:"已保留原设备设置，连接时将尝试其他可用的解码方式。"));
         var selected=available.First(item=>item.Key==selection);
         _loadingNativeGraphics=true;
         try
         {
             NativeGraphicsDeviceCombo.ItemsSource=available;
             NativeGraphicsDeviceCombo.SelectedItem=selected;
-            NativeGraphicsDeviceCombo.IsEnabled=IsNativeGpuAccount(account) && (softwareAvailable || gpuAvailable || selection.Length!=0);
-            NativeGraphicsCodecPanel.Visibility=canUseGpu && selection.Length!=0 && !softwareSelected?Visibility.Visible:Visibility.Collapsed;
+            NativeGraphicsDeviceCombo.IsEnabled=IsNativeGpuAccount(account) &&
+                available.Any(item=>item.Available && item.Key!=selection);
         }
         finally{_loadingNativeGraphics=false;}
         RefreshNativeGraphicsCurrent(account);
-        if(softwareSelected)return softwareAvailable
-            ?"重新连接后使用 GFX 完整帧。连接前组件校验失败时使用兼容 CPU 位图。"
-            :"请更新 SoulLink RDP 模块。当前连接将使用兼容 CPU 位图。";
-        if(canUseGpu)
-            return gpuAvailable?"重新连接此账号后生效。自动选择优先唯一连接显示器的设备，其次选 RTX 或 Intel。启动自动连接将使用此处已保存的 GPU 选择。":
-                "未检测到当前版本支持的 Intel 或 RTX GPU，可使用兼容 CPU。";
+        if(canUseGpu)return selected.Description??"使用当前模块提供的图形模式。重新连接此账号后生效。";
         if (scoped && _nativeRdpModule is { SupportsConfiguredLocalGfx: false })
-            return "请将 SoulLink RDP 更新至 1.0.4 或更高版本，以选择本机账号的图形设备。";
-        return scoped?"当前没有可用的 SoulLink GPU 运行时，可使用兼容 CPU 位图。":"当前账号的连接范围不支持 SoulLink GPU。";
+            return "请更新 SoulLink RDP 模块，以选择本机账号的图形设备。";
+        return scoped?"当前没有可用的图形运行时，可使用兼容位图。":"当前账号的连接范围不支持选择图形设备。";
     }
 
     private void RefreshNativeGraphicsCurrent(Account account)
@@ -94,7 +102,7 @@ public partial class ConsolePage
         var live=_nativeTabs.TryGetValue(account.Id,out var tab) && OwnsNativeTab(tab)?tab.Live:null;
         string? active=live?.ReadGraphicsDescription();
         NativeGraphicsCurrent.Text=active!=null?$"当前连接：{active}":
-            live?.ReadStatus().State==NativeTabState.GraphicsCandidateUnavailable?"GPU 画面未建立。可重新连接使用兼容 CPU。":"当前未连接画面。";
+            live?.ReadStatus().State==NativeTabState.GraphicsCandidateUnavailable?"画面未建立，请检查解码设备设置后重新连接。":"当前未连接画面。";
     }
 
     private void NativeGraphicsDevice_SelectionChanged(object sender,SelectionChangedEventArgs e)

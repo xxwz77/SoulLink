@@ -5,6 +5,7 @@ namespace SoulLink.Services;
 internal interface ICpuGfxInput
 {
     bool RequiresGfxProof { get; }
+    uint CodecMask => 0;
     CpuGfxInputProof InputProof { get; }
 }
 

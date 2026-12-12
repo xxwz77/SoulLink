@@ -386,6 +386,8 @@ namespace SoulLink.Services
         private sealed class ErrAccum
         {
             public long TsMs;
+            public (string RunId, string File, long Time)? LastCoopProhibition;
+            public bool CoopProhibitionEmitted;
             public string Source = "";
             public string HeaderLevel = "ERR";
             public StringBuilder Detail = new();
@@ -944,6 +946,21 @@ namespace SoulLink.Services
                 if (lineMs > 0 && logLine.CoopRoster.HasValue && (resolved || !stamp.Success)) anchor = BgiLogParser.CoopRosterAnchor;
                 else if (lineMs > 0 && logLine.CoopOutcome.HasValue && (resolved || !stamp.Success)) anchor = BgiLogParser.CoopOutcomeAnchor;
                 else if (lineMs > 0 && logLine.GuestReady && (resolved || !stamp.Success)) anchor = BgiLogParser.GuestReadyAnchor;
+                else if (lineMs > 0 && logLine.CoopProhibited && (resolved || !stamp.Success))
+                {
+                    anchor = BgiLogParser.CoopProhibitionAnchor;
+                    string message = BgiLogParser.Body(line);
+                    bool inBlock = errors.InBlock && errors.TsMs == lineMs && errors.CurrentFile == srcFile;
+                    string detail = inBlock ? errors.Detail.ToString() : line;
+                    string errorSource = inBlock ? errors.Source : "";
+                    if (inBlock) errors.CoopProhibitionEmitted = true;
+                    errors.LastErrDetail = null;
+                    events.Add(new Ev
+                    {
+                        Pos = lineStart, TsMs = lineMs,
+                        Apply = () => EmitError(user, lineMs, "", message, detail, errorSource, srcFile, teaBag: false)
+                    });
+                }
                 else if (logLine.IsInterruptionSignal) anchor = "run_interrupt_request";
                 else if (logLine.IsInterruptionCleanup && anchor.Length == 0) anchor = "run_interrupt_cleanup";
                 else if (lineMs > 0 && anchor.Length == 0 && (resolved || !stamp.Success) &&
@@ -960,7 +977,7 @@ namespace SoulLink.Services
                 if (firstLineMs.HasValue) FirstLineTs[user] = firstLineMs.Value;
             }
             // 单 chunk 批量入队：后台线程单事务写入；原始事实不经过状态机筛选。
-            RunRecordStore.AddRawEvents(rawEvents);
+            RunRecordStore.AddCollectedRawEvents(rawEvents, notifyCoopProhibition: source != null && !BackfillMode.Value);
             return events;
         }
 
@@ -1319,6 +1336,7 @@ namespace SoulLink.Services
                 if (level == "ERR")
                 {
                     acc.InBlock = true;
+                    acc.CoopProhibitionEmitted = false;
                     acc.TeaBagError = teaBag;
                     acc.TsMs = lineMs;
                     acc.HeaderLevel = "ERR";
@@ -1341,6 +1359,7 @@ namespace SoulLink.Services
                 if (LooksLikeExceptionBody(line))
                 {
                     acc.InBlock = true;
+                    acc.CoopProhibitionEmitted = false;
                     acc.TeaBagError = false;
                     acc.PendingException = true;
                     acc.TsMs = acc.LastErrTsMs > 0 ? acc.LastErrTsMs : lineMs;
@@ -1405,6 +1424,11 @@ namespace SoulLink.Services
         {
             if (!acc.InBlock) return;
             acc.InBlock = false;
+            if (acc.CoopProhibitionEmitted)
+            {
+                acc.CoopProhibitionEmitted = false;
+                return;
+            }
             string detail = acc.Detail.ToString();
             if (detail.Length == 0) return;
 
@@ -1453,8 +1477,13 @@ namespace SoulLink.Services
             {
                 var line = raw.TrimEnd('\r');
                 if (line.Length == 0) continue;
-                // 跳过头行（带 [ts] 前缀）：消息取头行之后第一条内容行
-                if (line[0] == '[' && BgiLogParser.LineTimestamp.Match(line).Success) continue;
+                // 消息通常在头行之后，禁止联机的单行 ERR 也保留正文。
+                if (line[0] == '[' && BgiLogParser.LineTimestamp.Match(line) is { Success: true } stamp)
+                {
+                    string inline = line[stamp.Length..].Trim();
+                    if (BgiLogParser.IsCoopProhibition(inline) || BgiLogParser.IsCoopProhibitionException(inline)) return inline;
+                    continue;
+                }
                 int close = line.IndexOf(']');
                 return close >= 0 && close + 1 < line.Length ? line[(close + 1)..].Trim() : line;
             }
@@ -2299,6 +2328,11 @@ namespace SoulLink.Services
                     //   同一根因：文件日期是唯一权威。
                     if (!IsSameDayAsOpenRun(run, srcFile)) return;
                     runId = run.RunId;
+                    var errors = GetErrAccum(user);
+                    if (BgiLogParser.IsCoopProhibition(message)) errors.LastCoopProhibition = (runId, srcFile, ts);
+                    else if (BgiLogParser.IsCoopProhibitionException(message) && errors.LastCoopProhibition is { } prohibition &&
+                        prohibition.RunId == runId && string.Equals(prohibition.File, srcFile, StringComparison.OrdinalIgnoreCase) &&
+                        ts >= prohibition.Time && ts - prohibition.Time <= 2_000) return;
                     run.LastEventMs = Math.Max(run.LastEventMs, ts);
                     if (run.Route != null)
                     {

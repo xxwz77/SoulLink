@@ -27,10 +27,13 @@ internal sealed partial class CoopRoomSettingsApi
         internal bool IsValid => AccountId(Id) && (OwnerId == null || AccountId(OwnerId)) &&
             (MemberIds == null || ValidMembers(OwnerId, MemberIds)) && Settings.IsValid;
     }
-    internal sealed record FrozenUser(string OwnerId, string? OwnerLabel, string Reason, DateTimeOffset? FrozenUntil, int Failures)
+    internal sealed record FrozenUser(string? OwnerId, string? OwnerLabel, string Reason, DateTimeOffset? FrozenUntil, int Failures,
+        string? Uid = null)
     {
-        internal bool IsValid => AccountId(OwnerId) && (OwnerLabel == null || ValidLabel(OwnerLabel)) &&
-            Reason is "manual" or "ride-failures" && Failures >= 0;
+        internal bool IsValid(bool role) => (OwnerLabel == null || ValidLabel(OwnerLabel)) && Failures >= 0 &&
+            (role ? ValidRoleUid(Uid) && FrozenUntil.HasValue && Reason is "ride-failures" or "coop-prohibited"
+                  : Uid == null && AccountId(OwnerId) && Reason is "manual" or "ride-failures");
+        internal bool CanUnfreeze => Uid != null || Reason == "manual";
     }
     internal sealed record OnlineTarget(Guid Seat, Guid LeaseId, string OwnerId)
     {
@@ -39,7 +42,7 @@ internal sealed partial class CoopRoomSettingsApi
 
     private sealed record AllRooms(ManagedRoom[]? Rooms, bool SupportsMembers);
     private sealed record RoomOwners(RoomOwner[]? Owners);
-    private sealed record FrozenUsers(FrozenUser[]? Frozen);
+    private sealed record FrozenUsers(FrozenUser[]? Frozen, FrozenUser[]? FrozenRoles);
     private sealed record OnlineTargets(OnlineTarget[]? Members);
     private sealed record CoopPermissions(CoopPermission[]? Users);
 
@@ -83,10 +86,21 @@ internal sealed partial class CoopRoomSettingsApi
     internal async Task<FrozenUser[]> ReadFrozenAsync(object session, CancellationToken ct)
     {
         var result = await ReadManagementAsync<FrozenUsers>(session, AdminPath + "frozen", ct).ConfigureAwait(false);
-        if (result.Frozen is not { } frozen || frozen.Any(user => user is not { IsValid: true }) ||
-            frozen.Select(user => user.OwnerId).Distinct(StringComparer.OrdinalIgnoreCase).Count() != frozen.Length)
+        var roles = result.FrozenRoles ?? [];
+        if (result.Frozen is not { } frozen || frozen.Any(user => user?.IsValid(role: false) != true) ||
+            frozen.DistinctBy(user => user.OwnerId, StringComparer.OrdinalIgnoreCase).Count() != frozen.Length ||
+            roles.Any(user => user?.IsValid(role: true) != true) || roles.DistinctBy(user => user.Uid).Count() != roles.Length)
             throw new InvalidDataException("无法核对联机冻结列表。");
-        return frozen;
+        return [.. roles, .. frozen];
+    }
+
+    private static bool ValidRoleUid(string? uid) =>
+        uid is { Length: 9 or 10 } && uid[0] != '0' && uid.All(char.IsAsciiDigit);
+
+    internal Task UnfreezeRoleAsync(object session, string uid, CancellationToken ct)
+    {
+        if (!ValidRoleUid(uid)) throw new ArgumentException("角色 UID 无效。");
+        return SendForOkAsync(session, AdminPath + "unfreeze-role", new { uid }, ct);
     }
 
     internal async Task<OnlineTarget[]> ReadOnlineTargetsAsync(object session, CancellationToken ct)

@@ -58,7 +58,7 @@ public partial class ConsolePage
         NativeConnectionInfoCheck.IsChecked = account?.RdpHideConnectionInfo != true;
         bool scoped = account!=null && ManualDevTarget(account) is {} raw && ExactNativeTabTarget(raw)!=null &&
             (_normalDevRdpEnrollment!=null || App.IsMainUiQaFixture);
-        NativeDepthFormat.Text=scoped?"兼容 CPU：远端 24 位 · 本地 32 位 BGRA":"当前账号未核实可用后端";
+        NativeDepthFormat.Text=scoped?"随图形通道自动协商":"当前账号未核实可用后端";
         NativeGraphicsHelp.Text=RefreshNativeGraphicsChoices(account!,scoped);
         NativeVideoOptionsHint.Text="窗口比远端画面小时，等比显示需要缩小；选「原大小」可按屏幕像素 1:1 查看，超出部分可滚动。";
     }

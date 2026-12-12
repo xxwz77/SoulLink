@@ -24,6 +24,7 @@ internal static class BgiRuntimeStatus
     private const int MaxResponseBytes = 16 * 1024;
 
     internal sealed record Target(int ProcessId, int SessionId, long ProcessStartTicksUtc, string ExePath);
+    internal readonly record struct RemotePauseCandidate(Target? Process);
 
     internal sealed record Snapshot
     {
@@ -89,6 +90,9 @@ internal static class BgiRuntimeStatus
     private static readonly Dictionary<int, Entry> Entries = new();
     private static readonly Dictionary<string, (int SessionId, long Until)> PendingLaunches = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, long> ProcessProbeAfter = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Lock AbsenceScanSync = new();
+    private static readonly TimeSpan AbsenceScanInterval = TimeSpan.FromMilliseconds(200);
+    private static (long Started, HashSet<int>? Sessions)? _absenceScan;
     private const int LaunchStatusWindowMs = 30000;
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
     private static long _lastPruneAt = Environment.TickCount64;
@@ -190,8 +194,7 @@ internal static class BgiRuntimeStatus
         string.Equals(state.UserName, login, StringComparison.OrdinalIgnoreCase) && state.UpdatedAt >= DateTime.UnixEpoch &&
         state.UpdatedAt.ToFileTimeUtc() >= logonFileTime;
 
-    // A recent display snapshot, process absence, and a quiet log cannot
-    // grant remote output suppression. Only this direct, exact reply can.
+    // A running BetterGI instance always needs a direct, exact idle reply.
     internal static Target? RemotePauseTarget(string accountId, string login, int sessionId)
     {
         var state = AccountStateCenter.Get(accountId);
@@ -206,13 +209,83 @@ internal static class BgiRuntimeStatus
         }
     }
 
+    internal static RemotePauseCandidate? ReadRemotePauseCandidate(string accountId, string login,
+        RdpSessionOperation.Session session, bool allowAbsent)
+    {
+        if (RemotePauseTarget(accountId, login, session.Id) is { } running) return new(running);
+        if (!allowAbsent) return null;
+        var state = AccountStateCenter.Get(accountId);
+        bool snapshotCurrent = AccountStateCenter.IsSnapshotCurrent;
+        var snapshotAge = DateTime.Now - (state?.UpdatedAt ?? DateTime.MinValue);
+        var maximumAge = TimeSpan.FromMilliseconds(Math.Max(15000L, AccountStateCenter.RefreshMs * 2L));
+        lock (Sync)
+        {
+            bool starting = PendingLaunches.TryGetValue(accountId, out var pending) && pending.SessionId == session.Id
+                && Environment.TickCount64 < pending.Until;
+            return CanCheckAbsence(state, accountId, login, session, snapshotCurrent, snapshotAge, maximumAge, starting)
+                ? new RemotePauseCandidate(null) : null;
+        }
+    }
+
+    internal static bool CanCheckAbsence(AccountState? state, string accountId, string login,
+        RdpSessionOperation.Session session, bool snapshotCurrent, TimeSpan snapshotAge, TimeSpan maximumAge, bool starting) =>
+        !starting && snapshotCurrent && snapshotAge >= TimeSpan.Zero && snapshotAge <= maximumAge &&
+        state is { BgiRunning: false, HasSession: true } && session is { State: "Active", Protocol: 2 } &&
+        MatchesLocalRdpState(state, accountId, login, session.Id, session.LogonTime);
+
+    internal static long? ReadRemotePauseAbsence(string accountId, string login,
+        RdpSessionOperation.Session session, CancellationToken cancellationToken)
+    {
+        if (!StillCurrent() || !WindowsStillMatches(session)) return null;
+        long? observed;
+        lock (AbsenceScanSync)
+        {
+            if (cancellationToken.IsCancellationRequested) return null;
+            var time = TimeProvider.System;
+            long now = time.GetTimestamp();
+            if (_absenceScan is not { } scan || time.GetElapsedTime(scan.Started, now) >= AbsenceScanInterval)
+                _absenceScan = scan = (now, ReadProcessSessions());
+            // All connections viewing the same scan receive the same timestamp;
+            // a cached scan cannot count as a new idle observation.
+            observed = scan.Sessions is { } sessions && !sessions.Contains(session.Id) ? scan.Started : null;
+        }
+        return observed.HasValue && StillCurrent() && WindowsStillMatches(session) ? observed : null;
+
+        bool StillCurrent() => !cancellationToken.IsCancellationRequested &&
+            ReadRemotePauseCandidate(accountId, login, session, allowAbsent: true) is { Process: null };
+    }
+
+    private static HashSet<int>? ReadProcessSessions()
+    {
+        try
+        {
+            var candidates = Process.GetProcessesByName("BetterGI");
+            try
+            {
+                var sessions = new HashSet<int>();
+                foreach (var candidate in candidates)
+                    if (BgiProcessProbe.TryRead(candidate, _ => BgiProcessProbe.ReadSessionId(candidate.Id), out int sessionId))
+                        sessions.Add(sessionId);
+                return sessions;
+            }
+            finally
+            {
+                foreach (var candidate in candidates) candidate.Dispose();
+            }
+        }
+        catch (Exception error) when (BgiProcessProbe.IsProcessReadError(error))
+        {
+            return null;
+        }
+    }
+
     internal static async Task<long?> ReadRemotePauseIdleAsync(string accountId, string login,
         RdpSessionOperation.Session session, Target exact, CancellationToken cancellationToken)
     {
         try
         {
             if (cancellationToken.IsCancellationRequested ||
-                RemotePauseTarget(accountId, login, session.Id) != exact || !WindowsStillMatches()) return null;
+                RemotePauseTarget(accountId, login, session.Id) != exact || !WindowsStillMatches(session)) return null;
             using var process = BgiProcessProbe.TryOpenLive(exact.ProcessId);
             if (process == null || !ProcessStillMatches(process)) return null;
             var owner = BrokerSecurity.InspectProcess(exact.ProcessId);
@@ -223,14 +296,12 @@ internal static class BgiRuntimeStatus
                 .ConfigureAwait(false);
             if (snapshot is not { Running: false, TaskPaused: false } || snapshot.ExecutionStopRequested == true
                 || !ProcessStillMatches(process) || RemotePauseTarget(accountId, login, session.Id) != exact
-                || !WindowsStillMatches() || cancellationToken.IsCancellationRequested) return null;
+                || !WindowsStillMatches(session) || cancellationToken.IsCancellationRequested) return null;
             return observed;
 
             bool ProcessStillMatches(SafeProcessHandle handle) => BgiProcessProbe.MatchesLiveSession(handle, exact.ProcessId,
                 session.Id, exact.ProcessStartTicksUtc);
 
-            bool WindowsStillMatches() => WtsSessionQuery.ReadIdentity(session.Id, requireActualDisconnectedState: true)
-                is { State: "Active", Protocol: 2 } current && current.LogonTime == session.LogonTime;
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException
             or System.ComponentModel.Win32Exception or OperationCanceledException)
@@ -238,6 +309,10 @@ internal static class BgiRuntimeStatus
             return null;
         }
     }
+
+    private static bool WindowsStillMatches(RdpSessionOperation.Session session) =>
+        WtsSessionQuery.ReadIdentity(session.Id, requireActualDisconnectedState: true)
+            is { State: "Active", Protocol: 2 } current && current.LogonTime == session.LogonTime;
 
     internal static void ReportLaunchAccepted(string accountId, int sessionId)
     {

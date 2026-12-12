@@ -37,6 +37,27 @@ internal readonly record struct NativeTabPresentationStatus(DevGraphicsMode Requ
         _ => "normal"
     };
 
+    // Both desktop surfaces display the same mode and the observed transport state.
+    internal string DisplayLabel => OverviewState switch
+    {
+        "restoring" => Auto ? "自动 · 正在恢复刷新" : "正在恢复刷新",
+        "rdp-frozen" => Auto ? "自动 · RDP 已暂停" : "RDP 已暂停",
+        "remote-pause-requested" => Auto ? "自动 · 已发送停传请求" : "已发送停传请求",
+        "waiting-mask" => Auto ? "自动 · 等待远端遮罩" : "等待远端遮罩",
+        "waiting-frame" => Auto ? "自动 · 等待唤醒" : "等待首帧",
+        "pausing" => Auto ? "自动 · 正在暂停" : "正在暂停",
+        "remote-pause-failed" => Auto ? "自动 · 停传请求失败" : "停传请求失败",
+        "remote-pause-verifying" => Auto ? "自动 · 等待停传核验" : "等待停传核验",
+        "local-frozen" => Auto ? "自动 · 本地已冻结" : "本地已冻结",
+        _ when Freeze == NativeTabFreezeState.TimedOut => Auto ? "自动 · 已恢复刷新" : "暂停未完成",
+        _ when Auto => "自动 · 刷新中",
+        _ when Requested == DevGraphicsMode.Reduced && Effective == DevActualGraphicsMode.Normal => "正在切换降帧",
+        "reduced" when Requested == DevGraphicsMode.Normal => "正在恢复正常渲染",
+        "reduced" => "降帧",
+        _ => "正常"
+    };
+
+    private bool Auto => Requested == DevGraphicsMode.Auto;
     private bool RemoteFreezeRequested => Requested == DevGraphicsMode.RemotePause || AutoRemotePauseRequested;
 
     internal bool RemotePauseFailed => RemoteFreezeRequested && RemoteOutput == DevNativeOutputState.WriteFailed;
@@ -356,7 +377,8 @@ internal sealed class NativeTabPresentation : IDisposable
             // updates the single current native raster without queuing frames.
             bool request=_remoteCurrent?.Invoke()==true;
             return new(_copyInFlight,_paintedRevision(),Coalescing:coalescing,
-                RequestsRemotePause:request,RemoteModeStillCurrent:request?_remoteCurrent:null);
+                RequestsRemotePause:request,RemoteModeStillCurrent:request?_remoteCurrent:null,
+                AllowsAbsentBgi:request && _requested==DevGraphicsMode.Auto);
         }
     }
 

@@ -65,7 +65,7 @@ internal sealed class NativeCoopHost(INativeCoopJournal journal, INativeCoopPort
     }
 
     internal async Task<CoopWriteOutcome> SetOnlineAsync(CoopSelection selected, Guid commandId,
-        Func<bool> authorize, CancellationToken ct = default)
+        Func<bool> authorize, CancellationToken ct = default, Guid replaceSettledCommand = default)
     {
         if (SelectionRefusal(selected) is { } refusal) return refusal;
         if (ct.IsCancellationRequested || !authorize() || commandId == Guid.Empty) return CoopWriteOutcome.Rejected;
@@ -74,6 +74,15 @@ internal sealed class NativeCoopHost(INativeCoopJournal journal, INativeCoopPort
             var state = journal.Read(selected.Account);
             if (state.Revision < 0) return CoopWriteOutcome.Unknown;
             var slot = Find(state, selected);
+            Guid originalCommand = Guid.Empty;
+            if (replaceSettledCommand != Guid.Empty)
+            {
+                if (slot is not { Canceled: false, Online: { Status: CoopWriteOutcome.Rejected,
+                    RecheckRequired: false, OperatorStopped: false, Revision: > 0 } prior } ||
+                    prior.CommandId != replaceSettledCommand || prior.TerminalReason is "admin-offline" or "frozen")
+                    return CoopWriteOutcome.Rejected;
+                originalCommand = prior.OriginalOnlineCommand == Guid.Empty ? prior.CommandId : prior.OriginalOnlineCommand;
+            }
             var displaced = slot == null ? state.Rooms.GetValueOrDefault(selected.Room) : null;
             if (displaced != null &&
                 (HasLease(displaced, Now) || InFlight(displaced.Online) || IsDepartureUnsettled(displaced) ||
@@ -95,7 +104,7 @@ internal sealed class NativeCoopHost(INativeCoopJournal journal, INativeCoopPort
             slot = (slot ?? new RoomState(selected, PendingOutcomeRides: sameSeat
                 ? CoopGameSeatLedger.PreservePresenceOutcomes(displaced!, Now) : default)) with
             {
-                Online = new(commandId, CoopWriteOutcome.Pending, Guid.Empty, default, 0),
+                Online = new(commandId, CoopWriteOutcome.Pending, Guid.Empty, default, 0) { OriginalOnlineCommand = originalCommand },
                 Canceled = false, Eligibility = null,
                 GuestRelease = slot is { Canceled: true, GuestRelease: { Closed: false } canceledRelease }
                     ? canceledRelease with { Closed = true } : slot?.GuestRelease,
@@ -351,7 +360,8 @@ internal sealed class NativeCoopHost(INativeCoopJournal journal, INativeCoopPort
     }
 
     internal bool MarkRoomDisconnected(CoopSelection selected) => InvalidateView(selected, cancel: false);
-    internal bool CancelRoom(CoopSelection selected) => InvalidateView(selected, cancel: true);
+    internal bool CancelRoom(CoopSelection selected, bool operatorStopped = false) =>
+        InvalidateView(selected, cancel: true, operatorStopped: operatorStopped);
     internal bool CancelIdleOnline(CoopSelection selected, Guid command)
         => command != Guid.Empty && InvalidateView(selected, cancel: true, idleCommand: command);
 
@@ -367,7 +377,7 @@ internal sealed class NativeCoopHost(INativeCoopJournal journal, INativeCoopPort
         }
     }
 
-    private bool InvalidateView(CoopSelection selected, bool cancel, Guid idleCommand = default)
+    private bool InvalidateView(CoopSelection selected, bool cancel, Guid idleCommand = default, bool operatorStopped = false)
     {
         lock (_sync)
         {
@@ -378,6 +388,7 @@ internal sealed class NativeCoopHost(INativeCoopJournal journal, INativeCoopPort
             if (slot.Online?.ObservationEpoch == long.MaxValue || slot.Departure?.ObservationEpoch == long.MaxValue) return false;
             var lost = slot.Online is { } online ? online with
             {
+                OperatorStopped = online.OperatorStopped || operatorStopped,
                 RecheckRequired = online.Status != CoopWriteOutcome.Rejected,
                 ObservationEpoch = online.ObservationEpoch + 1,
                 Status = online.Status == CoopWriteOutcome.Pending ? CoopWriteOutcome.Unknown : online.Status,
@@ -457,13 +468,17 @@ internal sealed class NativeCoopHost(INativeCoopJournal journal, INativeCoopPort
                 completed == ride.Ride && reply.LeaseId == ride.Lease)
                 ride = ride with { CompletedOnlineCommand = id };
             bool moderated = false;
+            next = next with { OriginalOnlineCommand = pending.OriginalOnlineCommand, OperatorStopped = pending.OperatorStopped };
             if (next.Status == CoopWriteOutcome.Rejected &&
                 reply?.TerminalReason is "admin-offline" or "frozen" or "host-interrupted")
             {
+                bool matchedFreeze = ride is { } hosted && reply.LeaseId == hosted.Lease && reply.FrozenByRideId == hosted.Ride;
                 next = next with
                 {
                     TerminalReason = reply.TerminalReason,
                     TerminalAt = pending.TerminalReason == reply.TerminalReason ? pending.TerminalAt ?? Now : Now,
+                    FrozenByRideId = matchedFreeze ? reply.FrozenByRideId : null,
+                    FrozenUntil = matchedFreeze ? reply.FrozenUntil : null,
                 };
                 moderated = reply.TerminalReason is "admin-offline" or "frozen";
             }

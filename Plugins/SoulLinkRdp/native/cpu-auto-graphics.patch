@@ -1,0 +1,1332 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -36,6 +36,11 @@
+ #[derive(Debug, PartialEq, Eq)]
+ pub enum LoginStop {
+     ProfileNotAllowed,
++    GraphicsChannelUnavailable,
++    GraphicsNoCommittedPicture,
++    GraphicsUnverified,
++    GraphicsDecodeFailure,
++    GraphicsLoginUnconfirmed,
+     TargetMismatch,
+     RuntimeIdentityDoesNotMatchProjection,
+     Deadline,
+@@ -575,7 +580,7 @@
+                 #[cfg(feature="avc444-mf")]
+                 if ticket.retained {
+                     if outcome!=1 || ticket.named_id()==0 {
+-                        return Err(LoginStop::ProfileNotAllowed);
++                        return Err(retained_start_error(outcome, ticket.named_id()));
+                     }
+                     sustain=SustainedMode::Rendered(retained_gfx::RetainedGfx::new(diag,ticket.named_id()));
+                 }
+@@ -618,6 +623,35 @@
+     }
+ }
+
++#[cfg(all(windows,feature="avc444-mf"))]
++fn retained_start_error(outcome: u32, session_id: u32) -> LoginStop {
++    // Only typed graphics errors permit recovery. Never convert a transport
++    // failure, a refused logon or an invalid session notice to a codec error.
++    match (outcome, session_id) {
++        (5, _) => LoginStop::GraphicsChannelUnavailable,
++        (4 | 6, 1..) => LoginStop::GraphicsNoCommittedPicture,
++        (7, 1..) => LoginStop::GraphicsDecodeFailure,
++        (4 | 6 | 7, 0) => LoginStop::GraphicsLoginUnconfirmed,
++        _ => LoginStop::GraphicsUnverified,
++    }
++}
++
++#[cfg(all(windows,feature="avc444-mf",test))]
++#[test]
++fn only_graphics_failures_permit_an_alternate_profile() {
++    use LoginStop::*;
++    assert_eq!(retained_start_error(5, 0), GraphicsChannelUnavailable);
++    for code in [4, 6] {
++        assert_eq!(retained_start_error(code, 1), GraphicsNoCommittedPicture);
++        assert_eq!(retained_start_error(code, 0), GraphicsLoginUnconfirmed);
++    }
++    assert_eq!(retained_start_error(7, 1), GraphicsDecodeFailure);
++    assert_eq!(retained_start_error(7, 0), GraphicsLoginUnconfirmed);
++    for code in [1, 2, 3] {
++        assert_eq!(retained_start_error(code, 42), GraphicsUnverified);
++    }
++}
++
+ #[cfg(any(windows,test))]
+ fn may_enable_deferred_manual_input(account:StandaloneAccount,verified_deferred:bool,matched_explicit_geometry:bool,
+     flags:ironrdp_pdu::rdp::capability_sets::InputFlags)->bool {
+diff --git a/src/windows_abi.rs b/src/windows_abi.rs
+--- a/src/windows_abi.rs
++++ b/src/windows_abi.rs
+@@ -66,6 +66,11 @@
+ fn failure_code(e:LoginStop)->u32 {
+     match e {
+         LoginStop::ProfileNotAllowed=>0x301,
++        LoginStop::GraphicsChannelUnavailable=>0x311,
++        LoginStop::GraphicsNoCommittedPicture=>0x312,
++        LoginStop::GraphicsUnverified=>0x313,
++        LoginStop::GraphicsDecodeFailure=>0x314,
++        LoginStop::GraphicsLoginUnconfirmed=>0x315,
+         LoginStop::TargetMismatch=>0x302,
+         LoginStop::RuntimeIdentityDoesNotMatchProjection=>0x303,
+         LoginStop::Deadline=>0x304,
+@@ -962,6 +967,17 @@
+ pub extern "system" fn sl_native_retained_gfx_manual_evidence_size_v1()->u32 {56}
+
+ /// # Safety
++/// Serialized with poll and close by the owner of the live CPU GFX session.
++/// Returns the codecs observed on the currently committed surface, or zero.
++#[cfg(feature="avc444-mf")]
++#[unsafe(no_mangle)]
++pub unsafe extern "system" fn sl_native_retained_gfx_codecs_v1(session:*mut c_void)->u32 {
++    if session.is_null() || !session.cast::<SessionState>().is_aligned() {return 0;}
++    let owner=unsafe {&*session.cast::<SessionState>()};
++    catch_unwind(AssertUnwindSafe(||crate::rendered_gfx_probe::displayed_codecs(&owner._connected.result))).unwrap_or(0)
++}
++
++/// # Safety
+ /// The app must own a live native session and serialize this read with poll/input/close.
+ /// A null handle may be used to verify the zeroed invalid-handle reply.
+ #[cfg(feature="avc444-mf")]
+diff --git a/src/avc_wire_probe.rs b/src/avc_wire_probe.rs
+--- a/src/avc_wire_probe.rs
++++ b/src/avc_wire_probe.rs
+@@ -155,7 +155,10 @@
+         return message_channel(result.user_channel_id,id,ctx.user_data).map(Some);
+     }
+     if let Some(channel)=result.static_channels.get_by_channel_id_mut(id) {
+-        let replies=channel.process(ctx.user_data.as_ref())?;
++        let replies=channel.process(ctx.user_data.as_ref()).inspect_err(|_| {
++            // The only configured static channel is the graphics DVC carrier.
++            diag[1].store(20,Release);
++        })?;
+         return client_encode_svc_messages(replies,id,result.user_channel_id).map(Some)
+             .map_err(|e|ironrdp_pdu::encode_err!(e));
+     }
+@@ -226,7 +229,7 @@
+     };
+     let map_err=|e:ironrdp_pdu::PduError|{
+         if diag[1].load(Acquire)!=17{diag[3].store(e.location().line(),Release);}
+-        3u32
++        if diag[1].load(Acquire)==20 {7u32} else {3u32}
+     };
+     let run=async{
+         #[cfg(feature="avc444-mf")]
+@@ -245,7 +248,7 @@
+             #[cfg(feature="avc444-mf")]
+             if ticket.named()&&!queued_output_started {
+                 queued_output_started=true;
+-                let response=crate::rendered_gfx_probe::drain_after_named(result).map_err(map_err)?;
++                let response=crate::rendered_gfx_probe::drain_after_named(result).map_err(|e|{mark(20);map_err(e)})?;
+                 if !response.is_empty(){framed.write_all(&response).await.map_err(|_|2u32)?;}
+             }
+             if !ticket.retained && ticket.done.load(Acquire){return Ok(1)}
+@@ -262,7 +265,7 @@
+                 if let Some(wire)=wire_before_present_retry(framed.read_pdu(),retry_at).await {
+                     break wire.map_err(|_|2u32)?;
+                 }
+-                crate::gpu_gfx::retry_first_present(result).map_err(map_err)?;
++                crate::gpu_gfx::retry_first_present(result).map_err(|e|{mark(20);map_err(e)})?;
+                 if ticket.done.load(Acquire){return Ok(1)}
+             };
+             if kind==Action::FastPath{continue;}
+@@ -291,7 +294,7 @@
+             #[cfg(feature="avc444-mf")]
+             if ticket.named()&&!queued_output_started {
+                 queued_output_started=true;
+-                let response=crate::rendered_gfx_probe::drain_after_named(result).map_err(map_err)?;
++                let response=crate::rendered_gfx_probe::drain_after_named(result).map_err(|e|{mark(20);map_err(e)})?;
+                 if !response.is_empty(){framed.write_all(&response).await.map_err(|_|2u32)?;}
+             }
+             if ticket.done.load(Acquire){return Ok(1)}
+diff --git a/src/rendered_gfx_probe.rs b/src/rendered_gfx_probe.rs
+--- a/src/rendered_gfx_probe.rs
++++ b/src/rendered_gfx_probe.rs
+@@ -106,6 +106,7 @@
+     commits: Option<Arc<Mutex<CommitEvidence>>>,
+     pixels_proven_generation: Option<u64>,
+     mixed_frame: bool,
++    frame_codecs: u32,
+     mapped: BTreeMap<u16, (u32, u32)>,
+ }
+
+@@ -113,7 +114,8 @@
+ struct CommitEvidence {
+     sequence: u64,
+     generation: u64,
+-    avc_generation: Option<u64>,
++    verified_generation: Option<u64>,
++    displayed_codecs: u32,
+     #[cfg(test)]
+     pixel_digests: u64,
+ }
+@@ -166,22 +168,26 @@
+         self.mapped.clear();
+         self.proofs.clear();
+         self.mixed_frame=false;
++        self.frame_codecs=0;
+     }
+
+     fn on_surface_mapped(&mut self, surface_id: u16, x: u32, y: u32) {
+         self.output_generation.fetch_add(1,Release);
++        self.proofs.clear();
+         self.mapped.insert(surface_id, (x,y));
+         self.mixed_frame = true;
+     }
+
+     fn on_surface_deleted(&mut self, surface_id: u16) {
+         self.output_generation.fetch_add(1,Release);
++        self.proofs.clear();
+         self.mapped.remove(&surface_id);
+         self.mixed_frame = true;
+     }
+
+     fn on_surface_created(&mut self, surface: &Surface) {
+         if self.mapped.remove(&surface.id).is_some() {
++            self.proofs.clear();
+             self.output_generation.fetch_add(1,Release);
+             self.mixed_frame = true;
+         }
+@@ -202,29 +208,28 @@
+             Codec1Type::Avc420 => 1,
+             Codec1Type::Avc444 => 2,
+             Codec1Type::Avc444v2 => 4,
++            Codec1Type::ClearCodec if self.commits.is_some() => 16,
++            Codec1Type::Uncompressed if self.commits.is_some() => 32,
++            Codec1Type::Planar if self.commits.is_some() => 64,
+             _ => { self.mixed_frame = true; return; }
+         };
+-        if !self.ticket.named() || self.proofs.len() >= 8 { return; }
+-        // Retained output checks the current generation, single mapped surface and
+-        // complete EndFrame for each lease. Repeat pixel digests only until that
+-        // generation has its first real AVC commit. Diagnostics still sample each frame.
+-        if self.commits.is_some()
+-            && self.pixels_proven_generation==Some(self.output_generation.load(Acquire)) { return; }
+-        let Some(&(x,y)) = self.mapped.get(&update.surface_id) else { return; };
+-        let Some(region) = translated(&update.destination_rectangle,x,y) else { return; };
+-        if update.data.is_empty() { return; }
+-        #[cfg(test)]
+-        if let Some(commits)=&self.commits && let Ok(mut commit)=commits.lock() {
+-            commit.pixel_digests+=1;
+-        }
+-        self.proofs.push(RegionProof { region, codec, digest: Sha256::digest(&update.data).into() });
++        self.observe_region(update, codec);
++    }
++
++    fn on_progressive_tile(&mut self, update: &BitmapUpdate) {
++        if self.commits.is_none() { self.mixed_frame = true; return; }
++        self.observe_region(update, 8);
+     }
+
+     fn on_committed_output(&mut self, frame_id: u32, output: &[OutputUpdate]) {
+         let generation = self.output_generation.load(Acquire);
+         let mut count = 0u32;
+         let mut codecs = 0;
+-        if !std::mem::take(&mut self.mixed_frame) && self.ticket.named() {
++        // Mapping and fill orders can share the first frame with actual pixels.
++        // A retained frame still needs a decoded region matching the final output.
++        let frame_codecs = std::mem::take(&mut self.frame_codecs);
++        let mixed = std::mem::take(&mut self.mixed_frame);
++        if (!mixed || self.commits.is_some()) && self.ticket.named() {
+             for proof in &self.proofs {
+                 if output.iter().any(|region| proof.matches(region)) {
+                     count += 1;
+@@ -235,14 +240,18 @@
+         self.proofs.clear();
+         if !output.is_empty() && let Some(commits) = &self.commits && let Ok(mut commit) = commits.lock() {
+             commit.sequence = commit.sequence.saturating_add(1);
++            if commit.generation != generation { commit.displayed_codecs = 0; }
++            commit.displayed_codecs |= frame_codecs;
+             commit.generation = generation;
+             if count != 0 {
+-                commit.avc_generation = Some(generation);
++                commit.verified_generation = Some(generation);
+                 self.pixels_proven_generation = Some(generation);
+             }
+         }
+         if count != 0 && let Ok(mut data) = self.evidence.lock() {
+-            data.avc_frames = data.avc_frames.saturating_add(1);
++            if codecs & 7 != 0 {
++                data.avc_frames = data.avc_frames.saturating_add(1);
++            }
+             data.rendered_regions = data.rendered_regions.saturating_add(count);
+             data.codec_mask |= codecs;
+             data.last_frame_id = frame_id;
+@@ -371,7 +380,7 @@
+                 }
+                 let generation=frame.generation.load(Acquire);
+                 let committed = frame.commits.lock().is_ok_and(|commit| commit.sequence > previous_commit
+-                    && commit.generation == generation && commit.avc_generation == Some(generation));
++                    && commit.generation == generation && commit.verified_generation == Some(generation));
+                 if committed
+                     && self.pipeline.committed_desktop_rgba(frame.size).is_some()
+                 {
+@@ -403,7 +412,17 @@
+     retained_channel(result)?.retained_presentation()
+ }
+
++pub(crate) fn displayed_codecs(result: &ConnectionResult) -> u32 {
++    retained_channel(result).and_then(RenderedProbe::displayed_codecs).unwrap_or(0)
++}
++
+ impl RenderedProbe {
++    fn displayed_codecs(&self) -> Option<u32> {
++        let (generation, _) = self.retained_presentation()?;
++        let commit = self.retained.as_ref()?.commits.lock().ok()?;
++        (commit.generation == generation).then_some(commit.displayed_codecs)
++    }
++
+     fn retained_presentation(&self)->Option<(u64,u64)> {
+         let state=self.retained.as_ref()?;
+         let generation=state.generation.load(Acquire);
+@@ -459,19 +478,35 @@
+
+ fn create_channel(size:(u16,u16),diag:Diag,evidence:SharedEvidence,retain_desktop:bool)
+     ->Result<(RenderedProbe,Arc<Ticket>),LoginStop> {
+-    let decoder = WindowsMfH264::open_auto(DecoderDevice::Cpu)
+-        .map_err(|_| LoginStop::ProfileNotAllowed)?;
++    let decoder = WindowsMfH264::open_auto(DecoderDevice::Cpu).ok();
++    create_channel_with_decoder(size, diag, evidence, retain_desktop, decoder)
++}
++
++fn create_channel_with_decoder(
++    size: (u16,u16), diag: Diag, evidence: SharedEvidence, retain_desktop: bool,
++    decoder: Option<WindowsMfH264>,
++) -> Result<(RenderedProbe,Arc<Ticket>),LoginStop> {
++    if !retain_desktop && decoder.is_none() {
++        return Err(LoginStop::ProfileNotAllowed);
++    }
++    let mf = decoder.as_ref().map(|decoder| decoder.decode_evidence()).unwrap_or_default();
+     let mut ticket = Ticket::default();
+     ticket.retained = retain_desktop;
+     let ticket = Arc::new(ticket);
+     let output_generation=Arc::new(AtomicU64::new(0));
+     let commits=retain_desktop.then(|| Arc::new(Mutex::new(CommitEvidence::default())));
+-    let handler = FrameEvidence { diag, evidence: evidence.clone(), ticket: ticket.clone(), mf: decoder.decode_evidence(),
+-        proofs: Vec::new(), mixed_frame: false, mapped: BTreeMap::new(), output_generation:output_generation.clone(),
++    let handler = FrameEvidence { diag, evidence: evidence.clone(), ticket: ticket.clone(), mf,
++        proofs: Vec::new(), mixed_frame: false, frame_codecs: 0, mapped: BTreeMap::new(), output_generation:output_generation.clone(),
+         commits:commits.clone(), pixels_proven_generation:None };
+-    let decoder = NamedDecoder { decoder, ticket: ticket.clone() };
+-    let pipeline = GraphicsPipelineClient::new(Box::new(handler), Some(Box::new(decoder)))
+-        .with_verified_graphics_output(RenderedGraphicsCodecs::Avc444AndV2);
++    // Missing Media Foundation removes AVC from the offer before any login.
++    // Keep the same connection for mixed GFX updates, including non-AVC tiles.
++    let codecs = if decoder.is_some() { RenderedGraphicsCodecs::Avc444AndV2 }
++                 else { RenderedGraphicsCodecs::Bitmap };
++    let decoder = decoder.map(|decoder| Box::new(NamedDecoder {
++        decoder, ticket: ticket.clone(),
++    }) as Box<dyn H264Decoder>);
++    let pipeline = GraphicsPipelineClient::new(Box::new(handler), decoder)
++        .with_verified_graphics_output(codecs);
+     let retained=commits.map(|commits| RetainedFrame {
+         size,sequence:0,generation:output_generation,sequence_generation:None,commits,
+     });
+@@ -700,3 +735,30 @@
+             "an EndFrame without the matching StartFrame cannot publish");
+     });
+ }
++
++#[cfg(test)]
++#[path = "cpu_auto_tests.rs"]
++mod cpu_auto_tests;
++
++impl FrameEvidence {
++    fn observe_region(&mut self, update: &BitmapUpdate, codec: u32) {
++        if !update.data.is_empty() && self.mapped.contains_key(&update.surface_id) {
++            self.frame_codecs |= codec;
++        }
++        if !self.ticket.named() || self.proofs.len() >= 8 { return; }
++        // Retained output checks the current generation, single mapped surface and
++        // complete EndFrame for each lease. Repeat pixel digests only until that
++        // generation has its first verified pixel commit. Diagnostics still sample each frame.
++        if self.commits.is_some()
++            && self.pixels_proven_generation==Some(self.output_generation.load(Acquire)) { return; }
++        let Some(&(x,y)) = self.mapped.get(&update.surface_id) else { return; };
++        let Some(region) = translated(&update.destination_rectangle,x,y) else { return; };
++        if update.data.is_empty() { return; }
++        #[cfg(test)]
++        if let Some(commits)=&self.commits && let Ok(mut commit)=commits.lock() {
++            commit.pixel_digests+=1;
++        }
++        self.proofs.push(RegionProof { region, codec, digest: Sha256::digest(&update.data).into() });
++    }
++
++}
+diff --git a/src/cpu_auto_tests.rs b/src/cpu_auto_tests.rs
+new file mode 100644
+--- /dev/null
++++ b/src/cpu_auto_tests.rs
+@@ -0,0 +1,252 @@
++use super::*;
++use ironrdp_core::{decode, encode_vec};
++use ironrdp_egfx::pdu::{
++    CapabilitiesConfirmPdu, CapabilitiesV10Flags, CapabilitiesV81Flags, Codec2Type, CreateSurfacePdu,
++    EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, PixelFormat, ResetGraphicsPdu, StartFramePdu,
++    Timestamp, WireToSurface1Pdu, WireToSurface2Pdu,
++};
++use ironrdp_graphics::{clearcodec::ClearCodecEncoder, progressive::{COEFFICIENTS_PER_COMPONENT, encode_first_pass}};
++use ironrdp_pdu::codecs::rfx::{
++    RfxRectangle,
++    progressive::{
++        ComponentCodecQuant, ProgressiveBlock, ProgressiveContextPdu, ProgressiveFrameBeginPdu,
++        ProgressiveFrameEndPdu, ProgressiveRegion, ProgressiveSyncPdu, ProgressiveTile, TileSimple,
++        encode_progressive_stream,
++    },
++};
++
++const CHANNEL: u32 = 42;
++const SURFACE: u16 = 7;
++const SIDE: u16 = 64;
++const COLOR_BGRA: [u8; 4] = [91, 45, 17, 255];
++const COLOR_RGBA: [u8; 4] = [17, 45, 91, 255];
++const PROGRESSIVE_GRAY: [u8; 4] = [128, 128, 128, 255];
++
++fn send(probe: &mut RenderedProbe, pdu: GfxPdu) -> PduResult<Vec<DvcMessage>> {
++    let payload = ironrdp_graphics::zgfx::wrap_uncompressed(&encode_vec(&pdu).unwrap());
++    probe.process(CHANNEL, &payload)
++}
++
++fn cpu_without_decoder() -> (RenderedProbe, Arc<Ticket>) {
++    create_channel_with_decoder((SIDE, SIDE), Arc::default(), Arc::default(), true, None).unwrap()
++}
++
++fn bitmap_capabilities() -> CapabilitySet {
++    CapabilitySet::V10_2 { flags: CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::AVC_DISABLED }
++}
++
++fn confirm(probe: &mut RenderedProbe, caps: &CapabilitySet) {
++    send(probe, GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(caps.into()))).unwrap();
++}
++
++fn reset() -> GfxPdu {
++    GfxPdu::ResetGraphics(ResetGraphicsPdu { width: SIDE.into(), height: SIDE.into(), monitors: vec![] })
++}
++
++fn map_desktop(probe: &mut RenderedProbe) {
++    send(probe, GfxPdu::CreateSurface(CreateSurfacePdu {
++        surface_id: SURFACE, width: SIDE, height: SIDE, pixel_format: PixelFormat::XRgb,
++    })).unwrap();
++    send(probe, GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
++        surface_id: SURFACE, output_origin_x: 0, output_origin_y: 0,
++    })).unwrap();
++}
++
++fn start_frame(probe: &mut RenderedProbe, frame_id: u32) {
++    send(probe, GfxPdu::StartFrame(StartFramePdu {
++        frame_id,
++        timestamp: Timestamp { hours: 0, minutes: 0, seconds: 0, milliseconds: 0 },
++    })).unwrap();
++}
++
++fn end_frame(probe: &mut RenderedProbe, frame_id: u32) {
++    let replies = send(probe, GfxPdu::EndFrame(EndFramePdu { frame_id })).unwrap();
++    let wire = encode_vec(replies[0].as_ref()).unwrap();
++    let GfxPdu::FrameAcknowledge(ack) = decode::<GfxPdu>(&wire).unwrap() else {
++        panic!("missing frame acknowledgement");
++    };
++    assert_eq!(ack.frame_id, frame_id);
++}
++
++fn progressive(context_id: u32) -> GfxPdu {
++    // A 64×64 Progressive tile with zero Y/Cb/Cr coefficients decodes to opaque gray.
++    let quant = ComponentCodecQuant::LOSSLESS;
++    let mut coefficients = [0i16; COEFFICIENTS_PER_COMPONENT];
++    let mut component = [0u8; 8192];
++    let len = encode_first_pass(&mut coefficients, &mut component, &quant, &quant, false).unwrap();
++    let component = &component[..len];
++
++    let bitmap_data = encode_progressive_stream(&[
++        ProgressiveBlock::Sync(ProgressiveSyncPdu),
++        ProgressiveBlock::Context(ProgressiveContextPdu { context_id: 0, tile_size: 0x40, flags: 0 }),
++        ProgressiveBlock::FrameBegin(ProgressiveFrameBeginPdu { frame_index: 0, region_count: 1 }),
++        ProgressiveBlock::Region(ProgressiveRegion {
++            tile_size: 0x40,
++            rects: vec![RfxRectangle { x: 0, y: 0, width: SIDE, height: SIDE }],
++            quant_vals: vec![quant],
++            quant_prog_vals: vec![],
++            flags: 0,
++            tiles: vec![ProgressiveTile::Simple(TileSimple {
++                quant_idx_y: 0, quant_idx_cb: 0, quant_idx_cr: 0,
++                x_idx: 0, y_idx: 0, flags: 0,
++                y_data: component, cb_data: component, cr_data: component, tail_data: &[],
++            })],
++        }),
++        ProgressiveBlock::FrameEnd(ProgressiveFrameEndPdu),
++    ]).unwrap();
++    GfxPdu::WireToSurface2(WireToSurface2Pdu {
++        surface_id: SURFACE, codec_id: Codec2Type::RemoteFxProgressive,
++        codec_context_id: context_id, pixel_format: PixelFormat::XRgb, bitmap_data,
++    })
++}
++
++fn clearcodec(side: u16) -> GfxPdu {
++    let bgra = COLOR_BGRA.repeat(usize::from(side).pow(2));
++    let bitmap_data = ClearCodecEncoder::new().encode(&bgra, side, side);
++    GfxPdu::WireToSurface1(WireToSurface1Pdu {
++        surface_id: SURFACE,
++        codec_id: Codec1Type::ClearCodec,
++        pixel_format: PixelFormat::XRgb,
++        destination_rectangle: ExclusiveRectangle { left: 0, top: 0, right: side, bottom: side },
++        bitmap_data,
++    })
++}
++
++#[test]
++fn cpu_without_decoder_advertises_bitmap_and_rejects_avc_confirmation() {
++    let (mut probe, ticket) = cpu_without_decoder();
++    ticket.attest_fixture();
++    let offer = probe.start(CHANNEL).unwrap();
++    assert_eq!(offer.len(), 1);
++    let wire = encode_vec(offer[0].as_ref()).unwrap();
++    let GfxPdu::CapabilitiesAdvertise(offer) = decode::<GfxPdu>(&wire).unwrap() else {
++        panic!("missing graphics capabilities");
++    };
++    assert!(!offer.0.is_empty());
++    for raw in &offer.0 {
++        let caps = raw.parsed().unwrap().unwrap();
++        assert!(match caps {
++            CapabilitySet::V8_1 { flags } => !flags.contains(CapabilitiesV81Flags::AVC420_ENABLED),
++            CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } =>
++                flags.contains(CapabilitiesV10Flags::AVC_DISABLED),
++            _ => false,
++        });
++    }
++    let avc = CapabilitySet::V10_2 { flags: CapabilitiesV10Flags::SMALL_CACHE };
++    assert!(send(&mut probe, GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu((&avc).into()))).is_err());
++}
++
++#[test]
++fn cpu_without_decoder_publishes_named_progressive_then_mixed_frame_after_reset() {
++    let (mut probe, ticket) = cpu_without_decoder();
++    probe.start(CHANNEL).unwrap();
++    confirm(&mut probe, &bitmap_capabilities());
++    send(&mut probe, reset()).unwrap();
++    map_desktop(&mut probe);
++    start_frame(&mut probe, 1);
++    send(&mut probe, progressive(7)).unwrap();
++    assert!(probe.retained_presentation().is_none());
++    assert!(probe.retained_desktop().is_none());
++    let queued = probe.pending.take();
++    assert_eq!(queued.len(), 6, "all graphics must wait for the named Windows session");
++
++    ticket.attest_fixture();
++    for payload in queued {
++        probe.process(CHANNEL, &payload).unwrap();
++    }
++    assert!(probe.retained_desktop().is_none(), "an incomplete frame cannot publish");
++    end_frame(&mut probe, 1);
++    let (generation, revision) = probe.retained_presentation().unwrap();
++    assert_eq!(probe.displayed_codecs(), Some(8));
++    assert_eq!(revision, 1);
++    let (_, pixels) = probe.retained_desktop().unwrap();
++    assert_eq!(pixels.len(), usize::from(SIDE).pow(2) * 4);
++    assert!(pixels.chunks_exact(4).all(|pixel| pixel == PROGRESSIVE_GRAY));
++
++    send(&mut probe, reset()).unwrap();
++    assert!(probe.retained_presentation().is_none());
++    assert!(probe.retained_desktop().is_none());
++    map_desktop(&mut probe);
++    start_frame(&mut probe, 2);
++    end_frame(&mut probe, 2);
++    assert!(probe.retained_desktop().is_none(), "mapping alone does not prove pixels");
++
++    start_frame(&mut probe, 3);
++    send(&mut probe, progressive(8)).unwrap();
++    send(&mut probe, clearcodec(16)).unwrap();
++    assert!(probe.retained_desktop().is_none());
++    end_frame(&mut probe, 3);
++    let (new_generation, new_revision) = probe.retained_presentation().unwrap();
++    assert!(new_generation > generation);
++    assert_eq!(probe.displayed_codecs(), Some(8 | 16));
++    assert_eq!(new_revision, revision + 1);
++    let (_, pixels) = probe.retained_desktop().unwrap();
++    for (row, pixels) in pixels.chunks_exact(usize::from(SIDE) * 4).enumerate() {
++        for (column, pixel) in pixels.chunks_exact(4).enumerate() {
++            assert_eq!(pixel, if row < 16 && column < 16 { COLOR_RGBA } else { PROGRESSIVE_GRAY });
++        }
++    }
++}
++
++#[test]
++fn cpu_without_decoder_publishes_clearcodec_first_frame() {
++    let (mut probe, ticket) = cpu_without_decoder();
++    ticket.attest_fixture();
++    probe.start(CHANNEL).unwrap();
++    confirm(&mut probe, &bitmap_capabilities());
++    send(&mut probe, reset()).unwrap();
++    map_desktop(&mut probe);
++    start_frame(&mut probe, 1);
++    send(&mut probe, clearcodec(SIDE)).unwrap();
++    assert!(probe.retained_desktop().is_none());
++    end_frame(&mut probe, 1);
++    let (revision, pixels) = probe.retained_desktop().unwrap();
++    assert_eq!(revision, 1);
++    assert_eq!(pixels.len(), usize::from(SIDE).pow(2) * 4);
++    assert!(pixels.chunks_exact(4).all(|pixel| pixel == COLOR_RGBA));
++}
++
++#[test]
++fn avc_capable_cpu_accepts_non_avc_pixels_on_the_same_channel() {
++    let evidence = SharedEvidence::default();
++    let decoder = WindowsMfH264::open_auto(DecoderDevice::Cpu).expect("local MF decoder");
++    let (mut probe, ticket) = create_channel_with_decoder(
++        (SIDE, SIDE), Arc::default(), evidence.clone(), true, Some(decoder),
++    ).unwrap();
++    ticket.attest_fixture();
++    probe.start(CHANNEL).unwrap();
++    confirm(&mut probe, &CapabilitySet::V10_2 { flags: CapabilitiesV10Flags::SMALL_CACHE });
++    send(&mut probe, reset()).unwrap();
++    map_desktop(&mut probe);
++    start_frame(&mut probe, 1);
++    send(&mut probe, progressive(9)).unwrap();
++    end_frame(&mut probe, 1);
++    let (revision, pixels) = probe.retained_desktop().unwrap();
++    assert_eq!(revision, 1);
++    assert!(pixels.chunks_exact(4).all(|pixel| pixel == PROGRESSIVE_GRAY));
++
++    send(&mut probe, reset()).unwrap();
++    map_desktop(&mut probe);
++    start_frame(&mut probe, 2);
++    send(&mut probe, GfxPdu::WireToSurface1(WireToSurface1Pdu {
++        surface_id: SURFACE,
++        codec_id: Codec1Type::Uncompressed,
++        pixel_format: PixelFormat::XRgb,
++        destination_rectangle: ExclusiveRectangle { left: 0, top: 0, right: SIDE, bottom: SIDE },
++        bitmap_data: COLOR_BGRA.repeat(usize::from(SIDE).pow(2)),
++    })).unwrap();
++    end_frame(&mut probe, 2);
++    let (revision, pixels) = probe.retained_desktop().unwrap();
++    assert_eq!(revision, 2);
++    assert_eq!(probe.displayed_codecs(), Some(32));
++    assert!(pixels.chunks_exact(4).all(|pixel| pixel == COLOR_RGBA));
++    assert_eq!(evidence.lock().unwrap().avc_frames, 0);
++}
++
++#[test]
++fn explicit_avc_diagnostic_still_requires_decoder() {
++    assert!(matches!(
++        create_channel_with_decoder((SIDE, SIDE), Arc::default(), Arc::default(), false, None),
++        Err(LoginStop::ProfileNotAllowed)
++    ));
++}
+diff --git a/src/retained_gfx.rs b/src/retained_gfx.rs
+--- a/src/retained_gfx.rs
++++ b/src/retained_gfx.rs
+@@ -325,7 +325,8 @@
+                         Ok(Some(reply)) => reply,
+                         _ => {
+                             #[cfg(feature="a3-gpu-tab")]
+-                            if gpu && crate::gpu_gfx::failed(result) {
++                            if (gpu && crate::gpu_gfx::failed(result)) ||
++                                (!gpu && self.diag[1].load(std::sync::atomic::Ordering::Acquire)==20) {
+                                 let _=self.release_manual_input(framed,key,INPUT_RELEASE_LIMIT).await;
+                                 return self.stop(Stop::GpuFallback);
+                             }
+diff --git a/src/gpu_gfx.rs b/src/gpu_gfx.rs
+--- a/src/gpu_gfx.rs
++++ b/src/gpu_gfx.rs
+@@ -5,15 +5,20 @@
+ use ironrdp_connector::{ClientConnector,ConnectionResult};
+ use ironrdp_core::{ReadCursor,decode_cursor,impl_as_any};
+ use ironrdp_dvc::{DrdynvcClient,DvcClientProcessor,DvcMessage,DvcProcessor};
+-use ironrdp_egfx::{CHANNEL_NAME,client::{gpu_avc_confirm,gpu_avc_offer},pdu::{
+-    Avc420BitmapStream,CapabilitiesAdvertisePdu,CapabilitySet,Codec1Type,FrameAcknowledgePdu,
+-    GfxPdu,PixelFormat,QueueDepth,WireToSurface1Pdu,
++use ironrdp_egfx::{CHANNEL_NAME,client::{gpu_avc_allowed,gpu_avc_offer,gpu_graphics_confirm},pdu::{
++    Avc420BitmapStream,CapabilitiesAdvertisePdu,CapabilitiesV10Flags,CapabilitiesV81Flags,
++    CapabilitySet,Codec1Type,Codec2Type,FrameAcknowledgePdu,GfxPdu,PixelFormat,QueueDepth,
++    WireToSurface1Pdu,WireToSurface2Pdu,
+ }};
+-use ironrdp_graphics::{clearcodec::ClearCodecDecoder,zgfx::Decompressor};
++use ironrdp_graphics::{clearcodec::ClearCodecDecoder,
++    progressive::{DecodedTile,ProgressiveDecoder,TILE_BYTES_PER_PIXEL,TILE_DIM},zgfx::Decompressor};
+ use ironrdp_pdu::{PduError,PduResult,geometry::ExclusiveRectangle,pdu_other_err};
+ use std::{ffi::c_void,ptr,sync::{Arc,Mutex},time::{Duration,Instant}};
+
+ const MAX_BITMAP:usize=4*1024*1024;
++const PROGRESSIVE_CODEC:u32=0x08;
++const CLEAR_CODEC:u32=0x10;
++const UNCOMPRESSED_CODEC:u32=0x20;
+ #[repr(C)]
+ #[derive(Clone,Copy,Default)]
+ pub(crate) struct Status {
+@@ -87,6 +92,7 @@
+
+ unsafe extern "C"{
+     fn sl_gpu_tab_open(hwnd:*mut c_void,low:u32,high:i32,w:u32,h:u32,output:*mut usize,o:*mut Observation)->i32;
++    fn sl_gpu_tab_prepare_avc(handle:usize,o:*mut Observation)->i32;
+     fn sl_gpu_tab_configure(handle:usize,layout:u32,w:u32,h:u32,cropped:u32,o:*mut Observation)->i32;
+     fn sl_gpu_tab_decode(handle:usize,bytes:*const u8,count:u32,aux:u32,rects:*const Rect,n:u32,o:*mut Observation)->i32;
+     fn sl_gpu_tab_mixed(handle:usize,rect:*const Rect,bytes:*const u8,len:u32,solid:u32,o:*mut Observation)->i32;
+@@ -97,6 +103,58 @@
+ struct Native{handle:usize,copies:u32,dispatches:u32}
+ impl Drop for Native{fn drop(&mut self){unsafe{sl_gpu_tab_close(self.handle)}}}
+ struct Frame{wire:u32,changed:bool,codec_mask:u32}
++
++// Track only the initial coverage of the current mapped surface. Its dimensions
++// are pinned by the approved desktop; no remote dimensions enter this allocation.
++struct DesktopCoverage {
++    missing:usize,
++    words:Vec<u64>,
++    stride:usize,
++}
++impl DesktopCoverage {
++    fn new(size:(u16,u16))->Self {
++        let stride=usize::from(size.0).div_ceil(64);
++        Self{missing:usize::from(size.0)*usize::from(size.1),words:vec![0;stride*usize::from(size.1)],stride}
++    }
++
++    fn update(&mut self,rect:Rect) {
++        if self.missing==0{return;}
++        let left=rect.left as usize;
++        let right=rect.right as usize;
++        for row in rect.top as usize..rect.bottom as usize {
++            for word in left/64..=(right-1)/64 {
++                let start=word*64;
++                let mask=(u64::MAX << left.saturating_sub(start)) &
++                    (u64::MAX >> (start+64).saturating_sub(right));
++                let coverage=&mut self.words[row*self.stride+word];
++                self.missing-=((!*coverage)&mask).count_ones() as usize;
++                *coverage|=mask;
++            }
++        }
++    }
++
++    fn complete(&self)->bool {self.missing==0}
++}
++
++fn progressive_bgra(tile:&DecodedTile,rect:&ExclusiveRectangle,size:(u16,u16),out:&mut Vec<u8>)->Option<()> {
++    let left=tile.x_idx.checked_mul(TILE_DIM)?;
++    let top=tile.y_idx.checked_mul(TILE_DIM)?;
++    if rect.left<left || rect.top<top || rect.left>=rect.right || rect.top>=rect.bottom ||
++        rect.right>size.0 || rect.bottom>size.1 || rect.right-left>TILE_DIM || rect.bottom-top>TILE_DIM {
++        return None;
++    }
++    let stride=usize::from(TILE_DIM)*TILE_BYTES_PER_PIXEL;
++    let offset=usize::from(rect.left-left)*TILE_BYTES_PER_PIXEL;
++    let width=usize::from(rect.right-rect.left)*TILE_BYTES_PER_PIXEL;
++    out.clear();
++    for row in rect.top-top..rect.bottom-top {
++        let start=usize::from(row)*stride+offset;
++        for pixel in tile.pixels.get(start..start+width)?.chunks_exact(4) {
++            out.extend_from_slice(&[pixel[2],pixel[1],pixel[0],255]);
++        }
++    }
++    Some(())
++}
+
+ #[derive(Default)]
+ struct PresentCadence {
+@@ -126,18 +184,35 @@
+
+ pub(crate) struct GpuProbe{
+     target:Target,ticket:Arc<Ticket>,diag:Diag,size:(u16,u16),
+-    offer:Vec<CapabilitySet>,caps:Option<GraphicsCapabilities>,
++    offer:Vec<CapabilitySet>,caps:Option<CapabilitySet>,
+     route:GraphicsFrameChannel,mapped:Option<u16>,native:Option<Native>,
+     decoder:Option<(Codec1Type,Geometry)>,active:Option<Frame>,clear:Option<ClearCodecDecoder>,
++    progressive:ProgressiveDecoder,progressive_surface:Option<u16>,
++    coverage:DesktopCoverage,seen_codecs:u32,pending_codecs:u32,
++    #[cfg(test)]
++    fixture_pixels:Option<Vec<u8>>,
+     pending:PendingGraphics,z:Decompressor,decoded:Vec<u8>,ack_count:u32,
+     codec_frames:u64,presented_codec_frame:u64,
+     cadence:PresentCadence, present_pending:bool,visible:bool, committed:Option<(u32,u32)>, sequence:u64,generation:u64,verified:bool,base:bool,pending_mixed:bool,failed:bool,channel:Option<u32>,
+ }
++fn graphics_offer(automatic:bool,avc_available:bool)->Vec<CapabilitySet> {
++    if automatic && avc_available {return gpu_avc_offer(true);}
++    let mut offer=if avc_available {gpu_avc_offer(false)} else {
++        vec![CapabilitySet::V8_1 {flags:CapabilitiesV81Flags::SMALL_CACHE}]
++    };
++    let flags=CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::AVC_DISABLED;
++    offer.extend([CapabilitySet::V10 {flags},CapabilitySet::V10_2 {flags}]);
++    offer
++}
++
+ impl GpuProbe {
+     fn new(target:Target,ticket:Arc<Ticket>,diag:Diag,size:(u16,u16))->Self {
+-        let offer=gpu_avc_offer(target.offer==2);
+-        Self {target,ticket,diag,size,offer,caps:None,route:GraphicsFrameChannel::new(size),mapped:None,native:None,
+-            decoder:None,active:None,clear:None,pending:PendingGraphics::default(),z:Decompressor::new(),
++        Self {target,ticket,diag,size,offer:Vec::new(),caps:None,route:GraphicsFrameChannel::new(size),mapped:None,native:None,
++            decoder:None,active:None,clear:None,progressive:ProgressiveDecoder::new(),progressive_surface:None,
++            coverage:DesktopCoverage::new(size),seen_codecs:0,pending_codecs:0,
++            #[cfg(test)]
++            fixture_pixels:None,
++            pending:PendingGraphics::default(),z:Decompressor::new(),
+             decoded:Vec::new(),ack_count:0,codec_frames:0,presented_codec_frame:0,cadence:PresentCadence::default(),present_pending:false,visible:true,committed:None,sequence:0,generation:1,verified:false,base:false,
+             pending_mixed:false,failed:false,channel:None}
+     }
+@@ -196,9 +271,15 @@
+         self.present_pending=false;
+         self.base=false;
+         self.pending_mixed=false;
+-        self.clear=None;
++        // ResetGraphics revokes the output proof, while ClearCodec and the
++        // active Progressive surface keep protocol caches across output resets.
++        self.coverage=DesktopCoverage::new(self.size);
++        #[cfg(test)]
++        if let Some(pixels)=&mut self.fixture_pixels {pixels.fill(0);}
++        self.seen_codecs=0;
++        self.pending_codecs=0;
+         self.generation=self.generation.saturating_add(1);
+-        self.update_status(|s|s.generation=self.generation);
++        self.update_status(|s|{s.generation=self.generation;s.codec_mask=0;});
+     }
+     fn configure(&mut self,codec:Codec1Type,data:&[u8],layout:u32)->PduResult<usize> {
+         let sps=avc_h264_sps::scan(data).map_err(|_|self.fail(Reason::Sps,0))?;
+@@ -239,26 +320,60 @@
+         if hr<0{return Err(self.fail(Reason::DecodeOrCompose,hr));}
+         self.update_status(|s|s.decoded_units=s.decoded_units.saturating_add(1));
+         if regions.is_empty(){return Ok(());}
+-        if !auxiliary{self.base=true;}
++        if !auxiliary {
++            self.base=true;
++            for &region in &regions {self.coverage.update(region);}
++        }
+         let Some(frame)=&mut self.active else{return Err(self.fail(Reason::Frame,0));};
+         frame.changed=true;
+         frame.codec_mask|=mask;
+         Ok(())
+     }
+-    fn mixed(&mut self, surface:u16, rect:&ExclusiveRectangle, bytes:Option<&[u8]>, solid:u32)->PduResult<()> {
++    fn mixed(&mut self,surface:u16,rect:&ExclusiveRectangle,bytes:Option<&[u8]>,solid:u32,codec:u32)->PduResult<()> {
+         if self.mapped!=Some(surface)||rect.left>=rect.right||rect.top>=rect.bottom||rect.right>self.size.0||rect.bottom>self.size.1 {
+             return Err(self.fail(Reason::Surface,0));
++        }
++        let upload_rect=Rect::from(rect);
++        self.upload(upload_rect,bytes,solid)?;
++        self.update_status(|s|s.mixed_regions=s.mixed_regions.saturating_add(1));
++        self.coverage.update(upload_rect);
++        if let Some(frame)=&mut self.active {
++            frame.changed=true;
++            frame.codec_mask|=codec;
++        }else{
++            self.pending_mixed=true;
++            self.pending_codecs|=codec;
++        }
++        Ok(())
++    }
++    fn upload(&mut self,rect:Rect,bytes:Option<&[u8]>,solid:u32)->PduResult<()> {
++        let row_bytes=(rect.right-rect.left) as usize*4;
++        if bytes.is_some_and(|data|data.len()!=row_bytes*(rect.bottom-rect.top) as usize) {
++            return Err(self.fail(Reason::Surface,0));
++        }
++        #[cfg(test)]
++        if let Some(pixels)=&mut self.fixture_pixels {
++            let stride=usize::from(self.size.0)*4;
++            for (row,y) in (rect.top as usize..rect.bottom as usize).enumerate() {
++                let start=y*stride+rect.left as usize*4;
++                let destination=&mut pixels[start..start+row_bytes];
++                if let Some(data)=bytes {
++                    destination.copy_from_slice(&data[row*row_bytes..(row+1)*row_bytes]);
++                } else {
++                    for pixel in destination.chunks_exact_mut(4) {pixel.copy_from_slice(&solid.to_le_bytes());}
++                }
++            }
++            return Ok(());
+         }
+         let (data,n)=bytes.map_or((ptr::null(),0),|b|(b.as_ptr(),b.len() as u32));
+         let handle=self.open_native()?;
+         let mut o=Observation::default();
+-        let hr=unsafe{sl_gpu_tab_mixed(handle,&Rect::from(rect),data,n,solid,&mut o)};
++        let hr=unsafe{sl_gpu_tab_mixed(handle,&rect,data,n,solid,&mut o)};
+         self.observe(o);
+         if hr<0{return Err(self.fail(Reason::DecodeOrCompose,hr));}
+-        self.update_status(|s|s.mixed_regions=s.mixed_regions.saturating_add(1));
+-        if let Some(frame)=&mut self.active{frame.changed=true;}else{self.pending_mixed=true;}
+         Ok(())
+     }
++
+     fn wire(&mut self,pdu:WireToSurface1Pdu)->PduResult<()> {
+         self.update_status(|s|{s.last_wire_codec=pdu.codec_id as u32;s.last_surface=pdu.surface_id.into();});
+         if pdu.bitmap_data.len()>MAX_BITMAP || self.mapped!=Some(pdu.surface_id) {
+@@ -268,7 +383,9 @@
+             Codec1Type::Avc420|Codec1Type::Avc444|Codec1Type::Avc444v2=>{
+                 let routed=self.route.route(pdu.surface_id,&pdu.destination_rectangle)
+                     .map_err(|_|self.fail(Reason::Frame,0))?.ok_or_else(||self.fail(Reason::Surface,0))?;
+-                let caps=self.caps.ok_or_else(||self.fail(Reason::Capability,0))?;
++                let caps=self.caps.as_ref().filter(|caps|gpu_avc_allowed(caps,pdu.codec_id))
++                    .map(GraphicsCapabilities::for_gpu);
++                let Some(caps)=caps else{return Err(self.fail(Reason::Capability,0));};
+                 if self.decoder.is_some_and(|(old,_)|old!=pdu.codec_id){
+                     return Err(self.fail(Reason::ChangeRequiresReopen,0));
+                 }
+@@ -300,19 +417,48 @@
+                     pdu.bitmap_data
+                 };
+                 if pixels.len()!=expect{return Err(self.fail(Reason::Mixed,0));}
+-                self.mixed(pdu.surface_id,rect,Some(&pixels),0)
++                let codec=if pdu.codec_id==Codec1Type::ClearCodec {CLEAR_CODEC}else{UNCOMPRESSED_CODEC};
++                self.mixed(pdu.surface_id,rect,Some(&pixels),0,codec)
+             }
+             _=>Err(self.fail(Reason::Mixed,0)),
+         }
+     }
++    fn wire_progressive(&mut self,pdu:WireToSurface2Pdu)->PduResult<()> {
++        self.update_status(|s|{s.last_wire_codec=pdu.codec_id as u32;s.last_surface=pdu.surface_id.into();});
++        if self.active.is_none() || self.mapped!=Some(pdu.surface_id) ||
++            pdu.codec_id!=Codec2Type::RemoteFxProgressive || pdu.bitmap_data.len()>MAX_BITMAP {
++            return Err(self.fail(Reason::Surface,0));
++        }
++        if self.progressive_surface!=Some(pdu.surface_id) {
++            // Only the current full desktop is decoded here. Release the old
++            // codec surface when a different desktop actually replaces it.
++            if let Some(previous)=self.progressive_surface.replace(pdu.surface_id) {
++                self.progressive.delete_surface(previous);
++            }
++        }
++        let tiles=self.progressive.decode_bitmap(pdu.surface_id,pdu.codec_context_id,self.size.0,self.size.1,
++            &pdu.bitmap_data).map_err(|_|self.fail(Reason::Mixed,0))?;
++        let mut bgra=Vec::new();
++        for tile in tiles {
++            for rect in &tile.update_rectangles {
++                if progressive_bgra(&tile,rect,self.size,&mut bgra).is_none() {
++                    return Err(self.fail(Reason::Surface,0));
++                }
++                self.mixed(pdu.surface_id,rect,Some(&bgra),0,PROGRESSIVE_CODEC)?;
++            }
++        }
++        Ok(())
++    }
++
+     fn paint_end(&mut self,id:u32)->PduResult<DvcMessage> {
+         if self.active.as_ref().is_none_or(|f|f.wire!=id){return Err(self.fail(Reason::Frame,0));}
+         self.route.end(id).map_err(|_|self.fail(Reason::Frame,0))?;
+         let frame=self.active.take().expect("matched frame");
+-        if frame.changed {
+-            if frame.codec_mask!=0 {self.codec_frames=self.codec_frames.saturating_add(1);}
+-            let mask = frame.codec_mask | self.committed.map_or(0, |(_, mask)| mask);
+-            self.committed = Some((id,mask));
++        self.progressive.end_frame();
++        self.seen_codecs|=frame.codec_mask;
++        if frame.changed && self.coverage.complete() && self.seen_codecs!=0 {
++            self.codec_frames=self.codec_frames.saturating_add(1);
++            self.committed = Some((id,self.seen_codecs));
+             // Decode and commit every frame. Only the final swap-chain present
+             // is coalesced, so codec history and frame acknowledgements continue.
+             self.present_pending=true;
+@@ -324,6 +470,8 @@
+         })))
+     }
+     fn present_committed(&mut self,id:u32,mask:u32)->PduResult<()> {
++        #[cfg(test)]
++        if self.fixture_pixels.is_some(){return self.observe_present(id,mask,0,Instant::now());}
+         let handle=self.open_native()?;
+         let mut o=Observation::default();
+         let hr=unsafe{sl_gpu_tab_present(handle,&mut o)};
+@@ -411,8 +559,8 @@
+             self.diag[2].store(25,std::sync::atomic::Ordering::Release);
+             self.update_status(|s|{s.cap_version=raw.version.0;s.cap_flags=flags;s.cap_length=raw.data.len() as u32;});
+             if self.caps.is_some(){return Err(self.fail(Reason::Capability,0));}
+-            let Some(caps)=gpu_avc_confirm(&self.offer,&raw) else{return Err(self.fail(Reason::Capability,0));};
+-            self.caps=Some(GraphicsCapabilities::for_gpu(&caps));
++            let Some(caps)=gpu_graphics_confirm(&self.offer,&raw) else{return Err(self.fail(Reason::Capability,0));};
++            self.caps=Some(caps);
+             return Ok(());
+         }
+         if self.caps.is_none(){return Err(self.fail(Reason::Capability,0));}
+@@ -445,22 +593,24 @@
+             GfxPdu::DeleteSurface(x)=>{
+                 if self.active.is_some(){return Err(self.fail(Reason::Frame,0));}
+                 self.route.delete(x.surface_id);
++                self.progressive.delete_surface(x.surface_id);
++                if self.progressive_surface==Some(x.surface_id){self.progressive_surface=None;}
+                 if self.mapped==Some(x.surface_id){self.reset_generation();}
+             }
+             GfxPdu::StartFrame(x)=>{
+                 self.route.start(x.frame_id).map_err(|_|self.fail(Reason::Frame,0))?;
+-                self.active=Some(Frame{wire:x.frame_id,changed:std::mem::take(&mut self.pending_mixed),codec_mask:0});
++                self.progressive.begin_frame();
++                self.active=Some(Frame{wire:x.frame_id,changed:std::mem::take(&mut self.pending_mixed),
++                    codec_mask:std::mem::take(&mut self.pending_codecs)});
+             }
+             GfxPdu::EndFrame(x)=>replies.push(self.paint_end(x.frame_id)?),
+             GfxPdu::WireToSurface1(x)=>self.wire(x)?,
++            GfxPdu::WireToSurface2(x)=>self.wire_progressive(x)?,
++            GfxPdu::DeleteEncodingContext(x)=>self.progressive.delete_context(x.surface_id,x.codec_context_id),
+             GfxPdu::SolidFill(x)=>{
+                 if x.rectangles.is_empty() || x.rectangles.len()>4096{return Err(self.fail(Reason::Surface,0));}
+                 let solid=u32::from_le_bytes([x.fill_pixel.b,x.fill_pixel.g,x.fill_pixel.r,255]);
+-                for rect in &x.rectangles{self.mixed(x.surface_id,rect,None,solid)?;}
+-            }
+-            GfxPdu::WireToSurface2(x)=>{
+-                self.update_status(|s|{s.last_wire_codec=x.codec_id as u32;s.last_surface=x.surface_id.into();});
+-                return Err(self.fail(Reason::Mixed,0));
++                for rect in &x.rectangles{self.mixed(x.surface_id,rect,None,solid,0)?;}
+             }
+             _=>return Err(self.fail(Reason::Mixed,0)),
+         }
+@@ -496,7 +646,11 @@
+     fn channel_name(&self)->&str{CHANNEL_NAME}
+     fn start(&mut self,id:u32)->PduResult<Vec<DvcMessage>> {
+         if self.channel.replace(id).is_some(){return Err(self.fail(Reason::Closed,0));}
+-        self.open_native()?;
++        let handle=self.open_native()?;
++        let mut observation=Observation::default();
++        let avc_available=unsafe{sl_gpu_tab_prepare_avc(handle,&mut observation)}>=0;
++        self.observe(observation);
++        self.offer=graphics_offer(self.target.offer==2,avc_available);
+         Ok(vec![Box::new(GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&self.offer)))])
+     }
+     fn process(&mut self,id:u32,payload:&[u8])->PduResult<Vec<DvcMessage>> {
+@@ -577,6 +731,10 @@
+ pub(crate) fn status(result:&ConnectionResult)->Option<Status>{
+     probe(result)?.target.evidence.lock().ok().map(|s|*s)
+ }
++
++#[cfg(test)]
++#[path="gpu_compat_tests.rs"]
++mod gpu_compat_tests;
+
+ #[cfg(test)]
+ mod presentation_modes {
+@@ -651,6 +809,7 @@
+         let target=Target{hwnd:0,low:0,high:0,offer:1,evidence:evidence.clone()};
+         let mut probe=GpuProbe::new(target,Arc::new(Ticket::default()),Arc::default(),(320,192));
+         probe.mapped=Some(1);
++        probe.coverage.update(Rect{left:0,top:0,right:320,bottom:192});
+         probe.set_visible(false).unwrap();
+         for id in [1,2] {
+             probe.route.start(id).unwrap();
+diff --git a/src/gpu_compat_tests.rs b/src/gpu_compat_tests.rs
+new file mode 100644
+--- /dev/null
++++ b/src/gpu_compat_tests.rs
+@@ -0,0 +1,184 @@
++use super::*;
++use ironrdp_core::{decode,encode_vec};
++use ironrdp_egfx::pdu::{
++    CapabilitiesConfirmPdu,CreateSurfacePdu,EndFramePdu,MapSurfaceToOutputPdu,
++    ResetGraphicsPdu,StartFramePdu,Timestamp,
++};
++use ironrdp_graphics::{clearcodec::ClearCodecEncoder,progressive::{COEFFICIENTS_PER_COMPONENT,encode_first_pass}};
++use ironrdp_pdu::codecs::rfx::{
++    RfxRectangle,
++    progressive::{
++        ComponentCodecQuant,ProgressiveBlock,ProgressiveContextPdu,ProgressiveFrameBeginPdu,
++        ProgressiveFrameEndPdu,ProgressiveRegion,ProgressiveSyncPdu,ProgressiveTile,TileSimple,
++        encode_progressive_stream,
++    },
++};
++
++const CHANNEL:u32=42;
++const SURFACE:u16=7;
++const SIDE:u16=64;
++const GRAY:[u8;4]=[128,128,128,255];
++const CLEAR:[u8;4]=[31,62,93,255];
++const RAW:[u8;4]=[107,81,29,255];
++
++fn rect(left:u16,top:u16,right:u16,bottom:u16)->ExclusiveRectangle {
++    ExclusiveRectangle{left,top,right,bottom}
++}
++
++fn dvc(probe:&mut GpuProbe,pdu:GfxPdu)->Vec<DvcMessage> {
++    let wire=ironrdp_graphics::zgfx::wrap_uncompressed(&encode_vec(&pdu).unwrap());
++    probe.process(CHANNEL,&wire).unwrap()
++}
++
++fn reset_and_map(probe:&mut GpuProbe) {
++    dvc(probe,GfxPdu::ResetGraphics(ResetGraphicsPdu{width:SIDE.into(),height:SIDE.into(),monitors:vec![]}));
++    dvc(probe,GfxPdu::CreateSurface(CreateSurfacePdu{surface_id:SURFACE,width:SIDE,height:SIDE,pixel_format:PixelFormat::XRgb}));
++    dvc(probe,GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu{surface_id:SURFACE,output_origin_x:0,output_origin_y:0}));
++}
++
++fn start(probe:&mut GpuProbe,frame_id:u32) {
++    dvc(probe,GfxPdu::StartFrame(StartFramePdu{frame_id,
++        timestamp:Timestamp{hours:0,minutes:0,seconds:0,milliseconds:0}}));
++}
++
++fn end(probe:&mut GpuProbe,frame_id:u32) {
++    let replies=dvc(probe,GfxPdu::EndFrame(EndFramePdu{frame_id}));
++    let wire=encode_vec(replies[0].as_ref()).unwrap();
++    let GfxPdu::FrameAcknowledge(ack)=decode::<GfxPdu>(&wire).unwrap() else{panic!("missing frame acknowledgement");};
++    assert_eq!(ack.frame_id,frame_id);
++}
++
++fn progressive(width:u16,new_context:bool)->GfxPdu {
++    let quant=ComponentCodecQuant::LOSSLESS;
++    let mut coefficients=[0i16;COEFFICIENTS_PER_COMPONENT];
++    let mut component=[0u8;8192];
++    let len=encode_first_pass(&mut coefficients,&mut component,&quant,&quant,false).unwrap();
++    let data=&component[..len];
++
++    let mut blocks=Vec::new();
++    if new_context {
++        blocks.extend([ProgressiveBlock::Sync(ProgressiveSyncPdu),
++            ProgressiveBlock::Context(ProgressiveContextPdu{context_id:0,tile_size:0x40,flags:0})]);
++    }
++    blocks.extend([
++        ProgressiveBlock::FrameBegin(ProgressiveFrameBeginPdu{frame_index:0,region_count:1}),
++        ProgressiveBlock::Region(ProgressiveRegion{
++            tile_size:0x40,
++            rects:vec![RfxRectangle{x:0,y:0,width,height:SIDE}],
++            quant_vals:vec![quant],
++            quant_prog_vals:vec![],
++            flags:0,
++            tiles:vec![ProgressiveTile::Simple(TileSimple{
++                quant_idx_y:0,quant_idx_cb:0,quant_idx_cr:0,x_idx:0,y_idx:0,flags:0,
++                y_data:data,cb_data:data,cr_data:data,tail_data:&[],
++            })],
++        }),
++        ProgressiveBlock::FrameEnd(ProgressiveFrameEndPdu),
++    ]);
++    let bitmap_data=encode_progressive_stream(&blocks).unwrap();
++    GfxPdu::WireToSurface2(WireToSurface2Pdu{
++        surface_id:SURFACE,codec_id:Codec2Type::RemoteFxProgressive,codec_context_id:17,
++        pixel_format:PixelFormat::XRgb,bitmap_data,
++    })
++}
++
++fn wire_bitmap(probe:&mut GpuProbe,codec_id:Codec1Type,destination_rectangle:ExclusiveRectangle,bitmap_data:Vec<u8>) {
++    dvc(probe,GfxPdu::WireToSurface1(WireToSurface1Pdu{
++        surface_id:SURFACE,codec_id,pixel_format:PixelFormat::XRgb,destination_rectangle,bitmap_data,
++    }));
++}
++
++#[test]
++fn compatible_gpu_commits_only_the_named_complete_desktop_with_real_mixed_pixels() {
++    let target=Target{hwnd:0,low:0,high:0,offer:2,evidence:Arc::default()};
++    let ticket=Arc::new(Ticket::default());
++    let mut probe=GpuProbe::new(target,ticket.clone(),Arc::default(),(SIDE,SIDE));
++    probe.fixture_pixels=Some(vec![0;usize::from(SIDE).pow(2)*4]);
++    probe.channel=Some(CHANNEL);
++    probe.offer=graphics_offer(true,false);
++    let caps=CapabilitySet::V10_2{flags:CapabilitiesV10Flags::SMALL_CACHE|CapabilitiesV10Flags::AVC_DISABLED};
++    dvc(&mut probe,GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu((&caps).into())));
++    reset_and_map(&mut probe);
++    start(&mut probe,1);
++    dvc(&mut probe,progressive(SIDE/2,true));
++    assert!(probe.caps.is_none());
++    assert_eq!(probe.sequence,0);
++    assert!(probe.fixture_pixels.as_ref().unwrap().iter().all(|&byte|byte==0));
++
++    ticket.attest_fixture();
++    assert!(probe.drain_after_named(CHANNEL).unwrap().is_empty());
++    end(&mut probe,1);
++    assert_eq!(probe.sequence,0,"a clipped Progressive tile cannot prove an entire desktop");
++    assert!(probe.committed.is_none());
++
++    start(&mut probe,2);
++    let clear=ClearCodecEncoder::new().encode(&CLEAR.repeat(32*64),32,64);
++    wire_bitmap(&mut probe,Codec1Type::ClearCodec,rect(32,0,SIDE,SIDE),clear);
++    wire_bitmap(&mut probe,Codec1Type::Uncompressed,rect(48,48,SIDE,SIDE),RAW.repeat(16*16));
++    assert_eq!(probe.sequence,0,"a complete raster cannot present before EndFrame");
++    end(&mut probe,2);
++    assert!(probe.verified);
++    assert_eq!(probe.sequence,1);
++    let generation=probe.generation;
++    let status=*probe.target.evidence.lock().unwrap();
++    assert_eq!(status.codec_mask,PROGRESSIVE_CODEC|CLEAR_CODEC|UNCOMPRESSED_CODEC);
++    assert_eq!((status.decoder_calls,status.decoded_units,status.cpu_readbacks),(0,0,0));
++    for (row,bytes) in probe.fixture_pixels.as_ref().unwrap().chunks_exact(usize::from(SIDE)*4).enumerate() {
++        for (column,pixel) in bytes.chunks_exact(4).enumerate() {
++            let expected=match (row,column) {
++                (48..,48..)=>RAW,
++                (_,32..)=>CLEAR,
++                _=>GRAY,
++            };
++            assert_eq!(pixel,expected,"unexpected tile at {column},{row}");
++        }
++    }
++
++    reset_and_map(&mut probe);
++    assert!(!probe.verified);
++    assert!(probe.generation>generation);
++    assert_eq!(probe.target.evidence.lock().unwrap().codec_mask,0);
++    start(&mut probe,3);
++    end(&mut probe,3);
++    assert_eq!(probe.sequence,1,"mapping alone cannot publish after reset");
++    start(&mut probe,4);
++    dvc(&mut probe,progressive(SIDE,false));
++    end(&mut probe,4);
++    assert_eq!(probe.sequence,2);
++    assert_eq!(probe.target.evidence.lock().unwrap().codec_mask,PROGRESSIVE_CODEC);
++}
++
++#[test]
++fn graphics_confirm_negotiates_compatibility_without_inventing_avc_support() {
++    let avc420=CapabilitySet::V8_1{flags:CapabilitiesV81Flags::SMALL_CACHE|CapabilitiesV81Flags::AVC420_ENABLED};
++    let avc444=CapabilitySet::V10_2{flags:CapabilitiesV10Flags::SMALL_CACHE};
++    let compat=CapabilitySet::V10_2{flags:CapabilitiesV10Flags::SMALL_CACHE|CapabilitiesV10Flags::AVC_DISABLED};
++    for automatic in [false,true] {
++        let offer=graphics_offer(automatic,false);
++        assert!(gpu_graphics_confirm(&offer,&(&avc420).into()).is_none());
++        assert!(gpu_graphics_confirm(&offer,&(&avc444).into()).is_none());
++        let selected=gpu_graphics_confirm(&offer,&(&compat).into()).unwrap();
++        assert!(!gpu_avc_allowed(&selected,Codec1Type::Avc420));
++        assert!(!gpu_avc_allowed(&selected,Codec1Type::Avc444v2));
++    }
++    let automatic=graphics_offer(true,true);
++    assert!(gpu_graphics_confirm(&automatic,&(&avc444).into()).is_some());
++    assert!(gpu_graphics_confirm(&automatic,&(&compat).into()).is_some());
++    let explicit=graphics_offer(false,true);
++    assert!(gpu_graphics_confirm(&explicit,&(&avc420).into()).is_some());
++    assert!(gpu_graphics_confirm(&explicit,&(&avc444).into()).is_none());
++}
++
++#[test]
++fn gpu_coverage_counts_only_distinct_pixels_at_word_boundaries() {
++    let mut coverage=DesktopCoverage::new((129,3));
++    let rect=|left,top,right,bottom|Rect{left,top,right,bottom};
++    coverage.update(rect(2,0,128,3));
++    coverage.update(rect(2,0,127,3));
++    assert_eq!(coverage.missing,9);
++    coverage.update(rect(0,0,2,3));
++    coverage.update(rect(128,0,129,2));
++    assert!(!coverage.complete());
++    coverage.update(rect(127,2,129,3));
++    assert!(coverage.complete());
++}
+diff --git a/cpp/avc_d3d_probe.cpp b/cpp/avc_d3d_probe.cpp
+--- a/cpp/avc_d3d_probe.cpp
++++ b/cpp/avc_d3d_probe.cpp
+@@ -57,9 +57,22 @@
+     }
+     e->hr=MF_E_INVALIDMEDIATYPE;return MF_E_INVALIDMEDIATYPE;
+ }
+-static HRESULT setup_device(Decoder& d,GpuObservation* e){
++static HRESULT setup_media(Decoder& d,GpuObservation* e){
++    if(!d.mf){STEP(2,MFStartup(MF_VERSION,MFSTARTUP_LITE));d.mf=true;}
++    return S_OK;
++}
++static HRESULT setup_device_manager(Decoder& d,GpuObservation* e){
++    if(d.software||d.manager)return S_OK;
++    Com<IMFDXGIDeviceManager> manager;
++    UINT token=0;
++    STEP(5,MFCreateDXGIDeviceManager(&token,manager.out()));
++    STEP(6,manager->ResetDevice(d.dev.p,token));
++    d.manager.p=manager.p;manager.p=nullptr;
++    return S_OK;
++}
++static HRESULT setup_device(Decoder& d,GpuObservation* e,bool media=true){
+     STEP(1,CoInitializeEx(nullptr,COINIT_MULTITHREADED));d.co=true;
+-    STEP(2,MFStartup(MF_VERSION,MFSTARTUP_LITE));d.mf=true;
++    if(media){const HRESULT hr=setup_media(d,e);if(FAILED(hr))return hr;}
+     if(!d.software){
+         Com<IDXGIFactory1> factory;STEP(3,CreateDXGIFactory1(IID_PPV_ARGS(factory.out())));
+         Com<IDXGIAdapter1> chosen;
+@@ -79,14 +92,11 @@
+         Com<ID3D10Multithread> threading;
+         STEP(5,d.dev->QueryInterface(IID_PPV_ARGS(threading.out())));
+         threading->SetMultithreadProtected(TRUE);
+-        UINT token=0;
+-        STEP(5,MFCreateDXGIDeviceManager(&token,d.manager.out()));
+-        STEP(6,d.manager->ResetDevice(d.dev.p,token));
+-    }
+-    return S_OK;
++    }
++    return media?setup_device_manager(d,e):S_OK;
+ }
+ static HRESULT setup_transform(Decoder& d,uint32_t w,uint32_t h,GpuObservation* e){
+-    STEP(7,CoCreateInstance(h264_decoder,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(d.mft.out())));
++    if(!d.mft){STEP(7,CoCreateInstance(h264_decoder,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(d.mft.out())));}
+     Com<IMFAttributes> a;
+     STEP(8,d.mft->GetAttributes(a.out()));
+     STEP(8,a->SetUINT32(mf_low_latency,TRUE));
+diff --git a/cpp/gpu_tab_session.inc b/cpp/gpu_tab_session.inc
+--- a/cpp/gpu_tab_session.inc
++++ b/cpp/gpu_tab_session.inc
+@@ -51,7 +51,7 @@
+     tab->window=window;
+     tab->decoder.luid={low,high};
+     GpuObservation mf{};
+-    HRESULT hr=setup_device(tab->decoder,&mf);
++    HRESULT hr=setup_device(tab->decoder,&mf,false);
+     o->stage=mf.stage;
+     if(FAILED(hr))return hr;
+     o->stage=40;
+@@ -68,12 +68,38 @@
+     return S_OK;
+ }
+
++// AVC is optional for the GPU compositor. Only offer it after opening the
++// decoder and its device manager on this owner thread and exact device.
++extern "C" HRESULT sl_gpu_tab_prepare_avc(GpuTabSession* tab,GpuTabObservation* o) noexcept {
++    HRESULT hr=gpu_tab_thread(tab);
++    if(FAILED(hr))return hr;
++    if(!o)return E_POINTER;
++    if(tab->decoder.mft)return S_OK;
++    GpuObservation mf{};
++    if(FAILED(hr=setup_media(tab->decoder,&mf))||FAILED(hr=setup_device_manager(tab->decoder,&mf))){
++        o->stage=mf.stage;
++        return hr;
++    }
++    o->stage=7;
++    Com<IMFTransform> transform;
++    if(FAILED(hr=CoCreateInstance(h264_decoder,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(transform.out()))))return hr;
++    o->stage=8;
++    Com<IMFAttributes> attributes;
++    if(FAILED(hr=transform->GetAttributes(attributes.out())))return hr;
++    UINT aware=0;
++    if(FAILED(hr=attributes->GetUINT32(MF_SA_D3D11_AWARE,&aware)))return hr;
++    if(!aware)return E_NOINTERFACE;
++    tab->decoder.mft.p=transform.p;transform.p=nullptr;
++    return S_OK;
++}
++
+ extern "C" HRESULT sl_gpu_tab_configure(GpuTabSession* tab,uint32_t layout,uint32_t width,uint32_t height,
+                                         uint32_t croppedHeight,GpuTabObservation* o) noexcept {
+     HRESULT hr=gpu_tab_thread(tab);
+     if(FAILED(hr))return hr;
+     if(!o||tab->layout!=3||layout>2||!width||!height||width%16||height%16||
+        width>4096||height>4096||croppedHeight>height)return E_INVALIDARG;
++    if(FAILED(hr=sl_gpu_tab_prepare_avc(tab,o)))return hr;
+     tab->layout=layout;
+     tab->allowedCroppedHeight=layout==1?croppedHeight:0;
+     tab->decoder.width=width;
+diff --git a/vendor/ironrdp-egfx-0.5.0/src/client.rs b/vendor/ironrdp-egfx-0.5.0/src/client.rs
+--- a/vendor/ironrdp-egfx-0.5.0/src/client.rs
++++ b/vendor/ironrdp-egfx-0.5.0/src/client.rs
+@@ -66,7 +66,7 @@
+ use ironrdp_graphics::clearcodec::ClearCodecDecoder;
+
+ mod capability_policy;
+-pub use capability_policy::{RenderedGraphicsCodecs, first_avc420_capabilities, gpu_avc_offer, gpu_avc_confirm, gpu_avc_allowed};
++pub use capability_policy::{RenderedGraphicsCodecs, first_avc420_capabilities, gpu_avc_offer, gpu_avc_confirm, gpu_avc_allowed, gpu_graphics_confirm};
+ use ironrdp_graphics::progressive::{ProgressiveDecoder, TILE_BYTES_PER_PIXEL, TILE_DIM};
+ use ironrdp_graphics::rdp6::BitmapStreamDecoder;
+ use ironrdp_graphics::rectangle_processing::Region;
+@@ -323,6 +323,9 @@
+     /// surface ID, destination rectangle, and RGBA pixel data.
+     fn on_bitmap_updated(&mut self, _update: &BitmapUpdate) {}
+
++    /// A decoded progressive tile has RGBA pixels just like a raw update.
++    fn on_progressive_tile(&mut self, update: &BitmapUpdate) { self.on_bitmap_updated(update); }
++
+     /// Called when a logical frame is complete
+     ///
+     /// All bitmap updates between the corresponding `StartFrame`
+@@ -1245,7 +1248,7 @@
+                 };
+                 self.compositor
+                     .apply_bitmap(update.surface_id, &update.destination_rectangle, &update.data);
+-                self.handler.on_bitmap_updated(&update);
++                self.handler.on_progressive_tile(&update);
+             };
+
+             if tile.update_rectangles.len() == 1 && tile.update_rectangles[0] == tile_rectangle {
+diff --git a/vendor/ironrdp-egfx-0.5.0/src/client/capability_policy.rs b/vendor/ironrdp-egfx-0.5.0/src/client/capability_policy.rs
+--- a/vendor/ironrdp-egfx-0.5.0/src/client/capability_policy.rs
++++ b/vendor/ironrdp-egfx-0.5.0/src/client/capability_policy.rs
+@@ -69,9 +69,14 @@
+
+ /// Validate a selection using the same flags and codec gates as the CPU client.
+ pub fn gpu_avc_confirm(offer: &[CapabilitySet], reply: &RawCapabilitySet) -> Option<CapabilitySet> {
++    let confirmed = gpu_graphics_confirm(offer, reply)?;
++    allows_codec(Some(&confirmed), Codec1Type::Avc420).then_some(confirmed)
++}
++
++/// Validate a GPU compositor selection, including a desktop without AVC.
++pub fn gpu_graphics_confirm(offer: &[CapabilitySet], reply: &RawCapabilitySet) -> Option<CapabilitySet> {
+     validate(offer, reply).ok()?;
+-    let confirmed = reply.parsed().ok().flatten()?;
+-    allows_codec(Some(&confirmed), Codec1Type::Avc420).then_some(confirmed)
++    reply.parsed().ok().flatten()
+ }
+
+ /// Validate actual AVC units against the selected capability set.

@@ -154,7 +154,7 @@ public partial class OverviewPage : UserControl
         foreach (var row in rows)
         {
             if (row.Summary.Delivery == AgentDelivery.Local) continue;
-            string picture = RdpViewStatus.Get(row.Id).Label;
+            string picture = RdpViewStatus.Get(row.Id).DesktopLabel;
             if (row.Summary.Rdp != picture)
                 row.Update(row.Summary with { Rdp = picture });
         }
@@ -318,7 +318,7 @@ public partial class OverviewPage : UserControl
             { Running: true } => "执行中",
             _ => running ? "运行中" : state?.HasSession == true ? "未运行" : "—",
         };
-        return new(account.Caption, session, delivery, bgi, running, group, Rdp: primary ? "本机桌面" : RdpViewStatus.Get(account.Id).Label,
+        return new(account.Caption, session, delivery, bgi, running, group, Rdp: primary ? "本机桌面" : RdpViewStatus.Get(account.Id).DesktopLabel,
             CanOpenGroup: historical ? latest != null : currentGroup.HasValue, UserName: AccountShortName(account));
     }
 

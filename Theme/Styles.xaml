@@ -463,28 +463,76 @@
     </Style>
 
     <!-- ════════════ 滚动条 ════════════ -->
+    <!-- Only the two rails grow. The theme motif stays upright inside a small square. -->
+    <ControlTemplate x:Key="ThemedScrollGrip" TargetType="Thumb">
+        <!-- Opposing margins leave the motif clear without imposing a minimum thumb size. -->
+        <Grid Background="Transparent" ClipToBounds="True">
+            <Grid.RowDefinitions>
+                <RowDefinition />
+                <RowDefinition />
+            </Grid.RowDefinitions>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition />
+                <ColumnDefinition />
+            </Grid.ColumnDefinitions>
+            <Border x:Name="Leading" Grid.ColumnSpan="2" Width="3" Margin="0,-7,0,7"
+                    CornerRadius="1.5" Background="{TemplateBinding Background}" />
+            <Border x:Name="Trailing" Grid.Row="1" Grid.ColumnSpan="2" Width="3" Margin="0,7,0,-7"
+                    CornerRadius="1.5" Background="{TemplateBinding Background}" />
+            <Path Grid.RowSpan="2" Grid.ColumnSpan="2" Style="{StaticResource GlassSectionIcon}" Data="{DynamicResource ScrollGlyph}"
+                  Width="Auto" Height="Auto" MaxWidth="8" MaxHeight="8" Margin="0"
+                  HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="Uniform"
+                  StrokeThickness="1.25" Stroke="{TemplateBinding Foreground}" />
+        </Grid>
+        <ControlTemplate.Triggers>
+            <Trigger Property="Tag" Value="Horizontal">
+                <Setter TargetName="Leading" Property="Grid.RowSpan" Value="2" />
+                <Setter TargetName="Leading" Property="Grid.ColumnSpan" Value="1" />
+                <Setter TargetName="Leading" Property="Width" Value="Auto" />
+                <Setter TargetName="Leading" Property="Height" Value="3" />
+                <Setter TargetName="Leading" Property="Margin" Value="-7,0,7,0" />
+                <Setter TargetName="Trailing" Property="Grid.RowSpan" Value="2" />
+                <Setter TargetName="Trailing" Property="Grid.Row" Value="0" />
+                <Setter TargetName="Trailing" Property="Grid.ColumnSpan" Value="1" />
+                <Setter TargetName="Trailing" Property="Grid.Column" Value="1" />
+                <Setter TargetName="Trailing" Property="Width" Value="Auto" />
+                <Setter TargetName="Trailing" Property="Height" Value="3" />
+                <Setter TargetName="Trailing" Property="Margin" Value="7,0,-7,0" />
+            </Trigger>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Background" Value="{DynamicResource DesktopAccent}" />
+            </Trigger>
+            <Trigger Property="IsDragging" Value="True">
+                <Setter Property="Background" Value="{DynamicResource TextPrimary}" />
+                <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+            </Trigger>
+        </ControlTemplate.Triggers>
+    </ControlTemplate>
     <Style x:Key="SlimScrollBar" TargetType="ScrollBar">
-        <Setter Property="Width" Value="6" />
+        <Setter Property="MinWidth" Value="0" />
+        <Setter Property="MinHeight" Value="0" />
+        <Setter Property="Width" Value="12" />
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ScrollBar">
-                    <Grid Background="Transparent" Margin="1,2">
-                        <Track x:Name="PART_Track" Orientation="{TemplateBinding Orientation}" IsDirectionReversed="True">
-                            <Track.Thumb>
-                                <Thumb>
-                                    <Thumb.Template>
-                                        <ControlTemplate TargetType="Thumb">
-                                            <Border x:Name="Bar" CornerRadius="3" Background="{DynamicResource ScrollThumb}" />
-                                        </ControlTemplate>
-                                    </Thumb.Template>
-                                </Thumb>
-                            </Track.Thumb>
-                        </Track>
-                    </Grid>
+                    <Track x:Name="PART_Track" Orientation="{TemplateBinding Orientation}" IsDirectionReversed="True">
+                        <Track.Thumb>
+                            <Thumb x:Name="Grip" Template="{StaticResource ThemedScrollGrip}"
+                                   Focusable="False" IsTabStop="False">
+                                <Thumb.Style>
+                                    <Style TargetType="Thumb">
+                                        <Setter Property="Background" Value="{DynamicResource ScrollThumb}" />
+                                        <Setter Property="Foreground" Value="{DynamicResource DesktopAccent}" />
+                                    </Style>
+                                </Thumb.Style>
+                            </Thumb>
+                        </Track.Thumb>
+                    </Track>
                     <ControlTemplate.Triggers>
                         <Trigger Property="Orientation" Value="Horizontal">
                             <Setter TargetName="PART_Track" Property="IsDirectionReversed" Value="False" />
+                            <Setter TargetName="Grip" Property="Tag" Value="Horizontal" />
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -493,6 +541,7 @@
         <Style.Triggers>
             <Trigger Property="Orientation" Value="Horizontal">
                 <Setter Property="Width" Value="Auto" />
+                <Setter Property="Height" Value="12" />
             </Trigger>
         </Style.Triggers>
     </Style>

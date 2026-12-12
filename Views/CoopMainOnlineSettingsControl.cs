@@ -80,7 +80,11 @@ internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
         _inputs.Children.Add(_logRow);
         _inputs.Children.Add(Field("确认上线后等车时运行（可选）", _whileWaiting));
         _inputs.Children.Add(Field("本车联机完成并下线后运行（可选）", _afterHostedRide));
-        _inputs.Children.Add(Field("确认本车炸车并下线后运行（可选）", _onHostedRideFailure));
+        _inputs.Children.Add(Field("炸车后等车或冻结时运行（可选）", _onHostedRideFailure));
+        const string recovery = "确认炸车后会自动补上线，不选任务也会补。仍在等车时运行一次，分车优先。若本车导致角色冻结，只离线运行一次。";
+        var recoveryHint = new TextBlock { Text = recovery, TextWrapping = TextWrapping.Wrap, Margin = new(0, 4, 0, 4) };
+        recoveryHint.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        _inputs.Children.Add(recoveryHint);
         _inputs.Children.Add(Heading("单机组跑完后的路线 B（不上线）"));
         _inputs.Children.Add(Field("跑完后运行（可选）", _onRouteB));
 
@@ -96,7 +100,7 @@ internal sealed partial class CoopMainOnlineSettingsControl : StackPanel
             block.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         AutomationProperties.SetHelpText(_solo, "选择当前 Windows 会话中执行单机狗粮的 BetterGI 配置组。");
         AutomationProperties.SetHelpText(_soloDragon, "启动所选一条龙，并按其中的配置组顺序运行。完成判断以所选单机狗粮配置组为准。");
-        AutomationProperties.SetHelpText(_onHostedRideFailure, "本轮排程发出的车次确认炸车后，在同一个 Windows 会话启动所选任务一次。");
+        AutomationProperties.SetHelpText(_onHostedRideFailure, "适用于本轮每日排程发出的车次。" + recovery);
         AutomationProperties.SetLiveSetting(_status, AutomationLiveSetting.Polite);
         AutomationProperties.SetLiveSetting(_feedback, AutomationLiveSetting.Polite);
         Children.Add(_status);

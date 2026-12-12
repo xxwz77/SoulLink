@@ -35,6 +35,8 @@ internal readonly record struct CoopMainOnlineKey(Guid Account, Guid Binding, Gu
 
 internal enum CoopMainOnlineJoinWhen { Immediate, AfterTask, AfterLog }
 internal enum CoopMainOnlineActionKind { None, OneDragon, Group }
+internal enum CoopHostedRideFailure { None, Failed, Frozen }
+internal enum CoopHostedRideRecovery { Stopped, Pending, Waiting, Assigned, Frozen }
 
 internal enum CoopTaskPermission { Denied, Allowed, RideTakesPriority }
 
@@ -106,7 +108,7 @@ internal static class CoopMainOnlinePlan
     {
         ("succeeded", _) or ("failed", "host-offline" or "readiness-timeout") => false,
         ("failed", "group-failed" or "placeholder-timeout" or "script-failed" or "explicit-player-failure" or
-            "join-timeout" or "roster-unverified" or "release-unverified" or "required-route-missing") => true,
+            "join-timeout" or "roster-unverified" or "release-unverified" or "required-route-missing" or "coop-prohibited") => true,
         _ => null,
     };
 
@@ -265,7 +267,8 @@ internal static class CoopMainOnlinePlan
         if (!flow.ContactPulseAt.TryGetValue(CoopMainOnlinePlan.Schedule, out var last) ||
             flow.FindNode(CoopMainOnlinePlan.Schedule) is not { } timer || last.Date >= now.Date ||
             (now - last < TimeSpan.FromDays(1) && !PlcSchedule.Sample(flow, timer, now, previousScan).Value)) return true;
-        if (flow.RunningActions.Values.Any(result => result.IsUnconfirmed)) return false;
+        if (flow.RunningActions.Any(pair => pair.Key != RunAfterHostedRideFailure && pair.Value.IsUnconfirmed)) return false;
+        flow.RunningActions.Remove(RunAfterHostedRideFailure);
         FlowRunLifecycle.StartRun(flow, now);
         return true;
     }

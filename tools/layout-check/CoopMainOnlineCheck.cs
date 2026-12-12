@@ -257,35 +257,32 @@ foreach (string? outcome in new string?[] { null, "unknown", "succeeded", "faile
     run.Restart();
     Require(CoopMainOnlinePlan.ReadSettings(run.Flow) == failureSettings, "failure picker round-trips without altering the success picker");
     run.HostedRideDone = outcome == "succeeded";
-    run.HostedRideFailed = CoopMainOnlinePlan.HostedRideFailedOutcome(outcome, "placeholder-timeout") == true;
     await run.Scan(due.AddSeconds(2));
     run.Restart();
     await run.Scan(due.AddSeconds(3));
-    string[] expected = outcome switch
-    {
-        "failed" => [CoopMainOnlinePlan.RunAfterHostedRideFailure],
-        "succeeded" => [CoopMainOnlinePlan.RunAfterHostedRide],
-        _ => [],
-    };
-    Require(run.Writes.Skip(3).SequenceEqual(expected), "each signed outcome can dispatch only its corresponding task once");
+    string[] expected = outcome == "succeeded" ? [CoopMainOnlinePlan.RunAfterHostedRide] : [];
+    Require(run.Writes.Skip(3).SequenceEqual(expected), "only successful completion dispatches through the daily graph");
 }
 Require(CoopMainOnlinePlan.HostedRideFailedOutcome("failed", "host-offline") == false &&
     CoopMainOnlinePlan.HostedRideFailedOutcome("failed", "readiness-timeout") == false &&
-    CoopMainOnlinePlan.HostedRideFailedOutcome("failed", "unrecognized") == null, "cancellation and unknown reasons never trigger failure action");
+    CoopMainOnlinePlan.HostedRideFailedOutcome("failed", "unrecognized") == null &&
+    CoopMainOnlinePlan.HostedRideFailedOutcome("failed", "coop-prohibited") == true, "only known failures are recognized for recovery");
 var uncertainFallback = new Fixture(CoopMainOnlinePlan.Create(key, "local", failureSettings, day));
 await uncertainFallback.Scan(day.AddHours(4));
 uncertainFallback.SoloDone = true;
 uncertainFallback.Route = "A";
 await uncertainFallback.Scan(day.AddHours(4).AddSeconds(1));
-uncertainFallback.HostedRideFailed = true;
-uncertainFallback.UnconfirmedFailureLaunch = true;
-await uncertainFallback.Scan(day.AddHours(4).AddSeconds(2));
+uncertainFallback.Flow.RunningActions[CoopMainOnlinePlan.RunAfterHostedRideFailure] = new()
+    { OutcomeUnknown = true, At = day.AddHours(4).AddSeconds(2) };
 uncertainFallback.Restart();
 await uncertainFallback.Scan(day.AddHours(4).AddSeconds(3));
 Require(uncertainFallback.Flow.RunningActions[CoopMainOnlinePlan.RunAfterHostedRideFailure].IsUnconfirmed &&
-    uncertainFallback.Writes.Count(id => id == CoopMainOnlinePlan.RunAfterHostedRideFailure) == 1,
-    "an unconfirmed launch of the fallback is retained after restart and never reissued");
-Console.WriteLine("PASS confirmed hosted failure, cancellation, normal completion, pending result, independent tree and restart");
+    !uncertainFallback.Writes.Contains(CoopMainOnlinePlan.RunAfterHostedRideFailure),
+    "an unconfirmed legacy recovery action remains recorded for that round and is never reissued");
+Require(CoopMainOnlinePlan.PrepareRound(uncertainFallback.Flow, day.AddDays(1).AddHours(4), null) &&
+    !uncertainFallback.Flow.RunningActions.ContainsKey(CoopMainOnlinePlan.RunAfterHostedRideFailure),
+    "an unconfirmed legacy recovery action does not block the next day's solo round");
+Console.WriteLine("PASS signed failure classification, retained daily settings, normal completion and legacy recovery rollover");
 
 foreach (int assignmentCheck in new[] { 0, 1, 2, 3 })
 {
@@ -558,9 +555,9 @@ try
     File.WriteAllText(exe, "fixture");
     BgiPathResolver.Executable = exe;
     var manualPorts = new TestPresence(selection);
-    var manualHost = new NativeCoopHost(SqliteCoopJournal.CreateNew(Path.Combine(data.FullName, "manual.sqlite"), Guid.NewGuid()),
-        manualPorts, manualPorts, TimeProvider.System);
-    var access = new CoopPresenceAccess(manualHost, selection);
+    var manualJournal = SqliteCoopJournal.CreateNew(Path.Combine(data.FullName, "manual.sqlite"), Guid.NewGuid());
+    var manualHost = new NativeCoopHost(manualJournal, manualPorts, manualPorts, TimeProvider.System);
+    var access = new CoopPresenceAccess(manualHost, selection, manualJournal, manualPorts);
     var successAction = new CoopMainOnlineAction(CoopMainOnlineActionKind.Group, "正常后续");
     var failureAction = new CoopMainOnlineAction(CoopMainOnlineActionKind.OneDragon, "本车失败");
     File.WriteAllText(manualSettingsPath, JsonSerializer.Serialize(new Dictionary<string, object>
@@ -581,32 +578,40 @@ try
     await SettleManualRideAsync(failureRide);
     Require(manualTasks.HoldRoleWindowAfterRide(access, selection, failureRide), "a finished lease awaits its signed result before automatic login");
     await manualTasks.CheckAsync(access, default);
-    Require(SystemLauncher.Launches.Count == 0, "no launch while the signed result is unknown");
-    access.VerifiedFailure = false;
+    Require(SystemLauncher.Launches.Count == 0 && manualPorts.OnlineWrites == 1, "no rejoin or launch while the signed result is unknown");
+    access.VerifiedFailure = CoopHostedRideFailure.None;
     Require(!manualTasks.HoldRoleWindowAfterRide(access, selection, failureRide), "a nonfailure receipt does not hold the host phase");
     await manualTasks.CheckAsync(access, default);
     Require(SystemLauncher.Launches.Count == 0, "a canceled or otherwise settled nonfailure ride never starts either task");
-    access.VerifiedFailure = true;
-    CoopMainOnlineRuntime.Flow = CoopMainOnlinePlan.Create(key, "local", settings, day);
-    CoopMainOnlineRuntime.Flow.CoopOwnedOnlineCommand = failureRide.OnlineCommand;
+    access.VerifiedFailure = CoopHostedRideFailure.Failed;
+    manualPorts.LoseOnlineReply = true;
+    manualPorts.AllowPositiveReadback = false;
     await manualTasks.CheckAsync(access, default);
-    Require(SystemLauncher.Launches.Count == 0 && !manualTasks.HoldRoleWindowAfterRide(access, selection, failureRide),
-        "manual follow-up cannot claim a ride owned by daily automation");
-    CoopMainOnlineRuntime.Flow = null;
-    await manualTasks.CheckAsync(access, default);
-    Require(SystemLauncher.Launches.Count == 1 && SystemLauncher.Launches[0].StartsWith("--startOneDragon", StringComparison.Ordinal) &&
-        SystemLauncher.Launches[0].Contains(failureAction.Name, StringComparison.Ordinal), "confirmed failure starts the configured task once");
+    Require(SystemLauncher.Launches.Count == 0 && manualPorts.OnlineWrites == 2, "an unknown rejoin result never starts a task");
+    var rejoin = manualPorts.LatestCommand;
+    manualHost = new NativeCoopHost(manualJournal, manualPorts, manualPorts, TimeProvider.System);
+    access = new CoopPresenceAccess(manualHost, selection, manualJournal, manualPorts);
     manualTasks = new(data.FullName);
     await manualTasks.CheckAsync(access, default);
-    access.VerifiedFailure = false; // The refreshed result window can expire after the durable dispatch claim.
+    Require(SystemLauncher.Launches.Count == 0 && manualPorts.OnlineWrites == 2 && manualPorts.LatestCommand == rejoin,
+        "restarting reconciles the same rejoin command without another online write");
+    manualPorts.AllowPositiveReadback = true;
+    manualPorts.LoseOnlineReply = false;
+    await manualTasks.CheckAsync(access, default);
+    Require(SystemLauncher.Launches.Count == 1 && SystemLauncher.Launches[0].StartsWith("--startOneDragon", StringComparison.Ordinal) &&
+        SystemLauncher.Launches[0].Contains(failureAction.Name, StringComparison.Ordinal) && access.SignaledToAwait &&
+        manualHost.ReadOnline(selection, rejoin) == CoopWriteOutcome.Confirmed,
+        "signed rejoin and waiting acknowledgement precede the configured task");
+    manualTasks = new(data.FullName);
+    await manualTasks.CheckAsync(access, default);
     Require(SystemLauncher.Launches.Count == 1 && manualTasks.HoldRoleWindowAfterRide(access, selection, failureRide),
-        "restarting retains the exact failure claim even after the outcome stops being available");
+        "restarting retains the exact failure claim and holds the scheduled host phase");
 
-    var successRide = await ReserveManualRideAsync();
+    var successRide = await ReserveManualRideAsync(rejoin);
     access.RideIsCurrent = true;
     await manualTasks.CheckAsync(access, default);
     await SettleManualRideAsync(successRide, completed: true);
-    access.VerifiedFailure = true;
+    access.VerifiedFailure = CoopHostedRideFailure.Failed;
     await manualTasks.CheckAsync(access, default);
     Require(SystemLauncher.Launches.Count == 2 && SystemLauncher.Launches[1].StartsWith("--startGroups", StringComparison.Ordinal) &&
         SystemLauncher.Launches[1].Contains(successAction.Name, StringComparison.Ordinal), "normal signed completion still runs the original task");
@@ -617,15 +622,141 @@ try
     await manualTasks.CheckAsync(access, default);
     await SettleManualRideAsync(oldRide);
     manualTasks.Save(key, "local", successAction, failureAction);
+    var onlineWrites = manualPorts.OnlineWrites;
     await manualTasks.CheckAsync(access, default);
-    Require(SystemLauncher.Launches.Count == 2 && !manualTasks.HoldRoleWindowAfterRide(access, selection, oldRide),
-        "enabling failure follow-up after a ride has settled does not run that earlier ride's task");
-    Console.WriteLine("PASS manual host follow-ups, default-off compatibility, signed failure, automation ownership and durable role-window hold");
+    Require(SystemLauncher.Launches.Count == 2 && manualPorts.OnlineWrites == onlineWrites + 1,
+        "no selected action for the original run still rejoins without starting a retroactive task");
 
-    async Task<CoopPresenceRide> ReserveManualRideAsync()
+    access.Window = new CoopMainRoleWindow(LocalRole.Main);
+    var scheduledRide = await ReserveManualRideAsync(manualPorts.LatestCommand);
+    access.RideIsCurrent = true;
+    await manualTasks.CheckAsync(access, default);
+    await SettleManualRideAsync(scheduledRide);
+    access.StoppedWindow = true;
+    onlineWrites = manualPorts.OnlineWrites;
+    await manualTasks.CheckAsync(access, default);
+    Require(manualPorts.OnlineWrites == onlineWrites && SystemLauncher.Launches.Count == 2,
+        "manual stop in a timed host phase prevents the recovery write");
+    access.StoppedWindow = false;
+    var resumedTimedRide = await ReserveManualRideAsync();
+    access.RideIsCurrent = true;
+    await manualTasks.CheckAsync(access, default);
+    await SettleManualRideAsync(resumedTimedRide);
+    onlineWrites = manualPorts.OnlineWrites;
+    access.AssignOnWaitingRead = true;
+    await manualTasks.CheckAsync(access, default);
+    Require(manualPorts.OnlineWrites == onlineWrites + 1 && SystemLauncher.Launches.Count == 2,
+        "an immediate assignment after timed rejoin takes priority over the waiting task");
+    access.AssignOnWaitingRead = false;
+    access.Window = null;
+
+    var timedNextRide = await ReserveManualRideAsync(manualPorts.LatestCommand);
+    await SettleManualRideAsync(timedNextRide, completed: true);
+    var dailyRide = await ReserveManualRideAsync();
+    var daily = CoopMainOnlinePlan.Create(key, "local", settings with { OnHostedRideFailure = successAction }, day);
+    daily.CoopOwnedOnlineCommand = dailyRide.OnlineCommand;
+    CoopMainOnlineRuntime.Flow = daily;
+    access.RideIsCurrent = true;
+    await manualTasks.CheckAsync(access, default);
+    await SettleManualRideAsync(dailyRide);
+    await manualTasks.CheckAsync(access, default);
+    var dailyRejoin = manualPorts.LatestCommand;
+    Require(SystemLauncher.Launches.Count == 3 && SystemLauncher.Launches[2].Contains(successAction.Name, StringComparison.Ordinal) &&
+        access.CurrentOwnedHostedOnlineCommand(selection, dailyRide.OnlineCommand) == dailyRejoin, "daily recovery alone selects the daily task and keeps the daily owner");
+    var dailySecondRide = await ReserveManualRideAsync(dailyRejoin);
+    await SettleManualRideAsync(dailySecondRide);
+    SystemLauncher.BeforeDispatch = () => access.PushAssignment(manualPorts.CurrentLease);
+    await manualTasks.CheckAsync(access, default);
+    SystemLauncher.BeforeDispatch = null;
+    Require(SystemLauncher.Launches.Count == 3 && access.CurrentOwnedHostedOnlineCommand(selection, dailyRide.OnlineCommand) == manualPorts.LatestCommand &&
+        access.OwnsHostedOnlineCommand(selection, dailyRide.OnlineCommand, dailySecondRide.OnlineCommand),
+        "the daily owner survives consecutive failures and a last-moment assignment wins");
+    var dailySuccessRide = await ReserveManualRideAsync(manualPorts.LatestCommand);
+    await SettleManualRideAsync(dailySuccessRide, completed: true);
+    Require(access.HasCompletedHostedRide(selection, access.CurrentOwnedHostedOnlineCommand(selection, dailyRide.OnlineCommand)),
+        "daily completion follows the recovered command");
+    CoopMainOnlineRuntime.Flow = null;
+
+    var frozen = await ReserveManualRideAsync();
+    access.RideIsCurrent = true;
+    await manualTasks.CheckAsync(access, default);
+    access.VerifiedFailure = CoopHostedRideFailure.Frozen;
+    manualPorts.TerminalReason = "frozen";
+    manualPorts.FrozenByRide = frozen.Ride;
+    manualPorts.FrozenUntil = DateTimeOffset.UtcNow.AddHours(1);
+    await SettleManualRideAsync(frozen);
+    onlineWrites = manualPorts.OnlineWrites;
+    await manualTasks.CheckAsync(access, default);
+    manualTasks = new(data.FullName);
+    await manualTasks.CheckAsync(access, default);
+    Require(manualPorts.OnlineWrites == onlineWrites && manualHost.ReadOnline(selection, frozen.OnlineCommand) == CoopWriteOutcome.Rejected &&
+        SystemLauncher.Launches.Count == 4, "a signed current freeze runs once offline across restarts without rejoining");
+
+    var frozenAtRejoin = await ReserveManualRideAsync();
+    manualPorts.TerminalReason = "host-interrupted";
+    access.VerifiedFailure = CoopHostedRideFailure.Failed;
+    access.RideIsCurrent = true;
+    await manualTasks.CheckAsync(access, default);
+    await SettleManualRideAsync(frozenAtRejoin);
+    manualPorts.OnOnline = () =>
     {
-        var command = Guid.NewGuid();
-        Require(await manualHost.SetOnlineAsync(selection, command, () => true) == CoopWriteOutcome.Confirmed, "manual host has a verified lease");
+        manualPorts.TerminalReason = "frozen";
+        manualPorts.FrozenByRide = frozenAtRejoin.Ride;
+        return "frozen";
+    };
+    await manualTasks.CheckAsync(access, default);
+    manualPorts.OnOnline = null;
+    Require(SystemLauncher.Launches.Count == 5 && manualHost.ReadOnline(selection, manualPorts.LatestCommand) == CoopWriteOutcome.Rejected,
+        "a frozen rejoin readback must verify the original lease and runs offline only after that proof");
+
+    var unrelatedFreeze = await ReserveManualRideAsync();
+    manualPorts.TerminalReason = "host-interrupted";
+    access.VerifiedFailure = CoopHostedRideFailure.Failed;
+    await SettleManualRideAsync(unrelatedFreeze);
+    manualPorts.OnOnline = () =>
+    {
+        manualPorts.TerminalReason = "frozen";
+        manualPorts.FrozenByRide = Guid.NewGuid();
+        return "frozen";
+    };
+    onlineWrites = manualPorts.OnlineWrites;
+    await manualTasks.CheckAsync(access, default);
+    await manualTasks.CheckAsync(access, default);
+    manualPorts.OnOnline = null;
+    Require(manualPorts.OnlineWrites == onlineWrites + 1 && SystemLauncher.Launches.Count == 5,
+        "an unrelated freeze refusal neither starts a task nor repeats an online write");
+
+    var expiredFreeze = await ReserveManualRideAsync();
+    manualPorts.TerminalReason = "frozen";
+    manualPorts.FrozenByRide = expiredFreeze.Ride;
+    manualPorts.FrozenUntil = DateTimeOffset.UtcNow.AddMinutes(-1);
+    access.VerifiedFailure = CoopHostedRideFailure.Frozen;
+    await SettleManualRideAsync(expiredFreeze);
+    onlineWrites = manualPorts.OnlineWrites;
+    await manualTasks.CheckAsync(access, default);
+    Require(manualPorts.OnlineWrites == onlineWrites && SystemLauncher.Launches.Count == 5,
+        "an expired freeze cannot start the offline task");
+
+    var manuallyStopped = await ReserveManualRideAsync();
+    manualPorts.TerminalReason = "host-interrupted";
+    access.VerifiedFailure = CoopHostedRideFailure.Failed;
+    access.RideIsCurrent = true;
+    await manualTasks.CheckAsync(access, default);
+    await SettleManualRideAsync(manuallyStopped);
+    Require(manualHost.CancelRoom(selection, operatorStopped: true), "record explicit manual stop under the role gate");
+    onlineWrites = manualPorts.OnlineWrites;
+    await manualTasks.CheckAsync(access, default);
+    Require(manualPorts.OnlineWrites == onlineWrites && SystemLauncher.Launches.Count == 5,
+        "a confirmed failure followed by manual offline never automatically renews the command");
+    Console.WriteLine("PASS shared host recovery, signed waiting and freezes, daily lineage, manual stop, assignment priority, and restart idempotency");
+
+    async Task<CoopPresenceRide> ReserveManualRideAsync(Guid command = default)
+    {
+        if (command == Guid.Empty)
+        {
+            command = Guid.NewGuid();
+            Require(await manualHost.SetOnlineAsync(selection, command, () => true) == CoopWriteOutcome.Confirmed, "manual host has a verified lease");
+        }
         var verified = manualHost.ReadVerifiedOnline(selection, command)!;
         var ride = manualHost.GameSeats.ReservePresenceRide(selection, Guid.NewGuid(), verified.LeaseId, "local", "联机", () => true)!;
         Require(manualHost.GameSeats.MarkPresenceDispatch(selection, ride, () => true), "record exact host dispatch in the local journal");
@@ -664,8 +795,7 @@ file sealed class Fixture(AutomationFlow flow)
     internal AutomationFlow Flow = flow;
     internal readonly List<string> Writes = [];
     internal string Route = "";
-    internal bool SoloDone, TaskDone, LogMatched, UnconfirmedJoin, WholeDragonDone, HostedRideDone, HostedRideFailed, OtherReady;
-    internal bool UnconfirmedFailureLaunch;
+    internal bool SoloDone, TaskDone, LogMatched, UnconfirmedJoin, WholeDragonDone, HostedRideDone, OtherReady;
     internal Func<FlowActionResult>? WaitingAttempt;
 
     internal async Task Scan(DateTime now)
@@ -674,8 +804,7 @@ file sealed class Fixture(AutomationFlow flow)
         {
             Writes.Add(node.Id);
             if (node.Id == CoopMainOnlinePlan.Waiting && WaitingAttempt != null) return Task.FromResult(WaitingAttempt());
-            bool unconfirmed = node.Id == CoopMainOnlinePlan.Join && UnconfirmedJoin ||
-                node.Id == CoopMainOnlinePlan.RunAfterHostedRideFailure && UnconfirmedFailureLaunch;
+            bool unconfirmed = node.Id == CoopMainOnlinePlan.Join && UnconfirmedJoin;
             return Task.FromResult(new FlowActionResult
             {
                 Ok = !unconfirmed,
@@ -694,7 +823,6 @@ file sealed class Fixture(AutomationFlow flow)
         CoopMainOnlinePlan.JoinLog => LogMatched,
         "coop-wait-parent" => WholeDragonDone,
         CoopMainOnlinePlan.HostedRideDone => HostedRideDone,
-        CoopMainOnlinePlan.HostedRideFailed => HostedRideFailed,
         "other-manual" => OtherReady,
         _ => false,
     };
@@ -704,20 +832,44 @@ file sealed class Fixture(AutomationFlow flow)
 
 file sealed class TestPresence(CoopSelection role) : INativeCoopPorts, IModuleEntitlementSource
 {
+    private readonly Dictionary<Guid, OnlineReceipt> _receipts = [];
     internal Guid ExpiredLease;
     internal Guid? CompletedHostRide;
     internal string? TerminalReason;
+    internal Guid? FrozenByRide;
+    internal DateTimeOffset? FrozenUntil;
+    internal bool LoseOnlineReply;
+    internal bool AllowPositiveReadback = true;
+    internal int OnlineWrites { get; private set; }
+    internal Guid LatestCommand { get; private set; }
+    internal Guid CurrentLease => _receipts.GetValueOrDefault(LatestCommand)?.LeaseId ?? Guid.Empty;
+    internal Func<string?>? OnOnline;
     public ModuleEntitlement Read(Guid account) => account == role.Account
         ? new(EntitlementStatus.Granted, role.EntitlementGeneration, DateTimeOffset.UtcNow.AddMinutes(1)) : default;
 
-    public Task<OnlineReceipt?> SetOnlineAsync(CoopSelection target, OnlineCommand command, Func<bool> authorize, CancellationToken ct) =>
-        Task.FromResult<OnlineReceipt?>(authorize() ? new(target.Room, target.Seat, command.CommandId,
-            OnlineVerdict.LeaseConfirmed, Guid.NewGuid(), DateTimeOffset.UtcNow.AddMinutes(20), 1, target.RoomCategory) : null);
+    public Task<OnlineReceipt?> SetOnlineAsync(CoopSelection target, OnlineCommand command, Func<bool> authorize, CancellationToken ct)
+    {
+        if (!authorize()) return Task.FromResult<OnlineReceipt?>(null);
+        OnlineWrites++;
+        LatestCommand = command.CommandId;
+        var refused = OnOnline?.Invoke();
+        var receipt = refused == null
+            ? new OnlineReceipt(target.Room, target.Seat, command.CommandId, OnlineVerdict.LeaseConfirmed, Guid.NewGuid(),
+                DateTimeOffset.UtcNow.AddMinutes(20), 1, target.RoomCategory)
+            : new OnlineReceipt(target.Room, target.Seat, command.CommandId, OnlineVerdict.Rejected, Guid.Empty, default, 0,
+                target.RoomCategory) { TerminalReason = refused };
+        _receipts[command.CommandId] = receipt;
+        return Task.FromResult<OnlineReceipt?>(LoseOnlineReply ? null : receipt);
+    }
 
-    public Task<OnlineReceipt?> ReadOnlineAsync(CoopSelection target, OnlineCommand command, Func<bool> authorize, CancellationToken ct) =>
-        Task.FromResult<OnlineReceipt?>(authorize() && ExpiredLease != Guid.Empty ? new(target.Room, target.Seat, command.CommandId,
-            OnlineVerdict.LeaseNoLongerCurrent, ExpiredLease, default, 2, target.RoomCategory)
-            { CompletedHostRide = CompletedHostRide, TerminalReason = TerminalReason } : null);
+    public Task<OnlineReceipt?> ReadOnlineAsync(CoopSelection target, OnlineCommand command, Func<bool> authorize, CancellationToken ct)
+    {
+        if (!authorize() || !_receipts.TryGetValue(command.CommandId, out var receipt)) return Task.FromResult<OnlineReceipt?>(null);
+        if (ExpiredLease == receipt.LeaseId && ExpiredLease != Guid.Empty)
+            return Task.FromResult<OnlineReceipt?>(receipt with { Verdict = OnlineVerdict.LeaseNoLongerCurrent, RosterRevision = 2,
+                CompletedHostRide = CompletedHostRide, TerminalReason = TerminalReason, FrozenByRideId = FrozenByRide, FrozenUntil = FrozenUntil });
+        return Task.FromResult<OnlineReceipt?>(AllowPositiveReadback ? receipt : null);
+    }
     public Task<DepartureReceipt?> RequestDepartureAsync(CoopSelection target, DepartureCommand command, Func<bool> authorize, CancellationToken ct)
         => throw new NotSupportedException();
     public Task<DepartureReceipt?> ReadDepartureAsync(CoopSelection target, DepartureCommand command, CancellationToken ct)

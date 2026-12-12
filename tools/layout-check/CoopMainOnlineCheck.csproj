@@ -10,6 +10,7 @@
     <Compile Include="CoopMainOnlineCheck.cs" />
     <Compile Include="CoopManualHostTasksStubs.cs" />
     <Compile Include="../../Plugins/CoopDogfood/CoopManualHostTasks.cs" />
+    <Compile Include="../../Views/CoopPresenceAccess.HostRecovery.cs" />
     <Compile Include="../../Services/BgiTaskArguments.cs" />
     <Compile Include="../../Models/FlowEdits.cs" />
     <Compile Include="../../Services/CoopPlanRecovery.cs" />

@@ -279,7 +279,11 @@ public partial class MainWindow
         var unavailable = local with { AutoPauseTargetUnavailable = true };
         var waiting = local with { AutoRemotePauseRequested = true };
         var sent = waiting with { RemoteOutput = DevNativeOutputState.SuppressWritten };
-        if (local.WaitingForRemoteFreeze || new RdpViewStatus.Snapshot(local.OverviewState).Label != "本地画面已冻结" ||
+        if (local.DisplayLabel != "自动 · 本地已冻结" || unavailable.DisplayLabel != local.DisplayLabel ||
+            (local with { Requested = DevGraphicsMode.Hidden }).DisplayLabel != "本地已冻结" ||
+            waiting.DisplayLabel != "自动 · 等待停传核验" || sent.DisplayLabel != "自动 · 已发送停传请求" ||
+            (sent with { Effective = DevActualGraphicsMode.RemotePaused }).DisplayLabel != "自动 · RDP 已暂停" ||
+            local.WaitingForRemoteFreeze || new RdpViewStatus.Snapshot(local.OverviewState).Label != "本地画面已冻结" ||
             unavailable.OverviewState != local.OverviewState || !waiting.WaitingForRemoteFreeze ||
             new RdpViewStatus.Snapshot(waiting.OverviewState).Label != "等待停传核验" ||
             new RdpViewStatus.Snapshot((waiting with { RemoteOutput = DevNativeOutputState.WriteFailed }).OverviewState).Label != "停传请求失败" ||

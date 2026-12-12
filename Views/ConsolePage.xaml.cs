@@ -2673,6 +2673,8 @@ namespace SoulLink.Views
                 RdpPort = src.RdpPort,
                 RdpCertificateFingerprint = src.RdpCertificateFingerprint,
                 RdpBackend = src.RdpBackend,
+                RdpNativeGraphicsAdapter = src.RdpNativeGraphicsAdapter,
+                RdpNativeGraphicsCodec = src.RdpNativeGraphicsCodec,
                 RdpInitialRenderMode = src.RdpInitialRenderMode,
                 RdpAutomaticMaskEnabled = src.RdpAutomaticMaskEnabled,
                 RdpTransportPauseMask = src.RdpTransportPauseMask,

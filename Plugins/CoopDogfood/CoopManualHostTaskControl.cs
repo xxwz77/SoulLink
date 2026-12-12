@@ -26,13 +26,18 @@ internal sealed class CoopManualHostTaskControl : StackPanel
         Visibility = Visibility.Collapsed;
         Margin = new(0, 10, 0, 10);
         AddField("本车正常完成并下线后运行", _choice);
-        AddField("确认本车炸车并下线后运行", _failure);
+        AddField("炸车后等车或冻结时运行（可选）", _failure);
+        const string recovery = "确认炸车后会自动补上线，不选任务也会补。仍在等车时运行一次，分车优先。若本车导致角色冻结，只离线运行一次。";
+        var hint = new TextBlock { Text = recovery, TextWrapping = TextWrapping.Wrap, MaxWidth = 420,
+            HorizontalAlignment = HorizontalAlignment.Left, Margin = new(0, 4, 0, 4) };
+        hint.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        Children.Add(hint);
         var save = new Button { Content = "保存联机后续任务", Margin = new(0, 4, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
         save.SetResourceReference(StyleProperty, "GhostButton");
         save.Click += (_, _) => Save();
         _status.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         AutomationProperties.SetLiveSetting(_status, AutomationLiveSetting.Polite);
-        AutomationProperties.SetHelpText(_failure, "适用于手动上线或按时转为房主后的车次，默认不执行。");
+        AutomationProperties.SetHelpText(_failure, "适用于手动上线或定时转为房主的车次。" + recovery);
         Children.Add(save);
         Children.Add(_status);
 

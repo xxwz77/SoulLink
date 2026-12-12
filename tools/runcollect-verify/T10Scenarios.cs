@@ -8,7 +8,7 @@ using SoulLink.Services;
 
 internal static class T10Scenarios
 {
-    private const string Acct = "A4";
+    private const string Acct = "t10-fixture";
     private static int _fail;
     private static void Check(bool ok, string name)
     {
@@ -30,6 +30,9 @@ internal static class T10Scenarios
         => Path.Combine(Path.GetTempPath(), "t10-verify-" + Guid.NewGuid().ToString("N")[..8] + ".db");
 
 
+    private static string FileName(DateTime clock) => $"better-genshin-impact{clock:yyyyMMdd}.log";
+    private static string Header(DateTime clock) => $"[{clock:HH:mm:ss.fff}] [INF] [Primary:S3:P1:T1] ScriptService";
+
     // ── 验收2：三态切换（含回到正常）────────────────────────────
     private static async Task<int> ScenarioThreeStates()
     {
@@ -38,21 +41,22 @@ internal static class T10Scenarios
         await RunRecordStore.UseIsolatedForTest(db, (t, ex) => { if (ex != null) Console.WriteLine("[diag] " + t + ": " + ex.Message); });
         RunRecordCollector.ResetForTest();
         // running：日志事件
+        var initial = DateTime.Now.AddMinutes(-2);
         var log = new StringBuilder();
-        log.AppendLine("[23:00:00.000] [INF] [Primary:S3:P1:T1] ScriptService");
+        log.AppendLine(Header(initial));
         log.AppendLine("配置组 \"时段组A\" 加载完成，共1个脚本，开始执行");
-        RunRecordCollector.Feed(Acct, log.ToString(), "better-genshin-impact20261124.log");
+        RunRecordCollector.Feed(Acct, log.ToString(), FileName(initial));
         await RunRecordStore.FlushAsync();
         var spans = await RunRecordStore.QuerySpansAsync(Acct, 1);
         Check(spans.Count(s => s.State == "running") == 1, "① 有日志产出 → running 开段");
 
         // idle：静默 60s + 进程活
         RunRecordCollector.BackdateLastFeedForTest(Acct, 61_000);
-        RunRecordCollector.ObserveBgiState(Acct, 0, true, "better-genshin-impact20261124.log");
+        RunRecordCollector.ObserveBgiState(Acct, 0, true, FileName(initial));
         await RunRecordStore.FlushAsync();
         spans = await RunRecordStore.QuerySpansAsync(Acct, 1);
         Check(spans.Any(s => s.State == "idle" && s.EndAtMs == null), "② 静默60s+进程活 → idle 段开启");
-        Check(spans.First(s => s.State == "running").EndAtMs != null, "running 段已闭（切换才写库）");
+        Check(spans.Any(s => s.State == "running" && s.EndAtMs != null), "running 段已闭（切换才写库）");
 
         // not_running：进程退出
         RunRecordCollector.ObserveBgiState(Acct, 0, false, "");
@@ -61,10 +65,11 @@ internal static class T10Scenarios
         Check(spans.Any(s => s.State == "not_running"), "③ 进程退出 → not_running");
 
         // 回到正常：BGI 重新写日志
+        var resumed = DateTime.Now.AddMilliseconds(1);
         var log2 = new StringBuilder();
-        log2.AppendLine("[23:30:00.000] [INF] [Primary:S3:P1:T1] ScriptService");
+        log2.AppendLine(Header(resumed));
         log2.AppendLine("交互或拾取：\"游医\"");
-        RunRecordCollector.Feed(Acct, log2.ToString(), "better-genshin-impact20261124.log");
+        RunRecordCollector.Feed(Acct, log2.ToString(), FileName(resumed));
         await RunRecordStore.FlushAsync();
         spans = await RunRecordStore.QuerySpansAsync(Acct, 1);
         Check(spans.Count(s => s.State == "running") >= 1, "④ 重新写日志 → 回 running");
@@ -82,18 +87,18 @@ internal static class T10Scenarios
         await RunRecordStore.UseIsolatedForTest(db, (t, e) => { });
         RunRecordCollector.ResetForTest();
         // 构造：23:00 开 idle 段（直接用 store，状态机时序由 T10-1 验证）
-        long day1 = 1795478400000L;   // 2026-11-24 00:00 本地
-        long start = day1 + 23 * 3600_000;      // 23:00
-        long end = day1 + 86_400_000 + 3600_000; // 次日 01:00
+        var previousDay = DateTime.Today.AddDays(-1);
+        long start = new DateTimeOffset(previousDay.AddHours(23)).ToUnixTimeMilliseconds();
+        long end = start + (long)TimeSpan.FromHours(2).TotalMilliseconds;
         RunRecordStore.AddStateSpan(new StateSpan
         {
             Account = Acct, State = "idle", StartAtMs = start,
-            SrcFile = "better-genshin-impact20261124.log",
+            SrcFile = FileName(previousDay),
         });
         await RunRecordStore.FlushAsync();
         RunRecordStore.CloseStateSpan(Acct, end);
         await RunRecordStore.FlushAsync();
-        var spans = await RunRecordStore.QuerySpansAsync(Acct, 1);
+        var spans = await RunRecordStore.QuerySpansAsync(Acct, 2);
         var idle = spans.FirstOrDefault(s => s.State == "idle");
         Check(idle != null, "跨天 idle 段存在");
         if (idle != null)
@@ -107,9 +112,9 @@ internal static class T10Scenarios
     }
 
     private static string DayOf(long ms)
-        => new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Unspecified).AddMilliseconds(ms).ToString("yyyy-MM-dd");
+        => DateTimeOffset.FromUnixTimeMilliseconds(ms).LocalDateTime.ToString("yyyy-MM-dd");
     private static string Iso(long ms)
-        => new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Unspecified).AddMilliseconds(ms).ToString("yyyy-MM-dd HH:mm:ss");
+        => DateTimeOffset.FromUnixTimeMilliseconds(ms).LocalDateTime.ToString("yyyy-MM-dd HH:mm:ss");
 
     // ── 验收4：重启沿用进行中段 ─────────────────────────────────
     private static async Task<int> ScenarioRestartContinue()
@@ -119,12 +124,13 @@ internal static class T10Scenarios
         await RunRecordStore.UseIsolatedForTest(db, (t, e) => { });
         RunRecordCollector.ResetForTest();
         // 开一段 idle（进行中）
+        var initial = DateTime.Now.AddMinutes(-2);
         var log = new StringBuilder();
-        log.AppendLine("[22:00:00.000] [INF] [Primary:S3:P1:T1] ScriptService");
+        log.AppendLine(Header(initial));
         log.AppendLine("配置组 \"时段组B\" 加载完成，共1个脚本，开始执行");
-        RunRecordCollector.Feed(Acct, log.ToString(), "better-genshin-impact20261124.log");
+        RunRecordCollector.Feed(Acct, log.ToString(), FileName(initial));
         RunRecordCollector.BackdateLastFeedForTest(Acct, 61_000);
-        RunRecordCollector.ObserveBgiState(Acct, 0, true, "better-genshin-impact20261124.log");
+        RunRecordCollector.ObserveBgiState(Acct, 0, true, FileName(initial));
         await RunRecordStore.FlushAsync();
         var before = await RunRecordStore.QuerySpansAsync(Acct, 1);
         var idleBefore = before.FirstOrDefault(s => s.State == "idle");

@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media.Imaging;
@@ -59,6 +61,8 @@ internal static class BitmapPresentationCheck
             try
             {
                 TestLocalStall();
+                TestAutoBgiAbsence();
+                TestOverviewManualFlows();
                 TestSweep();
                 TestMotionWithFixedOverlay();
                 TestPartialFirstBand();
@@ -80,6 +84,68 @@ internal static class BitmapPresentationCheck
         thread.Start();
         completion.Task.WaitAsync(TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
         return 0;
+    }
+
+    private static void TestAutoBgiAbsence()
+    {
+        var now = new DateTime(2026, 12, 13, 1, 0, 0, DateTimeKind.Utc);
+        var windows = new RdpSessionOperation.Session(7, "S-1-5-21-1", now.AddMinutes(-1).ToFileTimeUtc(), 2, "RDP-Tcp#1", "Active");
+        var state = new AccountState
+        {
+            AccountId = "rdp-test", UserName = "RdpTest", Bound = true, LocalRuntimeSource = true,
+            SessionId = windows.Id, SessionState = "Active", UpdatedAt = now
+        };
+        bool Eligible(RdpSessionOperation.Session session, bool current = true, bool starting = false, int ageSeconds = 0) =>
+            BgiRuntimeStatus.CanCheckAbsence(state, state.AccountId, state.UserName, session, current,
+                TimeSpan.FromSeconds(ageSeconds), TimeSpan.FromSeconds(15), starting);
+        Check(Eligible(windows), "fresh data for the exact local login admits a process absence check");
+        Check(!Eligible(windows with { Id = 8 }) && !Eligible(windows with { LogonTime = now.AddSeconds(1).ToFileTimeUtc() }) &&
+              !Eligible(windows with { State = "Disc" }) && !Eligible(windows with { Protocol = 0 }),
+            "wrong, later, disconnected or console login cannot prove absence");
+        Check(!Eligible(windows, current: false) && !Eligible(windows, ageSeconds: 16) &&
+              !Eligible(windows, ageSeconds: -1) && !Eligible(windows, starting: true),
+            "stale, future and starting observations cannot prove absence");
+        state.BgiRunning = true;
+        Check(!Eligible(windows), "a running instance requires its own verified idle reply");
+        state.BgiRunning = false;
+        state.LanLogSource = true;
+        Check(!Eligible(windows), "a LAN source cannot prove absence in the local RDP login");
+        var idle = new RdpAutoBgiIdle();
+        Check(!idle.Observe(BgiRuntimeStatus.Activity.Idle, 1000, 3).IdleElapsed &&
+              !idle.Observe(BgiRuntimeStatus.Activity.Starting, 3999, 3).IdleElapsed &&
+              !idle.Observe(BgiRuntimeStatus.Activity.Idle, 4000, 3).IdleElapsed &&
+              idle.Observe(BgiRuntimeStatus.Activity.Idle, 7000, 3).IdleElapsed &&
+              !idle.Observe(BgiRuntimeStatus.Activity.Unknown, 7001, 3).IdleElapsed,
+            "startup and unknown state reset the entire automatic idle interval");
+    }
+
+    private static void TestOverviewManualFlows()
+    {
+        var flow = new Models.AutomationFlow();
+        var manual = new Models.FlowNode
+        {
+            Id = "manual", Kind = Models.FlowNodeKind.Condition, Type = Models.FlowNodeType.TrigManual
+        };
+        var action = new Models.FlowNode
+        {
+            Id = "action", Kind = Models.FlowNodeKind.Action, Type = Models.FlowNodeType.ActLaunchProcess
+        };
+        flow.Nodes.AddRange([manual, action]);
+        flow.Edges.Add(new() { From = manual.Id, To = action.Id });
+        Check(Views.OverviewPage.SupportsOverviewRunOnce(flow), "one connected workflow with a manual trigger");
+        flow.Paused = true;
+        Check(Views.OverviewPage.SupportsOverviewRunOnce(flow), "paused manual workflow keeps its disabled action visible");
+        manual.Type = Models.FlowNodeType.TrigSchedule;
+        Check(Views.OverviewPage.SupportsOverviewRunOnce(flow), "a manual scan can check a schedule-only workflow");
+        manual.Type = Models.FlowNodeType.TrigManual;
+        manual.Negated = true;
+        Check(Views.OverviewPage.SupportsOverviewRunOnce(flow), "the engine evaluates the negated contact during a manual scan");
+        manual.Negated = false;
+        flow.Edges.Clear();
+        Check(!Views.OverviewPage.SupportsOverviewRunOnce(flow), "a disconnected contact cannot start the workflow");
+        flow.Edges.Add(new() { From = manual.Id, To = action.Id });
+        flow.Nodes.Add(new() { Id = "separate", Kind = Models.FlowNodeKind.Action, Type = Models.FlowNodeType.ActLaunchProcess });
+        Check(!Views.OverviewPage.SupportsOverviewRunOnce(flow), "a merged workflow cannot start another work tree");
     }
 
     private static void TestNativeGpuSelection()
@@ -108,6 +174,27 @@ internal static class BitmapPresentationCheck
               NativeGpuAdapter.Resolve(automatic, [headless]) == headless &&
               NativeGpuAdapter.Resolve(automatic, [headless, secondary with { HasOutput = false }]) == null,
             "unavailable and ambiguous headless selection keeps existing fallbacks");
+
+        const string rtx = "NVIDIA GeForce RTX 4080 Laptop GPU";
+        const string physical = @"PCI\VEN_10DE&DEV_27E0&SUBSYS_12345678&REV_A1\";
+        var laptop = new NativeGpuAdapter(rtx, 0x11D72, 0, "10DE-000027E0-12345678-000000A1", false, false);
+        NativeGpuAdapter[] nodes = [laptop, integrated, laptop with { Low=0x1B0AE, HasOutput=true }, laptop with { Low=0x1A648 }];
+        var grouped = NativeGpuAdapter.IdentifyAliases(nodes,[physical + "one"]);
+        var devices = NativeGpuAdapter.PhysicalDevices(grouped);
+        Check(devices.Length == 2 && devices[0].Low==0x1B0AE && devices[0].PreferenceKey==laptop.HardwareId &&
+              devices[1]==integrated, "three RTX laptop session nodes show one desktop adapter alongside Intel");
+        foreach(var node in nodes.Where(n=>!n.Intel))
+            Check(NativeGpuAdapter.Resolve(explicitFirst with { SavedDevice=node.SettingKey },grouped)==devices[0],
+                "saved NVIDIA session nodes resolve to the same physical display");
+        Check(NativeGpuAdapter.Resolve(automatic,grouped.Where(n=>!n.Intel).Select(n=>n with{HasOutput=false}).ToArray())
+              is { SinglePciDevice:true }, "one headless GPU with several session nodes remains selectable");
+        var distinct = NativeGpuAdapter.IdentifyAliases([laptop,nodes[2]],[physical+"one",physical+"two"]);
+        Check(NativeGpuAdapter.PhysicalDevices(distinct).Length==2 &&
+              NativeGpuAdapter.Resolve(explicitFirst with {SavedDevice=laptop.SettingKey},distinct)==laptop &&
+              NativeGpuAdapter.Resolve(explicitFirst with {SavedDevice=laptop.HardwareId},distinct)==null,
+            "two identical PCI cards keep separate preferences and do not guess stale identities");
+        Check(NativeGpuAdapter.PhysicalDevices(NativeGpuAdapter.IdentifyAliases(nodes,[])).Length==nodes.Length,
+            "a missing PCI inventory cannot prove aliases from the name alone");
 
         var intelNode = integrated with { SinglePciDevice = true };
         var alias = intelNode with { Low = 5 };
@@ -182,7 +269,7 @@ internal static class BitmapPresentationCheck
               NativeManualScope.PaintUsable(10, 10, proof.Floor, 0), "GFX front buffer scope");
         if (Environment.GetEnvironmentVariable("SOULLINK_GFX_CHECK_ROOT") is not { Length: > 0 } root) return;
         bool staged = System.IO.File.Exists(System.IO.Path.Combine(root, "soullink_official_login.dll"));
-        if (staged) TestGfxArchive(root, 4);
+        if (staged) TestGfxArchive(root, cpuGfx: true);
         var ordinary = new SoulLinkNativeTarget("profile-41", "绘图工作区", "User_42", "127.0.0.1", 3389, true);
         Check(A3TabGraphicsDiagnostic.SupportsGraphicsDevice(ordinary, true) &&
               A3TabGraphicsDiagnostic.HasSavedGpuPreference(ordinary, "auto") &&
@@ -190,62 +277,87 @@ internal static class BitmapPresentationCheck
               !A3TabGraphicsDiagnostic.SupportsGraphicsDevice(ordinary with { Login = "" }, true),
               "configured local GFX scope");
         if (Environment.GetEnvironmentVariable("SOULLINK_GFX_V3_ROOT") is { Length: > 0 } v3)
-        {
-            TestGfxArchive(v3, 3);
-            using var old = A3PinnedNativeBundle.OpenCpuGfx(v3, EnduranceSlot.A2);
-            Check(old != null, "1.0.3 CPU GFX compatibility");
-        }
+            TestGfxArchive(v3, cpuGfx: true);
         if (Environment.GetEnvironmentVariable("SOULLINK_PREVIOUS_GFX_ROOT") is { Length: > 0 } previous)
-        {
-            TestGfxArchive(previous, 2);
-            foreach (var slot in new[] { EnduranceSlot.A2, EnduranceSlot.A3 })
-            {
-                using var gpu = A3PinnedNativeBundle.OpenRetainedGpu(previous, slot);
-                using var cpu = A3PinnedNativeBundle.OpenCpuGfx(previous, slot);
-                Check(gpu != null && cpu == null, $"1.0.2 fallback for {slot}");
-            }
-        }
+            TestGfxArchive(previous, cpuGfx: false);
+        if (staged) return;
         foreach (var slot in new[] { EnduranceSlot.A2, EnduranceSlot.A3 })
         {
-            using var legacy = staged ? A3PinnedNativeBundle.OpenDeferred(root, slot) : null;
-            Check(!staged || legacy?.VerifyDeferredAbiWithoutSocket() == true, "bitmap fallback missing");
             using var bundle = A3PinnedNativeBundle.OpenCpuGfx(root, slot);
-            Check(bundle != null, $"CPU GFX package/ABI failed for {slot}");
+            Check(bundle != null, $"fixed development CPU GFX ABI failed for {slot}");
             Check(bundle!.BindCpuGfxProof(0)().Published == 0, "invalid handle published a frame");
             Console.WriteLine($"CPU GFX {slot} package and ABI verified offline");
         }
     }
 
-    private static void TestGfxArchive(string root, int patch)
+    private static void TestGfxArchive(string root, bool cpuGfx)
     {
         using var memory = new System.IO.MemoryStream();
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        byte[] publicKey = key.ExportSubjectPublicKeyInfo();
+        var signed = new List<CommunityModulePackage.SignedEntry>();
         using (var zip = new System.IO.Compression.ZipArchive(memory, System.IO.Compression.ZipArchiveMode.Create, true))
         {
-            zip.CreateEntry(CommunityModulePackage.AuthorProofEntry);
-            zip.CreateEntry("plugin.dll");
+            WriteSignedEntry("plugin.dll", [0]);
             foreach (string file in System.IO.Directory.EnumerateFiles(root))
             {
-                using var stream = System.IO.File.OpenRead(file);
-                using var content = zip.CreateEntry(A3PinnedNativeBundle.DeferredPackageDirectory + "/" +
-                    System.IO.Path.GetFileName(file)).Open();
-                stream.CopyTo(content);
+                string name = A3PinnedNativeBundle.DeferredPackageDirectory + "/" + System.IO.Path.GetFileName(file);
+                WriteSignedEntry(name, System.IO.File.ReadAllBytes(file));
+            }
+            byte[] signature = key.SignData(CommunityModulePackage.AuthorMessage(signed), HashAlgorithmName.SHA256,
+                DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+            using var proof = zip.CreateEntry(CommunityModulePackage.AuthorProofEntry).Open();
+            JsonSerializer.Serialize(proof, new { publicKey = Convert.ToBase64String(publicKey), signature = Convert.ToBase64String(signature) });
+
+            void WriteSignedEntry(string name, byte[] bytes)
+            {
+                using var output = zip.CreateEntry(name).Open();
+                output.Write(bytes);
+                signed.Add(new(name, bytes.LongLength, Convert.ToHexStringLower(SHA256.HashData(bytes))));
             }
         }
         Check(memory.Length < CommunityModulePackage.PackageLimit - 128 * 1024, "RDP payload over budget");
         memory.Position = 0;
         using var archive = new System.IO.Compression.ZipArchive(memory);
         Check(SoulLinkRdpModule.ValidArchive(archive) && archive.Entries.Count == 10, "GFX package layout");
-        var temp = System.IO.Directory.CreateTempSubdirectory("SoulLink-RdpCheck-");
+        var author = CommunityModulePackage.VerifyAuthor(archive, archive.GetEntry(CommunityModulePackage.AuthorProofEntry), "Fixture");
+        Check(author.Fingerprint == Convert.ToHexStringLower(SHA256.HashData(publicKey)), "GFX archive author signature");
+        var temp = System.IO.Directory.CreateTempSubdirectory("SoulLink-Module-");
         try
         {
-            SoulLinkRdpModule.ExtractPayload(archive, temp.FullName, new Version(1, 0, patch));
-            try
+            var fromVerifiedArchive = SoulLinkRdpModule.VerifiedPayload.Read(archive);
+            var payload = SoulLinkRdpModule.VerifiedPayload.FromWorker(fromVerifiedArchive.ForWorker());
+            Check(payload != null && SoulLinkRdpModule.VerifiedPayload.FromWorker(["not-a-digest"]) == null,
+                "worker payload digest validation");
+            SoulLinkRdpModule.ExtractPayload(archive, temp.FullName, payload!);
+            string package = System.IO.Path.Combine(temp.FullName, A3PinnedNativeBundle.DeferredPackageDirectory);
+            using (var unverified = A3PinnedNativeBundle.OpenDeferred(package, EnduranceSlot.A2))
+                Check(unverified == null, "unregistered module path loaded");
+            using (SoulLinkRdpModule.RegisterVerifiedPayload(package, payload!))
             {
-                SoulLinkRdpModule.ExtractPayload(archive, System.IO.Path.Combine(temp.FullName, "wrong"),
-                    new Version(1, 0, patch == 2 ? 3 : 2));
-                throw new InvalidOperationException("mismatched graphics DLL accepted");
+                using (var native = A3PinnedNativeBundle.OpenDeferred(package, EnduranceSlot.A2))
+                    Check(native?.VerifyDeferredAbiWithoutSocket() == true, "signed payload did not load");
+                foreach (var slot in new[] { EnduranceSlot.A2, EnduranceSlot.A3 })
+                {
+                    using var gpu = A3PinnedNativeBundle.OpenRetainedGpu(package, slot);
+                    using var cpu = A3PinnedNativeBundle.OpenCpuGfx(package, slot);
+                    Check(gpu != null && (cpu != null) == cpuGfx, $"signed GFX capabilities for {slot}");
+                    if (cpu != null)
+                    {
+                        Check(cpu.BindCpuGfxProof(0)().Published == 0, "invalid handle published a frame");
+                        var readCodecs = cpu.BindCpuCodecs(0);
+                        Check(readCodecs == null || readCodecs() == 0, "invalid handle returned CPU codecs");
+                        if (Environment.GetEnvironmentVariable("SOULLINK_EXPECT_CPU_CODECS") == "1")
+                            Check(readCodecs != null, "CPU codec telemetry export missing");
+                    }
+                }
+                string graphics = System.IO.Path.Combine(package, "soullink_official_login_a3_gpu.dll");
+                using (var tampered = System.IO.File.Open(graphics, System.IO.FileMode.Append))
+                    tampered.WriteByte(0);
+                using var rejected = A3PinnedNativeBundle.OpenDeferred(package, EnduranceSlot.A2);
+                Check(rejected == null, "a DLL outside the selected mode did not match the signed payload");
             }
-            catch (System.IO.InvalidDataException) { }
+            Check(SoulLinkRdpModule.ReadVerifiedPayload(package) == null, "old module proof still registered");
         }
         finally { temp.Delete(true); }
         Console.WriteLine($"CPU GFX module compressed payload {memory.Length} bytes");

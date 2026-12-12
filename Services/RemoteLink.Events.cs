@@ -16,6 +16,7 @@ internal static partial class RemoteLink
     private sealed record UpgradeReply(string? MinVersion);
     private static readonly TimeSpan EventIdleTimeout = TimeSpan.FromSeconds(45);
     internal static event Action<object, string?, bool?>? BgiJsRepositoryChanged;
+    internal static event Action<object, string?>? DesktopPluginRepositoryChanged;
     static partial void OnRouteRepositoryEvent(Uri endpoint, string bindingName, string? revision, bool? canUpload);
 
     private static string DisplayTier(Profile profile) => !string.IsNullOrWhiteSpace(profile.TierLabel)
@@ -116,6 +117,7 @@ internal static partial class RemoteLink
                             UpdateMembership(account, update.Account, fromEvents: true);
                             if (ReferenceEquals(DesktopPluginSession, account))
                             {
+                                DesktopPluginRepositoryChanged?.Invoke(account, update.Account.DesktopPluginRevision);
                                 BgiJsRepositoryChanged?.Invoke(account, update.Account.BgiJsRevision, update.Account.CanUploadBgiJs);
                                 OnRouteRepositoryEvent(account.Endpoint, account.BindingName, update.Account.RouteRepositoryRevision,
                                     update.Account.CanUploadRoutes);

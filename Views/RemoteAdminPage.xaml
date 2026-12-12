@@ -95,6 +95,59 @@
                     </StackPanel>
                 </Border>
 
+                <Expander x:Name="RdpPolicyEditor" Header="远程桌面组策略（本机全局）" Style="{StaticResource DesktopExpander}"
+                          Margin="0,11,0,0" Expanded="RdpPolicyEditor_Expanded">
+                    <Border Style="{StaticResource DesktopCard}" Padding="12,10" Margin="0,6,0,0">
+                        <StackPanel>
+                            <TextBlock Text="适用于本机所有用户的 RDP 会话，无法按单个用户设置。"
+                                       FontSize="11" TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" />
+                            <TextBlock Text="预设只调整画质、图形优化、压缩和 AVC 444。同步前可逐项修改，需管理员确认，不会自动重启。"
+                                       Margin="0,3,0,0" FontSize="11" TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" />
+                            <TextBlock Text="长期挂机建议保留自动重连，不设会话时限。无人观看时可在远控工具栏选自动模式。"
+                                       Margin="0,3,0,0" FontSize="11" TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" />
+                            <WrapPanel Margin="0,8,0,0">
+                                <WrapPanel x:Name="RdpPolicyPresets" Margin="0,0,12,0" IsEnabled="False">
+                                    <Button Style="{StaticResource GhostButton}" FontSize="11" Padding="9,4"
+                                            Margin="0,0,5,4" Content="极致节约" Tag="0" Click="RdpPolicyPreset_Click"
+                                            AutomationProperties.HelpText="预览极致节约方案。" />
+                                    <Button Style="{StaticResource GhostButton}" FontSize="11" Padding="9,4"
+                                            Margin="0,0,5,4" Content="中等质量" Tag="1" Click="RdpPolicyPreset_Click"
+                                            AutomationProperties.HelpText="预览中等质量方案。" />
+                                    <Button Style="{StaticResource GhostButton}" FontSize="11" Padding="9,4"
+                                            Margin="0,0,5,4" Content="最高质量" Tag="2" Click="RdpPolicyPreset_Click"
+                                            AutomationProperties.HelpText="预览最高质量方案。" />
+                                </WrapPanel>
+                                <WrapPanel Margin="0">
+                                    <Button x:Name="BtnReadRdpPolicy" Style="{StaticResource GhostButton}" FontSize="11" Padding="9,4"
+                                            Margin="0,0,5,4" Content="重新读取" Click="BtnReadRdpPolicy_Click"
+                                            AutomationProperties.HelpText="重新读取本机策略并重置预览。" />
+                                    <Button x:Name="BtnDiscardRdpPolicy" Style="{StaticResource GhostButton}" FontSize="11" Padding="9,4"
+                                            Margin="0,0,5,4" Content="放弃修改" Click="BtnDiscardRdpPolicy_Click" IsEnabled="False"
+                                            AutomationProperties.HelpText="恢复当前页读取的原值。" />
+                                    <Button x:Name="BtnApplyRdpPolicy" Style="{StaticResource PrimaryButton}" FontSize="11" Padding="10,5"
+                                            Margin="0,0,0,4" Content="一键同步组策略" Click="BtnApplyRdpPolicy_Click" IsEnabled="False"
+                                            AutomationProperties.Name="一键同步远程桌面组策略"
+                                            AutomationProperties.HelpText="查看修改清单并确认同步到本机，需要管理员权限。" />
+                                </WrapPanel>
+                            </WrapPanel>
+                            <WrapPanel x:Name="RdpPolicyGroups" Margin="0,4,0,0" KeyboardNavigation.TabNavigation="Once"
+                                       AutomationProperties.Name="筛选远程桌面设置" />
+                            <TextBlock x:Name="RdpPolicyStatusText" FontSize="11" TextWrapping="Wrap" Margin="0,2,0,0"
+                                       Foreground="{DynamicResource TextSecondary}" AutomationProperties.LiveSetting="Polite"
+                                       Visibility="Collapsed" />
+                            <TextBlock x:Name="RdpPolicyDraftStatusText" FontSize="11" TextWrapping="Wrap" Margin="0,2,0,0"
+                                       Foreground="{DynamicResource TextSecondary}" AutomationProperties.LiveSetting="Polite"
+                                       Visibility="Collapsed" />
+                            <ScrollViewer x:Name="RdpPolicyList" MaxHeight="350" Margin="0,7,0,0" Visibility="Collapsed"
+                                          VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="True"
+                                          FocusVisualStyle="{StaticResource CompactKeyboardFocusVisual}"
+                                          AutomationProperties.Name="逐项远程桌面设置">
+                                <StackPanel x:Name="RdpPolicyRows" Margin="0,0,6,0" />
+                            </ScrollViewer>
+                        </StackPanel>
+                    </Border>
+                </Expander>
+
                 <Expander Header="RDP Wrapper" Style="{StaticResource DesktopExpander}" Margin="0,11,0,0">
                     <Border Style="{StaticResource DesktopCard}" Padding="12,8" Margin="0,6,0,0">
                         <Grid>
@@ -115,7 +168,6 @@
                                 <StackPanel Grid.Column="1" Orientation="Horizontal">
                                     <Button x:Name="BtnRestoreWrap" Style="{StaticResource GhostButton}" FontSize="10.5" Padding="7,2" Click="BtnRestoreWrap_Click" Content="恢复" />
                                     <Button x:Name="BtnInstallWrap" Style="{StaticResource GhostButton}" FontSize="10.5" Padding="7,2" Margin="4,0,0,0" Click="BtnInstallWrap_Click" Content="安装并重启服务" />
-                                    <Button x:Name="BtnApplyRdpPolicy" Style="{StaticResource PrimaryButton}" FontSize="10.5" Padding="7,2" Margin="4,0,0,0" Click="BtnApplyRdpPolicy_Click" Content="一键修改策略组" ToolTip="应用本机远程桌面会话主机的推荐组策略，无需安排重启。" />
                                 </StackPanel>
                             </Grid>
                         </Grid>

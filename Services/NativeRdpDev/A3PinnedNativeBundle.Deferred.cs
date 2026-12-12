@@ -21,10 +21,6 @@ internal sealed partial class A3PinnedNativeBundle
 {
     internal const string DeferredPackageDirectory = "rdp-native-deferred-reviewed";
     internal const string DeferredPackageHash = "6E709B889CB7CBB36160851E18EEF609DF115A566730F3671024BA88477C4F8D";
-    internal const string DeferredV7Hash = "DAAF01D9A6A631A8A240A35CE369B23D07D4B950D1A569D12364F2E1CF474624";
-    internal const string DeferredV4Hash = "7DF0B4C83BFD99D8866161A71CCCEC6279C83A3D184AB300E7C87D6E73BBE0FC";
-    internal const string ConfiguredTargetsV1Hash = "AAE85697693046985E2B6E448CB046853F039B205AD7D7F242927690BA5783CE";
-    internal const string LegacyDeferredPackageHash = "397B2FE2B9B0EF6DA9F28B26A48052A917474FB6B1601E127855940A402E4D5B";
     internal const string LibUnwindHash = "507DBA40B5C12E8D9C0B39B8CE745D53E37FCBDA2D0CC5F5E769105610DA4C12";
     internal const string LibCppHash = "FA915E3A0506E68FCF5EB138BA2B32AE948A41081E1DEF67E3DD23A07FE8C9C6";
     private const string DeferredSnapshotExport="sl_native_local_deferred_projection_v1";
@@ -53,13 +49,14 @@ internal sealed partial class A3PinnedNativeBundle
         Has(DeferredSnapshotExport) && Has(DeferredStartExport) &&
         Has("sl_native_local_deferred_abi_v1") && Call("sl_native_local_deferred_abi_v1")==DeferredAbi &&
         Has("sl_native_local_deferred_input_size_v1") && Call("sl_native_local_deferred_input_size_v1")==96;
+    internal bool SupportsConfiguredTargets() =>
+        Has(ConfiguredLocalUserExport) && Call(ConfiguredLocalUserExport)==1;
 
     private uint ExactRole(SoulLinkNativeTarget exact)
     {
         if (!_a2Only) return PinnedA3CandidateRuntime.Exact(exact) ? 3u : 0u;
         if (BoundDevA2.Exact(exact)) return 2u;
-        if (!NativeRdpTargetConfiguration.IsExact(exact) || !Has(ConfiguredLocalUserExport) ||
-            Call(ConfiguredLocalUserExport) != 1) return 0;
+        if (!NativeRdpTargetConfiguration.IsExact(exact) || !SupportsConfiguredTargets()) return 0;
         return exact.LocalDelivery ? 4u : 5u;
     }
 

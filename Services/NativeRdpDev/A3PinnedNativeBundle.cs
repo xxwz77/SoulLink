@@ -44,6 +44,7 @@ internal sealed partial class A3PinnedNativeBundle : IDisposable
     internal static A3PinnedNativeBundle? OpenSustained(string trustedRoot,EnduranceSlot slot)=>
         slot is EnduranceSlot.A2 or EnduranceSlot.A3?OpenPinned(trustedRoot,slot==EnduranceSlot.A2,true):null;
     private const uint LoadDllDirectoryAndSystem32=0x00000900;
+    private const uint LoadSystem32=0x00000800;
     internal const string Endpoint="127.0.0.4:3389";
     private static readonly (string Name,string Hash)[] Pins =
     [
@@ -51,9 +52,10 @@ internal sealed partial class A3PinnedNativeBundle : IDisposable
         ("libc++.dll",LibCppHash),
         ("soullink_official_login.dll","29315FFD66A19657627735DD3D68D71ECFEF8E92F4EDC09EF9D9643768BD2A89")
     ];
-    private readonly List<(nint Module,FileStream Proof)> _loaded=[];
+    private readonly List<nint> _loaded=[];
+    private readonly List<FileStream> _fileProofs=[];
     private readonly List<Microsoft.Win32.SafeHandles.SafeFileHandle> _directories=[];
-    private nint Module => _loaded[^1].Module;
+    private nint Module => _loaded[^1];
 
     internal static A3PinnedNativeBundle? Open(string trustedRoot)=>OpenPinned(trustedRoot,false);
     internal static IA2VerifiedNativeModule? OpenA2(string trustedRoot)
@@ -124,9 +126,11 @@ internal sealed partial class A3PinnedNativeBundle : IDisposable
         {
             if(!Environment.Is64BitProcess || !OperatingSystem.IsWindows() ||
                 !Path.IsPathFullyQualified(trustedRoot)) return Reject();
-            string root=Path.GetFullPath(trustedRoot);
+            string root=Path.TrimEndingDirectorySeparator(Path.GetFullPath(trustedRoot));
             string volume=Path.GetPathRoot(root)!;
             if(volume.Length!=3 || new DriveInfo(volume).DriveType!=DriveType.Fixed) return Reject();
+            var payload=SoulLinkRdpModule.ReadVerifiedPayload(root);
+            if(payload==null && SoulLinkRdpModule.IsExtractedPackage(root))return Reject();
             // Hold the exact canonical chain without deletion sharing until the package/handle
             // is retired. Do not let a same-name folder change between hashing and LoadLibraryEx.
             var directories=new Stack<string>();
@@ -139,6 +143,12 @@ internal sealed partial class A3PinnedNativeBundle : IDisposable
                 { h.Dispose(); return Reject(); }
                 bundle._directories.Add(h);
             }
+
+            // Validate and lock the whole signed payload before loading any library.
+            // Inter-module imports resolve from the verified libraries preloaded below.
+            if(payload!=null)
+                foreach(var (name,hash) in payload.Files)
+                    if(!HoldVerifiedFile(name,hash))return Reject();
 
             foreach(var (packageName,priorHash) in Pins)
             {
@@ -176,25 +186,19 @@ internal sealed partial class A3PinnedNativeBundle : IDisposable
                     }
                 }
                 string file=Path.Combine(root,name);
-                if((File.GetAttributes(file)&FileAttributes.ReparsePoint)!=0) return Reject();
-                var held=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read);
+                if(payload==null ? !HoldVerifiedFile(name,hash) : payload.HashOf(name)==null)
+                    return Reject();
                 nint lib=0;
                 try
                 {
-                    if(!VerifyFilePath(held,file)) return Reject();
-                    string actualHash=Convert.ToHexString(SHA256.HashData(held));
-                    if(actualHash!=hash && !SoulLinkRdpModule.IsPreviousPayloadHash(hash,actualHash)) return Reject();
-#if NATIVE_A3_RETAINED_GPU
-                    if(a3Gpu && name==A3GpuDll) bundle._integratedGraphics=actualHash is A3GpuHash or A3GpuV6Hash or A3GpuV5Hash or A3GpuV4Hash or A3GpuV3Hash;
-#endif
                     nint already=GetModuleHandleW(name);
                     if(already!=0 && !IsModulePath(already,file)) return Reject();
-                    lib=LoadLibraryExW(file,0,LoadDllDirectoryAndSystem32);
+                    lib=LoadLibraryExW(file,0,payload!=null?LoadSystem32:LoadDllDirectoryAndSystem32);
                     if(lib==0 || !IsModulePath(lib,file)) return Reject();
-                    bundle._loaded.Add((lib,held));
-                    lib=0; held=null!;
+                    bundle._loaded.Add(lib);
+                    lib=0;
                 }
-                finally { if(lib!=0) NativeLibrary.Free(lib); held?.Dispose(); }
+                finally { if(lib!=0) NativeLibrary.Free(lib); }
             }
             if(bundle.Call("sl_native_login_abi_v1")!=Abi ||
                 bundle.Call("sl_native_login_input_size_v1")!=128 ||
@@ -217,6 +221,23 @@ internal sealed partial class A3PinnedNativeBundle : IDisposable
                 (geometry && (!bundle.Has(A2GeometryStartExport) || !bundle.Has(A3GeometryStartExport))) ||
                 (a3InputWakeCandidate && !bundle.HasInputWakeAbi()))return Reject();
             return bundle;
+
+            bool HoldVerifiedFile(string name,string expected)
+            {
+                string file=Path.Combine(root,name);
+                if((File.GetAttributes(file)&FileAttributes.ReparsePoint)!=0)return false;
+                var held=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read);
+                try
+                {
+                    if(!VerifyFilePath(held,file))return false;
+                    string actual=Convert.ToHexString(SHA256.HashData(held));
+                    if(actual!=expected)return false;
+                    bundle._fileProofs.Add(held);
+                    held=null!;
+                    return true;
+                }
+                finally {held?.Dispose();}
+            }
         }
         catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException
             or BadImageFormatException or DllNotFoundException or EntryPointNotFoundException)
@@ -623,11 +644,10 @@ internal sealed partial class A3PinnedNativeBundle : IDisposable
 
     public void Dispose()
     {
-        foreach(var (mod,proof) in Enumerable.Reverse(_loaded))
-        {
-            NativeLibrary.Free(mod); proof.Dispose();
-        }
+        foreach(var mod in Enumerable.Reverse(_loaded))NativeLibrary.Free(mod);
         _loaded.Clear();
+        foreach(var proof in Enumerable.Reverse(_fileProofs))proof.Dispose();
+        _fileProofs.Clear();
         foreach(var directory in Enumerable.Reverse(_directories)) directory.Dispose();
         _directories.Clear();
     }

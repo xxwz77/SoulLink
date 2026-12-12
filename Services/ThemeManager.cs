@@ -121,6 +121,35 @@ namespace SoulLink.Services
             });
             motif.Freeze();
             styles["ThemeGlyph"] = motif;
+            // Small, low-detail marks remain readable in the compact sidebar. All thumbs share one
+            // frozen drawing per active theme, independent of scroll position and track length.
+            var scrollGlyph = palette.Id switch
+            {
+                "sea" => Geometry.Parse("M2,16 L12,3 L12,16 Z M1,20 Q12,24 23,19"),
+                "D8" => Geometry.Parse("M2,22 Q1,4 22,2 Q20,22 2,22 Z M3,21 L14,10"),
+                "berry" => motif,
+                "D2" => Geometry.Parse("M4,11 C-3,4 6,-2 9,5 Q12,4 15,5 C19,-2 27,4 20,11 C25,26 -1,26 4,11 Z"),
+                "L3" => Geometry.Parse("M2,20 L10,4 M12,20 L20,4"),
+                "D6" => Geometry.Parse("M14,1 L3,14 H11 L9,23 L21,9 H13 Z"),
+                "L5" => Geometry.Parse("M12,1 L22,12 L12,23 L2,12 Z M9,12 L12,8"),
+                "space" => Geometry.Parse("M4,11 A8,8 0 1 1 20,13 A8,8 0 1 1 4,11 M1,17 L23,7"),
+                "L9" => Geometry.Parse("M2,11 H22 V13 H2 Z"),
+                "L10" => Geometry.Parse("M2,8 H22 M2,16 H22"),
+                "L11" => Geometry.Parse("M2,16 Q12,1 22,16"),
+                "D9" => Geometry.Parse("M4,4 H20 V20 H4 Z"),
+                "D10" => Geometry.Parse("M13,1 A11,11 0 1 0 23,16 Q5,21 13,1 Z"),
+                "D11" => Geometry.Parse("M1,18 L12,6 L23,18"),
+                "P1" or "P4" => motif,
+                "P2" => Geometry.Parse("M4,4 Q12,13 20,4 A10,10 0 1 1 4,4 Z"),
+                "P3" => Geometry.Parse("M1,8 Q6,1 12,8 T23,8 M1,16 Q6,9 12,16 T23,16"),
+                "P5" => Geometry.Parse("M7,18 V5 L21,2 V15 M7,18 A3,3 0 1 1 1,18 A3,3 0 1 1 7,18 M21,15 A3,3 0 1 1 15,15 A3,3 0 1 1 21,15"),
+                "P6" => Geometry.Parse("M1,10 L12,1 L23,10 L12,23 Z M1,10 H23"),
+                "P7" => Geometry.Parse("M1,5 L7,11 L12,2 L17,11 L23,5 L20,20 H4 Z"),
+                "P8" => Geometry.Parse("M12,1 V23 M2,9 H22 M5,16 L12,23 L19,16"),
+                _ => motif,
+            };
+            if (!scrollGlyph.IsFrozen) scrollGlyph.Freeze();
+            styles["ScrollGlyph"] = scrollGlyph;
             styles["GlassControlRadius"] = new CornerRadius(palette.IsPlain ? 7 : Math.Clamp(palette.Radius * .68, 10, 18));
             styles["GlassControlFill"] = Gradient(new Point(.1,0),new Point(.85,1),
                 (DesktopPalette.WithAlpha(palette.Highlight, IsDark ? (byte)39 : (byte)122), 0),

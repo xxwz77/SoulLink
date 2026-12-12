@@ -9,7 +9,10 @@
   <ItemGroup>
     <Compile Include="CoopHostFailureRetryCheck.cs" />
     <Compile Include="../../Services/CoopHostFailureQueue.cs" />
+    <Compile Include="../../Services/CoopPresenceResponse.cs" />
     <Compile Include="../../Views/CoopPresenceAccess.Outcomes.cs" />
+    <Compile Include="../../Views/CoopPresenceAccess.Push.cs" />
+    <Compile Include="../../Views/CoopPresenceAccess.Terminations.cs" />
     <Compile Include="../coop-dogfood-native/Contracts.cs" />
     <Compile Include="../coop-dogfood-native/CoopGameSeats.cs" />
     <Compile Include="../coop-dogfood-native/NativeCoopHost.cs" />

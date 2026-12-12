@@ -38,7 +38,7 @@ internal static partial class RemoteLink
     private sealed record PermissionsReply(bool Ok, bool? Vip, bool? CanControl, string? Error, string? Username,
         string? Tier, bool? CanLive, int? MinBitrateKbps, int? MaxBitrateKbps, int? RelayBitrateKbps, string? TierLabel = null,
         string? BindingName = null, bool? CanUploadBgiJs = null, string? BgiJsRevision = null,
-        string? RouteRepositoryRevision = null, bool? CanUploadRoutes = null);
+        string? RouteRepositoryRevision = null, bool? CanUploadRoutes = null, string? DesktopPluginRevision = null);
 
     private sealed class ActiveAccount(Profile profile, Uri endpoint, string token)
     {

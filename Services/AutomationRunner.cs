@@ -16,6 +16,21 @@ public static class AutomationRunner
     public static Task RunAsync(AppConfig config, AutomationProfile profile, TextBlock? status = null)
         => RunAsync(config, profile, null, status, ScheduleRunnerHost.ShutdownCts.Token);
 
+    internal static (Account Account, ActionItem Action)[] ResolveSteps(AppConfig config, AutomationProfile profile)
+    {
+        var accountIds = (profile.AccountIds ?? []).ToHashSet(StringComparer.Ordinal);
+        var actionIds = (profile.ActionIds ?? []).Distinct(StringComparer.Ordinal).ToArray();
+        var accounts = config.Accounts.Where(account => account != null && accountIds.Contains(account.Id))
+            .GroupBy(account => account.Id, StringComparer.Ordinal).Where(group => group.Count() == 1)
+            .Select(group => group.Single()).Where(account => AccountScope.IsAllowed(account, config))
+            .OrderBy(account => account.SortOrder);
+        return (from account in accounts
+                from id in actionIds
+                let action = FlowActionBinding.ResolveAction(id, account, config, out _)
+                where action != null
+                select (account, action!)).ToArray();
+    }
+
     internal static Task RunScheduledAsync(AppConfig config, AutomationProfile profile, DateTime now, DateTime startedAt,
         CancellationToken ct)
     {
@@ -42,17 +57,7 @@ public static class AutomationRunner
         try
         {
             ct.ThrowIfCancellationRequested();
-            var accountIds = (profile.AccountIds ?? []).ToHashSet(StringComparer.Ordinal);
-            var actionIds = (profile.ActionIds ?? []).Distinct(StringComparer.Ordinal).ToArray();
-            var accounts = config.Accounts.Where(account => account != null && accountIds.Contains(account.Id))
-                .GroupBy(account => account.Id, StringComparer.Ordinal).Where(group => group.Count() == 1)
-                .Select(group => group.Single()).Where(account => AccountScope.IsAllowed(account, config))
-                .OrderBy(account => account.SortOrder).ToArray();
-            var steps = (from account in accounts
-                         from id in actionIds
-                         let action = FlowActionBinding.ResolveAction(id, account, config, out _)
-                         where action != null
-                         select (account, action: action!)).ToArray();
+            var steps = ResolveSteps(config, profile);
 
             if (occurrence != null)
             {

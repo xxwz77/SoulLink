@@ -35,6 +35,10 @@ internal sealed record CoopPresenceRide(Guid Ride, Guid Lease, Guid Execution, D
     public Guid CompletedOnlineCommand { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public Guid OnlineCommand { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public Guid OriginalOnlineCommand { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ImmutableArray<CoopGameMember> Members { get; init; }
 }
 
 internal sealed class CoopGameSeatLedger(INativeCoopJournal journal, TimeProvider clock)
@@ -109,10 +113,10 @@ internal sealed class CoopGameSeatLedger(INativeCoopJournal journal, TimeProvide
     internal CoopPresenceRide? ReadSettledHostedRide(CoopSelection selection, Guid command) =>
         selection.Role == LocalRole.Main && command != Guid.Empty && Find(journal.Read(selection.Account), selection) is
         {
-            Canceled: false,
-            Online: { Status: CoopWriteOutcome.Rejected, RecheckRequired: false, Revision: > 0 } online,
+            Online: { Status: CoopWriteOutcome.Rejected, RecheckRequired: false, OperatorStopped: false, Revision: > 0 } online,
             PresenceRide: { } ride
-        } && online.CommandId == command && ride.OnlineCommand == command ? ride : null;
+        } room && (!room.Canceled || online.TerminalReason == "frozen") && online.CommandId == command &&
+            ride.OnlineCommand == command ? ride : null;
 
     internal IEnumerable<CoopPresenceRide> ReadPresenceOutcomeRides(CoopSelection selection)
     {
@@ -133,17 +137,18 @@ internal sealed class CoopGameSeatLedger(INativeCoopJournal journal, TimeProvide
         });
 
     internal CoopPresenceRide? ReservePresenceRide(CoopSelection selection, Guid ride, Guid lease,
-        string account, string group, Func<bool> isCurrent, string? hostUid = null)
+        string account, string group, Func<bool> isCurrent, string? hostUid = null, ImmutableArray<CoopGameMember> members = default)
     {
         if (ride == Guid.Empty || lease == Guid.Empty || string.IsNullOrWhiteSpace(account) || string.IsNullOrWhiteSpace(group))
             return null;
-        var reservation = new CoopPresenceRide(ride, lease, Guid.NewGuid(), clock.GetUtcNow(), account, group, HostUid: hostUid);
+        var reservation = new CoopPresenceRide(ride, lease, Guid.NewGuid(), clock.GetUtcNow(), account, group, HostUid: hostUid)
+            { Members = members };
         return UpdateAccount(selection, isCurrent, (state, room) =>
         {
             if (room.Canceled || room.Online is not { } online || online.Lease != lease || state.DispatchedAttempts.Count >= 4096 ||
                 state.DispatchedAttempts.ContainsKey(ride) ||
                 room.PresenceRide?.Lease == lease && room.HostSeats is { Unsent.Length: > 0 }) return null;
-            reservation = reservation with { OnlineCommand = online.CommandId };
+            reservation = reservation with { OnlineCommand = online.CommandId, OriginalOnlineCommand = online.OriginalOnlineCommand };
             return state with
             {
                 Rooms = state.Rooms.SetItem(selection.Room, room with { PresenceRide = reservation, HostSeats = null,

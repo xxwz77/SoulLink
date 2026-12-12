@@ -49,7 +49,8 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         public Guid ActiveNameImageCommand { get; set; }
     }
     private sealed record Receipt(Guid Room, Guid Seat, Guid CommandId, Guid LeaseId, DateTimeOffset ExpiresAt,
-        long Revision, long? CurrentRevision, Guid? CompletedHostRide = null, string? TerminalReason = null);
+        long Revision, long? CurrentRevision, Guid? CompletedHostRide = null, string? TerminalReason = null,
+        Guid? FrozenByRideId = null, DateTimeOffset? FrozenUntil = null);
     private sealed record PresenceError(string? Error);
     private readonly HttpClient _http;
     private readonly TimeProvider _clock;
@@ -100,6 +101,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         if (startHeartbeat)
         {
             AccountStateCenter.AccountChanged += OnHostRuntimeChanged;
+            RunRecordStore.LiveCoopProhibitionRecorded += OnLiveCoopProhibitionRecorded;
             _heartbeat = TickHub.RegisterBackground("CoopPresence.Heartbeat", 15, QueueHeartbeat);
         }
     }
@@ -721,12 +723,17 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
             r.LeaseId == Guid.Empty || r.Revision <= 0 || !authorize() || !IsAuthorized(s) ||
             !gone && (r.ExpiresAt <= _clock.GetUtcNow() || r.ExpiresAt > _clock.GetUtcNow() + MaxLease)) return null;
         long observed = gone ? Math.Max(r.Revision, r.CurrentRevision ?? 0) : r.Revision;
+        var now = _clock.GetUtcNow();
+        bool hasRideFreeze = gone && r.TerminalReason == "frozen" && r.FrozenByRideId is { } frozenRide &&
+            frozenRide != Guid.Empty && r.FrozenUntil is { } until && until > now && until <= now.AddHours(25);
         if (action == "online" && RemoteLink.State.SignedIn) _ownerLinked[s.Seat] = r.LeaseId;
         return new OnlineReceipt(r.Room,r.Seat,r.CommandId,gone?OnlineVerdict.LeaseNoLongerCurrent:OnlineVerdict.LeaseConfirmed,
             r.LeaseId,r.ExpiresAt,observed,s.RoomCategory,s.TrustedRoomName)
         {
             CompletedHostRide = gone ? r.CompletedHostRide : null,
             TerminalReason = gone ? r.TerminalReason : null,
+            FrozenByRideId = hasRideFreeze ? r.FrozenByRideId : null,
+            FrozenUntil = hasRideFreeze ? r.FrozenUntil : null,
         };
     }
 
@@ -767,7 +774,8 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
                 bool stopped = expectedOnlineCommand == Guid.Empty && RecordManualScheduleStop(s, profile);
                 if (ReadSlot(s)?.Online is not { } online) return alreadyOfflineIsSuccess || stopped;
                 if (expectedOnlineCommand != Guid.Empty && online.CommandId != expectedOnlineCommand) return false;
-                if (!(onlyIdle ? Host.CancelIdleOnline(s, expectedOnlineCommand) : Host.CancelRoom(s))) return false;
+                if (!(onlyIdle ? Host.CancelIdleOnline(s, expectedOnlineCommand) :
+                    Host.CancelRoom(s, operatorStopped: expectedOnlineCommand == Guid.Empty))) return false;
                 if (online.Status == CoopWriteOutcome.Rejected) return true;
 
                 if (online.Lease == Guid.Empty)
@@ -815,7 +823,6 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         {
             await MaintainSeatAsync(seat.Selection, token).ConfigureAwait(false);
             bool waiting = await MaintainAssignmentAsync(seat.Selection, token).ConfigureAwait(false);
-            await MaintainRideOutcomesAsync(seat.Selection, token).ConfigureAwait(false);
             if (seat.Selection.Role == LocalRole.Alternate)
                 await MaintainAlternateScheduleAsync(seat.Selection, waiting, token).ConfigureAwait(false);
             await MaintainMainRoleWindowAsync(seat.Selection, token).ConfigureAwait(false);
@@ -823,7 +830,9 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
 
     private async Task MaintainSeatAsync(CoopSelection selection, CancellationToken ct)
     {
-        if (ReadSlot(selection)?.Online == null) return;
+        if (ReadSlot(selection) is not { Online: not null } slotSnapshot) return;
+        if (_rideRules != null && slotSnapshot.PresenceRide is { } ride &&
+            (ReadVerifiedRideFailure(selection, ride) is { Stopped: false } || HasPushedRideFailure(ride.Ride))) return;
         if (await ReconcilePushedTerminationAsync(selection, ct).ConfigureAwait(false)) return;
         var gate = WriteGate(selection);
         if (!await gate.WaitAsync(0, ct).ConfigureAwait(false)) return;
@@ -886,11 +895,12 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         lock (_gate)
         {
             _heartbeatStopped = true;
-            pending = Task.WhenAll(_pushWork.Values.Concat(_hostedRideChecks.Values.Select(check => (Task)check.Result))
+            pending = Task.WhenAll(_pushWork.Values.Concat(_prohibitionWork.Values).Concat(_hostedRideChecks.Values.Select(check => (Task)check.Result))
                 .Append(_heartbeatPending).Append(_gainWork).Append(_assignmentStream));
         }
         _heartbeat?.Dispose();
         AccountStateCenter.AccountChanged -= OnHostRuntimeChanged;
+        RunRecordStore.LiveCoopProhibitionRecorded -= OnLiveCoopProhibitionRecorded;
         await _heartbeatLife.CancelAsync().ConfigureAwait(false);
         try { await pending.ConfigureAwait(false); }
         catch (OperationCanceledException) when (_heartbeatLife.IsCancellationRequested) { }
@@ -902,6 +912,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         lock (_gate) _heartbeatStopped = true;
         _heartbeat?.Dispose();
         AccountStateCenter.AccountChanged -= OnHostRuntimeChanged;
+        RunRecordStore.LiveCoopProhibitionRecorded -= OnLiveCoopProhibitionRecorded;
         _heartbeatLife.Cancel();
         _http.Dispose();
         _heartbeatLife.Dispose();

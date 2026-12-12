@@ -40,10 +40,11 @@ internal sealed partial class CoopPresenceAccess
 
     // Forced release may arrive while the guest is still submitting world requests.
     // Keep the release open until the matching script is stopped or has moved on.
-    private async Task<bool> StopGuestApplicationAsync(CoopSelection selection, Profile profile, CoopPresenceRide ride,
-        Func<bool> authorized, CancellationToken ct)
+    private async Task<bool> StopRideApplicationAsync(CoopSelection selection, Profile profile, CoopPresenceRide ride,
+        Func<bool> authorized, CancellationToken ct, bool prohibition = false)
     {
-        if (selection.Role != LocalRole.Alternate || ride.DispatchedAt is not { } dispatch || ride.HostUid is not { } uid)
+        if ((!prohibition && selection.Role != LocalRole.Alternate) ||
+            ride.DispatchedAt is not { } dispatch || ride.HostUid is not { } uid)
             return true;
         bool Current() => !ct.IsCancellationRequested && authorized() && Find(selection) == profile &&
             Host.GameSeats.ReadPresenceRide(selection)?.Execution == ride.Execution;
@@ -52,7 +53,8 @@ internal sealed partial class CoopPresenceAccess
         var account = AccountScope.Accounts(config).SingleOrDefault(a => a.Id == ride.LocalAccountId && AccountScope.UsesLocalDelivery(a));
         if (account == null) return false;
         var session = SessionService.Find(await SessionService.QueryAsync().ConfigureAwait(false), account.UserName);
-        if (session == null || FlowRunner.BindLocalSession(account.Id, session.Id, config, Current, out var sid) is not { } owns ||
+        if (session == null) return prohibition;
+        if (FlowRunner.BindLocalSession(account.Id, session.Id, config, Current, out var sid) is not { } owns ||
             !SoulLink.Relay.BgiSessionLaunch.TryExecutable(BgiPathResolver.GetPath(account.UserName), out var exe)) return false;
         var gate = CoopRideLaunch.InstallationGate(exe);
         await gate.WaitAsync(ct).ConfigureAwait(false);
@@ -67,16 +69,33 @@ internal sealed partial class CoopPresenceAccess
             if (started < dispatch.UtcTicks || started > dispatch.AddMinutes(2).UtcTicks) return true;
             var evidence = await RunRecordStore.ReadNativeCoopSeatAsync(LanAgentLogs.RecordAccountFor(account),
                 ride.GroupName, uid, dispatch, dispatch.AddHours(3), ct).ConfigureAwait(false);
-            if (evidence.GroupEnded || evidence.GuestPosition != 0 || evidence.GuestReturned) return true;
-            if (!evidence.GuestApplying) return _clock.GetUtcNow() - dispatch > TimeSpan.FromMinutes(2);
-            var groupStart = DateTimeOffset.FromUnixTimeMilliseconds(evidence.GroupStartedAtMs);
-            if (started >= groupStart.UtcTicks) return true;
+            if (evidence.GroupEnded || !prohibition && (evidence.GuestPosition != 0 || evidence.GuestReturned)) return true;
+            if (!prohibition && !evidence.GuestApplying) return _clock.GetUtcNow() - dispatch > TimeSpan.FromMinutes(2);
             bool Owned() => owns() && BgiTaskPreparer.FindBgiPid(session.Id, exe) == pid &&
                 BgiProcessProbe.MatchesLiveSession(process, pid, session.Id, started) && BrokerSecurity.InspectProcess(pid).Sid == sid;
             if (!Owned()) return false;
             var active = BgiDataCenter.ResolvePublicActiveTask(exe, pid, new DateTime(started, DateTimeKind.Utc));
             if (active != null && (active.Kind != BgiActiveTaskKind.Group ||
                 !string.Equals(active.Name, ride.GroupName, StringComparison.OrdinalIgnoreCase))) return true;
+            var groupStart = DateTimeOffset.FromUnixTimeMilliseconds(evidence.GroupStartedAtMs);
+            if (!prohibition && started >= groupStart.UtcTicks) return true;
+            if (prohibition)
+            {
+                var runtime = await BgiRuntimeStatus.ReadAsync(pid, session.Id, started, ct).ConfigureAwait(false);
+                if (!Owned()) return false;
+                if (runtime is { } status)
+                {
+                    if (!status.Running && !status.TaskPaused || status.IsOneDragon) return true;
+                    if (status.CurrentGroup is { Length: > 0 } runtimeGroup &&
+                        !string.Equals(runtimeGroup, ride.GroupName, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+                if (started >= groupStart.UtcTicks)
+                {
+                    if (active == null && !string.Equals(runtime?.CurrentGroup, ride.GroupName, StringComparison.OrdinalIgnoreCase))
+                        return false;
+                    groupStart = _clock.GetUtcNow();
+                }
+            }
             if (!Owned()) return false;
             string key = BgiTaskPreparer.ReadCancelHotkeyFor(session.Id, exe);
             bool sent = !string.IsNullOrWhiteSpace(key) &&
@@ -85,12 +104,12 @@ internal sealed partial class CoopPresenceAccess
                 groupStart.UtcDateTime, Owned, pid).ConfigureAwait(false);
             CoopModuleActivity.Write(account.Id, selection.Seat, "本车异常释放",
                 sent ? "已发送停止申请指令，等待确认" : closed ? "已关闭本车 BetterGI" : "未确认停止，暂停复排",
-                $"车次 {ride.Ride:N}，本车尚未进入房主世界", session.Id);
+                prohibition ? $"车次 {ride.Ride:N}，同车角色禁止联机" : $"车次 {ride.Ride:N}，本车尚未进入房主世界", session.Id);
             return closed;
         }
         catch (Exception error) when (BgiProcessProbe.IsProcessReadError(error) || error is UnauthorizedAccessException)
         {
-            ApplicationLog.Write("app", $"小号停止申请失败，稍后重试。车次 {ride.Ride:N}，原因 {error.GetType().Name}", $"session-{session.Id}");
+            ApplicationLog.Write("app", $"本车停止申请失败，稍后重试。车次 {ride.Ride:N}，原因 {error.GetType().Name}", $"session-{session.Id}");
             return false;
         }
         finally { gate.Release(); }

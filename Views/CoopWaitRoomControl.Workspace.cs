@@ -541,7 +541,7 @@ internal sealed partial class CoopWaitRoomControl
         string online = BindingConflict ? "请先确认本会话的角色绑定。" : role == null ? "当前会话未绑定角色。" : !_rosterKnown ? "角色在线状态未知。"
             : member != null ? $"角色在线{effectiveRole} · {member.DisplayRoom}。" : moderation switch
             {
-                "frozen" => "最近一次联机因账号冻结而中断或被拒。解冻后可重新上线。",
+                "frozen" => "最近一次联机因角色或账号被冻结而中断或被拒。解冻后可重新上线。",
                 "admin-offline" => "管理员已让该角色下线。可手动重新上线。",
                 _ => "角色离线。"
             };

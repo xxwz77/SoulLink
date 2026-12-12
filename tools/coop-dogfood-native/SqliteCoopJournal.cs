@@ -244,6 +244,9 @@ internal sealed class SqliteCoopJournal : INativeCoopJournal
                 return false;
             if (slot.Online is { } online && (online.CommandId == Guid.Empty || !Enum.IsDefined(online.Status) ||
                 online.ObservationEpoch < 0 || online.Revision < 0 ||
+                online.CommandId == online.OriginalOnlineCommand ||
+                online.FrozenByRideId.HasValue != online.FrozenUntil.HasValue ||
+                online.FrozenByRideId is { } frozenRide && (frozenRide == Guid.Empty || online.TerminalReason != "frozen") ||
                 (online.Status == CoopWriteOutcome.Confirmed && (online.Lease == Guid.Empty || online.Until == default || online.Revision <= 0))))
                 return false;
             if (slot.Departure is { } departure && (departure.Command.Room != room || departure.Command.AttemptId == Guid.Empty ||
