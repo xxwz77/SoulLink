@@ -44,6 +44,31 @@ int main(int argc,char**) {
     check(surface.RetainPresented(presenter));
     auto last=pixels(surface.Result());
     if(last!=pixels(presenter.LastPresented()))return 2;
+#ifdef SOULLINK_GFX_COPY_CHECK
+    // Snapshot once, overwrite the source, then reuse it at two destinations.
+    // Compare with normal mixed uploads, including the next AVC updates below.
+    {
+        RECT source{1,2,33,18};
+        std::vector<uint32_t> tile(32*16);
+        for(UINT i=0;i<tile.size();++i)tile[i]=0xff003000u+i;
+        auto bytes=reinterpret_cast<const uint8_t*>(tile.data());
+        for(auto s:{&surface,&reference})check(s->Mixed(source,bytes,32*4,0));
+        ComPtr<ID3D11Texture2D> snapshot;
+        if(surface.Snapshot({0,0,w+1,h},&snapshot)!=E_INVALIDARG)return 9;
+        check(surface.Snapshot(source,&snapshot));
+        for(auto s:{&surface,&reference})check(s->Mixed(source,nullptr,0,0xffccccccu));
+        if(surface.Blit(snapshot.Get(),{0,0,32,17})!=E_INVALIDARG)return 10;
+        for(auto dest:{RECT{3,3,35,19},RECT{w-32,h-16,w,h}}){
+            check(surface.Blit(snapshot.Get(),dest));
+            check(reference.Mixed(dest,bytes,32*4,0));
+        }
+        if(pixels(surface.Result())!=pixels(reference.Result()) ||
+           pixels(presenter.LastPresented())!=last || surface.sameDeviceCopies!=3)return 11;
+        check(surface.RetainPresented(presenter));
+        last=pixels(surface.Result());
+        if(pixels(presenter.LastPresented())!=last)return 12;
+    }
+#endif
     std::mt19937 random(106);
     d.Format=DXGI_FORMAT_NV12;d.Usage=D3D11_USAGE_DEFAULT;d.CPUAccessFlags=0;
     d.Width=192;d.Height=112;d.ArraySize=2;

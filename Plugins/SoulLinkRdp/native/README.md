@@ -1,5 +1,13 @@
 # SoulLink RDP 软件 GFX 原生补丁
 
+## 1.0.11 GPU 区域复制和位图缓存
+
+在 1.0.10 的 GFX 源码副本上应用 `gpu-surface-cache.patch`，先将涉及的四个文件统一为 LF。用 `git -c core.autocrlf=false apply --check` 核验后应用，沿用 1.0.10 的构建、测试和组件选择。模块只需更新插件和 GFX 组件，按原流程签名和核验。
+
+自动和手选显卡共用同一能力声明。确认 V10.2 且标志为 `0x2` 时允许 AVC，实际编码仍以提交的帧为准。GPU 在同一已映射桌面内处理 SurfaceToSurface、SurfaceToCache、CacheToSurface 和 EvictCacheEntry。源区域须已有完整像素，重叠复制先在当前显卡上保存源图块。缓存按 SMALL_CACHE 限制为 4096 槽和 16 MiB 像素数据。设备重建后释放旧纹理，引用失效缓存时走兼容回退。未处理的 GFX 指令在原有工作进程日志中的 `mf_stage` 记为 `0x10000 | 指令编号`。
+
+离屏验收沿用下方 retained-check.cpp 编译命令并增加 `-DSOULLINK_GFX_COPY_CHECK`，分别运行 WARP 和硬件测试。逐张显卡将 `SOULLINK_LOCAL_MF_ADAPTER` 设为本机 DXGI LUID（十六进制高位和低位用冒号分隔），执行 `cargo test --lib --locked --offline --release --target x86_64-pc-windows-gnullvm --features a3-gpu-tab auto_hardware_after_cache -- --test-threads=1`。测试在隐藏窗口中依次处理 ClearCodec、图块复制、缓存写入和恢复、AVC444v2，检查已解码单元和完整帧提交。未指定显卡或指定 cpu 时跳过硬件部分。
+
 ## 1.0.10 图形协商与兼容解码
 
 在 1.0.8 GFX 源码副本应用 `cpu-auto-graphics.patch`（含 GPU、CPU、图形依赖及回归测试）。应用前将补丁涉及的已有源文件统一为 LF。使用 `git -c core.autocrlf=false apply --check` 核验后应用，沿用下文的工具链和隔离输出目录。执行 `cargo build --lib --locked --offline --release --target x86_64-pc-windows-gnullvm --features a3-gpu-tab` 和 `cargo test --lib --tests --locked --offline --release --target x86_64-pc-windows-gnullvm --features a3-gpu-tab -- --test-threads=1`。只替换模块包内的 `soullink_official_login_a3_gpu.dll`，保留 1.0.8 位图及输入唤醒组件。

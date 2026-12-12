@@ -1,0 +1,580 @@
+diff --git a/cpp/avc444_gpu.hpp b/cpp/avc444_gpu.hpp
+index 63a57c8..e3f70f9 100644
+--- a/cpp/avc444_gpu.hpp
++++ b/cpp/avc444_gpu.hpp
+@@ -171,10 +171,59 @@ public:
+     // A CPU-originated bitmap is uploaded at its own stride. No GPU resource
+     // is read back. Invalidate old AVC chroma at pixels the bitmap replaces.
+     HRESULT Mixed(const RECT& rect,const uint8_t* bgra,UINT stride,UINT32 solid) {
+-        if(!packed || rect.left<0 || rect.top<0 || rect.right<=rect.left || rect.bottom<=rect.top ||
+-           UINT(rect.right)>width || UINT(rect.bottom)>height)return E_INVALIDARG;
++        if(!ValidRect(rect))return E_INVALIDARG;
++        PrepareMixed(rect,!bgra,solid);
++        if(bgra){
++            D3D11_BOX box{UINT(rect.left),UINT(rect.top),0,UINT(rect.right),UINT(rect.bottom),1};
++            ctx->UpdateSubresource(output.Get(),0,&box,bgra,stride,0);
++        }
++        return device->GetDeviceRemovedReason();
++    }
++
++    // Keep a stable source even when several destinations overlap the original.
++    HRESULT Snapshot(const RECT& rect,ID3D11Texture2D** result) noexcept {
++        if(!result)return E_POINTER;
++        *result=nullptr;
++        if(!ValidRect(rect))return E_INVALIDARG;
++        D3D11_TEXTURE2D_DESC td{};
++        td.Width=UINT(rect.right-rect.left);
++        td.Height=UINT(rect.bottom-rect.top);
++        td.MipLevels=td.ArraySize=td.SampleDesc.Count=1;
++        td.Format=DXGI_FORMAT_R32_UINT;
++        ComPtr<ID3D11Texture2D> snapshot;
++        HRESULT hr=device->CreateTexture2D(&td,nullptr,snapshot.GetAddressOf());
++        if(FAILED(hr))return hr;
++        D3D11_BOX box{UINT(rect.left),UINT(rect.top),0,UINT(rect.right),UINT(rect.bottom),1};
++        ctx->CopySubresourceRegion(snapshot.Get(),0,0,0,0,output.Get(),0,&box);
++        ++sameDeviceCopies;
++        if(FAILED(hr=device->GetDeviceRemovedReason()))return hr;
++        *result=snapshot.Detach();
++        return S_OK;
++    }
++
++    HRESULT Blit(ID3D11Texture2D* snapshot,const RECT& rect) noexcept {
++        if(!snapshot || !ValidRect(rect))return E_INVALIDARG;
++        ComPtr<ID3D11Device> owner;
++        snapshot->GetDevice(owner.GetAddressOf());
++        D3D11_TEXTURE2D_DESC td{};
++        snapshot->GetDesc(&td);
++        if(owner.Get()!=device.Get() || td.Format!=DXGI_FORMAT_R32_UINT ||
++           td.Width!=UINT(rect.right-rect.left) || td.Height!=UINT(rect.bottom-rect.top))
++            return E_INVALIDARG;
++        PrepareMixed(rect,false,0);
++        ctx->CopySubresourceRegion(output.Get(),0,UINT(rect.left),UINT(rect.top),0,snapshot,0,nullptr);
++        ++sameDeviceCopies;
++        return device->GetDeviceRemovedReason();
++    }
++
++private:
++    bool ValidRect(const RECT& rect) const noexcept {
++        return packed && rect.left>=0 && rect.top>=0 && rect.left<rect.right && rect.top<rect.bottom &&
++               UINT(rect.right)<=width && UINT(rect.bottom)<=height;
++    }
++    void PrepareMixed(const RECT& rect,bool fill,UINT32 solid) noexcept {
+         Params p{UINT(rect.left),UINT(rect.top),UINT(rect.right-rect.left),UINT(rect.bottom-rect.top),
+-                 0,0,width,height,bgra?0u:3u,solid,2u,0};
++                 0,0,width,height,fill?3u:0u,solid,2u,0};
+         ID3D11UnorderedAccessView* views[]{historyView.Get(),outputView.Get()};
+         ctx->CSSetShader(cs.Get(),nullptr,0);
+         ctx->CSSetConstantBuffers(0,1,constants.GetAddressOf());
+@@ -184,14 +233,9 @@ public:
+         ++dispatches;
+         ID3D11UnorderedAccessView* none[2]{};
+         ctx->CSSetUnorderedAccessViews(0,2,none,nullptr);
+-        if(bgra){
+-            D3D11_BOX box{UINT(rect.left),UINT(rect.top),0,UINT(rect.right),UINT(rect.bottom),1};
+-            ctx->UpdateSubresource(output.Get(),0,&box,bgra,stride,0);
+-        }
+         MarkChanged(rect);
+-        return device->GetDeviceRemovedReason();
+     }
+-
++public:
+     HRESULT Apply(ID3D11Texture2D* decoded,UINT slice,UINT codedW,UINT codedH,UINT version,
+                   bool auxiliary,std::span<const RECT> regions){
+         if(!decoded || !packed || codedW<width || codedH<height ||
+diff --git a/cpp/gpu_tab_session.inc b/cpp/gpu_tab_session.inc
+index 2f2a1bc..544893f 100644
+--- a/cpp/gpu_tab_session.inc
++++ b/cpp/gpu_tab_session.inc
+@@ -173,6 +173,32 @@ extern "C" HRESULT sl_gpu_tab_mixed(GpuTabSession* tab,const RECT* rect,const ui
+     return hr;
+ }
+
++extern "C" HRESULT sl_gpu_tab_snapshot(GpuTabSession* tab,const RECT* src,ID3D11Texture2D** result,
++                                        GpuTabObservation* o) noexcept {
++    HRESULT hr=gpu_tab_thread(tab);
++    if(FAILED(hr))return hr;
++    if(!src||!o)return E_POINTER;
++    o->stage=50;
++    hr=tab->surface.Snapshot(*src,result);
++    gpu_tab_counts(*tab,*o);
++    return hr;
++}
++
++extern "C" HRESULT sl_gpu_tab_blit(GpuTabSession* tab,ID3D11Texture2D* texture,const RECT* dst,
++                                    GpuTabObservation* o) noexcept {
++    HRESULT hr=gpu_tab_thread(tab);
++    if(FAILED(hr))return hr;
++    if(!dst||!o)return E_POINTER;
++    o->stage=51;
++    hr=tab->surface.Blit(texture,*dst);
++    gpu_tab_counts(*tab,*o);
++    return hr;
++}
++
++extern "C" void sl_gpu_tab_release_snapshot(ID3D11Texture2D* texture) noexcept {
++    if(texture)texture->Release();
++}
++
+ static HRESULT gpu_tab_present_surface(GpuTabSession* tab,ID3D11ShaderResourceView* source,
+                                        GpuTabObservation* o) noexcept {
+     o->stage=46;
+diff --git a/src/gpu_compat_tests.rs b/src/gpu_compat_tests.rs
+index 93b15ba..2c66b4a 100644
+--- a/src/gpu_compat_tests.rs
++++ b/src/gpu_compat_tests.rs
+@@ -182,3 +182,141 @@ fn gpu_coverage_counts_only_distinct_pixels_at_word_boundaries() {
+     coverage.update(rect(127,2,129,3));
+     assert!(coverage.complete());
+ }
++
++use ironrdp_egfx::pdu::{Point,SurfaceToSurfacePdu,SurfaceToCachePdu,CacheToSurfacePdu,EvictCacheEntryPdu};
++
++fn auto_with_clear_tile() -> GpuProbe {
++    let target=Target{hwnd:0,low:0,high:0,offer:2,evidence:Arc::default()};
++    let ticket=Arc::new(Ticket::default());
++    ticket.attest_fixture();
++    let mut probe=GpuProbe::new(target,ticket,Arc::default(),(SIDE,SIDE));
++    probe.fixture_pixels=Some(vec![0;usize::from(SIDE).pow(2)*4]);
++    probe.channel=Some(CHANNEL);
++    probe.offer=graphics_offer(true,true);
++    let caps=CapabilitySet::V10_2{flags:CapabilitiesV10Flags::SMALL_CACHE};
++    dvc(&mut probe,GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu((&caps).into())));
++    reset_and_map(&mut probe);
++    start(&mut probe,1);
++    let clear=ClearCodecEncoder::new().encode(&CLEAR.repeat(32*32),32,32);
++    wire_bitmap(&mut probe,Codec1Type::ClearCodec,rect(0,0,32,32),clear);
++    probe
++}
++
++fn save_tile(cache_slot:u16)->GfxPdu {
++    GfxPdu::SurfaceToCache(SurfaceToCachePdu{surface_id:SURFACE,cache_key:77,cache_slot,
++        source_rectangle:rect(0,0,32,32)})
++}
++
++fn restore_tile(cache_slot:u16)->GfxPdu {
++    GfxPdu::CacheToSurface(CacheToSurfacePdu{surface_id:SURFACE,cache_slot,
++        destination_points:vec![Point{x:0,y:32},Point{x:32,y:32}]})
++}
++
++fn copy_tile(x:u16,y:u16)->GfxPdu {
++    GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu{source_surface_id:SURFACE,destination_surface_id:SURFACE,
++        source_rectangle:rect(0,0,32,32),destination_points:vec![Point{x,y}]})
++}
++
++#[test]
++fn auto_avc_capable_channel_survives_clear_copy_and_cache_before_first_present() {
++    let mut probe=auto_with_clear_tile();
++    dvc(&mut probe,save_tile(7));
++    dvc(&mut probe,copy_tile(32,0));
++    wire_bitmap(&mut probe,Codec1Type::Uncompressed,rect(0,0,32,32),RAW.repeat(32*32));
++    dvc(&mut probe,restore_tile(7));
++    dvc(&mut probe,GfxPdu::EvictCacheEntry(EvictCacheEntryPdu{cache_slot:7}));
++    assert_eq!(probe.sequence,0);
++    end(&mut probe,1);
++    assert!(probe.verified);
++    assert_eq!(probe.sequence,1);
++    for (i,pixel) in probe.fixture_pixels.as_ref().unwrap().chunks_exact(4).enumerate() {
++        assert_eq!(pixel,if i%64<32 && i/64<32 {RAW} else {CLEAR});
++    }
++    let caps=probe.caps.as_ref().unwrap();
++    for avc in [Codec1Type::Avc420,Codec1Type::Avc444,Codec1Type::Avc444v2] {
++        assert!(gpu_avc_allowed(caps,avc));
++    }
++    let status=*probe.target.evidence.lock().unwrap();
++    assert_eq!((status.cap_version,status.cap_flags,status.reason),(0xA0200,2,0));
++    assert_eq!(status.codec_mask,CLEAR_CODEC|UNCOMPRESSED_CODEC,"permission alone is not an AVC frame");
++}
++
++#[test]
++fn auto_copy_rejects_unknown_pixels_invalid_destinations_and_stale_slots() {
++    for invalid in [copy_tile(33,0),copy_tile(0,u16::MAX),save_tile(4096),restore_tile(12),
++        GfxPdu::SurfaceToCache(SurfaceToCachePdu{surface_id:SURFACE,cache_key:1,cache_slot:2,
++            source_rectangle:rect(1,1,33,33)})] {
++        let mut probe=auto_with_clear_tile();
++        assert!(probe.command(invalid,0,&mut vec![]).is_err());
++        assert!(!probe.verified && probe.failed);
++    }
++    for reset in [true,false] {
++        let mut probe=auto_with_clear_tile();
++        dvc(&mut probe,save_tile(7));
++        if reset {
++            end(&mut probe,1);
++            reset_and_map(&mut probe);
++            start(&mut probe,2);
++        } else {
++            dvc(&mut probe,GfxPdu::EvictCacheEntry(EvictCacheEntryPdu{cache_slot:7}));
++        }
++        assert!(probe.command(restore_tile(7),7,&mut vec![]).is_err());
++        assert!(!probe.verified);
++    }
++}
++
++#[test]
++fn unhandled_graphics_command_reports_wire_id_and_fails_closed() {
++    let mut probe=auto_with_clear_tile();
++    let unexpected=GfxPdu::CacheImportReply(ironrdp_egfx::pdu::CacheImportReplyPdu{cache_slots:vec![1]});
++    let wire=ironrdp_graphics::zgfx::wrap_uncompressed(&encode_vec(&unexpected).unwrap());
++    assert!(probe.process(CHANNEL,&wire).is_err());
++    let status=*probe.target.evidence.lock().unwrap();
++    assert_eq!((status.stage,status.reason,status.presented),(0x10011,3,0));
++}
++
++// Optional, with SOULLINK_LOCAL_MF_ADAPTER=high:low (hex DXGI LUID).
++// The hidden window is owned by this test thread. No connection or screen capture.
++#[test]
++fn auto_hardware_after_cache() {
++    let Ok(adapter)=std::env::var("SOULLINK_LOCAL_MF_ADAPTER") else{return;};
++    if adapter=="cpu" {return;}
++    let (high,low)=adapter.split_once(':').unwrap();
++    #[link(name="user32")]
++    unsafe extern "system" {
++        fn CreateWindowExW(ex:u32,class:*const u16,title:*const u16,style:u32,
++            x:i32,y:i32,w:i32,h:i32,parent:usize,menu:usize,instance:usize,param:usize)->usize;
++        fn DestroyWindow(window:usize)->i32;
++    }
++    struct HiddenWindow(usize);
++    impl Drop for HiddenWindow {fn drop(&mut self){unsafe{DestroyWindow(self.0);}}}
++    let class:Vec<u16>="STATIC\0".encode_utf16().collect();
++    let window=HiddenWindow(unsafe{CreateWindowExW(0,class.as_ptr(),ptr::null(),0x80000000,
++        0,0,320,192,0,0,0,0)});
++    assert_ne!(window.0,0);
++    let target=Target{hwnd:window.0,low:u32::from_str_radix(low,16).unwrap(),
++        high:u32::from_str_radix(high,16).unwrap() as i32,offer:2,evidence:Arc::default()};
++    let ticket=Arc::new(Ticket::default());
++    ticket.attest_fixture();
++    let mut probe=GpuProbe::new(target,ticket,Arc::default(),(320,192));
++    probe.start(CHANNEL).unwrap();
++    let caps=CapabilitySet::V10_2{flags:CapabilitiesV10Flags::SMALL_CACHE};
++    dvc(&mut probe,GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu((&caps).into())));
++    dvc(&mut probe,GfxPdu::ResetGraphics(ResetGraphicsPdu{width:320,height:192,monitors:vec![]}));
++    dvc(&mut probe,GfxPdu::CreateSurface(CreateSurfacePdu{surface_id:SURFACE,width:320,height:192,pixel_format:PixelFormat::XRgb}));
++    dvc(&mut probe,GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu{surface_id:SURFACE,output_origin_x:0,output_origin_y:0}));
++    probe.set_visible(false).unwrap();
++    start(&mut probe,1);
++    let clear=ClearCodecEncoder::new().encode(&CLEAR.repeat(32*32),32,32);
++    wire_bitmap(&mut probe,Codec1Type::ClearCodec,rect(0,0,32,32),clear);
++    dvc(&mut probe,save_tile(7));
++    dvc(&mut probe,copy_tile(32,0));
++    dvc(&mut probe,restore_tile(7));
++    wire_bitmap(&mut probe,Codec1Type::Avc444v2,rect(0,0,320,192),
++        include_bytes!("../fixtures/avc444-mf/v2/lc0.bin").to_vec());
++    end(&mut probe,1);
++    let status=*probe.target.evidence.lock().unwrap();
++    assert_eq!((status.reason,status.cpu_readbacks),(0,0));
++    assert!(status.decoded_units>0 && status.copies>=5);
++    assert_eq!(probe.committed,Some((1,CLEAR_CODEC|4)));
++}
+diff --git a/src/gpu_gfx.rs b/src/gpu_gfx.rs
+index 3dfb02a..2129589 100644
+--- a/src/gpu_gfx.rs
++++ b/src/gpu_gfx.rs
+@@ -5,17 +5,18 @@ use crate::rendered_gfx_probe::PendingGraphics;
+ use ironrdp_connector::{ClientConnector,ConnectionResult};
+ use ironrdp_core::{ReadCursor,decode_cursor,impl_as_any};
+ use ironrdp_dvc::{DrdynvcClient,DvcClientProcessor,DvcMessage,DvcProcessor};
+-use ironrdp_egfx::{CHANNEL_NAME,client::{gpu_avc_allowed,gpu_avc_offer,gpu_graphics_confirm},pdu::{
++use ironrdp_egfx::{CHANNEL_NAME,cache::{SMALL_CACHE_BYTES,SMALL_CACHE_SLOTS},client::{gpu_avc_allowed,gpu_avc_offer,gpu_graphics_confirm},pdu::{
+     Avc420BitmapStream,CapabilitiesAdvertisePdu,CapabilitiesV10Flags,CapabilitiesV81Flags,
+-    CapabilitySet,Codec1Type,Codec2Type,FrameAcknowledgePdu,GfxPdu,PixelFormat,QueueDepth,
++    CapabilitySet,Codec1Type,Codec2Type,FrameAcknowledgePdu,GfxPdu,PixelFormat,Point,QueueDepth,
+     WireToSurface1Pdu,WireToSurface2Pdu,
+ }};
+ use ironrdp_graphics::{clearcodec::ClearCodecDecoder,
+     progressive::{DecodedTile,ProgressiveDecoder,TILE_BYTES_PER_PIXEL,TILE_DIM},zgfx::Decompressor};
+ use ironrdp_pdu::{PduError,PduResult,geometry::ExclusiveRectangle,pdu_other_err};
+-use std::{ffi::c_void,ptr,sync::{Arc,Mutex},time::{Duration,Instant}};
++use std::{collections::BTreeMap,ffi::c_void,ptr,sync::{Arc,Mutex},time::{Duration,Instant}};
+
+ const MAX_BITMAP:usize=4*1024*1024;
++const MAX_BLIT_BYTES:usize=64*1024*1024;
+ const PROGRESSIVE_CODEC:u32=0x08;
+ const CLEAR_CODEC:u32=0x10;
+ const UNCOMPRESSED_CODEC:u32=0x20;
+@@ -51,6 +52,11 @@ struct Rect{left:i32,top:i32,right:i32,bottom:i32}
+ impl From<&ExclusiveRectangle> for Rect{
+     fn from(r:&ExclusiveRectangle)->Self{Self{left:r.left.into(),top:r.top.into(),right:r.right.into(),bottom:r.bottom.into()}}
+ }
++impl Rect {
++    fn size(self)->(u16,u16) {
++        ((self.right-self.left) as u16,(self.bottom-self.top) as u16)
++    }
++}
+ // GPU kernels read one decoded unit at a time. Their writes depend on the
+ // pixel coordinates, so merging identical bands preserves both phase masks.
+ // In the AVC444 conversion phase, expanding odd origins to their 2x2 block
+@@ -96,6 +102,9 @@ unsafe extern "C"{
+     fn sl_gpu_tab_configure(handle:usize,layout:u32,w:u32,h:u32,cropped:u32,o:*mut Observation)->i32;
+     fn sl_gpu_tab_decode(handle:usize,bytes:*const u8,count:u32,aux:u32,rects:*const Rect,n:u32,o:*mut Observation)->i32;
+     fn sl_gpu_tab_mixed(handle:usize,rect:*const Rect,bytes:*const u8,len:u32,solid:u32,o:*mut Observation)->i32;
++    fn sl_gpu_tab_snapshot(handle:usize,src:*const Rect,texture:*mut usize,o:*mut Observation)->i32;
++    fn sl_gpu_tab_blit(handle:usize,texture:usize,dst:*const Rect,o:*mut Observation)->i32;
++    fn sl_gpu_tab_release_snapshot(texture:usize);
+     fn sl_gpu_tab_present(handle:usize,o:*mut Observation)->i32;
+     fn sl_gpu_tab_repaint_frozen(handle:usize)->i32;
+     fn sl_gpu_tab_close(handle:usize);
+@@ -104,6 +113,23 @@ struct Native{handle:usize,copies:u32,dispatches:u32}
+ impl Drop for Native{fn drop(&mut self){unsafe{sl_gpu_tab_close(self.handle)}}}
+ struct Frame{wire:u32,changed:bool,codec_mask:u32}
+
++struct BitmapSnapshot {
++    texture:usize,
++    size:(u16,u16),
++    #[cfg(test)]
++    pixels:Vec<u8>,
++}
++
++impl Drop for BitmapSnapshot {
++    fn drop(&mut self) {
++        if self.texture!=0 {unsafe{sl_gpu_tab_release_snapshot(self.texture)}}
++    }
++}
++
++fn bitmap_bytes((width,height):(u16,u16))->usize {
++    usize::from(width)*usize::from(height)*4
++}
++
+ // Track only the initial coverage of the current mapped surface. Its dimensions
+ // are pinned by the approved desktop; no remote dimensions enter this allocation.
+ struct DesktopCoverage {
+@@ -118,7 +144,7 @@ impl DesktopCoverage {
+     }
+
+     fn update(&mut self,rect:Rect) {
+-        if self.missing==0{return;}
++        if self.complete(){return;}
+         let left=rect.left as usize;
+         let right=rect.right as usize;
+         for row in rect.top as usize..rect.bottom as usize {
+@@ -133,6 +159,21 @@ impl DesktopCoverage {
+         }
+     }
+
++    fn covers(&self,rect:Rect)->bool {
++        if self.complete(){return true;}
++        let left=rect.left as usize;
++        let right=rect.right as usize;
++        for row in rect.top as usize..rect.bottom as usize {
++            for word in left/64..=(right-1)/64 {
++                let start=word*64;
++                let mask=(u64::MAX << left.saturating_sub(start)) &
++                    (u64::MAX >> (start+64).saturating_sub(right));
++                if self.words[row*self.stride+word]&mask!=mask {return false;}
++            }
++        }
++        true
++    }
++
+     fn complete(&self)->bool {self.missing==0}
+ }
+
+@@ -189,6 +230,7 @@ pub(crate) struct GpuProbe{
+     decoder:Option<(Codec1Type,Geometry)>,active:Option<Frame>,clear:Option<ClearCodecDecoder>,
+     progressive:ProgressiveDecoder,progressive_surface:Option<u16>,
+     coverage:DesktopCoverage,seen_codecs:u32,pending_codecs:u32,
++    cache:BTreeMap<u16,BitmapSnapshot>,cached_bytes:usize,
+     #[cfg(test)]
+     fixture_pixels:Option<Vec<u8>>,
+     pending:PendingGraphics,z:Decompressor,decoded:Vec<u8>,ack_count:u32,
+@@ -210,6 +252,7 @@ impl GpuProbe {
+         Self {target,ticket,diag,size,offer:Vec::new(),caps:None,route:GraphicsFrameChannel::new(size),mapped:None,native:None,
+             decoder:None,active:None,clear:None,progressive:ProgressiveDecoder::new(),progressive_surface:None,
+             coverage:DesktopCoverage::new(size),seen_codecs:0,pending_codecs:0,
++            cache:BTreeMap::new(),cached_bytes:0,
+             #[cfg(test)]
+             fixture_pixels:None,
+             pending:PendingGraphics::default(),z:Decompressor::new(),
+@@ -227,6 +270,7 @@ impl GpuProbe {
+             let dropped=self.active.take().is_some();
+             self.failed=true;
+             self.verified=false;
++            self.clear_cache();
+             self.native.take();
+             self.update_status(|status|{
+                 status.reason=reason as u32; if hr==0 {status.stage=10_000+failure_site;}
+@@ -263,6 +307,9 @@ impl GpuProbe {
+         Ok(handle)
+     }
+     fn reset_generation(&mut self) {
++        // Snapshots are owned by the retiring D3D device. A later reference
++        // to an evicted generation must fall back to the software compositor.
++        self.clear_cache();
+         self.native.take();
+         self.decoder=None;
+         self.mapped=None;
+@@ -335,8 +382,13 @@ impl GpuProbe {
+         }
+         let upload_rect=Rect::from(rect);
+         self.upload(upload_rect,bytes,solid)?;
+-        self.update_status(|s|s.mixed_regions=s.mixed_regions.saturating_add(1));
+         self.coverage.update(upload_rect);
++        self.record_mixed(codec);
++        Ok(())
++    }
++
++    fn record_mixed(&mut self,codec:u32) {
++        self.update_status(|s|s.mixed_regions=s.mixed_regions.saturating_add(1));
+         if let Some(frame)=&mut self.active {
+             frame.changed=true;
+             frame.codec_mask|=codec;
+@@ -344,7 +396,6 @@ impl GpuProbe {
+             self.pending_mixed=true;
+             self.pending_codecs|=codec;
+         }
+-        Ok(())
+     }
+     fn upload(&mut self,rect:Rect,bytes:Option<&[u8]>,solid:u32)->PduResult<()> {
+         let row_bytes=(rect.right-rect.left) as usize*4;
+@@ -374,6 +425,110 @@ impl GpuProbe {
+         Ok(())
+     }
+
++    fn checked_source(&mut self,surface:u16,rect:&ExclusiveRectangle)->PduResult<Rect> {
++        if self.mapped!=Some(surface) || rect.left>=rect.right || rect.top>=rect.bottom ||
++            rect.right>self.size.0 || rect.bottom>self.size.1 {
++            return Err(self.fail(Reason::Surface,0));
++        }
++        let rect=Rect::from(rect);
++        if !self.coverage.covers(rect){return Err(self.fail(Reason::Surface,0));}
++        Ok(rect)
++    }
++
++    fn checked_destinations(&mut self,surface:u16,size:(u16,u16),points:&[Point])->PduResult<Vec<Rect>> {
++        if self.mapped!=Some(surface) || points.is_empty() || points.len()>4096 ||
++            points.len()>MAX_BLIT_BYTES/bitmap_bytes(size) {
++            return Err(self.fail(Reason::Surface,0));
++        }
++        let (width,height)=size;
++        let (desktop_width,desktop_height)=self.size;
++        let to_rect=|p:&Point| {
++            let right=p.x.checked_add(width)?;
++            let bottom=p.y.checked_add(height)?;
++            if right>desktop_width || bottom>desktop_height {return None;}
++            Some(Rect{left:p.x.into(),top:p.y.into(),right:right.into(),bottom:bottom.into()})
++        };
++        points.iter().map(to_rect).collect::<Option<Vec<_>>>()
++            .ok_or_else(||self.fail(Reason::Surface,0))
++    }
++
++    fn snapshot(&mut self,source:Rect)->PduResult<BitmapSnapshot> {
++        let size=source.size();
++        #[cfg(test)]
++        if let Some(desktop)=self.fixture_pixels.as_ref() {
++            let stride=usize::from(self.size.0)*4;
++            let mut pixels=Vec::with_capacity(bitmap_bytes(size));
++            for row in source.top as usize..source.bottom as usize {
++                pixels.extend_from_slice(&desktop[row*stride+source.left as usize*4..row*stride+source.right as usize*4]);
++            }
++            return Ok(BitmapSnapshot{texture:0,size,pixels});
++        }
++        let handle=self.open_native()?;
++        let mut texture=0;
++        let mut observation=Observation::default();
++        let hr=unsafe{sl_gpu_tab_snapshot(handle,&source,&mut texture,&mut observation)};
++        self.observe(observation);
++        let snapshot=BitmapSnapshot{texture,size,#[cfg(test)] pixels:Vec::new()};
++        if hr<0 || texture==0 {return Err(self.fail(Reason::DecodeOrCompose,hr));}
++        Ok(snapshot)
++    }
++
++    fn blit(&mut self,snapshot:&BitmapSnapshot,destinations:&[Rect])->PduResult<()> {
++        for &rect in destinations {
++            #[cfg(test)]
++            if self.fixture_pixels.is_some() {
++                self.upload(rect,Some(&snapshot.pixels),0)?;
++                self.record_blit(rect);
++                continue;
++            }
++            let handle=self.open_native()?;
++            let mut observation=Observation::default();
++            let hr=unsafe{sl_gpu_tab_blit(handle,snapshot.texture,&rect,&mut observation)};
++            self.observe(observation);
++            if hr<0 {return Err(self.fail(Reason::DecodeOrCompose,hr));}
++            self.record_blit(rect);
++        }
++        Ok(())
++    }
++
++    fn record_blit(&mut self,rect:Rect) {
++        self.coverage.update(rect);
++        self.record_mixed(0);
++    }
++
++    fn cache_surface(&mut self,surface:u16,source:&ExclusiveRectangle,slot:u16)->PduResult<()> {
++        let source=self.checked_source(surface,source)?;
++        let bytes=bitmap_bytes(source.size());
++        if slot>=SMALL_CACHE_SLOTS || bytes>SMALL_CACHE_BYTES {
++            return Err(self.fail(Reason::Mixed,0));
++        }
++        self.evict_cache(slot);
++        if bytes>SMALL_CACHE_BYTES-self.cached_bytes {
++            return Err(self.fail(Reason::Mixed,0));
++        }
++        let snapshot=self.snapshot(source)?;
++        self.cache.insert(slot,snapshot);
++        self.cached_bytes+=bytes;
++        Ok(())
++    }
++
++    fn blit_cache(&mut self,surface:u16,slot:u16,points:&[Point])->PduResult<()> {
++        let Some(snapshot)=self.cache.remove(&slot) else{return Err(self.fail(Reason::Mixed,0));};
++        let destinations=self.checked_destinations(surface,snapshot.size,points)?;
++        self.blit(&snapshot,&destinations)?;
++        self.cache.insert(slot,snapshot);
++        Ok(())
++    }
++
++    fn evict_cache(&mut self,slot:u16) {
++        if let Some(snapshot)=self.cache.remove(&slot){self.cached_bytes-=bitmap_bytes(snapshot.size);}
++    }
++
++    fn clear_cache(&mut self) {
++        self.cache.clear();
++        self.cached_bytes=0;
++    }
++
+     fn wire(&mut self,pdu:WireToSurface1Pdu)->PduResult<()> {
+         self.update_status(|s|{s.last_wire_codec=pdu.codec_id as u32;s.last_surface=pdu.surface_id.into();});
+         if pdu.bitmap_data.len()>MAX_BITMAP || self.mapped!=Some(pdu.surface_id) {
+@@ -552,7 +707,7 @@ impl GpuProbe {
+         self.present_if_ready(revealed)
+     }
+
+-    fn command(&mut self,pdu:GfxPdu,replies:&mut Vec<DvcMessage>)->PduResult<()> {
++    fn command(&mut self,pdu:GfxPdu,command_id:u16,replies:&mut Vec<DvcMessage>)->PduResult<()> {
+         if let GfxPdu::CapabilitiesConfirm(confirm)=pdu {
+             let raw=confirm.0;
+             let flags=raw.data.get(..4).and_then(|p|p.try_into().ok()).map(u32::from_le_bytes).unwrap_or(0);
+@@ -612,7 +767,21 @@ impl GpuProbe {
+                 let solid=u32::from_le_bytes([x.fill_pixel.b,x.fill_pixel.g,x.fill_pixel.r,255]);
+                 for rect in &x.rectangles{self.mixed(x.surface_id,rect,None,solid,0)?;}
+             }
+-            _=>return Err(self.fail(Reason::Mixed,0)),
++            GfxPdu::SurfaceToSurface(x)=>{
++                let source=self.checked_source(x.source_surface_id,&x.source_rectangle)?;
++                let destinations=self.checked_destinations(x.destination_surface_id,source.size(),&x.destination_points)?;
++                // Capture once so same-surface overlap never changes the copy source.
++                let snapshot=self.snapshot(source)?;
++                self.blit(&snapshot,&destinations)?;
++            }
++            GfxPdu::SurfaceToCache(x)=>self.cache_surface(x.surface_id,&x.source_rectangle,x.cache_slot)?,
++            GfxPdu::CacheToSurface(x)=>self.blit_cache(x.surface_id,x.cache_slot,&x.destination_points)?,
++            GfxPdu::EvictCacheEntry(x)=>self.evict_cache(x.cache_slot),
++            _=>{
++                let error=self.fail(Reason::Mixed,0);
++                self.update_status(|status|status.stage=0x10000|u32::from(command_id));
++                return Err(error);
++            }
+         }
+         Ok(())
+     }
+@@ -627,8 +796,9 @@ impl GpuProbe {
+         for n in 0.. {
+             if read.is_empty(){break;}
+             if n==256{return Err(self.fail(Reason::Frame,0));}
++            let command_id=if read.len()>=2 {read.peek_u16()} else {0};
+             let pdu=decode_cursor(&mut read).map_err(|_|self.fail(Reason::Frame,0))?;
+-            self.command(pdu,&mut replies)?;
++            self.command(pdu,command_id,&mut replies)?;
+         }
+         self.decoded=data;
+         Ok(replies)
