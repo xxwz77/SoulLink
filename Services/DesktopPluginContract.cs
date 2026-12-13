@@ -25,6 +25,23 @@ public interface IDesktopLobbyTabs : ISoulLinkDesktopPlugin
 /// <summary>启用时将模块的主视图加入桌面侧栏。</summary>
 public interface IDesktopSidebarModule : ISoulLinkDesktopPlugin { }
 
+/// <summary>受信任的桌面模块可按本机绑定启动已配置的子用户会话，不接触凭据。</summary>
+public interface IDesktopLocalSessionModule : ISoulLinkDesktopPlugin
+{
+    void BindLocalSessions(IDesktopLocalSessions host);
+}
+
+public interface IDesktopLocalSessions
+{
+    string ModuleDataDirectory { get; }
+    Task<DesktopLocalSessionTarget[]> GetTargetsAsync(CancellationToken ct);
+    Task<DesktopLocalSessionResult> ConnectAsync(string accountId, string revision, Func<bool> authorized, CancellationToken ct);
+}
+
+public sealed record DesktopLocalSessionTarget(string Id, string Label, string Revision);
+public enum DesktopLocalSessionOutcome { NotStarted, Connected, Unknown }
+public sealed record DesktopLocalSessionResult(DesktopLocalSessionOutcome Outcome, string Message);
+
 /// <summary>签名模块仅能启动自己发布包内的工作进程。管道与登录身份由宿主核验。</summary>
 public interface IDesktopWorkerModule : ISoulLinkDesktopPlugin
 {

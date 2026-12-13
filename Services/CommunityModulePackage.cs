@@ -58,7 +58,7 @@ internal static class CommunityModulePackage
 
     internal static bool IsReservedId(string id) => id is "mojan" or "route-update" or "route-upload" or "game-automation"
         or "primary-session-remote" or "miyoushe" or "hoyolab" or "bgi-trusted-update" or "bgi-anomaly" or "bgi-js-repository" or "bgi-task-edit" or "coop-dogfood"
-        or "experimental" or "freerdp" or "soullink-rdp" or "message-subscriptions" or "qq-bot" or "time-calibration" or "rdp-explorer" or "rdp-file-drop"
+        or "experimental" or "freerdp" or "soullink-rdp" or "message-subscriptions" or "qq-bot" or "time-calibration" or "rdp-explorer" or "rdp-file-drop" or "nexus-bgi-holder"
         or "notify-bark" or "notify-dingtalk" or "notify-discord-bot" or "notify-discord-webhook" or "notify-email"
         or "notify-feishu" or "notify-gotify" or "notify-meow" or "notify-onebot" or "notify-serverchan"
         or "notify-telegram" or "notify-webhook" or "notify-websocket" or "notify-wechat-clawbot"
