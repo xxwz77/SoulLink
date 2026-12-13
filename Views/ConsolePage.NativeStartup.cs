@@ -6,7 +6,6 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
-using System.Windows.Input;
 using System.Windows.Threading;
 using SoulLink.Models;
 using SoulLink.Services;
@@ -37,7 +36,7 @@ public partial class ConsolePage
     private static bool HasStartupGpuPreference(Account account,SoulLinkNativeTarget target)
     {
 #if NATIVE_A3_RETAINED_GPU
-        return A3TabGraphicsDiagnostic.HasSavedGpuPreference(target,account.RdpNativeGraphicsAdapter);
+        return A3TabGraphicsDiagnostic.RequiresSavedGpuAtStartup(target,account.RdpNativeGraphicsAdapter);
 #else
         return false;
 #endif
@@ -58,30 +57,7 @@ public partial class ConsolePage
 #endif
         if(_nativeStartupQueued || _closedForNativeStartup || Dispatcher.HasShutdownStarted)return;
         _nativeStartupQueued=true;
-        var window=MainWindowRef;
-        bool interacted=false;
-        MouseButtonEventHandler mouse=(_,_)=>interacted=true;
-        MouseWheelEventHandler wheel=(_,_)=>interacted=true;
-        KeyEventHandler key=(_,_)=>interacted=true;
-        if(window!=null)
-        {
-            window.AddHandler(Mouse.PreviewMouseDownEvent,mouse,true);
-            window.AddHandler(Mouse.PreviewMouseWheelEvent,wheel,true);
-            window.AddHandler(Keyboard.PreviewKeyDownEvent,key,true);
-        }
-        _=Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(async ()=>
-        {
-            try{await RunNativeStartupFromWindowAsync(() => !interacted);}
-            finally
-            {
-                if(window!=null)
-                {
-                    window.RemoveHandler(Mouse.PreviewMouseDownEvent,mouse);
-                    window.RemoveHandler(Mouse.PreviewMouseWheelEvent,wheel);
-                    window.RemoveHandler(Keyboard.PreviewKeyDownEvent,key);
-                }
-            }
-        }));
+        _=Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(() => _ = RunNativeStartupFromWindowAsync()));
     }
 
     internal void ResumeNativeStartupWithAvailablePresentation()
@@ -89,7 +65,7 @@ public partial class ConsolePage
         if (_nativeStartupQueued) _ = RunNativeStartupFromWindowAsync();
     }
 
-    private async Task RunNativeStartupFromWindowAsync(Func<bool>? maySelectGpu = null)
+    private async Task RunNativeStartupFromWindowAsync()
     {
         if (_nativeStartupWait != null || _closedForNativeStartup || Dispatcher.HasShutdownStarted) return;
         using var wait = new CancellationTokenSource();
@@ -181,29 +157,10 @@ public partial class ConsolePage
             if(!TryReadVerifiedTarget(account,target,true,out _,out _))
                 return _normalDevRdpEnrollment?.NeedsExplicitStartupOptIn(exact.Target)==true
                     ?NativeStartupDecision.NeedsExplicitOptIn:NativeStartupDecision.WaitingForSavedApproval;
-            bool reveal=false;
-            if(HasStartupGpuPreference(account,exact.Target))
-            {
-                if (owner is not { IsVisible: true, WindowState: not WindowState.Minimized } || _isFullScreen)
-                    return NativeStartupDecision.PicturePageBusy;
-                if (!IsVisible && (owner is not MainWindow main || !main.TryShowStartupRdpPage(this)))
-                    return NativeStartupDecision.PicturePageBusy;
-                if (!IsVisible || ActualWidth < 1 || ActualHeight < 1)
-                    return NativeStartupDecision.PicturePageBusy;
-
-                if (!ViewPage.IsVisible || CurrentLayoutMode == ConsoleLayoutMode.Single && !ReferenceEquals(_viewing, row))
-                {
-                    // An automatically selected configuration row is not an active edit.
-                    // The GPU can select its tab once the console is ready, while CPU tabs keep their sessions.
-                    bool anotherGpu = _viewing != null && !ReferenceEquals(_viewing, row) &&
-                        ManualDevTarget(_viewing.Account) is { } other && HasStartupGpuPreference(_viewing.Account, other);
-                    if (ConfigPage.IsKeyboardFocusWithin || anotherGpu ||
-                        _viewing != null && !ReferenceEquals(_viewing, row) && maySelectGpu?.Invoke() != true)
-                        return NativeStartupDecision.PicturePageBusy;
-                    reveal=true;
-                }
-            }
-            await OpenNativeTabAsync(row,automatic:true,startupPrepared:true,revealStartup:reveal);
+            if (HasStartupGpuPreference(account, exact.Target) &&
+                owner is not { IsVisible: true, WindowState: not WindowState.Minimized })
+                return NativeStartupDecision.PicturePageBusy;
+            await OpenNativeTabAsync(row, automatic:true, startupPrepared:true);
             return _nativeTabs.TryGetValue(id,out var opened) && OwnsNativeTab(opened) && opened.Live!=null
                 ?NativeStartupDecision.Submitted:NativeStartupDecision.CouldNotPrepare;
         }

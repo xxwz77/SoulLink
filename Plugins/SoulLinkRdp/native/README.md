@@ -1,5 +1,54 @@
 # SoulLink RDP 软件 GFX 原生补丁
 
+## 1.0.12 按连接唤醒键鼠输入
+
+桌面工作进程分别在位图和 GFX 组件中协商 `sl_native_input_wake_bind_v1` 与 `sl_native_input_wake_signal_v1`。前者只允许拥有会话的线程在首次轮询前调用，后者只接收一次绑定的通知编号。连接释放时销毁注册。通知不携带输入，也不改变登录、屏幕可见性、绘制序号、授权或凭据。读到部分网络数据时保留原 Framed 缓冲区。正在进行的解码、绘制和写操作仍按原顺序执行。
+
+### 重建与测试
+
+- 位图使用 1.0.8 正式位图源码（含 `active_bitmap_batch.rs`，沿用到 1.0.11）。GFX 使用已应用 1.0.11 区域复制和缓存补丁的源码。两份源码都要有完整的 `vendor` 和原来的 `Cargo.lock`。
+- 分别准备干净的临时源码副本。将下面的 `$patches` 设为本目录绝对路径，`$src` 设为对应副本的绝对路径，`$kind` 取 `cpu` 或 `gfx`。`$buildRoot` 为独立构建目录，`$payload` 为待审核的原生组件目录。沿用 Rust 1.94、LLVM-MinGW 和离线 Cargo 缓存。
+- 对两个副本各执行一次。补丁按 LF 应用，源码文件和 Windows 检出后的补丁都要处理换行。已有的独立 A3 测试唤醒组件保留原状。
+
+```powershell
+$utf8 = [Text.UTF8Encoding]::new($false)
+$fields = @('Cargo.toml','src/lib.rs','src/windows_abi.rs','src/active_sustain.rs')
+if ($kind -eq 'cpu') {
+    $fields += 'src/active_output.rs'
+    $dll = 'soullink_official_login.dll'
+    $features = @()
+} elseif ($kind -eq 'gfx') {
+    $fields += 'src/retained_gfx.rs','src/rendered_gfx_probe.rs'
+    $dll = 'soullink_official_login_a3_gpu.dll'
+    $features = @('--features','a3-gpu-tab')
+} else { throw 'Unknown renderer' }
+foreach ($file in $fields) {
+    $path = Join-Path $src $file
+    [IO.File]::WriteAllText($path,[IO.File]::ReadAllText($path).Replace("`r`n","`n"),$utf8)
+}
+$diff = Join-Path $buildRoot "$kind-input-wake.patch"
+$text = [IO.File]::ReadAllText((Join-Path $patches "$kind-input-wake.patch"))
+[IO.File]::WriteAllText($diff,$text.Replace("`r`n","`n"),$utf8)
+Push-Location $src
+try {
+    git -c core.autocrlf=false apply --check $diff
+    if ($LASTEXITCODE) { throw 'Check source baseline' }
+    git -c core.autocrlf=false apply $diff
+    if ($LASTEXITCODE) { throw 'Patch failed' }
+    Copy-Item -LiteralPath (Join-Path $patches 'input_wake.rs') -Destination 'src/input_wake.rs'
+    $env:CARGO_TARGET_DIR = Join-Path $buildRoot "target-$kind"
+    $env:SOULLINK_LOCAL_MF_ADAPTER = 'cpu'
+    cargo build --release --lib --locked --offline --target x86_64-pc-windows-gnullvm @features
+    if ($LASTEXITCODE) { throw 'Build failed' }
+    cargo test --release --lib --tests --locked --offline --target x86_64-pc-windows-gnullvm @features -- --test-threads=1
+    if ($LASTEXITCODE) { throw 'Tests failed' }
+    $output = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-gnullvm/release/soullink_official_login.dll'
+    Copy-Item -LiteralPath $output -Destination (Join-Path $payload $dll)
+} finally { Pop-Location }
+```
+
+将 `SoulLinkRdpPayload` 指向已包含两个新 DLL、原有运行库、A3 测试组件和许可证的目录，使用配套宿主编译插件并检查模块暂存目录。两个新 DLL 均需包含上述两个导出，随同插件一起审核签名。未协商成功时回退到模块设定的短等待。`LOG` 的 `stage=input-ready` 记录本次连接实际协商结果，`wake=True` 表示工作进程已订阅独立唤醒事件。原生离线测试覆盖部分包、同一连接登录证明、重复唤醒合并、旧通知失效、真实软件解码帧和图形缓存。硬件验收沿用下节步骤。
+
 ## 1.0.11 GPU 区域复制和位图缓存
 
 在 1.0.10 的 GFX 源码副本上应用 `gpu-surface-cache.patch`，先将涉及的四个文件统一为 LF。用 `git -c core.autocrlf=false apply --check` 核验后应用，沿用 1.0.10 的构建、测试和组件选择。模块只需更新插件和 GFX 组件，按原流程签名和核验。

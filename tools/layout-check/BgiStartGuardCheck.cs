@@ -5,6 +5,7 @@ public static class BgiStartGuardCheck
  static int fails;static void Check(bool ok,string s){Console.WriteLine((ok?"ok   ":"FAIL ")+s);if(!ok)fails++;}
  public static async Task<int> Main()
  {
+  await VerifyGroupWriteAsync();
   string exe=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"isolated-only","BetterGI.exe");
   var steps=new List<string>();bool allowStop=true,allowClose=true,allowExit=true;
   string via="relay";
@@ -88,5 +89,36 @@ public static class BgiStartGuardCheck
   var noWindow = await BgiTaskPreparer.SendStopHotkeyAsync(2, int.MaxValue, "F12", default, () => true);
   Check(!noWindow.Sent, "没有目标窗口时不回报窗口消息发送成功");
   Console.WriteLine(fails==0?"ALL PASSED":"FAILURES="+fails);return fails;
+ }
+
+ static async Task VerifyGroupWriteAsync()
+ {
+  var path = Path.GetTempFileName();
+  try
+  {
+   File.WriteAllBytes(path, [1]);
+   int attempts = 0;
+   var result = await BgiGroupWrite.PrepareAsync(path, data =>
+   {
+    if (++attempts == 1) File.WriteAllBytes(path, [2]);
+    return [..data, 3];
+   }, () => true, default);
+   Check(result.Status == BgiGroupWrite.Result.Verified && attempts == 2 &&
+    File.ReadAllBytes(path).SequenceEqual(new byte[]{2,3}), "退出时回写配置后基于最新版本重新准备");
+   attempts = 0;
+   result = await BgiGroupWrite.PrepareAsync(path, data =>
+   {
+    File.WriteAllBytes(path, [(byte)++attempts]);
+    return data;
+   }, () => true, default);
+   Check(result.Status == BgiGroupWrite.Result.ChangedBeforeWrite && attempts == 3, "持续冲突有界退出");
+   int guards = 0;
+   result = await BgiGroupWrite.PrepareAsync(path, _ => [9], () => ++guards < 3, default);
+   Check(result.Status == BgiGroupWrite.Result.GuardLost && guards == 3 && File.ReadAllBytes(path)[0] == 3,
+    "车次失效不能重试或覆盖配置");
+   result = await BgiGroupWrite.PrepareAsync(path, _ => null, () => true, default);
+   Check(result.Status == BgiGroupWrite.Result.InvalidGroup, "失效配置组阻止启动");
+  }
+  finally { File.Delete(path); }
  }
 }

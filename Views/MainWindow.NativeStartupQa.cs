@@ -241,7 +241,7 @@ public partial class MainWindow
         await Scenario(new() { GrantOnRestore = 1, GrantA3 = true, Available = false }, async (page, native) =>
         {
             App.Config.Settings.AutoConnectAccountIds.Add("startup-a3");
-            App.Config.Settings.RdpLayoutMode = 1;
+            App.Config.Settings.RdpLayoutMode = (int)ConsoleLayoutMode.Single;
             App.Config.Accounts[0].RdpNativeGraphicsAdapter = "10DE-offline-fixture";
             App.Config.Accounts[1].RdpNativeGraphicsAdapter = "8086-offline-fixture";
             RealWindow().Show();
@@ -252,9 +252,22 @@ public partial class MainWindow
             page.ResumeNativeStartupWithAvailablePresentation();
             await UntilAsync(() => page.ReadVerifiedNativeTabStatus("startup-a2")?.State == NativeTabState.Connected &&
                 page.ReadVerifiedNativeTabStatus("startup-a3")?.State == NativeTabState.Connected, ct);
-            if (!page.IsVisible || native.StartupDials != 2 || native.Dials != 2)
-                throw new InvalidOperationException("Late GPU provider startup did not reveal and start both tabs.");
-            Console.WriteLine("PASS late provider opens the console from the default Overview and submits both GPU startup tabs.");
+            if (page.IsVisible || page.NativeStartupHasSwitchedPageForQa() || native.StartupDials != 2 || native.Dials != 2)
+                throw new InvalidOperationException("Late GPU provider must start both tabs without navigation.");
+            Console.WriteLine("PASS late provider starts both pinned tabs in single view and leaves Overview active.");
+        });
+
+        await Scenario(new() { GrantOnRestore = 1, GrantA3 = true }, async (page, native) =>
+        {
+            App.Config.Settings.AutoConnectAccountIds.Add("startup-a3");
+            App.Config.Settings.RdpLayoutMode = (int)ConsoleLayoutMode.Single;
+            App.Config.Accounts[0].RdpNativeGraphicsAdapter = App.Config.Accounts[1].RdpNativeGraphicsAdapter = "auto";
+            RealWindow().Show();
+            await UntilAsync(() => page.ReadVerifiedNativeTabStatus("startup-a2")?.State == NativeTabState.Connected &&
+                page.ReadVerifiedNativeTabStatus("startup-a3")?.State == NativeTabState.Connected, ct);
+            if (page.IsVisible || page.NativeStartupHasSwitchedPageForQa() || native.StartupDials != 2 || native.Dials != 2)
+                throw new InvalidOperationException("Automatic connections waited for a click or took over the current page.");
+            Console.WriteLine("PASS both automatic adapters connect once without clicking A3 or leaving Overview.");
         });
     }
 

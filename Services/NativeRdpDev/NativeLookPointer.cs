@@ -5,19 +5,22 @@ using System.Windows.Input;
 namespace SoulLink.Services;
 
 // 相对位移由 Raw Input 传输。本地箭头只约束在可见画面内，不改变普通桌面模式的光标设置。
-internal sealed class NativeLookPointer(FrameworkElement surface, Func<int, int, int, int, bool> clip, Action release) : IDisposable
+internal sealed class NativeLookPointer(FrameworkElement surface, CursorClip.Ownership clip, Func<Rect> visibleBounds) : IDisposable
 {
-    private Int32Rect _area;
+    private System.Drawing.Rectangle? _area;
     private bool _disposed;
 
-    internal bool Update(Rect visible)
+    // WPF 在贴边或重排时可能短暂报告 MouseLeave。只有物理坐标越界才立即重新计算并收回光标。
+    internal bool KeepInside(System.Drawing.Point position) =>
+        !_disposed && _area is { } area && (area.Contains(position) || Update(force: true));
+
+    internal bool Update(bool force = false)
     {
         if (_disposed) return false;
-        var area = NativeRdpPictureGeometry.ScreenPixels(surface, visible);
-        if (area.Width <= 1 || area.Height <= 1) return false;
-        if (area == _area) return true;
-        if (!clip(area.X, area.Y, area.Width, area.Height)) return false;
-        bool starting = _area.IsEmpty;
+        var pixels = NativeRdpPictureGeometry.ScreenPixels(surface, visibleBounds());
+        if (pixels.IsEmpty || !clip.Ensure(_area, new(pixels.X, pixels.Y, pixels.Width, pixels.Height),
+            force, out var area)) return false;
+        bool starting = !_area.HasValue;
         _area = area;
         if (starting)
         {
@@ -37,8 +40,8 @@ internal sealed class NativeLookPointer(FrameworkElement surface, Func<int, int,
     {
         if (_disposed) return;
         _disposed = true;
-        if (_area.IsEmpty) return;
-        release();
+        if (_area is not { } area) return;
+        clip.Release(area);
         surface.RemoveHandler(Mouse.QueryCursorEvent, new QueryCursorEventHandler(ShowArrow));
         Mouse.UpdateCursor();
     }

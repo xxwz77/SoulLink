@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Threading;
 using SoulLink.Models;
 using SoulLink.Services;
 using System.Threading;
@@ -3395,7 +3396,8 @@ namespace SoulLink.Controls
         {
             _fullScreenViewportPending = true;
             _fullScreenViewportVersion++;
-            Interlocked.Increment(ref _stretchRefitVersion);
+            _stretchRefit?.Abort();
+            _stretchRefit = null;
             _resizeDebounceCts?.Cancel();
             _resizeDebounceCts?.Dispose();
             _resizeDebounceCts = null;
@@ -3952,9 +3954,7 @@ namespace SoulLink.Controls
                   + " 远端=" + remoteW + "x" + remoteH + " · " + input.Mapper.Describe());
         }
 
-        // ★ 一次性防抖：用「版本号 + Dispatcher.BeginInvoke」实现，
-        //   不再新建 DispatcherTimer（AGENTS.md 性能约束）。
-        private long _stretchRefitVersion;
+        private DispatcherOperation? _stretchRefit;
         // Windows selects SmartSizing before Connect. Keep resize handlers on that
         // same choice until the saved preference is applied to a new connection.
         private int _windowsConnectionScaleMode;
@@ -3966,43 +3966,18 @@ namespace SoulLink.Controls
         /// 只重新应用 SmartSizing，**不调用 UpdateSessionDisplaySettings**：
         /// 用户明确要求「不改远端分辨率，只有本地显示缩放」。
         ///
-        /// ★★ 3.2.7：防抖从 200ms 降到 16ms（约一帧）★★
-        ///   用户实测「隐藏顶栏很慢」：
-        ///     日志显示 WPF 布局本身只要 6~9ms，
-        ///     真正的延迟来自这里 —— 每次尺寸变化都要**干等 200ms**
-        ///     才重新铺满，肉眼看就是"点下去过一会儿才动"。
-        ///   200ms 原本是为了拖动窗口时合并多次 SizeChanged。
-        ///   但顶栏显隐、全屏切换这类**单次、明确**的尺寸变化，
-        ///   等 200ms 纯属浪费。改成约一帧后：
-        ///     · 拖动窗口仍能合并（16ms 内多次 SizeChanged 只跑最后一次）
-        ///     · 顶栏显隐立刻生效
-        ///
-        /// ★ 实现改为 Dispatcher.BeginInvoke(Background)：每次尺寸变化都把版本号 +1，
-        ///   只让「最新版本」在下一拍执行。语义等价于 16ms 防抖（拖动窗口的
-        ///   连续 SizeChanged 只跑最后一次），但不再挂定时器。
+        /// 多次 SizeChanged 共用一个后台优先级的 UI 回调，执行时读取视口的实际尺寸。
         /// </summary>
         private void ScheduleStretchRefit()
         {
-            try
-            {
-                if (_disposed || _fullScreenViewportPending) return;
-                // 只有 拉伸(1) / 原大小(2) 之外不处理；跟随窗口(0) 走分辨率协商。
-                int mode = _windowsConnectionScaleMode;
-                if (mode != 1 && mode != 3) return;
+            if (_disposed || _fullScreenViewportPending || _windowsConnectionScaleMode is not (1 or 3)
+                || Dispatcher.HasShutdownStarted || _stretchRefit?.Status == DispatcherOperationStatus.Pending) return;
 
-                long myVersion = System.Threading.Interlocked.Increment(ref _stretchRefitVersion);
-                try
-                {
-                    if (Dispatcher.HasShutdownStarted) return;
-                    Dispatcher.BeginInvoke(new Action(() =>
-                    {
-                        if (System.Threading.Interlocked.Read(ref _stretchRefitVersion) != myVersion) return;
-                        try { ApplyStretchRefit(); } catch { }
-                    }), System.Windows.Threading.DispatcherPriority.Background);
-                }
-                catch { }
-            }
-            catch { }
+            _stretchRefit = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                _stretchRefit = null;
+                if (!_fullScreenViewportPending) ApplyStretchRefit();
+            }));
         }
 
         /// <summary>把控件重新按当前宿主尺寸铺满（不改远端分辨率）。</summary>
@@ -4131,6 +4106,8 @@ namespace SoulLink.Controls
         {
             if (_disposed) return;
             _disposed = true;
+            _stretchRefit?.Abort();
+            _stretchRefit = null;
             _localReconnect?.Cancel();
             DisconnectFreeRdp();
             DetachExperimentalRdp();

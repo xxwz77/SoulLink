@@ -32,7 +32,7 @@ namespace SoulLink.Services
     ///   Feed 由 ProcessChunk 在调用线程调用，只做正则 + 内存状态机 + 入队；
     ///   启动重建（EnsureBootedAsync）读取 DB open 行灌内存窗口，异步执行。
     /// </summary>
-    public static class RunRecordCollector
+    public static partial class RunRecordCollector
     {
         // ── 常量 ──────────────────────────────────────────────────────
         private const char KeySep = '\u001f';
@@ -174,30 +174,6 @@ namespace SoulLink.Services
         private static readonly Regex RxRoundMultiWorld = new(
             @"\[多世界\]\s*第\s*(?<idx>\d+)/(?<total>\d+)\s*轮[，,]\s*房主\s*[:：]\s*""(?<host>[^""]*)""", RegexOptions.Compiled);
 
-        // ── 狗粮收益锚点（2026-11-26）────────────────────────────────────
-        //   ★ 用户要求「别人配置组名字可能跟我不一样，按日志格式来」→ 纯按格式匹配，
-        //     **绝不写死组名**；归属交给「当前打开的 run」（AccumPick 同一套机制）。
-        //
-        //   实测 BGI + AAA 脚本的固定输出：
-        //     `分解可获得经验: 61740`
-        //     `思收益：经验 未识别，摩拉 19400`   （前缀是脚本作者名，会变）
-        //
-        //   ★ 为什么取「最后一次」而不是累加：狗粮类组开跑时会先清空背包分解一次
-        //     （实测 04:00 分解出 35 万经验 —— 那是背包容量不是本轮收益），
-        //     真正的本轮收益在结束前最后那次分解（实测 04:37 的 61740）。
-        //     7 天实测数据全部符合此规律。
-        //   ★ 实测同一天日志里有**两套格式**，不同脚本各用一种，必须都认：
-        //     · 狗粮批发类（AAA-Artifacts-Bulk）：
-        //         狗粮路线获取狗粮经验: 61740 / 狗粮路线获取摩拉: 21786
-        //         （同时也输出 分解可获得经验: 61740，数值相同、冗余）
-        //     · 联机狗粮类：
-        //         分解可获得经验: 86940 / 思收益：经验 未识别，摩拉 19400
-        //   只认其中一种会导致另一组的摩拉恒为 0（2026-11-26 用户实测踩到）。
-        private static readonly Regex RxDogfoodExp = new(
-            @"(?:分解可获得经验|狗粮路线获取狗粮经验)\s*[:：]\s*(?<v>\d+)", RegexOptions.Compiled);
-        private static readonly Regex RxDogfoodMora = new(
-            @"(?:狗粮路线获取摩拉|收益[：:]\s*经验\s*\S+\s*[，,]\s*摩拉)\s*[:：]?\s*(?<v>\d+)", RegexOptions.Compiled);
-
         // 错误头：[HH:mm:ss.fff] [ERR] ... <logger/category>
         private static readonly Regex RxErrHeader = new(
             @"^\[\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?\]\s*\[ERR\]", RegexOptions.Compiled);
@@ -250,12 +226,13 @@ namespace SoulLink.Services
             /// <summary>本 run 内已见过的最大轮序号（收尾时作为 round_count）。</summary>
             public int RoundSeen;
             public long RoundStartedAtMs;
-            // ── 狗粮收益（2026-11-26）────────────────────────────────────
-            //   取「最后一次」而非累加：开跑前清空背包那次分解不是本轮收益。
-            /// <summary>狗粮经验（分解可获得经验，后写覆盖前写 = 取最后一次）。</summary>
+            /// <summary>经验优先取脚本结算，其次取最近一次分解预估。</summary>
             public long DogfoodExp;
-            /// <summary>狗粮摩拉（收益行，后写覆盖前写）。</summary>
+            public bool DogfoodExpSettled;
+            /// <summary>最近一次脚本结算的摩拉。</summary>
             public long DogfoodMora;
+            public bool DogfoodMoraSettled;
+            public bool DogfoodFullyObserved;
         }
 
         /// <summary>当前打开的路线/脚本窗口（嵌套：route 挂在 script 下）。</summary>
@@ -1187,18 +1164,10 @@ namespace SoulLink.Services
                 if (n > 0)
                     events.Add(new Ev { Pos = lineStart + plan.Index, Apply = () => SetPlannedRoutes(user, n, srcFile) });
             }
-            // ── 狗粮收益锚点（2026-11-26）────────────────────────────────────
-            //   纯按日志格式匹配、不认组名。同一次运行内出现多次时
-            //   AccumDogfoodGain 用「后写覆盖」实现取最后一次（= 本轮真实收益）。
-            for (Match m = RxDogfoodExp.Match(line); m.Success; m = m.NextMatch())
+            foreach (var gain in BgiLogParser.ReadDogfoodGains(line))
             {
-                if (!long.TryParse(m.Groups["v"].Value, out long dfExp)) continue;
-                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => AccumDogfoodGain(user, dfExp, 0, srcFile) });
-            }
-            for (Match m = RxDogfoodMora.Match(line); m.Success; m = m.NextMatch())
-            {
-                if (!long.TryParse(m.Groups["v"].Value, out long dfMora)) continue;
-                events.Add(new Ev { Pos = lineStart + m.Index, Apply = () => AccumDogfoodGain(user, 0, dfMora, srcFile) });
+                AddTag("dogfood_gain");
+                events.Add(new Ev { Pos = lineStart + gain.Position, Apply = () => AccumDogfoodGain(user, gain, srcFile) });
             }
 
             // ── 轮次锚点（2026-11-26）────────────────────────────────────────
@@ -1646,6 +1615,7 @@ namespace SoulLink.Services
                 SrcFileStart = BaseName(srcFile),
                 LiveSourcePath = srcFile,
                 LastEventMs = startMs,
+                DogfoodFullyObserved = true,
             };
             OpenRuns[user] = run;
 
@@ -1814,6 +1784,9 @@ namespace SoulLink.Services
                 RoundCount = run.RoundSeen,
                 DogfoodExp = run.DogfoodExp,
                 DogfoodMora = run.DogfoodMora,
+                DogfoodExpSettled = run.DogfoodExpSettled,
+                DogfoodMoraSettled = run.DogfoodMoraSettled,
+                DogfoodFullyObserved = run.DogfoodFullyObserved,
                 LiveAccount = BackfillMode.Value ? "" : run.Account,
                 GroupName = run.Group,
                 EndDay = DayOf(end),
@@ -2275,20 +2248,20 @@ namespace SoulLink.Services
             run.DirtyRun = true;
         }
 
-        /// <summary>
-        /// ★ 狗粮收益（2026-11-26）：`分解可获得经验: N` / `X收益：经验 …，摩拉 N`。
-        /// ★ 用户明确：只记**第二次**（=最后一次）的收益 —— 第一次是开跑前清空背包，
-        ///   分解出来的是背包容量不是本轮收益（实测 35 万 vs 6 万）。
-        ///   实现上就是「后写覆盖前写」，天然取最后一次，不需要判断次数。
-        /// ★ 不写死组名：哪个组在跑就记到哪个组（用户：别人组名可能不一样）。
-        /// </summary>
-        private static void AccumDogfoodGain(string user, long exp, long mora, string srcFile)
+        private static void AccumDogfoodGain(string user, BgiLogParser.DogfoodGain gain, string srcFile)
         {
             if (!OpenRuns.TryGetValue(user, out var run) || run == null) return;
-            // 跨文件串扰保护：历史文件的收益不能记到今天的 run 上。
-            if (!IsSameDayAsOpenRun(run, srcFile)) return;
-            if (exp > 0) run.DogfoodExp = exp;      // 覆盖 = 取最后一次
-            if (mora > 0) run.DogfoodMora = mora;   // 覆盖 = 取最后一次
+            if (!MatchesEvidenceSource(run, srcFile)) return;
+            if (gain.Exp is long exp && (gain.Settled || !run.DogfoodExpSettled))
+            {
+                run.DogfoodExp = exp;
+                run.DogfoodExpSettled = gain.Settled;
+            }
+            if (gain.Mora is long mora)
+            {
+                run.DogfoodMora = mora;
+                run.DogfoodMoraSettled = gain.Settled;
+            }
             run.DirtyRun = true;
         }
 

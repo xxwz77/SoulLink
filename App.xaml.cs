@@ -254,8 +254,10 @@ namespace SoulLink
 
             DispatcherUnhandledException += (_, args) =>
             {
+                bool quotaError = UiMessageQuotaDiagnostics.TryLog(args.Exception);
                 AppendErrorLog("UI", args.Exception);
-                LogBus.Error("未处理异常：" + args.Exception.Message, args.Exception.StackTrace ?? "");
+                if (!quotaError)
+                    LogBus.Error("未处理异常：" + args.Exception.Message, args.Exception.StackTrace ?? "");
                 args.Handled = true;
             };
 

@@ -97,7 +97,7 @@ internal sealed partial class CoopWaitRoomControl
 
     private void UpdateRideHistorySubscription()
     {
-        bool track = _activity != null && _sections.SelectedIndex == RidesPage && _rideTabs.SelectedIndex == 0;
+        bool track = _activity != null && !_showPots && _sections.SelectedIndex == RidesPage && _rideTabs.SelectedIndex == 0;
         if (track == _trackingRideHistory) return;
         _trackingRideHistory = track;
         if (track)

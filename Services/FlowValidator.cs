@@ -74,6 +74,10 @@ namespace SoulLink.Services
                     r.Issues.Add(new Issue { Node=n,Message="条件「"+n.Title+"」后面还没有连接动作" });
                 var def = FlowNodeCatalog.Get(n.Type);
                 if (def == null) { Error(n,"未知模块："+n.Type); continue; }
+                if (n.ModuleAction is { } binding && (n.Kind != FlowNodeKind.Action ||
+                    !FlowNodeCatalog.ValidModuleActionId(binding.ModuleId) ||
+                    !FlowNodeCatalog.ValidModuleActionId(binding.ActionId)))
+                    Error(n, "桌面模块动作绑定无效，请从动作列表重新添加。");
                 foreach (var p in def.Params)
                 {
                     if (p.Kind == FlowParamKind.NotificationChannels)

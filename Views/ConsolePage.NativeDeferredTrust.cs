@@ -100,6 +100,14 @@ public partial class ConsolePage
         var saved=row.Account.RdpNativeGraphicsAdapter;
         if (_nativeRdpModule is ISoulLinkRdpDevicePolicy policy && IsNativeGpuAccount(row.Account))
             saved=policy.ResolveDevice(saved);
+#if NATIVE_A3_RETAINED_GPU
+        // A hidden automatic tab has no presentation surface. Keep pinned devices and user preferences intact.
+        if (saved == A3TabGraphicsDiagnostic.AutomaticDevice &&
+            _nativeTabs.TryGetValue(target.AccountId, out var tab) && tab.BackgroundStartup && !tab.Surface.IsVisible &&
+            _nativeRdpModule is ISoulLinkRdpGraphicsPolicy graphics &&
+            graphics.NextRenderer(RdpRenderer.Gpu, RdpRenderer.Gpu) == RdpRenderer.CpuGfx)
+            saved = A3TabGraphicsDiagnostic.SoftwareDevice;
+#endif
         return (saved,row.Account.RdpNativeGraphicsCodec);
     });
 

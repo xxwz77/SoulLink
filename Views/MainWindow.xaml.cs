@@ -649,21 +649,6 @@ namespace SoulLink.Views
 
         private bool _startupPageApplied;
 
-        internal bool TryShowStartupRdpPage(ConsolePage page)
-        {
-            if (App.IsNativeStartupQaFixture && ReferenceEquals(_offlineStartupConsole, page) &&
-                IsVisible && WindowState != WindowState.Minimized)
-            {
-                page.Visibility = Visibility.Visible;
-                return page.IsVisible;
-            }
-            if (!ReferenceEquals(ConsoleView,page) || !IsVisible || WindowState==WindowState.Minimized)
-                return false;
-            if (_activePage=="console") return true;
-            if (_startupPageApplied || _activePage!="overview") return false;
-            SetActivePage("console");
-            return _activePage=="console";
-        }
 
         /// <summary>标题栏副标题显示版本号（从程序集读取，升版本后自动跟随）。</summary>
         private void ShowVersion()

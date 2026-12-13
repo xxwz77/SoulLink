@@ -173,7 +173,8 @@ public static partial class WebServer
         foreach (var node in flow.Nodes)
         {
             if (node == null || FlowNodeCatalog.Get(node.Type) == null ||
-                node.Type is FlowNodeType.ActJoinRoom or FlowNodeType.ActSendQqScreenshot or FlowNodeType.ActSendThirdPartyNotification ||
+                node.Type is FlowNodeType.ActJoinRoom or FlowNodeType.ActSendQqScreenshot or FlowNodeType.ActSendThirdPartyNotification
+                    or FlowNodeType.ActModuleAction ||
                 node.Params?.Keys.Any(key => key.Equals("accountId", StringComparison.OrdinalIgnoreCase) ||
                     key.Equals("account", StringComparison.OrdinalIgnoreCase) || key.Equals("sessionId", StringComparison.OrdinalIgnoreCase)) == true)
                 return false;

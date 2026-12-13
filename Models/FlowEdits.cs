@@ -189,8 +189,10 @@ internal static class FlowEdits
 
     private static void KeepCurrentNodes(AutomationFlow result, AutomationFlow live, bool forceCopy)
     {
-        var current = result.Nodes.ToDictionary(n => n.Id, n => n.Type, StringComparer.OrdinalIgnoreCase);
-        var retained = live.Nodes.Where(node => current.TryGetValue(node.Id, out var type) && node.Type == type)
+        var current = result.Nodes.ToDictionary(n => n.Id, StringComparer.OrdinalIgnoreCase);
+        var retained = live.Nodes.Where(node => current.TryGetValue(node.Id, out var next) &&
+                node.Type == next.Type && (node.ModuleAction is not { } binding ||
+                    next.ModuleAction == binding && node.Get("user") == next.Get("user")))
             .Select(node => node.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (!forceCopy && retained.Count == live.Nodes.Count) return;
 

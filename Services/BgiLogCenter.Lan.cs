@@ -111,6 +111,8 @@ public static partial class BgiLogCenter
         int days = Math.Clamp(App.Config?.Settings?.BgiBackfillDays ?? 7, 1, 60);
         var sourceToday = DateTimeOffset.UtcNow.ToOffset(latest.UtcOffset).Date;
         var cutoff = sourceToday.AddDays(-(days - 1));
+        QueueDogfoodRepair(entry, snapshot.Files.Where(file => file.Day >= cutoff)
+            .Select(file => new DogfoodRepairFile(file.Path, file.UtcOffset, file.Length)));
         foreach (var file in snapshot.Files)
         {
             if (file.Day < cutoff || string.Equals(file.Path, latest.Path, StringComparison.OrdinalIgnoreCase)) continue;

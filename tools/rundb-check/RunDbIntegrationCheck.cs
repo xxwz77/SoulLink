@@ -106,6 +106,7 @@ public static class RunDbIntegrationCheck
             if (mode == "archive-routes") return ArchiveRoutes();
             if (mode == "db-lifecycle") return DbLifecycle();
             if (mode == "coop-gains") return CoopGains();
+            if (mode == "dogfood-settlement") return DogfoodSettlement(args[1]);
             if (mode == "data-center-load") return DataCenterLoad.RunAsync(args.Length > 1 ? int.Parse(args[1]) : 960).GetAwaiter().GetResult();
             if (mode == "log-hotspot") return DataCenterLoad.RunLogHotspotAsync(int.Parse(args[1])).GetAwaiter().GetResult();
             if (mode == "picked-items") return PickedItemsBenchmark.RunAsync().GetAwaiter().GetResult();
@@ -759,6 +760,128 @@ public static class RunDbIntegrationCheck
         {
             RunRecordStore.ShutdownAsync().GetAwaiter().GetResult();
             Directory.Delete(root.FullName, recursive: true);
+        }
+    }
+
+    static int DogfoodSettlement(string fixtureDirectory)
+    {
+        string root = Directory.CreateDirectory(fixtureDirectory).FullName;
+        Environment.SetEnvironmentVariable("SOULLINK_DATA_DIR", root);
+        Environment.SetEnvironmentVariable("SOULLINK_CONFIG", Path.Combine(root, "config.json"));
+        const string account = "dogfood-settlement-fixture";
+        UseConfig(account, 7);
+        var cfg = App.Config;
+        cfg.Settings.BgiPaths[account] = Path.Combine(root, "BetterGI.exe");
+        cfg.Settings.BgiPinnedUsers.Add(account);
+        var day = DateTime.Today;
+        string source = $"better-genshin-impact{day:yyyyMMdd}.log";
+        string file = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "log")).FullName, source);
+
+        long At(int minutes) => new DateTimeOffset(day.AddHours(4).AddMinutes(minutes)).ToUnixTimeMilliseconds();
+        string Id(string group, int minute) => RunRecordStore.MakeRunId(account, group, At(minute));
+        RunRecord Run(string group, int minute) => RunRecordStore.FindRunAsync(Id(group, minute)).GetAwaiter().GetResult();
+        void Flush() => RunRecordStore.FlushAsync().GetAwaiter().GetResult();
+
+        const string live = """
+            [04:00:00] [INF] 配置组 "独立配置一" 加载完成，共1个脚本，开始执行
+            [04:01:00] [INF] 分解可获得经验: 70000
+            [04:02:00] [INF] 分解可获得经验: 160000
+            [04:03:00] [INF] 某脚本收益：经验 90000，摩拉 19000
+            [04:03:00] [INF] JS 通知关闭，消息被拦截: 某脚本收益：经验 90000，摩拉 19000
+            [04:04:00] [INF] 分解可获得经验: 170000
+            [04:05:00] [INF] 配置组 "独立配置一" 执行结束
+            [04:06:00] [INF] 某脚本收益：经验 999，摩拉 999
+            [04:10:00] [INF] 配置组 "独立配置二" 加载完成，共1个脚本，开始执行
+            [04:11:00] [INF] 狗粮路线获取狗粮经验: 1000
+            [04:12:00] [INF] 狗粮路线获取摩拉: 100
+            [04:13:00] [INF] 某脚本收益：经验 0，摩拉 0
+            [04:14:00] [INF] 分解可获得经验: 170000
+            [04:15:00] [INF] 配置组 "独立配置二" 执行结束
+            [04:20:00] [INF] 配置组 "独立配置三" 加载完成，共1个脚本，开始执行
+            [04:21:00] [INF] 分解可获得经验: 100
+            [04:22:00] [INF] 分解可获得经验: 250
+            [04:23:00] [INF] 某脚本收益：经验 未识别，摩拉 15
+            [04:25:00] [INF] 配置组 "独立配置三" 执行结束
+            """;
+        const string archived = """
+            [04:30:00] [INF] 配置组 "历史配置" 加载完成，共1个脚本，开始执行
+            [04:31:00] [INF] 分解可获得经验: 1700
+            [04:32:00] [INF] 某脚本收益：经验 800，摩拉 6
+            [04:33:00] [INF] 某脚本收益：经验 800，摩拉 6
+            [04:35:00] [INF] 配置组 "历史配置" 执行结束
+            [04:40:00] [INF] 配置组 "历史配置" 加载完成，共1个脚本，开始执行
+            [04:41:00] [INF] 某脚本收益：经验 0，摩拉 0
+            [04:45:00] [INF] 配置组 "历史配置" 执行结束
+            [04:50:00] [INF] 配置组 "历史配置" 加载完成，共1个脚本，开始执行
+            [04:51:00] [INF] 某脚本收益：经验 17，摩拉 2
+            """;
+
+        void SeedLegacy(string owner, int start, int end) => RunRecordStore.AddRun(new()
+        {
+            RunId = RunRecordStore.MakeRunId(owner, "历史配置", At(start)), Account = owner, GroupName = "历史配置",
+            StartAtMs = At(start), EndAtMs = At(end), State = "Finished", SrcFileStart = source, SrcFileEnd = source,
+            DogfoodExp = 1700, DogfoodMora = 3, Picks = 4, Detail = "历史属性",
+        });
+
+        try
+        {
+            RunRecordCollector.Feed(account, live + "\n", file);
+            Flush();
+            Check(Run("独立配置一", 0) is { DogfoodExp: 90000, DogfoodMora: 19000 },
+                "script settlement has priority over inventory estimates and repeated notification");
+            Check(Run("独立配置二", 10) is { DogfoodExp: 0, DogfoodMora: 0, ArtifactExp: 0, Exp: > 0 },
+                "verified zero clears every reward consumer's previous amount");
+            Check(Run("独立配置三", 20) is { DogfoodExp: 250, DogfoodMora: 15 },
+                "unrecognized experience preserves the legacy inventory estimate");
+
+            SeedLegacy(account, 30, 35);
+            SeedLegacy(account, 40, 45);
+            SeedLegacy(account, 50, 55);
+            SeedLegacy(account, 56, 58);
+            SeedLegacy("other-dogfood-account", 30, 35);
+            Flush();
+            File.WriteAllText(file, archived + "\n");
+            using (var input = File.OpenRead(file))
+            {
+                var checkpoint = new RunRecordStore.IngestCheckpoint(BgiLogFileIdentity.Read(input),
+                    BgiLogFileIdentity.Fingerprint(input, input.Length), input.Length, input.Length,
+                    File.GetLastWriteTime(file).Ticks);
+                Check(RunRecordStore.CommitIngestAsync(cfg.Accounts[0].Id, file, checkpoint,
+                    RunRecordStore.CaptureIngest(() => { })).GetAwaiter().GetResult(), "legacy ingest checkpoint accepted");
+            }
+            BgiLogCenter.Tick(cfg.Accounts);
+            Check(SpinWait.SpinUntil(() => Run("历史配置", 30)?.DogfoodExp == 800, TimeSpan.FromSeconds(5)),
+                "normal data-center tick repairs an already-ingested source without reimport");
+            Check(Run("历史配置", 30) is { DogfoodExp: 800, DogfoodMora: 6, Picks: 4, Detail: "历史属性" } &&
+                Run("历史配置", 40) is { DogfoodExp: 0, DogfoodMora: 0, Picks: 4, Detail: "历史属性" },
+                "repair preserves other projections and accepts settled zero");
+            Check(Run("历史配置", 50) is { DogfoodExp: 1700, DogfoodMora: 3 } &&
+                RunRecordStore.FindRunAsync(RunRecordStore.MakeRunId("other-dogfood-account", "历史配置", At(30)))
+                    .GetAwaiter().GetResult() is { DogfoodExp: 1700, DogfoodMora: 3 },
+                "archive repair requires the same account and observed run boundaries");
+            Check(RunRecordStore.ReadIngestCheckpoint(cfg.Accounts[0].Id, file)?.Offset == new FileInfo(file).Length,
+                "archive repair leaves live ingest checkpoint untouched");
+
+            using (RunRecordCollector.EnterBackfillMode())
+            {
+                RunRecordCollector.Feed(account, live + "\n", file);
+                RunRecordCollector.Feed(account, archived + "\n" + """
+                    [04:56:00] [INF] 配置组 "历史配置" 加载完成，共1个脚本，开始执行
+                    [04:57:00] [INF] 某脚本收益：经验 333，摩拉 9
+                    [04:58:00] [INF] 配置组 "历史配置" 执行结束
+                    """ + "\n", file);
+            }
+            Flush();
+            Check(Run("独立配置一", 0) is { DogfoodExp: 90000, DogfoodMora: 19000 } &&
+                Run("历史配置", 30) is { DogfoodExp: 800, DogfoodMora: 6, Picks: 4, Detail: "历史属性" } &&
+                Run("历史配置", 56) is { DogfoodExp: 333, DogfoodMora: 9, Picks: 4, Detail: "历史属性" },
+                "full replay repairs unresolved purchases and preserves verified rewards and run metadata");
+            return fails == 0 ? 0 : 1;
+        }
+        finally
+        {
+            BgiLogCenter.Clear();
+            RunRecordStore.ShutdownAsync().GetAwaiter().GetResult();
         }
     }
 

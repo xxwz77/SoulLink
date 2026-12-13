@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.ComponentModel;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -70,7 +71,16 @@ internal static class BitmapPresentationCheck
                 TestCpuGfx();
                 TestNativeGpuSelection();
                 TestNativeGpuFaultIsolation();
-                foreach (bool leased in new[] { false, true }) TestPresentation(leased);
+                foreach (bool leased in new[] { false, true })
+                {
+                    TestPresentation(leased);
+                    TestBlockedWpfPaint(leased);
+                }
+                TestRetireDuringImageSourceChange();
+                TestCompositorBusy();
+                TestCpuTransportRetirement();
+                TestManualInputQueue();
+                TestBlockedCanvasUpdate();
                 CheckFallback();
                 TestMappedSlots();
                 TestMappedWire();
@@ -641,11 +651,316 @@ internal static class BitmapPresentationCheck
         Console.WriteLine("PASS: failed lease blit retries without overwriting a different pending raster");
     }
 
+    private static void TestBlockedWpfPaint(bool leased)
+    {
+        using var writing = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var block = true;
+        int commits = 0;
+        void Blit(WriteableBitmap bitmap, Int32Rect rectangle, byte[] bytes, int stride, int offset)
+        {
+            if (block)
+            {
+                block = false;
+                writing.Set();
+                Check(release.Wait(TimeSpan.FromSeconds(3)), "frame receive waited on the WPF blit");
+                Check(bytes.AsSpan(offset).IndexOfAnyExcept((byte)21) < 0, "in-flight pixels were overwritten");
+            }
+            bitmap.WritePixels(rectangle, bytes, stride, offset);
+        }
+
+        var image = new Image();
+        using var presenter = new WpfFramePresenter(image, (bitmap, rectangle, bytes, stride) => Blit(bitmap, rectangle, bytes, stride, 0),
+            visualCommit: (_, _, _, _, _) => commits++, writeLeasedPixels: Blit);
+        var owner = new object();
+        var scope = presenter.BindPresentation(owner, 1);
+        using var canvas = new NativeTabPresentation(image, _ => { }, () => presenter.VisibleRevision(scope) ?? 0,
+            () => presenter.NativeCommits, () => presenter.HasPendingPaint(scope));
+        canvas.SetViewportVisible(true);
+        var attempt = new EnduranceAttempt(EnduranceSlot.A2, Guid.NewGuid());
+        using var pool = new DevSustainFrameBuffers(Stride * Height + NativeHeader);
+        void Receive(long revision, byte value)
+        {
+            Check(canvas.PlanPoll().Visible, "visible canvas did not request a destination");
+            var lease = pool.Rent(null, DevCopyMode.Normal) ?? throw new InvalidOperationException("raster pool exhausted");
+            lease.Data.AsSpan(NativeHeader).Fill(value);
+            using var frame = new EnduranceFrame(attempt, revision, Width, Height, lease, NativeHeader, DevCopyMode.Normal, null);
+            canvas.Accept(new EndurancePoll(attempt, EndurancePollKind.NewFrame, frame, NamedLogin: true), candidate =>
+            {
+                Check(leased ? presenter.PostLeased(scope, candidate) :
+                    presenter.PostCompleted(scope, revision, Width, Height, Stride, candidate.Packet[NativeHeader..]),
+                    "presenter rejected the latest complete snapshot");
+                return true;
+            });
+        }
+
+        Receive(1, 21);
+        var worker = Task.Run(() =>
+        {
+            try
+            {
+                Check(writing.Wait(TimeSpan.FromSeconds(3)), "WPF did not start the blit");
+                for (int revision = 2; revision < 10; revision++) Receive(revision, (byte)(revision + 20));
+                Check(presenter.VisibleRevision(scope) == null && presenter.HasPendingPaint(scope),
+                    "an enqueued revision counted as presented");
+                canvas.Dispose();
+                Check(presenter.EndPresentation(scope) && presenter.ReadManualPresented(scope) == null,
+                    "presenter did not retire during a blocked blit");
+                using var first = pool.Rent(null, DevCopyMode.Normal);
+                using var second = pool.Rent(null, DevCopyMode.Normal);
+                using var third = pool.Rent(null, DevCopyMode.Normal);
+                Check(first != null && second != null && (third == null) == leased,
+                    "retirement released an in-flight lease or kept a queued lease");
+            }
+            finally { release.Set(); }
+        });
+        Drain(presenter)();
+        worker.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+        Check(image.Source == null && commits == 0 && !presenter.IsCurrent(scope), "retired paint was published");
+        using var a = pool.Rent(null, DevCopyMode.Normal);
+        using var b = pool.Rent(null, DevCopyMode.Normal);
+        using var c = pool.Rent(null, DevCopyMode.Normal);
+        Check(a != null && b != null && c != null, "dispatcher did not release the remaining lease");
+
+        var replacement = presenter.BindPresentation(owner, 2);
+        var pixels = new byte[Stride * Height];
+        pixels.AsSpan().Fill(120);
+        Check(presenter.PostCompleted(replacement, 1, Width, Height, Stride, pixels), "new share rejected its first frame");
+        Drain(presenter)();
+        ((BitmapSource)image.Source).CopyPixels(pixels, Stride, 0);
+        Check(commits == 1 && presenter.ReadManualPresented(replacement)?.Painted == 1 &&
+            pixels.AsSpan().IndexOfAnyExcept((byte)120) < 0, "old paint leaked into the replacement share");
+        Console.WriteLine($"PASS: blocked WPF {(leased ? "lease" : "stage")} allows polling, queuing and retirement");
+    }
+
+    // Simulate the quiet desktop case: input arrives just after a read begins.
+    // The real controller and sustained session run on one owner, without live input.
+    private sealed class QuietDesktop : IDevSustainOwnedNative, IExactNativeManualInput
+    {
+        internal Action OnRead;
+        internal uint Wait;
+        internal readonly List<NativeManualAction> Sent = [];
+        internal readonly List<double> QueueMs = [];
+        private long _begin;
+        public bool SupportsVerifiedManualInput => true;
+        public NativeManualScope? ReadManualScope(long presenterEpoch, ulong painted) => null;
+        public DevSustainReply Poll(byte[] output, ulong afterSequence, uint waitMs)
+        {
+            Wait = waitMs;
+            _begin = Stopwatch.GetTimestamp();
+            OnRead();
+            Thread.Sleep((int)waitMs);
+            return new() { Stop = 2, Transport = 1, ShareEpoch = 1, Share = 1 };
+        }
+        public uint WriteManualInput(in NativeManualRequest input)
+        {
+            var action = (NativeManualAction)input.Action;
+            if (action == NativeManualAction.KeyDown) QueueMs.Add(Stopwatch.GetElapsedTime(_begin).TotalMilliseconds);
+            Sent.Add(action);
+            return 0;
+        }
+        public void Dispose() { }
+    }
+
+    private static void TestManualInputQueue()
+    {
+        foreach (int timeout in new[] { 0, 19, 20, 101 })
+        {
+            var attempt = new EnduranceAttempt(EnduranceSlot.A2, Guid.NewGuid());
+            var scope = new NativeManualScope(attempt.Id, 1, 1, 1, Width, Height, 1, 1);
+            var desk = new QuietDesktop();
+            var gate = new NativeManualInputController(attempt.Id, manualPollTimeout: TimeSpan.FromMilliseconds(timeout));
+            Check(gate.Pump(() => scope, desk) && gate.PollWaitMs(true) == 100 && gate.Unlock(scope) &&
+                  gate.Pump(() => scope, desk), "manual probe and takeover");
+            uint budget = timeout == 20 ? 20u : 100u;
+            Check(gate.PollWaitMs(false) == 100 && gate.PollWaitMs(true) == budget, "hidden or unsupported wait");
+            if (timeout is 0 or 20)
+            {
+                var session = new DevSustainSession(attempt, desk, Width, Height);
+                desk.OnRead = () => Check(gate.Enqueue(scope, new(NativeManualAction.KeyDown, 30)) &&
+                    gate.Enqueue(scope, new(NativeManualAction.KeyUp, 30)) &&
+                    gate.Enqueue(scope, new(NativeManualAction.Move, X:1)) &&
+                    gate.Enqueue(scope, new(NativeManualAction.Move, X:2)), "enqueue while reading");
+                try
+                {
+                    for (int i = 0; i < 5; i++)
+                    {
+                        var plan = new EndurancePresentation(true, 1, PollWaitMs:gate.PollWaitMs(true));
+                        var receipt = session.ReadNextAsync(plan, CancellationToken.None).GetAwaiter().GetResult();
+                        Check(receipt.Kind == EndurancePollKind.Waiting && desk.Wait == budget, "wrong native read budget");
+                        desk.Sent.Clear();
+                        Check(gate.Pump(() => scope, desk) && desk.Sent.SequenceEqual(new[] {
+                            NativeManualAction.KeyDown, NativeManualAction.KeyUp, NativeManualAction.Move }),
+                            "lost release or replayed stale motion");
+                    }
+                }
+                finally { session.DisposeAsync().GetAwaiter().GetResult(); }
+                Console.WriteLine($"PASS: simulated quiet poll budget={budget}ms key queue median={desk.QueueMs.Order().ElementAt(2):F1}ms");
+            }
+            desk.Sent.Clear();
+            Check(gate.Enqueue(scope, new(NativeManualAction.ButtonDown, 1)) &&
+                gate.Pump(() => null, desk) && gate.PollWaitMs(true) == 100 &&
+                desk.Sent.SequenceEqual(new[] { NativeManualAction.Relock }), "input survived loss of focus");
+        }
+    }
+
+    private sealed class PausedReceiver : IDevEnduranceSession
+    {
+        public EnduranceAttempt Attempt { get; } = new(EnduranceSlot.A2, Guid.NewGuid());
+        internal readonly TaskCompletionSource Reading = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource<EndurancePoll> Reply = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int Retired, Released;
+        public ValueTask<EndurancePoll> ReadNextAsync(CancellationToken ct)
+        {
+            Reading.TrySetResult();
+            return new(Reply.Task); // Simulate an IPC operation stuck despite cancellation.
+        }
+        public ValueTask RetireWorker()
+        {
+            Interlocked.Increment(ref Retired);
+            Reply.TrySetResult(new(Attempt, EndurancePollKind.Ended, Stop:6));
+            return ValueTask.CompletedTask;
+        }
+        public ValueTask DisposeAsync()
+        {
+            Check(Reply.Task.IsCompleted, "worker was released during its pending call");
+            Interlocked.Increment(ref Released);
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private static void TestCpuTransportRetirement()
+    {
+        var target = new SoulLinkNativeTarget("test", "test", "test", "127.0.0.1", 3389, true);
+        var approval = new NativeTabApproval(target, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), new string('a', 64),
+            false, new(Width, Height));
+        foreach (bool stalled in new[] { false, true })
+        {
+            var mount = new ContentControl();
+            var receiver = new PausedReceiver();
+            var peer = new NativePeerProof(approval, receiver.Attempt.Id, approval.PeerSha256);
+            using var first = new EnduranceFrame(receiver.Attempt, 1, Width, Height, new byte[Stride * Height]);
+            var connection = new NativeDeferredFrameConnection(mount, peer, approval.Requested, receiver, first,
+                cpuGfx:true, retireWorker:receiver.RetireWorker,
+                expectedWindowsLogin:stalled ? new RdpSessionOperation.Session(9, "test", 123, 2, "test", "Disc") : null);
+            Check(receiver.Reading.Task.Wait(2000), "receiver did not poll");
+            if (stalled)
+            {
+                ((NativeRdpFrameViewport)mount.Content).CommitInitialFrame!();
+                Check(NativeTabPresentation.TryRead(mount) is { PaintedFrames: 0 },
+                    "hidden CPU commit bypassed same-stream login verification");
+            }
+            if (!stalled)
+            {
+                receiver.Reply.SetResult(new(receiver.Attempt, EndurancePollKind.Ended, Stop:6));
+                Check(connection.Disconnected.Wait(2000) && connection.Disconnected.Result == NativeTabDisconnect.TransportLost,
+                    "disconnect required a responsive WPF dispatcher");
+            }
+            var closing = Task.Run(async () => await connection.DisposeAsync());
+            // Do not dispatch UI messages until worker teardown is complete.
+            Check(SpinWait.SpinUntil(() => Volatile.Read(ref receiver.Released) == 1, 6000),
+                "waiting for WPF prevented CPU worker retirement");
+            var timeout = Stopwatch.StartNew();
+            while (!closing.IsCompleted && timeout.ElapsedMilliseconds < 2000)
+                mount.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.ContextIdle, new Action(() => { }));
+            closing.WaitAsync(TimeSpan.FromSeconds(1)).GetAwaiter().GetResult();
+            Check(receiver.Retired == (stalled ? 1 : 0) && mount.Content == null && receiver.Released == 1,
+                "unexpected worker stop or mounted viewport after retirement");
+        }
+        Console.WriteLine("PASS: normal and stalled CPU worker retirement while the dispatcher is blocked");
+    }
+
+    private static void TestCompositorBusy()
+    {
+        int locks = 0;
+        using var presenter = new WpfFramePresenter(new Image())
+        {
+            TryLockBitmap = bitmap => ++locks != 3 && bitmap.TryLock(new Duration(TimeSpan.Zero))
+        };
+        var scope = presenter.BindPresentation(new object(), 1);
+        var drain = Drain(presenter);
+        var data = new byte[Stride * Height];
+        for (int revision = 1; revision <= 3; ++revision)
+        {
+            Check(presenter.PostCompleted(scope, revision, Width, Height, Stride, data), "busy compositor submit");
+            drain();
+        }
+        Check(locks == 3 && presenter.VisibleRevision(scope) == 2 && presenter.HasPendingPaint(scope),
+            "busy compositor must retain the last good front and one pending candidate");
+        drain();
+        Check(locks == 4 && presenter.VisibleRevision(scope) == 3 && !presenter.HasPendingPaint(scope),
+            "a static desktop resumes the blocked frame without needing new input");
+        Console.WriteLine("PASS: busy compositor defers without blocking WPF or losing the last frame");
+    }
+
+    private static void TestBlockedCanvasUpdate()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var canvas = new NativeTabPresentation(new object(), _ =>
+        {
+            entered.Set();
+            Check(release.Wait(TimeSpan.FromSeconds(3)), "frame receive waited on the WPF canvas callback");
+        }, () => 0, () => 0, () => false);
+        var worker = Task.Run(() =>
+        {
+            try
+            {
+                Check(entered.Wait(TimeSpan.FromSeconds(3)), "canvas callback did not start");
+                Check(canvas.PlanPoll().Visible, "waking the canvas did not publish its receive plan");
+                canvas.Dispose();
+                Check(!canvas.PlanPoll().Visible, "retired canvas still requested a destination");
+            }
+            finally { release.Set(); }
+        });
+        canvas.SetViewportVisible(true);
+        worker.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+        Console.WriteLine("PASS: blocked canvas update allows polling and retirement");
+    }
+
+    private static void TestRetireDuringImageSourceChange()
+    {
+        var image = new Image();
+        using var presenter = new WpfFramePresenter(image);
+        var scope = presenter.BindPresentation(new object(), 1);
+        var source = DependencyPropertyDescriptor.FromProperty(Image.SourceProperty, typeof(Image));
+        bool retired = false;
+        void Retire(object sender, EventArgs args)
+        {
+            if (image.Source == null || retired) return;
+            retired = Task.Run(() => presenter.EndPresentation(scope))
+                .WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+        }
+        source.AddValueChanged(image, Retire);
+        try
+        {
+            Check(presenter.PostCompleted(scope, 1, Width, Height, Stride, new byte[Stride * Height]),
+                "source change test rejected its first frame");
+            Drain(presenter)();
+            Check(retired && image.Source == null && presenter.NativeCommits == 0 && presenter.ReadManualPresented(scope) == null,
+                "retired image source was published");
+        }
+        finally { source.RemoveValueChanged(image, Retire); }
+        Console.WriteLine("PASS: retirement during Image.Source assignment clears the source before presentation");
+    }
+
     // Only the test child receives a writable duplicate. The host keeps the mapping read-only.
     internal static int WriteMappedSlots()
     {
         if (!Console.IsInputRedirected || !long.TryParse(Console.ReadLine(), out long handle)) return 1;
         using var writer = NativeRdpWorkerRaster.Receive(handle, new(Width, Height), 3);
+        if (!long.TryParse(Console.ReadLine(), out long wakeHandle)) return 3;
+        using (var wake = NativeRdpWorkerInputWake.Receive(wakeHandle))
+        using (var received = new AutoResetEvent(false))
+        using (var listener = wake.Subscribe(() => received.Set()))
+        {
+            Console.WriteLine("listening");
+            for (int i = 0; i < WakeChecks; i++)
+            {
+                if (!received.WaitOne(TimeSpan.FromSeconds(3))) return 4;
+                Console.WriteLine("awake");
+            }
+        }
         var packet = new byte[writer.Capacity];
         while (Console.ReadLine() is {} line)
         {
@@ -661,18 +976,56 @@ internal static class BitmapPresentationCheck
         return 0;
     }
 
+    private const int WakeChecks = 12;
+
+    private static void TestInputWake(Process child, StreamWriter input)
+    {
+        using var wake = new NativeRdpWorkerInputWake();
+        input.WriteLine(wake.DuplicateFor(child.SafeHandle));
+        string Read() => child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(4)).GetAwaiter().GetResult();
+        Check(Read() == "listening", "input wake subscription");
+        var scope = new NativeManualScope(Guid.NewGuid(), 1, 1, 1, Width, Height, 1, 1);
+        var desk = new QuietDesktop();
+        var gate = new NativeManualInputController(scope.Attempt, manualPollTimeout:TimeSpan.FromMilliseconds(20));
+        gate.AttachInputWake(wake.Signal);
+        Check(gate.Pump(() => scope, desk) && gate.Unlock(scope) && Read() == "awake" &&
+            gate.Pump(() => scope, desk) && gate.PollWaitMs(true) == 100, "wake takeover or idle budget");
+        var timings = new List<double>();
+        for (int i = 0; i < WakeChecks - 2; i++)
+        {
+            var start = Stopwatch.GetTimestamp();
+            Check(gate.Enqueue(scope, new(NativeManualAction.Move, X:1)) &&
+                gate.Enqueue(scope, new(NativeManualAction.Move, X:2)) && Read() == "awake", "input did not wake child");
+            timings.Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+            desk.Sent.Clear();
+            Check(gate.Pump(() => scope, desk) && desk.Sent.SequenceEqual(new[] { NativeManualAction.Move }),
+                "pointer burst was not coalesced");
+        }
+        gate.Relock();
+        Check(Read() == "awake" && gate.Pump(() => null, desk) && desk.Sent.Last() == NativeManualAction.Relock,
+            "release did not wake child");
+        Console.WriteLine($"PASS: cross-process input wake, including child acknowledgement, median={timings.Order().ElementAt(timings.Count/2):F2}ms");
+    }
+
     private static void TestMappedWire()
     {
         var old = System.Text.Json.JsonSerializer.Deserialize<NativeRdpWorkerStarted>("{}");
-        Check(old.RasterSlots == 1, "old worker reply must default to single slot");
-        var current = old with { RasterSlots = 3, Output = true, CpuGfx = true };
+        Check(old.RasterSlots == 1 && !old.InputWake, "old worker reply must use single slot and regular polling");
+        var current = old with { RasterSlots = 3, Output = true, CpuGfx = true, InputWake = true };
         var reply = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(current);
         Check(new NativeRdpWorkerMessage(0, reply).ReadJson<NativeRdpWorkerStarted>() == current,
             "mapped CPU GFX reply lost its slot negotiation");
-        var request = new NativeRdpBitmapPoll(1, 1, 0, 3);
+        var request = new NativeRdpBitmapPoll(1, 20, 0, 3);
         Check(NativeRdpWorkerWire.Pack(request).Length == 24 && request.ValidFor(3) && !request.ValidFor(1) &&
             !(request with { Copy = 4 }).ValidFor(3) && !(request with { Intent = 1 }).ValidFor(3) &&
-            !(request with { Wait = 0 }).ValidFor(3), "invalid worker slot, intent or wait accepted");
+            !(request with { Wait = 19 }).ValidFor(3) && !(request with { Wait = 101 }).ValidFor(3),
+            "invalid worker slot, intent or wait accepted");
+        var gpu = new NativeRdpGpuPoll(1, 0, 20);
+        var gpuBytes = NativeRdpWorkerWire.Pack(gpu);
+        Check(gpuBytes.Length == 16 && NativeRdpWorkerWire.Unpack<NativeRdpGpuPoll>(gpuBytes) == gpu &&
+            gpu.Valid && (gpu with { Wait = 100 }).Valid && !(gpu with { Wait = 19 }).Valid &&
+            !(gpu with { Wait = 101 }).Valid && !(gpu with { Intent = 3 }).Valid,
+            "GPU poll lost the foreground wait or accepted an invalid request");
         using var reader = NativeRdpWorkerRaster.Create(new(Width, Height), 3);
         using var pool = new DevSustainFrameBuffers(reader.Capacity, reader);
         var start = new ProcessStartInfo(Environment.ProcessPath!)
@@ -685,9 +1038,10 @@ internal static class BitmapPresentationCheck
         using var child = Process.Start(start)!;
         using var input = child.StandardInput;
         input.WriteLine(reader.DuplicateFor(child.SafeHandle));
+        TestInputWake(child, input);
         void Poll(uint destination, byte marker)
         {
-            var poll = new NativeRdpBitmapPoll(marker, 1, 0, destination);
+            var poll = new NativeRdpBitmapPoll(marker, 20, 0, destination);
             input.WriteLine(Convert.ToBase64String(NativeRdpWorkerWire.Pack(poll)));
             Check(child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult()
                 == destination.ToString(), "child did not acknowledge the requested slot");

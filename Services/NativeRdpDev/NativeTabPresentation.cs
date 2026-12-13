@@ -172,24 +172,28 @@ internal sealed class NativeTabPresentation : IDisposable
 
     internal void SetViewportVisible(bool visible)
     {
+        NativeTabCanvasPlan plan;
         lock(_gate)
         {
             if (_retired) return;
             if (_visibilityKnown && _visible == visible)
             {
-                if (!visible && SettleFreezeLocked()) Apply();
-                return;
+                if (visible || !SettleFreezeLocked()) return;
             }
-            _visibilityKnown=true;
-            _visible=visible;
-            if (_backgroundIdle)
+            else
             {
-                _backgroundIdle=false;
-                UpdateRemoteIntent();
+                _visibilityKnown=true;
+                _visible=visible;
+                if (_backgroundIdle)
+                {
+                    _backgroundIdle=false;
+                    UpdateRemoteIntent();
+                }
+                if (!visible) SettleFreezeLocked();
             }
-            if (!visible) SettleFreezeLocked();
-            Apply();
+            plan=CanvasPlan();
         }
+        _show(plan);
     }
 
     private bool MaskCaptureActive => _remoteMaskCapture.Active(Environment.TickCount64);
@@ -200,6 +204,7 @@ internal sealed class NativeTabPresentation : IDisposable
 
     private void SetRemoteMaskFrameCapture(long deadline, bool concealUnconfirmed)
     {
+        NativeTabCanvasPlan plan;
         lock (_gate)
         {
             long previous = _remoteMaskCapture.Deadline;
@@ -213,11 +218,13 @@ internal sealed class NativeTabPresentation : IDisposable
                 _frozen = false;
             }
             SettleFreezeLocked();
-            Apply();
+            plan=CanvasPlan();
         }
+        _show(plan);
     }
     private void SetAutoProtection(bool keepPicture,bool requestRemotePause)
     {
+        NativeTabCanvasPlan plan;
         lock(_gate)
         {
             bool keepChanged=_keepAutoPicture!=keepPicture;
@@ -234,8 +241,9 @@ internal sealed class NativeTabPresentation : IDisposable
             _freezeStarted=_time.GetTimestamp();
             _frozen=false;
             SettleFreezeLocked();
-            Apply();
+            plan=CanvasPlan();
         }
+        _show(plan);
     }
 
     private bool RemoteAllowed=>_remoteOwner &&
@@ -263,19 +271,22 @@ internal sealed class NativeTabPresentation : IDisposable
                 !_captureInUse && !MaskCaptureActive && RemoteAllowed;
         }
     }
-    private void Apply()
+    // Build the plan under the state lock. Its UI callback can invoke WPF and input handling.
+    private NativeTabCanvasPlan CanvasPlan()
     {
         bool capturing = MaskCaptureActive;
         bool canInteract = Running && !capturing;
-        _show(new(_visible && !_frozen && !_concealUnconfirmedMask, _frozen, canInteract,
+        return new(_visible && !_frozen && !_concealUnconfirmedMask, _frozen, canInteract,
             canInteract && _requested is DevGraphicsMode.Normal or DevGraphicsMode.Auto,
-            CaptureMask:capturing,ConcealUnconfirmedMask:_concealUnconfirmedMask));
+            CaptureMask:capturing,ConcealUnconfirmedMask:_concealUnconfirmedMask);
     }
 
     private NativeTabPresentationStatus? Read()
     { lock(_gate)return _retired?null:Status(); }
     private NativeTabPresentationStatus? Set(DevGraphicsMode requested)
     {
+        NativeTabCanvasPlan? plan=null;
+        NativeTabPresentationStatus status;
         lock(_gate)
         {
             if(_retired)return null;
@@ -300,10 +311,12 @@ internal sealed class NativeTabPresentation : IDisposable
                 _frozen=false;
                 _freezeTimedOut=false;
                 SettleFreezeLocked();
-                Apply();
+                plan=CanvasPlan();
             }
-            return Status();
+            status=Status();
         }
+        if (plan is { } canvas) _show(canvas);
+        return status;
     }
     private NativeTabPresentationStatus Status()
     {
@@ -323,11 +336,13 @@ internal sealed class NativeTabPresentation : IDisposable
     // extra timer, network message or wait for a fresh remote frame.
     internal void SettleForegroundFreeze()
     {
+        NativeTabCanvasPlan plan;
         lock(_gate)
         {
             if(_retired || !SettleFreezeLocked())return;
-            Apply();
+            plan=CanvasPlan();
         }
+        _show(plan);
     }
 
     private bool SettleFreezeLocked()
@@ -391,7 +406,7 @@ internal sealed class NativeTabPresentation : IDisposable
             _time.GetElapsedTime(Interlocked.Read(ref _lastBlit),now)>=ReducedInterval;
     }
 
-    // Lock-free: the caller is behind the presenter's own queue lock.
+    // The dispatcher records blits without holding either frame-receive lock.
     internal void ObserveBlitAttempt()
     {
         Interlocked.Exchange(ref _lastBlit,_time.GetTimestamp());
@@ -402,12 +417,12 @@ internal sealed class NativeTabPresentation : IDisposable
     // outstanding copy drains, without touching the WPF canvas on the worker.
     internal bool Accept(EndurancePoll next,Func<EnduranceFrame,bool> stageComplete)
     {
+        var frame=next.Frame;
+        bool wasInFlight;
         lock(_gate)
         {
             if(_retired)return false;
-            bool wasInFlight=_copyInFlight;
-            _copyInFlight=false;
-            bool settle=wasInFlight && !_visible && !_frozen && WantsFrozen;
+            wasInFlight=_copyInFlight;
             // DevSustainSession reports a cumulative count, or zero on idle polls.
             _acceptedPdus=Math.Max(_acceptedPdus,next.AcceptedPdus);
             if(next.Output is {} output)
@@ -416,17 +431,34 @@ internal sealed class NativeTabPresentation : IDisposable
                 _remoteOutput=output;
             }
             if(_frozen || WantsFrozen && !wasInFlight || wasInFlight &&
-                (_maskPollDeadline != _remoteMaskCapture.Deadline || _maskPollDeadline != 0 && !MaskCaptureActive)) return settle;
-            long before=Interlocked.Read(ref _blitSerial);
-            if(next.Frame is not {} frame || !next.NamedLogin || !stageComplete(frame))return settle;
-            if(_requested==DevGraphicsMode.Reduced && Running)
+                (_maskPollDeadline != _remoteMaskCapture.Deadline || _maskPollDeadline != 0 && !MaskCaptureActive) ||
+                frame==null || !next.NamedLogin)
             {
-                _reducedSubmitted=true;
-                _lastSubmitted=_time.GetTimestamp();
-                _blitsBeforeSubmit=before;
+                _copyInFlight=false;
+                return wasInFlight && !_visible && !_frozen && WantsFrozen;
             }
-            return settle;
         }
+
+        // Keep the copy in flight until the presenter accepts it so a freeze can settle
+        // on the completed frame. Posting to the Dispatcher does not hold this lock.
+        long before=Interlocked.Read(ref _blitSerial);
+        bool submitted=false,settle=false;
+        try { submitted=stageComplete(frame); }
+        finally
+        {
+            lock(_gate)
+            {
+                _copyInFlight=false;
+                if(submitted && !_retired && _requested==DevGraphicsMode.Reduced && Running)
+                {
+                    _reducedSubmitted=true;
+                    _lastSubmitted=_time.GetTimestamp();
+                    _blitsBeforeSubmit=before;
+                }
+                settle=!_retired && wasInFlight && !_visible && !_frozen && WantsFrozen;
+            }
+        }
+        return settle;
     }
 
     public void Dispose()

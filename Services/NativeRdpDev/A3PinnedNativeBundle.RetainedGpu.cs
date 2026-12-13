@@ -118,9 +118,9 @@ internal sealed partial class A3PinnedNativeBundle
         return (statusWord, accepted ? report.Session : 0, report.Status == statusWord ? observed : null);
     }
 
-    internal DevSustainReply PollGpu(nint session, ulong after, bool visible)
+    internal DevSustainReply PollGpu(nint session, ulong after, bool visible, uint wait)
     {
-        uint word = Get<PollNativeOutput>(OutputPoll)(session, out var reply, 0, 0, after, DevSustainSession.PollWaitMs, visible ? 0u : 1u);
+        uint word = Get<PollNativeOutput>(OutputPoll)(session, out var reply, 0, 0, after, wait, visible ? 0u : 1u);
         return word == reply.Sustain.Stop ? reply.Sustain : new() { Stop = 0x104 };
     }
 
@@ -138,11 +138,11 @@ internal sealed partial class A3PinnedNativeBundle
         return session => repaint(session);
     }
 
-    internal Func<nint, ulong, uint, DevNativeOutputReply>? BindGpuOutput()
+    internal Func<nint, ulong, uint, uint, DevNativeOutputReply>? BindGpuOutput()
     {
         if (!Has(GpuOutputPoll) || Marshal.SizeOf<DevNativeOutputReply>() != DevNativeOutputControl.ReplySize) return null;
         var poll = Get<PollGpuOutput>(GpuOutputPoll);
-        return (session, after, intent) => poll(session, out var reply, after, DevSustainSession.PollWaitMs, intent) == reply.Sustain.Stop
+        return (session, after, intent, wait) => poll(session, out var reply, after, wait, intent) == reply.Sustain.Stop
             ? reply : new() { Sustain = new() { Stop = 0x104 } };
     }
 

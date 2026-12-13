@@ -9,6 +9,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="NativeRdpViewportCheck.cs" />
+    <Compile Include="../../Services/NativeRdpDev/NativeCpuTransportHealth.cs" />
+    <Compile Include="NativeCpuTransportHealthCheck.cs" />
     <Compile Include="../../Controls/ConsoleToolbarPanel.cs" />
     <Compile Include="../../Controls/ConsoleToolbarCodecText.cs" />
     <Compile Include="../../Services/NativeRdpDev/BitmapSweep.cs" />
@@ -16,6 +18,7 @@
     <Compile Include="..\..\Services\ViewLayout.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeRdpPictureGeometry.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeLookPointer.cs" />
+    <Compile Include="..\..\Services\CursorClip.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeRdpFrameViewport.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeGpuTabViewport.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeGpuPictureHealth.cs" />

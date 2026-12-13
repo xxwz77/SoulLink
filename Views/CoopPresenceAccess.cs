@@ -124,7 +124,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         (name, uid) = NormalizeRoleIdentity(name, uid);
         var image = RequireRoleImage(nameImage);
         if (localAccountId.Length != 0 || groupName.Length != 0 || soloGroupName != null)
-            ValidateRoleMapping(localAccountId, groupName, main ? soloGroupName : null, main ? standbyGroupName : null);
+            ValidateRoleMapping(localAccountId, groupName, main, main ? soloGroupName : null, main ? standbyGroupName : null);
         lock (_gate)
         {
             if (_profiles.Any(p => p.Origin == origin && p.Uid == uid)) throw new InvalidOperationException("这个 UID 已添加。");
@@ -213,7 +213,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         var original = Find(selection) ?? throw new InvalidOperationException("当前房间中找不到这个角色。");
         bool main = mainRole ?? original.Main;
         if (identity is { } requested) identity = NormalizeRoleIdentity(requested.Name, requested.Uid);
-        ValidateRoleMapping(accountId, groupName, main ? soloGroupName : null, main ? standbyGroupName : null);
+        ValidateRoleMapping(accountId, groupName, main, main ? soloGroupName : null, main ? standbyGroupName : null);
         byte[]? image = nameImage == null ? null : RequireRoleImage(nameImage);
         var roleGate = RoleGate(selection);
         await roleGate.WaitAsync(ct).ConfigureAwait(false);
@@ -409,13 +409,16 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         }
     }
 
-    private static void ValidateRoleMapping(string accountId, string groupName, string? soloGroupName, string? standbyGroupName = null)
+    private void ValidateRoleMapping(string accountId, string groupName, bool main, string? soloGroupName, string? standbyGroupName = null)
     {
         var account = CoopRideLaunch.LocalAccounts().FirstOrDefault(item => item.Id == accountId);
-        var groups = account == null ? [] : CoopRideLaunch.ConfigGroups(account);
+        if (account == null) throw new ArgumentException("请选择本机会话。");
+        if (!main && _rideRules?.ProvidesAlternateLaunch(groupName) == true) return;
+        var groups = CoopRideLaunch.ConfigGroups(account);
         if (!groups.Contains(groupName, StringComparer.Ordinal))
             throw new ArgumentException("请选择本机会话及其实际发车配置组。");
-        if (!string.IsNullOrEmpty(standbyGroupName) && !groups.Contains(standbyGroupName, StringComparer.Ordinal))
+        if (!string.IsNullOrEmpty(standbyGroupName) && _rideRules?.ProvidesAlternateLaunch(standbyGroupName) != true &&
+            !groups.Contains(standbyGroupName, StringComparer.Ordinal))
             throw new ArgumentException("请选择该会话的小号占位配置组。");
         if (string.IsNullOrEmpty(soloGroupName)) return;
         if (!groups.Contains(soloGroupName, StringComparer.Ordinal))
@@ -549,7 +552,8 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         long? admissionSequence = null, long? observationSequence = null, byte[]? nameImageBase64 = null,
         RideOutcomeReport? rideOutcome = null, LocalRole? effectiveRole = null, bool standbyConfigured = false,
         RunRecordStore.CoopDogfoodGain[]? gains = null, Func<bool>? gainCurrent = null, string? seatObservation = null,
-        object? accountSession = null, HttpClient? transport = null, StandaloneJoin? standaloneJoin = null)
+        object? accountSession = null, HttpClient? transport = null, StandaloneJoin? standaloneJoin = null,
+        string? onlineTicket = null)
     {
         if (gainCurrent?.Invoke() == false) throw new OperationCanceledException(ct);
         var session = accountSession ?? RequireCoopSession();
@@ -561,8 +565,8 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
                 new(p.Seat, p.Name, p.Main ? "main" : "alternate", IsMine: true, LeaseId: targetLease),
                 ct, commandId: command, accountSession: session, transport: transport).ConfigureAwait(false);
         }
-        string? ticket = action is ("online" or "next-role" or "report-gains")
-            ? await RemoteLink.CoopTicketAsync(action, p.Seat, command, null, null, ct).ConfigureAwait(false) : null;
+        string? ticket = onlineTicket ?? (action is ("online" or "next-role" or "report-gains")
+            ? await RemoteLink.CoopTicketAsync(action, p.Seat, command, null, null, ct).ConfigureAwait(false) : null);
         if (gainCurrent?.Invoke() == false) throw new OperationCanceledException(ct);
         using var key = ECDsa.Create();
         var secret = ProtectedData.Unprotect(p.Secret,null,DataProtectionScope.CurrentUser);
@@ -666,28 +670,63 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         OnlineAsync(s,cmd,authorize,"status",ct);
     private async Task<OnlineReceipt?> OnlineAsync(CoopSelection s,OnlineCommand cmd,Func<bool> authorize,string action,CancellationToken ct)
     {
-        if (cmd.Room != RoomId || Find(s) is not {} p || !authorize()) return null;
+        bool joining = action == "online";
+        OnlineReceipt NotSent(string reason, OnlineVerdict verdict = OnlineVerdict.Rejected)
+        {
+            ApplicationLog.Write("app", $"feature=coop_presence phase={action}_preflight seat={s.Seat:N} command={cmd.CommandId:N} result=not_sent reason={reason}");
+            return new(RoomId, s.Seat, cmd.CommandId, verdict, Guid.Empty, default, 0, s.RoomCategory);
+        }
+        if (cmd.Room != RoomId || Find(s) is not {} p || !authorize()) return joining ? NotSent("selection_changed") : null;
         byte[]? image = null;
-        if (action == "online")
+        object? session = null;
+        string? ticket = null;
+        if (joining)
         {
             if (!HasUniqueSessionBinding(s))
-                return new(RoomId,s.Seat,cmd.CommandId,OnlineVerdict.Rejected,Guid.Empty,default,0,s.RoomCategory);
+                return NotSent("session_binding");
             image = _roleImages.Read(ImagePath(p));
-            if (image == null)
-                return new(RoomId,s.Seat,cmd.CommandId,OnlineVerdict.Rejected,Guid.Empty,default,0,s.RoomCategory);
-            if (!authorize()) return null;
-            SaveActiveImage(s, cmd.CommandId, image);
-            if (!authorize()) return null;
+            if (image == null || !authorize()) return NotSent(image == null ? "role_image" : "authorization_changed");
+            try
+            {
+                session = RequireCoopSession();
+                ticket = await RemoteLink.CoopTicketAsync(action, s.Seat, cmd.CommandId, null, null, ct).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is HttpRequestException or IOException or JsonException or
+                InvalidOperationException or OperationCanceledException)
+            {
+                var status = (error as HttpRequestException)?.StatusCode;
+                ApplicationLog.Write("app", $"feature=coop_presence phase=online_ticket seat={s.Seat:N} result=not_sent http={(int?)status} error={error.GetType().Name}");
+                return NotSent("ticket", status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
+                    ? OnlineVerdict.Denied : OnlineVerdict.Rejected);
+            }
+            if (!authorize() || !ReferenceEquals(session, RemoteLink.CoopOwnerSession)) return NotSent("owner_changed");
+            try { SaveActiveImage(s, cmd.CommandId, image); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                ApplicationLog.Write("app", $"feature=coop_presence phase=online_snapshot seat={s.Seat:N} result=not_sent error={error.GetType().Name}");
+                return NotSent("snapshot");
+            }
+            if (!authorize()) return NotSent("authorization_changed");
         }
-        var join = App.IsCoopClient && action == "online"
-            ? new StandaloneJoin(this, p, s, cmd.CommandId, RequireCoopSession()) : null;
+        var join = App.IsCoopClient && joining
+            ? new StandaloneJoin(this, p, s, cmd.CommandId, session!) : null;
         OnlineReceipt? receipt = null;
         try
         {
             using var response = await SendAsync(p, action, cmd.CommandId, null, ct, nameImageBase64: image,
-                effectiveRole: s.Role, standbyConfigured: action == "online" && UsesStandby(p) && RoleWindow(p) == null,
-                accountSession: join?.Session, standaloneJoin: join).ConfigureAwait(false);
-            return receipt = await ReadOnlineReceiptAsync(s, cmd, authorize, action, p, response, ct).ConfigureAwait(false);
+                effectiveRole: s.Role, standbyConfigured: joining && UsesStandby(p) && RoleWindow(p) == null,
+                accountSession: session, standaloneJoin: join, onlineTicket: ticket).ConfigureAwait(false);
+            receipt = await ReadOnlineReceiptAsync(s, cmd, authorize, action, p, response, ct).ConfigureAwait(false);
+            if (joining || !response.IsSuccessStatusCode)
+                ApplicationLog.Write("app", $"feature=coop_presence phase={action}_response seat={s.Seat:N} command={cmd.CommandId:N} http={(int)response.StatusCode} verified={receipt != null}");
+            return receipt;
+        }
+        catch (Exception error) when (!ct.IsCancellationRequested && error is HttpRequestException or IOException or
+            JsonException or OperationCanceledException or InvalidOperationException or CryptographicException)
+        {
+            var status = (error as HttpRequestException)?.StatusCode;
+            ApplicationLog.Write("app", $"feature=coop_presence phase={action}_request seat={s.Seat:N} command={cmd.CommandId:N} result=unconfirmed http={(int?)status} error={error.GetType().Name}");
+            return null;
         }
         finally { join?.Receipt.TrySetResult(receipt); }
     }
@@ -695,7 +734,13 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
     private async Task<OnlineReceipt?> ReadOnlineReceiptAsync(CoopSelection s, OnlineCommand cmd, Func<bool> authorize,
         string action, Profile p, HttpResponseMessage response, CancellationToken ct)
     {
-        if (!authorize() || !IsAuthorized(s)) return null;
+        OnlineReceipt? Unconfirmed(string reason)
+        {
+            ApplicationLog.Write("app", $"feature=coop_presence phase={action}_receipt seat={s.Seat:N} command={cmd.CommandId:N} result=unconfirmed http={(int)response.StatusCode} reason={reason}");
+            return null;
+        }
+
+        if (!authorize() || !IsAuthorized(s)) return Unconfirmed("authorization_changed");
         bool gone=action=="status" && response.StatusCode==HttpStatusCode.Gone;
         if (action == "online" && response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Conflict)
         {
@@ -717,13 +762,16 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         if (action == "status" && response.StatusCode == HttpStatusCode.NotFound &&
             (await response.Content.ReadFromJsonAsync<PresenceError>(ct).ConfigureAwait(false))?.Error == "receipt_not_found")
             return new(RoomId,s.Seat,cmd.CommandId,OnlineVerdict.Rejected,Guid.Empty,default,0,s.RoomCategory);
-        if (!gone && !response.IsSuccessStatusCode) return null;
+        if (!gone && !response.IsSuccessStatusCode) return Unconfirmed("unclassified_status");
         var r=await response.Content.ReadFromJsonAsync<Receipt>(ct).ConfigureAwait(false);
-        if (r == null || r.Seat != p.Seat || r.Room != RoomId || r.CommandId != cmd.CommandId ||
-            r.LeaseId == Guid.Empty || r.Revision <= 0 || !authorize() || !IsAuthorized(s) ||
-            !gone && (r.ExpiresAt <= _clock.GetUtcNow() || r.ExpiresAt > _clock.GetUtcNow() + MaxLease)) return null;
-        long observed = gone ? Math.Max(r.Revision, r.CurrentRevision ?? 0) : r.Revision;
+        if (r == null) return Unconfirmed("empty_receipt");
+        if (r.Seat != p.Seat || r.Room != RoomId || r.CommandId != cmd.CommandId)
+            return Unconfirmed("identity_mismatch");
+        if (r.LeaseId == Guid.Empty || r.Revision <= 0) return Unconfirmed("invalid_lease");
+        if (!authorize() || !IsAuthorized(s)) return Unconfirmed("authorization_changed");
         var now = _clock.GetUtcNow();
+        if (!gone && (r.ExpiresAt <= now || r.ExpiresAt > now + MaxLease)) return Unconfirmed("lease_expiry");
+        long observed = gone ? Math.Max(r.Revision, r.CurrentRevision ?? 0) : r.Revision;
         bool hasRideFreeze = gone && r.TerminalReason == "frozen" && r.FrozenByRideId is { } frozenRide &&
             frozenRide != Guid.Empty && r.FrozenUntil is { } until && until > now && until <= now.AddHours(25);
         if (action == "online" && RemoteLink.State.SignedIn) _ownerLinked[s.Seat] = r.LeaseId;

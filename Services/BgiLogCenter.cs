@@ -984,6 +984,7 @@ namespace SoulLink.Services
             public Dictionary<string, LanAgentLogs.LogFile>? LanFiles;
             public readonly Dictionary<string, long> LanQueuedLengths = new(StringComparer.OrdinalIgnoreCase);
             public LanAgentLogs.LogSnapshot? LastLanSnapshot;
+            public bool DogfoodRepairQueued;
         }
 
 
@@ -1057,6 +1058,8 @@ namespace SoulLink.Services
                 //   想多采历史但不留那么久，就会被绑死。
                 int days = Math.Clamp(App.Config?.Settings?.BgiBackfillDays ?? 7, 1, 60);
                     var files = BgiLogWatcher.RecentHistory(exe, days);
+                    QueueDogfoodRepair(e, files.Select(file => new DogfoodRepairFile(file.FullName))
+                        .Prepend(new DogfoodRepairFile(e.LogFile)));
                     var verifyInDb = new List<string>();
                     foreach (var file in files)
                     {

@@ -410,7 +410,8 @@ namespace SoulLink.Models
         /// <summary>重连目标会话（连接/恢复 RDP 画面）。</summary>
         ActSessionReconnect = 49, ActSendQqScreenshot = 50, ActSendThirdPartyNotification = 51,
         CondBgiTaskCompleted = 52, CondCoopLogAfterBulk = 53, ActCoopWaitRoomJoin = 54, ActCoopFinish = 55,
-        ActCoopWaitRoomOffline = 56, CondCoopHostFinished = 57, CondCoopHostFailed = 58
+        ActCoopWaitRoomOffline = 56, CondCoopHostFinished = 57, CondCoopHostFailed = 58,
+        ActModuleAction = 59
     }
 
     /// <summary>Editor workflow-tree identity and optional remark; ignored by execution.</summary>
@@ -432,7 +433,11 @@ namespace SoulLink.Models
         /// <summary>多个出口的显式语义：并行全部执行，或只走选择的一路。</summary>
         public FlowBranchMode BranchMode { get; set; } = FlowBranchMode.Parallel;
 
-        [JsonIgnore] public string Title => FlowNodeCatalog.TitleOf(Type);
+        [JsonIgnore] public string Title => Type == FlowNodeType.ActModuleAction &&
+            FlowNodeCatalog.ValidModuleActionTitle(Get(FlowNodeCatalog.ModuleActionTitleKey))
+                ? Get(FlowNodeCatalog.ModuleActionTitleKey) : FlowNodeCatalog.TitleOf(Type);
+        internal (string ModuleId, string ActionId)? ModuleAction => Type == FlowNodeType.ActModuleAction
+            ? (Get(FlowNodeCatalog.ModuleIdKey), Get(FlowNodeCatalog.ModuleActionIdKey)) : null;
         [JsonIgnore] public bool IsTrigger => Kind == FlowNodeKind.Trigger;
         [JsonIgnore] public bool IsContact => Kind == FlowNodeKind.Trigger || Kind == FlowNodeKind.Condition;
         [JsonIgnore] internal bool IsGroupStatusContact => Type is FlowNodeType.CondScriptGroupState or FlowNodeType.TrigScriptGroup;

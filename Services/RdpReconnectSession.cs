@@ -9,6 +9,19 @@ namespace SoulLink.Services;
 
 internal static class RdpReconnectSession
 {
+    // A configured group policy overrides the local Terminal Server value.
+    // An unknown policy must never authorize an unattended second login.
+    internal static bool SingleSessionPerUser()
+    {
+        const string name = "fSingleSessionPerUser";
+        using var policy = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+            @"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services");
+        if (policy?.GetValue(name) is { } configured) return configured is 1;
+        using var local = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+            @"SYSTEM\CurrentControlSet\Control\Terminal Server");
+        return local?.GetValue(name) is 1;
+    }
+
     internal enum Stage { Capture, Disconnected, Active, Automatic }
     internal readonly record struct Review(Session? Session, string? Refusal = null, bool NoLogin = false)
     {
@@ -21,6 +34,9 @@ internal static class RdpReconnectSession
     private static readonly TimeSpan CheckInterval = TimeSpan.FromMilliseconds(125);
     internal static readonly TimeSpan CheckTimeout = TimeSpan.FromSeconds(3);
     internal const string Cancelled = "画面重连已取消或账号配置已变更。";
+    internal const string ExistingLoginRequiresRecovery = "该账号已有 Windows 登录。SoulLink 无法指定原桌面，已保留会话。若原 RDP 客户端仍有恢复提示，请从原客户端恢复。";
+    internal const string UnverifiedLoginRequiresRecovery = "Windows 登录可能仍在运行。无法确认重连会返回原桌面，已停止自动尝试。请点「重连画面」检查原会话。";
+    internal const string NoExistingLogin = "未找到可恢复的 Windows 登录。若要开始新会话，请点账号的「打开画面」。";
 
     internal static Review Inspect(string user, string login, int pinnedId, Stage stage, Session? expected = null)
     {

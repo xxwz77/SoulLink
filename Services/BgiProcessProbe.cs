@@ -83,7 +83,7 @@ internal static class BgiProcessProbe
         return DateTime.FromFileTimeUtc(creation).Ticks;
     }
 
-    private static bool Exited(SafeProcessHandle process) => WaitForSingleObject(process, 0) switch
+    internal static bool Exited(SafeProcessHandle process) => WaitForSingleObject(process, 0) switch
     {
         0 => true,
         258 => false,

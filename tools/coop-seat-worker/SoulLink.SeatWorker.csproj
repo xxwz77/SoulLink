@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <Version>1.0.17</Version>
+    <AssemblyName>SoulLink.Worker</AssemblyName>
+    <Description>SoulLink 轻量化BGI执行器</Description>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Plugins/BgiAnomaly/Recognition/*.cs" />
+    <PackageReference Include="OpenCvSharp4" Version="4.11.0.20250507" />
+    <PackageReference Include="OpenCvSharp4.runtime.win" Version="4.11.0.20250507" />
+    <PackageReference Include="Microsoft.ClearScript.V8" Version="7.4.5" />
+    <PackageReference Include="Microsoft.ClearScript.V8.Native.win-x64" Version="7.4.5" />
+    <PackageReference Include="Vortice.Direct3D11" Version="3.6.2" />
+    <PackageReference Include="Vortice.DXGI" Version="3.6.2" />
+    <Content Include="../../Plugins/BgiAnomaly/Recognition/Assets/revive.png;../../Plugins/BgiAnomaly/Recognition/Assets/btn_*.png;../../Plugins/BgiAnomaly/Recognition/Assets/MapChoose.png;../../Plugins/BgiAnomaly/Recognition/Assets/MapCloseButtonWhite.png" Link="Assets/RecognitionObject/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <PartyImage Include="MainUI;enterUID;search;requestEnter;leaveTeam;kickButton;kickAll;confirmKick;0P;1P;2P;3P;4P" />
+    <Content Include="Assets/RecognitionObject/*.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../bgi-scripts/AAA_联机罐子/assets/拾取滚轮.png" Link="Assets/RecognitionObject/拾取滚轮.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets/targetItems/*.png" CopyToOutputDirectory="PreserveNewest" />
+    <DropImage Include="冒险家;幸运儿;游医" />
+    <Content Include="@(PartyImage->'../../bgi-scripts/AAA_联机罐子/assets/RecognitionObject/%(Identity).png')" Link="Assets/RecognitionObject/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="@(DropImage->'../../bgi-scripts/AAA_联机罐子/assets/targetItems/%(Identity).png')" Link="Assets/targetItems/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../bgi-scripts/AAA_联机罐子/assets/F_Dialogue.png" Link="Assets/F_Dialogue.png" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="../../Plugins/GameAutomation/Protocol.cs" Link="Protocol.cs"/>
+    <Compile Include="../../Plugins/GameAutomation/GameExecutable.cs" Link="GameExecutable.cs"/>
+  </ItemGroup>
+  <Target Name="OmitUnusedVideoDecoder" AfterTargets="ComputeFilesToPublish">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="$([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('opencv_videoio_ffmpeg'))" />
+    </ItemGroup>
+  </Target>
+</Project>

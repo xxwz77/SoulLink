@@ -1,11 +1,16 @@
+using System;
+using System.Threading;
 using System.Threading.Tasks;
+using ReadActions = System.Func<(string Id, string Title, string Description)[]>;
+using RunAction = System.Func<string, string, System.Func<bool>, System.Threading.CancellationToken,
+    System.Threading.Tasks.Task<(bool Ok, string Message)>>;
 using System.Windows;
 using SoulLink.Services;
 using SoulLink.Views;
 
 namespace SoulLink.Plugins.CoopDogfood;
 
-public sealed class CoopDogfoodPlugin : ISoulLinkDesktopPlugin
+public sealed class CoopDogfoodPlugin : IDesktopLobbyTabs, IDesktopModuleUpdateGuard, IServiceProvider
 {
     private CoopPresenceAccess? _access;
     private CoopWaitRoomControl? _view;
@@ -18,13 +23,36 @@ public sealed class CoopDogfoodPlugin : ISoulLinkDesktopPlugin
 
     public string Id => DesktopPlugins.CoopDogfoodId;
 
+    public System.Collections.Generic.IReadOnlyDictionary<string, string> LobbyTabs { get; } =
+        new System.Collections.Generic.Dictionary<string, string> { ["pots"] = "联机盗罐" };
+
+    public void SelectLobbyTab(FrameworkElement view, string? key)
+    {
+        if (_view is { } current && ReferenceEquals(current, view)) current.SelectPots(key == "pots");
+    }
+
+    private const string Online = "coop-pots-online";
+    public object? GetService(Type type) =>
+        type == typeof(ReadActions) ? (ReadActions)(() => _access != null && CoopRideRules.EngineAvailable
+            ? [(Online, "联机罐子上线", "按此会话在联机盗罐保存的设置匹配，完成全部轮次后继续。")] : []) :
+        type == typeof(RunAction) ? (RunAction)RunOnlineAsync : null;
+
+    private Task<(bool, string)> RunOnlineAsync(string action, string account, Func<bool> authorized, CancellationToken ct) =>
+        Application.Current.Dispatcher.InvokeAsync(() =>
+        {
+            if (action != Online || !authorized() || _access == null || !CoopRideRules.EngineAvailable)
+                return Task.FromResult((false, "联机盗罐不可用。"));
+            return ((CoopWaitRoomControl)CreateLobbyView()).OnlineAsync(account, authorized, ct);
+        }).Task.Unwrap();
+
     public void Start()
     {
         _rules ??= new CoopRideRules(BetterGiGroupLaunchHost.Instance, _launchSettings, _manualHostTasks);
         _access ??= LobbyPage.StartCoopWaitRoomAccess(_rules);
         CoopMainOnlineRuntime.Start(LobbyPage.ResolveCoopWaitRoomAccess());
-        _releaseSchedule ??= new CoopReleaseSchedule(_access, _manualHostTasks, _launchSettings, AppIdentity.DataDir);
         _roomSettings ??= new CoopRoomSettingsApi();
+        _releaseSchedule ??= new CoopReleaseSchedule(_access, _manualHostTasks, _launchSettings, _roomSettings, AppIdentity.DataDir);
+        _rules.Presence = _access;
         _routeB ??= new CoopRoomRouteBReporter(_access, _roomSettings);
         LogLifecycle("started");
     }
@@ -35,6 +63,7 @@ public sealed class CoopDogfoodPlugin : ISoulLinkDesktopPlugin
         if (access == null) return;
 
         var view = _view;
+        var guests = _rules?.StopGuestsAsync() ?? Task.CompletedTask;
         var releaseSchedule = _releaseSchedule;
         var roomSettings = _roomSettings;
         var routeB = _routeB;
@@ -47,7 +76,7 @@ public sealed class CoopDogfoodPlugin : ISoulLinkDesktopPlugin
 
         try
         {
-            await Task.WhenAll(view?.StopAsync() ?? Task.CompletedTask, CoopMainOnlineRuntime.StopAsync(),
+            await Task.WhenAll(guests, view?.StopAsync() ?? Task.CompletedTask, CoopMainOnlineRuntime.StopAsync(),
                 access.StopHeartbeatAsync(), releaseSchedule?.DisposeAsync().AsTask() ?? Task.CompletedTask,
                 routeB?.DisposeAsync().AsTask() ?? Task.CompletedTask);
         }

@@ -21,6 +21,29 @@ internal static class CommunityModulePackage
     internal const string RepositoryPath = "/api/remote/desktop/plugins/";
     internal const int PackageLimit = 32 * 1024 * 1024;
     internal const int ExpandedLimit = 64 * 1024 * 1024;
+    internal const int WorkerExpandedLimit = 192 * 1024 * 1024;
+    internal const int WorkerPackageLimit = 64 * 1024 * 1024;
+    internal const string WorkerEntry = "worker/SoulLink.Worker.exe";
+    internal static bool ValidWorkerArchive(ZipArchive zip)
+    {
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long remaining = WorkerExpandedLimit;
+        if (zip.Entries.Count is < 3 or > 256 || zip.GetEntry(WorkerEntry) == null) return false;
+        foreach (var file in zip.Entries)
+        {
+            string name = file.FullName;
+            if (!paths.Add(name) || file.Length <= 0 || (remaining -= file.Length) < 0) return false;
+            if (name is "plugin.dll" or CommunityModulePackage.AuthorProofEntry) continue;
+            if (!name.StartsWith("worker/", StringComparison.Ordinal) || name.Length > 180 ||
+                name.Split('/').Any(part => part.Length == 0 || part[0] == '.' || part.EndsWith('.') ||
+                    part.Any(c => !char.IsLetterOrDigit(c) && c is not ('.' or '_' or '-' or '(' or ')' or '【' or '】')) ||
+                    IsDevice(part.Split('.')[0].ToUpperInvariant()))) return false;
+        }
+        return paths.Contains("plugin.dll") && paths.Contains(CommunityModulePackage.AuthorProofEntry);
+        static bool IsDevice(string s) => s is "NUL" or "PRN" or "AUX" or "CON" ||
+            s.Length == 4 && s[..3] is "COM" or "LPT" && char.IsDigit(s[3]);
+    }
+
     internal const int EntryLimit = 256;
     internal const string OfflineExtension = ".soullink-module";
     internal const string OfflineReleaseEntry = "release.json";
@@ -33,7 +56,7 @@ internal static class CommunityModulePackage
     internal static string RequiredHostVersion(ModulePackageManifest manifest) => manifest.Author != null
         ? AuthoredMinimumHostVersion : manifest.UiPlacement == null ? MinimumHostVersion : ModuleUiPlacement.MinimumHostVersion;
 
-    internal static bool IsReservedId(string id) => id is "mojan" or "route-update" or "route-upload"
+    internal static bool IsReservedId(string id) => id is "mojan" or "route-update" or "route-upload" or "game-automation"
         or "primary-session-remote" or "miyoushe" or "hoyolab" or "bgi-trusted-update" or "bgi-anomaly" or "bgi-js-repository" or "bgi-task-edit" or "coop-dogfood"
         or "experimental" or "freerdp" or "soullink-rdp" or "message-subscriptions" or "qq-bot" or "time-calibration" or "rdp-explorer" or "rdp-file-drop"
         or "notify-bark" or "notify-dingtalk" or "notify-discord-bot" or "notify-discord-webhook" or "notify-email"

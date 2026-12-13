@@ -11,9 +11,14 @@ using SoulLink.CoopDogfood.Native;
 using SoulLink.Models;
 using SoulLink.Services;
 
+#if COOP_DOGFOOD_MODULE
+using SoulLink.Views;
+namespace SoulLink.Plugins.CoopDogfood;
+#else
 namespace SoulLink.Views;
+#endif
 
-internal sealed class CoopAlternateScheduleControl : StackPanel
+internal sealed partial class CoopAlternateScheduleControl : StackPanel
 {
     private readonly CheckBox _enabled = new() { Content = "每日定时上线", Margin = new(0, 0, 0, 6) };
     private readonly TextBox _start = new() { Width = 115, MaxLength = 8 };
@@ -31,8 +36,14 @@ internal sealed class CoopAlternateScheduleControl : StackPanel
     private bool _validSeat;
     internal Task Pending { get; private set; } = Task.CompletedTask;
 
+#if COOP_DOGFOOD_MODULE
+    internal CoopAlternateScheduleControl(CoopLaunchSettings settings)
+    {
+        _launchSettings = settings;
+#else
     internal CoopAlternateScheduleControl()
     {
+#endif
         Focusable = false;
         Visibility = Visibility.Collapsed;
         Children.Add(_enabled);
@@ -40,10 +51,11 @@ internal sealed class CoopAlternateScheduleControl : StackPanel
         Children.Add(_requeue);
         Children.Add(Field("定时上线的停止候车时间（可空）", _cutoff));
         Children.Add(Field("等车超时分钟数（0 为不限时）", _idle));
+        AddIdleFields();
         Children.Add(_closeAdmittedBgi);
         var holdingTimeout = new TextBlock
         {
-            Text = "占位满 50 分钟后释放席位并记录房主炸车。",
+            Text = "轻量节能占位每分钟检查一次。2P、3P、4P 分别限时 20、35、50 分钟。超时由联机服务通知离队，房主冻结至次日零点。",
             TextWrapping = TextWrapping.Wrap,
             Margin = new(0, 0, 0, 6)
         };
@@ -92,6 +104,10 @@ internal sealed class CoopAlternateScheduleControl : StackPanel
         }
     }
 
+    // The host keeps the original constructor for already installed modules.
+    partial void AddIdleFields();
+    partial void PrepareIdleSave(ref bool valid, ref Action? saveIdle);
+
     private void Save()
     {
         if (_busy || _access is not { } access || _selection is not { } seat) return;
@@ -122,11 +138,20 @@ internal sealed class CoopAlternateScheduleControl : StackPanel
             return;
         }
 
+        bool valid = true;
+        Action? saveIdle = null;
+        PrepareIdleSave(ref valid, ref saveIdle);
+        if (!valid) return;
         var settings = new CoopAlternateScheduleSettings(_enabled.IsChecked == true, start, _requeue.IsChecked == true,
             cutoff, idle, _closeGame.IsChecked == true, !App.IsCoopClient && _logoff.IsChecked == true, _closeAdmittedBgi.IsChecked == true);
         Pending = ChangeAsync(seat, async () =>
         {
             await access.SaveAlternateScheduleAsync(seat, settings);
+            try { saveIdle?.Invoke(); }
+            catch (Exception ex) when (IsStorageError(ex))
+            {
+                return "小号排程已保存，但空闲关闭设置写入失败，请重试。";
+            }
             return settings.Enabled ? "小号排程已保存，定时上线已启用。" : "小号排程已保存，定时上线已停用。";
         });
     }

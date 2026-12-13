@@ -40,27 +40,8 @@ internal static class CoopRideLaunch
     internal static bool TryApplySoloGroup(string exe, string name, int sessionId, Func<bool> current)
     {
         if (!current() || !TryReadSoloGroup(exe, name, out var file, out var before, out var updated)) return false;
-        return TryReplaceGroup(file, before, updated, () => current() && ValidPath(Path.GetDirectoryName(exe)!, file) &&
-            !BgiTaskPreparer.HasRunningProcess(sessionId, exe));
-    }
-
-    internal static bool TryReplaceGroup(string file, byte[] before, byte[] updated, Func<bool> canWrite)
-    {
-        if (!canWrite()) return false;
-        if (ReferenceEquals(before, updated)) return before.AsSpan().SequenceEqual(File.ReadAllBytes(file));
-        string temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                stream.Write(updated);
-                stream.Flush(flushToDisk: true);
-            }
-            if (!canWrite() || !before.AsSpan().SequenceEqual(File.ReadAllBytes(file))) return false;
-            File.Replace(temp, file, null);
-            return canWrite() && updated.AsSpan().SequenceEqual(File.ReadAllBytes(file));
-        }
-        finally { if (File.Exists(temp)) File.Delete(temp); }
+        return BgiGroupWrite.Replace(file, before, updated, () => current() && ValidPath(Path.GetDirectoryName(exe)!, file) &&
+            !BgiTaskPreparer.HasRunningProcess(sessionId, exe)) == BgiGroupWrite.Result.Verified;
     }
 
     internal static bool TryPrepareSolo(byte[] bytes, out byte[] updated)

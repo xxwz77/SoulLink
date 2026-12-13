@@ -1,0 +1,151 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 3e9e21d..103935d 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -19,7 +19,7 @@ ironrdp-core = "=0.3.1"
+ ironrdp-pdu = "=0.11.0"
+ ironrdp-tokio = { version = "=0.12.0", default-features = false }
+ ironrdp-tls = { version = "=0.3.0", default-features = false, features = ["rustls-ring"] }
+-tokio = { version = "1", features = ["net", "time", "rt", "io-util"] }
++tokio = { version = "1", features = ["net", "time", "rt", "io-util", "sync"] }
+ sha2 = "=0.11.0"
+
+ [lib]
+diff --git a/src/active_output.rs b/src/active_output.rs
+index 4f28bb4..bebfce8 100644
+--- a/src/active_output.rs
++++ b/src/active_output.rs
+@@ -217,6 +217,28 @@ mod named_evidence_checks {
+         tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap()
+     }
+
++    #[test]
++    fn input_interrupt_preserves_the_bitmap_stream_and_login_proof() {
++        runtime().block_on(async {
++            let (mut r,mut f,mut peer)=fixture(KEY);
++            let token=crate::input_wake::Registration::bind(&mut r.read.input_wake);
++            assert_ne!(token,0);
++            let notice=named(41,"fixture","EXAMPLE",false);
++            peer.write_all(&notice[..5]).await.unwrap();
++            tokio::spawn(async move {
++                tokio::time::sleep(Duration::from_millis(5)).await;
++                crate::input_wake::sl_native_input_wake_signal_v1(token);
++            });
++            let result=r.poll(&mut f,KEY,Duration::from_millis(250),0,None,false).await;
++            assert_eq!(result.graphics.stop,Stop::Budget);
++            assert_eq!(f.peek(),&notice[..5]);
++            assert_eq!(r.named_session_id(KEY),Err(0x405));
++            peer.write_all(&notice[5..]).await.unwrap();
++            let _=r.poll(&mut f,KEY,WAIT,0,None,false).await;
++            assert_eq!(r.named_session_id(KEY),Ok(41));
++        });
++    }
++
+     #[test]
+     fn exact_v1_then_v2_same_id_is_positive_but_conflict_invalidates_until_new_handle() {
+         runtime().block_on(async {
+diff --git a/src/active_sustain.rs b/src/active_sustain.rs
+index a9db925..9b4c8c0 100644
+--- a/src/active_sustain.rs
++++ b/src/active_sustain.rs
+@@ -40,6 +40,7 @@ impl SustainReadout {
+ }
+
+ pub(crate) struct Sustained {
++    pub(crate) input_wake:Option<crate::input_wake::Registration>,
+     stage:Stage,
+     transport:u64,
+     activated_at:Instant,
+@@ -63,6 +64,7 @@ impl Sustained {
+     pub fn new(key:ActiveIdentity<'_>,activated_at:Instant,early:Vec<EarlyActiveOutput>)->Result<Self,Stop> {
+         let surface=Surface::create(key,sl_bitmap_surface_create_sustained)?;
+         let mut this=Self {
++            input_wake:None,
+             stage:Stage::new(key,surface),transport:key.transport,activated_at,terminal:None,
+             accepted_pdu_count:0,last_accepted_pdu_ms:0,named_logon_ms:0,first_complete_ms:0,
+             surface_sequence:0,last_published:0,bitmap_update_pdu_count:0,
+@@ -164,14 +166,16 @@ impl Sustained {
+                 let holding=group && eligible(self);
+                 let turn_limit=if holding {turn_deadline} else {deadline};
+                 if Instant::now()>=turn_limit {return Stop::Budget.into();}
++                let receive=crate::input_wake::read_or_wake(framed.read_pdu(),self.input_wake.as_ref());
+                 let next_pdu=if holding && !buffered {
+                     if let Some(batch_deadline)=self.batch.deadline() {
+-                        match tokio::time::timeout_at(batch_deadline.min(turn_limit).into(),framed.read_pdu()).await {
++                        match tokio::time::timeout_at(batch_deadline.min(turn_limit).into(),receive).await {
+                             Ok(read)=>read,
+                             Err(_)=>return Stop::Deadline.into(),
+                         }
+-                    } else {framed.read_pdu().await}
+-                } else {framed.read_pdu().await};
++                    } else {receive.await}
++                } else {receive.await};
++                let Some(next_pdu)=next_pdu else {return Stop::Budget.into();};
+                 let (action,pdu)=match next_pdu {
+                     Ok(v)=>v,
+                     Err(e) if matches!(e.kind(),std::io::ErrorKind::Other|std::io::ErrorKind::InvalidData)
+diff --git a/src/lib.rs b/src/lib.rs
+index a0cdfd1..ae2470f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -8,6 +8,7 @@ use std::{net::SocketAddr, time::Duration, sync::atomic::{AtomicU64,Ordering}};
+
+ mod nla_negotiation;
+ mod active_first_frame;
++mod input_wake;
+ static NEXT_TRANSPORT: AtomicU64=AtomicU64::new(1);
+
+ use ironrdp_connector::{BitmapConfig, ClientConnector, Config, ConnectionOutcome, ConnectionResult,
+@@ -161,6 +162,8 @@ pub struct LoggedIn {
+     #[cfg(windows)]
+     deferred_manual_eligible:bool,
+     #[cfg(windows)]
++    bitmap_wake:Option<input_wake::Registration>,
++    #[cfg(windows)]
+     local_deferred_verified:bool,
+     #[cfg(windows)]
+     activated_at: std::time::Instant,
+@@ -258,7 +261,8 @@ impl LoggedIn {
+         };
+         if matches!(self.sustain,SustainedMode::Fresh) {
+             self.sustain=match Sustained::new(key,self.activated_at,std::mem::take(&mut self.result.early_active)) {
+-                Ok(reader)=>{
++                Ok(mut reader)=>{
++                    reader.input_wake=self.bitmap_wake.take();
+                     let mut output=OutputReader::new(reader,self.result.user_channel_id,
+                         self.result.suppress_output_support,self.result.refresh_rect_support);
+                     output.authorize_deferred_manual_lane(self.deferred_manual_eligible);
+@@ -503,6 +507,8 @@ async fn connect_once<N:NetworkClient>(
+                 #[cfg(windows)]
+                 deferred_manual_eligible,
+                 #[cfg(windows)]
++                bitmap_wake:None,
++                #[cfg(windows)]
+                 local_deferred_verified:has_deferred_scope && profile.is_ok(),
+             })
+         },
+diff --git a/src/windows_abi.rs b/src/windows_abi.rs
+index b1437ae..92e8d95 100644
+--- a/src/windows_abi.rs
++++ b/src/windows_abi.rs
+@@ -45,6 +45,20 @@ pub struct A3LoginReplyV1 {
+
+ struct SessionState { _connected:LoggedIn, _runtime:runtime::Runtime }
+
++/// # Safety
++/// Called once by the exclusive owner of a live session before polling.
++/// Only the returned opaque signal id may be used by a different thread.
++#[unsafe(no_mangle)]
++pub unsafe extern "system" fn sl_native_input_wake_bind_v1(session:*mut c_void)->u64 {
++    if session.is_null() || !session.cast::<SessionState>().is_aligned() {return 0;}
++    let connected=unsafe {&mut (*session.cast::<SessionState>())._connected};
++    if !connected.deferred_manual_eligible || !connected.local_deferred_verified {return 0;}
++    match &mut connected.sustain {
++        super::SustainedMode::Fresh=>crate::input_wake::Registration::bind(&mut connected.bitmap_wake),
++        _=>0,
++    }
++}
++
+ /// A3 local-account pilot cannot contact a domain controller/proxy on its own.
+ /// If the authoritative server requires ancillary SSPI transport, the official
+ /// connector receives a rejection. It must not try a weaker protocol.

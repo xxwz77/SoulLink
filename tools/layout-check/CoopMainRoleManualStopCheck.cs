@@ -87,6 +87,10 @@ try
     clock.Now = clock.Now.AddDays(1);
     Check(await alternate.JoinScheduledOnlineAsync(alternateSeat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Confirmed,
         "the alternate's next schedule can dispatch");
+    var canceled = new CoopPresenceAccess(temporary, clock, otherSeat, new TestRules());
+    canceled.RestoreCanceledLease();
+    Check(await canceled.JoinOnlineAsync(otherSeat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Unknown &&
+        canceled.Writes.Count == 0, "a positive readback of a canceled lease does not report a new join or send another write");
     Console.WriteLine("PASS: main role manual stop, restart, concurrent join, next cycle, manual join and normal lease retry.");
 }
 finally { Directory.Delete(temporary, recursive: true); }
@@ -201,6 +205,8 @@ namespace SoulLink.Views
         internal void RestoreRejectedStandbyWithPendingRelease(bool canceled) => _slot = new(Seat(_profile, LocalRole.Alternate).Selection,
             new(CoopWriteOutcome.Rejected, Guid.NewGuid(), Guid.Empty), Canceled: canceled, GuestRelease: new(false),
             PresenceRide: new(Guid.NewGuid(), _clock.GetUtcNow(), Guid.Empty));
+        internal void RestoreCanceledLease() => _slot = new(Seat(_profile).Selection,
+            new(CoopWriteOutcome.Confirmed, Guid.NewGuid(), Guid.NewGuid()), Canceled: true);
 
         internal async Task ManualStopBoundaryAsync(TaskCompletionSource entered, Task finish)
         {
@@ -222,7 +228,8 @@ namespace SoulLink.Views
             => ManuallyStoppedAlternateDay == DateOnly.FromDateTime(_clock.Now);
         private static bool AutomaticOnlineStopped(CoopSelection _, Profile __) => false;
         private Slot? ReadSlot(CoopSelection _) => _slot;
-        private Guid? ReadLease(CoopSelection _) => _slot?.Online is { Status: CoopWriteOutcome.Confirmed } online ? online.Lease : null;
+        private Guid? ReadLease(CoopSelection _) => _slot is { Canceled: false, Online: { Status: CoopWriteOutcome.Confirmed } online }
+            ? online.Lease : null;
         private SemaphoreSlim RoleGate(CoopSelection _) => _roleGate;
         private SemaphoreSlim WriteGate(CoopSelection _) => _writeGate;
         private static bool HasUniqueSessionBinding(CoopSelection _) => true;
@@ -248,9 +255,11 @@ namespace SoulLink.Views
         private sealed class FixtureHost(CoopPresenceAccess access)
         {
             internal (CoopWriteOutcome Online, Guid CommandId) Read(CoopSelection _)
-                => (access._slot?.Online.Status ?? CoopWriteOutcome.Rejected, access._slot?.Online.CommandId ?? Guid.Empty);
+                => (access._slot is { Canceled: true, Online.Status: CoopWriteOutcome.Confirmed }
+                        ? CoopWriteOutcome.Unknown : access._slot?.Online.Status ?? CoopWriteOutcome.Rejected,
+                    access._slot?.Online.CommandId ?? Guid.Empty);
             internal Task<CoopWriteOutcome> ReconcileOnlineAsync(CoopSelection selection, Func<bool> authorize, CancellationToken ct)
-                => Task.FromResult(Read(selection).Online);
+                => Task.FromResult(access._slot?.Online.Status ?? CoopWriteOutcome.Rejected);
             internal Task<CoopWriteOutcome> ReconcileOnlineAsync(CoopSelection selection, Guid command, Func<bool> authorize, CancellationToken ct)
                 => ReconcileOnlineAsync(selection, authorize, ct);
             internal Task<CoopWriteOutcome> SetOnlineAsync(CoopSelection selection, Guid command, Func<bool> authorize, CancellationToken ct)

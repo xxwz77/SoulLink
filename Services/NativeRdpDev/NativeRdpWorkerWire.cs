@@ -15,7 +15,8 @@ internal enum NativeRdpWorkerOperation : byte
 }
 
 internal sealed record NativeRdpWorkerOpen(NativeTabApproval Approval,DeferredPeerEvidence Evidence,
-    long RasterSection,long WakeEvent,long GpuParent,uint AdapterLow,int AdapterHigh,uint Offer,bool CpuGfx=false,int RasterSlots=1,bool BitmapAlreadyTried=false)
+    long RasterSection,long WakeEvent,long GpuParent,uint AdapterLow,int AdapterHigh,uint Offer,bool CpuGfx=false,int RasterSlots=1,
+    bool BitmapAlreadyTried=false,bool EnableInputWake=false)
 {
     internal bool Graphics => GpuParent!=0;
 }
@@ -30,7 +31,8 @@ internal readonly record struct NativeRdpWorkerStarted(NativePeerOutcome Peer,Na
 [StructLayout(LayoutKind.Sequential)]
 internal readonly record struct NativeRdpBitmapPoll(ulong After,uint Wait,uint Intent,uint Copy)
 {
-    internal bool ValidFor(int slots)=>Copy<=slots && Intent<=1 && Wait is >0 and <=DevSustainSession.PollWaitMs &&
+    internal bool ValidFor(int slots)=>Copy<=slots && Intent<=1 &&
+        Wait is >=NativeManualInputController.MinimumPollMs and <=DevSustainSession.PollWaitMs &&
         (Copy==0 || Intent==0);
 }
 [StructLayout(LayoutKind.Sequential)]
@@ -40,7 +42,10 @@ internal readonly record struct NativeRdpBitmapPollResult(DevNativeOutputReply O
 internal readonly record struct NativeRdpGfxPollResult(NativeRdpBitmapPollResult Frame,A3PinnedNativeBundle.GpuManualReadout Proof,uint CodecMask);
 #endif
 [StructLayout(LayoutKind.Sequential)]
-internal readonly record struct NativeRdpGpuPoll(ulong After,uint Intent);
+internal readonly record struct NativeRdpGpuPoll(ulong After,uint Intent,uint Wait)
+{
+    internal bool Valid => Intent<=2 && Wait is >=NativeManualInputController.MinimumPollMs and <=DevSustainSession.PollWaitMs;
+}
 #if NATIVE_A3_RETAINED_GPU
 [StructLayout(LayoutKind.Sequential)]
 internal readonly record struct NativeRdpGpuPollResult(DevNativeOutputReply Poll,A3PinnedNativeBundle.GpuReadout Status);

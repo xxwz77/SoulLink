@@ -9,6 +9,7 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using SoulLink.Controls;
 using SoulLink.Models;
+using SoulLink.Services;
 
 namespace SoulLink.Views;
 
@@ -71,12 +72,29 @@ public partial class FlowEditorWindow
         Closed += (_, _) => CloseLibraryMenu();
     }
 
-    private void AddLibraryCategory(FlowNodeKind kind, string title, string description, ModuleGroup[] groups)
+    private static List<FlowNodeDef> EditorDefinitions(FlowNodeKind kind)
     {
         var definitions = FlowNodeCatalog.ByKind(kind);
-        if (!SoulLink.Services.DesktopPlugins.IsModuleRunning("qq-bot"))
+        if (kind == FlowNodeKind.Action)
+        {
+            definitions.RemoveAll(d => d.Type == FlowNodeType.ActModuleAction);
+            definitions.AddRange(FlowModuleActions.Definitions());
+        }
+        return definitions;
+    }
+
+    private static List<FlowNodeDef> LibraryDefinitions(FlowNodeKind kind)
+    {
+        var definitions = EditorDefinitions(kind);
+        if (!DesktopPlugins.IsModuleRunning("qq-bot"))
             definitions.RemoveAll(d => d.Type == FlowNodeType.ActSendQqScreenshot);
         definitions.RemoveAll(d => FlowNodeCatalog.PlanOnly(d.Type));
+        return definitions;
+    }
+
+    private void AddLibraryCategory(FlowNodeKind kind, string title, string description, ModuleGroup[] groups)
+    {
+        var definitions = LibraryDefinitions(kind);
         if (definitions.Count == 0) return;
         string accent = FlowCanvas.AccentResource(kind);
         var card = LibraryButton(title, description, accent, isCategory: true);
@@ -88,13 +106,17 @@ public partial class FlowEditorWindow
             return;
         }
 
-        card.MouseEnter += (_, _) => OpenLibraryMenu(card, definitions, groups, accent);
+        void Open()
+        {
+            if (_libraryAnchor != card) OpenLibraryMenu(card, LibraryDefinitions(kind), groups, accent);
+        }
+        card.MouseEnter += (_, _) => Open();
         card.MouseLeave += (_, _) => ScheduleLibraryClose();
-        card.Click += (_, _) => OpenLibraryMenu(card, definitions, groups, accent);
+        card.Click += (_, _) => Open();
         card.PreviewKeyDown += (_, e) =>
         {
             if (e.Key is not (Key.Enter or Key.Space or Key.Down)) return;
-            OpenLibraryMenu(card, definitions, groups, accent);
+            Open();
             _libraryEntries.FirstOrDefault()?.Button.Focus();
             e.Handled = true;
         };
@@ -158,12 +180,13 @@ public partial class FlowEditorWindow
         _closeLibraryTimer?.Stop();
         if (_libraryAnchor == anchor) return;
 
-        var remaining = definitions.ToDictionary(definition => definition.Type);
-        var entries = new List<LibraryEntry>(remaining.Count);
+        var remaining = definitions.Where(d => d.ModuleAction == null).ToDictionary(d => d.Type);
+        var entries = new List<LibraryEntry>(definitions.Count);
         foreach (var group in groups)
             foreach (var type in group.Types)
                 if (remaining.Remove(type, out var definition)) AddEntry(group.Title, definition);
-        foreach (var definition in remaining.Values) AddEntry("其他模块", definition);
+        foreach (var definition in remaining.Values.Concat(definitions.Where(d => d.ModuleAction != null)))
+            AddEntry("其他模块", definition);
 
         _libraryAnchor = anchor;
         _libraryEntries = entries.ToArray();

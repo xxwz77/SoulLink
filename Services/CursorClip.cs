@@ -22,7 +22,14 @@ namespace SoulLink.Services
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool GetClipCursor(out RECT rect);
 
-        private static readonly Ownership Clip = new(ReadClip, WriteClip);
+        [DllImport("user32.dll")]
+        private static extern int GetSystemMetrics(int index);
+
+        private static Rectangle VirtualScreen() => new(
+            GetSystemMetrics(76), GetSystemMetrics(77),  // SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN
+            GetSystemMetrics(78), GetSystemMetrics(79)); // SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN
+
+        internal static readonly Ownership Clip = new(ReadClip, WriteClip);
 
         /// <summary>本实例是否拥有待解除的光标限制。</summary>
         public static bool IsClipped => Clip.IsClipped;
@@ -53,7 +60,8 @@ namespace SoulLink.Services
         /// <summary>兜底清理本实例仍持有的限制。</summary>
         public static void ForceRelease() => Clip.Release();
 
-        internal sealed class Ownership(Func<Rectangle?> read, Func<Rectangle?, bool> write)
+        internal sealed class Ownership(Func<Rectangle?> read, Func<Rectangle?, bool> write,
+            Func<Rectangle>? virtualScreen = null)
         {
             private readonly Lock _gate = new();
             private Rectangle? _owned;
@@ -78,11 +86,40 @@ namespace SoulLink.Services
                 }
             }
 
-            internal void Release()
+            // Windows 可能在布局未变时解除 ClipCursor。只恢复本次持有的限制，不覆盖其他窗口。
+            internal bool Ensure(Rectangle? previous, Rectangle requested, bool force, out Rectangle area)
+            {
+                area = default;
+                lock (_gate)
+                {
+                    if (_owned != previous) return false;
+                    try
+                    {
+                        var desktop = virtualScreen?.Invoke() ?? VirtualScreen();
+                        area = Rectangle.Intersect(requested, desktop);
+                        if (area.Width <= 1 || area.Height <= 1 || read() is not { } current) return false;
+                        if (current != previous && current != desktop)
+                        {
+                            _owned = null;
+                            return false;
+                        }
+                        if (!force && previous == area && current == area) return true;
+                        if (!write(area)) return false;
+                        _owned = area;
+                    }
+                    catch (Exception) { return false; }
+                    try { if (read() == area) return true; }
+                    catch (Exception) { }
+                    Release(area);
+                    return false;
+                }
+            }
+
+            internal void Release(Rectangle? expected = null)
             {
                 lock (_gate)
                 {
-                    if (_owned is not { } owned) return;
+                    if (_owned is not { } owned || (expected.HasValue && expected != owned)) return;
                     try
                     {
                         if (read() is not { } current) return;

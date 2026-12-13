@@ -29,6 +29,15 @@ internal static partial class Program
                 case ["pack-bgi-task-edit", var directory, var package, var authorKey]:
                     Pack(directory, package, authorKey, officialId: "bgi-task-edit");
                     break;
+                case ["pack-bgi-anomaly", var directory, var package, var authorKey]:
+                    Pack(directory, package, authorKey, officialId: "bgi-anomaly");
+                    break;
+                case ["pack-game-automation", var directory, var package, var authorKey]:
+                    Pack(directory, package, authorKey, officialId: "game-automation");
+                    break;
+                case ["pack-coop-dogfood", var directory, var package, var authorKey]:
+                    Pack(directory, package, authorKey, officialId: "coop-dogfood");
+                    break;
                 case ["inspect", var package]:
                     Inspect(package);
                     break;
@@ -38,6 +47,9 @@ internal static partial class Program
                         pack <module-output-directory> <package.zip> <author-private-key.pem>
                         pack-soullink-rdp <module-output-directory> <package.zip> <author-private-key.pem>
                         pack-bgi-task-edit <module-output-directory> <package.zip> <author-private-key.pem>
+                        pack-bgi-anomaly <module-output-directory> <package.zip> <author-private-key.pem>
+                        pack-game-automation <module-output-directory> <package.zip> <author-private-key.pem>
+                        pack-coop-dogfood <module-output-directory> <package.zip> <author-private-key.pem>
                         inspect <package.zip>
                         """);
                     return 2;
@@ -60,6 +72,7 @@ internal static partial class Program
             throw new InvalidDataException("Keep the package and the author's private key outside the module output directory.");
         EnsureDirectory(source, create: false);
         using var signer = OpenSigner(keyPath);
+        bool worker = officialId == "game-automation";
         using var buffer = new MemoryStream();
         using (var archive = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
         {
@@ -75,7 +88,7 @@ internal static partial class Program
                 using var input = file.OpenRead();
                 long length = input.Length;
                 expandedSize += length;
-                if (expandedSize > CommunityModulePackage.ExpandedLimit)
+                if (expandedSize > (worker ? CommunityModulePackage.WorkerExpandedLimit : CommunityModulePackage.ExpandedLimit))
                     throw new InvalidDataException("The expanded package exceeds the size limit.");
                 using var entry = archive.CreateEntry(name, CompressionLevel.Optimal).Open();
                 entries.Add(new(name, length, CopyAndHash(input, entry, length)));
@@ -92,17 +105,17 @@ internal static partial class Program
         byte[] bytes = buffer.ToArray();
         if (officialId != null)
         {
-            if (bytes.Length > CommunityModulePackage.PackageLimit)
+            if (bytes.Length > (worker ? CommunityModulePackage.WorkerPackageLimit : CommunityModulePackage.PackageLimit))
                 throw new InvalidDataException($"The {officialId} package exceeds the size limit.");
             using var module = new ZipArchive(new MemoryStream(bytes), ZipArchiveMode.Read);
             if (module.GetEntry("plugin.dll") is not { Length: > 0 } ||
-                module.Entries.Any(entry => entry.FullName != "plugin.dll" &&
+                (worker ? !CommunityModulePackage.ValidWorkerArchive(module) : module.Entries.Any(entry => entry.FullName != "plugin.dll" &&
                     entry.FullName != CommunityModulePackage.AuthorProofEntry &&
-                    !(officialId == "soullink-rdp" && entry.FullName.StartsWith("rdp-native-deferred-reviewed/", StringComparison.Ordinal))))
+                    !(officialId == "soullink-rdp" && entry.FullName.StartsWith("rdp-native-deferred-reviewed/", StringComparison.Ordinal)))))
                 throw new InvalidDataException($"The {officialId} staging directory contains unexpected files.");
             var proof = module.GetEntry(CommunityModulePackage.AuthorProofEntry)!;
             var identity = CommunityModulePackage.VerifyAuthor(module, proof, "SoulLink");
-            if (officialId == "bgi-task-edit")
+            if (officialId is "bgi-task-edit" or "bgi-anomaly" or "game-automation" or "coop-dogfood")
             {
                 // Emit review input only. Repository signing and author binding are separate from author packaging.
                 using var stream = module.GetEntry("plugin.dll")!.Open();
@@ -112,14 +125,21 @@ internal static partial class Program
                 using var pe = new PEReader(dll);
                 var metadata = pe.GetMetadataReader();
                 var assembly = metadata.GetAssemblyDefinition();
-                if (metadata.GetString(assembly.Name) != "SoulLink.BgiTaskEdit.Plugin")
-                    throw new InvalidDataException("Expected the BGI task editor assembly.");
+                var (expected, title, minimum, overview) = officialId switch
+                {
+                    "bgi-anomaly" => ("BgiAnomaly", "异常识别", "7.2.3", "在「模块仓库 → BGI功能拓展 → 异常识别」单次分析游戏截图、查看建议或执行已保存的规则。轻量化BGI执行器长时间无法恢复时可按需调用。"),
+                    "game-automation" => ("GameAutomation", "轻量化BGI执行器", "7.2.3", "提供原神窗口采集、内置脚本、路线和识图资源。安装并启用后，在「联机大厅 → SoulLink-联机狗粮 → 角色与配置组」选择小号占位方式，可在「占位调试」验证路线，或在「联机盗罐」上线匹配。"),
+                    "coop-dogfood" => ("CoopDogfood", "SoulLink-联机狗粮", "7.2.4", "在「联机大厅 → SoulLink-联机狗粮 → 角色与配置组」选择小号占位方式。在「占位调试」试跑，在「日志」筛选轻量执行器。无 BGI 配置组的独立小号需要主程序 7.2.8 及执行器 1.0.17。在「联机盗罐 → 角色配置」按会话设置原神位置、队伍、角色和路线，返回首页手动上线。支持公共厅、私人房和固定车队。保存后可在自动化中添加「联机罐子上线」。"),
+                    _ => ("BgiTaskEdit", "BGI 任务编辑", "6.16.20", "按账号编辑 BetterGI 一条龙、配置组和拾取名单。启用后可从左侧栏和网页打开任务编辑器。")
+                };
+                if (metadata.GetString(assembly.Name) != $"SoulLink.{expected}.Plugin")
+                    throw new InvalidDataException("Incorrect module entry assembly.");
                 string version = assembly.Version.ToString(3);
                 WriteAtomically(output, bytes, overwrite: false);
                 Console.WriteLine(JsonSerializer.Serialize(new
                 {
-                    id = officialId, name = "BGI 任务编辑", version, minimumHostVersion = "6.16.20",
-                    category = "bgi", description = "按账号编辑 BetterGI 一条龙、配置组和拾取名单。启用后可从左侧栏和网页打开任务编辑器。",
+                    id = officialId, name = title, version, minimumHostVersion = minimum,
+                    category = "bgi", description = overview,
                     author = identity.Name, authorFingerprint = identity.Fingerprint, size = bytes.Length,
                     sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes)),
                     downloadPath = CommunityModulePackage.RepositoryPath + "packages/" + officialId + "/" + version,

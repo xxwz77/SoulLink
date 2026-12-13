@@ -193,7 +193,8 @@ public static partial class WebServer
         var channelOptions = FlowNotificationDispatcher.Channels().Select(channel =>
             channel.Name.Replace('|', '｜') + (channel.SupportsScreenshot ? "" : "（仅支持日志）") + "|" + channel.Id).ToArray();
         var nodeTypes = Enum.GetValues<FlowNodeType>().Select(FlowNodeCatalog.Get).OfType<FlowNodeDef>()
-            .Where(definition => !FlowNodeCatalog.PlanOnly(definition.Type)).DistinctBy(definition => definition.Type).Select(definition => new
+            .Where(definition => definition.Type != FlowNodeType.ActModuleAction && !FlowNodeCatalog.PlanOnly(definition.Type))
+            .DistinctBy(definition => definition.Type).Select(definition => new
             {
                 id = (int)definition.Type,
                 name = definition.Title,
@@ -451,6 +452,9 @@ public static partial class WebServer
                 FlowNodeCatalog.Get(node.Type) == null) ||
             input.Edges.Any(edge => edge == null || edge.From == null || edge.To == null || edge.Branch == null))
             return WorkbenchError("节点或连线格式无效");
+        if (input.Nodes.Any(node => node.Type == FlowNodeType.ActModuleAction) ||
+            old?.Nodes.Any(node => node.Type == FlowNodeType.ActModuleAction) == true)
+            return WorkbenchError("含桌面模块动作的流程请在电脑端编辑。");
         if (!PreserveWorkbenchLaunchSettings(input.Nodes, old, request.AccountId!))
             return WorkbenchError("请在电脑端配置流程中的本机批处理。");
         var draft = old == null ? new AutomationFlow { CreatedAt = DateTime.Now } : FlowEdits.DraftOf(old);
@@ -550,6 +554,8 @@ public static partial class WebServer
             item.AccountId == request.AccountId) : null;
         if (flow == null) return WorkbenchError("要运行的项目已删除或账号已变更");
         if (!WorkbenchCanControlFlow(config, flow)) return WorkbenchError("流程包含未开启远控权限的目标账号");
+        if (flow.Nodes.Any(node => node.Type == FlowNodeType.ActModuleAction))
+            return WorkbenchError("含桌面模块动作的流程请在电脑端执行。");
         return QueueWorkbenchJob(request, next => RunWorkbenchJobAsync(config, next, null, flow, canWrite));
     }
 

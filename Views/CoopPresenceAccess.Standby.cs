@@ -82,7 +82,13 @@ internal sealed partial class CoopPresenceAccess
     {
         var gate = RoleGate(requested);
         await gate.WaitAsync(ct).ConfigureAwait(false);
-        try { return await JoinWithConfiguredRoleAsync(requested, command, authorize, ct, manual).ConfigureAwait(false); }
+        try
+        {
+            var outcome = await JoinWithConfiguredRoleAsync(requested, command, authorize, ct, manual).ConfigureAwait(false);
+            if (manual)
+                ApplicationLog.Write("app", $"feature=coop_presence phase=manual_join seat={requested.Seat:N} attempt={command:N} result={outcome}");
+            return outcome;
+        }
         finally { gate.Release(); }
     }
 
@@ -101,6 +107,10 @@ internal sealed partial class CoopPresenceAccess
         if (status.Online is CoopWriteOutcome.Pending or CoopWriteOutcome.Unknown)
         {
             var reconciled = await Host.ReconcileOnlineAsync(current, authorize, ct).ConfigureAwait(false);
+            if (manual)
+                ApplicationLog.Write("app", $"feature=coop_presence phase=manual_reconcile seat={current.Seat:N} attempt={command:N} previous={status.Online} result={reconciled}");
+            if (reconciled == CoopWriteOutcome.Confirmed && ReadLease(current) == null)
+                return CoopWriteOutcome.Unknown;
             if (reconciled != CoopWriteOutcome.Rejected) return reconciled;
         }
         if (!manual && AutomaticOnlineStopped(configured, profile)) return CoopWriteOutcome.Rejected;
@@ -135,7 +145,11 @@ internal sealed partial class CoopPresenceAccess
                 using var response = await SendAsync(profile, "next-role", Guid.NewGuid(), null, ct).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode || await response.Content.ReadFromJsonAsync<NextRoleReceipt>(ct).ConfigureAwait(false) is not { } decision ||
                     decision.Room != RoomId || decision.Seat != profile.Seat || decision.Role is not ("main" or "alternate"))
-                    return CoopWriteOutcome.Unknown;
+                {
+                    ApplicationLog.Write("app", $"feature=coop_presence phase=next_role seat={profile.Seat:N} result=not_sent http={(int)response.StatusCode}");
+                    return response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden
+                        ? CoopWriteOutcome.Denied : CoopWriteOutcome.Rejected;
+                }
 
                 LocalRole role = decision.Role == "alternate" ? LocalRole.Alternate : LocalRole.Main;
                 if (role == attempted) return CoopWriteOutcome.RoleMismatch;
@@ -153,6 +167,17 @@ internal sealed partial class CoopPresenceAccess
             ApplicationLog.Write("app", $"feature=coop_presence seat={profile.Seat:N} phase=next_role error={error.GetType().Name}");
             return CoopWriteOutcome.Unknown;
         }
+    }
+
+    internal string ExplainRejectedManualJoin(CoopSelection selection)
+    {
+        if (Find(selection) is not { } profile || !HasUniqueSessionBinding(selection))
+            return "上线未提交，请核对角色是否绑定唯一的 Windows 会话。";
+        var now = _clock.GetLocalNow().DateTime;
+        if (RoleWindow(profile) is { } window &&
+            !window.AllowsJoin(now, RoleWindowGuestConfirmed(profile, window, now), stopped: false, manual: true))
+            return "当前已进入房主时段，本轮还没有确认占位角色上线。";
+        return "上线请求未获准，请检查远程账号、角色设置或联机日志后重试。";
     }
 
     private async Task MaintainMainRoleWindowAsync(CoopSelection selection, CancellationToken ct)

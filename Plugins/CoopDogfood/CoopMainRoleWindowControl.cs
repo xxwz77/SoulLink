@@ -81,6 +81,7 @@ internal sealed class CoopMainRoleWindowControl : StackPanel
         if (_mode.SelectedIndex == 1)
         {
             if (!CoopRideLaunch.ValidGroupName(target.StandbyGroup) ||
+                target.StandbyGroup != CoopRideRules.IndependentGuestGroup &&
                 !CoopRideLaunch.ConfigGroups(target.Account).Contains(target.StandbyGroup, StringComparer.Ordinal))
             {
                 _status.Text = "请先在「角色与配置组」为该大号绑定占位配置组。";

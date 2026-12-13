@@ -374,6 +374,8 @@ internal sealed partial class CoopPresenceAccess
     private sealed class ReleasedSeat(CoopPresenceAccess access, CoopSelection selection, Profile profile,
         CoopPresenceRide ride, CoopGameRelease release, Func<bool> current) : ICoopReleasedSeat
     {
+        public Guid RideId => ride.Ride;
+        public Guid SeatId => selection.Seat;
         public bool IsCurrent => current() &&
             access.Host.GameSeats.ReadDueGuestRelease(selection, ride.Ride)?.EventId == release.EventId &&
             (CoopGameSeatLedger.OwnsReleasedPresenceRide(access.ReadSlot(selection), ride) ||

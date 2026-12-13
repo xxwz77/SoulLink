@@ -11,14 +11,14 @@
 
         <StackPanel Margin="2,0,2,12">
             <TextBlock Text="联机大厅" Style="{StaticResource H1}" Margin="0,0,0,9" />
-            <StackPanel x:Name="LobbyTabs" Orientation="Horizontal">
+            <WrapPanel x:Name="LobbyTabs" Orientation="Horizontal">
                 <ToggleButton x:Name="SoulLinkTab" Content="SoulLink互联" IsChecked="True"
                               Style="{StaticResource ChipToggle}" Click="LobbySection_Click" />
                 <ToggleButton x:Name="MojanTab" Content="莫酱-联机狗粮" Margin="8,0,0,0" Visibility="Collapsed"
                               Style="{StaticResource ChipToggle}" Click="LobbySection_Click" />
                 <ToggleButton x:Name="CoopWaitRoomTab" Content="SoulLink-联机狗粮" Margin="8,0,0,0"
                               Visibility="Collapsed" Style="{StaticResource ChipToggle}" Click="LobbySection_Click" />
-            </StackPanel>
+            </WrapPanel>
         </StackPanel>
 
         <ContentControl x:Name="MojanHostView" Grid.Row="1" Visibility="Collapsed"

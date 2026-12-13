@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
-    <Version>1.0.0</Version>
+    <Version>1.0.2</Version>
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -9,6 +9,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="SoulLink" HintPath="$(SoulLinkHostAssembly)" Private="false" />
-    <EmbeddedResource Include="CHANGELOG.md" LogicalName="SoulLink.Module.CHANGELOG.md" />
+    <EmbeddedResource Include="Recognition/Assets/*.png" LogicalName="Screen.%(Filename).png" />
+    <ScreenIcon Include="MainUI;search;enterUID;kickButton;leaveTeam" />
+    <EmbeddedResource Include="@(ScreenIcon->'../../bgi-scripts/AAA_联机罐子/assets/RecognitionObject/%(Identity).png')" LogicalName="Screen.%(Filename).png" />
   </ItemGroup>
 </Project>

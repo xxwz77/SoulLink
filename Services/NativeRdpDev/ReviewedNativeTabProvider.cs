@@ -45,14 +45,18 @@ internal sealed class ReviewedNativeTabProvider(NativeDeferredEnrollment enroll,
     private bool CurrentApproval(NativeTabApproval plan)=>
         (plan.PermitUnattended?ReadBackgroundApproval(exact):ReadApproval(exact))==plan;
 
-    public async Task<NativePeerOpen> VerifyPeerAsync(NativeTabApproval approval,CancellationToken ct)
+    public Task<NativePeerOpen> VerifyPeerAsync(NativeTabApproval approval,CancellationToken ct) =>
+        VerifyPeerAsync(approval,null,ct);
+
+    public async Task<NativePeerOpen> VerifyPeerAsync(NativeTabApproval approval,
+        RdpSessionOperation.Session? expectedLogin,CancellationToken ct)
     {
         if(approval.Target!=exact || ct.IsCancellationRequested || !enroll.TryBeginDial(approval,out var evidence))
         {
             if(approval.PermitUnattended)ApplicationLog.Write("rdp-native-startup","pre-dial-current-approval-refused");
             return new(NativePeerOutcome.Rejected);
         }
-        var pending=new OwnedStream(enroll,approval,evidence,mount,ct
+        var pending=new OwnedStream(enroll,approval,evidence,mount,ct,expectedLogin
 #if NATIVE_A3_RETAINED_GPU
             ,A3TabGraphicsDiagnostic.SupportsSavedGpuScope(exact)?readGraphics?.Invoke(exact)??default:default
 #endif
@@ -107,6 +111,7 @@ internal sealed class ReviewedNativeTabProvider(NativeDeferredEnrollment enroll,
         private readonly NativeDeferredCredentialGate _gate;
         private readonly NativeTabConnectTiming? _timing;
         private readonly Guid _attempt;
+        private readonly RdpSessionOperation.Session? _expectedLogin;
 #if NATIVE_A3_RETAINED_GPU
         private readonly (string? Device,RdpGraphicsCodecMode Codec) _graphics;
 #endif
@@ -116,13 +121,14 @@ internal sealed class ReviewedNativeTabProvider(NativeDeferredEnrollment enroll,
         public NativePeerProof Proof=>_proof;
 
         internal OwnedStream(NativeDeferredEnrollment enroll,NativeTabApproval plan,DeferredPeerEvidence evidence,
-            ContentControl mount,CancellationToken caller
+            ContentControl mount,CancellationToken caller,RdpSessionOperation.Session? expectedLogin
 #if NATIVE_A3_RETAINED_GPU
             ,(string? Device,RdpGraphicsCodecMode Codec) graphics
 #endif
             )
         {
             (_enroll,_plan,_evidence,_mount)=(enroll,plan,evidence,mount);
+            _expectedLogin=expectedLogin;
 #if NATIVE_A3_RETAINED_GPU
             _graphics=graphics;
 #endif
@@ -279,7 +285,7 @@ internal sealed class ReviewedNativeTabProvider(NativeDeferredEnrollment enroll,
                             var handoff=candidate;
                             candidate=null;
                             var gpuLogin=await NativeGpuTabConnection.OpenAsync(_mount,_attempt,_plan,_evidence,_gate,
-                                handoff,socket,reservation,gpu.Offer,ReportFault,Current,token).ConfigureAwait(false);
+                                handoff,socket,reservation,gpu.Offer,ReportFault,Current,token,_expectedLogin).ConfigureAwait(false);
                             reservation=null;
                             transferred=gpuLogin.Session!=null;
                             var gpuOutcome=transferred ? NativePeerOutcome.Verified : gpuLogin.Outcome switch
@@ -343,7 +349,8 @@ internal sealed class ReviewedNativeTabProvider(NativeDeferredEnrollment enroll,
                         $"gfx_retained attempt={_attempt:N} stage=first-owned-frame revision={first.Revision}");
                     retainedStage="attaching-wpf";
                     var nativeView=await _mount.Dispatcher.InvokeAsync(()=>
-                        new NativeDeferredFrameConnection(_mount,peer.Value,negotiated,owned,first,_timing,retainedGfx),
+                        new NativeDeferredFrameConnection(_mount,peer.Value,negotiated,owned,first,_timing,retainedGfx,
+                            expectedWindowsLogin:_expectedLogin),
                         DispatcherPriority.Background,frameDeadline.Token).Task.ConfigureAwait(false);
                     if(retainedGfx)ApplicationLog.Write("rdp-native-startup",$"gfx_retained attempt={_attempt:N} stage=wpf-attached");
                     owned=null;

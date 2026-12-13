@@ -81,7 +81,6 @@ internal sealed partial class CoopWaitRoomControl : UserControl
     private bool IsMainRole => _role.SelectedIndex == 0;
 
     private readonly CoopLaunchSettings _launchSettings;
-    private readonly CoopAlternateIdleCloseControl _idleClose;
     private readonly CoopManualHostTaskControl _manualHostTask;
     private readonly CoopMainRoleWindowControl _mainRoleWindow;
     private readonly CoopRoomSettingsControl _roomSettings;
@@ -92,7 +91,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
     {
         _getAccess=getAccess;
         _launchSettings = launchSettings;
-        _idleClose = new CoopAlternateIdleCloseControl(launchSettings);
+        _alternateSchedule = new(launchSettings);
         _manualHostTask = new CoopManualHostTaskControl(manualHostTasks);
         _mainRoleWindow = new CoopMainRoleWindowControl(launchSettings);
         _mainRoleWindow.Saved += Render;
@@ -124,10 +123,11 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         Field(binding,"本机会话",_account);
         binding.Children.Add(_offlineEditedRole);
         editor.Children.Add(_roleTypeHint);
+        Field(FormRow(), "小号占位方式", _roleGuestMode);
         var groups = FormRow();
         _soloGroupLabel = Field(groups, "单人狗粮批发配置组（可选）", _soloGroup);
         _groupLabel = Field(groups, "联机发车配置组", _group);
-        _standbyGroupLabel = Field(groups, "小号占位配置组（可选）", _standbyGroup);
+        _standbyGroupLabel = Field(groups, "小号占位配置组", _standbyGroup);
         var commands = FormRow();
         commands.Children.Add(_generate);
         commands.Children.Add(_add);
@@ -148,7 +148,8 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         UpdateRoleFields();
         Content = BuildWorkspace(actions);
         _account.SelectionChanged += (_, _) => { if (!_loadingEditorAccounts) OnEditorAccountChanged(); };
-        _role.SelectionChanged += (_, _) => ChangeRoleSelection();
+        _role.SelectionChanged += (_, _) => { if (!_loadingEditorAccounts) ChangeRoleSelection(); };
+        _roleGuestMode.SelectionChanged += (_, _) => ChangeGuestMode();
         _offlineEditedRole.Click += (_, _) => OfflineEditedRole();
         _pickImage.Click += (_, _) => PickRoleImage();
         _importMojan.Click += (_, _) => ImportMojan();
@@ -184,17 +185,28 @@ internal sealed partial class CoopWaitRoomControl : UserControl
     private void UpdateRoleFields()
     {
         _groupLabel.Content = IsMainRole ? "联机发车配置组" : "小号占位配置组";
+        _group.Visibility = _groupLabel.Visibility = IsMainRole || !IndependentRoleGuest ? Visibility.Visible : Visibility.Collapsed;
         _soloGroup.Visibility = _soloGroupLabel.Visibility = IsMainRole ? Visibility.Visible : Visibility.Collapsed;
-        _standbyGroup.Visibility = _standbyGroupLabel.Visibility = _soloGroup.Visibility;
+        _standbyGroup.Visibility = _standbyGroupLabel.Visibility = IsMainRole && RoleGuestMode == GuestRoleMode.BetterGi
+            ? Visibility.Visible : Visibility.Collapsed;
+        _generate.Visibility = _group.Visibility;
+        RefreshGuestModeEditor();
     }
 
     private void ChangeRoleSelection()
     {
-        UpdateRoleFields();
-        string? group = _group.SelectedItem as string;
-        string opposite = IsMainRole ? CoopGroupTemplates.AlternateName : CoopGroupTemplates.MainName;
-        if (string.Equals(group, opposite, StringComparison.OrdinalIgnoreCase)) group = null;
-        RefreshGroups(group, _soloGroup.SelectedItem as string, _standbyGroup.SelectedItem as string);
+        if (IsMainRole)
+        {
+            if (_alternateGuestDraft == GuestRoleMode.BetterGi) _alternateGroupDraft = _group.SelectedItem as string;
+            RefreshGroups(_mainGroupDraft, _soloGroupDraft, _standbyGroupDraft);
+        }
+        else
+        {
+            _mainGroupDraft = _group.SelectedItem as string;
+            _soloGroupDraft = _soloGroup.SelectedItem as string;
+            if (_mainGuestDraft == GuestRoleMode.BetterGi) _standbyGroupDraft = _standbyGroup.SelectedItem as string;
+            RefreshGroups(_alternateGroupDraft);
+        }
         UpdateRoleTypeEditor();
     }
 
@@ -204,6 +216,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         var saved = _editing is { } selection ? access?.ReadRoleSettings(selection) : null;
         bool needsOffline = _editing is { } editing && saved != null && access?.IsRoleOffline(editing) != true;
         _nickname.IsEnabled = _uid.IsEnabled = _role.IsEnabled = !_editing.HasValue || saved != null && !needsOffline;
+        RefreshGuestModeEditor();
         _offlineEditedRole.Visibility = needsOffline ? Visibility.Visible : Visibility.Collapsed;
         _offlineEditedRole.IsEnabled = !_roomRefreshing;
         _roleTypeHint.Text = needsOffline ? "确认下线后可以修改昵称、游戏 UID 和角色类型。"
@@ -402,11 +415,12 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         _importChoices.Visibility = Visibility.Collapsed;
     }
 
-    private void OnEditorAccountChanged()
+    private void OnEditorAccountChanged(bool reload = false)
     {
         var accountId = _account.SelectedValue as string;
         _importMojan.IsEnabled = accountId != null;
-        if (accountId != _editorAccountId)
+        bool changed = accountId != _editorAccountId;
+        if (changed)
         {
             _editorAccountId = accountId;
             InvalidateImportChoices();
@@ -416,23 +430,30 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                 bool clearUid = draft.NewRole && _uid.Text == draft.Uid;
                 if (draft.NewRole && _nickname.Text == draft.Name) _nickname.Clear();
                 if (clearUid) _uid.Clear();
-                if (draft.NewRole && draft.ImportedRoleIndex == _role.SelectedIndex) _role.SelectedIndex = draft.PreviousRoleIndex;
+                if (draft.NewRole && draft.ImportedRoleIndex == _role.SelectedIndex) SelectEditorRole(draft.PreviousRoleIndex);
                 if (clearUid || draft.Image != null && ReferenceEquals(_nameImage, draft.Image))
                     SetRoleImage(_editing is { } editing && _getAccess() is CoopPresenceAccess access ? access.ReadRoleImage(editing) : null);
                 _status.Text = "已切换会话，请核对当前角色资料。";
             }
         }
-        RefreshGroups();
+        if (!changed && !reload) return;
+        var saved = _editing is { } selection && _getAccess() is CoopPresenceAccess owner &&
+            owner.ReadRoleSettings(selection) is { } stored && stored.LocalAccountId == accountId ? stored : null;
+        LoadGuestModeDraft(accountId, saved);
+        RefreshGroups(IsMainRole ? _mainGroupDraft : _alternateGroupDraft, _soloGroupDraft, _standbyGroupDraft);
     }
     internal bool IsBusy => !_pending.IsCompleted || !_schedule.Pending.IsCompleted || !_alternateSchedule.Pending.IsCompleted ||
-        !_rideReportPending.IsCompleted || _roomSettings.IsSaving;
+        !_rideReportPending.IsCompleted || _roomSettings.IsSaving || _scheduleGamePicker.Choosing || _potGamePicker.Choosing ||
+        _routePanels.Values.Any(panel => panel.Busy);
     internal async Task StopAsync()
     {
         SetActive(false);
+        var panels = _routePanels.Values.ToArray();
+        foreach (var panel in panels) panel.Cancel();
         // Drain all readers. A completed history query cannot own a seat or a schedule.
         var reads = Task.WhenAll([_readEvents, _readRides, .. _boardReads]);
         var work = Task.WhenAll(_pending, _rideReportPending, _adminMenuWork, _schedule.Pending,
-            _alternateSchedule.Pending, _roomSettings.Pending);
+            _alternateSchedule.Pending, _roomSettings.Pending, Task.WhenAll(panels.Select(panel => panel.Pending)));
         try { await reads; }
         catch (OperationCanceledException) when (reads.IsCanceled) { }
         catch (Exception ex)
@@ -447,6 +468,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         if (active)
         {
             _activity=new();
+            DesktopPlugins.Changed += UpdatePotSection;
             foreach (var refresh in _refreshBoards) refresh();
             _ticker=TickHub.Register("coop.online.members",5,() =>
             {
@@ -460,6 +482,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         }
         else
         {
+            DesktopPlugins.Changed -= UpdatePotSection;
             _ticker?.Dispose();
             _ticker=null;
             _activity!.Cancel();
@@ -470,6 +493,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
             _activity.Dispose();
             _activity=null;
         }
+        UpdatePotSection();
         UpdateScheduleSubscription();
         UpdateRideHistorySubscription();
     }
@@ -510,15 +534,18 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                 (preferred == null && accounts.Length == 1 ? accounts[0] : null);
         }
         finally { _loadingEditorAccounts = false; }
-        OnEditorAccountChanged();
+        OnEditorAccountChanged(reload: true);
     }
 
     private void RefreshGroups(string? preferred = null, string? preferredSolo = null, string? preferredStandby = null)
     {
-        string[] groups = _account.SelectedItem is Account account ? CoopRideLaunch.ConfigGroups(account) : [];
+        UpdateRoleFields();
+        bool usesBgiGroups = IsMainRole || !IndependentRoleGuest;
+        string[] groups = usesBgiGroups && _account.SelectedItem is Account account ? CoopRideLaunch.ConfigGroups(account) : [];
         _group.ItemsSource = groups;
         object[] optional = [NoGroup, ..groups];
-        _soloGroup.ItemsSource = _standbyGroup.ItemsSource = optional;
+        _soloGroup.ItemsSource = optional;
+        _standbyGroup.ItemsSource = groups;
         string roleGroup = IsMainRole ? CoopGroupTemplates.MainName : CoopGroupTemplates.AlternateName;
         string opposite = IsMainRole ? CoopGroupTemplates.AlternateName : CoopGroupTemplates.MainName;
         _group.SelectedItem = preferred == null
@@ -527,9 +554,9 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                 !string.Equals(groups[0], opposite, StringComparison.OrdinalIgnoreCase) ? groups[0] : null)
             : MatchGroup(preferred);
         _soloGroup.SelectedItem = (object?)MatchGroup(preferredSolo ?? "") ?? NoGroup;
-        _standbyGroup.SelectedItem = (object?)MatchGroup(preferredStandby ?? "") ?? NoGroup;
-        _group.IsEnabled = _soloGroup.IsEnabled = groups.Length > 0;
-        _generate.IsEnabled = _account.SelectedItem is Account;
+        _standbyGroup.SelectedItem = MatchGroup(preferredStandby ?? CoopGroupTemplates.AlternateName);
+        _group.IsEnabled = _soloGroup.IsEnabled = _standbyGroup.IsEnabled = groups.Length > 0;
+        _generate.IsEnabled = usesBgiGroups && _account.SelectedItem is Account;
         _soloGroup.ToolTip = _group.ToolTip = _account.SelectedItem == null ? "请先选择本机会话。"
             : groups.Length == 0 ? "该会话的 BetterGI 目录里没有可选配置组。" : null;
         string? MatchGroup(string name) => groups.FirstOrDefault(group => string.Equals(group, name, StringComparison.OrdinalIgnoreCase));
@@ -537,7 +564,8 @@ internal sealed partial class CoopWaitRoomControl : UserControl
 
     private void GenerateGroups()
     {
-        if (_activity is not { } activity || IsBusy || _account.SelectedItem is not Account account) return;
+        if (_activity is not { } activity || IsBusy || _account.SelectedItem is not Account account ||
+            !IsMainRole && IndependentRoleGuest) return;
         bool main = IsMainRole;
         var templates = main ? CoopGroupTemplates.TemplateSet.All : CoopGroupTemplates.TemplateSet.AlternateOnly;
         string title = main ? "生成大号配置组" : "生成小号配置组";
@@ -546,7 +574,8 @@ internal sealed partial class CoopWaitRoomControl : UserControl
             : $"「{CoopGroupTemplates.AlternateName}」";
         if (!ThemedMessage.Confirm(Window.GetWindow(this), title,
                 $"将为「{account.UserName}」生成 {names}。若该会话的 BetterGI 正在运行，生成时会关闭它并中断当前任务，完成后重新打开原先运行的普通 BetterGI 进程。继续吗？") ||
-            IsBusy || !ReferenceEquals(_activity, activity) || !ReferenceEquals(_account.SelectedItem, account) || IsMainRole != main) return;
+            IsBusy || !ReferenceEquals(_activity, activity) || !ReferenceEquals(_account.SelectedItem, account) || IsMainRole != main ||
+            !main && IndependentRoleGuest) return;
         _pending = GenerateGroupsAsync(account, templates, activity.Token);
     }
 
@@ -613,9 +642,8 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         _roleEditor.IsExpanded = true;
         _nickname.Text = saved.Name;
         _uid.Text = saved.Uid;
-        _role.SelectedIndex = saved.Main ? 0 : 1;
+        SelectEditorRole(saved.Main ? 0 : 1);
         LoadAccounts(saved.LocalAccountId);
-        RefreshGroups(saved.GroupName, saved.SoloGroupName, saved.StandbyGroupName);
         var image = access.ReadRoleImage(seat.Selection);
         SetRoleImage(image);
         _status.Text = access.RoleImageDiffersFromActiveLease(seat.Selection, image)
@@ -638,7 +666,8 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         _nickname.Clear();
         _uid.Clear();
         SetRoleImage(null);
-        _role.SelectedIndex = 0;
+        SelectEditorRole(0);
+        LoadGuestModeDraft(_account.SelectedValue as string, null);
         RefreshGroups();
         _add.Content = "添加角色";
         _cancelEdit.Visibility = Visibility.Collapsed;
@@ -657,14 +686,19 @@ internal sealed partial class CoopWaitRoomControl : UserControl
     {
         try
         {
-            if (_account.SelectedItem is not Account account || _group.SelectedItem is not string groupName)
-                throw new ArgumentException("请选择本机会话和联机发车配置组。");
+            if (_account.SelectedItem is not Account account)
+                throw new ArgumentException("请选择本机会话。");
             string accountId = account.Id;
+            bool independent = IndependentRoleGuest;
+            string groupName = !IsMainRole && independent ? CoopRideRules.IndependentGuestGroup :
+                _group.SelectedItem as string ?? throw new ArgumentException(IsMainRole ? "请选择联机发车配置组。" : "请选择小号占位配置组。");
             if (_importedDraft is { Image: { } importedImage } draft && ReferenceEquals(importedImage, _nameImage) &&
                 (draft.AccountId != accountId || draft.Uid != _uid.Text.Trim()))
                 throw new ArgumentException("会话或 UID 已变更，请重新选择该角色的截图。");
             string soloGroupName = IsMainRole ? _soloGroup.SelectedItem as string ?? "" : "";
-            string standbyGroupName = IsMainRole ? _standbyGroup.SelectedItem as string ?? "" : "";
+            string standbyGroupName = !IsMainRole || RoleGuestMode == GuestRoleMode.None ? "" : independent
+                ? CoopRideRules.IndependentGuestGroup
+                : _standbyGroup.SelectedItem as string ?? throw new ArgumentException("请选择小号占位配置组，或选择不兼任小号。");
             if (_editing is { } selection)
             {
                 var saved = access.ReadRoleSettings(selection) ?? throw new InvalidOperationException("当前找不到这个角色。");
@@ -690,8 +724,10 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                 if (ct.IsCancellationRequested || _editing != selection || _getAccess() != access) return;
                 if (access.ReadRoleSettings(selection) is not { } current || (current.Name, current.Uid) != (saved.Name, saved.Uid))
                     throw new InvalidOperationException("角色资料已变化，请重新打开编辑。");
+                PrepareGuestModeSave(accountId, independent);
                 await access.UpdateRoleSettingsAsync(selection, accountId, groupName, saved.Requeue, saved.Cutoff,
                     soloGroupName, ct, nameImage: replacement, standbyGroupName: standbyGroupName, mainRole: main, identity: identity);
+                CommitGuestMode(accountId, independent);
                 if (ct.IsCancellationRequested) return;
                 FinishEdit();
                 LoadSessions();
@@ -717,14 +753,18 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                     throw new ArgumentException("原昵称截图缺失，请添加自己的游戏昵称截图。");
                 _roleEditor.IsEnabled = false;
                 _edit.IsEnabled = false;
+                string groupSummary = !target.Main && independent ? "轻量化BGI执行器占位" : $"配置组「{groupName}」";
+                if (target.Main && independent) groupSummary += " · 兼任独立小号";
                 if (!ThemedMessage.Confirm(Window.GetWindow(this), "重新绑定联机角色",
                     $"「{existing.Seat.Label}」的原会话已移除或解绑。要绑定到「{account.UserName}」吗？\n" +
-                    $"昵称「{target.Name}」 · {(target.Main ? "大号" : "小号")} · 配置组「{groupName}」\n" +
+                    $"昵称「{target.Name}」 · {(target.Main ? "大号" : "小号")} · {groupSummary}\n" +
                     (image == null ? "沿用原昵称截图。" : "使用本次选择的昵称截图。") +
                     (saved.Main == target.Main ? "绑定后请核对狗粮排程。" : "角色类型将改变，需要重新配置狗粮排程。"))) return;
                 if (ct.IsCancellationRequested || _getAccess() != access || _editing != null || !CanAddRole ||
                     !ReferenceEquals(_account.SelectedItem, account)) return;
+                PrepareGuestModeSave(accountId, independent);
                 await existing.RebindAsync(access, target, image, ct);
+                CommitGuestMode(accountId, independent);
                 if (ct.IsCancellationRequested) return;
                 FinishEdit();
                 LoadSessions();
@@ -737,8 +777,10 @@ internal sealed partial class CoopWaitRoomControl : UserControl
             {
                 if (_nameImage is not { } nameImage)
                     throw new ArgumentException("请添加自己的游戏昵称截图。");
+                PrepareGuestModeSave(accountId, independent);
                 var added = access.AddProfile(_nickname.Text, _uid.Text, IsMainRole, accountId, groupName,
                     requeue: false, cutoff: null, soloGroupName: soloGroupName, nameImage: nameImage, standbyGroupName: standbyGroupName);
+                CommitGuestMode(accountId, independent);
                 InvalidateImportChoices();
                 _importedDraft = null;
                 SelectSession(accountId);
@@ -752,7 +794,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException or
-            System.Security.Cryptography.CryptographicException)
+            System.Security.Cryptography.CryptographicException or System.Text.Json.JsonException)
         { _status.Text = e is UnauthorizedAccessException ? "无法保存角色资料，请检查图片文件夹的访问权限。" : e.Message; }
         finally
         {
@@ -939,8 +981,14 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                     bool standby = access.ReadRoleSettings(s)?.Main == true && access.CurrentLeaseRole(s).Role == LocalRole.Alternate;
                     message = result == CoopWriteOutcome.Confirmed ? standby ? "已上线，本次为占位角色。" : "已上线。"
                         : ReadHostModerationReason?.Invoke(access, s) == "frozen" ? "当前角色或账号的联机资格已冻结，解冻后可重新上线。"
-                        : result == CoopWriteOutcome.Denied && !RemoteLink.State.SignedIn ? "请登录远程账号以核对本日发车记录。"
-                        : "上线结果待核对。";
+                        : result switch
+                        {
+                            CoopWriteOutcome.Denied => RemoteLink.State.SignedIn ? "上线授权未通过，请核对 SoulLink 登录状态与联机狗粮权限。"
+                                : "请登录 SoulLink 远程账号后再上线。",
+                            CoopWriteOutcome.RoleMismatch => "房间确认的候车角色已变化，请刷新后重试。",
+                            CoopWriteOutcome.Rejected => access.ExplainRejectedManualJoin(s),
+                            _ => "上线结果待核对。已有未确认请求时，再次点击会先核对原请求。",
+                        };
                 }
                 else if (!await access.OfflineAsync(s, ct)) message = "下线结果待核对。";
                 else message = access.StoppedUntilNextStart(s) is { } start

@@ -31,6 +31,14 @@ try
     CoopPresenceAccess Open() => new(root.FullName, TimeProvider.System, new HttpClientHandler(), startHeartbeat: false);
     using var access = Open();
     var seat = access.AddProfile("demo", uid, true, old.Id, "old", false, null, "", png.ToArray());
+    Check(RemoteLink.CoopOwnerSession == null, "fixture has no remote account or HTTP activity");
+    foreach (var _ in Enumerable.Range(0, 2))
+    {
+        var rejected = Guid.NewGuid();
+        Check(await access.JoinOnlineAsync(seat.Selection, rejected, () => true, default) == CoopWriteOutcome.Denied &&
+            access.Host.ReadOnline(seat.Selection, rejected) == CoopWriteOutcome.Denied,
+            "unauthorized ticket before a write is a settled refusal and does not trap later manual joins");
+    }
     var image = access.ReadRoleImage(seat.Selection)!;
     var binding = CoopRoleBinding.Find(access, uid)!;
     var target = new CoopRoleSettings("demo", uid, true, current.Id, "launch", false, null, "solo", "standby");

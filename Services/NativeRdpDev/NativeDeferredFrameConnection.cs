@@ -27,29 +27,51 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
     private readonly Action? _wakeReader;
     private readonly NativeTabConnectTiming? _connectTiming;
     private readonly IExactWindowsSessionHint? _remoteHint;
+    private readonly RdpSessionOperation.Session? _expectedWindowsLogin;
     private NativeTabLogoffCommand.Owner? _windowsOwner;
     private RdpSessionOperation.Session? _windowsReconnectLogin;
     private NativeBgiRemoteIdle? _remoteIdle;
     private long _nextWindowsCheck;
     private readonly NativeManualCaptureView? _interaction;
     private readonly CancellationTokenSource _lifetime=new();
-    private readonly Task<NativeTabDisconnect> _running;
+    private readonly Task _running;
+    private readonly NativeCpuTransportHealth _health;
+    private readonly Func<ValueTask>? _retireWorker;
+    private readonly TaskCompletionSource<NativeTabDisconnect> _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly NativeTabCopySample? _copySample;
     private readonly bool _leasePresentation,_readOnlyGfx;
-    private int _disposed,_manualBlockedForVisual;
+    private int _disposed,_manualBlockedForVisual,_sameStreamInputConfirmed;
     public NativePeerProof Binding {get;}
     public DevRdpRasterSize? NegotiatedSize {get;}
-    public Task<NativeTabDisconnect> Disconnected=>_running;
+    public Task<NativeTabDisconnect> Disconnected=>_ended.Task;
     public RdpSessionOperation.Session? WindowsReconnectLogin=>Volatile.Read(ref _windowsReconnectLogin);
+    public RdpSessionOperation.Session? CurrentWindowsLogin=>Volatile.Read(ref _windowsOwner)?.Windows;
+    public void ConfirmSameStreamInput()
+    {
+        Volatile.Write(ref _sameStreamInputConfirmed,1);
+        if (!_mount.Dispatcher.HasShutdownStarted)
+            _ = _mount.Dispatcher.InvokeAsync(() =>
+            {
+                if (Volatile.Read(ref _disposed)==0 && ReferenceEquals(_mount.Content,_viewport)) SyncViewportDemand();
+            },DispatcherPriority.Background);
+    }
+
+    private bool CanUseConfirmedWindowsLogin() => _expectedWindowsLogin == null ||
+        Volatile.Read(ref _sameStreamInputConfirmed) != 0 && CurrentWindowsLogin is { } actual &&
+        RdpReconnectSession.SameLogin(actual,_expectedWindowsLogin);
 
     internal NativeDeferredFrameConnection(ContentControl mount,NativePeerProof proof,DevRdpRasterSize raster,
         IDevEnduranceSession native,EnduranceFrame first,NativeTabConnectTiming? connectTiming=null,bool readOnlyGfx=false,
-        bool cpuGfx=false)
+        bool cpuGfx=false,TimeSpan pollTimeout=default,TimeSpan paintWarning=default,Func<ValueTask>? retireWorker=null,
+        RdpSessionOperation.Session? expectedWindowsLogin=null,TimeSpan manualPollTimeout=default)
     {
         mount.Dispatcher.VerifyAccess();
         if(!first.IsBounded || first.Width!=raster.Width || first.Height!=raster.Height || first.Attempt!=native.Attempt)
             throw new InvalidOperationException("Incomplete owned first frame");
         (_mount,Binding,NegotiatedSize,_native)=(mount,proof,raster,native);
+        _expectedWindowsLogin=expectedWindowsLogin;
+        _retireWorker=retireWorker;
+        _health=new(Environment.TickCount64,pollTimeout,paintWarning);
         _timing=NativeTabInputTiming.Create(proof.TransportId);
         _wakeReader=(native as IDevInputWakeHint)?.WakeOnInput;
         bool exactA3=BoundDevA3.IsInstalledAcceptanceHost && proof.Approval.Target.Profile=="A3";
@@ -76,6 +98,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
             _copySample==null?null:_copySample.CheckPixels){WriteMappedPixels=WriteMappedBitmap};
         void ObserveCommitted(long revision,int width,int height,int stride,ReadOnlySpan<byte> pixels)
         {
+            _health.Painted(Environment.TickCount64,revision);
             if(cpuGfx && native is DevSustainSession session)_viewport.CodecMask=session.CodecMask;
             _visualTiming?.Committed(revision,width,height,stride,pixels);
             _viewport.RemoteMaskFrame.ObserveCommitted(width,height,stride,pixels);
@@ -112,29 +135,37 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
                 Volatile.Read(ref _windowsOwner) is {} owner && windows.ReadWindowsSessionHint()==owner.Wire?owner:null;
         }
         _view=_presenter.BindPresentation(this,1);
-        _viewport.CommitInitialFrame=()=>_presenter.CommitHiddenFirstFrame(_view);
+        _viewport.CommitInitialFrame=()=>
+        {
+            if (CanUseConfirmedWindowsLogin()) _presenter.CommitHiddenFirstFrame(_view);
+        };
         if(!readOnlyGfx && native is IExactNativeManualInput {SupportsVerifiedManualInput:true} manual &&
             first.Attempt.Id==proof.TransportId)
         {
             _manual=manual;
-            _controller=new(first.Attempt.Id,timing:_timing,visualTiming:_visualTiming,wakeReader:_wakeReader);
+            _controller=new(first.Attempt.Id,timing:_timing,visualTiming:_visualTiming,wakeReader:_wakeReader,
+                manualPollTimeout:manualPollTimeout);
             _interaction=new(image,_controller,()=>
-                Volatile.Read(ref _manualBlockedForVisual)==0 && _presenter.ReadManualPresented(_view) is {} mark
+                CanUseConfirmedWindowsLogin() && Volatile.Read(ref _manualBlockedForVisual)==0 &&
+                _presenter.ReadManualPresented(_view) is {} mark
                     ? manual.ReadManualScope(mark.Serial,(ulong)mark.Painted) : null);
             _viewport.Tag=_interaction;
         }
         _presentation=new(mount,plan=>
         {
-            Volatile.Write(ref _manualBlockedForVisual,plan.Manual?0:1);
-            if(!plan.Manual)_interaction?.Relock();
+            bool confirmed=CanUseConfirmedWindowsLogin();
+            _health.SetDrawing(confirmed && plan.Draw);
+            Volatile.Write(ref _manualBlockedForVisual,confirmed && plan.Manual?0:1);
+            if(!confirmed || !plan.Manual)_interaction?.Relock();
             _presenter.SetForegroundFrozen(_view,plan.Freeze);
-            _presenter.SetPresentationVisible(_view,plan.Draw || plan.CaptureMask);
+            _presenter.SetPresentationVisible(_view,confirmed && (plan.Draw || plan.CaptureMask));
             // GFX buffers already represent completed frames. BitmapSweep only applies to rectangle updates.
             _presenter.SetBitmapCoalescing(_view,plan.CoalesceBitmaps && !readOnlyGfx && !cpuGfx);
-            image.Visibility=plan.Draw || !plan.ConcealUnconfirmedMask && plan.Freeze && _presenter.VisibleRevision(_view)>0
+            image.Visibility=confirmed && (plan.Draw || !plan.ConcealUnconfirmedMask && plan.Freeze && _presenter.VisibleRevision(_view)>0)
                 ?Visibility.Visible:Visibility.Hidden;
-            image.IsHitTestVisible=plan.Manual && !readOnlyGfx;
+            image.IsHitTestVisible=confirmed && plan.Manual && !readOnlyGfx;
         },()=>_presenter.VisibleRevision(_view)??0,()=>_presenter.NativeCommits,()=>_presenter.HasPendingPaint(_view));
+        if (expectedWindowsLogin != null) _mount.Visibility=Visibility.Collapsed;
         _mount.Content=_viewport;
         _owner = Window.GetWindow(_mount);
         if (_owner != null) _owner.StateChanged += OwnerStateChanged;
@@ -142,8 +173,48 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
         Fit(raster);
         SyncViewportDemand();
         Post(first);
-        _running=Task.Run(Pump);
+        _running=Task.Run(RunAsync);
     }
+
+    // The lifecycle already wakes once per second off the Dispatcher. Never call
+    // a presenter, take the native operation lock or send a second poll here.
+    public void CheckTransportHealth()
+    {
+        if (_ended.Task.IsCompleted || _lifetime.IsCancellationRequested) return;
+        var original = WindowsReconnectLogin;
+        bool disconnected = false;
+        if (original != null && !WtsSessionQuery.IsActive(original.Id))
+        {
+            try
+            {
+                // WTSConnected, a failed query and a recycled ID are not proof of disconnection.
+                disconnected = RdpSessionOperation.Inspect(original.Id, requireActualDisconnectedState:true) is { State:"Disc" } same
+                    && RdpReconnectSession.SameLogin(same, original);
+            }
+            catch (SystemException) { /* Unknown session state leaves the current connection alone. */ }
+        }
+        long now = Environment.TickCount64;
+        var notice = _health.Check(now, disconnected);
+        if (notice == NativeCpuTransportHealth.Notice.None || _ended.Task.IsCompleted) return;
+        WriteHealth(notice.ToString(), now);
+        if (notice == NativeCpuTransportHealth.Notice.PaintDelayed)
+        {
+            // Only a previously failed local write is retried. A pending render or
+            // slow desktop remains on its current transport without another dial.
+            _presenter.RetryLocalPaintOnce(_view);
+        }
+        if (notice is NativeCpuTransportHealth.Notice.SessionDisconnected or NativeCpuTransportHealth.Notice.PollStalled &&
+            _ended.TrySetResult(NativeTabDisconnect.TransportLost))
+        {
+            Volatile.Write(ref _manualBlockedForVisual,1);
+            _lifetime.Cancel();
+            _wakeReader?.Invoke();
+        }
+    }
+
+    private void WriteHealth(string reason,long now) =>
+        ApplicationLog.Write("rdp-native-startup",
+            $"attempt={_native.Attempt.Id:N} stage=cpu-health reason={reason} session={WindowsReconnectLogin?.Id ?? 0} {_health.Describe(now)}");
 
     private void VisibleChanged(object sender, DependencyPropertyChangedEventArgs changed) => SyncViewportDemand();
 
@@ -155,7 +226,8 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
 
     private void SyncViewportDemand()
     {
-        bool visible = _mount.IsVisible && _owner is { IsVisible: true, WindowState: not WindowState.Minimized };
+        bool visible = CanUseConfirmedWindowsLogin() && _mount.IsVisible &&
+            _owner is { IsVisible: true, WindowState: not WindowState.Minimized };
         _presentation.SetViewportVisible(visible && NativeRdpWindowVisibility.CanPresent(_mount));
         if (!visible)
         {
@@ -188,18 +260,44 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
             !frame.IsBounded)return false;
         var pixels=frame.Packet[frame.SourceOffset..];
         _visualTiming?.Received(frame.Revision,frame.Width,frame.Height,frame.Width*4,pixels);
+        bool staged;
         if(_leasePresentation && _presenter.PostLeased(_view,frame))
         {
             _copySample?.LeaseQueued();
-            return true;
+            staged=true;
         }
-        bool staged=_presenter.PostCompleted(_view,frame.Revision,frame.Width,frame.Height,frame.Width*4,pixels);
-        if(staged)_copySample?.StageWrite();
+        else
+        {
+            staged=_presenter.PostCompleted(_view,frame.Revision,frame.Width,frame.Height,frame.Width*4,pixels);
+            if(staged)_copySample?.StageWrite();
+        }
+        if(staged)_health.Posted(Environment.TickCount64,frame.Revision);
         return staged;
+    }
+
+    private async Task RunAsync()
+    {
+        var result=NativeTabDisconnect.Unknown;
+        try { result=await Pump().ConfigureAwait(false); }
+        finally
+        {
+            Volatile.Write(ref _manualBlockedForVisual,1);
+            Volatile.Write(ref _windowsOwner,null);
+            _ended.TrySetResult(result);
+            WriteHealth("receive-ended", Environment.TickCount64);
+            _presentation.Dispose();
+            _presenter.EndPresentation(_view);
+            _interaction?.StopFromOwner();
+            if(_manual!=null && _controller!=null)_controller.Pump(static()=>null,_manual);
+            _timing?.Flush();
+            _connectTiming?.Finish();
+        }
     }
 
     private async Task<NativeTabDisconnect> Pump()
     {
+        Func<NativeManualScope?>? readManualScope = _interaction is { } interaction
+            ? () => CanUseConfirmedWindowsLogin()?interaction.WorkerScope():null : null;
         string? reportedOutput=null;
         bool sampleOutput=_remoteHint!=null && InputTrace.Enabled &&
             Environment.GetEnvironmentVariable("SOULLINK_RDP_OUTPUT_SAMPLE")=="1";
@@ -211,9 +309,12 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
             while(!_lifetime.IsCancellationRequested)
             {
                 RefreshWindowsOwner();
-                if(_manual!=null && _controller!=null && _interaction!=null &&
-                    !_controller.Pump(_interaction.WorkerScope,_manual))return NativeTabDisconnect.Ended;
+                if(_manual!=null && _controller!=null && readManualScope!=null &&
+                    !_controller.Pump(readManualScope,_manual))
+                    return NativeTabDisconnect.Ended;
                 var plan=_presentation.PlanPoll();
+                if(_controller!=null)
+                    plan=plan with {PollWaitMs=_controller.PollWaitMs(Volatile.Read(ref _manualBlockedForVisual)==0)};
                 if(_copySample!=null)plan=plan with {Accounting=_copySample.Native};
                 bool requestedRemotePause=plan.RequestsRemotePause;
                 if(_remoteIdle!=null)
@@ -225,6 +326,8 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
                     _timing.ReadFrameAsync(_native,plan,_lifetime.Token)).ConfigureAwait(false);
                 using var frame=next.Frame;
                 if(next.Attempt!=_native.Attempt)return NativeTabDisconnect.Unknown;
+                _health.Poll(Environment.TickCount64,next.AcceptedPdus,
+                    _native is DevSustainSession session ? session.DecodedSequence : frame?.Revision ?? 0);
                 if(InputTrace.Enabled && (requestedRemotePause || reportedOutput!=null))
                 {
                     string stage=requestedRemotePause
@@ -279,17 +382,6 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
                 $"画面接收发生异常，已停止当前接收任务。attempt={_native.Attempt.Id:N} error={error.GetType().Name} code=0x{error.HResult:X8}");
             return NativeTabDisconnect.Unknown;
         }
-        finally
-        {
-            Volatile.Write(ref _windowsOwner,null);
-            _presentation.Dispose();
-            Volatile.Write(ref _manualBlockedForVisual,1);
-            _presenter.EndPresentation(_view);
-            _interaction?.StopFromOwner();
-            if(_manual!=null && _controller!=null)_controller.Pump(static()=>null,_manual);
-            _timing?.Flush();
-            _connectTiming?.Finish();
-        }
     }
 
     private void RefreshWindowsOwner()
@@ -325,10 +417,26 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
     public async ValueTask DisposeAsync()
     {
         if(Interlocked.Exchange(ref _disposed,1)!=0)return;
-        _interaction?.StopFromOwner();
+        // Revoke input synchronously. The receiver releases the capture once on exit;
+        // posting to a congested dispatcher must never precede transport cancellation.
+        Volatile.Write(ref _manualBlockedForVisual,1);
         _lifetime.Cancel();
         _wakeReader?.Invoke();
-        try{await _running.ConfigureAwait(false);}
+        try
+        {
+            if (_retireWorker != null && !_running.IsCompleted)
+            {
+                // Allow an in-flight poll and manual relock to finish first. A stuck parent
+                // must not keep the child alive indefinitely. Never free a lease in use.
+                var completed = await Task.WhenAny(_running,Task.Delay(TimeSpan.FromSeconds(3))).ConfigureAwait(false);
+                if (completed != _running)
+                {
+                    WriteHealth("worker-retire",Environment.TickCount64);
+                    await _retireWorker().ConfigureAwait(false);
+                }
+            }
+            await _running.ConfigureAwait(false);
+        }
         finally
         {
             try{await _native.DisposeAsync().ConfigureAwait(false);}

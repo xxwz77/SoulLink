@@ -11,6 +11,8 @@
     <Compile Include="BgiStartGuardStubs.cs" />
     <Compile Include="BgiStartGuardRelayStub.cs" />
     <Compile Include="..\..\Services\BgiStartGuard.cs" />
+    <Compile Include="..\..\Services\BgiGroupWrite.cs" />
+    <Compile Include="..\..\Services\BgiProcessProbe.cs" />
     <Compile Include="..\..\Services\BgiTaskPreparer.cs" />
   </ItemGroup>
 </Project>

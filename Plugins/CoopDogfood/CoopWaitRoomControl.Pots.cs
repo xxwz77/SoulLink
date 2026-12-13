@@ -1,0 +1,262 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using SoulLink.CoopSeat;
+using SoulLink.Plugins;
+using SoulLink.Plugins.CoopDogfood;
+using SoulLink.Services;
+
+namespace SoulLink.Views;
+
+internal sealed partial class CoopWaitRoomControl
+{
+    private readonly GameLocationPicker _scheduleGamePicker = new(), _potGamePicker = new();
+    private readonly Dictionary<(string Account, bool Guest), RoutePanel> _routePanels = new();
+    private readonly ContentControl _potContent = new() { Focusable = false, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+
+    private RoutePanel PanelFor(string account, bool guest)
+    {
+        var key = (account, guest);
+        if (_routePanels.TryGetValue(key, out var existing)) return existing;
+        var panel = new RoutePanel(guest) { Finished = UpdatePotSection };
+        if (!guest)
+        {
+            panel.Rooms = (payload, ct) => LightEngine != null
+                ? _roomSettingsApi.RoomsAsync(payload, ct) : throw new InvalidOperationException();
+            panel.SavePlan = SavePotJobs;
+        }
+        panel.Run = panel.Match = (jobs, progress, ct) => RunRoutesAsync(panel, jobs, progress, ct);
+        _routePanels.Add(key, panel);
+        return panel;
+    }
+
+    private readonly ContentControl _seatDebug = new() { Focusable = false, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+    private readonly ListBox _potSections = new()
+    {
+        ItemsSource = new[] { "房间与匹配", "房间管理", "角色配置", "单人调试", "日志" },
+        SelectedIndex = 0, Visibility = Visibility.Collapsed
+    };
+    private readonly TextBlock _potTitle = Text("", "TextPrimary");
+    private FrameworkElement _potWorkspace = null!;
+    private bool _showPots;
+
+    internal void SelectPots(bool show)
+    {
+        if (_showPots == show) return;
+        _showPots = show;
+        RenderRoleHeader();
+        _potSections.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        _sections.Visibility = _defaultRoom.Visibility = _status.Visibility = _launchSpacing.Visibility =
+            show ? Visibility.Collapsed : Visibility.Visible;
+        if (!show) { OpenSection(); return; }
+        UpdateScheduleSubscription();
+        UpdateRideHistorySubscription();
+        UpdatePotSection();
+    }
+    private readonly TextBlock _potInfo = Text("", "TextSecondary"), _seatInfo = Text("", "TextSecondary");
+    private bool CanDebugGuest(string id) =>
+        BoundRole is { } seat && !BindingConflict && _getAccess() is CoopPresenceAccess access &&
+        access.ReadRoleSettings(seat.Selection) is { } role && role.LocalAccountId == id &&
+        (!role.Main || !string.IsNullOrEmpty(role.StandbyGroupName)) && _launchSettings.IndependentGuest(id);
+
+    private static IDesktopTaskModule? LightEngine => DesktopPlugins.GetActive("game-automation") as IDesktopTaskModule;
+    private static RunRoutesV1? Executor(IDesktopTaskModule? engine) =>
+        (engine as IServiceProvider)?.GetService(typeof(RunRoutesV1)) as RunRoutesV1;
+
+    private FrameworkElement BuildPotWorkspace()
+    {
+        _potSections.SetResourceReference(StyleProperty, "GlassListBox");
+        AutomationProperties.SetName(_potSections, "联机盗罐功能");
+        System.Windows.Input.KeyboardNavigation.SetTabNavigation(_potSections, System.Windows.Input.KeyboardNavigationMode.Once);
+        _potSections.SelectionChanged += (_, _) => { if (_showPots) UpdatePotSection(); };
+        _potTitle.FontSize = 17;
+        _potTitle.FontWeight = FontWeights.SemiBold;
+        return Section(_potTitle, _potInfo, _potGamePicker, _potContent);
+    }
+
+    private void RenderGuestMenu(bool eligible, bool main)
+    {
+        bool light = eligible && SelectedAccountId is { } id && _launchSettings.IndependentGuest(id);
+        _closeGameBeforeDeparture.Content = main && light ? "大号发车前关闭原神" : "发车前关闭原神";
+        _closeGameBeforeDeparture.Visibility = light && !main ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void UpdatePotSection()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(UpdatePotSection);
+            return;
+        }
+        bool pots = _activity != null && _showPots;
+        bool debug = _activity != null && !_showPots && _sections.SelectedIndex == DebugPage;
+        var account = SelectedAccountId;
+        bool guest = debug && account != null && CanDebugGuest(account);
+        bool ready = Executor(LightEngine) != null;
+        bool log = pots && PotLogSelected;
+        bool configure = pots && _potSections.SelectedIndex == (int)RoutePanel.Page.Configuration;
+        if (pots)
+        {
+            var content = log ? _workspaces[LogPage] : _potWorkspace;
+            ShowWorkspace(content);
+            _potTitle.Text = _potSections.SelectedItem as string ?? "";
+        }
+        _potGamePicker.SetAccount(configure && ready ? account : null);
+        _scheduleGamePicker.SetAccount(guest && ready ? account : null);
+        var panel = account != null && (pots && !log || guest) ? PanelFor(account, guest) : null;
+        if (pots && panel != null) panel.SelectPage((RoutePanel.Page)_potSections.SelectedIndex);
+        _potContent.Content = pots ? panel : null;
+        _seatDebug.Content = guest ? panel : null;
+        _potContent.Visibility = pots && panel != null && (ready || panel.Busy) ? Visibility.Visible : Visibility.Collapsed;
+        _seatDebug.Visibility = guest && (ready || panel?.Busy == true) ? Visibility.Visible : Visibility.Collapsed;
+        if (log) { RefreshEvents(); return; }
+        if (!pots && !debug) return;
+        var info = pots ? _potInfo : _seatInfo;
+        info.Text = account == null ? "请先选择本机会话。" :
+            !ready ? "请在模块仓库安装并启用轻量化BGI执行器。" :
+            debug && !guest ? "请在「角色与配置组」中为当前角色选择轻量执行器并保存。" :
+            guest ? "本页只验证当前会话。路线和识图资源由执行器提供。" : "";
+        info.Visibility = info.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (!ready || panel == null || panel.Busy) return;
+        try
+        {
+            panel.SetRole(ReadRouteRole(account!));
+            if (pots) panel.LoadRoomsOnce();
+        }
+        catch (Exception error)
+        {
+            panel.SetRole(null);
+            info.Visibility = Visibility.Visible;
+            info.Text = "暂时无法读取角色，请检查登录状态和会话绑定。";
+            ApplicationLog.Write("app", $"feature=coop_dogfood phase=route_roles error={error.GetType().Name}");
+        }
+    }
+
+    private RouteRole? ReadRouteRole(string id)
+    {
+        if (_getAccess() is not CoopPresenceAccess access ||
+            CoopRideLaunch.LocalAccounts().SingleOrDefault(a => a.Id == id) is not { } account) return null;
+        var candidates = access.ConfiguredSeats().Select(s => (s.Selection, Role: access.ReadRoleSettings(s.Selection)))
+            .Where(x => x.Role?.LocalAccountId == id).Take(2).ToArray();
+        if (candidates.Length != 1 || candidates[0].Role is not { } role) return null;
+        var config = GameSettings.Read(ModuleMessaging.ProfileKey).GetValueOrDefault(id) ?? new GameConfig();
+        return new(account.Id, account.UserName, role.Name, role.Uid,
+            CoopRoleImage.Preview(access.ReadRoleImage(candidates[0].Selection)),
+            config.Avatar, config.TeamName, config.Routes, config.Room);
+    }
+
+    private void SavePotJobs(Dictionary<string, Job> jobs, string room)
+    {
+        var profile = ModuleMessaging.ProfileKey;
+        if (LightEngine == null || jobs.Count != 1 || !PotRoutes.ValidQueue(jobs) ||
+            SelectedAccountId is not { } current || !jobs.TryGetValue(current, out var selected) ||
+            ReadRouteRole(current)?.Uid != selected.Self) throw new InvalidOperationException();
+        GameSettings.Update(profile, map =>
+        {
+            foreach (var (id, job) in jobs)
+                map[id] = (map.GetValueOrDefault(id) ?? new GameConfig()) with
+                    { Avatar = job.Avatar, TeamName = job.TeamName, Routes = job.Routes, Room = room };
+        });
+    }
+
+    internal Task<(bool, string)> OnlineAsync(string id, Func<bool> authorized, CancellationToken ct)
+    {
+        if (!authorized() || LightEngine == null) return Task.FromResult((false, "请检查账号授权和轻量化BGI执行器。"));
+        var role = ReadRouteRole(id);
+        if (role?.Routes is not { } routes || !PotRoutes.Valid(routes) || !PotRoutes.ValidName(role.TeamName))
+            return Task.FromResult((false, "请先在联机盗罐保存该会话的队伍、角色及路线。"));
+        var panel = PanelFor(id, false);
+        if (panel.Busy) return Task.FromResult((false, "该会话的盗罐任务正在运行。"));
+        var job = new Job("", 0, "", role.Uid, "", [], role.Avatar, routes, null, TeamName: role.TeamName, Rotation: true);
+        var profile = ModuleMessaging.ProfileKey;
+        return panel.ScheduleAsync(id, async (report, token) =>
+        {
+            bool Current() => authorized() && ModuleMessaging.ProfileKey == profile;
+            PotRoom? room = null;
+            if (role.Room != "")
+            {
+                var list = await _roomSettingsApi.RoomsAsync(new { version = 2, op = "rooms", uid = role.Uid, routes }, token);
+                room = list.Single(r => r.Id == role.Room && r.Roster.Contains(role.Uid) && r.Routes.SequenceEqual(routes));
+            }
+            if (!Current()) throw new OperationCanceledException();
+            await RunRoutesAsync(panel, new() { [id] = job }, (_, message) => report(message), token, Current, room);
+        }, ct);
+    }
+
+    private sealed class JobLocks : Stack<IDisposable>, IDisposable
+    {
+        public void Add(IDisposable item) => Push(item);
+        public void Dispose() { while (TryPop(out var item)) item.Dispose(); }
+    }
+
+    private async Task RunRoutesAsync(RoutePanel sender, Dictionary<string, Job> jobs, Action<string, string> progress, CancellationToken ct,
+        Func<bool>? authorization = null, PotRoom? scheduledRoom = null)
+    {
+        var engine = LightEngine;
+        if (Executor(engine) is not { } execute || _getAccess() is not CoopPresenceAccess access ||
+            jobs.Count != 1 || authorization == null && jobs.Keys.Single() != SelectedAccountId) throw new InvalidOperationException();
+        if (_routePanels.Values.Any(p => p != sender && p.ActiveAccounts.Any(jobs.ContainsKey)))
+            throw new RouteConflictException();
+        var profile = ModuleMessaging.ProfileKey;
+        var first = jobs.Values.First();
+        PotRoom? room = authorization == null ? sender.SelectedRoom : scheduledRoom;
+        if (!first.Solo && ((engine as IServiceProvider)?.GetService(typeof(Func<string, bool>)) is not Func<string, bool> supported ||
+            !supported(PotRoutes.RotationV2))) throw new NotSupportedException();
+        if (first.ExitOnly && ((engine as IServiceProvider)?.GetService(typeof(Func<string, bool>)) is not Func<string, bool> supports ||
+            !supports(PotRoutes.ExitProbe)))
+            throw new NotSupportedException();
+        if (first.Solo ? !PotRoutes.ValidGroup(jobs) : !PotRoutes.ValidQueue(jobs)) throw new InvalidOperationException();
+        if (first.Solo && (SelectedAccountId is not { } id || !jobs.ContainsKey(id) ||
+            first.TestGuest && !CanDebugGuest(id)))
+            throw new InvalidOperationException();
+        using var activeJobs = new JobLocks();
+        foreach (var account in jobs.Keys.Order(StringComparer.Ordinal))
+            activeJobs.Add(await _launchSettings.Standby.For(account).DispatchAsync(ct));
+        var roster = access.ConfiguredSeats().Select(s => (s.Selection, Role: access.ReadRoleSettings(s.Selection)))
+            .Where(x => x.Role != null).ToLookup(x => x.Role!.LocalAccountId);
+        var bound = jobs.Select(p => (Binding: roster[p.Key].Single(), Id: p.Key, Uid: p.Value.Self)).ToArray();
+        bool Current() => !ct.IsCancellationRequested && (authorization?.Invoke() ?? true) && ReferenceEquals(engine, LightEngine) &&
+            ModuleMessaging.ProfileKey == profile && bound.All(b =>
+                access.ReadRoleSettings(b.Binding.Selection) is { } role && role.LocalAccountId == b.Id && role.Uid == b.Uid);
+        if (!Current()) throw new InvalidOperationException();
+        foreach (var item in bound)
+            activeJobs.Add(CoopExecutorActivity.Observe(engine!, item.Id, item.Binding.Selection.Seat,
+                first.Solo ? CoopExecutorActivity.Solo : CoopExecutorActivity.Pots));
+        if (!first.Solo && authorization == null) SavePotJobs(jobs, room?.Id ?? "");
+        if (first.Solo)
+        {
+            await execute(JsonSerializer.Serialize(jobs), progress, _launchSettings.Queue.WaitForGameAsync, Current, ct);
+            return;
+        }
+        if ((engine as IServiceProvider)?.GetService(typeof(RunMatchedV1)) is not RunMatchedV1 matched ||
+            RemoteLink.CoopOwnerSession is not { } session)
+        {
+            foreach (var key in jobs.Keys) progress(key, "请登录 SoulLink 并更新轻量化BGI执行器。");
+            throw new InvalidOperationException();
+        }
+        using var group = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        async Task Enter(string account, Job job)
+        {
+            try
+            {
+                await _roomSettingsApi.MatchAsync(session, account, job, room, room?.Invites?.GetValueOrDefault(job.Self), matched, _launchSettings.Queue.WaitForGameAsync,
+                    () => Current() && !group.IsCancellationRequested, message => progress(account, message), group.Token);
+                progress(account, "完成");
+            }
+            catch (Exception ex)
+            {
+                CoopModuleActivity.Write(account, bound.Single().Binding.Selection.Seat, CoopExecutorActivity.PotsAction,
+                    ct.IsCancellationRequested ? "已停止" : "匹配或轮换未完成", CoopRoomSettingsApi.PotDiagnostic(ex));
+                group.Cancel();
+                throw;
+            }
+        }
+        await Task.WhenAll(jobs.Select(p => Enter(p.Key, p.Value)));
+    }
+}

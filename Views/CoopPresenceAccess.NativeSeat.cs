@@ -170,6 +170,8 @@ internal sealed partial class CoopPresenceAccess
         private BgiCoopSeatEvidence? _evidence;
         private string? _runtimeEnded;
         public bool IsHost => selection.Role == LocalRole.Main;
+        public Guid RideId => ride.Ride;
+        public Guid SeatId => selection.Seat;
         public bool HostInterrupted => access.IsHostInterrupted(selection, ride.Ride);
         public bool CloseAfterPositioned => !IsHost && access.AlternateSettings(selection, profile).CloseBgiOnAdmission;
         public bool HostRuntimeEnded => IsCurrent() && _runtimeEnded != null;

@@ -13,6 +13,7 @@ public partial class ConsolePage
 {
     private sealed record NativeTab(string Key,UserRow Row,Account Account,SoulLinkNativeTarget? Target,ManualDevRdpPanel Surface)
     {
+        internal bool BackgroundStartup { get; init; }
         internal NativeTabLiveView? Live {get;set;}
         internal DevRdpRasterSize? Raster {get;set;}
         internal Task<NativeAuthorizationResult>? Preparation { get; set; }
@@ -247,7 +248,7 @@ public partial class ConsolePage
             return (false, "排程或目标连接已更改。");
         }, System.Windows.Threading.DispatcherPriority.Normal, ct).Task.Unwrap();
 
-    private async Task<string?> OpenNativeTabAsync(UserRow row,bool automatic=false,bool startupPrepared=false,bool revealStartup=false,
+    private async Task<string?> OpenNativeTabAsync(UserRow row,bool automatic=false,bool startupPrepared=false,
         Func<bool>? scheduledLogin=null, Func<bool>? commandLogin=null)
     {
         if (RdpSessionOperation.IsDesktopExiting || _closedForNativeStartup || Dispatcher.HasShutdownStarted)
@@ -311,7 +312,7 @@ public partial class ConsolePage
         var surface=new ManualDevRdpPanel(_nativeTabProvider,null,true);
         surface.Bind(target,true);
         surface.SelectManual(true);
-        var tab=new NativeTab(account.Id,row,account,target,surface);
+        var tab=new NativeTab(account.Id,row,account,target,surface) { BackgroundStartup = startupPrepared };
         if (module != null && (!ReferenceEquals(module, SoulLinkRdpModule.Active) ||
             (tab.ModuleConnection = module.RegisterConnection(() => RetireNativeTabAsync(tab))) == null))
             return "SoulLink RDP 模块已停用或正在更新，请稍后重试。";
@@ -321,7 +322,7 @@ public partial class ConsolePage
             () => CurrentLayoutMode != ConsoleLayoutMode.Single && !ReferenceEquals(_viewing, row) && OwnsNativeTab(tab) &&
                 tab.Live?.IsPointerOverConnectionCommands != true,
             () => ActivateNativeTab(row));
-        if(!automatic || revealStartup)ActivateNativeTab(row);
+        if(!automatic)ActivateNativeTab(row);
         else _openedIds.Add(account.Id);
         if(target is not {} exact || !ManualDevRdpPanel.Eligible(exact))
         {

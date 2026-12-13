@@ -22,16 +22,17 @@ namespace SoulLink.Views;
 internal sealed partial class CoopWaitRoomControl
 {
     private sealed record SessionTab(string Label, string AccountId);
-    private const int RoomPage = 0, SchedulePage = 1, RidesPage = 2, LogPage = 3, RolesPage = 4, RoomSettingsPage = 5;
+    private const int RoomPage = 0, SchedulePage = 1, RidesPage = 2, LogPage = 3, RolesPage = 4, DebugPage = 5, RoomSettingsPage = 6;
     private const string RoomSettingsTitle = "房间管理";
     private static readonly ControlTemplate RoomMembersTemplate = new(typeof(ListBox))
     {
         VisualTree = new FrameworkElementFactory(typeof(ItemsPresenter))
     };
-    private readonly ObservableCollection<string> _sectionItems = ["状态与联机控制", "狗粮排程", "发车记录", "日志", "角色与配置组"];
+    private readonly ObservableCollection<string> _sectionItems = ["状态与联机控制", "狗粮排程", "发车记录", "日志", "角色与配置组", "占位调试"];
     private readonly ListBox _sessionTabs = new() { DisplayMemberPath = nameof(SessionTab.Label), IsTabStop = true };
     private readonly ListBox _sections = new() { IsTabStop = true };
     private readonly ContentControl _workspace = new();
+    private StackPanel _launchSpacing = null!;
     private readonly TextBlock _serviceStatus = Text("", "TextSecondary");
     private readonly TextBlock _roleSummary = Text("", "TextPrimary");
     private readonly TextBlock _bindingHint = Text("", "TextSecondary");
@@ -49,8 +50,10 @@ internal sealed partial class CoopWaitRoomControl
     private readonly TextBlock _planHint = Text("", "TextSecondary");
     private readonly CheckBox _closeGameBeforeDeparture = new() { Content = "发车前关闭原神", Margin = new(0, 6, 0, 4) };
     private readonly TextBlock _closeGameSettingStatus = Text("", "TextSecondary");
-    private readonly CoopAlternateScheduleControl _alternateSchedule = new();
-    private readonly CheckBox _departureLogsOnly = new() { Content = "只看发车日志" };
+    private readonly Plugins.CoopDogfood.CoopAlternateScheduleControl _alternateSchedule;
+    private readonly ComboBox _logFilter = new() { ItemsSource = new[] { "全部日志", "只看发车日志", "只看轻量执行器" }, SelectedIndex = 0, Margin = new(10,0,0,8) };
+    private bool PotLogSelected => _showPots && _potSections.SelectedIndex == 4;
+    private bool ViewingLog => _showPots ? PotLogSelected : _sections.SelectedIndex == LogPage;
     private readonly TextBlock _activityItems = Text("", "TextSecondary");
     private FrameworkElement[] _workspaces = [];
     private DateTimeOffset? _lastRoomSuccess;
@@ -118,27 +121,28 @@ internal sealed partial class CoopWaitRoomControl
         roleHeader.Children.Add(_defaultRoom);
         roleHeader.Children.Add(_bindingHint);
         roleHeader.Children.Add(_status);
-        var header = new WrapPanel { Children = { roleHeader, BuildLaunchSpacing() } };
+        _launchSpacing = BuildLaunchSpacing();
+        var header = new WrapPanel { Children = { roleHeader, _launchSpacing } };
 
         var logRefresh = new Button { Content = "刷新日志", HorizontalAlignment = HorizontalAlignment.Left, Margin = new(0, 0, 0, 8) };
         logRefresh.SetResourceReference(StyleProperty, "GhostButton");
         logRefresh.Click += (_, _) => RefreshEvents();
-        _departureLogsOnly.VerticalAlignment = VerticalAlignment.Center;
-        _departureLogsOnly.Margin = new Thickness(12, 0, 0, 8);
-        _departureLogsOnly.Checked += (_, _) => RefreshEvents();
-        _departureLogsOnly.Unchecked += (_, _) => RefreshEvents();
-        var logActions = new WrapPanel { Children = { logRefresh, _departureLogsOnly } };
+        AutomationProperties.SetName(_logFilter, "筛选本会话日志");
+        _logFilter.SelectionChanged += (_, _) => RefreshEvents();
+        var logActions = new WrapPanel { Children = { logRefresh, _logFilter } };
         _closeGameBeforeDeparture.Click += (_, _) => SaveDepartureGameSetting();
         AutomationProperties.SetLiveSetting(_closeGameSettingStatus, AutomationLiveSetting.Polite);
         _workspaces = [
             BuildRoomWorkspace(actions),
             Section("狗粮排程", _planHint, _closeGameBeforeDeparture, _closeGameSettingStatus, _mainRoleWindow,
-                _manualHostTask, _schedule, _alternateSchedule, _idleClose),
+                _manualHostTask, _schedule, _alternateSchedule),
             BuildRideWorkspace(),
-            Section("联机狗粮日志", logActions, _activityItems),
-            Section("角色与 BetterGI 配置", _roleDetails, _roleEditor),
+            Section("本会话日志", logActions, _activityItems),
+            Section("角色与配置组", _roleDetails, _roleEditor),
+            Section("小号占位调试", _seatInfo, _scheduleGamePicker, _seatDebug),
             Section("私人房间", _roomSettings)
         ];
+        _potWorkspace = BuildPotWorkspace();
         _sections.SelectionChanged += (_, _) => OpenSection();
         _sections.SelectedIndex = RoomPage;
 
@@ -148,9 +152,12 @@ internal sealed partial class CoopWaitRoomControl
         layout.ColumnDefinitions.Add(new() { Width = new GridLength(155) });
         layout.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         var heading = Card(header, new Thickness(0, 0, 0, 8));
+        // The host caches the visible glass outlines. Changing a tab can move every card
+        // without resizing the host or scrolling its content.
+        heading.SizeChanged += (_, _) => RefreshWorkspaceGlass();
         Grid.SetColumnSpan(heading, 2);
         layout.Children.Add(heading);
-        var navigation = Card(_sections, new Thickness(0, 0, 8, 0));
+        var navigation = Card(new Grid { Children = { _sections, _potSections } }, new Thickness(0, 0, 8, 0));
         Grid.SetRow(navigation, 1);
         layout.Children.Add(navigation);
         Grid.SetRow(_workspace, 1);
@@ -159,6 +166,19 @@ internal sealed partial class CoopWaitRoomControl
         _workspace.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         layout.Children.Add(_workspace);
         return layout;
+    }
+
+    private void RefreshWorkspaceGlass()
+    {
+        if (IsVisible && Window.GetWindow(this) is MainWindow window)
+            window.RefreshGlassAppearance();
+    }
+
+    private void ShowWorkspace(FrameworkElement content)
+    {
+        if (ReferenceEquals(_workspace.Content, content)) return;
+        _workspace.Content = content;
+        RefreshWorkspaceGlass();
     }
 
     private void UpdateRoomSettings(CoopRoomSettingsApi.Settings? settings)
@@ -353,7 +373,8 @@ internal sealed partial class CoopWaitRoomControl
         _status.Text = "";
         LoadAccounts(SelectedAccountId);
         LoadMine(resetRoster: _loadedOrigin != CoopPresenceAccess.Origin);
-        if (_sections.SelectedIndex == LogPage) RefreshEvents();
+        UpdatePotSection();
+        if (ViewingLog) RefreshEvents();
     }
 
     private CoopWaitRoomSeat[] RolesForSession()
@@ -382,7 +403,7 @@ internal sealed partial class CoopWaitRoomControl
         bool canOffline = BindingConflict && selected != null && access?.IsRoleOffline(selected.Selection) == false;
         _offlineBindingChoice.Visibility = canOffline ? Visibility.Visible : Visibility.Collapsed;
         _offlineBindingChoice.IsEnabled = editingAvailable && canOffline;
-        _edit.Visibility = CanAddRole || BoundRole != null ? Visibility.Visible : Visibility.Collapsed;
+        _edit.Visibility = !_showPots && (CanAddRole || BoundRole != null) ? Visibility.Visible : Visibility.Collapsed;
         _edit.IsEnabled = editingAvailable;
         _edit.Content = CanAddRole ? "添加" : "编辑";
         AutomationProperties.SetName(_edit, CanAddRole ? "添加会话角色" : "编辑角色设置");
@@ -402,9 +423,13 @@ internal sealed partial class CoopWaitRoomControl
         {
             string session = (_sessionTabs.SelectedItem as SessionTab)?.Label ?? "未选择";
             details = $"昵称　{saved.Name}\n游戏 UID　{saved.Uid}\n角色类型　{(saved.Main ? "大号" : "小号")}\n" +
-                $"本机会话　{session}\n联机发车配置组　{Group(saved.GroupName)}";
+                $"本机会话　{session}";
+            bool light = _launchSettings.IndependentGuest(saved.LocalAccountId);
             if (saved.Main)
-                details += $"\n单人狗粮批发配置组　{Group(saved.SoloGroupName)}\n小号占位配置组　{Group(saved.StandbyGroupName)}";
+                details += $"\n联机发车配置组　{Group(saved.GroupName)}\n单人狗粮批发配置组　{Group(saved.SoloGroupName)}";
+            var alternate = saved.Main ? saved.StandbyGroupName : saved.GroupName;
+            details += "\n小号占位　" + (saved.Main && string.IsNullOrEmpty(alternate) ? "不兼任小号" :
+                light || alternate == CoopRideRules.IndependentGuestGroup ? "轻量执行器" : "BGI · " + Group(alternate));
         }
         else
             details = BindingConflict ? "请在上方选择角色，查看已保存的配置。" :
@@ -466,9 +491,11 @@ internal sealed partial class CoopWaitRoomControl
 
     private void OpenSection()
     {
+        if (_showPots) return;
         int page = _sections.SelectedIndex;
         if (page < 0 || page >= _workspaces.Length) return;
-        _workspace.Content = _workspaces[page];
+        ShowWorkspace(_workspaces[page]);
+        UpdatePotSection();
         UpdateScheduleSubscription();
         UpdateRideHistorySubscription();
         if (page == LogPage) RefreshEvents();
@@ -479,7 +506,7 @@ internal sealed partial class CoopWaitRoomControl
 
     private void UpdateScheduleSubscription()
     {
-        bool track = _activity != null && _sections.SelectedIndex == SchedulePage;
+        bool track = _activity != null && !_showPots && _sections.SelectedIndex == SchedulePage;
         if (track == _trackingSchedule) return;
         _trackingSchedule = track;
         if (track) ConfigStore.ConfigurationChanged += ScheduleConfigChanged;
@@ -512,6 +539,7 @@ internal sealed partial class CoopWaitRoomControl
     private void RenderWorkspace(CoopSelection? selected)
     {
         RenderService();
+        if (_showPots) return;
         switch (_sections.SelectedIndex)
         {
             case RoomPage:
@@ -585,6 +613,7 @@ internal sealed partial class CoopWaitRoomControl
             {
                 alternateAccess = access;
                 alternate = selected;
+                standbyGroup = role.GroupName;
             }
         }
 
@@ -611,8 +640,9 @@ internal sealed partial class CoopWaitRoomControl
         _schedule.SetSeat(usesRoleWindow ? null : key, account, soloGroup);
         _manualHostTask.SetSeat(key, account);
         _alternateSchedule.SetSeat(alternateAccess, alternate);
-        _idleClose.SetAccount(alternate != null ? account?.Id : null);
+        _alternateSchedule.SetAccount(alternate != null ? account?.Id : null);
         _closeGameBeforeDeparture.IsEnabled = account != null;
+        RenderGuestMenu(account != null && (alternate != null || usesRoleWindow), usesRoleWindow);
         _closeGameBeforeDeparture.IsChecked = account != null && _launchSettings.CloseGameBeforeLaunch(account.Id);
         if (!Equals(_closeGameSettingStatus.Tag, account?.Id))
         {
@@ -717,7 +747,8 @@ internal sealed partial class CoopWaitRoomControl
 
     private void RefreshEvents()
     {
-        if (_activity is not { } life || !_readEvents.IsCompleted) return;
+        if (!ViewingLog || _activity is not { } life || !_readEvents.IsCompleted) return;
+        _logFilter.Visibility = PotLogSelected ? Visibility.Collapsed : Visibility.Visible;
         if (SelectedAccountId is not { } account)
         {
             _activityItems.Text = "请选择已绑定的本机 Windows 会话。";
@@ -732,11 +763,14 @@ internal sealed partial class CoopWaitRoomControl
         try
         {
             var events = await Task.Run(() => CoopModuleActivity.Read(account, ct), ct);
-            if (ct.IsCancellationRequested || SelectedAccountId != account || _sections.SelectedIndex != LogPage) return;
-            bool departuresOnly = _departureLogsOnly.IsChecked == true;
-            if (departuresOnly) events = events.Where(item => item.Action.StartsWith("发车", StringComparison.Ordinal)).ToArray();
+            if (ct.IsCancellationRequested || SelectedAccountId != account || !ViewingLog) return;
+            _logFilter.Visibility = PotLogSelected ? Visibility.Collapsed : Visibility.Visible;
+            if (PotLogSelected) events = events.Where(item => item.Action == CoopExecutorActivity.PotsAction).ToArray();
+            else if (_logFilter.SelectedIndex == 1) events = events.Where(item => item.Action.StartsWith("发车", StringComparison.Ordinal)).ToArray();
+            else if (_logFilter.SelectedIndex == 2) events = events.Where(item => item.Action is
+                CoopExecutorActivity.SoloAction or CoopExecutorActivity.GuestAction or CoopExecutorActivity.PotsAction).ToArray();
             _activityItems.Text = events.Length == 0
-                ? departuresOnly ? "本会话近七天没有已归档的发车日志。" : "本会话近七天没有已归档的联机狗粮日志。"
+                ? "本会话近七天没有符合条件的日志。"
                 : string.Join("\n", events.Select(item => $"{Local(item.At)} · {item.Action} · {item.Result}" +
                     (item.Reason == null ? "" : " · " + item.Reason)));
         }
@@ -747,7 +781,7 @@ internal sealed partial class CoopWaitRoomControl
         }
         finally
         {
-            if (!ct.IsCancellationRequested && SelectedAccountId != account && _sections.SelectedIndex == LogPage)
+            if (!ct.IsCancellationRequested && SelectedAccountId != account && ViewingLog)
                 _ = Dispatcher.InvokeAsync(RefreshEvents, System.Windows.Threading.DispatcherPriority.Background);
         }
     }

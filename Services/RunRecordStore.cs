@@ -80,18 +80,11 @@ namespace SoulLink.Services
         /// <summary>本 run 内实际完成的轮次数（同一启动内可跑多轮）。</summary>
         public int RoundCount { get; set; }
 
-        // ── 狗粮收益（2026-11-26 用户要求）──────────────────────────────
-        //   来源是日志锚点，**不写死组名**（用户：别人配置组名字可能不一样，按日志格式来）：
-        //     · `分解可获得经验: N`      → 经验（同组内取**最后一次**）
-        //     · `X收益：经验 …，摩拉 N`  → 摩拉（同业取最后一次）
-        //   为什么取最后一次：狗粮类配置组开跑时会先「清空背包」分解一次
-        //   （实测 04:00 分解出 35 万经验，那是背包容量不是本轮收益），
-        //   真正的本轮收益在结束前最后那次分解（实测 04:37 的 61740）。
-        //   7 天数据全部符合此规律，且与 AAA 脚本写进 records/*.txt 的值一致。
-        /// <summary>本 run 的狗粮经验（分解可获得经验，取最后一次；0 = 无）。</summary>
+        /// <summary>本次运行的狗粮经验，优先使用脚本明确结算。</summary>
         public long DogfoodExp { get; set; }
-        internal long ArtifactExp => DogfoodExp > 0 ? DogfoodExp : Exp;
-        /// <summary>本 run 的狗粮摩拉（收益行，取最后一次；0 = 无）。</summary>
+        internal DogfoodGainState DogfoodGains { get; set; }
+        internal long ArtifactExp => (DogfoodGains & DogfoodGainState.ExpSettled) != 0 || DogfoodExp > 0 ? DogfoodExp : Exp;
+        /// <summary>本次运行的狗粮摩拉。</summary>
         public long DogfoodMora { get; set; }
 
         public string Detail { get; set; } = "";
@@ -207,9 +200,21 @@ namespace SoulLink.Services
         /// <summary>狗粮收益（关闭时落最终值；0 = 该组无此数据）。</summary>
         public long DogfoodExp { get; set; }
         public long DogfoodMora { get; set; }
+        internal bool DogfoodExpSettled { get; init; }
+        internal bool DogfoodMoraSettled { get; init; }
+        internal bool DogfoodFullyObserved { get; init; }
         public long Exp { get; set; }
         public long Mora { get; set; }
         public int Picks { get; set; }
+    }
+
+    [Flags]
+    internal enum DogfoodGainState { Reviewed = 1, ExpSettled = 2, MoraSettled = 4 }
+
+    internal readonly record struct DogfoodRunSettlement(string RunId, long EndAtMs, long? Exp, long? Mora)
+    {
+        internal DogfoodGainState State => DogfoodGainState.Reviewed |
+            (Exp.HasValue ? DogfoodGainState.ExpSettled : 0) | (Mora.HasValue ? DogfoodGainState.MoraSettled : 0);
     }
 
     /// <summary>幂等结束路线，同时保存最终拾取快照。</summary>
@@ -1071,6 +1076,31 @@ WHERE e.account=$account AND e.src_file=$file AND e.source_day=$day AND e.ts_ms 
             var copy = close with { EndDay = string.IsNullOrWhiteSpace(close.EndDay) ? DayOf(close.EndAtMs) : close.EndDay };
             Core.Value.EnqueueWrite(db => WriteRunClose(db, copy));
         }
+
+        internal static Task<bool> NeedsDogfoodRepairAsync(string account, string sourceFile) =>
+            Core.Value.EnqueueQuery(db =>
+            {
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = """
+                    SELECT EXISTS(SELECT 1 FROM run WHERE account=$account COLLATE NOCASE AND state='Finished'
+                        AND end_at_ms>start_at_ms AND src_file_start=$source AND src_file_end=$source
+                        AND (dogfood_gain_state & $reviewed)=0);
+                    """;
+                Add(cmd, "$account", account); Add(cmd, "$source", sourceFile);
+                Add(cmd, "$reviewed", (int)DogfoodGainState.Reviewed);
+                return Convert.ToInt64(cmd.ExecuteScalar()) != 0;
+            }, false, default);
+
+        internal static Task<int> RepairDogfoodGainsAsync(string sourceFile, IReadOnlyList<DogfoodRunSettlement> settlements) =>
+            Core.Value.EnqueueQuery(db =>
+            {
+                using var transaction = db.BeginTransaction();
+                int updated = 0;
+                foreach (var settlement in settlements)
+                    updated += WriteDogfoodSettlement(db, sourceFile, settlement);
+                transaction.Commit();
+                return updated;
+            }, 0, default);
 
         public static void CloseRoute(RouteClose close)
         {
@@ -2586,7 +2616,8 @@ WHERE e.run_id=$id AND {WithinRun("r", "e.ts_ms")} ORDER BY e.ts_ms,e.err_id;";
         private const string RunColumnsBeforePicks = @"SELECT run_id,account,group_name,start_at_ms,end_at_ms,dur_ms,state,
             script_count,exp,mora,";
         private const string RunColumnsAfterPicks = @",src_file_start,src_file_end,start_day,end_day,is_cross_day,is_backfilled,detail,
-            planned_routes,day_split,pick_unattributed,round_index,round_total,round_host,round_count,dogfood_exp,dogfood_mora FROM run";
+            planned_routes,day_split,pick_unattributed,round_index,round_total,round_host,round_count,dogfood_exp,dogfood_mora,
+            dogfood_gain_state FROM run";
         private const string RunColumns = RunColumnsBeforePicks + "picks" + RunColumnsAfterPicks;
         private static readonly string RunItemColumns = RunColumnsBeforePicks + RunItemPickCount + RunColumnsAfterPicks;
 
@@ -2629,7 +2660,8 @@ WHERE e.run_id=$id AND {WithinRun("r", "e.ts_ms")} ORDER BY e.ts_ms,e.err_id;";
             RoundHost = r.FieldCount > 23 && !r.IsDBNull(23) ? r.GetString(23) : "",
             RoundCount = r.FieldCount > 24 && !r.IsDBNull(24) ? r.GetInt32(24) : 0,
             DogfoodExp = r.FieldCount > 25 && !r.IsDBNull(25) ? r.GetInt64(25) : 0,
-            DogfoodMora = r.FieldCount > 26 && !r.IsDBNull(26) ? r.GetInt64(26) : 0
+            DogfoodMora = r.FieldCount > 26 && !r.IsDBNull(26) ? r.GetInt64(26) : 0,
+            DogfoodGains = r.FieldCount > 27 && !r.IsDBNull(27) ? (DogfoodGainState)r.GetInt32(27) : 0,
         };
 
         private static RouteRecord ReadRoute(SqliteDataReader r) => new()
@@ -2725,6 +2757,8 @@ WHERE e.run_id=$id AND {WithinRun("r", "e.ts_ms")} ORDER BY e.ts_ms,e.err_id;";
 
         private static void WriteRunClose(SqliteConnection db, RunClose close)
         {
+            var settlement = new DogfoodRunSettlement(close.RunId, close.EndAtMs,
+                close.DogfoodExpSettled ? close.DogfoodExp : null, close.DogfoodMoraSettled ? close.DogfoodMora : null);
             using var cmd = db.CreateCommand();
             cmd.CommandText = @"UPDATE run SET end_at_ms=$end,dur_ms=MAX(0,$end-start_at_ms),state=$state,
                 detail=$detail,src_file_end=$src,end_day=$endDay,
@@ -2737,8 +2771,9 @@ WHERE e.run_id=$id AND {WithinRun("r", "e.ts_ms")} ORDER BY e.ts_ms,e.err_id;";
                 round_total=CASE WHEN $rdTotal>0 THEN $rdTotal ELSE round_total END,
                 round_host=CASE WHEN $rdHost<>'' THEN $rdHost ELSE round_host END,
                 round_count=CASE WHEN $rdCount>0 THEN $rdCount ELSE round_count END,
-                dogfood_exp=CASE WHEN $dfExp>0 THEN $dfExp ELSE dogfood_exp END,
-                dogfood_mora=CASE WHEN $dfMora>0 THEN $dfMora ELSE dogfood_mora END,
+                dogfood_exp=CASE WHEN $dfExp>0 OR $expSettled THEN $dfExp ELSE dogfood_exp END,
+                dogfood_mora=CASE WHEN $dfMora>0 OR $moraSettled THEN $dfMora ELSE dogfood_mora END,
+                dogfood_gain_state=$dfState,
                 exp=$exp,mora=$mora,picks=$picks WHERE run_id=$id AND end_at_ms IS NULL;";
             Add(cmd,"$id",close.RunId); Add(cmd,"$end",close.EndAtMs); Add(cmd,"$state",close.State);
             Add(cmd,"$detail",close.Detail); Add(cmd,"$src",close.SrcFileEnd); Add(cmd,"$endDay",close.EndDay);
@@ -2748,9 +2783,33 @@ WHERE e.run_id=$id AND {WithinRun("r", "e.ts_ms")} ORDER BY e.ts_ms,e.err_id;";
             Add(cmd,"$rdIdx",close.RoundIndex); Add(cmd,"$rdTotal",close.RoundTotal);
             Add(cmd,"$rdHost",close.RoundHost); Add(cmd,"$rdCount",close.RoundCount);
             Add(cmd,"$dfExp",close.DogfoodExp); Add(cmd,"$dfMora",close.DogfoodMora);
+            Add(cmd,"$expSettled",close.DogfoodExpSettled ? 1 : 0); Add(cmd,"$moraSettled",close.DogfoodMoraSettled ? 1 : 0);
+            Add(cmd,"$dfState",(int)(close.DogfoodFullyObserved
+                ? settlement.State : settlement.State & ~DogfoodGainState.Reviewed));
             Add(cmd,"$exp",close.Exp); Add(cmd,"$mora",close.Mora); Add(cmd,"$picks",close.Picks);
-            if (cmd.ExecuteNonQuery() == 1 && close.LiveAccount.Length > 0 && !close.DaySplit && LiveRunClosed != null)
+            if (cmd.ExecuteNonQuery() != 1)
+            {
+                if (close.State == "Finished" && close.SrcFileEnd.Length > 0 && (settlement.Exp.HasValue || settlement.Mora.HasValue))
+                    WriteDogfoodSettlement(db, close.SrcFileEnd, settlement);
+            }
+            else if (close.LiveAccount.Length > 0 && !close.DaySplit && LiveRunClosed != null)
                 AfterIngestCommit(() => LiveRunClosed?.Invoke(close));
+        }
+
+        // A replay may repair verified reward facts while keeping the original run and all other projections.
+        private static int WriteDogfoodSettlement(SqliteConnection db, string sourceFile, DogfoodRunSettlement settlement)
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = """
+                UPDATE run SET dogfood_exp=COALESCE($exp,dogfood_exp),dogfood_mora=COALESCE($mora,dogfood_mora),
+                    dogfood_gain_state=dogfood_gain_state | $dfState
+                WHERE run_id=$id AND end_at_ms=$end AND state='Finished' AND end_at_ms>start_at_ms
+                    AND src_file_start=$source AND src_file_end=$source AND (dogfood_gain_state & $reviewed)=0;
+                """;
+            Add(cmd, "$id", settlement.RunId); Add(cmd, "$end", settlement.EndAtMs); Add(cmd, "$source", sourceFile);
+            Add(cmd, "$exp", settlement.Exp); Add(cmd, "$mora", settlement.Mora);
+            Add(cmd, "$dfState", (int)settlement.State); Add(cmd, "$reviewed", (int)DogfoodGainState.Reviewed);
+            return cmd.ExecuteNonQuery();
         }
 
         // ── t54：负时长防线（去重限流，同一 id 只报一次，避免刷屏）──
@@ -3232,6 +3291,7 @@ CREATE TABLE IF NOT EXISTS raw_event (
             // 狗粮收益（2026-11-26）：来自日志锚点，空组保持 0。
             EnsureColumn(db,"run","dogfood_exp","INTEGER NOT NULL DEFAULT 0");
             EnsureColumn(db,"run","dogfood_mora","INTEGER NOT NULL DEFAULT 0");
+            EnsureColumn(db,"run","dogfood_gain_state","INTEGER NOT NULL DEFAULT 0");
             // 初版已使用自然键；若部署过草稿库，仅补缺失列，不删除已有行。
             EnsureColumn(db,"run","src_file_end","TEXT NOT NULL DEFAULT ''");
             EnsureColumn(db,"run","end_day","TEXT NOT NULL DEFAULT ''");

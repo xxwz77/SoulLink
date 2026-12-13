@@ -62,7 +62,7 @@ internal static partial class DesktopPlugins
     internal static string CommunityPublicKey => CommunitySigningKey;
     internal static string OfficialPublicKey => SigningKey;
     private const int CatalogLimit = 64 * 1024;
-    private const int PackageLimit = CommunityModulePackage.PackageLimit;
+    private const int PackageLimit = CommunityModulePackage.WorkerPackageLimit;
     private static readonly SemaphoreSlim Changes = new(1, 1);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly object OfflineActivation = new();
@@ -177,6 +177,11 @@ internal static partial class DesktopPlugins
     internal static ISoulLinkDesktopPlugin? Mojan => GetActive(MojanId);
     internal static object? Activation => FindSlot(MojanId)!.CurrentPlugin;
     internal static ISoulLinkDesktopPlugin? GetActive(string id) => FindSlot(id)?.CurrentPlugin?.Bundle.Instance;
+    internal static IEnumerable<IDesktopLobbyTabs> ActiveLobbyTabs() =>
+        Slots.Select(slot => slot.CurrentPlugin?.Bundle.Instance).OfType<IDesktopLobbyTabs>();
+    internal static IEnumerable<ISoulLinkDesktopPlugin> ActiveServiceModules() =>
+        Slots.Select(slot => slot.CurrentPlugin?.Bundle.Instance)
+            .OfType<ISoulLinkDesktopPlugin>().Where(module => module is IServiceProvider);
     internal static DesktopPluginInfo? GetModuleInfo(string id) => FindSlot(id)?.Snapshot(CurrentCatalog?.Offers.GetValueOrDefault(id));
     internal static bool HasInstalledCoopClientModule => App.IsCoopClient && FindIntegratedSlot(CoopDogfoodId)!.HasInstalledModule;
 
@@ -638,6 +643,12 @@ internal static partial class DesktopPlugins
             active = null;
             if (plugin?.Bundle is { Offer.IsCommunity: true } community)
                 _ = ReleaseCommunityBundleAsync(community);
+            else if (loaded?.PackageProof is VerifiedSessionWorker)
+            {
+                if (plugin != null) _ = plugin.Bundle.Instance.StopAsync();
+                loaded.Unload();
+                loaded = null;
+            }
             else if (plugin != null)
                 _ = plugin.Bundle.Instance.StopAsync();
         }
@@ -928,7 +939,7 @@ internal static partial class DesktopPlugins
             string? updateError = settings.Pending?.IsCommunity == true ? error : null;
             if (active == null && ReadState().Installed is { } offer && IsCurrentActivation(session))
             {
-                var bundle = GetBundle(offer);
+                var bundle = await GetBundleAsync(offer);
                 try
                 {
                     active = await StartPluginAsync(bundle, session);
@@ -969,7 +980,7 @@ internal static partial class DesktopPlugins
             string phase = "读取新版模块包";
             try
             {
-                candidate = GetBundle(offer);
+                candidate = await GetBundleAsync(offer);
                 if (!IsCurrentActivation(session)) return;
                 Replacing = previous != null;
                 if (previous != null)
@@ -1049,7 +1060,7 @@ internal static partial class DesktopPlugins
             Replacing = active != null;
             try
             {
-                candidate = GetBundle(offer);
+                candidate = await GetBundleAsync(offer);
                 var replacement = await StartPluginAsync(candidate, session, checkView: true);
                 if (replacement == null)
                 {
@@ -1103,10 +1114,10 @@ internal static partial class DesktopPlugins
             finally { bundle.Unload(); }
         }
 
-        private Bundle GetBundle(Offer offer)
+        private async Task<Bundle> GetBundleAsync(Offer offer)
         {
             if (loaded != null && loaded.Offer == offer) return loaded;
-            var bytes = ReadBundle(offer);
+            var bytes = await Task.Run(() => ReadBundle(offer));
             if (offer.IsCommunity)
             {
                 string directory = Directory.CreateTempSubdirectory("SoulLink-Module-").FullName;
@@ -1128,7 +1139,8 @@ internal static partial class DesktopPlugins
             {
                 if (offer.Id == SoulLinkRdpModule.Id)
                     packageDirectory = Directory.CreateTempSubdirectory("SoulLink-Module-").FullName;
-                using var stream = ExtractPlugin(offer, bytes, packageDirectory, out packageProof);
+                // Verify and decompress away from the dispatcher. Instantiate and bind modules on the caller's context.
+                using var stream = await Task.Run(() => ExtractPlugin(offer, bytes, packageDirectory, out packageProof));
                 var assembly = context.LoadFromStream(stream);
                 using var scope = context.EnterContextualReflection();
                 var type = definition.EntryPoint is { } entry
@@ -1141,6 +1153,14 @@ internal static partial class DesktopPlugins
                     if (plugin is not ISoulLinkRdpModule rdp)
                         throw new InvalidDataException("SoulLink RDP 模块接口不兼容。");
                     rdp.BindVerifiedPackage(Path.Combine(packageDirectory, A3PinnedNativeBundle.DeferredPackageDirectory));
+                }
+                if (plugin is IDesktopWorkerModule worker)
+                {
+                    if (offer.AuthorIdentity == null || !offer.IsOfficial || packageProof != null)
+                        throw new InvalidDataException("工作进程需要双重签名的官方模块。");
+                    var binding = await Task.Run(() => new VerifiedSessionWorker(worker, bytes));
+                    packageProof = binding;
+                    worker.BindWorker(binding);
                 }
                 if (plugin is IDesktopModuleUpdateGuard guard)
                     return new(offer, context, plugin, guard.TrySuspendForUpdate, guard.ResumeAfterFailedUpdate, packageDirectory, packageProof);
@@ -1491,6 +1511,8 @@ internal static partial class DesktopPlugins
             item.Size is <= 0 or > PackageLimit || item.Sha256 is not { Length: 64 } ||
             !item.Sha256.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f') || item.Signature is not { Length: 88 })
             throw new InvalidDataException("插件目录包含无效的发布信息。");
+        if (item.Size > CommunityModulePackage.PackageLimit && (item.IsCommunity || !item.IsOfficial || item.AuthorIdentity == null))
+            throw new InvalidDataException("插件包超过大小限制。");
         if (item.Format != null && (!item.IsCommunity || CommunityModulePackage.IsReservedId(item.Id) ||
             !CommunityModulePackage.IsReleaseVersion(item.Version, out _) ||
             !CommunityModulePackage.IsReleaseVersion(item.MinimumHostVersion, out _) ||
@@ -1517,7 +1539,7 @@ internal static partial class DesktopPlugins
                 throw new InvalidDataException("模块展示信息或签名无效。");
         }
         bool declaresAuthor = item.Author != null || item.AuthorFingerprint != null || item.AuthorBindingSignature != null;
-        bool requiresOfficialAuthor = item.IsOfficial && item.Id is ExperimentalModule.FreeRdpId or SoulLinkRdpModule.Id or "bgi-anomaly" or BgiJsRepositoryId or BgiTaskEditId or CoopDogfoodId;
+        bool requiresOfficialAuthor = item.IsOfficial && item.Id is ExperimentalModule.FreeRdpId or SoulLinkRdpModule.Id or "bgi-anomaly" or BgiJsRepositoryId or BgiTaskEditId or CoopDogfoodId or "game-automation";
         if (item.Id == BgiTaskEditId && (!item.IsOfficial || item.Category != "bgi"))
             throw new InvalidDataException("BGI 任务编辑需要带展示签名的官方 BGI 功能拓展。");
         if (item.Id == SoulLinkRdpModule.Id && (!item.IsOfficial || item.Category != "soullink"))
@@ -1594,11 +1616,12 @@ internal static partial class DesktopPlugins
     {
         packageProof = null;
         using var zip = new ZipArchive(new MemoryStream(bytes), ZipArchiveMode.Read);
-        if (zip.GetEntry("plugin.dll") is not { Length: > 0 and <= PackageLimit } plugin)
+        if (bytes.Length > CommunityModulePackage.PackageLimit && !CommunityModulePackage.ValidWorkerArchive(zip) ||
+            zip.GetEntry("plugin.dll") is not { Length: > 0 and <= CommunityModulePackage.PackageLimit } plugin)
             throw new InvalidDataException("插件包内容无效。");
         if (offer.AuthorIdentity is { } author)
         {
-            if ((offer.Id != SoulLinkRdpModule.Id && zip.Entries.Count != 2) || zip.GetEntry(CommunityModulePackage.AuthorProofEntry) is not
+            if ((offer.Id != SoulLinkRdpModule.Id && zip.Entries.Count != 2 && (!offer.IsOfficial || !CommunityModulePackage.ValidWorkerArchive(zip))) || zip.GetEntry(CommunityModulePackage.AuthorProofEntry) is not
                 { Length: > 0 and <= CommunityModulePackage.AuthorProofLimit } proof
                 || (offer.Id == SoulLinkRdpModule.Id && !SoulLinkRdpModule.ValidArchive(zip))
                 || CommunityModulePackage.VerifyAuthor(zip, proof, author.Name) != author)

@@ -12,6 +12,19 @@ namespace SoulLink.Models
         public string Desc { get; init; } = "";
         public string Glyph { get; init; } = "\uE8B7";
         public List<FlowParamDef> Params { get; init; } = new();
+        internal (string ModuleId, string ActionId)? ModuleAction { get; init; }
+
+        internal bool Matches(FlowNode node) => Type == node.Type && ModuleAction == node.ModuleAction;
+
+        internal void Apply(FlowNode node)
+        {
+            node.Type = Type;
+            node.Params = Params.ToDictionary(field => field.Key, field => field.Default);
+            if (ModuleAction is not { } binding) return;
+            node.Set(FlowNodeCatalog.ModuleIdKey, binding.ModuleId);
+            node.Set(FlowNodeCatalog.ModuleActionIdKey, binding.ActionId);
+            node.Set(FlowNodeCatalog.ModuleActionTitleKey, Title);
+        }
     }
     public enum FlowParamKind
     {
@@ -75,6 +88,15 @@ namespace SoulLink.Models
         internal const string NotificationChannelsKey = "channels";
         internal const string NotificationScreenshotKey = "sendScreenshot";
         internal const string NotificationRawLogKey = "sendRawLog";
+        internal const string ModuleIdKey = "moduleId";
+        internal const string ModuleActionIdKey = "moduleActionId";
+        internal const string ModuleActionTitleKey = "moduleActionTitle";
+
+        internal static bool ValidModuleActionId(string? id) =>
+            id is { Length: > 0 and <= 64 } && id.All(character => char.IsAsciiLetterOrDigit(character) || character == '-');
+
+        internal static bool ValidModuleActionTitle(string? title) =>
+            title is { Length: > 0 and <= 64 } && !string.IsNullOrWhiteSpace(title) && !title.Any(char.IsControl);
 
         internal static string[] ReadNotificationChannels(string value) =>
             value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -257,6 +279,8 @@ namespace SoulLink.Models
             D(FlowNodeType.ActSessionReconnect, FlowNodeKind.Action, "重连会话",
                 "连接/恢复目标账号的 RDP 画面", "\uE768");
 
+            D(FlowNodeType.ActModuleAction, FlowNodeKind.Action, "桌面模块动作",
+                "由已启用的桌面模块执行", "\uE8F1");
             D(FlowNodeType.ActEndFlow,FlowNodeKind.Terminate,"每天完成","到达后当天停止扫描；到本节点日界自动重置。属性里可手动切换今天是否运行","\uE71A");
         }
         public static FlowNodeDef? Get(FlowNodeType t) => Map.TryGetValue(t,out var d) ? d : null;

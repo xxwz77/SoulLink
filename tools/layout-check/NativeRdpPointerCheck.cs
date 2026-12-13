@@ -10,6 +10,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using SoulLink.Services;
+using Rectangle = System.Drawing.Rectangle;
 
 internal static class NativeRdpPointerCheck
 {
@@ -82,8 +83,19 @@ internal static class NativeRdpPointerCheck
         var content = surface is Image image ? VisualTreeHelper.GetContentBounds(image) : new Rect(surface.RenderSize);
         var visible = NativeRdpPictureGeometry.VisibleBounds(surface, surface, content);
         var expected = NativeRdpPictureGeometry.ScreenPixels(surface, visible);
-        int calls = 0, releases = 0;
-        Int32Rect last = default;
+        int calls = 0, releases = 0, reads = 0;
+        var desktop = new Rectangle(-12000, -8000, 24000, 16000);
+        var bounds = new Rectangle(expected.X, expected.Y, expected.Width, expected.Height);
+        Rectangle? current = desktop;
+        bool accept = true;
+        var clip = new CursorClip.Ownership(() => { reads++; return current; }, area =>
+        {
+            if (!accept) return false;
+            if (area.HasValue) calls++;
+            else releases++;
+            current = area ?? desktop;
+            return true;
+        }, () => desktop);
         Cursor Query()
         {
             var query = new QueryCursorEventArgs(Mouse.PrimaryDevice, Environment.TickCount)
@@ -92,26 +104,59 @@ internal static class NativeRdpPointerCheck
             return query.Cursor;
         }
         surface.Cursor = Cursors.Cross;
-        using var pointer = new NativeLookPointer(surface, (x,y,w,h) =>
-        {
-            calls++;
-            last = new(x,y,w,h);
-            return true;
-        }, () => releases++);
-        Require(pointer.Update(visible) && Query() == Cursors.Arrow, "free-look local pointer is visible");
-        Require(last == expected && last.Width > 100 && last.Height > 100, "clip follows visible picture instead of 3x3");
-        Require(pointer.Update(visible) && calls == 1, "unchanged viewport does not reapply clip");
+        NativeLookPointer CreatePointer() => new(surface, clip, () => visible);
+        using var pointer = CreatePointer();
+        Require(pointer.Update() && Query() == Cursors.Arrow, "free-look local pointer is visible");
+        Require(current == bounds && bounds.Width > 100 && bounds.Height > 100, "clip follows visible picture instead of 3x3");
+        Require(pointer.Update() && calls == 1, "unchanged viewport does not reapply clip");
+        int initialReads = reads;
+        Require(pointer.KeepInside(bounds.Location) && pointer.KeepInside(new(bounds.Right-1, bounds.Bottom-1)) &&
+            calls == 1 && reads == initialReads, "in-bounds motion stays captured without querying system clip");
+        current = desktop;
+        Require(pointer.KeepInside(new(bounds.Right, bounds.Bottom-1)) && current == bounds && calls == 2,
+            "motion into the next tile immediately restores lost clip");
+        current = desktop;
+        Require(pointer.Update() && current == bounds && calls == 3, "idle refresh repairs reset without layout change");
+        using (var other = CreatePointer())
+            Require(!other.Update(), "a second tile cannot take over the active clip");
         visible.Width /= 2;
-        Require(pointer.Update(visible) && calls == 2 && last.Width < expected.Width, "resize refreshes bounds");
-        Require(!pointer.Update(Rect.Empty), "no capture on hidden picture");
+        Require(pointer.Update() && calls == 4 && current?.Width < expected.Width, "resize refreshes bounds");
+        var resized = visible;
+        visible = Rect.Empty;
+        Require(!pointer.Update(), "no capture on hidden picture");
         pointer.Dispose();
         pointer.Dispose();
-        Require(releases == 1 && Query() == Cursors.Cross, "exit restores prior cursor exactly once");
-        using (var rejected = new NativeLookPointer(surface, (_,_,_,_) => false, () => releases++))
-            Require(!rejected.Update(visible), "failed capture is not active");
+        Require(releases == 1 && !pointer.KeepInside(bounds.Location) && Query() == Cursors.Cross,
+            "exit restores prior cursor exactly once");
+        visible = resized;
+        accept = false;
+        using (var rejected = CreatePointer())
+            Require(!rejected.Update(), "failed capture is not active");
         Require(releases == 1 && Query() == Cursors.Cross, "failed start does not release another clip");
+        accept = true;
+        var foreign = new Rectangle(bounds.Right + 10, bounds.Y, 100, 100);
+        using (var replaced = CreatePointer())
+        {
+            Require(replaced.Update(), "re-enter free look");
+            current = foreign;
+            Require(!replaced.KeepInside(foreign.Location), "do not replace a foreign clip after escape");
+        }
+        using (var busy = CreatePointer())
+            Require(!busy.Update() && current == foreign && releases == 1, "leave another window's clip untouched");
+        current = desktop;
+        using (var lost = CreatePointer())
+        {
+            Require(lost.Update(), "free look after foreign clip ends");
+            current = desktop;
+            accept = false;
+            Require(!lost.KeepInside(foreign.Location), "failed recovery ends capture");
+        }
+        Require(!clip.IsClipped && current == desktop && releases == 1, "lost clip leaves no stale ownership");
+        var ignored = new CursorClip.Ownership(() => desktop, _ => true, () => desktop);
+        using (var unconfirmed = new NativeLookPointer(surface, ignored, () => visible))
+            Require(!unconfirmed.Update() && !ignored.IsClipped, "a successful write must actually constrain the cursor");
         surface.ClearValue(FrameworkElement.CursorProperty);
-        Console.WriteLine("PASS: SoulLink RDP free-look visible cursor, picture bounds, resize, failed start and exit");
+        Console.WriteLine("PASS: SoulLink RDP free-look edge motion, clip recovery, resize, ownership, failed start and exit");
     }
 
     private static int HoldAcrossStatusPoll(Tile tile)

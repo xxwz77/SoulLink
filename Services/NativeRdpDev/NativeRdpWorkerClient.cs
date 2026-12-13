@@ -13,27 +13,36 @@ internal sealed class NativeRdpWorkerClient(NativeRdpWorkerProcess process) : IA
     internal NativeRdpWorkerProcess Process=>process;
     internal NativeRdpWorkerChannel Channel=>process.Channel;
 
+    // Interrupt only this authenticated worker, even if its call lane is wedged.
+    // Process teardown is idempotent. The poll owner still owns all raster leases.
+    internal ValueTask RetireUnresponsiveAsync()
+    {
+        process.MarkStopRequested();
+        return process.DisposeAsync();
+    }
+
     internal T Call<T>(NativeRdpWorkerOperation operation,byte[] request) where T:unmanaged
     {
-        lock(_lane)
+        using var wait=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        bool entered=false;
+        try
         {
+            Monitor.TryEnter(_lane,TimeSpan.FromSeconds(3),ref entered);
+            if(!entered)throw new OperationCanceledException("RDP worker call lane timeout");
             if(_disposed!=null)throw new ObjectDisposedException(nameof(NativeRdpWorkerClient));
-            using var wait=new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            try
-            {
-                Channel.SendAsync((byte)operation,request,wait.Token).AsTask().GetAwaiter().GetResult();
-                var response=NativeRdpWorkerWire.Require(Channel.ReceiveAsync(wait.Token).AsTask().GetAwaiter().GetResult(),
-                    NativeRdpWorkerOperation.Result);
-                return NativeRdpWorkerWire.Unpack<T>(response.Payload);
-            }
-            catch(OperationCanceledException) when(wait.IsCancellationRequested)
-            {
-                ApplicationLog.Write("rdp-native-startup",
-                    $"stage=worker-ipc-timeout pid={process.ProcessId} operation={operation} timeout_ms=3000",
-                    process.Attempt.ToString("N"));
-                throw;
-            }
+            Channel.SendAsync((byte)operation,request,wait.Token).AsTask().GetAwaiter().GetResult();
+            var response=NativeRdpWorkerWire.Require(Channel.ReceiveAsync(wait.Token).AsTask().GetAwaiter().GetResult(),
+                NativeRdpWorkerOperation.Result);
+            return NativeRdpWorkerWire.Unpack<T>(response.Payload);
         }
+        catch(OperationCanceledException) when(!entered || wait.IsCancellationRequested)
+        {
+            ApplicationLog.Write("rdp-native-startup",
+                $"stage=worker-ipc-timeout pid={process.ProcessId} operation={operation} entered={entered} timeout_ms=3000",
+                process.Attempt.ToString("N"));
+            throw;
+        }
+        finally { if(entered)Monitor.Exit(_lane); }
     }
 
     internal SameStreamSessionHint? ReadWindowsSession()
@@ -47,7 +56,9 @@ internal sealed class NativeRdpWorkerClient(NativeRdpWorkerProcess process) : IA
 
     public ValueTask DisposeAsync()
     {
-        lock(_lane)return new(_disposed??=StopAsync());
+        if(!Monitor.TryEnter(_lane,TimeSpan.FromSeconds(3)))return RetireUnresponsiveAsync();
+        try { return new(_disposed??=StopAsync()); }
+        finally { Monitor.Exit(_lane); }
     }
 
     private async Task StopAsync()
@@ -70,7 +81,7 @@ internal sealed class NativeRdpWorkerClient(NativeRdpWorkerProcess process) : IA
 }
 
 internal sealed class NativeRdpWorkerBitmap(NativeRdpWorkerClient client,NativeRdpWorkerRaster raster,
-    NativeRdpWorkerInputWake wake,bool manual,bool wakesOnInput,bool cpuGfx=false,bool mapped=false)
+    NativeRdpWorkerInputWake? wake,bool manual,bool wakesOnInput,bool cpuGfx=false,bool mapped=false)
     : IDevSustainOutputNative,IDevSustainManualWriter,IExactWindowsSessionHint,IDevInputWakeHint,ICpuGfxInput
 {
     internal NativeRdpWorkerRaster? MappedRaster=>mapped?raster:null;
@@ -83,7 +94,7 @@ internal sealed class NativeRdpWorkerBitmap(NativeRdpWorkerClient client,NativeR
     public CpuGfxInputProof InputProof { get; private set; }
 
     public bool HasManualWriter=>manual;
-    public Action? WakeOnInput=>wakesOnInput?wake.Signal:null;
+    public Action? WakeOnInput=>wakesOnInput && wake!=null?wake.Signal:null;
     public DevSustainReply Poll(byte[]? output,ulong afterSequence,uint waitMs)=>PollOutput(output,afterSequence,waitMs,0).Sustain;
     public DevNativeOutputReply PollOutput(byte[]? output,ulong afterSequence,uint waitMs,uint intent)
     {
@@ -136,7 +147,7 @@ internal sealed class NativeRdpWorkerBitmap(NativeRdpWorkerClient client,NativeR
         try{client.DisposeAsync().AsTask().GetAwaiter().GetResult();}
         finally
         {
-            wake.Dispose();
+            wake?.Dispose();
             raster.Dispose();
         }
     }
@@ -153,9 +164,9 @@ internal sealed class NativeRdpWorkerGpu(NativeRdpWorkerClient client,NativeRdpW
     public bool SupportsVerifiedManualInput=>started.Manual;
     internal A3PinnedNativeBundle.GpuReadout ReadStatus()=>
         _latest.Abi!=0?_latest:client.Call<A3PinnedNativeBundle.GpuReadout>(NativeRdpWorkerOperation.GpuStatus,[]);
-    internal DevNativeOutputReply Poll(ulong after,uint intent)
+    internal DevNativeOutputReply Poll(ulong after,uint intent,uint wait)
     {
-        var command=new NativeRdpGpuPoll(after,intent);
+        var command=new NativeRdpGpuPoll(after,intent,wait);
         var result=client.Call<NativeRdpGpuPollResult>(NativeRdpWorkerOperation.GpuPoll,NativeRdpWorkerWire.Pack(command));
         _latest=result.Status;
         return result.Poll;

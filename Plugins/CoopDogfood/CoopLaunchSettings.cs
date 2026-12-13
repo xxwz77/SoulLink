@@ -14,15 +14,27 @@ internal sealed class CoopLaunchSettings
 
     internal sealed record Options(bool Enabled, int Seconds, Dictionary<string, bool>? CloseGameByAccount = null,
         Dictionary<string, int>? IdleCloseMinutesByAccount = null,
-        Dictionary<string, CoopMainRoleWindow>? RoleWindowByBinding = null)
+        Dictionary<string, CoopMainRoleWindow>? RoleWindowByBinding = null,
+        Dictionary<string, bool>? IndependentGuests = null)
     {
         internal bool IsValid => Seconds is >= 1 and <= 30;
     }
 
     private readonly string _path;
+    internal CoopLaunchQueue Queue { get; }
+    internal StandbyInterlock Standby { get; } = new();
     private Options _current = new(true, 10);
     internal Options Current => Volatile.Read(ref _current);
     internal bool CloseGameBeforeLaunch(string accountId) => Current.CloseGameByAccount?.GetValueOrDefault(accountId) == true;
+    internal bool IndependentGuest(string id) => Current.IndependentGuests?.GetValueOrDefault(id) == true;
+    internal void SaveIndependentGuest(string id, bool enabled)
+    {
+        var options = Current;
+        var guests = new Dictionary<string, bool>(options.IndependentGuests ?? [], StringComparer.Ordinal);
+        if (enabled) guests[id] = true;
+        else guests.Remove(id);
+        Save(options with { IndependentGuests = guests });
+    }
     internal int IdleCloseMinutes(string accountId) => Current.IdleCloseMinutesByAccount?.GetValueOrDefault(accountId)
         is > 0 and <= MaxIdleCloseMinutes and int minutes ? minutes : 0;
     internal bool HasIdleCloseSettings => Current.IdleCloseMinutesByAccount is { Count: > 0 };
@@ -76,6 +88,7 @@ internal sealed class CoopLaunchSettings
 
     internal CoopLaunchSettings(string dataDirectory)
     {
+        Queue = new(this);
         _path = Path.Combine(dataDirectory, "coop-wait-room", "launch-settings.json");
         try
         {
@@ -116,9 +129,12 @@ internal sealed class CoopLaunchQueue(CoopLaunchSettings settings, TimeProvider?
     private readonly SemaphoreSlim _turn = new(1, 1);
     private long _lastDispatch = long.MinValue;
 
-    internal bool IsCoolingDown => Remaining(settings.Current) > TimeSpan.Zero;
+    internal bool IsCoolingDown => _turn.CurrentCount == 0 || Remaining(settings.Current) > TimeSpan.Zero;
 
-    internal async Task<IDisposable> WaitAsync(CancellationToken ct)
+    internal Task<IDisposable> WaitAsync(CancellationToken ct) => WaitAsync(ct, false);
+    internal Task<IDisposable> WaitForGameAsync(CancellationToken ct) => WaitAsync(ct, true);
+
+    private async Task<IDisposable> WaitAsync(CancellationToken ct, bool game)
     {
         ct.ThrowIfCancellationRequested();
         if (!settings.Current.Enabled) return NoDelay.Instance;
@@ -139,7 +155,7 @@ internal sealed class CoopLaunchQueue(CoopLaunchSettings settings, TimeProvider?
                 ct.ThrowIfCancellationRequested();
                 Volatile.Write(ref _lastDispatch, _time.GetTimestamp());
                 waiting = false;
-                return new DispatchTurn(_turn);
+                return new DispatchTurn(this, game);
             }
 
             return NoDelay.Instance;
@@ -154,10 +170,15 @@ internal sealed class CoopLaunchQueue(CoopLaunchSettings settings, TimeProvider?
             : TimeSpan.FromSeconds(options.Seconds) - _time.GetElapsedTime(previous);
     }
 
-    private sealed class DispatchTurn(SemaphoreSlim turn) : IDisposable
+    private sealed class DispatchTurn(CoopLaunchQueue queue, bool game) : IDisposable
     {
-        private SemaphoreSlim? _turn = turn;
-        public void Dispose() => Interlocked.Exchange(ref _turn, null)?.Release();
+        private int released;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref released, 1) != 0) return;
+            if (game) Volatile.Write(ref queue._lastDispatch, queue._time.GetTimestamp());
+            queue._turn.Release();
+        }
     }
 
     private sealed class NoDelay : IDisposable

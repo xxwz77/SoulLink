@@ -20,6 +20,10 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
     private readonly NativeGpuAdapter.Reservation _adapterReservation;
     private readonly Action _reportFault;
     private readonly NativeManualInputController _controls;
+    private readonly NativeTabInputTiming? _timing;
+    private readonly RdpSessionOperation.Session? _expectedWindowsLogin;
+    private RdpSessionOperation.Session? _windowsReconnectLogin;
+    private int _sameStreamInputConfirmed;
     private NativeGpuTabViewport? _viewport;
     private sealed record PaintedScope(NativeManualScope Scope);
     private PaintedScope? _manualScope;
@@ -27,18 +31,21 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
     private NativePeerProof _binding;
     private DevRdpRasterSize? _size;
     private sealed record NativeAccess(NativePeerProof? Binding,DevRdpRasterSize? Size,uint Status,
-        Func<A3PinnedNativeBundle.GpuReadout> ReadStatus,Func<ulong,bool,DevSustainReply> Poll,
-        Func<uint,uint>? SetReduced,Func<uint>? Repaint,Func<ulong,uint,DevNativeOutputReply>? PollOutput,
+        Func<A3PinnedNativeBundle.GpuReadout> ReadStatus,Func<ulong,bool,uint,DevSustainReply> Poll,
+        Func<uint,uint>? SetReduced,Func<uint>? Repaint,Func<ulong,uint,uint,DevNativeOutputReply>? PollOutput,
         Func<SameStreamSessionHint?>? ReadWindows,IExactNativeManualInput? Manual);
 
     private NativeGpuTabConnection(ContentControl mount, Guid attempt, NativeGpuAdapter.Reservation reservation,
-        Action reportFault,CancellationToken token)
+        Action reportFault,CancellationToken token,RdpSessionOperation.Session? expectedWindowsLogin,
+        TimeSpan manualPollTimeout=default)
     {
         _mount = mount;
         _attempt = attempt;
         _adapterReservation=reservation;
         _reportFault=reportFault;
-        _controls = new(attempt);
+        _expectedWindowsLogin=expectedWindowsLogin;
+        _timing = NativeTabInputTiming.Create(attempt);
+        _controls = new(attempt,timing:_timing,manualPollTimeout:manualPollTimeout);
         _stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         _token = _stop.Token;
     }
@@ -46,16 +53,20 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
     public NativePeerProof Binding => _binding;
     public DevRdpRasterSize? NegotiatedSize => _size;
     public Task<NativeTabDisconnect> Disconnected => _finished.Task;
+    public RdpSessionOperation.Session? WindowsReconnectLogin => Volatile.Read(ref _windowsReconnectLogin);
+    public RdpSessionOperation.Session? CurrentWindowsLogin => Volatile.Read(ref _windowsOwner)?.Windows;
+    public void ConfirmSameStreamInput() => Volatile.Write(ref _sameStreamInputConfirmed, 1);
     internal static NativeSavedLogin Fallback => new(NativeLoginOutcome.GraphicsCandidateUnavailable);
 
     // Transfers ownership of the bundle, including on failure. Auth and subsequent
     // DXGI work are bound to the same physical worker until release and HWND retirement.
     internal static async Task<NativeSavedLogin> OpenAsync(ContentControl mount, Guid attempt, NativeTabApproval plan,
         DeferredPeerEvidence evidence, NativeDeferredCredentialGate gate, A3PinnedNativeBundle bundle, Socket socket,
-        NativeGpuAdapter.Reservation reservation,uint offer,Action reportFault,Func<bool> current,CancellationToken token)
+        NativeGpuAdapter.Reservation reservation,uint offer,Action reportFault,Func<bool> current,CancellationToken token,
+        RdpSessionOperation.Session? expectedWindowsLogin = null)
     {
         var adapter=reservation.Adapter;
-        var connection = new NativeGpuTabConnection(mount,attempt,reservation,reportFault,token);
+        var connection = new NativeGpuTabConnection(mount,attempt,reservation,reportFault,token,expectedWindowsLogin);
         bool workerStarted = false;
         try
         {
@@ -77,10 +88,10 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                 native=opened.Session;
                 var proof=native!=0?gate.ReadHeldPeerAsync(connection._token).GetAwaiter().GetResult():null;
                 return new(proof,opened.Negotiated,opened.Status,()=>bundle.ReadGpuStatus(native),
-                    (after,visible)=>bundle.PollGpu(native,after,visible),
+                    (after,visible,wait)=>bundle.PollGpu(native,after,visible,wait),
                     setReduced==null?null:value=>setReduced(native,value),
                     repaintFrozen==null?null:()=>repaintFrozen(native),
-                    pollOutput==null?null:(after,intent)=>pollOutput(native,after,intent),
+                    pollOutput==null?null:(after,intent,wait)=>pollOutput(native,after,intent,wait),
                     bundle.BindGpuWindowsSession(native),bundle.BindGpuManual(native,attempt,plan.Requested));
             }
             void Release()
@@ -151,9 +162,10 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
 
 #if NATIVE_RDP_CONNECTION_WORKER
     internal static async Task<(NativeGpuTabConnection Connection,nint Window)> PrepareWorkerAsync(ContentControl mount,
-        Guid attempt,DevRdpRasterSize size,NativeGpuAdapter.Reservation reservation,Action reportFault,CancellationToken token)
+        Guid attempt,DevRdpRasterSize size,NativeGpuAdapter.Reservation reservation,Action reportFault,CancellationToken token,
+        RdpSessionOperation.Session? expectedWindowsLogin = null,TimeSpan manualPollTimeout=default)
     {
-        var connection=new NativeGpuTabConnection(mount,attempt,reservation,reportFault,token);
+        var connection=new NativeGpuTabConnection(mount,attempt,reservation,reportFault,token,expectedWindowsLogin,manualPollTimeout);
         try{return (connection,await connection.MountAsync(size,reservation.Adapter.Name,true,true,token).ConfigureAwait(false));}
         catch
         {
@@ -163,14 +175,19 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
     }
 
     internal Task<NativeSavedLogin> StartWorkerAsync(NativeRdpWorkerClient client,NativeRdpWorkerStarted started,
-        NativePeerProof binding,NativeGpuAdapter adapter,uint offer,Func<bool> current)
+        NativePeerProof binding,NativeGpuAdapter adapter,uint offer,Func<bool> current,NativeRdpWorkerInputWake? wake)
     {
         var worker=new NativeRdpWorkerGpu(client,started);
+        if(started.InputWake && wake!=null)_controls.AttachInputWake(wake.Signal);
         StartOwner(binding.Approval,adapter,offer,current,()=>new(binding,started.Raster,0,worker.ReadStatus,
-            (after,visible)=>worker.Poll(after,visible?0u:1u).Sustain,
+            (after,visible,wait)=>worker.Poll(after,visible?0u:1u,wait).Sustain,
             worker.SupportsReduced?worker.SetReduced:null,worker.SupportsRepaint?worker.Repaint:null,
             worker.SupportsOutput?worker.Poll:null,worker.ReadWindows,worker),
-            ()=>client.DisposeAsync().AsTask().GetAwaiter().GetResult());
+            ()=>
+            {
+                try { client.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+                finally { wake?.Dispose(); }
+            });
         return FirstAsync();
     }
 
@@ -225,7 +242,8 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
             var pollOutput = login.PollOutput;
             var setReduced = login.SetReduced;
             var repaintRetained = login.Repaint;
-            long nextSessionCheck = 0;
+            long nextSessionCheck = 0, sessionCheckDeadline = 0;
+            bool originalLoginVerified = _expectedWindowsLogin == null;
             bool sampleOutput = Environment.GetEnvironmentVariable("SOULLINK_RDP_OUTPUT_SAMPLE") == "1";
             long nextOutputSample = Environment.TickCount64 + 10000;
             var outputAttempt = new EnduranceAttempt(NativeDeferredEnrollment.Slot(plan.Target), exact.TransportId);
@@ -264,6 +282,8 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                     RecordStatus(login.ReadStatus(), reduced ? "mode-reduced-applied" : "mode-normal-cadence");
                 }
                 var (stamp, visible, maskDeadline) = _viewport?.ReadPresentationDemand(visibleStamp) ?? default;
+                // Receive login evidence while withholding native presentation.
+                visible &= originalLoginVerified;
                 long now = Environment.TickCount64;
                 bool maskSample = maskDeadline > now;
                 if (!visible)
@@ -282,6 +302,8 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                     return;
                 }
                 DevNativeOutputReply? outputReply = null;
+                uint wait=_controls.PollWaitMs(visible);
+                long readStart=_timing!=null ? TimeProvider.System.GetTimestamp() : 0;
                 if (pollOutput != null && outputControl != null && _viewport is { } viewport)
                 {
                     var owner = Volatile.Read(ref _windowsOwner);
@@ -305,9 +327,14 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                     var idle=remoteIdle?.Observe(planOutput,wire,_token);
                     bool suppress=outputControl.ChooseIntent(wire!=null && currentIntent?.Invoke()==true,idle,generation!=0)
                         == DevNativeOutputControl.RequestSuppress;
-                    outputReply=pollOutput(sequence,visible?0u:suppress?2u:1u);
+                    outputReply=pollOutput(sequence,visible?0u:suppress?2u:1u,wait);
                 }
-                var poll = outputReply?.Sustain ?? login.Poll(sequence,visible);
+                var poll = outputReply?.Sustain ?? login.Poll(sequence,visible,wait);
+                if (_timing!=null)
+                {
+                    _timing.RecordGpuPoll(TimeProvider.System.GetElapsedTime(readStart),poll);
+                    _timing.FlushIfDue();
+                }
                 if (_token.IsCancellationRequested) return;
                 A3PinnedNativeBundle.GpuReadout? observedStatus = null;
                 A3PinnedNativeBundle.GpuReadout ReadStatus() => observedStatus ??= login.ReadStatus();
@@ -329,6 +356,40 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                     return;
                 }
                 if (firstScope == null && ValidNamedScope(poll)) firstScope = poll;
+                if ((firstPicture || _expectedWindowsLogin != null) && firstScope is { } authenticated && now >= nextSessionCheck)
+                {
+                    nextSessionCheck = now + 500;
+                    if (readWindows != null) ObserveWindowsSession(exact, readWindows(), authenticated);
+                    if (_expectedWindowsLogin is { } expected)
+                    {
+                        if (sessionCheckDeadline == 0)
+                            sessionCheckDeadline = now + (long)RdpReconnectSession.CheckTimeout.TotalMilliseconds;
+                        var actual = CurrentWindowsLogin;
+                        if (actual != null && !RdpReconnectSession.SameLogin(actual, expected))
+                        {
+                            failure = new(NativeLoginOutcome.WindowsLoginRejected);
+                            return;
+                        }
+                        originalLoginVerified = actual != null;
+                        if (originalLoginVerified && !firstPicture)
+                        {
+                            var target = exact.Approval.Target;
+                            var reviewed = RdpReconnectSession.Inspect(target.Profile,target.Login,expected.Id,
+                                RdpReconnectSession.Stage.Active,expected);
+                            if (reviewed.Refusal != null)
+                            {
+                                failure = new(NativeLoginOutcome.WindowsLoginRejected);
+                                return;
+                            }
+                            originalLoginVerified = reviewed.Session != null;
+                        }
+                        if (!originalLoginVerified && (readWindows == null || now >= sessionCheckDeadline))
+                        {
+                            failure = new(NativeLoginOutcome.WindowsLoginRejected);
+                            return;
+                        }
+                    }
+                }
                 bool drawablePoll = visible && _viewport?.PresentationStamp == stamp;
                 _viewport?.ObservePicturePoll(drawablePoll ? stamp : 0, firstScope.HasValue);
                 if (poll.PublishedSequence > sequence || now >= nextHealthSample)
@@ -358,7 +419,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                         Log($"stage=remote-output state={output.State} capability={output.Capabilities} commands={output.Commands} picture_frames={output.BitmapUpdates}");
                     }
                 }
-                if (!_token.IsCancellationRequested && repaintRetained != null && _viewport is { } repaintView &&
+                if (originalLoginVerified && !_token.IsCancellationRequested && repaintRetained != null && _viewport is { } repaintView &&
                     repaintView.PresentationStamp == stamp)
                 {
                     long repaint = repaintView.RetainedRepaintRequest;
@@ -434,11 +495,6 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                     }
                     return;
                 }
-                if (firstPicture && firstScope is { } authenticated && readWindows != null && Environment.TickCount64 >= nextSessionCheck)
-                {
-                    nextSessionCheck = Environment.TickCount64 + 500;
-                    ObserveWindowsSession(exact, readWindows(), authenticated);
-                }
                 if (firstPicture && firstScope is { } authorized && visible && _viewport is { } inputView && inputView.PresentationStamp == stamp &&
                     inputView.ReadPictureHealth().PresentedStamp == stamp && sequence > afterResume &&
                     manual.ReadManualScope(stamp, sequence) is {Valid:true} input &&
@@ -477,6 +533,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
             PublishManual(null);
             _viewport?.StopManualFromOwner();
             if (manual != null) _controls.Pump(static () => null, manual);
+            _timing?.Flush();
             try { release(); }
             catch (Exception error) { Log($"stage=native-release error={error.GetType().Name}"); }
             finally
@@ -523,15 +580,22 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
             return;
         }
         if (Volatile.Read(ref _windowsOwner)?.Wire == hint) return;
-        Volatile.Write(ref _windowsOwner, NativeTabLogoffCommand.Prepare(exact, hint, SessionService.CurrentSessionId,
+        var owner = NativeTabLogoffCommand.Prepare(exact, hint, SessionService.CurrentSessionId,
             WtsSessionQuery.WTSGetActiveConsoleSessionId(), RdpSessionOperation.ResolveOwner,
-            static id => RdpSessionOperation.Inspect(id, requireActualDisconnectedState: true)));
+            static id => RdpSessionOperation.Inspect(id, requireActualDisconnectedState: true));
+        if (owner != null) Interlocked.CompareExchange(ref _windowsReconnectLogin, owner.Windows, null);
+        Volatile.Write(ref _windowsOwner, owner);
     }
 
-    private NativeManualScope? ReadInteractionScope() => _viewport?.WorkerScope();
+    private bool CanUseConfirmedWindowsLogin() => _expectedWindowsLogin == null ||
+        Volatile.Read(ref _sameStreamInputConfirmed) != 0 && CurrentWindowsLogin is { } actual &&
+        RdpReconnectSession.SameLogin(actual,_expectedWindowsLogin);
+
+    private NativeManualScope? ReadInteractionScope() => CanUseConfirmedWindowsLogin() ? _viewport?.WorkerScope() : null;
 
     private NativeManualScope? ReadPaintedScope() =>
-        !_token.IsCancellationRequested && Volatile.Read(ref _manualScope) is {} present &&
+        !_token.IsCancellationRequested && CanUseConfirmedWindowsLogin() &&
+        Volatile.Read(ref _manualScope) is {} present &&
         _viewport?.PresentationStamp == present.Scope.PresenterEpoch ? present.Scope : null;
 
     private void PublishManual(NativeManualScope? verified)

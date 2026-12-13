@@ -143,13 +143,15 @@ internal sealed partial class NativeManualCaptureView
             if (motion==null) return;
             _motion=motion;
             motion.Moved=OnRelativeMotion;
-            _lookPointer = new(_surface, CursorClip.Apply, CursorClip.Release);
-            if (!motion.Start() || !RefreshLookPointer())
+            _lookPointer = new(_surface, CursorClip.Clip, () => Picture?.ReadVisiblePictureBounds(_surface) ?? Rect.Empty);
+            if (!motion.Start() || !_lookPointer.Update())
             {
                 StopLook();
-                LogBus.Warn("自由视角","无法读取鼠标相对位移，保留桌面模式");
+                LogBus.Warn("自由视角","无法启用相对位移或限制鼠标范围，保留桌面模式");
                 return;
             }
+            if (version!=_revision) return;
+            if (!Current(scope)) { Relock(); return; }
             _lookScope=scope;
             _lookInput=input;
             double speed=App.Config.Settings.LookSensitivity;
@@ -169,12 +171,24 @@ internal sealed partial class NativeManualCaptureView
     private bool LookValid() => _lookInput?.Relay.IsConnected==true && _lookQueue?.Completion.IsCompleted==false &&
         Current(_lookScope) && Environment.TickCount64-Math.Max(_lastMotion,LastKeyboardInputAt)<45000;
 
-    private bool RefreshLookPointer() => _lookPointer != null && Picture != null &&
-        _lookPointer.Update(Picture.ReadVisiblePictureBounds(_surface));
+    private bool MaintainLook(bool refreshBounds)
+    {
+        if (!LookValid())
+        {
+            if (Current(_lookScope)) StopLook();
+            else Relock();
+            return false;
+        }
+        if (_lookPointer is { } pointer && (refreshBounds ? pointer.Update() :
+            GetCursorPos(out var position) && pointer.KeepInside(position))) return true;
+        // 无法恢复系统裁剪时，不让失去保护的画面继续接收键鼠。
+        Relock();
+        return false;
+    }
 
     private void OnRelativeMotion(int dx,int dy)
     {
-        if (!LookValid()) { StopLook(); return; }
+        if (!Looking || !MaintainLook(refreshBounds: false)) return;
         LastKeyboardInputAt=_lastMotion=Environment.TickCount64;
         _lookQueue?.EnqueueMove(dx,dy);
     }
@@ -183,6 +197,7 @@ internal sealed partial class NativeManualCaptureView
     {
         ++_revision;
         _startingLook=false;
+        if (Looking && GetCursorPos(out var position)) _pointerGesture.BeginPointerTracking(position, true);
         _lookPointer?.Dispose();
         _lookPointer=null;
         _motion?.Dispose();

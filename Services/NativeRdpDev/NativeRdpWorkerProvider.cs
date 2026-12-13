@@ -19,6 +19,8 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
     // serializes changes. Never persist a transient choice to account settings.
     private ISoulLinkRdpGraphicsPolicy? _policy;
     private RdpRenderer _preferred, _renderer, _tried;
+    private NativeTabApproval? _sequenceApproval;
+    private (string? Device,RdpGraphicsCodecMode Codec) _sequenceGraphics;
     private bool _continuation;
     public bool HasGraphicsPolicy => _policy != null;
     public void BeginGraphicsSequence()
@@ -26,10 +28,20 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
         _policy = SoulLinkRdpModule.Active is { } module && module.PackageDirectory == enroll.PackageRoot
             ? module as ISoulLinkRdpGraphicsPolicy : null;
         _preferred = _renderer = _tried = RdpRenderer.None;
+        _sequenceApproval = null;
         _continuation = false;
     }
 
     public bool TryNextGraphics() => Advance("decode", true);
+
+    public bool TryContinueGraphics(NativeTabApproval approval)
+    {
+        // A new explicit gesture issues its own single-use permit. Only carry over
+        // renderer history, never the previous permit or a background grant.
+        if (approval.PermitUnattended || _sequenceApproval?.SameConnectionBinding(approval) != true ||
+            (readGraphics?.Invoke(exact) ?? default) != _sequenceGraphics) return false;
+        return Advance("confirmed-decode", false);
+    }
 
     private bool Advance(string reason, bool redial)
     {
@@ -50,7 +62,11 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
     public NativeTabApproval? ReadApproval(SoulLinkNativeTarget request)=>request==exact?enroll.ReadApproval(exact):null;
     public NativeTabApproval? ReadBackgroundApproval(SoulLinkNativeTarget request)=>request==exact?enroll.ReadStartupApproval(exact):null;
 
-    public async Task<NativePeerOpen> VerifyPeerAsync(NativeTabApproval approval,CancellationToken ct)
+    public Task<NativePeerOpen> VerifyPeerAsync(NativeTabApproval approval,CancellationToken ct) =>
+        VerifyPeerAsync(approval,null,ct);
+
+    public async Task<NativePeerOpen> VerifyPeerAsync(NativeTabApproval approval,
+        RdpSessionOperation.Session? expectedLogin,CancellationToken ct)
     {
         var continuation = _continuation;
         _continuation = false;
@@ -58,11 +74,19 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
             return new(NativePeerOutcome.Rejected);
         bool Current()=>!ct.IsCancellationRequested && enroll.TryPeer(approval,out var found) && found==evidence;
         if(!Current() || enroll.Current(exact) is not {} identity)return new(NativePeerOutcome.Rejected);
-        var stream=new Stream(approval,evidence,mount,enroll.PackageRoot,Current,ct,this);
+        var stream=new Stream(approval,evidence,mount,enroll.PackageRoot,Current,ct,this,expectedLogin);
         bool keep=false;
         try
         {
-            var outcome=await stream.OpenAsync(identity.DisplayName,readGraphics?.Invoke(exact)??default).ConfigureAwait(false);
+            var graphics = readGraphics?.Invoke(exact) ?? default;
+            if (_sequenceApproval == null)
+            {
+                _sequenceApproval = approval;
+                _sequenceGraphics = graphics;
+            }
+            else if (graphics != _sequenceGraphics || _policy != null && !ReferenceEquals(_policy,SoulLinkRdpModule.Active))
+                return new(NativePeerOutcome.Rejected);
+            var outcome=await stream.OpenAsync(identity.DisplayName,graphics).ConfigureAwait(false);
             if(outcome!=NativePeerOutcome.Verified || !Current())
                 return new(outcome==NativePeerOutcome.Verified?NativePeerOutcome.Rejected:outcome);
             keep=true;
@@ -96,9 +120,11 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
     }
 
     private sealed class Stream(NativeTabApproval approval,DeferredPeerEvidence evidence,ContentControl mount,string packageRoot,
-        Func<bool> current,CancellationToken lifetime, NativeRdpWorkerProvider owner) : IVerifiedNativeRdpStream
+        Func<bool> current,CancellationToken lifetime,NativeRdpWorkerProvider owner,RdpSessionOperation.Session? expectedLogin) : IVerifiedNativeRdpStream
     {
         private readonly EnduranceSlot _slot=NativeDeferredEnrollment.Slot(approval.Target);
+        private ISoulLinkRdpModule? ActivePolicy =>
+            SoulLinkRdpModule.Active is { } module && module.PackageDirectory == packageRoot ? module : null;
         internal Guid Attempt {get;}=Guid.NewGuid();
         private readonly UTF8Encoding _utf8=new(false,true);
         private NativeRdpWorkerClient? _client;
@@ -149,7 +175,7 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                                 // New modules track failures for this connection only.
                                 if (!owner.HasGraphicsPolicy)
                                     A3TabGraphicsDiagnostic.ReportRetainedGpuFault(approval.Target.AccountId,gpu);
-                            },lifetime).ConfigureAwait(false);
+                            },lifetime,expectedLogin,ActivePolicy?.ManualInputPollTimeout ?? default).ConfigureAwait(false);
                     }
                     catch (Exception error) when (owner.HasGraphicsPolicy && !lifetime.IsCancellationRequested &&
                         error is TimeoutException or System.Runtime.InteropServices.COMException or System.ComponentModel.Win32Exception)
@@ -183,18 +209,32 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
             if(!Current())return NativePeerOutcome.Rejected;
             var process=await NativeRdpWorkerProcess.StartAsync(_slot,approval.Target.Login,display,Attempt,packageRoot,lifetime).ConfigureAwait(false);
             _client=new(process);
+            bool enableInputWake=ActivePolicy?.SupportsInputWake==true;
             if(graphicsParent==0)
             {
                 _section=NativeRdpWorkerRaster.CreateForSession(approval.Requested);
                 sectionHandle=_section.DuplicateFor(process.ChildHandle);
-                _wake=new NativeRdpWorkerInputWake();
-                wakeHandle=_wake.DuplicateFor(process.ChildHandle);
+            }
+            if(graphicsParent==0 || enableInputWake)
+            {
+                try
+                {
+                    _wake=new NativeRdpWorkerInputWake();
+                    wakeHandle=_wake.DuplicateFor(process.ChildHandle);
+                }
+                catch(System.ComponentModel.Win32Exception error)
+                {
+                    _wake?.Dispose();
+                    _wake=null;
+                    enableInputWake=false;
+                    ApplicationLog.Write("rdp-native-startup",$"worker attempt={Attempt:N} stage=input-wake-unavailable code={error.NativeErrorCode}");
+                }
             }
             var channel=_client.Channel;
             if(!Current())return NativePeerOutcome.Rejected;
             await channel.SendJsonAsync((byte)NativeRdpWorkerOperation.Open,
                 new NativeRdpWorkerOpen(approval,evidence,sectionHandle,wakeHandle,graphicsParent,adapterLow,adapterHigh,offer,_tryCpuGfx,_section?.Slots??1,
-                    (owner._tried & RdpRenderer.Bitmap)!=0),
+                    (owner._tried & RdpRenderer.Bitmap)!=0,enableInputWake),
                 lifetime).ConfigureAwait(false);
             var opening=await channel.ReceiveAsync(lifetime).ConfigureAwait(false);
             if(opening?.Kind==(byte)NativeRdpWorkerOperation.Started)
@@ -250,6 +290,8 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                 if(result.RasterSlots is not (1 or NativeRdpWorkerRaster.BufferedSlots) ||
                     result.RasterSlots>(_section?.Slots??1))return default;
                 if(result.CpuGfx && (!_tryCpuGfx || !result.Manual))return default;
+                if(result.InputWake && (_wake==null || !result.Manual))return default;
+                ApplicationLog.Write("rdp-native-startup",$"worker attempt={Attempt:N} stage=input-ready wake={result.InputWake} gpu={result.GpuWindow!=0} cpu_gfx={result.CpuGfx}");
 #if NATIVE_A3_RETAINED_GPU
                 if(_gpu is {} gpu && _adapter is {} adapter)
                 {
@@ -259,7 +301,8 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                         ApplicationLog.Write("rdp-native-startup",$"worker attempt={Attempt:N} stage=parent-ready rejected=gpu-binding manual={result.Manual} reduced={result.Reduced} repaint={result.Repaint}");
                         return NativeGpuTabConnection.Fallback;
                     }
-                    var ready=gpu.StartWorkerAsync(client,result,_proof,adapter,_offer,Fresh);
+                    var ready=gpu.StartWorkerAsync(client,result,_proof,adapter,_offer,Fresh,_wake);
+                    _wake=null;
                     _gpu=null;
                     _client=null;
                     var login = await ready.ConfigureAwait(false);
@@ -270,14 +313,14 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                     return Wrap(login,client);
                 }
 #endif
-                if(_section is not {} section || _wake is not {} wake || result.GpuWindow!=0 || !result.Output)return default;
+                if(_section is not {} section || result.GpuWindow!=0 || !result.Output)return default;
                 var attempt=new EnduranceAttempt(_slot,Attempt);
                 owner._renderer = result.CpuGfx ? RdpRenderer.CpuGfx : RdpRenderer.Bitmap;
                 string cpuMode=result.CpuGfx?"CPU GFX":"CPU 位图";
                 using var frameDeadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
                 frameDeadline.CancelAfter(TimeSpan.FromSeconds(12));
                 IDevEnduranceSession? native=new DevSustainSession(attempt,
-                    new NativeRdpWorkerBitmap(client,section,wake,result.Manual,result.InputWake,result.CpuGfx,
+                    new NativeRdpWorkerBitmap(client,section,_wake,result.Manual,result.InputWake,result.CpuGfx,
                         result.RasterSlots==NativeRdpWorkerRaster.BufferedSlots),approval.Requested.Width,
                     approval.Requested.Height);
                 _section=null;
@@ -305,8 +348,15 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                         if(frame.Width!=approval.Requested.Width || frame.Height!=approval.Requested.Height)
                             return new(NativeLoginOutcome.SizeMismatch,Negotiated:DevRdpRasterSize.Observed(frame.Width,frame.Height));
                         if(!Fresh())return default;
+                        var policy = ActivePolicy;
+                        var pollTimeout = policy?.PollStallTimeout ?? default;
+                        var paintWarning = policy?.PresentationWarningDelay ?? default;
+                        var manualPollTimeout = policy?.ManualInputPollTimeout ?? default;
                         var connection=await mount.Dispatcher.InvokeAsync(()=>new NativeDeferredFrameConnection(
-                            mount,_proof,approval.Requested,native!,frame,cpuGfx:result.CpuGfx),DispatcherPriority.Background,
+                            mount,_proof,approval.Requested,native!,frame,cpuGfx:result.CpuGfx,
+                            pollTimeout:pollTimeout, paintWarning:paintWarning,
+                            retireWorker:client.RetireUnresponsiveAsync,expectedWindowsLogin:expectedLogin,
+                            manualPollTimeout:manualPollTimeout),DispatcherPriority.Background,
                             frameDeadline.Token).Task.ConfigureAwait(false);
                         ApplicationLog.Write("rdp-native-startup",$"worker attempt={Attempt:N} stage=parent-cpu-first-frame-ready mode={cpuMode}");
                         native=null;
@@ -373,7 +423,10 @@ internal sealed class NativeRdpWorkerConnection(INativeRdpConnection connection,
     public NativePeerProof Binding=>connection.Binding;
     public DevRdpRasterSize? NegotiatedSize=>connection.NegotiatedSize;
     public RdpSessionOperation.Session? WindowsReconnectLogin=>connection.WindowsReconnectLogin;
+    public RdpSessionOperation.Session? CurrentWindowsLogin=>connection.CurrentWindowsLogin;
     public Task<NativeTabDisconnect> Disconnected=>connection.Disconnected;
+    public void CheckTransportHealth()=>connection.CheckTransportHealth();
+    public void ConfirmSameStreamInput()=>connection.ConfirmSameStreamInput();
     public ValueTask DisposeAsync()=>connection.DisposeAsync();
 }
 #endif

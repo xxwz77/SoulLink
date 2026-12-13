@@ -15,6 +15,10 @@ public sealed class SoulLinkRdpPlugin : ISoulLinkRdpModule, IDesktopModuleUpdate
     public string Id => "soullink-rdp";
     public bool SupportsCpuGfx => true;
     public bool SupportsConfiguredLocalGfx => true;
+    public TimeSpan PollStallTimeout => TimeSpan.FromSeconds(15);
+    public TimeSpan PresentationWarningDelay => TimeSpan.FromSeconds(5);
+    public TimeSpan ManualInputPollTimeout => TimeSpan.FromMilliseconds(20);
+    public bool SupportsInputWake => true;
     public string CpuOptionName => "CPU";
     public string CpuOptionDescription => "自动协商图形编码，解码失败时尝试兼容位图。";
     public string DefaultDevice => "auto";

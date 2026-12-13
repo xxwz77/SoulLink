@@ -58,8 +58,27 @@ internal interface IExactNativeManualInput
 // intent and queues bounded hand gestures. Pump is called by that connection's
 // existing single native reader, never by account/automation/global hooks.
 internal sealed class NativeManualInputController(Guid exactAttempt,TimeProvider? time=null,
-    NativeTabInputTiming? timing=null,NativeTabVisualInputTiming? visualTiming=null,Action? wakeReader=null)
+    NativeTabInputTiming? timing=null,NativeTabVisualInputTiming? visualTiming=null,Action? wakeReader=null,
+    TimeSpan manualPollTimeout=default)
 {
+    // Both retained GFX and bitmap v1 exports reject budgets below 20 ms.
+    internal const uint NormalPollMs=100, MinimumPollMs=20;
+    private readonly uint _manualPollMs=manualPollTimeout.TotalMilliseconds is >=MinimumPollMs and <=NormalPollMs
+        ? (uint)manualPollTimeout.TotalMilliseconds : NormalPollMs;
+
+    // GPU negotiates the wake event after mounting its viewport, before the
+    // first probe or grant. A wake-capable owner can keep the regular timeout.
+    internal void AttachInputWake(Action signal)
+    {
+        lock(_gate)wakeReader=signal;
+    }
+
+    internal uint PollWaitMs(bool visible)
+    {
+        if(!visible || _manualPollMs==NormalPollMs)return NormalPollMs;
+        lock(_gate)return wakeReader!=null || _requested==null?NormalPollMs:_manualPollMs;
+    }
+
     private const int Capacity=128;
     private const uint Applied=0, NoChange=1, WriteFailed=0x404, Unsupported=0x400;
     private const uint BadInput=0x100, RateLimited=0x403;

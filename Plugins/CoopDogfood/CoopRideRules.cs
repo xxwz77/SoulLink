@@ -1,9 +1,6 @@
 using System;
-using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
-using System.Text.Json;
-using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using SoulLink.CoopDogfood.Native;
@@ -12,18 +9,13 @@ using SoulLink.Views;
 
 namespace SoulLink.Plugins.CoopDogfood;
 
-internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchSettings launchSettings, CoopManualHostTasks manualHostTasks) :
+internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchSettings launchSettings, CoopManualHostTasks manualHostTasks) :
     ICoopRideRules, ICoopScheduledSessionRules, ICoopMainRoleWindowSource
 {
-    private readonly CoopLaunchQueue _launchQueue = new(launchSettings);
+    private readonly CoopLaunchQueue _launchQueue = launchSettings.Queue;
     private readonly CoopMainRoleCycleStore _roleCycles = new(AppIdentity.DataDir);
-    internal bool IsCoolingDown => _launchQueue.IsCoolingDown;
-    private const string Script = "ArtifactsGroupPurchasing";
-    private const string LegacyRideScript = "SoulLinkCoop_ArtifactsGroupPurchasing_283";
-    private const string PriorRideScript = "SoulLinkCoop_ArtifactsGroupPurchasing_283_RosterPng";
-    private const string GuestReadyRideScript = "SoulLinkCoop_ArtifactsGroupPurchasing_283_GuestReady";
-    private const string RideScript = "SoulLinkCoop_ArtifactsGroupPurchasing_283_Outcomes";
-    private const string RideScriptPrefix = "SoulLinkCoop_ArtifactsGroupPurchasing_";
+    public bool ProvidesAlternateLaunch(string group) => group == IndependentGuestGroup;
+    internal bool IsCoolingDown => _launchQueue.IsCoolingDown || GuestsBusy;
 
     public CoopMainRoleWindow? RoleWindow(CoopMainOnlineKey key, string accountId) => launchSettings.RoleWindow(key, accountId);
     public bool HoldRoleWindowAfterRide(CoopPresenceAccess access, CoopSelection selection, CoopPresenceRide ride) =>
@@ -102,6 +94,16 @@ internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchS
         void Log(string result, int? sessionId = null) =>
             CoopModuleActivity.Write(ride.AccountId, ride.Seat, "发车执行", result, reference, sessionId);
         Log("收到发车指令");
+        using var dispatch = await launchSettings.Standby.For(ride.AccountId).DispatchAsync(ct).ConfigureAwait(false);
+        if (!current() || ct.IsCancellationRequested) return false;
+        switch (SelectRideExecutor(ride.Group, launchSettings.IndependentGuest(ride.AccountId), ride.Seat, ride.Members))
+        {
+            case null:
+                Log("发车名单、席位或执行方式与当前配置不一致，取消发车");
+                return false;
+            case RideExecutor.IndependentGuest:
+                return await LaunchGuestAsync(ride, current, ct).ConfigureAwait(false);
+        }
         void Progress(string stage, int sessionId)
         {
             switch (stage)
@@ -135,6 +137,7 @@ internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchS
 
     public async Task ObserveSeatAsync(ICoopSeatObservation seat, CancellationToken ct)
     {
+        if (!seat.IsHost && await ObserveGuestAsync(seat, ct).ConfigureAwait(false)) return;
         var evidence = await seat.ReadAsync(ct).ConfigureAwait(false);
         if (seat.IsHost)
         {
@@ -158,29 +161,50 @@ internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchS
         }
     }
 
+    internal CoopPresenceAccess? Presence { get; set; }
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (Guid Ride, string State)> _releaseLog = new();
+
+    private void LogRelease(ICoopReleasedSeat seat, string result)
+    {
+        if (Presence is not { } access || seat.SeatId == Guid.Empty || seat.RideId == Guid.Empty ||
+            _releaseLog.TryGetValue(seat.SeatId, out var last) && last == (seat.RideId, result)) return;
+        var local = access.AuthorizedSeats().FirstOrDefault(s => s.Selection.Seat == seat.SeatId);
+        if (local == null || access.ReadRoleSettings(local.Selection) is not { } role) return;
+        _releaseLog[seat.SeatId] = (seat.RideId, result);
+        CoopModuleActivity.Write(role.LocalAccountId, seat.SeatId, "席位释放后复排", result, $"上一车 {seat.RideId:N}");
+    }
+
     public async Task CompleteReleasedSeatAsync(ICoopReleasedSeat seat, CancellationToken ct)
     {
+        await ReleaseGuestAsync(seat.RideId, seat.SeatId).ConfigureAwait(false);
         switch (await seat.ReconcileAsync(ct).ConfigureAwait(false))
         {
             case CoopReleasedSeatState.Waiting:
+                LogRelease(seat, "等待下线或复排回执");
                 return;
             case CoopReleasedSeatState.Joined:
+                LogRelease(seat, "已确认上线，正在候车");
                 seat.RememberRequeue();
                 seat.Close();
                 return;
             case CoopReleasedSeatState.Closed:
+                LogRelease(seat, "上线授权被拒绝");
                 seat.Close();
                 return;
             case CoopReleasedSeatState.JoinRejected:
+                LogRelease(seat, "复排未获确认，按下线设置处理");
                 if (!seat.IsMain) await seat.FinishOfflineAsync(ct).ConfigureAwait(false);
                 seat.Close();
                 return;
         }
 
+        if (!await LeaveInterruptedGuestAsync(seat, ct).ConfigureAwait(false)) return;
         bool MayRequeue() => !seat.IsMain && seat.IsCurrent &&
             AllowsRequeue(seat.Settings, seat.LocalNow);
+        if (!seat.IsCurrent) return;
         if (!MayRequeue())
         {
+            LogRelease(seat, seat.IsMain ? "大号结束本车" : seat.Settings.Requeue ? "已到停止候车时间" : "未启用继续上线");
             if (!seat.IsMain) await seat.FinishOfflineAsync(ct).ConfigureAwait(false);
             seat.Close();
             return;
@@ -188,9 +212,11 @@ internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchS
 
         if (await seat.JoinAsync(MayRequeue, ct).ConfigureAwait(false))
         {
+            LogRelease(seat, "已确认上线，正在候车");
             seat.RememberRequeue();
             seat.Close();
         }
+        else if (seat.IsCurrent) LogRelease(seat, "尚未确认上线，等待核对");
     }
 
     internal static bool AllowsRequeue(CoopAlternateScheduleSettings settings, DateTime localNow)
@@ -199,54 +225,5 @@ internal sealed class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchS
         if (!settings.Enabled || settings.Cutoff is not { } end) return true;
         var time = TimeOnly.FromDateTime(localNow);
         return end < settings.Start ? time >= settings.Start || time < end : time >= settings.Start && time < end;
-    }
-
-    private static JsonNode? ReadGroup(byte[] bytes)
-    {
-        var utf8 = bytes.AsSpan();
-        if (utf8.StartsWith(System.Text.Encoding.UTF8.Preamble)) utf8 = utf8[3..];
-        return JsonNode.Parse(utf8, new JsonNodeOptions { PropertyNameCaseInsensitive = true });
-    }
-
-    private static bool Set(JsonObject node, string key, string value)
-    {
-        if (node[key] is JsonValue current && current.TryGetValue<string>(out var saved) && saved == value) return false;
-        node[key] = value;
-        return true;
-    }
-
-    private static bool IsRideScript(string? folder) => folder is
-        Script or LegacyRideScript or PriorRideScript or GuestReadyRideScript or RideScript ||
-        folder is not null && folder.Length == RideScriptPrefix.Length + 24 &&
-        folder.StartsWith(RideScriptPrefix, StringComparison.Ordinal) &&
-        folder.AsSpan(RideScriptPrefix.Length).IndexOfAnyExcept("0123456789abcdef") < 0;
-
-    internal static bool TryPrepare(byte[] bytes, Guid ownSeat, IReadOnlyList<CoopRideMember> members, out byte[] updated)
-    {
-        updated=[];
-        if (members.Count!=4 || members.Any(m=>m==null || m.Seat==Guid.Empty || m.Uid.Length is <9 or >10 ||
-            !m.Uid.All(char.IsAsciiDigit) || string.IsNullOrWhiteSpace(m.Name) || m.Name.Length>40 || m.Name.Any(char.IsControl)) ||
-            members.DistinctBy(m=>m.Seat).Count()!=4 || members.DistinctBy(m=>m.Uid).Count()!=4 ||
-            !members.Select(m=>m.Position).Order().SequenceEqual(new[]{1,2,3,4}) ||
-            members.SingleOrDefault(m=>m.Seat==ownSeat) is not {} mine) return false;
-        try
-        {
-            var group = ReadGroup(bytes);
-            if (group?["projects"] is not JsonArray projects) return false;
-            var scripts=projects.OfType<JsonObject>().Where(p=>IsRideScript(p["folderName"]?.GetValue<string>())).ToArray();
-            if (scripts.Length!=1 || scripts[0]["jsScriptSettingsObject"] is not JsonObject settings) return false;
-            bool changed = Set(scripts[0], "folderName", Script);
-            changed |= Set(settings, "groupMode", "按照下列配置自动进入并运行");
-            changed |= Set(settings, "runningOrder", "1");
-            changed |= Set(settings, "yourIndex", mine.Position.ToString(CultureInfo.InvariantCulture));
-            foreach (var member in members)
-            {
-                changed |= Set(settings, $"p{member.Position}UID", member.Uid);
-                changed |= Set(settings, $"p{member.Position}Name", member.Name);
-            }
-            updated = changed ? JsonSerializer.SerializeToUtf8Bytes(group, new JsonSerializerOptions { WriteIndented = true }) : bytes;
-            return true;
-        }
-        catch(Exception e) when(e is JsonException or InvalidOperationException or FormatException or ArgumentException) {return false;}
     }
 }

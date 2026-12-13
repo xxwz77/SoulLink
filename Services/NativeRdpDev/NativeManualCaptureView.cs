@@ -94,7 +94,7 @@ internal sealed partial class NativeManualCaptureView : INativeSelectedManualVie
         bool focused=visible && _surface.IsKeyboardFocused;
         Volatile.Write(ref _hasFocus,focused?1:0);
         if(!focused)Relock();
-        else if (Looking && (!LookValid() || !RefreshLookPointer())) StopLook();
+        else if (Looking) MaintainLook(refreshBounds: true);
     }
 
     internal void StopFromOwner()
@@ -161,6 +161,12 @@ internal sealed partial class NativeManualCaptureView : INativeSelectedManualVie
 
     private void OnWindowPointerMove(object sender,MouseEventArgs e)
     {
+        if (Looking)
+        {
+            MaintainLook(refreshBounds: false);
+            return;
+        }
+        if (_startingLook && _lookPointer != null) return;
         if(!_surface.IsKeyboardFocused || ForegroundScope() is not {} scope)return;
         if(_gate.Inspect(scope) is not (NativeManualCondition.Taken or NativeManualCondition.Unlocking))return;
         if(GetCursorPos(out var pointer) && _pointerGesture.ObserveMotion(pointer,PointerInside(scope)))Relock();

@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Runtime.InteropServices;
@@ -31,6 +34,7 @@ internal static class OverlayTest
     private const uint GaParent = 1;
     private const uint SwpNozorder = 0x0004;
     private const uint SwpNoactivate = 0x0010;
+    private const int WmWindowPosChanging = 0x0046;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X, Y; }
@@ -40,13 +44,13 @@ internal static class OverlayTest
     private struct RECT { public int Left, Top, Right, Bottom; }
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
-        try { Run(); return 0; }
+        try { return Run(args.Contains("--queue-regression", StringComparer.Ordinal)); }
         catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
     }
 
-    private static void Run()
+    private static int Run(bool queueRegression)
     {
         var app = new System.Windows.Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         var host = new WindowsFormsHost
@@ -137,16 +141,87 @@ internal static class OverlayTest
             Check(SetCursorPos(x, y), "position test cursor");
             Thread.Sleep(80);
             var point = new POINT { X = x, Y = y };
-            Console.WriteLine($"TEST click window={WindowFromPoint(point)} expected overlay={hwnd}");
+            var hit = WindowFromPoint(point);
+            Check(hit == hwnd, $"test point hits overlay (actual={hit}, expected={hwnd})");
+            if (hit != hwnd) return;
             mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
             Thread.Sleep(35);
             mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+        }
+
+        async Task CheckWindowMessageQueue()
+        {
+            var quota = new Win32Exception(1816);
+            Check(!UiMessageQuotaDiagnostics.TryLog(new Win32Exception(5)), "unrelated Win32 errors follow the normal path");
+            Check(UiMessageQuotaDiagnostics.TryLog(new InvalidOperationException("test wrapper", quota)),
+                "wrapped 1816 is recognized");
+            Check(UiMessageQuotaDiagnostics.TryLog(new COMException("test HRESULT", unchecked((int)0x80070718))),
+                "1816 HRESULT is recognized during the same burst");
+            var quotaSnapshots = Directory.EnumerateFiles(ApplicationLog.RootDirectory, "SoulLink.error.log", SearchOption.AllDirectories)
+                .SelectMany(path => File.ReadLines(path))
+                .Where(line => line.Contains($"[PID {Environment.ProcessId}] [UI] win32=1816", StringComparison.Ordinal)).ToArray();
+            Check(quotaSnapshots.Length == 1 && quotaSnapshots[0].Contains("postedFlags=0x", StringComparison.Ordinal)
+                && quotaSnapshots[0].Contains(" handles=", StringComparison.Ordinal), "1816 burst writes one queue and resource snapshot");
+
+            overlay = new OwnedOverlayWindow(owner, anchor, shield, "Overlay queue regression", allowInactiveOwner: true);
+            overlay.ShowOverlay();
+            await Pump(100);
+            var source = HwndSource.FromHwnd(H(overlay)) ?? throw new InvalidOperationException("Overlay HWND was not created.");
+            int moves = 0;
+            source.AddHook((IntPtr _, int message, IntPtr _, IntPtr _, ref bool _) =>
+            {
+                if (message == WmWindowPosChanging) moves++;
+                return IntPtr.Zero;
+            });
+
+            for (int i = 0; i < 64; i++) overlay.SyncToAnchor();
+            await Pump(80);
+            Check(moves == 0, $"unchanged overlay bounds produce no native window-position changes (actual {moves})");
+
+            for (int i = 0; i < 48; i++) owner.Left += 1;
+            Check(moves == 0, $"owner move burst defers intermediate overlay positions (actual {moves})");
+            await Pump(80);
+            var expected = AnchorRect(anchor);
+            var actual = Rect(H(overlay));
+            Check(actual.Left == expected.Left && actual.Top == expected.Top && actual.Right == expected.Right
+                && actual.Bottom == expected.Bottom && moves > 0 && moves <= 4,
+                $"owner move burst applies final overlay bounds with at most four native position changes (actual {moves})");
+
+            owner.Width += 32;
+            owner.Height += 24;
+            await Pump(80);
+            expected = AnchorRect(anchor);
+            actual = Rect(H(overlay));
+            Check(actual.Left == expected.Left && actual.Top == expected.Top && actual.Right == expected.Right
+                && actual.Bottom == expected.Bottom, "overlay tracks new anchor dimensions after owner resize");
+
+            overlay.RequestHideOverlay();
+            overlay.ShowOverlay();
+            await Pump(80);
+            Check(overlay.NativeVisible && IsWindowVisible(H(overlay)), "deferred hide honors the most recent show request");
+            overlay.RequestHideOverlay();
+            await Pump(80);
+            Check(!overlay.NativeVisible && !IsWindowVisible(H(overlay)), "deferred hide hides the visible HWND");
+            overlay.ShowOverlay();
+            owner.WindowState = WindowState.Minimized;
+            Check(!overlay.NativeVisible && !IsWindowVisible(H(overlay)), "minimizing the owner hides the overlay immediately");
+            owner.WindowState = WindowState.Normal;
+            await Pump(80);
+            Check(overlay.NativeVisible && IsWindowVisible(H(overlay)), "restoring the owner shows the requested overlay");
         }
 
         owner.Loaded += async (_, __) =>
         {
             try
             {
+                if (queueRegression)
+                {
+                    await CheckWindowMessageQueue();
+                    overlay?.Close();
+                    owner.Close();
+                    app.Shutdown(failures.Count == 0 ? 0 : 2);
+                    return;
+                }
                 owner.Activate();
                 other.Show();
                 owner.Activate();
@@ -227,7 +302,7 @@ internal static class OverlayTest
             }
         };
         owner.Show();
-        app.Run();
+        return app.Run();
     }
 
     private static IntPtr GetWindowLongPtrRaw(IntPtr hwnd, int index)

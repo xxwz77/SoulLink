@@ -31,11 +31,11 @@ internal sealed class CoopReleaseSchedule : IAsyncDisposable
     private bool _stopping;
 
     internal CoopReleaseSchedule(CoopPresenceAccess access, CoopManualHostTasks manualHostTasks, CoopLaunchSettings launchSettings,
-        string dataDirectory)
+        CoopRoomSettingsApi api, string dataDirectory)
     {
         _access = access;
         _manualHostTasks = manualHostTasks;
-        _idleClose = new(launchSettings);
+        _idleClose = new(launchSettings, api);
         _journal = new FileSystemWatcher(Path.Combine(dataDirectory, "coop-wait-room"), "journal.sqlite")
         {
             NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName
@@ -81,7 +81,7 @@ internal sealed class CoopReleaseSchedule : IAsyncDisposable
     {
         try { await _idleClose.CheckAsync(_access, ct).ConfigureAwait(false); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or JsonException)
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or JsonException or HttpRequestException or OperationCanceledException)
         {
             ApplicationLog.Write("app", $"feature=coop_alternate_idle_close phase=check error={ex.GetType().Name}");
         }
@@ -104,7 +104,7 @@ internal sealed class CoopReleaseSchedule : IAsyncDisposable
         {
             if (seat.Selection.Role != LocalRole.Alternate ||
                 _access.ReadRoleStatus(seat.Selection) is not
-                    { RideIsCurrent: true, Ride: { } ride, Release: { Closed: false } release } ||
+                    { Ride: { } ride, Release: { Closed: false } release } ||
                 release.AttemptId != ride.Ride) continue;
             if (earliest == null || release.DueAt < earliest.Value) earliest = release.DueAt;
         }

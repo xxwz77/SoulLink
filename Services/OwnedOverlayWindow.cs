@@ -1,8 +1,10 @@
 using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
 
 namespace SoulLink.Services
 {
@@ -36,6 +38,8 @@ namespace SoulLink.Services
         private bool _closed;
         private double? _widthOverride;
         private double? _heightOverride;
+        private DispatcherOperation? _anchorSync;
+        private HwndSource? _source;
 
         public OwnedOverlayWindow(Window owner, FrameworkElement anchor, UIElement content, string diagnosticName, bool allowInactiveOwner = false)
         {
@@ -59,11 +63,11 @@ namespace SoulLink.Services
             SizeToContent = SizeToContent.Manual;
 
             SourceInitialized += OnSourceInitialized;
-            Loaded += (_, __) => Dispatcher.BeginInvoke(new Action(ReassertNativeOwner));
+            Loaded += OnOverlayLoaded;
             _owner.Activated += OnOwnerChanged;
             _owner.Deactivated += OnOwnerDeactivated;
-            _owner.LocationChanged += OnOwnerChanged;
-            _owner.SizeChanged += OnOwnerChanged;
+            _owner.LocationChanged += OnOwnerBoundsChanged;
+            _owner.SizeChanged += OnOwnerBoundsChanged;
             _owner.StateChanged += OnOwnerChanged;
             _owner.IsVisibleChanged += OnOwnerVisibilityChanged;
             _owner.Closed += OnOwnerClosed;
@@ -142,10 +146,7 @@ namespace SoulLink.Services
         internal void RequestHideOverlay()
         {
             _requested = false;
-            var handle = new WindowInteropHelper(this).Handle;
-            if (handle == IntPtr.Zero || !NativeVisible) return;
-            ShowWindowAsync(handle, SwHide);
-            NativeVisible = false;
+            if (NativeVisible) QueueAnchorSync();
         }
 
         public void SyncToAnchor()
@@ -203,10 +204,10 @@ namespace SoulLink.Services
 
                 // Set initial DIP values for the first layout pass. SetWindowPos below
                 // is authoritative and corrects both position and size in device pixels.
-                Width = widthDip;
-                Height = heightDip;
                 if (!IsVisible)
                 {
+                    Width = widthDip;
+                    Height = heightDip;
                     Left = x / transform.Value.M11;
                     Top = y / transform.Value.M22;
                     Show();
@@ -223,12 +224,21 @@ namespace SoulLink.Services
                 Left = x / transform.Value.M11;
                 Top = y / transform.Value.M22;
 
-                SetWindowPos(handle, IntPtr.Zero, x, y, width, height,
-                    SwpNozorder | SwpNoactivate | (NativeVisible ? 0 : SwpShowwindow));
+                bool visible = IsWindowVisible(handle);
+                if (visible && GetWindowRect(handle, out var rect) && rect.Left == x && rect.Top == y
+                    && rect.Right - rect.Left == width && rect.Bottom - rect.Top == height)
+                {
+                    NativeVisible = true;
+                    return;
+                }
+
+                if (!SetWindowPos(handle, IntPtr.Zero, x, y, width, height,
+                    SwpNozorder | SwpNoactivate | (visible ? 0 : SwpShowwindow)))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "SetWindowPos (overlay)");
                 // WPF Window.IsVisible may still be true after SW_HIDE (notably after
                 // logoff disposes/recreates the RDP ActiveX). Restore the existing
                 // HWND explicitly; do not rely on Window.Show() being called again.
-                if (!NativeVisible) ShowWindow(handle, SwShownoactivate);
+                if (!visible && !IsWindowVisible(handle)) ShowWindow(handle, SwShownoactivate);
                 NativeVisible = IsWindowVisible(handle);
             }
             catch (Exception ex) { Log(ex); }
@@ -260,7 +270,8 @@ namespace SoulLink.Services
                 SetWindowLongPtr(handle, GwlExstyle, new IntPtr(style));
                 if (HwndSource.FromHwnd(handle) is HwndSource source)
                 {
-                    source.DpiChanged += (_, __) => Dispatcher.BeginInvoke(new Action(SyncToAnchor));
+                    _source = source;
+                    source.DpiChanged += OnOverlayDpiChanged;
                     source.AddHook(OverlayWndProc);
                 }
             }
@@ -290,14 +301,38 @@ namespace SoulLink.Services
         private void OnOwnerChanged(object? sender, EventArgs e)
         {
             ReassertNativeOwner();
-            // Owner.Deactivated is synchronous; do not defer hiding to a timer.
-            if (!_owner.IsActive && !_allowInactiveOwner)
+            if (_owner.WindowState == WindowState.Minimized || (!_owner.IsActive && !_allowInactiveOwner))
             {
                 HideForOwnerState();
                 return;
             }
             SyncToAnchor();
-            Dispatcher.BeginInvoke(new Action(SyncToAnchor));
+            if (_requested) QueueAnchorSync();
+        }
+
+        private void OnOverlayLoaded(object sender, RoutedEventArgs e) => QueueAnchorSync();
+
+        private void OnOverlayDpiChanged(object sender, HwndDpiChangedEventArgs e) => OnOwnerBoundsChanged(sender, e);
+
+        private void OnOwnerBoundsChanged(object? sender, EventArgs e)
+        {
+            if (_requested) QueueAnchorSync();
+        }
+
+        private void QueueAnchorSync()
+        {
+            if (_closed || Dispatcher.HasShutdownStarted || _anchorSync?.Status == DispatcherOperationStatus.Pending) return;
+            _anchorSync = Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+            {
+                _anchorSync = null;
+                if (_closed) return;
+                if (_requested)
+                {
+                    ReassertNativeOwner();
+                    SyncToAnchor();
+                }
+                else HideForOwnerState();
+            }));
         }
 
         private void OnOwnerDeactivated(object? sender, EventArgs e)
@@ -311,7 +346,7 @@ namespace SoulLink.Services
             else SyncToAnchor();
         }
 
-        private void OnAnchorSizeChanged(object sender, SizeChangedEventArgs e) => SyncToAnchor();
+        private void OnAnchorSizeChanged(object sender, SizeChangedEventArgs e) => OnOwnerBoundsChanged(sender, e);
 
         private void OnOwnerClosed(object? sender, EventArgs e)
         {
@@ -323,10 +358,18 @@ namespace SoulLink.Services
         {
             _closed = true;
             _requested = false;
+            _anchorSync?.Abort();
+            _anchorSync = null;
+            Loaded -= OnOverlayLoaded;
+            if (_source is { } source)
+            {
+                source.DpiChanged -= OnOverlayDpiChanged;
+                _source = null;
+            }
             _owner.Activated -= OnOwnerChanged;
             _owner.Deactivated -= OnOwnerDeactivated;
-            _owner.LocationChanged -= OnOwnerChanged;
-            _owner.SizeChanged -= OnOwnerChanged;
+            _owner.LocationChanged -= OnOwnerBoundsChanged;
+            _owner.SizeChanged -= OnOwnerBoundsChanged;
             _owner.StateChanged -= OnOwnerChanged;
             _owner.IsVisibleChanged -= OnOwnerVisibilityChanged;
             _owner.Closed -= OnOwnerClosed;
@@ -376,15 +419,18 @@ namespace SoulLink.Services
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool ShowWindowAsync(IntPtr hwnd, int command);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool IsWindowVisible(IntPtr hwnd);
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter,
             int x, int y, int width, int height, uint flags);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect { public int Left, Top, Right, Bottom; }
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
     }
 }

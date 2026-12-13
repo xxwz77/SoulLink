@@ -36,6 +36,46 @@ namespace SoulLink.Views
         private bool _mojanViewActive;
         private SoulLink.Plugins.ISoulLinkDesktopPlugin? _coopViewPlugin;
         private bool _coopViewActive;
+        private sealed record LobbyEntry(string Module, string Key, string Title);
+        private readonly Dictionary<LobbyEntry, ToggleButton> _extraTabs = new();
+        private LobbyEntry? _selectedEntry;
+
+        private void RefreshLobbyTabs()
+        {
+            var entries = new List<LobbyEntry>();
+            foreach (var provider in DesktopPlugins.ActiveLobbyTabs())
+            {
+                try
+                {
+                    foreach (var pair in provider.LobbyTabs.Take(12))
+                        if (!string.IsNullOrWhiteSpace(pair.Key) && !string.IsNullOrWhiteSpace(pair.Value))
+                            entries.Add(new(provider.Id, pair.Key, pair.Value));
+                }
+                catch (Exception ex) { App.AppendErrorLog("LobbyPage.Tabs", ex); }
+            }
+            foreach (var old in _extraTabs.Keys.Except(entries).ToArray())
+            {
+                var button = _extraTabs[old];
+                button.Click -= LobbySection_Click;
+                LobbyTabs.Children.Remove(button);
+                _extraTabs.Remove(old);
+            }
+            foreach (var entry in entries)
+            {
+                if (_extraTabs.ContainsKey(entry)) continue;
+                var button = new ToggleButton { Content = entry.Title, Tag = entry, Margin = new Thickness(8, 0, 0, 0) };
+                button.SetResourceReference(StyleProperty, "ChipToggle");
+                button.Click += LobbySection_Click;
+                _extraTabs.Add(entry, button);
+                LobbyTabs.Children.Add(button);
+            }
+        }
+
+        private void SelectExtraTab(LobbyEntry? entry)
+        {
+            _selectedEntry = entry;
+            foreach (var pair in _extraTabs) pair.Value.IsChecked = pair.Key == entry;
+        }
         internal static volatile ICoopWaitRoomAccess? CoopWaitRoomAccess;
         private static CoopPresenceAccess? _activeCoopWaitRoomAccess;
 
@@ -157,11 +197,15 @@ namespace SoulLink.Views
             bool replacing = plugin == null && DesktopPlugins.IsReplacing && DesktopPlugins.IsSignedIn;
             MojanTab.Visibility = plugin != null || replacing ? Visibility.Visible : Visibility.Collapsed;
             var coop = DesktopPlugins.GetActive(DesktopPlugins.CoopDogfoodId);
-            if (_coopViewPlugin != null && !ReferenceEquals(_coopViewPlugin, coop))
+            RefreshLobbyTabs();
+            if (_coopViewPlugin != null && !ReferenceEquals(_coopViewPlugin, DesktopPlugins.GetActive(_coopViewPlugin.Id)))
                 DetachCoopLobby();
             bool replacingCoop = coop == null && DesktopPlugins.IsReplacingModule(DesktopPlugins.CoopDogfoodId) && DesktopPlugins.IsSignedIn;
             CoopWaitRoomTab.Visibility = coop != null || replacingCoop ? Visibility.Visible : Visibility.Collapsed;
-            if (CoopWaitRoomTab.IsChecked == true && CoopWaitRoomTab.Visibility == Visibility.Visible)
+            if (_selectedEntry is { } entry && _extraTabs.ContainsKey(entry) &&
+                DesktopPlugins.GetActive(entry.Module) is SoulLink.Plugins.IDesktopLobbyTabs provider)
+                ShowCoopWaitRoom(provider, entry: entry);
+            else if (CoopWaitRoomTab.IsChecked == true && CoopWaitRoomTab.Visibility == Visibility.Visible)
                 ShowCoopWaitRoom(coop, replacingCoop);
             else if (MojanTab.IsChecked == true)
                 ShowLobby(plugin, replacing);
@@ -229,6 +273,12 @@ namespace SoulLink.Views
 
         internal void SelectLobbySection(ToggleButton tab)
         {
+            if (tab.Tag is LobbyEntry entry && _extraTabs.ContainsKey(entry) &&
+                DesktopPlugins.GetActive(entry.Module) is SoulLink.Plugins.IDesktopLobbyTabs provider)
+            {
+                ShowCoopWaitRoom(provider, entry: entry);
+                return;
+            }
             if (ReferenceEquals(tab, CoopWaitRoomTab) && CoopWaitRoomTab.Visibility == Visibility.Visible)
             {
                 var coop = DesktopPlugins.GetActive(DesktopPlugins.CoopDogfoodId);
@@ -247,6 +297,7 @@ namespace SoulLink.Views
 
         private void ShowLobby(SoulLink.Plugins.ISoulLinkDesktopPlugin? plugin, bool replacing = false)
         {
+            SelectExtraTab(null);
             CoopWaitRoomTab.IsChecked = false;
             CoopWaitRoomView.Visibility = Visibility.Collapsed;
             DeactivateCoopLobby();
@@ -273,11 +324,13 @@ namespace SoulLink.Views
             }
         }
 
-        private void ShowCoopWaitRoom(SoulLink.Plugins.ISoulLinkDesktopPlugin? plugin, bool replacing = false)
+        private void ShowCoopWaitRoom(SoulLink.Plugins.ISoulLinkDesktopPlugin? plugin, bool replacing = false,
+            LobbyEntry? entry = null)
         {
+            SelectExtraTab(entry);
             SoulLinkTab.IsChecked = false;
             MojanTab.IsChecked = false;
-            CoopWaitRoomTab.IsChecked = true;
+            CoopWaitRoomTab.IsChecked = entry == null;
             SoulLinkLobby.Visibility = Visibility.Collapsed;
             MojanHostView.Visibility = Visibility.Collapsed;
             CoopWaitRoomView.Visibility = Visibility.Visible;
@@ -290,14 +343,18 @@ namespace SoulLink.Views
                 CoopWaitRoomView.Content ??= CreateMojanStatus("正在切换 SoulLink-联机狗粮模块版本…");
                 return;
             }
-            if (plugin == null || _coopViewActive) return;
+            if (plugin == null) return;
             try
             {
                 if (!ReferenceEquals(_coopViewPlugin, plugin))
                 {
+                    DetachCoopLobby();
                     CoopWaitRoomView.Content = DesktopPlugins.CreateModuleView(plugin);
                     _coopViewPlugin = plugin;
                 }
+                if (plugin is SoulLink.Plugins.IDesktopLobbyTabs tabs)
+                    tabs.SelectLobbyTab((FrameworkElement)CoopWaitRoomView.Content, entry?.Key);
+                if (_coopViewActive) return;
                 _coopViewActive = true;
                 plugin.SetLobbyViewActive((FrameworkElement)CoopWaitRoomView.Content, true);
             }

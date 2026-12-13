@@ -82,8 +82,8 @@ namespace SoulLink.Views
             Canvas.NodeDeleteRequested += OnNodeDelete;
             BgiDataCenter.AccountDataChanged += OnSharedBgiDataChanged;
             Closed += (_, __) => BgiDataCenter.AccountDataChanged -= OnSharedBgiDataChanged;
-            DesktopPlugins.Changed += OnNotificationChannelsChanged;
-            Closed += (_, __) => DesktopPlugins.Changed -= OnNotificationChannelsChanged;
+            DesktopPlugins.Changed += OnDesktopModulesChanged;
+            Closed += (_, __) => DesktopPlugins.Changed -= OnDesktopModulesChanged;
             Canvas.Notice += OnCanvasNotice;
             Canvas.PaintStatusChanged += PaintStatus_Changed;
             FlowRunner.Scanned += OnFlowScanned;
@@ -463,14 +463,12 @@ namespace SoulLink.Views
                 var node = new FlowNode
                 {
                     Kind = def.Kind,
-                    Type = def.Type,
                     X = 40,
                     Y = 40
                 };
 
                 // 默认参数
-                foreach (var p in def.Params)
-                    node.Set(p.Key, p.Default);
+                def.Apply(node);
 
                 // 位置：拖动落点优先；没有落点（单击）时错开摆放
                 if (at.HasValue)
@@ -585,7 +583,10 @@ namespace SoulLink.Views
                 return;
             }
 
-            var def = FlowNodeCatalog.Get(node.Type);
+            var kind = node.IsContact ? FlowNodeKind.Condition : node.Kind;
+            var definitions = StandalonePlanEditor ? FlowNodeCatalog.ByKind(kind) : EditorDefinitions(kind);
+            var activeDefinition = definitions.FirstOrDefault(item => item.Matches(node));
+            var def = activeDefinition ?? FlowNodeCatalog.Get(node.Type);
 
             var typeCombo = new ComboBox
             {
@@ -599,30 +600,32 @@ namespace SoulLink.Views
             // 原触发器和条件已统一成触点，可在同一池里切换数据源。
             bool changeTaskKind = StandalonePlanEditor && CoopMainOnlinePlan.IsTask(node) && node.Id != CoopMainOnlinePlan.Solo;
             typeCombo.IsEnabled = !StandalonePlanEditor || changeTaskKind;
-            foreach (var cand in FlowNodeCatalog.ByKind(node.IsContact ? FlowNodeKind.Condition : node.Kind))
+            foreach (var cand in definitions)
+            {
                 if (StandalonePlanEditor
                     ? cand.Type == node.Type || changeTaskKind && cand.Type is FlowNodeType.ActStartGroups or FlowNodeType.ActStartOneDragon
                     : cand.Type != FlowNodeType.ActSendQqScreenshot || node.Type == cand.Type || DesktopPlugins.IsModuleRunning("qq-bot"))
-                    typeCombo.Items.Add(new ComboBoxItem { Content = cand.Title, Tag = cand.Type });
+                {
+                    var item = new ComboBoxItem { Content = cand.Title, Tag = cand };
+                    typeCombo.Items.Add(item);
+                    if (cand == activeDefinition) typeCombo.SelectedItem = item;
+                }
+            }
 
-            foreach (ComboBoxItem it in typeCombo.Items)
-                if (it.Tag is FlowNodeType t && t == node.Type) { it.IsSelected = true; break; }
             if (typeCombo.SelectedItem == null)
             {
-                var current = new ComboBoxItem { Content = node.Title, Tag = node.Type };
+                var current = new ComboBoxItem { Content = node.Title };
                 typeCombo.Items.Insert(0, current);
                 typeCombo.SelectedItem = current;
             }
 
             typeCombo.SelectionChanged += (_, __) =>
             {
-                if (typeCombo.SelectedItem is not ComboBoxItem it) return;
-                if (it.Tag is not FlowNodeType newType) return;
-                if (newType == node.Type) return;
+                if (typeCombo.SelectedItem is not ComboBoxItem { Tag: FlowNodeDef next } || next.Matches(node)) return;
 
                 if (StandalonePlanEditor)
                 {
-                    node.Type = newType;
+                    node.Type = next.Type;
                     node.Params = new() { [FlowNodeCatalog.LaunchModeKey] = FlowNodeCatalog.LaunchModeChildProcess };
                     MarkDirty();
                     Canvas.Redraw();
@@ -635,15 +638,7 @@ namespace SoulLink.Views
                 //   导致"选了 A2 但取不到 A2 的 BGI 路径"（用户实测）。
                 string keepUser = node.Get("user");
 
-                node.Type = newType;
-                node.Params = new Dictionary<string, string>();
-
-                var nd = FlowNodeCatalog.Get(newType);
-                if (nd != null)
-                {
-                    foreach (var p in nd.Params)
-                        node.Set(p.Key, p.Default);
-                }
+                next.Apply(node);
 
                 // 把目标用户还回去
                 if (keepUser.Length > 0) node.Set("user", keepUser);
@@ -657,6 +652,14 @@ namespace SoulLink.Views
 
             PropPanel.Children.Add(typeCombo);
             _propUi.Add(typeCombo);
+
+            if (node.Type == FlowNodeType.ActModuleAction && activeDefinition == null)
+                PropPanel.Children.Add(new TextBlock
+                {
+                    Text = "当前动作不可用，请在模块仓库检查相应模块与功能开关。",
+                    TextWrapping = TextWrapping.Wrap, Foreground = UiBrush.Get("TextSecondary"),
+                    Margin = new Thickness(0, 8, 0, 0)
+                });
 
             // 参数
             if (def != null)

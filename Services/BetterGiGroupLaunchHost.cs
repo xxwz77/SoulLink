@@ -107,21 +107,33 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
                 long began = elapsed.ElapsedMilliseconds;
                 var stopped = await BgiStartGuard.BeforeStartAsync(session.Id, fullExe, ct, authorize: owns);
                 stopMs = elapsed.ElapsedMilliseconds - began;
-                bool CanWrite() => owns() && CoopRideLaunch.ValidPath(root, file) && !BgiTaskPreparer.HasRunningProcess(session.Id, fullExe);
+                string? blocked = null;
+                bool CanWrite()
+                {
+                    blocked = !owns() ? "车次授权或会话归属已变化。"
+                        : !CoopRideLaunch.ValidPath(root, file) ? "配置组路径无法安全核验。"
+                        : BgiTaskPreparer.HasRunningProcess(session.Id, fullExe) ? "检测到 BetterGI 正在运行，已停止写入配置组。"
+                        : null;
+                    return blocked == null;
+                }
                 if (!stopped.Ok || !CanWrite()) return Fail("未确认原 BetterGI 退出，或准备期间的会话授权已变化。");
-
-                // BGI can save its settings while exiting. Apply the patch to that final version.
-                phase = "configuration_recheck";
-                byte[] before = File.ReadAllBytes(file);
-                if (updateFields(before) is not { } updated)
-                    return Fail("原 BetterGI 退出后，配置组复查未通过。");
 
                 phase = "configuration_write";
                 began = elapsed.ElapsedMilliseconds;
-                bool written = CoopRideLaunch.TryReplaceGroup(file, before, updated, CanWrite);
+                var (status, updated) = await BgiGroupWrite.PrepareAsync(file, updateFields, CanWrite, ct).ConfigureAwait(false);
                 writeMs = elapsed.ElapsedMilliseconds - began;
-                if (!written)
-                    return Fail("配置组已变化，或写入后无法核验。");
+                if (status != BgiGroupWrite.Result.Verified)
+                {
+                    phase = $"configuration_write_{status}";
+                    return Fail(status switch
+                    {
+                        BgiGroupWrite.Result.GuardLost => blocked ?? "发车条件已变化。",
+                        BgiGroupWrite.Result.InvalidGroup => "原 BetterGI 退出后，配置组复查未通过。",
+                        BgiGroupWrite.Result.Busy => "配置组文件持续被占用，请检查是否有其他程序正在编辑。",
+                        BgiGroupWrite.Result.ChangedBeforeWrite => "写入前配置组持续变化，已停止发车。",
+                        _ => "配置组写入后又被修改，已停止发车。"
+                    });
+                }
                 onProgress("configuration_ready", session.Id);
 
                 phase = "dispatch_wait";

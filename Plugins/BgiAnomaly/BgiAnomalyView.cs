@@ -20,8 +20,6 @@ internal sealed class BgiAnomalyView : ScrollViewer
     ];
 
     private readonly BgiAnomalyPlugin _plugin;
-    private readonly CheckBox _auto = new() { Content = "启用自动识别和动作" };
-    private readonly TextBox _interval = Field("检查间隔（秒）");
     private readonly ListBox _rules = new() { DisplayMemberPath = nameof(AnomalyRule.Name), MinHeight = 64, MaxHeight = 132 };
     private readonly TextBox _name = Field("规则名称");
     private readonly ComboBox _target = new() { DisplayMemberPath = "Label" };
@@ -54,12 +52,12 @@ internal sealed class BgiAnomalyView : ScrollViewer
         VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
         Content = _root;
         _root.Children.Add(Heading("异常识别"));
-        _root.Children.Add(Note("选择一个本机会话，导入异常画面中有辨识度的区域。模板按原像素大小匹配，建议保存前先点「试测会话」。"));
-        _root.Children.Add(_auto);
-        AddField(_root, "检查间隔（秒）", _interval);
-        _root.Children.Add(Row(Button("保存监控设置", SaveMonitor), Button("立即停止自动识别", StopMonitor)));
+        _root.Children.Add(Note("选择一张 16:9 的原神完整截图，识别界面并给出处理建议。图片只在本机分析，不会操作游戏。轻量执行器遇到异常时自动咨询本模块。"));
+        _root.Children.Add(Button("分析异常截图", AnalyzeScreenshot));
+        AutomationProperties.SetLiveSetting(_status, AutomationLiveSetting.Polite);
         _root.Children.Add(_status);
-        _root.Children.Add(Heading("识别规则"));
+        _root.Children.Add(Heading("自定义识别规则"));
+        _root.Children.Add(Note("按原像素匹配所选会话画面。「试测」只识别。「执行已保存规则一次」会核对两帧、执行动作并复核，不循环。"));
         AutomationProperties.SetName(_rules, "识别规则列表");
         _root.Children.Add(_rules);
         _root.Children.Add(Row(Button("新增规则", AddRule), Button("刷新会话", RefreshTargets)));
@@ -83,7 +81,7 @@ internal sealed class BgiAnomalyView : ScrollViewer
         _editor.Children.Add(Note("鼠标偏移相对匹配中心，以像素为单位。组合键示例为 Ctrl+A。规则可留空动作，仅记录命中。"));
         _editor.Children.Add(_actionRows);
         _editor.Children.Add(Button("添加动作", () => AddAction(new AnomalyAction())));
-        _editor.Children.Add(Row(Button("保存规则", SaveRule), Button("删除规则", DeleteRule)));
+        _editor.Children.Add(Row(Button("保存规则", SaveRule), Button("执行已保存规则一次", HandleOnce), Button("删除规则", DeleteRule)));
         AutomationProperties.SetLiveSetting(_feedback, AutomationLiveSetting.Polite);
         _root.Children.Add(_feedback);
         Unloaded += (_, _) => SetActive(false);
@@ -107,9 +105,6 @@ internal sealed class BgiAnomalyView : ScrollViewer
             return;
         }
         _root.IsEnabled = true;
-        var config = _plugin.Config;
-        _auto.IsChecked = config.Enabled;
-        _interval.Text = config.IntervalSeconds.ToString(CultureInfo.CurrentCulture);
         RefreshRules(_draft?.Id);
         RefreshTargets();
     }
@@ -172,18 +167,32 @@ internal sealed class BgiAnomalyView : ScrollViewer
         _name.Focus();
     }
 
-    private void SaveMonitor() => Try(() =>
+    private async void AnalyzeScreenshot()
     {
-        _plugin.Save(_plugin.Config with { Enabled = _auto.IsChecked == true, IntervalSeconds = Integer(_interval, "检查间隔") });
-        _feedback.Text = "监控设置已保存。";
-    });
+        try
+        {
+            var dialog = ImageDialog();
+            if (dialog.ShowDialog(Window.GetWindow(this)) != true) return;
+            _status.Text = "正在分析游戏界面…";
+            _status.Text = await _plugin.AnalyzeAsync(AnomalyStore.ReadImageFile(dialog.FileName));
+        }
+        catch (Exception ex) { _status.Text = ex.Message; }
+    }
 
-    private void StopMonitor() => Try(() =>
+    private async void HandleOnce()
     {
-        _plugin.Save(_plugin.Config with { Enabled = false });
-        _auto.IsChecked = false;
-        _feedback.Text = "已关闭自动识别和后续动作。";
-    });
+        try
+        {
+            var saved = _plugin.Config.Rules.SingleOrDefault(rule => rule.Id == _draft?.Id);
+            if (saved == null || _target.SelectedItem is not AccountChoice choice || choice.Target.Id != saved.AccountId ||
+                choice.Target.Binding != saved.TargetBinding || _imported != null ||
+                !System.Text.Json.JsonSerializer.Serialize(saved).Equals(System.Text.Json.JsonSerializer.Serialize(ReadRule()), StringComparison.Ordinal))
+                throw new InvalidDataException("请先保存规则并确认会话。");
+            _feedback.Text = "正在核对目标会话…";
+            _feedback.Text = await _plugin.HandleOnceAsync(saved.Id);
+        }
+        catch (Exception ex) { _feedback.Text = ex.Message; }
+    }
 
     private AnomalyRule ReadRule(bool readActions = true)
     {

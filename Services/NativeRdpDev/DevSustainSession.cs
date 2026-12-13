@@ -27,7 +27,9 @@ internal sealed class DevSustainSession : IDevEnduranceSession,IExactNativeManua
 {
     public Action? WakeOnInput=>(_owned as IDevInputWakeHint)?.WakeOnInput;
     internal uint CodecMask=>(_owned as ICpuGfxInput)?.CodecMask??0;
-    internal const uint PollWaitMs=100;
+    // Read by the sole poll owner after validation, including polls without a copy destination.
+    internal long DecodedSequence => (long)_surface;
+    internal const uint PollWaitMs=NativeManualInputController.NormalPollMs;
     private const int Header=48;
     private readonly object _exclusive=new();
     private readonly int _width,_height,_size;
@@ -153,6 +155,8 @@ internal sealed class DevSustainSession : IDevEnduranceSession,IExactNativeManua
                 ulong after=Math.Max(Math.Max(localFloor,_suppressedThrough),(ulong)Math.Max(0,surface.LastPainted));
                 if(surface.Visible) after=Math.Max(after,_published);
                 _startupTiming?.Record(NativeTabConnectStage.FirstNativeRead);
+                uint wait=surface.PollWaitMs is >=NativeManualInputController.MinimumPollMs and <=PollWaitMs
+                    ? surface.PollWaitMs : PollWaitMs;
                 DevSustainReply next;
                 if(_control!=null && _owned is IDevSustainOutputNative controlPeer)
                 {
@@ -161,14 +165,14 @@ internal sealed class DevSustainSession : IDevEnduranceSession,IExactNativeManua
                     var report=
 #if NATIVE_RDP_CONNECTION_WORKER
                         controlPeer is NativeRdpWorkerBitmap {MappedRaster:not null} worker
-                        ? worker.PollMapped(lease,after,PollWaitMs,intent) :
+                        ? worker.PollMapped(lease,after,wait,intent) :
 #endif
-                        controlPeer.PollOutput(lease?.Data,after,PollWaitMs,intent);
+                        controlPeer.PollOutput(lease?.Data,after,wait,intent);
                     next=report.Sustain;
                     if(next.Stop is 1 or 2 or 3 && !_control.Observe(report))return ValueTask.FromResult(End(0x105));
                     if(next.Stop is 1 or 2 or 3)_lastOutput=_control.Read();
                 }
-                else next=_owned.Poll(lease?.Data,after,PollWaitMs);
+                else next=_owned.Poll(lease?.Data,after,wait);
                 ct.ThrowIfCancellationRequested();
                 if(next.Stop is not (1 or 2 or 3))
                 {

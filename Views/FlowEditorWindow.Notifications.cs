@@ -9,12 +9,15 @@ namespace SoulLink.Views;
 
 public partial class FlowEditorWindow
 {
-    private void OnNotificationChannelsChanged()
+    private void OnDesktopModulesChanged()
     {
         if (Dispatcher.HasShutdownStarted) return;
         _ = Dispatcher.InvokeAsync(() =>
         {
-            if (IsLoaded && Canvas.SelectedNode is { Type: FlowNodeType.ActSendThirdPartyNotification } node)
+            if (!IsLoaded) return;
+            if (KindMenuCard.IsKeyboardFocusWithin) _libraryAnchor?.Focus();
+            CloseLibraryMenu();
+            if (Canvas.SelectedNode is { Type: FlowNodeType.ActSendThirdPartyNotification or FlowNodeType.ActModuleAction } node)
                 ShowPropPanel(node);
         });
     }

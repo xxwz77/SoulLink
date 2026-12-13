@@ -1,0 +1,399 @@
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.IO.Pipes;
+using System.Reflection;
+using System.Windows;
+using System.Windows.Controls;
+using SoulLink.CoopSeat;
+using SoulLink.Plugins.CoopDogfood;
+using SoulLink.Services;
+
+namespace SoulLink.Plugins.GameAutomation;
+
+public sealed partial class GameAutomation
+{
+    private static void Check(bool valid)
+    {
+        if (!valid) throw new InvalidDataException("Offline check failed.");
+    }
+
+    private sealed class TestWorker : IDesktopSessionWorker
+    {
+        public bool ExperimentalEnabled => false;
+        public TaskCompletionSource Busy { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async Task RunAsync(string id, Func<bool> authorized, Func<Stream, CancellationToken, Task> communicate, CancellationToken ct)
+        {
+            Check(authorized());
+            Busy.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+        }
+    }
+
+    [STAThread]
+    public static int Main(string[] args)
+    {
+        var plugin = new GameAutomation();
+        const string userMessage = "SoulLink.GameAutomation.UserMessage";
+        var stalled = new WorkerFailure("3P · 第 1/1 段 · 节点 1/7 · 换起点重拖 · 连续两次拖动后地图未移动");
+        Check(stalled.Data[userMessage] as string == "3P · 节点 1/7 · 连续两次拖动后地图未移动");
+        Check(new WorkerFailure("原神启动 · InvalidOperationException").Data[userMessage] as string == "原神启动");
+        Check(new WorkerFailure("3P · 核对当前世界 · 队伍标识不稳定或有冲突").Data[userMessage]
+            as string == "3P · 队伍标识不稳定或有冲突");
+        var binding = new TestWorker();
+        plugin.BindWorker(binding);
+        plugin.Start();
+        var preview = plugin.CreateLobbyView();
+        plugin.SetLobbyViewActive(preview, false);
+        Check(plugin.CreateLobbyView() == preview);
+        plugin.VerifyModes();
+        var job = new Job("", 0, "", "", "", [], "万叶", ["07"], null);
+        using var stop = new CancellationTokenSource();
+        Task StartTask() => plugin.RunAsync("one", job, null, _ => { }, () => true, stop.Token);
+        var work = StartTask();
+        Check(binding.Busy.Task.IsCompletedSuccessfully && !plugin.TrySuspendForUpdate());
+        Check(StartTask().Exception?.InnerException is InvalidOperationException);
+        stop.Cancel();
+        try { work.GetAwaiter().GetResult(); throw new InvalidDataException(); } catch (OperationCanceledException) { }
+        Check(plugin.TrySuspendForUpdate());
+        plugin.StopAsync().GetAwaiter().GetResult();
+        plugin.ResumeAfterFailedUpdate();
+        plugin.Start();
+        using var restarted = new CancellationTokenSource();
+        work = plugin.RunAsync("one", job, null, _ => { }, () => true, restarted.Token);
+        Check(!work.IsCompleted && !plugin.TrySuspendForUpdate());
+        Check(!binding.ExperimentalEnabled);
+        plugin.SetLobbyViewActive(preview, true);
+        Check(StartTask().Exception?.InnerException is InvalidOperationException);
+        plugin.StopAsync().GetAwaiter().GetResult();
+        Check(work.IsCanceled);
+        Console.WriteLine("view preview, busy, cancellation, restart and operation without Experimental passed");
+        VerifyStandbyInterlock().GetAwaiter().GetResult();
+        VerifySync().GetAwaiter().GetResult();
+        if (args.Length > 0)
+        {
+            VerifyPipe(args[0], false).GetAwaiter().GetResult();
+            VerifyPipe(args[0], true).GetAwaiter().GetResult();
+        }
+        if (args.Length > 1) VerifyQueue(args[1]).GetAwaiter().GetResult();
+        if (args.Length > 2) VerifyPackage(args[2]);
+        return 0;
+    }
+
+    private static async Task VerifyStandbyInterlock()
+    {
+        var locks = new StandbyInterlock();
+        var guest = locks.For("guest");
+        long generation = guest.Generation;
+        using (await guest.DispatchAsync(default)) Check(guest.TryClose(generation) == null);
+        Check(guest.TryClose(generation) == null);
+        generation = guest.Generation;
+        var exit = guest.TryClose(generation) ?? throw new InvalidOperationException();
+        var launch = guest.DispatchAsync(default);
+        Check(!guest.Idle(generation) && !launch.IsCompleted);
+        using (await locks.For("other").DispatchAsync(default)) Check(!launch.IsCompleted);
+        exit.Dispose();
+        using (await launch.WaitAsync(TimeSpan.FromSeconds(2))) Check(guest.TryClose(guest.Generation) == null);
+        Check(guest.TryClose(generation) == null);
+        using var next = guest.TryClose(guest.Generation);
+        Check(next != null);
+        Console.WriteLine("Standby close, stale reply, concurrent dispatch and independent account checks passed.");
+    }
+
+    // Use the actual independently built co-op module without referencing its private types at compile time.
+    private static async Task VerifyQueue(string assemblyPath)
+    {
+        var type = Assembly.LoadFrom(Path.GetFullPath(assemblyPath))
+            .GetType("SoulLink.Plugins.CoopDogfood.CoopLaunchSettings", true)!;
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var root = Directory.CreateTempSubdirectory("queue-");
+        var dir = root.CreateSubdirectory("coop-wait-room");
+        var file = Path.Combine(dir.FullName, "launch-settings.json");
+        try
+        {
+            object Queue(bool enabled)
+            {
+                File.WriteAllText(file, System.Text.Json.JsonSerializer.Serialize(new { Enabled = enabled, Seconds = 1 }));
+                var settings = Activator.CreateInstance(type, flags, null, [root.FullName], null)!;
+                return type.GetProperty("Queue", flags)!.GetValue(settings)!;
+            }
+            static Func<CancellationToken, Task<IDisposable>> Bind(object queue, string method) =>
+                queue.GetType().GetMethod(method, flags, [typeof(CancellationToken)])!
+                    .CreateDelegate<Func<CancellationToken, Task<IDisposable>>>(queue);
+            var queue = Queue(true);
+            var launch = Bind(queue, "WaitForGameAsync");
+            var old = Bind(queue, "WaitAsync");
+            using var stop = new CancellationTokenSource();
+            using var first = await launch(default);
+            var cancelled = launch(stop.Token);
+            stop.Cancel();
+            try { using var invalid = await cancelled; throw new InvalidDataException(); }
+            catch (OperationCanceledException) { }
+            var waiting = old(default);
+            Check(!waiting.IsCompleted);
+            var time = Stopwatch.StartNew();
+            first.Dispose();
+            using var second = await waiting.WaitAsync(TimeSpan.FromSeconds(4));
+            Check(time.ElapsedMilliseconds >= 980);
+            second.Dispose();
+            using var third = await launch(default).WaitAsync(TimeSpan.FromSeconds(4));
+            Check(time.ElapsedMilliseconds >= 1960);
+            var immediate = Bind(Queue(false), "WaitForGameAsync");
+            using var a = await immediate(default);
+            using var b = await immediate(default).WaitAsync(TimeSpan.FromMilliseconds(250));
+            Console.WriteLine($"shared dispatch queue, cancelled waiter, disabled spacing passed ({time.ElapsedMilliseconds} ms)");
+        }
+        finally { File.Delete(file); dir.Delete(); root.Delete(); }
+    }
+
+    private void VerifyModes()
+    {
+        var job = new Job("", 0, "", "100000001", "", [], "万叶", ["99"], null, true);
+        Check(PotRoutes.ValidJob(job) && PotRoutes.ValidJob(job with { Routes = ["07", "09", "99"] }));
+        Check(!PotRoutes.ValidJob(job with { Members = ["100000001"] }));
+        Check(!PotRoutes.ValidJob(job with { Host = "100000001" }));
+        Check(!PotRoutes.ValidJob(job with { Routes = ["08", "07"] }));
+        Check(!PotRoutes.ValidJob(job with { Solo = false }));
+        var party = job with { Routes = ["08"], Solo = false, Self = "100000001", Host = "100000002",
+            Members = ["100000002", "100000001", "100000003", "100000004"] };
+        Check(PotRoutes.ValidJob(party) && !PotRoutes.ValidJob(party with { Host = "" }) &&
+            !PotRoutes.ValidJob(party with { Members = ["100000001", "100000002", "100000003"] }));
+        Check(GetService(typeof(RunMatchedV1)) is RunMatchedV1);
+        var rotation = party with { Rotation = true, TeamName = "小队", Avatar = "行秋", Members = ["100000002", "100000001"] };
+        Check(PotRoutes.ValidJob(rotation) && !PotRoutes.ValidJob(rotation with { TeamName = "" }) &&
+            !PotRoutes.ValidJob(rotation with { Members = ["100000001", "100000001"] }));
+        Check(!PotRoutes.ValidGroup(new Dictionary<string, Job> { ["one"] = rotation with { Solo = true, Host = "", Members = [] } }));
+        Check(GetService(typeof(Func<string,bool>)) is Func<string,bool> feature && feature(PotRoutes.RotationV2));
+        var seat = job with { Avatar = "", Routes = ["2P", "3P", "4P"], TestGuest = true };
+        Check(PotRoutes.ValidJob(seat with { ExitOnly = true, Routes = [] }) &&
+            !PotRoutes.ValidJob(seat with { ExitOnly = true }) && !PotRoutes.ValidJob(party with { ExitOnly = true }));
+        Check(PotRoutes.ValidJob(seat) && !PotRoutes.ValidJob(seat with { Solo = false }) &&
+            !PotRoutes.ValidJob(seat with { Routes = ["3P", "2P"] }) && !PotRoutes.ValidJob(seat with { Self = "" }) &&
+            !PotRoutes.ValidJob(seat with { Routes = ["07"] }) && !PotRoutes.ValidJob(seat with { Routes = [] }));
+        Check(GetService(typeof(RunRoutesV1)) is RunRoutesV1 && GetService(typeof(string)) == null);
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<GameConfig>("""{"Uid":"100000001","Avatar":"琴","GamePath":"test"}""");
+        Check(legacy is { Avatar: "琴", GamePath: "test" } && !System.Text.Json.JsonSerializer.Serialize(legacy).Contains("Uid"));
+        var image = System.Windows.Media.Imaging.BitmapSource.Create(1, 1, 96, 96,
+            System.Windows.Media.PixelFormats.Gray8, null, new byte[1], 1);
+        RouteRole[] roles = [new("one", "A", "测试甲", "100000001", image, "万叶", "甲队"), new("two", "B", "测试乙", "100000002", null, "万叶", "乙队")];
+        static IEnumerable<FrameworkElement> Items(Panel root)
+        {
+            foreach (FrameworkElement item in root.Children)
+            {
+                yield return item;
+                if (item is Panel child) foreach (var nested in Items(child)) yield return nested;
+            }
+        }
+        foreach (var guest in new[] { false, true })
+        {
+            var panel = new RoutePanel(guest);
+            Dictionary<string, Job>? received = null;
+            panel.Run = (jobs, _, _) => { received = jobs; return Task.CompletedTask; };
+            panel.Match = (jobs, _, _) => { Check(PotRoutes.ValidQueue(jobs)); received = jobs; return Task.CompletedTask; };
+            panel.SetRole(roles[0]);
+            Button Button(string text) => Items(panel).OfType<Button>().Single(b => Equals(b.Content, text));
+            bool Displayed(FrameworkElement item)
+            {
+                for (FrameworkElement? current = item; current != null; current = current.Parent as FrameworkElement)
+                    if (current.Visibility != Visibility.Visible) return false;
+                return true;
+            }
+            void Click(string text) => Button(text).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            var start = guest ? "开始占位调试" : "开始调试";
+            if (!guest)
+            {
+                var fixedRoom = new PotRoom(new string('a', 32), ["100000001", "100000002", "100000003", "100000004"],
+                    [], ["08"], "waiting", 0, 4, true, false, 0, 0, null, null, []);
+                var privateRoom = fixedRoom with { MainUids = ["100000001"], AltUids = ["100000002"], Capacity = 2 };
+                Check(fixedRoom.Hosts.Length == 4 && privateRoom.Hosts.SequenceEqual(["100000002"]));
+                int requests = 0;
+                panel.Rooms = (_, _) =>
+                {
+                    ++requests;
+                    return Task.FromResult(new[] { fixedRoom with { Id = null, Participants = [new("100000003", "行秋")] }, fixedRoom, privateRoom });
+                };
+                panel.LoadRoomsOnce();
+                panel.LoadRoomsOnce();
+                Check(requests == 1 && Items(panel).OfType<TextBlock>().Any(t => Displayed(t) && t.Text.Contains("行秋")));
+                Check(Displayed(Button("手动上线")) && !Displayed(Button("保存角色配置")) &&
+                    !Items(panel).Where(Displayed).Any(t => t is TextBox or CheckBox));
+                var roomBox = Items(panel).OfType<ComboBox>().Single();
+                roomBox.SelectedItem = privateRoom;
+                Check(panel.SelectedRoom == privateRoom);
+                Check(Items(panel).OfType<TextBlock>().Any(t => Displayed(t) && t.Text.Contains("100000002")));
+                panel.SelectPage(RoutePanel.Page.Configuration);
+                Check(!Displayed(roomBox) && !Displayed(Button("手动上线")) && Displayed(Button("保存角色配置")));
+                Check(Items(panel).Where(Displayed).OfType<TextBox>().Count() == 2 &&
+                    Items(panel).Where(Displayed).OfType<CheckBox>().All(c => !c.IsEnabled));
+                bool saved = false;
+                panel.SavePlan = (jobs, room) => saved = jobs["one"].TeamName == "甲队" && room == privateRoom.Id;
+                Click("保存角色配置");
+                Check(saved);
+                panel.SelectPage(RoutePanel.Page.Match);
+                Click("手动上线");
+                Check(received?.Count == 1 && !received["one"].Solo && received["one"].Members.Length == 0 &&
+                    received["one"].Rotation && received["one"].Routes.SequenceEqual(["08"]));
+                Click("返回公共厅");
+                Check(panel.SelectedRoom == null);
+                received = null;
+                panel.SelectPage(RoutePanel.Page.Rooms);
+                Check(!Displayed(Button("手动上线")));
+                panel.SelectPage(RoutePanel.Page.Solo);
+                Check(!Items(panel).Where(Displayed).OfType<TextBox>().Any() &&
+                    Items(panel).Where(Displayed).OfType<CheckBox>().Any(c => c.IsEnabled));
+            }
+            Check((!guest || !Items(panel).OfType<TextBox>().Any()) && Items(panel).OfType<Image>().Single().Source == image);
+            Check(Items(panel).OfType<TextBlock>().Any(t => t.Text.Contains("100000001")));
+            Check(Items(panel).OfType<Button>().All(b => b.IsTabStop) && Items(panel).OfType<CheckBox>().All(c => c.IsTabStop));
+            Click("清空");
+            Click(start);
+            Check(received == null);
+            if (guest)
+            {
+                Click("验证退出联机");
+                Check(received?.Count == 1 && received["one"] is { ExitOnly: true, Solo: true, TestGuest: true, Routes.Length: 0 });
+                received = null;
+            }
+            Click("全选路线");
+            Click(start);
+            Check(received?.Count == 1 && received["one"].Self == "100000001" && received["one"].Solo &&
+                received["one"].TestGuest == guest && received["one"].Routes.Length == (guest ? 3 : 5));
+            panel.SetRole(roles[1]);
+            Click(start);
+            Check(received != null && received.Single().Key == "two" && received["two"].Self == "100000002");
+            if (!guest)
+            {
+                panel.SelectPage(RoutePanel.Page.Match);
+                Check(!Items(panel).OfType<TextBlock>().Any(t => t.Text.Contains("100000001")));
+                Check(!Items(panel).OfType<TextBox>().Any(t => t.Text == "甲队"));
+                Click("手动上线");
+                Check(received?.Count == 1 && received["two"] is { Solo: false, TeamName: "乙队" });
+                panel.Match = (jobs, progress, _) =>
+                {
+                    progress(jobs.Keys.Single(), "联机测试错误");
+                    var error = new System.Net.Http.HttpRequestException();
+                    error.Data["SoulLink.GameAutomation.UserMessage"] = "联机测试错误";
+                    throw error;
+                };
+                Click("手动上线");
+                Check(Items(panel).Where(Displayed).OfType<TextBlock>().Count(t => t.Text == "联机测试错误") == 1 &&
+                    !Items(panel).Where(Displayed).OfType<TextBlock>().Any(t => t.Text.Contains("任务中断")));
+                panel.SelectPage(RoutePanel.Page.Solo);
+            }
+            panel.SetRole(null);
+            Check(!Button(start).IsEnabled);
+        }
+        // Simulate the UI switching accounts while the first worker is still running.
+        var panels = new[] { new RoutePanel(true), new RoutePanel(true) };
+        var pending = new[] { new TaskCompletionSource(), new TaskCompletionSource() };
+        var cancelled = new bool[2];
+        static void Press(Button button) => button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+        for (int i = 0; i < 2; ++i)
+        {
+            int index = i;
+            var panel = panels[i];
+            var role = roles[i];
+            panel.SetRole(role);
+            var choices = Items(panel).OfType<CheckBox>().ToArray();
+            choices[0].IsChecked = i == 0;
+            choices[2].IsChecked = i == 1;
+            panel.Run = (jobs, progress, ct) =>
+            {
+                Check(jobs.Single().Key == role.Id && jobs.Single().Value.Routes.Single() == PotRoutes.GuestGroups[index * 2]);
+                ct.Register(() => cancelled[index] = true);
+                progress(role.Id, "测试进度" + index);
+                return pending[index].Task;
+            };
+            Press(Items(panel).OfType<Button>().Single(b => Equals(b.Content, "开始占位调试")));
+            Check(panel.Busy && panel.ActiveAccounts.Single() == role.Id);
+        }
+        Check(panels.All(panel => panel.Busy));
+        Press(Items(panels[1]).OfType<Button>().Single(b => Equals(b.Content, "停止调试")));
+        Check(cancelled[1] && !cancelled[0] && panels[0].Busy);
+        Check(Items(panels[0]).OfType<TextBlock>().Any(t => t.Text == "测试进度0"));
+        pending[1].SetCanceled();
+        pending[0].SetResult();
+        Check(panels.All(panel => !panel.Busy && panel.ActiveAccounts.Count == 0));
+        Console.WriteLine("PASS two overlapping guest tests, independent 2P/4P choices, progress and stop");
+        Console.WriteLine("shared roles, legacy UID ignored, solo isolation, routes, match queue, 4-member roster and tab stops passed");
+    }
+
+    private static async Task VerifySync()
+    {
+        using var stop = new CancellationTokenSource();
+        var team = new Meeting(["A", "B", "C", "D"]);
+        var ct = stop.Token;
+        foreach (var point in new[] { "ready", "party", "07/tp_1", "07/fight_1", "07/fight_2", "07/end", "08/tp_1", "08/fight_1" })
+        {
+            var first = team.Arrive("A", point, ct);
+            var second = team.Arrive("B", point, ct);
+            var third = team.Arrive("C", point, ct);
+            Check(!first.IsCompleted && !second.IsCompleted && !third.IsCompleted);
+            await Task.WhenAll(first, second, third, team.Arrive("D", point, ct)).WaitAsync(TimeSpan.FromSeconds(1));
+        }
+        var waiting = team.Arrive("A", "08/end", ct);
+        foreach (var (id, point) in new[] { ("A", "08/end"), ("B", "09/end"), ("D", "07/end"), ("X", "08/end") })
+        {
+            try { _ = team.Arrive(id, point, ct); throw new Exception("Bad quorum accepted"); }
+            catch (InvalidDataException) { }
+        }
+        stop.Cancel();
+        try { await waiting; throw new InvalidDataException(); } catch (OperationCanceledException) { }
+        Check(PotRoutes.Valid(["07", "09", "99"]) && !PotRoutes.Valid(["99"]) && !PotRoutes.Valid(["07", "07"]));
+        Console.WriteLine("four-member synchronization, cancellation, order, duplicates and outsider checks passed");
+    }
+
+    // Exercise the real binary and framing, with an invalid job rejected before any game lookup.
+    private static async Task VerifyPipe(string worker, bool disconnect)
+    {
+        var name = "SoulLinkWorker-" + Guid.NewGuid().ToString("N");
+        using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        using var child = Process.Start(new ProcessStartInfo(Path.GetFullPath(worker), $"--session-worker {name} {Environment.ProcessId}")
+            { UseShellExecute = false, CreateNoWindow = true })!;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+        await pipe.WaitForConnectionAsync(ct);
+        if (disconnect)
+        {
+            // Simulate the host closing during startup, before any game job is sent.
+            pipe.Dispose();
+            await child.WaitForExitAsync(ct);
+            Check(child.ExitCode != 0);
+            Console.WriteLine("worker exited after host pipe closed");
+            return;
+        }
+        await Wire.Write(pipe, new Job("", -1, "", "", "", [], "", [], null), ct);
+        Check(await Wire.Read<Signal>(pipe, ct) is { Kind: "error", Value: "InvalidDataException" });
+        await child.WaitForExitAsync(ct);
+        Check(child.ExitCode == 1);
+        Console.WriteLine("real worker pipe and invalid job rejection passed");
+    }
+
+    private static void VerifyPackage(string path)
+    {
+        using var bytes = new MemoryStream();
+        using (var input = File.OpenRead(path)) input.CopyTo(bytes);
+        static void Verify(Stream input)
+        {
+            input.Position = 0;
+            using var zip = new ZipArchive(input, ZipArchiveMode.Read, true);
+            Check(CommunityModulePackage.ValidWorkerArchive(zip));
+            Check(zip.Entries.Count(e => e.FullName.Contains("/占位/") && e.FullName.EndsWith(".json")) == 7);
+            Check(zip.Entries.Count(e => e.FullName.StartsWith("worker/Assets/routes/") && e.FullName.EndsWith(".json")) == 5);
+            CommunityModulePackage.VerifyAuthor(zip, zip.GetEntry(CommunityModulePackage.AuthorProofEntry)!, "SoulLink");
+        }
+        Verify(bytes);
+        bytes.Position = 0;
+        using (var edit = new ZipArchive(bytes, ZipArchiveMode.Update, true))
+        {
+            var entry = edit.GetEntry("worker/OpenCvSharpExtern.dll")!;
+            using var content = entry.Open();
+            int first = content.ReadByte();
+            content.Position = 0;
+            content.WriteByte((byte)(first ^ 1));
+        }
+        try { Verify(bytes); throw new Exception("Tampered native binary accepted"); }
+        catch (InvalidDataException) { }
+        Console.WriteLine("worker archive, author signature and changed native file rejection passed");
+    }
+}

@@ -16,6 +16,13 @@ internal static class NativeRdpViewportCheck
     [STAThread]
     private static void Main(string[] args)
     {
+        NativeCpuTransportHealthCheck.Run();
+        if (args is ["--cpu-health"]) return;
+        if (args is ["--pointer"])
+        {
+            NativeRdpPointerCheck.Run();
+            return;
+        }
         if (args is ["--bitmap-sweep"])
         {
             var sweep = new BitmapSweep();

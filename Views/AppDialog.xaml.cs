@@ -44,11 +44,16 @@ namespace SoulLink.Views
         private void Ok_Click(object sender, RoutedEventArgs e) => DialogResult = true;
         private void Cancel_Click(object sender, RoutedEventArgs e) => DialogResult = false;
 
+        internal void SetConfirmationAction(string action)
+        {
+            OkButton.Content = action;
+            OkButton.IsDefault = false;
+        }
+
         internal void OfferCleanup(string action)
         {
             CancelButton.Content = "保留数据";
-            OkButton.Content = action;
-            OkButton.IsDefault = false;
+            SetConfirmationAction(action);
             Width = 550;
         }
 

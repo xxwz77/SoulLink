@@ -1,0 +1,230 @@
+using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using SoulLink.Services;
+using SoulLink.CoopSeat;
+
+namespace SoulLink.Plugins.CoopDogfood;
+
+internal sealed partial class CoopRideRules
+{
+    private sealed class Guest
+    {
+        internal readonly CancellationTokenSource Stop = new();
+        internal readonly TaskCompletionSource<bool> Ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Dispatched = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource End = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal volatile string State = "";
+        internal bool Watch;
+        internal int Sample;
+        internal int LastReported = -1;
+    }
+
+    private readonly ConcurrentDictionary<(Guid Ride, Guid Seat), Guest> guests = new();
+    private volatile bool stopping;
+    private bool GuestsBusy => guests.Values.Any(g => !g.End.Task.IsCompleted);
+    private static IDesktopTaskModule? Engine => DesktopPlugins.GetActive("game-automation") as IDesktopTaskModule;
+    internal static bool EngineAvailable => Engine != null;
+    internal static bool IndependentGuestEngineAvailable =>
+        Engine is { } engine && SupportsCapability(engine, GuestDispatch.V2);
+    internal static string EnsureIndependentGuestConfig(string accountId) =>
+        CoopGuestLaunchConfiguration.ReadOrCreate(AppIdentity.DataDir, accountId).FilePath;
+
+    private async Task<bool> LaunchGuestAsync(CoopRideRequest ride, Func<bool> current, CancellationToken ct)
+    {
+        void Log(string result, string? reason = null) =>
+            CoopModuleActivity.Write(ride.AccountId, ride.Seat, CoopExecutorActivity.GuestAction, result, reason);
+        var key = (ride.Ride, ride.Seat);
+        try
+        {
+            if (stopping || Engine is not { } engine || !current())
+            {
+                Log("未启用轻量化BGI执行器或本车授权已失效，取消发车");
+                return false;
+            }
+            if (!SupportsCapability(engine, GuestDispatch.V2))
+            {
+                Log("当前轻量化BGI执行器版本不支持独立发车，请更新后重试");
+                return false;
+            }
+
+            foreach (var old in guests.Where(x => x.Key.Seat == ride.Seat && x.Key.Ride != ride.Ride))
+                await ReleaseGuestAsync(old.Key.Ride, old.Key.Seat).ConfigureAwait(false);
+            using var turn = await _launchQueue.WaitForGameAsync(ct).ConfigureAwait(false);
+            if (stopping || !current() || !ReferenceEquals(Engine, engine) || !launchSettings.IndependentGuest(ride.AccountId))
+                return false;
+            if (CoopRideLaunch.LocalAccounts().Count(account => account.Id == ride.AccountId) != 1)
+            {
+                Log("未能核验目标本地会话，取消发车");
+                return false;
+            }
+            var configuration = CoopGuestLaunchConfiguration.ReadOrCreate(AppIdentity.DataDir, ride.AccountId);
+            bool watch = SupportsLeave(engine);
+            if (BuildIndependentGuestRequest(configuration, ride.Seat, ride.Members, watch) is not { } request)
+            {
+                Log("发车名单或小号席位无效，取消发车");
+                return false;
+            }
+            var run = new Guest { Watch = watch };
+            if (!guests.TryAdd(key, run)) { run.Stop.Dispose(); return false; }
+            bool Authorized() => !stopping && !run.Stop.IsCancellationRequested && ReferenceEquals(Engine, engine) && current();
+            bool observing = false;
+            void Signal(string signal)
+            {
+                if (!Authorized()) throw new OperationCanceledException();
+                if (signal == "dispatched" && run.State == "")
+                {
+                    run.Dispatched.TrySetResult();
+                    return;
+                }
+                if (signal == "ready" && run.State == "")
+                {
+                    ride.MarkDispatched();
+                    run.State = signal;
+                    run.Ready.TrySetResult(true);
+                    run.Dispatched.TrySetResult();
+                    if (!observing) Log("已启动团购小号脚本");
+                    return;
+                }
+                if (signal is "positioned:2" or "positioned:3" or "positioned:4" && run.State == "ready")
+                {
+                    run.State = signal;
+                    if (!observing) Log($"已核实 {signal[^1]}P 占位");
+                    return;
+                }
+                if (watch && signal.Split(':') is ["watch", var actual, var sample] &&
+                    run.State == "positioned:" + actual && int.TryParse(sample, out int number) &&
+                    number == run.Sample + 1 && number <= 90)
+                {
+                    Volatile.Write(ref run.Sample, number);
+                    return;
+                }
+                if (signal is "left:2" or "left:3" or "left:4" && run.State == "positioned:" + signal[^1])
+                {
+                    run.State = signal;
+                    if (!observing) Log("已确认回到单人世界");
+                    return;
+                }
+                throw new InvalidDataException();
+            }
+
+            async Task Execute()
+            {
+                try
+                {
+                    using var activity = CoopExecutorActivity.Observe(engine, ride.AccountId, ride.Seat, CoopExecutorActivity.Guest);
+                    observing = activity.Active;
+                    await engine.ExecuteAsync(ride.AccountId, GuestDispatch.V2, request, Signal, Authorized, run.Stop.Token)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    if (!run.Stop.IsCancellationRequested)
+                    {
+                        run.State = "failed";
+                        if (!observing)
+                            Log("占位中断", ExecutionDiagnostics.Reason(ExecutionDiagnostics.ErrorCode(error)));
+                    }
+                }
+                finally
+                {
+                    run.Ready.TrySetResult(false);
+                    run.Dispatched.TrySetResult();
+                    run.End.TrySetResult();
+                }
+            }
+            _ = Execute();
+            try
+            {
+                await run.Dispatched.Task.WaitAsync(ct).ConfigureAwait(false);
+                turn.Dispose(); // Do not block the next session through login and world selection.
+                return await run.Ready.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { await ReleaseGuestAsync(key.Ride, key.Seat).ConfigureAwait(false); throw; }
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            Log("准备失败，请检查本会话的轻量发车配置",
+                ExecutionDiagnostics.Reason(ExecutionDiagnostics.ErrorCode(error)));
+            return false;
+        }
+    }
+
+    private async Task<bool> ObserveGuestAsync(ICoopSeatObservation seat, CancellationToken ct)
+    {
+        if (!guests.TryGetValue((seat.RideId, seat.SeatId), out var guest)) return false;
+        string state = guest.State;
+        if (seat.HostInterrupted) await ReleaseGuestAsync(seat.RideId, seat.SeatId).ConfigureAwait(false);
+        else if (state is "positioned:2" or "positioned:3" or "positioned:4")
+        {
+            int position = state[^1] - '0';
+            // Keep the original in-game position even after another player leaves.
+            int sample = Volatile.Read(ref guest.Sample);
+            if (guest.Watch && Volatile.Read(ref guest.LastReported) != sample)
+            {
+                await seat.ReportAsync("guest-watch-" + sample, position, ct).ConfigureAwait(false);
+                Volatile.Write(ref guest.LastReported, sample);
+            }
+            if (guest.State == state)
+                await seat.ReportAsync("guest-holding", position, ct).ConfigureAwait(false);
+        }
+        else if (state is "left:2" or "left:3" or "left:4")
+            await seat.ReportAsync("guest-returned", state[^1] - '0', ct).ConfigureAwait(false);
+        return true;
+    }
+
+    private static bool SupportsLeave(IDesktopTaskModule engine) => SupportsCapability(engine, PotRoutes.LeaveHost);
+
+    private static bool SupportsCapability(IDesktopTaskModule engine, string operation) =>
+        engine is IServiceProvider services && services.GetService(typeof(Func<string, bool>)) is Func<string, bool> supports &&
+        supports(operation);
+
+    private async Task<bool> LeaveInterruptedGuestAsync(ICoopReleasedSeat seat, CancellationToken ct)
+    {
+        if (Presence is not { } access || !seat.IsCurrent || seat.IsMain) return true;
+        var local = access.AuthorizedSeats().FirstOrDefault(s => s.Selection.Seat == seat.SeatId);
+        if (local == null) return false;
+        var selection = local.Selection;
+        var ledger = access.Host.GameSeats;
+        var receipt = ledger.ReadDueGuestRelease(selection, seat.RideId);
+        if (receipt is not { Forced: true, HostInterrupted: true }) return true;
+        var ride = ledger.ReadPresenceRide(selection);
+        if (ride?.Ride != seat.RideId || ride.DispatchedAt == null || ride.HostUid == null ||
+            !launchSettings.IndependentGuest(ride.LocalAccountId)) return true;
+        if (Engine is not { } engine || !SupportsLeave(engine)) return false;
+        bool Current() => !stopping && !ct.IsCancellationRequested && seat.IsCurrent &&
+            ReferenceEquals(Engine, engine) && ledger.ReadPresenceRide(selection)?.Execution == ride.Execution &&
+            ledger.ReadDueGuestRelease(selection, seat.RideId)?.EventId == receipt.EventId;
+        try
+        {
+            using var activity = CoopExecutorActivity.Observe(engine, ride.LocalAccountId, seat.SeatId, CoopExecutorActivity.Guest);
+            await engine.ExecuteAsync(ride.LocalAccountId, PotRoutes.LeaveHost, ride.HostUid,
+                _ => { }, Current, ct).ConfigureAwait(false);
+            LogRelease(seat, "已确认离开原车，准备复排");
+            return Current();
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            LogRelease(seat, "未能确认退出原车，暂缓复排");
+            return false;
+        }
+    }
+
+    private async Task ReleaseGuestAsync(Guid ride, Guid seat)
+    {
+        if (!guests.TryGetValue((ride, seat), out var guest)) return;
+        try { await guest.Stop.CancelAsync().ConfigureAwait(false); }
+        catch (ObjectDisposedException) { return; }
+        await guest.End.Task.ConfigureAwait(false);
+        if (guests.TryRemove(new((ride, seat), guest))) guest.Stop.Dispose();
+    }
+
+    internal async Task StopGuestsAsync()
+    {
+        stopping = true;
+        await Task.WhenAll(guests.Keys.Select(k => ReleaseGuestAsync(k.Ride, k.Seat))).ConfigureAwait(false);
+    }
+}

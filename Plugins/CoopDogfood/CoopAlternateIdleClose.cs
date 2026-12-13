@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using SoulLink.CoopDogfood.Native;
@@ -11,67 +13,131 @@ using SoulLink.Views;
 
 namespace SoulLink.Plugins.CoopDogfood;
 
-internal sealed class CoopAlternateIdleClose(CoopLaunchSettings settings)
+internal sealed class CoopAlternateIdleClose(CoopLaunchSettings settings, CoopRoomSettingsApi api)
 {
-    private static readonly TimeSpan MaxSampleGap = TimeSpan.FromSeconds(12);
-    private sealed record Observation(BgiRuntimeStatus.Target Target, int Minutes, long? Revision, long IdleSince, long LastSample)
-    {
-        internal static Observation Record(Observation? previous, BgiRuntimeStatus.Target target, int minutes,
-            long? revision, long now, TimeProvider clock)
-        {
-            long since = previous != null && previous.Target == target && previous.Minutes == minutes &&
-                previous.Revision == revision && clock.GetElapsedTime(previous.LastSample, now) <= MaxSampleGap
-                ? previous.IdleSince : now;
-            return new(target, minutes, revision, since, now);
-        }
-    }
-    private readonly Dictionary<CoopSelection, Observation> _idle = new();
-
-    internal bool Needed => settings.HasIdleCloseSettings || _idle.Count != 0;
+    // Only throttle requests here. The room owns elapsed time and grants one close per waiting lease.
+    private readonly Dictionary<CoopSelection, (int Minutes, DateTimeOffset Next)> _checks = new();
+    internal bool Needed => settings.HasIdleCloseSettings || _checks.Count != 0;
 
     internal async Task CheckAsync(CoopPresenceAccess access, CancellationToken ct)
     {
-        var config = App.Config;
+        if (RemoteLink.CoopOwnerSession is not { } owner) { _checks.Clear(); return; }
         var visited = new HashSet<CoopSelection>();
-        foreach (var seat in access.ConfiguredSeats())
+        foreach (var seat in access.AuthorizedSeats())
         {
             ct.ThrowIfCancellationRequested();
             var selection = seat.Selection;
             if (selection.Role != LocalRole.Alternate || access.ReadRoleSettings(selection) is not { Main: false } role) continue;
-            int minutes = settings.IdleCloseMinutes(role.LocalAccountId);
-            if (minutes == 0) continue;
+            string id = role.LocalAccountId;
+            int minutes = settings.IdleCloseMinutes(id);
+            if (minutes == 0 || AccountStateCenter.Get(id) is not { HasSession: true } state ||
+                access.ReadRoleStatus(selection) is not
+                { Online.Online: CoopWriteOutcome.Confirmed, RideIsCurrent: false, Release: not { Closed: false } }) continue;
             visited.Add(selection);
-            string accountId = role.LocalAccountId;
-            bool Eligible() => !ct.IsCancellationRequested && ReferenceEquals(App.Config, config) &&
-                (!App.IsCoopClient || App.CoopClientAuthorized) && settings.IdleCloseMinutes(accountId) == minutes &&
-                access.HasUniqueSessionBinding(selection) && access.ReadRoleStatus(selection) is
-                { Settings.Main: false, Settings.LocalAccountId: var bound, RideIsCurrent: false, Release: not { Closed: false } } &&
-                bound == accountId;
+            var now = DateTimeOffset.UtcNow;
+            if (_checks.TryGetValue(selection, out var previous) && previous.Minutes == minutes && previous.Next > now) continue;
+            var slot = settings.Standby.For(id);
+            long generation = slot.Generation;
+            if (!slot.Idle(generation)) continue;
             try
             {
-                if (!Eligible() || ReadTarget(accountId) is not { } target)
-                {
-                    _idle.Remove(selection);
-                    continue;
-                }
-                var account = CoopRideLaunch.LocalAccounts().SingleOrDefault(candidate => candidate.Id == accountId);
-                if (account == null || !BgiSessionLaunch.TryExecutable(BgiPathResolver.GetPath(account.UserName), out var fullExe) ||
-                    !string.Equals(fullExe, target.ExePath, StringComparison.OrdinalIgnoreCase) ||
-                    FlowRunner.BindLocalSession(accountId, target.SessionId, config, Eligible, out var ownerSid) is not { } owns)
-                {
-                    _idle.Remove(selection);
-                    continue;
-                }
-                await ObserveAsync(selection, accountId, minutes, target, fullExe, ownerSid, owns, ct).ConfigureAwait(false);
+                var order = await api.StandbyAsync(owner, selection.Seat, minutes, null, ct).ConfigureAwait(false);
+                _checks[selection] = (minutes, now.AddSeconds(order.State == "wait" ? Math.Clamp(order.Retry, 5, 60) : 30));
+                if (order.State != "due") continue;
+                await CloseAsync(access, selection, owner, id, state.SessionId, minutes, slot, generation, order, ct).ConfigureAwait(false);
             }
-            catch (Exception ex) when (BgiProcessProbe.IsProcessReadError(ex) || ex is UnauthorizedAccessException or IOException)
+            catch (Exception ex) when (!ct.IsCancellationRequested && (BgiProcessProbe.IsProcessReadError(ex) ||
+                ex is UnauthorizedAccessException or IOException or HttpRequestException or JsonException or OperationCanceledException or InvalidOperationException))
             {
-                _idle.Remove(selection);
-                ApplicationLog.Write("app", $"feature=coop_alternate_idle_close account={accountId} error={ex.GetType().Name}");
+                _checks[selection] = (minutes, now.AddMinutes(2));
+                ApplicationLog.Write("app", $"feature=coop_alternate_idle_close account={id} phase=standby error={ex.GetType().Name}", $"session-{state.SessionId}");
             }
         }
-        foreach (var selection in _idle.Keys.Where(selection => !visited.Contains(selection)).ToArray())
-            _idle.Remove(selection);
+        foreach (var key in _checks.Keys.Where(k => !visited.Contains(k)).ToArray()) _checks.Remove(key);
+    }
+
+    private async Task CloseAsync(CoopPresenceAccess access, CoopSelection selection, object owner, string id, int session,
+        int minutes, StandbyInterlock.Slot slot, long generation, CoopRoomSettingsApi.StandbyOrder order, CancellationToken ct)
+    {
+        var config = App.Config;
+        bool Eligible() => !ct.IsCancellationRequested && ReferenceEquals(config, App.Config) && slot.Idle(generation) &&
+            ReferenceEquals(owner, RemoteLink.CoopOwnerSession) && (!App.IsCoopClient || App.CoopClientAuthorized) &&
+            settings.IdleCloseMinutes(id) == minutes && access.HasUniqueSessionBinding(selection) &&
+            access.Host.ReadVerifiedOnline(selection, order.Command)?.LeaseId == order.Lease &&
+            access.ReadRoleStatus(selection) is { Settings.Main: false, Settings.LocalAccountId: var bound,
+                RideIsCurrent: false, Release: not { Closed: false } } && bound == id &&
+            AccountStateCenter.IsSnapshotCurrent && AccountStateCenter.Get(id) is
+                { LocalRuntimeSource: true, LanLogSource: false, SessionId: var latest } && latest == session;
+
+        if (!Eligible() || FlowRunner.BindLocalSession(id, session, config, Eligible, out var ownerSid) is not { } owns) return;
+        using var game = OpenSessionGame(session, ownerSid);
+        var target = ReadTarget(id);
+        if (game == null && target == null) return;
+        if (target == null && BgiTaskPreparer.HasRunningProcess(session)) return;
+        var account = CoopRideLaunch.LocalAccounts().SingleOrDefault(candidate => candidate.Id == id);
+        if (account == null) return;
+        if (target != null && (settings.IndependentGuest(id) || target.SessionId != session ||
+            !BgiSessionLaunch.TryExecutable(BgiPathResolver.GetPath(account.UserName), out var exe) ||
+            !string.Equals(target.ExePath, exe, StringComparison.OrdinalIgnoreCase))) return;
+        using var process = target == null ? null : BgiProcessProbe.TryOpenLive(target.ProcessId);
+        bool SameProcess() => target != null && process != null && owns() && ReadTarget(id) == target &&
+            BgiProcessProbe.MatchesLiveSession(process, target.ProcessId, session, target.ProcessStartTicksUtc);
+        async Task<BgiRuntimeStatus.Snapshot?> ReadIdleAsync()
+        {
+            if (target == null || !SameProcess()) return null;
+            var evidence = await BgiRuntimeStatus.ReadAsync(target.ProcessId, session, target.ProcessStartTicksUtc, ct).ConfigureAwait(false);
+            return SameProcess() && evidence is { Running: false, TaskPaused: false, ExecutionStopRequested: not true } ? evidence : null;
+        }
+        var sample = await ReadIdleAsync().ConfigureAwait(false);
+        if (target != null && (sample == null || BrokerSecurity.InspectProcess(target.ProcessId) is not { Sid: var sid, SessionId: var sidSession } ||
+            sid != ownerSid || sidSession != session)) return;
+        if (!owns()) return;
+
+        // The network call never holds the launch gate. An intervening dispatch invalidates this generation.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(4));
+        var claim = await api.StandbyAsync(owner, selection.Seat, minutes, order.Lease, deadline.Token).ConfigureAwait(false);
+        if (claim.State != "close" || claim.Command != order.Command || deadline.IsCancellationRequested || !owns()) return;
+        using var closing = slot.TryClose(generation);
+        if (closing == null) return;
+        var gate = target == null ? null : CoopRideLaunch.InstallationGate(target.ExePath);
+        if (gate != null && !await gate.WaitAsync(0, ct).ConfigureAwait(false)) return;
+        try
+        {
+            if (target != null)
+            {
+                if (await ReadIdleAsync().ConfigureAwait(false) is not { } verified ||
+                    verified.ExecutionStateRevision != sample!.ExecutionStateRevision || deadline.IsCancellationRequested ||
+                    !await BgiTaskPreparer.CloseProcessesAsync(session, target.ExePath, ct,
+                        new DateTime(target.ProcessStartTicksUtc, DateTimeKind.Utc), SameProcess, target.ProcessId).ConfigureAwait(false)) return;
+            }
+            bool Safe() => !deadline.IsCancellationRequested && owns() && !BgiTaskPreparer.HasRunningProcess(session);
+            if (!Safe()) return;
+            // A pinned handle prevents PID reuse from turning a delayed close into a new-game close.
+            if (game != null && !game.HasExited)
+                await BgiTaskPreparer.CloseSessionGameAsync(session, () => Safe() && !game.HasExited, ct).ConfigureAwait(false);
+            bool closed = game == null || game.HasExited;
+            CoopModuleActivity.Write(id, selection.Seat, "小号待机空闲", closed ? "已关闭，继续候车" :
+                slot.Idle(generation) ? "未确认关闭" : "发车优先，结束待机处理", $"已候车 {minutes} 分钟", session);
+        }
+        finally { gate?.Release(); }
+    }
+
+    private static System.Diagnostics.Process? OpenSessionGame(int session, string ownerSid)
+    {
+        var games = System.Diagnostics.Process.GetProcessesByName("YuanShen");
+        System.Diagnostics.Process? selected = null;
+        try
+        {
+            var matches = games.Where(p => !p.HasExited && p.SessionId == session).Take(2).ToArray();
+            if (matches.Length != 1) return null;
+            var game = matches[0];
+            _ = game.SafeHandle;
+            if (game.HasExited || BrokerSecurity.InspectProcess(game.Id) is not { Sid: var sid, SessionId: var actual } ||
+                actual != session || sid != ownerSid) return null;
+            return selected = game;
+        }
+        finally { foreach (var game in games) if (!ReferenceEquals(game, selected)) game.Dispose(); }
     }
 
     private static BgiRuntimeStatus.Target? ReadTarget(string accountId)
@@ -83,52 +149,5 @@ internal sealed class CoopAlternateIdleClose(CoopLaunchSettings settings)
             BgiRuntimeStatus.ExecutionActivity(state) == BgiRuntimeStatus.Activity.Starting)
             return null;
         return target;
-    }
-
-    private async Task ObserveAsync(CoopSelection selection, string accountId, int minutes, BgiRuntimeStatus.Target target,
-        string fullExe, string ownerSid, Func<bool> owns, CancellationToken ct)
-    {
-        using var process = BgiProcessProbe.TryOpenLive(target.ProcessId);
-        bool ExactProcess() => process != null && BgiProcessProbe.MatchesLiveSession(process, target.ProcessId,
-            target.SessionId, target.ProcessStartTicksUtc);
-        bool Current() => owns() && ReadTarget(accountId) == target && ExactProcess();
-        async Task<BgiRuntimeStatus.Snapshot?> ReadIdleAsync()
-        {
-            if (!Current()) return null;
-            var evidence = await BgiRuntimeStatus.ReadAsync(target.ProcessId, target.SessionId, target.ProcessStartTicksUtc, ct)
-                .ConfigureAwait(false);
-            return Current() && evidence is { Running: false, TaskPaused: false, ExecutionStopRequested: not true } ? evidence : null;
-        }
-
-        if (!Current() || BrokerSecurity.InspectProcess(target.ProcessId) is not { Sid: var sid, SessionId: var session } ||
-            sid != ownerSid || session != target.SessionId || await ReadIdleAsync().ConfigureAwait(false) is not { } sample)
-        {
-            _idle.Remove(selection);
-            return;
-        }
-        var clock = TimeProvider.System;
-        var now = clock.GetTimestamp();
-        var previous = _idle.GetValueOrDefault(selection);
-        var observation = Observation.Record(previous, target, minutes, sample.ExecutionStateRevision, now, clock);
-        _idle[selection] = observation;
-        if (clock.GetElapsedTime(observation.IdleSince, now) < TimeSpan.FromMinutes(minutes)) return;
-
-        var gate = CoopRideLaunch.InstallationGate(fullExe);
-        if (!await gate.WaitAsync(0, ct).ConfigureAwait(false)) return;
-        try
-        {
-            _idle.Remove(selection);
-            if (await ReadIdleAsync().ConfigureAwait(false) is not { } verified ||
-                verified.ExecutionStateRevision != sample.ExecutionStateRevision) return;
-            bool bgiClosed = await BgiTaskPreparer.CloseProcessesAsync(target.SessionId, fullExe, ct,
-                new DateTime(target.ProcessStartTicksUtc, DateTimeKind.Utc), Current, target.ProcessId).ConfigureAwait(false);
-            bool NoReplacement() => owns() && !BgiTaskPreparer.HasRunningProcess(target.SessionId, fullExe);
-            bool gameClosed = bgiClosed && NoReplacement() &&
-                await BgiTaskPreparer.CloseSessionGameAsync(target.SessionId, NoReplacement, ct).ConfigureAwait(false);
-            CoopModuleActivity.Write(accountId, selection.Seat, "小号空闲关闭",
-                bgiClosed && gameClosed ? "已关闭 BetterGI 与原神" : "未确认全部关闭",
-                $"BetterGI 已空闲 {minutes} 分钟", target.SessionId);
-        }
-        finally { gate.Release(); }
     }
 }

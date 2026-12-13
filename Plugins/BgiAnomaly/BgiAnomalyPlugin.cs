@@ -2,37 +2,29 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using SoulLink.Services;
+using SoulLink.CoopSeat;
 
 namespace SoulLink.Plugins.BgiAnomaly;
 
-public sealed class BgiAnomalyPlugin : ISoulLinkDesktopPlugin
+public sealed class BgiAnomalyPlugin : ISoulLinkDesktopPlugin, IDesktopModuleUpdateGuard, IServiceProvider
 {
     internal const int MaxRules = 16;
     internal const int MaxActions = 16;
     private readonly Lock _gate = new();
     private readonly AnomalyStore _store = new(Path.Combine(AppIdentity.DataDir, "bgi-anomaly"));
-    private readonly Dictionary<string, Detection> _detections = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _triggered = new(StringComparer.Ordinal);
     private AnomalyConfig _config = new();
     private CancellationTokenSource? _lifetime;
-    private IDisposable? _tick;
+    private IServiceProvider? _engine;
+    private IDisposable? _link;
+    public object? GetService(Type type) => type == typeof(Func<byte[], CancellationToken, Task<string>>)
+        ? (Func<byte[], CancellationToken, Task<string>>)AnalyzeAsync : null;
     private FileStream? _lease;
     private Task _work = Task.CompletedTask;
-    private Task<Trial>? _trial;
-    private long _nextScan;
     private bool _stopping;
     private bool _suspended;
     private string? _startError;
     private string _status = "";
-
-    private sealed class Detection
-    {
-        internal (int Session, long Logon) Identity;
-        internal AnomalyTemplate? Template;
-        internal AnomalyMatch? Previous;
-        internal long PreviousAt;
-        internal bool Latched;
-        internal long Triggered;
-    }
 
     internal sealed record Trial(AnomalyMatch? Match, int Width, int Height);
 
@@ -50,7 +42,6 @@ public sealed class BgiAnomalyPlugin : ISoulLinkDesktopPlugin
             _stopping = false;
             _suspended = false;
             _startError = null;
-            _nextScan = 0;
             _lifetime = CancellationTokenSource.CreateLinkedTokenSource(ModuleMessaging.AccountLifetime);
             try
             {
@@ -58,11 +49,13 @@ public sealed class BgiAnomalyPlugin : ISoulLinkDesktopPlugin
                 var config = _store.Read();
                 Validate(config);
                 Volatile.Write(ref _config, config);
-                _status = config.Enabled ? "等待检查所选会话。" : "自动识别已关闭。";
-                _tick = TickHub.RegisterBackground(Id, 1, Tick);
+                _status = "按需识别，空闲时不检查会话。";
+                DesktopPlugins.Changed += BindEngine;
+                BindEngine();
             }
             catch (Exception ex)
             {
+                DesktopPlugins.Changed -= BindEngine;
                 _lease?.Dispose();
                 _lease = null;
                 _startError = "无法加载异常识别规则，或另一 SoulLink 实例正在使用这份配置。";
@@ -80,9 +73,11 @@ public sealed class BgiAnomalyPlugin : ISoulLinkDesktopPlugin
             lifetime = _lifetime;
             if (lifetime == null) return;
             _stopping = true;
-            _tick?.Dispose();
-            _tick = null;
-            pending = Task.WhenAll(_work, _trial ?? Task.CompletedTask);
+            DesktopPlugins.Changed -= BindEngine;
+            _link?.Dispose();
+            _link = null;
+            _engine = null;
+            pending = _work;
         }
         await lifetime.CancelAsync().ConfigureAwait(false);
         try { await pending.ConfigureAwait(false); }
@@ -95,8 +90,7 @@ public sealed class BgiAnomalyPlugin : ISoulLinkDesktopPlugin
                 _lifetime = null;
                 _lease?.Dispose();
                 _lease = null;
-                _detections.Clear();
-                _trial = null;
+                _triggered.Clear();
                 StatusChanged = null;
                 lifetime.Dispose();
             }
@@ -109,7 +103,7 @@ public sealed class BgiAnomalyPlugin : ISoulLinkDesktopPlugin
     {
         lock (_gate)
         {
-            if (!_work.IsCompleted || _trial is { IsCompleted: false }) return false;
+            if (!_work.IsCompleted) return false;
             _suspended = true;
             return true;
         }
@@ -141,6 +135,7 @@ public sealed class BgiAnomalyPlugin : ISoulLinkDesktopPlugin
                     Rules = config.Rules.Select(rule => rule.Id == ruleId ? rule with { TemplateFile = rule.Id } : rule).ToArray()
                 };
             }
+            config = config with { Enabled = false };
             Validate(config);
             if (imported != null)
             {
@@ -156,13 +151,13 @@ public sealed class BgiAnomalyPlugin : ISoulLinkDesktopPlugin
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
-        Report(config.Enabled ? "设置已保存，等待自动检查。" : "设置已保存，自动识别已关闭。");
+        Report("设置已保存，等待调用。");
     }
 
     internal Task<Trial> TestAsync(AnomalyRule rule, byte[]? imported)
     {
         ValidateRule(rule, requireTemplate: imported == null);
-        return RunTrial(async token =>
+        return RunOnce(async token =>
         {
             var template = Prepare(imported ?? _store.ReadTemplate(rule.TemplateFile), token);
             var session = ModuleMessaging.OpenAnomalySession(rule.AccountId, rule.TargetBinding);
@@ -172,111 +167,101 @@ public sealed class BgiAnomalyPlugin : ISoulLinkDesktopPlugin
         });
     }
 
-    internal Task<Trial> TestImageAsync(byte[] template, byte[] image, double threshold) => RunTrial(token =>
+    internal Task<Trial> TestImageAsync(byte[] template, byte[] image, double threshold) => RunOnce(token =>
         Task.FromResult(MatchForTrial(AnomalyStore.Pixels(AnomalyStore.Decode(image)), Prepare(template, token), threshold, token)));
 
     private static Trial MatchForTrial(AnomalyImage image, AnomalyTemplate template, double threshold, CancellationToken token) =>
         new(AnomalyTemplateMatcher.Find(image, template, threshold, token), image.Width, image.Height);
 
-    private Task<Trial> RunTrial(Func<CancellationToken, Task<Trial>> run)
+    internal Task<string> AnalyzeAsync(byte[] image, CancellationToken ct = default) =>
+        RunOnce(token => Task.FromResult(ScreenInfo.Advice(ScreenAnalysis.Analyze(image, token))), ct);
+
+    private Task<T> RunOnce<T>(Func<CancellationToken, Task<T>> run, CancellationToken ct = default)
     {
         lock (_gate)
         {
             if (_stopping || _suspended || _lease == null || _lifetime is not { IsCancellationRequested: false } lifetime)
                 throw new InvalidOperationException("模块尚未就绪。");
-            if (!_work.IsCompleted || _trial is { IsCompleted: false })
-                throw new InvalidOperationException("正在检查会话，请稍后重试。");
-            var token = lifetime.Token;
-            return _trial = Task.Run(() => run(token), token);
+            if (!_work.IsCompleted) throw new InvalidOperationException("正在处理上一项请求。");
+            var task = Task.Run(async () =>
+            {
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, ct);
+                linked.Token.ThrowIfCancellationRequested();
+                return await run(linked.Token).ConfigureAwait(false);
+            });
+            _work = task;
+            return task;
         }
     }
 
-    private void Tick()
+    // Only the saved rule explicitly selected by the user can send input.
+    internal Task<string> HandleOnceAsync(string id) => RunOnce(async token =>
+    {
+        var config = Config;
+        var rule = config.Rules.SingleOrDefault(r => r.Id == id && r.Enabled)
+            ?? throw new InvalidOperationException("请先保存并启用这条规则。");
+        bool Armed() => !token.IsCancellationRequested && ReferenceEquals(Config, config);
+        var session = ModuleMessaging.OpenAnomalySession(rule.AccountId, rule.TargetBinding);
+        var template = Prepare(_store.ReadTemplate(rule.TemplateFile), token);
+        var first = await session.CaptureAsync(Armed, token).ConfigureAwait(false);
+        if (AnomalyTemplateMatcher.Find(FramePixels(first), template, rule.Threshold, token) is not { } previous)
+            return "当前画面未命中该规则，未执行动作。";
+        if (rule.Actions.Count == 0) return $"已识别「{rule.Name}」，未配置动作。";
+        if (_triggered.TryGetValue(id, out long at) && Stopwatch.GetElapsedTime(at).TotalSeconds < rule.CooldownSeconds)
+            return "规则尚在冷却期，未执行动作。";
+        await Task.Delay(350, token).ConfigureAwait(false);
+        var second = await session.CaptureAsync(Armed, token).ConfigureAwait(false);
+        long capturedAt = Stopwatch.GetTimestamp();
+        if (first.Width != second.Width || first.Height != second.Height ||
+            AnomalyTemplateMatcher.Find(FramePixels(second), template, rule.Threshold, token) is not { } match ||
+            Math.Abs(match.CenterX - previous.CenterX) > 8 || Math.Abs(match.CenterY - previous.CenterY) > 8 ||
+            Stopwatch.GetElapsedTime(capturedAt).TotalSeconds > 3 || !Armed())
+            return "连续两帧未稳定命中，未执行动作。";
+        _triggered[id] = Stopwatch.GetTimestamp();
+        await ExecuteAsync(session, rule, match, second, Armed, token).ConfigureAwait(false);
+        await Task.Delay(450, token).ConfigureAwait(false);
+        var after = await session.CaptureAsync(Armed, token).ConfigureAwait(false);
+        bool cleared = AnomalyTemplateMatcher.Find(FramePixels(after), template, rule.Threshold, token) == null;
+        ApplicationLog.Write(Id, $"规则 {id} 单次执行完成 · 模板消失={cleared}", rule.AccountId);
+        return cleared ? "已执行一次，复核时异常模板已消失。" : "异常模板仍可见，已停止，请手动检查。";
+    });
+
+    // The engine publishes a registration point, not a polling loop. Only a persistent unknown screen may supply one in-memory frame.
+    private void BindEngine()
     {
         lock (_gate)
         {
-            var config = Config;
-            if (!config.Enabled || _stopping || _suspended || _lease == null || !_work.IsCompleted || _trial is { IsCompleted: false }
-                || _lifetime is not { IsCancellationRequested: false } lifetime || Stopwatch.GetTimestamp() < _nextScan)
-                return;
-            var token = lifetime.Token;
-            _nextScan = Stopwatch.GetTimestamp() + config.IntervalSeconds * Stopwatch.Frequency;
-            _work = Task.Run(() => PollAsync(config, token), token);
+            if (_stopping || _lease == null) return;
+            var engine = DesktopPlugins.GetActive("game-automation") as IServiceProvider;
+            if (ReferenceEquals(engine, _engine)) return;
+            _link?.Dispose();
+            _link = null;
+            _engine = engine;
+            if (engine?.GetService(typeof(Func<string, Func<string, byte[]?, CancellationToken, Task<string>>, IDisposable>)) is
+                Func<string, Func<string, byte[]?, CancellationToken, Task<string>>, IDisposable> register)
+                _link = register("screen-advice-v1", Advise);
         }
     }
 
-    private AnomalyConfig? _lastScanConfig;
-
-    private async Task PollAsync(AnomalyConfig config, CancellationToken token)
+    private Task<string> Advise(string code, byte[]? bgr, CancellationToken ct)
     {
-        bool Armed() => !token.IsCancellationRequested && ReferenceEquals(Config, config);
-        if (!ReferenceEquals(_lastScanConfig, config))
-        {
-            _lastScanConfig = config;
-            _detections.Clear();
-        }
-        foreach (var group in config.Rules.Where(rule => rule.Enabled).GroupBy(rule => (rule.AccountId, rule.TargetBinding)))
-        {
-            if (!Armed()) return;
-            try
+        if (!Enum.TryParse<GameScreen>(code, out var screen) || !Enum.IsDefined(screen) || screen.ToString() != code)
+            return Task.FromResult("manual");
+        if (screen == GameScreen.Unknown && bgr is { Length: 1920 * 1080 * 3 })
+            return RunOnce(token =>
             {
-                var session = ModuleMessaging.OpenAnomalySession(group.Key.AccountId, group.Key.TargetBinding);
-                var frame = await session.CaptureAsync(Armed, token).ConfigureAwait(false);
-                long capturedAt = Stopwatch.GetTimestamp();
-                var image = FramePixels(frame);
-                foreach (var rule in group)
-                {
-                    if (!Armed()) return;
-                    if (!_detections.TryGetValue(rule.Id, out var state)) _detections[rule.Id] = state = new();
-                    if (state.Identity != session.Identity)
-                    {
-                        state.Identity = session.Identity;
-                        state.Previous = null;
-                        state.Latched = false;
-                        state.Triggered = 0;
-                    }
-                    var template = state.Template ??= Prepare(_store.ReadTemplate(rule.TemplateFile), token);
-                    var match = AnomalyTemplateMatcher.Find(image, template, rule.Threshold, token);
-                    var previous = state.Previous;
-                    long previousAt = state.PreviousAt;
-                    state.Previous = match;
-                    state.PreviousAt = capturedAt;
-                    if (match == null)
-                    {
-                        state.Latched = false;
-                        continue;
-                    }
-                    if (previous == null || state.Latched ||
-                        Stopwatch.GetElapsedTime(previousAt, capturedAt).TotalSeconds > config.IntervalSeconds + 10 ||
-                        Math.Abs(match.Value.CenterX - previous.Value.CenterX) > 8 ||
-                        Math.Abs(match.Value.CenterY - previous.Value.CenterY) > 8 ||
-                        (state.Triggered != 0 && Stopwatch.GetElapsedTime(state.Triggered).TotalSeconds < rule.CooldownSeconds))
-                        continue;
-                    if (!Armed() || Stopwatch.GetElapsedTime(capturedAt).TotalSeconds > 3) break;
-                    state.Latched = true;
-                    state.Triggered = Stopwatch.GetTimestamp();
-                    if (rule.Actions.Count > 0)
-                    {
-                        foreach (var other in group)
-                            if (other.Id != rule.Id && _detections.TryGetValue(other.Id, out var otherState))
-                                otherState.Previous = null;
-                        await ExecuteAsync(session, rule, match.Value, frame, Armed, token).ConfigureAwait(false);
-                    }
-                    Report(rule.Actions.Count == 0 ? $"{rule.Name} · 已命中 · {match.Value.Score:P0}"
-                        : $"{rule.Name} · 已命中并执行 {rule.Actions.Count} 项动作 · {match.Value.Score:P0}");
-                    ApplicationLog.Write(Id, $"规则 {rule.Id} 已执行 {rule.Actions.Count} 项动作", rule.AccountId);
-                    break;
-                }
-            }
-            catch (Exception ex)
-            {
-                foreach (var rule in group)
-                    if (_detections.TryGetValue(rule.Id, out var state)) state.Previous = null;
-                if (!Armed()) return;
-                Report(ex.Message);
-                if (ex is not (InvalidOperationException or OperationCanceledException))
-                    ApplicationLog.Write(Id, "检查失败 · " + ex.GetType().Name, group.Key.AccountId);
-            }
+                var image = System.Windows.Media.Imaging.BitmapSource.Create(1920, 1080, 96, 96,
+                    System.Windows.Media.PixelFormats.Bgr24, null, bgr, 1920 * 3);
+                var found = ScreenAnalysis.Analyze(image, token);
+                Report("轻量执行器 · " + ScreenInfo.Advice(found));
+                // Never grant new input based on an ambiguous frame.
+                return Task.FromResult(found == GameScreen.Unknown ? "wait" : "manual");
+            }, ct);
+        lock (_gate)
+        {
+            if (_stopping || _suspended || _lease == null) return Task.FromResult("offline");
+            Report("轻量执行器 · " + ScreenInfo.Advice(screen));
+            return Task.FromResult(ScreenInfo.Plan(screen));
         }
     }
 

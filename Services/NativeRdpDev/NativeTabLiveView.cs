@@ -21,6 +21,11 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     {
         TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 8, 12, 8)
     };
+    private readonly Button _passwordLogin = new()
+    {
+        Content = "普通登录…", HorizontalAlignment = HorizontalAlignment.Left,
+        Margin = new Thickness(12, 0, 12, 8), Visibility = Visibility.Collapsed
+    };
     private readonly NativeConnectionBar _connectionBar = new();
     private readonly ContentControl _view = new()
     {
@@ -37,6 +42,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     private readonly Canvas _inputProtectionLayer=new(){IsHitTestVisible=false};
     private Rect _inputProtectionBounds=Rect.Empty;
     private readonly NativeTabLifecycle _lifecycle;
+    private readonly bool _localDelivery;
     private readonly IDisposable _statusTick;
     private Window? _presentationWindow;
     private bool? _presentingLocally;
@@ -84,6 +90,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
 #endif
     private NativeAuthorizationResult? _prepareFailure;
     private bool _closed, _restarting;
+    private (long Generation, long Until) _refreshRequested;
 
     internal NativeTabLiveView(IVerifiedNativeTabPresentation provider, NativeTabFence fence, SoulLinkNativeTarget exact,
         Func<bool> current, Func<bool> automatic, NativeTabIntent intent,
@@ -95,6 +102,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         Func<SoulLinkNativeTarget, RdpSessionOperation.Session?, RdpReconnectSession.Stage, RdpReconnectSession.Review>? inspectWindowsReconnect=null)
     {
         _current = current;
+        _localDelivery = exact.LocalDelivery;
         _prepareManual = prepareManual;
         _presentationChanged = presentationChanged;
         _pictureChanged=pictureChanged;
@@ -110,10 +118,14 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         _status.SetResourceReference(StyleProperty, "Caption");
         System.Windows.Automation.AutomationProperties.SetLiveSetting(_status,System.Windows.Automation.AutomationLiveSetting.Polite);
         SetDock(_status, Dock.Top);
+        _passwordLogin.SetResourceReference(StyleProperty, "DesktopButton");
+        _passwordLogin.Click += OnPasswordLoginClick;
+        SetDock(_passwordLogin, Dock.Top);
         SetDock(_connectionBar, Dock.Top);
         Panel.SetZIndex(_connectionBar, 1);
         Background=Brushes.Transparent;
         Children.Add(_status);
+        Children.Add(_passwordLogin);
         Children.Add(_connectionBar);
         // Reserve space for the stroke outside the picture, including for a
         // child HWND. Visibility of the overlay never resizes the picture.
@@ -223,7 +235,8 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     internal Button TileMaskButton => _connectionBar.MaskButton;
     internal Button ConnectionTakeoverButton => _connectionBar.TakeoverButton;
     internal bool ConnectionTakeoverRequestsRelease => _connectionBar.TakeoverRequestsRelease;
-    internal bool IsPointerOverConnectionCommands => _connectionBar.Commands.IsMouseOver || ConnectionTakeoverButton.IsMouseOver;
+    internal bool IsPointerOverConnectionCommands => _connectionBar.Commands.IsMouseOver ||
+        ConnectionTakeoverButton.IsMouseOver || _passwordLogin.IsMouseOver;
     internal NativeTabLogoffCommand.Owner? ReadNativeLogoffOwner()=>ReadPictureStatus().Ready?GetLogoffOwner():null;
     internal NativeTabLogoffCommand.Owner? ReadRemoteMaskOwner()=>ReadNativeLogoffOwner();
     private NativeTabLogoffCommand.Owner? GetLogoffOwner()=>
@@ -332,19 +345,43 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     internal async Task ReconnectAsync()
     {
         if (_closed || _restarting || !_current()) return;
+        if (_localDelivery && _lifecycle.ReadPictureStatus() is { Ready: true } picture)
+        {
+            _refreshRequested = (picture.Status.Generation, Environment.TickCount64 + 3000);
+            SetPresentation(DevGraphicsMode.Normal);
+            UpdateStatus();
+            return;
+        }
+        await RestartAsync(NativeTabIntent.Reconnect);
+    }
+
+    private async void OnPasswordLoginClick(object sender, RoutedEventArgs e)
+    {
+        var state = _lifecycle.ReadStatus();
+        if (!_localDelivery || _closed || _restarting || !_current() || state.ExistingLogin is not { } login) return;
+        if (!Dialogs.ConfirmAction($"Windows 会话 {login.Id} 仍存在。普通登录可能创建另一个桌面，或打断其他客户端正在查看的同一桌面。若无法确认返回会话 {login.Id}，SoulLink 会关闭本次连接。",
+            "尝试普通登录", "尝试登录")) return;
+        if (_closed || _restarting || !_current() || _lifecycle.ReadStatus() != state) return;
+        await RestartAsync(NativeTabIntent.PasswordLogin, login);
+    }
+
+    private async Task RestartAsync(NativeTabIntent intent, RdpSessionOperation.Session? passwordLogin = null)
+    {
         _restarting = true;
+        UpdateStatus();
         try
         {
 #if NATIVE_A3_RETAINED_GPU
-            (_view.Content as NativeGpuTabViewport)?.HideForDrain();
+            if (!_localDelivery) (_view.Content as NativeGpuTabViewport)?.HideForDrain();
 #endif
-            // A lower layer that hasn't released its original stream must not race a new dial.
-            if (await _lifecycle.StopAsync(TimeSpan.FromSeconds(3)) && !_closed && _current())
+            // Local recovery never interrupts an attempt that may already own the original desktop.
+            if ((_localDelivery || await _lifecycle.StopAsync(TimeSpan.FromSeconds(3))) && !_closed && _current())
             {
                 _prepareFailure=null;
-                if(_prepareManual!=null && await _prepareManual() is {} result && result!=NativeAuthorizationResult.Ready)
+                if((!_localDelivery || intent == NativeTabIntent.PasswordLogin) && _prepareManual!=null &&
+                    await _prepareManual() is {} result && result!=NativeAuthorizationResult.Ready)
                 { _prepareFailure=result; return; }
-                if(!_closed && _current())_lifecycle.TryStart(NativeTabIntent.Manual);
+                if(!_closed && _current())_lifecycle.TryStart(intent, passwordLogin);
             }
         }
         finally { _restarting = false; UpdateStatus(); }
@@ -457,7 +494,12 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         bool wakeTimedOut = ready && overviewState == "restore-timeout";
         bool wakeRecovering = ready && overviewState == "recovering-picture";
         bool showDetails = ready && !waitingForFirst && _showConnectionInfo?.Invoke() != false;
-        _status.Visibility = !ready || waitingForFirst || wakeTimedOut || wakeRecovering ? Visibility.Visible : Visibility.Collapsed;
+        bool requestedRefresh = ready && _refreshRequested.Generation == s.Generation &&
+            _refreshRequested.Until > Environment.TickCount64;
+        _status.Visibility = !ready || waitingForFirst || wakeTimedOut || wakeRecovering || requestedRefresh
+            ? Visibility.Visible : Visibility.Collapsed;
+        _passwordLogin.Visibility = _localDelivery && !ready && !_restarting && s.ExistingLogin != null
+            ? Visibility.Visible : Visibility.Collapsed;
         _connectionBar.Visibility = showDetails ? Visibility.Visible : Visibility.Collapsed;
         AdvanceWakeTakeover(presentation);
         if (LocalPresentationAvailable())
@@ -490,7 +532,8 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         }
         if (wakeTimedOut)
         {
-            _status.Text = "尚未收到恢复后的新画面，可重连当前画面。";
+            _status.Text = _localDelivery ? "尚未收到新画面，原连接仍在。可点「重连画面」恢复正常显示模式。"
+                : "尚未收到恢复后的新画面，可重连当前画面。";
             return;
         }
         if (wakeRecovering)
@@ -498,7 +541,11 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
             _status.Text = "正在自动恢复画面，核对并释放原连接后重连…";
             return;
         }
-        if (ready) return;
+        if (ready)
+        {
+            if (requestedRefresh) _status.Text = "正在使用原连接，已请求正常显示模式。";
+            return;
+        }
 
         string detail = _prepareFailure switch
         {
@@ -545,13 +592,24 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         bool expected = evidence.NamedLoginObserved && !evidence.Faulted && ExpectsGpuPicture(gpu, now);
         if (_pictureRecovery.Observe(status, evidence.PresentationStamp, evidence.PresentedStamp, evidence.PresentedSequence,
             expected, output == DevNativeOutputState.SuppressWritten, output == DevNativeOutputState.ResumeWritten, now))
-            _lifecycle.RequestWakeRecovery(status.Generation, status.Attempt, () => Dispatcher.Invoke(() =>
+        {
+            if (_localDelivery)
+            {
+                _ = Dispatcher.InvokeAsync(() =>
+                {
+                    var (current, ready) = ReadPictureStatus();
+                    if (ready && current.Generation == status.Generation && current.Attempt == status.Attempt &&
+                        ReferenceEquals(_view.Content, gpu)) SetPresentation(DevGraphicsMode.Normal);
+                }, DispatcherPriority.Background);
+            }
+            else _lifecycle.RequestWakeRecovery(status.Generation, status.Attempt, () => Dispatcher.Invoke(() =>
             {
                 var latest = gpu.ReadPictureHealth();
                 return _current() && ExpectsGpuPicture(gpu, Environment.TickCount64) && !latest.Faulted &&
                     latest.PresentationStamp == evidence.PresentationStamp &&
                     (latest.PresentedStamp != evidence.PresentationStamp || latest.PresentedSequence <= evidence.PresentedSequence);
             }, DispatcherPriority.Send, System.Threading.CancellationToken.None, TimeSpan.FromSeconds(2)));
+        }
         if (_pictureRecovery.IsWaiting(status, evidence.PresentationStamp)) return "restoring";
         if (!_pictureRecovery.TimedOut(status, evidence.PresentationStamp)) return null;
         return _lifecycle.WakeRecoveryPending(status.Generation, status.Attempt) ? "recovering-picture" : "restore-timeout";
@@ -677,7 +735,8 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
                 key == Key.Tab && Keyboard.Modifiers.HasFlag(ModifierKeys.Alt)) return;
         }
         if (input is MouseEventArgs ? IsPointerOverConnectionCommands :
-            _connectionBar.Commands.IsKeyboardFocusWithin || ConnectionTakeoverButton.IsKeyboardFocusWithin) return;
+            _connectionBar.Commands.IsKeyboardFocusWithin || ConnectionTakeoverButton.IsKeyboardFocusWithin ||
+            _passwordLogin.IsKeyboardFocusWithin) return;
         if(_presentationReported?.Requested!=DevGraphicsMode.Auto || !_view.IsVisible || !_view.IsEnabled)return;
         if(NeedsAutoWake(ReadPresentation()) || _remoteMaskInputOwner!=null)
         {
@@ -1021,6 +1080,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     {
         if (_closed) return;
         _closed = true;
+        _passwordLogin.Click -= OnPasswordLoginClick;
         _statusTick.Dispose();
         try
         {

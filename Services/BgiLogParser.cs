@@ -388,6 +388,29 @@ namespace SoulLink.Services
             @"(?<!JS 通知关闭，消息被拦截:\s*)(?:狗粮路线获取摩拉\s*[:：]\s*(?<v1>\d+)|[\u4e00-\u9fa5]{1,6}获得(?<v2>\d+)摩拉(?!鼬))",
             RegexOptions.Compiled);
 
+        internal readonly record struct DogfoodGain(int Position, long? Exp, long? Mora, bool Settled);
+
+        private static readonly Regex DogfoodGainPattern = new(
+            """
+            分解可获得经验\s*[:：]\s*(?<estimate>\d+)|狗粮路线获取狗粮经验\s*[:：]\s*(?<exp>\d+)|狗粮路线获取摩拉\s*[:：]\s*(?<mora>\d+)|收益\s*[:：]\s*经验\s*(?<exp>[^\s，,]+)\s*[，,]\s*摩拉\s*[:：]?\s*(?<mora>\d+|\S+)
+            """, RegexOptions.Compiled);
+
+        internal static IEnumerable<DogfoodGain> ReadDogfoodGains(string line)
+        {
+            if (!line.Contains("经验", StringComparison.Ordinal) && !line.Contains("摩拉", StringComparison.Ordinal))
+                yield break;
+            for (var match = DogfoodGainPattern.Match(line); match.Success; match = match.NextMatch())
+            {
+                var estimate = match.Groups["estimate"];
+                long? exp = Amount(estimate.Success ? estimate : match.Groups["exp"]);
+                long? mora = Amount(match.Groups["mora"]);
+                if (exp.HasValue || mora.HasValue) yield return new(match.Index, exp, mora, !estimate.Success);
+            }
+
+            static long? Amount(Group value) => long.TryParse(value.ValueSpan, NumberStyles.None,
+                CultureInfo.InvariantCulture, out var amount) ? amount : null;
+        }
+
         internal static readonly Regex RouteLoopEnter = new(
             @"进入路线循环\s*[,，]?\s*count\s*=\s*(?<c>\d+)\s*[,，]?\s*route\s*=\s*""(?<name>[^""]+)""",
             RegexOptions.Compiled);

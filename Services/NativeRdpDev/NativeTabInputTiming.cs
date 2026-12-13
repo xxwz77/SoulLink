@@ -24,6 +24,13 @@ internal sealed class NativeTabInputTiming(Guid attempt,TimeProvider clock,Actio
         if(!accepted)_sendUnconfirmed++;
     }
 
+    internal void RecordGpuPoll(TimeSpan elapsed,DevSustainReply result)
+    {
+        _read.Add(elapsed);
+        if(result.Stop is 2 or 3)_readWaiting++;
+        else if(result.Stop!=1)_readNotCompleted++;
+    }
+
     internal async ValueTask<EndurancePoll> ReadFrameAsync(IDevEnduranceSession session,EndurancePresentation plan,
         CancellationToken token)
     {

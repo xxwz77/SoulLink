@@ -9,6 +9,7 @@ internal sealed partial class A3PinnedNativeBundle
     internal const string A3InputWakeHash="B907C09B5F57E9E8E594F7A3814510921B4166B2CC248E05717197E750F3170C";
     private const string WakeCreate="sl_native_input_wake_create_v1";
     private const string WakeSignal="sl_native_input_wake_signal_v1";
+    private const string WakeBind="sl_native_input_wake_bind_v1";
     private const string WakeRelease="sl_native_input_wake_release_v1";
     private const string WakePoll="sl_native_active_output_poll_with_wake_v1";
 
@@ -28,6 +29,19 @@ internal sealed partial class A3PinnedNativeBundle
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate uint PollNativeWake(nint session,out DevNativeOutputReply reply,nint frame,nuint bytes,
         ulong after,uint wait,uint intent,ulong token);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate ulong BindSessionWake(nint session);
+
+    // Called on the owning worker before its first poll. The DLL drops this
+    // registration with the reader. Only the opaque signal id crosses threads.
+    internal Action? BindSessionInputWake(nint session)
+    {
+        if(session==0 || !Has(WakeBind) || !Has(WakeSignal))return null;
+        var signal=Get<ManageWake>(WakeSignal);
+        ulong id=Get<BindSessionWake>(WakeBind)(session);
+        return id==0 ? null : () => signal(id);
+    }
 
     private NativeInputWake? TryCreateInputWake()
     {

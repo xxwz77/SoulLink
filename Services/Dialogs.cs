@@ -44,12 +44,19 @@ namespace SoulLink.Services
         }
 
         public static bool Confirm(string message, string title = "SoulLink", bool danger = false)
+            => ConfirmCore(message, title, danger, null);
+
+        internal static bool ConfirmAction(string message, string title, string action)
+            => ConfirmCore(message, title, false, action);
+
+        private static bool ConfirmCore(string message, string title, bool danger, string? action)
         {
             var dialog = new AppDialog(title, message, true, danger)
             {
                 Owner = Application.Current?.Windows.OfType<Window>().FirstOrDefault(w => w.IsActive)
                         ?? Application.Current?.MainWindow
             };
+            if (action != null) dialog.SetConfirmationAction(action);
             return dialog.ShowDialog() == true;
         }
 

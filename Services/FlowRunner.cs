@@ -803,6 +803,16 @@ namespace SoulLink.Services
             bool Allowed() => !ct.IsCancellationRequested && cfg.Automations.Contains(flow) && flow.Nodes.Contains(n)
                 && (manual || flow.Enabled && !flow.Paused);
             if (!Allowed()) return new FlowActionResult { Ok = false, Message = "流程已停用或更改，动作已取消。" };
+            if (n.Type == FlowNodeType.ActModuleAction)
+            {
+                if (!bringToForeground)
+                    return new FlowActionResult { Message = "请从电脑端或自动化调度执行桌面模块动作。" };
+                var target = FlowActionBinding.ResolveTarget(n, flow.AccountId, cfg, out string error);
+                if (target == null) return new FlowActionResult { Message = error };
+                bool Authorized() => Allowed() && ReferenceEquals(App.Config, cfg) &&
+                    ReferenceEquals(FlowActionBinding.ResolveTarget(n, flow.AccountId, cfg, out _), target);
+                return await FlowModuleActions.RunAsync(n, target.Id, Authorized, ct).ConfigureAwait(false);
+            }
             bool runsShortcut = n.Type == FlowNodeType.ActRunAction;
             string account = runsShortcut ? flow.AccountId : TargetAccountId(n, flow.AccountId, cfg);
             int targetSid = runsShortcut ? sid : TargetSessionId(n, flow.AccountId, sid, cfg);

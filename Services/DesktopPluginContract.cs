@@ -15,8 +15,35 @@ public interface ISoulLinkDesktopPlugin
     void SetLobbyViewActive(FrameworkElement view, bool active);
 }
 
+/// <summary>为联机大厅提供附加页签。切换时复用模块视图，空键表示模块默认页。</summary>
+public interface IDesktopLobbyTabs : ISoulLinkDesktopPlugin
+{
+    System.Collections.Generic.IReadOnlyDictionary<string, string> LobbyTabs { get; }
+    void SelectLobbyTab(FrameworkElement view, string? key);
+}
+
 /// <summary>启用时将模块的主视图加入桌面侧栏。</summary>
 public interface IDesktopSidebarModule : ISoulLinkDesktopPlugin { }
+
+/// <summary>签名模块仅能启动自己发布包内的工作进程。管道与登录身份由宿主核验。</summary>
+public interface IDesktopWorkerModule : ISoulLinkDesktopPlugin
+{
+    void BindWorker(IDesktopSessionWorker worker);
+}
+
+public interface IDesktopSessionWorker
+{
+    bool ExperimentalEnabled { get; }
+    Task RunAsync(string accountId, Func<bool> authorized,
+        Func<System.IO.Stream, CancellationToken, Task> communicate, CancellationToken ct);
+}
+
+/// <summary>模块间按名称调用已启用的任务，业务协议由两端模块协商。</summary>
+public interface IDesktopTaskModule : ISoulLinkDesktopPlugin
+{
+    Task ExecuteAsync(string accountId, string operation, string request, Action<string> onEvent,
+        Func<bool> authorized, CancellationToken ct);
+}
 
 /// <summary>
 /// 有活动连接或不可中断任务的模块可暂缓热切换。返回 false 时保持正常工作，
@@ -34,6 +61,14 @@ public interface ISoulLinkRdpModule : ISoulLinkDesktopPlugin
     string? PackageDirectory { get; }
     bool SupportsCpuGfx => false;
     bool SupportsConfiguredLocalGfx => false;
+    /// <summary>按连接取值。轮询停滞指连续未完成轮询，静止桌面或停传仍会完成轮询。零保持旧模块行为。</summary>
+    TimeSpan PollStallTimeout => TimeSpan.Zero;
+    /// <summary>本地画面提交延迟警告。仅用于诊断和重试本地绘制，不允许据此断开或登录。</summary>
+    TimeSpan PresentationWarningDelay => TimeSpan.Zero;
+    /// <summary>允许为当前签名包的原生连接协商独立的输入唤醒信号。</summary>
+    bool SupportsInputWake => false;
+    /// <summary>无法唤醒时，前台手动接管期间单次收帧的等待预算。零沿用宿主常规等待。</summary>
+    TimeSpan ManualInputPollTimeout => TimeSpan.Zero;
     void BindVerifiedPackage(string directory);
     IDisposable? RegisterConnection(Func<Task> retire);
 }

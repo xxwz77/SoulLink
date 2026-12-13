@@ -12,5 +12,6 @@
     <Compile Include="OverlayTest.cs" />
     <Compile Include="..\..\Services\OwnedOverlayWindow.cs" Link="OwnedOverlayWindow.cs" />
     <Compile Include="..\..\Services\ApplicationLog.cs" Link="ApplicationLog.cs" />
+    <Compile Include="..\..\Services\UiMessageQuotaDiagnostics.cs" Link="UiMessageQuotaDiagnostics.cs" />
   </ItemGroup>
 </Project>

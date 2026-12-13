@@ -12,6 +12,7 @@ internal sealed record CoopRideRequest(string AccountId, string Group, Guid Ride
 
 internal interface ICoopRideRules
 {
+    bool ProvidesAlternateLaunch(string group) => false;
     Task<bool> LaunchAsync(CoopRideRequest ride, Func<bool> current, CancellationToken ct);
     Task ObserveSeatAsync(ICoopSeatObservation seat, CancellationToken ct);
     Task CompleteReleasedSeatAsync(ICoopReleasedSeat seat, CancellationToken ct);
@@ -56,6 +57,8 @@ internal interface ICoopMainRoleWindowSource
 
 internal interface ICoopSeatObservation
 {
+    Guid RideId => Guid.Empty;
+    Guid SeatId => Guid.Empty;
     bool IsHost { get; }
     bool HostInterrupted { get; }
     bool HostRuntimeEnded { get; }
@@ -71,6 +74,8 @@ internal enum CoopReleasedSeatState { Waiting, Ready, Joined, JoinRejected, Clos
 
 internal interface ICoopReleasedSeat
 {
+    Guid RideId => Guid.Empty;
+    Guid SeatId => Guid.Empty;
     bool IsCurrent { get; }
     bool IsMain { get; }
     CoopAlternateScheduleSettings Settings { get; }
