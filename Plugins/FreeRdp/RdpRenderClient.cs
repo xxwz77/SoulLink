@@ -426,6 +426,8 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
             WorkingDirectory = _directory!
         };
         start.ArgumentList.Add("/args-from:stdin");
+        // WinPR loads legacy by name. Keep lookup local to this signed client's private directory.
+        start.Environment["OPENSSL_MODULES"] = _directory!;
         start.Environment["WLOG_APPENDER"] = "CONSOLE";
         start.Environment["WLOG_PREFIX"] = "[SL_RDP][%lv][%mn][%fn] ";
         start.Environment["SOULLINK_RDP_CONTROL_TOKEN"] = _token.ToString(CultureInfo.InvariantCulture);
@@ -1137,6 +1139,19 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
             var executable = Path.Combine(directory, "sdl-freerdp.exe");
             if (!File.Exists(executable))
                 throw new InvalidDataException("FreeRDP 客户端缺少可执行文件。");
+            try
+            {
+                using var provider = typeof(RdpRenderClient).Assembly.GetManifestResourceStream("SoulLink.FreeRdp.OpenSsl.legacy.dll")
+                    ?? throw new InvalidDataException("FreeRDP 缺少 OpenSSL legacy 提供程序。");
+                using var output = new FileStream(Path.Combine(directory, "legacy.dll"), FileMode.CreateNew, FileAccess.Write);
+                provider.CopyTo(output);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                ApplicationLog.Write("RDP", $"FreeRDP OpenSSL legacy 解包失败 · {ex.GetType().Name} · 0x{ex.HResult:X8}", _sessionName);
+                throw;
+            }
+            ApplicationLog.Write("RDP", $"FreeRDP {typeof(RdpRenderClient).Assembly.GetName().Version?.ToString(3)} · {(bundle == HardwareBundleName ? "AVC" : "标准")} 运行包 · OpenSSL legacy 已解包", _sessionName);
             if (!RdpClientFileDescription.TryApply(executable, login))
                 ApplicationLog.Write("RDP", "FreeRDP 无法设置远程画面进程说明，已保留原说明", _sessionName);
             return directory;

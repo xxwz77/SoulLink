@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
-    <Version>1.0.56</Version>
+    <Version>1.0.57</Version>
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <DebugType>none</DebugType>
@@ -12,8 +12,15 @@
     <EmbeddedResource Include="$(RdpHardwareDecodeClientBundle)" LogicalName="SoulLink.Experimental.RdpHardwareDecodeClient.zip" />
     <EmbeddedResource Include="$(RdpRemoteMaskHelper)" LogicalName="SoulLink.FreeRdp.RemoteMask.exe" />
     <EmbeddedResource Include="$(RdpGraphicsProbe)" LogicalName="SoulLink.FreeRdp.GraphicsProbe.exe" />
+    <EmbeddedResource Include="$(RdpOpenSslLegacy)" LogicalName="SoulLink.FreeRdp.OpenSsl.legacy.dll" />
   </ItemGroup>
   <Target Name="ValidateFreeRdpInputs" BeforeTargets="PrepareForBuild">
+    <!-- Both clients use MSYS2 UCRT64 OpenSSL 4.1.1-1. Keep the provider in the signed module. -->
+    <Error Condition="!Exists('$(RdpOpenSslLegacy)')" Text="Provide RdpOpenSslLegacy from mingw-w64-ucrt-x86_64-openssl-4.1.1-1 (ucrt64/lib/ossl-modules/legacy.dll)." />
+    <GetFileHash Files="$(RdpOpenSslLegacy)" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="RdpLegacySha256" />
+    </GetFileHash>
+    <Error Condition="'$(RdpLegacySha256)' != 'EF8F7888669AB2CE91BE6542316E8F54BC28783346D4404DAD19B9C8BEE4117D'" Text="Unexpected FreeRDP OpenSSL provider." />
     <Error Condition="!Exists('$(RdpRenderClientBundle)') Or !Exists('$(RdpHardwareDecodeClientBundle)') Or !Exists('$(RdpRemoteMaskHelper)') Or !Exists('$(RdpGraphicsProbe)')" Text="Provide both FreeRDP client bundles, the remote mask helper and the graphics probe." />
   </Target>
   <Target Name="PackFreeRdpModule" AfterTargets="Build">

@@ -206,7 +206,7 @@ internal sealed partial class RdpNativeDiagnostics(string session)
         }
 
         string? entry = FormatWarning(line);
-        if (entry != null) WriteEvent($"原生 {entry}");
+        if (entry != null) WriteEvent($"原生 {entry} · 原生进程 PID {_processId}");
     }
 
     private void RecordAdapter(Match report)
@@ -364,6 +364,28 @@ internal sealed partial class RdpNativeDiagnostics(string session)
         // The prefix comes from WinPR. The free-form body can contain credentials or
         // remote data. Only known diagnostic identifiers and phrases leave the pipe.
         var body = line.AsSpan(entry.Length);
+        string component = entry.Groups[2].Value;
+        string function = entry.Groups[3].Value;
+        if (component == "com.freerdp.core.nego")
+        {
+            if (function == "nego_process_negotiation_failure")
+                return $"{entry.Groups[1].Value} · {component} · {function}{FormatNegotiationFailure(body, terminal: false)}";
+            if (function == "nego_connect" && body.StartsWith("Protocol Security Negotiation Failure", StringComparison.Ordinal))
+                return $"{entry.Groups[1].Value} · {component} · {function}{FormatNegotiationFailure(body, terminal: true)}";
+        }
+        if (component == "com.winpr.utils.ssl")
+        {
+            string? providerFailure = body.TrimEnd() switch
+            {
+                "OpenSSL LEGACY provider failed to load, no md4/rc4 support available!" => "OpenSSL legacy 提供程序加载失败，MD4 和 RC4 不可用",
+                "OpenSSL LEGACY provider failed to load, no md4 support available!" => "OpenSSL legacy 提供程序加载失败，MD4 不可用",
+                "OpenSSL DEFAULT provider failed to load" => "OpenSSL default 提供程序加载失败",
+                "OpenSSL FIPS provider failed to load" => "OpenSSL FIPS 提供程序加载失败",
+                _ => null
+            };
+            if (providerFailure != null)
+                return $"{entry.Groups[1].Value} · {component} · {function} · {providerFailure}";
+        }
         var error = ErrorIdentifier().Match(line, entry.Length);
         string detail = error.Success ? $" · {error.Value}" : "";
         if (body.Contains("Failed to initialize H264 encoder", StringComparison.Ordinal))
@@ -374,7 +396,32 @@ internal sealed partial class RdpNativeDiagnostics(string session)
             detail += " · 解码器未能输出画面";
         if (body.Contains("Failed to initialize digest md4", StringComparison.Ordinal))
             detail += " · MD4 初始化失败";
-        return $"{entry.Groups[1].Value} · {entry.Groups[2].Value} · {entry.Groups[3].Value}{detail}";
+        return $"{entry.Groups[1].Value} · {component} · {function}{detail}";
+    }
+
+    private static string FormatNegotiationFailure(ReadOnlySpan<char> body, bool terminal)
+    {
+        string stage = terminal ? "RDP 安全协商终止" : "RDP 安全协商被拒绝";
+        if (body.TrimEnd() is "RDP_NEG_FAILURE::length != 8")
+            return $" · {stage} · 拒绝回执长度无效";
+        var match = NegotiationFailurePattern().Match(body.TrimEnd().ToString());
+        if (!match.Success)
+            return $" · {stage} · 未记录拒绝代码";
+
+        // The native server response is a 32-bit code. Translate only its known
+        // values and exclude the rest of the raw log line, including the label.
+        uint code = uint.Parse(match.Groups["code"].ValueSpan, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
+        string reason = code switch
+        {
+            1 => "服务端要求 TLS（SSL_REQUIRED_BY_SERVER）",
+            2 => "服务端不支持 TLS（SSL_NOT_ALLOWED_BY_SERVER）",
+            3 => "服务端缺少 TLS 证书（SSL_CERT_NOT_ON_SERVER）",
+            4 => "安全协议标志不一致（INCONSISTENT_FLAGS）",
+            5 => "服务端要求网络级别身份验证（HYBRID_REQUIRED_BY_SERVER）",
+            6 => "服务端要求通过 TLS 验证用户（SSL_WITH_USER_AUTH_REQUIRED_BY_SERVER）",
+            _ => "未知拒绝原因"
+        };
+        return $" · {stage} · {reason} · 拒绝代码 0x{code:X8}";
     }
 
     [GeneratedRegex(@"\ASOULLINK_RDP_GPU_GATE (?:prepare reason=[0-9A-F]{8} codec=[0-9A-F]{4} surface=[0-9]{1,5} lc=[0-9] alloc=[0-9]{1,5}x[0-9]{1,5} mapped=[0-9]{1,5}x[0-9]{1,5} target=[0-9]{1,5}x[0-9]{1,5} gdi=[0-9]{1,5}x[0-9]{1,5} origin=[0-9]{1,10},[0-9]{1,10} output=[01] window=[01] main=[0-9]{1,10}:(?:[0-9]{1,5},){3}[0-9]{1,5} aux=[0-9]{1,10}:(?:[0-9]{1,5},){3}[0-9]{1,5} full=[01] seed=[01] canStart=[01]|segment stage=(?:inactive|frame_dimensions|aux_without_seed|canvas_begin|canvas_failed|seed_failed|ingest_failed|ingest_ok|different_device) surface=[0-9]{1,5} frame=[0-9]{1,5}x[0-9]{1,5} texture=[0-9]{1,5}x[0-9]{1,5} format=[0-9]{1,5} mapped=[0-9]{1,5}x[0-9]{1,5} rects=[0-9]{1,10} auxiliary=[01]|decoded frame=[0-9]{1,5}x[0-9]{1,5} coded=[0-9]{1,5}x[0-9]{1,5} texture=[0-9]{1,5}x[0-9]{1,5} format=[0-9]{1,5} crop=(?:[0-9]{1,5},){3}[0-9]{1,5} rects=[0-9]{1,10})\z", RegexOptions.CultureInvariant)]
@@ -410,6 +457,10 @@ internal sealed partial class RdpNativeDiagnostics(string session)
     [GeneratedRegex(@"^\[SL_RDP\]\[(WARN|ERROR|FATAL)\]\[((?:com\.freerdp|com\.winpr)(?:\.[A-Za-z0-9_-]+)*)\]\[([A-Za-z_][A-Za-z0-9_]{0,100})\]\s*",
         RegexOptions.CultureInvariant)]
     private static partial Regex WarningPattern();
+
+    [GeneratedRegex(@"\A(?:Error|Protocol Security Negotiation Failure): (?:SSL_REQUIRED_BY_SERVER|SSL_NOT_ALLOWED_BY_SERVER|SSL_CERT_NOT_ON_SERVER|INCONSISTENT_FLAGS|HYBRID_REQUIRED_BY_SERVER|SSL_WITH_USER_AUTH_REQUIRED_BY_SERVER|UNKNOWN) \[0x(?<code>[0-9a-fA-F]{8})\]\z",
+        RegexOptions.CultureInvariant)]
+    private static partial Regex NegotiationFailurePattern();
 
     [GeneratedRegex(@"\b(?:FREERDP_ERROR|ERRCONNECT|ERRINFO)_[A-Z][A-Z0-9_]{1,79}\b", RegexOptions.CultureInvariant)]
     private static partial Regex ErrorIdentifier();
