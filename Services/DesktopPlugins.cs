@@ -1162,6 +1162,12 @@ internal static partial class DesktopPlugins
                     packageProof = binding;
                     worker.BindWorker(binding);
                 }
+                if (plugin is IDesktopLocalSessionModule sessions)
+                {
+                    if (!offer.IsOfficial || offer.AuthorIdentity == null || offer.Id != DesktopLocalSessions.HolderModuleId)
+                        throw new InvalidDataException("本机会话操作需要已授权且带作者签名的官方模块。");
+                    sessions.BindLocalSessions(new DesktopLocalSessions(() => ReferenceEquals(CurrentPlugin?.Bundle.Instance, plugin)));
+                }
                 if (plugin is IDesktopModuleUpdateGuard guard)
                     return new(offer, context, plugin, guard.TrySuspendForUpdate, guard.ResumeAfterFailedUpdate, packageDirectory, packageProof);
                 // Older published modules expose the same pair without an interface.
@@ -1539,7 +1545,7 @@ internal static partial class DesktopPlugins
                 throw new InvalidDataException("模块展示信息或签名无效。");
         }
         bool declaresAuthor = item.Author != null || item.AuthorFingerprint != null || item.AuthorBindingSignature != null;
-        bool requiresOfficialAuthor = item.IsOfficial && item.Id is ExperimentalModule.FreeRdpId or SoulLinkRdpModule.Id or "bgi-anomaly" or BgiJsRepositoryId or BgiTaskEditId or CoopDogfoodId or "game-automation";
+        bool requiresOfficialAuthor = item.IsOfficial && item.Id is ExperimentalModule.FreeRdpId or SoulLinkRdpModule.Id or "bgi-anomaly" or BgiJsRepositoryId or BgiTaskEditId or CoopDogfoodId or "game-automation" or DesktopLocalSessions.HolderModuleId;
         if (item.Id == BgiTaskEditId && (!item.IsOfficial || item.Category != "bgi"))
             throw new InvalidDataException("BGI 任务编辑需要带展示签名的官方 BGI 功能拓展。");
         if (item.Id == SoulLinkRdpModule.Id && (!item.IsOfficial || item.Category != "soullink"))

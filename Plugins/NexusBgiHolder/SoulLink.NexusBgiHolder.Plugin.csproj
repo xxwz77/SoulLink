@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>1.0.0</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="SoulLink" HintPath="$(SoulLinkHostAssembly)" Private="false" />
+    <!-- The independent launcher still compiles these same files. Do not vendor a second copy. -->
+    <Compile Include="$(NexusBgiSourceRoot)/MultiplayerHoeingAssistant/Services/HostLaunchAgent.cs" Link="Receiver/HostLaunchAgent.cs" />
+    <Compile Include="$(NexusBgiSourceRoot)/MultiplayerHoeingAssistant/Services/HostLaunchAgent.Actions.cs" Link="Receiver/HostLaunchAgent.Actions.cs" />
+    <Compile Include="$(NexusBgiSourceRoot)/MultiplayerHoeingAssistant/Services/HostLaunchAgent.Hosted.cs" Link="Receiver/HostLaunchAgent.Hosted.cs" />
+    <Compile Include="$(NexusBgiSourceRoot)/MultiplayerHoeingAssistant/Services/HostLaunchAgent.Logs.cs" Link="Receiver/HostLaunchAgent.Logs.cs" />
+    <Compile Include="$(NexusBgiSourceRoot)/BgiCoordinatorServer/Models/HostLaunchContracts.cs" Link="Receiver/HostLaunchContracts.cs" />
+  </ItemGroup>
+  <Target Name="ValidateInputs" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="'$(SoulLinkHostAssembly)' == '' Or !Exists('$(SoulLinkHostAssembly)')" Text="请用 SoulLinkHostAssembly 指定已构建的 SoulLink.dll。" />
+    <Error Condition="'$(NexusBgiSourceRoot)' == '' Or !Exists('$(NexusBgiSourceRoot)/MultiplayerHoeingAssistant/Services/HostLaunchAgent.Hosted.cs')" Text="请用 NexusBgiSourceRoot 指定提供内置接令接口的茶包助手源码。" />
+  </Target>
+  <Target Name="PackNexusBgiHolderModule" AfterTargets="Build">
+    <PropertyGroup>
+      <NexusBgiHolderModuleStage Condition="'$(NexusBgiHolderModuleStage)' == ''">$(IntermediateOutputPath)module</NexusBgiHolderModuleStage>
+    </PropertyGroup>
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(NexusBgiHolderModuleStage)/plugin.dll" />
+    <ZipDirectory SourceDirectory="$(NexusBgiHolderModuleStage)" DestinationFile="$(TargetDir)nexus-bgi-holder-$(Version).unsigned.zip" Overwrite="true" />
+  </Target>
+</Project>
